@@ -111,6 +111,12 @@ void noteSkippedReplayChunk(bool levelChunk, int packetDimension, int currentDim
     haveLast   = true;
 }
 
+core::replay::ChunkColumnKey toColumnKey(ChunkPos const& pos) noexcept {
+    return core::replay::ChunkColumnKey{pos.x, pos.z};
+}
+
+ChunkPos toChunkPos(core::replay::ChunkColumnKey key) noexcept { return ChunkPos{key.x, key.z}; }
+
 } // namespace
 
 core::replay::ReplaySeekDeferralState::RecordedChunk
@@ -225,18 +231,6 @@ ReplaySession::ChunkPacketMeta const* ReplaySession::getOrDecodeChunkPacketMeta(
 }
 
 bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
-    struct PrioritizedLevelChunk {
-        ChunkPos pos;
-        int64_t  distanceSquared;
-        int      index;
-    };
-    struct PrioritizedSubChunk {
-        PendingSubChunkPacket packet;
-        int64_t               distanceSquared;
-        size_t                playableCount{};
-        bool                  needsFiltering{};
-    };
-
     auto const* replayDimension = mReplayDimension.load(std::memory_order_acquire);
     if (!replayDimension) {
         getLogger().error("Replay dimension disappeared while preparing chunk streaming");
@@ -256,305 +250,190 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
         followCenter  = true;
         followSubject = followed->subject;
     }
-    auto const distanceSquared = [centerX, centerZ](ChunkPos const& pos) {
-        int64_t const dx = static_cast<int64_t>(pos.x) - centerX;
-        int64_t const dz = static_cast<int64_t>(pos.z) - centerZ;
-        return dx * dx + dz * dz;
-    };
 
-    std::vector<PrioritizedLevelChunk>                    levelChunks;
-    std::unordered_set<ChunkPos>                          levelChunkPositions;
-    std::unordered_set<ChunkPos>                          requestModeLevelChunks;
-    std::unordered_map<ChunkPos, SnapshotColumnIdentity>  targetColumns;
-    std::unordered_map<ChunkPos, std::unordered_set<int>> subChunkIndicesByColumn;
-    size_t                                                skippedBlobCachePackets = 0;
-    size_t                                                skippedDimensionPackets = 0;
-    levelChunks.reserve(mPendingLevelChunkIndices.size());
-    levelChunkPositions.reserve(mPendingLevelChunkIndices.size());
-    requestModeLevelChunks.reserve(mPendingLevelChunkIndices.size());
+    auto&         chunkSource       = *replayDimension->mChunkSource;
+    int32_t const targetDimensionId = game::compat::dimensionIdValue(replayDimension->getDimensionId());
 
+    std::vector<core::replay::LevelChunkPlanMeta> levelChunkMetas;
+    levelChunkMetas.reserve(mPendingLevelChunkIndices.size());
     for (int index : mPendingLevelChunkIndices) {
+        core::replay::LevelChunkPlanMeta planMeta;
+        planMeta.index   = index;
         auto const* meta = getOrDecodeChunkPacketMeta(index, true);
         if (!meta) {
             if (isCrossVersionMode()) {
                 getLogger().warn("Dropping unreadable replay LevelChunk packet {} while preparing streaming", index);
-                recordDroppedPacket();
-                continue;
             }
-            getLogger().error("Unable to decode replay LevelChunk packet {} while preparing streaming", index);
-            return false;
-        }
-        if (meta->cacheEnabled) {
-            ++skippedBlobCachePackets;
+            levelChunkMetas.emplace_back(std::move(planMeta));
             continue;
         }
-        auto const packetDimension = meta->dimensionId;
-        if (packetDimension != replayDimension->getDimensionId()) {
-            ++skippedDimensionPackets;
-            noteSkippedReplayChunk(
-                true,
-                game::compat::dimensionIdValue(packetDimension),
-                game::compat::dimensionIdValue(replayDimension->getDimensionId()),
-                mCurrentTick
-            );
-            continue;
-        }
-
-        ChunkPos const pos = meta->pos;
-        if (!levelChunkPositions.emplace(pos).second) {
-            auto const duplicate = std::find_if(levelChunks.begin(), levelChunks.end(), [&pos](auto const& existing) {
-                return existing.pos == pos;
-            });
-            if (duplicate != levelChunks.end()) duplicate->index = index;
-            if (meta->clientNeedsToRequestSubchunks) {
-                requestModeLevelChunks.emplace(pos);
-            } else {
-                requestModeLevelChunks.erase(pos);
-            }
-            targetColumns[pos].levelChunkIndex = index;
-            continue;
-        }
-        if (meta->clientNeedsToRequestSubchunks) {
-            requestModeLevelChunks.emplace(pos);
-        }
-        targetColumns[pos].levelChunkIndex = index;
-        levelChunks.push_back(PrioritizedLevelChunk{pos, distanceSquared(pos), index});
+        planMeta.decoded                       = true;
+        planMeta.cacheEnabled                  = meta->cacheEnabled;
+        planMeta.dimensionId                   = game::compat::dimensionIdValue(meta->dimensionId);
+        planMeta.pos                           = toColumnKey(meta->pos);
+        planMeta.clientNeedsToRequestSubchunks = meta->clientNeedsToRequestSubchunks;
+        levelChunkMetas.emplace_back(std::move(planMeta));
     }
 
-    std::stable_sort(levelChunks.begin(), levelChunks.end(), [](auto const& left, auto const& right) {
-        if (left.distanceSquared != right.distanceSquared) return left.distanceSquared < right.distanceSquared;
-        if (left.pos.x != right.pos.x) return left.pos.x < right.pos.x;
-        return left.pos.z < right.pos.z;
-    });
-
-    mCenterChunkPositions.clear();
-    for (auto const& levelChunk : levelChunks) {
-        if (std::abs(levelChunk.pos.x - centerX) <= 2 && std::abs(levelChunk.pos.z - centerZ) <= 2) {
-            mCenterChunkPositions.emplace(levelChunk.pos);
-        }
-    }
-    if (mCenterChunkPositions.empty() && !levelChunks.empty()) {
-        mCenterChunkPositions.emplace(levelChunks.front().pos);
-    }
-
-    auto& protectedChunks = mApplyingChunkSnapshot ? mApplyingSnapshotChunks : mSnapshotChunks;
-    protectedChunks.insert(levelChunkPositions.begin(), levelChunkPositions.end());
-
-    auto& chunkSource = *replayDimension->mChunkSource;
-
-    std::vector<PrioritizedSubChunk> subChunks;
-    subChunks.reserve(mPendingSubChunkIndices.size());
-    mRemainingSubChunkPacketsByColumn.clear();
+    std::vector<core::replay::SubChunkPlanMeta> subChunkMetas;
+    subChunkMetas.reserve(mPendingSubChunkIndices.size());
     for (int index : mPendingSubChunkIndices) {
+        core::replay::SubChunkPlanMeta planMeta;
+        planMeta.index   = index;
         auto const* meta = getOrDecodeChunkPacketMeta(index, false);
         if (!meta) {
             if (isCrossVersionMode()) {
                 getLogger().warn("Dropping unreadable replay SubChunk packet {} while preparing streaming", index);
-                recordDroppedPacket();
-                continue;
             }
-            getLogger().error("Unable to decode replay SubChunk packet {} while preparing streaming", index);
-            return false;
-        }
-        if (meta->cacheEnabled) {
-            ++skippedBlobCachePackets;
+            subChunkMetas.emplace_back(std::move(planMeta));
             continue;
         }
-        auto const packetDimension = meta->dimensionId;
-        if (packetDimension != replayDimension->getDimensionId()) {
-            ++skippedDimensionPackets;
-            noteSkippedReplayChunk(
-                false,
-                game::compat::dimensionIdValue(packetDimension),
-                game::compat::dimensionIdValue(replayDimension->getDimensionId()),
-                mCurrentTick
-            );
-            continue;
-        }
-
-        if (meta->totalSubChunkEntries == 0) {
-            if (isCrossVersionMode()) {
-                recordDroppedPacket();
-                continue;
-            }
-            getLogger().error("Replay SubChunk packet {} contains no successful entries", index);
-            return false;
-        }
-        if (meta->totalSubChunkEntries > MAX_SUB_CHUNK_ENTRIES_PER_PACKET) {
-            if (isCrossVersionMode()) {
-                recordDroppedPacket();
-                continue;
-            }
-            getLogger().error(
-                "Replay SubChunk packet {} has {} entries, exceeding the per-packet limit {}",
-                index,
-                meta->totalSubChunkEntries,
-                MAX_SUB_CHUNK_ENTRIES_PER_PACKET
-            );
-            return false;
-        }
-
-        PendingSubChunkPacket pending;
-        pending.index        = index;
-        size_t playableCount = 0;
+        planMeta.decoded      = true;
+        planMeta.cacheEnabled = meta->cacheEnabled;
+        planMeta.dimensionId  = game::compat::dimensionIdValue(meta->dimensionId);
+        planMeta.totalEntries = meta->totalSubChunkEntries;
+        planMeta.entries.reserve(meta->subChunkEntries.size());
         for (auto const& entry : meta->subChunkEntries) {
-            if (!entry.successful) continue;
-            ChunkPos const target = entry.column;
-            if (!levelChunkPositions.contains(target) && !mSnapshotChunks.contains(target)) {
-                if (mApplyingChunkSnapshot) {
-                    if (isCrossVersionMode()) {
-                        recordDroppedPacket();
-                        continue;
-                    }
-                    getLogger().error(
-                        "Replay snapshot SubChunk packet {} targets column ({}, {}) without a LevelChunk",
-                        index,
-                        target.x,
-                        target.z
-                    );
-                    return false;
-                }
-                auto existing = chunkSource.getExistingChunk(target);
-                if (!existing || existing->mIsEmptyClientChunk
-                    || existing->mLoadState->load(std::memory_order_acquire) != ChunkState::Loaded) {
-                    continue;
-                }
-            }
-
-            ++playableCount;
-            subChunkIndicesByColumn[target].emplace(entry.subChunk);
-            if (std::find(pending.targets.begin(), pending.targets.end(), target) == pending.targets.end()) {
-                pending.targets.emplace_back(target);
-            }
+            planMeta.entries.push_back(
+                core::replay::SubChunkEntryPlanMeta{toColumnKey(entry.column), entry.subChunk, entry.successful}
+            );
         }
-        if (pending.targets.empty()) continue;
-        bool const needsFiltering = playableCount != meta->totalSubChunkEntries;
-        int64_t    priority       = std::numeric_limits<int64_t>::max();
-        for (auto const& target : pending.targets) {
-            targetColumns[target].subChunkIndices.emplace_back(index);
-            priority = std::min(priority, distanceSquared(target));
-        }
-        subChunks.push_back(PrioritizedSubChunk{std::move(pending), priority, playableCount, needsFiltering});
+        subChunkMetas.emplace_back(std::move(planMeta));
     }
 
-    for (auto& [_, identity] : targetColumns) {
-        std::sort(identity.subChunkIndices.begin(), identity.subChunkIndices.end());
-        identity.subChunkIndices.erase(
-            std::unique(identity.subChunkIndices.begin(), identity.subChunkIndices.end()),
-            identity.subChunkIndices.end()
-        );
+    core::replay::ChunkColumnSet existingSnapshotColumns;
+    existingSnapshotColumns.reserve(mSnapshotChunks.size());
+    for (auto const& pos : mSnapshotChunks) {
+        existingSnapshotColumns.emplace(toColumnKey(pos));
+    }
+
+    core::replay::ChunkColumnMap<SnapshotColumnIdentity> appliedSnapshotColumns;
+    appliedSnapshotColumns.reserve(mAppliedSnapshotColumns.size());
+    for (auto const& [pos, identity] : mAppliedSnapshotColumns) {
+        appliedSnapshotColumns.emplace(toColumnKey(pos), identity);
+    }
+
+    core::replay::ChunkColumnSet dirtySnapshotColumns;
+    dirtySnapshotColumns.reserve(mDirtySnapshotColumns.size());
+    for (auto const& pos : mDirtySnapshotColumns) {
+        dirtySnapshotColumns.emplace(toColumnKey(pos));
+    }
+
+    core::replay::TerrainChunkPlanInput input;
+    input.centerX                     = centerX;
+    input.centerZ                     = centerZ;
+    input.targetDimensionId           = targetDimensionId;
+    input.minimumSubChunk             = static_cast<int32_t>(replayDimension->mHeightRange->mMin) / 16;
+    input.subChunkCount               = static_cast<std::size_t>(replayDimension->getHeightInSubchunks());
+    input.applyingChunkSnapshot       = mApplyingChunkSnapshot;
+    input.crossVersionMode            = isCrossVersionMode();
+    input.seekFlushedBatch            = mSeekDeferral.flushedBatch();
+    input.maxSubChunkEntriesPerPacket = MAX_SUB_CHUNK_ENTRIES_PER_PACKET;
+    input.levelChunks                 = &levelChunkMetas;
+    input.subChunks                   = &subChunkMetas;
+    input.existingSnapshotColumns     = &existingSnapshotColumns;
+    input.appliedSnapshotColumns      = &appliedSnapshotColumns;
+    input.dirtySnapshotColumns        = &dirtySnapshotColumns;
+    input.predicates.isLoadedColumn   = [&chunkSource](core::replay::ChunkColumnKey key) {
+        auto existing = chunkSource.getExistingChunk(toChunkPos(key));
+        return existing && !existing->mIsEmptyClientChunk
+            && existing->mLoadState->load(std::memory_order_acquire) == ChunkState::Loaded;
+    };
+    input.predicates.isRetainedLoadedColumn = [this, &chunkSource](core::replay::ChunkColumnKey key) {
+        ChunkPos const pos   = toChunkPos(key);
+        auto           chunk = chunkSource.getExistingChunk(pos);
+        if (!chunk || chunk->mIsEmptyClientChunk
+            || chunk->mLoadState->load(std::memory_order_acquire) != ChunkState::Loaded) {
+            return false;
+        }
+        std::scoped_lock lock(mPendingLevelChunksMutex);
+        auto const       retained = mRetainedReplayChunks.find(pos);
+        return retained != mRetainedReplayChunks.end() && retained->second == chunk;
+    };
+    input.predicates.isRetainedFullHeightColumn =
+        [this, &chunkSource](core::replay::ChunkColumnKey key, std::size_t expectedSubChunkCount) {
+            ChunkPos const pos   = toChunkPos(key);
+            auto           chunk = chunkSource.getExistingChunk(pos);
+            if (!chunk || chunk->mIsEmptyClientChunk
+                || chunk->mLoadState->load(std::memory_order_acquire) != ChunkState::Loaded
+                || chunk->mSubChunks->size() != expectedSubChunkCount) {
+                return false;
+            }
+            // Use the native load path until this column belongs to the current replay dimension.
+            std::scoped_lock lock(mPendingLevelChunksMutex);
+            auto const       retained = mRetainedReplayChunks.find(pos);
+            return retained != mRetainedReplayChunks.end() && retained->second == chunk;
+        };
+
+    auto plan = core::replay::buildTerrainChunkInjectionPlan(input);
+    for (auto const& skipped : plan.skippedDimensionEvents) {
+        noteSkippedReplayChunk(skipped.levelChunk, skipped.packetDimension, targetDimensionId, mCurrentTick);
+    }
+    for (std::size_t i = 0; i < plan.droppedPacketCount; ++i) {
+        recordDroppedPacket();
+    }
+    if (!plan.ok) {
+        getLogger().error("{}", plan.errorMessage);
+        return false;
+    }
+
+    mCenterChunkPositions.clear();
+    mCenterChunkPositions.reserve(plan.centerColumns.size());
+    for (auto const& key : plan.centerColumns) {
+        mCenterChunkPositions.emplace(toChunkPos(key));
+    }
+
+    auto& protectedChunks = mApplyingChunkSnapshot ? mApplyingSnapshotChunks : mSnapshotChunks;
+    for (auto const& key : plan.protectedColumns) {
+        protectedChunks.emplace(toChunkPos(key));
     }
 
     mReusableSnapshotColumns.clear();
-    for (auto const& [pos, identity] : targetColumns) {
-        auto applied = mAppliedSnapshotColumns.find(pos);
-        if (identity.levelChunkIndex >= 0 && applied != mAppliedSnapshotColumns.end() && applied->second == identity
-            && !mDirtySnapshotColumns.contains(pos)) {
-            auto chunk = chunkSource.getExistingChunk(pos);
-            if (!chunk || chunk->mIsEmptyClientChunk
-                || chunk->mLoadState->load(std::memory_order_acquire) != ChunkState::Loaded) {
-                continue;
-            }
-            {
-                std::scoped_lock lock(mPendingLevelChunksMutex);
-                auto const       retained = mRetainedReplayChunks.find(pos);
-                if (retained == mRetainedReplayChunks.end() || retained->second != chunk) continue;
-            }
-            mReusableSnapshotColumns.emplace(pos);
-        }
+    mReusableSnapshotColumns.reserve(plan.reusableColumns.size());
+    for (auto const& key : plan.reusableColumns) {
+        mReusableSnapshotColumns.emplace(toChunkPos(key));
     }
     mReusedSnapshotColumns = mReusableSnapshotColumns.size();
 
     mChunkIsolationDimension = replayDimension->getDimensionId();
 
-    int const    minimumSubChunk = static_cast<int>(replayDimension->mHeightRange->mMin) / 16;
-    size_t const subChunkCount   = static_cast<size_t>(replayDimension->getHeightInSubchunks());
-    if (subChunkCount == 0) {
-        getLogger().error("Replay dimension has no subchunk slots");
-        return false;
-    }
-
     mDirectSnapshotColumns.clear();
+    mDirectSnapshotColumns.reserve(plan.directSnapshotColumns.size());
+    for (auto const& key : plan.directSnapshotColumns) {
+        mDirectSnapshotColumns.emplace(toChunkPos(key));
+    }
+    mDirectLevelChunkIndices = std::move(plan.directLevelChunkIndices);
+
     mDirectSubChunkColumns.clear();
-    mDirectLevelChunkIndices.clear();
-    if (!mApplyingChunkSnapshot) {
-        // Already-loaded columns with no LevelChunk in this batch do not reset subchunks to NeedsRequest, so vanilla
-        // SubChunkPacket handling would ignore their updates; apply them directly instead.
-        for (auto const& [pos, _] : subChunkIndicesByColumn) {
-            if (levelChunkPositions.contains(pos)) continue;
-            auto existing = chunkSource.getExistingChunk(pos);
-            if (existing && !existing->mIsEmptyClientChunk
-                && existing->mLoadState->load(std::memory_order_acquire) == ChunkState::Loaded) {
-                mDirectSubChunkColumns.emplace(pos);
-            }
-        }
-    }
-    bool const seekFlushedBatch = mSeekDeferral.flushedBatch();
-    for (auto const& [pos, identity] : targetColumns) {
-        if (mReusableSnapshotColumns.contains(pos) || identity.levelChunkIndex < 0) continue;
-        // Applied directly, a merged seek batch left the loaded columns of a dimension it just entered empty.
-        if (seekFlushedBatch) continue;
-        if (!requestModeLevelChunks.contains(pos)) {
-            continue;
-        }
-
-        auto covered = subChunkIndicesByColumn.find(pos);
-        if (covered == subChunkIndicesByColumn.end() || covered->second.size() != subChunkCount) {
-            continue;
-        }
-        bool const coversCompleteHeight =
-            std::all_of(covered->second.begin(), covered->second.end(), [minimumSubChunk, subChunkCount](int index) {
-                return index >= minimumSubChunk && static_cast<size_t>(index - minimumSubChunk) < subChunkCount;
-            });
-        if (!coversCompleteHeight) {
-            continue;
-        }
-
-        auto chunk = chunkSource.getExistingChunk(pos);
-        if (!chunk || chunk->mIsEmptyClientChunk
-            || chunk->mLoadState->load(std::memory_order_acquire) != ChunkState::Loaded
-            || chunk->mSubChunks->size() != subChunkCount) {
-            continue;
-        }
-        {
-            // Use the native load path until this column belongs to the current replay dimension.
-            std::scoped_lock lock(mPendingLevelChunksMutex);
-            auto const       retained = mRetainedReplayChunks.find(pos);
-            if (retained == mRetainedReplayChunks.end() || retained->second != chunk) continue;
-        }
-
-        mDirectSnapshotColumns.emplace(pos);
-        mDirectLevelChunkIndices.emplace(identity.levelChunkIndex);
+    mDirectSubChunkColumns.reserve(plan.directSubChunkColumns.size());
+    for (auto const& key : plan.directSubChunkColumns) {
+        mDirectSubChunkColumns.emplace(toChunkPos(key));
     }
 
-    std::unordered_set<ChunkPos> queuedLevelChunkPositions;
-    mPendingLevelChunkIndices.clear();
-    mPendingLevelChunkIndices.reserve(levelChunks.size() - mReusedSnapshotColumns);
-    for (auto const& levelChunk : levelChunks) {
-        if (mReusableSnapshotColumns.contains(levelChunk.pos)) continue;
-        mPendingLevelChunkIndices.emplace_back(levelChunk.index);
-        queuedLevelChunkPositions.emplace(levelChunk.pos);
-    }
+    mPendingLevelChunkIndices = std::move(plan.pendingLevelChunkIndices);
 
     {
         std::scoped_lock lock(mPendingLevelChunksMutex);
         mCompletedLevelChunkPositions.insert(mReusableSnapshotColumns.begin(), mReusableSnapshotColumns.end());
     }
 
-    std::stable_sort(subChunks.begin(), subChunks.end(), [](auto const& left, auto const& right) {
-        return left.distanceSquared < right.distanceSquared;
-    });
+    mRemainingSubChunkPacketsByColumn.clear();
     mPendingSubChunkPackets.clear();
     clearSubChunkReadiness();
-    mPendingSubChunkPackets.reserve(subChunks.size());
-    for (auto& subChunk : subChunks) {
-        bool const reusable =
-            std::all_of(subChunk.packet.targets.begin(), subChunk.packet.targets.end(), [this](ChunkPos const& pos) {
-                return mReusableSnapshotColumns.contains(pos);
-            });
-        if (reusable) continue;
+    mPendingSubChunkPackets.reserve(plan.pendingSubChunkPackets.size());
+    for (auto const& planned : plan.pendingSubChunkPackets) {
+        PendingSubChunkPacket pending;
+        pending.index = planned.index;
+        pending.targets.reserve(planned.targets.size());
+        for (auto const& target : planned.targets) {
+            pending.targets.emplace_back(toChunkPos(target));
+        }
+        pending.dependencies.reserve(planned.dependencies.size());
+        for (auto const& dependency : planned.dependencies) {
+            pending.dependencies.emplace_back(toChunkPos(dependency));
+        }
 
-        if (subChunk.needsFiltering) {
+        if (planned.needsFiltering) {
             auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::SubChunkPacket);
             if (!packet) {
                 if (isCrossVersionMode()) {
@@ -564,13 +443,13 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
                 getLogger().error("Unable to create a SubChunk packet while preparing replay streaming");
                 return false;
             }
-            auto const* cachedPayload = resolveChunkPacket(subChunk.packet.index, false);
+            auto const* cachedPayload = resolveChunkPacket(pending.index, false);
             if (!cachedPayload) {
                 if (isCrossVersionMode()) {
                     recordDroppedPacket();
                     continue;
                 }
-                getLogger().error("Missing replay SubChunk packet {} while preparing streaming", subChunk.packet.index);
+                getLogger().error("Missing replay SubChunk packet {} while preparing streaming", pending.index);
                 return false;
             }
             ReadOnlyBinaryStream stream(*cachedPayload, false);
@@ -581,7 +460,7 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
                 }
                 getLogger().error(
                     "Unable to decode replay SubChunk packet {} while preparing streaming",
-                    subChunk.packet.index
+                    pending.index
                 );
                 return false;
             }
@@ -589,14 +468,13 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
             auto const&                                     entries = *decoded.mSubChunkData;
             auto const&                                     center  = *decoded.mCenterPos;
             std::vector<SubChunkPacket::SubChunkPacketData> playableEntries;
-            playableEntries.reserve(subChunk.playableCount);
+            playableEntries.reserve(planned.playableCount);
             for (auto const& entry : entries) {
                 auto const result = static_cast<SubChunkPacket::SubChunkRequestResult const&>(entry.mResult);
                 if (!isSuccessfulSubChunkResult(result)) continue;
                 auto const&    offset = *entry.mSubChunkPosOffset;
                 ChunkPos const target{center.x + static_cast<int>(offset.mX), center.z + static_cast<int>(offset.mZ)};
-                if (std::find(subChunk.packet.targets.begin(), subChunk.packet.targets.end(), target)
-                    == subChunk.packet.targets.end()) {
+                if (std::find(pending.targets.begin(), pending.targets.end(), target) == pending.targets.end()) {
                     continue;
                 }
                 playableEntries.emplace_back(entry);
@@ -604,34 +482,37 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
             *decoded.mSubChunkData = std::move(playableEntries);
             BinaryStream filteredPayload;
             decoded.write(filteredPayload);
-            subChunk.packet.payload = std::move(filteredPayload.mBuffer);
+            pending.payload = std::move(filteredPayload.mBuffer);
         }
 
-        for (auto const& target : subChunk.packet.targets) {
-            if (queuedLevelChunkPositions.contains(target)) subChunk.packet.dependencies.emplace_back(target);
+        for (auto const& target : pending.targets) {
             ++mRemainingSubChunkPacketsByColumn[target];
         }
-        mPendingSubChunkPackets.emplace_back(std::move(subChunk.packet));
+        mPendingSubChunkPackets.emplace_back(std::move(pending));
     }
     prepareSubChunkReadiness();
     mPendingSubChunkIndices.clear();
 
-    if (skippedBlobCachePackets != 0) {
+    if (plan.skippedBlobCachePackets != 0) {
         getLogger().warn(
             "Skipped {} replay chunk packets that depend on unavailable server blob-cache data",
-            skippedBlobCachePackets
+            plan.skippedBlobCachePackets
         );
     }
 
-    mPendingSnapshotColumns = std::move(targetColumns);
-    if (mApplyingChunkSnapshot || !levelChunks.empty()) {
+    mPendingSnapshotColumns.clear();
+    mPendingSnapshotColumns.reserve(plan.targetColumns.size());
+    for (auto& [key, identity] : plan.targetColumns) {
+        mPendingSnapshotColumns.emplace(toChunkPos(key), std::move(identity));
+    }
+    if (mApplyingChunkSnapshot || plan.plannedLevelChunkCount != 0) {
         getLogger().debug(
             "Prepared replay {} chunk batch with {} target columns: {} reused, {} direct, {} native",
             mApplyingChunkSnapshot ? "snapshot" : "timeline",
             mPendingSnapshotColumns.size(),
             mReusedSnapshotColumns,
             mDirectSnapshotColumns.size(),
-            levelChunks.size() - mReusedSnapshotColumns - mDirectSnapshotColumns.size()
+            plan.plannedLevelChunkCount - mReusedSnapshotColumns - mDirectSnapshotColumns.size()
         );
     }
 
@@ -641,7 +522,7 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
         "{}|{}|{}|{}|{}|{}|{}",
         followCenter ? "follow" : "snapshot",
         followSubject,
-        game::compat::dimensionIdValue(replayDimension->getDimensionId()),
+        targetDimensionId,
         centerX,
         centerZ,
         snapshotChunkX,
@@ -654,14 +535,14 @@ bool ReplaySession::prepareChunkInjectionPlan(PlaybackView const& view) {
             "injected={} skipped={}",
             followCenter ? "follow" : "snapshot",
             followSubject.empty() ? "-" : followSubject,
-            game::compat::dimensionIdValue(replayDimension->getDimensionId()),
+            targetDimensionId,
             centerX,
             centerZ,
             snapshotChunkX,
             snapshotChunkZ,
-            levelChunks.size(),
+            plan.plannedLevelChunkCount,
             mPendingLevelChunkIndices.size(),
-            skippedBlobCachePackets + skippedDimensionPackets
+            plan.skippedBlobCachePackets + plan.skippedDimensionPackets
         );
     }
     mChunkInjectionPlanPrepared = true;

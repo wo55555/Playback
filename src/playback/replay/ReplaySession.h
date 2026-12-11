@@ -15,6 +15,7 @@
 #include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/replay/ReplaySeekDeferralState.h"
 #include "playback/core/replay/ReplayTypes.h"
+#include "playback/core/replay/TerrainChunkInjectionPlan.h"
 #include "playback/core/replay/WorldEnvironmentApplier.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraRenderState.h"
@@ -133,12 +134,7 @@ private:
         bool                  injected{};
     };
 
-    struct SnapshotColumnIdentity {
-        int              levelChunkIndex = -1;
-        std::vector<int> subChunkIndices;
-
-        bool operator==(SnapshotColumnIdentity const&) const = default;
-    };
+    using SnapshotColumnIdentity = core::replay::SnapshotColumnIdentity;
 
     struct ReplayDimensionProfile {
         struct RecordedCustomDimension {
