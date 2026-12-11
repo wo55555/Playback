@@ -532,6 +532,50 @@ struct AddImmOp {
 
 [[nodiscard]] bool isTbzW2Bit0(uint32_t w) noexcept { return (w & 0xFFF8001Fu) == 0x36000002u; }
 
+[[nodiscard]] std::optional<MemOp> decLdrQUimm(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0x3DC00000u) {
+        return MemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>(((w >> 10) & 0xFFFu) * 16u),
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<MemOp> decStrQUimm(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0x3D800000u) {
+        return MemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>(((w >> 10) & 0xFFFu) * 16u),
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<MemOp> decSturQ(uint32_t w) noexcept {
+    if ((w & 0xFFE00C00u) == 0x3C800000u) {
+        return MemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>(signExt((w >> 12) & 0x1FFu, 9)),
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<MemOp> decSturX(uint32_t w) noexcept {
+    if ((w & 0xFFE00C00u) == 0xF8000000u) {
+        return MemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>(signExt((w >> 12) & 0x1FFu, 9)),
+        };
+    }
+    return std::nullopt;
+}
+
 // -----------------------------------------------------------------------------
 // ELF64 Runtime Image Representation + Indexes
 // -----------------------------------------------------------------------------
@@ -2352,6 +2396,280 @@ bool loadOfflineElf64(std::string const& elfPath, MappedElfImage& mapped, Runtim
 // Anchor Resolution Pipeline
 // -----------------------------------------------------------------------------
 
+struct RprSlotInfo {
+    size_t               size                   = 0;
+    bool                 hasAnyIndirectBranch   = false;
+    bool                 readsX2BeforeFirstCall = false;
+    std::vector<int>     blrSlots;
+    std::vector<int>     brSlots;
+    std::vector<int32_t> x0ThisAddOffs;
+};
+
+[[nodiscard]] std::set<int> resolveBindPmfVtableSlot(
+    RuntimeImage const&           img,
+    std::vector<uintptr_t> const& bindVts,
+    std::vector<uintptr_t> const& bindXrefs,
+    size_t                        targetSlotCount
+) {
+    struct StackLoc {
+        bool    valid = false;
+        bool    isFp  = false;
+        int32_t disp  = 0;
+    };
+    struct PageVal {
+        bool      valid = false;
+        uintptr_t page  = 0;
+    };
+
+    std::set<int> slots;
+    for (uintptr_t adrpPc : bindXrefs) {
+        auto const [fStart, fEnd] = img.funcBounds(adrpPc);
+        if (!img.isText(fStart) || fEnd <= fStart || (fEnd - fStart) < 0x200u) continue;
+
+        auto const [hdrIns, hdrCnt] = img.getInsns(adrpPc, 16u);
+        if (!hdrIns || hdrCnt < 2u) continue;
+        auto const ad0 = decAdrp(hdrIns[0], adrpPc);
+        if (!ad0) continue;
+
+        int vptrReg = -1;
+        for (size_t k = 1u; k < hdrCnt; ++k) {
+            auto const ad1 = decAddXUimm(hdrIns[k]);
+            if (ad1 && ad1->rn == ad0->rd) {
+                uintptr_t const candVa = ad0->page + static_cast<uintptr_t>(ad1->imm);
+                if (std::find(bindVts.begin(), bindVts.end(), candVa) != bindVts.end()) {
+                    vptrReg = static_cast<int>(ad1->rd);
+                    break;
+                }
+            }
+            if (auto const otherAd = decAdrp(hdrIns[k], adrpPc + k * 4u); otherAd && otherAd->rd == ad0->rd) {
+                break;
+            }
+        }
+        if (vptrReg < 0) continue;
+
+        uintptr_t const scanStart = ((fEnd - fStart) <= 0x4000u)
+                                      ? fStart
+                                      : std::max(fStart, adrpPc - std::min<uintptr_t>(adrpPc - fStart, 0x800u));
+        uintptr_t const scanEnd   = std::min(fEnd, adrpPc + 0x100u);
+        size_t const    scanCnt   = static_cast<size_t>((scanEnd - scanStart) / 4u);
+        auto const [ins, insCnt]  = img.getInsns(scanStart, scanCnt);
+        if (!ins || insCnt == 0) continue;
+
+        std::array<StackLoc, 32>  stackReg{};
+        std::array<PageVal, 32>   pageReg{};
+        std::array<uintptr_t, 32> qRodata{};
+        stackReg[31] = StackLoc{true, false, 0};
+        stackReg[29] = StackLoc{true, true, 0};
+
+        auto pmfKey = [](bool isFp, int32_t disp) noexcept {
+            return (static_cast<uint64_t>(isFp ? 1u : 0u) << 32) | static_cast<uint32_t>(disp);
+        };
+        std::unordered_map<uint64_t, uintptr_t> pmfStores;
+        StackLoc                                objLoc{};
+
+        for (size_t i = 0u; i < insCnt; ++i) {
+            uintptr_t const pc = scanStart + i * 4u;
+            uint32_t const  w  = ins[i];
+
+            if (auto const br = decBBl(w, pc); br && br->isBl) {
+                if (objLoc.valid) break;
+                pageReg.fill(PageVal{});
+                qRodata.fill(0);
+                for (size_t r = 0u; r < 19u; ++r) {
+                    stackReg[r].valid = false;
+                }
+                continue;
+            }
+            if (auto const ad = decAdrp(w, pc)) {
+                pageReg[ad->rd]        = PageVal{true, ad->page};
+                stackReg[ad->rd].valid = false;
+                continue;
+            }
+            if (auto const add = decAddXUimm(w)) {
+                if (add->rn == 31u || (add->rn < 31u && stackReg[add->rn].valid)) {
+                    StackLoc const& base = stackReg[add->rn];
+                    stackReg[add->rd]    = StackLoc{true, base.isFp, base.disp + add->imm};
+                } else if (add->rd < 31u) {
+                    stackReg[add->rd].valid = false;
+                }
+                if (add->rd < 31u) pageReg[add->rd].valid = false;
+                continue;
+            }
+            if (auto const sub = decSubXUimm(w)) {
+                if (sub->rn == 31u || (sub->rn < 31u && stackReg[sub->rn].valid)) {
+                    StackLoc const& base = stackReg[sub->rn];
+                    stackReg[sub->rd]    = StackLoc{true, base.isFp, base.disp - sub->imm};
+                } else if (sub->rd < 31u) {
+                    stackReg[sub->rd].valid = false;
+                }
+                if (sub->rd < 31u) pageReg[sub->rd].valid = false;
+                continue;
+            }
+            if (auto const mv = decMovXReg(w)) {
+                if (mv->dst < 31u) {
+                    stackReg[mv->dst]      = (mv->src < 31u) ? stackReg[mv->src] : StackLoc{};
+                    pageReg[mv->dst].valid = false;
+                }
+                continue;
+            }
+            if (auto const lq = decLdrQUimm(w)) {
+                if (lq->rn < 31u && pageReg[lq->rn].valid) {
+                    uintptr_t const va = pageReg[lq->rn].page + static_cast<uintptr_t>(lq->off);
+                    qRodata[lq->rt]    = img.isRodata(va) ? va : 0;
+                } else {
+                    qRodata[lq->rt] = 0;
+                }
+                continue;
+            }
+            if (auto const sq = decStrQUimm(w) ? decStrQUimm(w) : decSturQ(w)) {
+                if (qRodata[sq->rt] != 0 && stackReg[sq->rn].valid) {
+                    StackLoc const& base                              = stackReg[sq->rn];
+                    pmfStores[pmfKey(base.isFp, base.disp + sq->off)] = qRodata[sq->rt];
+                }
+                continue;
+            }
+            if (pc > adrpPc && !objLoc.valid) {
+                if (auto const sx = decStrXUimm(w) ? decStrXUimm(w) : decSturX(w);
+                    sx && static_cast<int>(sx->rt) == vptrReg && stackReg[sx->rn].valid) {
+                    StackLoc const& base = stackReg[sx->rn];
+                    objLoc               = StackLoc{true, base.isFp, base.disp + sx->off};
+                    continue;
+                }
+            }
+            if (auto const lx = decLdrXUimm(w)) {
+                if (lx->rt < 31u) {
+                    stackReg[lx->rt].valid = false;
+                    pageReg[lx->rt].valid  = false;
+                }
+            } else if (auto const lw = decLdrWUimm(w)) {
+                if (lw->rt < 31u) {
+                    stackReg[lw->rt].valid = false;
+                    pageReg[lw->rt].valid  = false;
+                }
+            } else if (auto const lb = decLdrbUimm(w)) {
+                if (lb->rt < 31u) {
+                    stackReg[lb->rt].valid = false;
+                    pageReg[lb->rt].valid  = false;
+                }
+            }
+        }
+
+        if (!objLoc.valid) continue;
+        auto const it = pmfStores.find(pmfKey(objLoc.isFp, objLoc.disp + 8));
+        if (it == pmfStores.end()) continue;
+        uintptr_t const pmfVa = it->second;
+        if (!img.isReadableAddr(pmfVa, 16u)) continue;
+
+        int64_t pmf[2] = {0, 0};
+        std::memcpy(pmf, reinterpret_cast<void const*>(pmfVa), sizeof(pmf));
+        if ((pmf[1] & 1) == 1 && pmf[0] >= 0 && (pmf[0] % 8) == 0) {
+            size_t const slot = static_cast<size_t>(pmf[0] / 8);
+            if (slot < targetSlotCount) {
+                slots.insert(static_cast<int>(slot));
+            }
+        }
+    }
+    return slots;
+}
+
+[[nodiscard]] RprSlotInfo analyzeRprSlot(RuntimeImage const& img, uintptr_t fn, size_t rprSlotCount) {
+    RprSlotInfo info;
+    if (!img.isText(fn) || img.isPltStub(fn)) return info;
+    auto const [sz, ins, cnt] = img.getFuncInsns(fn, 512u);
+    info.size                 = sz;
+    if (!ins || cnt == 0) return info;
+
+    std::array<bool, 32> isThis{};
+    std::array<bool, 32> isVptr{};
+    std::array<int, 32>  loadedSlot{};
+    isThis[0] = true;
+    loadedSlot.fill(-1);
+    bool seenCall = false;
+
+    auto clearScratch = [&]() {
+        for (size_t r = 0u; r < 19u; ++r) {
+            isThis[r]     = false;
+            isVptr[r]     = false;
+            loadedSlot[r] = -1;
+        }
+    };
+
+    for (size_t i = 0u; i < cnt; ++i) {
+        uint32_t const  w  = ins[i];
+        uintptr_t const pc = fn + i * 4u;
+
+        if (auto const br = decBBl(w, pc); br && br->isBl) {
+            seenCall = true;
+            clearScratch();
+            continue;
+        }
+        if (auto const br = decBrBlr(w)) {
+            info.hasAnyIndirectBranch = true;
+            int const slot            = loadedSlot[br->rn];
+            if (slot >= 0 && static_cast<size_t>(slot) < rprSlotCount) {
+                if (br->isBlr) {
+                    info.blrSlots.push_back(slot);
+                } else {
+                    info.brSlots.push_back(slot);
+                }
+            }
+            if (br->isBlr) {
+                seenCall = true;
+                clearScratch();
+            }
+            continue;
+        }
+        if (auto const mv = decMovXReg(w)) {
+            if (!seenCall && mv->src == 2u) info.readsX2BeforeFirstCall = true;
+            if (mv->dst < 31u) {
+                isThis[mv->dst]     = (mv->src < 31u && isThis[mv->src]);
+                isVptr[mv->dst]     = false;
+                loadedSlot[mv->dst] = -1;
+            }
+            continue;
+        }
+        if (auto const ld = decLdrXUimm(w)) {
+            if (!seenCall && ld->rn == 2u) info.readsX2BeforeFirstCall = true;
+            if (ld->rt < 31u) {
+                if (ld->off == 0 && ld->rn < 31u && isThis[ld->rn]) {
+                    isVptr[ld->rt]     = true;
+                    isThis[ld->rt]     = false;
+                    loadedSlot[ld->rt] = -1;
+                } else if (ld->rn < 31u && isVptr[ld->rn] && (ld->off % 8) == 0
+                           && static_cast<size_t>(ld->off / 8) < rprSlotCount) {
+                    loadedSlot[ld->rt] = ld->off / 8;
+                    isVptr[ld->rt]     = false;
+                    isThis[ld->rt]     = false;
+                } else {
+                    isThis[ld->rt]     = false;
+                    isVptr[ld->rt]     = false;
+                    loadedSlot[ld->rt] = -1;
+                }
+            }
+            continue;
+        }
+        if (auto const add = decAddXUimm(w)) {
+            if (!seenCall && add->rn == 2u) info.readsX2BeforeFirstCall = true;
+            if (add->rd == 0u && add->rn < 31u && isThis[add->rn] && add->imm >= 0x40 && add->imm < 0x400) {
+                if (std::find(info.x0ThisAddOffs.begin(), info.x0ThisAddOffs.end(), add->imm)
+                    == info.x0ThisAddOffs.end()) {
+                    info.x0ThisAddOffs.push_back(add->imm);
+                }
+            }
+            if (add->rd < 31u) {
+                isThis[add->rd]     = false;
+                isVptr[add->rd]     = false;
+                loadedSlot[add->rd] = -1;
+            }
+            continue;
+        }
+        if (auto const st = decStrXUimm(w)) {
+            if (!seenCall && st->rt == 2u) info.readsX2BeforeFirstCall = true;
+        }
+    }
+    return info;
+}
+
 // Body is in the anonymous namespace reopened after the field table below. Declaring it here,
 // in this same namespace, makes the call bind to that body instead of an undefined external symbol.
 void logAnchorStats(AndroidGameAnchors const& anchors);
@@ -2411,6 +2729,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     static constexpr std::string_view kStrRenderChunkBuild     = "Render Chunk Build";
     static constexpr std::string_view kStrNoRendererFound =
         "No renderer found - have you set the entity's description:identifier correctly?";
+    static constexpr std::string_view kStrRprBindZts =
+        "NSt6__ndk110__function6__funcINS_6__bindIM13MinecraftGameKFR23IResourcePackRepositoryvEJPS3_EEENS_"
+        "9allocatorIS9_EEFS5_vEEE";
 
     auto const exactCache = img.findRodataCstrExactBatch({
         "14ClientInstance",
@@ -2455,6 +2776,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         "20ParticleSystemEngine",
         "20MinecraftScreenModel",
         "14LevelListCache",
+        "22ResourcePackRepository",
+        kStrRprBindZts,
         "16MovePlayerPacket",
         "15StartGamePacket",
         "16LevelChunkPacket",
@@ -2553,6 +2876,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     resolveRequired("ParticleSystemEngine", {"20ParticleSystemEngine"}, false);
     resolveRequired("MinecraftScreenModel", {"20MinecraftScreenModel"}, true);
     resolveRequired("LevelListCache", {"14LevelListCache"}, true);
+    resolveRequired("ResourcePackRepository", {"22ResourcePackRepository"}, false);
 
     // Concrete packets & dispatchers
     resolveRequired("MovePlayerPacket", {"16MovePlayerPacket"}, true);
@@ -2639,6 +2963,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     assignVt("ParticleSystemEngine", out.vtableParticleSystemEngine);
     assignVt("MinecraftScreenModel", out.vtableMinecraftScreenModel, &out.msmSlotCount);
     assignVt("LevelListCache", out.vtableLevelListCache, &out.llcSlotCount);
+    assignVt("ResourcePackRepository", out.vtableResourcePackRepository);
 
     static std::vector<uintptr_t> const kEmptySlots;
     auto                                getSlots = [&](char const* key) -> std::vector<uintptr_t> const& {
@@ -2849,7 +3174,13 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     appendVec(extraPreScope);
     appendVec(hitsLrcRender);
     appendVec(extraRenScope);
+    std::vector<uintptr_t> rprBindVts;
+    for (auto const& cand : img.resolvePrimaryVtable(kStrRprBindZts, &exactCache)) {
+        rprBindVts.push_back(cand.vtable);
+    }
+
     appendVec(emplaceVts);
+    appendVec(rprBindVts);
     if (out.vtableGuiData != 0) allXrefTargets.push_back(out.vtableGuiData);
 
     auto const xrefMap = img.findAdrpAddXrefsBatch(allXrefTargets, 16u);
@@ -8053,6 +8384,153 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
     }
 
+    // A5.6) ResourcePackRepository & accessors (optional)
+    {
+        if (!rprBindVts.empty() && !mgSlots.empty()) {
+            auto const bindXrefs   = collectXrefs(rprBindVts);
+            auto const mgSlotCands = resolveBindPmfVtableSlot(img, rprBindVts, bindXrefs, mgSlots.size());
+            if (mgSlotCands.size() == 1u) {
+                int const       slot = *mgSlotCands.begin();
+                uintptr_t const fn   = mgSlots[static_cast<size_t>(slot)];
+                if (img.isText(fn)) {
+                    out.mgGetResourcePackRepoSlot = slot;
+                    out.mgGetResourcePackRepoVa   = fn;
+                    auto const [ins2, cnt2]       = img.getInsns(fn, 2u);
+                    if (cnt2 == 2u && ins2[1] == kInsnRet) {
+                        if (auto const d0 = decLdrXUimm(ins2[0]); d0 && d0->rt == 0u && d0->rn == 0u) {
+                            out.mgResourcePackRepoOff = d0->off;
+                        }
+                    }
+                    if (out.mgResourcePackRepoOff < 0) {
+                        out.notes.push_back("MinecraftGame::mResourcePackRepository offset not decoded");
+                    }
+                }
+            } else {
+                out.notes.push_back(
+                    "MinecraftGame::getResourcePackRepository: expected 1 slot, got "
+                    + std::to_string(mgSlotCands.size())
+                );
+            }
+        } else {
+            out.notes.push_back("MinecraftGame::getResourcePackRepository: bind RTTI vtable absent");
+        }
+
+        if (out.mgGetResourcePackRepoSlot >= 0 && out.ciMinecraftGameOff >= 0 && !ciSlots.empty()) {
+            int32_t const    wantVoff = out.mgGetResourcePackRepoSlot * 8;
+            std::vector<int> ciCands;
+            for (size_t idx = 0u; idx < ciSlots.size(); ++idx) {
+                uintptr_t const fn = ciSlots[idx];
+                if (!img.isText(fn)) continue;
+                auto const [ins4, cnt4] = img.getInsns(fn, 4u);
+                if (cnt4 != 4u) continue;
+                auto const d0 = decLdrXUimm(ins4[0]);
+                auto const d1 = decLdrXUimm(ins4[1]);
+                auto const d2 = decLdrXUimm(ins4[2]);
+                auto const b3 = decBrBlr(ins4[3]);
+                if (d0 && d0->rt == 0u && d0->rn == 0u && d0->off == out.ciMinecraftGameOff && d1 && d1->rn == 0u
+                    && d1->off == 0 && d2 && d2->rn == d1->rt && d2->off == wantVoff && b3 && !b3->isBlr
+                    && b3->rn == d2->rt) {
+                    ciCands.push_back(static_cast<int>(idx));
+                }
+            }
+            if (ciCands.size() == 1u) {
+                out.ciGetResourcePackRepoSlot = ciCands[0];
+                out.ciGetResourcePackRepoVa   = ciSlots[static_cast<size_t>(ciCands[0])];
+            } else {
+                out.notes.push_back(
+                    "ClientInstance::getResourcePackRepository: expected 1 slot, got " + std::to_string(ciCands.size())
+                );
+            }
+        }
+
+        auto const& rprSlots = getSlots("ResourcePackRepository");
+        if (out.vtableResourcePackRepository != 0 && !rprSlots.empty()) {
+            std::vector<RprSlotInfo> slotInfos;
+            slotInfos.reserve(rprSlots.size());
+            std::unordered_map<int, std::vector<int>> tailCallers;
+            for (size_t s = 0u; s < rprSlots.size(); ++s) {
+                slotInfos.push_back(analyzeRprSlot(img, rprSlots[s], rprSlots.size()));
+                std::set<int> uniqBr(slotInfos.back().brSlots.begin(), slotInfos.back().brSlots.end());
+                for (int tgt : uniqBr) {
+                    tailCallers[tgt].push_back(static_cast<int>(s));
+                }
+            }
+
+            std::vector<int> refreshCands;
+            for (auto const& [tgtSlot, callers] : tailCallers) {
+                if (callers.size() < 2u) continue;
+                int smallSingleBlr = 0;
+                for (int cs : callers) {
+                    auto const& ci = slotInfos[static_cast<size_t>(cs)];
+                    if (ci.size > 0u && ci.size <= 0x48u && ci.blrSlots.size() == 1u) {
+                        ++smallSingleBlr;
+                    }
+                }
+                if (smallSingleBlr >= 2) {
+                    refreshCands.push_back(tgtSlot);
+                }
+            }
+
+            if (refreshCands.size() == 1u) {
+                out.rprRefreshPacksSlot = refreshCands[0];
+                out.rprRefreshPacksVa   = rprSlots[static_cast<size_t>(refreshCands[0])];
+
+                struct WorldPackPair {
+                    int     wrapperSlot  = -1;
+                    int     subSlot      = -1;
+                    int32_t worldPathOff = -1;
+                };
+                std::vector<WorldPackPair> worldPackCands;
+                for (int cs : tailCallers[out.rprRefreshPacksSlot]) {
+                    auto const& ci = slotInfos[static_cast<size_t>(cs)];
+                    if (ci.size == 0u || ci.size > 0x48u || ci.blrSlots.size() != 1u) continue;
+                    int const   subSlot = ci.blrSlots[0];
+                    auto const& si      = slotInfos[static_cast<size_t>(subSlot)];
+                    if (!si.readsX2BeforeFirstCall && si.x0ThisAddOffs.size() == 1u) {
+                        worldPackCands.push_back(WorldPackPair{cs, subSlot, si.x0ThisAddOffs[0]});
+                    }
+                }
+                if (worldPackCands.size() == 1u) {
+                    out.rprAddWorldResourcePacksSlot = worldPackCands[0].wrapperSlot;
+                    out.rprAddWorldResourcePacksVa   = rprSlots[static_cast<size_t>(worldPackCands[0].wrapperSlot)];
+                    out.rprAddWorldPackSourceSlot    = worldPackCands[0].subSlot;
+                    out.rprAddWorldPackSourceVa      = rprSlots[static_cast<size_t>(worldPackCands[0].subSlot)];
+                    out.rprCurrentWorldPathOff       = worldPackCands[0].worldPathOff;
+                } else {
+                    out.notes.push_back(
+                        "ResourcePackRepository::addWorldResourcePacks/addWorldPackSource: expected 1 pair, got "
+                        + std::to_string(worldPackCands.size())
+                    );
+                }
+            } else {
+                out.notes.push_back(
+                    "ResourcePackRepository::refreshPacks: expected 1 slot, got " + std::to_string(refreshCands.size())
+                );
+            }
+
+            if (out.rprCurrentWorldPathOff >= 0) {
+                std::vector<int> removeCands;
+                for (size_t s = 0u; s < slotInfos.size(); ++s) {
+                    auto const& si = slotInfos[s];
+                    if (si.hasAnyIndirectBranch || si.x0ThisAddOffs.size() < 2u) continue;
+                    if (std::find(si.x0ThisAddOffs.begin(), si.x0ThisAddOffs.end(), out.rprCurrentWorldPathOff)
+                        != si.x0ThisAddOffs.end()) {
+                        removeCands.push_back(static_cast<int>(s));
+                    }
+                }
+                if (removeCands.size() == 1u) {
+                    out.rprRemovePacksLoadedFromWorldSlot = removeCands[0];
+                    out.rprRemovePacksLoadedFromWorldVa   = rprSlots[static_cast<size_t>(removeCands[0])];
+                } else {
+                    out.notes.push_back(
+                        "ResourcePackRepository::removePacksLoadedFromWorld: expected 1 slot, got "
+                        + std::to_string(removeCands.size())
+                    );
+                }
+            }
+        }
+    }
+
     out.majorLine = detectMajorLine(out);
 
     auto const t1 = std::chrono::steady_clock::now();
@@ -8261,7 +8739,14 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(levelChunkDeserializeSubChunkVa)                                                                                 \
     X(levelChunkDeserializeBiomesVa)                                                                                   \
     X(levelChunkDeserializeBorderBlocksVa)                                                                             \
-    X(levelChunkGetSubChunkVa)
+    X(levelChunkGetSubChunkVa)                                                                                         \
+    X(mgGetResourcePackRepoVa)                                                                                         \
+    X(ciGetResourcePackRepoVa)                                                                                         \
+    X(vtableResourcePackRepository)                                                                                    \
+    X(rprRefreshPacksVa)                                                                                               \
+    X(rprAddWorldPackSourceVa)                                                                                         \
+    X(rprAddWorldResourcePacksVa)                                                                                      \
+    X(rprRemovePacksLoadedFromWorldVa)
 
 #define PLAYBACK_ANCHOR_SIG_FIELDS(X)                                                                                  \
     X(ciUpdateSlot)                                                                                                    \
@@ -8396,7 +8881,15 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(ssfEnabledOff)                                                                                                   \
     X(ssfStreamPauseSlot)                                                                                              \
     X(actorSpatialNetworkDataOff)                                                                                      \
-    X(subChunkStride)
+    X(subChunkStride)                                                                                                  \
+    X(mgGetResourcePackRepoSlot)                                                                                       \
+    X(mgResourcePackRepoOff)                                                                                           \
+    X(ciGetResourcePackRepoSlot)                                                                                       \
+    X(rprRefreshPacksSlot)                                                                                             \
+    X(rprAddWorldPackSourceSlot)                                                                                       \
+    X(rprCurrentWorldPathOff)                                                                                          \
+    X(rprAddWorldResourcePacksSlot)                                                                                    \
+    X(rprRemovePacksLoadedFromWorldSlot)
 
 struct AnchorRow {
     std::string_view name;
@@ -8558,6 +9051,15 @@ bool AndroidGameAnchors::hasSubChunkDirectHooks() const noexcept {
         && levelChunkGetSubChunkVa != 0 && subChunkStride > 0;
 }
 
+bool AndroidGameAnchors::hasResourcePackRepoHooks() const noexcept {
+    return mcpeFound && mgGetResourcePackRepoSlot >= 0 && mgGetResourcePackRepoVa != 0 && mgResourcePackRepoOff >= 0
+        && ciGetResourcePackRepoSlot >= 0 && ciGetResourcePackRepoVa != 0 && vtableResourcePackRepository != 0
+        && rprRefreshPacksSlot >= 0 && rprRefreshPacksVa != 0 && rprAddWorldPackSourceSlot >= 0
+        && rprAddWorldPackSourceVa != 0 && rprCurrentWorldPathOff >= 0 && rprAddWorldResourcePacksSlot >= 0
+        && rprAddWorldResourcePacksVa != 0 && rprRemovePacksLoadedFromWorldSlot >= 0
+        && rprRemovePacksLoadedFromWorldVa != 0;
+}
+
 std::string AndroidGameAnchors::toJson() const {
     std::ostringstream os;
     os << "{\n";
@@ -8582,6 +9084,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"hasFmodNrtHooks\": " << (hasFmodNrtHooks() ? "true" : "false") << ",\n";
     os << "  \"hasEntityRenderHooks\": " << (hasEntityRenderHooks() ? "true" : "false") << ",\n";
     os << "  \"hasSubChunkDirectHooks\": " << (hasSubChunkDirectHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasResourcePackRepoHooks\": " << (hasResourcePackRepoHooks() ? "true" : "false") << ",\n";
     os << "  \"optIdHideHud\": " << optIdHideHud << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
@@ -8619,7 +9122,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ContainerScreenController\": " << formatRvaHex(vtableContainerScreenController, loadBias) << ",\n";
     os << "    \"UIScene\": " << formatRvaHex(vtableUIScene, loadBias) << ",\n";
     os << "    \"ParticleEngine\": " << formatRvaHex(vtableParticleEngine, loadBias) << ",\n";
-    os << "    \"ParticleSystemEngine\": " << formatRvaHex(vtableParticleSystemEngine, loadBias) << "\n";
+    os << "    \"ParticleSystemEngine\": " << formatRvaHex(vtableParticleSystemEngine, loadBias) << ",\n";
+    os << "    \"ResourcePackRepository\": " << formatRvaHex(vtableResourcePackRepository, loadBias) << "\n";
     os << "  },\n";
     os << "  \"slots\": {\n";
     os << "    \"ciUpdate\": " << ciUpdateSlot << ",\n";
@@ -8694,7 +9198,13 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ciSetThrottling\": " << ciSetThrottlingSlot << ",\n";
     os << "    \"ssfUpdateThunk\": " << ssfUpdateThunkSlot << ",\n";
     os << "    \"ssfUpdate\": " << ssfUpdateSlot << ",\n";
-    os << "    \"ssfStreamPause\": " << ssfStreamPauseSlot << "\n";
+    os << "    \"ssfStreamPause\": " << ssfStreamPauseSlot << ",\n";
+    os << "    \"mgGetResourcePackRepo\": " << mgGetResourcePackRepoSlot << ",\n";
+    os << "    \"ciGetResourcePackRepo\": " << ciGetResourcePackRepoSlot << ",\n";
+    os << "    \"rprRefreshPacks\": " << rprRefreshPacksSlot << ",\n";
+    os << "    \"rprAddWorldPackSource\": " << rprAddWorldPackSourceSlot << ",\n";
+    os << "    \"rprAddWorldResourcePacks\": " << rprAddWorldResourcePacksSlot << ",\n";
+    os << "    \"rprRemovePacksLoadedFromWorld\": " << rprRemovePacksLoadedFromWorldSlot << "\n";
     os << "  },\n";
     os << "  \"offsets\": {\n";
     os << "    \"ciMinecraftOff\": " << formatSignedHex(ciMinecraftOff) << ",\n";
@@ -8741,7 +9251,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ssfFmodSystemOff\": " << formatSignedHex(ssfFmodSystemOff) << ",\n";
     os << "    \"ssfEnabledOff\": " << formatSignedHex(ssfEnabledOff) << ",\n";
     os << "    \"actorSpatialNetworkDataOff\": " << formatSignedHex(actorSpatialNetworkDataOff) << ",\n";
-    os << "    \"subChunkStride\": " << formatSignedHex(subChunkStride) << "\n";
+    os << "    \"subChunkStride\": " << formatSignedHex(subChunkStride) << ",\n";
+    os << "    \"mgResourcePackRepoOff\": " << formatSignedHex(mgResourcePackRepoOff) << ",\n";
+    os << "    \"rprCurrentWorldPathOff\": " << formatSignedHex(rprCurrentWorldPathOff) << "\n";
     os << "  },\n";
     os << "  \"rvas\": {\n";
     os << "    \"serverLevelSubTick\": " << formatRvaHex(serverLevelSubTickVa, loadBias) << ",\n";
@@ -8815,6 +9327,12 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"levelChunkDeserializeBorderBlocks\": " << formatRvaHex(levelChunkDeserializeBorderBlocksVa, loadBias)
        << ",\n";
     os << "    \"levelChunkGetSubChunk\": " << formatRvaHex(levelChunkGetSubChunkVa, loadBias) << ",\n";
+    os << "    \"mgGetResourcePackRepo\": " << formatRvaHex(mgGetResourcePackRepoVa, loadBias) << ",\n";
+    os << "    \"ciGetResourcePackRepo\": " << formatRvaHex(ciGetResourcePackRepoVa, loadBias) << ",\n";
+    os << "    \"rprRefreshPacks\": " << formatRvaHex(rprRefreshPacksVa, loadBias) << ",\n";
+    os << "    \"rprAddWorldPackSource\": " << formatRvaHex(rprAddWorldPackSourceVa, loadBias) << ",\n";
+    os << "    \"rprAddWorldResourcePacks\": " << formatRvaHex(rprAddWorldResourcePacksVa, loadBias) << ",\n";
+    os << "    \"rprRemovePacksLoadedFromWorld\": " << formatRvaHex(rprRemovePacksLoadedFromWorldVa, loadBias) << ",\n";
     os << "    \"containerIsStillValid\": [";
     for (size_t i = 0; i < containerIsStillValidVas.size(); ++i) {
         if (i > 0) os << ", ";

@@ -444,6 +444,23 @@ struct AndroidGameAnchors {
     uintptr_t levelChunkGetSubChunkVa             = 0;
     int32_t   subChunkStride                      = -1;
 
+    // ResourcePackRepository anchors (A5.6, optional)
+    int       mgGetResourcePackRepoSlot         = -1;
+    uintptr_t mgGetResourcePackRepoVa           = 0;
+    int32_t   mgResourcePackRepoOff             = -1;
+    int       ciGetResourcePackRepoSlot         = -1;
+    uintptr_t ciGetResourcePackRepoVa           = 0;
+    uintptr_t vtableResourcePackRepository      = 0;
+    int       rprRefreshPacksSlot               = -1;
+    uintptr_t rprRefreshPacksVa                 = 0;
+    int       rprAddWorldPackSourceSlot         = -1;
+    uintptr_t rprAddWorldPackSourceVa           = 0;
+    int32_t   rprCurrentWorldPathOff            = -1;
+    int       rprAddWorldResourcePacksSlot      = -1;
+    uintptr_t rprAddWorldResourcePacksVa        = 0;
+    int       rprRemovePacksLoadedFromWorldSlot = -1;
+    uintptr_t rprRemovePacksLoadedFromWorldVa   = 0;
+
     // Diagnostics
     std::vector<std::string> errors;
     std::vector<std::string> notes;
@@ -462,6 +479,7 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool        hasFmodNrtHooks() const noexcept;
     [[nodiscard]] bool        hasEntityRenderHooks() const noexcept;
     [[nodiscard]] bool        hasSubChunkDirectHooks() const noexcept;
+    [[nodiscard]] bool        hasResourcePackRepoHooks() const noexcept;
     [[nodiscard]] std::string toJson() const;
     [[nodiscard]] std::string summaryString() const;
 };
