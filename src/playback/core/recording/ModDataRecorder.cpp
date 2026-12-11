@@ -35,6 +35,9 @@ bool ModDataRecorder::record(
         ModStateBaselineKey   baselineKey{std::string(channelName), isLocalPlayer, storedActorId};
         ModStateBaselineValue baselineValue{version, std::vector<uint8_t>(payload.begin(), payload.end())};
         mStateBaselines.insert_or_assign(std::move(baselineKey), std::move(baselineValue));
+        if (!mChunkOpen) {
+            return true;
+        }
     }
 
     if (mPendingRecords.size() >= kMaxPendingRecordsPerTick) {
@@ -48,6 +51,16 @@ bool ModDataRecorder::record(
     rec.payload.assign(payload.begin(), payload.end());
     mPendingRecords.push_back(std::move(rec));
     return true;
+}
+
+void ModDataRecorder::notifyChunkOpened() {
+    std::scoped_lock lock(mMutex);
+    mChunkOpen = true;
+}
+
+void ModDataRecorder::notifyChunkClosed() {
+    std::scoped_lock lock(mMutex);
+    mChunkOpen = false;
 }
 
 void ModDataRecorder::resetChunkDictionary() {
@@ -113,6 +126,7 @@ ModDataRecorder::FlushedModBatch ModDataRecorder::takePendingBatch() {
 
 void ModDataRecorder::clear() {
     std::scoped_lock lock(mMutex);
+    mChunkOpen = false;
     mStateBaselines.clear();
     mChunkChannelIds.clear();
     mNextChunkChannelId = 1;

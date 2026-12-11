@@ -606,8 +606,19 @@ void RecordingEngine::recordMemorySound(
     if (mState.load(std::memory_order_acquire) != State::Recording) {
         return;
     }
-    mMemorySounds
-        .record(soundName, data, dataSize, is3D, minDistance, maxDistance, volume, pitch, useLegacyMaxDistance, isTTS);
+    mMemorySounds.record(
+        soundName,
+        data,
+        dataSize,
+        is3D,
+        minDistance,
+        maxDistance,
+        volume,
+        pitch,
+        useLegacyMaxDistance,
+        isTTS,
+        [this]() { return mState.load(std::memory_order_acquire) == State::Recording; }
+    );
 }
 
 bool RecordingEngine::recordModData(
@@ -1250,6 +1261,7 @@ bool RecordingEngine::writeSnapshotBundleLocked(ports::RecordingSnapshotBundle& 
         return false;
     }
 
+    mModData.notifyChunkOpened();
     mModData.resetChunkDictionary();
     auto baselineBatch = mModData.buildSnapshotBaselines();
     if (!baselineBatch.dictEntries.empty()) {
@@ -1526,6 +1538,7 @@ bool RecordingEngine::finishCurrentChunkLocked(bool close) {
     mOpenChunkHasData              = false;
     mCurrentChunkForcePlaySnapshot = false;
     mHasOpenChunk.store(false, std::memory_order_release);
+    mModData.notifyChunkClosed();
 
     if (!close) {
         mNeedsInitialSnapshot.store(true, std::memory_order_release);
@@ -1562,6 +1575,7 @@ void RecordingEngine::resetActiveRecordingStateLocked() {
     mState.store(State::Idle, std::memory_order_release);
     mNeedsInitialSnapshot.store(true, std::memory_order_release);
     mHasOpenChunk.store(false, std::memory_order_release);
+    mModData.notifyChunkClosed();
     mDimensionTransitionPending.store(false, std::memory_order_release);
     mDimensionTransitionTargetId.store(0, std::memory_order_release);
     mThumbnailCaptureRequested.store(false, std::memory_order_release);

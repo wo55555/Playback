@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string_view>
 #include <unordered_set>
@@ -26,16 +27,17 @@ public:
     MemorySoundRecorder& operator=(MemorySoundRecorder&&)      = delete;
 
     void record(
-        std::string_view soundName,
-        char const*      data,
-        size_t           dataSize,
-        bool             is3D,
-        float            minDistance,
-        float            maxDistance,
-        float            volume,
-        float            pitch,
-        bool             useLegacyMaxDistance,
-        bool             isTTS
+        std::string_view             soundName,
+        char const*                  data,
+        size_t                       dataSize,
+        bool                         is3D,
+        float                        minDistance,
+        float                        maxDistance,
+        float                        volume,
+        float                        pitch,
+        bool                         useLegacyMaxDistance,
+        bool                         isTTS,
+        std::function<bool()> const& stillRecording = []() { return true; }
     );
 
     [[nodiscard]] std::vector<core::format::AsyncArchiveWriter::MemorySoundEvent> takePending();

@@ -10,9 +10,11 @@
 #include "playback/core/recording/RecordingNaming.h"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <string>
 #include <vector>
@@ -34,6 +36,7 @@ TEST(ModDataRecorderTest, RecordsStateAndEventChannelsWithSequentialChunkIds) {
     constexpr int64_t            kRemoteActorRuntimeId = 200;
 
     // Act
+    recorder.notifyChunkOpened();
     EXPECT_TRUE(recorder.record(
         "mod:state",
         ModDataRecorder::kChannelKindState,
@@ -42,7 +45,7 @@ TEST(ModDataRecorderTest, RecordsStateAndEventChannelsWithSequentialChunkIds) {
         kLocalPlayerRuntimeId,
         statePayload1
     ));
-    EXPECT_TRUE(recorder.record("mod:event", 0u, 2u, kRemoteActorRuntimeId, kLocalPlayerRuntimeId, eventPayload));
+    EXPECT_TRUE(recorder.record("mod:event", 1u, 2u, kRemoteActorRuntimeId, kLocalPlayerRuntimeId, eventPayload));
     EXPECT_TRUE(recorder.record(
         "mod:state",
         ModDataRecorder::kChannelKindState,
@@ -66,12 +69,12 @@ TEST(ModDataRecorderTest, RecordsStateAndEventChannelsWithSequentialChunkIds) {
     // Assert
     ASSERT_EQ(batch1.dictEntries.size(), 2u);
     EXPECT_EQ(batch1.dictEntries[0].channelId, 1u);
-    EXPECT_EQ(batch1.dictEntries[0].kind, 1u);
+    EXPECT_EQ(batch1.dictEntries[0].kind, 0u);
     EXPECT_EQ(batch1.dictEntries[0].version, 1u);
     EXPECT_EQ(batch1.dictEntries[0].name, "mod:state");
 
     EXPECT_EQ(batch1.dictEntries[1].channelId, 2u);
-    EXPECT_EQ(batch1.dictEntries[1].kind, 0u);
+    EXPECT_EQ(batch1.dictEntries[1].kind, 1u);
     EXPECT_EQ(batch1.dictEntries[1].version, 2u);
     EXPECT_EQ(batch1.dictEntries[1].name, "mod:event");
 
@@ -104,9 +107,10 @@ TEST(ModDataRecorderTest, UpsertsStateBaselinesAndReemitsAfterReset) {
     std::array<uint8_t, 2> const v2Payload{20u, 21u};
     std::array<uint8_t, 1> const eventPayload{99u};
 
+    recorder.notifyChunkOpened();
     EXPECT_TRUE(recorder.record("mod:hp", ModDataRecorder::kChannelKindState, 1u, 10, 10, v1Payload));
     EXPECT_TRUE(recorder.record("mod:hp", ModDataRecorder::kChannelKindState, 2u, 10, 10, v2Payload));
-    EXPECT_TRUE(recorder.record("mod:fx", 0u, 1u, 10, 10, eventPayload));
+    EXPECT_TRUE(recorder.record("mod:fx", 1u, 1u, 10, 10, eventPayload));
     (void)recorder.takePendingBatch();
 
     // Act
@@ -116,7 +120,7 @@ TEST(ModDataRecorderTest, UpsertsStateBaselinesAndReemitsAfterReset) {
     // Assert
     ASSERT_EQ(snapshot.dictEntries.size(), 1u);
     EXPECT_EQ(snapshot.dictEntries[0].channelId, 1u);
-    EXPECT_EQ(snapshot.dictEntries[0].kind, 1u);
+    EXPECT_EQ(snapshot.dictEntries[0].kind, 0u);
     EXPECT_EQ(snapshot.dictEntries[0].version, 2u);
     EXPECT_EQ(snapshot.dictEntries[0].name, "mod:hp");
 
@@ -129,6 +133,53 @@ TEST(ModDataRecorderTest, UpsertsStateBaselinesAndReemitsAfterReset) {
     recorder.clear();
     EXPECT_TRUE(recorder.buildSnapshotBaselines().entries.empty());
     EXPECT_TRUE(recorder.takePendingBatch().entries.empty());
+}
+
+TEST(ModDataRecorderTest, StoresPreSnapshotStateAsBaselineOnly) {
+    // Arrange
+    ModDataRecorder              recorder;
+    std::array<uint8_t, 2> const earlyState{7u, 8u};
+    std::array<uint8_t, 1> const laterState{9u};
+    std::array<uint8_t, 1> const eventPayload{4u};
+
+    // Act: state recorded before any chunk is open is retained only as the next baseline.
+    EXPECT_TRUE(recorder.record("mod:hp", 0u, 1u, 10, 10, earlyState));
+    EXPECT_TRUE(recorder.record("mod:fx", 1u, 1u, 10, 10, eventPayload));
+    auto const beforeOpen = recorder.takePendingBatch();
+
+    recorder.resetChunkDictionary();
+    auto const firstSnapshot = recorder.buildSnapshotBaselines();
+
+    recorder.notifyChunkOpened();
+    EXPECT_TRUE(recorder.record("mod:hp", 0u, 2u, 10, 10, laterState));
+    auto const duringChunk = recorder.takePendingBatch();
+
+    recorder.notifyChunkClosed();
+    recorder.resetChunkDictionary();
+    auto const nextSnapshot = recorder.buildSnapshotBaselines();
+
+    // Assert
+    ASSERT_EQ(beforeOpen.dictEntries.size(), 1u);
+    EXPECT_EQ(beforeOpen.dictEntries[0].kind, 1u);
+    EXPECT_EQ(beforeOpen.dictEntries[0].name, "mod:fx");
+    ASSERT_EQ(beforeOpen.entries.size(), 1u);
+    EXPECT_EQ(beforeOpen.entries[0].payload, (std::vector<uint8_t>{4u}));
+
+    ASSERT_EQ(firstSnapshot.dictEntries.size(), 1u);
+    EXPECT_EQ(firstSnapshot.dictEntries[0].kind, 0u);
+    EXPECT_EQ(firstSnapshot.dictEntries[0].version, 1u);
+    EXPECT_EQ(firstSnapshot.dictEntries[0].name, "mod:hp");
+    ASSERT_EQ(firstSnapshot.entries.size(), 1u);
+    EXPECT_EQ(firstSnapshot.entries[0].payload, (std::vector<uint8_t>{7u, 8u}));
+
+    ASSERT_EQ(duringChunk.entries.size(), 1u);
+    EXPECT_EQ(duringChunk.dictEntries[0].kind, 0u);
+    EXPECT_EQ(duringChunk.entries[0].payload, (std::vector<uint8_t>{9u}));
+
+    ASSERT_EQ(nextSnapshot.entries.size(), 1u);
+    EXPECT_EQ(nextSnapshot.dictEntries[0].kind, 0u);
+    EXPECT_EQ(nextSnapshot.dictEntries[0].version, 2u);
+    EXPECT_EQ(nextSnapshot.entries[0].payload, (std::vector<uint8_t>{9u}));
 }
 
 TEST(ModDataRecorderTest, RejectsInvalidNamesKindsAndPayloads) {
@@ -144,6 +195,7 @@ TEST(ModDataRecorderTest, RejectsInvalidNamesKindsAndPayloads) {
     EXPECT_FALSE(recorder.record(oversizedName, 0u, 1u, 1, 1, smallPayload));
     EXPECT_FALSE(recorder.record("mod:badkind", core::format::MaxModChannelKind + 1u, 1u, 1, 1, smallPayload));
     EXPECT_FALSE(recorder.record("mod:big", 0u, 1u, 1, 1, oversizedPayload));
+    recorder.notifyChunkOpened();
     EXPECT_TRUE(recorder.record(maxName, 0u, 1u, 1, 1, smallPayload));
     EXPECT_EQ(recorder.takePendingBatch().entries.size(), 1u);
 }
@@ -178,6 +230,30 @@ TEST(MemorySoundRecorderTest, DeduplicatesIdenticalBlobsByContentHash) {
     EXPECT_TRUE(events[1].isTTS);
 
     EXPECT_TRUE(recorder.takePending().empty());
+}
+
+TEST(MemorySoundRecorderTest, DropsClipWhenRecordingStopsUnderTheLock) {
+    // Arrange
+    MemorySoundRecorder recorder;
+    std::string const   blob = "RIFFdata1234";
+    std::atomic<bool>   recording{true};
+
+    // Act: the stop decision is observed after the recorder lock is held.
+    recorder
+        .record("sound.stop", blob.data(), blob.size(), false, 0.0f, 0.0f, 1.0f, 1.0f, false, false, [&recording]() {
+            recording.store(false, std::memory_order_release);
+            return false;
+        });
+    recorder.record("sound.keep", blob.data(), blob.size(), false, 0.0f, 0.0f, 1.0f, 1.0f, false, false, []() {
+        return true;
+    });
+    auto const events = recorder.takePending();
+
+    // Assert
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].soundName, "sound.keep");
+    EXPECT_EQ(events[0].blob, blob);
+    EXPECT_FALSE(recording.load(std::memory_order_acquire));
 }
 
 TEST(MemorySoundRecorderTest, AssignsDistinctHashesAndClearResetsHistory) {

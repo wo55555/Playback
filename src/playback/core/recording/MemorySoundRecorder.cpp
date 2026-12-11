@@ -26,16 +26,17 @@ namespace {
 } // namespace
 
 void MemorySoundRecorder::record(
-    std::string_view soundName,
-    char const*      data,
-    size_t           dataSize,
-    bool             is3D,
-    float            minDistance,
-    float            maxDistance,
-    float            volume,
-    float            pitch,
-    bool             useLegacyMaxDistance,
-    bool             isTTS
+    std::string_view             soundName,
+    char const*                  data,
+    size_t                       dataSize,
+    bool                         is3D,
+    float                        minDistance,
+    float                        maxDistance,
+    float                        volume,
+    float                        pitch,
+    bool                         useLegacyMaxDistance,
+    bool                         isTTS,
+    std::function<bool()> const& stillRecording
 ) {
     if (data == nullptr || dataSize == 0) {
         return;
@@ -47,6 +48,9 @@ void MemorySoundRecorder::record(
     }
 
     std::scoped_lock lock(mMutex);
+    if (!stillRecording()) {
+        return;
+    }
     if (mPending.size() >= kMaxPendingSoundsPerTick) {
         return;
     }

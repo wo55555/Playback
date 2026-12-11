@@ -20,7 +20,7 @@ public:
     static constexpr std::size_t kMaxChannelNameLength     = 256;
     static constexpr std::size_t kMaxPayloadSize           = 65536;
     static constexpr std::size_t kMaxPendingRecordsPerTick = 8192;
-    static constexpr uint32_t    kChannelKindState         = 1;
+    static constexpr uint32_t    kChannelKindState         = 0;
 
     struct FlushedModBatch {
         std::vector<core::format::ModChannelDictEntry> dictEntries;
@@ -36,6 +36,8 @@ public:
         std::span<uint8_t const> payload
     );
 
+    void                          notifyChunkOpened();
+    void                          notifyChunkClosed();
     void                          resetChunkDictionary();
     [[nodiscard]] FlushedModBatch buildSnapshotBaselines();
     [[nodiscard]] FlushedModBatch takePendingBatch();
@@ -92,6 +94,7 @@ private:
     resolveChannelIdLocked(ModChannelKey const& key, std::vector<core::format::ModChannelDictEntry>& dictEntries);
 
     std::mutex                                                                              mMutex;
+    bool                                                                                    mChunkOpen{false};
     std::unordered_map<ModStateBaselineKey, ModStateBaselineValue, ModStateBaselineKeyHash> mStateBaselines;
     std::unordered_map<ModChannelKey, uint16_t, ModChannelKeyHash>                          mChunkChannelIds;
     uint16_t                                                                                mNextChunkChannelId{1};
