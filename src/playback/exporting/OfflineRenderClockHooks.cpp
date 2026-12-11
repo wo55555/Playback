@@ -1,7 +1,7 @@
 ﻿#include "OfflineRenderClockHooks.h"
 
 #include "ExportActivity.h"
-#include "OfflineRenderRetryPolicy.h"
+#include "OfflineRenderClockState.h"
 #include "OfflineRenderTimeHooks.h"
 #include "playback/editor/ReplayUI.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
@@ -26,47 +26,16 @@
 #endif
 #include "mc/util/Timer.h"
 
-#include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <utility>
 
 namespace playback::exporting {
 
 namespace {
-
-struct ActiveClockSample {
-    OfflineRenderClockToken                     token;
-    OfflineRenderClockSample                    sample;
-    keyframe::CameraTimelineRenderContextHandle cameraContext;
-    std::chrono::steady_clock::time_point       renderReturnedAt;
-    std::chrono::steady_clock::time_point       sceneRetryStartedAt;
-    uint64_t                                    captureGeneration{};
-    uint64_t                                    renderSerial{};
-    uint64_t                                    rendersStarted{};
-    uint32_t                                    gameRenderOrdinal{};
-    uint32_t                                    sceneRetries{};
-    bool                                        captureArmed{};
-    bool                                        claimed{};
-    bool                                        renderReady{};
-    bool                                        cameraRequired{};
-    bool                                        entityApplied{};
-    bool                                        renderReturned{};
-    bool                                        cameraApplicationFailureLogged{};
-};
-
-struct AcquiredClockSample {
-    OfflineRenderClockToken                     token;
-    OfflineRenderClockSample                    sample;
-    keyframe::CameraTimelineRenderContextHandle cameraContext;
-    uint64_t                                    renderSerial{};
-    bool                                        firstRender{};
-};
 
 struct ActiveRenderSample {
     OfflineRenderClockToken token;
@@ -78,12 +47,7 @@ std::atomic_bool                               gHookInstalled{false};
 std::atomic_bool                               gOfflineFlagMismatchLogged{false};
 std::atomic_bool                               gInitialCameraSampleLogged{false};
 std::atomic_bool                               gMissingCameraSampleLogged{false};
-std::mutex                                     gClockMutex;
-std::optional<ActiveClockSample>               gActiveSample;
-// Guarded by gClockMutex: what the last render drew, for the frames that have no step of their own.
-std::optional<AcquiredClockSample>             gLastRenderedSample;
-uint64_t                                       gNextTokenId{1};
-uint64_t                                       gNextRenderSerial{1};
+OfflineRenderClockState                        gClockState;
 thread_local std::optional<ActiveRenderSample> gRenderSample;
 
 // The timer handed to updateGraphics is the one whose ticks the client loop runs on 26.10..26.50.
@@ -92,15 +56,8 @@ std::atomic<Timer const*> gSimTimer{nullptr};
 // Timer::advanceTime instead.
 thread_local bool tTickGrantPending{false};
 
-// Guarded by gClockMutex; reset per export.
-OfflineRenderRetryPolicy gSceneRetryPolicy;
-
 void reportSceneRetries() {
-    OfflineRenderRetrySummary summary;
-    {
-        std::scoped_lock lock(gClockMutex);
-        summary = gSceneRetryPolicy.takeSummaryAndReset();
-    }
+    auto const summary = gClockState.takeRetrySummaryAndReset();
     if (summary.framesRetried == 0) return;
     ports::logDebug(
         "Offline scene retries: frames={}, early={}, lost={}, worstFrame(frame={}, retries={}, ms={})",
@@ -220,81 +177,25 @@ private:
     float  mSteppingTick;
 };
 
-std::optional<AcquiredClockSample> acquireClockSampleForRender() {
-    std::scoped_lock lock(gClockMutex);
-    if (!gActiveSample) return std::nullopt;
-    if (gActiveSample->captureGeneration != 0 && !gActiveSample->captureArmed) return std::nullopt;
-    // A capture-carrying sample renders once because that render is captured; one without a capture repeats until
-    // released.
-    if (gActiveSample->captureGeneration != 0 && gActiveSample->claimed && gActiveSample->renderReturned)
-        return std::nullopt;
+std::optional<AcquiredClockSample> acquireClockSampleForRender() { return gClockState.acquireForRender(); }
 
-    bool const firstRender                        = gActiveSample->rendersStarted++ == 0;
-    gActiveSample->claimed                        = true;
-    gActiveSample->renderSerial                   = gNextRenderSerial++;
-    gActiveSample->gameRenderOrdinal              = 0;
-    gActiveSample->renderReady                    = false;
-    gActiveSample->entityApplied                  = false;
-    gActiveSample->renderReturned                 = false;
-    gActiveSample->cameraApplicationFailureLogged = false;
-    if (gNextRenderSerial == 0) ++gNextRenderSerial;
-    AcquiredClockSample acquired{
-        gActiveSample->token,
-        gActiveSample->sample,
-        gActiveSample->cameraContext,
-        gActiveSample->renderSerial,
-        firstRender,
-    };
-    if (!firstRender) {
-        acquired.sample.deltaTicks = 0.0f;
-        acquired.sample.wholeTicks = 0;
-    }
-    gLastRenderedSample = acquired;
-    return acquired;
-}
+std::optional<AcquiredClockSample> acquireRedrawOfLastRender() { return gClockState.acquireRedrawOfLastRender(); }
 
-// The last render again, at the same instant. It carries no serial, so nothing takes it for a render of the step that
-// is published now.
-std::optional<AcquiredClockSample> acquireRedrawOfLastRender() {
-    std::scoped_lock lock(gClockMutex);
-    if (!gLastRenderedSample) return std::nullopt;
-    auto redraw              = *gLastRenderedSample;
-    redraw.sample.kind       = OfflineRenderClockKind::KeepAlive;
-    redraw.sample.deltaTicks = 0.0f;
-    redraw.sample.wholeTicks = 0;
-    redraw.renderSerial      = 0;
-    redraw.firstRender       = false;
-    return redraw;
-}
-
-void forgetLastRender() {
-    std::scoped_lock lock(gClockMutex);
-    gLastRenderedSample.reset();
-}
+void forgetLastRender() { gClockState.forgetLastRender(); }
 
 void completeClockSample(OfflineRenderClockToken token, uint64_t renderSerial, bool entityApplied) {
-    std::scoped_lock lock(gClockMutex);
-    if (!gActiveSample || gActiveSample->token.id != token.id || gActiveSample->renderSerial != renderSerial) return;
-    gActiveSample->entityApplied    = entityApplied;
-    gActiveSample->renderReturned   = true;
-    gActiveSample->renderReturnedAt = std::chrono::steady_clock::now();
-    if (gActiveSample->captureGeneration != 0) {
-        (void)permitOfflineRenderSceneSample(gActiveSample->captureGeneration);
+    if (auto const captureGeneration =
+            gClockState.completeRender(token, renderSerial, entityApplied, std::chrono::steady_clock::now())) {
+        (void)permitOfflineRenderSceneSample(*captureGeneration);
     }
 }
 
 void markClockSampleRenderReady(OfflineRenderClockToken token, uint64_t renderSerial, bool ready) {
-    std::scoped_lock lock(gClockMutex);
-    if (!gActiveSample || gActiveSample->token.id != token.id || gActiveSample->renderSerial != renderSerial) return;
-    gActiveSample->renderReady = ready;
+    (void)gClockState.markRenderReady(token, renderSerial, ready);
 }
 
 void recordGameRenderStart(OfflineRenderClockToken token, uint64_t renderSerial, uint32_t ordinal) {
-    std::scoped_lock lock(gClockMutex);
-    if (!gActiveSample || gActiveSample->token.id != token.id || gActiveSample->renderSerial != renderSerial) {
-        return;
-    }
-    gActiveSample->gameRenderOrdinal = ordinal;
+    (void)gClockState.recordGameRenderStart(token, renderSerial, ordinal);
 }
 
 LL_TYPE_INSTANCE_HOOK(
@@ -539,32 +440,30 @@ publishOfflineRenderClockSample(OfflineRenderClockSample sample, OfflineRenderCl
     }
     auto const cameraAppliedFlag =
         cameraSample ? std::make_shared<std::atomic_bool>(false) : keyframe::CameraTimelineAppliedFlag{};
-    {
-        std::scoped_lock lock(gClockMutex);
-        if (!gHookInstalled.load(std::memory_order_relaxed)) return OfflineRenderClockPublishResult::Unavailable;
-        if (gActiveSample) return OfflineRenderClockPublishResult::Busy;
-
-        token.id = gNextTokenId++;
-        if (gNextTokenId == 0) ++gNextTokenId;
-
-        auto const cameraContext = keyframe::publishCameraTimelineRenderContext(
-            keyframe::CameraTimelineRenderContext{
-                sample.replayTime,
-                keyframe::CameraTimelineSource::Export,
-                token.id,
-                cameraSample,
-                cameraAppliedFlag,
-                sample.frameIndex,
-            }
-        );
-        ActiveClockSample active{};
-        active.token             = token;
-        active.sample            = sample;
-        active.cameraContext     = cameraContext;
-        active.captureGeneration = captureSample ? beginOfflineRenderSceneSample() : 0;
-        active.cameraRequired    = cameraSample.has_value();
-        gActiveSample            = std::move(active);
-    }
+    auto const publishResult = gClockState.publishWithSetup(
+        sample,
+        cameraSample.has_value(),
+        std::chrono::steady_clock::now(),
+        token,
+        [] { return gHookInstalled.load(std::memory_order_relaxed); },
+        [&](OfflineRenderClockToken allocatedToken) {
+            auto const cameraContext = keyframe::publishCameraTimelineRenderContext(
+                keyframe::CameraTimelineRenderContext{
+                    sample.replayTime,
+                    keyframe::CameraTimelineSource::Export,
+                    allocatedToken.id,
+                    cameraSample,
+                    cameraAppliedFlag,
+                    sample.frameIndex,
+                }
+            );
+            return OfflineRenderClockPublishSetup{
+                .cameraContext     = cameraContext,
+                .captureGeneration = captureSample ? beginOfflineRenderSceneSample() : 0,
+            };
+        }
+    );
+    if (publishResult != OfflineRenderClockPublishResult::Published) return publishResult;
     bool const logSample  = cameraSample && !gInitialCameraSampleLogged.exchange(true, std::memory_order_acq_rel);
     bool const logMissing = !cameraSample && !gMissingCameraSampleLogged.exchange(true, std::memory_order_acq_rel);
     if (logSample || logMissing) {
@@ -599,127 +498,68 @@ publishOfflineRenderClockSample(OfflineRenderClockSample sample, OfflineRenderCl
     return OfflineRenderClockPublishResult::Published;
 }
 
-void markOfflineRenderClockCaptureArmed(OfflineRenderClockToken token) {
-    std::scoped_lock lock(gClockMutex);
-    if (gActiveSample && gActiveSample->token.id == token.id && gActiveSample->captureGeneration != 0) {
-        gActiveSample->captureArmed = true;
-    }
-}
+void markOfflineRenderClockCaptureArmed(OfflineRenderClockToken token) { (void)gClockState.markCaptureArmed(token); }
 
 bool retryMissedOfflineRenderScene(OfflineRenderClockToken token) {
     if (!token) return false;
-    uint64_t                   frameIndex{};
-    uint32_t                   overlays{};
-    OfflineRenderRetryDecision decision{};
-    {
-        std::scoped_lock lock(gClockMutex);
-        if (!gActiveSample || gActiveSample->token.id != token.id) return false;
-        auto& active = *gActiveSample;
-        if (active.captureGeneration == 0 || !active.captureArmed || !active.renderReturned
-            || !isOfflineRenderScenePending(active.captureGeneration)) {
-            return false;
-        }
-        auto const now   = std::chrono::steady_clock::now();
-        bool const early = wasOfflineRenderSceneMissed(active.captureGeneration);
-        overlays         = offlineRenderOverlaySubmitsAfterPermit(active.captureGeneration);
-        decision         = gSceneRetryPolicy.evaluateAndRecordRetry(
-            now,
-            active.renderReturnedAt,
-            active.sceneRetryStartedAt,
-            active.sceneRetries,
-            early,
-            overlays
-        );
-        if (!decision.shouldRetry) return false;
-
-        active.captureGeneration = beginOfflineRenderSceneSample();
-        active.claimed           = false;
-        active.renderReady       = false;
-        active.entityApplied     = false;
-        active.renderReturned    = false;
-        if (active.cameraContext && active.cameraContext->appliedFlag) {
-            active.cameraContext->appliedFlag->store(false, std::memory_order_release);
-        }
-        frameIndex = active.sample.frameIndex;
-    }
+    auto const result = gClockState.evaluateAndBeginRetryWithProbe(
+        token,
+        std::chrono::steady_clock::now(),
+        [](uint64_t captureGeneration) {
+            return OfflineRenderSceneRetryProbe{
+                .pending             = isOfflineRenderScenePending(captureGeneration),
+                .early               = wasOfflineRenderSceneMissed(captureGeneration),
+                .overlaysAfterPermit = offlineRenderOverlaySubmitsAfterPermit(captureGeneration),
+            };
+        },
+        [] { return beginOfflineRenderSceneSample(); }
+    );
+    if (!result.retry.shouldRetry) return false;
     // Fast retries can run hundreds of times during a long stall.
-    if (decision.attempt <= 3 || decision.attempt % 100 == 0) {
+    if (result.retry.attempt <= 3 || result.retry.attempt % 100 == 0) {
         ports::logDebug(
             "Offline scene sample missed; re-rendering (frame={}, attempt={}, reason={}, waitedMs={}, overlays={}, "
             "retryingMs={})",
-            frameIndex,
-            decision.attempt,
-            decision.early ? "early-submit" : "no-scene-after-render",
-            decision.waitedMs,
-            overlays,
-            decision.retryingMs
+            result.frameIndex,
+            result.retry.attempt,
+            result.retry.early ? "early-submit" : "no-scene-after-render",
+            result.retry.waitedMs,
+            result.overlaysAfterPermit,
+            result.retry.retryingMs
         );
     }
     return true;
 }
 
 bool wasOfflineRenderClockSampleApplied(OfflineRenderClockToken token) {
-    if (!token) return false;
-    std::scoped_lock lock(gClockMutex);
-    if (!gActiveSample || gActiveSample->token.id != token.id || !gActiveSample->renderReady
-        || !gActiveSample->renderReturned) {
-        return false;
-    }
-    if (!gActiveSample->cameraRequired) return true;
-    auto const& cameraContext = gActiveSample->cameraContext;
-    bool const  applied =
-        cameraContext && cameraContext->appliedFlag && cameraContext->appliedFlag->load(std::memory_order_acquire);
-    if (!applied && !gActiveSample->cameraApplicationFailureLogged) {
-        gActiveSample->cameraApplicationFailureLogged = true;
-        ports::logError(
-            "Export camera sample missed the final ViewRenderObject boundary (frame={})",
-            gActiveSample->sample.frameIndex
-        );
+    bool       shouldLogCameraFailure{false};
+    uint64_t   frameIndex{};
+    bool const applied = gClockState.checkApplied(token, shouldLogCameraFailure, frameIndex);
+    if (shouldLogCameraFailure) {
+        ports::logError("Export camera sample missed the final ViewRenderObject boundary (frame={})", frameIndex);
     }
     return applied;
 }
 
 void clearOfflineRenderClockSample(OfflineRenderClockToken token) {
     if (!token) return;
-    keyframe::CameraTimelineRenderContextHandle cameraContext;
-    {
-        std::scoped_lock lock(gClockMutex);
-        if (!gActiveSample || gActiveSample->token.id != token.id) return;
-        if (gActiveSample->captureGeneration != 0 && gActiveSample->renderReturned) {
-            if (auto const acceptedAt = offlineRenderSceneAcceptedAt(gActiveSample->captureGeneration)) {
-                gSceneRetryPolicy.recordSceneLatency(*acceptedAt - gActiveSample->renderReturnedAt);
-            }
-        }
-        if (auto const retries = gActiveSample->sceneRetries; retries != 0) {
-            gSceneRetryPolicy.noteCompletedFrameRetries(
-                gActiveSample->sample.frameIndex,
-                retries,
-                std::chrono::steady_clock::now() - gActiveSample->sceneRetryStartedAt
-            );
-        }
-        cameraContext = std::move(gActiveSample->cameraContext);
-        if (gActiveSample->captureGeneration != 0) {
-            (void)invalidateOfflineRenderSceneSampleIfCurrent(gActiveSample->captureGeneration);
-        }
-        gActiveSample.reset();
+    auto const cleared =
+        gClockState.clearWithAcceptedAt(token, std::chrono::steady_clock::now(), [](uint64_t captureGeneration) {
+            return offlineRenderSceneAcceptedAt(captureGeneration);
+        });
+    if (!cleared.existed) return;
+    if (cleared.captureGeneration != 0) {
+        (void)invalidateOfflineRenderSceneSampleIfCurrent(cleared.captureGeneration);
     }
-    keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Export, cameraContext);
+    keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Export, cleared.cameraContext);
 }
 
 void resetOfflineRenderClock() {
-    keyframe::CameraTimelineRenderContextHandle cameraContext;
-    {
-        std::scoped_lock lock(gClockMutex);
-        if (gActiveSample) {
-            cameraContext = std::move(gActiveSample->cameraContext);
-            if (gActiveSample->captureGeneration != 0) {
-                (void)invalidateOfflineRenderSceneSampleIfCurrent(gActiveSample->captureGeneration);
-            }
-        }
-        gActiveSample.reset();
-        gLastRenderedSample.reset();
+    auto const cleared = gClockState.reset();
+    if (cleared.captureGeneration != 0) {
+        (void)invalidateOfflineRenderSceneSampleIfCurrent(cleared.captureGeneration);
     }
-    keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Export, cameraContext);
+    keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Export, cleared.cameraContext);
     gRenderSample.reset();
 }
 

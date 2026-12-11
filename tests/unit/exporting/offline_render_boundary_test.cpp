@@ -1,4 +1,5 @@
 #include "playback/exporting/OfflineRenderBoundary.h"
+#include "playback/exporting/OfflineRenderClockState.h"
 #include "playback/exporting/OfflineRenderRetryPolicy.h"
 #include "playback/exporting/OfflineRenderTimeState.h"
 #include "playback/state/editing/models/EditorStateExt.h"
@@ -763,6 +764,242 @@ TEST(OfflineRenderTimeStateTest, CaptureGapAndExtraPerCaptureStats) {
     EXPECT_EQ(state.stats().renders[keepIdx], 1u);
     EXPECT_EQ(state.stats().tokens[warmupIdx], 1u);
     EXPECT_EQ(state.stats().renders[warmupIdx], 1u);
+}
+
+TEST(OfflineRenderClockStateTest, PublishBusyRejectionAndCaptureArmGating) {
+    OfflineRenderClockState state;
+    auto const              t0 = std::chrono::steady_clock::time_point{};
+
+    OfflineRenderClockSample sample{};
+    sample.replayTime = visuals::ReplaySampleTime{10, 1};
+    sample.clientTime = visuals::ReplaySampleTime{10, 1};
+    sample.deltaTicks = 1.0f;
+    sample.wholeTicks = 1;
+    sample.frameIndex = 7;
+    sample.kind       = OfflineRenderClockKind::Capture;
+
+    OfflineRenderClockToken token1{};
+    EXPECT_EQ(state.publish(sample, nullptr, 100u, false, t0, token1), OfflineRenderClockPublishResult::Published);
+    EXPECT_TRUE(static_cast<bool>(token1));
+    EXPECT_NE(token1.id, 0u);
+
+    // Publishing while active returns Busy and clears outToken.
+    OfflineRenderClockToken busyToken{999u};
+    EXPECT_EQ(state.publish(sample, nullptr, 101u, false, t0, busyToken), OfflineRenderClockPublishResult::Busy);
+    EXPECT_FALSE(static_cast<bool>(busyToken));
+    EXPECT_EQ(busyToken.id, 0u);
+
+    // Capture sample cannot be acquired until armed.
+    EXPECT_FALSE(state.acquireForRender().has_value());
+    EXPECT_FALSE(state.markCaptureArmed(OfflineRenderClockToken{token1.id + 1}));
+    EXPECT_TRUE(state.markCaptureArmed(token1));
+
+    auto const acquired = state.acquireForRender();
+    ASSERT_TRUE(acquired.has_value());
+    EXPECT_EQ(acquired->token.id, token1.id);
+    EXPECT_NE(acquired->renderSerial, 0u);
+    EXPECT_TRUE(acquired->firstRender);
+    EXPECT_FLOAT_EQ(acquired->sample.deltaTicks, 1.0f);
+    EXPECT_EQ(acquired->sample.wholeTicks, 1);
+
+    // Complete the capture render; a capture-carrying sample renders only once until retried or cleared.
+    auto const completedGen =
+        state.completeRender(acquired->token, acquired->renderSerial, true, t0 + std::chrono::milliseconds(5));
+    ASSERT_TRUE(completedGen.has_value());
+    EXPECT_EQ(*completedGen, 100u);
+    EXPECT_FALSE(state.acquireForRender().has_value());
+}
+
+TEST(OfflineRenderClockStateTest, AcquireSubsequentRendersKeepAliveAndForgetLastRender) {
+    OfflineRenderClockState state;
+    auto const              t0 = std::chrono::steady_clock::time_point{};
+
+    OfflineRenderClockSample warmup{};
+    warmup.replayTime = visuals::ReplaySampleTime{5, 1};
+    warmup.clientTime = visuals::ReplaySampleTime{5, 1};
+    warmup.deltaTicks = 1.5f;
+    warmup.wholeTicks = 2;
+    warmup.frameIndex = 3;
+    warmup.kind       = OfflineRenderClockKind::Warmup;
+
+    // Warmup has captureGeneration == 0 so it does not require capture arming and repeats until cleared.
+    OfflineRenderClockToken token{};
+    EXPECT_EQ(state.publish(warmup, nullptr, 0u, false, t0, token), OfflineRenderClockPublishResult::Published);
+    EXPECT_FALSE(state.markCaptureArmed(token));
+
+    auto const first = state.acquireForRender();
+    ASSERT_TRUE(first.has_value());
+    EXPECT_TRUE(first->firstRender);
+    EXPECT_FLOAT_EQ(first->sample.deltaTicks, 1.5f);
+    EXPECT_EQ(first->sample.wholeTicks, 2);
+    EXPECT_FALSE(
+        state.completeRender(first->token, first->renderSerial, true, t0 + std::chrono::milliseconds(1)).has_value()
+    );
+
+    // Subsequent render of the same step zeroes deltaTicks/wholeTicks and sets firstRender = false.
+    auto const second = state.acquireForRender();
+    ASSERT_TRUE(second.has_value());
+    EXPECT_FALSE(second->firstRender);
+    EXPECT_NE(second->renderSerial, first->renderSerial);
+    EXPECT_FLOAT_EQ(second->sample.deltaTicks, 0.0f);
+    EXPECT_EQ(second->sample.wholeTicks, 0);
+
+    // KeepAlive redraw reuses last render with kind=KeepAlive, renderSerial=0, deltaTicks=0, wholeTicks=0.
+    auto const redraw = state.acquireRedrawOfLastRender();
+    ASSERT_TRUE(redraw.has_value());
+    EXPECT_EQ(redraw->token.id, token.id);
+    EXPECT_EQ(redraw->sample.kind, OfflineRenderClockKind::KeepAlive);
+    EXPECT_EQ(redraw->renderSerial, 0u);
+    EXPECT_FALSE(redraw->firstRender);
+    EXPECT_FLOAT_EQ(redraw->sample.deltaTicks, 0.0f);
+    EXPECT_EQ(redraw->sample.wholeTicks, 0);
+
+    state.forgetLastRender();
+    EXPECT_FALSE(state.acquireRedrawOfLastRender().has_value());
+}
+
+TEST(OfflineRenderClockStateTest, RenderProgressAndCheckAppliedCameraFailureLatch) {
+    OfflineRenderClockState state;
+    auto const              t0 = std::chrono::steady_clock::time_point{};
+
+    auto appliedFlag   = std::make_shared<std::atomic_bool>(false);
+    auto cameraContext = std::make_shared<keyframe::CameraTimelineRenderContext>(keyframe::CameraTimelineRenderContext{
+        visuals::ReplaySampleTime{12, 1},
+        keyframe::CameraTimelineSource::Export,
+        0u,
+        std::nullopt,
+        appliedFlag,
+        42u,
+    });
+
+    OfflineRenderClockSample sample{};
+    sample.replayTime = visuals::ReplaySampleTime{12, 1};
+    sample.clientTime = visuals::ReplaySampleTime{12, 1};
+    sample.frameIndex = 42u;
+    sample.kind       = OfflineRenderClockKind::Capture;
+
+    OfflineRenderClockToken token{};
+    ASSERT_EQ(state.publish(sample, cameraContext, 200u, true, t0, token), OfflineRenderClockPublishResult::Published);
+    ASSERT_TRUE(state.markCaptureArmed(token));
+    auto const acquired = state.acquireForRender();
+    ASSERT_TRUE(acquired.has_value());
+
+    // Mismatched serials are ignored.
+    EXPECT_FALSE(state.recordGameRenderStart(token, acquired->renderSerial + 1, 1u));
+    EXPECT_FALSE(state.markRenderReady(token, acquired->renderSerial + 1, true));
+    EXPECT_TRUE(state.recordGameRenderStart(token, acquired->renderSerial, 1u));
+
+    bool     shouldLogFailure{false};
+    uint64_t failureFrame{0};
+    // Not ready or returned yet -> false without logging failure.
+    EXPECT_FALSE(state.checkApplied(token, shouldLogFailure, failureFrame));
+    EXPECT_FALSE(shouldLogFailure);
+
+    EXPECT_TRUE(state.markRenderReady(token, acquired->renderSerial, true));
+    EXPECT_FALSE(state.checkApplied(token, shouldLogFailure, failureFrame));
+    EXPECT_FALSE(shouldLogFailure);
+
+    ASSERT_TRUE(
+        state.completeRender(token, acquired->renderSerial, true, t0 + std::chrono::milliseconds(10)).has_value()
+    );
+
+    // Camera required but appliedFlag is false -> first check latches failure log, second check suppresses duplicate.
+    EXPECT_FALSE(state.checkApplied(token, shouldLogFailure, failureFrame));
+    EXPECT_TRUE(shouldLogFailure);
+    EXPECT_EQ(failureFrame, 42u);
+
+    EXPECT_FALSE(state.checkApplied(token, shouldLogFailure, failureFrame));
+    EXPECT_FALSE(shouldLogFailure);
+    EXPECT_EQ(failureFrame, 0u);
+
+    // Setting appliedFlag true causes checkApplied to succeed.
+    appliedFlag->store(true, std::memory_order_release);
+    EXPECT_TRUE(state.checkApplied(token, shouldLogFailure, failureFrame));
+    EXPECT_FALSE(shouldLogFailure);
+}
+
+TEST(OfflineRenderClockStateTest, RetryRotationClearAndResetCleanup) {
+    OfflineRenderClockState state;
+    auto const              t0 = std::chrono::steady_clock::time_point{};
+
+    auto appliedFlag   = std::make_shared<std::atomic_bool>(true);
+    auto cameraContext = std::make_shared<keyframe::CameraTimelineRenderContext>(keyframe::CameraTimelineRenderContext{
+        visuals::ReplaySampleTime{20, 1},
+        keyframe::CameraTimelineSource::Export,
+        0u,
+        std::nullopt,
+        appliedFlag,
+        99u,
+    });
+
+    OfflineRenderClockSample sample{};
+    sample.replayTime = visuals::ReplaySampleTime{20, 1};
+    sample.clientTime = visuals::ReplaySampleTime{20, 1};
+    sample.deltaTicks = 1.0f;
+    sample.wholeTicks = 1;
+    sample.frameIndex = 99u;
+    sample.kind       = OfflineRenderClockKind::Capture;
+
+    OfflineRenderClockToken token{};
+    ASSERT_EQ(state.publish(sample, cameraContext, 300u, true, t0, token), OfflineRenderClockPublishResult::Published);
+    ASSERT_TRUE(state.markCaptureArmed(token));
+    auto const first = state.acquireForRender();
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(state.markRenderReady(token, first->renderSerial, true));
+    ASSERT_EQ(state.completeRender(token, first->renderSerial, true, t0 + std::chrono::milliseconds(10)), 300u);
+
+    // Not due yet (early=true requires 250ms or 3 overlays).
+    uint64_t nextGen  = 301u;
+    auto     notReady = state.evaluateAndBeginRetry(token, t0 + std::chrono::milliseconds(100), true, true, 0u, [&] {
+        return nextGen++;
+    });
+    EXPECT_FALSE(notReady.retry.shouldRetry);
+    EXPECT_EQ(nextGen, 301u);
+
+    // Trigger retry after 300ms: rotates capture generation, resets appliedFlag, and allows re-acquire.
+    auto retryDecision = state.evaluateAndBeginRetry(token, t0 + std::chrono::milliseconds(310), true, true, 1u, [&] {
+        return nextGen++;
+    });
+    EXPECT_TRUE(retryDecision.retry.shouldRetry);
+    EXPECT_TRUE(retryDecision.retry.early);
+    EXPECT_EQ(retryDecision.retry.attempt, 1u);
+    EXPECT_EQ(retryDecision.newCaptureGeneration, 301u);
+    EXPECT_EQ(retryDecision.frameIndex, 99u);
+    EXPECT_EQ(retryDecision.overlaysAfterPermit, 1u);
+    EXPECT_FALSE(appliedFlag->load(std::memory_order_acquire));
+
+    auto const second = state.acquireForRender();
+    ASSERT_TRUE(second.has_value());
+    EXPECT_FALSE(second->firstRender);
+    EXPECT_FLOAT_EQ(second->sample.deltaTicks, 0.0f);
+    EXPECT_EQ(second->sample.wholeTicks, 0);
+    ASSERT_EQ(state.completeRender(token, second->renderSerial, true, t0 + std::chrono::milliseconds(320)), 301u);
+
+    // Clear returns cameraContext and latest captureGeneration, and records retry stats.
+    auto const cleared = state.clear(token, t0 + std::chrono::milliseconds(360), t0 + std::chrono::milliseconds(335));
+    EXPECT_TRUE(cleared.existed);
+    EXPECT_EQ(cleared.cameraContext.get(), cameraContext.get());
+    EXPECT_EQ(cleared.captureGeneration, 301u);
+
+    auto const summary = state.takeRetrySummaryAndReset();
+    EXPECT_EQ(summary.framesRetried, 1u);
+    EXPECT_EQ(summary.earlyRetries, 1u);
+    EXPECT_EQ(summary.maxFrameRetries, 1u);
+    EXPECT_EQ(summary.maxFrameRetriesFrame, 99u);
+
+    // Publish another sample and verify reset clears both active and last-rendered sample.
+    OfflineRenderClockToken token2{};
+    ASSERT_EQ(
+        state.publish(sample, cameraContext, 400u, false, t0 + std::chrono::milliseconds(400), token2),
+        OfflineRenderClockPublishResult::Published
+    );
+    EXPECT_TRUE(state.acquireRedrawOfLastRender().has_value());
+    auto const resetResult = state.reset();
+    EXPECT_TRUE(resetResult.existed);
+    EXPECT_EQ(resetResult.cameraContext.get(), cameraContext.get());
+    EXPECT_EQ(resetResult.captureGeneration, 400u);
+    EXPECT_FALSE(state.acquireRedrawOfLastRender().has_value());
+    EXPECT_FALSE(state.acquireForRender().has_value());
 }
 
 } // namespace
