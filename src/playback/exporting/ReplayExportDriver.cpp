@@ -14,6 +14,7 @@
 #include "playback/visuals/ReplayHudVisibility.h"
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <format>
 #include <functional>
@@ -43,6 +44,36 @@ void updateExportActivity(
     // applyExportEcoMode(false) returns immediately unless Eco Mode is suspended, so a second end is harmless.
     if (setExportActivityActive(active) && applyEcoMode) applyEcoMode(active);
     if (replay.isActive()) replay.publishCompatSnapshot();
+}
+
+bool hasPngExtension(std::filesystem::path const& path) {
+    auto const ext = path.extension().u8string();
+    if (ext.size() != 4) return false;
+    auto const lower = [](char8_t ch) { return std::tolower(static_cast<unsigned char>(ch)); };
+    return ext[0] == u8'.' && lower(ext[1]) == 'p' && lower(ext[2]) == 'n' && lower(ext[3]) == 'g';
+}
+
+uint64_t measureExportedVideoBytes(std::filesystem::path const& outputPath, ExportFormat format) {
+    std::error_code ec;
+    if (format == ExportFormat::PngSequence) {
+        if (!std::filesystem::is_directory(outputPath, ec) || ec) return 0;
+        uint64_t                            totalBytes = 0;
+        std::filesystem::directory_iterator it(outputPath, ec);
+        if (ec) return 0;
+        for (std::filesystem::directory_iterator end; it != end; it.increment(ec)) {
+            if (ec) return 0;
+            std::error_code entryEc;
+            if (!it->is_regular_file(entryEc) || entryEc) continue;
+            if (!hasPngExtension(it->path())) continue;
+            auto const size = it->file_size(entryEc);
+            if (!entryEc) totalBytes += size;
+        }
+        if (ec) return 0;
+        return totalBytes;
+    }
+    if (!std::filesystem::is_regular_file(outputPath, ec) || ec) return 0;
+    auto const size = std::filesystem::file_size(outputPath, ec);
+    return ec ? 0 : size;
 }
 
 } // namespace
@@ -290,11 +321,8 @@ void ReplayExportDriver::tick() try {
                     );
                 }
                 // Before the audio mux, so the file holds only the video stream the estimate's video part predicts.
-                std::error_code sizeEc;
-                auto const      videoBytes = std::filesystem::is_regular_file(mPlan->outputPath, sizeEc)
-                                               ? std::filesystem::file_size(mPlan->outputPath, sizeEc)
-                                               : 0;
-                if (mPlatform.recordExportSize && !sizeEc && videoBytes > 0) {
+                auto const videoBytes = measureExportedVideoBytes(mPlan->outputPath, mPlan->settings.format);
+                if (mPlatform.recordExportSize && videoBytes > 0) {
                     mPlatform.recordExportSize(
                         sizeCorrectionKey(mPlan->settings),
                         videoBytes,
