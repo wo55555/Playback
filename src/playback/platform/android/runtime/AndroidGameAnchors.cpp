@@ -271,6 +271,20 @@ struct PairMemOp {
     return std::nullopt;
 }
 
+[[nodiscard]] std::optional<PairMemOp> decLdpXSigned(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0xA9400000u) {
+        int32_t imm7 = static_cast<int32_t>((w >> 15) & 0x7Fu);
+        if (imm7 & 0x40) imm7 -= 0x80;
+        return PairMemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 10) & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            imm7 * 8,
+        };
+    }
+    return std::nullopt;
+}
+
 [[nodiscard]] std::optional<MemOp> decLdrbUimm(uint32_t w) noexcept {
     if ((w & 0xFFC00000u) == 0x39400000u) {
         return MemOp{
@@ -446,6 +460,13 @@ struct AddImmOp {
 
 [[nodiscard]] std::optional<uint8_t> isFmovS1_0(uint32_t w) noexcept {
     if ((w & 0xFFFFFFE0u) == 0x1E2E1000u) {
+        return static_cast<uint8_t>(w & 0x1Fu);
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<uint8_t> isFmovS0_25(uint32_t w) noexcept {
+    if ((w & 0xFFFFFFE0u) == 0x1E2A1000u) {
         return static_cast<uint8_t>(w & 0x1Fu);
     }
     return std::nullopt;
@@ -2305,14 +2326,14 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         "NSt6__ndk120__shared_ptr_emplaceI13SetTimePacketNS_9allocatorIS1_EEEE",
         "NSt6__ndk120__shared_ptr_emplaceI16LevelChunkPacketNS_9allocatorIS1_EEEE",
     };
-    static constexpr std::string_view kStrPtr         = "textures/ui/pointer";
-    static constexpr std::string_view kStrReqLeave    = "virtual void ClientInstance::requestLeaveGame(bool, bool)";
-    static constexpr std::string_view kStrReqLeaveAsy = "requestLeaveGameAsync";
-    static constexpr std::string_view kStrPauseScreen = "pause_screen";
+    static constexpr std::string_view kStrPtr            = "textures/ui/pointer";
+    static constexpr std::string_view kStrReqLeave       = "virtual void ClientInstance::requestLeaveGame(bool, bool)";
+    static constexpr std::string_view kStrReqLeaveAsy    = "requestLeaveGameAsync";
+    static constexpr std::string_view kStrPauseScreen    = "pause_screen";
     static constexpr std::string_view kStrProgressScreen = "progress_screen";
     static constexpr std::string_view kStrWorldLoadingProgressScreen = "world_loading_progress_screen";
-    static constexpr std::string_view kStrLvTick      = "virtual void Level::tick()";
-    static constexpr std::string_view kStrHideHud     = "options.hidehud";
+    static constexpr std::string_view kStrLvTick                     = "virtual void Level::tick()";
+    static constexpr std::string_view kStrHideHud                    = "options.hidehud";
     static constexpr std::string_view kStrIgpsRender =
         "virtual void InGamePlayScreen::_renderLevel(ScreenContext &, const FrameRenderObject &)";
     static constexpr std::string_view kStrMcFrameUpdate = "Minecraft Game - Frame update";
@@ -2327,6 +2348,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         "11ClientLevel",
         "16MultiPlayerLevel",
         "9Dimension",
+        "15TheEndDimension",
+        "21TickTimeManagerClient",
+        "24WorldClockRegistryClient",
         "11LocalPlayer",
         "6Player",
         "5Actor",
@@ -2383,6 +2407,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         kStrIgpsRender,
         kStrMcFrameUpdate,
         kStrMcOuterUpdate,
+        "DragonFight",
+        "ambient.weather.rain",
     });
 
     std::unordered_map<std::string, VtableCandidate> vtables;
@@ -2408,6 +2434,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     resolveRequired("ServerLevel", {"11ServerLevel"}, true);
     out.clientLevelRttiClass = resolveRequired("ClientLevel", {"11ClientLevel", "16MultiPlayerLevel"}, true);
     resolveRequired("Dimension", {"9Dimension"}, true);
+    resolveRequired("TheEndDimension", {"15TheEndDimension"}, false);
+    resolveRequired("TickTimeManagerClient", {"21TickTimeManagerClient"}, false);
+    resolveRequired("WorldClockRegistryClient", {"24WorldClockRegistryClient"}, false);
     resolveRequired("LocalPlayer", {"11LocalPlayer"}, true);
     resolveRequired("Player", {"6Player"}, true);
     resolveRequired("Actor", {"5Actor"}, true);
@@ -2477,6 +2506,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     assignVt("ServerLevel", out.vtableServerLevel, &out.serverLevelSlotCount);
     assignVt("ClientLevel", out.vtableMultiPlayerLevel, &out.clientLevelSlotCount);
     assignVt("Dimension", out.vtableDimension, &out.dimensionSlotCount);
+    assignVt("TheEndDimension", out.vtableTheEndDimension, &out.theEndDimensionSlotCount);
     assignVt("LocalPlayer", out.vtableLocalPlayer, &out.lpSlotCount);
     assignVt("Player", out.vtablePlayer, &out.playerSlotCount);
     assignVt("Actor", out.vtableActor, &out.actorSlotCount);
@@ -2628,14 +2658,14 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         return {};
     };
 
-    auto const hitsPtr         = lookupExact(kStrPtr);
-    auto const hitsReqLeave    = lookupExact(kStrReqLeave);
-    auto const hitsReqLeaveAsy = lookupExact(kStrReqLeaveAsy);
+    auto const hitsPtr                        = lookupExact(kStrPtr);
+    auto const hitsReqLeave                   = lookupExact(kStrReqLeave);
+    auto const hitsReqLeaveAsy                = lookupExact(kStrReqLeaveAsy);
     auto const hitsPauseScreen                = lookupExact(kStrPauseScreen);
     auto const hitsProgressScreen             = lookupExact(kStrProgressScreen);
     auto const hitsWorldLoadingProgressScreen = lookupExact(kStrWorldLoadingProgressScreen);
-    auto const hitsLvTick      = lookupExact(kStrLvTick);
-    auto const hitsHideHud     = lookupExact(kStrHideHud);
+    auto const hitsLvTick                     = lookupExact(kStrLvTick);
+    auto const hitsHideHud                    = lookupExact(kStrHideHud);
 
     auto const             hitsMcFrameUpdate = lookupExact(kStrMcFrameUpdate);
     auto const             hitsMcOuterUpdate = lookupExact(kStrMcOuterUpdate);
@@ -4182,17 +4212,19 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             int                  applyN  = 0;
             if (img.textRange.start < img.textRange.end) {
                 auto const*  words = reinterpret_cast<uint32_t const*>(img.textRange.start);
-                size_t const n = static_cast<size_t>((img.textRange.end - img.textRange.start) / 4u);
+                size_t const n     = static_cast<size_t>((img.textRange.end - img.textRange.start) / 4u);
                 for (size_t i = 0; i + 48u < n; ++i) {
                     // cmp w8, #0xbb9
                     if (words[i] != 0x712EE91Fu) continue;
                     std::vector<int32_t> floatOffs;
                     std::vector<int32_t> zeroOffs;
                     for (size_t j = i; j < i + 96u && j < n; ++j) {
-                        if (auto const st = decStrSUimm(words[j]); st && st->rt == 0 && st->rn == 0 && st->off >= 0x20) {
+                        if (auto const st = decStrSUimm(words[j]);
+                            st && st->rt == 0 && st->rn == 0 && st->off >= 0x20) {
                             floatOffs.push_back(st->off);
                         }
-                        if (auto const st = decStrWUimm(words[j]); st && st->rt == 31 && st->rn == 0 && st->off >= 0x20) {
+                        if (auto const st = decStrWUimm(words[j]);
+                            st && st->rt == 31 && st->rn == 0 && st->off >= 0x20) {
                             zeroOffs.push_back(st->off);
                         }
                         if (words[j] == kInsnRet && j > i + 40u) break;
@@ -4219,30 +4251,215 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     }
 
     // B0c) ClientLevel::getDimension(DimensionType) -> WeakRef<Dimension>. Optional.
-    // Slot 6 of the ClientLevel primary vtable. The body is four instructions:
+    // Prefers slot 7 of the ClientLevel primary vtable (pure lookup getDimension, avoiding
+    // getOrCreateDimension at slot 6) and falls back to slot 6 only if slot 7 does not match.
+    // The body is four instructions:
     // `ldr x9,[x0,#imm]; and x1,x1,#imm; ldr x0,[x9,#imm]; b <shared>`.
     {
-        constexpr int kSlot = 6;
-        if (static_cast<size_t>(kSlot) < clvSlots.size() && img.isText(clvSlots[static_cast<size_t>(kSlot)])) {
-            uintptr_t const fn          = clvSlots[static_cast<size_t>(kSlot)];
-            auto const [ins, cnt]       = img.getInsns(fn, 4u);
-            auto const first            = (cnt == 4u) ? decLdrXUimm(ins[0]) : std::nullopt;
-            auto const second           = (cnt == 4u) ? decLdrXUimm(ins[2]) : std::nullopt;
-            auto const tail             = (cnt == 4u) ? decBBl(ins[3], fn + 12u) : std::nullopt;
+        auto const matchesGetDimPrefix = [&](uintptr_t fn) -> bool {
+            if (!img.isText(fn)) return false;
+            auto const [ins, cnt] = img.getInsns(fn, 4u);
+            auto const first      = (cnt == 4u) ? decLdrXUimm(ins[0]) : std::nullopt;
+            auto const second     = (cnt == 4u) ? decLdrXUimm(ins[2]) : std::nullopt;
+            auto const tail       = (cnt == 4u) ? decBBl(ins[3], fn + 12u) : std::nullopt;
             // `and x1, x1, #imm` (N=1): the logical immediate covers the whole word, so only the
             // opcode and the two registers are checked.
             bool const masksType = cnt == 4u && (ins[1] & 0xFFE0FC00u) == 0x92407C00u && (ins[1] & 0x1Fu) == 1u
                                 && ((ins[1] >> 5) & 0x1Fu) == 1u;
-            bool const prefix           = first && first->rt == 9 && first->rn == 0 && second && second->rt == 0
-                               && second->rn == 9 && masksType && tail && !tail->isBl && img.isText(tail->target);
-            if (prefix) {
-                out.clientLevelGetDimensionSlot = kSlot;
-                out.clientLevelGetDimensionVa   = fn;
-            } else {
-                out.notes.push_back("ClientLevel::getDimension: slot 6 body prefix does not match");
+            return first && first->rt == 9 && first->rn == 0 && second && second->rt == 0 && second->rn == 9
+                && masksType && tail && !tail->isBl && img.isText(tail->target);
+        };
+
+        int       matchedSlot = -1;
+        uintptr_t matchedVa   = 0;
+        for (int const candSlot : {7, 6}) {
+            if (static_cast<size_t>(candSlot) < clvSlots.size()
+                && matchesGetDimPrefix(clvSlots[static_cast<size_t>(candSlot)])) {
+                matchedSlot = candSlot;
+                matchedVa   = clvSlots[static_cast<size_t>(candSlot)];
+                break;
             }
+        }
+        if (matchedSlot >= 0) {
+            out.clientLevelGetDimensionSlot = matchedSlot;
+            out.clientLevelGetDimensionVa   = matchedVa;
         } else if (!clvSlots.empty()) {
-            out.notes.push_back("ClientLevel::getDimension: vtable has no slot 6");
+            out.notes.push_back("ClientLevel::getDimension: neither slot 7 nor slot 6 matches body prefix");
+        }
+    }
+
+    // B0t) Dimension::getTimeOfDay(int, float). Optional: a miss is a note.
+    // Unique Dimension vtable slot converting tick time into sky phase via `movz w?, #24000`,
+    // `fdiv s...`, and `fmov s?, #0.25`.
+    {
+        auto const&      dimSlots = getSlots("Dimension");
+        std::vector<int> cands;
+        for (size_t i = 0; i < dimSlots.size(); ++i) {
+            uintptr_t const fn = dimSlots[i];
+            if (!img.isText(fn)) continue;
+            auto const [sz, ins, cnt] = img.getFuncInsns(fn, 64u);
+            (void)sz;
+            if (ins == nullptr || cnt < 8u) continue;
+            bool has24000   = false;
+            bool hasFdiv    = false;
+            bool hasFmov025 = false;
+            for (size_t j = 0; j < cnt; ++j) {
+                if (auto const mz = decMovzW(ins[j]); mz && mz->imm16 == 24000u) has24000 = true;
+                if (isFdivS(ins[j])) hasFdiv = true;
+                if (isFmovS0_25(ins[j])) hasFmov025 = true;
+                if (ins[j] == kInsnRet && j > 2u) break;
+            }
+            if (has24000 && hasFdiv && hasFmov025) cands.push_back(static_cast<int>(i));
+        }
+        if (cands.size() == 1u) {
+            out.dimensionGetTimeOfDaySlot = cands[0];
+            out.dimensionGetTimeOfDayVa   = dimSlots[static_cast<size_t>(cands[0])];
+        } else if (!dimSlots.empty()) {
+            out.notes.push_back("Dimension::getTimeOfDay: expected 1 candidate, got " + std::to_string(cands.size()));
+        }
+    }
+
+    // B0e) TheEndDimension::mEndDragonFight and TheEndDimension::tick. Optional: misses are notes.
+    // mEndDragonFight offset is the `ldr xR, [xSelf, #off]` preceding the `"DragonFight"` string
+    // xref in TheEndDimension::deserialize. TheEndDimension::tick is the unique overridden slot
+    // that calls its super Dimension::slot[i], loads mEndDragonFight later in the body (not
+    // immediately after the super call like deserialize/serialize), and does not store to it (unlike
+    // init).
+    {
+        auto const& endSlots = getSlots("TheEndDimension");
+        auto const& dimSlots = getSlots("Dimension");
+        if (!endSlots.empty() && !dimSlots.empty()) {
+            auto const note = [&](std::string why) { out.notes.push_back("TheEndDimension: " + std::move(why)); };
+
+            std::vector<uintptr_t> dfVas;
+            if (auto it = exactCache.find("DragonFight"); it != exactCache.end()) dfVas = it->second;
+            auto const isDfVa = [&](uintptr_t va) { return std::find(dfVas.begin(), dfVas.end(), va) != dfVas.end(); };
+
+            std::vector<int32_t> dfOffs;
+            for (size_t i = 0; i < endSlots.size(); ++i) {
+                uintptr_t const fn = endSlots[i];
+                if (!img.isText(fn)) continue;
+                if (i < dimSlots.size() && dimSlots[i] == fn) continue;
+                auto const [sz, ins, cnt] = img.getFuncInsns(fn, 96u);
+                (void)sz;
+                if (ins == nullptr || cnt < 8u) continue;
+                size_t dfRefIdx = cnt;
+                for (size_t j = 0; j + 1u < cnt; ++j) {
+                    auto const ap = decAdrp(ins[j], fn + j * 4u);
+                    if (!ap) continue;
+                    for (size_t k = j + 1u; k <= j + 2u && k < cnt; ++k) {
+                        auto const ad = decAddXUimm(ins[k]);
+                        if (ad && ad->rn == ap->rd && isDfVa(ap->page + static_cast<uintptr_t>(ad->imm))) {
+                            dfRefIdx = j;
+                            break;
+                        }
+                    }
+                    if (dfRefIdx < cnt) break;
+                }
+                if (dfRefIdx >= cnt) continue;
+
+                uint8_t selfReg = 0;
+                for (size_t j = 0; j < dfRefIdx; ++j) {
+                    if (auto const mv = decMovXReg(ins[j]); mv && mv->src == 0) selfReg = mv->dst;
+                    if (auto const ld = decLdrXUimm(ins[j]);
+                        ld && (ld->rn == selfReg || ld->rn == 0) && ld->off >= 0x100) {
+                        dfOffs.push_back(ld->off);
+                    }
+                }
+            }
+            std::sort(dfOffs.begin(), dfOffs.end());
+            dfOffs.erase(std::unique(dfOffs.begin(), dfOffs.end()), dfOffs.end());
+            if (dfOffs.size() == 1u) {
+                out.theEndDimensionDragonFightOff = dfOffs[0];
+            } else {
+                note("expected 1 DragonFight offset, got " + std::to_string(dfOffs.size()));
+            }
+
+            if (out.theEndDimensionDragonFightOff >= 0) {
+                std::vector<int> tickCands;
+                size_t const     nSlots = std::min(endSlots.size(), dimSlots.size());
+                for (size_t i = 0; i < nSlots; ++i) {
+                    uintptr_t const fn  = endSlots[i];
+                    uintptr_t const dfn = dimSlots[i];
+                    if (!img.isText(fn) || !img.isText(dfn) || fn == dfn) continue;
+                    auto const [sz, ins, cnt] = img.getFuncInsns(fn, 320u);
+                    (void)sz;
+                    if (ins == nullptr || cnt < 24u) continue;
+                    size_t superIdx = cnt;
+                    for (size_t j = 0; j < std::min<size_t>(cnt, 36u); ++j) {
+                        auto const call = decBBl(ins[j], fn + j * 4u);
+                        if (call && call->isBl && call->target == dfn) {
+                            superIdx = j;
+                            break;
+                        }
+                    }
+                    if (superIdx >= cnt) continue;
+
+                    bool hasLateLoad = false;
+                    bool hasStore    = false;
+                    for (size_t j = 0; j < cnt; ++j) {
+                        if (auto const st = decStrXUimm(ins[j]); st && st->off == out.theEndDimensionDragonFightOff) {
+                            hasStore = true;
+                        }
+                        if (j >= superIdx + 16u) {
+                            if (auto const ld = decLdrXUimm(ins[j]);
+                                ld && ld->off == out.theEndDimensionDragonFightOff) {
+                                hasLateLoad = true;
+                            }
+                        }
+                        if (ins[j] == kInsnRet && j > superIdx + 4u) break;
+                    }
+                    if (hasLateLoad && !hasStore) tickCands.push_back(static_cast<int>(i));
+                }
+                if (tickCands.size() == 1u) {
+                    out.theEndDimensionTickSlot = tickCands[0];
+                    out.theEndDimensionTickVa   = endSlots[static_cast<size_t>(tickCands[0])];
+                } else {
+                    note("expected 1 tick override, got " + std::to_string(tickCands.size()));
+                }
+            }
+        }
+    }
+
+    // B0r) LevelRendererPlayer::tickRain. Optional: a miss is a note.
+    // Unique LevelRendererPlayer vtable slot referencing `"ambient.weather.rain"`.
+    {
+        std::vector<uintptr_t> rainVas;
+        if (auto it = exactCache.find("ambient.weather.rain"); it != exactCache.end()) rainVas = it->second;
+        auto const isRainVa = [&](uintptr_t va) {
+            return std::find(rainVas.begin(), rainVas.end(), va) != rainVas.end();
+        };
+        std::vector<int> cands;
+        if (!rainVas.empty()) {
+            for (size_t i = 0; i < lrpSlots.size(); ++i) {
+                uintptr_t const fn = lrpSlots[i];
+                if (!img.isText(fn)) continue;
+                auto const [sz, ins, cnt] = img.getFuncInsns(fn, 512u);
+                (void)sz;
+                if (ins == nullptr || cnt < 8u) continue;
+                bool matched = false;
+                for (size_t j = 0; j + 1u < cnt; ++j) {
+                    auto const ap = decAdrp(ins[j], fn + j * 4u);
+                    if (!ap) continue;
+                    for (size_t k = j + 1u; k <= j + 2u && k < cnt; ++k) {
+                        auto const ad = decAddXUimm(ins[k]);
+                        if (ad && ad->rn == ap->rd && isRainVa(ap->page + static_cast<uintptr_t>(ad->imm))) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (matched) break;
+                }
+                if (matched) cands.push_back(static_cast<int>(i));
+            }
+        }
+        if (cands.size() == 1u) {
+            out.lrpTickRainSlot = cands[0];
+            out.lrpTickRainVa   = lrpSlots[static_cast<size_t>(cands[0])];
+        } else if (!lrpSlots.empty()) {
+            out.notes.push_back(
+                "LevelRendererPlayer::tickRain: expected 1 candidate, got " + std::to_string(cands.size())
+            );
         }
     }
 
@@ -4303,8 +4520,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             bool const prologueOk = cnt == 1u
                                  && (ins[0] == 0xD503233Fu
                                      || (stp && stp->rt1 == 29 && stp->rt2 == 30 && stp->rn == 31 && stp->off == -16));
-            bool       indexed    = false;
-            bool       rets       = false;
+            bool indexed = false;
+            bool rets    = false;
             if (prologueOk) {
                 // The indexed load sits at +0xbc and ret further on (pattern ends at +20).
                 auto const [body, bodyCnt] = img.getInsns(fn + 20u, 48u);
@@ -5271,8 +5488,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             }
             std::vector<int32_t> offs;
             for (int const slot : slots) {
-                if (slot < 0 || slot >= out.clientLevelSlotCount
-                    || static_cast<size_t>(slot) >= clvSlots.size()) {
+                if (slot < 0 || slot >= out.clientLevelSlotCount || static_cast<size_t>(slot) >= clvSlots.size()) {
                     continue;
                 }
                 uintptr_t const fn = clvSlots[static_cast<size_t>(slot)];
@@ -5290,6 +5506,238 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
                     "Level time manager: expected 1 getter among setTime's ClientLevel blr slots, got "
                     + std::to_string(offs.size())
                 );
+            }
+        }
+
+        // Daylight / WorldClock stop chain. Optional: misses add notes, never fail resolution.
+        // 1) TickTimeManagerClient getter slots return StackRefResult<WorldClockRegistry> via x8:
+        //    `ldr xCtrl, [x0, #ctrlOff]` -> `ldp xA, xB, [xCtrl, #8]` and
+        //    `ldr xReg, [xSelf, #regOff]` -> `str xReg, [xRet, #0x10]`.
+        // 2) WorldClockRegistry::getClock (called by WorldClockRegistry::getTime from Level::getTime)
+        //    loads the sorted keys vector pair at `ldp [xSelf, #keysOff]` and the values vector pair
+        //    at `ldp [xSelf, #valuesOff]`.
+        // 3) WorldClockRegistryClient::tick (slot 2) iterates `[xSelf, #valuesOff]` and calls
+        //    `WorldClock::tick(clock*)`, whose entry checks `ldrb wR, [x0, #stoppedFlagOff]; tb(n)z`.
+        //    WorldClock::setStopped(bool) is uniquely located in the local WorldClock TU window by
+        //    its `ldrb [x0, #flag]; and w?, w1, #1; cmp; b.eq; ...; strb [x?, #flag]` prologue.
+        {
+            auto const note = [&](std::string why) { out.notes.push_back("WorldClock chain: " + std::move(why)); };
+
+            // Step 1: TickTimeManagerClient clock control & registry pointer offsets
+            auto const& ttmSlots = getSlots("TickTimeManagerClient");
+            if (!ttmSlots.empty()) {
+                std::vector<std::pair<int32_t, int32_t>> pairs;
+                for (uintptr_t const fn : ttmSlots) {
+                    if (!img.isText(fn)) continue;
+                    auto const [sz, ins, cnt] = img.getFuncInsns(fn, 32u);
+                    (void)sz;
+                    if (ins == nullptr || cnt < 16u) continue;
+                    uint8_t selfReg = 0;
+                    uint8_t retReg  = 8;
+                    int32_t ctrlOff = -1;
+                    uint8_t ctrlReg = 31;
+                    int32_t regOff  = -1;
+                    for (size_t j = 0; j < cnt; ++j) {
+                        if (auto const mv = decMovXReg(ins[j]); mv) {
+                            if (mv->src == 0) selfReg = mv->dst;
+                            if (mv->src == 8) retReg = mv->dst;
+                        }
+                        if (ctrlOff < 0) {
+                            if (auto const ld = decLdrXUimm(ins[j]); ld && ld->rn == 0 && ld->off > 0) {
+                                bool hasCtrlLdp = false;
+                                for (size_t k = j + 1u; k < std::min(cnt, j + 5u); ++k) {
+                                    if (auto const lp = decLdpXSigned(ins[k]); lp && lp->rn == ld->rt && lp->off == 8) {
+                                        hasCtrlLdp = true;
+                                        break;
+                                    }
+                                }
+                                if (hasCtrlLdp) {
+                                    ctrlOff = ld->off;
+                                    ctrlReg = ld->rt;
+                                }
+                            }
+                        } else if (regOff < 0) {
+                            if (auto const ld = decLdrXUimm(ins[j]);
+                                ld && (ld->rn == selfReg || ld->rn == 0) && ld->off == ctrlOff + 8) {
+                                for (size_t k = j + 1u; k < std::min(cnt, j + 4u); ++k) {
+                                    if (auto const st = decStrXUimm(ins[k]);
+                                        st && st->rt == ld->rt && st->rn == retReg && st->off == 0x10) {
+                                        regOff = ld->off;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (ins[j] == kInsnRet && j > 2u) break;
+                    }
+                    (void)ctrlReg;
+                    if (ctrlOff > 0 && regOff > 0) pairs.emplace_back(ctrlOff, regOff);
+                }
+                std::sort(pairs.begin(), pairs.end());
+                pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+                if (pairs.size() == 1u) {
+                    out.tickTimeManagerClockCtrlOff     = pairs[0].first;
+                    out.tickTimeManagerClockRegistryOff = pairs[0].second;
+                } else {
+                    note("expected 1 TickTimeManagerClient (ctrl,reg) pair, got " + std::to_string(pairs.size()));
+                }
+            }
+
+            // Step 2: WorldClockRegistry keys & values vector offsets from Level::getTime -> WCR::getClock
+            if (out.levelSetTimeSlot > 0 && static_cast<size_t>(out.levelSetTimeSlot - 1) < lvSlots.size()) {
+                uintptr_t const getTimeVa     = lvSlots[static_cast<size_t>(out.levelSetTimeSlot - 1)];
+                uintptr_t       wcrGetTimeVa  = 0;
+                uintptr_t       wcrGetClockVa = 0;
+                if (img.isText(getTimeVa)) {
+                    auto const [sz, fins, cnt] = img.getFuncInsns(getTimeVa, 256u);
+                    (void)sz;
+                    for (size_t j = 0; j < cnt; ++j) {
+                        auto const ld = decLdrXUimm(fins[j]);
+                        if (!ld || ld->rt != 0 || ld->rn != 31 || ld->off != 0x10) continue;
+                        for (size_t k = j + 1u; k < std::min(cnt, j + 8u); ++k) {
+                            auto const call = decBBl(fins[k], getTimeVa + k * 4u);
+                            if (call && call->isBl && img.isText(call->target)) {
+                                wcrGetTimeVa = call->target;
+                                break;
+                            }
+                        }
+                        if (wcrGetTimeVa != 0) break;
+                    }
+                }
+                if (wcrGetTimeVa != 0) {
+                    auto const [sz, gins, cnt] = img.getFuncInsns(wcrGetTimeVa, 32u);
+                    (void)sz;
+                    for (size_t j = 0; j < cnt; ++j) {
+                        auto const call = decBBl(gins[j], wcrGetTimeVa + j * 4u);
+                        if (call && call->isBl && img.isText(call->target)) {
+                            wcrGetClockVa = call->target;
+                            break;
+                        }
+                    }
+                }
+                if (wcrGetClockVa != 0) {
+                    auto const [sz, cins, cnt] = img.getFuncInsns(wcrGetClockVa, 128u);
+                    (void)sz;
+                    uint8_t              selfReg = 0;
+                    std::vector<int32_t> ldpOffs;
+                    for (size_t j = 0; j < cnt; ++j) {
+                        if (auto const mv = decMovXReg(cins[j]); mv && mv->src == 0) selfReg = mv->dst;
+                        if (auto const lp = decLdpXSigned(cins[j]);
+                            lp && lp->rn == selfReg && lp->off >= 0 && lp->off < 0x100) {
+                            if (ldpOffs.empty() || ldpOffs.back() != lp->off) ldpOffs.push_back(lp->off);
+                        }
+                        if (cins[j] == kInsnRet && j > 4u) break;
+                    }
+                    if (ldpOffs.size() >= 2u && ldpOffs[0] < ldpOffs[1]) {
+                        out.worldClockRegistryKeysOff   = ldpOffs[0];
+                        out.worldClockRegistryValuesOff = ldpOffs[1];
+                    } else {
+                        note("WCR::getClock did not yield 2 ordered ldp offsets");
+                    }
+                } else {
+                    note("could not locate WorldClockRegistry::getClock from Level::getTime");
+                }
+            }
+
+            // Step 3: WorldClock::tick (via WorldClockRegistryClient slot 2) -> stoppedFlagOff & setStoppedVa
+            auto const& wcrcSlots = getSlots("WorldClockRegistryClient");
+            if (wcrcSlots.size() > 2u && img.isText(wcrcSlots[2])) {
+                uintptr_t const wcrcTickVa = wcrcSlots[2];
+                auto const [sz, tins, cnt] = img.getFuncInsns(wcrcTickVa, 32u);
+                (void)sz;
+                uint8_t   selfReg    = 0;
+                uint8_t   iterReg    = 31;
+                uintptr_t wcTickVa   = 0;
+                int32_t   tickValOff = -1;
+                for (size_t j = 0; j < cnt; ++j) {
+                    if (auto const mv = decMovXReg(tins[j]); mv && mv->src == 0) selfReg = mv->dst;
+                    if (auto const lp = decLdpXSigned(tins[j]);
+                        lp && lp->rn == selfReg && lp->off > 0 && lp->off < 0x100) {
+                        tickValOff = lp->off;
+                        iterReg    = lp->rt1;
+                    }
+                    if (iterReg != 31) {
+                        if (auto const ld = decLdrXUimm(tins[j]);
+                            ld && ld->rt == 0 && ld->rn == iterReg && ld->off == 8) {
+                            for (size_t k = j + 1u; k < std::min(cnt, j + 3u); ++k) {
+                                auto const call = decBBl(tins[k], wcrcTickVa + k * 4u);
+                                if (call && call->isBl && img.isText(call->target)) {
+                                    wcTickVa = call->target;
+                                    break;
+                                }
+                            }
+                            if (wcTickVa != 0) break;
+                        }
+                    }
+                    if (tins[j] == kInsnRet && j > 2u) break;
+                }
+                if (out.worldClockRegistryValuesOff < 0 && tickValOff > 0) {
+                    out.worldClockRegistryValuesOff = tickValOff;
+                }
+
+                if (wcTickVa != 0) {
+                    auto const [wsz, wins, wcnt] = img.getFuncInsns(wcTickVa, 24u);
+                    (void)wsz;
+                    for (size_t j = 0; j + 1u < wcnt; ++j) {
+                        auto const ldb = decLdrbUimm(wins[j]);
+                        if (!ldb || ldb->rn != 0 || ldb->off <= 0 || ldb->off >= 0x100) continue;
+                        uint32_t const next    = wins[j + 1u];
+                        bool const     isTbz0  = (next & 0xFFF8001Fu) == (0x36000000u | ldb->rt);
+                        bool const     isTbnz0 = (next & 0xFFF8001Fu) == (0x37000000u | ldb->rt);
+                        if (isTbz0 || isTbnz0) {
+                            out.worldClockStoppedFlagOff = ldb->off;
+                            break;
+                        }
+                    }
+                    if (out.worldClockStoppedFlagOff < 0) {
+                        note("WorldClock::tick stopped-flag ldrb+tb(n)z not found");
+                    } else {
+                        uintptr_t const winStart =
+                            (wcTickVa > img.textRange.start + 0x4000u) ? (wcTickVa - 0x4000u) : img.textRange.start;
+                        uintptr_t const        winEnd = std::min(img.textRange.end, wcTickVa + 0x2000u);
+                        std::vector<uintptr_t> setStoppedHits;
+                        if (winStart < winEnd) {
+                            auto const*  words = reinterpret_cast<uint32_t const*>(winStart);
+                            size_t const n     = static_cast<size_t>((winEnd - winStart) / 4u);
+                            for (size_t k = 0; k + 16u < n; ++k) {
+                                auto const ldb = decLdrbUimm(words[k]);
+                                if (!ldb || ldb->rn != 0 || ldb->off != out.worldClockStoppedFlagOff) continue;
+                                // and wR2, w1, #1
+                                if ((words[k + 1u] & 0xFFFFFFE0u) != 0x12000020u) continue;
+                                uint8_t const r1 = ldb->rt;
+                                uint8_t const r2 = static_cast<uint8_t>(words[k + 1u] & 0x1Fu);
+                                // cmp wR1, wR2 (or cmp wR2, wR1)
+                                uint32_t const w2 = words[k + 2u];
+                                if ((w2 & 0xFFE0FC1Fu) != 0x6B00001Fu) continue;
+                                uint8_t const cmpRn = static_cast<uint8_t>((w2 >> 5) & 0x1Fu);
+                                uint8_t const cmpRm = static_cast<uint8_t>((w2 >> 16) & 0x1Fu);
+                                if (!((cmpRn == r1 && cmpRm == r2) || (cmpRn == r2 && cmpRm == r1))) continue;
+                                // b.eq <ret>
+                                if ((words[k + 3u] & 0xFF00001Fu) != 0x54000000u) continue;
+                                // strb wR2, [x?, #stoppedFlagOff] within next 12 instructions
+                                bool hasStore = false;
+                                for (size_t m = 4u; m < 16u; ++m) {
+                                    auto const stb = decStrbUimm(words[k + m]);
+                                    if (stb && stb->rt == r2 && stb->off == out.worldClockStoppedFlagOff) {
+                                        hasStore = true;
+                                        break;
+                                    }
+                                }
+                                if (hasStore) setStoppedHits.push_back(winStart + k * 4u);
+                            }
+                        }
+                        if (setStoppedHits.size() == 1u) {
+                            out.worldClockSetStoppedVa = setStoppedHits[0];
+                        } else {
+                            note(
+                                "WorldClock::setStopped expected 1 hit in TU window, got "
+                                + std::to_string(setStoppedHits.size())
+                            );
+                        }
+                    }
+                } else {
+                    note("WorldClockRegistryClient::tick call to WorldClock::tick not found");
+                }
             }
         }
         resolveDispatcherNecSlot("Dispatcher_AddActorPacket", out.necAddActorSlot, &out.cnhHandleAddActorVa, true);
@@ -6019,6 +6467,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(vtableServerLevel)                                                                                               \
     X(vtableMultiPlayerLevel)                                                                                          \
     X(vtableDimension)                                                                                                 \
+    X(vtableTheEndDimension)                                                                                           \
     X(vtableLocalPlayer)                                                                                               \
     X(vtablePlayer)                                                                                                    \
     X(vtableActor)                                                                                                     \
@@ -6042,6 +6491,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(serverLevelSlotCount)                                                                                            \
     X(clientLevelSlotCount)                                                                                            \
     X(dimensionSlotCount)                                                                                              \
+    X(theEndDimensionSlotCount)                                                                                        \
     X(lpSlotCount)                                                                                                     \
     X(playerSlotCount)                                                                                                 \
     X(actorSlotCount)                                                                                                  \
@@ -6165,7 +6615,11 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(hscTickVa)                                                                                                       \
     X(uiPropertyBagSetBoolVa)                                                                                          \
     X(uiPropertyBagSetStringVa)                                                                                        \
-    X(msmLeaveScreenVa)
+    X(msmLeaveScreenVa)                                                                                                \
+    X(theEndDimensionTickVa)                                                                                           \
+    X(worldClockSetStoppedVa)                                                                                          \
+    X(dimensionGetTimeOfDayVa)                                                                                         \
+    X(lrpTickRainVa)
 
 #define PLAYBACK_ANCHOR_SIG_FIELDS(X)                                                                                  \
     X(ciUpdateSlot)                                                                                                    \
@@ -6271,7 +6725,16 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(scTickSlot)                                                                                                      \
     X(scHandleEventSlot)                                                                                               \
     X(scBind4Slot)                                                                                                     \
-    X(msmLeaveScreenSlot)
+    X(msmLeaveScreenSlot)                                                                                              \
+    X(theEndDimensionTickSlot)                                                                                         \
+    X(theEndDimensionDragonFightOff)                                                                                   \
+    X(tickTimeManagerClockCtrlOff)                                                                                     \
+    X(tickTimeManagerClockRegistryOff)                                                                                 \
+    X(worldClockRegistryKeysOff)                                                                                       \
+    X(worldClockRegistryValuesOff)                                                                                     \
+    X(worldClockStoppedFlagOff)                                                                                        \
+    X(dimensionGetTimeOfDaySlot)                                                                                       \
+    X(lrpTickRainSlot)
 
 struct AnchorRow {
     std::string_view name;
@@ -6416,6 +6879,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ServerLevel\": " << formatRvaHex(vtableServerLevel, loadBias) << ",\n";
     os << "    \"MultiPlayerLevel\": " << formatRvaHex(vtableMultiPlayerLevel, loadBias) << ",\n";
     os << "    \"Dimension\": " << formatRvaHex(vtableDimension, loadBias) << ",\n";
+    os << "    \"TheEndDimension\": " << formatRvaHex(vtableTheEndDimension, loadBias) << ",\n";
     os << "    \"LocalPlayer\": " << formatRvaHex(vtableLocalPlayer, loadBias) << ",\n";
     os << "    \"Player\": " << formatRvaHex(vtablePlayer, loadBias) << ",\n";
     os << "    \"Actor\": " << formatRvaHex(vtableActor, loadBias) << ",\n";
@@ -6462,11 +6926,14 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"serverLevelSubTick\": " << serverLevelSubTickSlot << ",\n";
     os << "    \"sceneStackGetTopScreenName\": " << sceneStackGetTopScreenNameSlot << ",\n";
     os << "    \"dimensionGetId\": " << dimensionGetIdSlot << ",\n";
+    os << "    \"dimensionGetTimeOfDay\": " << dimensionGetTimeOfDaySlot << ",\n";
+    os << "    \"theEndDimensionTick\": " << theEndDimensionTickSlot << ",\n";
     os << "    \"actorGetPosition\": " << actorGetPositionSlot << ",\n";
     os << "    \"actorGetInterpolatedRotation\": " << actorGetInterpolatedRotationSlot << ",\n";
     os << "    \"actorTeleportTo\": " << actorTeleportToSlot << ",\n";
     os << "    \"actorLerpMotion\": " << actorLerpMotionSlot << ",\n";
     os << "    \"lrpPreRenderUpdate\": " << lrpPreRenderUpdateSlot << ",\n";
+    os << "    \"lrpTickRain\": " << lrpTickRainSlot << ",\n";
     os << "    \"lrcRender\": " << lrcRenderSlot << ",\n";
     os << "    \"optionsSetPlayerViewPerspective\": " << optionsSetPlayerViewPerspectiveSlot << ",\n";
     os << "    \"optionsGetPlayerViewPerspective\": " << optionsGetPlayerViewPerspectiveSlot << ",\n";
@@ -6518,7 +6985,13 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"actorStateVectorOff\": " << formatSignedHex(actorStateVectorOff) << ",\n";
     os << "    \"actorDimensionOff\": " << formatSignedHex(actorDimensionOff) << ",\n";
     os << "    \"dimensionIdOff\": " << formatSignedHex(dimensionIdOff) << ",\n";
+    os << "    \"theEndDimensionDragonFightOff\": " << formatSignedHex(theEndDimensionDragonFightOff) << ",\n";
     os << "    \"levelTimeManagerOff\": " << formatSignedHex(levelTimeManagerOff) << ",\n";
+    os << "    \"tickTimeManagerClockCtrlOff\": " << formatSignedHex(tickTimeManagerClockCtrlOff) << ",\n";
+    os << "    \"tickTimeManagerClockRegistryOff\": " << formatSignedHex(tickTimeManagerClockRegistryOff) << ",\n";
+    os << "    \"worldClockRegistryKeysOff\": " << formatSignedHex(worldClockRegistryKeysOff) << ",\n";
+    os << "    \"worldClockRegistryValuesOff\": " << formatSignedHex(worldClockRegistryValuesOff) << ",\n";
+    os << "    \"worldClockStoppedFlagOff\": " << formatSignedHex(worldClockStoppedFlagOff) << ",\n";
     os << "    \"dimensionWeatherOff\": " << formatSignedHex(dimensionWeatherOff) << ",\n";
     os << "    \"weatherRainTargetOff\": " << formatSignedHex(weatherRainTargetOff) << ",\n";
     os << "    \"weatherLightningTargetOff\": " << formatSignedHex(weatherLightningTargetOff) << ",\n";
@@ -6568,7 +7041,11 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"hscTick\": " << formatRvaHex(hscTickVa, loadBias) << ",\n";
     os << "    \"uiPropertyBagSetBool\": " << formatRvaHex(uiPropertyBagSetBoolVa, loadBias) << ",\n";
     os << "    \"uiPropertyBagSetString\": " << formatRvaHex(uiPropertyBagSetStringVa, loadBias) << ",\n";
-    os << "    \"msmLeaveScreen\": " << formatRvaHex(msmLeaveScreenVa, loadBias) << "\n";
+    os << "    \"msmLeaveScreen\": " << formatRvaHex(msmLeaveScreenVa, loadBias) << ",\n";
+    os << "    \"theEndDimensionTick\": " << formatRvaHex(theEndDimensionTickVa, loadBias) << ",\n";
+    os << "    \"worldClockSetStopped\": " << formatRvaHex(worldClockSetStoppedVa, loadBias) << ",\n";
+    os << "    \"dimensionGetTimeOfDay\": " << formatRvaHex(dimensionGetTimeOfDayVa, loadBias) << ",\n";
+    os << "    \"lrpTickRain\": " << formatRvaHex(lrpTickRainVa, loadBias) << "\n";
     os << "  },\n";
     os << "  \"errors\": [";
     for (size_t i = 0; i < errors.size(); ++i) {

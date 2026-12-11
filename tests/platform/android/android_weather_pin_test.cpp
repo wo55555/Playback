@@ -21,6 +21,12 @@ constexpr int32_t kRainTargetOff      = 0x3c;
 constexpr int32_t kLightningTargetOff = 0x48;
 constexpr int32_t kFogSentinelOff     = 0x54;
 constexpr float   kFogSentinel        = 0.125f;
+constexpr int32_t kClockCtrlOff       = 0x10;
+constexpr int32_t kClockRegistryOff   = 0x18;
+constexpr int32_t kKeysOff            = 0x20;
+constexpr int32_t kValuesOff          = 0x38;
+constexpr int32_t kStoppedFlagOff     = 0x24;
+constexpr int32_t kDragonFightOff     = 0x1e0;
 
 struct SetTimeProbe {
     int     calls = 0;
@@ -263,6 +269,438 @@ TEST(AndroidWeatherPinTest, MissingGetterIsANoOp) {
     );
 
     EXPECT_EQ(sret[0], 0x11);
+}
+
+struct ControlBlockMemory {
+    alignas(8) std::array<uint8_t, 0x10> bytes{};
+
+    void setAlive(bool alive) { bytes[0x08] = alive ? 1u : 0u; }
+};
+
+struct WorldClockMemory {
+    alignas(8) std::array<uint8_t, 0x40> bytes{};
+
+    [[nodiscard]] uint8_t stoppedFlag() const { return bytes[kStoppedFlagOff]; }
+};
+
+struct alignas(8) OwnerPtrEntry {
+    void* ctrl = nullptr;
+    void* ptr  = nullptr;
+};
+
+static_assert(sizeof(OwnerPtrEntry) == 16);
+
+struct RegistryMemory {
+    alignas(8) std::array<uint8_t, 0x60> bytes{};
+
+    void setKeys(void const* begin, void const* end) {
+        std::memcpy(bytes.data() + kKeysOff, &begin, sizeof(begin));
+        std::memcpy(bytes.data() + kKeysOff + sizeof(void*), &end, sizeof(end));
+    }
+
+    void setValues(void const* begin, void const* end) {
+        std::memcpy(bytes.data() + kValuesOff, &begin, sizeof(begin));
+        std::memcpy(bytes.data() + kValuesOff + sizeof(void*), &end, sizeof(end));
+    }
+};
+
+struct TimeManagerMemory {
+    alignas(8) std::array<uint8_t, 0x40> bytes{};
+
+    void setClockCtrl(void* ctrl) { std::memcpy(bytes.data() + kClockCtrlOff, &ctrl, sizeof(ctrl)); }
+
+    void setClockRegistry(void* reg) { std::memcpy(bytes.data() + kClockRegistryOff, &reg, sizeof(reg)); }
+};
+
+struct EndDimensionMemory {
+    alignas(8) std::array<uint8_t, 0x200> bytes{};
+
+    void setDragonFight(void* fight) { std::memcpy(bytes.data() + kDragonFightOff, &fight, sizeof(fight)); }
+
+    [[nodiscard]] void* dragonFight() const {
+        void* fight = nullptr;
+        std::memcpy(&fight, bytes.data() + kDragonFightOff, sizeof(fight));
+        return fight;
+    }
+};
+
+struct SetClockStoppedProbe {
+    int   calls   = 0;
+    void* clock   = nullptr;
+    bool  stopped = false;
+};
+
+SetClockStoppedProbe* gSetClockStoppedProbe = nullptr;
+
+void countingSetClockStopped(void* clock, bool stopped) {
+    gSetClockStoppedProbe->calls   += 1;
+    gSetClockStoppedProbe->clock    = clock;
+    gSetClockStoppedProbe->stopped  = stopped;
+}
+
+struct SetClockStoppedGuard {
+    explicit SetClockStoppedGuard(SetClockStoppedProbe& probe) noexcept { gSetClockStoppedProbe = &probe; }
+    ~SetClockStoppedGuard() noexcept { gSetClockStoppedProbe = nullptr; }
+    SetClockStoppedGuard(SetClockStoppedGuard const&)            = delete;
+    SetClockStoppedGuard& operator=(SetClockStoppedGuard const&) = delete;
+};
+
+struct WorldClockFixture {
+    LevelMemory             level;
+    TimeManagerMemory       manager;
+    ControlBlockMemory      managerCtrl;
+    RegistryMemory          registry;
+    std::array<uint64_t, 3> keys{
+        kOverworldClockHash - 0x100u,
+        kOverworldClockHash,
+        kOverworldClockHash + 0x100u,
+    };
+    std::array<ControlBlockMemory, 3> entryCtrls;
+    std::array<WorldClockMemory, 3>   clocks;
+    std::array<OwnerPtrEntry, 3>      values;
+
+    WorldClockFixture() {
+        managerCtrl.setAlive(true);
+        for (size_t i = 0; i < 3; ++i) {
+            entryCtrls[i].setAlive(true);
+            values[i].ctrl = entryCtrls[i].bytes.data();
+            values[i].ptr  = clocks[i].bytes.data();
+        }
+        registry.setKeys(keys.data(), keys.data() + keys.size());
+        registry.setValues(values.data(), values.data() + values.size());
+        manager.setClockCtrl(managerCtrl.bytes.data());
+        manager.setClockRegistry(registry.bytes.data());
+        level.setManager(manager.bytes.data());
+    }
+};
+
+TEST(AndroidWeatherPinTest, DaylightCycleStoppedWritesFlagInMultiEntryMap) {
+    WorldClockFixture fixture;
+
+    EXPECT_TRUE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        kStoppedFlagOff,
+        nullptr,
+        true
+    ));
+    EXPECT_EQ(fixture.clocks[0].stoppedFlag(), 0u);
+    EXPECT_EQ(fixture.clocks[1].stoppedFlag(), 1u);
+    EXPECT_EQ(fixture.clocks[2].stoppedFlag(), 0u);
+
+    EXPECT_TRUE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        kStoppedFlagOff,
+        nullptr,
+        false
+    ));
+    EXPECT_EQ(fixture.clocks[1].stoppedFlag(), 0u);
+}
+
+TEST(AndroidWeatherPinTest, DaylightCycleStoppedInvokesCallbackWhenProvided) {
+    WorldClockFixture    fixture;
+    SetClockStoppedProbe probe;
+    SetClockStoppedGuard guard(probe);
+
+    EXPECT_TRUE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        -1,
+        &countingSetClockStopped,
+        true
+    ));
+    EXPECT_EQ(probe.calls, 1);
+    EXPECT_EQ(probe.clock, static_cast<void*>(fixture.clocks[1].bytes.data()));
+    EXPECT_TRUE(probe.stopped);
+    EXPECT_EQ(fixture.clocks[1].stoppedFlag(), 0u);
+
+    EXPECT_TRUE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        kStoppedFlagOff,
+        &countingSetClockStopped,
+        false
+    ));
+    EXPECT_EQ(probe.calls, 2);
+    EXPECT_FALSE(probe.stopped);
+}
+
+TEST(AndroidWeatherPinTest, DaylightCycleStoppedRejectsDeadManagerControlBlock) {
+    WorldClockFixture fixture;
+    fixture.managerCtrl.setAlive(false);
+
+    EXPECT_FALSE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        kStoppedFlagOff,
+        nullptr,
+        true
+    ));
+    EXPECT_EQ(fixture.clocks[1].stoppedFlag(), 0u);
+
+    // Negative clockCtrlOff skips the manager control-block check.
+    EXPECT_TRUE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        -1,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        kStoppedFlagOff,
+        nullptr,
+        true
+    ));
+    EXPECT_EQ(fixture.clocks[1].stoppedFlag(), 1u);
+}
+
+TEST(AndroidWeatherPinTest, DaylightCycleStoppedRejectsDeadEntryControlBlock) {
+    WorldClockFixture fixture;
+    fixture.entryCtrls[1].setAlive(false);
+
+    EXPECT_FALSE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        kStoppedFlagOff,
+        nullptr,
+        true
+    ));
+    EXPECT_EQ(fixture.clocks[1].stoppedFlag(), 0u);
+}
+
+TEST(AndroidWeatherPinTest, DaylightCycleStoppedRejectsMissingHashKey) {
+    WorldClockFixture fixture;
+    fixture.keys = {
+        kOverworldClockHash - 0x200u,
+        kOverworldClockHash - 0x100u,
+        kOverworldClockHash + 0x100u,
+    };
+
+    EXPECT_FALSE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        kStoppedFlagOff,
+        nullptr,
+        true
+    ));
+}
+
+TEST(AndroidWeatherPinTest, DaylightCycleStoppedRejectsMismatchedVectorSizes) {
+    WorldClockFixture fixture;
+    fixture.registry.setValues(fixture.values.data(), fixture.values.data() + 2);
+    EXPECT_FALSE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        kStoppedFlagOff,
+        nullptr,
+        true
+    ));
+
+    // Empty key span is rejected.
+    fixture.registry.setValues(fixture.values.data(), fixture.values.data() + 3);
+    fixture.registry.setKeys(fixture.keys.data(), fixture.keys.data());
+    EXPECT_FALSE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        kStoppedFlagOff,
+        nullptr,
+        true
+    ));
+
+    // Unaligned key byte span (not divisible by 8) is rejected.
+    auto const* const keysBytes = reinterpret_cast<uint8_t const*>(fixture.keys.data());
+    fixture.registry.setKeys(keysBytes, keysBytes + 4);
+    EXPECT_FALSE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        kStoppedFlagOff,
+        nullptr,
+        true
+    ));
+}
+
+TEST(AndroidWeatherPinTest, DaylightCycleStoppedRejectsNullPointersAndNegativeOffsets) {
+    WorldClockFixture fixture;
+
+    EXPECT_FALSE(setDaylightCycleStoppedInLevel(
+        nullptr,
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        kStoppedFlagOff,
+        nullptr,
+        true
+    ));
+    EXPECT_FALSE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        -1,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        kStoppedFlagOff,
+        nullptr,
+        true
+    ));
+    EXPECT_FALSE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        -1,
+        kKeysOff,
+        kValuesOff,
+        kStoppedFlagOff,
+        nullptr,
+        true
+    ));
+    EXPECT_FALSE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        -1,
+        kValuesOff,
+        kStoppedFlagOff,
+        nullptr,
+        true
+    ));
+    EXPECT_FALSE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        -1,
+        kStoppedFlagOff,
+        nullptr,
+        true
+    ));
+    EXPECT_FALSE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        -1,
+        nullptr,
+        true
+    ));
+
+    fixture.values[1].ptr = nullptr;
+    EXPECT_FALSE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        kStoppedFlagOff,
+        nullptr,
+        true
+    ));
+
+    fixture.manager.setClockRegistry(nullptr);
+    EXPECT_FALSE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        kStoppedFlagOff,
+        nullptr,
+        true
+    ));
+
+    fixture.level.setManager(nullptr);
+    EXPECT_FALSE(setDaylightCycleStoppedInLevel(
+        fixture.level.bytes.data(),
+        kTimeManagerOff,
+        kClockCtrlOff,
+        kClockRegistryOff,
+        kKeysOff,
+        kValuesOff,
+        kStoppedFlagOff,
+        nullptr,
+        true
+    ));
+}
+
+TEST(AndroidWeatherPinTest, ScopedDragonFightSuppressorClearsAndRestoresPointer) {
+    EndDimensionMemory dimension;
+    int                fakeFight = 42;
+    dimension.setDragonFight(&fakeFight);
+
+    {
+        ScopedDragonFightSuppressor suppressor(dimension.bytes.data(), kDragonFightOff);
+        EXPECT_TRUE(suppressor.active());
+        EXPECT_EQ(suppressor.saved(), static_cast<void*>(&fakeFight));
+        EXPECT_EQ(dimension.dragonFight(), nullptr);
+    }
+
+    EXPECT_EQ(dimension.dragonFight(), static_cast<void*>(&fakeFight));
+}
+
+TEST(AndroidWeatherPinTest, ScopedDragonFightSuppressorNoOpsOnNullOrNegativeOffset) {
+    {
+        ScopedDragonFightSuppressor suppressor(nullptr, kDragonFightOff);
+        EXPECT_FALSE(suppressor.active());
+        EXPECT_EQ(suppressor.saved(), nullptr);
+    }
+
+    EndDimensionMemory dimension;
+    int                fakeFight = 7;
+    dimension.setDragonFight(&fakeFight);
+    {
+        ScopedDragonFightSuppressor suppressor(dimension.bytes.data(), -1);
+        EXPECT_FALSE(suppressor.active());
+        EXPECT_EQ(suppressor.saved(), nullptr);
+        EXPECT_EQ(dimension.dragonFight(), static_cast<void*>(&fakeFight));
+    }
+    EXPECT_EQ(dimension.dragonFight(), static_cast<void*>(&fakeFight));
 }
 
 } // namespace

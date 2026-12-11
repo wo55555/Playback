@@ -32,12 +32,13 @@ struct AndroidGameAnchors {
     uintptr_t   vtableServerLevel      = 0;
     uintptr_t   vtableMultiPlayerLevel = 0;
     std::string clientLevelRttiClass;
-    uintptr_t   vtableDimension   = 0;
-    uintptr_t   vtableLocalPlayer = 0;
-    uintptr_t   vtablePlayer      = 0;
-    uintptr_t   vtableActor       = 0;
-    uintptr_t   vtableSceneStack  = 0;
-    uintptr_t   vtableOptions     = 0;
+    uintptr_t   vtableDimension       = 0;
+    uintptr_t   vtableTheEndDimension = 0;
+    uintptr_t   vtableLocalPlayer     = 0;
+    uintptr_t   vtablePlayer          = 0;
+    uintptr_t   vtableActor           = 0;
+    uintptr_t   vtableSceneStack      = 0;
+    uintptr_t   vtableOptions         = 0;
     std::string optionsRttiClass;
     uintptr_t   vtableLevelRenderer        = 0;
     uintptr_t   vtableLevelRendererPlayer  = 0;
@@ -53,121 +54,134 @@ struct AndroidGameAnchors {
     uintptr_t   vtableGuiData         = 0;
 
     // Primary vtable slot counts
-    int ciSlotCount          = 0;
-    int mgSlotCount          = 0;
-    int mcSlotCount          = 0;
-    int levelSlotCount       = 0;
-    int serverLevelSlotCount = 0;
-    int clientLevelSlotCount = 0;
-    int dimensionSlotCount   = 0;
-    int lpSlotCount          = 0;
-    int playerSlotCount      = 0;
-    int actorSlotCount       = 0;
-    int sceneStackSlotCount  = 0;
-    int optionsSlotCount     = 0;
-    int lrSlotCount          = 0;
-    int lrpSlotCount         = 0;
-    int lrcSlotCount         = 0;
-    int lpsSlotCount         = 0;
-    int necSlotCount         = 0;
-    int cnhSlotCount         = 0;
-    int ssfSlotCount         = 0;
+    int ciSlotCount              = 0;
+    int mgSlotCount              = 0;
+    int mcSlotCount              = 0;
+    int levelSlotCount           = 0;
+    int serverLevelSlotCount     = 0;
+    int clientLevelSlotCount     = 0;
+    int dimensionSlotCount       = 0;
+    int theEndDimensionSlotCount = 0;
+    int lpSlotCount              = 0;
+    int playerSlotCount          = 0;
+    int actorSlotCount           = 0;
+    int sceneStackSlotCount      = 0;
+    int optionsSlotCount         = 0;
+    int lrSlotCount              = 0;
+    int lrpSlotCount             = 0;
+    int lrcSlotCount             = 0;
+    int lpsSlotCount             = 0;
+    int necSlotCount             = 0;
+    int cnhSlotCount             = 0;
+    int ssfSlotCount             = 0;
 
     // Core engine & lifecycle anchors
-    int       ciUpdateSlot                  = -1;
-    uintptr_t ciUpdateVa                    = 0;
-    int       ciGetLocalPlayerSlot          = -1;
-    uintptr_t ciGetLocalPlayerVa            = 0;
-    int       ciGetMinecraftGameSlot        = -1;
-    uintptr_t ciGetMinecraftGameVa          = 0;
-    int32_t   ciMinecraftGameOff            = -1;
-    int       ciGetLevelSlot                = -1;
-    int       ciGetLevelConstSlot           = -1;
-    uintptr_t ciGetLevelVa                  = 0;
-    uintptr_t ciGetLevelConstVa             = 0;
-    uintptr_t mcGetLevelVa                  = 0;
-    int32_t   mcLevelOff                    = -1;
-    int       ciIsLeaveGameDoneSlot         = -1;
-    uintptr_t ciIsLeaveGameDoneVa           = 0;
-    int       levelIsLeaveGameDoneSlot      = -1;
-    int32_t   ciMinecraftOff                = -1;
-    int       ciGetOptionsSlot              = -1;
-    int       ciGetOptionsConstSlot         = -1;
-    uintptr_t ciGetOptionsVa                = 0;
-    uintptr_t ciGetOptionsConstVa           = 0;
-    int32_t   ciOptionsOff                  = -1;
-    int       ciGetLevelRendererSlot        = -1;
-    uintptr_t ciGetLevelRendererVa          = 0;
-    int32_t   ciLevelRendererOff            = -1;
-    int       ciSetCameraEntitySlot         = -1;
-    uintptr_t ciSetCameraEntityVa           = 0;
-    int       ciGetCameraEntitySlot         = -1;
-    uintptr_t ciGetCameraEntityVa           = 0;
-    int32_t   ciCameraEntityOff             = -1;
-    int       ciSetCameraTargetEntitySlot   = -1;
-    uintptr_t ciSetCameraTargetEntityVa     = 0;
-    int       ciGetCameraTargetEntitySlot   = -1;
-    uintptr_t ciGetCameraTargetEntityVa     = 0;
-    int32_t   ciCameraTargetEntityOff       = -1;
-    int       ciIsInGameSlot                = -1;
-    uintptr_t ciIsInGameVa                  = 0;
-    int       ciIsShowingMenuSlot           = -1;
-    uintptr_t ciIsShowingMenuVa             = 0;
+    int       ciUpdateSlot                = -1;
+    uintptr_t ciUpdateVa                  = 0;
+    int       ciGetLocalPlayerSlot        = -1;
+    uintptr_t ciGetLocalPlayerVa          = 0;
+    int       ciGetMinecraftGameSlot      = -1;
+    uintptr_t ciGetMinecraftGameVa        = 0;
+    int32_t   ciMinecraftGameOff          = -1;
+    int       ciGetLevelSlot              = -1;
+    int       ciGetLevelConstSlot         = -1;
+    uintptr_t ciGetLevelVa                = 0;
+    uintptr_t ciGetLevelConstVa           = 0;
+    uintptr_t mcGetLevelVa                = 0;
+    int32_t   mcLevelOff                  = -1;
+    int       ciIsLeaveGameDoneSlot       = -1;
+    uintptr_t ciIsLeaveGameDoneVa         = 0;
+    int       levelIsLeaveGameDoneSlot    = -1;
+    int32_t   ciMinecraftOff              = -1;
+    int       ciGetOptionsSlot            = -1;
+    int       ciGetOptionsConstSlot       = -1;
+    uintptr_t ciGetOptionsVa              = 0;
+    uintptr_t ciGetOptionsConstVa         = 0;
+    int32_t   ciOptionsOff                = -1;
+    int       ciGetLevelRendererSlot      = -1;
+    uintptr_t ciGetLevelRendererVa        = 0;
+    int32_t   ciLevelRendererOff          = -1;
+    int       ciSetCameraEntitySlot       = -1;
+    uintptr_t ciSetCameraEntityVa         = 0;
+    int       ciGetCameraEntitySlot       = -1;
+    uintptr_t ciGetCameraEntityVa         = 0;
+    int32_t   ciCameraEntityOff           = -1;
+    int       ciSetCameraTargetEntitySlot = -1;
+    uintptr_t ciSetCameraTargetEntityVa   = 0;
+    int       ciGetCameraTargetEntitySlot = -1;
+    uintptr_t ciGetCameraTargetEntityVa   = 0;
+    int32_t   ciCameraTargetEntityOff     = -1;
+    int       ciIsInGameSlot              = -1;
+    uintptr_t ciIsInGameVa                = 0;
+    int       ciIsShowingMenuSlot         = -1;
+    uintptr_t ciIsShowingMenuVa           = 0;
     // CI thunks comparing the top screen to progress_screen / world_loading_progress_screen.
     int       ciIsProgressScreenSlot             = -1;
     uintptr_t ciIsProgressScreenVa               = 0;
     int       ciIsWorldLoadingProgressScreenSlot = -1;
     uintptr_t ciIsWorldLoadingProgressScreenVa   = 0;
-    int       ciRequestLeaveGameSlot        = -1;
-    uintptr_t ciRequestLeaveGameVa          = 0;
-    int       ciRequestLeaveGameAsyncSlot   = -1;
-    uintptr_t ciRequestLeaveGameAsyncVa     = 0;
-    int       ciGetGuiDataSlot              = -1;
-    uintptr_t ciGetGuiDataVa                = 0;
-    int32_t   ciGuiDataOff                  = -1;
-    int       ciOnGameEventNotificationSlot = -1;
-    uintptr_t ciOnGameEventNotificationVa   = 0;
+    int       ciRequestLeaveGameSlot             = -1;
+    uintptr_t ciRequestLeaveGameVa               = 0;
+    int       ciRequestLeaveGameAsyncSlot        = -1;
+    uintptr_t ciRequestLeaveGameAsyncVa          = 0;
+    int       ciGetGuiDataSlot                   = -1;
+    uintptr_t ciGetGuiDataVa                     = 0;
+    int32_t   ciGuiDataOff                       = -1;
+    int       ciOnGameEventNotificationSlot      = -1;
+    uintptr_t ciOnGameEventNotificationVa        = 0;
     // ClientInstance::onTick body. Secondary vtable (offset_to_top -0x60) slot 5 is a
     // `sub x0,x0,#0x60; b <body>` thunk; this is the branch target. Optional.
     uintptr_t clientInstanceOnTickVa = 0;
 
-    uintptr_t mcUpdateVa             = 0;
+    uintptr_t mcUpdateVa = 0;
     // MinecraftGame::updateGraphics, sole xref of "Minecraft Game - Frame update". Not a vtable
     // slot, and distinct from mcUpdateVa (Minecraft::update). Optional: a miss is a note.
     uintptr_t mcUpdateGraphicsVa = 0;
     // MinecraftGame::_update, vtable slot 3 and sole xref of "Main app outer update". Optional.
-    uintptr_t mcOuterUpdateVa        = 0;
-    int       mcSetSimTimePauseSlot  = -1;
-    uintptr_t mcSetSimTimePauseVa    = 0;
-    int       mcSetSimTimeScaleSlot  = -1;
-    uintptr_t mcSetSimTimeScaleVa    = 0;
-    int       mcGetSimPausedSlot     = -1;
-    uintptr_t mcGetSimPausedVa       = 0;
-    int32_t   mcSimTimerOff          = -1;
-    bool      timerInlined           = false;
-    uintptr_t timerGetTimeScaleVa    = 0;
-    uintptr_t timerSetTimeScaleVa    = 0;
+    uintptr_t mcOuterUpdateVa       = 0;
+    int       mcSetSimTimePauseSlot = -1;
+    uintptr_t mcSetSimTimePauseVa   = 0;
+    int       mcSetSimTimeScaleSlot = -1;
+    uintptr_t mcSetSimTimeScaleVa   = 0;
+    int       mcGetSimPausedSlot    = -1;
+    uintptr_t mcGetSimPausedVa      = 0;
+    int32_t   mcSimTimerOff         = -1;
+    bool      timerInlined          = false;
+    uintptr_t timerGetTimeScaleVa   = 0;
+    uintptr_t timerSetTimeScaleVa   = 0;
     // Timer::advanceTime, the client tick clock ClientInstance::update calls twice. Optional.
-    uintptr_t timerAdvanceTimeVa     = 0;
+    uintptr_t timerAdvanceTimeVa = 0;
     // SubChunk state at +0x18: `ldr w0,[x0,#0x18]; ret` then `str w1,[x0,#0x18]; ret`. Optional.
     uintptr_t subChunkStateGetVa     = 0;
     uintptr_t subChunkStateSetVa     = 0;
     int32_t   timerTimeScaleOff      = -1;
     int32_t   timerTicksPerSecondOff = -1;
 
-    int       levelTickSlot          = -1;
-    uintptr_t levelTickVa            = 0;
+    int       levelTickSlot = -1;
+    uintptr_t levelTickVa   = 0;
     // Level::setTime(int), self-discovered from LegacyClientNetworkHandler::handle(SetTimePacket).
-    int       levelSetTimeSlot       = -1;
-    uintptr_t levelSetTimeVa         = 0;
+    int       levelSetTimeSlot = -1;
+    uintptr_t levelSetTimeVa   = 0;
     // ClientLevel time-manager pointer. Level::setTime's `blr` loads a ClientLevel vtable slot
     // (`ldr xN,[xM,#slot*8]; blr xN`); that slot's function is `ldr x0,[x0,#imm]; ret`, and the
     // immediate is this offset. setTime is not null safe, so the runtime checks the field before
     // the call. Optional: a miss is a note, and an unresolved offset stays -1.
     int32_t levelTimeManagerOff = -1;
-    int     serverLevelSubTickSlot = -1;
-    uintptr_t serverLevelSubTickVa   = 0;
-    uintptr_t clientLevelTickVa      = 0;
+    // Daylight / WorldClock stop chain. Optional: misses are notes, never resolution errors.
+    // TickTimeManagerClient getter loads control-block pointer at tickTimeManagerClockCtrlOff and
+    // raw WorldClockRegistry* at tickTimeManagerClockRegistryOff; WorldClockRegistry stores sorted
+    // key/value vector pairs at worldClockRegistryKeysOff / worldClockRegistryValuesOff; each
+    // WorldClock holds its stopped bool at worldClockStoppedFlagOff and toggles it via
+    // worldClockSetStoppedVa.
+    int32_t   tickTimeManagerClockCtrlOff     = -1;
+    int32_t   tickTimeManagerClockRegistryOff = -1;
+    int32_t   worldClockRegistryKeysOff       = -1;
+    int32_t   worldClockRegistryValuesOff     = -1;
+    int32_t   worldClockStoppedFlagOff        = -1;
+    uintptr_t worldClockSetStoppedVa          = 0;
+    int       serverLevelSubTickSlot          = -1;
+    uintptr_t serverLevelSubTickVa            = 0;
+    uintptr_t clientLevelTickVa               = 0;
 
     int       sceneStackGetTopScreenNameSlot = -1;
     uintptr_t sceneStackGetTopScreenNameVa   = 0;
@@ -190,12 +204,23 @@ struct AndroidGameAnchors {
     // Dimension::getDimensionId() (ldr w0,[x0,#off]; ret). Kept for diagnostics. The local
     // player's dimension id is not an Actor field on 1.26.60.4, so actorDimensionOff stays
     // unresolved and the reader uses dimensionTypeGetterVa instead.
-    int32_t   actorDimensionOff                = -1;
-    int       dimensionGetIdSlot               = -1;
-    uintptr_t dimensionGetIdVa                 = 0;
-    int32_t   dimensionIdOff                   = -1;
-    // ClientLevel::getDimension(DimensionType) -> WeakRef<Dimension>. ClientLevel vtable slot 6, whose
-    // body is `ldr x9,[x0,#imm]; and x1,x1,#imm; ldr x0,[x9,#imm]; b <shared>`. Resolve only. Optional.
+    int32_t   actorDimensionOff  = -1;
+    int       dimensionGetIdSlot = -1;
+    uintptr_t dimensionGetIdVa   = 0;
+    int32_t   dimensionIdOff     = -1;
+    // Dimension::getTimeOfDay(int, float). Dimension vtable slot converting tick time into sky
+    // phase via `mov w?, #24000`, `fdiv`, and `fmov s?, #0.25`. Optional.
+    int       dimensionGetTimeOfDaySlot = -1;
+    uintptr_t dimensionGetTimeOfDayVa   = 0;
+    // TheEndDimension::tick and mEndDragonFight offset. Resolved via TheEndDimension RTTI vtable,
+    // "DragonFight" deserialize xref, and super-calling Dimension::tick override. Optional.
+    int       theEndDimensionTickSlot       = -1;
+    uintptr_t theEndDimensionTickVa         = 0;
+    int32_t   theEndDimensionDragonFightOff = -1;
+    // ClientLevel::getDimension(DimensionType) -> WeakRef<Dimension>. Prefers ClientLevel vtable
+    // slot 7 (pure lookup, avoiding getOrCreateDimension at slot 6) and falls back to slot 6 only
+    // if slot 7 does not match the 4-insn prefix
+    // `ldr x9,[x0,#imm]; and x1,x1,#imm; ldr x0,[x9,#imm]; b <shared>`. Optional.
     int       clientLevelGetDimensionSlot = -1;
     uintptr_t clientLevelGetDimensionVa   = 0;
     // Dimension::mWeather and the Weather rain/lightning targets. The pointer is the `str` written
@@ -203,21 +228,21 @@ struct AndroidGameAnchors {
     // constructor VA comes from that `bl`, never from a store inside the constructor); the targets
     // are the two `str s0` immediates in the Weather vtable slot that stores both. Resolve only.
     // Optional.
-    int32_t dimensionWeatherOff          = -1;
-    int32_t weatherRainTargetOff         = -1;
-    int32_t weatherLightningTargetOff    = -1;
+    int32_t dimensionWeatherOff       = -1;
+    int32_t weatherRainTargetOff      = -1;
+    int32_t weatherLightningTargetOff = -1;
     // int(Actor*) that reads DimensionTypeComponent. Self-discovered; 0 if unresolved.
     // x0 is the Actor pointer: registry at actor+0x10, entity id at actor+0x18. The body ends in
     // `ldr w0, [x8, x9, lsl #2]` (0xB8697900). Missing the component aborts, so the caller probes
     // the entt layout first and only invokes this for a component that is already present.
-    uintptr_t dimensionTypeGetterVa            = 0;
-    int       actorLerpMotionSlot              = -1;
-    uintptr_t actorLerpMotionVa                = 0;
-    uintptr_t actorSetPosVa                    = 0;
-    uintptr_t actorSetPosImplVa                = 0;
-    uintptr_t actorSetRotVa                    = 0;
-    uintptr_t actorGetPosPrevVa                = 0;
-    uintptr_t actorGetPosDeltaVa               = 0;
+    uintptr_t dimensionTypeGetterVa = 0;
+    int       actorLerpMotionSlot   = -1;
+    uintptr_t actorLerpMotionVa     = 0;
+    uintptr_t actorSetPosVa         = 0;
+    uintptr_t actorSetPosImplVa     = 0;
+    uintptr_t actorSetRotVa         = 0;
+    uintptr_t actorGetPosPrevVa     = 0;
+    uintptr_t actorGetPosDeltaVa    = 0;
 
     int32_t   lrLevelRendererPlayerOff   = -1;
     uintptr_t lrGetLevelRendererPlayerVa = 0;
@@ -227,11 +252,15 @@ struct AndroidGameAnchors {
     int32_t   lrcCameraTargetPosOff      = -1;
     int       lrpPreRenderUpdateSlot     = -1;
     uintptr_t lrpPreRenderUpdateVa       = 0;
-    int       lrcRenderSlot              = -1;
-    uintptr_t lrcRenderVa                = 0;
-    uintptr_t lrpGetFovVa                = 0;
-    uintptr_t lrpSetupCameraVa           = 0;
-    uintptr_t lrRenderLevelVa            = 0;
+    // LevelRendererPlayer::tickRain, unique LRP vtable slot referencing "ambient.weather.rain".
+    // Optional.
+    int       lrpTickRainSlot  = -1;
+    uintptr_t lrpTickRainVa    = 0;
+    int       lrcRenderSlot    = -1;
+    uintptr_t lrcRenderVa      = 0;
+    uintptr_t lrpGetFovVa      = 0;
+    uintptr_t lrpSetupCameraVa = 0;
+    uintptr_t lrRenderLevelVa  = 0;
     // ParticleSystemEngine::tick, the steady_clock stamp just after a now() stub. Optional.
     uintptr_t particleEngineTickVa = 0;
     // ItemInHandRenderer::tick, the first `bl` after the onTick body loads ItemInHandRenderer*
@@ -413,8 +442,7 @@ struct MemOp {
 // The Dimension::mWeather immediate: the `str` that follows the `bl` to the Weather constructor.
 // One instruction may sit between them (the 1.26.66.1 constructor reloads the field before writing
 // it); anything further away belongs to a different call. nullopt when the window has no such pair.
-[[nodiscard]] inline std::optional<int32_t>
-dimensionWeatherStore(uint32_t const* words, size_t count) noexcept {
+[[nodiscard]] inline std::optional<int32_t> dimensionWeatherStore(uint32_t const* words, size_t count) noexcept {
     if (words == nullptr) return std::nullopt;
     for (size_t j = 0; j + 1u < count; ++j) {
         if (!isBl(words[j])) continue;
