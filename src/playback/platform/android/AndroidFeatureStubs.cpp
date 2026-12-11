@@ -61,11 +61,15 @@ namespace playback::visuals {
 
 // --- ReplayContainerKeepOpenHook.h ---
 
-void setReplayContainerKeepOpen(bool enable) { (void)enable; }
+void setReplayContainerKeepOpen(bool enable) {
+    platform::android::AndroidGameRuntime::instance().setContainerKeepOpen(enable);
+}
 
-void releaseReplayContainerKeepOpen() {}
+void releaseReplayContainerKeepOpen() { platform::android::AndroidGameRuntime::instance().releaseContainerKeepOpen(); }
 
-uint64_t replayContainerKeepOpenOverrides() { return 0; }
+uint64_t replayContainerKeepOpenOverrides() {
+    return platform::android::AndroidGameRuntime::instance().containerKeepOpenOverrides();
+}
 
 // --- ClientCameraCapture.h ---
 

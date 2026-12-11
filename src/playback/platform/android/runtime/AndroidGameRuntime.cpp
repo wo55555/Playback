@@ -62,6 +62,7 @@ using LrpGetFovFn              = float (*)(void* lrp, float alpha, bool applyEff
 using DimensionGetTimeOfDayFn  = float (*)(void* dim, int32_t time, float alpha);
 using LrpTickRainFn            = void (*)(void* lrp);
 using TheEndDimensionTickFn    = void (*)(void* dim);
+using ContainerIsStillValidFn  = bool (*)(void* ctrl);
 using McBoolFn                 = bool (*)(void* mc);
 using McSetSimTimePauseFn      = void (*)(void* mc, bool paused);
 using McSetSimTimeScaleFn      = void (*)(void* mc, float scale);
@@ -621,6 +622,22 @@ void lrpTickRainDetour(void* lrp) { AndroidGameRuntime::instance().onLrpTickRain
 
 void theEndDimensionTickDetour(void* dim) { AndroidGameRuntime::instance().onTheEndDimensionTick(dim); }
 
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+template <size_t Index>
+bool containerIsStillValidDetour(void* ctrl) {
+    return AndroidGameRuntime::instance().onContainerIsStillValid(Index, ctrl);
+}
+
+template <size_t... Indices>
+constexpr std::array<ContainerIsStillValidFn, sizeof...(Indices)>
+makeContainerIsStillValidTrampolines(std::index_sequence<Indices...>) noexcept {
+    return {&containerIsStillValidDetour<Indices>...};
+}
+
+constexpr auto kContainerIsStillValidTrampolines =
+    makeContainerIsStillValidTrampolines(std::make_index_sequence<AndroidGameRuntime::kMaxContainerKeepOpenHooks>{});
+#endif
+
 void proxyDispatcherDtor(void*) noexcept {}
 
 void proxyDispatcherHandle(
@@ -692,6 +709,7 @@ struct AndroidGameRuntime::HookOwner {
     pl::memory::HookHandle dimensionGetTimeOfDayHook;
     pl::memory::HookHandle lrpTickRainHook;
     pl::memory::HookHandle theEndDimensionTickHook;
+    std::array<pl::memory::HookHandle, AndroidGameRuntime::kMaxContainerKeepOpenHooks> containerIsStillValidHooks;
 #endif
 };
 
@@ -1074,6 +1092,7 @@ void AndroidGameRuntime::shutdown() {
         mPendingSubChunkRequests.clear();
     }
     clearCameraOverride();
+    releaseContainerKeepOpen();
 
     {
         std::lock_guard lock(mLifecycleMutex);
@@ -3252,6 +3271,134 @@ void AndroidGameRuntime::onTheEndDimensionTick(void* dim) {
     }
 
     orig(dim);
+}
+
+void AndroidGameRuntime::setContainerKeepOpen(bool enable) {
+    if (!enable) {
+        mContainerKeepOpenEnabled.store(false, std::memory_order_release);
+        return;
+    }
+    if (mStopping.load(std::memory_order_acquire)) {
+        mContainerKeepOpenEnabled.store(false, std::memory_order_release);
+        return;
+    }
+
+    std::lock_guard lock(mContainerKeepOpenMutex);
+    if (mStopping.load(std::memory_order_acquire)) {
+        mContainerKeepOpenEnabled.store(false, std::memory_order_release);
+        return;
+    }
+
+    if (!mContainerKeepOpenHooked.load(std::memory_order_acquire)) {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+        AndroidGameAnchors anchorsCopy;
+        {
+            std::lock_guard lifecycleLock(mLifecycleMutex);
+            if (!mInitialized) {
+                mContainerKeepOpenEnabled.store(false, std::memory_order_release);
+                return;
+            }
+            anchorsCopy = mDetourAnchors;
+        }
+
+        auto const& vas = anchorsCopy.containerIsStillValidVas;
+        if (vas.empty()) {
+            ports::logWarn("AndroidGameRuntime: containerIsStillValidVas empty; container keep-open hook unavailable");
+            mContainerKeepOpenEnabled.store(false, std::memory_order_release);
+            return;
+        }
+
+        size_t const totalTargets = vas.size();
+        size_t const targetCount  = std::min(totalTargets, kMaxContainerKeepOpenHooks);
+        if (totalTargets > kMaxContainerKeepOpenHooks) {
+            ports::logWarn(
+                "AndroidGameRuntime: containerIsStillValidVas count ({}) exceeds max ({}); truncating",
+                totalTargets,
+                kMaxContainerKeepOpenHooks
+            );
+        }
+
+        size_t installed = 0;
+        if (mHookOwner) {
+            for (size_t i = 0; i < targetCount; ++i) {
+                uintptr_t const   va = vas[i];
+                std::atomic<bool> slotHooked{false};
+                if (installDetour(
+                        va,
+                        anchorsCopy,
+                        reinterpret_cast<pl::memory::FuncPtr>(kContainerIsStillValidTrampolines[installed]),
+                        mOrigContainerIsStillValid[installed],
+                        mHookOwner->containerIsStillValidHooks[installed],
+                        slotHooked,
+                        "ContainerScreenController::_isStillValid"
+                    )) {
+                    mHookedContainerIsStillValidVa[installed] = va;
+                    ++installed;
+                }
+            }
+        }
+        mContainerKeepOpenHookCount = installed;
+        mContainerKeepOpenHooked.store(installed > 0, std::memory_order_release);
+        if (installed > 0) {
+            ports::logInfo(
+                "AndroidGameRuntime: containerKeepOpen hooked {}/{} _isStillValid targets",
+                installed,
+                targetCount
+            );
+        } else {
+            ports::logWarn("AndroidGameRuntime: failed to hook any ContainerScreenController::_isStillValid target");
+        }
+#else
+        ports::logWarn("AndroidGameRuntime: containerKeepOpen unavailable without preloader hook backend");
+#endif
+    }
+
+    mContainerKeepOpenEnabled.store(
+        enable && mContainerKeepOpenHooked.load(std::memory_order_acquire),
+        std::memory_order_release
+    );
+}
+
+void AndroidGameRuntime::releaseContainerKeepOpen() {
+    mContainerKeepOpenEnabled.store(false, std::memory_order_release);
+
+    std::lock_guard lock(mContainerKeepOpenMutex);
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    if (mHookOwner) {
+        for (size_t i = 0; i < mContainerKeepOpenHookCount; ++i) {
+            mHookOwner->containerIsStillValidHooks[i].reset();
+        }
+    }
+#endif
+    for (size_t i = 0; i < kMaxContainerKeepOpenHooks; ++i) {
+        clearOrigPtr(mOrigContainerIsStillValid[i]);
+    }
+    mHookedContainerIsStillValidVa.fill(0);
+    mContainerKeepOpenHookCount = 0;
+    mContainerKeepOpenHooked.store(false, std::memory_order_release);
+}
+
+uint64_t AndroidGameRuntime::containerKeepOpenOverrides() const noexcept {
+    return mContainerKeepOpenOverrides.load(std::memory_order_relaxed);
+}
+
+bool AndroidGameRuntime::onContainerIsStillValid(size_t index, void* ctrl) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    if (index >= kMaxContainerKeepOpenHooks) {
+        return false;
+    }
+    auto orig = reinterpret_cast<ContainerIsStillValidFn>(loadOrigPtr(mOrigContainerIsStillValid[index]));
+    if (!orig) {
+        return false;
+    }
+    bool const valid = orig(ctrl);
+    if (!valid && !mStopping.load(std::memory_order_acquire)
+        && mContainerKeepOpenEnabled.load(std::memory_order_acquire)) {
+        mContainerKeepOpenOverrides.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    return valid;
 }
 
 } // namespace playback::platform::android

@@ -102,6 +102,8 @@ public:
         "RawSharedPtr must be non-trivially destructible for AAPCS64 x8 sret"
     );
 
+    static constexpr size_t kMaxContainerKeepOpenHooks = 32;
+
     static AndroidGameRuntime& instance();
 
     AndroidGameRuntime(AndroidGameRuntime const&)            = delete;
@@ -161,6 +163,10 @@ public:
     [[nodiscard]] bool isNativeUiHooked() const noexcept;
     [[nodiscard]] bool isWorldEnvHooked() const noexcept;
 
+    void                   setContainerKeepOpen(bool enable);
+    void                   releaseContainerKeepOpen();
+    [[nodiscard]] uint64_t containerKeepOpenOverrides() const noexcept;
+
     void setThirdPerson(bool thirdPerson);
     void setSimPaused(bool paused);
     void setSimTimeScale(float scale);
@@ -199,6 +205,7 @@ public:
     float    onDimensionGetTimeOfDay(void* dim, int32_t time, float alpha);
     void     onLrpTickRain(void* lrp);
     void     onTheEndDimensionTick(void* dim);
+    bool     onContainerIsStillValid(size_t index, void* ctrl);
 
 private:
     AndroidGameRuntime();
@@ -375,6 +382,14 @@ private:
     NativeUiCallbacks  mNativeUiCallbacks{};
     bool               mHasLastHudSig{false};
     uint64_t           mLastHudSig{0};
+
+    std::mutex                                        mContainerKeepOpenMutex;
+    std::array<void*, kMaxContainerKeepOpenHooks>     mOrigContainerIsStillValid{};
+    std::array<uintptr_t, kMaxContainerKeepOpenHooks> mHookedContainerIsStillValidVa{};
+    size_t                                            mContainerKeepOpenHookCount{0};
+    std::atomic<bool>                                 mContainerKeepOpenEnabled{false};
+    std::atomic<bool>                                 mContainerKeepOpenHooked{false};
+    std::atomic<uint64_t>                             mContainerKeepOpenOverrides{0};
 };
 
 } // namespace playback::platform::android
