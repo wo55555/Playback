@@ -340,6 +340,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/ui/FloatingPillModel.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/GestureRecognizer.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/InputModeTracker.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/ui/KeyInputRouter.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/RecordingHudModel.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/SettingsSchema.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/TouchDisambiguator.cpp"

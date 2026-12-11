@@ -355,6 +355,7 @@ local playback_core_files = {
     "src/playback/core/ui/FloatingPillModel.cpp",
     "src/playback/core/ui/GestureRecognizer.cpp",
     "src/playback/core/ui/InputModeTracker.cpp",
+    "src/playback/core/ui/KeyInputRouter.cpp",
     "src/playback/core/ui/RecordingHudModel.cpp",
     "src/playback/core/ui/SettingsSchema.cpp",
     "src/playback/core/ui/TouchDisambiguator.cpp",
