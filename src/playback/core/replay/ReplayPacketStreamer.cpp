@@ -423,7 +423,7 @@ bool ReplayPacketStreamer::seekToTick(int targetTick, uint64_t currentSubChunkRe
     }
 
     applySnapshotContext(ctx);
-    enqueueFilteredPackets(catchupPkts, /*isInitialSnapshot=*/false, /*deferSubChunks=*/true);
+    enqueueFilteredPackets(catchupPkts, /*isInitialSnapshot=*/false, /*deferSubChunks=*/true, /*dropSeekCatchUp=*/true);
     mAppliedTick = mArchiveReader.currentTick();
 
     if (clampedTick > 0 && mHasLatestPose) {
@@ -1184,9 +1184,13 @@ void ReplayPacketStreamer::applyTickPose(format::ReplayTickBatch const& batch) {
 void ReplayPacketStreamer::enqueueFilteredPackets(
     std::vector<format::ReplayPacketEvent> const& events,
     bool                                          isInitialSnapshot,
-    bool                                          deferSubChunks
+    bool                                          deferSubChunks,
+    bool                                          dropSeekCatchUp
 ) {
     auto enqueueOne = [&](format::ReplayPacketEvent const& evt) {
+        if (dropSeekCatchUp && !evt.isSnapshot && shouldDropPacketDuringSeekCatchUp(evt.packetId, evt.payload)) {
+            return;
+        }
         {
             std::lock_guard rosterLock(mRosterMutex);
             mEntityRoster.observePacket(evt.packetId, evt.payload, evt.isLocalPlayer);
@@ -1305,6 +1309,16 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
         return;
     }
 
+    auto const isSnapshotDimensionData = [isInitialSnapshot](format::ReplayPacketEvent const& evt) {
+        return (isInitialSnapshot || evt.isSnapshot) && evt.packetId == protocol::PacketIds::DimensionDataPacket;
+    };
+
+    for (auto const& evt : events) {
+        if (isSnapshotDimensionData(evt)) {
+            enqueueOne(evt);
+        }
+    }
+
     if (deferSubChunks) {
         for (auto const& evt : events) {
             if (isChunkPacketId(evt.packetId)) {
@@ -1319,7 +1333,7 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
 
     for (auto const& evt : events) {
         bool const isSnap = isInitialSnapshot || evt.isSnapshot;
-        if (isSnap && !isDeferredChunk(evt) && !isEntitySpawnPacketId(evt.packetId)) {
+        if (isSnap && !isSnapshotDimensionData(evt) && !isDeferredChunk(evt) && !isEntitySpawnPacketId(evt.packetId)) {
             enqueueOne(evt);
         }
     }

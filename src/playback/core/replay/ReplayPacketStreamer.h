@@ -154,7 +154,8 @@ private:
     void enqueueFilteredPackets(
         std::vector<format::ReplayPacketEvent> const& events,
         bool                                          isInitialSnapshot,
-        bool                                          deferSubChunks
+        bool                                          deferSubChunks,
+        bool                                          dropSeekCatchUp = false
     );
     void enqueueEntityMoves(
         std::span<format::EntityMoveSample const> moves,

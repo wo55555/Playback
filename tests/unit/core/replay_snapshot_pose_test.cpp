@@ -282,5 +282,171 @@ TEST(ReplaySnapshotPoseTest, StreamerClampUsesRecordedDimensionHeightRange) {
     EXPECT_NEAR(fallbackLow.camY, -58.0f, 1e-3f);
 }
 
+TEST(ReplaySnapshotPoseTest, ArchiveDispatchInitialCameraUsesRecordedHeightRange) {
+    FakeZipArchive zip;
+    std::string    err;
+
+    auto makeRangeContext = [](int32_t minHeight, int32_t maxHeight, float y) {
+        auto ctx               = poseContext(0.5f, y, 0.5f, false);
+        ctx.dimensionMinHeight = minHeight;
+        ctx.dimensionMaxHeight = maxHeight;
+        return ctx;
+    };
+
+    // Custom dimension (-128..512) preserves in-range Y above 300 and below -58.
+    ASSERT_TRUE(writePoseArchive(
+        zip,
+        "memory/custom_high_pose.playback",
+        makeRangeContext(-128, 512, 400.5f),
+        std::nullopt,
+        &err
+    )) << err;
+    ReplayArchiveDispatch customHighDispatch;
+    ASSERT_TRUE(customHighDispatch.open(zip, "memory/custom_high_pose.playback", "1.26.60", 944, &err)) << err;
+    auto const customHighCam = customHighDispatch.initialCameraPose();
+    ASSERT_TRUE(customHighCam.has_value());
+    EXPECT_NEAR(customHighCam->y, 400.5f, 1e-3f);
+
+    ASSERT_TRUE(writePoseArchive(
+        zip,
+        "memory/custom_low_pose.playback",
+        makeRangeContext(-128, 512, -100.5f),
+        std::nullopt,
+        &err
+    )) << err;
+    ReplayArchiveDispatch customLowDispatch;
+    ASSERT_TRUE(customLowDispatch.open(zip, "memory/custom_low_pose.playback", "1.26.60", 944, &err)) << err;
+    auto const customLowCam = customLowDispatch.initialCameraPose();
+    ASSERT_TRUE(customLowCam.has_value());
+    EXPECT_NEAR(customLowCam->y, -100.5f, 1e-3f);
+
+    // Nether (0..128) keeps boundary Y=128 and rejects out-of-range Y=135 when hasView is false.
+    ASSERT_TRUE(
+        writePoseArchive(zip, "memory/nether_edge_pose.playback", makeRangeContext(0, 128, 128.0f), std::nullopt, &err)
+    ) << err;
+    ReplayArchiveDispatch netherEdgeDispatch;
+    ASSERT_TRUE(netherEdgeDispatch.open(zip, "memory/nether_edge_pose.playback", "1.26.60", 944, &err)) << err;
+    auto const netherEdgeCam = netherEdgeDispatch.initialCameraPose();
+    ASSERT_TRUE(netherEdgeCam.has_value());
+    EXPECT_NEAR(netherEdgeCam->y, 128.0f, 1e-3f);
+
+    ASSERT_TRUE(
+        writePoseArchive(zip, "memory/nether_oob_pose.playback", makeRangeContext(0, 128, 135.0f), std::nullopt, &err)
+    ) << err;
+    ReplayArchiveDispatch netherOobDispatch;
+    ASSERT_TRUE(netherOobDispatch.open(zip, "memory/nether_oob_pose.playback", "1.26.60", 944, &err)) << err;
+    EXPECT_FALSE(netherOobDispatch.initialCameraPose().has_value());
+
+    // Unset range (0..0) falls back to [-58, 300] clamp for plausible fallback positions.
+    ASSERT_TRUE(
+        writePoseArchive(zip, "memory/fallback_high_pose.playback", makeRangeContext(0, 0, 315.0f), std::nullopt, &err)
+    ) << err;
+    ReplayArchiveDispatch fallbackHighDispatch;
+    ASSERT_TRUE(fallbackHighDispatch.open(zip, "memory/fallback_high_pose.playback", "1.26.60", 944, &err)) << err;
+    auto const fallbackHighCam = fallbackHighDispatch.initialCameraPose();
+    ASSERT_TRUE(fallbackHighCam.has_value());
+    EXPECT_NEAR(fallbackHighCam->y, 300.0f, 1e-3f);
+}
+
+TEST(ReplaySnapshotPoseTest, ExternalSnapshotEmitsDimensionDataBeforeChunksOnce) {
+    ReplayPacketStreamer streamer;
+    streamer.beginExternalStream();
+    streamer.beginExternalSnapshot(0, poseContext(0.5f, 64.62f, 0.5f, false));
+    streamer.pushExternalPacket(protocol::PacketIds::FullChunkData, "chunk_a", false, false, false);
+    streamer.pushExternalPacket(protocol::PacketIds::SetTime, "time_a", false, false, false);
+    streamer.pushExternalPacket(protocol::PacketIds::DimensionDataPacket, "dim_data_a", true, false, false);
+    streamer.endExternalSnapshot();
+
+    auto const batch          = streamer.popNextInjectBatch();
+    int        dimDataIndex   = -1;
+    int        dimDataCount   = 0;
+    int        fullChunkIndex = -1;
+    for (int i = 0; i < static_cast<int>(batch.size()); ++i) {
+        if (batch[static_cast<std::size_t>(i)].packetId == protocol::PacketIds::DimensionDataPacket) {
+            if (dimDataIndex < 0) {
+                dimDataIndex = i;
+            }
+            ++dimDataCount;
+        } else if (batch[static_cast<std::size_t>(i)].packetId == protocol::PacketIds::FullChunkData) {
+            if (fullChunkIndex < 0) {
+                fullChunkIndex = i;
+            }
+        }
+    }
+    EXPECT_EQ(dimDataCount, 1);
+    ASSERT_GE(dimDataIndex, 0);
+    ASSERT_GE(fullChunkIndex, 0);
+    EXPECT_LT(dimDataIndex, fullChunkIndex);
+}
+
+TEST(ReplaySnapshotPoseTest, SeekToTickDropsTransientCatchUpPacketsAndKeepsPersistent) {
+    FakeZipArchive                       zip;
+    testing::fakes::ScopedFakeZipArchive scopedZip(zip);
+    std::string                          err;
+    std::filesystem::path const          archivePath("memory/seek_filter_test.playback");
+
+    PlaybackArchiveWriter writer;
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "SeekFilter",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 944,
+            .ticksPerChunk   = 20,
+        },
+        poseContext(10.5f, 64.62f, -4.5f, false)
+    );
+    writer.recordPacket(protocol::PacketIds::FullChunkData, "snap_chunk");
+    writer.recordPacket(protocol::PacketIds::DimensionDataPacket, "snap_dim_data");
+    writer.recordSnapshotPacket(protocol::PacketIds::SetTime, "snap_time");
+    writer.recordCreateLocalPlayer(placeholderLocalPlayer(10.5f, 64.62f, -4.5f));
+    writer.recordTick();
+
+    // Tick 1 catch-up packets: transient sound/particle should be dropped, persistent UpdateBlock kept.
+    writer.recordPacket(protocol::PacketIds::PlaySound, "transient_sound");
+    writer.recordPacket(protocol::PacketIds::SpawnParticleEffect, "transient_particle");
+    writer.recordPacket(protocol::PacketIds::UpdateBlock, "persistent_block_edit");
+    writer.recordTick();
+    writer.recordTick();
+    ASSERT_TRUE(writer.finishAndSave(zip, archivePath, &err)) << err;
+
+    ReplayPacketStreamer streamer;
+    streamer.setTargetGameVersion("1.26.60");
+    ASSERT_TRUE(streamer.openArchive(archivePath, &err)) << err;
+    ASSERT_TRUE(streamer.seekToTick(2, 0, &err)) << err;
+
+    auto const batch                  = streamer.popNextInjectBatch();
+    bool       sawTransientSound      = false;
+    bool       sawTransientParticle   = false;
+    bool       sawPersistentBlockEdit = false;
+    bool       sawSnapTime            = false;
+    int        dimDataIndex           = -1;
+    int        fullChunkIndex         = -1;
+
+    for (int i = 0; i < static_cast<int>(batch.size()); ++i) {
+        auto const& pkt = batch[static_cast<std::size_t>(i)];
+        if (pkt.packetId == protocol::PacketIds::PlaySound) {
+            sawTransientSound = true;
+        } else if (pkt.packetId == protocol::PacketIds::SpawnParticleEffect) {
+            sawTransientParticle = true;
+        } else if (pkt.packetId == protocol::PacketIds::UpdateBlock && pkt.payload == "persistent_block_edit") {
+            sawPersistentBlockEdit = true;
+        } else if (pkt.packetId == protocol::PacketIds::SetTime && pkt.payload == "snap_time") {
+            sawSnapTime = true;
+        } else if (pkt.packetId == protocol::PacketIds::DimensionDataPacket && dimDataIndex < 0) {
+            dimDataIndex = i;
+        } else if (pkt.packetId == protocol::PacketIds::FullChunkData && fullChunkIndex < 0) {
+            fullChunkIndex = i;
+        }
+    }
+
+    EXPECT_FALSE(sawTransientSound);
+    EXPECT_FALSE(sawTransientParticle);
+    EXPECT_TRUE(sawPersistentBlockEdit);
+    EXPECT_TRUE(sawSnapTime);
+    ASSERT_GE(dimDataIndex, 0);
+    ASSERT_GE(fullChunkIndex, 0);
+    EXPECT_LT(dimDataIndex, fullChunkIndex);
+}
+
 } // namespace
 } // namespace playback::core::replay
