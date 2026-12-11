@@ -349,6 +349,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/platform/io/LibzipArchive.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/io/StbImageCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/PlatformHost.cpp"
+    "${PLAYBACK_ROOT}/src/playback/ports/GameAudioGainStage.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/PcmAudioOutput.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/ProcessIdentity.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/ProcessRunner.cpp"

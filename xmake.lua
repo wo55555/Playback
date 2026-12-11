@@ -364,6 +364,7 @@ local playback_core_files = {
     "src/playback/platform/io/LibzipArchive.cpp",
     "src/playback/platform/io/StbImageCodec.cpp",
     "src/playback/ports/PlatformHost.cpp",
+    "src/playback/ports/GameAudioGainStage.cpp",
     "src/playback/ports/PcmAudioOutput.cpp",
     "src/playback/ports/ProcessIdentity.cpp",
     "src/playback/ports/ProcessRunner.cpp",
