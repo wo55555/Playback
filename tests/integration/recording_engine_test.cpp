@@ -161,6 +161,8 @@ public:
 
     void onRecordingStopped() override { ++recordingStoppedCalls; }
 
+    void onRecordingFailed(std::string_view reason) override { lastFailure.assign(reason); }
+
     void onRecordingAborted() override { ++recordingAbortedCalls; }
 
     void onPendingRecordingDiscarded() override { ++pendingDiscardedCalls; }
@@ -200,6 +202,10 @@ public:
     }
 
     void collectTickStateDelta(RecordingTickDelta& out) override {
+        if (!tickStateFailure.empty()) {
+            out.failure = tickStateFailure;
+            return;
+        }
         if (!queuedPackets.empty()) {
             for (auto& pkt : queuedPackets) {
                 out.packets.push_back(std::move(pkt));
@@ -259,11 +265,13 @@ public:
     int                                 recordingStartedCalls{0};
     int                                 recordingStoppedCalls{0};
     int                                 recordingAbortedCalls{0};
+    std::string                         lastFailure;
     int                                 pendingDiscardedCalls{0};
     int                                 initialSnapshotCalls{0};
     int                                 beginRotationCalls{0};
     int                                 rotationSnapshotCalls{0};
 
+    std::string                             tickStateFailure;
     std::vector<SerializedPacket>           queuedPackets;
     std::vector<EntityMoveSample>           queuedEntityMoves;
     std::optional<int32_t>                  queuedPersistentBlockDimension;
@@ -649,6 +657,36 @@ TEST(RecordingEngineIntegrationTest, FlushesPersistentBlockAndItemUpdatesOnNorma
     EXPECT_EQ(batch.persistentBlockUpdates[0], expectedBlock);
     ASSERT_EQ(batch.persistentItemUpdates.size(), 1u);
     EXPECT_EQ(batch.persistentItemUpdates[0], expectedItem);
+}
+
+TEST(RecordingEngineTest, TickStateFailureAbortsTheRecording) {
+    ScopedTempDir    temp("tick_state_failure");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    std::filesystem::path const replaysDir = temp.child("replays");
+    std::filesystem::create_directories(replaysDir);
+
+    FakeRecordingBackend backend;
+    RecordingEngine      engine(backend, replaysDir);
+    engine.attachPacketObserver();
+
+    std::string err;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    engine.onGameTick(1, 0);
+    EXPECT_TRUE(engine.isRecording());
+
+    backend.tickStateFailure = "The local player is not ready while writing replayable player state";
+    backend.queuedPackets.push_back(SerializedPacket{PacketIds::UpdateBlock, "must_not_be_written"});
+    engine.onGameTick(1, 0);
+
+    EXPECT_FALSE(engine.isRecording());
+    EXPECT_EQ(backend.recordingAbortedCalls, 1);
+    EXPECT_EQ(backend.lastFailure, "The local player is not ready while writing replayable player state");
+    engine.detachPacketObserver();
 }
 
 TEST(RecordingEngineTest, PassiveBackendRotatesChunksAndTracksPoseMovementAndCamera) {

@@ -1302,6 +1302,11 @@ bool RecordingEngine::flushBackendDeltaLocked(bool packetsOnly) {
         mBackend.collectTickStateDelta(delta);
     }
 
+    if (!delta.failure.empty()) {
+        failRecordingLocked(delta.failure);
+        return false;
+    }
+
     if (!delta.persistentChunks.empty()) {
         if (!mArchiveWriter->writePersistentChunks(std::move(delta.persistentChunks))) {
             failRecordingLocked(mArchiveWriter->error().value_or("Unable to queue persistent chunks"));

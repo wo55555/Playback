@@ -76,6 +76,8 @@ enum class RecordingSnapshotStatus : uint8_t {
 };
 
 struct RecordingTickDelta {
+    // A non-empty failure aborts the recording; the rest of the delta is discarded.
+    std::string                                           failure;
     std::vector<core::format::SerializedPacket>           packets;
     std::vector<core::format::EntityMoveSample>           entityMoves;
     std::optional<RecordingCameraSample>                  cameraSample;

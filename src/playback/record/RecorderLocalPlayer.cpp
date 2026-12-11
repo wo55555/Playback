@@ -275,7 +275,10 @@ void Recorder::collectTickStateDelta(ports::RecordingTickDelta& out) {
 
     auto  clientInstance = playback::game::clientInstance();
     auto* localPlayer    = clientInstance ? clientInstance->getLocalPlayer() : nullptr;
-    if (!localPlayer) return;
+    if (!localPlayer || !mRecordedLocalPlayerRuntimeId) {
+        out.failure = "The local player is not ready while writing replayable player state";
+        return;
+    }
 
     // Entity movement samples (recorded local player + live actors).
     {
@@ -358,7 +361,6 @@ void Recorder::collectTickStateDelta(ports::RecordingTickDelta& out) {
         };
     }
 
-    if (!mRecordedLocalPlayerRuntimeId) return;
     if (!mLastLocalHudItems) mLastLocalHudItems = std::make_unique<HudItemCache>();
 
     auto appendPacket = [&out](Packet const& packet) {
@@ -496,7 +498,8 @@ void Recorder::collectTickStateDelta(ports::RecordingTickDelta& out) {
         if (!mLastLocalPlayerSwingTime || swingTime < *mLastLocalPlayerSwingTime) {
             auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::Animate);
             if (!packet) {
-                detail::getRecorderLogger().warn("Unable to create the local-player swing packet");
+                out.failure = "Unable to create the local-player swing packet";
+                return;
             } else {
                 auto& animate        = static_cast<AnimatePacket&>(*packet);
                 animate.mRuntimeId   = *mRecordedLocalPlayerRuntimeId;
