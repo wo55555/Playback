@@ -327,6 +327,7 @@ local playback_core_files = {
     "src/playback/core/replay/EntityVisibilityDiff.cpp",
     "src/playback/core/replay/EntityPoseInterpolation.cpp",
     "src/playback/core/replay/GameRuntimeReplayBackend.cpp",
+    "src/playback/core/replay/LegacyReplayLoader.cpp",
     "src/playback/core/replay/ReplayArchiveDispatch.cpp",
     "src/playback/core/replay/ReplayCameraController.cpp",
     "src/playback/core/replay/ReplayChunkSchedule.cpp",

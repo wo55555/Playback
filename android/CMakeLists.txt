@@ -312,6 +312,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/replay/EntityVisibilityDiff.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/EntityPoseInterpolation.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/GameRuntimeReplayBackend.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/replay/LegacyReplayLoader.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayArchiveDispatch.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayCameraController.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayChunkSchedule.cpp"
