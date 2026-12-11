@@ -928,11 +928,11 @@ void Recorder::recordSpawnedActor(ActorRuntimeID runtimeId, Packet const& fallba
 }
 
 void Recorder::ensureRecordedItemRegistry(Level& level) {
-    auto const packetId = static_cast<int32_t>(MinecraftPacketIds::ItemRegistryPacket);
+    auto const packetId = static_cast<uint16_t>(MinecraftPacketIds::ItemRegistryPacket);
     bool       recorded = false;
     {
         std::scoped_lock lock(mPendingGamePacketsMutex);
-        recorded = mConfigurationPacketIndices.contains(packetId);
+        recorded = mConfigurationStore.contains(packetId);
     }
     if (!recorded) {
         // Fallback for sessions joined before recording hooks were installed. It lacks the server's item components.
@@ -994,12 +994,14 @@ void Recorder::recordConfigurationPacket(
         if (payload.empty()) packet.write(stream);
         else stream.mBuffer.assign(payload);
 
-        auto const       packetId = static_cast<int32_t>(packetType);
+        std::optional<uint16_t> supersedesId;
+        if (semantics.supersedes) {
+            supersedesId = static_cast<uint16_t>(*semantics.supersedes);
+        }
+
         std::scoped_lock lock(mPendingGamePacketsMutex);
 
         if (semantics.startsConfigurationEpoch) {
-            mConfigurationPackets.clear();
-            mConfigurationPacketIndices.clear();
             // The cached item table went with the epoch; a later synthetic one must not inherit its label.
             mItemRegistrySource         = ItemRegistrySource::None;
             mItemRegistryItems          = 0;
@@ -1007,37 +1009,13 @@ void Recorder::recordConfigurationPacket(
             mItemRegistryComponentBased = 0;
         }
 
-        if (semantics.supersedes) {
-            auto const supersededPacketId = static_cast<int32_t>(*semantics.supersedes);
-            mConfigurationPackets.erase(
-                std::remove_if(
-                    mConfigurationPackets.begin(),
-                    mConfigurationPackets.end(),
-                    [supersededPacketId](auto const& cached) { return cached.mPacketId == supersededPacketId; }
-                ),
-                mConfigurationPackets.end()
-            );
-            mConfigurationPacketIndices.clear();
-            for (size_t index = 0; index < mConfigurationPackets.size(); ++index) {
-                mConfigurationPacketIndices.insert_or_assign(mConfigurationPackets[index].mPacketId, index);
-            }
-        }
-
-        auto const existing = mConfigurationPacketIndices.find(packetId);
-        if (existing != mConfigurationPacketIndices.end()) {
-            auto& cached = mConfigurationPackets[existing->second];
-            if (cached.mPayload == stream.mBuffer) return;
-            if (semantics.keepsSequence()) {
-                mConfigurationPacketIndices.insert_or_assign(packetId, mConfigurationPackets.size());
-                mConfigurationPackets.push_back({packetId, std::move(stream.mBuffer)});
-            } else {
-                cached.mPayload = std::move(stream.mBuffer);
-            }
-            return;
-        }
-
-        mConfigurationPacketIndices.emplace(packetId, mConfigurationPackets.size());
-        mConfigurationPackets.push_back({packetId, std::move(stream.mBuffer)});
+        mConfigurationStore.observe(
+            static_cast<uint16_t>(packetType),
+            std::move(stream.mBuffer),
+            semantics.startsConfigurationEpoch,
+            supersedesId,
+            semantics.keepsSequence()
+        );
     } catch (std::exception const& exception) {
         detail::getRecorderLogger()
             .error("Unable to serialize replay configuration packet {}: {}", packet.getName(), exception.what());

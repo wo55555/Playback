@@ -59,8 +59,7 @@ void insertDeduplicatedChunk(
 } // namespace
 
 void PassiveWorldCache::clear() noexcept {
-    mConfigPackets.clear();
-    mConfigPacketIndices.clear();
+    mConfigStore.clear();
     mSetTimePacket.reset();
     mFullChunks.clear();
     mFullChunkHashes.clear();
@@ -84,33 +83,7 @@ void PassiveWorldCache::observeConfigurationPacket(
     if (startsEpoch) {
         clear();
     }
-    if (supersedes.has_value()) {
-        uint16_t const supersededId = *supersedes;
-        std::erase_if(mConfigPackets, [supersededId](core::format::SerializedPacket const& entry) {
-            return entry.packetId == supersededId;
-        });
-        mConfigPacketIndices.clear();
-        for (std::size_t idx = 0; idx < mConfigPackets.size(); ++idx) {
-            mConfigPacketIndices.insert_or_assign(mConfigPackets[idx].packetId, idx);
-        }
-    }
-
-    if (auto const existing = mConfigPacketIndices.find(packetId); existing != mConfigPacketIndices.end()) {
-        auto& cached = mConfigPackets[existing->second];
-        if (cached.payload != payload) {
-            if (keepsSequence) {
-                if (mConfigPackets.size() < kMaxConfigPackets) {
-                    mConfigPacketIndices.insert_or_assign(packetId, mConfigPackets.size());
-                    mConfigPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
-                }
-            } else {
-                cached.payload = std::move(payload);
-            }
-        }
-    } else if (mConfigPackets.size() < kMaxConfigPackets) {
-        mConfigPacketIndices.emplace(packetId, mConfigPackets.size());
-        mConfigPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
-    }
+    mConfigStore.observe(packetId, std::move(payload), startsEpoch, supersedes, keepsSequence, kMaxConfigPackets);
 }
 
 void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
@@ -204,7 +177,7 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
 
 PassiveWorldSnapshot PassiveWorldCache::collectSnapshot() const {
     PassiveWorldSnapshot snapshot;
-    snapshot.configurationPackets = mConfigPackets;
+    snapshot.configurationPackets = mConfigStore.packets();
     snapshot.fullChunkCount       = mFullChunks.size();
     snapshot.subChunkCount        = mSubChunks.size();
 

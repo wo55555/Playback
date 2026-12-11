@@ -314,14 +314,8 @@ void Recorder::resetBackendCaches(bool startingNewRecording) {
         mDeferredCompletedChunks.clear();
         // A registry built from the previous session's level must not be reused after a server change.
         if (startingNewRecording && mItemRegistrySource == ItemRegistrySource::Synthetic) {
-            auto const itemRegistryId = static_cast<int32_t>(MinecraftPacketIds::ItemRegistryPacket);
-            std::erase_if(mConfigurationPackets, [itemRegistryId](auto const& cached) {
-                return cached.mPacketId == itemRegistryId;
-            });
-            mConfigurationPacketIndices.clear();
-            for (size_t index = 0; index < mConfigurationPackets.size(); ++index) {
-                mConfigurationPacketIndices.insert_or_assign(mConfigurationPackets[index].mPacketId, index);
-            }
+            auto const itemRegistryId = static_cast<uint16_t>(MinecraftPacketIds::ItemRegistryPacket);
+            mConfigurationStore.erase(itemRegistryId);
             mItemRegistrySource         = ItemRegistrySource::None;
             mItemRegistryItems          = 0;
             mItemRegistryCustom         = 0;

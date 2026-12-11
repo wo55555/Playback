@@ -6,6 +6,7 @@
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/recording/ConfigurationPacketStore.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/io/ReplayResourcePacks.h"
@@ -208,8 +209,7 @@ private:
     std::unordered_set<ChunkPos> mSnapshotCarriedDirtyColumns;
     // Chunk rotation terrain serialized in the background while ticks keep going into the current chunk.
     std::unique_ptr<SnapshotColumnsJob>       mRotationJob;
-    std::vector<PlaybackSerializedGamePacket> mConfigurationPackets;
-    std::unordered_map<int32_t, size_t>       mConfigurationPacketIndices;
+    core::recording::ConfigurationPacketStore mConfigurationStore;
     // Original login packet wins. A synthesized registry is dropped when the next recording starts.
     enum class ItemRegistrySource : uint8_t { None, Original, Synthetic };
     ItemRegistrySource                        mItemRegistrySource{ItemRegistrySource::None};

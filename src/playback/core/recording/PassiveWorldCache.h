@@ -2,13 +2,13 @@
 
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/core/recording/ConfigurationPacketStore.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -39,7 +39,7 @@ public:
 
     [[nodiscard]] PassiveWorldSnapshot collectSnapshot() const;
 
-    [[nodiscard]] std::size_t configCount() const noexcept { return mConfigPackets.size(); }
+    [[nodiscard]] std::size_t configCount() const noexcept { return mConfigStore.size(); }
     [[nodiscard]] std::size_t fullChunkCount() const noexcept { return mFullChunks.size(); }
     [[nodiscard]] std::size_t subChunkCount() const noexcept { return mSubChunks.size(); }
     [[nodiscard]] std::size_t chunkBytes() const noexcept { return mFullChunkBytes + mSubChunkBytes; }
@@ -51,7 +51,7 @@ public:
         return mLocalPlayerCandidate;
     }
     [[nodiscard]] bool empty() const noexcept {
-        return mConfigPackets.empty() && mFullChunks.empty() && mSubChunks.empty() && !mSetTimePacket.has_value()
+        return mConfigStore.empty() && mFullChunks.empty() && mSubChunks.empty() && !mSetTimePacket.has_value()
             && mPlayerListPackets.empty() && mPlayerSkinPackets.empty() && !mStartGameIdentity.has_value();
     }
 
@@ -69,8 +69,7 @@ private:
         bool                    keepsSequence
     );
 
-    std::vector<core::format::SerializedPacket>     mConfigPackets;
-    std::unordered_map<uint16_t, std::size_t>       mConfigPacketIndices;
+    ConfigurationPacketStore                        mConfigStore;
     std::optional<core::format::SerializedPacket>   mSetTimePacket;
     std::deque<ChunkEntry>                          mFullChunks;
     std::unordered_set<uint64_t>                    mFullChunkHashes;

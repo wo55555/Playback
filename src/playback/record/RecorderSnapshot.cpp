@@ -1244,7 +1244,14 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
     mSnapshotEntityPackets    = std::move(entityPackets);
     {
         std::scoped_lock lock(mPendingGamePacketsMutex);
-        mSnapshotConfigurationPackets = mConfigurationPackets;
+        auto const&      packets = mConfigurationStore.packets();
+        mSnapshotConfigurationPackets.clear();
+        mSnapshotConfigurationPackets.reserve(packets.size());
+        for (auto const& packet : packets) {
+            mSnapshotConfigurationPackets.push_back(
+                PlaybackSerializedGamePacket{static_cast<int32_t>(packet.packetId), packet.payload}
+            );
+        }
     }
     mSnapshotView       = job.view;
     mSnapshotCamera     = job.camera;
