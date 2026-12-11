@@ -16,18 +16,6 @@ namespace {
 
 constexpr uint32_t kMaxNativeSyncFrames = 6u;
 
-[[nodiscard]] float sanitizeFov(float fov, float fallback) noexcept {
-    if (std::isfinite(fov) && fov > 1.0f) {
-        return fov;
-    }
-    return (std::isfinite(fallback) && fallback > 1.0f) ? fallback : 70.0f;
-}
-
-[[nodiscard]] float sanitizePitch(float pitch, float fallback = 0.0f) noexcept {
-    float const safe = std::isfinite(pitch) ? pitch : fallback;
-    return std::clamp(safe, -89.9f, 89.9f);
-}
-
 } // namespace
 
 void ReplayCameraController::reset() noexcept {
@@ -59,8 +47,8 @@ void ReplayCameraController::seedFreeCamera(float x, float y, float z, float yaw
     mFreePose.y      = std::isfinite(y) ? y : 72.0f;
     mFreePose.z      = std::isfinite(z) ? z : 0.0f;
     mFreePose.yaw    = std::isfinite(yaw) ? yaw : 0.0f;
-    mFreePose.pitch  = sanitizePitch(pitch);
-    mFreePose.fov    = sanitizeFov(fov, 70.0f);
+    mFreePose.pitch  = core::camera::sanitizeCameraPitch(pitch);
+    mFreePose.fov    = core::camera::sanitizeCameraFov(fov, core::camera::kDefaultCameraFov);
     mLastAppliedPose = {mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, mFreePose.pitch, 0.0f, mFreePose.fov};
     mHasAppliedPose  = true;
     requestNativePoseSync();
@@ -83,8 +71,8 @@ void ReplayCameraController::syncFreeCameraFromLivePose(ports::LivePose const& l
     mFreePose.y      = std::isfinite(live.y) ? live.y : mFreePose.y;
     mFreePose.z      = std::isfinite(live.z) ? live.z : mFreePose.z;
     mFreePose.yaw    = std::isfinite(live.yaw) ? live.yaw : mFreePose.yaw;
-    mFreePose.pitch  = sanitizePitch(live.pitch, mFreePose.pitch);
-    mFreePose.fov    = sanitizeFov(live.fov, mFreePose.fov);
+    mFreePose.pitch  = core::camera::sanitizeCameraPitch(live.pitch, mFreePose.pitch);
+    mFreePose.fov    = core::camera::sanitizeCameraFov(live.fov, mFreePose.fov);
     mLastAppliedPose = {mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, mFreePose.pitch, 0.0f, mFreePose.fov};
     mHasAppliedPose  = true;
 }
@@ -140,7 +128,7 @@ void ReplayCameraController::adjustFreeCamera(
     if (mFollowingRecordedPlayer) {
         return;
     }
-    float const sanitizedPitch = sanitizePitch(mFreePose.pitch);
+    float const sanitizedPitch = core::camera::sanitizeCameraPitch(mFreePose.pitch);
     auto const  next           = core::camera::applyFreeCameraStep(
         core::camera::FreeCameraPose{mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, sanitizedPitch},
         forward,
@@ -153,7 +141,7 @@ void ReplayCameraController::adjustFreeCamera(
     mFreePose.y      = next.y;
     mFreePose.z      = next.z;
     mFreePose.yaw    = next.yawDeg;
-    mFreePose.pitch  = sanitizePitch(next.pitchDeg);
+    mFreePose.pitch  = core::camera::sanitizeCameraPitch(next.pitchDeg);
     mLastAppliedPose = {mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, mFreePose.pitch, 0.0f, mFreePose.fov};
     mHasAppliedPose  = true;
     requestNativePoseSync();
@@ -164,8 +152,8 @@ void ReplayCameraController::parkObserver(keyframe::CameraRenderState const& pos
     mFreePose.y     = std::isfinite(pose.y) ? pose.y : mFreePose.y;
     mFreePose.z     = std::isfinite(pose.z) ? pose.z : mFreePose.z;
     mFreePose.yaw   = std::isfinite(pose.yaw) ? pose.yaw : mFreePose.yaw;
-    mFreePose.pitch = sanitizePitch(pose.pitch, mFreePose.pitch);
-    mFreePose.fov   = sanitizeFov(pose.fov, 70.0f);
+    mFreePose.pitch = core::camera::sanitizeCameraPitch(pose.pitch, mFreePose.pitch);
+    mFreePose.fov   = core::camera::sanitizeCameraFov(pose.fov, core::camera::kDefaultCameraFov);
     mLastAppliedPose =
         {mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, mFreePose.pitch, pose.roll, mFreePose.fov};
     mHasAppliedPose = true;
@@ -179,8 +167,8 @@ void ReplayCameraController::teleportToAnchor(keyframe::CameraRenderState const&
     mFreePose.y              = placed.y;
     mFreePose.z              = placed.z;
     mFreePose.yaw            = placed.yaw;
-    mFreePose.pitch          = sanitizePitch(placed.pitch);
-    mFreePose.fov            = sanitizeFov(placed.fov, 70.0f);
+    mFreePose.pitch          = core::camera::sanitizeCameraPitch(placed.pitch);
+    mFreePose.fov            = core::camera::sanitizeCameraFov(placed.fov, core::camera::kDefaultCameraFov);
     mLastAppliedPose = {mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, mFreePose.pitch, 0.0f, mFreePose.fov};
     mHasAppliedPose  = true;
     requestNativePoseSync();
@@ -214,9 +202,9 @@ ports::CapturedCameraPose ReplayCameraController::captureClientCamera(
             livePose.y,
             livePose.z,
             livePose.yaw,
-            sanitizePitch(livePose.pitch, mFreePose.pitch),
+            core::camera::sanitizeCameraPitch(livePose.pitch, mFreePose.pitch),
             0.0f,
-            sanitizeFov(livePose.fov, mFreePose.fov),
+            core::camera::sanitizeCameraFov(livePose.fov, mFreePose.fov),
         };
     }
 
@@ -231,9 +219,9 @@ ports::CapturedCameraPose ReplayCameraController::captureClientCamera(
             livePose.y,
             livePose.z,
             livePose.yaw,
-            sanitizePitch(livePose.pitch, mFreePose.pitch),
+            core::camera::sanitizeCameraPitch(livePose.pitch, mFreePose.pitch),
             0.0f,
-            sanitizeFov(livePose.fov, mFreePose.fov),
+            core::camera::sanitizeCameraFov(livePose.fov, mFreePose.fov),
         };
     }
 

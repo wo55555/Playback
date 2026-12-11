@@ -9,12 +9,18 @@
 #include <cmath>
 #include <limits>
 #include <numbers>
+#include <optional>
 
 namespace playback::core::camera {
 
-inline constexpr float kPlayerEyeHeight     = 1.62f;
-inline constexpr float kDefaultMobEyeHeight = 1.50f;
-inline constexpr float kRadiansPerDegree    = std::numbers::pi_v<float> / 180.0f;
+inline constexpr float kPlayerEyeHeight       = 1.62f;
+inline constexpr float kDefaultMobEyeHeight   = 1.50f;
+inline constexpr float kRadiansPerDegree      = std::numbers::pi_v<float> / 180.0f;
+inline constexpr float kMinCameraPitchDegrees = -89.9f;
+inline constexpr float kMaxCameraPitchDegrees = 89.9f;
+inline constexpr float kDefaultCameraFov      = 70.0f;
+inline constexpr float kMinRuntimeCameraFov   = 5.0f;
+inline constexpr float kMaxRuntimeCameraFov   = 130.0f;
 
 [[nodiscard]] constexpr float touchLookDegreesPerPixel(float dpiScale) noexcept {
     return 0.28f / (dpiScale > 1.0f ? dpiScale : 1.0f);
@@ -26,10 +32,56 @@ struct CameraBasis {
     glm::vec3 forward{};
 };
 
+[[nodiscard]] inline bool isValidCameraFov(float fov) noexcept {
+    return std::isfinite(fov) && fov > 1.0f && fov < 179.0f;
+}
+
+[[nodiscard]] inline float sanitizeCameraPitch(float pitch, float fallback = 0.0f) noexcept {
+    float const safe = std::isfinite(pitch) ? pitch : (std::isfinite(fallback) ? fallback : 0.0f);
+    return std::clamp(safe, kMinCameraPitchDegrees, kMaxCameraPitchDegrees);
+}
+
+[[nodiscard]] inline float sanitizeCameraFov(float fov, float fallback = kDefaultCameraFov) noexcept {
+    if (isValidCameraFov(fov)) {
+        return fov;
+    }
+    return isValidCameraFov(fallback) ? fallback : kDefaultCameraFov;
+}
+
+[[nodiscard]] inline std::optional<float> clampRuntimeCameraFov(float fov) noexcept {
+    if (!std::isfinite(fov) || fov <= 0.0f) {
+        return std::nullopt;
+    }
+    return std::clamp(fov, kMinRuntimeCameraFov, kMaxRuntimeCameraFov);
+}
+
+struct SanitizedCameraOverride {
+    float x{0.0f};
+    float y{0.0f};
+    float z{0.0f};
+    float yaw{0.0f};
+    float pitch{0.0f};
+    float fov{kDefaultCameraFov};
+};
+
+[[nodiscard]] inline std::optional<SanitizedCameraOverride>
+sanitizeCameraOverridePose(float x, float y, float z, float yaw, float pitch, float fov) noexcept {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(yaw) || !std::isfinite(pitch)) {
+        return std::nullopt;
+    }
+    return SanitizedCameraOverride{
+        x,
+        y,
+        z,
+        yaw,
+        sanitizeCameraPitch(pitch),
+        sanitizeCameraFov(fov, kDefaultCameraFov),
+    };
+}
+
 [[nodiscard]] inline bool isFiniteCameraState(keyframe::CameraRenderState const& state) noexcept {
     return std::isfinite(state.x) && std::isfinite(state.y) && std::isfinite(state.z) && std::isfinite(state.yaw)
-        && std::isfinite(state.pitch) && std::isfinite(state.roll) && std::isfinite(state.fov) && state.fov > 1.0f
-        && state.fov < 179.0f;
+        && std::isfinite(state.pitch) && std::isfinite(state.roll) && isValidCameraFov(state.fov);
 }
 
 [[nodiscard]] inline bool isFiniteVec3(glm::vec3 const& v) noexcept {

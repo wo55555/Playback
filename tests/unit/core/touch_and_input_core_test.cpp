@@ -735,6 +735,89 @@ TEST(TouchAndInputCoreTest, EvaluatesCameraBasisMathAndFreeCameraSteps) {
     EXPECT_NEAR(zeroNorm.z, 0.0f, 1e-6f);
 }
 
+TEST(TouchAndInputCoreTest, SanitizesCameraPitchFovAndOverridePose) {
+    float const nan = std::numeric_limits<float>::quiet_NaN();
+    float const inf = std::numeric_limits<float>::infinity();
+
+    // isValidCameraFov: strictly within (1.0f, 179.0f) and finite.
+    EXPECT_TRUE(camera::isValidCameraFov(camera::kDefaultCameraFov));
+    EXPECT_TRUE(camera::isValidCameraFov(1.01f));
+    EXPECT_TRUE(camera::isValidCameraFov(178.99f));
+    EXPECT_FALSE(camera::isValidCameraFov(1.0f));
+    EXPECT_FALSE(camera::isValidCameraFov(0.0f));
+    EXPECT_FALSE(camera::isValidCameraFov(-30.0f));
+    EXPECT_FALSE(camera::isValidCameraFov(179.0f));
+    EXPECT_FALSE(camera::isValidCameraFov(180.0f));
+    EXPECT_FALSE(camera::isValidCameraFov(nan));
+    EXPECT_FALSE(camera::isValidCameraFov(inf));
+    EXPECT_FALSE(camera::isValidCameraFov(-inf));
+
+    // sanitizeCameraPitch: finite pitch -> finite fallback -> 0.0f, clamped to [-89.9f, 89.9f].
+    EXPECT_NEAR(camera::sanitizeCameraPitch(25.5f), 25.5f, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraPitch(120.0f), camera::kMaxCameraPitchDegrees, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraPitch(-120.0f), camera::kMinCameraPitchDegrees, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraPitch(nan, 15.0f), 15.0f, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraPitch(inf, -20.0f), -20.0f, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraPitch(-inf, 95.0f), camera::kMaxCameraPitchDegrees, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraPitch(nan, -95.0f), camera::kMinCameraPitchDegrees, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraPitch(nan, nan), 0.0f, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraPitch(inf, -inf), 0.0f, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraPitch(nan), 0.0f, 1e-5f);
+
+    // sanitizeCameraFov: valid fov -> valid fallback -> kDefaultCameraFov.
+    EXPECT_NEAR(camera::sanitizeCameraFov(90.0f), 90.0f, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraFov(1.0f, 60.0f), 60.0f, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraFov(-5.0f, 60.0f), 60.0f, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraFov(179.0f, 85.0f), 85.0f, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraFov(200.0f, 85.0f), 85.0f, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraFov(nan, 55.0f), 55.0f, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraFov(inf, 1.0f), camera::kDefaultCameraFov, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraFov(0.0f, 179.0f), camera::kDefaultCameraFov, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraFov(nan, nan), camera::kDefaultCameraFov, 1e-5f);
+    EXPECT_NEAR(camera::sanitizeCameraFov(nan), camera::kDefaultCameraFov, 1e-5f);
+
+    // clampRuntimeCameraFov: non-finite or <= 0 -> nullopt; else clamped to [5.0f, 130.0f].
+    EXPECT_FALSE(camera::clampRuntimeCameraFov(0.0f).has_value());
+    EXPECT_FALSE(camera::clampRuntimeCameraFov(-10.0f).has_value());
+    EXPECT_FALSE(camera::clampRuntimeCameraFov(nan).has_value());
+    EXPECT_FALSE(camera::clampRuntimeCameraFov(inf).has_value());
+    EXPECT_FALSE(camera::clampRuntimeCameraFov(-inf).has_value());
+    auto const clampedLowFov = camera::clampRuntimeCameraFov(2.5f);
+    ASSERT_TRUE(clampedLowFov.has_value());
+    EXPECT_NEAR(*clampedLowFov, camera::kMinRuntimeCameraFov, 1e-5f);
+    auto const clampedHighFov = camera::clampRuntimeCameraFov(155.0f);
+    ASSERT_TRUE(clampedHighFov.has_value());
+    EXPECT_NEAR(*clampedHighFov, camera::kMaxRuntimeCameraFov, 1e-5f);
+    auto const validRuntimeFov = camera::clampRuntimeCameraFov(82.5f);
+    ASSERT_TRUE(validRuntimeFov.has_value());
+    EXPECT_NEAR(*validRuntimeFov, 82.5f, 1e-5f);
+
+    // sanitizeCameraOverridePose: rejects non-finite x/y/z/yaw/pitch, clamps pitch, falls back bad FOV.
+    EXPECT_FALSE(camera::sanitizeCameraOverridePose(nan, 2.0f, 3.0f, 45.0f, 10.0f, 70.0f).has_value());
+    EXPECT_FALSE(camera::sanitizeCameraOverridePose(1.0f, inf, 3.0f, 45.0f, 10.0f, 70.0f).has_value());
+    EXPECT_FALSE(camera::sanitizeCameraOverridePose(1.0f, 2.0f, -inf, 45.0f, 10.0f, 70.0f).has_value());
+    EXPECT_FALSE(camera::sanitizeCameraOverridePose(1.0f, 2.0f, 3.0f, nan, 10.0f, 70.0f).has_value());
+    EXPECT_FALSE(camera::sanitizeCameraOverridePose(1.0f, 2.0f, 3.0f, 45.0f, inf, 70.0f).has_value());
+
+    auto const clampedPose = camera::sanitizeCameraOverridePose(1.5f, 64.0f, -8.25f, 135.0f, 110.0f, nan);
+    ASSERT_TRUE(clampedPose.has_value());
+    EXPECT_NEAR(clampedPose->x, 1.5f, 1e-5f);
+    EXPECT_NEAR(clampedPose->y, 64.0f, 1e-5f);
+    EXPECT_NEAR(clampedPose->z, -8.25f, 1e-5f);
+    EXPECT_NEAR(clampedPose->yaw, 135.0f, 1e-5f);
+    EXPECT_NEAR(clampedPose->pitch, camera::kMaxCameraPitchDegrees, 1e-5f);
+    EXPECT_NEAR(clampedPose->fov, camera::kDefaultCameraFov, 1e-5f);
+
+    auto const validPose = camera::sanitizeCameraOverridePose(-3.0f, 72.0f, 9.0f, -45.0f, -95.0f, 95.0f);
+    ASSERT_TRUE(validPose.has_value());
+    EXPECT_NEAR(validPose->x, -3.0f, 1e-5f);
+    EXPECT_NEAR(validPose->y, 72.0f, 1e-5f);
+    EXPECT_NEAR(validPose->z, 9.0f, 1e-5f);
+    EXPECT_NEAR(validPose->yaw, -45.0f, 1e-5f);
+    EXPECT_NEAR(validPose->pitch, camera::kMinCameraPitchDegrees, 1e-5f);
+    EXPECT_NEAR(validPose->fov, 95.0f, 1e-5f);
+}
+
 TEST(TouchAndInputCoreTest, RoundTripsPathUtf8AndInMemoryI18nCatalog) {
     std::string const utf8Name = "replays/中文录像_2026/bgm_测试.mp3";
     auto const        p        = util::utf8ToPath(utf8Name);
