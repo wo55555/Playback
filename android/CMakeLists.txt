@@ -395,6 +395,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/exporting/ExportPageModel.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/ExportPresets.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/ExportSummary.cpp"
+    "${PLAYBACK_ROOT}/src/playback/exporting/FfmpegVideoWriter.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/FrameWorkerPool.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/PngSequenceWriter.cpp"
     "${PLAYBACK_ROOT}/src/playback/exporting/UserExportPresets.cpp"

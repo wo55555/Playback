@@ -3,7 +3,6 @@
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
-#include "playback/exporting/FfmpegVideoWriter.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/screen/RecordControlsHooks.h"
@@ -73,34 +72,6 @@ void finishOfflineRenderTime() {}
 void advanceOfflineRenderTimeForNativeFrame() {}
 
 void releaseOfflineRenderTimeHooks() {}
-
-// --- FfmpegVideoWriter.h ---
-
-struct FfmpegVideoWriter::Impl {};
-
-FfmpegVideoWriter::FfmpegVideoWriter(uint32_t capacity) { (void)capacity; }
-
-FfmpegVideoWriter::~FfmpegVideoWriter() = default;
-
-bool FfmpegVideoWriter::isAvailable() { return false; }
-
-bool FfmpegVideoWriter::open(CompiledExportPlan const& plan) {
-    (void)plan;
-    return false;
-}
-
-FrameWriterSubmitResult FfmpegVideoWriter::trySubmit(visuals::CapturedFrame& frame) {
-    (void)frame;
-    return FrameWriterSubmitResult::Closed;
-}
-
-bool FfmpegVideoWriter::requestFinish() { return false; }
-
-void FfmpegVideoWriter::requestCancel() {}
-
-void FfmpegVideoWriter::wait() {}
-
-FrameWriterStatus FfmpegVideoWriter::status() const { return {}; }
 
 } // namespace playback::exporting
 
