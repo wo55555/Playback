@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace playback::core::recording {
@@ -59,6 +60,11 @@ public:
     [[nodiscard]] ports::RecordingSnapshotStatus
     stepRotationSnapshot(ports::RecordingSnapshotBundle& out, bool finalPass, std::string* error) override;
 
+    [[nodiscard]] std::optional<int32_t>
+         extractPacketDimension(uint16_t packetId, std::string_view payload) const override;
+    void commitDimensionTransition(int32_t newDimensionId) override;
+    void onDimensionChanged(int32_t oldDimensionId, int32_t newDimensionId) override;
+
     void collectTickStateDelta(ports::RecordingTickDelta& out) override;
     void clearTickStateCaches() override;
 
@@ -77,7 +83,8 @@ private:
         bool operator==(EmittedCameraState const&) const = default;
     };
 
-    void refreshPassiveCacheNonEmptyLocked();
+    [[nodiscard]] std::optional<int32_t> readLiveDimensionId() const noexcept;
+    void                                 refreshPassiveCacheNonEmptyLocked();
     void seedLocalPlayerLocked(ports::LivePose const& livePose);
     void fillSnapshotBundleLocked(ports::RecordingSnapshotBundle& out);
 

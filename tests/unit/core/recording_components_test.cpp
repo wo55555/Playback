@@ -591,5 +591,234 @@ TEST(GameRuntimeRecordingBackendTest, SkipsNonFiniteRememberedPose) {
     expectDefaultSeed(seedAndRead(backend));
 }
 
+[[nodiscard]] std::string changeDimensionPayload(int32_t dimensionId) {
+    core::format::ByteBuffer buf;
+    buf.writeVarInt(dimensionId);
+    return std::string(buf.view());
+}
+
+[[nodiscard]] std::string subChunkPacketPayload(bool cacheEnabled, int32_t dimensionId) {
+    core::format::ByteBuffer buf;
+    buf.writeBool(cacheEnabled);
+    buf.writeVarInt(dimensionId);
+    return std::string(buf.view());
+}
+
+TEST(GameRuntimeRecordingBackendTest, CurrentDimensionReadsLiveRuntimeAndFallsBackToTracked) {
+    testing::fakes::FakeGameRuntime runtime;
+    GameRuntimeRecordingBackend     backend(runtime);
+
+    runtime.dimensionReadsSupported = true;
+    runtime.localDimensionId        = 0;
+    auto dim                        = backend.currentDimension();
+    EXPECT_TRUE(dim.valid);
+    EXPECT_EQ(dim.dimensionId, 0);
+    EXPECT_EQ(dim.minHeight, -64);
+    EXPECT_EQ(dim.maxHeight, 320);
+    EXPECT_EQ(dim.name, "Overworld");
+
+    runtime.localDimensionId = 1;
+    dim                      = backend.currentDimension();
+    EXPECT_TRUE(dim.valid);
+    EXPECT_EQ(dim.dimensionId, 1);
+    EXPECT_EQ(dim.minHeight, 0);
+    EXPECT_EQ(dim.maxHeight, 128);
+    EXPECT_EQ(dim.name, "Nether");
+
+    runtime.localDimensionId = 2;
+    dim                      = backend.currentDimension();
+    EXPECT_TRUE(dim.valid);
+    EXPECT_EQ(dim.dimensionId, 2);
+    EXPECT_EQ(dim.minHeight, 0);
+    EXPECT_EQ(dim.maxHeight, 256);
+    EXPECT_EQ(dim.name, "TheEnd");
+
+    // Track Nether via idle ChangeDimension packet, then disable or invalidate live reads.
+    backend.onIdleObservedPacket(core::protocol::PacketIds::ChangeDimension, changeDimensionPayload(1));
+    runtime.localDimensionId = -1;
+    dim                      = backend.currentDimension();
+    EXPECT_EQ(dim.dimensionId, 1);
+    EXPECT_EQ(dim.minHeight, 0);
+    EXPECT_EQ(dim.maxHeight, 128);
+    EXPECT_EQ(dim.name, "Nether");
+
+    runtime.localDimensionId        = 2;
+    runtime.dimensionReadsSupported = false;
+    dim                             = backend.currentDimension();
+    EXPECT_EQ(dim.dimensionId, 1);
+    EXPECT_EQ(dim.minHeight, 0);
+    EXPECT_EQ(dim.maxHeight, 128);
+    EXPECT_EQ(dim.name, "Nether");
+
+    backend.clearPassiveCache();
+    dim = backend.currentDimension();
+    EXPECT_EQ(dim.dimensionId, 0);
+    EXPECT_EQ(dim.minHeight, -64);
+    EXPECT_EQ(dim.maxHeight, 320);
+    EXPECT_EQ(dim.name, "Overworld");
+}
+
+TEST(GameRuntimeRecordingBackendTest, NonOverworldSnapshotBoundsAndRejectsOutOfRangePose) {
+    testing::fakes::FakePlatformHost             host;
+    testing::fakes::ScopedFakePlatformHost const scopedHost(host);
+
+    // Nether rejects StartGame pose above 128.
+    {
+        testing::fakes::FakeGameRuntime runtime;
+        runtime.localDimensionId = 1;
+        GameRuntimeRecordingBackend backend(runtime);
+        observeStartGame(backend, 10.0f, 200.0f, -5.0f);
+
+        auto const seeded = seedAndRead(backend);
+        expectDefaultSeed(seeded);
+        EXPECT_EQ(seeded.bundle.dimensionId, 1);
+        EXPECT_EQ(seeded.bundle.context.dimensionId, 1);
+        EXPECT_EQ(seeded.bundle.context.dimensionMinHeight, 0);
+        EXPECT_EQ(seeded.bundle.context.dimensionMaxHeight, 128);
+        EXPECT_EQ(seeded.bundle.context.dimensionName, "Nether");
+    }
+
+    // Nether rejects StartGame pose below 0.
+    {
+        testing::fakes::FakeGameRuntime runtime;
+        runtime.localDimensionId = 1;
+        GameRuntimeRecordingBackend backend(runtime);
+        observeStartGame(backend, 10.0f, -10.0f, -5.0f);
+
+        auto const seeded = seedAndRead(backend);
+        expectDefaultSeed(seeded);
+        EXPECT_EQ(seeded.bundle.context.dimensionId, 1);
+        EXPECT_EQ(seeded.bundle.context.dimensionMinHeight, 0);
+        EXPECT_EQ(seeded.bundle.context.dimensionMaxHeight, 128);
+        EXPECT_EQ(seeded.bundle.context.dimensionName, "Nether");
+    }
+
+    // Nether rejects out-of-range remembered pose and falls back to in-range StartGame pose.
+    {
+        testing::fakes::FakeGameRuntime runtime;
+        runtime.localDimensionId = 1;
+        GameRuntimeRecordingBackend backend(runtime);
+        seedRememberedPose(runtime, backend, 200.0f);
+        observeStartGame(backend, 6.0f, 64.0f, -2.0f);
+
+        auto const seeded = seedAndRead(backend);
+        EXPECT_FALSE(seeded.hasView);
+        EXPECT_NEAR(seeded.bundle.context.x, 6.0f, 1e-3f);
+        EXPECT_NEAR(seeded.bundle.context.y, 64.0f, 1e-3f);
+        EXPECT_NEAR(seeded.bundle.context.z, -2.0f, 1e-3f);
+        EXPECT_EQ(seeded.bundle.context.dimensionId, 1);
+        EXPECT_EQ(seeded.bundle.context.dimensionMinHeight, 0);
+        EXPECT_EQ(seeded.bundle.context.dimensionMaxHeight, 128);
+        EXPECT_EQ(seeded.bundle.context.dimensionName, "Nether");
+    }
+
+    // TheEnd uses 0..256 bounds and name "TheEnd".
+    {
+        testing::fakes::FakeGameRuntime runtime;
+        runtime.localDimensionId = 2;
+        GameRuntimeRecordingBackend backend(runtime);
+        observeStartGame(backend, 4.0f, 180.0f, 9.0f);
+
+        auto const seeded = seedAndRead(backend);
+        EXPECT_EQ(seeded.bundle.dimensionId, 2);
+        EXPECT_EQ(seeded.bundle.context.dimensionId, 2);
+        EXPECT_EQ(seeded.bundle.context.dimensionMinHeight, 0);
+        EXPECT_EQ(seeded.bundle.context.dimensionMaxHeight, 256);
+        EXPECT_EQ(seeded.bundle.context.dimensionName, "TheEnd");
+        EXPECT_NEAR(seeded.bundle.context.y, 180.0f, 1e-3f);
+    }
+}
+
+TEST(GameRuntimeRecordingBackendTest, ExtractPacketDimensionParsesChangeDimensionAndSubChunk) {
+    testing::fakes::FakeGameRuntime runtime;
+    GameRuntimeRecordingBackend     backend(runtime);
+
+    EXPECT_EQ(
+        backend.extractPacketDimension(core::protocol::PacketIds::ChangeDimension, changeDimensionPayload(0)),
+        std::optional<int32_t>{0}
+    );
+    EXPECT_EQ(
+        backend.extractPacketDimension(core::protocol::PacketIds::ChangeDimension, changeDimensionPayload(1)),
+        std::optional<int32_t>{1}
+    );
+    EXPECT_EQ(
+        backend.extractPacketDimension(core::protocol::PacketIds::ChangeDimension, changeDimensionPayload(2)),
+        std::optional<int32_t>{2}
+    );
+    EXPECT_EQ(
+        backend.extractPacketDimension(core::protocol::PacketIds::SubChunkPacket, subChunkPacketPayload(false, 1)),
+        std::optional<int32_t>{1}
+    );
+    EXPECT_EQ(
+        backend.extractPacketDimension(core::protocol::PacketIds::SubChunkPacket, subChunkPacketPayload(true, 2)),
+        std::optional<int32_t>{2}
+    );
+
+    // Truncated payloads.
+    EXPECT_FALSE(backend.extractPacketDimension(core::protocol::PacketIds::ChangeDimension, "").has_value());
+    EXPECT_FALSE(
+        backend.extractPacketDimension(core::protocol::PacketIds::ChangeDimension, std::string(1, '\x80')).has_value()
+    );
+    EXPECT_FALSE(backend.extractPacketDimension(core::protocol::PacketIds::SubChunkPacket, "").has_value());
+    EXPECT_FALSE(
+        backend.extractPacketDimension(core::protocol::PacketIds::SubChunkPacket, std::string(1, '\x01')).has_value()
+    );
+
+    // Unrelated packet ids.
+    EXPECT_FALSE(
+        backend.extractPacketDimension(core::protocol::PacketIds::SetTime, changeDimensionPayload(1)).has_value()
+    );
+    EXPECT_FALSE(
+        backend.extractPacketDimension(core::protocol::PacketIds::StartGame, changeDimensionPayload(2)).has_value()
+    );
+}
+
+TEST(GameRuntimeRecordingBackendTest, DimensionTransitionRefreshesSnapshotBoundsAndClearsStalePose) {
+    testing::fakes::FakeGameRuntime runtime;
+    runtime.localDimensionId = 0;
+    GameRuntimeRecordingBackend backend(runtime);
+
+    // Seed a remembered Overworld pose at y=200 (valid in Overworld, out of range in Nether).
+    seedRememberedPose(runtime, backend, 200.0f);
+    auto const overworldSeed = seedAndRead(backend);
+    EXPECT_TRUE(overworldSeed.hasView);
+    EXPECT_EQ(overworldSeed.bundle.context.dimensionId, 0);
+    EXPECT_EQ(overworldSeed.bundle.context.dimensionName, "Overworld");
+    EXPECT_NEAR(overworldSeed.bundle.context.y, 200.0f, 1e-3f);
+
+    // Transition to Nether without a live pose yet: stale Overworld pose must be cleared.
+    runtime.localDimensionId = -1;
+    backend.commitDimensionTransition(1);
+    backend.onDimensionChanged(0, 1);
+
+    ports::RecordingSnapshotBundle netherBundle;
+    EXPECT_EQ(backend.stepInitialSnapshot(netherBundle, false, true, nullptr), ports::RecordingSnapshotStatus::Ready);
+    EXPECT_EQ(netherBundle.dimensionId, 1);
+    EXPECT_EQ(netherBundle.context.dimensionId, 1);
+    EXPECT_EQ(netherBundle.context.dimensionMinHeight, 0);
+    EXPECT_EQ(netherBundle.context.dimensionMaxHeight, 128);
+    EXPECT_EQ(netherBundle.context.dimensionName, "Nether");
+    EXPECT_FALSE(netherBundle.context.hasView);
+    EXPECT_NEAR(netherBundle.context.y, kDefaultSeedY, 1e-3f);
+
+    // Transition to TheEnd with a fresh live pose.
+    runtime.localDimensionId = 2;
+    runtime.livePose         = ports::LivePose{12.0f, 90.0f, -8.0f, 45.0f, 5.0f, 75.0f, true};
+    backend.commitDimensionTransition(2);
+    backend.onDimensionChanged(1, 2);
+
+    ports::RecordingSnapshotBundle endBundle;
+    EXPECT_EQ(backend.stepInitialSnapshot(endBundle, false, true, nullptr), ports::RecordingSnapshotStatus::Ready);
+    EXPECT_EQ(endBundle.dimensionId, 2);
+    EXPECT_EQ(endBundle.context.dimensionId, 2);
+    EXPECT_EQ(endBundle.context.dimensionMinHeight, 0);
+    EXPECT_EQ(endBundle.context.dimensionMaxHeight, 256);
+    EXPECT_EQ(endBundle.context.dimensionName, "TheEnd");
+    EXPECT_TRUE(endBundle.context.hasView);
+    EXPECT_NEAR(endBundle.context.x, 12.0f, 1e-3f);
+    EXPECT_NEAR(endBundle.context.y, 90.0f, 1e-3f);
+    EXPECT_NEAR(endBundle.context.z, -8.0f, 1e-3f);
+}
+
 } // namespace
 } // namespace playback::core::recording

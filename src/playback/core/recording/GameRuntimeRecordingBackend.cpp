@@ -1,6 +1,7 @@
 #include "playback/core/recording/GameRuntimeRecordingBackend.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
@@ -29,6 +30,35 @@ namespace {
 isPoseInsideDimensionHeight(float x, float y, float z, int32_t minHeight, int32_t maxHeight) noexcept {
     return std::isfinite(x) && std::isfinite(y) && std::isfinite(z) && y >= static_cast<float>(minHeight)
         && y <= static_cast<float>(maxHeight);
+}
+
+[[nodiscard]] ports::RecordingDimensionInfo dimensionInfoForId(int32_t dimensionId) {
+    switch (dimensionId) {
+    case 1:
+        return ports::RecordingDimensionInfo{
+            .dimensionId = 1,
+            .minHeight   = 0,
+            .maxHeight   = 128,
+            .name        = "Nether",
+            .valid       = true,
+        };
+    case 2:
+        return ports::RecordingDimensionInfo{
+            .dimensionId = 2,
+            .minHeight   = 0,
+            .maxHeight   = 256,
+            .name        = "TheEnd",
+            .valid       = true,
+        };
+    default:
+        return ports::RecordingDimensionInfo{
+            .dimensionId = dimensionId,
+            .minHeight   = -64,
+            .maxHeight   = 320,
+            .name        = "Overworld",
+            .valid       = true,
+        };
+    }
 }
 
 void logRejectedSeedPose(bool& logged, char const* source, float y) {
@@ -83,15 +113,27 @@ bool GameRuntimeRecordingBackend::isReplayMode() const noexcept {
 
 bool GameRuntimeRecordingBackend::isInWorld() const noexcept { return mRuntime.isInWorld() || mRuntime.isInServer(); }
 
+std::optional<int32_t> GameRuntimeRecordingBackend::readLiveDimensionId() const noexcept {
+    if (!mRuntime.supportsDimensionReads()) {
+        return std::nullopt;
+    }
+    int32_t const dimId = mRuntime.readLocalDimensionId();
+    if (dimId < 0) {
+        return std::nullopt;
+    }
+    return dimId;
+}
+
 ports::RecordingDimensionInfo GameRuntimeRecordingBackend::currentDimension() const {
-    std::lock_guard lock(mMutex);
-    return ports::RecordingDimensionInfo{
-        .dimensionId = mCurrentDimensionId,
-        .minHeight   = -64,
-        .maxHeight   = 320,
-        .name        = "Overworld",
-        .valid       = true,
-    };
+    if (auto const liveDimensionId = readLiveDimensionId(); liveDimensionId.has_value()) {
+        return dimensionInfoForId(*liveDimensionId);
+    }
+    int32_t trackedDimensionId = 0;
+    {
+        std::lock_guard lock(mMutex);
+        trackedDimensionId = mCurrentDimensionId;
+    }
+    return dimensionInfoForId(trackedDimensionId);
 }
 
 ports::LivePose GameRuntimeRecordingBackend::readLivePose() const { return mRuntime.readLivePose(); }
@@ -107,6 +149,14 @@ void GameRuntimeRecordingBackend::refreshPassiveCacheNonEmptyLocked() {
 }
 
 void GameRuntimeRecordingBackend::onIdleObservedPacket(uint16_t packetId, std::string payload) {
+    if (packetId == core::protocol::PacketIds::ChangeDimension) {
+        if (auto const dimId = extractPacketDimension(packetId, payload); dimId.has_value()) {
+            std::lock_guard lock(mMutex);
+            mCurrentDimensionId = *dimId;
+        }
+        return;
+    }
+
     auto const semantics = packet::describePacketLifecycle(packetId);
     if (!isPassiveCachePacket(packetId, semantics)) {
         return;
@@ -158,7 +208,8 @@ bool GameRuntimeRecordingBackend::filterObservedPacket(uint16_t packetId, std::s
 void GameRuntimeRecordingBackend::clearPassiveCache() {
     std::lock_guard lock(mMutex);
     mPassiveCache.clear();
-    mLastValidPose = {};
+    mLastValidPose      = {};
+    mCurrentDimensionId = 0;
     mPassiveCacheNonEmpty.store(false, std::memory_order_release);
 }
 
@@ -238,9 +289,9 @@ void GameRuntimeRecordingBackend::seedLocalPlayerLocked(ports::LivePose const& l
     float posePitch      = 0.0f;
     float poseFov        = 70.0f;
 
-    // Same bounds written into snapshot_context below. Overworld until dimension height is read from the runtime.
-    int32_t const dimensionMinHeight = -64;
-    int32_t const dimensionMaxHeight = 320;
+    auto const    dimInfo            = dimensionInfoForId(mCurrentDimensionId);
+    int32_t const dimensionMinHeight = dimInfo.minHeight;
+    int32_t const dimensionMaxHeight = dimInfo.maxHeight;
 
     if (livePose.valid) {
         mLastValidPose = livePose;
@@ -288,10 +339,10 @@ void GameRuntimeRecordingBackend::seedLocalPlayerLocked(ports::LivePose const& l
     }
 
     mLatestSnapshotContext                    = core::format::PlaybackSnapshotContext{};
-    mLatestSnapshotContext.dimensionId        = mCurrentDimensionId;
-    mLatestSnapshotContext.dimensionMinHeight = dimensionMinHeight;
-    mLatestSnapshotContext.dimensionMaxHeight = dimensionMaxHeight;
-    mLatestSnapshotContext.dimensionName      = "Overworld";
+    mLatestSnapshotContext.dimensionId        = dimInfo.dimensionId;
+    mLatestSnapshotContext.dimensionMinHeight = dimInfo.minHeight;
+    mLatestSnapshotContext.dimensionMaxHeight = dimInfo.maxHeight;
+    mLatestSnapshotContext.dimensionName      = dimInfo.name;
     mLatestSnapshotContext.x                  = poseX;
     mLatestSnapshotContext.y                  = poseY;
     mLatestSnapshotContext.z                  = poseZ;
@@ -336,8 +387,12 @@ void GameRuntimeRecordingBackend::seedLocalPlayerLocked(ports::LivePose const& l
 
 void GameRuntimeRecordingBackend::onRecordingStarted(std::filesystem::path const& stagingDir) {
     (void)stagingDir;
-    ports::LivePose const livePose = mRuntime.readLivePose();
+    auto const            liveDimensionId = readLiveDimensionId();
+    ports::LivePose const livePose        = mRuntime.readLivePose();
     std::lock_guard       lock(mMutex);
+    if (liveDimensionId.has_value()) {
+        mCurrentDimensionId = *liveDimensionId;
+    }
     seedLocalPlayerLocked(livePose);
     mEntityMovements.clear();
     mTicksSinceLastRecordedMove = 0;
@@ -364,8 +419,22 @@ ports::RecordingSnapshotStatus GameRuntimeRecordingBackend::stepInitialSnapshot(
     std::string*                    error
 ) {
     (void)finishNow;
-    (void)pendingDimensionSnapshot;
     (void)error;
+    if (pendingDimensionSnapshot) {
+        auto const            liveDimensionId = readLiveDimensionId();
+        ports::LivePose const livePose        = mRuntime.readLivePose();
+        std::lock_guard       lock(mMutex);
+        if (liveDimensionId.has_value()) {
+            mCurrentDimensionId = *liveDimensionId;
+        }
+        seedLocalPlayerLocked(livePose);
+        mEntityMovements.clear();
+        mTicksSinceLastRecordedMove = 0;
+        mHasEmittedCameraInChunk    = false;
+        mLastEmittedCamera          = {};
+        fillSnapshotBundleLocked(out);
+        return ports::RecordingSnapshotStatus::Ready;
+    }
     std::lock_guard lock(mMutex);
     fillSnapshotBundleLocked(out);
     return ports::RecordingSnapshotStatus::Ready;
@@ -386,6 +455,54 @@ ports::RecordingSnapshotStatus GameRuntimeRecordingBackend::stepRotationSnapshot
     std::lock_guard lock(mMutex);
     fillSnapshotBundleLocked(out);
     return ports::RecordingSnapshotStatus::Ready;
+}
+
+std::optional<int32_t>
+GameRuntimeRecordingBackend::extractPacketDimension(uint16_t packetId, std::string_view payload) const {
+    if (packetId == core::protocol::PacketIds::ChangeDimension) {
+        core::format::ByteBuffer buf(payload);
+        auto const               dimId = buf.getVarInt();
+        if (!dimId) {
+            return std::nullopt;
+        }
+        return dimId.value();
+    }
+    if (packetId == core::protocol::PacketIds::SubChunkPacket) {
+        core::format::ByteBuffer buf(payload);
+        if (!buf.getByte()) {
+            return std::nullopt;
+        }
+        auto const dimId = buf.getVarInt();
+        if (!dimId) {
+            return std::nullopt;
+        }
+        return dimId.value();
+    }
+    return std::nullopt;
+}
+
+void GameRuntimeRecordingBackend::commitDimensionTransition(int32_t newDimensionId) {
+    auto const      dimInfo = dimensionInfoForId(newDimensionId);
+    std::lock_guard lock(mMutex);
+    mCurrentDimensionId                       = newDimensionId;
+    mLatestSnapshotContext.dimensionId        = dimInfo.dimensionId;
+    mLatestSnapshotContext.dimensionMinHeight = dimInfo.minHeight;
+    mLatestSnapshotContext.dimensionMaxHeight = dimInfo.maxHeight;
+    mLatestSnapshotContext.dimensionName      = dimInfo.name;
+}
+
+void GameRuntimeRecordingBackend::onDimensionChanged(int32_t oldDimensionId, int32_t newDimensionId) {
+    auto const      dimInfo = dimensionInfoForId(newDimensionId);
+    std::lock_guard lock(mMutex);
+    mCurrentDimensionId                       = newDimensionId;
+    mLatestSnapshotContext.dimensionId        = dimInfo.dimensionId;
+    mLatestSnapshotContext.dimensionMinHeight = dimInfo.minHeight;
+    mLatestSnapshotContext.dimensionMaxHeight = dimInfo.maxHeight;
+    mLatestSnapshotContext.dimensionName      = dimInfo.name;
+    if (oldDimensionId != newDimensionId) {
+        mLastValidPose          = {};
+        mRejectedSeedPoseLogged = false;
+    }
 }
 
 void GameRuntimeRecordingBackend::collectTickStateDelta(ports::RecordingTickDelta& out) {
