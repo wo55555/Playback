@@ -650,10 +650,13 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                                    : TimelineIntent::Kind::TrimClipOutAtPlayhead
                     );
                 },
-                [&](actions::ToggleSelectedClipExport const&) {
+                [&](actions::ToggleSelectedClipExport const& act) {
                     auto const project = s.domain.project;
                     if (!project) return false;
-                    int const tick = clampTick(s.domain.currentTick, s.domain.totalTicks);
+                    // A negative tick means "no pending drag-seek": fall back to the domain playhead.
+                    // Callers that captured the timeline's pending display tick pass it explicitly.
+                    int const playheadTick = act.tick < 0 ? s.domain.currentTick : act.tick;
+                    int const tick         = clampTick(playheadTick, s.domain.totalTicks);
                     static std::vector<int> const emptyTransitions;
                     auto const&                   transitions =
                         s.domain.cameraTimeline ? s.domain.cameraTimeline->dimensionTransitionTicks() : emptyTransitions;
@@ -669,7 +672,9 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     domainAct.id        = hit.clip->id;
                     domainAct.value     = !hit.clip->exportEnabled;
                     pendingDomainAction = std::move(domainAct);
-                    return false;
+                    // The store commits this update only when the visitor returns true. Returning false
+                    // rolls the whole update back and drops the domain action queued above.
+                    return true;
                 },
                 [&](actions::ZoomTimelineIn const&) { return emitTimelineIntent(TimelineIntent::Kind::ZoomIn); },
                 [&](actions::ZoomTimelineOut const&) { return emitTimelineIntent(TimelineIntent::Kind::ZoomOut); },

@@ -69,6 +69,7 @@ protected:
 
         proj->cameras.push_back(std::move(cam0));
         proj->cameras.push_back(std::move(cam1));
+        proj->totalTicks = 200;
         return proj;
     }
 
@@ -360,9 +361,20 @@ TEST_F(EditorViewModelTest, DispatchesHistoryCameraClipAndOrbitFreeCamDomainActi
     domain.currentTick = 150;
     vm_.syncDomainState(domain, 0.0f);
     vm_.dispatch(actions::ToggleSelectedClipExport{});
+    ASSERT_FALSE(emitted_domain_.empty());
     EXPECT_EQ(emitted_domain_.back().type, EditorActionType::SetClipExportEnabled);
     EXPECT_EQ(emitted_domain_.back().id, "clip_1");
     EXPECT_TRUE(emitted_domain_.back().value);
+
+    // A drag-seek still shows the pending tick while the domain playhead lags behind.
+    // The toggle must resolve the clip under the pending tick, not the stale domain tick.
+    vm_.selection().clear();
+    std::size_t const beforePending = emitted_domain_.size();
+    vm_.dispatch(actions::ToggleSelectedClipExport{40});
+    ASSERT_GT(emitted_domain_.size(), beforePending);
+    EXPECT_EQ(emitted_domain_.back().type, EditorActionType::SetClipExportEnabled);
+    EXPECT_EQ(emitted_domain_.back().id, "clip_0");
+    EXPECT_FALSE(emitted_domain_.back().value);
 
     vm_.dispatch(actions::AdjustThirdPersonOrbit{15.0f, -5.0f, 2.5f});
     EXPECT_EQ(emitted_domain_.back().type, EditorActionType::AdjustThirdPersonOrbit);

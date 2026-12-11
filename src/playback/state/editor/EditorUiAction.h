@@ -213,7 +213,11 @@ struct TrimClipAtPlayhead {
     bool trimIn{true};
 };
 
-struct ToggleSelectedClipExport {};
+struct ToggleSelectedClipExport {
+    // Tick under the playhead the user sees. Negative means the domain playhead
+    // (no pending drag-seek). Callers that know the timeline's pending tick pass it.
+    int tick{-1};
+};
 
 struct ZoomTimelineIn {};
 

@@ -902,8 +902,9 @@ void EditorRootView::handleKeyboardShortcuts(EditorFrameContext const& ctx) {
         return;
     }
     if (input::KeyMap::pressed(EditorKeybind::ToggleClipExport)) {
+        int const tick = std::clamp(mTimelinePanel.displayTick(ctx), 0, std::max(0, ctx.state.totalTicks));
         mTimelinePanel.flushDebouncedSeek(ctx);
-        ctx.dispatch(actions::ToggleSelectedClipExport{});
+        ctx.dispatch(actions::ToggleSelectedClipExport{tick});
         return;
     }
     if (input::KeyMap::pressed(EditorKeybind::TrimClipInToPlayhead)) {
