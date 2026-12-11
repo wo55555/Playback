@@ -2,12 +2,12 @@
 
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/ReplayDimensionState.h"
-#include "playback/core/replay/ReplayEnvironmentObserver.h"
-#include "playback/core/replay/ReplayEnvironmentState.h"
+#include "playback/core/replay/ReplayEnvironmentController.h"
 #include "playback/core/replay/ReplayPacketStreamer.h"
 #include "playback/core/replay/ReplayWorldLifecycle.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IReplayBackend.h"
+#include "playback/ports/IReplayEnvironmentSink.h"
 
 #include <atomic>
 #include <chrono>
@@ -16,7 +16,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <tuple>
 
 namespace playback::core::replay {
 
@@ -99,14 +98,29 @@ private:
     void pollDimensionTransition(std::chrono::steady_clock::time_point now);
     void resetDimensionTracking() noexcept;
 
-    // Maps the current environment command onto the runtime. Time is written only when it differs
-    // from the last time this backend applied; weather is pinned only when the triple changes.
-    void enforceEnvironment() noexcept;
-    void resetEnvironmentApply() noexcept;
+    // Android sample: the session is the backend's own world, so it is always active, never paused,
+    // and never mid-seek here. Partial tick stays at the default (no override, no entity sample).
+    [[nodiscard]] static EnvironmentSample androidEnvironmentSample(bool inWorld) noexcept;
+
+    // Forwards the three Android world writes. Publish hooks stay the sink default (no-op) and
+    // readLevelTime stays absent, so the controller dedups against its own last-applied cache.
+    // Holds the runtime, not this, and is declared before the controller: the class is non-movable,
+    // so the reference the controller stores stays valid for the backend's lifetime.
+    class RuntimeEnvironmentSink final : public ports::IReplayEnvironmentSink {
+    public:
+        explicit RuntimeEnvironmentSink(ports::IGameRuntime& runtime) noexcept : mRuntime(runtime) {}
+
+        void applyLevelTime(int ticks) override;
+        void writeWeather(float rain, float lightning, bool writeFog, float fog) override;
+        void setDaylightCycleStopped(bool stopped) override;
+
+    private:
+        ports::IGameRuntime& mRuntime;
+    };
 
     ports::IGameRuntime&             mRuntime;
-    ReplayEnvironmentState           mEnvironment;
-    ReplayEnvironmentObserver        mEnvironmentObserver{mEnvironment};
+    RuntimeEnvironmentSink           mEnvironmentSink{mRuntime};
+    ReplayEnvironmentController      mEnvironment{mEnvironmentSink};
     ReplayWorldLifecycle             mLifecycle;
     ReplayPacketStreamer             mStreamer;
     ReplayDimensionTransitionTracker mDimensionTracker;
@@ -121,14 +135,9 @@ private:
     std::optional<std::chrono::steady_clock::time_point> mDimensionPollTime;
     // True between beginSnapshot and endSnapshot. GameRulesChanged daylight rules are swallowed then.
     bool mInSnapshot{false};
-    // Last level time written through applyWorldTime. Android has no level-time read, so this stands
-    // in for the PC currentLevelTime check and keeps Level::setTime from being called every tick.
-    std::optional<int32_t> mLastAppliedLevelTime;
-    // Last rain/lightning/fog triple passed to pinWeather. writeWeather stays true after commit, so
-    // the pin is repeated only when this triple changes.
-    std::optional<std::tuple<float, float, float>> mLastPinnedWeather;
-    // Last stopped flag passed to setDaylightCycleStopped. nullopt until a time is known.
-    std::optional<bool> mLastDaylightStopped;
+    // StartGame records no time, so evaluate cannot publish the locked-cycle stop. This one-shot
+    // mirrors that immediate setDaylightCycleStopped(true) and is cleared with the controller cache.
+    bool mStartGameDaylightStopSent{false};
 };
 
 } // namespace playback::core::replay
