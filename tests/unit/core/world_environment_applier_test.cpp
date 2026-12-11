@@ -185,5 +185,36 @@ TEST(WorldEnvironmentApplierTest, InactiveSessionWritesNothingAndDoesNotCommit) 
     EXPECT_TRUE(sink.weatherWrites[0].writeFog);
 }
 
+class PcBeforeFirstSetTimeSink final : public ports::IWorldEnvironment {
+public:
+    std::vector<playback::testing::fakes::RecordedWeatherWrite> weatherWrites;
+
+    [[nodiscard]] std::optional<int> readLevelTime() const override { return std::nullopt; }
+
+    [[nodiscard]] bool alwaysApplyWeatherAndDaylight() const noexcept override { return true; }
+
+    void writeWeather(float rain, float lightning, bool writeFog, float fog) override {
+        weatherWrites.push_back({rain, lightning, writeFog, fog});
+    }
+};
+
+TEST(WorldEnvironmentApplierTest, PcRewritesWeatherEveryTickBeforeFirstSetTime) {
+    PcBeforeFirstSetTimeSink sink;
+    WorldEnvironmentApplier  controller{sink};
+    controller.setWeatherOverride(ReplayWeatherMode::Rain);
+
+    controller.enforce(liveSample());
+    controller.enforce(liveSample());
+    controller.enforce(liveSample());
+
+    ASSERT_EQ(sink.weatherWrites.size(), 3u);
+    for (auto const& write : sink.weatherWrites) {
+        EXPECT_FLOAT_EQ(write.rain, 1.0f);
+        EXPECT_FLOAT_EQ(write.lightning, 0.0f);
+        EXPECT_TRUE(write.writeFog);
+        EXPECT_FLOAT_EQ(write.fog, 1.0f);
+    }
+}
+
 } // namespace
 } // namespace playback::core::replay

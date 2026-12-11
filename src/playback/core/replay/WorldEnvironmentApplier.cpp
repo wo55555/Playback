@@ -70,8 +70,8 @@ void WorldEnvironmentApplier::enforce(EnvironmentSample const& sample) noexcept 
 
     if (cmd.publishTimeState) {
         bool const stopped = !cmd.daylightRunning;
-        // Android skips an unchanged flag. A live clock read means PC, whose sink no-ops this.
-        if (mSink.readLevelTime() || mLastDaylightStopped != stopped) {
+        // Android skips an unchanged flag. PC rewrites every tick (its sink no-ops this).
+        if (mSink.alwaysApplyWeatherAndDaylight() || mLastDaylightStopped != stopped) {
             mSink.setDaylightCycleStopped(stopped);
             mLastDaylightStopped = stopped;
         }
@@ -82,7 +82,7 @@ void WorldEnvironmentApplier::enforce(EnvironmentSample const& sample) noexcept 
         std::tuple<float, float, float> const triple{cmd.rain, cmd.lightning, fog};
         // Android pins only when the triple changes. PC rewrites every tick and must still see
         // writeFog=false once the recorded-rain sentinel has been committed.
-        if (mSink.readLevelTime() || mLastWrittenWeather != triple) {
+        if (mSink.alwaysApplyWeatherAndDaylight() || mLastWrittenWeather != triple) {
             mSink.writeWeather(cmd.rain, cmd.lightning, cmd.writeFog, fog);
             mLastWrittenWeather = triple;
         }

@@ -15,6 +15,11 @@ public:
 
     [[nodiscard]] virtual std::optional<int> readLevelTime() const { return std::nullopt; }
 
+    // True when the platform sink expects every-tick daylight/weather writes (PC), even before
+    // readLevelTime() returns a value. Defaults to readLevelTime().has_value() so existing test
+    // fakes and Android sinks keep dedup semantics unchanged.
+    [[nodiscard]] virtual bool alwaysApplyWeatherAndDaylight() const noexcept { return readLevelTime().has_value(); }
+
     virtual void applyLevelTime(int ticks) { (void)ticks; }
 
     virtual void writeWeather(float rain, float lightning, bool writeFog, float fog) {

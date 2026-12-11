@@ -23,6 +23,8 @@ public:
 
     [[nodiscard]] std::optional<int> readLevelTime() const override;
 
+    [[nodiscard]] bool alwaysApplyWeatherAndDaylight() const noexcept override;
+
     void applyLevelTime(int ticks) override;
 
     // Rain and lightning are always written. Fog is written only when writeFog is set; the float is the
@@ -56,6 +58,10 @@ inline std::optional<int> WindowsWorldEnvironment::readLevelTime() const {
         return std::nullopt;
     }
     return mSession.mReplayPlayer->getLevel().getTime();
+}
+
+inline bool WindowsWorldEnvironment::alwaysApplyWeatherAndDaylight() const noexcept {
+    return mSession.mReplayPlayer != nullptr;
 }
 
 inline void WindowsWorldEnvironment::applyLevelTime(int ticks) {
