@@ -217,18 +217,28 @@ bool AndroidPlatformHost::revealPath(std::filesystem::path const& path) {
 ports::UiFontPaths AndroidPlatformHost::uiFontPaths() const {
     ports::UiFontPaths paths;
 
-    auto const appendIfExists = [&](std::filesystem::path candidate) {
+    auto const appendIfExists = [](std::vector<std::filesystem::path>& dest, std::filesystem::path candidate) {
         std::error_code ec;
         if (!candidate.empty() && std::filesystem::exists(candidate, ec) && !ec) {
-            paths.cjkFonts.push_back(std::move(candidate));
+            dest.push_back(std::move(candidate));
         }
     };
+
+    constexpr std::array<char const*, 3> kSystemPrimarySansFonts{
+        "/system/fonts/RobotoStatic-Regular.ttf",
+        "/system/fonts/Roboto-Regular.ttf",
+        "/system/fonts/DroidSans.ttf",
+    };
+
+    for (char const* rawPath : kSystemPrimarySansFonts) {
+        appendIfExists(paths.primarySansFonts, std::filesystem::path(rawPath));
+    }
 
     auto const baseModDir  = modDir();
     auto const modFontsDir = baseModDir / "fonts";
     if (!baseModDir.empty()) {
-        appendIfExists(modFontsDir / "ui_cjk.ttf");
-        appendIfExists(modFontsDir / "ui_cjk.otf");
+        appendIfExists(paths.cjkFonts, modFontsDir / "ui_cjk.ttf");
+        appendIfExists(paths.cjkFonts, modFontsDir / "ui_cjk.otf");
     }
 
     constexpr std::array<char const*, 10> kSystemCjkFonts{
@@ -245,7 +255,7 @@ ports::UiFontPaths AndroidPlatformHost::uiFontPaths() const {
     };
 
     for (char const* rawPath : kSystemCjkFonts) {
-        appendIfExists(std::filesystem::path(rawPath));
+        appendIfExists(paths.cjkFonts, std::filesystem::path(rawPath));
     }
 
     paths.iconFont = modFontsDir / "lucide.ttf";

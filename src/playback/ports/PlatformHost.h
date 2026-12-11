@@ -58,6 +58,7 @@ struct FilePickRequest {
 using FilePickCallback = std::function<void(std::optional<std::filesystem::path>)>;
 
 struct UiFontPaths {
+    std::vector<std::filesystem::path> primarySansFonts;
     std::vector<std::filesystem::path> cjkFonts;
     std::filesystem::path              iconFont;
 };
