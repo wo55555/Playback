@@ -59,10 +59,14 @@ ReplayWeatherMode activeWeatherMode() noexcept {
 }
 
 bool isRainSuppressedMode(ReplayWeatherMode mode) noexcept {
-    return mode == ReplayWeatherMode::Clear || mode == ReplayWeatherMode::Overcast || mode == ReplayWeatherMode::Snow;
+    auto const levels = core::replay::resolveWeatherOverride(mode);
+    return levels && levels->rainSuppressed;
 }
 
-float targetFogLevelForMode(ReplayWeatherMode mode) noexcept { return mode == ReplayWeatherMode::Clear ? 0.0f : 1.0f; }
+float targetFogLevelForMode(ReplayWeatherMode mode) noexcept {
+    auto const levels = core::replay::resolveWeatherOverride(mode);
+    return levels ? levels->fog : 1.0f;
+}
 
 bool isInTickRain() noexcept { return tInTickRain; }
 

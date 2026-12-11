@@ -189,9 +189,8 @@ struct WeatherRainLevelHook
 
     float detour(float a) const {
         if (isReplayWorldEnvActive()) {
-            auto const mode = activeWeatherMode();
-            if (mode != ReplayWeatherMode::Recorded) {
-                return mode == ReplayWeatherMode::Clear ? 0.0f : 1.0f;
+            if (auto const levels = core::replay::resolveWeatherOverride(activeWeatherMode())) {
+                return levels->rain;
             }
         }
         return this->origin(a);
@@ -205,9 +204,8 @@ struct WeatherLightningLevelHook
 
     float detour(float a) const {
         if (isReplayWorldEnvActive()) {
-            auto const mode = activeWeatherMode();
-            if (mode != ReplayWeatherMode::Recorded) {
-                return mode == ReplayWeatherMode::Thunder ? 1.0f : 0.0f;
+            if (auto const levels = core::replay::resolveWeatherOverride(activeWeatherMode())) {
+                return levels->lightning;
             }
         }
         return this->origin(a);
@@ -221,8 +219,9 @@ struct WeatherIsRainingHook
 
     bool detour() const {
         if (isReplayWorldEnvActive()) {
-            auto const mode = activeWeatherMode();
-            if (mode != ReplayWeatherMode::Recorded) return mode != ReplayWeatherMode::Clear;
+            if (auto const levels = core::replay::resolveWeatherOverride(activeWeatherMode())) {
+                return levels->isRaining;
+            }
         }
         return this->origin();
     }
@@ -235,8 +234,9 @@ struct WeatherIsLightningHook
 
     bool detour() const {
         if (isReplayWorldEnvActive()) {
-            auto const mode = activeWeatherMode();
-            if (mode != ReplayWeatherMode::Recorded) return mode == ReplayWeatherMode::Thunder;
+            if (auto const levels = core::replay::resolveWeatherOverride(activeWeatherMode())) {
+                return levels->isLightning;
+            }
         }
         return this->origin();
     }
@@ -252,9 +252,10 @@ struct BiomeCanHaveSnowfallHook : game::MemberHookBase<
 
     bool detour(::BlockSource const& region, ::BlockPos const& pos) const {
         if (isReplayWorldEnvActive()) {
-            auto const mode = activeWeatherMode();
-            if (mode == ReplayWeatherMode::Snow) return true;
-            if (mode == ReplayWeatherMode::Rain || mode == ReplayWeatherMode::Thunder) return false;
+            if (auto const levels = core::replay::resolveWeatherOverride(activeWeatherMode());
+                levels && levels->forceSnow) {
+                return *levels->forceSnow;
+            }
         }
         return this->origin(region, pos);
     }
@@ -269,9 +270,10 @@ struct WeatherShouldSnowHook : game::StaticHookBase<
 
     static bool detour(RegionT& region, PosT const& pos) {
         if (isReplayWorldEnvActive()) {
-            auto const mode = activeWeatherMode();
-            if (mode == ReplayWeatherMode::Snow) return true;
-            if (mode == ReplayWeatherMode::Rain || mode == ReplayWeatherMode::Thunder) return false;
+            if (auto const levels = core::replay::resolveWeatherOverride(activeWeatherMode());
+                levels && levels->forceSnow) {
+                return *levels->forceSnow;
+            }
         }
         return WeatherShouldSnowHook::origin(region, pos);
     }

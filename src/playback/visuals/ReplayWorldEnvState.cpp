@@ -26,15 +26,17 @@ SolidSkySupportProbeRegistrar const gSolidSkySupportProbeRegistrar{};
 } // namespace
 
 void pinWeatherLevels(Weather& weather, ReplayWeatherMode mode) noexcept {
-    float const targetRain        = (mode == ReplayWeatherMode::Clear) ? 0.0f : 1.0f;
-    float const targetLightning   = (mode == ReplayWeatherMode::Thunder) ? 1.0f : 0.0f;
+    auto const  levels            = core::replay::resolveWeatherOverride(mode);
+    float const targetRain        = levels ? levels->rain : 1.0f;
+    float const targetLightning   = levels ? levels->lightning : 0.0f;
+    float const targetFog         = levels ? levels->fog : targetFogLevelForMode(mode);
     weather.mRainLevel            = targetRain;
     weather.mOldRainLevel         = targetRain;
     weather.mTargetRainLevel      = targetRain;
     weather.mLightningLevel       = targetLightning;
     weather.mOldLightningLevel    = targetLightning;
     weather.mTargetLightningLevel = targetLightning;
-    weather.mFogLevel             = targetFogLevelForMode(mode);
+    weather.mFogLevel             = targetFog;
 }
 
 } // namespace playback::visuals
