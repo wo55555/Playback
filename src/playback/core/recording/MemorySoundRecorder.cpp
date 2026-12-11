@@ -78,6 +78,16 @@ std::vector<core::format::AsyncArchiveWriter::MemorySoundEvent> MemorySoundRecor
     return pending;
 }
 
+void MemorySoundRecorder::discardPending() {
+    std::scoped_lock lock(mMutex);
+    for (auto const& event : mPending) {
+        if (!event.blob.empty()) {
+            mSavedHashes.erase(event.contentHash);
+        }
+    }
+    mPending.clear();
+}
+
 void MemorySoundRecorder::clear() {
     std::scoped_lock lock(mMutex);
     mPending.clear();

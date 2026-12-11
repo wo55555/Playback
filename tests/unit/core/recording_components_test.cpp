@@ -284,6 +284,101 @@ TEST(MemorySoundRecorderTest, AssignsDistinctHashesAndClearResetsHistory) {
     EXPECT_EQ(afterClear[0].blob, blobA);
 }
 
+TEST(MemorySoundRecorderTest, DiscardPendingRollsBackHashesForUnflushedBlobs) {
+    // Arrange
+    MemorySoundRecorder recorder;
+    std::string const   blob = "sound-unflushed";
+
+    // Act
+    recorder.record("sound.discarded", blob.data(), blob.size(), false, 0.0f, 0.0f, 1.0f, 1.0f, false, false);
+    recorder.discardPending();
+
+    EXPECT_TRUE(recorder.takePending().empty());
+
+    recorder.record("sound.replayed", blob.data(), blob.size(), false, 0.0f, 0.0f, 1.0f, 1.0f, false, false);
+    auto const events = recorder.takePending();
+
+    // Assert
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].soundName, "sound.replayed");
+    EXPECT_EQ(events[0].blob, blob);
+}
+
+TEST(MemorySoundRecorderTest, DiscardPendingPreservesHashesForAlreadyFlushedBlobs) {
+    // Arrange
+    MemorySoundRecorder recorder;
+    std::string const   flushedBlob   = "sound-flushed";
+    std::string const   unflushedBlob = "sound-unflushed";
+
+    recorder
+        .record("sound.flushed", flushedBlob.data(), flushedBlob.size(), false, 0.0f, 0.0f, 1.0f, 1.0f, false, false);
+    auto const flushed = recorder.takePending();
+    ASSERT_EQ(flushed.size(), 1u);
+    ASSERT_EQ(flushed[0].blob, flushedBlob);
+
+    // Act: replay the already-flushed sound (empty blob in mPending) alongside a new unflushed sound, then discard.
+    recorder.record(
+        "sound.flushed.again",
+        flushedBlob.data(),
+        flushedBlob.size(),
+        false,
+        0.0f,
+        0.0f,
+        1.0f,
+        1.0f,
+        false,
+        false
+    );
+    recorder.record(
+        "sound.new.discarded",
+        unflushedBlob.data(),
+        unflushedBlob.size(),
+        false,
+        0.0f,
+        0.0f,
+        1.0f,
+        1.0f,
+        false,
+        false
+    );
+    recorder.discardPending();
+
+    recorder.record(
+        "sound.flushed.later",
+        flushedBlob.data(),
+        flushedBlob.size(),
+        false,
+        0.0f,
+        0.0f,
+        1.0f,
+        1.0f,
+        false,
+        false
+    );
+    recorder.record(
+        "sound.new.later",
+        unflushedBlob.data(),
+        unflushedBlob.size(),
+        false,
+        0.0f,
+        0.0f,
+        1.0f,
+        1.0f,
+        false,
+        false
+    );
+    auto const afterDiscard = recorder.takePending();
+
+    // Assert: flushed hash remains deduplicated, while the unflushed hash was rolled back.
+    ASSERT_EQ(afterDiscard.size(), 2u);
+    EXPECT_EQ(afterDiscard[0].soundName, "sound.flushed.later");
+    EXPECT_EQ(afterDiscard[0].contentHash, flushed[0].contentHash);
+    EXPECT_TRUE(afterDiscard[0].blob.empty());
+
+    EXPECT_EQ(afterDiscard[1].soundName, "sound.new.later");
+    EXPECT_EQ(afterDiscard[1].blob, unflushedBlob);
+}
+
 TEST(LocalViewTrackerTest, CapturesCurvedSubTickFramesAndUpdatesCounters) {
     // Arrange
     LocalViewTracker tracker;

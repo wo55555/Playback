@@ -1041,7 +1041,7 @@ void RecordingEngine::endTickLocked(bool close, int tickDelta) {
         } else {
             discardLocalViewFrames();
             mPendingObservedPackets.clear();
-            (void)mMemorySounds.takePending();
+            mMemorySounds.discardPending();
             (void)mModData.takePendingBatch();
         }
 

@@ -42,6 +42,8 @@ public:
 
     [[nodiscard]] std::vector<core::format::AsyncArchiveWriter::MemorySoundEvent> takePending();
 
+    void discardPending();
+
     void clear();
 
 private:
