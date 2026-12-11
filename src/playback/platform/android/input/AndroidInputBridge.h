@@ -2,6 +2,8 @@
 
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/core/ui/GestureRecognizer.h"
+#include "playback/core/ui/KeyInputRouter.h"
+#include "playback/core/ui/PointerOwnership.h"
 
 #include <atomic>
 #include <cstdint>
@@ -21,12 +23,6 @@ struct QueuedTouch {
     float    x{};
     float    y{};
     uint64_t timeMs{};
-};
-
-struct QueuedKey {
-    int      keyCode{};
-    uint32_t unicodeChar{};
-    bool     down{};
 };
 
 struct QueuedMouse {
@@ -58,8 +54,11 @@ public:
 
     void drainFrameToImGui(ImGuiIO& io, float surfaceWidth, float surfaceHeight, float dpiScale, uint64_t nowMs);
 
-    void releaseAllForPause();
-    void enqueueKey(int keyCode, uint32_t unicodeChar, bool down);
+    void               releaseAllForPause();
+    void               enqueueKey(int keyCode, uint32_t unicodeChar, bool down);
+    [[nodiscard]] bool routeKeyEvent(uint32_t keyCode, bool down, uint32_t unicodeChar, bool forceUi);
+    void               onUiVisibleChanged(bool visible);
+    void               onGameInputCapturedChanged(bool captured);
 
     [[nodiscard]] bool onGameActivityMotionEventFromJava(
         void*   env,
@@ -81,9 +80,6 @@ private:
     [[nodiscard]] bool ensureMotionEventJni(void* env);
     [[nodiscard]] bool waitForActiveDetours(int timeoutMs = 2000) const noexcept;
     [[nodiscard]] bool hitTestOverlay(float x, float y) const noexcept;
-    [[nodiscard]] bool isPointerCaptured(int pointerId) const noexcept;
-    void               capturePointer(int pointerId);
-    bool               eraseCapturedPointer(int pointerId) noexcept;
     bool               clearCapturedPointers() noexcept;
     void               clearQueuesAndPointers();
 
@@ -98,10 +94,8 @@ private:
     struct HookOwner;
     std::unique_ptr<HookOwner> mHookOwner;
 
-    mutable std::mutex           mHitRectsMutex;
-    std::vector<core::ui::RectF> mOverlayHitRects;
-    mutable std::mutex           mCapturedPointersMutex;
-    std::vector<int>             mCapturedPointerIds;
+    mutable std::mutex            mPointerMutex;
+    core::ui::TouchPointerTracker mPointerTracker;
 
     // Cross-thread mouse position, button state, and deduplication state.
     std::atomic<bool>     mHasMousePos{false};
@@ -119,7 +113,7 @@ private:
 
     std::mutex               mQueueMutex;
     std::vector<QueuedTouch> mTouchQueue;
-    std::vector<QueuedKey>   mKeyQueue;
+    core::ui::KeyInputRouter mKeyRouter;
     std::vector<QueuedMouse> mMouseQueue;
 
     // EGL render thread state for ImGui pointer and gesture tracking.

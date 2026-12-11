@@ -30,7 +30,6 @@ namespace playback::platform::android {
 namespace {
 
 constexpr size_t   kMaxQueuedTouchEvents    = 512;
-constexpr size_t   kMaxQueuedKeyEvents      = 256;
 constexpr size_t   kMaxQueuedMouseEvents    = 512;
 constexpr uint64_t kMouseDedupeWindowMs     = 50;
 constexpr float    kMouseTouchMatchRadiusSq = 4.0f; // 2 px squared
@@ -112,6 +111,25 @@ inline void clearOrigPtr(void*& slot) noexcept {
 [[nodiscard]] bool isSystemHardwareKey(int keyCode) noexcept {
     return keyCode == kKeyCodeVolumeUp || keyCode == kKeyCodeVolumeDown || keyCode == kKeyCodePower
         || keyCode == kKeyCodeVolumeMute;
+}
+
+[[nodiscard]] core::ui::TouchPointerAction androidActionToTouchPointerAction(int maskedAction) noexcept {
+    switch (maskedAction) {
+    case kActionDown:
+        return core::ui::TouchPointerAction::Down;
+    case kActionPointerDown:
+        return core::ui::TouchPointerAction::PointerDown;
+    case kActionMove:
+        return core::ui::TouchPointerAction::Move;
+    case kActionUp:
+        return core::ui::TouchPointerAction::Up;
+    case kActionPointerUp:
+        return core::ui::TouchPointerAction::PointerUp;
+    case kActionCancel:
+        return core::ui::TouchPointerAction::Cancel;
+    default:
+        return core::ui::TouchPointerAction::Other;
+    }
 }
 
 [[nodiscard]] ImGuiKey androidKeyCodeToImGuiKey(int keyCode) noexcept {
@@ -300,8 +318,8 @@ void AndroidInputBridge::uninstall() {
     mInstalled.store(false, std::memory_order_release);
     mOverlayConsumeAll.store(false, std::memory_order_release);
     {
-        std::lock_guard lock(mHitRectsMutex);
-        mOverlayHitRects.clear();
+        std::lock_guard lock(mPointerMutex);
+        mPointerTracker.setOverlayHitRects({}, false);
     }
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -341,8 +359,8 @@ bool AndroidInputBridge::isInstalled() const noexcept { return mInstalled.load(s
 
 void AndroidInputBridge::setOverlayHitRects(std::span<core::ui::RectF const> rects, bool consumeAll) {
     {
-        std::lock_guard lock(mHitRectsMutex);
-        mOverlayHitRects.assign(rects.begin(), rects.end());
+        std::lock_guard lock(mPointerMutex);
+        mPointerTracker.setOverlayHitRects(rects, consumeAll);
     }
     mOverlayConsumeAll.store(consumeAll, std::memory_order_release);
 }
@@ -358,42 +376,13 @@ uint64_t AndroidInputBridge::touchEventCount() const noexcept {
 uint64_t AndroidInputBridge::keyEventCount() const noexcept { return mKeyEventCount.load(std::memory_order_relaxed); }
 
 bool AndroidInputBridge::hitTestOverlay(float x, float y) const noexcept {
-    std::lock_guard lock(mHitRectsMutex);
-    for (core::ui::RectF const& r : mOverlayHitRects) {
-        if (r.contains(x, y)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool AndroidInputBridge::isPointerCaptured(int pointerId) const noexcept {
-    std::lock_guard lock(mCapturedPointersMutex);
-    return std::find(mCapturedPointerIds.begin(), mCapturedPointerIds.end(), pointerId) != mCapturedPointerIds.end();
-}
-
-void AndroidInputBridge::capturePointer(int pointerId) {
-    std::lock_guard lock(mCapturedPointersMutex);
-    if (std::find(mCapturedPointerIds.begin(), mCapturedPointerIds.end(), pointerId) == mCapturedPointerIds.end()) {
-        mCapturedPointerIds.push_back(pointerId);
-    }
-}
-
-bool AndroidInputBridge::eraseCapturedPointer(int pointerId) noexcept {
-    std::lock_guard lock(mCapturedPointersMutex);
-    auto const      it = std::find(mCapturedPointerIds.begin(), mCapturedPointerIds.end(), pointerId);
-    if (it == mCapturedPointerIds.end()) {
-        return false;
-    }
-    mCapturedPointerIds.erase(it);
-    return true;
+    std::lock_guard lock(mPointerMutex);
+    return mPointerTracker.hitTestOverlay(x, y);
 }
 
 bool AndroidInputBridge::clearCapturedPointers() noexcept {
-    std::lock_guard lock(mCapturedPointersMutex);
-    bool const      had = !mCapturedPointerIds.empty();
-    mCapturedPointerIds.clear();
-    return had;
+    std::lock_guard lock(mPointerMutex);
+    return mPointerTracker.clearCaptured();
 }
 
 bool AndroidInputBridge::ensureMotionEventJni(void* envPtr) {
@@ -661,26 +650,11 @@ bool AndroidInputBridge::handleTouchFromUiThread(int action, int pointerId, floa
 
     mTouchEventCount.fetch_add(1, std::memory_order_relaxed);
 
-    bool const consumeAll   = mOverlayConsumeAll.load(std::memory_order_acquire);
-    int const  maskedAction = action & 0xFF;
-    bool       consume      = false;
-
-    if (maskedAction == kActionDown || maskedAction == kActionPointerDown) {
-        if (consumeAll || hitTestOverlay(x, y)) {
-            capturePointer(pointerId);
-            consume = true;
-        } else {
-            eraseCapturedPointer(pointerId);
-            consume = false;
-        }
-    } else if (maskedAction == kActionMove) {
-        consume = consumeAll || isPointerCaptured(pointerId);
-    } else if (maskedAction == kActionUp || maskedAction == kActionPointerUp) {
-        bool const wasCaptured = eraseCapturedPointer(pointerId);
-        consume                = consumeAll || wasCaptured;
-    } else if (maskedAction == kActionCancel) {
-        bool const hadCaptured = clearCapturedPointers();
-        consume                = consumeAll || hadCaptured;
+    int const maskedAction = action & 0xFF;
+    bool      consume      = false;
+    {
+        std::lock_guard lock(mPointerMutex);
+        consume = mPointerTracker.routeTouch(androidActionToTouchPointerAction(maskedAction), pointerId, x, y);
     }
 
     if (!consume) {
@@ -705,19 +679,21 @@ bool AndroidInputBridge::handleKeyFromUiThread(int keyCode, uint32_t unicodeChar
     }
 
     bool const overlayVisible = mOverlayConsumeAll.load(std::memory_order_acquire);
+    core::ui::KeyRouteContext ctx{};
+    ctx.forceUi             = overlayVisible;
+    ctx.isEditorOwnedEscape = (keyCode == kKeyCodeEscape || keyCode == kKeyCodeBack);
 #if defined(PLAYBACK_ANDROID_PRELOADER)
-    bool const uiHandlesKey =
-        overlayVisible || playback::editor::input::isUiKeyboardCaptured()
-        || (playback::editor::input::isUiVisible() && !playback::editor::input::isGameInputCaptured());
+    ctx.uiVisible          = overlayVisible || playback::editor::input::isUiVisible();
+    ctx.gameInputCaptured  = playback::editor::input::isGameInputCaptured();
+    ctx.uiKeyboardCaptured = playback::editor::input::isUiKeyboardCaptured();
 #else
-    bool const uiHandlesKey = overlayVisible;
+    ctx.uiVisible = overlayVisible;
 #endif
-    if (!uiHandlesKey) {
-        return false;
-    }
 
-    enqueueKey(keyCode, unicodeChar, down);
-    return true;
+    std::lock_guard                 lock(mQueueMutex);
+    core::ui::KeyRouteOutcome const outcome =
+        mKeyRouter.routeKey(static_cast<uint32_t>(keyCode), down, unicodeChar, ctx);
+    return !outcome.deliverToGame;
 }
 
 bool AndroidInputBridge::handleMouseFromUiThread(int button, bool down) {
@@ -774,9 +750,37 @@ bool AndroidInputBridge::handleMouseFromUiThread(int button, bool down) {
 }
 
 void AndroidInputBridge::enqueueKey(int keyCode, uint32_t unicodeChar, bool down) {
+    core::ui::KeyRouteContext ctx{};
+    ctx.forceUi = true;
     std::lock_guard lock(mQueueMutex);
-    if (mKeyQueue.size() < kMaxQueuedKeyEvents) {
-        mKeyQueue.push_back(QueuedKey{keyCode, unicodeChar, down});
+    (void)mKeyRouter.routeKey(static_cast<uint32_t>(keyCode), down, unicodeChar, ctx);
+}
+
+bool AndroidInputBridge::routeKeyEvent(uint32_t keyCode, bool down, uint32_t unicodeChar, bool forceUi) {
+    core::ui::KeyRouteContext ctx{};
+    ctx.forceUi = forceUi;
+    ctx.isEditorOwnedEscape =
+        (keyCode == static_cast<uint32_t>(kKeyCodeEscape) || keyCode == static_cast<uint32_t>(kKeyCodeBack));
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+    ctx.uiVisible          = playback::editor::input::isUiVisible();
+    ctx.gameInputCaptured  = playback::editor::input::isGameInputCaptured();
+    ctx.uiKeyboardCaptured = playback::editor::input::isUiKeyboardCaptured();
+#endif
+    std::lock_guard lock(mQueueMutex);
+    return mKeyRouter.routeKey(keyCode, down, unicodeChar, ctx).deliverToGame;
+}
+
+void AndroidInputBridge::onUiVisibleChanged(bool visible) {
+    if (!visible) {
+        std::lock_guard lock(mQueueMutex);
+        mKeyRouter.releaseEditorKeys();
+    }
+}
+
+void AndroidInputBridge::onGameInputCapturedChanged(bool captured) {
+    if (captured) {
+        std::lock_guard lock(mQueueMutex);
+        mKeyRouter.releaseEditorKeys();
     }
 }
 
@@ -784,7 +788,7 @@ void AndroidInputBridge::clearQueuesAndPointers() {
     {
         std::lock_guard lock(mQueueMutex);
         mTouchQueue.clear();
-        mKeyQueue.clear();
+        mKeyRouter.reset();
         mMouseQueue.clear();
     }
     (void)clearCapturedPointers();
@@ -814,7 +818,7 @@ void AndroidInputBridge::releaseAllForPause() {
 
     std::lock_guard lock(mQueueMutex);
     mTouchQueue.clear();
-    mKeyQueue.clear();
+    mKeyRouter.onFocusLost();
     mMouseQueue.clear();
     for (int btn = 0; btn < 3; ++btn) {
         if ((heldButtons & (1 << btn)) != 0) {
@@ -839,13 +843,15 @@ void AndroidInputBridge::drainFrameToImGui(
     (void)surfaceWidth;
     (void)surfaceHeight;
 
-    std::vector<QueuedTouch> touches;
-    std::vector<QueuedKey>   keys;
-    std::vector<QueuedMouse> mice;
+    std::vector<QueuedTouch>  touches;
+    core::ui::DrainedKeyFrame keyFrame;
+    std::vector<QueuedMouse>  mice;
     {
         std::lock_guard lock(mQueueMutex);
         touches.swap(mTouchQueue);
-        keys.swap(mKeyQueue);
+        keyFrame = mKeyRouter.takeFrame([](uint32_t code) {
+            return androidKeyCodeToImGuiKey(static_cast<int>(code)) != ImGuiKey_None;
+        });
         mice.swap(mMouseQueue);
     }
 
@@ -864,7 +870,7 @@ void AndroidInputBridge::drainFrameToImGui(
     if (!touches.empty()) {
         tracker.onTouchEvent(nowMs);
     }
-    if (!keys.empty()) {
+    if (!keyFrame.events.empty()) {
         tracker.onKeyboardKey(nowMs);
     }
     float const effectiveDpi = dpiScale > 0.25f ? dpiScale : 1.0f;
@@ -988,27 +994,35 @@ void AndroidInputBridge::drainFrameToImGui(
     }
     playback::editor::ui::setCurrentGestureOutput(gesture);
 
-    for (QueuedKey const& ev : keys) {
-        if (ev.keyCode == kKeyCodeCtrlLeft) mCtrlLeftDown = ev.down;
-        if (ev.keyCode == kKeyCodeCtrlRight) mCtrlRightDown = ev.down;
-        if (ev.keyCode == kKeyCodeShiftLeft) mShiftLeftDown = ev.down;
-        if (ev.keyCode == kKeyCodeShiftRight) mShiftRightDown = ev.down;
-        if (ev.keyCode == kKeyCodeAltLeft) mAltLeftDown = ev.down;
-        if (ev.keyCode == kKeyCodeAltRight) mAltRightDown = ev.down;
+    auto submitAndroidKey = [&](int keyCode, bool down) {
+        if (keyCode == kKeyCodeCtrlLeft) mCtrlLeftDown = down;
+        if (keyCode == kKeyCodeCtrlRight) mCtrlRightDown = down;
+        if (keyCode == kKeyCodeShiftLeft) mShiftLeftDown = down;
+        if (keyCode == kKeyCodeShiftRight) mShiftRightDown = down;
+        if (keyCode == kKeyCodeAltLeft) mAltLeftDown = down;
+        if (keyCode == kKeyCodeAltRight) mAltRightDown = down;
 
-        ImGuiKey const key = androidKeyCodeToImGuiKey(ev.keyCode);
+        ImGuiKey const key = androidKeyCodeToImGuiKey(keyCode);
         if (key != ImGuiKey_None) {
-            io.AddKeyEvent(key, ev.down);
+            io.AddKeyEvent(key, down);
         }
-        if (ev.keyCode == kKeyCodeCtrlLeft || ev.keyCode == kKeyCodeCtrlRight) {
+        if (keyCode == kKeyCodeCtrlLeft || keyCode == kKeyCodeCtrlRight) {
             io.AddKeyEvent(ImGuiMod_Ctrl, mCtrlLeftDown || mCtrlRightDown);
         }
-        if (ev.keyCode == kKeyCodeShiftLeft || ev.keyCode == kKeyCodeShiftRight) {
+        if (keyCode == kKeyCodeShiftLeft || keyCode == kKeyCodeShiftRight) {
             io.AddKeyEvent(ImGuiMod_Shift, mShiftLeftDown || mShiftRightDown);
         }
-        if (ev.keyCode == kKeyCodeAltLeft || ev.keyCode == kKeyCodeAltRight) {
+        if (keyCode == kKeyCodeAltLeft || keyCode == kKeyCodeAltRight) {
             io.AddKeyEvent(ImGuiMod_Alt, mAltLeftDown || mAltRightDown);
         }
+    };
+
+    for (uint32_t const keyCode : keyFrame.pendingReleases) {
+        submitAndroidKey(static_cast<int>(keyCode), false);
+    }
+
+    for (core::ui::QueuedKeyEvent const& ev : keyFrame.events) {
+        submitAndroidKey(static_cast<int>(ev.keyCode), ev.down);
         if (ev.down && ev.unicodeChar >= 0x20u) {
             io.AddInputCharacter(ev.unicodeChar);
         }
@@ -1037,17 +1051,20 @@ namespace playback::editor::input {
 
 void syncFrame() {}
 
-void setUiVisible(bool visible) { detail::storeUiVisible(visible); }
+void setUiVisible(bool visible) {
+    detail::storeUiVisible(visible);
+    platform::android::AndroidInputBridge::instance().onUiVisibleChanged(visible);
+}
 
-void setGameInputCaptured(bool captured) { (void)detail::exchangeGameInputCaptured(captured); }
+void setGameInputCaptured(bool captured) {
+    bool const changed = detail::exchangeGameInputCaptured(captured);
+    if (captured && changed) {
+        platform::android::AndroidInputBridge::instance().onGameInputCapturedChanged(true);
+    }
+}
 
 bool routeKeyEvent(uint32_t keyCode, bool down, bool forceUi) {
-    bool const uiOwns = forceUi || isUiKeyboardCaptured() || (isUiVisible() && !isGameInputCaptured());
-    if (!uiOwns) {
-        return true;
-    }
-    platform::android::AndroidInputBridge::instance().enqueueKey(static_cast<int>(keyCode), 0, down);
-    return false;
+    return platform::android::AndroidInputBridge::instance().routeKeyEvent(keyCode, down, 0u, forceUi);
 }
 
 void releaseKeysForFocusLoss() { platform::android::AndroidInputBridge::instance().releaseAllForPause(); }
