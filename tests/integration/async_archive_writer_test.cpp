@@ -11,6 +11,7 @@
 #include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -179,6 +180,85 @@ TEST(AsyncArchiveWriterTest, DeduplicatesUnifiedChunkCacheAndIsolatesPayloadType
     EXPECT_EQ(captured.subChunkIndices[1], 1);
     EXPECT_EQ(captured.subChunkIndices[2], 2);
     EXPECT_EQ(captured.nextTickCount, 1);
+}
+
+// An empty payload is a packet whose native object was gone. It writes no action and takes no cache index, including
+// across the 10000-entry slice boundary, so the packet after it lands in the next slice at index 10000.
+TEST(AsyncArchiveWriterTest, SkipsEmptyGamePacketWithoutConsumingCacheSlice) {
+    ScopedTempDir               temp("async_writer_skip_empty");
+    std::filesystem::path const stagingDir = temp.child("staging");
+
+    AsyncArchiveWriter writer(stagingDir);
+    ASSERT_TRUE(writer.isRunning());
+    ASSERT_TRUE(writer.submit([](PlaybackChunkWriter& chunkWriter) {
+        chunkWriter.startSnapshot();
+        chunkWriter.endSnapshot();
+    }));
+
+    std::vector<SerializedPacket> first;
+    first.reserve(static_cast<std::size_t>(kAsyncChunkCacheSliceSize) + 1u);
+    for (int32_t index = 0; index < kAsyncChunkCacheSliceSize - 1; ++index) {
+        first.push_back(SerializedPacket{PacketIds::FullChunkData, "slice0_" + std::to_string(index)});
+    }
+    first.push_back(SerializedPacket{PacketIds::FullChunkData, {}});
+    first.push_back(SerializedPacket{PacketIds::FullChunkData, "last_of_slice_0"});
+    ASSERT_TRUE(writer.writeGamePackets(std::move(first)));
+
+    ASSERT_TRUE(writer.writeGamePackets({
+        SerializedPacket{PacketIds::SubChunkPacket, {}                    },
+        SerializedPacket{PacketIds::FullChunkData,  "first_of_slice_1"    },
+        SerializedPacket{PacketIds::UpdateBlock,    {}                    },
+        SerializedPacket{PacketIds::UpdateBlock,    "update_after_skipped"},
+    }));
+
+    ASSERT_TRUE(writer.submit([](PlaybackChunkWriter& chunkWriter) { chunkWriter.writeNextTick(); }));
+    ASSERT_TRUE(writer.writeReplayChunk("chunk_0.bin", makeSingleChunkMeta("SkipEmpty", 1).toJson()));
+
+    std::filesystem::path const finishedPath = writer.finish();
+    EXPECT_EQ(finishedPath, stagingDir);
+    EXPECT_FALSE(writer.hasError()) << writer.error().value_or("");
+
+    EXPECT_TRUE(std::filesystem::is_regular_file(stagingDir / "level_chunk_caches" / "0.bin"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(stagingDir / "level_chunk_caches" / "1.bin"));
+    EXPECT_FALSE(std::filesystem::exists(stagingDir / "level_chunk_caches" / "2.bin"));
+
+    auto const decodeSlice = [](std::filesystem::path const& path) {
+        std::string const        bytes = readBinaryFile(path);
+        std::vector<std::string> payloads;
+        EXPECT_TRUE(decodeChunkCache(
+            std::span<uint8_t const>(reinterpret_cast<uint8_t const*>(bytes.data()), bytes.size()),
+            payloads
+        ));
+        return payloads;
+    };
+
+    std::vector<std::string> const slice0 = decodeSlice(stagingDir / "level_chunk_caches" / "0.bin");
+    ASSERT_EQ(slice0.size(), static_cast<std::size_t>(kAsyncChunkCacheSliceSize));
+    EXPECT_EQ(slice0.back(), "last_of_slice_0");
+    EXPECT_TRUE(std::none_of(slice0.begin(), slice0.end(), [](std::string const& payload) { return payload.empty(); }));
+
+    std::vector<std::string> const slice1 = decodeSlice(stagingDir / "level_chunk_caches" / "1.bin");
+    ASSERT_EQ(slice1.size(), 1u);
+    EXPECT_EQ(slice1.front(), "first_of_slice_1");
+
+    std::string const   chunkBytes = readBinaryFile(stagingDir / "chunk_0.bin");
+    PlaybackChunkReader chunkReader;
+    std::string         err;
+    ASSERT_TRUE(chunkReader.open(chunkBytes, &err)) << err;
+
+    CapturedChunkActions captured;
+    ChunkActionCollector collector(captured);
+    bool                 reachedEnd = false;
+    ASSERT_TRUE(chunkReader.readUntilNextTick(collector, reachedEnd, &err)) << err;
+
+    ASSERT_EQ(captured.gamePackets.size(), 1u);
+    EXPECT_EQ(captured.gamePackets[0].packetId, PacketIds::UpdateBlock);
+    EXPECT_EQ(captured.gamePackets[0].payload, "update_after_skipped");
+
+    ASSERT_EQ(captured.levelChunkIndices.size(), static_cast<std::size_t>(kAsyncChunkCacheSliceSize) + 1u);
+    EXPECT_EQ(captured.levelChunkIndices[kAsyncChunkCacheSliceSize - 1], kAsyncChunkCacheSliceSize - 1);
+    EXPECT_EQ(captured.levelChunkIndices.back(), kAsyncChunkCacheSliceSize);
+    EXPECT_TRUE(captured.subChunkIndices.empty());
 }
 
 TEST(AsyncArchiveWriterTest, WritesMemorySoundsModDataAndPersistentUpdates) {

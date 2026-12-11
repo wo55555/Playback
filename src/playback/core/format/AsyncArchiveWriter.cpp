@@ -387,6 +387,11 @@ bool AsyncArchiveWriter::writeGamePackets(std::vector<SerializedPacket> packets)
 
         return submit([packets = std::move(sharedPackets), this](PlaybackChunkWriter& writer) {
             for (SerializedPacket const& packet : *packets) {
+                // An empty payload is what remains of a packet whose native object was gone. Skipping it writes no
+                // action and takes no chunk-cache index, so the packets after it keep their indices.
+                if (packet.payload.empty()) {
+                    continue;
+                }
                 if (packet.packetId == protocol::PacketIds::FullChunkData) {
                     int32_t const index = cacheChunkPayload(static_cast<int32_t>(packet.packetId), packet.payload);
                     writer.writeLevelChunkCached(index);

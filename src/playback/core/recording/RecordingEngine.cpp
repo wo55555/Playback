@@ -519,6 +519,12 @@ void RecordingEngine::onObservedPacket(uint16_t packetId, std::string payload) {
         return;
     }
 
+    // A platform reports an empty payload when the native packet object is gone. Drop it before it is queued,
+    // counted, or given a chunk-cache index.
+    if (payload.empty()) {
+        return;
+    }
+
     if (packetId == core::protocol::PacketIds::ChangeDimension) {
         if (auto const targetDim = mBackend.extractPacketDimension(packetId, payload)) {
             notifyDimensionTransitionPending(*targetDim);

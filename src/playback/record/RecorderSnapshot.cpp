@@ -226,6 +226,8 @@ bool buildSnapshotBundle(
     out.persistentChunks = std::move(persistentChunks);
     persistentChunks.clear();
 
+    // A null column pointer is a packet whose native object is gone. It is dropped here, before anything is
+    // serialized, so it never reaches the archive and never shifts the packets that follow it.
     auto appendOwnedPacket = [](std::vector<core::format::SerializedPacket>& dst, auto const& packet) {
         if (!packet) return;
         BinaryStream serialized;

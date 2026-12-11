@@ -738,5 +738,80 @@ TEST(RecordingEngineTest, PassiveBackendRotatesChunksAndTracksPoseMovementAndCam
     ASSERT_TRUE(reader.loadChunkSnapshot(1, chunk1Packets, &chunk1Ctx, &err)) << err;
 }
 
+// An empty payload is what a platform reports when the native packet object is gone. It is dropped before it is
+// queued, counted, or assigned a chunk-cache index, so the packets around it keep the indices they would have had.
+TEST(RecordingEngineTest, SkipsEmptyObservedPacketWithoutShiftingCacheOrCounts) {
+    ScopedTempDir    temp("skip_empty_observed");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    std::filesystem::path const replaysDir = temp.child("replays");
+    std::filesystem::create_directories(replaysDir);
+
+    FakeGameRuntime runtime;
+    runtime.caps       = RuntimeCapabilities{true, true, true, true};
+    runtime.worldsRoot = temp.child("worlds");
+    runtime.inWorld    = true;
+    runtime.livePose   = LivePose{10.0f, 70.0f, -20.0f, 45.0f, 10.0f, 75.0f, true};
+
+    RecordingEngine engine(runtime, replaysDir);
+    engine.attachPacketObserver();
+
+    runtime.emitInboundPacket(PacketIds::StartGame, "skip_start_game");
+
+    std::string err;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+
+    std::string const keptChunk  = "kept_level_chunk";
+    std::string const keptUpdate = "kept_update_block";
+    runtime.emitInboundPacket(PacketIds::FullChunkData, {});
+    runtime.emitInboundPacket(PacketIds::FullChunkData, keptChunk);
+    runtime.emitInboundPacket(PacketIds::UpdateBlock, {});
+    runtime.emitInboundPacket(PacketIds::UpdateBlock, keptUpdate);
+    engine.onGameTick(1, 0);
+
+    EXPECT_EQ(engine.recordedPacketCount(), 2u);
+
+    std::filesystem::path savedPath;
+    ASSERT_TRUE(engine.stopAndSave(&savedPath, &err)) << err;
+    engine.detachPacketObserver();
+
+    PlaybackArchiveReader reader;
+    ASSERT_TRUE(reader.open(zipPort.get(), savedPath, &err)) << err;
+
+    std::vector<ReplayPacketEvent> snapshotPackets;
+    ASSERT_TRUE(reader.loadChunkSnapshot(0, snapshotPackets, nullptr, &err)) << err;
+    int emptySnapshotChunks = 0;
+    for (auto const& packet : snapshotPackets) {
+        if (packet.packetId == PacketIds::FullChunkData && packet.payload.empty()) {
+            ++emptySnapshotChunks;
+        }
+    }
+    EXPECT_EQ(emptySnapshotChunks, 0);
+
+    ReplayTickBatch batch;
+    bool            reachedEnd = false;
+    ASSERT_TRUE(reader.readNextTick(batch, reachedEnd, &err)) << err;
+    int emptyUpdates    = 0;
+    int keptUpdates     = 0;
+    int emptyFullChunks = 0;
+    int keptFullChunks  = 0;
+    for (auto const& packet : batch.packets) {
+        if (packet.payload.empty()) {
+            if (packet.packetId == PacketIds::UpdateBlock) ++emptyUpdates;
+            if (packet.packetId == PacketIds::FullChunkData) ++emptyFullChunks;
+        }
+        if (packet.packetId == PacketIds::UpdateBlock && packet.payload == keptUpdate) ++keptUpdates;
+        if (packet.packetId == PacketIds::FullChunkData && packet.payload == keptChunk) ++keptFullChunks;
+    }
+    EXPECT_EQ(emptyUpdates, 0);
+    EXPECT_EQ(keptUpdates, 1);
+    EXPECT_EQ(emptyFullChunks, 0);
+    EXPECT_EQ(keptFullChunks, 1);
+}
+
 } // namespace
 } // namespace playback
