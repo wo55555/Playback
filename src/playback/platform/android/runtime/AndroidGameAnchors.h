@@ -433,6 +433,7 @@ struct AndroidGameAnchors {
     uintptr_t actorRenderDispatcherRender3Va = 0;
     uintptr_t actorGetSpatialNetworkDataVa   = 0;
     int32_t   actorSpatialNetworkDataOff     = -1;
+    int32_t   actorCategoriesOff             = -1;
 
     // SubChunk reset & LevelChunk deserializer anchors (A5.4b, optional)
     uintptr_t subChunkResetLightsVa               = 0;

@@ -141,17 +141,7 @@ constexpr float    kMaxSimTimeScale          = 8.0f;
 constexpr uint32_t kActorUniqueIdComponentId = 0x18F957AFu;
 constexpr uint32_t kActorTypeComponentId     = 0x4F6BA419u;
 constexpr uint32_t kActorGameTypeComponentId = 0x88D3EDDFu;
-constexpr int32_t  kActorCategoriesOffset    = 0x220;
 constexpr int32_t  kGameTypeSpectator        = 6;
-constexpr uint32_t kActorCategoryMob         = 1u << 1;
-constexpr uint32_t kActorCategoryMonster     = 1u << 2;
-constexpr uint32_t kActorTypeItemEntity      = 64u;
-constexpr uint32_t kActorTypeExperience      = 69u;
-constexpr uint32_t kActorTypeEyeOfEnder      = 70u;
-constexpr uint32_t kActorTypeFireworksRocket = 72u;
-constexpr uint32_t kActorTypeFishingHook     = 77u;
-constexpr uint32_t kActorTypeArmorStand      = 317u;
-constexpr uint32_t kActorTypeProjectileFlag  = 0x00400000u;
 
 inline void* loadOrigPtr(void* const& slot) noexcept {
 #if defined(__clang__) || defined(__GNUC__)
@@ -669,16 +659,6 @@ struct FmodDriveScopeGuard {
         }
     }
     return false;
-}
-
-[[nodiscard]] bool filtersAnyActor(core::replay::EntityVisibilityState const& s) noexcept {
-    return !s.hiddenUniqueIds.empty() || s.hidePlayers || s.hideSpectators || s.hideHostileMobs || s.hidePassiveMobs
-        || s.hideItemDrops || s.hideXpOrbs || s.hideProjectiles || s.hideOtherEntities;
-}
-
-[[nodiscard]] bool isProjectileActorType(uint32_t type) noexcept {
-    return (type & kActorTypeProjectileFlag) == kActorTypeProjectileFlag || type == kActorTypeFireworksRocket
-        || type == kActorTypeFishingHook || type == kActorTypeEyeOfEnder;
 }
 
 template <typename T>
@@ -5197,7 +5177,7 @@ bool AndroidGameRuntime::isEntityRenderHooksInstalled() const noexcept {
 }
 
 void AndroidGameRuntime::setEntityVisibility(core::replay::EntityVisibilityState state) {
-    bool const filtersActors = filtersAnyActor(state);
+    bool const filtersActors = core::replay::filtersAnyActor(state);
     bool const hideParticles = state.hideParticles;
     if (!filtersActors && !hideParticles) {
         clearEntityVisibility();
@@ -5268,15 +5248,17 @@ bool AndroidGameRuntime::isActorFilteredOut(void const* actor) const noexcept {
     }
     auto const& s = mEntityVisibility;
 
+    std::optional<int64_t> uniqueId;
     if (!s.hiddenUniqueIds.empty()) {
-        if (auto const uniqueId = probeEnttActorComponent<int64_t>(actorAddr, kActorUniqueIdComponentId);
-            uniqueId && *uniqueId != -1 && s.hiddenUniqueIds.contains(*uniqueId)) {
+        uniqueId = probeEnttActorComponent<int64_t>(actorAddr, kActorUniqueIdComponentId);
+        if (core::replay::isEntityFilteredOut(s, false, false, uniqueId, std::nullopt, std::nullopt)) {
             return true;
         }
     }
 
     if (isPlayer) {
-        return s.hidePlayers || (s.hideSpectators && isSpectatorPlayer(actorAddr));
+        bool const isSpectator = s.hideSpectators && !s.hidePlayers && isSpectatorPlayer(actorAddr);
+        return core::replay::isEntityFilteredOut(s, true, isSpectator, uniqueId, std::nullopt, std::nullopt);
     }
 
     if (!s.hideItemDrops && !s.hideXpOrbs && !s.hideProjectiles && !s.hideHostileMobs && !s.hidePassiveMobs
@@ -5288,30 +5270,19 @@ bool AndroidGameRuntime::isActorFilteredOut(void const* actor) const noexcept {
     if (!typeOpt) {
         return false;
     }
-    uint32_t const type = *typeOpt;
-    if (type == kActorTypeItemEntity) {
-        return s.hideItemDrops;
-    }
-    if (type == kActorTypeExperience) {
-        return s.hideXpOrbs;
-    }
-    if (isProjectileActorType(type)) {
-        return s.hideProjectiles;
-    }
-    if (type == kActorTypeArmorStand) {
-        return s.hideOtherEntities;
-    }
 
-    uint32_t categories = 0;
-    if (readProcessMemory(actorAddr + kActorCategoriesOffset, sizeof(categories), &categories)) {
-        if ((categories & kActorCategoryMonster) == kActorCategoryMonster) {
-            return s.hideHostileMobs;
-        }
-        if ((categories & kActorCategoryMob) == kActorCategoryMob) {
-            return s.hidePassiveMobs;
+    std::optional<uint32_t> categoriesOpt;
+    if (mDetourAnchors.actorCategoriesOff >= 0) {
+        uint32_t categories = 0;
+        if (readProcessMemory(
+                actorAddr + static_cast<uintptr_t>(mDetourAnchors.actorCategoriesOff),
+                sizeof(categories),
+                &categories
+            )) {
+            categoriesOpt = categories;
         }
     }
-    return s.hideOtherEntities;
+    return core::replay::isEntityFilteredOut(s, false, false, uniqueId, typeOpt, categoriesOpt);
 }
 
 void AndroidGameRuntime::onActorRenderDispatcherRender6(

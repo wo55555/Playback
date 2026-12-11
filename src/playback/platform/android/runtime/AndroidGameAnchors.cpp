@@ -494,6 +494,34 @@ struct AddImmOp {
 
 [[nodiscard]] bool isTbzW1Bit0(uint32_t w) noexcept { return (w & 0xFFF8001Fu) == 0x36000001u; }
 
+struct CondBranchTarget {
+    uint8_t   reg    = 0;
+    uintptr_t target = 0;
+};
+
+[[nodiscard]] std::optional<CondBranchTarget> decCbzX(uint32_t w, uintptr_t pc) noexcept {
+    if ((w & 0xFF000000u) == 0xB4000000u) {
+        int64_t const disp = signExt((w >> 5) & 0x7FFFFu, 19) * 4;
+        return CondBranchTarget{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uintptr_t>(static_cast<int64_t>(pc) + disp),
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<CondBranchTarget> decTbzBit0W(uint32_t w, uintptr_t pc, bool isTbnz) noexcept {
+    uint32_t const expected = isTbnz ? 0x37000000u : 0x36000000u;
+    if ((w & 0xFFF80000u) == expected) {
+        int64_t const disp = signExt((w >> 5) & 0x3FFFu, 14) * 4;
+        return CondBranchTarget{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uintptr_t>(static_cast<int64_t>(pc) + disp),
+        };
+    }
+    return std::nullopt;
+}
+
 [[nodiscard]] bool isMovz70f(uint32_t w) noexcept { return (w & 0xFFFFFFE0u) == 0x52A85180u; }
 
 [[nodiscard]] std::optional<MemOp> decLdrWUimm(uint32_t w) noexcept {
@@ -8094,6 +8122,32 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         } else {
             out.notes.push_back("CNH::handle(AddItemActorPacket) not resolved");
         }
+
+        std::set<int32_t> catOffCands;
+        for (uintptr_t fn : acSlots) {
+            if (!img.isText(fn)) continue;
+            auto const [fSz, fIns, fCnt] = img.getFuncInsns(fn, 2048u);
+            (void)fSz;
+            for (size_t i = 0u; fIns && i + 4u < fCnt; ++i) {
+                uintptr_t const pc  = fn + i * 4u;
+                auto const      cbz = decCbzX(fIns[i], pc);
+                if (!cbz || cbz->reg == 31u) continue;
+                auto const ld1 = decLdrWUimm(fIns[i + 1u]);
+                if (!ld1 || ld1->rt == 31u || ld1->rn == 31u || ld1->off <= 0) continue;
+                auto const tbz = decTbzBit0W(fIns[i + 2u], pc + 8u, false);
+                if (!tbz || tbz->reg != ld1->rt || tbz->target != cbz->target) continue;
+                auto const ld2 = decLdrbUimm(fIns[i + 3u]);
+                if (!ld2 || ld2->rt != ld1->rt || ld2->rn != cbz->reg || ld2->off != ld1->off) continue;
+                auto const tbnz = decTbzBit0W(fIns[i + 4u], pc + 16u, true);
+                if (!tbnz || tbnz->reg != ld1->rt || tbnz->target != cbz->target) continue;
+                catOffCands.insert(ld1->off);
+            }
+        }
+        if (catOffCands.size() == 1u) {
+            out.actorCategoriesOff = *catOffCands.begin();
+        } else {
+            out.notes.push_back("Actor::mCategories: expected 1 candidate, got " + std::to_string(catOffCands.size()));
+        }
     }
 
     // A5.4b) SubChunk reset & LevelChunk deserializers
@@ -8881,6 +8935,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(ssfEnabledOff)                                                                                                   \
     X(ssfStreamPauseSlot)                                                                                              \
     X(actorSpatialNetworkDataOff)                                                                                      \
+    X(actorCategoriesOff)                                                                                              \
     X(subChunkStride)                                                                                                  \
     X(mgGetResourcePackRepoSlot)                                                                                       \
     X(mgResourcePackRepoOff)                                                                                           \
@@ -9251,6 +9306,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ssfFmodSystemOff\": " << formatSignedHex(ssfFmodSystemOff) << ",\n";
     os << "    \"ssfEnabledOff\": " << formatSignedHex(ssfEnabledOff) << ",\n";
     os << "    \"actorSpatialNetworkDataOff\": " << formatSignedHex(actorSpatialNetworkDataOff) << ",\n";
+    os << "    \"actorCategoriesOff\": " << formatSignedHex(actorCategoriesOff) << ",\n";
     os << "    \"subChunkStride\": " << formatSignedHex(subChunkStride) << ",\n";
     os << "    \"mgResourcePackRepoOff\": " << formatSignedHex(mgResourcePackRepoOff) << ",\n";
     os << "    \"rprCurrentWorldPathOff\": " << formatSignedHex(rprCurrentWorldPathOff) << "\n";
