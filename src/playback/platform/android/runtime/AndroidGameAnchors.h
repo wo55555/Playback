@@ -404,6 +404,29 @@ struct AndroidGameAnchors {
     uintptr_t sceneClearPassExecuteVa = 0;
     uintptr_t bgfxSetViewClearVa      = 0;
 
+    // Particle clearing anchors (optional)
+    uintptr_t vtableParticleEngine        = 0;
+    uintptr_t particleEngineClearVa       = 0;
+    int32_t   lrParticleEngineOff         = -1;
+    uintptr_t vtableParticleSystemEngine  = 0;
+    uintptr_t particleSystemEngineClearVa = 0;
+    int32_t   lrParticleSystemEngineOff   = -1;
+
+    // RenderChunk cleanup & rebuild anchors (optional)
+    uintptr_t renderChunkClearMeshDataVa = 0;
+    uintptr_t renderChunkGeometryResetVa = 0;
+    uintptr_t renderChunkEndRebuildVa    = 0;
+
+    // SoundSystemFMOD NRT anchors (optional)
+    int       ssfUpdateThunkSlot = -1;
+    uintptr_t ssfUpdateThunkVa   = 0;
+    int32_t   ssfFmodSystemOff   = -1;
+    int       ssfUpdateSlot      = -1;
+    uintptr_t ssfUpdateVa        = 0;
+    int32_t   ssfEnabledOff      = -1;
+    int       ssfStreamPauseSlot = -1;
+    uintptr_t ssfStreamPauseVa   = 0;
+
     // Diagnostics
     std::vector<std::string> errors;
     std::vector<std::string> notes;
@@ -417,6 +440,9 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool        hasDimensionTransitionScreenHooks() const noexcept;
     [[nodiscard]] bool        hasExportFrameHooks() const noexcept;
     [[nodiscard]] bool        hasSolidSkyHooks() const noexcept;
+    [[nodiscard]] bool        hasParticleClearHooks() const noexcept;
+    [[nodiscard]] bool        hasRenderChunkHooks() const noexcept;
+    [[nodiscard]] bool        hasFmodNrtHooks() const noexcept;
     [[nodiscard]] std::string toJson() const;
     [[nodiscard]] std::string summaryString() const;
 };

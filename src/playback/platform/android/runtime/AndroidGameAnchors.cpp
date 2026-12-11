@@ -2408,6 +2408,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     static constexpr std::string_view kStrMcOuterUpdate        = "Main app outer update";
     static constexpr std::string_view kStrUpdateGraphics       = "Update Graphics";
     static constexpr std::string_view kStrClearColorDepthScene = "[ClearColorDepth][Scene]";
+    static constexpr std::string_view kStrRenderChunkBuild     = "Render Chunk Build";
 
     auto const exactCache = img.findRodataCstrExactBatch({
         "14ClientInstance",
@@ -2448,6 +2449,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         "25ContainerScreenController",
         "12RemotePlayer",
         "21ActorRenderDispatcher",
+        "14ParticleEngine",
+        "20ParticleSystemEngine",
         "20MinecraftScreenModel",
         "14LevelListCache",
         "16MovePlayerPacket",
@@ -2482,6 +2485,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         kStrMcOuterUpdate,
         kStrUpdateGraphics,
         kStrClearColorDepthScene,
+        kStrRenderChunkBuild,
         "DragonFight",
         "ambient.weather.rain",
     });
@@ -2541,6 +2545,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     resolveRequired("RemotePlayer", {"12RemotePlayer"}, false);
     resolveRequired("ActorRenderDispatcher", {"21ActorRenderDispatcher"}, false);
     resolveRequired("UIScene", {"7UIScene"}, false);
+    resolveRequired("ParticleEngine", {"14ParticleEngine"}, false);
+    resolveRequired("ParticleSystemEngine", {"20ParticleSystemEngine"}, false);
     resolveRequired("MinecraftScreenModel", {"20MinecraftScreenModel"}, true);
     resolveRequired("LevelListCache", {"14LevelListCache"}, true);
 
@@ -2620,6 +2626,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     assignVt("ActorRenderDispatcher", out.vtableActorRenderDispatcher);
     assignVt("ContainerScreenController", out.vtableContainerScreenController);
     assignVt("UIScene", out.vtableUIScene);
+    assignVt("ParticleEngine", out.vtableParticleEngine);
+    assignVt("ParticleSystemEngine", out.vtableParticleSystemEngine);
     assignVt("MinecraftScreenModel", out.vtableMinecraftScreenModel, &out.msmSlotCount);
     assignVt("LevelListCache", out.vtableLevelListCache, &out.llcSlotCount);
 
@@ -2649,6 +2657,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     auto const& pscSlots  = getSlots("PauseScreenController");
     auto const& hscSlots     = getSlots("HudScreenController");
     auto const& uiSceneSlots = getSlots("UIScene");
+    auto const& peSlots      = getSlots("ParticleEngine");
+    auto const& pseSlots     = getSlots("ParticleSystemEngine");
+    auto const& ssfSlots     = getSlots("SoundSystemFMOD");
     auto const& msmSlots     = getSlots("MinecraftScreenModel");
     auto const& llcSlots  = getSlots("LevelListCache");
     (void)pscSlots;
@@ -2755,6 +2766,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     auto const             hitsMcOuterUpdate        = lookupExact(kStrMcOuterUpdate);
     auto const             hitsUpdateGraphics       = lookupExact(kStrUpdateGraphics);
     auto const             hitsClearColorDepthScene = lookupExact(kStrClearColorDepthScene);
+    auto const             hitsRenderChunkBuild     = lookupExact(kStrRenderChunkBuild);
     std::vector<uintptr_t> hitsIgpsRender           = lookupExact(kStrIgpsRender);
     if (hitsIgpsRender.empty()) {
         for (auto const& [va, txt] : img.findRodataCstrSubstr("InGamePlayScreen::_renderLevel(", 5u)) {
@@ -2818,6 +2830,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     appendVec(hitsMcOuterUpdate);
     appendVec(hitsUpdateGraphics);
     appendVec(hitsClearColorDepthScene);
+    appendVec(hitsRenderChunkBuild);
     appendVec(extraLvTickScope);
     appendVec(hitsIgpsRender);
     appendVec(extraIgpsScope);
@@ -3033,9 +3046,37 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
     }
 
+    // ParticleEngine::clear & ParticleSystemEngine::clear from vtable [0] destructors. Resolved
+    // before findBranchCallersBatch so particleEngineClearVa rides on the existing branch scan.
+    {
+        auto firstBlTarget = [&](uintptr_t fnVa) noexcept -> uintptr_t {
+            if (!img.isText(fnVa) || img.isPltStub(fnVa)) return 0;
+            auto const [sz, insns, cnt] = img.getFuncInsns(fnVa, 128u);
+            (void)sz;
+            if (!insns) return 0;
+            for (size_t i = 0u; i < cnt; ++i) {
+                if (insns[i] == kInsnRet) break;
+                auto const br = decBBl(insns[i], fnVa + i * 4u);
+                if (!br || !br->isBl) continue;
+                uintptr_t const tgt = img.resolveVeneer(br->target);
+                if (img.isText(tgt) && !img.isPltStub(tgt)) {
+                    return tgt;
+                }
+            }
+            return 0;
+        };
+        if (!peSlots.empty()) {
+            out.particleEngineClearVa = firstBlTarget(img.resolveVeneer(peSlots[0]));
+        }
+        if (!pseSlots.empty()) {
+            out.particleSystemEngineClearVa = firstBlTarget(img.resolveVeneer(pseSlots[0]));
+        }
+    }
+
     std::vector<uintptr_t> branchTargets;
     if (lrpFovVa != 0) branchTargets.push_back(lrpFovVa);
     if (out.gameRendererRenderCurrentFrameVa != 0) branchTargets.push_back(out.gameRendererRenderCurrentFrameVa);
+    if (out.particleEngineClearVa != 0) branchTargets.push_back(out.particleEngineClearVa);
     for (uintptr_t f : guiDataCtorFns) branchTargets.push_back(f);
     for (auto const& s : emplaceHelperSets) {
         for (uintptr_t f : s) branchTargets.push_back(f);
@@ -7179,6 +7220,422 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
     }
 
+    // H) Particle clearing (A5.2), RenderChunk cleanup/rebuild (A5.2b), and SoundSystemFMOD NRT
+    // (A5.3) anchors (optional; misses append to out.notes, never out.errors).
+    {
+        // H1) Particle clearing: ParticleEngine::clear & ParticleSystemEngine::clear +
+        // LevelRenderer member offsets.
+        if (out.particleEngineClearVa == 0) {
+            out.notes.push_back("ParticleEngine::clear not found");
+        } else {
+            std::vector<uintptr_t> blCallPcs;
+            std::vector<uintptr_t> veneerTargets;
+            if (auto it = branchCallerMap.find(out.particleEngineClearVa); it != branchCallerMap.end()) {
+                for (BranchCallerHit const& hit : it->second) {
+                    if (hit.isBl) {
+                        blCallPcs.push_back(hit.pc);
+                    } else if (img.resolveVeneer(hit.pc) == out.particleEngineClearVa) {
+                        veneerTargets.push_back(hit.pc);
+                    }
+                }
+            }
+            if (!veneerTargets.empty()) {
+                auto const veneerCallers = img.findBranchCallersBatch(veneerTargets);
+                for (auto const& [vPc, vHits] : veneerCallers) {
+                    (void)vPc;
+                    for (BranchCallerHit const& hit : vHits) {
+                        if (hit.isBl) blCallPcs.push_back(hit.pc);
+                    }
+                }
+            }
+
+            std::set<int32_t> peOffs;
+            for (uintptr_t callPc : blCallPcs) {
+                auto const [fnStart, fnEnd] = img.funcBounds(callPc);
+                (void)fnEnd;
+                if (!img.isText(fnStart) || callPc < fnStart + 4u) continue;
+                auto const [prev, pCnt] = img.getInsns(callPc - 4u, 1u);
+                if (pCnt != 1u) continue;
+                auto const ld = decLdrXUimm(prev[0]);
+                if (!ld || ld->rt != 0u || ld->rn < 19u || ld->rn > 28u || ld->off < 0x10) continue;
+
+                // Verify NonOwnerPointer null/validity guard `[xR, #off - 0x10]` within the
+                // preceding 32 instructions (covers release and assert-instrumented builds).
+                bool         hasGuard = false;
+                size_t const maxBack  = std::min<size_t>(32u, static_cast<size_t>((callPc - fnStart) / 4u));
+                for (size_t k = 2u; k <= maxBack; ++k) {
+                    auto const [wPtr, wCnt] = img.getInsns(callPc - k * 4u, 1u);
+                    if (wCnt != 1u) break;
+                    auto const guardLd = decLdrXUimm(wPtr[0]);
+                    if (guardLd && guardLd->rn == ld->rn && guardLd->off == ld->off - 0x10) {
+                        hasGuard = true;
+                        break;
+                    }
+                }
+                if (hasGuard) {
+                    peOffs.insert(ld->off);
+                }
+            }
+            if (peOffs.size() == 1u) {
+                out.lrParticleEngineOff = *peOffs.begin();
+            } else {
+                out.notes.push_back(
+                    "LevelRenderer->ParticleEngine offset: expected 1 candidate, got " + std::to_string(peOffs.size())
+                );
+            }
+        }
+
+        if (out.particleSystemEngineClearVa == 0) {
+            out.notes.push_back("ParticleSystemEngine::clear not found");
+        }
+
+        if (out.particleEngineTickVa != 0) {
+            auto const             tickCallers = img.findBranchCallersBatch({out.particleEngineTickVa});
+            std::vector<uintptr_t> blCallPcs;
+            std::vector<uintptr_t> veneerTargets;
+            if (auto it = tickCallers.find(out.particleEngineTickVa); it != tickCallers.end()) {
+                for (BranchCallerHit const& hit : it->second) {
+                    if (hit.isBl) {
+                        blCallPcs.push_back(hit.pc);
+                    } else if (img.resolveVeneer(hit.pc) == out.particleEngineTickVa) {
+                        veneerTargets.push_back(hit.pc);
+                    }
+                }
+            }
+            if (!veneerTargets.empty()) {
+                auto const veneerCallers = img.findBranchCallersBatch(veneerTargets);
+                for (auto const& [vPc, vHits] : veneerCallers) {
+                    (void)vPc;
+                    for (BranchCallerHit const& hit : vHits) {
+                        if (hit.isBl) blCallPcs.push_back(hit.pc);
+                    }
+                }
+            }
+
+            std::set<int32_t> pseOffs;
+            for (uintptr_t callPc : blCallPcs) {
+                auto const [fnStart, fnEnd] = img.funcBounds(callPc);
+                (void)fnEnd;
+                if (!img.isText(fnStart) || callPc <= fnStart) continue;
+                uint8_t      curReg  = 0u;
+                size_t const maxBack = std::min<size_t>(24u, static_cast<size_t>((callPc - fnStart) / 4u));
+                for (size_t k = 1u; k <= maxBack; ++k) {
+                    uintptr_t const pc      = callPc - k * 4u;
+                    auto const [wPtr, wCnt] = img.getInsns(pc, 1u);
+                    if (wCnt != 1u) break;
+                    uint32_t const w = wPtr[0];
+                    if (curReg == 0u) {
+                        if (auto const mv = decMovXReg(w); mv && mv->dst == 0u && mv->src >= 19u && mv->src <= 28u) {
+                            curReg = mv->src;
+                            continue;
+                        }
+                    }
+                    if (auto const ld = decLdrXUimm(w);
+                        ld && ld->rt == curReg && ld->rn >= 19u && ld->rn <= 28u && ld->off > 0) {
+                        pseOffs.insert(ld->off);
+                        break;
+                    }
+                    if (curReg == 0u && (decBBl(w, pc).has_value() || decBrBlr(w).has_value())) {
+                        break;
+                    }
+                }
+            }
+            if (pseOffs.size() == 1u) {
+                out.lrParticleSystemEngineOff = *pseOffs.begin();
+            } else {
+                out.notes.push_back(
+                    "LevelRenderer->ParticleSystemEngine offset: expected 1 candidate, got "
+                    + std::to_string(pseOffs.size())
+                );
+            }
+        }
+
+        // H2) RenderChunk cleanup & rebuild: RenderChunkShared::clearMeshData,
+        // RenderChunkGeometry::reset, and RenderChunkShared::endRebuild.
+        if (!lrcSlots.empty()) {
+            std::set<uintptr_t> depth1;
+            for (uintptr_t slotFn : lrcSlots) {
+                uintptr_t const fn = img.resolveVeneer(slotFn);
+                if (!img.isText(fn) || img.isPltStub(fn)) continue;
+                auto const [sz, insns, cnt] = img.getFuncInsns(fn, 4096u);
+                (void)sz;
+                if (!insns) continue;
+                for (size_t i = 0u; i < cnt; ++i) {
+                    auto const br = decBBl(insns[i], fn + i * 4u);
+                    if (!br || !br->isBl) continue;
+                    uintptr_t const tgt = img.resolveVeneer(br->target);
+                    if (img.isText(tgt) && !img.isPltStub(tgt)) depth1.insert(tgt);
+                }
+            }
+            std::set<uintptr_t> depth2 = depth1;
+            for (uintptr_t fn : depth1) {
+                if (img.funcSize(fn) > 0x1000u) continue;
+                auto const [sz, insns, cnt] = img.getFuncInsns(fn, 1024u);
+                (void)sz;
+                if (!insns) continue;
+                for (size_t i = 0u; i < cnt; ++i) {
+                    auto const br = decBBl(insns[i], fn + i * 4u);
+                    if (!br || !br->isBl) continue;
+                    uintptr_t const tgt = img.resolveVeneer(br->target);
+                    if (img.isText(tgt) && !img.isPltStub(tgt)) depth2.insert(tgt);
+                }
+            }
+
+            std::set<std::pair<uintptr_t, uintptr_t>> rcHits;
+            for (uintptr_t cand : depth2) {
+                auto const [cSz, cIns, cCnt] = img.getFuncInsns(cand, 256u);
+                if (!cIns || cSz > 0x400u || cCnt < 8u) continue;
+                std::unordered_map<uintptr_t, int> resetCounts;
+                for (size_t i = 0u; i + 1u < cCnt; ++i) {
+                    // `cbz x0, label` followed immediately by `bl <subtarget>`
+                    if ((cIns[i] & 0xFF00001Fu) != 0xB4000000u) continue;
+                    auto const br = decBBl(cIns[i + 1u], cand + (i + 1u) * 4u);
+                    if (!br || !br->isBl) continue;
+                    uintptr_t const sub = img.resolveVeneer(br->target);
+                    if (img.isText(sub) && !img.isPltStub(sub)) {
+                        ++resetCounts[sub];
+                    }
+                }
+                for (auto const& [sub, count] : resetCounts) {
+                    if (count == 4) {
+                        rcHits.emplace(cand, sub);
+                    }
+                }
+            }
+            if (rcHits.size() == 1u) {
+                out.renderChunkClearMeshDataVa = rcHits.begin()->first;
+                out.renderChunkGeometryResetVa = rcHits.begin()->second;
+            } else {
+                out.notes.push_back(
+                    "RenderChunkShared::clearMeshData / Geometry::reset: expected 1 candidate, got "
+                    + std::to_string(rcHits.size())
+                );
+            }
+        }
+
+        if (out.renderChunkClearMeshDataVa != 0) {
+            auto const          rcBuildXrefs = collectXrefs(hitsRenderChunkBuild);
+            std::set<uintptr_t> visitedTables;
+            std::set<uintptr_t> endRebuildCands;
+            for (uintptr_t xrefPc : rcBuildXrefs) {
+                auto const [insns, cnt] = img.getInsns(xrefPc, 1024u);
+                if (!insns || cnt < 2u) continue;
+                uintptr_t regVals[32]{};
+                bool      regValid[32]{};
+                for (size_t i = 0u; i < cnt; ++i) {
+                    uintptr_t const pc = xrefPc + i * 4u;
+                    if (auto const ad = decAdrp(insns[i], pc)) {
+                        if (ad->rd < 31u) {
+                            regVals[ad->rd]  = ad->page;
+                            regValid[ad->rd] = true;
+                        }
+                        continue;
+                    }
+                    if (auto const add = decAddXUimm(insns[i]); add && add->rn < 31u && regValid[add->rn]) {
+                        uintptr_t const addr = regVals[add->rn] + static_cast<uintptr_t>(add->imm);
+                        if (add->rd < 31u) {
+                            regVals[add->rd]  = addr;
+                            regValid[add->rd] = true;
+                        }
+                        if ((addr & 7u) != 0u || addr < img.relroRange.start || addr + 8u > img.relroRange.end) {
+                            continue;
+                        }
+                        if (!visitedTables.insert(addr).second) continue;
+
+                        for (size_t k = 0u; k < 16u; ++k) {
+                            uintptr_t const entryVa = addr + k * 8u;
+                            if (entryVa + 8u > img.relroRange.end) break;
+                            uintptr_t const rawFn =
+                                static_cast<uintptr_t>(img.readRelroU64(entryVa)) & 0x00FFFFFFFFFFFFFFULL;
+                            uintptr_t const slotFn = img.resolveVeneer(rawFn);
+                            if (!img.isText(slotFn) || img.isPltStub(slotFn)) break;
+
+                            auto const [fSz, fIns, fCnt] = img.getFuncInsns(slotFn, 4096u);
+                            (void)fSz;
+                            if (!fIns) continue;
+                            for (size_t m = 0u; m < fCnt; ++m) {
+                                auto const br = decBBl(fIns[m], slotFn + m * 4u);
+                                if (!br || !br->isBl) continue;
+                                uintptr_t const tgt = img.resolveVeneer(br->target);
+                                if (!img.isText(tgt) || img.isPltStub(tgt)) continue;
+                                uintptr_t const diff = (tgt >= out.renderChunkClearMeshDataVa)
+                                                         ? (tgt - out.renderChunkClearMeshDataVa)
+                                                         : (out.renderChunkClearMeshDataVa - tgt);
+                                if (diff > 0x10000u) continue;
+
+                                auto const [tSz, tIns, tCnt] = img.getFuncInsns(tgt, 128u);
+                                (void)tSz;
+                                for (size_t p = 0u; tIns && p < tCnt; ++p) {
+                                    // LDAR / LDARB / LDARH: `size 001000 1 1 0 11111 1 11111 Rn Rt`
+                                    if ((tIns[p] & 0x3FFFFC00u) == 0x08DFFC00u) {
+                                        endRebuildCands.insert(tgt);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (endRebuildCands.size() == 1u) {
+                out.renderChunkEndRebuildVa = *endRebuildCands.begin();
+            } else {
+                out.notes.push_back(
+                    "RenderChunkShared::endRebuild: expected 1 candidate, got " + std::to_string(endRebuildCands.size())
+                );
+            }
+        }
+
+        // H3) SoundSystemFMOD NRT anchors: FMOD::System::update thunk, SoundSystemFMOD::update +
+        // mEnabled, and stream-pause busy-wait slot.
+        if (!ssfSlots.empty()) {
+            uintptr_t const fmodUpdatePlt      = img.findPltStubBySymbol("_ZN4FMOD6System6updateEv");
+            uintptr_t const fmodGetPositionPlt = img.findPltStubBySymbol("_ZN4FMOD7Channel11getPositionEPjj");
+
+            auto branchesToPlt = [&](uintptr_t target, uintptr_t pltVa) noexcept -> bool {
+                if (pltVa == 0 || !img.isText(target)) return false;
+                if (target == pltVa) return true;
+                auto const [ins, cnt] = img.getInsns(target, 1u);
+                if (cnt != 1u) return false;
+                auto const hop = decBBl(ins[0], target);
+                return hop.has_value() && !hop->isBl && hop->target == pltVa;
+            };
+
+            if (fmodUpdatePlt == 0) {
+                out.notes.push_back("FMOD::System::update PLT stub not found");
+            } else {
+                struct ThunkCand {
+                    int       slot = -1;
+                    uintptr_t va   = 0;
+                    int32_t   off  = -1;
+                };
+                std::vector<ThunkCand> thunkCands;
+                for (size_t idx = 0u; idx < ssfSlots.size(); ++idx) {
+                    uintptr_t const fn = img.resolveVeneer(ssfSlots[idx]);
+                    if (!img.isText(fn) || img.isPltStub(fn) || img.funcSize(fn) > 0x20u) continue;
+                    auto const [sz, insns, cnt] = img.getFuncInsns(fn, 8u);
+                    (void)sz;
+                    if (!insns || cnt < 3u) continue;
+                    auto const ld0 = decLdrXUimm(insns[0]);
+                    if (!ld0 || ld0->rt != 0u || ld0->rn != 0u || ld0->off <= 0) continue;
+                    for (size_t i = 1u; i < cnt; ++i) {
+                        auto const br = decBBl(insns[i], fn + i * 4u);
+                        if (br && branchesToPlt(br->target, fmodUpdatePlt)) {
+                            thunkCands.push_back({static_cast<int>(idx), fn, ld0->off});
+                            break;
+                        }
+                    }
+                }
+                if (thunkCands.size() == 1u) {
+                    out.ssfUpdateThunkSlot = thunkCands[0].slot;
+                    out.ssfUpdateThunkVa   = thunkCands[0].va;
+                    out.ssfFmodSystemOff   = thunkCands[0].off;
+                } else {
+                    out.notes.push_back(
+                        "SoundSystemFMOD::updateThunk: expected 1 candidate, got " + std::to_string(thunkCands.size())
+                    );
+                }
+            }
+
+            if (out.ssfUpdateThunkSlot >= 0 && out.ssfFmodSystemOff >= 0) {
+                int32_t const thunkVoff = out.ssfUpdateThunkSlot * 8;
+                struct UpdateCand {
+                    int       slot       = -1;
+                    uintptr_t va         = 0;
+                    int32_t   enabledOff = -1;
+                };
+                std::vector<UpdateCand> updCands;
+                for (size_t idx = 0u; idx < ssfSlots.size(); ++idx) {
+                    uintptr_t const fn = img.resolveVeneer(ssfSlots[idx]);
+                    if (!img.isText(fn) || img.isPltStub(fn)) continue;
+                    auto const [sz, insns, cnt] = img.getFuncInsns(fn, 1024u);
+                    (void)sz;
+                    if (!insns) continue;
+                    bool callsThunk = false;
+                    for (size_t i = 0u; i < cnt && !callsThunk; ++i) {
+                        auto const br = decBrBlr(insns[i]);
+                        if (!br || !br->isBlr) continue;
+                        size_t const winStart = (i > 4u) ? (i - 4u) : 0u;
+                        for (size_t k = i; k-- > winStart;) {
+                            if (decBBl(insns[k], fn + k * 4u) || decBrBlr(insns[k]) || insns[k] == kInsnRet) break;
+                            auto const ld = decLdrXUimm(insns[k]);
+                            if (ld && ld->rt == br->rn && ld->off == thunkVoff) {
+                                callsThunk = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!callsThunk) continue;
+
+                    // Double-guard prologue: `ldr xA, [x0, #ssfFmodSystemOff]; cbz xA; ldrb wB,
+                    // [x0, #mEnabled]; ... cbz wB`.
+                    int32_t      enabledOff  = -1;
+                    size_t const prologueEnd = std::min<size_t>(cnt, 32u);
+                    for (size_t p = 0u; p < prologueEnd && enabledOff < 0; ++p) {
+                        auto const sysLd = decLdrXUimm(insns[p]);
+                        if (!sysLd || sysLd->rn != 0u || sysLd->off != out.ssfFmodSystemOff) continue;
+                        size_t const cbzEnd = std::min<size_t>(prologueEnd, p + 4u);
+                        for (size_t q = p + 1u; q < cbzEnd && enabledOff < 0; ++q) {
+                            if ((insns[q] & 0xFF000000u) != 0xB4000000u || (insns[q] & 0x1Fu) != sysLd->rt) continue;
+                            size_t const enEnd = std::min<size_t>(prologueEnd, q + 6u);
+                            for (size_t r = q + 1u; r < enEnd && enabledOff < 0; ++r) {
+                                auto const enLd = decLdrbUimm(insns[r]);
+                                if (!enLd || enLd->rn != 0u || enLd->off <= 0) continue;
+                                size_t const cbzWEnd = std::min<size_t>(prologueEnd, r + 4u);
+                                for (size_t s = r + 1u; s < cbzWEnd; ++s) {
+                                    if ((insns[s] & 0xFF000000u) == 0x34000000u && (insns[s] & 0x1Fu) == enLd->rt) {
+                                        enabledOff = enLd->off;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (enabledOff >= 0) {
+                        updCands.push_back({static_cast<int>(idx), fn, enabledOff});
+                    }
+                }
+                if (updCands.size() == 1u) {
+                    out.ssfUpdateSlot = updCands[0].slot;
+                    out.ssfUpdateVa   = updCands[0].va;
+                    out.ssfEnabledOff = updCands[0].enabledOff;
+                } else {
+                    out.notes.push_back(
+                        "SoundSystemFMOD::update: expected 1 candidate, got " + std::to_string(updCands.size())
+                    );
+                }
+            }
+
+            if (fmodGetPositionPlt == 0) {
+                out.notes.push_back("FMOD::Channel::getPosition PLT stub not found");
+            } else {
+                std::vector<std::pair<int, uintptr_t>> pauseCands;
+                for (size_t idx = 0u; idx < ssfSlots.size(); ++idx) {
+                    uintptr_t const fn = img.resolveVeneer(ssfSlots[idx]);
+                    if (!img.isText(fn) || img.isPltStub(fn)) continue;
+                    auto const [sz, insns, cnt] = img.getFuncInsns(fn, 1024u);
+                    (void)sz;
+                    if (!insns) continue;
+                    for (size_t i = 0u; i < cnt; ++i) {
+                        auto const br = decBBl(insns[i], fn + i * 4u);
+                        if (br && branchesToPlt(br->target, fmodGetPositionPlt)) {
+                            pauseCands.emplace_back(static_cast<int>(idx), fn);
+                            break;
+                        }
+                    }
+                }
+                if (pauseCands.size() == 1u) {
+                    out.ssfStreamPauseSlot = pauseCands[0].first;
+                    out.ssfStreamPauseVa   = pauseCands[0].second;
+                } else {
+                    out.notes.push_back(
+                        "SoundSystemFMOD::streamPause: expected 1 candidate, got " + std::to_string(pauseCands.size())
+                    );
+                }
+            }
+        }
+    }
+
     out.majorLine = detectMajorLine(out);
 
     auto const t1 = std::chrono::steady_clock::now();
@@ -7366,7 +7823,17 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(ciSetThrottlingVa)                                                                                               \
     X(sceneClearPassCreateVa)                                                                                          \
     X(sceneClearPassExecuteVa)                                                                                         \
-    X(bgfxSetViewClearVa)
+    X(bgfxSetViewClearVa)                                                                                              \
+    X(vtableParticleEngine)                                                                                            \
+    X(particleEngineClearVa)                                                                                           \
+    X(vtableParticleSystemEngine)                                                                                      \
+    X(particleSystemEngineClearVa)                                                                                     \
+    X(renderChunkClearMeshDataVa)                                                                                      \
+    X(renderChunkGeometryResetVa)                                                                                      \
+    X(renderChunkEndRebuildVa)                                                                                         \
+    X(ssfUpdateThunkVa)                                                                                                \
+    X(ssfUpdateVa)                                                                                                     \
+    X(ssfStreamPauseVa)
 
 #define PLAYBACK_ANCHOR_SIG_FIELDS(X)                                                                                  \
     X(ciUpdateSlot)                                                                                                    \
@@ -7492,7 +7959,14 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(ciSetThrottlingSlot)                                                                                             \
     X(ciThrottlingEnabledOff)                                                                                          \
     X(ciThrottlingTickFreqOff)                                                                                         \
-    X(ciThrottlingRenderFreqOff)
+    X(ciThrottlingRenderFreqOff)                                                                                       \
+    X(lrParticleEngineOff)                                                                                             \
+    X(lrParticleSystemEngineOff)                                                                                       \
+    X(ssfUpdateThunkSlot)                                                                                              \
+    X(ssfFmodSystemOff)                                                                                                \
+    X(ssfUpdateSlot)                                                                                                   \
+    X(ssfEnabledOff)                                                                                                   \
+    X(ssfStreamPauseSlot)
 
 struct AnchorRow {
     std::string_view name;
@@ -7626,6 +8100,22 @@ bool AndroidGameAnchors::hasSolidSkyHooks() const noexcept {
     return mcpeFound && sceneClearPassCreateVa != 0 && sceneClearPassExecuteVa != 0 && bgfxSetViewClearVa != 0;
 }
 
+bool AndroidGameAnchors::hasParticleClearHooks() const noexcept {
+    return mcpeFound && vtableParticleEngine != 0 && particleEngineClearVa != 0 && lrParticleEngineOff >= 0
+        && vtableParticleSystemEngine != 0 && particleSystemEngineClearVa != 0 && lrParticleSystemEngineOff >= 0;
+}
+
+bool AndroidGameAnchors::hasRenderChunkHooks() const noexcept {
+    return mcpeFound && renderChunkClearMeshDataVa != 0 && renderChunkGeometryResetVa != 0
+        && renderChunkEndRebuildVa != 0;
+}
+
+bool AndroidGameAnchors::hasFmodNrtHooks() const noexcept {
+    return mcpeFound && vtableSoundSystemFMOD != 0 && ssfUpdateThunkSlot >= 0 && ssfUpdateThunkVa != 0
+        && ssfFmodSystemOff >= 0 && ssfUpdateSlot >= 0 && ssfUpdateVa != 0 && ssfEnabledOff >= 0
+        && ssfStreamPauseSlot >= 0 && ssfStreamPauseVa != 0;
+}
+
 std::string AndroidGameAnchors::toJson() const {
     std::ostringstream os;
     os << "{\n";
@@ -7645,6 +8135,9 @@ std::string AndroidGameAnchors::toJson() const {
        << ",\n";
     os << "  \"hasExportFrameHooks\": " << (hasExportFrameHooks() ? "true" : "false") << ",\n";
     os << "  \"hasSolidSkyHooks\": " << (hasSolidSkyHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasParticleClearHooks\": " << (hasParticleClearHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasRenderChunkHooks\": " << (hasRenderChunkHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasFmodNrtHooks\": " << (hasFmodNrtHooks() ? "true" : "false") << ",\n";
     os << "  \"optIdHideHud\": " << optIdHideHud << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
@@ -7680,7 +8173,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"RemotePlayer\": " << formatRvaHex(vtableRemotePlayer, loadBias) << ",\n";
     os << "    \"ActorRenderDispatcher\": " << formatRvaHex(vtableActorRenderDispatcher, loadBias) << ",\n";
     os << "    \"ContainerScreenController\": " << formatRvaHex(vtableContainerScreenController, loadBias) << ",\n";
-    os << "    \"UIScene\": " << formatRvaHex(vtableUIScene, loadBias) << "\n";
+    os << "    \"UIScene\": " << formatRvaHex(vtableUIScene, loadBias) << ",\n";
+    os << "    \"ParticleEngine\": " << formatRvaHex(vtableParticleEngine, loadBias) << ",\n";
+    os << "    \"ParticleSystemEngine\": " << formatRvaHex(vtableParticleSystemEngine, loadBias) << "\n";
     os << "  },\n";
     os << "  \"slots\": {\n";
     os << "    \"ciUpdate\": " << ciUpdateSlot << ",\n";
@@ -7752,7 +8247,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"llcGetBasePath\": " << llcGetBasePathSlot << ",\n";
     os << "    \"containerIsStillValid\": " << containerIsStillValidSlot << ",\n";
     os << "    \"uiSceneRender\": " << uiSceneRenderSlot << ",\n";
-    os << "    \"ciSetThrottling\": " << ciSetThrottlingSlot << "\n";
+    os << "    \"ciSetThrottling\": " << ciSetThrottlingSlot << ",\n";
+    os << "    \"ssfUpdateThunk\": " << ssfUpdateThunkSlot << ",\n";
+    os << "    \"ssfUpdate\": " << ssfUpdateSlot << ",\n";
+    os << "    \"ssfStreamPause\": " << ssfStreamPauseSlot << "\n";
     os << "  },\n";
     os << "  \"offsets\": {\n";
     os << "    \"ciMinecraftOff\": " << formatSignedHex(ciMinecraftOff) << ",\n";
@@ -7793,7 +8291,11 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"gameRendererLowFreqUIRenderOff\": " << formatSignedHex(gameRendererLowFreqUIRenderOff) << ",\n";
     os << "    \"ciThrottlingEnabledOff\": " << formatSignedHex(ciThrottlingEnabledOff) << ",\n";
     os << "    \"ciThrottlingTickFreqOff\": " << formatSignedHex(ciThrottlingTickFreqOff) << ",\n";
-    os << "    \"ciThrottlingRenderFreqOff\": " << formatSignedHex(ciThrottlingRenderFreqOff) << "\n";
+    os << "    \"ciThrottlingRenderFreqOff\": " << formatSignedHex(ciThrottlingRenderFreqOff) << ",\n";
+    os << "    \"lrParticleEngineOff\": " << formatSignedHex(lrParticleEngineOff) << ",\n";
+    os << "    \"lrParticleSystemEngineOff\": " << formatSignedHex(lrParticleSystemEngineOff) << ",\n";
+    os << "    \"ssfFmodSystemOff\": " << formatSignedHex(ssfFmodSystemOff) << ",\n";
+    os << "    \"ssfEnabledOff\": " << formatSignedHex(ssfEnabledOff) << "\n";
     os << "  },\n";
     os << "  \"rvas\": {\n";
     os << "    \"serverLevelSubTick\": " << formatRvaHex(serverLevelSubTickVa, loadBias) << ",\n";
@@ -7847,6 +8349,14 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"sceneClearPassCreate\": " << formatRvaHex(sceneClearPassCreateVa, loadBias) << ",\n";
     os << "    \"sceneClearPassExecute\": " << formatRvaHex(sceneClearPassExecuteVa, loadBias) << ",\n";
     os << "    \"bgfxSetViewClear\": " << formatRvaHex(bgfxSetViewClearVa, loadBias) << ",\n";
+    os << "    \"particleEngineClear\": " << formatRvaHex(particleEngineClearVa, loadBias) << ",\n";
+    os << "    \"particleSystemEngineClear\": " << formatRvaHex(particleSystemEngineClearVa, loadBias) << ",\n";
+    os << "    \"renderChunkClearMeshData\": " << formatRvaHex(renderChunkClearMeshDataVa, loadBias) << ",\n";
+    os << "    \"renderChunkGeometryReset\": " << formatRvaHex(renderChunkGeometryResetVa, loadBias) << ",\n";
+    os << "    \"renderChunkEndRebuild\": " << formatRvaHex(renderChunkEndRebuildVa, loadBias) << ",\n";
+    os << "    \"ssfUpdateThunk\": " << formatRvaHex(ssfUpdateThunkVa, loadBias) << ",\n";
+    os << "    \"ssfUpdate\": " << formatRvaHex(ssfUpdateVa, loadBias) << ",\n";
+    os << "    \"ssfStreamPause\": " << formatRvaHex(ssfStreamPauseVa, loadBias) << ",\n";
     os << "    \"containerIsStillValid\": [";
     for (size_t i = 0; i < containerIsStillValidVas.size(); ++i) {
         if (i > 0) os << ", ";
