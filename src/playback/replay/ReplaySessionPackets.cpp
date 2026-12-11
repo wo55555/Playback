@@ -1,5 +1,6 @@
 #include "ReplaySessionInternal.h"
 
+#include "playback/core/replay/ReplayEnvironmentObserver.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/SdkCompat.h"
@@ -11,7 +12,6 @@
 #include "mc/client/network/LegacyClientNetworkHandler.h"
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
-#include "mc/deps/shared_types/legacy/LevelEvent.h"
 #include "mc/deps/vanilla_components/PlayerBobComponent.h"
 #include "mc/entity/components/ActorRotationComponent.h"
 #include "mc/entity/components/DynamicRenderOffsetComponent.h"
@@ -28,10 +28,8 @@
 #include "mc/network/packet/AddPlayerPacket.h"
 #include "mc/network/packet/ChangeDimensionPacket.h"
 #include "mc/network/packet/ClientboundMapItemDataPacket.h"
-#include "mc/network/packet/GameRulesChangedPacket.h"
 #include "mc/network/packet/InventoryContentPacket.h"
 #include "mc/network/packet/InventorySlotPacket.h"
-#include "mc/network/packet/LevelEventPacket.h"
 #include "mc/network/packet/MobEquipmentPacket.h"
 #include "mc/network/packet/PlayerHotbarPacket.h"
 #include "mc/network/packet/PlayerListPacket.h"
@@ -44,7 +42,6 @@
 #include "mc/network/packet/RemoveObjectivePacket.h"
 #include "mc/network/packet/SetActorLinkPacket.h"
 #include "mc/network/packet/SetDisplayObjectivePacket.h"
-#include "mc/network/packet/SetTimePacket.h"
 #include "mc/network/packet/UpdateAttributesPacket.h"
 #include "mc/network/packet/UpdatePlayerGameTypePacket.h"
 #include "mc/world/ContainerID.h"
@@ -65,11 +62,9 @@
 #include "mc/world/level/chunk/LevelChunk.h"
 #include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/saveddata/maps/MapItemSavedData.h"
-#include "mc/world/level/storage/GameRule.h"
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -106,17 +101,6 @@ std::vector<ActorUniqueID> collectMapPacketIds(MapPktT const& packet) {
         ids.insert(ids.end(), packet.mCreationMapIds->begin(), packet.mCreationMapIds->end());
         return ids;
     }
-}
-
-bool equalsIgnoreCase(std::string_view left, std::string_view right) noexcept {
-    if (left.size() != right.size()) return false;
-    for (size_t index = 0; index < left.size(); ++index) {
-        if (std::tolower(static_cast<unsigned char>(left[index]))
-            != std::tolower(static_cast<unsigned char>(right[index]))) {
-            return false;
-        }
-    }
-    return true;
 }
 
 // The HUD draws health, hunger, armor and experience from the observer's own attributes, so the recorded player's
@@ -400,7 +384,21 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         }(*packet);
     }
 
-    ReadOnlyBinaryStream stream(payload, false);
+    auto const observed = core::replay::ReplayEnvironmentObserver(mEnvironment.state())
+                              .observe(
+                                  rawPacketId,
+                                  payload,
+                                  mIsProcessingSnapshot,
+                                  mChunkInjectionPending,
+                                  mSeekDeferral.timelineStreaming()
+                              );
+    if (observed.consumed) {
+        enforceReplayWorldTime();
+        return true;
+    }
+
+    std::string_view const packetPayload = observed.rewritten ? std::string_view{*observed.rewritten} : payload;
+    ReadOnlyBinaryStream   stream(packetPayload, false);
     if (isCrossVersionMode()) {
         bool readOk = false;
         try {
@@ -451,79 +449,8 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         }
     }
 
-    if (packetId == MinecraftPacketIds::SetTime) {
-        mEnvironment.state().setRecordedTime(static_cast<SetTimePacket const&>(*packet).mTime);
-    }
-
-    if (packetId == MinecraftPacketIds::GameRulesChanged) {
-        auto&       rulesPacket          = static_cast<GameRulesChangedPacket&>(*packet);
-        auto const& rules                = *rulesPacket.mRuleData->mRules;
-        bool        hasTimeOrWeatherRule = false;
-        for (auto const& rule : rules) {
-            auto const& ruleName = *rule.mName;
-            auto const  ruleType = static_cast<GameRule::Type>(rule.mType);
-            if (equalsIgnoreCase(ruleName, "dodaylightcycle")) {
-                if (ruleType == GameRule::Type::Bool) {
-                    if (auto const* value = std::get_if<bool>(&(*rule.mValue))) {
-                        // Earlier recordings emitted raw dodaylightcycle=true in snapshots for Always Day worlds.
-                        mEnvironment.state().noteDaylightCycleRule(
-                            *value,
-                            mIsProcessingSnapshot,
-                            mChunkInjectionPending,
-                            mSeekDeferral.timelineStreaming()
-                        );
-                    }
-                }
-                hasTimeOrWeatherRule = true;
-            } else if (equalsIgnoreCase(ruleName, "doweathercycle")) {
-                if (ruleType == GameRule::Type::Bool) {
-                    if (auto const* value = std::get_if<bool>(&(*rule.mValue))) {
-                        mEnvironment.state().noteWeatherCycleRule(*value);
-                    }
-                }
-                hasTimeOrWeatherRule = true;
-            }
-        }
-        if (hasTimeOrWeatherRule) {
-            std::vector<GameRule> filtered;
-            filtered.reserve(rules.size());
-            for (auto const& rule : rules) {
-                auto const& ruleName = *rule.mName;
-                if (equalsIgnoreCase(ruleName, "dodaylightcycle") || equalsIgnoreCase(ruleName, "doweathercycle")) {
-                    continue;
-                }
-                filtered.push_back(rule);
-            }
-            enforceReplayWorldTime();
-            if (filtered.empty()) return true;
-            *rulesPacket.mRuleData->mRules = std::move(filtered);
-        }
-    }
-
-    bool weatherEventChanged = false;
-    if (packetId == MinecraftPacketIds::LevelEvent) {
-        auto const& levelEvent = static_cast<LevelEventPacket const&>(*packet);
-        auto const  eventId    = static_cast<SharedTypes::Legacy::LevelEvent>(static_cast<int>(levelEvent.mEventId));
-        switch (eventId) {
-        case SharedTypes::Legacy::LevelEvent::StartRaining:
-            mEnvironment.state().noteStartRaining(levelEvent.mData);
-            weatherEventChanged = true;
-            break;
-        case SharedTypes::Legacy::LevelEvent::StopRaining:
-            mEnvironment.state().noteStopRaining();
-            weatherEventChanged = true;
-            break;
-        case SharedTypes::Legacy::LevelEvent::StartThunderstorm:
-            mEnvironment.state().noteStartThunderstorm(levelEvent.mData);
-            weatherEventChanged = true;
-            break;
-        case SharedTypes::Legacy::LevelEvent::StopThunderstorm:
-            mEnvironment.state().noteStopThunderstorm();
-            weatherEventChanged = true;
-            break;
-        default:
-            break;
-        }
+    if (observed.cycleRuleFiltered) {
+        enforceReplayWorldTime();
     }
 
     if (packetId == MinecraftPacketIds::PlayerList) {
@@ -882,7 +809,7 @@ bool ReplaySession::applyGamePacket(MinecraftPacketIds packetId, std::string_vie
         packet->mHandler->handle(mNetworkHandler->mServerGuid.get(), *mNetworkHandler, packet);
     }
 
-    if (packetId == MinecraftPacketIds::SetTime || weatherEventChanged) {
+    if (packetId == MinecraftPacketIds::SetTime || observed.weatherEventChanged) {
         enforceReplayWorldTime();
     }
 

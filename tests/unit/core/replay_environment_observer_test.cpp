@@ -202,8 +202,55 @@ TEST(ReplayEnvironmentObserverTest, UnrelatedPacketForwardsUntouched) {
 
     ObserveResult const result = observer.observe(PacketIds::MovePlayer, payload);
     EXPECT_FALSE(result.consumed);
+    EXPECT_FALSE(result.weatherEventChanged);
+    EXPECT_FALSE(result.cycleRuleFiltered);
     EXPECT_FALSE(result.rewritten.has_value());
     EXPECT_FALSE(state.recordedTime().has_value());
+}
+
+TEST(ReplayEnvironmentObserverTest, WeatherLevelEventsReportWeatherEventChanged) {
+    ReplayEnvironmentState    state;
+    ReplayEnvironmentObserver observer(state);
+
+    for (std::int32_t const eventId : {3001, 3002, 3003, 3004}) {
+        ObserveResult const result = observer.observe(PacketIds::LevelEvent, levelEventPayload(eventId, 32768));
+        EXPECT_FALSE(result.consumed);
+        EXPECT_TRUE(result.weatherEventChanged);
+        EXPECT_FALSE(result.cycleRuleFiltered);
+        EXPECT_FALSE(result.rewritten.has_value());
+    }
+
+    ObserveResult const nonWeather = observer.observe(PacketIds::LevelEvent, levelEventPayload(2001, 0));
+    EXPECT_FALSE(nonWeather.consumed);
+    EXPECT_FALSE(nonWeather.weatherEventChanged);
+    EXPECT_FALSE(nonWeather.cycleRuleFiltered);
+    EXPECT_FALSE(nonWeather.rewritten.has_value());
+}
+
+TEST(ReplayEnvironmentObserverTest, CycleRuleFilteredTracksPureMixedAndNonCycleRules) {
+    ReplayEnvironmentState    state;
+    ReplayEnvironmentObserver observer(state);
+
+    std::vector<GameRuleEntry> const pureRules{boolRule("dodaylightcycle", false)};
+    ObserveResult const pure = observer.observe(PacketIds::GameRulesChanged, encodeGameRulesChanged(pureRules));
+    EXPECT_TRUE(pure.consumed);
+    EXPECT_FALSE(pure.weatherEventChanged);
+    EXPECT_TRUE(pure.cycleRuleFiltered);
+    EXPECT_FALSE(pure.rewritten.has_value());
+
+    std::vector<GameRuleEntry> const mixedRules{boolRule("doweathercycle", false), boolRule("pvp", true)};
+    ObserveResult const mixed = observer.observe(PacketIds::GameRulesChanged, encodeGameRulesChanged(mixedRules));
+    EXPECT_FALSE(mixed.consumed);
+    EXPECT_FALSE(mixed.weatherEventChanged);
+    EXPECT_TRUE(mixed.cycleRuleFiltered);
+    EXPECT_TRUE(mixed.rewritten.has_value());
+
+    std::vector<GameRuleEntry> const nonCycleRules{boolRule("pvp", false), intRule("randomtickspeed", 3u)};
+    ObserveResult const nonCycle = observer.observe(PacketIds::GameRulesChanged, encodeGameRulesChanged(nonCycleRules));
+    EXPECT_FALSE(nonCycle.consumed);
+    EXPECT_FALSE(nonCycle.weatherEventChanged);
+    EXPECT_FALSE(nonCycle.cycleRuleFiltered);
+    EXPECT_FALSE(nonCycle.rewritten.has_value());
 }
 
 } // namespace

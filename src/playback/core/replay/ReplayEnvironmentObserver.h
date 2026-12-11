@@ -13,7 +13,9 @@ namespace playback::core::replay {
 // rewritten is set only when the original bytes must be replaced before forwarding.
 struct ObserveResult {
     bool                       consumed{false};
-    std::optional<std::string> rewritten;
+    bool                       weatherEventChanged{false};
+    bool                       cycleRuleFiltered{false};
+    std::optional<std::string> rewritten{};
 };
 
 // Maps recorded environment packets onto ReplayEnvironmentState the same way the PC

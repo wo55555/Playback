@@ -61,20 +61,19 @@ ObserveResult ReplayEnvironmentObserver::observe(
         switch (parsed->eventId) {
         case kStartRaining:
             mState.noteStartRaining(parsed->data);
-            break;
+            return ObserveResult{.weatherEventChanged = true};
         case kStartThunderstorm:
             mState.noteStartThunderstorm(parsed->data);
-            break;
+            return ObserveResult{.weatherEventChanged = true};
         case kStopRaining:
             mState.noteStopRaining();
-            break;
+            return ObserveResult{.weatherEventChanged = true};
         case kStopThunderstorm:
             mState.noteStopThunderstorm();
-            break;
+            return ObserveResult{.weatherEventChanged = true};
         default:
-            break;
+            return {};
         }
-        return {};
     }
 
     if (packetId != protocol::PacketIds::GameRulesChanged) {
@@ -118,9 +117,13 @@ ObserveResult ReplayEnvironmentObserver::observe(
     }
     // PC consumes an empty filtered packet and does not forward it.
     if (kept.empty()) {
-        return ObserveResult{.consumed = true};
+        return ObserveResult{.consumed = true, .cycleRuleFiltered = true};
     }
-    return ObserveResult{.consumed = false, .rewritten = protocol::encodeGameRulesChanged(kept)};
+    return ObserveResult{
+        .consumed          = false,
+        .cycleRuleFiltered = true,
+        .rewritten         = protocol::encodeGameRulesChanged(kept),
+    };
 }
 
 } // namespace playback::core::replay
