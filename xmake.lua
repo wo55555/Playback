@@ -521,7 +521,6 @@ target("playback")
         -- Windows-only D3D/Win32 hook and desktop FFmpeg/media TUs; replaced by
         -- src/playback/platform/android/ + cross-platform abstractions in Phase 4 implementation.
         local windows_only_files = {
-            "src/playback/utils/FfmpegProcess.cpp",
             "src/playback/exporting/OfflineRenderTimeHooks.cpp",
             "src/playback/exporting/OfflineRenderPlatformPort.cpp",
             "src/playback/exporting/ExportDriverPlatformPort.cpp",
