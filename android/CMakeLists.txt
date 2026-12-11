@@ -342,6 +342,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayWorldLifecycle.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayWorldSpec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/SeekFreezeController.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/replay/TerrainChunkInjectionPlan.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/AdaptiveLayoutSolver.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/FloatingPillModel.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/GestureRecognizer.cpp"

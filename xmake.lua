@@ -357,6 +357,7 @@ local playback_core_files = {
     "src/playback/core/replay/ReplayWorldLifecycle.cpp",
     "src/playback/core/replay/ReplayWorldSpec.cpp",
     "src/playback/core/replay/SeekFreezeController.cpp",
+    "src/playback/core/replay/TerrainChunkInjectionPlan.cpp",
     "src/playback/core/ui/AdaptiveLayoutSolver.cpp",
     "src/playback/core/ui/FloatingPillModel.cpp",
     "src/playback/core/ui/GestureRecognizer.cpp",
