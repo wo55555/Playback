@@ -41,21 +41,23 @@ namespace playback::exporting {
 
 // --- OfflineRenderTimeHooks.h ---
 
-void beginOfflineRenderTime() {}
+void beginOfflineRenderTime() { platform::android::AndroidGameRuntime::instance().beginOfflineRenderTime(); }
 
-void endOfflineRenderTime() {}
+void endOfflineRenderTime() { platform::android::AndroidGameRuntime::instance().endOfflineRenderTime(); }
 
 void advanceOfflineRenderTime(OfflineRenderClockKind kind, float deltaTicks, bool firstRender) {
-    (void)kind;
-    (void)deltaTicks;
-    (void)firstRender;
+    platform::android::AndroidGameRuntime::instance().advanceOfflineRenderTime(kind, deltaTicks, firstRender);
 }
 
-void finishOfflineRenderTime() {}
+void finishOfflineRenderTime() { platform::android::AndroidGameRuntime::instance().finishOfflineRenderTime(); }
 
-void advanceOfflineRenderTimeForNativeFrame() {}
+void advanceOfflineRenderTimeForNativeFrame() {
+    platform::android::AndroidGameRuntime::instance().advanceOfflineRenderTimeForNativeFrame();
+}
 
-void releaseOfflineRenderTimeHooks() {}
+void releaseOfflineRenderTimeHooks() {
+    platform::android::AndroidGameRuntime::instance().releaseOfflineRenderTimeHooks();
+}
 
 } // namespace playback::exporting
 

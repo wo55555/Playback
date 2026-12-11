@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/core/ui/RecordingHudModel.h"
+#include "playback/exporting/OfflineRenderTimeState.h"
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
 #include "playback/platform/android/runtime/AndroidWeatherPin.h"
 #include "playback/platform/android/runtime/LocalDimensionReadLatch.h"
@@ -206,6 +207,13 @@ public:
     void                   releaseContainerKeepOpen();
     [[nodiscard]] uint64_t containerKeepOpenOverrides() const noexcept;
 
+    void beginOfflineRenderTime();
+    void endOfflineRenderTime();
+    void advanceOfflineRenderTime(exporting::OfflineRenderClockKind kind, float deltaTicks, bool firstRender);
+    void finishOfflineRenderTime();
+    void advanceOfflineRenderTimeForNativeFrame();
+    void releaseOfflineRenderTimeHooks();
+
     void setThirdPerson(bool thirdPerson);
     void setSimPaused(bool paused);
     void setSimTimeScale(float scale);
@@ -255,6 +263,8 @@ public:
         float       a,
         RawColor    color
     );
+    void onScreenViewRender(void* screen, void* uiRenderContext);
+    void onParticleEngineTick(void* engine, float deltaSeconds, bool paused);
 
 private:
     AndroidGameRuntime();
@@ -445,6 +455,13 @@ private:
     std::atomic<bool>                                 mContainerKeepOpenEnabled{false};
     std::atomic<bool>                                 mContainerKeepOpenHooked{false};
     std::atomic<uint64_t>                             mContainerKeepOpenOverrides{0};
+
+    std::mutex                        mOfflineRenderTimeMutex;
+    exporting::OfflineRenderTimeState mOfflineRenderTimeState;
+    std::atomic<bool>                 mScreenViewRenderHooked{false};
+    std::atomic<bool>                 mParticleEngineTickHooked{false};
+    void*                             mOrigScreenViewRender{nullptr};
+    void*                             mOrigParticleEngineTick{nullptr};
 };
 
 } // namespace playback::platform::android

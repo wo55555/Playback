@@ -64,6 +64,8 @@ using DimensionGetTimeOfDayFn  = float (*)(void* dim, int32_t time, float alpha)
 using LrpTickRainFn            = void (*)(void* lrp);
 using TheEndDimensionTickFn    = void (*)(void* dim);
 using ContainerIsStillValidFn  = bool (*)(void* ctrl);
+using ScreenViewRenderFn         = void (*)(void* screen, void* uiRenderContext);
+using ParticleEngineTickFn       = void (*)(void* engine, float deltaSeconds, bool paused);
 using ExtractRenderTextObjectsFn = AndroidGameRuntime::RawOpaqueVector (*)(
     void*                        self,
     void*                        font,
@@ -647,6 +649,14 @@ AndroidGameRuntime::RawOpaqueVector extractRenderTextObjectsDetour(
     return AndroidGameRuntime::instance()
         .onExtractRenderTextObjects(self, font, tessellator, actor, str, camTargetPos, a, color);
 }
+
+void screenViewRenderDetour(void* screen, void* uiRenderContext) {
+    AndroidGameRuntime::instance().onScreenViewRender(screen, uiRenderContext);
+}
+
+void particleEngineTickDetour(void* engine, float deltaSeconds, bool paused) {
+    AndroidGameRuntime::instance().onParticleEngineTick(engine, deltaSeconds, paused);
+}
 #endif
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -737,6 +747,8 @@ struct AndroidGameRuntime::HookOwner {
     pl::memory::HookHandle lrpTickRainHook;
     pl::memory::HookHandle theEndDimensionTickHook;
     pl::memory::HookHandle                                                             extractRenderTextObjectsHook{};
+    pl::memory::HookHandle                                                             screenViewRenderHook{};
+    pl::memory::HookHandle                                                             particleEngineTickHook{};
     std::array<pl::memory::HookHandle, AndroidGameRuntime::kMaxContainerKeepOpenHooks> containerIsStillValidHooks;
 #endif
 };
@@ -1126,6 +1138,7 @@ void AndroidGameRuntime::shutdown() {
     }
     clearCameraOverride();
     releaseContainerKeepOpen();
+    releaseOfflineRenderTimeHooks();
     {
         std::lock_guard lock(mHudVisibilityMutex);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -3569,6 +3582,171 @@ AndroidGameRuntime::RawOpaqueVector AndroidGameRuntime::onExtractRenderTextObjec
         return orig(self, font, tessellator, actor, str, camTargetPos, a, color);
     }
     return {};
+}
+
+void AndroidGameRuntime::beginOfflineRenderTime() {
+    std::lock_guard lock(mOfflineRenderTimeMutex);
+    if (!mOfflineRenderTimeState.begin(std::chrono::steady_clock::now())) {
+        return;
+    }
+
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    AndroidGameAnchors anchorsCopy;
+    bool               initialized = false;
+    {
+        std::lock_guard lifecycleLock(mLifecycleMutex);
+        initialized = mInitialized;
+        anchorsCopy = mDetourAnchors;
+    }
+    if (initialized && !mStopping.load(std::memory_order_acquire) && mHookOwner) {
+        if (!mParticleEngineTickHooked.load(std::memory_order_acquire) && anchorsCopy.particleEngineTickVa != 0
+            && anchorsCopy.particleEngineInitializedOff >= 0 && anchorsCopy.particleEngineLastTickTimeOff >= 0) {
+            if (!installDetour(
+                    anchorsCopy.particleEngineTickVa,
+                    anchorsCopy,
+                    reinterpret_cast<pl::memory::FuncPtr>(&particleEngineTickDetour),
+                    mOrigParticleEngineTick,
+                    mHookOwner->particleEngineTickHook,
+                    mParticleEngineTickHooked,
+                    "ParticleSystemEngine::tick"
+                )) {
+                ports::logWarn("Export timing of particle systems is unavailable; they follow the wall clock");
+            }
+        }
+        if (!mScreenViewRenderHooked.load(std::memory_order_acquire) && anchorsCopy.screenViewRenderVa != 0
+            && anchorsCopy.screenViewCurrentTimeOff >= 0) {
+            if (!installDetour(
+                    anchorsCopy.screenViewRenderVa,
+                    anchorsCopy,
+                    reinterpret_cast<pl::memory::FuncPtr>(&screenViewRenderDetour),
+                    mOrigScreenViewRender,
+                    mHookOwner->screenViewRenderHook,
+                    mScreenViewRenderHooked,
+                    "ScreenView::render"
+                )) {
+                ports::logWarn("Export timing of interface animations is unavailable; they follow the wall clock");
+            }
+        }
+    }
+#endif
+}
+
+void AndroidGameRuntime::endOfflineRenderTime() {
+    std::lock_guard lock(mOfflineRenderTimeMutex);
+    if (!mOfflineRenderTimeState.end()) {
+        return;
+    }
+
+    auto const& stats = mOfflineRenderTimeState.stats();
+    ports::logDebug(
+        "Android offline render time: screens={}, particles={}, uiFrame={}, advances={}, nativeFrames={}, "
+        "expectedMs={:.1f}",
+        mScreenViewRenderHooked.load(std::memory_order_acquire),
+        mParticleEngineTickHooked.load(std::memory_order_acquire),
+        stats.screenRenders,
+        stats.advances,
+        stats.nativeFrames,
+        stats.expectedSeconds * 1000.0
+    );
+
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    if (mHookOwner) {
+        mHookOwner->screenViewRenderHook.reset();
+        mHookOwner->particleEngineTickHook.reset();
+    }
+#endif
+    clearOrigPtr(mOrigScreenViewRender);
+    clearOrigPtr(mOrigParticleEngineTick);
+    mScreenViewRenderHooked.store(false, std::memory_order_release);
+    mParticleEngineTickHooked.store(false, std::memory_order_release);
+}
+
+void AndroidGameRuntime::advanceOfflineRenderTime(
+    exporting::OfflineRenderClockKind kind,
+    float                             deltaTicks,
+    bool                              firstRender
+) {
+    std::lock_guard lock(mOfflineRenderTimeMutex);
+    (void)mOfflineRenderTimeState.advance(kind, deltaTicks, firstRender, std::chrono::steady_clock::now());
+}
+
+void AndroidGameRuntime::finishOfflineRenderTime() {
+    std::lock_guard lock(mOfflineRenderTimeMutex);
+    mOfflineRenderTimeState.finishRender();
+}
+
+void AndroidGameRuntime::advanceOfflineRenderTimeForNativeFrame() {
+    std::lock_guard lock(mOfflineRenderTimeMutex);
+    (void)mOfflineRenderTimeState.advanceForNativeFrame(std::chrono::steady_clock::now());
+}
+
+void AndroidGameRuntime::releaseOfflineRenderTimeHooks() {
+    std::lock_guard lock(mOfflineRenderTimeMutex);
+    (void)mOfflineRenderTimeState.end();
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    if (mHookOwner) {
+        mHookOwner->screenViewRenderHook.reset();
+        mHookOwner->particleEngineTickHook.reset();
+    }
+#endif
+    clearOrigPtr(mOrigScreenViewRender);
+    clearOrigPtr(mOrigParticleEngineTick);
+    mScreenViewRenderHooked.store(false, std::memory_order_release);
+    mParticleEngineTickHooked.store(false, std::memory_order_release);
+}
+
+void AndroidGameRuntime::onScreenViewRender(void* screen, void* uiRenderContext) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    auto orig = reinterpret_cast<ScreenViewRenderFn>(loadOrigPtr(mOrigScreenViewRender));
+    if (!mStopping.load(std::memory_order_acquire) && screen != nullptr
+        && mDetourAnchors.screenViewCurrentTimeOff >= 0) {
+        std::optional<std::chrono::nanoseconds> step;
+        {
+            std::lock_guard lock(mOfflineRenderTimeMutex);
+            step = mOfflineRenderTimeState.takeScreenStep(screen);
+        }
+        if (step) {
+            auto const tp = std::chrono::steady_clock::now() - *step;
+            static_assert(sizeof(tp) == 8 && std::is_trivially_copyable_v<decltype(tp)>);
+            std::memcpy(reinterpret_cast<uint8_t*>(screen) + mDetourAnchors.screenViewCurrentTimeOff, &tp, sizeof(tp));
+        }
+    }
+    if (orig) {
+        orig(screen, uiRenderContext);
+    }
+}
+
+void AndroidGameRuntime::onParticleEngineTick(void* engine, float deltaSeconds, bool paused) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    auto orig = reinterpret_cast<ParticleEngineTickFn>(loadOrigPtr(mOrigParticleEngineTick));
+    if (!mStopping.load(std::memory_order_acquire) && engine != nullptr
+        && mDetourAnchors.particleEngineInitializedOff >= 0 && mDetourAnchors.particleEngineLastTickTimeOff >= 0) {
+        std::optional<std::chrono::nanoseconds> step;
+        {
+            std::lock_guard lock(mOfflineRenderTimeMutex);
+            step = mOfflineRenderTimeState.takeRenderSceneStep();
+        }
+        uint8_t initialized = 0;
+        std::memcpy(
+            &initialized,
+            reinterpret_cast<uint8_t const*>(engine) + mDetourAnchors.particleEngineInitializedOff,
+            sizeof(initialized)
+        );
+        if (step && initialized != 0) {
+            auto const tp = std::chrono::steady_clock::now() - *step;
+            static_assert(sizeof(tp) == 8 && std::is_trivially_copyable_v<decltype(tp)>);
+            std::memcpy(
+                reinterpret_cast<uint8_t*>(engine) + mDetourAnchors.particleEngineLastTickTimeOff,
+                &tp,
+                sizeof(tp)
+            );
+        }
+    }
+    if (orig) {
+        orig(engine, deltaSeconds, paused);
+    }
 }
 
 } // namespace playback::platform::android
