@@ -190,6 +190,8 @@ void EditorController::reset() {
     mProjectError.clear();
     mLastHistoryEvent               = {};
     mEditorReadyLatched             = false;
+    mCachedSubjectChoice.clear();
+    mCachedSubjectLabel.clear();
     mResumePlaybackAfterSeek        = false;
     mProjectTotalTicks              = -1;
     mExportTickedBeforeClientUpdate = false;
@@ -1319,6 +1321,29 @@ void EditorController::publishState(bool hudVisible) {
             entity.filter,
         });
     }
+    if (state.replaySubjectChoice != mCachedSubjectChoice) {
+        mCachedSubjectChoice.clear();
+        mCachedSubjectLabel.clear();
+    }
+    auto const liveSubjectLabel = [&]() -> std::string {
+        for (auto const& entity : state.replayEntities) {
+            if (entity.choice == state.replaySubjectChoice && !entity.label.empty()) return entity.label;
+        }
+        for (auto const& entity : state.viewportEntities) {
+            if (entity.choice == state.replaySubjectChoice && !entity.label.empty()) return entity.label;
+        }
+        for (auto const& player : state.replayPlayers) {
+            if (player.uuid == state.replaySubjectChoice && !player.name.empty() && player.name != player.uuid) {
+                return player.name;
+            }
+        }
+        return {};
+    }();
+    if (!liveSubjectLabel.empty()) {
+        mCachedSubjectChoice = state.replaySubjectChoice;
+        mCachedSubjectLabel  = liveSubjectLabel;
+    }
+    state.replaySubjectLabel = mCachedSubjectChoice == state.replaySubjectChoice ? mCachedSubjectLabel : std::string{};
     state.playbackSpeed = mSession.getPlaybackSpeed();
     state.currentTick   = std::max(0, mSession.getCurrentTick());
     state.totalTicks    = std::max(0, mSession.getTotalTicks());

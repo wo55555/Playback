@@ -726,7 +726,12 @@ void ViewportPanel::drawToolbar(EditorFrameContext const& ctx) {
                                                      : state::editing::model::CameraKeyframeMode::Interpolated;
         cameraIcon            = modeIcon(activeMode);
     } else if (following) {
-        auto const subject = playerSubjectLabel(state.replayPlayers, state.replayEntities, state.replaySubjectChoice);
+        auto const subject = playerSubjectLabel(
+            state.replayPlayers,
+            state.replayEntities,
+            state.replaySubjectChoice,
+            state.replaySubjectLabel
+        );
         cameraLabel        = state.followThirdPerson ? "playback.refactorEditor.viewport.followSubjectThird"_tr(subject)
                                                      : "playback.refactorEditor.viewport.followSubject"_tr(subject);
         cameraIcon         = state.followThirdPerson ? ICON_USER : ICON_EYE;
@@ -942,7 +947,9 @@ void ViewportPanel::drawToolbar(EditorFrameContext const& ctx) {
                 state.replayEntities,
                 state.replaySubjectChoice,
                 following,
-                playerPick
+                playerPick,
+                false,
+                state.replaySubjectLabel
             )) {
             EditorAction action{EditorActionType::SetFollowRecordedPlayer};
             if (playerPick.stop) action.value = false;

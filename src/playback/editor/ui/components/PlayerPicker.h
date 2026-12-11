@@ -20,7 +20,8 @@ struct PlayerPickerResult {
 [[nodiscard]] std::string playerSubjectLabel(
     std::span<state::ReplayPlayerView const> players,
     std::span<state::ReplayEntityView const> entities,
-    std::string_view                         uuid
+    std::string_view                         uuid,
+    std::string_view                         cachedLabel = {}
 );
 
 // Draws an anchored popup opened by the caller. Fills `result` and returns true only when the user
@@ -33,7 +34,8 @@ bool drawPlayerPicker(
     std::string_view                         current,
     bool                                     following,
     PlayerPickerResult&                      result,
-    bool                                     mixed = false
+    bool                                     mixed       = false,
+    std::string_view                         cachedLabel = {}
 );
 
 // The same search and list drawn inline at the available width, for the inspector. Returns true on a pick.
@@ -47,7 +49,8 @@ bool drawPlayerList(
     std::string_view                         current,
     bool                                     focusSearch,
     PlayerPickerResult&                      result,
-    bool                                     mixed = false
+    bool                                     mixed       = false,
+    std::string_view                         cachedLabel = {}
 );
 
 } // namespace playback::editor::ui

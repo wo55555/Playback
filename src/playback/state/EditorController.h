@@ -84,6 +84,9 @@ private:
     std::chrono::system_clock::time_point mLastSavedAt{};
     bool                                  mEditorVisibleLogged{};
     bool                                  mEditorReadyLatched{};
+    // Survives a frame where the followed entity is not in the live list.
+    std::string                           mCachedSubjectChoice;
+    std::string                           mCachedSubjectLabel;
     bool                                  mResumePlaybackAfterSeek{};
 
     std::deque<QueuedExportJob> mPendingExportBatch;

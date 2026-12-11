@@ -1,5 +1,7 @@
 ﻿#include "PlayerPicker.h"
 
+#include "SubjectLabel.h"
+
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/ui/EditorTheme.h"
@@ -310,25 +312,17 @@ void moveHighlight(std::vector<Row> const& rows, int& highlight, int direction) 
 std::string playerSubjectLabel(
     std::span<state::ReplayPlayerView const> players,
     std::span<state::ReplayEntityView const> entities,
-    std::string_view                         uuid
+    std::string_view                         uuid,
+    std::string_view                         cachedLabel
 ) {
-    if (uuid.empty()) return "playback.refactorEditor.playerPicker.recorder"_tr();
-    // A mob picked in the viewport or list; fall back to the choice id when currently unloaded.
-    if (core::replay::parseEntityChoice(uuid)) {
-        for (auto const& entity : entities) {
-            if (entity.choice == uuid) return entity.label;
-        }
-        return std::string{uuid};
-    }
-    for (auto const& player : players) {
-        if (player.uuid != uuid) continue;
-        std::string label = rawName(player);
-        if (player.name.empty() || player.name == player.uuid || nameIsDuplicated(players, label)) {
-            label += "  " + uuidPrefix(player.uuid);
-        }
-        return label;
-    }
-    return "playback.refactorEditor.playerPicker.unnamed"_tr() + "  " + uuidPrefix(uuid);
+    return resolveSubjectLabel(
+        players,
+        entities,
+        uuid,
+        cachedLabel,
+        "playback.refactorEditor.playerPicker.recorder"_tr(),
+        "playback.refactorEditor.playerPicker.unnamed"_tr()
+    );
 }
 
 namespace {
@@ -364,6 +358,8 @@ struct ListOptions {
     bool             focusSearch{};
     bool             mixed{};
     int              maxRows{kPopupRows};
+    // Name published for `current` when that entity is not in this frame's list.
+    std::string_view cachedLabel{};
 };
 
 // Search row plus list. Shared by the anchored popup and the inspector's embedded list.
@@ -537,7 +533,7 @@ void drawListBody(
     if (currentMissing) {
         Row pinned;
         pinned.kind  = Row::Kind::Note;
-        pinned.label = playerSubjectLabel(players, entities, current);
+        pinned.label = playerSubjectLabel(players, entities, current, options.cachedLabel);
         drawRow(pinned, -1, true);
     }
     for (int index = 0; index < static_cast<int>(rows.size()); ++index) {
@@ -592,7 +588,8 @@ bool drawPlayerPicker(
     std::string_view                         current,
     bool                                     following,
     PlayerPickerResult&                      result,
-    bool                                     mixed
+    bool                                     mixed,
+    std::string_view                         cachedLabel
 ) {
     result           = {};
     ImGuiID const id = ImGui::GetID(popupId);
@@ -629,8 +626,9 @@ bool drawPlayerPicker(
     options.following = following;
     options.popup     = true;
     options.appearing = ImGui::IsWindowAppearing();
-    options.mixed     = mixed;
-    options.maxRows   = kPopupRows;
+    options.mixed       = mixed;
+    options.maxRows     = kPopupRows;
+    options.cachedLabel = cachedLabel;
     drawListBody(pickerUi()[id], players, entities, current, options, result);
     if (result.picked || result.stop) ImGui::CloseCurrentPopup();
 
@@ -646,7 +644,8 @@ bool drawPlayerList(
     std::string_view                         current,
     bool                                     focusSearch,
     PlayerPickerResult&                      result,
-    bool                                     mixed
+    bool                                     mixed,
+    std::string_view                         cachedLabel
 ) {
     result                 = {};
     ImGuiID const id       = ImGui::GetID(listId);
@@ -658,6 +657,7 @@ bool drawPlayerList(
     options.focusSearch = focusSearch;
     options.mixed       = mixed;
     options.maxRows     = kEmbeddedRows;
+    options.cachedLabel = cachedLabel;
     drawListBody(entry->second, players, entities, current, options, result);
     ImGui::PopID();
     return result.picked;

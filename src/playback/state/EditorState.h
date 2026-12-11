@@ -91,6 +91,8 @@ struct EditorState {
     std::string                                                  recordedGameVersion;
     core::format::ReplayCompatibilityReport                      compatibilityReport{};
     std::string                                                  replaySubjectChoice;
+    // Last published name of replaySubjectChoice. Kept when that entity is unloaded this frame.
+    std::string replaySubjectLabel;
     // The camera track under the playhead, if any.
     std::string                                                  activeCameraId;
     bool                                                         previewFreeView{}; // the free camera covers the clips
