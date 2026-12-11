@@ -1,13 +1,12 @@
 #include "EncoderDetection.h"
 
 #include "playback/ports/PlatformHost.h"
-#include "playback/utils/FfmpegLocator.h"
-#include "playback/utils/FfmpegProcess.h"
-
-#include <windows.h>
+#include "playback/ports/ProcessIdentity.h"
+#include "playback/ports/ProcessRunner.h"
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -15,6 +14,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 namespace playback::exporting {
 
@@ -63,7 +63,9 @@ DetectionCoordinator& detectionCoordinator() {
     std::error_code ec;
     auto const      directory = std::filesystem::temp_directory_path(ec);
     if (ec) return {};
-    return directory / ("playback-ffmpeg-encoders-" + std::to_string(GetCurrentProcessId()) + ".log");
+    auto const     stamp = ports::processIdentity().currentProcess();
+    uint64_t const pid   = stamp ? stamp->pid : 0u;
+    return directory / ("playback-ffmpeg-encoders-" + std::to_string(pid) + ".log");
 }
 
 [[nodiscard]] std::string readAll(std::filesystem::path const& path) {
@@ -93,20 +95,38 @@ DetectionCoordinator& detectionCoordinator() {
     return names;
 }
 
-[[nodiscard]] bool testEncode(std::string const& encoder, std::filesystem::path const& logPath) {
-    std::wstring arguments = L"-hide_banner -loglevel error -nostdin -f lavfi -i color=black:s=256x256:d=0.04"
-                             L" -frames:v 1 -c:v ";
-    arguments += std::wstring(encoder.begin(), encoder.end());
-    arguments += L" -pix_fmt nv12 -f null -";
-    return utils::runFfmpeg(arguments, logPath, TestTimeoutMs) == 0u;
+[[nodiscard]] bool
+testEncode(std::filesystem::path const& ffmpeg, std::string const& encoder, std::filesystem::path const& logPath) {
+    std::vector<std::string> const arguments{
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:s=256x256:d=0.04",
+        "-frames:v",
+        "1",
+        "-c:v",
+        encoder,
+        "-pix_fmt",
+        "nv12",
+        "-f",
+        "null",
+        "-",
+    };
+    return ports::processRunner().runSync(ffmpeg, arguments, logPath, TestTimeoutMs) == 0u;
 }
 
-[[nodiscard]] std::optional<EncoderCapabilities> runDetection(DetectionState const& state) {
+[[nodiscard]] std::optional<EncoderCapabilities>
+runDetection(DetectionState const& state, std::filesystem::path const& ffmpeg) {
     if (state.stopRequested.load(std::memory_order_acquire)) return std::nullopt;
     auto const logPath = detectionLogPath();
     if (logPath.empty()) return std::nullopt;
-    std::error_code ec;
-    if (utils::runFfmpeg(L"-hide_banner -nostdin -encoders", logPath, ListTimeoutMs) != 0u) {
+    std::error_code                ec;
+    std::vector<std::string> const listArgs{"-hide_banner", "-nostdin", "-encoders"};
+    if (ports::processRunner().runSync(ffmpeg, listArgs, logPath, ListTimeoutMs) != 0u) {
         std::filesystem::remove(logPath, ec);
         return std::nullopt;
     }
@@ -126,7 +146,9 @@ DetectionCoordinator& detectionCoordinator() {
             std::string const name = encoderNameFor(codec, backend);
             if (name.empty() || !listed.contains(name)) continue;
             // Hardware encoders are listed whenever they were compiled in, so only a real encode proves a device.
-            if (backend == ExportEncoderBackend::Software || testEncode(name, logPath)) caps.encoders.insert(name);
+            if (backend == ExportEncoderBackend::Software || testEncode(ffmpeg, name, logPath)) {
+                caps.encoders.insert(name);
+            }
         }
     }
     std::filesystem::remove(logPath, ec);
@@ -134,9 +156,20 @@ DetectionCoordinator& detectionCoordinator() {
     return caps;
 }
 
+[[nodiscard]] EncoderCapabilities softwareOnlyEncoderCapabilities() {
+    EncoderCapabilities caps;
+    for (auto const codec : AllCodecs) {
+        if (char const* name = encoderNameFor(codec, ExportEncoderBackend::Software); name && *name != '\0') {
+            caps.encoders.insert(name);
+        }
+    }
+    return caps;
+}
+
 } // namespace
 
 void startEncoderDetection() {
+    if (!ports::hasProcessRunner()) return;
     std::shared_ptr<DetectionState> state;
     {
         auto&           coord = detectionCoordinator();
@@ -147,11 +180,15 @@ void startEncoderDetection() {
         state         = coord.state;
     }
     // Resolve the ffmpeg path while the mod instance is alive so the worker never initializes it during shutdown.
-    (void)utils::cachedFfmpegExecutable();
-    std::thread([state = std::move(state)] {
+    auto const ffmpeg = ports::processRunner().locateFfmpeg();
+    if (!ffmpeg || ffmpeg->empty()) {
+        ports::logWarn("Export encoder detection failed; assuming the bundled software encoders");
+        return;
+    }
+    std::thread([state = std::move(state), ffmpeg = *ffmpeg] {
         std::optional<EncoderCapabilities> detected;
         try {
-            detected = runDetection(*state);
+            detected = runDetection(*state, ffmpeg);
         } catch (...) {
             detected.reset();
         }
@@ -181,7 +218,8 @@ void stopEncoderDetection() {
     if (state) state->stopRequested.store(true, std::memory_order_release);
 }
 
-static std::optional<EncoderCapabilities> pcDetectedEncoderCapabilities() {
+static std::optional<EncoderCapabilities> coreDetectedEncoderCapabilities() {
+    if (!ports::hasProcessRunner()) return softwareOnlyEncoderCapabilities();
     startEncoderDetection();
     std::shared_ptr<DetectionState> state;
     {
@@ -194,18 +232,16 @@ static std::optional<EncoderCapabilities> pcDetectedEncoderCapabilities() {
     return state->result;
 }
 
-static EncoderCapabilities pcEncoderCapabilitiesOrSoftware() {
-    if (auto detected = pcDetectedEncoderCapabilities()) return *std::move(detected);
-    EncoderCapabilities caps;
-    for (auto const codec : AllCodecs) caps.encoders.insert(encoderNameFor(codec, ExportEncoderBackend::Software));
-    return caps;
+static EncoderCapabilities coreEncoderCapabilitiesOrSoftware() {
+    if (!ports::hasProcessRunner()) return softwareOnlyEncoderCapabilities();
+    return coreDetectedEncoderCapabilities().value_or(softwareOnlyEncoderCapabilities());
 }
 
 namespace {
 
 struct EncoderDetectionProbeRegistrar {
     EncoderDetectionProbeRegistrar() noexcept {
-        setEncoderDetectionProbes(&pcDetectedEncoderCapabilities, &pcEncoderCapabilitiesOrSoftware);
+        setEncoderDetectionProbes(&coreDetectedEncoderCapabilities, &coreEncoderCapabilitiesOrSoftware);
     }
 };
 

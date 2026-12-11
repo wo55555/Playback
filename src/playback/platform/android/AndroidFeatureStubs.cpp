@@ -3,7 +3,6 @@
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
-#include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
@@ -103,12 +102,6 @@ void FfmpegVideoWriter::requestCancel() {}
 void FfmpegVideoWriter::wait() {}
 
 FrameWriterStatus FfmpegVideoWriter::status() const { return {}; }
-
-// --- EncoderDetection.h ---
-
-void startEncoderDetection() {}
-
-void stopEncoderDetection() {}
 
 } // namespace playback::exporting
 

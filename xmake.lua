@@ -401,6 +401,7 @@ local playback_core_files = {
     "src/playback/state/editing/commands/WeatherCommands.cpp",
     "src/playback/exporting/EcoModeJournal.cpp",
     "src/playback/exporting/EncoderCatalog.cpp",
+    "src/playback/exporting/EncoderDetection.cpp",
     "src/playback/exporting/ExportCoordinator.cpp",
     "src/playback/exporting/ExportEstimate.cpp",
     "src/playback/exporting/ExportKeyframeApplier.cpp",
@@ -521,7 +522,6 @@ target("playback")
         -- src/playback/platform/android/ + cross-platform abstractions in Phase 4 implementation.
         local windows_only_files = {
             "src/playback/utils/FfmpegProcess.cpp",
-            "src/playback/exporting/EncoderDetection.cpp",
             "src/playback/exporting/OfflineRenderTimeHooks.cpp",
             "src/playback/exporting/OfflineRenderPlatformPort.cpp",
             "src/playback/exporting/ExportDriverPlatformPort.cpp",
