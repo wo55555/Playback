@@ -2,13 +2,16 @@
 #include "playback/audio/ExportAudioWav.h"
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioMixer.h"
+#include "playback/audio/ExternalAudioPreview.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/exporting/EcoModeJournal.h"
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
+#include "playback/ports/PcmAudioOutput.h"
 #include "playback/ports/ProcessIdentity.h"
 #include "playback/ports/ProcessRunner.h"
+#include "playback/state/editing/models/EditorStateExt.h"
 #include "playback/state/editing/models/Track.h"
 #include "playback/visuals/FrameCaptureTypes.h"
 
@@ -42,10 +45,14 @@ using audio::exportcap::WavWriter;
 using audio::exportmux::muxAudioIntoVideo;
 using audio::external::AudioLoadState;
 using audio::external::DecodedAudioAsset;
+using audio::external::getOrRequestAudioAsset;
 using audio::external::loadAudioFileSync;
 using audio::external::mixExternalAudioForExport;
 using audio::external::setFfmpegSearchDirectory;
 using audio::external::shutdownAudioCache;
+using audio::external::shutdownPreview;
+using audio::external::stopPreview;
+using audio::external::updatePreview;
 using exporting::AudioCodec;
 using exporting::clearEcoModeJournal;
 using exporting::CompiledExportPlan;
@@ -66,6 +73,7 @@ using exporting::stopEncoderDetection;
 using exporting::writeEcoModeJournal;
 using state::editing::model::AudioClip;
 using state::editing::model::AudioTrack;
+using state::editing::model::EditorStateExt;
 using testing::ScopedTempDir;
 using testing::fakes::FakePlatformHost;
 using testing::fakes::ScopedFakePlatformHost;
@@ -661,6 +669,242 @@ TEST(ProcessExportCoreTest, ExternalAudioCacheDecodesWavAndFfmpegPipeAndMixes) {
     ASSERT_TRUE(mixExternalAudioForExport(plan, {track}, wavPath, mixedPath));
     ASSERT_TRUE(std::filesystem::is_regular_file(mixedPath));
     EXPECT_GT(std::filesystem::file_size(mixedPath), std::uintmax_t{44});
+}
+
+class ScopedPcmAudioOutputGuard {
+public:
+    explicit ScopedPcmAudioOutputGuard(ports::IPcmAudioOutput* output) noexcept
+    : mPrevious(ports::tryPcmAudioOutput()) {
+        shutdownPreview();
+        ports::setPcmAudioOutput(output);
+    }
+
+    ~ScopedPcmAudioOutputGuard() {
+        shutdownPreview();
+        ports::setPcmAudioOutput(mPrevious);
+        shutdownAudioCache();
+    }
+
+    ScopedPcmAudioOutputGuard(ScopedPcmAudioOutputGuard const&)            = delete;
+    ScopedPcmAudioOutputGuard& operator=(ScopedPcmAudioOutputGuard const&) = delete;
+
+private:
+    ports::IPcmAudioOutput* mPrevious{nullptr};
+};
+
+class FakePcmAudioOutput final : public ports::IPcmAudioOutput {
+public:
+    [[nodiscard]] bool isOpen() const noexcept override { return mOpen; }
+
+    [[nodiscard]] bool open(ports::PcmAudioSpec const& spec) override {
+        lastSpec    = spec;
+        bufferCount = spec.bufferCount;
+        inFlight    = 0;
+        mOpen       = true;
+        ++openCount;
+        return true;
+    }
+
+    void close() override {
+        if (mOpen) {
+            mOpen    = false;
+            inFlight = 0;
+            ++closeCount;
+        }
+    }
+
+    void reset() override {
+        ++resetCount;
+        inFlight = 0;
+    }
+
+    void reclaimCompleted() override {}
+
+    [[nodiscard]] std::size_t inFlightCount() const noexcept override { return inFlight; }
+
+    [[nodiscard]] std::size_t availableSlotCount() const noexcept override {
+        if (!mOpen || inFlight >= bufferCount) {
+            return 0;
+        }
+        return bufferCount - inFlight;
+    }
+
+    [[nodiscard]] bool submitBuffer(int16_t const* pcmInterleaved, std::size_t sampleCount) override {
+        ++submitCount;
+        if (!mOpen || inFlight >= bufferCount) {
+            return false;
+        }
+        if (failOnSubmitCall != 0 && submitCount == failOnSubmitCall) {
+            return false;
+        }
+        ++inFlight;
+        submittedBuffers.emplace_back(pcmInterleaved, pcmInterleaved + sampleCount);
+        return true;
+    }
+
+    void completeBuffers(std::size_t count) noexcept { inFlight = (count >= inFlight) ? 0 : (inFlight - count); }
+
+    ports::PcmAudioSpec               lastSpec{};
+    int                               openCount{0};
+    int                               resetCount{0};
+    int                               closeCount{0};
+    int                               submitCount{0};
+    int                               failOnSubmitCall{0};
+    std::size_t                       inFlight{0};
+    std::size_t                       bufferCount{0};
+    std::vector<std::vector<int16_t>> submittedBuffers;
+
+private:
+    bool mOpen{false};
+};
+
+bool writeConstantStereoWav(
+    std::filesystem::path const& path,
+    std::size_t                  frameCount,
+    float                        leftValue,
+    float                        rightValue
+) {
+    WavWriter writer;
+    if (!writer.open(path, 2u)) {
+        return false;
+    }
+    std::vector<float> samples(frameCount * 2u);
+    for (std::size_t i = 0; i < frameCount; ++i) {
+        samples[i * 2u]      = leftValue;
+        samples[i * 2u + 1u] = rightValue;
+    }
+    writer.append(samples.data(), samples.size());
+    writer.finalize();
+    return true;
+}
+
+bool waitForAudioAssetReady(std::string const& utf8Path, std::chrono::milliseconds timeout) {
+    auto const deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto const asset = getOrRequestAudioAsset(utf8Path);
+        if (asset && asset->state == AudioLoadState::Ready) {
+            return true;
+        }
+        if (asset && asset->state == AudioLoadState::Failed) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    auto const asset = getOrRequestAudioAsset(utf8Path);
+    return asset && asset->state == AudioLoadState::Ready;
+}
+
+EditorStateExt makeExternalAudioPreviewProject(std::string const& wavUtf8Path, double clipDurationSeconds) {
+    EditorStateExt project{};
+    project.totalTicks = 200;
+
+    AudioTrack track{};
+    track.id      = "preview-track-1";
+    track.enabled = true;
+    track.muted   = false;
+    track.volume  = 1.0f;
+
+    AudioClip clip{};
+    clip.id              = "preview-clip-1";
+    clip.filePath        = wavUtf8Path;
+    clip.startTick       = 0;
+    clip.durationSeconds = clipDurationSeconds;
+    clip.volume          = 1.0f;
+    clip.muted           = false;
+
+    track.clips.push_back(std::move(clip));
+    project.audioTracks.push_back(std::move(track));
+    return project;
+}
+
+TEST(ProcessExportCoreTest, ExternalAudioPreviewMixesWavAndReanchorsOnDrift) {
+    ScopedTempDir          tempDir("playback_external_preview_mix_");
+    FakePlatformHost       host(tempDir.path());
+    ScopedFakePlatformHost hostGuard(host);
+    ScopedCoreTeardown     teardown;
+
+    constexpr std::size_t wavFrames = 48000u; // 1.0s at 48 kHz
+    auto const            wavPath   = tempDir.child("preview_tone.wav");
+    ASSERT_TRUE(writeConstantStereoWav(wavPath, wavFrames, 0.5f, -0.5f));
+
+    std::string const wavUtf8 = core::util::pathToUtf8(wavPath);
+    ASSERT_TRUE(waitForAudioAssetReady(wavUtf8, std::chrono::milliseconds(2000)));
+
+    auto const project = makeExternalAudioPreviewProject(wavUtf8, 1.0);
+
+    FakePcmAudioOutput        fakeOutput;
+    ScopedPcmAudioOutputGuard outputGuard(&fakeOutput);
+
+    updatePreview(project, 0.0L, true, false, false, 1.0f, false);
+
+    EXPECT_TRUE(fakeOutput.isOpen());
+    EXPECT_EQ(fakeOutput.openCount, 1);
+    EXPECT_EQ(fakeOutput.lastSpec.sampleRate, 48000u);
+    EXPECT_EQ(fakeOutput.lastSpec.channels, 2u);
+    EXPECT_EQ(fakeOutput.lastSpec.bitsPerSample, 16u);
+    EXPECT_EQ(fakeOutput.bufferCount, std::size_t{4});
+    EXPECT_EQ(fakeOutput.inFlight, std::size_t{4});
+    ASSERT_EQ(fakeOutput.submittedBuffers.size(), std::size_t{4});
+
+    for (auto const& buffer : fakeOutput.submittedBuffers) {
+        ASSERT_EQ(buffer.size(), std::size_t{960u * 2u});
+        for (std::size_t f = 0; f < 960u; ++f) {
+            EXPECT_GT(buffer[f * 2u], int16_t{0});
+            EXPECT_LT(buffer[f * 2u + 1u], int16_t{0});
+        }
+    }
+
+    int const resetCountAfterAnchor = fakeOutput.resetCount;
+    fakeOutput.completeBuffers(1);
+    updatePreview(project, 0.4L, true, false, false, 1.0f, false);
+
+    EXPECT_EQ(fakeOutput.resetCount, resetCountAfterAnchor);
+    EXPECT_EQ(fakeOutput.submittedBuffers.size(), std::size_t{5});
+    EXPECT_EQ(fakeOutput.inFlight, std::size_t{4});
+
+    updatePreview(project, 10.4L, true, false, false, 1.0f, false);
+
+    EXPECT_EQ(fakeOutput.resetCount, resetCountAfterAnchor + 1);
+    EXPECT_EQ(fakeOutput.submittedBuffers.size(), std::size_t{9});
+    EXPECT_EQ(fakeOutput.inFlight, std::size_t{4});
+
+    int const resetCountBeforeStop = fakeOutput.resetCount;
+    stopPreview();
+    EXPECT_EQ(fakeOutput.resetCount, resetCountBeforeStop + 1);
+    EXPECT_EQ(fakeOutput.inFlight, std::size_t{0});
+
+    shutdownPreview();
+    EXPECT_EQ(fakeOutput.closeCount, 1);
+    EXPECT_FALSE(fakeOutput.isOpen());
+}
+
+TEST(ProcessExportCoreTest, ExternalAudioPreviewClosesDeviceOnSubmitFailure) {
+    ScopedTempDir          tempDir("playback_external_preview_fail_");
+    FakePlatformHost       host(tempDir.path());
+    ScopedFakePlatformHost hostGuard(host);
+    ScopedCoreTeardown     teardown;
+
+    constexpr std::size_t wavFrames = 4800u; // 0.1s at 48 kHz
+    auto const            wavPath   = tempDir.child("preview_short.wav");
+    ASSERT_TRUE(writeConstantStereoWav(wavPath, wavFrames, 0.5f, -0.5f));
+
+    std::string const wavUtf8 = core::util::pathToUtf8(wavPath);
+    ASSERT_TRUE(waitForAudioAssetReady(wavUtf8, std::chrono::milliseconds(2000)));
+
+    auto const project = makeExternalAudioPreviewProject(wavUtf8, 0.1);
+
+    FakePcmAudioOutput fakeOutput;
+    fakeOutput.failOnSubmitCall = 2;
+    ScopedPcmAudioOutputGuard outputGuard(&fakeOutput);
+
+    updatePreview(project, 0.0L, true, false, false, 1.0f, false);
+
+    EXPECT_EQ(fakeOutput.openCount, 1);
+    EXPECT_EQ(fakeOutput.submitCount, 2);
+    EXPECT_EQ(fakeOutput.submittedBuffers.size(), std::size_t{1});
+    EXPECT_EQ(fakeOutput.closeCount, 1);
+    EXPECT_FALSE(fakeOutput.isOpen());
+    EXPECT_EQ(fakeOutput.inFlight, std::size_t{0});
 }
 
 } // namespace
