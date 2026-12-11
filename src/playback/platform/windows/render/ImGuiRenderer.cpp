@@ -19,7 +19,9 @@
 #include "playback/state/recording/RecordingViewModel.h"
 #include "playback/ui/foundation/Context.h"
 #include "playback/ui/foundation/UiFontLoader.h"
+#include "playback/visuals/CaptureArbitrator.h"
 #include "playback/visuals/ReplayThumbnail.h"
+#include "playback/visuals/ThumbnailCacheIndex.h"
 
 
 #include "imgui.h"
@@ -171,10 +173,7 @@ void applyReplayUIScale(float displayHeight) {
     style.FontScaleMain = ui::calculateReplayUIScale(ui::currentUiScaleTier(), displayHeight);
 }
 
-constexpr auto     SwapChainReplacementDelay = std::chrono::milliseconds(500);
-constexpr size_t   ThumbnailTextureLimit     = 64;
-constexpr UINT64   ThumbnailMemoryBudget     = 64ull * 1024 * 1024;
-constexpr unsigned ThumbnailUploadsPerFrame  = 2;
+constexpr auto SwapChainReplacementDelay = std::chrono::milliseconds(500);
 
 bool waitForFence(UINT64 val, ComPtr<ID3D12Fence> const& fence, HANDLE event) {
     if (val == 0 || !fence || !event) return true;
@@ -239,10 +238,15 @@ struct ImGuiRenderer::Impl {
     D3D12FrameTapBackend                    d3d12FrameTap{frameTap};
     std::mutex                              captureMutex;
     std::optional<visuals::FrameTapSession> captureSession;
+    visuals::CaptureArbitrator              captureArbitrator;
     uint32_t                                exportCaptureCapacity{};
     uint32_t                                exportCaptureDownsample{1};
     std::optional<uint32_t>                 exportCaptureAlphaKey;
     uint32_t                                exportCaptureReopenCapacity{};
+
+    void syncCaptureArbitratorLocked() noexcept {
+        captureArbitrator.setExportActive(exportCaptureCapacity != 0 || exportCaptureReopenCapacity != 0);
+    }
     EditorContext*               editorContext{};
     playback::app::PlaybackUiHost uiHost;
     // Set by renderInternal (render thread) so the D3D11/D3D12 draw paths below see it.
@@ -335,29 +339,26 @@ struct ImGuiRenderer::Impl {
     };
     std::unordered_map<std::string, D3D12ThumbnailTexture> d3d12ThumbnailTextures;
 
-    struct ThumbnailStamp {
-        std::filesystem::file_time_type modified{};
-        std::uintmax_t                  size{};
-
-        bool operator==(ThumbnailStamp const&) const = default;
-    };
-    using ThumbnailStamps = std::unordered_map<std::string, ThumbnailStamp>;
-
-    static ThumbnailStamps thumbnailStamps(playback::state::ReplayBrowserSnapshot const* snapshot) {
-        ThumbnailStamps stamps;
+    static visuals::ThumbnailStampMap thumbnailStamps(playback::state::ReplayBrowserSnapshot const* snapshot) {
+        visuals::ThumbnailStampMap stamps;
         if (!snapshot) return stamps;
         for (auto const& replay : snapshot->replays) {
-            stamps.emplace(replay.path.generic_string(), ThumbnailStamp{replay.lastModified, replay.fileSize});
+            stamps.emplace(
+                replay.path.generic_string(),
+                visuals::ThumbnailStamp{
+                    static_cast<int64_t>(replay.lastModified.time_since_epoch().count()),
+                    static_cast<uint64_t>(replay.fileSize)
+                }
+            );
         }
         return stamps;
     }
 
-    ThumbnailStamps                browserThumbnailStamps;
+    visuals::ThumbnailStampMap     browserThumbnailStamps;
     std::uint64_t                  browserSnapshotRevision{};
     bool                           browserVisible{};
     visuals::ReplayThumbnailLoader thumbnailLoader;
-    uint64_t                       thumbnailFrame{};
-    unsigned                       thumbnailUploads{};
+    visuals::ThumbnailFrameBudget  thumbnailBudget;
 
     bool thumbnailComplete(D3D11ThumbnailTexture const& texture) const {
         return !texture.lastUseQuery
@@ -392,46 +393,35 @@ struct ImGuiRenderer::Impl {
     }
 
     bool makeD3D11ThumbnailRoom(UINT64 bytes) {
-        if (bytes > ThumbnailMemoryBudget) return false;
-        UINT64 used{};
-        for (auto const& [_, texture] : d3d11ThumbnailTextures) used += texture.bytes;
-        while (d3d11ThumbnailTextures.size() >= ThumbnailTextureLimit || used > ThumbnailMemoryBudget - bytes) {
-            auto oldest = d3d11ThumbnailTextures.end();
-            for (auto it = d3d11ThumbnailTextures.begin(); it != d3d11ThumbnailTextures.end(); ++it) {
-                auto const& texture = it->second;
-                if (texture.lastUsedFrame + 1 >= thumbnailFrame || !thumbnailComplete(texture)) continue;
-                if (oldest == d3d11ThumbnailTextures.end() || texture.lastUsedFrame < oldest->second.lastUsedFrame) {
-                    oldest = it;
-                }
-            }
-            if (oldest == d3d11ThumbnailTextures.end()) return false;
-            used -= oldest->second.bytes;
-            d3d11ThumbnailTextures.erase(oldest);
-        }
-        return true;
+        return visuals::makeThumbnailCacheRoom(
+            d3d11ThumbnailTextures,
+            bytes,
+            thumbnailBudget.currentFrame,
+            visuals::ThumbnailCacheLimits{},
+            [](D3D11ThumbnailTexture const& texture) { return texture.bytes; },
+            [](D3D11ThumbnailTexture const& texture) { return texture.lastUsedFrame; },
+            [this](D3D11ThumbnailTexture const& texture) { return thumbnailComplete(texture); },
+            [this](auto it) { d3d11ThumbnailTextures.erase(it); }
+        );
     }
 
     bool makeD3D12ThumbnailRoom(UINT64 bytes) {
-        if (bytes > ThumbnailMemoryBudget || !fence || unfenced) return false;
+        if (bytes > visuals::kThumbnailMemoryBudget || !fence || unfenced) return false;
         auto const completed = fence->GetCompletedValue();
         if (completed == UINT64_MAX) return false;
-        UINT64 used{};
-        for (auto const& [_, texture] : d3d12ThumbnailTextures) used += texture.bytes;
-        while (d3d12ThumbnailTextures.size() >= ThumbnailTextureLimit || used > ThumbnailMemoryBudget - bytes) {
-            auto oldest = d3d12ThumbnailTextures.end();
-            for (auto it = d3d12ThumbnailTextures.begin(); it != d3d12ThumbnailTextures.end(); ++it) {
-                auto const& texture = it->second;
-                if (texture.lastUsedFrame + 1 >= thumbnailFrame || texture.lastUseFence > completed) continue;
-                if (oldest == d3d12ThumbnailTextures.end() || texture.lastUsedFrame < oldest->second.lastUsedFrame) {
-                    oldest = it;
-                }
+        return visuals::makeThumbnailCacheRoom(
+            d3d12ThumbnailTextures,
+            bytes,
+            thumbnailBudget.currentFrame,
+            visuals::ThumbnailCacheLimits{},
+            [](D3D12ThumbnailTexture const& texture) { return texture.bytes; },
+            [](D3D12ThumbnailTexture const& texture) { return texture.lastUsedFrame; },
+            [completed](D3D12ThumbnailTexture const& texture) { return texture.lastUseFence <= completed; },
+            [this](auto it) {
+                freeSrv(srvUsed, srvHeap.Get(), srvDescSize, it->second.srvCpu);
+                d3d12ThumbnailTextures.erase(it);
             }
-            if (oldest == d3d12ThumbnailTextures.end()) return false;
-            used -= oldest->second.bytes;
-            freeSrv(srvUsed, srvHeap.Get(), srvDescSize, oldest->second.srvCpu);
-            d3d12ThumbnailTextures.erase(oldest);
-        }
-        return true;
+        );
     }
 
     void drawOverlayUiFrame(
@@ -470,8 +460,7 @@ struct ImGuiRenderer::Impl {
     }
 
     void beginThumbnailFrame() {
-        ++thumbnailFrame;
-        thumbnailUploads = 0;
+        thumbnailBudget.beginFrame();
         collectThumbnailTextures();
         thumbnailLoader.beginFrame();
     }
@@ -484,24 +473,15 @@ struct ImGuiRenderer::Impl {
     }
 
     // A new snapshot only drops thumbnails whose replay file vanished or changed, so deleting one keeps the rest.
-    void retainBrowserThumbnailTextures(ThumbnailStamps const& stamps) {
-        auto const unchanged = [&](std::string const& key) {
-            auto const before = browserThumbnailStamps.find(key);
-            auto const after  = stamps.find(key);
-            return before != browserThumbnailStamps.end() && after != stamps.end() && before->second == after->second;
-        };
+    void retainBrowserThumbnailTextures(visuals::ThumbnailStampMap const& stamps) {
         for (auto& [key, texture] : d3d12ThumbnailTextures) {
-            if (!unchanged(key)) texture.stale = true;
+            if (!visuals::isThumbnailStampUnchanged(browserThumbnailStamps, stamps, key)) texture.stale = true;
         }
         for (auto& [key, texture] : d3d11ThumbnailTextures) {
-            if (!unchanged(key)) texture.stale = true;
+            if (!visuals::isThumbnailStampUnchanged(browserThumbnailStamps, stamps, key)) texture.stale = true;
         }
         // Pending or decoded pixels may belong to a file that changed under the same path.
-        bool const rewritten = std::any_of(stamps.begin(), stamps.end(), [&](auto const& entry) {
-            auto const before = browserThumbnailStamps.find(entry.first);
-            return before != browserThumbnailStamps.end() && before->second != entry.second;
-        });
-        if (rewritten) thumbnailLoader.reset();
+        if (visuals::hasRewrittenThumbnailStamp(browserThumbnailStamps, stamps)) thumbnailLoader.reset();
         collectThumbnailTextures();
     }
 
@@ -847,7 +827,7 @@ struct ImGuiRenderer::Impl {
 
         ComPtr<ID3D11Query> thumbnailQuery;
         if (std::ranges::any_of(d3d11ThumbnailTextures, [this](auto const& entry) {
-                return entry.second.lastUsedFrame == thumbnailFrame;
+                return entry.second.lastUsedFrame == thumbnailBudget.currentFrame;
             })) {
             D3D11_QUERY_DESC queryDesc{D3D11_QUERY_EVENT, 0};
             if (FAILED(d3d11Device->CreateQuery(&queryDesc, &thumbnailQuery))) return false;
@@ -874,7 +854,7 @@ struct ImGuiRenderer::Impl {
         if (thumbnailQuery) {
             d3d11Context->End(thumbnailQuery.Get());
             for (auto& [_, texture] : d3d11ThumbnailTextures) {
-                if (texture.lastUsedFrame == thumbnailFrame) texture.lastUseQuery = thumbnailQuery;
+                if (texture.lastUsedFrame == thumbnailBudget.currentFrame) texture.lastUseQuery = thumbnailQuery;
             }
         }
         if (exportFrame) presentExportSurface();
@@ -1099,6 +1079,7 @@ struct ImGuiRenderer::Impl {
         captureSession              = session;
         exportCaptureCapacity       = exportCaptureReopenCapacity;
         exportCaptureReopenCapacity = 0;
+        syncCaptureArbitratorLocked();
         ports::logDebug("Export frame capture reopened after the renderer rebuild");
     }
 
@@ -1131,6 +1112,7 @@ struct ImGuiRenderer::Impl {
                 frameTap.close(*captureSession);
                 captureSession.reset();
             }
+            syncCaptureArbitratorLocked();
         }
         shutdownD3D11(frameTapError, frameTapMessage);
         if (hadRenderer && exporting::isOfflineRenderActivityActive()) {
@@ -1209,13 +1191,14 @@ struct ImGuiRenderer::Impl {
                    uploadHeap{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
         auto const textureBytes = device->GetResourceAllocationInfo(0, 1, &texDesc).SizeInBytes;
         auto const uploadBytes  = device->GetResourceAllocationInfo(0, 1, &uploadDesc).SizeInBytes;
-        if (textureBytes > ThumbnailMemoryBudget || uploadBytes > ThumbnailMemoryBudget - textureBytes
+        if (textureBytes > visuals::kThumbnailMemoryBudget
+            || uploadBytes > visuals::kThumbnailMemoryBudget - textureBytes
             || !makeD3D12ThumbnailRoom(textureBytes + uploadBytes))
             return nullptr;
         D3D12ThumbnailTexture tex;
         tex.bytes         = textureBytes + uploadBytes;
         tex.uploadBytes   = uploadBytes;
-        tex.lastUsedFrame = thumbnailFrame;
+        tex.lastUsedFrame = thumbnailBudget.currentFrame;
         if (FAILED(device->CreateCommittedResource(
                 &defaultHeap,
                 D3D12_HEAP_FLAG_NONE,
@@ -1337,7 +1320,7 @@ void ImGuiRenderer::setViewModels(
 void ImGuiRenderer::requestReplayThumbnailCapture() {
     std::scoped_lock lock(mImpl->captureMutex);
     // Thumbnails and export share one frame tap session, so a thumbnail must never displace a running export.
-    if (mImpl->exportCaptureCapacity != 0 || mImpl->exportCaptureReopenCapacity != 0) return;
+    if (!mImpl->captureArbitrator.canStartThumbnail()) return;
     if (mImpl->captureSession) {
         mImpl->frameTap.cancel(*mImpl->captureSession);
         mImpl->frameTap.close(*mImpl->captureSession);
@@ -1359,7 +1342,7 @@ bool ImGuiRenderer::saveReplayThumbnail(std::filesystem::path const& output) {
     {
         std::scoped_lock lock(mImpl->captureMutex);
         // The session would belong to a running export, whose frames must not be consumed or closed here.
-        if (mImpl->exportCaptureCapacity != 0 || mImpl->exportCaptureReopenCapacity != 0) return false;
+        if (!mImpl->captureArbitrator.canSaveThumbnail()) return false;
         session = mImpl->captureSession;
     }
     if (!session) return false;
@@ -1380,6 +1363,7 @@ bool ImGuiRenderer::openExportCapture(uint32_t capacity, uint32_t downsample, st
     mImpl->exportCaptureCapacity       = 0;
     mImpl->exportCaptureDownsample     = 1;
     mImpl->exportCaptureAlphaKey.reset();
+    mImpl->syncCaptureArbitratorLocked();
     if (mImpl->captureSession) {
         mImpl->frameTap.cancel(*mImpl->captureSession);
         mImpl->frameTap.close(*mImpl->captureSession);
@@ -1392,6 +1376,7 @@ bool ImGuiRenderer::openExportCapture(uint32_t capacity, uint32_t downsample, st
     mImpl->exportCaptureCapacity   = capacity;
     mImpl->exportCaptureDownsample = downsample;
     mImpl->exportCaptureAlphaKey   = alphaKey;
+    mImpl->syncCaptureArbitratorLocked();
     return true;
 }
 
@@ -1401,6 +1386,7 @@ void ImGuiRenderer::closeExportCapture() {
     mImpl->exportCaptureCapacity       = 0;
     mImpl->exportCaptureDownsample     = 1;
     mImpl->exportCaptureAlphaKey.reset();
+    mImpl->syncCaptureArbitratorLocked();
     if (!mImpl->captureSession) return;
     mImpl->frameTap.cancel(*mImpl->captureSession);
     mImpl->frameTap.close(*mImpl->captureSession);
@@ -1445,20 +1431,20 @@ void* ImGuiRenderer::acquireReplayThumbnailTexture(std::filesystem::path const& 
     auto  found  = p.d3d11ThumbnailTextures.find(keyStr);
     if (found != p.d3d11ThumbnailTextures.end()) {
         if (found->second.stale) return nullptr;
-        found->second.lastUsedFrame = p.thumbnailFrame;
+        found->second.lastUsedFrame = p.thumbnailBudget.currentFrame;
         return found->second.srv.Get();
     }
     auto found12 = p.d3d12ThumbnailTextures.find(keyStr);
     if (found12 != p.d3d12ThumbnailTextures.end()) {
         if (found12->second.stale || p.renderingDisabled) return nullptr;
-        found12->second.lastUsedFrame = p.thumbnailFrame;
+        found12->second.lastUsedFrame = p.thumbnailBudget.currentFrame;
         return reinterpret_cast<void*>(found12->second.srvGpu.ptr);
     }
-    if (p.thumbnailUploads >= ThumbnailUploadsPerFrame) return nullptr;
+    if (!p.thumbnailBudget.canUpload()) return nullptr;
     auto const decoded = p.thumbnailLoader.request(path);
     if (!decoded || decoded->rgba.empty()) return nullptr;
     auto const& pixels = *decoded;
-    ++p.thumbnailUploads;
+    p.thumbnailBudget.recordUpload();
     if (p.d3d11Device) {
         auto const bytes = static_cast<UINT64>(pixels.rgba.size());
         if (!p.makeD3D11ThumbnailRoom(bytes)) return nullptr;
@@ -1476,7 +1462,7 @@ void* ImGuiRenderer::acquireReplayThumbnailTexture(std::filesystem::path const& 
         data.SysMemPitch = pixels.width * 4;
         Impl::D3D11ThumbnailTexture texture;
         texture.bytes         = bytes;
-        texture.lastUsedFrame = p.thumbnailFrame;
+        texture.lastUsedFrame = p.thumbnailBudget.currentFrame;
         if (FAILED(p.d3d11Device->CreateTexture2D(&desc, &data, &texture.texture))
             || FAILED(p.d3d11Device->CreateShaderResourceView(texture.texture.Get(), nullptr, &texture.srv)))
             return nullptr;
@@ -1850,7 +1836,7 @@ bool ImGuiRenderer::renderInternal(
     f.fenceValue        = fv;
     p.frameFences[slot] = fv;
     for (auto& [_, texture] : p.d3d12ThumbnailTextures) {
-        if (texture.lastUsedFrame == p.thumbnailFrame) texture.lastUseFence = fv;
+        if (texture.lastUsedFrame == p.thumbnailBudget.currentFrame) texture.lastUseFence = fv;
     }
     if (frameTapSubmitted) p.d3d12FrameTap.submitted(p.fence.Get(), fv);
     if (surfaceUi) p.presentExportSurface();
