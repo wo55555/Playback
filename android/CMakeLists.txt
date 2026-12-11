@@ -343,6 +343,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/ui/RecordingHudModel.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/SettingsSchema.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/ui/TouchDisambiguator.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/ui/UiFontPlan.cpp"
     "${PLAYBACK_ROOT}/src/playback/integration/CompatApi.cpp"
     "${PLAYBACK_ROOT}/src/playback/integration/ModDataRegistry.cpp"
     "${PLAYBACK_ROOT}/src/playback/io/ReplayLibrary.cpp"

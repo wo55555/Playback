@@ -358,6 +358,7 @@ local playback_core_files = {
     "src/playback/core/ui/RecordingHudModel.cpp",
     "src/playback/core/ui/SettingsSchema.cpp",
     "src/playback/core/ui/TouchDisambiguator.cpp",
+    "src/playback/core/ui/UiFontPlan.cpp",
     "src/playback/integration/CompatApi.cpp",
     "src/playback/integration/ModDataRegistry.cpp",
     "src/playback/io/ReplayLibrary.cpp",
