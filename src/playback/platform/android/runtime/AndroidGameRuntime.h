@@ -2,6 +2,7 @@
 
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
+#include "playback/platform/android/runtime/AndroidWeatherPin.h"
 #include "playback/platform/android/runtime/LocalDimensionReadLatch.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/state/EditorState.h"
@@ -160,8 +161,9 @@ public:
     void setSimPaused(bool paused);
     void setSimTimeScale(float scale);
 
-    // Replay environment. pinWeather stays the port default (later slice).
+    // Replay environment. pinWeather writes the overworld rain and lightning targets only.
     void                  applyWorldTime(int32_t ticks);
+    void                  pinWeather(float rain, float lightning, float fog);
     [[nodiscard]] int32_t readLocalDimensionId() const noexcept;
     // True only after readLocalDimensionId has returned >= 0 once in the current world session.
     [[nodiscard]] bool    hasObservedLocalDimension() const noexcept;
@@ -211,6 +213,8 @@ private:
 
     void enqueueGameTask(std::function<void(void* ci)> fn);
     void drainGameTasks(void* ci);
+    // Game thread only. Reads the WeakRef sret and discards it; the control block is not released.
+    void        pinWeatherOnGameThread(void* level, float rain, float lightning) noexcept;
     void pollTopScreenName(void* ci);
     void        refreshReplayEnvironment(void* ci) noexcept;
     void captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
@@ -288,6 +292,7 @@ private:
     std::atomic<bool>            mLoggedFirstInjectSubChunk{false};
     std::atomic<bool>            mLoggedFirstSubChunkReqBytes{false};
     std::atomic<bool>            mLoggedWorldTimeUnresolved{false};
+    std::atomic<bool>            mLoggedWeatherPinUnresolved{false};
     std::atomic<bool>            mLoggedDimensionId{false};
     std::atomic<bool>            mLoggedDimensionProbe{false};
     // Game-thread only. First Actor base address logged per world entry, and the last update tick a

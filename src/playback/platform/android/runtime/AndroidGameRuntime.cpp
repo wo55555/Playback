@@ -1820,10 +1820,80 @@ void AndroidGameRuntime::applyWorldTime(int32_t ticks) {
             if (isCodePtrInImage(slotFn, a)) fn = slotFn;
         }
         if (fn == 0 && isCodePtrInImage(a.levelSetTimeVa, a)) fn = a.levelSetTimeVa;
-        if (fn != 0) {
-            reinterpret_cast<LevelSetTimeFn>(stripTag(fn))(level, ticks);
-        }
+        if (fn == 0) return;
+
+        // setTime dereferences the time manager and is not null-safe. An unresolved offset, or a
+        // null pointer at ClientLevel+levelTimeManagerOff, skips the call.
+        if (!timeManagerReady(level, a.levelTimeManagerOff)) return;
+        reinterpret_cast<LevelSetTimeFn>(stripTag(fn))(level, ticks);
     });
+}
+
+void AndroidGameRuntime::pinWeather(float rain, float lightning, float /*fog*/) {
+    // The fog float is ignored: the renderer rewrites it every frame, so writing it fights the game.
+    enqueueGameTask([this, rain, lightning](void* ci) {
+        if (!isSanePtr(ci)) return;
+        AndroidGameAnchors const& a     = mDetourAnchors;
+        bool const                ready = a.clientLevelGetDimensionSlot >= 0 && a.dimensionWeatherOff >= 0
+                        && a.weatherRainTargetOff >= 0 && a.weatherLightningTargetOff >= 0
+                        && isCodePtrInImage(a.ciGetLevelVa, a) && a.ciGetLevelSlot >= 0;
+        if (!ready) {
+            if (!mLoggedWeatherPinUnresolved.exchange(true, std::memory_order_acq_rel)) {
+                ports::logWarn("AndroidGameRuntime: weather pin anchors unresolved; pinWeather disabled");
+            }
+            return;
+        }
+
+        uintptr_t       getLevel = a.ciGetLevelVa;
+        uintptr_t const ciVt     = readField<uintptr_t>(ci, 0);
+        if (isSaneAddr(ciVt) && stripTag(ciVt) == stripTag(a.vtableClientInstance)) {
+            uintptr_t const slotFn =
+                readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(ciVt)), a.ciGetLevelSlot * 8);
+            if (isCodePtrInImage(slotFn, a)) getLevel = slotFn;
+        }
+        void* level = reinterpret_cast<CiPtrFn>(stripTag(getLevel))(ci);
+        if (!isSanePtr(level)) return;
+        pinWeatherOnGameThread(level, rain, lightning);
+    });
+}
+
+void AndroidGameRuntime::pinWeatherOnGameThread(void* level, float rain, float lightning) noexcept {
+    if (!isSanePtr(level)) return;
+    AndroidGameAnchors const& a = mDetourAnchors;
+    if (a.clientLevelGetDimensionSlot < 0 || a.dimensionWeatherOff < 0 || a.weatherRainTargetOff < 0
+        || a.weatherLightningTargetOff < 0) {
+        return;
+    }
+
+    // Prefer the live ClientLevel slot. The resolved VA is the fallback when the vtable word is not
+    // a code pointer in the image (a relocated slot, or a test double).
+    uintptr_t       fn = 0;
+    uintptr_t const vt = readField<uintptr_t>(level, 0);
+    if (isSaneAddr(vt)) {
+        uintptr_t const slotFn =
+            readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(vt)), a.clientLevelGetDimensionSlot * 8);
+        if (isCodePtrInImage(slotFn, a)) fn = slotFn;
+    }
+    if (fn == 0 && isCodePtrInImage(a.clientLevelGetDimensionVa, a)) fn = a.clientLevelGetDimensionVa;
+    if (fn == 0) return;
+
+    // Non-trivial destructor so AAPCS64 returns the WeakRef through x8. The pin only reads the
+    // object pointer: releasing the control block would run the game's destructor and can free the
+    // Dimension out from under the renderer. The 16 bytes are discarded.
+    RawSharedPtr ref;
+    reinterpret_cast<GetDimensionFn>(stripTag(fn))(&ref, level, kOverworldDimensionType);
+    void* const dimension = ref.ptr;
+    ref.ptr               = nullptr;
+    ref.cntrl             = nullptr;
+    if (!isSanePtr(dimension)) return;
+    (void)pinWeatherTargets(
+        dimension,
+        a.dimensionWeatherOff,
+        a.weatherRainTargetOff,
+        a.weatherLightningTargetOff,
+        rain,
+        lightning
+    );
 }
 
 int32_t AndroidGameRuntime::readLocalDimensionId() const noexcept {

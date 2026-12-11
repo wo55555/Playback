@@ -84,6 +84,10 @@ void AndroidGameRuntimePort::setSimulationTimeScale(float speed) {
 
 void AndroidGameRuntimePort::applyWorldTime(int32_t ticks) { AndroidGameRuntime::instance().applyWorldTime(ticks); }
 
+void AndroidGameRuntimePort::pinWeather(float rain, float lightning, float fog) {
+    AndroidGameRuntime::instance().pinWeather(rain, lightning, fog);
+}
+
 bool AndroidGameRuntimePort::supportsDimensionReads() const noexcept {
     // Hooks existing is not the same as a readable id. Until the first successful read the
     // snapshot stays -1, and the replay backend must take the recorded id instead of tracking it.
