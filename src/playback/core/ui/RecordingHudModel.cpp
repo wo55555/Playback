@@ -48,6 +48,27 @@ std::string formatRecordedDuration(int ticks) {
     return buf;
 }
 
+std::string recordingStatusLabel(RecordUiState state, std::string_view pausedLabel, std::string_view recordingLabel) {
+    return std::string(state == RecordUiState::Paused ? pausedLabel : recordingLabel);
+}
+
+RecordingHudSnapshot buildRecordingHudSnapshot(RecordingHudInputs const& in) {
+    RecordingHudSnapshot snapshot{};
+    snapshot.recordState      = computeRecordUiState(in.replayOrExportActive, in.recordingActive, in.recordingPaused);
+    snapshot.indicatorPos     = in.indicatorPos;
+    snapshot.recordedTicks    = in.recordedTicks;
+    snapshot.thumbnailPending = in.thumbnailPending;
+    snapshot.statusText       = recordingStatusLabel(snapshot.recordState, in.pausedLabel, in.recordingLabel);
+    snapshot.timeText         = formatRecordedDuration(in.recordedTicks);
+    snapshot.wholeHudHidden   = in.wholeHudHidden;
+    snapshot.chatHidden       = in.chatHidden;
+    snapshot.bossBarHidden    = in.bossBarHidden;
+    snapshot.titleHidden      = in.titleHidden;
+    snapshot.scoreboardHidden = in.scoreboardHidden;
+    snapshot.actionBarHidden  = in.actionBarHidden;
+    return snapshot;
+}
+
 int64_t computeRecordingHudSignature(
     RecordUiState              state,
     RecordingIndicatorPosition pos,
