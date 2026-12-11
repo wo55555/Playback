@@ -630,6 +630,94 @@ TEST(EntityVisibilityDiffTest, DeduplicatesResolvedSetsAndInvalidates) {
     EXPECT_TRUE(diff.computeUpdate(vis, 3, lateResolver).has_value());
 }
 
+TEST(EntityVisibilityFilterTest, ClassifiesActorTypesAndProjectileFlags) {
+    EXPECT_TRUE(isProjectileActorType(kActorTypeProjectileFlag));
+    EXPECT_TRUE(isProjectileActorType(kActorTypeProjectileFlag | 80u));
+    EXPECT_TRUE(isProjectileActorType(kActorTypeFireworksRocket));
+    EXPECT_TRUE(isProjectileActorType(kActorTypeFishingHook));
+    EXPECT_TRUE(isProjectileActorType(kActorTypeEyeOfEnder));
+    EXPECT_FALSE(isProjectileActorType(kActorTypeItemEntity));
+    EXPECT_FALSE(isProjectileActorType(kActorTypeArmorStand));
+    EXPECT_FALSE(isProjectileActorType(0u));
+
+    EXPECT_EQ(
+        classifyEntityFilterCategory(true, kActorTypeItemEntity, kActorCategoryMonster),
+        EntityFilterCategory::Players
+    );
+    EXPECT_EQ(classifyEntityFilterCategory(false, kActorTypeItemEntity, 0u), EntityFilterCategory::ItemDrops);
+    EXPECT_EQ(classifyEntityFilterCategory(false, kActorTypeExperience, 0u), EntityFilterCategory::XpOrbs);
+    EXPECT_EQ(classifyEntityFilterCategory(false, kActorTypeFireworksRocket, 0u), EntityFilterCategory::Projectiles);
+    EXPECT_EQ(
+        classifyEntityFilterCategory(false, kActorTypeProjectileFlag | 82u, 0u),
+        EntityFilterCategory::Projectiles
+    );
+    EXPECT_EQ(
+        classifyEntityFilterCategory(false, kActorTypeArmorStand, kActorCategoryMonster | kActorCategoryMob),
+        EntityFilterCategory::Other
+    );
+    EXPECT_EQ(
+        classifyEntityFilterCategory(false, 33u, kActorCategoryMonster | kActorCategoryMob),
+        EntityFilterCategory::HostileMobs
+    );
+    EXPECT_EQ(classifyEntityFilterCategory(false, 12u, kActorCategoryMob), EntityFilterCategory::PassiveMobs);
+    EXPECT_EQ(classifyEntityFilterCategory(false, 61u, 0u), EntityFilterCategory::Other);
+}
+
+TEST(EntityVisibilityFilterTest, FiltersAnyActorAndCategoryHiddenFlags) {
+    EntityVisibilityState empty{};
+    EXPECT_FALSE(filtersAnyActor(empty));
+
+    EntityVisibilityState particlesOnly{};
+    particlesOnly.hideParticles = true;
+    EXPECT_FALSE(filtersAnyActor(particlesOnly));
+
+    EntityVisibilityState byUniqueId{};
+    byUniqueId.hiddenUniqueIds.insert(42);
+    EXPECT_TRUE(filtersAnyActor(byUniqueId));
+
+    EntityVisibilityState players{};
+    players.hidePlayers = true;
+    EXPECT_TRUE(filtersAnyActor(players));
+    EXPECT_TRUE(isEntityCategoryHidden(players, true, false, EntityFilterCategory::Players));
+    EXPECT_TRUE(isEntityCategoryHidden(players, true, true, EntityFilterCategory::Players));
+
+    EntityVisibilityState spectators{};
+    spectators.hideSpectators = true;
+    EXPECT_TRUE(filtersAnyActor(spectators));
+    EXPECT_FALSE(isEntityCategoryHidden(spectators, true, false, EntityFilterCategory::Players));
+    EXPECT_TRUE(isEntityCategoryHidden(spectators, true, true, EntityFilterCategory::Players));
+
+    EntityVisibilityState categories{};
+    categories.hideHostileMobs   = true;
+    categories.hideItemDrops     = true;
+    categories.hideOtherEntities = true;
+    EXPECT_TRUE(filtersAnyActor(categories));
+    EXPECT_TRUE(isEntityCategoryHidden(categories, false, false, EntityFilterCategory::HostileMobs));
+    EXPECT_FALSE(isEntityCategoryHidden(categories, false, false, EntityFilterCategory::PassiveMobs));
+    EXPECT_TRUE(isEntityCategoryHidden(categories, false, false, EntityFilterCategory::ItemDrops));
+    EXPECT_FALSE(isEntityCategoryHidden(categories, false, false, EntityFilterCategory::XpOrbs));
+    EXPECT_FALSE(isEntityCategoryHidden(categories, false, false, EntityFilterCategory::Projectiles));
+    EXPECT_TRUE(isEntityCategoryHidden(categories, false, false, EntityFilterCategory::Other));
+}
+
+TEST(EntityVisibilityFilterTest, FiltersEntitiesWithUniqueIdPrecedence) {
+    EntityVisibilityState state{};
+    state.hiddenUniqueIds.insert(1001);
+    state.hideSpectators  = true;
+    state.hideHostileMobs = true;
+
+    EXPECT_TRUE(isEntityFilteredOut(state, true, false, 1001, std::nullopt, std::nullopt));
+    EXPECT_FALSE(isEntityFilteredOut(state, true, false, 1002, std::nullopt, std::nullopt));
+    EXPECT_FALSE(isEntityFilteredOut(state, true, false, -1, std::nullopt, std::nullopt));
+    EXPECT_TRUE(isEntityFilteredOut(state, true, true, std::nullopt, std::nullopt, std::nullopt));
+
+    EXPECT_FALSE(isEntityFilteredOut(state, false, false, std::nullopt, std::nullopt, kActorCategoryMonster));
+    EXPECT_TRUE(isEntityFilteredOut(state, false, false, std::nullopt, 33u, kActorCategoryMonster));
+    EXPECT_FALSE(isEntityFilteredOut(state, false, false, std::nullopt, 12u, kActorCategoryMob));
+    EXPECT_FALSE(isEntityFilteredOut(state, false, false, std::nullopt, kActorTypeArmorStand, kActorCategoryMonster));
+    EXPECT_TRUE(isEntityFilteredOut(state, false, false, 1001, kActorTypeArmorStand, kActorCategoryMonster));
+}
+
 // --- ReplayWorldSpec & ReplayWorldLifecycle tests ---
 
 TEST(ReplayWorldSpecTest, GeneratesWorldIdsAndLevelDatHeader) {

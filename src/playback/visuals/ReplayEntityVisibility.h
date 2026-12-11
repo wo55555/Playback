@@ -2,8 +2,6 @@
 
 #include "playback/core/replay/EntityVisibilityDiff.h"
 
-#include <cstdint>
-
 class Actor;
 
 namespace playback::visuals {
@@ -24,15 +22,7 @@ void clearEntityVisibility();
 [[nodiscard]] bool isReplayEntityFilteredOut(Actor const& actor) noexcept;
 
 // The render filter category that decides whether an actor is drawn; spectators count as players.
-enum class EntityFilterCategory : uint8_t {
-    Players,
-    HostileMobs,
-    PassiveMobs,
-    ItemDrops,
-    XpOrbs,
-    Projectiles,
-    Other,
-};
+using EntityFilterCategory = core::replay::EntityFilterCategory;
 
 [[nodiscard]] EntityFilterCategory replayEntityFilterCategory(Actor const& actor);
 

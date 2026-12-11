@@ -4,9 +4,12 @@
 #include "playback/screen/RecordControlsHooks.h"
 #include "playback/visuals/ClientCameraCapture.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
+#include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 #include "playback/visuals/ReplayWorldEnvState.h"
+
+#include <utility>
 
 namespace playback::editor::graphics {
 
@@ -100,6 +103,25 @@ std::optional<keyframe::CameraRenderState> captureClientCamera() noexcept {
         0.0f,
         pose.fov > 1.0f ? pose.fov : 70.0f,
     };
+}
+
+// --- ReplayEntityVisibility.h ---
+
+void hookReplayEntityVisibility(bool enable) {
+    if (!enable) {
+        clearEntityVisibility();
+    }
+    platform::android::AndroidGameRuntime::instance().setEntityRenderHooksEnabled(enable);
+}
+
+void setEntityVisibility(EntityVisibilitySnapshot snapshot) {
+    platform::android::AndroidGameRuntime::instance().setEntityVisibility(std::move(snapshot));
+}
+
+void clearEntityVisibility() { platform::android::AndroidGameRuntime::instance().clearEntityVisibility(); }
+
+bool areReplayParticlesHidden() noexcept {
+    return platform::android::AndroidGameRuntime::instance().areReplayParticlesHidden();
 }
 
 // --- ReplayHudVisibility.h ---

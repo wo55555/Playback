@@ -28,7 +28,6 @@
 #include "mc/entity/components/ActorUniqueIDComponent.h"
 #include "mc/world/actor/Actor.h"
 #include "mc/world/actor/ActorCategory.h"
-#include "mc/world/actor/ActorType.h"
 
 #include <algorithm>
 #include <atomic>
@@ -54,40 +53,6 @@ std::atomic<std::shared_ptr<VisibilityState const>> gState;
 // Mirrors gState so the per-actor check can skip the shared_ptr load when nothing is hidden.
 std::atomic_bool gFiltersActors{false};
 std::atomic_bool gHideParticles{false};
-
-[[nodiscard]] bool filtersAnyActor(EntityVisibilitySnapshot const& s) {
-    return !s.hiddenUniqueIds.empty() || s.hidePlayers || s.hideSpectators || s.hideHostileMobs || s.hidePassiveMobs
-        || s.hideItemDrops || s.hideXpOrbs || s.hideProjectiles || s.hideOtherEntities;
-}
-
-[[nodiscard]] bool hasTypeFlag(uint32_t type, ActorType flag) {
-    auto const bits = static_cast<uint32_t>(flag);
-    return (type & bits) == bits;
-}
-
-[[nodiscard]] bool isProjectileType(uint32_t type) {
-    return hasTypeFlag(type, ActorType::Projectile) || type == static_cast<uint32_t>(ActorType::FireworksRocket)
-        || type == static_cast<uint32_t>(ActorType::FishingHook)
-        || type == static_cast<uint32_t>(ActorType::EyeOfEnder);
-}
-
-[[nodiscard]] bool isCategoryHidden(EntityVisibilitySnapshot const& s, Actor const& actor) {
-    if (actor.isPlayer()) return s.hidePlayers || (s.hideSpectators && actor.isSpectator());
-    switch (replayEntityFilterCategory(actor)) {
-    case EntityFilterCategory::ItemDrops:
-        return s.hideItemDrops;
-    case EntityFilterCategory::XpOrbs:
-        return s.hideXpOrbs;
-    case EntityFilterCategory::Projectiles:
-        return s.hideProjectiles;
-    case EntityFilterCategory::HostileMobs:
-        return s.hideHostileMobs;
-    case EntityFilterCategory::PassiveMobs:
-        return s.hidePassiveMobs;
-    default:
-        return s.hideOtherEntities;
-    }
-}
 
 [[nodiscard]] bool isFilteredOut(Actor const& actor) {
     // The first-person hand pass draws the camera's own arm, not a replayed body.
@@ -510,7 +475,7 @@ void hookReplayEntityVisibility(bool enable) {
 }
 
 void setEntityVisibility(EntityVisibilitySnapshot snapshot) {
-    bool const filtersActors = filtersAnyActor(snapshot);
+    bool const filtersActors = core::replay::filtersAnyActor(snapshot);
     bool const hideParticles = snapshot.hideParticles;
     if (!filtersActors && !hideParticles) {
         clearEntityVisibility();
@@ -542,7 +507,13 @@ bool isReplayEntityFilteredOut(Actor const& actor) noexcept {
             if (s.hiddenUniqueIds.contains(readActorUniqueIdRaw(*uniqueId))) return true;
         }
     }
-    return isCategoryHidden(s, actor);
+    bool const isPlayer = actor.isPlayer();
+    return core::replay::isEntityCategoryHidden(
+        s,
+        isPlayer,
+        isPlayer && s.hideSpectators && actor.isSpectator(),
+        isPlayer ? EntityFilterCategory::Players : replayEntityFilterCategory(actor)
+    );
 }
 
 bool areReplayParticlesHidden() noexcept {
@@ -550,15 +521,18 @@ bool areReplayParticlesHidden() noexcept {
 }
 
 EntityFilterCategory replayEntityFilterCategory(Actor const& actor) {
-    if (actor.isPlayer()) return EntityFilterCategory::Players;
-    auto const type = static_cast<uint32_t>(actor.getEntityTypeId());
-    if (type == static_cast<uint32_t>(ActorType::ItemEntity)) return EntityFilterCategory::ItemDrops;
-    if (type == static_cast<uint32_t>(ActorType::Experience)) return EntityFilterCategory::XpOrbs;
-    if (isProjectileType(type)) return EntityFilterCategory::Projectiles;
-    if (type == static_cast<uint32_t>(ActorType::ArmorStand)) return EntityFilterCategory::Other;
-    if (actor.hasCategory(ActorCategory::Monster)) return EntityFilterCategory::HostileMobs;
-    if (actor.hasCategory(ActorCategory::Mob)) return EntityFilterCategory::PassiveMobs;
-    return EntityFilterCategory::Other;
+    uint32_t categories = 0u;
+    if (actor.hasCategory(ActorCategory::Monster)) {
+        categories |= core::replay::kActorCategoryMonster;
+    }
+    if (actor.hasCategory(ActorCategory::Mob)) {
+        categories |= core::replay::kActorCategoryMob;
+    }
+    return core::replay::classifyEntityFilterCategory(
+        actor.isPlayer(),
+        static_cast<uint32_t>(actor.getEntityTypeId()),
+        categories
+    );
 }
 
 } // namespace playback::visuals
