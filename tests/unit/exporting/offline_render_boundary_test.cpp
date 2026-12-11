@@ -2,6 +2,8 @@
 #include "playback/exporting/OfflineRenderClockState.h"
 #include "playback/exporting/OfflineRenderRetryPolicy.h"
 #include "playback/exporting/OfflineRenderTimeState.h"
+#include "playback/keyframe/CameraTimelineRegistry.h"
+#include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 #include "playback/visuals/ExportFrameCapture.h"
 
@@ -391,6 +393,76 @@ TEST(OfflineRenderBoundaryTest, FreezeAndTimelapseKeyframesAreSkippedOrApplied) 
     EXPECT_EQ(harness.session.cutSeekCalls, 1);
     EXPECT_EQ(harness.session.lastCutSeekTick, 6);
     EXPECT_FALSE(harness.session.lastCutSeekForced);
+}
+
+TEST(OfflineRenderBoundaryTest, OpenPublishesExportCameraTimelineAndCloseResetsIt) {
+    Harness        harness;
+    ExportSettings settings;
+    settings.startTick = 0;
+    settings.endTick   = 40;
+
+    int  hiddenCalls      = 0;
+    int  thirdPersonCalls = 0;
+    bool lastHidden       = true;
+    bool lastThirdPerson  = true;
+
+    ExportKeyframePorts ports;
+    ports.session          = &harness.session;
+    ports.setSubjectHidden = [&](bool hidden) {
+        ++hiddenCalls;
+        lastHidden = hidden;
+    };
+    ports.setSubjectThirdPerson = [&](bool thirdPerson) {
+        ++thirdPersonCalls;
+        lastThirdPerson = thirdPerson;
+    };
+    harness.boundary->setKeyframePorts(std::move(ports));
+
+    state::editing::model::EditorStateExt project;
+    project.totalTicks = 40;
+    state::editing::model::CameraEntity camera;
+    camera.id   = "camera_1";
+    camera.name = "Camera 1";
+    state::editing::model::Clip clip;
+    clip.id      = "clip_1";
+    clip.name    = "Clip 1";
+    clip.inTick  = 0;
+    clip.outTick = 40;
+    camera.clips.push_back(clip);
+    state::editing::model::CameraKeyframe key;
+    key.mode     = state::editing::model::CameraKeyframeMode::Interpolated;
+    key.position = {12.5f, 75.0f, -3.5f};
+    key.yaw      = 45.0f;
+    key.pitch    = -15.0f;
+    key.roll     = 5.0f;
+    key.fov      = 55.0f;
+    camera.keysByTick.emplace(0, key);
+    project.cameras.push_back(std::move(camera));
+    state::editing::ClipOps::ensureDefaultScene(project, "Scene 1", "Clip 1");
+
+    ASSERT_TRUE(harness.boundary->open(4, settings, project));
+    EXPECT_TRUE(keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Export));
+    auto const viewpoint = harness.session.exportCameraViewpoint();
+    ASSERT_TRUE(viewpoint.has_value());
+    EXPECT_FLOAT_EQ(viewpoint->x, 12.5f);
+    EXPECT_FLOAT_EQ(viewpoint->y, 75.0f);
+    EXPECT_FLOAT_EQ(viewpoint->z, -3.5f);
+    EXPECT_FLOAT_EQ(viewpoint->yaw, 45.0f);
+    EXPECT_FLOAT_EQ(viewpoint->pitch, -15.0f);
+    EXPECT_FLOAT_EQ(viewpoint->roll, 5.0f);
+    EXPECT_FLOAT_EQ(viewpoint->fov, 55.0f);
+
+    hiddenCalls      = 0;
+    thirdPersonCalls = 0;
+    lastHidden       = true;
+    lastThirdPerson  = true;
+
+    harness.boundary->close();
+    EXPECT_FALSE(keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Export));
+    EXPECT_GE(hiddenCalls, 1);
+    EXPECT_FALSE(lastHidden);
+    EXPECT_GE(thirdPersonCalls, 1);
+    EXPECT_FALSE(lastThirdPerson);
 }
 
 TEST(OfflineRenderRetryPolicyTest, LostSceneDelayDefaultsAdaptsClampsAndWrapsRing) {

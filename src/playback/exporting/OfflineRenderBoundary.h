@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ExportKeyframeApplier.h"
 #include "ExportTypes.h"
 #include "IOfflineRenderFrameExecutor.h"
 #include "OfflineRenderPlatformPort.h"
@@ -67,6 +68,8 @@ public:
     OfflineRenderBoundary(OfflineRenderBoundary const&)            = delete;
     OfflineRenderBoundary& operator=(OfflineRenderBoundary const&) = delete;
 
+    void setKeyframePorts(ExportKeyframePorts ports);
+
     [[nodiscard]] bool open(
         uint32_t                                     capacity,
         ExportSettings const&                        settings,
@@ -122,6 +125,7 @@ private:
     // Each render of the capture step is blocked on once; a capture that misses that wait is polled for.
     bool                                           mSubmittedCaptureAwaited{};
     std::unique_ptr<IOfflineRenderFrameExecutor>   mExecutor;
+    std::optional<ExportKeyframeApplier>           mKeyframes;
     std::optional<ExportFramePlan>                 mPendingFrame;
     std::optional<ExportFramePlan>                 mLastSubmittedFrame;
     std::optional<visuals::FrameTicket>            mCompletedFrameTicket;

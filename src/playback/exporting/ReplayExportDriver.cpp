@@ -96,6 +96,7 @@ void ReplayExportDriver::setRendererAvailable(bool available) {
     mRenderBoundary.reset();
     if (available && mPlatform.makeRenderBoundary && mKeyframePorts.session) {
         mRenderBoundary = mPlatform.makeRenderBoundary(*mKeyframePorts.session);
+        if (mRenderBoundary) mRenderBoundary->setKeyframePorts(mKeyframePorts);
     }
 }
 

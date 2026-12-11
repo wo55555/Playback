@@ -67,6 +67,11 @@ OfflineRenderBoundary::OfflineRenderBoundary(
 
 OfflineRenderBoundary::~OfflineRenderBoundary() { close(); }
 
+void OfflineRenderBoundary::setKeyframePorts(ExportKeyframePorts ports) {
+    if (mKeyframes) mKeyframes->reset();
+    mKeyframes.emplace(std::move(ports));
+}
+
 bool OfflineRenderBoundary::open(
     uint32_t                                     capacity,
     ExportSettings const&                        settings,
@@ -76,9 +81,11 @@ bool OfflineRenderBoundary::open(
     close();
     setOfflineRenderActivityActive(false);
     if (!mExecutor || !mPort.isClockInstalled || !mPort.isClockInstalled()) return false;
-    if (!mExecutor->open(settings, project, std::move(cameraFallback))) return false;
+    if (!mExecutor->open(settings, project, cameraFallback)) return false;
+    if (mKeyframes) mKeyframes->configure(project, std::move(cameraFallback));
     auto* const frameCapture = capture();
     if (!frameCapture) {
+        if (mKeyframes) mKeyframes->reset();
         mExecutor->close();
         return false;
     }
@@ -91,6 +98,7 @@ bool OfflineRenderBoundary::open(
     }
     if (!frameCapture->openExportCapture(capacity, settings.ssaa, alphaKey)) {
         frameCapture->closeExportCapture();
+        if (mKeyframes) mKeyframes->reset();
         mExecutor->close();
         return false;
     }
@@ -127,6 +135,7 @@ bool OfflineRenderBoundary::open(
         }()))) {
         mReplay.endExportTimeline();
         frameCapture->closeExportCapture();
+        if (mKeyframes) mKeyframes->reset();
         mExecutor->close();
         mMaximumReplayTick = 0;
         return false;
@@ -211,6 +220,7 @@ void OfflineRenderBoundary::close() {
     mReplay.endExportTimeline();
     if (auto* const frameCapture = capture()) frameCapture->closeExportCapture();
     if (mExecutor) mExecutor->close();
+    if (mKeyframes) mKeyframes->reset();
     mPendingFrame.reset();
     mLastSubmittedFrame.reset();
     mCompletedFrameTicket.reset();
@@ -253,6 +263,7 @@ void OfflineRenderBoundary::cancel() {
     mReplay.endExportTimeline();
     if (auto* const frameCapture = capture()) frameCapture->closeExportCapture();
     if (mExecutor) mExecutor->close();
+    if (mKeyframes) mKeyframes->reset();
     mPendingFrame.reset();
     mLastSubmittedFrame.reset();
     mCompletedFrameTicket.reset();
@@ -1078,6 +1089,7 @@ void OfflineRenderBoundary::fault(OfflineRenderBoundaryError error, std::string 
     mReplay.endExportTimeline();
     if (auto* const frameCapture = capture()) frameCapture->closeExportCapture();
     if (mExecutor) mExecutor->close();
+    if (mKeyframes) mKeyframes->reset();
     mPendingFrame.reset();
     mCompletedFrameTicket.reset();
     mWarmupFramesRemaining         = 0;
