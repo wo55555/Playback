@@ -2409,6 +2409,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     static constexpr std::string_view kStrUpdateGraphics       = "Update Graphics";
     static constexpr std::string_view kStrClearColorDepthScene = "[ClearColorDepth][Scene]";
     static constexpr std::string_view kStrRenderChunkBuild     = "Render Chunk Build";
+    static constexpr std::string_view kStrNoRendererFound =
+        "No renderer found - have you set the entity's description:identifier correctly?";
 
     auto const exactCache = img.findRodataCstrExactBatch({
         "14ClientInstance",
@@ -2467,6 +2469,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         "31PacketHandlerDispatcherInstanceI13SetTimePacketLb0EE",
         "31PacketHandlerDispatcherInstanceI14AddActorPacketLb0EE",
         "31PacketHandlerDispatcherInstanceI15AddPlayerPacketLb0EE",
+        "31PacketHandlerDispatcherInstanceI18AddItemActorPacketLb0EE",
         "31PacketHandlerDispatcherInstanceI21PlayerAuthInputPacketLb0EE",
         kEmplaceZts[0],
         kEmplaceZts[1],
@@ -2486,6 +2489,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         kStrUpdateGraphics,
         kStrClearColorDepthScene,
         kStrRenderChunkBuild,
+        kStrNoRendererFound,
         "DragonFight",
         "ambient.weather.rain",
     });
@@ -2570,6 +2574,11 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     resolveRequired("Dispatcher_SetTimePacket", {"31PacketHandlerDispatcherInstanceI13SetTimePacketLb0EE"}, true);
     resolveRequired("Dispatcher_AddActorPacket", {"31PacketHandlerDispatcherInstanceI14AddActorPacketLb0EE"}, true);
     resolveRequired("Dispatcher_AddPlayerPacket", {"31PacketHandlerDispatcherInstanceI15AddPlayerPacketLb0EE"}, true);
+    resolveRequired(
+        "Dispatcher_AddItemActorPacket",
+        {"31PacketHandlerDispatcherInstanceI18AddItemActorPacketLb0EE"},
+        false
+    );
     resolveRequired(
         "Dispatcher_PlayerAuthInputPacket",
         {"31PacketHandlerDispatcherInstanceI21PlayerAuthInputPacketLb0EE"},
@@ -2767,6 +2776,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     auto const             hitsUpdateGraphics       = lookupExact(kStrUpdateGraphics);
     auto const             hitsClearColorDepthScene = lookupExact(kStrClearColorDepthScene);
     auto const             hitsRenderChunkBuild     = lookupExact(kStrRenderChunkBuild);
+    auto const             hitsNoRendererFound      = lookupExact(kStrNoRendererFound);
     std::vector<uintptr_t> hitsIgpsRender           = lookupExact(kStrIgpsRender);
     if (hitsIgpsRender.empty()) {
         for (auto const& [va, txt] : img.findRodataCstrSubstr("InGamePlayScreen::_renderLevel(", 5u)) {
@@ -2831,6 +2841,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     appendVec(hitsUpdateGraphics);
     appendVec(hitsClearColorDepthScene);
     appendVec(hitsRenderChunkBuild);
+    appendVec(hitsNoRendererFound);
     appendVec(extraLvTickScope);
     appendVec(hitsIgpsRender);
     appendVec(extraIgpsScope);
@@ -5546,6 +5557,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     }
 
     // C4) PacketHandlerDispatcherInstance<T>::handle -> NetEventCallback::handle slots + CNH RVAs
+    uintptr_t cnhHandleAddItemActorVa = 0;
     {
         auto resolveDispatcherNecSlot = [&](char const* dispKey, int& outSlot, uintptr_t* outCnhVa, bool required) {
             auto const& dsl = getSlots(dispKey);
@@ -5952,6 +5964,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
         resolveDispatcherNecSlot("Dispatcher_AddActorPacket", out.necAddActorSlot, &out.cnhHandleAddActorVa, true);
         resolveDispatcherNecSlot("Dispatcher_AddPlayerPacket", out.necAddPlayerSlot, &out.cnhHandleAddPlayerVa, true);
+        int necAddItemActorSlot = -1;
+        resolveDispatcherNecSlot("Dispatcher_AddItemActorPacket", necAddItemActorSlot, &cnhHandleAddItemActorVa, false);
+        (void)necAddItemActorSlot;
         resolveDispatcherNecSlot("Dispatcher_PlayerAuthInputPacket", out.necPlayerAuthInputSlot, nullptr, false);
     }
 
@@ -7636,6 +7651,408 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
     }
 
+    // A5.4) Entity render & live pose (ActorRenderDispatcher::render6/5/3, Actor::getSpatialNetworkData)
+    {
+        auto const          ardXrefs = collectXrefs(hitsNoRendererFound);
+        std::set<uintptr_t> r6Fns;
+        for (uintptr_t xpc : ardXrefs) {
+            uintptr_t const fn = img.funcBounds(xpc).first;
+            if (img.isText(fn) && !img.isPltStub(fn)) {
+                r6Fns.insert(fn);
+            }
+        }
+        if (r6Fns.size() > 1u && out.vtableActorRenderDispatcher != 0) {
+            auto const& ardSlots = getSlots("ActorRenderDispatcher");
+            uintptr_t   ardMin   = UINTPTR_MAX;
+            uintptr_t   ardMax   = 0;
+            for (uintptr_t sfn : ardSlots) {
+                if (img.isText(sfn) && !img.isPltStub(sfn)) {
+                    ardMin = std::min(ardMin, sfn);
+                    ardMax = std::max(ardMax, sfn);
+                }
+            }
+            if (ardMin <= ardMax) {
+                uintptr_t const     lo = (ardMin > 0x60000u) ? (ardMin - 0x60000u) : img.textRange.start;
+                uintptr_t const     hi = ardMax + 0x60000u;
+                std::set<uintptr_t> narrowed;
+                for (uintptr_t fn : r6Fns) {
+                    if (fn >= lo && fn <= hi) narrowed.insert(fn);
+                }
+                if (!narrowed.empty()) r6Fns = std::move(narrowed);
+            }
+        }
+        if (r6Fns.size() == 1u) {
+            uintptr_t const render6            = *r6Fns.begin();
+            out.actorRenderDispatcherRender6Va = render6;
+
+            std::set<uintptr_t> bCallers;
+            std::set<uintptr_t> blCallers;
+            auto                scanRender6Callers = [&](uintptr_t rangeLo, uintptr_t rangeHi) {
+                if (rangeLo < img.textRange.start) rangeLo = img.textRange.start;
+                if (rangeHi > img.textRange.end) rangeHi = img.textRange.end;
+                if (rangeLo >= rangeHi) return;
+                auto const*  words = reinterpret_cast<uint32_t const*>(rangeLo);
+                size_t const count = static_cast<size_t>((rangeHi - rangeLo) / 4u);
+                for (size_t i = 0u; i < count; ++i) {
+                    uintptr_t const pc = rangeLo + i * 4u;
+                    auto const      br = decBBl(words[i], pc);
+                    if (!br || br->target != render6) continue;
+                    uintptr_t const cfn = img.funcBounds(pc).first;
+                    if (!img.isText(cfn) || img.isPltStub(cfn) || cfn == render6) continue;
+                    if (br->isBl) {
+                        blCallers.insert(cfn);
+                    } else {
+                        bCallers.insert(cfn);
+                    }
+                }
+            };
+            uintptr_t const nearLo = (render6 > 0x40000u) ? (render6 - 0x40000u) : img.textRange.start;
+            uintptr_t const nearHi = render6 + 0x40000u;
+            scanRender6Callers(nearLo, nearHi);
+            if (bCallers.empty() || blCallers.empty()) {
+                bCallers.clear();
+                blCallers.clear();
+                scanRender6Callers(img.textRange.start, img.textRange.end);
+            }
+            if (bCallers.size() == 1u) {
+                out.actorRenderDispatcherRender5Va = *bCallers.begin();
+            } else {
+                out.notes.push_back(
+                    "ActorRenderDispatcher::render5: expected 1 B caller, got " + std::to_string(bCallers.size())
+                );
+            }
+            if (blCallers.size() == 1u) {
+                out.actorRenderDispatcherRender3Va = *blCallers.begin();
+            } else {
+                out.notes.push_back(
+                    "ActorRenderDispatcher::render3: expected 1 BL caller, got " + std::to_string(blCallers.size())
+                );
+            }
+        } else {
+            out.notes.push_back(
+                "ActorRenderDispatcher::render6: expected 1 candidate, got " + std::to_string(r6Fns.size())
+            );
+        }
+
+        if (cnhHandleAddItemActorVa != 0) {
+            auto const [hSz, hIns, hCnt] = img.getFuncInsns(cnhHandleAddItemActorVa, 512u);
+            (void)hSz;
+            std::set<std::pair<uintptr_t, int32_t>> spatialCands;
+            for (size_t i = 0u; hIns && i < hCnt; ++i) {
+                auto const br = decBBl(hIns[i], cnhHandleAddItemActorVa + i * 4u);
+                if (!br || !br->isBl) continue;
+                uintptr_t const tgt = img.resolveVeneer(br->target);
+                if (!img.isText(tgt) || img.isPltStub(tgt)) continue;
+                auto const [tSt, tEn] = img.funcBounds(tgt);
+                if (tSt != tgt || (tEn - tSt) != 8u) continue;
+                auto const [tIns, tCnt] = img.getInsns(tgt, 2u);
+                if (!tIns || tCnt != 2u || tIns[1] != kInsnRet) continue;
+                auto const ld = decLdrXUimm(tIns[0]);
+                if (ld && ld->rt == 0u && ld->rn == 0u && ld->off > 0) {
+                    spatialCands.emplace(tgt, ld->off);
+                }
+            }
+            if (spatialCands.size() == 1u) {
+                out.actorGetSpatialNetworkDataVa = spatialCands.begin()->first;
+                out.actorSpatialNetworkDataOff   = spatialCands.begin()->second;
+            } else {
+                out.notes.push_back(
+                    "Actor::getSpatialNetworkData: expected 1 candidate, got " + std::to_string(spatialCands.size())
+                );
+            }
+        } else {
+            out.notes.push_back("CNH::handle(AddItemActorPacket) not resolved");
+        }
+    }
+
+    // A5.4b) SubChunk reset & LevelChunk deserializers
+    {
+        if (out.subChunkStateGetVa != 0) {
+            uintptr_t const memsetPlt = img.findPltStubBySymbol("memset");
+            uintptr_t const scanLo =
+                (out.subChunkStateGetVa > 0x20000u) ? (out.subChunkStateGetVa - 0x20000u) : img.textRange.start;
+            uintptr_t const scanHi = std::min(img.textRange.end, out.subChunkStateGetVa + 0x20000u);
+
+            std::unordered_map<uintptr_t, int> resetLightHits;
+            if (scanLo + 16u < scanHi) {
+                auto const*  words = reinterpret_cast<uint32_t const*>(scanLo);
+                size_t const count = static_cast<size_t>((scanHi - scanLo) / 4u);
+                for (size_t i = 0u; i + 4u < count; ++i) {
+                    // mov w1, #0xff (0x52801fe1); mov w2, #0x800 (0x52810002)
+                    if (words[i] != 0x52801FE1u || words[i + 1u] != 0x52810002u) continue;
+                    bool callsMemset = false;
+                    for (size_t k = 2u; k <= 4u && i + k < count; ++k) {
+                        uintptr_t const bpc = scanLo + (i + k) * 4u;
+                        auto const      br  = decBBl(words[i + k], bpc);
+                        if (!br) continue;
+                        uintptr_t const tgt = img.resolveVeneer(br->target);
+                        if ((memsetPlt != 0 && tgt == memsetPlt) || (memsetPlt == 0 && img.isPltStub(tgt))) {
+                            callsMemset = true;
+                            break;
+                        }
+                    }
+                    if (!callsMemset) continue;
+                    uintptr_t const fn = img.funcBounds(scanLo + i * 4u).first;
+                    if (img.isText(fn) && !img.isPltStub(fn)) {
+                        ++resetLightHits[fn];
+                    }
+                }
+            }
+
+            std::vector<uintptr_t> rlCands;
+            for (auto const& [fn, hitCnt] : resetLightHits) {
+                if (hitCnt < 2) continue;
+                auto const [fSz, fIns, fCnt] = img.getFuncInsns(fn, 128u);
+                (void)fSz;
+                bool hasLdr8  = false;
+                bool hasLdr10 = false;
+                for (size_t j = 0u; fIns && j < fCnt; ++j) {
+                    if (fIns[j] == 0xF9400660u) hasLdr8 = true;  // ldr x0, [x19, #8]
+                    if (fIns[j] == 0xF9400A60u) hasLdr10 = true; // ldr x0, [x19, #0x10]
+                }
+                if (hasLdr8 && hasLdr10) {
+                    rlCands.push_back(fn);
+                }
+            }
+            if (rlCands.size() == 1u) {
+                out.subChunkResetLightsVa = rlCands[0];
+
+                uintptr_t const rlLo = (out.subChunkResetLightsVa > 0x20000u) ? (out.subChunkResetLightsVa - 0x20000u)
+                                                                              : img.textRange.start;
+                uintptr_t const rlHi = std::min(img.textRange.end, out.subChunkResetLightsVa + 0x20000u);
+                std::set<uintptr_t> callers;
+                if (rlLo < rlHi) {
+                    auto const*  words = reinterpret_cast<uint32_t const*>(rlLo);
+                    size_t const count = static_cast<size_t>((rlHi - rlLo) / 4u);
+                    for (size_t i = 0u; i < count; ++i) {
+                        uintptr_t const pc = rlLo + i * 4u;
+                        auto const      br = decBBl(words[i], pc);
+                        if (!br) continue;
+                        if (img.resolveVeneer(br->target) == out.subChunkResetLightsVa) {
+                            uintptr_t const cfn = img.funcBounds(pc).first;
+                            if (img.isText(cfn) && !img.isPltStub(cfn) && cfn != out.subChunkResetLightsVa) {
+                                callers.insert(cfn);
+                            }
+                        }
+                    }
+                }
+                std::set<uintptr_t> resetCands;
+                std::set<uintptr_t> uniformCands;
+                for (uintptr_t cfn : callers) {
+                    auto const [cSz, cIns, cCnt] = img.getFuncInsns(cfn, 256u);
+                    (void)cSz;
+                    bool hasCbzX1     = false;
+                    bool hasStrXzr38  = false;
+                    bool hasLdrbOff64 = false;
+                    for (size_t j = 0u; cIns && j < cCnt; ++j) {
+                        if ((cIns[j] & 0xFF00001Fu) == 0xB4000001u) hasCbzX1 = true;
+                        if (cIns[j] == 0xF9001E7Fu) hasStrXzr38 = true;
+                        if (auto const lb = decLdrbUimm(cIns[j]); lb && lb->rn == 0u && lb->off == 0x64) {
+                            hasLdrbOff64 = true;
+                        }
+                    }
+                    if (hasCbzX1 && hasStrXzr38) {
+                        resetCands.insert(cfn);
+                    } else if (hasLdrbOff64) {
+                        uniformCands.insert(cfn);
+                    }
+                }
+                if (resetCands.size() == 1u) {
+                    out.subChunkResetVa = *resetCands.begin();
+                } else {
+                    out.notes.push_back(
+                        "SubChunk::reset: expected 1 candidate, got " + std::to_string(resetCands.size())
+                    );
+                }
+                if (uniformCands.size() == 1u) {
+                    out.subChunkSetBlocksToUniformVa = *uniformCands.begin();
+                } else {
+                    out.notes.push_back(
+                        "SubChunk::setBlocksToUniform: expected 1 candidate, got " + std::to_string(uniformCands.size())
+                    );
+                }
+            } else {
+                out.notes.push_back(
+                    "SubChunk::resetLights: expected 1 candidate, got " + std::to_string(rlCands.size())
+                );
+            }
+        } else {
+            out.notes.push_back("SubChunk::resetLights skipped: subChunkStateGetVa unresolved");
+        }
+
+        if (out.cnhHandleLevelChunkVa != 0) {
+            auto const [lcSz, lcIns, lcCnt] = img.getFuncInsns(out.cnhHandleLevelChunkVa, 1024u);
+            (void)lcSz;
+            std::set<uintptr_t> visitedTables;
+            uintptr_t           regVals[32]{};
+            bool                regValid[32]{};
+            for (size_t i = 0u; lcIns && i < lcCnt; ++i) {
+                uintptr_t const pc = out.cnhHandleLevelChunkVa + i * 4u;
+                if (auto const ad = decAdrp(lcIns[i], pc)) {
+                    if (ad->rd < 31u) {
+                        regVals[ad->rd]  = ad->page;
+                        regValid[ad->rd] = true;
+                    }
+                    continue;
+                }
+                if (auto const add = decAddXUimm(lcIns[i]); add && add->rn < 31u && regValid[add->rn]) {
+                    uintptr_t const addr = regVals[add->rn] + static_cast<uintptr_t>(add->imm);
+                    if (add->rd < 31u) {
+                        regVals[add->rd]  = addr;
+                        regValid[add->rd] = true;
+                    }
+                    if ((addr & 7u) == 0u && addr >= img.relroRange.start && addr + 0x38u <= img.relroRange.end) {
+                        visitedTables.insert(addr);
+                    }
+                }
+            }
+
+            std::set<uintptr_t>                     deserSubChunkCands;
+            std::set<uintptr_t>                     deserBiomesCands;
+            std::set<uintptr_t>                     deserBorderCands;
+            std::set<std::pair<uintptr_t, int32_t>> getSubChunkCands;
+
+            auto hasSmaddlOrUmaddl = [](uint32_t const* ins, size_t cnt, int32_t* outStride) -> bool {
+                int32_t movzImm[32];
+                std::fill(std::begin(movzImm), std::end(movzImm), -1);
+                for (size_t i = 0u; ins && i < cnt; ++i) {
+                    uint32_t const w = ins[i];
+                    if (auto const mz = decMovzW(w); mz && mz->rd < 31u) {
+                        movzImm[mz->rd] = static_cast<int32_t>(mz->imm16);
+                    }
+                    if ((w & 0xFF608000u) == 0x9B200000u && ((w >> 10) & 0x1Fu) != 31u) {
+                        if (outStride) {
+                            uint8_t const rn = static_cast<uint8_t>((w >> 5) & 0x1Fu);
+                            uint8_t const rm = static_cast<uint8_t>((w >> 16) & 0x1Fu);
+                            int32_t const s1 = (rn < 31u) ? movzImm[rn] : -1;
+                            int32_t const s2 = (rm < 31u) ? movzImm[rm] : -1;
+                            if (s2 >= 0x20 && s2 <= 0x400) {
+                                *outStride = s2;
+                            } else if (s1 >= 0x20 && s1 <= 0x400) {
+                                *outStride = s1;
+                            }
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            for (uintptr_t vtAddr : visitedTables) {
+                uintptr_t const rawFn =
+                    static_cast<uintptr_t>(img.readRelroU64(vtAddr + 0x30u)) & 0x00FFFFFFFFFFFFFFULL;
+                uintptr_t const slot6 = img.resolveVeneer(rawFn);
+                if (!img.isText(slot6) || img.isPltStub(slot6)) continue;
+
+                auto const [lSz, lIns, lCnt] = img.getFuncInsns(slot6, 1024u);
+                (void)lSz;
+                if (!lIns) continue;
+
+                for (size_t j = 0u; j < lCnt; ++j) {
+                    auto const br = decBBl(lIns[j], slot6 + j * 4u);
+                    if (!br || !br->isBl) continue;
+                    uintptr_t const tgt = img.resolveVeneer(br->target);
+                    if (!img.isText(tgt) || img.isPltStub(tgt)) continue;
+
+                    // 1) deserializeSubChunk: preceded by mov x3,xzr; mov x4,xzr; mov x5,xzr
+                    if (j >= 3u) {
+                        bool hasX3 = false;
+                        bool hasX4 = false;
+                        bool hasX5 = false;
+                        for (size_t k = (j >= 5u ? j - 5u : 0u); k < j; ++k) {
+                            if (lIns[k] == 0xAA1F03E3u) hasX3 = true;
+                            if (lIns[k] == 0xAA1F03E4u) hasX4 = true;
+                            if (lIns[k] == 0xAA1F03E5u) hasX5 = true;
+                        }
+                        if (hasX3 && hasX4 && hasX5) {
+                            deserSubChunkCands.insert(tgt);
+                            // 2) deserializeBiomes: next BL within 16 insns preceded by mov w2, #1
+                            size_t const bEnd = std::min(lCnt, j + 16u);
+                            for (size_t k = j + 1u; k < bEnd; ++k) {
+                                auto const br2 = decBBl(lIns[k], slot6 + k * 4u);
+                                if (!br2 || !br2->isBl) continue;
+                                if (lIns[k - 1u] == 0x52800022u) {
+                                    uintptr_t const bt = img.resolveVeneer(br2->target);
+                                    if (img.isText(bt) && !img.isPltStub(bt)) {
+                                        deserBiomesCands.insert(bt);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+
+                    // 3) deserializeBorderBlocks: small function (0x40..0x100) with and #0xff + strb w, [x, x]
+                    auto const [tSt, tEn] = img.funcBounds(tgt);
+                    size_t const tLen     = (tEn > tSt) ? static_cast<size_t>(tEn - tSt) : 0u;
+                    if (tSt == tgt && tLen >= 0x40u && tLen <= 0x100u) {
+                        auto const [tIns, tCnt] = img.getInsns(tgt, tLen / 4u);
+                        bool hasAndFf           = false;
+                        bool hasStrbReg         = false;
+                        for (size_t k = 0u; tIns && k < tCnt; ++k) {
+                            if ((tIns[k] & 0xFFFFFC00u) == 0x92401C00u) hasAndFf = true;
+                            if ((tIns[k] & 0xFFE0FC00u) == 0x38206800u) hasStrbReg = true;
+                        }
+                        if (hasAndFf && hasStrbReg) {
+                            deserBorderCands.insert(tgt);
+                        }
+                    }
+
+                    // 4) getSubChunks -> next FDE getSubChunk + subChunkStride
+                    if (tSt == tgt && tLen >= 0x40u && tLen <= 0x200u) {
+                        auto const [gIns, gCnt] = img.getInsns(tgt, tLen / 4u);
+                        if (hasSmaddlOrUmaddl(gIns, gCnt, nullptr)) {
+                            uintptr_t const nextFn = tEn;
+                            if (img.isText(nextFn) && !img.isPltStub(nextFn)) {
+                                auto const [nSz, nIns, nCnt] = img.getFuncInsns(nextFn, 128u);
+                                (void)nSz;
+                                int32_t stride = -1;
+                                if (hasSmaddlOrUmaddl(nIns, nCnt, &stride) && stride > 0) {
+                                    getSubChunkCands.emplace(nextFn, stride);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (deserSubChunkCands.size() == 1u) {
+                out.levelChunkDeserializeSubChunkVa = *deserSubChunkCands.begin();
+            } else {
+                out.notes.push_back(
+                    "LevelChunk::deserializeSubChunk: expected 1 candidate, got "
+                    + std::to_string(deserSubChunkCands.size())
+                );
+            }
+            if (deserBiomesCands.size() == 1u) {
+                out.levelChunkDeserializeBiomesVa = *deserBiomesCands.begin();
+            } else {
+                out.notes.push_back(
+                    "LevelChunk::deserializeBiomes: expected 1 candidate, got "
+                    + std::to_string(deserBiomesCands.size())
+                );
+            }
+            if (deserBorderCands.size() == 1u) {
+                out.levelChunkDeserializeBorderBlocksVa = *deserBorderCands.begin();
+            } else {
+                out.notes.push_back(
+                    "LevelChunk::deserializeBorderBlocks: expected 1 candidate, got "
+                    + std::to_string(deserBorderCands.size())
+                );
+            }
+            if (getSubChunkCands.size() == 1u) {
+                out.levelChunkGetSubChunkVa = getSubChunkCands.begin()->first;
+                out.subChunkStride          = getSubChunkCands.begin()->second;
+            } else {
+                out.notes.push_back(
+                    "LevelChunk::getSubChunk: expected 1 candidate, got " + std::to_string(getSubChunkCands.size())
+                );
+            }
+        } else {
+            out.notes.push_back("LevelChunk deserializers skipped: cnhHandleLevelChunkVa unresolved");
+        }
+    }
+
     out.majorLine = detectMajorLine(out);
 
     auto const t1 = std::chrono::steady_clock::now();
@@ -7833,7 +8250,18 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(renderChunkEndRebuildVa)                                                                                         \
     X(ssfUpdateThunkVa)                                                                                                \
     X(ssfUpdateVa)                                                                                                     \
-    X(ssfStreamPauseVa)
+    X(ssfStreamPauseVa)                                                                                                \
+    X(actorRenderDispatcherRender6Va)                                                                                  \
+    X(actorRenderDispatcherRender5Va)                                                                                  \
+    X(actorRenderDispatcherRender3Va)                                                                                  \
+    X(actorGetSpatialNetworkDataVa)                                                                                    \
+    X(subChunkResetLightsVa)                                                                                           \
+    X(subChunkResetVa)                                                                                                 \
+    X(subChunkSetBlocksToUniformVa)                                                                                    \
+    X(levelChunkDeserializeSubChunkVa)                                                                                 \
+    X(levelChunkDeserializeBiomesVa)                                                                                   \
+    X(levelChunkDeserializeBorderBlocksVa)                                                                             \
+    X(levelChunkGetSubChunkVa)
 
 #define PLAYBACK_ANCHOR_SIG_FIELDS(X)                                                                                  \
     X(ciUpdateSlot)                                                                                                    \
@@ -7966,7 +8394,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(ssfFmodSystemOff)                                                                                                \
     X(ssfUpdateSlot)                                                                                                   \
     X(ssfEnabledOff)                                                                                                   \
-    X(ssfStreamPauseSlot)
+    X(ssfStreamPauseSlot)                                                                                              \
+    X(actorSpatialNetworkDataOff)                                                                                      \
+    X(subChunkStride)
 
 struct AnchorRow {
     std::string_view name;
@@ -8116,6 +8546,18 @@ bool AndroidGameAnchors::hasFmodNrtHooks() const noexcept {
         && ssfStreamPauseSlot >= 0 && ssfStreamPauseVa != 0;
 }
 
+bool AndroidGameAnchors::hasEntityRenderHooks() const noexcept {
+    return mcpeFound && actorRenderDispatcherRender6Va != 0 && actorRenderDispatcherRender5Va != 0
+        && actorRenderDispatcherRender3Va != 0 && actorGetSpatialNetworkDataVa != 0 && actorSpatialNetworkDataOff >= 0;
+}
+
+bool AndroidGameAnchors::hasSubChunkDirectHooks() const noexcept {
+    return mcpeFound && subChunkStateGetVa != 0 && subChunkStateSetVa != 0 && subChunkResetLightsVa != 0
+        && subChunkResetVa != 0 && subChunkSetBlocksToUniformVa != 0 && levelChunkDeserializeSubChunkVa != 0
+        && levelChunkDeserializeBiomesVa != 0 && levelChunkDeserializeBorderBlocksVa != 0
+        && levelChunkGetSubChunkVa != 0 && subChunkStride > 0;
+}
+
 std::string AndroidGameAnchors::toJson() const {
     std::ostringstream os;
     os << "{\n";
@@ -8138,6 +8580,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"hasParticleClearHooks\": " << (hasParticleClearHooks() ? "true" : "false") << ",\n";
     os << "  \"hasRenderChunkHooks\": " << (hasRenderChunkHooks() ? "true" : "false") << ",\n";
     os << "  \"hasFmodNrtHooks\": " << (hasFmodNrtHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasEntityRenderHooks\": " << (hasEntityRenderHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasSubChunkDirectHooks\": " << (hasSubChunkDirectHooks() ? "true" : "false") << ",\n";
     os << "  \"optIdHideHud\": " << optIdHideHud << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
@@ -8295,7 +8739,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"lrParticleEngineOff\": " << formatSignedHex(lrParticleEngineOff) << ",\n";
     os << "    \"lrParticleSystemEngineOff\": " << formatSignedHex(lrParticleSystemEngineOff) << ",\n";
     os << "    \"ssfFmodSystemOff\": " << formatSignedHex(ssfFmodSystemOff) << ",\n";
-    os << "    \"ssfEnabledOff\": " << formatSignedHex(ssfEnabledOff) << "\n";
+    os << "    \"ssfEnabledOff\": " << formatSignedHex(ssfEnabledOff) << ",\n";
+    os << "    \"actorSpatialNetworkDataOff\": " << formatSignedHex(actorSpatialNetworkDataOff) << ",\n";
+    os << "    \"subChunkStride\": " << formatSignedHex(subChunkStride) << "\n";
     os << "  },\n";
     os << "  \"rvas\": {\n";
     os << "    \"serverLevelSubTick\": " << formatRvaHex(serverLevelSubTickVa, loadBias) << ",\n";
@@ -8357,6 +8803,18 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ssfUpdateThunk\": " << formatRvaHex(ssfUpdateThunkVa, loadBias) << ",\n";
     os << "    \"ssfUpdate\": " << formatRvaHex(ssfUpdateVa, loadBias) << ",\n";
     os << "    \"ssfStreamPause\": " << formatRvaHex(ssfStreamPauseVa, loadBias) << ",\n";
+    os << "    \"actorRenderDispatcherRender6\": " << formatRvaHex(actorRenderDispatcherRender6Va, loadBias) << ",\n";
+    os << "    \"actorRenderDispatcherRender5\": " << formatRvaHex(actorRenderDispatcherRender5Va, loadBias) << ",\n";
+    os << "    \"actorRenderDispatcherRender3\": " << formatRvaHex(actorRenderDispatcherRender3Va, loadBias) << ",\n";
+    os << "    \"actorGetSpatialNetworkData\": " << formatRvaHex(actorGetSpatialNetworkDataVa, loadBias) << ",\n";
+    os << "    \"subChunkResetLights\": " << formatRvaHex(subChunkResetLightsVa, loadBias) << ",\n";
+    os << "    \"subChunkReset\": " << formatRvaHex(subChunkResetVa, loadBias) << ",\n";
+    os << "    \"subChunkSetBlocksToUniform\": " << formatRvaHex(subChunkSetBlocksToUniformVa, loadBias) << ",\n";
+    os << "    \"levelChunkDeserializeSubChunk\": " << formatRvaHex(levelChunkDeserializeSubChunkVa, loadBias) << ",\n";
+    os << "    \"levelChunkDeserializeBiomes\": " << formatRvaHex(levelChunkDeserializeBiomesVa, loadBias) << ",\n";
+    os << "    \"levelChunkDeserializeBorderBlocks\": " << formatRvaHex(levelChunkDeserializeBorderBlocksVa, loadBias)
+       << ",\n";
+    os << "    \"levelChunkGetSubChunk\": " << formatRvaHex(levelChunkGetSubChunkVa, loadBias) << ",\n";
     os << "    \"containerIsStillValid\": [";
     for (size_t i = 0; i < containerIsStillValidVas.size(); ++i) {
         if (i > 0) os << ", ";

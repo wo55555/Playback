@@ -427,6 +427,23 @@ struct AndroidGameAnchors {
     int       ssfStreamPauseSlot = -1;
     uintptr_t ssfStreamPauseVa   = 0;
 
+    // Entity render & live pose anchors (A5.4, optional)
+    uintptr_t actorRenderDispatcherRender6Va = 0;
+    uintptr_t actorRenderDispatcherRender5Va = 0;
+    uintptr_t actorRenderDispatcherRender3Va = 0;
+    uintptr_t actorGetSpatialNetworkDataVa   = 0;
+    int32_t   actorSpatialNetworkDataOff     = -1;
+
+    // SubChunk reset & LevelChunk deserializer anchors (A5.4b, optional)
+    uintptr_t subChunkResetLightsVa               = 0;
+    uintptr_t subChunkResetVa                     = 0;
+    uintptr_t subChunkSetBlocksToUniformVa        = 0;
+    uintptr_t levelChunkDeserializeSubChunkVa     = 0;
+    uintptr_t levelChunkDeserializeBiomesVa       = 0;
+    uintptr_t levelChunkDeserializeBorderBlocksVa = 0;
+    uintptr_t levelChunkGetSubChunkVa             = 0;
+    int32_t   subChunkStride                      = -1;
+
     // Diagnostics
     std::vector<std::string> errors;
     std::vector<std::string> notes;
@@ -443,6 +460,8 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool        hasParticleClearHooks() const noexcept;
     [[nodiscard]] bool        hasRenderChunkHooks() const noexcept;
     [[nodiscard]] bool        hasFmodNrtHooks() const noexcept;
+    [[nodiscard]] bool        hasEntityRenderHooks() const noexcept;
+    [[nodiscard]] bool        hasSubChunkDirectHooks() const noexcept;
     [[nodiscard]] std::string toJson() const;
     [[nodiscard]] std::string summaryString() const;
 };
