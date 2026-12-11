@@ -128,18 +128,16 @@ TEST(ReplaySeekDeferralStateTest, PartialSubchunkKeepsFailedAndUnsupersededEntri
         }),
         false
     ));
-    // A later subchunk replaces only one successful place. The failed place is not a rewrite.
+    // A later subchunk replaces one successful place. The failed place and the other successful place stay.
     EXPECT_TRUE(state.defer(true, 41, subChunk({place(left, 1, true)}), false));
-    EXPECT_TRUE(state.defer(true, 42, levelChunk(right, true), false));
 
     auto const flushed = state.flush({});
-    ASSERT_EQ(flushed.levelChunkIndices.size(), 1u);
-    EXPECT_EQ(flushed.levelChunkIndices[0], 42);
+    EXPECT_TRUE(flushed.levelChunkIndices.empty());
     ASSERT_EQ(flushed.subChunks.size(), 2u);
 
     EXPECT_EQ(flushed.subChunks[0].index, 40);
     EXPECT_TRUE(flushed.subChunks[0].partial);
-    expectMask(flushed.subChunks[0], {false, true, false, false});
+    expectMask(flushed.subChunks[0], {false, true, true, true});
 
     EXPECT_EQ(flushed.subChunks[1].index, 41);
     EXPECT_FALSE(flushed.subChunks[1].partial);
@@ -303,6 +301,27 @@ TEST(ReplaySeekDeferralStateTest, EmptyFlushAndFullySupersededSubchunkLeaveNoInd
     EXPECT_TRUE(replaced.subChunks.empty());
     ASSERT_EQ(replaced.levelChunkIndices.size(), 1u);
     EXPECT_EQ(replaced.levelChunkIndices[0], 5);
+}
+
+TEST(ReplaySeekDeferralStateTest, FullySupersededSubchunkDropsFailedPlacesToo) {
+    ReplaySeekDeferralState state;
+    auto const              pos = column(2, 3);
+
+    // A failed place is not a rewrite. Once every successful place is replaced, the packet is dropped whole,
+    // including its failed entries, whether or not the caller replays failed-only packets.
+    EXPECT_TRUE(state.defer(true, 8, subChunk({place(pos, 1, false), place(pos, 2, true)}), false));
+    EXPECT_TRUE(state.defer(true, 9, levelChunk(pos, true), false));
+    auto const seekFlush = state.flush(ReplaySeekDeferralState::FlushOptions{.replayFailedOnly = true});
+    EXPECT_TRUE(seekFlush.subChunks.empty());
+    ASSERT_EQ(seekFlush.levelChunkIndices.size(), 1u);
+    EXPECT_EQ(seekFlush.levelChunkIndices[0], 9);
+
+    EXPECT_TRUE(state.defer(true, 10, subChunk({place(pos, 1, true), place(pos, 4, false)}), false));
+    EXPECT_TRUE(state.defer(true, 11, subChunk({place(pos, 1, true)}), false));
+    auto const defaultFlush = state.flush({});
+    ASSERT_EQ(defaultFlush.subChunks.size(), 1u);
+    EXPECT_EQ(defaultFlush.subChunks[0].index, 11);
+    EXPECT_FALSE(defaultFlush.subChunks[0].partial);
 }
 
 } // namespace

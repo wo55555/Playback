@@ -77,15 +77,11 @@ ReplaySeekDeferralState::FlushResult ReplaySeekDeferralState::flush(FlushOptions
         }
 
         // Failed entries never rewrite a place, so only successful ones can be superseded.
-        // A failed place is still replayed: it is not a rewrite and must stay in the mask.
+        // Once every successful place is replaced the packet is dropped whole, failed entries included.
         size_t successful = 0;
         size_t superseded = 0;
-        bool   hasFailed  = false;
         for (auto const& place : deferred.places) {
-            if (!place.successful) {
-                hasFailed = true;
-                continue;
-            }
+            if (!place.successful) continue;
             ++successful;
             if (blockLevelChunkAfter(place.column, deferred.sequence)
                 || subChunkAfter(place.column, place.subChunk, deferred.sequence)) {
@@ -98,8 +94,8 @@ ReplaySeekDeferralState::FlushResult ReplaySeekDeferralState::flush(FlushOptions
             result.subChunks.push_back(FlushedSubChunk{deferred.index, false, {}});
             continue;
         }
-        // Every successful place was replaced and nothing failed was left to keep.
-        if (!hasFailed && superseded == successful) continue;
+        // Every successful place was replaced, so the remaining failed entries are dropped with it.
+        if (superseded == successful) continue;
 
         FlushedSubChunk partial{deferred.index, true, {}};
         partial.keepEntryMask.reserve(deferred.places.size());
