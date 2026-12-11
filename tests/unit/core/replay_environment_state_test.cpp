@@ -381,5 +381,63 @@ TEST(ReplayEnvironmentStateTest, AdvanceRecordedTimeFollowsDaylightAndRestoreKee
     EXPECT_FALSE(state.doWeatherCycle());
 }
 
+TEST(ReplayEnvironmentStateTest, ResolveWeatherOverrideMapsAllModes) {
+    constexpr auto recorded = resolveWeatherOverride(ReplayWeatherMode::Recorded);
+    EXPECT_FALSE(recorded.has_value());
+
+    constexpr auto clear = resolveWeatherOverride(ReplayWeatherMode::Clear);
+    ASSERT_TRUE(clear.has_value());
+    EXPECT_FLOAT_EQ(clear->rain, 0.0f);
+    EXPECT_FLOAT_EQ(clear->lightning, 0.0f);
+    EXPECT_FLOAT_EQ(clear->fog, 0.0f);
+    EXPECT_FALSE(clear->isRaining);
+    EXPECT_FALSE(clear->isLightning);
+    EXPECT_TRUE(clear->rainSuppressed);
+    EXPECT_FALSE(clear->forceSnow.has_value());
+
+    constexpr auto overcast = resolveWeatherOverride(ReplayWeatherMode::Overcast);
+    ASSERT_TRUE(overcast.has_value());
+    EXPECT_FLOAT_EQ(overcast->rain, 1.0f);
+    EXPECT_FLOAT_EQ(overcast->lightning, 0.0f);
+    EXPECT_FLOAT_EQ(overcast->fog, 1.0f);
+    EXPECT_TRUE(overcast->isRaining);
+    EXPECT_FALSE(overcast->isLightning);
+    EXPECT_TRUE(overcast->rainSuppressed);
+    EXPECT_FALSE(overcast->forceSnow.has_value());
+
+    constexpr auto rain = resolveWeatherOverride(ReplayWeatherMode::Rain);
+    ASSERT_TRUE(rain.has_value());
+    EXPECT_FLOAT_EQ(rain->rain, 1.0f);
+    EXPECT_FLOAT_EQ(rain->lightning, 0.0f);
+    EXPECT_FLOAT_EQ(rain->fog, 1.0f);
+    EXPECT_TRUE(rain->isRaining);
+    EXPECT_FALSE(rain->isLightning);
+    EXPECT_FALSE(rain->rainSuppressed);
+    ASSERT_TRUE(rain->forceSnow.has_value());
+    EXPECT_FALSE(*rain->forceSnow);
+
+    constexpr auto snow = resolveWeatherOverride(ReplayWeatherMode::Snow);
+    ASSERT_TRUE(snow.has_value());
+    EXPECT_FLOAT_EQ(snow->rain, 1.0f);
+    EXPECT_FLOAT_EQ(snow->lightning, 0.0f);
+    EXPECT_FLOAT_EQ(snow->fog, 1.0f);
+    EXPECT_TRUE(snow->isRaining);
+    EXPECT_FALSE(snow->isLightning);
+    EXPECT_TRUE(snow->rainSuppressed);
+    ASSERT_TRUE(snow->forceSnow.has_value());
+    EXPECT_TRUE(*snow->forceSnow);
+
+    constexpr auto thunder = resolveWeatherOverride(ReplayWeatherMode::Thunder);
+    ASSERT_TRUE(thunder.has_value());
+    EXPECT_FLOAT_EQ(thunder->rain, 1.0f);
+    EXPECT_FLOAT_EQ(thunder->lightning, 1.0f);
+    EXPECT_FLOAT_EQ(thunder->fog, 1.0f);
+    EXPECT_TRUE(thunder->isRaining);
+    EXPECT_TRUE(thunder->isLightning);
+    EXPECT_FALSE(thunder->rainSuppressed);
+    ASSERT_TRUE(thunder->forceSnow.has_value());
+    EXPECT_FALSE(*thunder->forceSnow);
+}
+
 } // namespace
 } // namespace playback::core::replay

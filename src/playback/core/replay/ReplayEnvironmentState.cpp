@@ -158,42 +158,24 @@ EnvironmentCommand ReplayEnvironmentState::evaluate(EnvironmentApplyInputs const
     cmd.weatherOverride        = mWeatherOverride;
 
     if (in.hasPlayer && in.hasWeather) {
-        float targetRain      = mRecordedRain;
-        float targetLightning = mRecordedLightning;
-        switch (mWeatherOverride) {
-        case ReplayWeatherMode::Clear:
-            targetRain      = 0.0f;
-            targetLightning = 0.0f;
-            break;
-        case ReplayWeatherMode::Overcast:
-        case ReplayWeatherMode::Rain:
-        case ReplayWeatherMode::Snow:
-            targetRain      = 1.0f;
-            targetLightning = 0.0f;
-            break;
-        case ReplayWeatherMode::Thunder:
-            targetRain      = 1.0f;
-            targetLightning = 1.0f;
-            break;
-        case ReplayWeatherMode::Recorded:
-            break;
-        }
-        bool const modeChanged         = (mWeatherOverride != mLastAppliedWeather);
-        bool const recordedRainChanged = (mRecordedRain != mLastAppliedRecordedRain);
-        cmd.writeWeather               = true;
-        cmd.rain                       = targetRain;
-        cmd.lightning                  = targetLightning;
-        if (mWeatherOverride == ReplayWeatherMode::Clear) {
-            cmd.writeFog = true;
-            cmd.fog      = 0.0f;
-        } else if (mWeatherOverride != ReplayWeatherMode::Recorded) {
-            cmd.writeFog = true;
-            cmd.fog      = 1.0f;
-        } else if (modeChanged || recordedRainChanged) {
-            cmd.writeFog = true;
-            cmd.fog      = mRecordedRain;
-            if (mRecordedRain > 0.0f) {
-                cmd.primeWeatherRenderer = true;
+        if (auto const levels = resolveWeatherOverride(mWeatherOverride)) {
+            cmd.writeWeather = true;
+            cmd.rain         = levels->rain;
+            cmd.lightning    = levels->lightning;
+            cmd.writeFog     = true;
+            cmd.fog          = levels->fog;
+        } else {
+            bool const modeChanged         = (mWeatherOverride != mLastAppliedWeather);
+            bool const recordedRainChanged = (mRecordedRain != mLastAppliedRecordedRain);
+            cmd.writeWeather               = true;
+            cmd.rain                       = mRecordedRain;
+            cmd.lightning                  = mRecordedLightning;
+            if (modeChanged || recordedRainChanged) {
+                cmd.writeFog = true;
+                cmd.fog      = mRecordedRain;
+                if (mRecordedRain > 0.0f) {
+                    cmd.primeWeatherRenderer = true;
+                }
             }
         }
     }
