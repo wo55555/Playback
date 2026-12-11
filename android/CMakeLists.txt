@@ -450,6 +450,7 @@ set(PLAYBACK_UI_SOURCES
     "${PLAYBACK_ROOT}/src/playback/ui/foundation/Context.cpp"
     "${PLAYBACK_ROOT}/src/playback/ui/foundation/Interaction.cpp"
     "${PLAYBACK_ROOT}/src/playback/ui/foundation/Painter.cpp"
+    "${PLAYBACK_ROOT}/src/playback/ui/foundation/UiFontLoader.cpp"
     "${PLAYBACK_ROOT}/src/playback/ui/theme/Theme.cpp"
     "${PLAYBACK_ROOT}/src/playback/editor/input/KeyMap.cpp"
 )

@@ -475,6 +475,7 @@ local playback_ui_files = {
     "src/playback/ui/foundation/Context.cpp",
     "src/playback/ui/foundation/Interaction.cpp",
     "src/playback/ui/foundation/Painter.cpp",
+    "src/playback/ui/foundation/UiFontLoader.cpp",
     "src/playback/ui/theme/Theme.cpp",
     "src/playback/editor/input/KeyMap.cpp",
 }
