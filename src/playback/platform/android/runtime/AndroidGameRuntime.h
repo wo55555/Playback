@@ -46,6 +46,9 @@ struct AndroidRuntimeStatus {
     bool        scHandleEventHooked{false};
     bool        scBindHooked{false};
     bool        hscTickHooked{false};
+    bool        dimensionGetTimeOfDayHooked{false};
+    bool        lrpTickRainHooked{false};
+    bool        theEndDimensionTickHooked{false};
     bool        nativeUiHooked{false};
     bool        hasClient{false};
     bool        hasScreenModel{false};
@@ -156,6 +159,7 @@ public:
 
     void               setNativeUiCallbacks(NativeUiCallbacks callbacks);
     [[nodiscard]] bool isNativeUiHooked() const noexcept;
+    [[nodiscard]] bool isWorldEnvHooked() const noexcept;
 
     void setThirdPerson(bool thirdPerson);
     void setSimPaused(bool paused);
@@ -164,6 +168,7 @@ public:
     // Replay environment. pinWeather writes the overworld rain and lightning targets only.
     void                  applyWorldTime(int32_t ticks);
     void                  pinWeather(float rain, float lightning, float fog);
+    void                  setDaylightCycleStopped(bool stopped);
     [[nodiscard]] int32_t readLocalDimensionId() const noexcept;
     // True only after readLocalDimensionId has returned >= 0 once in the current world session.
     [[nodiscard]] bool    hasObservedLocalDimension() const noexcept;
@@ -191,6 +196,9 @@ public:
     uint32_t onHudScreenControllerTick(void* ctrl);
     void     onLrcCameraPosUpdater(void* lrc, void* camState);
     float    onLrpGetFov(void* lrp, float alpha, bool applyEffects);
+    float    onDimensionGetTimeOfDay(void* dim, int32_t time, float alpha);
+    void     onLrpTickRain(void* lrp);
+    void     onTheEndDimensionTick(void* dim);
 
 private:
     AndroidGameRuntime();
@@ -249,6 +257,9 @@ private:
     std::atomic<bool>            mHscTickHooked{false};
     std::atomic<bool>            mLrcCameraPosUpdaterHooked{false};
     std::atomic<bool>            mLrpGetFovHooked{false};
+    std::atomic<bool>            mDimensionGetTimeOfDayHooked{false};
+    std::atomic<bool>            mLrpTickRainHooked{false};
+    std::atomic<bool>            mTheEndDimensionTickHooked{false};
     std::atomic<bool>            mNativeUiHooked{false};
     std::atomic<bool>            mForceHideHud{false};
     std::atomic<bool>            mHasWorldLaunchHooks{false};
@@ -279,6 +290,9 @@ private:
     void*                        mOrigHscTick{nullptr};
     void*                        mOrigLrcCameraPosUpdater{nullptr};
     void*                        mOrigLrpGetFov{nullptr};
+    void*                        mOrigDimensionGetTimeOfDay{nullptr};
+    void*                        mOrigLrpTickRain{nullptr};
+    void*                        mOrigTheEndDimensionTick{nullptr};
     std::atomic<void*>           mMcDeleteFn{nullptr};
     std::atomic<std::thread::id> mGameThreadId{};
     std::atomic<uint64_t>        mUpdateTicks{0};
@@ -293,6 +307,7 @@ private:
     std::atomic<bool>            mLoggedFirstSubChunkReqBytes{false};
     std::atomic<bool>            mLoggedWorldTimeUnresolved{false};
     std::atomic<bool>            mLoggedWeatherPinUnresolved{false};
+    std::atomic<bool>            mLoggedDaylightStopUnresolved{false};
     std::atomic<bool>            mLoggedDimensionId{false};
     std::atomic<bool>            mLoggedDimensionProbe{false};
     // Game-thread only. First Actor base address logged per world entry, and the last update tick a

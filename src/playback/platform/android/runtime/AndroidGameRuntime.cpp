@@ -7,6 +7,7 @@
 #include "playback/core/util/PathUtf8.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/PlatformHost.h"
+#include "playback/visuals/ReplayWorldEnvState.h"
 
 #if defined(__ANDROID__)
 #include <dlfcn.h>
@@ -58,6 +59,9 @@ using OptionsSetViewPerspFn    = void (*)(void* options, int perspective);
 using OptionsGetBoolFn         = bool (*)(void* options);
 using LrcCameraPosUpdaterFn    = void (*)(void* lrc, void* camState);
 using LrpGetFovFn              = float (*)(void* lrp, float alpha, bool applyEffects);
+using DimensionGetTimeOfDayFn  = float (*)(void* dim, int32_t time, float alpha);
+using LrpTickRainFn            = void (*)(void* lrp);
+using TheEndDimensionTickFn    = void (*)(void* dim);
 using McBoolFn                 = bool (*)(void* mc);
 using McSetSimTimePauseFn      = void (*)(void* mc, bool paused);
 using McSetSimTimeScaleFn      = void (*)(void* mc, float scale);
@@ -609,6 +613,14 @@ float lrpGetFovDetour(void* lrp, float alpha, bool applyEffects) {
     return AndroidGameRuntime::instance().onLrpGetFov(lrp, alpha, applyEffects);
 }
 
+float dimensionGetTimeOfDayDetour(void* dim, int32_t time, float alpha) {
+    return AndroidGameRuntime::instance().onDimensionGetTimeOfDay(dim, time, alpha);
+}
+
+void lrpTickRainDetour(void* lrp) { AndroidGameRuntime::instance().onLrpTickRain(lrp); }
+
+void theEndDimensionTickDetour(void* dim) { AndroidGameRuntime::instance().onTheEndDimensionTick(dim); }
+
 void proxyDispatcherDtor(void*) noexcept {}
 
 void proxyDispatcherHandle(
@@ -677,6 +689,9 @@ struct AndroidGameRuntime::HookOwner {
     pl::memory::HookHandle hscTickHook;
     pl::memory::HookHandle lrcCameraPosUpdaterHook;
     pl::memory::HookHandle lrpGetFovHook;
+    pl::memory::HookHandle dimensionGetTimeOfDayHook;
+    pl::memory::HookHandle lrpTickRainHook;
+    pl::memory::HookHandle theEndDimensionTickHook;
 #endif
 };
 
@@ -998,6 +1013,45 @@ bool AndroidGameRuntime::initialize() {
         ports::logInfo("AndroidGameRuntime: hooked LevelRendererPlayer::getFov");
     }
 
+    if (installDetour(
+            mDetourAnchors.dimensionGetTimeOfDayVa,
+            mDetourAnchors,
+            reinterpret_cast<pl::memory::FuncPtr>(&dimensionGetTimeOfDayDetour),
+            mOrigDimensionGetTimeOfDay,
+            mHookOwner->dimensionGetTimeOfDayHook,
+            mDimensionGetTimeOfDayHooked,
+            "Dimension::getTimeOfDay"
+        )) {
+        ports::logInfo("AndroidGameRuntime: hooked Dimension::getTimeOfDay");
+    }
+
+    if (installDetour(
+            mDetourAnchors.lrpTickRainVa,
+            mDetourAnchors,
+            reinterpret_cast<pl::memory::FuncPtr>(&lrpTickRainDetour),
+            mOrigLrpTickRain,
+            mHookOwner->lrpTickRainHook,
+            mLrpTickRainHooked,
+            "LevelRendererPlayer::tickRain"
+        )) {
+        ports::logInfo("AndroidGameRuntime: hooked LevelRendererPlayer::tickRain");
+    }
+
+    if (installDetour(
+            mDetourAnchors.theEndDimensionTickVa,
+            mDetourAnchors,
+            reinterpret_cast<pl::memory::FuncPtr>(&theEndDimensionTickDetour),
+            mOrigTheEndDimensionTick,
+            mHookOwner->theEndDimensionTickHook,
+            mTheEndDimensionTickHooked,
+            "TheEndDimension::tick"
+        )) {
+        ports::logInfo(
+            "AndroidGameRuntime: hooked TheEndDimension::tick (dragonFightOff={})",
+            mDetourAnchors.theEndDimensionDragonFightOff
+        );
+    }
+
     mHasWorldLaunchHooks.store(mAnchors.hasWorldLaunchHooks(), std::memory_order_release);
     mHasPacketReplayHooks.store(mAnchors.hasPacketReplayHooks(), std::memory_order_release);
 #else
@@ -1025,6 +1079,9 @@ void AndroidGameRuntime::shutdown() {
         std::lock_guard lock(mLifecycleMutex);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
         if (mHookOwner) {
+            mHookOwner->theEndDimensionTickHook.reset();
+            mHookOwner->lrpTickRainHook.reset();
+            mHookOwner->dimensionGetTimeOfDayHook.reset();
             mHookOwner->lrpGetFovHook.reset();
             mHookOwner->lrcCameraPosUpdaterHook.reset();
             mHookOwner->hscTickHook.reset();
@@ -1053,6 +1110,9 @@ void AndroidGameRuntime::shutdown() {
         mHscTickHooked.store(false, std::memory_order_release);
         mLrcCameraPosUpdaterHooked.store(false, std::memory_order_release);
         mLrpGetFovHooked.store(false, std::memory_order_release);
+        mDimensionGetTimeOfDayHooked.store(false, std::memory_order_release);
+        mLrpTickRainHooked.store(false, std::memory_order_release);
+        mTheEndDimensionTickHooked.store(false, std::memory_order_release);
         mNativeUiHooked.store(false, std::memory_order_release);
         mHasWorldLaunchHooks.store(false, std::memory_order_release);
         mHasPacketReplayHooks.store(false, std::memory_order_release);
@@ -1109,6 +1169,9 @@ void AndroidGameRuntime::shutdown() {
             clearOrigPtr(mOrigHscTick);
             clearOrigPtr(mOrigLrcCameraPosUpdater);
             clearOrigPtr(mOrigLrpGetFov);
+            clearOrigPtr(mOrigDimensionGetTimeOfDay);
+            clearOrigPtr(mOrigLrpTickRain);
+            clearOrigPtr(mOrigTheEndDimensionTick);
             mMcDeleteFn.store(nullptr, std::memory_order_release);
             mInjectingPacket.store(nullptr, std::memory_order_release);
             mGameThreadId.store(std::thread::id{}, std::memory_order_release);
@@ -1243,8 +1306,11 @@ AndroidRuntimeStatus AndroidGameRuntime::status() const {
     out.optionsGetHideHudHooked = mOptionsGetHideHudHooked.load(std::memory_order_acquire);
     out.scHandleEventHooked     = mScHandleEventHooked.load(std::memory_order_acquire);
     out.scBindHooked            = mScBindHooked.load(std::memory_order_acquire);
-    out.hscTickHooked           = mHscTickHooked.load(std::memory_order_acquire);
-    out.nativeUiHooked          = mNativeUiHooked.load(std::memory_order_acquire);
+    out.hscTickHooked               = mHscTickHooked.load(std::memory_order_acquire);
+    out.dimensionGetTimeOfDayHooked = mDimensionGetTimeOfDayHooked.load(std::memory_order_acquire);
+    out.lrpTickRainHooked           = mLrpTickRainHooked.load(std::memory_order_acquire);
+    out.theEndDimensionTickHooked   = mTheEndDimensionTickHooked.load(std::memory_order_acquire);
+    out.nativeUiHooked              = mNativeUiHooked.load(std::memory_order_acquire);
     out.hasClient               = isSanePtr(mClientInstance.load(std::memory_order_acquire));
     out.hasScreenModel          = isSanePtr(mScreenModel.load(std::memory_order_acquire));
     out.worldLaunchReady        = canLaunchReplayWorld();
@@ -1731,6 +1797,11 @@ void AndroidGameRuntime::setNativeUiCallbacks(NativeUiCallbacks callbacks) {
 
 bool AndroidGameRuntime::isNativeUiHooked() const noexcept { return mNativeUiHooked.load(std::memory_order_acquire); }
 
+bool AndroidGameRuntime::isWorldEnvHooked() const noexcept {
+    return mDimensionGetTimeOfDayHooked.load(std::memory_order_acquire)
+        || mLrpTickRainHooked.load(std::memory_order_acquire);
+}
+
 void AndroidGameRuntime::setThirdPerson(bool thirdPerson) {
     int const perspective = thirdPerson ? 1 : 0;
     enqueueGameTask([this, perspective](void* ci) {
@@ -1844,6 +1915,48 @@ void AndroidGameRuntime::pinWeather(float rain, float lightning, float /*fog*/) 
         void* level = reinterpret_cast<CiPtrFn>(stripTag(getLevel))(ci);
         if (!isSanePtr(level)) return;
         pinWeatherOnGameThread(level, rain, lightning);
+    });
+}
+
+void AndroidGameRuntime::setDaylightCycleStopped(bool stopped) {
+    enqueueGameTask([this, stopped](void* ci) {
+        if (!isSanePtr(ci)) return;
+        AndroidGameAnchors const& a = mDetourAnchors;
+
+        SetWorldClockStoppedFn const setStoppedFn =
+            isCodePtrInImage(a.worldClockSetStoppedVa, a)
+                ? reinterpret_cast<SetWorldClockStoppedFn>(stripTag(a.worldClockSetStoppedVa))
+                : nullptr;
+        if (a.levelTimeManagerOff < 0 || a.tickTimeManagerClockRegistryOff < 0 || a.worldClockRegistryKeysOff < 0
+            || a.worldClockRegistryValuesOff < 0 || (!setStoppedFn && a.worldClockStoppedFlagOff < 0)) {
+            if (!mLoggedDaylightStopUnresolved.exchange(true, std::memory_order_acq_rel)) {
+                ports::logWarn("AndroidGameRuntime: WorldClock anchors unresolved; setDaylightCycleStopped disabled");
+            }
+            return;
+        }
+
+        if (!isCodePtrInImage(a.ciGetLevelVa, a) || a.ciGetLevelSlot < 0) return;
+        uintptr_t       getLevel = a.ciGetLevelVa;
+        uintptr_t const ciVt     = readField<uintptr_t>(ci, 0);
+        if (isSaneAddr(ciVt) && stripTag(ciVt) == stripTag(a.vtableClientInstance)) {
+            uintptr_t const slotFn =
+                readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(ciVt)), a.ciGetLevelSlot * 8);
+            if (isCodePtrInImage(slotFn, a)) getLevel = slotFn;
+        }
+        void* level = reinterpret_cast<CiPtrFn>(stripTag(getLevel))(ci);
+        if (!isSanePtr(level)) return;
+
+        (void)setDaylightCycleStoppedInLevel(
+            level,
+            a.levelTimeManagerOff,
+            a.tickTimeManagerClockCtrlOff,
+            a.tickTimeManagerClockRegistryOff,
+            a.worldClockRegistryKeysOff,
+            a.worldClockRegistryValuesOff,
+            a.worldClockStoppedFlagOff,
+            setStoppedFn,
+            stopped
+        );
     });
 }
 
@@ -3095,6 +3208,50 @@ float AndroidGameRuntime::onLrpGetFov(void* lrp, float alpha, bool applyEffects)
 
     auto orig = reinterpret_cast<LrpGetFovFn>(loadOrigPtr(mOrigLrpGetFov));
     return orig ? orig(lrp, alpha, applyEffects) : core::camera::kDefaultCameraFov;
+}
+
+float AndroidGameRuntime::onDimensionGetTimeOfDay(void* dim, int32_t time, float alpha) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    auto orig = reinterpret_cast<DimensionGetTimeOfDayFn>(loadOrigPtr(mOrigDimensionGetTimeOfDay));
+    if (!mStopping.load(std::memory_order_acquire)) {
+        int   whole = time;
+        float frac  = alpha;
+        if (visuals::resolveReplayTimeOfDay(whole, frac)) {
+            return orig ? orig(dim, whole, frac) : 0.0f;
+        }
+    }
+    return orig ? orig(dim, time, alpha) : 0.0f;
+}
+
+void AndroidGameRuntime::onLrpTickRain(void* lrp) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    if (!mStopping.load(std::memory_order_acquire) && visuals::isReplayWorldEnvActive()) {
+        auto const mode = visuals::activeWeatherMode();
+        if (mode == visuals::ReplayWeatherMode::Clear || mode == visuals::ReplayWeatherMode::Overcast) {
+            return;
+        }
+    }
+
+    auto orig = reinterpret_cast<LrpTickRainFn>(loadOrigPtr(mOrigLrpTickRain));
+    if (orig) orig(lrp);
+}
+
+void AndroidGameRuntime::onTheEndDimensionTick(void* dim) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    auto orig = reinterpret_cast<TheEndDimensionTickFn>(loadOrigPtr(mOrigTheEndDimensionTick));
+    if (!orig) return;
+
+    if (!mStopping.load(std::memory_order_acquire) && mReplayIsolationActive.load(std::memory_order_acquire)
+        && mDetourAnchors.theEndDimensionDragonFightOff >= 0) {
+        ScopedDragonFightSuppressor suppressor(dim, mDetourAnchors.theEndDimensionDragonFightOff);
+        orig(dim);
+        return;
+    }
+
+    orig(dim);
 }
 
 } // namespace playback::platform::android

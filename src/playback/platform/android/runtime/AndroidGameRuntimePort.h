@@ -32,6 +32,7 @@ public:
     void setSimulationTimeScale(float speed) override;
     void applyWorldTime(int32_t ticks) override;
     void                  pinWeather(float rain, float lightning, float fog) override;
+    void                  setDaylightCycleStopped(bool stopped) override;
     [[nodiscard]] bool    supportsDimensionReads() const noexcept override;
     [[nodiscard]] int32_t readLocalDimensionId() const noexcept override;
     [[nodiscard]] bool    isDimensionTransitionScreenVisible() const noexcept override;
