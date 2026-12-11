@@ -43,6 +43,11 @@ void LocalViewTracker::recordFrame(float fraction, float pitch, float yaw) {
     mFrames.push_back(Sample{fraction, pitch, yaw});
 }
 
+void LocalViewTracker::noteMissingPlayerFrame() {
+    std::scoped_lock lock(mMutex);
+    mGap = true;
+}
+
 void LocalViewTracker::discardFrames() {
     std::scoped_lock lock(mMutex);
     mFrames.clear();

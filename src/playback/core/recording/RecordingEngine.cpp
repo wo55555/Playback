@@ -643,7 +643,7 @@ void RecordingEngine::recordLocalViewFrame(float alpha) {
 
     auto const rotation = mBackend.readLocalViewRotation();
     if (!rotation.valid) {
-        mLocalView.discardFrames();
+        mLocalView.noteMissingPlayerFrame();
         return;
     }
     mLocalView.recordFrame(alpha, rotation.pitch, rotation.yaw);

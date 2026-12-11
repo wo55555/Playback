@@ -34,6 +34,10 @@ public:
 
     void recordFrame(float fraction, float pitch, float yaw);
 
+    // The local player is gone for this frame. Keep the buffered frames and the previous
+    // sample; only mark the current tick as a gap so its frames are not written.
+    void noteMissingPlayerFrame();
+
     void discardFrames();
 
     [[nodiscard]] std::vector<Sample> takeTickSamples();

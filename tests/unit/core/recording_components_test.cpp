@@ -328,6 +328,29 @@ TEST(LocalViewTrackerTest, FiltersFlatMotionAndRespectsDefaultRate) {
     EXPECT_EQ(tracker.recordedSamples(), 0u);
 }
 
+TEST(LocalViewTrackerTest, MissingPlayerFrameKeepsBufferAndPreviousAndOnlyMarksGap) {
+    // Arrange: a seeded previous sample plus a curved frame still sitting in the buffer.
+    LocalViewTracker tracker;
+    tracker.configureRate(60);
+    (void)tracker.takeTickSamples(1.0f, 2.0f);
+    tracker.recordFrame(0.5f, 30.0f, 60.0f);
+
+    // Act: the local player is missing for one frame, then returns on the next tick.
+    tracker.noteMissingPlayerFrame();
+    auto const afterGap = tracker.takeTickSamples(1.0f, 2.0f);
+
+    tracker.recordFrame(0.5f, 40.0f, 80.0f);
+    auto const afterRecovery = tracker.takeTickSamples(1.0f, 2.0f);
+
+    // Assert: the gapped tick writes nothing, and the previous sample is still the seeded one,
+    // so the next curved tick is recorded instead of being treated as a fresh seed.
+    EXPECT_TRUE(afterGap.empty());
+    ASSERT_EQ(afterRecovery.size(), 1u);
+    EXPECT_FLOAT_EQ(afterRecovery[0].pitch, 40.0f);
+    EXPECT_FLOAT_EQ(afterRecovery[0].yaw, 80.0f);
+    EXPECT_EQ(tracker.recordedTicks(), 1u);
+}
+
 TEST(LocalViewTrackerTest, DiscardFramesDropsBufferedFrames) {
     // Arrange
     LocalViewTracker tracker;
