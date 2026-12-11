@@ -89,6 +89,8 @@ struct ReplayPacketIsolationContext {
     // True only for the loader registration handshake inside a custom runtime packet.
     bool customRuntimeRegistration{false};
     bool recordedItemRegistryAvailable{false};
+    bool filterMovementPackets{true};
+    bool dropLocalServerWorldPackets{false};
 };
 
 enum class ReplayPacketIsolation : uint8_t {
@@ -102,7 +104,6 @@ enum class ReplayPacketIsolation : uint8_t {
     case PacketIds::FullChunkData:
     case PacketIds::SubChunkPacket:
     case PacketIds::SetTime:
-    case PacketIds::CorrectPlayerMovePredictionPacket:
     case PacketIds::AddActor:
     case PacketIds::AddItemActor:
     case PacketIds::AddPlayer:
@@ -119,9 +120,10 @@ enum class ReplayPacketIsolation : uint8_t {
     }
 }
 
-// One decision for every native server packet observed while a replay can be running. Recorded world state replaces
-// the local server's copy; movement corrections stay dropped through a dimension change, while the move itself is kept
-// until the replay world has joined and during that change so the client can finish the transition.
+// One decision for every native server packet observed while a replay can be running. Movement corrections stay
+// dropped through a dimension change when movement filtering is enabled, while the move itself is kept until the
+// replay world has joined and during that change so the client can finish the transition. Local server world packets
+// are dropped only when the caller asks for full world-packet suppression rather than delegating to downstream hooks.
 [[nodiscard]] constexpr ReplayPacketIsolation
 decideReplayPacketIsolation(ReplayPacketIsolationContext const& context, uint16_t id) noexcept {
     if (!context.replayActive || context.injected) return ReplayPacketIsolation::Forward;
@@ -133,16 +135,24 @@ decideReplayPacketIsolation(ReplayPacketIsolationContext const& context, uint16_
         if (context.worldJoined && !context.customRuntimeRegistration) return ReplayPacketIsolation::Drop;
         return ReplayPacketIsolation::Forward;
     }
+    if (id == PacketIds::CorrectPlayerMovePredictionPacket) {
+        return context.filterMovementPackets ? ReplayPacketIsolation::Drop : ReplayPacketIsolation::Forward;
+    }
     if (id == PacketIds::MovePlayer) {
-        if (context.worldJoined && !context.dimensionTransitionPending) return ReplayPacketIsolation::Drop;
+        if (context.filterMovementPackets && context.worldJoined && !context.dimensionTransitionPending) {
+            return ReplayPacketIsolation::Drop;
+        }
         return ReplayPacketIsolation::Forward;
     }
-    if (isNativeServerPacketReplacedByReplay(id)) return ReplayPacketIsolation::Drop;
+    if (context.dropLocalServerWorldPackets && isNativeServerPacketReplacedByReplay(id)) {
+        return ReplayPacketIsolation::Drop;
+    }
     return ReplayPacketIsolation::Forward;
 }
 
 [[nodiscard]] constexpr bool shouldDropNativeServerPacketDuringReplay(uint16_t id) noexcept {
-    return id == PacketIds::MovePlayer || isNativeServerPacketReplacedByReplay(id);
+    return id == PacketIds::MovePlayer || id == PacketIds::CorrectPlayerMovePredictionPacket
+        || isNativeServerPacketReplacedByReplay(id);
 }
 
 [[nodiscard]] constexpr bool shouldDropClientToServerPacketDuringReplay(uint16_t id) noexcept {

@@ -210,39 +210,40 @@ void dispatchPacket(
         }
     };
     if (auto& replaySession = ReplaySession::getInstance(); replaySession.isIsolatingReplayWorld()) {
-        if (game::compat::shouldFilterMovePacketsInDispatcher()) {
-            // Post-join custom runtime packets are dropped so loaded mods cannot alter the replay world, while the
-            // loader's own registration handshake is kept. Its payload is only written when the decision needs it.
-            bool const customRuntime = packet->getId() == MinecraftPacketIds::LeviLaminaRuntimePacket;
-            if (customRuntime && !replaySession.isInjectingPacket(packet.get()) && replaySession.hasJoinedReplayWorld()
-                && payload.empty()) {
-                ensureCustomPayload();
-            }
-            core::protocol::ReplayPacketIsolationContext context;
-            context.replayActive               = true;
-            context.worldJoined                = replaySession.hasJoinedReplayWorld();
-            context.dimensionTransitionPending = replaySession.isDimensionTransitionPending();
-            context.injected                   = replaySession.isInjectingPacket(packet.get());
-            context.customRuntimeRegistration  = customRuntime && playback::packet::isLeviLaminaRegisterPacket(payload);
-            context.recordedItemRegistryAvailable =
-                packet->getId() == MinecraftPacketIds::ItemRegistryPacket && replaySession.hasRecordedItemRegistry();
-            switch (core::protocol::decideReplayPacketIsolation(context, static_cast<uint16_t>(packet->getId()))) {
-            case core::protocol::ReplayPacketIsolation::Drop:
+        // Post-join custom runtime packets are dropped so loaded mods cannot alter the replay world, while the
+        // loader's own registration handshake is kept. Its payload is only written when the decision needs it.
+        bool const customRuntime = packet->getId() == MinecraftPacketIds::LeviLaminaRuntimePacket;
+        bool const injected      = replaySession.isInjectingPacket(packet.get());
+        bool const worldJoined   = replaySession.hasJoinedReplayWorld();
+        if (customRuntime && !injected && worldJoined && payload.empty()) {
+            ensureCustomPayload();
+        }
+        core::protocol::ReplayPacketIsolationContext context;
+        context.replayActive               = true;
+        context.worldJoined                = worldJoined;
+        context.dimensionTransitionPending = replaySession.isDimensionTransitionPending();
+        context.injected                   = injected;
+        context.customRuntimeRegistration  = customRuntime && playback::packet::isLeviLaminaRegisterPacket(payload);
+        context.recordedItemRegistryAvailable =
+            packet->getId() == MinecraftPacketIds::ItemRegistryPacket && replaySession.hasRecordedItemRegistry();
+        context.filterMovementPackets       = game::compat::shouldFilterMovePacketsInDispatcher();
+        context.dropLocalServerWorldPackets = false;
+        switch (core::protocol::decideReplayPacketIsolation(context, static_cast<uint16_t>(packet->getId()))) {
+        case core::protocol::ReplayPacketIsolation::Drop:
+            return;
+        case core::protocol::ReplayPacketIsolation::ReplaceWithRecorded:
+            // The server's own table carries the data-driven item versions and components (icons) that a table
+            // rebuilt from the client registry loses. The client builds its registry from the first table only, so
+            // during replay the local world's table is swapped for the recorded one.
+            if (auto recorded = replaySession.takeRecordedItemRegistry()) {
+                std::shared_ptr<Packet> swapped = std::const_pointer_cast<ItemRegistryPacket>(recorded);
+                original(dispatcher, source, callback, swapped);
+                replaySession.logRecordedItemRegistryApplied(*recorded);
                 return;
-            case core::protocol::ReplayPacketIsolation::ReplaceWithRecorded:
-                // The server's own table carries the data-driven item versions and components (icons) that a table
-                // rebuilt from the client registry loses. The client builds its registry from the first table only, so
-                // during replay the local world's table is swapped for the recorded one.
-                if (auto recorded = replaySession.takeRecordedItemRegistry()) {
-                    std::shared_ptr<Packet> swapped = std::const_pointer_cast<ItemRegistryPacket>(recorded);
-                    original(dispatcher, source, callback, swapped);
-                    replaySession.logRecordedItemRegistryApplied(*recorded);
-                    return;
-                }
-                break;
-            case core::protocol::ReplayPacketIsolation::Forward:
-                break;
             }
+            break;
+        case core::protocol::ReplayPacketIsolation::Forward:
+            break;
         }
         original(dispatcher, source, callback, packet);
         return;
