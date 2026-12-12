@@ -2,6 +2,8 @@
 
 #include "OfflineRenderBoundary.h"
 
+#include "playback/keyframe/CameraTimelineRegistry.h"
+
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -20,6 +22,26 @@ class SoftwareOfflineRenderState {
 public:
     explicit SoftwareOfflineRenderState(SoftwareOfflineRenderSources sources) : mSources(std::move(sources)) {}
 
+    ~SoftwareOfflineRenderState() {
+        keyframe::CameraTimelineRenderContextHandle cameraContext;
+        bool                                        hadPublished = false;
+        {
+            std::scoped_lock lock(mMutex);
+            if (mClockPublished) {
+                hadPublished    = true;
+                mClockPublished = false;
+                mClockToken     = 0;
+                cameraContext   = std::move(mCameraContext);
+            }
+        }
+        if (cameraContext) {
+            keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Export, cameraContext);
+        }
+        if (hadPublished && mSources.finishRenderTime) {
+            mSources.finishRenderTime();
+        }
+    }
+
     [[nodiscard]] bool clockInstalled() const { return bound(mSources.presentedFrameCount); }
 
     [[nodiscard]] OfflineRenderClockPublishResult
@@ -30,23 +52,67 @@ public:
             return OfflineRenderClockPublishResult::InvalidSample;
         }
 
-        std::scoped_lock lock(mMutex);
-        if (mClockPublished) return OfflineRenderClockPublishResult::Busy;
+        uint64_t id = 0;
+        {
+            std::scoped_lock lock(mMutex);
+            if (mClockPublished) return OfflineRenderClockPublishResult::Busy;
 
-        uint64_t id = mNextClockId++;
-        if (mNextClockId == 0) ++mNextClockId;
-        mClockPublished     = true;
-        mClockToken         = id;
-        mPresentedAtPublish = mSources.presentedFrameCount();
-        token.id            = id;
+            id = mNextClockId++;
+            if (mNextClockId == 0) ++mNextClockId;
+            mClockPublished     = true;
+            mClockToken         = id;
+            mPresentedAtPublish = mSources.presentedFrameCount();
+            token.id            = id;
+        }
+
+        auto cameraSample  = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Export, sample.replayTime);
+        auto cameraContext = keyframe::publishCameraTimelineRenderContext(
+            keyframe::CameraTimelineRenderContext{
+                sample.replayTime,
+                keyframe::CameraTimelineSource::Export,
+                id,
+                cameraSample,
+                {},
+                sample.frameIndex,
+            }
+        );
+
+        bool stored = false;
+        {
+            std::scoped_lock lock(mMutex);
+            if (mClockPublished && mClockToken == id) {
+                mCameraContext = cameraContext;
+                stored         = true;
+            }
+        }
+        if (!stored) {
+            keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Export, cameraContext);
+            return OfflineRenderClockPublishResult::Published;
+        }
+
+        if (cameraSample) {
+            bool const firstPerson = cameraSample->mode == state::editing::model::CameraKeyframeMode::FirstPerson;
+            bool const thirdPerson = cameraSample->mode == state::editing::model::CameraKeyframeMode::ThirdPerson;
+            if (mSources.setSubjectHidden) mSources.setSubjectHidden(firstPerson);
+            if (mSources.setSubjectThirdPerson) mSources.setSubjectThirdPerson(thirdPerson);
+        }
+        if (mSources.advanceRenderTime) mSources.advanceRenderTime(sample.kind, sample.deltaTicks, true);
         return OfflineRenderClockPublishResult::Published;
     }
 
     void clear(OfflineRenderClockToken token) {
-        std::scoped_lock lock(mMutex);
-        if (!mClockPublished || mClockToken != token.id) return;
-        mClockPublished = false;
-        mClockToken     = 0;
+        keyframe::CameraTimelineRenderContextHandle cameraContext;
+        {
+            std::scoped_lock lock(mMutex);
+            if (!mClockPublished || mClockToken != token.id) return;
+            mClockPublished = false;
+            mClockToken     = 0;
+            cameraContext   = std::move(mCameraContext);
+        }
+        if (cameraContext) {
+            keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Export, cameraContext);
+        }
+        if (mSources.finishRenderTime) mSources.finishRenderTime();
     }
 
     // A presented frame is the only signal that the published sample was drawn. The count is sampled at publish, so
@@ -58,26 +124,51 @@ public:
     }
 
     [[nodiscard]] bool beginTickGate() {
+        if (mSources.beginTickGate && mSources.beginTickGate()) {
+            std::scoped_lock lock(mMutex);
+            mUsingNativeTickGate = true;
+            mTickGateActive      = true;
+            mTickPending         = false;
+            mTickCompleted       = false;
+            mTickCompletion.reset();
+            return true;
+        }
         if (!bound(mSources.clientUpdateCount)) return false;
         std::scoped_lock lock(mMutex);
         if (mTickGateActive) return false;
-        mTickGateActive = true;
-        mTickPending    = false;
-        mTickCompleted  = false;
+        mUsingNativeTickGate = false;
+        mTickGateActive      = true;
+        mTickPending         = false;
+        mTickCompleted       = false;
         mTickCompletion.reset();
         return true;
     }
 
     void endTickGate() {
-        std::scoped_lock lock(mMutex);
-        mTickGateActive = false;
-        mTickPending    = false;
-        mTickCompleted  = false;
-        mTickCompletion.reset();
+        bool useNative = false;
+        {
+            std::scoped_lock lock(mMutex);
+            useNative            = mUsingNativeTickGate;
+            mUsingNativeTickGate = false;
+            mTickGateActive      = false;
+            mTickPending         = false;
+            mTickCompleted       = false;
+            mTickCompletion.reset();
+        }
+        if (useNative && mSources.endTickGate) mSources.endTickGate();
     }
 
     [[nodiscard]] runtime::OfflineReplayTickRequestResult requestTick(runtime::OfflineReplayTickToken& token) {
         token = {};
+        bool useNative = false;
+        {
+            std::scoped_lock lock(mMutex);
+            useNative = mUsingNativeTickGate;
+        }
+        if (useNative) {
+            return mSources.requestTick ? mSources.requestTick(token)
+                                        : runtime::OfflineReplayTickRequestResult::Unavailable;
+        }
         if (!bound(mSources.clientUpdateCount)) return runtime::OfflineReplayTickRequestResult::Unavailable;
 
         std::scoped_lock lock(mMutex);
@@ -100,6 +191,14 @@ public:
     // Completing is observed here, matching the Windows gate where the client update hook writes the completion before
     // wasTickCompleted can see it.
     [[nodiscard]] bool tickCompleted(runtime::OfflineReplayTickToken token) {
+        bool useNative = false;
+        {
+            std::scoped_lock lock(mMutex);
+            useNative = mUsingNativeTickGate;
+        }
+        if (useNative) {
+            return mSources.wasTickCompleted && mSources.wasTickCompleted(token);
+        }
         std::scoped_lock lock(mMutex);
         if (!token || !mTickGateActive || mTickToken != token.id) return false;
         observeTickLocked();
@@ -108,12 +207,32 @@ public:
 
     [[nodiscard]] std::optional<runtime::OfflineReplayTickCompletion>
     tickCompletion(runtime::OfflineReplayTickToken token) {
+        bool useNative = false;
+        {
+            std::scoped_lock lock(mMutex);
+            useNative = mUsingNativeTickGate;
+        }
+        if (useNative) {
+            return mSources.tickCompletion ? mSources.tickCompletion(token) : std::nullopt;
+        }
         std::scoped_lock lock(mMutex);
         if (!token || !mTickGateActive || mTickToken != token.id) return std::nullopt;
         observeTickLocked();
         if (!mTickCompletion || mTickCompletion->token != token.id) return std::nullopt;
         return mTickCompletion;
     }
+
+    void onExecutorOpen() {
+        if (mSources.beginRenderTime) mSources.beginRenderTime();
+        if (mSources.setExportThrottlingDisabled) mSources.setExportThrottlingDisabled(true);
+    }
+
+    void onExecutorClose() {
+        if (mSources.endRenderTime) mSources.endRenderTime();
+        if (mSources.setExportThrottlingDisabled) mSources.setExportThrottlingDisabled(false);
+    }
+
+    [[nodiscard]] SoftwareOfflineRenderSources const& sources() const noexcept { return mSources; }
 
     [[nodiscard]] visuals::IExportFrameCapture* capture() const noexcept { return mSources.capture; }
 
@@ -141,6 +260,8 @@ private:
     bool                                                mClockPublished{};
     uint64_t                                            mClockToken{};
     uint64_t                                            mPresentedAtPublish{};
+    keyframe::CameraTimelineRenderContextHandle         mCameraContext;
+    bool                                                mUsingNativeTickGate{};
     bool                                                mTickGateActive{};
     bool                                                mTickPending{};
     bool                                                mTickCompleted{};
@@ -163,14 +284,19 @@ public:
         close();
         mRenderWidth  = settings.resolutionX;
         mRenderHeight = settings.resolutionY;
+        mExtraRenders = settings.extraRenders;
         mOpen         = true;
+        if (mState) mState->onExecutorOpen();
         return true;
     }
 
     void close() override {
-        mOpen = false;
+        bool const wasOpen = mOpen;
+        mOpen              = false;
+        mExtraRenders      = 0;
         mPendingTicket.reset();
         mMessage.clear();
+        if (wasOpen && mState) mState->onExecutorClose();
     }
 
     [[nodiscard]] OfflineRenderFrameExecutionResult
@@ -203,8 +329,10 @@ public:
         if (!mPendingTicket || !sameTicket(*mPendingTicket, ticket)) return;
         mPendingTicket.reset();
     }
-    void                   pollCapture() override {}
-    [[nodiscard]] uint32_t extraRenders() const override { return 0; }
+    void pollCapture() override {
+        if (auto* cap = mState ? mState->capture() : nullptr) cap->pollFrameCapture();
+    }
+    [[nodiscard]] uint32_t extraRenders() const override { return mExtraRenders; }
 
     [[nodiscard]] OfflineRenderFrameExecutorStatus status() const override {
         return {mOpen, false, mOpen, mRenderWidth, mRenderHeight, mMessage};
@@ -222,6 +350,7 @@ private:
     std::optional<visuals::FrameTicket>         mPendingTicket;
     uint32_t                                    mRenderWidth{};
     uint32_t                                    mRenderHeight{};
+    uint32_t                                    mExtraRenders{};
     bool                                        mOpen{};
     std::string                                 mMessage;
 };
@@ -245,10 +374,13 @@ makeSoftwareOfflineRenderPlatformPort(std::shared_ptr<SoftwareOfflineRenderState
     port.requestTick      = [held](runtime::OfflineReplayTickToken& token) { return held->requestTick(token); };
     port.wasTickCompleted = [held](runtime::OfflineReplayTickToken token) { return held->tickCompleted(token); };
     port.tickCompletion   = [held](runtime::OfflineReplayTickToken token) { return held->tickCompletion(token); };
-    port.capture          = held->capture();
-    port.now              = [held] { return held->now(); };
-    // markCaptureArmed, retryMissedScene, rendererCamera, pushEntityVisibility and skyBeforeForce stay unbound.
-    // OfflineRenderBoundary calls each of them only after a null check.
+    auto const& sources   = held->sources();
+    if (sources.rendererCamera) port.rendererCamera = sources.rendererCamera;
+    if (sources.pushEntityVisibility) port.pushEntityVisibility = sources.pushEntityVisibility;
+    if (sources.setSolidSky) port.setSolidSky = sources.setSolidSky;
+    if (sources.skyBeforeForce) port.skyBeforeForce = sources.skyBeforeForce;
+    port.capture = held->capture();
+    port.now     = [held] { return held->now(); };
     return port;
 }
 
@@ -261,8 +393,13 @@ makeSoftwareFrameExecutor(std::shared_ptr<SoftwareOfflineRenderState> const& sta
 ExportDriverPlatformPort makeSoftwareExportDriverPlatformPort(SoftwareOfflineRenderSources sources) {
     ExportDriverPlatformPort port;
     port.isIdleDetectionGuardInstalled = [] { return true; };
-    port.hookOfflineRenderClock        = [](bool) { return true; };
-    port.isOfflineRenderClockInstalled = [sources] { return bound(sources.presentedFrameCount); };
+    port.hookOfflineRenderClock        = sources.hookOfflineRenderClock ? sources.hookOfflineRenderClock
+                                                                        : std::function<bool(bool)>{[](bool) { return true; }};
+    port.isOfflineRenderClockInstalled =
+        sources.isOfflineRenderClockInstalled
+            ? sources.isOfflineRenderClockInstalled
+            : std::function<bool()>{[sources] { return bound(sources.presentedFrameCount); }};
+    if (sources.takeTickPacing) port.takeOfflineReplayTickPacing = sources.takeTickPacing;
     port.makeRenderBoundary            = [sources](ports::IReplaySession& replay) {
         // The Windows gate reads ReplaySession::getAppliedReplayTick itself. This seam cannot, so the session the
         // boundary is built for supplies it unless the caller already bound one.

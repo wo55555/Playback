@@ -1,5 +1,6 @@
 #include "playback/exporting/OfflineRenderBoundary.h"
 #include "playback/exporting/SoftwareOfflineRender.h"
+#include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 
 #include "testing/fakes/fake_replay_session.h"
@@ -37,11 +38,12 @@ public:
     }
     [[nodiscard]] visuals::FrameTapStatus exportCaptureStatus() const override { return captureStatus; }
     [[nodiscard]] bool                    canCaptureSubmittedScene() const override { return true; }
-    void                                  pollFrameCapture() override {}
+    void                                  pollFrameCapture() override { ++pollCount; }
 
     std::optional<visuals::FrameTicket> armedTicket;
     std::deque<visuals::CapturedFrame>  readyFrames;
     visuals::FrameTapStatus             captureStatus{};
+    uint32_t                            pollCount{};
 };
 
 struct Counters {
@@ -454,6 +456,178 @@ TEST(SoftwareOfflineRenderTest, BoundarySubmitsFramesOnceUpdatesAndPresentedFram
     }
     EXPECT_EQ(submissions, 2);
     boundary.close();
+}
+
+TEST(SoftwareOfflineRenderTest, ExecutorHonorsExtraRendersPollsCaptureAndDrivesRenderTimeLifecycle) {
+    Counters counters;
+    int      beginCalls{};
+    int      endCalls{};
+    bool     throttlingDisabled{};
+    int      throttlingCalls{};
+
+    auto sources                        = counters.sources();
+    sources.beginRenderTime             = [&] { ++beginCalls; };
+    sources.endRenderTime               = [&] { ++endCalls; };
+    sources.setExportThrottlingDisabled = [&](bool disabled) {
+        throttlingDisabled = disabled;
+        ++throttlingCalls;
+    };
+
+    auto const state    = makeSoftwareOfflineRenderState(std::move(sources));
+    auto       executor = makeSoftwareFrameExecutor(state);
+    EXPECT_EQ(executor->extraRenders(), 0u);
+
+    ExportSettings settings;
+    settings.extraRenders = 3;
+    ASSERT_TRUE(executor->open(settings, {}, {}));
+    EXPECT_EQ(executor->extraRenders(), 3u);
+    EXPECT_EQ(beginCalls, 1);
+    EXPECT_EQ(endCalls, 0);
+    EXPECT_TRUE(throttlingDisabled);
+    EXPECT_EQ(throttlingCalls, 1);
+
+    executor->pollCapture();
+    executor->pollCapture();
+    EXPECT_EQ(counters.capture.pollCount, 2u);
+
+    executor->close();
+    EXPECT_EQ(executor->extraRenders(), 0u);
+    EXPECT_EQ(endCalls, 1);
+    EXPECT_FALSE(throttlingDisabled);
+    EXPECT_EQ(throttlingCalls, 2);
+
+    // Repeated close() must not re-fire onExecutorClose().
+    executor->close();
+    EXPECT_EQ(endCalls, 1);
+    EXPECT_EQ(throttlingCalls, 2);
+}
+
+TEST(SoftwareOfflineRenderTest, PlatformPortForwardsVisualHooksAndDelegatesNativeTickGateWithFallback) {
+    Counters counters;
+    bool     cameraCalled{};
+    bool     visibilityCalled{};
+    bool     setSkyCalled{};
+    bool     getSkyCalled{};
+    bool     nativeBeginCalled{};
+    bool     nativeEndCalled{};
+    bool     nativeRequestCalled{};
+    bool     nativeCompletedCalled{};
+    bool     nativeCompletionCalled{};
+    bool     nativeBeginResult = true;
+
+    auto sources           = counters.sources();
+    sources.rendererCamera = [&]() -> std::optional<keyframe::CameraRenderState> {
+        cameraCalled = true;
+        return keyframe::CameraRenderState{};
+    };
+    sources.pushEntityVisibility = [&](core::replay::EntityVisibilityState) { visibilityCalled = true; };
+    sources.setSolidSky          = [&](bool, uint32_t) { setSkyCalled = true; };
+    sources.skyBeforeForce       = [&]() -> std::optional<std::pair<bool, uint32_t>> {
+        getSkyCalled = true;
+        return std::pair<bool, uint32_t>{true, 0x112233u};
+    };
+    sources.beginTickGate = [&] {
+        nativeBeginCalled = true;
+        return nativeBeginResult;
+    };
+    sources.endTickGate = [&] { nativeEndCalled = true; };
+    sources.requestTick = [&](runtime::OfflineReplayTickToken& token) {
+        nativeRequestCalled = true;
+        token.id            = 77;
+        return runtime::OfflineReplayTickRequestResult::Requested;
+    };
+    sources.wasTickCompleted = [&](runtime::OfflineReplayTickToken token) {
+        nativeCompletedCalled = true;
+        return token.id == 77;
+    };
+    sources.tickCompletion =
+        [&](runtime::OfflineReplayTickToken token) -> std::optional<runtime::OfflineReplayTickCompletion> {
+        nativeCompletionCalled = true;
+        return runtime::OfflineReplayTickCompletion{token.id, 10, 11, true};
+    };
+
+    auto const port = makeSoftwareOfflineRenderPlatformPort(sources);
+    ASSERT_TRUE(static_cast<bool>(port.rendererCamera));
+    ASSERT_TRUE(static_cast<bool>(port.pushEntityVisibility));
+    ASSERT_TRUE(static_cast<bool>(port.setSolidSky));
+    ASSERT_TRUE(static_cast<bool>(port.skyBeforeForce));
+
+    EXPECT_TRUE(port.rendererCamera().has_value());
+    port.pushEntityVisibility({});
+    port.setSolidSky(true, 0x445566u);
+    EXPECT_TRUE(port.skyBeforeForce().has_value());
+    EXPECT_TRUE(cameraCalled);
+    EXPECT_TRUE(visibilityCalled);
+    EXPECT_TRUE(setSkyCalled);
+    EXPECT_TRUE(getSkyCalled);
+
+    ASSERT_TRUE(port.beginTickGate());
+    EXPECT_TRUE(nativeBeginCalled);
+    runtime::OfflineReplayTickToken token;
+    EXPECT_EQ(port.requestTick(token), runtime::OfflineReplayTickRequestResult::Requested);
+    EXPECT_EQ(token.id, 77u);
+    EXPECT_TRUE(nativeRequestCalled);
+    EXPECT_TRUE(port.wasTickCompleted(token));
+    EXPECT_TRUE(nativeCompletedCalled);
+    auto const completion = port.tickCompletion(token);
+    ASSERT_TRUE(completion.has_value());
+    EXPECT_EQ(completion->token, 77u);
+    EXPECT_TRUE(nativeCompletionCalled);
+    port.endTickGate();
+    EXPECT_TRUE(nativeEndCalled);
+
+    // Fallback to software clientUpdateCount gate when native beginTickGate returns false.
+    nativeBeginResult   = false;
+    nativeRequestCalled = false;
+    ASSERT_TRUE(port.beginTickGate());
+    runtime::OfflineReplayTickToken swToken;
+    EXPECT_EQ(port.requestTick(swToken), runtime::OfflineReplayTickRequestResult::Requested);
+    EXPECT_FALSE(nativeRequestCalled);
+    EXPECT_FALSE(port.wasTickCompleted(swToken));
+    counters.runClientUpdate();
+    EXPECT_TRUE(port.wasTickCompleted(swToken));
+    port.endTickGate();
+}
+
+TEST(SoftwareOfflineRenderTest, PublishAndClearDriveExportCameraContextAndRenderTimeHooks) {
+    Counters               counters;
+    bool                   advanceCalled{};
+    OfflineRenderClockKind advancedKind{OfflineRenderClockKind::KeepAlive};
+    float                  advancedDelta{};
+    bool                   advancedFirst{};
+    int                    finishCalls{};
+
+    auto sources              = counters.sources();
+    sources.advanceRenderTime = [&](OfflineRenderClockKind kind, float delta, bool first) {
+        advanceCalled = true;
+        advancedKind  = kind;
+        advancedDelta = delta;
+        advancedFirst = first;
+    };
+    sources.finishRenderTime = [&] { ++finishCalls; };
+
+    auto const port = makeSoftwareOfflineRenderPlatformPort(sources);
+    keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Export);
+
+    OfflineRenderClockSample sample = sampleAt(5);
+    sample.deltaTicks               = 0.5f;
+    sample.frameIndex               = 42;
+    OfflineRenderClockToken token;
+    ASSERT_EQ(port.publishClockSample(sample, token), OfflineRenderClockPublishResult::Published);
+
+    auto const context = keyframe::currentCameraTimelineRenderContext();
+    ASSERT_NE(context, nullptr);
+    EXPECT_EQ(context->source, keyframe::CameraTimelineSource::Export);
+    EXPECT_EQ(context->renderToken, token.id);
+    EXPECT_EQ(context->frameIndex, 42u);
+    EXPECT_TRUE(advanceCalled);
+    EXPECT_EQ(advancedKind, OfflineRenderClockKind::Capture);
+    EXPECT_FLOAT_EQ(advancedDelta, 0.5f);
+    EXPECT_TRUE(advancedFirst);
+
+    port.clearClockSample(token);
+    EXPECT_EQ(keyframe::currentCameraTimelineRenderContext(), nullptr);
+    EXPECT_EQ(finishCalls, 1);
 }
 
 } // namespace

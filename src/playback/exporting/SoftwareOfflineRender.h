@@ -27,6 +27,32 @@ struct SoftwareOfflineRenderSources {
     // The platform supplies IReplaySession::getAppliedReplayTick. Null reports 0 for both ends of the completion.
     std::function<int()>          sessionTick;
     visuals::IExportFrameCapture* capture{};
+
+    // Optional visual/camera bindings forwarded to OfflineRenderPlatformPort when set.
+    std::function<std::optional<keyframe::CameraRenderState>()> rendererCamera;
+    std::function<void(core::replay::EntityVisibilityState)>    pushEntityVisibility;
+    std::function<void(bool, uint32_t)>                         setSolidSky;
+    std::function<std::optional<std::pair<bool, uint32_t>>()>   skyBeforeForce;
+
+    // Optional native tick-gate overrides. When beginTickGate is bound and returns true, tick-gate calls delegate
+    // to these callbacks instead of the software clientUpdateCount gate.
+    std::function<bool()>                                                                    beginTickGate;
+    std::function<void()>                                                                    endTickGate;
+    std::function<runtime::OfflineReplayTickRequestResult(runtime::OfflineReplayTickToken&)> requestTick;
+    std::function<bool(runtime::OfflineReplayTickToken)>                                     wasTickCompleted;
+    std::function<std::optional<runtime::OfflineReplayTickCompletion>(runtime::OfflineReplayTickToken)> tickCompletion;
+    std::function<runtime::OfflineReplayTickPacing()>                                                   takeTickPacing;
+
+    // Optional render-time, offline clock, and camera-subject hooks.
+    std::function<bool(bool)>                                hookOfflineRenderClock;
+    std::function<bool()>                                    isOfflineRenderClockInstalled;
+    std::function<void()>                                    beginRenderTime;
+    std::function<void(OfflineRenderClockKind, float, bool)> advanceRenderTime;
+    std::function<void()>                                    finishRenderTime;
+    std::function<void()>                                    endRenderTime;
+    std::function<void(bool)>                                setExportThrottlingDisabled;
+    std::function<void(bool)>                                setSubjectHidden;
+    std::function<void(bool)>                                setSubjectThirdPerson;
 };
 
 // Clock publish returns Published. wasSampleApplied becomes true once presentedFrameCount advances past the count
