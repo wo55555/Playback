@@ -1,6 +1,8 @@
 #include "playback/platform/android/AndroidPlatformHost.h"
 
 #include "playback/configuration/ConfigStore.h"
+#include "playback/platform/android/AndroidJniBridge.h"
+#include "playback/platform/android/renderer/AndroidFilePickerOverlay.h"
 #include "playback/profiles/TargetProfile.h"
 
 #include <pl/Logger.hpp>
@@ -16,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -73,12 +76,18 @@ AndroidPlatformHost::AndroidPlatformHost(std::filesystem::path modDir, pl::log::
 : mModDir(std::move(modDir)),
   mDataDir(mModDir / "data"),
   mConfigDir(mModDir / "config"),
-  mLogger(logger) {
+  mLogger(logger),
+  mJniBridge(std::make_unique<AndroidJniBridge>()),
+  mFilePicker(std::make_unique<AndroidFilePickerOverlay>()) {
     ensureDirectories();
     if (!loadConfig()) {
         (void)saveConfig();
     }
 }
+
+AndroidPlatformHost::~AndroidPlatformHost() = default;
+
+void AndroidPlatformHost::setJavaVm(void* javaVm) noexcept { mJniBridge->setJavaVm(javaVm); }
 
 void AndroidPlatformHost::ensureDirectories() const { configuration::ensureWorkspaceDirectories(mDataDir, mConfigDir); }
 
@@ -155,8 +164,8 @@ ports::PlatformTraits AndroidPlatformHost::traits() const noexcept {
         .hasDesktopWindow           = false,
         .supportsExternalProcess    = false,
         .caseSensitiveFs            = true,
-        .supportsFilePicker         = false,
-        .supportsRevealPath         = false,
+        .supportsFilePicker         = true,
+        .supportsRevealPath         = true,
         .supportsVideoEncoding      = true,
         .supportsGameAudioCapture   = mGameAudioCaptureSupported.load(std::memory_order_acquire),
         .supportsExternalAudio      = true,
@@ -203,19 +212,28 @@ bool AndroidPlatformHost::patchVtableSlot(void** slot, void* newFn, void** oldFn
 #endif
 }
 
+void AndroidPlatformHost::drawPlatformOverlays(int surfaceW, int surfaceH, float dpiScale) {
+    mFilePicker->draw(surfaceW, surfaceH, dpiScale);
+}
+
+bool AndroidPlatformHost::isFilePickerOpen() const noexcept { return mFilePicker && mFilePicker->isOpen(); }
+
+void AndroidPlatformHost::cancelActiveFilePick() { mFilePicker->cancelActive(); }
+
 void AndroidPlatformHost::requestFilePick(ports::FilePickRequest request, ports::FilePickCallback callback) {
-    (void)request;
-    // TODO(android-phase4): wire Android SAF ACTION_OPEN_DOCUMENT / ACTION_OPEN_DOCUMENT_TREE via JNI Activity bridge.
-    log(ports::LogLevel::Warn, "TODO(android-phase4): Android SAF file picker is not wired yet");
-    if (callback) {
-        callback(std::nullopt);
-    }
+    auto roots = mJniBridge->queryStorageRoots(modDir(), dataDir(), exportRootDir());
+    mFilePicker->openPicker(std::move(request), std::move(roots), std::move(callback));
 }
 
 bool AndroidPlatformHost::revealPath(std::filesystem::path const& path) {
-    (void)path;
-    // TODO(android-phase4): wire Android FileProvider / share Intent bridge.
-    log(ports::LogLevel::Debug, "TODO(android-phase4): Android revealPath share intent is not wired yet");
+    auto const result = mJniBridge->revealPath(path);
+    if (result.outcome == RevealOutcome::OpenedSystemIntent) return true;
+    if (result.outcome == RevealOutcome::CopiedPathFallback) {
+        auto roots = mJniBridge->queryStorageRoots(modDir(), dataDir(), exportRootDir());
+        mFilePicker->openRevealBrowser(path, std::move(roots), "Path copied to clipboard: " + result.detail);
+        return true;
+    }
+    log(ports::LogLevel::Warn, "Failed to reveal path: " + result.detail);
     return false;
 }
 
@@ -297,14 +315,33 @@ int AndroidPlatformHost::currentProtocolVersion() const {
     return profiles::resolveNetworkProtocolVersionForGameVersion(gameVersion, profile.networkProtocolVersion);
 }
 
+void AndroidPlatformHost::setLifecycleCallbacks(std::function<void()> onPause, std::function<void()> onResume) {
+    std::lock_guard lock(mLifecycleMutex);
+    mOnPauseCallback  = std::move(onPause);
+    mOnResumeCallback = std::move(onResume);
+}
+
 void AndroidPlatformHost::onActivityPause() {
-    // TODO(android-phase4): flush active project / recorder state on Android Activity onPause.
-    log(ports::LogLevel::Debug, "TODO(android-phase4): AndroidPlatformHost::onActivityPause");
+    if (mActivityPaused.exchange(true)) return;
+    log(ports::LogLevel::Debug, "Android activity paused");
+    (void)saveConfig();
+    std::function<void()> callback;
+    {
+        std::lock_guard lock(mLifecycleMutex);
+        callback = mOnPauseCallback;
+    }
+    if (callback) callback();
 }
 
 void AndroidPlatformHost::onActivityResume() {
-    // TODO(android-phase4): restore overlay / audio state on Android Activity onResume.
-    log(ports::LogLevel::Debug, "TODO(android-phase4): AndroidPlatformHost::onActivityResume");
+    if (!mActivityPaused.exchange(false)) return;
+    log(ports::LogLevel::Debug, "Android activity resumed");
+    std::function<void()> callback;
+    {
+        std::lock_guard lock(mLifecycleMutex);
+        callback = mOnResumeCallback;
+    }
+    if (callback) callback();
 }
 
 } // namespace playback::platform::android

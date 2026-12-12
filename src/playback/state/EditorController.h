@@ -32,6 +32,7 @@ public:
     void tickExportBeforeClientUpdate();
     void tickExportDuringGraphics();
     void tick(bool hudVisible);
+    void flushProject();
 
     // World name of the replay that is open, from the browser list; empty when unknown.
     [[nodiscard]] std::string activeReplayWorldName() const;

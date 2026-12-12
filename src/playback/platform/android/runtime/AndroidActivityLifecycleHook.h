@@ -1,0 +1,25 @@
+#pragma once
+
+#include <functional>
+#include <memory>
+
+namespace playback::platform::android {
+
+class AndroidActivityLifecycleHook {
+public:
+    AndroidActivityLifecycleHook() = default;
+    ~AndroidActivityLifecycleHook();
+
+    AndroidActivityLifecycleHook(AndroidActivityLifecycleHook const&)            = delete;
+    AndroidActivityLifecycleHook& operator=(AndroidActivityLifecycleHook const&) = delete;
+
+    bool               install(std::function<void()> onPause, std::function<void()> onResume);
+    void               uninstall();
+    [[nodiscard]] bool isInstalled() const noexcept;
+
+private:
+    struct State;
+    std::shared_ptr<State> mState;
+};
+
+} // namespace playback::platform::android

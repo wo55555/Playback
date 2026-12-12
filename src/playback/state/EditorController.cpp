@@ -300,6 +300,8 @@ void EditorController::autosaveIfDue() {
     (void)saveProject(mProjectFile);
 }
 
+void EditorController::flushProject() { flushProjectOnClose(); }
+
 void EditorController::flushProjectOnClose() {
     if (mProjectFile.empty() || !isProjectDirty()) return;
     (void)saveProject(mProjectFile);

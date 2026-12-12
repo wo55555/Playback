@@ -1,0 +1,269 @@
+#include "playback/platform/android/runtime/AndroidActivityLifecycleHook.h"
+
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+#include <dlfcn.h>
+#include <jni.h>
+#include <link.h>
+#include <pl/memory/Hook.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <utility>
+#endif
+
+namespace playback::platform::android {
+
+AndroidActivityLifecycleHook::~AndroidActivityLifecycleHook() { uninstall(); }
+
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+namespace {
+
+struct Methods {
+    void* pause{};
+    void* resume{};
+};
+
+// Bound speculative reads to the image containing GameActivity_register.
+size_t available(dl_phdr_info const& image, uintptr_t address, unsigned flags) {
+    for (size_t i = 0; i < image.dlpi_phnum; ++i) {
+        auto const& ph = image.dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD || (ph.p_flags & flags) != flags) {
+            continue;
+        }
+        auto const offset = address - (image.dlpi_addr + ph.p_vaddr);
+        if (offset < ph.p_memsz) {
+            return ph.p_memsz - offset;
+        }
+    }
+    return 0;
+}
+
+template <size_t N>
+bool matches(dl_phdr_info const& image, char const* value, char const (&expected)[N]) {
+    return available(image, reinterpret_cast<uintptr_t>(value), PF_R) >= N && std::memcmp(value, expected, N) == 0;
+}
+
+Methods readMethods(dl_phdr_info const& image, uintptr_t address, size_t count) {
+    if (address % alignof(JNINativeMethod) || available(image, address, PF_R) < count * sizeof(JNINativeMethod)) {
+        return {};
+    }
+    auto const* table = reinterpret_cast<JNINativeMethod const*>(address);
+    Methods     result;
+    for (size_t i = 0; i < count; ++i) {
+        auto const& method = table[i];
+        auto const  fn     = reinterpret_cast<uintptr_t>(method.fnPtr);
+        if (!fn || fn % 4 || available(image, fn, PF_X) < 4 || !matches(image, method.signature, "(J)V")) {
+            continue;
+        }
+        if (matches(image, method.name, "onPauseNative")) {
+            result.pause = method.fnPtr;
+        } else if (matches(image, method.name, "onResumeNative")) {
+            result.resume = method.fnPtr;
+        }
+    }
+    return result;
+}
+
+Methods scanRegister(dl_phdr_info const& image, uintptr_t entry) {
+    auto const* code = reinterpret_cast<uint32_t const*>(entry);
+    auto const  size = std::min<size_t>(1024, available(image, entry, PF_R | PF_X) / sizeof(uint32_t));
+    for (size_t i = 0; i < size; ++i) {
+        auto const insn = code[i];
+        // LDR Xt, [Xn, #offsetof(JNINativeInterface, RegisterNatives)]
+        if ((insn & 0xffc00000u) != 0xf9400000u || ((insn >> 10) & 0xfffu) != 0x6b8u / 8u) {
+            continue;
+        }
+        auto const begin = i < 16 ? 0 : i - 16;
+        auto const end   = std::min(size, i + 5);
+        uintptr_t  page  = 0;
+        uintptr_t  table = 0;
+        unsigned   count = 0;
+        for (size_t j = begin; j < end; ++j) {
+            auto const op = code[j];
+            if ((op & 0x9f00001fu) == 0x90000002u) { // ADRP X2, page
+                auto const imm21 = ((op >> 3) & 0x1ffffcu) | ((op >> 29) & 3u);
+                auto const pages = static_cast<int64_t>(imm21 ^ 0x100000u) - 0x100000;
+                page             = (reinterpret_cast<uintptr_t>(code + j) & ~uintptr_t{0xfff}) + pages * 4096;
+                table            = 0;
+            } else if (page && (op & 0xffc003ffu) == 0x91000042u) { // ADD X2, X2, #lo12
+                table = page + ((op >> 10) & 0xfffu);
+                page  = 0;
+            } else if ((op & 0xffe0001fu) == 0x52800003u) { // MOVZ W3, #count
+                count = (op >> 5) & 0xffffu;
+            } else {
+                continue;
+            }
+            if (table && count >= 1 && count <= 128) {
+                auto const methods = readMethods(image, table, count);
+                if (methods.pause && methods.resume && methods.pause != methods.resume) {
+                    return methods;
+                }
+            }
+        }
+    }
+    return {};
+}
+
+Methods discoverMethods() {
+    void* lib = ::dlopen("libminecraftpe.so", RTLD_NOW | RTLD_NOLOAD);
+    void* sym = lib ? ::dlsym(lib, "GameActivity_register") : nullptr;
+    if (!sym) {
+        sym = ::dlsym(RTLD_DEFAULT, "GameActivity_register");
+    }
+    struct Search {
+        uintptr_t entry;
+        Methods   methods;
+    } search{reinterpret_cast<uintptr_t>(sym), {}};
+    if (sym && search.entry % 4 == 0) {
+        ::dl_iterate_phdr(
+            [](dl_phdr_info* image, size_t, void* data) {
+                auto& query = *static_cast<Search*>(data);
+                if (!available(*image, query.entry, PF_X)) {
+                    return 0;
+                }
+                query.methods = scanRegister(*image, query.entry);
+                return 1;
+            },
+            &search
+        );
+    }
+    if (lib) {
+        ::dlclose(lib);
+    }
+    return search.methods;
+}
+
+std::mutex                    gDispatchMutex;
+AndroidActivityLifecycleHook* gActive{};
+
+} // namespace
+
+struct AndroidActivityLifecycleHook::State {
+    using Native = void (*)(JNIEnv*, jobject, jlong);
+
+    struct Endpoint {
+        void*                  target{};
+        void*                  original{};
+        pl::memory::HookHandle hook;
+        std::function<void()>  callback;
+
+        bool attach(void* address, Native detour, std::function<void()> handler) {
+            target   = address;
+            callback = std::move(handler);
+            hook     = pl::memory::HookHandle(
+                target,
+                reinterpret_cast<pl::memory::FuncPtr>(detour),
+                &original,
+                pl::memory::HookPriority::Normal
+            );
+            return hook.installed() && __atomic_load_n(&original, __ATOMIC_ACQUIRE);
+        }
+    } pause, resume;
+
+    std::atomic<unsigned> mActiveDepth{0};
+    bool                  stopping{false};
+
+    static void dispatch(bool pausing, JNIEnv* env, jobject thiz, jlong handle) {
+        std::unique_lock lock(gDispatchMutex);
+        if (!gActive) {
+            return;
+        }
+        // Keep this installation alive even if a native call outlasts the bounded drain.
+        auto state = gActive->mState;
+        state->mActiveDepth.fetch_add(1, std::memory_order_acq_rel);
+        struct Guard {
+            State& state;
+            ~Guard() { state.mActiveDepth.fetch_sub(1, std::memory_order_release); }
+        } guard{*state};
+        auto& endpoint = pausing ? state->pause : state->resume;
+        auto  notify   = [&] {
+            if (state->stopping || !endpoint.callback) {
+                return;
+            }
+            auto callback = endpoint.callback;
+            lock.unlock();
+            try {
+                callback();
+            } catch (...) {
+                // A mod callback must never interrupt the Java activity lifecycle.
+            }
+            lock.lock();
+        };
+        if (pausing) {
+            notify();
+        }
+        // A pause callback can overlap uninstall, which restores the target entry point.
+        auto* original = state->stopping ? endpoint.target : __atomic_load_n(&endpoint.original, __ATOMIC_ACQUIRE);
+        lock.unlock();
+        reinterpret_cast<Native>(original)(env, thiz, handle);
+        if (!pausing) {
+            lock.lock();
+            notify();
+        }
+    }
+
+    static void onPauseDetour(JNIEnv* env, jobject thiz, jlong handle) { dispatch(true, env, thiz, handle); }
+    static void onResumeDetour(JNIEnv* env, jobject thiz, jlong handle) { dispatch(false, env, thiz, handle); }
+};
+
+bool AndroidActivityLifecycleHook::install(std::function<void()> onPause, std::function<void()> onResume) {
+    auto const methods = discoverMethods();
+    if (!methods.pause || !methods.resume) {
+        return false;
+    }
+    std::lock_guard lock(gDispatchMutex);
+    if (gActive) {
+        return gActive == this && !mState->stopping;
+    }
+    auto state = std::make_shared<State>();
+    if (!state->pause.attach(methods.pause, &State::onPauseDetour, std::move(onPause))
+        || !state->resume.attach(methods.resume, &State::onResumeDetour, std::move(onResume))) {
+        return false;
+    }
+    mState  = std::move(state);
+    gActive = this;
+    return true;
+}
+
+void AndroidActivityLifecycleHook::uninstall() {
+    std::unique_lock lock(gDispatchMutex);
+    if (!mState || mState->stopping) {
+        return;
+    }
+    auto state      = mState;
+    state->stopping = true;
+    state->pause.hook.reset();
+    state->resume.hook.reset();
+    lock.unlock();
+
+    using namespace std::chrono_literals;
+    auto const deadline = std::chrono::steady_clock::now() + 1000ms;
+    while (state->mActiveDepth.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    lock.lock();
+    gActive                = nullptr;
+    state->pause.callback  = {};
+    state->resume.callback = {};
+    mState.reset();
+}
+
+bool AndroidActivityLifecycleHook::isInstalled() const noexcept {
+    std::lock_guard lock(gDispatchMutex);
+    return mState && !mState->stopping;
+}
+
+#else
+
+bool AndroidActivityLifecycleHook::install(std::function<void()>, std::function<void()>) { return false; }
+void AndroidActivityLifecycleHook::uninstall() {}
+bool AndroidActivityLifecycleHook::isInstalled() const noexcept { return false; }
+
+#endif
+
+} // namespace playback::platform::android

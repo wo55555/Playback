@@ -35,6 +35,7 @@
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/renderer/AndroidExportFrameCapture.h"
 #include "playback/platform/android/renderer/AndroidHudOverlay.h"
+#include "playback/platform/android/runtime/AndroidActivityLifecycleHook.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/platform/android/runtime/AndroidGameRuntimePort.h"
 #include "playback/platform/io/LibzipArchive.h"
@@ -234,6 +235,7 @@ public:
         mHost        = std::make_unique<AndroidPlatformHost>(mModDir, &ctx.logger());
         mZipArchive  = std::make_unique<io::LibzipArchive>();
         mAudioOutput = std::make_unique<AndroidAAudioOutput>();
+        mHost->setJavaVm(ctx.javaVm());
         ports::setPlatformHost(mHost.get());
         ports::setZipArchive(mZipArchive.get());
         ports::setPcmAudioOutput(mAudioOutput.get());
@@ -264,6 +266,7 @@ public:
         } else if (ports::tryPlatformHost() != mHost.get()) {
             ports::setPlatformHost(mHost.get());
         }
+        mHost->setJavaVm(ctx.javaVm());
         if (!mZipArchive) {
             mZipArchive = std::make_unique<io::LibzipArchive>();
         }
@@ -659,6 +662,47 @@ public:
             onRenderFrame(surfaceW, surfaceH, dpiScale);
         });
 
+        mHost->setLifecycleCallbacks(
+            [this] {
+                {
+                    std::lock_guard lock(mEditorTickMutex);
+                    if (mEnabled.load(std::memory_order_acquire)) {
+                        if (auto* ctrl = mEditorRuntime.controller()) {
+                            ctrl->flushProject();
+                        }
+                    }
+                }
+                if (mRecordingEngine && mRecordingEngine->isRecording() && !mRecordingEngine->isPaused()
+                    && mRecordingEngine->pause()) {
+                    mAutoPausedRecording.store(true, std::memory_order_release);
+                }
+                audio::external::stopPreview();
+                if (mAudioOutput) {
+                    mAudioOutput->reset();
+                }
+                AndroidEglOverlay::instance().onActivityPause();
+            },
+            [this] {
+                AndroidEglOverlay::instance().onActivityResume();
+                if (mAutoPausedRecording.exchange(false, std::memory_order_acq_rel) && mRecordingEngine
+                    && mRecordingEngine->isRecording() && mRecordingEngine->isPaused()) {
+                    (void)mRecordingEngine->resume();
+                }
+            }
+        );
+        bool const lifecycleHooked = mActivityLifecycleHook.install(
+            [host = mHost.get()] {
+                if (host) {
+                    host->onActivityPause();
+                }
+            },
+            [host = mHost.get()] {
+                if (host) {
+                    host->onActivityResume();
+                }
+            }
+        );
+
         auto const   st          = AndroidGameRuntime::instance().status();
         size_t const replayCount = playback::io::ReplayLibrary::loadReplays().size();
         ports::logInfo(
@@ -666,7 +710,7 @@ public:
             "packet_hooked={} msc_tick_hooked={} server_subtick_hooked={} create_packet_hooked={} "
             "world_launch_ready={} egl_hooked={} input_installed={} native_ui_hooked={} native_ui_pack={} "
             "solid_sky_hooked={} entity_render_hooked={} resource_pack_ready={} fmod_audio_hooked={} "
-            "major_line={} build_id={} anchor_ms={:.2f} replays={}",
+            "activity_lifecycle_hooked={} major_line={} build_id={} anchor_ms={:.2f} replays={}",
             core::util::pathToUtf8(mModDir),
             st.anchorsResolved ? "true" : "false",
             st.updateHooked ? "true" : "false",
@@ -684,6 +728,7 @@ public:
             st.entityRenderHooked ? "true" : "false",
             st.resourcePackRepoReady ? "true" : "false",
             fmodHooksOk ? "true" : "false",
+            lifecycleHooked ? "true" : "false",
             st.majorLine.empty() ? "unknown" : st.majorLine,
             st.buildIdHex.empty() ? "unknown" : st.buildIdHex,
             st.anchorResolveMs,
@@ -698,6 +743,12 @@ public:
             std::lock_guard lock(mReplayTickMutex);
             mEnabled.store(false, std::memory_order_release);
         }
+        mActivityLifecycleHook.uninstall();
+        if (mHost) {
+            mHost->setLifecycleCallbacks({}, {});
+            mHost->cancelActiveFilePick();
+        }
+        mAutoPausedRecording.store(false, std::memory_order_release);
         AndroidGameRuntime::instance().setSeekFreezeCallbacks({}, {});
         (void)editor::graphics::hookSeekFreeze(false);
         AndroidEglOverlay::instance().setSeekFreezeCaptureArmed(false);
@@ -724,7 +775,10 @@ public:
         AndroidGameRuntime::instance().setReplayIsolation(false, false, false);
         mUiHost.bind({});
         mUiHost.reset();
-        mEditorRuntime.detach(/*resetState=*/true);
+        {
+            std::lock_guard lock(mEditorTickMutex);
+            mEditorRuntime.detach(/*resetState=*/true);
+        }
         mRecordingSession.reset();
         integration::setCompatRecorderSource(nullptr);
         mCompatRecorderSource.reset();
@@ -808,7 +862,11 @@ private:
             mReplaySession->setExportRendererAvailable(true);
             mExportRendererAnnounced = true;
         }
-        editorController->tickExportBeforeClientUpdate();
+        {
+            std::lock_guard lock(mEditorTickMutex);
+            if (!mEnabled.load(std::memory_order_acquire)) return;
+            editorController->tickExportBeforeClientUpdate();
+        }
 
         {
             std::lock_guard lock(mReplayTickMutex);
@@ -833,7 +891,11 @@ private:
         }
 
         bool const hudVisible = !mReplaySession->isReplayWorldTransitioning() && mReplaySession->isReplayWorldReady();
-        editorController->tick(hudVisible);
+        {
+            std::lock_guard lock(mEditorTickMutex);
+            if (!mEnabled.load(std::memory_order_acquire)) return;
+            editorController->tick(hudVisible);
+        }
 
         auto const state = editorContext->snapshot();
         setHudContextActiveFromState(state);
@@ -880,8 +942,15 @@ private:
             /*allowEditor=*/preFrame.editorOpen,
             /*drawRecordingDialogs=*/true
         );
-        editorController->tickExportDuringGraphics();
-        if (!transitioning && active == app::ActiveUiSurface::None) {
+        if (mHost) {
+            mHost->drawPlatformOverlays(surfaceW, surfaceH, dpiScale);
+        }
+        {
+            std::lock_guard lock(mEditorTickMutex);
+            if (!mEnabled.load(std::memory_order_acquire)) return;
+            editorController->tickExportDuringGraphics();
+        }
+        if (!transitioning && active == app::ActiveUiSurface::None && !(mHost && mHost->isFilePickerOpen())) {
             bool const nativeUiActive = mNativeUiPackPresent.load(std::memory_order_acquire)
                                      && AndroidGameRuntime::instance().isNativeUiHooked();
             if (!nativeUiActive && !preFrame.recordDialog && mStudioPillEnabled.load(std::memory_order_acquire)
@@ -904,7 +973,8 @@ private:
 
         auto const hitRects = collectOverlayHitRects(active, mUiHost);
 
-        frameInputs.popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) || preFrame.recordDialog;
+        frameInputs.popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) || preFrame.recordDialog
+                             || (mHost && mHost->isFilePickerOpen());
         frameInputs.followThirdPersonOrbit = mReplaySession->isActive() && mReplaySession->isFollowingRecordedPlayer()
                                           && mReplaySession->isFollowThirdPerson();
         auto const postFrame  = core::ui::evaluateOverlayFramePolicy(frameInputs);
@@ -937,8 +1007,11 @@ private:
     std::atomic<bool>                                         mExportingActive{false};
     core::ui::FloatingPillState                               mStudioPill{};
     std::atomic<bool>                                         mHadCameraActive{false};
+    std::atomic<bool>                                         mAutoPausedRecording{false};
+    AndroidActivityLifecycleHook                              mActivityLifecycleHook;
     bool                                                      mThumbnailRequestedForRecording{false};
     std::mutex                                                mReplayTickMutex;
+    std::mutex                                                mEditorTickMutex;
     std::chrono::steady_clock::time_point                     mLastReplayTickTime{};
 };
 

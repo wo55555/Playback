@@ -3,6 +3,8 @@
 #include "playback/ports/PlatformHost.h"
 
 #include <atomic>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -12,10 +14,13 @@ class Logger;
 
 namespace playback::platform::android {
 
+class AndroidFilePickerOverlay;
+class AndroidJniBridge;
+
 class AndroidPlatformHost final : public ports::IPlatformHost {
 public:
     explicit AndroidPlatformHost(std::filesystem::path modDir, pl::log::Logger* logger = nullptr);
-    ~AndroidPlatformHost() override = default;
+    ~AndroidPlatformHost() override;
 
     [[nodiscard]] std::filesystem::path modDir() const override;
     [[nodiscard]] std::filesystem::path dataDir() const override;
@@ -40,6 +45,12 @@ public:
     [[nodiscard]] std::string currentGameVersion() const override;
     [[nodiscard]] int         currentProtocolVersion() const override;
 
+    void               setJavaVm(void* javaVm) noexcept;
+    void               drawPlatformOverlays(int surfaceW, int surfaceH, float dpiScale);
+    [[nodiscard]] bool isFilePickerOpen() const noexcept;
+    void               cancelActiveFilePick();
+
+    void setLifecycleCallbacks(std::function<void()> onPause, std::function<void()> onResume);
     void onActivityPause();
     void onActivityResume();
 
@@ -52,6 +63,11 @@ private:
     std::string        mRuntimeGameVersion;
     int                mRuntimeProtocolVersion{0};
 
+    std::atomic<bool>     mActivityPaused{false};
+    std::mutex            mLifecycleMutex;
+    std::function<void()> mOnPauseCallback;
+    std::function<void()> mOnResumeCallback;
+
     void ensureDirectories() const;
 
     std::filesystem::path mModDir;
@@ -59,6 +75,9 @@ private:
     std::filesystem::path mConfigDir;
     configuration::Config mConfig;
     pl::log::Logger*      mLogger{nullptr};
+
+    std::unique_ptr<AndroidJniBridge>         mJniBridge;
+    std::unique_ptr<AndroidFilePickerOverlay> mFilePicker;
 };
 
 } // namespace playback::platform::android
