@@ -430,6 +430,18 @@ struct AddImmOp {
     return std::nullopt;
 }
 
+// 64-bit `add Xd, Xn, #imm12, lsl #12` (`sf=1, op=0, S=0, bits[28:24]=10001, sh=1`); returns unshifted imm12.
+[[nodiscard]] std::optional<AddImmOp> decAddXUimmLsl12(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0x91400000u) {
+        return AddImmOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<int32_t>((w >> 10) & 0xFFFu),
+        };
+    }
+    return std::nullopt;
+}
+
 // sub Xd, Xn, #imm12 (unshifted). The this-adjust thunk in front of ClientInstance::onTick is
 // `sub x0, x0, #0x60`.
 [[nodiscard]] std::optional<AddImmOp> decSubXUimm(uint32_t w) noexcept {
@@ -446,6 +458,21 @@ struct AddImmOp {
 // stp Wt1, Wt2, [Xn, #imm] — signed offset. ClientInstance::onTick opens with `stp w2, w1`.
 [[nodiscard]] std::optional<PairMemOp> decStpWSigned(uint32_t w) noexcept {
     if ((w & 0xFFC00000u) == 0x29000000u) {
+        int32_t imm7 = static_cast<int32_t>((w >> 15) & 0x7Fu);
+        if (imm7 & 0x40) imm7 -= 0x80;
+        return PairMemOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 10) & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            imm7 * 4,
+        };
+    }
+    return std::nullopt;
+}
+
+// ldp Wt1, Wt2, [Xn, #imm] — signed offset (32-bit pair load).
+[[nodiscard]] std::optional<PairMemOp> decLdpWSigned(uint32_t w) noexcept {
+    if ((w & 0xFFC00000u) == 0x29400000u) {
         int32_t imm7 = static_cast<int32_t>((w >> 15) & 0x7Fu);
         if (imm7 & 0x40) imm7 -= 0x80;
         return PairMemOp{
@@ -2698,6 +2725,207 @@ struct RprSlotInfo {
     return info;
 }
 
+// Returns a bitmask of GP registers (bits 0..30) overwritten by instruction `w`.
+// Call instructions (`bl`/`blr`) conservatively clobber caller-saved x0..x18 and x30.
+[[nodiscard]] uint32_t overwrittenGpRegMask(uint32_t w) noexcept {
+    auto bit = [](uint8_t r) noexcept -> uint32_t { return (r < 31u) ? (uint32_t{1} << r) : 0u; };
+
+    if (auto const br = decBBl(w, 0); br && br->isBl) {
+        return 0x4007FFFFu;
+    }
+    if (auto const rbr = decBrBlr(w); rbr && rbr->isBlr) {
+        return 0x4007FFFFu;
+    }
+    // Branches / system / barriers (bits[28:26] == 101): only `mrs Xt, sysreg` writes GP Rt.
+    if ((w & 0x1C000000u) == 0x14000000u) {
+        if ((w & 0xFFF00000u) == 0xD5300000u) {
+            return bit(static_cast<uint8_t>(w & 0x1Fu));
+        }
+        return 0u;
+    }
+    // Data Processing -- Immediate (bits[28:26] == 100): writes Rd (Rd=31 is SP or XZR).
+    if ((w & 0x1C000000u) == 0x10000000u) {
+        return bit(static_cast<uint8_t>(w & 0x1Fu));
+    }
+    // Data Processing -- Register (bits[27:25] == 101): writes Rd except ccmp/ccmn.
+    if ((w & 0x0E000000u) == 0x0A000000u) {
+        if ((w & 0x1FE00800u) == 0x1A400000u) return 0u;
+        return bit(static_cast<uint8_t>(w & 0x1Fu));
+    }
+    // Data Processing -- Scalar FP / SIMD (bits[27:25] == 111): FP/SIMD->GP moves & converts.
+    if ((w & 0x0E000000u) == 0x0E000000u) {
+        if ((w & 0x5F20FC00u) == 0x1E200000u && ((w >> 16) & 7u) != 7u) {
+            return bit(static_cast<uint8_t>(w & 0x1Fu));
+        }
+        if ((w & 0xBF20FC00u) == 0x0E003C00u) {
+            return bit(static_cast<uint8_t>(w & 0x1Fu));
+        }
+        return 0u;
+    }
+    // Load / Store (bit 27 == 1, bit 25 == 0).
+    if ((w & 0x0A000000u) == 0x08000000u) {
+        uint32_t       mask = 0u;
+        uint32_t const top3 = (w >> 27) & 7u;
+        bool const     isV  = (w & 0x04000000u) != 0u;
+        if (top3 == 5u) {
+            if (!isV && (w & 0x00400000u) != 0u) {
+                mask |= bit(static_cast<uint8_t>(w & 0x1Fu));
+                mask |= bit(static_cast<uint8_t>((w >> 10) & 0x1Fu));
+            }
+            uint32_t const mode = (w >> 23) & 3u;
+            if (mode == 1u || mode == 3u) {
+                mask |= bit(static_cast<uint8_t>((w >> 5) & 0x1Fu));
+            }
+        } else if (top3 == 3u) {
+            if (!isV && ((w >> 30) & 3u) != 3u) {
+                mask |= bit(static_cast<uint8_t>(w & 0x1Fu));
+            }
+        } else if (top3 == 7u) {
+            uint32_t const size = (w >> 30) & 3u;
+            uint32_t const opc  = (w >> 22) & 3u;
+            if (!isV && opc != 0u && !(size == 3u && opc == 2u)) {
+                mask |= bit(static_cast<uint8_t>(w & 0x1Fu));
+            }
+            if ((w & 0x01200000u) == 0u) {
+                uint32_t const wb = (w >> 10) & 3u;
+                if (wb == 1u || wb == 3u) {
+                    mask |= bit(static_cast<uint8_t>((w >> 5) & 0x1Fu));
+                }
+            }
+        } else if (top3 == 1u && (w & 0x01000000u) == 0u) {
+            if ((w & 0x00400000u) != 0u) {
+                mask |= bit(static_cast<uint8_t>(w & 0x1Fu));
+                if ((w & 0x00200000u) != 0u) {
+                    mask |= bit(static_cast<uint8_t>((w >> 10) & 0x1Fu));
+                }
+            } else {
+                mask |= bit(static_cast<uint8_t>((w >> 16) & 0x1Fu));
+            }
+        }
+        return mask;
+    }
+    return 0u;
+}
+
+[[nodiscard]] uint32_t updateTrackedRegMask(uint32_t mask, uint32_t w) noexcept {
+    if (auto const mv = decMovXReg(w); mv && mv->dst < 31u) {
+        if (mv->src < 31u && ((mask >> mv->src) & 1u) != 0u) {
+            return mask | (uint32_t{1} << mv->dst);
+        }
+        return mask & ~(uint32_t{1} << mv->dst);
+    }
+    if (auto const add0 = decAddXUimm(w); add0 && add0->imm == 0 && add0->rd < 31u && add0->rn < 31u) {
+        if (((mask >> add0->rn) & 1u) != 0u) {
+            return mask | (uint32_t{1} << add0->rd);
+        }
+        return mask & ~(uint32_t{1} << add0->rd);
+    }
+    return mask & ~overwrittenGpRegMask(w);
+}
+
+// Scans [startIdx, endIdx) for consecutive 32-bit loads at `+offW` and `+(offW + 4)`
+// (`0 <= offW <= 0x80`) from `resReg` before `xRes` is overwritten.
+[[nodiscard]] std::optional<int32_t>
+findResolutionWidthOffset(uint32_t const* ins, size_t startIdx, size_t endIdx, uint8_t resReg) noexcept {
+    if (resReg >= 31u) return std::nullopt;
+    constexpr int32_t kMaxOffW  = 0x80;
+    constexpr size_t  kNumSlots = static_cast<size_t>(kMaxOffW / 4 + 2); // 0..0x84
+
+    std::array<int, kNumSlots> firstLdr{};
+    std::array<int, kNumSlots> firstLdp{};
+    firstLdr.fill(-1);
+    firstLdp.fill(-1);
+
+    uint32_t resRegs = uint32_t{1} << resReg;
+    for (size_t k = startIdx; k < endIdx; ++k) {
+        uint32_t const w = ins[k];
+        if (w == kInsnRet) break;
+        if (auto const br = decBrBlr(w); br && !br->isBlr) break;
+
+        if (auto const ld = decLdrWUimm(w);
+            ld && ld->rn < 31u && ((resRegs >> ld->rn) & 1u) != 0u && ld->off >= 0 && ld->off <= kMaxOffW + 4) {
+            size_t const idx = static_cast<size_t>(ld->off / 4);
+            if (firstLdr[idx] < 0) firstLdr[idx] = static_cast<int>(k);
+        } else if (auto const ldp = decLdpWSigned(w); ldp && ldp->rn < 31u && ((resRegs >> ldp->rn) & 1u) != 0u
+                                                      && ldp->off >= 0 && ldp->off <= kMaxOffW + 4) {
+            size_t const idx = static_cast<size_t>(ldp->off / 4);
+            if (firstLdp[idx] < 0) firstLdp[idx] = static_cast<int>(k);
+        }
+
+        resRegs = updateTrackedRegMask(resRegs, w);
+        if (resRegs == 0u) break;
+    }
+
+    int     bestPos  = 0x7FFFFFFF;
+    int32_t bestOffW = -1;
+    auto    consider = [&](int32_t offW, int pos) noexcept {
+        if (pos < bestPos || (pos == bestPos && (bestOffW < 0 || offW < bestOffW))) {
+            bestPos  = pos;
+            bestOffW = offW;
+        }
+    };
+
+    for (size_t i = 0u; i + 1u < kNumSlots; ++i) {
+        int32_t const offW = static_cast<int32_t>(i * 4u);
+        if (offW > kMaxOffW) break;
+        if (firstLdr[i] >= 0 && firstLdr[i + 1u] >= 0) {
+            consider(offW, std::max(firstLdr[i], firstLdr[i + 1u]));
+        }
+        if (firstLdr[i] >= 0 && firstLdp[i + 1u] >= 0) {
+            consider(offW, std::max(firstLdr[i], firstLdp[i + 1u]));
+        }
+        if (firstLdp[i] >= 0) {
+            int const  diff              = (i > 0u && firstLdr[i - 1u] >= 0) ? (firstLdr[i - 1u] - firstLdp[i]) : 100;
+            bool const pairedWithPrevLdr = (diff >= -12 && diff <= 12);
+            if (!pairedWithPrevLdr) {
+                consider(offW, firstLdp[i]);
+            }
+        }
+    }
+    if (bestOffW >= 0) return bestOffW;
+    return std::nullopt;
+}
+
+struct BgfxResolutionOffsets {
+    int32_t resolutionOff = -1;
+    int32_t widthOff      = -1;
+    int32_t heightOff     = -1;
+};
+
+[[nodiscard]] std::optional<BgfxResolutionOffsets>
+extractBgfxRenderFrameResolution(RuntimeImage const& img, uintptr_t submitVa) noexcept {
+    auto const [ins, cnt] = img.getInsns(submitVa, 220u);
+    if (!ins || cnt == 0u) return std::nullopt;
+
+    uint32_t rfRegs = uint32_t{1} << 1u; // x1 = RenderFrame*
+    for (size_t i = 0u; i < cnt && rfRegs != 0u; ++i) {
+        uint32_t const w = ins[i];
+        if (auto const addHi = decAddXUimmLsl12(w);
+            addHi && addHi->imm > 0 && addHi->rd < 31u && addHi->rn < 31u && ((rfRegs >> addHi->rn) & 1u) != 0u) {
+            uint8_t const xTmp     = addHi->rd;
+            size_t const  loWinEnd = std::min(cnt, i + 13u);
+            for (size_t j = i + 1u; j < loWinEnd; ++j) {
+                uint32_t const wLo = ins[j];
+                if (wLo == kInsnRet) break;
+                if (auto const br = decBrBlr(wLo); br && !br->isBlr) break;
+
+                if (auto const addLo = decAddXUimm(wLo); addLo && addLo->rd < 31u && addLo->rn == xTmp) {
+                    int32_t const baseOff = static_cast<int32_t>(
+                        (static_cast<uint32_t>(addHi->imm) << 12) | static_cast<uint32_t>(addLo->imm)
+                    );
+                    size_t const resWinEnd = std::min(cnt, j + 41u);
+                    if (auto const offW = findResolutionWidthOffset(ins, j + 1u, resWinEnd, addLo->rd)) {
+                        return BgfxResolutionOffsets{baseOff, *offW, *offW + 4};
+                    }
+                }
+                if ((overwrittenGpRegMask(wLo) & (uint32_t{1} << xTmp)) != 0u) break;
+            }
+        }
+        rfRegs = updateTrackedRegMask(rfRegs, w);
+    }
+    return std::nullopt;
+}
+
 // Body is in the anonymous namespace reopened after the field table below. Declaring it here,
 // in this same namespace, makes the call bind to that body instead of an undefined external symbol.
 void logAnchorStats(AndroidGameAnchors const& anchors);
@@ -2805,6 +3033,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         "20MinecraftScreenModel",
         "14LevelListCache",
         "22ResourcePackRepository",
+        "17RendererContextGL",
         kStrRprBindZts,
         "16MovePlayerPacket",
         "15StartGamePacket",
@@ -2905,6 +3134,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     resolveRequired("MinecraftScreenModel", {"20MinecraftScreenModel"}, true);
     resolveRequired("LevelListCache", {"14LevelListCache"}, true);
     resolveRequired("ResourcePackRepository", {"22ResourcePackRepository"}, false);
+    resolveRequired("RendererContextGL", {"17RendererContextGL"}, false);
 
     // Concrete packets & dispatchers
     resolveRequired("MovePlayerPacket", {"16MovePlayerPacket"}, true);
@@ -2992,6 +3222,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     assignVt("MinecraftScreenModel", out.vtableMinecraftScreenModel, &out.msmSlotCount);
     assignVt("LevelListCache", out.vtableLevelListCache, &out.llcSlotCount);
     assignVt("ResourcePackRepository", out.vtableResourcePackRepository);
+    assignVt("RendererContextGL", out.vtableBgfxRendererContextGL, &out.bgfxGlSlotCount);
 
     static std::vector<uintptr_t> const kEmptySlots;
     auto                                getSlots = [&](char const* key) -> std::vector<uintptr_t> const& {
@@ -3023,7 +3254,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     auto const& pseSlots     = getSlots("ParticleSystemEngine");
     auto const& ssfSlots     = getSlots("SoundSystemFMOD");
     auto const& msmSlots     = getSlots("MinecraftScreenModel");
-    auto const& llcSlots  = getSlots("LevelListCache");
+    auto const& llcSlots     = getSlots("LevelListCache");
+    auto const& bgfxGlSlots  = getSlots("RendererContextGL");
     (void)pscSlots;
 
     auto buildFnMap = [&](std::vector<uintptr_t> const& slots) {
@@ -8585,6 +8817,31 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
     }
 
+    // bgfx::gl::RendererContextGL::submit & RenderFrame->Resolution offsets (optional).
+    {
+        constexpr size_t kBgfxGlSubmitSlot = 51u; // +0x198
+        if (out.vtableBgfxRendererContextGL != 0) {
+            if (kBgfxGlSubmitSlot < bgfxGlSlots.size() && img.isText(bgfxGlSlots[kBgfxGlSubmitSlot])) {
+                out.bgfxGlSubmitSlot = static_cast<int>(kBgfxGlSubmitSlot);
+                out.bgfxGlSubmitVa   = bgfxGlSlots[kBgfxGlSubmitSlot];
+                if (auto const res = extractBgfxRenderFrameResolution(img, out.bgfxGlSubmitVa)) {
+                    out.bgfxRenderFrameResolutionOff = res->resolutionOff;
+                    out.bgfxRenderFrameWidthOff      = res->widthOff;
+                    out.bgfxRenderFrameHeightOff     = res->heightOff;
+                } else {
+                    out.notes.push_back(
+                        "bgfx::gl::RendererContextGL::submit: RenderFrame->Resolution offsets not found"
+                    );
+                }
+            } else {
+                out.notes.push_back(
+                    "bgfx::gl::RendererContextGL::submit: slot 51 missing or outside .text (slots="
+                    + std::to_string(bgfxGlSlots.size()) + ")"
+                );
+            }
+        }
+    }
+
     out.majorLine = detectMajorLine(out);
 
     auto const t1 = std::chrono::steady_clock::now();
@@ -8622,6 +8879,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(vtableNetEventCallback)                                                                                          \
     X(vtableClientNetworkHandler)                                                                                      \
     X(vtableSoundSystemFMOD)                                                                                           \
+    X(vtableBgfxRendererContextGL)                                                                                     \
     X(vtablePacket)                                                                                                    \
     X(vtableGuiData)                                                                                                   \
     X(ciSlotCount)                                                                                                     \
@@ -8644,6 +8902,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(necSlotCount)                                                                                                    \
     X(cnhSlotCount)                                                                                                    \
     X(ssfSlotCount)                                                                                                    \
+    X(bgfxGlSlotCount)                                                                                                 \
     X(mscSlotCount)                                                                                                    \
     X(smscSlotCount)                                                                                                   \
     X(msmSlotCount)                                                                                                    \
@@ -8800,7 +9059,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(rprRefreshPacksVa)                                                                                               \
     X(rprAddWorldPackSourceVa)                                                                                         \
     X(rprAddWorldResourcePacksVa)                                                                                      \
-    X(rprRemovePacksLoadedFromWorldVa)
+    X(rprRemovePacksLoadedFromWorldVa)                                                                                 \
+    X(bgfxGlSubmitVa)
 
 #define PLAYBACK_ANCHOR_SIG_FIELDS(X)                                                                                  \
     X(ciUpdateSlot)                                                                                                    \
@@ -8944,7 +9204,11 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(rprAddWorldPackSourceSlot)                                                                                       \
     X(rprCurrentWorldPathOff)                                                                                          \
     X(rprAddWorldResourcePacksSlot)                                                                                    \
-    X(rprRemovePacksLoadedFromWorldSlot)
+    X(rprRemovePacksLoadedFromWorldSlot)                                                                               \
+    X(bgfxGlSubmitSlot)                                                                                                \
+    X(bgfxRenderFrameResolutionOff)                                                                                    \
+    X(bgfxRenderFrameWidthOff)                                                                                         \
+    X(bgfxRenderFrameHeightOff)
 
 struct AnchorRow {
     std::string_view name;
@@ -9115,6 +9379,11 @@ bool AndroidGameAnchors::hasResourcePackRepoHooks() const noexcept {
         && rprRemovePacksLoadedFromWorldVa != 0;
 }
 
+bool AndroidGameAnchors::bgfxExportResizeReady() const noexcept {
+    return mcpeFound && bgfxGlSubmitVa != 0 && bgfxRenderFrameResolutionOff >= 0 && bgfxRenderFrameWidthOff >= 0
+        && bgfxRenderFrameHeightOff >= 0;
+}
+
 std::string AndroidGameAnchors::toJson() const {
     std::ostringstream os;
     os << "{\n";
@@ -9140,6 +9409,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"hasEntityRenderHooks\": " << (hasEntityRenderHooks() ? "true" : "false") << ",\n";
     os << "  \"hasSubChunkDirectHooks\": " << (hasSubChunkDirectHooks() ? "true" : "false") << ",\n";
     os << "  \"hasResourcePackRepoHooks\": " << (hasResourcePackRepoHooks() ? "true" : "false") << ",\n";
+    os << "  \"bgfxExportResizeReady\": " << (bgfxExportResizeReady() ? "true" : "false") << ",\n";
     os << "  \"optIdHideHud\": " << optIdHideHud << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
@@ -9164,6 +9434,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"NetEventCallback\": " << formatRvaHex(vtableNetEventCallback, loadBias) << ",\n";
     os << "    \"ClientNetworkHandler\": " << formatRvaHex(vtableClientNetworkHandler, loadBias) << ",\n";
     os << "    \"SoundSystemFMOD\": " << formatRvaHex(vtableSoundSystemFMOD, loadBias) << ",\n";
+    os << "    \"BgfxRendererContextGL\": " << formatRvaHex(vtableBgfxRendererContextGL, loadBias) << ",\n";
     os << "    \"MinecraftScreenController\": " << formatRvaHex(vtableMinecraftScreenController, loadBias) << ",\n";
     os << "    \"StartMenuScreenController\": " << formatRvaHex(vtableStartMenuScreenController, loadBias) << ",\n";
     os << "    \"ScreenController\": " << formatRvaHex(vtableScreenController, loadBias) << ",\n";
@@ -9259,7 +9530,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"rprRefreshPacks\": " << rprRefreshPacksSlot << ",\n";
     os << "    \"rprAddWorldPackSource\": " << rprAddWorldPackSourceSlot << ",\n";
     os << "    \"rprAddWorldResourcePacks\": " << rprAddWorldResourcePacksSlot << ",\n";
-    os << "    \"rprRemovePacksLoadedFromWorld\": " << rprRemovePacksLoadedFromWorldSlot << "\n";
+    os << "    \"rprRemovePacksLoadedFromWorld\": " << rprRemovePacksLoadedFromWorldSlot << ",\n";
+    os << "    \"bgfxGlSubmit\": " << bgfxGlSubmitSlot << "\n";
     os << "  },\n";
     os << "  \"offsets\": {\n";
     os << "    \"ciMinecraftOff\": " << formatSignedHex(ciMinecraftOff) << ",\n";
@@ -9309,7 +9581,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"actorCategoriesOff\": " << formatSignedHex(actorCategoriesOff) << ",\n";
     os << "    \"subChunkStride\": " << formatSignedHex(subChunkStride) << ",\n";
     os << "    \"mgResourcePackRepoOff\": " << formatSignedHex(mgResourcePackRepoOff) << ",\n";
-    os << "    \"rprCurrentWorldPathOff\": " << formatSignedHex(rprCurrentWorldPathOff) << "\n";
+    os << "    \"rprCurrentWorldPathOff\": " << formatSignedHex(rprCurrentWorldPathOff) << ",\n";
+    os << "    \"bgfxRenderFrameResolutionOff\": " << formatSignedHex(bgfxRenderFrameResolutionOff) << ",\n";
+    os << "    \"bgfxRenderFrameWidthOff\": " << formatSignedHex(bgfxRenderFrameWidthOff) << ",\n";
+    os << "    \"bgfxRenderFrameHeightOff\": " << formatSignedHex(bgfxRenderFrameHeightOff) << "\n";
     os << "  },\n";
     os << "  \"rvas\": {\n";
     os << "    \"serverLevelSubTick\": " << formatRvaHex(serverLevelSubTickVa, loadBias) << ",\n";
@@ -9389,6 +9664,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"rprAddWorldPackSource\": " << formatRvaHex(rprAddWorldPackSourceVa, loadBias) << ",\n";
     os << "    \"rprAddWorldResourcePacks\": " << formatRvaHex(rprAddWorldResourcePacksVa, loadBias) << ",\n";
     os << "    \"rprRemovePacksLoadedFromWorld\": " << formatRvaHex(rprRemovePacksLoadedFromWorldVa, loadBias) << ",\n";
+    os << "    \"bgfxGlSubmit\": " << formatRvaHex(bgfxGlSubmitVa, loadBias) << ",\n";
     os << "    \"containerIsStillValid\": [";
     for (size_t i = 0; i < containerIsStillValidVas.size(); ++i) {
         if (i > 0) os << ", ";

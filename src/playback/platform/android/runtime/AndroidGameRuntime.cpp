@@ -72,6 +72,7 @@ using ScreenViewRenderFn         = void (*)(void* screen, void* uiRenderContext)
 using ParticleEngineTickFn       = void (*)(void* engine, float deltaSeconds, bool paused);
 using SceneClearPassCreateFn =
     void* (*)(void* graph, void const* name, void* resource, void* colorClear, void* depthStencilClear);
+using BgfxGlSubmitFn                   = void (*)(void* self, void* renderFrame, void* clearQuad, void* textBlitter);
 using McUpdateGraphicsFn               = void (*)(void* mg, void const* ci, void const* timer);
 using GameRendererRenderCurrentFrameFn = void (*)(void* gr, float partialTick);
 using ClientInstanceOnTickFn           = void (*)(void* ci, int nTick, int maxTick);
@@ -1114,6 +1115,7 @@ struct AndroidGameRuntime::HookOwner {
     pl::memory::HookHandle                                                             screenViewRenderHook{};
     pl::memory::HookHandle                                                             particleEngineTickHook{};
     pl::memory::HookHandle                                                             sceneClearPassCreateHook{};
+    pl::memory::HookHandle                                                             bgfxGlSubmitHook{};
     pl::memory::HookHandle                                                             mcUpdateGraphicsHook{};
     pl::memory::HookHandle                                                             timerAdvanceTimeHook{};
     pl::memory::HookHandle                                                             clientInstanceOnTickHook{};
@@ -1532,6 +1534,19 @@ void AndroidGameRuntime::shutdown() {
         mNameTagHooked.store(false, std::memory_order_release);
     }
 
+    mExportRenderWidth.store(0u, std::memory_order_release);
+    mExportRenderHeight.store(0u, std::memory_order_release);
+    {
+        std::lock_guard lock(mBgfxResizeMutex);
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+        if (mHookOwner) {
+            mHookOwner->bgfxGlSubmitHook.reset();
+        }
+#endif
+        clearOrigPtr(mOrigBgfxGlSubmit);
+        mBgfxResizeHooked.store(false, std::memory_order_release);
+    }
+
     {
         std::lock_guard lock(mLifecycleMutex);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -1794,6 +1809,7 @@ AndroidRuntimeStatus AndroidGameRuntime::status() const {
     out.theEndDimensionTickHooked   = mTheEndDimensionTickHooked.load(std::memory_order_acquire);
     out.solidSkyHooked              = mSolidSkyHooked.load(std::memory_order_acquire);
     out.exportClockHooked           = mExportClockHooked.load(std::memory_order_acquire);
+    out.bgfxExportResizeHooked      = mBgfxResizeHooked.load(std::memory_order_acquire);
     out.renderChunkHooked           = mRenderChunkHooked.load(std::memory_order_acquire);
     out.fmodNrtHooked               = mFmodNrtHooked.load(std::memory_order_acquire);
     out.entityRenderHooked          = mEntityRenderHooked.load(std::memory_order_acquire);
@@ -4382,6 +4398,103 @@ void* AndroidGameRuntime::onSceneClearPassCreate(
 
     auto orig = reinterpret_cast<SceneClearPassCreateFn>(loadOrigPtr(mOrigSceneClearPassCreate));
     return orig ? orig(graph, name, resource, colorClear, depthStencilClear) : nullptr;
+}
+
+bool AndroidGameRuntime::configureExportRenderSize(uint32_t width, uint32_t height) {
+    if (width == 0u || height == 0u || width > 16384u || height > 16384u) {
+        ports::logWarn("AndroidGameRuntime: invalid export render size {}x{}", width, height);
+        return false;
+    }
+    if (mStopping.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    std::lock_guard lock(mBgfxResizeMutex);
+    if (mStopping.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (!mBgfxResizeHooked.load(std::memory_order_acquire)) {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+        AndroidGameAnchors anchorsCopy;
+        bool               initialized = false;
+        {
+            std::lock_guard lifecycleLock(mLifecycleMutex);
+            initialized = mInitialized;
+            anchorsCopy = mDetourAnchors;
+        }
+        if (!initialized || mStopping.load(std::memory_order_acquire) || !anchorsCopy.bgfxExportResizeReady()
+            || !mHookOwner) {
+            ports::logWarn(
+                "AndroidGameRuntime: RendererContextGL::submit resize anchor unresolved or runtime not ready"
+            );
+            return false;
+        }
+        if (!installDetour(
+                anchorsCopy.bgfxGlSubmitVa,
+                anchorsCopy,
+                reinterpret_cast<pl::memory::FuncPtr>(&AndroidGameRuntime::bgfxGlSubmitDetour),
+                mOrigBgfxGlSubmit,
+                mHookOwner->bgfxGlSubmitHook,
+                mBgfxResizeHooked,
+                "RendererContextGL::submit"
+            )) {
+            ports::logWarn("AndroidGameRuntime: failed to hook RendererContextGL::submit");
+            return false;
+        }
+#else
+        ports::logWarn("AndroidGameRuntime: bgfx export resize hook unavailable without preloader hook backend");
+        return false;
+#endif
+    }
+
+    mExportRenderWidth.store(width, std::memory_order_release);
+    mExportRenderHeight.store(height, std::memory_order_release);
+    ports::logInfo("AndroidGameRuntime: configured export render size {}x{}", width, height);
+    return true;
+}
+
+void AndroidGameRuntime::restoreExportRenderSize() {
+    mExportRenderWidth.store(0u, std::memory_order_release);
+    mExportRenderHeight.store(0u, std::memory_order_release);
+}
+
+bool AndroidGameRuntime::isExportRenderSizeActive() const noexcept {
+    return mExportRenderWidth.load(std::memory_order_acquire) > 0u
+        && mExportRenderHeight.load(std::memory_order_acquire) > 0u;
+}
+
+void AndroidGameRuntime::bgfxGlSubmitDetour(void* self, void* renderFrame, void* clearQuad, void* textBlitter) {
+    AndroidGameRuntime::instance().onBgfxGlSubmit(self, renderFrame, clearQuad, textBlitter);
+}
+
+void AndroidGameRuntime::onBgfxGlSubmit(void* self, void* renderFrame, void* clearQuad, void* textBlitter) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+
+    auto orig = reinterpret_cast<BgfxGlSubmitFn>(loadOrigPtr(mOrigBgfxGlSubmit));
+    if (!orig) {
+        return;
+    }
+
+    uint32_t const targetW = mExportRenderWidth.load(std::memory_order_acquire);
+    uint32_t const targetH = mExportRenderHeight.load(std::memory_order_acquire);
+    if (!mStopping.load(std::memory_order_acquire) && targetW > 0u && targetH > 0u && isSanePtr(renderFrame)
+        && mDetourAnchors.bgfxExportResizeReady()) {
+        size_t const   resBase   = static_cast<size_t>(mDetourAnchors.bgfxRenderFrameResolutionOff);
+        size_t const   widthOff  = resBase + static_cast<size_t>(mDetourAnchors.bgfxRenderFrameWidthOff);
+        size_t const   heightOff = resBase + static_cast<size_t>(mDetourAnchors.bgfxRenderFrameHeightOff);
+        uint32_t const savedW    = readField<uint32_t>(renderFrame, static_cast<int32_t>(widthOff));
+        uint32_t const savedH    = readField<uint32_t>(renderFrame, static_cast<int32_t>(heightOff));
+        if (savedW > 0u && savedW <= 16384u && savedH > 0u && savedH <= 16384u) {
+            writeField<uint32_t>(renderFrame, static_cast<int32_t>(widthOff), targetW);
+            writeField<uint32_t>(renderFrame, static_cast<int32_t>(heightOff), targetH);
+            orig(self, renderFrame, clearQuad, textBlitter);
+            writeField<uint32_t>(renderFrame, static_cast<int32_t>(widthOff), savedW);
+            writeField<uint32_t>(renderFrame, static_cast<int32_t>(heightOff), savedH);
+            return;
+        }
+    }
+
+    orig(self, renderFrame, clearQuad, textBlitter);
 }
 
 bool AndroidGameRuntime::setExportClockHooksEnabled(bool enable) {

@@ -47,6 +47,7 @@ public:
     [[nodiscard]] bool isInstalled() const noexcept;
 
     void setOverlayHitRects(std::span<core::ui::RectF const> rects, bool consumeAll);
+    void setCoordinateScale(float scaleX, float scaleY) noexcept;
 
     [[nodiscard]] bool     overlayConsumeAll() const noexcept;
     [[nodiscard]] uint64_t touchEventCount() const noexcept;
@@ -86,6 +87,8 @@ private:
     std::atomic<bool>     mInstalled{false};
     std::atomic<bool>     mCallbacksRegistered{false};
     std::atomic<bool>     mOverlayConsumeAll{false};
+    std::atomic<float>    mCoordScaleX{1.0f};
+    std::atomic<float>    mCoordScaleY{1.0f};
     std::atomic<uint64_t> mTouchEventCount{0};
     std::atomic<uint64_t> mKeyEventCount{0};
     std::atomic<int>      mActiveDetourDepth{0};

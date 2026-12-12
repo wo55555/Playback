@@ -801,6 +801,13 @@ void AndroidEglOverlay::setExportFrameCapture(AndroidExportFrameCapture* capture
     }
 }
 
+void AndroidEglOverlay::setExportRenderSizeActive(bool active) noexcept {
+    mExportRenderSizeActive.store(active, std::memory_order_release);
+    if (!active) {
+        AndroidInputBridge::instance().setCoordinateScale(1.0f, 1.0f);
+    }
+}
+
 bool AndroidEglOverlay::readFramebufferForExport(uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba) {
     int const width  = mSurfaceWidth.load(std::memory_order_relaxed);
     int const height = mSurfaceHeight.load(std::memory_order_relaxed);
@@ -1213,6 +1220,9 @@ float AndroidEglOverlay::resolveDisplayDensity(int width, int height) noexcept {
 
 void AndroidEglOverlay::refreshAndroidWindowMetrics(int width, int height) noexcept {
 #if defined(__ANDROID__)
+    if (mExportRenderSizeActive.load(std::memory_order_acquire)) {
+        return;
+    }
     uint64_t const frame         = mFrameCount.load(std::memory_order_relaxed);
     bool const     dirty         = mMetricsDirty.load(std::memory_order_acquire);
     bool const     sizeChanged   = (width != mLastMetricsSurfaceW || height != mLastMetricsSurfaceH);
@@ -1260,9 +1270,35 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
 
     float const w             = static_cast<float>(width);
     float const h             = static_cast<float>(height);
-    float const nativeDensity = resolveDisplayDensity(width, height);
-    float const dpiScale      = editor::ui::resolveDisplayDpiScale(nativeDensity, w, h);
-    float const uiScale       = editor::ui::calculateDensityUiScale(editor::ui::currentUiScaleTier(), dpiScale);
+    bool const  exportResized = mExportRenderSizeActive.load(std::memory_order_acquire);
+    float       dpiScale      = 1.0f;
+    if (!exportResized) {
+        mNativeWindowWidth.store(width, std::memory_order_relaxed);
+        mNativeWindowHeight.store(height, std::memory_order_relaxed);
+        AndroidInputBridge::instance().setCoordinateScale(1.0f, 1.0f);
+        float const nativeDensity = resolveDisplayDensity(width, height);
+        dpiScale                  = editor::ui::resolveDisplayDpiScale(nativeDensity, w, h);
+    } else {
+        int const nativeW = mNativeWindowWidth.load(std::memory_order_relaxed);
+        int const nativeH = mNativeWindowHeight.load(std::memory_order_relaxed);
+        if (nativeW > 0 && nativeH > 0) {
+            float const scaleX = w / static_cast<float>(nativeW);
+            float const scaleY = h / static_cast<float>(nativeH);
+            AndroidInputBridge::instance().setCoordinateScale(scaleX, scaleY);
+            float const nativeDensity = resolveDisplayDensity(nativeW, nativeH);
+            dpiScale                  = editor::ui::resolveDisplayDpiScale(
+                           nativeDensity,
+                           static_cast<float>(nativeW),
+                           static_cast<float>(nativeH)
+                       )
+                     * std::min(scaleX, scaleY);
+        } else {
+            AndroidInputBridge::instance().setCoordinateScale(1.0f, 1.0f);
+            float const nativeDensity = resolveDisplayDensity(width, height);
+            dpiScale                  = editor::ui::resolveDisplayDpiScale(nativeDensity, w, h);
+        }
+    }
+    float const uiScale = editor::ui::calculateDensityUiScale(editor::ui::currentUiScaleTier(), dpiScale);
 
     auto& io                   = ImGui::GetIO();
     io.DisplaySize             = ImVec2(w, h);

@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cfloat>
 #include <chrono>
+#include <cmath>
 #include <initializer_list>
 #include <string_view>
 #include <thread>
@@ -340,6 +341,8 @@ void AndroidInputBridge::uninstall() {
     mLastFallbackMouseButtonMask.store(0, std::memory_order_release);
     mActiveMouseOverlayButtons.store(0, std::memory_order_release);
     mOverlayMouseButtonMask.store(0, std::memory_order_release);
+    mCoordScaleX.store(1.0f, std::memory_order_release);
+    mCoordScaleY.store(1.0f, std::memory_order_release);
 
     clearQueuesAndPointers();
 }
@@ -363,6 +366,17 @@ void AndroidInputBridge::setOverlayHitRects(std::span<core::ui::RectF const> rec
         mPointerTracker.setOverlayHitRects(rects, consumeAll);
     }
     mOverlayConsumeAll.store(consumeAll, std::memory_order_release);
+}
+
+void AndroidInputBridge::setCoordinateScale(float scaleX, float scaleY) noexcept {
+    auto const sanitize = [](float v) noexcept {
+        if (!std::isfinite(v) || v <= 0.0f) {
+            return 1.0f;
+        }
+        return std::clamp(v, 0.05f, 20.0f);
+    };
+    mCoordScaleX.store(sanitize(scaleX), std::memory_order_release);
+    mCoordScaleY.store(sanitize(scaleY), std::memory_order_release);
 }
 
 bool AndroidInputBridge::overlayConsumeAll() const noexcept {
@@ -492,8 +506,8 @@ void AndroidInputBridge::inspectJavaMouseMotionEvent(void* envPtr, void* motionE
     }
 
     jint const   actionMasked = env->CallIntMethod(motionEvent, mHookOwner->getActionMasked);
-    jfloat const x            = env->CallFloatMethod(motionEvent, mHookOwner->getX);
-    jfloat const y            = env->CallFloatMethod(motionEvent, mHookOwner->getY);
+    jfloat const rawX         = env->CallFloatMethod(motionEvent, mHookOwner->getX);
+    jfloat const rawY         = env->CallFloatMethod(motionEvent, mHookOwner->getY);
     jint const   buttonState  = env->CallIntMethod(motionEvent, mHookOwner->getButtonState);
     jfloat       vScroll      = 0.0f;
     jfloat       hScroll      = 0.0f;
@@ -506,6 +520,8 @@ void AndroidInputBridge::inspectJavaMouseMotionEvent(void* envPtr, void* motionE
         return;
     }
 
+    float const    x     = static_cast<float>(rawX) * mCoordScaleX.load(std::memory_order_relaxed);
+    float const    y     = static_cast<float>(rawY) * mCoordScaleY.load(std::memory_order_relaxed);
     uint64_t const nowMs = monotonicNowMs();
     mLastMouseX.store(x, std::memory_order_relaxed);
     mLastMouseY.store(y, std::memory_order_relaxed);
@@ -633,6 +649,9 @@ bool AndroidInputBridge::handleTouchFromUiThread(int action, int pointerId, floa
     if (!mInstalled.load(std::memory_order_acquire)) {
         return false;
     }
+
+    x *= mCoordScaleX.load(std::memory_order_relaxed);
+    y *= mCoordScaleY.load(std::memory_order_relaxed);
 
     uint64_t const nowMs = monotonicNowMs();
     if (mHasMousePos.load(std::memory_order_acquire)) {

@@ -50,6 +50,7 @@ struct AndroidGameAnchors {
     uintptr_t   vtableClientNetworkHandler = 0;
     std::string clientNetworkHandlerRttiClass;
     uintptr_t   vtableSoundSystemFMOD = 0;
+    uintptr_t   vtableBgfxRendererContextGL = 0;
     uintptr_t   vtablePacket          = 0;
     uintptr_t   vtableGuiData         = 0;
 
@@ -74,6 +75,7 @@ struct AndroidGameAnchors {
     int necSlotCount             = 0;
     int cnhSlotCount             = 0;
     int ssfSlotCount             = 0;
+    int bgfxGlSlotCount          = 0;
 
     // Core engine & lifecycle anchors
     int       ciUpdateSlot                = -1;
@@ -462,6 +464,13 @@ struct AndroidGameAnchors {
     int       rprRemovePacksLoadedFromWorldSlot = -1;
     uintptr_t rprRemovePacksLoadedFromWorldVa   = 0;
 
+    // bgfx RendererContextGL::submit & RenderFrame->Resolution anchors (optional)
+    int       bgfxGlSubmitSlot             = -1;
+    uintptr_t bgfxGlSubmitVa               = 0;
+    int32_t   bgfxRenderFrameResolutionOff = -1;
+    int32_t   bgfxRenderFrameWidthOff      = -1;
+    int32_t   bgfxRenderFrameHeightOff     = -1;
+
     // Diagnostics
     std::vector<std::string> errors;
     std::vector<std::string> notes;
@@ -481,6 +490,7 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool        hasEntityRenderHooks() const noexcept;
     [[nodiscard]] bool        hasSubChunkDirectHooks() const noexcept;
     [[nodiscard]] bool        hasResourcePackRepoHooks() const noexcept;
+    [[nodiscard]] bool        bgfxExportResizeReady() const noexcept;
     [[nodiscard]] std::string toJson() const;
     [[nodiscard]] std::string summaryString() const;
 };

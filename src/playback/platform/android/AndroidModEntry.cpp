@@ -407,6 +407,17 @@ public:
         sources.setSubjectThirdPerson = [](bool thirdPerson) {
             AndroidGameRuntime::instance().setThirdPerson(thirdPerson);
         };
+        sources.configureRenderSize = [](uint32_t width, uint32_t height) {
+            if (!AndroidGameRuntime::instance().configureExportRenderSize(width, height)) {
+                return false;
+            }
+            AndroidEglOverlay::instance().setExportRenderSizeActive(true);
+            return true;
+        };
+        sources.restoreRenderSize = [] {
+            AndroidGameRuntime::instance().restoreExportRenderSize();
+            AndroidEglOverlay::instance().setExportRenderSizeActive(false);
+        };
         auto driverPlatform = playback::exporting::makeSoftwareExportDriverPlatformPort(std::move(sources));
         // Same preset store the Windows port records into. makeSoftwareExportDriverPlatformPort leaves both unbound.
         driverPlatform.recordExportThroughput = [](uint64_t workPixels, double wallSeconds) {
@@ -626,6 +637,8 @@ public:
         exporting::stopEncoderDetection();
         audio::external::stopPreview();
 
+        AndroidEglOverlay::instance().setExportRenderSizeActive(false);
+        AndroidGameRuntime::instance().restoreExportRenderSize();
         AndroidEglOverlay::instance().setFrameRenderCallback({});
         AndroidGameRuntime::instance().setTickCallback({});
         AndroidGameRuntime::instance().setPacketRecordCallback({});

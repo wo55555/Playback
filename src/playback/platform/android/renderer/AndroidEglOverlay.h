@@ -40,6 +40,7 @@ public:
 
     void setFrameRenderCallback(FrameRenderCallback cb);
     void setExportFrameCapture(AndroidExportFrameCapture* capture) noexcept;
+    void setExportRenderSizeActive(bool active) noexcept;
 
     void                                   setSafeAreaInsets(float left, float top, float right, float bottom) noexcept;
     [[nodiscard]] core::ui::SafeAreaInsets safeAreaInsets() const noexcept;
@@ -106,6 +107,9 @@ private:
     std::atomic<bool>                       mPaused{false};
     std::atomic<uint64_t>                   mFrameCount{0};
     std::atomic<AndroidExportFrameCapture*> mExportCapture{nullptr};
+    std::atomic<bool>                       mExportRenderSizeActive{false};
+    std::atomic<int>                        mNativeWindowWidth{0};
+    std::atomic<int>                        mNativeWindowHeight{0};
     std::atomic<int>                        mSurfaceWidth{0};
     std::atomic<int>                        mSurfaceHeight{0};
     std::atomic<int>      mActiveDetourDepth{0};

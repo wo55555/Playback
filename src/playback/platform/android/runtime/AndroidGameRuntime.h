@@ -57,6 +57,7 @@ struct AndroidRuntimeStatus {
     bool        theEndDimensionTickHooked{false};
     bool        solidSkyHooked{false};
     bool        exportClockHooked{false};
+    bool        bgfxExportResizeHooked{false};
     bool        renderChunkHooked{false};
     bool        fmodNrtHooked{false};
     bool        entityRenderHooked{false};
@@ -238,6 +239,10 @@ public:
     void                                                 grantPendingOfflineReplayTick();
     void endOfflineReplayTickGrant();
     void setExportThrottlingDisabled(bool disable);
+
+    [[nodiscard]] bool configureExportRenderSize(uint32_t width, uint32_t height);
+    void               restoreExportRenderSize();
+    [[nodiscard]] bool isExportRenderSizeActive() const noexcept;
 
     void                   clearReplayParticlesOnGameThread() noexcept;
     void                   requestClearReplayParticles();
@@ -603,6 +608,15 @@ private:
     std::mutex        mSolidSkyMutex;
     std::atomic<bool> mSolidSkyHooked{false};
     void*             mOrigSceneClearPassCreate{nullptr};
+
+    void        onBgfxGlSubmit(void* self, void* renderFrame, void* clearQuad, void* textBlitter);
+    static void bgfxGlSubmitDetour(void* self, void* renderFrame, void* clearQuad, void* textBlitter);
+
+    std::mutex            mBgfxResizeMutex;
+    std::atomic<bool>     mBgfxResizeHooked{false};
+    std::atomic<uint32_t> mExportRenderWidth{0};
+    std::atomic<uint32_t> mExportRenderHeight{0};
+    void*                 mOrigBgfxGlSubmit{nullptr};
 
     struct SavedExportThrottling {
         bool    saved{false};
