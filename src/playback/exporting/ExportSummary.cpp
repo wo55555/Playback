@@ -18,6 +18,8 @@ namespace {
         return "QSV";
     case ExportEncoderBackend::MediaFoundation:
         return "Media Foundation";
+    case ExportEncoderBackend::MediaCodec:
+        return "MediaCodec";
     default:
         return "";
     }

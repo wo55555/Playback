@@ -73,6 +73,7 @@ constexpr ex::ExportEncoderBackend kBackends[] = {
     ex::ExportEncoderBackend::Amf,
     ex::ExportEncoderBackend::Qsv,
     ex::ExportEncoderBackend::MediaFoundation,
+    ex::ExportEncoderBackend::MediaCodec,
 };
 constexpr ex::AudioCodec kAudioCodecs[]         = {ex::AudioCodec::Aac, ex::AudioCodec::Opus, ex::AudioCodec::Flac};
 constexpr uint32_t       kAudioBitrates[]       = {128, 192, 256, 320};
@@ -95,6 +96,8 @@ std::string backendLabel(ex::ExportEncoderBackend backend) {
         return "AMF";
     case ex::ExportEncoderBackend::Qsv:
         return "Quick Sync";
+    case ex::ExportEncoderBackend::MediaCodec:
+        return "MediaCodec";
     case ex::ExportEncoderBackend::MediaFoundation:
     default:
         return "Media Foundation";

@@ -124,7 +124,7 @@ template <class T>
     preset.container = parseEnum<ExportContainer, 6>(field(object, "container"), containerName, defaults.container);
     preset.videoCodec =
         parseEnum<ExportVideoCodec, 7>(field(object, "videoCodec"), videoCodecName, defaults.videoCodec);
-    preset.encoder     = parseEnum<ExportEncoderBackend, 6>(field(object, "encoder"), backendName, defaults.encoder);
+    preset.encoder     = parseEnum<ExportEncoderBackend, 7>(field(object, "encoder"), backendName, defaults.encoder);
     preset.quality     = parseEnum<ExportQuality, 4>(field(object, "quality"), qualityName, defaults.quality);
     preset.resolutionX = readNumber<uint32_t>(object, "resolutionX", defaults.resolutionX, 1, MaxExportResolution);
     preset.resolutionY = readNumber<uint32_t>(object, "resolutionY", defaults.resolutionY, 1, MaxExportResolution);

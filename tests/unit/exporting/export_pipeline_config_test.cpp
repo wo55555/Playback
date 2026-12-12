@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <vector>
@@ -1093,6 +1094,140 @@ TEST(ExportEstimateTest, NativeResolutionEstimatesFromHintAndStaysEmptyWithoutOn
     sized.resolutionX       = 1280;
     sized.resolutionY       = 720;
     EXPECT_EQ(estimateOutputBytes(sized, 60, "png").high, hinted.high);
+}
+
+bool hasOption(std::vector<AvKeyValueOption> const& options, std::string_view key, std::string_view value) {
+    return std::any_of(options.begin(), options.end(), [&](AvKeyValueOption const& opt) {
+        return opt.key == key && opt.value == value;
+    });
+}
+
+bool hasOptionKey(std::vector<AvKeyValueOption> const& options, std::string_view key) {
+    return std::any_of(options.begin(), options.end(), [&](AvKeyValueOption const& opt) { return opt.key == key; });
+}
+
+TEST(ExportPipelineConfigTest, MediaCodecBackendCatalogSummaryAndPresetRoundtrip) {
+    EXPECT_STREQ(backendName(ExportEncoderBackend::MediaCodec), "mediacodec");
+
+    EXPECT_STREQ(encoderNameFor(ExportVideoCodec::H264, ExportEncoderBackend::MediaCodec), "h264_mediacodec");
+    EXPECT_STREQ(encoderNameFor(ExportVideoCodec::H265, ExportEncoderBackend::MediaCodec), "hevc_mediacodec");
+    EXPECT_STREQ(encoderNameFor(ExportVideoCodec::Vp9, ExportEncoderBackend::MediaCodec), "vp9_mediacodec");
+    EXPECT_STREQ(encoderNameFor(ExportVideoCodec::Av1, ExportEncoderBackend::MediaCodec), "av1_mediacodec");
+
+    EXPECT_EQ(backendOfEncoder("h264_mediacodec"), ExportEncoderBackend::MediaCodec);
+    EXPECT_EQ(backendOfEncoder("hevc_mediacodec"), ExportEncoderBackend::MediaCodec);
+    EXPECT_EQ(backendOfEncoder("vp9_mediacodec"), ExportEncoderBackend::MediaCodec);
+    EXPECT_EQ(backendOfEncoder("av1_mediacodec"), ExportEncoderBackend::MediaCodec);
+
+    auto caps = makeSoftwareOnlyEncoders();
+    caps.encoders.insert("h264_mediacodec");
+    caps.encoders.insert("vp9_mediacodec");
+    EXPECT_EQ(resolveEncoder(ExportVideoCodec::H264, ExportEncoderBackend::Auto, caps, false), "h264_mediacodec");
+    EXPECT_EQ(resolveEncoder(ExportVideoCodec::Vp9, ExportEncoderBackend::Auto, caps, false), "vp9_mediacodec");
+    EXPECT_EQ(resolveEncoder(ExportVideoCodec::Vp9, ExportEncoderBackend::Auto, caps, true), "libvpx-vp9");
+
+    auto const settings = makeHdSettings(ExportVideoCodec::H264, ExportQuality::High);
+    EXPECT_EQ(exportSummary(settings, "h264_mediacodec"), "1080p 60 FPS \u00b7 H.264 \u00b7 MediaCodec");
+
+    auto const      presetPath = std::filesystem::temp_directory_path() / "pb_mediacodec_presets_roundtrip.json";
+    std::error_code ec;
+    std::filesystem::remove(presetPath, ec);
+
+    ExportPresetStore store(presetPath);
+    ExportSettings    mcSettings = makeHdSettings(ExportVideoCodec::H265, ExportQuality::Medium);
+    mcSettings.encoder           = ExportEncoderBackend::MediaCodec;
+    auto const&       added      = store.add(capturePreset(mcSettings, "Android MC"));
+    std::string const addedId    = added.id;
+    ASSERT_TRUE(store.save());
+
+    ExportPresetStore reloaded(presetPath);
+    ASSERT_TRUE(reloaded.load());
+    ASSERT_EQ(reloaded.presets().size(), 1u);
+    EXPECT_EQ(reloaded.presets()[0].id, addedId);
+    EXPECT_EQ(reloaded.presets()[0].encoder, ExportEncoderBackend::MediaCodec);
+    std::filesystem::remove(presetPath, ec);
+}
+
+TEST(ExportPipelineConfigTest, BuildsStructuredVideoEncoderPlan) {
+    auto x264Crf        = makeHdSettings(ExportVideoCodec::H264, ExportQuality::High);
+    x264Crf.videoCrf    = 21;
+    auto const x264Plan = buildVideoEncoderPlan(x264Crf, "libx264");
+    EXPECT_EQ(x264Plan.encoderName, "libx264");
+    EXPECT_EQ(x264Plan.muxerName, "mp4");
+    EXPECT_EQ(x264Plan.pixelFormatName, "yuv420p");
+    EXPECT_TRUE(x264Plan.padToEven);
+    EXPECT_TRUE(hasOptionKey(x264Plan.codecOptions, "preset"));
+    EXPECT_TRUE(hasOption(x264Plan.codecOptions, "crf", "21"));
+    EXPECT_TRUE(hasOption(x264Plan.muxerOptions, "movflags", "+faststart"));
+
+    auto x264Lossless       = x264Crf;
+    x264Lossless.quality    = ExportQuality::Lossless;
+    auto const losslessPlan = buildVideoEncoderPlan(x264Lossless, "libx264");
+    EXPECT_TRUE(hasOption(losslessPlan.codecOptions, "qp", "0"));
+    EXPECT_FALSE(hasOptionKey(losslessPlan.codecOptions, "crf"));
+
+    auto prores          = makeHdSettings(ExportVideoCodec::ProRes, ExportQuality::High);
+    prores.container     = ExportContainer::Mov;
+    auto const prores422 = buildVideoEncoderPlan(prores, "prores_ks");
+    EXPECT_TRUE(prores422.padToEven);
+    EXPECT_TRUE(prores422.profile.has_value());
+    EXPECT_NE(prores422.pixelFormatName, "yuva444p10le");
+
+    prores.transparentBackground = true;
+    auto const prores4444        = buildVideoEncoderPlan(prores, "prores_ks");
+    EXPECT_EQ(prores4444.pixelFormatName, "yuva444p10le");
+    EXPECT_FALSE(prores4444.padToEven);
+    EXPECT_EQ(prores4444.profile, 4);
+
+    auto vp9Alpha                  = makeHdSettings(ExportVideoCodec::Vp9, ExportQuality::High);
+    vp9Alpha.container             = ExportContainer::WebM;
+    vp9Alpha.transparentBackground = true;
+    auto const vp9AlphaPlan        = buildVideoEncoderPlan(vp9Alpha, "libvpx-vp9");
+    EXPECT_EQ(vp9AlphaPlan.pixelFormatName, "yuva420p");
+
+    auto vp9Lossless     = vp9Alpha;
+    vp9Lossless.quality  = ExportQuality::Lossless;
+    auto const vp9LsPlan = buildVideoEncoderPlan(vp9Lossless, "libvpx-vp9");
+    EXPECT_TRUE(hasOption(vp9LsPlan.codecOptions, "lossless", "1"));
+
+    ExportSettings gif;
+    applyPreset(gif, builtInExportPresets()[3]);
+    auto const gifPlan = buildVideoEncoderPlan(gif, "gif");
+    EXPECT_EQ(gifPlan.muxerName, "gif");
+    EXPECT_EQ(gifPlan.pixelFormatName, "pal8");
+    EXPECT_FALSE(gifPlan.padToEven);
+
+    auto const mc     = makeHdSettings(ExportVideoCodec::H264, ExportQuality::High);
+    auto const mcPlan = buildVideoEncoderPlan(mc, "h264_mediacodec");
+    EXPECT_EQ(mcPlan.encoderName, "h264_mediacodec");
+    EXPECT_EQ(mcPlan.pixelFormatName, "nv12");
+    EXPECT_TRUE(mcPlan.padToEven);
+    EXPECT_GT(mcPlan.bitRate, 0);
+    EXPECT_TRUE(hasOption(mcPlan.codecOptions, "bitrate_mode", "vbr"));
+}
+
+TEST(ExportPipelineConfigTest, BuildsStructuredAudioEncoderPlan) {
+    auto const aacMp4 = buildAudioEncoderPlan(ExportContainer::Mp4, AudioCodec::Aac, 192);
+    EXPECT_EQ(aacMp4.encoderName, "aac");
+    EXPECT_GT(aacMp4.bitRate, 0);
+    EXPECT_FALSE(aacMp4.experimental);
+    EXPECT_TRUE(hasOption(aacMp4.muxerOptions, "movflags", "+faststart"));
+
+    auto const aacMov = buildAudioEncoderPlan(ExportContainer::Mov, AudioCodec::Aac, 256);
+    EXPECT_EQ(aacMov.encoderName, "aac");
+    EXPECT_FALSE(aacMov.experimental);
+    EXPECT_TRUE(hasOption(aacMov.muxerOptions, "movflags", "+faststart"));
+
+    auto const opusWebm = buildAudioEncoderPlan(ExportContainer::WebM, AudioCodec::Opus, 128);
+    EXPECT_EQ(opusWebm.encoderName, "opus");
+    EXPECT_TRUE(opusWebm.experimental);
+    EXPECT_GT(opusWebm.bitRate, 0);
+    EXPECT_FALSE(hasOptionKey(opusWebm.muxerOptions, "movflags"));
+
+    auto const flacMkv = buildAudioEncoderPlan(ExportContainer::Mkv, AudioCodec::Flac, 192);
+    EXPECT_EQ(flacMkv.encoderName, "flac");
+    EXPECT_TRUE(flacMkv.experimental);
+    EXPECT_FALSE(flacMkv.bitRate.has_value());
 }
 
 } // namespace

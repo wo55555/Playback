@@ -15,6 +15,7 @@
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/EditorRootView.h"
+#include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/PngSequenceWriter.h"
 #include "playback/exporting/ReplayExportService.h"
@@ -614,6 +615,7 @@ public:
         }
         mNativeUiPackPresent.store(false, std::memory_order_release);
         mExportingActive.store(false, std::memory_order_release);
+        exporting::stopEncoderDetection();
         audio::external::stopPreview();
 
         AndroidEglOverlay::instance().setFrameRenderCallback({});

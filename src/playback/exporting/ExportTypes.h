@@ -49,6 +49,7 @@ enum class ExportEncoderBackend : uint8_t {
     Amf             = 3,
     Qsv             = 4,
     MediaFoundation = 5,
+    MediaCodec      = 6,
 };
 
 enum class ExportQuality : uint8_t {

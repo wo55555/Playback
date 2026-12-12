@@ -394,55 +394,26 @@ TEST(ProcessExportCoreTest, EncoderDetectionParsesListingAndProbesHardware) {
     ScopedTempDir const    tempDir("encoder_detection");
     FakePlatformHost       host(tempDir.path());
     ScopedFakePlatformHost hostGuard(host);
-    FakeProcessIdentity    identity;
-    identity.currentStamp = ports::ProcessStamp{4242u, 9001u, tempDir.child("game.exe")};
-    ScopedProcessIdentityGuard identityGuard(&identity);
-    FakeProcessRunner          runner;
-    runner.ffmpegPath = tempDir.child("fake-ffmpeg");
-    std::atomic<int> nvencProbes{0};
-
-    runner.onRunSync = [&](std::filesystem::path const& /*executable*/,
-                           std::vector<std::string> const& args,
-                           std::filesystem::path const&    logPath,
-                           uint32_t /*timeoutMs*/) -> std::optional<uint32_t> {
-        bool const isListing = std::find(args.begin(), args.end(), "-encoders") != args.end();
-        if (isListing) {
-            writeTextFile(
-                logPath,
-                "Encoders:\n"
-                " V..... = Video\n"
-                " ------\n"
-                " V....D libx264              libx264 H.264 / AVC\n"
-                " V....D h264_nvenc           NVIDIA NVENC H.264 encoder\n"
-                " V....D h264_amf             AMD AMF H.264 encoder\n"
-            );
-            return 0u;
-        }
-        auto const codecIt = std::find(args.begin(), args.end(), "-c:v");
-        if (codecIt != args.end() && std::next(codecIt) != args.end() && *std::next(codecIt) == "h264_nvenc") {
-            nvencProbes.fetch_add(1, std::memory_order_relaxed);
-            return 0u;
-        }
-        return 1u;
-    };
-
-    ScopedProcessRunnerGuard runnerGuard(&runner);
-    ScopedCoreTeardown       teardown;
+    ScopedCoreTeardown     teardown;
 
     startEncoderDetection();
-    auto const caps = waitForEncoderCapabilities(std::chrono::milliseconds(2000));
+    auto const caps = waitForEncoderCapabilities(std::chrono::milliseconds(5000));
     ASSERT_TRUE(caps.has_value());
     EXPECT_TRUE(caps->has("libx264"));
-    EXPECT_TRUE(caps->has("h264_nvenc"));
-    EXPECT_FALSE(caps->has("h264_amf"));
-    EXPECT_EQ(nvencProbes.load(std::memory_order_relaxed), 1);
+    EXPECT_TRUE(caps->has("libvpx-vp9"));
+    EXPECT_TRUE(caps->has("prores_ks"));
+    EXPECT_TRUE(caps->has("gif"));
+    EXPECT_TRUE(caps->has("png"));
+    EXPECT_FALSE(caps->has("nonexistent_encoder_xyz"));
 
     stopEncoderDetection();
-    ports::setProcessRunner(nullptr);
-    auto const resetCaps = detectedEncoderCapabilities();
-    ASSERT_TRUE(resetCaps.has_value());
-    EXPECT_TRUE(resetCaps->has("libx264"));
-    EXPECT_FALSE(resetCaps->has("h264_nvenc"));
+    auto const fallbackCaps = exporting::encoderCapabilitiesOrSoftware();
+    EXPECT_TRUE(fallbackCaps.has("libx264"));
+    EXPECT_TRUE(fallbackCaps.has("libvpx-vp9"));
+    EXPECT_TRUE(fallbackCaps.has("prores_ks"));
+    EXPECT_TRUE(fallbackCaps.has("gif"));
+    EXPECT_TRUE(fallbackCaps.has("png"));
+    EXPECT_FALSE(fallbackCaps.has("nonexistent_encoder_xyz"));
 }
 
 TEST(ProcessExportCoreTest, FfmpegVideoWriterPipesRgbaAndCommitsOutput) {

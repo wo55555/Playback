@@ -1,27 +1,23 @@
 #include "EncoderDetection.h"
 
+#include "playback/media/AvRaii.h"
+#include "playback/media/AvSupport.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/ports/ProcessIdentity.h"
-#include "playback/ports/ProcessRunner.h"
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
-#include <fstream>
+#include <cstring>
 #include <memory>
 #include <mutex>
-#include <sstream>
 #include <string>
-#include <system_error>
+#include <string_view>
 #include <thread>
-#include <vector>
 
 namespace playback::exporting {
 
 namespace {
-
-constexpr uint32_t ListTimeoutMs = 10'000;
-constexpr uint32_t TestTimeoutMs = 10'000;
 
 constexpr std::array AllCodecs{
     ExportVideoCodec::H264,
@@ -39,6 +35,7 @@ constexpr std::array AllBackends{
     ExportEncoderBackend::Amf,
     ExportEncoderBackend::Qsv,
     ExportEncoderBackend::MediaFoundation,
+    ExportEncoderBackend::MediaCodec,
 };
 
 // Heap-allocated coordinator; each worker owns a shared_ptr<DetectionState> so shutdown never causes UAF.
@@ -59,99 +56,94 @@ DetectionCoordinator& detectionCoordinator() {
     return *coordinator;
 }
 
-[[nodiscard]] std::filesystem::path detectionLogPath() {
-    std::error_code ec;
-    auto const      directory = std::filesystem::temp_directory_path(ec);
-    if (ec) return {};
-    auto const     stamp = ports::processIdentity().currentProcess();
-    uint64_t const pid   = stamp ? stamp->pid : 0u;
-    return directory / ("playback-ffmpeg-encoders-" + std::to_string(pid) + ".log");
-}
+[[nodiscard]] bool probeHardwareEncoder(AVCodec const* codec, std::string_view name) {
+    (void)name;
+    if (codec == nullptr) return false;
 
-[[nodiscard]] std::string readAll(std::filesystem::path const& path) {
-    std::ifstream      input(path, std::ios::binary);
-    std::ostringstream content;
-    content << input.rdbuf();
-    return content.str();
-}
+    media::ScopedAvLogCapture const logCapture;
+    media::AvCodecContextPtr        ctx(avcodec_alloc_context3(codec));
+    if (!ctx) return false;
 
-// Encoder rows look like " V....D libx264              libx264 H.264 ...", after a " ------" separator.
-[[nodiscard]] std::set<std::string> parseEncoderList(std::string const& listing) {
-    std::set<std::string> names;
-    std::istringstream    lines(listing);
-    std::string           line;
-    bool                  table = false;
-    while (std::getline(lines, line)) {
-        std::istringstream fields(line);
-        std::string        flags;
-        std::string        name;
-        if (!(fields >> flags)) continue;
-        if (!table) {
-            table = flags.starts_with("---");
-            continue;
+    ctx->width        = 256;
+    ctx->height       = 256;
+    ctx->time_base    = AVRational{1, 30};
+    ctx->framerate    = AVRational{30, 1};
+    ctx->gop_size     = 30;
+    ctx->max_b_frames = 0;
+    ctx->pix_fmt      = AV_PIX_FMT_NV12;
+    ctx->bit_rate     = 2'000'000;
+
+    if (avcodec_open2(ctx.get(), codec, nullptr) < 0) return false;
+
+    media::AvFramePtr frame(av_frame_alloc());
+    if (!frame) return false;
+    frame->format = AV_PIX_FMT_NV12;
+    frame->width  = 256;
+    frame->height = 256;
+    frame->pts    = 0;
+    if (av_frame_get_buffer(frame.get(), 0) < 0) return false;
+    if (av_frame_make_writable(frame.get()) < 0) return false;
+
+    for (int y = 0; y < frame->height; ++y) {
+        std::memset(frame->data[0] + y * frame->linesize[0], 16, static_cast<std::size_t>(frame->width));
+    }
+    for (int y = 0; y < frame->height / 2; ++y) {
+        std::memset(frame->data[1] + y * frame->linesize[1], 128, static_cast<std::size_t>(frame->width));
+    }
+
+    media::AvPacketPtr pkt(av_packet_alloc());
+    if (!pkt) return false;
+
+    auto drainPackets = [&](int& packets) -> bool {
+        for (;;) {
+            int const recvResult = avcodec_receive_packet(ctx.get(), pkt.get());
+            if (recvResult == 0) {
+                ++packets;
+                av_packet_unref(pkt.get());
+                continue;
+            }
+            if (recvResult == AVERROR(EAGAIN) || recvResult == AVERROR_EOF) {
+                return true;
+            }
+            return false;
         }
-        if (fields >> name) names.insert(name);
-    }
-    return names;
-}
-
-[[nodiscard]] bool
-testEncode(std::filesystem::path const& ffmpeg, std::string const& encoder, std::filesystem::path const& logPath) {
-    std::vector<std::string> const arguments{
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-nostdin",
-        "-f",
-        "lavfi",
-        "-i",
-        "color=black:s=256x256:d=0.04",
-        "-frames:v",
-        "1",
-        "-c:v",
-        encoder,
-        "-pix_fmt",
-        "nv12",
-        "-f",
-        "null",
-        "-",
     };
-    return ports::processRunner().runSync(ffmpeg, arguments, logPath, TestTimeoutMs) == 0u;
+
+    int packets = 0;
+    if (avcodec_send_frame(ctx.get(), frame.get()) < 0) return false;
+    if (!drainPackets(packets)) return false;
+
+    int const flushResult = avcodec_send_frame(ctx.get(), nullptr);
+    if (flushResult < 0 && flushResult != AVERROR_EOF) return false;
+    if (!drainPackets(packets)) return false;
+
+    return packets > 0;
 }
 
-[[nodiscard]] std::optional<EncoderCapabilities>
-runDetection(DetectionState const& state, std::filesystem::path const& ffmpeg) {
+[[nodiscard]] std::optional<EncoderCapabilities> runDetection(DetectionState const& state) {
     if (state.stopRequested.load(std::memory_order_acquire)) return std::nullopt;
-    auto const logPath = detectionLogPath();
-    if (logPath.empty()) return std::nullopt;
-    std::error_code                ec;
-    std::vector<std::string> const listArgs{"-hide_banner", "-nostdin", "-encoders"};
-    if (ports::processRunner().runSync(ffmpeg, listArgs, logPath, ListTimeoutMs) != 0u) {
-        std::filesystem::remove(logPath, ec);
-        return std::nullopt;
-    }
-    auto const listed = parseEncoderList(readAll(logPath));
-    if (listed.empty()) {
-        std::filesystem::remove(logPath, ec);
-        return std::nullopt;
-    }
+    media::ensureAvLoggingConfigured();
 
     EncoderCapabilities caps;
     for (auto const codec : AllCodecs) {
         for (auto const backend : AllBackends) {
             if (state.stopRequested.load(std::memory_order_acquire)) {
-                std::filesystem::remove(logPath, ec);
                 return std::nullopt;
             }
             std::string const name = encoderNameFor(codec, backend);
-            if (name.empty() || !listed.contains(name)) continue;
+            if (name.empty()) continue;
+            if (codec == ExportVideoCodec::Png && backend == ExportEncoderBackend::Software) {
+                caps.encoders.insert(name);
+                continue;
+            }
+            AVCodec const* const avCodec = avcodec_find_encoder_by_name(name.c_str());
+            if (avCodec == nullptr) continue;
             // Hardware encoders are listed whenever they were compiled in, so only a real encode proves a device.
-            if (backend == ExportEncoderBackend::Software || testEncode(ffmpeg, name, logPath)) {
+            if (backend == ExportEncoderBackend::Software || probeHardwareEncoder(avCodec, name)) {
                 caps.encoders.insert(name);
             }
         }
     }
-    std::filesystem::remove(logPath, ec);
     if (state.stopRequested.load(std::memory_order_acquire)) return std::nullopt;
     return caps;
 }
@@ -160,7 +152,9 @@ runDetection(DetectionState const& state, std::filesystem::path const& ffmpeg) {
     EncoderCapabilities caps;
     for (auto const codec : AllCodecs) {
         if (char const* name = encoderNameFor(codec, ExportEncoderBackend::Software); name && *name != '\0') {
-            caps.encoders.insert(name);
+            if (codec == ExportVideoCodec::Png || media::hasAvEncoder(name)) {
+                caps.encoders.insert(name);
+            }
         }
     }
     return caps;
@@ -169,7 +163,6 @@ runDetection(DetectionState const& state, std::filesystem::path const& ffmpeg) {
 } // namespace
 
 void startEncoderDetection() {
-    if (!ports::hasProcessRunner()) return;
     std::shared_ptr<DetectionState> state;
     {
         auto&           coord = detectionCoordinator();
@@ -179,16 +172,10 @@ void startEncoderDetection() {
         coord.state   = std::make_shared<DetectionState>();
         state         = coord.state;
     }
-    // Resolve the ffmpeg path while the mod instance is alive so the worker never initializes it during shutdown.
-    auto const ffmpeg = ports::processRunner().locateFfmpeg();
-    if (!ffmpeg || ffmpeg->empty()) {
-        ports::logWarn("Export encoder detection failed; assuming the bundled software encoders");
-        return;
-    }
-    std::thread([state = std::move(state), ffmpeg = *ffmpeg] {
+    std::thread([state = std::move(state)] {
         std::optional<EncoderCapabilities> detected;
         try {
-            detected = runDetection(*state, ffmpeg);
+            detected = runDetection(*state);
         } catch (...) {
             detected.reset();
         }
@@ -219,7 +206,6 @@ void stopEncoderDetection() {
 }
 
 static std::optional<EncoderCapabilities> coreDetectedEncoderCapabilities() {
-    if (!ports::hasProcessRunner()) return softwareOnlyEncoderCapabilities();
     startEncoderDetection();
     std::shared_ptr<DetectionState> state;
     {
@@ -233,7 +219,6 @@ static std::optional<EncoderCapabilities> coreDetectedEncoderCapabilities() {
 }
 
 static EncoderCapabilities coreEncoderCapabilitiesOrSoftware() {
-    if (!ports::hasProcessRunner()) return softwareOnlyEncoderCapabilities();
     return coreDetectedEncoderCapabilities().value_or(softwareOnlyEncoderCapabilities());
 }
 

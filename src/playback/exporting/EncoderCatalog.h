@@ -3,6 +3,7 @@
 #include "playback/exporting/ExportTypes.h"
 
 #include <cstdint>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -48,9 +49,36 @@ void applyLegacyExportFormat(ExportSettings& settings, ExportFormat format);
 [[nodiscard]] std::vector<AudioCodec> audioCodecsForContainer(ExportContainer container);
 [[nodiscard]] bool                    containerMuxesAudio(ExportContainer container);
 [[nodiscard]] bool                    supportsAudio(ExportContainer container, AudioCodec codec);
+struct AvKeyValueOption {
+    std::string key;
+    std::string value;
+
+    bool operator==(AvKeyValueOption const&) const = default;
+};
+
+struct VideoEncoderPlan {
+    std::string                   encoderName;
+    std::string                   muxerName;
+    std::string                   pixelFormatName;
+    bool                          padToEven{false};
+    std::optional<int>            profile;
+    std::optional<int64_t>        bitRate;
+    std::vector<AvKeyValueOption> codecOptions;
+    std::vector<AvKeyValueOption> muxerOptions;
+};
+
+struct AudioEncoderPlan {
+    std::string                   encoderName;
+    std::string                   muxerName;
+    bool                          experimental{false};
+    std::optional<int64_t>        bitRate;
+    std::vector<AvKeyValueOption> muxerOptions;
+};
+
 // Output-side arguments of the audio mux pass: video copy, audio codec, bitrate and container flags.
 [[nodiscard]] std::vector<std::string>
 buildAudioMuxArgs(ExportContainer container, AudioCodec codec, uint32_t bitrateKbps);
+[[nodiscard]] AudioEncoderPlan buildAudioEncoderPlan(ExportContainer container, AudioCodec codec, uint32_t bitrateKbps);
 
 // The FFmpeg encoder a backend uses for a codec, or empty when that backend has none.
 [[nodiscard]] char const*          encoderNameFor(ExportVideoCodec codec, ExportEncoderBackend backend);
@@ -71,7 +99,8 @@ availableBackends(ExportVideoCodec codec, EncoderCapabilities const& caps);
 
 // Output-side arguments: codec, speed preset, quality, pad filter, pixel format and container flags.
 [[nodiscard]] std::vector<std::string>
-                          buildVideoEncodeArgs(ExportSettings const& settings, std::string_view encoderName);
+                               buildVideoEncodeArgs(ExportSettings const& settings, std::string_view encoderName);
+[[nodiscard]] VideoEncoderPlan buildVideoEncoderPlan(ExportSettings const& settings, std::string_view encoderName);
 [[nodiscard]] std::string qualityParamLabel(std::string_view encoderName, ExportQuality quality, bool alpha = false);
 
 // hasExternalAudioTracks: the project has playable external audio, so externalAudio will put audio in the output.
