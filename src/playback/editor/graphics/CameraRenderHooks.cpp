@@ -52,8 +52,6 @@ namespace {
 
 constexpr float PositionTolerance  = 0.02f;
 constexpr float DirectionTolerance = 0.002f;
-// Mod first-person camera effects (recoil, camera bones, shake) rotate the view around the eye without moving it.
-constexpr float FirstPersonDirectionMinCos = 0.8660254f; // cos(30 deg)
 using core::camera::CameraBasis;
 using core::camera::kRadiansPerDegree;
 
@@ -191,24 +189,12 @@ void writeLevelCameraPose(LevelRendererPlayer& level, ::glm::vec3 const& positio
 // The export observer is teleported onto the sample and vanilla renders it; only roll needs the camera rewritten.
 bool exportNeedsRoll(keyframe::CameraRenderState const& state) noexcept { return std::abs(state.roll) > 0.01f; }
 
-bool vanillaViewReachedSample(
-    LevelRendererPlayer& level,
-    ::glm::vec3 const&   position,
-    CameraBasis const&   basis,
-    bool                 firstPerson
-) noexcept {
+bool vanillaViewReachedSample(LevelRendererPlayer& level, ::glm::vec3 const& position) noexcept {
     auto const& worldCamera = level.mWorldSpaceCamera.get();
-    auto const  forward     = inverseViewForward(worldCamera);
-    // The nausea distortion turns the built view around the eye, so only its direction legitimately differs.
-    // First-person mod hooks (camera bones, recoil, shake) can also tilt the view around the eye, so allow a loose
-    // angular bound while keeping all position checks strict.
-    bool const directionReached =
-        visuals::isReplayNauseaDistortionActive()
-        || (firstPerson ? (core::camera::isFiniteVec3(forward)
-                           && core::camera::dotVec3(forward, basis.forward) >= FirstPersonDirectionMinCos)
-                        : (maxError(forward, basis.forward) <= DirectionTolerance));
+    // Nausea distortion and third-party camera mods rotate the view around the eye without moving it.
     return maxError(level.mCameraPos.get(), position) <= PositionTolerance
-        && maxError(inverseViewPosition(worldCamera), position) <= PositionTolerance && directionReached;
+        && maxError(inverseViewPosition(worldCamera), position) <= PositionTolerance
+        && core::camera::isFiniteVec3(inverseViewForward(worldCamera));
 }
 
 void logMissingSample(keyframe::CameraTimelineRenderContext const& context) noexcept {
@@ -864,9 +850,8 @@ void afterCreateViewRenderObject(LevelRendererPlayer& level, ::ViewRenderObject*
         view.mCameraTargetPos = position;
     }
 
-    bool const firstPerson = sample.mode == state::editing::model::CameraKeyframeMode::FirstPerson;
-    bool       verified    = vanillaViewReachedSample(level, position, basis, firstPerson)
-                 && maxError(view.mCameraPos.get(), position) <= PositionTolerance;
+    bool verified =
+        vanillaViewReachedSample(level, position) && maxError(view.mCameraPos.get(), position) <= PositionTolerance;
     if (rolled) {
         auto const  worldCheck = verifyCamera(worldCamera, position, basis);
         float const levelPositionError =
