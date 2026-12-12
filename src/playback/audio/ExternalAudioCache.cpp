@@ -3,6 +3,7 @@
 #include "WavDecode.h"
 
 #include "playback/core/util/PathUtf8.h"
+#include "playback/ports/AudioFileDecoder.h"
 #include "playback/ports/ProcessRunner.h"
 
 #include <algorithm>
@@ -373,6 +374,18 @@ std::shared_ptr<DecodedAudioAsset const> loadAudioFileSync(std::string const& ut
     }
     if (wavResult.status == WavDecodeStatus::Failed) {
         return makeFailedAsset(utf8Path, wavResult.errorMessage);
+    }
+
+    if (auto* decoder = ports::tryAudioFileDecoder()) {
+        ports::DecodedPcmStream stream;
+        if (auto decodeErr = decoder->decodeFile(*maybePath, stream, MaxDecodedFrames); decodeErr.has_value()) {
+            return makeFailedAsset(utf8Path, std::move(*decodeErr));
+        }
+        if (auto normErr = normalizePcmToDecodedAsset(stream.pcmInterleaved, stream.sampleRate, stream.channels, *asset);
+            normErr.has_value()) {
+            return makeFailedAsset(utf8Path, std::move(*normErr));
+        }
+        return asset;
     }
 
     if (auto ffmpegErr = decodeViaFfmpeg(*maybePath, *asset); ffmpegErr.has_value()) {

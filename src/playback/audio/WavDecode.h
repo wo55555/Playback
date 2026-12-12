@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -42,5 +43,14 @@ void finalizeDecodedAsset(DecodedAudioAsset& asset);
 // On Ok, asset PCM / duration / peak envelope are filled and state is Ready.
 // On any other status, asset PCM is left empty (or cleared) and state is unchanged.
 [[nodiscard]] WavDecodeOutcome decodeWavBytes(std::span<std::byte const> bytes, DecodedAudioAsset& asset);
+
+// Normalize interleaved float PCM to stereo 48 kHz and finalize asset metadata/peak envelope.
+// Returns std::nullopt on success, or an error message on invalid format / frame limit overflow.
+[[nodiscard]] std::optional<std::string> normalizePcmToDecodedAsset(
+    std::span<float const> pcmInterleaved,
+    uint32_t               sourceSampleRate,
+    uint16_t               sourceChannels,
+    DecodedAudioAsset&     asset
+);
 
 } // namespace playback::audio::external

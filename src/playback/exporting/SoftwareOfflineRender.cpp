@@ -2,6 +2,7 @@
 
 #include "OfflineRenderBoundary.h"
 
+#include "playback/audio/ExternalAudioMixer.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 
 #include <mutex>
@@ -400,6 +401,12 @@ ExportDriverPlatformPort makeSoftwareExportDriverPlatformPort(SoftwareOfflineRen
             ? sources.isOfflineRenderClockInstalled
             : std::function<bool()>{[sources] { return bound(sources.presentedFrameCount); }};
     if (sources.takeTickPacing) port.takeOfflineReplayTickPacing = sources.takeTickPacing;
+    port.mixExternalAudioForExport = [](CompiledExportPlan const&                             plan,
+                                        std::vector<state::editing::model::AudioTrack> const& tracks,
+                                        std::filesystem::path const&                          gameAudioSidecarWav,
+                                        std::filesystem::path const&                          outputWavPath) {
+        return audio::external::mixExternalAudioForExport(plan, tracks, gameAudioSidecarWav, outputWavPath);
+    };
     port.makeRenderBoundary            = [sources](ports::IReplaySession& replay) {
         // The Windows gate reads ReplaySession::getAppliedReplayTick itself. This seam cannot, so the session the
         // boundary is built for supplies it unless the caller already bound one.

@@ -342,4 +342,72 @@ WavDecodeOutcome decodeWavBytes(std::span<std::byte const> bytes, DecodedAudioAs
     return {WavDecodeStatus::Ok, {}};
 }
 
+std::optional<std::string> normalizePcmToDecodedAsset(
+    std::span<float const> pcmInterleaved,
+    uint32_t               sourceSampleRate,
+    uint16_t               sourceChannels,
+    DecodedAudioAsset&     asset
+) {
+    if (sourceSampleRate == 0 || sourceChannels == 0) {
+        return std::string("Invalid decoded PCM format");
+    }
+
+    uint64_t const inFrames = static_cast<uint64_t>(pcmInterleaved.size() / sourceChannels);
+    if (inFrames == 0) {
+        asset.pcmInterleaved.clear();
+        finalizeDecodedAsset(asset);
+        return std::nullopt;
+    }
+
+    uint64_t outFrames = inFrames;
+    if (sourceSampleRate != DecodedAudioAsset::SampleRate) {
+        double const ratio  = static_cast<double>(DecodedAudioAsset::SampleRate) / static_cast<double>(sourceSampleRate);
+        double const estOut = static_cast<double>(inFrames) * ratio;
+        if (!std::isfinite(estOut) || estOut > static_cast<double>(MaxDecodedFrames)) {
+            return std::string("Audio duration exceeds maximum decoded frame limit");
+        }
+        outFrames = static_cast<uint64_t>(std::llround(estOut));
+        if (outFrames == 0) outFrames = 1;
+    }
+    if (outFrames > MaxDecodedFrames) {
+        return std::string("Audio duration exceeds maximum decoded frame limit");
+    }
+
+    asset.pcmInterleaved.resize(static_cast<size_t>(outFrames * DecodedAudioAsset::Channels));
+
+    size_t const srcStride = static_cast<size_t>(sourceChannels);
+    if (sourceSampleRate == DecodedAudioAsset::SampleRate) {
+        for (uint64_t f = 0; f < inFrames; ++f) {
+            size_t const base             = static_cast<size_t>(f) * srcStride;
+            float const  left             = sanitizeSample(pcmInterleaved[base]);
+            float const  right            = sourceChannels >= 2 ? sanitizeSample(pcmInterleaved[base + 1]) : left;
+            size_t const dst              = static_cast<size_t>(f) * DecodedAudioAsset::Channels;
+            asset.pcmInterleaved[dst]     = left;
+            asset.pcmInterleaved[dst + 1] = right;
+        }
+    } else {
+        double const step = static_cast<double>(sourceSampleRate) / static_cast<double>(DecodedAudioAsset::SampleRate);
+        for (uint64_t outIdx = 0; outIdx < outFrames; ++outIdx) {
+            double const   srcPos = static_cast<double>(outIdx) * step;
+            uint64_t const idx0   = std::min(static_cast<uint64_t>(srcPos), inFrames - 1);
+            uint64_t const idx1   = std::min(idx0 + 1, inFrames - 1);
+            float const    frac   = static_cast<float>(srcPos - static_cast<double>(idx0));
+
+            size_t const base0 = static_cast<size_t>(idx0) * srcStride;
+            size_t const base1 = static_cast<size_t>(idx1) * srcStride;
+            float const  l0    = sanitizeSample(pcmInterleaved[base0]);
+            float const  r0    = sourceChannels >= 2 ? sanitizeSample(pcmInterleaved[base0 + 1]) : l0;
+            float const  l1    = sanitizeSample(pcmInterleaved[base1]);
+            float const  r1    = sourceChannels >= 2 ? sanitizeSample(pcmInterleaved[base1 + 1]) : l1;
+
+            size_t const dst              = static_cast<size_t>(outIdx) * DecodedAudioAsset::Channels;
+            asset.pcmInterleaved[dst]     = sanitizeSample(l0 + (l1 - l0) * frac);
+            asset.pcmInterleaved[dst + 1] = sanitizeSample(r0 + (r1 - r0) * frac);
+        }
+    }
+
+    finalizeDecodedAsset(asset);
+    return std::nullopt;
+}
+
 } // namespace playback::audio::external

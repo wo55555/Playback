@@ -321,7 +321,7 @@ TEST(SoftwareOfflineRenderTest, DriverFactoryReportsInstalledGuardsAndBuildsBoun
     EXPECT_FALSE(port.exportBegin);
     EXPECT_FALSE(port.finalizeSidecar);
     EXPECT_FALSE(port.muxAudioIntoVideo);
-    EXPECT_FALSE(port.mixExternalAudioForExport);
+    EXPECT_TRUE(port.mixExternalAudioForExport);
 
     testing::fakes::FakeReplaySession session;
     ASSERT_TRUE(port.makeRenderBoundary);
