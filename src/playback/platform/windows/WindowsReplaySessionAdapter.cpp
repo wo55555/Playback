@@ -15,6 +15,7 @@
 #include "playback/replay/WindowsReplayHookBridge.h"
 #include "playback/state/EditorLayoutStore.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
+#include "playback/visuals/ReplayWorldEnvHooks.h"
 
 #include <utility>
 
@@ -48,12 +49,34 @@ namespace {
     return ports;
 }
 
-[[nodiscard]] exporting::ExportDriverPlatformPort makeExportDriverPlatformPort() {
+[[nodiscard]] exporting::ExportDriverPlatformPort makeExportDriverPlatformPort(replay::WindowsReplayBackend* backend) {
     auto port               = exporting::makeWindowsExportDriverPlatformPort();
-    port.makeRenderBoundary = [](ports::IReplaySession& replay) {
+    port.makeRenderBoundary = [backend](ports::IReplaySession& replay) {
+        auto renderPort = exporting::makeWindowsOfflineRenderPlatformPort(editor::graphics::gImGuiRenderer);
+        renderPort.setExportChunkFadeSkip = visuals::setExportChunkFadeSkip;
+        renderPort.snapLoadedRenderChunkFade = [backend] {
+            auto* const client = backend->getExportClientInstance();
+            auto const  dim    = backend->getObserverDimensionId();
+            if (client && dim) visuals::snapLoadedRenderChunkFade(client, *dim);
+        };
+        renderPort.sampleChunkSettle = [backend]() -> std::optional<exporting::ExportChunkSettleSample> {
+            auto* const client = backend->getExportClientInstance();
+            auto const  dim    = backend->getObserverDimensionId();
+            if (!client || !dim) return std::nullopt;
+            auto const snap = visuals::sampleExportRenderChunkSettle(client, *dim);
+            return exporting::ExportChunkSettleSample{
+                .inFlight                  = snap.inFlight,
+                .builtChunks               = snap.builtChunks,
+                .chunkQueueSize            = snap.chunkQueueSize,
+                .terrainChunkQueueSize     = snap.terrainChunkQueueSize,
+                .cullPending               = snap.cullPending,
+                .observerServerSyncPending = backend->hasPendingObserverServerSync(),
+            };
+        };
+        renderPort.renderChunkProgressCounter = visuals::getRenderChunkProgressCounter;
         return std::make_unique<exporting::OfflineRenderBoundary>(
             replay,
-            exporting::makeWindowsOfflineRenderPlatformPort(editor::graphics::gImGuiRenderer),
+            std::move(renderPort),
             std::make_unique<exporting::OfflineRenderFrameExecutor>(replay, editor::graphics::gImGuiRenderer)
         );
     };
@@ -69,7 +92,7 @@ WindowsReplaySessionAdapter::WindowsReplaySessionAdapter()
       std::make_unique<exporting::ReplayExportService>(
           *mEngine,
           makeExportCoordinatorPorts(),
-          makeExportDriverPlatformPort(),
+          makeExportDriverPlatformPort(mBackend.get()),
           makeExportKeyframePorts(mEngine.get()),
           exporting::ReplayExportServiceOptions{
               .isFormatAvailable =

@@ -1,5 +1,6 @@
 #include "RenderChunkEvictionHooks.h"
 
+#include "ReplayWorldEnvHooks.h"
 #include "ReplayWorldEnvState.h"
 #include "playback/game/AdaptiveHook.h"
 #include "playback/game/Services.h"
@@ -9,6 +10,7 @@
 #include "playback/profiles/ActiveProfile.h"
 
 #include "mc/client/game/ClientInstance.h"
+#include "mc/client/game/IClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/client/renderer/chunks/RenderChunkBuilder.h"
 #include "mc/client/renderer/chunks/RenderChunkCoordinator.h"
@@ -17,10 +19,13 @@
 #include "mc/client/renderer/chunks/RenderChunkShared.h"
 #include "mc/client/renderer/game/LevelRenderer.h"
 #include "mc/client/renderer/game/LevelRendererCamera.h"
+#include "mc/client/renderer/game/LevelRendererPlayer.h"
 #include "mc/deps/minecraft_renderer/renderer/Mesh.h"
 #include "mc/world/level/BlockPos.h"
 #include "mc/world/level/SubChunkPos.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -31,6 +36,9 @@
 namespace playback::visuals {
 
 namespace {
+
+std::atomic<bool>          gExportChunkFadeSkip{false};
+std::atomic<std::uint64_t> gRenderChunkProgressCounter{0};
 
 [[nodiscard]] bool isBuiltMeshEmptyOrInvalid(::RenderChunkBuilder const& builder, bool isBuilding) {
     if (!isBuilding) return false;
@@ -192,6 +200,23 @@ void evictEmptySubChunkInstances(::BlockPos const& worldPos) {
     }
 }
 
+void finishChunkRebuild(
+    ::RenderChunkGeometry& geometry,
+    bool                   active,
+    bool                   isBuilding,
+    bool                   preEmpty,
+    float                  preReadyTime
+) {
+    gRenderChunkProgressCounter.fetch_add(1, std::memory_order_relaxed);
+    if (active && isBuilding && (preEmpty || isGeometryEmpty(geometry))) {
+        geometry.reset();
+        evictEmptySubChunkInstances(*geometry.mPosition);
+    }
+    if (gExportChunkFadeSkip.load(std::memory_order_acquire) && preReadyTime == 0.0f && geometry.mReadyTime > 0.0f) {
+        geometry.mReadyTime = std::max(0.001f, geometry.mReadyTime - 60.0f);
+    }
+}
+
 template <typename GeomT, typename FnPtr>
 struct RenderChunkGeometryEndRebuildHook;
 
@@ -206,13 +231,11 @@ struct RenderChunkGeometryEndRebuildHook<GeomT, void (GeomT::*)(A0, A1, bool, A3
     static auto identifier() { return &GeomT::endRebuild; }
 
     void detour(A0 builder, A1 bufferResourceService, bool isBuilding, A3 renderMetadata, bool useSplitStream) {
-        bool const active   = isReplayWorldEnvActive();
-        bool const preEmpty = active && isBuiltMeshEmptyOrInvalid(builder, isBuilding);
+        bool const  active       = isReplayWorldEnvActive();
+        bool const  preEmpty     = active && isBuiltMeshEmptyOrInvalid(builder, isBuilding);
+        float const preReadyTime = this->mReadyTime;
         this->origin(builder, bufferResourceService, isBuilding, renderMetadata, useSplitStream);
-        if (active && isBuilding && (preEmpty || isGeometryEmpty(*this))) {
-            this->reset();
-            evictEmptySubChunkInstances(*this->mPosition);
-        }
+        finishChunkRebuild(*this, active, isBuilding, preEmpty, preReadyTime);
     }
 };
 
@@ -234,13 +257,11 @@ struct RenderChunkGeometryEndRebuildHook<GeomT, void (GeomT::*)(A0, A1, bool, bo
         A4   renderMetadata,
         bool useSplitStream
     ) {
-        bool const active   = isReplayWorldEnvActive();
-        bool const preEmpty = active && isBuiltMeshEmptyOrInvalid(builder, isBuilding);
+        bool const  active       = isReplayWorldEnvActive();
+        bool const  preEmpty     = active && isBuiltMeshEmptyOrInvalid(builder, isBuilding);
+        float const preReadyTime = this->mReadyTime;
         this->origin(builder, bufferResourceService, isBuilding, alreadyHadGeometry, renderMetadata, useSplitStream);
-        if (active && isBuilding && (preEmpty || isGeometryEmpty(*this))) {
-            this->reset();
-            evictEmptySubChunkInstances(*this->mPosition);
-        }
+        finishChunkRebuild(*this, active, isBuilding, preEmpty, preReadyTime);
     }
 };
 
@@ -264,8 +285,9 @@ struct RenderChunkGeometryEndRebuildHook<GeomT, void (GeomT::*)(A0, A1, A2, bool
         A5   renderMetadata,
         bool useSplitStream
     ) {
-        bool const active   = isReplayWorldEnvActive();
-        bool const preEmpty = active && isBuiltMeshEmptyOrInvalid(builder, isBuilding);
+        bool const  active       = isReplayWorldEnvActive();
+        bool const  preEmpty     = active && isBuiltMeshEmptyOrInvalid(builder, isBuilding);
+        float const preReadyTime = this->mReadyTime;
         this->origin(
             builder,
             bufferResourceService,
@@ -275,10 +297,7 @@ struct RenderChunkGeometryEndRebuildHook<GeomT, void (GeomT::*)(A0, A1, A2, bool
             renderMetadata,
             useSplitStream
         );
-        if (active && isBuilding && (preEmpty || isGeometryEmpty(*this))) {
-            this->reset();
-            evictEmptySubChunkInstances(*this->mPosition);
-        }
+        finishChunkRebuild(*this, active, isBuilding, preEmpty, preReadyTime);
     }
 };
 
@@ -291,6 +310,7 @@ struct RenderChunkInstancedPromoteSigHook
 
     static bool detour(void* instanced) {
         bool const promoted = RenderChunkInstancedPromoteSigHook::origin(instanced);
+        gRenderChunkProgressCounter.fetch_add(1, std::memory_order_relaxed);
         if (isReplayWorldEnvActive()) {
             evictStaleInstancedIfSharedEmptyRaw(instanced);
         }
@@ -305,6 +325,7 @@ struct RenderChunkInstancedPromoteDirectHook
 
     void detour() {
         this->origin();
+        gRenderChunkProgressCounter.fetch_add(1, std::memory_order_relaxed);
         if (isReplayWorldEnvActive()) {
             evictStaleInstancedIfSharedEmptyTyped(*this);
         }
@@ -328,7 +349,115 @@ void appendWindowsRenderChunkEvictionHookSlots(std::vector<game::HookSlot>& slot
     }
 }
 
+template <typename SharedT>
+concept kHasTypedRenderChunkSharedFields = requires(SharedT const& chunk) {
+    chunk.mBuildState;
+    chunk.mVisibilityBuildState;
+    chunk.mCurrentRenderChunkGeometry;
+    chunk.mBuildingRenderChunkGeometry;
+};
+
+template <typename SharedT>
+bool chunkBuilding(SharedT const& chunk) noexcept {
+    if constexpr (kHasTypedRenderChunkSharedFields<SharedT>) {
+        return chunk.mBuildState->load(std::memory_order_acquire) == SharedT::BuildState::Building;
+    } else {
+        auto const* bytes = reinterpret_cast<std::byte const*>(&chunk);
+        auto const* state = reinterpret_cast<std::atomic<int> const*>(bytes + 0x04);
+        return state->load(std::memory_order_acquire) == 0;
+    }
+}
+
+template <typename SharedT>
+bool visibilityBuilding(SharedT const& chunk) noexcept {
+    if constexpr (kHasTypedRenderChunkSharedFields<SharedT>) {
+        using State      = typename SharedT::VisibilityBuildState;
+        auto const state = chunk.mVisibilityBuildState->load(std::memory_order_acquire);
+        return state == State::Building || state == State::BuildingButDirty;
+    } else {
+        auto const* bytes = reinterpret_cast<std::byte const*>(&chunk);
+        auto const* state = reinterpret_cast<std::atomic<int> const*>(bytes + 0x20);
+        int const   value = state->load(std::memory_order_acquire);
+        return value == 1 || value == 2;
+    }
+}
+
+template <typename SharedT>
+auto const& currentGeometry(SharedT const& chunk) noexcept {
+    if constexpr (kHasTypedRenderChunkSharedFields<SharedT>) {
+        return chunk.mCurrentRenderChunkGeometry;
+    } else {
+        auto const* bytes = reinterpret_cast<std::byte const*>(&chunk);
+        return *reinterpret_cast<std::shared_ptr<::RenderChunkGeometry> const*>(bytes + 0x28);
+    }
+}
+
+template <typename SharedT>
+bool hasBuildingGeometry(SharedT const& chunk) noexcept {
+    if constexpr (kHasTypedRenderChunkSharedFields<SharedT>) {
+        return chunk.mBuildingRenderChunkGeometry != nullptr;
+    } else {
+        auto const* bytes = reinterpret_cast<std::byte const*>(&chunk);
+        return *reinterpret_cast<std::shared_ptr<::RenderChunkGeometry> const*>(bytes + 0x40) != nullptr;
+    }
+}
+
+bool isBuilt(::RenderChunkGeometry const& geometry) noexcept {
+    return geometry.mFlags->test(static_cast<std::size_t>(::RenderChunkGeometry::Bit::Built));
+}
+
 } // namespace
+
+void setExportChunkFadeSkip(bool enabled) noexcept { gExportChunkFadeSkip.store(enabled, std::memory_order_release); }
+
+void snapLoadedRenderChunkFade(::IClientInstance* client, int dimensionId) noexcept {
+    auto* renderer = client ? client->getLevelRenderer() : nullptr;
+    if (!renderer) return;
+    auto coordinator = renderer->getRenderChunkCoordinator(DimensionType{dimensionId});
+    if (!coordinator) return;
+    for (auto const& [_, weak] : *coordinator->mRenderChunkSharedMap) {
+        auto chunk = weak.lock();
+        if (!chunk || chunkBuilding(*chunk)) continue;
+        auto const& geometry = currentGeometry(*chunk);
+        if (geometry && isBuilt(*geometry) && geometry->mReadyTime > 0.0f) {
+            geometry->mReadyTime = std::max(0.001f, geometry->mReadyTime - 60.0f);
+        }
+    }
+}
+
+ExportRenderChunkSettleSnapshot sampleExportRenderChunkSettle(::IClientInstance* client, int dimensionId) noexcept {
+    auto* renderer = client ? client->getLevelRenderer() : nullptr;
+    if (!renderer) return {};
+    auto coordinator = renderer->getRenderChunkCoordinator(DimensionType{dimensionId});
+    if (!coordinator) return {};
+
+    ExportRenderChunkSettleSnapshot snap{};
+    snap.inFlight = coordinator->mVisibilityDirtyRenderChunkMap->size();
+    if (auto const& camera = renderer->mLevelRendererPlayer; camera) {
+        if (camera->mViewAreaChanged) ++snap.inFlight;
+        snap.chunkQueueSize = camera->mChunkQueueSize;
+        for (auto const& row : camera->mTerrainChunkQueueSize) {
+            for (auto size : row) snap.terrainChunkQueueSize += size;
+        }
+        snap.cullPending = camera->mForceCulling || camera->mRecullWhenNotBusy || camera->mViewAreaChanged;
+    }
+    for (auto const& [_, weak] : *coordinator->mRenderChunkSharedMap) {
+        auto chunk = weak.lock();
+        if (!chunk) continue;
+        if (chunkBuilding(*chunk) || hasBuildingGeometry(*chunk) || visibilityBuilding(*chunk)) ++snap.inFlight;
+        auto const& geometry = currentGeometry(*chunk);
+        if (geometry && isBuilt(*geometry)) ++snap.builtChunks;
+    }
+    return snap;
+}
+
+size_t countInFlightRenderChunks(::IClientInstance* client, int dimensionId) noexcept {
+    return sampleExportRenderChunkSettle(client, dimensionId).inFlight;
+}
+
+std::uint64_t getRenderChunkProgressCounter() noexcept {
+    return gRenderChunkProgressCounter.load(std::memory_order_relaxed);
+}
 
 void appendRenderChunkEvictionHookSlots(std::vector<game::HookSlot>& slots) {
     if constexpr (profiles::kActiveProfile.osName != "windows") {

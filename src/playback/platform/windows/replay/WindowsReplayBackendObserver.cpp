@@ -1221,6 +1221,24 @@ WindowsReplayBackend::sampleSubjectFollowState(std::optional<core::replay::Repla
     };
 }
 
+IClientInstance* WindowsReplayBackend::getExportClientInstance() const noexcept {
+    auto client = playback::game::clientInstance();
+    return client ? static_cast<IClientInstance*>(&*client) : nullptr;
+}
+
+std::optional<int> WindowsReplayBackend::getObserverDimensionId() const noexcept {
+    if (!isActive() || !mReplayWorldJoined.load(std::memory_order_acquire) || !mReplayPlayer) return std::nullopt;
+    return mReplayPlayer->getDimensionId().mValue;
+}
+
+void WindowsReplayBackend::invalidateObserverServerSync() noexcept {
+    mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+    mObserverServerSyncCompletedSequence.store(
+        mObserverServerSyncSequence.load(std::memory_order_acquire),
+        std::memory_order_release
+    );
+}
+
 void WindowsReplayBackend::syncObserverServerPosition(::Vec3 const& feetPosition, ::Vec2 const& rotation) {
     if (!mReplayPlayer || !mReplayWorldJoined.load(std::memory_order_acquire) || pendingReplayDimension()) return;
     mLastObserverServerSyncChunk   = ChunkPos{feetPosition.x, feetPosition.z};
@@ -1231,6 +1249,8 @@ void WindowsReplayBackend::syncObserverServerPosition(::Vec3 const& feetPosition
     auto*      syncEpochCounter    = &mObserverServerSyncEpoch;
     auto const syncSequence        = mObserverServerSyncSequence.fetch_add(1, std::memory_order_acq_rel) + 1;
     auto*      syncSequenceCounter = &mObserverServerSyncSequence;
+    auto*      completedSequenceCounter = &mObserverServerSyncCompletedSequence;
+    auto*      allowedServerSubTicks    = &mAllowedServerSubTicks;
     Vec3 const serverPosition{feetPosition.x, feetPosition.y - kServerEyeHeight, feetPosition.z};
     mObserverServerPositionDirty = false;
     allowServerSubTicks(2);
@@ -1242,20 +1262,53 @@ void WindowsReplayBackend::syncObserverServerPosition(::Vec3 const& feetPosition
                                                             syncEpoch,
                                                             syncEpochCounter,
                                                             syncSequence,
-                                                            syncSequenceCounter] {
+                                                            syncSequenceCounter,
+                                                            completedSequenceCounter,
+                                                            allowedServerSubTicks] {
+        auto advanceCompleted = [syncSequence, completedSequenceCounter] {
+            auto observed = completedSequenceCounter->load(std::memory_order_acquire);
+            while (observed < syncSequence
+                   && !completedSequenceCounter->compare_exchange_weak(
+                       observed,
+                       syncSequence,
+                       std::memory_order_acq_rel,
+                       std::memory_order_acquire
+                   )) {}
+        };
+        auto markCompletedIfCurrent = [syncSequence, syncSequenceCounter, &advanceCompleted] {
+            if (syncSequenceCounter->load(std::memory_order_acquire) == syncSequence) {
+                advanceCompleted();
+            }
+        };
         if (syncEpochCounter->load(std::memory_order_acquire) != syncEpoch
             || syncSequenceCounter->load(std::memory_order_acquire) != syncSequence) {
+            markCompletedIfCurrent();
             return;
         }
         auto level = playback::game::serverLevel();
-        if (!level || level->getLevelId() != replayLevelId) return;
+        if (!level || level->getLevelId() != replayLevelId) {
+            markCompletedIfCurrent();
+            return;
+        }
         auto* player = level->getPlayer(playerUuid);
-        if (!player) return;
+        if (!player) {
+            markCompletedIfCurrent();
+            return;
+        }
         if (syncEpochCounter->load(std::memory_order_acquire) != syncEpoch
             || syncSequenceCounter->load(std::memory_order_acquire) != syncSequence) {
+            markCompletedIfCurrent();
             return;
         }
         player->teleport(serverPosition, dimension, rotation);
+        // The server may have consumed the initial allowance while this task was queued.
+        if (syncEpochCounter->load(std::memory_order_acquire) == syncEpoch) {
+            int current = allowedServerSubTicks->load(std::memory_order_acquire);
+            while (current < 2
+                   && !allowedServerSubTicks
+                           ->compare_exchange_weak(current, 2, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+        }
+        advanceCompleted();
     });
 }
 

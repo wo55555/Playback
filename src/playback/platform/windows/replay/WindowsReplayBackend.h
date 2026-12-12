@@ -282,6 +282,14 @@ public:
     [[nodiscard]] bool shouldSuppressNativeChunk(ChunkPos const& pos, DimensionType packetDimension) const override;
 
     // Render / camera / screen / pick
+    void allowServerSubTicks(int count = 2) noexcept override;
+    [[nodiscard]] bool hasPendingObserverServerSync() const noexcept override {
+        return mObserverServerSyncCompletedSequence.load(std::memory_order_acquire)
+             < mObserverServerSyncSequence.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] IClientInstance*   getExportClientInstance() const noexcept override;
+    [[nodiscard]] std::optional<int> getObserverDimensionId() const noexcept override;
+
     [[nodiscard]] Player*  getReplayPlayer() const noexcept override { return mReplayPlayer; }
     [[nodiscard]] uint64_t seekFinishCount() const noexcept override {
         return mSeekFinishCount.load(std::memory_order_acquire);
@@ -512,7 +520,6 @@ private:
     [[nodiscard]] bool refreshReplayPlayer();
     [[nodiscard]] bool clearRecordedEntities();
     [[nodiscard]] bool clearReplayObjectives();
-    void               allowServerSubTicks(int count = 2) noexcept;
     void               clearNetworkContext();
     [[nodiscard]] bool tryStartPendingReload(ClientInstance& client);
     static void        extractRecordedCustomDimensions(
@@ -628,6 +635,7 @@ private:
     sampleSubjectFollowState(std::optional<core::replay::ReplaySampleTime> sampleTimeOverride = std::nullopt) const;
     // Align the server authority with the client so a paused replay isn't pulled back.
     void syncObserverServerPosition(::Vec3 const& feetPosition, ::Vec2 const& rotation);
+    void invalidateObserverServerSync() noexcept;
     void rememberReplayPlayer(std::string uuid, std::string name, ActorUniqueID id, bool recorder);
     void noteReplayIdentity(std::string uuid, std::string name, ActorUniqueID id, bool recorder);
     void forgetReplayIdentity(std::string const& uuid);
@@ -869,6 +877,7 @@ private:
     bool                                              mObserverServerPositionDirty{false};
     std::atomic<uint64_t>                             mObserverServerSyncEpoch{0};
     std::atomic<uint64_t>                             mObserverServerSyncSequence{0};
+    std::atomic<uint64_t>                             mObserverServerSyncCompletedSequence{0};
     // Copied before the first observer skin swap and restored when the follow binding drops.
     std::unique_ptr<::SerializedSkinRef>                mObserverOriginalSkin;
     bool                                                mObserverSkinApplied{false};

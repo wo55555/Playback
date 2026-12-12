@@ -7,6 +7,7 @@
 #include "playback/runtime/ClientTickHooks.h"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -18,7 +19,16 @@ class IExportFrameCapture;
 
 namespace playback::exporting {
 
-// Platform calls OfflineRenderBoundary makes. Null functions are unbound; nothing consumes the port yet.
+struct ExportChunkSettleSample {
+    size_t   inFlight{};
+    size_t   builtChunks{};
+    uint64_t chunkQueueSize{};
+    uint64_t terrainChunkQueueSize{};
+    bool     cullPending{};
+    bool     observerServerSyncPending{};
+};
+
+// Platform calls OfflineRenderBoundary makes. Null functions are unbound.
 struct OfflineRenderPlatformPort {
     std::function<bool()> isClockInstalled;
 
@@ -47,6 +57,11 @@ struct OfflineRenderPlatformPort {
 
     // Null means std::chrono::steady_clock::now.
     std::function<std::chrono::steady_clock::time_point()> now;
+
+    std::function<void(bool)>                               setExportChunkFadeSkip;
+    std::function<void()>                                   snapLoadedRenderChunkFade;
+    std::function<std::optional<ExportChunkSettleSample>()> sampleChunkSettle;
+    std::function<uint64_t()>                               renderChunkProgressCounter;
 };
 
 [[nodiscard]] inline std::chrono::steady_clock::time_point nowOr(OfflineRenderPlatformPort const& port) {

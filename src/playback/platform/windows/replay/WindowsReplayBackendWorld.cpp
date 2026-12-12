@@ -580,7 +580,7 @@ bool WindowsReplayBackend::ensureReplayDimension(
     auto       request           = mDimensionTransition.prepareTransition();
     auto const generation        = request->generation;
     auto*      generationCounter = &mDimensionTransition.generationCounter();
-    mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+    invalidateObserverServerSync();
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
     mObserverPreviewInRange = false;

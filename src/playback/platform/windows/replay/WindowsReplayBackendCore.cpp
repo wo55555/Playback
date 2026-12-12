@@ -250,7 +250,7 @@ void WindowsReplayBackend::onSeekFinished(int landedTick, bool resumeAfterSeek) 
         mIsPaused               = false;
         mObserverPreviewInRange = false;
         mPausedPreviewPose.reset();
-        mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+        invalidateObserverServerSync();
         mObserverServerPositionDirty = false;
         mLastObserverServerSyncChunk.reset();
         if (mReplayPlayer && mReplayWorldJoined.load(std::memory_order_acquire)) {
@@ -271,7 +271,7 @@ void WindowsReplayBackend::onPausedChanged(bool paused) {
     mObserverPreviewInRange  = false;
     if (!paused) {
         mPausedPreviewPose.reset();
-        mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+        invalidateObserverServerSync();
         mObserverServerPositionDirty = false;
         mLastObserverServerSyncChunk.reset();
     }
@@ -324,7 +324,7 @@ void WindowsReplayBackend::onExportTimeline(bool active) {
         mSeekTargetTick           = mEngine ? mEngine->activeSeekTarget() : -1;
         mSnapMovementDuringSeek   = true;
         restoreAfterSeekBulkCatchUp(false);
-        mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+        invalidateObserverServerSync();
         mObserverServerPositionDirty = false;
         mLastObserverServerSyncChunk.reset();
         if (isActive()) {
@@ -340,7 +340,7 @@ void WindowsReplayBackend::onExportTimeline(bool active) {
     if (mEngine) {
         mCurrentTick = mEngine->getCurrentTick();
     }
-    mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+    invalidateObserverServerSync();
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
     if (mReplayPlayer && mReplayWorldJoined.load(std::memory_order_acquire)) {
@@ -638,7 +638,7 @@ void WindowsReplayBackend::clearReplayData() {
     mFollowHeldPose.reset();
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
-    mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+    invalidateObserverServerSync();
     mEnvironment.state().reset();
     mWeatherRendererNeedsPrime = false;
     mLastPrimedWeatherPos.reset();

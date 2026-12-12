@@ -245,6 +245,9 @@ void dispatchPacket(
         case core::protocol::ReplayPacketIsolation::Forward:
             break;
         }
+        if (packet->getId() == MinecraftPacketIds::ChunkRadiusUpdated && !injected) {
+            replayBridge->allowServerSubTicks(2);
+        }
         original(dispatcher, source, callback, packet);
         return;
     }

@@ -16,6 +16,7 @@
 #include <string_view>
 
 class Dimension;
+class IClientInstance;
 class ItemRegistryPacket;
 class LegacyClientNetworkHandler;
 class Level;
@@ -49,6 +50,12 @@ public:
     [[nodiscard]] virtual bool shouldSuppressServerSubTick(Level&) noexcept = 0;
     [[nodiscard]] virtual bool isIsolatingReplayWorld() const noexcept      = 0;
     [[nodiscard]] virtual bool isReplayWorldCleanupPending() const noexcept = 0;
+
+    // Export / observer synchronization
+    virtual void                             allowServerSubTicks(int count = 2) noexcept = 0;
+    [[nodiscard]] virtual bool               hasPendingObserverServerSync() const noexcept = 0;
+    [[nodiscard]] virtual IClientInstance*    getExportClientInstance() const noexcept = 0;
+    [[nodiscard]] virtual std::optional<int> getObserverDimensionId() const noexcept = 0;
 
     // Network / chunks / packs
     [[nodiscard]] virtual bool                                           isInjectingPacket(Packet const*) const = 0;

@@ -2,8 +2,11 @@
 
 #include "playback/core/replay/ReplayWeatherMode.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+
+class IClientInstance;
 
 namespace playback::visuals {
 
@@ -36,5 +39,20 @@ void setReplaySolidSky(bool enabled, uint32_t color) noexcept;
 [[nodiscard]] ReplaySkyStatus getReplaySkyStatus() noexcept;
 // Why the solid sky would be inactive for the last rendered view, whether or not it is currently enabled.
 [[nodiscard]] ReplaySkyInactiveReason getReplaySolidSkyBlocker() noexcept;
+
+struct ExportRenderChunkSettleSnapshot {
+    size_t   inFlight{};
+    size_t   builtChunks{};
+    uint64_t chunkQueueSize{};
+    uint64_t terrainChunkQueueSize{};
+    bool     cullPending{};
+};
+
+[[nodiscard]] ExportRenderChunkSettleSnapshot
+sampleExportRenderChunkSettle(::IClientInstance* client, int dimensionId) noexcept;
+void                        setExportChunkFadeSkip(bool enabled) noexcept;
+void                        snapLoadedRenderChunkFade(::IClientInstance* client, int dimensionId) noexcept;
+[[nodiscard]] size_t        countInFlightRenderChunks(::IClientInstance* client, int dimensionId) noexcept;
+[[nodiscard]] std::uint64_t getRenderChunkProgressCounter() noexcept;
 
 } // namespace playback::visuals
