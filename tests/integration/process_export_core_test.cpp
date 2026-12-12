@@ -8,7 +8,12 @@
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
+#include "playback/media/AvRaii.h"
 #include "playback/ports/PcmAudioOutput.h"
+
+extern "C" {
+#include <libavutil/channel_layout.h>
+}
 #include "playback/ports/ProcessIdentity.h"
 #include "playback/ports/ProcessRunner.h"
 #include "playback/state/editing/models/EditorStateExt.h"
@@ -248,43 +253,6 @@ public:
 
 private:
     std::shared_ptr<RecordingStdinPipeState> mState;
-};
-
-class ChunkedStdoutPipe final : public ports::IProcessStdoutPipe {
-public:
-    ChunkedStdoutPipe(std::vector<std::byte> payload, std::vector<std::size_t> chunkSizes, uint32_t exitCode = 0u)
-    : mPayload(std::move(payload)),
-      mChunkSizes(std::move(chunkSizes)),
-      mExitCode(exitCode) {}
-
-    [[nodiscard]] bool
-    read(std::byte* buffer, std::size_t maxBytes, std::size_t& bytesRead, bool& readFailed) override {
-        readFailed = false;
-        if (mTerminated || mOffset >= mPayload.size()) {
-            bytesRead = 0;
-            return false;
-        }
-        std::size_t const desired = mChunkSizes.empty() ? maxBytes : mChunkSizes[mChunkIndex % mChunkSizes.size()];
-        ++mChunkIndex;
-        std::size_t const remaining = mPayload.size() - mOffset;
-        std::size_t const toCopy    = std::min({desired, maxBytes, remaining});
-        std::memcpy(buffer, mPayload.data() + mOffset, toCopy);
-        mOffset   += toCopy;
-        bytesRead  = toCopy;
-        return true;
-    }
-
-    void terminate() override { mTerminated = true; }
-
-    [[nodiscard]] std::optional<uint32_t> waitForExit(uint32_t /*timeoutMs*/) override { return mExitCode; }
-
-private:
-    std::vector<std::byte>   mPayload;
-    std::vector<std::size_t> mChunkSizes;
-    std::size_t              mOffset{0};
-    std::size_t              mChunkIndex{0};
-    uint32_t                 mExitCode{0u};
-    bool                     mTerminated{false};
 };
 
 void writeTextFile(std::filesystem::path const& path, std::string_view content) {
@@ -571,6 +539,93 @@ TEST(ProcessExportCoreTest, FfmpegVideoWriterPipesRgbaAndCommitsOutput) {
     (void)waitForEncoderCapabilities(std::chrono::milliseconds(2000));
 }
 
+void writeConstantFlacMka(
+    std::filesystem::path const& outPath,
+    int                          sampleRate,
+    std::size_t                  totalFrames,
+    int16_t                      leftSample,
+    int16_t                      rightSample
+) {
+    std::string const utf8Path = core::util::pathToUtf8(outPath);
+
+    AVFormatContext* rawOutCtx = nullptr;
+    ASSERT_GE(avformat_alloc_output_context2(&rawOutCtx, nullptr, "matroska", utf8Path.c_str()), 0);
+    ASSERT_NE(rawOutCtx, nullptr);
+    media::AvFormatOutputPtr outCtx(rawOutCtx);
+
+    AVCodec const* encoder = avcodec_find_encoder(AV_CODEC_ID_FLAC);
+    ASSERT_NE(encoder, nullptr);
+
+    AVStream* stream = avformat_new_stream(outCtx.get(), nullptr);
+    ASSERT_NE(stream, nullptr);
+
+    media::AvCodecContextPtr encCtx(avcodec_alloc_context3(encoder));
+    ASSERT_NE(encCtx, nullptr);
+
+    encCtx->sample_rate = sampleRate;
+    encCtx->sample_fmt  = AV_SAMPLE_FMT_S16;
+    encCtx->time_base   = AVRational{1, sampleRate};
+    av_channel_layout_default(&encCtx->ch_layout, 2);
+    if ((outCtx->oformat->flags & AVFMT_GLOBALHEADER) != 0) {
+        encCtx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    }
+
+    ASSERT_GE(avcodec_open2(encCtx.get(), encoder, nullptr), 0);
+    ASSERT_GE(avcodec_parameters_from_context(stream->codecpar, encCtx.get()), 0);
+    stream->time_base = encCtx->time_base;
+
+    if ((outCtx->oformat->flags & AVFMT_NOFILE) == 0) {
+        ASSERT_GE(avio_open(&outCtx->pb, utf8Path.c_str(), AVIO_FLAG_WRITE), 0);
+    }
+    ASSERT_GE(avformat_write_header(outCtx.get(), nullptr), 0);
+
+    media::AvPacketPtr pkt(av_packet_alloc());
+    media::AvFramePtr  frame(av_frame_alloc());
+    ASSERT_NE(pkt, nullptr);
+    ASSERT_NE(frame, nullptr);
+
+    auto drainPackets = [&]() {
+        for (;;) {
+            int const recvErr = avcodec_receive_packet(encCtx.get(), pkt.get());
+            if (recvErr == AVERROR(EAGAIN) || recvErr == AVERROR_EOF) {
+                break;
+            }
+            ASSERT_GE(recvErr, 0);
+            av_packet_rescale_ts(pkt.get(), encCtx->time_base, stream->time_base);
+            pkt->stream_index = stream->index;
+            ASSERT_GE(av_interleaved_write_frame(outCtx.get(), pkt.get()), 0);
+            av_packet_unref(pkt.get());
+        }
+    };
+
+    std::size_t const frameSize = encCtx->frame_size > 0 ? static_cast<std::size_t>(encCtx->frame_size) : 1024u;
+    std::size_t       written   = 0u;
+    while (written < totalFrames) {
+        int const chunk    = static_cast<int>(std::min(frameSize, totalFrames - written));
+        frame->nb_samples  = chunk;
+        frame->format      = encCtx->sample_fmt;
+        frame->sample_rate = sampleRate;
+        ASSERT_GE(av_channel_layout_copy(&frame->ch_layout, &encCtx->ch_layout), 0);
+        ASSERT_GE(av_frame_get_buffer(frame.get(), 0), 0);
+
+        auto* dst = reinterpret_cast<int16_t*>(frame->data[0]);
+        for (int i = 0; i < chunk; ++i) {
+            dst[i * 2]     = leftSample;
+            dst[i * 2 + 1] = rightSample;
+        }
+        frame->pts  = static_cast<int64_t>(written);
+        written    += static_cast<std::size_t>(chunk);
+
+        ASSERT_GE(avcodec_send_frame(encCtx.get(), frame.get()), 0);
+        av_frame_unref(frame.get());
+        drainPackets();
+    }
+
+    ASSERT_GE(avcodec_send_frame(encCtx.get(), nullptr), 0);
+    drainPackets();
+    ASSERT_GE(av_write_trailer(outCtx.get()), 0);
+}
+
 TEST(ProcessExportCoreTest, ExternalAudioCacheDecodesWavAndFfmpegPipeAndMixes) {
     ScopedTempDir const    tempDir("external_audio_cache");
     FakePlatformHost       host(tempDir.path());
@@ -603,39 +658,21 @@ TEST(ProcessExportCoreTest, ExternalAudioCacheDecodesWavAndFfmpegPipeAndMixes) {
     EXPECT_NEAR(wavAsset->pcmInterleaved[1], -0.2f, 1e-5f);
     EXPECT_FALSE(wavAsset->peakEnvelope.empty());
 
-    constexpr std::size_t pipeFrames = 4800u;
-    std::vector<float>    pipeSamples(pipeFrames * 2u);
-    for (std::size_t i = 0; i < pipeFrames; ++i) {
-        pipeSamples[i * 2u]      = 0.5f;
-        pipeSamples[i * 2u + 1u] = -0.25f;
-    }
-    std::vector<std::byte> pipeBytes(pipeSamples.size() * sizeof(float));
-    std::memcpy(pipeBytes.data(), pipeSamples.data(), pipeBytes.size());
+    constexpr std::size_t mkaFrames = 4800u;
+    auto const            mkaPath   = tempDir.child("bgm.mka");
+    writeConstantFlacMka(mkaPath, 48000, mkaFrames, int16_t{16384}, int16_t{-8192});
 
-    auto const nonWavPath = tempDir.child("bgm.ogg");
-    writeTextFile(nonWavPath, "OggS-dummy-non-wav-payload");
-
-    runner.onSpawnStdout = [&](std::filesystem::path const& /*executable*/,
-                               std::vector<std::string> const& /*args*/,
-                               std::string& /*error*/) -> std::unique_ptr<ports::IProcessStdoutPipe> {
-        return std::make_unique<ChunkedStdoutPipe>(
-            pipeBytes,
-            std::vector<std::size_t>{1u, 3u, 5u, 7u, 11u, 13u, 17u, 63u, 257u},
-            0u
-        );
-    };
-
-    auto const pipedAsset = loadAudioFileSync(core::util::pathToUtf8(nonWavPath));
-    ASSERT_NE(pipedAsset, nullptr);
-    EXPECT_EQ(pipedAsset->state, AudioLoadState::Ready);
-    EXPECT_EQ(pipedAsset->frameCount(), static_cast<uint64_t>(pipeFrames));
-    ASSERT_GE(pipedAsset->pcmInterleaved.size(), pipeFrames * 2u);
-    EXPECT_NEAR(pipedAsset->pcmInterleaved[0], 0.5f, 1e-5f);
-    EXPECT_NEAR(pipedAsset->pcmInterleaved[1], -0.25f, 1e-5f);
-    EXPECT_NEAR(pipedAsset->pcmInterleaved[(pipeFrames - 1u) * 2u], 0.5f, 1e-5f);
-    EXPECT_NEAR(pipedAsset->pcmInterleaved[(pipeFrames - 1u) * 2u + 1u], -0.25f, 1e-5f);
-    EXPECT_NEAR(pipedAsset->durationSeconds, 0.1, 1e-4);
-    EXPECT_FALSE(pipedAsset->peakEnvelope.empty());
+    auto const decodedAsset = loadAudioFileSync(core::util::pathToUtf8(mkaPath));
+    ASSERT_NE(decodedAsset, nullptr);
+    EXPECT_EQ(decodedAsset->state, AudioLoadState::Ready);
+    EXPECT_EQ(decodedAsset->frameCount(), static_cast<uint64_t>(mkaFrames));
+    ASSERT_GE(decodedAsset->pcmInterleaved.size(), mkaFrames * 2u);
+    EXPECT_NEAR(decodedAsset->pcmInterleaved[0], 0.5f, 1e-4f);
+    EXPECT_NEAR(decodedAsset->pcmInterleaved[1], -0.25f, 1e-4f);
+    EXPECT_NEAR(decodedAsset->pcmInterleaved[(mkaFrames - 1u) * 2u], 0.5f, 1e-4f);
+    EXPECT_NEAR(decodedAsset->pcmInterleaved[(mkaFrames - 1u) * 2u + 1u], -0.25f, 1e-4f);
+    EXPECT_NEAR(decodedAsset->durationSeconds, 0.1, 1e-4);
+    EXPECT_FALSE(decodedAsset->peakEnvelope.empty());
 
     CompiledExportPlan plan;
     plan.settings.frameRate   = {60, 1};
@@ -658,7 +695,7 @@ TEST(ProcessExportCoreTest, ExternalAudioCacheDecodesWavAndFfmpegPipeAndMixes) {
     track.volume  = 0.5f;
     AudioClip clip;
     clip.id              = "clip-1";
-    clip.filePath        = core::util::pathToUtf8(nonWavPath);
+    clip.filePath        = core::util::pathToUtf8(mkaPath);
     clip.startTick       = 0;
     clip.durationSeconds = 0.1;
     clip.volume          = 1.0f;

@@ -366,6 +366,7 @@ end
 
 local playback_core_files = {
     "src/playback/audio/AudioWaveform.cpp",
+    "src/playback/audio/AvAudioDecoder.cpp",
     "src/playback/audio/ExportAudioMuxer.cpp",
     "src/playback/audio/ExportAudioWav.cpp",
     "src/playback/audio/ExternalAudioCache.cpp",
@@ -744,6 +745,7 @@ target("playback")
     end)
 
 local playback_unit_test_files = {
+    "tests/unit/audio/av_audio_decoder_test.cpp",
     "tests/unit/audio/preview_audio_test.cpp",
     "tests/unit/audio/wav_decode_test.cpp",
     "tests/unit/core/action_registry_test.cpp",

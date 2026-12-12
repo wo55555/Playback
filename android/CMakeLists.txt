@@ -324,6 +324,7 @@ target_compile_options(imgui PRIVATE
 # Core domain static library (matches xmake.lua playback_core_files)
 set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/audio/AudioWaveform.cpp"
+    "${PLAYBACK_ROOT}/src/playback/audio/AvAudioDecoder.cpp"
     "${PLAYBACK_ROOT}/src/playback/audio/ExportAudioMuxer.cpp"
     "${PLAYBACK_ROOT}/src/playback/audio/ExportAudioWav.cpp"
     "${PLAYBACK_ROOT}/src/playback/audio/ExternalAudioCache.cpp"
@@ -638,6 +639,7 @@ add_custom_command(
 add_custom_target(playback_android_levipack ALL DEPENDS "${PLAYBACK_LEVIPACK_OUTPUT}")
 
 set(PLAYBACK_UNIT_TEST_SOURCES
+    "${PLAYBACK_ROOT}/tests/unit/audio/av_audio_decoder_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/audio/preview_audio_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/audio/wav_decode_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/action_registry_test.cpp"

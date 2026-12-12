@@ -1,10 +1,10 @@
 #include "ExternalAudioCache.h"
+#include "AvAudioDecoder.h"
 #include "ExternalAudioMixer.h"
 #include "WavDecode.h"
 
 #include "playback/core/util/PathUtf8.h"
 #include "playback/ports/AudioFileDecoder.h"
-#include "playback/ports/ProcessRunner.h"
 
 #include <algorithm>
 #include <array>
@@ -99,115 +99,6 @@ WavDecodeOutcome tryDecodeWav(std::filesystem::path const& filePath, DecodedAudi
         return {WavDecodeStatus::Failed, "Failed to read file header"};
     }
     return decodeWavBytes(bytes, asset);
-}
-
-std::mutex            gFfmpegDirMutex;
-std::filesystem::path gFfmpegSearchDir;
-
-std::optional<std::string> decodeViaFfmpeg(std::filesystem::path const& filePath, DecodedAudioAsset& asset) {
-    std::filesystem::path searchDir;
-    {
-        std::lock_guard lock(gFfmpegDirMutex);
-        searchDir = gFfmpegSearchDir;
-    }
-    auto const ffmpegOpt = ports::processRunner().locateFfmpeg(searchDir);
-    if (!ffmpegOpt) {
-        return "ffmpeg.exe not found for non-WAV audio decoding";
-    }
-
-    std::vector<std::string> const args = {
-        "-v",
-        "error",
-        "-nostdin",
-        "-i",
-        core::util::pathToUtf8(filePath),
-        "-vn",
-        "-sn",
-        "-dn",
-        "-f",
-        "f32le",
-        "-ac",
-        "2",
-        "-ar",
-        "48000",
-        "pipe:1",
-    };
-
-    std::string spawnError;
-    auto        pipe = ports::processRunner().spawnWithStdout(*ffmpegOpt, args, spawnError);
-    if (!pipe) {
-        return spawnError.empty() ? "Failed to launch ffmpeg process" : spawnError;
-    }
-
-    std::array<uint8_t, 65536> readBuf{};
-    std::array<uint8_t, 4>     tail{};
-    size_t                     tailCount     = 0;
-    bool                       limitExceeded = false;
-    bool                       readFailed    = false;
-
-    for (;;) {
-        size_t bytesRead = 0;
-        if (!pipe->read(reinterpret_cast<std::byte*>(readBuf.data()), readBuf.size(), bytesRead, readFailed)) {
-            break;
-        }
-        if (bytesRead == 0) break;
-
-        size_t offset = 0;
-        if (tailCount > 0) {
-            size_t const needed = std::min<size_t>(4 - tailCount, bytesRead);
-            std::memcpy(tail.data() + tailCount, readBuf.data(), needed);
-            tailCount += needed;
-            offset    += needed;
-            if (tailCount == 4) {
-                float sample = 0.0f;
-                std::memcpy(&sample, tail.data(), sizeof(sample));
-                asset.pcmInterleaved.push_back(sanitizeSample(sample));
-                tailCount = 0;
-            }
-        }
-
-        size_t const remaining     = bytesRead - offset;
-        size_t const alignedFloats = remaining / 4;
-        for (size_t i = 0; i < alignedFloats; ++i) {
-            float sample = 0.0f;
-            std::memcpy(&sample, readBuf.data() + offset + i * 4, sizeof(sample));
-            asset.pcmInterleaved.push_back(sanitizeSample(sample));
-        }
-
-        size_t const leftover = remaining % 4;
-        if (leftover > 0) {
-            std::memcpy(tail.data(), readBuf.data() + offset + alignedFloats * 4, leftover);
-            tailCount = leftover;
-        }
-
-        if (asset.pcmInterleaved.size() / DecodedAudioAsset::Channels > MaxDecodedFrames) {
-            limitExceeded = true;
-            pipe->terminate();
-            break;
-        }
-    }
-
-    auto const exitCode = pipe->waitForExit(30'000);
-
-    if (limitExceeded) {
-        asset.pcmInterleaved.clear();
-        return "Audio duration exceeds maximum decoded frame limit";
-    }
-    if (readFailed) {
-        asset.pcmInterleaved.clear();
-        return "Error reading decoded PCM stream from ffmpeg";
-    }
-    if (!exitCode.has_value()) {
-        asset.pcmInterleaved.clear();
-        return "ffmpeg decode timed out";
-    }
-    if (*exitCode != 0) {
-        asset.pcmInterleaved.clear();
-        return "ffmpeg failed to decode audio file (exit code " + std::to_string(*exitCode) + ")";
-    }
-
-    finalizeDecodedAsset(asset);
-    return std::nullopt;
 }
 
 struct CacheKey {
@@ -349,10 +240,7 @@ AudioCacheManager& cacheManager() {
 
 } // namespace
 
-void setFfmpegSearchDirectory(std::filesystem::path directory) {
-    std::lock_guard lock(gFfmpegDirMutex);
-    gFfmpegSearchDir = std::move(directory);
-}
+void setFfmpegSearchDirectory(std::filesystem::path /*directory*/) {}
 
 std::shared_ptr<DecodedAudioAsset const> loadAudioFileSync(std::string const& utf8Path) {
     auto const maybePath = utf8ToPath(utf8Path);
@@ -389,9 +277,11 @@ std::shared_ptr<DecodedAudioAsset const> loadAudioFileSync(std::string const& ut
         return asset;
     }
 
-    if (auto ffmpegErr = decodeViaFfmpeg(*maybePath, *asset); ffmpegErr.has_value()) {
-        return makeFailedAsset(utf8Path, std::move(*ffmpegErr));
+    if (auto decodeErr = decodeAudioFileTo48kStereoFloat(*maybePath, asset->pcmInterleaved, MaxDecodedFrames);
+        decodeErr.has_value()) {
+        return makeFailedAsset(utf8Path, std::move(*decodeErr));
     }
+    finalizeDecodedAsset(*asset);
     return asset;
 }
 
