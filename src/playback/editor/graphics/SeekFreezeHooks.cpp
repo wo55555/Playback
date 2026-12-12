@@ -4,7 +4,7 @@
 #include "playback/editor/input/EditorInput.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -34,15 +34,16 @@ LL_TYPE_INSTANCE_HOOK(
     Bedrock::NotNullNonOwnerPtr<IClientInstance> const& client,
     Timer const&                                        timer
 ) {
-    auto&      replay = replay::ReplaySession::getInstance();
-    auto const step   = gController.evaluateGraphicsUpdate(
+    auto*      session = replay::tryActiveReplaySession();
+    auto*      bridge  = replay::tryActiveReplayHookBridge();
+    auto const step    = gController.evaluateGraphicsUpdate(
         core::replay::SeekFreezeInputs{
-              .replayActive      = replay.isActive(),
-              .joinedReplayWorld = replay.hasJoinedReplayWorld(),
-              .exportActive      = exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive(),
-              .seekPending       = replay.isSeekPending(),
-              .dimensionTransitionPending = replay.isDimensionTransitionPending(),
-              .waitingForScreenClose      = replay.isWaitingForScreenClose(),
+               .replayActive      = session && session->isActive(),
+               .joinedReplayWorld = session && session->hasJoinedReplayWorld(),
+               .exportActive      = exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive(),
+               .seekPending       = session && session->isSeekPending(),
+               .dimensionTransitionPending = session && session->isDimensionTransitionPending(),
+               .waitingForScreenClose      = bridge && bridge->isWaitingForScreenClose(),
         },
         std::chrono::steady_clock::now()
     );
@@ -52,8 +53,8 @@ LL_TYPE_INSTANCE_HOOK(
         // viewport.
         ports::logInfo(
             "Seek freeze began (replayTick={}, target={}, editorUi={})",
-            replay.getAppliedReplayTick(),
-            replay.getCurrentTick(),
+            session ? session->getAppliedReplayTick() : 0,
+            session ? session->getCurrentTick() : 0,
             input::isUiVisible()
         );
     }
@@ -65,8 +66,8 @@ LL_TYPE_INSTANCE_HOOK(
                 "Seek freeze ended (reason=timeout, skippedFrames={}, durationMs={}, replayTick={}, target={})",
                 summary.skippedFrames,
                 summary.durationMs,
-                replay.getAppliedReplayTick(),
-                replay.getCurrentTick()
+                session ? session->getAppliedReplayTick() : 0,
+                session ? session->getCurrentTick() : 0
             );
         } else {
             ports::logInfo(
@@ -74,7 +75,7 @@ LL_TYPE_INSTANCE_HOOK(
                 core::replay::seekFreezeEndReasonName(summary.reason),
                 summary.skippedFrames,
                 summary.durationMs,
-                replay.getAppliedReplayTick()
+                session ? session->getAppliedReplayTick() : 0
             );
         }
     }

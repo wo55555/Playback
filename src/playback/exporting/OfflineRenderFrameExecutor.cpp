@@ -3,8 +3,8 @@
 #include "playback/game/Services.h"
 #include "playback/game/compat/EntityCompat.h"
 #include "playback/game/compat/RenderCompat.h"
+#include "playback/ports/IReplaySession.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/replay/ReplaySession.h"
 #include "playback/visuals/ExportFrameCapture.h"
 
 #include "mc/client/game/ClientInstance.h"
@@ -68,7 +68,12 @@ std::optional<std::pair<uint32_t, uint32_t>> currentUiSize(ClientInstance& clien
 
 } // namespace
 
-OfflineRenderFrameExecutor::OfflineRenderFrameExecutor(visuals::IExportFrameCapture& capture) : mCapture(capture) {}
+OfflineRenderFrameExecutor::OfflineRenderFrameExecutor(
+    ports::IReplaySession&        replay,
+    visuals::IExportFrameCapture& capture
+)
+: mReplay(replay),
+  mCapture(capture) {}
 
 OfflineRenderFrameExecutor::~OfflineRenderFrameExecutor() { close(); }
 
@@ -326,9 +331,8 @@ OfflineRenderFrameExecutorStatus OfflineRenderFrameExecutor::status() const {
 }
 
 bool OfflineRenderFrameExecutor::isUiStable() const {
-    auto  client = playback::game::clientInstance();
-    auto& replay = replay::ReplaySession::getInstance();
-    return client && replay.isActive() && replay.hasJoinedReplayWorld() && !replay.isDimensionTransitionPending()
+    auto client = playback::game::clientInstance();
+    return client && mReplay.isActive() && mReplay.hasJoinedReplayWorld() && !mReplay.isDimensionTransitionPending()
         && client->isInWorldAndNotShowingAnyMenuScreens() && !client->isShowingLoadingScreen()
         && !client->isShowingProgressScreen() && !client->isShowingWorldProgressScreen();
 }

@@ -4,7 +4,7 @@
 #include "playback/Playback.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -54,7 +54,8 @@ std::atomic<uint32_t> gLastHiddenMask{UnknownMask};
 
 // The editor, its preview and the export all run inside the replay session.
 bool pcReplayHudContextActive() noexcept {
-    return Playback::getInstance().isReplayMode() || replay::ReplaySession::getInstance().isActive()
+    auto* session = replay::tryActiveReplaySession();
+    return Playback::getInstance().isReplayMode() || (session && session->isActive())
         || exporting::isExportActivityActive();
 }
 

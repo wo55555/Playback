@@ -28,7 +28,7 @@
 #include "playback/profiles/TargetProfile.h"
 #include "playback/record/ChunkMutationBarrier.h"
 #include "playback/record/Recorder.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 #include "playback/runtime/ClientTickHooks.h"
 #include "playback/runtime/command/Command.h"
 #include "playback/screen/MainMenuHooks.h"
@@ -241,7 +241,9 @@ bool PlaybackApp::hook() {
     );
     mEventListeners.emplace(
         ll::event::EventBus::getInstance().emplaceListener<ll::event::ClientStartJoinLevelEvent>([this](auto&&) {
-            replay::ReplaySession::getInstance().onLevelStartJoin();
+            if (auto* bridge = replay::tryActiveReplayHookBridge()) {
+                bridge->onLevelStartJoin();
+            }
             record::ChunkMutationBarrier::setActiveLevel(nullptr);
             mLevelId.clear();
             mMode.store(PlaybackMode::Unknown);
@@ -249,22 +251,27 @@ bool PlaybackApp::hook() {
     );
     mEventListeners.emplace(
         ll::event::EventBus::getInstance().emplaceListener<ll::event::ClientCancelJoinLevelEvent>([](auto&&) {
-            replay::ReplaySession::getInstance().onLevelJoinCancelled();
+            if (auto* bridge = replay::tryActiveReplayHookBridge()) {
+                bridge->onLevelJoinCancelled();
+            }
         })
     );
     mEventListeners.emplace(
         ll::event::EventBus::getInstance().emplaceListener<ll::event::ClientJoinLevelEvent>(
             [this](ll::event::ClientJoinLevelEvent& event) {
                 record::ChunkMutationBarrier::setActiveLevel(game::compat::asClientLevel(event.player().getLevel()));
-                replay::ReplaySession::getInstance().onLevelJoined(event.player());
+                if (auto* bridge = replay::tryActiveReplayHookBridge()) {
+                    bridge->onLevelJoined(event.player());
+                }
                 refreshMode(event.player().getLevel());
             }
         )
     );
     mEventListeners.emplace(
         ll::event::EventBus::getInstance().emplaceListener<ll::event::ClientExitLevelEvent>([this](auto&&) {
-            auto& replaySession = replay::ReplaySession::getInstance();
-            replaySession.onLevelExit();
+            if (auto* bridge = replay::tryActiveReplayHookBridge()) {
+                bridge->onLevelExit();
+            }
             auto& recorder = record::Recorder::getInstance();
             if (recorder.isActive() || recorder.hasPendingRecording()) recorder.stop();
             record::ChunkMutationBarrier::setActiveLevel(nullptr);
@@ -410,7 +417,7 @@ void PlaybackApp::refreshMode(Level& level) {
     auto const& levelId = level.getLevelId();
     if (levelId.empty()) return;
 
-    auto mode = replay::ReplaySession::isReplayLevel(level) ? PlaybackMode::Replay : PlaybackMode::Record;
+    auto mode = replay::isReplayLevel(level) ? PlaybackMode::Replay : PlaybackMode::Record;
 
     if (mLevelId != levelId) {
         mLevelId = levelId;
@@ -518,9 +525,9 @@ bool PlaybackApp::enable() {
 }
 
 bool PlaybackApp::disable() {
-    auto& replaySession = replay::ReplaySession::getInstance();
-    if (replaySession.isIsolatingReplayWorld() || replaySession.isReplayWorldCleanupPending()) {
-        replaySession.stop();
+    if (auto* bridge = replay::tryActiveReplayHookBridge();
+        bridge && (bridge->isIsolatingReplayWorld() || bridge->isReplayWorldCleanupPending())) {
+        bridge->stop();
         ports::logError("Playback cannot disable until the replay world has finished closing and been removed");
         return false;
     }

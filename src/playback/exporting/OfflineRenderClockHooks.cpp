@@ -9,7 +9,7 @@
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 #include "playback/runtime/ClientTickHooks.h"
 #include "playback/visuals/ReplayAttachableHooks.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
@@ -230,12 +230,13 @@ LL_TYPE_INSTANCE_HOOK(
             bool const firstPerson = mode == state::editing::model::CameraKeyframeMode::FirstPerson;
             visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Export, firstPerson);
             visuals::setReplaySubjectThirdPerson(mode == state::editing::model::CameraKeyframeMode::ThirdPerson);
-            auto& replay = replay::ReplaySession::getInstance();
-            replay.syncFollowedPlayerHud();
-            replay.publishCompatSnapshot();
+            auto* bridge  = replay::tryActiveReplayHookBridge();
+            auto* session = replay::tryActiveReplaySession();
+            if (bridge) bridge->syncFollowedPlayerHud();
+            if (session) session->publishCompatSnapshot();
             // The hand and sleep-vignette hooks read the view weight sampled for the frame being drawn.
             if (firstPerson) (void)visuals::sampleReplaySubjectViewWeight(sample->sample.clientTime);
-            auto pose   = replay::ReplaySession::getInstance().createReplayEntityRenderScope(sample->sample.clientTime);
+            auto pose   = bridge ? bridge->createReplayEntityRenderScope(sample->sample.clientTime) : nullptr;
             poseApplied = pose != nullptr;
 
             // The renderers' clock moves by the same step the timer override just applied.
@@ -244,7 +245,7 @@ LL_TYPE_INSTANCE_HOOK(
             origin(client, timer);
             finishOfflineRenderTime();
         }
-        replay::ReplaySession::getInstance().publishCompatSnapshot();
+        if (auto* session = replay::tryActiveReplaySession()) session->publishCompatSnapshot();
         completeClockSample(sample->token, sample->renderSerial, poseApplied);
         return;
     }
@@ -315,7 +316,7 @@ LL_TYPE_INSTANCE_HOOK(
     }
     ++sample->gameRenderCalls;
     recordGameRenderStart(sample->token, sample->renderSerial, sample->gameRenderCalls);
-    replay::ReplaySession::getInstance().enforceReplayWorldTime(partialTick);
+    if (auto* session = replay::tryActiveReplaySession()) session->enforceReplayWorldTime(partialTick);
     origin(partialTick);
 }
 
@@ -412,8 +413,9 @@ publishOfflineRenderClockSample(OfflineRenderClockSample sample, OfflineRenderCl
     if (!gHookInstalled.load(std::memory_order_acquire)) return OfflineRenderClockPublishResult::Unavailable;
 
     auto cameraSample = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Export, sample.replayTime);
-    if (!cameraSample) {
-        if (auto const viewpoint = replay::ReplaySession::getInstance().exportCameraViewpoint()) {
+    auto* session      = replay::tryActiveReplaySession();
+    if (!cameraSample && session) {
+        if (auto const viewpoint = session->exportCameraViewpoint()) {
             cameraSample = keyframe::CameraTimelineSample{
                 keyframe::CameraRenderState{
                                             viewpoint->x,
@@ -430,13 +432,12 @@ publishOfflineRenderClockSample(OfflineRenderClockSample sample, OfflineRenderCl
     }
     if (cameraSample && !editor::graphics::isCameraRenderInstalled())
         return OfflineRenderClockPublishResult::Unavailable;
-    if (cameraSample) {
-        replay::ReplaySession::getInstance().setExportCompatCamera(cameraSample->mode, cameraSample->subject);
-    } else {
-        replay::ReplaySession::getInstance().setExportCompatCamera(
-            state::editing::model::CameraKeyframeMode::Interpolated,
-            std::nullopt
-        );
+    if (session) {
+        if (cameraSample) {
+            session->setExportCompatCamera(cameraSample->mode, cameraSample->subject);
+        } else {
+            session->setExportCompatCamera(state::editing::model::CameraKeyframeMode::Interpolated, std::nullopt);
+        }
     }
     auto const cameraAppliedFlag =
         cameraSample ? std::make_shared<std::atomic_bool>(false) : keyframe::CameraTimelineAppliedFlag{};

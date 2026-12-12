@@ -5,7 +5,7 @@
 #include "playback/game/Services.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -116,7 +116,7 @@ void onClientChunkCompleted(ChunkPos const& pos, Dimension const& dimension) {
     } catch (...) {
         ports::logWarn("Unable to capture completed chunk ({}, {})", pos.x, pos.z);
     }
-    replay::ReplaySession::getInstance().onLevelChunkHandled(pos, dimension);
+    if (auto* replayBridge = tryActiveReplayHookBridge()) replayBridge->onLevelChunkHandled(pos, dimension);
 }
 
 void onClientPredictedSound(
@@ -357,7 +357,7 @@ LL_TYPE_INSTANCE_HOOK(
     void*,
     DimensionArguments&& arguments
 ) {
-    replay::ReplaySession::getInstance().configureReplayDimension(arguments);
+    if (auto* replayBridge = tryActiveReplayHookBridge()) replayBridge->configureReplayDimension(arguments);
     return origin(std::move(arguments));
 }
 
@@ -371,7 +371,8 @@ LL_TYPE_INSTANCE_HOOK(
     &TheEndDimension::$tick,
     void
 ) {
-    if (!replay::ReplaySession::getInstance().isReplayWorldLevelId(mLevel.getLevelId())) {
+    auto* replayBridge = tryActiveReplayHookBridge();
+    if (!replayBridge || !replayBridge->isReplayWorldLevelId(mLevel.getLevelId())) {
         origin();
         return;
     }
@@ -390,17 +391,17 @@ LL_TYPE_INSTANCE_HOOK(
     NetworkIdentifier const&          source,
     std::shared_ptr<LevelChunkPacket> packet // NOLINT
 ) {
-    auto& replaySession = replay::ReplaySession::getInstance();
-    if (replaySession.shouldIsolateChunkPackets()) {
-        replaySession.captureNetworkContext(*this);
+    auto* replayBridge = tryActiveReplayHookBridge();
+    if (replayBridge && replayBridge->shouldIsolateChunkPackets()) {
+        replayBridge->captureNetworkContext(*this);
         if (!packet) {
             origin(source, packet);
             return;
         }
-        if (!replaySession.isInjectingPacket(packet.get())) {
+        if (!replayBridge->isInjectingPacket(packet.get())) {
             auto const& pos             = *packet->mPos;
             auto const  packetDimension = static_cast<DimensionType const&>(packet->mDimensionId);
-            if (replaySession.shouldSuppressNativeChunk(pos, packetDimension)) {
+            if (replayBridge->shouldSuppressNativeChunk(pos, packetDimension)) {
                 return;
             }
         }
@@ -421,9 +422,9 @@ LL_TYPE_INSTANCE_HOOK(
     NetworkIdentifier const& source,
     SubChunkPacket const&    packet
 ) {
-    auto& replaySession = replay::ReplaySession::getInstance();
-    if (replaySession.shouldIsolateChunkPackets()) {
-        if (replaySession.isInjectingPacket(&packet)) {
+    auto* replayBridge = tryActiveReplayHookBridge();
+    if (replayBridge && replayBridge->shouldIsolateChunkPackets()) {
+        if (replayBridge->isInjectingPacket(&packet)) {
             origin(source, packet);
             return;
         }
@@ -440,7 +441,7 @@ LL_TYPE_INSTANCE_HOOK(
         suppressedEntries.reserve(packet.mSubChunkData->size());
         for (auto const& entry : *packet.mSubChunkData) {
             auto const& offset = *entry.mSubChunkPosOffset;
-            if (replaySession.shouldSuppressNativeChunk(
+            if (replayBridge->shouldSuppressNativeChunk(
                     ChunkPos{center.x + static_cast<int>(offset.mX), center.z + static_cast<int>(offset.mZ)},
                     packetDimension
                 )) {
@@ -472,8 +473,8 @@ LL_TYPE_INSTANCE_HOOK(
     NetworkIdentifier const& source,
     SetTimePacket const&     packet
 ) {
-    auto& replaySession = replay::ReplaySession::getInstance();
-    if (replaySession.isIsolatingReplayWorld() && !replaySession.isInjectingPacket(&packet)) return;
+    auto* replayBridge = tryActiveReplayHookBridge();
+    if (replayBridge && replayBridge->isIsolatingReplayWorld() && !replayBridge->isInjectingPacket(&packet)) return;
     origin(source, packet);
 }
 
@@ -505,7 +506,8 @@ LL_TYPE_INSTANCE_HOOK(
         origin(dimension, type, pos, data, actor, isGlobal);
         return;
     }
-    if (ReplaySession::getInstance().isIsolatingReplayWorld()) return;
+    if (auto* replayBridge = tryActiveReplayHookBridge(); replayBridge && replayBridge->isIsolatingReplayWorld())
+        return;
     origin(dimension, type, pos, data, actor, isGlobal);
     auto& recorder = Recorder::getInstance();
     if (!recorder.isActive() || recorder.isPaused()) return;

@@ -13,7 +13,7 @@
 #include "playback/ports/PlatformHost.h"
 #include "playback/record/ChunkMutationBarrier.h"
 #include "playback/record/Recorder.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -65,7 +65,9 @@ void tickPlayback() {
         Recorder::getInstance().endTick(false);
         break;
     case playback::PlaybackMode::Replay:
-        ReplaySession::getInstance().tick();
+        if (auto* bridge = tryActiveReplayHookBridge()) {
+            bridge->tick();
+        }
         break;
     case playback::PlaybackMode::Unknown:
     default:
@@ -130,17 +132,20 @@ void finishClientUpdate(ClientInstance& self, bool isInitFinished) {
     }
     if (isInitFinished) exporting::recoverEcoModeAfterInterruptedExport();
     editor::graphics::updateReplayMouseOwnership(self);
-    auto& replay = ReplaySession::getInstance();
-    replay.updateControlPlane();
+    auto* bridge  = tryActiveReplayHookBridge();
+    auto* session = tryActiveReplaySession();
+    if (bridge) {
+        bridge->updateControlPlane();
+    }
     audio::preview::update(
-        replay.isActive(),
-        replay.isPaused(),
-        replay.isSeekPending(),
+        session && session->isActive(),
+        session && session->isPaused(),
+        session && session->isSeekPending(),
         exporting::isExportActivityActive()
     );
     // Gates the editor overlay, so loading, progress and sign-in screens must clear first.
     bool hudVisible = false;
-    if (isInitFinished && replay.isActive() && replay.hasJoinedReplayWorld()) {
+    if (isInitFinished && session && session->isActive() && session->hasJoinedReplayWorld()) {
         auto const topScene = static_cast<unsigned int>(self.getTopSceneType());
         auto const hudScene = static_cast<unsigned int>(ui::SceneType::HudScene);
         hudVisible          = (topScene & hudScene) != 0 && self.isInWorldAndNotShowingAnyMenuScreens()
@@ -149,7 +154,9 @@ void finishClientUpdate(ClientInstance& self, bool isInitFinished) {
     }
     editor::tickReplayUI(hudVisible);
     editor::tickRecordingDialogs();
-    replay.tryFinalizeWorldCleanup();
+    if (bridge) {
+        bridge->tryFinalizeWorldCleanup();
+    }
     advanceWindowClose();
 }
 
@@ -216,12 +223,12 @@ LL_TYPE_INSTANCE_HOOK(
     if (offlineTick.controlled) {
         if (!offlineTick.token) return;
 
-        auto&     replay           = ReplaySession::getInstance();
-        int const beforeReplayTick = replay.getAppliedReplayTick();
+        auto*     session          = tryActiveReplaySession();
+        int const beforeReplayTick = session ? session->getAppliedReplayTick() : -1;
         tickPlayback();
         origin();
         [[maybe_unused]] auto tickBoundary    = ChunkMutationBarrier::enterTickBoundary(*this);
-        int const             afterReplayTick = replay.getAppliedReplayTick();
+        int const             afterReplayTick = session ? session->getAppliedReplayTick() : -1;
         completeOfflineTick(*offlineTick.token, beforeReplayTick, afterReplayTick);
         return;
     }
@@ -243,7 +250,7 @@ LL_TYPE_INSTANCE_HOOK(
     &ServerLevel::$_subTick,
     void
 ) {
-    if (ReplaySession::getInstance().shouldSuppressServerSubTick(*this)) {
+    if (auto* bridge = tryActiveReplayHookBridge(); bridge && bridge->shouldSuppressServerSubTick(*this)) {
         return;
     }
     origin();

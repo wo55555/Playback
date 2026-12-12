@@ -21,6 +21,7 @@
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/ports/IReplaySession.h"
 #include "playback/record/Recorder.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 #include "playback/state/editing/models/MathTypes.h"
 #include "playback/state/editing/models/Track.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
@@ -106,7 +107,7 @@ struct ReplayCameraViewpoint {
     float fov{70.0f};
 };
 
-class ReplaySession final : public core::format::IPlaybackActionSink {
+class ReplaySession final : public core::format::IPlaybackActionSink, public IWindowsReplayHookBridge {
     // Reads the player and the prime flag. Defined in WindowsWorldEnvironment.h.
     friend class WindowsWorldEnvironment;
 
@@ -712,15 +713,15 @@ private:
 
 public:
     bool start(std::filesystem::path filePath);
-    void stop();
+    void stop() override;
 
     void requestStop() { mStopRequested.store(true, std::memory_order_release); }
 
     void requestSeek(int tick) { mRequestedSeekTick.store(tick < 0 ? 0 : tick, std::memory_order_release); }
 
-    void tick();
+    void tick() override;
 
-    void updateControlPlane();
+    void updateControlPlane() override;
 
     [[nodiscard]] bool isActive() const noexcept { return mActive.load(std::memory_order_acquire); }
     [[nodiscard]] bool isReadyForExport() const {
@@ -735,7 +736,9 @@ public:
     }
 
     // Lets a paused preview reapply its camera when a seek lands on the tick it already shows.
-    [[nodiscard]] uint64_t seekFinishCount() const noexcept { return mSeekFinishCount.load(std::memory_order_acquire); }
+    [[nodiscard]] uint64_t seekFinishCount() const noexcept override {
+        return mSeekFinishCount.load(std::memory_order_acquire);
+    }
 
     [[nodiscard]] bool hasJoinedReplayWorld() const noexcept {
         return mReplayWorldJoined.load(std::memory_order_acquire);
@@ -751,7 +754,7 @@ public:
     // True while the pending chunk batch stops replay ticks: snapshots, seeks, exports and dimension entries.
     [[nodiscard]] bool chunkInjectionHoldsReplay() const;
 
-    [[nodiscard]] Player* getReplayPlayer() const noexcept { return mReplayPlayer; }
+    [[nodiscard]] Player* getReplayPlayer() const noexcept override { return mReplayPlayer; }
 
     // Something outside the replay rewrites the level clock between render passes; export pins it before each pass.
     void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt);
@@ -779,12 +782,12 @@ public:
 
     // Preview drives the observer (the camera) per frame at the render partial tick.
 
-    void updateObserverPreview();
+    void updateObserverPreview() override;
 
     // Chunk streaming, snapshot applies and seeks hold the last pose instead of exposing the stale observer.
     // While following, re-pins the observer just before the frame is drawn; returns the pose the camera must use.
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
-    pinFollowObserverForRender(std::optional<visuals::ReplaySampleTime> sampleTimeOverride = std::nullopt);
+    pinFollowObserverForRender(std::optional<visuals::ReplaySampleTime> sampleTimeOverride = std::nullopt) override;
 
     // Moves the observer onto the recorded player once, as soon as the replay world and the player's pose are ready.
     void requestTeleportToRecordedPlayer() noexcept { mTeleportToSubjectPending = true; }
@@ -804,7 +807,7 @@ public:
     }
 
     // The follow view actually shown: the user's explicit follow mode, or a person camera track when not following.
-    [[nodiscard]] bool isFollowViewActive() const noexcept {
+    [[nodiscard]] bool isFollowViewActive() const noexcept override {
         if (mFollowRecordedPlayer.load(std::memory_order_acquire)) return true;
         return mPreviewShotMode.load(std::memory_order_acquire) == PreviewShotMode::Person;
     }
@@ -862,7 +865,7 @@ public:
         state::editing::model::Vec3 const& origin,
         state::editing::model::Vec3 const& direction,
         float                              maxDistance
-    ) const;
+    ) const override;
 
     struct BlockPickResult {
         bool                              ready{false};
@@ -874,8 +877,26 @@ public:
         state::editing::model::Vec3 const& origin,
         state::editing::model::Vec3 const& direction,
         float                              maxDistance
-    );
-    [[nodiscard]] BlockPickResult pollBlockPick(uint64_t token) const;
+    ) override;
+    [[nodiscard]] BlockPickResult        pollBlockPick(uint64_t token) const;
+    [[nodiscard]] ports::BlockPickResult pollBlockPickPort(uint64_t token) const override {
+        if (token == 0)
+            return {
+                ports::BlockPickState::Idle,
+                {0, 0, 0}
+            };
+        auto const res = pollBlockPick(token);
+        if (!res.ready)
+            return {
+                ports::BlockPickState::Pending,
+                {0, 0, 0}
+            };
+        if (res.block) return {ports::BlockPickState::Hit, *res.block};
+        return {
+            ports::BlockPickState::Miss,
+            {0, 0, 0}
+        };
+    }
 
     struct ReplayPlayerInfo {
         std::string uuid;
@@ -953,7 +974,7 @@ private:
     }
 
 public:
-    [[nodiscard]] bool isWaitingForScreenClose() const noexcept {
+    [[nodiscard]] bool isWaitingForScreenClose() const noexcept override {
         return mWaitingForScreenClose.load(std::memory_order_acquire);
     }
     [[nodiscard]] std::optional<visuals::ReplaySampleTime> getCameraRenderSampleTime() const noexcept;
@@ -969,7 +990,7 @@ public:
     [[nodiscard]] int64_t getFollowedActorRuntimeId() const noexcept;
     void setExportCompatCamera(state::editing::model::CameraKeyframeMode mode, std::optional<std::string> subject);
     void publishCompatSnapshot() const;
-    void syncFollowedPlayerHud();
+    void syncFollowedPlayerHud() override;
 
     [[nodiscard]] std::vector<int> const& getDimensionTransitionTicks() const noexcept {
         return mDimensionTransitionTicks;
@@ -997,73 +1018,76 @@ public:
     void updateExportObserver(ReplayCameraViewpoint const& viewpoint);
 
     [[nodiscard]] std::unique_ptr<visuals::ScopedReplayEntityPose>
-    createReplayEntityRenderScope(visuals::ReplaySampleTime const& sample);
+    createReplayEntityRenderScope(visuals::ReplaySampleTime const& sample) override;
 
     [[nodiscard]] ReplayExportTickState prepareExportTick(int targetTick);
 
     [[nodiscard]] bool finishExportTimelineInitialization();
     void               endExportTimeline();
 
-    [[nodiscard]] bool isInjectingPacket(Packet const* packet) const {
+    [[nodiscard]] bool isInjectingPacket(Packet const* packet) const override {
         return packet && mInjectingPacket.load(std::memory_order_acquire) == packet;
     }
 
-    [[nodiscard]] bool isIsolatingReplayWorld() const noexcept { return mActive.load(std::memory_order_acquire); }
+    [[nodiscard]] bool isIsolatingReplayWorld() const noexcept override {
+        return mActive.load(std::memory_order_acquire);
+    }
 
     [[nodiscard]] bool hasRecordedBlockRegistryApplied() const { return mRecordedBlockRegistryApplied; }
 
-    [[nodiscard]] std::shared_ptr<ResourcePacksInfoPacket const> getReplayResourcePacksInfo() const {
+    [[nodiscard]] std::shared_ptr<ResourcePacksInfoPacket const> getReplayResourcePacksInfo() const override {
         return mReplayResourcePacksInfo.load(std::memory_order_acquire);
     }
 
-    [[nodiscard]] std::shared_ptr<ResourcePackStackPacket const> getReplayResourcePackStack() const {
+    [[nodiscard]] std::shared_ptr<ResourcePackStackPacket const> getReplayResourcePackStack() const override {
         return mReplayResourcePackStack.load(std::memory_order_acquire);
     }
 
-    void applyRecordedBlockRegistry();
+    void applyRecordedBlockRegistry() override;
 
     // The client builds its item registry once, from the first ItemRegistryPacket it handles. The local world's
     // packet is swapped for the recorded one; returns null when there is none or it was already handed out.
-    [[nodiscard]] bool hasRecordedItemRegistry() const;
+    [[nodiscard]] bool hasRecordedItemRegistry() const override;
 
-    [[nodiscard]] std::shared_ptr<ItemRegistryPacket const> takeRecordedItemRegistry();
+    [[nodiscard]] std::shared_ptr<ItemRegistryPacket const> takeRecordedItemRegistry() override;
 
-    void logRecordedItemRegistryApplied(ItemRegistryPacket const& packet) const;
+    void logRecordedItemRegistryApplied(ItemRegistryPacket const& packet) const override;
 
-    [[nodiscard]] bool shouldIsolateChunkPackets() const;
+    [[nodiscard]] bool shouldIsolateChunkPackets() const override;
 
-    [[nodiscard]] bool shouldSuppressNativeChunk(ChunkPos const& pos, DimensionType packetDimension) const;
+    [[nodiscard]] bool shouldSuppressNativeChunk(ChunkPos const& pos, DimensionType packetDimension) const override;
 
-    [[nodiscard]] bool isReplayWorldCleanupPending() const noexcept {
+    [[nodiscard]] bool isReplayWorldCleanupPending() const noexcept override {
         return mCleanupState.load(std::memory_order_acquire) != CleanupState::None;
     }
 
     [[nodiscard]] static bool isReplayLevel(Level const& level);
+    [[nodiscard]] bool        matchesReplayLevel(Level const& level) const override { return isReplayLevel(level); }
 
-    void configureReplayDimension(DimensionArguments& arguments) const;
+    void configureReplayDimension(DimensionArguments& arguments) const override;
 
     // Whether a level id is the replay world's. Unlike isReplayLevel it may be asked from the server thread.
-    [[nodiscard]] bool isReplayWorldLevelId(std::string_view levelId) const;
+    [[nodiscard]] bool isReplayWorldLevelId(std::string_view levelId) const override;
 
-    [[nodiscard]] bool shouldSuppressServerSubTick(Level& level) noexcept;
+    [[nodiscard]] bool shouldSuppressServerSubTick(Level& level) noexcept override;
 
-    void setMinecraftScreenModel(std::shared_ptr<MinecraftScreenModel> const& screenModel);
+    void setMinecraftScreenModel(std::shared_ptr<MinecraftScreenModel> const& screenModel) override;
 
-    void onLevelJoined(Player& player);
+    void onLevelJoined(Player& player) override;
 
-    void onLevelStartJoin();
+    void onLevelStartJoin() override;
 
-    void onLevelExit();
+    void onLevelExit() override;
 
-    void onLevelJoinCancelled();
+    void onLevelJoinCancelled() override;
 
-    void tryFinalizeWorldCleanup();
+    void tryFinalizeWorldCleanup() override;
 
-    void captureNetworkContext(LegacyClientNetworkHandler& handler);
+    void captureNetworkContext(LegacyClientNetworkHandler& handler) override;
 
     void clearNetworkContext();
 
-    void onLevelChunkHandled(ChunkPos const& pos, Dimension const& dimension);
+    void onLevelChunkHandled(ChunkPos const& pos, Dimension const& dimension) override;
 
     bool sendRecordedTickPacket();
 

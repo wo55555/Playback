@@ -7,7 +7,7 @@
 #include "playback/ports/IWorldPicker.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/record/Recorder.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 #include "playback/state/EditorContext.h"
 #include "playback/state/EditorController.h"
 #include "playback/state/browser/ReplayBrowserViewModel.h"
@@ -29,11 +29,12 @@ public:
         std::array<float, 3> const& direction,
         float                       maxDistance
     ) const override {
-        return replay::ReplaySession::getInstance().pickBlock(
-            {origin[0], origin[1], origin[2]},
-            {direction[0], direction[1], direction[2]},
-            maxDistance
-        );
+        auto* bridge = replay::tryActiveReplayHookBridge();
+        if (!bridge) {
+            return std::nullopt;
+        }
+        return bridge
+            ->pickBlock({origin[0], origin[1], origin[2]}, {direction[0], direction[1], direction[2]}, maxDistance);
     }
 
     [[nodiscard]] std::uint64_t requestBlockPick(
@@ -41,7 +42,11 @@ public:
         std::array<float, 3> const& direction,
         float                       maxDistance
     ) override {
-        return replay::ReplaySession::getInstance().requestBlockPick(
+        auto* bridge = replay::tryActiveReplayHookBridge();
+        if (!bridge) {
+            return 0;
+        }
+        return bridge->requestBlockPick(
             {origin[0], origin[1], origin[2]},
             {direction[0], direction[1], direction[2]},
             maxDistance
@@ -52,14 +57,14 @@ public:
         if (token == 0) {
             return {ports::BlockPickState::Idle, {0, 0, 0}};
         }
-        auto const result = replay::ReplaySession::getInstance().pollBlockPick(token);
-        if (!result.ready) {
-            return {ports::BlockPickState::Pending, {0, 0, 0}};
+        auto* bridge = replay::tryActiveReplayHookBridge();
+        if (!bridge) {
+            return {
+                ports::BlockPickState::Idle,
+                {0, 0, 0}
+            };
         }
-        if (result.block) {
-            return {ports::BlockPickState::Hit, *result.block};
-        }
-        return {ports::BlockPickState::Miss, {0, 0, 0}};
+        return bridge->pollBlockPickPort(token);
     }
 };
 
@@ -193,7 +198,9 @@ void tickReplayExportDuringGraphics() {
 
 void tickReplayUI(bool hudVisible) {
     if (gController) gController->tick(hudVisible);
-    replay::ReplaySession::getInstance().updateObserverPreview();
+    if (auto* bridge = replay::tryActiveReplayHookBridge()) {
+        bridge->updateObserverPreview();
+    }
 }
 
 void submitEditorAction(EditorAction action) {

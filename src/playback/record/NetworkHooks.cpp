@@ -7,7 +7,7 @@
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/record/ChunkMutationBarrier.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 #include "playback/runtime/VtablePatch.h"
 
 #include "ll/api/memory/Hook.h"
@@ -77,9 +77,8 @@ LL_TYPE_INSTANCE_HOOK(
     NetworkIdentifier const&       source,
     ResourcePacksInfoPacket const& packet
 ) {
-    auto& replaySession = ReplaySession::getInstance();
-    if (replaySession.isIsolatingReplayWorld()) {
-        auto recordedInfo = replaySession.getReplayResourcePacksInfo();
+    if (auto* replayBridge = tryActiveReplayHookBridge(); replayBridge && replayBridge->isIsolatingReplayWorld()) {
+        auto recordedInfo = replayBridge->getReplayResourcePacksInfo();
         if (recordedInfo) {
             origin(source, *recordedInfo);
             return;
@@ -97,9 +96,8 @@ LL_TYPE_INSTANCE_HOOK(
     NetworkIdentifier const&       source,
     ResourcePackStackPacket const& packet
 ) {
-    auto& replaySession = ReplaySession::getInstance();
-    if (replaySession.isIsolatingReplayWorld()) {
-        auto recordedStack = replaySession.getReplayResourcePackStack();
+    if (auto* replayBridge = tryActiveReplayHookBridge(); replayBridge && replayBridge->isIsolatingReplayWorld()) {
+        auto recordedStack = replayBridge->getReplayResourcePackStack();
         if (recordedStack) {
             origin(source, *recordedStack);
             return;
@@ -117,15 +115,15 @@ LL_TYPE_INSTANCE_HOOK(
     NetworkIdentifier const& source,
     StartGamePacket const&   packet
 ) {
-    auto& replaySession = ReplaySession::getInstance();
-    if (!replaySession.isIsolatingReplayWorld()) {
+    auto* replayBridge = tryActiveReplayHookBridge();
+    if (!replayBridge || !replayBridge->isIsolatingReplayWorld()) {
         origin(source, packet);
         return;
     }
 
     // The local world keeps its own StartGame; the recorded block properties are digested afterwards.
     origin(source, packet);
-    replaySession.applyRecordedBlockRegistry();
+    replayBridge->applyRecordedBlockRegistry();
 }
 
 // Materials are only baked inside this pass, so the recorded blocks must be registered before it runs.
@@ -137,8 +135,9 @@ LL_TYPE_INSTANCE_HOOK(
     void,
     brstd::function_ref<void(BlockType&)> finalizer
 ) {
-    auto& replaySession = ReplaySession::getInstance();
-    if (replaySession.isIsolatingReplayWorld()) replaySession.applyRecordedBlockRegistry();
+    if (auto* replayBridge = tryActiveReplayHookBridge(); replayBridge && replayBridge->isIsolatingReplayWorld()) {
+        replayBridge->applyRecordedBlockRegistry();
+    }
     origin(finalizer);
 }
 
@@ -209,23 +208,24 @@ void dispatchPacket(
             payload = std::move(stream.mBuffer);
         }
     };
-    if (auto& replaySession = ReplaySession::getInstance(); replaySession.isIsolatingReplayWorld()) {
+    if (auto* replayBridge = tryActiveReplayHookBridge(); replayBridge && replayBridge->isIsolatingReplayWorld()) {
+        auto* replaySession = tryActiveReplaySession();
         // Post-join custom runtime packets are dropped so loaded mods cannot alter the replay world, while the
         // loader's own registration handshake is kept. Its payload is only written when the decision needs it.
         bool const customRuntime = packet->getId() == MinecraftPacketIds::LeviLaminaRuntimePacket;
-        bool const injected      = replaySession.isInjectingPacket(packet.get());
-        bool const worldJoined   = replaySession.hasJoinedReplayWorld();
+        bool const injected      = replayBridge->isInjectingPacket(packet.get());
+        bool const worldJoined   = replaySession && replaySession->hasJoinedReplayWorld();
         if (customRuntime && !injected && worldJoined && payload.empty()) {
             ensureCustomPayload();
         }
         core::protocol::ReplayPacketIsolationContext context;
         context.replayActive               = true;
         context.worldJoined                = worldJoined;
-        context.dimensionTransitionPending = replaySession.isDimensionTransitionPending();
+        context.dimensionTransitionPending = replaySession && replaySession->isDimensionTransitionPending();
         context.injected                   = injected;
         context.customRuntimeRegistration  = customRuntime && playback::packet::isLeviLaminaRegisterPacket(payload);
         context.recordedItemRegistryAvailable =
-            packet->getId() == MinecraftPacketIds::ItemRegistryPacket && replaySession.hasRecordedItemRegistry();
+            packet->getId() == MinecraftPacketIds::ItemRegistryPacket && replayBridge->hasRecordedItemRegistry();
         context.filterMovementPackets       = game::compat::shouldFilterMovePacketsInDispatcher();
         context.dropLocalServerWorldPackets = false;
         switch (core::protocol::decideReplayPacketIsolation(context, static_cast<uint16_t>(packet->getId()))) {
@@ -235,10 +235,10 @@ void dispatchPacket(
             // The server's own table carries the data-driven item versions and components (icons) that a table
             // rebuilt from the client registry loses. The client builds its registry from the first table only, so
             // during replay the local world's table is swapped for the recorded one.
-            if (auto recorded = replaySession.takeRecordedItemRegistry()) {
+            if (auto recorded = replayBridge->takeRecordedItemRegistry()) {
                 std::shared_ptr<Packet> swapped = std::const_pointer_cast<ItemRegistryPacket>(recorded);
                 original(dispatcher, source, callback, swapped);
-                replaySession.logRecordedItemRegistryApplied(*recorded);
+                replayBridge->logRecordedItemRegistryApplied(*recorded);
                 return;
             }
             break;

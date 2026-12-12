@@ -10,7 +10,7 @@
 #include "playback/keyframe/CameraProjectionMath.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
 #include "playback/visuals/ReplayFirstPersonHandHooks.h"
 
@@ -412,7 +412,8 @@ void applyObserverCamera(
 
 // Server sync drift must not cancel parking; only player input does.
 bool observerStillParked() noexcept {
-    return replay::ReplaySession::getInstance().getReplayPlayer() != nullptr && !editor::input::isGameInputCaptured();
+    auto* bridge = replay::tryActiveReplayHookBridge();
+    return bridge && bridge->getReplayPlayer() != nullptr && !editor::input::isGameInputCaptured();
 }
 
 float nearPlaneOf(mce::Camera const& camera) noexcept {
@@ -463,10 +464,10 @@ thread_local uint64_t                                   gPausedAppliedSeekCount{
 
 // While paused the observer camera is only refreshed when the sample changes or a seek lands, never against player
 // input.
-void syncPausedParkedCamera(replay::ReplaySession& replay) noexcept {
-    if (replay.isSeekPending() || editor::input::isGameInputCaptured()) return;
+void syncPausedParkedCamera(ports::IReplaySession& session, replay::IWindowsReplayHookBridge& bridge) noexcept {
+    if (session.isSeekPending() || editor::input::isGameInputCaptured()) return;
 
-    auto const time = replay.getCameraRenderSampleTime();
+    auto const time = session.getCameraRenderSampleTime();
     if (!time) return;
     auto const sample = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Preview, *time);
     if (!sample) {
@@ -474,7 +475,7 @@ void syncPausedParkedCamera(replay::ReplaySession& replay) noexcept {
         return;
     }
 
-    auto const seekCount = replay.seekFinishCount();
+    auto const seekCount = bridge.seekFinishCount();
     if (gPausedAppliedPose == sample->state && gPausedAppliedSeekCount == seekCount) return;
     gPausedAppliedPose      = sample->state;
     gPausedAppliedSeekCount = seekCount;
@@ -497,12 +498,20 @@ void setPreviewSubjectHidden(bool hidden) noexcept {
 }
 
 keyframe::CameraTimelineRenderContextHandle makePreviewRenderContext() noexcept {
-    auto& replay = replay::ReplaySession::getInstance();
+    auto* session = replay::tryActiveReplaySession();
+    auto* bridge  = replay::tryActiveReplayHookBridge();
 
     auto const clear = [] { keyframe::setPreviewCameraApplied(false); };
 
+    if (!session || !bridge) {
+        gPausedAppliedPose.reset();
+        gPausedFov.reset();
+        clear();
+        return {};
+    }
+
     // Following (the user's or a person camera track's) leaves the camera to the observer parked on the subject.
-    if (replay.isFollowViewActive()) {
+    if (bridge->isFollowViewActive()) {
         gPausedAppliedPose.reset();
         gPausedFov.reset();
         gParkedObserverCamera.reset();
@@ -516,16 +525,16 @@ keyframe::CameraTimelineRenderContextHandle makePreviewRenderContext() noexcept 
         clear();
         return {};
     }
-    if (replay.isPaused()) {
+    if (session->isPaused()) {
         clear();
-        syncPausedParkedCamera(replay);
+        syncPausedParkedCamera(*session, *bridge);
         if (gPausedAppliedPose && observerStillParked()) applyPreviewRollEcs(*gPausedAppliedPose);
         return {};
     }
     gPausedAppliedPose.reset();
     gPausedFov.reset();
 
-    auto const time = replay.getCameraRenderSampleTime();
+    auto const time = session->getCameraRenderSampleTime();
     if (!time) {
         clear();
         return {};
@@ -567,27 +576,33 @@ LL_TYPE_INSTANCE_HOOK(
         setPreviewSubjectHidden(false);
         // The offline clock already writes the sample fraction into the native alpha.
         integration::setCompatReplayPartial(std::nullopt);
-        replay::ReplaySession::getInstance().publishCompatSnapshot();
+        if (auto* session = replay::tryActiveReplaySession()) session->publishCompatSnapshot();
         (void)applyCameraEcs(*existing);
         origin(partialTick);
         return;
     }
 
     // Vanilla interpolates on the client tick, which only matches the replay tick at 1x; drive the pose ourselves.
-    auto& replay = replay::ReplaySession::getInstance();
+    auto* session = replay::tryActiveReplaySession();
+    auto* bridge  = replay::tryActiveReplayHookBridge();
+    if (!session || !bridge) {
+        keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview);
+        origin(partialTick);
+        return;
+    }
     // Native alpha keeps cycling while paused; pistons must hold the same fraction as the entity poses.
-    integration::setCompatReplayPartial(replay.previewPartialTick());
-    replay.publishCompatSnapshot();
+    integration::setCompatReplayPartial(session->previewPartialTick());
+    session->publishCompatSnapshot();
     // The native hand animation reads the frame alpha, so a paused frame must not feed it the cycling value.
-    if (replay.isPaused()) partialTick = replay.previewPartialTick();
+    if (session->isPaused()) partialTick = session->previewPartialTick();
     // Person camera tracks render through the follow view, which hides the subject itself.
     setPreviewSubjectHidden(false);
-    auto entityTime = replay.getEntityRenderSampleTime();
+    auto entityTime = session->getEntityRenderSampleTime();
     // Tick 0 has no entity sample yet, but the followed player must already be hidden and its hands drawn.
-    if (!entityTime && replay.isFollowViewActive()) entityTime = replay.getCameraRenderSampleTime();
-    if (entityTime && replay.isFollowViewActive()) (void)visuals::sampleReplaySubjectViewWeight(*entityTime);
-    auto pose     = entityTime ? replay.createReplayEntityRenderScope(*entityTime) : nullptr;
-    gFollowCamera = replay.pinFollowObserverForRender(entityTime);
+    if (!entityTime && bridge->isFollowViewActive()) entityTime = session->getCameraRenderSampleTime();
+    if (entityTime && bridge->isFollowViewActive()) (void)visuals::sampleReplaySubjectViewWeight(*entityTime);
+    auto pose     = entityTime ? bridge->createReplayEntityRenderScope(*entityTime) : nullptr;
+    gFollowCamera = bridge->pinFollowObserverForRender(entityTime);
     if (gFollowCamera) (void)applyFollowCameraEcs(*gFollowCamera);
     struct FollowCameraReset {
         ~FollowCameraReset() { gFollowCamera.reset(); }

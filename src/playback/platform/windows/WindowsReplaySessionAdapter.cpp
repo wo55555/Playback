@@ -13,6 +13,7 @@
 #include "playback/keyframe/FirstPersonView.h"
 #include "playback/platform/windows/render/ImGuiRenderer.h"
 #include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 #include "playback/state/EditorLayoutStore.h"
 #include "playback/visuals/ClientCameraCapture.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
@@ -80,7 +81,7 @@ namespace {
         return std::make_unique<exporting::OfflineRenderBoundary>(
             replay,
             exporting::makeWindowsOfflineRenderPlatformPort(editor::graphics::gImGuiRenderer),
-            std::make_unique<exporting::OfflineRenderFrameExecutor>(editor::graphics::gImGuiRenderer)
+            std::make_unique<exporting::OfflineRenderFrameExecutor>(replay, editor::graphics::gImGuiRenderer)
         );
     };
     return port;
@@ -104,9 +105,19 @@ WindowsReplaySessionAdapter::WindowsReplaySessionAdapter()
               .exportAvailable = true,
           }
       )
-  ) {}
+  ) {
+    replay::setActiveReplaySession(this);
+    replay::setActiveReplayHookBridge(&replay::ReplaySession::getInstance());
+}
 
-WindowsReplaySessionAdapter::~WindowsReplaySessionAdapter() = default;
+WindowsReplaySessionAdapter::~WindowsReplaySessionAdapter() {
+    if (replay::tryActiveReplaySession() == this) {
+        replay::setActiveReplaySession(nullptr);
+    }
+    if (replay::tryActiveReplayHookBridge() == &replay::ReplaySession::getInstance()) {
+        replay::setActiveReplayHookBridge(nullptr);
+    }
+}
 
 bool WindowsReplaySessionAdapter::start(std::filesystem::path const& filePath) {
     return replay::ReplaySession::getInstance().start(filePath);

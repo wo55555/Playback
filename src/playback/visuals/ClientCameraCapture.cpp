@@ -2,7 +2,7 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/game/Services.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"
@@ -31,7 +31,9 @@ std::optional<core::camera::CameraBasis> basisFromCamera(::mce::Camera const& ca
 
 Actor* resolveCameraActor(ClientInstance& client) {
     if (auto* actor = client.getCameraActor()) return actor;
-    if (auto* actor = replay::ReplaySession::getInstance().getReplayPlayer()) return actor;
+    if (auto* bridge = replay::tryActiveReplayHookBridge()) {
+        if (auto* actor = bridge->getReplayPlayer()) return actor;
+    }
     return client.getLocalPlayer();
 }
 

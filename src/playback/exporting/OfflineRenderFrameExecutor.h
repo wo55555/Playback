@@ -6,6 +6,10 @@
 #include <optional>
 #include <string>
 
+namespace playback::ports {
+class IReplaySession;
+}
+
 namespace playback::visuals {
 class IExportFrameCapture;
 }
@@ -14,7 +18,7 @@ namespace playback::exporting {
 
 class OfflineRenderFrameExecutor final : public IOfflineRenderFrameExecutor {
 public:
-    explicit OfflineRenderFrameExecutor(visuals::IExportFrameCapture& capture);
+    OfflineRenderFrameExecutor(ports::IReplaySession& replay, visuals::IExportFrameCapture& capture);
     ~OfflineRenderFrameExecutor();
 
     OfflineRenderFrameExecutor()                                             = delete;
@@ -48,6 +52,7 @@ private:
     [[nodiscard]] bool prepareNativeRender();
     void               fail(std::string message);
 
+    ports::IReplaySession&              mReplay;
     visuals::IExportFrameCapture&       mCapture;
     std::optional<visuals::FrameTicket> mPendingTicket;
     uint32_t                            mRestoreRenderWidth{};

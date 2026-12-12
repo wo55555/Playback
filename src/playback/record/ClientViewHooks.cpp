@@ -3,7 +3,7 @@
 
 #include "playback/game/compat/SdkCompat.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -54,8 +54,8 @@ std::atomic<float> gRenderedFov{0.0f};
 // The replay world's own server keeps resyncing the observer's inventory, which overwrites the HUD the replay shows.
 // Only recorded (injected) inventory packets may reach the observer while the replay world is isolated.
 bool dropLocalHudPacket(Packet const* packet) {
-    auto& replaySession = replay::ReplaySession::getInstance();
-    return replaySession.isIsolatingReplayWorld() && !replaySession.isInjectingPacket(packet);
+    auto* replayBridge = tryActiveReplayHookBridge();
+    return replayBridge && replayBridge->isIsolatingReplayWorld() && !replayBridge->isInjectingPacket(packet);
 }
 
 } // namespace

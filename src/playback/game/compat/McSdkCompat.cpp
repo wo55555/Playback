@@ -27,7 +27,7 @@
 #include "playback/packet/CustomPacketFilter.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 #include "playback/runtime/VtablePatch.h"
 
 #include "ll/api/memory/Hook.h"
@@ -491,10 +491,10 @@ struct PlaybackCorrectPlayerMovePredictionHook
     static constexpr typename Base::OriginFn identifier() noexcept { return &HandlerT::$handle; }
 
     void detour(NetworkIdentifier const& source, CorrectPlayerMovePredictionPacket const& packet) {
-        auto& replaySession = playback::replay::ReplaySession::getInstance();
+        auto*                                        hookBridge = replay::tryActiveReplayHookBridge();
         core::protocol::ReplayPacketIsolationContext context;
-        context.replayActive = replaySession.isIsolatingReplayWorld();
-        context.injected     = replaySession.isInjectingPacket(&packet);
+        context.replayActive = hookBridge != nullptr && hookBridge->isIsolatingReplayWorld();
+        context.injected     = hookBridge != nullptr && hookBridge->isInjectingPacket(&packet);
         if (core::protocol::decideReplayPacketIsolation(
                 context,
                 static_cast<uint16_t>(MinecraftPacketIds::CorrectPlayerMovePredictionPacket)
@@ -521,12 +521,13 @@ struct PlaybackMovePlayerHook : game::MemberHookBase<
     static constexpr typename Base::OriginFn identifier() noexcept { return &HandlerT::$handle; }
 
     void detour(NetworkIdentifier const& source, MovePlayerPacket const& packet) {
-        auto& replaySession = playback::replay::ReplaySession::getInstance();
+        auto*                                        hookBridge    = replay::tryActiveReplayHookBridge();
+        auto*                                        replaySession = replay::tryActiveReplaySession();
         core::protocol::ReplayPacketIsolationContext context;
-        context.replayActive               = replaySession.isIsolatingReplayWorld();
-        context.worldJoined                = replaySession.hasJoinedReplayWorld();
-        context.dimensionTransitionPending = replaySession.isDimensionTransitionPending();
-        context.injected                   = replaySession.isInjectingPacket(&packet);
+        context.replayActive               = hookBridge != nullptr && hookBridge->isIsolatingReplayWorld();
+        context.worldJoined                = replaySession != nullptr && replaySession->hasJoinedReplayWorld();
+        context.dimensionTransitionPending = replaySession != nullptr && replaySession->isDimensionTransitionPending();
+        context.injected                   = hookBridge != nullptr && hookBridge->isInjectingPacket(&packet);
         if (core::protocol::decideReplayPacketIsolation(context, static_cast<uint16_t>(MinecraftPacketIds::MovePlayer))
             == core::protocol::ReplayPacketIsolation::Drop) {
             return;

@@ -5,7 +5,7 @@
 #include "playback/game/Services.h"
 #include "playback/game/compat/OptionsCompat.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/ListenerBase.h"
@@ -79,7 +79,8 @@ LL_TYPE_INSTANCE_HOOK(
 // Mods drawing HUD overlays on AfterUIRenderEvent query the observer's isSpectator(); mirror the 1P subject state.
 LL_TYPE_INSTANCE_HOOK(ActorIsSpectatorHook, ll::memory::HookPriority::Normal, Actor, &Actor::isSpectator, bool) {
     if (!gInModHudRender) return origin();
-    if (this == static_cast<Actor*>(replay::ReplaySession::getInstance().getReplayPlayer())) {
+    auto* bridge = replay::tryActiveReplayHookBridge();
+    if (bridge && this == static_cast<Actor*>(bridge->getReplayPlayer())) {
         return !shouldShowFirstPersonModHud();
     }
     return origin();

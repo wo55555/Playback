@@ -4,7 +4,7 @@
 #include "playback/game/AdaptiveHook.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -118,7 +118,9 @@ LL_TYPE_INSTANCE_HOOK(
     &StartMenuScreenController::$tick,
     ::ui::DirtyFlag
 ) {
-    replay::ReplaySession::getInstance().setMinecraftScreenModel(mMinecraftScreenModel);
+    if (auto* bridge = replay::tryActiveReplayHookBridge()) {
+        bridge->setMinecraftScreenModel(mMinecraftScreenModel);
+    }
     setSuspendInput(editor::isReplayBrowserVisible());
     return origin();
 }

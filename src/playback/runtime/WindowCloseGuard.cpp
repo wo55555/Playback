@@ -3,7 +3,7 @@
 #include "playback/editor/ReplayUI.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 
 #include <atomic>
 
@@ -30,8 +30,8 @@ void advanceWindowClose() {
     auto* const window = gCloseWindow.load(std::memory_order_acquire);
     if (!window || gCloseReady.load(std::memory_order_acquire)) return;
 
-    auto& session = replay::ReplaySession::getInstance();
-    if (session.isIsolatingReplayWorld() || session.isReplayWorldCleanupPending()
+    auto* bridge = replay::tryActiveReplayHookBridge();
+    if ((bridge && (bridge->isIsolatingReplayWorld() || bridge->isReplayWorldCleanupPending()))
         || exporting::isExportActivityActive()) {
         if (!gStopRequested) {
             editor::submitEditorAction({state::EditorActionType::StopReplay});

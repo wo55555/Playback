@@ -7,7 +7,7 @@
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
 #include "playback/record/Recorder.h"
-#include "playback/replay/ReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 #include "playback/state/recording/RecordingViewModel.h"
 
 #include "ll/api/memory/Hook.h"
@@ -59,9 +59,11 @@ toCoreIndicatorPosition(configuration::RecordingIndicatorPosition pos) noexcept 
 
 // Replay preview, the editor and export all run inside the replay session, which may outlive the replay level.
 [[nodiscard]] bool replayContextActive() {
-    auto const& session = replay::ReplaySession::getInstance();
-    return Playback::getInstance().isReplayMode() || session.isActive() || session.isReplayWorldCleanupPending()
-        || exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive();
+    auto* const session = replay::tryActiveReplaySession();
+    auto* const bridge  = replay::tryActiveReplayHookBridge();
+    return Playback::getInstance().isReplayMode() || (session && session->isActive())
+        || (bridge && bridge->isReplayWorldCleanupPending()) || exporting::isExportActivityActive()
+        || exporting::isOfflineRenderActivityActive();
 }
 
 RecordUiState recordUiState() {
