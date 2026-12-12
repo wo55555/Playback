@@ -1319,52 +1319,233 @@ struct RuntimeImage {
         return res;
     }
 
-    [[nodiscard]] std::vector<std::pair<uintptr_t, std::string>>
-    findRodataCstrSubstr(std::string_view sub, size_t limit = 32) const {
-        std::vector<std::pair<uintptr_t, std::string>> hits;
-        if (sub.empty()) return hits;
-        for (auto const& r : roRanges) {
-            if (hits.size() >= limit) break;
-            auto const*  base = reinterpret_cast<uint8_t const*>(r.start);
-            size_t const len  = static_cast<size_t>(r.end - r.start);
-            if (len < sub.size() + 1u) continue;
+    struct RodataSubstrQuery {
+        std::string_view sub;
+        size_t           limit = 32u;
+    };
 
-            size_t pos = 0;
-            while (pos + sub.size() <= len && hits.size() < limit) {
-                void const* hit =
-                    std::memchr(base + pos, static_cast<unsigned char>(sub[0]), len - pos - sub.size() + 1u);
-                if (!hit) break;
-                size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
-                if (std::memcmp(base + idx, sub.data(), sub.size()) == 0) {
-                    size_t const sStart = (idx > 240u) ? (idx - 240u) : 0u;
-                    size_t       s      = idx;
-                    while (s > sStart && base[s - 1u] != 0) --s;
-                    if (s > 0 && base[s - 1u] != 0) {
-                        pos = idx + 1u;
-                        continue;
-                    }
-                    size_t const eMax = std::min(len, idx + 240u);
-                    size_t       e    = idx + sub.size();
-                    while (e < eMax && base[e] != 0) ++e;
-                    if (e < eMax && base[e] == 0) {
-                        bool printable = true;
-                        for (size_t k = s; k < e; ++k) {
-                            if (base[k] < 0x20u || base[k] > 0x7Eu) {
-                                printable = false;
-                                break;
-                            }
-                        }
-                        if (printable) {
-                            hits.emplace_back(r.start + s, std::string(reinterpret_cast<char const*>(base + s), e - s));
-                        }
-                        pos = e + 1u;
-                        continue;
-                    }
-                }
-                pos = idx + 1u;
+    [[nodiscard]] RodataExactCache findRodataCstrTailBatch(std::vector<std::string_view> const& queries) const {
+        RodataExactCache results;
+        if (queries.empty() || roRanges.empty()) return results;
+
+        std::vector<std::string_view> uniqueQueries;
+        uniqueQueries.reserve(queries.size());
+        for (std::string_view q : queries) {
+            if (q.empty()) continue;
+            if (results.try_emplace(q).second) {
+                uniqueQueries.push_back(q);
             }
         }
-        return hits;
+        if (uniqueQueries.empty()) return results;
+        if (uniqueQueries.size() == 1u) {
+            results[uniqueQueries[0]] = findRodataCstrTail(uniqueQueries[0]);
+            return results;
+        }
+
+        size_t minLen = uniqueQueries[0].size();
+        for (std::string_view q : uniqueQueries) {
+            minLen = std::min(minLen, q.size());
+        }
+
+        for (auto const& r : roRanges) {
+            auto const*  base = reinterpret_cast<uint8_t const*>(r.start);
+            size_t const len  = static_cast<size_t>(r.end - r.start);
+            if (len < minLen + 1u) continue;
+
+            size_t const numThreads = (len >= (256u * 1024u)) ? anchorWorkerCount() : 1u;
+            std::vector<std::vector<std::vector<uintptr_t>>> chunks(
+                numThreads,
+                std::vector<std::vector<uintptr_t>>(uniqueQueries.size())
+            );
+            constexpr size_t kTileBytes = 256u * 1024u;
+
+            auto worker = [&](size_t t) {
+                size_t const cStart = (len * t) / numThreads;
+                size_t const cEnd   = (len * (t + 1u)) / numThreads;
+                auto&        local  = chunks[t];
+                for (size_t bStart = cStart; bStart < cEnd; bStart += kTileBytes) {
+                    size_t const bEnd = std::min(bStart + kTileBytes, cEnd);
+                    for (size_t qIdx = 0u; qIdx < uniqueQueries.size(); ++qIdx) {
+                        std::string_view const s = uniqueQueries[qIdx];
+                        if (len < s.size() + 1u) continue;
+                        size_t const scanEnd = std::min(bEnd, len - s.size());
+                        size_t       pos     = bStart;
+                        auto&        dst     = local[qIdx];
+                        while (pos < scanEnd) {
+                            void const* hit = std::memchr(base + pos, static_cast<unsigned char>(s[0]), scanEnd - pos);
+                            if (!hit) break;
+                            size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
+                            if (base[idx + s.size()] == 0 && std::memcmp(base + idx, s.data(), s.size()) == 0) {
+                                dst.push_back(r.start + idx);
+                            }
+                            pos = idx + 1u;
+                        }
+                    }
+                }
+            };
+
+            if (numThreads <= 1u) {
+                worker(0u);
+            } else {
+                std::vector<std::thread> threads;
+                threads.reserve(numThreads - 1u);
+                for (size_t t = 1u; t < numThreads; ++t) {
+                    threads.emplace_back(worker, t);
+                }
+                worker(0u);
+                for (auto& th : threads) th.join();
+            }
+
+            for (size_t qIdx = 0u; qIdx < uniqueQueries.size(); ++qIdx) {
+                auto& dst = results[uniqueQueries[qIdx]];
+                for (size_t t = 0u; t < numThreads; ++t) {
+                    auto const& src = chunks[t][qIdx];
+                    dst.insert(dst.end(), src.begin(), src.end());
+                }
+            }
+        }
+        for (std::string_view q : uniqueQueries) {
+            auto& dst = results[q];
+            std::sort(dst.begin(), dst.end());
+        }
+        return results;
+    }
+
+    [[nodiscard]] std::vector<std::vector<std::pair<uintptr_t, std::string>>>
+    findRodataCstrSubstrBatch(std::vector<RodataSubstrQuery> const& queries) const {
+        std::vector<std::vector<std::pair<uintptr_t, std::string>>> results(queries.size());
+        if (queries.empty() || roRanges.empty()) return results;
+
+        for (auto const& r : roRanges) {
+            auto const*  base = reinterpret_cast<uint8_t const*>(r.start);
+            size_t const len  = static_cast<size_t>(r.end - r.start);
+            if (len < 2u) continue;
+
+            std::vector<size_t> activeIndices;
+            activeIndices.reserve(queries.size());
+            for (size_t qIdx = 0u; qIdx < queries.size(); ++qIdx) {
+                auto const& q = queries[qIdx];
+                if (q.sub.empty() || q.limit == 0u || results[qIdx].size() >= q.limit) continue;
+                if (len < q.sub.size() + 1u) continue;
+                activeIndices.push_back(qIdx);
+            }
+            if (activeIndices.empty()) continue;
+
+            size_t const numThreads = (len >= (256u * 1024u)) ? anchorWorkerCount() : 1u;
+            std::vector<std::vector<std::vector<std::pair<uintptr_t, std::string>>>> chunks(
+                numThreads,
+                std::vector<std::vector<std::pair<uintptr_t, std::string>>>(activeIndices.size())
+            );
+            constexpr size_t kTileBytes = 256u * 1024u;
+
+            auto worker = [&](size_t t) {
+                size_t const cStart = (len * t) / numThreads;
+                size_t const cEnd   = (len * (t + 1u)) / numThreads;
+                auto&        local  = chunks[t];
+                for (size_t bStart = cStart; bStart < cEnd; bStart += kTileBytes) {
+                    size_t const bEnd = std::min(bStart + kTileBytes, cEnd);
+                    for (size_t aIdx = 0u; aIdx < activeIndices.size(); ++aIdx) {
+                        size_t const qIdx   = activeIndices[aIdx];
+                        auto const&  q      = queries[qIdx];
+                        size_t const remLim = q.limit - results[qIdx].size();
+                        auto&        dst    = local[aIdx];
+                        if (dst.size() >= remLim) continue;
+
+                        size_t const subLen    = q.sub.size();
+                        size_t const maxIdxEnd = std::min(bEnd, len - subLen + 1u);
+                        size_t       pos       = bStart;
+                        while (pos < maxIdxEnd && dst.size() < remLim) {
+                            void const* hit =
+                                std::memchr(base + pos, static_cast<unsigned char>(q.sub[0]), maxIdxEnd - pos);
+                            if (!hit) break;
+                            size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
+                            if (std::memcmp(base + idx, q.sub.data(), subLen) == 0) {
+                                size_t const sStart = (idx > 240u) ? (idx - 240u) : 0u;
+                                size_t       s      = idx;
+                                while (s > sStart && base[s - 1u] != 0) --s;
+                                if (s > 0 && base[s - 1u] != 0) {
+                                    pos = idx + 1u;
+                                    continue;
+                                }
+                                size_t const eMax = std::min(len, idx + 240u);
+                                size_t       e    = idx + subLen;
+                                while (e < eMax && base[e] != 0) ++e;
+                                if (e < eMax && base[e] == 0) {
+                                    bool printable = true;
+                                    for (size_t k = s; k < e; ++k) {
+                                        if (base[k] < 0x20u || base[k] > 0x7Eu) {
+                                            printable = false;
+                                            break;
+                                        }
+                                    }
+                                    if (printable) {
+                                        dst.emplace_back(
+                                            r.start + s,
+                                            std::string(reinterpret_cast<char const*>(base + s), e - s)
+                                        );
+                                    }
+                                    pos = e + 1u;
+                                    continue;
+                                }
+                            }
+                            pos = idx + 1u;
+                        }
+                    }
+                }
+            };
+
+            if (numThreads <= 1u) {
+                worker(0u);
+            } else {
+                std::vector<std::thread> threads;
+                threads.reserve(numThreads - 1u);
+                for (size_t t = 1u; t < numThreads; ++t) {
+                    threads.emplace_back(worker, t);
+                }
+                worker(0u);
+                for (auto& th : threads) th.join();
+            }
+
+            for (size_t aIdx = 0u; aIdx < activeIndices.size(); ++aIdx) {
+                size_t const                                   qIdx = activeIndices[aIdx];
+                std::vector<std::pair<uintptr_t, std::string>> rangeHits;
+                for (size_t t = 0u; t < numThreads; ++t) {
+                    for (auto& item : chunks[t][aIdx]) {
+                        rangeHits.push_back(std::move(item));
+                    }
+                }
+                if (rangeHits.empty()) continue;
+                std::sort(rangeHits.begin(), rangeHits.end(), [](auto const& a, auto const& b) {
+                    return a.first < b.first;
+                });
+                rangeHits.erase(
+                    std::unique(
+                        rangeHits.begin(),
+                        rangeHits.end(),
+                        [](auto const& a, auto const& b) { return a.first == b.first; }
+                    ),
+                    rangeHits.end()
+                );
+                auto&        dst  = results[qIdx];
+                size_t const take = std::min(rangeHits.size(), queries[qIdx].limit - dst.size());
+                for (size_t k = 0u; k < take; ++k) {
+                    dst.push_back(std::move(rangeHits[k]));
+                }
+            }
+        }
+        for (auto& vec : results) {
+            std::sort(vec.begin(), vec.end(), [](auto const& a, auto const& b) { return a.first < b.first; });
+        }
+        return results;
+    }
+
+    [[nodiscard]] std::vector<std::pair<uintptr_t, std::string>>
+    findRodataCstrSubstr(std::string_view sub, size_t limit = 32) const {
+        if (sub.empty() || limit == 0u) return {};
+        auto res = findRodataCstrSubstrBatch({
+            RodataSubstrQuery{sub, limit}
+        });
+        return std::move(res[0]);
     }
 
     [[nodiscard]] std::optional<std::string> readRodataCstr(uintptr_t va, size_t maxLen = 160) const {
@@ -1558,8 +1739,11 @@ struct RuntimeImage {
     }
 
     // Resolves all Itanium RTTI vtables (offset_to_top <= 0) using strict slot validation.
-    [[nodiscard]] std::vector<VtableCandidate>
-    resolveAllVtables(std::string_view ztsName, RodataExactCache const* exactCache = nullptr) const {
+    [[nodiscard]] std::vector<VtableCandidate> resolveAllVtables(
+        std::string_view        ztsName,
+        RodataExactCache const* exactCache        = nullptr,
+        bool                    allowTailFallback = true
+    ) const {
         std::vector<VtableCandidate> result;
         std::set<uintptr_t>          seenVt;
         std::vector<uintptr_t>       ztsHits;
@@ -1572,7 +1756,7 @@ struct RuntimeImage {
         } else {
             ztsHits = findRodataCstrExact(ztsName);
         }
-        if (ztsHits.empty()) {
+        if (ztsHits.empty() && allowTailFallback) {
             ztsHits = findRodataCstrTail(ztsName);
         }
 
@@ -1615,9 +1799,12 @@ struct RuntimeImage {
     }
 
     // Resolves primary Itanium RTTI vtable (offset_to_top == 0) using strict slot validation.
-    [[nodiscard]] std::vector<VtableCandidate>
-    resolvePrimaryVtable(std::string_view ztsName, RodataExactCache const* exactCache = nullptr) const {
-        auto all = resolveAllVtables(ztsName, exactCache);
+    [[nodiscard]] std::vector<VtableCandidate> resolvePrimaryVtable(
+        std::string_view        ztsName,
+        RodataExactCache const* exactCache        = nullptr,
+        bool                    allowTailFallback = true
+    ) const {
+        auto all = resolveAllVtables(ztsName, exactCache, allowTailFallback);
         all.erase(
             std::remove_if(all.begin(), all.end(), [](VtableCandidate const& c) { return c.offToTop != 0; }),
             all.end()
@@ -1625,9 +1812,20 @@ struct RuntimeImage {
         return all;
     }
 
-    [[nodiscard]] std::vector<uintptr_t> findZtisExact(std::string_view ztsName) const {
+    [[nodiscard]] std::vector<uintptr_t>
+    findZtisExact(std::string_view ztsName, RodataExactCache const* exactCache = nullptr) const {
         std::vector<uintptr_t> ztis;
-        for (uintptr_t ztsVa : findRodataCstrExact(ztsName)) {
+        std::vector<uintptr_t> ztsHits;
+        if (exactCache) {
+            if (auto it = exactCache->find(ztsName); it != exactCache->end()) {
+                ztsHits = it->second;
+            } else {
+                ztsHits = findRodataCstrExact(ztsName);
+            }
+        } else {
+            ztsHits = findRodataCstrExact(ztsName);
+        }
+        for (uintptr_t ztsVa : ztsHits) {
             for (uintptr_t ref : findRelroRefs(ztsVa)) {
                 if (ref < relroRange.start + 8u) continue;
                 uintptr_t const ztiVa = ref - 8u;
@@ -1649,7 +1847,13 @@ struct RuntimeImage {
         RodataExactCache const*            exactCache = nullptr
     ) const {
         for (char const* zts : ztsCandidates) {
-            auto cands = resolvePrimaryVtable(zts, exactCache);
+            auto cands = resolvePrimaryVtable(zts, exactCache, false);
+            if (cands.size() == 1u) {
+                return {std::string(zts), std::move(cands[0])};
+            }
+        }
+        for (char const* zts : ztsCandidates) {
+            auto cands = resolvePrimaryVtable(zts, exactCache, true);
             if (cands.size() == 1u) {
                 return {std::string(zts), std::move(cands[0])};
             }
@@ -2894,7 +3098,7 @@ struct BgfxResolutionOffsets {
 
 [[nodiscard]] std::optional<BgfxResolutionOffsets>
 extractBgfxRenderFrameResolution(RuntimeImage const& img, uintptr_t submitVa) noexcept {
-    auto const [ins, cnt] = img.getInsns(submitVa, 220u);
+    auto const [ins, cnt] = img.getInsns(submitVa, 256u);
     if (!ins || cnt == 0u) return std::nullopt;
 
     uint32_t rfRegs = uint32_t{1} << 1u; // x1 = RenderFrame*
@@ -2913,7 +3117,7 @@ extractBgfxRenderFrameResolution(RuntimeImage const& img, uintptr_t submitVa) no
                     int32_t const baseOff = static_cast<int32_t>(
                         (static_cast<uint32_t>(addHi->imm) << 12) | static_cast<uint32_t>(addLo->imm)
                     );
-                    size_t const resWinEnd = std::min(cnt, j + 41u);
+                    size_t const resWinEnd = std::min(cnt, j + 128u);
                     if (auto const offW = findResolutionWidthOffset(ins, j + 1u, resWinEnd, addLo->rd)) {
                         return BgfxResolutionOffsets{baseOff, *offW, *offW + 4};
                     }
@@ -3439,6 +3643,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     auto const exactCache = img.findRodataCstrExactBatch({
         "14ClientInstance",
         "13MinecraftGame",
+        "14IMinecraftGame",
+        "18IGameServerStartup",
         "9Minecraft",
         "5Level",
         "11ServerLevel",
@@ -3619,7 +3825,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     resolveRequired("MinecraftScreenModel", {"20MinecraftScreenModel"}, true);
     resolveRequired("LevelListCache", {"14LevelListCache"}, true);
     resolveRequired("ResourcePackRepository", {"22ResourcePackRepository"}, false);
-    resolveRequired("RendererContextGL", {"N4bgfx2gl17RendererContextGLE", "17RendererContextGL"}, false);
+    resolveRequired("RendererContextGL", {"N4bgfx2gl17RendererContextGLE"}, false);
 
     // Concrete packets & dispatchers
     resolveRequired("MovePlayerPacket", {"16MovePlayerPacket"}, true);
@@ -3773,40 +3979,52 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     // -------------------------------------------------------------------------
     // 2. Collect Lambda RTTIs & Batch ADRP+ADD Xref Scan (1 pass over .text)
     // -------------------------------------------------------------------------
-    std::vector<std::pair<uintptr_t, std::string>> subHitsLvIlgd;
-    std::vector<std::pair<uintptr_t, std::string>> subHitsLp;
-    std::vector<std::pair<uintptr_t, std::string>> subHitsGev;
-    std::vector<std::pair<uintptr_t, std::string>> subHitsPreRender;
-    std::vector<std::pair<uintptr_t, std::string>> subHitsLrcRender;
+    auto lookupExact = [&exactCache](std::string_view key) -> std::vector<uintptr_t> {
+        if (auto it = exactCache.find(key); it != exactCache.end()) {
+            return it->second;
+        }
+        return {};
+    };
 
-    {
-        std::thread t0([&]() { subHitsLvIlgd = img.findRodataCstrSubstr("ZN5Level15isLeaveGameDone", 16u); });
-        std::thread t1([&]() { subHitsLp = img.findRodataCstrSubstr("FP11LocalPlayerv", 16u); });
-        std::thread t2([&]() {
-            subHitsGev = img.findRodataCstrSubstr("ZN13MinecraftGame23onGameEventNotification", 16u);
-        });
-        std::thread t3([&]() {
-            subHitsPreRender = img.findRodataCstrSubstr("virtual void LevelRendererPlayer::preRenderUpdate(", 5u);
-        });
-        subHitsLrcRender = img.findRodataCstrSubstr("virtual void LevelRendererCamera::render(", 5u);
-        t0.join();
-        t1.join();
-        t2.join();
-        t3.join();
+    std::vector<uintptr_t>                       hitsIgpsRender = lookupExact(kStrIgpsRender);
+    std::vector<RuntimeImage::RodataSubstrQuery> substrQueries  = {
+        {"ZN5Level15isLeaveGameDone",                          16u },
+        {"FP11LocalPlayerv",                                   16u },
+        {"ZN13MinecraftGame23onGameEventNotification",         16u },
+        {"virtual void LevelRendererPlayer::preRenderUpdate(", 5u  },
+        {"virtual void LevelRendererCamera::render(",          5u  },
+        {"ZN16InGamePlayScreen5_pickEfE3$_0",                  32u },
+        {"BlockActorDataPacket",                               512u},
+        {"UpdateSubChunkBlocksPacket",                         512u},
+    };
+    bool const needIgpsSubstr = hitsIgpsRender.empty();
+    if (needIgpsSubstr) {
+        substrQueries.push_back({"InGamePlayScreen::_renderLevel(", 5u});
     }
+    auto substrResults = img.findRodataCstrSubstrBatch(substrQueries);
 
-    // Batch-resolve exact ZTS strings for the collected lambda RTTIs
-    auto const pickHits  = img.findRodataCstrSubstr("ZN16InGamePlayScreen5_pickEfE3$_0");
-    auto       blockHits = img.findRodataCstrSubstr("BlockActorDataPacket", 512u);
+    auto const& subHitsLvIlgd    = substrResults[0];
+    auto const& subHitsLp        = substrResults[1];
+    auto const& subHitsGev       = substrResults[2];
+    auto const& subHitsPreRender = substrResults[3];
+    auto const& subHitsLrcRender = substrResults[4];
+    auto const& pickHits         = substrResults[5];
+    auto        blockHits        = std::move(substrResults[6]);
     std::erase_if(blockHits, [](auto const& hit) {
         return hit.second.find("LegacyClientNetworkHandler") == std::string::npos
             || hit.second.find("R11BlockSource") == std::string::npos;
     });
-    auto updateHits = img.findRodataCstrSubstr("UpdateSubChunkBlocksPacket", 512u);
+    auto updateHits = std::move(substrResults[7]);
     std::erase_if(updateHits, [](auto const& hit) {
         return hit.second.find("ClientNetworkHandler") == std::string::npos
             || hit.second.find("R11BlockSource") == std::string::npos;
     });
+    if (needIgpsSubstr) {
+        for (auto const& [va, txt] : substrResults[8]) {
+            (void)txt;
+            hitsIgpsRender.push_back(va);
+        }
+    }
     std::vector<std::string_view> lambdaZtsQueries;
     auto                          appendZtsQueries = [&lambdaZtsQueries](auto const& hits) {
         for (auto const& [va, ztsStr] : hits) {
@@ -3850,13 +4068,6 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     auto const lpLamSlot6Fns  = collectLambdaSlot6FromHits(subHitsLp);
     auto const gevLamSlot6Fns = collectLambdaSlot6FromHits(subHitsGev);
 
-    auto lookupExact = [&exactCache](std::string_view key) -> std::vector<uintptr_t> {
-        if (auto it = exactCache.find(key); it != exactCache.end()) {
-            return it->second;
-        }
-        return {};
-    };
-
     auto const hitsPtr                        = lookupExact(kStrPtr);
     auto const hitsReqLeave                   = lookupExact(kStrReqLeave);
     auto const hitsReqLeaveAsy                = lookupExact(kStrReqLeaveAsy);
@@ -3873,13 +4084,6 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     auto const             hitsClearColorDepthScene = lookupExact(kStrClearColorDepthScene);
     auto const             hitsRenderChunkBuild     = lookupExact(kStrRenderChunkBuild);
     auto const             hitsNoRendererFound      = lookupExact(kStrNoRendererFound);
-    std::vector<uintptr_t> hitsIgpsRender           = lookupExact(kStrIgpsRender);
-    if (hitsIgpsRender.empty()) {
-        for (auto const& [va, txt] : img.findRodataCstrSubstr("InGamePlayScreen::_renderLevel(", 5u)) {
-            (void)txt;
-            hitsIgpsRender.push_back(va);
-        }
-    }
 
     std::vector<uintptr_t> hitsPreRenderUpdate;
     for (auto const& [va, txt] : subHitsPreRender) {
@@ -3963,13 +4167,33 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     if (out.vtableGuiData != 0) allXrefTargets.push_back(out.vtableGuiData);
     allXrefTargets.push_back(out.vtableStringByteInput);
     allXrefTargets.push_back(out.vtableItemStack);
-    RodataExactCache nbtKeys;
-    for (std::string_view key :
-         {"name", "version", "states", "minecraft", "Damage", "Name", "Count", "tag", "_spawn_egg", "ItemIdentifier"}) {
+    static constexpr std::array<std::string_view, 10> kNbtKeyNames = {
+        "name",
+        "version",
+        "states",
+        "minecraft",
+        "Damage",
+        "Name",
+        "Count",
+        "tag",
+        "_spawn_egg",
+        "ItemIdentifier",
+    };
+    RodataExactCache              nbtKeys;
+    std::vector<std::string_view> nbtTailQueries;
+    for (std::string_view key : kNbtKeyNames) {
         auto& vas = nbtKeys[key];
         vas       = lookupExact(key);
-        if (vas.empty()) vas = img.findRodataCstrTail(key); // Suffix-merged literals.
-        appendVec(vas);
+        if (vas.empty()) nbtTailQueries.push_back(key);
+    }
+    if (!nbtTailQueries.empty()) {
+        auto tailCache = img.findRodataCstrTailBatch(nbtTailQueries);
+        for (std::string_view key : nbtTailQueries) {
+            nbtKeys[key] = std::move(tailCache[key]);
+        }
+    }
+    for (std::string_view key : kNbtKeyNames) {
+        appendVec(nbtKeys[key]);
     }
 
     auto const xrefMap = img.findAdrpAddXrefsBatch(allXrefTargets, 16u);
@@ -4564,7 +4788,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     // the body opens with `stp w2, w1`. ItemInHandRenderer::tick is the first `bl` in that body
     // after it fetches the renderer with `blr` through main-vtable slot +0x5C8.
     {
-        auto const allCi  = img.resolveAllVtables("14ClientInstance");
+        auto const allCi  = img.resolveAllVtables("14ClientInstance", &exactCache);
         uintptr_t  thunk  = 0;
         int        thunks = 0;
         for (auto const& c : allCi) {
@@ -5563,6 +5787,206 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
     }
 
+    // Fused single-pass parallel .text scan for B0w (Weather ctor + apply), B0d (DimensionTypeComponent),
+    // B6b (ParticleSystemEngine::tick), and B6c (SubChunk state getter/setter).
+    struct WeatherApplySiteHit {
+        uintptr_t            site = 0;
+        std::vector<int32_t> floatOffs;
+    };
+    struct FusedTextScanResults {
+        std::vector<std::pair<uintptr_t, size_t>> weatherCtorCalls; // (target, wordIdx)
+        std::vector<WeatherApplySiteHit>          weatherApplyHits;
+        std::vector<uintptr_t>                    dimTypePatHits;
+        std::vector<uintptr_t>                    particleTickHits;
+        std::vector<uintptr_t>                    subChunkStateHits;
+    };
+
+    // The Weather constructor is the one short function that zeroes two of its own fields and
+    // reloads [this,#0x58] (its Level*) before returning. The Dimension constructor is its only
+    // caller, and the weather pointer is the `str` written right after that call.
+    auto const isWeatherCtor = [&](uintptr_t fn) -> bool {
+        auto const [sz, ins, cnt] = img.getFuncInsns(fn, 64u);
+        if (ins == nullptr || cnt < 48u || cnt > 64u || sz > 64u * 4u) return false;
+        bool     reloadsLevel = false;
+        unsigned zeroed       = 0;
+        bool     returned     = false;
+        for (size_t j = 0; j < cnt; ++j) {
+            if (ins[j] == kInsnRet) {
+                returned = j >= 40u;
+                break;
+            }
+            if (auto const ld = decLdrXUimm(ins[j]); ld && ld->off == 0x58) reloadsLevel = true;
+            if (auto const st = decStrWUimm(ins[j]); st && st->rt == 31) ++zeroed;
+        }
+        return returned && reloadsLevel && zeroed >= 2u;
+    };
+
+    // ldr x9, [x0, #0x10]; mov w10, #0x3816; movk w10, #0xaf99, lsl #16
+    static constexpr uint8_t kDimTypePat[12] = {
+        0x09,
+        0x08,
+        0x40,
+        0xF9,
+        0xCA,
+        0x02,
+        0x87,
+        0x52,
+        0x2A,
+        0xF3,
+        0xB5,
+        0x72,
+    };
+    // ParticleSystemEngine::tick: ldrb w8,[x19,#0xa0]; tbz w8,#bit; ldr x8,[x19,#0xa8]; str x0,[x19,#0xa8]; sub
+    // x8,x0,x8.
+    static constexpr uint32_t kParticleLdrbFlag = 0x39428268u;
+    static constexpr uint32_t kParticleLdrNow   = 0xF9405668u;
+    static constexpr uint32_t kParticleStrNow   = 0xF9005660u;
+    static constexpr uint32_t kParticleSubDelta = 0xCB080008u;
+    // SubChunk state getter/setter at +0x18.
+    static constexpr uint32_t kSubChunkLdrW0 = 0xB9401800u;
+    static constexpr uint32_t kSubChunkStrW1 = 0xB9001801u;
+    static constexpr uint32_t kSubChunkLdrW8 = 0xB9401808u;
+
+    FusedTextScanResults fusedTextHits;
+    if (img.textRange.start < img.textRange.end) {
+        auto const*      base       = reinterpret_cast<uint8_t const*>(img.textRange.start);
+        auto const*      words      = reinterpret_cast<uint32_t const*>(img.textRange.start);
+        size_t const     byteLen    = static_cast<size_t>(img.textRange.end - img.textRange.start);
+        size_t const     n          = byteLen / 4u;
+        size_t const     patMaxEnd  = (byteLen >= sizeof(kDimTypePat)) ? (byteLen - sizeof(kDimTypePat) + 1u) : 0u;
+        size_t const     numThreads = (n >= 262144u) ? anchorWorkerCount() : 1u;
+        constexpr size_t kTileWords = 65536u;
+
+        std::vector<FusedTextScanResults> threadResults(numThreads);
+        auto                              worker = [&](size_t t) {
+            size_t const wStart = (n * t) / numThreads;
+            size_t const wEnd   = (n * (t + 1u)) / numThreads;
+            size_t const bStart = wStart * 4u;
+            size_t const bEnd = (t + 1u == numThreads) ? patMaxEnd : std::min(wEnd * 4u, patMaxEnd);
+
+            auto&                               local = threadResults[t];
+            std::unordered_map<uintptr_t, bool> weatherCtorCache;
+
+            for (size_t tileStart = wStart; tileStart < wEnd; tileStart += kTileWords) {
+                size_t const tileEnd = std::min(tileStart + kTileWords, wEnd);
+                for (size_t i = tileStart; i < tileEnd; ++i) {
+                    uint32_t const w = words[i];
+                    if ((w & 0xFC000000u) == 0x94000000u) {
+                        int64_t const   disp = signExt(w & 0x03FFFFFFu, 26) * 4;
+                        uintptr_t const target =
+                            static_cast<uintptr_t>(static_cast<int64_t>(img.textRange.start + i * 4u) + disp);
+                        if (img.isText(target) && img.funcSize(target) == 58u * 4u) {
+                            auto [it, inserted] = weatherCtorCache.emplace(target, false);
+                            if (inserted) {
+                                it->second = isWeatherCtor(target);
+                            }
+                            if (it->second) {
+                                local.weatherCtorCalls.emplace_back(target, i);
+                            }
+                        }
+                    }
+                    if (w == 0x712EE91Fu && i + 48u < n) {
+                        std::vector<int32_t> floatOffs;
+                        std::vector<int32_t> zeroOffs;
+                        for (size_t j = i; j < i + 96u && j < n; ++j) {
+                            if (auto const st = decStrSUimm(words[j]);
+                                st && st->rt == 0 && st->rn == 0 && st->off >= 0x20) {
+                                floatOffs.push_back(st->off);
+                            }
+                            if (auto const st = decStrWUimm(words[j]);
+                                st && st->rt == 31 && st->rn == 0 && st->off >= 0x20) {
+                                zeroOffs.push_back(st->off);
+                            }
+                            if (words[j] == kInsnRet && j > i + 40u) break;
+                        }
+                        std::sort(floatOffs.begin(), floatOffs.end());
+                        floatOffs.erase(std::unique(floatOffs.begin(), floatOffs.end()), floatOffs.end());
+                        std::sort(zeroOffs.begin(), zeroOffs.end());
+                        zeroOffs.erase(std::unique(zeroOffs.begin(), zeroOffs.end()), zeroOffs.end());
+                        if (floatOffs.size() == 2u && zeroOffs == floatOffs) {
+                            local.weatherApplyHits.push_back(
+                                WeatherApplySiteHit{img.textRange.start + i * 4u, std::move(floatOffs)}
+                            );
+                        }
+                    }
+                    if (w == kParticleLdrbFlag && i + 4u < n && words[i + 2u] == kParticleLdrNow
+                        && words[i + 3u] == kParticleStrNow && words[i + 4u] == kParticleSubDelta
+                        && (words[i + 1u] & 0x7F000000u) == 0x36000000u && (words[i + 1u] & 0x1Fu) == 8u) {
+                        local.particleTickHits.push_back(img.textRange.start + i * 4u);
+                    }
+                    if (w == kSubChunkLdrW0 && i + 4u < n && words[i + 1u] == kInsnRet
+                        && words[i + 2u] == kSubChunkStrW1 && words[i + 3u] == kInsnRet
+                        && words[i + 4u] == kSubChunkLdrW8) {
+                        local.subChunkStateHits.push_back(img.textRange.start + i * 4u);
+                    }
+                }
+
+                size_t const tileBStart = std::max(bStart, tileStart * 4u);
+                size_t const tileBEnd = (t + 1u == numThreads && tileEnd == wEnd) ? bEnd : std::min(bEnd, tileEnd * 4u);
+                size_t       pos = tileBStart;
+                while (pos < tileBEnd) {
+                    void const* hit = std::memchr(base + pos, kDimTypePat[0], tileBEnd - pos);
+                    if (!hit) break;
+                    size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
+                    if (std::memcmp(base + idx, kDimTypePat, sizeof(kDimTypePat)) == 0) {
+                        local.dimTypePatHits.push_back(img.textRange.start + idx);
+                    }
+                    pos = idx + 1u;
+                }
+            }
+        };
+
+        if (numThreads <= 1u) {
+            worker(0u);
+        } else {
+            std::vector<std::thread> threads;
+            threads.reserve(numThreads - 1u);
+            for (size_t t = 1u; t < numThreads; ++t) {
+                threads.emplace_back(worker, t);
+            }
+            worker(0u);
+            for (auto& th : threads) th.join();
+        }
+
+        for (auto& local : threadResults) {
+            fusedTextHits.weatherCtorCalls.insert(
+                fusedTextHits.weatherCtorCalls.end(),
+                local.weatherCtorCalls.begin(),
+                local.weatherCtorCalls.end()
+            );
+            for (auto& item : local.weatherApplyHits) {
+                fusedTextHits.weatherApplyHits.push_back(std::move(item));
+            }
+            fusedTextHits.dimTypePatHits
+                .insert(fusedTextHits.dimTypePatHits.end(), local.dimTypePatHits.begin(), local.dimTypePatHits.end());
+            fusedTextHits.particleTickHits.insert(
+                fusedTextHits.particleTickHits.end(),
+                local.particleTickHits.begin(),
+                local.particleTickHits.end()
+            );
+            fusedTextHits.subChunkStateHits.insert(
+                fusedTextHits.subChunkStateHits.end(),
+                local.subChunkStateHits.begin(),
+                local.subChunkStateHits.end()
+            );
+        }
+        std::sort(
+            fusedTextHits.weatherCtorCalls.begin(),
+            fusedTextHits.weatherCtorCalls.end(),
+            [](auto const& a, auto const& b) {
+                return (a.second != b.second) ? (a.second < b.second) : (a.first < b.first);
+            }
+        );
+        std::sort(
+            fusedTextHits.weatherApplyHits.begin(),
+            fusedTextHits.weatherApplyHits.end(),
+            [](auto const& a, auto const& b) { return a.site < b.site; }
+        );
+        std::sort(fusedTextHits.dimTypePatHits.begin(), fusedTextHits.dimTypePatHits.end());
+        std::sort(fusedTextHits.particleTickHits.begin(), fusedTextHits.particleTickHits.end());
+        std::sort(fusedTextHits.subChunkStateHits.begin(), fusedTextHits.subChunkStateHits.end());
+    }
+
     // B0w) Dimension::mWeather and the Weather rain/lightning targets. Optional: a miss is a note.
     // The pointer is the `str` written right after the one call to the Weather constructor, whose VA
     // comes from that call; a store inside the constructor is not a candidate. The targets are the
@@ -5571,49 +5995,21 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     {
         auto const note = [&](std::string why) { out.notes.push_back("Dimension weather: " + std::move(why)); };
 
-        // The Weather constructor is the one short function that zeroes two of its own fields and
-        // reloads [this,#0x58] (its Level*) before returning. The Dimension constructor is its only
-        // caller, and the weather pointer is the `str` written right after that call. The Level*
-        // store inside the constructor is the object being built, so it is not a candidate.
-        auto const isWeatherCtor = [&](uintptr_t fn) -> bool {
-            auto const [sz, ins, cnt] = img.getFuncInsns(fn, 64u);
-            if (ins == nullptr || cnt < 48u || cnt > 64u || sz > 64u * 4u) return false;
-            bool     reloadsLevel = false;
-            unsigned zeroed       = 0;
-            bool     returned     = false;
-            for (size_t j = 0; j < cnt; ++j) {
-                if (ins[j] == kInsnRet) {
-                    returned = j >= 40u;
-                    break;
-                }
-                if (auto const ld = decLdrXUimm(ins[j]); ld && ld->off == 0x58) reloadsLevel = true;
-                if (auto const st = decStrWUimm(ins[j]); st && st->rt == 31) ++zeroed;
-            }
-            return returned && reloadsLevel && zeroed >= 2u;
-        };
-
         std::vector<uintptr_t> ctorVas;
-        if (img.textRange.start < img.textRange.end) {
-            auto const*  words = reinterpret_cast<uint32_t const*>(img.textRange.start);
-            size_t const n     = static_cast<size_t>((img.textRange.end - img.textRange.start) / 4u);
-            for (size_t i = 0; i < n; ++i) {
-                auto const call = decBBl(words[i], img.textRange.start + i * 4u);
-                if (!call || !call->isBl || !img.isText(call->target)) continue;
-                // The constructor is 58 instructions; reject every other target before decoding it.
-                if (img.funcSize(call->target) != 58u * 4u) continue;
-                if (isWeatherCtor(call->target)) ctorVas.push_back(call->target);
-            }
+        ctorVas.reserve(fusedTextHits.weatherCtorCalls.size());
+        for (auto const& [target, wordIdx] : fusedTextHits.weatherCtorCalls) {
+            (void)wordIdx;
+            ctorVas.push_back(target);
         }
         std::sort(ctorVas.begin(), ctorVas.end());
         ctorVas.erase(std::unique(ctorVas.begin(), ctorVas.end()), ctorVas.end());
 
         std::vector<int32_t> weatherOffs;
-        if (ctorVas.size() == 1u) {
+        if (ctorVas.size() == 1u && img.textRange.start < img.textRange.end) {
             auto const*  words = reinterpret_cast<uint32_t const*>(img.textRange.start);
             size_t const n     = static_cast<size_t>((img.textRange.end - img.textRange.start) / 4u);
-            for (size_t i = 0; i + 2u < n; ++i) {
-                auto const call = decBBl(words[i], img.textRange.start + i * 4u);
-                if (!call || !call->isBl || call->target != ctorVas[0]) continue;
+            for (auto const& [target, i] : fusedTextHits.weatherCtorCalls) {
+                if (target != ctorVas[0] || i + 2u >= n) continue;
                 auto const off = arm64decode::dimensionWeatherStore(words + i, 3u);
                 if (off) weatherOffs.push_back(*off);
             }
@@ -5634,36 +6030,10 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             std::vector<int32_t> foundOffs;
             uintptr_t            applyFn = 0;
             int                  applyN  = 0;
-            if (img.textRange.start < img.textRange.end) {
-                auto const*  words = reinterpret_cast<uint32_t const*>(img.textRange.start);
-                size_t const n     = static_cast<size_t>((img.textRange.end - img.textRange.start) / 4u);
-                for (size_t i = 0; i + 48u < n; ++i) {
-                    // cmp w8, #0xbb9
-                    if (words[i] != 0x712EE91Fu) continue;
-                    std::vector<int32_t> floatOffs;
-                    std::vector<int32_t> zeroOffs;
-                    for (size_t j = i; j < i + 96u && j < n; ++j) {
-                        if (auto const st = decStrSUimm(words[j]);
-                            st && st->rt == 0 && st->rn == 0 && st->off >= 0x20) {
-                            floatOffs.push_back(st->off);
-                        }
-                        if (auto const st = decStrWUimm(words[j]);
-                            st && st->rt == 31 && st->rn == 0 && st->off >= 0x20) {
-                            zeroOffs.push_back(st->off);
-                        }
-                        if (words[j] == kInsnRet && j > i + 40u) break;
-                    }
-                    std::sort(floatOffs.begin(), floatOffs.end());
-                    floatOffs.erase(std::unique(floatOffs.begin(), floatOffs.end()), floatOffs.end());
-                    std::sort(zeroOffs.begin(), zeroOffs.end());
-                    zeroOffs.erase(std::unique(zeroOffs.begin(), zeroOffs.end()), zeroOffs.end());
-                    if (floatOffs.size() == 2u && zeroOffs == floatOffs) {
-                        uintptr_t const site = img.textRange.start + i * 4u;
-                        if (applyFn == 0 || site - applyFn > 0x80u) ++applyN;
-                        applyFn   = site;
-                        foundOffs = floatOffs;
-                    }
-                }
+            for (auto const& hit : fusedTextHits.weatherApplyHits) {
+                if (applyFn == 0 || hit.site - applyFn > 0x80u) ++applyN;
+                applyFn   = hit.site;
+                foundOffs = hit.floatOffs;
             }
             if (applyN == 1) {
                 out.weatherRainTargetOff      = foundOffs[0];
@@ -5894,42 +6264,10 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     // The scale is a match only (the reader calls the function; it does not recompute the stride).
     // Missing the component aborts, so the caller probes the layout and skips the call until ready.
     {
-        // ldr x9, [x0, #0x10]; mov w10, #0x3816; movk w10, #0xaf99, lsl #16
-        static constexpr uint8_t kDimTypePat[12] = {
-            0x09,
-            0x08,
-            0x40,
-            0xF9,
-            0xCA,
-            0x02,
-            0x87,
-            0x52,
-            0x2A,
-            0xF3,
-            0xB5,
-            0x72,
-        };
         // ldr w0, [x8, x9, lsl #2]  (0xB8697900; Rm = x9, option = 011, S = 0)
-        constexpr uint32_t kLdrW0Indexed = 0xB8697900u;
-
-        std::vector<uintptr_t> hits;
-        if (img.textRange.start < img.textRange.end) {
-            auto const*  base = reinterpret_cast<uint8_t const*>(img.textRange.start);
-            size_t const len  = static_cast<size_t>(img.textRange.end - img.textRange.start);
-            if (len >= sizeof(kDimTypePat)) {
-                size_t pos = 0;
-                while (pos + sizeof(kDimTypePat) <= len) {
-                    void const* hit = std::memchr(base + pos, kDimTypePat[0], len - pos - sizeof(kDimTypePat) + 1u);
-                    if (!hit) break;
-                    size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
-                    if (std::memcmp(base + idx, kDimTypePat, sizeof(kDimTypePat)) == 0) {
-                        hits.push_back(img.textRange.start + idx);
-                    }
-                    pos = idx + 1u;
-                }
-            }
-        }
-        auto const reject = [&](std::string why) {
+        constexpr uint32_t            kLdrW0Indexed = 0xB8697900u;
+        std::vector<uintptr_t> const& hits          = fusedTextHits.dimTypePatHits;
+        auto const                    reject        = [&](std::string why) {
             out.notes.push_back("DimensionTypeComponent getter: " + std::move(why));
         };
         if (hits.size() != 1u) {
@@ -6223,27 +6561,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     // one-instruction `B` stub (steady_clock::now). A miss, or more than one containing function,
     // is a note and leaves the anchor unresolved.
     {
-        // ldrb w8,[x19,#0xa0]; tbz w8,#bit; ldr x8,[x19,#0xa8]; str x0,[x19,#0xa8]; sub x8,x0,x8.
-        // The tested bit differs (bit 4 on 26.6x, bit 0 on 1.26.52.3), so the tbz is checked loosely.
-        static constexpr uint32_t kLdrbFlag = 0x39428268u;
-        static constexpr uint32_t kLdrNow   = 0xF9405668u;
-        static constexpr uint32_t kStrNow   = 0xF9005660u;
-        static constexpr uint32_t kSubDelta = 0xCB080008u;
-        std::vector<uintptr_t>    hits;
-        if (img.textRange.start < img.textRange.end) {
-            auto const*  words = reinterpret_cast<uint32_t const*>(img.textRange.start);
-            size_t const n     = static_cast<size_t>((img.textRange.end - img.textRange.start) / 4u);
-            for (size_t i = 0; i + 4u < n; ++i) {
-                if (words[i] != kLdrbFlag || words[i + 2u] != kLdrNow || words[i + 3u] != kStrNow
-                    || words[i + 4u] != kSubDelta) {
-                    continue;
-                }
-                // tbz w8, #bit. The bit is 4 on 26.6x and 0 on 1.26.52.3, so only the register is fixed.
-                if ((words[i + 1u] & 0x7F000000u) != 0x36000000u || (words[i + 1u] & 0x1Fu) != 8u) continue;
-                hits.push_back(img.textRange.start + i * 4u);
-            }
-        }
-        std::set<uintptr_t> fns;
+        std::vector<uintptr_t> const& hits = fusedTextHits.particleTickHits;
+        std::set<uintptr_t>           fns;
         for (uintptr_t hit : hits) {
             if (hit < img.textRange.start + 4u) continue;
             auto const [prev, pCnt] = img.getInsns(hit - 4u, 1u);
@@ -6282,21 +6601,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     // the completion check's opening load: `ldr w0,[x0,#0x18]; ret; str w1,[x0,#0x18]; ret;
     // ldr w8,[x0,#0x18]`. A second copy, or none, is a note.
     {
-        static constexpr uint32_t kLdrW0 = 0xB9401800u;
-        static constexpr uint32_t kRet   = kInsnRet;
-        static constexpr uint32_t kStrW1 = 0xB9001801u;
-        static constexpr uint32_t kLdrW8 = 0xB9401808u;
-        std::vector<uintptr_t>    hits;
-        if (img.textRange.start < img.textRange.end) {
-            auto const*  words = reinterpret_cast<uint32_t const*>(img.textRange.start);
-            size_t const n     = static_cast<size_t>((img.textRange.end - img.textRange.start) / 4u);
-            for (size_t i = 0; i + 4u < n; ++i) {
-                if (words[i] == kLdrW0 && words[i + 1u] == kRet && words[i + 2u] == kStrW1 && words[i + 3u] == kRet
-                    && words[i + 4u] == kLdrW8) {
-                    hits.push_back(img.textRange.start + i * 4u);
-                }
-            }
-        }
+        std::vector<uintptr_t> const& hits = fusedTextHits.subChunkStateHits;
         if (hits.size() == 1u) {
             out.subChunkStateGetVa = hits[0];
             out.subChunkStateSetVa = hits[0] + 8u;
@@ -7248,7 +7553,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             addErr("StartMenuScreenController::tick (slot 3) invalid");
         }
 
-        auto const allMsc     = img.resolveAllVtables("25MinecraftScreenController");
+        auto const allMsc     = img.resolveAllVtables("25MinecraftScreenController", &exactCache);
         int64_t    bestNegOff = 0;
         for (auto const& c : allMsc) {
             if (c.offToTop < 0 && c.slots.size() <= 4u && (-c.offToTop) >= 0x400) {
@@ -7265,10 +7570,17 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
     }
 
+    auto const  wSubstrBatch    = img.findRodataCstrSubstrBatch({
+        {"LibraryDeeplinkListener12_launchWorld", 32u },
+        {"13MinecraftGame16_initOreUISystem",     128u},
+    });
+    auto const& launchWorldHits = wSubstrBatch[0];
+    auto const& oreUiHits       = wSubstrBatch[1];
+
     // W2) MinecraftScreenModel::startLocalServerAsync & LevelSettings ctor/dtor
     {
         uintptr_t launchLamFn = 0;
-        for (auto const& [va, ztsStr] : img.findRodataCstrSubstr("LibraryDeeplinkListener12_launchWorld", 32u)) {
+        for (auto const& [va, ztsStr] : launchWorldHits) {
             (void)va;
             if (ztsStr.find("__func") == std::string::npos) continue;
             for (auto const& cand : img.resolvePrimaryVtable(ztsStr)) {
@@ -7386,8 +7698,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
 
     // W3) IGameServerStartup secondary vtable on MinecraftGame
     {
-        auto const mgZtis   = img.findZtisExact("14IMinecraftGame");
-        auto const igssZtis = img.findZtisExact("18IGameServerStartup");
+        auto const mgZtis   = img.findZtisExact("14IMinecraftGame", &exactCache);
+        auto const igssZtis = img.findZtisExact("18IGameServerStartup", &exactCache);
         int64_t    igssOff  = -1;
         for (uintptr_t mgZti : mgZtis) {
             if (mgZti + 0x18u > img.relroRange.end) continue;
@@ -7408,7 +7720,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             if (igssOff >= 0) break;
         }
         if (igssOff >= 0) {
-            auto const allMg = img.resolveAllVtables("13MinecraftGame");
+            auto const allMg = img.resolveAllVtables("13MinecraftGame", &exactCache);
             for (auto const& c : allMg) {
                 if (c.offToTop == -igssOff && c.slots.size() >= 5u) {
                     out.mgGameServerStartupOff           = static_cast<int32_t>(igssOff);
@@ -7458,7 +7770,6 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             return s.size() >= suf.size() && s.substr(s.size() - suf.size()) == suf;
         };
 
-        auto const                    oreUiHits = img.findRodataCstrSubstr("13MinecraftGame16_initOreUISystem", 128u);
         std::vector<std::string_view> oreUiZtsQueries;
         oreUiZtsQueries.reserve(oreUiHits.size());
         for (auto const& [va, zts] : oreUiHits) {

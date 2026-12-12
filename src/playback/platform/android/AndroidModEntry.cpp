@@ -287,7 +287,6 @@ public:
         mEnabled.store(true, std::memory_order_release);
         mAlive = std::make_shared<std::atomic<bool>>(true);
         registerAvJniJavaVm();
-        exporting::startEncoderDetection();
 
         bool const runtimeOk     = AndroidGameRuntime::instance().initialize();
         bool const fmodHooksOk   = audio::hooks::install();
@@ -703,8 +702,16 @@ public:
             }
         );
 
-        auto const   st          = AndroidGameRuntime::instance().status();
-        size_t const replayCount = playback::io::ReplayLibrary::loadReplays().size();
+        auto const st          = AndroidGameRuntime::instance().status();
+        size_t     replayCount = 0;
+        {
+            std::error_code ec;
+            for (auto const& entry : std::filesystem::directory_iterator(mHost->dataDir() / "replays", ec)) {
+                if (entry.is_regular_file(ec) && entry.path().extension() == ".playback") {
+                    ++replayCount;
+                }
+            }
+        }
         ports::logInfo(
             "PLAYBACK_ANDROID_READY mod_dir={} anchors_resolved={} update_hooked={} level_tick_hooked={} "
             "packet_hooked={} msc_tick_hooked={} server_subtick_hooked={} create_packet_hooked={} "
@@ -749,6 +756,7 @@ public:
             mHost->cancelActiveFilePick();
         }
         mAutoPausedRecording.store(false, std::memory_order_release);
+        mEncoderDetectionStarted.store(false, std::memory_order_release);
         AndroidGameRuntime::instance().setSeekFreezeCallbacks({}, {});
         (void)editor::graphics::hookSeekFreeze(false);
         AndroidEglOverlay::instance().setSeekFreezeCaptureArmed(false);
@@ -849,6 +857,9 @@ private:
 
     void onRenderFrame(int surfaceW, int surfaceH, float dpiScale) {
         mRenderThreadIdHash.store(std::hash<std::thread::id>{}(std::this_thread::get_id()), std::memory_order_release);
+        if (!mEncoderDetectionStarted.exchange(true, std::memory_order_acq_rel)) {
+            exporting::startEncoderDetection();
+        }
 
         auto* editorController = mEditorRuntime.controller();
         auto* editorContext    = mEditorRuntime.context();
@@ -1001,6 +1012,7 @@ private:
     app::PlaybackUiHost                                       mUiHost;
     std::atomic<std::size_t>                                  mRenderThreadIdHash{0};
     std::atomic<bool>                                         mEnabled{false};
+    std::atomic<bool>                                         mEncoderDetectionStarted{false};
     std::shared_ptr<std::atomic<bool>>                        mAlive;
     std::atomic<bool>                                         mStudioPillEnabled{true};
     std::atomic<bool>                                         mNativeUiPackPresent{false};
