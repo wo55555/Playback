@@ -1,4 +1,4 @@
-﻿#include "ReplayWorldEnvHooks.h"
+#include "ReplayWorldEnvHooks.h"
 
 #include "playback/Playback.h"
 
@@ -6,6 +6,7 @@
 #include "ll/api/memory/Signature.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/client/game/ClientInstance.h"
+#include "mc/client/game/IClientInstance.h"
 #include "mc/client/gui/screens/ScreenContext.h"
 #include "mc/client/options/IOptionRegistry.h"
 #include "mc/client/player/LocalPlayer.h"
@@ -39,6 +40,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <variant>
 #include <vector>
@@ -62,6 +64,8 @@ std::atomic<uint32_t> gSolidSkyColor{0x00FF00};
 std::atomic<bool>     gSolidSkyApplied{false};
 std::atomic<uint8_t>  gSolidSkyReason{static_cast<uint8_t>(ReplaySkyInactiveReason::None)};
 std::atomic<uint8_t>  gSolidSkyBlocker{static_cast<uint8_t>(ReplaySkyInactiveReason::None)};
+std::atomic<bool>          gExportChunkFadeSkip{false};
+std::atomic<std::uint64_t> gRenderChunkProgressCounter{0};
 
 thread_local bool         tInTickRain        = false;
 thread_local Biome const* tRainFallbackBiome = nullptr;
@@ -461,6 +465,32 @@ void clearInstancedMeshDataBySig(void* instanced) {
     }
 }
 
+template <typename T>
+T const& sharedChunkField(void const* shared, std::size_t offset) noexcept {
+    return *reinterpret_cast<T const*>(static_cast<std::byte const*>(shared) + offset);
+}
+
+bool isChunkBuilding(void const* shared) noexcept {
+    // +0x04: mBuildState (0 = building).
+    return sharedChunkField<std::atomic<int>>(shared, 0x04).load(std::memory_order_acquire) == 0;
+}
+
+bool isVisibilityBuilding(void const* shared) noexcept {
+    // +0x20: mVisibilityBuildState (1 = building, 2 = building but dirty).
+    auto const state = sharedChunkField<std::atomic<int>>(shared, 0x20).load(std::memory_order_acquire);
+    return state == 1 || state == 2;
+}
+
+::RenderChunkGeometry* currentChunkGeometry(void const* shared) noexcept {
+    // +0x28: mCurrentRenderChunkGeometry.
+    return sharedChunkField<std::shared_ptr<::RenderChunkGeometry>>(shared, 0x28).get();
+}
+
+bool hasBuildingGeometry(void const* shared) noexcept {
+    // +0x40: mBuildingRenderChunkGeometry.
+    return sharedChunkField<std::shared_ptr<::RenderChunkGeometry>>(shared, 0x40) != nullptr;
+}
+
 bool evictStaleInstancedIfSharedEmpty(void* instanced) {
     if (instanced == nullptr) return false;
     auto const* const     bytes           = static_cast<std::uint8_t const*>(instanced);
@@ -468,10 +498,7 @@ bool evictStaleInstancedIfSharedEmpty(void* instanced) {
     auto const* const     shared          = *reinterpret_cast<void* const*>(bytes + 0x10);
     auto const* const     instGeom = *reinterpret_cast<::RenderChunkGeometry const* const*>(bytes + kInstGeomOffset);
     if (instGeom == nullptr) return false;
-    auto const* const sharedGeom =
-        shared != nullptr
-            ? *reinterpret_cast<::RenderChunkGeometry const* const*>(static_cast<std::uint8_t const*>(shared) + 0x28)
-            : nullptr;
+    auto const* const sharedGeom = shared != nullptr ? currentChunkGeometry(shared) : nullptr;
     if (sharedGeom == nullptr || !hasRenderableMesh(*sharedGeom)) {
         if (instGeom != sharedGeom || !isGeometryEmpty(*instGeom)) {
             clearInstancedMeshDataBySig(instanced);
@@ -518,10 +545,15 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     bool const active   = gActive.load(std::memory_order_acquire);
     bool const preEmpty = active && isBuiltMeshEmptyOrInvalid(builder, isBuilding);
+    float const preReadyTime = this->mReadyTime;
     origin(builder, bufferResourceService, isBuilding, renderMetadata, useSplitStream);
+    gRenderChunkProgressCounter.fetch_add(1, std::memory_order_relaxed);
     if (active && isBuilding && (preEmpty || isGeometryEmpty(*this))) {
         this->reset();
         evictEmptySubChunkInstances(*this->mPosition);
+    }
+    if (gExportChunkFadeSkip.load(std::memory_order_acquire) && preReadyTime == 0.0f && this->mReadyTime > 0.0f) {
+        this->mReadyTime = std::max(0.001f, this->mReadyTime - 60.0f);
     }
 }
 
@@ -536,6 +568,7 @@ LL_TYPE_STATIC_HOOK(
     void* instanced
 ) {
     bool const promoted = origin(instanced);
+    gRenderChunkProgressCounter.fetch_add(1, std::memory_order_relaxed);
     if (gActive.load(std::memory_order_acquire)) {
         evictStaleInstancedIfSharedEmpty(instanced);
     }
@@ -699,6 +732,70 @@ ReplaySkyStatus getReplaySkyStatus() noexcept {
 ReplaySkyInactiveReason getReplaySolidSkyBlocker() noexcept {
     if (!isReplaySolidSkyRendererSupported()) return ReplaySkyInactiveReason::Renderer;
     return static_cast<ReplaySkyInactiveReason>(gSolidSkyBlocker.load(std::memory_order_relaxed));
+}
+
+void setExportChunkFadeSkip(bool enabled) noexcept { gExportChunkFadeSkip.store(enabled, std::memory_order_release); }
+
+void snapLoadedRenderChunkFade(::IClientInstance* client, int dimensionId) noexcept {
+    if (!client) return;
+    auto* lr = client->getLevelRenderer();
+    if (!lr) return;
+    auto coord = lr->getRenderChunkCoordinator(DimensionType{dimensionId});
+    if (!coord) return;
+    for (auto const& [_, weak] : *coord->mRenderChunkSharedMap) {
+        auto sp = weak.lock();
+        if (!sp) continue;
+        if (isChunkBuilding(sp.get())) continue;
+        auto* geo = currentChunkGeometry(sp.get());
+        if (geo && geo->mFlags->test(static_cast<std::size_t>(::RenderChunkGeometry::Bit::Built))
+            && geo->mReadyTime > 0.0f) {
+            geo->mReadyTime = std::max(0.001f, geo->mReadyTime - 60.0f);
+        }
+    }
+}
+
+static uint64_t terrainQueueSize(::LevelRendererCamera const& camera) noexcept {
+    uint64_t total = 0;
+    for (auto const& row : camera.mTerrainChunkQueueSize) {
+        for (auto size : row) total += size;
+    }
+    return total;
+}
+
+ExportRenderChunkSettleSnapshot sampleExportRenderChunkSettle(::IClientInstance* client, int dimensionId) noexcept {
+    if (!client) return {};
+    auto* lr = client->getLevelRenderer();
+    if (!lr) return {};
+    auto coord = lr->getRenderChunkCoordinator(DimensionType{dimensionId});
+    if (!coord) return {};
+    ExportRenderChunkSettleSnapshot snap{};
+    snap.inFlight = coord->mVisibilityDirtyRenderChunkMap->size();
+    if (auto const& cam = lr->mLevelRendererPlayer; cam) {
+        if (cam->mViewAreaChanged) ++snap.inFlight;
+        snap.chunkQueueSize        = cam->mChunkQueueSize;
+        snap.terrainChunkQueueSize = terrainQueueSize(*cam);
+        snap.cullPending           = cam->mForceCulling || cam->mRecullWhenNotBusy || cam->mViewAreaChanged;
+    }
+    for (auto const& [_, weak] : *coord->mRenderChunkSharedMap) {
+        auto sp = weak.lock();
+        if (!sp) continue;
+        if (isVisibilityBuilding(sp.get()) || isChunkBuilding(sp.get()) || hasBuildingGeometry(sp.get())) {
+            ++snap.inFlight;
+        }
+        auto* geo = currentChunkGeometry(sp.get());
+        if (geo && geo->mFlags->test(static_cast<std::size_t>(::RenderChunkGeometry::Bit::Built))) {
+            ++snap.builtChunks;
+        }
+    }
+    return snap;
+}
+
+size_t countInFlightRenderChunks(::IClientInstance* client, int dimensionId) noexcept {
+    return sampleExportRenderChunkSettle(client, dimensionId).inFlight;
+}
+
+std::uint64_t getRenderChunkProgressCounter() noexcept {
+    return gRenderChunkProgressCounter.load(std::memory_order_relaxed);
 }
 
 } // namespace playback::visuals
