@@ -1,3 +1,4 @@
+#include "playback/audio/PreviewAudio.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
@@ -842,6 +843,29 @@ TEST(ReplayEngineTest, RuntimeBackendModePlaysBackAndForwardsEnvAndVisibility) {
     EXPECT_FALSE(replay.isActive());
     EXPECT_FALSE(replay.hasJoinedReplayWorld());
     EXPECT_GE(replayBackend.leaveWorldCalls, 1);
+}
+
+TEST(ReplayEngineTest, PreviewAudioHooksReflectStateAndResetClipMuteOnStop) {
+    audio::preview::resetState();
+
+    FakeReplayBackend replayBackend;
+    ReplayEngine      replay(replayBackend);
+
+    audio::preview::setVolume(0.35f);
+    audio::preview::setMuted(true);
+    EXPECT_NEAR(replay.previewAudioVolume(), 0.35f, 1e-5f);
+    EXPECT_TRUE(replay.isPreviewAudioMuted());
+
+    replay.setPreviewClipMuted(true);
+    EXPECT_TRUE(audio::preview::isClipMuted());
+
+    replay.stopExternalAudioPreview();
+    replay.requestStop();
+    EXPECT_FALSE(audio::preview::isClipMuted());
+    EXPECT_NEAR(replay.previewAudioVolume(), 0.35f, 1e-5f);
+    EXPECT_TRUE(replay.isPreviewAudioMuted());
+
+    audio::preview::resetState();
 }
 
 } // namespace

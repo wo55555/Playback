@@ -168,7 +168,20 @@ public:
     [[nodiscard]] bool replayHasServerResourcePacks() const noexcept override;
     [[nodiscard]] bool loadedWithServerResourcePacksDisabled() const noexcept override;
 
-    // ports::IReplaySession: Layout persistence hook
+    // ports::IReplaySession: Preview audio & layout persistence hook
+    void                setPreviewClipMuted(bool muted) noexcept override;
+    [[nodiscard]] float previewAudioVolume() const noexcept override;
+    [[nodiscard]] bool  isPreviewAudioMuted() const noexcept override;
+    void                updateExternalAudioPreview(
+                       state::editing::model::EditorStateExt const& project,
+                       long double                                  replayTick,
+                       bool                                         playing,
+                       bool                                         seeking,
+                       bool                                         exporting,
+                       float                                        masterVolume,
+                       bool                                         masterMuted
+                   ) override;
+    void stopExternalAudioPreview() override;
     void saveLayoutPreferences() override;
 
 private:

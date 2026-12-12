@@ -1,5 +1,7 @@
 #include "playback/core/replay/ReplayEngine.h"
 
+#include "playback/audio/ExternalAudioPreview.h"
+#include "playback/audio/PreviewAudio.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PlaybackArchiveReader.h"
 #include "playback/core/protocol/PacketIds.h"
@@ -235,6 +237,8 @@ ReplayEngine::ReplayEngine(ports::IGameRuntime& runtime)
 
 ReplayEngine::~ReplayEngine() {
     mActive.store(false, std::memory_order_release);
+    audio::external::stopPreview();
+    audio::preview::reset();
     std::lock_guard lock(mMutex);
     mDispatch.close();
 }
@@ -585,6 +589,9 @@ void ReplayEngine::requestStop() {
         clearSessionStateLocked();
     }
 
+    audio::external::stopPreview();
+    audio::preview::reset();
+
     if (mRuntime != nullptr) {
         mRuntime->clearCameraOverride();
         mRuntime->setThirdPerson(false);
@@ -789,6 +796,8 @@ void ReplayEngine::tickFrame(float dtSeconds) {
             }
         }
         if (worldDroppedToIdle) {
+            audio::external::stopPreview();
+            audio::preview::reset();
             if (mRuntime != nullptr) {
                 mRuntime->clearCameraOverride();
                 mRuntime->setThirdPerson(false);
@@ -808,6 +817,9 @@ void ReplayEngine::tickFrame(float dtSeconds) {
         }
         if (camOut.clearOverride && mRuntime != nullptr) {
             mRuntime->clearCameraOverride();
+        }
+        if (activeBeforeCheck || isActive()) {
+            audio::preview::update(isActive(), isPaused(), isSeekPending(), isExportActive());
         }
         return;
     }
@@ -949,6 +961,7 @@ void ReplayEngine::tickFrame(float dtSeconds) {
             keyframe::CameraRenderState{camOut.x, camOut.y, camOut.z, camOut.yaw, camOut.pitch, 0.0f, camOut.fov}
         );
     }
+    audio::preview::update(isActive(), isPaused(), isSeekPending(), isExportActive());
 }
 
 void ReplayEngine::setFullscreenNativeControl(bool enabled, bool suppressTimelinePreview) noexcept {
@@ -1709,6 +1722,26 @@ keyframe::CameraRenderState ReplayEngine::thirdPersonView(keyframe::CameraRender
 void ReplayEngine::publishCompatSnapshot() const {
     // Other mods read the compat snapshot on PC only for now. Android stores the shot and does not publish it.
 }
+
+void ReplayEngine::setPreviewClipMuted(bool muted) noexcept { audio::preview::setClipMuted(muted); }
+
+float ReplayEngine::previewAudioVolume() const noexcept { return audio::preview::volume(); }
+
+bool ReplayEngine::isPreviewAudioMuted() const noexcept { return audio::preview::isMuted(); }
+
+void ReplayEngine::updateExternalAudioPreview(
+    state::editing::model::EditorStateExt const& project,
+    long double                                  replayTick,
+    bool                                         playing,
+    bool                                         seeking,
+    bool                                         exporting,
+    float                                        masterVolume,
+    bool                                         masterMuted
+) {
+    audio::external::updatePreview(project, replayTick, playing, seeking, exporting, masterVolume, masterMuted);
+}
+
+void ReplayEngine::stopExternalAudioPreview() { audio::external::stopPreview(); }
 
 void ReplayEngine::saveLayoutPreferences() {
     SaveLayoutPreferencesFn fn;
