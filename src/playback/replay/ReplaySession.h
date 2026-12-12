@@ -40,6 +40,7 @@ class LevelChunk;
 class LevelChunkPacket;
 class Actor;
 class ClientInstance;
+class IClientInstance;
 class LegacyClientNetworkHandler;
 class MinecraftScreenModel;
 class Player;
@@ -334,6 +335,7 @@ private:
     bool                                        mObserverServerPositionDirty{};
     std::atomic<uint64_t>                       mObserverServerSyncEpoch{0};
     std::atomic<uint64_t>                       mObserverServerSyncSequence{0};
+    std::atomic<uint64_t>                       mObserverServerSyncCompletedSequence{0};
     std::optional<int>                          mReplayTime;
     bool                                        mRecordedDoDaylightCycle{true};
     bool                                        mInitialRecordedDoDaylightCycle{true};
@@ -721,6 +723,7 @@ private:
 
     // Align the server authority with the client so a paused replay isn't pulled back.
     void syncObserverServerPosition(::Vec3 const& feetPosition, ::Vec2 const& rotation);
+    void invalidateObserverServerSync() noexcept;
 
     [[nodiscard]] bool clearReplayObjectives();
 
@@ -786,8 +789,7 @@ private:
     // Game-thread snapshot of the actors the editor can pick, read by the UI under its own mutex.
     void refreshReplayEntityList();
     // Reads the followed actor's flags once per replay tick. snap drops the smoothed eye offset immediately.
-    void                                                updateReplaySubjectPosture(bool snap);
-    void                                                allowServerSubTicks(int count = 2) noexcept;
+    void                                                 updateReplaySubjectPosture(bool snap);
     [[nodiscard]] integration::CompatCameraResolveResult resolveEffectiveCompatCamera() const;
     [[nodiscard]] int64_t                                resolveFollowedActorRuntimeId(
         std::optional<std::string> const& subjectChoice
@@ -808,6 +810,8 @@ public:
     void tick();
 
     void updateControlPlane();
+
+    void allowServerSubTicks(int count = 2) noexcept;
 
     [[nodiscard]] bool isActive() const noexcept { return mActive.load(std::memory_order_acquire); }
     [[nodiscard]] bool isReadyForExport() const {
@@ -839,6 +843,15 @@ public:
     [[nodiscard]] bool chunkInjectionHoldsReplay() const;
 
     [[nodiscard]] Player* getReplayPlayer() const noexcept { return mReplayPlayer; }
+
+    [[nodiscard]] bool hasPendingObserverServerSync() const noexcept {
+        return mObserverServerSyncCompletedSequence.load(std::memory_order_acquire)
+             < mObserverServerSyncSequence.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] IClientInstance* getExportClientInstance() const noexcept;
+
+    [[nodiscard]] std::optional<int> getObserverDimensionId() const noexcept;
 
     // Something outside the replay rewrites the level clock between render passes; export pins it before each pass.
     void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt);

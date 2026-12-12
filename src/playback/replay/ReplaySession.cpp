@@ -1618,7 +1618,7 @@ void ReplaySession::clearReplayData() {
     mPendingObserverPark.reset();
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
-    mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+    invalidateObserverServerSync();
     mReplayTime.reset();
     mRecordedDoDaylightCycle        = true;
     mInitialRecordedDoDaylightCycle = true;
@@ -1798,7 +1798,7 @@ bool ReplaySession::setPaused(bool paused) {
     mObserverPreviewInRange = false;
     if (!paused) {
         mPausedPreviewPose.reset();
-        mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+        invalidateObserverServerSync();
         mObserverServerPositionDirty = false;
         mLastObserverServerSyncChunk.reset();
         resumePreviewClockFromFrozenPartial();
@@ -2507,6 +2507,16 @@ std::optional<int64_t> ReplaySession::resolveReplaySubjectRawId(std::string cons
     auto const id = resolveReplaySubjectId(choice);
     if (!id) return std::nullopt;
     return id->rawID;
+}
+
+IClientInstance* ReplaySession::getExportClientInstance() const noexcept {
+    auto client = ll::service::getClientInstance();
+    return client ? static_cast<IClientInstance*>(client.as_ptr()) : nullptr;
+}
+
+std::optional<int> ReplaySession::getObserverDimensionId() const noexcept {
+    if (!mActive || !mReplayWorldJoined || !mReplayPlayer) return std::nullopt;
+    return mReplayPlayer->getDimensionId().mValue;
 }
 
 void ReplaySession::refreshReplayEntityList() {
@@ -3271,6 +3281,14 @@ void ReplaySession::teleportReplayPlayer(Vec3 const& feetPosition, Vec2 const& r
     mObserverServerPositionDirty = true;
 }
 
+void ReplaySession::invalidateObserverServerSync() noexcept {
+    mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+    mObserverServerSyncCompletedSequence.store(
+        mObserverServerSyncSequence.load(std::memory_order_acquire),
+        std::memory_order_release
+    );
+}
+
 void ReplaySession::syncObserverServerPosition(Vec3 const& feetPosition, Vec2 const& rotation) {
     if (!mReplayPlayer || !mReplayWorldJoined || mPendingReplayDimension) return;
     mLastObserverServerSyncChunk   = ChunkPos{feetPosition.x, feetPosition.z};
@@ -3280,7 +3298,9 @@ void ReplaySession::syncObserverServerPosition(Vec3 const& feetPosition, Vec2 co
     auto const syncEpoch           = mObserverServerSyncEpoch.load(std::memory_order_acquire);
     auto*      syncEpochCounter    = &mObserverServerSyncEpoch;
     auto const syncSequence        = mObserverServerSyncSequence.fetch_add(1, std::memory_order_acq_rel) + 1;
+    auto*      allowedServerSubTicks    = &mAllowedServerSubTicks;
     auto*      syncSequenceCounter = &mObserverServerSyncSequence;
+    auto*      completedSequenceCounter = &mObserverServerSyncCompletedSequence;
     Vec3 const serverPosition{feetPosition.x, feetPosition.y - kServerEyeHeight, feetPosition.z};
     mObserverServerPositionDirty = false;
     allowServerSubTicks(2);
@@ -3292,20 +3312,53 @@ void ReplaySession::syncObserverServerPosition(Vec3 const& feetPosition, Vec2 co
                                                             syncEpoch,
                                                             syncEpochCounter,
                                                             syncSequence,
-                                                            syncSequenceCounter] {
+                                                            syncSequenceCounter,
+                                                            completedSequenceCounter,
+                                                            allowedServerSubTicks] {
+        auto advanceCompleted = [syncSequence, completedSequenceCounter] {
+            auto observed = completedSequenceCounter->load(std::memory_order_acquire);
+            while (observed < syncSequence
+                   && !completedSequenceCounter->compare_exchange_weak(
+                       observed,
+                       syncSequence,
+                       std::memory_order_acq_rel,
+                       std::memory_order_acquire
+                   )) {}
+        };
+        auto markCompletedIfCurrent = [syncSequence, syncSequenceCounter, &advanceCompleted] {
+            if (syncSequenceCounter->load(std::memory_order_acquire) == syncSequence) {
+                advanceCompleted();
+            }
+        };
         if (syncEpochCounter->load(std::memory_order_acquire) != syncEpoch
             || syncSequenceCounter->load(std::memory_order_acquire) != syncSequence) {
+            markCompletedIfCurrent();
             return;
         }
         auto level = ll::service::getLevel();
-        if (!level || level->getLevelId() != replayLevelId) return;
+        if (!level || level->getLevelId() != replayLevelId) {
+            markCompletedIfCurrent();
+            return;
+        }
         auto* player = level->getPlayer(playerUuid);
-        if (!player) return;
+        if (!player) {
+            markCompletedIfCurrent();
+            return;
+        }
         if (syncEpochCounter->load(std::memory_order_acquire) != syncEpoch
             || syncSequenceCounter->load(std::memory_order_acquire) != syncSequence) {
+            markCompletedIfCurrent();
             return;
         }
         player->teleport(serverPosition, dimension, rotation);
+        // The server may have consumed the initial allowance while this task was queued.
+        if (syncEpochCounter->load(std::memory_order_acquire) == syncEpoch) {
+            int current = allowedServerSubTicks->load(std::memory_order_acquire);
+            while (current < 2
+                   && !allowedServerSubTicks
+                           ->compare_exchange_weak(current, 2, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+        }
+        advanceCompleted();
     });
 }
 
@@ -3528,7 +3581,7 @@ bool ReplaySession::beginExportTimeline(int startTick) {
     mExportTargetTick          = startTick;
     mExportForceSnapshotOnSeek = true;
     mExportTimelinePhase       = ReplayExportTimelinePhase::Initializing;
-    mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+    invalidateObserverServerSync();
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
     publishCompatSnapshot();
@@ -3551,7 +3604,7 @@ bool ReplaySession::beginExportCutSeek(int targetTick, bool forceSnapshot) {
     mExportTargetTick          = targetTick;
     mExportForceSnapshotOnSeek = forceSnapshot;
     mExportTimelinePhase       = ReplayExportTimelinePhase::Initializing;
-    mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+    invalidateObserverServerSync();
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
     publishCompatSnapshot();
@@ -3699,7 +3752,7 @@ void ReplaySession::endExportTimeline() {
     mResumeAfterFreezeSeek = false;
     mPreviewPlayheadTick   = mCurrentTick;
     if (wasActive) {
-        mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+        invalidateObserverServerSync();
         mObserverServerPositionDirty = false;
         mLastObserverServerSyncChunk.reset();
         if (mReplayPlayer && mReplayWorldJoined) {
@@ -3913,7 +3966,7 @@ void ReplaySession::finishSeek() {
         mIsPaused               = false;
         mObserverPreviewInRange = false;
         mPausedPreviewPose.reset();
-        mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+        invalidateObserverServerSync();
         mObserverServerPositionDirty = false;
         mLastObserverServerSyncChunk.reset();
         if (mReplayPlayer && mReplayWorldJoined) {
@@ -5790,7 +5843,7 @@ bool ReplaySession::ensureReplayDimension(
     auto const generation      = mDimensionTransitionGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     request->generation        = generation;
     auto* generationCounter    = &mDimensionTransitionGeneration;
-    mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+    invalidateObserverServerSync();
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
     mObserverPreviewInRange = false;
