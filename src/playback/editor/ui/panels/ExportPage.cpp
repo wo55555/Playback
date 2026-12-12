@@ -18,6 +18,7 @@
 #include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/utils/ShellUtils.h"
+#include "playback/utils/TimeUtils.h"
 
 #include "imgui.h"
 
@@ -62,13 +63,8 @@ float gRowStartX = 0.0f;
 }
 
 std::chrono::year_month_day today() {
-    std::time_t const now = std::time(nullptr);
-    std::tm           local{};
-#if defined(_WIN32)
-    localtime_s(&local, &now);
-#else
-    localtime_r(&now, &local);
-#endif
+    std::time_t const now   = std::time(nullptr);
+    std::tm const     local = playback::utils::localTime(now);
     return std::chrono::year_month_day{
         std::chrono::year{local.tm_year + 1900},
         std::chrono::month{static_cast<unsigned>(local.tm_mon + 1)},

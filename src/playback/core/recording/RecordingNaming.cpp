@@ -1,5 +1,7 @@
 #include "playback/core/recording/RecordingNaming.h"
 
+#include "playback/utils/TimeUtils.h"
+
 #include <uuid.h>
 
 #include <chrono>
@@ -28,12 +30,7 @@ namespace {
 
 std::string formatTimestampName() {
     auto const now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-    std::tm    tm{};
-#if defined(_MSC_VER)
-    localtime_s(&tm, &now);
-#else
-    localtime_r(&now, &tm);
-#endif
+    auto const         tm  = playback::utils::localTime(now);
     std::ostringstream oss;
     oss << std::put_time(&tm, "%Y-%m-%dT%H-%M-%S");
     return oss.str();
