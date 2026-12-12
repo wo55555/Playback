@@ -6,6 +6,8 @@
 #include "playback/audio/ExternalAudioMixer.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 
+#include <algorithm>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <utility>
@@ -234,6 +236,16 @@ public:
         if (mSources.setExportThrottlingDisabled) mSources.setExportThrottlingDisabled(false);
     }
 
+    [[nodiscard]] bool hasRenderSizeHook() const noexcept { return static_cast<bool>(mSources.configureRenderSize); }
+
+    [[nodiscard]] bool configureRenderSize(uint32_t width, uint32_t height) {
+        return mSources.configureRenderSize ? mSources.configureRenderSize(width, height) : false;
+    }
+
+    void restoreRenderSize() {
+        if (mSources.restoreRenderSize) mSources.restoreRenderSize();
+    }
+
     [[nodiscard]] SoftwareOfflineRenderSources const& sources() const noexcept { return mSources; }
 
     [[nodiscard]] visuals::IExportFrameCapture* capture() const noexcept { return mSources.capture; }
@@ -278,14 +290,37 @@ class SoftwareFrameExecutor final : public IOfflineRenderFrameExecutor {
 public:
     explicit SoftwareFrameExecutor(std::shared_ptr<SoftwareOfflineRenderState> state) : mState(std::move(state)) {}
 
+    ~SoftwareFrameExecutor() override { close(); }
+
     [[nodiscard]] bool open(
         ExportSettings const& settings,
         state::editing::model::EditorStateExt const&,
         std::optional<std::string>
     ) override {
         close();
-        mRenderWidth  = settings.resolutionX;
-        mRenderHeight = settings.resolutionY;
+        uint32_t const ssaa = std::max<uint32_t>(settings.ssaa, 1u);
+        if (settings.resolutionX > 0 && settings.resolutionY > 0) {
+            uint64_t const renderW = static_cast<uint64_t>(settings.resolutionX) * ssaa;
+            uint64_t const renderH = static_cast<uint64_t>(settings.resolutionY) * ssaa;
+            if (renderW > MaxExportResolution || renderH > MaxExportResolution
+                || renderW > static_cast<uint64_t>(std::numeric_limits<int>::max())
+                || renderH > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                mMessage = "Export render resolution exceeds supported limits";
+                return false;
+            }
+            if (mState && mState->hasRenderSizeHook()) {
+                if (!mState->configureRenderSize(static_cast<uint32_t>(renderW), static_cast<uint32_t>(renderH))) {
+                    mMessage = "Failed to configure export render resolution";
+                    return false;
+                }
+                mRenderSizeChanged = true;
+            }
+            mRenderWidth  = static_cast<uint32_t>(renderW);
+            mRenderHeight = static_cast<uint32_t>(renderH);
+        } else {
+            mRenderWidth  = 0;
+            mRenderHeight = 0;
+        }
         mExtraRenders = settings.extraRenders;
         mOpen         = true;
         if (mState) mState->onExecutorOpen();
@@ -298,6 +333,10 @@ public:
         mExtraRenders      = 0;
         mPendingTicket.reset();
         mMessage.clear();
+        if (mRenderSizeChanged && mState) mState->restoreRenderSize();
+        mRenderSizeChanged = false;
+        mRenderWidth       = 0;
+        mRenderHeight      = 0;
         if (wasOpen && mState) mState->onExecutorClose();
     }
 
@@ -337,7 +376,7 @@ public:
     [[nodiscard]] uint32_t extraRenders() const override { return mExtraRenders; }
 
     [[nodiscard]] OfflineRenderFrameExecutorStatus status() const override {
-        return {mOpen, false, mOpen, mRenderWidth, mRenderHeight, mMessage};
+        return {mOpen, mRenderSizeChanged, mOpen, mRenderWidth, mRenderHeight, mMessage};
     }
     [[nodiscard]] bool isUiStable() const override { return mOpen; }
     bool               forceFinishDimensionLoading() const override { return false; }
@@ -354,6 +393,7 @@ private:
     uint32_t                                    mRenderHeight{};
     uint32_t                                    mExtraRenders{};
     bool                                        mOpen{};
+    bool                                        mRenderSizeChanged{};
     std::string                                 mMessage;
 };
 

@@ -53,6 +53,12 @@ struct SoftwareOfflineRenderSources {
     std::function<void(bool)>                                setExportThrottlingDisabled;
     std::function<void(bool)>                                setSubjectHidden;
     std::function<void(bool)>                                setSubjectThirdPerson;
+
+    // Optional render-size hooks. When resolutionX > 0 and resolutionY > 0, configureRenderSize receives the
+    // supersampled (resolutionX * ssaa, resolutionY * ssaa) dimensions on open(). restoreRenderSize is always
+    // invoked on close() when render size was configured.
+    std::function<bool(uint32_t width, uint32_t height)> configureRenderSize;
+    std::function<void()>                                restoreRenderSize;
 };
 
 // Clock publish returns Published. wasSampleApplied becomes true once presentedFrameCount advances past the count

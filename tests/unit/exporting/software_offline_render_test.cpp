@@ -698,5 +698,130 @@ TEST(SoftwareOfflineRenderTest, PublishResetsSubjectFlagsWhenCameraSampleIsMissi
     keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Export, timeline);
 }
 
+TEST(SoftwareOfflineRenderTest, ExecutorConfiguresSupersampledRenderSizeAndRestoresOnCloseAndDtor) {
+    uint32_t configuredW{};
+    uint32_t configuredH{};
+    int      configureCalls{};
+    int      restoreCalls{};
+
+    SoftwareOfflineRenderSources sources;
+    sources.configureRenderSize = [&](uint32_t width, uint32_t height) {
+        ++configureCalls;
+        configuredW = width;
+        configuredH = height;
+        return true;
+    };
+    sources.restoreRenderSize = [&] { ++restoreCalls; };
+
+    ExportSettings settings;
+    settings.resolutionX = 1280;
+    settings.resolutionY = 720;
+    settings.ssaa        = 2;
+    state::editing::model::EditorStateExt project;
+
+    {
+        auto executor = makeSoftwareFrameExecutor(sources);
+        ASSERT_TRUE(executor->open(settings, project));
+        EXPECT_EQ(configureCalls, 1);
+        EXPECT_EQ(configuredW, 2560u);
+        EXPECT_EQ(configuredH, 1440u);
+
+        auto const st = executor->status();
+        EXPECT_TRUE(st.open);
+        EXPECT_TRUE(st.renderSizeChanged);
+        EXPECT_EQ(st.renderWidth, 2560u);
+        EXPECT_EQ(st.renderHeight, 1440u);
+
+        executor->close();
+        EXPECT_EQ(restoreCalls, 1);
+        EXPECT_FALSE(executor->status().renderSizeChanged);
+        EXPECT_EQ(executor->status().renderWidth, 0u);
+        EXPECT_EQ(executor->status().renderHeight, 0u);
+    }
+    EXPECT_EQ(restoreCalls, 1);
+
+    {
+        auto executor = makeSoftwareFrameExecutor(sources);
+        ASSERT_TRUE(executor->open(settings, project));
+    }
+    EXPECT_EQ(restoreCalls, 2);
+}
+
+TEST(SoftwareOfflineRenderTest, ExecutorOpenFailsWhenConfigureRenderSizeReturnsFalse) {
+    int restoreCalls{};
+
+    SoftwareOfflineRenderSources sources;
+    sources.configureRenderSize = [](uint32_t, uint32_t) { return false; };
+    sources.restoreRenderSize   = [&] { ++restoreCalls; };
+
+    auto           executor = makeSoftwareFrameExecutor(sources);
+    ExportSettings settings;
+    settings.resolutionX = 1280;
+    settings.resolutionY = 720;
+    settings.ssaa        = 2;
+    state::editing::model::EditorStateExt project;
+
+    EXPECT_FALSE(executor->open(settings, project));
+    auto const st = executor->status();
+    EXPECT_FALSE(st.open);
+    EXPECT_FALSE(st.renderSizeChanged);
+    EXPECT_FALSE(st.message.empty());
+    EXPECT_EQ(restoreCalls, 0);
+}
+
+TEST(SoftwareOfflineRenderTest, ExecutorOpenFailsWhenSupersampledResolutionExceedsMax) {
+    int configureCalls{};
+
+    SoftwareOfflineRenderSources sources;
+    sources.configureRenderSize = [&](uint32_t, uint32_t) {
+        ++configureCalls;
+        return true;
+    };
+
+    auto           executor = makeSoftwareFrameExecutor(sources);
+    ExportSettings settings;
+    settings.resolutionX = MaxExportResolution;
+    settings.resolutionY = 1080;
+    settings.ssaa        = 2;
+    state::editing::model::EditorStateExt project;
+
+    EXPECT_FALSE(executor->open(settings, project));
+    auto const st = executor->status();
+    EXPECT_FALSE(st.open);
+    EXPECT_FALSE(st.renderSizeChanged);
+    EXPECT_FALSE(st.message.empty());
+    EXPECT_EQ(configureCalls, 0);
+}
+
+TEST(SoftwareOfflineRenderTest, ExecutorOpenSkipsConfigureRenderSizeForZeroResolution) {
+    int configureCalls{};
+    int restoreCalls{};
+
+    SoftwareOfflineRenderSources sources;
+    sources.configureRenderSize = [&](uint32_t, uint32_t) {
+        ++configureCalls;
+        return true;
+    };
+    sources.restoreRenderSize = [&] { ++restoreCalls; };
+
+    auto           executor = makeSoftwareFrameExecutor(sources);
+    ExportSettings settings;
+    settings.resolutionX = 0;
+    settings.resolutionY = 0;
+    settings.ssaa        = 2;
+    state::editing::model::EditorStateExt project;
+
+    ASSERT_TRUE(executor->open(settings, project));
+    auto const st = executor->status();
+    EXPECT_TRUE(st.open);
+    EXPECT_FALSE(st.renderSizeChanged);
+    EXPECT_EQ(st.renderWidth, 0u);
+    EXPECT_EQ(st.renderHeight, 0u);
+    EXPECT_EQ(configureCalls, 0);
+
+    executor->close();
+    EXPECT_EQ(restoreCalls, 0);
+}
+
 } // namespace
 } // namespace playback::exporting

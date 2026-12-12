@@ -24,6 +24,43 @@ void copyPacked(std::vector<std::byte>& destination, std::vector<uint8_t> const&
     std::memcpy(destination.data(), source.data(), bytes);
 }
 
+void boxDownsampleRgba(
+    uint8_t const* source,
+    uint32_t       srcWidth,
+    uint32_t       downsample,
+    uint8_t*       destination,
+    uint32_t       outWidth,
+    uint32_t       outHeight
+) noexcept {
+    uint64_t const blockPixels = static_cast<uint64_t>(downsample) * downsample;
+    uint64_t const half        = blockPixels / 2u;
+    size_t const   srcRowPitch = static_cast<size_t>(srcWidth) * 4;
+
+    for (uint32_t y = 0; y < outHeight; ++y) {
+        auto* out = destination + static_cast<size_t>(y) * outWidth * 4;
+        for (uint32_t x = 0; x < outWidth; ++x, out += 4) {
+            uint64_t sumR = 0;
+            uint64_t sumG = 0;
+            uint64_t sumB = 0;
+            uint64_t sumA = 0;
+            for (uint32_t dy = 0; dy < downsample; ++dy) {
+                auto const* row = source + (static_cast<size_t>(y) * downsample + dy) * srcRowPitch
+                                + static_cast<size_t>(x) * downsample * 4;
+                for (uint32_t dx = 0; dx < downsample; ++dx, row += 4) {
+                    sumR += row[0];
+                    sumG += row[1];
+                    sumB += row[2];
+                    sumA += row[3];
+                }
+            }
+            out[0] = static_cast<uint8_t>((sumR + half) / blockPixels);
+            out[1] = static_cast<uint8_t>((sumG + half) / blockPixels);
+            out[2] = static_cast<uint8_t>((sumB + half) / blockPixels);
+            out[3] = static_cast<uint8_t>((sumA + half) / blockPixels);
+        }
+    }
+}
+
 } // namespace
 
 PixelSourceExportCapture::PixelSourceExportCapture(ExportPixelSource readPixels, FramePixelBufferPool* pool)
@@ -102,16 +139,21 @@ void PixelSourceExportCapture::onFrameReady() {
     auto capture = mFrameTap.beginCapture();
     if (!capture) return;
 
-    bool const    keyed = alphaKey.has_value() && downsample >= 2;
+    bool const canDownsample = downsample >= 2 && width >= downsample && height >= downsample
+                            && (width % downsample) == 0 && (height % downsample) == 0;
+    uint32_t const outWidth    = canDownsample ? (width / downsample) : width;
+    uint32_t const outHeight   = canDownsample ? (height / downsample) : height;
+    uint32_t const outRowPitch = outWidth * 4;
+    uint64_t const outBytes    = static_cast<uint64_t>(outRowPitch) * outHeight;
+
     CapturedFrame frame;
-    frame.width       = width;
-    frame.height      = height;
-    frame.rowPitch    = width * 4;
+    frame.width       = outWidth;
+    frame.height      = outHeight;
+    frame.rowPitch    = outRowPitch;
     frame.pixelFormat = FramePixelFormat::Rgba8;
     frame.colorSpace  = FrameColorSpace::SdrSrgb;
-    frame.alphaKeyed  = keyed;
-    frame.pixels      = mPool->acquire(static_cast<size_t>(bytes));
-    if (keyed) {
+    frame.pixels      = mPool->acquire(static_cast<size_t>(outBytes));
+    if (canDownsample && alphaKey.has_value()) {
         exporting::keyDownsampleRows(
             rgba.data(),
             width,
@@ -120,13 +162,25 @@ void PixelSourceExportCapture::onFrameReady() {
             false,
             *alphaKey,
             reinterpret_cast<uint8_t*>(frame.pixels.data()),
-            width,
-            height,
+            outWidth,
+            outHeight,
             0,
-            height
+            outHeight
         );
+        frame.alphaKeyed = true;
+    } else if (canDownsample) {
+        boxDownsampleRgba(
+            rgba.data(),
+            width,
+            downsample,
+            reinterpret_cast<uint8_t*>(frame.pixels.data()),
+            outWidth,
+            outHeight
+        );
+        frame.alphaKeyed = false;
     } else {
         copyPacked(frame.pixels, rgba, static_cast<size_t>(bytes));
+        frame.alphaKeyed = false;
     }
     mFrameTap.complete(*capture, std::move(frame));
 }
