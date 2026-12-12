@@ -18,6 +18,14 @@ namespace {
 
 namespace export_layout = editor::ui::export_layout;
 
+std::filesystem::path androidTestExportRoot() {
+#ifdef _WIN32
+    return std::filesystem::path("D:\\") / "android" / "data" / "exports";
+#else
+    return std::filesystem::path("/android/data/exports");
+#endif
+}
+
 EncoderCapabilities makeSoftwareOnlyCaps() {
     EncoderCapabilities caps;
     for (char const* name : {"libx264", "libx265", "libsvtav1", "libvpx-vp9", "prores_ks", "gif", "png"}) {
@@ -648,7 +656,7 @@ TEST(ExportPageModelTest, TraitOffKeepsExplicitResolution) {
 
 TEST(ExportPageModelTest, AndroidRootReplacesDefaultOutputDirectory) {
     ExportSettings              settings;
-    std::filesystem::path const root = std::filesystem::path("D:\\") / "android" / "data" / "exports";
+    std::filesystem::path const root = androidTestExportRoot();
     applyDefaultOutputDirectory(settings, root);
     EXPECT_EQ(settings.outputDirectory, root);
     EXPECT_TRUE(settings.outputDirectory.is_absolute());
@@ -665,13 +673,13 @@ TEST(ExportPageModelTest, EmptyRootKeepsDefaultOutputDirectory) {
 TEST(ExportPageModelTest, UserChosenDirectoryIsPreserved) {
     ExportSettings settings;
     settings.outputDirectory = std::filesystem::path("chosen") / "exports";
-    applyDefaultOutputDirectory(settings, std::filesystem::path("D:\\") / "android" / "data" / "exports");
+    applyDefaultOutputDirectory(settings, androidTestExportRoot());
     EXPECT_EQ(settings.outputDirectory, std::filesystem::path("chosen") / "exports");
 }
 
 TEST(ExportPageModelTest, PresetChangeDoesNotAlterOutputDirectory) {
     ExportPageState             state;
-    std::filesystem::path const root = std::filesystem::path("D:\\") / "android" / "data" / "exports";
+    std::filesystem::path const root = androidTestExportRoot();
     applyDefaultOutputDirectory(state.settings, root);
     EXPECT_EQ(state.settings.outputDirectory, root);
 

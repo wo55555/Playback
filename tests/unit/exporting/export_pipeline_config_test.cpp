@@ -5,6 +5,7 @@
 #include "playback/exporting/ExportNormalize.h"
 #include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/ExportSummary.h"
+#include "playback/media/AvSupport.h"
 
 #include <algorithm>
 #include <chrono>
@@ -626,6 +627,11 @@ TEST(EncoderCatalogTest, OffersEverySoftwareEncoderWhenNoProbeResultExists) {
           ExportVideoCodec::Png}) {
         char const* const name = encoderNameFor(codec, ExportEncoderBackend::Software);
         ASSERT_NE(name, nullptr);
+        bool const expected = (codec == ExportVideoCodec::Png) || playback::media::hasAvEncoder(name);
+        EXPECT_EQ(detected->has(name), expected) << name;
+        EXPECT_EQ(fallback.has(name), expected) << name;
+    }
+    for (char const* const name : {"libx264", "libvpx-vp9", "prores_ks", "gif", "png"}) {
         EXPECT_TRUE(detected->has(name)) << name;
         EXPECT_TRUE(fallback.has(name)) << name;
     }

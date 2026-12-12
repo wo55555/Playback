@@ -28,6 +28,14 @@
 namespace playback::exporting {
 namespace {
 
+std::filesystem::path androidTestExportRoot() {
+#ifdef _WIN32
+    return std::filesystem::path("D:\\") / "android" / "data" / "exports";
+#else
+    return std::filesystem::path("/android/data/exports");
+#endif
+}
+
 EncoderCapabilities softwareH264Capabilities() {
     EncoderCapabilities caps;
     caps.encoders.insert("libx264");
@@ -256,7 +264,7 @@ TEST(ExportPlanCompilerTest, CompilesPngAndVideoPlansWithCapabilityProbes) {
     EXPECT_EQ(pngResult.plan->settings.frameRate, (FrameRate{30, 1}));
 
     ExportSettings absoluteSettings  = pngSettings;
-    absoluteSettings.outputDirectory = std::filesystem::path("D:\\") / "android" / "data" / "exports";
+    absoluteSettings.outputDirectory = androidTestExportRoot();
     absoluteSettings.outputName      = "android-seq";
     EXPECT_EQ(
         buildExportOutputPath(absoluteSettings),
