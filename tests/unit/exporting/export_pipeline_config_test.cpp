@@ -408,7 +408,7 @@ TEST(EncoderCatalogTest, ReturnsValidationErrorForUnsupportedCodecCombinations) 
     proresAlphaInMp4.transparentBackground = true;
     EXPECT_EQ(validate(proresAlphaInMp4, all), (std::vector<I>{I::IncompatibleCodec, I::AlphaUnsupported}));
 
-    // A PNG sequence never needs ffmpeg.exe, so an empty encoder list is fine.
+    // A PNG sequence never needs libavcodec / FFmpeg libraries, so an empty encoder list is fine.
     ExportSettings png;
     png.container             = ExportContainer::PngSequence;
     png.videoCodec            = ExportVideoCodec::Png;

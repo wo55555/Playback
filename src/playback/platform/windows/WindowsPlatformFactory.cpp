@@ -7,7 +7,6 @@
 #include "playback/platform/windows/WindowsFmodGainStage.h"
 #include "playback/platform/windows/WindowsPlatformHost.h"
 #include "playback/platform/windows/WindowsProcessIdentity.h"
-#include "playback/platform/windows/WindowsProcessRunner.h"
 #include "playback/platform/windows/WindowsReplaySessionAdapter.h"
 #include "playback/platform/windows/WindowsWaveOutAudioOutput.h"
 
@@ -20,7 +19,6 @@ PlatformBundle createPlatformBundle(Playback& owner) {
     bundle.host                = std::make_unique<windows::WindowsPlatformHost>(owner);
     windows::preloadBundledFfmpegDlls(bundle.host->modDir());
     bundle.zipArchive          = std::make_unique<io::LibzipArchive>();
-    bundle.processRunner       = std::make_unique<windows::WindowsProcessRunner>();
     bundle.processIdentity     = std::make_unique<windows::WindowsProcessIdentity>();
     bundle.pcmAudioOutput      = std::make_unique<windows::WindowsWaveOutAudioOutput>();
     bundle.gameAudioGainStage  = std::make_unique<windows::WindowsFmodGainStage>();

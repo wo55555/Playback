@@ -11,7 +11,7 @@
 
 namespace playback::exporting {
 
-// FFmpeg encoder names that passed the runtime check of the bundled ffmpeg.exe.
+// FFmpeg encoder names that passed the runtime check of the in-process libavcodec libraries.
 struct EncoderCapabilities {
     std::set<std::string> encoders;
 

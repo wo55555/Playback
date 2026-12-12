@@ -24,7 +24,6 @@
 #include "playback/ports/PcmAudioOutput.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ProcessIdentity.h"
-#include "playback/ports/ProcessRunner.h"
 #include "playback/ports/ZipArchive.h"
 #include "playback/profiles/TargetProfile.h"
 #include "playback/record/ChunkMutationBarrier.h"
@@ -93,9 +92,6 @@ void registerPlatformPorts(platform::PlatformBundle const& bundle) {
     if (bundle.zipArchive) {
         ports::setZipArchive(bundle.zipArchive.get());
     }
-    if (bundle.processRunner && ports::tryProcessRunner() != bundle.processRunner.get()) {
-        ports::setProcessRunner(bundle.processRunner.get());
-    }
     if (bundle.processIdentity && ports::tryProcessIdentity() != bundle.processIdentity.get()) {
         ports::setProcessIdentity(bundle.processIdentity.get());
     }
@@ -116,9 +112,6 @@ void unregisterPlatformPorts(platform::PlatformBundle const& bundle) {
     }
     if (bundle.processIdentity && ports::tryProcessIdentity() == bundle.processIdentity.get()) {
         ports::setProcessIdentity(nullptr);
-    }
-    if (bundle.processRunner && ports::tryProcessRunner() == bundle.processRunner.get()) {
-        ports::setProcessRunner(nullptr);
     }
     if (bundle.zipArchive) {
         ports::setZipArchive(nullptr);
@@ -227,7 +220,6 @@ bool PlaybackApp::hook() {
     if (!editor::graphics::hookSeekFreeze(true)) {
         ports::logWarn("Unable to install the seek freeze hook; seeks will show catch-up frames");
     }
-    audio::external::setFfmpegSearchDirectory(ports::platformHost().modDir());
     if (audio::hooks::install()) {
         (void)audio::exportcap::install();
     }

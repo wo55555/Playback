@@ -113,7 +113,7 @@ Playback publishes a single universal Android ARM64 package, `playback-android-0
    - **Back-button dismissal** — Pressing Android's system Back button dismisses open menus, popups, and drawers step-by-step before exiting.
 
 > [!NOTE]
-> Android exports a **PNG sequence** at the native surface size, with silent audio. MP4 (and other video containers) and external audio are not available yet: those need the bundled FFmpeg executable, which ships only with the Windows build. Recording, replay playback, and touch-first camera/timeline editing work on Android.
+> Android supports in-process offline video and audio export alongside recording, replay playback, and touch-first camera/timeline editing.
 
 ## Record
 
@@ -188,7 +188,7 @@ The inspector's **World** page controls what is rendered in both preview and exp
 
 Keyboard input belongs to the editor while it is open. Hold the left mouse button over the game viewport to drive the observer camera; shortcuts pause while it is held.
 
-## Experimental Video Export (Windows)
+## Experimental Video Export
 
 Open the inspector's **Export** tab (or press `Ctrl+E`, choose **File > Export...**, or trigger a clip/scene export action). Settings live directly in the inspector **Export** page, and the progress view supports **Pause** / **Resume** and **Cancel Export**:
 
@@ -200,7 +200,7 @@ Open the inspector's **Export** tab (or press `Ctrl+E`, choose **File > Export..
 
 Typed numbers take effect immediately and are clamped to their allowed range. Preview volume and mute are independent of all export audio settings.
 
-The exporter renders frames deterministically from replay time rather than recording the screen in real time, using the bundled FFmpeg 8.1.2 static executable (`mods/playback/tools/ffmpeg.exe`) on Windows.
+The exporter renders frames deterministically from replay time rather than recording the screen in real time, using the bundled in-process FFmpeg 8.1.2 libraries on both Windows (`avcodec-62.dll` / `avformat-62.dll` / `swscale-9.dll` / `swresample-6.dll` / `avutil-60.dll`) and Android (statically linked with `x264`, `libvpx`, and `MediaCodec`).
 
 | Backend  | Formats                                     | SSAA       |
 | -------- | ------------------------------------------- | ---------- |

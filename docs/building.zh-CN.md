@@ -39,9 +39,9 @@ python3 scripts/check_arch.py
 
 打包后的模组位于 `bin/playback/`。原生界面翻译会复制到 `bin/playback/lang/`，图标字体会复制到 `bin/playback/fonts/`，轻量主菜单按钮资源包会安装到 `bin/playback/resource_packs/playback-ui/`。同一按钮资源包还会生成为 `bin/playback-ui.mcpack`，供单独手动导入；原生回放浏览器不在该资源包内。
 
-Xmake 会构建固定版本的 **FFmpeg 8.1.2** 命令行运行时（`playback-ffmpeg`，仅保留 Playback 使用的容器与编码器，内置 x264、x265、SVT-AV1、libvpx 及 NVENC/AMF/QSV/Media Foundation 硬件编码支持），并将静态可执行文件复制到 `bin/playback/tools/ffmpeg.exe`。发行版用户无需单独安装 FFmpeg。首次源码构建需要下载并编译这套工具链，因此依赖配置会比后续命中缓存的构建耗时更长。
+Xmake 会构建固定版本的 **FFmpeg 8.1.2** 进程内共享库（`playback-ffmpeg`，仅保留 Playback 使用的容器与编码器，内置 x264、x265、SVT-AV1、libvpx 及 NVENC/AMF/QSV/Media Foundation 硬件编码支持），并将 5 个自包含 DLL（`avutil-60.dll`、`swresample-6.dll`、`swscale-9.dll`、`avcodec-62.dll`、`avformat-62.dll`）复制到 `bin/playback/`。发行版用户无需单独安装 FFmpeg。首次源码构建需要下载并编译这套工具链，因此依赖配置会比后续命中缓存的构建耗时更长。
 
-构建后请确认 `bin/playback/manifest.json` 与所选目标及版本一致，确认 `bin/playback/tools/ffmpeg.exe` 存在，并运行 `git diff --check`。运行时改动应在各目标版本重新录制，并以原版标准／精美画质导出简短的 30 FPS 片段进行验证。
+构建后请确认 `bin/playback/manifest.json` 与所选目标及版本一致，确认 `bin/playback/` 下存在上述 5 个 FFmpeg DLL，并运行 `git diff --check`。运行时改动应在各目标版本重新录制，并以原版标准／精美画质导出简短的 30 FPS 片段进行验证。
 
 ### 刷新依赖（Windows）
 

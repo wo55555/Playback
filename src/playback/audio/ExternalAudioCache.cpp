@@ -240,8 +240,6 @@ AudioCacheManager& cacheManager() {
 
 } // namespace
 
-void setFfmpegSearchDirectory(std::filesystem::path /*directory*/) {}
-
 std::shared_ptr<DecodedAudioAsset const> loadAudioFileSync(std::string const& utf8Path) {
     auto const maybePath = utf8ToPath(utf8Path);
     if (!maybePath) {

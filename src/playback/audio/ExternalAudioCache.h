@@ -26,8 +26,6 @@ struct DecodedAudioAsset {
     [[nodiscard]] uint8_t  samplePeakRange(double startSec, double endSec) const noexcept;
 };
 
-void setFfmpegSearchDirectory(std::filesystem::path directory);
-
 [[nodiscard]] std::shared_ptr<DecodedAudioAsset const> loadAudioFileSync(std::string const& utf8Path);
 
 [[nodiscard]] std::shared_ptr<DecodedAudioAsset const> getOrRequestAudioAsset(std::string const& utf8Path);

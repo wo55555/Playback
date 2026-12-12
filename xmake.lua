@@ -269,7 +269,7 @@ if pb_levilamina and pb_levilamina ~= "" then
     else
         add_requires("imgui v1.92.7", {configs = {dx11 = true, dx12 = true}})
     end
-    -- Android builds do not bundle desktop ffmpeg.exe.
+    -- Android links static FFmpeg via android/CMakeLists.txt rather than the Win64 playback-ffmpeg DLL bundle.
     if pb_os == "windows" then
         add_requires("playback-ffmpeg 8.1.2")
     end
@@ -448,7 +448,6 @@ local playback_core_files = {
     "src/playback/ports/GameAudioGainStage.cpp",
     "src/playback/ports/PcmAudioOutput.cpp",
     "src/playback/ports/ProcessIdentity.cpp",
-    "src/playback/ports/ProcessRunner.cpp",
     "src/playback/ports/ZipArchive.cpp",
     "src/playback/profiles/ActiveProfile.cpp",
     "src/playback/utils/PathUtils.cpp",

@@ -406,7 +406,6 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/ports/GameAudioGainStage.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/PcmAudioOutput.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/ProcessIdentity.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ports/ProcessRunner.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/ZipArchive.cpp"
     "${PLAYBACK_ROOT}/src/playback/profiles/ActiveProfile.cpp"
     "${PLAYBACK_ROOT}/src/playback/utils/PathUtils.cpp"

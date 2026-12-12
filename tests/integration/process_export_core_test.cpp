@@ -16,7 +16,6 @@ extern "C" {
 #include <libavutil/channel_layout.h>
 }
 #include "playback/ports/ProcessIdentity.h"
-#include "playback/ports/ProcessRunner.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 #include "playback/state/editing/models/Track.h"
 #include "playback/visuals/FrameCaptureTypes.h"
@@ -54,7 +53,6 @@ using audio::external::DecodedAudioAsset;
 using audio::external::getOrRequestAudioAsset;
 using audio::external::loadAudioFileSync;
 using audio::external::mixExternalAudioForExport;
-using audio::external::setFfmpegSearchDirectory;
 using audio::external::shutdownAudioCache;
 using audio::external::shutdownPreview;
 using audio::external::stopPreview;
@@ -84,21 +82,6 @@ using testing::ScopedTempDir;
 using testing::fakes::FakePlatformHost;
 using testing::fakes::ScopedFakePlatformHost;
 
-class ScopedProcessRunnerGuard {
-public:
-    explicit ScopedProcessRunnerGuard(ports::IProcessRunner* runner) noexcept : mPrevious(ports::tryProcessRunner()) {
-        ports::setProcessRunner(runner);
-    }
-
-    ~ScopedProcessRunnerGuard() { ports::setProcessRunner(mPrevious); }
-
-    ScopedProcessRunnerGuard(ScopedProcessRunnerGuard const&)            = delete;
-    ScopedProcessRunnerGuard& operator=(ScopedProcessRunnerGuard const&) = delete;
-
-private:
-    ports::IProcessRunner* mPrevious{nullptr};
-};
-
 class ScopedProcessIdentityGuard {
 public:
     explicit ScopedProcessIdentityGuard(ports::IProcessIdentity* identity) noexcept
@@ -122,7 +105,6 @@ public:
     ~ScopedCoreTeardown() {
         stopEncoderDetection();
         shutdownAudioCache();
-        setFfmpegSearchDirectory({});
     }
 
     ScopedCoreTeardown(ScopedCoreTeardown const&)            = delete;
@@ -139,71 +121,6 @@ public:
 
     std::optional<ports::ProcessStamp>      currentStamp;
     std::set<std::pair<uint64_t, uint64_t>> runningProcesses;
-};
-
-class FakeProcessRunner final : public ports::IProcessRunner {
-public:
-    using RunSyncHandler     = std::function<std::optional<uint32_t>(
-        std::filesystem::path const&,
-        std::vector<std::string> const&,
-        std::filesystem::path const&,
-        uint32_t
-    )>;
-    using SpawnStdinHandler  = std::function<std::unique_ptr<ports::IProcessStdinPipe>(
-        std::filesystem::path const&,
-        std::vector<std::string> const&,
-        std::filesystem::path const&,
-        std::string&
-    )>;
-    using SpawnStdoutHandler = std::function<std::unique_ptr<
-        ports::IProcessStdoutPipe>(std::filesystem::path const&, std::vector<std::string> const&, std::string&)>;
-
-    [[nodiscard]] std::optional<std::filesystem::path>
-    locateFfmpeg(std::filesystem::path const& /*extraSearchDir*/) const override {
-        return ffmpegPath;
-    }
-
-    [[nodiscard]] std::optional<uint32_t> runSync(
-        std::filesystem::path const&    executable,
-        std::vector<std::string> const& args,
-        std::filesystem::path const&    logPath,
-        uint32_t                        timeoutMs
-    ) const override {
-        if (onRunSync) {
-            return onRunSync(executable, args, logPath, timeoutMs);
-        }
-        return std::nullopt;
-    }
-
-    [[nodiscard]] std::unique_ptr<ports::IProcessStdinPipe> spawnWithStdin(
-        std::filesystem::path const&    executable,
-        std::vector<std::string> const& args,
-        std::filesystem::path const&    logPath,
-        std::string&                    error
-    ) const override {
-        if (onSpawnStdin) {
-            return onSpawnStdin(executable, args, logPath, error);
-        }
-        error = "spawnWithStdin not configured";
-        return nullptr;
-    }
-
-    [[nodiscard]] std::unique_ptr<ports::IProcessStdoutPipe> spawnWithStdout(
-        std::filesystem::path const&    executable,
-        std::vector<std::string> const& args,
-        std::string&                    error
-    ) const override {
-        if (onSpawnStdout) {
-            return onSpawnStdout(executable, args, error);
-        }
-        error = "spawnWithStdout not configured";
-        return nullptr;
-    }
-
-    std::optional<std::filesystem::path> ffmpegPath;
-    RunSyncHandler                       onRunSync;
-    SpawnStdinHandler                    onSpawnStdin;
-    SpawnStdoutHandler                   onSpawnStdout;
 };
 
 void writeTextFile(std::filesystem::path const& path, std::string_view content) {
@@ -601,10 +518,7 @@ void writeConstantFlacMka(
 TEST(ProcessExportCoreTest, ExternalAudioCacheDecodesWavAndFfmpegPipeAndMixes) {
     ScopedTempDir const    tempDir("external_audio_cache");
     FakePlatformHost       host(tempDir.path());
-    ScopedFakePlatformHost hostGuard(host);
-    FakeProcessRunner      runner;
-    runner.ffmpegPath = tempDir.child("fake-ffmpeg");
-    ScopedProcessRunnerGuard runnerGuard(&runner);
+    ScopedFakePlatformHost   hostGuard(host);
     ScopedCoreTeardown       teardown;
 
     constexpr std::size_t wavFrames = 4800u;

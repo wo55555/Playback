@@ -677,7 +677,7 @@ validateLayout(ExportSettings const& settings, bool hasExternalAudioTracks) {
     return issues;
 }
 
-// A PNG sequence is written in-process and never needs ffmpeg.exe.
+// A PNG sequence is written directly and never needs libavcodec / FFmpeg libraries.
 [[nodiscard]] bool writtenInProcess(ExportSettings const& settings) {
     return settings.container == ExportContainer::PngSequence && settings.videoCodec == ExportVideoCodec::Png;
 }
