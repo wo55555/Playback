@@ -132,6 +132,22 @@ void hookReplayHudVisibility(bool enable) {
 
 // --- ReplayWorldEnvHooks.h ---
 
+namespace {
+
+bool androidIsReplaySolidSkyRendererSupported() noexcept {
+    return areReplaySolidSkyHooksReady() && platform::android::AndroidGameRuntime::instance().isSolidSkyHooked();
+}
+
+struct SolidSkySupportProbeRegistrar {
+    SolidSkySupportProbeRegistrar() noexcept {
+        setReplaySolidSkySupportProbe(&androidIsReplaySolidSkyRendererSupported);
+    }
+};
+
+SolidSkySupportProbeRegistrar const gSolidSkySupportProbeRegistrar{};
+
+} // namespace
+
 bool hookReplayWorldEnv(bool enable) {
     if (!enable) {
         (void)platform::android::AndroidGameRuntime::instance().setSolidSkyEnabled(false);

@@ -230,7 +230,12 @@ public:
     void               endOfflineTickGate();
     core::runtime::OfflineReplayTickRequestResult
          requestOfflineReplayTick(core::runtime::OfflineReplayTickToken& token);
-    void grantPendingOfflineReplayTick();
+    [[nodiscard]] bool wasOfflineReplayTickCompleted(core::runtime::OfflineReplayTickToken token) const;
+    [[nodiscard]] std::optional<core::runtime::OfflineReplayTickCompletion>
+    getOfflineReplayTickCompletion(core::runtime::OfflineReplayTickToken token) const;
+    [[nodiscard]] core::runtime::OfflineReplayTickPacing takeOfflineReplayTickPacing();
+    void                                                 setAppliedReplayTickProvider(std::function<int()> provider);
+    void                                                 grantPendingOfflineReplayTick();
     void endOfflineReplayTickGrant();
     void setExportThrottlingDisabled(bool disable);
 
@@ -622,10 +627,12 @@ private:
     std::atomic<void*> mGameRenderer{nullptr};
     std::atomic<int>   mUpdateGraphicsDepth{0};
 
-    std::mutex                     mOfflineTickGateMutex;
+    mutable std::mutex             mOfflineTickGateMutex;
     core::runtime::OfflineTickGate mOfflineTickGate;
     std::atomic<bool>              mOfflineTickGrantActive{false};
     std::atomic<bool>              mOfflineTickGrantConsumed{false};
+    mutable std::mutex             mAppliedReplayTickProviderMutex;
+    std::function<int()>           mAppliedReplayTickProvider;
 
     // Game-thread only: saved original throttling state for export disable/restore.
     SavedExportThrottling mSavedExportThrottling{};

@@ -2941,8 +2941,14 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         applyCameraOverrideOnGameThread(ci, anchors, true);
     }
 
+    if (isExportClockHooksInstalled()) {
+        grantPendingOfflineReplayTick();
+    }
     auto orig = reinterpret_cast<CiUpdateFn>(loadOrigPtr(mOrigUpdate));
     bool ret  = orig ? orig(ci, a, b) : false;
+    if (isExportClockHooksInstalled()) {
+        endOfflineReplayTickGrant();
+    }
 
     if (mStopping.load(std::memory_order_acquire) || !isSanePtr(ci)) {
         return ret;
@@ -4540,6 +4546,27 @@ AndroidGameRuntime::requestOfflineReplayTick(core::runtime::OfflineReplayTickTok
     return mOfflineTickGate.request(token);
 }
 
+bool AndroidGameRuntime::wasOfflineReplayTickCompleted(core::runtime::OfflineReplayTickToken token) const {
+    std::lock_guard lock(mOfflineTickGateMutex);
+    return mOfflineTickGate.wasCompleted(token);
+}
+
+std::optional<core::runtime::OfflineReplayTickCompletion>
+AndroidGameRuntime::getOfflineReplayTickCompletion(core::runtime::OfflineReplayTickToken token) const {
+    std::lock_guard lock(mOfflineTickGateMutex);
+    return mOfflineTickGate.completion(token);
+}
+
+core::runtime::OfflineReplayTickPacing AndroidGameRuntime::takeOfflineReplayTickPacing() {
+    std::lock_guard lock(mOfflineTickGateMutex);
+    return mOfflineTickGate.takePacing();
+}
+
+void AndroidGameRuntime::setAppliedReplayTickProvider(std::function<int()> provider) {
+    std::lock_guard lock(mAppliedReplayTickProviderMutex);
+    mAppliedReplayTickProvider = std::move(provider);
+}
+
 void AndroidGameRuntime::grantPendingOfflineReplayTick() {
     bool hasPending = false;
     if (isExportClockHooksInstalled()) {
@@ -4683,14 +4710,21 @@ void AndroidGameRuntime::onClientInstanceOnTick(void* ci, int nTick, int maxTick
         return;
     }
 
-    int const tickBefore = static_cast<int>(mLevelTicks.load(std::memory_order_acquire));
-    auto      orig       = reinterpret_cast<ClientInstanceOnTickFn>(loadOrigPtr(mOrigClientInstanceOnTick));
+    std::function<int()> tickProvider;
+    {
+        std::lock_guard lock(mAppliedReplayTickProviderMutex);
+        tickProvider = mAppliedReplayTickProvider;
+    }
+    int const tickBefore =
+        tickProvider ? tickProvider() : static_cast<int>(mLevelTicks.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<ClientInstanceOnTickFn>(loadOrigPtr(mOrigClientInstanceOnTick));
     if (orig) {
         orig(ci, nTick, maxTick);
     }
 
     if (claim.token) {
-        int const       tickAfter = static_cast<int>(mLevelTicks.load(std::memory_order_acquire));
+        int const tickAfter =
+            tickProvider ? tickProvider() : static_cast<int>(mLevelTicks.load(std::memory_order_acquire));
         std::lock_guard lock(mOfflineTickGateMutex);
         (void)mOfflineTickGate.complete(*claim.token, tickBefore, tickAfter);
     }

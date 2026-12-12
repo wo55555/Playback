@@ -314,7 +314,45 @@ public:
         sources.now                 = {};
         sources.sessionTick         = {};
         sources.capture             = mExportCapture.get();
-        auto driverPlatform         = playback::exporting::makeSoftwareExportDriverPlatformPort(std::move(sources));
+        sources.rendererCamera       = [] { return editor::graphics::currentRendererCameraState(); };
+        sources.pushEntityVisibility = [](core::replay::EntityVisibilityState state) {
+            AndroidGameRuntime::instance().setEntityVisibility(std::move(state));
+        };
+        sources.setSolidSky    = [](bool enabled, uint32_t color) { visuals::setReplaySolidSky(enabled, color); };
+        sources.skyBeforeForce = []() -> std::optional<std::pair<bool, uint32_t>> {
+            auto const before = visuals::getReplaySkyStatus();
+            return std::pair<bool, uint32_t>{before.solid, before.color};
+        };
+        sources.beginTickGate = [] { return AndroidGameRuntime::instance().beginOfflineTickGate(); };
+        sources.endTickGate   = [] { AndroidGameRuntime::instance().endOfflineTickGate(); };
+        sources.requestTick   = [](core::runtime::OfflineReplayTickToken& token) {
+            return AndroidGameRuntime::instance().requestOfflineReplayTick(token);
+        };
+        sources.wasTickCompleted = [](core::runtime::OfflineReplayTickToken token) {
+            return AndroidGameRuntime::instance().wasOfflineReplayTickCompleted(token);
+        };
+        sources.tickCompletion = [](core::runtime::OfflineReplayTickToken token) {
+            return AndroidGameRuntime::instance().getOfflineReplayTickCompletion(token);
+        };
+        sources.takeTickPacing         = [] { return AndroidGameRuntime::instance().takeOfflineReplayTickPacing(); };
+        sources.hookOfflineRenderClock = [](bool enable) {
+            (void)AndroidGameRuntime::instance().setExportClockHooksEnabled(enable);
+            return true;
+        };
+        sources.beginRenderTime = [] { AndroidGameRuntime::instance().beginOfflineRenderTime(); };
+        sources.advanceRenderTime =
+            [](playback::exporting::OfflineRenderClockKind kind, float deltaTicks, bool firstRender) {
+                AndroidGameRuntime::instance().advanceOfflineRenderTime(kind, deltaTicks, firstRender);
+            };
+        sources.finishRenderTime            = [] { AndroidGameRuntime::instance().finishOfflineRenderTime(); };
+        sources.endRenderTime               = [] { AndroidGameRuntime::instance().endOfflineRenderTime(); };
+        sources.setExportThrottlingDisabled = [](bool disable) {
+            AndroidGameRuntime::instance().setExportThrottlingDisabled(disable);
+        };
+        sources.setSubjectThirdPerson = [](bool thirdPerson) {
+            AndroidGameRuntime::instance().setThirdPerson(thirdPerson);
+        };
+        auto driverPlatform = playback::exporting::makeSoftwareExportDriverPlatformPort(std::move(sources));
         // Same preset store the Windows port records into. makeSoftwareExportDriverPlatformPort leaves both unbound.
         driverPlatform.recordExportThroughput = [](uint64_t workPixels, double wallSeconds) {
             playback::exporting::recordExportThroughput(workPixels, wallSeconds);
@@ -329,6 +367,9 @@ public:
         keyframePorts.sampleRecordedPlayerView = [session =
                                                       mReplaySession.get()](visuals::ReplaySampleTime const& time) {
             return session->sampleRecordedPlayerView(time);
+        };
+        keyframePorts.setSubjectThirdPerson = [](bool thirdPerson) {
+            AndroidGameRuntime::instance().setThirdPerson(thirdPerson);
         };
 
         playback::exporting::ReplayExportServiceOptions serviceOptions;
@@ -347,6 +388,17 @@ public:
 
         std::weak_ptr<std::atomic<bool>> const                 weakAlive   = mAlive;
         std::weak_ptr<core::replay::ReplayEngine> const        weakSession = mReplaySession;
+        AndroidGameRuntime::instance().setAppliedReplayTickProvider([this, weakAlive, weakSession]() -> int {
+            auto const alive = weakAlive.lock();
+            if (!alive || !alive->load(std::memory_order_acquire) || !mEnabled.load(std::memory_order_acquire)) {
+                return 0;
+            }
+            auto const session = weakSession.lock();
+            if (!session || !session->isActive()) {
+                return 0;
+            }
+            return session->getAppliedReplayTick();
+        });
         AndroidGameRuntime::instance().setWorldEntitiesProvider(
             [this, weakAlive, weakSession]() -> std::optional<std::vector<ports::WorldEntitySnapshot>> {
                 auto const alive = weakAlive.lock();
@@ -522,6 +574,7 @@ public:
         AndroidGameRuntime::instance().setPacketRecordCallback({});
         AndroidGameRuntime::instance().setWorldExitCallback({});
         AndroidGameRuntime::instance().setWorldEntitiesProvider({});
+        AndroidGameRuntime::instance().setAppliedReplayTickProvider({});
         AndroidGameRuntime::instance().setNativeUiCallbacks({});
         AndroidGameRuntime::instance().setRecordingPacketsActive(false);
         AndroidGameRuntime::instance().setReplayIsolation(false, false, false);
@@ -663,6 +716,7 @@ private:
             /*allowEditor=*/preFrame.editorOpen,
             /*drawRecordingDialogs=*/true
         );
+        editorController->tickExportDuringGraphics();
         if (!transitioning && active == app::ActiveUiSurface::None) {
             bool const nativeUiActive = mNativeUiPackPresent.load(std::memory_order_acquire)
                                      && AndroidGameRuntime::instance().isNativeUiHooked();
