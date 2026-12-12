@@ -17,7 +17,7 @@ inline constexpr std::array<SymbolBinding, 3> kSymbols{
 };
 
 // Unexported byte signatures on Minecraft.Windows.exe 1.26.60.5.
-inline constexpr std::array<SignatureBinding, 6> kSignatures{
+inline constexpr std::array<SignatureBinding, 7> kSignatures{
     {
      {game::sig::keys::ActorBatchAdd,
          "41 56 56 57 55 53 48 83 EC 40 48 8B 05 ?? ?? ?? ?? 48 31 E0 48 89 44 24 38 4C 8B 51 08 4D 85 D2"},
@@ -28,6 +28,9 @@ inline constexpr std::array<SignatureBinding, 6> kSignatures{
      {game::sig::keys::SceneClearPass,
          "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC C8 02 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 30 02 00 00 48 C7 "
          "85 28 02 00 00 FE FF FF FF 4C 89 CF 4D 89 C6"},
+     {game::sig::keys::LevelRendererCameraRenderClouds,
+         "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 98 05 00 00 48 8D AC 24 80 00 00 00 48 C7 85 10 05 00 00 FE FF "
+         "FF FF 4C 89 8D"},
      {game::sig::keys::RenderChunkClearMeshData, "56 48 83 EC 20 48 89 CE 48 8B 41 10 48 85 C0 74 ? 48 8B 48 28"},
      {game::sig::keys::RenderChunkGetInstancedAtShared,
          "41 57 41 56 41 55 41 54 56 57 55 53 48 89 D0 4C 8B 89 E8 05 00 00"},

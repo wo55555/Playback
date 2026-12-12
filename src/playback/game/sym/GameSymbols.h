@@ -78,6 +78,7 @@ inline constexpr std::string_view RenderChunkGetInstancedAtShared  = "mc.render_
 inline constexpr std::string_view SubChunkReset                    = "mc.sub_chunk.reset";
 inline constexpr std::string_view ActorBatchAdd                    = "mc.actor_render.batch_add";
 inline constexpr std::string_view ActorRenderEffects               = "mc.actor_render.effects";
+inline constexpr std::string_view LevelRendererCameraRenderClouds  = "mc.renderer.render_clouds";
 inline constexpr std::string_view SceneClearPass                   = "mc.renderer.scene_clear_pass";
 
 } // namespace keys
@@ -93,12 +94,14 @@ namespace playback::game::sym {
 // and need not be bound in every TargetProfile.
 using sig::keys::ActorBatchAdd;
 using sig::keys::ActorRenderEffects;
+using sig::keys::LevelRendererCameraRenderClouds;
 using sig::keys::SceneClearPass;
 
-inline constexpr std::array<std::string_view, 4> kOptionalKeys{
+inline constexpr std::array<std::string_view, 5> kOptionalKeys{
     keys::HasFinishedLoading,
     ActorBatchAdd,
     ActorRenderEffects,
+    LevelRendererCameraRenderClouds,
     SceneClearPass,
 };
 

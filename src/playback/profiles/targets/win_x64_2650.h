@@ -1,8 +1,23 @@
 #pragma once
 
+#include "playback/game/sym/GameSymbols.h"
 #include "playback/profiles/ProfileBase.h"
 
+#include <array>
+
 namespace playback::profiles::detail {
+
+// Unexported byte signatures on Minecraft.Windows.exe 1.26.51.1.
+inline constexpr std::array<SignatureBinding, 2> kSignatures{
+    {
+     {game::sig::keys::SceneClearPass,
+         "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC E8 02 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 50 02 00 00 48 C7 "
+         "85 48 02 00 00 FE FF FF FF 4C 89 CF 4D 89 C6 48 89 D3 48 89 CE 4C 8B BD D0 02 00 00 45 8B 61 08"},
+     {game::sig::keys::LevelRendererCameraRenderClouds,
+         "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC B8 05 00 00 48 8D AC 24 80 00 00 00 48 C7 85 30 05 00 00 FE FF "
+         "FF FF 4C"},
+     }
+};
 
 constexpr TargetProfile makeProfile() noexcept {
     auto profile                                 = makeWindowsX64ProfileBase("win-x64-26.50", "26.50", 2650, 2193);
@@ -13,6 +28,7 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.quirks.useVtablePacketReadCapture    = false;
     profile.quirks.weatherShouldSnowExported     = true;
     profile.quirks.useDimensionChunkLoadedHook   = true;
+    profile.quirks.sceneClearPassFiveArg         = true;
 
     // SoundSystemFMOD on 1.26.51.01.
     profile.audioHooks.soundSystemFmodVtableRva = 0xEAD0DC0;
@@ -25,6 +41,8 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.audioHooks.streamPauseLookup        = StreamPauseLookup::VtableSlot;
     profile.audioHooks.streamPauseSlot          = 67;
     profile.audioHooks.streamPauseRva           = 0xB3B9EC0;
+
+    profile.signatures = kSignatures;
     return profile;
 }
 

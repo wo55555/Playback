@@ -659,20 +659,46 @@ struct ReplaySceneClearPassFiveArgHook : game::StaticHookBase<
     }
 };
 
+template <typename Tag = void>
+struct ReplayRenderCloudsSigHook : game::StaticHookBase<
+                                       ReplayRenderCloudsSigHook<Tag>,
+                                       ll::memory::HookPriority::Normal,
+                                       void(void*, void*, void*, void*, void*, void*, float)> {
+    static uintptr_t identifier() {
+        return game::sig::resolveSignature(game::sig::keys::LevelRendererCameraRenderClouds);
+    }
+
+    static void detour(void* self, void* arg1, void* arg2, void* arg3, void* arg4, void* arg5, float arg6) {
+        if (isReplaySolidSkyApplied()) {
+            return;
+        }
+        ReplayRenderCloudsSigHook::origin(self, arg1, arg2, arg3, arg4, arg5, arg6);
+    }
+};
+
 template <typename CamT = ::LevelRendererCamera>
 [[nodiscard]] bool appendSolidSkyHookSlots(std::vector<game::HookSlot>& slots) {
-    if constexpr (HasVoidRenderSky<CamT> && HasVoidRenderSunAndMoon<CamT> && HasVoidRenderStars<CamT>
-                  && HasVoidRenderClouds<CamT>
+    if constexpr (HasVoidRenderSky<CamT>
+                  && (HasVoidRenderClouds<CamT>
+                      || profiles::kActiveProfile.hasSignature(game::sig::keys::LevelRendererCameraRenderClouds))
                   && profiles::kActiveProfile.hasSignature(game::sig::keys::SceneClearPass)) {
         using RenderSkyHook = SolidSkySkipHook<CamT, decltype(&CamT::renderSky), RenderSkyTag<CamT>>;
-        using RenderSunAndMoonHook =
-            SolidSkySkipHook<CamT, decltype(&CamT::renderSunAndMoon), RenderSunAndMoonTag<CamT>>;
-        using RenderStarsHook  = SolidSkySkipHook<CamT, decltype(&CamT::renderStars), RenderStarsTag<CamT>>;
-        using RenderCloudsHook = SolidSkySkipHook<CamT, decltype(&CamT::renderClouds), RenderCloudsTag<CamT>>;
         slots.push_back(game::makeHookSlot<RenderSkyHook>("LevelRendererCamera::renderSky"));
-        slots.push_back(game::makeHookSlot<RenderSunAndMoonHook>("LevelRendererCamera::renderSunAndMoon"));
-        slots.push_back(game::makeHookSlot<RenderStarsHook>("LevelRendererCamera::renderStars"));
-        slots.push_back(game::makeHookSlot<RenderCloudsHook>("LevelRendererCamera::renderClouds"));
+        if constexpr (HasVoidRenderSunAndMoon<CamT>) {
+            using RenderSunAndMoonHook =
+                SolidSkySkipHook<CamT, decltype(&CamT::renderSunAndMoon), RenderSunAndMoonTag<CamT>>;
+            slots.push_back(game::makeHookSlot<RenderSunAndMoonHook>("LevelRendererCamera::renderSunAndMoon"));
+        }
+        if constexpr (HasVoidRenderStars<CamT>) {
+            using RenderStarsHook = SolidSkySkipHook<CamT, decltype(&CamT::renderStars), RenderStarsTag<CamT>>;
+            slots.push_back(game::makeHookSlot<RenderStarsHook>("LevelRendererCamera::renderStars"));
+        }
+        if constexpr (HasVoidRenderClouds<CamT>) {
+            using RenderCloudsHook = SolidSkySkipHook<CamT, decltype(&CamT::renderClouds), RenderCloudsTag<CamT>>;
+            slots.push_back(game::makeHookSlot<RenderCloudsHook>("LevelRendererCamera::renderClouds"));
+        } else {
+            slots.push_back(game::makeHookSlot<ReplayRenderCloudsSigHook<>>("LevelRendererCamera::renderClouds (sig)"));
+        }
         if constexpr (profiles::kActiveProfile.quirks.sceneClearPassFiveArg) {
             slots.push_back(game::makeHookSlot<ReplaySceneClearPassFiveArgHook<>>("scene clear pass (5-arg)"));
         } else {

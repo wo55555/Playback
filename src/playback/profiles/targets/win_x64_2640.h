@@ -23,8 +23,14 @@ inline constexpr std::array<FieldBinding, 1> kFields{
 };
 
 // Unexported byte signatures on Minecraft.Windows.exe 1.26.40.5.
-inline constexpr std::array<SignatureBinding, 2> kSignatures{
+inline constexpr std::array<SignatureBinding, 4> kSignatures{
     {
+     {game::sig::keys::SceneClearPass,
+         "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 18 03 00 00 48 8D AC 24 80 00 00 00 0F 29 B5 80 02 00 00 48 C7 "
+         "85 78 02 00 00 FE FF FF FF 4C 89 CF 4D 89 C6 48 89 D3 48 89 CE"},
+     {game::sig::keys::LevelRendererCameraRenderClouds,
+         "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC A8 05 00 00 48 8D AC 24 80 00 00 00 48 C7 85 20 05 00 00 FE FF "
+         "FF FF 4C 89 8D"},
      {game::sig::keys::RenderChunkClearMeshData,
          "56 48 83 EC 20 48 89 CE 48 8B 41 10 48 85 C0 74 0E 48 8B 48 28 48 85 C9"},
      {game::sig::keys::RenderChunkPromoteSortedGeometry,
@@ -41,6 +47,7 @@ constexpr TargetProfile makeProfile() noexcept {
     profile.quirks.useVtablePacketReadCapture    = false;
     profile.quirks.weatherShouldSnowExported     = true;
     profile.quirks.useDimensionChunkLoadedHook   = true;
+    profile.quirks.sceneClearPassFiveArg         = true;
 
     // SoundSystemFMOD on 1.26.40.05.
     profile.audioHooks.soundSystemFmodVtableRva = 0xE942770;
