@@ -18,12 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preview composition guides: toggle rule of thirds, center cross, and safe frame overlays from the preview toolbar.
 - Preview viewport right-click menu on entities and blocks to hide entities, follow them, move the camera nearby, locate them in the World page, or copy block coordinates, alongside quick follow and move-camera buttons on World entity rows.
 - Added a touch-first compact mobile workspace shell with a safe-area-aware adaptive top bar, a draggable three-detent timeline sheet with a collapsed mini-scrubber, a virtual free-camera joystick and third-person orbit pad with touch look dragging, a floating quick-action rail, and a slide-over inspector drawer with horizontal page tabs.
-- Added an experimental universal Android ARM64 preload build supporting Minecraft 1.26.1x through 1.26.6x with a transparent live-3D overlay viewport, a localized collapsible and draggable floating glass launcher pill, Android Back-button hierarchical dismissal, touch-driven Replay Browser and compact editor, `.playback` archive management, runtime world-tick and camera hooks, and Android-native PNG sequence export presets.
+- Added an experimental universal Android ARM64 preload build supporting Minecraft 1.26.1x through 1.26.6x with a transparent live-3D overlay viewport, a localized collapsible and draggable floating glass launcher pill, Android Back-button hierarchical dismissal, touch-driven Replay Browser and compact editor, `.playback` archive management, runtime world-tick and camera hooks, and full feature parity with desktop editing and export.
+- Android video export now supports MP4, MKV, MOV, WebM, GIF, and PNG sequences with hardware and software encoders, custom output resolutions, and supersampling (SSAA) independent of the device screen size.
+- Android now supports game audio capture and export mixing, external audio preview playback, replay preview audio gain control, and recording and replaying in-memory mod sound effects.
+- Android replay editing now supports cross-version persistent chunk, block, and item replay, frozen-frame timeline scrubbing, viewport screen preview, and block raycast targeting.
+- Android now includes a touch-friendly in-app file and folder picker for importing replays, choosing external audio, and selecting export directories, system share and folder reveal with clipboard and in-app browser fallback, and automatic config and project saving plus recording pause/resume when the app moves to the background.
 
 ### Changed
 
 - Replay time of day and weather are now applied on Android.
-- Updated the bundled FFmpeg to 8.1.2 and trimmed it to only the formats and encoders Playback uses.
+- Updated FFmpeg to 8.1.2 and unified video encoding, audio muxing, and external audio decoding onto bundled in-process libraries across Windows and Android, removing the external FFmpeg subprocess dependency on Windows.
+- The third-person camera distance slider now accepts typed values above its default slider range for wider framing.
 - Moved the Player Name Tags and Mob Name Tags toggles from the Preview panel to the new World panel.
 - Export settings moved from the export dialog to the inspector's Export page, which the Export tab, `Ctrl+E` and the clip and scene export actions now open with the matching range. The export progress screen shows frames, elapsed and remaining time on one line with pause and cancel buttons.
 - PNG sequence exports without a transparent background are written as 24-bit RGB, which makes the files smaller.
