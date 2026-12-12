@@ -967,6 +967,20 @@ def check_no_retired_legacy_modules() -> list[str]:
         "src/playback/core/replay/PacketReplaySession.h",
         "src/playback/core/replay/PacketReplaySession.cpp",
         "src/playback/audio/MemorySoundAttenuation.h",
+        "src/playback/replay/ReplaySession.h",
+        "src/playback/replay/ReplaySession.cpp",
+        "src/playback/replay/ReplaySessionInternal.h",
+        "src/playback/replay/ReplaySessionActions.cpp",
+        "src/playback/replay/ReplaySessionChunks.cpp",
+        "src/playback/replay/ReplaySessionObserver.cpp",
+        "src/playback/replay/ReplaySessionPacks.cpp",
+        "src/playback/replay/ReplaySessionPackets.cpp",
+        "src/playback/replay/ReplaySessionScreenPreview.cpp",
+        "src/playback/replay/ReplaySessionWorld.cpp",
+        "src/playback/replay/WindowsWorldEnvironment.h",
+        "src/playback/replay/EntityVisibilitySync.h",
+        "src/playback/replay/EntityVisibilitySync.cpp",
+        "src/playback/replay/handlers",
     )
     for rel in retired_paths:
         if (ROOT / rel).exists():

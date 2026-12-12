@@ -1,12 +1,19 @@
 #pragma once
 
 #include "playback/ports/IReplaySession.h"
-#include "playback/replay/EntityVisibilitySync.h"
 
 #include <memory>
 
+namespace playback::core::replay {
+class ReplayEngine;
+}
+
 namespace playback::exporting {
 class ReplayExportService;
+}
+
+namespace playback::platform::windows::replay {
+class WindowsReplayBackend;
 }
 
 namespace playback::platform::windows {
@@ -140,8 +147,9 @@ public:
     void saveLayoutPreferences() override;
 
 private:
+    std::unique_ptr<replay::WindowsReplayBackend>   mBackend;
+    std::unique_ptr<core::replay::ReplayEngine>     mEngine;
     std::unique_ptr<exporting::ReplayExportService> mExportService;
-    replay::EntityVisibilitySync                    mEntityVisibility;
 };
 
 } // namespace playback::platform::windows

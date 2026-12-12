@@ -1340,7 +1340,7 @@ std::optional<ports::CapturedCameraPose> ReplayEngine::captureClientCamera() con
         if (auto backendPose = mBackend.captureClientCamera()) {
             return backendPose;
         }
-        if (!isActive()) {
+        if (mBackend.capabilities().ownsNativeObserverCamera || !isActive()) {
             return std::nullopt;
         }
     }

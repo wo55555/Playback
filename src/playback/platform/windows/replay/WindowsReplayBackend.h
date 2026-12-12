@@ -133,6 +133,10 @@ public:
     [[nodiscard]] ports::ReplayWorldState worldState() const override;
     void                                  onArchiveOpened(ports::ReplayArchiveContext const& context) override;
     [[nodiscard]] bool hasPendingReload() const noexcept override { return mPendingReload.has_value(); }
+    [[nodiscard]] bool replayHasServerResourcePacks() const noexcept { return mReplayHasServerResourcePacks; }
+    [[nodiscard]] bool loadedWithServerResourcePacksDisabled() const noexcept {
+        return mLoadedWithServerResourcePacksDisabled;
+    }
     void               schedulePendingReload(std::filesystem::path const& filePath, int restoreTick) override;
     void               mergeCompatibilityStats(core::format::ReplayCompatibilityReport& report) const override;
     void               enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt) override;
