@@ -17,6 +17,7 @@
 #include "playback/editor/ui/EditorRootView.h"
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportPresets.h"
+#include "playback/exporting/FfmpegVideoWriter.h"
 #include "playback/exporting/PngSequenceWriter.h"
 #include "playback/exporting/ReplayExportService.h"
 #include "playback/exporting/SoftwareOfflineRender.h"
@@ -273,6 +274,7 @@ public:
         mEnabled.store(true, std::memory_order_release);
         mAlive = std::make_shared<std::atomic<bool>>(true);
         registerAvJniJavaVm();
+        exporting::startEncoderDetection();
 
         bool const runtimeOk = AndroidGameRuntime::instance().initialize();
         if (runtimeOk) {
@@ -345,12 +347,18 @@ public:
         playback::exporting::ExportCoordinatorPorts coordinatorPorts;
         coordinatorPorts.makeWriter =
             [](playback::exporting::ExportFormat format) -> std::unique_ptr<playback::exporting::IFrameWriter> {
+            if (format == playback::exporting::ExportFormat::Mp4Video) {
+                return std::make_unique<playback::exporting::FfmpegVideoWriter>();
+            }
             if (format == playback::exporting::ExportFormat::PngSequence) {
                 return std::make_unique<playback::exporting::PngSequenceWriter>();
             }
             return nullptr;
         };
         coordinatorPorts.isFormatAvailable = [](playback::exporting::ExportFormat format) {
+            if (format == playback::exporting::ExportFormat::Mp4Video) {
+                return playback::exporting::FfmpegVideoWriter::isAvailable();
+            }
             return format == playback::exporting::ExportFormat::PngSequence;
         };
         coordinatorPorts.onFrameAccepted = [](uint64_t, bool, bool) {};

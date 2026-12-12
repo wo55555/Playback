@@ -2,6 +2,7 @@
 
 #include "OfflineRenderBoundary.h"
 
+#include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExternalAudioMixer.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 
@@ -406,6 +407,13 @@ ExportDriverPlatformPort makeSoftwareExportDriverPlatformPort(SoftwareOfflineRen
                                         std::filesystem::path const&                          gameAudioSidecarWav,
                                         std::filesystem::path const&                          outputWavPath) {
         return audio::external::mixExternalAudioForExport(plan, tracks, gameAudioSidecarWav, outputWavPath);
+    };
+    port.muxAudioIntoVideo = [](std::filesystem::path const& videoPath,
+                                std::filesystem::path const& sidecarWav,
+                                ExportContainer              container,
+                                AudioCodec                   codec,
+                                uint32_t                     bitrateKbps) {
+        return audio::exportmux::muxAudioIntoVideo(videoPath, sidecarWav, container, codec, bitrateKbps);
     };
     port.makeRenderBoundary            = [sources](ports::IReplaySession& replay) {
         // The Windows gate reads ReplaySession::getAppliedReplayTick itself. This seam cannot, so the session the

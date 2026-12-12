@@ -1,11 +1,12 @@
 ﻿#include "FfmpegVideoWriter.h"
 
+#include "AvVideoSession.h"
 #include "EncoderCatalog.h"
 #include "EncoderDetection.h"
 #include "FrameWriterUtils.h"
 #include "playback/core/util/PathUtf8.h"
+#include "playback/media/AvSupport.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/ports/ProcessRunner.h"
 
 #include <algorithm>
 #include <chrono>
@@ -14,7 +15,6 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -26,41 +26,10 @@ namespace playback::exporting {
 
 namespace {
 
-// Falls back to the software encoder when the requested one is not usable, so an export still produces a file.
-[[nodiscard]] std::string chooseEncoder(ExportSettings const& settings) {
-    bool const alpha   = settings.transparentBackground && supportsAlpha(settings.container, settings.videoCodec);
-    auto       encoder = resolveEncoder(settings.videoCodec, settings.encoder, encoderCapabilitiesOrSoftware(), alpha);
-    if (!encoder.empty()) return encoder;
-    encoder = encoderNameFor(settings.videoCodec, ExportEncoderBackend::Software);
-    ports::logWarn("Export encoder for the chosen backend is unavailable; falling back to {}", encoder);
-    return encoder;
-}
-
 [[nodiscard]] std::filesystem::path temporaryVideoPath(std::filesystem::path const& output) {
     auto const stem      = core::util::pathToUtf8(output.stem());
     auto const extension = core::util::pathToUtf8(output.extension());
     return output.parent_path() / core::util::utf8ToPath(stem + ".part" + extension);
-}
-
-[[nodiscard]] std::filesystem::path ffmpegLogPath(std::filesystem::path const& temporary) {
-    return temporary.parent_path() / core::util::utf8ToPath(core::util::pathToUtf8(temporary.filename()) + ".log");
-}
-
-[[nodiscard]] std::string readFfmpegLog(std::filesystem::path const& path) {
-    std::ifstream input(path, std::ios::binary);
-    if (!input) return {};
-    input.seekg(0, std::ios::end);
-    std::streamoff const size = static_cast<std::streamoff>(input.tellg());
-    if (size <= 0) return {};
-    std::streamoff const offset = std::max<std::streamoff>(0, size - 4096);
-    input.seekg(offset, std::ios::beg);
-    std::string message(static_cast<size_t>(size - offset), '\0');
-    input.read(message.data(), static_cast<std::streamsize>(message.size()));
-    for (char& character : message) {
-        if (character == '\r' || character == '\n' || character == '\t') character = ' ';
-    }
-    while (!message.empty() && message.back() == ' ') message.pop_back();
-    return message;
 }
 
 } // namespace
@@ -87,8 +56,6 @@ struct FfmpegVideoWriter::Impl {
     bool                    normalizeFinished{};
     std::filesystem::path   output;
     std::filesystem::path   temporary;
-    std::filesystem::path   log;
-    std::filesystem::path   executable;
     FrameWriterState        state{FrameWriterState::Idle};
     uint64_t                submitted{};
     uint64_t                written{};
@@ -100,11 +67,12 @@ struct FfmpegVideoWriter::Impl {
     bool                    requireAlpha{};
     uint32_t                sourceWidth{};
     uint32_t                sourceHeight{};
-    ExportError                               error{ExportError::None};
-    std::string                               message;
-    std::shared_ptr<ports::IProcessStdinPipe> pipe;
-    std::thread                               worker;
-    std::thread                               normalizer;
+    FrameRate               frameRate{60, 1};
+    VideoEncoderPlan        encoderPlan;
+    ExportError             error{ExportError::None};
+    std::string             message;
+    std::thread             worker;
+    std::thread             normalizer;
     // Starved microseconds tell which stage is the bottleneck; instantaneous depth alone cannot.
     uint64_t normalizeStarvedMicros{};
     uint64_t normalizeBlockedMicros{};
@@ -129,7 +97,6 @@ struct FfmpegVideoWriter::Impl {
         }
         recycleQueuesLocked();
         state = FrameWriterState::Cancelling;
-        if (pipe) pipe->terminate();
         changed.notify_all();
     }
 
@@ -142,7 +109,6 @@ struct FfmpegVideoWriter::Impl {
             if (state == FrameWriterState::Running || state == FrameWriterState::Finishing) {
                 state = FrameWriterState::Cancelling;
                 recycleQueuesLocked();
-                if (pipe) pipe->terminate();
                 changed.notify_all();
                 requested     = true;
                 submittedCopy = submitted;
@@ -163,98 +129,13 @@ struct FfmpegVideoWriter::Impl {
         if (worker.joinable()) worker.join();
     }
 
-    [[nodiscard]] bool launchProcess(std::string& failure) {
-        std::vector<std::string> args = {
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-f",
-            "rawvideo",
-            "-pixel_format",
-            "rgba",
-            "-video_size",
-            std::to_string(frameWidth) + "x" + std::to_string(frameHeight),
-            "-framerate",
-            std::to_string(frameRateNumerator) + "/" + std::to_string(frameRateDenominator),
-            "-i",
-            "pipe:0",
-            "-an",
-        };
-        args.insert(args.end(), encodeArgs.begin(), encodeArgs.end());
-        args.push_back(core::util::pathToUtf8(temporary));
-
-        auto spawned = ports::processRunner().spawnWithStdin(executable, args, log, failure);
-        if (!spawned) return false;
-
-        std::shared_ptr<ports::IProcessStdinPipe> activePipe(std::move(spawned));
-        uint64_t const                            pid = activePipe->processId();
-        {
-            std::scoped_lock lock(mutex);
-            pipe = std::move(activePipe);
-            if (state == FrameWriterState::Cancelling) pipe->terminate();
-        }
-        ports::logDebug("FFmpeg process started: pid={}, output={}", pid, core::util::pathToUtf8(temporary));
-        return true;
-    }
-
-    [[nodiscard]] bool writeBytes(uint8_t const* bytes, size_t size, std::string& failure) {
-        std::shared_ptr<ports::IProcessStdinPipe> activePipe;
-        {
-            std::scoped_lock lock(mutex);
-            if (state == FrameWriterState::Cancelling) return false;
-            activePipe = pipe;
-        }
-        if (!activePipe) {
-            failure = "The FFmpeg input pipe is unavailable";
-            return false;
-        }
-        if (!activePipe->write(reinterpret_cast<std::byte const*>(bytes), size, failure)) {
-            std::scoped_lock lock(mutex);
-            if (state == FrameWriterState::Cancelling) return false;
-            return false;
-        }
-        return true;
-    }
-
-    void closeInput() {
-        std::shared_ptr<ports::IProcessStdinPipe> activePipe;
-        {
-            std::scoped_lock lock(mutex);
-            activePipe = pipe;
-        }
-        if (activePipe) activePipe->closeInput();
-    }
-
-    [[nodiscard]] uint32_t waitForProcess() {
-        std::shared_ptr<ports::IProcessStdinPipe> activePipe;
-        {
-            std::scoped_lock lock(mutex);
-            activePipe = pipe;
-        }
-        if (!activePipe) return 1;
-        bool           timedOut = false;
-        uint32_t const exitCode = activePipe->waitForExit(60'000, timedOut);
-        {
-            std::scoped_lock lock(mutex);
-            if (timedOut) {
-                error   = error == ExportError::None ? ExportError::WriteFailed : error;
-                message = message.empty() ? "FFmpeg did not finish within the timeout" : message;
-                state   = FrameWriterState::Cancelling;
-            }
-            if (pipe == activePipe) pipe.reset();
-        }
-        return exitCode;
-    }
-
     void cleanupFiles(bool removeOutput) {
         std::error_code ec;
         std::filesystem::remove(temporary, ec);
-        std::filesystem::remove(log, ec);
         if (removeOutput) std::filesystem::remove(output, ec);
     }
 
-    // Downsampling a supersampled frame costs more than the pipe write, so it runs ahead of the encoder.
+    // Downsampling a supersampled frame costs more than the encode write, so it runs ahead of the encoder.
     void normalizeLoop() {
         while (true) {
             QueuedFrame item;
@@ -329,8 +210,8 @@ struct FfmpegVideoWriter::Impl {
     }
 
     void workerLoop() {
+        AvVideoSession       session;
         std::vector<uint8_t> rgba;
-        bool                 processStarted = false;
         while (true) {
             visuals::CapturedFrame item;
             {
@@ -362,40 +243,52 @@ struct FfmpegVideoWriter::Impl {
                 changed.notify_all();
             }
 
-            if (!processStarted) {
-                std::string launchFailure;
-                bool const  launched = launchProcess(launchFailure);
-                if (!launched) {
+            if (!session.isOpen()) {
+                AvVideoSessionConfig sessionConfig;
+                sessionConfig.outputPath = temporary;
+                sessionConfig.width      = item.width;
+                sessionConfig.height     = item.height;
+                sessionConfig.frameRate  = frameRate;
+                sessionConfig.plan       = encoderPlan;
+
+                std::string openError;
+                if (!session.open(sessionConfig, openError)) {
                     std::scoped_lock lock(mutex);
                     visuals::framePixelBufferPool().release(std::move(item.pixels));
                     if (state != FrameWriterState::Cancelling) {
-                        setFailureLocked(ExportError::WriterUnavailable, std::move(launchFailure));
+                        setFailureLocked(
+                            ExportError::WriterUnavailable,
+                            openError.empty() ? "Unable to open in-process video encoder session" : std::move(openError)
+                        );
                     }
                     break;
                 }
-                processStarted = true;
             }
 
             // Normalization already produced tightly packed RGBA, so the extra staging copy is skipped.
             size_t const   packedRowPitch = static_cast<size_t>(item.width) * 4;
             uint8_t const* frameBytes     = nullptr;
-            size_t         frameSize      = 0;
+            uint32_t       frameRowPitch  = 0;
             if (item.pixelFormat == visuals::FramePixelFormat::Rgba8 && item.rowPitch == packedRowPitch) {
-                frameBytes = reinterpret_cast<uint8_t const*>(item.pixels.data());
-                frameSize  = packedRowPitch * item.height;
+                frameBytes    = reinterpret_cast<uint8_t const*>(item.pixels.data());
+                frameRowPitch = item.rowPitch;
             } else {
                 detail::copyPackedRgba(item, rgba);
-                frameBytes = rgba.data();
-                frameSize  = rgba.size();
+                frameBytes    = rgba.data();
+                frameRowPitch = item.width * 4u;
             }
-            std::string writeFailure;
-            bool const  piped = writeBytes(frameBytes, frameSize, writeFailure);
+
+            std::string writeError;
+            bool const  encoded = session.writeRgbaFrame(frameBytes, frameRowPitch, writeError);
             {
                 std::scoped_lock lock(mutex);
                 visuals::framePixelBufferPool().release(std::move(item.pixels));
-                if (!piped) {
+                if (!encoded) {
                     if (state != FrameWriterState::Cancelling) {
-                        setFailureLocked(ExportError::WriteFailed, std::move(writeFailure));
+                        setFailureLocked(
+                            ExportError::WriteFailed,
+                            writeError.empty() ? "Failed to encode video frame" : std::move(writeError)
+                        );
                     }
                     break;
                 }
@@ -413,38 +306,37 @@ struct FfmpegVideoWriter::Impl {
             failureError = error;
         }
 
-        closeInput();
-        uint32_t const exitCode = processStarted ? waitForProcess() : 1;
-        ports::logDebug("FFmpeg process ended (exitCode={}, cancelled={})", exitCode, cancelled);
-        {
-            std::scoped_lock lock(mutex);
-            cancelled = state == FrameWriterState::Cancelling;
-            if (error != ExportError::None) failureError = error;
-        }
-        if (!cancelled && failureError == ExportError::None && processStarted && exitCode != 0) {
-            auto const       ffmpegMessage = readFfmpegLog(log);
-            std::scoped_lock lock(mutex);
-            error        = ExportError::WriteFailed;
-            message      = ffmpegMessage.empty() ? "FFmpeg failed to encode the video" : ffmpegMessage;
-            failureError = error;
-        }
-
-        bool completed = false;
-        if (!cancelled && failureError == ExportError::None && processStarted && exitCode == 0) {
-            std::scoped_lock lock(mutex);
-            if (state == FrameWriterState::Cancelling) {
-                cancelled = true;
-            } else {
-                std::error_code ec;
-                std::filesystem::rename(temporary, output, ec);
-                if (ec) {
-                    error        = ExportError::WriteFailed;
-                    message      = "Unable to commit the encoded MP4 file";
-                    failureError = error;
+        bool const hadFrames = session.isOpen();
+        bool       completed = false;
+        if (!cancelled && failureError == ExportError::None && hadFrames) {
+            std::string finishError;
+            if (!session.finish(finishError)) {
+                std::scoped_lock lock(mutex);
+                if (state == FrameWriterState::Cancelling) {
+                    cancelled = true;
                 } else {
-                    completed = true;
+                    error        = ExportError::WriteFailed;
+                    message      = finishError.empty() ? "FFmpeg failed to finalize the video" : std::move(finishError);
+                    failureError = error;
+                }
+            } else {
+                std::scoped_lock lock(mutex);
+                if (state == FrameWriterState::Cancelling) {
+                    cancelled = true;
+                } else {
+                    std::error_code ec;
+                    std::filesystem::rename(temporary, output, ec);
+                    if (ec) {
+                        error        = ExportError::WriteFailed;
+                        message      = "Unable to commit the encoded video file";
+                        failureError = error;
+                    } else {
+                        completed = true;
+                    }
                 }
             }
+        } else {
+            session.abort();
         }
         cleanupFiles(!completed);
 
@@ -479,33 +371,25 @@ struct FfmpegVideoWriter::Impl {
 
     void resetForOpen(CompiledExportPlan const& plan) {
         std::scoped_lock lock(mutex);
-        output               = plan.outputPath;
-        temporary            = temporaryVideoPath(output);
-        log                  = ffmpegLogPath(temporary);
-        executable           = ports::processRunner().locateFfmpeg().value_or(std::filesystem::path{});
-        frameRateNumerator   = plan.settings.frameRate.numerator;
-        frameRateDenominator = plan.settings.frameRate.denominator;
-        encodeArgs           = buildVideoEncodeArgs(plan.settings, chooseEncoder(plan.settings));
-        targetWidth          = plan.settings.resolutionX;
-        targetHeight         = plan.settings.resolutionY;
+        output       = plan.outputPath;
+        temporary    = temporaryVideoPath(output);
+        frameRate    = plan.settings.frameRate;
+        encoderPlan  = {};
+        targetWidth  = plan.settings.resolutionX;
+        targetHeight = plan.settings.resolutionY;
         requireAlpha =
             plan.settings.transparentBackground && supportsAlpha(plan.settings.container, plan.settings.videoCodec);
-        state                = FrameWriterState::Idle;
+        state     = FrameWriterState::Idle;
         submitted = written = nextFrameIndex = 0;
         frameWidth = frameHeight = 0;
         sourceWidth = sourceHeight = 0;
         error                      = ExportError::None;
         message.clear();
-        pipe.reset();
         normalizeFinished      = false;
         normalizeStarvedMicros = normalizeBlockedMicros = encodeStarvedMicros = 0;
         normalizeDepthSum = encodeDepthSum = normalizeDepthPeak = encodeDepthPeak = depthSamples = 0;
         recycleQueuesLocked();
     }
-
-    int64_t                  frameRateNumerator{60};
-    int64_t                  frameRateDenominator{1};
-    std::vector<std::string> encodeArgs;
 };
 
 FfmpegVideoWriter::FfmpegVideoWriter(uint32_t capacity) : mImpl(std::make_unique<Impl>(capacity)) {}
@@ -513,21 +397,28 @@ FfmpegVideoWriter::FfmpegVideoWriter(uint32_t capacity) : mImpl(std::make_unique
 FfmpegVideoWriter::~FfmpegVideoWriter() = default;
 
 bool FfmpegVideoWriter::isAvailable() {
-    auto const exe = ports::processRunner().locateFfmpeg();
-    return exe.has_value() && !exe->empty();
+    return !resolveEncoder(ExportVideoCodec::H264, ExportEncoderBackend::Auto, encoderCapabilitiesOrSoftware()).empty();
 }
 
 bool FfmpegVideoWriter::open(CompiledExportPlan const& plan) {
     mImpl->requestCancel();
     mImpl->wait();
     mImpl->resetForOpen(plan);
-    if (mImpl->executable.empty()) {
+
+    bool const alpha =
+        plan.settings.transparentBackground && supportsAlpha(plan.settings.container, plan.settings.videoCodec);
+    auto const caps        = detectedEncoderCapabilities().value_or(encoderCapabilitiesOrSoftware());
+    auto const encoderName = resolveEncoder(plan.settings.videoCodec, plan.settings.encoder, caps, alpha);
+    if (encoderName.empty() || !media::hasAvEncoder(encoderName)) {
         std::scoped_lock lock(mImpl->mutex);
         mImpl->error   = ExportError::WriterUnavailable;
-        mImpl->message = "FFmpeg was not found in the Playback tools directory or on PATH";
+        mImpl->message = encoderName.empty()
+                           ? "No usable video encoder is available for the chosen export settings"
+                           : "The selected video encoder is unavailable in libavcodec: " + encoderName;
         mImpl->state   = FrameWriterState::Faulted;
         return false;
     }
+    mImpl->encoderPlan = buildVideoEncoderPlan(plan.settings, encoderName);
 
     auto const      parent = mImpl->output.parent_path();
     std::error_code ec;
@@ -549,7 +440,12 @@ bool FfmpegVideoWriter::open(CompiledExportPlan const& plan) {
         std::scoped_lock lock(mImpl->mutex);
         mImpl->state = FrameWriterState::Running;
     }
-    ports::logDebug("FFmpeg video writer opened: executable={}", core::util::pathToUtf8(mImpl->executable));
+    ports::logDebug(
+        "In-process FFmpeg video writer opened: encoder={}, muxer={}, output={}",
+        mImpl->encoderPlan.encoderName,
+        mImpl->encoderPlan.muxerName,
+        core::util::pathToUtf8(mImpl->output)
+    );
     mImpl->worker     = std::thread([impl = mImpl.get()] { impl->workerLoop(); });
     mImpl->normalizer = std::thread([impl = mImpl.get()] { impl->normalizeLoop(); });
     return true;

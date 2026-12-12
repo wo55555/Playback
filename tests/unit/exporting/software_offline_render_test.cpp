@@ -320,7 +320,7 @@ TEST(SoftwareOfflineRenderTest, DriverFactoryReportsInstalledGuardsAndBuildsBoun
     EXPECT_FALSE(port.applyExportEcoMode);
     EXPECT_FALSE(port.exportBegin);
     EXPECT_FALSE(port.finalizeSidecar);
-    EXPECT_FALSE(port.muxAudioIntoVideo);
+    EXPECT_TRUE(port.muxAudioIntoVideo);
     EXPECT_TRUE(port.mixExternalAudioForExport);
 
     testing::fakes::FakeReplaySession session;

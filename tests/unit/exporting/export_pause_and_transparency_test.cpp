@@ -56,15 +56,6 @@ std::vector<Pixel> keyDownsample(
     return pixels;
 }
 
-std::string joinArgs(std::vector<std::string> const& args) {
-    std::string text;
-    for (auto const& arg : args) {
-        if (!text.empty()) text += ' ';
-        text += arg;
-    }
-    return text;
-}
-
 constexpr Pixel Sky{0, 255, 0, 255};
 constexpr Pixel Red{200, 10, 20, 255};
 constexpr Pixel Blue{10, 20, 240, 255};
@@ -237,34 +228,42 @@ TEST(TransparentExportTest, BuildsFfmpegAlphaEncodingArguments) {
     prores.container             = ExportContainer::Mov;
     prores.videoCodec            = ExportVideoCodec::ProRes;
     prores.transparentBackground = true;
-    EXPECT_EQ(
-        joinArgs(buildVideoEncodeArgs(prores, "prores_ks")),
-        "-c:v prores_ks -profile:v 4 -pix_fmt yuva444p10le -movflags +faststart"
-    );
-    prores.container = ExportContainer::Mkv;
-    EXPECT_EQ(joinArgs(buildVideoEncodeArgs(prores, "prores_ks")), "-c:v prores_ks -profile:v 4 -pix_fmt yuva444p10le");
+    auto const proresMov         = buildVideoEncoderPlan(prores, "prores_ks");
+    EXPECT_EQ(proresMov.encoderName, "prores_ks");
+    EXPECT_EQ(proresMov.profile, 4);
+    EXPECT_EQ(proresMov.pixelFormatName, "yuva444p10le");
+    EXPECT_FALSE(proresMov.muxerOptions.empty());
+    EXPECT_EQ(proresMov.muxerOptions[0].key, "movflags");
+    EXPECT_EQ(proresMov.muxerOptions[0].value, "+faststart");
+
+    prores.container     = ExportContainer::Mkv;
+    auto const proresMkv = buildVideoEncoderPlan(prores, "prores_ks");
+    EXPECT_EQ(proresMkv.encoderName, "prores_ks");
+    EXPECT_EQ(proresMkv.profile, 4);
+    EXPECT_EQ(proresMkv.pixelFormatName, "yuva444p10le");
+    EXPECT_TRUE(proresMkv.muxerOptions.empty());
 
     ExportSettings vp9;
     vp9.container             = ExportContainer::WebM;
     vp9.videoCodec            = ExportVideoCodec::Vp9;
     vp9.transparentBackground = true;
-    auto const vp9Args        = joinArgs(buildVideoEncodeArgs(vp9, "libvpx-vp9"));
-    EXPECT_TRUE(vp9Args.starts_with("-c:v libvpx-vp9 "));
-    EXPECT_TRUE(vp9Args.ends_with(" -pix_fmt yuva420p"));
-    // The bundled libvpx keeps the alpha plane with alt-ref frames on, so -auto-alt-ref is not needed.
-    EXPECT_EQ(vp9Args.find("-auto-alt-ref"), std::string::npos);
+    auto const vp9Plan        = buildVideoEncoderPlan(vp9, "libvpx-vp9");
+    EXPECT_EQ(vp9Plan.encoderName, "libvpx-vp9");
+    EXPECT_EQ(vp9Plan.pixelFormatName, "yuva420p");
 
     ExportSettings png;
     png.container             = ExportContainer::PngSequence;
     png.videoCodec            = ExportVideoCodec::Png;
     png.transparentBackground = true;
-    EXPECT_EQ(joinArgs(buildVideoEncodeArgs(png, "png")), "-c:v png -pix_fmt rgba");
+    auto const pngPlan        = buildVideoEncoderPlan(png, "png");
+    EXPECT_EQ(pngPlan.encoderName, "png");
+    EXPECT_EQ(pngPlan.pixelFormatName, "rgba");
 
     // Formats without alpha keep their opaque pixel format even when the option is on.
     ExportSettings h264;
     h264.transparentBackground = true;
     EXPECT_FALSE(supportsAlpha(h264.container, h264.videoCodec));
-    EXPECT_EQ(joinArgs(buildVideoEncodeArgs(h264, "libx264")).find("yuva"), std::string::npos);
+    EXPECT_EQ(buildVideoEncoderPlan(h264, "libx264").pixelFormatName, "yuv420p");
 }
 
 } // namespace

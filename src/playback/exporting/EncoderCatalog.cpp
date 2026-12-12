@@ -387,25 +387,6 @@ bool supportsAudio(ExportContainer container, AudioCodec codec) {
     return std::find(codecs.begin(), codecs.end(), codec) != codecs.end();
 }
 
-std::vector<std::string> buildAudioMuxArgs(ExportContainer container, AudioCodec codec, uint32_t bitrateKbps) {
-    std::vector<std::string> args{"-c:v", "copy", "-c:a", ffmpegAudioEncoder(codec)};
-    // ffmpeg's own Opus encoder, and FLAC inside MP4 on older builds, only run with the experimental flag.
-    if (codec != AudioCodec::Aac) {
-        args.emplace_back("-strict");
-        args.emplace_back("-2");
-    }
-    if (audioCodecUsesBitrate(codec)) {
-        auto const kbps = std::clamp(bitrateKbps, MinExportAudioBitrateKbps, MaxExportAudioBitrateKbps);
-        args.emplace_back("-b:a");
-        args.push_back(std::to_string(kbps) + "k");
-    }
-    if (container == ExportContainer::Mp4 || container == ExportContainer::Mov) {
-        args.emplace_back("-movflags");
-        args.emplace_back("+faststart");
-    }
-    return args;
-}
-
 AudioEncoderPlan buildAudioEncoderPlan(ExportContainer container, AudioCodec codec, uint32_t bitrateKbps) {
     AudioEncoderPlan plan;
     plan.encoderName  = ffmpegAudioEncoder(codec);
@@ -537,86 +518,6 @@ std::vector<ExportQuality> supportedQualities(ExportVideoCodec codec, std::strin
     std::vector<ExportQuality> qualities{ExportQuality::Low, ExportQuality::Medium, ExportQuality::High};
     if (supportsLossless(family, encoderName)) qualities.push_back(ExportQuality::Lossless);
     return qualities;
-}
-
-std::vector<std::string> buildVideoEncodeArgs(ExportSettings const& settings, std::string_view encoderName) {
-    auto const family   = familyOf(encoderName);
-    bool const alpha    = settings.transparentBackground && supportsAlpha(settings.container, settings.videoCodec);
-    bool const lossless = settings.quality == ExportQuality::Lossless && supportsLossless(family, encoderName);
-    auto const level    = levelIndex(settings.quality);
-    auto const speed    = settings.encodeSpeed;
-
-    std::vector<std::string> args{"-c:v", std::string(encoderName)};
-    auto                     add = [&args](std::string a, std::string b) {
-        args.push_back(std::move(a));
-        args.push_back(std::move(b));
-    };
-
-    switch (family) {
-    case EncoderFamily::X264:
-        add("-preset", x264Preset(speed));
-        if (lossless) add("-qp", "0");
-        else add("-crf", std::to_string(settings.videoCrf.value_or(CrfLevels[level])));
-        break;
-    case EncoderFamily::X265:
-        add("-preset", x264Preset(speed));
-        if (lossless) add("-x265-params", "lossless=1");
-        else add("-crf", std::to_string(CrfLevels[level]));
-        break;
-    case EncoderFamily::Nvenc:
-        add("-preset", nvencPreset(speed));
-        if (lossless) {
-            add("-tune", "lossless");
-        } else {
-            add("-rc", "vbr");
-            add("-cq", std::to_string(nvencCq(encoderName, level)));
-            add("-b:v", "0");
-        }
-        break;
-    case EncoderFamily::Amf:
-        add("-quality", amfQuality(speed));
-        add("-rc", "cqp");
-        add("-qp_i", std::to_string(amfQp(encoderName, level)));
-        add("-qp_p", std::to_string(amfQp(encoderName, level)));
-        break;
-    case EncoderFamily::Qsv:
-        add("-preset", qsvPreset(speed));
-        add("-global_quality", std::to_string(QpLevels[level]));
-        break;
-    case EncoderFamily::MediaFoundation:
-        add("-rate_control", "quality");
-        add("-quality", std::to_string(MfQualityLevels[level]));
-        break;
-    case EncoderFamily::SvtAv1:
-        add("-preset", std::to_string(svtAv1Preset(speed)));
-        add("-crf", std::to_string(Av1Vp9CrfLevels[level]));
-        break;
-    case EncoderFamily::Vpx:
-        add("-deadline", "good");
-        add("-cpu-used", std::to_string(vp9CpuUsed(speed)));
-        if (lossless) {
-            add("-lossless", "1");
-        } else {
-            add("-crf", std::to_string(Av1Vp9CrfLevels[level]));
-            add("-b:v", "0");
-        }
-        add("-row-mt", "1");
-        break;
-    case EncoderFamily::ProRes:
-        add("-profile:v", std::to_string(alpha ? ProRes4444Profile : ProResProfiles[level]));
-        break;
-    default:
-        break;
-    }
-
-    if (char const* pixelFormat = pixelFormatFor(family, alpha)) {
-        if (chromaSubsampled(pixelFormat)) add("-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2");
-        add("-pix_fmt", pixelFormat);
-    }
-    if (settings.container == ExportContainer::Mp4 || settings.container == ExportContainer::Mov) {
-        add("-movflags", "+faststart");
-    }
-    return args;
 }
 
 VideoEncoderPlan buildVideoEncoderPlan(ExportSettings const& settings, std::string_view encoderName) {

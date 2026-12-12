@@ -9,6 +9,7 @@
 #include "playback/exporting/ExportTypes.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
 #include "playback/media/AvRaii.h"
+#include "playback/media/AvSupport.h"
 #include "playback/ports/PcmAudioOutput.h"
 
 extern "C" {
@@ -205,56 +206,6 @@ public:
     SpawnStdoutHandler                   onSpawnStdout;
 };
 
-struct RecordingStdinPipeState {
-    std::mutex            mutex;
-    std::size_t           pipedBytes{0};
-    bool                  inputClosed{false};
-    bool                  terminated{false};
-    std::filesystem::path tempOutputPath;
-    std::string           outputPayload{"fake-mp4-stream"};
-};
-
-class RecordingStdinPipe final : public ports::IProcessStdinPipe {
-public:
-    explicit RecordingStdinPipe(std::shared_ptr<RecordingStdinPipeState> state) : mState(std::move(state)) {}
-
-    [[nodiscard]] bool write(std::byte const* /*data*/, std::size_t size, std::string& /*error*/) override {
-        std::lock_guard lock(mState->mutex);
-        mState->pipedBytes += size;
-        return true;
-    }
-
-    void closeInput() override {
-        std::filesystem::path targetPath;
-        std::string           payload;
-        {
-            std::lock_guard lock(mState->mutex);
-            mState->inputClosed = true;
-            targetPath          = mState->tempOutputPath;
-            payload             = mState->outputPayload;
-        }
-        if (!targetPath.empty()) {
-            std::ofstream out(targetPath, std::ios::binary | std::ios::trunc);
-            out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
-        }
-    }
-
-    void terminate() override {
-        std::lock_guard lock(mState->mutex);
-        mState->terminated = true;
-    }
-
-    [[nodiscard]] uint32_t waitForExit(uint32_t /*timeoutMs*/, bool& timedOut) override {
-        timedOut = false;
-        return 0u;
-    }
-
-    [[nodiscard]] uint64_t processId() const noexcept override { return 7777u; }
-
-private:
-    std::shared_ptr<RecordingStdinPipeState> mState;
-};
-
 void writeTextFile(std::filesystem::path const& path, std::string_view content) {
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
@@ -296,6 +247,118 @@ void writeTextFile(std::filesystem::path const& path, std::string_view content) 
     frame.colorSpace            = visuals::FrameColorSpace::SdrSrgb;
     frame.pixels.assign(static_cast<std::size_t>(width) * height * 4u, std::byte{tag});
     return frame;
+}
+
+struct DemuxCheckSummary {
+    int       videoStreams{0};
+    int       audioStreams{0};
+    AVCodecID videoCodec{AV_CODEC_ID_NONE};
+    AVCodecID audioCodec{AV_CODEC_ID_NONE};
+    int       width{0};
+    int       height{0};
+    int       videoPackets{0};
+    int       audioPackets{0};
+};
+
+[[nodiscard]] DemuxCheckSummary inspectDemuxFile(std::filesystem::path const& path) {
+    media::ensureAvLoggingConfigured();
+    std::string const utf8 = core::util::pathToUtf8(path);
+
+    AVFormatContext* rawCtx = nullptr;
+    EXPECT_GE(avformat_open_input(&rawCtx, utf8.c_str(), nullptr, nullptr), 0);
+    media::AvFormatInputPtr ctx(rawCtx);
+    if (!ctx) {
+        return {};
+    }
+    EXPECT_GE(avformat_find_stream_info(ctx.get(), nullptr), 0);
+
+    DemuxCheckSummary summary;
+    int               videoIdx = -1;
+    int               audioIdx = -1;
+    for (unsigned i = 0; i < ctx->nb_streams; ++i) {
+        AVStream const* stream = ctx->streams[i];
+        if (stream == nullptr || stream->codecpar == nullptr) {
+            continue;
+        }
+        if (stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            ++summary.videoStreams;
+            if (videoIdx < 0) {
+                videoIdx           = static_cast<int>(i);
+                summary.videoCodec = stream->codecpar->codec_id;
+                summary.width      = stream->codecpar->width;
+                summary.height     = stream->codecpar->height;
+            }
+        } else if (stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            ++summary.audioStreams;
+            if (audioIdx < 0) {
+                audioIdx           = static_cast<int>(i);
+                summary.audioCodec = stream->codecpar->codec_id;
+            }
+        }
+    }
+
+    media::AvPacketPtr pkt(av_packet_alloc());
+    if (pkt) {
+        while (av_read_frame(ctx.get(), pkt.get()) >= 0) {
+            if (pkt->stream_index == videoIdx) {
+                ++summary.videoPackets;
+            } else if (pkt->stream_index == audioIdx) {
+                ++summary.audioPackets;
+            }
+            av_packet_unref(pkt.get());
+        }
+    }
+    return summary;
+}
+
+void writeSilentMp4Frames(
+    std::filesystem::path const& outputDir,
+    std::filesystem::path const& outputPath,
+    uint32_t                     width,
+    uint32_t                     height,
+    uint64_t                     frameCount
+) {
+    ASSERT_TRUE(FfmpegVideoWriter::isAvailable());
+
+    CompiledExportPlan plan;
+    plan.settings.outputDirectory       = outputDir;
+    plan.settings.outputName            = core::util::pathToUtf8(outputPath.stem());
+    plan.settings.frameRate             = {60, 1};
+    plan.settings.resolutionX           = width;
+    plan.settings.resolutionY           = height;
+    plan.settings.container             = ExportContainer::Mp4;
+    plan.settings.videoCodec            = ExportVideoCodec::H264;
+    plan.settings.encoder               = ExportEncoderBackend::Software;
+    plan.settings.encodeSpeed           = exporting::VideoEncodeSpeed::Fastest;
+    plan.settings.transparentBackground = false;
+    plan.outputPath                     = outputPath;
+    plan.frameCount                     = frameCount;
+
+    FfmpegVideoWriter writer(2u);
+    ASSERT_TRUE(writer.open(plan));
+
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    for (uint64_t i = 0; i < frameCount; ++i) {
+        auto frame = makeRgbaFrame(i, width, height, static_cast<uint8_t>(0x11u + i * 0x11u));
+        for (;;) {
+            auto const res = writer.trySubmit(frame);
+            if (res == FrameWriterSubmitResult::Accepted) {
+                break;
+            }
+            ASSERT_EQ(res, FrameWriterSubmitResult::Backpressured);
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    ASSERT_TRUE(writer.requestFinish());
+    writer.wait();
+
+    auto const done = writer.status();
+    EXPECT_EQ(done.state, FrameWriterState::Completed);
+    EXPECT_EQ(done.error, ExportError::None);
+    EXPECT_EQ(done.submittedFrames, frameCount);
+    EXPECT_EQ(done.writtenFrames, frameCount);
+    EXPECT_TRUE(std::filesystem::is_regular_file(outputPath));
 }
 
 TEST(ProcessExportCoreTest, EcoModeJournalDetectsOnlyDeadSameHostMarkers) {
@@ -350,44 +413,49 @@ TEST(ProcessExportCoreTest, ExportAudioMuxerInvokesRunnerAndReplacesVideo) {
     ScopedTempDir const    tempDir("export_audio_muxer");
     FakePlatformHost       host(tempDir.path());
     ScopedFakePlatformHost hostGuard(host);
-    FakeProcessRunner      runner;
-    runner.ffmpegPath = tempDir.child("fake-ffmpeg");
-    ScopedProcessRunnerGuard runnerGuard(&runner);
-    ScopedCoreTeardown       teardown;
+    ScopedCoreTeardown     teardown;
+
+    auto const corruptVideo   = tempDir.child("corrupt.mp4");
+    auto const corruptMuxTemp = tempDir.child("corrupt.mux.mp4");
+    auto const corruptWav     = tempDir.child("corrupt.wav");
+    writeTextFile(corruptVideo, "silent-video-content");
+    writeTextFile(corruptWav, "sidecar-wav-content");
+
+    EXPECT_FALSE(muxAudioIntoVideo(corruptVideo, corruptWav, ExportContainer::Mp4, AudioCodec::Aac, 192u));
+    EXPECT_EQ(readTextFile(corruptVideo), "silent-video-content");
+    EXPECT_TRUE(std::filesystem::is_regular_file(corruptWav));
+    EXPECT_EQ(readTextFile(corruptWav), "sidecar-wav-content");
+    EXPECT_FALSE(std::filesystem::exists(corruptMuxTemp));
 
     auto const videoPath  = tempDir.child("clip.mp4");
+    auto const muxTemp    = tempDir.child("clip.mux.mp4");
     auto const sidecarWav = tempDir.child("clip.wav");
-    writeTextFile(videoPath, "silent-video-content");
-    writeTextFile(sidecarWav, "sidecar-wav-content");
+    writeSilentMp4Frames(tempDir.path(), videoPath, 64u, 64u, 4u);
 
-    bool                     shouldSucceed = false;
-    std::vector<std::string> lastArgs;
-    runner.onRunSync = [&](std::filesystem::path const& /*executable*/,
-                           std::vector<std::string> const& args,
-                           std::filesystem::path const&    logPath,
-                           uint32_t /*timeoutMs*/) -> std::optional<uint32_t> {
-        lastArgs = args;
-        if (!shouldSucceed) {
-            writeTextFile(logPath, "simulated mux failure\n");
-            return 1u;
-        }
-        if (!args.empty()) {
-            writeTextFile(core::util::utf8ToPath(args.back()), "muxed-video-content");
-        }
-        return 0u;
-    };
+    {
+        WavWriter wav;
+        ASSERT_TRUE(wav.open(sidecarWav, 2u));
+        std::vector<float> samples(4800u * 2u, 0.25f);
+        wav.append(samples.data(), samples.size());
+        wav.finalize();
+    }
 
-    EXPECT_FALSE(muxAudioIntoVideo(videoPath, sidecarWav, ExportContainer::Mp4, AudioCodec::Aac, 192u));
-    EXPECT_EQ(readTextFile(videoPath), "silent-video-content");
-    EXPECT_TRUE(std::filesystem::is_regular_file(sidecarWav));
-    EXPECT_EQ(readTextFile(sidecarWav), "sidecar-wav-content");
-
-    shouldSucceed = true;
     ASSERT_TRUE(muxAudioIntoVideo(videoPath, sidecarWav, ExportContainer::Mp4, AudioCodec::Aac, 192u));
-    ASSERT_FALSE(lastArgs.empty());
-    EXPECT_TRUE(lastArgs.back().ends_with(".mux.mp4"));
-    EXPECT_EQ(readTextFile(videoPath), "muxed-video-content");
+    EXPECT_TRUE(std::filesystem::is_regular_file(videoPath));
     EXPECT_FALSE(std::filesystem::exists(sidecarWav));
+    EXPECT_FALSE(std::filesystem::exists(muxTemp));
+
+    auto const summary = inspectDemuxFile(videoPath);
+    EXPECT_EQ(summary.videoStreams, 1);
+    EXPECT_EQ(summary.audioStreams, 1);
+    EXPECT_EQ(summary.videoCodec, AV_CODEC_ID_H264);
+    EXPECT_EQ(summary.audioCodec, AV_CODEC_ID_AAC);
+    EXPECT_EQ(summary.width, 64);
+    EXPECT_EQ(summary.height, 64);
+    EXPECT_GE(summary.videoPackets, 4);
+    EXPECT_GT(summary.audioPackets, 0);
+
+    (void)waitForEncoderCapabilities(std::chrono::milliseconds(2000));
 }
 
 TEST(ProcessExportCoreTest, EncoderDetectionParsesListingAndProbesHardware) {
@@ -420,93 +488,26 @@ TEST(ProcessExportCoreTest, FfmpegVideoWriterPipesRgbaAndCommitsOutput) {
     ScopedTempDir const    tempDir("ffmpeg_video_writer");
     FakePlatformHost       host(tempDir.path());
     ScopedFakePlatformHost hostGuard(host);
-    FakeProcessIdentity    identity;
-    identity.currentStamp = ports::ProcessStamp{5252u, 9002u, tempDir.child("game.exe")};
-    ScopedProcessIdentityGuard identityGuard(&identity);
-    FakeProcessRunner          runner;
-    runner.ffmpegPath = tempDir.child("fake-ffmpeg");
-    auto pipeState    = std::make_shared<RecordingStdinPipeState>();
+    ScopedCoreTeardown     teardown;
 
-    runner.onRunSync = [](std::filesystem::path const& /*executable*/,
-                          std::vector<std::string> const& args,
-                          std::filesystem::path const&    logPath,
-                          uint32_t /*timeoutMs*/) -> std::optional<uint32_t> {
-        if (std::find(args.begin(), args.end(), "-encoders") != args.end()) {
-            writeTextFile(
-                logPath,
-                "Encoders:\n"
-                " ------\n"
-                " V....D libx264              libx264 H.264 / AVC\n"
-            );
-            return 0u;
-        }
-        return 1u;
-    };
-
-    runner.onSpawnStdin = [&](std::filesystem::path const& /*executable*/,
-                              std::vector<std::string> const& args,
-                              std::filesystem::path const& /*logPath*/,
-                              std::string& error) -> std::unique_ptr<ports::IProcessStdinPipe> {
-        if (args.empty()) {
-            error = "missing output path";
-            return nullptr;
-        }
-        {
-            std::lock_guard lock(pipeState->mutex);
-            pipeState->tempOutputPath = core::util::utf8ToPath(args.back());
-        }
-        return std::make_unique<RecordingStdinPipe>(pipeState);
-    };
-
-    ScopedProcessRunnerGuard runnerGuard(&runner);
-    ScopedCoreTeardown       teardown;
-
-    ASSERT_TRUE(FfmpegVideoWriter::isAvailable());
-
-    constexpr uint32_t width      = 4u;
-    constexpr uint32_t height     = 2u;
+    constexpr uint32_t width      = 64u;
+    constexpr uint32_t height     = 64u;
+    constexpr uint64_t frameCount = 4u;
     auto const         outputPath = tempDir.child("export.mp4");
     auto const         tempPath   = tempDir.child("export.part.mp4");
 
-    CompiledExportPlan plan;
-    plan.settings.outputDirectory       = tempDir.path();
-    plan.settings.outputName            = "export";
-    plan.settings.frameRate             = {60, 1};
-    plan.settings.resolutionX           = width;
-    plan.settings.resolutionY           = height;
-    plan.settings.container             = ExportContainer::Mp4;
-    plan.settings.videoCodec            = ExportVideoCodec::H264;
-    plan.settings.encoder               = ExportEncoderBackend::Software;
-    plan.settings.transparentBackground = false;
-    plan.outputPath                     = outputPath;
-    plan.frameCount                     = 2;
-
-    FfmpegVideoWriter writer(2u);
-    ASSERT_TRUE(writer.open(plan));
-
-    auto frame0 = makeRgbaFrame(0u, width, height, 0x11u);
-    auto frame1 = makeRgbaFrame(1u, width, height, 0x22u);
-    EXPECT_EQ(writer.trySubmit(frame0), FrameWriterSubmitResult::Accepted);
-    EXPECT_EQ(writer.trySubmit(frame1), FrameWriterSubmitResult::Accepted);
-    ASSERT_TRUE(writer.requestFinish());
-    writer.wait();
-
-    auto const done = writer.status();
-    EXPECT_EQ(done.state, FrameWriterState::Completed);
-    EXPECT_EQ(done.error, ExportError::None);
-    EXPECT_EQ(done.submittedFrames, 2u);
-    EXPECT_EQ(done.writtenFrames, 2u);
-    EXPECT_TRUE(std::filesystem::is_regular_file(outputPath));
-    EXPECT_EQ(readTextFile(outputPath), "fake-mp4-stream");
+    writeSilentMp4Frames(tempDir.path(), outputPath, width, height, frameCount);
     EXPECT_FALSE(std::filesystem::exists(tempPath));
 
-    {
-        std::lock_guard lock(pipeState->mutex);
-        EXPECT_TRUE(pipeState->inputClosed);
-        EXPECT_EQ(pipeState->pipedBytes, static_cast<std::size_t>(2u) * width * height * 4u);
-    }
+    auto const summary = inspectDemuxFile(outputPath);
+    EXPECT_EQ(summary.videoStreams, 1);
+    EXPECT_EQ(summary.audioStreams, 0);
+    EXPECT_EQ(summary.videoCodec, AV_CODEC_ID_H264);
+    EXPECT_EQ(summary.width, 64);
+    EXPECT_EQ(summary.height, 64);
+    EXPECT_GE(summary.videoPackets, 4);
 
-    // Wait for the background encoder detection triggered by open() to finish before destroying the fake runner.
+    // Wait for the background encoder detection triggered by open() to finish before destroying the test host.
     (void)waitForEncoderCapabilities(std::chrono::milliseconds(2000));
 }
 

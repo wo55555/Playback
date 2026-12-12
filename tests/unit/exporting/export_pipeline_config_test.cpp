@@ -22,24 +22,14 @@ namespace {
 
 constexpr double kMegabyte = 1024.0 * 1024.0;
 
-std::string joinArgs(std::vector<std::string> const& args) {
-    std::string out;
-    for (auto const& arg : args) {
-        if (!out.empty()) out += ' ';
-        out += arg;
-    }
-    return out;
+bool hasOption(std::vector<AvKeyValueOption> const& options, std::string_view key, std::string_view value) {
+    return std::any_of(options.begin(), options.end(), [&](AvKeyValueOption const& opt) {
+        return opt.key == key && opt.value == value;
+    });
 }
 
-bool hasFlagValue(std::vector<std::string> const& args, std::string const& flag, std::string const& value) {
-    for (std::size_t i = 0; i + 1 < args.size(); ++i) {
-        if (args[i] == flag && args[i + 1] == value) return true;
-    }
-    return false;
-}
-
-bool hasFlag(std::vector<std::string> const& args, std::string const& flag) {
-    return std::find(args.begin(), args.end(), flag) != args.end();
+bool hasOptionKey(std::vector<AvKeyValueOption> const& options, std::string_view key) {
+    return std::any_of(options.begin(), options.end(), [&](AvKeyValueOption const& opt) { return opt.key == key; });
 }
 
 template <class T>
@@ -90,13 +80,13 @@ ExportSettings makeHdSettings(ExportVideoCodec codec, ExportQuality quality) {
     return settings;
 }
 
-std::vector<std::string>
-encodeArgsFor(ExportContainer container, ExportVideoCodec codec, ExportQuality quality, char const* encoder) {
+VideoEncoderPlan
+encodePlanFor(ExportContainer container, ExportVideoCodec codec, ExportQuality quality, char const* encoder) {
     ExportSettings settings;
     settings.container  = container;
     settings.videoCodec = codec;
     settings.quality    = quality;
-    return buildVideoEncodeArgs(settings, encoder);
+    return buildVideoEncoderPlan(settings, encoder);
 }
 
 TEST(EncoderCatalogTest, BuildsDefaultLibx264ArgsMatchingLegacyWriter) {
@@ -110,16 +100,19 @@ TEST(EncoderCatalogTest, BuildsDefaultLibx264ArgsMatchingLegacyWriter) {
     auto const caps    = makeAllEncoders();
     auto const encoder = resolveEncoder(settings.videoCodec, settings.encoder, caps);
     EXPECT_EQ(encoder, "libx264");
-    // The output half of the fixed command line FfmpegVideoWriter builds today.
-    EXPECT_EQ(
-        joinArgs(buildVideoEncodeArgs(settings, encoder)),
-        "-c:v libx264 -preset medium -crf 18 -vf pad=ceil(iw/2)*2:ceil(ih/2)*2 -pix_fmt yuv420p -movflags +faststart"
-    );
+    auto const plan = buildVideoEncoderPlan(settings, encoder);
+    EXPECT_EQ(plan.encoderName, "libx264");
+    EXPECT_EQ(plan.muxerName, "mp4");
+    EXPECT_EQ(plan.pixelFormatName, "yuv420p");
+    EXPECT_TRUE(plan.padToEven);
+    EXPECT_TRUE(hasOption(plan.codecOptions, "preset", "medium"));
+    EXPECT_TRUE(hasOption(plan.codecOptions, "crf", "18"));
+    EXPECT_TRUE(hasOption(plan.muxerOptions, "movflags", "+faststart"));
     EXPECT_TRUE(validate(settings, caps).empty());
 
     ExportSettings fast;
     fast.encodeSpeed = VideoEncodeSpeed::Fastest;
-    EXPECT_TRUE(hasFlagValue(buildVideoEncodeArgs(fast, "libx264"), "-preset", "ultrafast"));
+    EXPECT_TRUE(hasOption(buildVideoEncoderPlan(fast, "libx264").codecOptions, "preset", "ultrafast"));
 
     EXPECT_EQ(exportFormatForContainer(ExportContainer::Mp4), ExportFormat::Mp4Video);
     EXPECT_EQ(exportFormatForContainer(ExportContainer::WebM), ExportFormat::Mp4Video);
@@ -247,27 +240,33 @@ TEST(EncoderCatalogTest, ForcesSoftwareEncoderWhenTransparentBackgroundIsEnabled
     vp9.transparentBackground = true;
     vp9.audioCodec            = AudioCodec::Opus;
     EXPECT_TRUE(validate(vp9, all).empty());
-    auto const vp9Args = buildVideoEncodeArgs(vp9, "libvpx-vp9");
-    EXPECT_TRUE(hasFlagValue(vp9Args, "-pix_fmt", "yuva420p"));
-    EXPECT_FALSE(hasFlag(vp9Args, "-movflags"));
+    auto const vp9Plan = buildVideoEncoderPlan(vp9, "libvpx-vp9");
+    EXPECT_EQ(vp9Plan.pixelFormatName, "yuva420p");
+    EXPECT_FALSE(hasOptionKey(vp9Plan.muxerOptions, "movflags"));
 
     ExportSettings prores;
     prores.container             = ExportContainer::Mov;
     prores.videoCodec            = C::ProRes;
     prores.transparentBackground = true;
-    auto const proresArgs        = buildVideoEncodeArgs(prores, "prores_ks");
-    EXPECT_TRUE(hasFlagValue(proresArgs, "-profile:v", "4"));
-    EXPECT_TRUE(hasFlagValue(proresArgs, "-pix_fmt", "yuva444p10le"));
-    EXPECT_FALSE(hasFlag(proresArgs, "-vf"));
+    auto const proresPlan        = buildVideoEncoderPlan(prores, "prores_ks");
+    EXPECT_EQ(proresPlan.profile, 4);
+    EXPECT_EQ(proresPlan.pixelFormatName, "yuva444p10le");
+    EXPECT_FALSE(proresPlan.padToEven);
     EXPECT_EQ(qualityParamLabel("prores_ks", ExportQuality::High, true), "ProRes 4444");
 
     ExportSettings png;
     png.container             = ExportContainer::PngSequence;
     png.videoCodec            = C::Png;
     png.transparentBackground = true;
-    EXPECT_EQ(joinArgs(buildVideoEncodeArgs(png, "png")), "-c:v png -pix_fmt rgba");
+    auto const pngAlphaPlan   = buildVideoEncoderPlan(png, "png");
+    EXPECT_EQ(pngAlphaPlan.encoderName, "png");
+    EXPECT_EQ(pngAlphaPlan.pixelFormatName, "rgba");
+    EXPECT_FALSE(pngAlphaPlan.padToEven);
     png.transparentBackground = false;
-    EXPECT_EQ(joinArgs(buildVideoEncodeArgs(png, "png")), "-c:v png -pix_fmt rgb24");
+    auto const pngOpaquePlan  = buildVideoEncoderPlan(png, "png");
+    EXPECT_EQ(pngOpaquePlan.encoderName, "png");
+    EXPECT_EQ(pngOpaquePlan.pixelFormatName, "rgb24");
+    EXPECT_FALSE(pngOpaquePlan.padToEven);
 }
 
 TEST(EncoderCatalogTest, BuildsSoftwareQualityAndLosslessArguments) {
@@ -275,32 +274,34 @@ TEST(EncoderCatalogTest, BuildsSoftwareQualityAndLosslessArguments) {
     using Q        = ExportQuality;
     auto const mp4 = ExportContainer::Mp4;
 
-    EXPECT_TRUE(hasFlagValue(encodeArgsFor(mp4, C::H264, Q::Low, "libx264"), "-crf", "28"));
-    EXPECT_TRUE(hasFlagValue(encodeArgsFor(mp4, C::H264, Q::Medium, "libx264"), "-crf", "23"));
-    auto const x264Lossless = encodeArgsFor(mp4, C::H264, Q::Lossless, "libx264");
-    EXPECT_TRUE(hasFlagValue(x264Lossless, "-qp", "0"));
-    EXPECT_FALSE(hasFlag(x264Lossless, "-crf"));
+    EXPECT_TRUE(hasOption(encodePlanFor(mp4, C::H264, Q::Low, "libx264").codecOptions, "crf", "28"));
+    EXPECT_TRUE(hasOption(encodePlanFor(mp4, C::H264, Q::Medium, "libx264").codecOptions, "crf", "23"));
+    auto const x264Lossless = encodePlanFor(mp4, C::H264, Q::Lossless, "libx264");
+    EXPECT_TRUE(hasOption(x264Lossless.codecOptions, "qp", "0"));
+    EXPECT_FALSE(hasOptionKey(x264Lossless.codecOptions, "crf"));
 
-    EXPECT_TRUE(hasFlagValue(encodeArgsFor(mp4, C::H265, Q::High, "libx265"), "-crf", "18"));
-    EXPECT_TRUE(hasFlagValue(encodeArgsFor(mp4, C::H265, Q::Lossless, "libx265"), "-x265-params", "lossless=1"));
+    EXPECT_TRUE(hasOption(encodePlanFor(mp4, C::H265, Q::High, "libx265").codecOptions, "crf", "18"));
+    EXPECT_TRUE(
+        hasOption(encodePlanFor(mp4, C::H265, Q::Lossless, "libx265").codecOptions, "x265-params", "lossless=1")
+    );
 
-    auto const svt = encodeArgsFor(mp4, C::Av1, Q::High, "libsvtav1");
-    EXPECT_TRUE(hasFlagValue(svt, "-crf", "24"));
-    EXPECT_TRUE(hasFlagValue(svt, "-preset", "7"));
+    auto const svt = encodePlanFor(mp4, C::Av1, Q::High, "libsvtav1");
+    EXPECT_TRUE(hasOption(svt.codecOptions, "crf", "24"));
+    EXPECT_TRUE(hasOption(svt.codecOptions, "preset", "7"));
     ExportSettings svtFastest;
     svtFastest.videoCodec  = C::Av1;
     svtFastest.encodeSpeed = VideoEncodeSpeed::Fastest;
-    EXPECT_TRUE(hasFlagValue(buildVideoEncodeArgs(svtFastest, "libsvtav1"), "-preset", "9"));
+    EXPECT_TRUE(hasOption(buildVideoEncoderPlan(svtFastest, "libsvtav1").codecOptions, "preset", "9"));
 
     auto const webm = ExportContainer::WebM;
-    auto const vp9  = encodeArgsFor(webm, C::Vp9, Q::Low, "libvpx-vp9");
-    EXPECT_TRUE(hasFlagValue(vp9, "-crf", "40"));
-    EXPECT_TRUE(hasFlagValue(vp9, "-b:v", "0"));
-    EXPECT_TRUE(hasFlagValue(vp9, "-row-mt", "1"));
-    EXPECT_TRUE(hasFlagValue(vp9, "-pix_fmt", "yuv420p"));
-    auto const vp9Lossless = encodeArgsFor(webm, C::Vp9, Q::Lossless, "libvpx-vp9");
-    EXPECT_TRUE(hasFlagValue(vp9Lossless, "-lossless", "1"));
-    EXPECT_FALSE(hasFlag(vp9Lossless, "-crf"));
+    auto const vp9  = encodePlanFor(webm, C::Vp9, Q::Low, "libvpx-vp9");
+    EXPECT_TRUE(hasOption(vp9.codecOptions, "crf", "40"));
+    EXPECT_EQ(vp9.bitRate, 0);
+    EXPECT_TRUE(hasOption(vp9.codecOptions, "row-mt", "1"));
+    EXPECT_EQ(vp9.pixelFormatName, "yuv420p");
+    auto const vp9Lossless = encodePlanFor(webm, C::Vp9, Q::Lossless, "libvpx-vp9");
+    EXPECT_TRUE(hasOption(vp9Lossless.codecOptions, "lossless", "1"));
+    EXPECT_FALSE(hasOptionKey(vp9Lossless.codecOptions, "crf"));
 }
 
 TEST(EncoderCatalogTest, BuildsHardwareQualityAndLosslessArguments) {
@@ -308,26 +309,26 @@ TEST(EncoderCatalogTest, BuildsHardwareQualityAndLosslessArguments) {
     using Q        = ExportQuality;
     auto const mp4 = ExportContainer::Mp4;
 
-    auto const nvenc = encodeArgsFor(mp4, C::H264, Q::High, "h264_nvenc");
-    EXPECT_TRUE(hasFlagValue(nvenc, "-rc", "vbr"));
-    EXPECT_TRUE(hasFlagValue(nvenc, "-cq", "19"));
-    EXPECT_TRUE(hasFlagValue(nvenc, "-b:v", "0"));
-    EXPECT_TRUE(hasFlagValue(nvenc, "-preset", "p6"));
-    auto const nvencLossless = encodeArgsFor(mp4, C::H265, Q::Lossless, "hevc_nvenc");
-    EXPECT_TRUE(hasFlagValue(nvencLossless, "-tune", "lossless"));
-    EXPECT_FALSE(hasFlag(nvencLossless, "-cq"));
+    auto const nvenc = encodePlanFor(mp4, C::H264, Q::High, "h264_nvenc");
+    EXPECT_TRUE(hasOption(nvenc.codecOptions, "rc", "vbr"));
+    EXPECT_TRUE(hasOption(nvenc.codecOptions, "cq", "19"));
+    EXPECT_EQ(nvenc.bitRate, 0);
+    EXPECT_TRUE(hasOption(nvenc.codecOptions, "preset", "p6"));
+    auto const nvencLossless = encodePlanFor(mp4, C::H265, Q::Lossless, "hevc_nvenc");
+    EXPECT_TRUE(hasOption(nvencLossless.codecOptions, "tune", "lossless"));
+    EXPECT_FALSE(hasOptionKey(nvencLossless.codecOptions, "cq"));
 
-    auto const amf = encodeArgsFor(mp4, C::H264, Q::Medium, "h264_amf");
-    EXPECT_TRUE(hasFlagValue(amf, "-rc", "cqp"));
-    EXPECT_TRUE(hasFlagValue(amf, "-qp_i", "23"));
-    EXPECT_TRUE(hasFlagValue(amf, "-qp_p", "23"));
+    auto const amf = encodePlanFor(mp4, C::H264, Q::Medium, "h264_amf");
+    EXPECT_TRUE(hasOption(amf.codecOptions, "rc", "cqp"));
+    EXPECT_TRUE(hasOption(amf.codecOptions, "qp_i", "23"));
+    EXPECT_TRUE(hasOption(amf.codecOptions, "qp_p", "23"));
 
-    auto const qsv = encodeArgsFor(mp4, C::H264, Q::Low, "h264_qsv");
-    EXPECT_TRUE(hasFlagValue(qsv, "-global_quality", "28"));
-    EXPECT_TRUE(hasFlagValue(qsv, "-pix_fmt", "nv12"));
+    auto const qsv = encodePlanFor(mp4, C::H264, Q::Low, "h264_qsv");
+    EXPECT_TRUE(hasOption(qsv.codecOptions, "global_quality", "28"));
+    EXPECT_EQ(qsv.pixelFormatName, "nv12");
 
-    EXPECT_TRUE(hasFlagValue(encodeArgsFor(mp4, C::Av1, Q::High, "av1_nvenc"), "-cq", "24"));
-    EXPECT_TRUE(hasFlagValue(encodeArgsFor(mp4, C::Av1, Q::Low, "av1_amf"), "-qp_i", "160"));
+    EXPECT_TRUE(hasOption(encodePlanFor(mp4, C::Av1, Q::High, "av1_nvenc").codecOptions, "cq", "24"));
+    EXPECT_TRUE(hasOption(encodePlanFor(mp4, C::Av1, Q::Low, "av1_amf").codecOptions, "qp_i", "160"));
 }
 
 TEST(EncoderCatalogTest, BuildsProResAndGifQualityArguments) {
@@ -335,14 +336,20 @@ TEST(EncoderCatalogTest, BuildsProResAndGifQualityArguments) {
     using Q        = ExportQuality;
     auto const mov = ExportContainer::Mov;
 
-    EXPECT_TRUE(hasFlagValue(encodeArgsFor(mov, C::ProRes, Q::Low, "prores_ks"), "-profile:v", "1"));
-    EXPECT_TRUE(hasFlagValue(encodeArgsFor(mov, C::ProRes, Q::Medium, "prores_ks"), "-profile:v", "2"));
-    auto const proresHq = encodeArgsFor(mov, C::ProRes, Q::High, "prores_ks");
-    EXPECT_TRUE(hasFlagValue(proresHq, "-profile:v", "3"));
-    EXPECT_TRUE(hasFlagValue(proresHq, "-pix_fmt", "yuv422p10le"));
-    EXPECT_TRUE(hasFlagValue(proresHq, "-movflags", "+faststart"));
+    EXPECT_EQ(encodePlanFor(mov, C::ProRes, Q::Low, "prores_ks").profile, 1);
+    EXPECT_EQ(encodePlanFor(mov, C::ProRes, Q::Medium, "prores_ks").profile, 2);
+    auto const proresHq = encodePlanFor(mov, C::ProRes, Q::High, "prores_ks");
+    EXPECT_EQ(proresHq.profile, 3);
+    EXPECT_EQ(proresHq.pixelFormatName, "yuv422p10le");
+    EXPECT_TRUE(hasOption(proresHq.muxerOptions, "movflags", "+faststart"));
 
-    EXPECT_EQ(joinArgs(encodeArgsFor(ExportContainer::Gif, C::Gif, Q::High, "gif")), "-c:v gif");
+    auto const gifPlan = encodePlanFor(ExportContainer::Gif, C::Gif, Q::High, "gif");
+    EXPECT_EQ(gifPlan.encoderName, "gif");
+    EXPECT_EQ(gifPlan.muxerName, "gif");
+    EXPECT_EQ(gifPlan.pixelFormatName, "pal8");
+    EXPECT_FALSE(gifPlan.padToEven);
+    EXPECT_TRUE(gifPlan.codecOptions.empty());
+    EXPECT_TRUE(gifPlan.muxerOptions.empty());
 }
 
 TEST(EncoderCatalogTest, ListsSupportedQualitiesAndFormatsQualityParamLabels) {
@@ -432,18 +439,21 @@ TEST(EncoderCatalogTest, NormalizesLegacyDialogSettingsIntoPipelineConfig) {
     EXPECT_TRUE(validate(png, EncoderCapabilities{}).empty());
     EXPECT_TRUE(validate(png).empty());
 
-    // The dialog still passes its exact CRF; at the default 18 the command is unchanged.
-    mp4.videoCrf = 18;
-    EXPECT_EQ(
-        joinArgs(buildVideoEncodeArgs(mp4, "libx264")),
-        "-c:v libx264 -preset medium -crf 18 -vf pad=ceil(iw/2)*2:ceil(ih/2)*2 -pix_fmt yuv420p -movflags +faststart"
-    );
+    // The dialog still passes its exact CRF; at the default 18 the plan is unchanged.
+    mp4.videoCrf       = 18;
+    auto const mp4Plan = buildVideoEncoderPlan(mp4, "libx264");
+    EXPECT_EQ(mp4Plan.encoderName, "libx264");
+    EXPECT_TRUE(hasOption(mp4Plan.codecOptions, "preset", "medium"));
+    EXPECT_TRUE(hasOption(mp4Plan.codecOptions, "crf", "18"));
+    EXPECT_TRUE(mp4Plan.padToEven);
+    EXPECT_EQ(mp4Plan.pixelFormatName, "yuv420p");
+    EXPECT_TRUE(hasOption(mp4Plan.muxerOptions, "movflags", "+faststart"));
     mp4.videoCrf = 21;
-    EXPECT_TRUE(hasFlagValue(buildVideoEncodeArgs(mp4, "libx264"), "-crf", "21"));
-    EXPECT_TRUE(hasFlagValue(buildVideoEncodeArgs(mp4, "libx265"), "-crf", "18"));
+    EXPECT_TRUE(hasOption(buildVideoEncoderPlan(mp4, "libx264").codecOptions, "crf", "21"));
+    EXPECT_TRUE(hasOption(buildVideoEncoderPlan(mp4, "libx265").codecOptions, "crf", "18"));
     mp4.quality = ExportQuality::Lossless;
-    EXPECT_TRUE(hasFlagValue(buildVideoEncodeArgs(mp4, "libx264"), "-qp", "0"));
-    EXPECT_FALSE(hasFlag(buildVideoEncodeArgs(mp4, "libx264"), "-crf"));
+    EXPECT_TRUE(hasOption(buildVideoEncoderPlan(mp4, "libx264").codecOptions, "qp", "0"));
+    EXPECT_FALSE(hasOptionKey(buildVideoEncoderPlan(mp4, "libx264").codecOptions, "crf"));
 }
 
 TEST(EncoderCatalogTest, MapsAudioCodecsAndBitratesPerContainer) {
@@ -467,21 +477,32 @@ TEST(EncoderCatalogTest, MapsAudioCodecsAndBitratesPerContainer) {
 
 TEST(EncoderCatalogTest, BuildsFfmpegAudioMuxArguments) {
     ExportSettings const defaults;
-    EXPECT_EQ(
-        joinArgs(buildAudioMuxArgs(defaults.container, defaults.audioCodec, defaults.audioBitrateKbps)),
-        "-c:v copy -c:a aac -b:a 192k -movflags +faststart"
+    auto const aacPlan = buildAudioEncoderPlan(defaults.container, defaults.audioCodec, defaults.audioBitrateKbps);
+    EXPECT_EQ(aacPlan.encoderName, "aac");
+    EXPECT_EQ(aacPlan.muxerName, "mp4");
+    EXPECT_FALSE(aacPlan.experimental);
+    EXPECT_EQ(aacPlan.bitRate, 192'000);
+    EXPECT_TRUE(hasOption(aacPlan.muxerOptions, "movflags", "+faststart"));
+
+    auto const opusPlan = buildAudioEncoderPlan(ExportContainer::Mkv, AudioCodec::Opus, 96);
+    EXPECT_EQ(opusPlan.encoderName, "opus");
+    EXPECT_EQ(opusPlan.muxerName, "matroska");
+    EXPECT_TRUE(opusPlan.experimental);
+    EXPECT_EQ(opusPlan.bitRate, 96'000);
+    EXPECT_TRUE(opusPlan.muxerOptions.empty());
+
+    auto const flacPlan = buildAudioEncoderPlan(ExportContainer::Mkv, AudioCodec::Flac, 192);
+    EXPECT_EQ(flacPlan.encoderName, "flac");
+    EXPECT_EQ(flacPlan.muxerName, "matroska");
+    EXPECT_TRUE(flacPlan.experimental);
+    EXPECT_FALSE(flacPlan.bitRate.has_value());
+    EXPECT_TRUE(flacPlan.muxerOptions.empty());
+
+    EXPECT_EQ(buildAudioEncoderPlan(ExportContainer::Mov, AudioCodec::Aac, 999).bitRate, 320'000);
+    EXPECT_EQ(buildAudioEncoderPlan(ExportContainer::Mov, AudioCodec::Aac, 1).bitRate, 64'000);
+    EXPECT_FALSE(
+        hasOptionKey(buildAudioEncoderPlan(ExportContainer::WebM, AudioCodec::Opus, 128).muxerOptions, "movflags")
     );
-    EXPECT_EQ(
-        joinArgs(buildAudioMuxArgs(ExportContainer::Mkv, AudioCodec::Opus, 96)),
-        "-c:v copy -c:a opus -strict -2 -b:a 96k"
-    );
-    EXPECT_EQ(
-        joinArgs(buildAudioMuxArgs(ExportContainer::Mkv, AudioCodec::Flac, 192)),
-        "-c:v copy -c:a flac -strict -2"
-    );
-    EXPECT_TRUE(hasFlagValue(buildAudioMuxArgs(ExportContainer::Mov, AudioCodec::Aac, 999), "-b:a", "320k"));
-    EXPECT_TRUE(hasFlagValue(buildAudioMuxArgs(ExportContainer::Mov, AudioCodec::Aac, 1), "-b:a", "64k"));
-    EXPECT_FALSE(hasFlag(buildAudioMuxArgs(ExportContainer::WebM, AudioCodec::Opus, 128), "-movflags"));
 }
 
 TEST(EncoderCatalogTest, RejectsIncompatibleAudioCodecForContainer) {
@@ -1094,16 +1115,6 @@ TEST(ExportEstimateTest, NativeResolutionEstimatesFromHintAndStaysEmptyWithoutOn
     sized.resolutionX       = 1280;
     sized.resolutionY       = 720;
     EXPECT_EQ(estimateOutputBytes(sized, 60, "png").high, hinted.high);
-}
-
-bool hasOption(std::vector<AvKeyValueOption> const& options, std::string_view key, std::string_view value) {
-    return std::any_of(options.begin(), options.end(), [&](AvKeyValueOption const& opt) {
-        return opt.key == key && opt.value == value;
-    });
-}
-
-bool hasOptionKey(std::vector<AvKeyValueOption> const& options, std::string_view key) {
-    return std::any_of(options.begin(), options.end(), [&](AvKeyValueOption const& opt) { return opt.key == key; });
 }
 
 TEST(ExportPipelineConfigTest, MediaCodecBackendCatalogSummaryAndPresetRoundtrip) {

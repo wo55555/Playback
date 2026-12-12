@@ -153,7 +153,7 @@ ports::PlatformTraits AndroidPlatformHost::traits() const noexcept {
         .caseSensitiveFs            = true,
         .supportsFilePicker         = false,
         .supportsRevealPath         = false,
-        .supportsVideoEncoding      = false,
+        .supportsVideoEncoding      = true,
         .supportsGameAudioCapture   = false,
         .supportsExternalAudio      = true,
         .usesOverlayViewport        = true,

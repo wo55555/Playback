@@ -75,9 +75,6 @@ struct AudioEncoderPlan {
     std::vector<AvKeyValueOption> muxerOptions;
 };
 
-// Output-side arguments of the audio mux pass: video copy, audio codec, bitrate and container flags.
-[[nodiscard]] std::vector<std::string>
-buildAudioMuxArgs(ExportContainer container, AudioCodec codec, uint32_t bitrateKbps);
 [[nodiscard]] AudioEncoderPlan buildAudioEncoderPlan(ExportContainer container, AudioCodec codec, uint32_t bitrateKbps);
 
 // The FFmpeg encoder a backend uses for a codec, or empty when that backend has none.
@@ -97,9 +94,6 @@ availableBackends(ExportVideoCodec codec, EncoderCapabilities const& caps);
 // Empty when the encoder has a single fixed quality (GIF, PNG) and the selector should be hidden.
 [[nodiscard]] std::vector<ExportQuality> supportedQualities(ExportVideoCodec codec, std::string_view encoderName);
 
-// Output-side arguments: codec, speed preset, quality, pad filter, pixel format and container flags.
-[[nodiscard]] std::vector<std::string>
-                               buildVideoEncodeArgs(ExportSettings const& settings, std::string_view encoderName);
 [[nodiscard]] VideoEncoderPlan buildVideoEncoderPlan(ExportSettings const& settings, std::string_view encoderName);
 [[nodiscard]] std::string qualityParamLabel(std::string_view encoderName, ExportQuality quality, bool alpha = false);
 
