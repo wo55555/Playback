@@ -816,8 +816,9 @@ void ExportPage::drawBackgroundCard(EditorFrameContext const& ctx) {
 void ExportPage::drawAudioCard(EditorFrameContext const& ctx) {
     auto const traits                = ports::platformHost().traits();
     bool const supportsVideo         = ctx.state.capabilities.ffmpegVideoExport && traits.supportsVideoEncoding;
+    bool const supportsGameAudio     = traits.supportsGameAudioCapture;
     bool const supportsExternalAudio = traits.supportsExternalAudio;
-    if (!supportsVideo && !supportsExternalAudio) return;
+    if (!supportsVideo && !supportsGameAudio && !supportsExternalAudio) return;
 
     auto&      s                    = mState.settings;
     bool const timelapseTrackActive = keyframe::hasActiveTimelapseTrack(*ctx.state.project);
@@ -841,13 +842,24 @@ void ExportPage::drawAudioCard(EditorFrameContext const& ctx) {
     CollapsibleCardSpec spec{"##export-audio", title.c_str(), badge};
     spec.badgeCompact  = badge.substr(0, badge.rfind(" · "));
     bool gameAudio     = s.audio && !fixedTimelapse;
-    spec.switchValue   = &gameAudio;
-    spec.switchEnabled = !fixedTimelapse;
-    bool const open    = beginCollapsibleCard(spec, mState.audioOpen);
-    if (!fixedTimelapse && gameAudio != s.audio) s.audio = gameAudio;
+    bool extAudio      = s.externalAudio;
+    if (supportsGameAudio) {
+        spec.switchValue   = &gameAudio;
+        spec.switchEnabled = !fixedTimelapse;
+    } else {
+        spec.switchValue   = &extAudio;
+        spec.switchEnabled = true;
+    }
+    bool const open = beginCollapsibleCard(spec, mState.audioOpen);
+    if (supportsGameAudio) {
+        if (!fixedTimelapse && gameAudio != s.audio) s.audio = gameAudio;
+    } else {
+        if (extAudio != s.externalAudio) s.externalAudio = extAudio;
+    }
     if (!open) return;
 
-    if (fixedTimelapse) drawWrappedHint("playback.refactorEditor.export.gameAudioDisabledTimelapseHint"_tr());
+    if (supportsGameAudio && fixedTimelapse)
+        drawWrappedHint("playback.refactorEditor.export.gameAudioDisabledTimelapseHint"_tr());
     if (!muxes) {
         drawWrappedHint(trKey("playback.refactorEditor.export.disabledAudioSidecar"));
     } else {

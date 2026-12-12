@@ -392,7 +392,7 @@ void ExportPage::updateReadiness(EditorFrameContext const& ctx) {
     if (!traits.supportsExternalAudio && s.externalAudio) {
         s.externalAudio = false;
     }
-    if (!supportsVideo && !traits.supportsExternalAudio && s.audio) {
+    if (!traits.supportsGameAudioCapture && s.audio) {
         s.audio = false;
     }
 

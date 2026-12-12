@@ -361,7 +361,7 @@ std::optional<std::string> normalizePcmToDecodedAsset(
 
     uint64_t outFrames = inFrames;
     if (sourceSampleRate != DecodedAudioAsset::SampleRate) {
-        double const ratio  = static_cast<double>(DecodedAudioAsset::SampleRate) / static_cast<double>(sourceSampleRate);
+        double const ratio = static_cast<double>(DecodedAudioAsset::SampleRate) / static_cast<double>(sourceSampleRate);
         double const estOut = static_cast<double>(inFrames) * ratio;
         if (!std::isfinite(estOut) || estOut > static_cast<double>(MaxDecodedFrames)) {
             return std::string("Audio duration exceeds maximum decoded frame limit");

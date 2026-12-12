@@ -2,6 +2,7 @@
 
 #include "playback/app/EditorRuntimeHost.h"
 #include "playback/app/PlaybackUiHost.h"
+#include "playback/audio/ExternalAudioPreview.h"
 #include "playback/configuration/Config.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/recording/RecordingEngine.h"
@@ -22,6 +23,7 @@
 #include "playback/io/ReplayLibrary.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/android/AndroidPlatformHost.h"
+#include "playback/platform/android/audio/AndroidAAudioOutput.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/renderer/AndroidExportFrameCapture.h"
@@ -31,6 +33,7 @@
 #include "playback/platform/io/LibzipArchive.h"
 #include "playback/platform/io/StbImageCodec.h"
 #include "playback/ports/IRecordingSession.h"
+#include "playback/ports/PcmAudioOutput.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 #include "playback/profiles/TargetProfile.h"
@@ -186,10 +189,12 @@ public:
     bool load(pl::mod::ModContext& ctx) {
         mModId      = ctx.id();
         mModDir     = ctx.modRootPath();
-        mHost       = std::make_unique<AndroidPlatformHost>(mModDir, &ctx.logger());
-        mZipArchive = std::make_unique<io::LibzipArchive>();
+        mHost        = std::make_unique<AndroidPlatformHost>(mModDir, &ctx.logger());
+        mZipArchive  = std::make_unique<io::LibzipArchive>();
+        mAudioOutput = std::make_unique<AndroidAAudioOutput>();
         ports::setPlatformHost(mHost.get());
         ports::setZipArchive(mZipArchive.get());
+        ports::setPcmAudioOutput(mAudioOutput.get());
 
         state::loadIgnoredCustomPacketsPreference();
         state::loadRecordingIndicatorPreference();
@@ -222,6 +227,12 @@ public:
         }
         if (!ports::hasZipArchive()) {
             ports::setZipArchive(mZipArchive.get());
+        }
+        if (!mAudioOutput) {
+            mAudioOutput = std::make_unique<AndroidAAudioOutput>();
+        }
+        if (!ports::hasPcmAudioOutput()) {
+            ports::setPcmAudioOutput(mAudioOutput.get());
         }
 
         mEnabled.store(true, std::memory_order_release);
@@ -568,6 +579,7 @@ public:
         }
         mNativeUiPackPresent.store(false, std::memory_order_release);
         mExportingActive.store(false, std::memory_order_release);
+        audio::external::stopPreview();
 
         AndroidEglOverlay::instance().setFrameRenderCallback({});
         AndroidGameRuntime::instance().setTickCallback({});
@@ -624,6 +636,9 @@ public:
 
     bool unload(pl::mod::ModContext& ctx) {
         (void)disable(ctx);
+        audio::external::shutdownPreview();
+        ports::setPcmAudioOutput(nullptr);
+        mAudioOutput.reset();
         if (mHost && ports::tryPlatformHost() == mHost.get()) {
             ports::setPlatformHost(nullptr);
         }
@@ -753,6 +768,7 @@ private:
     std::filesystem::path                                     mModDir;
     std::unique_ptr<AndroidPlatformHost>                      mHost;
     std::unique_ptr<io::LibzipArchive>                        mZipArchive;
+    std::unique_ptr<AndroidAAudioOutput>                      mAudioOutput;
     std::unique_ptr<AndroidGameRuntimePort>                   mRuntimePort;
     std::unique_ptr<core::recording::RecordingEngine>         mRecordingEngine;
     std::unique_ptr<AndroidCompatRecorderSource>              mCompatRecorderSource;

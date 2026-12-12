@@ -156,9 +156,9 @@ void ExportPage::selectPreset(ex::ExportPreset const& preset) {
         copy.videoCodec = ex::ExportVideoCodec::Png;
         copy.encoder    = ex::ExportEncoderBackend::Software;
         copy.quality    = ex::ExportQuality::Lossless;
-        if (!traits.supportsExternalAudio) {
-            copy.audio = false;
-        }
+    }
+    if (!traits.supportsGameAudioCapture) {
+        copy.audio = false;
     }
     auto changes = ex::selectExportPreset(mState, copy, mCaps, ex::queryTransparentBackground(mState.settings));
     if (!traits.supportsExternalAudio) {

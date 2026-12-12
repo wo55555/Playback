@@ -35,6 +35,7 @@ struct PlatformTraits {
     bool      supportsFilePicker{true};
     bool      supportsRevealPath{true};
     bool      supportsVideoEncoding{true};
+    bool      supportsGameAudioCapture{true};
     bool      supportsExternalAudio{true};
     bool      usesOverlayViewport{false};
     // Capture is the EGL surface and cannot be resized to the export size, so 0x0 means that surface.

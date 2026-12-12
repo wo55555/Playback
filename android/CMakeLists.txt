@@ -484,6 +484,7 @@ set(PLAYBACK_ANDROID_MOD_SOURCES
     "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidModEntry.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidPlatformHost.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidFeatureStubs.cpp"
+    "${PLAYBACK_ROOT}/src/playback/platform/android/audio/AndroidAAudioOutput.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/input/AndroidInputBridge.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/renderer/AndroidEglOverlay.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/renderer/AndroidExportFrameCapture.cpp"
@@ -522,6 +523,7 @@ target_link_libraries(playback_android
     dl
     log
     android
+    aaudio
 )
 target_compile_options(playback_android PRIVATE
     -Wall

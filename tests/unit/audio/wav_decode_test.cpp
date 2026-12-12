@@ -434,8 +434,8 @@ TEST(WavDecodeTest, LoadAudioFileSyncUsesRegisteredPlatformDecoderForNonWav) {
             uint64_t                     maxFramesAt48k
         ) const override {
             ++callCount;
-            lastPath            = filePath;
-            lastMaxFramesAt48k  = maxFramesAt48k;
+            lastPath           = filePath;
+            lastMaxFramesAt48k = maxFramesAt48k;
             if (errorToReturn.has_value()) {
                 return errorToReturn;
             }

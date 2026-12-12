@@ -381,7 +381,8 @@ std::shared_ptr<DecodedAudioAsset const> loadAudioFileSync(std::string const& ut
         if (auto decodeErr = decoder->decodeFile(*maybePath, stream, MaxDecodedFrames); decodeErr.has_value()) {
             return makeFailedAsset(utf8Path, std::move(*decodeErr));
         }
-        if (auto normErr = normalizePcmToDecodedAsset(stream.pcmInterleaved, stream.sampleRate, stream.channels, *asset);
+        if (auto normErr =
+                normalizePcmToDecodedAsset(stream.pcmInterleaved, stream.sampleRate, stream.channels, *asset);
             normErr.has_value()) {
             return makeFailedAsset(utf8Path, std::move(*normErr));
         }
