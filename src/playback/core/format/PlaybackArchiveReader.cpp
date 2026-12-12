@@ -446,6 +446,20 @@ bool PlaybackArchiveReader::readersExhausted() const noexcept {
     return mCurrentChunkIndex + 1 >= static_cast<int>(mChunks.size()) && !mChunkReader.hasRemainingActions();
 }
 
+std::optional<int> PlaybackArchiveReader::nextForcedSnapshotChunk() const noexcept {
+    if (!mIsOpen || mChunkReader.hasRemainingActions() || mCurrentChunkIndex < 0) {
+        return std::nullopt;
+    }
+    int const nextIndex = mCurrentChunkIndex + 1;
+    if (nextIndex >= static_cast<int>(mChunks.size())) {
+        return std::nullopt;
+    }
+    if (!mChunks[static_cast<std::size_t>(nextIndex)].forcePlaySnapshot) {
+        return std::nullopt;
+    }
+    return nextIndex;
+}
+
 bool PlaybackArchiveReader::readNextTick(ReplayTickBatch& outBatch, bool& reachedEnd, std::string* error) {
     outBatch   = ReplayTickBatch{};
     reachedEnd = false;
@@ -486,6 +500,13 @@ bool PlaybackArchiveReader::readNextTick(ReplayTickBatch& outBatch, bool& reache
 
     TimelineSink sink(outBatch, this, resolveLevel, resolveSub);
 
+    auto isBatchEmpty = [&outBatch]() noexcept {
+        return outBatch.packets.empty() && !outBatch.localCamera.has_value() && outBatch.entityMoves.empty()
+            && outBatch.localViewSamples.empty() && outBatch.memorySounds.empty() && outBatch.modChannelDict.empty()
+            && outBatch.modStateBaselines.empty() && outBatch.modData.empty() && outBatch.persistentChunks.empty()
+            && outBatch.persistentBlockUpdates.empty() && outBatch.persistentItemUpdates.empty();
+    };
+
     while (true) {
         bool chunkEnded = false;
         if (!mChunkReader.readUntilNextTick(sink, chunkEnded, error)) {
@@ -502,18 +523,22 @@ bool PlaybackArchiveReader::readNextTick(ReplayTickBatch& outBatch, bool& reache
         }
 
         if (mCurrentChunkIndex + 1 < static_cast<int>(mChunks.size())) {
-            if (!openChunk(mCurrentChunkIndex + 1, error)) {
+            int const  nextIndex          = mCurrentChunkIndex + 1;
+            bool const nextForcesSnapshot = mChunks[static_cast<std::size_t>(nextIndex)].forcePlaySnapshot;
+            if (!isBatchEmpty() && (nextForcesSnapshot || !outBatch.modData.empty())) {
+                outBatch.tickIndex = mCurrentTick++;
+                return true;
+            }
+            if (!openChunk(nextIndex, error)) {
                 return false;
             }
+            auto dict                    = mChunkReader.readSnapshotModChannelDict();
+            outBatch.resetModChannelDict = true;
+            outBatch.modChannelDict      = std::move(dict);
             continue;
         }
 
-        bool const batchEmpty =
-            outBatch.packets.empty() && !outBatch.localCamera.has_value() && outBatch.entityMoves.empty()
-            && outBatch.localViewSamples.empty() && outBatch.memorySounds.empty() && outBatch.modChannelDict.empty()
-            && outBatch.modStateBaselines.empty() && outBatch.modData.empty() && outBatch.persistentChunks.empty()
-            && outBatch.persistentBlockUpdates.empty() && outBatch.persistentItemUpdates.empty();
-        if (batchEmpty) {
+        if (isBatchEmpty()) {
             reachedEnd = true;
             return true;
         }

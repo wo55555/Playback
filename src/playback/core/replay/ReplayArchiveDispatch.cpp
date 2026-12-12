@@ -261,6 +261,16 @@ bool ReplayArchiveDispatch::stepTicks(int count, ports::IReplayBackend& backend,
 
     int const clampedCount = std::max(0, count);
     for (int i = 0; i < clampedCount; ++i) {
+        std::size_t forcedGuard = 0;
+        while (auto const forcedChunk = mReader.nextForcedSnapshotChunk()) {
+            if (++forcedGuard > mSchedule.chunkCount()) {
+                break;
+            }
+            if (!dispatchSnapshot(*forcedChunk, backend, error)) {
+                return false;
+            }
+        }
+
         format::ReplayTickBatch batch;
         bool                    reachedEnd = false;
         if (!mReader.readNextTick(batch, reachedEnd, error)) {
@@ -448,6 +458,9 @@ void ReplayArchiveDispatch::dispatchTickBatch(
         }
     }
 
+    if (batch.resetModChannelDict) {
+        mModRouter.resetChunkDictionary();
+    }
     dispatchModDataBatch(batch.modChannelDict, batch.modStateBaselines, batch.modData, backend);
 
     for (auto const& chunkPayload : batch.persistentChunks) {

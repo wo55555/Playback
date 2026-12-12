@@ -47,6 +47,7 @@ struct ReplayTickBatch {
     std::vector<std::string>                persistentChunks;
     std::vector<PersistentBlockUpdateEntry> persistentBlockUpdates;
     std::vector<PersistentItemUpdateEntry>  persistentItemUpdates;
+    bool                                    resetModChannelDict{false};
 };
 
 struct ReplaySnapshotBatch {
@@ -89,6 +90,8 @@ public:
     // True when the open chunk's timeline is consumed and no later chunk remains. Mirrors the PC session's
     // reader index past the last reader.
     [[nodiscard]] bool readersExhausted() const noexcept;
+
+    [[nodiscard]] std::optional<int> nextForcedSnapshotChunk() const noexcept;
 
     [[nodiscard]] std::vector<int> scanDimensionTransitionTicks(std::string* error = nullptr);
 

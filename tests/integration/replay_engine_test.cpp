@@ -2,6 +2,7 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/replay/ReplayEngine.h"
@@ -866,6 +867,162 @@ TEST(ReplayEngineTest, PreviewAudioHooksReflectStateAndResetClipMuteOnStop) {
     EXPECT_TRUE(replay.isPreviewAudioMuted());
 
     audio::preview::resetState();
+}
+
+[[nodiscard]] std::vector<uint8_t> toZipBytes(std::string_view text) {
+    return std::vector<uint8_t>(text.begin(), text.end());
+}
+
+void writeSyntheticTwoChunkArchive(
+    std::filesystem::path const& archivePath,
+    IZipArchive&                 zip,
+    bool                         chunk1ForcePlaySnapshot
+) {
+    namespace ActionNames = core::action::ActionNames;
+
+    auto buildChunk = [](int32_t                     dimensionId,
+                         std::string_view            dimensionName,
+                         bool                        includeStartGame,
+                         std::string_view            channelName,
+                         std::vector<uint8_t> const& modPayload,
+                         std::string_view            tick0PacketPayload,
+                         std::string_view            tick1PacketPayload) {
+        core::format::PlaybackChunkWriter writer;
+        writer.writeHeader();
+        writer.startSnapshot();
+        writer.writeSnapshotContext(
+            PlaybackSnapshotContext{
+                .dimensionId   = dimensionId,
+                .dimensionName = std::string(dimensionName),
+            }
+        );
+        if (includeStartGame) {
+            writer.writeConfigurationPacket(PacketIds::StartGame, "config_start_game");
+        }
+        std::array<core::format::ModChannelDictEntry, 1> const dictEntries{
+            core::format::ModChannelDictEntry{1u, 0u, 1u, std::string(channelName)},
+        };
+        writer.startAction(ActionNames::ModChannelDict);
+        core::format::writeModChannelDict(writer.stream(), dictEntries);
+        writer.finishAction(ActionNames::ModChannelDict);
+        writer.endSnapshot();
+
+        if (!tick0PacketPayload.empty()) {
+            writer.writeGamePacket(PacketIds::UpdateBlock, tick0PacketPayload);
+        }
+        writer.startAction(ActionNames::ModData);
+        core::format::writeModData(writer.stream(), core::format::ModDataEntry{1u, false, 5001, modPayload});
+        writer.finishAction(ActionNames::ModData);
+        writer.writeNextTick();
+
+        if (!tick1PacketPayload.empty()) {
+            writer.writeGamePacket(PacketIds::UpdateBlock, tick1PacketPayload);
+        }
+        writer.writeNextTick();
+        return writer.popBuffer();
+    };
+
+    std::string const chunk0Bytes =
+        buildChunk(0, "minecraft:overworld", true, "mod:a", {0x01}, "chunk0_tick0", "chunk0_tick1");
+    std::string const chunk1Bytes = buildChunk(
+        chunk1ForcePlaySnapshot ? 1 : 0,
+        chunk1ForcePlaySnapshot ? "minecraft:nether" : "minecraft:overworld",
+        false,
+        "mod:b",
+        {0x02},
+        "chunk1_tick0",
+        "chunk1_tick1"
+    );
+
+    core::format::PlaybackMeta meta;
+    meta.schemaVersion   = core::format::PlaybackMeta::SchemaVersion;
+    meta.replayUuid      = "synthetic-two-chunk-uuid";
+    meta.name            = "SyntheticTwoChunk";
+    meta.worldName       = "SyntheticWorld";
+    meta.totalTicks      = 4;
+    meta.gameVersion     = "1.26.60";
+    meta.protocolVersion = 944;
+    meta.chunks.insert_or_assign("chunk_0.bin", core::format::PlaybackChunkMeta{2, false});
+    meta.chunks.insert_or_assign("chunk_1.bin", core::format::PlaybackChunkMeta{2, chunk1ForcePlaySnapshot});
+
+    std::string zipErr;
+    ASSERT_TRUE(zip.writeArchive(
+        archivePath,
+        {
+            ports::ZipWriteEntry{"metadata.json", toZipBytes(meta.toJson())},
+            ports::ZipWriteEntry{"chunk_0.bin",   toZipBytes(chunk0Bytes)  },
+            ports::ZipWriteEntry{"chunk_1.bin",   toZipBytes(chunk1Bytes)  },
+    },
+        zipErr
+    )) << zipErr;
+}
+
+TEST(ReplayEngineTest, SequentialPlaybackReloadsSnapshotModChannelDictAcrossChunks) {
+    ScopedTempDir    temp("replay_seq_mod_dict");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    std::filesystem::path const archivePath = temp.child("seq_mod_dict.playback");
+    writeSyntheticTwoChunkArchive(archivePath, zipPort.get(), false);
+
+    FakeReplayBackend replayBackend;
+    ReplayEngine      replay(replayBackend);
+
+    ASSERT_TRUE(replay.start(archivePath));
+    for (int i = 0; i < replay.getTotalTicks() - 1; ++i) {
+        replay.tickFrame(0.05f);
+    }
+
+    bool sawModA = false;
+    bool sawModB = false;
+    for (auto const& ev : replayBackend.modEvents) {
+        if (ev.channelName == "mod:a" && ev.payload == std::vector<uint8_t>{0x01}) {
+            sawModA = true;
+        }
+        if (ev.channelName == "mod:b" && ev.payload == std::vector<uint8_t>{0x02}) {
+            sawModB = true;
+        }
+        EXPECT_FALSE(ev.channelName == "mod:a" && ev.payload == std::vector<uint8_t>{0x02});
+    }
+    EXPECT_TRUE(sawModA);
+    EXPECT_TRUE(sawModB);
+}
+
+TEST(ReplayEngineTest, SequentialPlaybackDispatchesForcedSnapshotAcrossChunks) {
+    ScopedTempDir    temp("replay_seq_forced_snapshot");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    std::filesystem::path const archivePath = temp.child("seq_forced_snapshot.playback");
+    writeSyntheticTwoChunkArchive(archivePath, zipPort.get(), true);
+
+    FakeReplayBackend replayBackend;
+    ReplayEngine      replay(replayBackend);
+
+    ASSERT_TRUE(replay.start(archivePath));
+    EXPECT_EQ(replayBackend.beginSnapshotChunks, (std::vector<int32_t>{0}));
+    EXPECT_EQ(replayBackend.endSnapshotChunks, (std::vector<int32_t>{0}));
+
+    for (int i = 0; i < replay.getTotalTicks() - 1; ++i) {
+        replay.tickFrame(0.05f);
+    }
+
+    EXPECT_EQ(replayBackend.beginSnapshotChunks, (std::vector<int32_t>{0, 1}));
+    EXPECT_EQ(replayBackend.endSnapshotChunks, (std::vector<int32_t>{0, 1}));
+
+    bool sawChunk1Tick0 = false;
+    for (auto const& pkt : replayBackend.gamePackets) {
+        if (pkt.packetId == PacketIds::UpdateBlock && pkt.payload == "chunk1_tick0") {
+            sawChunk1Tick0 = true;
+        }
+    }
+    EXPECT_TRUE(sawChunk1Tick0);
 }
 
 } // namespace
