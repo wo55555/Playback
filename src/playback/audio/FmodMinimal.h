@@ -20,6 +20,18 @@ constexpr int          FMOD_CHANNELCONTROL_DSP_HEAD = -1;
 constexpr int          FMOD_CHANNELCONTROL_DSP_TAIL = -3;
 constexpr FMOD_RESULT  FMOD_OK                      = 0;
 constexpr int          FMOD_OUTPUTTYPE_NOSOUND_NRT  = 4;
+constexpr unsigned int FMOD_LOOP_OFF                = 0x1u;
+constexpr unsigned int FMOD_2D                      = 0x8u;
+constexpr unsigned int FMOD_CREATESAMPLE            = 0x200u;
+constexpr unsigned int FMOD_OPENMEMORY              = 0x800u;
+constexpr unsigned int FMOD_IGNORETAGS              = 0x08000000u;
+
+struct FMOD_CREATESOUNDEXINFO {
+    int          cbsize{0xe0};
+    unsigned int length{0};
+    uint8_t      reserved[0xe0 - 8]{};
+};
+static_assert(sizeof(FMOD_CREATESOUNDEXINFO) == 0xe0);
 
 struct FMOD_DSP_STATE {
     void*            instance;
@@ -50,6 +62,12 @@ struct CApi {
     int (*dspRelease)(void*){};
     int (*channelStop)(void*){};
     int (*groupGetName)(void*, char*, int){};
+    int (*createSound)(void*, char const*, unsigned int, FMOD_CREATESOUNDEXINFO*, void**){};
+    int (*playSound)(void*, void*, void*, FMOD_BOOL, void**){};
+    int (*soundRelease)(void*){};
+    int (*channelSetVolume)(void*, float){};
+    int (*channelSetPitch)(void*, float){};
+    int (*channelSetPaused)(void*, FMOD_BOOL){};
 };
 
 using FMOD_DSP_CREATE_CALLBACK  = FMOD_RESULT(PB_F_CALLBACK*)(FMOD_DSP_STATE*);

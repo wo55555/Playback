@@ -2,6 +2,7 @@
 
 #include "playback/ports/PlatformHost.h"
 
+#include <atomic>
 #include <mutex>
 #include <string>
 
@@ -26,6 +27,7 @@ public:
     void log(ports::LogLevel level, std::string_view message) const override;
 
     [[nodiscard]] ports::PlatformTraits traits() const noexcept override;
+    void                                setGameAudioCaptureSupported(bool supported) noexcept;
 
     bool patchVtableSlot(void** slot, void* newFn, void** oldFnOut) override;
 
@@ -45,6 +47,7 @@ public:
     bool saveConfig() const;
 
 private:
+    std::atomic<bool>  mGameAudioCaptureSupported{false};
     mutable std::mutex mVersionMutex;
     std::string        mRuntimeGameVersion;
     int                mRuntimeProtocolVersion{0};

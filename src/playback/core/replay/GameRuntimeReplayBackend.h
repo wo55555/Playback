@@ -68,6 +68,7 @@ public:
     void beginDimensionChange(int32_t dimensionId) override;
     void applyLocalPlayerPayload(std::string_view payload) override;
     void applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) override;
+    void onMemorySound(ports::ReplayMemorySoundEvent const& event) override;
     void onModData(ports::ReplayModRecordEvent const& event) override;
     void onTickAdvanced(int32_t currentTick, bool bulkSeek) override;
     void setTimeOfDayOverride(std::optional<double> ticks) override;

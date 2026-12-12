@@ -1,0 +1,257 @@
+#if defined(__ANDROID__)
+
+#include "playback/audio/AudioHooks.h"
+#include "playback/audio/FmodMinimal.h"
+#include "playback/audio/PreviewAudio.h"
+#include "playback/platform/android/runtime/AndroidGameRuntime.h"
+#include "playback/ports/PlatformHost.h"
+
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <dlfcn.h>
+#include <memory>
+#include <utility>
+
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+#include <pl/memory/Hook.hpp>
+#endif
+
+namespace playback::audio::hooks {
+namespace {
+
+fmod::CApi                    gApi{};
+std::shared_ptr<Policy const> gPolicy;
+std::atomic<void*>            gSystem{}, gSoundSystem{};
+std::atomic<bool>             gGateUpdateFloat{};
+thread_local unsigned         gDriveDepth{};
+
+struct Hook {
+    void* original{};
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+    pl::memory::HookHandle handle;
+
+    template <class Target, class Fn>
+    bool attach(Target target, Fn detour) {
+        if (!target) return false;
+        handle = pl::memory::HookHandle(
+            reinterpret_cast<pl::memory::FuncPtr>(target),
+            reinterpret_cast<pl::memory::FuncPtr>(detour),
+            &original,
+            pl::memory::HookPriority::Normal
+        );
+        if (handle.installed() && original) return true;
+        reset();
+        return false;
+    }
+#endif
+
+    void reset() {
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+        handle.reset();
+#endif
+        original = nullptr;
+    }
+};
+
+Hook    gUpdate, gInit, gPlaySound, gUpdateFloat, gEnable, gSetOutputDevice, gStreamPause;
+void*   gLibrary{};
+int32_t gFmodSystemOff{-1};
+
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+using PlaySoundFn = int (*)(void*, void*, void*, bool, void**);
+using SetPausedFn = int (*)(void*, bool);
+PlaySoundFn gCppPlaySound{};
+SetPausedFn gCppSetPaused{};
+
+void* symbol(char const* name) {
+    if (gLibrary) {
+        if (auto* address = dlsym(gLibrary, name)) return address;
+    }
+    return dlsym(RTLD_DEFAULT, name);
+}
+
+void* resolve(char const* first, char const* second) {
+    if (auto* address = symbol(first)) return address;
+    return symbol(second);
+}
+
+void resolveApi() {
+    auto bind = []<class Fn>(Fn& fn, char const* c, char const* cpp) { fn = reinterpret_cast<Fn>(resolve(c, cpp)); };
+    bind(gApi.getOutput, "FMOD_System_GetOutput", "_ZN4FMOD6System9getOutputEP15FMOD_OUTPUTTYPE");
+    bind(gApi.setOutput, "FMOD_System_SetOutput", "_ZN4FMOD6System9setOutputE15FMOD_OUTPUTTYPE");
+    bind(gApi.getDriver, "FMOD_System_GetDriver", "_ZN4FMOD6System9getDriverEPi");
+    bind(gApi.setDriver, "FMOD_System_SetDriver", "_ZN4FMOD6System9setDriverEi");
+    bind(gApi.getChannelsPlaying, "FMOD_System_GetChannelsPlaying", "_ZN4FMOD6System18getChannelsPlayingEPiS1_");
+    bind(
+        gApi.getMasterChannelGroup,
+        "FMOD_System_GetMasterChannelGroup",
+        "_ZN4FMOD6System21getMasterChannelGroupEPPNS_12ChannelGroupE"
+    );
+    bind(gApi.createDSP, "FMOD_System_CreateDSP", "_ZN4FMOD6System9createDSPEPK20FMOD_DSP_DESCRIPTIONPPNS_3DSPE");
+    bind(gApi.groupGetNumDSPs, "FMOD_ChannelGroup_GetNumDSPs", "_ZN4FMOD14ChannelControl10getNumDSPsEPi");
+    bind(gApi.groupGetDSPIndex, "FMOD_ChannelGroup_GetDSPIndex", "_ZN4FMOD14ChannelControl11getDSPIndexEPNS_3DSPEPi");
+    bind(gApi.groupAddDSP, "FMOD_ChannelGroup_AddDSP", "_ZN4FMOD14ChannelControl6addDSPEiPNS_3DSPE");
+    bind(gApi.groupRemoveDSP, "FMOD_ChannelGroup_RemoveDSP", "_ZN4FMOD14ChannelControl9removeDSPEPNS_3DSPE");
+    bind(gApi.groupStop, "FMOD_ChannelGroup_Stop", "_ZN4FMOD14ChannelControl4stopEv");
+    bind(gApi.dspRelease, "FMOD_DSP_Release", "_ZN4FMOD3DSP7releaseEv");
+    bind(gApi.channelStop, "FMOD_Channel_Stop", "_ZN4FMOD14ChannelControl4stopEv");
+    bind(gApi.groupGetName, "FMOD_ChannelGroup_GetName", "_ZN4FMOD12ChannelGroup7getNameEPci");
+    bind(
+        gApi.createSound,
+        "FMOD_System_CreateSound",
+        "_ZN4FMOD6System11createSoundEPKcjP22FMOD_CREATESOUNDEXINFOPPNS_5SoundE"
+    );
+    bind(gApi.soundRelease, "FMOD_Sound_Release", "_ZN4FMOD5Sound7releaseEv");
+    bind(gApi.channelSetVolume, "FMOD_Channel_SetVolume", "_ZN4FMOD14ChannelControl9setVolumeEf");
+    bind(gApi.channelSetPitch, "FMOD_Channel_SetPitch", "_ZN4FMOD14ChannelControl8setPitchEf");
+
+    // The C exports take an integer flag; the member functions take bool.
+    gApi.playSound = reinterpret_cast<decltype(gApi.playSound)>(symbol("FMOD_System_PlaySound"));
+    gCppPlaySound  = reinterpret_cast<PlaySoundFn>(
+        symbol("_ZN4FMOD6System9playSoundEPNS_5SoundEPNS_12ChannelGroupEbPPNS_7ChannelE")
+    );
+    if (!gApi.playSound && gCppPlaySound) {
+        gApi.playSound = [](void* system, void* sound, void* group, int paused, void** channel) {
+            return gCppPlaySound(system, sound, group, paused != 0, channel);
+        };
+    }
+    gApi.channelSetPaused = reinterpret_cast<decltype(gApi.channelSetPaused)>(symbol("FMOD_Channel_SetPaused"));
+    if (!gApi.channelSetPaused) {
+        gCppSetPaused = reinterpret_cast<SetPausedFn>(symbol("_ZN4FMOD14ChannelControl9setPausedEb"));
+        if (gCppSetPaused)
+            gApi.channelSetPaused = [](void* channel, int paused) { return gCppSetPaused(channel, paused != 0); };
+    }
+}
+
+int updateDetour(void* system) {
+    auto policy = std::atomic_load(&gPolicy);
+    if (policy && policy->shouldGateUpdate && policy->shouldGateUpdate()) return fmod::FMOD_OK;
+    gSystem.store(system);
+    return origUpdateFn()(system);
+}
+
+int initDetour(void* system, int channels, unsigned flags, void* extra) {
+    int const result = reinterpret_cast<decltype(&initDetour)>(gInit.original)(system, channels, flags, extra);
+    if (result == fmod::FMOD_OK) {
+        gSystem.store(system);
+        auto policy = std::atomic_load(&gPolicy);
+        if (policy && policy->onSystemReady) policy->onSystemReady(system);
+    }
+    return result;
+}
+
+template <class Flag>
+int playSoundDetour(void* system, void* sound, void* group, Flag paused, void** channel) {
+    auto      original = reinterpret_cast<decltype(&playSoundDetour<Flag>)>(gPlaySound.original);
+    int const result   = original(system, sound, group, paused, channel);
+    if (result == fmod::FMOD_OK && channel && *channel && group && preview::shouldDropNewSounds()) {
+        char name[128]{};
+        if (gApi.groupGetName(group, name, sizeof(name)) == fmod::FMOD_OK && std::strncmp(name, "Sound", 5) == 0)
+            gApi.channelStop(*channel);
+    }
+    return result;
+}
+
+void updateFloatDetour(void* soundSystem, float dt) {
+    gSoundSystem.store(soundSystem);
+    if (soundSystem && gFmodSystemOff >= 0 && !gSystem.load()) {
+        auto const* field    = static_cast<uint8_t const*>(soundSystem) + gFmodSystemOff;
+        void*       expected = nullptr;
+        gSystem.compare_exchange_strong(expected, *reinterpret_cast<void* const*>(field));
+    }
+    if (gGateUpdateFloat.load() && !gDriveDepth) return;
+    origUpdateFloatFn()(soundSystem, dt);
+}
+
+void enableDetour(void* soundSystem, bool enable) {
+    auto policy = std::atomic_load(&gPolicy);
+    if (policy && policy->deferEnable && policy->deferEnable(enable)) return;
+    origEnableFn()(soundSystem, enable);
+}
+
+void setOutputDeviceDetour(void* soundSystem, void const* deviceId) {
+    auto policy = std::atomic_load(&gPolicy);
+    if (policy && policy->deferSetOutputDevice && policy->deferSetOutputDevice(deviceId)) return;
+    origSetOutputDeviceFn()(soundSystem, deviceId);
+}
+
+void streamPauseDetour(void* soundSystem, uint64_t key) {
+    auto policy = std::atomic_load(&gPolicy);
+    if (policy && policy->skipStreamPauseWait && policy->skipStreamPauseWait()) return;
+    reinterpret_cast<decltype(&streamPauseDetour)>(gStreamPause.original)(soundSystem, key);
+}
+#endif
+
+} // namespace
+
+bool install() {
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+    if (gStreamPause.handle.installed()) return true;
+    auto const targets = platform::android::AndroidGameRuntime::instance().soundSystemFmodTargets();
+    gFmodSystemOff     = targets.fmodSystemOff;
+    gLibrary           = dlopen("libfmod.so", RTLD_NOLOAD | RTLD_NOW);
+    if (!gLibrary) gLibrary = dlopen("libfmod.so", RTLD_LAZY);
+    resolveApi();
+    if (!gUpdate.attach(resolve("_ZN4FMOD6System6updateEv", "FMOD_System_Update"), &updateDetour)
+        || !gInit.attach(resolve("_ZN4FMOD6System4initEijPv", "FMOD_System_Init"), &initDetour)
+        || !gUpdateFloat.attach(targets.updateFloat, &updateFloatDetour)
+        || !gEnable.attach(targets.enable, &enableDetour)
+        || !gSetOutputDevice.attach(targets.setOutputDevice, &setOutputDeviceDetour)
+        || !gStreamPause.attach(targets.streamPause, &streamPauseDetour)) {
+        ports::logWarn("Export audio hooks: incomplete; audio export disabled");
+        uninstall();
+        return false;
+    }
+    if (!gApi.channelStop || !gApi.groupGetName
+        || !(
+            gCppPlaySound ? gPlaySound.attach(gCppPlaySound, &playSoundDetour<bool>)
+                          : gPlaySound.attach(gApi.playSound, &playSoundDetour<int>)
+        )) {
+        ports::logWarn("Preview audio: silent while paused is unavailable");
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+void uninstall() {
+    preview::reset();
+    std::atomic_store(&gPolicy, std::shared_ptr<Policy const>{});
+    setGateUpdateFloat(false);
+    gPlaySound.reset();
+    gStreamPause.reset();
+    gSetOutputDevice.reset();
+    gEnable.reset();
+    gUpdateFloat.reset();
+    gInit.reset();
+    gUpdate.reset();
+    gSystem.store(nullptr);
+    gSoundSystem.store(nullptr);
+    gFmodSystemOff = -1;
+    gApi           = {};
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+    gCppPlaySound = nullptr;
+    gCppSetPaused = nullptr;
+#endif
+    if (gLibrary) dlclose(std::exchange(gLibrary, nullptr));
+}
+
+void setPolicy(Policy policy) { std::atomic_store(&gPolicy, std::make_shared<Policy const>(std::move(policy))); }
+OrigUpdateFn      origUpdateFn() { return reinterpret_cast<OrigUpdateFn>(gUpdate.original); }
+void*             currentSystem() { return gSystem.load(); }
+OrigUpdateFloatFn origUpdateFloatFn() { return reinterpret_cast<OrigUpdateFloatFn>(gUpdateFloat.original); }
+void*             currentSoundSystem() { return gSoundSystem.load(); }
+void              setGateUpdateFloat(bool gate) { gGateUpdateFloat.store(gate); }
+UpdateFloatDriveScope::UpdateFloatDriveScope() { ++gDriveDepth; }
+UpdateFloatDriveScope::~UpdateFloatDriveScope() { --gDriveDepth; }
+OrigEnableFn          origEnableFn() { return reinterpret_cast<OrigEnableFn>(gEnable.original); }
+OrigSetOutputDeviceFn origSetOutputDeviceFn() {
+    return reinterpret_cast<OrigSetOutputDeviceFn>(gSetOutputDevice.original);
+}
+fmod::CApi const& fmodApi() { return gApi; }
+
+} // namespace playback::audio::hooks
+
+#endif

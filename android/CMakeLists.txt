@@ -524,7 +524,10 @@ list(REMOVE_ITEM PLAYBACK_EDITOR_UI_SOURCES
 )
 
 set(PLAYBACK_ANDROID_MOD_SOURCES
+    "${PLAYBACK_ROOT}/src/playback/audio/ExportAudioCapture.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidModEntry.cpp"
+    "${PLAYBACK_ROOT}/src/playback/platform/android/audio/AndroidAudioHooks.cpp"
+    "${PLAYBACK_ROOT}/src/playback/platform/android/audio/AndroidFmodGainStage.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidPlatformHost.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidFeatureStubs.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/audio/AndroidAAudioOutput.cpp"

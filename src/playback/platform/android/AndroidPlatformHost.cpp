@@ -145,6 +145,10 @@ void AndroidPlatformHost::log(ports::LogLevel level, std::string_view message) c
 #endif
 }
 
+void AndroidPlatformHost::setGameAudioCaptureSupported(bool supported) noexcept {
+    mGameAudioCaptureSupported.store(supported, std::memory_order_release);
+}
+
 ports::PlatformTraits AndroidPlatformHost::traits() const noexcept {
     return ports::PlatformTraits{
         .defaultInputMode           = ports::InputMode::Touch,
@@ -154,7 +158,7 @@ ports::PlatformTraits AndroidPlatformHost::traits() const noexcept {
         .supportsFilePicker         = false,
         .supportsRevealPath         = false,
         .supportsVideoEncoding      = true,
-        .supportsGameAudioCapture   = false,
+        .supportsGameAudioCapture   = mGameAudioCaptureSupported.load(std::memory_order_acquire),
         .supportsExternalAudio      = true,
         .usesOverlayViewport        = true,
         .exportsAtNativeSurfaceSize = false,

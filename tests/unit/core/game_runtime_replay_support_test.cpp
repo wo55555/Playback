@@ -117,6 +117,14 @@ public:
         return base.isDimensionTransitionScreenVisible();
     }
 
+    bool playMemorySound(ports::RuntimeMemorySoundRequest const& request) override {
+        memorySounds.push_back(request);
+        return true;
+    }
+    void clearMemorySoundCache() override { ++memoryCacheClears; }
+
+    std::vector<ports::RuntimeMemorySoundRequest> memorySounds;
+    int                                           memoryCacheClears{0};
     fakes::FakeGameRuntime                       base;
     std::vector<bool>                            worldEnvActiveCalls;
     std::vector<PublishedTimeState>              publishedTimeStates;
@@ -175,6 +183,73 @@ TEST(GameRuntimeReplaySupportTest, FakeReturnsConfiguredDimensionAndScreen) {
     runtime.dimensionTransitionScreenVisible = true;
     EXPECT_EQ(runtime.readLocalDimensionId(), 2);
     EXPECT_TRUE(runtime.isDimensionTransitionScreenVisible());
+}
+
+TEST(GameRuntimeReplaySupportTest, MemoryAudioCapabilityTracksRuntime) {
+    fakes::FakeGameRuntime                 runtime;
+    core::replay::GameRuntimeReplayBackend backend(runtime);
+    runtime.caps.memoryAudio = false;
+    EXPECT_FALSE(backend.capabilities().supportsMemoryAudio);
+    runtime.caps.memoryAudio = true;
+    EXPECT_TRUE(backend.capabilities().supportsMemoryAudio);
+}
+
+TEST(GameRuntimeReplaySupportTest, MemorySoundForwardsPayloadAndAttenuatesFromRecorder) {
+    RecordingWorldEnvRuntime runtime;
+    runtime.base.caps.memoryAudio = true;
+    runtime.base.livePose.valid   = true;
+    runtime.base.worldEntities.push_back({.x = 17.0f, .y = runtime.base.livePose.y, .recorder = true});
+    core::replay::GameRuntimeReplayBackend backend(runtime);
+    std::vector<uint8_t> const             blob{1, 0, 2};
+    ports::ReplayMemorySoundEvent const    event{
+           .soundName            = "voice",
+           .contentHash          = 42,
+           .minDistance          = 2.0f,
+           .maxDistance          = 16.0f,
+           .volume               = 0.8f,
+           .pitch                = 1.25f,
+           .useLegacyMaxDistance = true,
+           .isTTS                = true,
+           .blob                 = &blob,
+    };
+    backend.onMemorySound(event);
+    ASSERT_EQ(runtime.memorySounds.size(), 1u);
+    auto const& request = runtime.memorySounds.front();
+    EXPECT_EQ(request.soundName, event.soundName);
+    EXPECT_EQ(request.contentHash, event.contentHash);
+    EXPECT_EQ(request.data, blob.data());
+    EXPECT_EQ(request.size, blob.size());
+    EXPECT_FALSE(request.is3D);
+    EXPECT_EQ(request.minDistance, event.minDistance);
+    EXPECT_EQ(request.maxDistance, event.maxDistance);
+    EXPECT_NEAR(request.volume, 0.2f, 0.00001f);
+    EXPECT_EQ(request.pitch, event.pitch);
+    EXPECT_TRUE(request.useLegacyMaxDistance);
+    EXPECT_TRUE(request.isTTS);
+
+    backend.leaveReplayWorld();
+    EXPECT_EQ(runtime.memoryCacheClears, 1);
+}
+
+TEST(GameRuntimeReplaySupportTest, MemorySoundSkipsBulkSeekAndSubthresholdEffectiveVolume) {
+    RecordingWorldEnvRuntime runtime;
+    runtime.base.caps.memoryAudio = true;
+    runtime.base.livePose.valid   = true;
+    runtime.base.worldEntities.push_back({.x = 17.0f, .y = runtime.base.livePose.y, .recorder = true});
+    core::replay::GameRuntimeReplayBackend backend(runtime);
+    std::vector<uint8_t> const             blob{1};
+    ports::ReplayMemorySoundEvent          event{.soundName = "voice", .blob = &blob};
+    backend.setBulkSeekMode(true);
+    backend.onMemorySound(event);
+    EXPECT_TRUE(runtime.memorySounds.empty());
+    backend.setBulkSeekMode(false);
+    event.volume = 0.019f;
+    backend.onMemorySound(event);
+    EXPECT_TRUE(runtime.memorySounds.empty());
+    event.volume = 0.02f;
+    backend.onMemorySound(event);
+    ASSERT_EQ(runtime.memorySounds.size(), 1u);
+    EXPECT_EQ(runtime.memorySounds.front().volume, 0.005f);
 }
 
 TEST(GameRuntimeReplaySupportTest, EnterLeaveAndDestroyToggleWorldEnvActive) {

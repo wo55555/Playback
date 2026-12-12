@@ -3,6 +3,7 @@
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -43,6 +44,21 @@ struct RuntimeCapabilities {
     bool worldLaunch{false};
     bool nativeUi{false};
     bool resourcePacks{false};
+    bool memoryAudio{false};
+};
+
+struct RuntimeMemorySoundRequest {
+    std::string_view soundName;
+    uint64_t         contentHash{};
+    uint8_t const*   data{nullptr};
+    std::size_t      size{};
+    bool             is3D{false};
+    float            minDistance{};
+    float            maxDistance{};
+    float            volume{1.0f};
+    float            pitch{1.0f};
+    bool             useLegacyMaxDistance{false};
+    bool             isTTS{false};
 };
 
 // Narrow runtime port decoupling shared recording and replay engines in playback_core
@@ -119,6 +135,10 @@ public:
     virtual void               setExportTimelineActive(bool /*active*/) {}
     [[nodiscard]] virtual bool mountReplayResourcePacks(std::filesystem::path const& /*replayFile*/) { return false; }
     virtual void               unmountReplayResourcePacks() {}
+
+    // The name and audio bytes are borrowed for the duration of the call.
+    virtual bool playMemorySound(RuntimeMemorySoundRequest const&) { return false; }
+    virtual void clearMemorySoundCache() {}
 };
 
 } // namespace playback::ports

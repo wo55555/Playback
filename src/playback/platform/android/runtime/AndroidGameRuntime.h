@@ -88,13 +88,25 @@ struct NativeUiCallbacks {
     std::function<NativeUiSnapshot()> querySnapshot;
 };
 
+struct SoundSystemFmodTargets {
+    uintptr_t updateFloat     = 0;
+    uintptr_t updateThunk     = 0;
+    uintptr_t enable          = 0;
+    uintptr_t setOutputDevice = 0;
+    uintptr_t streamPause     = 0;
+    uintptr_t loadFromMemory  = 0;
+    int32_t   fmodSystemOff   = -1;
+    int32_t   enabledOff      = -1;
+};
+
 // Manages live Android ARM64 runtime hooks against libminecraftpe.so using resolved anchors.
 class AndroidGameRuntime {
 public:
     using TickCallback          = std::function<void(int tickDelta, uint32_t packetsDelta)>;
-    using PacketRecordCallback  = std::function<void(uint16_t packetId, std::string payload)>;
-    using WorldExitCallback     = std::function<void()>;
-    using WorldEntitiesProvider = std::function<std::optional<std::vector<ports::WorldEntitySnapshot>>()>;
+    using PacketRecordCallback      = std::function<void(uint16_t packetId, std::string payload)>;
+    using MemorySoundRecordCallback = std::function<void(std::string_view, char const*, size_t)>;
+    using WorldExitCallback         = std::function<void()>;
+    using WorldEntitiesProvider     = std::function<std::optional<std::vector<ports::WorldEntitySnapshot>>()>;
 
     // Matches libc++ std::shared_ptr<void> layout (16 bytes) with a non-trivial destructor
     // so AAPCS64 returns via x8 without mutating reference counts in packet creation detours.
@@ -163,6 +175,8 @@ public:
 
     void setTickCallback(TickCallback cb);
     void setPacketRecordCallback(PacketRecordCallback cb);
+    // Path and audio bytes are borrowed for the duration of the callback.
+    void setMemorySoundRecordCallback(MemorySoundRecordCallback cb);
     void setWorldExitCallback(WorldExitCallback cb);
     void setWorldEntitiesProvider(WorldEntitiesProvider provider);
     void setRecordingPacketsActive(bool active);
@@ -252,6 +266,7 @@ public:
     void                   clearRenderChunkMeshData(void* renderChunkShared) const noexcept;
     void                   resetRenderChunkGeometry(void* renderChunkGeometry) const noexcept;
 
+    [[nodiscard]] SoundSystemFmodTargets soundSystemFmodTargets() const noexcept;
     bool                setFmodNrtHooksEnabled(bool enable);
     [[nodiscard]] bool  isFmodNrtHooksInstalled() const noexcept;
     void                setFmodGateUpdateFloat(bool gate) noexcept;
@@ -373,6 +388,7 @@ public:
         uintptr_t a7
     );
     void      onSsfUpdate(void* ssf, float dt);
+    bool      onSsfLoadFromMemory(void* ssf, void const* corePath, char const* data, uint64_t size);
     int       onSsfUpdateThunk(void* ssf);
     uintptr_t onSsfStreamPause(void* ssf, uintptr_t a1, uintptr_t a2, uintptr_t a3);
     void      onActorRenderDispatcherRender6(
@@ -571,7 +587,11 @@ private:
     TickCallback mTickCallback;
 
     std::mutex           mPacketRecordCallbackMutex;
-    PacketRecordCallback mPacketRecordCallback;
+    PacketRecordCallback      mPacketRecordCallback;
+    std::mutex                mMemorySoundRecordMutex;
+    MemorySoundRecordCallback mMemorySoundRecordCallback;
+    std::atomic<bool>         mSsfLoadFromMemoryHooked{false};
+    void*                     mOrigSsfLoadFromMemory{nullptr};
 
     std::mutex        mWorldExitCallbackMutex;
     WorldExitCallback mWorldExitCallback;

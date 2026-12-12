@@ -3,9 +3,12 @@
 #include "playback/ports/IGameRuntime.h"
 
 #include <cstdint>
+#include <deque>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace playback::platform::android {
@@ -13,10 +16,12 @@ namespace playback::platform::android {
 // Adapts AndroidGameRuntime to the platform-independent ports::IGameRuntime interface.
 class AndroidGameRuntimePort final : public ports::IGameRuntime {
 public:
-    AndroidGameRuntimePort()           = default;
-    ~AndroidGameRuntimePort() override = default;
+    AndroidGameRuntimePort() = default;
+    ~AndroidGameRuntimePort() override;
 
     [[nodiscard]] ports::RuntimeCapabilities capabilities() const noexcept override;
+    bool                                     playMemorySound(ports::RuntimeMemorySoundRequest const& request) override;
+    void                                     clearMemorySoundCache() override;
 
     [[nodiscard]] bool                                    isInWorld() const noexcept override;
     [[nodiscard]] bool                                    isInServer() const noexcept override;
@@ -60,6 +65,12 @@ public:
     [[nodiscard]] bool     injectPacketOnGameThread(uint16_t packetId, std::string_view payload) override;
     [[nodiscard]] uint64_t subChunkRequestCount() const noexcept override;
     [[nodiscard]] std::vector<std::string> takePendingSubChunkRequests() override;
+
+private:
+    std::mutex                          mMemorySoundMutex;
+    void*                               mMemorySoundSystem{};
+    std::unordered_map<uint64_t, void*> mMemorySounds;
+    std::deque<uint64_t>                mMemorySoundOrder;
 };
 
 } // namespace playback::platform::android

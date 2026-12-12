@@ -1009,7 +1009,7 @@ struct RuntimeImage {
     }
 
     // Locate the ARM64 .plt stub VA for a dynamically imported symbol via .rela.plt (DT_JMPREL).
-    [[nodiscard]] uintptr_t findPltStubBySymbol(std::string_view symbolName) const noexcept {
+    [[nodiscard]] uintptr_t findPltStubBySymbol(std::string_view symbolName, bool prefix = false) const noexcept {
         if (dynsymAddr == 0 || dynstrRange.start == 0 || jmprelRange.start == 0 || loadBias == 0) {
             return 0;
         }
@@ -1029,7 +1029,7 @@ struct RuntimeImage {
             auto const*  s     = reinterpret_cast<char const*>(strOff);
             size_t const avail = static_cast<size_t>(dynstrRange.end - strOff);
             if (avail > symbolName.size() && std::memcmp(s, symbolName.data(), symbolName.size()) == 0
-                && s[symbolName.size()] == '\0') {
+                && (prefix || s[symbolName.size()] == '\0')) {
                 targetGotVa = loadBias + static_cast<uintptr_t>(r.r_offset);
                 break;
             }
@@ -8107,6 +8107,109 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
                 return hop.has_value() && !hop->isBl && hop->target == pltVa;
             };
 
+            auto systemImport = [&](std::string_view name) {
+                return img.findPltStubBySymbol(
+                    "_ZN4FMOD6System" + std::to_string(name.size()) + std::string(name) + "E",
+                    true
+                );
+            };
+            std::array const outputImports{
+                systemImport("getNumDrivers"),
+                systemImport("getDriverInfo"),
+                systemImport("setDriver"),
+                systemImport("setOutput")
+            };
+            std::array const mixerImports{systemImport("mixerSuspend"), systemImport("mixerResume")};
+            uintptr_t const  createSound = systemImport("createSound");
+
+            // The mode may be spilled for the optional raw-format callback, then reloaded into w2.
+            auto passesOpenMemory = [](uint32_t const* ins, size_t call) {
+                uint32_t reg = 2;
+                for (size_t i = call; i-- > 0 && call - i <= 96u;) {
+                    uint32_t const w = ins[i];
+                    if (auto const mov = decMovzW(w); mov && mov->rd == reg) return (mov->imm16 & 0x800u) != 0;
+                    if ((w & 0xFFE00C1Fu) != 0xB8400002u && (w & 0xFFC0001Fu) != 0xB9400002u) continue;
+                    // LDUR/LDR w2: match STUR/STR with the same base and displacement.
+                    uint32_t const store = (w & ~0x1Fu) ^ 0x00400000u;
+                    while (i > 0 && call - i <= 96u) {
+                        if ((ins[--i] & ~0x1Fu) == store) {
+                            reg = ins[i] & 0x1Fu;
+                            break;
+                        }
+                    }
+                    if (reg == 31u) return false;
+                }
+                return false;
+            };
+            auto callsMemoryCreator = [&](uintptr_t helper) {
+                auto const [sz, ins, count] = img.getFuncInsns(helper, 1024u);
+                (void)sz;
+                for (size_t i = 0; ins && i < count; ++i) {
+                    auto const br = decBBl(ins[i], helper + i * 4u);
+                    if (!br || !br->isBl) continue;
+                    uintptr_t const creator = img.resolveVeneer(br->target);
+                    if (!img.isText(creator) || img.isPltStub(creator)) continue;
+                    auto const [bytes, body, n] = img.getFuncInsns(creator, 1024u);
+                    (void)bytes;
+                    for (size_t j = 0; body && j < n; ++j) {
+                        auto const call = decBBl(body[j], creator + j * 4u);
+                        if (call && branchesToPlt(call->target, createSound) && passesOpenMemory(body, j)) return true;
+                    }
+                }
+                return false;
+            };
+
+            using Candidates = std::vector<std::pair<int, uintptr_t>>;
+            Candidates outputCands, enableCands, memoryCands;
+            for (size_t idx = 0; idx < ssfSlots.size(); ++idx) {
+                uintptr_t const fn = img.resolveVeneer(ssfSlots[idx]);
+                if (!img.isText(fn) || img.isPltStub(fn)) continue;
+                auto const [sz, ins, count] = img.getFuncInsns(fn, 2048u);
+                (void)sz;
+                std::array<bool, outputImports.size()> output{};
+                std::array<bool, mixerImports.size()>  mixer{};
+                bool checksData = false, emptyCallback = false, stackArg = false, firstCall = true;
+                bool rawFormat = false;
+                for (size_t i = 0; ins && i < count; ++i) {
+                    uint32_t const w = ins[i];
+                    if ((w & 0xFF00001Fu) == 0xB4000002u) checksData = true; // cbz x2
+                    // Raw loaders save the incoming channel count (w4) and sound format (w6).
+                    if ((w & 0xFFFFFFE0u) == 0x2A0403E0u || (w & 0xFFC003FFu) == 0xB90003E6u) rawFormat = true;
+                    if (auto const st = decStrXUimm(w); st && st->rn == 31u && st->rt == 31u) emptyCallback = true;
+                    if (auto const add = decAddXUimm(w); add && add->rd == 4u && add->rn == 31u) stackArg = true;
+                    auto const br = decBBl(w, fn + i * 4u);
+                    if (!br) continue;
+                    for (size_t k = 0; k < output.size(); ++k)
+                        output[k] = output[k] || branchesToPlt(br->target, outputImports[k]);
+                    for (size_t k = 0; k < mixer.size(); ++k)
+                        mixer[k] = mixer[k] || branchesToPlt(br->target, mixerImports[k]);
+                    if (!br->isBl || !firstCall) continue;
+                    firstCall = false;
+                    // Both wrappers pass x0..x3 through. Only the non-raw overload passes an empty callable in x4.
+                    if (!createSound || !checksData || rawFormat || !emptyCallback || !stackArg) continue;
+                    uintptr_t const helper = img.resolveVeneer(br->target);
+                    if (img.isText(helper) && !img.isPltStub(helper) && callsMemoryCreator(helper)) {
+                        memoryCands.emplace_back(static_cast<int>(idx), fn);
+                    }
+                }
+                if (std::all_of(output.begin(), output.end(), [](bool hit) { return hit; }))
+                    outputCands.emplace_back(static_cast<int>(idx), fn);
+                if (mixer[0] && mixer[1]) enableCands.emplace_back(static_cast<int>(idx), fn);
+            }
+            auto uniqueSlot = [&](Candidates const& matches, int& slot, uintptr_t& va, std::string const& name) {
+                if (matches.size() == 1u) {
+                    slot = matches.front().first;
+                    va   = matches.front().second;
+                } else {
+                    out.notes.push_back(
+                        "SoundSystemFMOD::" + name + ": expected 1 candidate, got " + std::to_string(matches.size())
+                    );
+                }
+            };
+            uniqueSlot(outputCands, out.ssfSetOutputDeviceSlot, out.ssfSetOutputDeviceVa, "setOutputDevice");
+            uniqueSlot(enableCands, out.ssfEnableSlot, out.ssfEnableVa, "enable");
+            uniqueSlot(memoryCands, out.ssfLoadFromMemorySlot, out.ssfLoadFromMemoryVa, "loadFromMemory");
+
             if (fmodUpdatePlt == 0) {
                 out.notes.push_back("FMOD::System::update PLT stub not found");
             } else {
@@ -9042,6 +9145,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(ssfUpdateThunkVa)                                                                                                \
     X(ssfUpdateVa)                                                                                                     \
     X(ssfStreamPauseVa)                                                                                                \
+    X(ssfSetOutputDeviceVa)                                                                                            \
+    X(ssfEnableVa)                                                                                                     \
+    X(ssfLoadFromMemoryVa)                                                                                             \
     X(actorRenderDispatcherRender6Va)                                                                                  \
     X(actorRenderDispatcherRender5Va)                                                                                  \
     X(actorRenderDispatcherRender3Va)                                                                                  \
@@ -9194,6 +9300,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(ssfUpdateSlot)                                                                                                   \
     X(ssfEnabledOff)                                                                                                   \
     X(ssfStreamPauseSlot)                                                                                              \
+    X(ssfSetOutputDeviceSlot)                                                                                          \
+    X(ssfEnableSlot)                                                                                                   \
+    X(ssfLoadFromMemorySlot)                                                                                           \
     X(actorSpatialNetworkDataOff)                                                                                      \
     X(actorCategoriesOff)                                                                                              \
     X(subChunkStride)                                                                                                  \
@@ -9358,6 +9467,11 @@ bool AndroidGameAnchors::hasFmodNrtHooks() const noexcept {
         && ssfStreamPauseSlot >= 0 && ssfStreamPauseVa != 0;
 }
 
+bool AndroidGameAnchors::hasFullFmodExportHooks() const noexcept {
+    return ssfUpdateVa && ssfUpdateThunkVa && ssfStreamPauseVa && ssfEnableVa && ssfSetOutputDeviceVa
+        && ssfFmodSystemOff >= 0;
+}
+
 bool AndroidGameAnchors::hasEntityRenderHooks() const noexcept {
     return mcpeFound && actorRenderDispatcherRender6Va != 0 && actorRenderDispatcherRender5Va != 0
         && actorRenderDispatcherRender3Va != 0 && actorGetSpatialNetworkDataVa != 0 && actorSpatialNetworkDataOff >= 0;
@@ -9406,6 +9520,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"hasParticleClearHooks\": " << (hasParticleClearHooks() ? "true" : "false") << ",\n";
     os << "  \"hasRenderChunkHooks\": " << (hasRenderChunkHooks() ? "true" : "false") << ",\n";
     os << "  \"hasFmodNrtHooks\": " << (hasFmodNrtHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasFullFmodExportHooks\": " << (hasFullFmodExportHooks() ? "true" : "false") << ",\n";
     os << "  \"hasEntityRenderHooks\": " << (hasEntityRenderHooks() ? "true" : "false") << ",\n";
     os << "  \"hasSubChunkDirectHooks\": " << (hasSubChunkDirectHooks() ? "true" : "false") << ",\n";
     os << "  \"hasResourcePackRepoHooks\": " << (hasResourcePackRepoHooks() ? "true" : "false") << ",\n";
@@ -9525,6 +9640,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ssfUpdateThunk\": " << ssfUpdateThunkSlot << ",\n";
     os << "    \"ssfUpdate\": " << ssfUpdateSlot << ",\n";
     os << "    \"ssfStreamPause\": " << ssfStreamPauseSlot << ",\n";
+    os << "    \"ssfSetOutputDevice\": " << ssfSetOutputDeviceSlot << ",\n";
+    os << "    \"ssfEnable\": " << ssfEnableSlot << ",\n";
+    os << "    \"ssfLoadFromMemory\": " << ssfLoadFromMemorySlot << ",\n";
     os << "    \"mgGetResourcePackRepo\": " << mgGetResourcePackRepoSlot << ",\n";
     os << "    \"ciGetResourcePackRepo\": " << ciGetResourcePackRepoSlot << ",\n";
     os << "    \"rprRefreshPacks\": " << rprRefreshPacksSlot << ",\n";
@@ -9646,6 +9764,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ssfUpdateThunk\": " << formatRvaHex(ssfUpdateThunkVa, loadBias) << ",\n";
     os << "    \"ssfUpdate\": " << formatRvaHex(ssfUpdateVa, loadBias) << ",\n";
     os << "    \"ssfStreamPause\": " << formatRvaHex(ssfStreamPauseVa, loadBias) << ",\n";
+    os << "    \"ssfSetOutputDevice\": " << formatRvaHex(ssfSetOutputDeviceVa, loadBias) << ",\n";
+    os << "    \"ssfEnable\": " << formatRvaHex(ssfEnableVa, loadBias) << ",\n";
+    os << "    \"ssfLoadFromMemory\": " << formatRvaHex(ssfLoadFromMemoryVa, loadBias) << ",\n";
     os << "    \"actorRenderDispatcherRender6\": " << formatRvaHex(actorRenderDispatcherRender6Va, loadBias) << ",\n";
     os << "    \"actorRenderDispatcherRender5\": " << formatRvaHex(actorRenderDispatcherRender5Va, loadBias) << ",\n";
     os << "    \"actorRenderDispatcherRender3\": " << formatRvaHex(actorRenderDispatcherRender3Va, loadBias) << ",\n";

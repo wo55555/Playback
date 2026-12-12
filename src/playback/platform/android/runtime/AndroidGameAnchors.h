@@ -420,14 +420,20 @@ struct AndroidGameAnchors {
     uintptr_t renderChunkEndRebuildVa    = 0;
 
     // SoundSystemFMOD NRT anchors (optional)
-    int       ssfUpdateThunkSlot = -1;
-    uintptr_t ssfUpdateThunkVa   = 0;
-    int32_t   ssfFmodSystemOff   = -1;
-    int       ssfUpdateSlot      = -1;
-    uintptr_t ssfUpdateVa        = 0;
-    int32_t   ssfEnabledOff      = -1;
-    int       ssfStreamPauseSlot = -1;
-    uintptr_t ssfStreamPauseVa   = 0;
+    int       ssfUpdateThunkSlot     = -1;
+    uintptr_t ssfUpdateThunkVa       = 0;
+    int32_t   ssfFmodSystemOff       = -1;
+    int       ssfUpdateSlot          = -1;
+    uintptr_t ssfUpdateVa            = 0;
+    int32_t   ssfEnabledOff          = -1;
+    int       ssfStreamPauseSlot     = -1;
+    uintptr_t ssfStreamPauseVa       = 0;
+    int       ssfSetOutputDeviceSlot = -1;
+    uintptr_t ssfSetOutputDeviceVa   = 0;
+    int       ssfEnableSlot          = -1;
+    uintptr_t ssfEnableVa            = 0;
+    int       ssfLoadFromMemorySlot  = -1;
+    uintptr_t ssfLoadFromMemoryVa    = 0;
 
     // Entity render & live pose anchors (A5.4, optional)
     uintptr_t actorRenderDispatcherRender6Va = 0;
@@ -487,6 +493,7 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool        hasParticleClearHooks() const noexcept;
     [[nodiscard]] bool        hasRenderChunkHooks() const noexcept;
     [[nodiscard]] bool        hasFmodNrtHooks() const noexcept;
+    [[nodiscard]] bool        hasFullFmodExportHooks() const noexcept;
     [[nodiscard]] bool        hasEntityRenderHooks() const noexcept;
     [[nodiscard]] bool        hasSubChunkDirectHooks() const noexcept;
     [[nodiscard]] bool        hasResourcePackRepoHooks() const noexcept;

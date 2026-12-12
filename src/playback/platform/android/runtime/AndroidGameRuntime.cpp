@@ -92,6 +92,7 @@ using RenderChunkEndRebuildFn          = uintptr_t (*)(
     uintptr_t a7
 );
 using SsfUpdateFn                = void (*)(void* ssf, float dt);
+using SsfLoadFromMemoryFn            = bool (*)(void*, void const*, char const*, uint64_t);
 using SsfUpdateThunkFn           = int (*)(void* ssf);
 using SsfStreamPauseFn           = uintptr_t (*)(void* ssf, uintptr_t a1, uintptr_t a2, uintptr_t a3);
 using ActorGetSpatialNetworkDataFn   = void* (*)(void const* actor);
@@ -989,6 +990,10 @@ uintptr_t renderChunkEndRebuildDetour(
 
 void ssfUpdateDetour(void* ssf, float dt) { AndroidGameRuntime::instance().onSsfUpdate(ssf, dt); }
 
+bool ssfLoadFromMemoryDetour(void* ssf, void const* corePath, char const* data, uint64_t size) {
+    return AndroidGameRuntime::instance().onSsfLoadFromMemory(ssf, corePath, data, size);
+}
+
 int ssfUpdateThunkDetour(void* ssf) { return AndroidGameRuntime::instance().onSsfUpdateThunk(ssf); }
 
 uintptr_t ssfStreamPauseDetour(void* ssf, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
@@ -1122,6 +1127,7 @@ struct AndroidGameRuntime::HookOwner {
     pl::memory::HookHandle gameRendererRenderCurrentFrameHook{};
     pl::memory::HookHandle renderChunkEndRebuildHook{};
     pl::memory::HookHandle ssfUpdateHook{};
+    pl::memory::HookHandle ssfLoadFromMemoryHook{};
     pl::memory::HookHandle ssfUpdateThunkHook{};
     pl::memory::HookHandle ssfStreamPauseHook{};
     pl::memory::HookHandle actorRenderDispatcherRender6Hook{};
@@ -1488,6 +1494,17 @@ bool AndroidGameRuntime::initialize() {
         );
     }
 
+    if (mDetourAnchors.ssfLoadFromMemoryVa) {
+        installDetour(
+            mDetourAnchors.ssfLoadFromMemoryVa,
+            mDetourAnchors,
+            reinterpret_cast<pl::memory::FuncPtr>(&ssfLoadFromMemoryDetour),
+            mOrigSsfLoadFromMemory,
+            mHookOwner->ssfLoadFromMemoryHook,
+            mSsfLoadFromMemoryHooked,
+            "SoundSystemFMOD::loadFromMemory"
+        );
+    }
     mHasWorldLaunchHooks.store(mAnchors.hasWorldLaunchHooks(), std::memory_order_release);
     mHasPacketReplayHooks.store(mAnchors.hasPacketReplayHooks(), std::memory_order_release);
 #else
@@ -1551,6 +1568,7 @@ void AndroidGameRuntime::shutdown() {
         std::lock_guard lock(mLifecycleMutex);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
         if (mHookOwner) {
+            mHookOwner->ssfLoadFromMemoryHook.reset();
             mHookOwner->theEndDimensionTickHook.reset();
             mHookOwner->lrpTickRainHook.reset();
             mHookOwner->dimensionGetTimeOfDayHook.reset();
@@ -1585,6 +1603,7 @@ void AndroidGameRuntime::shutdown() {
         mDimensionGetTimeOfDayHooked.store(false, std::memory_order_release);
         mLrpTickRainHooked.store(false, std::memory_order_release);
         mTheEndDimensionTickHooked.store(false, std::memory_order_release);
+        mSsfLoadFromMemoryHooked.store(false, std::memory_order_release);
         mNativeUiHooked.store(false, std::memory_order_release);
         mHasWorldLaunchHooks.store(false, std::memory_order_release);
         mHasPacketReplayHooks.store(false, std::memory_order_release);
@@ -1592,6 +1611,7 @@ void AndroidGameRuntime::shutdown() {
 
     // Drain active detours after unhooking and before clearing anchors or callbacks.
     waitForActiveDetours();
+    setMemorySoundRecordCallback({});
 
     {
         std::queue<std::function<void(void* ci)>> discarded;
@@ -1646,6 +1666,7 @@ void AndroidGameRuntime::shutdown() {
             clearOrigPtr(mOrigDimensionGetTimeOfDay);
             clearOrigPtr(mOrigLrpTickRain);
             clearOrigPtr(mOrigTheEndDimensionTick);
+            clearOrigPtr(mOrigSsfLoadFromMemory);
             clearOrigPtr(mOrigExtractRenderTextObjects);
             clearOrigPtr(mOrigSceneClearPassCreate);
             clearOrigPtr(mOrigMcUpdateGraphics);
@@ -1724,6 +1745,11 @@ void AndroidGameRuntime::waitForActiveDetours(int timeoutMs) const noexcept {
 void AndroidGameRuntime::setTickCallback(TickCallback cb) {
     std::lock_guard lock(mTickCallbackMutex);
     mTickCallback = std::move(cb);
+}
+
+void AndroidGameRuntime::setMemorySoundRecordCallback(MemorySoundRecordCallback cb) {
+    std::lock_guard lock(mMemorySoundRecordMutex);
+    mMemorySoundRecordCallback.swap(cb);
 }
 
 void AndroidGameRuntime::setPacketRecordCallback(PacketRecordCallback cb) {
@@ -4990,6 +5016,46 @@ uintptr_t AndroidGameRuntime::onRenderChunkEndRebuild(
         mRenderChunkRebuildCount.fetch_add(1u, std::memory_order_relaxed);
     }
     return ret;
+}
+
+SoundSystemFmodTargets AndroidGameRuntime::soundSystemFmodTargets() const noexcept {
+    std::lock_guard lock(mLifecycleMutex);
+    auto const&     a = mAnchors;
+    if (!mInitialized || mStopping.load(std::memory_order_acquire) || !a.mcpeFound || !a.loadBias) return {};
+    // Live anchors already include the loaded image's bias.
+    auto target = [&](uintptr_t va) -> uintptr_t { return isCodePtrInImage(va, a) ? stripTag(va) : 0; };
+    return {
+        target(a.ssfUpdateVa),
+        target(a.ssfUpdateThunkVa),
+        target(a.ssfEnableVa),
+        target(a.ssfSetOutputDeviceVa),
+        target(a.ssfStreamPauseVa),
+        target(a.ssfLoadFromMemoryVa),
+        a.ssfFmodSystemOff,
+        a.ssfEnabledOff,
+    };
+}
+
+bool AndroidGameRuntime::onSsfLoadFromMemory(void* ssf, void const* corePath, char const* data, uint64_t size) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+    auto const       orig = reinterpret_cast<SsfLoadFromMemoryFn>(loadOrigPtr(mOrigSsfLoadFromMemory));
+    if (!orig) return false;
+    bool const loaded = orig(ssf, corePath, data, size);
+    if (loaded && data && size && size <= 16u * 1024u * 1024u && isSanePtr(corePath)
+        && !mStopping.load(std::memory_order_acquire) && !mReplayIsolationActive.load(std::memory_order_acquire)) {
+        try {
+            MemorySoundRecordCallback cb;
+            {
+                std::lock_guard lock(mMemorySoundRecordMutex);
+                cb = mMemorySoundRecordCallback;
+            }
+            // Core::Path begins with the native libc++ string.
+            if (cb) cb(*static_cast<std::string const*>(corePath), data, static_cast<size_t>(size));
+        } catch (...) {
+            ports::logWarn("AndroidGameRuntime: memory sound recording callback failed");
+        }
+    }
+    return loaded;
 }
 
 bool AndroidGameRuntime::setFmodNrtHooksEnabled(bool enable) {

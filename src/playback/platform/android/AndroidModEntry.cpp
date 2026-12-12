@@ -2,6 +2,8 @@
 
 #include "playback/app/EditorRuntimeHost.h"
 #include "playback/app/PlaybackUiHost.h"
+#include "playback/audio/AudioHooks.h"
+#include "playback/audio/ExportAudioCapture.h"
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/configuration/Config.h"
 #include "playback/core/i18n/I18n.h"
@@ -26,6 +28,7 @@
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/android/AndroidPlatformHost.h"
 #include "playback/platform/android/audio/AndroidAAudioOutput.h"
+#include "playback/platform/android/audio/AndroidFmodGainStage.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/renderer/AndroidExportFrameCapture.h"
@@ -34,6 +37,7 @@
 #include "playback/platform/android/runtime/AndroidGameRuntimePort.h"
 #include "playback/platform/io/LibzipArchive.h"
 #include "playback/platform/io/StbImageCodec.h"
+#include "playback/ports/GameAudioGainStage.h"
 #include "playback/ports/IRecordingSession.h"
 #include "playback/ports/PcmAudioOutput.h"
 #include "playback/ports/PlatformHost.h"
@@ -270,13 +274,20 @@ public:
         if (!ports::hasPcmAudioOutput()) {
             ports::setPcmAudioOutput(mAudioOutput.get());
         }
+        if (!mGameAudioGainStage) {
+            mGameAudioGainStage = std::make_unique<AndroidFmodGainStage>();
+        }
+        ports::setGameAudioGainStage(mGameAudioGainStage.get());
 
         mEnabled.store(true, std::memory_order_release);
         mAlive = std::make_shared<std::atomic<bool>>(true);
         registerAvJniJavaVm();
         exporting::startEncoderDetection();
 
-        bool const runtimeOk = AndroidGameRuntime::instance().initialize();
+        bool const runtimeOk     = AndroidGameRuntime::instance().initialize();
+        bool const fmodHooksOk   = audio::hooks::install();
+        bool const exportAudioOk = fmodHooksOk && audio::exportcap::install();
+        mHost->setGameAudioCaptureSupported(exportAudioOk);
         if (runtimeOk) {
             visuals::hookReplayWorldEnv(true);
             visuals::hookReplayEntityVisibility(true);
@@ -361,7 +372,7 @@ public:
             }
             return format == playback::exporting::ExportFormat::PngSequence;
         };
-        coordinatorPorts.onFrameAccepted = [](uint64_t, bool, bool) {};
+        coordinatorPorts.onFrameAccepted = playback::audio::exportcap::onFrameAccepted;
 
         playback::exporting::SoftwareOfflineRenderSources sources;
         sources.clientUpdateCount   = [] { return AndroidGameRuntime::instance().updateTickCount(); };
@@ -419,6 +430,10 @@ public:
             AndroidEglOverlay::instance().setExportRenderSizeActive(false);
         };
         auto driverPlatform = playback::exporting::makeSoftwareExportDriverPlatformPort(std::move(sources));
+        driverPlatform.exportBegin     = playback::audio::exportcap::exportBegin;
+        driverPlatform.finalizeSidecar = playback::audio::exportcap::finalizeSidecar;
+        driverPlatform.sidecarPath     = playback::audio::exportcap::sidecarPath;
+        driverPlatform.exportEnd       = playback::audio::exportcap::exportEnd;
         // Same preset store the Windows port records into. makeSoftwareExportDriverPlatformPort leaves both unbound.
         driverPlatform.recordExportThroughput = [](uint64_t workPixels, double wallSeconds) {
             playback::exporting::recordExportThroughput(workPixels, wallSeconds);
@@ -439,9 +454,7 @@ public:
         };
 
         playback::exporting::ReplayExportServiceOptions serviceOptions;
-        serviceOptions.isFormatAvailable = [](playback::exporting::ExportFormat format) {
-            return format == playback::exporting::ExportFormat::PngSequence;
-        };
+        serviceOptions.isFormatAvailable = coordinatorPorts.isFormatAvailable;
         serviceOptions.exportAvailable = eglHooked;
         mExportService                 = std::make_unique<playback::exporting::ReplayExportService>(
             *mReplaySession,
@@ -579,6 +592,25 @@ public:
                 mRecordingEngine->onGameTick(tickDelta, packetsDelta);
             }
         });
+        AndroidGameRuntime::instance().setMemorySoundRecordCallback(
+            [this](std::string_view soundName, char const* data, size_t size) {
+                if (mRecordingEngine && mRecordingEngine->isRecording()
+                    && (!mReplaySession || !mReplaySession->isActive())) {
+                    mRecordingEngine->recordMemorySound(
+                        std::string(soundName),
+                        data,
+                        size,
+                        false,
+                        0.0f,
+                        0.0f,
+                        1.0f,
+                        1.0f,
+                        false,
+                        false
+                    );
+                }
+            }
+        );
         AndroidGameRuntime::instance().setWorldExitCallback([this]() {
             if (mRecordingEngine) {
                 mRecordingEngine->onWorldExited();
@@ -599,7 +631,7 @@ public:
             "PLAYBACK_ANDROID_READY mod_dir={} anchors_resolved={} update_hooked={} level_tick_hooked={} "
             "packet_hooked={} msc_tick_hooked={} server_subtick_hooked={} create_packet_hooked={} "
             "world_launch_ready={} egl_hooked={} input_installed={} native_ui_hooked={} native_ui_pack={} "
-            "solid_sky_hooked={} entity_render_hooked={} resource_pack_ready={} "
+            "solid_sky_hooked={} entity_render_hooked={} resource_pack_ready={} fmod_audio_hooked={} "
             "major_line={} build_id={} anchor_ms={:.2f} replays={}",
             core::util::pathToUtf8(mModDir),
             st.anchorsResolved ? "true" : "false",
@@ -617,6 +649,7 @@ public:
             st.solidSkyHooked ? "true" : "false",
             st.entityRenderHooked ? "true" : "false",
             st.resourcePackRepoReady ? "true" : "false",
+            fmodHooksOk ? "true" : "false",
             st.majorLine.empty() ? "unknown" : st.majorLine,
             st.buildIdHex.empty() ? "unknown" : st.buildIdHex,
             st.anchorResolveMs,
@@ -642,6 +675,7 @@ public:
         AndroidEglOverlay::instance().setFrameRenderCallback({});
         AndroidGameRuntime::instance().setTickCallback({});
         AndroidGameRuntime::instance().setPacketRecordCallback({});
+        AndroidGameRuntime::instance().setMemorySoundRecordCallback({});
         AndroidGameRuntime::instance().setWorldExitCallback({});
         AndroidGameRuntime::instance().setWorldEntitiesProvider({});
         AndroidGameRuntime::instance().setAppliedReplayTickProvider({});
@@ -681,12 +715,17 @@ public:
         mExportCapture.reset();
         mExportRendererAnnounced = false;
         mReplaySession.reset();
+        audio::exportcap::uninstall();
+        audio::hooks::uninstall();
+        ports::setGameAudioGainStage(nullptr);
+        mGameAudioGainStage.reset();
         mRecordingEngine.reset();
         mRuntimePort.reset();
         mRenderThreadIdHash.store(0, std::memory_order_release);
         mThumbnailRequestedForRecording = false;
 
         if (mHost) {
+            mHost->setGameAudioCaptureSupported(false);
             (void)mHost->saveConfig();
         }
         return true;
@@ -827,6 +866,7 @@ private:
     std::unique_ptr<AndroidPlatformHost>                      mHost;
     std::unique_ptr<io::LibzipArchive>                        mZipArchive;
     std::unique_ptr<AndroidAAudioOutput>                      mAudioOutput;
+    std::unique_ptr<AndroidFmodGainStage>                     mGameAudioGainStage;
     std::unique_ptr<AndroidGameRuntimePort>                   mRuntimePort;
     std::unique_ptr<core::recording::RecordingEngine>         mRecordingEngine;
     std::unique_ptr<AndroidCompatRecorderSource>              mCompatRecorderSource;

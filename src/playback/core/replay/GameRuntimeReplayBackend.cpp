@@ -3,6 +3,7 @@
 #include "playback/CompatApi.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayStartGameEnvironment.h"
 #include "playback/integration/ModDataRegistry.h"
 #include "playback/ports/PlatformHost.h"
@@ -81,7 +82,7 @@ ports::ReplayBackendCapabilities GameRuntimeReplayBackend::capabilities() const 
         .supportsDimensionChange  = true,
         .supportsPersistentChunks = false,
         .supportsResourcePacks    = mRuntime.capabilities().resourcePacks,
-        .supportsMemoryAudio      = false,
+        .supportsMemoryAudio      = mRuntime.capabilities().memoryAudio,
         .supportsModData          = true,
         .supportsScreenPreview    = false,
         .supportsBlockRaycast     = false,
@@ -135,6 +136,7 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
 
 void GameRuntimeReplayBackend::leaveReplayWorld() {
     mStreamer.endExternalStream();
+    mRuntime.clearMemorySoundCache();
     if (mModSessionActive) {
         mModSessionActive = false;
         integration::ModDataRegistry::instance().endReplaySession();
@@ -312,6 +314,46 @@ void GameRuntimeReplayBackend::applyLocalPlayerPayload(std::string_view payload)
 
 void GameRuntimeReplayBackend::applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) {
     mStreamer.pushExternalEntityMoves(moves, mCurrentTick, mBulkSeekMode);
+}
+
+void GameRuntimeReplayBackend::onMemorySound(ports::ReplayMemorySoundEvent const& event) {
+    if (mBulkSeekMode || !event.blob || event.blob->empty() || !mRuntime.capabilities().memoryAudio) {
+        return;
+    }
+
+    float distance = -1.0f;
+    if (!event.is3D) {
+        auto const camera = mRuntime.readLivePose();
+        if (camera.valid) {
+            for (auto const& entity : mRuntime.queryWorldEntities()) {
+                if (entity.recorder) {
+                    distance = std::hypot(camera.x - entity.x, camera.y - entity.y, camera.z - entity.z);
+                    break;
+                }
+            }
+        }
+    }
+
+    float const effectiveVolume =
+        computeMemorySoundVolume(event.volume, false, event.is3D, event.minDistance, event.maxDistance, distance);
+    if (effectiveVolume < 0.005f) {
+        return;
+    }
+    mRuntime.playMemorySound(
+        ports::RuntimeMemorySoundRequest{
+            .soundName            = event.soundName,
+            .contentHash          = event.contentHash,
+            .data                 = event.blob->data(),
+            .size                 = event.blob->size(),
+            .is3D                 = event.is3D,
+            .minDistance          = event.minDistance,
+            .maxDistance          = event.maxDistance,
+            .volume               = effectiveVolume,
+            .pitch                = event.pitch,
+            .useLegacyMaxDistance = event.useLegacyMaxDistance,
+            .isTTS                = event.isTTS,
+        }
+    );
 }
 
 void GameRuntimeReplayBackend::onModData(ports::ReplayModRecordEvent const& event) {
