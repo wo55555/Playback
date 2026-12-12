@@ -1321,6 +1321,10 @@ bool drawSubtleResetIcon(char const* id, ImVec2 pos, float size, bool enabled, c
     return enabled && clicked;
 }
 
+float clampSliderValue(float val, float minVal, float maxVal, bool allowExceedMax) {
+    return allowExceedMax ? std::max(val, minVal) : std::clamp(val, minVal, maxVal);
+}
+
 bool drawDirectNumericEditPopup(
     float*      value,
     float       minVal,
@@ -1328,6 +1332,7 @@ bool drawDirectNumericEditPopup(
     float       clampedDefault,
     char const* fmt,
     bool        antiDriftTouch,
+    bool        allowExceedMax,
     float       scale,
     bool&       ended
 ) {
@@ -1383,7 +1388,7 @@ bool drawDirectNumericEditPopup(
         ImGui::CloseCurrentPopup();
     } else if (enterPressed || confirmClicked) {
         if (std::isfinite(sNumEditBuffer)) {
-            float const clamped = std::clamp(sNumEditBuffer, minVal, maxVal);
+            float const clamped = clampSliderValue(sNumEditBuffer, minVal, maxVal, allowExceedMax);
             if (std::abs(clamped - *value) > 1e-6f) {
                 *value  = clamped;
                 changed = true;
@@ -1409,7 +1414,8 @@ bool numericSliderRow(
     char const* format,
     float       defaultValue,
     bool        antiDriftTouch,
-    bool*       activeEditEnded
+    bool*       activeEditEnded,
+    bool        allowExceedMax
 ) {
     if (activeEditEnded) *activeEditEnded = false;
     if (!value || !std::isfinite(minVal) || !std::isfinite(maxVal) || minVal > maxVal) return false;
@@ -1418,7 +1424,8 @@ bool numericSliderRow(
     float const clampedDefault = std::clamp(defaultValue, minVal, maxVal);
     float const safeStep  = (std::isfinite(step) && step > 0.0f) ? step : std::max(0.01f, (maxVal - minVal) * 0.01f);
     char const* const fmt = (format && *format != '\0') ? format : "%.2f";
-    float const       currentVal   = std::isfinite(*value) ? std::clamp(*value, minVal, maxVal) : clampedDefault;
+    float const       currentVal =
+        std::isfinite(*value) ? clampSliderValue(*value, minVal, maxVal, allowExceedMax) : clampedDefault;
     float const       resetEps     = std::max(1e-4f, safeStep * 0.05f);
     bool const        isModified   = std::abs(currentVal - clampedDefault) > resetEps;
     std::string const resetTooltip = formatSliderValue(clampedDefault, fmt);
@@ -1522,7 +1529,8 @@ bool numericSliderRow(
             sPointerDragMoved = false;
         }
 
-        float const liveVal = std::isfinite(*value) ? std::clamp(*value, minVal, maxVal) : currentVal;
+        float const liveVal =
+            std::isfinite(*value) ? clampSliderValue(*value, minVal, maxVal, allowExceedMax) : currentVal;
         float const norm    = std::clamp((liveVal - minVal) / valueSpan, 0.0f, 1.0f);
         drawModernSliderTrack(
             dl,
@@ -1566,7 +1574,17 @@ bool numericSliderRow(
         dl->AddText({pillTextX, pillTextY}, applyStyleAlpha(theme::kText), liveText.c_str());
         dl->PopClipRect();
 
-        if (drawDirectNumericEditPopup(value, minVal, maxVal, clampedDefault, fmt, false, scale, ended)) {
+        if (drawDirectNumericEditPopup(
+                value,
+                minVal,
+                maxVal,
+                clampedDefault,
+                fmt,
+                false,
+                allowExceedMax,
+                scale,
+                ended
+            )) {
             changed = true;
         }
 
@@ -1614,7 +1632,7 @@ bool numericSliderRow(
         ImVec2 const pillMax{pillX + pillW, topOrigin.y + topH};
         ImGui::SetCursorScreenPos(pillMin);
         if (ImGui::InvisibleButton("##value-pill", {pillW, topH})) {
-            sNumEditBuffer = std::clamp(shownVal, minVal, maxVal);
+            sNumEditBuffer = clampSliderValue(shownVal, minVal, maxVal, allowExceedMax);
             sNumEditFocus  = true;
             widgets::openAnchoredPopup("##num-edit");
         }
@@ -1641,7 +1659,17 @@ bool numericSliderRow(
         dl->AddText({pillTextX, pillTextY}, applyStyleAlpha(theme::kText), valueText.c_str());
         dl->PopClipRect();
 
-        if (drawDirectNumericEditPopup(value, minVal, maxVal, clampedDefault, fmt, true, scale, ended)) {
+        if (drawDirectNumericEditPopup(
+                value,
+                minVal,
+                maxVal,
+                clampedDefault,
+                fmt,
+                true,
+                allowExceedMax,
+                scale,
+                ended
+            )) {
             changed = true;
         }
 
@@ -1660,7 +1688,7 @@ bool numericSliderRow(
 
         bool const canDec = currentVal > minVal + 1e-6f;
         if (drawStepperGlyphButton("##dec", bottomOrigin, stepW, false, canDec, scale)) {
-            float const nextVal = std::clamp(currentVal - safeStep, minVal, maxVal);
+            float const nextVal = clampSliderValue(currentVal - safeStep, minVal, maxVal, allowExceedMax);
             if (std::abs(nextVal - *value) > 1e-6f) {
                 *value  = nextVal;
                 changed = true;
@@ -1717,7 +1745,9 @@ bool numericSliderRow(
         }
 
         float const displayVal =
-            (trackActive && sTouchDragId == trackId) ? sTouchDragValue : std::clamp(*value, minVal, maxVal);
+            (trackActive && sTouchDragId == trackId)
+                ? sTouchDragValue
+                : (std::isfinite(*value) ? clampSliderValue(*value, minVal, maxVal, allowExceedMax) : currentVal);
         float const norm = std::clamp((displayVal - minVal) / valueSpan, 0.0f, 1.0f);
         drawModernSliderTrack(
             dl,
@@ -1732,9 +1762,9 @@ bool numericSliderRow(
             scale
         );
 
-        bool const canInc = currentVal < maxVal - 1e-6f;
+        bool const canInc = allowExceedMax || (currentVal < maxVal - 1e-6f);
         if (drawStepperGlyphButton("##inc", {incX, bottomOrigin.y}, stepW, true, canInc, scale)) {
-            float const nextVal = std::clamp(currentVal + safeStep, minVal, maxVal);
+            float const nextVal = clampSliderValue(currentVal + safeStep, minVal, maxVal, allowExceedMax);
             if (std::abs(nextVal - *value) > 1e-6f) {
                 *value  = nextVal;
                 changed = true;

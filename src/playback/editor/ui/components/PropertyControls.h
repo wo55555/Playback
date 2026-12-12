@@ -124,6 +124,8 @@ bool vec2InputRow(
 
 // Adaptive numeric slider row: compact 1-line slider for pointer input, or 2-line anti-drift stepper/slider + direct
 // numeric edit pill for touch input. Sets *activeEditEnded when an edit commits (release, stepper, reset, or entry).
+// When allowExceedMax is true, slider track dragging still maps [minVal, maxVal] while displayed value, direct
+// numeric popup input, and touch steppers enforce only >= minVal.
 bool numericSliderRow(
     char const* id,
     char const* label,
@@ -134,7 +136,8 @@ bool numericSliderRow(
     char const* format,
     float       defaultValue,
     bool        antiDriftTouch,
-    bool*       activeEditEnded = nullptr
+    bool*       activeEditEnded = nullptr,
+    bool        allowExceedMax  = false
 );
 
 } // namespace playback::editor::ui::property

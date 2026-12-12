@@ -1929,7 +1929,8 @@ bool DetailsPanel::drawKeyframe(EditorFrameContext const& ctx) {
                 "%.2f",
                 4.0f,
                 ctx.uiMetrics.enableAntiDriftNumeric,
-                &distanceEnded
+                &distanceEnded,
+                true
             );
             if (distanceEnded && std::isfinite(distance)) {
                 auto updated                = key->second;

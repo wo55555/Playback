@@ -409,7 +409,7 @@ TEST(CameraCommandsTest, AutoFillsSubjectsAndAppliesBatchModeAndThirdPersonClamp
     clearSubjectCmd.undo(state);
     EXPECT_EQ(state.cameras[0].keysByTick.at(10).subject, "uuid-default");
 
-    // ThirdPerson settings preserve multi-turn yaw and clamp pitch/distance/fov.
+    // ThirdPerson settings preserve multi-turn yaw, allow soft upper limit on distance (>= 0), and clamp pitch/fov.
     CameraKeyframe settings;
     settings.thirdPersonCustom   = true;
     settings.thirdPersonDistance = -5.0f;
@@ -424,6 +424,16 @@ TEST(CameraCommandsTest, AutoFillsSubjectsAndAppliesBatchModeAndThirdPersonClamp
     EXPECT_NEAR(k.thirdPersonPitch, 89.9f, 1e-4f);
     EXPECT_NEAR(k.thirdPersonDistance, 0.0f, 1e-5f);
     EXPECT_NEAR(k.thirdPersonFov, 179.0f, 1e-4f);
+
+    // Values > 32.0f round-trip without upper clamping.
+    for (float const largeDistance : {64.0f, 120.0f}) {
+        CameraKeyframe largeSettings      = k;
+        largeSettings.thirdPersonDistance = largeDistance;
+        SetCameraKeyframeThirdPersonSettings largeCmd("cam_1", 30, largeSettings);
+        largeCmd.execute(state);
+        EXPECT_TRUE(largeCmd.didChange());
+        EXPECT_NEAR(state.cameras[0].keysByTick.at(30).thirdPersonDistance, largeDistance, 1e-5f);
+    }
 }
 
 TEST(ClipCommandsTest, HealClipCutsRestoresSeamsGapsKeyframesAndRespectsLocks) {
