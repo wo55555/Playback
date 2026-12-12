@@ -77,6 +77,9 @@ bool ReplayEngine::beginClientTickSeek(
             if (mClock.isPaused()) {
                 mClientTickClock.freezePartial(0.0f);
             }
+            if (mExport.phase() != ReplayExportTimelinePhase::Inactive) {
+                mPreviewPlayheadTick = clampedTarget;
+            }
             mSeekPending.store(false, std::memory_order_release);
             syncAtomicsLocked();
             noOpLanding = true;
@@ -158,6 +161,9 @@ void ReplayEngine::finishClientTickSeek() {
         mSeekPending.store(false, std::memory_order_release);
         landedTick = mDispatch.appliedTick();
         mClock.setCurrentAndAppliedTick(landedTick);
+        if (mExport.phase() != ReplayExportTimelinePhase::Inactive) {
+            mPreviewPlayheadTick = landedTick;
+        }
         mClientTickClock.markTickAdvanced(std::chrono::steady_clock::now());
         resumeAfterSeek = std::exchange(mResumeAfterFreezeSeek, false);
         if (resumeAfterSeek && mExport.phase() == ReplayExportTimelinePhase::Inactive) {
@@ -304,6 +310,9 @@ void ReplayEngine::tickClientTick() {
             {
                 std::lock_guard lock(mMutex);
                 mClock.setCurrentAndAppliedTick(mDispatch.appliedTick());
+                if (mExport.phase() != ReplayExportTimelinePhase::Inactive) {
+                    mPreviewPlayheadTick = mDispatch.appliedTick();
+                }
                 syncAtomicsLocked();
             }
             return;
@@ -631,10 +640,17 @@ void ReplayEngine::tickClientTick() {
                     return;
                 }
 
+                bool interrupted = false;
                 {
                     std::lock_guard lock(mMutex);
-                    mClock.setCurrentAndAppliedTick(mDispatch.appliedTick());
-                    syncAtomicsLocked();
+                    interrupted = mDispatch.hasInterruptedTick();
+                    if (!interrupted) {
+                        mClock.setCurrentAndAppliedTick(mDispatch.appliedTick());
+                        syncAtomicsLocked();
+                    }
+                }
+                if (interrupted) {
+                    break;
                 }
                 mBackend.afterReplayTickAdvanced(wantBulkCatchUp);
 
@@ -690,10 +706,18 @@ void ReplayEngine::tickClientTick() {
                         failSession("Replay ended before the continuous export frame target");
                         return;
                     }
+                    bool interrupted = false;
                     {
                         std::lock_guard lock(mMutex);
-                        mClock.setCurrentAndAppliedTick(mDispatch.appliedTick());
-                        syncAtomicsLocked();
+                        interrupted = mDispatch.hasInterruptedTick();
+                        if (!interrupted) {
+                            mClock.setCurrentAndAppliedTick(mDispatch.appliedTick());
+                            mPreviewPlayheadTick = mDispatch.appliedTick();
+                            syncAtomicsLocked();
+                        }
+                    }
+                    if (interrupted) {
+                        return;
                     }
                     mBackend.afterReplayTickAdvanced(false);
                 }
@@ -774,15 +798,22 @@ void ReplayEngine::tickClientTick() {
                     syncAtomicsLocked();
                     break;
                 }
+                bool interrupted = false;
                 {
                     std::lock_guard lock(mMutex);
-                    int const       after = mDispatch.appliedTick();
-                    mClock.setCurrentAndAppliedTick(after);
-                    if (after != before) {
-                        mPreviewPlayheadTick = after;
-                        mClientTickClock.markTickAdvanced(std::chrono::steady_clock::now());
+                    interrupted = mDispatch.hasInterruptedTick();
+                    if (!interrupted) {
+                        int const after = mDispatch.appliedTick();
+                        mClock.setCurrentAndAppliedTick(after);
+                        if (after != before) {
+                            mPreviewPlayheadTick = after;
+                            mClientTickClock.markTickAdvanced(std::chrono::steady_clock::now());
+                        }
+                        syncAtomicsLocked();
                     }
-                    syncAtomicsLocked();
+                }
+                if (interrupted) {
+                    break;
                 }
                 mBackend.afterReplayTickAdvanced(false);
             }
@@ -857,16 +888,23 @@ void ReplayEngine::tickClientTick() {
                         syncAtomicsLocked();
                         break;
                     }
+                    bool interrupted = false;
                     {
                         std::lock_guard lock(mMutex);
-                        int const       after = mDispatch.appliedTick();
-                        mClock.setCurrentAndAppliedTick(after);
-                        if (after != currentTick) {
-                            mPreviewPlayheadTick = nextPlayhead;
-                            mClientTickClock.markTickAdvanced(std::chrono::steady_clock::now());
-                            worldAdvanced = true;
+                        interrupted = mDispatch.hasInterruptedTick();
+                        if (!interrupted) {
+                            int const after = mDispatch.appliedTick();
+                            mClock.setCurrentAndAppliedTick(after);
+                            if (after != currentTick) {
+                                mPreviewPlayheadTick = nextPlayhead;
+                                mClientTickClock.markTickAdvanced(std::chrono::steady_clock::now());
+                                worldAdvanced = true;
+                            }
+                            syncAtomicsLocked();
                         }
-                        syncAtomicsLocked();
+                    }
+                    if (interrupted) {
+                        break;
                     }
                     mBackend.afterReplayTickAdvanced(false);
                     continue;

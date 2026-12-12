@@ -1046,6 +1046,36 @@ std::vector<ports::WorldEntitySnapshot> ReplayEngine::snapshotReplayWorldEntitie
     return mCachedLiveEntities;
 }
 
+ReplayExportTimelinePhase ReplayEngine::exportPhase() const noexcept {
+    std::lock_guard lock(mMutex);
+    return mExport.phase();
+}
+
+bool ReplayEngine::isExportSeekRequested() const noexcept {
+    std::lock_guard lock(mMutex);
+    return mExport.seekRequested();
+}
+
+int ReplayEngine::activeSeekTarget() const noexcept {
+    std::lock_guard lock(mMutex);
+    return mActiveSeekTarget;
+}
+
+int ReplayEngine::currentChunkIndex() const noexcept {
+    std::lock_guard lock(mMutex);
+    return mDispatch.currentChunkIndex();
+}
+
+bool ReplayEngine::hasPendingChunkBoundary() const noexcept {
+    std::lock_guard lock(mMutex);
+    return mDispatch.hasPendingChunkBoundary();
+}
+
+bool ReplayEngine::hasDeferredSnapshot() const noexcept {
+    std::lock_guard lock(mMutex);
+    return mDispatch.hasDeferredSnapshot();
+}
+
 bool ReplayEngine::isActive() const noexcept {
     return mActive.load(std::memory_order_acquire) || mBackend.worldState().active;
 }
@@ -1768,8 +1798,14 @@ bool ReplayEngine::beginExportTimeline(int startTick) {
         startTick = mExport.targetTick();
         mClock.setExportTimelineActive(true);
         mClock.setPaused(true);
+        if (mBackend.capabilities().usesClientTickLoop) {
+            mClientTickClock.resetAccumulator();
+            mResumeAfterFreezeSeek = false;
+            mPreviewPlayheadTick   = startTick;
+        }
         // The playhead stays where it is until tickFrame consumes the seek, matching the PC session.
         queueExportSeekLocked(startTick, true);
+        syncAtomicsLocked();
         notify = true;
     }
     if (notify) mBackend.onExportTimeline(true);
@@ -1777,16 +1813,19 @@ bool ReplayEngine::beginExportTimeline(int startTick) {
 }
 
 bool ReplayEngine::beginExportCutSeek(int targetTick, bool forceSnapshot) {
-    auto const      world            = mBackend.worldState();
-    bool const      injectionPending = mActive.load(std::memory_order_acquire) && !mBackend.isReplaySettled();
-    std::lock_guard lock(mMutex);
-    if (!mExport.beginCutSeek(targetTick, exportTimelineSettleLocked(world, injectionPending), forceSnapshot)) {
-        return false;
+    auto const world            = mBackend.worldState();
+    bool const injectionPending = mActive.load(std::memory_order_acquire) && !mBackend.isReplaySettled();
+    {
+        std::lock_guard lock(mMutex);
+        if (!mExport.beginCutSeek(targetTick, exportTimelineSettleLocked(world, injectionPending), forceSnapshot)) {
+            return false;
+        }
+        targetTick = mExport.targetTick();
+        mClock.setPaused(true);
+        // A cut seek lands when tickFrame consumes it. Moving the clock now would make the next tick look invalid.
+        queueExportSeekLocked(targetTick, forceSnapshot);
     }
-    targetTick = mExport.targetTick();
-    mClock.setPaused(true);
-    // A cut seek lands when tickFrame consumes it. Moving the clock now would make the next tick look invalid.
-    queueExportSeekLocked(targetTick, forceSnapshot);
+    mBackend.onSeekRequested(targetTick, true, forceSnapshot);
     return true;
 }
 
@@ -1808,7 +1847,8 @@ ports::ReplayExportTickState ReplayEngine::prepareExportTick(int targetTick) {
         if (result.seekRequest) {
             seekRequest = result.seekRequest;
             queueExportSeekLocked(*seekRequest, mExport.forceSnapshot());
-        } else if (mExport.phase() == ReplayExportTimelinePhase::Continuous && mDispatch.isOpen()
+        } else if (!mBackend.capabilities().usesClientTickLoop
+                   && mExport.phase() == ReplayExportTimelinePhase::Continuous && mDispatch.isOpen()
                    && mClock.currentTick() + 1 == mExport.targetTick() && !mPendingSeekTick.has_value()) {
             // Continuous export advances by exactly one tick, and only when the driver asks for the next one.
             stepOne = true;
@@ -1864,6 +1904,7 @@ void ReplayEngine::endExportTimeline() {
             mExport.end();
             mExportFailed = false;
             mClock.setExportTimelineActive(false);
+            mActiveSeekTarget = -1;
             syncAtomicsLocked();
         }
     }

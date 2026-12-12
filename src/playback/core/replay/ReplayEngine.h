@@ -63,6 +63,13 @@ public:
     [[nodiscard]] std::string                             replayWorldStatusBanner() const;
     [[nodiscard]] std::vector<ports::WorldEntitySnapshot> snapshotReplayWorldEntities() const;
 
+    [[nodiscard]] ReplayExportTimelinePhase exportPhase() const noexcept;
+    [[nodiscard]] bool                      isExportSeekRequested() const noexcept;
+    [[nodiscard]] int                       activeSeekTarget() const noexcept;
+    [[nodiscard]] int                       currentChunkIndex() const noexcept;
+    [[nodiscard]] bool                      hasPendingChunkBoundary() const noexcept;
+    [[nodiscard]] bool                      hasDeferredSnapshot() const noexcept;
+
     // ports::IReplaySession: Lifecycle
     [[nodiscard]] bool                              start(std::filesystem::path const& filePath) override;
     void                                            requestStop() override;
