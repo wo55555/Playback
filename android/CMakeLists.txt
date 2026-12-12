@@ -367,6 +367,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayConfigPacketFilter.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayDimensionState.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayEngine.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayEngineClientTick.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayExportTimelineState.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayEntityRoster.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayEnvironmentState.cpp"

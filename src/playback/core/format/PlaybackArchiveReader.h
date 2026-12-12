@@ -46,16 +46,20 @@ struct ReplayTickBatch {
     std::vector<ModDataEntry>               modData;
     std::vector<std::string>                persistentChunks;
     std::vector<PersistentBlockUpdateEntry> persistentBlockUpdates;
+    std::vector<PersistentBlockUpdates>     persistentBlockUpdateBatches;
     std::vector<PersistentItemUpdateEntry>  persistentItemUpdates;
     bool                                    resetModChannelDict{false};
 };
 
 struct ReplaySnapshotBatch {
-    PlaybackSnapshotContext          context{};
-    std::vector<ReplayPacketEvent>   packets;
-    std::vector<ModChannelDictEntry> modChannelDict;
-    std::vector<ModDataEntry>        modStateBaselines;
-    std::vector<std::string>         persistentChunks;
+    PlaybackSnapshotContext                 context{};
+    std::vector<ReplayPacketEvent>          packets;
+    std::vector<ModChannelDictEntry>        modChannelDict;
+    std::vector<ModDataEntry>               modStateBaselines;
+    std::vector<std::string>                persistentChunks;
+    std::vector<PersistentBlockUpdateEntry> persistentBlockUpdates;
+    std::vector<PersistentBlockUpdates>     persistentBlockUpdateBatches;
+    std::vector<PersistentItemUpdateEntry>  persistentItemUpdates;
 };
 
 class PlaybackArchiveReader {
@@ -74,6 +78,15 @@ public:
     [[nodiscard]] PlaybackSnapshotContext const& initialContext() const noexcept { return mInitialContext; }
     [[nodiscard]] int                            totalTicks() const noexcept { return mTotalTicks; }
     [[nodiscard]] int                            currentTick() const noexcept { return mCurrentTick; }
+    [[nodiscard]] int  chunkCount() const noexcept { return static_cast<int>(mChunks.size()); }
+    [[nodiscard]] int  currentChunkIndex() const noexcept { return mCurrentChunkIndex; }
+    [[nodiscard]] bool hasPendingChunkBoundary() const noexcept;
+    [[nodiscard]] std::vector<PlaybackSnapshotContext> const& snapshotContexts() const noexcept {
+        return mSnapshotContexts;
+    }
+
+    void                   setUnknownFramePolicy(UnknownFramePolicy policy) noexcept;
+    [[nodiscard]] uint32_t takeDroppedUnknownFrames() noexcept;
 
     [[nodiscard]] bool
     loadChunkSnapshot(int chunkIndex, ReplaySnapshotBatch& outSnapshot, std::string* error = nullptr);
@@ -134,13 +147,16 @@ private:
     std::filesystem::path        mFilePath;
     PlaybackMeta                 mMeta{};
     PlaybackSnapshotContext      mInitialContext{};
-    std::vector<ChunkDescriptor> mChunks;
-    int                          mCurrentChunkIndex{-1};
-    int                          mCurrentTick{0};
-    int                          mTotalTicks{0};
-    PlaybackChunkReader          mChunkReader;
-    CacheDirectoryState          mLevelChunkCache;
-    CacheDirectoryState          mSubChunkCache;
+    std::vector<ChunkDescriptor>         mChunks;
+    std::vector<PlaybackSnapshotContext> mSnapshotContexts;
+    int                                  mCurrentChunkIndex{-1};
+    int                                  mCurrentTick{0};
+    int                                  mTotalTicks{0};
+    PlaybackChunkReader                  mChunkReader;
+    UnknownFramePolicy                   mUnknownFramePolicy{UnknownFramePolicy::DropAndCount};
+    uint32_t                             mDroppedUnknownFrames{0};
+    CacheDirectoryState                  mLevelChunkCache;
+    CacheDirectoryState                  mSubChunkCache;
 };
 
 } // namespace playback::core::format

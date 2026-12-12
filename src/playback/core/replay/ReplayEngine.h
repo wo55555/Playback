@@ -7,12 +7,14 @@
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayClock.h"
 #include "playback/core/replay/ReplayExportTimelineState.h"
+#include "playback/core/replay/ReplayPlaybackClock.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IReplayBackend.h"
 #include "playback/ports/IReplaySession.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -54,6 +56,7 @@ public:
     void enterLiveSession();
     void exitLiveSession();
     void tickFrame(float dtSeconds);
+    void tickClientTick();
     void setFullscreenNativeControl(bool enabled, bool suppressTimelinePreview = false) noexcept;
 
     [[nodiscard]] bool                                    isReplayWorldTransitioning() const noexcept;
@@ -67,6 +70,7 @@ public:
     [[nodiscard]] bool                              isActive() const noexcept override;
     [[nodiscard]] bool                              hasJoinedReplayWorld() const noexcept override;
     [[nodiscard]] bool                              isReplayWorldReady() const override;
+    [[nodiscard]] bool                              hasPendingReload() const noexcept override;
     [[nodiscard]] std::filesystem::path             getReplayFilePath() const override;
     [[nodiscard]] std::string                       recordedGameVersion() const override;
     [[nodiscard]] format::ReplayCompatibilityReport compatibilityReport() const override;
@@ -121,6 +125,7 @@ public:
     // ports::IReplaySession: World environment & entity visibility
     void setTimeOfDayOverride(std::optional<double> ticks) noexcept override;
     void setWeatherOverride(ReplayWeatherMode mode) noexcept override;
+    void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt) override;
     void setSolidSky(bool enabled, uint32_t color) noexcept override;
     void applyEntityVisibility(
         state::editing::model::SceneVisibility const& visibility,
@@ -197,6 +202,16 @@ private:
     void consumePendingSeek(bool exportActive);
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleEntityAnchorLocked(ReplaySampleTime const& time, std::string_view choice) const;
+    [[nodiscard]] int  previewWorldTargetTickLocked(int playheadTick) const noexcept;
+    [[nodiscard]] bool beginClientTickSeek(
+        int          targetTick,
+        bool         exportSeek,
+        bool         forceSnapshot,
+        bool&        outStartedSnapshot,
+        std::string* error
+    );
+    void               finishClientTickSeek();
+    [[nodiscard]] bool tryRedirectClientTickSeek(bool duringChunkInjection);
 
     // Set by the platform. Not owned; null means the export front end stays inert.
     exporting::ReplayExportService*           mExportService{nullptr};
@@ -204,10 +219,12 @@ private:
     ports::IReplayBackend&                    mBackend;
     ports::IGameRuntime*                      mRuntime{nullptr};
 
-    mutable std::mutex     mMutex;
-    ReplayClock            mClock;
-    ReplayCameraController mCamera;
-    ReplayArchiveDispatch  mDispatch;
+    mutable std::mutex                 mMutex;
+    ReplayClock                        mClock;
+    ReplayPlaybackClock                mClientTickClock;
+    state::editing::model::FreezeTrack mClientTickFreezeTrack{};
+    ReplayCameraController             mCamera;
+    ReplayArchiveDispatch              mDispatch;
 
     std::filesystem::path                   mReplayFilePath;
     LegacyReplayLoaderFn                    mLegacyLoader;
@@ -220,6 +237,12 @@ private:
     std::optional<int>                      mPendingSeekTick;
     // Tick the clock showed before requestSeek moved it. Set only for an optimistic archive seek.
     std::optional<int>                      mTickBeforePendingSeek;
+    int                                     mPreviewPlayheadTick{0};
+    int                                     mActiveSeekTarget{-1};
+    bool                                    mResumeAfterFreezeSeek{false};
+    bool                                    mClientTickSeekWindowEntered{false};
+    bool                                    mClientTickBulkCatchUpActive{false};
+    bool                                    mClientTickWorldReadyNotified{false};
     bool                                    mHasLegacyData{false};
     LegacyReplayData                        mLegacyData;
     std::vector<ports::WorldEntitySnapshot> mCachedLiveEntities;
@@ -240,6 +263,7 @@ private:
     std::atomic<bool>  mLiveSessionAtomic{false};
     std::atomic<bool>  mSeekPending{false};
     std::atomic<int>   mCurrentTickAtomic{0};
+    std::atomic<int>   mPreviewPlayheadTickAtomic{0};
     std::atomic<int>   mAppliedTickAtomic{0};
     std::atomic<float> mPreviewPartialTickAtomic{0.0f};
     std::atomic<bool>  mFollowingRecordedPlayerAtomic{false};

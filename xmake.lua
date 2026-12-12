@@ -409,6 +409,7 @@ local playback_core_files = {
     "src/playback/core/replay/ReplayConfigPacketFilter.cpp",
     "src/playback/core/replay/ReplayDimensionState.cpp",
     "src/playback/core/replay/ReplayEngine.cpp",
+    "src/playback/core/replay/ReplayEngineClientTick.cpp",
     "src/playback/core/replay/ReplayExportTimelineState.cpp",
     "src/playback/core/replay/ReplayEntityRoster.cpp",
     "src/playback/core/replay/ReplayEnvironmentState.cpp",

@@ -2,14 +2,20 @@
 
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/format/PlaybackMeta.h"
+#include "playback/core/format/ReplayCompatibility.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/ports/IReplaySession.h"
+#include "playback/state/editing/models/CameraKeyframe.h"
 #include "playback/state/editing/models/MathTypes.h"
 #include "playback/state/editing/models/SceneVisibility.h"
 
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <span>
 #include <string>
@@ -28,6 +34,11 @@ struct ReplayBackendCapabilities {
     bool supportsModData{false};
     bool supportsScreenPreview{false};
     bool supportsBlockRaycast{false};
+    bool supportsAsyncWorldReload{false};
+    bool supportsDeferredSnapshots{false};
+    bool usesClientTickLoop{false};
+    bool ownsNativeObserverCamera{false};
+    bool ownsNativeEntityRoster{false};
 };
 
 struct ReplayCameraOffsetEvent {
@@ -71,6 +82,7 @@ struct ReplayModRecordEvent {
     bool                 isLocalPlayer{false};
     bool                 isBaseline{false};
     std::vector<uint8_t> payload;
+    bool                 catchUp{false};
 };
 
 struct ReplayWorldState {
@@ -80,6 +92,31 @@ struct ReplayWorldState {
     bool        transitioning{false};
     bool        dimensionTransitionPending{false};
     std::string statusBanner;
+    bool        networkReady{true};
+    bool        failed{false};
+    bool        readerBoundaryPending{false};
+};
+
+enum class SnapshotPrepareResult : uint8_t { Ready, Deferred, Failed };
+
+enum class InjectionDrainStatus : uint8_t {
+    Idle,
+    Completed,
+    CompletedYieldOneTick,
+    StreamingContinue,
+    HoldsReplay,
+    Failed
+};
+
+enum class MutationGateStatus : uint8_t { Ready, Wait, Failed };
+
+struct ReplayArchiveContext {
+    std::filesystem::path                              filePath;
+    core::format::PlaybackMeta                         meta{};
+    core::format::ReplayCompatibilityReport            compatibilityReport{};
+    bool                                               usingPersistentChunks{false};
+    std::vector<core::format::PlaybackSnapshotContext> snapshotContexts;
+    std::vector<core::format::SerializedPacket>        initialConfigPackets;
 };
 
 // SDK-agnostic backend port bridging platform-independent replay playback to a world/render runtime.
@@ -153,6 +190,137 @@ public:
     virtual void onExportTimeline(bool active) { (void)active; }
     // True when every archive reader has been consumed while the playhead is still short of the export target.
     virtual bool replayReadersExhausted() const { return false; }
+
+    // Archive, reload, compatibility & snapshot preparation
+    virtual void               onArchiveOpened(ReplayArchiveContext const& context) { (void)context; }
+    [[nodiscard]] virtual bool hasPendingReload() const noexcept { return false; }
+    virtual void               schedulePendingReload(std::filesystem::path const& filePath, int restoreTick) {
+        (void)filePath;
+        (void)restoreTick;
+    }
+    virtual void mergeCompatibilityStats(core::format::ReplayCompatibilityReport& report) const { (void)report; }
+    virtual void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt) {
+        (void)partialTickOverride;
+    }
+    virtual void publishCompatSnapshot() const {}
+    [[nodiscard]] virtual SnapshotPrepareResult
+    prepareSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) {
+        (void)chunkIndex;
+        (void)ctx;
+        return SnapshotPrepareResult::Ready;
+    }
+    virtual void applyPersistentBlockUpdates(core::format::PersistentBlockUpdates const& batch) {
+        for (auto const& entry : batch.entries) {
+            applyPersistentBlockUpdate(entry);
+        }
+    }
+    [[nodiscard]] virtual bool shouldInterruptCurrentTick() const noexcept { return false; }
+    [[nodiscard]] virtual bool shouldDispatchMemorySounds() const noexcept { return true; }
+    virtual void               onPausedChanged(bool paused) { (void)paused; }
+    virtual void               onPlaybackSpeedChanged(float speed) { (void)speed; }
+    virtual void               onSeekRequested(int targetTick, bool exportSeek, bool forceSnapshot) {
+        (void)targetTick;
+        (void)exportSeek;
+        (void)forceSnapshot;
+    }
+    virtual void onSeekFinished(int landedTick, bool resumeAfterSeek) {
+        (void)landedTick;
+        (void)resumeAfterSeek;
+    }
+    virtual void onExportInitFinished() {}
+    virtual void onExportCompatCameraChanged(
+        state::editing::model::CameraKeyframeMode mode,
+        std::optional<std::string_view>           subject
+    ) {
+        (void)mode;
+        (void)subject;
+    }
+
+    // Client-tick loop & async injection
+    [[nodiscard]] virtual bool beginClientTick() { return true; }
+    virtual void               endClientTick(bool freezeLevel) { (void)freezeLevel; }
+    virtual void               onWorldReady() {}
+    [[nodiscard]] virtual InjectionDrainStatus
+    drainPendingInjection(std::optional<std::chrono::steady_clock::time_point> deadline, bool isExportSeek) {
+        (void)deadline;
+        (void)isExportSeek;
+        return InjectionDrainStatus::Idle;
+    }
+    [[nodiscard]] virtual bool chunkInjectionHoldsReplay() const noexcept { return false; }
+    virtual void               holdItemUseBetweenTicks() {}
+    virtual void               beforePreviewTickAdvance(int nextTick) { (void)nextTick; }
+    virtual void               afterReplayTickAdvanced(bool bulkCatchUp) { (void)bulkCatchUp; }
+
+    // Mutation gate, seek window & failure
+    [[nodiscard]] virtual MutationGateStatus prepareMutationForSnapshot() { return MutationGateStatus::Ready; }
+    [[nodiscard]] virtual MutationGateStatus prepareMutationForSeek(int targetTick, bool fastForward) {
+        (void)targetTick;
+        (void)fastForward;
+        return MutationGateStatus::Ready;
+    }
+    [[nodiscard]] virtual bool canRedirectSeekInPlace(int newTargetTick, bool duringChunkInjection) const {
+        (void)newTargetTick;
+        (void)duringChunkInjection;
+        return false;
+    }
+    virtual void onSeekRedirectedInPlace(int newTargetTick, bool duringChunkInjection) {
+        (void)newTargetTick;
+        (void)duringChunkInjection;
+    }
+    [[nodiscard]] virtual bool onSeekWindowEntered(int currentTick, int targetTick, bool exportSeek) {
+        (void)currentTick;
+        (void)targetTick;
+        (void)exportSeek;
+        return false;
+    }
+    virtual void beforeSeekCatchUpTick(int currentTick, int targetTick, bool exportSeek, bool bulkCatchUp) {
+        (void)currentTick;
+        (void)targetTick;
+        (void)exportSeek;
+        (void)bulkCatchUp;
+    }
+    [[nodiscard]] virtual bool flushSeekLandingChunks() { return true; }
+    virtual void               onSessionFailure(std::string_view reason) { (void)reason; }
+
+    // Optional native observer camera & live roster overrides (consulted when capability flags are true)
+    [[nodiscard]] virtual std::optional<keyframe::CameraRenderState>
+    sampleNativeEntityAnchor(core::replay::ReplaySampleTime const& time, std::string_view choice) const {
+        (void)time;
+        (void)choice;
+        return std::nullopt;
+    }
+    [[nodiscard]] virtual std::optional<int64_t> resolveNativeSubjectRawId(std::string_view choice) const {
+        (void)choice;
+        return std::nullopt;
+    }
+    [[nodiscard]] virtual std::vector<ReplayPlayerInfo> nativeReplayPlayers() const { return {}; }
+    [[nodiscard]] virtual std::vector<ReplayEntityInfo> nativeReplayEntities() const { return {}; }
+    [[nodiscard]] virtual OrbitCameraSnapshot           nativeThirdPersonOrbitSnapshot() const { return {}; }
+    [[nodiscard]] virtual std::string                   nativeUserSubjectChoice() const { return {}; }
+    virtual void                                        setNativeSubjectChoice(std::string choice) { (void)choice; }
+    virtual void               setNativeShotSubject(std::optional<std::string> subject) { (void)subject; }
+    [[nodiscard]] virtual bool isNativeFollowingRecordedPlayer() const noexcept { return false; }
+    virtual void               setNativeFollowRecordedPlayer(bool follow) { (void)follow; }
+    [[nodiscard]] virtual bool isNativeFollowThirdPerson() const noexcept { return false; }
+    virtual void               setNativeFollowThirdPerson(bool thirdPerson) { (void)thirdPerson; }
+    virtual void               adjustNativeThirdPersonOrbit(float deltaYaw, float deltaPitch, float deltaDistance) {
+        (void)deltaYaw;
+        (void)deltaPitch;
+        (void)deltaDistance;
+    }
+    virtual void adjustNativeFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) {
+        (void)forward;
+        (void)right;
+        (void)up;
+        (void)deltaYaw;
+        (void)deltaPitch;
+    }
+    virtual void resetNativeThirdPersonOrbit() {}
+    virtual void requestNativeParkObserver(keyframe::CameraRenderState const& pose) { (void)pose; }
+    virtual void requestNativeTeleportToRecordedPlayer() {}
+    [[nodiscard]] virtual std::optional<keyframe::CameraRenderState> nativeCurrentCameraViewpoint() const noexcept {
+        return std::nullopt;
+    }
 };
 
 } // namespace playback::ports

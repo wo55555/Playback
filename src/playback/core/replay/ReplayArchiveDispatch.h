@@ -50,10 +50,20 @@ public:
     void close() noexcept;
 
     [[nodiscard]] bool                                       isOpen() const noexcept;
+    [[nodiscard]] std::filesystem::path const&                        filePath() const noexcept;
     [[nodiscard]] format::PlaybackMeta const&                meta() const noexcept;
+    [[nodiscard]] format::PlaybackSnapshotContext const&              initialContext() const noexcept;
+    [[nodiscard]] std::vector<format::PlaybackSnapshotContext> const& snapshotContexts() const noexcept;
     [[nodiscard]] format::ReplayCompatibilityReport const&   compatibilityReport() const noexcept;
     [[nodiscard]] ReplayChunkSchedule const&                 schedule() const noexcept;
     [[nodiscard]] ReplayEntityRoster const&                  roster() const noexcept;
+    [[nodiscard]] bool                                                usingPersistentChunks() const noexcept;
+    [[nodiscard]] bool                                                hasPendingChunkBoundary() const noexcept;
+    [[nodiscard]] int                                                 currentChunkIndex() const noexcept;
+    [[nodiscard]] int                                                 chunkCount() const noexcept;
+    [[nodiscard]] bool                                                hasDeferredSnapshot() const noexcept;
+    [[nodiscard]] bool                                                hasInterruptedTick() const noexcept;
+    [[nodiscard]] bool                                                nextChunkForcesSnapshot() const noexcept;
     [[nodiscard]] int                                        currentTick() const noexcept;
     [[nodiscard]] int                                        appliedTick() const noexcept;
     [[nodiscard]] std::optional<keyframe::CameraRenderState> initialCameraPose() const noexcept;
@@ -61,8 +71,15 @@ public:
     [[nodiscard]] bool
     loadInitialSnapshotPackets(std::vector<format::ReplayPacketEvent>& outPackets, std::string* error = nullptr);
     [[nodiscard]] bool primeInitialSnapshot(ports::IReplayBackend& backend, std::string* error = nullptr);
+    [[nodiscard]] bool beginChunkSnapshot(int chunkIndex, ports::IReplayBackend& backend, std::string* error = nullptr);
+    [[nodiscard]] bool flushDeferredSnapshot(ports::IReplayBackend& backend, std::string* error = nullptr);
     [[nodiscard]] bool
-    stepTicks(int count, ports::IReplayBackend& backend, bool bulkSeek = false, std::string* error = nullptr);
+    stepOneTick(ports::IReplayBackend& backend, bool bulkSeek, bool& outReachedEnd, std::string* error = nullptr);
+    [[nodiscard]] bool
+         stepTicks(int count, ports::IReplayBackend& backend, bool bulkSeek = false, std::string* error = nullptr);
+    void flushCoalescedSeekMoves(ports::IReplayBackend& backend);
+    void clearCoalescedSeekMoves() noexcept;
+    void clearRecordedPosesForSeek() noexcept;
 
     // forceSnapshot rebuilds the landing chunk's snapshot even when a plain seek would step forward in place.
     // Mirrors the PC export-initialization seek (forceExportSnapshot).
@@ -94,16 +111,26 @@ private:
     };
 
     [[nodiscard]] bool dispatchSnapshot(int chunkIndex, ports::IReplayBackend& backend, std::string* error);
-    void dispatchTickBatch(format::ReplayTickBatch const& batch, ports::IReplayBackend& backend, bool bulkSeek);
+    void applyLoadedSnapshot(int chunkIndex, format::ReplaySnapshotBatch const& snap, ports::IReplayBackend& backend);
+    void dispatchTickBatch(
+        format::ReplayTickBatch const& batch,
+        ports::IReplayBackend&         backend,
+        bool                           bulkSeek,
+        std::size_t                    startPacketIndex,
+        int                            postTick
+    );
     void dispatchPacket(format::ReplayPacketEvent const& pkt, ports::IReplayBackend& backend);
-    void               dispatchModDataBatch(
-                      std::span<format::ModChannelDictEntry const> dict,
-                      std::span<format::ModDataEntry const>        baselines,
-                      std::span<format::ModDataEntry const>        records,
-                      int64_t                                      tick,
-                      ports::IReplayBackend&                       backend
-                  );
+    void dispatchModDataBatch(
+        std::span<format::ModChannelDictEntry const> dict,
+        std::span<format::ModDataEntry const>        baselines,
+        std::span<format::ModDataEntry const>        records,
+        int64_t                                      tick,
+        bool                                         catchUp,
+        ports::IReplayBackend&                       backend
+    );
     [[nodiscard]] bool stepAndFlushBulkSeek(int steps, ports::IReplayBackend& backend, std::string* error);
+    void               clearInFlightTick() noexcept;
+    void               clearDeferredSnapshot() noexcept;
     void               applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept;
     void               applyTickPose(format::ReplayTickBatch const& batch);
     void               commitRecordedPoses(int64_t tick);
@@ -116,6 +143,7 @@ private:
     ports::IZipArchive*                            mZip{nullptr};
     format::PlaybackArchiveReader                  mReader;
     format::ReplayCompatibilityReport              mCompatibilityReport{};
+    bool                                           mUsingPersistentChunks{false};
     ReplayChunkSchedule                            mSchedule;
     ReplayConfigPacketFilter                       mConfigFilter;
     ReplayModDataRouter                            mModRouter;
@@ -126,6 +154,13 @@ private:
     bool                                           mChunkLoaded{false};
     int                                            mCurrentTick{0};
     int                                            mAppliedTick{0};
+    bool                                           mHasDeferredSnapshot{false};
+    int                                            mDeferredSnapshotChunk{0};
+    format::ReplaySnapshotBatch                    mDeferredSnapshot{};
+    bool                                           mHasInFlightTick{false};
+    format::ReplayTickBatch                        mInFlightBatch{};
+    std::size_t                                    mInFlightNextPacketIndex{0};
+    int                                            mInFlightPostTick{0};
     bool                                           mHasLatestPose{false};
     keyframe::CameraRenderState                    mLatestPose{};
     // Owned pose history for the recorded player and every other moved entity. PC keeps this in a process

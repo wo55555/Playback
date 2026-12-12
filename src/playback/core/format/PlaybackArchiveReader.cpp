@@ -173,6 +173,23 @@ public:
 
     void onPersistentChunk(std::string_view payload) override { mOutSnapshot.persistentChunks.emplace_back(payload); }
 
+    void onPersistentBlockUpdate(PersistentBlockUpdateEntry const& entry) override {
+        mOutSnapshot.persistentBlockUpdates.push_back(entry);
+        mOutSnapshot.persistentBlockUpdateBatches.push_back(
+            PersistentBlockUpdates{.dimensionId = 0, .entries = {entry}}
+        );
+    }
+
+    void onPersistentBlockUpdates(PersistentBlockUpdates const& batch) override {
+        mOutSnapshot.persistentBlockUpdateBatches.push_back(batch);
+        mOutSnapshot.persistentBlockUpdates
+            .insert(mOutSnapshot.persistentBlockUpdates.end(), batch.entries.begin(), batch.entries.end());
+    }
+
+    void onPersistentItemUpdate(PersistentItemUpdateEntry const& entry) override {
+        mOutSnapshot.persistentItemUpdates.push_back(entry);
+    }
+
 private:
     ReplaySnapshotBatch& mOutSnapshot;
 };
@@ -241,6 +258,13 @@ public:
 
     void onPersistentBlockUpdate(PersistentBlockUpdateEntry const& entry) override {
         mOutBatch.persistentBlockUpdates.push_back(entry);
+        mOutBatch.persistentBlockUpdateBatches.push_back(PersistentBlockUpdates{.dimensionId = 0, .entries = {entry}});
+    }
+
+    void onPersistentBlockUpdates(PersistentBlockUpdates const& batch) override {
+        mOutBatch.persistentBlockUpdateBatches.push_back(batch);
+        mOutBatch.persistentBlockUpdates
+            .insert(mOutBatch.persistentBlockUpdates.end(), batch.entries.begin(), batch.entries.end());
     }
 
     void onPersistentItemUpdate(PersistentItemUpdateEntry const& entry) override {
@@ -332,6 +356,7 @@ bool PlaybackArchiveReader::open(ports::IZipArchive& zip, std::filesystem::path 
     mFilePath   = filePath;
     mMeta       = std::move(parsedMeta);
     mChunks     = std::move(chunks);
+    mSnapshotContexts.assign(mChunks.size(), PlaybackSnapshotContext{});
     mTotalTicks = mMeta.totalTicks > 0 ? mMeta.totalTicks : runningTick;
 
     if (!openChunk(0, error)) {
@@ -342,6 +367,26 @@ bool PlaybackArchiveReader::open(ports::IZipArchive& zip, std::filesystem::path 
     PlaybackSnapshotContext initialCtx{};
     if (mChunkReader.readSnapshotContextOnly(initialCtx)) {
         mInitialContext = std::move(initialCtx);
+        if (!mSnapshotContexts.empty()) {
+            mSnapshotContexts[0] = mInitialContext;
+        }
+    }
+
+    for (std::size_t idx = 1; idx < mChunks.size(); ++idx) {
+        std::string readError;
+        auto const  chunkBytes = zip.readEntry(filePath, mChunks[idx].name, kMaxChunkBytes, &readError);
+        if (!chunkBytes) {
+            continue;
+        }
+        PlaybackChunkReader chunkReader;
+        chunkReader.setUnknownFramePolicy(mUnknownFramePolicy);
+        if (!chunkReader.open(*chunkBytes, nullptr)) {
+            continue;
+        }
+        PlaybackSnapshotContext ctx{};
+        if (chunkReader.readSnapshotContextOnly(ctx)) {
+            mSnapshotContexts[idx] = std::move(ctx);
+        }
     }
 
     mCurrentTick = 0;
@@ -356,12 +401,14 @@ void PlaybackArchiveReader::close() {
     mMeta           = {};
     mInitialContext = {};
     mChunks.clear();
-    mCurrentChunkIndex = -1;
-    mCurrentTick       = 0;
-    mTotalTicks        = 0;
-    mChunkReader       = PlaybackChunkReader{};
-    mLevelChunkCache   = {};
-    mSubChunkCache     = {};
+    mSnapshotContexts.clear();
+    mCurrentChunkIndex    = -1;
+    mCurrentTick          = 0;
+    mTotalTicks           = 0;
+    mChunkReader          = PlaybackChunkReader{};
+    mDroppedUnknownFrames = 0;
+    mLevelChunkCache      = {};
+    mSubChunkCache        = {};
 }
 
 bool PlaybackArchiveReader::loadChunkSnapshot(int chunkIndex, ReplaySnapshotBatch& outSnapshot, std::string* error) {
@@ -436,6 +483,21 @@ bool PlaybackArchiveReader::loadChunkSnapshot(
     return true;
 }
 
+void PlaybackArchiveReader::setUnknownFramePolicy(UnknownFramePolicy policy) noexcept {
+    mUnknownFramePolicy = policy;
+    mChunkReader.setUnknownFramePolicy(policy);
+}
+
+uint32_t PlaybackArchiveReader::takeDroppedUnknownFrames() noexcept {
+    mDroppedUnknownFrames += mChunkReader.takeDroppedUnknownFrames();
+    return std::exchange(mDroppedUnknownFrames, 0);
+}
+
+bool PlaybackArchiveReader::hasPendingChunkBoundary() const noexcept {
+    return mIsOpen && mCurrentChunkIndex >= 0 && !mChunkReader.hasRemainingActions()
+        && mCurrentChunkIndex + 1 < chunkCount();
+}
+
 bool PlaybackArchiveReader::readersExhausted() const noexcept {
     if (!mIsOpen || mChunks.empty()) {
         return false;
@@ -504,7 +566,8 @@ bool PlaybackArchiveReader::readNextTick(ReplayTickBatch& outBatch, bool& reache
         return outBatch.packets.empty() && !outBatch.localCamera.has_value() && outBatch.entityMoves.empty()
             && outBatch.localViewSamples.empty() && outBatch.memorySounds.empty() && outBatch.modChannelDict.empty()
             && outBatch.modStateBaselines.empty() && outBatch.modData.empty() && outBatch.persistentChunks.empty()
-            && outBatch.persistentBlockUpdates.empty() && outBatch.persistentItemUpdates.empty();
+            && outBatch.persistentBlockUpdates.empty() && outBatch.persistentBlockUpdateBatches.empty()
+            && outBatch.persistentItemUpdates.empty();
     };
 
     while (true) {
@@ -566,6 +629,10 @@ std::vector<int> PlaybackArchiveReader::scanDimensionTransitionTicks(std::string
     bool    hasPrevCtx      = false;
     int32_t prevDimensionId = 0;
 
+    if (mSnapshotContexts.size() != mChunks.size()) {
+        mSnapshotContexts.assign(mChunks.size(), PlaybackSnapshotContext{});
+    }
+
     for (std::size_t idx = 0; idx < mChunks.size(); ++idx) {
         ChunkDescriptor const& chunk = mChunks[idx];
         std::string            readError;
@@ -579,12 +646,16 @@ std::vector<int> PlaybackArchiveReader::scanDimensionTransitionTicks(std::string
         }
 
         PlaybackChunkReader chunkReader;
+        chunkReader.setUnknownFramePolicy(mUnknownFramePolicy);
         if (!chunkReader.open(*chunkBytes, error)) {
             return {};
         }
 
         PlaybackSnapshotContext ctx{};
         bool const              hasCtx = chunkReader.readSnapshotContextOnly(ctx);
+        if (hasCtx && idx < mSnapshotContexts.size()) {
+            mSnapshotContexts[idx] = ctx;
+        }
         if (idx > 0 && (chunk.forcePlaySnapshot || (hasPrevCtx && hasCtx && prevDimensionId != ctx.dimensionId))) {
             recordTransition(chunkStartTick - 1);
         }
@@ -600,6 +671,7 @@ std::vector<int> PlaybackArchiveReader::scanDimensionTransitionTicks(std::string
             bool        reachedEnd = false;
             std::string chunkErr;
             if (!chunkReader.readUntilNextTick(sink, reachedEnd, &chunkErr)) {
+                mDroppedUnknownFrames += chunkReader.takeDroppedUnknownFrames();
                 setReaderError(error, std::move(chunkErr));
                 return {};
             }
@@ -611,6 +683,7 @@ std::vector<int> PlaybackArchiveReader::scanDimensionTransitionTicks(std::string
             }
             ++localTick;
         }
+        mDroppedUnknownFrames += chunkReader.takeDroppedUnknownFrames();
 
         chunkStartTick += static_cast<int64_t>(std::max(0, chunk.duration));
     }
@@ -698,6 +771,8 @@ bool PlaybackArchiveReader::openChunk(int chunkIndex, std::string* error) {
         return false;
     }
 
+    mDroppedUnknownFrames += mChunkReader.takeDroppedUnknownFrames();
+    mChunkReader.setUnknownFramePolicy(mUnknownFramePolicy);
     if (!mChunkReader.open(*chunkBytes, error)) {
         return false;
     }
