@@ -11,6 +11,7 @@
 #include "playback/visuals/FrameTap.h"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -99,6 +100,10 @@ private:
     [[nodiscard]] bool publishStep(ExportFramePlan const& frame, OfflineRenderClockKind kind);
     // Renders the frame's scene without a capture a fixed number of times; nothing measures whether it has settled.
     [[nodiscard]] bool advanceExtraRenders(ExportFramePlan const& frame);
+    [[nodiscard]] bool                               advanceChunkSettle(ExportFramePlan const& frame);
+    void                                             resetChunkSettleState() noexcept;
+    void                                             snapExportChunkFade();
+    [[nodiscard]] std::optional<std::pair<int, int>> currentExportChunk() const;
     // How long finishDownload may block for the capture of the render that has just returned; zero is a plain poll.
     [[nodiscard]] std::chrono::milliseconds submittedCaptureWait();
     void               clearStep();
@@ -132,14 +137,29 @@ private:
     uint32_t                                       mWarmupStableFrames{};
     uint32_t                                       mExtraRendersDone{};
     bool                                           mExtraRendersComplete{};
-    // Per-frame wall clock split three ways, because tick gating before the first extra render poll is neither.
+    bool                                           mChunkSettleComplete{};
+    bool                                           mInitialChunkSettleDone{false};
+    uint32_t                                       mChunkSettlePasses{};
+    uint32_t                                       mChunkSettleZeroStreak{};
+    std::chrono::steady_clock::time_point          mChunkSettleStartedAt{};
+    std::chrono::steady_clock::time_point          mChunkSettleEndedAt{};
+    std::chrono::steady_clock::time_point          mChunkSettleLastProgressAt{};
+    std::chrono::steady_clock::time_point          mChunkSettleLastQueueChangeAt{};
+    std::uint64_t                                  mChunkSettleLastChunkQueueSize{};
+    std::uint64_t                                  mChunkSettleLastTerrainQueueSize{};
+    size_t                                         mChunkSettleBestInFlight{};
+    std::uint64_t                                  mChunkSettleLastProgressCount{0};
+    std::optional<std::pair<int, int>>             mLastSettledChunk;
+    // Track preparation, chunk settling, extra renders and capture separately.
     std::chrono::steady_clock::time_point mFrameStartedAt{};
     std::chrono::steady_clock::time_point mExtraRendersStartedAt{};
     std::chrono::steady_clock::time_point mExtraRendersEndedAt{};
     uint64_t                              mPrepareMicros{};
+    uint64_t                               mChunkSettleMicros{};
     uint64_t                              mExtraRenderMicros{};
     uint64_t                              mCaptureMicros{};
     uint64_t                              mExtraRenderPasses{};
+    uint64_t                               mTotalChunkSettlePasses{};
     uint64_t                              mCaptureWaits{};
     uint64_t                              mCaptureWaitsMissed{};
     uint64_t                              mProfiledFrames{};

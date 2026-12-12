@@ -645,6 +645,10 @@ void dispatchPacket(
                 return;
             }
         }
+        if (packet->getId() == MinecraftPacketIds::ChunkRadiusUpdated
+            && !replaySession.isInjectingPacket(packet.get())) {
+            replaySession.allowServerSubTicks(2);
+        }
         original(dispatcher, source, callback, packet);
         return;
     }
