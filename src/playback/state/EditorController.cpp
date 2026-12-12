@@ -4,6 +4,7 @@
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
+#include "playback/core/util/PathUtf8.h"
 #include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/ExportPlanCompiler.h"
 #include "playback/io/ReplayLibrary.h"
@@ -1733,8 +1734,8 @@ void EditorController::tick(bool hudVisible) {
             break;
         case EditorActionType::ShowReplayInFolder:
             runBrowserOperation(ReplayBrowserOperation::ShowingInFolder, hudVisible, [&] {
-                auto const* entry  = findBrowserEntry(action.replayId);
-                auto        replay = entry ? io::ReplayLibrary::findReplay(entry->path.string()) : std::nullopt;
+                auto const* entry = findBrowserEntry(action.replayId);
+                auto replay = entry ? io::ReplayLibrary::findReplay(core::util::pathToUtf8(entry->path)) : std::nullopt;
                 if (!replay) {
                     mBrowserError = "playback.replayBrowser.error.fileNotFound"_tr();
                 } else if (!io::ReplayLibrary::showInFolder(*replay)) {

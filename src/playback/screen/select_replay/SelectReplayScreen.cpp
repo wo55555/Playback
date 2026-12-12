@@ -1,6 +1,7 @@
 #include "SelectReplayScreen.h"
 
 #include "playback/core/i18n/I18n.h"
+#include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/OverlayRenderer.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/ui/EditorTheme.h"
@@ -2112,7 +2113,9 @@ void SelectReplayScreen::drawCard(
 
     if (cardRightClicked && !touchLike) {
         cancelPendingDetailOpen();
-        if (!selected) vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
+        if (!selected || vm.uiState().selectedIds.size() != 1) {
+            vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
+        }
     }
     if (!touchLike) {
         drawItemContextMenu(vm, "##card-ctx", replay, solution.safeRect);
@@ -2183,7 +2186,9 @@ void SelectReplayScreen::drawCard(
             vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
             vm.dispatch(browser::actions::SetDetailDrawerOpen{true});
         } else {
-            if (!selected) vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
+            if (!selected || vm.uiState().selectedIds.size() != 1) {
+                vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
+            }
             ImGui::OpenPopup("##card-ctx");
         }
     } else if (!moreBtn.hovered && cardDoubleClicked && !touchLike) {
@@ -2403,7 +2408,9 @@ void SelectReplayScreen::drawListRow(
 
     if (rClick) {
         cancelPendingDetailOpen();
-        if (!selected) vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
+        if (!selected || vm.uiState().selectedIds.size() != 1) {
+            vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
+        }
     }
     drawItemContextMenu(vm, "##row-ctx", replay, solution.safeRect);
 
@@ -2433,7 +2440,9 @@ void SelectReplayScreen::drawListRow(
             vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
             vm.dispatch(browser::actions::SetDetailDrawerOpen{true});
         } else {
-            if (!selected) vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
+            if (!selected || vm.uiState().selectedIds.size() != 1) {
+                vm.dispatch(browser::actions::SelectItem{replay.replayId, visibleIndex, false, false});
+            }
             ImGui::OpenPopup("##row-ctx");
         }
     } else if (!moreBtn.hovered && dblClick && !touchLike) {
@@ -2585,7 +2594,7 @@ void SelectReplayScreen::drawItemContextMenu(
     ImGui::EndDisabled();
     ImGui::Separator();
     if (ImGui::MenuItem("playback.replayBrowser.action.copyPath"_tr().c_str())) {
-        ImGui::SetClipboardText(replay.path.string().c_str());
+        ImGui::SetClipboardText(core::util::pathToUtf8(replay.path).c_str());
     }
     if (ports::platformHost().traits().supportsRevealPath
         && ImGui::MenuItem("playback.replayBrowser.action.showInFolder"_tr().c_str())) {
@@ -3492,7 +3501,7 @@ void SelectReplayScreen::drawDeleteDialog(browser::ReplayBrowserViewModel& vm) {
     namespace ui                   = playback::editor::ui;
     auto const&           uiState  = vm.uiState();
     constexpr char const* deleteId = "##delete-replay";
-    if (uiState.deleteDialogOpen) ImGui::OpenPopup(deleteId);
+    if (uiState.deleteDialogOpen && !ImGui::IsPopupOpen(deleteId)) ImGui::OpenPopup(deleteId);
     if (ui::beginMessageDialog(
             deleteId,
             ICON_DELETE,
@@ -3547,15 +3556,15 @@ void SelectReplayScreen::drawDeleteDialog(browser::ReplayBrowserViewModel& vm) {
 }
 
 void SelectReplayScreen::drawRenameDialog(browser::ReplayBrowserViewModel& vm) {
-    auto const&       uiState     = vm.uiState();
-    auto              replay      = uiState.selectedReplay();
-    std::string const renameTitle = "playback.replayBrowser.dialog.rename.title"_tr() + "###rename-replay";
-    if (uiState.renameDialogOpen) {
-        ImGui::OpenPopup(renameTitle.c_str());
+    auto const&           uiState  = vm.uiState();
+    auto                  replay   = uiState.selectedReplay();
+    constexpr char const* renameId = "##rename-replay";
+    if (uiState.renameDialogOpen && !ImGui::IsPopupOpen(renameId)) {
+        ImGui::OpenPopup(renameId);
     }
     namespace ui = playback::editor::ui;
     if (!ui::beginMessageDialog(
-            renameTitle.c_str(),
+            renameId,
             ICON_FILE,
             theme::kAccent,
             "playback.replayBrowser.dialog.rename.title"_tr(),

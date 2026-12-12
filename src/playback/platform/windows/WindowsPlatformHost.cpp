@@ -8,6 +8,7 @@
 #include <Windows.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <shobjidl.h>
 
 #include <array>
@@ -56,6 +57,39 @@ bool shellOpen(wchar_t const* parameters, std::wstring const& directory) {
         ShellExecuteW(nullptr, L"open", L"explorer.exe", parameters, directory.c_str(), SW_SHOWNORMAL)
     );
     return result > 32;
+}
+
+bool openFolderWithShell(std::filesystem::path const& folder) {
+    auto const result =
+        reinterpret_cast<intptr_t>(ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+    return result > 32;
+}
+
+bool selectFileInExplorerStaOnce(std::filesystem::path const& file, HRESULT& hrInitOut) {
+    hrInitOut = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(hrInitOut)) return false;
+
+    bool ok = false;
+    if (auto* pidl = ILCreateFromPathW(file.c_str())) {
+        ok = SUCCEEDED(SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0));
+        ILFree(pidl);
+    }
+    CoUninitialize();
+    return ok;
+}
+
+bool selectFileInExplorer(std::filesystem::path const& file) {
+    HRESULT hrInit = E_FAIL;
+    if (selectFileInExplorerStaOnce(file, hrInit)) return true;
+    if (hrInit == RPC_E_CHANGED_MODE) {
+        bool ok = false;
+        std::thread([&] {
+            HRESULT threadHr = E_FAIL;
+            ok               = selectFileInExplorerStaOnce(file, threadHr);
+        }).join();
+        return ok;
+    }
+    return false;
 }
 
 std::optional<std::filesystem::path> runOpenDialog(ports::FilePickRequest const& request) {
@@ -244,19 +278,20 @@ void WindowsPlatformHost::requestFilePick(ports::FilePickRequest request, ports:
 
 bool WindowsPlatformHost::revealPath(std::filesystem::path const& path) {
     std::error_code ec;
-    auto const      absolute = std::filesystem::absolute(path, ec);
+    auto            absolute = std::filesystem::absolute(path, ec);
     if (ec) return false;
+    absolute = absolute.lexically_normal().make_preferred();
 
     if (std::filesystem::is_directory(absolute, ec)) {
-        return shellOpen((L"\"" + absolute.wstring() + L"\"").c_str(), absolute.wstring());
+        return openFolderWithShell(absolute);
     }
     auto const parent = absolute.parent_path();
     if (std::filesystem::exists(absolute, ec)) {
+        if (selectFileInExplorer(absolute)) return true;
         if (shellOpen((L"/select,\"" + absolute.wstring() + L"\"").c_str(), parent.wstring())) return true;
     }
     // The file is gone or Explorer refused the selection; the folder is still the best place to land.
-    return std::filesystem::exists(parent, ec)
-        && shellOpen((L"\"" + parent.wstring() + L"\"").c_str(), parent.wstring());
+    return std::filesystem::exists(parent, ec) && openFolderWithShell(parent);
 }
 
 ports::UiFontPaths WindowsPlatformHost::uiFontPaths() const {
