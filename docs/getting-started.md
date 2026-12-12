@@ -8,11 +8,11 @@ Playback is a client-only LeviLamina mod for Windows x64. Choose the release tha
 
 | Minecraft / LeviLamina | Playback release                                                                    |
 | ---------------------- | ----------------------------------------------------------------------------------- |
-| `26.10.*`              | [`v0.4.3-mc26.10`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.10) |
-| `26.20.*`              | [`v0.4.3-mc26.20`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.20) |
-| `26.40.*`              | [`v0.4.3-mc26.40`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.40) |
-| `26.51.*`              | [`v0.4.3-mc26.50`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.50) |
-| `>=26.60.10 <26.61.0`  | [`v0.4.3-mc26.60`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.60) |
+| `26.10.*`              | [`v0.4.4-mc26.10`](https://github.com/wo55555/Playback/releases/tag/v0.4.4-mc26.10) |
+| `26.20.*`              | [`v0.4.4-mc26.20`](https://github.com/wo55555/Playback/releases/tag/v0.4.4-mc26.20) |
+| `26.40.*`              | [`v0.4.4-mc26.40`](https://github.com/wo55555/Playback/releases/tag/v0.4.4-mc26.40) |
+| `26.51.*`              | [`v0.4.4-mc26.50`](https://github.com/wo55555/Playback/releases/tag/v0.4.4-mc26.50) |
+| `>=26.60.10 <26.61.0`  | [`v0.4.4-mc26.60`](https://github.com/wo55555/Playback/releases/tag/v0.4.4-mc26.60) |
 
 All five release lines above are prereleases; install only the version that matches your instance. The `mc26.50` release targets Minecraft 26.51. The `mc26.60` build requires Minecraft `1.26.60.5` and LeviLamina `>=26.60.10 <26.61.0`. The 26.40 dependency range is `>=26.40.5 <26.50.0`.
 
@@ -23,7 +23,7 @@ All five release lines above are prereleases; install only the version that matc
 > Use standard/Fancy graphics for routine use. Ray tracing and Vibrant Visuals have received targeted export tests, but remain experimental. Some exports still show grid/dither patterns, and occasional native dimension-loading warnings remain under investigation.
 
 > [!CAUTION]
-> `v0.4.3` is a prerelease on every release line. Replays recorded before `v0.4.0` are not supported and must be recorded again; older archives may not be detected as incompatible. The camera switch track was removed, and its data in earlier editor projects is dropped. Back up recordings and projects before upgrading; no migration is provided.
+> `v0.4.4` is a prerelease on every release line. Replays recorded before `v0.4.0` are not supported and must be recorded again; older archives may not be detected as incompatible. The camera switch track was removed, and its data in earlier editor projects is dropped. Back up recordings and projects before upgrading; no migration is provided.
 
 ## Install with LeviLauncher and Lip
 
@@ -67,19 +67,19 @@ Run the matching command from the root directory of the target LeviLamina instan
 
 ```powershell
 # Minecraft / LeviLamina 26.10
-lip install github.com/wo55555/Playback@0.4.3-mc26.10#client
+lip install github.com/wo55555/Playback@0.4.4-mc26.10#client
 
 # Minecraft / LeviLamina 26.20
-lip install github.com/wo55555/Playback@0.4.3-mc26.20#client
+lip install github.com/wo55555/Playback@0.4.4-mc26.20#client
 
 # Minecraft / LeviLamina 26.40
-lip install github.com/wo55555/Playback@0.4.3-mc26.40#client
+lip install github.com/wo55555/Playback@0.4.4-mc26.40#client
 
 # Minecraft / LeviLamina 26.51
-lip install github.com/wo55555/Playback@0.4.3-mc26.50#client
+lip install github.com/wo55555/Playback@0.4.4-mc26.50#client
 
 # Minecraft 1.26.60.5 / LeviLamina >=26.60.10 <26.61.0
-lip install github.com/wo55555/Playback@0.4.3-mc26.60#client
+lip install github.com/wo55555/Playback@0.4.4-mc26.60#client
 ```
 
 > [!NOTE]
@@ -125,6 +125,8 @@ First-person and third-person tracks choose a recorded player between their firs
 
 The inspector's **Preview** page selects the visible chat, boss bar, title, scoreboard, action bar, and hotbar; only the hotbar is on by default. These choices also apply to exports unless **Hide HUD** removes the entire HUD there. Recorded containers and server forms are previewed only while following the recorder in first person. Their recorded open/closed state is restored on seeks; switching away closes the preview.
 
+On the inspector's **World** page, toggle **Player Name Tags** and **Mob Name Tags**, hide individual entities, or filter whole categories in preview and export. In the Overworld with the vanilla renderer, set **Sky** to **Vanilla** or **Solid color**.
+
 Preview **Mute**, **Volume**, and **Silent while paused** are saved with the editor layout and never change exported audio. **Silent while paused** is on by default and suppresses world sounds triggered while paused or seeking, rather than changing the recording.
 
 ## Keyboard Shortcuts
@@ -159,21 +161,20 @@ Keyboard input belongs to the editor while it is open. Hold the left mouse butto
 
 ## Experimental Video Export
 
-Open **File > Export...** in the replay editor. Settings are arranged on four pages. Export buttons stay visible; on short windows the summary hides before the settings page scrolls:
+Press `Ctrl+E` to open the inspector's **Export** page. Choose a built-in preset or save your own. Use `I` and `O` to mark a short test range and start with 30 FPS and 1x SSAA.
 
-- **General**: output name and folder, MP4 or PNG sequence, frame rate, and start/end ticks. The name is used verbatim; existing files get numbered suffixes. Use the playhead buttons or the timeline's I/O shortcuts to set a short range before testing a long export. Start with 30 FPS.
-- **Video**: output resolution, SSAA, warm-up frames, **Hide HUD**, MP4 encode speed, and CRF. Start with 1x SSAA. Warm-up runs again after dimension changes.
-- **Audio**: enable or disable game audio, choose mono or stereo, and select AAC (default), Opus, or FLAC for MP4. AAC and Opus offer 128/192/256/320 kbps; FLAC is lossless and has no bitrate setting. PNG sequences use an uncompressed sidecar `.audio.wav` when audio is enabled. Some players cannot play Opus or FLAC in MP4; choose AAC for wider compatibility.
+- **Output**: choose MP4, MKV, MOV, WebM, GIF, or a PNG sequence. Files go to `mods/playback/exports` by default. Existing names get numbered suffixes.
+- **Video**: bundled FFmpeg 8.1.2 supports H.264, H.265, AV1, VP9, and ProRes. Hardware encoding depends on your GPU and driver. Unavailable options are grayed out with a reason.
+- **Background**: to export a transparent sky, choose a PNG sequence, ProRes 4444, or VP9 WebM and enable transparency. This requires the vanilla renderer in the Overworld with the camera above water.
+- **Audio**: choose mono or stereo for game audio. For MP4, use AAC for wider compatibility. GIF and PNG sequences save enabled audio separately as `.audio.wav`.
 - **Advanced**: extra renders (default 0). Extra renders draw each output frame additional times without saving those passes, helping temporal effects settle at the cost of a full render per pass. Client ticks are accelerated automatically; there is no separate Accelerate client option.
 
-Typed numbers take effect immediately and are clamped to their allowed range. Check the summary before starting. Preview volume and mute are independent of all export audio settings.
+Check the estimates before starting. The exporter renders frames from replay time rather than recording the screen in real time. You can pause and resume from the progress panel.
 
-The experimental exporter renders frames from replay time rather than recording the screen in real time. MP4 uses the bundled FFmpeg/libx264 tool; PNG export remains available if FFmpeg cannot be started. Outputs are written under `mods/playback/exports` by default.
-
-| Backend  | Formats                 | SSAA        |
-| -------- | ----------------------- | ----------- |
-| D3D12    | H.264 MP4, PNG sequence | 1x, 2x, 4x  |
-| D3D11    | H.264 MP4, PNG sequence | 1x          |
+| Backend  | SSAA        |
+| -------- | ----------- |
+| D3D12    | 1x, 2x, 4x  |
+| D3D11    | 1x          |
 
 > [!IMPORTANT]
 > Video export is experimental on every backend; the table describes capture capabilities, not a stability guarantee. Prefer standard/Fancy graphics and test a short clip first. Camera regions must exist in the recording: unrecorded terrain cannot be reconstructed. Cross-dimension loading, replay-state preparation, UI stabilization, and renderer warm-up use timeouts, and missing replay data can still prevent the intended scene from rendering. Keep logs if an export shows grid/dither patterns or loading warnings.
