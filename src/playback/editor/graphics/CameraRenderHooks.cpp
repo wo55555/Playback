@@ -2,6 +2,7 @@
 
 #include "playback/Playback.h"
 #include "playback/editor/input/EditorInput.h"
+#include "playback/editor/ui/panels/EntityMenuModel.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/replay/ReplaySession.h"
@@ -265,17 +266,12 @@ void writeLevelCameraPose(LevelRendererPlayer& level, ::glm::vec3 const& positio
 // The export observer is teleported onto the sample and vanilla renders it; only roll needs the camera rewritten.
 bool exportNeedsRoll(keyframe::CameraRenderState const& state) noexcept { return std::abs(state.roll) > 0.01f; }
 
-bool vanillaViewReachedSample(
-    LevelRendererPlayer& level,
-    ::glm::vec3 const&   position,
-    CameraBasis const&   basis
-) noexcept {
+bool vanillaViewReachedSample(LevelRendererPlayer& level, ::glm::vec3 const& position) noexcept {
     auto const& worldCamera = level.mWorldSpaceCamera.get();
-    // The nausea distortion turns the built view around the eye, so only its direction legitimately differs.
+    // Nausea distortion and third-party camera mods rotate the view around the eye without moving it.
     return maxError(level.mCameraPos.get(), position) <= PositionTolerance
         && maxError(inverseViewPosition(worldCamera), position) <= PositionTolerance
-        && (visuals::isReplayNauseaDistortionActive()
-            || maxError(inverseViewForward(worldCamera), basis.forward) <= DirectionTolerance);
+        && finite(inverseViewForward(worldCamera));
 }
 
 void logMissingSample(keyframe::CameraTimelineRenderContext const& context) noexcept {
@@ -384,9 +380,10 @@ bool applyFollowCameraEcs(keyframe::CameraRenderState const& state) noexcept {
 }
 
 void publishRenderCameraProjection(
-    mce::Camera const&                              worldCamera,
-    mce::Camera const*                              clientCamera,
-    std::optional<visuals::ReplaySampleTime> const& sampleTime
+    mce::Camera const&                                worldCamera,
+    mce::Camera const*                                clientCamera,
+    std::optional<visuals::ReplaySampleTime> const&   sampleTime,
+    std::optional<keyframe::CameraRenderState> const& sampledState = std::nullopt
 ) noexcept;
 
 bool applyTimelineCamera(
@@ -414,7 +411,7 @@ bool applyTimelineCamera(
     writeLevelCameraPose(level, position, basis);
     // Publish here so the overlay's view matches the pose this frame is rendered with.
     if (context.source == keyframe::CameraTimelineSource::Preview) {
-        publishRenderCameraProjection(*worldCamera, clientCamera, context.time);
+        publishRenderCameraProjection(*worldCamera, clientCamera, context.time, sample.state);
     }
 
     auto const localPosition  = ::glm::vec3{};
@@ -497,9 +494,10 @@ float nearPlaneOfProjection(::glm::mat4x4 const& projection, float fallback) noe
 
 // World camera owns the view; projection falls back to the client camera, then a synthesized perspective.
 void publishRenderCameraProjection(
-    mce::Camera const&                              worldCamera,
-    mce::Camera const*                              clientCamera,
-    std::optional<visuals::ReplaySampleTime> const& sampleTime
+    mce::Camera const&                                worldCamera,
+    mce::Camera const*                                clientCamera,
+    std::optional<visuals::ReplaySampleTime> const&   sampleTime,
+    std::optional<keyframe::CameraRenderState> const& sampledState
 ) noexcept {
     auto const view = worldCamera.viewMatrixStack->top()._m.get();
 
@@ -530,7 +528,7 @@ void publishRenderCameraProjection(
     if (!finite(transform)) return;
 
     std::scoped_lock lock(gRendererCameraMutex);
-    gRenderCameraProjection = RenderCameraProjection{transform, nearW, sampleTime};
+    gRenderCameraProjection = RenderCameraProjection{transform, nearW, sampleTime, sampledState};
 }
 
 thread_local std::optional<keyframe::CameraRenderState> gPausedAppliedPose;
@@ -735,9 +733,25 @@ LL_TYPE_INSTANCE_HOOK(
 }
 
 void publishRendererCameraState(LevelRendererPlayer const& level, mce::Camera const& camera) noexcept {
-    auto const position  = ::glm::vec3{level.mCameraPos->x, level.mCameraPos->y, level.mCameraPos->z};
-    auto const direction = normalized({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z});
+    auto const position    = ::glm::vec3{level.mCameraPos->x, level.mCameraPos->y, level.mCameraPos->z};
+    auto const projection  = camera.getProjectionMatrix();
+    bool const perspective = isPerspective(projection);
+    auto       direction   = normalized({level.mCameraForward->x, level.mCameraForward->y, level.mCameraForward->z});
+    if (!finite(direction) || dot(direction, direction) <= 0.5f) {
+        // mCameraForward can be unset or degenerate; fall back to the camera matrices.
+        if (perspective && !camera.viewMatrixStack->stack->empty()) {
+            auto const viewProjection = ::glm::dmat4{projection} * ::glm::dmat4{camera.viewMatrixStack->top()._m.get()};
+            if (auto const forward = ui::entity_menu::unprojectDirection(viewProjection, 0.0, 0.0)) {
+                direction = ::glm::vec3{forward->x, forward->y, forward->z};
+            }
+        }
+    }
     if (!finite(position) || !finite(direction) || dot(direction, direction) <= 0.5f) return;
+    auto const  projectedFov = perspective ? ui::entity_menu::fovYFromProjection(projection) : std::nullopt;
+    float const fov =
+        projectedFov
+            ? *projectedFov
+            : (std::isfinite(camera.mFov) && camera.mFov > 1.0f && camera.mFov < 179.0f ? camera.mFov : 70.0f);
     keyframe::CameraRenderState state{
         position.x,
         position.y,
@@ -745,7 +759,7 @@ void publishRendererCameraState(LevelRendererPlayer const& level, mce::Camera co
         std::atan2(-direction.x, direction.z) / RadiansPerDegree,
         std::asin(std::clamp(-direction.y, -1.0f, 1.0f)) / RadiansPerDegree,
         0.0f,
-        std::isfinite(camera.mFov) && camera.mFov > 1.0f && camera.mFov < 179.0f ? camera.mFov : 70.0f,
+        fov,
     };
     std::scoped_lock lock(gRendererCameraMutex);
     gRendererCameraState = state;
@@ -812,8 +826,12 @@ LL_TYPE_INSTANCE_HOOK(
             publishRenderCameraProjection(
                 static_cast<LevelRendererPlayer*>(this)->mWorldSpaceCamera.get(),
                 client ? &client->getCamera() : nullptr,
+                std::nullopt,
                 std::nullopt
             );
+        } else if (!context) {
+            std::scoped_lock lock(gRendererCameraMutex);
+            if (gRenderCameraProjection) gRenderCameraProjection->sampledState.reset();
         }
         return result;
     }
@@ -854,8 +872,8 @@ LL_TYPE_INSTANCE_HOOK(
         view.mCameraTargetPos = position;
     }
 
-    bool verified = vanillaViewReachedSample(level, position, basis)
-                 && maxError(view.mCameraPos.get(), position) <= PositionTolerance;
+    bool verified =
+        vanillaViewReachedSample(level, position) && maxError(view.mCameraPos.get(), position) <= PositionTolerance;
     if (rolled) {
         auto const  worldCheck = verifyCamera(worldCamera, position, basis);
         float const levelPositionError =

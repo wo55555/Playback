@@ -205,7 +205,8 @@ bool writeRgbaPng(
     uint32_t                     width,
     uint32_t                     height,
     uint8_t const*               rgba,
-    uint32_t                     rowPitch
+    uint32_t                     rowPitch,
+    bool                         keepAlpha
 ) {
     if (width == 0 || height == 0 || !rgba || rowPitch < width * 4) return false;
     ComInitialize                 com;
@@ -222,7 +223,7 @@ bool writeRgbaPng(
         || FAILED(frame->SetSize(width, height))) {
         return false;
     }
-    WICPixelFormatGUID format = GUID_WICPixelFormat32bppRGBA;
+    WICPixelFormatGUID format = keepAlpha ? GUID_WICPixelFormat32bppRGBA : GUID_WICPixelFormat24bppBGR;
     if (FAILED(frame->SetPixelFormat(&format))) return false;
     uint64_t const size = static_cast<uint64_t>(rowPitch) * height;
     if (size > std::numeric_limits<UINT>::max()) return false;
@@ -238,7 +239,23 @@ bool writeRgbaPng(
         ))) {
         return false;
     }
-    return SUCCEEDED(frame->WriteSource(bitmap.Get(), nullptr)) && SUCCEEDED(frame->Commit())
+    ComPtr<IWICBitmapSource> source = bitmap;
+    if (!IsEqualGUID(format, GUID_WICPixelFormat32bppRGBA)) {
+        ComPtr<IWICFormatConverter> converter;
+        if (FAILED(factory->CreateFormatConverter(&converter))
+            || FAILED(converter->Initialize(
+                bitmap.Get(),
+                format,
+                WICBitmapDitherTypeNone,
+                nullptr,
+                0.0,
+                WICBitmapPaletteTypeCustom
+            ))) {
+            return false;
+        }
+        source = converter;
+    }
+    return SUCCEEDED(frame->WriteSource(source.Get(), nullptr)) && SUCCEEDED(frame->Commit())
         && SUCCEEDED(encoder->Commit());
 }
 

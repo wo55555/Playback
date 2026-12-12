@@ -68,6 +68,7 @@ void ExportKeyframeApplier::reset() {
     // Person tracks pinned their subjects; the user's choice comes back.
     if (mTimeline) replay::ReplaySession::getInstance().setShotSubject(std::nullopt);
     mTimeline.reset();
+    if (auto& session = replay::ReplaySession::getInstance(); session.isActive()) session.publishCompatSnapshot();
 }
 
 } // namespace playback::exporting

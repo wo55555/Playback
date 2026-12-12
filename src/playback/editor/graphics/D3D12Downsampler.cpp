@@ -1,8 +1,10 @@
 #include "D3D12Downsampler.h"
 
 #include "playback/editor/graphics/D3D12Compat.h"
+#include "playback/editor/graphics/DownsampleShader.h"
 
 #include "playback/Playback.h"
+#include "playback/exporting/AlphaKey.h"
 
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -18,38 +20,6 @@ using Microsoft::WRL::ComPtr;
 auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
 
 constexpr uint32_t ThreadGroupSize = 8;
-
-// A box average matches the CPU path exactly, so switching to the GPU does not change the output.
-constexpr char const* DownsampleSource = R"(
-Texture2D<float4> Source : register(t0);
-RWTexture2D<float4> Destination : register(u0);
-
-cbuffer Params : register(b0) {
-    uint2 DestinationSize;
-    uint Factor;
-    uint Padding;
-};
-
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= DestinationSize.x || id.y >= DestinationSize.y) return;
-    uint2 origin = id.xy * Factor;
-    float4 total = 0.0f;
-    for (uint y = 0; y < Factor; ++y) {
-        for (uint x = 0; x < Factor; ++x) {
-            total += Source.Load(int3(origin + uint2(x, y), 0));
-        }
-    }
-    Destination[id.xy] = total / (float)(Factor * Factor);
-}
-)";
-
-struct Params {
-    uint32_t width{};
-    uint32_t height{};
-    uint32_t factor{};
-    uint32_t padding{};
-};
 
 } // namespace
 
@@ -73,13 +43,13 @@ struct D3D12Downsampler::Impl {
         ComPtr<ID3DBlob> shader;
         ComPtr<ID3DBlob> errors;
         HRESULT const    compileResult = D3DCompile(
-            DownsampleSource,
-            std::strlen(DownsampleSource),
+            DownsampleShaderSource,
+            std::strlen(DownsampleShaderSource),
             nullptr,
             nullptr,
             nullptr,
-            "main",
-            "cs_5_0",
+            DownsampleShaderEntry,
+            DownsampleShaderProfile,
             0,
             0,
             &shader,
@@ -112,7 +82,7 @@ struct D3D12Downsampler::Impl {
         parameters[0].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_ALL;
         parameters[1].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         parameters[1].Constants.ShaderRegister            = 0;
-        parameters[1].Constants.Num32BitValues            = sizeof(Params) / sizeof(uint32_t);
+        parameters[1].Constants.Num32BitValues            = sizeof(DownsampleShaderParams) / sizeof(uint32_t);
         parameters[1].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_ALL;
 
         D3D12_ROOT_SIGNATURE_DESC rootDesc{};
@@ -190,7 +160,8 @@ bool D3D12Downsampler::dispatch(
     ID3D12Resource*            destination,
     uint32_t                   destinationWidth,
     uint32_t                   destinationHeight,
-    uint32_t                   factor
+    uint32_t                   factor,
+    std::optional<uint32_t>    alphaKey
 ) {
     if (!commandList || !source || !destination || factor < 2 || !mImpl->pipeline) return false;
 
@@ -209,14 +180,21 @@ bool D3D12Downsampler::dispatch(
     D3D12_CPU_DESCRIPTOR_HANDLE uavHandle{base.ptr + mImpl->descriptorSize};
     mImpl->device->CreateUnorderedAccessView(destination, nullptr, &uav, uavHandle);
 
-    Params const params{destinationWidth, destinationHeight, factor, 0};
+    DownsampleShaderParams const params{
+        destinationWidth,
+        destinationHeight,
+        factor,
+        alphaKey ? 1u : 0u,
+        alphaKey.value_or(0) & 0xFFFFFF,
+        exporting::AlphaKeyTolerance,
+    };
 
     ID3D12DescriptorHeap* heaps[]{mImpl->descriptorHeap.Get()};
     commandList->SetDescriptorHeaps(1, heaps);
     commandList->SetComputeRootSignature(mImpl->rootSignature.Get());
     commandList->SetPipelineState(mImpl->pipeline.Get());
     commandList->SetComputeRootDescriptorTable(0, mImpl->descriptorHeap->GetGPUDescriptorHandleForHeapStart());
-    commandList->SetComputeRoot32BitConstants(1, sizeof(Params) / sizeof(uint32_t), &params, 0);
+    commandList->SetComputeRoot32BitConstants(1, sizeof(DownsampleShaderParams) / sizeof(uint32_t), &params, 0);
     commandList->Dispatch(
         (destinationWidth + ThreadGroupSize - 1) / ThreadGroupSize,
         (destinationHeight + ThreadGroupSize - 1) / ThreadGroupSize,

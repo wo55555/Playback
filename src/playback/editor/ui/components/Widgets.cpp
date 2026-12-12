@@ -1,4 +1,5 @@
 ﻿#include "playback/editor/ui/components/Widgets.h"
+#include "playback/editor/ui/components/PopupEscape.h"
 
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/iconfont.h"
@@ -6,6 +7,7 @@
 #include "ll/api/i18n/I18n.h"
 
 #include "imgui.h"
+#include "imgui_internal.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -101,10 +103,18 @@ float iconButtonSize() { return metrics::iconButton(); }
 
 float iconGlyphSize() { return metrics::iconGlyph(); }
 
+void toolbarDivider(ImDrawList* drawList, float x, float rowTop, float rowHeight) {
+    float const height = std::min(metrics::toolbarDivider(), rowHeight);
+    float const top    = std::round(rowTop + (rowHeight - height) * 0.5f);
+    drawList->AddLine({x, top}, {x, top + height}, theme::kToolbarDivider, 1.0f);
+}
+
 void itemTooltip(char const* text) {
     if (!ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) return;
     hoverTooltip(text);
 }
+
+static void drawTooltipBox(char const* text, ImVec2 origin, ImVec2 size, float wrapWidth);
 
 void hoverTooltip(char const* text) {
     if (!text) return;
@@ -122,10 +132,25 @@ void hoverTooltip(char const* text) {
     ImVec2       origin{mouse.x + offset, mouse.y + offset};
     if (origin.x + width > display.x) origin.x = std::max(0.0f, mouse.x - width - offset * 0.5f);
     if (origin.y + height > display.y) origin.y = std::max(0.0f, mouse.y - height - offset * 0.5f);
+    drawTooltipBox(text, origin, {width, height}, wrapWidth);
+}
 
+void hoverTooltipBelow(char const* text, float startX, float top, float left, float right) {
+    if (!text) return;
+
+    ImVec2 const pad       = {6.0f * metrics::scale(), 4.0f * metrics::scale()};
+    float const  wrapWidth = std::max(1.0f, std::min(metrics::font() * 26.0f, right - left - pad.x * 2.0f));
+    ImVec2 const textSize  = ImGui::CalcTextSize(text, nullptr, false, wrapWidth);
+    float const  width     = textSize.x + pad.x * 2.0f;
+    float const  x         = std::max(left, std::min(startX, right - width));
+    drawTooltipBox(text, {x, top}, {width, textSize.y + pad.y * 2.0f}, wrapWidth);
+}
+
+static void drawTooltipBox(char const* text, ImVec2 origin, ImVec2 size, float wrapWidth) {
+    ImVec2 const pad = {6.0f * metrics::scale(), 4.0f * metrics::scale()};
     // Lifted well above the panel greys with a shadow: at kBgHeader the box vanished against the panels.
     auto*        drawList = ImGui::GetForegroundDrawList();
-    ImVec2 const max{origin.x + width, origin.y + height};
+    ImVec2 const max{origin.x + size.x, origin.y + size.y};
     float const  shadow = 3.0f * metrics::scale();
     drawList->AddRectFilled(
         {origin.x + shadow * 0.5f, origin.y + shadow},
@@ -636,6 +661,26 @@ bool beginAnchoredPopup(char const* popupId, float minWidth) {
 void endAnchoredPopup() {
     ImGui::PopStyleVar();
     ImGui::EndPopup();
+}
+
+void consumeEscape() {
+    ImGui::SetKeyOwner(ImGuiKey_Escape, ImGui::GetID("##escape-handled"), ImGuiInputFlags_LockUntilRelease);
+}
+
+void closeTopPopupOnEscape() {
+    ImGuiContext const& g    = *ImGui::GetCurrentContext();
+    int const           open = g.OpenPopupStack.Size;
+    ImGuiWindow const*  top  = open > 0 ? g.OpenPopupStack.back().Window : nullptr;
+    EscapeState const   state{
+        ImGui::IsKeyPressed(ImGuiKey_Escape, false),
+        ImGui::GetIO().WantTextInput,
+        open,
+        top != nullptr,
+        top != nullptr && (top->Flags & ImGuiWindowFlags_Modal) != 0
+    };
+    if (!escapeClosesTopPopup(state)) return;
+    ImGui::ClosePopupToLevel(open - 1, true);
+    consumeEscape();
 }
 
 bool beginMenu(char const* label, bool enabled) {

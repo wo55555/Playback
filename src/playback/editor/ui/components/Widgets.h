@@ -89,6 +89,11 @@ bool vectorIconButton(char const* id, VectorIcon icon, char const* tooltip, bool
 
 // Tooltip for the last item, drawn on the foreground list so panel windows never cover it.
 void itemTooltip(char const* text);
+// The editor tooltip at a fixed top edge, starting at startX but kept within [left, right].
+void hoverTooltipBelow(char const* text, float startX, float top, float left, float right);
+
+// Vertical rule between toolbar groups, centred in the row that starts at rowTop.
+void toolbarDivider(ImDrawList* drawList, float x, float rowTop, float rowHeight);
 
 // Same, for hit regions tested manually rather than through an ImGui item.
 void hoverTooltip(char const* text);
@@ -117,6 +122,12 @@ void openAnchoredPopup(char const* popupId, ImVec2 anchorMin, ImVec2 anchorMax);
 // `minWidth` widens it past the trigger (a list of names under a narrow chip); it never goes off screen.
 bool beginAnchoredPopup(char const* popupId, float minWidth = 0.0f);
 void endAnchoredPopup();
+// Once a frame before the panels draw: Esc closes the topmost open popup or menu, one per press, and the press is
+// consumed so nothing else acts on it.
+void closeTopPopupOnEscape();
+// Marks the current Esc press as handled until the key is released, so later Esc checks this frame, the editor's own
+// Esc shortcut and the hold-to-exit all ignore it.
+void consumeEscape();
 
 // ImGui::BeginMenu / BeginCombo with the same menu padding; pair with endMenu / endCombo only when they return true.
 bool beginMenu(char const* label, bool enabled = true);

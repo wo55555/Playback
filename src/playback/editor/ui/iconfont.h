@@ -99,4 +99,8 @@ namespace Playback::ReplayEditor::Icons {
 #define ICON_PANEL_LEFT "\ue12a" // panel-left
 #define ICON_BACK       "\ue048" // arrow-left (←)
 
+// Entity kinds
+#define ICON_ENTITY_MOB   "\ue4f5" // paw-print
+#define ICON_ENTITY_OTHER "\ue061" // box
+
 } // namespace Playback::ReplayEditor::Icons

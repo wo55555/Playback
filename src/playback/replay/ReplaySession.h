@@ -1,5 +1,6 @@
 ﻿#pragma once
 
+#include "playback/integration/CompatClock.h"
 #include "playback/integration/ModDataCodec.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/record/Recorder.h"
@@ -12,8 +13,9 @@
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/legacy/ActorUniqueID.h"
 #include "mc/world/level/ChunkPos.h"
+#include "mc/world/level/dimension/DimensionDefinitionGroup.h"
 
-
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -27,6 +29,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -36,6 +39,8 @@ class Dimension;
 class LevelChunk;
 class LevelChunkPacket;
 class Actor;
+class ClientInstance;
+class IClientInstance;
 class LegacyClientNetworkHandler;
 class MinecraftScreenModel;
 class Player;
@@ -134,9 +139,29 @@ private:
     };
 
     struct ReplayDimensionProfile {
+        struct RecordedCustomDimension {
+            int32_t                                       dimensionId{};
+            std::string                                   name;
+            int32_t                                       minHeight{};
+            int32_t                                       maxHeight{};
+            DimensionDefinitionGroup::DimensionDefinition definition{};
+        };
+
         std::string                                           levelId;
         std::unordered_map<int, RecordedDimensionHeightRange> heightRanges;
         std::unordered_map<int, std::string>                  names;
+        std::unordered_map<int, RecordedCustomDimension>      customDimensions;
+    };
+
+    struct RecordedDimensionDataPayload {
+        std::string payload;
+        bool        applied{false};
+    };
+
+    struct PendingReloadState {
+        std::filesystem::path          replayPath;
+        std::optional<SteadyTimePoint> readySince;
+        std::optional<SteadyTimePoint> lastPopAt;
     };
 
     int    mCurrentTick             = 0;
@@ -285,6 +310,13 @@ private:
     std::optional<keyframe::CameraRenderState>  mPendingObserverPark;
     std::optional<keyframe::CameraRenderState>  mFollowHeldPose;
     bool                                        mFollowExitParkPending{false};
+    mutable std::mutex                          mCompatShotMutex;
+    state::editing::model::CameraKeyframeMode   mExportShotMode{
+        state::editing::model::CameraKeyframeMode::Interpolated
+    };
+    std::optional<std::string>                  mExportShotSubject;
+    bool                                        mPreviewCustomThirdPerson{false};
+    std::string                                 mPreviewCustomThirdPersonSubject;
 
     struct ThirdPersonOrbitState {
         bool                        initialized{false};
@@ -303,6 +335,7 @@ private:
     bool                                        mObserverServerPositionDirty{};
     std::atomic<uint64_t>                       mObserverServerSyncEpoch{0};
     std::atomic<uint64_t>                       mObserverServerSyncSequence{0};
+    std::atomic<uint64_t>                       mObserverServerSyncCompletedSequence{0};
     std::optional<int>                          mReplayTime;
     bool                                        mRecordedDoDaylightCycle{true};
     bool                                        mInitialRecordedDoDaylightCycle{true};
@@ -476,10 +509,11 @@ private:
     std::optional<std::filesystem::path>                        mMountedReplayPacks;
     bool                                                        mReplayHasServerResourcePacks{false};
     bool                                                        mLoadedWithServerResourcePacksDisabled{false};
-    std::filesystem::path                                       mPendingReloadReplayPath;
+    std::optional<PendingReloadState>                           mPendingReload;
     std::optional<int>                                          mPendingRestoreTickAfterReload;
 
-    std::shared_ptr<StartGamePacket const> mReplayStartGame;
+    std::shared_ptr<StartGamePacket const>    mReplayStartGame;
+    std::vector<RecordedDimensionDataPayload> mReplayDimensionDataPayloads;
     // applyRecordedBlockRegistry runs from two hooks that can fire concurrently while the replay world loads.
     std::recursive_mutex mRecordedBlockRegistryMutex;
     bool                 mRecordedBlockRegistryApplied{};
@@ -493,6 +527,24 @@ private:
     std::unique_ptr<FollowedHudMirror> mFollowedHudMirror;
 
     std::unordered_map<uint16_t, integration::ModChannelDictEntry> mChunkModChannels;
+
+    // Client main thread owning the live Level, Player, and BlockSource for raycasts.
+    std::atomic<std::thread::id> mClientThreadId{};
+
+    struct PendingBlockPickRequest {
+        uint64_t                    token{};
+        state::editing::model::Vec3 origin;
+        state::editing::model::Vec3 direction;
+        float                       maxDistance{};
+    };
+    struct CompletedBlockPick {
+        uint64_t                          token{};
+        std::optional<std::array<int, 3>> block;
+    };
+    mutable std::mutex                     mBlockPickMutex;
+    uint64_t                               mNextBlockPickToken{1};
+    std::optional<PendingBlockPickRequest> mPendingBlockPick;
+    std::optional<CompletedBlockPick>      mCompletedBlockPick;
 
 public:
     bool mIsProcessingSnapshot = false;
@@ -599,6 +651,20 @@ private:
 
     void prepareRecordedItemRegistry(std::vector<PlaybackSerializedGamePacket> const& packets);
 
+    static void extractRecordedCustomDimensions(
+        std::vector<PlaybackSerializedGamePacket> const& packets,
+        ReplayDimensionProfile&                          profile,
+        std::vector<RecordedDimensionDataPayload>&       outPayloads
+    );
+
+    void applyRecordedDimensionDataToClient();
+
+    static void registerCustomDimension(
+        Level&                                                 level,
+        ReplayDimensionProfile::RecordedCustomDimension const& custom,
+        std::string_view                                       side
+    );
+
     size_t preloadRecordedBlockGeometry(std::vector<std::pair<std::string, CompoundTag>> const& properties);
 
     size_t injectRecordedBlockMaterialComponents(std::vector<std::pair<std::string, CompoundTag>> const& properties);
@@ -657,10 +723,15 @@ private:
 
     // Align the server authority with the client so a paused replay isn't pulled back.
     void syncObserverServerPosition(::Vec3 const& feetPosition, ::Vec2 const& rotation);
+    void invalidateObserverServerSync() noexcept;
 
     [[nodiscard]] bool clearReplayObjectives();
 
     void clearReplayData();
+
+    void clearPendingReloadState() noexcept;
+
+    [[nodiscard]] bool tryStartPendingReload(ClientInstance& client);
 
     void finishWorldCleanup();
 
@@ -705,7 +776,6 @@ private:
     void refreshReplayPlayerRoster();
     void restoreObserverSkin();
     void applyObserverSkin(::SerializedSkinRef const& skin);
-    void syncFollowedPlayerHud();
     void restoreFollowedPlayerHud();
     void rebindReplaySubject();
     void refreshReplaySubjectBinding();
@@ -719,8 +789,15 @@ private:
     // Game-thread snapshot of the actors the editor can pick, read by the UI under its own mutex.
     void refreshReplayEntityList();
     // Reads the followed actor's flags once per replay tick. snap drops the smoothed eye offset immediately.
-    void updateReplaySubjectPosture(bool snap);
-    void allowServerSubTicks(int count = 2) noexcept;
+    void                                                 updateReplaySubjectPosture(bool snap);
+    [[nodiscard]] integration::CompatCameraResolveResult resolveEffectiveCompatCamera() const;
+    [[nodiscard]] int64_t                                resolveFollowedActorRuntimeId(
+        std::optional<std::string> const& subjectChoice
+    ) const noexcept;
+
+    [[nodiscard]] bool isOnClientThread() const;
+    void               processPendingBlockPick();
+    void               clearBlockPickState();
 
 public:
     bool start(std::filesystem::path filePath);
@@ -733,6 +810,8 @@ public:
     void tick();
 
     void updateControlPlane();
+
+    void allowServerSubTicks(int count = 2) noexcept;
 
     [[nodiscard]] bool isActive() const noexcept { return mActive.load(std::memory_order_acquire); }
     [[nodiscard]] bool isReadyForExport() const {
@@ -765,6 +844,15 @@ public:
 
     [[nodiscard]] Player* getReplayPlayer() const noexcept { return mReplayPlayer; }
 
+    [[nodiscard]] bool hasPendingObserverServerSync() const noexcept {
+        return mObserverServerSyncCompletedSequence.load(std::memory_order_acquire)
+             < mObserverServerSyncSequence.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] IClientInstance* getExportClientInstance() const noexcept;
+
+    [[nodiscard]] std::optional<int> getObserverDimensionId() const noexcept;
+
     // Something outside the replay rewrites the level clock between render passes; export pins it before each pass.
     void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt);
 
@@ -778,8 +866,8 @@ public:
         return mLoadedWithServerResourcePacksDisabled;
     }
     [[nodiscard]] std::filesystem::path const& getReplayFilePath() const noexcept { return mReplayFilePath; }
-    [[nodiscard]] bool hasPendingReload() const noexcept { return !mPendingReloadReplayPath.empty(); }
-    bool               requestReloadCurrentReplay(int restoreTick);
+    [[nodiscard]] bool                         hasPendingReload() const noexcept { return mPendingReload.has_value(); }
+    bool                                       requestReloadCurrentReplay(int restoreTick);
 
     void teleportReplayPlayer(::Vec3 const& feetPosition, ::Vec2 const& rotation);
 
@@ -862,6 +950,26 @@ public:
     [[nodiscard]] state::editing::model::Vec3
     clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const;
 
+    // Block under a ray from `origin` along `direction`, up to `maxDistance` blocks, by its outline shape.
+    [[nodiscard]] std::optional<std::array<int, 3>> pickBlock(
+        state::editing::model::Vec3 const& origin,
+        state::editing::model::Vec3 const& direction,
+        float                              maxDistance
+    ) const;
+
+    struct BlockPickResult {
+        bool                              ready{false};
+        std::optional<std::array<int, 3>> block;
+    };
+
+    // Queues a block raycast from UI threads so BlockSource is only accessed on the client main thread.
+    uint64_t requestBlockPick(
+        state::editing::model::Vec3 const& origin,
+        state::editing::model::Vec3 const& direction,
+        float                              maxDistance
+    );
+    [[nodiscard]] BlockPickResult pollBlockPick(uint64_t token) const;
+
     struct ReplayPlayerInfo {
         std::string uuid;
         std::string name;
@@ -895,6 +1003,7 @@ public:
         bool        player{};
         bool        recorder{};
         bool        mob{};
+        uint8_t     filter{};      // visuals::EntityFilterCategory
         float       x{}, y{}, z{}; // feet
         float       height{};      // collision box height
         float       distance{};    // distance to the observer
@@ -906,6 +1015,9 @@ public:
 
     // Display label of a choice: the player's name, the entity's label, or the choice itself.
     [[nodiscard]] std::string replaySubjectLabel(std::string const& choice) const;
+
+    // ActorUniqueID::rawID a choice names, or nullopt while the player is not known yet.
+    [[nodiscard]] std::optional<int64_t> resolveReplaySubjectRawId(std::string const& choice) const;
 
     [[nodiscard]] bool isFollowingRecordedPlayer() const noexcept {
         return mFollowRecordedPlayer.load(std::memory_order_acquire);
@@ -942,7 +1054,12 @@ public:
     [[nodiscard]] double  getCompatReplayTimeSeconds() const noexcept;
     [[nodiscard]] int64_t getRecordedPlayerRuntimeId() const noexcept;
     [[nodiscard]] int64_t getFollowedActorRuntimeId() const noexcept;
+    void                  setExportCompatCamera(
+        state::editing::model::CameraKeyframeMode mode,
+        std::optional<std::string>                subject
+    );
     void                  publishCompatSnapshot() const;
+    void                  syncFollowedPlayerHud();
 
     [[nodiscard]] std::vector<int> const& getDimensionTransitionTicks() const noexcept {
         return mDimensionTransitionTicks;

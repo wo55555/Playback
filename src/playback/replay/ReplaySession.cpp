@@ -8,6 +8,7 @@
 #include "playback/audio/PreviewAudio.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/EditorInput.h"
+#include "playback/exporting/ExportActivity.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/integration/ModDataRegistry.h"
 #include "playback/io/ReplayResourcePacks.h"
@@ -15,10 +16,12 @@
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/replay/ReplayReloadState.h"
 #include "playback/runtime/ClientTickHooks.h"
 #include "playback/visuals/ReplayAttachableHooks.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
+#include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayFirstPersonHandHooks.h"
 #include "playback/visuals/ReplayHudHooks.h"
 #include "playback/visuals/ReplayHudVisibility.h"
@@ -31,6 +34,7 @@
 #include "mc-external/IOptionRegistry.h"
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/game/IMinecraftGame.h"
+#include "mc/client/gui/SceneType.h"
 #include "mc/client/gui/screens/interfaces/ISceneStack.h"
 #include "mc/client/gui/screens/models/MinecraftScreenModel.h"
 #include "mc/client/model/GeometryGroup.h"
@@ -123,6 +127,7 @@
 #include "mc/resources/PackInstance.h"
 #include "mc/resources/ResourcePackManager.h"
 #include "mc/server/NetworkChunkPublisher.h"
+#include "mc/util/NameIdStore.h"
 #include "mc/util/VarIntDataInput.h"
 #include "mc/world/ContainerID.h"
 #include "mc/world/actor/Actor.h"
@@ -153,6 +158,7 @@
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/DaylightCycle.h"
 #include "mc/world/level/DimensionManager.h"
+#include "mc/world/level/GeneratorType.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/LevelSettings.h"
 #include "mc/world/level/Weather.h"
@@ -177,6 +183,8 @@
 #include "mc/world/level/chunk/SubChunk.h"
 #include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/dimension/DimensionArguments.h"
+#include "mc/world/level/dimension/DimensionDefinitionGroup.h"
+#include "mc/world/level/dimension/DimensionIdType.h"
 #include "mc/world/level/saveddata/maps/MapItemSavedData.h"
 #include "mc/world/level/storage/GameRule.h"
 #include "mc/world/level/storage/GameRuleId.h"
@@ -253,6 +261,143 @@ namespace {
 auto& getLogger() { return Playback::getInstance().getSelf().getLogger(); }
 
 constexpr std::string_view ReplayLevelIdPrefix        = "__playback_replay_world__";
+constexpr int32_t          kFirstCustomDimensionId    = 1000;
+
+[[nodiscard]] bool isValidRecordedHeightRange(int32_t minimum, int32_t maximum) noexcept {
+    auto const height = static_cast<int64_t>(maximum) - static_cast<int64_t>(minimum);
+    return minimum >= std::numeric_limits<short>::min() && maximum <= std::numeric_limits<short>::max()
+        && minimum % 16 == 0 && maximum > minimum && height % 16 == 0;
+}
+
+struct DimensionIdTypeHash {
+    size_t operator()(DimensionIdType const& id) const noexcept { return id.mValue; }
+};
+
+struct DimensionBidirectionalMapLayout {
+    std::unordered_map<std::string, DimensionIdType>                      mRight;
+    std::unordered_map<DimensionIdType, std::string, DimensionIdTypeHash> mLeft;
+
+    [[nodiscard]] bool contains(std::string const& name) const { return mRight.contains(name); }
+    [[nodiscard]] bool contains(DimensionIdType const& id) const { return mLeft.contains(id); }
+
+    void emplace(std::string const& name, DimensionIdType const& id) {
+        mRight.emplace(name, id);
+        mLeft.emplace(id, name);
+    }
+};
+
+struct DimensionNameIdStoreLayout {
+    DimensionIdType                 mFirstCustomId;
+    DimensionIdType                 mMaxId;
+    DimensionIdType                 mNextCustomId;
+    DimensionBidirectionalMapLayout mNameIdMap;
+    DimensionBidirectionalMapLayout mUnclaimedNameIdMap;
+};
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
+static_assert(offsetof(DimensionNameIdStoreLayout, mFirstCustomId) == 0);
+static_assert(offsetof(DimensionNameIdStoreLayout, mMaxId) == 2);
+static_assert(offsetof(DimensionNameIdStoreLayout, mNextCustomId) == 4);
+static_assert(offsetof(DimensionNameIdStoreLayout, mNameIdMap) == 8);
+static_assert(offsetof(DimensionNameIdStoreLayout, mUnclaimedNameIdMap) == 136);
+#pragma clang diagnostic pop
+static_assert(sizeof(DimensionNameIdStoreLayout) == 264);
+
+template <typename Store>
+[[nodiscard]] auto* resolveDimensionNameIdStore(Store* rawStore) noexcept {
+    if constexpr (requires {
+                      rawStore->mNameIdMap.mRight;
+                      rawStore->mNameIdMap.mLeft;
+                      rawStore->mNextCustomId;
+                      rawStore->mMaxId;
+                  }) {
+        static_assert(sizeof(Store) == sizeof(DimensionNameIdStoreLayout));
+        return rawStore;
+    } else {
+        return reinterpret_cast<DimensionNameIdStoreLayout*>(rawStore);
+    }
+}
+
+template <typename Def>
+[[nodiscard]] std::optional<std::pair<int32_t, int32_t>>
+extractDimensionDefinitionHeightRange(Def const& def) noexcept {
+    int32_t minHeight   = 0;
+    int64_t maxHeight64 = 0;
+    if constexpr (requires {
+                      def.mMinY;
+                      def.mHeightRange;
+                  }) {
+        if (def.mHeightRange <= 0) return std::nullopt;
+        minHeight   = def.mMinY;
+        maxHeight64 = static_cast<int64_t>(def.mMinY) + static_cast<int64_t>(def.mHeightRange);
+    } else {
+        minHeight   = def.mHeightMinimum;
+        maxHeight64 = static_cast<int64_t>(def.mHeightMaximum);
+    }
+    if (maxHeight64 < std::numeric_limits<int32_t>::min() || maxHeight64 > std::numeric_limits<int32_t>::max()) {
+        return std::nullopt;
+    }
+    auto const maxHeight = static_cast<int32_t>(maxHeight64);
+    if (!isValidRecordedHeightRange(minHeight, maxHeight)) return std::nullopt;
+    return std::pair{minHeight, maxHeight};
+}
+
+template <typename Def>
+void copyDimensionDefinition(Def& dst, Def const& src) {
+    if constexpr (requires {
+                      dst.mMinY;
+                      dst.mHeightRange;
+                  }) {
+        dst.mMinY        = src.mMinY;
+        dst.mHeightRange = src.mHeightRange;
+    } else {
+        dst.mHeightMinimum = src.mHeightMinimum;
+        dst.mHeightMaximum = src.mHeightMaximum;
+    }
+    if constexpr (requires { dst.mCloudHeight; }) {
+        dst.mCloudHeight = src.mCloudHeight;
+    }
+    if constexpr (requires { dst.mRenderClouds; }) {
+        dst.mRenderClouds = src.mRenderClouds;
+    }
+    dst.mGeneratorType = src.mGeneratorType;
+    dst.mDimensionType = src.mDimensionType;
+    if constexpr (requires { dst.mPackId; }) {
+        dst.mPackId = src.mPackId;
+    }
+    if constexpr (requires { dst.mDefaultBiome; }) {
+        dst.mDefaultBiome = src.mDefaultBiome;
+    }
+}
+
+template <typename Def>
+void applyDimensionDefinitionFields(
+    Def&          def,
+    int32_t       minHeight,
+    int32_t       maxHeight,
+    DimensionType targetType,
+    bool          isFallback = false
+) {
+    if constexpr (requires {
+                      def.mMinY;
+                      def.mHeightRange;
+                  }) {
+        def.mMinY        = minHeight;
+        def.mHeightRange = maxHeight - minHeight;
+    } else {
+        def.mHeightMinimum = minHeight;
+        def.mHeightMaximum = maxHeight;
+    }
+    if constexpr (requires { def.mCloudHeight; }) {
+        if (isFallback) def.mCloudHeight = 128;
+    }
+    if constexpr (requires { def.mDefaultBiome; }) {
+        if (def.mDefaultBiome->empty()) def.mDefaultBiome = std::string{"minecraft:ocean"};
+    }
+    def.mGeneratorType = GeneratorType::Void;
+    def.mDimensionType = targetType;
+}
 constexpr auto             CenterChunkInjectionBudget = std::chrono::milliseconds(8);
 constexpr auto             OuterChunkInjectionBudget  = std::chrono::milliseconds(4);
 constexpr auto             SnapshotGamePacketBudget   = std::chrono::milliseconds(2);
@@ -281,6 +426,19 @@ std::optional<visuals::EntityRenderKey> replayEntityRenderKey(Level const& level
 
 visuals::EntityRenderPosition replayRenderPosition(Vec3 const& position) {
     return {position.x, position.y, position.z};
+}
+
+[[nodiscard]] integration::CompatTrackCameraMode toCompatMode(state::editing::model::CameraKeyframeMode mode) noexcept {
+    using state::editing::model::CameraKeyframeMode;
+    switch (mode) {
+    case CameraKeyframeMode::FirstPerson:
+        return integration::CompatTrackCameraMode::FirstPerson;
+    case CameraKeyframeMode::ThirdPerson:
+        return integration::CompatTrackCameraMode::ThirdPerson;
+    case CameraKeyframeMode::Interpolated:
+    default:
+        return integration::CompatTrackCameraMode::Interpolated;
+    }
 }
 
 // Played ticks a missing entity subject keeps its choice before the view returns to the recorder.
@@ -452,6 +610,31 @@ bool isHudAttribute(HashedString const& name) {
     });
 }
 
+// BaseAttributeMap::updateAttribute applies value changes via AttributeInstance::addBuff, whose
+// HealthAttributeDelegate rejects decreases on the invulnerable spectator observer and reverts
+// mCurrentValue. Write the target value directly before and after updateAttribute so modifiers,
+// bounds, defaults, and attribute-modified notifications still follow the normal update path.
+void applyHudAttribute(BaseAttributeMap& attributes, AttributeData const& data, AttributeInstanceRef instance) {
+    if (!instance.mPtr) return;
+    if (std::isfinite(data.mCurrentValue)) {
+        instance.mPtr->mCurrentValue = data.mCurrentValue;
+    }
+    AttributeModificationContext context{};
+    context.mAttributeMap = &attributes;
+    BaseAttributeMap::updateAttribute(data, instance, context);
+    auto const minValue = std::min<float>(instance.mPtr->mCurrentMinValue, instance.mPtr->mCurrentMaxValue);
+    auto const maxValue = std::max<float>(instance.mPtr->mCurrentMinValue, instance.mPtr->mCurrentMaxValue);
+    if (std::isfinite(data.mCurrentValue) && std::isfinite(minValue) && std::isfinite(maxValue)) {
+        auto const clampedValue = std::clamp<float>(data.mCurrentValue, minValue, maxValue);
+        if (instance.mPtr->mCurrentValue != clampedValue) {
+            instance.mPtr->mCurrentValue = clampedValue;
+            if (auto const onModified = attributes.mOnAttributeModified.get()) {
+                (attributes.*onModified)(*instance.mPtr);
+            }
+        }
+    }
+}
+
 // The HUD draws health, hunger, armor and experience from the observer's own attributes, so the recorded player's
 // are copied onto it. Only those: movement speed would carry the recorder's sprint into the free camera's FOV.
 // Health never drops below 1: a dead local player would open the death screen.
@@ -460,7 +643,9 @@ void mirrorRecordedAttributes(Player& observer, UpdateAttributesPacket& packet) 
     for (auto& data : *packet.mAttributeData) {
         if (!isHudAttribute(*data.mName)) continue;
         if (*data.mName == SharedAttributes::HEALTH().getName() && data.mCurrentValue < 1.0f) data.mCurrentValue = 1.0f;
-        attributes.updateOrCreateAttribute(data);
+        auto instance = attributes.getMutableInstance(Attribute::getByName(*data.mName));
+        if (!instance.mPtr || instance.mPtr == &BaseAttributeMap::mInvalidInstance()) continue;
+        applyHudAttribute(attributes, data, instance);
     }
 }
 
@@ -494,9 +679,7 @@ void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const
     data.mDefaultMinValue = value.defaultMin;
     data.mDefaultMaxValue = value.defaultMax;
     if (value.name == *SharedAttributes::HEALTH().mName && data.mCurrentValue < 1.0f) data.mCurrentValue = 1.0f;
-    AttributeModificationContext context{};
-    context.mAttributeMap = &attributes;
-    BaseAttributeMap::updateAttribute(data, instance, context);
+    applyHudAttribute(attributes, data, instance);
 }
 
 // While another player's HUD is shown, the recorder's attribute updates are kept for the restore instead of applied.
@@ -1033,8 +1216,11 @@ void clearReplayParticles() {
     auto* renderer = client->getLevelRenderer();
     if (!renderer) return;
 
-    if (auto particles = renderer->mParticleEngine.get()) particles->clear();
+    auto particleEngine = renderer->mParticleEngine.get();
+    if (particleEngine) particleEngine->clear();
     if (auto systems = renderer->mParticleSystemEngine.get()) systems->clear();
+    // The legacy engine caches one emitter per particle type and only respawns unset ones, so drop the now stale cache.
+    if (particleEngine) particleEngine->onDimensionChanged();
 }
 
 // The forced level ticks of a seek never tick the particle systems, which age by wall-clock time between their own
@@ -1275,9 +1461,7 @@ bool ReplaySession::start(std::filesystem::path filePath) {
         for (auto const& snapshot : mSnapshotContexts) {
             auto const minimum = snapshot.dimensionMinHeight;
             auto const maximum = snapshot.dimensionMaxHeight;
-            auto const height  = static_cast<int64_t>(maximum) - static_cast<int64_t>(minimum);
-            if (minimum < std::numeric_limits<short>::min() || maximum > std::numeric_limits<short>::max()
-                || minimum % 16 != 0 || maximum <= minimum || height % 16 != 0) {
+            if (!isValidRecordedHeightRange(minimum, maximum)) {
                 throw std::runtime_error(
                     std::format(
                         "Replay dimension {} has invalid recorded height range [{}, {})",
@@ -1307,6 +1491,33 @@ bool ReplaySession::start(std::filesystem::path filePath) {
                 );
             }
         }
+        mReplayDimensionDataPayloads.clear();
+        extractRecordedCustomDimensions(configurationPackets, *dimensionProfile, mReplayDimensionDataPayloads);
+        for (size_t i = 1; i < mReaders.size(); ++i) {
+            auto const chunkConfigPackets =
+                mReaders[i]->readConfigurationPackets(static_cast<int32_t>(MinecraftPacketIds::DimensionDataPacket));
+            extractRecordedCustomDimensions(chunkConfigPackets, *dimensionProfile, mReplayDimensionDataPayloads);
+        }
+        for (auto const& snapshot : mSnapshotContexts) {
+            if (snapshot.dimensionId < kFirstCustomDimensionId) continue;
+            auto [it, inserted] = dimensionProfile->customDimensions.try_emplace(snapshot.dimensionId);
+            if (!inserted) continue;
+
+            auto& fallback       = it->second;
+            fallback.dimensionId = snapshot.dimensionId;
+            fallback.name        = !snapshot.dimensionName.empty() ? snapshot.dimensionName
+                                                                   : std::format("playback:custom_{}", snapshot.dimensionId);
+            fallback.minHeight   = snapshot.dimensionMinHeight;
+            fallback.maxHeight   = snapshot.dimensionMaxHeight;
+            applyDimensionDefinitionFields(
+                fallback.definition,
+                fallback.minHeight,
+                fallback.maxHeight,
+                DimensionType{snapshot.dimensionId},
+                /*isFallback=*/true
+            );
+            dimensionProfile->names.insert_or_assign(snapshot.dimensionId, fallback.name);
+        }
         mReplayDimensionProfile.store(std::move(dimensionProfile), std::memory_order_release);
 
         mCleanupState = CleanupState::None;
@@ -1332,7 +1543,10 @@ void ReplaySession::clearReplayData() {
         std::lock_guard lock(mReplayItemRegistryMutex);
         mReplayItemRegistryPayload.clear();
     }
+    mClientThreadId.store(std::thread::id{}, std::memory_order_release);
+    clearBlockPickState();
     mReplayDimensionProfile.store({}, std::memory_order_release);
+    mReplayDimensionDataPayloads.clear();
     mStopRequested.store(false, std::memory_order_release);
     mRequestedSeekTick.store(-1, std::memory_order_release);
     integration::clearCompatReplayClock();
@@ -1385,6 +1599,13 @@ void ReplaySession::clearReplayData() {
     mExportTargetTick          = -1;
     mExportForceSnapshotOnSeek = false;
     mExportCameraViewpoint.reset();
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        mExportShotMode = state::editing::model::CameraKeyframeMode::Interpolated;
+        mExportShotSubject.reset();
+        mPreviewCustomThirdPerson = false;
+        mPreviewCustomThirdPersonSubject.clear();
+    }
     mPlaybackSpeed           = 1.0f;
     mClipSpeedScale          = 1.0f;
     mPlaybackTickAccumulator = 0.0f;
@@ -1397,7 +1618,7 @@ void ReplaySession::clearReplayData() {
     mPendingObserverPark.reset();
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
-    mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+    invalidateObserverServerSync();
     mReplayTime.reset();
     mRecordedDoDaylightCycle        = true;
     mInitialRecordedDoDaylightCycle = true;
@@ -1414,6 +1635,7 @@ void ReplaySession::clearReplayData() {
     mReplayHasServerResourcePacks          = false;
     mLoadedWithServerResourcePacksDisabled = false;
     visuals::setReplayWorldEnvActive(false);
+    visuals::clearEntityVisibility();
     mPendingReplayDimension.reset();
     mDimensionTransitionPending.store(false, std::memory_order_release);
     mPendingSnapshotApply.reset();
@@ -1510,22 +1732,31 @@ void ReplaySession::finishWorldCleanup() {
     mReplayLevelId.clear();
     mOrphanReplayWorldsScanned = false;
     visuals::setReplayWorldEnvActive(false);
+    visuals::clearEntityVisibility();
+}
+
+void ReplaySession::clearPendingReloadState() noexcept {
+    mPendingReload.reset();
+    mPendingRestoreTickAfterReload.reset();
 }
 
 bool ReplaySession::requestReloadCurrentReplay(int restoreTick) {
     if (!mActive || mReplayFilePath.empty()) return false;
-    mPendingReloadReplayPath       = mReplayFilePath;
-    mPendingRestoreTickAfterReload = std::clamp(restoreTick, 0, getTotalTicks());
+    auto      reloadPath  = mReplayFilePath;
+    int const clampedTick = std::clamp(restoreTick, 0, getTotalTicks());
+    stop();
+    mPendingReload                 = PendingReloadState{std::move(reloadPath)};
+    mPendingRestoreTickAfterReload = clampedTick;
     getLogger().debug(
         "Requesting in-place reload of replay {} (restoreTick={})",
-        mPendingReloadReplayPath,
+        mPendingReload->replayPath,
         *mPendingRestoreTickAfterReload
     );
-    stop();
     return true;
 }
 
 void ReplaySession::stop() {
+    clearPendingReloadState();
     if (mReplayLevelId.empty()) {
         finishWorldCleanup();
         return;
@@ -1567,7 +1798,7 @@ bool ReplaySession::setPaused(bool paused) {
     mObserverPreviewInRange = false;
     if (!paused) {
         mPausedPreviewPose.reset();
-        mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+        invalidateObserverServerSync();
         mObserverServerPositionDirty = false;
         mLastObserverServerSyncChunk.reset();
         resumePreviewClockFromFrozenPartial();
@@ -1669,6 +1900,11 @@ void ReplaySession::setFollowRecordedPlayer(bool follow) {
         resetThirdPersonOrbit();
         mPreviewShotMode.store(PreviewShotMode::None, std::memory_order_release);
         mShotThirdPerson.store(false, std::memory_order_release);
+        {
+            std::lock_guard lock(mCompatShotMutex);
+            mPreviewCustomThirdPerson = false;
+            mPreviewCustomThirdPersonSubject.clear();
+        }
         setShotSubject(std::nullopt);
     }
     applyFollowView();
@@ -1770,6 +2006,11 @@ void ReplaySession::setShotSubject(std::optional<std::string> subject) {
 void ReplaySession::clearPreviewShot() {
     mPreviewShotMode.store(PreviewShotMode::None, std::memory_order_release);
     mShotThirdPerson.store(false, std::memory_order_release);
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        mPreviewCustomThirdPerson = false;
+        mPreviewCustomThirdPersonSubject.clear();
+    }
     setShotSubject(std::nullopt);
     applyFollowView();
 }
@@ -1781,7 +2022,9 @@ void ReplaySession::updatePreviewShot() {
     using state::editing::model::CameraKeyframeMode;
     auto                       mode = PreviewShotMode::None;
     std::optional<std::string> subject;
-    bool                       third = false;
+    bool                       third             = false;
+    bool                       customThirdPerson = false;
+    std::string                customThirdPersonSubject;
     // Captured player input and explicit follow mode own the camera over any track under the playhead.
     if (!editor::input::isGameInputCaptured() && !isFollowingRecordedPlayer()) {
         if (auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
@@ -1789,6 +2032,10 @@ void ReplaySession::updatePreviewShot() {
             auto const shot = timeline->shotAt(time ? time->floorTick() : getCurrentTick());
             if (shot && shot.isEvaluatorDriven()) {
                 mode = PreviewShotMode::Keyframe;
+                if (shot.mode == CameraKeyframeMode::ThirdPerson && shot.thirdPersonCustom) {
+                    customThirdPerson        = true;
+                    customThirdPersonSubject = shot.subject;
+                }
             } else if (shot) {
                 mode    = PreviewShotMode::Person;
                 subject = shot.subject;
@@ -1805,6 +2052,11 @@ void ReplaySession::updatePreviewShot() {
             third,
             mCurrentTick
         );
+    }
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        mPreviewCustomThirdPerson        = customThirdPerson;
+        mPreviewCustomThirdPersonSubject = std::move(customThirdPersonSubject);
     }
     setShotSubject(std::move(subject));
     applyFollowView();
@@ -1870,10 +2122,54 @@ ReplaySession::sampleEntityAnchor(visuals::ReplaySampleTime const& time, std::st
     };
 }
 
+bool ReplaySession::isOnClientThread() const {
+    auto const owner = mClientThreadId.load(std::memory_order_acquire);
+    return owner != std::thread::id{} && owner == std::this_thread::get_id();
+}
+
+void ReplaySession::clearBlockPickState() {
+    std::scoped_lock lock(mBlockPickMutex);
+    mPendingBlockPick.reset();
+    mCompletedBlockPick.reset();
+}
+
+void ReplaySession::processPendingBlockPick() {
+    std::optional<PendingBlockPickRequest> request;
+    {
+        std::scoped_lock lock(mBlockPickMutex);
+        if (!mPendingBlockPick) return;
+        request = std::exchange(mPendingBlockPick, std::nullopt);
+    }
+    auto const       block = pickBlock(request->origin, request->direction, request->maxDistance);
+    std::scoped_lock lock(mBlockPickMutex);
+    mCompletedBlockPick = CompletedBlockPick{request->token, block};
+}
+
+uint64_t ReplaySession::requestBlockPick(
+    state::editing::model::Vec3 const& origin,
+    state::editing::model::Vec3 const& direction,
+    float                              maxDistance
+) {
+    std::scoped_lock lock(mBlockPickMutex);
+    uint64_t const   token = mNextBlockPickToken++;
+    if (mNextBlockPickToken == 0) ++mNextBlockPickToken;
+    mPendingBlockPick = PendingBlockPickRequest{token, origin, direction, maxDistance};
+    return token;
+}
+
+ReplaySession::BlockPickResult ReplaySession::pollBlockPick(uint64_t token) const {
+    if (token == 0) return {};
+    std::scoped_lock lock(mBlockPickMutex);
+    if (!mCompletedBlockPick || mCompletedBlockPick->token != token) return {};
+    return BlockPickResult{true, mCompletedBlockPick->block};
+}
+
 state::editing::model::Vec3 ReplaySession::clipCameraRay(
     state::editing::model::Vec3 const& anchor,
     state::editing::model::Vec3 const& target
 ) const {
+    // BlockSource is only safe on the client main thread; other threads fall back to the unclipped target.
+    if (!isOnClientThread()) return target;
     if (!mReplayPlayer || !mReplayWorldJoined || mPendingReplayDimension) return target;
     float const dx       = target.x - anchor.x;
     float const dy       = target.y - anchor.y;
@@ -1905,6 +2201,46 @@ state::editing::model::Vec3 ReplaySession::clipCameraRay(
     float const clamped = std::clamp(hitDist - WallMargin, 0.0f, distance);
     float const scale   = clamped / distance;
     return {anchor.x + dx * scale, anchor.y + dy * scale, anchor.z + dz * scale};
+}
+
+std::optional<std::array<int, 3>> ReplaySession::pickBlock(
+    state::editing::model::Vec3 const& origin,
+    state::editing::model::Vec3 const& direction,
+    float                              maxDistance
+) const {
+    // BlockSource is only safe on the client main thread; off-thread callers must use requestBlockPick/pollBlockPick.
+    if (!isOnClientThread()) return std::nullopt;
+    if (!mReplayPlayer || !mReplayWorldJoined || mPendingReplayDimension) return std::nullopt;
+    if (!std::isfinite(maxDistance) || maxDistance <= 0.0f) return std::nullopt;
+    if (!std::isfinite(origin.x) || !std::isfinite(origin.y) || !std::isfinite(origin.z)) return std::nullopt;
+    if (!std::isfinite(direction.x) || !std::isfinite(direction.y) || !std::isfinite(direction.z)) return std::nullopt;
+    float const lenSq = direction.x * direction.x + direction.y * direction.y + direction.z * direction.z;
+    if (!std::isfinite(lenSq)) return std::nullopt;
+    float const len = std::sqrt(lenSq);
+    if (len <= 1e-5f) return std::nullopt;
+    state::editing::model::Vec3 const dir{direction.x / len, direction.y / len, direction.z / len};
+    // Short segments, like the camera clip: one long ray can end in unloaded chunks before reaching nearby terrain.
+    constexpr float Segment = 16.0f;
+    auto&           region  = mReplayPlayer->getDimensionBlockSource();
+    for (float from = 0.0f; from < maxDistance; from += Segment) {
+        float const  to = std::min(maxDistance, from + Segment);
+        ::Vec3 const start{origin.x + dir.x * from, origin.y + dir.y * from, origin.z + dir.z * from};
+        ::Vec3 const end{origin.x + dir.x * to, origin.y + dir.y * to, origin.z + dir.z * to};
+        auto const   hit = region.clip(
+            start,
+            end,
+            false,
+            ShapeType::Outline,
+            static_cast<int>(Segment) + 1,
+            false,
+            false,
+            nullptr,
+            [](BlockSource const&, Block const&, bool) { return true; },
+            false
+        );
+        if (hit.mType == HitResultType::Tile) return std::array<int, 3>{hit.mBlock.x, hit.mBlock.y, hit.mBlock.z};
+    }
+    return std::nullopt;
 }
 
 void ReplaySession::parkObserverAfterFollow() {
@@ -2167,6 +2503,22 @@ std::optional<ActorUniqueID> ReplaySession::resolveReplaySubjectId(std::string c
     return it->second.id;
 }
 
+std::optional<int64_t> ReplaySession::resolveReplaySubjectRawId(std::string const& choice) const {
+    auto const id = resolveReplaySubjectId(choice);
+    if (!id) return std::nullopt;
+    return id->rawID;
+}
+
+IClientInstance* ReplaySession::getExportClientInstance() const noexcept {
+    auto client = ll::service::getClientInstance();
+    return client ? static_cast<IClientInstance*>(client.as_ptr()) : nullptr;
+}
+
+std::optional<int> ReplaySession::getObserverDimensionId() const noexcept {
+    if (!mActive || !mReplayWorldJoined || !mReplayPlayer) return std::nullopt;
+    return mReplayPlayer->getDimensionId().mValue;
+}
+
 void ReplaySession::refreshReplayEntityList() {
     std::vector<ReplayEntityInfo>                 entities;
     std::unordered_map<int64_t, EntityAnchorMeta> anchors;
@@ -2244,6 +2596,7 @@ void ReplaySession::refreshReplayEntityList() {
             ReplayEntityInfo info;
             info.player   = player;
             info.mob      = isMob;
+            info.filter   = static_cast<uint8_t>(visuals::replayEntityFilterCategory(*actor));
             info.recorder = isRecorder;
             if (isRecorder) {
                 // the empty choice
@@ -2928,6 +3281,14 @@ void ReplaySession::teleportReplayPlayer(Vec3 const& feetPosition, Vec2 const& r
     mObserverServerPositionDirty = true;
 }
 
+void ReplaySession::invalidateObserverServerSync() noexcept {
+    mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+    mObserverServerSyncCompletedSequence.store(
+        mObserverServerSyncSequence.load(std::memory_order_acquire),
+        std::memory_order_release
+    );
+}
+
 void ReplaySession::syncObserverServerPosition(Vec3 const& feetPosition, Vec2 const& rotation) {
     if (!mReplayPlayer || !mReplayWorldJoined || mPendingReplayDimension) return;
     mLastObserverServerSyncChunk   = ChunkPos{feetPosition.x, feetPosition.z};
@@ -2937,7 +3298,9 @@ void ReplaySession::syncObserverServerPosition(Vec3 const& feetPosition, Vec2 co
     auto const syncEpoch           = mObserverServerSyncEpoch.load(std::memory_order_acquire);
     auto*      syncEpochCounter    = &mObserverServerSyncEpoch;
     auto const syncSequence        = mObserverServerSyncSequence.fetch_add(1, std::memory_order_acq_rel) + 1;
+    auto*      allowedServerSubTicks    = &mAllowedServerSubTicks;
     auto*      syncSequenceCounter = &mObserverServerSyncSequence;
+    auto*      completedSequenceCounter = &mObserverServerSyncCompletedSequence;
     Vec3 const serverPosition{feetPosition.x, feetPosition.y - kServerEyeHeight, feetPosition.z};
     mObserverServerPositionDirty = false;
     allowServerSubTicks(2);
@@ -2949,20 +3312,53 @@ void ReplaySession::syncObserverServerPosition(Vec3 const& feetPosition, Vec2 co
                                                             syncEpoch,
                                                             syncEpochCounter,
                                                             syncSequence,
-                                                            syncSequenceCounter] {
+                                                            syncSequenceCounter,
+                                                            completedSequenceCounter,
+                                                            allowedServerSubTicks] {
+        auto advanceCompleted = [syncSequence, completedSequenceCounter] {
+            auto observed = completedSequenceCounter->load(std::memory_order_acquire);
+            while (observed < syncSequence
+                   && !completedSequenceCounter->compare_exchange_weak(
+                       observed,
+                       syncSequence,
+                       std::memory_order_acq_rel,
+                       std::memory_order_acquire
+                   )) {}
+        };
+        auto markCompletedIfCurrent = [syncSequence, syncSequenceCounter, &advanceCompleted] {
+            if (syncSequenceCounter->load(std::memory_order_acquire) == syncSequence) {
+                advanceCompleted();
+            }
+        };
         if (syncEpochCounter->load(std::memory_order_acquire) != syncEpoch
             || syncSequenceCounter->load(std::memory_order_acquire) != syncSequence) {
+            markCompletedIfCurrent();
             return;
         }
         auto level = ll::service::getLevel();
-        if (!level || level->getLevelId() != replayLevelId) return;
+        if (!level || level->getLevelId() != replayLevelId) {
+            markCompletedIfCurrent();
+            return;
+        }
         auto* player = level->getPlayer(playerUuid);
-        if (!player) return;
+        if (!player) {
+            markCompletedIfCurrent();
+            return;
+        }
         if (syncEpochCounter->load(std::memory_order_acquire) != syncEpoch
             || syncSequenceCounter->load(std::memory_order_acquire) != syncSequence) {
+            markCompletedIfCurrent();
             return;
         }
         player->teleport(serverPosition, dimension, rotation);
+        // The server may have consumed the initial allowance while this task was queued.
+        if (syncEpochCounter->load(std::memory_order_acquire) == syncEpoch) {
+            int current = allowedServerSubTicks->load(std::memory_order_acquire);
+            while (current < 2
+                   && !allowedServerSubTicks
+                           ->compare_exchange_weak(current, 2, std::memory_order_acq_rel, std::memory_order_acquire)) {}
+        }
+        advanceCompleted();
     });
 }
 
@@ -3162,6 +3558,11 @@ bool ReplaySession::beginExportTimeline(int startTick) {
     // The export warm-up waits for a menu-free scene, so a preview from before the export must not stay open.
     closeScreenPreview("exportBegin");
     popReplayScreen();
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        mExportShotMode = state::editing::model::CameraKeyframeMode::Interpolated;
+        mExportShotSubject.reset();
+    }
     clearPreviewShot();
     setFollowRecordedPlayer(false);
     mTeleportToSubjectPending = false;
@@ -3180,7 +3581,7 @@ bool ReplaySession::beginExportTimeline(int startTick) {
     mExportTargetTick          = startTick;
     mExportForceSnapshotOnSeek = true;
     mExportTimelinePhase       = ReplayExportTimelinePhase::Initializing;
-    mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+    invalidateObserverServerSync();
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
     publishCompatSnapshot();
@@ -3203,7 +3604,7 @@ bool ReplaySession::beginExportCutSeek(int targetTick, bool forceSnapshot) {
     mExportTargetTick          = targetTick;
     mExportForceSnapshotOnSeek = forceSnapshot;
     mExportTimelinePhase       = ReplayExportTimelinePhase::Initializing;
-    mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+    invalidateObserverServerSync();
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
     publishCompatSnapshot();
@@ -3228,9 +3629,15 @@ void ReplaySession::setExportCameraViewpoint(std::optional<ReplayCameraViewpoint
 
 std::optional<ReplayCameraViewpoint> ReplaySession::currentCameraViewpoint() const noexcept {
     if (!isReadyForExport()) return std::nullopt;
-    auto const            position = mReplayPlayer->getPosition();
-    auto const            rotation = mReplayPlayer->getRotation();
-    ReplayCameraViewpoint viewpoint{position.x, position.y, position.z, rotation.x, rotation.y, 0.0f, 70.0f};
+    auto const position = mReplayPlayer->getPosition();
+    auto const rotation = mReplayPlayer->getRotation();
+    float      fov      = 70.0f;
+    if (auto const rendererCamera = editor::graphics::currentRendererCameraState();
+        rendererCamera && std::isfinite(rendererCamera->fov) && rendererCamera->fov > 1.0f
+        && rendererCamera->fov < 179.0f) {
+        fov = rendererCamera->fov;
+    }
+    ReplayCameraViewpoint viewpoint{position.x, position.y, position.z, rotation.x, rotation.y, 0.0f, fov};
     if (!std::isfinite(viewpoint.x) || !std::isfinite(viewpoint.y) || !std::isfinite(viewpoint.z)
         || !std::isfinite(viewpoint.pitch) || !std::isfinite(viewpoint.yaw)) {
         return std::nullopt;
@@ -3337,10 +3744,15 @@ void ReplaySession::endExportTimeline() {
     mExportForceSnapshotOnSeek = false;
     mExportTimelinePhase       = ReplayExportTimelinePhase::Inactive;
     mExportCameraViewpoint.reset();
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        mExportShotMode = state::editing::model::CameraKeyframeMode::Interpolated;
+        mExportShotSubject.reset();
+    }
     mResumeAfterFreezeSeek = false;
     mPreviewPlayheadTick   = mCurrentTick;
     if (wasActive) {
-        mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+        invalidateObserverServerSync();
         mObserverServerPositionDirty = false;
         mLastObserverServerSyncChunk.reset();
         if (mReplayPlayer && mReplayWorldJoined) {
@@ -3356,6 +3768,13 @@ int ReplaySession::getTotalTicks() const { return std::max(0, mMeta.totalTicks);
 
 double ReplaySession::getCompatReplayTimeSeconds() const noexcept {
     if (!mActive.load(std::memory_order_acquire)) return 0.0;
+    if (auto const ctx = keyframe::currentCameraTimelineRenderContext();
+        ctx && ctx->source == keyframe::CameraTimelineSource::Export && ctx->time.isValid()) {
+        return static_cast<double>(ctx->time.value()) / 20.0;
+    }
+    if (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive) {
+        return static_cast<double>(std::max(0, getCurrentTick())) / 20.0;
+    }
     if (auto const sample = getCameraRenderSampleTime()) {
         return static_cast<double>(sample->value()) / 20.0;
     }
@@ -3373,17 +3792,80 @@ int64_t ReplaySession::getRecordedPlayerRuntimeId() const noexcept {
     return 0;
 }
 
-int64_t ReplaySession::getFollowedActorRuntimeId() const noexcept {
-    if (!mActive.load(std::memory_order_acquire) || !mReplayWorldJoined.load(std::memory_order_acquire)
-        || !isFollowViewActive() || !mReplayPlayer) {
+void ReplaySession::setExportCompatCamera(
+    state::editing::model::CameraKeyframeMode mode,
+    std::optional<std::string>                subject
+) {
+    bool changed = false;
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        if (mExportShotMode != mode || mExportShotSubject != subject) {
+            mExportShotMode    = mode;
+            mExportShotSubject = std::move(subject);
+            changed            = true;
+        }
+    }
+    if (changed && isActive()) publishCompatSnapshot();
+}
+
+integration::CompatCameraResolveResult ReplaySession::resolveEffectiveCompatCamera() const {
+    integration::CompatCameraResolveInput input{};
+    if (auto const ctx = keyframe::currentCameraTimelineRenderContext();
+        ctx && ctx->source == keyframe::CameraTimelineSource::Export) {
+        if (ctx->sample) {
+            input.exportRenderShot = integration::CompatTrackCameraShot{
+                toCompatMode(ctx->sample->mode),
+                ctx->sample->subject,
+            };
+        } else {
+            input.exportRenderShot = integration::CompatTrackCameraShot{
+                integration::CompatTrackCameraMode::Interpolated,
+                std::nullopt,
+            };
+        }
+    }
+    input.exporting = (mExportTimelinePhase != ReplayExportTimelinePhase::Inactive)
+                   || exporting::isExportActivityActive();
+    {
+        std::lock_guard lock(mCompatShotMutex);
+        input.exportTimelineShot = integration::CompatTrackCameraShot{
+            toCompatMode(mExportShotMode),
+            mExportShotSubject,
+        };
+        input.previewCustomThirdPerson        = mPreviewCustomThirdPerson;
+        input.previewCustomThirdPersonSubject = mPreviewCustomThirdPersonSubject;
+    }
+    input.interactiveFollow        = mFollowRecordedPlayer.load(std::memory_order_acquire);
+    input.interactiveThirdPerson   = mFollowThirdPerson.load(std::memory_order_acquire);
+    input.previewPersonShot        = mPreviewShotMode.load(std::memory_order_acquire) == PreviewShotMode::Person;
+    input.previewPersonThirdPerson = mShotThirdPerson.load(std::memory_order_acquire);
+    if (input.interactiveFollow || input.previewPersonShot) {
+        auto subjectChoice = replaySubjectChoice();
+        if (input.interactiveFollow) {
+            input.interactiveSubject = subjectChoice;
+        }
+        if (input.previewPersonShot) {
+            input.previewPersonSubject = std::move(subjectChoice);
+        }
+    }
+    return integration::resolveCompatCamera(input);
+}
+
+int64_t ReplaySession::resolveFollowedActorRuntimeId(std::optional<std::string> const& subjectChoice) const noexcept {
+    if (!subjectChoice || !mActive.load(std::memory_order_acquire) || !mReplayWorldJoined.load(std::memory_order_acquire)
+        || !mReplayPlayer) {
         return 0;
     }
-    auto const id = resolveReplaySubjectId(replaySubjectChoice());
+    auto const id = resolveReplaySubjectId(*subjectChoice);
     if (!id) return 0;
     if (auto* actor = mReplayPlayer->getLevel().fetchEntity(*id, false)) {
         return static_cast<int64_t>(actor->getRuntimeID().rawID);
     }
     return 0;
+}
+
+int64_t ReplaySession::getFollowedActorRuntimeId() const noexcept {
+    return resolveFollowedActorRuntimeId(resolveEffectiveCompatCamera().followedSubject);
 }
 
 void ReplaySession::publishCompatSnapshot() const {
@@ -3393,24 +3875,25 @@ void ReplaySession::publishCompatSnapshot() const {
         return;
     }
 
-    bool const firstPersonFollow = isFirstPersonFollowView();
-    bool const thirdPersonFollow = isThirdPersonFollowView();
+    auto const camera = resolveEffectiveCompatCamera();
+    bool const exporting =
+        exporting::isExportActivityActive() || mExportTimelinePhase != ReplayExportTimelinePhase::Inactive;
 
     integration::CompatSessionSnapshot snapshot{};
     snapshot.replayActive             = true;
     snapshot.previewing               = isPreviewing();
-    snapshot.paused                   = isPaused();
+    snapshot.paused                   = isPaused() && !exporting;
     snapshot.catchingUp               = isInSeekBulkCatchUp();
-    snapshot.firstPersonFollow        = firstPersonFollow;
-    snapshot.thirdPersonFollow        = thirdPersonFollow;
-    snapshot.firstPersonModHudVisible = visuals::shouldShowFirstPersonModHud();
+    snapshot.firstPersonFollow        = camera.firstPersonFollow;
+    snapshot.thirdPersonFollow        = camera.thirdPersonFollow;
+    snapshot.firstPersonModHudVisible = camera.firstPersonFollow && visuals::shouldShowFirstPersonModHud();
     snapshot.wholeHudHidden           = visuals::isWholeHudHiddenNow();
     snapshot.currentTick              = static_cast<int32_t>(getCurrentTick());
     snapshot.totalTicks               = static_cast<int32_t>(getTotalTicks());
     snapshot.playbackSpeed            = static_cast<double>(effectivePlaybackSpeed());
     snapshot.replayTimeSeconds        = getCompatReplayTimeSeconds();
     snapshot.recordedPlayerRuntimeId  = static_cast<uint64_t>(getRecordedPlayerRuntimeId());
-    snapshot.followedActorRuntimeId   = static_cast<uint64_t>(getFollowedActorRuntimeId());
+    snapshot.followedActorRuntimeId   = static_cast<uint64_t>(resolveFollowedActorRuntimeId(camera.followedSubject));
     integration::publishCompatSessionSnapshot(snapshot);
 }
 
@@ -3483,7 +3966,7 @@ void ReplaySession::finishSeek() {
         mIsPaused               = false;
         mObserverPreviewInRange = false;
         mPausedPreviewPose.reset();
-        mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+        invalidateObserverServerSync();
         mObserverServerPositionDirty = false;
         mLastObserverServerSyncChunk.reset();
         if (mReplayPlayer && mReplayWorldJoined) {
@@ -4264,10 +4747,12 @@ void ReplaySession::tick() {
 }
 
 void ReplaySession::updateControlPlane() {
+    mClientThreadId.store(std::this_thread::get_id(), std::memory_order_release);
     if (mStopRequested.exchange(false, std::memory_order_acq_rel)) {
         if (mActive) stop();
         return;
     }
+    processPendingBlockPick();
     if (!mActive || !mReplayWorldJoined || !mPendingReplayDimension) return;
 
     try {
@@ -4386,6 +4871,8 @@ bool ReplaySession::init(std::filesystem::path filePath) {
     }
 
     mReplayFilePath          = std::move(filePath);
+    mClientThreadId.store(std::thread::id{}, std::memory_order_release);
+    clearBlockPickState();
     mCurrentTick             = 0;
     mPreviewPlayheadTick       = 0;
     mResumeAfterFreezeSeek     = false;
@@ -4602,6 +5089,177 @@ void ReplaySession::prepareRecordedItemRegistry(std::vector<PlaybackSerializedGa
         return;
     }
     getLogger().warn("Replay has no item registry; custom items in this recording stay unresolved");
+}
+
+void ReplaySession::extractRecordedCustomDimensions(
+    std::vector<PlaybackSerializedGamePacket> const& packets,
+    ReplayDimensionProfile&                          profile,
+    std::vector<RecordedDimensionDataPayload>&       outPayloads
+) {
+    for (auto const& packet : packets) {
+        if (packet.mPacketId != static_cast<int32_t>(MinecraftPacketIds::DimensionDataPacket)) continue;
+
+        auto pkt = MinecraftPackets::createPacket(MinecraftPacketIds::DimensionDataPacket);
+        if (!pkt) {
+            getLogger().warn("Unable to create DimensionDataPacket while inspecting recorded dimensions");
+            continue;
+        }
+        ReadOnlyBinaryStream stream(packet.mPayload, false);
+        if (!pkt->read(stream) || !stream.ensureReadCompleted()) {
+            getLogger().warn("Unable to decode recorded DimensionDataPacket");
+            continue;
+        }
+
+        if (std::ranges::none_of(outPayloads, [&](auto const& entry) { return entry.payload == packet.mPayload; })) {
+            outPayloads.push_back(RecordedDimensionDataPayload{packet.mPayload, false});
+        }
+
+        auto const& dimensionPacket = static_cast<DimensionDataPacket const&>(*pkt);
+        for (auto const& [name, def] : dimensionPacket.mDimensionDefinitionGroup->mDimensionDefinitions.get()) {
+            int32_t const dimId = def.mDimensionType->mValue;
+            if (dimId < kFirstCustomDimensionId || dimId >= std::numeric_limits<uint16_t>::max() || name.empty()) {
+                continue;
+            }
+
+            auto const packetRange = extractDimensionDefinitionHeightRange(def);
+            int32_t    resolvedMinHeight{};
+            int32_t    resolvedMaxHeight{};
+            if (auto const rangeIt = profile.heightRanges.find(dimId); rangeIt != profile.heightRanges.end()) {
+                resolvedMinHeight = rangeIt->second.minimum;
+                resolvedMaxHeight = rangeIt->second.maximum;
+            } else if (packetRange) {
+                resolvedMinHeight = packetRange->first;
+                resolvedMaxHeight = packetRange->second;
+                profile.heightRanges.emplace(dimId, RecordedDimensionHeightRange{resolvedMinHeight, resolvedMaxHeight});
+            } else {
+                getLogger()
+                    .warn("Skipping recorded custom dimension '{}' (id={}) with invalid height range", name, dimId);
+                continue;
+            }
+
+            auto& recorded       = profile.customDimensions[dimId];
+            recorded.dimensionId = dimId;
+            recorded.name        = name;
+            recorded.minHeight   = resolvedMinHeight;
+            recorded.maxHeight   = resolvedMaxHeight;
+            copyDimensionDefinition(recorded.definition, def);
+            applyDimensionDefinitionFields(
+                recorded.definition,
+                recorded.minHeight,
+                recorded.maxHeight,
+                DimensionType{dimId}
+            );
+            profile.names.insert_or_assign(dimId, name);
+        }
+    }
+}
+
+void ReplaySession::applyRecordedDimensionDataToClient() {
+    if (!mNetworkHandler) return;
+
+    constexpr auto packetId      = MinecraftPacketIds::DimensionDataPacket;
+    constexpr auto packetIdValue = static_cast<int32_t>(packetId);
+    for (auto& entry : mReplayDimensionDataPayloads) {
+        if (entry.applied) continue;
+        if (applyGamePacket(packetId, entry.payload)) {
+            entry.applied = true;
+            mAppliedConfigurationPackets.insert_or_assign(packetIdValue, entry.payload);
+        } else {
+            getLogger().warn("Unable to pre-apply recorded DimensionDataPacket to replay client");
+        }
+    }
+
+    if (!mReplayPlayer) return;
+    auto const profile = mReplayDimensionProfile.load(std::memory_order_acquire);
+    if (!profile) return;
+
+    auto& clientLevel = mReplayPlayer->getLevel();
+    for (auto const& [dimId, custom] : profile->customDimensions) {
+        registerCustomDimension(clientLevel, custom, "client");
+    }
+}
+
+void ReplaySession::registerCustomDimension(
+    Level&                                                 level,
+    ReplayDimensionProfile::RecordedCustomDimension const& custom,
+    std::string_view                                       side
+) {
+    if (custom.dimensionId < kFirstCustomDimensionId || custom.dimensionId >= std::numeric_limits<uint16_t>::max()
+        || custom.name.empty()) {
+        return;
+    }
+
+    auto&      dimMgr      = level.getDimensionManager();
+    auto const targetType  = DimensionType{custom.dimensionId};
+    auto const dimIdType   = DimensionIdType{static_cast<uint16_t>(custom.dimensionId)};
+    auto*      nameIdStore = resolveDimensionNameIdStore(dimMgr.mDimensionNameIdStore.get().get());
+
+    if (nameIdStore) {
+        bool nameMatched = false;
+        bool idMatched   = false;
+        if (auto const nameIt = nameIdStore->mNameIdMap.mRight.find(custom.name);
+            nameIt != nameIdStore->mNameIdMap.mRight.end()) {
+            if (nameIt->second.mValue != dimIdType.mValue) {
+                getLogger().warn(
+                    "Skipping custom dimension '{}' (id={}) on replay {}: name already mapped to id={}",
+                    custom.name,
+                    custom.dimensionId,
+                    side,
+                    nameIt->second.mValue
+                );
+                return;
+            }
+            nameMatched = true;
+        }
+        if (auto const idIt = nameIdStore->mNameIdMap.mLeft.find(dimIdType);
+            idIt != nameIdStore->mNameIdMap.mLeft.end()) {
+            if (idIt->second != custom.name) {
+                getLogger().warn(
+                    "Skipping custom dimension '{}' (id={}) on replay {}: id already mapped to '{}'",
+                    custom.name,
+                    custom.dimensionId,
+                    side,
+                    idIt->second
+                );
+                return;
+            }
+            idMatched = true;
+        }
+        if (nameMatched && idMatched) {
+            return;
+        }
+    }
+
+    auto [it, inserted] = dimMgr.mDimensionDefinitionGroup->mDimensionDefinitions.get().try_emplace(custom.name);
+    if (inserted) {
+        copyDimensionDefinition(it->second, custom.definition);
+        applyDimensionDefinitionFields(it->second, custom.minHeight, custom.maxHeight, targetType);
+    } else {
+        getLogger().debug(
+            "Dimension definition for '{}' (id={}) was already present on replay {}",
+            custom.name,
+            custom.dimensionId,
+            side
+        );
+    }
+
+    if (nameIdStore && !nameIdStore->mNameIdMap.contains(custom.name) && !nameIdStore->mNameIdMap.contains(dimIdType)) {
+        nameIdStore->mNameIdMap.emplace(custom.name, dimIdType);
+        if (nameIdStore->mNextCustomId.mValue <= dimIdType.mValue && dimIdType.mValue < nameIdStore->mMaxId.mValue
+            && dimIdType.mValue < std::numeric_limits<uint16_t>::max()) {
+            nameIdStore->mNextCustomId = DimensionIdType{static_cast<uint16_t>(dimIdType.mValue + 1)};
+        }
+    }
+
+    dimMgr._registerCustomDimensionWithFactory(custom.name, targetType);
+    getLogger().info(
+        "Registered replay custom dimension '{}' (id={}, height=[{}, {})) on replay {}",
+        custom.name,
+        custom.dimensionId,
+        custom.minHeight,
+        custom.maxHeight,
+        side
+    );
 }
 
 std::shared_ptr<ItemRegistryPacket const> ReplaySession::takeRecordedItemRegistry() {
@@ -5185,7 +5843,7 @@ bool ReplaySession::ensureReplayDimension(
     auto const generation      = mDimensionTransitionGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     request->generation        = generation;
     auto* generationCounter    = &mDimensionTransitionGeneration;
-    mObserverServerSyncEpoch.fetch_add(1, std::memory_order_acq_rel);
+    invalidateObserverServerSync();
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
     mObserverPreviewInRange = false;
@@ -5217,9 +5875,18 @@ bool ReplaySession::ensureReplayDimension(
         sourceDimension.mValue,
         target.mValue
     );
+    auto const profile = mReplayDimensionProfile.load(std::memory_order_acquire);
+    if (target.mValue >= kFirstCustomDimensionId) {
+        applyRecordedDimensionDataToClient();
+    }
+
     std::string targetName;
-    if (auto const profile = mReplayDimensionProfile.load(std::memory_order_acquire)) {
-        if (auto const it = profile->names.find(target.mValue); it != profile->names.end()) targetName = it->second;
+    if (profile) {
+        if (auto const it = profile->customDimensions.find(target.mValue); it != profile->customDimensions.end()) {
+            targetName = it->second.name;
+        } else if (auto const nameIt = profile->names.find(target.mValue); nameIt != profile->names.end()) {
+            targetName = nameIt->second;
+        }
     }
 
     ll::thread::ServerThreadExecutor::getDefault().execute([request,
@@ -5230,6 +5897,7 @@ bool ReplaySession::ensureReplayDimension(
                                                             position,
                                                             rotation,
                                                             target,
+                                                            profile,
                                                             targetName = std::move(targetName)] {
         if (generationCounter->load(std::memory_order_acquire) != generation) return;
         auto expected = DimensionTransitionStatus::Pending;
@@ -5261,6 +5929,13 @@ bool ReplaySession::ensureReplayDimension(
                 return;
             }
 
+            if (target.mValue >= kFirstCustomDimensionId && profile) {
+                if (auto const it = profile->customDimensions.find(target.mValue);
+                    it != profile->customDimensions.end()) {
+                    registerCustomDimension(*level, it->second, "server");
+                }
+            }
+
             auto targetDimension = level->getOrCreateDimension(target).lock();
             // Custom dimension ids are absent from VanillaDimensions, so resolve them by name instead.
             if (!targetDimension && !targetName.empty()) {
@@ -5284,7 +5959,8 @@ bool ReplaySession::ensureReplayDimension(
             // Revisited dimensions need a fresh native LevelChunk publication.
             auto const& chunkPublisher = player->mChunkPublisherView.get();
             if (chunkPublisher) chunkPublisher->clearRegion();
-            player->teleport(position, target, rotation);
+            auto const teleportDimension = targetDimension->getDimensionId();
+            player->teleport(position, teleportDimension, rotation);
             if (generationCounter->load(std::memory_order_acquire) != generation) {
                 fail();
                 return;
@@ -5501,6 +6177,7 @@ bool ReplaySession::refreshReplayPlayer() {
         return false;
     }
 
+    mClientThreadId.store(std::this_thread::get_id(), std::memory_order_release);
     mReplayPlayer = player;
     if (mPendingReplayDimension && player->getDimensionId() != *mPendingReplayDimension) {
         mReplayDimension.store(nullptr, std::memory_order_release);
@@ -7322,7 +7999,10 @@ void ReplaySession::handleMemorySound(PlaybackBuffer& data) {
     }
 
     float      effectiveVolume             = volume;
-    bool const isFirstPersonRecorderFollow = isFirstPersonFollowView() && visuals::isReplaySubjectRecorder();
+    auto const compatCamera                = resolveEffectiveCompatCamera();
+    bool const isFirstPersonRecorderFollow = compatCamera.firstPersonFollow && compatCamera.followedSubject.has_value()
+                                          && mRecordedLocalPlayerId.has_value()
+                                          && resolveReplaySubjectId(*compatCamera.followedSubject) == mRecordedLocalPlayerId;
     if (!isFirstPersonRecorderFollow && !is3D) {
         std::optional<Vec3> recorderPos;
         if (auto const sampleTime = getCameraRenderSampleTime()) {
@@ -9262,6 +9942,7 @@ void ReplaySession::onLevelJoined(Player& player) {
     }
 
     allowServerSubTicks(4);
+    mClientThreadId.store(std::this_thread::get_id(), std::memory_order_release);
     mReplayWorldJoined.store(true, std::memory_order_release);
     mReplayPlayer      = &player;
     if (!refreshReplayPlayer()) {
@@ -9286,12 +9967,16 @@ void ReplaySession::onLevelStartJoin() {
     if (mActive && mReplayWorldJoined) {
         stop();
         return;
+    } else if (!mActive && mPendingReload) {
+        getLogger().info("Cancelling pending replay reload because another world join started");
+        clearPendingReloadState();
     }
     clearNetworkContext();
 }
 
 void ReplaySession::onLevelExit() {
     visuals::setReplayWorldEnvActive(false);
+    visuals::clearEntityVisibility();
     if (mReplayLevelId.empty()) return;
     if (mCleanupState == CleanupState::None) {
         if (!mActive || !mReplayWorldJoined) return;
@@ -9309,6 +9994,7 @@ void ReplaySession::onLevelExit() {
 
 void ReplaySession::onLevelJoinCancelled() {
     visuals::setReplayWorldEnvActive(false);
+    visuals::clearEntityVisibility();
     mPendingRestoreTickAfterReload.reset();
     if (mReplayLevelId.empty() || mReplayWorldJoined) return;
     if (mCleanupState == CleanupState::None) {
@@ -9324,6 +10010,78 @@ void ReplaySession::onLevelJoinCancelled() {
     mCleanupWaitTicks = 0;
 }
 
+bool ReplaySession::tryStartPendingReload(ClientInstance& client) {
+    if (!mPendingReload || mActive || !mReplayLevelId.empty()) {
+        return false;
+    }
+
+    auto const now = std::chrono::steady_clock::now();
+    bool const showingBlockingScreen =
+        client.isShowingLoadingScreen() || client.isShowingProgressScreen() || client.isShowingWorldProgressScreen();
+    if (showingBlockingScreen) {
+        mPendingReload->readySince.reset();
+    } else if (!mPendingReload->readySince) {
+        mPendingReload->readySince = now;
+    }
+
+    auto const   sceneStackHolder = client.getCurrentSceneStack();
+    ISceneStack* sceneStack       = sceneStackHolder.get();
+    auto const   topScene         = client.getTopSceneType();
+    bool const   onStartMenu =
+        (static_cast<uint32_t>(topScene) & static_cast<uint32_t>(ui::SceneType::StartMenuScene)) != 0;
+    bool const startMenuOnStack  = sceneStack && sceneStack->isOnSceneStack(ui::SceneType::StartMenuScene);
+    int const  scheduledPopCount = sceneStack ? sceneStack->getScheduledPopCount() : 0;
+    bool const popRateLimited =
+        mPendingReload->lastPopAt
+        && ((now - *mPendingReload->lastPopAt) < std::chrono::milliseconds(kPendingReloadPopCooldownMs));
+    int64_t const elapsedMs =
+        (!showingBlockingScreen && mPendingReload->readySince)
+            ? std::chrono::duration_cast<std::chrono::milliseconds>(now - *mPendingReload->readySince).count()
+            : 0;
+
+    PendingReloadInputs const inputs{
+        .showingBlockingScreen = showingBlockingScreen,
+        .onStartMenu           = onStartMenu,
+        .startMenuOnStack      = startMenuOnStack,
+        .scheduledPopCount     = scheduledPopCount,
+        .screenModelReady      = !mScreenModel.expired(),
+        .popRateLimited        = popRateLimited,
+        .elapsedMs             = elapsedMs,
+    };
+
+    switch (evaluatePendingReload(inputs)) {
+    case PendingReloadAction::PopToStartMenu:
+        mPendingReload->lastPopAt = now;
+        getLogger().info(
+            "Returning to start menu to complete replay reload (topScene=0x{:x})",
+            static_cast<uint32_t>(topScene)
+        );
+        sceneStack->popScreensBackTo(ui::SceneType::StartMenuScene);
+        return false;
+    case PendingReloadAction::StartReplay: {
+        auto reloadPath = std::move(mPendingReload->replayPath);
+        mPendingReload.reset();
+        if (!start(std::move(reloadPath))) {
+            mPendingRestoreTickAfterReload.reset();
+        }
+        return true;
+    }
+    case PendingReloadAction::AbortTimeout:
+        getLogger().error(
+            "Aborting pending replay reload after timeout (topScene=0x{:x}, startMenuOnStack={}, "
+            "screenModelExpired={})",
+            static_cast<uint32_t>(topScene),
+            startMenuOnStack,
+            mScreenModel.expired()
+        );
+        clearPendingReloadState();
+        return false;
+    case PendingReloadAction::Wait:
+        return false;
+    }
+    return false;
+}
+
 void ReplaySession::tryFinalizeWorldCleanup() {
     auto client = ll::service::getClientInstance();
     if (!client || !client->isLeaveGameDone() || client->hasLevel() || client->isWorldActive()) return;
@@ -9335,19 +10093,8 @@ void ReplaySession::tryFinalizeWorldCleanup() {
     auto  basePathBuffer = cache.getBasePath();
     auto  worldsPath     = std::filesystem::path(basePathBuffer.get());
 
-    auto tryStartPendingReload = [this] {
-        if (mPendingReloadReplayPath.empty() || mActive || !mReplayLevelId.empty() || mScreenModel.expired()) {
-            return false;
-        }
-        auto reloadPath = std::exchange(mPendingReloadReplayPath, {});
-        if (!start(std::move(reloadPath))) {
-            mPendingRestoreTickAfterReload.reset();
-        }
-        return true;
-    };
-
     if (mCleanupState == CleanupState::None) {
-        if (tryStartPendingReload()) return;
+        if (tryStartPendingReload(*client) || hasPendingReload()) return;
         if (mActive || !mReplayLevelId.empty() || mOrphanReplayWorldsScanned) return;
 
         std::error_code ec;
@@ -9413,7 +10160,7 @@ void ReplaySession::tryFinalizeWorldCleanup() {
     if (!levelIsCached && !worldFilesExist) {
         getLogger().debug("Removed replay world {}", mReplayLevelId);
         finishWorldCleanup();
-        (void)tryStartPendingReload();
+        (void)tryStartPendingReload(*client);
         return;
     }
 

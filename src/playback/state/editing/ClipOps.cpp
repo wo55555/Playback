@@ -140,6 +140,9 @@ void copySceneScopeFields(Dst& dst, Src const& src) {
     dst.daytimeOverrideEnabled = src.daytimeOverrideEnabled;
     dst.daytimeOverrideTicks   = src.daytimeOverrideTicks;
     dst.weatherOverride        = src.weatherOverride;
+    dst.skyMode                = src.skyMode;
+    dst.skyColor               = src.skyColor;
+    dst.visibility             = src.visibility;
     dst.audioTracks            = src.audioTracks;
     dst.exportInTick   = src.exportInTick;
     dst.exportOutTick  = src.exportOutTick;
@@ -613,6 +616,18 @@ std::string resolveKeyframeTargetCamera(model::EditorStateExt const& state, mode
         if (!camera.locked) return camera.id;
     }
     return {};
+}
+
+CameraKeyframeTarget
+resolveCameraKeyframeTarget(model::EditorStateExt const& state, model::SelectionModel const& selection, int tick) {
+    if (auto const* selected = selectedCamera(state, selection); selected && selected->locked) {
+        return {{}, CameraKeyframeBlock::SelectedCameraLocked};
+    }
+    std::string cameraId = resolveKeyframeTargetCamera(state, selection);
+    if (cameraId.empty()) return {{}, CameraKeyframeBlock::NoCamera};
+    auto const* camera = findCameraById(state, cameraId);
+    if (camera && camera->keysByTick.contains(tick)) return {{}, CameraKeyframeBlock::KeyframeExists};
+    return {std::move(cameraId), CameraKeyframeBlock::None};
 }
 
 ClipWithCamera resolveExportToggleClip(

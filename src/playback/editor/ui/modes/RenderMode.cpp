@@ -4,6 +4,7 @@
 #include "playback/editor/ui/ReplayEditor.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
+#include "playback/editor/ui/panels/InspectorCards.h"
 
 #include "ll/api/i18n/I18n.h"
 
@@ -30,6 +31,8 @@ std::string exportStateLabel(exporting::ExportState state) {
         return "playback.refactorEditor.export.state.preparing"_tr();
     case exporting::ExportState::Running:
         return "playback.refactorEditor.export.state.running"_tr();
+    case exporting::ExportState::Paused:
+        return "playback.refactorEditor.export.state.paused"_tr();
     case exporting::ExportState::Finalizing:
         return "playback.refactorEditor.export.state.finalizing"_tr();
     case exporting::ExportState::Cancelling:
@@ -73,8 +76,8 @@ std::string pathUtf8(std::filesystem::path const& path) {
 } // namespace
 
 void RenderMode::reset() {
-    mStartedAt       = Clock::now();
-    mFirstFrameAt    = {};
+    mClock.reset(Clock::now());
+    mFirstFrameActive = {};
     mFirstFrameCount = 0;
     mHasFirstFrame   = false;
     mLastBatchIndex  = 0;
@@ -136,25 +139,28 @@ void RenderMode::draw(PanelContext const& ctx) {
         float const progress =
             status.totalFrames > 0 ? static_cast<float>(progressFrames) / static_cast<float>(status.totalFrames) : 0.0f;
 
+        auto const now    = Clock::now();
+        bool const paused = status.state == exporting::ExportState::Paused;
         if (status.batchIndex != mLastBatchIndex) {
-            mStartedAt       = Clock::now();
-            mFirstFrameAt    = {};
-            mFirstFrameCount = 0;
-            mHasFirstFrame   = false;
-            mLastBatchIndex  = status.batchIndex;
+            mClock.reset(now);
+            mFirstFrameActive = {};
+            mFirstFrameCount  = 0;
+            mHasFirstFrame    = false;
+            mLastBatchIndex   = status.batchIndex;
         }
+        mClock.setPaused(paused, now);
 
         // Speed is measured from the first delivered frame so warm-up does not drag the estimate down.
-        auto const now = Clock::now();
+        auto const active = mClock.activeElapsed(now);
         if (!mHasFirstFrame && progressFrames > 0) {
-            mHasFirstFrame   = true;
-            mFirstFrameAt    = now;
-            mFirstFrameCount = progressFrames;
+            mHasFirstFrame    = true;
+            mFirstFrameActive = active;
+            mFirstFrameCount  = progressFrames;
         }
-        double const elapsed = std::chrono::duration<double>(now - mStartedAt).count();
+        double const elapsed = std::chrono::duration<double>(active).count();
         double       speed   = 0.0;
         if (mHasFirstFrame && progressFrames > mFirstFrameCount) {
-            double const span = std::chrono::duration<double>(now - mFirstFrameAt).count();
+            double const span = std::chrono::duration<double>(active - mFirstFrameActive).count();
             if (span >= 1.0) speed = static_cast<double>(progressFrames - mFirstFrameCount) / span;
         }
         bool const   running   = status.state == exporting::ExportState::Running;
@@ -163,7 +169,6 @@ void RenderMode::draw(PanelContext const& ctx) {
         std::string const format     = status.format == exporting::ExportFormat::Mp4Video
                                          ? "playback.refactorEditor.export.mp4"_tr()
                                          : "playback.refactorEditor.export.pngSequence"_tr();
-        std::string       outputPath = pathUtf8(status.outputPath);
         std::string const fileName   = status.outputPath.empty() ? format : pathUtf8(status.outputPath.filename());
 
         // Header: tinted tile with the activity spinner, state as the title and the output file beneath it.
@@ -193,112 +198,78 @@ void RenderMode::draw(PanelContext const& ctx) {
             float const       textX = origin.x + box + style.ItemSpacing.x * 3.0f;
             float const       lineH = ImGui::GetFontSize();
             float const       gap   = 3.0f * uiScale;
-            float const       topY  = origin.y + (box - lineH * 2.0f - gap) * 0.5f;
+            float const       topY  = std::round(origin.y + (box - lineH) * 0.5f);
             float const       right = origin.x + ImGui::GetContentRegionAvail().x;
-            dl->AddText({textX, topY}, cancelling ? theme::kWarning : theme::kText, title.c_str());
             dl->PushClipRect({textX, origin.y}, {right, origin.y + box}, true);
+            dl->AddText({textX, topY}, cancelling ? theme::kWarning : theme::kText, title.c_str());
             std::string const subtitle = (status.batchTotal > 1 && !status.batchLabel.empty())
                                            ? (status.batchLabel + " - " + fileName)
                                            : fileName;
-            dl->AddText({textX, topY + lineH + gap}, SecondaryText, subtitle.c_str());
+            float const       fileX    = textX + ImGui::CalcTextSize(title.c_str()).x + gap * 3.0f;
+            dl->AddText({fileX, topY}, SecondaryText, ellipsizeEnd(subtitle, std::max(0.0f, right - fileX)).c_str());
             dl->PopClipRect();
             ImGui::Dummy({0.0f, box});
         }
         ImGui::Dummy({0.0f, 10.0f * uiScale});
 
-        // Progress bar with the percentage inside and the frame count and estimate on the line below.
+        // Frames, elapsed and remaining time on one line, the bar under it, then the two controls.
         {
-            char percent[16];
-            std::snprintf(percent, sizeof(percent), "%d%%", static_cast<int>(progress * 100.0f));
+            std::string line = "playback.refactorEditor.render.progressLine"_tr(
+                progressFrames,
+                status.totalFrames,
+                formatDuration(elapsed)
+            );
+            if (running) {
+                line += speed > 0.0 ? "playback.refactorEditor.render.progressRemaining"_tr(formatDuration(remaining))
+                                    : "playback.refactorEditor.render.progressEstimating"_tr();
+            }
+            ImGui::TextDisabled("%s", line.c_str());
+
             ImGui::PushStyleColor(ImGuiCol_PlotHistogram, tone);
             ImGui::PushStyleColor(ImGuiCol_FrameBg, theme::withAlpha(theme::kInputBg, 0xb0));
-            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, theme::kFrameRounding * 2.0f);
-            ImGui::ProgressBar(progress, {-FLT_MIN, ImGui::GetFrameHeight()}, percent);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f * uiScale);
+            ImGui::ProgressBar(progress, {-FLT_MIN, std::round(8.0f * uiScale)}, "");
             ImGui::PopStyleVar();
             ImGui::PopStyleColor(2);
+        }
+        ImGui::Dummy({0.0f, 12.0f * uiScale});
 
-            std::string const frames =
-                "playback.refactorEditor.render.frameCount"_tr(progressFrames, status.totalFrames);
-            std::string const estimate =
-                !running      ? std::string{}
-                : speed > 0.0 ? "playback.refactorEditor.render.remainingValue"_tr(formatDuration(remaining))
-                              : "playback.refactorEditor.render.estimating"_tr();
-            ImGui::TextDisabled("%s", frames.c_str());
-            if (!estimate.empty()) {
-                float const estimateWidth = ImGui::CalcTextSize(estimate.c_str()).x;
-                ImGui::SameLine();
-                ImGui::SetCursorPosX(
-                    ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - estimateWidth)
-                );
-                ImGui::TextDisabled("%s", estimate.c_str());
+        std::string const cancelLabel = "playback.refactorEditor.render.cancel"_tr();
+        std::string const pauseLabel =
+            paused ? "playback.refactorEditor.export.resume"_tr() : "playback.refactorEditor.export.pause"_tr();
+        float const buttonHeight = std::round(28.0f * uiScale);
+        float const gap          = style.ItemSpacing.x;
+        float const availW       = ImGui::GetContentRegionAvail().x;
+        float const halfW        = std::floor((availW - gap) * 0.5f);
+        float const minW =
+            std::max(ImGui::CalcTextSize(cancelLabel.c_str()).x, ImGui::CalcTextSize(pauseLabel.c_str()).x)
+            + style.FramePadding.x * 2.0f;
+        // Side by side when both labels fit, otherwise one above the other.
+        bool const  stacked     = minW > halfW;
+        float const buttonWidth = stacked ? availW : halfW;
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f * uiScale);
+        ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 0.4f);
+        {
+            // Disabled outside Running and Paused, so the pair keeps its place while the export starts or finishes.
+            bool const canToggle = exporting::canPauseExport(status.state) || exporting::canResumeExport(status.state);
+            ImGui::BeginDisabled(!canToggle);
+            ImGui::PushStyleColor(ImGuiCol_Button, theme::kButtonSubtle);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::kButtonSubtleHover);
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::kButtonSubtleActive);
+            if (ImGui::Button(pauseLabel.c_str(), {buttonWidth, buttonHeight})) {
+                ctx.submitAction({paused ? EditorActionType::ResumeExport : EditorActionType::PauseExport});
             }
+            ImGui::PopStyleColor(3);
+            ImGui::EndDisabled();
+            if (!stacked) ImGui::SameLine(0.0f, gap);
         }
-        ImGui::Dummy({0.0f, 8.0f * uiScale});
-
-        float const labelWidth = std::clamp(modalWidth * 0.3f, 90.0f * uiScale, 140.0f * uiScale);
-        ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {6.0f * uiScale, 4.0f * uiScale});
-        if (ImGui::BeginTable(
-                "##export-progress-details",
-                2,
-                ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp
-            )) {
-            ImGui::TableSetupColumn("##export-progress-label", ImGuiTableColumnFlags_WidthFixed, labelWidth);
-            ImGui::TableSetupColumn("##export-progress-value", ImGuiTableColumnFlags_WidthStretch);
-            auto const row = [](std::string const& label, std::string const& value) {
-                ImGui::TableNextRow();
-                ImGui::TableSetColumnIndex(0);
-                ImGui::TextDisabled("%s", label.c_str());
-                ImGui::TableSetColumnIndex(1);
-                ImGui::TextUnformatted(value.c_str());
-            };
-            row("playback.refactorEditor.render.capturedLabel"_tr(),
-                "playback.refactorEditor.render.frameCount"_tr(capturedFrames, status.totalFrames));
-            row("playback.refactorEditor.render.writtenLabel"_tr(),
-                "playback.refactorEditor.render.frameCount"_tr(writtenFrames, status.totalFrames));
-            row("playback.refactorEditor.render.elapsedLabel"_tr(), formatDuration(elapsed));
-            row("playback.refactorEditor.render.speedLabel"_tr(),
-                speed > 0.0 ? "playback.refactorEditor.render.speedValue"_tr(speed) : std::string("-"));
-            row("playback.refactorEditor.render.formatLabel"_tr(), format);
-            // Drawn even before the path is known, so the row count stays fixed.
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("%s", "playback.refactorEditor.render.outputLabel"_tr().c_str());
-            ImGui::TableSetColumnIndex(1);
-            ImGui::SetNextItemWidth(-FLT_MIN);
-            ImGui::PushStyleColor(ImGuiCol_FrameBg, theme::withAlpha(theme::kInputBg, 0xb0));
-            ImGui::InputText(
-                "##render-output-path",
-                outputPath.data(),
-                outputPath.size() + 1,
-                ImGuiInputTextFlags_ReadOnly
-            );
-            ImGui::PopStyleColor();
-            if (!outputPath.empty()) widgets::itemTooltip(outputPath.c_str());
-            ImGui::EndTable();
-        }
-        ImGui::PopStyleVar();
-
-        // No status.message line: while active it only repeats the title, and it would shift the button.
-        ImGui::Dummy({0.0f, 14.0f * uiScale});
-        // Pill sized to the icon and label, so it reads as one compact control rather than a wide bar.
-        std::string const cancelLabel  = std::string(ICON_CLOSE) + " " + "playback.refactorEditor.render.cancel"_tr();
-        float const       buttonHeight = ImGui::GetFontSize() + 16.0f * uiScale;
-        float const       buttonWidth  = std::min(
-            ImGui::GetContentRegionAvail().x,
-            ImGui::CalcTextSize(cancelLabel.c_str()).x + buttonHeight * 1.2f
-        );
-        float const buttonRounding = buttonHeight * 0.5f;
-        ImGui::SetCursorPosX(
-            ImGui::GetCursorPosX() + std::max(0.0f, (ImGui::GetContentRegionAvail().x - buttonWidth) * 0.5f)
-        );
         if (cancelling) {
             // Same footprint as the button, holding only a spinner while the writer winds down.
             ImVec2 const min = ImGui::GetCursorScreenPos();
             ImVec2 const max{min.x + buttonWidth, min.y + buttonHeight};
             ImGui::Dummy({buttonWidth, buttonHeight});
             auto* dl = ImGui::GetWindowDrawList();
-            dl->AddRectFilled(min, max, theme::withAlpha(theme::kButton, 0xcc), buttonRounding);
+            dl->AddRectFilled(min, max, theme::withAlpha(theme::kButtonSubtle, 0xcc), 6.0f * uiScale);
             drawSpinner(
                 dl,
                 {(min.x + max.x) * 0.5f, (min.y + max.y) * 0.5f},
@@ -307,16 +278,16 @@ void RenderMode::draw(PanelContext const& ctx) {
                 theme::kWarning
             );
         } else {
-            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, buttonRounding);
-            ImGui::PushStyleColor(ImGuiCol_Button, theme::kButton);
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::withAlpha(theme::kError, 0x80));
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::withAlpha(theme::kError, 0xb0));
+            ImGui::PushStyleColor(ImGuiCol_Button, theme::kButtonSubtle);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::kButtonSubtleHover);
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::kButtonSubtleActive);
+            ImGui::PushStyleColor(ImGuiCol_Text, theme::kButtonDangerText);
             if (ImGui::Button(cancelLabel.c_str(), {buttonWidth, buttonHeight})) {
                 ctx.submitAction({EditorActionType::CancelExport});
             }
-            ImGui::PopStyleColor(3);
-            ImGui::PopStyleVar();
+            ImGui::PopStyleColor(4);
         }
+        ImGui::PopStyleVar(2);
         ImGui::PopStyleColor();
     }
     ImGui::End();

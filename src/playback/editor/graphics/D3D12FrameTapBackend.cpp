@@ -68,6 +68,7 @@ struct D3D12FrameTapBackend::Impl {
         uint32_t                              height{};
         DXGI_FORMAT                           format{DXGI_FORMAT_UNKNOWN};
         bool                                  commandListClosed{};
+        bool                                  alphaKeyed{};
         SlotState                             state{SlotState::Free};
         std::optional<FrameTapBackendCapture> capture;
     };
@@ -347,6 +348,7 @@ struct D3D12FrameTapBackend::Impl {
             uint32_t                           width{};
             uint32_t                           height{};
             DXGI_FORMAT                        format{DXGI_FORMAT_UNKNOWN};
+            bool                               alphaKeyed{};
             ComPtr<ID3D12Device>               device;
 
             {
@@ -375,6 +377,7 @@ struct D3D12FrameTapBackend::Impl {
                 width           = selected->width;
                 height          = selected->height;
                 format          = selected->format;
+                alphaKeyed      = selected->alphaKeyed;
             }
 
             bool reusable = true;
@@ -457,6 +460,7 @@ struct D3D12FrameTapBackend::Impl {
                     frame.height           = height;
                     frame.rowPitch         = width * 4;
                     frame.pixelFormat      = pixelFormat(format);
+                    frame.alphaKeyed       = alphaKeyed;
                     auto const packedBytes = static_cast<uint64_t>(frame.rowPitch) * height;
                     if (packedBytes > std::numeric_limits<size_t>::max()) {
                         frameTap.fail(capture, FrameTapError::MapFailed, "D3D12 captured frame is too large");
@@ -637,6 +641,7 @@ bool D3D12FrameTapBackend::capture(
     if (slot == mImpl->slots.end()) return false;
 
     uint32_t const requested    = mImpl->frameTap.captureDownsample();
+    auto const     alphaKey     = mImpl->frameTap.captureAlphaKey();
     auto           readbackDesc = sourceDesc;
     uint32_t       factor       = 1;
     if (requested >= 2 && sourceDesc.Width % requested == 0 && sourceDesc.Height % requested == 0
@@ -686,6 +691,7 @@ bool D3D12FrameTapBackend::capture(
             commandList->ResourceBarrier(1, &barrier);
         };
 
+    slot->alphaKeyed           = factor >= 2 && alphaKey.has_value();
     ID3D12Resource* copySource = source;
     if (factor >= 2) {
         auto const incoming = static_cast<D3D12_RESOURCE_STATES>(sourceState);
@@ -696,7 +702,8 @@ bool D3D12FrameTapBackend::capture(
             slot->downsampleTexture.Get(),
             static_cast<uint32_t>(slot->width),
             slot->height,
-            factor
+            factor,
+            alphaKey
         );
         transition(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, incoming);
         if (!dispatched) {
@@ -910,6 +917,7 @@ bool D3D12FrameTapBackend::captureSubmitted(
         return false;
     }
     slot->commandListClosed = true;
+    slot->alphaKeyed        = false;
 
     slot->state         = Impl::SlotState::Submitted;
     slot->fence         = mImpl->submissionFence;

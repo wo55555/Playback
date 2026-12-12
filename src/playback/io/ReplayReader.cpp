@@ -172,7 +172,8 @@ PlaybackSnapshotContext ReplayReader::readSnapshotContext() {
     }
 }
 
-std::vector<PlaybackSerializedGamePacket> ReplayReader::readConfigurationPackets() {
+std::vector<PlaybackSerializedGamePacket>
+ReplayReader::readConfigurationPackets(std::optional<int32_t> filterPacketId) {
     auto const savedReadPointer = mStream.mReadPointer;
     mStream.mReadPointer        = mSnapshotOffset;
 
@@ -195,12 +196,14 @@ std::vector<PlaybackSerializedGamePacket> ReplayReader::readConfigurationPackets
             if (actionIt->second->name == ActionConfigurationPacket::getInstance().name) {
                 ScopedSliceBuffer
                       slice(mActionBuffer, mActionBufferInUse, mStream.mView.data() + mStream.mReadPointer, dataSize);
-                auto& configuration  = slice.get();
-                auto const packetId  = configuration.getVarInt().value();
-                auto const remaining = configuration.getWritePointer() - configuration.mReadPointer;
-                packets.push_back(
-                    {packetId, std::string(configuration.mView.data() + configuration.mReadPointer, remaining)}
-                );
+                auto&      configuration = slice.get();
+                auto const packetId      = configuration.getVarInt().value();
+                if (!filterPacketId || packetId == *filterPacketId) {
+                    auto const remaining = configuration.getWritePointer() - configuration.mReadPointer;
+                    packets.push_back(
+                        {packetId, std::string(configuration.mView.data() + configuration.mReadPointer, remaining)}
+                    );
+                }
             }
             mStream.mReadPointer += dataSize;
         }

@@ -176,7 +176,8 @@ public:
 
     [[nodiscard]] PlaybackSnapshotContext readSnapshotContext();
 
-    [[nodiscard]] std::vector<PlaybackSerializedGamePacket> readConfigurationPackets();
+    [[nodiscard]] std::vector<PlaybackSerializedGamePacket>
+    readConfigurationPackets(std::optional<int32_t> filterPacketId = std::nullopt);
 
     [[nodiscard]] std::vector<integration::ModChannelDictEntry> readSnapshotModChannelDict();
 

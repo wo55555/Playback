@@ -34,6 +34,8 @@ struct FrameTapConfig {
     // Downscaling on the GPU keeps the readback at output size instead of the supersampled size.
     uint32_t downsample{1};
     bool     oneShot{};
+    // 0xRRGGBB colour keyed to transparent for alpha exports.
+    std::optional<uint32_t> alphaKey;
 };
 
 struct FrameTapSession {
@@ -78,6 +80,7 @@ public:
     [[nodiscard]] bool     requiresRenderPass() const;
     [[nodiscard]] uint32_t captureCapacity() const;
     [[nodiscard]] uint32_t captureDownsample() const;
+    [[nodiscard]] std::optional<uint32_t> captureAlphaKey() const;
 
     // Graphics backends call these methods; they never block the Present thread.
     [[nodiscard]] std::optional<FrameTapBackendCapture> beginCapture();

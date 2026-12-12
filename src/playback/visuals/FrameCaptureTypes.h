@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace playback::visuals {
@@ -35,6 +36,10 @@ struct CapturedFrame {
     uint32_t               rowPitch{};
     FramePixelFormat       pixelFormat{FramePixelFormat::Rgba8};
     FrameColorSpace        colorSpace{FrameColorSpace::SdrSrgb};
+    // 0xRRGGBB; pixels of this colour become transparent before any downsampling.
+    std::optional<uint32_t> alphaKey;
+    // The backend already applied alphaKey, so the pixels carry real alpha.
+    bool                   alphaKeyed{};
     std::vector<std::byte> pixels;
 };
 

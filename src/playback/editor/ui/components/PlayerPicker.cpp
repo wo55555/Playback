@@ -433,6 +433,7 @@ void drawListBody(
     if (hasQuery && escape) {
         // EscapeClearsAll already emptied the buffer. Swallow this press so the popup stays open.
     } else if (!hasQuery && escape) {
+        widgets::consumeEscape();
         ImGui::CloseCurrentPopup();
     }
 

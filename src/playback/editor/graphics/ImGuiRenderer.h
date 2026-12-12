@@ -32,7 +32,8 @@ public:
     [[nodiscard]] bool saveReplayThumbnail(std::filesystem::path const& output) override;
 
     // Export capture of the back buffer, which holds the overlay-free world, so no MSAA or resize is needed.
-    [[nodiscard]] bool                                  openExportCapture(uint32_t capacity, uint32_t downsample);
+    [[nodiscard]] bool
+    openExportCapture(uint32_t capacity, uint32_t downsample, std::optional<uint32_t> alphaKey = std::nullopt);
     void                                                closeExportCapture();
     [[nodiscard]] bool                                  armExportCapture(visuals::FrameTicket const& ticket);
     // Blocks for up to `wait` when no frame is ready yet.

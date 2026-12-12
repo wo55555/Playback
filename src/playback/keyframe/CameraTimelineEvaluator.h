@@ -16,9 +16,11 @@
 namespace playback::keyframe {
 
 struct CameraTimelineEvaluation {
-    CameraRenderState                       state;
-    std::string                             cameraId;
+    CameraRenderState                         state;
+    std::string                               cameraId;
     state::editing::model::CameraKeyframeMode mode{state::editing::model::CameraKeyframeMode::Interpolated};
+    // Person keyframes only: empty string means the recorded player; non-empty names a player UUID or entity:<id>.
+    std::optional<std::string>                subject;
 };
 
 // The camera track that owns a tick: the highest one covering the tick with an active keyframe at or before it.
@@ -87,6 +89,7 @@ private:
     state::editing::model::EditorStateExt                                       mProject;
     std::optional<std::string>                                                  mManualCameraId;
     bool                                                                        mHoldOutsideTracks{};
+    bool                                                                        mFreeView{false};
     bool                                                                        mAnyCameraHasClips{false};
     std::vector<int>                                                            mDimensionTransitionTicks;
     std::vector<SpeedSpan>                                                      mSpeedSpans;
@@ -117,7 +120,8 @@ private:
         visuals::ReplaySampleTime const&             time,
         bool                                         clamp,
         bool                                         allowBeforeFirst = false,
-        state::editing::model::CameraKeyframe const* activeKey        = nullptr
+        state::editing::model::CameraKeyframe const* activeKey        = nullptr,
+        std::string*                                 outSubject       = nullptr
     ) const;
 
     [[nodiscard]] std::optional<CameraTimelineEvaluation>
@@ -145,6 +149,9 @@ public:
         EntityPoseSampler                     entityPoseSampler        = {},
         CameraRayClipper                      cameraRayClipper         = {}
     );
+
+    // The preview shows the free (parked observer) camera everywhere, inside clips too. Set before publishing.
+    void forceFreeView() noexcept { mFreeView = true; }
 
     [[nodiscard]] CameraShot shotAt(int64_t tick) const;
 
