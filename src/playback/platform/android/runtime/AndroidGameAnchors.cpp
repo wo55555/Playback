@@ -3498,7 +3498,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         "20MinecraftScreenModel",
         "14LevelListCache",
         "22ResourcePackRepository",
-        "17RendererContextGL",
+        "N4bgfx2gl17RendererContextGLE",
         kStrRprBindZts,
         "16MovePlayerPacket",
         "15StartGamePacket",
@@ -3537,6 +3537,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         kStrNoRendererFound,
         "DragonFight",
         "ambient.weather.rain",
+        "minecraft",
+        "_spawn_egg",
+        "ItemIdentifier",
     });
 
     std::unordered_map<std::string, VtableCandidate> vtables;
@@ -3616,7 +3619,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     resolveRequired("MinecraftScreenModel", {"20MinecraftScreenModel"}, true);
     resolveRequired("LevelListCache", {"14LevelListCache"}, true);
     resolveRequired("ResourcePackRepository", {"22ResourcePackRepository"}, false);
-    resolveRequired("RendererContextGL", {"17RendererContextGL"}, false);
+    resolveRequired("RendererContextGL", {"N4bgfx2gl17RendererContextGLE", "17RendererContextGL"}, false);
 
     // Concrete packets & dispatchers
     resolveRequired("MovePlayerPacket", {"16MovePlayerPacket"}, true);
@@ -3961,10 +3964,11 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     allXrefTargets.push_back(out.vtableStringByteInput);
     allXrefTargets.push_back(out.vtableItemStack);
     RodataExactCache nbtKeys;
-    for (std::string_view key : {"name", "version", "states", "Damage", "Name", "Count", "tag"}) {
+    for (std::string_view key :
+         {"name", "version", "states", "minecraft", "Damage", "Name", "Count", "tag", "_spawn_egg", "ItemIdentifier"}) {
         auto& vas = nbtKeys[key];
-        vas       = key == "tag" ? img.findRodataCstrTail(key) : lookupExact(key);
-        if (vas.empty() && key != "tag") vas = img.findRodataCstrTail(key); // Suffix-merged literals.
+        vas       = lookupExact(key);
+        if (vas.empty()) vas = img.findRodataCstrTail(key); // Suffix-merged literals.
         appendVec(vas);
     }
 
@@ -3981,23 +3985,50 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         return pcs;
     };
 
-    auto nbtKeyIntersection = [&](std::initializer_list<std::string_view> keys) -> uintptr_t {
+    auto nbtKeyCandidates = [&](std::initializer_list<std::string_view> keys) -> std::vector<uintptr_t> {
         std::unordered_map<uintptr_t, size_t> hits;
         for (auto key : keys) {
             std::set<uintptr_t> functions;
             for (auto pc : collectXrefs(nbtKeys.at(key))) functions.insert(img.funcBounds(pc).first);
             for (auto fn : functions) ++hits[fn];
         }
-        uintptr_t result = 0;
+        std::vector<uintptr_t> result;
         for (auto const& [fn, count] : hits) {
-            if (count != keys.size()) continue;
-            if (result) return 0;
-            result = fn;
+            if (count == keys.size()) result.push_back(fn);
         }
+        std::sort(result.begin(), result.end());
         return result;
     };
-    out.tryGetBlockFromNbtVa = nbtKeyIntersection({"name", "version", "states"});
-    out.itemStackBaseLoadVa  = nbtKeyIntersection({"Damage", "Name", "Count", "tag"});
+    if (auto const blockCands = nbtKeyCandidates({"name", "version", "states"}); blockCands.size() == 1u) {
+        out.tryGetBlockFromNbtVa = blockCands[0];
+    } else if (blockCands.size() > 1u) {
+        auto const mcCands = nbtKeyCandidates({"name", "version", "states", "minecraft"});
+        if (mcCands.size() == 1u) {
+            out.tryGetBlockFromNbtVa = mcCands[0];
+        } else {
+            auto const&            pool = mcCands.size() > 1u ? mcCands : blockCands;
+            std::vector<uintptr_t> largeCands;
+            for (uintptr_t fn : pool) {
+                auto const bounds = img.funcBounds(fn);
+                if (bounds.second > bounds.first && (bounds.second - bounds.first) >= 0x500u) {
+                    largeCands.push_back(fn);
+                }
+            }
+            if (largeCands.size() == 1u) {
+                out.tryGetBlockFromNbtVa = largeCands[0];
+            }
+        }
+    }
+    for (std::initializer_list<std::string_view> const keys : {
+             std::initializer_list<std::string_view>{"Damage", "Name", "Count", "tag", "_spawn_egg"},
+             std::initializer_list<std::string_view>{"Damage", "Name", "Count", "tag", "ItemIdentifier"},
+             std::initializer_list<std::string_view>{"Damage", "Name", "Count", "tag"},
+         }) {
+        if (auto const cands = nbtKeyCandidates(keys); cands.size() == 1u) {
+            out.itemStackBaseLoadVa = cands[0];
+            break;
+        }
+    }
     out.nbtIoReadVa = resolveNbtRead(img, out.vtableStringByteInput, collectXrefs({out.vtableStringByteInput}));
 
     auto slotsFromXrefs = [&](std::vector<uintptr_t> const& pcs, std::unordered_map<uintptr_t, int> const& fnToSlot) {
