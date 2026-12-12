@@ -1,8 +1,10 @@
 #include "playback/core/replay/GameRuntimeReplayBackend.h"
 
+#include "playback/CompatApi.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/ReplayStartGameEnvironment.h"
+#include "playback/integration/ModDataRegistry.h"
 #include "playback/ports/PlatformHost.h"
 
 #include <cmath>
@@ -32,6 +34,10 @@ GameRuntimeReplayBackend::GameRuntimeReplayBackend(ports::IGameRuntime& runtime)
 }
 
 GameRuntimeReplayBackend::~GameRuntimeReplayBackend() {
+    if (mModSessionActive) {
+        mModSessionActive = false;
+        integration::ModDataRegistry::instance().endReplaySession();
+    }
     mEntityVisibility.invalidate();
     mRuntime.clearEntityVisibility();
     mRuntime.setExportTimelineActive(false);
@@ -76,7 +82,7 @@ ports::ReplayBackendCapabilities GameRuntimeReplayBackend::capabilities() const 
         .supportsPersistentChunks = false,
         .supportsResourcePacks    = mRuntime.capabilities().resourcePacks,
         .supportsMemoryAudio      = false,
-        .supportsModData          = false,
+        .supportsModData          = true,
         .supportsScreenPreview    = false,
         .supportsBlockRaycast     = false,
     };
@@ -118,6 +124,8 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     if (!effectiveSpec.replayFile.empty()) {
         (void)mRuntime.mountReplayResourcePacks(effectiveSpec.replayFile);
     }
+    integration::ModDataRegistry::instance().beginReplaySession();
+    mModSessionActive = true;
 
     if (error != nullptr) {
         error->clear();
@@ -127,6 +135,10 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
 
 void GameRuntimeReplayBackend::leaveReplayWorld() {
     mStreamer.endExternalStream();
+    if (mModSessionActive) {
+        mModSessionActive = false;
+        integration::ModDataRegistry::instance().endReplaySession();
+    }
     mBulkSeekMode = false;
     mCurrentTick  = 0;
     resetDimensionTracking();
@@ -148,6 +160,10 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
     auto const outcome = mLifecycle.tick(mRuntime, dtSeconds);
     if (outcome.launchFailed || outcome.justFinishedCleanup) {
         mStreamer.endExternalStream();
+        if (mModSessionActive) {
+            mModSessionActive = false;
+            integration::ModDataRegistry::instance().endReplaySession();
+        }
         mBulkSeekMode = false;
         mCurrentTick  = 0;
         resetDimensionTracking();
@@ -205,6 +221,9 @@ void GameRuntimeReplayBackend::beginSnapshot(int32_t chunkIndex, core::format::P
     noteRecordedDimension(ctx.dimensionId, mDimensionPollTime.value_or(std::chrono::steady_clock::now()));
     mInSnapshot = true;
     mRuntime.clearReplayParticles();
+    if (mModSessionActive) {
+        integration::ModDataRegistry::instance().resetReplayChannels();
+    }
     mEnvironment.state().restoreInitialDaylightCycle();
     mStreamer.beginExternalSnapshot(mRuntime.subChunkRequestCount(), ctx);
     auto const removalPayloads = mScoreboardTracker.takeRemovalPayloads();
@@ -293,6 +312,20 @@ void GameRuntimeReplayBackend::applyLocalPlayerPayload(std::string_view payload)
 
 void GameRuntimeReplayBackend::applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) {
     mStreamer.pushExternalEntityMoves(moves, mCurrentTick, mBulkSeekMode);
+}
+
+void GameRuntimeReplayBackend::onModData(ports::ReplayModRecordEvent const& event) {
+    uint32_t const flags = (event.isBaseline ? PLAYBACK_RECORD_BASELINE : PLAYBACK_RECORD_NONE)
+                         | (mBulkSeekMode ? PLAYBACK_RECORD_CATCH_UP : 0u);
+    integration::ModDataRegistry::instance().deliverModRecord(
+        event.channelName,
+        event.kind,
+        event.version,
+        static_cast<int64_t>(mCurrentTick),
+        event.actorRuntimeId,
+        flags,
+        event.payload
+    );
 }
 
 void GameRuntimeReplayBackend::onTickAdvanced(int32_t currentTick, bool bulkSeek) {

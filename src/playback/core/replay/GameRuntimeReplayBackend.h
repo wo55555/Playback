@@ -68,6 +68,7 @@ public:
     void beginDimensionChange(int32_t dimensionId) override;
     void applyLocalPlayerPayload(std::string_view payload) override;
     void applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) override;
+    void onModData(ports::ReplayModRecordEvent const& event) override;
     void onTickAdvanced(int32_t currentTick, bool bulkSeek) override;
     void setTimeOfDayOverride(std::optional<double> ticks) override;
     void setWeatherOverride(ReplayWeatherMode mode) override;
@@ -144,6 +145,8 @@ private:
     // StartGame records no time, so evaluate cannot publish the locked-cycle stop. This one-shot
     // mirrors that immediate setDaylightCycleStopped(true) and is cleared with the applier cache.
     bool mStartGameDaylightStopSent{false};
+    // True only while this backend owns an active ModDataRegistry replay session.
+    bool mModSessionActive{false};
 };
 
 } // namespace playback::core::replay

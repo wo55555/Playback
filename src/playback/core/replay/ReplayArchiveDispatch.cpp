@@ -64,13 +64,14 @@ void setOptionalError(std::string* error, std::string message) {
     return std::isfinite(dist) ? dist : 0.0f;
 }
 
-[[nodiscard]] ports::ReplayModRecordEvent toBackendModEvent(RoutedModRecord routed) {
+[[nodiscard]] ports::ReplayModRecordEvent toBackendModEvent(RoutedModRecord routed, bool isBaseline) {
     return ports::ReplayModRecordEvent{
         .channelName    = std::move(routed.channelName),
         .kind           = routed.kind,
         .version        = routed.version,
         .actorRuntimeId = routed.actorRuntimeId,
         .isLocalPlayer  = routed.isLocalPlayer,
+        .isBaseline     = isBaseline,
         .payload        = std::move(routed.payload),
     };
 }
@@ -523,12 +524,12 @@ void ReplayArchiveDispatch::dispatchModDataBatch(
     );
     for (auto const& baseline : baselines) {
         if (auto routed = mModRouter.resolveBaseline(baseline, localActorRuntimeId)) {
-            backend.onModData(toBackendModEvent(std::move(*routed)));
+            backend.onModData(toBackendModEvent(std::move(*routed), true));
         }
     }
     for (auto const& modEntry : records) {
         if (auto routed = mModRouter.resolveRecord(modEntry, localActorRuntimeId)) {
-            backend.onModData(toBackendModEvent(std::move(*routed)));
+            backend.onModData(toBackendModEvent(std::move(*routed), false));
         }
     }
 }

@@ -68,6 +68,7 @@ struct ReplayModRecordEvent {
     uint32_t             version{};
     int64_t              actorRuntimeId{};
     bool                 isLocalPlayer{false};
+    bool                 isBaseline{false};
     std::vector<uint8_t> payload;
 };
 
