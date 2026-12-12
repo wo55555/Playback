@@ -14,11 +14,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 
 namespace playback::core::replay {
 
@@ -54,6 +56,8 @@ public:
     [[nodiscard]] bool dimensionTransitionFailed() const noexcept { return mDimensionTransitionFailed; }
 
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override;
+    void                                           onArchiveOpened(ports::ReplayArchiveContext const& context) override;
+    void mergeCompatibilityStats(format::ReplayCompatibilityReport& report) const override;
 
     // World lifecycle
     [[nodiscard]] bool                    enterReplayWorld(ReplayWorldSpec const& spec, std::string* error) override;
@@ -67,6 +71,10 @@ public:
     void endSnapshot(int32_t chunkIndex) override;
     void applyConfigurationPacket(uint16_t packetId, std::string_view payload) override;
     void applyGamePacket(uint16_t packetId, std::string_view payload) override;
+    void               applyPersistentChunk(std::string_view payload) override;
+    void               applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch) override;
+    void               applyPersistentBlockUpdate(format::PersistentBlockUpdateEntry const& entry) override;
+    void               applyPersistentItemUpdate(format::PersistentItemUpdateEntry const& entry) override;
     void beginDimensionChange(int32_t dimensionId) override;
     void applyLocalPlayerPayload(std::string_view payload) override;
     void applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) override;
@@ -114,6 +122,16 @@ private:
     void noteRecordedDimension(int32_t dimensionId, std::chrono::steady_clock::time_point now);
     void pollDimensionTransition(std::chrono::steady_clock::time_point now);
     void resetDimensionTracking() noexcept;
+
+    using PendingPersistentOp = std::variant<format::PersistentBlockUpdates, format::PersistentItemUpdateEntry>;
+    struct PersistentDrops {
+        std::atomic<uint32_t> mDroppedFrames{0};
+        std::atomic<uint32_t> mDroppedBlocks{0};
+        std::atomic<uint32_t> mDroppedItems{0};
+    };
+
+    void clearPendingPersistentOps();
+    void flushPendingPersistentOps();
 
     struct PendingScreenProbe;
 
@@ -164,8 +182,18 @@ private:
     std::atomic<bool>                mSeekDrainActive{false};
     int32_t                          mCurrentTick{0};
 
-    ReplayScreenPreviewState               mScreenPreviewState;
-    std::shared_ptr<PendingScreenProbe>     mPendingScreenProbe;
+    bool    mIncludeClientBiomeUpdate{false};
+    bool    mCrossVersionMode{false};
+    bool    mUsingPersistentChunks{false};
+    uint8_t mStorageVersion{0};
+
+    std::deque<PendingPersistentOp>        mPendingPersistentOps;
+    std::shared_ptr<std::atomic<uint64_t>> mPersistentGeneration{std::make_shared<std::atomic<uint64_t>>(0)};
+    std::shared_ptr<std::atomic<int>>      mPersistentInFlight{std::make_shared<std::atomic<int>>(0)};
+    std::shared_ptr<PersistentDrops>       mPersistentDrops{std::make_shared<PersistentDrops>()};
+
+    ReplayScreenPreviewState            mScreenPreviewState;
+    std::shared_ptr<PendingScreenProbe> mPendingScreenProbe;
     // One token per world. A new generation invalidates queued opens and outstanding world checks.
     std::shared_ptr<std::atomic<uint64_t>> mScreenGeneration;
     std::atomic<bool>                      mWaitingForScreenClose{false};

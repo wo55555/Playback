@@ -29,13 +29,13 @@ public:
     [[nodiscard]] std::filesystem::path                   worldsRootPath() const override;
     [[nodiscard]] ports::LivePose                         readLivePose() const override;
     [[nodiscard]] std::vector<ports::WorldEntitySnapshot> queryWorldEntities() const override;
-    [[nodiscard]] bool        isOnGameThread() const noexcept override;
-    [[nodiscard]] std::string topScreenName() const override;
-    bool                      popTopScreenIfExpected(std::string_view expected) override;
-    void                      setContainerKeepOpen(bool enabled) override;
-    [[nodiscard]] uint64_t    containerKeepOpenOverrides() const noexcept override;
-    [[nodiscard]] bool        hasEntity(int64_t uniqueId) const override;
-    [[nodiscard]] bool        hasBlockEntity(int32_t x, int32_t y, int32_t z) const override;
+    [[nodiscard]] bool                                    isOnGameThread() const noexcept override;
+    [[nodiscard]] std::string                             topScreenName() const override;
+    bool                                                  popTopScreenIfExpected(std::string_view expected) override;
+    void                                                  setContainerKeepOpen(bool enabled) override;
+    [[nodiscard]] uint64_t                                containerKeepOpenOverrides() const noexcept override;
+    [[nodiscard]] bool                                    hasEntity(int64_t uniqueId) const override;
+    [[nodiscard]] bool hasBlockEntity(int32_t x, int32_t y, int32_t z) const override;
     [[nodiscard]] std::optional<ports::RuntimeVec3>
     clipCameraRay(ports::RuntimeVec3 const& anchor, ports::RuntimeVec3 const& target) const override;
 
@@ -72,6 +72,10 @@ public:
     void                   setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick) override;
     void                   enqueueGameThread(GameThreadTask task) override;
     [[nodiscard]] bool     injectPacketOnGameThread(uint16_t packetId, std::string_view payload) override;
+    [[nodiscard]] uint32_t
+    applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch) override;
+    [[nodiscard]] bool
+    applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry) override;
     [[nodiscard]] uint64_t subChunkRequestCount() const noexcept override;
     [[nodiscard]] std::vector<std::string> takePendingSubChunkRequests() override;
 

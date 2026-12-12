@@ -12,6 +12,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace playback::core::format {
+struct PersistentChunkColumn;
+}
+
 namespace playback::core::protocol {
 
 struct StartGameIdentity {
@@ -225,6 +229,14 @@ struct IndexedSubChunkEntry {
 [[nodiscard]] bool parseSubChunkPacketEntries(std::string_view payload, std::vector<IndexedSubChunkEntry>& out);
 
 [[nodiscard]] std::optional<DecodedSubChunkRequest> decodeSubChunkRequestPacket(std::string_view payload) noexcept;
+
+struct EncodedPersistentChunkPackets {
+    std::string levelChunkPayload;
+    std::string subChunkPayload; // Empty when the column has no subchunks.
+};
+
+[[nodiscard]] EncodedPersistentChunkPackets
+encodePersistentChunkPackets(format::PersistentChunkColumn const& col, bool includeClientBiomeUpdate);
 
 [[nodiscard]] std::string encodeSubChunkResponsePacket(
     int32_t                                                                  dimension,

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
 
@@ -54,6 +55,8 @@ struct RuntimeCapabilities {
     bool seekFreeze{false};
     bool screenPreview{false};
     bool blockRaycast{false};
+    bool persistentBlocks{false};
+    bool persistentItems{false};
 };
 
 struct RuntimeMemorySoundRequest {
@@ -98,7 +101,7 @@ public:
     virtual void                      setContainerKeepOpen(bool /*enabled*/) {}
     [[nodiscard]] virtual uint64_t    containerKeepOpenOverrides() const noexcept { return 0; }
     [[nodiscard]] virtual bool        hasEntity(int64_t /*uniqueId*/) const { return false; }
-    [[nodiscard]] virtual bool        hasBlockEntity(int32_t /*x*/, int32_t /*y*/, int32_t /*z*/) const { return false; }
+    [[nodiscard]] virtual bool hasBlockEntity(int32_t /*x*/, int32_t /*y*/, int32_t /*z*/) const { return false; }
     [[nodiscard]] virtual std::optional<RuntimeVec3>
     clipCameraRay(RuntimeVec3 const& /*anchor*/, RuntimeVec3 const& /*target*/) const {
         return std::nullopt;
@@ -125,6 +128,16 @@ public:
     [[nodiscard]] virtual bool     injectPacketOnGameThread(uint16_t packetId, std::string_view payload)         = 0;
     [[nodiscard]] virtual uint64_t subChunkRequestCount() const noexcept { return 0; }
     [[nodiscard]] virtual std::vector<std::string> takePendingSubChunkRequests() { return {}; }
+
+    // Optional persistent replay updates. Block batches report the number of dropped entries.
+    [[nodiscard]] virtual uint32_t
+    applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& /*batch*/) {
+        return 0;
+    }
+    [[nodiscard]] virtual bool
+    applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& /*entry*/) {
+        return false;
+    }
 
     // Set the level time on the game thread. Default: no-op.
     virtual void applyWorldTime(int32_t /*ticks*/) {}

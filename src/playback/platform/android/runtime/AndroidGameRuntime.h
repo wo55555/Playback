@@ -209,12 +209,17 @@ public:
     [[nodiscard]] bool                     hasBlockEntity(int32_t x, int32_t y, int32_t z) const;
     [[nodiscard]] bool                     hasBlockRaycastHooks() const noexcept;
     [[nodiscard]] std::optional<ports::RuntimeVec3>
-    clipCameraRay(ports::RuntimeVec3 anchor, ports::RuntimeVec3 target) const;
+                                           clipCameraRay(ports::RuntimeVec3 anchor, ports::RuntimeVec3 target) const;
     [[nodiscard]] std::string              currentMajorLine() const;
 
     void enqueueGameThreadCallback(std::function<void()> fn);
     bool injectPacketOnGameThread(uint16_t packetId, std::string_view payload);
     bool injectPacket(uint16_t packetId, std::string_view payload);
+
+    [[nodiscard]] bool     hasPersistentBlockHooks() const noexcept;
+    [[nodiscard]] bool     hasPersistentItemHooks() const noexcept;
+    [[nodiscard]] uint32_t applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch);
+    [[nodiscard]] bool     applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry);
 
     void launchReplayWorldAsync(
         std::string                                     levelId,
@@ -599,10 +604,10 @@ private:
     mutable std::mutex mScreenMutex;
     std::string        mTopScreen;
 
-    mutable std::mutex               mRayMutex;
-    mutable std::optional<CameraRay> mPendingRay;
-    CameraRay                        mCachedRay{};
-    std::optional<float>             mCachedClipDistance;
+    mutable std::mutex                    mRayMutex;
+    mutable std::optional<CameraRay>      mPendingRay;
+    CameraRay                             mCachedRay{};
+    std::optional<float>                  mCachedClipDistance;
     std::chrono::steady_clock::time_point mCachedRayTime{};
 
     mutable std::mutex    mWorldsPathMutex;
@@ -680,8 +685,8 @@ private:
     };
 
     std::mutex         mExportClockMutex;
-    std::atomic<bool>  mSeekFreezeHookEnabled{false};
-    std::mutex         mSeekFreezeMutex;
+    std::atomic<bool>                  mSeekFreezeHookEnabled{false};
+    std::mutex                         mSeekFreezeMutex;
     SeekFreezeInputProvider            mSeekFreezeInputProvider;
     SeekFreezePumpCallback             mSeekFreezePump;
     core::replay::SeekFreezeController mSeekFreezeController;

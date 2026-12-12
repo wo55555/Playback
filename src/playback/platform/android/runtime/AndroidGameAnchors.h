@@ -34,6 +34,10 @@ struct AndroidGameAnchors {
     std::string clientLevelRttiClass;
     uintptr_t   vtableDimension       = 0;
     uintptr_t   vtableBlockSource     = 0;
+    uintptr_t   vtableStringByteInput = 0;
+    uintptr_t   vtableCompoundTag     = 0;
+    uintptr_t   vtableItemStack       = 0;
+    uintptr_t   vtableItemStackBase   = 0;
     uintptr_t   vtableTheEndDimension = 0;
     uintptr_t   vtableLocalPlayer     = 0;
     uintptr_t   vtablePlayer          = 0;
@@ -209,6 +213,26 @@ struct AndroidGameAnchors {
     int       blockSourceClipSlot            = -1;
     uintptr_t blockSourceClipVa              = 0;
     uintptr_t hitResultWeakRefReleaseVa      = 0;
+
+    // Persistent updates share the binary NBT reader and the owning tag's deleting destructor.
+    uintptr_t nbtIoReadVa                  = 0;
+    uintptr_t compoundTagDeletingDtorVa    = 0;
+    uintptr_t tryGetBlockFromNbtVa         = 0;
+    int       blockSourceSetBlockSlot      = -1;
+    uintptr_t blockSourceSetBlockVa        = 0;
+    int       blockSourceSetExtraBlockSlot = -1;
+    uintptr_t blockSourceSetExtraBlockVa   = 0;
+    int       levelGetRuntimeEntitySlot    = -1;
+    uintptr_t levelGetRuntimeEntityVa      = 0;
+    uintptr_t itemStackBaseLoadVa          = 0;
+    uintptr_t itemStackFromTagVa           = 0;
+    uintptr_t itemStackDtorVa              = 0; // D1: caller owns the sret storage.
+    int       actorSetArmorSlot            = -1;
+    uintptr_t actorSetArmorVa              = 0;
+    int       actorSetCarriedItemSlot      = -1;
+    uintptr_t actorSetCarriedItemVa        = 0;
+    int       actorSetOffhandSlotSlot      = -1;
+    uintptr_t actorSetOffhandSlotVa        = 0;
 
     // Camera & actor anchors
     int       actorGetPositionSlot             = -1;
@@ -513,6 +537,8 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool        hasSeekFreezeHooks() const noexcept;
     [[nodiscard]] bool        hasScreenPreviewHooks() const noexcept;
     [[nodiscard]] bool        hasBlockRaycastHooks() const noexcept;
+    [[nodiscard]] bool        hasPersistentBlockHooks() const noexcept;
+    [[nodiscard]] bool        hasPersistentItemHooks() const noexcept;
     [[nodiscard]] bool        hasExportFrameHooks() const noexcept;
     [[nodiscard]] bool        hasSolidSkyHooks() const noexcept;
     [[nodiscard]] bool        hasParticleClearHooks() const noexcept;

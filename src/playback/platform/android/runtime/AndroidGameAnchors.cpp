@@ -2946,7 +2946,9 @@ bool savesSret(uint32_t w) {
 }
 
 void resolveScenePop(
-    RuntimeImage const& img, AndroidGameAnchors& out, std::vector<uintptr_t> const& slots,
+    RuntimeImage const&           img,
+    AndroidGameAnchors&           out,
+    std::vector<uintptr_t> const& slots,
     std::vector<uintptr_t> const& eventRefs
 ) {
     std::set<uintptr_t> helpers;
@@ -2960,16 +2962,16 @@ void resolveScenePop(
             if (auto ld = decLdpXSigned(w); ld && ld->rn == 1 && !ld->off) readsNames = true;
             if (auto ld = decLdrXUimm(w); ld && ld->rn == 1 && !ld->off) readsNames = true;
             // vector<string>::size(): divide the byte span by 8, then multiply by 3's inverse.
-            shift |= (w & 0xfffffc00u) == 0x9343fc00u || (w & 0xfffffc00u) == 0xd343fc00u;
-            multiply |= (w & 0xffe0fc00u) == 0x9b007c00u || (w & 0xffe0fc00u) == 0x1b007c00u;
-            auto const call = decBBl(w, slots[i] + j * 4);
+            shift           |= (w & 0xfffffc00u) == 0x9343fc00u || (w & 0xfffffc00u) == 0xd343fc00u;
+            multiply        |= (w & 0xffe0fc00u) == 0x9b007c00u || (w & 0xffe0fc00u) == 0x1b007c00u;
+            auto const call  = decBBl(w, slots[i] + j * 4);
             if (!call || !readsNames || !shift || !multiply) continue;
             auto const target = img.resolveVeneer(call->target);
             if (helpers.count(target)) schedules.emplace(static_cast<int>(i), target);
         }
     }
     if (schedules.size() != 1) return;
-    auto const [slot, helper] = *schedules.begin();
+    auto const [slot, helper]     = *schedules.begin();
     out.sceneStackSchedulePopSlot = slot;
     out.sceneStackSchedulePopVa   = slots[slot];
 
@@ -3000,7 +3002,7 @@ void resolveScenePop(
 }
 
 void resolveFetchEntity(RuntimeImage const& img, AndroidGameAnchors& out, std::vector<uintptr_t> const& slots) {
-    std::vector<int> matches;
+    std::vector<int> matches, runtimeMatches;
     for (size_t i = 0; i < slots.size(); ++i) {
         auto const [code, count] = img.getInsns(slots[i], 2);
         if (count != 2) continue;
@@ -3008,11 +3010,17 @@ void resolveFetchEntity(RuntimeImage const& img, AndroidGameAnchors& out, std::v
         auto const b  = decBBl(code[1], slots[i] + 4);
         if (!ld || ld->rt || ld->rn || !b || b->isBl) continue;
         auto const [sz, ins, n] = img.getFuncInsns(img.resolveVeneer(b->target), 48);
-        unsigned stage = 0;
+        unsigned stage = 0, runtimeStage = 0;
         for (size_t j = 0; j < n; ++j) {
             auto const w = ins[j];
             if (savesSret(w) || w == kInsnRet || arm64decode::isBl(w)) break;
-            if (stage == 0 && w == 0xb100043fu) ++stage;                       // cmn x1,#1
+            if (runtimeStage == 0 && (w & 0xffc003ffu) == 0xf90003e1u) ++runtimeStage;      // str x1,[sp,...]
+            else if (runtimeStage == 1 && (w & 0xffc003ffu) == 0x390003e2u) ++runtimeStage; // strb w2,[sp,...]
+            else if (runtimeStage == 2 && (w & 0xff00001fu) == 0xb4000001u) {               // cbz x1
+                runtimeMatches.push_back(static_cast<int>(i));
+                break;
+            }
+            if (stage == 0 && w == 0xb100043fu) ++stage;                      // cmn x1,#1
             else if (stage == 1 && (w & 0xffc003ffu) == 0xf90003e1u) ++stage; // str x1,[sp,...]
             else if (stage == 2 && (w & 0xff00001fu) == 0x54000000u) ++stage; // b.eq
             else if (stage == 3 && (w & 0xffffffe0u) == 0x12000040u) {        // and Wd,w2,#1
@@ -3024,6 +3032,10 @@ void resolveFetchEntity(RuntimeImage const& img, AndroidGameAnchors& out, std::v
     if (matches.size() == 1) {
         out.levelFetchEntitySlot = matches.front();
         out.levelFetchEntityVa   = slots[matches.front()]; // Preserve the forwarding this adjustment.
+    }
+    if (runtimeMatches.size() == 1) {
+        out.levelGetRuntimeEntitySlot = runtimeMatches.front();
+        out.levelGetRuntimeEntityVa   = slots[runtimeMatches.front()];
     }
 }
 
@@ -3038,17 +3050,226 @@ std::vector<uintptr_t> directCalls(RuntimeImage const& img, uintptr_t fn, bool i
     return calls;
 }
 
+int immediateArg(uint32_t const* ins, size_t call, uint8_t reg) {
+    for (size_t i = call; i && call - i < 24;) {
+        auto const w = ins[--i];
+        if (decBrBlr(w) || arm64decode::isBl(w)) break;
+        if (decMovWWzr(w) == reg) return 0;
+        if (auto mv = decMovzW(w); mv && mv->rd == reg) return mv->imm16;
+    }
+    return -1;
+}
+
+void resolveBlockUpdates(
+    RuntimeImage const&           img,
+    AndroidGameAnchors&           out,
+    std::vector<uintptr_t> const& slots,
+    std::vector<uintptr_t> const& callbacks
+) {
+    if (callbacks.size() != 1 || slots.empty()) return;
+    auto const fn                  = callbacks.front();
+    auto const [size, code, count] = img.getFuncInsns(fn);
+    std::unordered_map<uintptr_t, unsigned> layers;
+    for (size_t i = 0; i < count; ++i) {
+        auto const call = decBBl(code[i], fn + i * 4);
+        if (!call || !call->isBl) continue;
+        int const layer = immediateArg(code, i, 3);
+        if (layer == 0 || layer == 1) layers[img.resolveVeneer(call->target)] |= 1u << layer;
+    }
+    std::set<std::pair<int, int>> matches;
+    for (auto const& [helper, mask] : layers) {
+        if (mask != 3) continue;
+        auto const [sz, ins, n] = img.getFuncInsns(helper);
+        // cmp <saved w3>,#1; b.eq extra; cbnz <saved w3>,skip. Only layer zero passes &context.
+        unsigned layerReg = 3;
+        for (size_t i = 0; i < n; ++i) {
+            if ((ins[i] & 0xffffffe0u) == 0x2a0303e0u) layerReg = ins[i] & 31u;
+            if (ins[i] != (0x7100041fu | (layerReg << 5))) continue;
+            for (size_t j = i + 1; j + 1 < n && j <= i + 6; ++j) {
+                if ((ins[j] & 0xff00001fu) != 0x54000000u || (ins[j + 1] & 0xff00001fu) != (0x35000000u | layerReg))
+                    continue;
+                auto branchIndex = [&](size_t k) {
+                    return static_cast<size_t>(static_cast<int64_t>(k) + signExt((ins[k] >> 5) & 0x7ffffu, 19));
+                };
+                auto const extra = branchIndex(j), skip = branchIndex(j + 1);
+                if (skip <= j + 2 || skip > n || extra < skip || extra >= n) continue;
+                auto firstSlot = [&](size_t start, size_t end, bool needsContext) {
+                    bool context = false;
+                    for (size_t k = start; k < end; ++k) {
+                        if (auto add = decAddXUimm(ins[k]); add && add->rd == 5 && add->rn == 31) context = true;
+                        if (arm64decode::isBl(ins[k]) || ins[k] == kInsnRet) break;
+                        if (auto br = decBrBlr(ins[k]); br && br->isBlr) {
+                            int const slot = virtualSlot(ins, k);
+                            if (context != needsContext || static_cast<size_t>(slot) >= slots.size()) break;
+                            return img.isText(slots[slot]) ? slot : -1;
+                        }
+                    }
+                    return -1;
+                };
+                int const baseSlot = firstSlot(j + 2, skip, true), extraSlot = firstSlot(extra, n, false);
+                if (baseSlot >= 0 && extraSlot >= 0 && baseSlot != extraSlot) matches.emplace(baseSlot, extraSlot);
+            }
+        }
+    }
+    if (matches.size() != 1) return;
+    auto const [base, extra]         = *matches.begin();
+    out.blockSourceSetBlockSlot      = base;
+    out.blockSourceSetBlockVa        = slots[base];
+    out.blockSourceSetExtraBlockSlot = extra;
+    out.blockSourceSetExtraBlockVa   = slots[extra];
+}
+
+void resolveEquipment(
+    RuntimeImage const&           img,
+    AndroidGameAnchors&           out,
+    std::vector<uintptr_t> const& slots,
+    uintptr_t                     armorHandler,
+    uintptr_t                     equipmentHandler
+) {
+    std::set<int> armor;
+    for (auto helper : directCalls(img, armorHandler, true)) {
+        auto const [sz, ins, n] = img.getFuncInsns(helper);
+        std::vector<int> next(slots.size());
+        for (size_t i = 0; i < n; ++i) {
+            int const slot = virtualSlot(ins, i);
+            if (static_cast<size_t>(slot) >= slots.size() || !img.isText(slots[slot])) continue;
+            int const part = immediateArg(ins, i, 1);
+            next[slot]     = part == next[slot] ? part + 1 : (part == 0 ? 1 : 0);
+            if (next[slot] == 5) armor.insert(slot);
+        }
+    }
+    if (armor.size() == 1) {
+        out.actorSetArmorSlot = *armor.begin();
+        out.actorSetArmorVa   = slots[out.actorSetArmorSlot];
+    }
+    if (out.levelGetRuntimeEntitySlot < 0) return;
+    auto const [bytes, code, count] = img.getFuncInsns(equipmentHandler);
+    bool looksUpActor               = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (virtualSlot(code, i) == out.levelGetRuntimeEntitySlot) {
+            looksUpActor = true;
+            break;
+        }
+    }
+    if (!looksUpActor) return;
+    // The packet handler dispatches a combined hand setter. Match its two public Actor wrappers by tail target.
+    std::unordered_map<uintptr_t, std::array<std::vector<int>, 2>> hands;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        auto const [ins, n] = img.getInsns(slots[i], 2);
+        if (n != 2) continue;
+        int const  hand = immediateArg(ins, 1, 2);
+        auto const b    = decBBl(ins[1], slots[i] + 4);
+        if (hand < 0 || hand > 1 || !b || b->isBl || !img.isText(b->target)) continue;
+        hands[img.resolveVeneer(b->target)][hand].push_back(static_cast<int>(i));
+    }
+    std::set<std::pair<int, int>> pairs;
+    for (auto const& [helper, byHand] : hands) {
+        if (byHand[0].size() == 1 && byHand[1].size() == 1) pairs.emplace(byHand[0].front(), byHand[1].front());
+    }
+    if (pairs.size() != 1) return;
+    auto const [main, off]      = *pairs.begin();
+    out.actorSetCarriedItemSlot = main;
+    out.actorSetCarriedItemVa   = slots[main];
+    out.actorSetOffhandSlotSlot = off;
+    out.actorSetOffhandSlotVa   = slots[off];
+}
+
+// Xrefs point at ADRP. Follow the matching ADD to the actual vptr store, including paired stores.
+uintptr_t vptrStore(RuntimeImage const& img, uintptr_t pc, uintptr_t vtable) {
+    auto const [sz, ins, n] = img.getFuncInsns(pc, 40);
+    if (!n) return 0;
+    auto const page = decAdrp(ins[0], pc);
+    if (!page) return 0;
+    for (size_t i = 1; i < n && i <= 16; ++i) {
+        auto const add = decAddXUimm(ins[i]);
+        if (!add || add->rn != page->rd || page->page + add->imm != vtable) continue;
+        for (size_t j = i + 1; j < n; ++j) {
+            auto const w = ins[j];
+            if (auto st = decStrXUimm(w); st && st->rt == add->rd) return pc + j * 4;
+            if (auto st = decSturX(w); st && st->rt == add->rd) return pc + j * 4;
+            if (auto st = decStpXSigned(w); st && (st->rt1 == add->rd || st->rt2 == add->rd)) return pc + j * 4;
+            if (w == kInsnRet || (arm64decode::isBl(w) && add->rd < 19)) break;
+        }
+        break;
+    }
+    return 0;
+}
+
+uintptr_t resolveNbtRead(RuntimeImage const& img, uintptr_t vtable, std::vector<uintptr_t> const& refs) {
+    std::unordered_map<uintptr_t, size_t> votes;
+    for (auto pc : refs) {
+        auto const store = vptrStore(img, pc, vtable);
+        if (!store) continue;
+        auto const [sz, ins, n] = img.getFuncInsns(store);
+        for (size_t i = 1; i < n && ins[i] != kInsnRet; ++i) {
+            auto const b = decBBl(ins[i], store + i * 4);
+            if (!b || !b->isBl) continue;
+            auto const target = img.resolveVeneer(b->target);
+            if (img.isText(target)) ++votes[target];
+            break;
+        }
+    }
+    size_t    best   = 0;
+    uintptr_t result = 0;
+    for (auto const& [target, hits] : votes) {
+        if (hits > best) {
+            best   = hits;
+            result = target;
+        } else if (hits == best) result = 0;
+    }
+    return result;
+}
+
+uintptr_t resolveItemFromTag(
+    RuntimeImage const&                 img,
+    uintptr_t                           vtable,
+    std::vector<uintptr_t> const&       refs,
+    std::vector<BranchCallerHit> const& callers
+) {
+    std::unordered_map<uintptr_t, uintptr_t> loads;
+    for (auto const& call : callers) {
+        if (call.isBl) loads.emplace(img.funcBounds(call.pc).first, call.pc);
+    }
+    std::set<uintptr_t> matches;
+    for (auto pc : refs) {
+        auto const fn = img.funcBounds(pc).first;
+        auto const it = loads.find(fn);
+        if (it == loads.end() || pc >= it->second) continue;
+        auto const store = vptrStore(img, pc, vtable);
+        if (!store || store >= it->second) continue;
+        auto const [ins, n] = img.getInsns(fn, (it->second - fn) / 4);
+        bool sret = false, usesX1 = false;
+        for (size_t i = 0; i < n; ++i) {
+            auto const w = ins[i];
+            if (arm64decode::isBl(w) || decBrBlr(w)) break;
+            sret |= savesSret(w);
+            if (auto mv = decMovXReg(w)) {
+                if (mv->src == 1) usesX1 = true;
+                if (mv->dst == 1) break;
+            }
+            if (auto st = decStpXSigned(w); st && (st->rt1 == 1 || st->rt2 == 1)) usesX1 = true;
+            if (auto st = decStrXUimm(w); st && st->rt == 1) usesX1 = true;
+            if (auto ld = decLdrXUimm(w); ld && ld->rn == 1) usesX1 = true;
+            if ((w & 0x7e00001fu) == 0x34000001u || (w & 0x7e00001fu) == 0x36000001u) usesX1 = true;
+        }
+        if (sret && !usesX1) matches.insert(fn);
+    }
+    return matches.size() == 1 ? *matches.begin() : 0;
+}
+
 void resolveBlockEntity(
-    RuntimeImage const& img, AndroidGameAnchors& out, std::vector<uintptr_t> const& slots,
+    RuntimeImage const&           img,
+    AndroidGameAnchors&           out,
+    std::vector<uintptr_t> const& slots,
     std::vector<uintptr_t> const& callbacks
 ) {
     if (callbacks.size() != 1) return;
     auto const calls = directCalls(img, callbacks.front());
     if (calls.empty()) return;
     // The direct implementation and the virtual override can be distinct functions.
-    auto const direct = directCalls(img, calls.front(), true);
+    auto const                direct = directCalls(img, calls.front(), true);
     std::set<uintptr_t> const signature(direct.begin(), direct.end());
-    std::vector<int> matches;
+    std::vector<int>          matches;
     for (size_t i = 0; i < slots.size(); ++i) {
         auto const fn = img.resolveVeneer(slots[i]);
         if (!img.isText(fn)) continue;
@@ -3067,9 +3288,13 @@ void resolveBlockEntity(
 }
 
 void resolveBlockClip(
-    RuntimeImage const& img, AndroidGameAnchors& out, std::vector<uintptr_t> const& blocks,
-    std::vector<uintptr_t> const& dims, std::vector<uintptr_t> const& commandRefs,
-    std::vector<uintptr_t> const& callbacks, std::vector<uintptr_t> const& callbackRefs
+    RuntimeImage const&           img,
+    AndroidGameAnchors&           out,
+    std::vector<uintptr_t> const& blocks,
+    std::vector<uintptr_t> const& dims,
+    std::vector<uintptr_t> const& commandRefs,
+    std::vector<uintptr_t> const& callbacks,
+    std::vector<uintptr_t> const& callbackRefs
 ) {
     std::set<int> commandSlots;
     for (auto pc : commandRefs) {
@@ -3107,7 +3332,7 @@ void resolveBlockClip(
             int const clip = *nested.begin();
             if (clip == params || static_cast<size_t>(clip) >= blocks.size() || !img.isText(blocks[clip])) continue;
 
-            auto const actor = img.resolveVeneer(call->target);
+            auto const actor                = img.resolveVeneer(call->target);
             auto const [bytes, body, count] = img.getFuncInsns(actor, 96);
             std::set<int> tails;
             for (size_t k = 0; k < count; ++k) {
@@ -3136,14 +3361,14 @@ void resolveBlockClip(
     }
     if (matches.size() != 1) return;
     auto const [actor, dim, off, params, clip, release] = *matches.begin();
-    out.actorGetDimensionBlockSourceVa = actor;
-    out.dimGetBlockSourceSlot          = dim;
-    out.dimGetBlockSourceVa            = dims[dim];
-    out.dimBlockSourceOff              = off;
-    out.blockSourceClipParamsSlot      = params;
-    out.blockSourceClipSlot            = clip;
-    out.blockSourceClipVa              = blocks[clip];
-    out.hitResultWeakRefReleaseVa      = release;
+    out.actorGetDimensionBlockSourceVa                  = actor;
+    out.dimGetBlockSourceSlot                           = dim;
+    out.dimGetBlockSourceVa                             = dims[dim];
+    out.dimBlockSourceOff                               = off;
+    out.blockSourceClipParamsSlot                       = params;
+    out.blockSourceClipSlot                             = clip;
+    out.blockSourceClipVa                               = blocks[clip];
+    out.hitResultWeakRefReleaseVa                       = release;
 }
 
 // Body is in the anonymous namespace reopened after the field table below. Declaring it here,
@@ -3240,6 +3465,21 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         "12BinaryStream",
         "16NetEventCallback",
         "26LegacyClientNetworkHandler",
+        "15StringByteInput",
+        "11CompoundTag",
+        "9ItemStack",
+        "13ItemStackBase",
+        "name",
+        "version",
+        "states",
+        "Damage",
+        "Name",
+        "Count",
+        "tag",
+        "31PacketHandlerDispatcherInstanceI18MobEquipmentPacketLb1EE",
+        "31PacketHandlerDispatcherInstanceI18MobEquipmentPacketLb0EE",
+        "31PacketHandlerDispatcherInstanceI23MobArmorEquipmentPacketLb0EE",
+        "31PacketHandlerDispatcherInstanceI23MobArmorEquipmentPacketLb1EE",
         "22ClientNetworkHandler",
         "19ClientPacketHandler",
         "15SoundSystemFMOD",
@@ -3323,6 +3563,22 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     out.clientLevelRttiClass = resolveRequired("ClientLevel", {"11ClientLevel", "16MultiPlayerLevel"}, true);
     resolveRequired("Dimension", {"9Dimension"}, true);
     resolveRequired("BlockSource", {"11BlockSource"}, false);
+    resolveRequired("StringByteInput", {"15StringByteInput"}, false);
+    resolveRequired("CompoundTag", {"11CompoundTag"}, false);
+    resolveRequired("ItemStack", {"9ItemStack"}, false);
+    resolveRequired("ItemStackBase", {"13ItemStackBase"}, false);
+    resolveRequired(
+        "Dispatcher_MobEquipmentPacket",
+        {"31PacketHandlerDispatcherInstanceI18MobEquipmentPacketLb1EE",
+         "31PacketHandlerDispatcherInstanceI18MobEquipmentPacketLb0EE"},
+        false
+    );
+    resolveRequired(
+        "Dispatcher_MobArmorEquipmentPacket",
+        {"31PacketHandlerDispatcherInstanceI23MobArmorEquipmentPacketLb0EE",
+         "31PacketHandlerDispatcherInstanceI23MobArmorEquipmentPacketLb1EE"},
+        false
+    );
     resolveRequired("TheEndDimension", {"15TheEndDimension"}, false);
     resolveRequired("TickTimeManagerClient", {"21TickTimeManagerClient"}, false);
     resolveRequired("WorldClockRegistryClient", {"24WorldClockRegistryClient"}, false);
@@ -3409,6 +3665,10 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     assignVt("ClientLevel", out.vtableMultiPlayerLevel, &out.clientLevelSlotCount);
     assignVt("Dimension", out.vtableDimension, &out.dimensionSlotCount);
     assignVt("BlockSource", out.vtableBlockSource, &out.blockSourceSlotCount);
+    assignVt("StringByteInput", out.vtableStringByteInput);
+    assignVt("CompoundTag", out.vtableCompoundTag);
+    assignVt("ItemStack", out.vtableItemStack);
+    assignVt("ItemStackBase", out.vtableItemStackBase);
     assignVt("TheEndDimension", out.vtableTheEndDimension, &out.theEndDimensionSlotCount);
     assignVt("LocalPlayer", out.vtableLocalPlayer, &out.lpSlotCount);
     assignVt("Player", out.vtablePlayer, &out.playerSlotCount);
@@ -3471,6 +3731,12 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     auto const& lrcSlots  = getSlots("LevelRendererCamera");
     auto const& lpsSlots  = getSlots("LoopbackPacketSender");
     auto const& cnhSlots  = getSlots("ClientNetworkHandler");
+    if (auto const& tag = getSlots("CompoundTag"); tag.size() > 1 && img.isText(tag[1])) {
+        out.compoundTagDeletingDtorVa = tag[1]; // Itanium D0.
+    }
+    if (auto const& stack = getSlots("ItemStack"); !stack.empty() && img.isText(stack.front())) {
+        out.itemStackDtorVa = stack.front(); // Itanium D1.
+    }
     auto const& scSlots   = getSlots("ScreenController");
     auto const& mscSlots  = getSlots("MinecraftScreenController");
     auto const& smscSlots = getSlots("StartMenuScreenController");
@@ -3527,10 +3793,15 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     }
 
     // Batch-resolve exact ZTS strings for the collected lambda RTTIs
-    auto const pickHits = img.findRodataCstrSubstr("ZN16InGamePlayScreen5_pickEfE3$_0");
-    auto blockHits = img.findRodataCstrSubstr("BlockActorDataPacket", 512u);
+    auto const pickHits  = img.findRodataCstrSubstr("ZN16InGamePlayScreen5_pickEfE3$_0");
+    auto       blockHits = img.findRodataCstrSubstr("BlockActorDataPacket", 512u);
     std::erase_if(blockHits, [](auto const& hit) {
         return hit.second.find("LegacyClientNetworkHandler") == std::string::npos
+            || hit.second.find("R11BlockSource") == std::string::npos;
+    });
+    auto updateHits = img.findRodataCstrSubstr("UpdateSubChunkBlocksPacket", 512u);
+    std::erase_if(updateHits, [](auto const& hit) {
+        return hit.second.find("ClientNetworkHandler") == std::string::npos
             || hit.second.find("R11BlockSource") == std::string::npos;
     });
     std::vector<std::string_view> lambdaZtsQueries;
@@ -3545,6 +3816,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     appendZtsQueries(subHitsGev);
     appendZtsQueries(pickHits);
     appendZtsQueries(blockHits);
+    appendZtsQueries(updateHits);
     RodataExactCache const lambdaExactCache = img.findRodataCstrExactBatch(lambdaZtsQueries);
 
     auto collectLambdaVtablesFromHits = [&](std::vector<std::pair<uintptr_t, std::string>> const& hits) {
@@ -3686,6 +3958,15 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     appendVec(emplaceVts);
     appendVec(rprBindVts);
     if (out.vtableGuiData != 0) allXrefTargets.push_back(out.vtableGuiData);
+    allXrefTargets.push_back(out.vtableStringByteInput);
+    allXrefTargets.push_back(out.vtableItemStack);
+    RodataExactCache nbtKeys;
+    for (std::string_view key : {"name", "version", "states", "Damage", "Name", "Count", "tag"}) {
+        auto& vas = nbtKeys[key];
+        vas       = key == "tag" ? img.findRodataCstrTail(key) : lookupExact(key);
+        if (vas.empty() && key != "tag") vas = img.findRodataCstrTail(key); // Suffix-merged literals.
+        appendVec(vas);
+    }
 
     auto const xrefMap = img.findAdrpAddXrefsBatch(allXrefTargets, 16u);
 
@@ -3699,6 +3980,25 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
         return pcs;
     };
+
+    auto nbtKeyIntersection = [&](std::initializer_list<std::string_view> keys) -> uintptr_t {
+        std::unordered_map<uintptr_t, size_t> hits;
+        for (auto key : keys) {
+            std::set<uintptr_t> functions;
+            for (auto pc : collectXrefs(nbtKeys.at(key))) functions.insert(img.funcBounds(pc).first);
+            for (auto fn : functions) ++hits[fn];
+        }
+        uintptr_t result = 0;
+        for (auto const& [fn, count] : hits) {
+            if (count != keys.size()) continue;
+            if (result) return 0;
+            result = fn;
+        }
+        return result;
+    };
+    out.tryGetBlockFromNbtVa = nbtKeyIntersection({"name", "version", "states"});
+    out.itemStackBaseLoadVa  = nbtKeyIntersection({"Damage", "Name", "Count", "tag"});
+    out.nbtIoReadVa = resolveNbtRead(img, out.vtableStringByteInput, collectXrefs({out.vtableStringByteInput}));
 
     auto slotsFromXrefs = [&](std::vector<uintptr_t> const& pcs, std::unordered_map<uintptr_t, int> const& fnToSlot) {
         std::set<int> slots;
@@ -3920,6 +4220,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     }
 
     std::vector<uintptr_t> branchTargets;
+    if (out.itemStackBaseLoadVa) branchTargets.push_back(out.itemStackBaseLoadVa);
     if (lrpFovVa != 0) branchTargets.push_back(lrpFovVa);
     if (out.gameRendererRenderCurrentFrameVa != 0) branchTargets.push_back(out.gameRendererRenderCurrentFrameVa);
     if (out.particleEngineClearVa != 0) branchTargets.push_back(out.particleEngineClearVa);
@@ -3930,6 +4231,10 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     for (auto const& c : lvTickStructCands) branchTargets.push_back(c.fn);
 
     auto const branchCallerMap = img.findBranchCallersBatch(branchTargets);
+    if (auto it = branchCallerMap.find(out.itemStackBaseLoadVa); it != branchCallerMap.end()) {
+        out.itemStackFromTagVa =
+            resolveItemFromTag(img, out.vtableItemStack, collectXrefs({out.vtableItemStack}), it->second);
+    }
 
     // -------------------------------------------------------------------------
     // 4. Core Engine & Lifecycle Anchors
@@ -4919,9 +5224,15 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     resolveScenePop(img, out, getSlots("SceneStack"), collectXrefs(popEventVts));
     resolveFetchEntity(img, out, clvSlots.empty() ? lvSlots : clvSlots);
     resolveBlockEntity(img, out, getSlots("BlockSource"), collectLambdaSlot6FromHits(blockHits));
+    resolveBlockUpdates(img, out, getSlots("BlockSource"), collectLambdaSlot6FromHits(updateHits));
     resolveBlockClip(
-        img, out, getSlots("BlockSource"), getSlots("Dimension"), collectXrefs(hitsNoBlockSource),
-        collectLambdaSlot6FromHits(pickHits), collectXrefs(pickVts)
+        img,
+        out,
+        getSlots("BlockSource"),
+        getSlots("Dimension"),
+        collectXrefs(hitsNoBlockSource),
+        collectLambdaSlot6FromHits(pickHits),
+        collectXrefs(pickVts)
     );
 
     // A11) ClientInstance::isInGame, isShowingMenu, SceneStack::getTopScreenName (via "pause_screen")
@@ -4973,10 +5284,10 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             std::set<int> current;
             for (size_t i = 0; i < ciSlots.size(); ++i) {
                 auto const [sz, ins, n] = img.getFuncInsns(ciSlots[i]);
-                bool sret = false;
+                bool sret               = false;
                 for (size_t j = 0; j < n; ++j) {
-                    sret |= savesSret(ins[j]);
-                    auto const br = decBrBlr(ins[j]);
+                    sret          |= savesSret(ins[j]);
+                    auto const br  = decBrBlr(ins[j]);
                     if (sret && br && !br->isBlr && virtualSlot(ins, j) == ciSsVoff / 8) {
                         current.insert(static_cast<int>(i));
                     }
@@ -6471,6 +6782,11 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             true
         );
         resolveDispatcherNecSlot("Dispatcher_SetTimePacket", out.necSetTimeSlot, &out.cnhHandleSetTimeVa, true);
+        int       armorSlot = -1, equipmentSlot = -1;
+        uintptr_t armorHandler = 0, equipmentHandler = 0;
+        resolveDispatcherNecSlot("Dispatcher_MobArmorEquipmentPacket", armorSlot, &armorHandler, false);
+        resolveDispatcherNecSlot("Dispatcher_MobEquipmentPacket", equipmentSlot, &equipmentHandler, false);
+        resolveEquipment(img, out, acSlots, armorHandler, equipmentHandler);
 
         // Level::setTime(int): the SetTime handler loads packet+0x2c between two Level calls.
         // On 1.26.60.4 the getter blr (slot N) sits a few instructions before the load and the
@@ -9243,6 +9559,10 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(vtableActor)                                                                                                     \
     X(vtableSceneStack)                                                                                                \
     X(vtableBlockSource)                                                                                               \
+    X(vtableStringByteInput)                                                                                           \
+    X(vtableCompoundTag)                                                                                               \
+    X(vtableItemStack)                                                                                                 \
+    X(vtableItemStackBase)                                                                                             \
     X(vtableOptions)                                                                                                   \
     X(vtableLevelRenderer)                                                                                             \
     X(vtableLevelRendererPlayer)                                                                                       \
@@ -9326,6 +9646,18 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(sceneStackSchedulePopVa)                                                                                         \
     X(sceneStackGetScheduledPopCountVa)                                                                                \
     X(levelFetchEntityVa)                                                                                              \
+    X(levelGetRuntimeEntityVa)                                                                                         \
+    X(blockSourceSetBlockVa)                                                                                           \
+    X(blockSourceSetExtraBlockVa)                                                                                      \
+    X(compoundTagDeletingDtorVa)                                                                                       \
+    X(nbtIoReadVa)                                                                                                     \
+    X(tryGetBlockFromNbtVa)                                                                                            \
+    X(itemStackDtorVa)                                                                                                 \
+    X(itemStackBaseLoadVa)                                                                                             \
+    X(itemStackFromTagVa)                                                                                              \
+    X(actorSetArmorVa)                                                                                                 \
+    X(actorSetCarriedItemVa)                                                                                           \
+    X(actorSetOffhandSlotVa)                                                                                           \
     X(actorGetDimensionBlockSourceVa)                                                                                  \
     X(dimGetBlockSourceVa)                                                                                             \
     X(blockSourceGetBlockEntityVa)                                                                                     \
@@ -9499,6 +9831,12 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(sceneStackSchedulePopSlot)                                                                                       \
     X(sceneStackGetScheduledPopCountSlot)                                                                              \
     X(levelFetchEntitySlot)                                                                                            \
+    X(levelGetRuntimeEntitySlot)                                                                                       \
+    X(blockSourceSetBlockSlot)                                                                                         \
+    X(blockSourceSetExtraBlockSlot)                                                                                    \
+    X(actorSetArmorSlot)                                                                                               \
+    X(actorSetCarriedItemSlot)                                                                                         \
+    X(actorSetOffhandSlotSlot)                                                                                         \
     X(dimGetBlockSourceSlot)                                                                                           \
     X(dimBlockSourceOff)                                                                                               \
     X(blockSourceGetBlockEntitySlot)                                                                                   \
@@ -9734,13 +10072,29 @@ bool AndroidGameAnchors::hasSeekFreezeHooks() const noexcept { return mcpeFound 
 
 bool AndroidGameAnchors::hasScreenPreviewHooks() const noexcept {
     return mcpeFound && ciGetCurrentSceneStackVa && sceneStackGetTopScreenNameVa && sceneStackSchedulePopVa
-        && sceneStackGetScheduledPopCountVa && sceneStackSchedulePopSlot >= 0 && sceneStackGetScheduledPopCountSlot >= 0;
+        && sceneStackGetScheduledPopCountVa && sceneStackSchedulePopSlot >= 0
+        && sceneStackGetScheduledPopCountSlot >= 0;
 }
 
 bool AndroidGameAnchors::hasBlockRaycastHooks() const noexcept {
     return mcpeFound && ciGetLocalPlayerVa && actorGetDimensionBlockSourceVa && vtableBlockSource
         && dimGetBlockSourceSlot >= 0 && dimGetBlockSourceVa && dimBlockSourceOff >= 0 && blockSourceClipParamsSlot >= 0
         && blockSourceClipSlot >= 0 && blockSourceClipVa && hitResultWeakRefReleaseVa;
+}
+
+bool AndroidGameAnchors::hasPersistentBlockHooks() const noexcept {
+    return mcpeFound && ciGetLocalPlayerVa && actorGetDimensionBlockSourceVa && vtableBlockSource
+        && vtableStringByteInput && vtableCompoundTag && compoundTagDeletingDtorVa && nbtIoReadVa
+        && tryGetBlockFromNbtVa && blockSourceSetBlockSlot >= 0 && blockSourceSetBlockVa
+        && blockSourceSetExtraBlockSlot >= 0 && blockSourceSetExtraBlockVa;
+}
+
+bool AndroidGameAnchors::hasPersistentItemHooks() const noexcept {
+    return mcpeFound && ciGetLevelVa && levelGetRuntimeEntitySlot >= 0 && levelGetRuntimeEntityVa && vtableActor
+        && vtableStringByteInput && vtableCompoundTag && compoundTagDeletingDtorVa && nbtIoReadVa && vtableItemStack
+        && vtableItemStackBase && itemStackDtorVa && itemStackBaseLoadVa && itemStackFromTagVa && actorSetArmorSlot >= 0
+        && actorSetArmorVa && actorSetCarriedItemSlot >= 0 && actorSetCarriedItemVa && actorSetOffhandSlotSlot >= 0
+        && actorSetOffhandSlotVa;
 }
 
 bool AndroidGameAnchors::hasExportFrameHooks() const noexcept {
@@ -9821,6 +10175,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"hasSeekFreezeHooks\": " << (hasSeekFreezeHooks() ? "true" : "false") << ",\n";
     os << "  \"hasScreenPreviewHooks\": " << (hasScreenPreviewHooks() ? "true" : "false") << ",\n";
     os << "  \"hasBlockRaycastHooks\": " << (hasBlockRaycastHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasPersistentBlockHooks\": " << (hasPersistentBlockHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasPersistentItemHooks\": " << (hasPersistentItemHooks() ? "true" : "false") << ",\n";
     os << "  \"hasExportFrameHooks\": " << (hasExportFrameHooks() ? "true" : "false") << ",\n";
     os << "  \"hasSolidSkyHooks\": " << (hasSolidSkyHooks() ? "true" : "false") << ",\n";
     os << "  \"hasParticleClearHooks\": " << (hasParticleClearHooks() ? "true" : "false") << ",\n";
@@ -9846,6 +10202,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"Actor\": " << formatRvaHex(vtableActor, loadBias) << ",\n";
     os << "    \"SceneStack\": " << formatRvaHex(vtableSceneStack, loadBias) << ",\n";
     os << "    \"BlockSource\": " << formatRvaHex(vtableBlockSource, loadBias) << ",\n";
+    os << "    \"StringByteInput\": " << formatRvaHex(vtableStringByteInput, loadBias) << ",\n";
+    os << "    \"CompoundTag\": " << formatRvaHex(vtableCompoundTag, loadBias) << ",\n";
+    os << "    \"ItemStack\": " << formatRvaHex(vtableItemStack, loadBias) << ",\n";
+    os << "    \"ItemStackBase\": " << formatRvaHex(vtableItemStackBase, loadBias) << ",\n";
     os << "    \"Options\": " << formatRvaHex(vtableOptions, loadBias) << ",\n";
     os << "    \"LevelRenderer\": " << formatRvaHex(vtableLevelRenderer, loadBias) << ",\n";
     os << "    \"LevelRendererPlayer\": " << formatRvaHex(vtableLevelRendererPlayer, loadBias) << ",\n";
@@ -9899,6 +10259,12 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"sceneStackSchedulePop\": " << sceneStackSchedulePopSlot << ",\n";
     os << "    \"sceneStackGetScheduledPopCount\": " << sceneStackGetScheduledPopCountSlot << ",\n";
     os << "    \"levelFetchEntity\": " << levelFetchEntitySlot << ",\n";
+    os << "    \"levelGetRuntimeEntity\": " << levelGetRuntimeEntitySlot << ",\n";
+    os << "    \"blockSourceSetBlock\": " << blockSourceSetBlockSlot << ",\n";
+    os << "    \"blockSourceSetExtraBlock\": " << blockSourceSetExtraBlockSlot << ",\n";
+    os << "    \"actorSetArmor\": " << actorSetArmorSlot << ",\n";
+    os << "    \"actorSetCarriedItem\": " << actorSetCarriedItemSlot << ",\n";
+    os << "    \"actorSetOffhandSlot\": " << actorSetOffhandSlotSlot << ",\n";
     os << "    \"dimGetBlockSource\": " << dimGetBlockSourceSlot << ",\n";
     os << "    \"blockSourceSlotCount\": " << blockSourceSlotCount << ",\n";
     os << "    \"blockSourceGetBlockEntity\": " << blockSourceGetBlockEntitySlot << ",\n";
@@ -10024,8 +10390,21 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"rvas\": {\n";
     os << "    \"ciGetCurrentSceneStack\": " << formatRvaHex(ciGetCurrentSceneStackVa, loadBias) << ",\n";
     os << "    \"sceneStackSchedulePop\": " << formatRvaHex(sceneStackSchedulePopVa, loadBias) << ",\n";
-    os << "    \"sceneStackGetScheduledPopCount\": " << formatRvaHex(sceneStackGetScheduledPopCountVa, loadBias) << ",\n";
+    os << "    \"sceneStackGetScheduledPopCount\": " << formatRvaHex(sceneStackGetScheduledPopCountVa, loadBias)
+       << ",\n";
     os << "    \"levelFetchEntity\": " << formatRvaHex(levelFetchEntityVa, loadBias) << ",\n";
+    os << "    \"levelGetRuntimeEntity\": " << formatRvaHex(levelGetRuntimeEntityVa, loadBias) << ",\n";
+    os << "    \"blockSourceSetBlock\": " << formatRvaHex(blockSourceSetBlockVa, loadBias) << ",\n";
+    os << "    \"blockSourceSetExtraBlock\": " << formatRvaHex(blockSourceSetExtraBlockVa, loadBias) << ",\n";
+    os << "    \"compoundTagDeletingDtor\": " << formatRvaHex(compoundTagDeletingDtorVa, loadBias) << ",\n";
+    os << "    \"nbtIoRead\": " << formatRvaHex(nbtIoReadVa, loadBias) << ",\n";
+    os << "    \"tryGetBlockFromNbt\": " << formatRvaHex(tryGetBlockFromNbtVa, loadBias) << ",\n";
+    os << "    \"itemStackDtor\": " << formatRvaHex(itemStackDtorVa, loadBias) << ",\n";
+    os << "    \"itemStackBaseLoad\": " << formatRvaHex(itemStackBaseLoadVa, loadBias) << ",\n";
+    os << "    \"itemStackFromTag\": " << formatRvaHex(itemStackFromTagVa, loadBias) << ",\n";
+    os << "    \"actorSetArmor\": " << formatRvaHex(actorSetArmorVa, loadBias) << ",\n";
+    os << "    \"actorSetCarriedItem\": " << formatRvaHex(actorSetCarriedItemVa, loadBias) << ",\n";
+    os << "    \"actorSetOffhandSlot\": " << formatRvaHex(actorSetOffhandSlotVa, loadBias) << ",\n";
     os << "    \"actorGetDimensionBlockSource\": " << formatRvaHex(actorGetDimensionBlockSourceVa, loadBias) << ",\n";
     os << "    \"dimGetBlockSource\": " << formatRvaHex(dimGetBlockSourceVa, loadBias) << ",\n";
     os << "    \"blockSourceGetBlockEntity\": " << formatRvaHex(blockSourceGetBlockEntityVa, loadBias) << ",\n";

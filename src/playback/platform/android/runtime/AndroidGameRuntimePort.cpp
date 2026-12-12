@@ -32,6 +32,8 @@ ports::RuntimeCapabilities AndroidGameRuntimePort::capabilities() const noexcept
     caps.seekFreeze               = rt.isSeekFreezeHooked() || rt.hasSeekFreezeHooks();
     caps.screenPreview            = rt.hasScreenPreviewHooks();
     caps.blockRaycast             = rt.hasBlockRaycastHooks();
+    caps.persistentBlocks         = rt.hasPersistentBlockHooks();
+    caps.persistentItems          = rt.hasPersistentItemHooks();
     return caps;
 }
 
@@ -119,9 +121,8 @@ bool AndroidGameRuntimePort::hasBlockEntity(int32_t x, int32_t y, int32_t z) con
     return AndroidGameRuntime::instance().hasBlockEntity(x, y, z);
 }
 
-std::optional<ports::RuntimeVec3> AndroidGameRuntimePort::clipCameraRay(
-    ports::RuntimeVec3 const& anchor, ports::RuntimeVec3 const& target
-) const {
+std::optional<ports::RuntimeVec3>
+AndroidGameRuntimePort::clipCameraRay(ports::RuntimeVec3 const& anchor, ports::RuntimeVec3 const& target) const {
     return AndroidGameRuntime::instance().clipCameraRay(anchor, target);
 }
 
@@ -285,6 +286,17 @@ void AndroidGameRuntimePort::enqueueGameThread(GameThreadTask task) {
 
 bool AndroidGameRuntimePort::injectPacketOnGameThread(uint16_t packetId, std::string_view payload) {
     return AndroidGameRuntime::instance().injectPacketOnGameThread(packetId, payload);
+}
+
+uint32_t
+AndroidGameRuntimePort::applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch) {
+    return AndroidGameRuntime::instance().applyPersistentBlockUpdatesOnGameThread(batch);
+}
+
+bool AndroidGameRuntimePort::applyPersistentItemUpdateOnGameThread(
+    core::format::PersistentItemUpdateEntry const& entry
+) {
+    return AndroidGameRuntime::instance().applyPersistentItemUpdateOnGameThread(entry);
 }
 
 uint64_t AndroidGameRuntimePort::subChunkRequestCount() const noexcept {

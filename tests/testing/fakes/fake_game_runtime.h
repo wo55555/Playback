@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/ports/IGameRuntime.h"
 
 #include <cstdint>
@@ -29,15 +30,15 @@ public:
 
     [[nodiscard]] std::vector<ports::WorldEntitySnapshot> queryWorldEntities() const override { return worldEntities; }
 
-    [[nodiscard]] bool isOnGameThread() const noexcept override { return onGameThread; }
+    [[nodiscard]] bool        isOnGameThread() const noexcept override { return onGameThread; }
     [[nodiscard]] std::string topScreenName() const override { return topScreen; }
-    bool popTopScreenIfExpected(std::string_view expected) override {
+    bool                      popTopScreenIfExpected(std::string_view expected) override {
         if (topScreen != expected) return false;
         poppedScreens.emplace_back(expected);
         if (!delayScreenPop) topScreen = "hud_screen";
         return true;
     }
-    void setContainerKeepOpen(bool enabled) override { containerKeepOpenHistory.push_back(enabled); }
+    void               setContainerKeepOpen(bool enabled) override { containerKeepOpenHistory.push_back(enabled); }
     [[nodiscard]] bool hasEntity(int64_t id) const override { return knownEntities.contains(id); }
     [[nodiscard]] bool hasBlockEntity(int32_t x, int32_t y, int32_t z) const override {
         return knownBlockEntities.contains({x, y, z});
@@ -103,6 +104,20 @@ public:
         return injectPacketResult;
     }
 
+    [[nodiscard]] uint32_t
+    applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch) override {
+        appliedPersistentBlockBatches.push_back(batch);
+        persistentCallOrder.emplace_back("blocks");
+        return persistentBlockDropCount;
+    }
+
+    [[nodiscard]] bool
+    applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry) override {
+        appliedPersistentItemUpdates.push_back(entry);
+        persistentCallOrder.emplace_back("item");
+        return persistentItemResult;
+    }
+
     [[nodiscard]] uint64_t subChunkRequestCount() const noexcept override { return subChunkRequestsCount; }
 
     [[nodiscard]] std::vector<std::string> takePendingSubChunkRequests() override {
@@ -160,6 +175,12 @@ public:
     bool                                    autoRunGameThreadTasks{true};
     bool                                    injectPacketResult{true};
 
+    std::vector<core::format::PersistentBlockUpdates>    appliedPersistentBlockBatches;
+    std::vector<core::format::PersistentItemUpdateEntry> appliedPersistentItemUpdates;
+    std::vector<std::string>                             persistentCallOrder;
+    uint32_t                                             persistentBlockDropCount{0};
+    bool                                                 persistentItemResult{false};
+
     bool                                            onGameThread{false};
     std::string                                     topScreen;
     bool                                            delayScreenPop{false};
@@ -167,7 +188,8 @@ public:
     std::vector<bool>                               containerKeepOpenHistory;
     std::set<int64_t>                               knownEntities;
     std::set<std::tuple<int32_t, int32_t, int32_t>> knownBlockEntities;
-    std::function<std::optional<ports::RuntimeVec3>(ports::RuntimeVec3 const&, ports::RuntimeVec3 const&)> raycastClipFn;
+    std::function<std::optional<ports::RuntimeVec3>(ports::RuntimeVec3 const&, ports::RuntimeVec3 const&)>
+        raycastClipFn;
 
     std::optional<ports::LivePose>                             cameraOverride;
     int                                                        cameraOverrideCalls{0};

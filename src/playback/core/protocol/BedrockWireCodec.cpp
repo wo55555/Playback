@@ -1,6 +1,7 @@
 #include "playback/core/protocol/BedrockWireCodec.h"
 
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/PersistentChunkCodec.h"
 
 #include <cmath>
 #include <cstddef>
@@ -964,6 +965,57 @@ std::optional<DecodedSubChunkRequest> decodeSubChunkRequestPacket(std::string_vi
     out.centerY = readInt32(payload, cursor + 4u);
     out.centerZ = readInt32(payload, cursor + 8u);
     return out;
+}
+
+EncodedPersistentChunkPackets
+encodePersistentChunkPackets(format::PersistentChunkColumn const& col, bool includeClientBiomeUpdate) {
+    EncodedPersistentChunkPackets packets;
+    format::ByteBuffer            level;
+    level.writeVarInt(col.chunkX);
+    level.writeVarInt(col.chunkZ);
+    level.writeVarInt(col.dimensionId);
+    level.writeUnsignedVarInt(0u); // Subchunks are sent separately.
+    level.writeByte(1u);           // ClientRequestSubChunkLimit is present.
+    level.writeVarInt(-1);
+    level.writeByte(0u);           // CacheEnabled
+    level.writeUnsignedVarInt(0u); // CacheMetadata
+    level.writeString(col.biomesAndBorders);
+    if (includeClientBiomeUpdate) level.writeByte(0u);
+    packets.levelChunkPayload = level.view();
+    if (col.subChunks.empty()) return packets;
+
+    format::ByteBuffer buf;
+    buf.writeByte(0u); // CacheEnabled
+    buf.writeVarInt(col.dimensionId);
+    buf.writeUnsignedInt(static_cast<uint32_t>(col.chunkX));
+    buf.writeUnsignedInt(static_cast<uint32_t>(col.minimumSubChunkY));
+    buf.writeUnsignedInt(static_cast<uint32_t>(col.chunkZ));
+    buf.writeUnsignedVarInt(static_cast<uint32_t>(col.subChunks.size()));
+    for (auto const& sub : col.subChunks) {
+        buf.writeByte(static_cast<uint8_t>(sub.offsetX));
+        buf.writeByte(static_cast<uint8_t>(sub.offsetY));
+        buf.writeByte(static_cast<uint8_t>(sub.offsetZ));
+        buf.writeByte(sub.allAir ? 6u : 1u); // SuccessAllAir or Success
+
+        bool const hasSerialized = !sub.allAir || !sub.serializedSubChunk.empty();
+        buf.writeBool(hasSerialized);
+        if (hasSerialized) buf.writeString(sub.serializedSubChunk);
+
+        bool const hasHeightMap = sub.heightMapType == 1 && sub.heightMapBytes.size() == 256u;
+        buf.writeByte(static_cast<uint8_t>(sub.heightMapType));
+        buf.writeBool(hasHeightMap);
+        if (hasHeightMap) {
+            for (int row = 0; row < 16; ++row) {
+                buf.writeUnsignedVarInt(16u);
+                buf.write(sub.heightMapBytes.data() + row * 16, 16u);
+            }
+        }
+        buf.writeByte(0u); // renderHeightMapType
+        buf.writeByte(0u); // hasRenderHeightMap
+        buf.writeByte(0u); // hasBlobId
+    }
+    packets.subChunkPayload = buf.view();
+    return packets;
 }
 
 std::string encodeSubChunkResponsePacket(

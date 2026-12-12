@@ -746,6 +746,11 @@ std::size_t ReplayPacketStreamer::pendingNormalCount() const noexcept { return m
 
 std::size_t ReplayPacketStreamer::pendingSubChunkCount() const noexcept { return mPendingSubChunkQueue.size(); }
 
+bool ReplayPacketStreamer::isSettled() const noexcept {
+    return mPendingInjectQueue.empty() && mPendingSubChunkQueue.empty()
+        && mInjectInFlight->load(std::memory_order_acquire) == 0;
+}
+
 std::size_t ReplayPacketStreamer::deferredSnapshotSubChunkCount() const noexcept { return mSnapshotSubChunks.size(); }
 
 std::size_t ReplayPacketStreamer::indexedSubChunkCount() const noexcept { return mSubChunkIndex.size(); }

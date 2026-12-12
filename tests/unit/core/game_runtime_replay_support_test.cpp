@@ -1,4 +1,5 @@
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
@@ -208,9 +209,9 @@ std::string containerOpen(int64_t entity = -1, int8_t type = 0) {
 }
 
 struct RuntimeReplay {
-    fakes::FakePlatformHost               host;
-    fakes::ScopedFakePlatformHost         scopedHost{host};
-    fakes::FakeGameRuntime                runtime;
+    fakes::FakePlatformHost                host;
+    fakes::ScopedFakePlatformHost          scopedHost{host};
+    fakes::FakeGameRuntime                 runtime;
     core::replay::GameRuntimeReplayBackend backend{runtime};
 
     RuntimeReplay() {
@@ -229,6 +230,18 @@ struct RuntimeReplay {
         EXPECT_TRUE(backend.worldState().joined);
         backend.setFollowingRecorder(true);
         runtime.containerKeepOpenHistory.clear();
+    }
+
+    void joinPersistent(core::format::ReplayCompatibilityMode mode = core::format::ReplayCompatibilityMode::Upgrade) {
+        runtime.caps.packetReplay     = true;
+        runtime.caps.persistentBlocks = true;
+        runtime.caps.persistentItems  = true;
+        ports::ReplayArchiveContext context;
+        context.meta.storageVersion      = 1;
+        context.compatibilityReport.mode = mode;
+        context.usingPersistentChunks    = true;
+        backend.onArchiveOpened(context);
+        join();
     }
 
     void openChest() {
@@ -260,6 +273,166 @@ TEST(GameRuntimeReplaySupportTest, RuntimeCapabilitiesIndependentlyControlReplay
         EXPECT_EQ(replay.supportsScreenPreview, caps.screenPreview);
         EXPECT_EQ(replay.supportsBlockRaycast, caps.blockRaycast);
     }
+}
+
+TEST(GameRuntimeReplaySupportTest, PersistentChunksRequirePacketsBlocksAndItems) {
+    RuntimeReplay h;
+    for (int mask = 0; mask < 8; ++mask) {
+        auto& caps            = h.runtime.caps;
+        caps.packetReplay     = (mask & 1) != 0;
+        caps.persistentBlocks = (mask & 2) != 0;
+        caps.persistentItems  = (mask & 4) != 0;
+        EXPECT_EQ(h.backend.capabilities().supportsPersistentChunks, mask == 7);
+    }
+}
+
+TEST(GameRuntimeReplaySupportTest, CrossVersionSuppressesRawBlockEdits) {
+    RuntimeReplay h;
+    h.joinPersistent(core::format::ReplayCompatibilityMode::Downgrade);
+    for (auto id : {Packets::UpdateBlock, Packets::UpdateBlockSynced, Packets::UpdateSubChunkBlocks}) {
+        h.backend.applyGamePacket(id, "raw");
+    }
+    h.backend.tickWorldLifecycle(0.05f);
+    EXPECT_TRUE(h.runtime.injectedPackets.empty());
+    EXPECT_TRUE(h.backend.isReplaySettled());
+}
+
+TEST(GameRuntimeReplaySupportTest, PersistentChunkUsesTargetVersionAndCountsInvalidFrames) {
+    core::format::PersistentChunkColumn const column{
+        .chunkX           = -3,
+        .chunkZ           = 7,
+        .minimumSubChunkY = -4,
+        .biomesAndBorders = "bio",
+        .subChunks        = {{.offsetY = 2, .serializedSubChunk = "data"}},
+    };
+    for (bool modern : {false, true}) {
+        RuntimeReplay h;
+        h.joinPersistent();
+        h.backend.setTargetGameVersion(modern ? "1.26.66" : "1.26.52");
+        h.backend.applyPersistentChunk(core::format::encodePersistentChunkColumn(column));
+        h.backend.applyPersistentChunk("invalid");
+        h.backend.tickWorldLifecycle(0.05f);
+
+        auto const& packets = h.runtime.injectedPackets;
+        ASSERT_EQ(packets.size(), 2u);
+        EXPECT_EQ(packets[0].first, Packets::FullChunkData);
+        std::string level(
+            "\x05\x0e\0\0\x01\x01\0\0\x03"
+            "bio",
+            12
+        );
+        if (modern) level.push_back('\0');
+        EXPECT_EQ(packets[0].second, level);
+        EXPECT_EQ(packets[1].first, Packets::SubChunkPacket);
+        auto const expected = core::protocol::encodePersistentChunkPackets(column, modern);
+        EXPECT_EQ(packets[1].second, expected.subChunkPayload);
+        core::format::ReplayCompatibilityReport report;
+        report.droppedFrames = 3;
+        h.backend.mergeCompatibilityStats(report);
+        EXPECT_EQ(report.droppedFrames, 4u);
+    }
+}
+
+TEST(GameRuntimeReplaySupportTest, PersistentUpdatesFollowChunkAndEntityDispatchInRecordedOrder) {
+    RuntimeReplay h;
+    h.joinPersistent();
+    auto& runtime                    = h.runtime;
+    runtime.autoRunGameThreadTasks   = false;
+    runtime.persistentBlockDropCount = 1;
+    runtime.persistentItemResult     = false;
+    core::format::PersistentBlockUpdates const batch{
+        2,
+        {{1, 2, 3, 0, "a"}, {4, 5, 6, 1, "b"}}
+    };
+    core::format::PersistentBlockUpdateEntry const single{7, 8, 9, 0, "c"};
+    core::format::PersistentItemUpdateEntry const  item{.actorUniqueId = 42, .actorRuntimeId = 17, .itemNbt = "d"};
+    h.backend.applyGamePacket(Packets::FullChunkData, "chunk");
+    h.backend.applyGamePacket(Packets::AddActor, "actor");
+    h.backend.applyPersistentBlockUpdates(batch);
+    h.backend.applyPersistentItemUpdate(item);
+    h.backend.applyPersistentBlockUpdate(single);
+    h.backend.onTickAdvanced(1, false);
+    EXPECT_TRUE(runtime.pendingGameThreadTasks.empty());
+    EXPECT_FALSE(h.backend.isReplaySettled());
+
+    h.backend.tickWorldLifecycle(0.05f);
+    // The packet batch is still in flight even though the streamer's input queue is empty.
+    ASSERT_EQ(runtime.pendingGameThreadTasks.size(), 1u);
+    EXPECT_FALSE(h.backend.isReplaySettled());
+    runtime.drainGameThreadTasks();
+    ASSERT_EQ(runtime.injectedPackets.size(), 2u);
+    EXPECT_EQ(runtime.injectedPackets[0].first, Packets::FullChunkData);
+    EXPECT_EQ(runtime.injectedPackets[1].first, Packets::AddActor);
+    EXPECT_TRUE(runtime.persistentCallOrder.empty());
+    EXPECT_FALSE(h.backend.isReplaySettled());
+
+    h.backend.tickWorldLifecycle(0.05f);
+    ASSERT_FALSE(runtime.pendingGameThreadTasks.empty());
+    EXPECT_FALSE(h.backend.isReplaySettled());
+    runtime.drainGameThreadTasks();
+    EXPECT_TRUE(h.backend.isReplaySettled());
+    EXPECT_EQ(runtime.persistentCallOrder, (std::vector<std::string>{"blocks", "item", "blocks"}));
+    ASSERT_EQ(runtime.appliedPersistentBlockBatches.size(), 2u);
+    EXPECT_TRUE(runtime.appliedPersistentBlockBatches[0] == batch);
+    EXPECT_TRUE((runtime.appliedPersistentBlockBatches[1] == core::format::PersistentBlockUpdates{0, {single}}));
+    ASSERT_EQ(runtime.appliedPersistentItemUpdates.size(), 1u);
+    EXPECT_TRUE(runtime.appliedPersistentItemUpdates[0] == item);
+    core::format::ReplayCompatibilityReport report;
+    report.droppedBlocks = 4;
+    report.droppedItems  = 7;
+    h.backend.mergeCompatibilityStats(report);
+    EXPECT_EQ(report.droppedBlocks, 6u);
+    EXPECT_EQ(report.droppedItems, 8u);
+}
+
+TEST(GameRuntimeReplaySupportTest, ReplayResetsInvalidatePostedAndPendingPersistentUpdates) {
+    enum class Reset { Snapshot, Clear, Leave };
+    for (auto reset : {Reset::Snapshot, Reset::Clear, Reset::Leave}) {
+        RuntimeReplay h;
+        h.joinPersistent();
+        h.runtime.autoRunGameThreadTasks = false;
+        h.backend.applyPersistentBlockUpdate({.x = 1});
+        h.backend.applyPersistentItemUpdate({.actorUniqueId = 2});
+        EXPECT_FALSE(h.backend.isReplaySettled());
+        h.backend.tickWorldLifecycle(0.05f);
+        ASSERT_FALSE(h.runtime.pendingGameThreadTasks.empty());
+        h.backend.applyPersistentBlockUpdate({.x = 3});
+        h.backend.applyPersistentItemUpdate({.actorUniqueId = 4});
+        switch (reset) {
+        case Reset::Snapshot:
+            h.backend.beginSnapshot(0, {});
+            h.backend.endSnapshot(0);
+            break;
+        case Reset::Clear:
+            h.backend.clearPendingDispatches();
+            break;
+        case Reset::Leave:
+            h.backend.leaveReplayWorld();
+            break;
+        }
+        h.runtime.drainGameThreadTasks();
+        if (reset != Reset::Leave) h.backend.tickWorldLifecycle(0.05f);
+        h.runtime.drainGameThreadTasks();
+        EXPECT_TRUE(h.runtime.appliedPersistentBlockBatches.empty());
+        EXPECT_TRUE(h.runtime.appliedPersistentItemUpdates.empty());
+        EXPECT_TRUE(h.backend.isReplaySettled());
+    }
+}
+
+TEST(GameRuntimeReplaySupportTest, SameProtocolIgnoresPersistentDataAndForwardsRawBlockEdits) {
+    RuntimeReplay h;
+    h.joinPersistent(core::format::ReplayCompatibilityMode::SameProtocol);
+    h.backend.applyPersistentChunk(core::format::encodePersistentChunkColumn({.biomesAndBorders = "bio"}));
+    h.backend.applyPersistentBlockUpdates({0, {{.x = 1}}});
+    h.backend.applyPersistentBlockUpdate({.x = 2});
+    h.backend.applyPersistentItemUpdate({.actorUniqueId = 3});
+    EXPECT_TRUE(h.backend.isReplaySettled());
+    h.backend.applyGamePacket(Packets::UpdateBlock, "raw");
+    h.backend.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(h.runtime.injectedPackets.size(), 1u);
+    EXPECT_EQ(h.runtime.injectedPackets.front().first, Packets::UpdateBlock);
+    EXPECT_EQ(h.runtime.injectedPackets.front().second, "raw");
+    EXPECT_TRUE(h.runtime.persistentCallOrder.empty());
 }
 
 TEST(GameRuntimeReplaySupportTest, SeekDrainSurvivesBulkAndSnapshotUntilDispatchOrClear) {
@@ -295,7 +468,7 @@ TEST(GameRuntimeReplaySupportTest, RaycastRequiresJoinedStableWorldAndNondegener
     using state::editing::model::Vec3;
     RuntimeReplay h;
     Vec3 const    anchor{1, 2, 3}, target{7, 8, 9};
-    int           calls = 0;
+    int           calls     = 0;
     h.runtime.raycastClipFn = [&](auto const& from, auto const& to) {
         ++calls;
         EXPECT_EQ(from.x, anchor.x);
@@ -489,8 +662,8 @@ TEST(GameRuntimeReplaySupportTest, NativeCloseReleasesPreviewWithoutReopeningOrS
 TEST(GameRuntimeReplaySupportTest, FrameLoopRetriesInitialSnapshotAndPendingSeekAfterScreenPop) {
     RuntimeReplay h;
     h.host.protocolVersion = 944;
-    fakes::FakeZipArchive       zip;
-    fakes::ScopedFakeZipArchive scopedZip(zip);
+    fakes::FakeZipArchive               zip;
+    fakes::ScopedFakeZipArchive         scopedZip(zip);
     core::format::PlaybackArchiveWriter writer;
     writer.begin({.displayName = "Gate", .gameVersion = "1.26.60", .protocolVersion = 944, .ticksPerChunk = 20}, {});
     writer.recordPacket(Packets::SetTime, encodeSetTimePayload(100));
@@ -509,7 +682,7 @@ TEST(GameRuntimeReplaySupportTest, FrameLoopRetriesInitialSnapshotAndPendingSeek
     EXPECT_FALSE(engine.isWaitingForScreenClose());
 
     h.runtime.topScreen = "trade_screen";
-    auto const applied = engine.getAppliedReplayTick();
+    auto const applied  = engine.getAppliedReplayTick();
     engine.requestSeek(5);
     engine.tickFrame(0.0f);
     EXPECT_TRUE(engine.isWaitingForScreenClose());

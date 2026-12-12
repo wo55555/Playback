@@ -5,6 +5,7 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/io/ReplayPackArchive.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -33,6 +34,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <shared_mutex>
 #include <system_error>
 #include <thread>
@@ -203,10 +205,10 @@ static_assert(sizeof(McLibcxxString) == 24, "McLibcxxString must match libc++ st
 
 // BlockSource::clip borrows a libc++ function and invokes __f_->operator() at vtable +0x30.
 using CheckBlockFn = bool (*)(void const*, void const*, void const*, bool const*);
-constexpr CheckBlockFn kCheckBlockVtable[7] = {
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-    [](void const*, void const*, void const*, bool const*) { return true; }
-};
+constexpr CheckBlockFn kCheckBlockVtable[7] =
+    {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, [](void const*, void const*, void const*, bool const*) {
+         return true;
+     }};
 constexpr CheckBlockFn const* kCheckBlockVptr = kCheckBlockVtable;
 struct alignas(16) McLibcxxFunction {
     uint8_t                    buffer[32]{};
@@ -220,8 +222,17 @@ struct McHitResult {
 };
 static_assert(sizeof(McHitResult) == 0x88 && sizeof(ports::RuntimeVec3) == 12);
 using ClipFn = McHitResult (*)(
-    void*, ports::RuntimeVec3 const&, ports::RuntimeVec3 const&, bool, int, int, bool, bool, void*,
-    McLibcxxFunction const&, bool
+    void*,
+    ports::RuntimeVec3 const&,
+    ports::RuntimeVec3 const&,
+    bool,
+    int,
+    int,
+    bool,
+    bool,
+    void*,
+    McLibcxxFunction const&,
+    bool
 );
 
 float rayDistance(ports::RuntimeVec3 a, ports::RuntimeVec3 b) noexcept {
@@ -334,6 +345,60 @@ struct DetourDepthGuard {
     return true;
 }
 
+struct McStringByteInput {
+    void*       vptr;
+    uint64_t    cursor;
+    char const* data;
+    uint64_t    size;
+};
+static_assert(sizeof(McStringByteInput) == 32);
+
+// Non-trivial destructors select AAPCS64 x8 sret. The game destructors run via separate guards.
+struct McCompoundTagSret {
+    void* ptr{nullptr};
+    ~McCompoundTagSret() noexcept {}
+};
+static_assert(sizeof(McCompoundTagSret) == 8);
+static_assert(!std::is_trivially_destructible_v<McCompoundTagSret>);
+
+struct McItemStackSret {
+    alignas(8) uint8_t bytes[0x98]{};
+    ~McItemStackSret() noexcept {}
+};
+static_assert(sizeof(McItemStackSret) == 0x98);
+static_assert(!std::is_trivially_destructible_v<McItemStackSret>);
+
+// Returned directly in w0/x1. The resolved block is borrowed from the game.
+struct McTryGetBlockResult {
+    int32_t     state{0};
+    uint32_t    pad{0};
+    void const* block{nullptr};
+};
+static_assert(sizeof(McTryGetBlockResult) == 16 && std::is_trivially_copyable_v<McTryGetBlockResult>);
+
+[[nodiscard]] bool isValidVtable(uintptr_t va, AndroidGameAnchors const& a) noexcept {
+    uintptr_t const ptr = stripTag(va);
+    if (!isSaneAddr(ptr) || ptr % alignof(void*) != 0) return false;
+    return !a.imageSize || (ptr >= stripTag(a.loadBias) && ptr - stripTag(a.loadBias) < a.imageSize);
+}
+
+[[nodiscard]] bool hasPersistentNbtHooks(AndroidGameAnchors const& a) noexcept {
+    return isValidVtable(a.vtableStringByteInput, a) && isValidVtable(a.vtableCompoundTag, a)
+        && isCodePtrInImage(a.nbtIoReadVa, a) && isCodePtrInImage(a.compoundTagDeletingDtorVa, a);
+}
+
+using McDestructor = void (*)(void*);
+using McTagOwner   = std::unique_ptr<void, McDestructor>;
+
+[[nodiscard]] McTagOwner readPersistentTag(AndroidGameAnchors const& a, std::string_view bytes) {
+    auto const destroy = reinterpret_cast<McDestructor>(stripTag(a.compoundTagDeletingDtorVa));
+    if (bytes.empty()) return {nullptr, destroy};
+    McStringByteInput input{reinterpret_cast<void*>(stripTag(a.vtableStringByteInput)), 0, bytes.data(), bytes.size()};
+    using Read     = McCompoundTagSret (*)(McStringByteInput*);
+    auto const tag = reinterpret_cast<Read>(stripTag(a.nbtIoReadVa))(&input);
+    return {tag.ptr, destroy};
+}
+
 // Copies [address, address + bytes) without ever raising. process_vm_readv returns EFAULT for an
 // unmapped page instead of delivering SIGSEGV, which Breakpad would otherwise swallow while leaving
 // the game thread dead. A short or failed read is a miss, never a signal.
@@ -363,6 +428,21 @@ template <typename T>
 template <typename T>
 inline void writeField(void* base, int32_t offset, T const& val) noexcept {
     std::memcpy(static_cast<uint8_t*>(base) + offset, &val, sizeof(T));
+}
+
+[[nodiscard]] uintptr_t
+resolveInstanceVtableFn(void const* obj, int slot, uintptr_t fallbackVa, AndroidGameAnchors const& a) noexcept {
+    if (slot >= 0 && isSanePtr(obj)) {
+        auto const vt = readField<uintptr_t>(obj, 0);
+        if (isSaneAddr(vt)) {
+            auto const fn = readField<uintptr_t>(
+                reinterpret_cast<void const*>(stripTag(vt)),
+                static_cast<size_t>(slot) * sizeof(uintptr_t)
+            );
+            if (isCodePtrInImage(fn, a)) return stripTag(fn);
+        }
+    }
+    return isCodePtrInImage(fallbackVa, a) ? stripTag(fallbackVa) : 0;
 }
 
 [[nodiscard]] void* resolveMinecraftDeleteFn() noexcept {
@@ -2321,8 +2401,8 @@ bool AndroidGameRuntime::popTopScreenIfExpected(std::string_view expected) {
     auto const name = currentTopScreen();
     if (name != expected) return false;
 
-    auto const& a = mDetourAnchors;
-    auto const resolve = [&](int slot, uintptr_t fallback) {
+    auto const& a       = mDetourAnchors;
+    auto const  resolve = [&](int slot, uintptr_t fallback) {
         if (slot >= 0 && slot < a.sceneStackSlotCount) {
             auto const* vt = reinterpret_cast<void const*>(stripTag(a.vtableSceneStack));
             auto const  fn = readField<uintptr_t>(vt, slot * 8);
@@ -2346,7 +2426,7 @@ bool AndroidGameRuntime::popTopScreenIfExpected(std::string_view expected) {
     }
     RawOpaqueVector screens;
     screens.begin = &entry;
-    screens.end   = screens.cap = &entry + 1;
+    screens.end = screens.cap = &entry + 1;
     reinterpret_cast<void (*)(void*, RawOpaqueVector const&)>(pop)(stack, screens);
     return true;
 }
@@ -2365,8 +2445,9 @@ bool AndroidGameRuntime::hasEntity(int64_t uniqueId) const {
 void* AndroidGameRuntime::localBlockSourceOnGameThread() const {
     auto const& a  = mDetourAnchors;
     void* const ci = mClientInstance.load();
-    if (!isOnGameThread() || mStopping.load() || !isInWorld() || isDimensionTransitionScreenVisible()
-        || !isSanePtr(ci) || !isCodePtrInImage(a.ciGetLocalPlayerVa, a)) return nullptr;
+    if (!isOnGameThread() || mStopping.load() || !isInWorld() || isDimensionTransitionScreenVisible() || !isSanePtr(ci)
+        || !isCodePtrInImage(a.ciGetLocalPlayerVa, a))
+        return nullptr;
     void* const player = reinterpret_cast<CiGetLocalPlayerFn>(stripTag(a.ciGetLocalPlayerVa))(ci);
     if (!isSanePtr(player)) return nullptr;
     if (isCodePtrInImage(a.actorGetDimensionBlockSourceVa, a)) {
@@ -2375,11 +2456,12 @@ void* AndroidGameRuntime::localBlockSourceOnGameThread() const {
     }
     int32_t const id = readLocalDimensionId();
     if (id < 0 || !isCodePtrInImage(a.ciGetLevelVa, a) || !isCodePtrInImage(a.clientLevelGetDimensionVa, a)
-        || !isCodePtrInImage(a.dimGetBlockSourceVa, a)) return nullptr;
+        || !isCodePtrInImage(a.dimGetBlockSourceVa, a))
+        return nullptr;
     void* const level = reinterpret_cast<CiPtrFn>(stripTag(a.ciGetLevelVa))(ci);
     if (!isSanePtr(level)) return nullptr;
     using DimensionLookup = RawSharedPtr (*)(void*, int32_t);
-    auto const ref = reinterpret_cast<DimensionLookup>(stripTag(a.clientLevelGetDimensionVa))(level, id);
+    auto const ref        = reinterpret_cast<DimensionLookup>(stripTag(a.clientLevelGetDimensionVa))(level, id);
     if (!isSanePtr(ref.ptr)) return nullptr;
     return reinterpret_cast<CiPtrFn>(stripTag(a.dimGetBlockSourceVa))(ref.ptr);
 }
@@ -2389,9 +2471,155 @@ bool AndroidGameRuntime::hasBlockEntity(int32_t x, int32_t y, int32_t z) const {
     auto const fn = mDetourAnchors.blockSourceGetBlockEntityVa;
     if (!isCodePtrInImage(fn, mDetourAnchors)) return false;
     void* const source = localBlockSourceOnGameThread();
-    struct BlockPos { int32_t x, y, z; } const pos{x, y, z};
+    struct BlockPos {
+        int32_t x, y, z;
+    } const pos{x, y, z};
     using GetBlockEntity = void* (*)(void*, BlockPos const*);
     return isSanePtr(source) && reinterpret_cast<GetBlockEntity>(stripTag(fn))(source, &pos);
+}
+
+bool AndroidGameRuntime::hasPersistentBlockHooks() const noexcept {
+    auto const& a = mDetourAnchors;
+    return !mStopping.load() && a.hasPersistentBlockHooks() && hasPersistentNbtHooks(a)
+        && isValidVtable(a.vtableBlockSource, a) && isCodePtrInImage(a.ciGetLocalPlayerVa, a)
+        && isCodePtrInImage(a.actorGetDimensionBlockSourceVa, a) && isCodePtrInImage(a.tryGetBlockFromNbtVa, a)
+        && isCodePtrInImage(a.blockSourceSetBlockVa, a) && isCodePtrInImage(a.blockSourceSetExtraBlockVa, a);
+}
+
+bool AndroidGameRuntime::hasPersistentItemHooks() const noexcept {
+    auto const& a = mDetourAnchors;
+    return !mStopping.load() && a.hasPersistentItemHooks() && hasPersistentNbtHooks(a)
+        && isValidVtable(a.vtableActor, a) && isValidVtable(a.vtableItemStack, a)
+        && isValidVtable(a.vtableItemStackBase, a) && isCodePtrInImage(a.ciGetLevelVa, a)
+        && isCodePtrInImage(a.levelFetchEntityVa, a) && isCodePtrInImage(a.levelGetRuntimeEntityVa, a)
+        && isCodePtrInImage(a.itemStackBaseLoadVa, a) && isCodePtrInImage(a.itemStackFromTagVa, a)
+        && isCodePtrInImage(a.itemStackDtorVa, a) && isCodePtrInImage(a.actorSetCarriedItemVa, a)
+        && isCodePtrInImage(a.actorSetOffhandSlotVa, a) && isCodePtrInImage(a.actorSetArmorVa, a);
+}
+
+uint32_t
+AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch) {
+    auto const count = static_cast<uint32_t>(batch.entries.size());
+    if (!isOnGameThread() || !hasPersistentBlockHooks()) return count;
+    int32_t const dimension = readLocalDimensionId();
+    if (dimension >= 0 && dimension != batch.dimensionId) return 0;
+    void* const source = localBlockSourceOnGameThread();
+    if (!isSanePtr(source)) return count;
+
+    struct BlockPos {
+        int32_t x, y, z;
+    };
+    using TryGetBlock       = McTryGetBlockResult (*)(void const*, void*);
+    using SetBlock          = bool (*)(void*, BlockPos const*, void const*, int, void*, void const*);
+    using SetExtraBlock     = bool (*)(void*, BlockPos const*, void const*, int);
+    auto const& a           = mDetourAnchors;
+    auto const  tryGetBlock = reinterpret_cast<TryGetBlock>(stripTag(a.tryGetBlockFromNbtVa));
+    auto const  setBlock    = reinterpret_cast<SetBlock>(
+        resolveInstanceVtableFn(source, a.blockSourceSetBlockSlot, a.blockSourceSetBlockVa, a)
+    );
+    auto const setExtraBlock = reinterpret_cast<SetExtraBlock>(
+        resolveInstanceVtableFn(source, a.blockSourceSetExtraBlockSlot, a.blockSourceSetExtraBlockVa, a)
+    );
+    if (!setBlock || !setExtraBlock) return count;
+
+    // W4.9: structure change context, shared by all primary-layer writes in this batch.
+    alignas(16) uint8_t changeCtx[0x40]{};
+    constexpr uint32_t  structure = 0x37;
+    std::memcpy(changeCtx + 0x20, &structure, sizeof(structure));
+    changeCtx[0x24] = 1;
+
+    uint32_t dropped = 0;
+    for (auto const& entry : batch.entries) {
+        try {
+            auto const tag = readPersistentTag(a, entry.blockNbt);
+            if (!tag) {
+                ++dropped;
+                continue;
+            }
+            auto const result = tryGetBlock(tag.get(), nullptr);
+            if (result.state != 2 || !result.block) {
+                ++dropped;
+                continue;
+            }
+            BlockPos const pos{entry.x, entry.y, entry.z};
+            bool const     applied = entry.layer == 0 ? setBlock(source, &pos, result.block, 3, nullptr, changeCtx)
+                                                      : setExtraBlock(source, &pos, result.block, 3);
+            if (!applied) ++dropped;
+        } catch (...) {
+            ++dropped;
+        }
+    }
+    return dropped;
+}
+
+bool AndroidGameRuntime::applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry) {
+    if (!isOnGameThread() || !hasPersistentItemHooks()) return false;
+    auto const& a  = mDetourAnchors;
+    void* const ci = mClientInstance.load();
+    if (!isSanePtr(ci)) return false;
+    void* const level = reinterpret_cast<CiPtrFn>(stripTag(a.ciGetLevelVa))(ci);
+    if (!isSanePtr(level)) return false;
+
+    using core::protocol::kRecordedPlayerRuntimeId;
+    using core::protocol::kRecordedPlayerUniqueId;
+    using FetchEntity      = void* (*)(void*, int64_t, bool);
+    using GetRuntimeEntity = void* (*)(void*, uint64_t, bool);
+    bool const recorded =
+        entry.actorUniqueId == kRecordedPlayerUniqueId || entry.actorRuntimeId == kRecordedPlayerRuntimeId;
+    auto const uniqueId  = recorded ? kRecordedPlayerUniqueId : entry.actorUniqueId;
+    auto const runtimeId = recorded ? kRecordedPlayerRuntimeId : entry.actorRuntimeId;
+    void*      actor     = nullptr;
+    if (uniqueId != 0) {
+        auto const fn = resolveInstanceVtableFn(level, a.levelFetchEntitySlot, a.levelFetchEntityVa, a);
+        if (fn) actor = reinterpret_cast<FetchEntity>(fn)(level, uniqueId, false);
+    }
+    if (!isSanePtr(actor) && runtimeId != 0) {
+        auto const fn = resolveInstanceVtableFn(level, a.levelGetRuntimeEntitySlot, a.levelGetRuntimeEntityVa, a);
+        if (fn) actor = reinterpret_cast<GetRuntimeEntity>(fn)(level, runtimeId, false);
+    }
+    if (!isSanePtr(actor)) return false;
+
+    try {
+        constexpr std::string_view emptyCompound{"\x0a\x00\x00\x00", 4};
+        auto const tag = readPersistentTag(a, entry.wasNonEmpty ? std::string_view{entry.itemNbt} : emptyCompound);
+        if (!tag) return false;
+
+        using FromTag = McItemStackSret (*)(void const*);
+        auto item     = reinterpret_cast<FromTag>(stripTag(a.itemStackFromTagVa))(tag.get());
+        // D1 destroys the game object but leaves the caller-owned sret storage in place.
+        std::unique_ptr<void, McDestructor> const destroyItem{
+            item.bytes,
+            reinterpret_cast<McDestructor>(stripTag(a.itemStackDtorVa))
+        };
+        if (entry.wasNonEmpty) {
+            void const* itemPtr = nullptr;
+            std::memcpy(&itemPtr, item.bytes + 0x08, sizeof(itemPtr));
+            if (item.bytes[0x23] == 0 || (!itemPtr && item.bytes[0x22] == 0)) return false;
+        }
+
+        using Slot     = core::format::PersistentItemSlotKind;
+        using SetHand  = void (*)(void*, void const*);
+        using SetArmor = void (*)(void*, int, void const*);
+        if (entry.slot == Slot::MainHand) {
+            auto const fn = resolveInstanceVtableFn(actor, a.actorSetCarriedItemSlot, a.actorSetCarriedItemVa, a);
+            if (!fn) return false;
+            reinterpret_cast<SetHand>(fn)(actor, item.bytes);
+        } else if (entry.slot == Slot::Offhand) {
+            auto const fn = resolveInstanceVtableFn(actor, a.actorSetOffhandSlotSlot, a.actorSetOffhandSlotVa, a);
+            if (!fn) return false;
+            reinterpret_cast<SetHand>(fn)(actor, item.bytes);
+        } else if (entry.slot >= Slot::ArmorHead && entry.slot <= Slot::ArmorBody) {
+            int const  slot = static_cast<int>(entry.slot) - static_cast<int>(Slot::ArmorHead);
+            auto const fn   = resolveInstanceVtableFn(actor, a.actorSetArmorSlot, a.actorSetArmorVa, a);
+            if (!fn) return false;
+            reinterpret_cast<SetArmor>(fn)(actor, slot, item.bytes);
+        } else {
+            return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 bool AndroidGameRuntime::hasBlockRaycastHooks() const noexcept {
@@ -2401,16 +2629,27 @@ bool AndroidGameRuntime::hasBlockRaycastHooks() const noexcept {
 std::optional<float> AndroidGameRuntime::clipDistanceOnGameThread(CameraRay const& ray) const {
     auto const& a = mDetourAnchors;
     if (!hasBlockRaycastHooks() || !isCodePtrInImage(a.blockSourceClipVa, a)
-        || !isCodePtrInImage(a.hitResultWeakRefReleaseVa, a)) return std::nullopt;
+        || !isCodePtrInImage(a.hitResultWeakRefReleaseVa, a))
+        return std::nullopt;
     void* const source = localBlockSourceOnGameThread();
     if (!isSanePtr(source)) return std::nullopt;
 
-    float const distance = rayDistance(ray.anchor, ray.target);
-    int const   maxDist  = static_cast<int>(std::ceil(distance)) + 1;
-    constexpr int collisionForCamera = 2;
+    float const            distance           = rayDistance(ray.anchor, ray.target);
+    int const              maxDist            = static_cast<int>(std::ceil(distance)) + 1;
+    constexpr int          collisionForCamera = 2;
     McLibcxxFunction const shouldCheckBlock{};
-    auto const result = reinterpret_cast<ClipFn>(stripTag(a.blockSourceClipVa))(
-        source, ray.anchor, ray.target, false, collisionForCamera, maxDist, false, false, nullptr, shouldCheckBlock, false
+    auto const             result = reinterpret_cast<ClipFn>(stripTag(a.blockSourceClipVa))(
+        source,
+        ray.anchor,
+        ray.target,
+        false,
+        collisionForCamera,
+        maxDist,
+        false,
+        false,
+        nullptr,
+        shouldCheckBlock,
+        false
     );
     // W4.13: even a miss can carry a weak control block.
     if (void* const weakCtrl = readField<void*>(result.hit, 0x40)) {
@@ -2434,20 +2673,20 @@ void AndroidGameRuntime::processPendingCameraRay() {
         ray.swap(mPendingRay);
     }
     if (!ray) return;
-    auto const clipped = clipDistanceOnGameThread(*ray);
+    auto const      clipped = clipDistanceOnGameThread(*ray);
     std::lock_guard lock(mRayMutex);
     mCachedRay          = *ray;
     mCachedClipDistance = clipped;
     mCachedRayTime      = std::chrono::steady_clock::now();
 }
 
-std::optional<ports::RuntimeVec3> AndroidGameRuntime::clipCameraRay(
-    ports::RuntimeVec3 anchor, ports::RuntimeVec3 target
-) const {
+std::optional<ports::RuntimeVec3>
+AndroidGameRuntime::clipCameraRay(ports::RuntimeVec3 anchor, ports::RuntimeVec3 target) const {
     if (!hasBlockRaycastHooks()) return std::nullopt;
     float const distance = rayDistance(anchor, target);
     if (!std::isfinite(distance) || distance <= 1e-4f || distance >= static_cast<float>(std::numeric_limits<int>::max())
-        || !isInWorld() || isDimensionTransitionScreenVisible()) return target;
+        || !isInWorld() || isDimensionTransitionScreenVisible())
+        return target;
     CameraRay const      ray{anchor, target};
     std::optional<float> clipped;
     if (isOnGameThread()) {
@@ -4773,13 +5012,13 @@ bool AndroidGameRuntime::syncMcUpdateGraphicsHookLocked() {
     std::lock_guard lifecycleLock(mLifecycleMutex);
     return mInitialized && mHookOwner && !mStopping.load()
         && installDetour(
-            mDetourAnchors.mcUpdateGraphicsVa,
-            mDetourAnchors,
-            reinterpret_cast<pl::memory::FuncPtr>(&mcUpdateGraphicsDetour),
-            mOrigMcUpdateGraphics,
-            mHookOwner->mcUpdateGraphicsHook,
-            mMcUpdateGraphicsHooked,
-            "MinecraftGame::updateGraphics"
+               mDetourAnchors.mcUpdateGraphicsVa,
+               mDetourAnchors,
+               reinterpret_cast<pl::memory::FuncPtr>(&mcUpdateGraphicsDetour),
+               mOrigMcUpdateGraphics,
+               mHookOwner->mcUpdateGraphicsHook,
+               mMcUpdateGraphicsHooked,
+               "MinecraftGame::updateGraphics"
         );
 #else
     return false;
@@ -4897,7 +5136,8 @@ bool AndroidGameRuntime::setExportClockHooksEnabled(bool enable) {
 }
 
 bool AndroidGameRuntime::isExportClockHooksInstalled() const noexcept {
-    return mExportClockHooked.load(std::memory_order_acquire) && mMcUpdateGraphicsHooked.load(std::memory_order_acquire);
+    return mExportClockHooked.load(std::memory_order_acquire)
+        && mMcUpdateGraphicsHooked.load(std::memory_order_acquire);
 }
 
 bool AndroidGameRuntime::beginOfflineTickGate() {
@@ -5068,7 +5308,7 @@ void AndroidGameRuntime::onMcUpdateGraphics(void* mg, void const* ci, void const
             provider = mSeekFreezeInputProvider;
             pump     = mSeekFreezePump;
         }
-        auto const inputs = provider ? provider() : core::replay::SeekFreezeInputs{};
+        auto const                         inputs = provider ? provider() : core::replay::SeekFreezeInputs{};
         core::replay::SeekFreezeStepResult step;
         {
             std::lock_guard lock(mSeekFreezeMutex);
@@ -5079,8 +5319,12 @@ void AndroidGameRuntime::onMcUpdateGraphics(void* mg, void const* ci, void const
         if (step.beganFreeze) ports::logInfo("AndroidGameRuntime: seek freeze begin");
         if (step.endedFreeze) {
             auto const& end = *step.endedFreeze;
-            ports::logInfo("AndroidGameRuntime: seek freeze end reason={} skipped={} duration={}ms",
-                           core::replay::seekFreezeEndReasonName(end.reason), end.skippedFrames, end.durationMs);
+            ports::logInfo(
+                "AndroidGameRuntime: seek freeze end reason={} skipped={} duration={}ms",
+                core::replay::seekFreezeEndReasonName(end.reason),
+                end.skippedFrames,
+                end.durationMs
+            );
             if (end.reason == core::replay::SeekFreezeEndReason::Timeout) {
                 ports::logWarn("AndroidGameRuntime: seek freeze timeout; resuming graphics");
             }

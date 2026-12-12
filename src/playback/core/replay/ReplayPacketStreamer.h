@@ -113,6 +113,7 @@ public:
     // Telemetry and state queries
     [[nodiscard]] std::size_t                                pendingNormalCount() const noexcept;
     [[nodiscard]] std::size_t                                pendingSubChunkCount() const noexcept;
+    [[nodiscard]] bool                                       isSettled() const noexcept;
     [[nodiscard]] std::size_t                                deferredSnapshotSubChunkCount() const noexcept;
     [[nodiscard]] std::size_t                                indexedSubChunkCount() const noexcept;
     [[nodiscard]] int                                        subChunkWaveCount() const noexcept;

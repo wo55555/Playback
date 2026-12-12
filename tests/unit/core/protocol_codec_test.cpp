@@ -1,3 +1,4 @@
+#include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
@@ -683,6 +684,55 @@ TEST(BedrockWireCodecTest, SkipsUnknownGameRuleTypeAndWritesExactCount) {
 }
 
 // --- SubChunk codec tests ---
+
+TEST(SubChunkCodecTest, PersistentColumnUsesTargetLevelChunkLayoutWithoutEmptySubChunkPacket) {
+    format::PersistentChunkColumn const
+        column{.chunkX = -65, .chunkZ = 130, .dimensionId = 2, .biomesAndBorders = std::string("a\0b", 3)};
+    // Zigzag X/Z/dimension, zero count, present limit -1, cache off, empty metadata, length-prefixed biomes.
+    std::string const sevenFields(
+        "\x81\x01\x84\x02\x04\x00\x01\x01\x00\x00\x03"
+        "a\0b",
+        14
+    );
+    auto const legacy = encodePersistentChunkPackets(column, false);
+    auto const modern = encodePersistentChunkPackets(column, true);
+    EXPECT_EQ(legacy.levelChunkPayload, sevenFields);
+    EXPECT_EQ(modern.levelChunkPayload, sevenFields + '\0');
+    EXPECT_TRUE(legacy.subChunkPayload.empty());
+    EXPECT_TRUE(modern.subChunkPayload.empty());
+}
+
+TEST(SubChunkCodecTest, PersistentEntriesPreserveOffsetsAirAndHeightMapRows) {
+    std::string heights;
+    for (int i = 0; i < 256; ++i) heights.push_back(static_cast<char>(i));
+    format::PersistentChunkColumn const column{
+        .chunkX           = -33,
+        .chunkZ           = 8,
+        .dimensionId      = 1,
+        .minimumSubChunkY = -4,
+        .subChunks        = {
+                             {.offsetX = 1, .offsetY = -1, .offsetZ = 2, .serializedSubChunk = std::string("s\0", 2)},
+                             {.offsetY = 4, .offsetZ = -3, .allAir = true},
+                             {.offsetX = -2, .offsetY = 7, .serializedSubChunk = "m", .heightMapType = 1, .heightMapBytes = heights},
+                             },
+    };
+    auto const                        packets = encodePersistentChunkPackets(column, true);
+    std::vector<IndexedSubChunkEntry> entries;
+    ASSERT_TRUE(parseSubChunkPacketEntries(packets.subChunkPayload, entries));
+    ASSERT_EQ(entries.size(), 3u);
+    EXPECT_TRUE((entries[0].coord == SubChunkCoord{1, -32, -5, 10}));
+    EXPECT_TRUE((entries[1].coord == SubChunkCoord{1, -33, 0, 5}));
+    EXPECT_TRUE((entries[2].coord == SubChunkCoord{1, -35, 3, 8}));
+    EXPECT_EQ(entries[0].rawTailAfterOffset, std::string("\x01\x01\x02s\0\0\0\0\0\0", 10));
+    EXPECT_EQ(entries[1].rawTailAfterOffset, std::string("\x06\0\0\0\0\0\0", 7));
+    std::string mappedTail("\x01\x01\x01m\x01\x01", 6);
+    for (std::size_t row = 0; row < 16; ++row) {
+        mappedTail.push_back('\x10');
+        mappedTail.append(heights, row * 16, 16);
+    }
+    mappedTail.append(3, '\0'); // No render height map or blob ID.
+    EXPECT_EQ(entries[2].rawTailAfterOffset, mappedTail);
+}
 
 TEST(SubChunkCodecTest, ParsesSubChunkPacketEntriesAndRejectsTruncated) {
     SyntheticSubChunkPacket const     subPkt = buildSyntheticSubChunkPacket();
