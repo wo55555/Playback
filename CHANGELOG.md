@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.4-mc26.20] - 2026-12-13
+
 ### Added
 
 - Added a World page to the editor inspector that lists the replay's players and entities with search and category filters, lets you hide or show each one individually or show them all again at once, and provides a render filter for players, spectators, hostile mobs, passive mobs, item drops, XP orbs, projectiles, other entities, and particles; hidden entities and filters are saved with the project, can be undone, and apply to both replay preview and export.
@@ -477,7 +479,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   > **This is the first public test release. Replay files and behavior may change before `1.0.0`.**
   > **Playback currently targets Windows x64 and the LeviLamina `26.10.*` client runtime.**
 
-[Unreleased]: https://github.com/wo55555/Playback/compare/v0.4.3-mc26.20...HEAD
+[Unreleased]: https://github.com/wo55555/Playback/compare/v0.4.4-mc26.20...HEAD
+[0.4.4-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.3-mc26.20...v0.4.4-mc26.20
 [0.4.3-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.2-mc26.20...v0.4.3-mc26.20
 [0.4.2-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.1-mc26.20...v0.4.2-mc26.20
 [0.4.1-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.0-mc26.20...v0.4.1-mc26.20

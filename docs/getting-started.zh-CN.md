@@ -8,11 +8,11 @@ Playback 是面向 Windows x64 的 LeviLamina 纯客户端模组。安装时必�
 
 | Minecraft / LeviLamina | Playback 版本                                                                       |
 | ---------------------- | ----------------------------------------------------------------------------------- |
-| `26.10.*`              | [`v0.4.3-mc26.10`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.10) |
-| `26.20.*`              | [`v0.4.3-mc26.20`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.20) |
-| `26.40.*`              | [`v0.4.3-mc26.40`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.40) |
-| `26.51.*`              | [`v0.4.3-mc26.50`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.50) |
-| `>=26.60.10 <26.61.0`  | [`v0.4.3-mc26.60`](https://github.com/wo55555/Playback/releases/tag/v0.4.3-mc26.60) |
+| `26.10.*`              | [`v0.4.4-mc26.10`](https://github.com/wo55555/Playback/releases/tag/v0.4.4-mc26.10) |
+| `26.20.*`              | [`v0.4.4-mc26.20`](https://github.com/wo55555/Playback/releases/tag/v0.4.4-mc26.20) |
+| `26.40.*`              | [`v0.4.4-mc26.40`](https://github.com/wo55555/Playback/releases/tag/v0.4.4-mc26.40) |
+| `26.51.*`              | [`v0.4.4-mc26.50`](https://github.com/wo55555/Playback/releases/tag/v0.4.4-mc26.50) |
+| `>=26.60.10 <26.61.0`  | [`v0.4.4-mc26.60`](https://github.com/wo55555/Playback/releases/tag/v0.4.4-mc26.60) |
 
 上表五条发行线均为预发布版本，请仅安装与当前实例匹配的版本。`mc26.50` 对应 Minecraft 26.51；`mc26.60` 构建要求 Minecraft `1.26.60.5` 与 LeviLamina `>=26.60.10 <26.61.0`。26.40 的依赖范围为 `>=26.40.5 <26.50.0`。
 
@@ -23,7 +23,7 @@ Playback 是面向 Windows x64 的 LeviLamina 纯客户端模组。安装时必�
 > 日常使用建议选择原版标准／精美画质。光线追踪和灵动视效（Vibrant Visuals）已进行针对性的导出测试，但仍属实验性路径。部分导出的规则网格／抖动图案，以及偶发的原生维度加载警告仍在调查中。
 
 > [!CAUTION]
-> `v0.4.3` 在各发行线上仍是预发布版本。早于 `v0.4.0` 的录像不再支持，必须重新录制；程序可能无法识别旧归档的不兼容性。相机切换轨道已移除，旧编辑器工程中的切换轨道数据会被丢弃。升级前请备份录像和工程，不提供迁移功能。
+> `v0.4.4` 在各发行线上仍是预发布版本。早于 `v0.4.0` 的录像不再支持，必须重新录制；程序可能无法识别旧归档的不兼容性。相机切换轨道已移除，旧编辑器工程中的切换轨道数据会被丢弃。升级前请备份录像和工程，不提供迁移功能。
 
 ## 使用 LeviLauncher 和 Lip 安装
 
@@ -67,19 +67,19 @@ Playback 是面向 Windows x64 的 LeviLamina 纯客户端模组。安装时必�
 
 ```powershell
 # Minecraft / LeviLamina 26.10
-lip install github.com/wo55555/Playback@0.4.3-mc26.10#client
+lip install github.com/wo55555/Playback@0.4.4-mc26.10#client
 
 # Minecraft / LeviLamina 26.20
-lip install github.com/wo55555/Playback@0.4.3-mc26.20#client
+lip install github.com/wo55555/Playback@0.4.4-mc26.20#client
 
 # Minecraft / LeviLamina 26.40
-lip install github.com/wo55555/Playback@0.4.3-mc26.40#client
+lip install github.com/wo55555/Playback@0.4.4-mc26.40#client
 
 # Minecraft / LeviLamina 26.51
-lip install github.com/wo55555/Playback@0.4.3-mc26.50#client
+lip install github.com/wo55555/Playback@0.4.4-mc26.50#client
 
 # Minecraft 1.26.60.5 / LeviLamina >=26.60.10 <26.61.0
-lip install github.com/wo55555/Playback@0.4.3-mc26.60#client
+lip install github.com/wo55555/Playback@0.4.4-mc26.60#client
 ```
 
 > [!NOTE]
@@ -125,6 +125,8 @@ record stop
 
 检查器的“预览”页可选择显示聊天、Boss 栏、标题、计分板、动作栏和快捷栏，默认仅开启快捷栏。这些选择同样应用于导出，但导出时的“隐藏 HUD”可隐藏整个 HUD。已录制的容器与服务器表单仅在第一人称跟随录制者时预览。跳转会恢复目标时刻录制的开关状态，切换离开该视角会关闭预览。
 
+检查器的“世界”页可开关“玩家名称标签”和“生物名称标签”，也可单独隐藏实体或按类别过滤，预览和导出均生效。在主世界使用原版渲染器时，可将“天空”设为“原版”或“纯色”。
+
 预览的“静音”“音量”和“暂停时静音”随编辑器布局保存，不改变导出音频。“暂停时静音”默认开启，抑制暂停或跳转期间触发的世界音效，不会修改录像本身。
 
 ## 快捷键
@@ -159,21 +161,20 @@ record stop
 
 ## 实验性视频导出
 
-在回放编辑器中打开**文件 > 导出…**。设置分为四页，导出按钮始终可见；窗口较矮时先隐藏摘要，再让设置页滚动：
+按 `Ctrl+E` 打开检查器的“导出”页，可选择内置预设，也可保存自己的预设。建议用 `I` 和 `O` 标记一小段区间，先以 30 FPS、1x SSAA 试导。
 
-- **常规**：输出名称和目录、MP4 或 PNG 序列、帧率、起止 tick。名称直接用作文件名，重名时自动加编号。建议通过播放头按钮或时间线 I/O 快捷键设置短区间，以 30 FPS 先试导再导出长片段。
-- **视频**：输出分辨率、SSAA、预热帧、“隐藏 HUD”、MP4 编码速度和 CRF。建议从 1x SSAA 开始，切换维度后会重新预热。
-- **音频**：开启或关闭游戏音频，选择单声道或立体声，MP4 可选 AAC（默认）、Opus 或 FLAC。AAC 与 Opus 提供 128/192/256/320 kbps，FLAC 为无损编码、不设置码率。PNG 序列启用音频时附带未压缩的 `.audio.wav`。部分播放器不支持 MP4 中的 Opus 或 FLAC，追求兼容性时请选择 AAC。
+- **输出**：可选 MP4、MKV、MOV、WebM、GIF 或 PNG 序列。默认输出目录为 `mods/playback/exports`，重名时自动加编号。
+- **视频**：内置的 FFmpeg 8.1.2 支持 H.264、H.265、AV1、VP9 和 ProRes。硬件编码取决于显卡和驱动，不可用的选项会置灰并说明原因。
+- **背景**：如需导出透明天空，请选择 PNG 序列、ProRes 4444 或 VP9 WebM，并开启透明背景。仅限在主世界使用原版渲染器，且相机不能位于水下。
+- **音频**：游戏音频可选单声道或立体声。导出 MP4 时建议选择 AAC，兼容性更好。GIF 和 PNG 序列启用音频时会单独保存 `.audio.wav` 文件。
 - **高级**：额外渲染次数（默认 0）。额外渲染会为每个输出帧增加不保存结果的渲染轮次，帮助时间累积效果收敛，但每轮都会增加完整渲染开销。客户端 tick 会自动加速推进，不再提供独立的“加速客户端”开关。
 
-输入的数值立即生效，并限制在允许范围内。开始前请核对摘要。预览音量和静音独立于所有导出音频设置。
+开始前请核对预估信息。导出器根据回放时间逐帧渲染，而不是实时录屏。可在进度面板中暂停或继续导出。
 
-实验性导出器根据回放时间逐帧渲染，而不是实时录屏。MP4 使用模组内置的 FFmpeg/libx264；如果 FFmpeg 无法启动，仍可使用 PNG 序列。默认输出目录为 `mods/playback/exports`。
-
-| 渲染后端 | 格式                | SSAA       |
-| -------- | ------------------- | ---------- |
-| D3D12    | H.264 MP4、PNG 序列 | 1x、2x、4x |
-| D3D11    | H.264 MP4、PNG 序列 | 1x         |
+| 渲染后端 | SSAA       |
+| -------- | ---------- |
+| D3D12    | 1x、2x、4x |
+| D3D11    | 1x         |
 
 > [!IMPORTANT]
 > 所有后端的视频导出都仍是实验性功能；上表仅描述采集能力，不是稳定性保证。建议使用原版标准／精美画质，并先导出短片段。相机所在区域必须存在于录像中，无法重建未录制的地形。跨维度加载、回放状态准备、UI 稳定和渲染器预热都有超时限制，录像数据缺失仍可能导致目标场景无法渲染。遇到规则网格／抖动图案或加载警告时请保留日志。
