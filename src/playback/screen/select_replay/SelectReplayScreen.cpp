@@ -14,6 +14,7 @@
 #include "playback/ui/component/Selection.h"
 #include "playback/utils/PathUtils.h"
 #include "playback/utils/ShellUtils.h"
+#include "playback/utils/TimeUtils.h"
 
 #include "imgui.h"
 
@@ -223,13 +224,8 @@ applyFloatingPanelLayout(core::ui::ListLayoutSolution& solution, core::ui::UiMet
     auto const sysTime = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
         time - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now()
     );
-    std::time_t const t = std::chrono::system_clock::to_time_t(sysTime);
-    std::tm           tm{};
-#if defined(_WIN32)
-    localtime_s(&tm, &t);
-#else
-    localtime_r(&t, &tm);
-#endif
+    std::time_t const    t  = std::chrono::system_clock::to_time_t(sysTime);
+    std::tm const        tm = playback::utils::localTime(t);
     std::array<char, 64> buf{};
     std::strftime(buf.data(), buf.size(), compact ? "%m-%d %H:%M" : "%Y-%m-%d %H:%M", &tm);
     return buf.data();

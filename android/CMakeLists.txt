@@ -649,6 +649,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/unit/exporting/offline_render_boundary_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/exporting/replay_export_driver_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/exporting/replay_export_service_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/exporting/software_offline_render_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/keyframe/keyframe_evaluators_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/keyframe/third_person_pull_back_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/ports/replay_session_defaults_test.cpp"

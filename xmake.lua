@@ -695,6 +695,7 @@ local playback_unit_test_files = {
     "tests/unit/exporting/offline_render_boundary_test.cpp",
     "tests/unit/exporting/replay_export_driver_test.cpp",
     "tests/unit/exporting/replay_export_service_test.cpp",
+    "tests/unit/exporting/software_offline_render_test.cpp",
     "tests/unit/keyframe/keyframe_evaluators_test.cpp",
     "tests/unit/keyframe/third_person_pull_back_test.cpp",
     "tests/unit/ports/replay_session_defaults_test.cpp",
