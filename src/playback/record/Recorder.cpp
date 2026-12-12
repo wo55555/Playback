@@ -284,8 +284,7 @@ void Recorder::resetBackendCaches(bool startingNewRecording) {
     discardRotationSnapshot();
     resetChunkSnapshot();
     resetSnapshotColumnCache();
-    mLastEntityMovements.clear();
-    mCurrentEntityMovements.clear();
+    mEntityMovementTracker.clear();
     if (startingNewRecording) {
         mRecordedLocalPlayerId        = RecordedPlayerUniqueId;
         mRecordedLocalPlayerRuntimeId = detail::RecordedPlayerRuntimeId;

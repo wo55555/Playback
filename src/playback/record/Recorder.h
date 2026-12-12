@@ -7,6 +7,7 @@
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/ConfigurationPacketStore.h"
+#include "playback/core/recording/EntityMovementTracker.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/io/ReplayResourcePacks.h"
@@ -26,7 +27,6 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -230,18 +230,7 @@ private:
     mutable std::mutex                                        mPendingGamePacketsMutex;
     std::unordered_map<int32_t, std::unordered_set<ChunkPos>> mPendingPortableChunks;
     std::mutex                                                mPendingPortableChunksMutex;
-    // Position, pitch, yaw, head yaw, body yaw, in the order move_entities action writes them.
-    struct EntityMovementState {
-        std::array<float, 7> values{};
-        bool                 onGround{};
-
-        // Bitwise, so NaN and signed zero behave like the serialized bytes they replace.
-        [[nodiscard]] bool sameAs(EntityMovementState const& other) const {
-            return onGround == other.onGround && std::memcmp(values.data(), other.values.data(), sizeof(values)) == 0;
-        }
-    };
-    std::unordered_map<ActorUniqueID, EntityMovementState> mLastEntityMovements;
-    std::unordered_map<ActorUniqueID, EntityMovementState> mCurrentEntityMovements;
+    core::recording::EntityMovementTracker                    mEntityMovementTracker;
     std::optional<ActorUniqueID>                           mRecordedLocalPlayerId;
     std::optional<ActorRuntimeID>                          mRecordedLocalPlayerRuntimeId;
     std::optional<mce::UUID>                               mRecordedLocalPlayerUuid;

@@ -57,6 +57,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -251,8 +252,7 @@ ports::RecordingViewRotation Recorder::readLocalViewRotation() const {
 }
 
 void Recorder::clearTickStateCaches() {
-    mLastEntityMovements.clear();
-    mCurrentEntityMovements.clear();
+    mEntityMovementTracker.clear();
     mLastLocalPlayerDataPacket.reset();
     mLocalPlayerDataScratch.clear();
     mLastLocalPlayerEquipmentPacket.reset();
@@ -282,46 +282,35 @@ void Recorder::collectTickStateDelta(ports::RecordingTickDelta& out) {
 
     // Entity movement samples (recorded local player + live actors).
     {
-        // Reuse last tick's buckets instead of rebuilding the map every tick.
-        auto& current = mCurrentEntityMovements;
-        current.clear();
         auto&      level     = localPlayer->getLevel();
         auto const dimension = localPlayer->getDimensionId();
         auto       actors    = level.getRuntimeActorList();
-        current.reserve(actors.size() + 1);
+
+        std::vector<core::format::EntityMoveSample> samples;
+        samples.reserve(actors.size() + 1);
+        std::unordered_set<int64_t> seenIds;
+        seenIds.reserve(actors.size() + 1);
 
         auto const recordActor = [&](Actor const* actor) {
             if (actor == localPlayer && !mRecordedLocalPlayerId) return;
 
-            auto const          transform = detail::readLiveActorTransform(*actor);
-            EntityMovementState state;
-            state.values = {
-                transform.position.x,
-                transform.position.y,
-                transform.position.z,
-                transform.rotation.x,
-                transform.rotation.y,
-                transform.headYaw,
-                transform.bodyYaw,
-            };
-            state.onGround = actor->isOnGround();
+            auto const id = actor == localPlayer ? *mRecordedLocalPlayerId : actor->getOrCreateUniqueID();
+            if (!seenIds.insert(id.rawID).second) return;
 
-            auto const id       = actor == localPlayer ? *mRecordedLocalPlayerId : actor->getOrCreateUniqueID();
-            auto       it       = current.emplace(id, state).first;
-            auto       previous = mLastEntityMovements.find(id);
-            if (previous == mLastEntityMovements.end() || !previous->second.sameAs(it->second)) {
-                core::format::EntityMoveSample sample;
-                sample.actorUniqueId = id.rawID;
-                sample.x             = it->second.values[0];
-                sample.y             = it->second.values[1];
-                sample.z             = it->second.values[2];
-                sample.pitch         = it->second.values[3];
-                sample.yaw           = it->second.values[4];
-                sample.headYaw       = it->second.values[5];
-                sample.bodyYaw       = it->second.values[6];
-                sample.onGround      = it->second.onGround;
-                out.entityMoves.push_back(sample);
-            }
+            auto const transform = detail::readLiveActorTransform(*actor);
+            samples.push_back(
+                core::format::EntityMoveSample{
+                    .actorUniqueId = id.rawID,
+                    .x             = transform.position.x,
+                    .y             = transform.position.y,
+                    .z             = transform.position.z,
+                    .pitch         = transform.rotation.x,
+                    .yaw           = transform.rotation.y,
+                    .headYaw       = transform.headYaw,
+                    .bodyYaw       = transform.bodyYaw,
+                    .onGround      = actor->isOnGround(),
+                }
+            );
         };
 
         // Keep the recording player's position through death and respawn, independently of the runtime actor list.
@@ -337,11 +326,11 @@ void Recorder::collectTickStateDelta(ports::RecordingTickDelta& out) {
         // allocates a colliding runtime ID and erases that key on despawn.
         level.forEachPlayer([&](Player& player) {
             if (&player == localPlayer || !player.isAlive() || player.getDimensionId() != dimension) return true;
-            if (current.contains(player.getOrCreateUniqueID())) return true;
             recordActor(&player);
             return true;
         });
-        mLastEntityMovements.swap(current);
+
+        out.entityMoves = mEntityMovementTracker.filterChanged(samples);
     }
 
     // Local camera sample.
