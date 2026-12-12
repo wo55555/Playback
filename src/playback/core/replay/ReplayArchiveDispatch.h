@@ -96,12 +96,13 @@ private:
     [[nodiscard]] bool dispatchSnapshot(int chunkIndex, ports::IReplayBackend& backend, std::string* error);
     void dispatchTickBatch(format::ReplayTickBatch const& batch, ports::IReplayBackend& backend, bool bulkSeek);
     void dispatchPacket(format::ReplayPacketEvent const& pkt, ports::IReplayBackend& backend);
-    void dispatchModDataBatch(
-        std::span<format::ModChannelDictEntry const> dict,
-        std::span<format::ModDataEntry const>        baselines,
-        std::span<format::ModDataEntry const>        records,
-        ports::IReplayBackend&                       backend
-    );
+    void               dispatchModDataBatch(
+                      std::span<format::ModChannelDictEntry const> dict,
+                      std::span<format::ModDataEntry const>        baselines,
+                      std::span<format::ModDataEntry const>        records,
+                      int64_t                                      tick,
+                      ports::IReplayBackend&                       backend
+                  );
     [[nodiscard]] bool stepAndFlushBulkSeek(int steps, ports::IReplayBackend& backend, std::string* error);
     void               applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept;
     void               applyTickPose(format::ReplayTickBatch const& batch);

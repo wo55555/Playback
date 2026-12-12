@@ -64,11 +64,12 @@ void setOptionalError(std::string* error, std::string message) {
     return std::isfinite(dist) ? dist : 0.0f;
 }
 
-[[nodiscard]] ports::ReplayModRecordEvent toBackendModEvent(RoutedModRecord routed, bool isBaseline) {
+[[nodiscard]] ports::ReplayModRecordEvent toBackendModEvent(RoutedModRecord routed, int64_t tick, bool isBaseline) {
     return ports::ReplayModRecordEvent{
         .channelName    = std::move(routed.channelName),
         .kind           = routed.kind,
         .version        = routed.version,
+        .tick           = tick,
         .actorRuntimeId = routed.actorRuntimeId,
         .isLocalPlayer  = routed.isLocalPlayer,
         .isBaseline     = isBaseline,
@@ -365,7 +366,7 @@ bool ReplayArchiveDispatch::dispatchSnapshot(int chunkIndex, ports::IReplayBacke
         dispatchPacket(pkt, backend);
     }
 
-    dispatchModDataBatch(snap.modChannelDict, snap.modStateBaselines, {}, backend);
+    dispatchModDataBatch(snap.modChannelDict, snap.modStateBaselines, {}, static_cast<int64_t>(mCurrentTick), backend);
 
     for (auto const& chunkPayload : snap.persistentChunks) {
         backend.applyPersistentChunk(chunkPayload);
@@ -461,7 +462,13 @@ void ReplayArchiveDispatch::dispatchTickBatch(
     if (batch.resetModChannelDict) {
         mModRouter.resetChunkDictionary();
     }
-    dispatchModDataBatch(batch.modChannelDict, batch.modStateBaselines, batch.modData, backend);
+    dispatchModDataBatch(
+        batch.modChannelDict,
+        batch.modStateBaselines,
+        batch.modData,
+        static_cast<int64_t>(batch.tickIndex),
+        backend
+    );
 
     for (auto const& chunkPayload : batch.persistentChunks) {
         backend.applyPersistentChunk(chunkPayload);
@@ -526,6 +533,7 @@ void ReplayArchiveDispatch::dispatchModDataBatch(
     std::span<format::ModChannelDictEntry const> dict,
     std::span<format::ModDataEntry const>        baselines,
     std::span<format::ModDataEntry const>        records,
+    int64_t                                      tick,
     ports::IReplayBackend&                       backend
 ) {
     for (auto const& entry : dict) {
@@ -537,12 +545,12 @@ void ReplayArchiveDispatch::dispatchModDataBatch(
     );
     for (auto const& baseline : baselines) {
         if (auto routed = mModRouter.resolveBaseline(baseline, localActorRuntimeId)) {
-            backend.onModData(toBackendModEvent(std::move(*routed), true));
+            backend.onModData(toBackendModEvent(std::move(*routed), tick, true));
         }
     }
     for (auto const& modEntry : records) {
         if (auto routed = mModRouter.resolveRecord(modEntry, localActorRuntimeId)) {
-            backend.onModData(toBackendModEvent(std::move(*routed), false));
+            backend.onModData(toBackendModEvent(std::move(*routed), tick, false));
         }
     }
 }

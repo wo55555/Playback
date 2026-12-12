@@ -66,6 +66,7 @@ struct ReplayModRecordEvent {
     std::string          channelName;
     uint32_t             kind{};
     uint32_t             version{};
+    int64_t              tick{0};
     int64_t              actorRuntimeId{};
     bool                 isLocalPlayer{false};
     bool                 isBaseline{false};

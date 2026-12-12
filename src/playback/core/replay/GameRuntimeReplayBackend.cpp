@@ -321,7 +321,7 @@ void GameRuntimeReplayBackend::onModData(ports::ReplayModRecordEvent const& even
         event.channelName,
         event.kind,
         event.version,
-        static_cast<int64_t>(mCurrentTick),
+        event.tick,
         event.actorRuntimeId,
         flags,
         event.payload
