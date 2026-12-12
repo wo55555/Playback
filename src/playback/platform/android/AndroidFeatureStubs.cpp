@@ -1,4 +1,5 @@
 #include "playback/editor/graphics/CameraRenderHooks.h"
+#include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/screen/RecordControlsHooks.h"
@@ -35,6 +36,16 @@ std::optional<RenderCameraProjection> currentRenderCameraProjection() {
 void useSubmittedCameraProjection(bgfx::Frame const* frame) {
     (void)frame;
     platform::android::AndroidGameRuntime::instance().useSubmittedCameraProjection();
+}
+
+// --- SeekFreezeHooks.h ---
+
+bool hookSeekFreeze(bool enable) {
+    return platform::android::AndroidGameRuntime::instance().setSeekFreezeEnabled(enable);
+}
+
+bool isSeekDisplayFrozen() noexcept {
+    return platform::android::AndroidGameRuntime::instance().isSeekDisplayFrozen();
 }
 
 } // namespace playback::editor::graphics

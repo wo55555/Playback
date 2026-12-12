@@ -2,6 +2,7 @@
 
 #include "playback/core/camera/CameraProjectionQueue.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
+#include "playback/core/replay/SeekFreezeController.h"
 #include "playback/core/runtime/OfflineTickGate.h"
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
@@ -14,6 +15,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -106,6 +108,8 @@ public:
     using PacketRecordCallback      = std::function<void(uint16_t packetId, std::string payload)>;
     using MemorySoundRecordCallback = std::function<void(std::string_view, char const*, size_t)>;
     using WorldExitCallback         = std::function<void()>;
+    using SeekFreezeInputProvider   = std::function<core::replay::SeekFreezeInputs()>;
+    using SeekFreezePumpCallback    = std::function<void()>;
     using WorldEntitiesProvider     = std::function<std::optional<std::vector<ports::WorldEntitySnapshot>>()>;
 
     // Matches libc++ std::shared_ptr<void> layout (16 bytes) with a non-trivial destructor
@@ -198,6 +202,14 @@ public:
     [[nodiscard]] std::filesystem::path    worldsRootPath() const;
     [[nodiscard]] AndroidLivePose          readLivePose() const noexcept;
     [[nodiscard]] std::string              currentTopScreen() const;
+    [[nodiscard]] bool                     hasScreenPreviewHooks() const noexcept;
+    [[nodiscard]] bool                     isOnGameThread() const noexcept;
+    bool                                   popTopScreenIfExpected(std::string_view expected);
+    [[nodiscard]] bool                     hasEntity(int64_t uniqueId) const;
+    [[nodiscard]] bool                     hasBlockEntity(int32_t x, int32_t y, int32_t z) const;
+    [[nodiscard]] bool                     hasBlockRaycastHooks() const noexcept;
+    [[nodiscard]] std::optional<ports::RuntimeVec3>
+    clipCameraRay(ports::RuntimeVec3 anchor, ports::RuntimeVec3 target) const;
     [[nodiscard]] std::string              currentMajorLine() const;
 
     void enqueueGameThreadCallback(std::function<void()> fn);
@@ -238,6 +250,12 @@ public:
 
     bool               setSolidSkyEnabled(bool enable);
     [[nodiscard]] bool isSolidSkyHooked() const noexcept;
+
+    [[nodiscard]] bool hasSeekFreezeHooks() const noexcept;
+    bool               setSeekFreezeEnabled(bool enable);
+    [[nodiscard]] bool isSeekFreezeHooked() const noexcept;
+    [[nodiscard]] bool isSeekDisplayFrozen() const noexcept;
+    void               setSeekFreezeCallbacks(SeekFreezeInputProvider provider, SeekFreezePumpCallback onSkipPump);
 
     bool               setExportClockHooksEnabled(bool enable);
     [[nodiscard]] bool isExportClockHooksInstalled() const noexcept;
@@ -433,7 +451,14 @@ private:
     void drainGameTasks(void* ci);
     // Game thread only. Reads the WeakRef sret and discards it; the control block is not released.
     void        pinWeatherOnGameThread(void* level, float rain, float lightning) noexcept;
-    void pollTopScreenName(void* ci);
+    void*       pollTopScreenName(void* ci);
+    void*       localBlockSourceOnGameThread() const;
+    bool        syncMcUpdateGraphicsHookLocked();
+    struct CameraRay {
+        ports::RuntimeVec3 anchor, target;
+    };
+    std::optional<float> clipDistanceOnGameThread(CameraRay const& ray) const;
+    void                 processPendingCameraRay();
     void        refreshReplayEnvironment(void* ci) noexcept;
     void captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
     void applyCameraOverrideOnGameThread(void* ci, AndroidGameAnchors const& anchors, bool beforeUpdate) noexcept;
@@ -574,6 +599,12 @@ private:
     mutable std::mutex mScreenMutex;
     std::string        mTopScreen;
 
+    mutable std::mutex               mRayMutex;
+    mutable std::optional<CameraRay> mPendingRay;
+    CameraRay                        mCachedRay{};
+    std::optional<float>             mCachedClipDistance;
+    std::chrono::steady_clock::time_point mCachedRayTime{};
+
     mutable std::mutex    mWorldsPathMutex;
     std::filesystem::path mWorldsBasePath;
 
@@ -649,6 +680,11 @@ private:
     };
 
     std::mutex         mExportClockMutex;
+    std::atomic<bool>  mSeekFreezeHookEnabled{false};
+    std::mutex         mSeekFreezeMutex;
+    SeekFreezeInputProvider            mSeekFreezeInputProvider;
+    SeekFreezePumpCallback             mSeekFreezePump;
+    core::replay::SeekFreezeController mSeekFreezeController;
     std::atomic<bool>  mMcUpdateGraphicsHooked{false};
     std::atomic<bool>  mTimerAdvanceTimeHooked{false};
     std::atomic<bool>  mClientInstanceOnTickHooked{false};

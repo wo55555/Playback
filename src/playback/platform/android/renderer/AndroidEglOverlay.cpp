@@ -5,6 +5,7 @@
 #include "playback/core/ui/UiMetrics.h"
 #include "playback/editor/graphics/RendererLifecycle.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
+#include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/renderer/AndroidExportFrameCapture.h"
@@ -730,6 +731,7 @@ void AndroidEglOverlay::uninstallHook() {
     mHookOwner->eglHook.reset();
 #endif
     bool const drained = waitForActiveDetours(2000);
+    setSeekFreezeCaptureArmed(false);
     clearOrigPtr(mOrigEglSwapBuffers);
     mThumbnailLoader.stop();
     if (drained) {
@@ -747,6 +749,7 @@ void AndroidEglOverlay::shutdownImGui() {
     bool const onBoundGlCtx = false;
 #endif
 
+    clearFrozenGameFrame(onBoundGlCtx);
     clearThumbnailTextures(onBoundGlCtx);
     mThumbnailLoader.reset();
 
@@ -806,6 +809,10 @@ void AndroidEglOverlay::setExportRenderSizeActive(bool active) noexcept {
     if (!active) {
         AndroidInputBridge::instance().setCoordinateScale(1.0f, 1.0f);
     }
+}
+
+void AndroidEglOverlay::setSeekFreezeCaptureArmed(bool armed) noexcept {
+    mSeekFreezeCaptureArmed.store(armed, std::memory_order_release);
 }
 
 bool AndroidEglOverlay::readFramebufferForExport(uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba) {
@@ -1096,6 +1103,63 @@ void AndroidEglOverlay::clearThumbnailTextures(bool deleteGlObjects) {
     mThumbnailTextures.clear();
 }
 
+void AndroidEglOverlay::clearFrozenGameFrame(bool deleteGlObject) {
+#if defined(__ANDROID__)
+    if (deleteGlObject && mFrozenGameTex != 0) {
+        glDeleteTextures(1, &mFrozenGameTex);
+    }
+#else
+    (void)deleteGlObject;
+#endif
+    mFrozenGameTex      = 0;
+    mFrozenGameW        = 0;
+    mFrozenGameH        = 0;
+    mHasFrozenGameFrame = false;
+}
+
+void AndroidEglOverlay::captureFrozenGameFrame(int width, int height) {
+#if defined(__ANDROID__)
+    bool const createTexture = mFrozenGameTex == 0;
+    if (createTexture) {
+        glGenTextures(1, &mFrozenGameTex);
+        if (mFrozenGameTex == 0) {
+            return;
+        }
+    }
+
+    GLint prevTex     = 0;
+    GLint prevReadFbo = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
+
+    glBindTexture(GL_TEXTURE_2D, mFrozenGameTex);
+    if (createTexture) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    if (mFrozenGameW != width || mFrozenGameH != height) {
+        GLint prevUnpackBuffer = 0;
+        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prevUnpackBuffer);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        // The game surface's alpha is not coverage; keep the ImGui background opaque.
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, width, height, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(prevUnpackBuffer));
+        mFrozenGameW = width;
+        mFrozenGameH = height;
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+    mHasFrozenGameFrame = true;
+#else
+    (void)width;
+    (void)height;
+#endif
+}
+
 void AndroidEglOverlay::serviceCaptureRequest(int width, int height, bool beforeUiStage) {
     std::lock_guard lock(mCaptureMutex);
     if (!mCapture.pending || mCapture.beforeUi != beforeUiStage) {
@@ -1252,7 +1316,7 @@ void AndroidEglOverlay::refreshAndroidWindowMetrics(int width, int height) noexc
 #endif
 }
 
-void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
+void AndroidEglOverlay::renderImGuiFrame(int width, int height, bool seekFrozen) {
 #if defined(__ANDROID__)
     FrameRenderCallback cb;
     {
@@ -1356,6 +1420,16 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
     ImGui_ImplOpenGL3_NewFrame();
     ImGui::NewFrame();
 
+    if (seekFrozen && mHasFrozenGameFrame && mFrozenGameTex != 0) {
+        ImGui::GetBackgroundDrawList()->AddImage(
+            ImTextureRef(static_cast<ImTextureID>(mFrozenGameTex)),
+            {0.0f, 0.0f},
+            io.DisplaySize,
+            {0.0f, 1.0f},
+            {1.0f, 0.0f}
+        );
+    }
+
     {
         playback::ui::FrameScope uiFrame(dm, uiMetrics);
         cb(width, height, dpiScale);
@@ -1393,6 +1467,7 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height) {
 #else
     (void)width;
     (void)height;
+    (void)seekFrozen;
 #endif
 }
 
@@ -1423,6 +1498,7 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
         refreshAndroidWindowMetrics(w, h);
         if (mImguiInitialized && currentCtx != mBoundEglContext) {
             ports::logInfo("AndroidEglOverlay: EGLContext changed; reinitializing ImGui OpenGL3 backend");
+            clearFrozenGameFrame(false);
             clearThumbnailTextures(false);
             mThumbnailLoader.reset();
             if (mImguiContext) {
@@ -1446,7 +1522,13 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
         servicePendingThumbnail(w, h);
         serviceCaptureRequest(w, h, true);
         if (auto* capture = mExportCapture.load(std::memory_order_acquire)) capture->onFrameReady();
-        renderImGuiFrame(w, h);
+        bool const seekFrozen = editor::graphics::isSeekDisplayFrozen();
+        if (!mSeekFreezeCaptureArmed.load(std::memory_order_acquire)) {
+            mHasFrozenGameFrame = false;
+        } else if (!seekFrozen && currentCtx == mBoundEglContext) {
+            captureFrozenGameFrame(w, h);
+        }
+        renderImGuiFrame(w, h, seekFrozen);
         serviceCaptureRequest(w, h, false);
     }
 #endif

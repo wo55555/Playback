@@ -10,11 +10,13 @@
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/replay/LegacyReplayLoader.h"
 #include "playback/core/replay/ReplayEngine.h"
+#include "playback/core/replay/SeekFreezeController.h"
 #include "playback/core/ui/FloatingPillModel.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
+#include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/EditorRootView.h"
 #include "playback/exporting/EncoderDetection.h"
@@ -617,8 +619,40 @@ public:
             }
         });
 
-        mLastRenderFrame = std::chrono::steady_clock::now();
-        mStudioPill      = {};
+        {
+            std::lock_guard lock(mReplayTickMutex);
+            mLastReplayTickTime = std::chrono::steady_clock::now();
+        }
+        AndroidGameRuntime::instance().setSeekFreezeCallbacks(
+            [this, weakAlive, weakSession]() -> core::replay::SeekFreezeInputs {
+                auto const alive   = weakAlive.lock();
+                auto const session = weakSession.lock();
+                if (!alive || !alive->load(std::memory_order_acquire) || !session
+                    || !mEnabled.load(std::memory_order_acquire)) {
+                    return {};
+                }
+                return {
+                    .replayActive               = session->isActive(),
+                    .joinedReplayWorld          = session->hasJoinedReplayWorld(),
+                    .exportActive               = mExportingActive.load(std::memory_order_acquire),
+                    .seekPending                = session->isSeekPending() || session->isSeekDrainPending(),
+                    .dimensionTransitionPending = session->isDimensionTransitionPending(),
+                    .waitingForScreenClose      = session->isWaitingForScreenClose(),
+                };
+            },
+            [this, weakAlive]() {
+                std::unique_lock lock(mReplayTickMutex, std::try_to_lock);
+                if (!lock || !mEnabled.load(std::memory_order_acquire)) {
+                    return;
+                }
+                auto const alive = weakAlive.lock();
+                if (alive && alive->load(std::memory_order_acquire)) {
+                    tickReplayLocked();
+                }
+            }
+        );
+        (void)editor::graphics::hookSeekFreeze(true);
+        mStudioPill = {};
         mHadCameraActive.store(false, std::memory_order_release);
 
         AndroidEglOverlay::instance().setFrameRenderCallback([this](int surfaceW, int surfaceH, float dpiScale) {
@@ -660,7 +694,13 @@ public:
 
     bool disable(pl::mod::ModContext& ctx) {
         (void)ctx;
-        mEnabled.store(false, std::memory_order_release);
+        {
+            std::lock_guard lock(mReplayTickMutex);
+            mEnabled.store(false, std::memory_order_release);
+        }
+        AndroidGameRuntime::instance().setSeekFreezeCallbacks({}, {});
+        (void)editor::graphics::hookSeekFreeze(false);
+        AndroidEglOverlay::instance().setSeekFreezeCaptureArmed(false);
         if (mAlive) {
             mAlive->store(false, std::memory_order_release);
             mAlive.reset();
@@ -746,12 +786,15 @@ public:
     }
 
 private:
+    void tickReplayLocked() {
+        auto const  now = std::chrono::steady_clock::now();
+        float const dt  = std::clamp(std::chrono::duration<float>(now - mLastReplayTickTime).count(), 0.0f, 0.25f);
+        mLastReplayTickTime = now;
+        mReplaySession->tickFrame(dt);
+    }
+
     void onRenderFrame(int surfaceW, int surfaceH, float dpiScale) {
         mRenderThreadIdHash.store(std::hash<std::thread::id>{}(std::this_thread::get_id()), std::memory_order_release);
-
-        auto const  now  = std::chrono::steady_clock::now();
-        float const dt   = std::clamp(std::chrono::duration<float>(now - mLastRenderFrame).count(), 0.0f, 0.25f);
-        mLastRenderFrame = now;
 
         auto* editorController = mEditorRuntime.controller();
         auto* editorContext    = mEditorRuntime.context();
@@ -767,7 +810,13 @@ private:
         }
         editorController->tickExportBeforeClientUpdate();
 
-        mReplaySession->tickFrame(dt);
+        {
+            std::lock_guard lock(mReplayTickMutex);
+            if (!mEnabled.load(std::memory_order_acquire)) {
+                return;
+            }
+            tickReplayLocked();
+        }
         bool const replaySuppressesCapture = mReplaySession->isActive() || mReplaySession->isReplayWorldTransitioning();
         mRecordingEngine->syncPassiveCapture(
             mRuntimePort->isInWorld() || mRuntimePort->isInServer(),
@@ -792,6 +841,9 @@ private:
         bool const transitioning = mReplaySession->isReplayWorldTransitioning();
         bool const exportingNow  = exporting::isExportActive(state.exportStatus.state);
         mExportingActive.store(exportingNow, std::memory_order_release);
+        AndroidEglOverlay::instance().setSeekFreezeCaptureArmed(
+            mReplaySession->isActive() && mReplaySession->hasJoinedReplayWorld() && !exportingNow
+        );
 
         recordingVm->tick();
 
@@ -886,7 +938,8 @@ private:
     core::ui::FloatingPillState                               mStudioPill{};
     std::atomic<bool>                                         mHadCameraActive{false};
     bool                                                      mThumbnailRequestedForRecording{false};
-    std::chrono::steady_clock::time_point                     mLastRenderFrame{};
+    std::mutex                                                mReplayTickMutex;
+    std::chrono::steady_clock::time_point                     mLastReplayTickTime{};
 };
 
 } // namespace playback::platform::android

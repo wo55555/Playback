@@ -69,6 +69,8 @@ public:
     [[nodiscard]] int                       currentChunkIndex() const noexcept;
     [[nodiscard]] bool                      hasPendingChunkBoundary() const noexcept;
     [[nodiscard]] bool                      hasDeferredSnapshot() const noexcept;
+    [[nodiscard]] bool                      isWaitingForScreenClose() const noexcept;
+    [[nodiscard]] bool                      isSeekDrainPending() const noexcept;
 
     // ports::IReplaySession: Lifecycle
     [[nodiscard]] bool                              start(std::filesystem::path const& filePath) override;

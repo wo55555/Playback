@@ -2,6 +2,7 @@
 
 #include "playback/CompatApi.h"
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayStartGameEnvironment.h"
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace playback::core::replay {
@@ -28,13 +30,54 @@ namespace {
     return dimension.value();
 }
 
+// Trade and equipment screens identify an entity, but have no block position.
+std::optional<protocol::ContainerOpenHeader> screenHeader(uint16_t packetId, std::string_view payload) {
+    using namespace protocol::PacketIds;
+    if (packetId == ContainerOpen) {
+        auto const open = protocol::parseContainerOpenHeader(payload);
+        if (!open || open->containerType == -1) return std::nullopt; // Inventory
+        return open;
+    }
+    protocol::ContainerOpenHeader header{.containerType = -1};
+    if (packetId == UpdateTrade) {
+        auto const trade = protocol::parseUpdateTradeHeader(payload);
+        if (!trade) return std::nullopt;
+        header.containerId    = trade->containerId;
+        header.containerType  = trade->containerType;
+        header.entityUniqueId = trade->entityUniqueId;
+    } else if (packetId == UpdateEquip) {
+        auto const equip = protocol::parseUpdateEquipHeader(payload);
+        if (!equip) return std::nullopt;
+        header.containerId    = equip->containerId;
+        header.containerType  = equip->containerType;
+        header.entityUniqueId = equip->entityUniqueId;
+    } else if (packetId != ShowModalForm) {
+        return std::nullopt;
+    }
+    return header;
+}
+
+bool requiresBlockEntity(int type) {
+    return type == 0 || type == 2 || type == 4 || type == 6 || type == 7 || type == 8 || type == 27 || type == 28;
+}
+
 } // namespace
+
+struct GameRuntimeReplayBackend::PendingScreenProbe {
+    uint64_t            generation{};
+    ActiveScreenPreview preview;
+    std::string         payload;
+    bool                found{false};
+    std::atomic<bool>   done{false};
+};
 
 GameRuntimeReplayBackend::GameRuntimeReplayBackend(ports::IGameRuntime& runtime) : mRuntime(runtime) {
     mStreamer.setTargetGameVersion(ports::platformHost().currentGameVersion());
 }
 
 GameRuntimeReplayBackend::~GameRuntimeReplayBackend() {
+    resetScreenPreview();
+    mScreenGeneration.reset();
     if (mModSessionActive) {
         mModSessionActive = false;
         integration::ModDataRegistry::instance().endReplaySession();
@@ -76,20 +119,23 @@ void GameRuntimeReplayBackend::setDimensionPollTime(std::optional<std::chrono::s
 }
 
 ports::ReplayBackendCapabilities GameRuntimeReplayBackend::capabilities() const noexcept {
+    auto const caps = mRuntime.capabilities();
     return ports::ReplayBackendCapabilities{
         .supportsLiveWorld        = true,
-        .supportsSeekFreeze       = false,
+        .supportsSeekFreeze       = caps.seekFreeze,
         .supportsDimensionChange  = true,
         .supportsPersistentChunks = false,
-        .supportsResourcePacks    = mRuntime.capabilities().resourcePacks,
-        .supportsMemoryAudio      = mRuntime.capabilities().memoryAudio,
+        .supportsResourcePacks    = caps.resourcePacks,
+        .supportsMemoryAudio      = caps.memoryAudio,
         .supportsModData          = true,
-        .supportsScreenPreview    = false,
-        .supportsBlockRaycast     = false,
+        .supportsScreenPreview    = caps.screenPreview,
+        .supportsBlockRaycast     = caps.blockRaycast,
     };
 }
 
 bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error) {
+    resetScreenPreview();
+    mSeekDrainActive = false;
     auto const caps = mRuntime.capabilities();
     if (!caps.worldLaunch && !mRuntime.isInWorld()) {
         if (error != nullptr) {
@@ -112,6 +158,7 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
         }
         return false;
     }
+    if (caps.screenPreview) mScreenGeneration = std::make_shared<std::atomic<uint64_t>>(0);
     mBulkSeekMode = false;
     mCurrentTick  = 0;
     resetDimensionTracking();
@@ -135,6 +182,12 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
 }
 
 void GameRuntimeReplayBackend::leaveReplayWorld() {
+    if (mRuntime.capabilities().screenPreview &&
+        (mScreenPreviewState.active() || isReplayPoppableScreen(mRuntime.topScreenName()))) {
+        (void)closeScreenPreview();
+    }
+    resetScreenPreview();
+    mSeekDrainActive = false;
     mStreamer.endExternalStream();
     mRuntime.clearMemorySoundCache();
     if (mModSessionActive) {
@@ -161,6 +214,8 @@ void GameRuntimeReplayBackend::leaveReplayWorld() {
 void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
     auto const outcome = mLifecycle.tick(mRuntime, dtSeconds);
     if (outcome.launchFailed || outcome.justFinishedCleanup) {
+        resetScreenPreview();
+        mSeekDrainActive = false;
         mStreamer.endExternalStream();
         if (mModSessionActive) {
             mModSessionActive = false;
@@ -188,6 +243,7 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
 
     // PC polls from the client control plane once a replay world is joined (ReplaySession::updateControlPlane).
     pollDimensionTransition(mDimensionPollTime.value_or(std::chrono::steady_clock::now()));
+    consumeScreenProbe();
 
     if (outcome.justEnteredReplayWorld) {
         (void)mRuntime.takePendingSubChunkRequests();
@@ -197,6 +253,7 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
     std::vector<std::string> const subChunkRequests = mRuntime.takePendingSubChunkRequests();
     mStreamer.tickSubChunkWaves(dtSeconds, subChunkReqCount, subChunkRequests);
     mStreamer.dispatchInjectBatch(mRuntime, true);
+    if (!mBulkSeekMode && !mInSnapshot && isReplaySettled()) mSeekDrainActive = false;
 }
 
 ports::ReplayWorldState GameRuntimeReplayBackend::worldState() const {
@@ -218,6 +275,8 @@ void GameRuntimeReplayBackend::sweepOrphanWorldsIfIdle() { mLifecycle.sweepOrpha
 
 void GameRuntimeReplayBackend::beginSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) {
     (void)chunkIndex;
+    mSeekDrainActive = true;
+    cancelScreenProbe();
     // PC chooses the dimension from snapshotContext.dimensionId before applying the snapshot
     // (ReplaySession::applySnapshot -> ensureReplayDimension). A matching id is not a change.
     noteRecordedDimension(ctx.dimensionId, mDimensionPollTime.value_or(std::chrono::steady_clock::now()));
@@ -244,6 +303,7 @@ void GameRuntimeReplayBackend::endSnapshot(int32_t chunkIndex) {
     (void)chunkIndex;
     mInSnapshot = false;
     mStreamer.endExternalSnapshot();
+    if (!mBulkSeekMode && isReplaySettled()) mSeekDrainActive = false;
 }
 
 void GameRuntimeReplayBackend::applyConfigurationPacket(uint16_t packetId, std::string_view payload) {
@@ -265,6 +325,18 @@ void GameRuntimeReplayBackend::applyConfigurationPacket(uint16_t packetId, std::
 }
 
 void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_view payload) {
+    if (mRuntime.capabilities().screenPreview) {
+        if (isScreenPreviewPacket(packetId)) {
+            trackScreenPacket(packetId, payload);
+            return;
+        }
+        if (packetId == protocol::PacketIds::RemoveActor) {
+            if (auto const id = protocol::parseRemoveActorUniqueId(payload)) {
+                if (mScreenPreviewState.shouldCloseForRemovedActor(*id)) closeScreenPreview();
+                if (mPendingScreenProbe && mPendingScreenProbe->preview.entityRaw == *id) cancelScreenProbe();
+            }
+        }
+    }
     // Android has no chunk-injection flag, so only the snapshot window swallows Always-Day rules.
     // Observed before the packet is pushed, matching the previous inline order.
     ObserveResult const observed = mEnvironment.observe(
@@ -392,12 +464,41 @@ void GameRuntimeReplayBackend::setWeatherOverride(ReplayWeatherMode mode) {
 
 void GameRuntimeReplayBackend::setSolidSky(bool enabled, uint32_t color) { mRuntime.setSolidSky(enabled, color); }
 
-void GameRuntimeReplayBackend::setBulkSeekMode(bool active) { mBulkSeekMode = active; }
+void GameRuntimeReplayBackend::setBulkSeekMode(bool active) {
+    mBulkSeekMode = active;
+    if (active) {
+        mSeekDrainActive = true;
+        if (mPendingScreenProbe) cancelScreenProbe();
+    } else if (!mInSnapshot && isReplaySettled()) {
+        mSeekDrainActive = false;
+    }
+}
 
-void GameRuntimeReplayBackend::clearPendingDispatches() { mStreamer.clearPendingQueues(); }
+void GameRuntimeReplayBackend::clearPendingDispatches() {
+    mStreamer.clearPendingQueues();
+    mSeekDrainActive = false;
+    if (mPendingScreenProbe) cancelScreenProbe();
+}
+
+bool GameRuntimeReplayBackend::isSeekDrainPending() const noexcept {
+    return mRuntime.capabilities().seekFreeze && mSeekDrainActive.load(std::memory_order_acquire);
+}
 
 void GameRuntimeReplayBackend::setObserverPose(keyframe::CameraRenderState const& pose) {
     mRuntime.applyCameraOverride(pose.x, pose.y, pose.z, pose.yaw, pose.pitch, pose.fov);
+}
+
+state::editing::model::Vec3 GameRuntimeReplayBackend::clipCameraRay(
+    state::editing::model::Vec3 const& anchor,
+    state::editing::model::Vec3 const& target
+) const {
+    if (!mRuntime.capabilities().blockRaycast || !mLifecycle.hasJoinedReplayWorld() || !mRuntime.isInWorld()
+        || mDimensionTracker.isPending()) return target;
+    float const distance = std::hypot(target.x - anchor.x, target.y - anchor.y, target.z - anchor.z);
+    if (!std::isfinite(distance) || distance <= 1e-4f) return target;
+    auto const hit = mRuntime.clipCameraRay({anchor.x, anchor.y, anchor.z}, {target.x, target.y, target.z});
+    if (!hit) return target;
+    return {hit->x, hit->y, hit->z};
 }
 
 bool GameRuntimeReplayBackend::isReplaySettled() const {
@@ -406,7 +507,202 @@ bool GameRuntimeReplayBackend::isReplaySettled() const {
 
 void GameRuntimeReplayBackend::moveExportObserver(keyframe::CameraRenderState const& pose) { setObserverPose(pose); }
 
-void GameRuntimeReplayBackend::onExportTimeline(bool active) { mRuntime.setExportTimelineActive(active); }
+void GameRuntimeReplayBackend::onExportTimeline(bool active) {
+    mRuntime.setExportTimelineActive(active);
+    mExportInitializing = active;
+    if (active && mScreenGeneration) closeScreenPreview();
+}
+
+void GameRuntimeReplayBackend::onExportInitFinished() {
+    mExportInitializing = false;
+    syncPreviewAfterSeek();
+}
+
+void GameRuntimeReplayBackend::resetScreenPreview() {
+    cancelScreenProbe();
+    mScreenPreviewState.reset();
+    mWaitingForScreenClose = false;
+    mFollowingRecorder     = false;
+    mExportInitializing    = false;
+    if (mRuntime.capabilities().screenPreview) mRuntime.setContainerKeepOpen(false);
+}
+
+void GameRuntimeReplayBackend::cancelScreenProbe() {
+    if (mScreenGeneration) mScreenGeneration->fetch_add(1, std::memory_order_acq_rel);
+    mPendingScreenProbe.reset();
+}
+
+bool GameRuntimeReplayBackend::isWaitingForScreenClose() const noexcept {
+    return mWaitingForScreenClose.load(std::memory_order_acquire);
+}
+
+ports::MutationGateStatus GameRuntimeReplayBackend::prepareMutationForSnapshot() {
+    return prepareMutationForSeek(0, false);
+}
+
+ports::MutationGateStatus GameRuntimeReplayBackend::prepareMutationForSeek(int targetTick, bool fastForward) {
+    if (!mRuntime.capabilities().screenPreview) return ports::MutationGateStatus::Ready;
+    bool const keep = fastForward && mScreenPreviewState.activeMatchesLanding(targetTick);
+    if (!keep && closeScreenPreview() && mScreenPreviewState.tryBeginCloseWaitTick()) {
+        mWaitingForScreenClose = true;
+        return ports::MutationGateStatus::Wait;
+    }
+    mScreenPreviewState.resetCloseWaitTicks();
+    mWaitingForScreenClose = false;
+    return ports::MutationGateStatus::Ready;
+}
+
+void GameRuntimeReplayBackend::setFollowingRecorder(bool following) {
+    if (mFollowingRecorder == following) return;
+    mFollowingRecorder = following;
+    if (!following) {
+        if (mScreenPreviewState.active()) closeScreenPreview();
+        else cancelScreenProbe();
+        mScreenPreviewState.resetTriedOpenTick();
+    }
+}
+
+void GameRuntimeReplayBackend::syncPreviewAfterSeek() {
+    if (!mScreenGeneration || mScreenPreviewState.activeMatchesLanding(mCurrentTick)) return;
+    auto const* wanted = mScreenPreviewState.recordedScreenOpenAt(mCurrentTick);
+    if (mScreenPreviewState.active() || !wanted) closeScreenPreview();
+    if (wanted) openScreenPreview(*wanted);
+}
+
+void GameRuntimeReplayBackend::afterReplayTickAdvanced(bool bulkCatchUp) {
+    if (!mScreenGeneration || bulkCatchUp || mBulkSeekMode || mInSnapshot) return;
+    consumeScreenProbe();
+    if (!mScreenPreviewState.active()) {
+        if (!canOpenScreenPreview() || mPendingScreenProbe) return;
+        auto const* wanted = mScreenPreviewState.recordedScreenOpenAt(mCurrentTick);
+        if (wanted && wanted->openTick != mScreenPreviewState.triedOpenTick()) openScreenPreview(*wanted);
+        return;
+    }
+    if (!mFollowingRecorder || mDimensionTracker.isPending()) {
+        closeScreenPreview();
+    } else if (mScreenPreviewState.incrementPreviewTicks() >= ReplayScreenPreviewState::kNativeCloseCheckMinTicks
+               && mRuntime.topScreenName() == "hud_screen") {
+        cancelScreenProbe();
+        mRuntime.setContainerKeepOpen(false);
+        mScreenPreviewState.clearActive();
+    }
+}
+
+void GameRuntimeReplayBackend::trackScreenPacket(uint16_t packetId, std::string_view payload) {
+    bool const seeking = mBulkSeekMode || mInSnapshot;
+    if (isScreenPreviewCloser(packetId)) {
+        std::optional<int> closeId;
+        if (packetId == protocol::PacketIds::ContainerClose) {
+            auto const close = protocol::parseContainerCloseHeader(payload);
+            if (close && close->containerId != -1) closeId = close->containerId;
+        }
+        if (mScreenPreviewState.recordClose(packetId, closeId, mCurrentTick, seeking)) closeScreenPreview();
+        if (mPendingScreenProbe && (!closeId || *closeId == mPendingScreenProbe->preview.id)) cancelScreenProbe();
+        return;
+    }
+
+    auto const header = screenHeader(packetId, payload);
+    if (!header) return;
+    auto const tracked = mScreenPreviewState.recordOpen(packetId, header->containerId, mCurrentTick, payload, seeking);
+    if (tracked.shouldDispatchTradeRefresh) {
+        dispatchScreenPacket(packetId, std::string(payload));
+        return;
+    }
+    if (tracked.shouldReplaceActive) closeScreenPreview();
+    if (tracked.shouldOpenNow && tracked.screen) {
+        if (mPendingScreenProbe) cancelScreenProbe();
+        openScreenPreview(*tracked.screen);
+    }
+}
+
+bool GameRuntimeReplayBackend::canOpenScreenPreview() const {
+    return mScreenGeneration && mFollowingRecorder && !mBulkSeekMode && !mInSnapshot && !mExportInitializing
+        && !isWaitingForScreenClose() && !mScreenPreviewState.active() && !mDimensionTracker.isPending()
+        && mLifecycle.hasJoinedReplayWorld() && mRuntime.isInWorld();
+}
+
+void GameRuntimeReplayBackend::openScreenPreview(RecordedScreen const& screen) {
+    if (!canOpenScreenPreview()) return;
+    if (mPendingScreenProbe && mPendingScreenProbe->preview.shows(screen)) return;
+    cancelScreenProbe();
+    auto const header = screenHeader(screen.packetId, screen.payload);
+    if (!header) return;
+    ActiveScreenPreview const preview{
+        screen.packetId, screen.id, header->containerType, screen.openTick, header->entityUniqueId
+    };
+    bool const entity = preview.entityRaw != -1 && preview.entityRaw != 0;
+    bool const block  = screen.packetId == protocol::PacketIds::ContainerOpen && requiresBlockEntity(preview.type);
+    auto const check  = [runtime = &mRuntime, entity, block, h = *header] {
+        if (entity) return runtime->hasEntity(h.entityUniqueId);
+        return !block || runtime->hasBlockEntity(h.blockX, h.blockY, h.blockZ);
+    };
+    if ((!entity && !block) || mRuntime.isOnGameThread()) {
+        if (check()) activateScreenPreview(preview, screen.payload);
+        return;
+    }
+
+    // Only publish the world query result from the game thread. The replay thread owns all preview state.
+    auto probe          = std::make_shared<PendingScreenProbe>();
+    probe->generation   = mScreenGeneration->load();
+    probe->preview      = preview;
+    probe->payload      = screen.payload;
+    mPendingScreenProbe = probe;
+    mRuntime.enqueueGameThread([session = std::weak_ptr{mScreenGeneration}, probe, check] {
+        auto const current = session.lock();
+        if (!current || current->load() != probe->generation) return;
+        probe->found = check();
+        probe->done.store(true, std::memory_order_release);
+    });
+}
+
+void GameRuntimeReplayBackend::consumeScreenProbe() {
+    if (!mPendingScreenProbe || !mPendingScreenProbe->done.load(std::memory_order_acquire)) return;
+    auto probe = std::move(mPendingScreenProbe);
+    if (probe->found && canOpenScreenPreview() && probe->generation == mScreenGeneration->load()) {
+        activateScreenPreview(probe->preview, std::move(probe->payload));
+    }
+}
+
+void GameRuntimeReplayBackend::activateScreenPreview(ActiveScreenPreview preview, std::string payload) {
+    mScreenPreviewState.setActive(preview);
+    if (isContainerScreenOpener(preview.packetId)) mRuntime.setContainerKeepOpen(true);
+    dispatchScreenPacket(preview.packetId, std::move(payload));
+}
+
+void GameRuntimeReplayBackend::dispatchScreenPacket(uint16_t packetId, std::string payload, bool closing) {
+    if (!mScreenGeneration || !mLifecycle.hasJoinedReplayWorld() || !mRuntime.isInWorld()) return;
+    // A replacement invalidates a queued opener, but its predecessor's close must still run in this world.
+    mRuntime.enqueueGameThread([runtime    = &mRuntime,
+                                session    = std::weak_ptr{mScreenGeneration},
+                                generation = mScreenGeneration->load(),
+                                closing,
+                                packetId,
+                                payload = std::move(payload)] {
+        auto const current = session.lock();
+        if (!current || (!closing && current->load() != generation)) return;
+        (void)runtime->injectPacketOnGameThread(packetId, payload);
+    });
+}
+
+bool GameRuntimeReplayBackend::closeScreenPreview() {
+    cancelScreenProbe();
+    if (auto const& active = mScreenPreviewState.active()) {
+        mRuntime.setContainerKeepOpen(false);
+        if (isContainerScreenOpener(active->packetId)) {
+            auto payload = protocol::encodeContainerClose(
+                static_cast<int8_t>(active->id), static_cast<int8_t>(active->type), /*serverInitiatedClose=*/true
+            );
+            dispatchScreenPacket(protocol::PacketIds::ContainerClose, std::move(payload), true);
+        } else {
+            dispatchScreenPacket(protocol::PacketIds::ClientboundCloseScreen, {}, true);
+        }
+        mScreenPreviewState.clearActive();
+    }
+    auto const top = mRuntime.topScreenName();
+    if (!isReplayPoppableScreen(top)) return false;
+    (void)mRuntime.popTopScreenIfExpected(top);
+    return true;
+}
 
 void GameRuntimeReplayBackend::applyEntityVisibility(
     state::editing::model::SceneVisibility const& visibility,
@@ -455,6 +751,10 @@ void GameRuntimeReplayBackend::noteRecordedDimension(int32_t dimensionId, std::c
     if (mAcceptedDimensionId == dimensionId && !mDimensionTracker.isPending()) {
         return;
     }
+
+    // A pending query belongs to the old dimension, and an open screen can block the loading screen.
+    if (mScreenPreviewState.active()) closeScreenPreview();
+    else if (mPendingScreenProbe) cancelScreenProbe();
 
     // Record and wait. PC would teleport the server player here; this backend injects nothing new.
     // The recorded ChangeDimension packet, which the streamer does not inject, is the runtime's cue.

@@ -4,7 +4,9 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -26,6 +28,24 @@ public:
     [[nodiscard]] ports::LivePose readLivePose() const override { return livePose; }
 
     [[nodiscard]] std::vector<ports::WorldEntitySnapshot> queryWorldEntities() const override { return worldEntities; }
+
+    [[nodiscard]] bool isOnGameThread() const noexcept override { return onGameThread; }
+    [[nodiscard]] std::string topScreenName() const override { return topScreen; }
+    bool popTopScreenIfExpected(std::string_view expected) override {
+        if (topScreen != expected) return false;
+        poppedScreens.emplace_back(expected);
+        if (!delayScreenPop) topScreen = "hud_screen";
+        return true;
+    }
+    void setContainerKeepOpen(bool enabled) override { containerKeepOpenHistory.push_back(enabled); }
+    [[nodiscard]] bool hasEntity(int64_t id) const override { return knownEntities.contains(id); }
+    [[nodiscard]] bool hasBlockEntity(int32_t x, int32_t y, int32_t z) const override {
+        return knownBlockEntities.contains({x, y, z});
+    }
+    [[nodiscard]] std::optional<ports::RuntimeVec3>
+    clipCameraRay(ports::RuntimeVec3 const& anchor, ports::RuntimeVec3 const& target) const override {
+        return raycastClipFn ? raycastClipFn(anchor, target) : std::nullopt;
+    }
 
     void applyCameraOverride(float x, float y, float z, float yaw, float pitch, float fov) override {
         cameraOverride = ports::LivePose{x, y, z, yaw, pitch, fov, true};
@@ -139,6 +159,15 @@ public:
     std::string                             launchError;
     bool                                    autoRunGameThreadTasks{true};
     bool                                    injectPacketResult{true};
+
+    bool                                            onGameThread{false};
+    std::string                                     topScreen;
+    bool                                            delayScreenPop{false};
+    std::vector<std::string>                        poppedScreens;
+    std::vector<bool>                               containerKeepOpenHistory;
+    std::set<int64_t>                               knownEntities;
+    std::set<std::tuple<int32_t, int32_t, int32_t>> knownBlockEntities;
+    std::function<std::optional<ports::RuntimeVec3>(ports::RuntimeVec3 const&, ports::RuntimeVec3 const&)> raycastClipFn;
 
     std::optional<ports::LivePose>                             cameraOverride;
     int                                                        cameraOverrideCalls{0};

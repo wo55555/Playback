@@ -33,6 +33,7 @@ struct AndroidGameAnchors {
     uintptr_t   vtableMultiPlayerLevel = 0;
     std::string clientLevelRttiClass;
     uintptr_t   vtableDimension       = 0;
+    uintptr_t   vtableBlockSource     = 0;
     uintptr_t   vtableTheEndDimension = 0;
     uintptr_t   vtableLocalPlayer     = 0;
     uintptr_t   vtablePlayer          = 0;
@@ -62,6 +63,7 @@ struct AndroidGameAnchors {
     int serverLevelSlotCount     = 0;
     int clientLevelSlotCount     = 0;
     int dimensionSlotCount       = 0;
+    int blockSourceSlotCount     = 0;
     int theEndDimensionSlotCount = 0;
     int lpSlotCount              = 0;
     int playerSlotCount          = 0;
@@ -185,8 +187,28 @@ struct AndroidGameAnchors {
     uintptr_t serverLevelSubTickVa            = 0;
     uintptr_t clientLevelTickVa               = 0;
 
-    int       sceneStackGetTopScreenNameSlot = -1;
-    uintptr_t sceneStackGetTopScreenNameVa   = 0;
+    int       sceneStackGetTopScreenNameSlot     = -1;
+    uintptr_t sceneStackGetTopScreenNameVa       = 0;
+    int       ciGetCurrentSceneStackSlot         = -1;
+    uintptr_t ciGetCurrentSceneStackVa           = 0;
+    int       sceneStackSchedulePopSlot          = -1;
+    uintptr_t sceneStackSchedulePopVa            = 0;
+    int       sceneStackGetScheduledPopCountSlot = -1;
+    uintptr_t sceneStackGetScheduledPopCountVa   = 0;
+
+    // Client-level forwarding entry and the BlockSource path used by InGamePlayScreen::_pick.
+    int       levelFetchEntitySlot           = -1;
+    uintptr_t levelFetchEntityVa             = 0;
+    uintptr_t actorGetDimensionBlockSourceVa = 0;
+    int       dimGetBlockSourceSlot          = -1;
+    uintptr_t dimGetBlockSourceVa            = 0;
+    int32_t   dimBlockSourceOff              = -1;
+    int       blockSourceGetBlockEntitySlot  = -1;
+    uintptr_t blockSourceGetBlockEntityVa    = 0;
+    int       blockSourceClipParamsSlot      = -1;
+    int       blockSourceClipSlot            = -1;
+    uintptr_t blockSourceClipVa              = 0;
+    uintptr_t hitResultWeakRefReleaseVa      = 0;
 
     // Camera & actor anchors
     int       actorGetPositionSlot             = -1;
@@ -488,6 +510,9 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool        hasWorldTimeHooks() const noexcept;
     [[nodiscard]] bool        hasLocalDimensionHooks() const noexcept;
     [[nodiscard]] bool        hasDimensionTransitionScreenHooks() const noexcept;
+    [[nodiscard]] bool        hasSeekFreezeHooks() const noexcept;
+    [[nodiscard]] bool        hasScreenPreviewHooks() const noexcept;
+    [[nodiscard]] bool        hasBlockRaycastHooks() const noexcept;
     [[nodiscard]] bool        hasExportFrameHooks() const noexcept;
     [[nodiscard]] bool        hasSolidSkyHooks() const noexcept;
     [[nodiscard]] bool        hasParticleClearHooks() const noexcept;

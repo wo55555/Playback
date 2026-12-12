@@ -29,6 +29,15 @@ public:
     [[nodiscard]] std::filesystem::path                   worldsRootPath() const override;
     [[nodiscard]] ports::LivePose                         readLivePose() const override;
     [[nodiscard]] std::vector<ports::WorldEntitySnapshot> queryWorldEntities() const override;
+    [[nodiscard]] bool        isOnGameThread() const noexcept override;
+    [[nodiscard]] std::string topScreenName() const override;
+    bool                      popTopScreenIfExpected(std::string_view expected) override;
+    void                      setContainerKeepOpen(bool enabled) override;
+    [[nodiscard]] uint64_t    containerKeepOpenOverrides() const noexcept override;
+    [[nodiscard]] bool        hasEntity(int64_t uniqueId) const override;
+    [[nodiscard]] bool        hasBlockEntity(int32_t x, int32_t y, int32_t z) const override;
+    [[nodiscard]] std::optional<ports::RuntimeVec3>
+    clipCameraRay(ports::RuntimeVec3 const& anchor, ports::RuntimeVec3 const& target) const override;
 
     void applyCameraOverride(float x, float y, float z, float yaw, float pitch, float fov) override;
     void clearCameraOverride() override;

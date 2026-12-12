@@ -4,6 +4,7 @@
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayPacketStreamer.h"
 #include "playback/core/replay/ReplayScoreboardTracker.h"
+#include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/replay/ReplayWorldLifecycle.h"
 #include "playback/core/replay/WorldEnvironmentApplier.h"
 #include "playback/ports/IGameRuntime.h"
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -76,14 +78,25 @@ public:
     void setSolidSky(bool enabled, uint32_t color) override;
     void setBulkSeekMode(bool active) override;
     void clearPendingDispatches() override;
+    [[nodiscard]] bool isSeekDrainPending() const noexcept override;
+
+    [[nodiscard]] bool                      isWaitingForScreenClose() const noexcept override;
+    [[nodiscard]] ports::MutationGateStatus prepareMutationForSnapshot() override;
+    [[nodiscard]] ports::MutationGateStatus prepareMutationForSeek(int targetTick, bool fastForward) override;
+    void                                    setFollowingRecorder(bool following) override;
+    void                                    syncPreviewAfterSeek() override;
+    void                                    afterReplayTickAdvanced(bool bulkCatchUp) override;
 
     void setObserverPose(keyframe::CameraRenderState const& pose) override;
     [[nodiscard]] std::optional<ports::CapturedCameraPose> captureClientCamera() const override;
+    [[nodiscard]] state::editing::model::Vec3
+    clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const override;
 
     // Export timeline
     [[nodiscard]] bool isReplaySettled() const override;
     void               moveExportObserver(keyframe::CameraRenderState const& pose) override;
     void               onExportTimeline(bool active) override;
+    void               onExportInitFinished() override;
 
     void applyEntityVisibility(
         state::editing::model::SceneVisibility const& visibility,
@@ -101,6 +114,18 @@ private:
     void noteRecordedDimension(int32_t dimensionId, std::chrono::steady_clock::time_point now);
     void pollDimensionTransition(std::chrono::steady_clock::time_point now);
     void resetDimensionTracking() noexcept;
+
+    struct PendingScreenProbe;
+
+    void               resetScreenPreview();
+    void               cancelScreenProbe();
+    void               consumeScreenProbe();
+    void               trackScreenPacket(uint16_t packetId, std::string_view payload);
+    [[nodiscard]] bool canOpenScreenPreview() const;
+    void               openScreenPreview(RecordedScreen const& screen);
+    void               activateScreenPreview(ActiveScreenPreview preview, std::string payload);
+    void               dispatchScreenPacket(uint16_t packetId, std::string payload, bool closing = false);
+    bool               closeScreenPreview();
 
     // Android sample: the session is the backend's own world, so it is always active, never paused,
     // and never mid-seek here. Partial tick stays at the default (no override, no entity sample).
@@ -136,7 +161,17 @@ private:
     std::atomic<bool>                mHasWorldPlatformId{false};
     std::atomic<int32_t>             mWorldPlatformId{2};
     bool                             mBulkSeekMode{false};
+    std::atomic<bool>                mSeekDrainActive{false};
     int32_t                          mCurrentTick{0};
+
+    ReplayScreenPreviewState               mScreenPreviewState;
+    std::shared_ptr<PendingScreenProbe>     mPendingScreenProbe;
+    // One token per world. A new generation invalidates queued opens and outstanding world checks.
+    std::shared_ptr<std::atomic<uint64_t>> mScreenGeneration;
+    std::atomic<bool>                      mWaitingForScreenClose{false};
+    bool                                   mFollowingRecorder{false};
+    bool                                   mExportInitializing{false};
+
     // Last dimension this backend has accepted. -1 until a snapshot or ChangeDimension names one.
     int32_t                                              mAcceptedDimensionId{-1};
     bool                                                 mDimensionTransitionFailed{false};

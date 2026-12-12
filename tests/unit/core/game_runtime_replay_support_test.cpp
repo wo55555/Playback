@@ -1,10 +1,17 @@
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/GameRuntimeReplayBackend.h"
+#include "playback/core/replay/ReplayEngine.h"
+#include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/ports/IGameRuntime.h"
 #include "testing/fakes/fake_game_runtime.h"
+#include "testing/fakes/fake_platform_host.h"
+#include "testing/fakes/fake_zip_archive.h"
+#include "testing/playback_archive_writer.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -183,6 +190,336 @@ TEST(GameRuntimeReplaySupportTest, FakeReturnsConfiguredDimensionAndScreen) {
     runtime.dimensionTransitionScreenVisible = true;
     EXPECT_EQ(runtime.readLocalDimensionId(), 2);
     EXPECT_TRUE(runtime.isDimensionTransitionScreenVisible());
+}
+
+namespace Packets = core::protocol::PacketIds;
+using Gate        = ports::MutationGateStatus;
+using Preview     = core::replay::ReplayScreenPreviewState;
+
+std::string containerOpen(int64_t entity = -1, int8_t type = 0) {
+    core::format::ByteBuffer buf;
+    buf.writeByte(5);
+    buf.writeByte(static_cast<uint8_t>(type));
+    buf.writeVarInt(-2);
+    buf.writeVarInt(64);
+    buf.writeVarInt(7);
+    buf.writeVarInt64(entity);
+    return std::string(buf.view());
+}
+
+struct RuntimeReplay {
+    fakes::FakePlatformHost               host;
+    fakes::ScopedFakePlatformHost         scopedHost{host};
+    fakes::FakeGameRuntime                runtime;
+    core::replay::GameRuntimeReplayBackend backend{runtime};
+
+    RuntimeReplay() {
+        host.gameVersion           = "1.26.60";
+        runtime.inWorld            = true;
+        runtime.localDimensionId   = 0;
+        runtime.onGameThread       = true;
+        runtime.caps.worldLaunch   = true;
+        runtime.caps.screenPreview = true;
+        runtime.caps.seekFreeze    = true;
+        runtime.caps.blockRaycast  = true;
+    }
+
+    void join() {
+        EXPECT_TRUE(backend.enterReplayWorld({}, nullptr));
+        EXPECT_TRUE(backend.worldState().joined);
+        backend.setFollowingRecorder(true);
+        runtime.containerKeepOpenHistory.clear();
+    }
+
+    void openChest() {
+        runtime.knownBlockEntities.emplace(-2, 64, 7);
+        backend.applyGamePacket(Packets::ContainerOpen, containerOpen());
+        runtime.topScreen = "small_chest_screen";
+        EXPECT_EQ(runtime.containerKeepOpenHistory, std::vector<bool>{true});
+    }
+
+    void expectClosed() const {
+        ASSERT_EQ(runtime.injectedPackets.size(), 2u);
+        EXPECT_EQ(runtime.injectedPackets.back().first, Packets::ContainerClose);
+        EXPECT_EQ(runtime.injectedPackets.back().second, core::protocol::encodeContainerClose(5, 0, true));
+        EXPECT_EQ(runtime.poppedScreens, std::vector<std::string>{"small_chest_screen"});
+        ASSERT_FALSE(runtime.containerKeepOpenHistory.empty());
+        EXPECT_FALSE(runtime.containerKeepOpenHistory.back());
+    }
+};
+
+TEST(GameRuntimeReplaySupportTest, RuntimeCapabilitiesIndependentlyControlReplayFeatures) {
+    RuntimeReplay h;
+    for (int mask = 0; mask < 8; ++mask) {
+        auto& caps         = h.runtime.caps;
+        caps.seekFreeze    = (mask & 1) != 0;
+        caps.screenPreview = (mask & 2) != 0;
+        caps.blockRaycast  = (mask & 4) != 0;
+        auto const replay  = h.backend.capabilities();
+        EXPECT_EQ(replay.supportsSeekFreeze, caps.seekFreeze);
+        EXPECT_EQ(replay.supportsScreenPreview, caps.screenPreview);
+        EXPECT_EQ(replay.supportsBlockRaycast, caps.blockRaycast);
+    }
+}
+
+TEST(GameRuntimeReplaySupportTest, SeekDrainSurvivesBulkAndSnapshotUntilDispatchOrClear) {
+    RuntimeReplay h;
+    h.join();
+    auto& backend = h.backend;
+    EXPECT_FALSE(backend.isSeekDrainPending());
+    backend.setBulkSeekMode(true);
+    EXPECT_TRUE(backend.isSeekDrainPending());
+    backend.applyGamePacket(Packets::FullChunkData, "bulk");
+    backend.setBulkSeekMode(false);
+    ASSERT_FALSE(backend.isReplaySettled());
+    EXPECT_TRUE(backend.isSeekDrainPending());
+    backend.tickWorldLifecycle(0.05f);
+    EXPECT_TRUE(backend.isReplaySettled());
+    EXPECT_FALSE(backend.isSeekDrainPending());
+
+    backend.beginSnapshot(0, {});
+    EXPECT_TRUE(backend.isSeekDrainPending());
+    backend.applyGamePacket(Packets::FullChunkData, "snapshot");
+    backend.endSnapshot(0);
+    ASSERT_FALSE(backend.isReplaySettled());
+    EXPECT_TRUE(backend.isSeekDrainPending());
+    backend.clearPendingDispatches();
+    EXPECT_TRUE(backend.isReplaySettled());
+    EXPECT_FALSE(backend.isSeekDrainPending());
+    h.runtime.caps.seekFreeze = false;
+    backend.setBulkSeekMode(true);
+    EXPECT_FALSE(backend.isSeekDrainPending());
+}
+
+TEST(GameRuntimeReplaySupportTest, RaycastRequiresJoinedStableWorldAndNondegenerateRay) {
+    using state::editing::model::Vec3;
+    RuntimeReplay h;
+    Vec3 const    anchor{1, 2, 3}, target{7, 8, 9};
+    int           calls = 0;
+    h.runtime.raycastClipFn = [&](auto const& from, auto const& to) {
+        ++calls;
+        EXPECT_EQ(from.x, anchor.x);
+        EXPECT_EQ(to.z, target.z);
+        return ports::RuntimeVec3{4, 5, 6};
+    };
+    auto expectTarget = [&](Vec3 const& from) {
+        auto const point = h.backend.clipCameraRay(from, target);
+        EXPECT_EQ(point.x, target.x);
+        EXPECT_EQ(point.y, target.y);
+        EXPECT_EQ(point.z, target.z);
+    };
+    expectTarget(anchor);
+    h.join();
+    h.runtime.caps.blockRaycast = false;
+    expectTarget(anchor);
+    h.runtime.caps.blockRaycast = true;
+    expectTarget(target);
+    EXPECT_EQ(calls, 0);
+    auto const clipped = h.backend.clipCameraRay(anchor, target);
+    EXPECT_EQ(clipped.x, 4);
+    EXPECT_EQ(clipped.y, 5);
+    EXPECT_EQ(clipped.z, 6);
+    h.backend.beginDimensionChange(1);
+    ASSERT_TRUE(h.backend.worldState().dimensionTransitionPending);
+    expectTarget(anchor);
+    EXPECT_EQ(calls, 1);
+}
+
+TEST(GameRuntimeReplaySupportTest, ContainerChecksInventoryEntityAndBlockBeforeOpening) {
+    for (bool entity : {false, true}) {
+        RuntimeReplay h;
+        h.join();
+        h.backend.applyGamePacket(Packets::ContainerOpen, containerOpen(-1, -1));
+        auto const payload = containerOpen(entity ? 42 : -1);
+        h.backend.applyGamePacket(Packets::ContainerOpen, payload);
+        EXPECT_TRUE(h.runtime.injectedPackets.empty());
+        EXPECT_TRUE(h.runtime.containerKeepOpenHistory.empty());
+        if (entity) h.runtime.knownEntities.insert(42);
+        else h.runtime.knownBlockEntities.emplace(-2, 64, 7);
+        h.backend.applyGamePacket(Packets::ContainerOpen, payload);
+        ASSERT_EQ(h.runtime.injectedPackets.size(), 1u);
+        EXPECT_EQ(h.runtime.injectedPackets.front().first, Packets::ContainerOpen);
+        EXPECT_EQ(h.runtime.injectedPackets.front().second, payload);
+        EXPECT_EQ(h.runtime.containerKeepOpenHistory, std::vector<bool>{true});
+        h.runtime.topScreen = "small_chest_screen";
+        h.backend.applyGamePacket(Packets::ContainerClose, core::protocol::encodeContainerClose(5, 0, false));
+        h.expectClosed();
+    }
+}
+
+TEST(GameRuntimeReplaySupportTest, DeferredEntityProbePublishesBeforeInjectionAndFollowEndCloses) {
+    RuntimeReplay h;
+    h.join();
+    h.runtime.onGameThread           = false;
+    h.runtime.autoRunGameThreadTasks = false;
+    h.backend.applyGamePacket(Packets::ContainerOpen, containerOpen(42));
+    ASSERT_EQ(h.runtime.pendingGameThreadTasks.size(), 1u);
+    h.runtime.knownEntities.insert(42);
+    h.runtime.drainGameThreadTasks();
+    EXPECT_TRUE(h.runtime.containerKeepOpenHistory.empty());
+    h.backend.afterReplayTickAdvanced(false);
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory, std::vector<bool>{true});
+    EXPECT_TRUE(h.runtime.injectedPackets.empty());
+    h.runtime.drainGameThreadTasks();
+    ASSERT_EQ(h.runtime.injectedPackets.size(), 1u);
+    EXPECT_EQ(h.runtime.injectedPackets.front().second, containerOpen(42));
+    h.runtime.topScreen = "small_chest_screen";
+    h.backend.setFollowingRecorder(false);
+    h.runtime.drainGameThreadTasks();
+    h.expectClosed();
+}
+
+TEST(GameRuntimeReplaySupportTest, RecordedCloseCancelsDeferredBlockProbe) {
+    RuntimeReplay h;
+    h.join();
+    h.runtime.onGameThread           = false;
+    h.runtime.autoRunGameThreadTasks = false;
+    h.runtime.knownBlockEntities.emplace(-2, 64, 7);
+    h.backend.applyGamePacket(Packets::ContainerOpen, containerOpen());
+    ASSERT_EQ(h.runtime.pendingGameThreadTasks.size(), 1u);
+    h.backend.applyGamePacket(Packets::ContainerClose, core::protocol::encodeContainerClose(5, 0, true));
+    h.runtime.drainGameThreadTasks();
+    h.backend.afterReplayTickAdvanced(false);
+    h.runtime.drainGameThreadTasks();
+    EXPECT_TRUE(h.runtime.injectedPackets.empty());
+    EXPECT_TRUE(h.runtime.containerKeepOpenHistory.empty());
+}
+
+TEST(GameRuntimeReplaySupportTest, LeavingReplayClosesActiveContainer) {
+    RuntimeReplay h;
+    h.join();
+    h.openChest();
+    h.backend.leaveReplayWorld();
+    h.expectClosed();
+}
+
+TEST(GameRuntimeReplaySupportTest, TradeRefreshUpdatesActiveScreenInPlace) {
+    RuntimeReplay h;
+    h.join();
+    h.runtime.knownEntities.insert(42);
+    core::format::ByteBuffer trade;
+    trade.writeByte(3);
+    trade.writeByte(15);
+    trade.writeVarInt(0);
+    trade.writeVarInt(1);
+    trade.writeVarInt64(42);
+    trade.writeVarInt64(99);
+    h.backend.applyGamePacket(Packets::UpdateTrade, trade.view());
+    h.runtime.topScreen = "trade_screen";
+    trade.writeByte(10);
+    h.backend.applyGamePacket(Packets::UpdateTrade, trade.view());
+    ASSERT_EQ(h.runtime.injectedPackets.size(), 2u);
+    EXPECT_EQ(h.runtime.injectedPackets.back().first, Packets::UpdateTrade);
+    EXPECT_EQ(h.runtime.injectedPackets.back().second, trade.view());
+    EXPECT_TRUE(h.runtime.poppedScreens.empty());
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory, std::vector<bool>{true});
+}
+
+TEST(GameRuntimeReplaySupportTest, ModalFormClosesWithEmptyClientboundCloseScreen) {
+    RuntimeReplay h;
+    h.join();
+    h.backend.applyGamePacket(Packets::ShowModalForm, "form");
+    h.backend.setFollowingRecorder(false);
+    ASSERT_EQ(h.runtime.injectedPackets.size(), 2u);
+    EXPECT_EQ(h.runtime.injectedPackets.front().first, Packets::ShowModalForm);
+    EXPECT_EQ(h.runtime.injectedPackets.back().first, Packets::ClientboundCloseScreen);
+    EXPECT_TRUE(h.runtime.injectedPackets.back().second.empty());
+}
+
+TEST(GameRuntimeReplaySupportTest, MatchingFastForwardPreservesPreviewButSnapshotWaitsForPop) {
+    RuntimeReplay h;
+    h.join();
+    h.openChest();
+    EXPECT_EQ(h.backend.prepareMutationForSeek(3, true), Gate::Ready);
+    EXPECT_FALSE(h.backend.isWaitingForScreenClose());
+    EXPECT_TRUE(h.runtime.poppedScreens.empty());
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory, std::vector<bool>{true});
+    EXPECT_EQ(h.backend.prepareMutationForSnapshot(), Gate::Wait);
+    EXPECT_TRUE(h.backend.isWaitingForScreenClose());
+    h.expectClosed();
+    EXPECT_EQ(h.backend.prepareMutationForSnapshot(), Gate::Ready);
+    EXPECT_FALSE(h.backend.isWaitingForScreenClose());
+}
+
+TEST(GameRuntimeReplaySupportTest, SeekGateBoundsWaitForUnresponsiveScreen) {
+    RuntimeReplay h;
+    h.join();
+    h.openChest();
+    h.runtime.delayScreenPop = true;
+    for (int i = 0; i < Preview::kMaxCloseWaitTicks; ++i) {
+        EXPECT_EQ(h.backend.prepareMutationForSeek(0, false), Gate::Wait);
+        EXPECT_TRUE(h.backend.isWaitingForScreenClose());
+    }
+    EXPECT_FALSE(h.runtime.poppedScreens.empty());
+    EXPECT_EQ(h.backend.prepareMutationForSeek(0, false), Gate::Ready);
+    EXPECT_FALSE(h.backend.isWaitingForScreenClose());
+    EXPECT_EQ(h.runtime.injectedPackets.size(), 2u);
+}
+
+TEST(GameRuntimeReplaySupportTest, ExportInitializationDefersRecordedPreviewUntilLanding) {
+    RuntimeReplay h;
+    h.join();
+    h.runtime.knownBlockEntities.emplace(-2, 64, 7);
+    h.backend.onExportTimeline(true);
+    h.backend.applyGamePacket(Packets::ContainerOpen, containerOpen());
+    h.backend.onTickAdvanced(1, false);
+    h.backend.afterReplayTickAdvanced(false);
+    EXPECT_TRUE(h.runtime.injectedPackets.empty());
+    h.backend.onExportInitFinished();
+    ASSERT_EQ(h.runtime.injectedPackets.size(), 1u);
+    EXPECT_EQ(h.runtime.injectedPackets.front().first, Packets::ContainerOpen);
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory, std::vector<bool>{true});
+}
+
+TEST(GameRuntimeReplaySupportTest, NativeCloseReleasesPreviewWithoutReopeningOrSendingClose) {
+    RuntimeReplay h;
+    h.join();
+    h.openChest();
+    h.runtime.topScreen = "hud_screen";
+    h.backend.onTickAdvanced(1, false);
+    for (int i = 1; i < Preview::kNativeCloseCheckMinTicks; ++i) h.backend.afterReplayTickAdvanced(false);
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory, std::vector<bool>{true});
+    h.backend.afterReplayTickAdvanced(false);
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory, (std::vector<bool>{true, false}));
+    h.backend.afterReplayTickAdvanced(false);
+    h.backend.setFollowingRecorder(false);
+    EXPECT_EQ(h.runtime.injectedPackets.size(), 1u);
+}
+
+TEST(GameRuntimeReplaySupportTest, FrameLoopRetriesInitialSnapshotAndPendingSeekAfterScreenPop) {
+    RuntimeReplay h;
+    h.host.protocolVersion = 944;
+    fakes::FakeZipArchive       zip;
+    fakes::ScopedFakeZipArchive scopedZip(zip);
+    core::format::PlaybackArchiveWriter writer;
+    writer.begin({.displayName = "Gate", .gameVersion = "1.26.60", .protocolVersion = 944, .ticksPerChunk = 20}, {});
+    writer.recordPacket(Packets::SetTime, encodeSetTimePayload(100));
+    for (int i = 0; i < 8; ++i) writer.recordTick();
+    std::string error;
+    ASSERT_TRUE(writer.finishAndSave(zip, "memory/gate.playback", &error)) << error;
+
+    ASSERT_FALSE(h.backend.capabilities().usesClientTickLoop);
+    core::replay::ReplayEngine engine(h.backend);
+    ASSERT_TRUE(engine.start("memory/gate.playback"));
+    h.runtime.topScreen = "inventory_screen";
+    engine.tickFrame(0.0f);
+    EXPECT_TRUE(engine.isWaitingForScreenClose());
+    EXPECT_TRUE(h.backend.isReplaySettled());
+    engine.tickFrame(0.0f);
+    EXPECT_FALSE(engine.isWaitingForScreenClose());
+
+    h.runtime.topScreen = "trade_screen";
+    auto const applied = engine.getAppliedReplayTick();
+    engine.requestSeek(5);
+    engine.tickFrame(0.0f);
+    EXPECT_TRUE(engine.isWaitingForScreenClose());
+    EXPECT_TRUE(engine.isSeekPending());
+    EXPECT_EQ(engine.getAppliedReplayTick(), applied);
+    engine.tickFrame(0.0f);
+    EXPECT_FALSE(engine.isWaitingForScreenClose());
+    EXPECT_FALSE(engine.isSeekPending());
+    EXPECT_EQ(engine.getAppliedReplayTick(), 5);
+    EXPECT_EQ(h.runtime.poppedScreens, (std::vector<std::string>{"inventory_screen", "trade_screen"}));
 }
 
 TEST(GameRuntimeReplaySupportTest, MemoryAudioCapabilityTracksRuntime) {

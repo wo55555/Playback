@@ -14,6 +14,12 @@
 
 namespace playback::ports {
 
+struct RuntimeVec3 {
+    float x{0.0f};
+    float y{0.0f};
+    float z{0.0f};
+};
+
 struct LivePose {
     float x{0.0f};
     float y{70.0f};
@@ -45,6 +51,9 @@ struct RuntimeCapabilities {
     bool nativeUi{false};
     bool resourcePacks{false};
     bool memoryAudio{false};
+    bool seekFreeze{false};
+    bool screenPreview{false};
+    bool blockRaycast{false};
 };
 
 struct RuntimeMemorySoundRequest {
@@ -81,6 +90,19 @@ public:
     [[nodiscard]] virtual std::filesystem::path            worldsRootPath() const            = 0;
     [[nodiscard]] virtual LivePose                         readLivePose() const              = 0;
     [[nodiscard]] virtual std::vector<WorldEntitySnapshot> queryWorldEntities() const        = 0;
+
+    // Optional game-thread, screen preview and world queries.
+    [[nodiscard]] virtual bool        isOnGameThread() const noexcept { return false; }
+    [[nodiscard]] virtual std::string topScreenName() const { return {}; }
+    virtual bool                      popTopScreenIfExpected(std::string_view /*expected*/) { return false; }
+    virtual void                      setContainerKeepOpen(bool /*enabled*/) {}
+    [[nodiscard]] virtual uint64_t    containerKeepOpenOverrides() const noexcept { return 0; }
+    [[nodiscard]] virtual bool        hasEntity(int64_t /*uniqueId*/) const { return false; }
+    [[nodiscard]] virtual bool        hasBlockEntity(int32_t /*x*/, int32_t /*y*/, int32_t /*z*/) const { return false; }
+    [[nodiscard]] virtual std::optional<RuntimeVec3>
+    clipCameraRay(RuntimeVec3 const& /*anchor*/, RuntimeVec3 const& /*target*/) const {
+        return std::nullopt;
+    }
 
     // Camera, simulation and HUD controls
     virtual void applyCameraOverride(float x, float y, float z, float yaw, float pitch, float fov) = 0;

@@ -41,6 +41,7 @@ public:
     void setFrameRenderCallback(FrameRenderCallback cb);
     void setExportFrameCapture(AndroidExportFrameCapture* capture) noexcept;
     void setExportRenderSizeActive(bool active) noexcept;
+    void setSeekFreezeCaptureArmed(bool armed) noexcept;
 
     void                                   setSafeAreaInsets(float left, float top, float right, float bottom) noexcept;
     [[nodiscard]] core::ui::SafeAreaInsets safeAreaInsets() const noexcept;
@@ -95,7 +96,9 @@ private:
     };
 
     void                ensureImGuiInitialized();
-    void                renderImGuiFrame(int width, int height);
+    void                renderImGuiFrame(int width, int height, bool seekFrozen);
+    void                captureFrozenGameFrame(int width, int height);
+    void                clearFrozenGameFrame(bool deleteGlObject);
     [[nodiscard]] float resolveDisplayDensity(int width, int height) noexcept;
     void                refreshAndroidWindowMetrics(int width, int height) noexcept;
     void                serviceCaptureRequest(int width, int height, bool beforeUiStage);
@@ -108,6 +111,7 @@ private:
     std::atomic<uint64_t>                   mFrameCount{0};
     std::atomic<AndroidExportFrameCapture*> mExportCapture{nullptr};
     std::atomic<bool>                       mExportRenderSizeActive{false};
+    std::atomic<bool>                       mSeekFreezeCaptureArmed{false};
     std::atomic<int>                        mNativeWindowWidth{0};
     std::atomic<int>                        mNativeWindowHeight{0};
     std::atomic<int>                        mSurfaceWidth{0};
@@ -130,6 +134,10 @@ private:
     void* mBoundEglContext{nullptr};
 #endif
     bool                                  mImguiInitialized{false};
+    unsigned int                          mFrozenGameTex{};
+    int                                   mFrozenGameW{};
+    int                                   mFrozenGameH{};
+    bool                                  mHasFrozenGameFrame{false};
     bool                                  mSoftKeyboardShown{false};
     std::chrono::steady_clock::time_point mLastFrameTime{};
     ImGuiStyle                            mBaseStyle{};

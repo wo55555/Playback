@@ -180,6 +180,7 @@ public:
     virtual void clearEntityVisibility() {}
     // Forgets the last visibility push so the next apply resolves and pushes again.
     virtual void invalidateEntityVisibility() noexcept {}
+    virtual void setFollowingRecorder(bool /*following*/) {}
     virtual void syncPreviewAfterSeek() {}
 
     // True once pending packet and sub-chunk injections have drained. Export waits on this before the next tick.
@@ -252,6 +253,8 @@ public:
     virtual void               afterReplayTickAdvanced(bool bulkCatchUp) { (void)bulkCatchUp; }
 
     // Mutation gate, seek window & failure
+    [[nodiscard]] virtual bool isWaitingForScreenClose() const noexcept { return false; }
+    [[nodiscard]] virtual bool isSeekDrainPending() const noexcept { return false; }
     [[nodiscard]] virtual MutationGateStatus prepareMutationForSnapshot() { return MutationGateStatus::Ready; }
     [[nodiscard]] virtual MutationGateStatus prepareMutationForSeek(int targetTick, bool fastForward) {
         (void)targetTick;

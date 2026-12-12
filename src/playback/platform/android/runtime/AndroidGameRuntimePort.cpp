@@ -29,6 +29,9 @@ ports::RuntimeCapabilities AndroidGameRuntimePort::capabilities() const noexcept
     caps.nativeUi                 = rt.isNativeUiHooked();
     caps.resourcePacks            = rt.hasResourcePackRepoHooks();
     caps.memoryAudio              = hasFmodMemoryPlaybackApi();
+    caps.seekFreeze               = rt.isSeekFreezeHooked() || rt.hasSeekFreezeHooks();
+    caps.screenPreview            = rt.hasScreenPreviewHooks();
+    caps.blockRaycast             = rt.hasBlockRaycastHooks();
     return caps;
 }
 
@@ -91,6 +94,36 @@ void AndroidGameRuntimePort::clearMemorySoundCache() {
 }
 
 bool AndroidGameRuntimePort::isInWorld() const noexcept { return AndroidGameRuntime::instance().isInWorld(); }
+
+bool AndroidGameRuntimePort::isOnGameThread() const noexcept { return AndroidGameRuntime::instance().isOnGameThread(); }
+
+std::string AndroidGameRuntimePort::topScreenName() const { return AndroidGameRuntime::instance().currentTopScreen(); }
+
+bool AndroidGameRuntimePort::popTopScreenIfExpected(std::string_view expected) {
+    return AndroidGameRuntime::instance().popTopScreenIfExpected(expected);
+}
+
+void AndroidGameRuntimePort::setContainerKeepOpen(bool enabled) {
+    AndroidGameRuntime::instance().setContainerKeepOpen(enabled);
+}
+
+uint64_t AndroidGameRuntimePort::containerKeepOpenOverrides() const noexcept {
+    return AndroidGameRuntime::instance().containerKeepOpenOverrides();
+}
+
+bool AndroidGameRuntimePort::hasEntity(int64_t uniqueId) const {
+    return AndroidGameRuntime::instance().hasEntity(uniqueId);
+}
+
+bool AndroidGameRuntimePort::hasBlockEntity(int32_t x, int32_t y, int32_t z) const {
+    return AndroidGameRuntime::instance().hasBlockEntity(x, y, z);
+}
+
+std::optional<ports::RuntimeVec3> AndroidGameRuntimePort::clipCameraRay(
+    ports::RuntimeVec3 const& anchor, ports::RuntimeVec3 const& target
+) const {
+    return AndroidGameRuntime::instance().clipCameraRay(anchor, target);
+}
 
 bool AndroidGameRuntimePort::isInServer() const noexcept { return AndroidGameRuntime::instance().isInServer(); }
 
