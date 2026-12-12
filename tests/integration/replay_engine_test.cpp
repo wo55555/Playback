@@ -1025,5 +1025,119 @@ TEST(ReplayEngineTest, SequentialPlaybackDispatchesForcedSnapshotAcrossChunks) {
     EXPECT_TRUE(sawChunk1Tick0);
 }
 
+TEST(ReplayEngineTest, SeekAcrossChunksDispatchesModBaselineAndRecordWithExactTick) {
+    namespace ActionNames = core::action::ActionNames;
+
+    ScopedTempDir    temp("replay_seek_mod_tick");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    std::array<core::format::ModChannelDictEntry, 1> const dictEntries{
+        core::format::ModChannelDictEntry{1u, 0u, 1u, "test_mod:state"},
+    };
+
+    std::string chunk0Bytes;
+    {
+        core::format::PlaybackChunkWriter writer;
+        writer.writeHeader();
+        writer.startSnapshot();
+        writer.writeSnapshotContext(
+            PlaybackSnapshotContext{
+                .dimensionId   = 0,
+                .dimensionName = "minecraft:overworld",
+            }
+        );
+        writer.writeConfigurationPacket(PacketIds::StartGame, "config_start_game");
+        writer.startAction(ActionNames::ModChannelDict);
+        core::format::writeModChannelDict(writer.stream(), dictEntries);
+        writer.finishAction(ActionNames::ModChannelDict);
+        writer.endSnapshot();
+        for (int i = 0; i < 5; ++i) {
+            writer.writeNextTick();
+        }
+        chunk0Bytes = writer.popBuffer();
+    }
+
+    std::string chunk1Bytes;
+    {
+        core::format::PlaybackChunkWriter writer;
+        writer.writeHeader();
+        writer.startSnapshot();
+        writer.writeSnapshotContext(
+            PlaybackSnapshotContext{
+                .dimensionId   = 0,
+                .dimensionName = "minecraft:overworld",
+            }
+        );
+        writer.startAction(ActionNames::ModChannelDict);
+        core::format::writeModChannelDict(writer.stream(), dictEntries);
+        writer.finishAction(ActionNames::ModChannelDict);
+        std::array<core::format::ModDataEntry, 1> const baselineEntries{
+            core::format::ModDataEntry{1u, true, 5001, {0xAA}},
+        };
+        writer.startAction(ActionNames::ModStateBaseline);
+        core::format::writeModStateBaseline(writer.stream(), baselineEntries);
+        writer.finishAction(ActionNames::ModStateBaseline);
+        writer.endSnapshot();
+
+        writer.startAction(ActionNames::ModData);
+        core::format::writeModData(writer.stream(), core::format::ModDataEntry{1u, false, 5001, {0xBB}});
+        writer.finishAction(ActionNames::ModData);
+        writer.writeNextTick();
+        writer.writeNextTick();
+        chunk1Bytes = writer.popBuffer();
+    }
+
+    core::format::PlaybackMeta meta;
+    meta.schemaVersion   = core::format::PlaybackMeta::SchemaVersion;
+    meta.replayUuid      = "synthetic-mod-tick-uuid";
+    meta.name            = "SyntheticModTick";
+    meta.worldName       = "SyntheticWorld";
+    meta.totalTicks      = 7;
+    meta.gameVersion     = "1.26.60";
+    meta.protocolVersion = 944;
+    meta.chunks.insert_or_assign("chunk_0.bin", core::format::PlaybackChunkMeta{5, false});
+    meta.chunks.insert_or_assign("chunk_1.bin", core::format::PlaybackChunkMeta{2, false});
+
+    std::filesystem::path const archivePath = temp.child("mod_tick.playback");
+    std::string                 zipErr;
+    ASSERT_TRUE(zipPort.get().writeArchive(
+        archivePath,
+        {
+            ports::ZipWriteEntry{"metadata.json", toZipBytes(meta.toJson())},
+            ports::ZipWriteEntry{"chunk_0.bin",   toZipBytes(chunk0Bytes)  },
+            ports::ZipWriteEntry{"chunk_1.bin",   toZipBytes(chunk1Bytes)  },
+    },
+        zipErr
+    )) << zipErr;
+
+    FakeReplayBackend replayBackend;
+    ReplayEngine      replay(replayBackend);
+    ASSERT_TRUE(replay.start(archivePath));
+
+    replayBackend.modEvents.clear();
+    replay.requestSeek(5);
+    replay.tickFrame(0.0f);
+    replay.tickFrame(0.05f);
+
+    bool sawBaseline = false;
+    bool sawTick5    = false;
+    for (auto const& ev : replayBackend.modEvents) {
+        if (ev.channelName == "test_mod:state" && ev.isBaseline) {
+            sawBaseline = true;
+            EXPECT_EQ(ev.tick, 5);
+            EXPECT_EQ(ev.payload, (std::vector<uint8_t>{0xAA}));
+        } else if (ev.channelName == "test_mod:state" && !ev.isBaseline && ev.payload == std::vector<uint8_t>{0xBB}) {
+            sawTick5 = true;
+            EXPECT_EQ(ev.tick, 5);
+        }
+    }
+    EXPECT_TRUE(sawBaseline);
+    EXPECT_TRUE(sawTick5);
+}
+
 } // namespace
 } // namespace playback

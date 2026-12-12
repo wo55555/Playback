@@ -630,5 +630,73 @@ TEST(SoftwareOfflineRenderTest, PublishAndClearDriveExportCameraContextAndRender
     EXPECT_EQ(finishCalls, 1);
 }
 
+TEST(SoftwareOfflineRenderTest, PublishResetsSubjectFlagsWhenCameraSampleIsMissing) {
+    Counters          counters;
+    std::vector<bool> hiddenCalls;
+    std::vector<bool> thirdPersonCalls;
+
+    auto sources                  = counters.sources();
+    sources.setSubjectHidden      = [&](bool hidden) { hiddenCalls.push_back(hidden); };
+    sources.setSubjectThirdPerson = [&](bool thirdPerson) { thirdPersonCalls.push_back(thirdPerson); };
+
+    auto const port = makeSoftwareOfflineRenderPlatformPort(sources);
+
+    state::editing::model::EditorStateExt project;
+    project.totalTicks = 20;
+    state::editing::model::CameraEntity camera;
+    camera.id   = "camera_1";
+    camera.name = "Camera 1";
+    state::editing::model::Clip clip;
+    clip.id      = "clip_1";
+    clip.name    = "Clip 1";
+    clip.inTick  = 0;
+    clip.outTick = 6;
+    camera.clips.push_back(clip);
+
+    state::editing::model::CameraKeyframe fpKey;
+    fpKey.mode = state::editing::model::CameraKeyframeMode::FirstPerson;
+    camera.keysByTick.emplace(0, fpKey);
+
+    state::editing::model::CameraKeyframe tpKey;
+    tpKey.mode = state::editing::model::CameraKeyframeMode::ThirdPerson;
+    camera.keysByTick.emplace(4, tpKey);
+    project.cameras.push_back(std::move(camera));
+
+    auto timeline = std::make_shared<keyframe::CameraTimelineEvaluator>(
+        std::move(project),
+        std::nullopt,
+        false,
+        std::vector<int>{},
+        [](visuals::ReplaySampleTime const&, std::string const&, bool) -> std::optional<keyframe::CameraRenderState> {
+            return keyframe::CameraRenderState{};
+        }
+    );
+    keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Export, timeline);
+
+    OfflineRenderClockToken token;
+    ASSERT_EQ(port.publishClockSample(sampleAt(2), token), OfflineRenderClockPublishResult::Published);
+    ASSERT_EQ(hiddenCalls.size(), 1u);
+    ASSERT_EQ(thirdPersonCalls.size(), 1u);
+    EXPECT_TRUE(hiddenCalls.back());
+    EXPECT_FALSE(thirdPersonCalls.back());
+    port.clearClockSample(token);
+
+    ASSERT_EQ(port.publishClockSample(sampleAt(5), token), OfflineRenderClockPublishResult::Published);
+    ASSERT_EQ(hiddenCalls.size(), 2u);
+    ASSERT_EQ(thirdPersonCalls.size(), 2u);
+    EXPECT_FALSE(hiddenCalls.back());
+    EXPECT_TRUE(thirdPersonCalls.back());
+    port.clearClockSample(token);
+
+    ASSERT_EQ(port.publishClockSample(sampleAt(10), token), OfflineRenderClockPublishResult::Published);
+    ASSERT_EQ(hiddenCalls.size(), 3u);
+    ASSERT_EQ(thirdPersonCalls.size(), 3u);
+    EXPECT_FALSE(hiddenCalls.back());
+    EXPECT_FALSE(thirdPersonCalls.back());
+    port.clearClockSample(token);
+
+    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Export, timeline);
+}
+
 } // namespace
 } // namespace playback::exporting

@@ -90,12 +90,12 @@ public:
             return OfflineRenderClockPublishResult::Published;
         }
 
-        if (cameraSample) {
-            bool const firstPerson = cameraSample->mode == state::editing::model::CameraKeyframeMode::FirstPerson;
-            bool const thirdPerson = cameraSample->mode == state::editing::model::CameraKeyframeMode::ThirdPerson;
-            if (mSources.setSubjectHidden) mSources.setSubjectHidden(firstPerson);
-            if (mSources.setSubjectThirdPerson) mSources.setSubjectThirdPerson(thirdPerson);
-        }
+        bool const firstPerson =
+            cameraSample && cameraSample->mode == state::editing::model::CameraKeyframeMode::FirstPerson;
+        bool const thirdPerson =
+            cameraSample && cameraSample->mode == state::editing::model::CameraKeyframeMode::ThirdPerson;
+        if (mSources.setSubjectHidden) mSources.setSubjectHidden(firstPerson);
+        if (mSources.setSubjectThirdPerson) mSources.setSubjectThirdPerson(thirdPerson);
         if (mSources.advanceRenderTime) mSources.advanceRenderTime(sample.kind, sample.deltaTicks, true);
         return OfflineRenderClockPublishResult::Published;
     }
