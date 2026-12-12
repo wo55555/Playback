@@ -9,14 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Added a World page to the editor inspector that lists the replay's players and entities with search and category filters, lets you hide or show each one individually or show them all again at once, and provides a render filter for players, spectators, hostile mobs, passive mobs, item drops, XP orbs, projectiles, other entities, and particles; hidden entities and filters are saved with the project, can be undone, and apply to both replay preview and export.
-- Exports can now be paused and resumed from the export progress panel; elapsed time and the remaining-time estimate leave the paused time out.
-- Added an Export page to the editor inspector with built-in and saved export presets, a file size estimate that adjusts to earlier exports, a time estimate once an export has been timed, and default file names made from the world name, date and scene.
-- Export now writes MP4, MKV, MOV, WebM, GIF or PNG sequences with H.264, H.265, AV1, VP9 or ProRes, using NVIDIA, AMD, Intel or Media Foundation hardware encoders when the installed GPU driver supports them. Choices that cannot be used on this machine or with the chosen format stay visible but grayed out with the reason.
-- World page: a Sky option (Vanilla / Solid color) replaces the sky, sun, moon, stars and clouds with one key color in preview and export, with green, blue, magenta, black and white presets and a custom color. Vanilla renderer, Overworld only.
-- Transparent background export: PNG sequence, ProRes 4444 and VP9 WebM keep the sky transparent on the vanilla renderer. The export draws the solid sky itself and keys it out at supersampled resolution before downscaling, so sky edges get partial alpha without a key-colored fringe. The Export page's Background card turns it on, says why it is unavailable (unsupported renderer, non-Overworld dimension, camera underwater, or incompatible format), and shows the current sky and key color with a link to the World page.
-- Preview composition guides: toggle rule of thirds, center cross, and safe frame overlays from the preview toolbar.
-- Preview viewport right-click menu on entities and blocks to hide entities, follow them, move the camera nearby, locate them in the World page, or copy block coordinates, alongside quick follow and move-camera buttons on World entity rows.
 - Added a touch-first compact mobile workspace shell with a safe-area-aware adaptive top bar, a draggable three-detent timeline sheet with a collapsed mini-scrubber, a virtual free-camera joystick and third-person orbit pad with touch look dragging, a floating quick-action rail, and a slide-over inspector drawer with horizontal page tabs.
 - Added an experimental universal Android ARM64 preload build supporting Minecraft 1.26.1x through 1.26.6x with a transparent live-3D overlay viewport, a localized collapsible and draggable floating glass launcher pill, Android Back-button hierarchical dismissal, touch-driven Replay Browser and compact editor, `.playback` archive management, runtime world-tick and camera hooks, and full feature parity with desktop editing and export.
 - Android video export now supports MP4, MKV, MOV, WebM, GIF, and PNG sequences with hardware and software encoders, custom output resolutions, and supersampling (SSAA) independent of the device screen size.
@@ -26,9 +18,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Replay time of day and weather are now applied on Android.
 - Updated FFmpeg to 8.1.2 and unified video encoding, audio muxing, and external audio decoding onto bundled in-process libraries across Windows and Android, removing the external FFmpeg subprocess dependency on Windows.
 - The third-person camera distance slider now accepts typed values above its default slider range for wider framing.
+
+## [0.4.4-mc26.20] - 2026-12-13
+
+### Added
+
+- Added a World page to the editor inspector that lists the replay's players and entities with search and category filters, lets you hide or show each one individually or show them all again at once, and provides a render filter for players, spectators, hostile mobs, passive mobs, item drops, XP orbs, projectiles, other entities, and particles; hidden entities and filters are saved with the project, can be undone, and apply to both replay preview and export.
+- Exports can now be paused and resumed from the export progress panel; elapsed time and the remaining-time estimate leave the paused time out.
+- Added an Export page to the editor inspector with built-in and saved export presets, a file size estimate that adjusts to earlier exports, a time estimate once an export has been timed, and default file names made from the world name, date and scene.
+- Export now writes MP4, MKV, MOV, WebM, GIF or PNG sequences with H.264, H.265, AV1, VP9 or ProRes, using NVIDIA, AMD, Intel or Media Foundation hardware encoders when the installed GPU driver supports them. Choices that cannot be used on this machine or with the chosen format stay visible but grayed out with the reason.
+- World page: a Sky option (Vanilla / Solid color) replaces the sky, sun, moon, stars and clouds with one key color in preview and export, with green, blue, magenta, black and white presets and a custom color. Vanilla renderer, Overworld only.
+- Transparent background export: PNG sequence, ProRes 4444 and VP9 WebM keep the sky transparent on the vanilla renderer. The export draws the solid sky itself and keys it out at supersampled resolution before downscaling, so sky edges get partial alpha without a key-colored fringe. The Export page's Background card turns it on, says why it is unavailable (unsupported renderer, non-Overworld dimension, camera underwater, or incompatible format), and shows the current sky and key color with a link to the World page.
+- Preview composition guides: toggle rule of thirds, center cross, and safe frame overlays from the preview toolbar.
+- Preview viewport right-click menu on entities and blocks to hide entities, follow them, move the camera nearby, locate them in the World page, or copy block coordinates, alongside quick follow and move-camera buttons on World entity rows.
+### Changed
+
 - Moved the Player Name Tags and Mob Name Tags toggles from the Preview panel to the new World panel.
 - Export settings moved from the export dialog to the inspector's Export page, which the Export tab, `Ctrl+E` and the clip and scene export actions now open with the matching range. The export progress screen shows frames, elapsed and remaining time on one line with pause and cancel buttons.
 - PNG sequence exports without a transparent background are written as 24-bit RGB, which makes the files smaller.
@@ -54,6 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Opening a replay world on Android no longer freezes the game on the first frames after the player appears, while the dimension id is not yet available.
 - Export frames that fall outside every camera clip now keep the free camera's viewpoint instead of jumping to wherever the player was parked by the last scrub.
 - Fixed local singleplayer recording forwarding integrated server chunk loads into client chunk tracking.
+### Fixed
+
+- Video export now waits for visible terrain to finish loading and skips chunk fade-in so chunks no longer appear empty or pop into view in the opening frames.
 - Fixed a crash when scrubbing the replay timeline or right-clicking the viewport with a custom third-person block-colliding camera active.
 - Campfire smoke, torch and candle flames, end rod sparkles, drips, portal particles, and other continuous block particles now keep appearing after seeking on the timeline instead of stopping for the rest of the session.
 - MP4 exports with audio now keep their index at the start of the file after the audio is added, so they start playing right away when streamed or opened before fully loading.
@@ -66,7 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The editor playhead now returns to its pre-export position after an export finishes or is cancelled instead of jumping to the out point.
 - Exporting without camera keyframes now matches the preview camera's field of view instead of narrowing to 70 degrees.
 - Report the active export camera mode, followed actor, HUD visibility, and running export state accurately through the compatibility API during video export.
-- First-person video exports no longer fail camera verification or stall frames when third-party mods tilt the first-person view with recoil, shake, or camera-bone animations.
+- Video exports no longer fail camera verification or stall frames when third-party camera mods tilt the view with banking, recoil, shake, or camera-bone animations.
 - Reloading a replay at the current tick after toggling server resource packs now automatically returns past the Play menu and reopens the replay at the saved tick instead of getting stuck on the Play menu.
 - Replays that enter custom add-on dimensions now transition into and render those dimensions instead of failing at the portal.
 - Auto UI scale now defaults to Huge (175%) on displays 1300px tall or larger (1440p, 1600p, and 4K) so high-resolution screens open at a comfortable default size.
@@ -508,7 +517,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   > **This is the first public test release. Replay files and behavior may change before `1.0.0`.**
   > **Playback currently targets Windows x64 and the LeviLamina `26.10.*` client runtime.**
 
-[Unreleased]: https://github.com/wo55555/Playback/compare/v0.4.3-mc26.20...HEAD
+[Unreleased]: https://github.com/wo55555/Playback/compare/v0.4.4-mc26.20...HEAD
+[0.4.4-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.3-mc26.20...v0.4.4-mc26.20
 [0.4.3-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.2-mc26.20...v0.4.3-mc26.20
 [0.4.2-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.1-mc26.20...v0.4.2-mc26.20
 [0.4.1-mc26.20]: https://github.com/wo55555/Playback/compare/v0.4.0-mc26.20...v0.4.1-mc26.20

@@ -8,7 +8,7 @@ Playback supports **Windows x64** (LeviLamina client mod) and **Android ARM64 (E
 
 ### Windows x64 (LeviLamina)
 
-Choose the target package or Lip variant that matches the Minecraft and LeviLamina version used by your instance. Unified releases publish all active Windows ZIPs and `playback-ui.mcpack` under a single `v0.4.3` tag (existing `v0.4.3-mc*` tags also remain available on GitHub Releases).
+Choose the target package or Lip variant that matches the Minecraft and LeviLamina version used by your instance. Unified releases publish all active Windows ZIPs and `playback-ui.mcpack` under a single `v0.4.4` tag (existing `v0.4.4-mc*` tags also remain available on GitHub Releases).
 
 | Target ID | Minecraft / LeviLamina | Lip variant | Windows ZIP asset |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ All five targets are prereleases; install only the variant that matches your ins
 
 | Package | ABI / Loader | Supported Minecraft Bedrock Android |
 | --- | --- | --- |
-| `playback-android-0.4.3-arm64-v8a.levipack` | `arm64-v8a` · LeviLauncher / PreLoader (`preload-native`) | `1.26.1x` through `1.26.6x` (`1.26.10`–`1.26.66`) |
+| `playback-android-0.4.4-arm64-v8a.levipack` | `arm64-v8a` · LeviLauncher / PreLoader (`preload-native`) | `1.26.1x` through `1.26.6x` (`1.26.10`–`1.26.66`) |
 
 > [!IMPORTANT]
 > Use a clean LeviLamina (Windows) or LeviLauncher / PreLoader (Android) instance without other third-party mods whenever possible. Broad mod compatibility is not currently guaranteed.
@@ -33,7 +33,7 @@ All five targets are prereleases; install only the variant that matches your ins
 > Use standard/Fancy graphics for routine use. Ray tracing and Vibrant Visuals have received targeted export tests, but remain experimental. Some exports still show grid/dither patterns, and occasional native dimension-loading warnings remain under investigation.
 
 > [!CAUTION]
-> `v0.4.3` is a prerelease across every target. Replays recorded before `v0.4.0` are not supported and must be recorded again; older archives may not be detected as incompatible. The camera switch track was removed, and its data in earlier editor projects is dropped. Back up recordings and projects before upgrading; no migration is provided.
+> `v0.4.4` is a prerelease across every target. Replays recorded before `v0.4.0` are not supported and must be recorded again; older archives may not be detected as incompatible. The camera switch track was removed, and its data in earlier editor projects is dropped. Back up recordings and projects before upgrading; no migration is provided.
 
 ## Windows Installation with LeviLauncher and Lip
 
@@ -77,23 +77,23 @@ Launch or restart the game. The bundled button resource pack loads automatically
 
 ```powershell
 # Minecraft / LeviLamina 26.10
-lip install github.com/wo55555/Playback@0.4.3#client_mc26_10
+lip install github.com/wo55555/Playback@0.4.4#client_mc26_10
 
 # Minecraft / LeviLamina 26.20
-lip install github.com/wo55555/Playback@0.4.3#client_mc26_20
+lip install github.com/wo55555/Playback@0.4.4#client_mc26_20
 
 # Minecraft / LeviLamina 26.40
-lip install github.com/wo55555/Playback@0.4.3#client_mc26_40
+lip install github.com/wo55555/Playback@0.4.4#client_mc26_40
 
 # Minecraft / LeviLamina 26.51
-lip install github.com/wo55555/Playback@0.4.3#client_mc26_50
+lip install github.com/wo55555/Playback@0.4.4#client_mc26_50
 
 # Minecraft 1.26.60.5 / LeviLamina >=26.60.12 <26.61.0
-lip install github.com/wo55555/Playback@0.4.3#client_mc26_60
+lip install github.com/wo55555/Playback@0.4.4#client_mc26_60
 ```
 
 > [!NOTE]
-> The matching `#client_mc26_<ver>` variant suffix is required for multi-variant `tooth.json` installs. Always specify and verify the matching target; Lip does not select a variant automatically from the installed LeviLamina version. (Per-version `v0.4.3-mc*` tags on GitHub Releases continue to use `#client`.)
+> The matching `#client_mc26_<ver>` variant suffix is required for multi-variant `tooth.json` installs. Always specify and verify the matching target; Lip does not select a variant automatically from the installed LeviLamina version. (Per-version `v0.4.4-mc*` tags on GitHub Releases continue to use `#client`.)
 
 ## Windows Manual Installation
 
@@ -101,10 +101,10 @@ Download `Playback-mc<ver>-windows-x64.zip` (for example `Playback-mc26.20-windo
 
 ## Android Installation & Touch Editor (Experimental)
 
-Playback publishes a single universal Android ARM64 package, `playback-android-0.4.3-arm64-v8a.levipack`, built as a `preload-native` mod for **LeviLauncher / PreLoader**. It resolves runtime symbols dynamically across Minecraft Bedrock Android `1.26.1x` through `1.26.6x` (`1.26.10`–`1.26.66`).
+Playback publishes a single universal Android ARM64 package, `playback-android-0.4.4-arm64-v8a.levipack`, built as a `preload-native` mod for **LeviLauncher / PreLoader**. It resolves runtime symbols dynamically across Minecraft Bedrock Android `1.26.1x` through `1.26.6x` (`1.26.10`–`1.26.66`).
 
 1. Set up a Minecraft Bedrock `arm64-v8a` (`1.26.1x`–`1.26.6x`) instance in **LeviLauncher** with **PreLoader** enabled.
-2. Download `playback-android-0.4.3-arm64-v8a.levipack` from [Releases](https://github.com/wo55555/Playback/releases) and import it into LeviLauncher as a native mod package.
+2. Download `playback-android-0.4.4-arm64-v8a.levipack` from [Releases](https://github.com/wo55555/Playback/releases) and import it into LeviLauncher as a native mod package.
 3. Launch Minecraft. Once loaded, Playback provides:
    - **Floating launcher pill** — A collapsible, draggable pill overlay to start, pause, or stop recording and jump to the replay browser when not in a menu.
    - **Native Replay Browser** — Browse, import, rename, delete, and launch `.playback` archives directly from the main menu or pill.

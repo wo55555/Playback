@@ -5,7 +5,7 @@
   <p>An open-source Minecraft Bedrock replay recorder and cinematic camera editor for LeviLamina on Windows x64 and experimental PreLoader on Android ARM64, with experimental video export on Windows.</p>
 
   <p>
-    <img src="https://img.shields.io/badge/release-v0.4.3-4c8bf5?style=flat-square" alt="Playback v0.4.3">
+    <img src="https://img.shields.io/badge/release-v0.4.4-4c8bf5?style=flat-square" alt="Playback v0.4.4">
     <img src="https://img.shields.io/badge/Minecraft%20Bedrock-Windows%20x64-62b47a?style=flat-square" alt="Minecraft Bedrock for Windows x64">
     <img src="https://img.shields.io/badge/Android%20ARM64-experimental-e69f00?style=flat-square" alt="Android ARM64 experimental">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square" alt="AGPL-3.0 license"></a>
@@ -54,7 +54,7 @@ Playback records client-visible Minecraft Bedrock sessions into portable replay 
 ### Android ARM64 (Experimental, LeviLauncher / PreLoader)
 
 1. Install a supported Minecraft Bedrock `arm64-v8a` (`1.26.1x`–`1.26.6x`) instance in LeviLauncher with PreLoader enabled.
-2. Import the universal `playback-android-0.4.3-arm64-v8a.levipack` package as a native preload mod.
+2. Import the universal `playback-android-0.4.4-arm64-v8a.levipack` package as a native preload mod.
 3. Launch the game and use the floating launcher pill or main-menu **Playback** entry to record, browse replays, and edit cameras in the touch-first workspace.
 
 See the [installation and usage guide](docs/getting-started.md) for screenshots, exact Lip commands, manual installation, Android touch controls, recording, and replay instructions.
@@ -109,11 +109,11 @@ See the [installation and usage guide](docs/getting-started.md) for screenshots,
 
 ## Latest Changes
 
-`v0.4.3` introduces a versioned, zero-dependency V1 C ABI compatibility header and exported API table (paired with the standalone [playback-sdk](https://github.com/wo55555/playback-sdk)) across MC 26.10, MC 26.20, MC 26.40, MC 26.51, and MC 26.60, letting third-party mods query Playback state lock-free and record or replay custom mod state and event data natively inside replay archives (replacing the built-in OptiPiston bridge). This release also adds in-memory mod sound effect recording and offline video export with free-camera and third-person distance attenuation, first-person mod HUD overlay visibility synchronization, a configurable `ignoredCustomPackets` list, a persistent recording indicator position setting (`top_right`, `top_left`, or `hidden`), and independent Player and Mob Name Tags toggles.
+`v0.4.4` adds a World page to the inspector where you can hide individual entities, filter rendering by category, and set a solid sky color for keying. Right-click in the viewport to hide or follow an entity or copy block coordinates. The editor also adds preview composition guides and refreshes the toolbars and status bar. Continuous block particles now persist after seeking, custom add-on dimensions render correctly, and replays resume at the saved tick after server resource packs reload.
 
-This unified branch consolidates all Windows x64 targets (`26.10`–`26.60`) into a single codebase driven by `targets/matrix.json`, adds the World inspector page (entity visibility, render filters, solid-color sky, and transparent-background keying on the vanilla renderer), expands the Export inspector page (presets, pause/resume, MP4/MKV/MOV/WebM/GIF/PNG with H.264/H.265/AV1/VP9/ProRes, hardware encoders, and bundled FFmpeg 8.1.2 on Windows), adds preview composition guides, and introduces the experimental universal Android ARM64 build (`1.26.1x`–`1.26.6x`) with a touch-first compact UI.
+The redesigned Export page in the inspector offers presets and file size and time estimates. You can pause and resume exports. Bundled FFmpeg 8.1.2 on Windows supports MP4, MKV, MOV, WebM, GIF and PNG sequences, with H.264, H.265, AV1, VP9 or ProRes and hardware encoding where available. PNG sequences, ProRes 4444 and VP9 WebM support transparent backgrounds in the Overworld with the vanilla renderer. Exports now wait for visible terrain to load, skip chunk fade-in and handle third-party camera effects without stalling. The compatibility API now reports export and camera state accurately.
 
-Playback also suspends background world simulation on the local replay world's integrated server and significantly speeds up backward and cross-dimension timeline seeks while coalescing rapid scrubbing. Fixes resolve Always Day and locked daylight-cycle worlds, add-on entity and first-person/third-person attachable animations, mob walking and airborne animations, backward-seek block and empty-subchunk reversion, chunk-entry preview pauses, live weather and fog synchronization, free-camera positioning clear of the recorded player, and camera-track / rolled-export one-block jumps. The `26.60` line now requires LeviLamina `>=26.60.12 <26.61.0`. See the limitations below before using experimental renderer paths.
+This unified branch consolidates all Windows x64 targets (`26.10`–`26.60`) into a single codebase driven by `targets/matrix.json` and introduces the experimental universal Android ARM64 build (`1.26.1x`–`1.26.6x`) with a touch-first compact UI. The `26.60` line requires LeviLamina `>=26.60.12 <26.61.0`. See the limitations below before using experimental renderer paths.
 
 > [!CAUTION]
 > Playback releases are still prereleases and may make incompatible format or configuration changes. Replays recorded before `v0.4.0` are not supported and must be recorded again; older archives may not be detected as incompatible. The camera switch track was removed, and its data in earlier editor projects is dropped. Back up existing recordings and projects before upgrading; no migration is provided.
@@ -143,7 +143,7 @@ All Windows targets run as client-only LeviLamina mods on Windows x64. The `win-
 
 | Package | ABI / Loader | Supported Minecraft Bedrock Android | Status |
 | --- | --- | --- | --- |
-| `playback-android-0.4.3-arm64-v8a.levipack` | `arm64-v8a` · LeviLauncher / PreLoader (`preload-native`) | `1.26.1x` through `1.26.6x` (`1.26.10`–`1.26.66`) | Experimental |
+| `playback-android-0.4.4-arm64-v8a.levipack` | `arm64-v8a` · LeviLauncher / PreLoader (`preload-native`) | `1.26.1x` through `1.26.6x` (`1.26.10`–`1.26.66`) | Experimental |
 
 The Android package is a single universal binary that adapts across `1.26.1x`–`1.26.6x` via runtime symbol resolution. Offline video export with FFmpeg is Windows-only; Android currently focuses on recording, replay playback, and touch-first camera/timeline editing.
 
@@ -208,7 +208,7 @@ No. Every recorded dimension change splits the camera timeline, including transi
 
 ### Which Playback build should I install?
 
-Use the matching entry in [Compatibility](#compatibility). On Windows, match your Minecraft and LeviLamina version (`26.51.*` uses `win-x64-26.50` / `client_mc26_50` / `Playback-mc26.50-windows-x64.zip`, and `win-x64-26.60` / `client_mc26_60` supports only Minecraft `1.26.60.5` with LeviLamina `>=26.60.12 <26.61.0`). On Android ARM64, install the single universal `playback-android-0.4.3-arm64-v8a.levipack` package for `1.26.1x`–`1.26.6x`.
+Use the matching entry in [Compatibility](#compatibility). On Windows, match your Minecraft and LeviLamina version (`26.51.*` uses `win-x64-26.50` / `client_mc26_50` / `Playback-mc26.50-windows-x64.zip`, and `win-x64-26.60` / `client_mc26_60` supports only Minecraft `1.26.60.5` with LeviLamina `>=26.60.12 <26.61.0`). On Android ARM64, install the single universal `playback-android-0.4.4-arm64-v8a.levipack` package for `1.26.1x`–`1.26.6x`.
 
 ## Development Status and Roadmap
 

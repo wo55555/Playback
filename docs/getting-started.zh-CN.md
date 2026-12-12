@@ -8,7 +8,7 @@ Playback 同时支持 **Windows x64**（LeviLamina 客户端模组）与 **Andro
 
 ### Windows x64（LeviLamina）
 
-安装时必须选择与实例中 Minecraft 和 LeviLamina 版本匹配的变体或压缩包。统一发行版会在单个 `v0.4.3` 标签下同时发布全部活跃的 Windows ZIP 与 `playback-ui.mcpack`（既有的 `v0.4.3-mc*` 标签也仍在 GitHub Releases 中保留）。
+安装时必须选择与实例中 Minecraft 和 LeviLamina 版本匹配的变体或压缩包。统一发行版会在单个 `v0.4.4` 标签下同时发布全部活跃的 Windows ZIP 与 `playback-ui.mcpack`（既有的 `v0.4.4-mc*` 标签也仍在 GitHub Releases 中保留）。
 
 | 目标 ID | Minecraft / LeviLamina | Lip 变体 | Windows ZIP 产物 |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ Playback 同时支持 **Windows x64**（LeviLamina 客户端模组）与 **Andro
 
 | 发行包 | ABI / 加载器 | 支持的 Android Minecraft 基岩版 |
 | --- | --- | --- |
-| `playback-android-0.4.3-arm64-v8a.levipack` | `arm64-v8a` · LeviLauncher / PreLoader（`preload-native`） | `1.26.1x` 至 `1.26.6x`（`1.26.10`–`1.26.66`） |
+| `playback-android-0.4.4-arm64-v8a.levipack` | `arm64-v8a` · LeviLauncher / PreLoader（`preload-native`） | `1.26.1x` 至 `1.26.6x`（`1.26.10`–`1.26.66`） |
 
 > [!IMPORTANT]
 > 建议尽量使用未安装其他第三方模组的独立 LeviLamina（Windows）或 LeviLauncher / PreLoader（Android）实例。目前暂不保证与其他模组广泛兼容。
@@ -33,7 +33,7 @@ Playback 同时支持 **Windows x64**（LeviLamina 客户端模组）与 **Andro
 > 日常使用建议选择原版标准／精美画质。光线追踪与灵动视效（Vibrant Visuals）已进行针对性的导出测试，但仍属实验性路径。部分导出的规则网格／抖动图案，以及偶发的原生维度加载警告仍在调查中。
 
 > [!CAUTION]
-> `v0.4.3` 在各目标平台上仍是预发布版本。早于 `v0.4.0` 的录像不再支持，必须重新录制；程序可能无法识别旧归档的不兼容性。相机切换轨道已移除，旧编辑器工程中的切换轨道数据会被丢弃。升级前请备份录像和工程，不提供迁移功能。
+> `v0.4.4` 在各目标平台上仍是预发布版本。早于 `v0.4.0` 的录像不再支持，必须重新录制；程序可能无法识别旧归档的不兼容性。相机切换轨道已移除，旧编辑器工程中的切换轨道数据会被丢弃。升级前请备份录像和工程，不提供迁移功能。
 
 ## Windows 下使用 LeviLauncher 和 Lip 安装
 
@@ -77,23 +77,23 @@ Playback 同时支持 **Windows x64**（LeviLamina 客户端模组）与 **Andro
 
 ```powershell
 # Minecraft / LeviLamina 26.10
-lip install github.com/wo55555/Playback@0.4.3#client_mc26_10
+lip install github.com/wo55555/Playback@0.4.4#client_mc26_10
 
 # Minecraft / LeviLamina 26.20
-lip install github.com/wo55555/Playback@0.4.3#client_mc26_20
+lip install github.com/wo55555/Playback@0.4.4#client_mc26_20
 
 # Minecraft / LeviLamina 26.40
-lip install github.com/wo55555/Playback@0.4.3#client_mc26_40
+lip install github.com/wo55555/Playback@0.4.4#client_mc26_40
 
 # Minecraft / LeviLamina 26.51
-lip install github.com/wo55555/Playback@0.4.3#client_mc26_50
+lip install github.com/wo55555/Playback@0.4.4#client_mc26_50
 
 # Minecraft 1.26.60.5 / LeviLamina >=26.60.12 <26.61.0
-lip install github.com/wo55555/Playback@0.4.3#client_mc26_60
+lip install github.com/wo55555/Playback@0.4.4#client_mc26_60
 ```
 
 > [!NOTE]
-> 多变体安装时必须保留末尾匹配的 `#client_mc26_<ver>` 变体后缀。请始终明确指定并核对匹配的目标；Lip 不会根据已安装的 LeviLamina 版本自动选择变体。（GitHub Releases 上既有的独立 `v0.4.3-mc*` 标签仍沿用 `#client`。）
+> 多变体安装时必须保留末尾匹配的 `#client_mc26_<ver>` 变体后缀。请始终明确指定并核对匹配的目标；Lip 不会根据已安装的 LeviLamina 版本自动选择变体。（GitHub Releases 上既有的独立 `v0.4.4-mc*` 标签仍沿用 `#client`。）
 
 ## Windows 手动安装
 
@@ -101,10 +101,10 @@ lip install github.com/wo55555/Playback@0.4.3#client_mc26_60
 
 ## Android 安装与触控编辑器（实验性）
 
-Playback 发布了单一通用 Android ARM64 安装包 `playback-android-0.4.3-arm64-v8a.levipack`，作为 **LeviLauncher / PreLoader** 的 `preload-native` 原生模组运行，并通过运行时符号解析兼容 Android Minecraft 基岩版 `1.26.1x` 至 `1.26.6x`（`1.26.10`–`1.26.66`）。
+Playback 发布了单一通用 Android ARM64 安装包 `playback-android-0.4.4-arm64-v8a.levipack`，作为 **LeviLauncher / PreLoader** 的 `preload-native` 原生模组运行，并通过运行时符号解析兼容 Android Minecraft 基岩版 `1.26.1x` 至 `1.26.6x`（`1.26.10`–`1.26.66`）。
 
 1. 在 **LeviLauncher** 中准备一个已启用 **PreLoader** 的 Minecraft 基岩版 `arm64-v8a`（`1.26.1x`–`1.26.6x`）实例。
-2. 从 [Releases](https://github.com/wo55555/Playback/releases) 下载 `playback-android-0.4.3-arm64-v8a.levipack`，并在 LeviLauncher 中作为原生模组包导入。
+2. 从 [Releases](https://github.com/wo55555/Playback/releases) 下载 `playback-android-0.4.4-arm64-v8a.levipack`，并在 LeviLauncher 中作为原生模组包导入。
 3. 启动游戏后，Playback 提供以下触控工作流：
    - **悬浮启动胶囊** — 可折叠、可拖拽的悬浮胶囊界面，可在未打开菜单时一键开始、暂停或停止录制，并快速打开回放浏览器。
    - **原生回放浏览器** — 直接在主菜单或悬浮胶囊中浏览、导入、重命名、删除并打开 `.playback` 回放文件。
