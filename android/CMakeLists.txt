@@ -15,6 +15,46 @@ option(PLAYBACK_ANDROID_ENABLE_FREETYPE "Enable FreeType for Dear ImGui CJK font
 option(PLAYBACK_STRIP_LEVIPACK "Strip debug symbols from libplayback_android.so when packaging .levipack" ON)
 option(PLAYBACK_BUILD_TESTS "Build Android ARM64 unit and integration test binaries" ON)
 
+set(PLAYBACK_ANDROID_FFMPEG_DIR "$ENV{PLAYBACK_ANDROID_FFMPEG_DIR}" CACHE PATH
+    "Path to prebuilt Android ARM64 static FFmpeg install prefix")
+if(NOT PLAYBACK_ANDROID_FFMPEG_DIR)
+    set(PLAYBACK_ANDROID_FFMPEG_DIR "${CMAKE_BINARY_DIR}/ffmpeg-arm64" CACHE PATH
+        "Path to prebuilt Android ARM64 static FFmpeg install prefix" FORCE)
+endif()
+
+if(NOT EXISTS "${PLAYBACK_ANDROID_FFMPEG_DIR}/include")
+    message(FATAL_ERROR
+        "PLAYBACK_ANDROID_FFMPEG_DIR include directory not found: '${PLAYBACK_ANDROID_FFMPEG_DIR}/include'. "
+        "Build prebuilt Android ARM64 FFmpeg via scripts/build_ffmpeg_android or pass -DPLAYBACK_ANDROID_FFMPEG_DIR=<prefix>.")
+endif()
+
+set(_pb_ffmpeg_archives
+    "${PLAYBACK_ANDROID_FFMPEG_DIR}/lib/libavformat.a"
+    "${PLAYBACK_ANDROID_FFMPEG_DIR}/lib/libavcodec.a"
+    "${PLAYBACK_ANDROID_FFMPEG_DIR}/lib/libswscale.a"
+    "${PLAYBACK_ANDROID_FFMPEG_DIR}/lib/libswresample.a"
+    "${PLAYBACK_ANDROID_FFMPEG_DIR}/lib/libavutil.a"
+    "${PLAYBACK_ANDROID_FFMPEG_DIR}/lib/libx264.a"
+    "${PLAYBACK_ANDROID_FFMPEG_DIR}/lib/libvpx.a"
+)
+foreach(_pb_ffmpeg_lib IN LISTS _pb_ffmpeg_archives)
+    if(NOT EXISTS "${_pb_ffmpeg_lib}")
+        message(FATAL_ERROR
+            "Missing prebuilt Android ARM64 FFmpeg archive: '${_pb_ffmpeg_lib}'. "
+            "Build prebuilt Android ARM64 FFmpeg via scripts/build_ffmpeg_android or pass -DPLAYBACK_ANDROID_FFMPEG_DIR=<prefix>.")
+    endif()
+endforeach()
+
+add_library(playback_ffmpeg INTERFACE)
+target_include_directories(playback_ffmpeg SYSTEM INTERFACE "${PLAYBACK_ANDROID_FFMPEG_DIR}/include")
+target_link_libraries(playback_ffmpeg INTERFACE
+    ${_pb_ffmpeg_archives}
+    z
+    m
+    android
+    mediandk
+)
+
 set(PLAYBACK_OFFLINE_DEPS_DIR "$ENV{PLAYBACK_OFFLINE_DEPS_DIR}" CACHE PATH
     "Optional directory containing cached Android FetchContent source dependencies")
 set(PLAYBACK_IMGUI_DIR "$ENV{PLAYBACK_IMGUI_DIR}" CACHE PATH
@@ -356,6 +396,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/integration/CompatApi.cpp"
     "${PLAYBACK_ROOT}/src/playback/integration/ModDataRegistry.cpp"
     "${PLAYBACK_ROOT}/src/playback/io/ReplayLibrary.cpp"
+    "${PLAYBACK_ROOT}/src/playback/media/AvSupport.cpp"
     "${PLAYBACK_ROOT}/src/playback/packet/PacketLifecycle.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/io/LibzipArchive.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/io/StbImageCodec.cpp"
@@ -440,7 +481,7 @@ target_include_directories(playback_core PUBLIC
     "${PLAYBACK_GLM_INCLUDE_DIR}"
 )
 target_compile_definitions(playback_core PUBLIC ${PLAYBACK_ANDROID_COMMON_DEFINES})
-target_link_libraries(playback_core PUBLIC nlohmann_json::nlohmann_json snappy zip stduuid xxhash)
+target_link_libraries(playback_core PUBLIC nlohmann_json::nlohmann_json snappy zip stduuid xxhash playback_ffmpeg)
 target_include_directories(playback_core PRIVATE "${PLAYBACK_STB_INCLUDE_DIR}")
 target_compile_options(playback_core PRIVATE
     -Wall
@@ -655,6 +696,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/unit/exporting/software_offline_render_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/keyframe/keyframe_evaluators_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/keyframe/third_person_pull_back_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/media/av_support_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/ports/replay_session_defaults_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/state/editing_commands_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/state/editor_view_model_test.cpp"

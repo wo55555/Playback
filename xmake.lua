@@ -38,20 +38,25 @@ local function resolve_active_target(io, os, path, json, config)
     return matrix, entry, active_targets
 end
 
--- Standalone, fully static GPL ffmpeg.exe built with the MSYS2 MINGW64 GCC toolchain.
+-- Self-contained GPL FFmpeg shared libraries (5 libav* DLLs + MSVC .lib import libs)
+-- built with the MSYS2 MINGW64 GCC toolchain.
 -- Codec libraries come from MSYS2 static packages because x265, libvpl and svt-av1 are
 -- C/C++ GCC builds that cannot be linked by an MSVC-built FFmpeg.
 package("playback-ffmpeg")
-    set_kind("binary")
+    set_kind("library")
     set_homepage("https://www.ffmpeg.org")
     set_license("GPL-3.0")
     add_urls("https://ffmpeg.org/releases/ffmpeg-$(version).tar.bz2", {alias = "home"})
     add_urls("https://github.com/FFmpeg/FFmpeg/archive/n$(version).zip", {alias = "github"})
     add_versions("home:8.1.2", "b4925bd4411e654ad3884bc8da1860b0d860bd64a95a17220de48cfcd5f0a859")
     add_versions("github:8.1.2", "c6660eee2507ef9644c7dff3b91df97cdc89332effedfbd19d1819291fd820b4")
-    add_configs("codecs", {description = "Bundled encoder set (bump to force a rebuild).", default = "x264-x265-svtav1-vpx-nvenc-amf-qsv-3", type = "string"})
+    add_configs("codecs", {description = "Bundled encoder set (bump to force a rebuild).", default = "x264-x265-svtav1-vpx-nvenc-amf-qsv-shared-1", type = "string"})
     add_deps("msys2", {configs = {msystem = "MINGW64", base_devel = true}})
+    add_links("avformat", "avcodec", "swscale", "swresample", "avutil")
     on_install("@windows", function (package)
+        import("core.tool.toolchain")
+        import("lib.detect.find_tool")
+
         local msys2      = assert(package:dep("msys2"), "MSYS2 dependency was not resolved")
         local msys2_base = assert(msys2:dep("msys2-base"), "MSYS2 base dependency was not resolved")
         local bash       = path.join(msys2_base:installdir("usr", "bin"), "bash.exe")
@@ -69,43 +74,40 @@ package("playback-ffmpeg")
         end
         run("pacman --noconfirm -S --needed make diffutils " .. table.concat(mingw_packages, " "))
 
+        local install_prefix_u = "$(cygpath -u '" .. path.unix(package:installdir()) .. "')"
         local configs = {
-            "--prefix=\"$(cygpath -u '" .. path.unix(package:installdir()) .. "')\"",
+            "--prefix=\"" .. install_prefix_u .. "\"",
             "--target-os=mingw64",
             "--arch=x86_64",
             "--pkg-config=pkg-config",
             "--pkg-config-flags=--static",
-            "--extra-ldflags=-static",
-            "--extra-libs=-lstdc++",
-            "--enable-static",
-            "--disable-shared",
-            "--disable-debug",
+            "--extra-ldflags=\"-L$PWD/static-libs -static-libgcc -static-libstdc++ -Wl,-Bstatic -lwinpthread -Wl,-Bdynamic\"",
+            "--extra-libs=\"-lstdc++ -lwinpthread\"",
+            "--enable-shared",
+            "--disable-static",
+            "--disable-programs",
             "--disable-doc",
-            "--disable-ffplay",
-            "--disable-ffprobe",
+            "--disable-debug",
+            "--disable-avdevice",
+            "--disable-avfilter",
             "--disable-autodetect",
             "--disable-network",
             "--disable-everything",
-            "--enable-indev=lavfi",
-            "--enable-protocol=file,pipe",
+            "--enable-protocol=file",
             -- Export encoders (EncoderCatalog.cpp), the audio mux (ExportAudioMuxer.cpp) and the WAV sidecar.
             "--enable-encoder=libx264,libx265,libsvtav1,libvpx_vp9,prores_ks,gif,png",
             "--enable-encoder=h264_nvenc,hevc_nvenc,av1_nvenc,h264_amf,hevc_amf,av1_amf",
             "--enable-encoder=h264_qsv,hevc_qsv,av1_qsv,h264_mf,hevc_mf",
-            "--enable-encoder=aac,opus,flac,pcm_s16le,pcm_f32le,rawvideo,wrapped_avframe",
-            "--enable-muxer=mp4,mov,matroska,webm,gif,image2,wav,null,rawvideo,pcm_f32le",
+            "--enable-encoder=aac,opus,flac,pcm_s16le,pcm_f32le",
+            "--enable-muxer=mp4,mov,matroska,webm,gif,wav",
             -- Imported audio (ExternalAudioCache.cpp: wav, mp3, ogg, flac, m4a, aac, opus) and the mod's own
             -- exports, so audio can be muxed into them and frames can be extracted.
-            "--enable-demuxer=rawvideo,wav,mov,matroska,image2,image2pipe,image_png_pipe,gif,mp3,ogg,flac,aac,pcm_f32le",
-            "--enable-decoder=rawvideo,wrapped_avframe,h264,hevc,vp9,prores,gif,png",
+            "--enable-demuxer=wav,mov,matroska,mp3,ogg,flac,aac,gif",
+            "--enable-decoder=h264,hevc,av1,vp9,prores,gif,png",
             "--enable-decoder=aac,mp3,mp3float,vorbis,opus,flac,alac,adpcm_ms,adpcm_ima_wav,pcm_alaw,pcm_mulaw",
             "--enable-decoder=pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le",
             "--enable-parser=h264,hevc,av1,vp9,png,gif,aac,mpegaudio,flac,opus,vorbis",
             "--enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,vp9_superframe,av1_frame_split,extract_extradata",
-            -- The CLI auto-inserts scale/format/aresample/aformat/trim/atrim and transpose/hflip/vflip (autorotate).
-            "--enable-filter=scale,format,aformat,aresample,null,anull,trim,atrim,transpose,hflip,vflip",
-            "--enable-filter=pad,split,palettegen,paletteuse,fps,setpts,colorchannelmixer",
-            "--enable-filter=testsrc,testsrc2,color,nullsrc,sine,anullsrc",
             "--enable-gpl",
             "--enable-version3",
             "--enable-w32threads",
@@ -122,15 +124,80 @@ package("playback-ffmpeg")
             "--enable-amf",
             "--enable-libvpl",
         }
+        -- Isolate static .a archives in $PWD/static-libs so MinGW ld never binds .dll.a import stubs.
         -- x265.pc lists -lgcc_s and -lgcc. The first breaks the static link; the second links libgcc's
         -- __main ahead of the CRT's, so C++ static constructors run twice and libvpl crashes at startup.
-        run("mkdir -p pkgconfig && sed -E 's/-lgcc(_s)?\\b//g' /mingw64/lib/pkgconfig/x265.pc > pkgconfig/x265.pc && " ..
+        run("mkdir -p static-libs pkgconfig && " ..
+            "cp -f /mingw64/lib/libx264.a /mingw64/lib/libx265.a /mingw64/lib/libSvtAv1Enc.a " ..
+            "/mingw64/lib/libvpx.a /mingw64/lib/libvpl.a /mingw64/lib/libz.a " ..
+            "/mingw64/lib/libwinpthread.a /mingw64/lib/libpthread.a /mingw64/lib/libstdc++.a static-libs/ && " ..
+            "sed -E 's/-lgcc(_s)?\\b//g' /mingw64/lib/pkgconfig/x265.pc > pkgconfig/x265.pc && " ..
             "export PKG_CONFIG_PATH=\"$PWD/pkgconfig\" && ./configure " .. table.concat(configs, " ") ..
             " || { tail -n 40 ffbuild/config.log; exit 1; }")
         run("make -j" .. tostring(os.default_njob()) .. " && make install")
+
+        run("PREFIX_U=\"" .. install_prefix_u .. "\" && " ..
+            "objdump -p \"$PREFIX_U\"/bin/*.dll | grep -E \"bin/|DLL Name\" && " ..
+            "if objdump -p \"$PREFIX_U\"/bin/*.dll | grep \"DLL Name\" | " ..
+            "grep -qiE \"libgcc|libstdc\\+\\+|libwinpthread|libx264|libx265|SvtAv1|libvpx|libvpl|zlib1\"; then " ..
+            "echo \"ERROR: Forbidden DLL import detected:\" >&2; " ..
+            "objdump -p \"$PREFIX_U\"/bin/*.dll | grep \"DLL Name\" | " ..
+            "grep -iE \"libgcc|libstdc\\+\\+|libwinpthread|libx264|libx265|SvtAv1|libvpx|libvpl|zlib1\" >&2; " ..
+            "exit 1; fi")
+
+        local lib_dir = package:installdir("lib")
+        local bin_dir = package:installdir("bin")
+        local msvc = toolchain.load("msvc")
+        local msvc_envs = msvc and msvc:check() and msvc:runenvs() or nil
+        local lib_tool = msvc_envs and find_tool("lib", {envs = msvc_envs}) or nil
+        local dlltool = (not lib_tool) and assert(find_tool("llvm-dlltool"), "Neither MSVC lib.exe nor llvm-dlltool was found") or nil
+
+        for _, name in ipairs({"avutil", "swresample", "swscale", "avcodec", "avformat"}) do
+            local dlls = os.files(path.join(bin_dir, name .. "-*.dll"))
+            assert(#dlls == 1, "Expected 1 DLL for " .. name .. " in " .. bin_dir .. ", found " .. tostring(#dlls))
+            local dll_name = path.filename(dlls[1])
+
+            local defs = os.files(path.join(lib_dir, name .. "-*.def"))
+            if #defs == 0 then
+                defs = os.files(path.join(lib_dir, name .. ".def"))
+            end
+            if #defs == 0 then
+                defs = os.files(path.join(bin_dir, name .. "-*.def"))
+            end
+            if #defs == 0 then
+                defs = os.files(path.join(bin_dir, name .. ".def"))
+            end
+            assert(#defs > 0, "FFmpeg .def file not found for " .. name)
+            local def_file = defs[1]
+            local def_text = io.readfile(def_file)
+            if not def_text:match("^%s*LIBRARY%s+") and not def_text:match("\n%s*LIBRARY%s+") then
+                io.writefile(def_file, "LIBRARY " .. dll_name .. "\n" .. def_text)
+            end
+
+            local out_lib = path.join(lib_dir, name .. ".lib")
+            if lib_tool then
+                os.vrunv(lib_tool.program, {"/NOLOGO", "/MACHINE:X64", "/DEF:" .. def_file, "/OUT:" .. out_lib}, {envs = msvc_envs})
+            else
+                os.vrunv(dlltool.program, {"-m", "i386:x86-64", "-d", def_file, "-l", out_lib, "-D", dll_name})
+            end
+            assert(os.isfile(out_lib), "Failed to generate import library: " .. out_lib)
+        end
+
+        for _, stub in ipairs(os.files(path.join(lib_dir, "*.dll.a"))) do
+            os.rm(stub)
+        end
+        for _, exp in ipairs(os.files(path.join(lib_dir, "*.exp"))) do
+            os.rm(exp)
+        end
     end)
     on_test(function (package)
-        os.vrun("ffmpeg -version")
+        assert(package:has_cfuncs("avcodec_version", {includes = "libavcodec/avcodec.h"}))
+        assert(os.isfile(path.join(package:installdir("include"), "libavcodec", "avcodec.h")), "libavcodec/avcodec.h missing")
+        for _, name in ipairs({"avutil", "swresample", "swscale", "avcodec", "avformat"}) do
+            assert(os.isfile(path.join(package:installdir("lib"), name .. ".lib")), name .. ".lib missing")
+            local dlls = os.files(path.join(package:installdir("bin"), name .. "-*.dll"))
+            assert(#dlls > 0, name .. "-*.dll missing")
+        end
     end)
 package_end()
 
@@ -371,6 +438,7 @@ local playback_core_files = {
     "src/playback/integration/CompatApi.cpp",
     "src/playback/integration/ModDataRegistry.cpp",
     "src/playback/io/ReplayLibrary.cpp",
+    "src/playback/media/AvSupport.cpp",
     "src/playback/packet/PacketLifecycle.cpp",
     "src/playback/platform/io/LibzipArchive.cpp",
     "src/playback/platform/io/StbImageCodec.cpp",
@@ -458,12 +526,44 @@ local function add_core_header_deps(target, project)
     end
 end
 
+local function find_ffmpeg_dlls(os, path, project)
+    local ffmpeg_package = project.required_package("playback-ffmpeg")
+    if not ffmpeg_package then
+        os.raise("FFmpeg package was not resolved")
+    end
+    local bin_dir = path.join(ffmpeg_package:installdir(), "bin")
+    local dlls = {}
+    for _, pattern in ipairs({"av*.dll", "sw*.dll"}) do
+        for _, dll in ipairs(os.files(path.join(bin_dir, pattern))) do
+            table.insert(dlls, dll)
+        end
+    end
+    table.sort(dlls)
+    if #dlls ~= 5 then
+        os.raise("Expected 5 FFmpeg DLLs in " .. bin_dir .. ", found " .. tostring(#dlls))
+    end
+    return dlls
+end
+
+local function copy_ffmpeg_dlls_to_target(target, os, path, project)
+    if not target:is_plat("windows") then
+        return
+    end
+    local dest_dir = path.directory(target:targetfile())
+    for _, dll in ipairs(find_ffmpeg_dlls(os, path, project)) do
+        os.cp(dll, path.join(dest_dir, path.filename(dll)))
+    end
+end
+
 -- Pure C++20 domain core + active target profile: zero mc/, ll/, Win32, DX, or ImGui dependencies.
 target("playback_core")
     set_kind("static")
     apply_common_target_flags()
     add_packages("snappy", "libzip", "stduuid", "xxhash", {public = true})
     add_packages("stb")
+    if is_plat("windows") then
+        add_packages("playback-ffmpeg", {public = true})
+    end
     add_includedirs("include", "src", {public = true})
     add_files(table.unpack(playback_core_files))
     on_load(function (target)
@@ -520,7 +620,7 @@ target("playback")
     add_packages("imgui")
     add_packages("snappy")
     if is_plat("windows") then
-        add_syslinks("d3d11", "d3d12", "dxgi", "dcomp", "d3dcompiler", "ole32", "shell32", "gdi32", "winmm")
+        add_syslinks("d3d11", "d3d12", "dxgi", "dcomp", "d3dcompiler", "ole32", "shell32", "gdi32", "winmm", "delayimp")
     elseif is_plat("android") then
         add_syslinks("log", "android", "EGL", "GLESv3", "mediandk", "aaudio")
     end
@@ -557,6 +657,14 @@ target("playback")
         sync_and_verify_manifests(io, os, path, json, matrix, active_targets)
         apply_matrix_defines(target, active_target)
     end)
+    on_config(function (target)
+        if target:is_plat("windows") then
+            import("core.project.project")
+            for _, dll in ipairs(find_ffmpeg_dlls(os, path, project)) do
+                target:add("shflags", "/DELAYLOAD:" .. path.filename(dll), {force = true})
+            end
+        end
+    end)
     after_build(function (target)
         import("utils.archive")
         import("core.base.json")
@@ -588,15 +696,10 @@ target("playback")
         os.cp(font_source, font_dir)
 
         if active_target.os == "windows" then
-            local ffmpeg_package = assert(
-                project.required_package("playback-ffmpeg"),
-                "FFmpeg package was not resolved"
-            )
-            local ffmpeg_source  = path.join(ffmpeg_package:installdir(), "bin", "ffmpeg.exe")
-            local tools_dir      = path.join(output_dir, "tools")
-            assert(os.isfile(ffmpeg_source), "bundled ffmpeg executable was not found")
-            os.mkdir(tools_dir)
-            os.cp(ffmpeg_source, path.join(tools_dir, "ffmpeg.exe"))
+            os.tryrm(path.join(output_dir, "tools", "ffmpeg.exe"))
+            for _, dll in ipairs(find_ffmpeg_dlls(os, path, project)) do
+                os.cp(dll, path.join(output_dir, path.filename(dll)))
+            end
         end
 
         local resource_dir = path.join(os.projectdir(), "resources")
@@ -699,6 +802,7 @@ local playback_unit_test_files = {
     "tests/unit/exporting/software_offline_render_test.cpp",
     "tests/unit/keyframe/keyframe_evaluators_test.cpp",
     "tests/unit/keyframe/third_person_pull_back_test.cpp",
+    "tests/unit/media/av_support_test.cpp",
     "tests/unit/ports/replay_session_defaults_test.cpp",
     "tests/unit/state/editing_commands_test.cpp",
     "tests/unit/state/editor_view_model_test.cpp",
@@ -742,6 +846,10 @@ target("playback_unit_tests")
         local _, active_target = resolve_active_target(io, os, path, json, config)
         apply_matrix_defines(target, active_target)
     end)
+    after_build(function (target)
+        import("core.project.project")
+        copy_ffmpeg_dlls_to_target(target, os, path, project)
+    end)
 
 target("playback_integration_tests")
     set_default(false)
@@ -761,6 +869,10 @@ target("playback_integration_tests")
         import("core.project.config")
         local _, active_target = resolve_active_target(io, os, path, json, config)
         apply_matrix_defines(target, active_target)
+    end)
+    after_build(function (target)
+        import("core.project.project")
+        copy_ffmpeg_dlls_to_target(target, os, path, project)
     end)
 
 if is_plat("windows") then
@@ -796,5 +908,9 @@ target("ui-preview")
         apply_matrix_defines(target, active_target)
         local repo_root = os.projectdir():gsub("\\", "/")
         target:add("defines", 'PLAYBACK_UI_PREVIEW_REPO_ROOT="' .. repo_root .. '"')
+    end)
+    after_build(function (target)
+        import("core.project.project")
+        copy_ffmpeg_dlls_to_target(target, os, path, project)
     end)
 end

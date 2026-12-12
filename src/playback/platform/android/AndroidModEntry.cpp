@@ -49,6 +49,13 @@
 
 #include <pl/Mod.hpp>
 
+#include <dlfcn.h>
+#include <jni.h>
+
+extern "C" {
+#include <libavcodec/jni.h>
+}
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -74,6 +81,33 @@ namespace {
 void setHudContextActiveFromState(state::EditorState const& state) noexcept {
     bool const active = state.editorVisible || exporting::isExportActive(state.exportStatus.state);
     visuals::setReplayHudContextActive(active);
+}
+
+void registerAvJniJavaVm() {
+    static std::once_flag sOnce;
+    std::call_once(sOnce, []() {
+        using GetCreatedJavaVMsFn = jint (*)(JavaVM**, jsize, jsize*);
+        auto* fn                  = reinterpret_cast<GetCreatedJavaVMsFn>(dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs"));
+        if (!fn) {
+            for (char const* libName : {"libnativehelper.so", "libart.so"}) {
+                if (void* handle = dlopen(libName, RTLD_NOLOAD)) {
+                    fn = reinterpret_cast<GetCreatedJavaVMsFn>(dlsym(handle, "JNI_GetCreatedJavaVMs"));
+                    dlclose(handle);
+                    if (fn) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (!fn) {
+            return;
+        }
+        JavaVM* vm    = nullptr;
+        jsize   count = 0;
+        if (fn(&vm, 1, &count) == JNI_OK && vm != nullptr && count > 0) {
+            av_jni_set_java_vm(vm, nullptr);
+        }
+    });
 }
 
 class AndroidRecordingSessionAdapter final : public playback::ports::IRecordingSession {
@@ -237,6 +271,7 @@ public:
 
         mEnabled.store(true, std::memory_order_release);
         mAlive = std::make_shared<std::atomic<bool>>(true);
+        registerAvJniJavaVm();
 
         bool const runtimeOk = AndroidGameRuntime::instance().initialize();
         if (runtimeOk) {

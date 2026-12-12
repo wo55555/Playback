@@ -177,11 +177,18 @@ jobs:
           ref: ${{ env.TAG }}
           fetch-depth: 0
 
-      - name: Ensure Ninja is installed
+      - name: Ensure Android build tools are installed
         run: |
-          if ! command -v ninja >/dev/null 2>&1; then
+          missing_pkgs=()
+          command -v ninja >/dev/null 2>&1 || missing_pkgs+=(ninja-build)
+          command -v pkg-config >/dev/null 2>&1 || missing_pkgs+=(pkg-config)
+          command -v make >/dev/null 2>&1 || missing_pkgs+=(make)
+          command -v bzip2 >/dev/null 2>&1 || missing_pkgs+=(bzip2)
+          command -v curl >/dev/null 2>&1 || missing_pkgs+=(curl)
+          command -v tar >/dev/null 2>&1 || missing_pkgs+=(tar)
+          if [ "${#missing_pkgs[@]}" -gt 0 ]; then
             sudo apt-get update
-            sudo apt-get install -y ninja-build
+            sudo apt-get install -y "${missing_pkgs[@]}"
           fi
 
       - id: ndk
@@ -215,6 +222,16 @@ jobs:
           fi
           echo "NDK_HOME=${ndk_home}" >> "$GITHUB_ENV"
           echo "id=$(basename "${ndk_home}")" >> "$GITHUB_OUTPUT"
+          echo "home=${ndk_home}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v6
+        with:
+          path: build-android-ffmpeg
+          key: android-ffmpeg-arm64-v1-${{ steps.ndk.outputs.id }}-${{ hashFiles('scripts/build_ffmpeg_android.sh') }}
+
+      - name: Build Android FFmpeg (arm64-v8a)
+        run: |
+          bash scripts/build_ffmpeg_android.sh --ndk "${{ steps.ndk.outputs.home }}" --prefix "$PWD/build-android-ffmpeg" --work "${{ runner.temp }}/ffmpeg-android-work" --cache "${{ runner.temp }}/ffmpeg-android-cache" --api 26
 
       - uses: actions/cache@v6
         with:
@@ -231,7 +248,8 @@ jobs:
             -DANDROID_PLATFORM=android-26 \
             -DCMAKE_BUILD_TYPE=Release \
             -DPLAYBACK_STRIP_LEVIPACK=ON \
-            -DPLAYBACK_BUILD_TESTS=OFF
+            -DPLAYBACK_BUILD_TESTS=OFF \
+            -DPLAYBACK_ANDROID_FFMPEG_DIR="$PWD/build-android-ffmpeg"
 
       - name: Build Android ARM64
         run: |

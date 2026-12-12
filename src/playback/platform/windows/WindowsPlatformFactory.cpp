@@ -3,6 +3,7 @@
 #if defined(_WIN32)
 
 #include "playback/platform/io/LibzipArchive.h"
+#include "playback/platform/windows/WindowsFfmpegRuntime.h"
 #include "playback/platform/windows/WindowsFmodGainStage.h"
 #include "playback/platform/windows/WindowsPlatformHost.h"
 #include "playback/platform/windows/WindowsProcessIdentity.h"
@@ -17,6 +18,7 @@ namespace playback::platform {
 PlatformBundle createPlatformBundle(Playback& owner) {
     PlatformBundle bundle;
     bundle.host                = std::make_unique<windows::WindowsPlatformHost>(owner);
+    windows::preloadBundledFfmpegDlls(bundle.host->modDir());
     bundle.zipArchive          = std::make_unique<io::LibzipArchive>();
     bundle.processRunner       = std::make_unique<windows::WindowsProcessRunner>();
     bundle.processIdentity     = std::make_unique<windows::WindowsProcessIdentity>();
