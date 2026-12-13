@@ -706,6 +706,7 @@ private:
     void        onBgfxGlContextResize(void* glctx, uint32_t w, uint32_t h, uint32_t flags);
     static void bgfxGlContextResizeDetour(void* glctx, uint32_t w, uint32_t h, uint32_t flags);
     void        applyExportViewport(void* ci, uint32_t width, uint32_t height);
+    void        reapplyExportViewportOnGameThread(void* ci);
 
     struct AndroidViewportInfo {
         float sizeX, sizeY, offsetX, offsetY, minDepth, maxDepth;
@@ -722,6 +723,8 @@ private:
     std::atomic<bool>     mSuppressGlContextResize{false};
     std::atomic<bool>     mExportRenderRestorePending{false};
     std::atomic<uint32_t> mExportRestoreSuppressFrames{0};
+    std::atomic<uint32_t> mLastExportSubmitFrameW{0};
+    std::atomic<uint32_t> mLastExportSubmitFrameH{0};
     std::atomic<bool>     mExportFboWarned{false};
     std::atomic<uint32_t> mExportRenderWidth{0};
     std::atomic<uint32_t> mExportRenderHeight{0};

@@ -535,6 +535,9 @@ struct AndroidGameAnchors {
 
     int       mgSetRenderingSizeSlot = -1;
     uintptr_t mgSetRenderingSizeVa   = 0;
+    int       mgSetUiSizeSlot        = -1;
+    uintptr_t mgSetUiSizeVa          = 0;
+    bool      mgSetUiSizeTakesScale  = false;
     int       ciGetViewportInfoSlot  = -1;
     uintptr_t ciGetViewportInfoVa    = 0;
     int       ciSetViewportInfoSlot  = -1;

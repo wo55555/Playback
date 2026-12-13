@@ -4425,6 +4425,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         {"BlockActorDataPacket",                               512u},
         {"UpdateSubChunkBlocksPacket",                         512u},
         {"MinecraftGame16setRenderingSizeEii",                 32u },
+        {"MinecraftGame9setUISizeEii",                         32u },
+        {"MinecraftGame17setUISizeAndScaleEiif",               32u },
     };
     bool const needIgpsSubstr = hitsIgpsRender.empty();
     if (needIgpsSubstr) {
@@ -4468,6 +4470,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     appendZtsQueries(blockHits);
     appendZtsQueries(updateHits);
     appendZtsQueries(substrResults[8]);
+    appendZtsQueries(substrResults[9]);
+    appendZtsQueries(substrResults[10]);
     RodataExactCache const lambdaExactCache = img.findRodataCstrExactBatch(lambdaZtsQueries);
 
     auto collectLambdaVtablesFromHits = [&](std::vector<std::pair<uintptr_t, std::string>> const& hits) {
@@ -4569,6 +4573,10 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     appendVec(pickVts);
     auto const sizeVts = collectLambdaVtablesFromHits(substrResults[8]);
     appendVec(sizeVts);
+    auto const uiSizeVts = collectLambdaVtablesFromHits(substrResults[9]);
+    appendVec(uiSizeVts);
+    auto const uiSizeAndScaleVts = collectLambdaVtablesFromHits(substrResults[10]);
+    appendVec(uiSizeAndScaleVts);
     std::vector<uintptr_t> popEventVts;
     for (auto const& cand : img.resolvePrimaryVtable(kPopEventZts, &exactCache)) {
         popEventVts.push_back(cand.vtable);
@@ -4702,17 +4710,21 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     };
 
     resolveViewport(img, out, ciSlots);
-    {
+    auto resolveSize = [&](std::vector<uintptr_t> const& vts, int& slot, uintptr_t& va) {
         std::set<uintptr_t> functions;
-        for (auto pc : collectXrefs(sizeVts)) functions.insert(img.funcBounds(pc).first);
+        for (auto pc : collectXrefs(vts)) functions.insert(img.funcBounds(pc).first);
         std::vector<int> matches;
         for (size_t i = 0; i < std::min<size_t>(256, mgSlots.size()); ++i) {
             if (functions.count(mgSlots[i])) matches.push_back(static_cast<int>(i));
         }
-        if (matches.size() == 1) {
-            out.mgSetRenderingSizeSlot = matches.front();
-            out.mgSetRenderingSizeVa   = mgSlots[matches.front()];
-        }
+        if (matches.size() != 1) return false;
+        slot = matches.front();
+        va   = mgSlots[slot];
+        return true;
+    };
+    resolveSize(sizeVts, out.mgSetRenderingSizeSlot, out.mgSetRenderingSizeVa);
+    if (!resolveSize(uiSizeVts, out.mgSetUiSizeSlot, out.mgSetUiSizeVa)) {
+        out.mgSetUiSizeTakesScale = resolveSize(uiSizeAndScaleVts, out.mgSetUiSizeSlot, out.mgSetUiSizeVa);
     }
 
     auto xrefsViaStrOrScope = [&](std::vector<uintptr_t> const& strVas, std::vector<uintptr_t> const& scopeVas) {
@@ -10644,6 +10656,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(rprAddWorldResourcePacksVa)                                                                                      \
     X(rprRemovePacksLoadedFromWorldVa)                                                                                 \
     X(mgSetRenderingSizeVa)                                                                                            \
+    X(mgSetUiSizeVa)                                                                                                   \
     X(ciGetViewportInfoVa)                                                                                             \
     X(ciSetViewportInfoVa)                                                                                             \
     X(bgfxGlUpdateResolutionVa)                                                                                        \
@@ -10818,6 +10831,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(bgfxRenderFrameResolutionOff)                                                                                    \
     X(bgfxRenderFrameWidthOff)                                                                                         \
     X(mgSetRenderingSizeSlot)                                                                                          \
+    X(mgSetUiSizeSlot)                                                                                                 \
     X(ciGetViewportInfoSlot)                                                                                           \
     X(ciSetViewportInfoSlot)                                                                                           \
     X(ciViewportInfoOff)                                                                                               \
@@ -11031,9 +11045,9 @@ bool AndroidGameAnchors::hasResourcePackRepoHooks() const noexcept {
 }
 
 bool AndroidGameAnchors::exportViewportReady() const noexcept {
-    return mcpeFound && mgSetRenderingSizeVa && mgSetRenderingSizeSlot >= 0 && ciGetViewportInfoVa
-        && ciSetViewportInfoVa && ciGetViewportInfoSlot >= 0 && ciSetViewportInfoSlot == ciGetViewportInfoSlot + 1
-        && ciViewportInfoOff >= 0;
+    return mcpeFound && mgSetRenderingSizeVa && mgSetRenderingSizeSlot >= 0 && mgSetUiSizeVa && mgSetUiSizeSlot >= 0
+        && ciGetViewportInfoVa && ciSetViewportInfoVa && ciGetViewportInfoSlot >= 0
+        && ciSetViewportInfoSlot == ciGetViewportInfoSlot + 1 && ciViewportInfoOff >= 0;
 }
 
 bool AndroidGameAnchors::bgfxOffscreenExportReady() const noexcept {
@@ -11080,6 +11094,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"bgfxExportResizeReady\": " << (bgfxExportResizeReady() ? "true" : "false") << ",\n";
     os << "  \"bgfxOffscreenExportReady\": " << (bgfxOffscreenExportReady() ? "true" : "false") << ",\n";
     os << "  \"exportViewportReady\": " << (exportViewportReady() ? "true" : "false") << ",\n";
+    os << "  \"mgSetUiSizeTakesScale\": " << (mgSetUiSizeTakesScale ? "true" : "false") << ",\n";
     os << "  \"optIdHideHud\": " << optIdHideHud << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
@@ -11225,6 +11240,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"rprAddWorldResourcePacks\": " << rprAddWorldResourcePacksSlot << ",\n";
     os << "    \"rprRemovePacksLoadedFromWorld\": " << rprRemovePacksLoadedFromWorldSlot << ",\n";
     os << "    \"mgSetRenderingSize\": " << mgSetRenderingSizeSlot << ",\n";
+    os << "    \"mgSetUiSize\": " << mgSetUiSizeSlot << ",\n";
     os << "    \"ciGetViewportInfo\": " << ciGetViewportInfoSlot << ",\n";
     os << "    \"ciSetViewportInfo\": " << ciSetViewportInfoSlot << ",\n";
     os << "    \"bgfxGlSubmit\": " << bgfxGlSubmitSlot << "\n";
@@ -11397,6 +11413,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"rprRemovePacksLoadedFromWorld\": " << formatRvaHex(rprRemovePacksLoadedFromWorldVa, loadBias) << ",\n";
     os << "    \"bgfxGlSubmit\": " << formatRvaHex(bgfxGlSubmitVa, loadBias) << ",\n";
     os << "    \"mgSetRenderingSize\": " << formatRvaHex(mgSetRenderingSizeVa, loadBias) << ",\n";
+    os << "    \"mgSetUiSize\": " << formatRvaHex(mgSetUiSizeVa, loadBias) << ",\n";
     os << "    \"ciGetViewportInfo\": " << formatRvaHex(ciGetViewportInfoVa, loadBias) << ",\n";
     os << "    \"ciSetViewportInfo\": " << formatRvaHex(ciSetViewportInfoVa, loadBias) << ",\n";
     os << "    \"bgfxGlUpdateResolution\": " << formatRvaHex(bgfxGlUpdateResolutionVa, loadBias) << ",\n";
