@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
+#include <jni.h>
 #include <memory>
 #include <utility>
 
@@ -58,11 +59,55 @@ Hook    gUpdate, gInit, gPlaySound, gUpdateFloat, gEnable, gSetOutputDevice, gSt
 void*   gLibrary{};
 int32_t gFmodSystemOff{-1};
 
+// Survives uninstall(); the host may inject it before hooks are installed.
+std::atomic<void*> gJavaVm{};
+
+JavaVM* findJavaVm() {
+    if (auto* injected = static_cast<JavaVM*>(gJavaVm.load(std::memory_order_acquire))) return injected;
+    using GetVMs = jint (*)(JavaVM**, jsize, jsize*);
+    // Same probe order as AndroidJniBridge::findVm: default, then nativehelper, then art.
+    for (auto* name : {"", "libnativehelper.so", "libart.so"}) {
+        void* handle = *name ? dlopen(name, RTLD_NOW | RTLD_NOLOAD) : RTLD_DEFAULT;
+        if (*name && !handle) continue;
+        auto    getVMs = reinterpret_cast<GetVMs>(dlsym(handle, "JNI_GetCreatedJavaVMs"));
+        JavaVM* vm{};
+        jsize   count{};
+        bool    ok = getVMs && getVMs(&vm, 1, &count) == JNI_OK && count > 0;
+        if (*name) dlclose(handle);
+        if (ok && vm) return vm;
+    }
+    return nullptr;
+}
+
+struct ScopedJniAttach {
+    JavaVM* vm{};
+    bool    attached{};
+
+    ScopedJniAttach() : vm(findJavaVm()) {
+        if (!vm) {
+            ports::logWarn("FMOD JNI attach: JavaVM unavailable");
+            return;
+        }
+        JNIEnv* env{};
+        if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_EDETACHED) {
+            attached = vm->AttachCurrentThread(&env, nullptr) == JNI_OK;
+            if (!attached) ports::logWarn("FMOD JNI attach: AttachCurrentThread failed");
+        }
+    }
+    ScopedJniAttach(ScopedJniAttach const&)            = delete;
+    ScopedJniAttach& operator=(ScopedJniAttach const&) = delete;
+    ~ScopedJniAttach() {
+        if (attached) vm->DetachCurrentThread();
+    }
+};
+
 #if defined(PLAYBACK_ANDROID_PRELOADER)
 using PlaySoundFn = int (*)(void*, void*, void*, bool, void**);
 using SetPausedFn = int (*)(void*, bool);
-PlaySoundFn gCppPlaySound{};
-SetPausedFn gCppSetPaused{};
+PlaySoundFn              gCppPlaySound{};
+SetPausedFn              gCppSetPaused{};
+decltype(gApi.setOutput) gRawSetOutput{};
+decltype(gApi.setDriver) gRawSetDriver{};
 
 void* symbol(char const* name) {
     if (gLibrary) {
@@ -79,9 +124,21 @@ void* resolve(char const* first, char const* second) {
 void resolveApi() {
     auto bind = []<class Fn>(Fn& fn, char const* c, char const* cpp) { fn = reinterpret_cast<Fn>(resolve(c, cpp)); };
     bind(gApi.getOutput, "FMOD_System_GetOutput", "_ZN4FMOD6System9getOutputEP15FMOD_OUTPUTTYPE");
-    bind(gApi.setOutput, "FMOD_System_SetOutput", "_ZN4FMOD6System9setOutputE15FMOD_OUTPUTTYPE");
+    bind(gRawSetOutput, "FMOD_System_SetOutput", "_ZN4FMOD6System9setOutputE15FMOD_OUTPUTTYPE");
+    if (gRawSetOutput) {
+        gApi.setOutput = [](void* system, int output) {
+            ScopedJniAttach jni;
+            return gRawSetOutput(system, output);
+        };
+    }
     bind(gApi.getDriver, "FMOD_System_GetDriver", "_ZN4FMOD6System9getDriverEPi");
-    bind(gApi.setDriver, "FMOD_System_SetDriver", "_ZN4FMOD6System9setDriverEi");
+    bind(gRawSetDriver, "FMOD_System_SetDriver", "_ZN4FMOD6System9setDriverEi");
+    if (gRawSetDriver) {
+        gApi.setDriver = [](void* system, int driver) {
+            ScopedJniAttach jni;
+            return gRawSetDriver(system, driver);
+        };
+    }
     bind(gApi.getChannelsPlaying, "FMOD_System_GetChannelsPlaying", "_ZN4FMOD6System18getChannelsPlayingEPiS1_");
     bind(
         gApi.getMasterChannelGroup,
@@ -185,6 +242,8 @@ void streamPauseDetour(void* soundSystem, uint64_t key) {
 
 } // namespace
 
+void setJavaVm(void* javaVm) noexcept { gJavaVm.store(javaVm, std::memory_order_release); }
+
 bool install() {
 #if defined(PLAYBACK_ANDROID_PRELOADER)
     if (gStreamPause.handle.installed()) return true;
@@ -234,6 +293,8 @@ void uninstall() {
 #if defined(PLAYBACK_ANDROID_PRELOADER)
     gCppPlaySound = nullptr;
     gCppSetPaused = nullptr;
+    gRawSetOutput = nullptr;
+    gRawSetDriver = nullptr;
 #endif
     if (gLibrary) dlclose(std::exchange(gLibrary, nullptr));
 }

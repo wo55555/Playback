@@ -94,9 +94,13 @@ void setHudContextActiveFromState(state::EditorState const& state) noexcept {
     visuals::setReplayHudContextActive(active);
 }
 
-void registerAvJniJavaVm() {
+void registerAvJniJavaVm(void* suppliedVm) {
     static std::once_flag sOnce;
-    std::call_once(sOnce, []() {
+    std::call_once(sOnce, [suppliedVm]() {
+        if (suppliedVm) {
+            av_jni_set_java_vm(suppliedVm, nullptr);
+            return;
+        }
         using GetCreatedJavaVMsFn = jint (*)(JavaVM**, jsize, jsize*);
         auto* fn                  = reinterpret_cast<GetCreatedJavaVMsFn>(dlsym(RTLD_DEFAULT, "JNI_GetCreatedJavaVMs"));
         if (!fn) {
@@ -238,6 +242,7 @@ public:
         mZipArchive  = std::make_unique<io::LibzipArchive>();
         mAudioOutput = std::make_unique<AndroidAAudioOutput>();
         mHost->setJavaVm(ctx.javaVm());
+        audio::hooks::setJavaVm(ctx.javaVm());
         ports::setPlatformHost(mHost.get());
         ports::setZipArchive(mZipArchive.get());
         ports::setPcmAudioOutput(mAudioOutput.get());
@@ -270,6 +275,7 @@ public:
             ports::setPlatformHost(mHost.get());
         }
         mHost->setJavaVm(ctx.javaVm());
+        audio::hooks::setJavaVm(ctx.javaVm());
         if (!mZipArchive) {
             mZipArchive = std::make_unique<io::LibzipArchive>();
         }
@@ -289,7 +295,7 @@ public:
 
         mEnabled.store(true, std::memory_order_release);
         mAlive = std::make_shared<std::atomic<bool>>(true);
-        registerAvJniJavaVm();
+        registerAvJniJavaVm(ctx.javaVm());
 
         bool const runtimeOk     = AndroidGameRuntime::instance().initialize();
         bool const fmodHooksOk   = audio::hooks::install();

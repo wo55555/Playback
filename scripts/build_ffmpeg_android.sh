@@ -9,7 +9,7 @@ fi
 # Cross-compile static ARM64 (aarch64-linux-android) libx264, libvpx 1.16.0,
 # and FFmpeg 8.1.2 into a target prefix. Works on Linux CI and Windows MSYS2.
 
-SCRIPT_VERSION="1"
+SCRIPT_VERSION="2"
 
 X264_COMMIT="0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee"
 X264_SHA256="f05c59f2e83d494c36307025dca2d3afc6b4d185f3a3453d06cc4fecd7094057"
@@ -418,7 +418,7 @@ fi
     --enable-demuxer=wav,mov,matroska,mp3,ogg,flac,aac,gif \
     --enable-decoder=h264,hevc,vp9,prores,gif,png,aac,mp3,mp3float,vorbis,opus,flac,alac,adpcm_ms,adpcm_ima_wav,pcm_alaw,pcm_mulaw,pcm_u8,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_f64le \
     --enable-parser=h264,hevc,av1,vp9,png,gif,aac,mpegaudio,flac,opus,vorbis \
-    --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,vp9_superframe,av1_frame_split,extract_extradata \
+    --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,h264_metadata,hevc_metadata,vp9_superframe,av1_frame_split,extract_extradata \
     --extra-cflags="-I${PREFIX}/include ${COMMON_CFLAGS}" \
     --extra-ldflags="-L${PREFIX}/lib" \
     "${PKG_CONFIG_ARGS[@]}"

@@ -39,11 +39,15 @@ struct ScopedVideoTestGuard {
     }
 
     ~ScopedVideoTestGuard() {
+        waitForDetection();
+        stopEncoderDetection();
+    }
+
+    void waitForDetection() const {
         auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
         while (!detectedEncoderCapabilities().has_value() && std::chrono::steady_clock::now() < deadline) {
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
-        stopEncoderDetection();
     }
 
     ScopedVideoTestGuard(ScopedVideoTestGuard const&)            = delete;
@@ -58,6 +62,7 @@ struct DemuxSummary {
     int       width{0};
     int       height{0};
     int       pixelFormat{AV_PIX_FMT_NONE};
+    bool      hasVideoExtradata{false};
     int       videoPackets{0};
     int       audioPackets{0};
 };
@@ -90,6 +95,8 @@ struct DemuxSummary {
                 summary.width        = stream->codecpar->width;
                 summary.height       = stream->codecpar->height;
                 summary.pixelFormat  = stream->codecpar->format;
+                summary.hasVideoExtradata =
+                    stream->codecpar->extradata != nullptr && stream->codecpar->extradata_size > 0;
             }
         } else if (stream->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
             ++summary.audioStreamCount;
@@ -200,8 +207,8 @@ void encodeVideoFrames(
     writer.wait();
 
     auto const done = writer.status();
-    EXPECT_EQ(done.state, FrameWriterState::Completed);
-    EXPECT_EQ(done.error, ExportError::None);
+    EXPECT_EQ(done.state, FrameWriterState::Completed) << done.message;
+    EXPECT_EQ(done.error, ExportError::None) << done.message;
     EXPECT_EQ(done.submittedFrames, frameCount);
     EXPECT_EQ(done.writtenFrames, frameCount);
     EXPECT_TRUE(std::filesystem::is_regular_file(plan.outputPath));
@@ -260,6 +267,40 @@ TEST(AvVideoMuxTest, EncodesMp4H264AndDemuxesStream) {
     EXPECT_EQ(summary.width, 64);
     EXPECT_EQ(summary.height, 64);
     EXPECT_GE(summary.videoPackets, 6);
+}
+
+TEST(AvVideoMuxTest, MediaCodecH264PreservesDisplayDimensionsAndDrainsMp4AndMkv) {
+    ScopedTempDir const    tempDir("av_video_mediacodec");
+    FakePlatformHost       host(tempDir.path());
+    ScopedFakePlatformHost hostGuard(host);
+    ScopedVideoTestGuard   guard;
+    guard.waitForDetection();
+    if (!encoderCapabilitiesOrSoftware().has("h264_mediacodec")) {
+        SKIP_TEST();
+    }
+
+    constexpr int frameCount = 16;
+    auto const check = [&](char const* name, ExportContainer container, uint32_t width, uint32_t height) {
+        auto const outputPath = tempDir.child(name);
+        auto plan = makeVideoPlan(
+            tempDir.path(), name, outputPath, container, ExportVideoCodec::H264, width, height, frameCount
+        );
+        plan.settings.encoder = ExportEncoderBackend::MediaCodec;
+        encodeVideoFrames(plan, width, height, frameCount, false, false);
+
+        auto const summary = inspectMediaFile(outputPath);
+        EXPECT_EQ(summary.videoStreamCount, 1);
+        EXPECT_EQ(summary.videoCodecId, AV_CODEC_ID_H264);
+        EXPECT_TRUE(summary.hasVideoExtradata);
+        EXPECT_NE(summary.pixelFormat, AV_PIX_FMT_NONE);
+        EXPECT_EQ(summary.width, static_cast<int>(width));
+        EXPECT_EQ(summary.height, static_cast<int>(height));
+        EXPECT_GE(summary.videoPackets, frameCount);
+    };
+    check("small.mp4", ExportContainer::Mp4, 320u, 180u);
+    check("small.mkv", ExportContainer::Mkv, 320u, 180u);
+    check("full.mp4", ExportContainer::Mp4, 1920u, 1080u);
+    check("full.mkv", ExportContainer::Mkv, 1920u, 1080u);
 }
 
 TEST(AvVideoMuxTest, PadsOddDimensionsToEvenForH264Mp4) {

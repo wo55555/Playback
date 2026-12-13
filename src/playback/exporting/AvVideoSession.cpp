@@ -110,14 +110,18 @@ struct AvVideoSession::Impl {
     uint32_t                  encodedHeight{0};
     uint64_t                  framesWritten{0};
     bool                      open{false};
+    bool                      headerWritten{false};
     std::vector<uint8_t>      paddedRgba;
     std::array<uint32_t, 256> gifPalette{buildGifPalette()};
+    std::vector<AvKeyValueOption> muxerOptions;
 
     ~Impl() { closeResources(); }
 
     void closeResources() noexcept {
-        open   = false;
-        stream = nullptr;
+        open          = false;
+        headerWritten = false;
+        stream        = nullptr;
+        muxerOptions.clear();
         swsCtx.reset();
         packet.reset();
         frame.reset();
@@ -131,17 +135,64 @@ struct AvVideoSession::Impl {
         encodedHeight = 0;
     }
 
-    [[nodiscard]] bool drainPackets(std::string& errorOut, media::ScopedAvLogCapture const& logCapture) {
+    [[nodiscard]] bool writeContainerHeader(std::string& errorOut, media::ScopedAvLogCapture const& logCapture) {
+        AVDictionary* rawMuxerOpts = nullptr;
+        if (!buildAvDictionary(muxerOptions, rawMuxerOpts, errorOut)) {
+            return false;
+        }
+        int const  hdrErr         = avformat_write_header(fmtCtx.get(), &rawMuxerOpts);
+        auto const muxerOptsGuard = media::avDictTake(rawMuxerOpts);
+        if (hdrErr < 0) {
+            errorOut = formatAvError("Unable to write video container header", hdrErr, logCapture);
+            return false;
+        }
+        headerWritten = true;
+        return true;
+    }
+
+    [[nodiscard]] bool drainPackets(
+        bool                             expectingEof,
+        std::string&                     errorOut,
+        media::ScopedAvLogCapture const& logCapture
+    ) {
         for (;;) {
             int const recvErr = avcodec_receive_packet(codecCtx.get(), packet.get());
-            if (recvErr == AVERROR(EAGAIN) || recvErr == AVERROR_EOF) {
+            if (recvErr == AVERROR(EAGAIN) || (expectingEof && recvErr == AVERROR_EOF)) {
                 return true;
+            }
+            if (recvErr == AVERROR_EOF) {
+                errorOut = "Video encoder ended prematurely";
+                return false;
             }
             if (recvErr < 0) {
                 errorOut = formatAvError("Failed to receive encoded video packet", recvErr, logCapture);
                 return false;
             }
 
+            if (!headerWritten) {
+                // Asynchronous encoders may supply global headers only with the first packet.
+                size_t      sideSize = 0;
+                auto const* sideData = av_packet_get_side_data(packet.get(), AV_PKT_DATA_NEW_EXTRADATA, &sideSize);
+                auto* const params   = stream->codecpar;
+                if (sideData != nullptr && sideSize > 0 && params->extradata_size == 0) {
+                    if (sideSize > std::numeric_limits<int>::max() - AV_INPUT_BUFFER_PADDING_SIZE) {
+                        errorOut = "Video encoder extradata is too large";
+                        return false;
+                    }
+                    auto* const data = static_cast<uint8_t*>(av_mallocz(sideSize + AV_INPUT_BUFFER_PADDING_SIZE));
+                    if (data == nullptr) {
+                        errorOut = "Unable to allocate video encoder extradata";
+                        return false;
+                    }
+                    std::memcpy(data, sideData, sideSize);
+                    av_freep(&params->extradata);
+                    params->extradata      = data;
+                    params->extradata_size = static_cast<int>(sideSize);
+                }
+                if (!writeContainerHeader(errorOut, logCapture)) return false;
+            }
+
+            // The muxer may change the stream time base when writing the header.
             av_packet_rescale_ts(packet.get(), codecCtx->time_base, stream->time_base);
             packet->stream_index = stream->index;
 
@@ -152,6 +203,28 @@ struct AvVideoSession::Impl {
                 return false;
             }
         }
+    }
+
+    [[nodiscard]] bool sendFrame(
+        AVFrame const*                   input,
+        std::string&                     errorOut,
+        media::ScopedAvLogCapture const& logCapture
+    ) {
+        bool const flushing = input == nullptr;
+        int        sendErr  = avcodec_send_frame(codecCtx.get(), input);
+        for (int retry = 0; sendErr == AVERROR(EAGAIN) && retry < 8; ++retry) {
+            if (!drainPackets(flushing, errorOut, logCapture)) return false;
+            sendErr = avcodec_send_frame(codecCtx.get(), input);
+        }
+        if (sendErr < 0 && !(flushing && sendErr == AVERROR_EOF)) {
+            errorOut = formatAvError(
+                flushing ? "Failed to flush video encoder" : "Failed to submit video frame to encoder",
+                sendErr,
+                logCapture
+            );
+            return false;
+        }
+        return true;
     }
 };
 
@@ -284,17 +357,6 @@ bool AvVideoSession::open(AvVideoSessionConfig const& config, std::string& error
         }
     }
 
-    AVDictionary* rawMuxerOpts = nullptr;
-    if (!buildAvDictionary(config.plan.muxerOptions, rawMuxerOpts, errorOut)) {
-        return false;
-    }
-    int const  hdrErr         = avformat_write_header(fmtCtx.get(), &rawMuxerOpts);
-    auto const muxerOptsGuard = media::avDictTake(rawMuxerOpts);
-    if (hdrErr < 0) {
-        errorOut = formatAvError("Unable to write video container header", hdrErr, logCapture);
-        return false;
-    }
-
     media::AvFramePtr frame(av_frame_alloc());
     if (!frame) {
         errorOut = "Unable to allocate video frame";
@@ -343,6 +405,8 @@ bool AvVideoSession::open(AvVideoSessionConfig const& config, std::string& error
         }
     }
 
+    bool const deferHeader = (codecCtx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) != 0 && stream->codecpar->extradata_size == 0;
+    mImpl->muxerOptions  = config.plan.muxerOptions;
     mImpl->fmtCtx        = std::move(fmtCtx);
     mImpl->codecCtx      = std::move(codecCtx);
     mImpl->frame         = std::move(frame);
@@ -355,7 +419,11 @@ bool AvVideoSession::open(AvVideoSessionConfig const& config, std::string& error
     mImpl->encodedWidth  = encodedWidth;
     mImpl->encodedHeight = encodedHeight;
     mImpl->paddedRgba    = std::move(paddedRgba);
-    mImpl->open          = true;
+    if (!deferHeader && !mImpl->writeContainerHeader(errorOut, logCapture)) {
+        mImpl->closeResources();
+        return false;
+    }
+    mImpl->open = true;
     return true;
 }
 
@@ -435,14 +503,10 @@ bool AvVideoSession::writeRgbaFrame(uint8_t const* rgba, uint32_t rowPitchBytes,
         }
     }
 
-    mImpl->frame->pts = static_cast<int64_t>(mImpl->framesWritten++);
-    int const sendErr = avcodec_send_frame(mImpl->codecCtx.get(), mImpl->frame.get());
-    if (sendErr < 0) {
-        errorOut = formatAvError("Failed to submit video frame to encoder", sendErr, logCapture);
-        return false;
-    }
-
-    return mImpl->drainPackets(errorOut, logCapture);
+    mImpl->frame->pts = static_cast<int64_t>(mImpl->framesWritten);
+    if (!mImpl->sendFrame(mImpl->frame.get(), errorOut, logCapture)) return false;
+    ++mImpl->framesWritten;
+    return mImpl->drainPackets(false, errorOut, logCapture);
 }
 
 bool AvVideoSession::finish(std::string& errorOut) {
@@ -454,14 +518,13 @@ bool AvVideoSession::finish(std::string& errorOut) {
 
     media::ScopedAvLogCapture const logCapture;
 
-    int const flushErr = avcodec_send_frame(mImpl->codecCtx.get(), nullptr);
-    if (flushErr < 0 && flushErr != AVERROR_EOF) {
-        errorOut = formatAvError("Failed to flush video encoder", flushErr, logCapture);
+    if (!mImpl->sendFrame(nullptr, errorOut, logCapture) || !mImpl->drainPackets(true, errorOut, logCapture)) {
         mImpl->closeResources();
         return false;
     }
 
-    if (!mImpl->drainPackets(errorOut, logCapture)) {
+    if (!mImpl->headerWritten) {
+        errorOut = "Video encoder produced no packets for the deferred container header";
         mImpl->closeResources();
         return false;
     }

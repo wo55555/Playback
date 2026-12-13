@@ -579,6 +579,8 @@ VideoEncoderPlan buildVideoEncoderPlan(ExportSettings const& settings, std::stri
                             * fps * MediaCodecBpp[level];
         plan.bitRate = std::clamp(static_cast<int64_t>(rawBps), MinMediaCodecBitRate, MaxMediaCodecBitRate);
         addOpt("bitrate_mode", "vbr");
+        addOpt("ndk_codec", "1");
+        addOpt("ndk_async", "1");
         break;
     }
     case EncoderFamily::SvtAv1:
