@@ -60,8 +60,11 @@
 
 #include <pl/Mod.hpp>
 
+#include <android/looper.h>
 #include <dlfcn.h>
 #include <jni.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
 
 extern "C" {
 #include <libavcodec/jni.h>
@@ -267,6 +270,7 @@ public:
     }
 
     bool enable(pl::mod::ModContext& ctx) {
+        auto const start = std::chrono::steady_clock::now();
         if (!mHost) {
             if (!load(ctx)) {
                 return false;
@@ -297,6 +301,89 @@ public:
         mAlive = std::make_shared<std::atomic<bool>>(true);
         registerAvJniJavaVm(ctx.javaVm());
 
+        AndroidInputBridge::instance().install();
+        mEglHooked = AndroidEglOverlay::instance().installHook();
+        installLifecycleCallbacks();
+        if (!scheduleDeferredEnable()) {
+            return finishDeferredEnable();
+        }
+        ports::logInfo(
+            "deferred runtime init scheduled on main Looper (enable_ms={:.2f})",
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()
+        );
+        return true;
+    }
+
+private:
+    static bool armDeferredTimer(int fd, long delayMs) {
+        itimerspec timer{};
+        timer.it_value.tv_nsec = delayMs * 1000000L;
+        return timerfd_settime(fd, 0, &timer, nullptr) == 0;
+    }
+
+    bool scheduleDeferredEnable() {
+        auto* looper = ALooper_forThread();
+        if (!looper) {
+            return false;
+        }
+        std::lock_guard lock(mDeferredMutex);
+        if (!mEnabled.load(std::memory_order_acquire)) {
+            return false;
+        }
+        int const fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (fd < 0) {
+            return false;
+        }
+        ALooper_acquire(looper);
+        if (!armDeferredTimer(fd, 1)
+            || ALooper_addFd(looper, fd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, &onDeferredEnableTimer, this) < 0) {
+            ::close(fd);
+            ALooper_release(looper);
+            return false;
+        }
+        mDeferredLooper = looper;
+        mDeferredFd     = fd;
+        mDeferredYields = 0;
+        return true;
+    }
+
+    static int onDeferredEnableTimer(int fd, int events, void* data) {
+        auto& self = *static_cast<PlaybackAndroidMod*>(data);
+        std::unique_lock lock(self.mDeferredMutex);
+        if (fd != self.mDeferredFd) {
+            return 0;
+        }
+        // Let InputEventReceiver acknowledge focus events in this poll batch before installing hooks.
+        uint64_t expirations{};
+        if ((events & ALOOPER_EVENT_INPUT) && TEMP_FAILURE_RETRY(::read(fd, &expirations, sizeof(expirations))) > 0
+            && self.mDeferredYields == 0 && armDeferredTimer(fd, 10)) {
+            self.mDeferredYields = 1;
+            return 1;
+        }
+        self.releaseDeferredTimer(std::move(lock));
+        self.finishDeferredEnable();
+        return 0;
+    }
+
+    void cancelDeferredEnable() { releaseDeferredTimer(std::unique_lock(mDeferredMutex)); }
+
+    void releaseDeferredTimer(std::unique_lock<std::mutex> lock) {
+        int const fd     = std::exchange(mDeferredFd, -1);
+        auto*     looper = std::exchange(mDeferredLooper, nullptr);
+        lock.unlock();
+        if (looper) {
+            ALooper_removeFd(looper, fd);
+            ::close(fd);
+            ALooper_release(looper);
+        }
+    }
+
+    bool finishDeferredEnable() {
+        std::lock_guard lifecycleLock(mEnableLifecycleMutex);
+        if (!mEnabled.load(std::memory_order_acquire)) {
+            return false;
+        }
+        auto const start         = std::chrono::steady_clock::now();
         bool const runtimeOk     = AndroidGameRuntime::instance().initialize();
         bool const fmodHooksOk   = audio::hooks::install();
         bool const exportAudioOk = fmodHooksOk && audio::exportcap::install();
@@ -316,8 +403,6 @@ public:
             );
             mHost->setRuntimeVersionInfo(std::move(gameVersion), runtimeProto);
         }
-        AndroidInputBridge::instance().install();
-        bool const eglHooked = AndroidEglOverlay::instance().installHook();
         mRenderThreadIdHash.store(0, std::memory_order_release);
         mThumbnailRequestedForRecording = false;
 
@@ -462,7 +547,7 @@ public:
 
         playback::exporting::ReplayExportServiceOptions serviceOptions;
         serviceOptions.isFormatAvailable = coordinatorPorts.isFormatAvailable;
-        serviceOptions.exportAvailable = eglHooked;
+        serviceOptions.exportAvailable = mEglHooked;
         mExportService                 = std::make_unique<playback::exporting::ReplayExportService>(
             *mReplaySession,
             std::move(coordinatorPorts),
@@ -667,6 +752,11 @@ public:
             onRenderFrame(surfaceW, surfaceH, dpiScale);
         });
 
+        logReady(packPresent, fmodHooksOk, start);
+        return runtimeOk || mEglHooked;
+    }
+
+    void installLifecycleCallbacks() {
         mHost->setLifecycleCallbacks(
             [this] {
                 {
@@ -695,7 +785,7 @@ public:
                 }
             }
         );
-        bool const lifecycleHooked = mActivityLifecycleHook.install(
+        mLifecycleHooked = mActivityLifecycleHook.install(
             [host = mHost.get()] {
                 if (host) {
                     host->onActivityPause();
@@ -707,7 +797,9 @@ public:
                 }
             }
         );
+    }
 
+    void logReady(bool packPresent, bool fmodHooksOk, std::chrono::steady_clock::time_point start) const {
         auto const st          = AndroidGameRuntime::instance().status();
         size_t     replayCount = 0;
         {
@@ -723,7 +815,7 @@ public:
             "packet_hooked={} msc_tick_hooked={} server_subtick_hooked={} create_packet_hooked={} "
             "world_launch_ready={} egl_hooked={} input_installed={} native_ui_hooked={} native_ui_pack={} "
             "solid_sky_hooked={} entity_render_hooked={} resource_pack_ready={} fmod_audio_hooked={} "
-            "activity_lifecycle_hooked={} major_line={} build_id={} anchor_ms={:.2f} replays={}",
+            "activity_lifecycle_hooked={} major_line={} build_id={} anchor_ms={:.2f} replays={} deferred_ms={:.2f}",
             core::util::pathToUtf8(mModDir),
             st.anchorsResolved ? "true" : "false",
             st.updateHooked ? "true" : "false",
@@ -733,7 +825,7 @@ public:
             st.serverSubTickHooked ? "true" : "false",
             st.createPacketHooked ? "true" : "false",
             st.worldLaunchReady ? "true" : "false",
-            eglHooked ? "true" : "false",
+            mEglHooked ? "true" : "false",
             AndroidInputBridge::instance().isInstalled() ? "true" : "false",
             st.nativeUiHooked ? "true" : "false",
             packPresent ? "true" : "false",
@@ -741,21 +833,24 @@ public:
             st.entityRenderHooked ? "true" : "false",
             st.resourcePackRepoReady ? "true" : "false",
             fmodHooksOk ? "true" : "false",
-            lifecycleHooked ? "true" : "false",
+            mLifecycleHooked ? "true" : "false",
             st.majorLine.empty() ? "unknown" : st.majorLine,
             st.buildIdHex.empty() ? "unknown" : st.buildIdHex,
             st.anchorResolveMs,
-            replayCount
+            replayCount,
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()
         );
-        return runtimeOk || eglHooked;
     }
 
+public:
     bool disable(pl::mod::ModContext& ctx) {
         (void)ctx;
         {
             std::lock_guard lock(mReplayTickMutex);
             mEnabled.store(false, std::memory_order_release);
         }
+        cancelDeferredEnable();
+        std::lock_guard lifecycleLock(mEnableLifecycleMutex);
         mActivityLifecycleHook.uninstall();
         if (mHost) {
             mHost->setLifecycleCallbacks({}, {});
@@ -1020,6 +1115,14 @@ private:
     app::EditorRuntimeHost                                    mEditorRuntime;
     app::PlaybackUiHost                                       mUiHost;
     std::atomic<std::size_t>                                  mRenderThreadIdHash{0};
+    std::mutex mEnableLifecycleMutex;
+    std::mutex mDeferredMutex;
+    ALooper*   mDeferredLooper{nullptr};
+    int        mDeferredFd{-1};
+    int        mDeferredYields{0};
+    bool       mEglHooked{false};
+    bool       mLifecycleHooked{false};
+
     std::atomic<bool>                                         mEnabled{false};
     std::atomic<bool>                                         mEncoderDetectionStarted{false};
     std::shared_ptr<std::atomic<bool>>                        mAlive;
