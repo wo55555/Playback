@@ -7,6 +7,7 @@
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/game/Services.h"
+#include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/compat/OptionsCompat.h"
 #include "playback/game/compat/SdkCompat.h"
 #include "playback/keyframe/CameraFollowMath.h"
@@ -1228,7 +1229,7 @@ IClientInstance* WindowsReplayBackend::getExportClientInstance() const noexcept 
 
 std::optional<int> WindowsReplayBackend::getObserverDimensionId() const noexcept {
     if (!isActive() || !mReplayWorldJoined.load(std::memory_order_acquire) || !mReplayPlayer) return std::nullopt;
-    return mReplayPlayer->getDimensionId().mValue;
+    return playback::game::compat::dimensionIdValue(mReplayPlayer->getDimensionId());
 }
 
 void WindowsReplayBackend::invalidateObserverServerSync() noexcept {
