@@ -4887,9 +4887,13 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
 
     // A4b) MinecraftGame::updateGraphics and MinecraftGame::_update. Both are optional: a miss is
     // a note, not an error, so an older build that lacks the string does not fail resolution.
-    // updateGraphics is not virtual; its only handle is the sole xref of "Minecraft Game - Frame
-    // update". _update is MinecraftGame vtable slot 3 and the sole xref of "Main app outer update".
-    // Neither is mcUpdateVa, which stays Minecraft::update.
+    // updateGraphics is not virtual; its body is the sole xref of "Update Graphics"
+    // (mgUpdateGraphicsBodyVa, signature (MinecraftGame*, NonOwnerPointer<IClientInstance> const*,
+    // Timer*)). "Minecraft Game - Frame update" actually lands in MinecraftGame::_update and is
+    // kept in mcFrameUpdateVa for the 26.5x Timer::advanceTime scan and G1 caller exclusion.
+    // mcOuterUpdateVa is MinecraftGame vtable slot 3 and the sole xref of "Main app outer update".
+    // None of these is mcUpdateVa, which stays Minecraft::update.
+    uintptr_t mcFrameUpdateVa = 0;
     {
         auto noteMiss = [&](char const* what, std::string why) {
             out.notes.push_back(std::string(what) + ": " + std::move(why));
@@ -4905,15 +4909,26 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
 
         if (hitsMcFrameUpdate.size() == 1u) {
             if (uintptr_t const fn = soleContainingFn(hitsMcFrameUpdate)) {
-                out.mcUpdateGraphicsVa = fn;
+                mcFrameUpdateVa = fn;
             } else {
-                noteMiss("MinecraftGame::updateGraphics", "expected 1 containing function");
+                noteMiss("MinecraftGame::_update (frame update)", "expected 1 containing function");
             }
         } else {
             noteMiss(
-                "MinecraftGame::updateGraphics",
+                "MinecraftGame::_update (frame update)",
                 "expected 1 string hit, got " + std::to_string(hitsMcFrameUpdate.size())
             );
+        }
+
+        if (mgUpdateGraphicsBodyVa != 0) {
+            out.mcUpdateGraphicsVa = mgUpdateGraphicsBodyVa;
+        } else if (hitsUpdateGraphics.size() != 1u) {
+            noteMiss(
+                "MinecraftGame::updateGraphics",
+                "expected 1 string hit, got " + std::to_string(hitsUpdateGraphics.size())
+            );
+        } else {
+            noteMiss("MinecraftGame::updateGraphics", "expected 1 containing function");
         }
 
         if (hitsMcOuterUpdate.size() == 1u && mgSlots.size() > 3u && img.isText(mgSlots[3])) {
@@ -4932,10 +4947,11 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     }
 
     // A4c) Timer::advanceTime. 26.6x gates it inside ClientInstance::update; 26.5x moved the same
-    // path into MinecraftGame::updateGraphics. Either way it is `tbz Wt, #0`, an fdiv of 1/60, then
-    // two calls. Optional: a layout that does not match is a note.
-    if (out.ciUpdateVa != 0 || out.mcUpdateGraphicsVa != 0) {
-        uintptr_t const scanVa  = out.ciUpdateVa != 0 ? out.ciUpdateVa : out.mcUpdateGraphicsVa;
+    // path into MinecraftGame::_update (mcFrameUpdateVa, 8192-insn window covers _clientUpdate).
+    // Either way it is `tbz Wt, #0`, an fdiv of 1/60, then two calls. Optional: a layout that does
+    // not match is a note.
+    if (out.ciUpdateVa != 0 || mcFrameUpdateVa != 0) {
+        uintptr_t const scanVa  = out.ciUpdateVa != 0 ? out.ciUpdateVa : mcFrameUpdateVa;
         auto const [uIns, uCnt] = img.getInsns(scanVa, 8192u);
         bool found              = false;
         // The gate is `tbz Wt, #0` and the register is not stable (the documented site uses w21,
@@ -5018,18 +5034,18 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             if (aIns && clockCall(aIns, aCnt)) {
                 out.timerAdvanceTimeVa = fn;
                 found                  = true;
-            } else if (scanVa != out.mcUpdateGraphicsVa) {
-                // 26.5x keeps this path in updateGraphics instead of ClientInstance::update.
+            } else if (scanVa != mcFrameUpdateVa) {
+                // 26.5x keeps this path in the frame update window instead of ClientInstance::update.
             } else {
                 out.notes.push_back("Timer::advanceTime: candidate lacks the timer clock call");
             }
-        } else if (scanVa == out.mcUpdateGraphicsVa) {
+        } else if (scanVa == mcFrameUpdateVa) {
             out.notes.push_back(
                 "Timer::advanceTime: expected 1 candidate after the 1/60 fdiv, got " + std::to_string(advCands.size())
             );
         }
-        if (!found && scanVa == out.ciUpdateVa && out.mcUpdateGraphicsVa != 0) {
-            auto const [gIns, gCnt] = img.getInsns(out.mcUpdateGraphicsVa, 8192u);
+        if (!found && scanVa == out.ciUpdateVa && mcFrameUpdateVa != 0) {
+            auto const [gIns, gCnt] = img.getInsns(mcFrameUpdateVa, 8192u);
             int gTbz                = -1;
             int gDiv                = -1;
             for (size_t j = 0; j < gCnt; ++j) {
@@ -5054,7 +5070,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
                 for (size_t j = static_cast<size_t>(gTbz) + 1u; j < win; ++j) {
                     if (isFdivS(gIns[j])) sawDiv = true;
                     if (!sawDiv) continue;
-                    auto const br = decBBl(gIns[j], out.mcUpdateGraphicsVa + j * 4u);
+                    auto const br = decBBl(gIns[j], mcFrameUpdateVa + j * 4u);
                     if (!br || !br->isBl || j == 0u) continue;
                     bool setsX0 = false;
                     for (size_t k = j; k-- > j - std::min<size_t>(j, 4u);) {
@@ -5066,7 +5082,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
                             setsX0 = true;
                             break;
                         }
-                        if (decBBl(gIns[k], out.mcUpdateGraphicsVa + k * 4u)) break;
+                        if (decBBl(gIns[k], mcFrameUpdateVa + k * 4u)) break;
                     }
                     if (setsX0) {
                         uintptr_t const tgt = img.resolveVeneer(br->target);
@@ -5086,7 +5102,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
                 if (body && clockCall(body, bodyCnt)) out.timerAdvanceTimeVa = fn;
             }
             if (out.timerAdvanceTimeVa == 0) {
-                out.notes.push_back("Timer::advanceTime: not found in CI::update or updateGraphics");
+                out.notes.push_back("Timer::advanceTime: not found in CI::update or frame update");
             }
         }
     }
@@ -8476,7 +8492,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
                 for (BranchCallerHit const& hit : it->second) {
                     if (hit.isBl) {
                         uintptr_t const cf = img.funcBounds(hit.pc).first;
-                        if (img.isText(cf) && cf != mgUpdateGraphicsBodyVa && cf != out.mcUpdateGraphicsVa) {
+                        if (img.isText(cf) && cf != mgUpdateGraphicsBodyVa && cf != mcFrameUpdateVa) {
                             callerFns.insert(cf);
                         }
                     } else if (img.resolveVeneer(hit.pc) == out.gameRendererRenderCurrentFrameVa) {
@@ -8491,7 +8507,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
                     for (BranchCallerHit const& hit : vHits) {
                         if (!hit.isBl) continue;
                         uintptr_t const cf = img.funcBounds(hit.pc).first;
-                        if (img.isText(cf) && cf != mgUpdateGraphicsBodyVa && cf != out.mcUpdateGraphicsVa) {
+                        if (img.isText(cf) && cf != mgUpdateGraphicsBodyVa && cf != mcFrameUpdateVa) {
                             callerFns.insert(cf);
                         }
                     }

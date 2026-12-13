@@ -307,4 +307,24 @@ std::vector<std::string> AndroidGameRuntimePort::takePendingSubChunkRequests() {
     return AndroidGameRuntime::instance().takePendingSubChunkRequests();
 }
 
+std::optional<std::array<int, 3>> AndroidGameRuntimePort::pickBlock(
+    std::array<float, 3> const& origin,
+    std::array<float, 3> const& direction,
+    float                       maxDistance
+) const {
+    return AndroidGameRuntime::instance().pickBlock(origin, direction, maxDistance);
+}
+
+uint64_t AndroidGameRuntimePort::requestBlockPick(
+    std::array<float, 3> const& origin,
+    std::array<float, 3> const& direction,
+    float                       maxDistance
+) {
+    return AndroidGameRuntime::instance().requestBlockPick(origin, direction, maxDistance);
+}
+
+ports::BlockPickResult AndroidGameRuntimePort::pollBlockPick(uint64_t token) const {
+    return AndroidGameRuntime::instance().pollBlockPick(token);
+}
+
 } // namespace playback::platform::android

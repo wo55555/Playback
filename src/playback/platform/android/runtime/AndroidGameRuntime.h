@@ -11,6 +11,7 @@
 #include "playback/platform/android/runtime/AndroidWeatherPin.h"
 #include "playback/platform/android/runtime/LocalDimensionReadLatch.h"
 #include "playback/ports/IGameRuntime.h"
+#include "playback/ports/IWorldPicker.h"
 #include "playback/state/EditorState.h"
 
 #include <array>
@@ -28,6 +29,7 @@
 #include <string_view>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace playback::platform::android {
@@ -210,6 +212,14 @@ public:
     [[nodiscard]] bool                     hasBlockRaycastHooks() const noexcept;
     [[nodiscard]] std::optional<ports::RuntimeVec3>
                                            clipCameraRay(ports::RuntimeVec3 anchor, ports::RuntimeVec3 target) const;
+    [[nodiscard]] std::optional<std::array<int, 3>>
+                                           pickBlock(std::array<float, 3> const& origin, std::array<float, 3> const& direction, float maxDistance) const;
+    [[nodiscard]] uint64_t                 requestBlockPick(
+        std::array<float, 3> const& origin,
+        std::array<float, 3> const& direction,
+        float                       maxDistance
+    );
+    [[nodiscard]] ports::BlockPickResult   pollBlockPick(uint64_t token) const;
     [[nodiscard]] std::string              currentMajorLine() const;
 
     void enqueueGameThreadCallback(std::function<void()> fn);
@@ -464,6 +474,19 @@ private:
     };
     std::optional<float> clipDistanceOnGameThread(CameraRay const& ray) const;
     void                 processPendingCameraRay();
+    struct BlockPickRequest {
+        uint64_t             token{0};
+        std::array<float, 3> origin{0.0f, 0.0f, 0.0f};
+        std::array<float, 3> direction{0.0f, 0.0f, 0.0f};
+        float                maxDistance{0.0f};
+    };
+    std::optional<std::array<int, 3>> pickBlockOnGameThread(
+        std::array<float, 3> const& origin,
+        std::array<float, 3> const& direction,
+        float                       maxDistance
+    ) const;
+    void                 processPendingBlockPick();
+    void                 clearBlockPickState();
     void        refreshReplayEnvironment(void* ci) noexcept;
     void captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
     void applyCameraOverrideOnGameThread(void* ci, AndroidGameAnchors const& anchors, bool beforeUpdate) noexcept;
@@ -541,6 +564,7 @@ private:
     void*                        mOrigTheEndDimensionTick{nullptr};
     std::atomic<void*>           mMcDeleteFn{nullptr};
     std::atomic<std::thread::id> mGameThreadId{};
+    std::atomic<bool>            mInClientInstanceUpdate{false};
     std::atomic<uint64_t>        mUpdateTicks{0};
     std::atomic<uint64_t>        mLevelTicks{0};
     std::atomic<uint64_t>        mObservedPackets{0};
@@ -609,6 +633,11 @@ private:
     CameraRay                             mCachedRay{};
     std::optional<float>                  mCachedClipDistance;
     std::chrono::steady_clock::time_point mCachedRayTime{};
+
+    mutable std::mutex                                   mBlockPickMutex;
+    uint64_t                                             mNextBlockPickToken{1};
+    std::optional<BlockPickRequest>                      mPendingBlockPick;
+    std::unordered_map<uint64_t, ports::BlockPickResult> mCompletedBlockPick;
 
     mutable std::mutex    mWorldsPathMutex;
     std::filesystem::path mWorldsBasePath;

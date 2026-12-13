@@ -51,6 +51,7 @@
 #include "playback/state/EditorContext.h"
 #include "playback/state/EditorController.h"
 #include "playback/state/EditorLayoutStore.h"
+#include "playback/state/editor/EditorViewModel.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
@@ -534,6 +535,9 @@ public:
             editor::ui::EditorRootView::makeDefaultRuntimeCallbacks(),
             /*initializeEditorVm=*/true
         );
+        if (auto* editorVm = mEditorRuntime.editorViewModel()) {
+            editorVm->setWorldPicker(mRuntimePort.get());
+        }
         mUiHost.bind({
             mEditorRuntime.browserViewModel(),
             mEditorRuntime.recordingViewModel(),
@@ -787,6 +791,9 @@ public:
         mUiHost.reset();
         {
             std::lock_guard lock(mEditorTickMutex);
+            if (auto* editorVm = mEditorRuntime.editorViewModel()) {
+                editorVm->setWorldPicker(nullptr);
+            }
             mEditorRuntime.detach(/*resetState=*/true);
         }
         mRecordingSession.reset();

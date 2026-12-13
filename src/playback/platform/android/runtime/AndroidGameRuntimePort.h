@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/ports/IGameRuntime.h"
+#include "playback/ports/IWorldPicker.h"
 
 #include <cstdint>
 #include <deque>
@@ -14,7 +15,9 @@
 namespace playback::platform::android {
 
 // Adapts AndroidGameRuntime to the platform-independent ports::IGameRuntime interface.
-class AndroidGameRuntimePort final : public ports::IGameRuntime {
+class AndroidGameRuntimePort final
+    : public ports::IGameRuntime
+    , public ports::IWorldPicker {
 public:
     AndroidGameRuntimePort() = default;
     ~AndroidGameRuntimePort() override;
@@ -78,6 +81,16 @@ public:
     applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry) override;
     [[nodiscard]] uint64_t subChunkRequestCount() const noexcept override;
     [[nodiscard]] std::vector<std::string> takePendingSubChunkRequests() override;
+
+    [[nodiscard]] std::optional<std::array<int, 3>>
+    pickBlock(std::array<float, 3> const& origin, std::array<float, 3> const& direction, float maxDistance)
+        const override;
+    [[nodiscard]] uint64_t requestBlockPick(
+        std::array<float, 3> const& origin,
+        std::array<float, 3> const& direction,
+        float                       maxDistance
+    ) override;
+    [[nodiscard]] ports::BlockPickResult pollBlockPick(uint64_t token) const override;
 
 private:
     std::mutex                          mMemorySoundMutex;

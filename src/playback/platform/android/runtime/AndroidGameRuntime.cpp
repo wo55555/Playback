@@ -1654,6 +1654,7 @@ void AndroidGameRuntime::shutdown() {
         mPendingRay.reset();
         mCachedClipDistance.reset();
     }
+    clearBlockPickState();
     releaseContainerKeepOpen();
     releaseOfflineRenderTimeHooks();
     (void)setSeekFreezeEnabled(false);
@@ -1813,6 +1814,7 @@ void AndroidGameRuntime::shutdown() {
             mMcDeleteFn.store(nullptr, std::memory_order_release);
             mInjectingPacket.store(nullptr, std::memory_order_release);
             mGameThreadId.store(std::thread::id{}, std::memory_order_release);
+            mInClientInstanceUpdate.store(false, std::memory_order_release);
             mInWorld.store(false, std::memory_order_release);
             mInServer.store(false, std::memory_order_release);
             mIsLeaveGameDone.store(true, std::memory_order_release);
@@ -2138,7 +2140,8 @@ bool AndroidGameRuntime::injectPacket(uint16_t packetId, std::string_view payloa
     if (mStopping.load(std::memory_order_acquire) || !isPacketReplayReady()) {
         return false;
     }
-    if (std::this_thread::get_id() == mGameThreadId.load(std::memory_order_acquire)) {
+    if (std::this_thread::get_id() == mGameThreadId.load(std::memory_order_acquire)
+        && mInClientInstanceUpdate.load(std::memory_order_acquire)) {
         return injectPacketOnGameThread(packetId, payload);
     }
     if (!mUpdateHooked.load(std::memory_order_acquire)) {
@@ -2716,6 +2719,163 @@ AndroidGameRuntime::clipCameraRay(ports::RuntimeVec3 anchor, ports::RuntimeVec3 
         anchor.y + (target.y - anchor.y) * scale,
         anchor.z + (target.z - anchor.z) * scale
     };
+}
+
+std::optional<std::array<int, 3>> AndroidGameRuntime::pickBlockOnGameThread(
+    std::array<float, 3> const& origin,
+    std::array<float, 3> const& direction,
+    float                       maxDistance
+) const {
+    auto const& a = mDetourAnchors;
+    if (!hasBlockRaycastHooks() || !isCodePtrInImage(a.blockSourceClipVa, a)
+        || !isCodePtrInImage(a.hitResultWeakRefReleaseVa, a)) {
+        return std::nullopt;
+    }
+    if (!isInWorld() || isDimensionTransitionScreenVisible()) {
+        return std::nullopt;
+    }
+    if (!std::isfinite(origin[0]) || !std::isfinite(origin[1]) || !std::isfinite(origin[2])
+        || !std::isfinite(direction[0]) || !std::isfinite(direction[1]) || !std::isfinite(direction[2])
+        || !std::isfinite(maxDistance) || maxDistance <= 0.0f) {
+        return std::nullopt;
+    }
+    float const dirLenSq = direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2];
+    float const dirLen   = std::sqrt(dirLenSq);
+    if (!std::isfinite(dirLen) || dirLen <= 1e-5f) {
+        return std::nullopt;
+    }
+
+    void* const source = localBlockSourceOnGameThread();
+    if (!isSanePtr(source)) {
+        return std::nullopt;
+    }
+
+    float const            invLen            = 1.0f / dirLen;
+    float const            ux                = direction[0] * invLen;
+    float const            uy                = direction[1] * invLen;
+    float const            uz                = direction[2] * invLen;
+    constexpr float        kSegmentLength    = 16.0f;
+    constexpr int          kShapeTypeOutline = 0;
+    constexpr int          kSegmentMaxDist   = 17;
+    McLibcxxFunction const shouldCheckBlock{};
+    auto const             clipFn = reinterpret_cast<ClipFn>(stripTag(a.blockSourceClipVa));
+
+    for (float traveled = 0.0f; traveled < maxDistance; traveled += kSegmentLength) {
+        float const segEnd = std::min(traveled + kSegmentLength, maxDistance);
+        if (segEnd - traveled <= 1e-5f) {
+            break;
+        }
+        ports::RuntimeVec3 const segStart{
+            origin[0] + ux * traveled,
+            origin[1] + uy * traveled,
+            origin[2] + uz * traveled,
+        };
+        ports::RuntimeVec3 const segTarget{
+            origin[0] + ux * segEnd,
+            origin[1] + uy * segEnd,
+            origin[2] + uz * segEnd,
+        };
+        auto const result = clipFn(
+            source,
+            segStart,
+            segTarget,
+            false,
+            kShapeTypeOutline,
+            kSegmentMaxDist,
+            false,
+            false,
+            nullptr,
+            shouldCheckBlock,
+            false
+        );
+        if (void* const weakCtrl = readField<void*>(result.hit, 0x40)) {
+            reinterpret_cast<DeleteVoidFn>(stripTag(a.hitResultWeakRefReleaseVa))(weakCtrl);
+        }
+        if (readField<uint32_t>(result.hit, 0x18) == 0) {
+            return std::array<int, 3>{
+                readField<int32_t>(result.hit, 0x20),
+                readField<int32_t>(result.hit, 0x24),
+                readField<int32_t>(result.hit, 0x28),
+            };
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::array<int, 3>> AndroidGameRuntime::pickBlock(
+    std::array<float, 3> const& origin,
+    std::array<float, 3> const& direction,
+    float                       maxDistance
+) const {
+    if (!isOnGameThread()) {
+        return std::nullopt;
+    }
+    return pickBlockOnGameThread(origin, direction, maxDistance);
+}
+
+uint64_t AndroidGameRuntime::requestBlockPick(
+    std::array<float, 3> const& origin,
+    std::array<float, 3> const& direction,
+    float                       maxDistance
+) {
+    if (!hasBlockRaycastHooks()) {
+        return 0;
+    }
+    std::lock_guard lock(mBlockPickMutex);
+    uint64_t const  token = mNextBlockPickToken++;
+    if (mNextBlockPickToken == 0) {
+        mNextBlockPickToken = 1;
+    }
+    mPendingBlockPick = BlockPickRequest{token, origin, direction, maxDistance};
+    return token;
+}
+
+ports::BlockPickResult AndroidGameRuntime::pollBlockPick(uint64_t token) const {
+    if (token == 0) {
+        return {};
+    }
+    std::lock_guard lock(mBlockPickMutex);
+    if (auto const it = mCompletedBlockPick.find(token); it != mCompletedBlockPick.end()) {
+        return it->second;
+    }
+    if (mPendingBlockPick && mPendingBlockPick->token == token) {
+        return ports::BlockPickResult{ports::BlockPickState::Pending, {0, 0, 0}};
+    }
+    return {};
+}
+
+void AndroidGameRuntime::processPendingBlockPick() {
+    std::optional<BlockPickRequest> req;
+    {
+        std::lock_guard lock(mBlockPickMutex);
+        if (!isInWorld() || isDimensionTransitionScreenVisible()) {
+            mPendingBlockPick.reset();
+            return;
+        }
+        req.swap(mPendingBlockPick);
+    }
+    if (!req) {
+        return;
+    }
+    auto const             hit = pickBlockOnGameThread(req->origin, req->direction, req->maxDistance);
+    ports::BlockPickResult result{};
+    if (hit) {
+        result.state    = ports::BlockPickState::Hit;
+        result.blockPos = *hit;
+    } else {
+        result.state = ports::BlockPickState::Miss;
+    }
+    std::lock_guard lock(mBlockPickMutex);
+    if (mCompletedBlockPick.size() >= 64) {
+        mCompletedBlockPick.clear();
+    }
+    mCompletedBlockPick[req->token] = result;
+}
+
+void AndroidGameRuntime::clearBlockPickState() {
+    std::lock_guard lock(mBlockPickMutex);
+    mPendingBlockPick.reset();
+    mCompletedBlockPick.clear();
 }
 
 std::string AndroidGameRuntime::currentMajorLine() const {
@@ -3445,6 +3605,15 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         return ret;
     }
 
+    struct ClientInstanceUpdateScope {
+        std::atomic<bool>& flag;
+        bool               prev;
+        explicit ClientInstanceUpdateScope(std::atomic<bool>& f)
+        : flag(f),
+          prev(f.exchange(true, std::memory_order_acq_rel)) {}
+        ~ClientInstanceUpdateScope() { flag.store(prev, std::memory_order_release); }
+    } const ciUpdateScope(mInClientInstanceUpdate);
+
     uint64_t const tick = mUpdateTicks.fetch_add(1u, std::memory_order_relaxed) + 1u;
     drainGameTasks(ci);
 
@@ -3555,6 +3724,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     }
     refreshReplayEnvironment(ci);
     processPendingCameraRay();
+    processPendingBlockPick();
 
     return ret;
 }
@@ -4059,10 +4229,13 @@ void const* AndroidGameRuntime::getOrCreateProxyDispatcher(void const* origHandl
 }
 
 void AndroidGameRuntime::clearCapturedNetworkState() {
-    std::lock_guard lock(mNetCaptureMutex);
-    mHasServerNetId.store(false, std::memory_order_release);
-    mClientNetworkHandler.store(nullptr, std::memory_order_release);
-    mCapturedServerNetId.fill(0);
+    {
+        std::lock_guard lock(mNetCaptureMutex);
+        mHasServerNetId.store(false, std::memory_order_release);
+        mClientNetworkHandler.store(nullptr, std::memory_order_release);
+        mCapturedServerNetId.fill(0);
+    }
+    clearBlockPickState();
 }
 
 AndroidGameRuntime::RawSharedPtr AndroidGameRuntime::onCreatePacket(int packetId) {
@@ -5337,8 +5510,10 @@ void AndroidGameRuntime::onMcUpdateGraphics(void* mg, void const* ci, void const
         }
         if (step.skipGraphicsUpdate) {
             if (pump) pump();
-            void* const client = mClientInstance.load();
-            if (isOnGameThread() && isSanePtr(client) && !mStopping.load()) drainGameTasks(client);
+            // Hooks real MinecraftGame::updateGraphics ("Update Graphics"), which runs after
+            // MinecraftGame::_update destroys ScopedItemRegistry (draining packets here triggers
+            // the 0xdeadc0de TLS trap in Packet::_read). After skipping rendering, the next frame's
+            // MinecraftGame::_update -> onClientInstanceUpdate drains mGameTasks safely.
             return;
         }
     }
