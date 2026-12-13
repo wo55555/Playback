@@ -455,8 +455,8 @@ char const* encoderNameFor(ExportVideoCodec codec, ExportEncoderBackend backend)
             return "";
         }
     case ExportVideoCodec::Vp9:
+        // MediaCodec VP9 prepends container CodecPrivate bytes to the first packet, so VP9 always uses libvpx-vp9.
         if (backend == B::Software) return "libvpx-vp9";
-        if (backend == B::MediaCodec) return "vp9_mediacodec";
         return "";
     case ExportVideoCodec::ProRes:
         return backend == B::Software ? "prores_ks" : "";

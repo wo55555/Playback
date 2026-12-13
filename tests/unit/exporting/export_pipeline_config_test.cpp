@@ -1128,7 +1128,7 @@ TEST(ExportPipelineConfigTest, MediaCodecBackendCatalogSummaryAndPresetRoundtrip
 
     EXPECT_STREQ(encoderNameFor(ExportVideoCodec::H264, ExportEncoderBackend::MediaCodec), "h264_mediacodec");
     EXPECT_STREQ(encoderNameFor(ExportVideoCodec::H265, ExportEncoderBackend::MediaCodec), "hevc_mediacodec");
-    EXPECT_STREQ(encoderNameFor(ExportVideoCodec::Vp9, ExportEncoderBackend::MediaCodec), "vp9_mediacodec");
+    EXPECT_STREQ(encoderNameFor(ExportVideoCodec::Vp9, ExportEncoderBackend::MediaCodec), "");
     EXPECT_STREQ(encoderNameFor(ExportVideoCodec::Av1, ExportEncoderBackend::MediaCodec), "av1_mediacodec");
 
     EXPECT_EQ(backendOfEncoder("h264_mediacodec"), ExportEncoderBackend::MediaCodec);
@@ -1140,7 +1140,7 @@ TEST(ExportPipelineConfigTest, MediaCodecBackendCatalogSummaryAndPresetRoundtrip
     caps.encoders.insert("h264_mediacodec");
     caps.encoders.insert("vp9_mediacodec");
     EXPECT_EQ(resolveEncoder(ExportVideoCodec::H264, ExportEncoderBackend::Auto, caps, false), "h264_mediacodec");
-    EXPECT_EQ(resolveEncoder(ExportVideoCodec::Vp9, ExportEncoderBackend::Auto, caps, false), "vp9_mediacodec");
+    EXPECT_EQ(resolveEncoder(ExportVideoCodec::Vp9, ExportEncoderBackend::Auto, caps, false), "libvpx-vp9");
     EXPECT_EQ(resolveEncoder(ExportVideoCodec::Vp9, ExportEncoderBackend::Auto, caps, true), "libvpx-vp9");
 
     auto const settings = makeHdSettings(ExportVideoCodec::H264, ExportQuality::High);
