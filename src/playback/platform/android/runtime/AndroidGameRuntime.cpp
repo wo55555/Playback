@@ -5584,11 +5584,15 @@ void AndroidGameRuntime::onTimerAdvanceTime(void* timer, float maxDelta, bool is
         orig(timer, maxDelta, isSim);
     }
 
-    if (!mStopping.load(std::memory_order_acquire) && isSanePtr(timer)
+    if (!mStopping.load(std::memory_order_acquire) && isSanePtr(timer) && isOnGameThread()
         && mOfflineTickGrantActive.load(std::memory_order_acquire)) {
         if (!mOfflineTickGrantConsumed.exchange(true, std::memory_order_acq_rel)) {
-            // Timer::mTicks offset is not yet anchored in AndroidGameAnchors; track the grant
-            // window without writing to an unanchored field offset.
+            if (mDetourAnchors.timerTicksOff >= 0) {
+                int32_t const ticks = readField<int32_t>(timer, mDetourAnchors.timerTicksOff);
+                if (ticks < 1) {
+                    writeField<int32_t>(timer, mDetourAnchors.timerTicksOff, 1);
+                }
+            }
         }
     }
 }

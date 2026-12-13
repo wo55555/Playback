@@ -508,6 +508,40 @@ TEST(ReplayCameraControllerTest, SyncsOneShotObserverTeleportAndCapsPushFrames) 
     EXPECT_TRUE(capClear.clearOverride);
 }
 
+TEST(ReplayCameraControllerTest, UsesPreSampledPreviewAndReportsTimelineWant) {
+    ReplayCameraController cam;
+    EXPECT_TRUE(cam.wantsPreviewTimelineSample());
+    cam.setFollowRecordedPlayer(true);
+    EXPECT_FALSE(cam.wantsPreviewTimelineSample());
+    cam.setFollowRecordedPlayer(false);
+    cam.setFullscreenNativeControl(true, true);
+    EXPECT_FALSE(cam.wantsPreviewTimelineSample());
+    cam.setFullscreenNativeControl(true, false);
+    EXPECT_TRUE(cam.wantsPreviewTimelineSample());
+
+    auto const timeline = makeSingleKeyframeTimeline();
+    playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+
+    ReplaySampleTime const                               sampleTick{20, 1};
+    playback::ports::LivePose const                      live{1.0f, 70.0f, 2.0f, 20.0f, 5.0f, 70.0f, true};
+    ReplayCameraController::PreSampledPreview const      preSampled{
+        true,
+        playback::keyframe::CameraRenderState{12.0f, 88.0f, -34.0f, 45.0f, 10.0f, 0.0f, 65.0f},
+    };
+
+    auto const out = cam.evaluateFrame(true, false, sampleTick, std::nullopt, {}, live, preSampled);
+    EXPECT_TRUE(out.applyOverride);
+    EXPECT_NEAR(out.x, 12.0f, 1e-3f);
+    EXPECT_NEAR(out.y, 88.0f, 1e-3f);
+    EXPECT_NEAR(out.z, -34.0f, 1e-3f);
+    EXPECT_NEAR(out.yaw, 45.0f, 1e-3f);
+    EXPECT_NEAR(out.pitch, 10.0f, 1e-3f);
+    EXPECT_NEAR(out.fov, 65.0f, 1e-3f);
+
+    playback::keyframe::clearCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
+    playback::keyframe::setPreviewCameraApplied(false);
+}
+
 // --- ReplayEntityRoster tests ---
 
 TEST(ReplayEntityRosterTest, TracksPlayersAndActorsFromSpawnPackets) {
@@ -3073,6 +3107,277 @@ TEST(ReplayEngineTest, R3PrepClientTickMidTickInterruptSkipsAfterAdvanceUntilRes
     EXPECT_EQ(engine.activeSeekTarget(), -1);
     EXPECT_EQ(backend.afterReplayTickAdvancedCalls.size(), 1u);
 
+    engine.requestStop();
+}
+
+class PreviewAndExportCameraReplayBackend final : public ports::IReplayBackend {
+public:
+    [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override {
+        ports::ReplayBackendCapabilities caps;
+        caps.usesClientTickLoop     = false;
+        caps.ownsNativeEntityRoster = false;
+        return caps;
+    }
+
+    [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override {
+        world.active       = true;
+        world.joined       = true;
+        world.ready        = true;
+        world.networkReady = true;
+        return true;
+    }
+
+    void                                  leaveReplayWorld() override { world = {}; }
+    [[nodiscard]] ports::ReplayWorldState worldState() const override { return world; }
+
+    void applyConfigurationPacket(uint16_t, std::string_view) override {}
+    void applyGamePacket(uint16_t, std::string_view) override {}
+
+    void setObserverPose(keyframe::CameraRenderState const& pose) override {
+        observer = pose;
+        ++observerPoseCalls;
+    }
+
+    void moveExportObserver(keyframe::CameraRenderState const& pose) override {
+        exportObserver = pose;
+        ++exportObserverCalls;
+    }
+
+    void onExportTimeline(bool active) override { exportTimelineActive = active; }
+
+    ports::ReplayWorldState                    world{};
+    std::optional<keyframe::CameraRenderState> observer;
+    int                                        observerPoseCalls{0};
+    std::optional<keyframe::CameraRenderState> exportObserver;
+    int                                        exportObserverCalls{0};
+    bool                                       exportTimelineActive{false};
+};
+
+[[nodiscard]] bool
+writeMultiTickRecordedMotionArchive(FakeZipArchive& zip, std::filesystem::path const& path, std::string* error) {
+    PlaybackArchiveWriter writer;
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "PreviewSamplerMotion",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 944,
+            .ticksPerChunk   = 20,
+        },
+        PlaybackSnapshotContext{
+            .dimensionId = 0,
+            .x           = 0.0f,
+            .y           = 64.0f,
+            .z           = 0.0f,
+            .hasView     = true,
+            .viewX       = 0.0f,
+            .viewY       = 65.62f,
+            .viewZ       = 0.0f,
+            .viewYaw     = 0.0f,
+            .viewPitch   = 0.0f,
+        }
+    );
+    for (int t = 0; t < 6; ++t) {
+        EntityMoveSample const move{
+            .actorUniqueId = kRecordedPlayerUniqueId,
+            .x             = static_cast<float>(t) * 10.0f,
+            .y             = 64.0f,
+            .z             = static_cast<float>(t) * 5.0f,
+            .pitch         = 0.0f,
+            .yaw           = 45.0f,
+            .headYaw       = 45.0f,
+            .bodyYaw       = 45.0f,
+            .onGround      = true,
+            .isPlayer      = true,
+        };
+        writer.recordMoveEntities(std::span{&move, 1});
+        writer.recordTick();
+    }
+    return writer.finishAndSave(zip, path, error);
+}
+
+[[nodiscard]] std::shared_ptr<playback::keyframe::CameraTimelineEvaluator> makeCustomThirdPersonAndLookAtTimeline(
+    ReplayEngine const& engine,
+    int&                entitySamplerCalls,
+    int&                validAnchorCalls
+) {
+    state::editing::model::EditorStateExt project;
+    project.totalTicks = 200;
+
+    // Checked first by shotAt(): covers ticks >= 2 with Interpolated + LookAt.
+    state::editing::model::CameraEntity lookAtTrack;
+    lookAtTrack.id   = "cam_lookat";
+    lookAtTrack.name = "LookAt";
+    lookAtTrack.clips.push_back(
+        state::editing::model::Clip{
+            .id      = "clip_lookat",
+            .inTick  = 2,
+            .outTick = 10,
+        }
+    );
+    state::editing::model::CameraKeyframe lookAtKf;
+    lookAtKf.mode          = state::editing::model::CameraKeyframeMode::Interpolated;
+    lookAtKf.position      = {0.0f, 75.0f, 0.0f};
+    lookAtKf.fov           = 60.0f;
+    lookAtKf.lookAtEnabled = true;
+    lookAtKf.lookAtTarget  = "";
+    lookAtTrack.keysByTick.emplace(2, lookAtKf);
+
+    // Fallback for ticks < 2: CustomThirdPerson sampling the recorded player.
+    state::editing::model::CameraEntity customTpTrack;
+    customTpTrack.id   = "cam_custom_tp";
+    customTpTrack.name = "CustomTP";
+    customTpTrack.clips.push_back(
+        state::editing::model::Clip{
+            .id      = "clip_custom_tp",
+            .inTick  = 0,
+            .outTick = 10,
+        }
+    );
+    state::editing::model::CameraKeyframe customTpKf;
+    customTpKf.mode                   = state::editing::model::CameraKeyframeMode::ThirdPerson;
+    customTpKf.thirdPersonCustom      = true;
+    customTpKf.thirdPersonDistance    = 6.0f;
+    customTpKf.thirdPersonYaw         = 0.0f;
+    customTpKf.thirdPersonPitch       = 15.0f;
+    customTpKf.thirdPersonFov         = 70.0f;
+    customTpKf.thirdPersonCollideBlocks = false;
+    customTpKf.subject                = "";
+    customTpTrack.keysByTick.emplace(0, customTpKf);
+
+    project.cameras.push_back(std::move(lookAtTrack));
+    project.cameras.push_back(std::move(customTpTrack));
+
+    return std::make_shared<playback::keyframe::CameraTimelineEvaluator>(
+        project,
+        std::nullopt,
+        false,
+        std::vector<int>{},
+        keyframe::SubjectViewSampler{},
+        [&engine, &entitySamplerCalls, &validAnchorCalls](
+            ReplaySampleTime const& sampleTime,
+            std::string const&      choice
+        ) -> std::optional<keyframe::CameraRenderState> {
+            ++entitySamplerCalls;
+            auto const renderTime = engine.getEntityRenderSampleTime();
+            auto const anchor     = engine.sampleEntityAnchor(renderTime.value_or(sampleTime), choice);
+            if (anchor.has_value()) {
+                ++validAnchorCalls;
+            }
+            return anchor;
+        }
+    );
+}
+
+TEST(ReplayEngineTest, TickFramePreviewSamplesCustomThirdPersonAndLookAtWithoutDeadlock) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    FakeZipArchive         zip;
+    ScopedFakeZipArchive   scopedZip(zip);
+
+    std::string err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(zip, "memory/android_preview_deadlock.playback", &err)) << err;
+
+    PreviewAndExportCameraReplayBackend backend;
+    ASSERT_FALSE(backend.capabilities().usesClientTickLoop);
+    ASSERT_FALSE(backend.capabilities().ownsNativeEntityRoster);
+
+    ReplayEngine engine(backend);
+    ASSERT_TRUE(engine.start("memory/android_preview_deadlock.playback"));
+
+    int        entitySamplerCalls = 0;
+    int        validAnchorCalls   = 0;
+    auto const timeline           = makeCustomThirdPersonAndLookAtTimeline(engine, entitySamplerCalls, validAnchorCalls);
+    keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+
+    // Tick 1: CustomThirdPerson samples getEntityRenderSampleTime() + sampleEntityAnchor() outside mMutex.
+    engine.tickFrame(0.075f);
+    EXPECT_EQ(engine.getCurrentTick(), 1);
+    EXPECT_GE(entitySamplerCalls, 1);
+    EXPECT_GE(validAnchorCalls, 1);
+    EXPECT_EQ(backend.observerPoseCalls, 1);
+    ASSERT_TRUE(backend.observer.has_value());
+
+    int const callsAfterCustomTp = entitySamplerCalls;
+    int const anchorsAfterCustom = validAnchorCalls;
+
+    // Tick 2: Interpolated + LookAt samples getEntityRenderSampleTime() + sampleEntityAnchor() outside mMutex.
+    engine.tickFrame(0.05f);
+    EXPECT_EQ(engine.getCurrentTick(), 2);
+    EXPECT_GT(entitySamplerCalls, callsAfterCustomTp);
+    EXPECT_GT(validAnchorCalls, anchorsAfterCustom);
+    EXPECT_EQ(backend.observerPoseCalls, 2);
+    ASSERT_TRUE(backend.observer.has_value());
+    EXPECT_NEAR(backend.observer->x, 0.0f, 1e-3f);
+    EXPECT_NEAR(backend.observer->y, 75.0f, 1e-3f);
+    EXPECT_NEAR(backend.observer->z, 0.0f, 1e-3f);
+
+    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+    keyframe::setPreviewCameraApplied(false);
+    engine.requestStop();
+}
+
+TEST(ReplayEngineTest, TickFrameSkipsPreviewCameraAndSamplingDuringActiveExport) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    FakeZipArchive         zip;
+    ScopedFakeZipArchive   scopedZip(zip);
+
+    std::string err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(zip, "memory/android_export_camera_guard.playback", &err)) << err;
+
+    PreviewAndExportCameraReplayBackend backend;
+    ASSERT_FALSE(backend.capabilities().usesClientTickLoop);
+    ASSERT_FALSE(backend.capabilities().ownsNativeEntityRoster);
+
+    ReplayEngine engine(backend);
+    ASSERT_TRUE(engine.start("memory/android_export_camera_guard.playback"));
+
+    int        entitySamplerCalls = 0;
+    int        validAnchorCalls   = 0;
+    auto const timeline           = makeCustomThirdPersonAndLookAtTimeline(engine, entitySamplerCalls, validAnchorCalls);
+    keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+
+    engine.tickFrame(0.075f);
+    EXPECT_GE(backend.observerPoseCalls, 1);
+
+    ASSERT_TRUE(engine.beginExportTimeline(2));
+    EXPECT_EQ(engine.exportPhase(), ReplayExportTimelinePhase::Initializing);
+    EXPECT_TRUE(backend.exportTimelineActive);
+
+    keyframe::CameraRenderState const exportPose{500.0f, 120.0f, -300.0f, 33.0f, -12.0f, 0.0f, 50.0f};
+    engine.updateExportObserver(exportPose);
+    ASSERT_TRUE(backend.exportObserver.has_value());
+
+    backend.observer.reset();
+    backend.observerPoseCalls          = 0;
+    int const samplerCallsBeforeExport = entitySamplerCalls;
+
+    // Initializing export tick: must not deadlock and must not overwrite export camera with preview.
+    engine.tickFrame(0.05f);
+    EXPECT_EQ(backend.observerPoseCalls, 0);
+    EXPECT_FALSE(backend.observer.has_value());
+    EXPECT_EQ(entitySamplerCalls, samplerCallsBeforeExport);
+    ASSERT_TRUE(backend.exportObserver.has_value());
+    EXPECT_FLOAT_EQ(backend.exportObserver->x, 500.0f);
+    EXPECT_FLOAT_EQ(backend.exportObserver->y, 120.0f);
+    EXPECT_FLOAT_EQ(backend.exportObserver->z, -300.0f);
+
+    // Continuous export tick: preview remains suppressed.
+    ASSERT_TRUE(engine.finishExportTimelineInitialization());
+    engine.tickFrame(0.05f);
+    EXPECT_EQ(backend.observerPoseCalls, 0);
+    EXPECT_FALSE(backend.observer.has_value());
+    EXPECT_EQ(entitySamplerCalls, samplerCallsBeforeExport);
+    EXPECT_FLOAT_EQ(backend.exportObserver->x, 500.0f);
+
+    engine.endExportTimeline();
+    EXPECT_EQ(engine.exportPhase(), ReplayExportTimelinePhase::Inactive);
+    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+    keyframe::setPreviewCameraApplied(false);
     engine.requestStop();
 }
 

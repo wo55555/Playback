@@ -11,6 +11,8 @@
 #include "playback/core/util/PathUtf8.h"
 #include "playback/exporting/ReplayExportService.h"
 #include "playback/keyframe/CameraFollowMath.h"
+#include "playback/keyframe/CameraTimelineEvaluator.h"
+#include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
@@ -1024,41 +1026,61 @@ void ReplayEngine::tickFrame(float dtSeconds) {
 
         syncAtomicsLocked();
 
-        auto const                                 camSampleTime = mClock.cameraRenderSampleTime(true);
-        std::optional<keyframe::CameraRenderState> followedAnchor;
-        if (mCamera.isFollowingRecordedPlayer()) {
-            // Null at applied tick 0 is the PC trail (history has no previous tick), not a missing sample.
-            if (auto const entSampleTime = mClock.entityRenderSampleTime(true)) {
-                followedAnchor = sampleEntityAnchorLocked(*entSampleTime, mCamera.userSubjectChoice());
+        if (!exportActive) {
+            auto const                                camSampleTime = mClock.cameraRenderSampleTime(true);
+            ReplayCameraController::PreSampledPreview preSampledPreview{};
+            if (mCamera.wantsPreviewTimelineSample() && camSampleTime.has_value()) {
+                lock.unlock();
+                if (auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
+                    if (auto const shot = timeline->shotAt(camSampleTime->floorTick());
+                        shot && shot.isEvaluatorDriven()) {
+                        preSampledPreview.sampled = true;
+                        if (auto const eval = timeline->sample(*camSampleTime)) {
+                            preSampledPreview.state = eval->state;
+                        }
+                    }
+                }
+                lock.lock();
             }
-        }
 
-        camOut = mCamera.evaluateFrame(
-            true,
-            isLive,
-            camSampleTime,
-            followedAnchor,
-            [this](ReplaySampleTime const& time, std::string const& choice) {
-                return sampleEntityAnchorLocked(time, choice);
-            },
-            livePose
-        );
+            std::optional<keyframe::CameraRenderState> followedAnchor;
+            if (mCamera.isFollowingRecordedPlayer()) {
+                // Null at applied tick 0 is the PC trail (history has no previous tick), not a missing sample.
+                if (auto const entSampleTime = mClock.entityRenderSampleTime(true)) {
+                    followedAnchor = sampleEntityAnchorLocked(*entSampleTime, mCamera.userSubjectChoice());
+                }
+            }
+
+            camOut = mCamera.evaluateFrame(
+                true,
+                isLive,
+                camSampleTime,
+                followedAnchor,
+                [this](ReplaySampleTime const& time, std::string const& choice) {
+                    return sampleEntityAnchorLocked(time, choice);
+                },
+                livePose,
+                preSampledPreview
+            );
+        }
     }
 
     if (justPrimedArchive && mRuntime != nullptr) {
         mRuntime->setReplayIsolation(true, true, true);
     }
 
-    if (camOut.clearOverride && mRuntime != nullptr) {
-        mRuntime->clearCameraOverride();
-    }
-    if (camOut.setThirdPerson && mRuntime != nullptr) {
-        mRuntime->setThirdPerson(camOut.thirdPersonValue);
-    }
-    if (camOut.applyOverride) {
-        mBackend.setObserverPose(
-            keyframe::CameraRenderState{camOut.x, camOut.y, camOut.z, camOut.yaw, camOut.pitch, 0.0f, camOut.fov}
-        );
+    if (!exportActive) {
+        if (camOut.clearOverride && mRuntime != nullptr) {
+            mRuntime->clearCameraOverride();
+        }
+        if (camOut.setThirdPerson && mRuntime != nullptr) {
+            mRuntime->setThirdPerson(camOut.thirdPersonValue);
+        }
+        if (camOut.applyOverride) {
+            mBackend.setObserverPose(
+                keyframe::CameraRenderState{camOut.x, camOut.y, camOut.z, camOut.yaw, camOut.pitch, 0.0f, camOut.fov}
+            );
+        }
     }
     if (!caps.usesClientTickLoop) mBackend.afterReplayTickAdvanced(false);
     audio::preview::update(isActive(), isPaused(), isSeekPending(), isExportActive());

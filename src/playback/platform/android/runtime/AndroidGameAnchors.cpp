@@ -631,6 +631,54 @@ struct CondBranchTarget {
     return std::nullopt;
 }
 
+[[nodiscard]] std::optional<RegPair> decMovWReg(uint32_t w) noexcept {
+    if ((w & 0xFFE0FFE0u) == 0x2A0003E0u) {
+        return RegPair{static_cast<uint8_t>(w & 0x1Fu), static_cast<uint8_t>((w >> 16) & 0x1Fu)};
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<uint8_t> decMovWImm1(uint32_t w) noexcept {
+    if (auto const mz = decMovzW(w); mz && mz->imm16 == 1u && mz->rd < 31u) {
+        return mz->rd;
+    }
+    if ((w & 0xFFFFFFE0u) == 0x320003E0u && (w & 0x1Fu) < 31u) {
+        return static_cast<uint8_t>(w & 0x1Fu);
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<RegPair> decFcvtzsWS(uint32_t w) noexcept {
+    if ((w & 0xFFFFFC00u) == 0x1E380000u) {
+        return RegPair{static_cast<uint8_t>(w & 0x1Fu), static_cast<uint8_t>((w >> 5) & 0x1Fu)};
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<uint8_t> decCmpWImm(uint32_t w, uint16_t imm12) noexcept {
+    if ((w & 0xFFC0001Fu) == (0x7100001Fu | (static_cast<uint32_t>(imm12) << 10))) {
+        return static_cast<uint8_t>((w >> 5) & 0x1Fu);
+    }
+    return std::nullopt;
+}
+
+struct CselOp {
+    uint8_t rd = 0;
+    uint8_t rn = 0;
+    uint8_t rm = 0;
+};
+
+[[nodiscard]] std::optional<CselOp> decCselW(uint32_t w) noexcept {
+    if ((w & 0xFFE00C00u) == 0x1A800000u) {
+        return CselOp{
+            static_cast<uint8_t>(w & 0x1Fu),
+            static_cast<uint8_t>((w >> 5) & 0x1Fu),
+            static_cast<uint8_t>((w >> 16) & 0x1Fu),
+        };
+    }
+    return std::nullopt;
+}
+
 // -----------------------------------------------------------------------------
 // ELF64 Runtime Image Representation + Indexes
 // -----------------------------------------------------------------------------
@@ -3592,6 +3640,218 @@ void resolveBlockClip(
     out.hitResultWeakRefReleaseVa                       = release;
 }
 
+[[nodiscard]] bool isTimerControlFlowInsn(uint32_t w) noexcept {
+    if (w == kInsnRet || decBBl(w, 0) || decBrBlr(w)) return true;
+    if ((w & 0xFF000010u) == 0x54000000u) return true; // b.cond
+    if ((w & 0x7E000000u) == 0x34000000u) return true; // cbz / cbnz
+    if ((w & 0x7E000000u) == 0x36000000u) return true; // tbz / tbnz
+    return false;
+}
+
+[[nodiscard]] bool writesTimerGPReg32(uint32_t w, uint8_t reg) noexcept {
+    if (reg >= 31u) return false;
+    if (auto const mz = decMovzW(w); mz && mz->rd == reg) return true;
+    if (auto const mvW = decMovWReg(w); mvW && mvW->dst == reg) return true;
+    if (decMovWWzr(w) == reg) return true;
+    if (auto const mvX = decMovXReg(w); mvX && mvX->dst == reg) return true;
+    if (auto const ldw = decLdrWUimm(w); ldw && ldw->rt == reg) return true;
+    if (auto const ldx = decLdrXUimm(w); ldx && ldx->rt == reg) return true;
+    if (auto const ldb = decLdrbUimm(w); ldb && ldb->rt == reg) return true;
+    if (auto const add = decAddXUimm(w); add && add->rd == reg) return true;
+    if (auto const sub = decSubXUimm(w); sub && sub->rd == reg) return true;
+    if (auto const fc = decFcvtzsWS(w); fc && fc->dst == reg) return true;
+    if (auto const cs = decCselW(w); cs && cs->rd == reg) return true;
+    return false;
+}
+
+void extractTimerAdvanceTimeOffsets(RuntimeImage const& img, AndroidGameAnchors& out) {
+    if (out.timerAdvanceTimeVa == 0) return;
+    // funcBounds can close early on an inner ret, so scan a fixed window and stop at a new prologue.
+    auto const [ins, cnt] = img.getInsns(out.timerAdvanceTimeVa, 256u);
+    if (!ins || cnt == 0u) return;
+
+    size_t scanCnt = cnt;
+    for (size_t i = 8u; i < cnt; ++i) {
+        uint32_t const prev      = ins[i - 1u];
+        bool const     prevEnded = prev == kInsnRet || (decBBl(prev, 0) && !decBBl(prev, 0)->isBl);
+        if (!prevEnded) continue;
+        auto const stpPre = decStpXPreIndex(ins[i]);
+        auto const subSp  = decSubXUimm(ins[i]);
+        if ((stpPre && stpPre->rn == 31u) || (subSp && subSp->rd == 31u && subSp->rn == 31u)
+            || ins[i] == 0xD503237Fu) {
+            scanCnt = i;
+            break;
+        }
+    }
+
+    // Track registers holding Timer* `this` (starts in x0, typically copied to callee-saved x19/x20).
+    std::vector<uint32_t> baseMaskAt(scanCnt, 0u);
+    uint32_t              timerRegs = 1u << 0;
+    for (size_t i = 0; i < scanCnt; ++i) {
+        baseMaskAt[i]    = timerRegs;
+        uint32_t const w = ins[i];
+        if (auto const mv = decMovXReg(w); mv && mv->dst < 31u) {
+            if (mv->src < 31u && (timerRegs & (1u << mv->src)) != 0u) {
+                timerRegs |= (1u << mv->dst);
+            } else {
+                timerRegs &= ~(1u << mv->dst);
+            }
+        } else if (auto const add = decAddXUimm(w); add && add->rd < 31u) {
+            if (add->imm == 0 && add->rn < 31u && (timerRegs & (1u << add->rn)) != 0u) {
+                timerRegs |= (1u << add->rd);
+            } else {
+                timerRegs &= ~(1u << add->rd);
+            }
+        } else if (auto const br = decBBl(w, 0); br && br->isBl) {
+            timerRegs &= ~0x7FFFFu; // caller-saved x0..x18 clobbered
+        } else if (auto const rbr = decBrBlr(w); rbr && rbr->isBlr) {
+            timerRegs &= ~0x7FFFFu; // caller-saved x0..x18 clobbered
+        } else {
+            auto clearReg = [&](uint8_t reg) {
+                if (reg < 31u) timerRegs &= ~(1u << reg);
+            };
+            if (auto const sub = decSubXUimm(w)) clearReg(sub->rd);
+            else if (auto const addHi = decAddXUimmLsl12(w)) clearReg(addHi->rd);
+            else if (auto const adrp = decAdrp(w, 0)) clearReg(adrp->rd);
+            else if (auto const mz = decMovzW(w)) clearReg(mz->rd);
+            else if (auto const ld = decLdrXUimm(w); ld && ld->rn != 31u) clearReg(ld->rt);
+            else if (auto const ldw = decLdrWUimm(w); ldw && ldw->rn != 31u) clearReg(ldw->rt);
+            else if (auto const ldb = decLdrbUimm(w); ldb && ldb->rn != 31u) clearReg(ldb->rt);
+            else if (auto const mvW = decMovWReg(w)) clearReg(mvW->dst);
+        }
+    }
+
+    constexpr int32_t kMaxTimerFieldOff = 0x60;
+    auto const        isValidOff        = [](int32_t off) noexcept {
+        return off >= 0 && off <= kMaxTimerFieldOff && (off % 4) == 0;
+    };
+    auto const isBaseAt = [&](size_t idx, uint8_t reg) noexcept {
+        return reg < 31u && (baseMaskAt[idx] & (1u << reg)) != 0u;
+    };
+
+    std::set<int32_t> earlyTicksCands;
+    std::set<int32_t> fcvtTicksCands;
+    for (size_t i = 0; i < scanCnt; ++i) {
+        if (auto const reg1 = decMovWImm1(ins[i])) {
+            uint8_t const wN  = *reg1;
+            size_t const  end = std::min(scanCnt, i + 6u);
+            for (size_t j = i + 1u; j < end; ++j) {
+                uint32_t const wj = ins[j];
+                if (isTimerControlFlowInsn(wj)) break;
+                if (auto const st = decStrWUimm(wj);
+                    st && st->rt == wN && isBaseAt(j, st->rn) && isValidOff(st->off)) {
+                    earlyTicksCands.insert(st->off);
+                    break;
+                }
+                if (writesTimerGPReg32(wj, wN)) break;
+            }
+        }
+
+        if (auto const fcvt = decFcvtzsWS(ins[i]); fcvt && fcvt->dst < 31u) {
+            uint8_t const wN     = fcvt->dst;
+            size_t const  cmpEnd = std::min(scanCnt, i + 8u);
+            size_t        cmpIdx = scanCnt;
+            for (size_t j = i + 1u; j < cmpEnd; ++j) {
+                if (auto const cmpRn = decCmpWImm(ins[j], 0xAu); cmpRn && *cmpRn == wN) {
+                    cmpIdx = j;
+                    break;
+                }
+                if (writesTimerGPReg32(ins[j], wN)) break;
+            }
+            if (cmpIdx < scanCnt) {
+                uint32_t     tickRegs = 1u << wN;
+                size_t const strEnd   = std::min(scanCnt, cmpIdx + 12u);
+                for (size_t k = i + 1u; k < strEnd; ++k) {
+                    uint32_t const wk = ins[k];
+                    if (wk == kInsnRet) break;
+                    if (auto const br = decBBl(wk, 0); br && br->isBl) break;
+                    if (auto const rbr = decBrBlr(wk); rbr && rbr->isBlr) break;
+                    if (auto const st = decStrWUimm(wk);
+                        st && st->rt < 31u && (tickRegs & (1u << st->rt)) != 0u && isBaseAt(k, st->rn)
+                        && isValidOff(st->off)) {
+                        fcvtTicksCands.insert(st->off);
+                        break;
+                    }
+                    if (auto const cs = decCselW(wk); cs && cs->rd < 31u) {
+                        if ((cs->rn < 31u && (tickRegs & (1u << cs->rn)) != 0u)
+                            || (cs->rm < 31u && (tickRegs & (1u << cs->rm)) != 0u)) {
+                            tickRegs |= (1u << cs->rd);
+                        } else {
+                            tickRegs &= ~(1u << cs->rd);
+                        }
+                    } else if (auto const mv = decMovWReg(wk); mv && mv->dst < 31u) {
+                        if (mv->src < 31u && (tickRegs & (1u << mv->src)) != 0u) {
+                            tickRegs |= (1u << mv->dst);
+                        } else {
+                            tickRegs &= ~(1u << mv->dst);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    int32_t ticksOff = -1;
+    if (fcvtTicksCands.size() == 1u) {
+        int32_t const cand = *fcvtTicksCands.begin();
+        if (earlyTicksCands.empty() || earlyTicksCands.count(cand) != 0u) {
+            ticksOff = cand;
+        }
+    } else if (fcvtTicksCands.empty() && earlyTicksCands.size() == 1u) {
+        ticksOff = *earlyTicksCands.begin();
+    } else if (!fcvtTicksCands.empty() && !earlyTicksCands.empty()) {
+        std::vector<int32_t> common;
+        for (int32_t off : fcvtTicksCands) {
+            if (earlyTicksCands.count(off) != 0u) common.push_back(off);
+        }
+        if (common.size() == 1u) ticksOff = common[0];
+    }
+
+    if (ticksOff < 0) {
+        out.notes.push_back(
+            "Timer::advanceTime: mTicks offset unresolved (early=" + std::to_string(earlyTicksCands.size())
+            + ", fcvtzs=" + std::to_string(fcvtTicksCands.size()) + ")"
+        );
+        return;
+    }
+    out.timerTicksOff = ticksOff;
+
+    std::set<std::pair<int32_t, int32_t>> alphaPassedCands;
+    for (size_t i = 0; i < scanCnt; ++i) {
+        auto const stZ = decStrWUimm(ins[i]);
+        if (!stZ || stZ->rt != 31u || !isBaseAt(i, stZ->rn) || stZ->off != ticksOff) continue;
+
+        std::vector<int32_t> floatOffs;
+        size_t const         end = std::min(scanCnt, i + 10u);
+        for (size_t j = i + 1u; j < end; ++j) {
+            uint32_t const wj = ins[j];
+            if (isTimerControlFlowInsn(wj)) break;
+            if (auto const stW = decStrWUimm(wj); stW && isBaseAt(j, stW->rn) && stW->off == ticksOff) break;
+            if (auto const stS = decStrSUimm(wj);
+                stS && isBaseAt(j, stS->rn) && isValidOff(stS->off) && stS->off != ticksOff
+                && stS->off != out.timerTimeScaleOff && stS->off != out.timerTicksPerSecondOff) {
+                if (std::find(floatOffs.begin(), floatOffs.end(), stS->off) == floatOffs.end()) {
+                    floatOffs.push_back(stS->off);
+                    if (floatOffs.size() == 2u) break;
+                }
+            }
+        }
+        if (floatOffs.size() == 2u && floatOffs[0] < floatOffs[1]) {
+            alphaPassedCands.emplace(floatOffs[0], floatOffs[1]);
+        }
+    }
+
+    if (alphaPassedCands.size() == 1u) {
+        out.timerAlphaOff      = alphaPassedCands.begin()->first;
+        out.timerPassedTimeOff = alphaPassedCands.begin()->second;
+    } else {
+        out.notes.push_back(
+            "Timer::advanceTime: mAlpha/mPassedTime offsets expected 1 candidate pair, got "
+            + std::to_string(alphaPassedCands.size())
+        );
+    }
+}
+
 // Body is in the anonymous namespace reopened after the field table below. Declaring it here,
 // in this same namespace, makes the call bind to that body instead of an undefined external symbol.
 void logAnchorStats(AndroidGameAnchors const& anchors);
@@ -5104,6 +5364,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             if (out.timerAdvanceTimeVa == 0) {
                 out.notes.push_back("Timer::advanceTime: not found in CI::update or frame update");
             }
+        }
+        if (out.timerAdvanceTimeVa != 0) {
+            extractTimerAdvanceTimeOffsets(img, out);
         }
     }
 
@@ -10188,6 +10451,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(mcSimTimerOff)                                                                                                   \
     X(timerTimeScaleOff)                                                                                               \
     X(timerTicksPerSecondOff)                                                                                          \
+    X(timerTicksOff)                                                                                                   \
+    X(timerAlphaOff)                                                                                                   \
+    X(timerPassedTimeOff)                                                                                              \
     X(levelTickSlot)                                                                                                   \
     X(levelSetTimeSlot)                                                                                                \
     X(levelTimeManagerOff)                                                                                             \
@@ -10714,6 +10980,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"timerInlined\": " << (timerInlined ? "true" : "false") << ",\n";
     os << "    \"timerTimeScaleOff\": " << formatSignedHex(timerTimeScaleOff) << ",\n";
     os << "    \"timerTicksPerSecondOff\": " << formatSignedHex(timerTicksPerSecondOff) << ",\n";
+    os << "    \"timerTicksOff\": " << formatSignedHex(timerTicksOff) << ",\n";
+    os << "    \"timerAlphaOff\": " << formatSignedHex(timerAlphaOff) << ",\n";
+    os << "    \"timerPassedTimeOff\": " << formatSignedHex(timerPassedTimeOff) << ",\n";
     os << "    \"actorStateVectorOff\": " << formatSignedHex(actorStateVectorOff) << ",\n";
     os << "    \"actorDimensionOff\": " << formatSignedHex(actorDimensionOff) << ",\n";
     os << "    \"dimensionIdOff\": " << formatSignedHex(dimensionIdOff) << ",\n";

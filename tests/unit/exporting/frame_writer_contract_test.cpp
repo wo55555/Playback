@@ -188,7 +188,7 @@ TEST(FrameWriterContractTest, CopyPackedRgbaRemovesRowPadding) {
     EXPECT_EQ(std::memcmp(packed.data(), expected, sizeof(expected)), 0);
 }
 
-TEST(FrameWriterContractTest, NativeTargetPassesFrameThroughAndUpscaleFails) {
+TEST(FrameWriterContractTest, NativeTargetPassesFrameThrough) {
     auto native = makeFrame(8, 4, 32, visuals::FramePixelFormat::Rgba8);
     putPixel(native, 0, 0, 11, 22, 33, 44);
     auto const* const pixelsBefore = native.pixels.data();
@@ -200,11 +200,120 @@ TEST(FrameWriterContractTest, NativeTargetPassesFrameThroughAndUpscaleFails) {
     EXPECT_EQ(native.pixelFormat, visuals::FramePixelFormat::Rgba8);
     EXPECT_EQ(native.pixels.data(), pixelsBefore);
     EXPECT_EQ(reinterpret_cast<uint8_t const*>(native.pixels.data())[0], 11);
+}
 
-    auto upscale = makeFrame(8, 4, 32, visuals::FramePixelFormat::Rgba8);
-    EXPECT_FALSE(detail::normalizeFrame(upscale, 16, 8));
-    EXPECT_EQ(upscale.width, 8u);
-    EXPECT_EQ(upscale.height, 4u);
+TEST(FrameWriterContractTest, NormalizeFrameUpscalesRgbaAndBgra) {
+    auto rgba = makeFrame(4, 2, 16, visuals::FramePixelFormat::Rgba8);
+    fillSolid(rgba, 0, 0, 0, 255);
+    putPixel(rgba, 0, 0, 10, 20, 30, 255);
+    putPixel(rgba, 1, 0, 50, 60, 70, 255);
+    putPixel(rgba, 3, 1, 100, 120, 140, 200);
+
+    ASSERT_TRUE(detail::normalizeFrame(rgba, 8, 4));
+    EXPECT_EQ(rgba.width, 8u);
+    EXPECT_EQ(rgba.height, 4u);
+    EXPECT_EQ(rgba.rowPitch, 32u);
+    EXPECT_EQ(rgba.pixelFormat, visuals::FramePixelFormat::Rgba8);
+
+    std::vector<uint8_t> packed;
+    detail::copyPackedRgba(rgba, packed);
+    ASSERT_EQ(packed.size(), 8u * 4u * 4u);
+    EXPECT_EQ(pixelAt(packed, 8, 0, 0)[0], 10);
+    EXPECT_EQ(pixelAt(packed, 8, 0, 0)[1], 20);
+    EXPECT_EQ(pixelAt(packed, 8, 0, 0)[2], 30);
+    EXPECT_EQ(pixelAt(packed, 8, 0, 0)[3], 255);
+    EXPECT_EQ(pixelAt(packed, 8, 1, 0)[0], 20);
+    EXPECT_EQ(pixelAt(packed, 8, 1, 0)[1], 30);
+    EXPECT_EQ(pixelAt(packed, 8, 1, 0)[2], 40);
+    EXPECT_EQ(pixelAt(packed, 8, 1, 0)[3], 255);
+    EXPECT_EQ(pixelAt(packed, 8, 7, 3)[0], 100);
+    EXPECT_EQ(pixelAt(packed, 8, 7, 3)[1], 120);
+    EXPECT_EQ(pixelAt(packed, 8, 7, 3)[2], 140);
+    EXPECT_EQ(pixelAt(packed, 8, 7, 3)[3], 200);
+
+    auto bgra = makeFrame(6, 4, 32, visuals::FramePixelFormat::Bgra8);
+    fillSolid(bgra, 0, 0, 0, 255);
+    putPixel(bgra, 0, 0, 30, 60, 90, 120);
+    putPixel(bgra, 1, 0, 60, 120, 180, 240);
+    putPixel(bgra, 5, 3, 210, 150, 90, 255);
+
+    ASSERT_TRUE(detail::normalizeFrame(bgra, 9, 6));
+    EXPECT_EQ(bgra.width, 9u);
+    EXPECT_EQ(bgra.height, 6u);
+    EXPECT_EQ(bgra.rowPitch, 36u);
+    EXPECT_EQ(bgra.pixelFormat, visuals::FramePixelFormat::Rgba8);
+
+    detail::copyPackedRgba(bgra, packed);
+    ASSERT_EQ(packed.size(), 9u * 6u * 4u);
+    EXPECT_EQ(pixelAt(packed, 9, 0, 0)[0], 30);
+    EXPECT_EQ(pixelAt(packed, 9, 0, 0)[1], 60);
+    EXPECT_EQ(pixelAt(packed, 9, 0, 0)[2], 90);
+    EXPECT_EQ(pixelAt(packed, 9, 0, 0)[3], 120);
+    EXPECT_EQ(pixelAt(packed, 9, 1, 0)[0], 45);
+    EXPECT_EQ(pixelAt(packed, 9, 1, 0)[1], 90);
+    EXPECT_EQ(pixelAt(packed, 9, 1, 0)[2], 135);
+    EXPECT_EQ(pixelAt(packed, 9, 1, 0)[3], 180);
+    EXPECT_EQ(pixelAt(packed, 9, 8, 5)[0], 210);
+    EXPECT_EQ(pixelAt(packed, 9, 8, 5)[1], 150);
+    EXPECT_EQ(pixelAt(packed, 9, 8, 5)[2], 90);
+    EXPECT_EQ(pixelAt(packed, 9, 8, 5)[3], 255);
+}
+
+TEST(FrameWriterContractTest, NormalizeFrameResizesMixedAxes) {
+    auto mixed = makeFrame(4, 4, 16, visuals::FramePixelFormat::Rgba8);
+    fillSolid(mixed, 0, 0, 0, 255);
+    putPixel(mixed, 0, 0, 10, 20, 30, 255);
+    putPixel(mixed, 0, 1, 30, 40, 50, 255);
+    putPixel(mixed, 3, 2, 100, 120, 140, 255);
+    putPixel(mixed, 3, 3, 200, 160, 180, 255);
+
+    ASSERT_TRUE(detail::normalizeFrame(mixed, 8, 2));
+    EXPECT_EQ(mixed.width, 8u);
+    EXPECT_EQ(mixed.height, 2u);
+    EXPECT_EQ(mixed.rowPitch, 32u);
+    EXPECT_EQ(mixed.pixelFormat, visuals::FramePixelFormat::Rgba8);
+
+    std::vector<uint8_t> packed;
+    detail::copyPackedRgba(mixed, packed);
+    ASSERT_EQ(packed.size(), 8u * 2u * 4u);
+    EXPECT_EQ(pixelAt(packed, 8, 0, 0)[0], 20);
+    EXPECT_EQ(pixelAt(packed, 8, 0, 0)[1], 30);
+    EXPECT_EQ(pixelAt(packed, 8, 0, 0)[2], 40);
+    EXPECT_EQ(pixelAt(packed, 8, 0, 0)[3], 255);
+    EXPECT_EQ(pixelAt(packed, 8, 7, 1)[0], 150);
+    EXPECT_EQ(pixelAt(packed, 8, 7, 1)[1], 140);
+    EXPECT_EQ(pixelAt(packed, 8, 7, 1)[2], 160);
+    EXPECT_EQ(pixelAt(packed, 8, 7, 1)[3], 255);
+}
+
+TEST(FrameWriterContractTest, NormalizeFrameUpscalesWithAlphaKey) {
+    auto frame = makeFrame(2, 2, 8, visuals::FramePixelFormat::Bgra8);
+    fillSolid(frame, 255, 0, 0, 255);
+    putPixel(frame, 0, 0, 0, 0, 255, 255);
+    frame.alphaKey = 0x0000FFu;
+
+    ASSERT_TRUE(detail::normalizeFrame(frame, 4, 4));
+    EXPECT_TRUE(frame.alphaKeyed);
+    EXPECT_EQ(frame.pixelFormat, visuals::FramePixelFormat::Rgba8);
+    EXPECT_EQ(frame.width, 4u);
+    EXPECT_EQ(frame.height, 4u);
+    EXPECT_EQ(frame.rowPitch, 16u);
+
+    std::vector<uint8_t> packed;
+    detail::copyPackedRgba(frame, packed);
+    ASSERT_EQ(packed.size(), 4u * 4u * 4u);
+    EXPECT_EQ(pixelAt(packed, 4, 0, 0)[0], 0);
+    EXPECT_EQ(pixelAt(packed, 4, 0, 0)[1], 0);
+    EXPECT_EQ(pixelAt(packed, 4, 0, 0)[2], 0);
+    EXPECT_EQ(pixelAt(packed, 4, 0, 0)[3], 0);
+    EXPECT_EQ(pixelAt(packed, 4, 1, 0)[0], 64);
+    EXPECT_EQ(pixelAt(packed, 4, 1, 0)[1], 0);
+    EXPECT_EQ(pixelAt(packed, 4, 1, 0)[2], 0);
+    EXPECT_EQ(pixelAt(packed, 4, 1, 0)[3], 64);
+    EXPECT_EQ(pixelAt(packed, 4, 3, 3)[0], 255);
+    EXPECT_EQ(pixelAt(packed, 4, 3, 3)[1], 0);
+    EXPECT_EQ(pixelAt(packed, 4, 3, 3)[2], 0);
+    EXPECT_EQ(pixelAt(packed, 4, 3, 3)[3], 255);
 }
 
 } // namespace

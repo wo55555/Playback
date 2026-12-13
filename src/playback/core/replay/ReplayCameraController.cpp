@@ -243,7 +243,8 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
     std::optional<keyframe::CameraRenderState> const& followedAnchor,
     std::function<std::optional<keyframe::CameraRenderState>(ReplaySampleTime const&, std::string const&)> const&
                            sampleEntityFn,
-    ports::LivePose const& livePose
+    ports::LivePose const& livePose,
+    PreSampledPreview      preSampledPreview
 ) {
     (void)liveSession;
     FrameCameraOutput out{};
@@ -290,12 +291,16 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
                 cameraToApply = *followedAnchor;
             }
         }
-    } else if (camSampleTime.has_value() && !(mFullscreenNativeControl && mSuppressTimelinePreview)) {
+    } else if (camSampleTime.has_value() && wantsPreviewTimelineSample()) {
         if (auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
             if (auto const shot = timeline->shotAt(camSampleTime->floorTick())) {
                 previewTimelineDriven = true;
                 if (shot.isEvaluatorDriven()) {
-                    if (auto const eval = timeline->sample(*camSampleTime)) {
+                    if (preSampledPreview.sampled) {
+                        if (preSampledPreview.state) {
+                            cameraToApply = *preSampledPreview.state;
+                        }
+                    } else if (auto const eval = timeline->sample(*camSampleTime)) {
                         cameraToApply = eval->state;
                     }
                 } else {

@@ -13,6 +13,11 @@
 
 namespace playback::core::replay {
 
+struct PreSampledPreview {
+    bool                                       sampled{false};
+    std::optional<keyframe::CameraRenderState> state;
+};
+
 /// Shared replay camera state machine covering free camera, follow orbit, preview timeline, and native Spectator
 /// control.
 class ReplayCameraController {
@@ -38,6 +43,8 @@ public:
         bool  setThirdPerson{false};
         bool  thirdPersonValue{false};
     };
+
+    using PreSampledPreview = playback::core::replay::PreSampledPreview;
 
     void reset() noexcept;
 
@@ -71,6 +78,10 @@ public:
         ports::LivePose const&                            livePose
     ) const noexcept;
 
+    [[nodiscard]] bool wantsPreviewTimelineSample() const noexcept {
+        return !mFollowingRecordedPlayer && !(mFullscreenNativeControl && mSuppressTimelinePreview);
+    }
+
     [[nodiscard]] FrameCameraOutput evaluateFrame(
         bool                                              sessionActive,
         bool                                              liveSession,
@@ -78,7 +89,8 @@ public:
         std::optional<keyframe::CameraRenderState> const& followedAnchor,
         std::function<std::optional<keyframe::CameraRenderState>(ReplaySampleTime const&, std::string const&)> const&
                                sampleEntityFn,
-        ports::LivePose const& livePose
+        ports::LivePose const& livePose,
+        PreSampledPreview      preSampledPreview = {}
     );
 
 private:

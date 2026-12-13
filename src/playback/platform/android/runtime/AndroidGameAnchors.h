@@ -164,6 +164,9 @@ struct AndroidGameAnchors {
     uintptr_t subChunkStateSetVa     = 0;
     int32_t   timerTimeScaleOff      = -1;
     int32_t   timerTicksPerSecondOff = -1;
+    int32_t   timerTicksOff          = -1;
+    int32_t   timerAlphaOff          = -1;
+    int32_t   timerPassedTimeOff     = -1;
 
     int       levelTickSlot = -1;
     uintptr_t levelTickVa   = 0;
