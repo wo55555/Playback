@@ -6,6 +6,7 @@
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayTypes.h"
+#include "playback/ports/PlatformHost.h"
 
 #include <algorithm>
 #include <charconv>
@@ -18,6 +19,11 @@
 namespace playback::core::replay {
 
 namespace {
+
+[[nodiscard]] bool isNativeChunkPacket(format::ReplayPacketEvent const& pkt) noexcept {
+    return !pkt.isConfiguration
+        && (pkt.packetId == protocol::PacketIds::FullChunkData || pkt.packetId == protocol::PacketIds::SubChunkPacket);
+}
 
 void setOptionalError(std::string* error, std::string message) {
     if (error != nullptr) {
@@ -497,6 +503,14 @@ bool ReplayArchiveDispatch::dispatchSnapshot(int chunkIndex, ports::IReplayBacke
         );
         return false;
     }
+    if (mUsingPersistentChunks && snap.persistentChunks.empty()
+        && std::any_of(snap.packets.begin(), snap.packets.end(), isNativeChunkPacket)) {
+        ports::logWarn(
+            "ReplayArchiveDispatch: snapshot {} has no persistent chunks, falling back to native chunk packets",
+            chunkIndex
+        );
+        mUsingPersistentChunks = false;
+    }
     if (prep == ports::SnapshotPrepareResult::Deferred) {
         mDeferredSnapshotChunk = chunkIndex;
         mDeferredSnapshot      = std::move(snap);
@@ -689,9 +703,7 @@ void ReplayArchiveDispatch::dispatchTickBatch(
 }
 
 void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt, ports::IReplayBackend& backend) {
-    if (mUsingPersistentChunks && backend.capabilities().supportsPersistentChunks && !pkt.isConfiguration
-        && (pkt.packetId == protocol::PacketIds::FullChunkData
-            || pkt.packetId == protocol::PacketIds::SubChunkPacket)) {
+    if (mUsingPersistentChunks && backend.capabilities().supportsPersistentChunks && isNativeChunkPacket(pkt)) {
         return;
     }
 

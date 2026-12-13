@@ -975,6 +975,8 @@ void ReplayEngine::tickFrame(float dtSeconds) {
                 }
                 mBackend.syncPreviewAfterSeek();
                 mSeekPending.store(false, std::memory_order_release);
+            } else if (mBackend.isSeekDrainPending()) {
+                // Let snapshot and seek packets drain without advancing the clock or queuing more ticks.
             } else {
                 int const  previousTick = mClock.currentTick();
                 auto const adv          = mClock.advanceFrame(dtSeconds, 20);

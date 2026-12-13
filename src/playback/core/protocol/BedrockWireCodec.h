@@ -238,6 +238,10 @@ struct EncodedPersistentChunkPackets {
 [[nodiscard]] EncodedPersistentChunkPackets
 encodePersistentChunkPackets(format::PersistentChunkColumn const& col, bool includeClientBiomeUpdate);
 
+// A matching or unrecognized layout returns nullopt so callers can forward the original payload.
+[[nodiscard]] std::optional<std::string>
+adaptLevelChunkClientBiomeUpdate(std::string_view payload, bool targetIncludesClientBiomeUpdate);
+
 [[nodiscard]] std::string encodeSubChunkResponsePacket(
     int32_t                                                                  dimension,
     int32_t                                                                  centerX,

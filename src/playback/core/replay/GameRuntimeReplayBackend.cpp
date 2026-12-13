@@ -390,9 +390,13 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
             noteRecordedDimension(*target, mDimensionPollTime.value_or(std::chrono::steady_clock::now()));
         }
     }
+    std::optional<std::string> adapted;
+    if (mCrossVersionMode && packetId == protocol::PacketIds::FullChunkData) {
+        adapted = protocol::adaptLevelChunkClientBiomeUpdate(forwarded, mIncludeClientBiomeUpdate);
+    }
     mStreamer.pushExternalPacket(
         packetId,
-        forwarded,
+        adapted ? std::string_view{*adapted} : forwarded,
         /*isConfiguration=*/false,
         /*isLocalPlayer=*/false,
         mBulkSeekMode

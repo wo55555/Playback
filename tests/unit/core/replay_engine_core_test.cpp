@@ -2325,6 +2325,58 @@ TEST(ReplayArchiveDispatchTest, SuppressesNativeChunksCrossVersionOnlyWhenBacken
     }
 }
 
+TEST(ReplayArchiveDispatchTest, FallsBackToNativeChunksWhenCrossVersionSnapshotLacksPersistentChunks) {
+    FakePlatformHost            host;
+    ScopedFakePlatformHost      scopedHost(host);
+    format::PlaybackChunkWriter writer;
+    writer.writeHeader();
+    writer.startSnapshot();
+    writer.writeSnapshotContext(PlaybackSnapshotContext{.dimensionId = 0, .dimensionName = "overworld"});
+    writer.writeGamePacket(PacketIds::FullChunkData, "native_full_snap");
+    writer.endSnapshot();
+    writer.writeGamePacket(PacketIds::SubChunkPacket, "native_sub_tick");
+    writer.writeNextTick();
+
+    format::PlaybackMeta meta;
+    meta.schemaVersion   = format::PlaybackMeta::SchemaVersion;
+    meta.replayUuid      = "native-chunk-fallback-uuid";
+    meta.name            = "NativeChunkFallback";
+    meta.worldName       = "TestWorld";
+    meta.totalTicks      = 1;
+    meta.gameVersion     = "1.26.10";
+    meta.protocolVersion = 900;
+    meta.storageVersion  = 1;
+    meta.chunks.insert("chunk_0.bin", format::PlaybackChunkMeta{1, false});
+
+    FakeZipArchive zip;
+    std::string    err;
+    ASSERT_TRUE(zip.writeArchive(
+        "memory/native_chunk_fallback.playback",
+        {
+            ports::ZipWriteEntry{"metadata.json", toByteVector(meta.toJson())     },
+            ports::ZipWriteEntry{"chunk_0.bin",   toByteVector(writer.popBuffer())},
+    },
+        err
+    )) << err;
+
+    ReplayArchiveDispatch   dispatch;
+    R2ContractReplayBackend backend;
+    backend.supportsPersistentChunks = true;
+    ASSERT_TRUE(dispatch.open(zip, "memory/native_chunk_fallback.playback", "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(dispatch.usingPersistentChunks());
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    EXPECT_FALSE(dispatch.usingPersistentChunks());
+    ASSERT_EQ(backend.gamePackets.size(), 1u);
+    EXPECT_EQ(backend.gamePackets[0].first, PacketIds::FullChunkData);
+    EXPECT_EQ(backend.gamePackets[0].second, "native_full_snap");
+
+    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
+    ASSERT_EQ(backend.gamePackets.size(), 2u);
+    EXPECT_EQ(backend.gamePackets[1].first, PacketIds::SubChunkPacket);
+    EXPECT_EQ(backend.gamePackets[1].second, "native_sub_tick");
+    EXPECT_TRUE(backend.persistentChunks.empty());
+}
+
 TEST(ReplayArchiveDispatchTest, SetsModRecordCatchUpFlagAndRespectsShouldDispatchMemorySounds) {
     namespace ActionNames = core::action::ActionNames;
 
@@ -2592,6 +2644,7 @@ public:
     [[nodiscard]] bool chunkInjectionHoldsReplay() const noexcept override {
         return drainResult == ports::InjectionDrainStatus::HoldsReplay;
     }
+    [[nodiscard]] bool isSeekDrainPending() const noexcept override { return seekDrainPending; }
     void beforePreviewTickAdvance(int nextTick) override { beforePreviewTickCalls.push_back(nextTick); }
     void afterReplayTickAdvanced(bool bulkCatchUp) override { afterReplayTickAdvancedCalls.push_back(bulkCatchUp); }
 
@@ -2650,6 +2703,7 @@ public:
     bool                                     lastFreezeLevel{false};
     int                                      onWorldReadyCount{0};
     ports::InjectionDrainStatus              drainResult{ports::InjectionDrainStatus::Idle};
+    bool                                          seekDrainPending{false};
     std::vector<int>                              beforePreviewTickCalls;
     std::vector<bool>                             afterReplayTickAdvancedCalls;
     std::vector<std::tuple<int, bool, bool>>      seekRequestedCalls;
@@ -2897,6 +2951,44 @@ TEST(ReplayEngineTest, R2TickClientTickWorldReadyInjectionHoldAndDeferredSnapsho
     engine.requestStop();
 }
 
+TEST(ReplayEngineTest, TickFrameHoldsClockAndPacketsUntilSeekDrainCompletes) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    FakeZipArchive         zip;
+    ScopedFakeZipArchive   scopedZip(zip);
+
+    std::string err;
+    ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/seek_drain.playback", 8, 1, false, &err)) << err;
+
+    R2EngineHooksReplayBackend backend;
+    backend.caps.usesClientTickLoop = false;
+    backend.world                   = ports::ReplayWorldState{.active = true, .joined = true, .ready = true};
+    ReplayEngine engine(backend);
+    ASSERT_TRUE(engine.start("memory/seek_drain.playback"));
+    ASSERT_FALSE(engine.isPaused());
+
+    backend.seekDrainPending = true;
+    engine.tickFrame(0.075f);
+    engine.tickFrame(0.05f);
+    EXPECT_EQ(engine.getCurrentTick(), 0);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 0);
+    EXPECT_FLOAT_EQ(engine.previewPartialTick(), 0.0f);
+    EXPECT_TRUE(backend.gamePackets.empty());
+    EXPECT_TRUE(backend.tickAdvancedCalls.empty());
+
+    backend.seekDrainPending = false;
+    engine.tickFrame(0.075f);
+    EXPECT_EQ(engine.getCurrentTick(), 1);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 1);
+    ASSERT_EQ(backend.gamePackets.size(), 1u);
+    EXPECT_EQ(backend.gamePackets[0].second, "tick_pkt");
+    ASSERT_EQ(backend.tickAdvancedCalls.size(), 1u);
+    EXPECT_EQ(backend.tickAdvancedCalls[0].first, 1);
+    engine.requestStop();
+}
+
 TEST(ReplayEngineTest, R2TickClientTickSteppingSeekAndFreezeTrack) {
     FakePlatformHost host;
     host.gameVersion     = "1.26.60";
@@ -3010,7 +3102,7 @@ TEST(ReplayEngineTest, R3PrepClientTickContinuousExportAndCutSeek) {
     EXPECT_EQ(engine.prepareExportTick(3), ports::ReplayExportTickState::Waiting);
     EXPECT_EQ(engine.getCurrentTick(), 2);
 
-    engine.setPaused(false);
+    EXPECT_TRUE(engine.setPaused(false));
     engine.tickClientTick();
     EXPECT_EQ(engine.getCurrentTick(), 3);
     EXPECT_EQ(engine.prepareExportTick(3), ports::ReplayExportTickState::Ready);

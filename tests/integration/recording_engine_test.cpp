@@ -571,6 +571,7 @@ TEST(RecordingEngineTest, PassiveCacheBackendSeedsAndSavesAcrossWorldExit) {
 
     PlaybackArchiveReader reader;
     ASSERT_TRUE(reader.open(zipPort.get(), savedPath, &err)) << err;
+    EXPECT_EQ(reader.meta().storageVersion, 0);
     EXPECT_GE(reader.totalTicks(), 3);
 
     std::vector<ReplayPacketEvent> snapPackets;

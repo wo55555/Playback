@@ -702,6 +702,42 @@ TEST(SubChunkCodecTest, PersistentColumnUsesTargetLevelChunkLayoutWithoutEmptySu
     EXPECT_TRUE(modern.subChunkPayload.empty());
 }
 
+TEST(SubChunkCodecTest, LevelChunkAdaptsOnlyWhenClientBiomeUpdateLayoutChanges) {
+    format::PersistentChunkColumn const
+               column{.chunkX = -65, .chunkZ = 130, .dimensionId = 2, .biomesAndBorders = std::string("a\0b", 3)};
+    auto const legacy = encodePersistentChunkPackets(column, false).levelChunkPayload;
+    auto const modern = encodePersistentChunkPackets(column, true).levelChunkPayload;
+    EXPECT_EQ(adaptLevelChunkClientBiomeUpdate(modern, false), legacy);
+    EXPECT_EQ(adaptLevelChunkClientBiomeUpdate(legacy, true), modern);
+    EXPECT_FALSE(adaptLevelChunkClientBiomeUpdate(legacy, false).has_value());
+    EXPECT_FALSE(adaptLevelChunkClientBiomeUpdate(modern, true).has_value());
+}
+
+TEST(SubChunkCodecTest, LevelChunkChecksCacheHashesAndDataWithoutLimit) {
+    format::ByteBuffer buf;
+    buf.writeVarInt(1);
+    buf.writeVarInt(-2);
+    buf.writeVarInt(0);
+    buf.writeUnsignedVarInt(3u);
+    buf.writeByte(0u); // No limit
+    buf.writeByte(1u); // CacheEnabled
+    buf.writeUnsignedVarInt(2u);
+    buf.writeUnsignedInt64(0x0123456789abcdefULL);
+    buf.writeUnsignedInt64(0xfedcba9876543210ULL);
+    buf.writeString(std::string(130, '\0'));
+    std::string const legacy(buf.view());
+    EXPECT_EQ(adaptLevelChunkClientBiomeUpdate(legacy + '\x01', false), legacy);
+    EXPECT_EQ(adaptLevelChunkClientBiomeUpdate(legacy, true), legacy + '\0');
+
+    for (std::size_t size = 0; size < legacy.size(); ++size) {
+        auto const truncated = std::string_view(legacy).substr(0, size);
+        EXPECT_FALSE(adaptLevelChunkClientBiomeUpdate(truncated, true).has_value());
+        EXPECT_FALSE(adaptLevelChunkClientBiomeUpdate(truncated, false).has_value());
+    }
+    EXPECT_FALSE(adaptLevelChunkClientBiomeUpdate(legacy + "xx", true).has_value());
+    EXPECT_FALSE(adaptLevelChunkClientBiomeUpdate(legacy + "xx", false).has_value());
+}
+
 TEST(SubChunkCodecTest, PersistentEntriesPreserveOffsetsAirAndHeightMapRows) {
     std::string heights;
     for (int i = 0; i < 256; ++i) heights.push_back(static_cast<char>(i));

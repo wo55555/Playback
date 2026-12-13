@@ -223,7 +223,7 @@ bool RecordingEngine::startRecording(std::string* error) {
         mMetadata.totalTicks      = 0;
         mMetadata.gameVersion     = gameVersion;
         mMetadata.protocolVersion = protocolVersion;
-        mMetadata.storageVersion  = 1;
+        mMetadata.storageVersion  = caps.supportsPersistentCrossVersion ? 1 : 0;
 
         resetActiveRecordingStateLocked();
         mCurrentDisplayName = displayName;

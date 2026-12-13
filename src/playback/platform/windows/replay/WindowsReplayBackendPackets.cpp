@@ -1,6 +1,8 @@
 #include "playback/platform/windows/replay/WindowsReplayBackendInternal.h"
 
 #include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/format/PlaybackMeta.h"
+#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayEngine.h"
 #include "playback/core/replay/ReplayEnvironmentObserver.h"
@@ -414,8 +416,14 @@ void WindowsReplayBackend::applyGamePacket(uint16_t packetId, std::string_view p
     auto const mcPacketId = static_cast<MinecraftPacketIds>(packetId);
 
     if (mcPacketId == MinecraftPacketIds::FullChunkData || mcPacketId == MinecraftPacketIds::SubChunkPacket) {
-        if (isCrossVersionMode() && mUsingPersistentChunks) return;
-        int const index = cacheInlineChunkPacket(mcPacketId, std::string(payload));
+        std::optional<std::string> adapted;
+        if (isCrossVersionMode() && mcPacketId == MinecraftPacketIds::FullChunkData) {
+            adapted = core::protocol::adaptLevelChunkClientBiomeUpdate(
+                payload,
+                core::protocol::isGameVersionAtLeast(core::format::PlaybackMeta::currentGameVersion(), 60)
+            );
+        }
+        int const index = cacheInlineChunkPacket(mcPacketId, adapted ? std::move(*adapted) : std::string(payload));
         enqueueCachedChunkPacket(index, mcPacketId == MinecraftPacketIds::FullChunkData);
         return;
     }
