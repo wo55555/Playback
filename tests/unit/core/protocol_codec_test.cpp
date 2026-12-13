@@ -908,6 +908,118 @@ TEST(SubChunkCodecTest, RejectsOversizedSubChunkRequestCount) {
     EXPECT_FALSE(decodeSubChunkRequestPacket(buf.view()).has_value());
 }
 
+[[nodiscard]] std::string encodeCerealV5SubChunkRequest(
+    int32_t                                   dimension,
+    std::vector<SubChunkRequestOffset> const& offsets,
+    int32_t                                   centerX,
+    int32_t                                   centerY,
+    int32_t                                   centerZ
+) {
+    ByteBuffer buf;
+    buf.writeVarInt(dimension);
+    buf.writeUnsignedVarInt(static_cast<uint32_t>(offsets.size()));
+    for (auto const& off : offsets) {
+        buf.writeByte(static_cast<uint8_t>(off.dx));
+        buf.writeByte(static_cast<uint8_t>(off.dy));
+        buf.writeByte(static_cast<uint8_t>(off.dz));
+    }
+    buf.writeUnsignedInt(static_cast<uint32_t>(centerX));
+    buf.writeUnsignedInt(static_cast<uint32_t>(centerY));
+    buf.writeUnsignedInt(static_cast<uint32_t>(centerZ));
+    return std::string(buf.view());
+}
+
+TEST(SubChunkCodecTest, DecodesCerealV5SubChunkRequestWireSamples) {
+    auto makeOffsets = [](std::size_t n) {
+        std::vector<SubChunkRequestOffset> out;
+        out.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            out.push_back(
+                SubChunkRequestOffset{
+                    .dx = static_cast<int8_t>((i % 5) - 2),
+                    .dy = static_cast<int8_t>((i % 3) - 1),
+                    .dz = static_cast<int8_t>((i % 7) - 3),
+                }
+            );
+        }
+        return out;
+    };
+
+    struct SampleCase {
+        int32_t     dim;
+        std::size_t count;
+        std::size_t expectedBytes;
+    };
+    constexpr SampleCase kCases[] = {
+        {0,  9u,   41u },
+        {0,  29u,  101u},
+        {0,  45u,  149u},
+        {2,  0u,   14u },
+        {-1, 130u, 405u},
+        {1,  1u,   17u },
+    };
+
+    for (auto const& tc : kCases) {
+        auto const        offsets = makeOffsets(tc.count);
+        std::string const encoded = encodeCerealV5SubChunkRequest(tc.dim, offsets, -33, 4, -8);
+        EXPECT_EQ(encoded.size(), tc.expectedBytes);
+
+        auto const decoded = decodeSubChunkRequestPacket(encoded);
+        ASSERT_TRUE(decoded.has_value());
+        EXPECT_EQ(decoded->dimension, tc.dim);
+        EXPECT_EQ(decoded->centerX, -33);
+        EXPECT_EQ(decoded->centerY, 4);
+        EXPECT_EQ(decoded->centerZ, -8);
+        ASSERT_EQ(decoded->offsets.size(), tc.count);
+        for (std::size_t i = 0; i < tc.count; ++i) {
+            EXPECT_EQ(decoded->offsets[i].dx, offsets[i].dx);
+            EXPECT_EQ(decoded->offsets[i].dy, offsets[i].dy);
+            EXPECT_EQ(decoded->offsets[i].dz, offsets[i].dz);
+        }
+    }
+}
+
+TEST(SubChunkCodecTest, PrefersCerealV5OverFixedWidthOn20ByteAmbiguousPayload) {
+    // Cereal v5 (dim=0 -> 0x00, count=2 -> 0x02, 2x (0,0,0), center) is 20 bytes,
+    // which in fixed-width LE would look like dim=512, count=0.
+    std::vector<SubChunkRequestOffset> const twoZeroOffsets{
+        SubChunkRequestOffset{.dx = 0, .dy = 0, .dz = 0},
+        SubChunkRequestOffset{.dx = 0, .dy = 0, .dz = 0},
+    };
+    std::string const encoded = encodeCerealV5SubChunkRequest(0, twoZeroOffsets, 10, 20, -30);
+    ASSERT_EQ(encoded.size(), 20u);
+
+    auto const decoded = decodeSubChunkRequestPacket(encoded);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded->dimension, 0);
+    EXPECT_EQ(decoded->offsets.size(), 2u);
+    EXPECT_EQ(decoded->centerX, 10);
+    EXPECT_EQ(decoded->centerY, 20);
+    EXPECT_EQ(decoded->centerZ, -30);
+}
+
+TEST(SubChunkCodecTest, RejectsInvalidCerealV5SubChunkRequest) {
+    std::vector<SubChunkRequestOffset> const one{
+        SubChunkRequestOffset{.dx = 1, .dy = -1, .dz = 2}
+    };
+    std::string const encoded = encodeCerealV5SubChunkRequest(-1, one, -33, 4, -8);
+    EXPECT_FALSE(decodeSubChunkRequestPacket(std::string_view(encoded).substr(0, encoded.size() - 1u)).has_value());
+
+    std::string withTrailing = encoded;
+    withTrailing.push_back('\x00');
+    EXPECT_FALSE(decodeSubChunkRequestPacket(withTrailing).has_value());
+
+    constexpr uint32_t kOverCap = 4097u;
+    ByteBuffer         overBuf;
+    overBuf.writeVarInt(0);
+    overBuf.writeUnsignedVarInt(kOverCap);
+    overBuf.write(
+        std::string(static_cast<std::size_t>(kOverCap) * 3u + 12u, '\0').data(),
+        static_cast<std::size_t>(kOverCap) * 3u + 12u
+    );
+    EXPECT_FALSE(decodeSubChunkRequestPacket(overBuf.view()).has_value());
+}
+
 [[nodiscard]] std::string encodeDimensionDataModernEntry(
     std::string_view               name,
     int32_t                        minHeight,

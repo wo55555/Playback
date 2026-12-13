@@ -920,14 +920,9 @@ bool parseSubChunkPacketEntries(std::string_view payload, std::vector<IndexedSub
 }
 
 std::optional<DecodedSubChunkRequest> decodeSubChunkRequestPacket(std::string_view payload) noexcept {
-    constexpr uint32_t kMaxRequestOffsets = 4096u;
-    // [dimension:int32 LE][count:uint32 LE][count x (dx,dy,dz) int8][center x,y,z: 3x int32 LE]
-    constexpr std::size_t kFixedHeaderBytes = 8u;
-    constexpr std::size_t kCenterBytes      = 12u;
-
-    if (payload.size() < kFixedHeaderBytes + kCenterBytes) {
-        return std::nullopt;
-    }
+    constexpr uint32_t    kMaxRequestOffsets = 4096u;
+    constexpr std::size_t kFixedHeaderBytes  = 8u;
+    constexpr std::size_t kCenterBytes       = 12u;
 
     auto readInt32 = [](std::string_view bytes, std::size_t at) noexcept -> int32_t {
         uint32_t const raw = static_cast<uint32_t>(static_cast<uint8_t>(bytes[at]))
@@ -937,34 +932,54 @@ std::optional<DecodedSubChunkRequest> decodeSubChunkRequestPacket(std::string_vi
         return static_cast<int32_t>(raw);
     };
 
-    int32_t const  dimension = readInt32(payload, 0);
-    uint32_t const count     = static_cast<uint32_t>(readInt32(payload, 4));
-    if (count > kMaxRequestOffsets) {
-        return std::nullopt;
-    }
-    std::size_t const expected = kFixedHeaderBytes + static_cast<std::size_t>(count) * 3u + kCenterBytes;
-    if (payload.size() != expected) {
-        return std::nullopt;
+    auto parseBody = [&](int32_t dimension, uint32_t count, std::size_t cursor) noexcept
+        -> std::optional<DecodedSubChunkRequest> {
+        if (count > kMaxRequestOffsets || cursor > payload.size()) {
+            return std::nullopt;
+        }
+        std::size_t const bodyBytes = static_cast<std::size_t>(count) * 3u + kCenterBytes;
+        if (payload.size() - cursor != bodyBytes) {
+            return std::nullopt;
+        }
+
+        DecodedSubChunkRequest out;
+        out.dimension = dimension;
+        out.offsets.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            out.offsets.push_back(
+                SubChunkRequestOffset{
+                    .dx = static_cast<int8_t>(static_cast<uint8_t>(payload[cursor])),
+                    .dy = static_cast<int8_t>(static_cast<uint8_t>(payload[cursor + 1])),
+                    .dz = static_cast<int8_t>(static_cast<uint8_t>(payload[cursor + 2])),
+                }
+            );
+            cursor += 3u;
+        }
+        out.centerX = readInt32(payload, cursor);
+        out.centerY = readInt32(payload, cursor + 4u);
+        out.centerZ = readInt32(payload, cursor + 8u);
+        return out;
+    };
+
+    // Prefer Cereal v5 wire format: [dimension: ZigZag varint32][count: uvarint32][count * 3B][3x int32 LE]
+    {
+        format::ByteBuffer buf(payload);
+        auto               dimRes   = buf.getVarInt();
+        auto               countRes = buf.getUnsignedVarInt();
+        if (dimRes && countRes) {
+            if (auto decoded = parseBody(dimRes.value(), countRes.value(), static_cast<std::size_t>(buf.mReadPointer))) {
+                return decoded;
+            }
+        }
     }
 
-    DecodedSubChunkRequest out;
-    out.dimension = dimension;
-    out.offsets.reserve(count);
-    std::size_t cursor = kFixedHeaderBytes;
-    for (uint32_t i = 0; i < count; ++i) {
-        out.offsets.push_back(
-            SubChunkRequestOffset{
-                .dx = static_cast<int8_t>(static_cast<uint8_t>(payload[cursor])),
-                .dy = static_cast<int8_t>(static_cast<uint8_t>(payload[cursor + 1])),
-                .dz = static_cast<int8_t>(static_cast<uint8_t>(payload[cursor + 2])),
-            }
-        );
-        cursor += 3u;
+    // Fallback to legacy fixed-width format: [dimension: int32 LE][count: uint32 LE][count * 3B][3x int32 LE]
+    if (payload.size() < kFixedHeaderBytes + kCenterBytes) {
+        return std::nullopt;
     }
-    out.centerX = readInt32(payload, cursor);
-    out.centerY = readInt32(payload, cursor + 4u);
-    out.centerZ = readInt32(payload, cursor + 8u);
-    return out;
+    int32_t const  dimension = readInt32(payload, 0);
+    uint32_t const count     = static_cast<uint32_t>(readInt32(payload, 4));
+    return parseBody(dimension, count, kFixedHeaderBytes);
 }
 
 EncodedPersistentChunkPackets
