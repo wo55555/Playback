@@ -833,6 +833,12 @@ particleEngineTimeOffsets(uint32_t const* words, size_t count, size_t steadyCloc
 } // namespace arm64decode
 
 [[nodiscard]] AndroidGameAnchors        resolveAndroidGameAnchors();
+void                                    prefetchAndroidGameAnchorsAsync();
+void                                    cancelAndroidGameAnchorsPrefetch();
+[[nodiscard]] AndroidGameAnchors        takeOrResolveAndroidGameAnchors(
+    double* outMainWaitMs = nullptr,
+    bool*   outPrefetched = nullptr
+);
 [[nodiscard]] AndroidGameAnchors const& cachedAndroidGameAnchors();
 
 #ifdef PLAYBACK_OFFLINE_ELF_LOADER

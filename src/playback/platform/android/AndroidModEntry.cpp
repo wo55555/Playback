@@ -36,6 +36,7 @@
 #include "playback/platform/android/renderer/AndroidExportFrameCapture.h"
 #include "playback/platform/android/renderer/AndroidHudOverlay.h"
 #include "playback/platform/android/runtime/AndroidActivityLifecycleHook.h"
+#include "playback/platform/android/runtime/AndroidGameAnchors.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/platform/android/runtime/AndroidGameRuntimePort.h"
 #include "playback/platform/io/LibzipArchive.h"
@@ -239,6 +240,7 @@ public:
         ports::setPlatformHost(mHost.get());
         ports::setZipArchive(mZipArchive.get());
         ports::setPcmAudioOutput(mAudioOutput.get());
+        prefetchAndroidGameAnchorsAsync();
 
         state::loadIgnoredCustomPacketsPreference();
         state::loadRecordingIndicatorPreference();

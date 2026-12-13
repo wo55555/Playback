@@ -676,9 +676,19 @@ struct RuntimeImage {
     AddrRange              jmprelRange{};
     uintptr_t              cxaPureVirtual    = 0;
     uintptr_t              cxaDeletedVirtual = 0;
+    uintptr_t              jsonIsBoolVa      = 0;
+    uintptr_t              jsonCtorBoolVa    = 0;
+    uintptr_t              jsonIsStringVa    = 0;
+    uintptr_t              jsonAsStringVa    = 0;
+    size_t                 maxWorkerThreads  = 0;
     std::vector<AddrRange> roRanges;
     std::vector<AddrRange> rwRanges;
     std::vector<AddrRange> allExecRanges;
+
+    [[nodiscard]] size_t workerCount(size_t maxWorkers = 8u) const noexcept {
+        size_t const cap = (maxWorkerThreads > 0u) ? std::min(maxWorkers, maxWorkerThreads) : maxWorkers;
+        return anchorWorkerCount(cap);
+    }
 
     std::vector<uintptr_t>                     ehStarts;
     std::vector<std::pair<uint64_t, uint32_t>> relroSorted;
@@ -1126,7 +1136,7 @@ struct RuntimeImage {
     [[nodiscard]] std::vector<uintptr_t> findRodataCstrExact(std::string_view s) const {
         std::vector<uintptr_t> res;
         if (s.empty()) return res;
-        size_t const numThreads = anchorWorkerCount();
+        size_t const numThreads = workerCount();
         for (auto const& r : roRanges) {
             auto const*  base = reinterpret_cast<uint8_t const*>(r.start);
             size_t const len  = static_cast<size_t>(r.end - r.start);
@@ -1210,7 +1220,7 @@ struct RuntimeImage {
         }
         if (groups.empty()) return results;
 
-        size_t const        numThreads = std::min(anchorWorkerCount(), groups.size());
+        size_t const        numThreads = std::min(workerCount(), groups.size());
         std::atomic<size_t> nextGroup{0u};
 
         auto worker = [&]() {
@@ -1269,7 +1279,7 @@ struct RuntimeImage {
     [[nodiscard]] std::vector<uintptr_t> findRodataCstrTail(std::string_view s) const {
         std::vector<uintptr_t> res;
         if (s.empty()) return res;
-        size_t const numThreads = anchorWorkerCount();
+        size_t const numThreads = workerCount();
         for (auto const& r : roRanges) {
             auto const*  base = reinterpret_cast<uint8_t const*>(r.start);
             size_t const len  = static_cast<size_t>(r.end - r.start);
@@ -1352,7 +1362,7 @@ struct RuntimeImage {
             size_t const len  = static_cast<size_t>(r.end - r.start);
             if (len < minLen + 1u) continue;
 
-            size_t const numThreads = (len >= (256u * 1024u)) ? anchorWorkerCount() : 1u;
+            size_t const numThreads = (len >= (256u * 1024u)) ? workerCount() : 1u;
             std::vector<std::vector<std::vector<uintptr_t>>> chunks(
                 numThreads,
                 std::vector<std::vector<uintptr_t>>(uniqueQueries.size())
@@ -1431,7 +1441,7 @@ struct RuntimeImage {
             }
             if (activeIndices.empty()) continue;
 
-            size_t const numThreads = (len >= (256u * 1024u)) ? anchorWorkerCount() : 1u;
+            size_t const numThreads = (len >= (256u * 1024u)) ? workerCount() : 1u;
             std::vector<std::vector<std::vector<std::pair<uintptr_t, std::string>>>> chunks(
                 numThreads,
                 std::vector<std::vector<std::pair<uintptr_t, std::string>>>(activeIndices.size())
@@ -1607,7 +1617,7 @@ struct RuntimeImage {
 
         auto const*  insns      = reinterpret_cast<uint32_t const*>(textRange.start);
         size_t const n          = static_cast<size_t>((textRange.end - textRange.start) / 4u);
-        size_t const numThreads = (n >= 262144u) ? anchorWorkerCount() : 1u;
+        size_t const numThreads = (n >= 262144u) ? workerCount() : 1u;
 
         auto scanChunk = [&](size_t cStart, size_t cEnd, std::vector<std::vector<uintptr_t>>& localHits) {
             for (size_t i = cStart; i < cEnd; ++i) {
@@ -1691,7 +1701,7 @@ struct RuntimeImage {
 
         auto const*  insns      = reinterpret_cast<uint32_t const*>(textRange.start);
         size_t const n          = static_cast<size_t>((textRange.end - textRange.start) / 4u);
-        size_t const numThreads = (n >= 262144u) ? anchorWorkerCount() : 1u;
+        size_t const numThreads = (n >= 262144u) ? workerCount() : 1u;
 
         auto scanChunk = [&](size_t cStart, size_t cEnd, std::vector<std::vector<BranchCallerHit>>& localHits) {
             for (size_t i = cStart; i < cEnd; ++i) {
@@ -2072,8 +2082,15 @@ int phdrCallback(struct dl_phdr_info* info, size_t, void* data) {
         }
         return 0;
     };
-    img->cxaPureVirtual    = resolveExtSym("__cxa_pure_virtual");
-    img->cxaDeletedVirtual = resolveExtSym("__cxa_deleted_virtual");
+    img->cxaPureVirtual        = resolveExtSym("__cxa_pure_virtual");
+    img->cxaDeletedVirtual     = resolveExtSym("__cxa_deleted_virtual");
+    constexpr uintptr_t kTagMask = 0x00FFFFFFFFFFFFFFULL;
+    img->jsonIsBoolVa          = resolveExtSym("_ZNK4Json5Value6isBoolEv") & kTagMask;
+    img->jsonCtorBoolVa        = resolveExtSym("_ZN4Json5ValueC1Eb") & kTagMask;
+    img->jsonIsStringVa        = resolveExtSym("_ZNK4Json5Value8isStringEv") & kTagMask;
+    img->jsonAsStringVa =
+        resolveExtSym("_ZNK4Json5Value8asStringERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE")
+        & kTagMask;
 
     return 0;
 }
@@ -3579,7 +3596,7 @@ void resolveBlockClip(
 // in this same namespace, makes the call bind to that body instead of an undefined external symbol.
 void logAnchorStats(AndroidGameAnchors const& anchors);
 
-[[nodiscard]] AndroidGameAnchors resolveFromRuntimeImage(RuntimeImage& img) {
+[[nodiscard]] AndroidGameAnchors resolveFromRuntimeImage(RuntimeImage& img, bool emitLogs = true) {
     auto const         t0 = std::chrono::steady_clock::now();
     AndroidGameAnchors out;
 
@@ -5854,7 +5871,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         size_t const     byteLen    = static_cast<size_t>(img.textRange.end - img.textRange.start);
         size_t const     n          = byteLen / 4u;
         size_t const     patMaxEnd  = (byteLen >= sizeof(kDimTypePat)) ? (byteLen - sizeof(kDimTypePat) + 1u) : 0u;
-        size_t const     numThreads = (n >= 262144u) ? anchorWorkerCount() : 1u;
+        size_t const     numThreads = (n >= 262144u) ? img.workerCount() : 1u;
         constexpr size_t kTileWords = 65536u;
 
         std::vector<FusedTextScanResults> threadResults(numThreads);
@@ -8043,17 +8060,10 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         collectBls(hscSlots[static_cast<size_t>(out.scBind4Slot)]);
 
 #ifndef PLAYBACK_OFFLINE_ELF_LOADER
-        auto resolveJsonSym = [](char const* name) -> uintptr_t {
-            if (void* h = ::dlopen("libminecraftpe.so", RTLD_NOLOAD | RTLD_NOW)) {
-                void* sym = ::dlsym(h, name);
-                ::dlclose(h);
-                if (sym) return reinterpret_cast<uintptr_t>(sym) & 0x00FFFFFFFFFFFFFFULL;
-            }
-            if (void* sym = ::dlsym(RTLD_DEFAULT, name)) {
-                return reinterpret_cast<uintptr_t>(sym) & 0x00FFFFFFFFFFFFFFULL;
-            }
-            return 0;
-        };
+        uintptr_t const isBoolVa   = img.jsonIsBoolVa;
+        uintptr_t const ctorBoolVa = img.jsonCtorBoolVa;
+        uintptr_t const isStrVa    = img.jsonIsStringVa;
+        uintptr_t const asStrVa    = img.jsonAsStringVa;
 #else
         auto resolveJsonSym = [&](char const* name) -> uintptr_t {
             if (img.dynsymAddr == 0 || img.dynstrRange.start == 0 || img.jmprelRange.start == 0) return 0;
@@ -8087,7 +8097,6 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             }
             return 0;
         };
-#endif
 
         uintptr_t const isBoolVa   = resolveJsonSym("_ZNK4Json5Value6isBoolEv");
         uintptr_t const ctorBoolVa = resolveJsonSym("_ZN4Json5ValueC1Eb");
@@ -8095,6 +8104,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         uintptr_t const asStrVa    = resolveJsonSym(
             "_ZNK4Json5Value8asStringERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE"
         );
+#endif
 
         size_t bestBoolCount = 0;
         size_t bestStrCount  = 0;
@@ -9877,7 +9887,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
 
     auto const t1 = std::chrono::steady_clock::now();
     out.resolveMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    logAnchorStats(out);
+    if (emitLogs) {
+        logAnchorStats(out);
+    }
     return out;
 }
 
@@ -10893,6 +10905,29 @@ std::string AndroidGameAnchors::summaryString() const {
     return std::string(buf);
 }
 
+namespace {
+
+struct AnchorPrefetchState {
+    std::mutex         mutex;
+    std::thread        worker;
+    bool               active = false;
+    bool               ready  = false;
+    AndroidGameAnchors result{};
+
+    ~AnchorPrefetchState() {
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+};
+
+AnchorPrefetchState& anchorPrefetchState() {
+    static AnchorPrefetchState sState;
+    return sState;
+}
+
+} // namespace
+
 AndroidGameAnchors resolveAndroidGameAnchors() {
 #ifndef PLAYBACK_OFFLINE_ELF_LOADER
     RuntimeImage img;
@@ -10905,6 +10940,112 @@ AndroidGameAnchors resolveAndroidGameAnchors() {
     );
     return out;
 #endif
+}
+
+void prefetchAndroidGameAnchorsAsync() {
+#ifndef PLAYBACK_OFFLINE_ELF_LOADER
+    auto& state = anchorPrefetchState();
+    {
+        std::lock_guard lock(state.mutex);
+        if (state.active || state.ready) {
+            return;
+        }
+    }
+
+    RuntimeImage img;
+    ::dl_iterate_phdr(phdrCallback, &img);
+    if (!img.found) {
+        return;
+    }
+
+    unsigned int const hw = std::thread::hardware_concurrency();
+    img.maxWorkerThreads  = std::max<size_t>(1u, hw > 2u ? hw - 1u : 1u);
+
+    std::lock_guard lock(state.mutex);
+    if (state.active || state.ready) {
+        return;
+    }
+    if (state.worker.joinable()) {
+        state.worker.join();
+    }
+    state.active = true;
+    state.ready  = false;
+    state.result = AndroidGameAnchors{};
+    state.worker = std::thread([img = std::move(img)]() mutable {
+        AndroidGameAnchors resolved = resolveFromRuntimeImage(img, /*emitLogs=*/false);
+        auto&              st       = anchorPrefetchState();
+        std::lock_guard    wlock(st.mutex);
+        if (st.active) {
+            st.result = std::move(resolved);
+            st.ready  = true;
+            st.active = false;
+        }
+    });
+#endif
+}
+
+void cancelAndroidGameAnchorsPrefetch() {
+    auto&       state = anchorPrefetchState();
+    std::thread toJoin;
+    {
+        std::lock_guard lock(state.mutex);
+        toJoin       = std::move(state.worker);
+        state.active = false;
+        state.ready  = false;
+        state.result = AndroidGameAnchors{};
+    }
+    if (toJoin.joinable()) {
+        toJoin.join();
+    }
+}
+
+AndroidGameAnchors takeOrResolveAndroidGameAnchors(double* outMainWaitMs, bool* outPrefetched) {
+    auto&              state = anchorPrefetchState();
+    std::thread        toJoin;
+    AndroidGameAnchors prefetchedResult;
+    bool               hadPrefetch = false;
+
+    auto const waitStart = std::chrono::steady_clock::now();
+    {
+        std::lock_guard lock(state.mutex);
+        toJoin = std::move(state.worker);
+    }
+    if (toJoin.joinable()) {
+        toJoin.join();
+    }
+    {
+        std::lock_guard lock(state.mutex);
+        if (state.ready) {
+            prefetchedResult = std::move(state.result);
+            hadPrefetch      = true;
+        }
+        state.active = false;
+        state.ready  = false;
+        state.result = AndroidGameAnchors{};
+    }
+    auto const waitEnd = std::chrono::steady_clock::now();
+
+    if (hadPrefetch && prefetchedResult.mcpeFound) {
+        logAnchorStats(prefetchedResult);
+        if (outMainWaitMs) {
+            *outMainWaitMs = std::chrono::duration<double, std::milli>(waitEnd - waitStart).count();
+        }
+        if (outPrefetched) {
+            *outPrefetched = true;
+        }
+        return prefetchedResult;
+    }
+
+    auto const         syncStart  = std::chrono::steady_clock::now();
+    AndroidGameAnchors syncResult = resolveAndroidGameAnchors();
+    auto const         syncEnd    = std::chrono::steady_clock::now();
+    if (outMainWaitMs) {
+        *outMainWaitMs = std::chrono::duration<double, std::milli>(syncEnd - syncStart).count();
+    }
+    if (outPrefetched) {
+        *outPrefetched = false;
+    }
+    return syncResult;
 }
 
 AndroidGameAnchors const& cachedAndroidGameAnchors() {

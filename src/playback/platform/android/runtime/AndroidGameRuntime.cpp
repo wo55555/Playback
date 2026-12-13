@@ -1272,7 +1272,15 @@ bool AndroidGameRuntime::initialize() {
     }
 
     mStopping.store(false, std::memory_order_release);
-    mAnchors       = resolveAndroidGameAnchors();
+    double mainWaitMs = 0.0;
+    bool   prefetched = false;
+    mAnchors          = takeOrResolveAndroidGameAnchors(&mainWaitMs, &prefetched);
+    ports::logInfo(
+        "AndroidGameRuntime: anchors ready (resolve_ms={:.2f} main_wait_ms={:.2f} prefetched={})",
+        mAnchors.resolveMs,
+        mainWaitMs,
+        prefetched ? "true" : "false"
+    );
     mDetourAnchors = mAnchors;
     mInitialized   = true;
 
@@ -1629,6 +1637,7 @@ bool AndroidGameRuntime::initialize() {
 
 void AndroidGameRuntime::shutdown() {
     mStopping.store(true, std::memory_order_release);
+    cancelAndroidGameAnchorsPrefetch();
     mRecordingPacketsActive.store(false, std::memory_order_release);
     mReplayIsolationActive.store(false, std::memory_order_release);
     mReplayWorldJoined.store(false, std::memory_order_release);
