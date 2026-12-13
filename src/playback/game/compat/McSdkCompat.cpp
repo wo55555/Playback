@@ -480,12 +480,12 @@ struct PlaybackCorrectPlayerMovePredictionHook
 : game::MemberHookBase<
       PlaybackCorrectPlayerMovePredictionHook<HandlerT>,
       HandlerT,
-      ll::memory::HookPriority::Normal,
+      ll::memory::HookPriority::High,
       void(NetworkIdentifier const&, CorrectPlayerMovePredictionPacket const&)> {
     using Base = game::MemberHookBase<
         PlaybackCorrectPlayerMovePredictionHook<HandlerT>,
         HandlerT,
-        ll::memory::HookPriority::Normal,
+        ll::memory::HookPriority::High,
         void(NetworkIdentifier const&, CorrectPlayerMovePredictionPacket const&)>;
 
     static constexpr typename Base::OriginFn identifier() noexcept { return &HandlerT::$handle; }
@@ -510,12 +510,12 @@ template <typename HandlerT = ::LegacyClientNetworkHandler>
 struct PlaybackMovePlayerHook : game::MemberHookBase<
                                     PlaybackMovePlayerHook<HandlerT>,
                                     HandlerT,
-                                    ll::memory::HookPriority::Normal,
+                                    ll::memory::HookPriority::High,
                                     void(NetworkIdentifier const&, MovePlayerPacket const&)> {
     using Base = game::MemberHookBase<
         PlaybackMovePlayerHook<HandlerT>,
         HandlerT,
-        ll::memory::HookPriority::Normal,
+        ll::memory::HookPriority::High,
         void(NetworkIdentifier const&, MovePlayerPacket const&)>;
 
     static constexpr typename Base::OriginFn identifier() noexcept { return &HandlerT::$handle; }

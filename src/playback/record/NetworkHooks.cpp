@@ -70,7 +70,7 @@ NetworkHookState& networkHookState() {
 
 LL_TYPE_INSTANCE_HOOK(
     PlaybackResourcePacksInfoHook,
-    ll::memory::HookPriority::Normal,
+    ll::memory::HookPriority::High,
     ClientNetworkHandler,
     &ClientNetworkHandler::$handle,
     void,
@@ -89,7 +89,7 @@ LL_TYPE_INSTANCE_HOOK(
 
 LL_TYPE_INSTANCE_HOOK(
     PlaybackResourcePackStackHook,
-    ll::memory::HookPriority::Normal,
+    ll::memory::HookPriority::High,
     ClientNetworkHandler,
     &ClientNetworkHandler::$handle,
     void,
@@ -108,7 +108,7 @@ LL_TYPE_INSTANCE_HOOK(
 
 LL_TYPE_INSTANCE_HOOK(
     PlaybackStartGameHook,
-    ll::memory::HookPriority::Normal,
+    ll::memory::HookPriority::High,
     LegacyClientNetworkHandler,
     &LegacyClientNetworkHandler::$handle,
     void,

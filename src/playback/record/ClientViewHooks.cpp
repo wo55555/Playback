@@ -64,7 +64,7 @@ float latestRenderedFov() noexcept { return gRenderedFov.load(std::memory_order_
 
 LL_TYPE_INSTANCE_HOOK(
     PlaybackInventorySlotHook,
-    ll::memory::HookPriority::Normal,
+    ll::memory::HookPriority::High,
     LegacyClientNetworkHandler,
     &LegacyClientNetworkHandler::$handle,
     void,
@@ -77,7 +77,7 @@ LL_TYPE_INSTANCE_HOOK(
 
 LL_TYPE_INSTANCE_HOOK(
     PlaybackInventoryContentHook,
-    ll::memory::HookPriority::Normal,
+    ll::memory::HookPriority::High,
     LegacyClientNetworkHandler,
     &LegacyClientNetworkHandler::$handle,
     void,
@@ -90,7 +90,7 @@ LL_TYPE_INSTANCE_HOOK(
 
 LL_TYPE_INSTANCE_HOOK(
     PlaybackPlayerHotbarHook,
-    ll::memory::HookPriority::Normal,
+    ll::memory::HookPriority::High,
     LegacyClientNetworkHandler,
     &LegacyClientNetworkHandler::$handle,
     void,
@@ -103,7 +103,7 @@ LL_TYPE_INSTANCE_HOOK(
 
 LL_TYPE_INSTANCE_HOOK(
     PlaybackMobEquipmentHook,
-    ll::memory::HookPriority::Normal,
+    ll::memory::HookPriority::High,
     LegacyClientNetworkHandler,
     &LegacyClientNetworkHandler::$handle,
     void,

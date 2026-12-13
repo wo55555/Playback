@@ -1352,7 +1352,8 @@ bool AndroidGameRuntime::initialize() {
             reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.loopbackSendVa)),
             reinterpret_cast<pl::memory::FuncPtr>(&loopbackSendDetour),
             &mOrigLoopbackSend,
-            pl::memory::HookPriority::Normal
+            // Match ClientInstance::update so replay packet isolation runs before Normal-priority observers and taps.
+            pl::memory::HookPriority::High
         );
         if (handle.installed() && loadOrigPtr(mOrigLoopbackSend) != nullptr) {
             mHookOwner->packetHook = std::move(handle);
@@ -1435,7 +1436,8 @@ bool AndroidGameRuntime::initialize() {
             reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.mcPacketsCreatePacketVa)),
             reinterpret_cast<pl::memory::FuncPtr>(&createPacketDetour),
             &mOrigCreatePacket,
-            pl::memory::HookPriority::Normal
+            // Match the desktop createPacket hook so replay wrapping runs before other packet observers.
+            pl::memory::HookPriority::Highest
         );
         if (handle.installed() && loadOrigPtr(mOrigCreatePacket) != nullptr) {
             mHookOwner->createPacketHook = std::move(handle);
