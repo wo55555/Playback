@@ -41,9 +41,10 @@ private:
     // Entity under the cursor when the viewport was right-clicked; the menu acts on it.
     std::optional<state::ViewportEntityView> mPickedEntity;
     // Empty-space menu: the block under the cursor, else the rendered camera position, as command-ready text.
-    std::string mPickedCoords;
-    bool        mPickedCoordsIsBlock{};
-    uint64_t    mPendingBlockPickToken{0};
+    std::string               mPickedCoords;
+    bool                      mPickedCoordsIsBlock{};
+    uint64_t                  mPendingBlockPickToken{0};
+    std::optional<ImVec2>     mEntityMenuPos;
 };
 
 } // namespace playback::editor::ui

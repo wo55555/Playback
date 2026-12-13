@@ -14,6 +14,7 @@ struct TouchPoint {
 
 struct GestureOutput {
     bool  longPressTriggered{false};
+    bool  longPressPassthrough{false};
     float longPressX{0.0f};
     float longPressY{0.0f};
     bool  pinchActive{false};
@@ -25,6 +26,26 @@ struct GestureOutput {
     float panDeltaY{0.0f};
     bool  suppressSinglePointer{false};
 };
+
+[[nodiscard]] inline constexpr bool shouldTriggerViewportLongPress(
+    GestureOutput const& gesture,
+    bool                 itemHoveredOrActive,
+    bool                 overlayPassthrough,
+    bool                 anyPopupOpen,
+    float                videoMinX,
+    float                videoMinY,
+    float                videoMaxX,
+    float                videoMaxY
+) noexcept {
+    if (!gesture.longPressTriggered) {
+        return false;
+    }
+    if (gesture.longPressX < videoMinX || gesture.longPressX > videoMaxX || gesture.longPressY < videoMinY
+        || gesture.longPressY > videoMaxY) {
+        return false;
+    }
+    return itemHoveredOrActive || (overlayPassthrough && gesture.longPressPassthrough && !anyPopupOpen);
+}
 
 class GestureRecognizer {
 public:

@@ -116,11 +116,13 @@ private:
 
     std::mutex               mQueueMutex;
     std::vector<QueuedTouch> mTouchQueue;
+    std::vector<QueuedTouch> mPassthroughTouchQueue;
     core::ui::KeyInputRouter mKeyRouter;
     std::vector<QueuedMouse> mMouseQueue;
 
     // EGL render thread state for ImGui pointer and gesture tracking.
     core::ui::GestureRecognizer mGesture;
+    core::ui::GestureRecognizer mPassthroughGesture;
     std::vector<int>            mActivePointers;
     std::optional<int>          mPrimaryPointerId;
     std::atomic<bool>           mPendingPointerReset{false};

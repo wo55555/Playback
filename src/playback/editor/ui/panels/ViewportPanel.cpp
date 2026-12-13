@@ -342,11 +342,15 @@ void ViewportPanel::drawEntityPickMenu(EditorFrameContext const& ctx) {
     bg.w              *= 0.86f;
     ImGui::PushStyleColor(ImGuiCol_PopupBg, bg);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {14.0f * scale, 10.0f * scale});
+    if (mEntityMenuPos.has_value()) {
+        ImGui::SetNextWindowPos(*mEntityMenuPos, ImGuiCond_Appearing);
+    }
     bool const open = ImGui::BeginPopup("##viewport-entity-menu");
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
     if (!open) {
         mPendingBlockPickToken = 0;
+        mEntityMenuPos.reset();
         return;
     }
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {10.0f * scale, 8.0f * scale});
@@ -636,10 +640,16 @@ void ViewportPanel::draw(EditorFrameContext const& ctx, bool maximized) {
     bool const rightClickNoDrag = ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Right)
                                && ImGui::GetMouseDragDelta(ImGuiMouseButton_Right).x == 0.0f
                                && ImGui::GetMouseDragDelta(ImGuiMouseButton_Right).y == 0.0f;
-    bool const longPressedVideo =
-        (ImGui::IsItemHovered() || ImGui::IsItemActive()) && ctx.gesture.longPressTriggered
-        && ctx.gesture.longPressX >= mVideoRect.min.x && ctx.gesture.longPressX <= mVideoRect.max.x
-        && ctx.gesture.longPressY >= mVideoRect.min.y && ctx.gesture.longPressY <= mVideoRect.max.y;
+    bool const longPressedVideo = core::ui::shouldTriggerViewportLongPress(
+        ctx.gesture,
+        ImGui::IsItemHovered() || ImGui::IsItemActive(),
+        overlayPassthrough,
+        ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId),
+        mVideoRect.min.x,
+        mVideoRect.min.y,
+        mVideoRect.max.x,
+        mVideoRect.max.y
+    );
     if (ctx.state.replayVisible && (mGameTexture || overlayPassthrough) && (rightClickNoDrag || longPressedVideo)) {
         ImVec2 const pickPos =
             longPressedVideo ? ImVec2{ctx.gesture.longPressX, ctx.gesture.longPressY} : ImGui::GetMousePos();
@@ -649,6 +659,7 @@ void ViewportPanel::draw(EditorFrameContext const& ctx, bool maximized) {
         } else {
             pickCoordsAt(ctx, pickPos);
         }
+        mEntityMenuPos = pickPos;
         ImGui::OpenPopup("##viewport-entity-menu");
     }
     drawEntityPickMenu(ctx);

@@ -291,10 +291,19 @@ TEST(InputRoutingTest, TouchPointerTrackerTracksPerPointerCaptureAndCancel) {
     EXPECT_TRUE(tracker.overlayConsumeAll());
     EXPECT_TRUE(tracker.routeTouch(TouchPointerAction::Down, 5, 500.0f, 500.0f));
     EXPECT_TRUE(tracker.isCaptured(5));
-    EXPECT_TRUE(tracker.routeTouch(TouchPointerAction::Move, 6, 500.0f, 500.0f));
+    EXPECT_FALSE(tracker.routeTouch(TouchPointerAction::Move, 6, 500.0f, 500.0f));
     EXPECT_TRUE(tracker.routeTouch(TouchPointerAction::Up, 5, 500.0f, 500.0f));
     EXPECT_EQ(tracker.capturedCount(), 0u);
-    EXPECT_TRUE(tracker.routeTouch(TouchPointerAction::Cancel, 5, 0.0f, 0.0f));
+    EXPECT_FALSE(tracker.routeTouch(TouchPointerAction::Cancel, 5, 0.0f, 0.0f));
+
+    tracker.setOverlayHitRects({}, false);
+    EXPECT_FALSE(tracker.routeTouch(TouchPointerAction::Down, 7, 500.0f, 500.0f));
+    EXPECT_FALSE(tracker.isCaptured(7));
+    tracker.setOverlayHitRects({}, true);
+    EXPECT_FALSE(tracker.routeTouch(TouchPointerAction::Move, 7, 500.0f, 500.0f));
+    EXPECT_FALSE(tracker.routeTouch(TouchPointerAction::Up, 7, 500.0f, 500.0f));
+    EXPECT_TRUE(tracker.routeTouch(TouchPointerAction::Down, 8, 500.0f, 500.0f));
+    EXPECT_TRUE(tracker.isCaptured(8));
 }
 
 } // namespace

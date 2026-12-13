@@ -121,16 +121,12 @@ bool TouchPointerTracker::routeTouch(TouchPointerAction action, int pointerId, f
         (void)eraseCaptured(pointerId);
         return false;
     case TouchPointerAction::Move:
-        return mOverlayConsumeAll || isCaptured(pointerId);
+        return isCaptured(pointerId);
     case TouchPointerAction::Up:
-    case TouchPointerAction::PointerUp: {
-        bool const wasCaptured = eraseCaptured(pointerId);
-        return mOverlayConsumeAll || wasCaptured;
-    }
-    case TouchPointerAction::Cancel: {
-        bool const hadCaptured = clearCaptured();
-        return mOverlayConsumeAll || hadCaptured;
-    }
+    case TouchPointerAction::PointerUp:
+        return eraseCaptured(pointerId);
+    case TouchPointerAction::Cancel:
+        return clearCaptured();
     case TouchPointerAction::Other:
         return false;
     }

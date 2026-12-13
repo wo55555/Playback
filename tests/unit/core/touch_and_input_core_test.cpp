@@ -507,6 +507,27 @@ TEST(TouchAndInputCoreTest, RecognizesLongPressPinchAndTwoFingerPanGestures) {
     EXPECT_EQ(gr.activeTouchCount(), 0u);
 }
 
+TEST(TouchAndInputCoreTest, EvaluatesViewportLongPressForConsumedAndPassthroughTouches) {
+    GestureOutput consumed{};
+    consumed.longPressTriggered = true;
+    consumed.longPressX         = 200.0f;
+    consumed.longPressY         = 150.0f;
+
+    EXPECT_TRUE(shouldTriggerViewportLongPress(consumed, true, false, false, 100.0f, 100.0f, 400.0f, 300.0f));
+    EXPECT_FALSE(shouldTriggerViewportLongPress(consumed, false, false, false, 100.0f, 100.0f, 400.0f, 300.0f));
+
+    GestureOutput passthrough{};
+    passthrough.longPressTriggered   = true;
+    passthrough.longPressPassthrough = true;
+    passthrough.longPressX           = 200.0f;
+    passthrough.longPressY           = 150.0f;
+
+    EXPECT_TRUE(shouldTriggerViewportLongPress(passthrough, false, true, false, 100.0f, 100.0f, 400.0f, 300.0f));
+    EXPECT_FALSE(shouldTriggerViewportLongPress(passthrough, false, true, true, 100.0f, 100.0f, 400.0f, 300.0f));
+    EXPECT_FALSE(shouldTriggerViewportLongPress(passthrough, false, true, false, 250.0f, 100.0f, 400.0f, 300.0f));
+    EXPECT_FALSE(shouldTriggerViewportLongPress(passthrough, false, false, false, 100.0f, 100.0f, 400.0f, 300.0f));
+}
+
 TEST(TouchAndInputCoreTest, TracksOrthogonalInputCapabilitiesAndSimulatedOverrides) {
     using playback::ports::InputCapabilities;
     using playback::ports::InputMode;

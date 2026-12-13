@@ -677,6 +677,10 @@ bool AndroidInputBridge::handleTouchFromUiThread(int action, int pointerId, floa
     }
 
     if (!consume) {
+        std::lock_guard lock(mQueueMutex);
+        if (mPassthroughTouchQueue.size() < kMaxQueuedTouchEvents) {
+            mPassthroughTouchQueue.push_back(QueuedTouch{action, pointerId, x, y, nowMs});
+        }
         return false;
     }
 
@@ -807,11 +811,13 @@ void AndroidInputBridge::clearQueuesAndPointers() {
     {
         std::lock_guard lock(mQueueMutex);
         mTouchQueue.clear();
+        mPassthroughTouchQueue.clear();
         mKeyRouter.reset();
         mMouseQueue.clear();
     }
     (void)clearCapturedPointers();
     mGesture.reset();
+    mPassthroughGesture.reset();
     mActivePointers.clear();
     mPrimaryPointerId.reset();
     mParkCursorNextFrame = false;
@@ -837,6 +843,7 @@ void AndroidInputBridge::releaseAllForPause() {
 
     std::lock_guard lock(mQueueMutex);
     mTouchQueue.clear();
+    mPassthroughTouchQueue.clear();
     mKeyRouter.onFocusLost();
     mMouseQueue.clear();
     for (int btn = 0; btn < 3; ++btn) {
@@ -863,11 +870,13 @@ void AndroidInputBridge::drainFrameToImGui(
     (void)surfaceHeight;
 
     std::vector<QueuedTouch>  touches;
+    std::vector<QueuedTouch>  passthroughTouches;
     core::ui::DrainedKeyFrame keyFrame;
     std::vector<QueuedMouse>  mice;
     {
         std::lock_guard lock(mQueueMutex);
         touches.swap(mTouchQueue);
+        passthroughTouches.swap(mPassthroughTouchQueue);
         keyFrame = mKeyRouter.takeFrame([](uint32_t code) {
             return androidKeyCodeToImGuiKey(static_cast<int>(code)) != ImGuiKey_None;
         });
@@ -883,10 +892,11 @@ void AndroidInputBridge::drainFrameToImGui(
         }
         mActivePointers.clear();
         mGesture.reset();
+        mPassthroughGesture.reset();
     }
 
     auto& tracker = core::ui::globalInputModeTracker();
-    if (!touches.empty()) {
+    if (!touches.empty() || !passthroughTouches.empty()) {
         tracker.onTouchEvent(nowMs);
     }
     if (!keyFrame.events.empty()) {
@@ -947,6 +957,7 @@ void AndroidInputBridge::drainFrameToImGui(
             }
             mActivePointers.clear();
             mGesture.onTouchCancel();
+            mPassthroughGesture.onTouchCancel();
             addOrUpdatePointer(ev.pointerId);
             mGesture.onTouchDown(ev.pointerId, ev.x, ev.y, ev.timeMs);
             mPrimaryPointerId    = ev.pointerId;
@@ -956,6 +967,7 @@ void AndroidInputBridge::drainFrameToImGui(
             io.AddMouseButtonEvent(0, true);
             break;
         case kActionPointerDown:
+            mPassthroughGesture.onTouchCancel();
             addOrUpdatePointer(ev.pointerId);
             if (!mPrimaryPointerId.has_value()) {
                 mGesture.onTouchDown(ev.pointerId, ev.x, ev.y, ev.timeMs);
@@ -1005,7 +1017,46 @@ void AndroidInputBridge::drainFrameToImGui(
         }
     }
 
-    core::ui::GestureOutput const gesture = mGesture.endFrame(nowMs, dpiScale);
+    bool const consumeAll = mOverlayConsumeAll.load(std::memory_order_acquire);
+    if (consumeAll) {
+        mPassthroughGesture.reset();
+    } else {
+        for (QueuedTouch const& ev : passthroughTouches) {
+            int const masked = ev.action & 0xFF;
+            switch (masked) {
+            case kActionDown:
+                mPassthroughGesture.onTouchCancel();
+                mPassthroughGesture.onTouchDown(ev.pointerId, ev.x, ev.y, ev.timeMs);
+                break;
+            case kActionPointerDown:
+                mPassthroughGesture.onTouchDown(ev.pointerId, ev.x, ev.y, ev.timeMs);
+                break;
+            case kActionMove:
+                mPassthroughGesture.onTouchMove(ev.pointerId, ev.x, ev.y, ev.timeMs);
+                break;
+            case kActionUp:
+            case kActionPointerUp:
+                mPassthroughGesture.onTouchUp(ev.pointerId, ev.timeMs);
+                break;
+            case kActionCancel:
+                mPassthroughGesture.onTouchCancel();
+                break;
+            default:
+                break;
+            }
+        }
+    }
+
+    core::ui::GestureOutput gesture = mGesture.endFrame(nowMs, dpiScale);
+    if (!consumeAll) {
+        core::ui::GestureOutput const passthrough = mPassthroughGesture.endFrame(nowMs, dpiScale);
+        if (!gesture.longPressTriggered && passthrough.longPressTriggered) {
+            gesture.longPressTriggered   = true;
+            gesture.longPressPassthrough = true;
+            gesture.longPressX           = passthrough.longPressX;
+            gesture.longPressY           = passthrough.longPressY;
+        }
+    }
     if (gesture.suppressSinglePointer && mPrimaryPointerId.has_value()) {
         io.AddMouseButtonEvent(0, false);
         mPrimaryPointerId.reset();
