@@ -450,10 +450,12 @@ struct AndroidGameAnchors {
     int32_t   ciThrottlingTickFreqOff          = -1;
     int32_t   ciThrottlingRenderFreqOff        = -1;
 
-    // Solid sky SceneClearPass anchors (optional)
+    // Solid sky SceneClearPass and LevelRendererCamera anchors (optional)
     uintptr_t sceneClearPassCreateVa  = 0;
     uintptr_t sceneClearPassExecuteVa = 0;
     uintptr_t bgfxSetViewClearVa      = 0;
+    uintptr_t lrcRenderSkyVa          = 0;
+    uintptr_t lrcRenderCloudsVa       = 0;
 
     // Particle clearing anchors (optional)
     uintptr_t vtableParticleEngine        = 0;

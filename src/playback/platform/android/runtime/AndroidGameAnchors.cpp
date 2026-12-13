@@ -3910,6 +3910,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     static constexpr std::string_view kStrMcOuterUpdate        = "Main app outer update";
     static constexpr std::string_view kStrUpdateGraphics       = "Update Graphics";
     static constexpr std::string_view kStrClearColorDepthScene = "[ClearColorDepth][Scene]";
+    static constexpr std::string_view kStrLrcRenderSky         = "Level renderer camera - Render sky";
+    static constexpr std::string_view kStrLrcRenderClouds      = "Level renderer camera - Render clouds";
     static constexpr std::string_view kStrRenderChunkBuild     = "Render Chunk Build";
     static constexpr std::string_view kStrNoRendererFound =
         "No renderer found - have you set the entity's description:identifier correctly?";
@@ -4016,6 +4018,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         kStrMcOuterUpdate,
         kStrUpdateGraphics,
         kStrClearColorDepthScene,
+        kStrLrcRenderSky,
+        kStrLrcRenderClouds,
         kStrRenderChunkBuild,
         kStrNoRendererFound,
         "DragonFight",
@@ -4359,6 +4363,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     auto const             hitsMcOuterUpdate        = lookupExact(kStrMcOuterUpdate);
     auto const             hitsUpdateGraphics       = lookupExact(kStrUpdateGraphics);
     auto const             hitsClearColorDepthScene = lookupExact(kStrClearColorDepthScene);
+    auto const             hitsLrcRenderSky         = lookupExact(kStrLrcRenderSky);
+    auto const             hitsLrcRenderClouds      = lookupExact(kStrLrcRenderClouds);
     auto const             hitsRenderChunkBuild     = lookupExact(kStrRenderChunkBuild);
     auto const             hitsNoRendererFound      = lookupExact(kStrNoRendererFound);
 
@@ -4425,6 +4431,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     appendVec(hitsMcOuterUpdate);
     appendVec(hitsUpdateGraphics);
     appendVec(hitsClearColorDepthScene);
+    appendVec(hitsLrcRenderSky);
+    appendVec(hitsLrcRenderClouds);
     appendVec(hitsRenderChunkBuild);
     appendVec(hitsNoRendererFound);
     appendVec(extraLvTickScope);
@@ -8881,6 +8889,55 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             return AddImmOp{static_cast<uint8_t>(w & 0x1Fu), rn, imm};
         };
 
+        // Render graph closures store the vtable address point; slot 6 executes the pass.
+        auto closureExecutors = [&](uintptr_t start, size_t limit, bool firstInPass = false) {
+            std::set<uintptr_t> result;
+            auto const [size, ins, count] = img.getFuncInsns(start, limit);
+            (void)size;
+            for (size_t i = 0; i + 2u < count; ++i) {
+                auto const ad = decAdrp(ins[i], start + i * 4u);
+                if (!ad) continue;
+                for (size_t j = i + 1u; j < std::min(count, i + 8u); ++j) {
+                    auto const add = decAddXUimm(ins[j]);
+                    if (!add || add->rn != ad->rd) continue;
+                    uintptr_t vt       = ad->page + static_cast<uintptr_t>(add->imm);
+                    uint8_t   reg      = add->rd;
+                    bool      adjusted = false;
+                    for (size_t k = j + 1u; k < std::min(count, j + 8u); ++k) {
+                        if (decBBl(ins[k], start + k * 4u)) break;
+                        if (auto const adj = decAddXUimm(ins[k]);
+                            !adjusted && adj && adj->rn == reg && (adj->imm == 8 || adj->imm == 16)) {
+                            vt       += static_cast<uintptr_t>(adj->imm);
+                            reg       = adj->rd;
+                            adjusted  = true;
+                            continue;
+                        }
+                        auto const st = decStrXUimm(ins[k]);
+                        if (firstInPass) {
+                            // Heap closures can pair the vptr with a capture; small closures live on the stack.
+                            auto const pair = decStpXSigned(ins[k]);
+                            if (!(st && st->rt == reg && (st->off == 0 || st->rn == 31u))
+                                && !(pair && pair->rt1 == reg && (pair->off == 0 || pair->rn == 31u)))
+                                continue;
+                        } else if (!st || st->rt != reg || st->off != 0) continue;
+                        if (vt < img.relroRange.start + 16u || vt + 0x38u > img.relroRange.end) break;
+                        if (img.readRelroI64(vt - 16u) != 0) break;
+                        auto const ti = static_cast<uintptr_t>(img.readRelroU64(vt - 8u)) & 0x00FFFFFFFFFFFFFFULL;
+                        if (!img.isReadableAddr(ti, 16u)) break;
+                        auto const raw  = static_cast<uintptr_t>(img.readRelroU64(vt + 0x30u)) & 0x00FFFFFFFFFFFFFFULL;
+                        auto const exec = img.resolveVeneer(raw);
+                        if (img.isText(exec) && !img.isPltStub(exec)) {
+                            result.insert(exec);
+                            if (firstInPass) return result;
+                        }
+                        break;
+                    }
+                    break;
+                }
+            }
+            return result;
+        };
+
         auto const clearXrefs = collectXrefs(hitsClearColorDepthScene);
         if (clearXrefs.size() != 1u) {
             out.notes.push_back(
@@ -8962,72 +9019,32 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             if (out.sceneClearPassCreateVa == 0) {
                 out.notes.push_back("SceneClearPass: create function BL not found after [ClearColorDepth][Scene]");
             } else {
-                auto const [cSz, cIns, cCnt] = img.getFuncInsns(out.sceneClearPassCreateVa, 1024u);
-                (void)cSz;
                 std::set<std::pair<uintptr_t, uintptr_t>> execAndClear;
-                for (size_t i = 0u; cIns && i + 2u < cCnt; ++i) {
-                    uintptr_t const pc = out.sceneClearPassCreateVa + i * 4u;
-                    auto const      ad = decAdrp(cIns[i], pc);
-                    if (!ad) continue;
-                    size_t const addEnd = std::min(cCnt, i + 8u);
-                    for (size_t j = i + 1u; j < addEnd; ++j) {
-                        auto const add = decAddXUimm(cIns[j]);
-                        if (!add || add->rn != ad->rd) continue;
-                        uintptr_t vtAddr = ad->page + static_cast<uintptr_t>(add->imm);
-                        uint8_t   vtReg  = add->rd;
-
-                        size_t const strEnd = std::min(cCnt, j + 8u);
-                        bool         stored = false;
-                        for (size_t k = j + 1u; k < strEnd; ++k) {
-                            if (auto const adj = decAddXUimm(cIns[k]);
-                                adj && adj->rn == vtReg && adj->rd == vtReg && (adj->imm == 8 || adj->imm == 16)) {
-                                vtAddr += static_cast<uintptr_t>(adj->imm);
-                                continue;
-                            }
-                            if (auto const st = decStrXUimm(cIns[k]); st && st->rt == vtReg && st->off == 0) {
-                                stored = true;
-                                break;
-                            }
-                            if (decBBl(cIns[k], out.sceneClearPassCreateVa + k * 4u)) break;
+                for (auto execVa : closureExecutors(out.sceneClearPassCreateVa, 1024u)) {
+                    auto const [eSz, eIns, eCnt] = img.getFuncInsns(execVa, 256u);
+                    (void)eSz;
+                    std::set<uintptr_t> clearTargets;
+                    for (size_t m = 0u; eIns && m < eCnt; ++m) {
+                        auto const br = decBBl(eIns[m], execVa + m * 4u);
+                        if (!br) continue;
+                        uintptr_t const bt = img.resolveVeneer(br->target);
+                        if (!img.isText(bt) || img.isPltStub(bt)) continue;
+                        size_t const wStart = (m > 8u) ? (m - 8u) : 0u;
+                        bool         hasS0  = false;
+                        bool         hasW3  = false;
+                        bool         hasW2  = false;
+                        for (size_t p = m; p-- > wStart;) {
+                            if (decBBl(eIns[p], execVa + p * 4u)) break;
+                            if (auto const ls = decLdrSUimm(eIns[p]); ls && ls->rt == 0u) hasS0 = true;
+                            if (auto const lb = decLdrbUimm(eIns[p]); lb && lb->rt == 3u) hasW3 = true;
+                            if (auto const lw = decLdrWUimm(eIns[p]); lw && lw->rt == 2u) hasW2 = true;
                         }
-                        if (!stored) break;
-
-                        if (vtAddr < img.relroRange.start + 16u || vtAddr + 0x38u > img.relroRange.end) break;
-                        if (img.readRelroI64(vtAddr - 16u) != 0) break;
-                        uintptr_t const ti =
-                            static_cast<uintptr_t>(img.readRelroU64(vtAddr - 8u)) & 0x00FFFFFFFFFFFFFFULL;
-                        if (!img.isReadableAddr(ti, 16u)) break;
-                        uintptr_t const rawExec =
-                            static_cast<uintptr_t>(img.readRelroU64(vtAddr + 0x30u)) & 0x00FFFFFFFFFFFFFFULL;
-                        uintptr_t const execVa = img.resolveVeneer(rawExec);
-                        if (!img.isText(execVa) || img.isPltStub(execVa)) break;
-
-                        auto const [eSz, eIns, eCnt] = img.getFuncInsns(execVa, 256u);
-                        (void)eSz;
-                        std::set<uintptr_t> clearTargets;
-                        for (size_t m = 0u; eIns && m < eCnt; ++m) {
-                            auto const br = decBBl(eIns[m], execVa + m * 4u);
-                            if (!br) continue;
-                            uintptr_t const bt = img.resolveVeneer(br->target);
-                            if (!img.isText(bt) || img.isPltStub(bt)) continue;
-                            size_t const wStart = (m > 8u) ? (m - 8u) : 0u;
-                            bool         hasS0  = false;
-                            bool         hasW3  = false;
-                            bool         hasW2  = false;
-                            for (size_t p = m; p-- > wStart;) {
-                                if (decBBl(eIns[p], execVa + p * 4u)) break;
-                                if (auto const ls = decLdrSUimm(eIns[p]); ls && ls->rt == 0u) hasS0 = true;
-                                if (auto const lb = decLdrbUimm(eIns[p]); lb && lb->rt == 3u) hasW3 = true;
-                                if (auto const lw = decLdrWUimm(eIns[p]); lw && lw->rt == 2u) hasW2 = true;
-                            }
-                            if (hasS0 && hasW3 && hasW2) {
-                                clearTargets.insert(bt);
-                            }
+                        if (hasS0 && hasW3 && hasW2) {
+                            clearTargets.insert(bt);
                         }
-                        if (clearTargets.size() == 1u) {
-                            execAndClear.emplace(execVa, *clearTargets.begin());
-                        }
-                        break;
+                    }
+                    if (clearTargets.size() == 1u) {
+                        execAndClear.emplace(execVa, *clearTargets.begin());
                     }
                 }
                 if (execAndClear.size() == 1u) {
@@ -9039,6 +9056,76 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
                         + std::to_string(execAndClear.size())
                     );
                 }
+            }
+        }
+
+        auto resolveLrcClosure = [&](auto const& hits, std::string_view label) -> uintptr_t {
+            std::set<uintptr_t> candidates;
+            auto const          refs = collectXrefs(hits);
+            for (auto pc : refs) {
+                auto const [start, end] = img.funcBounds(pc);
+                if (end <= pc + 4u) continue;
+                // Try inline construction, then the cold initializer's jump back to the pass.
+                uintptr_t block = pc + 4u;
+                for (unsigned path = 0; path < 2u; ++path) {
+                    auto const [ins, count] = img.getInsns(block, std::min<size_t>(64u, (end - block) / 4u));
+                    uintptr_t resume        = 0;
+                    size_t    len           = 0;
+                    for (; len < count; ++len) {
+                        auto const at = block + len * 4u;
+                        // LDARB starts the next static guard; TBZ alone also occurs in allocation checks.
+                        if (ins[len] == kInsnRet || (ins[len] & 0xFFFFFC00u) == 0x08DFFC00u) break;
+                        auto const br = decBBl(ins[len], at);
+                        if (!br || br->isBl) continue;
+                        if (br->target >= start && br->target < end) resume = br->target;
+                        break;
+                    }
+                    auto found = closureExecutors(block, len, true);
+                    if (!found.empty()) {
+                        candidates.merge(found);
+                        break;
+                    }
+                    if (!resume) break;
+                    block = resume;
+                }
+            }
+            if (candidates.size() == 1u) return *candidates.begin();
+            out.notes.push_back(
+                std::string(label) + ": expected 1 closure executor, got " + std::to_string(candidates.size())
+            );
+            return 0;
+        };
+
+        out.lrcRenderCloudsVa  = resolveLrcClosure(hitsLrcRenderClouds, kStrLrcRenderClouds);
+        auto const skyLambdaVa = resolveLrcClosure(hitsLrcRenderSky, kStrLrcRenderSky);
+        if (skyLambdaVa != 0) {
+            auto const [start, end] = img.funcBounds(skyLambdaVa);
+            auto const [ins, count] = img.getInsns(skyLambdaVa, end > skyLambdaVa ? (end - skyLambdaVa) / 4u : 0u);
+            std::set<uintptr_t> targets;
+            // Only the tail call before the first RET has the four-argument sky ABI.
+            for (size_t i = 0; i < count && ins[i] != kInsnRet; ++i) {
+                auto const br = decBBl(ins[i], skyLambdaVa + i * 4u);
+                if (!br || br->isBl || (br->target >= start && br->target < end)) continue;
+                auto const target = img.resolveVeneer(br->target);
+                if (!img.isText(target) || img.isPltStub(target) || (target >= start && target < end)) continue;
+                for (size_t d = 1; d <= 4u && d <= i; ++d) {
+                    auto const w     = ins[i - d];
+                    auto const pair  = decLdpXSigned(w);
+                    auto const add   = decAddXSpImm(w);
+                    auto const op    = w & 0xFFC003E0u;
+                    bool const popSp = op == 0xA8C003E0u || op == 0x6CC003E0u; // LDP X/D pair, [SP], #imm
+                    if ((pair && pair->rt1 == 29u && pair->rt2 == 30u) || popSp || (add && add->rd == 31u)) {
+                        targets.insert(target);
+                        break;
+                    }
+                }
+            }
+            if (targets.size() == 1u) {
+                out.lrcRenderSkyVa = *targets.begin();
+            } else {
+                out.notes.push_back(
+                    "Render sky: expected 1 downstream tail target, got " + std::to_string(targets.size())
+                );
             }
         }
     }
@@ -10381,6 +10468,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(sceneClearPassCreateVa)                                                                                          \
     X(sceneClearPassExecuteVa)                                                                                         \
     X(bgfxSetViewClearVa)                                                                                              \
+    X(lrcRenderSkyVa)                                                                                                  \
+    X(lrcRenderCloudsVa)                                                                                               \
     X(vtableParticleEngine)                                                                                            \
     X(particleEngineClearVa)                                                                                           \
     X(vtableParticleSystemEngine)                                                                                      \
@@ -10741,7 +10830,8 @@ bool AndroidGameAnchors::hasExportFrameHooks() const noexcept {
 }
 
 bool AndroidGameAnchors::hasSolidSkyHooks() const noexcept {
-    return mcpeFound && sceneClearPassCreateVa != 0 && sceneClearPassExecuteVa != 0 && bgfxSetViewClearVa != 0;
+    return mcpeFound && sceneClearPassCreateVa != 0 && sceneClearPassExecuteVa != 0 && bgfxSetViewClearVa != 0
+        && lrcRenderSkyVa != 0 && lrcRenderCloudsVa != 0;
 }
 
 bool AndroidGameAnchors::hasParticleClearHooks() const noexcept {
@@ -11100,6 +11190,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"sceneClearPassCreate\": " << formatRvaHex(sceneClearPassCreateVa, loadBias) << ",\n";
     os << "    \"sceneClearPassExecute\": " << formatRvaHex(sceneClearPassExecuteVa, loadBias) << ",\n";
     os << "    \"bgfxSetViewClear\": " << formatRvaHex(bgfxSetViewClearVa, loadBias) << ",\n";
+    os << "    \"lrcRenderSky\": " << formatRvaHex(lrcRenderSkyVa, loadBias) << ",\n";
+    os << "    \"lrcRenderClouds\": " << formatRvaHex(lrcRenderCloudsVa, loadBias) << ",\n";
     os << "    \"particleEngineClear\": " << formatRvaHex(particleEngineClearVa, loadBias) << ",\n";
     os << "    \"particleSystemEngineClear\": " << formatRvaHex(particleSystemEngineClearVa, loadBias) << ",\n";
     os << "    \"renderChunkClearMeshData\": " << formatRvaHex(renderChunkClearMeshDataVa, loadBias) << ",\n";

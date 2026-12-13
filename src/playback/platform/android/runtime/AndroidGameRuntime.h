@@ -406,6 +406,8 @@ public:
     void onParticleEngineTick(void* engine, float deltaSeconds, bool paused);
     void*
     onSceneClearPassCreate(void* graph, void const* name, void* resource, void* colorClear, void* depthStencilClear);
+    void      onLrcRenderSky(void* arg0, void* arg1, void* arg2, void* arg3);
+    void      onLrcRenderClouds(void* closure);
     void onMcUpdateGraphics(void* mg, void const* ci, void const* timer);
     void onGameRendererRenderCurrentFrame(void* gr, float partialTick);
     void onClientInstanceOnTick(void* ci, int nTick = 0, int maxTick = 0);
@@ -692,7 +694,12 @@ private:
 
     std::mutex        mSolidSkyMutex;
     std::atomic<bool> mSolidSkyHooked{false};
+    std::atomic<bool> mSceneClearPassCreateHooked{false};
+    std::atomic<bool> mLrcRenderSkyHooked{false};
+    std::atomic<bool> mLrcRenderCloudsHooked{false};
     void*             mOrigSceneClearPassCreate{nullptr};
+    void*             mOrigLrcRenderSky{nullptr};
+    void*             mOrigLrcRenderClouds{nullptr};
 
     void        onBgfxGlSubmit(void* self, void* renderFrame, void* clearQuad, void* textBlitter);
     static void bgfxGlSubmitDetour(void* self, void* renderFrame, void* clearQuad, void* textBlitter);

@@ -72,6 +72,8 @@ using TheEndDimensionTickFn    = void (*)(void* dim);
 using ContainerIsStillValidFn  = bool (*)(void* ctrl);
 using ScreenViewRenderFn         = void (*)(void* screen, void* uiRenderContext);
 using ParticleEngineTickFn       = void (*)(void* engine, float deltaSeconds, bool paused);
+using LrcRenderSkyFn             = void (*)(void*, void*, void*, void*);
+using LrcRenderCloudsFn          = void (*)(void*);
 using SceneClearPassCreateFn =
     void* (*)(void* graph, void const* name, void* resource, void* colorClear, void* depthStencilClear);
 using BgfxGlSubmitFn                   = void (*)(void* self, void* renderFrame, void* clearQuad, void* textBlitter);
@@ -1067,6 +1069,12 @@ void* sceneClearPassCreateDetour(
     return AndroidGameRuntime::instance().onSceneClearPassCreate(graph, name, resource, colorClear, depthStencilClear);
 }
 
+void lrcRenderSkyDetour(void* arg0, void* arg1, void* arg2, void* arg3) {
+    AndroidGameRuntime::instance().onLrcRenderSky(arg0, arg1, arg2, arg3);
+}
+
+void lrcRenderCloudsDetour(void* closure) { AndroidGameRuntime::instance().onLrcRenderClouds(closure); }
+
 void mcUpdateGraphicsDetour(void* mg, void const* ci, void const* timer) {
     AndroidGameRuntime::instance().onMcUpdateGraphics(mg, ci, timer);
 }
@@ -1228,6 +1236,8 @@ struct AndroidGameRuntime::HookOwner {
     pl::memory::HookHandle                                                             screenViewRenderHook{};
     pl::memory::HookHandle                                                             particleEngineTickHook{};
     pl::memory::HookHandle                                                             sceneClearPassCreateHook{};
+    pl::memory::HookHandle                                                             lrcRenderSkyHook{};
+    pl::memory::HookHandle                                                             lrcRenderCloudsHook{};
     pl::memory::HookHandle                                                             bgfxGlSubmitHook{};
     pl::memory::HookHandle                                                             mcUpdateGraphicsHook{};
     pl::memory::HookHandle                                                             timerAdvanceTimeHook{};
@@ -1794,6 +1804,8 @@ void AndroidGameRuntime::shutdown() {
             clearOrigPtr(mOrigSsfLoadFromMemory);
             clearOrigPtr(mOrigExtractRenderTextObjects);
             clearOrigPtr(mOrigSceneClearPassCreate);
+            clearOrigPtr(mOrigLrcRenderSky);
+            clearOrigPtr(mOrigLrcRenderClouds);
             clearOrigPtr(mOrigMcUpdateGraphics);
             clearOrigPtr(mOrigTimerAdvanceTime);
             clearOrigPtr(mOrigClientInstanceOnTick);
@@ -4972,14 +4984,24 @@ void AndroidGameRuntime::onParticleEngineTick(void* engine, float deltaSeconds, 
 
 bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
     std::lock_guard lock(mSolidSkyMutex);
-    if (!enable) {
+    auto            resetHooks = [this] {
+        mSolidSkyHooked.store(false, std::memory_order_release);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
         if (mHookOwner) {
+            mHookOwner->lrcRenderCloudsHook.reset();
+            mHookOwner->lrcRenderSkyHook.reset();
             mHookOwner->sceneClearPassCreateHook.reset();
         }
 #endif
+        clearOrigPtr(mOrigLrcRenderClouds);
+        clearOrigPtr(mOrigLrcRenderSky);
         clearOrigPtr(mOrigSceneClearPassCreate);
-        mSolidSkyHooked.store(false, std::memory_order_release);
+        mLrcRenderCloudsHooked.store(false, std::memory_order_release);
+        mLrcRenderSkyHooked.store(false, std::memory_order_release);
+        mSceneClearPassCreateHooked.store(false, std::memory_order_release);
+    };
+    if (!enable) {
+        resetHooks();
         return true;
     }
 
@@ -5008,12 +5030,32 @@ bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
             reinterpret_cast<pl::memory::FuncPtr>(&sceneClearPassCreateDetour),
             mOrigSceneClearPassCreate,
             mHookOwner->sceneClearPassCreateHook,
-            mSolidSkyHooked,
+            mSceneClearPassCreateHooked,
             "SceneClearPass::create"
+        )
+        && installDetour(
+            anchorsCopy.lrcRenderSkyVa,
+            anchorsCopy,
+            reinterpret_cast<pl::memory::FuncPtr>(&lrcRenderSkyDetour),
+            mOrigLrcRenderSky,
+            mHookOwner->lrcRenderSkyHook,
+            mLrcRenderSkyHooked,
+            "LevelRendererCamera::renderSky"
+        )
+        && installDetour(
+            anchorsCopy.lrcRenderCloudsVa,
+            anchorsCopy,
+            reinterpret_cast<pl::memory::FuncPtr>(&lrcRenderCloudsDetour),
+            mOrigLrcRenderClouds,
+            mHookOwner->lrcRenderCloudsHook,
+            mLrcRenderCloudsHooked,
+            "LevelRendererCamera::renderClouds"
         )) {
-        ports::logInfo("AndroidGameRuntime: hooked SceneClearPass::create for solid sky");
+        mSolidSkyHooked.store(true, std::memory_order_release);
+        ports::logInfo("AndroidGameRuntime: hooked SceneClearPass::create, renderSky and renderClouds for solid sky");
         return true;
     }
+    resetHooks();
     return false;
 #else
     ports::logWarn("AndroidGameRuntime: solid sky hook unavailable without preloader hook backend");
@@ -5047,6 +5089,26 @@ void* AndroidGameRuntime::onSceneClearPassCreate(
 
     auto orig = reinterpret_cast<SceneClearPassCreateFn>(loadOrigPtr(mOrigSceneClearPassCreate));
     return orig ? orig(graph, name, resource, colorClear, depthStencilClear) : nullptr;
+}
+
+void AndroidGameRuntime::onLrcRenderSky(void* arg0, void* arg1, void* arg2, void* arg3) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+    if (!mStopping.load(std::memory_order_acquire) && visuals::isReplayWorldEnvActive()
+        && visuals::isReplaySolidSkyEnabled()) {
+        return;
+    }
+    auto orig = reinterpret_cast<LrcRenderSkyFn>(loadOrigPtr(mOrigLrcRenderSky));
+    if (orig) orig(arg0, arg1, arg2, arg3);
+}
+
+void AndroidGameRuntime::onLrcRenderClouds(void* closure) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+    if (!mStopping.load(std::memory_order_acquire) && visuals::isReplayWorldEnvActive()
+        && visuals::isReplaySolidSkyEnabled()) {
+        return;
+    }
+    auto orig = reinterpret_cast<LrcRenderCloudsFn>(loadOrigPtr(mOrigLrcRenderClouds));
+    if (orig) orig(closure);
 }
 
 bool AndroidGameRuntime::configureExportRenderSize(uint32_t width, uint32_t height) {
