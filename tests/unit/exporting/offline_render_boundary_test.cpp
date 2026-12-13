@@ -72,8 +72,9 @@ public:
 
 class FakeFrameCapture final : public visuals::IExportFrameCapture {
 public:
-    [[nodiscard]] bool openExportCapture(uint32_t capacity, uint32_t, std::optional<uint32_t>) override {
+    [[nodiscard]] bool openExportCapture(uint32_t capacity, uint32_t downsample, std::optional<uint32_t>) override {
         ++openCalls;
+        openDownsample = downsample;
         if (!openResult) return false;
         openCapacity        = capacity;
         captureStatus.state = visuals::FrameTapState::Active;
@@ -108,6 +109,7 @@ public:
     int                                 collectCalls{};
     int                                 pollCalls{};
     uint32_t                            openCapacity{};
+    uint32_t                            openDownsample{};
     bool                                armResult{true};
     std::optional<visuals::FrameTicket> armedTicket;
     std::deque<visuals::CapturedFrame>  readyFrames;
@@ -228,6 +230,27 @@ TEST(OfflineRenderBoundaryTest, OpenFailsWhenExecutorOpenFails) {
     EXPECT_EQ(harness.capture.openCalls, 0);
     EXPECT_EQ(harness.session.beginTimelineCalls, 0);
     EXPECT_EQ(harness.boundary->status().state, OfflineRenderBoundaryState::Closed);
+}
+
+TEST(OfflineRenderBoundaryTest, OpenPassesSsaaDownsampleOnlyWhenRenderSizeChanged) {
+    ExportSettings settings;
+    settings.ssaa = 2;
+
+    Harness unchanged;
+    unchanged.build(settings, {});
+    unchanged.executor->executorStatus.renderSizeChanged = false;
+
+    EXPECT_TRUE(unchanged.boundary->open(4, settings, {}));
+    EXPECT_EQ(unchanged.capture.openCalls, 1);
+    EXPECT_EQ(unchanged.capture.openDownsample, 1u);
+
+    Harness changed;
+    changed.build(settings, {});
+    changed.executor->executorStatus.renderSizeChanged = true;
+
+    EXPECT_TRUE(changed.boundary->open(4, settings, {}));
+    EXPECT_EQ(changed.capture.openCalls, 1);
+    EXPECT_EQ(changed.capture.openDownsample, 2u);
 }
 
 TEST(OfflineRenderBoundaryTest, OpenBeginsExportTimelineAndEndsItOnClose) {

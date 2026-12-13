@@ -97,7 +97,11 @@ bool OfflineRenderBoundary::open(
             static_cast<uint32_t>(project.skyColor)
         );
     }
-    if (!frameCapture->openExportCapture(capacity, settings.ssaa, alphaKey)) {
+    // Downsample only when the executor actually rendered at the supersampled size. Otherwise the
+    // capture would shrink a 1x frame and the encoder would scale it back up.
+    uint32_t const captureDownsample =
+        mExecutor->status().renderSizeChanged ? std::max<uint32_t>(settings.ssaa, 1u) : 1u;
+    if (!frameCapture->openExportCapture(capacity, captureDownsample, alphaKey)) {
         frameCapture->closeExportCapture();
         if (mKeyframes) mKeyframes->reset();
         mExecutor->close();
