@@ -527,6 +527,19 @@ struct AndroidGameAnchors {
     int32_t   bgfxRenderFrameResolutionOff = -1;
     int32_t   bgfxRenderFrameWidthOff      = -1;
     int32_t   bgfxRenderFrameHeightOff     = -1;
+    int32_t   bgfxRenderFrameFlagsOff      = -1;
+    uintptr_t bgfxGlUpdateResolutionVa     = 0;
+    uintptr_t bgfxGlContextResizeVa        = 0;
+    int32_t   bgfxGlBackBufferFboOff       = -1;
+    int32_t   bgfxGlMsaaBackBufferFboOff   = -1;
+
+    int       mgSetRenderingSizeSlot = -1;
+    uintptr_t mgSetRenderingSizeVa   = 0;
+    int       ciGetViewportInfoSlot  = -1;
+    uintptr_t ciGetViewportInfoVa    = 0;
+    int       ciSetViewportInfoSlot  = -1;
+    uintptr_t ciSetViewportInfoVa    = 0;
+    int32_t   ciViewportInfoOff      = -1;
 
     // Diagnostics
     std::vector<std::string> errors;
@@ -554,6 +567,8 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool        hasSubChunkDirectHooks() const noexcept;
     [[nodiscard]] bool        hasResourcePackRepoHooks() const noexcept;
     [[nodiscard]] bool        bgfxExportResizeReady() const noexcept;
+    [[nodiscard]] bool        bgfxOffscreenExportReady() const noexcept;
+    [[nodiscard]] bool        exportViewportReady() const noexcept;
     [[nodiscard]] std::string toJson() const;
     [[nodiscard]] std::string summaryString() const;
 };

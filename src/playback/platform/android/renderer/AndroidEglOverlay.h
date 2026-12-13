@@ -68,6 +68,12 @@ public:
     // Swap-detour only: the EGL context must already be current. Reads the default framebuffer before overlay UI.
     bool readFramebufferForExport(uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba);
 
+    // Render-thread helpers for offscreen export rendering.
+    [[nodiscard]] uint32_t acquireExportOffscreenFbo(int width, int height);
+    void                   presentExportOffscreenFboToDefault();
+    void                   releaseExportOffscreenFbo();
+    [[nodiscard]] int      maxRenderTargetSize() const noexcept;
+
     void onActivityPause();
     void onActivityResume();
 
@@ -99,6 +105,7 @@ private:
     void                renderImGuiFrame(int width, int height, bool seekFrozen);
     void                captureFrozenGameFrame(int width, int height);
     void                clearFrozenGameFrame(bool deleteGlObject);
+    void                clearExportOffscreenFbo(bool deleteGlObjects);
     [[nodiscard]] float resolveDisplayDensity(int width, int height) noexcept;
     void                refreshAndroidWindowMetrics(int width, int height) noexcept;
     void                serviceCaptureRequest(int width, int height, bool beforeUiStage);
@@ -116,6 +123,7 @@ private:
     std::atomic<int>                        mNativeWindowHeight{0};
     std::atomic<int>                        mSurfaceWidth{0};
     std::atomic<int>                        mSurfaceHeight{0};
+    std::atomic<int>                        mMaxRenderTargetSize{0};
     std::atomic<int>      mActiveDetourDepth{0};
     void*                 mOrigEglSwapBuffers{nullptr};
 
@@ -138,6 +146,11 @@ private:
     int                                   mFrozenGameW{};
     int                                   mFrozenGameH{};
     bool                                  mHasFrozenGameFrame{false};
+    unsigned int                          mExportOffscreenFbo{0};
+    unsigned int                          mExportOffscreenColorTex{0};
+    unsigned int                          mExportOffscreenDepthRbo{0};
+    int                                   mExportOffscreenW{0};
+    int                                   mExportOffscreenH{0};
     bool                                  mSoftKeyboardShown{false};
     std::chrono::steady_clock::time_point mLastFrameTime{};
     ImGuiStyle                            mBaseStyle{};

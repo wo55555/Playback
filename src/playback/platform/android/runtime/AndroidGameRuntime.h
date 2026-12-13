@@ -703,12 +703,30 @@ private:
 
     void        onBgfxGlSubmit(void* self, void* renderFrame, void* clearQuad, void* textBlitter);
     static void bgfxGlSubmitDetour(void* self, void* renderFrame, void* clearQuad, void* textBlitter);
+    void        onBgfxGlContextResize(void* glctx, uint32_t w, uint32_t h, uint32_t flags);
+    static void bgfxGlContextResizeDetour(void* glctx, uint32_t w, uint32_t h, uint32_t flags);
+    void        applyExportViewport(void* ci, uint32_t width, uint32_t height);
+
+    struct AndroidViewportInfo {
+        float sizeX, sizeY, offsetX, offsetY, minDepth, maxDepth;
+    };
+    static_assert(sizeof(AndroidViewportInfo) == 24);
+    AndroidViewportInfo mSavedExportViewport{};
+    int                 mExportRestoreWidth{0};
+    int                 mExportRestoreHeight{0};
+    bool                mExportViewportSaved{false};
 
     std::mutex            mBgfxResizeMutex;
     std::atomic<bool>     mBgfxResizeHooked{false};
+    std::atomic<bool>     mBgfxGlContextResizeHooked{false};
+    std::atomic<bool>     mSuppressGlContextResize{false};
+    std::atomic<bool>     mExportRenderRestorePending{false};
+    std::atomic<uint32_t> mExportRestoreSuppressFrames{0};
+    std::atomic<bool>     mExportFboWarned{false};
     std::atomic<uint32_t> mExportRenderWidth{0};
     std::atomic<uint32_t> mExportRenderHeight{0};
     void*                 mOrigBgfxGlSubmit{nullptr};
+    void*                 mOrigBgfxGlContextResize{nullptr};
 
     struct SavedExportThrottling {
         bool    saved{false};

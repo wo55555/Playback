@@ -431,10 +431,11 @@ public:
         sources.setSubjectThirdPerson = [](bool thirdPerson) {
             AndroidGameRuntime::instance().setThirdPerson(thirdPerson);
         };
-        // Do not wire configureRenderSize/restoreRenderSize to configureExportRenderSize:
-        // RendererContextGL::submit -> GlContext::resize destroys/recreates the real ANativeWindow
-        // EGLSurface and causes black frames. Android captures the native EGL surface and
-        // FrameWriterUtils scales to the target resolution.
+        // Export offscreen while keeping the preview and touch coordinates at native size.
+        sources.configureRenderSize = [](uint32_t width, uint32_t height) {
+            return AndroidGameRuntime::instance().configureExportRenderSize(width, height);
+        };
+        sources.restoreRenderSize      = [] { AndroidGameRuntime::instance().restoreExportRenderSize(); };
         auto driverPlatform = playback::exporting::makeSoftwareExportDriverPlatformPort(std::move(sources));
         driverPlatform.exportBegin     = playback::audio::exportcap::exportBegin;
         driverPlatform.finalizeSidecar = playback::audio::exportcap::finalizeSidecar;

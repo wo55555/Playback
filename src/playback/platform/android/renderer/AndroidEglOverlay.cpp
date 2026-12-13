@@ -567,7 +567,7 @@ void flipRowsVerticalInPlace(uint8_t* rgba, int width, int height) {
     }
 }
 
-[[nodiscard]] bool readDefaultFramebufferRgba(int width, int height, std::vector<uint8_t>& outRgba) {
+[[nodiscard]] bool readFramebufferRgba(GLuint fbo, int width, int height, std::vector<uint8_t>& outRgba) {
 #if defined(__ANDROID__)
     if (width <= 0 || height <= 0) return false;
     size_t const bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
@@ -578,8 +578,8 @@ void flipRowsVerticalInPlace(uint8_t* rgba, int width, int height) {
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
     glGetIntegerv(GL_PACK_ALIGNMENT, &prevAlign);
 
-    if (prevReadFbo != 0) {
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    if (static_cast<GLint>(fbo) != prevReadFbo) {
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
     }
     if (prevAlign > 4) {
         glPixelStorei(GL_PACK_ALIGNMENT, 4);
@@ -590,18 +590,23 @@ void flipRowsVerticalInPlace(uint8_t* rgba, int width, int height) {
     if (prevAlign > 4) {
         glPixelStorei(GL_PACK_ALIGNMENT, prevAlign);
     }
-    if (prevReadFbo != 0) {
+    if (static_cast<GLint>(fbo) != prevReadFbo) {
         glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
     }
 
     flipRowsVerticalInPlace(outRgba.data(), width, height);
     return true;
 #else
+    (void)fbo;
     (void)width;
     (void)height;
     (void)outRgba;
     return false;
 #endif
+}
+
+[[nodiscard]] bool readDefaultFramebufferRgba(int width, int height, std::vector<uint8_t>& outRgba) {
+    return readFramebufferRgba(0, width, height, outRgba);
 }
 
 [[nodiscard]] uint64_t monotonicNowMs() noexcept {
@@ -750,6 +755,7 @@ void AndroidEglOverlay::shutdownImGui() {
 #endif
 
     clearFrozenGameFrame(onBoundGlCtx);
+    clearExportOffscreenFbo(onBoundGlCtx);
     clearThumbnailTextures(onBoundGlCtx);
     mThumbnailLoader.reset();
 
@@ -786,6 +792,7 @@ void AndroidEglOverlay::shutdownImGui() {
     mCachedDensityWidth    = 0;
     mCachedDensityHeight   = 0;
     mDensityRetryCountdown = 0;
+    mMaxRenderTargetSize.store(0, std::memory_order_relaxed);
 }
 
 bool AndroidEglOverlay::isHooked() const noexcept { return mHooked.load(std::memory_order_acquire); }
@@ -816,12 +823,22 @@ void AndroidEglOverlay::setSeekFreezeCaptureArmed(bool armed) noexcept {
 }
 
 bool AndroidEglOverlay::readFramebufferForExport(uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba) {
-    int const width  = mSurfaceWidth.load(std::memory_order_relaxed);
-    int const height = mSurfaceHeight.load(std::memory_order_relaxed);
-    if (!readDefaultFramebufferRgba(width, height, rgba)) return false;
+    unsigned int fbo    = 0;
+    int          width  = mSurfaceWidth.load(std::memory_order_relaxed);
+    int          height = mSurfaceHeight.load(std::memory_order_relaxed);
+    if (mExportOffscreenFbo != 0 && mExportOffscreenW > 0 && mExportOffscreenH > 0) {
+        fbo    = mExportOffscreenFbo;
+        width  = mExportOffscreenW;
+        height = mExportOffscreenH;
+    }
+    if (!readFramebufferRgba(fbo, width, height, rgba)) return false;
     w = static_cast<uint32_t>(width);
     h = static_cast<uint32_t>(height);
     return true;
+}
+
+int AndroidEglOverlay::maxRenderTargetSize() const noexcept {
+    return mMaxRenderTargetSize.load(std::memory_order_relaxed);
 }
 
 int AndroidEglOverlay::surfaceWidth() const noexcept { return mSurfaceWidth.load(std::memory_order_relaxed); }
@@ -1102,6 +1119,139 @@ void AndroidEglOverlay::clearThumbnailTextures(bool deleteGlObjects) {
 #endif
     mThumbnailTextures.clear();
 }
+
+void AndroidEglOverlay::clearExportOffscreenFbo(bool deleteGlObjects) {
+#if defined(__ANDROID__)
+    if (deleteGlObjects) {
+        if (mExportOffscreenFbo != 0) {
+            glDeleteFramebuffers(1, &mExportOffscreenFbo);
+        }
+        if (mExportOffscreenColorTex != 0) {
+            glDeleteTextures(1, &mExportOffscreenColorTex);
+        }
+        if (mExportOffscreenDepthRbo != 0) {
+            glDeleteRenderbuffers(1, &mExportOffscreenDepthRbo);
+        }
+    }
+#else
+    (void)deleteGlObjects;
+#endif
+    mExportOffscreenFbo      = 0;
+    mExportOffscreenColorTex = 0;
+    mExportOffscreenDepthRbo = 0;
+    mExportOffscreenW        = 0;
+    mExportOffscreenH        = 0;
+}
+
+uint32_t AndroidEglOverlay::acquireExportOffscreenFbo(int width, int height) {
+#if defined(__ANDROID__)
+    if (width <= 0 || height <= 0) return 0;
+    int const maxSize = mMaxRenderTargetSize.load(std::memory_order_relaxed);
+    if (maxSize > 0 && (width > maxSize || height > maxSize)) return 0;
+    if (mExportOffscreenFbo != 0 && mExportOffscreenW == width && mExportOffscreenH == height) {
+        return mExportOffscreenFbo;
+    }
+
+    GLint prevDrawFbo      = 0;
+    GLint prevReadFbo      = 0;
+    GLint prevTex          = 0;
+    GLint prevRbo          = 0;
+    GLint prevUnpackBuffer = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &prevRbo);
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prevUnpackBuffer);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+
+    clearExportOffscreenFbo(true);
+
+    glGenFramebuffers(1, &mExportOffscreenFbo);
+    glGenTextures(1, &mExportOffscreenColorTex);
+    glGenRenderbuffers(1, &mExportOffscreenDepthRbo);
+    if (mExportOffscreenFbo == 0 || mExportOffscreenColorTex == 0 || mExportOffscreenDepthRbo == 0) {
+        clearExportOffscreenFbo(true);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+        glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(prevRbo));
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(prevUnpackBuffer));
+        return 0;
+    }
+
+    glBindTexture(GL_TEXTURE_2D, mExportOffscreenColorTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+
+    glBindRenderbuffer(GL_RENDERBUFFER, mExportOffscreenDepthRbo);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, width, height);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, mExportOffscreenFbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, mExportOffscreenColorTex, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, mExportOffscreenDepthRbo);
+
+    GLenum const status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
+    glBindRenderbuffer(GL_RENDERBUFFER, static_cast<GLuint>(prevRbo));
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(prevUnpackBuffer));
+
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+        clearExportOffscreenFbo(true);
+        return 0;
+    }
+    mExportOffscreenW = width;
+    mExportOffscreenH = height;
+    return mExportOffscreenFbo;
+#else
+    (void)width;
+    (void)height;
+    return 0;
+#endif
+}
+
+void AndroidEglOverlay::presentExportOffscreenFboToDefault() {
+#if defined(__ANDROID__)
+    if (mExportOffscreenFbo == 0) return;
+    int const surfaceW = mSurfaceWidth.load(std::memory_order_relaxed);
+    int const surfaceH = mSurfaceHeight.load(std::memory_order_relaxed);
+    if (surfaceW <= 0 || surfaceH <= 0 || mExportOffscreenW <= 0 || mExportOffscreenH <= 0) return;
+
+    GLint     prevReadFbo = 0;
+    GLint     prevDrawFbo = 0;
+    GLboolean prevScissor = glIsEnabled(GL_SCISSOR_TEST);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prevDrawFbo);
+
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, mExportOffscreenFbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(
+        0,
+        0,
+        mExportOffscreenW,
+        mExportOffscreenH,
+        0,
+        0,
+        surfaceW,
+        surfaceH,
+        GL_COLOR_BUFFER_BIT,
+        GL_LINEAR
+    );
+
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prevDrawFbo));
+    if (prevScissor == GL_TRUE) {
+        glEnable(GL_SCISSOR_TEST);
+    }
+#endif
+}
+
+void AndroidEglOverlay::releaseExportOffscreenFbo() { clearExportOffscreenFbo(true); }
 
 void AndroidEglOverlay::clearFrozenGameFrame(bool deleteGlObject) {
 #if defined(__ANDROID__)
@@ -1499,6 +1649,7 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
         if (mImguiInitialized && currentCtx != mBoundEglContext) {
             ports::logInfo("AndroidEglOverlay: EGLContext changed; reinitializing ImGui OpenGL3 backend");
             clearFrozenGameFrame(false);
+            clearExportOffscreenFbo(false);
             clearThumbnailTextures(false);
             mThumbnailLoader.reset();
             if (mImguiContext) {
@@ -1516,6 +1667,18 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
             } else {
                 mBoundEglContext  = EGL_NO_CONTEXT;
                 mImguiInitialized = false;
+            }
+        }
+
+        bool const contextRebound = (currentCtx != mBoundEglContext);
+        if (contextRebound || mMaxRenderTargetSize.load(std::memory_order_relaxed) <= 0) {
+            GLint maxTex = 0;
+            GLint maxRbo = 0;
+            glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTex);
+            glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &maxRbo);
+            int const limit = std::min(maxTex, maxRbo);
+            if (limit > 0) {
+                mMaxRenderTargetSize.store(limit, std::memory_order_relaxed);
             }
         }
 

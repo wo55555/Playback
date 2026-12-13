@@ -3098,7 +3098,7 @@ struct RprSlotInfo {
 findResolutionWidthOffset(uint32_t const* ins, size_t startIdx, size_t endIdx, uint8_t resReg) noexcept {
     if (resReg >= 31u) return std::nullopt;
     constexpr int32_t kMaxOffW  = 0x80;
-    constexpr size_t  kNumSlots = static_cast<size_t>(kMaxOffW / 4 + 2); // 0..0x84
+    constexpr size_t  kNumSlots = static_cast<size_t>(kMaxOffW / 4 + 3);
 
     std::array<int, kNumSlots> firstLdr{};
     std::array<int, kNumSlots> firstLdp{};
@@ -3112,7 +3112,7 @@ findResolutionWidthOffset(uint32_t const* ins, size_t startIdx, size_t endIdx, u
         if (auto const br = decBrBlr(w); br && !br->isBlr) break;
 
         if (auto const ld = decLdrWUimm(w);
-            ld && ld->rn < 31u && ((resRegs >> ld->rn) & 1u) != 0u && ld->off >= 0 && ld->off <= kMaxOffW + 4) {
+            ld && ld->rn < 31u && ((resRegs >> ld->rn) & 1u) != 0u && ld->off >= 0 && ld->off <= kMaxOffW + 8) {
             size_t const idx = static_cast<size_t>(ld->off / 4);
             if (firstLdr[idx] < 0) firstLdr[idx] = static_cast<int>(k);
         } else if (auto const ldp = decLdpWSigned(w); ldp && ldp->rn < 31u && ((resRegs >> ldp->rn) & 1u) != 0u
@@ -3137,6 +3137,8 @@ findResolutionWidthOffset(uint32_t const* ins, size_t startIdx, size_t endIdx, u
     for (size_t i = 0u; i + 1u < kNumSlots; ++i) {
         int32_t const offW = static_cast<int32_t>(i * 4u);
         if (offW > kMaxOffW) break;
+        // Flags follow height, either loaded separately or as the second half of a pair.
+        if (firstLdr[i + 2] < 0 && firstLdp[i + 1] < 0) continue;
         if (firstLdr[i] >= 0 && firstLdr[i + 1u] >= 0) {
             consider(offW, std::max(firstLdr[i], firstLdr[i + 1u]));
         }
@@ -3159,16 +3161,50 @@ struct BgfxResolutionOffsets {
     int32_t resolutionOff = -1;
     int32_t widthOff      = -1;
     int32_t heightOff     = -1;
+    int32_t flagsOff      = -1;
 };
 
 [[nodiscard]] std::optional<BgfxResolutionOffsets>
 extractBgfxRenderFrameResolution(RuntimeImage const& img, uintptr_t submitVa) noexcept {
-    auto const [ins, cnt] = img.getInsns(submitVa, 256u);
+    auto const [bytes, ins, cnt] = img.getFuncInsns(submitVa, 256u);
     if (!ins || cnt == 0u) return std::nullopt;
 
     uint32_t rfRegs = uint32_t{1} << 1u; // x1 = RenderFrame*
-    for (size_t i = 0u; i < cnt && rfRegs != 0u; ++i) {
+    int32_t  spill  = -1;
+    for (size_t i = 0u; i < cnt && (rfRegs != 0u || spill >= 0); ++i) {
         uint32_t const w = ins[i];
+        if (auto st = decStrXUimm(w); st && st->rn == 31) {
+            if (rfRegs & (1u << st->rt)) spill = st->off;
+            else if (spill == st->off) spill = -1;
+        }
+        if (auto ld = decLdrXUimm(w); ld && ld->rn == 31 && ld->off == spill && ld->rt < 31) {
+            rfRegs |= 1u << ld->rt;
+            continue;
+        }
+        // Large frame offsets can be materialized with MOVZ/MOVK before the register ADD.
+        if ((w & 0xffe0fc00u) == 0x8b000000u && (rfRegs & (1u << ((w >> 5) & 31u)))) {
+            uint32_t const reg  = (w >> 16) & 31u;
+            uint32_t       high = 0;
+            for (size_t j = i; j > 0 && i - j < 40;) {
+                uint32_t const part = ins[--j];
+                if ((part & 0xfff0001fu) == (0x72a00000u | reg) && !high) {
+                    high = ((part >> 5) & 0x7fffu) << 16;
+                    continue;
+                }
+                if (auto lo = decMovzW(part); lo && lo->rd == reg && high) {
+                    if (auto width = findResolutionWidthOffset(ins, i + 1, std::min(cnt, i + 128), w & 31u)) {
+                        return BgfxResolutionOffsets{
+                            static_cast<int32_t>(high | lo->imm16),
+                            *width,
+                            *width + 4,
+                            *width + 8
+                        };
+                    }
+                    break;
+                }
+                if (overwrittenGpRegMask(part) & (1u << reg)) break;
+            }
+        }
         if (auto const addHi = decAddXUimmLsl12(w);
             addHi && addHi->imm > 0 && addHi->rd < 31u && addHi->rn < 31u && ((rfRegs >> addHi->rn) & 1u) != 0u) {
             uint8_t const xTmp     = addHi->rd;
@@ -3184,7 +3220,7 @@ extractBgfxRenderFrameResolution(RuntimeImage const& img, uintptr_t submitVa) no
                     );
                     size_t const resWinEnd = std::min(cnt, j + 128u);
                     if (auto const offW = findResolutionWidthOffset(ins, j + 1u, resWinEnd, addLo->rd)) {
-                        return BgfxResolutionOffsets{baseOff, *offW, *offW + 4};
+                        return BgfxResolutionOffsets{baseOff, *offW, *offW + 4, *offW + 8};
                     }
                 }
                 if ((overwrittenGpRegMask(wLo) & (uint32_t{1} << xTmp)) != 0u) break;
@@ -3193,6 +3229,117 @@ extractBgfxRenderFrameResolution(RuntimeImage const& img, uintptr_t submitVa) no
         rfRegs = updateTrackedRegMask(rfRegs, w);
     }
     return std::nullopt;
+}
+
+struct GlResize {
+    uintptr_t resize = 0;
+    int32_t   fbo    = -1;
+    int32_t   msaa   = -1;
+};
+
+std::optional<GlResize> extractGlResize(RuntimeImage const& img, uintptr_t update) {
+    auto const [bytes, code, n] = img.getFuncInsns(update, 160);
+    GlResize result;
+    for (size_t i = 0; i + 4 < n; ++i) {
+        auto const a = decLdrWUimm(code[i]);
+        auto const b = decLdrWUimm(code[i + 1]);
+        if (!a || !b || a->rn != b->rn || b->off != a->off + 4 || a->rt == b->rt) continue;
+        size_t cmp = i + 2;
+        if (auto addr = decAddXUimm(code[cmp]); addr && addr->rn == b->rn && addr->imm == b->off) ++cmp;
+        if (cmp + 2 >= n || code[cmp] != (0x6b00001fu | (uint32_t(b->rt) << 16) | (uint32_t(a->rt) << 5))
+            || (code[cmp + 1] & 0xff00001fu) != 0x54000000u || (code[cmp + 2] & 0xff00001fu) != (0x34000000u | b->rt))
+            continue;
+        for (size_t j = i; j > 0;) {
+            auto const hi = decAddXUimmLsl12(code[--j]);
+            if (!hi || hi->rd != a->rn || hi->rn != 0) continue;
+            if (result.fbo >= 0) return std::nullopt;
+            result.fbo  = (hi->imm << 12) + a->off;
+            result.msaa = (hi->imm << 12) + b->off;
+            break;
+        }
+    }
+    if (result.fbo < 0) return std::nullopt;
+    // The initialized path computes the sample count immediately after resizing.
+    for (size_t i = 4; i + 3 < n; ++i) {
+        auto const call = decBBl(code[i], update + i * 4);
+        if (!call || !call->isBl || !img.isText(call->target) || (code[i - 4] & 0xffe0fc1fu) != 0x8b000000u) continue;
+        auto const flags = decMovWReg(code[i - 1]);
+        if (!flags || flags->dst != 3 || (code[i + 1] & ~31u) != 0x528000e0u || (code[i + 2] & ~31u) != 0x52800020u)
+            continue;
+        if ((code[i + 3] & ~31u) != (0x6a401000u | (uint32_t(flags->src) << 16) | ((code[i + 1] & 31u) << 5))) continue;
+        if (result.resize) return std::nullopt;
+        result.resize = call->target;
+    }
+    if (!result.resize) return std::nullopt;
+    return result;
+}
+
+void resolveGlExport(RuntimeImage const& img, AndroidGameAnchors& out, std::vector<uintptr_t> const& slots) {
+    std::vector<std::tuple<int, BgfxResolutionOffsets, uintptr_t, GlResize>> matches;
+    for (size_t s = 0; s < slots.size(); ++s) {
+        auto const res = extractBgfxRenderFrameResolution(img, slots[s]);
+        if (!res) continue;
+        auto const [bytes, code, n] = img.getFuncInsns(slots[s], 384);
+        for (size_t i = 0; i < n; ++i) {
+            auto const call = decBBl(code[i], slots[s] + i * 4);
+            if (!call || !call->isBl || !img.isText(call->target)) continue;
+            if (auto gl = extractGlResize(img, call->target))
+                matches.emplace_back(static_cast<int>(s), *res, call->target, *gl);
+        }
+    }
+    if (matches.size() != 1) {
+        if (!slots.empty())
+            out.notes.push_back(
+                "RendererContextGL::submit: expected one resolution and resize chain, got "
+                + std::to_string(matches.size())
+            );
+        return;
+    }
+    auto const& [slot, res, update, gl] = matches.front();
+    out.bgfxGlSubmitSlot                = slot;
+    out.bgfxGlSubmitVa                  = slots[slot];
+    out.bgfxRenderFrameResolutionOff    = res.resolutionOff;
+    out.bgfxRenderFrameWidthOff         = res.widthOff;
+    out.bgfxRenderFrameHeightOff        = res.heightOff;
+    out.bgfxRenderFrameFlagsOff         = res.flagsOff;
+    out.bgfxGlUpdateResolutionVa        = update;
+    out.bgfxGlContextResizeVa           = gl.resize;
+    out.bgfxGlBackBufferFboOff          = gl.fbo;
+    out.bgfxGlMsaaBackBufferFboOff      = gl.msaa;
+}
+
+void resolveViewport(RuntimeImage const& img, AndroidGameAnchors& out, std::vector<uintptr_t> const& slots) {
+    int     found  = -1;
+    int32_t offset = -1;
+    for (size_t s = 0; s + 1 < std::min<size_t>(slots.size(), 256); ++s) {
+        auto const [getter, n] = img.getInsns(slots[s], 2);
+        if (n != 2 || getter[1] != kInsnRet) continue;
+        auto const add = decAddXUimm(getter[0]);
+        if (!add || add->rn || add->rd || !add->imm) continue;
+        auto const [setter, m] = img.getInsns(slots[s + 1], 11);
+        if (m != 11 || setter[10] != kInsnRet) continue;
+        // Four scalar coordinates followed by the final eight bytes.
+        bool copy = true;
+        for (int i = 0; i <= 4; ++i) {
+            auto const ld = i == 4 ? decLdrXUimm(setter[i * 2]) : decLdrSUimm(setter[i * 2]);
+            auto const st = i == 4 ? decStrXUimm(setter[i * 2 + 1]) : decStrSUimm(setter[i * 2 + 1]);
+            if (!ld || !st || ld->rn != 1 || st->rn || ld->rt != st->rt || ld->off != 4 * i
+                || st->off != add->imm + 4 * i) {
+                copy = false;
+                break;
+            }
+        }
+        if (!copy) continue;
+        if (found >= 0) return;
+        found  = static_cast<int>(s);
+        offset = add->imm;
+    }
+    if (found < 0) return;
+    out.ciGetViewportInfoSlot = found;
+    out.ciGetViewportInfoVa   = slots[found];
+    out.ciSetViewportInfoSlot = found + 1;
+    out.ciSetViewportInfoVa   = slots[found + 1];
+    out.ciViewportInfoOff     = offset;
 }
 
 // Recover the virtual displacement from the load feeding a BR/BLR (including tail calls).
@@ -4277,6 +4424,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         {"ZN16InGamePlayScreen5_pickEfE3$_0",                  32u },
         {"BlockActorDataPacket",                               512u},
         {"UpdateSubChunkBlocksPacket",                         512u},
+        {"MinecraftGame16setRenderingSizeEii",                 32u },
     };
     bool const needIgpsSubstr = hitsIgpsRender.empty();
     if (needIgpsSubstr) {
@@ -4301,7 +4449,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             || hit.second.find("R11BlockSource") == std::string::npos;
     });
     if (needIgpsSubstr) {
-        for (auto const& [va, txt] : substrResults[8]) {
+        for (auto const& [va, txt] : substrResults.back()) {
             (void)txt;
             hitsIgpsRender.push_back(va);
         }
@@ -4319,6 +4467,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     appendZtsQueries(pickHits);
     appendZtsQueries(blockHits);
     appendZtsQueries(updateHits);
+    appendZtsQueries(substrResults[8]);
     RodataExactCache const lambdaExactCache = img.findRodataCstrExactBatch(lambdaZtsQueries);
 
     auto collectLambdaVtablesFromHits = [&](std::vector<std::pair<uintptr_t, std::string>> const& hits) {
@@ -4418,6 +4567,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     appendVec(hitsNoBlockSource);
     auto const pickVts = collectLambdaVtablesFromHits(pickHits);
     appendVec(pickVts);
+    auto const sizeVts = collectLambdaVtablesFromHits(substrResults[8]);
+    appendVec(sizeVts);
     std::vector<uintptr_t> popEventVts;
     for (auto const& cand : img.resolvePrimaryVtable(kPopEventZts, &exactCache)) {
         popEventVts.push_back(cand.vtable);
@@ -4549,6 +4700,20 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
         return std::vector<int>(slots.begin(), slots.end());
     };
+
+    resolveViewport(img, out, ciSlots);
+    {
+        std::set<uintptr_t> functions;
+        for (auto pc : collectXrefs(sizeVts)) functions.insert(img.funcBounds(pc).first);
+        std::vector<int> matches;
+        for (size_t i = 0; i < std::min<size_t>(256, mgSlots.size()); ++i) {
+            if (functions.count(mgSlots[i])) matches.push_back(static_cast<int>(i));
+        }
+        if (matches.size() == 1) {
+            out.mgSetRenderingSizeSlot = matches.front();
+            out.mgSetRenderingSizeVa   = mgSlots[matches.front()];
+        }
+    }
 
     auto xrefsViaStrOrScope = [&](std::vector<uintptr_t> const& strVas, std::vector<uintptr_t> const& scopeVas) {
         auto pcs = collectXrefs(strVas);
@@ -10224,30 +10389,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
     }
 
-    // bgfx::gl::RendererContextGL::submit & RenderFrame->Resolution offsets (optional).
-    {
-        constexpr size_t kBgfxGlSubmitSlot = 51u; // +0x198
-        if (out.vtableBgfxRendererContextGL != 0) {
-            if (kBgfxGlSubmitSlot < bgfxGlSlots.size() && img.isText(bgfxGlSlots[kBgfxGlSubmitSlot])) {
-                out.bgfxGlSubmitSlot = static_cast<int>(kBgfxGlSubmitSlot);
-                out.bgfxGlSubmitVa   = bgfxGlSlots[kBgfxGlSubmitSlot];
-                if (auto const res = extractBgfxRenderFrameResolution(img, out.bgfxGlSubmitVa)) {
-                    out.bgfxRenderFrameResolutionOff = res->resolutionOff;
-                    out.bgfxRenderFrameWidthOff      = res->widthOff;
-                    out.bgfxRenderFrameHeightOff     = res->heightOff;
-                } else {
-                    out.notes.push_back(
-                        "bgfx::gl::RendererContextGL::submit: RenderFrame->Resolution offsets not found"
-                    );
-                }
-            } else {
-                out.notes.push_back(
-                    "bgfx::gl::RendererContextGL::submit: slot 51 missing or outside .text (slots="
-                    + std::to_string(bgfxGlSlots.size()) + ")"
-                );
-            }
-        }
-    }
+    resolveGlExport(img, out, bgfxGlSlots);
 
     out.majorLine = detectMajorLine(out);
 
@@ -10501,6 +10643,11 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(rprAddWorldPackSourceVa)                                                                                         \
     X(rprAddWorldResourcePacksVa)                                                                                      \
     X(rprRemovePacksLoadedFromWorldVa)                                                                                 \
+    X(mgSetRenderingSizeVa)                                                                                            \
+    X(ciGetViewportInfoVa)                                                                                             \
+    X(ciSetViewportInfoVa)                                                                                             \
+    X(bgfxGlUpdateResolutionVa)                                                                                        \
+    X(bgfxGlContextResizeVa)                                                                                           \
     X(bgfxGlSubmitVa)
 
 #define PLAYBACK_ANCHOR_INT_FIELDS(X)                                                                                  \
@@ -10670,6 +10817,13 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(bgfxGlSubmitSlot)                                                                                                \
     X(bgfxRenderFrameResolutionOff)                                                                                    \
     X(bgfxRenderFrameWidthOff)                                                                                         \
+    X(mgSetRenderingSizeSlot)                                                                                          \
+    X(ciGetViewportInfoSlot)                                                                                           \
+    X(ciSetViewportInfoSlot)                                                                                           \
+    X(ciViewportInfoOff)                                                                                               \
+    X(bgfxRenderFrameFlagsOff)                                                                                         \
+    X(bgfxGlBackBufferFboOff)                                                                                          \
+    X(bgfxGlMsaaBackBufferFboOff)                                                                                      \
     X(bgfxRenderFrameHeightOff)
 
 struct AnchorRow {
@@ -10876,6 +11030,17 @@ bool AndroidGameAnchors::hasResourcePackRepoHooks() const noexcept {
         && rprRemovePacksLoadedFromWorldVa != 0;
 }
 
+bool AndroidGameAnchors::exportViewportReady() const noexcept {
+    return mcpeFound && mgSetRenderingSizeVa && mgSetRenderingSizeSlot >= 0 && ciGetViewportInfoVa
+        && ciSetViewportInfoVa && ciGetViewportInfoSlot >= 0 && ciSetViewportInfoSlot == ciGetViewportInfoSlot + 1
+        && ciViewportInfoOff >= 0;
+}
+
+bool AndroidGameAnchors::bgfxOffscreenExportReady() const noexcept {
+    return bgfxExportResizeReady() && bgfxRenderFrameFlagsOff >= 0 && bgfxGlUpdateResolutionVa && bgfxGlContextResizeVa
+        && bgfxGlBackBufferFboOff >= 0 && bgfxGlMsaaBackBufferFboOff >= 0;
+}
+
 bool AndroidGameAnchors::bgfxExportResizeReady() const noexcept {
     return mcpeFound && bgfxGlSubmitVa != 0 && bgfxRenderFrameResolutionOff >= 0 && bgfxRenderFrameWidthOff >= 0
         && bgfxRenderFrameHeightOff >= 0;
@@ -10913,6 +11078,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"hasSubChunkDirectHooks\": " << (hasSubChunkDirectHooks() ? "true" : "false") << ",\n";
     os << "  \"hasResourcePackRepoHooks\": " << (hasResourcePackRepoHooks() ? "true" : "false") << ",\n";
     os << "  \"bgfxExportResizeReady\": " << (bgfxExportResizeReady() ? "true" : "false") << ",\n";
+    os << "  \"bgfxOffscreenExportReady\": " << (bgfxOffscreenExportReady() ? "true" : "false") << ",\n";
+    os << "  \"exportViewportReady\": " << (exportViewportReady() ? "true" : "false") << ",\n";
     os << "  \"optIdHideHud\": " << optIdHideHud << ",\n";
     os << "  \"vtables\": {\n";
     os << "    \"ClientInstance\": " << formatRvaHex(vtableClientInstance, loadBias) << ",\n";
@@ -11057,6 +11224,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"rprAddWorldPackSource\": " << rprAddWorldPackSourceSlot << ",\n";
     os << "    \"rprAddWorldResourcePacks\": " << rprAddWorldResourcePacksSlot << ",\n";
     os << "    \"rprRemovePacksLoadedFromWorld\": " << rprRemovePacksLoadedFromWorldSlot << ",\n";
+    os << "    \"mgSetRenderingSize\": " << mgSetRenderingSizeSlot << ",\n";
+    os << "    \"ciGetViewportInfo\": " << ciGetViewportInfoSlot << ",\n";
+    os << "    \"ciSetViewportInfo\": " << ciSetViewportInfoSlot << ",\n";
     os << "    \"bgfxGlSubmit\": " << bgfxGlSubmitSlot << "\n";
     os << "  },\n";
     os << "  \"offsets\": {\n";
@@ -11114,6 +11284,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"rprCurrentWorldPathOff\": " << formatSignedHex(rprCurrentWorldPathOff) << ",\n";
     os << "    \"bgfxRenderFrameResolutionOff\": " << formatSignedHex(bgfxRenderFrameResolutionOff) << ",\n";
     os << "    \"bgfxRenderFrameWidthOff\": " << formatSignedHex(bgfxRenderFrameWidthOff) << ",\n";
+    os << "    \"ciViewportInfoOff\": " << formatSignedHex(ciViewportInfoOff) << ",\n";
+    os << "    \"bgfxRenderFrameFlagsOff\": " << formatSignedHex(bgfxRenderFrameFlagsOff) << ",\n";
+    os << "    \"bgfxGlBackBufferFboOff\": " << formatSignedHex(bgfxGlBackBufferFboOff) << ",\n";
+    os << "    \"bgfxGlMsaaBackBufferFboOff\": " << formatSignedHex(bgfxGlMsaaBackBufferFboOff) << ",\n";
     os << "    \"bgfxRenderFrameHeightOff\": " << formatSignedHex(bgfxRenderFrameHeightOff) << "\n";
     os << "  },\n";
     os << "  \"rvas\": {\n";
@@ -11222,6 +11396,11 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"rprAddWorldResourcePacks\": " << formatRvaHex(rprAddWorldResourcePacksVa, loadBias) << ",\n";
     os << "    \"rprRemovePacksLoadedFromWorld\": " << formatRvaHex(rprRemovePacksLoadedFromWorldVa, loadBias) << ",\n";
     os << "    \"bgfxGlSubmit\": " << formatRvaHex(bgfxGlSubmitVa, loadBias) << ",\n";
+    os << "    \"mgSetRenderingSize\": " << formatRvaHex(mgSetRenderingSizeVa, loadBias) << ",\n";
+    os << "    \"ciGetViewportInfo\": " << formatRvaHex(ciGetViewportInfoVa, loadBias) << ",\n";
+    os << "    \"ciSetViewportInfo\": " << formatRvaHex(ciSetViewportInfoVa, loadBias) << ",\n";
+    os << "    \"bgfxGlUpdateResolution\": " << formatRvaHex(bgfxGlUpdateResolutionVa, loadBias) << ",\n";
+    os << "    \"bgfxGlContextResize\": " << formatRvaHex(bgfxGlContextResizeVa, loadBias) << ",\n";
     os << "    \"containerIsStillValid\": [";
     for (size_t i = 0; i < containerIsStillValidVas.size(); ++i) {
         if (i > 0) os << ", ";
