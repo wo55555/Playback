@@ -2995,11 +2995,8 @@ void AndroidGameRuntime::pinWeatherOnGameThread(void* level, float rain, float l
     // Non-trivial destructor so AAPCS64 returns the WeakRef through x8. The pin only reads the
     // object pointer: releasing the control block would run the game's destructor and can free the
     // Dimension out from under the renderer. The 16 bytes are discarded.
-    RawSharedPtr ref;
-    reinterpret_cast<GetDimensionFn>(stripTag(fn))(&ref, level, kOverworldDimensionType);
+    WeakRefSret ref       = reinterpret_cast<GetDimensionFn>(stripTag(fn))(level, kOverworldDimensionType);
     void* const dimension = ref.ptr;
-    ref.ptr               = nullptr;
-    ref.cntrl             = nullptr;
     if (!isSanePtr(dimension)) return;
     (void)pinWeatherTargets(
         dimension,

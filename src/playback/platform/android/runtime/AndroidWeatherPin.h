@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace playback::platform::android {
 
@@ -23,11 +24,28 @@ namespace playback::platform::android {
 // the weak control block, which the pin never touches (no retain, no release).
 inline constexpr size_t kWeakRefBytes = 16;
 
-// Overworld DimensionType. getDimension takes it in w1.
+// Non-trivially destructible 16-byte struct so AAPCS64 passes the caller buffer in x8 (sret)
+// instead of packing into x0/x1. The destructor is intentionally a no-op because the pin never
+// retains or releases the weak control block.
+struct WeakRefSret {
+    void* ptr{nullptr};
+    void* cntrl{nullptr};
+    WeakRefSret() noexcept                          = default;
+    WeakRefSret(WeakRefSret const&) noexcept        = default;
+    WeakRefSret(WeakRefSret&&) noexcept             = default;
+    WeakRefSret& operator=(WeakRefSret const&) noexcept = default;
+    WeakRefSret& operator=(WeakRefSret&&) noexcept  = default;
+    ~WeakRefSret() noexcept {}
+};
+
+static_assert(sizeof(WeakRefSret) == kWeakRefBytes);
+static_assert(!std::is_trivially_destructible_v<WeakRefSret>);
+
+// Overworld DimensionType. getDimension takes it in w1 (with x0=level, x8=sret).
 inline constexpr int32_t kOverworldDimensionType = 0;
 
-// getDimension(Level*, DimensionType) -> WeakRef<Dimension> written to the sret buffer.
-using GetDimensionFn = void (*)(void* sret, void* level, int32_t dimensionType);
+// getDimension(Level*, DimensionType) -> WeakRef<Dimension> returned via x8 sret.
+using GetDimensionFn = WeakRefSret (*)(void* level, int32_t dimensionType);
 
 // Level::setTime(int). The caller has already checked the time-manager pointer.
 using SetTimeFn = void (*)(void* level, int32_t ticks);
@@ -84,23 +102,19 @@ inline void* readPtrAt(void const* base, size_t off) noexcept {
 }
 
 // Calls getDimension for the overworld and pins its weather. A null level, a missing getter, or a
-// null dimension is a no-op. The sret buffer is caller-owned; its control-block word is ignored.
+// null dimension is a no-op.
 inline void pinOverworldWeather(
     void*          level,
     GetDimensionFn getDimension,
-    void*          sret,
     int32_t        weatherOff,
     int32_t        rainTargetOff,
     int32_t        lightningTargetOff,
     float          rain,
     float          lightning
 ) noexcept {
-    if (level == nullptr || getDimension == nullptr || sret == nullptr) return;
-    std::memset(sret, 0, kWeakRefBytes);
-    getDimension(sret, level, kOverworldDimensionType);
-    void* dimension = nullptr;
-    std::memcpy(&dimension, sret, sizeof(dimension));
-    (void)pinWeatherTargets(dimension, weatherOff, rainTargetOff, lightningTargetOff, rain, lightning);
+    if (level == nullptr || getDimension == nullptr) return;
+    WeakRefSret const ref = getDimension(level, kOverworldDimensionType);
+    (void)pinWeatherTargets(ref.ptr, weatherOff, rainTargetOff, lightningTargetOff, rain, lightning);
 }
 
 // Locates the Overworld WorldClock inside ClientLevel -> TickTimeManagerClient -> WorldClockRegistry

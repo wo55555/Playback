@@ -81,14 +81,15 @@ struct GetDimensionProbe {
 
 GetDimensionProbe* gGetDimensionProbe = nullptr;
 
-void fakeGetDimension(void* sret, void* level, int32_t dimensionType) {
+WeakRefSret fakeGetDimension(void* level, int32_t dimensionType) {
     gGetDimensionProbe->calls += 1;
     gGetDimensionProbe->level  = level;
     gGetDimensionProbe->type   = dimensionType;
-    void* object               = gGetDimensionProbe->dimension != nullptr
-                                   ? static_cast<void*>(gGetDimensionProbe->dimension->bytes.data())
-                                   : nullptr;
-    std::memcpy(sret, &object, sizeof(object));
+    WeakRefSret ref;
+    ref.ptr = gGetDimensionProbe->dimension != nullptr
+                ? static_cast<void*>(gGetDimensionProbe->dimension->bytes.data())
+                : nullptr;
+    return ref;
 }
 
 struct ProbeGuard {
@@ -151,13 +152,11 @@ TEST(AndroidWeatherPinTest, WeatherPinWritesOnlyRainAndLightning) {
     weather.setFog(kFogSentinel);
     dimension.setWeather(weather.bytes.data());
     probe.dimension = &dimension;
-    LevelMemory                                   level;
-    alignas(8) std::array<uint8_t, kWeakRefBytes> sret{};
+    LevelMemory level;
 
     pinOverworldWeather(
         level.bytes.data(),
         &fakeGetDimension,
-        sret.data(),
         kWeatherOff,
         kRainTargetOff,
         kLightningTargetOff,
@@ -181,13 +180,11 @@ TEST(AndroidWeatherPinTest, NullWeatherIsANoOp) {
     weather.setFog(kFogSentinel);
     dimension.setWeather(nullptr);
     probe.dimension = &dimension;
-    LevelMemory                                   level;
-    alignas(8) std::array<uint8_t, kWeakRefBytes> sret{};
+    LevelMemory level;
 
     pinOverworldWeather(
         level.bytes.data(),
         &fakeGetDimension,
-        sret.data(),
         kWeatherOff,
         kRainTargetOff,
         kLightningTargetOff,
@@ -205,13 +202,11 @@ TEST(AndroidWeatherPinTest, NullDimensionIsANoOp) {
     GetDimensionProbe probe;
     ProbeGuard        guard(probe);
     probe.dimension = nullptr;
-    LevelMemory                                   level;
-    alignas(8) std::array<uint8_t, kWeakRefBytes> sret{};
+    LevelMemory level;
 
     pinOverworldWeather(
         level.bytes.data(),
         &fakeGetDimension,
-        sret.data(),
         kWeatherOff,
         kRainTargetOff,
         kLightningTargetOff,
@@ -220,9 +215,7 @@ TEST(AndroidWeatherPinTest, NullDimensionIsANoOp) {
     );
 
     EXPECT_EQ(probe.calls, 1);
-    void* dimension = nullptr;
-    std::memcpy(&dimension, sret.data(), sizeof(dimension));
-    EXPECT_EQ(dimension, nullptr);
+    EXPECT_EQ(probe.level, static_cast<void*>(level.bytes.data()));
 }
 
 TEST(AndroidWeatherPinTest, UnresolvedWeatherOffsetIsANoOp) {
@@ -233,13 +226,11 @@ TEST(AndroidWeatherPinTest, UnresolvedWeatherOffsetIsANoOp) {
     weather.setFog(kFogSentinel);
     dimension.setWeather(weather.bytes.data());
     probe.dimension = &dimension;
-    LevelMemory                                   level;
-    alignas(8) std::array<uint8_t, kWeakRefBytes> sret{};
+    LevelMemory level;
 
     pinOverworldWeather(
         level.bytes.data(),
         &fakeGetDimension,
-        sret.data(),
         -1,
         kRainTargetOff,
         kLightningTargetOff,
@@ -253,14 +244,11 @@ TEST(AndroidWeatherPinTest, UnresolvedWeatherOffsetIsANoOp) {
 }
 
 TEST(AndroidWeatherPinTest, MissingGetterIsANoOp) {
-    LevelMemory                                   level;
-    alignas(8) std::array<uint8_t, kWeakRefBytes> sret{};
-    sret[0] = 0x11;
+    LevelMemory level;
 
     pinOverworldWeather(
         level.bytes.data(),
         nullptr,
-        sret.data(),
         kWeatherOff,
         kRainTargetOff,
         kLightningTargetOff,
@@ -268,7 +256,18 @@ TEST(AndroidWeatherPinTest, MissingGetterIsANoOp) {
         0.5f
     );
 
-    EXPECT_EQ(sret[0], 0x11);
+    GetDimensionProbe probe;
+    ProbeGuard        guard(probe);
+    pinOverworldWeather(
+        nullptr,
+        &fakeGetDimension,
+        kWeatherOff,
+        kRainTargetOff,
+        kLightningTargetOff,
+        1.0f,
+        0.5f
+    );
+    EXPECT_EQ(probe.calls, 0);
 }
 
 struct ControlBlockMemory {
