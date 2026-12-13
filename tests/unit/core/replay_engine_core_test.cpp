@@ -804,6 +804,8 @@ TEST(ReplayPacketStreamerTest, FiltersInjectablePacketIdsBySnapshotFlag) {
     EXPECT_FALSE(ReplayPacketStreamer::shouldInjectReplayPacket(PacketIds::MovePlayer, /*isSnapshot=*/true));
     EXPECT_TRUE(ReplayPacketStreamer::shouldInjectReplayPacket(PacketIds::MovePlayer, /*isSnapshot=*/false));
     EXPECT_FALSE(ReplayPacketStreamer::shouldInjectReplayPacket(PacketIds::StartGame));
+    EXPECT_FALSE(ReplayPacketStreamer::shouldInjectReplayPacket(PacketIds::ItemRegistryPacket));
+    EXPECT_FALSE(ReplayPacketStreamer::shouldInjectReplayPacket(PacketIds::ItemRegistryPacket, /*isSnapshot=*/true));
     EXPECT_FALSE(ReplayPacketStreamer::shouldInjectReplayPacket(PacketIds::Disconnect));
 }
 

@@ -771,9 +771,11 @@ bool WindowsReplayBackend::applyGamePacketInternal(
         && (packet::isLeviLaminaRegisterPacket(payload) || packet::isIgnoredCustomPacket(payload))) {
         return true;
     }
-    // The client registry is built once; the recorded table already went in at login in place of the local one.
+    // The client registry is built once at login; skip post-join ItemRegistryPacket when the recorded
+    // table already went in or in cross-version mode (which intentionally keeps the local registry),
+    // because deserializing it post-join lacks ScopedItemRegistry.
     if (packetId == MinecraftPacketIds::ItemRegistryPacket
-        && mRecordedItemRegistryApplied.load(std::memory_order_acquire)) {
+        && (mRecordedItemRegistryApplied.load(std::memory_order_acquire) || isCrossVersionMode())) {
         return true;
     }
     auto const rawPacketId = static_cast<uint16_t>(packetId);

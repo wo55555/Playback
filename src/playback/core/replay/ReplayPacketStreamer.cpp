@@ -73,6 +73,9 @@ bool ReplayPacketStreamer::shouldInjectReplayPacket(uint16_t packetId, bool isSn
     case ResourcePacksInfo:
     case ResourcePackStack:
     case StartGame:
+    // ItemRegistryPacket::_read asserts/traps without a login-time thread-local ScopedItemRegistry,
+    // and the local replay world already built its item registry on join.
+    case ItemRegistryPacket:
     case ChangeDimension:
     case ShowCredits:
     case Transfer:
