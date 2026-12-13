@@ -111,6 +111,10 @@ struct ScrollKeeper {
         active = false;
         held   = 0;
     }
+    void setUserScroll(float scroll) {
+        cancel();
+        saved = scroll;
+    }
     [[nodiscard]] bool restoring() const { return active; }
 
     // Once a frame the area is drawn, before anything moves its scroll. Returns the scroll to set this frame, if any.
@@ -208,9 +212,10 @@ struct ResumeWatch {
     // Once a frame the page is drawn; true when it is back after being away.
     bool update(int frame, double seconds, int state, std::size_t output) {
         bool const seen     = lastFrame >= 0;
-        bool const away     = seen && (frame - lastFrame > 1 || seconds - lastSeconds > PauseSeconds);
+        bool const paused   = seen && seconds - lastSeconds > PauseSeconds;
+        bool const away     = seen && frame - lastFrame > 1;
         bool const changed  = seen && state != lastState;
-        bool const exported = pending && (state != startState || output != startOutput);
+        bool const exported = pending && (state != startState || output != startOutput || paused);
         afterExport         = changed || exported || (pending && away);
         if (pending && (afterExport || ++pendingFrames > StartFrames)) pending = false;
         lastFrame   = frame;

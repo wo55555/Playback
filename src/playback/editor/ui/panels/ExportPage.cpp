@@ -698,9 +698,10 @@ void ExportPage::draw(EditorFrameContext const& ctx) {
     drawPresetPopups();
     if (float const wheel = ImGui::GetIO().MouseWheel;
         wheel != 0.0f && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
-        float const step = std::min(ImGui::GetFontSize() * 5.0f, ImGui::GetWindowHeight() * 0.67f);
-        mCardsScroll.cancel();
-        ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() - wheel * step, 0.0f, ImGui::GetScrollMaxY()));
+        float const step       = std::min(ImGui::GetFontSize() * 5.0f, ImGui::GetWindowHeight() * 0.67f);
+        float const nextScroll = std::clamp(ImGui::GetScrollY() - wheel * step, 0.0f, ImGui::GetScrollMaxY());
+        mCardsScroll.setUserScroll(nextScroll);
+        ImGui::SetScrollY(nextScroll);
     }
     // A finger drag is a left-button drag, which NoScrollWithMouse ignores. A desktop mouse keeps the wheel only.
     // Sample item-active on the press frame: ImGui later sets ActiveId to the window MoveId even for NoMove windows,
@@ -716,8 +717,9 @@ void ExportPage::draw(EditorFrameContext const& ctx) {
     if (touchDown && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
         float const delta = mCardsDragScroll.update(true, ImGui::GetMousePos().y, mCardsPressOnItem, scale);
         if (delta != 0.0f) {
-            mCardsScroll.cancel();
-            ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() - delta, 0.0f, ImGui::GetScrollMaxY()));
+            float const nextScroll = std::clamp(ImGui::GetScrollY() - delta, 0.0f, ImGui::GetScrollMaxY());
+            mCardsScroll.setUserScroll(nextScroll);
+            ImGui::SetScrollY(nextScroll);
         }
     } else {
         if (!touchDown) mCardsPressOnItem = false;
@@ -729,8 +731,10 @@ void ExportPage::draw(EditorFrameContext const& ctx) {
         ImVec2 const areaMin = ImGui::GetWindowPos();
         ImVec2 const areaMax{areaMin.x + ImGui::GetWindowSize().x, areaMin.y + ImGui::GetWindowSize().y};
         if (center.x >= areaMin.x && center.x < areaMax.x && center.y >= areaMin.y && center.y < areaMax.y) {
-            mCardsScroll.cancel();
-            ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() - ctx.gesture.panDeltaY, 0.0f, ImGui::GetScrollMaxY()));
+            float const nextScroll =
+                std::clamp(ImGui::GetScrollY() - ctx.gesture.panDeltaY, 0.0f, ImGui::GetScrollMaxY());
+            mCardsScroll.setUserScroll(nextScroll);
+            ImGui::SetScrollY(nextScroll);
         }
     }
     ImGui::EndChild();

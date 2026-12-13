@@ -175,6 +175,16 @@ TEST(ExportPageModelTest, PreservesScrollOffsetAcrossCardLayoutUpdates) {
     keeper.cancel();
     EXPECT_FALSE(keeper.frame(10.0f, 900.0f).has_value());
     EXPECT_EQ(keeper.saved, 10.0f);
+
+    // The page can close before ImGui reads back the user's new position.
+    EXPECT_TRUE(keeper.arm());
+    keeper.setUserScroll(450.0f);
+    EXPECT_FALSE(keeper.restoring());
+    EXPECT_EQ(keeper.saved, 450.0f);
+    EXPECT_TRUE(keeper.arm());
+    auto const target = keeper.frame(0.0f, 900.0f);
+    ASSERT_TRUE(target.has_value());
+    EXPECT_EQ(*target, 450.0f);
 }
 
 TEST(ExportPageModelTest, DetectsPageResumeAfterExportCompletion) {
@@ -188,6 +198,7 @@ TEST(ExportPageModelTest, DetectsPageResumeAfterExportCompletion) {
     };
     EXPECT_FALSE(draw(5, 1));
     EXPECT_FALSE(draw(5, 1));
+    EXPECT_FALSE(draw(5, 1, 0.8));
 
     // Three exports in a row that each end Completed, like the one before, on the next frame number.
     for (std::size_t output = 2; output < 5; ++output) {
