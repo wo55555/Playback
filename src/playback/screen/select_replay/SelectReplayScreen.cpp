@@ -88,6 +88,43 @@ constexpr ImU32 kDotBroken            = IM_COL32(0xef, 0x44, 0x44, 0xff);
     return world != title;
 }
 
+[[nodiscard]] int resolvedGridColumns(core::ui::ListLayoutSolution const& solution) noexcept {
+    if (!solution.fullBleed || solution.safeRect.w >= solution.safeRect.h) {
+        return 3;
+    }
+    return std::max(1, solution.gridColumns);
+}
+
+[[nodiscard]] std::string formatRenameInlineError(std::string_view key) {
+    if (key.empty()) return {};
+    std::string const translated = playback::i18n::lookup(key);
+    if (!translated.empty() && translated != key) return translated;
+    if (key == "playback.replayBrowser.renameEmptyError") return "文件名不能为空";
+    if (key == "playback.replayBrowser.renameDuplicateError") return "已存在同名回放";
+    return translated;
+}
+
+void drawPencilGlyph(ImDrawList* draw, ImVec2 center, float size, ImU32 color) {
+    float const  half  = size * 0.44f;
+    float const  thick = std::max(1.25f, size * 0.11f);
+    ImVec2 const tip{center.x - half, center.y + half};
+    ImVec2 const bodyEnd{center.x + half * 0.72f, center.y - half * 0.72f};
+    ImVec2 const eraserEnd{center.x + half, center.y - half};
+    ImVec2 const perp{half * 0.34f, half * 0.34f};
+    draw->AddLine(tip, {tip.x + half * 0.45f, tip.y - half * 0.10f}, color, thick);
+    draw->AddLine(tip, {tip.x + half * 0.10f, tip.y - half * 0.45f}, color, thick);
+    ImVec2 const p1{tip.x + half * 0.45f, tip.y - half * 0.10f};
+    ImVec2 const p2{bodyEnd.x + perp.x, bodyEnd.y + perp.y};
+    ImVec2 const p3{bodyEnd.x - perp.x, bodyEnd.y - perp.y};
+    ImVec2 const p4{tip.x + half * 0.10f, tip.y - half * 0.45f};
+    draw->AddQuad(p1, p2, p3, p4, color, thick);
+    ImVec2 const e1{eraserEnd.x + perp.x, eraserEnd.y + perp.y};
+    ImVec2 const e2{eraserEnd.x - perp.x, eraserEnd.y - perp.y};
+    draw->AddLine(p2, e1, color, thick);
+    draw->AddLine(p3, e2, color, thick);
+    draw->AddLine(e1, e2, color, thick);
+}
+
 [[nodiscard]] std::string formatVersionTag(std::string_view version) {
     std::string_view const trimmed = trimView(version);
     if (trimmed.empty()) return {};
@@ -824,6 +861,10 @@ void SelectReplayScreen::handleKeyboardShortcuts(
 
     if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
         cancelPendingDetailOpen();
+        if (ui.detailDrawerOpen && ui.renameDialogOpen) {
+            vm.dispatch(browser::actions::CancelRename{});
+            return;
+        }
         if (ui.detailDrawerOpen && overlayActive) {
             vm.dispatch(browser::actions::SetDetailDrawerOpen{false});
             return;
@@ -833,6 +874,14 @@ void SelectReplayScreen::handleKeyboardShortcuts(
     }
 
     if (!uiMetrics.hasKeyboard || ImGui::GetIO().WantTextInput) return;
+
+    if (ImGui::IsKeyPressed(ImGuiKey_F2, false) && ui.detailDrawerOpen && !ui.renameDialogOpen) {
+        if (auto const sel = ui.selectedReplay(); sel && (*sel)->canOpen) {
+            cancelPendingDetailOpen();
+            vm.dispatch(browser::actions::OpenRenameDialog{});
+            return;
+        }
+    }
 
     if ((ImGui::IsKeyPressed(ImGuiKey_Space, false) || ImGui::IsKeyPressed(ImGuiKey_I, false))
         && ui.selectedReplay().has_value()) {
@@ -857,7 +906,7 @@ void SelectReplayScreen::handleKeyboardShortcuts(
     if (overlayActive || ui.visibleIndices.empty()) return;
 
     int const cols =
-        (solution.fullBleed || ui.viewMode == browser::BrowserViewMode::Grid) ? std::max(1, solution.gridColumns) : 1;
+        (solution.fullBleed || ui.viewMode == browser::BrowserViewMode::Grid) ? resolvedGridColumns(solution) : 1;
     int delta = 0;
     if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow)) delta = -1;
     else if (ImGui::IsKeyPressed(ImGuiKey_RightArrow)) delta = 1;
@@ -1067,7 +1116,9 @@ void SelectReplayScreen::draw(browser::ReplayBrowserViewModel& vm) {
 
     ImGui::SetWindowFontScale(kFontScaleBody);
     drawDeleteDialog(vm);
-    drawRenameDialog(vm);
+    if (!(vm.uiState().detailDrawerOpen && vm.uiState().renameDialogOpen)) {
+        drawRenameDialog(vm);
+    }
 
     ImGui::End();
 }
@@ -1087,12 +1138,10 @@ void SelectReplayScreen::drawTopBar(
     bool const  isMedium           = solution.compactTopBar && !solution.fullBleed;
     bool const  supportsFilePicker = ports::platformHost().traits().supportsFilePicker;
 
-    float const padX        = solution.horizontalMarginPx;
-    float const gap         = std::round(isCompact ? (8.0f * dp) : (10.0f * scale));
-    float const btnPadX     = std::round(isCompact ? (11.0f * dp) : (12.0f * scale));
-    float const iconGap     = std::round(5.0f * scale);
-    float const rounding    = std::round(8.0f * scale);
-    float const troughInset = std::max(2.0f, std::round(2.0f * scale));
+    float const padX    = solution.horizontalMarginPx;
+    float const gap     = std::round(isCompact ? (8.0f * dp) : (10.0f * scale));
+    float const btnPadX = std::round(isCompact ? (11.0f * dp) : (12.0f * scale));
+    float const iconGap = std::round(5.0f * scale);
 
     float const barW = solution.topBarRect.w;
     float const barH = solution.topBarRect.h;
@@ -1147,18 +1196,17 @@ void SelectReplayScreen::drawTopBar(
     ImGui::SetWindowFontScale(kFontScaleBody);
 
     // Progressive layout collapse so controls never overflow at any width.
-    bool showBackLabel    = !isMedium;
-    bool showTitle        = true;
-    bool showCountBadge   = true;
-    bool useVerboseCount  = !isCompact && !isMedium;
-    bool showSortLabel    = !isMedium;
-    bool showImportLabel  = !isMedium;
-    bool showViewSwitcher = !isCompact;
-    bool showViewLabels   = !isCompact && !isMedium;
-    bool inlineSearch     = true;
+    bool const showImportInline = !isCompact && supportsFilePicker;
+    bool       showBackLabel    = !isMedium;
+    bool       showTitle        = true;
+    bool       showCountBadge   = true;
+    bool       useVerboseCount  = !isCompact && !isMedium;
+    bool       showSortLabel    = !isMedium;
+    bool       showImportLabel  = !isMedium;
+    bool       inlineSearch     = true;
 
-    float const desiredSearchW = std::round((isCompact ? 160.0f : (isMedium ? 176.0f : 236.0f)) * scale);
-    float const minSearchW     = std::round((isCompact ? 104.0f : 112.0f) * scale);
+    float const desiredSearchW = std::round((isCompact ? 180.0f : (isMedium ? 200.0f : 260.0f)) * scale);
+    float const minSearchW     = std::round((isCompact ? 104.0f : 120.0f) * scale);
 
     auto measureLeft = [&]() {
         float w = showBackLabel ? measureButtonWidth(ICON_BACK, backShort, btnPadX, iconGap, iconW) : iconW;
@@ -1175,22 +1223,8 @@ void SelectReplayScreen::drawTopBar(
     };
 
     auto measureImportW = [&]() {
-        if (!supportsFilePicker) return 0.0f;
+        if (!showImportInline) return 0.0f;
         return showImportLabel ? measureButtonWidth(ICON_EXPORT, importLabelTx, btnPadX, iconGap, iconW) : iconW;
-    };
-
-    auto measureViewSegW = [&]() {
-        if (!showViewSwitcher) return 0.0f;
-        float const innerH = std::max(18.0f, controlH - troughInset * 2.0f);
-        if (!showViewLabels) return innerH;
-        float const segPadX = std::round(9.0f * scale);
-        float const gW      = measureButtonWidth(ICON_GRID, gridLabelTx, segPadX, iconGap, innerH);
-        float const lW      = measureButtonWidth(ICON_LIST, listLabelTx, segPadX, iconGap, innerH);
-        return std::max(gW, lW);
-    };
-
-    auto measureViewTotalW = [&]() {
-        return showViewSwitcher ? (measureViewSegW() * 2.0f + troughInset * 2.0f) : 0.0f;
     };
 
     auto measureRightFixed = [&]() {
@@ -1203,9 +1237,8 @@ void SelectReplayScreen::drawTopBar(
             ++count;
         };
         add(measureSortW());
-        if (supportsFilePicker) add(measureImportW());
-        add(iconW); // Settings gear button.
-        if (showViewSwitcher) add(measureViewTotalW());
+        if (showImportInline) add(measureImportW());
+        add(iconW); // More overflow menu button.
         return w;
     };
 
@@ -1216,7 +1249,6 @@ void SelectReplayScreen::drawTopBar(
     };
 
     if (!fits(minSearchW)) useVerboseCount = false;
-    if (!fits(minSearchW)) showViewLabels = false;
     if (!fits(minSearchW)) showSortLabel = false;
     if (!fits(minSearchW)) showImportLabel = false;
     if (!fits(minSearchW)) showBackLabel = false;
@@ -1279,19 +1311,20 @@ void SelectReplayScreen::drawTopBar(
         ImGui::SetWindowFontScale(kFontScaleBody);
     }
 
-    // Right group strictly clamped inside [x + gap, barW - padX].
+    // Center search bar and right group strictly clamped inside [x + gap, barW - padX].
     float const sortW      = measureSortW();
     float const importW    = measureImportW();
-    float const viewSegW   = measureViewSegW();
-    float const viewW      = measureViewTotalW();
     float const rightFixed = measureRightFixed();
-    float const availRight = std::max(0.0f, barW - padX - (x + gap));
-    float const searchW    = inlineSearch ? std::clamp(availRight - rightFixed - gap, 0.0f, desiredSearchW) : iconW;
-    float const totalRight = (searchW > 0.0f ? (searchW + gap) : 0.0f) + rightFixed;
-    float       rx         = std::max(x + gap, barW - padX - totalRight);
+    float const rightStart = std::max(x + gap, barW - padX - rightFixed);
+    float const centerMin  = x + gap;
+    float const centerMax  = std::max(centerMin, rightStart - gap);
+    float const centerSpan = std::max(0.0f, centerMax - centerMin);
+    float const searchW    = inlineSearch ? std::clamp(centerSpan, 0.0f, desiredSearchW) : iconW;
+    float const searchX    = inlineSearch ? (centerMin + std::floor((centerSpan - searchW) * 0.5f))
+                                          : std::max(centerMin, rightStart - gap - iconW);
 
     if (inlineSearch && searchW >= 48.0f) {
-        ImGui::SetCursorPos({rx, ctrlY});
+        ImGui::SetCursorPos({searchX, ctrlY});
         std::string searchBuf = vm.uiState().searchQuery;
         if (playback::ui::searchBar(
                 "##rb-search",
@@ -1307,9 +1340,8 @@ void SelectReplayScreen::drawTopBar(
             cancelPendingDetailOpen();
             vm.dispatch(browser::actions::SetSearch{std::move(searchBuf)});
         }
-        rx += searchW + gap;
     } else {
-        ImGui::SetCursorPos({rx, ctrlY});
+        ImGui::SetCursorPos({searchX, ctrlY});
         bool const searchClicked = playback::ui::iconButton(
             "##rb-search-btn",
             ICON_SEARCH,
@@ -1356,8 +1388,8 @@ void SelectReplayScreen::drawTopBar(
             }
             ImGui::EndPopup();
         }
-        rx += iconW + gap;
     }
+    float rx = rightStart;
 
     // Borderless ghost Sort & Filter button with luminous indicator dot when non-default.
     ImGui::SetCursorPos({rx, ctrlY});
@@ -1430,7 +1462,7 @@ void SelectReplayScreen::drawTopBar(
     }
     rx += sortW + gap;
 
-    if (supportsFilePicker) {
+    if (showImportInline) {
         ImGui::SetCursorPos({rx, ctrlY});
         if (playback::ui::button(
                 "##rb-import",
@@ -1448,11 +1480,11 @@ void SelectReplayScreen::drawTopBar(
         rx += importW + gap;
     }
 
-    // Borderless ghost Settings gear button + popup.
+    // Borderless ghost More menu button consolidating view mode, compact import, refresh, and settings.
     ImGui::SetCursorPos({rx, ctrlY});
-    bool const settingsClicked = playback::ui::iconButton(
-        "##rb-settings",
-        ICON_SETTINGS,
+    bool const moreClicked = playback::ui::iconButton(
+        "##rb-more",
+        ICON_MORE,
         playback::ui::ButtonProps{
             .variant          = playback::ui::ButtonVariant::Ghost,
             .shape            = core::ui::ShapeRole::Md,
@@ -1460,22 +1492,42 @@ void SelectReplayScreen::drawTopBar(
             .explicitHeightPx = controlH,
         }
     );
-    ImVec2 const setMin = ImGui::GetItemRectMin();
-    ImVec2 const setMax = ImGui::GetItemRectMax();
-    if (settingsClicked) {
+    ImVec2 const moreMin = ImGui::GetItemRectMin();
+    ImVec2 const moreMax = ImGui::GetItemRectMax();
+    if (moreClicked) {
         cancelPendingDetailOpen();
-        ImGui::OpenPopup("##rb-settings-menu");
+        ImGui::OpenPopup("##rb-more-menu");
     }
     tooltip("playback.replayBrowser.navigation.settings"_tr().c_str());
     std::string const disablePacksLabel = "playback.replayBrowser.navigation.disableServerResourcePacks"_tr();
-    float const       settingsMinW      = std::max(
+    float const       moreMinW          = std::max(
         std::round(220.0f * scale),
         std::ceil(
             textWidth(disablePacksLabel) + ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x
             + ImGui::GetStyle().WindowPadding.x * 2.0f + 16.0f
         )
     );
-    if (beginAnchoredPopup("##rb-settings-menu", setMin, setMax, solution.safeRect, settingsMinW, popItemH)) {
+    if (beginAnchoredPopup("##rb-more-menu", moreMin, moreMax, solution.safeRect, moreMinW, popItemH)) {
+        if (ImGui::MenuItem(gridLabelTx.c_str(), nullptr, uiState.viewMode == browser::BrowserViewMode::Grid)) {
+            cancelPendingDetailOpen();
+            if (uiState.viewMode != browser::BrowserViewMode::Grid) {
+                vm.dispatch(browser::actions::SetViewMode{browser::BrowserViewMode::Grid});
+                mViewTransition = 0.0f;
+            }
+        }
+        if (ImGui::MenuItem(listLabelTx.c_str(), nullptr, uiState.viewMode == browser::BrowserViewMode::Details)) {
+            cancelPendingDetailOpen();
+            if (uiState.viewMode != browser::BrowserViewMode::Details) {
+                vm.dispatch(browser::actions::SetViewMode{browser::BrowserViewMode::Details});
+                mViewTransition = 0.0f;
+            }
+        }
+        ImGui::Separator();
+        if (isCompact && supportsFilePicker) {
+            if (popupIconMenuItem("##rb-more-import", ICON_EXPORT, importLabelTx, popItemH, iconGap)) {
+                importReplay();
+            }
+        }
         std::string const refreshLabel = "playback.replayBrowser.navigation.refresh"_tr();
         if (popupIconMenuItem("##rb-refresh", ICON_REFRESH, refreshLabel, popItemH, iconGap)) {
             vm.dispatch(browser::actions::Refresh{});
@@ -1503,91 +1555,6 @@ void SelectReplayScreen::drawTopBar(
             }
         }
         ImGui::EndPopup();
-    }
-    rx += iconW + gap;
-
-    // Recessed segmented trough [Grid | List] switcher.
-    if (showViewSwitcher && viewW > 0.0f) {
-        ImVec2 const troughMin{barPos.x + rx, barPos.y + ctrlY};
-        ImVec2 const troughMax{troughMin.x + viewW, troughMin.y + controlH};
-        float const  innerH = std::max(18.0f, controlH - troughInset * 2.0f);
-        float const  innerR = std::max(4.0f, rounding - troughInset);
-
-        draw->AddRectFilled(troughMin, troughMax, theme::kInputBg, rounding);
-        draw->AddRect(troughMin, troughMax, theme::kBorderSubtle, rounding, 0, 1.0f);
-
-        auto drawSeg = [&](char const* segId, char const* icon, std::string_view label, float localX, bool active) {
-            ImGui::SetCursorPos({localX, ctrlY + troughInset});
-            bool const   clicked = ImGui::InvisibleButton(segId, {viewSegW, innerH});
-            bool const   hovered = ImGui::IsItemHovered();
-            ImVec2 const pMin    = ImGui::GetItemRectMin();
-            ImVec2 const pMax    = ImGui::GetItemRectMax();
-
-            if (active) {
-                draw->AddRectFilled(pMin, pMax, kSurfaceSegmentActive, innerR);
-                drawTopHighlight(draw, pMin, pMax, innerR, theme::kTopHighlight);
-                draw->AddRect(pMin, pMax, theme::kBorder, innerR, 0, 1.0f);
-            } else if (hovered) {
-                draw->AddRectFilled(pMin, pMax, IM_COL32(0xff, 0xff, 0xff, 0x0a), innerR);
-            }
-
-            ImU32 const fg = active ? theme::kText : (hovered ? theme::kTextSecondary : theme::kTextDim);
-            if (showViewLabels && !label.empty()) {
-                float const groupW = iconLabelWidth(icon, label, iconGap);
-                float const gx     = pMin.x + (pMax.x - pMin.x - groupW) * 0.5f;
-                float const iy     = sharedIconBaselineY(pMin.y, pMax.y);
-                draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), {iconDrawX(icon, gx), iy}, fg, icon);
-                ImVec2 const ts = ImGui::CalcTextSize(label.data(), label.data() + label.size());
-                draw->AddText(
-                    ImGui::GetFont(),
-                    ImGui::GetFontSize(),
-                    {gx + iconVisualWidth(icon) + iconGap,
-                     pMin.y + (pMax.y - pMin.y - ts.y) * 0.5f + textOpticalOffsetY()},
-                    fg,
-                    label.data(),
-                    label.data() + label.size()
-                );
-            } else {
-                draw->AddText(
-                    ImGui::GetFont(),
-                    ImGui::GetFontSize(),
-                    {centeredIconX(icon, pMin.x, pMax.x), centeredIconY(icon, pMin.y, pMax.y)},
-                    fg,
-                    icon
-                );
-            }
-            return clicked;
-        };
-
-        if (drawSeg(
-                "##rb-view-grid",
-                ICON_GRID,
-                gridLabelTx,
-                rx + troughInset,
-                uiState.viewMode == browser::BrowserViewMode::Grid
-            )) {
-            cancelPendingDetailOpen();
-            if (uiState.viewMode != browser::BrowserViewMode::Grid) {
-                vm.dispatch(browser::actions::SetViewMode{browser::BrowserViewMode::Grid});
-                mViewTransition = 0.0f;
-            }
-        }
-        tooltip("playback.replayBrowser.navigation.switchToOverview"_tr().c_str());
-
-        if (drawSeg(
-                "##rb-view-list",
-                ICON_LIST,
-                listLabelTx,
-                rx + troughInset + viewSegW,
-                uiState.viewMode == browser::BrowserViewMode::Details
-            )) {
-            cancelPendingDetailOpen();
-            if (uiState.viewMode != browser::BrowserViewMode::Details) {
-                vm.dispatch(browser::actions::SetViewMode{browser::BrowserViewMode::Details});
-                mViewTransition = 0.0f;
-            }
-        }
-        tooltip(listLabelTx.c_str());
     }
 
     ImGui::EndChild();
@@ -1913,7 +1880,7 @@ void SelectReplayScreen::drawGrid(
     float const padX    = solution.horizontalMarginPx;
     float const padY    = std::round(solution.fullBleed ? (10.0f * dp) : (18.0f * scale));
     float const gap     = solution.cardGapPx;
-    int const   columns = std::max(1, solution.gridColumns);
+    int const   columns = resolvedGridColumns(solution);
 
     float const availW = std::max(1.0f, ImGui::GetContentRegionAvail().x - padX * 2.0f);
     float const cardW =
@@ -2777,57 +2744,10 @@ void SelectReplayScreen::drawDetailSurface(
         draw->AddLine(pMin, {pMin.x, pMax.y}, theme::kBorderSubtle, 1.0f);
     }
 
-    // Header bar: crisp replay display name on left, circular close button on right.
-    float const padX        = std::round(isCompact ? (16.0f * dp) : (24.0f * scale));
-    float const closeVisSz  = std::round(isCompact ? (30.0f * dp) : (28.0f * scale));
+    // Header row and inline rename live in drawDetailContent so the single-layer modal switches cleanly in place.
     float const handleAreaH = isBottomSheet ? std::round(16.0f * dp) : 0.0f;
-    float const headerH     = std::round(48.0f * unit);
-
-    auto const        singleSel   = vm.uiState().selectedReplay();
-    std::string const headerTitle = singleSel ? (*singleSel)->displayName() : "playback.replayBrowser.detailTitle"_tr();
-
-    float const titleLeft  = pMin.x + padX;
-    float       titleRight = pMax.x - padX;
-    if (isOverlay) {
-        float const closeCenterX = solution.detailRect.w - padX - closeVisSz * 0.5f + std::round(2.0f * unit);
-        float const closeCenterY = handleAreaH + headerH * 0.5f;
-        ImGui::SetCursorPos({closeCenterX - closeVisSz * 0.5f, closeCenterY - closeVisSz * 0.5f});
-        if (playback::ui::iconButton(
-                "##rb-detail-close",
-                ICON_CLOSE,
-                playback::ui::ButtonProps{
-                    .variant          = playback::ui::ButtonVariant::Ghost,
-                    .shape            = core::ui::ShapeRole::Circle,
-                    .explicitWidthPx  = closeVisSz,
-                    .explicitHeightPx = closeVisSz,
-                    .hitClipBounds    = core::ui::RectF{pMin.x, pMin.y + handleAreaH, solution.detailRect.w, headerH},
-        }
-            )) {
-            cancelPendingDetailOpen();
-            vm.dispatch(browser::actions::SetDetailDrawerOpen{false});
-        }
-        titleRight = pMin.x + (closeCenterX - closeVisSz * 0.5f) - std::round(8.0f * unit);
-    }
-
-    ImGui::SetWindowFontScale(isCompact ? kFontScaleCardTitle : kFontScaleDetailTitle);
-    drawEllipsizedText(
-        headerTitle,
-        {titleLeft, pMin.y + handleAreaH + (headerH - ImGui::GetFontSize()) * 0.5f + textOpticalOffsetY()},
-        titleRight,
-        theme::kText
-    );
-    ImGui::SetWindowFontScale(kFontScaleBody);
-
-    draw->AddLine(
-        {pMin.x, pMin.y + handleAreaH + headerH},
-        {pMax.x, pMin.y + handleAreaH + headerH},
-        theme::kBorderSubtle,
-        1.0f
-    );
-
-    // Mount the shared detail content body below the header.
-    float const bodyH = std::max(0.0f, solution.detailRect.h - handleAreaH - headerH);
-    ImGui::SetCursorPos({0.0f, handleAreaH + headerH});
+    float const bodyH       = std::max(0.0f, solution.detailRect.h - handleAreaH);
+    ImGui::SetCursorPos({0.0f, handleAreaH});
     ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
     ImGui::BeginChild(
@@ -2850,22 +2770,263 @@ void SelectReplayScreen::drawDetailSurface(
 }
 
 void SelectReplayScreen::drawDetailContent(
-    browser::ReplayBrowserViewModel& vm,
-    core::ui::ListLayoutSolution const&,
-    core::ui::DisplayMetrics const& dm,
-    core::ui::UiMetrics const&      uiMetrics,
-    bool                            isCompact
+    browser::ReplayBrowserViewModel&    vm,
+    core::ui::ListLayoutSolution const& solution,
+    core::ui::DisplayMetrics const&     dm,
+    core::ui::UiMetrics const&          uiMetrics,
+    bool                                isCompact
 ) {
     float const scale   = uiScaleFor(uiMetrics);
     float const dp      = dm.effectiveDpi();
     float const unit    = isCompact ? dp : scale;
-    float const panelW  = ImGui::GetWindowWidth();
-    float const panelH  = ImGui::GetWindowHeight();
+    float const rootW   = ImGui::GetWindowWidth();
+    float const rootH   = ImGui::GetWindowHeight();
     float const padX    = std::round(isCompact ? (16.0f * dp) : (24.0f * scale));
     float const padY    = std::round(isCompact ? (14.0f * dp) : (20.0f * scale));
-    float const innerW  = std::max(1.0f, panelW - padX * 2.0f);
+    float const innerW  = std::max(1.0f, rootW - padX * 2.0f);
     float const iconGap = std::round(6.0f * unit);
     auto const& ui      = vm.uiState();
+
+    auto const singleSelHeader = ui.selectedReplay();
+    bool const isOverlay       = solution.detailPresentation != core::ui::SurfacePresentation::DockedPane;
+    bool const inlineRename =
+        ui.detailDrawerOpen && ui.renameDialogOpen && singleSelHeader && (*singleSelHeader)->canOpen;
+    bool const justEnteredRename = inlineRename && !mWasInlineRenameOpen;
+    mWasInlineRenameOpen         = inlineRename;
+
+    std::string const renameErrorKey = inlineRename ? vm.renameInlineError() : std::string{};
+    std::string const renameErrorTxt = formatRenameInlineError(renameErrorKey);
+    std::string const normalizedName =
+        inlineRename ? browser::ReplayBrowserViewModel::normalizeReplayBaseName(ui.renameBuffer) : std::string{};
+
+    float const headerH = std::round(48.0f * unit);
+    float const errLineH =
+        (!renameErrorTxt.empty()) ? (std::ceil(ImGui::GetFontSize() * kFontScaleMeta) + std::round(6.0f * unit)) : 0.0f;
+    float const       headerTotalH = headerH + errLineH;
+    ImVec2 const      hdrOrigin    = ImGui::GetWindowPos();
+    ImDrawList* const hdrDraw      = ImGui::GetWindowDrawList();
+
+    if (inlineRename) {
+        std::string const cancelLabel = "playback.replayBrowser.dialog.cancel"_tr();
+        std::string const saveLabel   = "playback.replayBrowser.dialog.rename.save"_tr();
+        float const       ctrlH =
+            isCompact ? std::max(std::round(34.0f * dp), uiMetrics.controlHeightPx * 0.85f) : std::round(30.0f * scale);
+        float const ctrlY   = std::floor((headerH - ctrlH) * 0.5f);
+        float const ctrlGap = std::round(6.0f * unit);
+        float const btnPadX = std::round(12.0f * unit);
+        float const saveW   = std::max(std::round(56.0f * unit), textWidth(saveLabel) + btnPadX * 2.0f);
+        float const cancelW = std::max(std::round(56.0f * unit), textWidth(cancelLabel) + btnPadX * 2.0f);
+
+        constexpr std::string_view kExtText = ".playback";
+        ImGui::SetWindowFontScale(kFontScaleMeta);
+        float const extPadX = std::round(8.0f * unit);
+        float const extGap  = std::round(4.0f * unit);
+        float const extW    = std::ceil(iconLabelWidth(ICON_LOCK, kExtText, extGap) + extPadX * 2.0f);
+        ImGui::SetWindowFontScale(kFontScaleBody);
+
+        float const rightClusterW = extW + ctrlGap + cancelW + ctrlGap + saveW;
+        float const inputW        = std::max(std::round(80.0f * unit), innerW - rightClusterW - ctrlGap);
+        float const inputX        = padX;
+
+        std::array<char, 256> buffer{};
+        std::copy_n(ui.renameBuffer.data(), std::min(ui.renameBuffer.size(), buffer.size() - 1), buffer.data());
+
+        ImGui::SetCursorPos({inputX, ctrlY});
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, theme::kInputBg);
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, theme::kInputBgHover);
+        ImGui::PushStyleColor(ImGuiCol_FrameBgActive, theme::kInputBgActive);
+        ImGui::PushStyleColor(ImGuiCol_Text, theme::kText);
+        if (!renameErrorTxt.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Border, theme::kButtonDangerBorder);
+        }
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::round(6.0f * unit));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
+        float const framePadY = std::max(2.0f, std::floor((ctrlH - ImGui::GetFontSize()) * 0.5f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {std::round(8.0f * unit), framePadY});
+        if (justEnteredRename) {
+            ImGui::SetKeyboardFocusHere();
+        }
+        ImGui::SetNextItemWidth(inputW);
+        bool const enterPressed = ImGui::InputText(
+            "##rb-inline-rename-input",
+            buffer.data(),
+            buffer.size(),
+            ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue
+        );
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(!renameErrorTxt.empty() ? 5 : 4);
+
+        std::string const updatedText(buffer.data());
+        if (updatedText != ui.renameBuffer) {
+            vm.dispatch(browser::actions::SetRenameBuffer{updatedText});
+        }
+
+        if (enterPressed && vm.renameInlineError().empty()) {
+            vm.dispatch(browser::actions::ConfirmRename{});
+        }
+
+        // Locked .playback suffix capsule rendered directly after the editable base name input.
+        float const  extX = inputX + inputW + ctrlGap;
+        ImVec2 const extMin{hdrOrigin.x + extX, hdrOrigin.y + ctrlY};
+        ImVec2 const extMax{extMin.x + extW, extMin.y + ctrlH};
+        float const  extR = std::round(6.0f * unit);
+        hdrDraw->AddRectFilled(extMin, extMax, IM_COL32(0xff, 0xff, 0xff, 0x0d), extR);
+        hdrDraw->AddRect(extMin, extMax, theme::kBorderSubtle, extR, 0, 1.0f);
+        ImGui::SetWindowFontScale(kFontScaleMeta);
+        float const groupW = iconLabelWidth(ICON_LOCK, kExtText, extGap);
+        float const gx     = extMin.x + (extW - groupW) * 0.5f;
+        float const iy     = sharedIconBaselineY(extMin.y, extMax.y);
+        hdrDraw->AddText(
+            ImGui::GetFont(),
+            ImGui::GetFontSize(),
+            {iconDrawX(ICON_LOCK, gx), iy},
+            theme::kTextDim,
+            ICON_LOCK
+        );
+        ImVec2 const extTextSz = ImGui::CalcTextSize(kExtText.data(), kExtText.data() + kExtText.size());
+        hdrDraw->AddText(
+            ImGui::GetFont(),
+            ImGui::GetFontSize(),
+            {gx + iconVisualWidth(ICON_LOCK) + extGap, extMin.y + (ctrlH - extTextSz.y) * 0.5f + textOpticalOffsetY()},
+            theme::kTextSecondary,
+            kExtText.data(),
+            kExtText.data() + kExtText.size()
+        );
+        ImGui::SetWindowFontScale(kFontScaleBody);
+
+        float const cancelX = extX + extW + ctrlGap;
+        ImGui::SetCursorPos({cancelX, ctrlY});
+        if (playback::ui::button(
+                "##rb-inline-rename-cancel",
+                playback::ui::ButtonProps{
+                    .label            = cancelLabel,
+                    .variant          = playback::ui::ButtonVariant::Secondary,
+                    .explicitWidthPx  = cancelW,
+                    .explicitHeightPx = ctrlH,
+                }
+            )) {
+            vm.dispatch(browser::actions::CancelRename{});
+        }
+
+        float const saveX = cancelX + cancelW + ctrlGap;
+        ImGui::SetCursorPos({saveX, ctrlY});
+        bool const canSave = renameErrorKey.empty() && !normalizedName.empty();
+        if (playback::ui::button(
+                "##rb-inline-rename-save",
+                playback::ui::ButtonProps{
+                    .label            = saveLabel,
+                    .variant          = playback::ui::ButtonVariant::Primary,
+                    .enabled          = canSave,
+                    .explicitWidthPx  = saveW,
+                    .explicitHeightPx = ctrlH,
+                }
+            )) {
+            vm.dispatch(browser::actions::ConfirmRename{});
+        }
+
+        if (!renameErrorTxt.empty()) {
+            ImGui::SetWindowFontScale(kFontScaleMeta);
+            hdrDraw->AddText(
+                ImGui::GetFont(),
+                ImGui::GetFontSize(),
+                {hdrOrigin.x + inputX, hdrOrigin.y + ctrlY + ctrlH + std::round(4.0f * unit)},
+                theme::kButtonDangerText,
+                renameErrorTxt.c_str()
+            );
+            ImGui::SetWindowFontScale(kFontScaleBody);
+        }
+    } else {
+        std::string const headerTitle =
+            singleSelHeader ? (*singleSelHeader)->displayName() : "playback.replayBrowser.detailTitle"_tr();
+        float const iconBtnSz   = std::round(isCompact ? (30.0f * dp) : (28.0f * scale));
+        float const iconGapX    = std::round(4.0f * unit);
+        float const iconY       = (headerH - iconBtnSz) * 0.5f;
+        float       titleRightX = hdrOrigin.x + rootW - padX;
+        float       rightCursor = rootW - padX;
+
+        if (isOverlay) {
+            rightCursor -= iconBtnSz;
+            ImGui::SetCursorPos({rightCursor, iconY});
+            if (playback::ui::iconButton(
+                    "##rb-detail-close",
+                    ICON_CLOSE,
+                    playback::ui::ButtonProps{
+                        .variant          = playback::ui::ButtonVariant::Ghost,
+                        .shape            = core::ui::ShapeRole::Circle,
+                        .explicitWidthPx  = iconBtnSz,
+                        .explicitHeightPx = iconBtnSz,
+                        .hitClipBounds    = core::ui::RectF{hdrOrigin.x, hdrOrigin.y, rootW, headerH},
+            }
+                )) {
+                cancelPendingDetailOpen();
+                vm.dispatch(browser::actions::SetDetailDrawerOpen{false});
+            }
+            rightCursor -= iconGapX;
+        }
+
+        if (singleSelHeader && (*singleSelHeader)->canOpen) {
+            rightCursor -= iconBtnSz;
+            ImGui::SetCursorPos({rightCursor, iconY});
+            bool const renameClicked = playback::ui::iconButton(
+                "##rb-detail-rename",
+                "",
+                playback::ui::ButtonProps{
+                    .variant          = playback::ui::ButtonVariant::Ghost,
+                    .shape            = core::ui::ShapeRole::Circle,
+                    .explicitWidthPx  = iconBtnSz,
+                    .explicitHeightPx = iconBtnSz,
+                    .hitClipBounds    = core::ui::RectF{hdrOrigin.x, hdrOrigin.y, rootW, headerH},
+            }
+            );
+            bool const   penHovered = ImGui::IsItemHovered();
+            ImVec2 const penMin     = ImGui::GetItemRectMin();
+            ImVec2 const penMax     = ImGui::GetItemRectMax();
+            drawPencilGlyph(
+                hdrDraw,
+                {(penMin.x + penMax.x) * 0.5f, (penMin.y + penMax.y) * 0.5f},
+                std::round(13.0f * unit),
+                penHovered ? theme::kText : theme::kTextSecondary
+            );
+            tooltip("playback.replayBrowser.action.rename"_tr().c_str());
+            if (renameClicked) {
+                cancelPendingDetailOpen();
+                vm.dispatch(browser::actions::OpenRenameDialog{});
+            }
+            rightCursor -= std::round(6.0f * unit);
+        }
+
+        titleRightX = hdrOrigin.x + rightCursor;
+        ImGui::SetWindowFontScale(isCompact ? kFontScaleCardTitle : kFontScaleDetailTitle);
+        drawEllipsizedText(
+            headerTitle,
+            {hdrOrigin.x + padX, hdrOrigin.y + (headerH - ImGui::GetFontSize()) * 0.5f + textOpticalOffsetY()},
+            titleRightX,
+            theme::kText
+        );
+        ImGui::SetWindowFontScale(kFontScaleBody);
+    }
+
+    hdrDraw->AddLine(
+        {hdrOrigin.x, hdrOrigin.y + headerTotalH},
+        {hdrOrigin.x + rootW, hdrOrigin.y + headerTotalH},
+        theme::kBorderSubtle,
+        1.0f
+    );
+
+    float const panelW = rootW;
+    float const panelH = std::max(0.0f, rootH - headerTotalH);
+    ImGui::SetCursorPos({0.0f, headerTotalH});
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
+    ImGui::BeginChild(
+        "##rb-detail-content",
+        {panelW, panelH},
+        false,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
+    );
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+    ImGui::SetWindowFontScale(kFontScaleBody);
 
     // Defensive multi-selection summary fallback if modal is ever shown with > 1 selected.
     if (ui.selectedIds.size() > 1) {
@@ -2914,6 +3075,7 @@ void SelectReplayScreen::drawDetailContent(
             cancelPendingDetailOpen();
             vm.dispatch(browser::actions::OpenDeleteDialog{});
         }
+        ImGui::EndChild();
         return;
     }
 
@@ -2933,6 +3095,7 @@ void SelectReplayScreen::drawDetailContent(
 
         ImGui::SetCursorPos({std::max(0.0f, (panelW - hintSz.x) * 0.5f), topY + iconSz.y + std::round(10.0f * unit)});
         ImGui::TextDisabled("%s", hint.c_str());
+        ImGui::EndChild();
         return;
     }
 
@@ -3090,7 +3253,13 @@ void SelectReplayScreen::drawDetailContent(
             bool        showFullTooltip;
         };
         std::vector<DetailFieldRow> rows;
-        rows.reserve(includeFilePath ? 5 : 4);
+        rows.reserve((inlineRename ? 1 : 0) + (includeFilePath ? 5 : 4));
+        if (inlineRename) {
+            std::string const previewName = "新文件名: " + normalizedName + ".playback";
+            ImU32 const       previewCol =
+                renameErrorKey.empty() && !normalizedName.empty() ? theme::kAccent : theme::kButtonDangerText;
+            rows.push_back({"", previewName, previewCol, true});
+        }
         rows.push_back({"playback.replayBrowser.field.world"_tr(), worldVal, theme::kText, false});
         rows.push_back({"playback.replayBrowser.field.duration"_tr(), durationVal, theme::kText, false});
         rows.push_back({"playback.replayBrowser.field.size"_tr(), sizeVal, theme::kText, false});
@@ -3115,7 +3284,7 @@ void SelectReplayScreen::drawDetailContent(
             float const       valMaxW   = std::max(24.0f, maxW - labelW - rowGapX);
             std::string const fittedVal = ellipsizeText(rows[i].value, valMaxW);
             float const       valW      = textWidth(fittedVal);
-            float const       valX      = std::max(rowLeft + labelW + rowGapX, rowRight - valW);
+            float const valX = rows[i].label.empty() ? rowLeft : std::max(rowLeft + labelW + rowGapX, rowRight - valW);
             drawEllipsizedText(fittedVal, {valX, textY}, rowRight, rows[i].valueColor);
 
             if (rows[i].showFullTooltip && uiMetrics.enableHoverTooltips
@@ -3142,7 +3311,7 @@ void SelectReplayScreen::drawDetailContent(
                     .label            = openLabel,
                     .icon             = ICON_PLAY,
                     .variant          = playback::ui::ButtonVariant::Primary,
-                    .enabled          = replay.canOpen,
+                    .enabled          = replay.canOpen && !inlineRename,
                     .explicitWidthPx  = stackW,
                     .explicitHeightPx = primaryH,
                 }
@@ -3320,6 +3489,7 @@ void SelectReplayScreen::drawDetailContent(
         ImGui::EndChild();
 
         drawActionStack(rightX, padY + innerH - actionStackH, rightW);
+        ImGui::EndChild();
         return;
     }
 
@@ -3362,6 +3532,7 @@ void SelectReplayScreen::drawDetailContent(
         1.0f
     );
     drawActionStack(padX, scrollH + actPadY, innerW);
+    ImGui::EndChild();
 }
 
 void SelectReplayScreen::drawPreview(

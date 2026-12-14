@@ -4,7 +4,9 @@
 #include "playback/editor/input/KeyMap.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/HistoryLabel.h"
+#include "playback/editor/ui/components/PlayerPicker.h"
 #include "playback/editor/ui/components/Widgets.h"
+#include "playback/editor/ui/iconfont.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/utils/TimeUtils.h"
 
@@ -136,6 +138,202 @@ struct ShortcutColumn {
     return std::max(1.0f, std::floor(style.FontSizeBase * style.FontScaleMain * style.FontScaleDpi + 0.5f));
 }
 
+void submitFollow(EditorFrameContext const& ctx, std::string choice) {
+    EditorAction action{EditorActionType::SetFollowRecordedPlayer};
+    action.value = true;
+    action.id    = std::move(choice);
+    ctx.submitAction(std::move(action));
+}
+
+[[nodiscard]] std::string projectDisplayName(std::string const& projectFile) {
+    if (projectFile.empty()) return {};
+    size_t const slash = projectFile.find_last_of("/\\");
+    return slash == std::string::npos ? projectFile : projectFile.substr(slash + 1);
+}
+
+void drawCameraSelector(EditorFrameContext const& ctx) {
+    auto const& state   = ctx.state;
+    auto const  project = state.project;
+    bool const  enabled =
+        project != nullptr && state.editorVisible && !exporting::isExportActive(state.exportStatus.state);
+
+    bool const                                 following      = state.followingRecordedPlayer;
+    state::editing::model::CameraEntity const* selectedCamera = nullptr;
+    if (auto const* selCam = project ? ctx.selection.getAs<state::editing::model::SelectedCamera>() : nullptr;
+        selCam && !selCam->cameraId.empty()) {
+        auto const it = std::ranges::find(project->cameras, selCam->cameraId, &state::editing::model::CameraEntity::id);
+        if (it != project->cameras.end()) selectedCamera = &*it;
+    }
+    state::editing::model::CameraEntity const* activeCamera = nullptr;
+    if (!following && !state.previewFreeView && project && !state.activeCameraId.empty()) {
+        auto const it =
+            std::ranges::find(project->cameras, state.activeCameraId, &state::editing::model::CameraEntity::id);
+        if (it != project->cameras.end()) activeCamera = &*it;
+    }
+
+    std::string                                cameraLabel = "playback.refactorEditor.viewport.freeCamera"_tr();
+    state::editing::model::CameraEntity const* chipCamera  = activeCamera;
+    if (activeCamera) {
+        cameraLabel = activeCamera->name;
+    } else if (following) {
+        auto const subject = playerSubjectLabel(
+            state.replayPlayers,
+            state.replayEntities,
+            state.replaySubjectChoice,
+            state.replaySubjectLabel
+        );
+        cameraLabel = state.followThirdPerson ? "playback.refactorEditor.viewport.followSubjectThird"_tr(subject)
+                                              : "playback.refactorEditor.viewport.followSubject"_tr(subject);
+    } else if (selectedCamera && !state.previewFreeView) {
+        chipCamera  = selectedCamera;
+        cameraLabel = selectedCamera->name;
+    }
+
+    float const scale     = metrics::scale();
+    float const maxLabelW = 160.0f * scale;
+    float const padX      = std::round(8.0f * scale);
+    float const iconW     = ImGui::CalcTextSize(ICON_CAMERA).x;
+    float const caretW    = ImGui::CalcTextSize(ICON_CHEVRON_DOWN).x;
+    float const gap       = metrics::iconTextGap();
+    float const textW     = std::min(maxLabelW, ImGui::CalcTextSize(cameraLabel.c_str()).x);
+    float const buttonW   = padX * 2.0f + iconW + gap + textW + gap + caretW;
+    float const barH      = ImGui::GetWindowHeight();
+    float const buttonH   = std::max(ImGui::GetFrameHeight(), barH - 6.0f * scale);
+    float const cursorY   = std::round((barH - buttonH) * 0.5f);
+
+    ImGui::SetCursorPosY(cursorY);
+    ImGui::BeginDisabled(!enabled);
+    bool const   clicked = ImGui::InvisibleButton("##menubar-camera-selector", {buttonW, buttonH});
+    ImVec2 const itemMin = ImGui::GetItemRectMin();
+    ImVec2 const itemMax = ImGui::GetItemRectMax();
+    bool const   hovered = ImGui::IsItemHovered();
+    bool const   held    = ImGui::IsItemActive();
+    ImGui::EndDisabled();
+
+    ImDrawList* const dl = ImGui::GetWindowDrawList();
+    ImU32 const       bgCol =
+        !enabled ? theme::kSurfaceRaised
+                       : (held ? theme::kSurfaceActive : (hovered ? theme::kSurfaceHover : theme::kSurfaceInteractive));
+    ImU32 const borderCol = hovered && enabled ? theme::kBorderStrong : theme::kBorderSubtle;
+    float const rounding  = std::round(4.0f * scale);
+    dl->AddRectFilled(itemMin, itemMax, bgCol, rounding);
+    dl->AddRect(itemMin, itemMax, borderCol, rounding);
+
+    ImU32 const textCol = enabled ? theme::kText : theme::kTextDim;
+    float const textY   = std::round(itemMin.y + (buttonH - ImGui::GetTextLineHeight()) * 0.5f);
+    float       x       = itemMin.x + padX;
+    dl->AddText({x, textY}, textCol, ICON_CAMERA);
+    x += iconW + gap;
+    ImVec2 const labelClipMax{x + textW, itemMax.y};
+    dl->PushClipRect({x, itemMin.y}, labelClipMax, true);
+    dl->AddText({x, textY}, textCol, cameraLabel.c_str());
+    dl->PopClipRect();
+    x += textW + gap;
+    dl->AddText({x, textY}, theme::kTextSecondary, ICON_CHEVRON_DOWN);
+
+    if (enabled) {
+        std::string const tooltip = "playback.refactorEditor.viewport.cameraTooltip"_tr();
+        widgets::itemTooltip(tooltip.c_str());
+    } else {
+        std::string const tooltip = "playback.refactorEditor.viewport.cameraDisabled"_tr();
+        widgets::itemTooltip(tooltip.c_str());
+    }
+
+    if (clicked && enabled) {
+        widgets::openAnchoredPopup("##menubar-camera-menu", itemMin, itemMax);
+    }
+
+    bool openPlayerPicker = false;
+    if (widgets::beginAnchoredPopup("##menubar-camera-menu")) {
+        if (ImGui::MenuItem(
+                "playback.refactorEditor.viewport.freeCamera"_tr().c_str(),
+                nullptr,
+                !chipCamera && !following
+            )) {
+            ctx.selection.clear();
+            ctx.submitAction({EditorActionType::ClearPreviewCamera});
+        }
+        if (project && !project->cameras.empty()) ImGui::Separator();
+        if (project) {
+            for (auto const& camera : project->cameras) {
+                bool const        current = !following && chipCamera && chipCamera->id == camera.id;
+                std::string const label   = camera.name + "##menubar-cam-" + camera.id;
+                if (ImGui::MenuItem(label.c_str(), nullptr, current)) {
+                    ctx.selection.select(state::editing::model::SelectedCamera{camera.id});
+                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
+                    EditorAction action{EditorActionType::SetPreviewCamera};
+                    action.id = camera.id;
+                    ctx.submitAction(std::move(action));
+                }
+            }
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem(
+                "playback.refactorEditor.viewport.teleportToPlayer"_tr().c_str(),
+                nullptr,
+                false,
+                state.replayVisible
+            )) {
+            ctx.submitAction({EditorActionType::TeleportToRecordedPlayer});
+        }
+        if (ImGui::MenuItem(
+                "playback.refactorEditor.viewport.followTarget"_tr().c_str(),
+                nullptr,
+                following,
+                state.replayVisible
+            )) {
+            ImGui::CloseCurrentPopup();
+            openPlayerPicker = true;
+        }
+        std::string const perspectiveShortcut =
+            input::KeyMap::displayString(input::EditorKeybind::ToggleFollowPerspective);
+        if (ImGui::MenuItem(
+                "playback.refactorEditor.viewport.firstPerson"_tr().c_str(),
+                perspectiveShortcut.c_str(),
+                following && !state.followThirdPerson,
+                state.replayVisible
+            )) {
+            if (!following) submitFollow(ctx, state.replaySubjectChoice);
+            EditorAction action{EditorActionType::SetFollowThirdPerson};
+            action.value = false;
+            ctx.submitAction(std::move(action));
+        }
+        if (ImGui::MenuItem(
+                "playback.refactorEditor.viewport.thirdPerson"_tr().c_str(),
+                perspectiveShortcut.c_str(),
+                following && state.followThirdPerson,
+                state.replayVisible
+            )) {
+            if (!following) submitFollow(ctx, state.replaySubjectChoice);
+            EditorAction action{EditorActionType::SetFollowThirdPerson};
+            action.value = true;
+            ctx.submitAction(std::move(action));
+        }
+        widgets::endAnchoredPopup();
+    }
+    if (openPlayerPicker) widgets::openAnchoredPopup("##menubar-player-picker", itemMin, itemMax);
+    PlayerPickerResult playerPick;
+    if (drawPlayerPicker(
+            "##menubar-player-picker",
+            PlayerPickerMode::Follow,
+            state.replayPlayers,
+            state.replayEntities,
+            state.replaySubjectChoice,
+            following,
+            playerPick,
+            false,
+            state.replaySubjectLabel
+        )) {
+        EditorAction action{EditorActionType::SetFollowRecordedPlayer};
+        if (playerPick.stop) action.value = false;
+        else {
+            action.value = true;
+            action.id    = std::move(playerPick.uuid);
+        }
+        ctx.submitAction(std::move(action));
+    }
+}
+
 } // namespace
 
 void EditorMenuBar::draw(EditorFrameContext const& ctx) {
@@ -173,12 +371,20 @@ void EditorMenuBar::drawMenus(EditorFrameContext const& ctx) {
             }
             ImGui::Separator();
             if (ImGui::MenuItem(
-                    "playback.refactorEditor.menu.export"_tr().c_str(),
+                    "playback.refactorEditor.menu.exportEllipsis"_tr().c_str(),
                     exportShortcut.c_str(),
                     false,
                     capabilities.videoExport && !exportActive && state.totalTicks > 0
                 )) {
                 ctx.dispatch(state::editor::actions::OpenExportDialog{});
+            }
+            if (ImGui::MenuItem(
+                    "playback.refactorEditor.export.recentResult"_tr().c_str(),
+                    nullptr,
+                    false,
+                    ctx.ui.exportUi.hasLastCompletedExport
+                )) {
+                ctx.dispatch(state::editor::actions::OpenExportReceiptModal{});
             }
             ImGui::Separator();
             if (ImGui::MenuItem(
@@ -359,11 +565,44 @@ void EditorMenuBar::drawMenus(EditorFrameContext const& ctx) {
                     ctx.dispatch(state::editor::actions::ClearExportRange{});
                 }
             }
+            ImGui::Separator();
+            if (ImGui::MenuItem("playback.refactorEditor.menu.settingsEllipsis"_tr().c_str(), "Ctrl+,", false, true)) {
+                ctx.dispatch(state::editor::actions::OpenSettingsModal{});
+            }
             widgets::endMenu();
         }
 
         if (widgets::beginMenu("playback.refactorEditor.menu.view"_tr().c_str())) {
             bool const viewEnabled = state.editorVisible && !exportActive;
+            if (widgets::beginMenu("playback.refactorEditor.viewport.aspectTooltip"_tr().c_str(), viewEnabled)) {
+                for (auto const& preset : widgets::kAspectPresets) {
+                    bool const current = std::abs(preset.ratio - ctx.ui.videoAspectRatio) < 0.01f;
+                    if (ImGui::MenuItem(preset.label, nullptr, current)) {
+                        ctx.dispatch(state::editor::actions::SetVideoAspectRatio{preset.ratio});
+                    }
+                }
+                widgets::endMenu();
+            }
+            if (ImGui::MenuItem(
+                    "playback.refactorEditor.viewport.autoPreview"_tr().c_str(),
+                    nullptr,
+                    ctx.ui.autoPreviewEnabled,
+                    viewEnabled
+                )) {
+                ctx.dispatch(state::editor::actions::SetAutoPreviewEnabled{!ctx.ui.autoPreviewEnabled});
+            }
+            if (widgets::beginMenu("playback.refactorEditor.viewport.guides"_tr().c_str(), viewEnabled)) {
+                ImGui::PushItemFlag(ImGuiItemFlags_AutoClosePopups, false);
+                core::ui::guides::GuideSet set = ctx.ui.compositionGuides;
+                ImGui::MenuItem("playback.refactorEditor.viewport.guideThirds"_tr().c_str(), nullptr, &set.thirds);
+                ImGui::MenuItem("playback.refactorEditor.viewport.guideCentre"_tr().c_str(), nullptr, &set.centre);
+                ImGui::MenuItem("playback.refactorEditor.viewport.guideSafe"_tr().c_str(), nullptr, &set.safe);
+                ImGui::PopItemFlag();
+                if (!(set == ctx.ui.compositionGuides)) {
+                    ctx.dispatch(state::editor::actions::SetCompositionGuides{set});
+                }
+                widgets::endMenu();
+            }
             if (ImGui::MenuItem(
                     "playback.refactorEditor.menu.cameraPath"_tr().c_str(),
                     nullptr,
@@ -379,14 +618,6 @@ void EditorMenuBar::drawMenus(EditorFrameContext const& ctx) {
                     viewEnabled
                 )) {
                 ctx.dispatch(state::editor::actions::SetInfoOverlayVisible{!ctx.ui.infoOverlayVisible});
-            }
-            if (ImGui::MenuItem(
-                    "playback.refactorEditor.viewport.autoPreview"_tr().c_str(),
-                    nullptr,
-                    ctx.ui.autoPreviewEnabled,
-                    viewEnabled
-                )) {
-                ctx.dispatch(state::editor::actions::SetAutoPreviewEnabled{!ctx.ui.autoPreviewEnabled});
             }
             if (ImGui::MenuItem(
                     "playback.refactorEditor.timeline.snap"_tr().c_str(),
@@ -413,13 +644,15 @@ void EditorMenuBar::drawMenus(EditorFrameContext const& ctx) {
             widgets::endMenu();
         }
 
+        drawCameraSelector(ctx);
+
         drawSaveIndicator(ctx);
         ImGui::PopStyleVar();
         ImGui::EndMenuBar();
     }
 }
 
-// Pinned to the bar's right end: the save state indicator.
+// Pinned to the bar's right end: centered project title (auto-hidden when tight) and read-only save state indicator.
 void EditorMenuBar::drawSaveIndicator(EditorFrameContext const& ctx) {
     auto const& state = ctx.state;
 
@@ -428,16 +661,32 @@ void EditorMenuBar::drawSaveIndicator(EditorFrameContext const& ctx) {
     std::string const saveLabel = state.persistence.dirty ? "playback.refactorEditor.menu.unsaved"_tr()
                                                           : "playback.refactorEditor.menu.saved"_tr();
     float const       barHeight = ImGui::GetWindowHeight();
+    float const       barLeft   = ImGui::GetWindowPos().x;
+    float const       barWidth  = ImGui::GetWindowWidth();
     float const       dotD      = std::round(6.0f * scale);
     float const       saveW     = dotD + metrics::iconTextGap() + ImGui::CalcTextSize(saveLabel.c_str()).x;
     float const       rightPad  = std::max(ImGui::GetStyle().WindowPadding.x, std::round(12.0f * scale));
-    float const       barRight  = ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - rightPad;
+    float const       barRight  = barLeft + barWidth - rightPad;
     float const       saveX     = barRight - saveW;
     ImVec2 const      cursor    = ImGui::GetCursorScreenPos();
     // Nothing is drawn over the menus when the bar is too narrow.
     if (saveX < cursor.x + groupGap) return;
 
-    float const barTop = ImGui::GetWindowPos().y;
+    float const barTop    = ImGui::GetWindowPos().y;
+    float const saveTextY = std::round(barTop + (barHeight - ImGui::GetTextLineHeight()) * 0.5f);
+
+    std::string const projectName = projectDisplayName(state.persistence.projectFile);
+    if (!projectName.empty()) {
+        float const titleW     = ImGui::CalcTextSize(projectName.c_str()).x;
+        float const leftBound  = cursor.x + groupGap;
+        float const rightBound = saveX - groupGap;
+        float const centerX    = std::round(barLeft + (barWidth - titleW) * 0.5f);
+        float const titleX     = std::max(leftBound, centerX);
+        if (titleX + titleW <= rightBound) {
+            ImGui::GetWindowDrawList()->AddText({titleX, saveTextY}, theme::kTextSecondary, projectName.c_str());
+        }
+    }
+
     // Saved means the project file holds every edit; autosave writes pending edits within its interval.
     ImGui::GetWindowDrawList()->AddCircleFilled(
         {saveX + dotD * 0.5f, std::round(barTop + barHeight * 0.5f)},
@@ -446,7 +695,6 @@ void EditorMenuBar::drawSaveIndicator(EditorFrameContext const& ctx) {
     );
     // Drawn directly: a text item in the menu bar is pushed down by the bar's frame padding.
     float const saveTextX = saveX + dotD + metrics::iconTextGap();
-    float const saveTextY = std::round(barTop + (barHeight - ImGui::GetTextLineHeight()) * 0.5f);
     ImGui::GetWindowDrawList()->AddText({saveTextX, saveTextY}, theme::kTextDim, saveLabel.c_str());
     if (ImGui::IsWindowHovered()
         && ImGui::IsMouseHoveringRect(

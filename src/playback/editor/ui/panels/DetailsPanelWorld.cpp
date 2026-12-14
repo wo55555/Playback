@@ -1115,10 +1115,29 @@ void DetailsPanel::drawWorldEnvironmentCard(EditorFrameContext const& ctx) {
                         ImVec2 const min      = ImGui::GetItemRectMin();
                         ImVec2 const max      = ImGui::GetItemRectMax();
                         float const  rounding = theme::kFrameRounding * scale;
-                        dl->AddRectFilled(min, max, theme::kInspectorCard, rounding);
-                        dl->AddRectFilled(min, max, ImGui::GetColorU32(ImGuiCol_Button), rounding);
-                        dl->AddRect(min, max, ImGui::GetColorU32(ImGuiCol_Border), rounding, 0, 1.0f * scale);
-                        widgets::drawIconCentred(dl, ICON_ADD, min, swatch, ImGui::GetColorU32(theme::kText));
+                        if (swatchesOff) {
+                            dl->AddRectFilled(min, max, ImGui::GetColorU32(theme::kButtonDisabled), rounding);
+                            dl->AddRect(
+                                min,
+                                max,
+                                ImGui::GetColorU32(theme::kButtonDisabledBorder),
+                                rounding,
+                                0,
+                                1.0f * scale
+                            );
+                            widgets::drawIconCentred(
+                                dl,
+                                ICON_ADD,
+                                min,
+                                swatch,
+                                ImGui::GetColorU32(theme::kButtonDisabledText)
+                            );
+                        } else {
+                            dl->AddRectFilled(min, max, ImGui::GetColorU32(theme::kInspectorCard), rounding);
+                            dl->AddRectFilled(min, max, ImGui::GetColorU32(ImGuiCol_Button), rounding);
+                            dl->AddRect(min, max, ImGui::GetColorU32(ImGuiCol_Border), rounding, 0, 1.0f * scale);
+                            widgets::drawIconCentred(dl, ICON_ADD, min, swatch, ImGui::GetColorU32(theme::kText));
+                        }
                     }
                 }
                 drawDisabledItemTip(swatchesOff, offTip);
@@ -1137,7 +1156,7 @@ void DetailsPanel::drawWorldEnvironmentCard(EditorFrameContext const& ctx) {
                 float const captionW = ImGui::CalcTextSize(captions[i].c_str()).x;
                 dl->AddText(
                     {std::round(x + (cellW - captionW) * 0.5f), y + swatch + 2.0f * scale},
-                    ImGui::GetColorU32(theme::kTextDim),
+                    ImGui::GetColorU32(swatchesOff ? theme::kButtonDisabledText : theme::kTextDim),
                     captions[i].c_str()
                 );
                 x += cellW + cellGap;

@@ -7,7 +7,6 @@
 #include "playback/editor/ui/iconfont.h"
 #include "playback/editor/ui/menus/EditorMenuBar.h"
 #include "playback/editor/ui/panels/DetailsPanel.h"
-#include "playback/editor/ui/panels/StatusPanel.h"
 #include "playback/editor/ui/panels/TimelinePanel.h"
 #include "playback/editor/ui/panels/ViewportPanel.h"
 #include "playback/exporting/ExportTypes.h"
@@ -34,14 +33,17 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
     float const scale    = metrics::scale();
     // The menu bar is the only always-visible chrome, so it runs a size up from the rest of the editor.
     float const kMenuFontScale = 1.12f;
-    float const kMenuHeight   = fontSize * kMenuFontScale + style.FramePadding.y * 2.0f + style.WindowBorderSize * 2.0f;
-    float const kStatusHeight = metrics::statusBar();
+    float const kMenuHeight    = std::max(
+        std::round(32.0f * scale),
+        fontSize * kMenuFontScale + style.FramePadding.y * 2.0f + style.WindowBorderSize * 2.0f
+    );
     float const kSplitterThickness = metrics::splitter();
-    float const kDetailsMinWidth   = std::max(240.0f, fontSize * 14.0f + metrics::rail());
+    float const kDetailsMinWidth   = std::max(240.0f, fontSize * 14.0f);
     float const kViewportMinWidth  = std::max(320.0f, fontSize * 22.0f);
     float const kViewportMinHeight = std::max(180.0f, fontSize * 12.0f);
-    float const kTimelineMinHeight = metrics::controlRow() + metrics::sceneTabRow() + metrics::ruler()
-                                   + metrics::cameraRow() * 1.85f + metrics::rangeBar();
+    float const kTimelineMinHeight =
+        metrics::sceneTabRow() + metrics::ruler() + metrics::cameraRow() * 1.85f + metrics::rangeBar();
+    float const transportHeight = std::round(40.0f * scale);
 
     bool const isMedium =
         (ctx.layoutSolution.layoutClass == core::ui::LayoutClass::Medium
@@ -86,14 +88,16 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
     }
 
     float const menuHeight    = std::min(kMenuHeight, safeRect.h);
-    float const statusHeight  = std::min(kStatusHeight, std::max(0.0f, safeRect.h - menuHeight));
+    float const statusHeight  = 0.0f;
     float const workTop       = safeRect.y + menuHeight;
     float const workBottom    = safeRect.bottom() - statusHeight;
     float const contentHeight = std::max(1.0f, workBottom - workTop);
 
+    bool const             modalOpen    = ctx.ui.activeModal != state::editor::EditorModal::None;
     bool const             popupOpen    = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+    bool const             blockInputs  = modalOpen || popupOpen;
     bool const             exportActive = exporting::isExportActive(ctx.state.exportStatus.state);
-    ImGuiWindowFlags const inputBlock   = popupOpen ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None;
+    ImGuiWindowFlags const inputBlock   = blockInputs ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None;
     // Splitter bands overlap the panel edges, so a clicked panel must not rise above them.
     ImGuiWindowFlags const panelLayer = ImGuiWindowFlags_NoBringToFrontOnFocus;
 
@@ -117,6 +121,7 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
             nullptr,
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
                 | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_MenuBar
+                | (modalOpen ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None)
         );
         // Only the bar itself scales up; the dropdowns it opens inherit the editor's normal size.
         ImGui::SetWindowFontScale(kMenuFontScale);
@@ -124,19 +129,6 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
         ImGui::SetWindowFontScale(1.0f);
         ImGui::End();
         ImGui::PopStyleVar();
-    };
-
-    auto drawStatusBar = [&] {
-        ImGui::SetNextWindowPos(ImVec2(safeRect.x, workBottom));
-        ImGui::SetNextWindowSize(ImVec2(safeRect.w, statusHeight));
-        ImGui::Begin(
-            "##StatusPanel",
-            nullptr,
-            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
-                | ImGuiWindowFlags_NoScrollWithMouse | inputBlock
-        );
-        panels.status.draw(ctx);
-        ImGui::End();
     };
 
     auto persistLayoutPreferences = [&] {
@@ -187,23 +179,16 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
         panels.viewport.draw(ctx, true);
         ImGui::End();
 
-        drawStatusBar();
         ImGui::PopStyleVar();
         drawMenuBar();
         return;
     }
 
     if (isMedium) {
-        float const dp            = ctx.displayMetrics.effectiveDpi();
-        float const fallbackRailW = std::min(std::max(44.0f * dp, 44.0f * scale), safeRect.w * 0.15f);
-        float const railW         = !solution.inspectorRailRect.empty()
-                                      ? std::min(solution.inspectorRailRect.w, safeRect.w * 0.15f)
-                                      : fallbackRailW;
-        float const railX         = safeRect.right() - railW;
-        float const workspaceX    = safeRect.x;
-        float const workspaceW    = std::max(1.0f, safeRect.w - railW);
+        float const workspaceX = safeRect.x;
+        float const workspaceW = std::max(1.0f, safeRect.w);
 
-        // Keep viewport >= 55% of workspace height while preserving room for toolbar, ruler, and tracks.
+        // Keep viewport >= 55% of workspace height while preserving room for transport, ruler, and tracks.
         float const maxTimelineH     = std::max(1.0f, contentHeight * 0.45f - kSplitterThickness);
         float const desiredMinTlH    = std::max(150.0f * scale, kTimelineMinHeight);
         float const minTimelineH     = std::min(desiredMinTlH, maxTimelineH);
@@ -216,7 +201,9 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
                                         ? (contentHeight * activeTlRatio)
                                         : solverTimelineH;
         float const timelineHeight  = std::clamp(std::round(targetTimelineH), minTimelineH, maxTimelineH);
-        float const viewportHeight  = std::max(1.0f, contentHeight - timelineHeight - kSplitterThickness);
+        float const upperHeight     = std::max(1.0f, contentHeight - timelineHeight - kSplitterThickness);
+        float const viewportHeight  = std::max(1.0f, upperHeight - transportHeight);
+        float const timelineY       = workTop + upperHeight + kSplitterThickness;
 
         float const drawerMarginY  = std::round(6.0f * scale);
         float const drawerGapRight = std::round(4.0f * scale);
@@ -224,9 +211,11 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
         float const maxDrawerW     = safeRect.w * 0.44f;
         float const baseDrawerW    = !solution.inspectorRect.empty() ? solution.inspectorRect.w
                                                                      : std::clamp(310.0f * scale, minDrawerW, maxDrawerW);
-        float const drawerW =
-            std::min(std::clamp(baseDrawerW, minDrawerW, maxDrawerW), std::max(1.0f, workspaceW - drawerGapRight));
-        float const drawerX = railX - drawerW - drawerGapRight;
+        float const drawerW        = std::min(
+            std::clamp(baseDrawerW, minDrawerW, maxDrawerW),
+            std::max(1.0f, workspaceW - drawerGapRight * 2.0f)
+        );
+        float const drawerX = safeRect.right() - drawerW - drawerGapRight;
         float const drawerY = workTop + drawerMarginY;
         float const drawerH = std::max(120.0f, contentHeight - drawerMarginY * 2.0f);
 
@@ -235,7 +224,7 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
         bool const   drawerOpen        = ctx.ui.inspectorDrawerOpen;
         bool const   pointerOverDrawer = drawerOpen && ImGui::IsMouseHoveringRect(drawerMin, drawerMax, false);
         ImGuiWindowFlags const underDrawerInputBlock =
-            (popupOpen || pointerOverDrawer) ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None;
+            (blockInputs || pointerOverDrawer) ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None;
 
         {
             ImGui::SetNextWindowPos(ImVec2(workspaceX, workTop));
@@ -250,8 +239,107 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
             ImGui::End();
         }
 
+        // Compact drawer toggle buttons (Properties / World) sit at the right end of the transport row.
+        std::string const propLabel  = "playback.refactorEditor.inspector.selection"_tr();
+        std::string const worldLabel = "playback.refactorEditor.inspector.world"_tr();
+        float const       btnPadX    = std::round(10.0f * scale);
+        float const       btnGap     = std::round(4.0f * scale);
+        float const       edgePad    = std::round(8.0f * scale);
+        float const       iconW      = ImGui::CalcTextSize(ICON_PANEL_LEFT).x;
+        float const       gap        = metrics::iconTextGap();
+        float const       propBtnW   = btnPadX * 2.0f + iconW + gap + ImGui::CalcTextSize(propLabel.c_str()).x;
+        float const       worldBtnW  = btnPadX * 2.0f + iconW + gap + ImGui::CalcTextSize(worldLabel.c_str()).x;
+        float const       toggleBarW = std::min(workspaceW * 0.42f, edgePad * 2.0f + propBtnW + btnGap + worldBtnW);
+        float const       transportW = std::max(1.0f, workspaceW - toggleBarW);
+        float const       transportY = workTop + viewportHeight;
+
         {
-            float const timelineY = workTop + viewportHeight + kSplitterThickness;
+            ImGui::SetNextWindowPos(ImVec2(workspaceX, transportY));
+            ImGui::SetNextWindowSize(ImVec2(transportW, transportHeight));
+            ImGui::Begin(
+                "##DesktopTransportBar",
+                nullptr,
+                ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
+                    | ImGuiWindowFlags_NoScrollWithMouse | panelLayer | underDrawerInputBlock
+            );
+            panels.timeline.drawDesktopTransportBar(ctx, !blockInputs && !pointerOverDrawer);
+            ImGui::End();
+        }
+
+        {
+            ImGui::SetNextWindowPos(ImVec2(workspaceX + transportW, transportY));
+            ImGui::SetNextWindowSize(ImVec2(toggleBarW, transportHeight));
+            ImGui::Begin(
+                "##MediumInspectorToggle",
+                nullptr,
+                ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
+                    | ImGuiWindowFlags_NoScrollWithMouse | panelLayer | underDrawerInputBlock
+            );
+            auto*       dl      = ImGui::GetWindowDrawList();
+            ImVec2      origin  = ImGui::GetCursorScreenPos();
+            auto const& uiTheme = playback::ui::ctx().theme;
+            dl->AddRectFilled(
+                origin,
+                {origin.x + toggleBarW, origin.y + transportHeight},
+                playback::ui::toImU32(uiTheme.colors.surfaceContainerLow)
+            );
+            dl->AddLine(
+                origin,
+                {origin.x + toggleBarW, origin.y},
+                playback::ui::toImU32(uiTheme.colors.outlineVariant),
+                1.0f
+            );
+
+            float const btnH     = std::round(28.0f * scale);
+            float const btnY     = origin.y + std::round((transportHeight - btnH) * 0.5f);
+            float const rounding = std::round(6.0f * scale);
+            auto const  drawToggleBtn =
+                [&](state::editor::InspectorPage page, char const* icon, std::string const& label, float x, float w) {
+                    bool const active = ctx.ui.inspectorDrawerOpen && ctx.ui.inspectorPage == page;
+                    ImGui::SetCursorScreenPos({x, btnY});
+                    ImGui::PushID(static_cast<int>(page));
+                    bool const clicked = ImGui::InvisibleButton("##medium-drawer-toggle", {w, btnH});
+                    bool const hovered = ImGui::IsItemHovered();
+                    bool const held    = ImGui::IsItemActive();
+                    ImGui::PopID();
+
+                    ImU32 const bgCol     = active ? theme::kAccent
+                                                   : (held ? theme::kSurfaceActive
+                                                           : (hovered ? theme::kSurfaceHover : theme::kSurfaceInteractive));
+                    ImU32 const borderCol = active ? theme::kAccent : theme::kBorderSubtle;
+                    dl->AddRectFilled({x, btnY}, {x + w, btnY + btnH}, bgCol, rounding);
+                    dl->AddRect({x, btnY}, {x + w, btnY + btnH}, borderCol, rounding);
+
+                    ImU32 const textCol = active ? theme::kButtonPrimaryText : theme::kText;
+                    float const ty      = std::round(btnY + (btnH - ImGui::GetTextLineHeight()) * 0.5f);
+                    float       tx      = x + btnPadX;
+                    dl->AddText({tx, ty}, textCol, icon);
+                    tx += iconW + gap;
+                    dl->PushClipRect({tx, btnY}, {x + w - btnPadX * 0.5f, btnY + btnH}, true);
+                    dl->AddText({tx, ty}, textCol, label.c_str());
+                    dl->PopClipRect();
+
+                    if (clicked) {
+                        if (active) {
+                            ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
+                        } else {
+                            panels.details.setActivePage(page);
+                            ctx.dispatch(state::editor::actions::SetInspectorPage{page});
+                            ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{true});
+                        }
+                        mLastMediumPage = page;
+                    }
+                };
+
+            float const rightEdge = origin.x + toggleBarW - edgePad;
+            float const worldX    = std::max(origin.x + edgePad, rightEdge - worldBtnW);
+            float const propX     = std::max(origin.x + edgePad, worldX - btnGap - propBtnW);
+            drawToggleBtn(state::editor::InspectorPage::Selection, ICON_PANEL_LEFT, propLabel, propX, propBtnW);
+            drawToggleBtn(state::editor::InspectorPage::World, ICON_WORLD, worldLabel, worldX, worldBtnW);
+            ImGui::End();
+        }
+
+        {
             ImGui::SetNextWindowPos(ImVec2(workspaceX, timelineY));
             ImGui::SetNextWindowSize(ImVec2(workspaceW, timelineHeight));
             ImGui::Begin(
@@ -260,7 +348,10 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
                     | ImGuiWindowFlags_NoScrollWithMouse | panelLayer | underDrawerInputBlock
             );
-            panels.timeline.draw(ctx, !popupOpen && !pointerOverDrawer);
+            TimelinePanel::DisplayOptions timelineOptions{};
+            timelineOptions.hideTopToolbar = true;
+            timelineOptions.hideToolStrip  = true;
+            panels.timeline.draw(ctx, !blockInputs && !pointerOverDrawer, timelineOptions);
             ImGui::End();
         }
 
@@ -271,7 +362,7 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
                 {workspaceX,              workTop   },
                 {workspaceX + workspaceW, workBottom}
             };
-            float const splitterY = workTop + viewportHeight;
+            float const splitterY = workTop + upperHeight;
             ImGui::SetNextWindowPos(ImVec2(workspaceX, splitterY));
             ImGui::SetNextWindowSize(ImVec2(workspaceW, kSplitterThickness));
             ImGui::Begin(
@@ -297,85 +388,6 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
             ImGui::End();
         }
         ImGui::PopStyleVar(2);
-
-        // Permanently docked 44dp vertical icon rail on the far right.
-        {
-            ImGui::SetNextWindowPos(ImVec2(railX, workTop));
-            ImGui::SetNextWindowSize(ImVec2(railW, contentHeight));
-            ImGui::Begin(
-                "##MediumInspectorRail",
-                nullptr,
-                ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove
-                    | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
-                    | ImGuiWindowFlags_NoSavedSettings | panelLayer | inputBlock
-            );
-            ImVec2 const railOrigin = ImGui::GetCursorScreenPos();
-            auto*        dl         = ImGui::GetWindowDrawList();
-            auto const&  uiTheme    = playback::ui::ctx().theme;
-            dl->AddRectFilled(
-                railOrigin,
-                {railOrigin.x + railW, railOrigin.y + contentHeight},
-                playback::ui::toImU32(uiTheme.colors.surfaceContainerLow)
-            );
-            dl->AddLine(
-                railOrigin,
-                {railOrigin.x, railOrigin.y + contentHeight},
-                playback::ui::toImU32(uiTheme.colors.outlineVariant),
-                1.0f
-            );
-
-            struct RailEntry {
-                state::editor::InspectorPage page;
-                char const*                  icon;
-                std::string                  tooltip;
-            };
-            std::array const entries{
-                RailEntry{
-                          state::editor::InspectorPage::Selection,
-                          ICON_PANEL_LEFT,
-                          "playback.refactorEditor.inspector.selection"_tr()
-                },
-                RailEntry{state::editor::InspectorPage::World,    ICON_WORLD,    "playback.refactorEditor.inspector.world"_tr()   },
-                RailEntry{state::editor::InspectorPage::Export,   ICON_EXPORT,   "playback.refactorEditor.inspector.export"_tr()  },
-                RailEntry{state::editor::InspectorPage::Settings, ICON_SETTINGS, "playback.refactorEditor.inspector.settings"_tr()},
-            };
-
-            float const btnSize = std::min(std::max(metrics::iconButton(), 32.0f * scale), railW - 6.0f * scale);
-            float const gap     = std::round(4.0f * scale);
-            float       y       = railOrigin.y + std::round(6.0f * scale);
-
-            for (auto const& entry : entries) {
-                bool const   active = ctx.ui.inspectorDrawerOpen && ctx.ui.inspectorPage == entry.page;
-                ImVec2 const btnPos{std::round(railOrigin.x + (railW - btnSize) * 0.5f), y};
-                ImGui::SetCursorScreenPos(btnPos);
-                ImGui::PushID(static_cast<int>(entry.page));
-                bool const clicked = ImGui::InvisibleButton("##medium-rail-btn", {btnSize, btnSize});
-                bool const hovered = ImGui::IsItemHovered();
-                bool const held    = ImGui::IsItemActive();
-                widgets::itemTooltip(entry.tooltip.c_str());
-                ImGui::PopID();
-                if (clicked) {
-                    if (active) {
-                        ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
-                    } else {
-                        panels.details.setActivePage(entry.page);
-                        ctx.dispatch(state::editor::actions::SetInspectorPage{entry.page});
-                        ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{true});
-                    }
-                    mLastMediumPage = entry.page;
-                }
-
-                ImU32 const iconCol = widgets::drawRailButtonChrome(dl, btnPos, btnSize, active, hovered, held, true);
-                widgets::drawIconAtCentre(
-                    dl,
-                    entry.icon,
-                    {btnPos.x + btnSize * 0.5f, btnPos.y + btnSize * 0.5f},
-                    iconCol
-                );
-                y += btnSize + gap;
-            }
-            ImGui::End();
-        }
 
         // Frosted slide-over overlay inspector drawer immediately to the left of the 44dp icon rail.
         if (ctx.ui.inspectorDrawerOpen) {
@@ -446,7 +458,7 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
             ImGui::End();
             ImGui::PopStyleVar();
 
-            if (ctx.ui.inspectorDrawerOpen && !popupOpen && !ImGui::GetIO().WantTextInput && !ImGui::IsAnyItemActive()
+            if (ctx.ui.inspectorDrawerOpen && !blockInputs && !ImGui::GetIO().WantTextInput && !ImGui::IsAnyItemActive()
                 && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
                 ctx.dispatch(state::editor::actions::SetInspectorDrawerOpen{false});
                 widgets::consumeEscape();
@@ -454,13 +466,12 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
             mLastMediumPage = ctx.ui.inspectorPage;
         }
 
-        drawStatusBar();
         ImGui::PopStyleVar();
         drawMenuBar();
         return;
     }
 
-    // Expanded / Studio docked multi-pane workstation layout, respecting safeRect.
+    // Expanded / Large / ExtraLarge docked multi-pane workstation layout, respecting safeRect.
     float const maxDetailsRatio     = std::min(0.50f, 1.0f - kViewportMinWidth / std::max(1.0f, safeRect.w));
     float const minDetailsRatio     = std::min(kDetailsMinWidth / std::max(1.0f, safeRect.w), maxDetailsRatio);
     float const clampedDetailsRatio = std::clamp(ctx.ui.detailsWidthRatio, minDetailsRatio, maxDetailsRatio);
@@ -469,16 +480,19 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
     }
     float const detailsWidth        = safeRect.w * clampedDetailsRatio;
     float const leftWidth           = safeRect.w - detailsWidth;
-    float const maxTimelineRatio    = std::min(0.70f, 1.0f - kViewportMinHeight / contentHeight);
+    float const maxTimelineRatio    = std::min(0.70f, 1.0f - (kViewportMinHeight + transportHeight) / contentHeight);
     float const minTimelineRatio    = std::min(kTimelineMinHeight / contentHeight, maxTimelineRatio);
     float const activeTimelineRatio = std::clamp(ctx.ui.timelineHeightRatio, minTimelineRatio, maxTimelineRatio);
     float const timelineHeight      = std::round(contentHeight * activeTimelineRatio);
-    float const viewportHeight      = std::max(1.0f, contentHeight - timelineHeight - kSplitterThickness);
+    float const upperHeight         = std::max(1.0f, contentHeight - timelineHeight - kSplitterThickness);
+    float const viewportHeight      = std::max(1.0f, upperHeight - transportHeight);
+    float const timelineSplitterY   = workTop + upperHeight;
+    float const timelineY           = timelineSplitterY + kSplitterThickness;
 
     {
         float const detailsX = safeRect.right() - detailsWidth;
         float const detailsY = workTop;
-        float const detailsH = contentHeight;
+        float const detailsH = upperHeight;
 
         ImGui::SetNextWindowPos(ImVec2(detailsX, detailsY));
         ImGui::SetNextWindowSize(ImVec2(detailsWidth, detailsH));
@@ -488,12 +502,9 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar | panelLayer
                 | inputBlock
         );
-        Rect const preview =
-            (ctx.ui.inspectorDrawerOpen && ctx.layoutSolution.layoutClass == core::ui::LayoutClass::Compact)
-                ? Rect{}
-                : panels.viewport.videoRect();
+        Rect const preview = panels.viewport.videoRect();
         panels.details.exportPage().setPreviewArea(preview.min, preview.max, detailsX);
-        panels.details.draw(ctx, DetailsPanel::ChromeMode::VerticalRail);
+        panels.details.draw(ctx, DetailsPanel::ChromeMode::TopTabs);
         ImGui::End();
     }
 
@@ -513,16 +524,31 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
     }
 
     {
-        float const timelineY = workTop + viewportHeight + kSplitterThickness;
+        ImGui::SetNextWindowPos(ImVec2(safeRect.x, workTop + viewportHeight));
+        ImGui::SetNextWindowSize(ImVec2(workspaceWidth, transportHeight));
+        ImGui::Begin(
+            "##DesktopTransportBar",
+            nullptr,
+            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
+                | ImGuiWindowFlags_NoScrollWithMouse | panelLayer | inputBlock
+        );
+        panels.timeline.drawDesktopTransportBar(ctx, !blockInputs);
+        ImGui::End();
+    }
+
+    {
         ImGui::SetNextWindowPos(ImVec2(safeRect.x, timelineY));
-        ImGui::SetNextWindowSize(ImVec2(workspaceWidth, timelineHeight));
+        ImGui::SetNextWindowSize(ImVec2(safeRect.w, timelineHeight));
         ImGui::Begin(
             "##TimelinePanel",
             nullptr,
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
                 | ImGuiWindowFlags_NoScrollWithMouse | panelLayer | inputBlock
         );
-        panels.timeline.draw(ctx, !popupOpen);
+        TimelinePanel::DisplayOptions timelineOptions{};
+        timelineOptions.hideTopToolbar = true;
+        timelineOptions.hideToolStrip  = true;
+        panels.timeline.draw(ctx, !blockInputs, timelineOptions);
         ImGui::End();
     }
 
@@ -531,13 +557,13 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
 
     {
-        Rect const fullArea{
-            {safeRect.x,       workTop   },
-            {safeRect.right(), workBottom}
+        Rect const upperArea{
+            {safeRect.x,       workTop          },
+            {safeRect.right(), timelineSplitterY}
         };
         float const splitterX = safeRect.right() - detailsWidth - kSplitterThickness * 0.5f;
         ImGui::SetNextWindowPos(ImVec2(splitterX, workTop));
-        ImGui::SetNextWindowSize(ImVec2(kSplitterThickness, contentHeight));
+        ImGui::SetNextWindowSize(ImVec2(kSplitterThickness, upperHeight));
         ImGui::Begin(
             "##DetailsSplitter",
             nullptr,
@@ -546,7 +572,7 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
                 | inputBlock
         );
         float const nextDetailsRatio =
-            panels.splitter.drawVerticalSplit(ctx.ui.detailsWidthRatio, fullArea, minDetailsRatio, maxDetailsRatio);
+            panels.splitter.drawVerticalSplit(ctx.ui.detailsWidthRatio, upperArea, minDetailsRatio, maxDetailsRatio);
         if (std::abs(nextDetailsRatio - ctx.ui.detailsWidthRatio) > 1e-5f) {
             ctx.dispatch(
                 state::editor::actions::SetDetailsWidthRatio{
@@ -559,14 +585,13 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
     }
 
     {
-        Rect const leftArea{
-            {safeRect.x,             workTop   },
-            {safeRect.x + leftWidth, workBottom}
+        Rect const fullArea{
+            {safeRect.x,       workTop   },
+            {safeRect.right(), workBottom}
         };
-        // The band is the gap between the viewport and the timeline.
-        float const splitterY = workTop + viewportHeight;
-        ImGui::SetNextWindowPos(ImVec2(safeRect.x, splitterY));
-        ImGui::SetNextWindowSize(ImVec2(leftWidth, kSplitterThickness));
+        // The band spans the full width between the upper workspace and the timeline.
+        ImGui::SetNextWindowPos(ImVec2(safeRect.x, timelineSplitterY));
+        ImGui::SetNextWindowSize(ImVec2(safeRect.w, kSplitterThickness));
         ImGui::Begin(
             "##TimelineSplitter",
             nullptr,
@@ -577,7 +602,7 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
         float const prevTopShare = 1.0f - (timelineHeight / contentHeight);
         float const nextTopShare =
             panels.splitter
-                .drawHorizontalSplit(prevTopShare, leftArea, 1.0f - maxTimelineRatio, 1.0f - minTimelineRatio);
+                .drawHorizontalSplit(prevTopShare, fullArea, 1.0f - maxTimelineRatio, 1.0f - minTimelineRatio);
         if (std::abs(nextTopShare - prevTopShare) > 1e-5f) {
             ctx.dispatch(
                 state::editor::actions::SetTimelineHeightRatio{
@@ -591,7 +616,6 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
     }
     ImGui::PopStyleVar(2);
 
-    drawStatusBar();
     ImGui::PopStyleVar();
     drawMenuBar();
 }

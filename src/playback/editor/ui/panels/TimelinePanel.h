@@ -34,11 +34,14 @@ public:
         bool compactSheetMode{
             false
         }; // Hides desktop toolbar, V/B/C/P tool strip & track search bar for Mobile 42% BottomSheet
+        bool hideTopToolbar{false};
+        bool hideToolStrip{false};
         bool showOverviewMinimap{false}; // Reserved layout option; overview cues now live inside the bottom range bar
     };
 
     void draw(EditorFrameContext const& ctx, bool allowInput);
     void draw(EditorFrameContext const& ctx, bool allowInput, DisplayOptions const& options);
+    void drawDesktopTransportBar(EditorFrameContext const& ctx, bool allowInput);
 
     void seekTo(EditorFrameContext const& ctx, int tick);
     void seekRelative(EditorFrameContext const& ctx, int tickDelta);
@@ -104,6 +107,7 @@ private:
         float                 canvasLeft{};
         float                 canvasWidth{};
         bool                  compactSheetMode{false};
+        bool                  hideTopToolbar{false};
         timeline_toolbar::Fit toolbarFit{};
     };
 
@@ -243,6 +247,8 @@ private:
     float drawTimecodeReadout(EditorFrameContext const& ctx, float height, int displayTick, bool showTotal);
     void  drawTransportGroup(EditorFrameContext const& ctx, float height, float startX);
     void  drawExportRangeGroup(EditorFrameContext const& ctx, float rowY, float startX);
+    void  drawTransportSpeedPopup(EditorFrameContext const& ctx);
+    void  drawTransportIoPopup(EditorFrameContext const& ctx);
 
     TrackTreeModel mTrackTree;
     Animator       mAnimator;
@@ -262,6 +268,12 @@ private:
     std::chrono::steady_clock::time_point mDebouncedSeekDeadline{};
     bool                                  mHasLastPaused{false};
     bool                                  mLastPaused{false};
+    bool                                  mTransportTickEditing{false};
+    int                                   mTransportTickEditValue{0};
+    bool                                  mTransportTickFocusPending{false};
+    int                                   mTransportRepeatDelta{0};
+    std::chrono::steady_clock::time_point mTransportRepeatStart{};
+    std::chrono::steady_clock::time_point mTransportRepeatLast{};
     std::string                           mLastProjectPath;
     int                                   mRulerDragTick{-1};
     std::string    mTrackSearch;

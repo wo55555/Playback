@@ -250,5 +250,33 @@ TEST_F(ReplayBrowserViewModelTest, SnapshotUpdatePrunesRemovedSelections) {
     EXPECT_EQ((*vm_.uiState().selectedReplay())->replayId, "a.playback");
 }
 
+TEST_F(ReplayBrowserViewModelTest, NormalizeReplayBaseNameTrimsAndStripsSingleExtensionCaseInsensitively) {
+    EXPECT_EQ(ReplayBrowserViewModel::normalizeReplayBaseName("  Alpha Run  "), "Alpha Run");
+    EXPECT_EQ(ReplayBrowserViewModel::normalizeReplayBaseName("  Alpha Run.playback  "), "Alpha Run");
+    EXPECT_EQ(ReplayBrowserViewModel::normalizeReplayBaseName("Beta.PLAYBACK"), "Beta");
+    EXPECT_EQ(ReplayBrowserViewModel::normalizeReplayBaseName("Gamma.Playback.playback"), "Gamma.Playback");
+    EXPECT_EQ(ReplayBrowserViewModel::normalizeReplayBaseName("   .playback  "), "");
+}
+
+TEST_F(ReplayBrowserViewModelTest, RenameInlineErrorDetectsBlankDuplicateAndAllowsSelf) {
+    vm_.dispatch(actions::SelectItem{"a.playback", 0, false, false});
+    vm_.dispatch(actions::OpenRenameDialog{});
+
+    // Keeping the selected replay's own name (ignoring case and .playback suffix) is valid.
+    vm_.dispatch(actions::SetRenameBuffer{"  alpha run.PLAYBACK "});
+    EXPECT_TRUE(vm_.renameInlineError().empty());
+
+    // Blank or extension-only input reports the empty-name error key.
+    vm_.dispatch(actions::SetRenameBuffer{"  \t .playback  "});
+    EXPECT_EQ(vm_.renameInlineError(), "playback.replayBrowser.renameEmptyError");
+
+    // Colliding case-insensitively with another replay reports the duplicate error key.
+    vm_.dispatch(actions::SetRenameBuffer{"beta build.Playback"});
+    EXPECT_EQ(vm_.renameInlineError(), "playback.replayBrowser.renameDuplicateError");
+
+    vm_.dispatch(actions::SetRenameBuffer{"Unique Name"});
+    EXPECT_TRUE(vm_.renameInlineError().empty());
+}
+
 } // namespace
 } // namespace playback::state::browser

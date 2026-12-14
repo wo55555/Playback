@@ -151,6 +151,9 @@ public:
     [[nodiscard]] ReplayBrowserUiState const&                         uiState() const noexcept;
     [[nodiscard]] core::util::StateStore<ReplayBrowserUiState> const& store() const noexcept;
 
+    [[nodiscard]] static std::string normalizeReplayBaseName(std::string_view raw);
+    [[nodiscard]] std::string        renameInlineError() const;
+
 private:
     SubmitDomainAction                           mSubmitDomainAction;
     core::util::StateStore<ReplayBrowserUiState> mStore{};

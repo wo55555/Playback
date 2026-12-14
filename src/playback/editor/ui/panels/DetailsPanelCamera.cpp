@@ -268,7 +268,7 @@ void drawCompactSubjectPicker(
 
 float keyframeLabelWidth() {
     return measureLabelColumn({
-        "playback.refactorEditor.details.tick"_tr(),
+        "playback.refactorEditor.inspector.keyframeTick"_tr(),
         "playback.refactorEditor.details.lensMode"_tr(),
         "playback.refactorEditor.details.position"_tr(),
         "playback.refactorEditor.details.rotation"_tr(),
@@ -444,7 +444,8 @@ bool DetailsPanel::drawClip(EditorFrameContext const& ctx) {
     bool const  editable = !camera->locked && !clip->locked;
     float const scale    = metrics::scale();
 
-    std::string const subtitle = camera->name + " · " + formatTick(clip->inTick) + " - " + formatTick(clip->outTick);
+    std::string const subtitle = "playback.refactorEditor.inspector.writeTarget"_tr(camera->name) + " · "
+                               + formatTick(clip->inTick) + " - " + formatTick(clip->outTick);
     std::string const lockBadge =
         (camera->locked || clip->locked) ? "playback.refactorEditor.details.locked"_tr() : std::string{};
     property::InspectorHeaderOptions headerOpts{};
@@ -499,6 +500,10 @@ bool DetailsPanel::drawClip(EditorFrameContext const& ctx) {
         outputDurationSec = mapping.outputSecondsBetween(clip->inTick, clip->outTick);
     }
 
+    int const  playhead  = ctx.state.currentTick;
+    bool const canSetIn  = editable && minIn <= playhead && playhead < clip->outTick && playhead != clip->inTick;
+    bool const canSetOut = editable && clip->inTick < playhead && playhead <= maxOut && playhead != clip->outTick;
+
     if (property::beginCard("##card-clip-timing", "playback.refactorEditor.details.cardTiming"_tr().c_str())) {
         float const clipLabelW = measureLabelColumn({
             "playback.refactorEditor.details.start"_tr(),
@@ -507,7 +512,6 @@ bool DetailsPanel::drawClip(EditorFrameContext const& ctx) {
             "playback.refactorEditor.details.outputDuration"_tr(),
         });
 
-        ImGui::BeginDisabled(!editable);
         ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {6.0f * scale, 3.0f * scale});
         if (ImGui::BeginTable(
                 "##clip-properties",
@@ -517,45 +521,117 @@ bool DetailsPanel::drawClip(EditorFrameContext const& ctx) {
             ImGui::TableSetupColumn("##label", ImGuiTableColumnFlags_WidthFixed, clipLabelW);
             ImGui::TableSetupColumn("##value", ImGuiTableColumnFlags_WidthStretch);
 
-            int inTick = clip->inTick;
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("%s", "playback.refactorEditor.details.start"_tr().c_str());
-            ImGui::TableNextColumn();
-            drawInputWithHint(formatTick(clip->inTick), [&] {
-                ImGui::InputInt("##clip-in", &inTick, 0, 0);
-                if (ImGui::IsItemDeactivatedAfterEdit()) {
-                    inTick = std::clamp(inTick, minIn, std::max(minIn, clip->outTick - 1));
-                    if (inTick != clip->inTick) {
-                        EditorAction action{EditorActionType::MoveAndTrimClip};
-                        action.id            = clip->id;
-                        action.tick          = inTick;
-                        action.secondaryTick = clip->outTick;
-                        ctx.submitAction(std::move(action));
-                    }
+            auto const drawClipTickRow = [&](char const* label,
+                                             int         currentTickValue,
+                                             auto&&      drawInputFn,
+                                             char const* setBtnId,
+                                             char const* setTip,
+                                             bool        canSet,
+                                             auto&&      onSetCurrentFn,
+                                             char const* jumpBtnId,
+                                             char const* jumpTip,
+                                             auto&&      onJumpFn) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("%s", label);
+                ImGui::TableNextColumn();
+
+                std::string const hintText = formatTick(currentTickValue);
+                float const       btnSize  = widgets::iconButtonSize();
+                float const       btnGap   = 3.0f * scale;
+                float const       hintW    = ImGui::CalcTextSize(hintText.c_str()).x;
+                float const       availW   = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+                float const       buttonsW = btnSize * 2.0f + btnGap * 2.0f;
+                float const       inputW   = availW - buttonsW - hintW - btnGap;
+
+                ImGui::BeginDisabled(!editable);
+                if (inputW >= 48.0f * scale) {
+                    ImGui::SetNextItemWidth(inputW);
+                    drawInputFn();
+                    ImGui::SameLine(0.0f, btnGap);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextDisabled("%s", hintText.c_str());
+                    ImGui::SameLine(0.0f, btnGap);
+                } else {
+                    ImGui::SetNextItemWidth(std::max(48.0f * scale, availW - buttonsW));
+                    drawInputFn();
+                    ImGui::SameLine(0.0f, btnGap);
                 }
-            });
+                if (widgets::iconButton(setBtnId, ICON_CLOCK, setTip, canSet)) {
+                    onSetCurrentFn();
+                }
+                ImGui::EndDisabled();
+                // Keep jump-to-tick outside the disabled scope so locked clips remain inspectable.
+                ImGui::SameLine(0.0f, btnGap);
+                if (widgets::iconButton(jumpBtnId, ICON_EYE, jumpTip, true)) {
+                    onJumpFn();
+                }
+            };
+
+            int inTick = clip->inTick;
+            drawClipTickRow(
+                "playback.refactorEditor.details.start"_tr().c_str(),
+                clip->inTick,
+                [&] {
+                    ImGui::InputInt("##clip-in", &inTick, 0, 0);
+                    if (ImGui::IsItemDeactivatedAfterEdit()) {
+                        inTick = std::clamp(inTick, minIn, std::max(minIn, clip->outTick - 1));
+                        if (inTick != clip->inTick) {
+                            EditorAction action{EditorActionType::MoveAndTrimClip};
+                            action.id            = clip->id;
+                            action.tick          = inTick;
+                            action.secondaryTick = clip->outTick;
+                            ctx.submitAction(std::move(action));
+                        }
+                    }
+                },
+                "##clip-set-in",
+                "playback.refactorEditor.inspector.clipSetStart"_tr().c_str(),
+                canSetIn,
+                [&] {
+                    EditorAction action{EditorActionType::MoveAndTrimClip};
+                    action.id            = clip->id;
+                    action.tick          = playhead;
+                    action.secondaryTick = clip->outTick;
+                    ctx.submitAction(std::move(action));
+                },
+                "##clip-jump-in",
+                "playback.refactorEditor.inspector.clipJumpStart"_tr().c_str(),
+                [&] { ctx.dispatch(state::editor::actions::SeekTo{clip->inTick}); }
+            );
 
             int outTick = clip->outTick;
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("%s", "playback.refactorEditor.details.end"_tr().c_str());
-            ImGui::TableNextColumn();
-            drawInputWithHint(formatTick(clip->outTick), [&] {
-                ImGui::InputInt("##clip-out", &outTick, 0, 0);
-                if (ImGui::IsItemDeactivatedAfterEdit()) {
-                    outTick = std::clamp(outTick, std::min(maxOut, clip->inTick + 1), maxOut);
-                    if (outTick != clip->outTick) {
-                        EditorAction action{EditorActionType::MoveAndTrimClip};
-                        action.id            = clip->id;
-                        action.tick          = clip->inTick;
-                        action.secondaryTick = outTick;
-                        ctx.submitAction(std::move(action));
+            drawClipTickRow(
+                "playback.refactorEditor.details.end"_tr().c_str(),
+                clip->outTick,
+                [&] {
+                    ImGui::InputInt("##clip-out", &outTick, 0, 0);
+                    if (ImGui::IsItemDeactivatedAfterEdit()) {
+                        outTick = std::clamp(outTick, std::min(maxOut, clip->inTick + 1), maxOut);
+                        if (outTick != clip->outTick) {
+                            EditorAction action{EditorActionType::MoveAndTrimClip};
+                            action.id            = clip->id;
+                            action.tick          = clip->inTick;
+                            action.secondaryTick = outTick;
+                            ctx.submitAction(std::move(action));
+                        }
                     }
-                }
-            });
+                },
+                "##clip-set-out",
+                "playback.refactorEditor.inspector.clipSetEnd"_tr().c_str(),
+                canSetOut,
+                [&] {
+                    EditorAction action{EditorActionType::MoveAndTrimClip};
+                    action.id            = clip->id;
+                    action.tick          = clip->inTick;
+                    action.secondaryTick = playhead;
+                    ctx.submitAction(std::move(action));
+                },
+                "##clip-jump-out",
+                "playback.refactorEditor.inspector.clipJumpEnd"_tr().c_str(),
+                [&] { ctx.dispatch(state::editor::actions::SeekTo{clip->outTick}); }
+            );
 
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
@@ -578,12 +654,10 @@ bool DetailsPanel::drawClip(EditorFrameContext const& ctx) {
             ImGui::EndTable();
         }
         ImGui::PopStyleVar();
-        ImGui::EndDisabled();
         property::endCard();
     }
 
     if (property::beginCard("##card-clip-actions", "playback.refactorEditor.details.cardActions"_tr().c_str())) {
-        int const  playhead = ctx.state.currentTick;
         bool const canSplit = editable && clip->inTick < playhead && playhead < clip->outTick;
         if (property::actionButton(
                 "playback.refactorEditor.details.splitClipAtPlayhead"_tr().c_str(),
@@ -1500,7 +1574,11 @@ bool DetailsPanel::drawKeyframe(EditorFrameContext const& ctx) {
             ctx.dispatch(state::editor::actions::SeekTo{originalTick});
         }
     };
-    property::beginInspector("playback.refactorEditor.details.cameraKeyframe"_tr(), camera->name, headerOpts);
+    property::beginInspector(
+        "playback.refactorEditor.details.cameraKeyframe"_tr(),
+        "playback.refactorEditor.inspector.writeTarget"_tr(camera->name),
+        headerOpts
+    );
 
     if (cutCount > 0) {
         property::statusPill("playback.refactorEditor.details.clipCutsSelected"_tr(cutCount).c_str(), theme::kWarning);
@@ -1562,7 +1640,7 @@ bool DetailsPanel::drawKeyframe(EditorFrameContext const& ctx) {
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
             ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("%s", "playback.refactorEditor.details.tick"_tr().c_str());
+            ImGui::TextDisabled("%s", "playback.refactorEditor.inspector.keyframeTick"_tr().c_str());
             ImGui::TableNextColumn();
             drawInputWithHint(formatTick(originalTick), [&] {
                 ImGui::InputInt("##tick", &tick, 0, 0);

@@ -119,6 +119,7 @@ private:
     std::optional<core::ui::LayoutClass> mLastLayoutClass;
     std::string                          mPendingDetailReplayId;
     float                                mPendingDetailTimer{0.0f};
+    bool                                 mWasInlineRenameOpen{false};
     playback::editor::ui::Animator       mAnimator;
     float                                mViewTransition{1.0f};
     float                                mBusyTime{};

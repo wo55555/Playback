@@ -49,6 +49,24 @@ findByPath(std::vector<state::ReplayBrowserEntry> const& items, std::filesystem:
     return it == items.end() ? nullptr : &*it;
 }
 
+[[nodiscard]] std::string computeRenameInlineError(ReplayBrowserUiState const& s) {
+    std::string const normalized = ReplayBrowserViewModel::normalizeReplayBaseName(s.renameBuffer);
+    if (normalized.empty()) {
+        return "playback.replayBrowser.renameEmptyError";
+    }
+    auto const selected = s.selectedReplay();
+    for (auto const& entry : s.replays()) {
+        if (selected && entry.replayId == (*selected)->replayId) {
+            continue;
+        }
+        std::string const otherBase = ReplayBrowserViewModel::normalizeReplayBaseName(entry.displayName());
+        if (compareText(otherBase, normalized) == 0) {
+            return "playback.replayBrowser.renameDuplicateError";
+        }
+    }
+    return {};
+}
+
 void rebuildVisible(ReplayBrowserUiState& s) {
     auto const& items = s.replays();
     s.visibleIndices.clear();
@@ -293,7 +311,7 @@ void ReplayBrowserViewModel::dispatch(ReplayBrowserAction const& action) {
                 [&](actions::OpenRenameDialog const&) {
                     auto const replay = s.selectedReplay();
                     if (!replay || !(*replay)->canOpen) return false;
-                    s.renameBuffer     = (*replay)->displayName();
+                    s.renameBuffer     = normalizeReplayBaseName((*replay)->displayName());
                     s.renameDialogOpen = true;
                     return true;
                 },
@@ -306,13 +324,14 @@ void ReplayBrowserViewModel::dispatch(ReplayBrowserAction const& action) {
                     bool const wasOpen = s.renameDialogOpen;
                     s.renameDialogOpen = false;
 
-                    auto const       replay  = s.selectedReplay();
-                    std::string_view trimmed = trimView(s.renameBuffer);
-                    if (replay && (*replay)->canOpen && !trimmed.empty()) {
-                        auto domainAct     = makeDomainAction(state::EditorActionType::RenameReplay);
-                        domainAct.replayId = (*replay)->replayId;
-                        domainAct.path     = (*replay)->path;
-                        domainAct.name     = std::string(trimmed);
+                    auto const        replay     = s.selectedReplay();
+                    std::string const normalized = normalizeReplayBaseName(s.renameBuffer);
+                    std::string const errorKey   = computeRenameInlineError(s);
+                    if (replay && (*replay)->canOpen && errorKey.empty()) {
+                        auto domainAct      = makeDomainAction(state::EditorActionType::RenameReplay);
+                        domainAct.replayId  = (*replay)->replayId;
+                        domainAct.path      = (*replay)->path;
+                        domainAct.name      = normalized;
                         pendingDomainAction = std::move(domainAct);
                     }
                     return wasOpen || pendingDomainAction.has_value();
@@ -431,5 +450,20 @@ void ReplayBrowserViewModel::dispatch(ReplayBrowserAction const& action) {
 ReplayBrowserUiState const& ReplayBrowserViewModel::uiState() const noexcept { return mStore.value(); }
 
 core::util::StateStore<ReplayBrowserUiState> const& ReplayBrowserViewModel::store() const noexcept { return mStore; }
+
+std::string ReplayBrowserViewModel::normalizeReplayBaseName(std::string_view raw) {
+    std::string_view           trimmed = trimView(raw);
+    constexpr std::string_view kSuffix = ".playback";
+    if (trimmed.size() >= kSuffix.size()) {
+        std::string_view const tail = trimmed.substr(trimmed.size() - kSuffix.size());
+        if (compareText(tail, kSuffix) == 0) {
+            trimmed.remove_suffix(kSuffix.size());
+            trimmed = trimView(trimmed);
+        }
+    }
+    return std::string(trimmed);
+}
+
+std::string ReplayBrowserViewModel::renameInlineError() const { return computeRenameInlineError(mStore.value()); }
 
 } // namespace playback::state::browser

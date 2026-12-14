@@ -471,7 +471,8 @@ void TimelinePanel::draw(EditorFrameContext const& ctx, bool allowInput, Display
     layout.fullMin          = fullMin;
     layout.fullMax          = {fullMin.x + available.x, fullMin.y + available.y};
     layout.compactSheetMode = options.compactSheetMode;
-    if (options.compactSheetMode) {
+    layout.hideTopToolbar   = options.hideTopToolbar;
+    if (options.compactSheetMode || options.hideTopToolbar) {
         layout.toolbarFit  = {};
         layout.titleBottom = fullMin.y;
     } else if (ctx.uiMetrics.isCompact()) {
@@ -502,10 +503,10 @@ void TimelinePanel::draw(EditorFrameContext const& ctx, bool allowInput, Display
     layout.camerasTop     = layout.bodyTop;
     layout.bodyBottom     = layout.fullMax.y - rangeBarH;
 
+    bool const  hideToolStrip = options.compactSheetMode || options.hideToolStrip;
     float const toolStripW =
-        options.compactSheetMode
-            ? 0.0f
-            : (touch ? std::max(metrics::rail(), std::round(touchMinHit) + 2.0f * uiScale) : metrics::rail());
+        hideToolStrip ? 0.0f
+                      : (touch ? std::max(metrics::rail(), std::round(touchMinHit) + 2.0f * uiScale) : metrics::rail());
     layout.toolStripRight = fullMin.x + toolStripW;
     layout.listLeft       = layout.toolStripRight;
     float const fontSize  = ImGui::GetFontSize();
@@ -529,11 +530,11 @@ void TimelinePanel::draw(EditorFrameContext const& ctx, bool allowInput, Display
     auto* drawList = ImGui::GetWindowDrawList();
     drawList->AddRectFilled(fullMin, layout.fullMax, theme::kTimelineBg);
 
-    if (!options.compactSheetMode) {
+    if (!options.compactSheetMode && !options.hideTopToolbar) {
         drawTitleRow(ctx, layout, displayTick);
     }
     drawSceneTabs(ctx, layout, allowInput);
-    if (!options.compactSheetMode) {
+    if (!hideToolStrip) {
         drawToolStrip(ctx, layout, allowInput);
     }
 
@@ -765,6 +766,7 @@ void TimelinePanel::draw(EditorFrameContext const& ctx, bool allowInput, Display
         }
         y = rowBottom;
     }
+    float const tracksBottom = std::clamp(y, layout.bodyTop, layout.bodyBottom);
     if (state.totalTicks > 0 && layout.bodyBottom > layout.camerasTop) {
         std::vector<std::pair<int, int>> activeIntervals;
         for (auto const& camera : project->cameras) {
@@ -810,55 +812,18 @@ void TimelinePanel::draw(EditorFrameContext const& ctx, bool allowInput, Display
         drawList->AddLine({guideX, layout.rulerTop}, {guideX, layout.bodyBottom}, theme::kIconHighlight, 1.5f);
     }
 
-    auto const badge = computePlayheadBadge(
-        layout.canvasLeft,
-        layout.fullMax.x,
-        layout.rulerTop,
-        layout.headerHeight,
-        scale,
-        pass.displayTick,
-        hasMarkerAt(ctx.state.project, pass.displayTick)
-    );
-    drawList->AddLine({badge.playheadX, layout.bodyTop}, {badge.playheadX, layout.bodyBottom}, theme::kPlayhead, 1.5f);
+    float const playheadX = std::round(scale.xAt(static_cast<float>(pass.displayTick)));
+    if (tracksBottom > layout.bodyTop) {
+        drawList->AddLine({playheadX, layout.bodyTop}, {playheadX, tracksBottom}, theme::kPlayhead, 2.0f);
+    }
     {
-        ImFont* const font     = ImGui::GetFont();
-        float const   rounding = 3.0f * uiScale;
-        drawList->AddRectFilled(
-            {badge.badgeX, badge.badgeY},
-            {badge.badgeX + badge.badgeW, badge.badgeY + badge.badgeH},
-            theme::kPlayhead,
-            rounding
-        );
-        float const contentX =
-            badge.badgeX + (badge.badgeW - badge.textSize.x - badge.markerW - badge.markerGap) * 0.5f;
-        if (badge.markerW > 0.0f) {
-            // The same tag shape as the marker pins, in the label colour so it reads on the orange badge.
-            float const flagH    = std::round(badge.textSize.y * 0.75f);
-            float const flagTop  = std::round(badge.badgeY + (badge.badgeH - flagH) * 0.5f);
-            float const shoulder = flagTop + flagH - std::round(badge.markerW * 0.5f);
-            drawList->AddRectFilled({contentX, flagTop}, {contentX + badge.markerW, shoulder}, theme::kPlayheadLabel);
-            drawList->AddTriangleFilled(
-                {contentX, shoulder},
-                {contentX + badge.markerW, shoulder},
-                {contentX + badge.markerW * 0.5f, flagTop + flagH},
-                theme::kPlayheadLabel
-            );
-        }
-        drawList->AddText(
-            font,
-            badge.fontSize,
-            {contentX + badge.markerW + badge.markerGap,
-             std::floor(badge.badgeY + (badge.badgeH - badge.textSize.y) * 0.5f + 0.5f)},
-            theme::kPlayheadLabel,
-            badge.text.c_str()
-        );
-        float const halfW  = 4.0f * uiScale;
-        float const capTop = badge.badgeY + badge.badgeH - 0.5f;
-        float const capTip = layout.bodyTop + 1.5f * uiScale;
+        float const halfW  = 5.0f * uiScale;
+        float const capTop = layout.bodyTop - 6.0f * uiScale;
+        float const capTip = layout.bodyTop + 1.0f * uiScale;
         drawList->AddTriangleFilled(
-            {badge.playheadX - halfW, capTop},
-            {badge.playheadX + halfW, capTop},
-            {badge.playheadX, capTip},
+            {playheadX - halfW, capTop},
+            {playheadX + halfW, capTop},
+            {playheadX, capTip},
             theme::kPlayhead
         );
     }

@@ -17,7 +17,7 @@ namespace playback::editor::ui {
 
 class DetailsPanel {
 public:
-    enum class ChromeMode : uint8_t { VerticalRail, CompactTabs, DrawerHeader };
+    enum class ChromeMode : uint8_t { VerticalRail, CompactTabs, DrawerHeader, TopTabs };
 
     void draw(EditorFrameContext const& ctx);
     void draw(EditorFrameContext const& ctx, ChromeMode chrome, bool* closeRequested = nullptr);
@@ -32,6 +32,7 @@ public:
 
 private:
     void drawRail(EditorFrameContext const& ctx, float width, float height);
+    void drawTopTabs(EditorFrameContext const& ctx, float width, float height);
     void drawCompactHeader(EditorFrameContext const& ctx, float width, float height, bool* closeRequested);
     void drawDrawerHeader(EditorFrameContext const& ctx, float width, float height, bool* closeRequested);
     void drawSelectionPage(EditorFrameContext const& ctx);
