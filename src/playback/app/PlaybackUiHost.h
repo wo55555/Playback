@@ -38,6 +38,12 @@ public:
     [[nodiscard]] editor::ui::Rect viewportVideoRect() const;
     [[nodiscard]] editor::ui::Rect viewportOverlayRect() const;
 
+    [[nodiscard]] core::ui::RectF nativeTopExclusionRect() const noexcept;
+    [[nodiscard]] bool            hideNativeMovementControls() const noexcept;
+    [[nodiscard]] bool            isTickInputOpen() const noexcept;
+    [[nodiscard]] bool            isEditorModalOpen() const noexcept;
+    void                          setSoftKeyboardHeightPx(float heightPx) noexcept;
+
     // Syncs EditorViewModel domain state (when bound), draws Browser or Editor surface according to
     // allowBrowser/allowEditor, and draws recording dialogs when enabled.
     ActiveUiSurface drawFrame(

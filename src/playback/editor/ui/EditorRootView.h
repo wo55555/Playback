@@ -42,6 +42,11 @@ public:
     [[nodiscard]] Rect viewportVideoRect(state::editor::EditorUiState const& ui) const;
     [[nodiscard]] Rect viewportOverlayRect() const;
 
+    [[nodiscard]] core::ui::EditorLayoutSolution const& layoutSolution() const noexcept {
+        return mEditorLayoutSolution;
+    }
+    void setSoftKeyboardHeightPx(float heightPx) noexcept { mCompactTouchShell.setSoftKeyboardHeightPx(heightPx); }
+
     void draw(state::editor::EditorViewModel& vm);
 
     [[nodiscard]] static state::editor::EditorViewModel::RuntimeCallbacks makeDefaultRuntimeCallbacks();

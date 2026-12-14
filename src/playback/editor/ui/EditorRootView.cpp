@@ -128,6 +128,7 @@ void EditorRootView::resetVisualState() {
     mLastActiveReplayPath.clear();
     mLastEditorLayoutClass.reset();
     mEditorLayoutSolution = {};
+    mCompactTouchShell.setSoftKeyboardHeightPx(0.0f);
 }
 
 void EditorRootView::setGameTexture(ImTextureID texture) { mViewportPanel.setGameTexture(texture); }

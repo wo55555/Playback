@@ -221,6 +221,30 @@
       }
     ]
   },
+  "dpad_panel": {
+    "bindings": [
+      {
+        "binding_name": "(not #playback_hud_touch_movement_hidden)",
+        "binding_name_override": "#visible"
+      }
+    ]
+  },
+  "move_stick_panel": {
+    "bindings": [
+      {
+        "binding_name": "(not #playback_hud_touch_movement_hidden)",
+        "binding_name_override": "#visible"
+      }
+    ]
+  },
+  "move_stick_control": {
+    "bindings": [
+      {
+        "binding_name": "(not #playback_hud_touch_movement_hidden)",
+        "binding_name_override": "#visible"
+      }
+    ]
+  },
   "root_panel": {
     "modifications": [
       {

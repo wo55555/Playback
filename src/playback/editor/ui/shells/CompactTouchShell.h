@@ -2,6 +2,8 @@
 
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/ui/EditorFrameContext.h"
+#include "playback/editor/ui/shells/CompactMenuModal.h"
+#include "playback/editor/ui/shells/CompactTickInputBar.h"
 #include "playback/editor/ui/shells/EditorShellPanels.h"
 
 namespace playback::editor::ui {
@@ -9,44 +11,28 @@ namespace playback::editor::ui {
 class CompactTouchShell {
 public:
     void draw(EditorShellPanels& panels, EditorFrameContext const& ctx);
+    void setSoftKeyboardHeightPx(float heightPx) noexcept { mSoftKeyboardHeightPx = heightPx; }
 
 private:
-    bool mMultiTrackOpen{false};
-    bool mJogWheelOpen{false};
-    bool mJogNudgeMode{false};
-    bool mFocusCleanMode{false};
-    bool mPrevInspectorOpen{false};
-    bool mPrevTimelineExpanded{false};
-    bool mPrevExternalMaximized{false};
-    bool mRestoreAutoPreviewOnExit{false};
-    bool mUserToggledPreviewInFocus{false};
+    struct StepRepeatState {
+        int    delta{0};
+        double pressTimeSec{0.0};
+        double lastRepeatTimeSec{0.0};
+    };
 
-    float mFixedStripZoom{1.0f};
-
-    // Fixed-center-playhead strip drag state.
-    bool  mScrubbingFixedStrip{false};
-    float mFixedStripDragStartX{0.0f};
-    int   mFixedStripDragStartTick{0};
-    bool  mFixedStripSnapped{false};
-
-    // Slim progress scrubber when SideSheet narrows the bottom dock.
-    bool mScrubbingMiniBar{false};
-
-    // Multi-track BottomSheet handle drag-to-close state.
-    bool  mDraggingMultiTrackHandle{false};
-    float mMultiTrackHandleStartY{0.0f};
-
-    // Right SideSheet left-edge grabber drag-to-close state.
-    bool  mDraggingSideSheetHandle{false};
-    float mSideSheetHandleStartX{0.0f};
-
-    // Edge Jog Wheel rotary scrub state.
-    bool   mDraggingJogWheel{false};
-    float  mJogPrevAngle{0.0f};
-    float  mJogAngleAccum{0.0f};
-    float  mJogVisualAngle{0.0f};
-    int    mJogLastStepDelta{0};
-    double mJogLastStepTimeSec{-10.0};
+    CompactMenuModal    mMenuModal{};
+    CompactTickInputBar mTickInputBar{};
+    float               mSoftKeyboardHeightPx{0.0f};
+    bool                mMultiTrackOpen{false};
+    bool                mPrevTimelineExpanded{false};
+    bool                mDraggingMultiTrackHandle{false};
+    float               mMultiTrackHandleStartY{0.0f};
+    bool                mScrubbingSlider{false};
+    bool                mScrubbingOverview{false};
+    float               mOverviewDragStartX{0.0f};
+    bool                mOverviewDragged{false};
+    int                 mOverviewZoomTier{1};
+    StepRepeatState     mStepRepeat{};
 };
 
 } // namespace playback::editor::ui

@@ -24,6 +24,7 @@ struct RecordingHudInputs {
     bool                       titleHidden{false};
     bool                       scoreboardHidden{false};
     bool                       actionBarHidden{false};
+    bool                       touchMovementHidden{false};
 };
 
 struct RecordingHudSnapshot {
@@ -39,6 +40,7 @@ struct RecordingHudSnapshot {
     bool                       titleHidden{false};
     bool                       scoreboardHidden{false};
     bool                       actionBarHidden{false};
+    bool                       touchMovementHidden{false};
 };
 
 [[nodiscard]] RecordUiState

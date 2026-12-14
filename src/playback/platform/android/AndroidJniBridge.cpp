@@ -418,4 +418,78 @@ bool AndroidJniBridge::copyTextToClipboard(std::string_view text) const {
 #endif
 }
 
+bool AndroidJniBridge::configureSoftKeyboardInputType(bool numericOnly) const {
+#if defined(__ANDROID__)
+    JniEnvScope j(mJavaVm.load());
+    if (!j.env) return false;
+    auto ctx = context(j);
+    if (!ctx) return false;
+
+    constexpr jint kTypeClassText   = 0x00000001;
+    constexpr jint kTypeClassNumber = 0x00000002;
+    constexpr jint kImeActionDone   = 0x00000006;
+    // IME_FLAG_NO_EXTRACT_UI | IME_FLAG_NO_FULLSCREEN
+    constexpr jint kImeOptions = 0x10000000 | 0x02000000;
+    jint const     inputType   = numericOnly ? kTypeClassNumber : kTypeClassText;
+    return j.invoke(ctx.get(), "setImeEditorInfoFields", "(III)V", inputType, kImeActionDone, kImeOptions);
+#else
+    (void)numericOnly;
+    return false;
+#endif
+}
+
+int AndroidJniBridge::querySoftKeyboardHeightPx() const {
+#if defined(__ANDROID__)
+    JniEnvScope j(mJavaVm.load());
+    if (!j.env) return 0;
+    auto ctx = context(j);
+    if (!ctx) return 0;
+
+    auto window    = j.call(ctx.get(), "getWindow", "()Landroid/view/Window;");
+    auto decorView = j.call(window.get(), "getDecorView", "()Landroid/view/View;");
+    if (!decorView) return 0;
+
+    auto rootInsets = j.call(decorView.get(), "getRootWindowInsets", "()Landroid/view/WindowInsets;");
+    if (rootInsets) {
+        auto typeClsRef = j.type("android/view/WindowInsets$Type");
+        auto typeCls    = static_cast<jclass>(typeClsRef.get());
+        auto imeMethod  = typeCls ? j.checked(j.env->GetStaticMethodID(typeCls, "ime", "()I")) : nullptr;
+        if (imeMethod) {
+            jint const imeMask = j.env->CallStaticIntMethod(typeCls, imeMethod);
+            if (!clearException(j.env)) {
+                auto insets = j.call(rootInsets.get(), "getInsets", "(I)Landroid/graphics/Insets;", imeMask);
+                if (insets) {
+                    auto bottomField = j.fieldId(insets.get(), "bottom", "I");
+                    if (bottomField) {
+                        jint const bottom = j.env->GetIntField(insets.get(), bottomField);
+                        if (!clearException(j.env)) {
+                            return bottom > 0 ? static_cast<int>(bottom) : 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    auto getHeight = j.method(decorView.get(), "getHeight", "()I");
+    if (!getHeight) return 0;
+    jint const decorHeight = j.env->CallIntMethod(decorView.get(), getHeight);
+    if (clearException(j.env) || decorHeight <= 0) return 0;
+
+    auto rect = j.make("android/graphics/Rect", "()V");
+    if (!rect) return 0;
+    if (!j.invoke(decorView.get(), "getWindowVisibleDisplayFrame", "(Landroid/graphics/Rect;)V", rect.get())) return 0;
+
+    auto rectBottomField = j.fieldId(rect.get(), "bottom", "I");
+    if (!rectBottomField) return 0;
+    jint const rectBottom = j.env->GetIntField(rect.get(), rectBottomField);
+    if (clearException(j.env)) return 0;
+
+    jint const diff = decorHeight - rectBottom;
+    return diff > (decorHeight / 6) ? static_cast<int>(diff) : 0;
+#else
+    return 0;
+#endif
+}
+
 } // namespace playback::platform::android

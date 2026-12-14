@@ -64,8 +64,9 @@ RecordingHudSnapshot buildRecordingHudSnapshot(RecordingHudInputs const& in) {
     snapshot.chatHidden       = in.chatHidden;
     snapshot.bossBarHidden    = in.bossBarHidden;
     snapshot.titleHidden      = in.titleHidden;
-    snapshot.scoreboardHidden = in.scoreboardHidden;
-    snapshot.actionBarHidden  = in.actionBarHidden;
+    snapshot.scoreboardHidden    = in.scoreboardHidden;
+    snapshot.actionBarHidden     = in.actionBarHidden;
+    snapshot.touchMovementHidden = in.touchMovementHidden;
     return snapshot;
 }
 

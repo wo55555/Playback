@@ -4036,6 +4036,9 @@ bool AndroidGameRuntime::onScreenControllerBind4(
     case fnv1a32("#playback_hud_title_hidden"):
     case fnv1a32("#playback_hud_scoreboard_hidden"):
     case fnv1a32("#playback_hud_action_bar_hidden"):
+    case fnv1a32("#playback_hud_touch_movement_hidden"):
+    case fnv1a32("#move_stick_visible"):
+    case fnv1a32("#joystick_visibility_hidden"):
         if (!mHudVisibilityEnabled.load(std::memory_order_acquire)) {
             return orig ? orig(ctrl, bindingName, bindingHash, bindingNameOverride, bag) : false;
         }
@@ -4156,6 +4159,21 @@ bool AndroidGameRuntime::onScreenControllerBind4(
     case fnv1a32("#playback_hud_action_bar_hidden"):
         val = snap.actionBarHidden;
         break;
+    case fnv1a32("#playback_hud_touch_movement_hidden"):
+        val = snap.touchMovementHidden;
+        break;
+    case fnv1a32("#move_stick_visible"):
+        if (!snap.touchMovementHidden) {
+            return orig ? orig(ctrl, bindingName, bindingHash, bindingNameOverride, bag) : false;
+        }
+        val = false;
+        break;
+    case fnv1a32("#joystick_visibility_hidden"):
+        if (!snap.touchMovementHidden) {
+            return orig ? orig(ctrl, bindingName, bindingHash, bindingNameOverride, bag) : false;
+        }
+        val = true;
+        break;
     default:
         break;
     }
@@ -4186,7 +4204,8 @@ uint32_t AndroidGameRuntime::onHudScreenControllerTick(void* ctrl) {
                                              | (static_cast<uint64_t>(snap.bossBarHidden ? 1u : 0u) << 18)
                                              | (static_cast<uint64_t>(snap.titleHidden ? 1u : 0u) << 19)
                                              | (static_cast<uint64_t>(snap.scoreboardHidden ? 1u : 0u) << 20)
-                                             | (static_cast<uint64_t>(snap.actionBarHidden ? 1u : 0u) << 21))
+                                             | (static_cast<uint64_t>(snap.actionBarHidden ? 1u : 0u) << 21)
+                                             | (static_cast<uint64_t>(snap.touchMovementHidden ? 1u : 0u) << 25))
                                                       : 0u;
             uint64_t const         recCtrlBits =
                 recCtrlEnabled ? (static_cast<uint64_t>(static_cast<uint8_t>(snap.recordState))

@@ -677,7 +677,8 @@ private:
             inputs.bossBarHidden    = visuals::isHudElementHiddenNow(visuals::HudElement::BossBar);
             inputs.titleHidden      = visuals::isHudElementHiddenNow(visuals::HudElement::Title);
             inputs.scoreboardHidden = visuals::isHudElementHiddenNow(visuals::HudElement::Scoreboard);
-            inputs.actionBarHidden  = visuals::isHudElementHiddenNow(visuals::HudElement::ActionBar);
+            inputs.actionBarHidden     = visuals::isHudElementHiddenNow(visuals::HudElement::ActionBar);
+            inputs.touchMovementHidden = mTouchMovementHidden.load(std::memory_order_acquire);
             return core::ui::buildRecordingHudSnapshot(inputs);
         };
         AndroidGameRuntime::instance().setNativeUiCallbacks(std::move(uiCallbacks));
@@ -884,6 +885,10 @@ public:
         AndroidGameRuntime::instance().setReplayIsolation(false, false, false);
         mUiHost.bind({});
         mUiHost.reset();
+        mTouchMovementHidden.store(false, std::memory_order_release);
+        mPrevHideNativeMovement = false;
+        AndroidEglOverlay::instance().setNumericSoftKeyboardRequested(false);
+        AndroidInputBridge::instance().setOverlayPassthroughExclusions({});
         {
             std::lock_guard lock(mEditorTickMutex);
             if (auto* editorVm = mEditorRuntime.editorViewModel()) {
@@ -1050,6 +1055,7 @@ private:
         }
         AndroidGameRuntime::instance().setViewportDimensions(surfaceW, surfaceH);
         editor::graphics::useSubmittedCameraProjection(nullptr);
+        mUiHost.setSoftKeyboardHeightPx(static_cast<float>(AndroidEglOverlay::instance().softKeyboardHeightPx()));
         auto const active = mUiHost.drawFrame(
             state,
             ImGui::GetIO().DeltaTime,
@@ -1088,13 +1094,33 @@ private:
 
         auto const hitRects = collectOverlayHitRects(active, mUiHost);
 
+        bool const            editorSurfaceActive = (active == app::ActiveUiSurface::Editor);
+        core::ui::RectF const topExclusion = editorSurfaceActive ? mUiHost.nativeTopExclusionRect() : core::ui::RectF{};
+        bool const            hideMovement = editorSurfaceActive && mUiHost.hideNativeMovementControls();
+        bool const            tickInputOpen = editorSurfaceActive && mUiHost.isTickInputOpen();
+        bool const            modalOpen     = editorSurfaceActive && mUiHost.isEditorModalOpen();
+
+        mTouchMovementHidden.store(hideMovement, std::memory_order_release);
+        AndroidEglOverlay::instance().setNumericSoftKeyboardRequested(tickInputOpen);
+        if (hideMovement && !mPrevHideNativeMovement) {
+            AndroidInputBridge::instance().releaseAllForPause();
+        }
+        mPrevHideNativeMovement = hideMovement;
+
         frameInputs.popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) || preFrame.recordDialog
-                             || (mHost && mHost->isFilePickerOpen());
+                             || (mHost && mHost->isFilePickerOpen()) || modalOpen || tickInputOpen;
+        frameInputs.hideNativeMovementControls = hideMovement;
         frameInputs.followThirdPersonOrbit = mReplaySession->isActive() && mReplaySession->isFollowingRecordedPlayer()
                                           && mReplaySession->isFollowThirdPerson();
         auto const postFrame  = core::ui::evaluateOverlayFramePolicy(frameInputs);
         bool const consumeAll = postFrame.consumeAllInput;
         editor::input::setUiVisible(consumeAll);
+        if (!topExclusion.empty()) {
+            std::array<core::ui::RectF, 1> const exclusions{topExclusion};
+            AndroidInputBridge::instance().setOverlayPassthroughExclusions(exclusions);
+        } else {
+            AndroidInputBridge::instance().setOverlayPassthroughExclusions({});
+        }
         AndroidInputBridge::instance().setOverlayHitRects(hitRects, consumeAll);
     }
 
@@ -1132,6 +1158,8 @@ private:
     core::ui::FloatingPillState                               mStudioPill{};
     std::atomic<bool>                                         mHadCameraActive{false};
     std::atomic<bool>                                         mAutoPausedRecording{false};
+    std::atomic<bool>                                         mTouchMovementHidden{false};
+    bool                                                      mPrevHideNativeMovement{false};
     AndroidActivityLifecycleHook                              mActivityLifecycleHook;
     bool                                                      mThumbnailRequestedForRecording{false};
     std::mutex                                                mReplayTickMutex;

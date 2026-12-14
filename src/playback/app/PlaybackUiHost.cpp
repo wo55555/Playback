@@ -34,6 +34,26 @@ editor::ui::Rect PlaybackUiHost::viewportVideoRect() const {
 
 editor::ui::Rect PlaybackUiHost::viewportOverlayRect() const { return mEditorRootView.viewportOverlayRect(); }
 
+core::ui::RectF PlaybackUiHost::nativeTopExclusionRect() const noexcept {
+    return mBindings.editor != nullptr ? mEditorRootView.layoutSolution().nativeTopExclusionRect : core::ui::RectF{};
+}
+
+bool PlaybackUiHost::hideNativeMovementControls() const noexcept {
+    return mBindings.editor != nullptr && mEditorRootView.layoutSolution().hideNativeMovementControls;
+}
+
+bool PlaybackUiHost::isTickInputOpen() const noexcept {
+    return mBindings.editor != nullptr && mBindings.editor->uiState().tickInput.open;
+}
+
+bool PlaybackUiHost::isEditorModalOpen() const noexcept {
+    return mBindings.editor != nullptr && mBindings.editor->uiState().activeModal != state::editor::EditorModal::None;
+}
+
+void PlaybackUiHost::setSoftKeyboardHeightPx(float heightPx) noexcept {
+    mEditorRootView.setSoftKeyboardHeightPx(heightPx);
+}
+
 ActiveUiSurface PlaybackUiHost::drawFrame(
     state::EditorState const& state,
     float                     dtSeconds,

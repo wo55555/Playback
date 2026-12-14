@@ -22,8 +22,9 @@ TEST(HudAndOverlayPolicyTest, BuildsRecordingHudSnapshotForRecordingPausedAndHid
     recordingInputs.chatHidden       = true;
     recordingInputs.bossBarHidden    = false;
     recordingInputs.titleHidden      = true;
-    recordingInputs.scoreboardHidden = false;
-    recordingInputs.actionBarHidden  = true;
+    recordingInputs.scoreboardHidden    = false;
+    recordingInputs.actionBarHidden     = true;
+    recordingInputs.touchMovementHidden = true;
 
     auto const recordingSnapshot = buildRecordingHudSnapshot(recordingInputs);
     EXPECT_EQ(recordingSnapshot.recordState, RecordUiState::Recording);
@@ -39,18 +40,20 @@ TEST(HudAndOverlayPolicyTest, BuildsRecordingHudSnapshotForRecordingPausedAndHid
     EXPECT_TRUE(recordingSnapshot.titleHidden);
     EXPECT_FALSE(recordingSnapshot.scoreboardHidden);
     EXPECT_TRUE(recordingSnapshot.actionBarHidden);
+    EXPECT_TRUE(recordingSnapshot.touchMovementHidden);
 
-    RecordingHudInputs pausedInputs = recordingInputs;
-    pausedInputs.recordingPaused    = true;
-    pausedInputs.indicatorPos       = RecordingIndicatorPosition::TopRight;
-    pausedInputs.recordedTicks      = 73220;
-    pausedInputs.thumbnailPending   = false;
-    pausedInputs.wholeHudHidden     = false;
-    pausedInputs.chatHidden         = false;
-    pausedInputs.bossBarHidden      = true;
-    pausedInputs.titleHidden        = false;
-    pausedInputs.scoreboardHidden   = true;
-    pausedInputs.actionBarHidden    = false;
+    RecordingHudInputs pausedInputs  = recordingInputs;
+    pausedInputs.recordingPaused     = true;
+    pausedInputs.indicatorPos        = RecordingIndicatorPosition::TopRight;
+    pausedInputs.recordedTicks       = 73220;
+    pausedInputs.thumbnailPending    = false;
+    pausedInputs.wholeHudHidden      = false;
+    pausedInputs.chatHidden          = false;
+    pausedInputs.bossBarHidden       = true;
+    pausedInputs.titleHidden         = false;
+    pausedInputs.scoreboardHidden    = true;
+    pausedInputs.actionBarHidden     = false;
+    pausedInputs.touchMovementHidden = false;
 
     auto const pausedSnapshot = buildRecordingHudSnapshot(pausedInputs);
     EXPECT_EQ(pausedSnapshot.recordState, RecordUiState::Paused);
@@ -66,6 +69,7 @@ TEST(HudAndOverlayPolicyTest, BuildsRecordingHudSnapshotForRecordingPausedAndHid
     EXPECT_FALSE(pausedSnapshot.titleHidden);
     EXPECT_TRUE(pausedSnapshot.scoreboardHidden);
     EXPECT_FALSE(pausedSnapshot.actionBarHidden);
+    EXPECT_FALSE(pausedSnapshot.touchMovementHidden);
 
     RecordingHudInputs hiddenInputs   = pausedInputs;
     hiddenInputs.replayOrExportActive = true;
@@ -266,6 +270,14 @@ TEST(HudAndOverlayPolicyTest, OverlayPolicyComputesAndroidTransitionNativeEditAn
     OverlayFrameInputs orbitConsumeInputs     = freeCamEditorInputs;
     orbitConsumeInputs.followThirdPersonOrbit = true;
     EXPECT_TRUE(evaluateOverlayFramePolicy(orbitConsumeInputs).consumeAllInput);
+
+    OverlayFrameInputs hideMovementConsumeInputs{};
+    hideMovementConsumeInputs.hideNativeMovementControls = true;
+    EXPECT_TRUE(evaluateOverlayFramePolicy(hideMovementConsumeInputs).consumeAllInput);
+
+    OverlayFrameInputs hideMovementEditorInputs         = freeCamEditorInputs;
+    hideMovementEditorInputs.hideNativeMovementControls = true;
+    EXPECT_TRUE(evaluateOverlayFramePolicy(hideMovementEditorInputs).consumeAllInput);
 }
 
 } // namespace

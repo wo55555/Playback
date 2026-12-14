@@ -47,7 +47,9 @@ public:
     [[nodiscard]] bool isInstalled() const noexcept;
 
     void setOverlayHitRects(std::span<core::ui::RectF const> rects, bool consumeAll);
+    void setOverlayPassthroughExclusions(std::span<core::ui::RectF const> rects);
     void setCoordinateScale(float scaleX, float scaleY) noexcept;
+    void setSoftKeyboardActive(bool active) noexcept;
 
     [[nodiscard]] bool     overlayConsumeAll() const noexcept;
     [[nodiscard]] uint64_t touchEventCount() const noexcept;
@@ -81,6 +83,7 @@ private:
     [[nodiscard]] bool ensureMotionEventJni(void* env);
     [[nodiscard]] bool waitForActiveDetours(int timeoutMs = 2000) const noexcept;
     [[nodiscard]] bool hitTestOverlay(float x, float y) const noexcept;
+    [[nodiscard]] bool isInPassthroughExclusion(float x, float y) const noexcept;
     bool               clearCapturedPointers() noexcept;
     void               clearQueuesAndPointers();
 
@@ -113,6 +116,8 @@ private:
     std::atomic<int>      mLastFallbackMouseButtonMask{0};
     std::atomic<int>      mActiveMouseOverlayButtons{0};
     std::atomic<int>      mOverlayMouseButtonMask{0};
+    std::atomic<bool>     mSoftKeyboardActive{false};
+    std::atomic<uint64_t> mSoftKeyboardLastActiveMs{0};
 
     std::mutex               mQueueMutex;
     std::vector<QueuedTouch> mTouchQueue;

@@ -6,7 +6,9 @@
 #include "playback/editor/graphics/RendererLifecycle.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
+#include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/EditorTheme.h"
+#include "playback/platform/android/AndroidJniBridge.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/renderer/AndroidExportFrameCapture.h"
 #include "playback/ports/PlatformHost.h"
@@ -782,7 +784,13 @@ void AndroidEglOverlay::shutdownImGui() {
 #else
     mBoundEglContext = nullptr;
 #endif
-    mSoftKeyboardShown     = false;
+    mSoftKeyboardShown       = false;
+    mSoftKeyboardNumericMode = false;
+    mLastImeHeightPollTime   = {};
+    mSoftKeyboardHeightPx.store(0, std::memory_order_release);
+    mNumericSoftKeyboardRequested.store(false, std::memory_order_release);
+    AndroidInputBridge::instance().setSoftKeyboardActive(false);
+    playback::editor::input::setUiKeyboardCaptured(false);
     mHasBaseStyle          = false;
     mHasAppliedStyleScale  = false;
     mLastStyledDpiScale    = 0.0f;
@@ -822,6 +830,14 @@ void AndroidEglOverlay::setSeekFreezeCaptureArmed(bool armed) noexcept {
     mSeekFreezeCaptureArmed.store(armed, std::memory_order_release);
 }
 
+void AndroidEglOverlay::setNumericSoftKeyboardRequested(bool numeric) noexcept {
+    mNumericSoftKeyboardRequested.store(numeric, std::memory_order_release);
+}
+
+int AndroidEglOverlay::softKeyboardHeightPx() const noexcept {
+    return mSoftKeyboardHeightPx.load(std::memory_order_acquire);
+}
+
 bool AndroidEglOverlay::readFramebufferForExport(uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba) {
     unsigned int fbo    = 0;
     int          width  = mSurfaceWidth.load(std::memory_order_relaxed);
@@ -859,6 +875,7 @@ bool AndroidEglOverlay::waitForActiveDetours(int timeoutMs) const noexcept {
 void AndroidEglOverlay::onActivityPause() {
     mPaused.store(true, std::memory_order_release);
     AndroidInputBridge::instance().releaseAllForPause();
+    AndroidInputBridge::instance().setSoftKeyboardActive(false);
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     if (mSoftKeyboardShown) {
@@ -866,6 +883,11 @@ void AndroidEglOverlay::onActivityPause() {
         mSoftKeyboardShown = false;
     }
 #endif
+    mSoftKeyboardNumericMode = false;
+    mLastImeHeightPollTime   = {};
+    mSoftKeyboardHeightPx.store(0, std::memory_order_release);
+    mNumericSoftKeyboardRequested.store(false, std::memory_order_release);
+    playback::editor::input::setUiKeyboardCaptured(false);
 
     {
         std::lock_guard lock(mCaptureMutex);
@@ -1585,15 +1607,34 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height, bool seekFrozen)
         cb(width, height, dpiScale);
     }
 
+    bool const numericReq = mNumericSoftKeyboardRequested.load(std::memory_order_acquire);
+    playback::editor::input::setUiKeyboardCaptured(io.WantTextInput || numericReq);
+
 #if defined(PLAYBACK_ANDROID_PRELOADER)
-    bool const wantSoftKeyboard = uiMetrics.autoSoftKeyboard && io.WantTextInput;
-    if (wantSoftKeyboard != mSoftKeyboardShown) {
+    bool const wantSoftKeyboard = (uiMetrics.autoSoftKeyboard && io.WantTextInput) || numericReq;
+    if (wantSoftKeyboard != mSoftKeyboardShown || (wantSoftKeyboard && numericReq != mSoftKeyboardNumericMode)) {
         if (wantSoftKeyboard) {
+            (void)AndroidJniBridge{}.configureSoftKeyboardInputType(numericReq);
             pl::input::showKeyboard();
+            mSoftKeyboardNumericMode = numericReq;
+            mLastImeHeightPollTime   = {};
         } else {
             pl::input::hideKeyboard();
+            mSoftKeyboardNumericMode = false;
+            mLastImeHeightPollTime   = {};
+            mSoftKeyboardHeightPx.store(0, std::memory_order_release);
         }
         mSoftKeyboardShown = wantSoftKeyboard;
+        AndroidInputBridge::instance().setSoftKeyboardActive(wantSoftKeyboard);
+    }
+    if (mSoftKeyboardShown) {
+        auto const pollNow = std::chrono::steady_clock::now();
+        if (mLastImeHeightPollTime == std::chrono::steady_clock::time_point{}
+            || (pollNow - mLastImeHeightPollTime) >= std::chrono::milliseconds(100)) {
+            mLastImeHeightPollTime = pollNow;
+            int const imeHeightPx  = AndroidJniBridge{}.querySoftKeyboardHeightPx();
+            mSoftKeyboardHeightPx.store(std::max(0, imeHeightPx), std::memory_order_release);
+        }
     }
 #endif
 

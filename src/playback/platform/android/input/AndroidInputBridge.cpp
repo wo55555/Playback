@@ -368,6 +368,16 @@ void AndroidInputBridge::setOverlayHitRects(std::span<core::ui::RectF const> rec
     mOverlayConsumeAll.store(consumeAll, std::memory_order_release);
 }
 
+void AndroidInputBridge::setOverlayPassthroughExclusions(std::span<core::ui::RectF const> rects) {
+    std::lock_guard lock(mPointerMutex);
+    mPointerTracker.setPassthroughExclusionRects(std::vector<core::ui::RectF>(rects.begin(), rects.end()));
+}
+
+void AndroidInputBridge::setSoftKeyboardActive(bool active) noexcept {
+    mSoftKeyboardLastActiveMs.store(monotonicNowMs(), std::memory_order_release);
+    mSoftKeyboardActive.store(active, std::memory_order_release);
+}
+
 void AndroidInputBridge::setCoordinateScale(float scaleX, float scaleY) noexcept {
     auto const sanitize = [](float v) noexcept {
         if (!std::isfinite(v) || v <= 0.0f) {
@@ -391,7 +401,15 @@ uint64_t AndroidInputBridge::keyEventCount() const noexcept { return mKeyEventCo
 
 bool AndroidInputBridge::hitTestOverlay(float x, float y) const noexcept {
     std::lock_guard lock(mPointerMutex);
+    if (mPointerTracker.isInPassthroughExclusion(x, y)) {
+        return false;
+    }
     return mPointerTracker.hitTestOverlay(x, y);
+}
+
+bool AndroidInputBridge::isInPassthroughExclusion(float x, float y) const noexcept {
+    std::lock_guard lock(mPointerMutex);
+    return mPointerTracker.isInPassthroughExclusion(x, y);
 }
 
 bool AndroidInputBridge::clearCapturedPointers() noexcept {
@@ -531,8 +549,9 @@ void AndroidInputBridge::inspectJavaMouseMotionEvent(void* envPtr, void* motionE
     int const  buttonMask           = (actionMasked == kActionCancel) ? 0 : (static_cast<int>(buttonState) & 0x7);
     int const  prevButtons          = mOverlayMouseButtonMask.load(std::memory_order_acquire);
     int const  activeOverlayButtons = mActiveMouseOverlayButtons.load(std::memory_order_acquire);
-    bool const consumeAll           = mOverlayConsumeAll.load(std::memory_order_acquire);
-    bool const overOverlay          = hitTestOverlay(x, y);
+    bool const inExclusion          = isInPassthroughExclusion(x, y);
+    bool const consumeAll           = !inExclusion && mOverlayConsumeAll.load(std::memory_order_acquire);
+    bool const overOverlay          = !inExclusion && hitTestOverlay(x, y);
     bool const consume = consumeAll || overOverlay || (activeOverlayButtons != 0) || (prevButtons != 0 && buttonMask == 0);
 
     mLastJavaMouseConsumed.store(consume, std::memory_order_release);
@@ -660,9 +679,10 @@ bool AndroidInputBridge::handleTouchFromUiThread(int action, int pointerId, floa
             float const dx = x - mLastMouseX.load(std::memory_order_relaxed);
             float const dy = y - mLastMouseY.load(std::memory_order_relaxed);
             if ((dx * dx + dy * dy) <= kMouseTouchMatchRadiusSq) {
-                return mOverlayConsumeAll.load(std::memory_order_acquire) || hitTestOverlay(x, y)
+                bool const inExclusion = isInPassthroughExclusion(x, y);
+                return (!inExclusion && (mOverlayConsumeAll.load(std::memory_order_acquire) || hitTestOverlay(x, y)))
                     || (mActiveMouseOverlayButtons.load(std::memory_order_acquire) != 0)
-                    || mLastJavaMouseConsumed.load(std::memory_order_acquire);
+                    || (!inExclusion && mLastJavaMouseConsumed.load(std::memory_order_acquire));
             }
         }
     }
@@ -727,9 +747,10 @@ bool AndroidInputBridge::handleMouseFromUiThread(int button, bool down) {
     bool const  hasPos         = mHasMousePos.load(std::memory_order_acquire);
     float const lastX          = mLastMouseX.load(std::memory_order_relaxed);
     float const lastY          = mLastMouseY.load(std::memory_order_relaxed);
-    bool const  overlayVisible = mOverlayConsumeAll.load(std::memory_order_acquire);
-    bool const  overlayActive =
-        (hasPos && hitTestOverlay(lastX, lastY)) || (mActiveMouseOverlayButtons.load(std::memory_order_acquire) != 0);
+    bool const  inExclusion    = hasPos && isInPassthroughExclusion(lastX, lastY);
+    bool const  overlayVisible = !inExclusion && mOverlayConsumeAll.load(std::memory_order_acquire);
+    bool const  overlayActive  = (!inExclusion && hasPos && hitTestOverlay(lastX, lastY))
+                            || (mActiveMouseOverlayButtons.load(std::memory_order_acquire) != 0);
 #if defined(PLAYBACK_ANDROID_PRELOADER)
     bool const uiHandlesMouse =
         overlayVisible || overlayActive
@@ -900,7 +921,17 @@ void AndroidInputBridge::drainFrameToImGui(
         tracker.onTouchEvent(nowMs);
     }
     if (!keyFrame.events.empty()) {
-        tracker.onKeyboardKey(nowMs);
+        uint64_t const lastSoftKbMs = mSoftKeyboardLastActiveMs.load(std::memory_order_acquire);
+        bool const     softKbGrace  = mSoftKeyboardActive.load(std::memory_order_acquire)
+                              || (nowMs >= lastSoftKbMs && (nowMs - lastSoftKbMs) <= 400u);
+#if defined(PLAYBACK_ANDROID_PRELOADER)
+        bool const uiKeyboardCaptured = playback::editor::input::isUiKeyboardCaptured();
+#else
+        bool const uiKeyboardCaptured = false;
+#endif
+        if (!softKbGrace && !uiKeyboardCaptured) {
+            tracker.onKeyboardKey(nowMs);
+        }
     }
     float const effectiveDpi = dpiScale > 0.25f ? dpiScale : 1.0f;
     for (QueuedMouse const& ev : mice) {

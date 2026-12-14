@@ -42,6 +42,9 @@ public:
     void setExportFrameCapture(AndroidExportFrameCapture* capture) noexcept;
     void setExportRenderSizeActive(bool active) noexcept;
     void setSeekFreezeCaptureArmed(bool armed) noexcept;
+    void setNumericSoftKeyboardRequested(bool numeric) noexcept;
+
+    [[nodiscard]] int softKeyboardHeightPx() const noexcept;
 
     void                                   setSafeAreaInsets(float left, float top, float right, float bottom) noexcept;
     [[nodiscard]] core::ui::SafeAreaInsets safeAreaInsets() const noexcept;
@@ -119,6 +122,8 @@ private:
     std::atomic<AndroidExportFrameCapture*> mExportCapture{nullptr};
     std::atomic<bool>                       mExportRenderSizeActive{false};
     std::atomic<bool>                       mSeekFreezeCaptureArmed{false};
+    std::atomic<bool>                       mNumericSoftKeyboardRequested{false};
+    std::atomic<int>                        mSoftKeyboardHeightPx{0};
     std::atomic<int>                        mNativeWindowWidth{0};
     std::atomic<int>                        mNativeWindowHeight{0};
     std::atomic<int>                        mSurfaceWidth{0};
@@ -152,6 +157,8 @@ private:
     int                                   mExportOffscreenW{0};
     int                                   mExportOffscreenH{0};
     bool                                  mSoftKeyboardShown{false};
+    bool                                  mSoftKeyboardNumericMode{false};
+    std::chrono::steady_clock::time_point mLastImeHeightPollTime{};
     std::chrono::steady_clock::time_point mLastFrameTime{};
     ImGuiStyle                            mBaseStyle{};
     bool                                  mHasBaseStyle{false};

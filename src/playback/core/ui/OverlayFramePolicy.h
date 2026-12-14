@@ -13,6 +13,7 @@ struct OverlayFrameInputs {
     bool popupOpen{false};
     bool followThirdPersonOrbit{false};
     bool autoPreviewEnabled{false};
+    bool hideNativeMovementControls{false};
 };
 
 struct OverlayFrameDecision {
@@ -39,6 +40,7 @@ struct OverlayFrameDecision {
     d.nativeEditControl    = d.editorOpen && !in.exportActive && !d.browserOpen && !d.recordDialog;
     d.suppressPreview      = d.nativeEditControl && !in.autoPreviewEnabled;
     d.consumeAllInput      = d.browserOpen || d.recordDialog || in.exportActive || in.popupOpen
+                     || in.hideNativeMovementControls
                      || (d.editorOpen && !in.exportActive && in.followThirdPersonOrbit);
     return d;
 }
