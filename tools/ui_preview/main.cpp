@@ -961,6 +961,7 @@ MockDataBundle buildMockData() {
         kf420.yaw               = 24.00f;
         kf420.pitch             = -6.50f;
         kf420.fov               = 82.0f;
+        kf420.mode              = CameraKeyframeMode::FirstPerson;
         kf420.interpolationType = CameraInterpolationType::EaseInOut;
         cam1.keysByTick[420]    = kf420;
 
@@ -969,6 +970,8 @@ MockDataBundle buildMockData() {
         kf960.yaw               = 42.50f;
         kf960.pitch             = -11.00f;
         kf960.fov               = 70.0f;
+        kf960.mode              = CameraKeyframeMode::ThirdPerson;
+        kf960.thirdPersonCustom = true;
         kf960.interpolationType = CameraInterpolationType::Smooth;
         cam1.keysByTick[960]    = kf960;
     }
@@ -1002,6 +1005,7 @@ MockDataBundle buildMockData() {
         kf1800.yaw            = 78.0f;
         kf1800.pitch          = -9.5f;
         kf1800.fov            = 68.0f;
+        kf1800.mode           = CameraKeyframeMode::ThirdPerson;
         cam2.keysByTick[1800] = kf1800;
     }
 

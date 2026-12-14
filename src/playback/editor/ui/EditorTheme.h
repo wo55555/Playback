@@ -216,7 +216,7 @@ void                                     setActiveUiMetrics(core::ui::UiMetrics 
 [[nodiscard]] inline float ruler() { return std::max(22.0f, std::round(font() * 1.32f)); }
 [[nodiscard]] inline float statusBar() { return font() + 4.0f * scale(); }
 [[nodiscard]] inline float cameraRow() {
-    float const base = std::round(font() * 1.98f);
+    float const base = std::round(font() * 2.28f);
     return activeUiMetrics().isTouch() ? std::max(base, std::round(activeUiMetrics().rowHeightPx)) : base;
 }
 [[nodiscard]] inline float subRow() {

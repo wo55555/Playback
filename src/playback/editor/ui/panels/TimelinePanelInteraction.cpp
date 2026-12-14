@@ -79,8 +79,8 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
             } else {
                 float       rowY    = layout.camerasTop - mScrollY;
                 bool        handled = false;
-                float const rowPad  = std::max(2.5f, std::round(3.0f * uiScale));
                 for (auto const& row : mTrackTree.rows()) {
+                    float const rowPad    = cameraClipVPad(row.height, uiScale);
                     float const rowBottom = rowY + row.height;
                     if (lpPos.y >= rowY && lpPos.y < rowBottom) {
                         float const lpBlockTop = rowY + rowPad;
@@ -92,7 +92,7 @@ void TimelinePanel::handleCanvasLongPress(DrawPass& pass) {
                         case TrackRowKind::Camera: {
                             if (row.cameraIndex >= 0 && row.cameraIndex < static_cast<int>(project->cameras.size())) {
                                 auto const& camera     = project->cameras[row.cameraIndex];
-                                float const keyCenterY = std::round(lpBlockTop + (lpBlockBot - lpBlockTop) * 0.515f);
+                                float const        keyCenterY = cameraKeyframeCenterY(lpBlockTop, lpBlockBot);
                                 std::optional<int> hitKeyTick;
                                 float              hitKeyX      = 0.0f;
                                 float              hitKeyRadius = keyRadius;

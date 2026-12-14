@@ -386,7 +386,8 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
     float const  uiScale        = pass.uiScale;
     ImVec2 const mouse          = pass.mouse;
     bool const   shiftSnap      = pass.shiftSnap;
-    float const  keyRadius      = pass.keyRadius;
+    float const  keyRadius =
+        std::min(pass.keyRadius, std::max(3.5f, (rowMetrics.blockBot - rowMetrics.blockTop) * 0.175f));
     float const  keyHitRadius   = pass.keyHitRadius;
     float const  keyHitExtra    = pass.keyHitExtra;
     bool&        clickConsumed  = pass.clickConsumed;
@@ -562,22 +563,23 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
     }
 
     // 2) Uniform single-piece rounded clip pills.
+    auto const clipDrawnRange = [&](state::editing::model::Clip const& c) {
+        bool const cDragging = mClipDragMode != 0 && mClipDragId == c.id;
+        return std::pair<int, int>{
+            cDragging ? mClipDragInTick : c.inTick,
+            cDragging ? mClipDragOutTick : c.outTick,
+        };
+    };
+
     float const                        seamGap              = 0.75f;
     state::editing::model::Clip const* hoveredClipPtr       = nullptr;
     bool                               hoveredClipEye       = false;
     bool                               hoveredClipLeftEdge  = false;
     bool                               hoveredClipRightEdge = false;
     {
-        float const   rounding       = 5.0f * uiScale;
-        float const   eyeBox         = cornerH + 2.0f * uiScale;
-        ImFont* const font           = ImGui::GetFont();
-        auto const    clipDrawnRange = [&](state::editing::model::Clip const& c) {
-            bool const cDragging = mClipDragMode != 0 && mClipDragId == c.id;
-            return std::pair<int, int>{
-                cDragging ? mClipDragInTick : c.inTick,
-                cDragging ? mClipDragOutTick : c.outTick,
-            };
-        };
+        float const   rounding = 5.0f * uiScale;
+        float const   eyeBox   = cornerH + 2.0f * uiScale;
+        ImFont* const font     = ImGui::GetFont();
         for (auto const& clip : camera.clips) {
             bool const  draggingThis = mClipDragMode != 0 && mClipDragId == clip.id;
             int const   drawnIn      = draggingThis ? mClipDragInTick : clip.inTick;
@@ -850,7 +852,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
         }
     }
 
-    // 3) Keyframe diamonds / squares / circles & below-keyframe perspective labels topmost on row.
+    // 3) Keyframe markers and labels below them.
     {
         struct BelowKeyLabel {
             int         tick;
@@ -862,7 +864,7 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
             bool        lit;
             bool        inActiveClip;
         };
-        std::vector<BelowKeyLabel> belowLabels;
+        std::vector<BelowKeyLabel> labels;
         ImFont* const              belowFont = ImGui::GetFont();
         using Mode                           = state::editing::model::CameraKeyframeMode;
 
@@ -949,53 +951,68 @@ void TimelinePanel::drawCameraTrackRow(DrawPass& pass, TrackTreeRow const& row, 
                 float        lx0      = std::round(x - sz.x * 0.5f);
                 bool         fitsClip = true;
                 for (auto const& clip : camera.clips) {
-                    bool const draggingThis = mClipDragMode != 0 && mClipDragId == clip.id;
-                    int const  drawnIn      = draggingThis ? mClipDragInTick : clip.inTick;
-                    int const  drawnOut     = draggingThis ? mClipDragOutTick : clip.outTick;
-                    if (drawnIn <= drawnTick && drawnTick <= drawnOut) {
-                        float const cx0 = scale.xAt(static_cast<float>(drawnIn));
-                        float const cx1 = scale.xAt(static_cast<float>(drawnOut));
-                        float const pad = 6.0f * uiScale;
-                        if ((cx1 - cx0) < sz.x + pad * 2.0f) {
-                            fitsClip = false;
-                        } else {
-                            lx0 = std::clamp(lx0, cx0 + pad, cx1 - pad - sz.x);
-                        }
-                        break;
+                    auto const [drawnIn, drawnOut] = clipDrawnRange(clip);
+                    if (drawnTick < drawnIn || drawnTick > drawnOut) continue;
+                    float const cx0 = std::max(layout.canvasLeft, scale.xAt(static_cast<float>(drawnIn)));
+                    float const cx1 = std::min(layout.fullMax.x, scale.xAt(static_cast<float>(drawnOut)));
+                    float const pad = 6.0f * uiScale;
+                    if (cx1 - cx0 >= sz.x + pad * 2.0f) {
+                        lx0 = std::clamp(lx0, cx0 + pad, cx1 - pad - sz.x);
+                    } else {
+                        fitsClip = false;
                     }
+                    break;
                 }
                 float const lx1 = lx0 + sz.x;
                 if (fitsClip && lx0 >= layout.canvasLeft + 2.0f && lx1 <= layout.fullMax.x - 2.0f
                     && std::abs((lx0 + lx1) * 0.5f - x) <= sz.x + 6.0f * uiScale) {
-                    belowLabels.push_back({keyTick, lx0, lx1, belowText, belowColor, labelPriority, lit, inActiveClip});
+                    labels.push_back({keyTick, lx0, lx1, belowText, belowColor, labelPriority, lit, inActiveClip});
                 }
             }
         }
 
-        std::ranges::sort(belowLabels, [](BelowKeyLabel const& a, BelowKeyLabel const& b) {
+        // A shared ink box keeps all labels on one baseline regardless of font padding.
+        float inkTop    = FLT_MAX;
+        float inkBottom = -FLT_MAX;
+        if (auto* const baked = belowFont->GetFontBaked(belowFontSize); baked && baked->Size > 0.0f) {
+            float const glyphScale = belowFontSize / baked->Size;
+            for (auto p = "13P+AF"; *p; ++p) {
+                auto const* glyph = baked->FindGlyphNoFallback(static_cast<ImWchar>(*p));
+                if (!glyph || !glyph->Visible) continue;
+                inkTop    = std::min(inkTop, glyph->Y0 * glyphScale);
+                inkBottom = std::max(inkBottom, glyph->Y1 * glyphScale);
+            }
+        }
+        if (inkBottom <= inkTop) {
+            inkTop    = belowFontSize * 0.16f;
+            inkBottom = belowFontSize * 0.84f;
+        }
+        float const inkHeight         = std::max(1.0f, inkBottom - inkTop);
+        float const markerClearBottom = keyCenterY + keyRadius + 2.0f;
+        float const desiredInkTop     = markerClearBottom + std::round(1.5f * uiScale);
+        float const bottomMargin      = std::clamp(std::round((blockBot - blockTop) * 0.075f), 2.0f, 3.0f);
+        float const maxInkTop         = blockBot - bottomMargin - inkHeight;
+        float const finalInkTop       = std::min(maxInkTop, desiredInkTop);
+        float const belowTextY        = std::round(finalInkTop - inkTop);
+
+        std::ranges::sort(labels, [](BelowKeyLabel const& a, BelowKeyLabel const& b) {
             return a.priority != b.priority ? a.priority > b.priority : a.tick < b.tick;
         });
-        float const minGap = 4.0f * uiScale;
-        float const belowTextY =
-            std::min(blockBot - belowFontSize - 1.75f * uiScale, std::floor(keyCenterY + keyRadius + 0.5f * uiScale));
+        float const                          minGap = 4.0f * uiScale;
         std::vector<std::pair<float, float>> placed;
-        placed.reserve(belowLabels.size());
-        for (auto const& lbl : belowLabels) {
-            bool collides = false;
-            for (auto const& [px0, px1] : placed) {
-                if (!(lbl.x1 + minGap <= px0 || lbl.x0 >= px1 + minGap)) {
-                    collides = true;
-                    break;
-                }
-            }
-            if (collides) continue;
+        placed.reserve(labels.size());
+        for (auto const& lbl : labels) {
+            bool const overlaps = std::ranges::any_of(placed, [&](auto const& span) {
+                return lbl.x0 < span.second + minGap && lbl.x1 + minGap > span.first;
+            });
+            if (overlaps) continue;
             placed.emplace_back(lbl.x0, lbl.x1);
-            ImU32 const shadowCol = IM_COL32(0x10, 0x12, 0x18, (lbl.inActiveClip || lbl.lit) ? 0xd8 : 0x60);
+            ImU32 const shadowCol = IM_COL32(0x0c, 0x0e, 0x14, (lbl.inActiveClip || lbl.lit) ? 0xe6 : 0x68);
             ImU32 const textCol =
                 lbl.lit ? theme::kKeyframeSelected
                         : (!camera.enabled ? theme::kTextDim
                                            : (lbl.inActiveClip ? lbl.color : theme::withAlpha(lbl.color, 0x68)));
-            drawList->AddText(belowFont, belowFontSize, {lbl.x0 + 0.75f, belowTextY + 0.75f}, shadowCol, lbl.text);
+            drawList->AddText(belowFont, belowFontSize, {lbl.x0 + 1.0f, belowTextY + 1.0f}, shadowCol, lbl.text);
             drawList->AddText(belowFont, belowFontSize, {lbl.x0, belowTextY}, textCol, lbl.text);
         }
     }

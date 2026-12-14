@@ -717,21 +717,22 @@ void TimelinePanel::draw(EditorFrameContext const& ctx, bool allowInput, Display
             ++bandIndex;
             continue;
         }
-        float const      vPad      = std::max(2.5f, std::round(3.0f * uiScale));
+        float const      vPad      = cameraClipVPad(row.height, uiScale);
         float const      blockTop  = y + vPad;
         float const      blockBot  = rowBottom - vPad;
+        float const      blockH    = std::max(1.0f, blockBot - blockTop);
         float const      speedTabH = std::max(10.5f, std::round(11.0f * uiScale));
         RowMetrics const rowMetrics{
             .rowTop         = y,
             .rowBottom      = rowBottom,
             .blockTop       = blockTop,
             .blockBot       = blockBot,
-            .keyCenterY     = std::round((blockTop + blockBot) * 0.5f),
+            .keyCenterY     = cameraKeyframeCenterY(blockTop, blockBot),
             .cornerFontSize = std::max(9.0f, std::round(metrics::font() * 0.58f)),
             .cornerH        = speedTabH,
             .cornerCenterY  = blockTop + speedTabH * 0.5f,
             .eyeIconSize    = std::max(9.0f, std::round(metrics::font() * 0.64f)),
-            .belowFontSize  = std::max(8.5f, std::round(metrics::font() * 0.54f)),
+            .belowFontSize = std::max(8.5f, std::min(std::round(metrics::font() * 0.54f), std::round(blockH * 0.295f))),
         };
 
         // Alternating row bands with subtle hairline dividers; area below real tracks stays calm canvas.

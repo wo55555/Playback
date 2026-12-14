@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed desktop startup loading translations before reading config.json, so changing locale in config.json now takes effect immediately.
 - Fixed the desktop top menu bar displaying double divider lines and vertical misalignment between menu items and status text.
 - Fixed desktop and timeline icon glyphs sitting misaligned relative to adjacent labels and controls in the transport bar, track headers, and dropdown chips.
+- Fixed camera perspective and mode keyframe labels overlapping keyframe markers on the timeline by increasing vertical clearance and aligning labels below each marker.
 
 ## [0.4.4-mc26.20] - 2026-12-13
 

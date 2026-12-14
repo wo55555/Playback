@@ -7,12 +7,21 @@
 #include "imgui.h"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace playback::editor::ui::timeline_detail {
+
+[[nodiscard]] inline float cameraKeyframeCenterY(float blockTop, float blockBot) {
+    return std::round(blockTop + (blockBot - blockTop) * 0.44f);
+}
+
+[[nodiscard]] inline float cameraClipVPad(float rowHeight, float uiScale) {
+    return std::min(std::max(2.5f, std::round(3.0f * uiScale)), std::max(2.5f, std::round(rowHeight * 0.095f)));
+}
 
 inline constexpr float kMinZoomScale   = 1.0f;
 inline constexpr float kMaxZoomScale   = 20.0f;
