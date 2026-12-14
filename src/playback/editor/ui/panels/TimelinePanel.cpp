@@ -133,13 +133,12 @@ void drawCompactIconAtCentre(
     float         glyphSize,
     ImU32         color
 ) {
-    ImFont*            font  = ImGui::GetFont();
-    ImFontGlyph const* glyph = nullptr;
-    if (auto const codepoint = decodeUtf8First(icon)) {
-        if (ImFontBaked* baked = font->GetFontBaked(glyphSize)) {
-            glyph = baked->FindGlyphNoFallback(static_cast<ImWchar>(*codepoint));
-        }
-    }
+    ImFont*            font      = ImGui::GetFont();
+    ImFontBaked*       baked     = font->GetFontBaked(glyphSize);
+    float const        scale     = (baked && baked->Size > 0.0f) ? (glyphSize / baked->Size) : 1.0f;
+    auto const         codepoint = decodeUtf8First(icon);
+    ImFontGlyph const* glyph =
+        baked && codepoint ? baked->FindGlyphNoFallback(static_cast<ImWchar>(*codepoint)) : nullptr;
     if (!glyph) {
         ImVec2 const fallback = font->CalcTextSizeA(glyphSize, FLT_MAX, 0.0f, icon);
         drawList->AddText(
@@ -152,8 +151,8 @@ void drawCompactIconAtCentre(
         return;
     }
     ImVec2 const pos{
-        std::floor(centre.x - (glyph->X0 + glyph->X1) * 0.5f + 0.5f),
-        std::floor(centre.y - (glyph->Y0 + glyph->Y1) * 0.5f + 0.5f)
+        std::floor(centre.x - (glyph->X0 + glyph->X1) * scale * 0.5f + 0.5f),
+        std::floor(centre.y - (glyph->Y0 + glyph->Y1) * scale * 0.5f + 0.5f)
     };
     drawList->AddText(font, glyphSize, pos, color, icon);
 }

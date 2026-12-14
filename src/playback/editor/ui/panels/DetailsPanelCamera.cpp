@@ -176,7 +176,7 @@ bool drawTargetDropdownButton(char const* id, char const* label, char const* ico
         widgets::drawIconAtCentre(
             drawList,
             icon,
-            {origin.x + padX + iconBox * 0.5f, widgets::textInkCentre(textPos.y, label)},
+            {origin.x + padX + iconBox * 0.5f, origin.y + height * 0.5f},
             iconColor
         );
     }

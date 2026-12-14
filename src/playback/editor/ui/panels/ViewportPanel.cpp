@@ -1129,18 +1129,25 @@ void ViewportPanel::drawInfoOverlay(EditorFrameContext const& ctx, ImVec2 const&
 }
 
 void ViewportPanel::drawFloatingTransport(EditorFrameContext const& ctx, ImVec2 const& sceneMin, ImVec2 const& sceneMax) {
-    auto const&       state    = ctx.state;
-    float const       unit     = metrics::iconButton();
-    constexpr int     kButtons = 6;
-    float const       gap      = 2.0f;
-    float const       pad      = metrics::gutter();
+    auto const&   state        = ctx.state;
+    float const   unit         = metrics::iconButton();
+    constexpr int kButtons     = 6;
+    float const   scale        = metrics::scale();
+    float const   padLeft      = std::round(18.0f * scale);
+    float const   padRight     = std::round(14.0f * scale);
+    float const   padY         = std::round(8.0f * scale);
+    float const   sectionGap   = std::round(14.0f * scale);
+    float const   gap          = std::round(4.0f * scale);
+    float const   bottomMargin = std::round(18.0f * scale);
+
     std::string const timecode = widgets::formatTick(state.currentTick) + " / " + widgets::formatTick(state.totalTicks);
-    float const       textWidth = ImGui::CalcTextSize(timecode.c_str()).x;
-    float const       capsuleW  = unit * kButtons + gap * (kButtons - 1) + textWidth + pad * 3.0f;
-    float const       capsuleH  = unit + pad;
+    float const       textWidth    = ImGui::CalcTextSize(timecode.c_str()).x;
+    float const       buttonsWidth = unit * kButtons + gap * (kButtons - 1);
+    float const       capsuleW     = padLeft + textWidth + sectionGap + buttonsWidth + padRight;
+    float const       capsuleH     = unit + padY * 2.0f;
     ImVec2 const      capsuleMin{
         sceneMin.x + (sceneMax.x - sceneMin.x - capsuleW) * 0.5f,
-        sceneMax.y - capsuleH - pad * 2.0f
+        sceneMax.y - capsuleH - bottomMargin
     };
     ImVec2 const capsuleMax{capsuleMin.x + capsuleW, capsuleMin.y + capsuleH};
     // Published to the mouse hook so a click here stays with ImGui instead of grabbing the game camera.
@@ -1150,13 +1157,13 @@ void ViewportPanel::drawFloatingTransport(EditorFrameContext const& ctx, ImVec2 
     drawList->AddRectFilled(capsuleMin, capsuleMax, theme::kOverlayBg, capsuleH * 0.5f);
     drawList->AddRect(capsuleMin, capsuleMax, theme::kBorder, capsuleH * 0.5f);
     drawList->AddText(
-        {capsuleMin.x + pad, capsuleMin.y + widgets::textOffsetInBox(capsuleH, timecode.c_str())},
+        {capsuleMin.x + padLeft, capsuleMin.y + widgets::textOffsetInBox(capsuleH, timecode.c_str())},
         theme::kTextDim,
         timecode.c_str()
     );
 
-    float const startX = capsuleMin.x + pad * 2.0f + textWidth;
-    float const y      = capsuleMin.y + pad * 0.5f;
+    float const startX = capsuleMin.x + padLeft + textWidth + sectionGap;
+    float const y      = capsuleMin.y + padY;
     using widgets::VectorIcon;
     auto const button = [&](char const* id, int index, VectorIcon icon, std::string const& tooltip) {
         ImGui::SetCursorScreenPos({startX + (unit + gap) * static_cast<float>(index), y});

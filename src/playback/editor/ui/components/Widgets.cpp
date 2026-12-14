@@ -66,7 +66,9 @@ struct InkBounds {
 // Union of glyph ink over a run; CJK ideographs sit below the Latin cap height that 'H' alone reports.
 [[nodiscard]] std::optional<InkBounds> textInkBounds(char const* text) {
     if (!text) return std::nullopt;
-    ImFontBaked* baked = ImGui::GetFont()->GetFontBaked(ImGui::GetFontSize());
+    float const  size  = ImGui::GetFontSize();
+    ImFontBaked* baked = ImGui::GetFont()->GetFontBaked(size);
+    float const  scale = (baked && baked->Size > 0.0f) ? (size / baked->Size) : 1.0f;
     if (!baked) return std::nullopt;
     std::optional<InkBounds> bounds;
     for (char const* cursor = text; *cursor != '\0';) {
@@ -76,10 +78,12 @@ struct InkBounds {
         if (!codepoint || *codepoint == ' ') continue;
         ImFontGlyph const* glyph = baked->FindGlyphNoFallback(static_cast<ImWchar>(*codepoint));
         if (!glyph || !glyph->Visible) continue;
-        if (!bounds) bounds = InkBounds{glyph->Y0, glyph->Y1};
+        float const y0 = glyph->Y0 * scale;
+        float const y1 = glyph->Y1 * scale;
+        if (!bounds) bounds = InkBounds{y0, y1};
         else {
-            bounds->y0 = std::min(bounds->y0, glyph->Y0);
-            bounds->y1 = std::max(bounds->y1, glyph->Y1);
+            bounds->y0 = std::min(bounds->y0, y0);
+            bounds->y1 = std::max(bounds->y1, y1);
         }
     }
     return bounds;
@@ -307,10 +311,12 @@ ImU32 drawRailButtonChrome(
 }
 
 float textOffsetInBox(float boxHeight) {
-    float const fontSize = ImGui::GetFontSize();
-    if (ImFontBaked* baked = ImGui::GetFont()->GetFontBaked(fontSize)) {
+    float const  fontSize = ImGui::GetFontSize();
+    ImFontBaked* baked    = ImGui::GetFont()->GetFontBaked(fontSize);
+    float const  scale    = (baked && baked->Size > 0.0f) ? (fontSize / baked->Size) : 1.0f;
+    if (baked) {
         if (ImFontGlyph const* cap = baked->FindGlyphNoFallback('H')) {
-            return std::floor((boxHeight - (cap->Y0 + cap->Y1)) * 0.5f + 0.5f);
+            return std::floor((boxHeight - (cap->Y0 + cap->Y1) * scale) * 0.5f + 0.5f);
         }
     }
     return std::floor((boxHeight - fontSize) * 0.5f + 0.5f);
@@ -637,17 +643,16 @@ bool vectorIconButton(char const* id, VectorIcon icon, char const* tooltip, bool
 void drawIconCentred(ImDrawList* drawList, char const* icon, ImVec2 const& origin, float boxSize, ImU32 color) {
     float const iconSize = iconGlyphSize();
     // CalcTextSize reports the line box; the glyph's own X0/Y0/X1/Y1 are the ink bounds to centre on.
-    ImFontGlyph const* glyph = nullptr;
-    if (auto const codepoint = decodeUtf8(icon)) {
-        if (ImFontBaked* baked = ImGui::GetFont()->GetFontBaked(iconSize)) {
-            glyph = baked->FindGlyphNoFallback(static_cast<ImWchar>(*codepoint));
-        }
-    }
+    ImFontBaked*       baked     = ImGui::GetFont()->GetFontBaked(iconSize);
+    float const        scale     = (baked && baked->Size > 0.0f) ? (iconSize / baked->Size) : 1.0f;
+    auto const         codepoint = decodeUtf8(icon);
+    ImFontGlyph const* glyph =
+        baked && codepoint ? baked->FindGlyphNoFallback(static_cast<ImWchar>(*codepoint)) : nullptr;
 
     ImVec2 position{origin.x, origin.y};
     if (glyph) {
-        position.x += (boxSize - (glyph->X1 + glyph->X0)) * 0.5f;
-        position.y += (boxSize - (glyph->Y1 + glyph->Y0)) * 0.5f;
+        position.x += (boxSize - (glyph->X0 + glyph->X1) * scale) * 0.5f;
+        position.y += (boxSize - (glyph->Y0 + glyph->Y1) * scale) * 0.5f;
         // Half-pixel positions blur the glyph and read as misalignment next to snapped text.
         position.y = std::floor(position.y + 0.5f);
     } else {
@@ -659,21 +664,20 @@ void drawIconCentred(ImDrawList* drawList, char const* icon, ImVec2 const& origi
 }
 
 void drawIconAtCentre(ImDrawList* drawList, char const* icon, ImVec2 const& centre, ImU32 color) {
-    float const        iconSize = iconGlyphSize();
-    ImFontGlyph const* glyph    = nullptr;
-    if (auto const codepoint = decodeUtf8(icon)) {
-        if (ImFontBaked* baked = ImGui::GetFont()->GetFontBaked(iconSize)) {
-            glyph = baked->FindGlyphNoFallback(static_cast<ImWchar>(*codepoint));
-        }
-    }
+    float const        iconSize  = iconGlyphSize();
+    ImFontBaked*       baked     = ImGui::GetFont()->GetFontBaked(iconSize);
+    float const        scale     = (baked && baked->Size > 0.0f) ? (iconSize / baked->Size) : 1.0f;
+    auto const         codepoint = decodeUtf8(icon);
+    ImFontGlyph const* glyph =
+        baked && codepoint ? baked->FindGlyphNoFallback(static_cast<ImWchar>(*codepoint)) : nullptr;
     if (!glyph) {
         ImVec2 const fallback = ImGui::CalcTextSize(icon);
         drawIconCentred(drawList, icon, {centre.x - fallback.x * 0.5f, centre.y - fallback.y * 0.5f}, 0.0f, color);
         return;
     }
     ImVec2 const position{
-        std::floor(centre.x - (glyph->X0 + glyph->X1) * 0.5f + 0.5f),
-        std::floor(centre.y - (glyph->Y0 + glyph->Y1) * 0.5f + 0.5f)
+        std::floor(centre.x - (glyph->X0 + glyph->X1) * scale * 0.5f + 0.5f),
+        std::floor(centre.y - (glyph->Y0 + glyph->Y1) * scale * 0.5f + 0.5f)
     };
     drawList->AddText(ImGui::GetFont(), iconSize, position, color, icon);
 }
@@ -729,7 +733,7 @@ bool dropdownChip(char const* id, char const* label, char const* tooltip, bool e
     };
     float x = origin.x + padX;
     if (icon) {
-        drawIconAtCentre(drawList, icon, {x + iconBox * 0.5f, textInkCentre(textPos.y, label)}, iconColor);
+        drawIconAtCentre(drawList, icon, {x + iconBox * 0.5f, origin.y + height * 0.5f}, iconColor);
         x += iconBox + padX * 0.5f;
     }
     drawList->AddText(textPos, textColor, label);

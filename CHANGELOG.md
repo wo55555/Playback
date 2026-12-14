@@ -24,12 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The third-person camera distance slider now accepts typed values above its default slider range for wider framing.
 - Moved the desktop camera selector next to the transport tick control and replaced the edit icon on the tick chip with a text label alongside the tick number.
 - Refined the Android multi-track header to show a labeled Add Track button and ordered the quick actions as Add Key, Split, and Marker.
+- Increased padding and control spacing in the desktop fullscreen floating transport bar.
 
 ### Fixed
 
 - Fixed desktop startup loading translations before reading config.json, so changing locale in config.json now takes effect immediately.
 - Fixed the desktop top menu bar displaying double divider lines and vertical misalignment between menu items and status text.
-- Fixed track header icons sitting lower than track labels and eye controls in the timeline.
+- Fixed desktop and timeline icon glyphs sitting misaligned relative to adjacent labels and controls in the transport bar, track headers, and dropdown chips.
 
 ## [0.4.4-mc26.20] - 2026-12-13
 
