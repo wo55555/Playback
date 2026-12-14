@@ -298,7 +298,8 @@ std::vector<core::ui::RectF> collectOverlayHitRects(app::ActiveUiSurface active,
                 continue;
             }
             std::string_view const name = win->Name ? std::string_view(win->Name) : std::string_view{};
-            if (name == "##CompactViewportPanel" || name == "##ViewportPanel" || name == "##MaximizedViewport") {
+            if (name == "##CompactViewport" || name == "##CompactViewportPanel" || name == "##ViewportPanel"
+                || name == "##MaximizedViewport") {
                 continue;
             }
             if ((win->Flags & ImGuiWindowFlags_ChildWindow) != 0

@@ -834,6 +834,8 @@ void AndroidEglOverlay::setNumericSoftKeyboardRequested(bool numeric) noexcept {
     mNumericSoftKeyboardRequested.store(numeric, std::memory_order_release);
 }
 
+void AndroidEglOverlay::setJavaVm(void* javaVm) noexcept { mJavaVm.store(javaVm, std::memory_order_release); }
+
 int AndroidEglOverlay::softKeyboardHeightPx() const noexcept {
     return mSoftKeyboardHeightPx.load(std::memory_order_acquire);
 }
@@ -1614,11 +1616,12 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height, bool seekFrozen)
     bool const wantSoftKeyboard = (uiMetrics.autoSoftKeyboard && io.WantTextInput) || numericReq;
     if (wantSoftKeyboard != mSoftKeyboardShown || (wantSoftKeyboard && numericReq != mSoftKeyboardNumericMode)) {
         if (wantSoftKeyboard) {
-            (void)AndroidJniBridge{}.configureSoftKeyboardInputType(numericReq);
+            (void)AndroidJniBridge(mJavaVm.load(std::memory_order_acquire)).configureSoftKeyboardInputType(numericReq);
             pl::input::showKeyboard();
             mSoftKeyboardNumericMode = numericReq;
             mLastImeHeightPollTime   = {};
         } else {
+            (void)AndroidJniBridge(mJavaVm.load(std::memory_order_acquire)).configureSoftKeyboardInputType(false);
             pl::input::hideKeyboard();
             mSoftKeyboardNumericMode = false;
             mLastImeHeightPollTime   = {};
@@ -1632,7 +1635,8 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height, bool seekFrozen)
         if (mLastImeHeightPollTime == std::chrono::steady_clock::time_point{}
             || (pollNow - mLastImeHeightPollTime) >= std::chrono::milliseconds(100)) {
             mLastImeHeightPollTime = pollNow;
-            int const imeHeightPx  = AndroidJniBridge{}.querySoftKeyboardHeightPx();
+            int const imeHeightPx =
+                AndroidJniBridge(mJavaVm.load(std::memory_order_acquire)).querySoftKeyboardHeightPx(height);
             mSoftKeyboardHeightPx.store(std::max(0, imeHeightPx), std::memory_order_release);
         }
     }

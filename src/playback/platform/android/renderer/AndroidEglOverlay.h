@@ -43,6 +43,7 @@ public:
     void setExportRenderSizeActive(bool active) noexcept;
     void setSeekFreezeCaptureArmed(bool armed) noexcept;
     void setNumericSoftKeyboardRequested(bool numeric) noexcept;
+    void setJavaVm(void* javaVm) noexcept;
 
     [[nodiscard]] int softKeyboardHeightPx() const noexcept;
 
@@ -123,14 +124,15 @@ private:
     std::atomic<bool>                       mExportRenderSizeActive{false};
     std::atomic<bool>                       mSeekFreezeCaptureArmed{false};
     std::atomic<bool>                       mNumericSoftKeyboardRequested{false};
+    std::atomic<void*>                      mJavaVm{nullptr};
     std::atomic<int>                        mSoftKeyboardHeightPx{0};
     std::atomic<int>                        mNativeWindowWidth{0};
     std::atomic<int>                        mNativeWindowHeight{0};
     std::atomic<int>                        mSurfaceWidth{0};
     std::atomic<int>                        mSurfaceHeight{0};
     std::atomic<int>                        mMaxRenderTargetSize{0};
-    std::atomic<int>      mActiveDetourDepth{0};
-    void*                 mOrigEglSwapBuffers{nullptr};
+    std::atomic<int>                        mActiveDetourDepth{0};
+    void*                                   mOrigEglSwapBuffers{nullptr};
 
     struct HookOwner;
     std::unique_ptr<HookOwner> mHookOwner;

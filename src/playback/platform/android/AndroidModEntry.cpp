@@ -200,9 +200,9 @@ public:
     }
 
 private:
-    std::weak_ptr<std::atomic<bool>>   mAlive;
-    core::recording::RecordingEngine*  mRecordingEngine{nullptr};
-    core::replay::ReplayEngine*        mReplaySession{nullptr};
+    std::weak_ptr<std::atomic<bool>>  mAlive;
+    core::recording::RecordingEngine* mRecordingEngine{nullptr};
+    core::replay::ReplayEngine*       mReplaySession{nullptr};
 };
 
 class AndroidCompatRecorderSource final : public integration::ICompatRecorderSource {
@@ -239,13 +239,14 @@ public:
     }
 
     bool load(pl::mod::ModContext& ctx) {
-        mModId      = ctx.id();
-        mModDir     = ctx.modRootPath();
+        mModId       = ctx.id();
+        mModDir      = ctx.modRootPath();
         mHost        = std::make_unique<AndroidPlatformHost>(mModDir, &ctx.logger());
         mZipArchive  = std::make_unique<io::LibzipArchive>();
         mAudioOutput = std::make_unique<AndroidAAudioOutput>();
         mHost->setJavaVm(ctx.javaVm());
         audio::hooks::setJavaVm(ctx.javaVm());
+        AndroidEglOverlay::instance().setJavaVm(ctx.javaVm());
         ports::setPlatformHost(mHost.get());
         ports::setZipArchive(mZipArchive.get());
         ports::setPcmAudioOutput(mAudioOutput.get());
@@ -280,6 +281,7 @@ public:
         }
         mHost->setJavaVm(ctx.javaVm());
         audio::hooks::setJavaVm(ctx.javaVm());
+        AndroidEglOverlay::instance().setJavaVm(ctx.javaVm());
         if (!mZipArchive) {
             mZipArchive = std::make_unique<io::LibzipArchive>();
         }
@@ -336,7 +338,8 @@ private:
         }
         ALooper_acquire(looper);
         if (!armDeferredTimer(fd, 1)
-            || ALooper_addFd(looper, fd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, &onDeferredEnableTimer, this) < 0) {
+            || ALooper_addFd(looper, fd, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, &onDeferredEnableTimer, this)
+                   < 0) {
             ::close(fd);
             ALooper_release(looper);
             return false;
@@ -348,7 +351,7 @@ private:
     }
 
     static int onDeferredEnableTimer(int fd, int events, void* data) {
-        auto& self = *static_cast<PlaybackAndroidMod*>(data);
+        auto&            self = *static_cast<PlaybackAndroidMod*>(data);
         std::unique_lock lock(self.mDeferredMutex);
         if (fd != self.mDeferredFd) {
             return 0;
@@ -473,11 +476,11 @@ private:
         coordinatorPorts.onFrameAccepted = playback::audio::exportcap::onFrameAccepted;
 
         playback::exporting::SoftwareOfflineRenderSources sources;
-        sources.clientUpdateCount   = [] { return AndroidGameRuntime::instance().updateTickCount(); };
-        sources.presentedFrameCount = [] { return AndroidEglOverlay::instance().frameCount(); };
-        sources.now                 = {};
-        sources.sessionTick         = {};
-        sources.capture             = mExportCapture.get();
+        sources.clientUpdateCount    = [] { return AndroidGameRuntime::instance().updateTickCount(); };
+        sources.presentedFrameCount  = [] { return AndroidEglOverlay::instance().frameCount(); };
+        sources.now                  = {};
+        sources.sessionTick          = {};
+        sources.capture              = mExportCapture.get();
         sources.rendererCamera       = [] { return editor::graphics::currentRendererCameraState(); };
         sources.pushEntityVisibility = [](core::replay::EntityVisibilityState state) {
             AndroidGameRuntime::instance().setEntityVisibility(std::move(state));
@@ -521,7 +524,7 @@ private:
             return AndroidGameRuntime::instance().configureExportRenderSize(width, height);
         };
         sources.restoreRenderSize      = [] { AndroidGameRuntime::instance().restoreExportRenderSize(); };
-        auto driverPlatform = playback::exporting::makeSoftwareExportDriverPlatformPort(std::move(sources));
+        auto driverPlatform            = playback::exporting::makeSoftwareExportDriverPlatformPort(std::move(sources));
         driverPlatform.exportBegin     = playback::audio::exportcap::exportBegin;
         driverPlatform.finalizeSidecar = playback::audio::exportcap::finalizeSidecar;
         driverPlatform.sidecarPath     = playback::audio::exportcap::sidecarPath;
@@ -547,8 +550,8 @@ private:
 
         playback::exporting::ReplayExportServiceOptions serviceOptions;
         serviceOptions.isFormatAvailable = coordinatorPorts.isFormatAvailable;
-        serviceOptions.exportAvailable = mEglHooked;
-        mExportService                 = std::make_unique<playback::exporting::ReplayExportService>(
+        serviceOptions.exportAvailable   = mEglHooked;
+        mExportService                   = std::make_unique<playback::exporting::ReplayExportService>(
             *mReplaySession,
             std::move(coordinatorPorts),
             std::move(driverPlatform),
@@ -557,8 +560,8 @@ private:
         );
         mReplaySession->attachExportService(mExportService.get());
 
-        std::weak_ptr<std::atomic<bool>> const                 weakAlive   = mAlive;
-        std::weak_ptr<core::replay::ReplayEngine> const        weakSession = mReplaySession;
+        std::weak_ptr<std::atomic<bool>> const          weakAlive   = mAlive;
+        std::weak_ptr<core::replay::ReplayEngine> const weakSession = mReplaySession;
         AndroidGameRuntime::instance().setAppliedReplayTickProvider([this, weakAlive, weakSession]() -> int {
             auto const alive = weakAlive.lock();
             if (!alive || !alive->load(std::memory_order_acquire) || !mEnabled.load(std::memory_order_acquire)) {
@@ -609,11 +612,8 @@ private:
                 (void)mRecordingEngine->togglePause();
             }
         };
-        mRecordingSession = std::make_unique<AndroidRecordingSessionAdapter>(
-            weakAlive,
-            mRecordingEngine.get(),
-            mReplaySession.get()
-        );
+        mRecordingSession =
+            std::make_unique<AndroidRecordingSessionAdapter>(weakAlive, mRecordingEngine.get(), mReplaySession.get());
         mEditorRuntime.attach(
             *mReplaySession,
             mRecordingSession.get(),
@@ -669,14 +669,14 @@ private:
                 break;
             }
 
-            inputs.recordedTicks    = mRecordingEngine ? mRecordingEngine->recordedTicks() : 0;
-            inputs.pausedLabel      = pausedLabel;
-            inputs.recordingLabel   = recordingLabel;
-            inputs.wholeHudHidden   = exportingNow || visuals::isWholeHudHiddenNow();
-            inputs.chatHidden       = visuals::isHudElementHiddenNow(visuals::HudElement::Chat);
-            inputs.bossBarHidden    = visuals::isHudElementHiddenNow(visuals::HudElement::BossBar);
-            inputs.titleHidden      = visuals::isHudElementHiddenNow(visuals::HudElement::Title);
-            inputs.scoreboardHidden = visuals::isHudElementHiddenNow(visuals::HudElement::Scoreboard);
+            inputs.recordedTicks       = mRecordingEngine ? mRecordingEngine->recordedTicks() : 0;
+            inputs.pausedLabel         = pausedLabel;
+            inputs.recordingLabel      = recordingLabel;
+            inputs.wholeHudHidden      = exportingNow || visuals::isWholeHudHiddenNow();
+            inputs.chatHidden          = visuals::isHudElementHiddenNow(visuals::HudElement::Chat);
+            inputs.bossBarHidden       = visuals::isHudElementHiddenNow(visuals::HudElement::BossBar);
+            inputs.titleHidden         = visuals::isHudElementHiddenNow(visuals::HudElement::Title);
+            inputs.scoreboardHidden    = visuals::isHudElementHiddenNow(visuals::HudElement::Scoreboard);
             inputs.actionBarHidden     = visuals::isHudElementHiddenNow(visuals::HudElement::ActionBar);
             inputs.touchMovementHidden = mTouchMovementHidden.load(std::memory_order_acquire);
             return core::ui::buildRecordingHudSnapshot(inputs);
@@ -958,8 +958,8 @@ public:
 
 private:
     void tickReplayLocked() {
-        auto const  now = std::chrono::steady_clock::now();
-        float const dt  = std::clamp(std::chrono::duration<float>(now - mLastReplayTickTime).count(), 0.0f, 0.25f);
+        auto const  now     = std::chrono::steady_clock::now();
+        float const dt      = std::clamp(std::chrono::duration<float>(now - mLastReplayTickTime).count(), 0.0f, 0.25f);
         mLastReplayTickTime = now;
         mReplaySession->tickFrame(dt);
     }
@@ -1047,7 +1047,7 @@ private:
 
         mReplaySession->setFullscreenNativeControl(preFrame.nativeEditControl, preFrame.suppressPreview);
 
-        bool const hideNativeHud = exportingNow;
+        bool const hideNativeHud = exportingNow || mTouchMovementHidden.load(std::memory_order_acquire);
         AndroidGameRuntime::instance().setForceHideHud(hideNativeHud);
 
         if (transitioning) {
@@ -1101,6 +1101,7 @@ private:
         bool const            modalOpen     = editorSurfaceActive && mUiHost.isEditorModalOpen();
 
         mTouchMovementHidden.store(hideMovement, std::memory_order_release);
+        AndroidGameRuntime::instance().setForceHideHud(exportingNow || hideMovement);
         AndroidEglOverlay::instance().setNumericSoftKeyboardRequested(tickInputOpen);
         if (hideMovement && !mPrevHideNativeMovement) {
             AndroidInputBridge::instance().releaseAllForPause();
@@ -1115,7 +1116,7 @@ private:
         auto const postFrame  = core::ui::evaluateOverlayFramePolicy(frameInputs);
         bool const consumeAll = postFrame.consumeAllInput;
         editor::input::setUiVisible(consumeAll);
-        if (!topExclusion.empty()) {
+        if (!topExclusion.empty() && !hideMovement) {
             std::array<core::ui::RectF, 1> const exclusions{topExclusion};
             AndroidInputBridge::instance().setOverlayPassthroughExclusions(exclusions);
         } else {
@@ -1141,30 +1142,30 @@ private:
     app::EditorRuntimeHost                                    mEditorRuntime;
     app::PlaybackUiHost                                       mUiHost;
     std::atomic<std::size_t>                                  mRenderThreadIdHash{0};
-    std::mutex mEnableLifecycleMutex;
-    std::mutex mDeferredMutex;
-    ALooper*   mDeferredLooper{nullptr};
-    int        mDeferredFd{-1};
-    int        mDeferredYields{0};
-    bool       mEglHooked{false};
-    bool       mLifecycleHooked{false};
+    std::mutex                                                mEnableLifecycleMutex;
+    std::mutex                                                mDeferredMutex;
+    ALooper*                                                  mDeferredLooper{nullptr};
+    int                                                       mDeferredFd{-1};
+    int                                                       mDeferredYields{0};
+    bool                                                      mEglHooked{false};
+    bool                                                      mLifecycleHooked{false};
 
-    std::atomic<bool>                                         mEnabled{false};
-    std::atomic<bool>                                         mEncoderDetectionStarted{false};
-    std::shared_ptr<std::atomic<bool>>                        mAlive;
-    std::atomic<bool>                                         mStudioPillEnabled{true};
-    std::atomic<bool>                                         mNativeUiPackPresent{false};
-    std::atomic<bool>                                         mExportingActive{false};
-    core::ui::FloatingPillState                               mStudioPill{};
-    std::atomic<bool>                                         mHadCameraActive{false};
-    std::atomic<bool>                                         mAutoPausedRecording{false};
-    std::atomic<bool>                                         mTouchMovementHidden{false};
-    bool                                                      mPrevHideNativeMovement{false};
-    AndroidActivityLifecycleHook                              mActivityLifecycleHook;
-    bool                                                      mThumbnailRequestedForRecording{false};
-    std::mutex                                                mReplayTickMutex;
-    std::mutex                                                mEditorTickMutex;
-    std::chrono::steady_clock::time_point                     mLastReplayTickTime{};
+    std::atomic<bool>                     mEnabled{false};
+    std::atomic<bool>                     mEncoderDetectionStarted{false};
+    std::shared_ptr<std::atomic<bool>>    mAlive;
+    std::atomic<bool>                     mStudioPillEnabled{true};
+    std::atomic<bool>                     mNativeUiPackPresent{false};
+    std::atomic<bool>                     mExportingActive{false};
+    core::ui::FloatingPillState           mStudioPill{};
+    std::atomic<bool>                     mHadCameraActive{false};
+    std::atomic<bool>                     mAutoPausedRecording{false};
+    std::atomic<bool>                     mTouchMovementHidden{false};
+    bool                                  mPrevHideNativeMovement{false};
+    AndroidActivityLifecycleHook          mActivityLifecycleHook;
+    bool                                  mThumbnailRequestedForRecording{false};
+    std::mutex                            mReplayTickMutex;
+    std::mutex                            mEditorTickMutex;
+    std::chrono::steady_clock::time_point mLastReplayTickTime{};
 };
 
 } // namespace playback::platform::android

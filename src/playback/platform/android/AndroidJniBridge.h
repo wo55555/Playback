@@ -35,7 +35,7 @@ public:
     [[nodiscard]] RevealResult revealPath(std::filesystem::path const& path) const;
     [[nodiscard]] bool         copyTextToClipboard(std::string_view text) const;
     [[nodiscard]] bool         configureSoftKeyboardInputType(bool numericOnly) const;
-    [[nodiscard]] int          querySoftKeyboardHeightPx() const;
+    [[nodiscard]] int          querySoftKeyboardHeightPx(int surfaceHeightPx = 0) const;
 
 private:
     std::atomic<void*> mJavaVm;

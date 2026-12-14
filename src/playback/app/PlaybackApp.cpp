@@ -5,6 +5,7 @@
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/MemorySoundHooks.h"
+#include "playback/configuration/ConfigStore.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/editor/ReplayUI.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
@@ -58,7 +59,9 @@
 
 #include "mc/world/level/Level.h"
 
+#include <filesystem>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace playback::app {
@@ -482,6 +485,21 @@ void PlaybackApp::logStartupDiagnostics() {
 
 bool PlaybackApp::load() {
     configureLogLevel(mOwner);
+
+    auto const configDir  = mOwner.getSelf().getConfigDir();
+    auto const configPath = configDir / "config.json";
+    configuration::ensureWorkspaceDirectories(mOwner.getSelf().getDataDir(), configDir);
+    if (!configuration::loadConfigFile(configPath, mConfig)) {
+        std::error_code ec;
+        if (!std::filesystem::exists(configPath, ec)) {
+            if (!configuration::saveConfigFile(configPath, mConfig)) {
+                ports::logWarn("Unable to write default config.json");
+            }
+        } else {
+            ports::logWarn("config.json exists but could not be parsed; keeping the file and using defaults");
+        }
+    }
+
     state::loadIgnoredCustomPacketsPreference();
     state::loadRecordingIndicatorPreference();
 

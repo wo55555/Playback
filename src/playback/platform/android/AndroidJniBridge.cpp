@@ -6,9 +6,11 @@
 #include <dlfcn.h>
 #include <jni.h>
 
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <type_traits>
+#include <utility>
 #endif
 
 namespace playback::platform::android {
@@ -151,17 +153,26 @@ JniLocalRef context(JniEnvScope const& j) {
     auto thread = j.callStatic(cls, "currentActivityThread", "()Landroid/app/ActivityThread;");
     auto map    = j.field(thread.get(), "mActivities", "Landroid/util/ArrayMap;");
     if (!map) map = j.field(thread.get(), "mActivities", "Ljava/util/Map;");
-    auto values  = j.call(map.get(), "values", "()Ljava/util/Collection;");
-    auto records = j.call(values.get(), "toArray", "()[Ljava/lang/Object;");
+    auto callInterface = [&](jobject obj, char const* interfaceName, char const* name, char const* sig) -> JniLocalRef {
+        if (!obj) return {};
+        auto type = j.type(interfaceName);
+        if (!type) return {};
+        auto id = j.checked(j.env->GetMethodID(static_cast<jclass>(type.get()), name, sig));
+        return j.local(id ? j.env->CallObjectMethod(obj, id) : nullptr);
+    };
+    auto        values  = callInterface(map.get(), "java/util/Map", "values", "()Ljava/util/Collection;");
+    auto        records = callInterface(values.get(), "java/util/Collection", "toArray", "()[Ljava/lang/Object;");
+    JniLocalRef fallbackActivity;
     for (jsize i = 0, n = j.size(records.get()); i < n; ++i) {
-        auto record = j.at(records.get(), i);
-        auto paused = j.fieldId(record.get(), "paused", "Z");
-        if (!paused) continue;
-        auto inactive = j.env->GetBooleanField(record.get(), paused);
-        if (clearException(j.env) || inactive) continue;
+        auto record   = j.at(records.get(), i);
         auto activity = j.field(record.get(), "activity", "Landroid/app/Activity;");
-        if (activity) return activity;
+        if (!activity) continue;
+        auto       paused   = j.fieldId(record.get(), "paused", "Z");
+        bool const inactive = paused && j.checked(j.env->GetBooleanField(record.get(), paused));
+        if (!inactive) return activity;
+        if (!fallbackActivity) fallbackActivity = std::move(activity);
     }
+    if (fallbackActivity) return fallbackActivity;
     return j.callStatic(cls, "currentApplication", "()Landroid/app/Application;");
 }
 
@@ -425,9 +436,18 @@ bool AndroidJniBridge::configureSoftKeyboardInputType(bool numericOnly) const {
     auto ctx = context(j);
     if (!ctx) return false;
 
-    constexpr jint kTypeClassText   = 0x00000001;
-    constexpr jint kTypeClassNumber = 0x00000002;
-    constexpr jint kImeActionDone   = 0x00000006;
+    constexpr jint kTypeClassText    = 0x00000001;
+    constexpr jint kTypeClassNumber  = 0x00000002;
+    constexpr jint kPreloaderDefault = 0x00080091;
+    auto           input             = j.field(
+        ctx.get(),
+        "preloaderTextInput",
+        "Lorg/levimc/launcher/core/minecraft/MinecraftActivity$PreloaderTextInput;"
+    );
+    if (input) {
+        return j.invoke(input.get(), "setRawInputType", "(I)V", numericOnly ? kTypeClassNumber : kPreloaderDefault);
+    }
+    constexpr jint kImeActionDone = 0x00000006;
     // IME_FLAG_NO_EXTRACT_UI | IME_FLAG_NO_FULLSCREEN
     constexpr jint kImeOptions = 0x10000000 | 0x02000000;
     jint const     inputType   = numericOnly ? kTypeClassNumber : kTypeClassText;
@@ -438,7 +458,7 @@ bool AndroidJniBridge::configureSoftKeyboardInputType(bool numericOnly) const {
 #endif
 }
 
-int AndroidJniBridge::querySoftKeyboardHeightPx() const {
+int AndroidJniBridge::querySoftKeyboardHeightPx(int surfaceHeightPx) const {
 #if defined(__ANDROID__)
     JniEnvScope j(mJavaVm.load());
     if (!j.env) return 0;
@@ -449,7 +469,10 @@ int AndroidJniBridge::querySoftKeyboardHeightPx() const {
     auto decorView = j.call(window.get(), "getDecorView", "()Landroid/view/View;");
     if (!decorView) return 0;
 
-    auto rootInsets = j.call(decorView.get(), "getRootWindowInsets", "()Landroid/view/WindowInsets;");
+    auto       getHeight   = j.method(decorView.get(), "getHeight", "()I");
+    jint const decorHeight = getHeight ? j.checked(j.env->CallIntMethod(decorView.get(), getHeight)) : 0;
+    int        imePx       = 0;
+    auto       rootInsets  = j.call(decorView.get(), "getRootWindowInsets", "()Landroid/view/WindowInsets;");
     if (rootInsets) {
         auto typeClsRef = j.type("android/view/WindowInsets$Type");
         auto typeCls    = static_cast<jclass>(typeClsRef.get());
@@ -462,32 +485,33 @@ int AndroidJniBridge::querySoftKeyboardHeightPx() const {
                     auto bottomField = j.fieldId(insets.get(), "bottom", "I");
                     if (bottomField) {
                         jint const bottom = j.env->GetIntField(insets.get(), bottomField);
-                        if (!clearException(j.env)) {
-                            return bottom > 0 ? static_cast<int>(bottom) : 0;
-                        }
+                        if (!clearException(j.env) && bottom > 0) imePx = bottom;
                     }
                 }
             }
         }
     }
 
-    auto getHeight = j.method(decorView.get(), "getHeight", "()I");
-    if (!getHeight) return 0;
-    jint const decorHeight = j.env->CallIntMethod(decorView.get(), getHeight);
-    if (clearException(j.env) || decorHeight <= 0) return 0;
+    if (imePx == 0 && decorHeight > 0) {
+        auto rect = j.make("android/graphics/Rect", "()V");
+        if (!rect) return 0;
+        if (!j.invoke(decorView.get(), "getWindowVisibleDisplayFrame", "(Landroid/graphics/Rect;)V", rect.get()))
+            return 0;
 
-    auto rect = j.make("android/graphics/Rect", "()V");
-    if (!rect) return 0;
-    if (!j.invoke(decorView.get(), "getWindowVisibleDisplayFrame", "(Landroid/graphics/Rect;)V", rect.get())) return 0;
+        auto rectBottomField = j.fieldId(rect.get(), "bottom", "I");
+        if (!rectBottomField) return 0;
+        jint const rectBottom = j.env->GetIntField(rect.get(), rectBottomField);
+        if (clearException(j.env)) return 0;
 
-    auto rectBottomField = j.fieldId(rect.get(), "bottom", "I");
-    if (!rectBottomField) return 0;
-    jint const rectBottom = j.env->GetIntField(rect.get(), rectBottomField);
-    if (clearException(j.env)) return 0;
-
-    jint const diff = decorHeight - rectBottom;
-    return diff > (decorHeight / 6) ? static_cast<int>(diff) : 0;
+        jint const diff = decorHeight - rectBottom;
+        if (diff > decorHeight / 6) imePx = diff;
+    }
+    if (imePx > 0 && decorHeight > 0 && surfaceHeightPx > 0) {
+        return static_cast<int>(std::lround(double(imePx) * double(surfaceHeightPx) / double(decorHeight)));
+    }
+    return imePx;
 #else
+    (void)surfaceHeightPx;
     return 0;
 #endif
 }

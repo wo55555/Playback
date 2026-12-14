@@ -201,15 +201,15 @@ bool compactButton(char const* id, char const* label, ImVec2 size, PillButtonOpt
     }
 
     bool const hasIcon = (opts.icon != nullptr && *opts.icon != '\0') || opts.vectorIcon.has_value() || opts.pencilIcon;
-    bool const   hasLabel = (label != nullptr && *label != '\0');
-    float const  vecBox   = std::min(size.y * 0.78f, std::max(28.0f * s, ImGui::GetFontSize() * 1.65f));
-    float const  iconW =
+    bool const  hasLabel = (label != nullptr && *label != '\0');
+    float const vecBox   = std::min(size.y * 0.78f, std::max(28.0f * s, ImGui::GetFontSize() * 1.65f));
+    float const iconW =
         opts.vectorIcon.has_value() ? vecBox * 0.62f : (hasIcon ? std::max(14.0f * s, metrics::iconGlyph()) : 0.0f);
-    float const  gap      = (hasIcon && hasLabel) ? (opts.vectorIcon.has_value() ? 7.0f * s : 6.0f * s) : 0.0f;
-    ImVec2 const textSz   = hasLabel ? ImGui::CalcTextSize(label) : ImVec2{0.0f, 0.0f};
-    float const  totalW   = iconW + gap + textSz.x;
-    float        curX     = minPos.x + (size.x - totalW) * 0.5f;
-    float const  midY     = (minPos.y + maxPos.y) * 0.5f;
+    float const  gap    = (hasIcon && hasLabel) ? (opts.vectorIcon.has_value() ? 7.0f * s : 6.0f * s) : 0.0f;
+    ImVec2 const textSz = hasLabel ? ImGui::CalcTextSize(label) : ImVec2{0.0f, 0.0f};
+    float const  totalW = iconW + gap + textSz.x;
+    float        curX   = minPos.x + (size.x - totalW) * 0.5f;
+    float const  midY   = (minPos.y + maxPos.y) * 0.5f;
 
     if (opts.vectorIcon.has_value()) {
         widgets::drawVectorIcon(dl, {curX + iconW * 0.5f, midY}, vecBox, iconCol, *opts.vectorIcon);
@@ -1377,17 +1377,23 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         ImGui::End();
     }
 
+    // Shared first-person hotbar clearance for the reset-orbit pill and the centered bottom dock.
+    // Multi-track sheet stays flush to the bottom (native HUD is hidden while it is open).
+    float const dockH           = 112.0f * s;
+    float const hotbarClearance = 96.0f * s;
+    float const dockBottomLimit = std::min(displayH - hotbarClearance, safeRect.bottom() - 84.0f * s);
+    float const dockY = std::clamp(dockBottomLimit - dockH, safeRect.y + 96.0f * s, displayH - 14.0f * s - dockH);
+
     // 4. Follow-mode Reset Orbit pill (placed safely above bottom bar / multi-track sheet, avoiding top exclusion).
     if (!modalOpen && !tickInputOpen && !exportActive && ctx.state.followingRecordedPlayer
         && ctx.state.followThirdPerson) {
         std::string const resetLabel = "playback.refactorEditor.compactShell.resetOrbit"_tr();
         float const       pillH      = 44.0f * s;
         float const       pillW      = std::max(110.0f * s, ImGui::CalcTextSize(resetLabel.c_str()).x + 44.0f * s);
-        float const       bottomTop  = mMultiTrackOpen
-                                         ? (displayH - 20.0f * s - 364.0f * s)
-                                         : (dockAutoHidden ? (displayH - 14.0f * s) : (displayH - 14.0f * s - 112.0f * s));
-        float const       pillX      = safeRect.right() - 24.0f * s - pillW;
-        float const       pillY      = std::max(safeRect.y + 110.0f * s, bottomTop - 12.0f * s - pillH);
+        float const       bottomTop =
+            mMultiTrackOpen ? (displayH - 20.0f * s - 364.0f * s) : (dockAutoHidden ? (displayH - 14.0f * s) : dockY);
+        float const pillX = safeRect.right() - 24.0f * s - pillW;
+        float const pillY = std::max(safeRect.y + 110.0f * s, bottomTop - 12.0f * s - pillH);
 
         ImGui::SetNextWindowPos({pillX, pillY});
         ImGui::SetNextWindowSize({pillW, pillH});
@@ -1417,12 +1423,10 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
     // 5. Centered 2-row obsidian bottom dock (!dockAutoHidden && !mMultiTrackOpen && !modalOpen && !tickInputOpen).
     if (!dockAutoHidden && !mMultiTrackOpen && !modalOpen && !tickInputOpen) {
         float const dockW = std::min(648.0f * s, std::max(460.0f * s, displayW - 48.0f * s));
-        float const dockH = 112.0f * s;
         float const row1H = 54.0f * s;
         float const row2Y = row1H;
         float const row2H = 58.0f * s;
         float const dockX = std::round((displayW - dockW) * 0.5f);
-        float const dockY = displayH - 14.0f * s - dockH;
 
         ImGui::SetNextWindowPos({dockX, dockY});
         ImGui::SetNextWindowSize({dockW, dockH});
@@ -1646,11 +1650,11 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         }
 
         std::string const addTrackLabel = "+" + "playback.refactorEditor.compactShell.camera"_tr();
-        float const addTrackX = padX + sceneW + gap;
+        float const       addTrackX     = padX + sceneW + gap;
         float const       addTrackW     = std::max(98.0f * s, ImGui::CalcTextSize(addTrackLabel.c_str()).x + 28.0f * s);
         ImGui::SetCursorPos({addTrackX, topBtnY});
-        ImVec2 const      trackMin = ImGui::GetCursorScreenPos();
-        ImVec2 const      trackMax{trackMin.x + addTrackW, trackMin.y + topBtnH};
+        ImVec2 const trackMin = ImGui::GetCursorScreenPos();
+        ImVec2 const trackMax{trackMin.x + addTrackW, trackMin.y + topBtnH};
         if (compactButton(
                 "##mt-add-track-btn",
                 addTrackLabel.c_str(),
@@ -1680,7 +1684,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         float const       kfW           = iconButtonWidth(kfLabel, 144.0f);
         float const       markerW       = iconButtonWidth(markerLabel, 82.0f);
         float const       splitW        = iconButtonWidth(splitLabel, 82.0f);
-        float       rx        = sheetW - padX - collapseW;
+        float             rx            = sheetW - padX - collapseW;
 
         ImGui::SetCursorPos({rx, topBtnY});
         if (compactButton(
@@ -1892,20 +1896,23 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
 
     // 7. Native tick input bar + read-only multi-track preview above barTop.
     if (tickInputOpen) {
-        float const barTop   = mTickInputBar.draw(ctx, mSoftKeyboardHeightPx, &escapeConsumed);
-        float const previewH = std::min(180.0f * s, std::max(96.0f * s, barTop - safeRect.y - 24.0f * s));
-        float const previewY = std::max(safeRect.y + 18.0f * s, barTop - 12.0f * s - previewH);
-        int const   draft    = std::clamp(ctx.ui.tickInput.draftTick, 0, totalTicks);
-        drawReadOnlyPreviewTrack(
-            ctx,
-            24.0f * s,
-            previewY,
-            std::max(320.0f * s, displayW - 48.0f * s),
-            previewH,
-            draft,
-            totalTicks,
-            s
-        );
+        float const barTop     = mTickInputBar.draw(ctx, mSoftKeyboardHeightPx, &escapeConsumed);
+        float const availAbove = barTop - safeRect.y - 30.0f * s;
+        if (availAbove >= 56.0f * s) {
+            float const previewH = std::min(180.0f * s, availAbove);
+            float const previewY = std::max(safeRect.y + 18.0f * s, barTop - 12.0f * s - previewH);
+            int const   draft    = std::clamp(ctx.ui.tickInput.draftTick, 0, totalTicks);
+            drawReadOnlyPreviewTrack(
+                ctx,
+                24.0f * s,
+                previewY,
+                std::max(320.0f * s, displayW - 48.0f * s),
+                previewH,
+                draft,
+                totalTicks,
+                s
+            );
+        }
     }
 
     // 8. Centered single-layer menu modal.
