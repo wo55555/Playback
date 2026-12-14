@@ -22,10 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Export dialogs, the transport bar, and the multi-track header now size their labels to the current language on both desktop and Android, so Chinese and English text stay fully visible.
 - Updated FFmpeg to 8.1.2 and unified video encoding, audio muxing, and external audio decoding onto bundled in-process libraries across Windows and Android, removing the external FFmpeg subprocess dependency on Windows.
 - The third-person camera distance slider now accepts typed values above its default slider range for wider framing.
+- Moved the desktop camera selector next to the transport tick control and replaced the edit icon on the tick chip with a text label alongside the tick number.
+- Refined the Android multi-track header to show a labeled Add Track button and ordered the quick actions as Add Key, Split, and Marker.
 
 ### Fixed
 
 - Fixed desktop startup loading translations before reading config.json, so changing locale in config.json now takes effect immediately.
+- Fixed the desktop top menu bar displaying double divider lines and vertical misalignment between menu items and status text.
+- Fixed track header icons sitting lower than track labels and eye controls in the timeline.
 
 ## [0.4.4-mc26.20] - 2026-12-13
 

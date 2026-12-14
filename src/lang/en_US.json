@@ -1285,6 +1285,7 @@
                 "splitShort": "Split",
                 "keyframeShort": "Add Key",
                 "camera": "Camera",
+                "addTrack": "Add Track",
                 "clearExportRange": "Clear Export Range",
                 "snap": "Snap",
                 "flyCam": "Fly",
@@ -1312,6 +1313,7 @@
             },
             "transport": {
                 "tickUnit": "{} t",
+                "tickPrefix": "Tick",
                 "loop": "Loop",
                 "markIn": "In",
                 "markOut": "Out",

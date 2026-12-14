@@ -1285,6 +1285,7 @@
                 "splitShort": "分割",
                 "keyframeShort": "添加关键帧",
                 "camera": "相机",
+                "addTrack": "添加轨道",
                 "clearExportRange": "清除导出区间",
                 "snap": "吸附",
                 "flyCam": "飞行",
@@ -1312,6 +1313,7 @@
             },
             "transport": {
                 "tickUnit": "{} 刻",
+                "tickPrefix": "游戏刻",
                 "loop": "循环",
                 "markIn": "设入",
                 "markOut": "设出",

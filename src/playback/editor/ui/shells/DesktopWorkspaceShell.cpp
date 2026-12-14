@@ -33,10 +33,8 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
     float const scale    = metrics::scale();
     // The menu bar is the only always-visible chrome, so it runs a size up from the rest of the editor.
     float const kMenuFontScale = 1.12f;
-    float const kMenuHeight    = std::max(
-        std::round(32.0f * scale),
-        fontSize * kMenuFontScale + style.FramePadding.y * 2.0f + style.WindowBorderSize * 2.0f
-    );
+    float const kMenuHeight =
+        std::max(std::round(32.0f * scale), std::ceil(fontSize * kMenuFontScale + style.FramePadding.y * 2.0f));
     float const kSplitterThickness = metrics::splitter();
     float const kDetailsMinWidth   = std::max(240.0f, fontSize * 14.0f);
     float const kViewportMinWidth  = std::max(320.0f, fontSize * 22.0f);
@@ -103,7 +101,14 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
     auto drawMenuBar = [&] {
         ImGui::SetNextWindowPos(ImVec2(safeRect.x, safeRect.y));
         ImGui::SetNextWindowSize(ImVec2(safeRect.w, menuHeight));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(std::round(12.0f * scale), style.WindowPadding.y));
+        // Begin caches the menu strip height before the window-local font scale takes effect.
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(std::round(12.0f * scale), 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(1.0f, 1.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+        ImGui::PushStyleVarY(ImGuiStyleVar_FramePadding, std::max(0.0f, (menuHeight - fontSize) * 0.5f));
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, style.Colors[ImGuiCol_MenuBarBg]);
         ImGui::Begin(
             "##EditorMenuBar",
             nullptr,
@@ -111,12 +116,13 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
                 | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_MenuBar
                 | (modalOpen ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None)
         );
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(6);
         // Only the bar itself scales up; the dropdowns it opens inherit the editor's normal size.
         ImGui::SetWindowFontScale(kMenuFontScale);
         panels.menuBar.draw(ctx);
         ImGui::SetWindowFontScale(1.0f);
         ImGui::End();
-        ImGui::PopStyleVar();
     };
 
     auto persistLayoutPreferences = [&] {

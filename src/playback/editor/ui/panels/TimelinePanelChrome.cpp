@@ -5,6 +5,7 @@
 #include "playback/editor/input/KeyMap.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/HistoryLabel.h"
+#include "playback/editor/ui/components/PlayerPicker.h"
 #include "playback/editor/ui/components/TimelineScale.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
@@ -22,6 +23,7 @@
 #include <cstdio>
 #include <iterator>
 #include <ranges>
+#include <utility>
 
 namespace playback::editor::ui {
 using namespace playback::state;
@@ -278,15 +280,173 @@ bool toolbarChip(char const* id, char const* label, float width, char const* too
     return item.clicked;
 }
 
-void drawEditPencilIcon(ImDrawList* drawList, ImVec2 centre, float size, ImU32 color) {
-    float const  r      = size * 0.42f;
-    float const  stroke = std::max(1.25f, size * 0.11f);
-    ImVec2 const tip{centre.x - r * 0.85f, centre.y + r * 0.85f};
-    ImVec2 const top{centre.x + r * 0.70f, centre.y - r * 0.70f};
-    ImVec2 const bodyStart{centre.x - r * 0.45f, centre.y + r * 0.45f};
-    drawList->AddLine(bodyStart, top, color, stroke);
-    drawList
-        ->AddTriangleFilled(tip, {tip.x + r * 0.45f, tip.y - r * 0.10f}, {tip.x + r * 0.10f, tip.y - r * 0.45f}, color);
+struct TransportCamera {
+    state::editing::model::CameraEntity const* camera{};
+    std::string                                label;
+};
+
+TransportCamera transportCamera(EditorFrameContext const& ctx) {
+    auto const& state = ctx.state;
+    if (state.followingRecordedPlayer) {
+        auto const subject = playerSubjectLabel(
+            state.replayPlayers,
+            state.replayEntities,
+            state.replaySubjectChoice,
+            state.replaySubjectLabel
+        );
+        return {
+            nullptr,
+            state.followThirdPerson ? "playback.refactorEditor.viewport.followSubjectThird"_tr(subject)
+                                    : "playback.refactorEditor.viewport.followSubject"_tr(subject)
+        };
+    }
+    if (state.project && !state.previewFreeView) {
+        auto const& cameras    = state.project->cameras;
+        auto        findCamera = [&](auto const& id) -> state::editing::model::CameraEntity const* {
+            if (id.empty()) return nullptr;
+            auto const it = std::ranges::find(cameras, id, &state::editing::model::CameraEntity::id);
+            return it == cameras.end() ? nullptr : &*it;
+        };
+        auto const* camera = findCamera(state.activeCameraId);
+        if (!camera) {
+            if (auto const* selected = ctx.selection.getAs<state::editing::model::SelectedCamera>()) {
+                camera = findCamera(selected->cameraId);
+            }
+        }
+        if (camera) return {camera, camera->name};
+    }
+    return {nullptr, "playback.refactorEditor.viewport.freeCamera"_tr()};
+}
+
+void drawCameraSelector(
+    EditorFrameContext const& ctx,
+    TransportCamera const&    camera,
+    bool                      allowInput,
+    ImVec2                    size,
+    float                     padX,
+    float                     gap,
+    float                     caretW,
+    float                     centreY
+) {
+    auto const& state     = ctx.state;
+    auto const  project   = state.project;
+    bool const  following = state.followingRecordedPlayer;
+    bool const  enabled =
+        allowInput && project && state.editorVisible && !exporting::isExportActive(state.exportStatus.state);
+    ImGui::BeginDisabled(!enabled);
+    bool const   clicked = ImGui::InvisibleButton("##transport-camera-selector", size);
+    ImVec2 const itemMin = ImGui::GetItemRectMin();
+    ImVec2 const itemMax = ImGui::GetItemRectMax();
+    bool const   hovered = ImGui::IsItemHovered();
+    bool const   held    = ImGui::IsItemActive();
+    ImGui::EndDisabled();
+
+    auto*       dl       = ImGui::GetWindowDrawList();
+    float const rounding = theme::kButtonRounding * metrics::scale();
+    ImU32 const fill     = held ? theme::kInputBgActive : hovered ? theme::kInputBgHover : theme::kInputBg;
+    dl->AddRectFilled(itemMin, itemMax, fill, rounding);
+    dl->AddRect(itemMin, itemMax, held || hovered ? theme::kButtonBorder : theme::kFineDivider, rounding);
+    ImU32 const color       = enabled ? theme::kText : theme::kTextDim;
+    float const iconW       = metrics::iconGlyph();
+    float const x           = itemMin.x + padX + iconW + gap;
+    float const labelAvailW = size.x - 2.0f * (padX + gap) - iconW - caretW;
+    auto const  label       = elideTextToWidth(ImGui::GetFont(), ImGui::GetFontSize(), camera.label, labelAvailW);
+    widgets::drawIconAtCentre(dl, ICON_CAMERA, {itemMin.x + padX + iconW * 0.5f, centreY}, color);
+    dl->AddText({x, widgets::textYForCentre(centreY, label.c_str())}, color, label.c_str());
+    widgets::drawIconAtCentre(
+        dl,
+        ICON_CHEVRON_DOWN,
+        {itemMax.x - padX - caretW * 0.5f, centreY},
+        enabled ? theme::kTextSecondary : theme::kTextDim
+    );
+    widgets::itemTooltip(
+        enabled ? "playback.refactorEditor.viewport.cameraTooltip"_tr().c_str()
+                : "playback.refactorEditor.viewport.cameraDisabled"_tr().c_str()
+    );
+
+    if (clicked && enabled) widgets::openAnchoredPopup("##transport-camera-menu", itemMin, itemMax);
+    bool openPlayerPicker = false;
+    if (widgets::beginAnchoredPopup("##transport-camera-menu")) {
+        if (ImGui::MenuItem(
+                "playback.refactorEditor.viewport.freeCamera"_tr().c_str(),
+                nullptr,
+                !camera.camera && !following
+            )) {
+            ctx.selection.clear();
+            ctx.submitAction({EditorActionType::ClearPreviewCamera});
+        }
+        if (project && !project->cameras.empty()) ImGui::Separator();
+        if (project) {
+            for (auto const& entry : project->cameras) {
+                std::string const label = entry.name + "##transport-cam-" + entry.id;
+                if (ImGui::MenuItem(label.c_str(), nullptr, camera.camera == &entry)) {
+                    ctx.selection.select(state::editing::model::SelectedCamera{entry.id});
+                    ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
+                    EditorAction action{EditorActionType::SetPreviewCamera};
+                    action.id = entry.id;
+                    ctx.submitAction(std::move(action));
+                }
+            }
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem(
+                "playback.refactorEditor.viewport.teleportToPlayer"_tr().c_str(),
+                nullptr,
+                false,
+                state.replayVisible
+            )) {
+            ctx.submitAction({EditorActionType::TeleportToRecordedPlayer});
+        }
+        if (ImGui::MenuItem(
+                "playback.refactorEditor.viewport.followTarget"_tr().c_str(),
+                nullptr,
+                following,
+                state.replayVisible
+            )) {
+            ImGui::CloseCurrentPopup();
+            openPlayerPicker = true;
+        }
+        auto const shortcut    = input::KeyMap::displayString(input::EditorKeybind::ToggleFollowPerspective);
+        auto       perspective = [&](std::string const& label, bool thirdPerson) {
+            if (!ImGui::MenuItem(
+                    label.c_str(),
+                    shortcut.c_str(),
+                    following && state.followThirdPerson == thirdPerson,
+                    state.replayVisible
+                ))
+                return;
+            if (!following) {
+                EditorAction follow{EditorActionType::SetFollowRecordedPlayer};
+                follow.value = true;
+                follow.id    = state.replaySubjectChoice;
+                ctx.submitAction(std::move(follow));
+            }
+            EditorAction action{EditorActionType::SetFollowThirdPerson};
+            action.value = thirdPerson;
+            ctx.submitAction(std::move(action));
+        };
+        perspective("playback.refactorEditor.viewport.firstPerson"_tr(), false);
+        perspective("playback.refactorEditor.viewport.thirdPerson"_tr(), true);
+        widgets::endAnchoredPopup();
+    }
+    if (openPlayerPicker) widgets::openAnchoredPopup("##transport-player-picker", itemMin, itemMax);
+    PlayerPickerResult pick;
+    if (drawPlayerPicker(
+            "##transport-player-picker",
+            PlayerPickerMode::Follow,
+            state.replayPlayers,
+            state.replayEntities,
+            state.replaySubjectChoice,
+            following,
+            pick,
+            false,
+            state.replaySubjectLabel
+        )) {
+        EditorAction action{EditorActionType::SetFollowRecordedPlayer};
+        action.value = !pick.stop;
+        if (!pick.stop) action.id = std::move(pick.uuid);
+        ctx.submitAction(std::move(action));
+    }
 }
 
 } // namespace
@@ -560,22 +720,31 @@ void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool 
     float const rounding = theme::kButtonRounding * uiScale;
 
     // Pre-measure text labels so narrow widths can tighten spacing smoothly without clipping.
-    std::string const tickLabel = "playback.refactorEditor.transport.tickUnit"_tr(curTick);
+    std::string const tickPrefix  = "playback.refactorEditor.transport.tickPrefix"_tr();
+    std::string const tickLabel   = std::to_string(curTick);
+    auto const        camera      = transportCamera(ctx);
+    float const       cameraTextW = ImGui::CalcTextSize(camera.label.c_str()).x;
     char speedLabel[24]{};
     std::snprintf(speedLabel, sizeof(speedLabel), "%.2fx", state.playbackSpeed);
 
-    float const tickTextW   = ImGui::CalcTextSize(tickLabel.c_str()).x;
+    float const prefixW     = ImGui::CalcTextSize(tickPrefix.c_str()).x;
+    float const tickTextW   = prefixW + ImGui::CalcTextSize(tickLabel.c_str()).x;
     float const speedTextW  = ImGui::CalcTextSize(speedLabel).x;
-    float const iconBox     = std::round(12.0f * uiScale);
+    float const iconBox     = metrics::iconGlyph();
     float const speedGap    = metrics::iconTextGap();
     float const speedCaretW = toolbarCaretWidth();
 
     auto lerpRound = [](float a, float b, float t) { return std::round(a + (b - a) * t); };
 
     float const defaultPadX     = std::round(12.0f * uiScale);
-    float const defaultChipGap  = std::round(6.0f * uiScale);
+    float const defaultChipGap   = std::round(5.0f * uiScale);
     float const defaultChipPadX = std::round(10.0f * uiScale);
-    float const defaultChipW = std::max(84.0f * uiScale, tickTextW + defaultChipGap + iconBox + defaultChipPadX * 2.0f);
+    float const defaultChipW     = std::max(84.0f * uiScale, tickTextW + defaultChipGap + defaultChipPadX * 2.0f);
+    float const defaultLeftGap   = std::round(8.0f * uiScale);
+    float const defaultCamPad    = toolbarPadX();
+    float const defaultLabelW    = std::min(cameraTextW, 160.0f * uiScale);
+    float const defaultCamW      = 2.0f * (defaultCamPad + iconBox + speedGap) + defaultLabelW;
+    float const defaultLeftW     = defaultChipW + defaultLeftGap + defaultCamW;
     float const defaultStepW     = std::round(30.0f * uiScale);
     float const playW            = unit;
     float const defaultBtnGap    = std::round(6.0f * uiScale);
@@ -587,13 +756,19 @@ void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool 
     float const defaultSepW      = defaultDivGap * 2.0f + 1.0f;
     float const defaultIoGap     = kToolbarButtonGap;
     float const defaultRightW    = defaultSpeedW + defaultSepW + unit + defaultIoGap + unit;
-    float const defaultTotalW    = defaultPadX * 4.0f + defaultChipW + defaultCenterW + defaultRightW;
+    float const defaultTotalW    = defaultPadX * 4.0f + defaultLeftW + defaultCenterW + defaultRightW;
 
-    float const minPadX      = std::round(6.0f * uiScale);
+    float const minPadX      = std::round(5.0f * uiScale);
     float const minChipGap   = std::round(4.0f * uiScale);
-    float const minChipPadX  = std::round(6.0f * uiScale);
-    float const minChipW     = std::max(64.0f * uiScale, tickTextW + minChipGap + iconBox + minChipPadX * 2.0f);
-    float const minStepW     = std::round(24.0f * uiScale);
+    float const minChipPadX  = std::round(5.0f * uiScale);
+    float const minChipW     = std::max(64.0f * uiScale, tickTextW + minChipGap + minChipPadX * 2.0f);
+    float const minLeftGap   = std::round(4.0f * uiScale);
+    float const minCamPad    = minLeftGap;
+    float const minCamGap    = std::round(2.0f * uiScale);
+    float const minLabelW    = std::min(cameraTextW, 64.0f * uiScale);
+    float const minCamW      = 2.0f * (minCamPad + minCamGap) + iconBox + speedCaretW + minLabelW;
+    float const minLeftW     = minChipW + minLeftGap + minCamW;
+    float const minStepW     = std::round(22.0f * uiScale);
     float const minBtnGap    = std::round(2.0f * uiScale);
     float const minFullGap   = std::min(defaultFullGap, minBtnGap);
     float const minCenterW   = minStepW * 4.0f + playW + minBtnGap * 4.0f + minFullGap + unit;
@@ -603,7 +778,7 @@ void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool 
     float const minSepW      = minDivGap * 2.0f + 1.0f;
     float const minIoGap     = std::min(defaultIoGap, minBtnGap);
     float const minRightW    = minSpeedW + minSepW + unit + minIoGap + unit;
-    float const minTotalW    = minPadX * 4.0f + minChipW + minCenterW + minRightW;
+    float const minTotalW    = minPadX * 4.0f + minLeftW + minCenterW + minRightW;
 
     float const squeeze =
         (usableRight < defaultTotalW)
@@ -617,12 +792,11 @@ void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool 
     // Left: clickable tick chip with inline InputInt editing.
     float const chipGap  = (squeeze > 0.0f) ? lerpRound(defaultChipGap, minChipGap, squeeze) : defaultChipGap;
     float const chipPadX = (squeeze > 0.0f) ? lerpRound(defaultChipPadX, minChipPadX, squeeze) : defaultChipPadX;
-    float const chipW    = (squeeze > 0.0f) ? std::max(
-                                               lerpRound(84.0f * uiScale, 64.0f * uiScale, squeeze),
-                                               tickTextW + chipGap + iconBox + chipPadX * 2.0f
-                                           )
-                                            : defaultChipW;
-    float const leftEndX = padX + chipW;
+    float const chipW =
+        (squeeze > 0.0f)
+            ? std::max(lerpRound(84.0f * uiScale, 64.0f * uiScale, squeeze), tickTextW + chipGap + chipPadX * 2.0f)
+            : defaultChipW;
+    float const leftGroupGap = lerpRound(defaultLeftGap, minLeftGap, squeeze);
 
     ImGui::SetCursorPos({padX, itemY});
     if (!mTransportTickEditing) {
@@ -638,20 +812,19 @@ void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool 
         ImU32 const border = (held || hovered) ? theme::kButtonBorder : theme::kFineDivider;
         drawList->AddRectFilled(chipMin, chipMax, fill, rounding);
         drawList->AddRect(chipMin, chipMax, border, rounding, 0, 1.0f);
+        float const textX = chipMin.x + std::round((chipW - tickTextW - chipGap) * 0.5f);
+        drawList->AddText(
+            {textX, widgets::textYForCentre(centreY, tickPrefix.c_str())},
+            !hasProject ? theme::kTextDim : theme::kTextSecondary,
+            tickPrefix.c_str()
+        );
         ImU32 const textCol = !hasProject ? theme::kTextDim : hovered ? theme::kIconHighlight : theme::kText;
         drawList->AddText(
-            {chipMin.x + chipPadX, widgets::textYForCentre(centreY, tickLabel.c_str())},
+            {textX + prefixW + chipGap, widgets::textYForCentre(centreY, tickLabel.c_str())},
             textCol,
             tickLabel.c_str()
         );
-        drawEditPencilIcon(
-            drawList,
-            {chipMax.x - chipPadX - iconBox * 0.5f, centreY},
-            iconBox,
-            !hasProject ? theme::kTextDim
-            : hovered   ? theme::kIconHighlight
-                        : theme::kIconInactive
-        );
+        if (hovered) widgets::itemTooltip("playback.refactorEditor.transport.jumpToTick"_tr().c_str());
         if (clicked && allowInput && hasProject) {
             if (!state.paused) {
                 flushDebouncedSeek(ctx);
@@ -710,9 +883,25 @@ void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool 
     float const sepW        = divGap * 2.0f + 1.0f;
     float const ioGap       = (squeeze > 0.0f) ? lerpRound(defaultIoGap, minIoGap, squeeze) : defaultIoGap;
     float const rightTotalW = speedW + sepW + unit + ioGap + unit;
-    float const minCenterX  = leftEndX + sectionGap;
-    float const maxCenterX  = std::max(minCenterX, rightEdge - rightTotalW - sectionGap - centerW);
     float const idealCenter = std::round((usableRight - centerW) * 0.5f);
+    // Absorb pixel rounding in the label, keeping the transport centred whenever the short label fits.
+    float const camPad       = lerpRound(defaultCamPad, minCamPad, squeeze);
+    float const camGap       = lerpRound(speedGap, minCamGap, squeeze);
+    float const camCaretW    = squeeze > 0.0f ? speedCaretW : iconBox;
+    float const camFixedW    = 2.0f * (camPad + camGap) + iconBox + camCaretW;
+    float const camX         = padX + chipW + leftGroupGap;
+    float const lastCenterX  = rightEdge - rightTotalW - sectionGap - centerW;
+    float const targetLabelW = squeeze > 0.0f ? minLabelW : std::min(cameraTextW, 56.0f * uiScale);
+    float const labelBudget = std::min(lastCenterX, std::max(idealCenter, camX + camFixedW + targetLabelW + sectionGap))
+                            - camX - camFixedW - sectionGap;
+    float const maxLabelW = lerpRound(defaultLabelW, minLabelW, squeeze);
+    float const camChipW  = camFixedW + std::clamp(labelBudget, 0.0f, maxLabelW);
+    ImGui::SetCursorPos({camX, itemY});
+    drawCameraSelector(ctx, camera, allowInput, {camChipW, itemH}, camPad, camGap, camCaretW, centreY);
+
+    float const leftGroupW  = chipW + leftGroupGap + camChipW;
+    float const minCenterX  = padX + leftGroupW + sectionGap;
+    float const maxCenterX  = std::max(minCenterX, lastCenterX);
     float const centerStart = std::clamp(idealCenter, minCenterX, maxCenterX);
     bool const  popupOpen   = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
 
@@ -1767,7 +1956,7 @@ void TimelinePanel::drawTrackHeaders(EditorFrameContext const& ctx, Layout const
                                                      : (isAudioRow ? (row.enabled ? kAudioAccent : theme::kTextDim)
                                                                    : textColor)))));
         std::string const& label = row.name;
-        // Text centres on the fractional row, then the icon centres on the text's optical middle.
+        // The track icon, label and visibility control share the same fractional row centre.
         float const rowCentre = (rowY + rowBottom) * 0.5f;
         float const textY     = widgets::textYForCentre(rowCentre, label.c_str());
         float const iconBox   = metrics::iconGlyph();
@@ -1781,7 +1970,7 @@ void TimelinePanel::drawTrackHeaders(EditorFrameContext const& ctx, Layout const
                                       : (isTimeOfDayRow ? ICON_CLOCK
                                                         : (isWeatherRow ? ICON_WEATHER
                                                                         : (isAudioRow ? ICON_AUDIO : ICON_CAMERA))))),
-            {labelX + iconBox * 0.5f, widgets::textInkCentre(textY, label.c_str())},
+            {labelX + iconBox * 0.5f, rowCentre},
             iconColor
         );
         labelX += iconBox + metrics::gutter() * 0.5f;

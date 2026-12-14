@@ -1649,9 +1649,9 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
             widgets::openAnchoredPopup("##compact-scene-menu", sceneMin, sceneMax);
         }
 
-        std::string const addTrackLabel = "+" + "playback.refactorEditor.compactShell.camera"_tr();
+        std::string const addTrackLabel = "playback.refactorEditor.compactShell.addTrack"_tr();
         float const       addTrackX     = padX + sceneW + gap;
-        float const       addTrackW     = std::max(98.0f * s, ImGui::CalcTextSize(addTrackLabel.c_str()).x + 28.0f * s);
+        float const       addTrackW     = std::max(98.0f * s, ImGui::CalcTextSize(addTrackLabel.c_str()).x + 44.0f * s);
         ImGui::SetCursorPos({addTrackX, topBtnY});
         ImVec2 const trackMin = ImGui::GetCursorScreenPos();
         ImVec2 const trackMax{trackMin.x + addTrackW, trackMin.y + topBtnH};
@@ -1659,7 +1659,10 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
                 "##mt-add-track-btn",
                 addTrackLabel.c_str(),
                 {addTrackW, topBtnH},
-                {.style = ButtonStyle::GlassChip, .enabled = hasProject && !exportActive, .rounding = topRound},
+                {.style    = ButtonStyle::GlassChip,
+                 .enabled  = hasProject && !exportActive,
+                 .rounding = topRound,
+                 .icon     = ICON_ADD},
                 s
             )) {
             widgets::openAnchoredPopup("##compact-add-track-menu", trackMin, trackMax);
@@ -1670,7 +1673,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         ImGui::SetCursorPos({mtTickX, topBtnY});
         drawTickChip(ctx, mtTickW, topBtnH, topRound, currentTick, totalTicks, s, !popupOpen);
 
-        // Right-aligned top row actions: [Split] [Marker] [+Keyframe] | [Collapse].
+        // Right-aligned top row actions (drawn right-to-left): [Add Key] [Split] [Marker] | [Collapse].
         auto const iconButtonWidth = [s](std::string const& label, float minWidth) {
             return std::max(minWidth * s, ImGui::CalcTextSize(label.c_str()).x + 44.0f * s);
         };
@@ -1699,11 +1702,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
 
         rx -= divGap;
         drawCapsuleDivider(dl, winPos.x + rx, winPos.y + topRowY + topRowH * 0.5f, topRowH);
-        rx -= (divGap + kfW);
-        ImGui::SetCursorPos({rx, topBtnY});
-        drawKeyframeActionButton(ctx, kfState, kfLabel, kfW, topBtnH, topRound, currentTick, exportActive, s);
-
-        rx -= (markerW + gap);
+        rx -= (divGap + markerW);
         ImGui::SetCursorPos({rx, topBtnY});
         if (compactButton(
                 "##mt-marker",
@@ -1730,6 +1729,10 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
             )) {
             ctx.dispatch(state::editor::actions::SplitClipAtPlayhead{});
         }
+
+        rx -= (kfW + gap);
+        ImGui::SetCursorPos({rx, topBtnY});
+        drawKeyframeActionButton(ctx, kfState, kfLabel, kfW, topBtnH, topRound, currentTick, exportActive, s);
 
         // Middle tracks area.
         float const bottomRowH = 60.0f * s;
