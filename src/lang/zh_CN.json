@@ -598,7 +598,7 @@
                 "coverageTrailingGap": "片尾少 {} 刻，最后相机片段止于 {}",
                 "coverageMultiGap": "请求区间有 {} 刻无相机覆盖（实际 {}–{}）",
                 "coverageEmpty": "没有可导出的区间，请检查入点和出点。",
-                "summaryComplete": "范围完整 · {} 帧 · {} 个文件",
+                "summaryComplete": "范围完整 · {}",
                 "summaryGapShort": "少 {} 刻 · 实际 {}–{} 刻",
                 "adjustClip": "调整片段",
                 "startEffectiveRange": "按 {}–{} 导出",
@@ -619,7 +619,9 @@
                 "openLocation": "打开位置",
                 "moreParams": "更多参数",
                 "takeCurrent": "取当前",
-                "jumpTo": "跳到"
+                "jumpTo": "跳到",
+                "compactShowDetails": "详情",
+                "compactHideDetails": "收起"
             },
             "shortcuts": {
                 "title": "快捷键",
@@ -1287,6 +1289,11 @@
                 "snap": "吸附",
                 "flyCam": "飞行",
                 "flyCamTooltip": "进入原生飞行取景（使用游戏原生移动与视角控制）",
+                "holdTimeline": "固定时间轴（移动时不隐藏）",
+                "holdTimelineActive": "已固定时间轴（移动时常驻显示）",
+                "zoomIn": "放大时间轴",
+                "zoomOut": "缩小时间轴",
+                "zoomReset": "重置时间轴缩放为 1x",
                 "exitFlyCam": "返回",
                 "exitFlyCamTooltip": "退出飞行取景，返回时间轴编辑",
                 "previewToggle": "预览",

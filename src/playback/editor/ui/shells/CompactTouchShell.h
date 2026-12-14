@@ -1,10 +1,13 @@
 #pragma once
 
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
+#include "playback/core/ui/CompactPreviewModels.h"
 #include "playback/editor/ui/EditorFrameContext.h"
 #include "playback/editor/ui/shells/CompactMenuModal.h"
 #include "playback/editor/ui/shells/CompactTickInputBar.h"
 #include "playback/editor/ui/shells/EditorShellPanels.h"
+
+#include <cstdint>
 
 namespace playback::editor::ui {
 
@@ -20,21 +23,27 @@ private:
         double lastRepeatTimeSec{0.0};
     };
 
-    CompactMenuModal    mMenuModal{};
-    CompactTickInputBar mTickInputBar{};
-    float               mSoftKeyboardHeightPx{0.0f};
-    bool                mMultiTrackOpen{false};
-    bool                mPrevTimelineExpanded{false};
-    bool                mFocusCleanMode{false};
-    bool                mPrevViewportMaximized{false};
-    bool                mDraggingMultiTrackHandle{false};
-    float               mMultiTrackHandleStartY{0.0f};
-    bool                mScrubbingSlider{false};
-    bool                mScrubbingOverview{false};
-    float               mOverviewDragStartX{0.0f};
-    bool                mOverviewDragged{false};
-    int                 mOverviewZoomTier{1};
-    StepRepeatState     mStepRepeat{};
+    CompactMenuModal                   mMenuModal{};
+    CompactTickInputBar                mTickInputBar{};
+    core::ui::CompactTimelineZoomModel mPreviewZoom{};
+    core::ui::CompactMovementAutoHide  mAutoHide{};
+    core::ui::FreeCameraMotionDetector mCameraMotion{};
+    std::uint64_t                      mLastZoomIntentSeq{0};
+    int                                mLastObservedTick{-1};
+    float                              mSoftKeyboardHeightPx{0.0f};
+    bool                               mMultiTrackOpen{false};
+    bool                               mPrevTimelineExpanded{false};
+    bool                               mDraggingMultiTrackHandle{false};
+    float                              mMultiTrackHandleStartY{0.0f};
+    bool                               mScrubbingSlider{false};
+    bool                               mPanningPreviewScrollbar{false};
+    float                              mScrollbarDragOffsetNorm{0.0f};
+    bool                               mPreviewDockInteracting{false};
+    bool                               mScrubbingOverview{false};
+    float                              mOverviewDragStartX{0.0f};
+    bool                               mOverviewDragged{false};
+    int                                mOverviewZoomTier{1};
+    StepRepeatState                    mStepRepeat{};
 };
 
 } // namespace playback::editor::ui

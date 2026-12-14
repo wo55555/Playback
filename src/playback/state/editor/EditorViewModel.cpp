@@ -490,6 +490,15 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     shouldSavePrefs           = true;
                     return true;
                 },
+                [&](actions::SetCompactTimelinePinned const& act) {
+                    if (s.compactTimelinePinned == act.pinned) return false;
+                    s.compactTimelinePinned = act.pinned;
+                    return true;
+                },
+                [&](actions::ToggleCompactTimelinePinned const&) {
+                    s.compactTimelinePinned = !s.compactTimelinePinned;
+                    return true;
+                },
                 [&](actions::SetInspectorPage const& act) {
                     if (s.inspectorPage == act.page) return false;
                     s.inspectorPage = act.page;

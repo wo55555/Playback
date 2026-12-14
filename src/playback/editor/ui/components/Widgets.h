@@ -92,7 +92,10 @@ enum class VectorIcon {
     PenTool,
     SnapMagnet,
     MarkIn,
-    MarkOut
+    MarkOut,
+    Pin,
+    PinFilled,
+    MultiTrack
 };
 
 void drawVectorIcon(ImDrawList* drawList, ImVec2 const& centre, float boxSize, ImU32 color, VectorIcon icon);

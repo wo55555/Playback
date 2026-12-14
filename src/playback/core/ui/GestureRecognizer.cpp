@@ -158,6 +158,39 @@ GestureOutput GestureRecognizer::endFrame(uint64_t nowMs, float dpiScale) noexce
 
 std::size_t GestureRecognizer::activeTouchCount() const noexcept { return mTouches.size(); }
 
+bool GestureRecognizer::hasTouchInDirectionalZone(
+    float surfaceW,
+    float surfaceH,
+    float topExclMinX,
+    float topExclMinY,
+    float topExclMaxX,
+    float topExclMaxY
+) const noexcept {
+    if (surfaceW <= 0.0f || surfaceH <= 0.0f) {
+        return false;
+    }
+
+    auto const inTopExcl = [&](float px, float py) noexcept {
+        return topExclMaxX > topExclMinX && topExclMaxY > topExclMinY && px >= topExclMinX && px <= topExclMaxX
+            && py >= topExclMinY && py <= topExclMaxY;
+    };
+    auto const inDirectionalZone = [&](float px, float py) noexcept {
+        if (inTopExcl(px, py)) {
+            return false;
+        }
+        bool const inLeft  = (px <= 0.36f * surfaceW && py >= 0.22f * surfaceH);
+        bool const inRight = (px >= 0.70f * surfaceW && py >= 0.22f * surfaceH);
+        return inLeft || inRight;
+    };
+
+    for (TrackedTouch const& t : mTouches) {
+        if (inDirectionalZone(t.x, t.y) || inDirectionalZone(t.startX, t.startY)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void GestureRecognizer::beginTwoFingerBaseline() noexcept {
     if (mTouches.size() < 2) {
         mHasPrevTwoFinger = false;

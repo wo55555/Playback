@@ -993,8 +993,8 @@ void ExportPage::drawCoverageComparison(EditorFrameContext const& /*ctx*/, float
         return;
     }
 
-    std::string const reqLabel = trExportOr("coverageRequestedLabel", "请求");
-    std::string const effLabel = trExportOr("coverageEffectiveLabel", "实际");
+    std::string const reqLabel = trExportOr("requestedRange", "请求");
+    std::string const effLabel = trExportOr("effectiveRange", "实际");
     std::string const reqTicks =
         std::to_string(mPreflight.requestedStartTick) + " - " + std::to_string(mPreflight.requestedEndTick) + "t";
     std::string const effTicks =

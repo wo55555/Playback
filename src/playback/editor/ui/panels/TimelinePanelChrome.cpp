@@ -560,12 +560,11 @@ void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool 
     float const rounding = theme::kButtonRounding * uiScale;
 
     // Pre-measure text labels so narrow widths can tighten spacing smoothly without clipping.
-    char tickLabel[32]{};
-    std::snprintf(tickLabel, sizeof(tickLabel), "%d 刻", curTick);
+    std::string const tickLabel = "playback.refactorEditor.transport.tickUnit"_tr(curTick);
     char speedLabel[24]{};
     std::snprintf(speedLabel, sizeof(speedLabel), "%.2fx", state.playbackSpeed);
 
-    float const tickTextW   = ImGui::CalcTextSize(tickLabel).x;
+    float const tickTextW   = ImGui::CalcTextSize(tickLabel.c_str()).x;
     float const speedTextW  = ImGui::CalcTextSize(speedLabel).x;
     float const iconBox     = std::round(12.0f * uiScale);
     float const speedGap    = metrics::iconTextGap();
@@ -640,7 +639,11 @@ void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool 
         drawList->AddRectFilled(chipMin, chipMax, fill, rounding);
         drawList->AddRect(chipMin, chipMax, border, rounding, 0, 1.0f);
         ImU32 const textCol = !hasProject ? theme::kTextDim : hovered ? theme::kIconHighlight : theme::kText;
-        drawList->AddText({chipMin.x + chipPadX, widgets::textYForCentre(centreY, tickLabel)}, textCol, tickLabel);
+        drawList->AddText(
+            {chipMin.x + chipPadX, widgets::textYForCentre(centreY, tickLabel.c_str())},
+            textCol,
+            tickLabel.c_str()
+        );
         drawEditPencilIcon(
             drawList,
             {chipMax.x - chipPadX - iconBox * 0.5f, centreY},

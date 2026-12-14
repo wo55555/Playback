@@ -114,6 +114,12 @@ struct SetCompactTimelineExpanded {
     bool expanded{false};
 };
 
+struct SetCompactTimelinePinned {
+    bool pinned{false};
+};
+
+struct ToggleCompactTimelinePinned {};
+
 struct SetInspectorPage {
     InspectorPage page{InspectorPage::Selection};
 };
@@ -323,6 +329,8 @@ using EditorUiAction = std::variant<
     actions::SetSimulatedInputMode,
     actions::SetInspectorDrawerOpen,
     actions::SetCompactTimelineExpanded,
+    actions::SetCompactTimelinePinned,
+    actions::ToggleCompactTimelinePinned,
     actions::SetInspectorPage,
     actions::SetTimelineTool,
     actions::SetShortcutKeyframeLensMode,

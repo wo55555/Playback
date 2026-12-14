@@ -1,3 +1,4 @@
+#include "playback/core/ui/CompactPreviewModels.h"
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/GestureRecognizer.h"
 #include "playback/core/ui/InputModeTracker.h"
@@ -978,6 +979,145 @@ TEST(TouchAndInputCoreTest, RoutesTouchWithPassthroughExclusionRectsOverConsumeA
     EXPECT_TRUE(tracker.routeTouch(TouchPointerAction::Up, 2, 120.0f, 60.0f));
     EXPECT_FALSE(tracker.isCaptured(2));
     EXPECT_EQ(tracker.capturedCount(), 0u);
+}
+
+TEST(TouchAndInputCoreTest, DetectsDirectionalZoneWithTopExclusion) {
+    GestureOutput const defaultOut{};
+    EXPECT_FALSE(defaultOut.passthroughTouchActive);
+    EXPECT_FALSE(defaultOut.passthroughDirectionalActive);
+
+    GestureRecognizer recognizer;
+    constexpr float   kW      = 1000.0f;
+    constexpr float   kH      = 500.0f;
+    constexpr float   kExMinX = 0.0f;
+    constexpr float   kExMinY = 0.0f;
+    constexpr float   kExMaxX = 220.0f;
+    constexpr float   kExMaxY = 180.0f;
+
+    EXPECT_FALSE(recognizer.hasTouchInDirectionalZone(kW, kH, kExMinX, kExMinY, kExMaxX, kExMaxY));
+
+    // Left directional zone hit (x <= 0.36 * W, y >= 0.22 * H), outside top exclusion.
+    recognizer.onTouchDown(1, 100.0f, 300.0f, 0);
+    EXPECT_TRUE(recognizer.hasTouchInDirectionalZone(kW, kH, kExMinX, kExMinY, kExMaxX, kExMaxY));
+    // Dragged into center keeps true because start point is in the directional zone.
+    recognizer.onTouchMove(1, 500.0f, 300.0f, 16);
+    EXPECT_TRUE(recognizer.hasTouchInDirectionalZone(kW, kH, kExMinX, kExMinY, kExMaxX, kExMaxY));
+    recognizer.onTouchUp(1, 32);
+    EXPECT_FALSE(recognizer.hasTouchInDirectionalZone(kW, kH, kExMinX, kExMinY, kExMaxX, kExMaxY));
+
+    // Top exclusion suppresses directional zone even when inside x <= 0.36 * W && y >= 0.22 * H.
+    recognizer.onTouchDown(2, 100.0f, 150.0f, 40);
+    EXPECT_FALSE(recognizer.hasTouchInDirectionalZone(kW, kH, kExMinX, kExMinY, kExMaxX, kExMaxY));
+    recognizer.onTouchUp(2, 56);
+
+    // Center deadzone returns false; right directional zone (x >= 0.70 * W && y >= 0.22 * H) returns true.
+    recognizer.onTouchDown(3, 500.0f, 300.0f, 60);
+    EXPECT_FALSE(recognizer.hasTouchInDirectionalZone(kW, kH, kExMinX, kExMinY, kExMaxX, kExMaxY));
+    recognizer.onTouchMove(3, 720.0f, 300.0f, 76);
+    EXPECT_TRUE(recognizer.hasTouchInDirectionalZone(kW, kH, kExMinX, kExMinY, kExMaxX, kExMaxY));
+    recognizer.onTouchCancel();
+    EXPECT_FALSE(recognizer.hasTouchInDirectionalZone(kW, kH, kExMinX, kExMinY, kExMaxX, kExMaxY));
+}
+
+TEST(TouchAndInputCoreTest, CompactTimelineZoomPanRulerAndScrollbar) {
+    CompactTimelineZoomModel model;
+    constexpr float          kTotal = 1000.0f;
+
+    EXPECT_FLOAT_EQ(model.zoom(), 1.0f);
+    EXPECT_FALSE(model.isZoomed());
+    auto range = model.viewRange(kTotal);
+    EXPECT_FLOAT_EQ(range.startTick, 0.0f);
+    EXPECT_FLOAT_EQ(range.endTick, 1000.0f);
+    auto thumb = model.scrollbarThumb(kTotal);
+    EXPECT_FLOAT_EQ(thumb.startNorm, 0.0f);
+    EXPECT_FLOAT_EQ(thumb.endNorm, 1.0f);
+
+    // Discrete zoom stops: 1 -> 2 -> 4 -> 8 -> 16 -> 16
+    model.zoomIn(500.0f, kTotal);
+    EXPECT_FLOAT_EQ(model.zoom(), 2.0f);
+    EXPECT_TRUE(model.isZoomed());
+    range = model.viewRange(kTotal);
+    EXPECT_NEAR(range.startTick, 250.0f, 0.01f);
+    EXPECT_NEAR(range.endTick, 750.0f, 0.01f);
+    EXPECT_NEAR(model.tickToNorm(500.0f, kTotal), 0.5f, 0.001f);
+    EXPECT_NEAR(model.normToTick(0.5f, kTotal), 500.0f, 0.01f);
+
+    thumb = model.scrollbarThumb(kTotal);
+    EXPECT_NEAR(thumb.startNorm, 0.25f, 0.001f);
+    EXPECT_NEAR(thumb.endNorm, 0.75f, 0.001f);
+
+    model.panByNorm(0.5f, kTotal);
+    range = model.viewRange(kTotal);
+    EXPECT_NEAR(range.startTick, 500.0f, 0.01f);
+    EXPECT_NEAR(range.endTick, 1000.0f, 0.01f);
+
+    model.panToThumbStartNorm(0.0f, kTotal);
+    range = model.viewRange(kTotal);
+    EXPECT_NEAR(range.startTick, 0.0f, 0.01f);
+    EXPECT_NEAR(range.endTick, 500.0f, 0.01f);
+
+    model.ensureTickVisible(800.0f, kTotal);
+    range = model.viewRange(kTotal);
+    EXPECT_NEAR(range.startTick, 300.0f, 0.01f);
+    EXPECT_NEAR(range.endTick, 800.0f, 0.01f);
+
+    model.zoomIn(550.0f, kTotal);
+    EXPECT_FLOAT_EQ(model.zoom(), 4.0f);
+    model.applyPinch(2.0f, 0.5f, kTotal);
+    EXPECT_FLOAT_EQ(model.zoom(), 8.0f);
+    model.zoomIn(550.0f, kTotal);
+    EXPECT_FLOAT_EQ(model.zoom(), 16.0f);
+    model.zoomIn(550.0f, kTotal);
+    EXPECT_FLOAT_EQ(model.zoom(), 16.0f);
+    model.zoomOut(550.0f, kTotal);
+    EXPECT_FLOAT_EQ(model.zoom(), 8.0f);
+
+    model.resetZoom();
+    EXPECT_FLOAT_EQ(model.zoom(), 1.0f);
+    EXPECT_FALSE(model.isZoomed());
+
+    auto const r1 = CompactTimelineZoomModel::chooseRulerIntervals(1000.0f, 760.0f);
+    EXPECT_EQ(r1.majorTicks, 100);
+    EXPECT_EQ(r1.minorTicks, 20);
+    auto const r2 = CompactTimelineZoomModel::chooseRulerIntervals(100.0f, 760.0f);
+    EXPECT_EQ(r2.majorTicks, 10);
+    EXPECT_EQ(r2.minorTicks, 10);
+    auto const r3 = CompactTimelineZoomModel::chooseRulerIntervals(400.0f, 760.0f);
+    EXPECT_EQ(r3.majorTicks, 40);
+    EXPECT_EQ(r3.minorTicks, 10);
+}
+
+TEST(TouchAndInputCoreTest, CompactMovementAutoHideAndFreeCameraMotionDetector) {
+    CompactMovementAutoHide autoHide;
+    EXPECT_FALSE(autoHide.isHidden());
+
+    // Moving hides immediately.
+    EXPECT_TRUE(autoHide.update({.directionalTouchActive = true, .nowSec = 1.0}));
+    EXPECT_TRUE(autoHide.isHidden());
+
+    // Release stays hidden before kRestoreDelaySec, restores at >= kRestoreDelaySec.
+    EXPECT_TRUE(autoHide.update({.nowSec = 1.50}));
+    EXPECT_TRUE(autoHide.isHidden());
+    EXPECT_FALSE(autoHide.update({.nowSec = 1.60}));
+    EXPECT_FALSE(autoHide.isHidden());
+
+    // Hold / pinned / multiTrack / interactingWithDock force visible immediately.
+    EXPECT_TRUE(autoHide.update({.freeCameraTranslating = true, .nowSec = 2.0}));
+    EXPECT_FALSE(autoHide.update({.pinned = true, .freeCameraTranslating = true, .nowSec = 2.1}));
+    EXPECT_TRUE(autoHide.update({.directionalTouchActive = true, .nowSec = 3.0}));
+    EXPECT_FALSE(autoHide.update({.multiTrackOpen = true, .directionalTouchActive = true, .nowSec = 3.1}));
+    EXPECT_TRUE(autoHide.update({.directionalTouchActive = true, .nowSec = 4.0}));
+    EXPECT_FALSE(autoHide.update({.interactingWithDock = true, .directionalTouchActive = true, .nowSec = 4.1}));
+    autoHide.reset();
+    EXPECT_FALSE(autoHide.isHidden());
+
+    FreeCameraMotionDetector detector;
+    EXPECT_FALSE(detector.update(false, 0.0f, 0.0f, 0.0f));
+    EXPECT_FALSE(detector.update(true, 1.0f, 2.0f, 3.0f));
+    EXPECT_FALSE(detector.update(true, 1.01f, 2.0f, 3.0f));
+    EXPECT_TRUE(detector.update(true, 1.02f, 2.0f, 3.0f));
+    EXPECT_FALSE(detector.update(false, 5.0f, 5.0f, 5.0f));
+    EXPECT_FALSE(detector.update(true, 5.0f, 5.0f, 5.0f));
 }
 
 } // namespace

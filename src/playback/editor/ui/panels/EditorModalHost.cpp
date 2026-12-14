@@ -321,14 +321,15 @@ void EditorModalHost::drawExportReceiptBody(
                                    ? status.effectiveEndTick
                                    : status.requestedEndTick;
 
-        char rangeBuf[64]{};
+        char span[64]{};
         std::snprintf(
-            rangeBuf,
-            sizeof(rangeBuf),
-            "%lld–%lld 刻",
+            span,
+            sizeof(span),
+            "%lld–%lld",
             static_cast<long long>(effStart),
             static_cast<long long>(effEnd)
         );
+        std::string const rangeText  = "playback.refactorEditor.transport.tickUnit"_tr(span);
         std::string const framesText = std::to_string(status.writtenFrames);
 
         std::string specText = unknownLabel;
@@ -389,7 +390,7 @@ void EditorModalHost::drawExportReceiptBody(
                 )) {
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
-                drawInfoCell(rangeLabel.c_str(), rangeBuf, scale);
+                drawInfoCell(rangeLabel.c_str(), rangeText.c_str(), scale);
                 ImGui::TableNextColumn();
                 drawInfoCell(framesLabel.c_str(), framesText, scale);
 
@@ -415,7 +416,7 @@ void EditorModalHost::drawExportReceiptBody(
                 )) {
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
-                drawInfoCell(rangeLabel.c_str(), rangeBuf, scale);
+                drawInfoCell(rangeLabel.c_str(), rangeText.c_str(), scale);
                 ImGui::TableNextColumn();
                 drawInfoCell(framesLabel.c_str(), framesText, scale);
 

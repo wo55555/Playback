@@ -25,6 +25,8 @@ struct GestureOutput {
     float panDeltaX{0.0f};
     float panDeltaY{0.0f};
     bool  suppressSinglePointer{false};
+    bool  passthroughTouchActive{false};
+    bool  passthroughDirectionalActive{false};
 };
 
 [[nodiscard]] inline constexpr bool shouldTriggerViewportLongPress(
@@ -61,6 +63,14 @@ public:
 
     [[nodiscard]] GestureOutput endFrame(uint64_t nowMs, float dpiScale) noexcept;
     [[nodiscard]] std::size_t   activeTouchCount() const noexcept;
+    [[nodiscard]] bool          hasTouchInDirectionalZone(
+                 float surfaceW,
+                 float surfaceH,
+                 float topExclMinX,
+                 float topExclMinY,
+                 float topExclMaxX,
+                 float topExclMaxY
+             ) const noexcept;
 
 private:
     struct TrackedTouch {

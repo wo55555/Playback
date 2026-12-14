@@ -152,6 +152,7 @@ struct EditorUiState {
     std::optional<ports::InputMode>                          simulatedInputMode{};
     bool                                                     inspectorDrawerOpen{false};
     bool                                                     compactTimelineExpanded{false};
+    bool                                                     compactTimelinePinned{false};
     bool                                                     thirdPersonOrbitModeActive{false};
     std::array<bool, visuals::HudElementCount>               hudElementsShown{true, true, true, true, true, true, true, true};
     PreviewAudioUiState                                      previewAudio{};

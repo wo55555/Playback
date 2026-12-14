@@ -696,6 +696,7 @@ struct StyleTracker {
     float                              lastUiScale{-1.0f};
     playback::core::ui::DisplayMetrics lastDisplayMetrics{};
     playback::core::ui::UiMetrics      lastUiMetrics{};
+    playback::core::ui::GestureOutput  simulatedGesture{};
 
     void applyFrameMetrics(int width, int height, float dpiScale, bool isAndroidTouch, float deltaTime) {
         using namespace playback;
@@ -750,7 +751,7 @@ struct StyleTracker {
         editor::ui::setCurrentDisplayMetrics(dm);
         editor::ui::setCurrentUiMetrics(uiMetrics);
         editor::ui::metrics::setActiveUiMetrics(uiMetrics);
-        editor::ui::setCurrentGestureOutput(core::ui::GestureOutput{});
+        editor::ui::setCurrentGestureOutput(simulatedGesture);
 
         if (uiMetrics.isTouch()) {
             io.ConfigFlags |= ImGuiConfigFlags_IsTouchScreen;
@@ -1299,10 +1300,14 @@ struct PreviewApp {
             editorViewModel.dispatch(editor_actions::CancelTickInput{});
             editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{false});
             editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{false});
+            editorViewModel.dispatch(editor_actions::SetCompactTimelinePinned{false});
+            editorViewModel.dispatch(editor_actions::ResetTimelineZoom{});
             editorViewModel.dispatch(editor_actions::SetViewportMaximized{false});
             editorViewModel.dispatch(
                 editor_actions::SetInspectorPage{playback::state::editor::InspectorPage::Selection}
             );
+            styleTracker.simulatedGesture = {};
+            playback::editor::ui::setCurrentGestureOutput(playback::core::ui::GestureOutput{});
             uiHost.setSoftKeyboardHeightPx(0.0f);
         };
 
@@ -1608,6 +1613,7 @@ struct PreviewApp {
             // 15: Android Editor Main 1280x720 @2x Touch
             editorViewModel.selection().clear();
             resetEditorOverlays();
+            editorViewModel.dispatch(editor_actions::SeekTo{180});
             if (!captureScene(
                     opts.outDir,
                     "15_android_editor_main_1280x720.png",
@@ -1622,6 +1628,7 @@ struct PreviewApp {
             }
 
             // 16: Android Editor Multi-Track 1280x720 @2x Touch
+            editorViewModel.dispatch(editor_actions::SeekTo{80});
             resetEditorOverlays();
             editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{true});
             if (!captureScene(
@@ -1716,12 +1723,18 @@ struct PreviewApp {
             }
             editorViewModel.dispatch(editor_actions::CloseActiveModal{});
 
-            // 21: Android Editor Fullscreen 1280x720 @2x Touch
+            // 21: Android Editor Hold + 4x Zoom on Existing Camera Keyframe 1280x720 @2x Touch
             resetEditorOverlays();
-            editorViewModel.dispatch(editor_actions::SetViewportMaximized{true});
+            runFrame(PreviewScreen::ReplayEditor, 1280, 720, 2.0f, true);
+            editorViewModel.dispatch(editor_actions::SetCompactTimelinePinned{true});
+            editorViewModel.dispatch(editor_actions::SeekTo{80});
+            runFrame(PreviewScreen::ReplayEditor, 1280, 720, 2.0f, true);
+            editorViewModel.dispatch(editor_actions::ZoomTimelineIn{});
+            runFrame(PreviewScreen::ReplayEditor, 1280, 720, 2.0f, true);
+            editorViewModel.dispatch(editor_actions::ZoomTimelineIn{});
             if (!captureScene(
                     opts.outDir,
-                    "21_android_editor_fullscreen_1280x720.png",
+                    "21_android_editor_hold_4x_1280x720.png",
                     PreviewScreen::ReplayEditor,
                     1280,
                     720,
@@ -1731,7 +1744,30 @@ struct PreviewApp {
                 )) {
                 return false;
             }
-            editorViewModel.dispatch(editor_actions::SetViewportMaximized{false});
+            editorViewModel.dispatch(editor_actions::SetCompactTimelinePinned{false});
+            editorViewModel.dispatch(editor_actions::ResetTimelineZoom{});
+
+            // 22: Android Editor Moving Auto-Hide Timeline 1280x720 @2x Touch
+            resetEditorOverlays();
+            playback::core::ui::GestureOutput movingGesture{};
+            movingGesture.passthroughTouchActive       = true;
+            movingGesture.passthroughDirectionalActive = true;
+            styleTracker.simulatedGesture              = movingGesture;
+            bool const ok22                            = captureScene(
+                opts.outDir,
+                "22_android_editor_moving_autohide_1280x720.png",
+                PreviewScreen::ReplayEditor,
+                1280,
+                720,
+                2.0f,
+                true,
+                6
+            );
+            styleTracker.simulatedGesture = {};
+            playback::editor::ui::setCurrentGestureOutput(playback::core::ui::GestureOutput{});
+            if (!ok22) {
+                return false;
+            }
         }
 
         return true;

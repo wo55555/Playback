@@ -887,9 +887,6 @@ void AndroidInputBridge::drainFrameToImGui(
     float    dpiScale,
     uint64_t nowMs
 ) {
-    (void)surfaceWidth;
-    (void)surfaceHeight;
-
     std::vector<QueuedTouch>  touches;
     std::vector<QueuedTouch>  passthroughTouches;
     core::ui::DrainedKeyFrame keyFrame;
@@ -1087,6 +1084,23 @@ void AndroidInputBridge::drainFrameToImGui(
             gesture.longPressX           = passthrough.longPressX;
             gesture.longPressY           = passthrough.longPressY;
         }
+        core::ui::RectF topExcl{};
+        {
+            std::lock_guard lock(mPointerMutex);
+            auto const&     exclRects = mPointerTracker.passthroughExclusionRects();
+            if (!exclRects.empty()) {
+                topExcl = exclRects.front();
+            }
+        }
+        gesture.passthroughTouchActive       = (mPassthroughGesture.activeTouchCount() > 0);
+        gesture.passthroughDirectionalActive = mPassthroughGesture.hasTouchInDirectionalZone(
+            surfaceWidth,
+            surfaceHeight,
+            topExcl.x,
+            topExcl.y,
+            topExcl.right(),
+            topExcl.bottom()
+        );
     }
     if (gesture.suppressSinglePointer && mPrimaryPointerId.has_value()) {
         io.AddMouseButtonEvent(0, false);

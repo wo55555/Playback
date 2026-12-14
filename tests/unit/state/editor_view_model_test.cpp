@@ -649,5 +649,24 @@ TEST_F(EditorViewModelTest, SnapshotsLastCompletedExportAndOpensReceiptModalOnCo
     EXPECT_FALSE(vm_.uiState().inspectorDrawerOpen);
 }
 
+TEST_F(EditorViewModelTest, CompactTimelinePinnedDefaultsFalseAndRespondsToSetAndToggle) {
+    EXPECT_FALSE(vm_.uiState().compactTimelinePinned);
+
+    vm_.dispatch(actions::SetCompactTimelinePinned{false});
+    EXPECT_FALSE(vm_.uiState().compactTimelinePinned);
+
+    vm_.dispatch(actions::SetCompactTimelinePinned{true});
+    EXPECT_TRUE(vm_.uiState().compactTimelinePinned);
+
+    vm_.dispatch(actions::SetCompactTimelinePinned{true});
+    EXPECT_TRUE(vm_.uiState().compactTimelinePinned);
+
+    vm_.dispatch(actions::ToggleCompactTimelinePinned{});
+    EXPECT_FALSE(vm_.uiState().compactTimelinePinned);
+
+    vm_.dispatch(actions::ToggleCompactTimelinePinned{});
+    EXPECT_TRUE(vm_.uiState().compactTimelinePinned);
+}
+
 } // namespace
 } // namespace playback::state::editor

@@ -598,7 +598,7 @@
                 "coverageTrailingGap": "Missing {} trailing ticks; last camera clip ends at {}",
                 "coverageMultiGap": "{} ticks lack camera coverage (effective {}–{})",
                 "coverageEmpty": "No exportable camera coverage in this range.",
-                "summaryComplete": "Full range · {} frames · {} file(s)",
+                "summaryComplete": "Full range · {}",
                 "summaryGapShort": "{} ticks missing · effective {}–{}",
                 "adjustClip": "Adjust Clip",
                 "startEffectiveRange": "Export {}–{}",
@@ -619,7 +619,9 @@
                 "openLocation": "Open Location",
                 "moreParams": "More Options",
                 "takeCurrent": "Current",
-                "jumpTo": "Jump"
+                "jumpTo": "Jump",
+                "compactShowDetails": "Details",
+                "compactHideDetails": "Hide"
             },
             "shortcuts": {
                 "title": "Keyboard Shortcuts",
@@ -1287,6 +1289,11 @@
                 "snap": "Snap",
                 "flyCam": "Fly",
                 "flyCamTooltip": "Fly Camera (use native game movement and look controls)",
+                "holdTimeline": "Hold Timeline (stay visible while moving)",
+                "holdTimelineActive": "Timeline Held (pinned while moving)",
+                "zoomIn": "Zoom In Timeline",
+                "zoomOut": "Zoom Out Timeline",
+                "zoomReset": "Reset Timeline Zoom to 1x",
                 "exitFlyCam": "Edit",
                 "exitFlyCamTooltip": "Return to timeline editor",
                 "previewToggle": "Preview",

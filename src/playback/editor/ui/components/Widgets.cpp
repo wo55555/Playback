@@ -535,6 +535,89 @@ void drawVectorIcon(ImDrawList* drawList, ImVec2 const& centre, float boxSize, I
         drawList->AddRectFilled({leftX, botY - thick}, {rightX, botY}, color, cornerR);
         break;
     }
+    case VectorIcon::Pin:
+    case VectorIcon::PinFilled: {
+        // 45-degree diagonal pushpin tilted bottom-left: flat cap, narrow neck, wide shoulder flange, fine needle.
+        constexpr float kInvSqrt2 = 0.70710678f;
+        auto const      pt        = [&](float along, float perp) -> ImVec2 {
+            return {
+                centre.x + (kInvSqrt2 * along - kInvSqrt2 * perp) * h,
+                centre.y + (-kInvSqrt2 * along - kInvSqrt2 * perp) * h,
+            };
+        };
+        ImVec2 const capTopL    = pt(0.88f, 0.36f);
+        ImVec2 const capTopR    = pt(0.88f, -0.36f);
+        ImVec2 const capBotR    = pt(0.64f, -0.36f);
+        ImVec2 const capBotL    = pt(0.64f, 0.36f);
+        ImVec2 const neckTopL   = pt(0.64f, 0.20f);
+        ImVec2 const neckTopR   = pt(0.64f, -0.20f);
+        ImVec2 const neckBotR   = pt(0.18f, -0.20f);
+        ImVec2 const neckBotL   = pt(0.18f, 0.20f);
+        ImVec2 const flangeTopL = pt(-0.04f, 0.62f);
+        ImVec2 const flangeTopR = pt(-0.04f, -0.62f);
+        ImVec2 const flangeBotR = pt(-0.22f, -0.62f);
+        ImVec2 const flangeBotL = pt(-0.22f, 0.62f);
+        ImVec2 const needleBase = pt(-0.22f, 0.0f);
+        ImVec2 const needleTip  = pt(-0.96f, 0.0f);
+
+        if (icon == VectorIcon::PinFilled) {
+            drawList->AddQuadFilled(capTopL, capTopR, capBotR, capBotL, color);
+            drawList->AddQuadFilled(neckTopL, neckTopR, neckBotR, neckBotL, color);
+            drawList->AddQuadFilled(neckBotL, neckBotR, flangeTopR, flangeTopL, color);
+            drawList->AddQuadFilled(flangeTopL, flangeTopR, flangeBotR, flangeBotL, color);
+            drawList->AddLine(needleBase, needleTip, color, std::max(1.5f, stroke * 1.15f));
+        } else {
+            ImVec2 const outline[]{
+                capTopL,
+                capTopR,
+                capBotR,
+                neckTopR,
+                neckBotR,
+                flangeTopR,
+                flangeBotR,
+                flangeBotL,
+                flangeTopL,
+                neckBotL,
+                neckTopL,
+                capBotL,
+            };
+            drawList->AddPolyline(outline, 12, color, ImDrawFlags_Closed, stroke);
+            drawList->AddLine(needleBase, needleTip, color, stroke);
+        }
+        break;
+    }
+    case VectorIcon::MultiTrack: {
+        // Three horizontal mini-track lanes with staggered rounded clip blocks.
+        float const leftX       = centre.x - h * 0.88f;
+        float const rightX      = centre.x + h * 0.88f;
+        float const spanW       = rightX - leftX;
+        float const blockHalfH  = std::max(1.6f, h * 0.21f);
+        float const blockR      = blockHalfH * 0.65f;
+        float const railStroke  = std::max(1.0f, stroke * 0.65f);
+        ImVec4      railCol     = ImGui::ColorConvertU32ToFloat4(color);
+        railCol.w              *= 0.35f;
+        ImU32 const railColor   = ImGui::ColorConvertFloat4ToU32(railCol);
+
+        float const rowYs[3]{centre.y - h * 0.60f, centre.y, centre.y + h * 0.60f};
+        for (float const ry : rowYs) {
+            drawList->AddLine({leftX, ry}, {rightX, ry}, railColor, railStroke);
+        }
+        auto const addClip = [&](int row, float t0, float t1) {
+            float const ry = rowYs[row];
+            drawList->AddRectFilled(
+                {leftX + spanW * t0, ry - blockHalfH},
+                {leftX + spanW * t1, ry + blockHalfH},
+                color,
+                blockR
+            );
+        };
+        addClip(0, 0.00f, 0.56f);
+        addClip(0, 0.70f, 0.96f);
+        addClip(1, 0.18f, 0.84f);
+        addClip(2, 0.04f, 0.38f);
+        addClip(2, 0.50f, 1.00f);
+        break;
+    }
     }
 }
 
