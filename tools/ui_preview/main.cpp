@@ -1299,6 +1299,7 @@ struct PreviewApp {
             editorViewModel.dispatch(editor_actions::CancelTickInput{});
             editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{false});
             editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{false});
+            editorViewModel.dispatch(editor_actions::SetViewportMaximized{false});
             editorViewModel.dispatch(
                 editor_actions::SetInspectorPage{playback::state::editor::InspectorPage::Selection}
             );
@@ -1540,6 +1541,23 @@ struct PreviewApp {
                 )) {
                 return false;
             }
+
+            // 12: PC Editor Fullscreen 1600x900
+            resetEditorOverlays();
+            editorViewModel.dispatch(editor_actions::SetViewportMaximized{true});
+            if (!captureScene(
+                    opts.outDir,
+                    "12_pc_editor_fullscreen_1600x900.png",
+                    PreviewScreen::ReplayEditor,
+                    1600,
+                    900,
+                    1.0f,
+                    false,
+                    6
+                )) {
+                return false;
+            }
+            editorViewModel.dispatch(editor_actions::SetViewportMaximized{false});
         }
 
         if (runAndroid) {
@@ -1547,10 +1565,10 @@ struct PreviewApp {
             ensureBrowserModalClosed(1280, 720, 2.0f, true);
             resetEditorOverlays();
 
-            // 12: Android Replay Browser Grid 1280x720 @2x Touch
+            // 13: Android Replay Browser Grid 1280x720 @2x Touch
             if (!captureScene(
                     opts.outDir,
-                    "12_android_list_grid_1280x720.png",
+                    "13_android_list_grid_1280x720.png",
                     PreviewScreen::ReplayBrowser,
                     1280,
                     720,
@@ -1561,21 +1579,21 @@ struct PreviewApp {
                 return false;
             }
 
-            // 13: Android Replay Browser Detail Modal 1280x720 @2x Touch
+            // 14: Android Replay Browser Detail Modal 1280x720 @2x Touch
             if (auto* firstCard = findActiveWindowContaining("##card"); firstCard != nullptr) {
                 float const tapX = firstCard->Pos.x + firstCard->Size.x * 0.5f;
                 float const tapY = firstCard->Pos.y + firstCard->Size.y * 0.35f;
                 injectClick(PreviewScreen::ReplayBrowser, 1280, 720, 2.0f, true, tapX, tapY);
                 warmupFrames(PreviewScreen::ReplayBrowser, 1280, 720, 2.0f, true, 6);
             } else {
-                std::fprintf(stderr, "Warning: could not locate replay card for 13_android_list_modal\n");
+                std::fprintf(stderr, "Warning: could not locate replay card for 14_android_list_modal\n");
             }
             if (!findActiveWindowContaining("##rb-modal-overlay") && !findActiveWindowContaining("##rb-detail")) {
                 std::fprintf(stderr, "Warning: Android replay detail modal was not detected open\n");
             }
             if (!captureScene(
                     opts.outDir,
-                    "13_android_list_modal_1280x720.png",
+                    "14_android_list_modal_1280x720.png",
                     PreviewScreen::ReplayBrowser,
                     1280,
                     720,
@@ -1587,12 +1605,12 @@ struct PreviewApp {
             }
             ensureBrowserModalClosed(1280, 720, 2.0f, true);
 
-            // 14: Android Editor Main 1280x720 @2x Touch
+            // 15: Android Editor Main 1280x720 @2x Touch
             editorViewModel.selection().clear();
             resetEditorOverlays();
             if (!captureScene(
                     opts.outDir,
-                    "14_android_editor_main_1280x720.png",
+                    "15_android_editor_main_1280x720.png",
                     PreviewScreen::ReplayEditor,
                     1280,
                     720,
@@ -1603,12 +1621,12 @@ struct PreviewApp {
                 return false;
             }
 
-            // 15: Android Editor Multi-Track 1280x720 @2x Touch
+            // 16: Android Editor Multi-Track 1280x720 @2x Touch
             resetEditorOverlays();
             editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{true});
             if (!captureScene(
                     opts.outDir,
-                    "15_android_editor_multitrack_1280x720.png",
+                    "16_android_editor_multitrack_1280x720.png",
                     PreviewScreen::ReplayEditor,
                     1280,
                     720,
@@ -1620,7 +1638,7 @@ struct PreviewApp {
             }
             editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{false});
 
-            // 16: Android Editor Compact Menu Modal 1280x720 @2x Touch
+            // 17: Android Editor Compact Menu Modal 1280x720 @2x Touch
             resetEditorOverlays();
             if (!editorViewModel.uiState().exportUi.hasLastCompletedExport) {
                 populateMockCompletedExport(1280, 720, 2.0f, true);
@@ -1629,7 +1647,7 @@ struct PreviewApp {
             editorViewModel.dispatch(editor_actions::OpenCompactMenu{});
             if (!captureScene(
                     opts.outDir,
-                    "16_android_editor_menu_modal_1280x720.png",
+                    "17_android_editor_menu_modal_1280x720.png",
                     PreviewScreen::ReplayEditor,
                     1280,
                     720,
@@ -1641,7 +1659,7 @@ struct PreviewApp {
             }
             editorViewModel.dispatch(editor_actions::CloseActiveModal{});
 
-            // 17: Android Editor Tick IME 1280x720 @2x Touch
+            // 18: Android Editor Tick IME 1280x720 @2x Touch
             resetEditorOverlays();
             uiHost.setSoftKeyboardHeightPx(288.0f);
             editorViewModel.dispatch(
@@ -1649,7 +1667,7 @@ struct PreviewApp {
             );
             if (!captureScene(
                     opts.outDir,
-                    "17_android_editor_tick_ime_1280x720.png",
+                    "18_android_editor_tick_ime_1280x720.png",
                     PreviewScreen::ReplayEditor,
                     1280,
                     720,
@@ -1662,13 +1680,13 @@ struct PreviewApp {
             editorViewModel.dispatch(editor_actions::CancelTickInput{});
             uiHost.setSoftKeyboardHeightPx(0.0f);
 
-            // 18: Android Editor Export Modal with UX-9 Gap Preflight 1280x720 @2x Touch
+            // 19: Android Editor Export Modal with UX-9 Gap Preflight 1280x720 @2x Touch
             resetEditorOverlays();
             setMockCam1ClipOutTick(960);
             editorViewModel.dispatch(editor_actions::OpenExportDialog{});
             if (!captureScene(
                     opts.outDir,
-                    "18_android_editor_export_modal_1280x720.png",
+                    "19_android_editor_export_modal_1280x720.png",
                     PreviewScreen::ReplayEditor,
                     1280,
                     720,
@@ -1681,12 +1699,12 @@ struct PreviewApp {
             setMockCam1ClipOutTick(1200);
             editorViewModel.dispatch(editor_actions::CloseActiveModal{});
 
-            // 19: Android Editor Export Receipt Modal 1280x720 @2x Touch
+            // 20: Android Editor Export Receipt Modal 1280x720 @2x Touch
             resetEditorOverlays();
             editorViewModel.dispatch(editor_actions::OpenExportReceiptModal{});
             if (!captureScene(
                     opts.outDir,
-                    "19_android_editor_export_receipt_1280x720.png",
+                    "20_android_editor_export_receipt_1280x720.png",
                     PreviewScreen::ReplayEditor,
                     1280,
                     720,
@@ -1697,6 +1715,23 @@ struct PreviewApp {
                 return false;
             }
             editorViewModel.dispatch(editor_actions::CloseActiveModal{});
+
+            // 21: Android Editor Fullscreen 1280x720 @2x Touch
+            resetEditorOverlays();
+            editorViewModel.dispatch(editor_actions::SetViewportMaximized{true});
+            if (!captureScene(
+                    opts.outDir,
+                    "21_android_editor_fullscreen_1280x720.png",
+                    PreviewScreen::ReplayEditor,
+                    1280,
+                    720,
+                    2.0f,
+                    true,
+                    6
+                )) {
+                return false;
+            }
+            editorViewModel.dispatch(editor_actions::SetViewportMaximized{false});
         }
 
         return true;

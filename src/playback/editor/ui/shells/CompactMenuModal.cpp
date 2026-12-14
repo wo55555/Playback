@@ -66,14 +66,14 @@ bool drawMenuTile(
     ImGui::PopID();
     ImGui::EndDisabled();
 
-    ImU32 bg      = theme::kSurfaceInteractive;
-    ImU32 border  = theme::kBorder;
+    ImU32 bg      = IM_COL32(255, 255, 255, 10);
+    ImU32 border  = theme::kGlassBorder;
     ImU32 textCol = theme::kText;
     ImU32 icCol   = iconColor;
 
     if (!enabled) {
-        bg      = theme::kButtonDisabled;
-        border  = theme::kButtonDisabledBorder;
+        bg      = IM_COL32(255, 255, 255, 5);
+        border  = IM_COL32(255, 255, 255, 12);
         textCol = theme::kButtonDisabledText;
         icCol   = theme::kButtonDisabledText;
     } else if (highlighted) {
@@ -82,16 +82,25 @@ bool drawMenuTile(
         textCol = theme::kButtonPrimaryText;
         icCol   = theme::kButtonPrimaryText;
     } else if (held) {
-        bg     = theme::kSurfaceActive;
-        border = theme::kBorderStrong;
+        bg     = IM_COL32(255, 255, 255, 32);
+        border = theme::kGlassBorderHi;
     } else if (hovered) {
-        bg     = theme::kSurfaceHover;
-        border = theme::kBorderStrong;
+        bg     = IM_COL32(255, 255, 255, 20);
+        border = theme::kGlassBorderHi;
     }
 
-    float const rounding = 10.0f * s;
+    float const rounding = 12.0f * s;
     drawList->AddRectFilled(pos, max, bg, rounding);
     drawList->AddRect(pos, max, border, rounding, 0, 1.0f);
+    if (enabled && width > 16.0f * s) {
+        float const sheenInset = std::min(rounding * 0.6f, width * 0.25f);
+        drawList->AddLine(
+            {pos.x + sheenInset, pos.y + 1.0f},
+            {max.x - sheenInset, pos.y + 1.0f},
+            IM_COL32(255, 255, 255, 18),
+            1.0f
+        );
+    }
 
     float const padX    = 18.0f * s;
     float const centerY = (pos.y + max.y) * 0.5f;
@@ -125,7 +134,7 @@ bool drawMenuTile(
     return clicked && enabled;
 }
 
-bool drawIconHeaderButton(char const* id, char const* icon, float size, float s) {
+bool drawIconHeaderButton(char const* id, char const* icon, float size) {
     ImVec2 const pos = ImGui::GetCursorScreenPos();
     ImVec2 const max{pos.x + size, pos.y + size};
     auto*        drawList = ImGui::GetWindowDrawList();
@@ -137,7 +146,13 @@ bool drawIconHeaderButton(char const* id, char const* icon, float size, float s)
     ImGui::PopID();
 
     if (hovered || held) {
-        drawList->AddRectFilled(pos, max, held ? theme::kSurfaceActive : theme::kSurfaceHover, 10.0f * s);
+        ImVec2 const centre{(pos.x + max.x) * 0.5f, (pos.y + max.y) * 0.5f};
+        drawList->AddCircleFilled(
+            centre,
+            size * 0.5f,
+            held ? IM_COL32(255, 255, 255, 34) : IM_COL32(255, 255, 255, 20),
+            24
+        );
     }
     ImU32 const col = (hovered || held) ? theme::kText : theme::kTextSecondary;
     widgets::drawIconAtCentre(drawList, icon, {(pos.x + max.x) * 0.5f, (pos.y + max.y) * 0.5f}, col);
@@ -244,7 +259,7 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                 title.c_str()
             );
             ImGui::SetCursorScreenPos({hdrStart.x + innerW - btnSz, hdrCenterY - btnSz * 0.5f});
-            if (drawIconHeaderButton("##compact-menu-close", ICON_CLOSE, btnSz, s)) {
+            if (drawIconHeaderButton("##compact-menu-close", ICON_CLOSE, btnSz)) {
                 closeMenu = true;
             }
             ImGui::SetCursorScreenPos({hdrStart.x, hdrStart.y + headerH});
@@ -417,7 +432,7 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
 
             // Fixed subpage header with back arrow on the left and close on the right.
             ImGui::SetCursorScreenPos({hdrStart.x, hdrCenterY - btnSz * 0.5f});
-            if (drawIconHeaderButton("##compact-menu-back", ICON_BACK, btnSz, s)) {
+            if (drawIconHeaderButton("##compact-menu-back", ICON_BACK, btnSz)) {
                 backToRoot = true;
             }
             float const titleX = hdrStart.x + btnSz + 10.0f * s;
@@ -427,7 +442,7 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                 subTitle.c_str()
             );
             ImGui::SetCursorScreenPos({hdrStart.x + innerW - btnSz, hdrCenterY - btnSz * 0.5f});
-            if (drawIconHeaderButton("##compact-menu-close-sub", ICON_CLOSE, btnSz, s)) {
+            if (drawIconHeaderButton("##compact-menu-close-sub", ICON_CLOSE, btnSz)) {
                 closeMenu = true;
             }
             ImGui::SetCursorScreenPos({hdrStart.x, hdrStart.y + headerH});

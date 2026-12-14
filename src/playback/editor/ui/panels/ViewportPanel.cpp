@@ -497,7 +497,6 @@ void ViewportPanel::drawEntityPickMenu(EditorFrameContext const& ctx) {
 
 void ViewportPanel::draw(EditorFrameContext const& ctx, bool maximized) {
     bool const compact = ctx.uiMetrics.isCompact();
-    if (!compact && maximized) drawToolbar(ctx);
 
     bool const   overlayPassthrough = !mGameTexture && ports::platformHost().traits().usesOverlayViewport;
     ImVec2 const sceneSize          = ImGui::GetContentRegionAvail();

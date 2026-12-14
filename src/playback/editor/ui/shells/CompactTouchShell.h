@@ -25,6 +25,8 @@ private:
     float               mSoftKeyboardHeightPx{0.0f};
     bool                mMultiTrackOpen{false};
     bool                mPrevTimelineExpanded{false};
+    bool                mFocusCleanMode{false};
+    bool                mPrevViewportMaximized{false};
     bool                mDraggingMultiTrackHandle{false};
     float               mMultiTrackHandleStartY{0.0f};
     bool                mScrubbingSlider{false};
