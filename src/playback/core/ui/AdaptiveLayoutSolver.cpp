@@ -219,7 +219,7 @@ ListLayoutSolution solveListLayout(ListLayoutInput const& input) noexcept {
         float const contentH = std::max(0.0f, out.safeRect.bottom() - contentY);
         out.cardGapPx        = std::round(std::max(10.0f * dp, 10.0f * scale));
         out.gridRect         = RectF{out.safeRect.x, contentY, safeW, contentH};
-        out.gridColumns      = (safeWidthDp < 440.0f) ? 1 : ((safeWidthDp < 600.0f) ? 2 : 3);
+        out.gridColumns      = (safeW >= safeH) ? 3 : ((safeWidthDp < 440.0f) ? 1 : 2);
 
         if (input.detailOpen) {
             if (safeW < safeH) {
@@ -321,20 +321,45 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
 
         out.showMenuBar            = false;
         out.showStatusBar          = false;
+        out.statusBarRect          = RectF{};
         out.showInspectorRail      = false;
-        out.showOverviewMinimap    = false;
-        out.useFixedCenterPlayhead = true;
-        out.showVirtualCameraRig = input.uiMetrics.showVirtualJoystick && !input.focusCleanMode && !input.inspectorOpen
-                                && !input.multiTrackOpen;
+        out.inspectorRailRect      = RectF{};
+        out.transportBarRect       = RectF{};
+        out.contextStripRect       = RectF{};
+        out.jogWheelRect           = RectF{};
+        out.useFixedCenterPlayhead = false;
+        out.hideNativeMovementControls =
+            input.multiTrackOpen || input.inspectorOpen || input.modalOpen || input.tickInputOpen;
+        out.showVirtualCameraRig =
+            input.uiMetrics.showVirtualJoystick && !input.focusCleanMode && !out.hideNativeMovementControls;
 
         out.viewportRect    = RectF{0.0f, 0.0f, fbW, fbH};
         out.framing16x9Rect = computeCenteredAspectRect(out.viewportRect, aspect);
 
-        float const topH  = std::min(44.0f * dp, safeH);
-        out.topChromeRect = RectF{out.safeRect.x, out.safeRect.y, safeW, topH};
+        // Centered native top three-button exclusion zone (528, 0, 224, 96 at 1280x720)
+        if (fbW > 0.0f && fbH > 0.0f) {
+            float const exclW          = std::round(safeClamp(fbW * (224.0f / 1280.0f), 160.0f, 320.0f));
+            float const exclH          = std::round(safeClamp(fbH * (96.0f / 720.0f), 64.0f, 128.0f));
+            float const exclX          = std::round((fbW - exclW) * 0.5f);
+            out.nativeTopExclusionRect = RectF{exclX, 0.0f, exclW, exclH};
+        } else {
+            out.nativeTopExclusionRect = RectF{};
+        }
 
-        float const workTop = out.topChromeRect.bottom();
-        float const workH   = std::max(0.0f, out.safeRect.bottom() - workTop);
+        // Top-left compact capsule strictly left of nativeTopExclusionRect.x - 8*dp
+        float const topH    = std::min(44.0f * dp, safeH);
+        float const exclGap = 8.0f * dp;
+        float const maxTopW = out.nativeTopExclusionRect.empty()
+                                ? safeW
+                                : std::max(0.0f, (out.nativeTopExclusionRect.x - exclGap) - out.safeRect.x - 1.0f);
+        float const topW    = std::min(safeW, maxTopW);
+        out.topChromeRect   = RectF{out.safeRect.x, out.safeRect.y, topW, topH};
+
+        float const workTop      = out.topChromeRect.bottom();
+        float const workH        = std::max(0.0f, out.safeRect.bottom() - workTop);
+        float const gestureInset = std::round(std::min(12.0f * dp, safeH));
+        float const bottomAnchor = out.safeRect.bottom() - gestureInset;
+        float const usableH      = std::max(0.0f, bottomAnchor - workTop);
 
         if (input.inspectorOpen) {
             float const sheetRatio    = sanitizePositive(input.uiMetrics.sideSheetRatio, 0.38f);
@@ -349,63 +374,45 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
         if (input.focusCleanMode) {
             out.timelinePresentation = SurfacePresentation::Hidden;
             out.timelineRect         = RectF{};
-            out.contextStripRect     = RectF{};
+            out.showOverviewMinimap  = false;
             out.timelineTrackLimit   = 0;
         } else if (input.multiTrackOpen) {
-            float const sheetRatio   = sanitizePositive(input.uiMetrics.multiTrackSheetRatio, 0.52f);
-            float const sheetH       = safeClamp(safeH * sheetRatio, 0.0f, workH);
+            float const sheetH       = safeClamp(std::round(safeH * 0.50f), 0.0f, usableH);
             out.timelinePresentation = SurfacePresentation::BottomSheet;
+            out.showOverviewMinimap  = true;
             out.timelineTrackLimit   = 3;
-            out.timelineRect         = RectF{out.safeRect.x, out.safeRect.bottom() - sheetH, safeW, sheetH};
-
-            float const stripH   = std::min(36.0f * dp, std::max(0.0f, out.timelineRect.y - workTop));
-            out.contextStripRect = RectF{out.safeRect.x, out.timelineRect.y - stripH, safeW, stripH};
+            out.timelineRect         = RectF{out.safeRect.x, bottomAnchor - sheetH, safeW, sheetH};
         } else {
-            float const dockH      = std::min(64.0f * dp, workH);
-            float const stripH     = std::min(36.0f * dp, std::max(0.0f, workH - dockH));
-            float const availSpanW = input.inspectorOpen ? std::max(0.0f, safeW - out.inspectorRect.w) : safeW;
-            float const pillW = std::min(availSpanW, std::max(availSpanW * 0.76f, std::min(availSpanW, 480.0f * dp)));
-            float const pillX = out.safeRect.x + 0.5f * (availSpanW - pillW);
+            float const dockH        = std::min(std::round(42.0f * dp), usableH);
             out.timelinePresentation = SurfacePresentation::FloatingPill;
+            out.showOverviewMinimap  = false;
             out.timelineTrackLimit   = 1;
-            out.timelineRect         = RectF{pillX, out.safeRect.bottom() - dockH, pillW, dockH};
-            out.contextStripRect     = RectF{pillX, out.timelineRect.y - stripH, pillW, stripH};
-        }
-
-        if (input.jogWheelOpen && !input.focusCleanMode) {
-            float const margin = 12.0f * dp;
-            float const rightEdge =
-                input.inspectorOpen ? (out.inspectorRect.x - margin) : (out.safeRect.right() - margin);
-            float const bottomEdge = (out.timelinePresentation == SurfacePresentation::BottomSheet)
-                                       ? (out.timelineRect.y - margin)
-                                       : (out.safeRect.bottom() - margin);
-            float const maxJogW    = std::max(0.0f, rightEdge - out.safeRect.x);
-            float const maxJogH    = std::max(0.0f, bottomEdge - workTop);
-            float const jogSize    = std::min(120.0f * dp, std::min(maxJogW, maxJogH));
-            if (jogSize > 0.0f) {
-                out.jogWheelRect = RectF{rightEdge - jogSize, bottomEdge - jogSize, jogSize, jogSize};
-            }
+            out.timelineRect         = RectF{out.safeRect.x, bottomAnchor - dockH, safeW, dockH};
         }
 
         return out;
     }
 
     // Shared desktop chrome for Medium, Expanded, Large, ExtraLarge
-    out.showMenuBar            = true;
-    out.showStatusBar          = true;
-    out.showInspectorRail      = true;
-    out.showOverviewMinimap    = false;
-    out.useFixedCenterPlayhead = false;
+    out.showMenuBar                = true;
+    out.showStatusBar              = false;
+    out.statusBarRect              = RectF{};
+    out.showInspectorRail          = false;
+    out.inspectorRailRect          = RectF{};
+    out.contextStripRect           = RectF{};
+    out.jogWheelRect               = RectF{};
+    out.nativeTopExclusionRect     = RectF{};
+    out.hideNativeMovementControls = false;
+    out.showOverviewMinimap        = false;
+    out.useFixedCenterPlayhead     = false;
     out.showVirtualCameraRig =
         input.uiMetrics.isTouch() && input.uiMetrics.showVirtualJoystick && !input.focusCleanMode;
 
-    float const menuBarH   = std::min(std::round(28.0f * scale), safeH);
-    float const statusBarH = std::min(std::round(24.0f * scale), std::max(0.0f, safeH - menuBarH));
-    out.topChromeRect      = RectF{out.safeRect.x, out.safeRect.y, safeW, menuBarH};
-    out.statusBarRect      = RectF{out.safeRect.x, out.safeRect.bottom() - statusBarH, safeW, statusBarH};
+    float const menuBarH = std::min(std::round(28.0f * scale), safeH);
+    out.topChromeRect    = RectF{out.safeRect.x, out.safeRect.y, safeW, menuBarH};
 
     float const workY = out.topChromeRect.bottom();
-    float const workH = std::max(0.0f, out.statusBarRect.y - workY);
+    float const workH = std::max(0.0f, out.safeRect.bottom() - workY);
 
     if (out.layoutClass == LayoutClass::Medium) {
         out.timelinePresentation = SurfacePresentation::DockedPane;
@@ -414,28 +421,23 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
         float const maxTlH  = workH * 0.45f;
         float const minTlH  = std::min(150.0f * scale, maxTlH);
         float const hiTlH   = std::min(192.0f * scale, maxTlH);
-        float const tlRatio = safeClamp(sanitizePositive(input.timelineHeightRatio, 0.26f), 0.16f, 0.45f);
-        float const tlH     = safeClamp(workH * tlRatio, minTlH, hiTlH);
-        out.timelineRect    = RectF{out.safeRect.x, out.statusBarRect.y - tlH, safeW, tlH};
+        float const tlRatio = safeClamp(sanitizePositive(input.timelineHeightRatio, 0.281f), 0.16f, 0.45f);
+        float const tlH     = safeClamp(std::round(workH * tlRatio), minTlH, hiTlH);
+        out.timelineRect    = RectF{out.safeRect.x, out.safeRect.bottom() - tlH, safeW, tlH};
 
-        float const upperH   = std::max(0.0f, workH - tlH);
-        float const railBase = sanitizePositive(
-            input.uiMetrics.iconRailWidthPx,
-            input.uiMetrics.isTouch() ? (56.0f * dp) : (44.0f * scale)
-        );
-        float const railW     = std::min(railBase, safeW * 0.15f);
-        out.inspectorRailRect = RectF{out.safeRect.right() - railW, workY, railW, upperH};
-
-        float const vpW     = std::max(0.0f, safeW - railW);
-        out.viewportRect    = RectF{out.safeRect.x, workY, vpW, upperH};
-        out.framing16x9Rect = computeCenteredAspectRect(out.viewportRect, aspect);
+        float const upperH     = std::max(0.0f, workH - tlH);
+        float const transportH = std::min(std::round(40.0f * scale), upperH);
+        float const vpH        = std::max(0.0f, upperH - transportH);
+        out.viewportRect       = RectF{out.safeRect.x, workY, safeW, vpH};
+        out.transportBarRect   = RectF{out.safeRect.x, out.viewportRect.bottom(), safeW, transportH};
+        out.framing16x9Rect    = computeCenteredAspectRect(out.viewportRect, aspect);
 
         if (input.inspectorOpen) {
             float const minDrawerW    = safeW * 0.30f;
             float const maxDrawerW    = safeW * 0.44f;
-            float const drawerW       = std::min(safeClamp(310.0f * scale, minDrawerW, maxDrawerW), vpW);
+            float const drawerW       = std::min(safeClamp(310.0f * scale, minDrawerW, maxDrawerW), safeW);
             out.inspectorPresentation = SurfacePresentation::OverlayDrawer;
-            out.inspectorRect         = RectF{out.inspectorRailRect.x - drawerW, workY, drawerW, upperH};
+            out.inspectorRect         = RectF{out.safeRect.right() - drawerW, workY, drawerW, upperH};
         } else {
             out.inspectorPresentation = SurfacePresentation::Hidden;
             out.inspectorRect         = RectF{};
@@ -449,34 +451,34 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
 
     float const maxTlH  = workH * 0.55f;
     float const minTlH  = std::min(150.0f * scale, maxTlH);
-    float const tlRatio = safeClamp(sanitizePositive(input.timelineHeightRatio, 0.26f), 0.16f, 0.55f);
-    float const tlH     = safeClamp(workH * tlRatio, minTlH, maxTlH);
-    out.timelineRect    = RectF{out.safeRect.x, out.statusBarRect.y - tlH, safeW, tlH};
+    float const tlRatio = safeClamp(sanitizePositive(input.timelineHeightRatio, 0.281f), 0.16f, 0.55f);
+    float const tlH     = safeClamp(std::round(workH * tlRatio), minTlH, maxTlH);
+    out.timelineRect    = RectF{out.safeRect.x, out.safeRect.bottom() - tlH, safeW, tlH};
 
-    float const upperH    = std::max(0.0f, workH - tlH);
-    float const railBase  = sanitizePositive(input.uiMetrics.iconRailWidthPx, 44.0f * scale);
-    float const railW     = std::min(railBase, safeW * 0.15f);
-    out.inspectorRailRect = RectF{out.safeRect.right() - railW, workY, railW, upperH};
+    float const upperH = std::max(0.0f, workH - tlH);
 
     if (input.inspectorOpen) {
-        float const fallbackRatio = sanitizePositive(input.uiMetrics.drawerWidthRatio, 0.235f);
+        float const fallbackRatio = sanitizePositive(input.uiMetrics.drawerWidthRatio, 0.215f);
         float const inspRatio     = safeClamp(sanitizePositive(input.inspectorWidthRatio, fallbackRatio), 0.16f, 0.42f);
-        float const availW        = std::max(0.0f, safeW - railW);
+        float const availW        = safeW;
         bool const  isLargeOrXl = (out.layoutClass == LayoutClass::Large || out.layoutClass == LayoutClass::ExtraLarge);
         float const maxInspW =
             isLargeOrXl ? std::min(440.0f * scale, availW * 0.36f) : std::min(420.0f * scale, availW * 0.42f);
         float const minInspW      = std::min((isLargeOrXl ? 280.0f : 260.0f) * scale, maxInspW);
         float const inspW         = safeClamp(safeW * inspRatio, minInspW, maxInspW);
         out.inspectorPresentation = SurfacePresentation::DockedPane;
-        out.inspectorRect         = RectF{out.inspectorRailRect.x - inspW, workY, inspW, upperH};
+        out.inspectorRect         = RectF{out.safeRect.right() - inspW, workY, inspW, upperH};
     } else {
         out.inspectorPresentation = SurfacePresentation::Hidden;
         out.inspectorRect         = RectF{};
     }
 
-    float const vpW     = std::max(0.0f, safeW - railW - out.inspectorRect.w);
-    out.viewportRect    = RectF{out.safeRect.x, workY, vpW, upperH};
-    out.framing16x9Rect = computeCenteredAspectRect(out.viewportRect, aspect);
+    float const vpW        = std::max(0.0f, safeW - out.inspectorRect.w);
+    float const transportH = std::min(std::round(40.0f * scale), upperH);
+    float const vpH        = std::max(0.0f, upperH - transportH);
+    out.viewportRect       = RectF{out.safeRect.x, workY, vpW, vpH};
+    out.transportBarRect   = RectF{out.safeRect.x, out.viewportRect.bottom(), vpW, transportH};
+    out.framing16x9Rect    = computeCenteredAspectRect(out.viewportRect, aspect);
     return out;
 }
 

@@ -333,14 +333,19 @@ void ReplayExportDriver::tick() try {
             }
             // The video file is final at this point; close the sidecar WAV and mux audio into the MP4 if applicable.
             finalizeAudio();
+            auto const finalBytes = mPlan ? measureExportedVideoBytes(mPlan->outputPath, mPlan->settings.format) : 0;
+            auto const finalElapsed =
+                std::chrono::duration<double>(mPauseClock.activeElapsed(std::chrono::steady_clock::now())).count();
             mExportAudioTracks.clear();
             restoreReplayState();
             updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
             mPhase = Phase::Completed;
             ports::logInfo(
-                "Video export completed: {} frames written to {}",
+                "Video export completed: {} frames written to {} ({} bytes in {:.2f}s)",
                 mNextFrameIndex,
-                core::util::pathToUtf8(mPlan->outputPath)
+                mPlan ? core::util::pathToUtf8(mPlan->outputPath) : std::string{},
+                finalBytes,
+                finalElapsed
             );
         } else if (coordinatorStatus.state == ExportState::Cancelled) {
             mExportAudioTracks.clear();

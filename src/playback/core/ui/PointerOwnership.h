@@ -98,6 +98,14 @@ class TouchPointerTracker {
 public:
     void setOverlayHitRects(std::span<RectF const> rects, bool consumeAll);
 
+    void setPassthroughExclusionRects(std::vector<RectF> rects);
+
+    [[nodiscard]] std::vector<RectF> const& passthroughExclusionRects() const noexcept {
+        return mPassthroughExclusionRects;
+    }
+
+    [[nodiscard]] bool isInPassthroughExclusion(float x, float y) const noexcept;
+
     [[nodiscard]] bool overlayConsumeAll() const noexcept { return mOverlayConsumeAll; }
 
     [[nodiscard]] bool hitTestOverlay(float x, float y) const noexcept;
@@ -115,6 +123,7 @@ private:
     bool eraseCaptured(int pointerId) noexcept;
 
     std::vector<RectF> mOverlayHitRects;
+    std::vector<RectF> mPassthroughExclusionRects;
     std::vector<int>   mCapturedPointerIds;
     bool               mOverlayConsumeAll{false};
 };

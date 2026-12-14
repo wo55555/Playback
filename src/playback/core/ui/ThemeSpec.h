@@ -85,10 +85,11 @@ struct Palette {
 
     static constexpr Rgba8 kTextPrimary{0xee, 0xf1, 0xf6, 0xff};
     static constexpr Rgba8 kTextSecondary{0xa4, 0xad, 0xbd, 0xff};
-    static constexpr Rgba8 kTextMuted{0x70, 0x79, 0x8a, 0xff};
+    static constexpr Rgba8 kTextMuted{0x8d, 0x96, 0xa8, 0xff};
 
-    static constexpr Rgba8 kPrimary{0x3b, 0x82, 0xf6, 0xff};
-    static constexpr Rgba8 kOnPrimary{0xff, 0xff, 0xff, 0xff};
+    static constexpr Rgba8 kAccent{0x25, 0x63, 0xeb, 0xff};
+    static constexpr Rgba8 kPrimary = kAccent;
+    static constexpr Rgba8 kOnPrimary{0xf8, 0xfa, 0xfc, 0xff};
     static constexpr Rgba8 kPrimaryContainer{0x1d, 0x3b, 0x6e, 0xff};
     static constexpr Rgba8 kOnPrimaryContainer{0xdb, 0xea, 0xfe, 0xff};
 
@@ -109,6 +110,15 @@ struct Palette {
     static constexpr Rgba8 kOnDanger{0xff, 0xff, 0xff, 0xff};
     static constexpr Rgba8 kDangerContainer{0x3c, 0x16, 0x18, 0xff};
     static constexpr Rgba8 kOnDangerContainer{0xf4, 0x7b, 0x7b, 0xff};
+
+    static constexpr Rgba8 kDisabledSurface{0x1e, 0x25, 0x32, 0xff};
+    static constexpr Rgba8 kOnDisabledSurface{0x7c, 0x87, 0x9b, 0xff};
+    static constexpr Rgba8 kPlayheadWhite{0xf8, 0xfa, 0xfc, 0xff};
+    static constexpr Rgba8 kSelectionGold{0xff, 0xd2, 0x3c, 0xff};
+    static constexpr Rgba8 kExportRangeGold{0xf2, 0xb6, 0x32, 0xff};
+    static constexpr Rgba8 kGapWarningAmber{0xf5, 0x9e, 0x0b, 0xff};
+    static constexpr Rgba8 kCameraTrackBlue{0x3b, 0x82, 0xf6, 0xff};
+    static constexpr Rgba8 kAudioTrackEmerald{0x34, 0xd3, 0x99, 0xff};
 
     static constexpr Rgba8 kBorderSubtle{0xff, 0xff, 0xff, 0x0e};
     static constexpr Rgba8 kBorder{0xff, 0xff, 0xff, 0x16};
@@ -179,6 +189,16 @@ struct ColorScheme {
     Rgba8 onSurface{};
     Rgba8 onSurfaceVariant{};
     Rgba8 onSurfaceMuted{};
+
+    Rgba8 disabledSurface{};
+    Rgba8 onDisabledSurface{};
+
+    Rgba8 playheadWhite{};
+    Rgba8 selectionGold{};
+    Rgba8 exportRangeGold{};
+    Rgba8 gapWarningAmber{};
+    Rgba8 cameraTrackBlue{};
+    Rgba8 audioTrackEmerald{};
 
     Rgba8 outline{};
     Rgba8 outlineVariant{};
@@ -339,6 +359,16 @@ struct ThemeSpec {
     scheme.onSurface        = Palette::kTextPrimary;
     scheme.onSurfaceVariant = Palette::kTextSecondary;
     scheme.onSurfaceMuted   = Palette::kTextMuted;
+
+    scheme.disabledSurface   = Palette::kDisabledSurface;
+    scheme.onDisabledSurface = Palette::kOnDisabledSurface;
+
+    scheme.playheadWhite     = Palette::kPlayheadWhite;
+    scheme.selectionGold     = Palette::kSelectionGold;
+    scheme.exportRangeGold   = Palette::kExportRangeGold;
+    scheme.gapWarningAmber   = Palette::kGapWarningAmber;
+    scheme.cameraTrackBlue   = Palette::kCameraTrackBlue;
+    scheme.audioTrackEmerald = Palette::kAudioTrackEmerald;
 
     scheme.outline        = Palette::kBorderStrong;
     scheme.outlineVariant = Palette::kBorder;

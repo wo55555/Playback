@@ -77,12 +77,12 @@ struct SetVideoAspectRatio {
 };
 
 struct SetDetailsWidthRatio {
-    float ratio{0.235f};
+    float ratio{0.215f};
     bool  commit{false};
 };
 
 struct SetTimelineHeightRatio {
-    float ratio{0.26f};
+    float ratio{0.281f};
     bool  commit{false};
 };
 
@@ -125,6 +125,30 @@ struct SetTimelineTool {
 struct SetShortcutKeyframeLensMode {
     ShortcutKeyframeLensMode mode{ShortcutKeyframeLensMode::FreeCamera};
 };
+
+// Modals & Native Tick Input
+struct OpenSettingsModal {};
+
+struct OpenExportReceiptModal {};
+
+struct OpenCompactMenu {};
+
+struct CloseActiveModal {};
+
+struct OpenTickInput {
+    TickInputTarget target{TickInputTarget::Playhead};
+    int             currentTick{0};
+    int             minTick{0};
+    int             maxTick{0};
+};
+
+struct UpdateTickInputDraft {
+    int draftTick{0};
+};
+
+struct ConfirmTickInput {};
+
+struct CancelTickInput {};
 
 // Export & Range
 struct OpenExportDialog {};
@@ -302,6 +326,14 @@ using EditorUiAction = std::variant<
     actions::SetInspectorPage,
     actions::SetTimelineTool,
     actions::SetShortcutKeyframeLensMode,
+    actions::OpenSettingsModal,
+    actions::OpenExportReceiptModal,
+    actions::OpenCompactMenu,
+    actions::CloseActiveModal,
+    actions::OpenTickInput,
+    actions::UpdateTickInputDraft,
+    actions::ConfirmTickInput,
+    actions::CancelTickInput,
     actions::OpenExportDialog,
     actions::OpenExportSingleClip,
     actions::OpenExportScene,

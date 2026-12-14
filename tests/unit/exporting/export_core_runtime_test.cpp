@@ -385,5 +385,105 @@ TEST(TransparentBackgroundQueryTest, ReflectsSolidSkyBlockerAndCodecAlpha) {
     EXPECT_EQ(skyStatus.reason, visuals::ReplaySkyInactiveReason::None);
 }
 
+TEST(ExportPlanCompilerTest, ComputesRangeCoverageAndGapDiagnostics) {
+    auto makeRangeProject = [](int64_t totalTicks, std::vector<std::pair<int64_t, int64_t>> const& ranges) {
+        state::editing::model::EditorStateExt project;
+        project.totalTicks = totalTicks;
+
+        state::editing::model::CameraEntity camera;
+        camera.id   = "cam-1";
+        camera.name = "Main";
+        for (std::size_t i = 0; i < ranges.size(); ++i) {
+            state::editing::model::Clip clip;
+            clip.id            = "clip-" + std::to_string(i);
+            clip.inTick        = ranges[i].first;
+            clip.outTick       = ranges[i].second;
+            clip.exportEnabled = true;
+            camera.clips.push_back(std::move(clip));
+        }
+        project.cameras.push_back(std::move(camera));
+        return project;
+    };
+
+    ExportSettings settings;
+    settings.outputDirectory = "exports";
+    settings.outputName      = "range-gap";
+    settings.container       = ExportContainer::PngSequence;
+    settings.videoCodec      = ExportVideoCodec::Png;
+    settings.encoder         = ExportEncoderBackend::Software;
+    settings.frameRate       = {30, 1};
+    settings.resolutionX     = 1280;
+    settings.resolutionY     = 720;
+    settings.rangeMode       = ExportRangeMode::SequenceInOut;
+
+    // Full coverage: requested 90..199 matches clip 90..199 with zero gaps.
+    settings.startTick = 90;
+    settings.endTick   = 199;
+    auto const fullRes = ExportPlanCompiler::compile(
+        settings,
+        makeRangeProject(
+            250,
+            {
+                {90, 199}
+    }
+        )
+    );
+    ASSERT_TRUE(static_cast<bool>(fullRes));
+    EXPECT_EQ(fullRes.plan->requestedStartTick, 90);
+    EXPECT_EQ(fullRes.plan->requestedEndTick, 199);
+    EXPECT_EQ(fullRes.plan->effectiveStartTick, 90);
+    EXPECT_EQ(fullRes.plan->effectiveEndTick, 199);
+    EXPECT_EQ(fullRes.plan->leadingGapTicks, 0);
+    EXPECT_EQ(fullRes.plan->trailingGapTicks, 0);
+    EXPECT_EQ(fullRes.plan->interiorGapTicks, 0);
+    EXPECT_FALSE(fullRes.plan->hasRangeGap());
+
+    // Leading gap: requested 2175..2233 with first clip starting at 2202 yields 27 leading gap ticks.
+    settings.startTick    = 2175;
+    settings.endTick      = 2233;
+    auto const leadingRes = ExportPlanCompiler::compile(
+        settings,
+        makeRangeProject(
+            2300,
+            {
+                {2202, 2233}
+    }
+        )
+    );
+    ASSERT_TRUE(static_cast<bool>(leadingRes));
+    EXPECT_EQ(leadingRes.plan->requestedStartTick, 2175);
+    EXPECT_EQ(leadingRes.plan->requestedEndTick, 2233);
+    EXPECT_EQ(leadingRes.plan->effectiveStartTick, 2202);
+    EXPECT_EQ(leadingRes.plan->effectiveEndTick, 2233);
+    EXPECT_EQ(leadingRes.plan->leadingGapTicks, 27);
+    EXPECT_EQ(leadingRes.plan->trailingGapTicks, 0);
+    EXPECT_EQ(leadingRes.plan->interiorGapTicks, 0);
+    EXPECT_TRUE(leadingRes.plan->hasRangeGap());
+
+    // Multi-clip interior and trailing gaps: requested 100..250 with clips 110..150 and 180..220.
+    settings.startTick  = 100;
+    settings.endTick    = 250;
+    auto const multiRes = ExportPlanCompiler::compile(
+        settings,
+        makeRangeProject(
+            300,
+            {
+                {110, 150},
+                {180, 220}
+    }
+        )
+    );
+    ASSERT_TRUE(static_cast<bool>(multiRes));
+    EXPECT_EQ(multiRes.plan->requestedStartTick, 100);
+    EXPECT_EQ(multiRes.plan->requestedEndTick, 250);
+    EXPECT_EQ(multiRes.plan->effectiveStartTick, 110);
+    EXPECT_EQ(multiRes.plan->effectiveEndTick, 220);
+    EXPECT_EQ(multiRes.plan->leadingGapTicks, 10);
+    EXPECT_EQ(multiRes.plan->interiorGapTicks, 30);
+    EXPECT_EQ(multiRes.plan->trailingGapTicks, 30);
+    EXPECT_EQ(multiRes.plan->totalGapTicks(), 70);
+    EXPECT_TRUE(multiRes.plan->hasRangeGap());
+}
+
 } // namespace
 } // namespace playback::exporting

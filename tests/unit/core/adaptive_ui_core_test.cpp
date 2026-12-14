@@ -254,6 +254,21 @@ TEST(AdaptiveUiCoreTest, SolvesListLayoutForExtraLargeAndCompactPortrait) {
         EXPECT_LE(sol.detailRect.right(), sol.safeRect.right() + 0.1f);
         EXPECT_LE(sol.detailRect.bottom(), sol.safeRect.bottom() + 0.1f);
     }
+    {
+        auto const      dm = makeMetrics(1280.0f, 720.0f, 2.0f, playback::ports::InputMode::Touch);
+        ListLayoutInput in{};
+        in.displayMetrics = dm;
+        in.uiMetrics      = buildUiMetrics(dm);
+        in.detailOpen     = true;
+
+        auto const sol = solveListLayout(in);
+        EXPECT_EQ(sol.layoutClass, LayoutClass::Compact);
+        EXPECT_TRUE(sol.fullBleed);
+        EXPECT_NEAR(sol.gridRect.w, sol.safeRect.w, 1e-2f);
+        EXPECT_EQ(sol.gridColumns, 3);
+        EXPECT_EQ(sol.detailPresentation, SurfacePresentation::ModalDialog);
+        expectModalCenteredInSafeRect(sol.detailRect, sol.safeRect);
+    }
 }
 
 TEST(AdaptiveUiCoreTest, SolvesEditorLayoutAcrossExtraLargeMediumAndCompactTiers) {
@@ -267,14 +282,22 @@ TEST(AdaptiveUiCoreTest, SolvesEditorLayoutAcrossExtraLargeMediumAndCompactTiers
         auto const sol = solveEditorLayout(in);
         EXPECT_EQ(sol.layoutClass, LayoutClass::ExtraLarge);
         EXPECT_TRUE(sol.showMenuBar);
-        EXPECT_TRUE(sol.showStatusBar);
-        EXPECT_TRUE(sol.showInspectorRail);
+        EXPECT_FALSE(sol.showStatusBar);
+        EXPECT_TRUE(sol.statusBarRect.empty());
+        EXPECT_FALSE(sol.showInspectorRail);
+        EXPECT_TRUE(sol.inspectorRailRect.empty());
         EXPECT_FALSE(sol.showVirtualCameraRig);
         EXPECT_EQ(sol.inspectorPresentation, SurfacePresentation::DockedPane);
         EXPECT_EQ(sol.timelinePresentation, SurfacePresentation::DockedPane);
-        EXPECT_NEAR(sol.viewportRect.w + sol.inspectorRect.w + sol.inspectorRailRect.w, sol.safeRect.w, 1e-2f);
+        EXPECT_NEAR(sol.timelineRect.w, sol.safeRect.w, 1e-2f);
+        EXPECT_NEAR(sol.timelineRect.bottom(), sol.safeRect.bottom(), 1e-2f);
+        EXPECT_FALSE(sol.transportBarRect.empty());
+        EXPECT_NEAR(sol.transportBarRect.x, sol.viewportRect.x, 1e-2f);
+        EXPECT_NEAR(sol.transportBarRect.w, sol.viewportRect.w, 1e-2f);
+        EXPECT_NEAR(sol.transportBarRect.bottom(), sol.inspectorRect.bottom(), 1e-2f);
+        EXPECT_NEAR(sol.viewportRect.w + sol.inspectorRect.w, sol.safeRect.w, 1e-2f);
         EXPECT_NEAR(
-            sol.topChromeRect.h + sol.viewportRect.h + sol.timelineRect.h + sol.statusBarRect.h,
+            sol.topChromeRect.h + sol.viewportRect.h + sol.transportBarRect.h + sol.timelineRect.h,
             sol.safeRect.h,
             1e-2f
         );
@@ -291,7 +314,7 @@ TEST(AdaptiveUiCoreTest, SolvesEditorLayoutAcrossExtraLargeMediumAndCompactTiers
         EXPECT_EQ(open.timelineTrackLimit, 2);
         EXPECT_EQ(open.inspectorPresentation, SurfacePresentation::OverlayDrawer);
         EXPECT_NEAR(open.inspectorRect.w, 310.0f, 1e-2f);
-        EXPECT_NEAR(open.viewportRect.w, open.safeRect.w - open.inspectorRailRect.w, 1e-2f);
+        EXPECT_NEAR(open.viewportRect.w, open.safeRect.w, 1e-2f);
     }
     {
         SafeAreaInsets const insets{44.0f, 28.0f, 16.0f, 24.0f};
@@ -305,28 +328,56 @@ TEST(AdaptiveUiCoreTest, SolvesEditorLayoutAcrossExtraLargeMediumAndCompactTiers
 
         auto const sol = solveEditorLayout(in);
         EXPECT_EQ(sol.layoutClass, LayoutClass::Compact);
-        EXPECT_TRUE(sol.useFixedCenterPlayhead);
+        EXPECT_FALSE(sol.useFixedCenterPlayhead);
         EXPECT_EQ(sol.inspectorPresentation, SurfacePresentation::SideSheet);
+        EXPECT_TRUE(sol.hideNativeMovementControls);
         EXPECT_FALSE(sol.showVirtualCameraRig);
+        EXPECT_TRUE(sol.jogWheelRect.empty());
+        EXPECT_TRUE(sol.contextStripRect.empty());
+        EXPECT_NEAR(sol.nativeTopExclusionRect.x, 528.0f, 1e-2f);
+        EXPECT_NEAR(sol.nativeTopExclusionRect.y, 0.0f, 1e-2f);
+        EXPECT_NEAR(sol.nativeTopExclusionRect.w, 224.0f, 1e-2f);
+        EXPECT_NEAR(sol.nativeTopExclusionRect.h, 96.0f, 1e-2f);
+        EXPECT_LT(sol.topChromeRect.right(), 528.0f);
         EXPECT_TRUE(isRectInsideSafe(sol.topChromeRect, sol.safeRect));
         EXPECT_TRUE(isRectInsideSafe(sol.inspectorRect, sol.safeRect));
         EXPECT_TRUE(isRectInsideSafe(sol.timelineRect, sol.safeRect));
-        EXPECT_TRUE(isRectInsideSafe(sol.contextStripRect, sol.safeRect));
-        EXPECT_TRUE(isRectInsideSafe(sol.jogWheelRect, sol.safeRect));
 
+        in.inspectorOpen    = false;
         in.multiTrackOpen   = true;
         auto const solMulti = solveEditorLayout(in);
         EXPECT_EQ(solMulti.timelinePresentation, SurfacePresentation::BottomSheet);
         EXPECT_EQ(solMulti.timelineTrackLimit, 3);
+        EXPECT_TRUE(solMulti.showOverviewMinimap);
+        EXPECT_TRUE(solMulti.hideNativeMovementControls);
         EXPECT_TRUE(isRectInsideSafe(solMulti.timelineRect, solMulti.safeRect));
 
-        in.inspectorOpen    = false;
         in.multiTrackOpen   = false;
+        in.modalOpen        = true;
+        auto const solModal = solveEditorLayout(in);
+        EXPECT_TRUE(solModal.hideNativeMovementControls);
+
+        in.modalOpen        = false;
         in.focusCleanMode   = true;
         auto const cleanSol = solveEditorLayout(in);
         EXPECT_EQ(cleanSol.timelinePresentation, SurfacePresentation::Hidden);
         EXPECT_TRUE(cleanSol.timelineRect.empty());
         EXPECT_FALSE(cleanSol.showVirtualCameraRig);
+    }
+    {
+        auto const        dm = makeMetrics(1280.0f, 720.0f, 2.0f, playback::ports::InputMode::Touch);
+        EditorLayoutInput in{};
+        in.displayMetrics = dm;
+        in.uiMetrics      = buildUiMetrics(dm);
+        in.multiTrackOpen = true;
+
+        auto const sol = solveEditorLayout(in);
+        EXPECT_EQ(sol.layoutClass, LayoutClass::Compact);
+        EXPECT_EQ(sol.timelinePresentation, SurfacePresentation::BottomSheet);
+        EXPECT_TRUE(sol.showOverviewMinimap);
+        EXPECT_TRUE(sol.hideNativeMovementControls);
+        EXPECT_NEAR(sol.timelineRect.y, 336.0f, 1e-2f);
+        EXPECT_NEAR(sol.timelineRect.h, 360.0f, 1e-2f);
     }
 }
 
@@ -411,6 +462,22 @@ TEST(AdaptiveUiCoreTest, BlendsColorsAndResolvesThemeSpecDimensionsAndShapes) {
     EXPECT_EQ(Rgba8::blendOver(red, blue, 1.0f).r, 255u);
 
     ColorScheme const scheme = obsidianDarkColorScheme();
+    EXPECT_EQ(scheme.primary, (Rgba8{0x25, 0x63, 0xeb, 0xff}));
+    EXPECT_EQ(scheme.onPrimary, (Rgba8{0xf8, 0xfa, 0xfc, 0xff}));
+    EXPECT_EQ(scheme.primaryContainer, (Rgba8{0x1d, 0x3b, 0x6e, 0xff}));
+    EXPECT_EQ(scheme.onPrimaryContainer, (Rgba8{0xdb, 0xea, 0xfe, 0xff}));
+    EXPECT_EQ(scheme.secondary, (Rgba8{0x60, 0xa5, 0xfa, 0xff}));
+    EXPECT_EQ(scheme.onSecondary, (Rgba8{0x0d, 0x0f, 0x13, 0xff}));
+    EXPECT_EQ(scheme.warningContainer, (Rgba8{0x3d, 0x29, 0x0e, 0xff}));
+    EXPECT_EQ(scheme.onWarningContainer, (Rgba8{0xf6, 0xc1, 0x67, 0xff}));
+    EXPECT_EQ(scheme.success, (Rgba8{0x66, 0xc8, 0x7a, 0xff}));
+    EXPECT_EQ(scheme.onSuccess, (Rgba8{0x0d, 0x0f, 0x13, 0xff}));
+    EXPECT_EQ(scheme.playheadWhite, (Rgba8{0xf8, 0xfa, 0xfc, 0xff}));
+    EXPECT_EQ(scheme.selectionGold, (Rgba8{0xff, 0xd2, 0x3c, 0xff}));
+    EXPECT_EQ(scheme.exportRangeGold, (Rgba8{0xf2, 0xb6, 0x32, 0xff}));
+    EXPECT_EQ(scheme.gapWarningAmber, (Rgba8{0xf5, 0x9e, 0x0b, 0xff}));
+    EXPECT_EQ(scheme.cameraTrackBlue, (Rgba8{0x3b, 0x82, 0xf6, 0xff}));
+    EXPECT_EQ(scheme.audioTrackEmerald, (Rgba8{0x34, 0xd3, 0x99, 0xff}));
     EXPECT_EQ(scheme.surfaceColor(SurfaceRole::Lowest).toAbgr32(), scheme.surfaceContainerLowest.toAbgr32());
     EXPECT_EQ(scheme.surfaceColor(SurfaceRole::Highest).toAbgr32(), scheme.surfaceContainerHighest.toAbgr32());
     EXPECT_NE(

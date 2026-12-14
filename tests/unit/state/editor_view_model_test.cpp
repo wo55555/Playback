@@ -312,18 +312,33 @@ TEST_F(EditorViewModelTest, DispatchesExportPresetAndInspectorFocusRequests) {
     vm_.initialize();
     vm_.syncDomainState(makeDomainState("replays/test.playback"), 0.0f);
 
-    vm_.dispatch(actions::OpenExportDialog{});
-    EXPECT_EQ(vm_.uiState().inspectorPage, InspectorPage::Export);
+    auto const initialPage = vm_.uiState().inspectorPage;
+    vm_.dispatch(actions::SetInspectorDrawerOpen{true});
     EXPECT_TRUE(vm_.uiState().inspectorDrawerOpen);
+
+    vm_.dispatch(actions::OpenExportDialog{});
+    EXPECT_EQ(vm_.uiState().activeModal, EditorModal::Export);
+    EXPECT_FALSE(vm_.uiState().inspectorDrawerOpen);
+    EXPECT_EQ(vm_.uiState().inspectorPage, initialPage);
     EXPECT_EQ(vm_.uiState().exportPresetRequest.kind, ExportPresetRequest::Kind::Default);
     EXPECT_EQ(vm_.uiState().exportPresetRequest.seq, 1ULL);
 
+    vm_.dispatch(actions::CloseActiveModal{});
+    vm_.dispatch(actions::SetInspectorDrawerOpen{true});
     vm_.dispatch(actions::OpenExportSingleClip{"clip_0"});
+    EXPECT_EQ(vm_.uiState().activeModal, EditorModal::Export);
+    EXPECT_FALSE(vm_.uiState().inspectorDrawerOpen);
+    EXPECT_EQ(vm_.uiState().inspectorPage, initialPage);
     EXPECT_EQ(vm_.uiState().exportPresetRequest.kind, ExportPresetRequest::Kind::SingleClip);
     EXPECT_EQ(vm_.uiState().exportPresetRequest.targetId, "clip_0");
     EXPECT_EQ(vm_.uiState().exportPresetRequest.seq, 2ULL);
 
+    vm_.dispatch(actions::CloseActiveModal{});
+    vm_.dispatch(actions::SetInspectorDrawerOpen{true});
     vm_.dispatch(actions::OpenExportScene{"scene_2"});
+    EXPECT_EQ(vm_.uiState().activeModal, EditorModal::Export);
+    EXPECT_FALSE(vm_.uiState().inspectorDrawerOpen);
+    EXPECT_EQ(vm_.uiState().inspectorPage, initialPage);
     EXPECT_EQ(vm_.uiState().exportPresetRequest.kind, ExportPresetRequest::Kind::Scene);
     EXPECT_EQ(vm_.uiState().exportPresetRequest.targetId, "scene_2");
     EXPECT_EQ(vm_.uiState().exportPresetRequest.seq, 3ULL);
@@ -541,6 +556,97 @@ TEST_F(EditorViewModelTest, DelegatesSyncAndAsyncWorldPickingAndHandlesNullPicke
     EXPECT_FALSE(vm_.pickBlock({0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, 10.0f).has_value());
     EXPECT_EQ(vm_.requestBlockPick({0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, 10.0f), 0ULL);
     EXPECT_EQ(vm_.pollBlockPick(42).state, BlockPickState::Idle);
+}
+
+TEST_F(EditorViewModelTest, DispatchesSettingsAndCompactMenuModalsAndClosesActiveModal) {
+    vm_.initialize();
+    vm_.syncDomainState(makeDomainState("replays/test.playback"), 0.0f);
+
+    vm_.dispatch(actions::SetInspectorDrawerOpen{true});
+    EXPECT_TRUE(vm_.uiState().inspectorDrawerOpen);
+
+    vm_.dispatch(actions::OpenSettingsModal{});
+    EXPECT_EQ(vm_.uiState().activeModal, EditorModal::Settings);
+    EXPECT_FALSE(vm_.uiState().inspectorDrawerOpen);
+
+    vm_.dispatch(actions::OpenCompactMenu{});
+    EXPECT_EQ(vm_.uiState().activeModal, EditorModal::CompactMenu);
+
+    vm_.dispatch(actions::CloseActiveModal{});
+    EXPECT_EQ(vm_.uiState().activeModal, EditorModal::None);
+}
+
+TEST_F(EditorViewModelTest, ManagesTickInputDraftConfirmClampSwapAndCancel) {
+    vm_.initialize();
+    vm_.syncDomainState(makeDomainState("replays/test.playback", 50), 0.0f);
+
+    // Playhead tick input clamps out-of-range draft and emits Seek on confirm.
+    vm_.dispatch(actions::OpenTickInput{TickInputTarget::Playhead, 50, 0, 200});
+    EXPECT_TRUE(vm_.uiState().tickInput.open);
+    EXPECT_EQ(vm_.uiState().tickInput.target, TickInputTarget::Playhead);
+    EXPECT_EQ(vm_.uiState().tickInput.draftTick, 50);
+
+    vm_.dispatch(actions::UpdateTickInputDraft{999});
+    EXPECT_EQ(vm_.uiState().tickInput.draftTick, 999);
+    vm_.dispatch(actions::ConfirmTickInput{});
+    EXPECT_FALSE(vm_.uiState().tickInput.open);
+    ASSERT_FALSE(emitted_domain_.empty());
+    EXPECT_EQ(emitted_domain_.back().type, EditorActionType::Seek);
+    EXPECT_EQ(emitted_domain_.back().tick, 200);
+
+    // Cancel restores originTick and closes without emitting domain Seek.
+    std::size_t const domainBeforeCancel = emitted_domain_.size();
+    vm_.dispatch(actions::OpenTickInput{TickInputTarget::Playhead, 60, 0, 200});
+    vm_.dispatch(actions::UpdateTickInputDraft{120});
+    vm_.dispatch(actions::CancelTickInput{});
+    EXPECT_FALSE(vm_.uiState().tickInput.open);
+    EXPECT_EQ(vm_.uiState().tickInput.draftTick, 60);
+    EXPECT_EQ(emitted_domain_.size(), domainBeforeCancel);
+
+    // ExportIn / ExportOut swap automatically when reversed and clamp to bounds.
+    vm_.dispatch(actions::SetExportRange{40, 120});
+    vm_.dispatch(actions::OpenTickInput{TickInputTarget::ExportIn, 40, 0, 200});
+    vm_.dispatch(actions::UpdateTickInputDraft{150});
+    vm_.dispatch(actions::ConfirmTickInput{});
+    EXPECT_EQ(vm_.uiState().exportUi.startTick, std::optional<int>{120});
+    EXPECT_EQ(vm_.uiState().exportUi.endTick, std::optional<int>{150});
+
+    vm_.dispatch(actions::OpenTickInput{TickInputTarget::ExportOut, 150, 0, 200});
+    vm_.dispatch(actions::UpdateTickInputDraft{-25});
+    vm_.dispatch(actions::ConfirmTickInput{});
+    EXPECT_EQ(vm_.uiState().exportUi.startTick, std::optional<int>{0});
+    EXPECT_EQ(vm_.uiState().exportUi.endTick, std::optional<int>{120});
+}
+
+TEST_F(EditorViewModelTest, SnapshotsLastCompletedExportAndOpensReceiptModalOnCompletion) {
+    vm_.initialize();
+    EditorState running                     = makeDomainState("replays/test.playback", 50);
+    running.exportStatus.state              = ExportState::Running;
+    running.exportStatus.requestedStartTick = 10;
+    running.exportStatus.requestedEndTick   = 180;
+    running.exportStatus.effectiveStartTick = 15;
+    running.exportStatus.effectiveEndTick   = 180;
+    running.exportStatus.outputWidth        = 1920;
+    running.exportStatus.outputHeight       = 1080;
+    vm_.syncDomainState(running, 0.016f);
+    EXPECT_EQ(vm_.uiState().mode, EditorWorkspaceMode::Render);
+    EXPECT_FALSE(vm_.uiState().exportUi.hasLastCompletedExport);
+
+    EditorState completed                 = running;
+    completed.exportStatus.state          = ExportState::Completed;
+    completed.exportStatus.outputBytes    = 4096;
+    completed.exportStatus.elapsedSeconds = 2.5;
+    vm_.syncDomainState(completed, 0.016f);
+
+    EXPECT_EQ(vm_.uiState().mode, EditorWorkspaceMode::Edit);
+    EXPECT_TRUE(vm_.uiState().exportUi.hasLastCompletedExport);
+    EXPECT_EQ(vm_.uiState().exportUi.lastCompletedExport.state, ExportState::Completed);
+    EXPECT_EQ(vm_.uiState().exportUi.lastCompletedExport.outputBytes, 4096u);
+    EXPECT_DOUBLE_EQ(vm_.uiState().exportUi.lastCompletedExport.elapsedSeconds, 2.5);
+    EXPECT_EQ(vm_.uiState().exportUi.lastCompletedExport.requestedStartTick, 10);
+    EXPECT_EQ(vm_.uiState().exportUi.lastCompletedExport.effectiveStartTick, 15);
+    EXPECT_EQ(vm_.uiState().activeModal, EditorModal::ExportReceipt);
+    EXPECT_FALSE(vm_.uiState().inspectorDrawerOpen);
 }
 
 } // namespace

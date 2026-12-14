@@ -2,22 +2,77 @@
 
 #include "ExportPlanCompiler.h"
 
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <filesystem>
 #include <mutex>
+#include <system_error>
 #include <utility>
 
 namespace playback::exporting {
 
+namespace {
+
+bool hasPngExtension(std::filesystem::path const& path) {
+    auto const ext = path.extension().u8string();
+    if (ext.size() != 4) return false;
+    auto const lower = [](char8_t ch) { return std::tolower(static_cast<unsigned char>(ch)); };
+    return ext[0] == u8'.' && lower(ext[1]) == 'p' && lower(ext[2]) == 'n' && lower(ext[3]) == 'g';
+}
+
+uint64_t measureExportedOutputBytes(std::filesystem::path const& outputPath, ExportFormat format) {
+    std::error_code ec;
+    if (format == ExportFormat::PngSequence) {
+        if (!std::filesystem::is_directory(outputPath, ec) || ec) return 0;
+        uint64_t                            totalBytes = 0;
+        std::filesystem::directory_iterator it(outputPath, ec);
+        if (ec) return 0;
+        for (std::filesystem::directory_iterator end; it != end; it.increment(ec)) {
+            if (ec) return 0;
+            std::error_code entryEc;
+            if (!it->is_regular_file(entryEc) || entryEc) continue;
+            if (!hasPngExtension(it->path())) continue;
+            auto const size = it->file_size(entryEc);
+            if (!entryEc) totalBytes += size;
+        }
+        if (ec) return 0;
+        return totalBytes;
+    }
+    if (!std::filesystem::is_regular_file(outputPath, ec) || ec) return 0;
+    auto const size = std::filesystem::file_size(outputPath, ec);
+    return ec ? 0 : size;
+}
+
+} // namespace
+
 struct ExportCoordinator::Impl {
     explicit Impl(ExportCoordinatorPorts injected) : ports(std::move(injected)) {}
 
-    ExportCoordinatorPorts            ports;
-    std::unique_ptr<IFrameWriter>     writer;
-    std::optional<CompiledExportPlan> compiledPlan;
-    std::mutex                        operationMutex;
-    mutable std::mutex                mutex;
-    ExportStatus                      currentStatus;
-    ExportError                       pendingError{ExportError::None};
-    std::string                       pendingMessage;
+    ExportCoordinatorPorts                ports;
+    std::unique_ptr<IFrameWriter>         writer;
+    std::optional<CompiledExportPlan>     compiledPlan;
+    std::mutex                            operationMutex;
+    mutable std::mutex                    mutex;
+    ExportStatus                          currentStatus;
+    ExportError                           pendingError{ExportError::None};
+    std::string                           pendingMessage;
+    std::chrono::steady_clock::time_point startedAt{};
+    std::chrono::steady_clock::time_point pausedAt{};
+    std::chrono::steady_clock::duration   pausedDuration{std::chrono::steady_clock::duration::zero()};
+
+    void finalizeReceiptLocked() {
+        auto const now = std::chrono::steady_clock::now();
+        if (pausedAt != std::chrono::steady_clock::time_point{}) {
+            pausedDuration += now - pausedAt;
+            pausedAt        = {};
+        }
+        if (startedAt != std::chrono::steady_clock::time_point{}) {
+            currentStatus.elapsedSeconds =
+                std::max(0.0, std::chrono::duration<double>(now - startedAt - pausedDuration).count());
+        }
+        currentStatus.outputBytes = measureExportedOutputBytes(currentStatus.outputPath, currentStatus.format);
+    }
 
     void setFailureLocked(ExportError error, std::string message) {
         currentStatus.state   = ExportState::Faulted;
@@ -51,9 +106,14 @@ struct ExportCoordinator::Impl {
             writer->requestCancel();
             return;
         }
+        if (currentStatus.state == ExportState::Completed) {
+            currentStatus.outputBytes = measureExportedOutputBytes(currentStatus.outputPath, currentStatus.format);
+            return;
+        }
         if (currentStatus.state == ExportState::Finalizing && writerStatus.state == FrameWriterState::Completed) {
             currentStatus.state = ExportState::Completed;
             currentStatus.error = ExportError::None;
+            finalizeReceiptLocked();
             return;
         }
         if (currentStatus.state != ExportState::Cancelling) return;
@@ -61,6 +121,7 @@ struct ExportCoordinator::Impl {
         if (writerStatus.state == FrameWriterState::Completed) {
             currentStatus.state = ExportState::Completed;
             currentStatus.error = ExportError::None;
+            finalizeReceiptLocked();
         } else if (writerStatus.state == FrameWriterState::Cancelled) {
             if (pendingError != ExportError::None) {
                 setFailureLocked(pendingError, pendingMessage);
@@ -95,6 +156,9 @@ bool ExportCoordinator::start(ExportSettings settings, state::editing::model::Ed
         mImpl->compiledPlan.reset();
         mImpl->pendingError = ExportError::None;
         mImpl->pendingMessage.clear();
+        mImpl->startedAt            = {};
+        mImpl->pausedAt             = {};
+        mImpl->pausedDuration       = std::chrono::steady_clock::duration::zero();
         mImpl->currentStatus        = {};
         mImpl->currentStatus.state  = ExportState::Preparing;
         mImpl->currentStatus.format = exportFormatForContainer(settings.container);
@@ -130,12 +194,24 @@ bool ExportCoordinator::start(ExportSettings settings, state::editing::model::Ed
 
     {
         std::scoped_lock lock(mImpl->mutex);
-        mImpl->compiledPlan              = std::move(compiled.plan);
-        mImpl->writer                    = std::move(writer);
-        mImpl->currentStatus.state       = ExportState::Running;
-        mImpl->currentStatus.format      = mImpl->compiledPlan->settings.format;
-        mImpl->currentStatus.outputPath  = mImpl->compiledPlan->outputPath;
-        mImpl->currentStatus.totalFrames = mImpl->compiledPlan->frameCount;
+        mImpl->compiledPlan                     = std::move(compiled.plan);
+        mImpl->writer                           = std::move(writer);
+        mImpl->startedAt                        = std::chrono::steady_clock::now();
+        mImpl->pausedAt                         = {};
+        mImpl->pausedDuration                   = std::chrono::steady_clock::duration::zero();
+        mImpl->currentStatus.state              = ExportState::Running;
+        mImpl->currentStatus.format             = mImpl->compiledPlan->settings.format;
+        mImpl->currentStatus.outputPath         = mImpl->compiledPlan->outputPath;
+        mImpl->currentStatus.totalFrames        = mImpl->compiledPlan->frameCount;
+        mImpl->currentStatus.requestedStartTick = mImpl->compiledPlan->requestedStartTick;
+        mImpl->currentStatus.requestedEndTick   = mImpl->compiledPlan->requestedEndTick;
+        mImpl->currentStatus.effectiveStartTick = mImpl->compiledPlan->effectiveStartTick;
+        mImpl->currentStatus.effectiveEndTick   = mImpl->compiledPlan->effectiveEndTick;
+        mImpl->currentStatus.outputWidth        = mImpl->compiledPlan->settings.resolutionX;
+        mImpl->currentStatus.outputHeight       = mImpl->compiledPlan->settings.resolutionY;
+        mImpl->currentStatus.outputFrameRate    = mImpl->compiledPlan->settings.frameRate;
+        mImpl->currentStatus.outputContainer    = mImpl->compiledPlan->settings.container;
+        mImpl->currentStatus.outputCodec        = mImpl->compiledPlan->settings.videoCodec;
     }
     return true;
 }
@@ -260,6 +336,7 @@ bool ExportCoordinator::pause() {
     mImpl->refreshWriterStatusLocked();
     if (!canPauseExport(mImpl->currentStatus.state) || !mImpl->writer) return false;
     mImpl->currentStatus.state = ExportState::Paused;
+    mImpl->pausedAt            = std::chrono::steady_clock::now();
     return true;
 }
 
@@ -268,6 +345,10 @@ bool ExportCoordinator::resume() {
     std::scoped_lock lock(mImpl->mutex);
     mImpl->refreshWriterStatusLocked();
     if (!canResumeExport(mImpl->currentStatus.state)) return false;
+    if (mImpl->pausedAt != std::chrono::steady_clock::time_point{}) {
+        mImpl->pausedDuration += std::chrono::steady_clock::now() - mImpl->pausedAt;
+        mImpl->pausedAt        = {};
+    }
     mImpl->currentStatus.state = ExportState::Running;
     return true;
 }
@@ -281,7 +362,10 @@ void ExportCoordinator::reset() {
         mImpl->compiledPlan.reset();
         mImpl->pendingError = ExportError::None;
         mImpl->pendingMessage.clear();
-        mImpl->currentStatus = {};
+        mImpl->startedAt      = {};
+        mImpl->pausedAt       = {};
+        mImpl->pausedDuration = std::chrono::steady_clock::duration::zero();
+        mImpl->currentStatus  = {};
     }
     if (writer) {
         writer->requestCancel();

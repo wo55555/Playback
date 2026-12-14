@@ -1,6 +1,7 @@
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/GestureRecognizer.h"
 #include "playback/core/ui/InputModeTracker.h"
+#include "playback/core/ui/PointerOwnership.h"
 #include "playback/core/ui/TouchDisambiguator.h"
 #include "playback/core/ui/UiMetrics.h"
 
@@ -949,6 +950,34 @@ TEST(EditorInputStateTest, TracksVisibilityCaptureAndExportMouseBlocking) {
 
     (void)playback::exporting::setExportActivityActive(true);
     EXPECT_FALSE(playback::editor::input::shouldMCBEConsumeMouse());
+}
+
+TEST(TouchAndInputCoreTest, RoutesTouchWithPassthroughExclusionRectsOverConsumeAllOverlay) {
+    TouchPointerTracker      tracker;
+    std::vector<RectF> const overlayRects{
+        RectF{0.0f, 0.0f, 1280.0f, 720.0f}
+    };
+    tracker.setOverlayHitRects(overlayRects, true);
+    tracker.setPassthroughExclusionRects({
+        RectF{528.0f, 0.0f, 224.0f, 96.0f}
+    });
+
+    // Points inside the native top exclusion rect pass through even with consumeAll = true.
+    EXPECT_TRUE(tracker.isInPassthroughExclusion(640.0f, 48.0f));
+    EXPECT_FALSE(tracker.routeTouch(TouchPointerAction::Down, 1, 640.0f, 48.0f));
+    EXPECT_FALSE(tracker.isCaptured(1));
+    EXPECT_FALSE(tracker.routeTouch(TouchPointerAction::Move, 1, 650.0f, 52.0f));
+    EXPECT_FALSE(tracker.routeTouch(TouchPointerAction::Up, 1, 650.0f, 52.0f));
+    EXPECT_EQ(tracker.capturedCount(), 0u);
+
+    // Points outside the exclusion rect remain captured by the overlay.
+    EXPECT_FALSE(tracker.isInPassthroughExclusion(100.0f, 48.0f));
+    EXPECT_TRUE(tracker.routeTouch(TouchPointerAction::Down, 2, 100.0f, 48.0f));
+    EXPECT_TRUE(tracker.isCaptured(2));
+    EXPECT_TRUE(tracker.routeTouch(TouchPointerAction::Move, 2, 120.0f, 60.0f));
+    EXPECT_TRUE(tracker.routeTouch(TouchPointerAction::Up, 2, 120.0f, 60.0f));
+    EXPECT_FALSE(tracker.isCaptured(2));
+    EXPECT_EQ(tracker.capturedCount(), 0u);
 }
 
 } // namespace

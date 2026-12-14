@@ -3,6 +3,7 @@
 #include "playback/core/ui/CompositionGuides.h"
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/exporting/ExportPageModel.h"
+#include "playback/exporting/ExportTypes.h"
 #include "playback/ports/IPreferencesStore.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/state/EditorState.h"
@@ -28,6 +29,21 @@ enum class TimelineTool : std::uint8_t { Select, BoxSelect, Razor, Pen };
 
 enum class ShortcutKeyframeLensMode : std::uint8_t { FreeCamera, MatchPreview };
 
+enum class EditorModal : std::uint8_t { None, Export, ExportReceipt, Settings, CompactMenu };
+
+enum class TickInputTarget : std::uint8_t { Playhead, ExportIn, ExportOut };
+
+struct TickInputState {
+    bool            open{false};
+    TickInputTarget target{TickInputTarget::Playhead};
+    int             draftTick{0};
+    int             originTick{0};
+    int             minTick{0};
+    int             maxTick{0};
+
+    [[nodiscard]] bool operator==(TickInputState const&) const = default;
+};
+
 struct PreviewAudioUiState {
     bool  muted{false};
     float volume{1.0f};
@@ -41,6 +57,8 @@ struct ExportUiState {
     std::optional<int>         endTick;
     int                        fps{60};
     exporting::ExportReadiness readiness{};
+    bool                       hasLastCompletedExport{false};
+    exporting::ExportStatus    lastCompletedExport{};
 };
 
 struct InspectorFocusRequest {
@@ -113,16 +131,18 @@ struct EditorUiState {
     state::editing::model::SelectionModel                    selection{};
     EditorWorkspaceMode                                      mode{EditorWorkspaceMode::Edit};
     InspectorPage                                            inspectorPage{InspectorPage::Selection};
+    EditorModal                                              activeModal{EditorModal::None};
+    TickInputState                                           tickInput{};
     TimelineTool                                             timelineTool{TimelineTool::Select};
     ShortcutKeyframeLensMode                                 shortcutKeyframeLensMode{ShortcutKeyframeLensMode::FreeCamera};
     bool                                                     viewportMaximized{false};
     bool                                                     cameraPathVisible{true};
-    bool                                                     infoOverlayVisible{true};
+    bool                                                     infoOverlayVisible{false};
     bool                                                     autoPreviewEnabled{true};
     bool                                                     snapEnabled{true};
     core::ui::guides::GuideSet                               compositionGuides{};
-    float                                                    detailsWidthRatio{0.235f};
-    float                                                    timelineHeightRatio{0.26f};
+    float                                                    detailsWidthRatio{0.215f};
+    float                                                    timelineHeightRatio{0.281f};
     float                                                    trackListWidthRatio{0.18f};
     float                                                    timelineZoomScale{1.0f};
     float                                                    timelineHorizontalScroll{0.0f};

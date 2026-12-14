@@ -25,9 +25,10 @@ TEST(PreferencesStoreContractTest, StoreLoadSaveAndHooksContract) {
     IPreferencesStore&   port = store;
 
     auto const defaults = port.loadEditorLayout();
-    EXPECT_NEAR(defaults.detailsWidthRatio, 0.235f, 1e-4f);
-    EXPECT_NEAR(defaults.timelineHeightRatio, 0.26f, 1e-4f);
+    EXPECT_NEAR(defaults.detailsWidthRatio, 0.215f, 1e-4f);
+    EXPECT_NEAR(defaults.timelineHeightRatio, 0.281f, 1e-4f);
     EXPECT_TRUE(defaults.cameraPathVisible);
+    EXPECT_FALSE(defaults.infoOverlayVisible);
     EXPECT_EQ(store.loadEditorLayoutCalls, 1);
 
     EditorLayoutPreferences updated;

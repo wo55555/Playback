@@ -16,11 +16,11 @@ struct TimelineViewPreferences {
 };
 
 struct EditorLayoutPreferences {
-    float                                          detailsWidthRatio{0.235f};
-    float                                          timelineHeightRatio{0.26f};
+    float                                          detailsWidthRatio{0.215f};
+    float                                          timelineHeightRatio{0.281f};
     float                                          videoAspectRatio{16.0f / 9.0f};
     bool                                           cameraPathVisible{true};
-    bool                                           infoOverlayVisible{true};
+    bool                                           infoOverlayVisible{false};
     bool                                           autoPreviewEnabled{true};
     bool                                           compositionGuidesThirds{false};
     bool                                           compositionGuidesCentre{false};

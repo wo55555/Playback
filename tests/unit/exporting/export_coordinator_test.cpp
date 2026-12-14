@@ -5,9 +5,12 @@
 #include "playback/visuals/FrameCaptureTypes.h"
 
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -342,6 +345,72 @@ TEST(ExportCoordinatorTest, ResetClearsPlan) {
     EXPECT_FALSE(coordinator.plan().has_value());
     EXPECT_EQ(countCalls(harness.calls, WriterCall::Kind::RequestCancel), 1);
     EXPECT_EQ(countCalls(harness.calls, WriterCall::Kind::Wait), 1);
+}
+
+TEST(ExportCoordinatorTest, FinishPreservesReceiptMetadataAndMeasuresOutputBytes) {
+    struct TempDirGuard {
+        std::filesystem::path dir;
+        ~TempDirGuard() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    };
+
+    TempDirGuard    guard{std::filesystem::temp_directory_path() / "playback_export_coordinator_receipt_test"};
+    std::error_code ec;
+    std::filesystem::remove_all(guard.dir, ec);
+    std::filesystem::create_directories(guard.dir, ec);
+
+    CoordinatorHarness harness;
+    ExportCoordinator  coordinator(harness.ports());
+
+    auto project                        = makeProject();
+    project.totalTicks                  = 40;
+    project.cameras[0].clips[0].inTick  = 10;
+    project.cameras[0].clips[0].outTick = 35;
+
+    auto settings            = makeSettings();
+    settings.outputDirectory = guard.dir.string();
+    settings.outputName      = "receipt";
+    settings.container       = ExportContainer::PngSequence;
+    settings.videoCodec      = ExportVideoCodec::Png;
+    settings.frameRate       = {60, 1};
+    settings.resolutionX     = 1920;
+    settings.resolutionY     = 1080;
+    settings.rangeMode       = ExportRangeMode::SequenceInOut;
+    settings.startTick       = 5;
+    settings.endTick         = 35;
+
+    ASSERT_TRUE(coordinator.start(settings, project));
+    auto const plan = coordinator.plan();
+    ASSERT_TRUE(plan.has_value());
+
+    std::filesystem::create_directories(plan->outputPath, ec);
+    {
+        std::ofstream dummyPng(plan->outputPath / "frame_0001.png", std::ios::binary);
+        dummyPng << "0123456789abcdef";
+    }
+
+    for (uint64_t index = 0; index < plan->frameCount; ++index) {
+        auto frame = frameForPlan(*plan, index);
+        EXPECT_EQ(coordinator.trySubmit(frame), FrameWriterSubmitResult::Accepted);
+    }
+
+    EXPECT_TRUE(coordinator.finish());
+    auto const st = coordinator.status();
+    EXPECT_EQ(st.state, ExportState::Completed);
+    EXPECT_EQ(st.requestedStartTick, 5);
+    EXPECT_EQ(st.requestedEndTick, 35);
+    EXPECT_EQ(st.effectiveStartTick, 10);
+    EXPECT_EQ(st.effectiveEndTick, 35);
+    EXPECT_EQ(st.outputWidth, 1920u);
+    EXPECT_EQ(st.outputHeight, 1080u);
+    EXPECT_EQ(st.outputFrameRate.numerator, 60);
+    EXPECT_EQ(st.outputFrameRate.denominator, 1);
+    EXPECT_EQ(st.outputContainer, ExportContainer::PngSequence);
+    EXPECT_EQ(st.outputCodec, ExportVideoCodec::Png);
+    EXPECT_GT(st.outputBytes, 0u);
+    EXPECT_GE(st.elapsedSeconds, 0.0);
 }
 
 } // namespace

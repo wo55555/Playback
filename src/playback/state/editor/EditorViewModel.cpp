@@ -85,8 +85,10 @@ void EditorViewModel::initialize() {
 
     mStore.update([&](EditorUiState& s) {
         s.mode                     = EditorWorkspaceMode::Edit;
-        s.detailsWidthRatio        = clampFinite(prefs.detailsWidthRatio, 0.15f, 0.50f, 0.235f);
-        s.timelineHeightRatio      = clampFinite(prefs.timelineHeightRatio, 0.15f, 0.65f, 0.26f);
+        s.activeModal              = EditorModal::None;
+        s.tickInput                = {};
+        s.detailsWidthRatio        = clampFinite(prefs.detailsWidthRatio, 0.15f, 0.50f, 0.215f);
+        s.timelineHeightRatio      = clampFinite(prefs.timelineHeightRatio, 0.15f, 0.65f, 0.281f);
         s.videoAspectRatio         = clampFinite(prefs.videoAspectRatio, 0.25f, 4.0f, 16.0f / 9.0f);
         s.cameraPathVisible        = prefs.cameraPathVisible;
         s.infoOverlayVisible       = prefs.infoOverlayVisible;
@@ -175,6 +177,8 @@ void EditorViewModel::resetSession() {
         s.domain                     = {};
         s.selection.clear();
         s.mode                       = EditorWorkspaceMode::Edit;
+        s.activeModal                = EditorModal::None;
+        s.tickInput                  = {};
         s.viewportMaximized          = false;
         s.inspectorDrawerOpen        = false;
         s.thirdPersonOrbitModeActive = false;
@@ -198,6 +202,9 @@ void EditorViewModel::syncDomainState(state::EditorState const& domain, float dt
     if (nextMode == EditorWorkspaceMode::Render) {
         mFeedback.clearToast();
     }
+
+    bool const exportJustCompleted =
+        exporting::isExportActive(mLastExportState) && domain.exportStatus.state == exporting::ExportState::Completed;
 
     if (domain.exportStatus.state == exporting::ExportState::Faulted
         && mLastExportState != exporting::ExportState::Faulted) {
@@ -225,6 +232,16 @@ void EditorViewModel::syncDomainState(state::EditorState const& domain, float dt
     mStore.update([&](EditorUiState& s) {
         s.domain = domain;
         s.mode   = nextMode;
+        if (nextMode == EditorWorkspaceMode::Render) {
+            s.activeModal    = EditorModal::None;
+            s.tickInput.open = false;
+        } else if (exportJustCompleted) {
+            s.exportUi.hasLastCompletedExport = true;
+            s.exportUi.lastCompletedExport    = domain.exportStatus;
+            s.activeModal                     = EditorModal::ExportReceipt;
+            s.inspectorDrawerOpen             = false;
+            s.tickInput.open                  = false;
+        }
         s.thirdPersonOrbitModeActive =
             domain.editorVisible && domain.followingRecordedPlayer && domain.followThirdPerson
             && (nextMode == EditorWorkspaceMode::Edit);
@@ -279,18 +296,43 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
             return true;
         };
 
+        auto applySeekTo = [&](int tick) {
+            emitTimelineIntent(TimelineIntent::Kind::SeekTo, tick);
+            if (!mTimelineActionHandler) {
+                state::EditorAction domainAct{state::EditorActionType::Seek};
+                domainAct.tick      = clampTick(tick, s.domain.totalTicks);
+                pendingDomainAction = std::move(domainAct);
+            }
+            return true;
+        };
+
+        auto applySetExportRange = [&](std::optional<int> startTick, std::optional<int> endTick) {
+            bool const changed   = (s.exportUi.startTick != startTick) || (s.exportUi.endTick != endTick);
+            s.exportUi.startTick = startTick;
+            s.exportUi.endTick   = endTick;
+            if (mCallbacks.onExportRangeChanged) {
+                notifyExportRange = true;
+                exportRangeStart  = startTick;
+                exportRangeEnd    = endTick;
+            } else {
+                pendingDomainAction = makeExportRangeDomainAction(startTick, endTick);
+            }
+            return changed;
+        };
+
+        auto openModal = [&](EditorModal modal) {
+            bool const changed = (s.activeModal != modal) || s.inspectorDrawerOpen || s.tickInput.open;
+            if (!changed) return false;
+            s.activeModal         = modal;
+            s.inspectorDrawerOpen = false;
+            s.tickInput.open      = false;
+            return true;
+        };
+
         return std::visit(
             Overloaded{
                 // Playback & Domain
-                [&](actions::SeekTo const& act) {
-                    emitTimelineIntent(TimelineIntent::Kind::SeekTo, act.tick);
-                    if (!mTimelineActionHandler) {
-                        state::EditorAction domainAct{state::EditorActionType::Seek};
-                        domainAct.tick      = clampTick(act.tick, s.domain.totalTicks);
-                        pendingDomainAction = std::move(domainAct);
-                    }
-                    return true;
-                },
+                [&](actions::SeekTo const& act) { return applySeekTo(act.tick); },
                 [&](actions::SeekRelative const& act) {
                     emitTimelineIntent(TimelineIntent::Kind::SeekRelative, act.tickDelta);
                     if (!mTimelineActionHandler) {
@@ -465,16 +507,78 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     return true;
                 },
 
+                // Modals & Native Tick Input
+                [&](actions::OpenSettingsModal const&) { return openModal(EditorModal::Settings); },
+                [&](actions::OpenExportReceiptModal const&) { return openModal(EditorModal::ExportReceipt); },
+                [&](actions::OpenCompactMenu const&) { return openModal(EditorModal::CompactMenu); },
+                [&](actions::CloseActiveModal const&) {
+                    if (s.activeModal == EditorModal::None) return false;
+                    s.activeModal = EditorModal::None;
+                    return true;
+                },
+                [&](actions::OpenTickInput const& act) {
+                    int const            minTick = std::min(act.minTick, act.maxTick);
+                    int const            maxTick = std::max(act.minTick, act.maxTick);
+                    int const            clamped = std::clamp(act.currentTick, minTick, maxTick);
+                    TickInputState const next{true, act.target, clamped, clamped, minTick, maxTick};
+                    if (s.tickInput == next) return false;
+                    s.tickInput = next;
+                    return true;
+                },
+                [&](actions::UpdateTickInputDraft const& act) {
+                    if (!s.tickInput.open || s.tickInput.draftTick == act.draftTick) return false;
+                    s.tickInput.draftTick = act.draftTick;
+                    return true;
+                },
+                [&](actions::ConfirmTickInput const&) {
+                    if (!s.tickInput.open) return false;
+                    int const             minTick = std::min(s.tickInput.minTick, s.tickInput.maxTick);
+                    int const             maxTick = std::max(s.tickInput.minTick, s.tickInput.maxTick);
+                    int const             clamped = std::clamp(s.tickInput.draftTick, minTick, maxTick);
+                    TickInputTarget const target  = s.tickInput.target;
+                    s.tickInput.open              = false;
+                    if (target == TickInputTarget::Playhead) {
+                        return applySeekTo(clamped);
+                    }
+                    int inTick  = std::clamp(s.exportUi.startTick.value_or(minTick), minTick, maxTick);
+                    int outTick = std::clamp(s.exportUi.endTick.value_or(maxTick), minTick, maxTick);
+                    if (target == TickInputTarget::ExportIn) {
+                        inTick = clamped;
+                    } else {
+                        outTick = clamped;
+                    }
+                    if (inTick > outTick) {
+                        std::swap(inTick, outTick);
+                    }
+                    if (inTick == outTick && maxTick > minTick) {
+                        if (outTick < maxTick) {
+                            outTick = inTick + 1;
+                        } else {
+                            inTick = outTick - 1;
+                        }
+                    }
+                    applySetExportRange(inTick, outTick);
+                    return true;
+                },
+                [&](actions::CancelTickInput const&) {
+                    if (!s.tickInput.open) return false;
+                    s.tickInput.open      = false;
+                    s.tickInput.draftTick = s.tickInput.originTick;
+                    return true;
+                },
+
                 // Export & Range
                 [&](actions::OpenExportDialog const&) {
-                    s.inspectorPage       = InspectorPage::Export;
-                    s.inspectorDrawerOpen = true;
+                    s.activeModal         = EditorModal::Export;
+                    s.inspectorDrawerOpen = false;
+                    s.tickInput.open      = false;
                     s.exportPresetRequest = ExportPresetRequest{++mExportPresetSeq, ExportPresetRequest::Kind::Default, {}};
                     return true;
                 },
                 [&](actions::OpenExportSingleClip const& act) {
-                    s.inspectorPage       = InspectorPage::Export;
-                    s.inspectorDrawerOpen = true;
+                    s.activeModal         = EditorModal::Export;
+                    s.inspectorDrawerOpen = false;
+                    s.tickInput.open      = false;
                     s.exportPresetRequest = ExportPresetRequest{
                         ++mExportPresetSeq,
                         ExportPresetRequest::Kind::SingleClip,
@@ -483,8 +587,9 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     return true;
                 },
                 [&](actions::OpenExportScene const& act) {
-                    s.inspectorPage       = InspectorPage::Export;
-                    s.inspectorDrawerOpen = true;
+                    s.activeModal         = EditorModal::Export;
+                    s.inspectorDrawerOpen = false;
+                    s.tickInput.open      = false;
                     s.exportPresetRequest = ExportPresetRequest{
                         ++mExportPresetSeq,
                         ExportPresetRequest::Kind::Scene,
@@ -492,19 +597,7 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     };
                     return true;
                 },
-                [&](actions::SetExportRange const& act) {
-                    bool const changed  = (s.exportUi.startTick != act.startTick) || (s.exportUi.endTick != act.endTick);
-                    s.exportUi.startTick = act.startTick;
-                    s.exportUi.endTick   = act.endTick;
-                    if (mCallbacks.onExportRangeChanged) {
-                        notifyExportRange = true;
-                        exportRangeStart  = act.startTick;
-                        exportRangeEnd    = act.endTick;
-                    } else {
-                        pendingDomainAction = makeExportRangeDomainAction(act.startTick, act.endTick);
-                    }
-                    return changed;
-                },
+                [&](actions::SetExportRange const& act) { return applySetExportRange(act.startTick, act.endTick); },
                 [&](actions::MarkExportPoint const& act) {
                     if (mCallbacks.onMarkExportPoint) {
                         markExportArg = std::make_pair(act.isStart, act.tick);
@@ -618,7 +711,9 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                 },
 
                 // Timeline & Clips & Selection
-                [&](actions::DeleteSelection const&) { return emitTimelineIntent(TimelineIntent::Kind::DeleteSelection); },
+                [&](actions::DeleteSelection const&) {
+                    return emitTimelineIntent(TimelineIntent::Kind::DeleteSelection);
+                },
                 [&](actions::AddKeyframeAtPlayhead const&) {
                     return emitTimelineIntent(TimelineIntent::Kind::AddKeyframeAtPlayhead);
                 },
@@ -629,7 +724,9 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     return emitTimelineIntent(TimelineIntent::Kind::SelectAllKeyframes);
                 },
                 [&](actions::CopySelection const&) { return emitTimelineIntent(TimelineIntent::Kind::CopySelection); },
-                [&](actions::PasteAtPlayhead const&) { return emitTimelineIntent(TimelineIntent::Kind::PasteAtPlayhead); },
+                [&](actions::PasteAtPlayhead const&) {
+                    return emitTimelineIntent(TimelineIntent::Kind::PasteAtPlayhead);
+                },
                 [&](actions::AddMarkerAtPlayhead const&) {
                     emitTimelineIntent(TimelineIntent::Kind::AddMarkerAtPlayhead);
                     if (!mTimelineActionHandler) {

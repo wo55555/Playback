@@ -64,8 +64,10 @@ struct EditorLayoutInput {
     bool                       multiTrackOpen{false};
     bool                       jogWheelOpen{false};
     bool                       focusCleanMode{false};
-    float                      inspectorWidthRatio{0.235f};
-    float                      timelineHeightRatio{0.26f};
+    bool                       modalOpen{false};
+    bool                       tickInputOpen{false};
+    float                      inspectorWidthRatio{0.215f};
+    float                      timelineHeightRatio{0.281f};
     float                      targetAspectRatio{16.0f / 9.0f};
     float                      hysteresisDp{20.0f};
 };
@@ -75,6 +77,7 @@ struct EditorLayoutSolution {
     RectF               safeRect{};
     RectF               topChromeRect{};
     RectF               viewportRect{};
+    RectF               transportBarRect{};
     RectF               framing16x9Rect{};
     RectF               inspectorRailRect{};
     RectF               inspectorRect{};
@@ -82,14 +85,16 @@ struct EditorLayoutSolution {
     RectF               contextStripRect{};
     RectF               statusBarRect{};
     RectF               jogWheelRect{};
+    RectF               nativeTopExclusionRect{};
     SurfacePresentation inspectorPresentation{SurfacePresentation::Hidden};
     SurfacePresentation timelinePresentation{SurfacePresentation::Hidden};
     bool                showMenuBar{true};
-    bool                showStatusBar{true};
-    bool                showInspectorRail{true};
+    bool                showStatusBar{false};
+    bool                showInspectorRail{false};
     bool                showOverviewMinimap{true};
     bool                useFixedCenterPlayhead{false};
     bool                showVirtualCameraRig{false};
+    bool                hideNativeMovementControls{false};
     int                 timelineTrackLimit{0};
 };
 

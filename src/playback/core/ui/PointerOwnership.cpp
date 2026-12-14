@@ -101,6 +101,19 @@ void TouchPointerTracker::setOverlayHitRects(std::span<RectF const> rects, bool 
     mOverlayConsumeAll = consumeAll;
 }
 
+void TouchPointerTracker::setPassthroughExclusionRects(std::vector<RectF> rects) {
+    mPassthroughExclusionRects = std::move(rects);
+}
+
+bool TouchPointerTracker::isInPassthroughExclusion(float x, float y) const noexcept {
+    for (RectF const& rect : mPassthroughExclusionRects) {
+        if (rect.contains(x, y)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool TouchPointerTracker::hitTestOverlay(float x, float y) const noexcept {
     for (RectF const& rect : mOverlayHitRects) {
         if (rect.contains(x, y)) {
@@ -114,6 +127,10 @@ bool TouchPointerTracker::routeTouch(TouchPointerAction action, int pointerId, f
     switch (action) {
     case TouchPointerAction::Down:
     case TouchPointerAction::PointerDown:
+        if (isInPassthroughExclusion(x, y)) {
+            (void)eraseCaptured(pointerId);
+            return false;
+        }
         if (mOverlayConsumeAll || hitTestOverlay(x, y)) {
             capturePointer(pointerId);
             return true;
