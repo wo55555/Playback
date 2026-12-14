@@ -813,6 +813,8 @@ void DetailsPanel::drawOverview(EditorFrameContext const& ctx) {
     property::endDangerFooter();
 }
 
+void DetailsPanel::drawSettingsBody(EditorFrameContext const& ctx) { drawSettingsPage(ctx); }
+
 void DetailsPanel::drawSettingsPage(EditorFrameContext const& ctx) {
     property::InspectorHeaderOptions headerOpts{};
     property::beginInspector(

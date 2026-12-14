@@ -166,7 +166,12 @@
                 "upgradeMode": "升版本（原生升级）",
                 "downgradeMode": "降版本（跳过不兼容项）",
                 "incompatibleMode": "不兼容"
-            }
+            },
+            "sortAndFilter": "排序与筛选",
+            "more": "更多",
+            "newFileName": "新文件名",
+            "renameDuplicateError": "已存在同名回放文件",
+            "renameEmptyError": "回放名称不能为空"
         },
         "refactorEditor": {
             "menu": {
@@ -202,7 +207,9 @@
                 "copy": "复制关键帧",
                 "paste": "在播放头处粘贴关键帧",
                 "maximizeViewport": "最大化视口",
-                "shortcuts": "快捷键"
+                "shortcuts": "快捷键",
+                "settingsEllipsis": "设置…",
+                "exportEllipsis": "导出…"
             },
             "common": {
                 "ok": "确定",
@@ -583,7 +590,36 @@
                 "disabledRangeScenes": "按场景导出时只使用启用的片段。选择“当前场景”可使用其他范围。",
                 "disabledSingleClipNone": "时间线上没有片段。请先添加片段。",
                 "disabledSsaaTooLarge": "渲染尺寸会超出上限。可降低分辨率或选择更小的倍数。",
-                "disabledBitrateLossless": "FLAC 为无损编码，没有码率。改用 AAC 或 Opus 可设置码率。"
+                "disabledBitrateLossless": "FLAC 为无损编码，没有码率。改用 AAC 或 Opus 可设置码率。",
+                "requestedRange": "请求",
+                "effectiveRange": "实际",
+                "coverageComplete": "相机片段完整覆盖请求区间",
+                "coverageLeadingGap": "片头少 {} 刻，首个相机片段从 {} 开始",
+                "coverageTrailingGap": "片尾少 {} 刻，最后相机片段止于 {}",
+                "coverageMultiGap": "请求区间有 {} 刻无相机覆盖（实际 {}–{}）",
+                "coverageEmpty": "没有可导出的区间，请检查入点和出点。",
+                "summaryComplete": "范围完整 · {} 帧 · {} 个文件",
+                "summaryGapShort": "少 {} 刻 · 实际 {}–{} 刻",
+                "adjustClip": "调整片段",
+                "startEffectiveRange": "按 {}–{} 导出",
+                "recentResult": "最近导出结果",
+                "receiptTitleFile": "已导出 {} 个文件",
+                "receiptTitlePng": "已导出 PNG 序列",
+                "receiptRange": "实际区间",
+                "receiptFrames": "帧数",
+                "receiptVideo": "视频",
+                "receiptFormat": "格式",
+                "receiptSize": "大小",
+                "receiptElapsed": "耗时",
+                "receiptUnknown": "待统计",
+                "backToEditor": "返回编辑",
+                "copyPath": "复制路径",
+                "copiedPath": "已复制路径",
+                "locateFile": "定位文件",
+                "openLocation": "打开位置",
+                "moreParams": "更多参数",
+                "takeCurrent": "取当前",
+                "jumpTo": "跳到"
             },
             "shortcuts": {
                 "title": "快捷键",
@@ -845,7 +881,13 @@
                 "shortcutKeyframeLens": "快捷键关键帧默认镜头",
                 "shortcutKeyframeLensFree": "默认自由视角",
                 "shortcutKeyframeLensMatchPreview": "优先预览人称",
-                "shortcutKeyframeLensHint": "选择使用快捷键（K）添加关键帧时，是默认添加自由镜头，还是优先应用当前预览的镜头人称（第一/第三人称/自由）。"
+                "shortcutKeyframeLensHint": "选择使用快捷键（K）添加关键帧时，是默认添加自由镜头，还是优先应用当前预览的镜头人称（第一/第三人称/自由）。",
+                "writeTarget": "写入目标：{}",
+                "keyframeTick": "关键帧所在刻",
+                "clipJumpStart": "跳到起刻",
+                "clipJumpEnd": "跳到止刻",
+                "clipSetStart": "设为当前刻",
+                "clipSetEnd": "设为当前刻"
             },
             "defaults": {
                 "camera": "相机 {}",
@@ -1260,6 +1302,25 @@
                 "tooltipDowngrade": "模式：降版本（不兼容内容已安全跳过）",
                 "tooltipBreakdown": "已跳过：{} 未知帧、{} 网络包、{} 方块、{} 实体、{} 物品",
                 "tooltipNoDrops": "目前尚未跳过任何不兼容内容"
+            },
+            "transport": {
+                "tickUnit": "{} 刻",
+                "loop": "循环",
+                "markIn": "设入",
+                "markOut": "设出",
+                "jumpToTick": "跳到游戏刻",
+                "editExportIn": "设置导出入点",
+                "editExportOut": "设置导出出点",
+                "validRange": "合法范围 {}–{}"
+            },
+            "compact": {
+                "menuTitle": "菜单",
+                "cameraProps": "相机属性",
+                "playbackSpeed": "播放速度",
+                "backToList": "返回列表",
+                "multitrack": "多轨",
+                "collapse": "收起",
+                "updateKeyframe": "更新此帧"
             }
         },
         "settings": {

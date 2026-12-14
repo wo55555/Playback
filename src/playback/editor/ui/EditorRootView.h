@@ -5,6 +5,7 @@
 #include "playback/editor/ui/components/Splitter.h"
 #include "playback/editor/ui/menus/EditorMenuBar.h"
 #include "playback/editor/ui/panels/DetailsPanel.h"
+#include "playback/editor/ui/panels/EditorModalHost.h"
 #include "playback/editor/ui/panels/StatusPanel.h"
 #include "playback/editor/ui/panels/TimelinePanel.h"
 #include "playback/editor/ui/panels/ViewportPanel.h"
@@ -59,6 +60,7 @@ private:
     Splitter              mSplitter;
     ViewportPanel         mViewportPanel;
     DetailsPanel          mDetailsPanel;
+    EditorModalHost       mModalHost;
     TimelinePanel         mTimelinePanel;
     StatusPanel           mStatusPanel;
     DesktopWorkspaceShell mDesktopShell;

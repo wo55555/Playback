@@ -166,7 +166,12 @@
                 "upgradeMode": "Upgrade (Native)",
                 "downgradeMode": "Downgrade (Skip Incompatible)",
                 "incompatibleMode": "Incompatible"
-            }
+            },
+            "sortAndFilter": "Sort & Filter",
+            "more": "More",
+            "newFileName": "New File Name",
+            "renameDuplicateError": "A replay with this name already exists",
+            "renameEmptyError": "Replay name cannot be empty"
         },
         "refactorEditor": {
             "menu": {
@@ -202,7 +207,9 @@
                 "copy": "Copy Keyframes",
                 "paste": "Paste Keyframes at Playhead",
                 "maximizeViewport": "Maximize Viewport",
-                "shortcuts": "Keyboard Shortcuts"
+                "shortcuts": "Keyboard Shortcuts",
+                "settingsEllipsis": "Settings…",
+                "exportEllipsis": "Export…"
             },
             "common": {
                 "ok": "OK",
@@ -583,7 +590,36 @@
                 "disabledRangeScenes": "Exporting by scene uses the enabled clips. Choose the current scene to use another range.",
                 "disabledSingleClipNone": "There are no clips on the timeline. Add a clip first.",
                 "disabledSsaaTooLarge": "The render size would exceed the limit. Lower the resolution or pick a smaller factor.",
-                "disabledBitrateLossless": "FLAC is lossless and has no bitrate. Choose AAC or Opus to set one."
+                "disabledBitrateLossless": "FLAC is lossless and has no bitrate. Choose AAC or Opus to set one.",
+                "requestedRange": "Requested",
+                "effectiveRange": "Effective",
+                "coverageComplete": "Camera clips cover the requested range",
+                "coverageLeadingGap": "Missing {} leading ticks; first camera clip starts at {}",
+                "coverageTrailingGap": "Missing {} trailing ticks; last camera clip ends at {}",
+                "coverageMultiGap": "{} ticks lack camera coverage (effective {}–{})",
+                "coverageEmpty": "No exportable camera coverage in this range.",
+                "summaryComplete": "Full range · {} frames · {} file(s)",
+                "summaryGapShort": "{} ticks missing · effective {}–{}",
+                "adjustClip": "Adjust Clip",
+                "startEffectiveRange": "Export {}–{}",
+                "recentResult": "Recent Export Result",
+                "receiptTitleFile": "Exported {} file(s)",
+                "receiptTitlePng": "Exported PNG Sequence",
+                "receiptRange": "Actual Range",
+                "receiptFrames": "Frames",
+                "receiptVideo": "Video",
+                "receiptFormat": "Format",
+                "receiptSize": "Size",
+                "receiptElapsed": "Elapsed",
+                "receiptUnknown": "Pending",
+                "backToEditor": "Back to Editor",
+                "copyPath": "Copy Path",
+                "copiedPath": "Path copied",
+                "locateFile": "Show in Folder",
+                "openLocation": "Open Location",
+                "moreParams": "More Options",
+                "takeCurrent": "Current",
+                "jumpTo": "Jump"
             },
             "shortcuts": {
                 "title": "Keyboard Shortcuts",
@@ -845,7 +881,13 @@
                 "shortcutKeyframeLens": "Shortcut Keyframe Lens",
                 "shortcutKeyframeLensFree": "Free Camera",
                 "shortcutKeyframeLensMatchPreview": "Match Preview",
-                "shortcutKeyframeLensHint": "Choose whether adding a keyframe via shortcut (K) defaults to Free Camera or matches the current preview perspective (1P / 3P / Free)."
+                "shortcutKeyframeLensHint": "Choose whether adding a keyframe via shortcut (K) defaults to Free Camera or matches the current preview perspective (1P / 3P / Free).",
+                "writeTarget": "Target: {}",
+                "keyframeTick": "Keyframe Tick",
+                "clipJumpStart": "Jump to Start",
+                "clipJumpEnd": "Jump to End",
+                "clipSetStart": "Set to Current",
+                "clipSetEnd": "Set to Current"
             },
             "defaults": {
                 "camera": "Camera {}",
@@ -1260,6 +1302,25 @@
                 "tooltipDowngrade": "Mode: Downgrade (incompatible items are dropped safely)",
                 "tooltipBreakdown": "Skipped: {} frames, {} packets, {} blocks, {} entities, {} items",
                 "tooltipNoDrops": "No incompatible content skipped so far"
+            },
+            "transport": {
+                "tickUnit": "{} t",
+                "loop": "Loop",
+                "markIn": "In",
+                "markOut": "Out",
+                "jumpToTick": "Jump to Tick",
+                "editExportIn": "Set Export In",
+                "editExportOut": "Set Export Out",
+                "validRange": "Range {}–{}"
+            },
+            "compact": {
+                "menuTitle": "Menu",
+                "cameraProps": "Camera",
+                "playbackSpeed": "Speed",
+                "backToList": "Replays",
+                "multitrack": "Tracks",
+                "collapse": "Collapse",
+                "updateKeyframe": "Update Key"
             }
         },
         "settings": {

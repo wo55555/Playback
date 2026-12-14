@@ -21,6 +21,7 @@ public:
 
     void draw(EditorFrameContext const& ctx);
     void draw(EditorFrameContext const& ctx, ChromeMode chrome, bool* closeRequested = nullptr);
+    void drawSettingsBody(EditorFrameContext const& ctx);
 
     [[nodiscard]] state::editor::InspectorPage page() const { return mPage; }
     void                                       setPage(state::editor::InspectorPage page) { mPage = page; }

@@ -332,7 +332,18 @@ void ExportPage::drawRangeCard(EditorFrameContext const& ctx) {
                 halfW,
                 theme::kTextDim
             )) {
-            ctx.dispatch(state::editor::actions::SeekTo{start});
+            if (mModalCompact) {
+                ctx.dispatch(
+                    state::editor::actions::OpenTickInput{
+                        state::editor::TickInputTarget::ExportIn,
+                        start,
+                        0,
+                        totalTicks
+                    }
+                );
+            } else {
+                ctx.dispatch(state::editor::actions::SeekTo{start});
+            }
         }
         widgets::itemTooltip("playback.refactorEditor.timeline.jumpToInPoint"_tr().c_str());
         ImGui::SameLine(0.0f, gap);
@@ -342,7 +353,13 @@ void ExportPage::drawRangeCard(EditorFrameContext const& ctx) {
                 -1.0f,
                 theme::kTextDim
             )) {
-            ctx.dispatch(state::editor::actions::SeekTo{end});
+            if (mModalCompact) {
+                ctx.dispatch(
+                    state::editor::actions::OpenTickInput{state::editor::TickInputTarget::ExportOut, end, 0, totalTicks}
+                );
+            } else {
+                ctx.dispatch(state::editor::actions::SeekTo{end});
+            }
         }
         widgets::itemTooltip("playback.refactorEditor.timeline.jumpToOutPoint"_tr().c_str());
 

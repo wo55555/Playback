@@ -59,7 +59,26 @@ bool                segmented(
 // The inspector's export page. Owns every export setting; the open commands preset its range before showing it.
 class ExportPage {
 public:
+    struct ExportRangePreflight {
+        bool    valid{false};
+        int64_t requestedStartTick{0};
+        int64_t requestedEndTick{0};
+        int64_t effectiveStartTick{0};
+        int64_t effectiveEndTick{0};
+        int64_t leadingGapTicks{0};
+        int64_t trailingGapTicks{0};
+        int64_t interiorGapTicks{0};
+        int     jobCount{0};
+
+        [[nodiscard]] int64_t totalGapTicks() const noexcept {
+            return leadingGapTicks + trailingGapTicks + interiorGapTicks;
+        }
+
+        [[nodiscard]] bool hasGap() const noexcept { return totalGapTicks() > 0; }
+    };
+
     void draw(EditorFrameContext const& ctx);
+    void drawModalContent(EditorFrameContext const& ctx, ImTextureID previewTex, bool isCompact);
 
     // Range from the timeline's export points; a valid in/out pair starts on 入点到出点.
     void prepare(int totalTicks, bool ffmpegAvailable, int exportInTick, int exportOutTick);
@@ -80,8 +99,11 @@ public:
     // project or the jobs change.
     void                                            updateReadiness(EditorFrameContext const& ctx);
     [[nodiscard]] exporting::ExportReadiness const& readiness() const { return mReadiness; }
+    [[nodiscard]] ExportRangePreflight const&       preflight() const noexcept { return mPreflight; }
     // True once after the 背景 card's link asked for the world page.
     [[nodiscard]] bool takeWorldPageRequest() { return std::exchange(mWorldPageRequested, false); }
+    [[nodiscard]] bool               takeAdjustClipRequest() { return std::exchange(mAdjustClipRequested, false); }
+    [[nodiscard]] std::optional<int> adjustClipTargetTick() const noexcept;
 
 private:
     enum class PresetDialog : uint8_t { None, Save, Rename, Delete };
@@ -103,7 +125,11 @@ private:
     void drawOutputCard();
     void drawAdvancedCard(EditorFrameContext const& ctx);
     void drawFooter(EditorFrameContext const& ctx);
+    void drawCoverageComparison(EditorFrameContext const& ctx, float width, bool compact);
     void drawFormatTable(float panelLeftX);
+    void handleResumeAndScroll(EditorFrameContext const& ctx);
+    void handleCardsScroll(EditorFrameContext const& ctx, float scale);
+    void triggerStartExport(EditorFrameContext const& ctx);
     void settingsChanged();
     void ensureInitialized();
     void drainPendingFolderPick();
@@ -111,6 +137,7 @@ private:
     exporting::ExportPageState                    mState;
     std::optional<exporting::EncoderCapabilities> mCaps;
     exporting::ExportReadiness                    mReadiness;
+    ExportRangePreflight                          mPreflight;
     std::vector<state::QueuedExportJob>           mJobs;
     uint64_t                                      mFrameCount{};
     bool                                          mTimelineValid{};
@@ -131,6 +158,10 @@ private:
     float                                                      mInspectorLeft{};
     bool                                                       mInitialized{};
     float                                                      mFooterHeight{};
+    float                                                      mModalFooterHeight{};
+    bool                                                       mCompactShowDetails{};
+    bool                                                       mModalCompact{};
+    bool                                                       mAdjustClipRequested{};
     export_layout::ScrollKeeper                                mCardsScroll;
     export_layout::DragScroll                                  mCardsDragScroll;
     // Sampled on the touch press frame, before ImGui claims the window MoveId. Live IsAnyItemActive() is true for the

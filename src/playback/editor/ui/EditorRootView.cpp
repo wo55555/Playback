@@ -293,6 +293,8 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
     layoutIn.inspectorOpen       = ui.inspectorDrawerOpen;
     layoutIn.multiTrackOpen      = ui.compactTimelineExpanded;
     layoutIn.focusCleanMode      = ui.viewportMaximized;
+    layoutIn.modalOpen           = ui.activeModal != state::editor::EditorModal::None;
+    layoutIn.tickInputOpen       = ui.tickInput.open;
     layoutIn.inspectorWidthRatio = ui.detailsWidthRatio;
     layoutIn.timelineHeightRatio = ui.timelineHeightRatio;
     layoutIn.targetAspectRatio   = ui.videoAspectRatio;
@@ -304,9 +306,9 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
     bool const usesDrawer      = usesOverlayInspectorDrawer(mEditorLayoutSolution.layoutClass);
     bool const popupOrTextOpen = ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
     mEscapeConsumedByPopup     = !exportActive && popupOrTextOpen;
-    bool const escapeConsumedByUi = !exportActive
-                                 && (ui.viewportMaximized || (usesDrawer && ui.inspectorDrawerOpen)
-                                     || (isCompact && ui.compactTimelineExpanded) || popupOrTextOpen);
+    bool escapeConsumedByUi    = !exportActive
+                           && (ui.viewportMaximized || (usesDrawer && ui.inspectorDrawerOpen)
+                               || (isCompact && ui.compactTimelineExpanded) || popupOrTextOpen);
     if (!exportActive && domain.editorVisible) widgets::closeTopPopupOnEscape();
 
     consumePendingRequests(ui, exportActive);
@@ -462,7 +464,27 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
             mDesktopShell.draw(panels, ctx);
         }
 
+        mModalHost.draw(
+            ctx,
+            mDetailsPanel.exportPage(),
+            mDetailsPanel,
+            mViewportPanel.gameTexture(),
+            isCompact,
+            &escapeConsumedByUi
+        );
+
+        if (mDetailsPanel.exportPage().takeAdjustClipRequest()) {
+            vm.dispatch(state::editor::actions::CloseActiveModal{});
+            if (auto const targetTick = mDetailsPanel.exportPage().adjustClipTargetTick()) {
+                vm.dispatch(state::editor::actions::SeekTo{*targetTick});
+            }
+            if (isCompact || uiMetrics.isTouch()) {
+                vm.dispatch(state::editor::actions::SetCompactTimelineExpanded{true});
+            }
+        }
+
         if (mDetailsPanel.exportPage().takeWorldPageRequest()) {
+            vm.dispatch(state::editor::actions::CloseActiveModal{});
             vm.dispatch(state::editor::actions::SetInspectorPage{state::editor::InspectorPage::World});
             if (usesDrawer) {
                 vm.dispatch(state::editor::actions::SetInspectorDrawerOpen{true});
@@ -471,8 +493,13 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
 
         // Keep the live 3D preview running behind non-modal drawers while excluding the drawer rect from camera
         // capture.
-        if (vm.uiState().inspectorDrawerOpen
-            && (mShellOverlayRect.GetWidth() <= 0.0f || mShellOverlayRect.GetHeight() <= 0.0f)) {
+        if (vm.uiState().activeModal != state::editor::EditorModal::None || vm.uiState().tickInput.open) {
+            mShellOverlayRect = {
+                {0.0f, 0.0f},
+                ImGui::GetIO().DisplaySize
+            };
+        } else if (vm.uiState().inspectorDrawerOpen
+                   && (mShellOverlayRect.GetWidth() <= 0.0f || mShellOverlayRect.GetHeight() <= 0.0f)) {
             char const* const drawerWindow = isCompact ? "##CompactDetailsDrawer" : "##MediumInspectorDrawer";
             if (ImGuiWindow const* drawer = ImGui::FindWindowByName(drawerWindow);
                 drawer && drawer->Active && drawer->Size.x > 0.0f && drawer->Size.y > 0.0f) {
@@ -822,9 +849,15 @@ void EditorRootView::handleKeyboardShortcuts(EditorFrameContext const& ctx) {
 
     // While the camera is being driven the game owns the keyboard; only the exit hold stays live.
     if (input::isGameInputCaptured()) return;
+    if (ctx.ui.activeModal != state::editor::EditorModal::None || ctx.ui.tickInput.open) return;
 
     ImGuiIO& io = ImGui::GetIO();
     if (io.WantTextInput || ImGui::IsAnyItemActive() || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+        return;
+    }
+
+    if (io.KeyCtrl && !io.KeyShift && !io.KeyAlt && !io.KeySuper && ImGui::IsKeyPressed(ImGuiKey_Comma, false)) {
+        ctx.dispatch(actions::OpenSettingsModal{});
         return;
     }
 
