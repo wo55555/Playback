@@ -577,16 +577,17 @@ void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool 
     float const defaultChipGap  = std::round(6.0f * uiScale);
     float const defaultChipPadX = std::round(10.0f * uiScale);
     float const defaultChipW = std::max(84.0f * uiScale, tickTextW + defaultChipGap + iconBox + defaultChipPadX * 2.0f);
-    float const defaultStepW = std::round(30.0f * uiScale);
+    float const defaultStepW     = std::round(30.0f * uiScale);
     float const playW            = unit;
     float const defaultBtnGap    = std::round(6.0f * uiScale);
-    float const defaultCenterW   = defaultStepW * 4.0f + playW + defaultBtnGap * 4.0f;
+    float const defaultFullGap   = metrics::gutter();
+    float const defaultCenterW   = defaultStepW * 4.0f + playW + defaultBtnGap * 4.0f + defaultFullGap + unit;
     float const defaultSpeedPadX = toolbarPadX();
     float const defaultSpeedW    = toolbarChipWidth(speedLabel, true);
     float const defaultDivGap    = metrics::gutter();
     float const defaultSepW      = defaultDivGap * 2.0f + 1.0f;
     float const defaultIoGap     = kToolbarButtonGap;
-    float const defaultRightW    = defaultSpeedW + defaultSepW + unit + defaultIoGap + unit + defaultSepW + unit;
+    float const defaultRightW    = defaultSpeedW + defaultSepW + unit + defaultIoGap + unit;
     float const defaultTotalW    = defaultPadX * 4.0f + defaultChipW + defaultCenterW + defaultRightW;
 
     float const minPadX      = std::round(6.0f * uiScale);
@@ -595,13 +596,14 @@ void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool 
     float const minChipW     = std::max(64.0f * uiScale, tickTextW + minChipGap + iconBox + minChipPadX * 2.0f);
     float const minStepW     = std::round(24.0f * uiScale);
     float const minBtnGap    = std::round(2.0f * uiScale);
-    float const minCenterW   = minStepW * 4.0f + playW + minBtnGap * 4.0f;
+    float const minFullGap   = std::min(defaultFullGap, minBtnGap);
+    float const minCenterW   = minStepW * 4.0f + playW + minBtnGap * 4.0f + minFullGap + unit;
     float const minSpeedPadX = std::min(defaultSpeedPadX, std::round(5.0f * uiScale));
     float const minSpeedW    = minSpeedPadX * 2.0f + speedTextW + speedGap + speedCaretW;
     float const minDivGap    = std::min(defaultDivGap, std::round(3.0f * uiScale));
     float const minSepW      = minDivGap * 2.0f + 1.0f;
     float const minIoGap     = std::min(defaultIoGap, minBtnGap);
-    float const minRightW    = minSpeedW + minSepW + unit + minIoGap + unit + minSepW + unit;
+    float const minRightW    = minSpeedW + minSepW + unit + minIoGap + unit;
     float const minTotalW    = minPadX * 4.0f + minChipW + minCenterW + minRightW;
 
     float const squeeze =
@@ -693,17 +695,18 @@ void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool 
         }
     }
 
-    // Center: 5 transport buttons (-5, -1, play/pause, +1, +5).
+    // Center: 5 transport buttons (-5, -1, play/pause, +1, +5) + maximize/restore.
     float const stepW     = (squeeze > 0.0f) ? lerpRound(defaultStepW, minStepW, squeeze) : defaultStepW;
     float const btnGap    = (squeeze > 0.0f) ? lerpRound(defaultBtnGap, minBtnGap, squeeze) : defaultBtnGap;
-    float const centerW   = stepW * 4.0f + playW + btnGap * 4.0f;
+    float const fullGap   = (squeeze > 0.0f) ? lerpRound(defaultFullGap, minFullGap, squeeze) : defaultFullGap;
+    float const centerW   = stepW * 4.0f + playW + btnGap * 4.0f + fullGap + unit;
     float const speedPadX = (squeeze > 0.0f) ? lerpRound(defaultSpeedPadX, minSpeedPadX, squeeze) : defaultSpeedPadX;
     float const speedW =
         (speedPadX < defaultSpeedPadX) ? (speedPadX * 2.0f + speedTextW + speedGap + speedCaretW) : defaultSpeedW;
     float const divGap      = (squeeze > 0.0f) ? lerpRound(defaultDivGap, minDivGap, squeeze) : defaultDivGap;
     float const sepW        = divGap * 2.0f + 1.0f;
     float const ioGap       = (squeeze > 0.0f) ? lerpRound(defaultIoGap, minIoGap, squeeze) : defaultIoGap;
-    float const rightTotalW = speedW + sepW + unit + ioGap + unit + sepW + unit;
+    float const rightTotalW = speedW + sepW + unit + ioGap + unit;
     float const minCenterX  = leftEndX + sectionGap;
     float const maxCenterX  = std::max(minCenterX, rightEdge - rightTotalW - sectionGap - centerW);
     float const idealCenter = std::round((usableRight - centerW) * 0.5f);
@@ -805,9 +808,27 @@ void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool 
     drawStepButton("##desktop-step-fwd-1", "+1", 1, cx);
     cx += stepW + btnGap;
     drawStepButton("##desktop-step-fwd-5", "+5", 5, cx);
+    cx += stepW + fullGap;
 
-    // Right: speed chip | mark-in & mark-out | maximize/restore.
-    float const rightStartX = std::max(cx + stepW + sectionGap, rightEdge - rightTotalW);
+    bool const        maximized   = ctx.ui.viewportMaximized;
+    std::string const fullTooltip = maximized
+                                      ? "playback.refactorEditor.viewport.exitFullscreen"_tr()
+                                      : "playback.refactorEditor.viewport.fullscreen"_tr(
+                                            input::KeyMap::displayString(input::EditorKeybind::ToggleViewportMaximized)
+                                        );
+    ImGui::SetCursorPos({cx, controlY});
+    if (toolbarButton(
+            "desktop-transport-maximize",
+            {nullptr, maximized ? widgets::VectorIcon::Restore : widgets::VectorIcon::Maximize},
+            fullTooltip.c_str(),
+            allowInput,
+            maximized
+        )) {
+        ctx.dispatch(state::editor::actions::ToggleViewportMaximized{});
+    }
+
+    // Right: speed chip | mark-in & mark-out.
+    float const rightStartX = std::max(cx + unit + sectionGap, rightEdge - rightTotalW);
 
     float rx = rightStartX;
     ImGui::SetCursorPos({rx, controlY});
@@ -917,27 +938,6 @@ void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool 
         widgets::openAnchoredPopup("##transport-io-menu");
     }
     drawTransportIoPopup(ctx);
-    rx += unit;
-
-    widgets::toolbarDivider(drawList, barMin.x + std::round(rx + divGap), barMin.y, barH);
-    rx += sepW;
-
-    bool const        maximized   = ctx.ui.viewportMaximized;
-    std::string const fullTooltip = maximized
-                                      ? "playback.refactorEditor.viewport.exitFullscreen"_tr()
-                                      : "playback.refactorEditor.viewport.fullscreen"_tr(
-                                            input::KeyMap::displayString(input::EditorKeybind::ToggleViewportMaximized)
-                                        );
-    ImGui::SetCursorPos({rx, controlY});
-    if (toolbarButton(
-            "desktop-transport-maximize",
-            {nullptr, maximized ? VectorIcon::Restore : VectorIcon::Maximize},
-            fullTooltip.c_str(),
-            allowInput,
-            maximized
-        )) {
-        ctx.dispatch(state::editor::actions::ToggleViewportMaximized{});
-    }
 
     ImGui::EndChild();
     ImGui::PopStyleVar();
