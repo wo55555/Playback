@@ -412,7 +412,6 @@ void TimelinePanel::drawExportRangeGroup(EditorFrameContext const& ctx, float ro
     int const   exportOut = ctx.ui.exportUi.endTick.value_or(-1);
     bool const  hasIn     = total > 0 && exportIn > 0 && (exportOut < 0 || exportIn < exportOut);
     bool const  hasOut    = total > 0 && exportOut >= 0 && exportOut < total && (exportIn < 0 || exportOut > exportIn);
-    bool const  ranged    = hasIn || hasOut;
     std::string const emptyReason = "playback.refactorEditor.timeline.whyNoRecording"_tr();
 
     std::string inTooltip = "playback.refactorEditor.timeline.setInPoint"_tr() + " ("
@@ -522,13 +521,15 @@ void TimelinePanel::drawTransportIoPopup(EditorFrameContext const& ctx) {
     widgets::endAnchoredPopup();
 }
 
-void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool allowInput) {
+void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool allowInput, float rightReservedWidth) {
     float const  uiScale   = metrics::scale();
     ImVec2 const barMin    = ImGui::GetCursorScreenPos();
     ImVec2 const available = ImGui::GetContentRegionAvail();
     float const  barW      = std::max(1.0f, available.x);
     float const  barH =
         (available.y > 0.0f && available.y < 60.0f * uiScale) ? available.y : std::round(40.0f * uiScale);
+    float const reservedRight = std::max(0.0f, rightReservedWidth);
+    float const usableRight   = std::max(1.0f, barW - reservedRight);
 
     auto* parentDrawList = ImGui::GetWindowDrawList();
     parentDrawList->AddRectFilled(barMin, {barMin.x + barW, barMin.y + barH}, theme::kBgPanel);
@@ -551,21 +552,83 @@ void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool 
         mTransportRepeatDelta = 0;
     }
 
-    float const padX     = std::round(12.0f * uiScale);
     float const itemH    = std::clamp(barH - 12.0f * uiScale, 22.0f * uiScale, 30.0f * uiScale);
     float const itemY    = std::round((barH - itemH) * 0.5f);
     float const centreY  = barMin.y + barH * 0.5f;
     float const rounding = theme::kButtonRounding * uiScale;
 
-    // Left: clickable tick chip with inline InputInt editing.
+    // Pre-measure text labels so narrow widths can tighten spacing smoothly without clipping.
     char tickLabel[32]{};
     std::snprintf(tickLabel, sizeof(tickLabel), "%d 刻", curTick);
-    float const iconBox   = std::round(12.0f * uiScale);
-    float const chipGap   = std::round(6.0f * uiScale);
-    float const chipPadX  = std::round(10.0f * uiScale);
-    float const tickTextW = ImGui::CalcTextSize(tickLabel).x;
-    float const chipW     = std::max(84.0f * uiScale, tickTextW + chipGap + iconBox + chipPadX * 2.0f);
-    float const leftEndX  = padX + chipW;
+    char speedLabel[24]{};
+    std::snprintf(speedLabel, sizeof(speedLabel), "%.2fx", state.playbackSpeed);
+    char const* inLabel  = "设入";
+    char const* outLabel = "设出";
+
+    float const tickTextW   = ImGui::CalcTextSize(tickLabel).x;
+    float const speedTextW  = ImGui::CalcTextSize(speedLabel).x;
+    float const inTextW     = ImGui::CalcTextSize(inLabel).x;
+    float const outTextW    = ImGui::CalcTextSize(outLabel).x;
+    float const iconBox     = std::round(12.0f * uiScale);
+    float const ioIconSz    = std::round(13.0f * uiScale);
+    float const speedGap    = metrics::iconTextGap();
+    float const speedCaretW = toolbarCaretWidth();
+
+    auto lerpRound = [](float a, float b, float t) { return std::round(a + (b - a) * t); };
+
+    float const defaultPadX     = std::round(12.0f * uiScale);
+    float const defaultChipGap  = std::round(6.0f * uiScale);
+    float const defaultChipPadX = std::round(10.0f * uiScale);
+    float const defaultChipW = std::max(84.0f * uiScale, tickTextW + defaultChipGap + iconBox + defaultChipPadX * 2.0f);
+    float const defaultStepW = std::round(30.0f * uiScale);
+    float const defaultPlayW = std::round(38.0f * uiScale);
+    float const defaultBtnGap    = std::round(6.0f * uiScale);
+    float const defaultCenterW   = defaultStepW * 4.0f + defaultPlayW + defaultBtnGap * 4.0f;
+    float const defaultSpeedPadX = toolbarPadX();
+    float const defaultSpeedW    = toolbarChipWidth(speedLabel, true);
+    float const defaultIoPadX    = std::round(8.0f * uiScale);
+    float const defaultIoGap     = std::round(4.0f * uiScale);
+    float const defaultRightGap  = std::round(6.0f * uiScale);
+    float const defaultRightW    = defaultSpeedW + defaultRightGap
+                              + (defaultIoPadX * 2.0f + ioIconSz + defaultIoGap + inTextW) + defaultRightGap
+                              + (defaultIoPadX * 2.0f + ioIconSz + defaultIoGap + outTextW);
+    float const defaultTotalW = defaultPadX * 4.0f + defaultChipW + defaultCenterW + defaultRightW;
+
+    float const minPadX      = std::round(6.0f * uiScale);
+    float const minChipGap   = std::round(4.0f * uiScale);
+    float const minChipPadX  = std::round(6.0f * uiScale);
+    float const minChipW     = std::max(64.0f * uiScale, tickTextW + minChipGap + iconBox + minChipPadX * 2.0f);
+    float const minStepW     = std::round(24.0f * uiScale);
+    float const minPlayW     = std::round(32.0f * uiScale);
+    float const minBtnGap    = std::round(2.0f * uiScale);
+    float const minCenterW   = minStepW * 4.0f + minPlayW + minBtnGap * 4.0f;
+    float const minSpeedPadX = std::min(defaultSpeedPadX, std::round(5.0f * uiScale));
+    float const minSpeedW    = minSpeedPadX * 2.0f + speedTextW + speedGap + speedCaretW;
+    float const minIoPadX    = std::round(4.0f * uiScale);
+    float const minIoGap     = std::round(2.0f * uiScale);
+    float const minRightGap  = std::round(3.0f * uiScale);
+    float const minRightW = minSpeedW + minRightGap + (minIoPadX * 2.0f + ioIconSz + minIoGap + inTextW) + minRightGap
+                          + (minIoPadX * 2.0f + ioIconSz + minIoGap + outTextW);
+    float const minTotalW = minPadX * 4.0f + minChipW + minCenterW + minRightW;
+
+    float const squeeze =
+        (usableRight < defaultTotalW)
+            ? std::clamp((defaultTotalW - usableRight) / std::max(1.0f, defaultTotalW - minTotalW), 0.0f, 1.0f)
+            : 0.0f;
+
+    float const padX       = (squeeze > 0.0f) ? lerpRound(defaultPadX, minPadX, squeeze) : defaultPadX;
+    float const sectionGap = padX;
+    float const rightEdge  = std::max(padX, usableRight - padX);
+
+    // Left: clickable tick chip with inline InputInt editing.
+    float const chipGap  = (squeeze > 0.0f) ? lerpRound(defaultChipGap, minChipGap, squeeze) : defaultChipGap;
+    float const chipPadX = (squeeze > 0.0f) ? lerpRound(defaultChipPadX, minChipPadX, squeeze) : defaultChipPadX;
+    float const chipW    = (squeeze > 0.0f) ? std::max(
+                                               lerpRound(84.0f * uiScale, 64.0f * uiScale, squeeze),
+                                               tickTextW + chipGap + iconBox + chipPadX * 2.0f
+                                           )
+                                            : defaultChipW;
+    float const leftEndX = padX + chipW;
 
     ImGui::SetCursorPos({padX, itemY});
     if (!mTransportTickEditing) {
@@ -638,11 +701,23 @@ void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool 
     }
 
     // Center: 5 transport buttons (-5, -1, play/pause, +1, +5).
-    float const stepW       = std::round(30.0f * uiScale);
-    float const playW       = std::round(38.0f * uiScale);
-    float const btnGap      = std::round(6.0f * uiScale);
-    float const centerW     = stepW * 4.0f + playW + btnGap * 4.0f;
-    float const centerStart = std::max(leftEndX + padX, std::round((barW - centerW) * 0.5f));
+    float const stepW     = (squeeze > 0.0f) ? lerpRound(defaultStepW, minStepW, squeeze) : defaultStepW;
+    float const playW     = (squeeze > 0.0f) ? lerpRound(defaultPlayW, minPlayW, squeeze) : defaultPlayW;
+    float const btnGap    = (squeeze > 0.0f) ? lerpRound(defaultBtnGap, minBtnGap, squeeze) : defaultBtnGap;
+    float const centerW   = stepW * 4.0f + playW + btnGap * 4.0f;
+    float const speedPadX = (squeeze > 0.0f) ? lerpRound(defaultSpeedPadX, minSpeedPadX, squeeze) : defaultSpeedPadX;
+    float const speedW =
+        (speedPadX < defaultSpeedPadX) ? (speedPadX * 2.0f + speedTextW + speedGap + speedCaretW) : defaultSpeedW;
+    float const ioGap       = (squeeze > 0.0f) ? lerpRound(defaultIoGap, minIoGap, squeeze) : defaultIoGap;
+    float const ioPadX      = (squeeze > 0.0f) ? lerpRound(defaultIoPadX, minIoPadX, squeeze) : defaultIoPadX;
+    float const markInW     = ioPadX * 2.0f + ioIconSz + ioGap + inTextW;
+    float const markOutW    = ioPadX * 2.0f + ioIconSz + ioGap + outTextW;
+    float const rightGap    = (squeeze > 0.0f) ? lerpRound(defaultRightGap, minRightGap, squeeze) : defaultRightGap;
+    float const rightTotalW = speedW + rightGap + markInW + rightGap + markOutW;
+    float const minCenterX  = leftEndX + sectionGap;
+    float const maxCenterX  = std::max(minCenterX, rightEdge - rightTotalW - sectionGap - centerW);
+    float const idealCenter = std::round((usableRight - centerW) * 0.5f);
+    float const centerStart = std::clamp(idealCenter, minCenterX, maxCenterX);
     bool const  popupOpen   = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
 
     auto drawStepButton = [&](char const* id, char const* label, int delta, float xPos) {
@@ -744,30 +819,43 @@ void TimelinePanel::drawDesktopTransportBar(EditorFrameContext const& ctx, bool 
     drawStepButton("##desktop-step-fwd-5", "+5", 5, cx);
 
     // Right: speed chip + mark-in + mark-out.
-    char speedLabel[24]{};
-    std::snprintf(speedLabel, sizeof(speedLabel), "%.2fx", state.playbackSpeed);
-    float const speedW      = toolbarChipWidth(speedLabel, true);
-    float const ioIconSz    = std::round(13.0f * uiScale);
-    float const ioGap       = std::round(4.0f * uiScale);
-    float const ioPadX      = std::round(8.0f * uiScale);
-    char const* inLabel     = "设入";
-    char const* outLabel    = "设出";
-    float const markInW     = ioPadX * 2.0f + ioIconSz + ioGap + ImGui::CalcTextSize(inLabel).x;
-    float const markOutW    = ioPadX * 2.0f + ioIconSz + ioGap + ImGui::CalcTextSize(outLabel).x;
-    float const rightGap    = std::round(6.0f * uiScale);
-    float const rightTotalW = speedW + rightGap + markInW + rightGap + markOutW;
-    float const rightStartX = std::max(cx + stepW + padX, barW - padX - rightTotalW);
+    float const rightStartX = std::max(cx + stepW + sectionGap, rightEdge - rightTotalW);
 
     float rx = rightStartX;
     ImGui::SetCursorPos({rx, std::max(0.0f, std::round((barH - metrics::control()) * 0.5f))});
-    if (toolbarChip(
-            "desktop-transport-speed",
-            speedLabel,
-            speedW,
-            "playback.refactorEditor.timeline.speedTooltip"_tr().c_str(),
-            allowInput,
-            true
-        )) {
+    if (speedPadX < defaultSpeedPadX) {
+        ImVec2 const sMin = ImGui::GetCursorScreenPos();
+        ImVec2 const sMax{sMin.x + speedW, sMin.y + metrics::control()};
+        ImGui::BeginDisabled(!allowInput);
+        bool const clicked = ImGui::InvisibleButton("desktop-transport-speed", {speedW, metrics::control()});
+        bool const hovered = allowInput && ImGui::IsItemHovered();
+        bool const held    = allowInput && ImGui::IsItemActive();
+        ImGui::EndDisabled();
+        ImU32 const fill   = held ? theme::kInputBgActive : hovered ? theme::kInputBgHover : theme::kInputBg;
+        ImU32 const border = (held || hovered) ? theme::kButtonBorder : theme::kFineDivider;
+        drawList->AddRectFilled(sMin, sMax, fill, rounding);
+        drawList->AddRect(sMin, sMax, border, rounding, 0, 1.0f);
+        float const sCentreY = (sMin.y + sMax.y) * 0.5f;
+        float const textX    = sMin.x + speedPadX;
+        ImU32 const textCol  = !allowInput ? theme::kTextDim : hovered ? theme::kIconHighlight : theme::kText;
+        drawList->AddText({textX, widgets::textYForCentre(sCentreY, speedLabel)}, textCol, speedLabel);
+        ImU32 const  caretCol = hovered ? theme::kIconHighlight : theme::kIconInactive;
+        float const  height   = metrics::control();
+        float const  stroke   = std::max(1.5f, height * 0.045f);
+        float const  w        = height * 0.11f;
+        ImVec2 const c{textX + speedTextW + speedGap + speedCaretW * 0.5f, sCentreY};
+        drawList->AddLine({c.x - w, c.y - w * 0.5f}, {c.x, c.y + w * 0.5f}, caretCol, stroke);
+        drawList->AddLine({c.x, c.y + w * 0.5f}, {c.x + w, c.y - w * 0.5f}, caretCol, stroke);
+        widgets::itemTooltip("playback.refactorEditor.timeline.speedTooltip"_tr().c_str());
+        if (clicked) widgets::openAnchoredPopup("##transport-speed-menu");
+    } else if (toolbarChip(
+                   "desktop-transport-speed",
+                   speedLabel,
+                   speedW,
+                   "playback.refactorEditor.timeline.speedTooltip"_tr().c_str(),
+                   allowInput,
+                   true
+               )) {
         widgets::openAnchoredPopup("##transport-speed-menu");
     }
     drawTransportSpeedPopup(ctx);
@@ -1469,51 +1557,7 @@ void TimelinePanel::drawTrackHeaders(EditorFrameContext const& ctx, Layout const
     ImVec2      addMenuMin{};
     ImVec2      addMenuMax{};
     if (layout.compactSheetMode) {
-        // Compact sheet mode hides the desktop search box and gives the header cell to a clean touch add-track button.
-        float const maxPillH = std::max(16.0f, layout.headerHeight - 2.0f * scale);
-        float const pillH    = std::clamp(layout.headerHeight - 6.0f * scale, std::min(16.0f, maxPillH), maxPillH);
-        float const pillY    = std::max(0.0f, (layout.headerHeight - pillH) * 0.5f);
-        float const pillW    = std::max(24.0f, listW - padX * 2.0f);
-        ImGui::SetCursorPos({padX, pillY});
-        ImVec2 const addOrigin = ImGui::GetCursorScreenPos();
-        if (ImGui::InvisibleButton("timeline-add", {pillW, pillH}) && allowInput) {
-            openAddTrackMenu = true;
-            addMenuMin       = ImGui::GetItemRectMin();
-            addMenuMax       = ImGui::GetItemRectMax();
-        }
-        bool const  hovered = allowInput && ImGui::IsItemHovered();
-        bool const  held    = allowInput && ImGui::IsItemActive();
-        ImU32 const bgCol   = held ? theme::kButtonActive : (hovered ? theme::kButtonHover : theme::kButtonSubtle);
-        ctrlDrawList->AddRectFilled(addOrigin, {addOrigin.x + pillW, addOrigin.y + pillH}, bgCol, 4.0f * scale);
-        ctrlDrawList->AddRect(
-            addOrigin,
-            {addOrigin.x + pillW, addOrigin.y + pillH},
-            theme::kButtonSubtleBorder,
-            4.0f * scale,
-            0,
-            1.0f
-        );
-        float const iconSz  = std::round(metrics::font() * 0.86f);
-        float const iconCx  = addOrigin.x + 8.0f * scale + iconSz * 0.5f;
-        float const centreY = addOrigin.y + pillH * 0.5f;
-        ImU32 const fgColor = hovered ? theme::kIconHighlight : theme::kText;
-        drawCompactIconAtCentre(ctrlDrawList, ICON_ADD, {iconCx, centreY}, iconSz, fgColor);
-        float const labelX  = iconCx + iconSz * 0.5f + 4.0f * scale;
-        float const maxLblW = (addOrigin.x + pillW - 6.0f * scale) - labelX;
-        if (maxLblW > 12.0f) {
-            float const       lblFont = std::max(10.5f, std::round(metrics::font() * 0.82f));
-            ImFont* const     font    = ImGui::GetFont();
-            std::string const label =
-                elideTextToWidth(font, lblFont, "playback.refactorEditor.timeline.addTrack"_tr(), maxLblW);
-            ImVec2 const lblSize = font->CalcTextSizeA(lblFont, FLT_MAX, 0.0f, label.c_str());
-            ctrlDrawList->AddText(
-                font,
-                lblFont,
-                {labelX, std::floor(centreY - lblSize.y * 0.5f + 0.5f)},
-                fgColor,
-                label.c_str()
-            );
-        }
+        // The outer compact sheet header already provides track creation.
     } else {
         float const fontSize = ImGui::GetFontSize();
         float const searchPadY =
@@ -2100,10 +2144,10 @@ void TimelinePanel::drawTrackHeaders(EditorFrameContext const& ctx, Layout const
 }
 
 void TimelinePanel::drawRuler(
-    EditorFrameContext const&  ctx,
-    Layout const&        layout,
-    TimelineScale const& scale,
-    int                  displayTick
+    EditorFrameContext const& ctx,
+    Layout const&             layout,
+    TimelineScale const&      scale,
+    int /*displayTick*/
 ) {
     auto const&   state         = ctx.state;
     auto*         drawList      = ImGui::GetWindowDrawList();

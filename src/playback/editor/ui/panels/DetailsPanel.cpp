@@ -880,13 +880,6 @@ void DetailsPanel::drawOverview(EditorFrameContext const& ctx) {
 void DetailsPanel::drawSettingsBody(EditorFrameContext const& ctx) { drawSettingsPage(ctx); }
 
 void DetailsPanel::drawSettingsPage(EditorFrameContext const& ctx) {
-    property::InspectorHeaderOptions headerOpts{};
-    property::beginInspector(
-        "playback.refactorEditor.inspector.settings"_tr(),
-        "playback.refactorEditor.inspector.settingsSubtitle"_tr(),
-        headerOpts
-    );
-
     if (property::beginCard("##card-settings-ui-scale", "playback.refactorEditor.inspector.uiScale"_tr().c_str())) {
         struct Tier {
             core::ui::UiScaleTier tier;

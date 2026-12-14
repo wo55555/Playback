@@ -41,7 +41,7 @@ public:
 
     void draw(EditorFrameContext const& ctx, bool allowInput);
     void draw(EditorFrameContext const& ctx, bool allowInput, DisplayOptions const& options);
-    void drawDesktopTransportBar(EditorFrameContext const& ctx, bool allowInput);
+    void drawDesktopTransportBar(EditorFrameContext const& ctx, bool allowInput, float rightReservedWidth = 0.0f);
 
     void seekTo(EditorFrameContext const& ctx, int tick);
     void seekRelative(EditorFrameContext const& ctx, int tickDelta);

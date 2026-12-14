@@ -227,42 +227,33 @@ void ExportPage::drawPresetsCard() {
     // The chips use the whole card width so several fit on a line in a narrow inspector.
     ImGui::TextDisabled("%s", "playback.refactorEditor.export.presetBuiltInLabel"_tr().c_str());
     {
-        constexpr float   chipPad = 4.0f;
-        float const       lockGap = metrics::iconTextGap();
+        float const       chipPad = std::round(10.0f * scale);
         float const       gap     = std::round(3.0f * scale);
         float const       availW  = ImGui::GetContentRegionAvail().x;
-        float const       lockW   = ImGui::CalcTextSize(ICON_LOCK).x;
         std::string const locked  = "playback.refactorEditor.export.presetBuiltInLocked"_tr();
         bool const        supportsVideo =
             export_page_detail::supportsVideoExport() && ports::platformHost().traits().supportsVideoEncoding;
         std::vector<ex::ExportPreset> const pngPresets =
             supportsVideo ? std::vector<ex::ExportPreset>{} : export_page_detail::pngSequenceBuiltInPresets();
         auto const&              presets = supportsVideo ? ex::builtInExportPresets() : pngPresets;
-        std::vector<std::string> names;
+        std::vector<std::string> chipLabels;
         std::vector<float>       widths;
         for (auto const& preset : presets) {
-            names.push_back(supportsVideo ? trKey(preset.name.c_str()) : pngPresetLabel(preset.name));
-            widths.push_back(
-                std::min(availW, chipPad * 2.0f + lockW + lockGap + ImGui::CalcTextSize(names.back().c_str()).x)
-            );
+            std::string const name      = supportsVideo ? trKey(preset.name.c_str()) : pngPresetLabel(preset.name);
+            std::string const chipLabel = std::string(ICON_LOCK) + " " + name;
+            chipLabels.push_back(chipLabel);
+            widths.push_back(std::min(availW, chipPad * 2.0f + ImGui::CalcTextSize(chipLabel.c_str()).x));
         }
         auto const lines = export_layout::flowLines(widths, gap, availW);
         for (std::size_t i = 0; i < presets.size(); ++i) {
-            auto const&        preset = presets[i];
-            std::string const& name   = names[i];
-            float const        w      = widths[i];
+            auto const&        preset    = presets[i];
+            std::string const& chipLabel = chipLabels[i];
+            float const        w         = widths[i];
             if (i > 0 && lines[i] == lines[i - 1]) ImGui::SameLine(0.0f, gap);
-            ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, {1.0f, 0.5f});
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {chipPad, ImGui::GetStyle().FramePadding.y});
-            bool const clicked = property::choiceChip((name + "##" + preset.id).c_str(), preset.id == selectedId, w);
-            ImGui::PopStyleVar(2);
-            ImVec2 const min = ImGui::GetItemRectMin();
-            ImVec2 const max = ImGui::GetItemRectMax();
-            drawList->AddText(
-                {min.x + chipPad, std::round((min.y + max.y - ImGui::GetFontSize()) * 0.5f)},
-                theme::kTextDim,
-                ICON_LOCK
-            );
+            bool const clicked =
+                property::choiceChip((chipLabel + "##" + preset.id).c_str(), preset.id == selectedId, w);
+            ImGui::PopStyleVar();
             widgets::itemTooltip(locked.c_str());
             if (clicked) selectPreset(preset);
         }

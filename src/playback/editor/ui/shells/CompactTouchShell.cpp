@@ -9,6 +9,7 @@
 #include "playback/editor/ui/panels/TimelinePanel.h"
 #include "playback/editor/ui/panels/ViewportPanel.h"
 #include "playback/exporting/ExportTypes.h"
+#include "playback/state/editing/ClipOps.h"
 #include "playback/ui/foundation/Context.h"
 #include "playback/ui/foundation/Interaction.h"
 #include "playback/ui/foundation/Painter.h"
@@ -298,18 +299,27 @@ void drawKeyframeActionButton(
     bool                      exportActive,
     float                     s
 ) {
-    bool const        hasProject    = ctx.state.project != nullptr;
+    auto const        project       = ctx.state.project;
+    bool const        hasProject    = project != nullptr;
     std::string const addKeyBlocked = ctx.ui.timelineCapabilities.addCameraKeyframeBlockedReason;
-    auto const*       selectedKf    = ctx.selection.getAs<state::editing::model::SelectedKeyframe>();
-    bool const canUpdateAtTick = hasProject && !exportActive && selectedKf != nullptr && selectedKf->tick == currentTick
-                              && addKeyBlocked.empty();
+    std::string       targetCamId;
+    bool              keyExistsAtTick = false;
+    if (hasProject && !exportActive) {
+        auto const target = state::editing::ClipOps::resolveCameraKeyframeTarget(*project, ctx.selection, currentTick);
+        if (target.block == state::editing::ClipOps::CameraKeyframeBlock::KeyframeExists) {
+            targetCamId     = state::editing::ClipOps::resolveKeyframeTargetCamera(*project, ctx.selection);
+            keyExistsAtTick = !targetCamId.empty();
+        }
+    }
+    bool const canUpdateAtTick = hasProject && !exportActive && keyExistsAtTick;
+    bool const canAddAtTick    = hasProject && !exportActive && addKeyBlocked.empty();
 
     std::string const label   = canUpdateAtTick ? "playback.refactorEditor.compact.updateKeyframe"_tr()
                                                 : "playback.refactorEditor.compactShell.keyframeShort"_tr();
-    bool const        enabled = hasProject && !exportActive && addKeyBlocked.empty();
-    std::string const tip     = !enabled
-                                  ? (exportActive ? "playback.refactorEditor.timeline.whyExporting"_tr() : addKeyBlocked)
-                                  : "playback.refactorEditor.compactShell.addKeyframeTooltip"_tr();
+    bool const        enabled = canUpdateAtTick || canAddAtTick;
+    std::string const tip =
+        !enabled ? (exportActive ? "playback.refactorEditor.timeline.whyExporting"_tr() : addKeyBlocked)
+                 : (canUpdateAtTick ? label : "playback.refactorEditor.compactShell.addKeyframeTooltip"_tr());
 
     if (compactButton(
             "##compact-keyframe-btn",
@@ -324,8 +334,8 @@ void drawKeyframeActionButton(
         )) {
         if (canUpdateAtTick) {
             playback::state::EditorAction action{playback::state::EditorActionType::CaptureKeyframeFromView};
-            action.id   = selectedKf->trackId;
-            action.tick = selectedKf->tick;
+            action.id   = targetCamId;
+            action.tick = currentTick;
             ctx.submitAction(std::move(action));
         } else {
             ctx.dispatch(state::editor::actions::AddCameraKeyframeAtPlayhead{});
@@ -518,7 +528,23 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
     core::ui::RectF const safeRect = core::ui::computeSafeRect(dm);
 
     // 1. Background full-bleed viewport.
-    panels.viewport.draw(ctx, true);
+    ImGui::SetNextWindowPos({0.0f, 0.0f});
+    ImGui::SetNextWindowSize(displaySize);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGuiWindowFlags viewportFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove
+                                   | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing
+                                   | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar
+                                   | ImGuiWindowFlags_NoScrollWithMouse;
+    if (panels.viewport.gameTexture() == ImTextureID{}) {
+        viewportFlags |= ImGuiWindowFlags_NoBackground;
+    }
+    if (ImGui::Begin("##CompactViewport", nullptr, viewportFlags)) {
+        panels.viewport.draw(ctx, /*maximized=*/false);
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(3);
 
     // 2. Mutual exclusivity & external drawer redirect.
     if (ctx.ui.inspectorDrawerOpen) {
@@ -571,29 +597,31 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
         ImDrawList*  dl     = ImGui::GetWindowDrawList();
         drawSurfaceCard(dl, winPos, {winPos.x + pillW, winPos.y + pillH}, 18.0f * s, kSurfaceBg, kSurfaceBorder);
 
-        float const menuW   = 96.0f * s;
-        float const actionW = 72.0f * s;
+        float const pad     = 4.0f * s;
+        float const btnH    = pillH - 8.0f * s;
+        float const menuW   = 92.0f * s;
+        float const actionW = 70.0f * s;
         float const gap     = 6.0f * s;
-        ImGui::SetCursorPos({0.0f, 0.0f});
+        ImGui::SetCursorPos({pad, pad});
         std::string const menuLabel = "playback.refactorEditor.compact.menuTitle"_tr();
         if (compactButton(
                 "##tl-menu",
                 menuLabel.c_str(),
-                {menuW, pillH},
-                {.rounding = 16.0f * s, .icon = ICON_LIST},
+                {menuW, btnH},
+                {.rounding = 14.0f * s, .icon = ICON_LIST},
                 s
             )) {
             ctx.dispatch(state::editor::actions::OpenCompactMenu{});
         }
 
-        ImGui::SetCursorPos({menuW + gap, 0.0f});
+        ImGui::SetCursorPos({pad + menuW + gap, pad});
         std::string const undoLabel = "playback.refactorEditor.compactShell.undo"_tr();
         if (compactButton(
                 "##tl-undo",
                 nullptr,
-                {actionW, pillH},
+                {actionW, btnH},
                 {.enabled  = ctx.state.canUndo && !exportActive,
-                 .rounding = 16.0f * s,
+                 .rounding = 14.0f * s,
                  .icon     = ICON_UNDO,
                  .tooltip  = undoLabel.c_str()},
                 s
@@ -601,14 +629,14 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
             ctx.dispatch(state::editor::actions::Undo{});
         }
 
-        ImGui::SetCursorPos({menuW + gap + actionW + gap, 0.0f});
+        ImGui::SetCursorPos({pad + menuW + gap + actionW + gap, pad});
         std::string const redoLabel = "playback.refactorEditor.compactShell.redo"_tr();
         if (compactButton(
                 "##tl-redo",
                 nullptr,
-                {actionW, pillH},
+                {actionW, btnH},
                 {.enabled  = ctx.state.canRedo && !exportActive,
-                 .rounding = 16.0f * s,
+                 .rounding = 14.0f * s,
                  .icon     = ICON_REDO,
                  .tooltip  = redoLabel.c_str()},
                 s

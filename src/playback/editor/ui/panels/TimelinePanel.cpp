@@ -446,8 +446,9 @@ void TimelinePanel::draw(EditorFrameContext const& ctx, bool allowInput, Display
     applyPendingSelection(ctx);
 
     mAnimator.beginFrame();
-    float const dp          = std::max(0.5f, ctx.uiMetrics.dpiScale);
-    float const compactRowH = std::max(std::round(metrics::font() * 1.98f), std::round(38.0f * dp));
+    float const dp           = std::max(0.5f, ctx.uiMetrics.dpiScale);
+    float const compactScale = std::clamp(ImGui::GetIO().DisplaySize.x / 1280.0f, 0.72f, 1.45f);
+    float const compactRowH  = std::round(46.0f * compactScale);
     mTrackTree.setSearch(options.compactSheetMode ? std::string_view{} : std::string_view{mTrackSearch});
     mTrackTree.rebuild(*project, options.compactSheetMode ? compactRowH : 0.0f);
     int displayTick = mPendingSeekTick >= 0 ? mPendingSeekTick : state.currentTick;
@@ -489,15 +490,15 @@ void TimelinePanel::draw(EditorFrameContext const& ctx, bool allowInput, Display
     }
     float const sceneTabH =
         options.compactSheetMode
-            ? std::max(metrics::sceneTabRow(), std::round(24.0f * dp))
+            ? 0.0f
             : (touch ? std::max(metrics::sceneTabRow(), std::round(touchRowH * 0.92f)) : metrics::sceneTabRow());
     float const rangeBarH = options.compactSheetMode
-                              ? std::max(metrics::rangeBar(), std::round(22.0f * dp))
+                              ? std::round(16.0f * compactScale)
                               : (touch ? std::max(metrics::rangeBar(), std::round(touchBarH)) : metrics::rangeBar());
     layout.sceneTabBottom = layout.titleBottom + sceneTabH;
     layout.rulerTop       = layout.sceneTabBottom;
     layout.headerHeight   = options.compactSheetMode
-                              ? std::max(metrics::ruler(), std::round(28.0f * dp))
+                              ? std::round(24.0f * compactScale)
                               : (touch ? std::max(metrics::ruler(), std::round(touchRowH)) : metrics::ruler());
     layout.bodyTop        = layout.rulerTop + layout.headerHeight;
     layout.camerasTop     = layout.bodyTop;
@@ -533,7 +534,9 @@ void TimelinePanel::draw(EditorFrameContext const& ctx, bool allowInput, Display
     if (!options.compactSheetMode && !options.hideTopToolbar) {
         drawTitleRow(ctx, layout, displayTick);
     }
-    drawSceneTabs(ctx, layout, allowInput);
+    if (!options.compactSheetMode) {
+        drawSceneTabs(ctx, layout, allowInput);
+    }
     if (!hideToolStrip) {
         drawToolStrip(ctx, layout, allowInput);
     }

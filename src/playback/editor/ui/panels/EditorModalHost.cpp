@@ -41,16 +41,26 @@ std::string trOrFallbackFmt(char const* key, char const* fallback, Args&&... arg
     return fallback;
 }
 
+float compactScale(ImVec2 displaySize) { return std::clamp(displaySize.x / 1280.0f, 0.72f, 1.45f); }
+
 ImVec2 targetModalSize(state::editor::EditorModal modal, bool isCompact, float scale, ImVec2 displaySize) {
     if (isCompact) {
-        float const s = std::max(0.5f, displaySize.x / 1280.0f);
-        return {656.0f * s, 516.0f * s};
+        float const s = compactScale(displaySize);
+        switch (modal) {
+        case state::editor::EditorModal::Export:
+            return {960.0f * s, 576.0f * s};
+        case state::editor::EditorModal::ExportReceipt:
+            return {820.0f * s, 520.0f * s};
+        case state::editor::EditorModal::Settings:
+        default:
+            return {820.0f * s, 560.0f * s};
+        }
     }
     switch (modal) {
     case state::editor::EditorModal::Export:
         return {960.0f * scale, 620.0f * scale};
     case state::editor::EditorModal::ExportReceipt:
-        return {688.0f * scale, 368.0f * scale};
+        return {688.0f * scale, 436.0f * scale};
     case state::editor::EditorModal::Settings:
         return {640.0f * scale, 480.0f * scale};
     default:
@@ -125,8 +135,9 @@ void EditorModalHost::draw(
     if (safeRect.empty()) {
         safeRect = {0.0f, 0.0f, displaySize.x, displaySize.y};
     }
-    if (isCompact) {
-        float const notchBottom = ctx.layoutSolution.nativeTopExclusionRect.bottom();
+    float const modalScale = isCompact ? compactScale(displaySize) : scale;
+    if (isCompact && ctx.layoutSolution.nativeTopExclusionRect.h > 0.0f) {
+        float const notchBottom = ctx.layoutSolution.nativeTopExclusionRect.bottom() + 6.0f * modalScale;
         if (notchBottom > safeRect.y) {
             float const delta = notchBottom - safeRect.y;
             safeRect.y        = notchBottom;
@@ -134,7 +145,7 @@ void EditorModalHost::draw(
         }
     }
 
-    float const  padMargin = (isCompact ? 16.0f : 24.0f) * scale;
+    float const  padMargin = (isCompact ? 16.0f : 24.0f) * modalScale;
     ImVec2 const desired   = targetModalSize(modal, isCompact, scale, displaySize);
     float const  maxW      = std::max(1.0f, safeRect.w - padMargin * 2.0f);
     float const  maxH      = std::max(1.0f, safeRect.h - padMargin * 2.0f);
@@ -142,12 +153,12 @@ void EditorModalHost::draw(
     float const  modalH    = std::min(desired.y, maxH);
     ImVec2 const modalPos{safeRect.x + (safeRect.w - modalW) * 0.5f, safeRect.y + (safeRect.h - modalH) * 0.5f};
 
-    float const rounding = (isCompact ? 16.0f : 12.0f) * scale;
-    float const innerPad = (isCompact ? 16.0f : 20.0f) * scale;
+    float const rounding = isCompact ? 16.0f * modalScale : 12.0f * scale;
+    float const innerPad = 20.0f * modalScale;
 
     ImGui::SetNextWindowPos(modalPos, ImGuiCond_Always);
     ImGui::SetNextWindowSize({modalW, modalH}, ImGuiCond_Always);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {innerPad, isCompact ? 12.0f * scale : 14.0f * scale});
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {innerPad, 14.0f * modalScale});
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, rounding);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
     ImGui::PushStyleColor(ImGuiCol_WindowBg, theme::kBgPanel);
@@ -160,23 +171,23 @@ void EditorModalHost::draw(
     if (ImGui::Begin("##EditorActiveModal", nullptr, kModalFlags)) {
         if (modal == EditorModal::Export) {
             std::string const title = "playback.refactorEditor.compactShell.export"_tr();
-            drawHeaderBar(title.c_str(), ICON_EXPORT, theme::kAccent, isCompact, scale, closeRequested);
-            ImGui::Dummy({0.0f, 6.0f * scale});
+            drawHeaderBar(title.c_str(), ICON_EXPORT, theme::kAccent, isCompact, modalScale, closeRequested);
+            ImGui::Dummy({0.0f, 6.0f * modalScale});
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
             if (ImGui::BeginChild(
                     "##ExportModalBody",
                     {0.0f, 0.0f},
                     ImGuiChildFlags_None,
-                    ImGuiWindowFlags_NoBackground
+                    ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
                 )) {
                 exportPage.drawModalContent(ctx, previewTex, isCompact);
             }
             ImGui::EndChild();
             ImGui::PopStyleVar();
         } else if (modal == EditorModal::ExportReceipt) {
-            drawExportReceiptBody(ctx, isCompact, scale, closeRequested);
+            drawExportReceiptBody(ctx, isCompact, modalScale, closeRequested);
         } else if (modal == EditorModal::Settings) {
-            drawSettingsBodyHost(ctx, detailsPanel, isCompact, scale, closeRequested);
+            drawSettingsBodyHost(ctx, detailsPanel, isCompact, modalScale, closeRequested);
         }
     }
     ImGui::End();
@@ -196,7 +207,7 @@ void EditorModalHost::drawHeaderBar(
     float       scale,
     bool&       closeRequested
 ) {
-    float const closeSize = isCompact ? std::max(36.0f * scale, metrics::iconButton()) : metrics::iconButton();
+    float const closeSize = isCompact ? 44.0f * scale : metrics::iconButton();
     float const availW    = ImGui::GetContentRegionAvail().x;
     float const startX    = ImGui::GetCursorPosX();
     float const startY    = ImGui::GetCursorPosY();
@@ -211,14 +222,20 @@ void EditorModalHost::drawHeaderBar(
     ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(theme::kText), "%s", title);
 
     ImGui::SetCursorPos({startX + availW - closeSize, startY + (rowH - closeSize) * 0.5f});
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, {0.0f, 0.0f});
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, {0.5f, 0.5f});
     ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, theme::kButtonHover);
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, theme::kButtonActive);
+    ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_NavCursor, IM_COL32(0, 0, 0, 0));
     ImGui::PushStyleColor(ImGuiCol_Text, theme::kTextSecondary);
     if (ImGui::Button((std::string(ICON_CLOSE) + "##modal-close").c_str(), {closeSize, closeSize})) {
         closeRequested = true;
     }
-    ImGui::PopStyleColor(4);
+    ImGui::PopStyleColor(6);
+    ImGui::PopStyleVar(3);
 
     ImGui::SetCursorPosY(startY + rowH + 6.0f * scale);
     ImDrawList* const dl    = ImGui::GetWindowDrawList();
@@ -259,15 +276,19 @@ void EditorModalHost::drawExportReceiptBody(
     std::string const dirPath =
         status.outputPath.has_parent_path() ? export_page_detail::pathUtf8(status.outputPath.parent_path()) : fullPath;
 
-    float const footerH = std::max(metrics::control(), isCompact ? 42.0f * scale : 34.0f * scale) + 18.0f * scale;
+    float const btnH    = isCompact ? 46.0f * scale : std::max(metrics::control(), 34.0f * scale);
+    float const footerH = btnH + (isCompact ? 24.0f : 18.0f) * scale;
     float const bodyH   = std::max(1.0f, ImGui::GetContentRegionAvail().y - footerH);
 
     if (ImGui::BeginChild("##ExportReceiptBody", {0.0f, bodyH}, ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground)) {
+        if (isCompact) {
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {ImGui::GetStyle().ItemSpacing.x, 4.0f * scale});
+        }
         // Output file card
         ImGui::PushStyleColor(ImGuiCol_ChildBg, theme::kSurfaceRaised);
         ImGui::PushStyleColor(ImGuiCol_Border, theme::kBorderSubtle);
         ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f * scale);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {12.0f * scale, 10.0f * scale});
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {12.0f * scale, isCompact ? 6.0f * scale : 10.0f * scale});
         if (ImGui::BeginChild(
                 "##ReceiptPathCard",
                 {0.0f, 0.0f},
@@ -291,7 +312,7 @@ void EditorModalHost::drawExportReceiptBody(
         ImGui::PopStyleVar(2);
         ImGui::PopStyleColor(2);
 
-        ImGui::Dummy({0.0f, 12.0f * scale});
+        ImGui::Dummy({0.0f, isCompact ? 6.0f * scale : 12.0f * scale});
 
         int64_t const effStart = (status.effectiveStartTick != 0 || status.effectiveEndTick != 0)
                                    ? status.effectiveStartTick
@@ -355,10 +376,10 @@ void EditorModalHost::drawExportReceiptBody(
         std::string const framesLabel  = trOrFallback("playback.refactorEditor.export.receiptFrames", "帧数");
         std::string const specLabel    = "playback.refactorEditor.export.resolution"_tr();
         std::string const formatLabel  = "playback.refactorEditor.export.format"_tr();
-        std::string const sizeLabel    = "playback.selectReplay.field.fileSize"_tr();
+        std::string const sizeLabel    = "playback.replayBrowser.field.fileSize"_tr();
         std::string const elapsedLabel = trOrFallback("playback.refactorEditor.export.receiptElapsed", "耗时");
 
-        ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {8.0f * scale, 8.0f * scale});
+        ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {8.0f * scale, isCompact ? 4.0f * scale : 8.0f * scale});
         if (!isCompact) {
             // Desktop: 2 columns x 3 rows.
             if (ImGui::BeginTable(
@@ -410,23 +431,28 @@ void EditorModalHost::drawExportReceiptBody(
                 ImGui::TableNextColumn();
                 drawInfoCell(elapsedLabel.c_str(), elapsedText, scale);
 
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn();
-                drawInfoCell(
-                    "playback.selectReplay.field.fileName"_tr().c_str(),
-                    fileName.empty() ? unknownLabel : fileName,
-                    scale
-                );
-                ImGui::TableNextColumn();
-                drawInfoCell(
-                    "playback.selectReplay.field.filePath"_tr().c_str(),
-                    dirPath.empty() ? unknownLabel : dirPath,
-                    scale
-                );
+                if (status.batchTotal > 1) {
+                    ImGui::TableNextRow();
+                    ImGui::TableNextColumn();
+                    drawInfoCell(
+                        "playback.replayBrowser.field.fileName"_tr().c_str(),
+                        fileName.empty() ? unknownLabel : fileName,
+                        scale
+                    );
+                    ImGui::TableNextColumn();
+                    drawInfoCell(
+                        "playback.replayBrowser.field.filePath"_tr().c_str(),
+                        dirPath.empty() ? unknownLabel : dirPath,
+                        scale
+                    );
+                }
                 ImGui::EndTable();
             }
         }
         ImGui::PopStyleVar();
+        if (isCompact) {
+            ImGui::PopStyleVar();
+        }
     }
     ImGui::EndChild();
 
@@ -434,16 +460,15 @@ void EditorModalHost::drawExportReceiptBody(
     ImDrawList* const dl     = ImGui::GetWindowDrawList();
     ImVec2 const      lineL  = ImGui::GetCursorScreenPos();
     dl->AddLine(lineL, {lineL.x + availW, lineL.y}, theme::kBorderSubtle, 1.0f);
-    ImGui::Dummy({0.0f, 10.0f * scale});
+    ImGui::Dummy({0.0f, isCompact ? 6.0f * scale : 10.0f * scale});
 
     double const now        = ImGui::GetTime();
     bool const   showCopied = now < mCopiedFeedbackUntil;
     bool const   canReveal  = ports::platformHost().traits().supportsRevealPath && !status.outputPath.empty();
-    float const  btnH       = std::max(metrics::control(), isCompact ? 42.0f * scale : 34.0f * scale);
     float const  gap        = 8.0f * scale;
 
     std::string const copyLabel = showCopied ? trOrFallback("playback.refactorEditor.export.copiedPath", "已复制路径")
-                                             : "playback.selectReplay.action.copyPath"_tr();
+                                             : "playback.replayBrowser.action.copyPath"_tr();
 
     if (!isCompact) {
         std::string const backLabel   = trOrFallback("playback.refactorEditor.export.backToEditor", "返回编辑器");
@@ -513,7 +538,16 @@ void EditorModalHost::drawExportReceiptBody(
             }
             ImGui::PopStyleColor(4);
         } else {
+            std::string const backLabel = trOrFallback("playback.refactorEditor.export.backToEditor", "返回编辑");
+            float const       halfW     = (availW - gap) * 0.5f;
             export_page_detail::pushButtonColors(false);
+            if (ImGui::Button((backLabel + "##receipt-back-c").c_str(), {halfW, btnH})) {
+                closeRequested = true;
+            }
+            ImGui::PopStyleColor(4);
+
+            ImGui::SameLine(0.0f, gap);
+            export_page_detail::pushButtonColors(true);
             if (ImGui::Button(
                     (std::string(ICON_COPY) + "  " + copyLabel + "##receipt-copy-full").c_str(),
                     {-FLT_MIN, btnH}
@@ -538,7 +572,8 @@ void EditorModalHost::drawSettingsBodyHost(
     std::string const title = "playback.refactorEditor.compactShell.settings"_tr();
     drawHeaderBar(title.c_str(), ICON_SETTINGS, theme::kAccent, isCompact, scale, closeRequested);
 
-    float const footerH = std::max(metrics::control(), isCompact ? 42.0f * scale : 34.0f * scale) + 18.0f * scale;
+    float const btnH    = isCompact ? 46.0f * scale : std::max(metrics::control(), 34.0f * scale);
+    float const footerH = btnH + 18.0f * scale;
     float const bodyH   = std::max(1.0f, ImGui::GetContentRegionAvail().y - footerH);
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});
@@ -565,7 +600,6 @@ void EditorModalHost::drawSettingsBodyHost(
     dl->AddLine(lineL, {lineL.x + availW, lineL.y}, theme::kBorderSubtle, 1.0f);
     ImGui::Dummy({0.0f, 10.0f * scale});
 
-    float const       btnH       = std::max(metrics::control(), isCompact ? 42.0f * scale : 34.0f * scale);
     std::string const closeLabel = "playback.refactorEditor.compactShell.close"_tr();
     export_page_detail::pushButtonColors(false);
     if (ImGui::Button((closeLabel + "##settings-modal-close").c_str(), {-FLT_MIN, btnH})) {

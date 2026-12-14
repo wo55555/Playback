@@ -206,9 +206,9 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
     float const minTop = std::max(safeRect.y, ctx.layoutSolution.nativeTopExclusionRect.bottom() + 6.0f * s);
     float const maxBot = std::max(minTop + 1.0f, safeRect.bottom());
 
-    float const pad     = 24.0f * s;
-    float const targetW = 656.0f * s;
-    float const targetH = 432.0f * s;
+    float const pad     = (mSubpage == Subpage::Root) ? 20.0f * s : 24.0f * s;
+    float const targetW = (mSubpage == Subpage::Root) ? 680.0f * s : 656.0f * s;
+    float const targetH = (mSubpage == Subpage::Root) ? 456.0f * s : 432.0f * s;
     float const modalW  = std::min(targetW, std::max(1.0f, safeRect.w - 16.0f * s));
     float const modalH  = std::min(targetH, std::max(1.0f, maxBot - minTop));
     float const modalX  = safeRect.x + (safeRect.w - modalW) * 0.5f;
@@ -231,7 +231,7 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
 
     if (ImGui::Begin("##CompactMenuModal", nullptr, kModalFlags)) {
         float const  innerW     = ImGui::GetContentRegionAvail().x;
-        float const  headerH    = 72.0f * s;
+        float const  headerH    = (mSubpage == Subpage::Root) ? 56.0f * s : 72.0f * s;
         float const  btnSz      = std::min(headerH - 12.0f * s, 44.0f * s);
         ImVec2 const hdrStart   = ImGui::GetCursorScreenPos();
         float const  hdrCenterY = hdrStart.y + headerH * 0.5f;
@@ -250,8 +250,8 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
             ImGui::SetCursorScreenPos({hdrStart.x, hdrStart.y + headerH});
 
             float const colGap = 12.0f * s;
-            float const rowGap = 6.0f * s;
-            float const cellW  = std::max(1.0f, std::min(298.0f * s, (innerW - colGap) * 0.5f));
+            float const rowGap = 10.0f * s;
+            float const cellW  = std::max(1.0f, (innerW - colGap) * 0.5f);
             float const cellH  = 72.0f * s;
 
             bool const exportActive = ctx.state.exportStatus.state == exporting::ExportState::Running
@@ -264,9 +264,12 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                     "##CompactMenuGrid",
                     {0.0f, 0.0f},
                     ImGuiChildFlags_None,
-                    ImGuiWindowFlags_NoBackground
+                    ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
                 )) {
+                float const rowStep = cellH + rowGap;
+
                 // Row 1: Export | Recent Result
+                ImGui::SetCursorPos({0.0f, 0.0f});
                 if (drawMenuTile(
                         "export",
                         ICON_EXPORT,
@@ -280,7 +283,7 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                     )) {
                     ctx.dispatch(state::editor::actions::OpenExportDialog{});
                 }
-                ImGui::SameLine(0.0f, colGap);
+                ImGui::SetCursorPos({cellW + colGap, 0.0f});
                 if (drawMenuTile(
                         "recent-result",
                         ICON_FILE_VIDEO,
@@ -295,9 +298,8 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                     ctx.dispatch(state::editor::actions::OpenExportReceiptModal{});
                 }
 
-                ImGui::Dummy({0.0f, rowGap});
-
                 // Row 2: Camera Props | World
+                ImGui::SetCursorPos({0.0f, rowStep});
                 if (drawMenuTile(
                         "camera-props",
                         ICON_CAMERA,
@@ -313,7 +315,7 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                     panels.details.setActivePage(state::editor::InspectorPage::Selection);
                     ctx.dispatch(state::editor::actions::SetInspectorPage{state::editor::InspectorPage::Selection});
                 }
-                ImGui::SameLine(0.0f, colGap);
+                ImGui::SetCursorPos({cellW + colGap, rowStep});
                 if (drawMenuTile(
                         "world",
                         ICON_WORLD,
@@ -330,9 +332,8 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                     ctx.dispatch(state::editor::actions::SetInspectorPage{state::editor::InspectorPage::World});
                 }
 
-                ImGui::Dummy({0.0f, rowGap});
-
                 // Row 3: Settings | Playback Speed
+                ImGui::SetCursorPos({0.0f, rowStep * 2.0f});
                 if (drawMenuTile(
                         "settings",
                         ICON_SETTINGS,
@@ -346,7 +347,7 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                     )) {
                     ctx.dispatch(state::editor::actions::OpenSettingsModal{});
                 }
-                ImGui::SameLine(0.0f, colGap);
+                ImGui::SetCursorPos({cellW + colGap, rowStep * 2.0f});
                 if (drawMenuTile(
                         "playback-speed",
                         ICON_CLOCK,
@@ -361,11 +362,10 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                     mSubpage = Subpage::Speed;
                 }
 
-                ImGui::Dummy({0.0f, rowGap});
-
                 // Row 4: Save | Back to List
                 std::string const saveBadge =
                     ctx.state.persistence.dirty ? "playback.refactorEditor.compactShell.unsaved"_tr() : std::string{};
+                ImGui::SetCursorPos({0.0f, rowStep * 3.0f});
                 if (drawMenuTile(
                         "save",
                         ICON_SAVE,
@@ -380,7 +380,7 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
                     ctx.submitAction({state::EditorActionType::SaveProject});
                     closeMenu = true;
                 }
-                ImGui::SameLine(0.0f, colGap);
+                ImGui::SetCursorPos({cellW + colGap, rowStep * 3.0f});
                 if (drawMenuTile(
                         "back-to-list",
                         ICON_BACK,

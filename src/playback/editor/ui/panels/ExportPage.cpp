@@ -58,6 +58,8 @@ float gLabelWidth = 0.0f;
 float gControlX = 0.0f;
 // Window-local x where the current row starts.
 float gRowStartX = 0.0f;
+// Optional button height override for compact modal segments.
+float gCompactControlHeight = 0.0f;
 
 [[nodiscard]] export_layout::RowLayout rowLayoutFor(float avail) {
     return export_layout::rowLayout(avail, gLabelWidth, kMinLabelColumn, kMinControlWidth);
@@ -366,7 +368,8 @@ bool segmented(
         pushButtonColors(i == index);
         ImGui::BeginDisabled(reason != nullptr);
         float const width = stack ? -FLT_MIN : widths[static_cast<std::size_t>(i)];
-        if (ImGui::Button(shown[static_cast<std::size_t>(i)].c_str(), {width, metrics::control()}) && i != index) {
+        float const btnH  = gCompactControlHeight > 0.0f ? gCompactControlHeight : metrics::control();
+        if (ImGui::Button(shown[static_cast<std::size_t>(i)].c_str(), {width, btnH}) && i != index) {
             index   = i;
             changed = true;
         }
@@ -713,11 +716,11 @@ void ExportPage::updateReadiness(EditorFrameContext const& ctx) {
         bool const nativeSize      = traits.exportsAtNativeSurfaceSize && s.resolutionX == 0 && s.resolutionY == 0
                                && s.ssaa == 1;
         bool const validCapture = nativeSize
-                               || (s.resolutionX >= export_page_detail::kMinExportDimension
-                                   && s.resolutionY >= export_page_detail::kMinExportDimension
-                                   && ex::supersampleFits(s.resolutionX, s.resolutionY, s.ssaa))
-                               && s.warmupFrames <= static_cast<uint32_t>(export_page_detail::kMaxWarmupFrames)
-                               && s.extraRenders <= ex::MaxExportExtraRenders;
+                               || ((s.resolutionX >= export_page_detail::kMinExportDimension
+                                    && s.resolutionY >= export_page_detail::kMinExportDimension
+                                    && ex::supersampleFits(s.resolutionX, s.resolutionY, s.ssaa))
+                                   && s.warmupFrames <= static_cast<uint32_t>(export_page_detail::kMaxWarmupFrames)
+                                   && s.extraRenders <= ex::MaxExportExtraRenders);
         char const* problem = nullptr;
         if (!state.capabilities.videoExport || !formatAvailable) {
             problem = "playback.refactorEditor.export.ffmpegUnavailable";
@@ -1136,17 +1139,22 @@ void ExportPage::drawModalContent(EditorFrameContext const& ctx, ImTextureID pre
     if (!state.project) return;
     handleResumeAndScroll(ctx);
 
-    float const scale         = metrics::scale();
-    float const ctrlH         = metrics::control();
+    float const scale        = metrics::scale();
+    float const compactScale = std::clamp(ImGui::GetIO().DisplaySize.x / 1280.0f, 0.72f, 1.45f);
+    float const sScale       = isCompact ? compactScale : scale;
+    float const ctrlH = isCompact ? std::min(metrics::control(), std::round(44.0f * compactScale)) : metrics::control();
     auto const& status        = state.exportStatus;
     bool const  exportActive  = ex::isExportActive(status.state);
     auto const  traits        = ports::platformHost().traits();
     bool const  supportsVideo = state.capabilities.ffmpegVideoExport && traits.supportsVideoEncoding;
     auto&       s             = mState.settings;
 
+    if (isCompact) {
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {ImGui::GetStyle().ItemSpacing.x, 8.0f * compactScale});
+    }
     ImGui::PushStyleVar(
         ImGuiStyleVar_FramePadding,
-        {6.0f * scale, std::max(0.0f, (ctrlH - ImGui::GetFontSize()) * 0.5f)}
+        {6.0f * sScale, std::max(0.0f, (ctrlH - ImGui::GetFontSize()) * 0.5f)}
     );
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f * scale);
     ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 0.4f);
@@ -1264,22 +1272,24 @@ void ExportPage::drawModalContent(EditorFrameContext const& ctx, ImTextureID pre
                                        : nullptr,
             };
             int mode = static_cast<int>(s.rangeMode);
+            gCompactControlHeight = ctrlH;
             if (export_page_detail::segmented("##compact-range-mode", labels, mode, reasons)) {
                 s.rangeMode = static_cast<ex::ExportRangeMode>(mode);
             }
+            gCompactControlHeight = 0.0f;
             if (s.rangeMode == ex::ExportRangeMode::SequenceInOut) {
                 int const   totalTicks = std::max(0, state.totalTicks);
                 int const   start      = static_cast<int>(s.startTick);
                 int const   end        = static_cast<int>(s.endTick);
-                float const gap        = 6.0f * scale;
+                float const gap        = 6.0f * compactScale;
                 float const halfW      = std::floor((innerW - gap) * 0.5f);
-                if (property::choiceChip(
+                ImGui::PushStyleColor(ImGuiCol_Border, theme::withAlpha(theme::kExportBracket, 0x80));
+                export_page_detail::pushButtonColors(false);
+                if (ImGui::Button(
                         ("playback.refactorEditor.export.startRangeChip"_tr(widgets::formatTick(start))
                          + "##compact-in")
                             .c_str(),
-                        false,
-                        halfW,
-                        theme::kExportBracket
+                        {halfW, ctrlH}
                     )) {
                     ctx.dispatch(
                         state::editor::actions::OpenTickInput{
@@ -1290,13 +1300,13 @@ void ExportPage::drawModalContent(EditorFrameContext const& ctx, ImTextureID pre
                         }
                     );
                 }
+                ImGui::PopStyleColor(4);
                 ImGui::SameLine(0.0f, gap);
-                if (property::choiceChip(
+                export_page_detail::pushButtonColors(false);
+                if (ImGui::Button(
                         ("playback.refactorEditor.export.endRangeChip"_tr(widgets::formatTick(end)) + "##compact-out")
                             .c_str(),
-                        false,
-                        -1.0f,
-                        theme::kExportBracket
+                        {-FLT_MIN, ctrlH}
                     )) {
                     ctx.dispatch(
                         state::editor::actions::OpenTickInput{
@@ -1307,6 +1317,8 @@ void ExportPage::drawModalContent(EditorFrameContext const& ctx, ImTextureID pre
                         }
                     );
                 }
+                ImGui::PopStyleColor(4);
+                ImGui::PopStyleColor();
             }
             ImGui::Spacing();
             drawCoverageComparison(ctx, innerW, true);
@@ -1417,6 +1429,9 @@ void ExportPage::drawModalContent(EditorFrameContext const& ctx, ImTextureID pre
 
     if (supportsVideo) drawFormatTable(0.0f);
     ImGui::PopStyleVar(3);
+    if (isCompact) {
+        ImGui::PopStyleVar();
+    }
 }
 
 void ExportPage::drawFormatTable(float panelLeftX) {

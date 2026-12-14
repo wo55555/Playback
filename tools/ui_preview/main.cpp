@@ -1279,43 +1279,75 @@ struct PreviewApp {
             }
         };
 
+        namespace browser_ns      = playback::state::browser;
+        namespace browser_actions = browser_ns::actions;
+
         auto switchBrowserToList = [&](int w, int h) -> bool {
-            warmupFrames(PreviewScreen::ReplayBrowser, w, h, 1.0f, false, 4);
-            if (findActiveWindowContaining("##list-row")) return true;
-            auto* topBar = findActiveWindowContaining("##rb-topbar");
-            if (!topBar) return false;
-            float const scale = playback::editor::ui::calculateReplayUIScale(
-                playback::editor::ui::currentUiScaleTier(),
-                static_cast<float>(h)
-            );
-            float const clickY = topBar->Pos.y + topBar->Size.y * 0.5f;
-            float const clickX = topBar->Pos.x + topBar->Size.x - std::round(16.0f * scale) - std::round(18.0f * scale);
-            injectClick(PreviewScreen::ReplayBrowser, w, h, 1.0f, false, clickX, clickY);
-            warmupFrames(PreviewScreen::ReplayBrowser, w, h, 1.0f, false, 14);
+            browserViewModel.dispatch(browser_actions::SetViewMode{browser_ns::BrowserViewMode::Details});
+            warmupFrames(PreviewScreen::ReplayBrowser, w, h, 1.0f, false, 6);
             return findActiveWindowContaining("##list-row") != nullptr;
         };
 
         auto switchBrowserToGrid = [&](int w, int h) -> bool {
-            warmupFrames(PreviewScreen::ReplayBrowser, w, h, 1.0f, false, 4);
-            if (findActiveWindowContaining("##card")) return true;
-            auto* topBar = findActiveWindowContaining("##rb-topbar");
-            if (!topBar) return false;
-            float const scale = playback::editor::ui::calculateReplayUIScale(
-                playback::editor::ui::currentUiScaleTier(),
-                static_cast<float>(h)
+            browserViewModel.dispatch(browser_actions::SetViewMode{browser_ns::BrowserViewMode::Grid});
+            warmupFrames(PreviewScreen::ReplayBrowser, w, h, 1.0f, false, 6);
+            return findActiveWindowContaining("##card") != nullptr;
+        };
+
+        auto resetEditorOverlays = [&]() {
+            editorViewModel.dispatch(editor_actions::CloseActiveModal{});
+            editorViewModel.dispatch(editor_actions::CancelTickInput{});
+            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{false});
+            editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{false});
+            editorViewModel.dispatch(
+                editor_actions::SetInspectorPage{playback::state::editor::InspectorPage::Selection}
             );
-            float const clickY = topBar->Pos.y + topBar->Size.y * 0.5f;
-            for (int step = 2; step <= 14; ++step) {
-                float const clickX = topBar->Pos.x + topBar->Size.x - std::round(16.0f * scale)
-                                   - std::round(static_cast<float>(step) * 18.0f * scale);
-                injectClick(PreviewScreen::ReplayBrowser, w, h, 1.0f, false, clickX, clickY);
-                warmupFrames(PreviewScreen::ReplayBrowser, w, h, 1.0f, false, 4);
-                if (findActiveWindowContaining("##card")) {
-                    warmupFrames(PreviewScreen::ReplayBrowser, w, h, 1.0f, false, 12);
-                    return true;
+            uiHost.setSoftKeyboardHeightPx(0.0f);
+        };
+
+        auto setMockCam1ClipOutTick = [&](int outTick) {
+            if (!mock.editorState.project) return;
+            auto updated = std::make_shared<playback::state::editing::model::EditorStateExt>(*mock.editorState.project);
+            updated->exportInTick  = 0;
+            updated->exportOutTick = 1200;
+            if (!updated->cameras.empty() && !updated->cameras[0].clips.empty()) {
+                updated->cameras[0].clips[0].outTick = outTick;
+            }
+            if (!updated->scenes.empty()) {
+                updated->scenes[0].exportInTick  = 0;
+                updated->scenes[0].exportOutTick = 1200;
+                if (!updated->scenes[0].cameras.empty() && !updated->scenes[0].cameras[0].clips.empty()) {
+                    updated->scenes[0].cameras[0].clips[0].outTick = outTick;
                 }
             }
-            return findActiveWindowContaining("##card") != nullptr;
+            mock.editorState.project = std::move(updated);
+        };
+
+        auto populateMockCompletedExport = [&](int w, int h, float dpi, bool android) {
+            auto& st              = mock.editorState.exportStatus;
+            st                    = {};
+            st.state              = playback::exporting::ExportState::Running;
+            st.format             = playback::exporting::ExportFormat::Mp4Video;
+            st.outputPath         = "E:/Replays/Exports/Survival_Season_4_001.mp4";
+            st.writtenFrames      = 1800;
+            st.totalFrames        = 1800;
+            st.requestedStartTick = 0;
+            st.requestedEndTick   = 1200;
+            st.effectiveStartTick = 0;
+            st.effectiveEndTick   = 1200;
+            st.outputBytes        = 48ULL * 1024ULL * 1024ULL;
+            st.elapsedSeconds     = 12.4;
+            st.outputWidth        = 1920;
+            st.outputHeight       = 1080;
+            st.outputFrameRate    = {60, 1};
+            st.outputContainer    = playback::exporting::ExportContainer::Mp4;
+            st.outputCodec        = playback::exporting::ExportVideoCodec::H264;
+            warmupFrames(PreviewScreen::ReplayEditor, w, h, dpi, android, 2);
+
+            st.state = playback::exporting::ExportState::Completed;
+            warmupFrames(PreviewScreen::ReplayEditor, w, h, dpi, android, 2);
+
+            st.state = playback::exporting::ExportState::Idle;
         };
 
         if (runPc) {
@@ -1354,10 +1386,14 @@ struct PreviewApp {
             if (!switchBrowserToGrid(1600, 900)) {
                 std::fprintf(stderr, "Warning: could not verify grid view restoration for 03_pc_list_modal\n");
             }
-            injectKeyPress(PreviewScreen::ReplayBrowser, 1600, 900, 1.0f, false, ImGuiKey_DownArrow);
-            injectKeyPress(PreviewScreen::ReplayBrowser, 1600, 900, 1.0f, false, ImGuiKey_I);
+            if (mock.editorState.browser.snapshot && !mock.editorState.browser.snapshot->replays.empty()) {
+                browserViewModel.dispatch(
+                    browser_actions::SelectItem{mock.editorState.browser.snapshot->replays[0].replayId, 0, false, false}
+                );
+                browserViewModel.dispatch(browser_actions::SetDetailDrawerOpen{true});
+            }
             warmupFrames(PreviewScreen::ReplayBrowser, 1600, 900, 1.0f, false, 6);
-            if (!findActiveWindowContaining("##rb-modal-overlay")) {
+            if (!findActiveWindowContaining("##rb-modal-overlay") && !findActiveWindowContaining("##rb-detail")) {
                 std::fprintf(stderr, "Warning: PC replay detail modal was not detected open\n");
             }
             if (!captureScene(
@@ -1390,8 +1426,7 @@ struct PreviewApp {
 
             // 05: PC Editor Expanded 1600x900
             editorViewModel.selection().clear();
-            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{false});
-            editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{false});
+            resetEditorOverlays();
             if (!captureScene(
                     opts.outDir,
                     "05_pc_editor_expanded_1600x900.png",
@@ -1406,6 +1441,7 @@ struct PreviewApp {
             }
 
             // 06: PC Editor Keyframe Inspector 1600x900
+            resetEditorOverlays();
             editorViewModel.dispatch(editor_actions::FocusCameraKeyframe{"cam-1", 80});
             if (!captureScene(
                     opts.outDir,
@@ -1420,15 +1456,15 @@ struct PreviewApp {
                 return false;
             }
 
-            // 07: PC Editor Medium Rail 780x620
-            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{false});
-            editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{false});
+            // 07: PC Editor World Inspector 1600x900
+            resetEditorOverlays();
+            editorViewModel.dispatch(editor_actions::SetInspectorPage{playback::state::editor::InspectorPage::World});
             if (!captureScene(
                     opts.outDir,
-                    "07_pc_editor_medium_rail_780x620.png",
+                    "07_pc_editor_world_inspector_1600x900.png",
                     PreviewScreen::ReplayEditor,
-                    780,
-                    620,
+                    1600,
+                    900,
                     1.0f,
                     false,
                     6
@@ -1436,31 +1472,68 @@ struct PreviewApp {
                 return false;
             }
 
-            // 08: PC Editor Medium Drawer 780x620
-            editorViewModel.dispatch(editor_actions::FocusCameraKeyframe{"cam-1", 80});
-            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{true});
+            // 08: PC Editor Export Modal with UX-9 Gap Preflight 1600x900
+            resetEditorOverlays();
+            setMockCam1ClipOutTick(960);
+            editorViewModel.dispatch(editor_actions::OpenExportDialog{});
             if (!captureScene(
                     opts.outDir,
-                    "08_pc_editor_medium_drawer_780x620.png",
+                    "08_pc_editor_export_modal_1600x900.png",
                     PreviewScreen::ReplayEditor,
-                    780,
-                    620,
+                    1600,
+                    900,
                     1.0f,
                     false,
                     6
                 )) {
                 return false;
             }
+            setMockCam1ClipOutTick(1200);
+            editorViewModel.dispatch(editor_actions::CloseActiveModal{});
 
-            // 09: PC Editor Compact 760x420
-            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{false});
-            editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{false});
+            // 09: PC Editor Export Receipt Modal 1600x900
+            resetEditorOverlays();
+            populateMockCompletedExport(1600, 900, 1.0f, false);
             if (!captureScene(
                     opts.outDir,
-                    "09_pc_editor_compact_760x420.png",
+                    "09_pc_editor_export_receipt_1600x900.png",
                     PreviewScreen::ReplayEditor,
-                    760,
-                    420,
+                    1600,
+                    900,
+                    1.0f,
+                    false,
+                    6
+                )) {
+                return false;
+            }
+            editorViewModel.dispatch(editor_actions::CloseActiveModal{});
+
+            // 10: PC Editor Settings Modal 1600x900
+            resetEditorOverlays();
+            editorViewModel.dispatch(editor_actions::OpenSettingsModal{});
+            if (!captureScene(
+                    opts.outDir,
+                    "10_pc_editor_settings_modal_1600x900.png",
+                    PreviewScreen::ReplayEditor,
+                    1600,
+                    900,
+                    1.0f,
+                    false,
+                    6
+                )) {
+                return false;
+            }
+            editorViewModel.dispatch(editor_actions::CloseActiveModal{});
+
+            // 11: PC Editor Medium 780x620
+            editorViewModel.selection().clear();
+            resetEditorOverlays();
+            if (!captureScene(
+                    opts.outDir,
+                    "11_pc_editor_medium_780x620.png",
+                    PreviewScreen::ReplayEditor,
+                    780,
+                    620,
                     1.0f,
                     false,
                     6
@@ -1472,11 +1545,12 @@ struct PreviewApp {
         if (runAndroid) {
             // Ensure browser starts in grid mode with modal closed before Android captures.
             ensureBrowserModalClosed(1280, 720, 2.0f, true);
+            resetEditorOverlays();
 
-            // 10: Android Replay Browser Grid 1280x720 @2x Touch
+            // 12: Android Replay Browser Grid 1280x720 @2x Touch
             if (!captureScene(
                     opts.outDir,
-                    "10_android_list_grid_1280x720.png",
+                    "12_android_list_grid_1280x720.png",
                     PreviewScreen::ReplayBrowser,
                     1280,
                     720,
@@ -1487,21 +1561,21 @@ struct PreviewApp {
                 return false;
             }
 
-            // 11: Android Replay Browser Detail Modal 1280x720 @2x Touch
+            // 13: Android Replay Browser Detail Modal 1280x720 @2x Touch
             if (auto* firstCard = findActiveWindowContaining("##card"); firstCard != nullptr) {
                 float const tapX = firstCard->Pos.x + firstCard->Size.x * 0.5f;
                 float const tapY = firstCard->Pos.y + firstCard->Size.y * 0.35f;
                 injectClick(PreviewScreen::ReplayBrowser, 1280, 720, 2.0f, true, tapX, tapY);
                 warmupFrames(PreviewScreen::ReplayBrowser, 1280, 720, 2.0f, true, 6);
             } else {
-                std::fprintf(stderr, "Warning: could not locate replay card for 11_android_list_modal\n");
+                std::fprintf(stderr, "Warning: could not locate replay card for 13_android_list_modal\n");
             }
             if (!findActiveWindowContaining("##rb-modal-overlay") && !findActiveWindowContaining("##rb-detail")) {
                 std::fprintf(stderr, "Warning: Android replay detail modal was not detected open\n");
             }
             if (!captureScene(
                     opts.outDir,
-                    "11_android_list_modal_1280x720.png",
+                    "13_android_list_modal_1280x720.png",
                     PreviewScreen::ReplayBrowser,
                     1280,
                     720,
@@ -1513,12 +1587,12 @@ struct PreviewApp {
             }
             ensureBrowserModalClosed(1280, 720, 2.0f, true);
 
-            // 12: Android Editor Main 1280x720 @2x Touch
-            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{false});
-            editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{false});
+            // 14: Android Editor Main 1280x720 @2x Touch
+            editorViewModel.selection().clear();
+            resetEditorOverlays();
             if (!captureScene(
                     opts.outDir,
-                    "12_android_editor_main_1280x720.png",
+                    "14_android_editor_main_1280x720.png",
                     PreviewScreen::ReplayEditor,
                     1280,
                     720,
@@ -1529,29 +1603,12 @@ struct PreviewApp {
                 return false;
             }
 
-            // 13: Android Editor Right SideSheet 1280x720 @2x Touch
-            editorViewModel.dispatch(editor_actions::FocusCameraKeyframe{"cam-1", 80});
-            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{true});
-            editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{false});
-            if (!captureScene(
-                    opts.outDir,
-                    "13_android_editor_sidesheet_1280x720.png",
-                    PreviewScreen::ReplayEditor,
-                    1280,
-                    720,
-                    2.0f,
-                    true,
-                    6
-                )) {
-                return false;
-            }
-
-            // 14: Android Editor Multi-Track BottomSheet 1280x720 @2x Touch
-            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{false});
+            // 15: Android Editor Multi-Track 1280x720 @2x Touch
+            resetEditorOverlays();
             editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{true});
             if (!captureScene(
                     opts.outDir,
-                    "14_android_editor_multitrack_1280x720.png",
+                    "15_android_editor_multitrack_1280x720.png",
                     PreviewScreen::ReplayEditor,
                     1280,
                     720,
@@ -1561,27 +1618,18 @@ struct PreviewApp {
                 )) {
                 return false;
             }
-
-            // 15: Android Editor Jog Wheel 1280x720 @2x Touch
-            editorViewModel.dispatch(editor_actions::SetInspectorDrawerOpen{false});
             editorViewModel.dispatch(editor_actions::SetCompactTimelineExpanded{false});
-            warmupFrames(PreviewScreen::ReplayEditor, 1280, 720, 2.0f, true, 6);
-            if (auto* scrubDock = ImGui::FindWindowByName("##CompactScrubDock"); scrubDock != nullptr) {
-                constexpr float kDp  = 2.0f;
-                float const     tapX = scrubDock->Pos.x + scrubDock->Size.x - 8.0f * kDp - 20.0f * kDp;
-                float const     tapY = scrubDock->Pos.y + scrubDock->Size.y * 0.5f;
-                injectClick(PreviewScreen::ReplayEditor, 1280, 720, 2.0f, true, tapX, tapY);
-                warmupFrames(PreviewScreen::ReplayEditor, 1280, 720, 2.0f, true, 6);
-            } else {
-                std::fprintf(stderr, "Warning: could not locate ##CompactScrubDock for 15_android_editor_jogwheel\n");
+
+            // 16: Android Editor Compact Menu Modal 1280x720 @2x Touch
+            resetEditorOverlays();
+            if (!editorViewModel.uiState().exportUi.hasLastCompletedExport) {
+                populateMockCompletedExport(1280, 720, 2.0f, true);
+                editorViewModel.dispatch(editor_actions::CloseActiveModal{});
             }
-            auto* jogWin = ImGui::FindWindowByName("##CompactJogWheel");
-            if (!jogWin || (!jogWin->Active && !jogWin->WasActive)) {
-                std::fprintf(stderr, "Warning: ##CompactJogWheel was not detected open\n");
-            }
+            editorViewModel.dispatch(editor_actions::OpenCompactMenu{});
             if (!captureScene(
                     opts.outDir,
-                    "15_android_editor_jogwheel_1280x720.png",
+                    "16_android_editor_menu_modal_1280x720.png",
                     PreviewScreen::ReplayEditor,
                     1280,
                     720,
@@ -1591,6 +1639,64 @@ struct PreviewApp {
                 )) {
                 return false;
             }
+            editorViewModel.dispatch(editor_actions::CloseActiveModal{});
+
+            // 17: Android Editor Tick IME 1280x720 @2x Touch
+            resetEditorOverlays();
+            uiHost.setSoftKeyboardHeightPx(288.0f);
+            editorViewModel.dispatch(
+                editor_actions::OpenTickInput{playback::state::editor::TickInputTarget::Playhead, 80, 0, 1880}
+            );
+            if (!captureScene(
+                    opts.outDir,
+                    "17_android_editor_tick_ime_1280x720.png",
+                    PreviewScreen::ReplayEditor,
+                    1280,
+                    720,
+                    2.0f,
+                    true,
+                    6
+                )) {
+                return false;
+            }
+            editorViewModel.dispatch(editor_actions::CancelTickInput{});
+            uiHost.setSoftKeyboardHeightPx(0.0f);
+
+            // 18: Android Editor Export Modal with UX-9 Gap Preflight 1280x720 @2x Touch
+            resetEditorOverlays();
+            setMockCam1ClipOutTick(960);
+            editorViewModel.dispatch(editor_actions::OpenExportDialog{});
+            if (!captureScene(
+                    opts.outDir,
+                    "18_android_editor_export_modal_1280x720.png",
+                    PreviewScreen::ReplayEditor,
+                    1280,
+                    720,
+                    2.0f,
+                    true,
+                    6
+                )) {
+                return false;
+            }
+            setMockCam1ClipOutTick(1200);
+            editorViewModel.dispatch(editor_actions::CloseActiveModal{});
+
+            // 19: Android Editor Export Receipt Modal 1280x720 @2x Touch
+            resetEditorOverlays();
+            editorViewModel.dispatch(editor_actions::OpenExportReceiptModal{});
+            if (!captureScene(
+                    opts.outDir,
+                    "19_android_editor_export_receipt_1280x720.png",
+                    PreviewScreen::ReplayEditor,
+                    1280,
+                    720,
+                    2.0f,
+                    true,
+                    6
+                )) {
+                return false;
+            }
+            editorViewModel.dispatch(editor_actions::CloseActiveModal{});
         }
 
         return true;

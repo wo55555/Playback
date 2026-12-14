@@ -96,21 +96,9 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
     bool const             modalOpen    = ctx.ui.activeModal != state::editor::EditorModal::None;
     bool const             popupOpen    = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
     bool const             blockInputs  = modalOpen || popupOpen;
-    bool const             exportActive = exporting::isExportActive(ctx.state.exportStatus.state);
     ImGuiWindowFlags const inputBlock   = blockInputs ? ImGuiWindowFlags_NoInputs : ImGuiWindowFlags_None;
     // Splitter bands overlap the panel edges, so a clicked panel must not rise above them.
     ImGuiWindowFlags const panelLayer = ImGuiWindowFlags_NoBringToFrontOnFocus;
-
-    auto intersectRect = [](core::ui::RectF a, core::ui::RectF b) noexcept -> core::ui::RectF {
-        if (a.empty()) return b;
-        if (b.empty()) return a;
-        float const x0 = std::max(a.x, b.x);
-        float const y0 = std::max(a.y, b.y);
-        float const x1 = std::min(a.right(), b.right());
-        float const y1 = std::min(a.bottom(), b.bottom());
-        if (x1 <= x0 || y1 <= y0) return core::ui::RectF{};
-        return core::ui::RectF{x0, y0, x1 - x0, y1 - y0};
-    };
 
     auto drawMenuBar = [&] {
         ImGui::SetNextWindowPos(ImVec2(safeRect.x, safeRect.y));
@@ -262,7 +250,7 @@ void DesktopWorkspaceShell::draw(EditorShellPanels& panels, EditorFrameContext c
                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar
                     | ImGuiWindowFlags_NoScrollWithMouse | panelLayer | underDrawerInputBlock
             );
-            panels.timeline.drawDesktopTransportBar(ctx, !blockInputs && !pointerOverDrawer);
+            panels.timeline.drawDesktopTransportBar(ctx, !blockInputs && !pointerOverDrawer, 0.0f);
             ImGui::End();
         }
 

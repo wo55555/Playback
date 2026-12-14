@@ -95,7 +95,7 @@ float CompactTickInputBar::draw(EditorFrameContext const& ctx, float imeHeightPx
 
     std::string const title       = targetTitle(tickInput.target);
     std::string const rangeText   = "playback.refactorEditor.transport.validRange"_tr(minTick, maxTick);
-    std::string const cancelLabel = "playback.refactorEditor.dialog.cancel"_tr();
+    std::string const cancelLabel = "playback.replayBrowser.dialog.cancel"_tr();
     std::string const okLabel     = "playback.refactorEditor.common.ok"_tr();
 
     ImGui::SetNextWindowPos(ImVec2(0.0f, barTop));
