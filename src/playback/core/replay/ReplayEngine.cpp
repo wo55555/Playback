@@ -1,5 +1,6 @@
 #include "playback/core/replay/ReplayEngine.h"
 
+#include "nlohmann/json.hpp"
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/core/format/ByteBuffer.h"
@@ -14,6 +15,7 @@
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 
@@ -117,6 +119,22 @@ struct SpawnAndCameraSeed {
     }
     return (sawInfo && recordedPacketDeclaresServerPacks(protocol::PacketIds::ResourcePacksInfo, latestInfo))
         || (sawStack && recordedPacketDeclaresServerPacks(protocol::PacketIds::ResourcePackStack, latestStack));
+}
+
+// CerealOnly snapshots may omit the manual pack list even when the archive contains packs.
+[[nodiscard]] bool archiveHasEmbeddedResourcePacks(std::filesystem::path const& filePath) {
+    auto const entry =
+        ports::zipArchive().readEntry(filePath, "resource_packs/index.json", 4ULL * 1024ULL * 1024ULL, nullptr);
+    if (!entry) {
+        return false;
+    }
+    try {
+        auto const index   = nlohmann::json::parse(*entry);
+        auto const folders = index.find("folders");
+        return folders != index.end() && folders->is_array() && !folders->empty();
+    } catch (nlohmann::json::exception const&) {
+        return false;
+    }
 }
 
 // BlockPos(Vec3) floors toward -inf (Minecraft.Windows.exe 26.60, floorf then cvttss2si at RVA 0x74F4EA2).
@@ -438,8 +456,15 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
         std::string                            snapshotErr;
         std::vector<format::SerializedPacket>  initialConfigPackets;
         if (mDispatch.loadInitialSnapshotPackets(snapshotPackets, &snapshotErr)) {
-            hasServerPacks = snapshotDeclaresServerResourcePacks(snapshotPackets);
+            hasServerPacks = snapshotDeclaresServerResourcePacks(snapshotPackets)
+                          || archiveHasEmbeddedResourcePacks(filePath);
             for (auto const& pkt : snapshotPackets) {
+                if (pkt.packetId == protocol::PacketIds::StartGame) {
+                    ports::StartGameEnvironmentValues env{};
+                    if (ports::packetCodec().parseStartGameEnvironment(pkt.payload, env)) {
+                        spec.randomSeed = env.randomSeed;
+                    }
+                }
                 if (pkt.isConfiguration) {
                     initialConfigPackets.push_back(format::SerializedPacket{pkt.packetId, pkt.payload});
                 }

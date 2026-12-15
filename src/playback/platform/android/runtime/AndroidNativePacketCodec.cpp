@@ -200,6 +200,7 @@ bool AndroidNativePacketCodec::parseStartGameEnvironment(
     if (values.daylightLocked) values.gameRuleDoDaylightCycle = out.gameRuleDoDaylightCycle;
     values.rainLevel = settings.get<float>(a.levelSettingsRainLevelOff);
     values.lightningLevel = settings.get<float>(a.levelSettingsLightningLevelOff);
+    if (a.levelSettingsSeedOff >= 0) values.randomSeed = settings.get<int64_t>(a.levelSettingsSeedOff);
     for (size_t i = 0; i < rules.count; ++i) {
         auto r = rules[i];
         if (!r.get<uint8_t>(a.gameRuleEnabledOff) || r.get<uint8_t>(a.gameRuleTypeOff) != 1) continue;
@@ -263,7 +264,7 @@ std::optional<std::string> AndroidNativePacketCodec::remapPlayerListFirstEntry(
         auto e = list[i];
         if (isRemove(p, e)) continue;
         if ((id && e.get<int64_t>(a.playerListAddUniqueIdOff) != *id)
-            || (uuid && e.get<Uuid>(a.playerListAddUuidOff) != *uuid)) return {};
+            || (uuid && e.get<Uuid>(a.playerListAddUuidOff) != *uuid)) continue;
         e.put(a.playerListAddUniqueIdOff, targetId);
         e.put(a.playerListAddUuidOff, targetUuid);
         auto result = p.write();

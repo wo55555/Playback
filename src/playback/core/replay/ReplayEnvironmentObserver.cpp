@@ -4,6 +4,7 @@
 #include "playback/ports/PacketCodec.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace playback::core::replay {
@@ -119,10 +120,14 @@ ObserveResult ReplayEnvironmentObserver::observe(
     if (kept.empty()) {
         return ObserveResult{.consumed = true, .cycleRuleFiltered = true};
     }
+    auto rewritten = ports::packetCodec().encodeGameRulesChanged(kept);
+    if (rewritten.empty()) {
+        return ObserveResult{.consumed = true, .cycleRuleFiltered = true};
+    }
     return ObserveResult{
         .consumed          = false,
         .cycleRuleFiltered = true,
-        .rewritten         = ports::packetCodec().encodeGameRulesChanged(kept),
+        .rewritten         = std::move(rewritten),
     };
 }
 

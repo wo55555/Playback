@@ -36,6 +36,7 @@
 #include "mc/network/packet/UpdateTradePacket.h"
 #include "mc/world/actor/player/PlayerListEntry.h"
 #include "mc/world/level/DaylightCycle.h"
+#include "mc/world/level/LevelSeed64.h"
 #include "mc/world/level/LevelSettings.h"
 #include "mc/world/level/storage/GameRule.h"
 #include "mc/world/level/storage/GameRuleId.h"
@@ -248,6 +249,7 @@ bool WindowsNativePacketCodec::parseStartGameEnvironment(
         values.gameRuleDoWeatherCycle = rule(GameRules::GameRulesIndex::DoWeatherCycle);
         values.rainLevel              = settings.mRainLevel;
         values.lightningLevel         = settings.mLightningLevel;
+        values.randomSeed             = static_cast<int64_t>(settings.mSeed->mValue);
         out                           = values;
         return true;
     } catch (...) {
@@ -322,13 +324,11 @@ std::optional<std::string> WindowsNativePacketCodec::remapPlayerListFirstEntry(
 ) const {
     auto packet = readPacket<PlayerListPacket>(MinecraftPacketIds::PlayerList, payload);
     if (!packet || (!matchUniqueId && !matchUuid && packet->mEntries->size() != 1)) return std::nullopt;
-    bool seenAdd = false;
     bool matched = false;
     visitPlayerList(
         *packet,
         [&](auto& item) {
-            if (seenAdd) return;
-            seenAdd = true;
+            if (matched) return;
             if (matchUniqueId && item.mId->rawID != *matchUniqueId) return;
             if (matchUuid && std::bit_cast<UuidBytes>(*item.mUUID) != *matchUuid) return;
             item.mUUID = std::bit_cast<mce::UUID>(targetUuid);

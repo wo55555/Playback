@@ -1112,6 +1112,27 @@ public:
     ports::ReplayWorldState world{};
 };
 
+class SpecCapturingReplayBackend final : public ports::IReplayBackend {
+public:
+    [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
+
+    [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const& entered, std::string*) override {
+        spec         = entered;
+        world.active = true;
+        world.joined = true;
+        world.ready  = true;
+        return true;
+    }
+
+    void                                  leaveReplayWorld() override { world = {}; }
+    [[nodiscard]] ports::ReplayWorldState worldState() const override { return world; }
+    void                                  applyConfigurationPacket(uint16_t, std::string_view) override {}
+    void                                  applyGamePacket(uint16_t, std::string_view) override {}
+
+    ReplayWorldSpec         spec{};
+    ports::ReplayWorldState world{};
+};
+
 [[nodiscard]] bool startArchiveWithPackPackets(
     ReplayEngine&         engine,
     FakeZipArchive&       zip,
@@ -1223,6 +1244,108 @@ TEST(ReplayEngineTest, ReportsServerResourcePacksFromArchivePackets) {
         EXPECT_FALSE(engine.loadedWithServerResourcePacksDisabled());
         engine.requestStop();
     }
+}
+
+// Manual StartGame body. The unsigned-int64 after the player pose is the world seed.
+[[nodiscard]] std::string seededStartGamePayload() {
+    ByteBuffer buf;
+    buf.writeVarInt64(-1);
+    buf.writeUnsignedVarInt64(1);
+    buf.writeVarInt(1);
+    for (int index = 0; index < 5; ++index) {
+        buf.writeFloat(0.0f);
+    }
+    buf.writeUnsignedInt64(7);
+    buf.writeByte(0);
+    buf.writeByte(0);
+    buf.writeString("minecraft:plains");
+    buf.writeVarInt(0);
+    buf.writeVarInt(1);
+    buf.writeVarInt(0);
+    buf.writeBool(false);
+    buf.writeVarInt(2);
+    buf.writeVarInt(0);
+    buf.writeVarInt(64);
+    buf.writeVarInt(0);
+    buf.writeBool(false);
+    buf.writeVarInt(0);
+    buf.writeBool(false);
+    buf.writeBool(false);
+    buf.writeBool(false);
+    buf.writeVarInt(-1);
+    buf.writeUnsignedVarInt(0);
+    buf.writeBool(false);
+    buf.writeString("");
+    buf.writeFloat(0.0f);
+    buf.writeFloat(0.0f);
+    buf.writeUnsignedVarInt(0);
+    return std::move(buf.mBuffer);
+}
+
+TEST(ReplayEngineTest, DetectsEmbeddedPacksWhenCerealOnlyInfoOmitsPackList) {
+    FakePlatformHost host;
+    host.gameVersion                                  = "1.26.60";
+    host.protocolVersion                              = 944;
+    host.hostConfig.replay.disableServerResourcePacks = false;
+    ScopedFakePlatformHost scopedHost(host);
+
+    FakeZipArchive             zip;
+    ScopedFakeZipArchive       scopedZip(zip);
+    SpecCapturingReplayBackend backend;
+    ReplayEngine               engine(backend);
+
+    std::filesystem::path const path = "memory/cereal_index_packs.playback";
+    PlaybackArchiveWriter       writer;
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "PackStatus",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 944,
+        },
+        PlaybackSnapshotContext{}
+    );
+    ByteBuffer info;
+    info.writeByte(5u);
+    writer.recordPacket(PacketIds::ResourcePacksInfo, std::move(info.mBuffer));
+    writer.recordTick();
+    std::string err;
+    ASSERT_TRUE(writer.finishAndSave(zip, path, &err)) << err;
+    ASSERT_TRUE(zip.replaceEntry(path, "resource_packs/index.json", R"({"folders":["pack0"]})", err)) << err;
+    ASSERT_TRUE(engine.start(path));
+    EXPECT_TRUE(engine.replayHasServerResourcePacks());
+    EXPECT_EQ(backend.spec.replayFile, path);
+    engine.requestStop();
+}
+
+TEST(ReplayEngineTest, CopiesNonZeroStartGameSeedIntoWorldSpec) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+
+    FakeZipArchive             zip;
+    ScopedFakeZipArchive       scopedZip(zip);
+    SpecCapturingReplayBackend backend;
+    ReplayEngine               engine(backend);
+
+    std::filesystem::path const path = "memory/seeded_start_game.playback";
+    PlaybackArchiveWriter       writer;
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "SeededStart",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 944,
+        },
+        PlaybackSnapshotContext{}
+    );
+    writer.recordPacket(PacketIds::StartGame, seededStartGamePayload());
+    writer.recordTick();
+    std::string err;
+    ASSERT_TRUE(writer.finishAndSave(zip, path, &err)) << err;
+    ASSERT_TRUE(engine.start(path));
+    EXPECT_NE(backend.spec.randomSeed, 0);
+    EXPECT_EQ(backend.spec.randomSeed, 7);
+    engine.requestStop();
 }
 
 // --- ReplayReloadState tests ---

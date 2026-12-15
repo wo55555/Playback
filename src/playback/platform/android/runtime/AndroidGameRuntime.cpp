@@ -599,7 +599,14 @@ resolveInstanceVtableFn(void const* obj, int slot, uintptr_t fallbackVa, Android
     return out;
 }
 
-[[nodiscard]] std::string extractAndFreeMcPacketBuffer(McLibcxxString& raw, void* deleteFnPtr) {
+[[nodiscard]] std::string extractAndFreeMcPacketBuffer(
+    McLibcxxString& raw,
+    void*           deleteFnPtr,
+    bool*           outOversized = nullptr
+) {
+    if (outOversized) {
+        *outOversized = false;
+    }
     if ((raw.words[0] & 1ULL) == 0ULL) {
         size_t const len = std::min<size_t>(static_cast<size_t>((raw.words[0] & 0xFFULL) >> 1u), 22u);
         auto const*  buf = reinterpret_cast<char const*>(raw.words) + 1;
@@ -613,10 +620,14 @@ resolveInstanceVtableFn(void const* obj, int slot, uintptr_t fallbackVa, Android
     size_t const len     = static_cast<size_t>(raw.words[1]);
     uintptr_t    rawAddr = static_cast<uintptr_t>(raw.words[2]);
     std::string  out;
+    bool const oversized = len > kMaxSerializedPacketBytes;
+    if (outOversized) {
+        *outOversized = oversized;
+    }
     if (isSaneAddr(rawAddr)) {
-        auto const*  ptr     = reinterpret_cast<char const*>(rawAddr);
-        size_t const safeLen = std::min<size_t>(len, kMaxSerializedPacketBytes);
-        out.assign(ptr, safeLen);
+        if (!oversized) {
+            out.assign(reinterpret_cast<char const*>(rawAddr), len);
+        }
         if (deleteFnPtr != nullptr) {
             reinterpret_cast<DeleteVoidFn>(deleteFnPtr)(reinterpret_cast<void*>(rawAddr));
         }
@@ -687,7 +698,15 @@ struct ScopedMcSharedPtr {
     return reinterpret_cast<PacketGetIdFn>(stripTag(getIdFnVa))(pkt);
 }
 
-[[nodiscard]] std::string serializePacket(void const* pkt, AndroidGameAnchors const& a, void* deleteFnPtr) {
+[[nodiscard]] std::string serializePacket(
+    void const*               pkt,
+    AndroidGameAnchors const& a,
+    void*                     deleteFnPtr,
+    bool*                     outOversized = nullptr
+) {
+    if (outOversized) {
+        *outOversized = false;
+    }
     if (!isSanePtr(pkt) || a.packetWriteSlot < 0 || !isSaneAddr(a.vtableBinaryStream)) {
         return {};
     }
@@ -709,7 +728,21 @@ struct ScopedMcSharedPtr {
     bs.mBuffer        = &bs.mOwnedBuffer;
 
     reinterpret_cast<PacketWriteFn>(stripTag(writeFnVa))(pkt, &bs);
-    return extractAndFreeMcPacketBuffer(bs.mOwnedBuffer, deleteFnPtr);
+    return extractAndFreeMcPacketBuffer(bs.mOwnedBuffer, deleteFnPtr, outOversized);
+}
+
+void warnOversizedPacket(uint16_t packetId) {
+    static std::atomic<uint64_t> skipped{0};
+    uint64_t const count = skipped.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (count <= 8u || (count % 100u) == 0u) {
+        if (auto* host = ports::tryPlatformHost()) {
+            host->log(
+                ports::LogLevel::Warn,
+                "AndroidGameRuntime: skipped oversized serialized packet id=" + std::to_string(packetId)
+                    + " limit=" + std::to_string(kMaxSerializedPacketBytes) + " count=" + std::to_string(count)
+            );
+        }
+    }
 }
 
 [[nodiscard]] void* getMinecraftGamePtr(void* ci, AndroidGameAnchors const& a) noexcept {
@@ -2087,7 +2120,7 @@ bool AndroidGameRuntime::readNativePacket(void* pkt, std::string_view payload) c
     robs.vptr           = stripTag(a.vtableReadOnlyBinaryStream);
     robs.mView          = payload.empty() ? std::string_view("", 0) : payload;
     RawResult const res = reinterpret_cast<PacketReadFn>(readFnVa)(pkt, &robs);
-    return ((res.bytes[0x40] & 1u) != 0u) && !robs.mHasOverflowed && robs.mReadPointer <= payload.size();
+    return ((res.bytes[0x40] & 1u) != 0u) && !robs.mHasOverflowed && robs.mReadPointer == payload.size();
 }
 
 std::string AndroidGameRuntime::writeNativePacket(void const* pkt) const {
@@ -2172,8 +2205,9 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
     robs.mReadPointer   = 0;
     robs.mHasOverflowed = false;
 
-    RawResult const res    = reinterpret_cast<PacketReadFn>(stripTag(readFnVa))(pkt, &robs);
-    bool const      readOk = ((res.bytes[0x40] & 1u) != 0u) && !robs.mHasOverflowed;
+    RawResult const res = reinterpret_cast<PacketReadFn>(stripTag(readFnVa))(pkt, &robs);
+    bool const readOk =
+        ((res.bytes[0x40] & 1u) != 0u) && !robs.mHasOverflowed && robs.mReadPointer == payload.size();
     if (packetId == core::protocol::PacketIds::FullChunkData
         && !mLoggedFirstInjectFullChunk.exchange(true, std::memory_order_acq_rel)) {
         if (auto* host = ports::tryPlatformHost()) {
@@ -3993,8 +4027,14 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
                 auto const packetId = static_cast<uint16_t>(rawPacketId);
                 if (packetId == core::protocol::PacketIds::SubChunkRequestPacket) {
                     uint64_t const n = mSubChunkRequestCount.fetch_add(1u, std::memory_order_acq_rel) + 1u;
-                    std::string    payload =
-                        serializePacket(packet, mDetourAnchors, mMcDeleteFn.load(std::memory_order_acquire));
+                    bool           oversized = false;
+                    std::string    payload = serializePacket(
+                        packet, mDetourAnchors, mMcDeleteFn.load(std::memory_order_acquire), &oversized
+                    );
+                    if (oversized) {
+                        warnOversizedPacket(packetId);
+                        return;
+                    }
                     if (!payload.empty()) {
                         if (!mLoggedFirstSubChunkReqBytes.exchange(true, std::memory_order_acq_rel)) {
                             static constexpr char kHex[]     = "0123456789abcdef";
@@ -4589,8 +4629,14 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
                         cb = mPacketRecordCallback;
                     }
                     if (cb) {
-                        std::string payload = serializePacket(pkt, a, mMcDeleteFn.load(std::memory_order_acquire));
-                        cb(packetId, std::move(payload));
+                        bool        oversized = false;
+                        std::string payload =
+                            serializePacket(pkt, a, mMcDeleteFn.load(std::memory_order_acquire), &oversized);
+                        if (oversized) {
+                            warnOversizedPacket(packetId);
+                        } else {
+                            cb(packetId, std::move(payload));
+                        }
                     }
                 }
             }

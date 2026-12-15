@@ -18,6 +18,17 @@ std::string encodeVarInt32Payload(int32_t value) {
     return std::string(buf.view());
 }
 
+// LevelEvent is eventId + position + data. LevelEventGeneric still peeks only the event id.
+std::string encodeLevelEventPayload(int32_t eventId) {
+    format::ByteBuffer buf;
+    buf.writeVarInt(eventId);
+    buf.writeFloat(0.0f);
+    buf.writeFloat(0.0f);
+    buf.writeFloat(0.0f);
+    buf.writeVarInt(0);
+    return std::string(buf.view());
+}
+
 TEST(ReplayPacketPolicyTest, VerifiesAddedPacketIdNumericValues) {
     EXPECT_EQ(protocol::PacketIds::LevelSoundEventV1Deprecated, 24u);
     EXPECT_EQ(protocol::PacketIds::TileEvent, 26u);
@@ -125,22 +136,35 @@ TEST(ReplayPacketPolicyTest, DropsUnconditionalTransientPacketsDuringSeekCatchUp
 }
 
 TEST(ReplayPacketPolicyTest, FiltersLevelEventAndGenericByZigZagEventIdDuringSeekCatchUp) {
-    auto const        transientSoundPayload    = encodeVarInt32Payload(1000);
-    auto const        transientParticlePayload = encodeVarInt32Payload(16384);
-    auto const        weatherRainPayload       = encodeVarInt32Payload(3001);
-    auto const        negativeEventPayload     = encodeVarInt32Payload(-1000);
+    auto const        transientSoundPayload    = encodeLevelEventPayload(1000);
+    auto const        transientParticlePayload = encodeLevelEventPayload(16384);
+    auto const        weatherRainPayload       = encodeLevelEventPayload(3001);
+    auto const        negativeEventPayload     = encodeLevelEventPayload(-1000);
+    auto const        truncatedEventId         = encodeVarInt32Payload(1000);
     std::string const truncatedVarInt          = "\x80";
     std::string const overlongVarInt           = "\x80\x80\x80\x80\x80\x01";
 
-    for (uint16_t const packetId : {protocol::PacketIds::LevelEvent, protocol::PacketIds::LevelEventGeneric}) {
-        EXPECT_TRUE(shouldDropPacketDuringSeekCatchUp(packetId, transientSoundPayload));
-        EXPECT_TRUE(shouldDropPacketDuringSeekCatchUp(packetId, transientParticlePayload));
-        EXPECT_FALSE(shouldDropPacketDuringSeekCatchUp(packetId, weatherRainPayload));
-        EXPECT_FALSE(shouldDropPacketDuringSeekCatchUp(packetId, negativeEventPayload));
-        EXPECT_FALSE(shouldDropPacketDuringSeekCatchUp(packetId, {}));
-        EXPECT_FALSE(shouldDropPacketDuringSeekCatchUp(packetId, truncatedVarInt));
-        EXPECT_FALSE(shouldDropPacketDuringSeekCatchUp(packetId, overlongVarInt));
-    }
+    EXPECT_TRUE(shouldDropPacketDuringSeekCatchUp(protocol::PacketIds::LevelEvent, transientSoundPayload));
+    EXPECT_TRUE(shouldDropPacketDuringSeekCatchUp(protocol::PacketIds::LevelEvent, transientParticlePayload));
+    EXPECT_FALSE(shouldDropPacketDuringSeekCatchUp(protocol::PacketIds::LevelEvent, weatherRainPayload));
+    EXPECT_FALSE(shouldDropPacketDuringSeekCatchUp(protocol::PacketIds::LevelEvent, negativeEventPayload));
+    EXPECT_FALSE(shouldDropPacketDuringSeekCatchUp(protocol::PacketIds::LevelEvent, {}));
+    EXPECT_FALSE(shouldDropPacketDuringSeekCatchUp(protocol::PacketIds::LevelEvent, truncatedEventId));
+    EXPECT_FALSE(shouldDropPacketDuringSeekCatchUp(protocol::PacketIds::LevelEvent, truncatedVarInt));
+    EXPECT_FALSE(shouldDropPacketDuringSeekCatchUp(protocol::PacketIds::LevelEvent, overlongVarInt));
+
+    // LevelEventGeneric still filters from the event id alone.
+    auto const genericSound    = encodeVarInt32Payload(1000);
+    auto const genericParticle = encodeVarInt32Payload(16384);
+    auto const genericWeather  = encodeVarInt32Payload(3001);
+    auto const genericNegative = encodeVarInt32Payload(-1000);
+    EXPECT_TRUE(shouldDropPacketDuringSeekCatchUp(protocol::PacketIds::LevelEventGeneric, genericSound));
+    EXPECT_TRUE(shouldDropPacketDuringSeekCatchUp(protocol::PacketIds::LevelEventGeneric, genericParticle));
+    EXPECT_FALSE(shouldDropPacketDuringSeekCatchUp(protocol::PacketIds::LevelEventGeneric, genericWeather));
+    EXPECT_FALSE(shouldDropPacketDuringSeekCatchUp(protocol::PacketIds::LevelEventGeneric, genericNegative));
+    EXPECT_FALSE(shouldDropPacketDuringSeekCatchUp(protocol::PacketIds::LevelEventGeneric, {}));
+    EXPECT_FALSE(shouldDropPacketDuringSeekCatchUp(protocol::PacketIds::LevelEventGeneric, truncatedVarInt));
+    EXPECT_FALSE(shouldDropPacketDuringSeekCatchUp(protocol::PacketIds::LevelEventGeneric, overlongVarInt));
 }
 
 TEST(ReplayPacketPolicyTest, DropsBlockEditsOnlyInCrossVersionWithNonZeroStorageVersion) {
@@ -167,17 +191,18 @@ TEST(ReplayPacketPolicyTest, IdentifiesSnapshotImmediateGamePackets) {
     EXPECT_TRUE(isSnapshotImmediateGamePacket(protocol::PacketIds::GameRulesChanged, {}));
 
     // Weather LevelEvent packets apply immediately during snapshots.
-    EXPECT_TRUE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeVarInt32Payload(3001)));
-    EXPECT_TRUE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeVarInt32Payload(3002)));
-    EXPECT_TRUE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeVarInt32Payload(3003)));
-    EXPECT_TRUE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeVarInt32Payload(3004)));
+    EXPECT_TRUE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeLevelEventPayload(3001)));
+    EXPECT_TRUE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeLevelEventPayload(3002)));
+    EXPECT_TRUE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeLevelEventPayload(3003)));
+    EXPECT_TRUE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeLevelEventPayload(3004)));
 
-    // Non-weather or malformed LevelEvent packets are deferred.
-    EXPECT_FALSE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeVarInt32Payload(3000)));
-    EXPECT_FALSE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeVarInt32Payload(3005)));
-    EXPECT_FALSE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeVarInt32Payload(1000)));
-    EXPECT_FALSE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeVarInt32Payload(-3001)));
+    // Non-weather, truncated, or malformed LevelEvent packets are deferred.
+    EXPECT_FALSE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeLevelEventPayload(3000)));
+    EXPECT_FALSE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeLevelEventPayload(3005)));
+    EXPECT_FALSE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeLevelEventPayload(1000)));
+    EXPECT_FALSE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeLevelEventPayload(-3001)));
     EXPECT_FALSE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, {}));
+    EXPECT_FALSE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, encodeVarInt32Payload(3001)));
     EXPECT_FALSE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, "\x80"));
     EXPECT_FALSE(isSnapshotImmediateGamePacket(protocol::PacketIds::LevelEvent, "\x80\x80\x80\x80\x80\x01"));
 

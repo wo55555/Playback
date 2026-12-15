@@ -27,11 +27,12 @@ struct StartGameIdentity {
 };
 
 struct StartGameEnvironmentValues {
-    bool  daylightLocked{false};
-    bool  gameRuleDoDaylightCycle{true};
-    bool  gameRuleDoWeatherCycle{true};
-    float rainLevel{0.0f};
-    float lightningLevel{0.0f};
+    bool    daylightLocked{false};
+    bool    gameRuleDoDaylightCycle{true};
+    bool    gameRuleDoWeatherCycle{true};
+    float   rainLevel{0.0f};
+    float   lightningLevel{0.0f};
+    int64_t randomSeed{0};
 };
 
 struct AddPlayerHeader {

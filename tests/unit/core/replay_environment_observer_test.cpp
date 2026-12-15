@@ -4,10 +4,12 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/ports/PacketCodec.h"
 
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "testing/FakePacketCodec.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::replay {
@@ -40,6 +42,128 @@ ports::GameRuleEntry boolRule(std::string name, bool value) {
     rule.boolValue = value;
     return rule;
 }
+
+class EmptyGameRulesCodec final : public ports::IPacketCodec {
+public:
+    [[nodiscard]] std::optional<ports::StartGameIdentity>
+    parseStartGameIdentity(std::string_view payload) const noexcept override {
+        return inner.parseStartGameIdentity(payload);
+    }
+    [[nodiscard]] bool
+    parseStartGameEnvironment(std::string_view payload, ports::StartGameEnvironmentValues& out) const noexcept override {
+        return inner.parseStartGameEnvironment(payload, out);
+    }
+    [[nodiscard]] std::optional<ports::AddPlayerHeader>
+    parseAddPlayerHeader(std::string_view payload) const noexcept override {
+        return inner.parseAddPlayerHeader(payload);
+    }
+    [[nodiscard]] std::string encodeMinimalAddPlayer(ports::MinimalAddPlayerSpec const& spec) const override {
+        return inner.encodeMinimalAddPlayer(spec);
+    }
+    [[nodiscard]] std::vector<ports::PlayerListEntrySummary>
+    parsePlayerListEntries(std::string_view payload) const noexcept override {
+        return inner.parsePlayerListEntries(payload);
+    }
+    [[nodiscard]] std::optional<std::string> remapPlayerListFirstEntry(
+        std::string_view                       payload,
+        std::optional<int64_t>                 matchUniqueId,
+        std::optional<std::array<uint8_t, 16>> matchUuid,
+        int64_t                                targetUniqueId,
+        std::array<uint8_t, 16> const&         targetUuid
+    ) const override {
+        return inner.remapPlayerListFirstEntry(payload, matchUniqueId, matchUuid, targetUniqueId, targetUuid);
+    }
+    [[nodiscard]] std::string encodeMovePlayer(ports::MovePlayerSpec const& spec) const override {
+        return inner.encodeMovePlayer(spec);
+    }
+    [[nodiscard]] std::string encodeMoveAbsoluteActor(ports::MoveAbsoluteActorSpec const& spec) const override {
+        return inner.encodeMoveAbsoluteActor(spec);
+    }
+    [[nodiscard]] bool
+    parseSubChunkPacketEntries(std::string_view payload, std::vector<ports::SubChunkEntryData>& out) const override {
+        return inner.parseSubChunkPacketEntries(payload, out);
+    }
+    [[nodiscard]] std::optional<ports::DecodedSubChunkRequest>
+    decodeSubChunkRequestPacket(std::string_view payload) const noexcept override {
+        return inner.decodeSubChunkRequestPacket(payload);
+    }
+    [[nodiscard]] std::string encodeSubChunkResponsePacket(
+        int32_t                                                                                             dimension,
+        int32_t                                                                                             centerX,
+        int32_t                                                                                             centerY,
+        int32_t                                                                                             centerZ,
+        std::span<ports::SubChunkRequestOffset const>                                                       offsets,
+        std::unordered_map<ports::SubChunkCoord, ports::SubChunkEntryData, ports::SubChunkCoordHash> const& index,
+        std::size_t* outMatchedCount = nullptr,
+        std::size_t* outAllAirCount  = nullptr
+    ) const override {
+        return inner.encodeSubChunkResponsePacket(
+            dimension, centerX, centerY, centerZ, offsets, index, outMatchedCount, outAllAirCount
+        );
+    }
+    [[nodiscard]] ports::EncodedPersistentChunkPackets
+    encodePersistentChunkPackets(core::format::PersistentChunkColumn const& col) const override {
+        return inner.encodePersistentChunkPackets(col);
+    }
+    [[nodiscard]] std::optional<int32_t>
+    extractPacketDimension(uint16_t packetId, std::string_view payload) const noexcept override {
+        return inner.extractPacketDimension(packetId, payload);
+    }
+    [[nodiscard]] std::optional<ports::SetTimePacketView>
+    parseSetTime(std::string_view payload) const noexcept override { return inner.parseSetTime(payload); }
+    [[nodiscard]] std::optional<ports::LevelEventPacketView>
+    parseLevelEvent(std::string_view payload) const noexcept override { return inner.parseLevelEvent(payload); }
+    [[nodiscard]] std::optional<ports::GameRulesChangedPacketView>
+    parseGameRulesChanged(std::string_view payload) const noexcept override {
+        return inner.parseGameRulesChanged(payload);
+    }
+    [[nodiscard]] std::string encodeGameRulesChanged(std::span<ports::GameRuleEntry const>) const override { return {}; }
+    [[nodiscard]] std::optional<ports::AddActorHeader>
+    parseAddActorHeader(std::string_view payload) const noexcept override { return inner.parseAddActorHeader(payload); }
+    [[nodiscard]] std::optional<int64_t>
+    parseRemoveActorUniqueId(std::string_view payload) const noexcept override {
+        return inner.parseRemoveActorUniqueId(payload);
+    }
+    [[nodiscard]] std::optional<ports::SetDisplayObjectiveHeader>
+    parseSetDisplayObjectiveHeader(std::string_view payload) const noexcept override {
+        return inner.parseSetDisplayObjectiveHeader(payload);
+    }
+    [[nodiscard]] std::optional<std::string>
+    parseRemoveObjectiveName(std::string_view payload) const noexcept override {
+        return inner.parseRemoveObjectiveName(payload);
+    }
+    [[nodiscard]] std::string encodeRemoveObjective(std::string_view objectiveName) const override {
+        return inner.encodeRemoveObjective(objectiveName);
+    }
+    [[nodiscard]] std::optional<ports::ContainerOpenHeader>
+    parseContainerOpenHeader(std::string_view payload) const noexcept override {
+        return inner.parseContainerOpenHeader(payload);
+    }
+    [[nodiscard]] std::optional<ports::ContainerCloseHeader>
+    parseContainerCloseHeader(std::string_view payload) const noexcept override {
+        return inner.parseContainerCloseHeader(payload);
+    }
+    [[nodiscard]] std::string
+    encodeContainerClose(int8_t containerId, int8_t containerType, bool serverInitiatedClose) const override {
+        return inner.encodeContainerClose(containerId, containerType, serverInitiatedClose);
+    }
+    [[nodiscard]] std::optional<ports::UpdateTradeHeader>
+    parseUpdateTradeHeader(std::string_view payload) const noexcept override {
+        return inner.parseUpdateTradeHeader(payload);
+    }
+    [[nodiscard]] std::optional<ports::UpdateEquipHeader>
+    parseUpdateEquipHeader(std::string_view payload) const noexcept override {
+        return inner.parseUpdateEquipHeader(payload);
+    }
+
+private:
+    playback::testing::FakePacketCodec inner;
+};
+
+struct RestorePacketCodec {
+    ports::IPacketCodec* previous;
+    ~RestorePacketCodec() { ports::setPacketCodec(previous); }
+};
 
 ports::GameRuleEntry intRule(std::string name, std::uint32_t bits) {
     ports::GameRuleEntry rule;
@@ -264,6 +388,21 @@ TEST(ReplayEnvironmentObserverTest, CycleRuleFilteredTracksPureMixedAndNonCycleR
     EXPECT_FALSE(nonCycle.weatherEventChanged);
     EXPECT_FALSE(nonCycle.cycleRuleFiltered);
     EXPECT_FALSE(nonCycle.rewritten.has_value());
+}
+
+TEST(ReplayEnvironmentObserverTest, EmptyGameRulesRewriteIsConsumed) {
+    ReplayEnvironmentState            state;
+    ReplayEnvironmentObserver         observer(state);
+    std::vector<ports::GameRuleEntry> rules{boolRule("dodaylightcycle", false), boolRule("pvp", true)};
+    std::string const                 payload = ports::packetCodec().encodeGameRulesChanged(rules);
+
+    EmptyGameRulesCodec emptyCodec;
+    RestorePacketCodec  restore{ports::tryPacketCodec()};
+    ports::setPacketCodec(&emptyCodec);
+
+    ObserveResult const result = observer.observe(PacketIds::GameRulesChanged, payload);
+    EXPECT_TRUE(result.consumed);
+    EXPECT_FALSE(result.rewritten.has_value());
 }
 
 } // namespace

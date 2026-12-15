@@ -1473,6 +1473,18 @@ void AndroidEglOverlay::refreshAndroidWindowMetrics(int width, int height) noexc
     mLastMetricsQueryFrame = frame;
 
     auto const snapshot = queryAndroidWindowMetrics(mJavaVm.load(std::memory_order_acquire));
+    if (snapshot.density > 0.0f) {
+        float const prevDensity = mCachedNativeDensity;
+        mCachedNativeDensity    = snapshot.density;
+        mCachedDensityWidth     = width;
+        mCachedDensityHeight    = height;
+        mDensityRetryCountdown  = 0;
+        if (std::abs(prevDensity - snapshot.density) > 0.001f) {
+            ports::logInfo(
+                "AndroidEglOverlay: resolved display density {:.2f} for {}x{}", snapshot.density, width, height
+            );
+        }
+    }
     setFontScale(snapshot.fontScale);
     if (snapshot.hasSafeArea) {
         setSafeAreaInsets(

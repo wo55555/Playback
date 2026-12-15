@@ -1,7 +1,6 @@
 #include "playback/core/replay/GameRuntimeReplayBackend.h"
 
 #include "playback/CompatApi.h"
-#include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
@@ -23,17 +22,6 @@
 namespace playback::core::replay {
 
 namespace {
-
-// ChangeDimension payload starts with a zigzag varint dimension id (protocol packet 61).
-// A short or truncated payload is not a dimension change; the runtime still receives the bytes as-is.
-[[nodiscard]] std::optional<int32_t> readChangeDimensionId(std::string_view payload) {
-    format::ByteBuffer buf(payload);
-    auto const         dimension = buf.getVarInt();
-    if (!dimension) {
-        return std::nullopt;
-    }
-    return dimension.value();
-}
 
 // Trade and equipment screens identify an entity, but have no block position.
 std::optional<ports::ContainerOpenHeader> screenHeader(uint16_t packetId, std::string_view payload) {
@@ -390,7 +378,8 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
     if (packetId == protocol::PacketIds::ChangeDimension) {
         // The streamer already refuses to inject this packet. Mark the recorded target and wait;
         // the runtime follows the injected packet and must not be teleported from here.
-        if (auto const target = readChangeDimensionId(forwarded)) {
+        auto const target = ports::packetCodec().extractPacketDimension(protocol::PacketIds::ChangeDimension, forwarded);
+        if (target) {
             noteRecordedDimension(*target, mDimensionPollTime.value_or(std::chrono::steady_clock::now()));
         }
     }

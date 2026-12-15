@@ -125,12 +125,11 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
 
     if (isPlayerList) {
         auto entries = ports::packetCodec().parsePlayerListEntries(payload);
-        if (!entries.empty() && !entries[0].isRemove) {
-            bool const matchesStartGame =
-                mStartGameIdentity.has_value() && entries[0].uniqueId == mStartGameIdentity->entityUniqueId;
-            if (matchesStartGame || (!mStartGameIdentity.has_value() && !mLocalPlayerCandidate.has_value())) {
-                mLocalPlayerCandidate = std::move(entries[0]);
-            }
+        for (auto& entry : entries) {
+            if (entry.isRemove) continue;
+            if (mStartGameIdentity && entry.uniqueId != mStartGameIdentity->entityUniqueId) continue;
+            if (mStartGameIdentity || !mLocalPlayerCandidate) mLocalPlayerCandidate = std::move(entry);
+            break;
         }
         if (mPlayerListPackets.size() >= kMaxPlayerListPackets) {
             mPlayerListPackets.pop_front();

@@ -158,8 +158,10 @@ bool FakePacketCodec::parseStartGameEnvironment(
     ports::StartGameIdentity          id;
     ports::StartGameEnvironmentValues values;
     bool                              ignored{};
-    if (!readIdentity(buf, id) || !buf.getUnsignedInt64() || !buf.getByte() || !buf.getByte() || !buf.getString(32768))
-        return false;
+    if (!readIdentity(buf, id)) return false;
+    auto const seed = buf.getUnsignedInt64();
+    if (!seed || !buf.getByte() || !buf.getByte() || !buf.getString(32768)) return false;
+    values.randomSeed = static_cast<int64_t>(seed.value());
     // Dimension, generator, game mode, hardcore, difficulty and spawn position.
     if (!buf.getVarInt() || !buf.getVarInt() || !buf.getVarInt() || !readFlag(buf, ignored) || !buf.getVarInt()
         || !buf.getVarInt() || !buf.getVarInt() || !buf.getVarInt())

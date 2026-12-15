@@ -1,6 +1,7 @@
 #include "playback/core/replay/ReplayPacketPolicy.h"
 
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/ports/PacketCodec.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -59,12 +60,14 @@ bool shouldDropPacketDuringSeekCatchUp(uint16_t packetId, std::string_view paylo
     case PacketIds::MotionPredictionHints:
     case PacketIds::SetActorMotion:
         return true;
-    case PacketIds::LevelEvent:
+    case PacketIds::LevelEvent: {
+        auto const event = ports::packetCodec().parseLevelEvent(payload);
+        return event && isTransientLevelEventId(event->eventId);
+    }
     case PacketIds::LevelEventGeneric: {
-        if (auto const eventId = peekZigZagVarInt32(payload); eventId && isTransientLevelEventId(*eventId)) {
-            return true;
-        }
-        return false;
+        // The native codec has no parser for this CompoundTag payload. Read only the event ID.
+        auto const eventId = peekZigZagVarInt32(payload);
+        return eventId && isTransientLevelEventId(*eventId);
     }
     default:
         return false;
@@ -87,9 +90,10 @@ bool isSnapshotImmediateGamePacket(uint16_t packetId, std::string_view payload) 
         return true;
     }
     if (packetId == PacketIds::LevelEvent) {
-        if (auto const eventId = peekZigZagVarInt32(payload)) {
-            return *eventId == kLevelEventStartRaining || *eventId == kLevelEventStopRaining
-                || *eventId == kLevelEventStartThunderstorm || *eventId == kLevelEventStopThunderstorm;
+        if (auto const event = ports::packetCodec().parseLevelEvent(payload)) {
+            auto const eventId = event->eventId;
+            return eventId == kLevelEventStartRaining || eventId == kLevelEventStopRaining
+                || eventId == kLevelEventStartThunderstorm || eventId == kLevelEventStopThunderstorm;
         }
     }
     return false;
