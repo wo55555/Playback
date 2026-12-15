@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The main menu replay entry is now a square pixel-icon button matching the Realms button height, placed to the right of Realms and falling back to the right of Play when Realms is hidden, while vanilla main menu buttons keep their original size and centered alignment.
 - The compact Android preview no longer goes fullscreen. A Hold button in the upper left pins the raised bottom two-row zoomable timeline clear of the first-person hotbar, moving the directional controls or free camera hides the dock after a short delay, opening the multi-track drawer or modal sheets hides native touch controls, and the tick input bar sits directly above a numeric soft keyboard.
 - Export dialogs, the transport bar, and the multi-track header now size their labels to the current language on both desktop and Android, so Chinese and English text stay fully visible.
 - Updated FFmpeg to 8.1.2 and unified video encoding, audio muxing, and external audio decoding onto bundled in-process libraries across Windows and Android, removing the external FFmpeg subprocess dependency on Windows.

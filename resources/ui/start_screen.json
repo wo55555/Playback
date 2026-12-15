@@ -1,33 +1,126 @@
 {
   "namespace": "start",
-  "playback_replay_button@start.main_button": {
-    "$button_text": "playback.ui.replays",
-    "$pressed_button_name": "button.playback_open_replays",
-    "$focus_id": "playback_replays_button",
-    "button_mappings": [
+  "play_button": {
+    "size": [ 148, 30 ],
+    "$focus_id": "play_button",
+    "variables": [
       {
-        "from_button_id": "button.menu_select",
-        "to_button_id": "$pressed_button_name",
-        "mapping_type": "pressed"
-      },
-      {
-        "from_button_id": "button.menu_ok",
-        "to_button_id": "$pressed_button_name",
-        "mapping_type": "pressed"
+        "requires": "($trial or $is_preview_app)",
+        "$focus_override_right": "playback_replays_fallback"
       }
     ]
   },
+  "main_buttons_panel": {
+    "$playback_row_size": [ 216, 32 ],
+    "size": [ 216, "100%c" ]
+  },
   "main_buttons_panel/stacked_rows": {
+    "size": [ "100%", "100%c" ]
+  },
+  "stacked_row": {
+    "$playback_row_size|default": [ "100%", 32 ],
+    "size": "$playback_row_size"
+  },
+  "main_buttons_panel/stacked_rows/featured_world/featured_world_button": {
+    "size": [ 148, 30 ]
+  },
+  "main_buttons_panel/stacked_rows/stacked_row_2/stacked_columns": {
+    "size": [ 150, 32 ]
+  },
+  "main_buttons_panel/stacked_rows/ai_lesson_crafter_row/ai_lesson_crafter_button": {
+    "size": [ 148, 30 ]
+  },
+  "main_buttons_panel/stacked_rows/ai_lesson_crafter_row/new_tag_content": {
+    "size": [ 150, 32 ]
+  },
+  "main_buttons_panel/stacked_rows/edu_featured_button/new_and_featured_button": {
+    "size": [ 148, 30 ]
+  },
+  "main_buttons_panel/stacked_rows/settings_and_editions_panel/settings_and_editions": {
+    "size": [ 150, 32 ]
+  },
+  "main_buttons_panel/stacked_rows/settings_and_editions_panel/settings_panel": {
+    "size": [ 150, 32 ]
+  },
+  "main_buttons_panel/stacked_rows/settings/settings_button": {
+    "size": [ 148, 30 ]
+  },
+  "main_buttons_panel/stacked_rows/realms/realms_button": {
+    "size": [ 148, 30 ],
+    "$focus_id": "realms_button",
+    "$focus_override_right": "playback_replays_button"
+  },
+  "main_buttons_panel/stacked_rows/realms": {
     "modifications": [
       {
         "array_name": "controls",
-        "operation": "insert_after",
-        "control_name": "play",
+        "operation": "insert_back",
         "value": {
-          "playback_replay_row@start.stacked_row": {
+          "playback_replays_button@start.playback_replays_button": {}
+        }
+      }
+    ]
+  },
+  "main_buttons_panel/stacked_rows/unlock_full_game_row/unlock_full_game": {
+    "size": [ 148, 30 ]
+  },
+  "main_buttons_panel/stacked_rows/buy_game/buy_game_button": {
+    "size": [ 148, 30 ]
+  },
+  "main_buttons_panel/stacked_rows/launch_editions/launch_editions_button": {
+    "size": [ 148, 30 ]
+  },
+  "store_button_stack/store_button": {
+    "size": [ 148, 30 ]
+  },
+  "store_button_stack/store_button_art": {
+    "size": [ 150, 32 ]
+  },
+  "store_button_stack/store_button_banner": {
+    "offset": [ -24, 0 ]
+  },
+  "store_button_stack/update_icon": {
+    "offset": [ -49, -6 ]
+  },
+  "store_button_stack/new_offers_icon": {
+    "offset": [ -25, -6 ]
+  },
+  "play_button_stack/play_button_art": {
+    "size": [ 150, 32 ]
+  },
+  "play_button_stack/play_button_banner": {
+    "offset": [ -24, 0 ]
+  },
+  "play_button_stack": {
+    "size": [ 216, 32 ],
+    "modifications": [
+      {
+        "array_name": "controls",
+        "operation": "insert_back",
+        "value": {
+          "playback_replays_fallback_panel": {
+            "type": "panel",
+            "anchor_from": "right_middle",
+            "anchor_to": "right_middle",
+            "size": [ 30, 30 ],
+            "bindings": [
+              {
+                "ignored": "($trial or $is_preview_app)",
+                "binding_name": "#realms_promo_visible"
+              },
+              {
+                "ignored": "($trial or $is_preview_app)",
+                "binding_type": "view",
+                "source_property_name": "(not #realms_promo_visible)",
+                "target_property_name": "#visible"
+              }
+            ],
             "controls": [
               {
-                "playback_replay_button@start.playback_replay_button": {}
+                "playback_replays_fallback@start.playback_replays_button": {
+                  "$focus_id": "playback_replays_fallback",
+                  "$focus_override_left": "play_button"
+                }
               }
             ]
           }
@@ -35,21 +128,43 @@
       }
     ]
   },
-  "stacked_row": {
-    "$playback_stacked_row_size|default": [ "100%", 32 ],
-    "variables": [
-      {
-        "requires": "($pocket_screen)",
-        "$playback_stacked_row_size": [ "100%", 26 ]
-      }
-    ],
-    "size": "$playback_stacked_row_size"
+  "playback_replays_button@common_buttons.light_content_button": {
+    "anchor_from": "right_middle",
+    "anchor_to": "right_middle",
+    "size": [ 30, 30 ],
+    "layer": 5,
+    "$pressed_button_name": "button.playback_open_replays",
+    "$button_content": "start.playback_replays_content",
+    "$button_tts_header": "playback.ui.replays",
+    "$focus_id": "playback_replays_button",
+    "$focus_override_left": "realms_button",
+    "$focus_override_right": "profile_button"
   },
-  "main_buttons_stack_panel": {
-    "variables": [
+  "playback_replays_content": {
+    "type": "image",
+    "texture": "textures/ui/playback/replays_icon",
+    "size": [ 16, 16 ],
+    "controls": [
       {
-        "requires": "($pocket_screen)",
-        "$title_offset_padding": [ "100%", "7%" ]
+        "tooltip@common.tooltip_background": {
+          "ignored": "(not $hover_state)",
+          "anchor_from": "top_middle",
+          "anchor_to": "bottom_middle",
+          "offset": [ 0, -10 ],
+          "size": [ "100%c + 10px", "100%c + 6px" ],
+          "layer": 30,
+          "controls": [
+            {
+              "text": {
+                "type": "label",
+                "text": "playback.ui.replays",
+                "localize": true,
+                "color": [ 1, 1, 1 ],
+                "layer": 1
+              }
+            }
+          ]
+        }
       }
     ]
   }
