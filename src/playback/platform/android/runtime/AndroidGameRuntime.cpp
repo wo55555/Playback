@@ -2054,7 +2054,7 @@ void AndroidGameRuntime::enqueueGameThreadCallback(std::function<void()> fn) {
 
 bool AndroidGameRuntime::isPacketCodecReady() const noexcept {
     auto const& a = mDetourAnchors;
-    return !mStopping.load(std::memory_order_acquire) && a.packets.hasPhase1PacketLayouts()
+    return !mStopping.load(std::memory_order_acquire) && a.packets.hasAllPacketLayouts()
         && isSaneAddr(a.vtableBinaryStream) && isSaneAddr(a.vtableReadOnlyBinaryStream) && a.packetGetIdSlot >= 0
         && a.packetReadSlot >= 0 && a.packetWriteSlot >= 0
         && (loadOrigPtr(mOrigCreatePacket) != nullptr || isCodePtrInImage(a.mcPacketsCreatePacketVa, a));

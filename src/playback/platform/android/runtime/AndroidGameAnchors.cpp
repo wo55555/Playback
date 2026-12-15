@@ -4105,6 +4105,8 @@ void extractTimerAdvanceTimeOffsets(RuntimeImage const& img, AndroidGameAnchors&
 
 #include "playback/platform/android/runtime/AndroidPacketAnchorsChunkMove.inl"
 #include "playback/platform/android/runtime/AndroidPacketAnchorsPlayerGame.inl"
+#include "playback/platform/android/runtime/AndroidPacketAnchorsEnvActor.inl"
+#include "playback/platform/android/runtime/AndroidPacketAnchorsUiContainer.inl"
 
 // Body is in the anonymous namespace reopened after the field table below. Declaring it here,
 // in this same namespace, makes the call bind to that body instead of an undefined external symbol.
@@ -10518,6 +10520,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     resolveGlExport(img, out, bgfxGlSlots);
     resolvePhase1ChunkMovePacketAnchors(img, out);
     resolvePhase1PlayerGamePacketAnchors(img, out);
+    resolvePhase2EnvActorPacketAnchors(img, out);
+    resolvePhase2UiContainerPacketAnchors(img, out);
 
     out.majorLine = detectMajorLine(out);
 
@@ -11054,6 +11058,10 @@ bool AndroidGameAnchors::hasPhase1PacketLayouts() const noexcept {
     return mcpeFound && hasPacketHooks() && packets.hasPhase1PacketLayouts();
 }
 
+bool AndroidGameAnchors::hasPhase2PacketLayouts() const noexcept {
+    return mcpeFound && hasPacketHooks() && packets.hasPhase2PacketLayouts();
+}
+
 bool AndroidGameAnchors::hasPacketReplayHooks() const noexcept {
     return mcpeFound && mcPacketsCreatePacketVa != 0 && vtableClientNetworkHandler != 0 && vtableBinaryStream != 0
         && vtableReadOnlyBinaryStream != 0 && packetGetIdSlot >= 0 && packetWriteSlot >= 0 && packetReadSlot >= 0
@@ -11194,6 +11202,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"hasPacketHooks\": " << (hasPacketHooks() ? "true" : "false") << ",\n";
     os << "  \"hasPacketReplayHooks\": " << (hasPacketReplayHooks() ? "true" : "false") << ",\n";
     os << "  \"phase1PacketLayouts\": " << (hasPhase1PacketLayouts() ? "true" : "false") << ",\n";
+    os << "  \"phase2PacketLayouts\": " << (hasPhase2PacketLayouts() ? "true" : "false") << ",\n";
     os << "  \"hasWorldLaunchHooks\": " << (hasWorldLaunchHooks() ? "true" : "false") << ",\n";
     os << "  \"hasWorldTimeHooks\": " << (hasWorldTimeHooks() ? "true" : "false") << ",\n";
     os << "  \"hasLocalDimensionHooks\": " << (hasLocalDimensionHooks() ? "true" : "false") << ",\n";
@@ -11565,7 +11574,7 @@ std::string AndroidGameAnchors::summaryString() const {
         "mcpe=%s line=%s build=%s ms=%.1f coreCam=%d pkt=%d world=%d errs=%zu "
         "[CI=%d Lv=%d LP=%d Opt=%s] [tick=%d glr=%d lrcPos=0x%x simTimer=0x%x(inl=%d) nec(mp=%d,lcp=%d)] "
         "[mscOff=0x%x igssOff=0x%x mg(llc=%d,si=%d,iis=%d) llc(del=%d,has=%d,bp=%d) pkt(w=%d,r=%d/%d,h=0x%x)] "
-        "phase1PacketLayouts=%d",
+        "phase1PacketLayouts=%d phase2PacketLayouts=%d",
         mcpeFound ? "1" : "0",
         majorLine.c_str(),
         buildIdHex.empty() ? "none" : buildIdHex.substr(0, std::min<size_t>(12u, buildIdHex.size())).c_str(),
@@ -11597,7 +11606,8 @@ std::string AndroidGameAnchors::summaryString() const {
         packetReadSlot,
         packetReadImplSlot,
         static_cast<unsigned int>(std::max(0, packetHandlerOff)),
-        hasPhase1PacketLayouts() ? 1 : 0
+        hasPhase1PacketLayouts() ? 1 : 0,
+        hasPhase2PacketLayouts() ? 1 : 0
     );
     return std::string(buf);
 }

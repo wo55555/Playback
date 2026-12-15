@@ -45,7 +45,7 @@ struct ScopedNativePacket : View {
     AndroidPacketAnchors const& a = rt.anchors().packets;
     Runtime::RawSharedPtr owner;
     explicit ScopedNativePacket(uint16_t id) : View{nullptr} {
-        if (!rt.isPacketCodecReady() || !a.hasPhase1PacketLayouts()) throw InvalidPacket{};
+        if (!rt.isPacketCodecReady() || !a.hasAllPacketLayouts()) throw InvalidPacket{};
         owner = rt.createNativePacket(id);
         base = static_cast<uint8_t*>(owner.ptr);
         if (!base) {
@@ -404,9 +404,193 @@ ports::EncodedPersistentChunkPackets AndroidNativePacketCodec::encodePersistentC
 } catch (...) { return {}; }
 
 std::optional<int32_t> AndroidNativePacketCodec::extractPacketDimension(uint16_t id, std::string_view payload) const noexcept try {
-    if (id != 58 && id != 174) return {};
+    if (id != 58 && id != 61 && id != 174) return {};
     ScopedNativePacket p(id, payload);
+    if (id == 61) return p.get<int32_t>(p.a.changeDimensionDimOff);
     return p.get<int32_t>(id == 58 ? p.a.levelChunkDimOff : p.a.subChunkDimOff);
+} catch (...) { return {}; }
+
+std::optional<ports::SetTimePacketView>
+AndroidNativePacketCodec::parseSetTime(std::string_view payload) const noexcept try {
+    ScopedNativePacket p(10, payload);
+    return ports::SetTimePacketView{p.get<int32_t>(p.a.setTimeTimeOff)};
+} catch (...) { return {}; }
+
+std::optional<ports::LevelEventPacketView>
+AndroidNativePacketCodec::parseLevelEvent(std::string_view payload) const noexcept try {
+    ScopedNativePacket p(25, payload);
+    auto& a = p.a;
+    auto [x, y, z] = p.get<std::array<float, 3>>(a.levelEventPosOff);
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return {};
+    return ports::LevelEventPacketView{p.get<int32_t>(a.levelEventIdOff), x, y, z, p.get<int32_t>(a.levelEventDataOff)};
+} catch (...) { return {}; }
+
+std::optional<ports::GameRulesChangedPacketView>
+AndroidNativePacketCodec::parseGameRulesChanged(std::string_view payload) const noexcept try {
+    ScopedNativePacket p(72, payload);
+    auto& a = p.a;
+    auto rules = readVecBounds(p, a.gameRulesChangedVecOff, a.gameRuleStride);
+    ports::GameRulesChangedPacketView view;
+    view.rules.reserve(rules.count);
+    for (size_t i = 0; i < rules.count; ++i) {
+        auto elem = rules[i];
+        auto type = static_cast<ports::GameRuleType>(elem.get<uint8_t>(a.gameRuleTypeOff));
+        if (elem.get<uint32_t>(a.gameRuleVariantTagOff) != static_cast<uint32_t>(type)) return {};
+        auto& entry = view.rules.emplace_back();
+        entry.name = readMcString(elem, a.gameRuleNameOff);
+        entry.editable = elem.get<uint8_t>(a.gameRuleEditableOff) != 0;
+        entry.type = type;
+        switch (type) {
+        case ports::GameRuleType::Invalid: break;
+        case ports::GameRuleType::Bool: entry.boolValue = elem.get<uint8_t>(a.gameRuleValueOff) != 0; break;
+        case ports::GameRuleType::Int: entry.intBits = elem.get<uint32_t>(a.gameRuleValueOff); break;
+        case ports::GameRuleType::Float:
+            entry.floatValue = elem.get<float>(a.gameRuleValueOff);
+            if (!std::isfinite(entry.floatValue)) return {};
+            break;
+        default: return {};
+        }
+    }
+    return view;
+} catch (...) { return {}; }
+
+std::string AndroidNativePacketCodec::encodeGameRulesChanged(std::span<ports::GameRuleEntry const> rules) const try {
+    ScopedNativePacket p(72);
+    auto& a = p.a;
+    size_t n = 0;
+    for (auto const& entry : rules) if (entry.type <= ports::GameRuleType::Float) ++n;
+    if (!n) return p.write();
+
+    auto stride = a.gameRuleStride;
+    auto vec = p.field(a.gameRulesChangedVecOff, 3 * sizeof(void*));
+    if (readVecBounds(vec, 0, stride).begin || n > size_t(PTRDIFF_MAX) / stride) return {};
+    auto bytes = n * stride;
+    auto raw = static_cast<uint8_t*>(allocate(bytes));
+    std::memset(raw, 0, bytes);
+    vec.put(0, std::array<uint8_t*, 3>{raw, raw, raw + bytes});
+    auto end = raw;
+    for (auto const& entry : rules) {
+        if (entry.type > ports::GameRuleType::Float) continue;
+        View elem{end, stride};
+        if (a.gameRuleDefaultCtorVa) reinterpret_cast<void (*)(void*)>(a.gameRuleDefaultCtorVa)(elem.base);
+        else {
+            elem.put<uint8_t>(a.gameRuleEnabledOff, 1);
+            if (a.gameRuleNeedsDefaultCtor) {
+                if (!a.hasGameRuleInlineInit()) return {};
+                elem.put(a.gameRuleInlineFlagsOff, std::array<uint8_t, 4>{1, 1, 1, 1});
+                auto node = elem.field(a.gameRuleInlineSentinelOff + int(sizeof(void*))).base;
+                elem.put(a.gameRuleInlineSentinelOff, node);
+                elem.put(a.gameRuleInlineConfigOff, a.gameRuleInlineConfigVal);
+            }
+        }
+        // Let the native destructor own each constructed element before string allocation can fail.
+        end += stride;
+        vec.put(sizeof(void*), end);
+        assignMcString(elem, a.gameRuleNameOff, entry.name);
+        elem.put<uint8_t>(a.gameRuleEditableOff, entry.editable);
+        elem.put(a.gameRuleTypeOff, static_cast<uint8_t>(entry.type));
+        elem.put(a.gameRuleVariantTagOff, static_cast<uint32_t>(entry.type));
+        switch (entry.type) {
+        case ports::GameRuleType::Invalid: break;
+        case ports::GameRuleType::Bool: elem.put<uint8_t>(a.gameRuleValueOff, entry.boolValue); break;
+        case ports::GameRuleType::Int: elem.put(a.gameRuleValueOff, entry.intBits); break;
+        case ports::GameRuleType::Float: elem.put(a.gameRuleValueOff, entry.floatValue); break;
+        }
+    }
+    return p.write();
+} catch (...) { return {}; }
+
+std::optional<ports::AddActorHeader>
+AndroidNativePacketCodec::parseAddActorHeader(std::string_view payload) const noexcept try {
+    ScopedNativePacket p(13, payload);
+    auto& a = p.a;
+    auto [x, y, z] = p.get<std::array<float, 3>>(a.addActorPosOff);
+    auto [pitch, yaw] = p.get<std::array<float, 2>>(a.addActorRotOff);
+    auto headYaw = p.get<float>(a.addActorHeadYawOff);
+    auto bodyYaw = p.get<float>(a.addActorBodyYawOff);
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(pitch)
+        || !std::isfinite(yaw) || !std::isfinite(headYaw) || !std::isfinite(bodyYaw)) return {};
+    return ports::AddActorHeader{
+        p.get<int64_t>(a.addActorEntityIdOff), p.get<uint64_t>(a.addActorRuntimeIdOff),
+        std::string(readMcString(p, a.addActorTypeStrOff)), x, y, z, pitch, yaw, headYaw, bodyYaw
+    };
+} catch (...) { return {}; }
+
+std::optional<int64_t> AndroidNativePacketCodec::parseRemoveActorUniqueId(std::string_view payload) const noexcept try {
+    ScopedNativePacket p(14, payload);
+    return p.get<int64_t>(p.a.removeActorEntityIdOff);
+} catch (...) { return {}; }
+
+std::optional<ports::SetDisplayObjectiveHeader>
+AndroidNativePacketCodec::parseSetDisplayObjectiveHeader(std::string_view payload) const noexcept try {
+    ScopedNativePacket p(107, payload);
+    return ports::SetDisplayObjectiveHeader{
+        std::string(readMcString(p, p.a.setDisplayObjSlotOff)), std::string(readMcString(p, p.a.setDisplayObjNameOff))
+    };
+} catch (...) { return {}; }
+
+std::optional<std::string>
+AndroidNativePacketCodec::parseRemoveObjectiveName(std::string_view payload) const noexcept try {
+    ScopedNativePacket p(106, payload);
+    return std::string(readMcString(p, p.a.removeObjNameOff));
+} catch (...) { return {}; }
+
+std::string AndroidNativePacketCodec::encodeRemoveObjective(std::string_view objectiveName) const try {
+    ScopedNativePacket p(106);
+    assignMcString(p, p.a.removeObjNameOff, objectiveName);
+    return p.write();
+} catch (...) { return {}; }
+
+std::optional<ports::ContainerOpenHeader>
+AndroidNativePacketCodec::parseContainerOpenHeader(std::string_view payload) const noexcept try {
+    ScopedNativePacket p(46, payload);
+    auto& a = p.a;
+    auto [x, y, z] = p.get<Pos>(a.containerOpenPosOff);
+    return ports::ContainerOpenHeader{
+        p.get<int8_t>(a.containerOpenIdOff), p.get<int8_t>(a.containerOpenTypeOff),
+        x, y, z, p.get<int64_t>(a.containerOpenEntityIdOff)
+    };
+} catch (...) { return {}; }
+
+std::optional<ports::ContainerCloseHeader>
+AndroidNativePacketCodec::parseContainerCloseHeader(std::string_view payload) const noexcept try {
+    ScopedNativePacket p(47, payload);
+    auto& a = p.a;
+    return ports::ContainerCloseHeader{
+        p.get<int8_t>(a.containerCloseIdOff), p.get<int8_t>(a.containerCloseTypeOff),
+        p.get<uint8_t>(a.containerCloseServerInitiatedOff) != 0
+    };
+} catch (...) { return {}; }
+
+std::string AndroidNativePacketCodec::encodeContainerClose(
+    int8_t containerId, int8_t containerType, bool serverInitiatedClose
+) const try {
+    ScopedNativePacket p(47);
+    p.put(p.a.containerCloseIdOff, containerId);
+    p.put(p.a.containerCloseTypeOff, containerType);
+    p.put<uint8_t>(p.a.containerCloseServerInitiatedOff, serverInitiatedClose);
+    return p.write();
+} catch (...) { return {}; }
+
+std::optional<ports::UpdateTradeHeader>
+AndroidNativePacketCodec::parseUpdateTradeHeader(std::string_view payload) const noexcept try {
+    ScopedNativePacket p(80, payload);
+    auto& a = p.a;
+    return ports::UpdateTradeHeader{
+        p.get<int8_t>(a.updateTradeContainerIdOff), p.get<int8_t>(a.updateTradeContainerTypeOff),
+        p.get<int32_t>(a.updateTradeSizeOff), p.get<int32_t>(a.updateTradeTraderTierOff),
+        p.get<int64_t>(a.updateTradeEntityIdOff), p.get<int64_t>(a.updateTradeLastPlayerOff)
+    };
+} catch (...) { return {}; }
+
+std::optional<ports::UpdateEquipHeader>
+AndroidNativePacketCodec::parseUpdateEquipHeader(std::string_view payload) const noexcept try {
+    ScopedNativePacket p(81, payload);
+    auto& a = p.a;
+    return ports::UpdateEquipHeader{
+        p.get<int8_t>(a.updateEquipContainerIdOff), p.get<int8_t>(a.updateEquipContainerTypeOff),
+        p.get<int32_t>(a.updateEquipSizeOff), p.get<int64_t>(a.updateEquipEntityIdOff)
+    };
 } catch (...) { return {}; }
 
 } // namespace playback::platform::android

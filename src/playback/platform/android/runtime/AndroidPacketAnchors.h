@@ -1,8 +1,8 @@
 #pragma once
 
-// Phase 1 native Minecraft packet field offsets for the Android runtime.
-// Every int32_t offset defaults to -1 (unresolved). A layout is usable only when
-// hasPhase1PacketLayouts() is true. This header does not read process memory.
+// Phase 1 and Phase 2 native Minecraft packet field offsets for the Android runtime.
+// Every int32_t offset defaults to -1 (unresolved). A phase is usable only when its
+// hasPhase*PacketLayouts() predicate is true. This header does not read process memory.
 
 #include <cstdint>
 #include <string>
@@ -11,9 +11,9 @@
 
 namespace playback::platform::android {
 
-// Resolved ARM64 field offsets for the eight Phase 1 packet groups.
-// Cereal SubChunk engaged offsets and PlayerList variant tags are branch-only.
-// levelChunkClientReqLimitWidth is a byte width, not an unresolved-offset sentinel.
+// Resolved ARM64 field offsets for eight Phase 1 and twelve Phase 2 packet groups.
+// Cereal SubChunk engaged offsets, PlayerList variant tags, and the GameRule default
+// ctor are branch-only. levelChunkClientReqLimitWidth is a byte width, not a sentinel.
 struct AndroidPacketAnchors {
     // SubChunkPacket (174)
     bool    subChunkIsCerealLayout        = false;
@@ -112,6 +112,73 @@ struct AndroidPacketAnchors {
     int32_t playerListAddUniqueIdOff   = -1;
     int32_t playerListAddNameOff       = -1;
     int32_t playerListRemoveUuidOff    = -1;
+
+    // GameRulesChangedPacket (72). Shares GameRule stride/type/value/name with StartGame.
+    // Owning rules need either a native constructor or its decoded inline stores.
+    int32_t   gameRuleEditableOff        = -1;
+    int32_t   gameRuleVariantTagOff      = -1;
+    int32_t   gameRulesChangedVecOff     = -1;
+    uintptr_t gameRuleDefaultCtorVa      = 0; // ELF VA offline, relocated VA at runtime
+    int32_t   gameRuleInlineSentinelOff  = -1;
+    int32_t   gameRuleInlineFlagsOff     = -1;
+    int32_t   gameRuleInlineConfigOff    = -1;
+    uint64_t  gameRuleInlineConfigVal    = 0;
+    bool      gameRuleNeedsDefaultCtor   = false;
+
+    // SetTimePacket (10)
+    int32_t setTimeTimeOff = -1;
+
+    // LevelEventPacket (25)
+    int32_t levelEventIdOff   = -1;
+    int32_t levelEventPosOff  = -1;
+    int32_t levelEventDataOff = -1;
+
+    // AddActorPacket (13)
+    int32_t addActorEntityIdOff  = -1;
+    int32_t addActorRuntimeIdOff = -1;
+    int32_t addActorTypeStrOff   = -1;
+    int32_t addActorPosOff       = -1;
+    int32_t addActorRotOff       = -1;
+    int32_t addActorHeadYawOff   = -1;
+    int32_t addActorBodyYawOff   = -1;
+
+    // RemoveActorPacket (14)
+    int32_t removeActorEntityIdOff = -1;
+
+    // ChangeDimensionPacket (61)
+    int32_t changeDimensionDimOff = -1;
+
+    // SetDisplayObjectivePacket (107)
+    int32_t setDisplayObjSlotOff = -1;
+    int32_t setDisplayObjNameOff = -1;
+
+    // RemoveObjectivePacket (106)
+    int32_t removeObjNameOff = -1;
+
+    // ContainerOpenPacket (46)
+    int32_t containerOpenIdOff       = -1;
+    int32_t containerOpenTypeOff     = -1;
+    int32_t containerOpenPosOff      = -1;
+    int32_t containerOpenEntityIdOff = -1;
+
+    // ContainerClosePacket (47)
+    int32_t containerCloseIdOff              = -1;
+    int32_t containerCloseTypeOff            = -1;
+    int32_t containerCloseServerInitiatedOff = -1;
+
+    // UpdateTradePacket (80)
+    int32_t updateTradeContainerIdOff   = -1;
+    int32_t updateTradeContainerTypeOff = -1;
+    int32_t updateTradeSizeOff          = -1;
+    int32_t updateTradeTraderTierOff    = -1;
+    int32_t updateTradeEntityIdOff      = -1;
+    int32_t updateTradeLastPlayerOff    = -1;
+
+    // UpdateEquipPacket (81)
+    int32_t updateEquipContainerIdOff   = -1;
+    int32_t updateEquipContainerTypeOff = -1;
+    int32_t updateEquipSizeOff          = -1;
+    int32_t updateEquipEntityIdOff      = -1;
 
     // Cereal requires the four engaged offsets. Legacy ignores them.
     [[nodiscard]] inline bool hasSubChunkPacketLayout() const noexcept {
@@ -236,10 +303,109 @@ struct AndroidPacketAnchors {
         return playerListActionOff >= 0;
     }
 
+    [[nodiscard]] inline bool hasGameRuleInlineInit() const noexcept {
+        return allResolved(gameRuleInlineFlagsOff, gameRuleInlineSentinelOff, gameRuleInlineConfigOff)
+            && gameRuleInlineFlagsOff > gameRuleNameOff
+            && gameRuleInlineFlagsOff + int64_t(sizeof(uint32_t)) == gameRuleEditableOff
+            && gameRuleInlineSentinelOff > gameRuleEditableOff
+            && gameRuleInlineSentinelOff + 2 * int64_t(sizeof(uintptr_t)) <= gameRuleInlineConfigOff
+            && gameRuleInlineConfigOff + int64_t(sizeof(gameRuleInlineConfigVal)) <= gameRuleStride;
+    }
+
+    [[nodiscard]] inline bool hasGameRulesChangedPacketLayout() const noexcept {
+        return allResolved(
+                   gameRulesChangedVecOff,
+                   gameRuleStride,
+                   gameRuleEnabledOff,
+                   gameRuleTypeOff,
+                   gameRuleValueOff,
+                   gameRuleNameOff,
+                   gameRuleEditableOff,
+                   gameRuleVariantTagOff
+               )
+            && (!gameRuleNeedsDefaultCtor || gameRuleDefaultCtorVa != 0 || hasGameRuleInlineInit());
+    }
+
+    [[nodiscard]] inline bool hasSetTimePacketLayout() const noexcept {
+        return allResolved(setTimeTimeOff);
+    }
+
+    [[nodiscard]] inline bool hasLevelEventPacketLayout() const noexcept {
+        return allResolved(levelEventIdOff, levelEventPosOff, levelEventDataOff);
+    }
+
+    [[nodiscard]] inline bool hasAddActorPacketLayout() const noexcept {
+        return allResolved(
+            addActorEntityIdOff,
+            addActorRuntimeIdOff,
+            addActorTypeStrOff,
+            addActorPosOff,
+            addActorRotOff,
+            addActorHeadYawOff,
+            addActorBodyYawOff
+        );
+    }
+
+    [[nodiscard]] inline bool hasRemoveActorPacketLayout() const noexcept {
+        return allResolved(removeActorEntityIdOff);
+    }
+
+    [[nodiscard]] inline bool hasChangeDimensionPacketLayout() const noexcept {
+        return allResolved(changeDimensionDimOff);
+    }
+
+    [[nodiscard]] inline bool hasSetDisplayObjectivePacketLayout() const noexcept {
+        return allResolved(setDisplayObjSlotOff, setDisplayObjNameOff);
+    }
+
+    [[nodiscard]] inline bool hasRemoveObjectivePacketLayout() const noexcept {
+        return allResolved(removeObjNameOff);
+    }
+
+    [[nodiscard]] inline bool hasContainerOpenPacketLayout() const noexcept {
+        return allResolved(containerOpenIdOff, containerOpenTypeOff, containerOpenPosOff, containerOpenEntityIdOff);
+    }
+
+    [[nodiscard]] inline bool hasContainerClosePacketLayout() const noexcept {
+        return allResolved(containerCloseIdOff, containerCloseTypeOff, containerCloseServerInitiatedOff);
+    }
+
+    [[nodiscard]] inline bool hasUpdateTradePacketLayout() const noexcept {
+        return allResolved(
+            updateTradeContainerIdOff,
+            updateTradeContainerTypeOff,
+            updateTradeSizeOff,
+            updateTradeTraderTierOff,
+            updateTradeEntityIdOff,
+            updateTradeLastPlayerOff
+        );
+    }
+
+    [[nodiscard]] inline bool hasUpdateEquipPacketLayout() const noexcept {
+        return allResolved(
+            updateEquipContainerIdOff,
+            updateEquipContainerTypeOff,
+            updateEquipSizeOff,
+            updateEquipEntityIdOff
+        );
+    }
+
     [[nodiscard]] inline bool hasPhase1PacketLayouts() const noexcept {
         return hasSubChunkPacketLayout() && hasSubChunkRequestPacketLayout() && hasLevelChunkPacketLayout()
             && hasMovePlayerPacketLayout() && hasMoveActorAbsolutePacketLayout() && hasStartGamePacketLayout()
             && hasAddPlayerPacketLayout() && hasPlayerListPacketLayout();
+    }
+
+    [[nodiscard]] inline bool hasPhase2PacketLayouts() const noexcept {
+        return hasGameRulesChangedPacketLayout() && hasSetTimePacketLayout() && hasLevelEventPacketLayout()
+            && hasAddActorPacketLayout() && hasRemoveActorPacketLayout() && hasChangeDimensionPacketLayout()
+            && hasSetDisplayObjectivePacketLayout() && hasRemoveObjectivePacketLayout()
+            && hasContainerOpenPacketLayout() && hasContainerClosePacketLayout() && hasUpdateTradePacketLayout()
+            && hasUpdateEquipPacketLayout();
+    }
+
+    [[nodiscard]] inline bool hasAllPacketLayouts() const noexcept {
+        return hasPhase1PacketLayouts() && hasPhase2PacketLayouts();
     }
 
     // Packet group names whose layout predicates failed, in Phase 1 order.
@@ -254,6 +420,25 @@ struct AndroidPacketAnchors {
         if (!hasStartGamePacketLayout()) missing.emplace_back("StartGamePacket");
         if (!hasAddPlayerPacketLayout()) missing.emplace_back("AddPlayerPacket");
         if (!hasPlayerListPacketLayout()) missing.emplace_back("PlayerListPacket");
+        return missing;
+    }
+
+    // Packet group names whose layout predicates failed, in Phase 2 order.
+    [[nodiscard]] std::vector<std::string_view> missingPhase2Groups() const {
+        std::vector<std::string_view> missing;
+        missing.reserve(12);
+        if (!hasGameRulesChangedPacketLayout()) missing.emplace_back("GameRulesChangedPacket");
+        if (!hasSetTimePacketLayout()) missing.emplace_back("SetTimePacket");
+        if (!hasLevelEventPacketLayout()) missing.emplace_back("LevelEventPacket");
+        if (!hasAddActorPacketLayout()) missing.emplace_back("AddActorPacket");
+        if (!hasRemoveActorPacketLayout()) missing.emplace_back("RemoveActorPacket");
+        if (!hasChangeDimensionPacketLayout()) missing.emplace_back("ChangeDimensionPacket");
+        if (!hasSetDisplayObjectivePacketLayout()) missing.emplace_back("SetDisplayObjectivePacket");
+        if (!hasRemoveObjectivePacketLayout()) missing.emplace_back("RemoveObjectivePacket");
+        if (!hasContainerOpenPacketLayout()) missing.emplace_back("ContainerOpenPacket");
+        if (!hasContainerClosePacketLayout()) missing.emplace_back("ContainerClosePacket");
+        if (!hasUpdateTradePacketLayout()) missing.emplace_back("UpdateTradePacket");
+        if (!hasUpdateEquipPacketLayout()) missing.emplace_back("UpdateEquipPacket");
         return missing;
     }
 

@@ -557,6 +557,7 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool        hasPacketHooks() const noexcept;
     [[nodiscard]] bool        hasPacketReplayHooks() const noexcept;
     [[nodiscard]] bool        hasPhase1PacketLayouts() const noexcept;
+    [[nodiscard]] bool        hasPhase2PacketLayouts() const noexcept;
     [[nodiscard]] bool        hasWorldLaunchHooks() const noexcept;
     [[nodiscard]] bool        hasWorldTimeHooks() const noexcept;
     [[nodiscard]] bool        hasLocalDimensionHooks() const noexcept;
