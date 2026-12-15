@@ -6,6 +6,7 @@
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayTypes.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
 
 #include <algorithm>
@@ -710,7 +711,7 @@ void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt,
     mRoster.observePacket(pkt.packetId, pkt.payload, pkt.isLocalPlayer);
 
     if (pkt.packetId == protocol::PacketIds::PlayerList) {
-        auto const entries = protocol::parsePlayerListHeaderEntries(pkt.payload);
+        auto const entries = ports::packetCodec().parsePlayerListEntries(pkt.payload);
         for (auto const& entry : entries) {
             if (!protocol::isNonZeroUuid(entry.uuid)) {
                 continue;
@@ -723,7 +724,7 @@ void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt,
             }
         }
     } else if (pkt.packetId == protocol::PacketIds::AddPlayer) {
-        if (auto const header = protocol::parseAddPlayerHeader(pkt.payload);
+        if (auto const header = ports::packetCodec().parseAddPlayerHeader(pkt.payload);
             header && protocol::isNonZeroUuid(header->uuid)) {
             bool const    local   = pkt.isLocalPlayer || header->runtimeId == protocol::kRecordedPlayerRuntimeId;
             int64_t const uid     = local ? protocol::kRecordedPlayerUniqueId : static_cast<int64_t>(header->runtimeId);

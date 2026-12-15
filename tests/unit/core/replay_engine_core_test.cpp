@@ -31,6 +31,7 @@
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/ports/IReplayBackend.h"
@@ -49,17 +50,15 @@ using playback::core::format::EntityMoveSample;
 using playback::core::format::PlaybackArchiveWriteOptions;
 using playback::core::format::PlaybackArchiveWriter;
 using playback::core::format::PlaybackSnapshotContext;
-using playback::core::protocol::IndexedSubChunkEntry;
-using playback::core::protocol::MinimalAddPlayerSpec;
 namespace PacketIds = playback::core::protocol::PacketIds;
-using playback::core::protocol::encodeMinimalAddPlayer;
 using playback::core::protocol::formatUuidString;
 using playback::core::protocol::kRecordedPlayerRuntimeId;
 using playback::core::protocol::kRecordedPlayerUniqueId;
 using playback::core::protocol::kSyntheticRecordedPlayerUuid;
-using playback::core::protocol::parseSubChunkPacketEntries;
-using playback::core::protocol::SubChunkCoord;
-using playback::core::protocol::SubChunkRequestOffset;
+using ports::SubChunkRequestOffset;
+using ports::MinimalAddPlayerSpec;
+using ports::SubChunkCoord;
+using ports::SubChunkEntryData;
 using playback::core::recording::PassiveWorldCache;
 using playback::testing::fakes::FakeGameRuntime;
 using playback::testing::fakes::FakePlatformHost;
@@ -173,7 +172,7 @@ void populateSampleRoster(ReplayEntityRoster& roster) {
     aliceSpec.x         = 10.0f;
     aliceSpec.y         = 65.0f;
     aliceSpec.z         = 20.0f;
-    roster.observePacket(PacketIds::AddPlayer, encodeMinimalAddPlayer(aliceSpec), false);
+    roster.observePacket(PacketIds::AddPlayer, ports::packetCodec().encodeMinimalAddPlayer(aliceSpec), false);
 
     MinimalAddPlayerSpec recSpec;
     recSpec.uuid      = kSyntheticRecordedPlayerUuid;
@@ -183,7 +182,7 @@ void populateSampleRoster(ReplayEntityRoster& roster) {
     recSpec.x         = 1.0f;
     recSpec.y         = 70.0f;
     recSpec.z         = 2.0f;
-    roster.observePacket(PacketIds::AddPlayer, encodeMinimalAddPlayer(recSpec), true);
+    roster.observePacket(PacketIds::AddPlayer, ports::packetCodec().encodeMinimalAddPlayer(recSpec), true);
 
     ByteBuffer pigBuf;
     pigBuf.writeVarInt64(-3001);
@@ -820,7 +819,7 @@ TEST(PassiveWorldCacheTest, ResetsOnNewHandshakeEpochAndDeduplicatesChunks) {
     cache.observePacket(PacketIds::SetTime, "time_100");
     cache.observePacket(PacketIds::FullChunkData, "chunk_A");
     cache.observePacket(PacketIds::FullChunkData, "chunk_A");
-    cache.observePacket(PacketIds::SubChunkPacket, makeSingleEntrySubChunkPacket(0, 4, 0, "\x09\x00\x01\x02"));
+    cache.observePacket(PacketIds::SubChunkPacket, makeSingleEntrySubChunkPacket(0, 4, 0, std::string_view("\x09\x00\x01\x02", 4)));
     EXPECT_EQ(cache.configCount(), 2u);
     EXPECT_TRUE(cache.hasSetTime());
     EXPECT_EQ(cache.fullChunkCount(), 1u);
@@ -856,7 +855,7 @@ TEST(ReplayPacketStreamerTest, StreamsSeededArchiveAndDeduplicatesSubChunkWaves)
     cache.observePacket(PacketIds::ResourcePacksInfo, "rp_info_v2");
     cache.observePacket(PacketIds::StartGame, "start_game_v2");
     cache.observePacket(PacketIds::FullChunkData, "chunk_B");
-    cache.observePacket(PacketIds::SubChunkPacket, makeSingleEntrySubChunkPacket(0, 4, 0, "\x09\x00\x01\x02"));
+    cache.observePacket(PacketIds::SubChunkPacket, makeSingleEntrySubChunkPacket(0, 4, 0, std::string_view("\x09\x00\x01\x02", 4)));
 
     PlaybackSnapshotContext ctx{};
     ctx.dimensionId   = 0;
@@ -897,7 +896,7 @@ TEST(ReplayPacketStreamerTest, StreamsSeededArchiveAndDeduplicatesSubChunkWaves)
     localSpec.y    = 70.0f;
     localSpec.z    = -8.25f;
     localSpec.name = "Recorder";
-    writer.recordCreateLocalPlayer(encodeMinimalAddPlayer(localSpec));
+    writer.recordCreateLocalPlayer(ports::packetCodec().encodeMinimalAddPlayer(localSpec));
     writer.recordPacket(PacketIds::SetTime, "set_time_1");
     writer.recordTick();
     writer.recordTick();
@@ -951,13 +950,15 @@ TEST(ReplayPacketStreamerTest, StreamsSeededArchiveAndDeduplicatesSubChunkWaves)
         }
     }
     EXPECT_EQ(subChunkResponses, 1u);
-    std::vector<IndexedSubChunkEntry> replyEntries;
-    ASSERT_TRUE(parseSubChunkPacketEntries(subChunkReply, replyEntries));
+    std::vector<SubChunkEntryData> replyEntries;
+    ASSERT_TRUE(ports::packetCodec().parseSubChunkPacketEntries(subChunkReply, replyEntries));
     ASSERT_EQ(replyEntries.size(), 2u);
     EXPECT_TRUE((replyEntries[0].coord == SubChunkCoord{0, 0, 4, 0}));
-    EXPECT_EQ(static_cast<uint8_t>(replyEntries[0].rawTailAfterOffset[0]), 1u);
+    EXPECT_EQ(replyEntries[0].result, 1u);
+    EXPECT_EQ(replyEntries[0].serializedSubChunk, std::optional<std::string>{std::string("\x09\x00\x01\x02", 4)});
     EXPECT_TRUE((replyEntries[1].coord == SubChunkCoord{0, 1, 4, 0}));
-    EXPECT_EQ(replyEntries[1].rawTailAfterOffset, std::string("\x06\x00\x00\x00\x00\x00\x00", 7));
+    EXPECT_EQ(replyEntries[1].result, 6u);
+    EXPECT_FALSE(replyEntries[1].serializedSubChunk.has_value());
 
     EXPECT_EQ(streamer.stepTicks(1, false, 2), 1);
     EXPECT_EQ(streamer.appliedTick(), 1);
@@ -993,7 +994,7 @@ TEST(ReplayPacketStreamerTest, TeleportsLegacyOriginAddPlayerAndDeliversUnparsea
     originSpec.x = 0.0f;
     originSpec.y = 70.38f;
     originSpec.z = 0.0f;
-    legacyWriter.recordCreateLocalPlayer(encodeMinimalAddPlayer(originSpec));
+    legacyWriter.recordCreateLocalPlayer(ports::packetCodec().encodeMinimalAddPlayer(originSpec));
     legacyWriter.recordPacket(PacketIds::SubChunkPacket, "unparseable_legacy_subchunk");
     legacyWriter.recordTick();
 
@@ -1300,8 +1301,8 @@ TEST(GameRuntimeReplayBackendTest, StreamsSnapshotsEntityMovesAndSubChunkWaves) 
     localSpec.name = "Recorder";
 
     backend.beginSnapshot(0, ctx);
-    backend.applyLocalPlayerPayload(encodeMinimalAddPlayer(localSpec));
-    backend.applyGamePacket(PacketIds::SubChunkPacket, makeSingleEntrySubChunkPacket(0, 4, 0, "\x09\x00\x01\x02"));
+    backend.applyLocalPlayerPayload(ports::packetCodec().encodeMinimalAddPlayer(localSpec));
+    backend.applyGamePacket(PacketIds::SubChunkPacket, makeSingleEntrySubChunkPacket(0, 4, 0, std::string_view("\x09\x00\x01\x02", 4)));
     backend.endSnapshot(0);
 
     EXPECT_GT(backend.streamer().pendingNormalCount(), 0u);

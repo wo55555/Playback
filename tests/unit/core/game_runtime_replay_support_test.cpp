@@ -9,6 +9,7 @@
 #include "playback/core/replay/ReplayWeatherMode.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/ports/IGameRuntime.h"
+#include "playback/ports/PacketCodec.h"
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
 #include "testing/fakes/fake_zip_archive.h"
@@ -305,32 +306,23 @@ TEST(GameRuntimeReplaySupportTest, PersistentChunkUsesTargetVersionAndCountsInva
         .biomesAndBorders = "bio",
         .subChunks        = {{.offsetY = 2, .serializedSubChunk = "data"}},
     };
-    for (bool modern : {false, true}) {
-        RuntimeReplay h;
-        h.joinPersistent();
-        h.backend.setTargetGameVersion(modern ? "1.26.66" : "1.26.52");
-        h.backend.applyPersistentChunk(core::format::encodePersistentChunkColumn(column));
-        h.backend.applyPersistentChunk("invalid");
-        h.backend.tickWorldLifecycle(0.05f);
+    RuntimeReplay h;
+    h.joinPersistent();
+    h.backend.applyPersistentChunk(core::format::encodePersistentChunkColumn(column));
+    h.backend.applyPersistentChunk("invalid");
+    h.backend.tickWorldLifecycle(0.05f);
 
-        auto const& packets = h.runtime.injectedPackets;
-        ASSERT_EQ(packets.size(), 2u);
-        EXPECT_EQ(packets[0].first, Packets::FullChunkData);
-        std::string level(
-            "\x05\x0e\0\0\x01\x01\0\0\x03"
-            "bio",
-            12
-        );
-        if (modern) level.push_back('\0');
-        EXPECT_EQ(packets[0].second, level);
-        EXPECT_EQ(packets[1].first, Packets::SubChunkPacket);
-        auto const expected = core::protocol::encodePersistentChunkPackets(column, modern);
-        EXPECT_EQ(packets[1].second, expected.subChunkPayload);
-        core::format::ReplayCompatibilityReport report;
-        report.droppedFrames = 3;
-        h.backend.mergeCompatibilityStats(report);
-        EXPECT_EQ(report.droppedFrames, 4u);
-    }
+    auto const  expected = ports::packetCodec().encodePersistentChunkPackets(column);
+    auto const& packets  = h.runtime.injectedPackets;
+    ASSERT_EQ(packets.size(), 2u);
+    EXPECT_EQ(packets[0].first, Packets::FullChunkData);
+    EXPECT_EQ(packets[0].second, expected.levelChunkPayload);
+    EXPECT_EQ(packets[1].first, Packets::SubChunkPacket);
+    EXPECT_EQ(packets[1].second, expected.subChunkPayload);
+    core::format::ReplayCompatibilityReport report;
+    report.droppedFrames = 3;
+    h.backend.mergeCompatibilityStats(report);
+    EXPECT_EQ(report.droppedFrames, 4u);
 }
 
 TEST(GameRuntimeReplaySupportTest, PersistentUpdatesFollowChunkAndEntityDispatchInRecordedOrder) {

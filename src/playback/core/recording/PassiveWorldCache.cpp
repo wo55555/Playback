@@ -105,7 +105,7 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
 
     if (isConfig) {
         bool const isStartGame = (packetId == core::protocol::PacketIds::StartGame);
-        auto       parsedStart = isStartGame ? core::protocol::parseStartGameIdentity(payload) : std::nullopt;
+        auto       parsedStart = isStartGame ? ports::packetCodec().parseStartGameIdentity(payload) : std::nullopt;
         observeConfigurationPacket(
             packetId,
             std::move(payload),
@@ -124,7 +124,7 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
     }
 
     if (isPlayerList) {
-        auto entries = core::protocol::parsePlayerListHeaderEntries(payload);
+        auto entries = ports::packetCodec().parsePlayerListEntries(payload);
         if (!entries.empty() && !entries[0].isRemove) {
             bool const matchesStartGame =
                 mStartGameIdentity.has_value() && entries[0].uniqueId == mStartGameIdentity->entityUniqueId;
@@ -213,7 +213,7 @@ PassiveWorldSnapshot PassiveWorldCache::collectSnapshot() const {
     }
 
     for (auto const& pkt : mPlayerListPackets) {
-        if (auto remapped = core::protocol::remapPlayerListFirstEntry(
+        if (auto remapped = ports::packetCodec().remapPlayerListFirstEntry(
                 pkt.payload,
                 sourceUniqueId,
                 sourceUuid,

@@ -7,6 +7,7 @@
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayTypes.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 
@@ -148,10 +149,6 @@ ReplayPacketStreamer::SpawnAndCameraSeed ReplayPacketStreamer::computeSafeSpawnA
     seed.camPitch = sanitizePitch(ctx.pitch);
     seed.camFov   = sanitizeFov(ctx.fov);
     return seed;
-}
-
-void ReplayPacketStreamer::setTargetGameVersion(std::string_view gameVersion) noexcept {
-    mUseOptionalMovePlayerTeleportData = protocol::isGameVersionAtLeast(gameVersion, 40);
 }
 
 bool ReplayPacketStreamer::openArchive(std::filesystem::path const& filePath, std::string* outError) {
@@ -563,7 +560,7 @@ void ReplayPacketStreamer::tickSubChunkWaves(
             std::string rawReq = std::move(mQueuedSubChunkRequests.front());
             mQueuedSubChunkRequests.pop_front();
 
-            auto const decoded = protocol::decodeSubChunkRequestPacket(rawReq);
+            auto const decoded = ports::packetCodec().decodeSubChunkRequestPacket(rawReq);
             if (!decoded) {
                 if (!mSubChunkDecodeFailedLogged) {
                     mSubChunkDecodeFailedLogged = true;
@@ -578,16 +575,18 @@ void ReplayPacketStreamer::tickSubChunkWaves(
                 continue;
             }
 
-            std::vector<protocol::SubChunkRequestOffset> filteredOffsets;
-            filteredOffsets.reserve(decoded->offsets.size());
-            for (auto const& off : decoded->offsets) {
-                protocol::SubChunkCoord const coord{
+            auto const coordFor = [&](ports::SubChunkRequestOffset const& off) {
+                return ports::SubChunkCoord{
                     .dimension = decoded->dimension,
                     .x         = static_cast<int32_t>(static_cast<int64_t>(decoded->centerX) + off.dx),
                     .y         = static_cast<int32_t>(static_cast<int64_t>(decoded->centerY) + off.dy),
                     .z         = static_cast<int32_t>(static_cast<int64_t>(decoded->centerZ) + off.dz),
                 };
-                if (mAnsweredSubChunks.insert(coord).second) {
+            };
+            std::vector<ports::SubChunkRequestOffset> filteredOffsets;
+            filteredOffsets.reserve(decoded->offsets.size());
+            for (auto const& off : decoded->offsets) {
+                if (mAnsweredSubChunks.insert(coordFor(off)).second) {
                     filteredOffsets.push_back(off);
                 }
             }
@@ -597,7 +596,7 @@ void ReplayPacketStreamer::tickSubChunkWaves(
 
             std::size_t matchedCount = 0;
             std::size_t allAirCount  = 0;
-            std::string response     = protocol::encodeSubChunkResponsePacket(
+            std::string response     = ports::packetCodec().encodeSubChunkResponsePacket(
                 decoded->dimension,
                 decoded->centerX,
                 decoded->centerY,
@@ -607,6 +606,12 @@ void ReplayPacketStreamer::tickSubChunkWaves(
                 &matchedCount,
                 &allAirCount
             );
+            if (response.empty()) {
+                for (auto const& off : filteredOffsets) {
+                    mAnsweredSubChunks.erase(coordFor(off));
+                }
+                continue;
+            }
             if (matchedCount == 0) {
                 logUnmatchedSubChunkRequest(*decoded, filteredOffsets);
             }
@@ -1006,8 +1011,8 @@ std::vector<ports::ReplayEntityInfo> ReplayPacketStreamer::replayEntities(float 
 }
 
 void ReplayPacketStreamer::logUnmatchedSubChunkRequest(
-    protocol::DecodedSubChunkRequest const&             decoded,
-    std::vector<protocol::SubChunkRequestOffset> const& offsets
+    ports::DecodedSubChunkRequest const&             decoded,
+    std::vector<ports::SubChunkRequestOffset> const& offsets
 ) {
     int const n = ++mSubChunkUnmatchedDiagCount;
     if (n > 3 && (n % 50) != 0) {
@@ -1015,7 +1020,7 @@ void ReplayPacketStreamer::logUnmatchedSubChunkRequest(
     }
 
     auto const&                   off = offsets.front();
-    protocol::SubChunkCoord const key{
+    ports::SubChunkCoord const key{
         .dimension = decoded.dimension,
         .x         = static_cast<int32_t>(static_cast<int64_t>(decoded.centerX) + off.dx),
         .y         = static_cast<int32_t>(static_cast<int64_t>(decoded.centerY) + off.dy),
@@ -1023,8 +1028,8 @@ void ReplayPacketStreamer::logUnmatchedSubChunkRequest(
     };
 
     struct NearKey {
-        int64_t                 dist{};
-        protocol::SubChunkCoord coord{};
+        int64_t              dist{};
+        ports::SubChunkCoord coord{};
     };
     std::array<NearKey, 3> nearest{};
     int                    nearestCount = 0;
@@ -1205,7 +1210,7 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
         }
         std::optional<uint64_t> teleportLocalRuntimeId;
         if (evt.packetId == protocol::PacketIds::PlayerList) {
-            auto const entries = protocol::parsePlayerListHeaderEntries(evt.payload);
+            auto const entries = ports::packetCodec().parsePlayerListEntries(evt.payload);
             for (auto const& entry : entries) {
                 if (!protocol::isNonZeroUuid(entry.uuid)) {
                     continue;
@@ -1218,7 +1223,7 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
                 }
             }
         } else if (evt.packetId == protocol::PacketIds::AddPlayer) {
-            if (auto const header = protocol::parseAddPlayerHeader(evt.payload)) {
+            if (auto const header = ports::packetCodec().parseAddPlayerHeader(evt.payload)) {
                 bool const isRecordedLocal =
                     evt.isLocalPlayer || header->runtimeId == protocol::kRecordedPlayerRuntimeId;
                 if (protocol::isNonZeroUuid(header->uuid)) {
@@ -1244,10 +1249,10 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
             return;
         }
         if (evt.packetId == protocol::PacketIds::SubChunkPacket) {
-            std::vector<protocol::IndexedSubChunkEntry> parsedEntries;
-            if (protocol::parseSubChunkPacketEntries(evt.payload, parsedEntries)) {
+            std::vector<ports::SubChunkEntryData> parsedEntries;
+            if (ports::packetCodec().parseSubChunkPacketEntries(evt.payload, parsedEntries)) {
                 for (auto& entry : parsedEntries) {
-                    mSubChunkIndex.insert_or_assign(entry.coord, std::move(entry.rawTailAfterOffset));
+                    mSubChunkIndex.insert_or_assign(entry.coord, std::move(entry));
                 }
             }
             if (deferSubChunks) {
@@ -1281,22 +1286,25 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
                 std::lock_guard rosterLock(mRosterMutex);
                 mEntityRoster.observeEntityMoves(std::span<format::EntityMoveSample const>{&recMove, 1});
             }
+            auto payload = ports::packetCodec().encodeMovePlayer(ports::MovePlayerSpec{
+                .runtimeId = *teleportLocalRuntimeId,
+                .x         = recMove.x,
+                .y         = recMove.y,
+                .z         = recMove.z,
+                .pitch     = recMove.pitch,
+                .yaw       = recMove.yaw,
+                .headYaw   = recMove.headYaw,
+                .onGround  = recMove.onGround,
+                .tick      = static_cast<uint64_t>(std::max(0, mAppliedTick)),
+                .teleport  = true,
+            });
+            if (payload.empty()) {
+                return;
+            }
             mPendingInjectQueue.push_back(
                 InternalQueuedPacket{
-                    .packetId = protocol::PacketIds::MovePlayer,
-                    .payload  = protocol::encodeMovePlayer(
-                        *teleportLocalRuntimeId,
-                        recMove.x,
-                        recMove.y,
-                        recMove.z,
-                        recMove.pitch,
-                        recMove.yaw,
-                        recMove.headYaw,
-                        recMove.onGround,
-                        static_cast<uint64_t>(std::max(0, mAppliedTick)),
-                        /*teleport=*/true,
-                        mUseOptionalMovePlayerTeleportData
-                    ),
+                    .packetId          = protocol::PacketIds::MovePlayer,
+                    .payload           = std::move(payload),
                     .isInitialSnapshot = isInitialSnapshot,
                 }
             );
@@ -1378,30 +1386,36 @@ void ReplayPacketStreamer::enqueueEntityMoves(
             continue;
         }
         bool const  isPlayer = move.isPlayer || mEntityRoster.isKnownPlayer(move.actorUniqueId);
-        std::string payload  = isPlayer ? protocol::encodeMovePlayer(
-                                             *runtimeId,
-                                             move.x,
-                                             move.y,
-                                             move.z,
-                                             sanitizePitch(move.pitch),
-                                             sanitizeAngle(move.yaw),
-                                             sanitizeAngle(move.headYaw),
-                                             move.onGround,
-                                             tickU64,
-                                             teleport,
-                                             mUseOptionalMovePlayerTeleportData
-                                         )
-                                        : protocol::encodeMoveAbsoluteActor(
-                                             *runtimeId,
-                                             move.x,
-                                             move.y,
-                                             move.z,
-                                             sanitizePitch(move.pitch),
-                                             sanitizeAngle(move.yaw),
-                                             sanitizeAngle(move.headYaw),
-                                             move.onGround,
-                                             teleport
-                                         );
+        std::string payload;
+        if (isPlayer) {
+            payload = ports::packetCodec().encodeMovePlayer(ports::MovePlayerSpec{
+                .runtimeId = *runtimeId,
+                .x         = move.x,
+                .y         = move.y,
+                .z         = move.z,
+                .pitch     = sanitizePitch(move.pitch),
+                .yaw       = sanitizeAngle(move.yaw),
+                .headYaw   = sanitizeAngle(move.headYaw),
+                .onGround  = move.onGround,
+                .tick      = tickU64,
+                .teleport  = teleport,
+            });
+        } else {
+            payload = ports::packetCodec().encodeMoveAbsoluteActor(ports::MoveAbsoluteActorSpec{
+                .runtimeId = *runtimeId,
+                .x         = move.x,
+                .y         = move.y,
+                .z         = move.z,
+                .pitch     = sanitizePitch(move.pitch),
+                .yaw       = sanitizeAngle(move.yaw),
+                .headYaw   = sanitizeAngle(move.headYaw),
+                .onGround  = move.onGround,
+                .teleport  = teleport,
+            });
+        }
+        if (payload.empty()) {
+            continue;
+        }
 
         mPendingInjectQueue.push_back(
             InternalQueuedPacket{

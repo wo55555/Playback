@@ -9,6 +9,7 @@
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayStartGameEnvironment.h"
 #include "playback/integration/ModDataRegistry.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
 
 #include <algorithm>
@@ -101,7 +102,6 @@ void GameRuntimeReplayBackend::setWorldPlatformId(int32_t platformId) noexcept {
 
 void GameRuntimeReplayBackend::setTargetGameVersion(std::string version) {
     mIncludeClientBiomeUpdate = protocol::isGameVersionAtLeast(version, 60);
-    mStreamer.setTargetGameVersion(version);
 }
 
 ports::IGameRuntime& GameRuntimeReplayBackend::runtime() noexcept { return mRuntime; }
@@ -410,7 +410,11 @@ void GameRuntimeReplayBackend::applyPersistentChunk(std::string_view payload) {
         mPersistentDrops->mDroppedFrames.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    auto const packets = protocol::encodePersistentChunkPackets(*col, mIncludeClientBiomeUpdate);
+    auto const packets = ports::packetCodec().encodePersistentChunkPackets(*col);
+    if (packets.levelChunkPayload.empty()) {
+        mPersistentDrops->mDroppedFrames.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     mStreamer.pushExternalPacket(
         protocol::PacketIds::FullChunkData,
         packets.levelChunkPayload,

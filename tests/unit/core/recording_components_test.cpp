@@ -1,6 +1,6 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/ByteBuffer.h"
-#include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/recording/EntityMovementTracker.h"
 #include "playback/core/recording/GameRuntimeRecordingBackend.h"
@@ -616,7 +616,7 @@ void expectDefaultSeed(SeededSnapshot const& seeded) {
     EXPECT_NEAR(seeded.bundle.context.y, kDefaultSeedY, 1e-3f);
     EXPECT_NEAR(seeded.bundle.context.x, 0.0f, 1e-3f);
     EXPECT_NEAR(seeded.bundle.context.z, 0.0f, 1e-3f);
-    auto const parsed = core::protocol::parseAddPlayerHeader(seeded.bundle.localPlayerPayload.value_or(""));
+    auto const parsed = ports::packetCodec().parseAddPlayerHeader(seeded.bundle.localPlayerPayload.value_or(""));
     ASSERT_TRUE(parsed.has_value());
     EXPECT_NEAR(parsed->y, kDefaultSeedY - core::camera::kPlayerEyeHeight, 1e-3f);
     EXPECT_LT(std::fabs(parsed->y), 1000.0f);
@@ -643,7 +643,7 @@ TEST(GameRuntimeRecordingBackendTest, AcceptsStartGamePoseInsideDimensionHeight)
     EXPECT_NEAR(seeded.bundle.context.x, 8.0f, 1e-3f);
     EXPECT_NEAR(seeded.bundle.context.y, 64.62f, 1e-3f);
     EXPECT_NEAR(seeded.bundle.context.z, -3.0f, 1e-3f);
-    auto const parsed = core::protocol::parseAddPlayerHeader(seeded.bundle.localPlayerPayload.value_or(""));
+    auto const parsed = ports::packetCodec().parseAddPlayerHeader(seeded.bundle.localPlayerPayload.value_or(""));
     ASSERT_TRUE(parsed.has_value());
     EXPECT_NEAR(parsed->y, 64.62f - core::camera::kPlayerEyeHeight, 1e-3f);
 }
@@ -659,7 +659,7 @@ TEST(GameRuntimeRecordingBackendTest, ValidLivePoseWinsOverStartGame) {
     EXPECT_NEAR(seeded.bundle.context.x, 3.0f, 1e-3f);
     EXPECT_NEAR(seeded.bundle.context.y, 80.0f, 1e-3f);
     EXPECT_NEAR(seeded.bundle.context.z, 4.0f, 1e-3f);
-    auto const parsed = core::protocol::parseAddPlayerHeader(seeded.bundle.localPlayerPayload.value_or(""));
+    auto const parsed = ports::packetCodec().parseAddPlayerHeader(seeded.bundle.localPlayerPayload.value_or(""));
     ASSERT_TRUE(parsed.has_value());
     EXPECT_NEAR(parsed->y, 80.0f - core::camera::kPlayerEyeHeight, 1e-3f);
 }

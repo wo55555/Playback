@@ -535,10 +535,12 @@ FakePacketCodec::encodePersistentChunkPackets(core::format::PersistentChunkColum
 std::optional<int32_t>
 FakePacketCodec::extractPacketDimension(uint16_t packetId, std::string_view payload) const noexcept {
     ByteBuffer buf(payload);
-    if (packetId == 174) { // SubChunk
+    if (packetId == 58) { // FullChunkData: [chunkX: varint][chunkZ: varint][dimensionId: varint]
+        if (!buf.getVarInt() || !buf.getVarInt()) return std::nullopt;
+    } else if (packetId == 174) { // SubChunkPacket
         bool cache{};
         if (!readFlag(buf, cache)) return std::nullopt;
-    } else if (packetId != 58) { // ChangeDimension
+    } else {
         return std::nullopt;
     }
     auto const dimension = buf.getVarInt();

@@ -1,45 +1,14 @@
 #pragma once
 
-#include "playback/core/protocol/ReplayIdentityConstants.h"
-
 #include <array>
-#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
-namespace playback::core::format {
-struct PersistentChunkColumn;
-}
-
 namespace playback::core::protocol {
-
-struct StartGameIdentity {
-    int64_t  entityUniqueId{0};
-    uint64_t runtimeId{0};
-    int32_t  gameType{0};
-    float    x{0.0f};
-    float    y{0.0f};
-    float    z{0.0f};
-    float    pitch{0.0f};
-    float    yaw{0.0f};
-};
-
-struct AddPlayerHeader {
-    std::array<uint8_t, 16> uuid{};
-    std::string             name;
-    uint64_t                runtimeId{0};
-    float                   x{0.0f};
-    float                   y{0.0f};
-    float                   z{0.0f};
-    float                   pitch{0.0f};
-    float                   yaw{0.0f};
-    float                   headYaw{0.0f};
-};
 
 struct AddActorHeader {
     int64_t     uniqueId{0};
@@ -52,28 +21,6 @@ struct AddActorHeader {
     float       yaw{0.0f};
     float       headYaw{0.0f};
     float       bodyYaw{0.0f};
-};
-
-struct MinimalAddPlayerSpec {
-    std::array<uint8_t, 16> uuid{kSyntheticRecordedPlayerUuid};
-    std::string             name{"Player"};
-    uint64_t                runtimeId{kRecordedPlayerRuntimeId};
-    int64_t                 uniqueId{kRecordedPlayerUniqueId};
-    float                   x{0.0f};
-    float                   y{0.0f};
-    float                   z{0.0f};
-    float                   pitch{0.0f};
-    float                   yaw{0.0f};
-    float                   headYaw{0.0f};
-    int32_t                 gameType{0};
-    bool                    includePassengerOfBlockOptional{true};
-};
-
-struct PlayerListEntrySummary {
-    std::array<uint8_t, 16> uuid{};
-    int64_t                 uniqueId{0};
-    std::string             name;
-    bool                    isRemove{false};
 };
 
 struct SetTimePacketView {
@@ -132,8 +79,6 @@ struct SetDisplayObjectiveHeader {
     std::string objectiveName;
 };
 
-[[nodiscard]] std::optional<StartGameIdentity> parseStartGameIdentity(std::string_view payload) noexcept;
-
 // Manual-mode DimensionData payload. Tries the 1.26.60+ layout first, then falls
 // back to the legacy pre-26.60 4-field layout. Requires exact full consumption.
 [[nodiscard]] std::optional<DimensionDataPacketView> parseDimensionData(std::string_view payload) noexcept;
@@ -152,106 +97,13 @@ struct SetDisplayObjectiveHeader {
 [[nodiscard]] std::optional<GameRulesChangedPacketView> parseGameRulesChanged(std::string_view payload) noexcept;
 
 // Inverse of parseGameRulesChanged. Unknown types are omitted rather than guessed.
-[[nodiscard]] std::string                    encodeGameRulesChanged(std::span<GameRuleEntry const> rules);
-[[nodiscard]] std::optional<AddPlayerHeader> parseAddPlayerHeader(std::string_view payload) noexcept;
-[[nodiscard]] std::optional<AddActorHeader>  parseAddActorHeader(std::string_view payload) noexcept;
-[[nodiscard]] std::optional<int64_t>         parseRemoveActorUniqueId(std::string_view payload) noexcept;
-
-[[nodiscard]] std::string encodeMinimalAddPlayer(MinimalAddPlayerSpec const& spec);
-
-[[nodiscard]] std::vector<PlayerListEntrySummary> parsePlayerListHeaderEntries(std::string_view payload) noexcept;
-
-[[nodiscard]] std::optional<std::string> remapPlayerListFirstEntry(
-    std::string_view                       payload,
-    std::optional<int64_t>                 matchUniqueId,
-    std::optional<std::array<uint8_t, 16>> matchUuid,
-    int64_t                                targetUniqueId,
-    std::array<uint8_t, 16> const&         targetUuid
-);
-
-[[nodiscard]] std::string encodeMovePlayer(
-    uint64_t runtimeId,
-    float    x,
-    float    y,
-    float    z,
-    float    pitch,
-    float    yaw,
-    float    headYaw,
-    bool     onGround,
-    uint64_t tick                        = 0,
-    bool     teleport                    = true,
-    bool     includeTeleportDataOptional = true
-);
-
-[[nodiscard]] std::string encodeMoveAbsoluteActor(
-    uint64_t runtimeId,
-    float    x,
-    float    y,
-    float    z,
-    float    pitch,
-    float    yaw,
-    float    headYaw,
-    bool     onGround,
-    bool     teleport = true
-);
-
-struct SubChunkCoord {
-    int32_t dimension{0};
-    int32_t x{0};
-    int32_t y{0};
-    int32_t z{0};
-    bool    operator==(SubChunkCoord const&) const noexcept = default;
-};
-
-struct SubChunkCoordHash {
-    std::size_t operator()(SubChunkCoord const& c) const noexcept;
-};
-
-struct SubChunkRequestOffset {
-    int8_t dx{0};
-    int8_t dy{0};
-    int8_t dz{0};
-};
-
-struct DecodedSubChunkRequest {
-    int32_t                            dimension{0};
-    int32_t                            centerX{0};
-    int32_t                            centerY{0};
-    int32_t                            centerZ{0};
-    std::vector<SubChunkRequestOffset> offsets;
-};
-
-struct IndexedSubChunkEntry {
-    SubChunkCoord coord;
-    std::string   rawTailAfterOffset; // exact Cereal entry bytes starting at mResult
-};
-
-[[nodiscard]] bool parseSubChunkPacketEntries(std::string_view payload, std::vector<IndexedSubChunkEntry>& out);
-
-[[nodiscard]] std::optional<DecodedSubChunkRequest> decodeSubChunkRequestPacket(std::string_view payload) noexcept;
-
-struct EncodedPersistentChunkPackets {
-    std::string levelChunkPayload;
-    std::string subChunkPayload; // Empty when the column has no subchunks.
-};
-
-[[nodiscard]] EncodedPersistentChunkPackets
-encodePersistentChunkPackets(format::PersistentChunkColumn const& col, bool includeClientBiomeUpdate);
+[[nodiscard]] std::string                   encodeGameRulesChanged(std::span<GameRuleEntry const> rules);
+[[nodiscard]] std::optional<AddActorHeader> parseAddActorHeader(std::string_view payload) noexcept;
+[[nodiscard]] std::optional<int64_t>        parseRemoveActorUniqueId(std::string_view payload) noexcept;
 
 // A matching or unrecognized layout returns nullopt so callers can forward the original payload.
 [[nodiscard]] std::optional<std::string>
 adaptLevelChunkClientBiomeUpdate(std::string_view payload, bool targetIncludesClientBiomeUpdate);
-
-[[nodiscard]] std::string encodeSubChunkResponsePacket(
-    int32_t                                                                  dimension,
-    int32_t                                                                  centerX,
-    int32_t                                                                  centerY,
-    int32_t                                                                  centerZ,
-    std::span<SubChunkRequestOffset const>                                   offsets,
-    std::unordered_map<SubChunkCoord, std::string, SubChunkCoordHash> const& index,
-    std::size_t*                                                             outMatchedCount = nullptr,
-    std::size_t*                                                             outAllAirCount  = nullptr
-);
 
 [[nodiscard]] std::optional<int32_t> parseRequestNetworkSettingsProtocolVersion(std::string_view payload) noexcept;
 [[nodiscard]] std::string            encodeRequestNetworkSettingsPayload(int32_t protocolVersion);

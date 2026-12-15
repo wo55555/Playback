@@ -2,7 +2,6 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/ByteBuffer.h"
-#include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -192,7 +191,7 @@ bool GameRuntimeRecordingBackend::filterObservedPacket(uint16_t packetId, std::s
     }
 
     if (packetId == core::protocol::PacketIds::PlayerList) {
-        if (auto remapped = core::protocol::remapPlayerListFirstEntry(
+        if (auto remapped = ports::packetCodec().remapPlayerListFirstEntry(
                 payload,
                 mLocalSourceUniqueId,
                 mLocalSourceUuid,
@@ -366,7 +365,7 @@ void GameRuntimeRecordingBackend::seedLocalPlayerLocked(ports::LivePose const& l
     mLocalSourceUuid =
         localIdentity.has_value() ? std::optional<std::array<uint8_t, 16>>{localIdentity->uuid} : std::nullopt;
 
-    core::protocol::MinimalAddPlayerSpec spec;
+    ports::MinimalAddPlayerSpec spec;
     spec.uuid      = core::protocol::kSyntheticRecordedPlayerUuid;
     spec.name      = (localIdentity.has_value() && !localIdentity->name.empty()) ? localIdentity->name : "Player";
     spec.runtimeId = core::protocol::kRecordedPlayerRuntimeId;
@@ -378,11 +377,9 @@ void GameRuntimeRecordingBackend::seedLocalPlayerLocked(ports::LivePose const& l
     spec.yaw       = poseYaw;
     spec.headYaw   = poseYaw;
     spec.gameType  = startGame.has_value() ? startGame->gameType : 0;
-    spec.includePassengerOfBlockOptional =
-        core::protocol::isGameVersionAtLeast(core::format::PlaybackMeta::currentGameVersion(), 60);
     mLocalPlayerSpec               = spec;
     mPendingLocalPlayerPoseRefresh = !livePose.valid;
-    mLocalPlayerPayload            = core::protocol::encodeMinimalAddPlayer(spec);
+    mLocalPlayerPayload            = ports::packetCodec().encodeMinimalAddPlayer(spec);
 }
 
 void GameRuntimeRecordingBackend::onRecordingStarted(std::filesystem::path const& stagingDir) {
@@ -467,16 +464,8 @@ GameRuntimeRecordingBackend::extractPacketDimension(uint16_t packetId, std::stri
         }
         return dimId.value();
     }
-    if (packetId == core::protocol::PacketIds::SubChunkPacket) {
-        core::format::ByteBuffer buf(payload);
-        if (!buf.getByte()) {
-            return std::nullopt;
-        }
-        auto const dimId = buf.getVarInt();
-        if (!dimId) {
-            return std::nullopt;
-        }
-        return dimId.value();
+    if (packetId == core::protocol::PacketIds::FullChunkData || packetId == core::protocol::PacketIds::SubChunkPacket) {
+        return ports::packetCodec().extractPacketDimension(packetId, payload);
     }
     return std::nullopt;
 }
@@ -535,7 +524,7 @@ void GameRuntimeRecordingBackend::collectTickStateDelta(ports::RecordingTickDelt
         mLocalPlayerSpec.yaw           = pose.yaw;
         mLocalPlayerSpec.headYaw       = pose.yaw;
         mPendingLocalPlayerPoseRefresh = false;
-        mLocalPlayerPayload            = core::protocol::encodeMinimalAddPlayer(mLocalPlayerSpec);
+        mLocalPlayerPayload            = ports::packetCodec().encodeMinimalAddPlayer(mLocalPlayerSpec);
     }
 
     core::format::EntityMoveSample const sample{

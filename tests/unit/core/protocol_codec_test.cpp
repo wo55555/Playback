@@ -6,6 +6,7 @@
 #include "playback/core/replay/ReplayScoreboardTracker.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/ports/PacketCodec.h"
 
 #include <array>
 #include <cstddef>
@@ -26,6 +27,9 @@ using playback::core::format::ByteBuffer;
 using playback::packet::describePacketLifecycle;
 using playback::packet::PacketLifecycle;
 using playback::packet::packetLifecycleName;
+using ports::SubChunkCoord;
+using ports::SubChunkEntryData;
+using ports::SubChunkRequestOffset;
 
 constexpr std::array<uint8_t, 16> kAliceUuid{
     0x10,
@@ -46,13 +50,7 @@ constexpr std::array<uint8_t, 16> kAliceUuid{
     0x1f,
 };
 
-struct SyntheticSubChunkPacket {
-    std::string packetBytes;
-    std::string expectedTail0;
-    std::string expectedTail1;
-};
-
-[[nodiscard]] SyntheticSubChunkPacket buildSyntheticSubChunkPacket() {
+[[nodiscard]] std::string buildSyntheticSubChunkPacket() {
     ByteBuffer subPkt;
     subPkt.writeByte(0u);
     subPkt.writeVarInt(0);
@@ -65,7 +63,6 @@ struct SyntheticSubChunkPacket {
     subPkt.writeByte(static_cast<uint8_t>(int8_t{1}));
     subPkt.writeByte(static_cast<uint8_t>(int8_t{-1}));
     subPkt.writeByte(static_cast<uint8_t>(int8_t{2}));
-    std::size_t const tail0Start = static_cast<std::size_t>(subPkt.getWritePointer());
     subPkt.writeByte(1u);
     subPkt.writeByte(1u);
     subPkt.writeString(std::string_view("\x09\x01\x02\x03\x04", 5));
@@ -78,13 +75,11 @@ struct SyntheticSubChunkPacket {
     subPkt.writeByte(0u);
     subPkt.writeByte(1u);
     subPkt.writeUnsignedInt64(0x1122334455667788ull);
-    std::size_t const tail0End = static_cast<std::size_t>(subPkt.getWritePointer());
 
     // Entry 1: (dx=0, dy=4, dz=-3) with serialized data only.
     subPkt.writeByte(static_cast<uint8_t>(int8_t{0}));
     subPkt.writeByte(static_cast<uint8_t>(int8_t{4}));
     subPkt.writeByte(static_cast<uint8_t>(int8_t{-3}));
-    std::size_t const tail1Start = static_cast<std::size_t>(subPkt.getWritePointer());
     subPkt.writeByte(1u);
     subPkt.writeByte(1u);
     subPkt.writeString(std::string_view("\xaa\xbb\xcc", 3));
@@ -93,13 +88,7 @@ struct SyntheticSubChunkPacket {
     subPkt.writeByte(0u);
     subPkt.writeByte(0u);
     subPkt.writeByte(0u);
-    std::size_t const tail1End = static_cast<std::size_t>(subPkt.getWritePointer());
-
-    SyntheticSubChunkPacket out;
-    out.expectedTail0 = std::string(subPkt.view().substr(tail0Start, tail0End - tail0Start));
-    out.expectedTail1 = std::string(subPkt.view().substr(tail1Start, tail1End - tail1Start));
-    out.packetBytes   = std::move(subPkt.mBuffer);
-    return out;
+    return std::move(subPkt.mBuffer);
 }
 
 // --- PacketLifecycle tests ---
@@ -241,7 +230,7 @@ TEST(BedrockWireCodecTest, ParsesLevelEventAndRejectsTruncated) {
     );
 }
 
-TEST(BedrockWireCodecTest, ParsesStartGameIdentityAndRejectsTruncated) {
+TEST(PacketCodecTest, ParsesStartGameIdentityAndRejectsTruncated) {
     for (int64_t const expectedUid : {int64_t{12345}, int64_t{-42}}) {
         ByteBuffer sgBuf;
         sgBuf.writeVarInt64(expectedUid);
@@ -253,7 +242,7 @@ TEST(BedrockWireCodecTest, ParsesStartGameIdentityAndRejectsTruncated) {
         sgBuf.writeFloat(-15.0f);
         sgBuf.writeFloat(135.0f);
 
-        auto const parsed = parseStartGameIdentity(sgBuf.view());
+        auto const parsed = ports::packetCodec().parseStartGameIdentity(sgBuf.view());
         ASSERT_TRUE(parsed.has_value());
         EXPECT_EQ(parsed->entityUniqueId, expectedUid);
         EXPECT_EQ(parsed->runtimeId, 987654ULL);
@@ -264,7 +253,7 @@ TEST(BedrockWireCodecTest, ParsesStartGameIdentityAndRejectsTruncated) {
         EXPECT_NEAR(parsed->pitch, -15.0f, 1e-4f);
         EXPECT_NEAR(parsed->yaw, 135.0f, 1e-4f);
     }
-    EXPECT_FALSE(parseStartGameIdentity(std::string_view{"\x01\x02", 2}).has_value());
+    EXPECT_FALSE(ports::packetCodec().parseStartGameIdentity(std::string_view{"\x01\x02", 2}).has_value());
 }
 
 TEST(BedrockWireCodecTest, ParsesAddActorHeaderAndRemoveActorUniqueId) {
@@ -303,63 +292,46 @@ TEST(BedrockWireCodecTest, ParsesAddActorHeaderAndRemoveActorUniqueId) {
     EXPECT_EQ(*parsedRemove, -3001);
 }
 
-TEST(BedrockWireCodecTest, EncodesAndParsesMinimalAddPlayerWithOptionalFlag) {
-    std::size_t addPlayerTrueSize  = 0;
-    std::size_t addPlayerFalseSize = 0;
-
-    for (bool const includeOpt : {true, false}) {
-        MinimalAddPlayerSpec spec;
-        spec.uuid                            = kAliceUuid;
-        spec.name                            = "Alice";
-        spec.runtimeId                       = 7777ULL;
-        spec.uniqueId                        = -7777;
-        spec.x                               = 10.5f;
-        spec.y                               = 72.0f;
-        spec.z                               = -20.25f;
-        spec.pitch                           = 12.0f;
-        spec.yaw                             = -45.0f;
-        spec.headYaw                         = -40.0f;
-        spec.gameType                        = 2;
-        spec.includePassengerOfBlockOptional = includeOpt;
-
-        std::string const encoded = encodeMinimalAddPlayer(spec);
-        if (includeOpt) {
-            addPlayerTrueSize = encoded.size();
-        } else {
-            addPlayerFalseSize = encoded.size();
-        }
-
-        auto const parsed = parseAddPlayerHeader(encoded);
-        ASSERT_TRUE(parsed.has_value());
-        EXPECT_TRUE(parsed->uuid == kAliceUuid);
-        EXPECT_EQ(parsed->name, "Alice");
-        EXPECT_EQ(parsed->runtimeId, 7777ULL);
-        EXPECT_NEAR(parsed->x, 10.5f, 1e-4f);
-        EXPECT_NEAR(parsed->y, 72.0f, 1e-4f);
-        EXPECT_NEAR(parsed->z, -20.25f, 1e-4f);
-        EXPECT_NEAR(parsed->pitch, 12.0f, 1e-4f);
-        EXPECT_NEAR(parsed->yaw, -45.0f, 1e-4f);
-        EXPECT_NEAR(parsed->headYaw, -40.0f, 1e-4f);
-    }
-    EXPECT_EQ(addPlayerTrueSize, addPlayerFalseSize + 1u);
+TEST(PacketCodecTest, EncodesAndParsesMinimalAddPlayer) {
+    ports::MinimalAddPlayerSpec const spec{
+        .uuid      = kAliceUuid,
+        .name      = "Alice",
+        .runtimeId = 7777ULL,
+        .uniqueId  = -7777,
+        .x         = 10.5f,
+        .y         = 72.0f,
+        .z         = -20.25f,
+        .pitch     = 12.0f,
+        .yaw       = -45.0f,
+        .headYaw   = -40.0f,
+        .gameType  = 2,
+    };
+    auto const encoded = ports::packetCodec().encodeMinimalAddPlayer(spec);
+    auto const parsed  = ports::packetCodec().parseAddPlayerHeader(encoded);
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_TRUE(parsed->uuid == kAliceUuid);
+    EXPECT_EQ(parsed->name, "Alice");
+    EXPECT_EQ(parsed->runtimeId, 7777ULL);
+    EXPECT_NEAR(parsed->x, 10.5f, 1e-4f);
+    EXPECT_NEAR(parsed->y, 72.0f, 1e-4f);
+    EXPECT_NEAR(parsed->z, -20.25f, 1e-4f);
+    EXPECT_NEAR(parsed->pitch, 12.0f, 1e-4f);
+    EXPECT_NEAR(parsed->yaw, -45.0f, 1e-4f);
+    EXPECT_NEAR(parsed->headYaw, -40.0f, 1e-4f);
+    EXPECT_FALSE(ports::packetCodec().parseAddPlayerHeader(encoded.substr(0, 16)).has_value());
 }
 
-TEST(BedrockWireCodecTest, Encodes12660MinimalAddPlayerWithZeroPropertyBlock) {
-    MinimalAddPlayerSpec spec2660;
-    spec2660.uuid                            = kSyntheticRecordedPlayerUuid;
-    spec2660.name                            = "Alex";
-    spec2660.runtimeId                       = kRecordedPlayerRuntimeId;
-    spec2660.uniqueId                        = kRecordedPlayerUniqueId;
-    spec2660.x                               = -526.24f;
-    spec2660.y                               = 63.0f;
-    spec2660.z                               = -125.23f;
-    spec2660.pitch                           = 5.0f;
-    spec2660.yaw                             = 120.0f;
-    spec2660.headYaw                         = 120.0f;
-    spec2660.gameType                        = 0;
-    spec2660.includePassengerOfBlockOptional = true;
-
-    std::string const encoded2660 = encodeMinimalAddPlayer(spec2660);
+TEST(PacketCodecTest, Encodes12660MinimalAddPlayerWithZeroPropertyBlock) {
+    ports::MinimalAddPlayerSpec const spec2660{
+        .name    = "Alex",
+        .x       = -526.24f,
+        .y       = 63.0f,
+        .z       = -125.23f,
+        .pitch   = 5.0f,
+        .yaw     = 120.0f,
+        .headYaw = 120.0f,
+    };
+    std::string const encoded2660 = ports::packetCodec().encodeMinimalAddPlayer(spec2660);
     EXPECT_EQ(encoded2660.size(), 119u);
     if (encoded2660.size() >= 75u) {
         for (std::size_t off = 67u; off <= 74u; ++off) {
@@ -367,7 +339,7 @@ TEST(BedrockWireCodecTest, Encodes12660MinimalAddPlayerWithZeroPropertyBlock) {
         }
     }
 
-    auto const header2660 = parseAddPlayerHeader(encoded2660);
+    auto const header2660 = ports::packetCodec().parseAddPlayerHeader(encoded2660);
     ASSERT_TRUE(header2660.has_value());
     EXPECT_EQ(header2660->name, "Alex");
     EXPECT_EQ(header2660->runtimeId, kRecordedPlayerRuntimeId);
@@ -376,7 +348,8 @@ TEST(BedrockWireCodecTest, Encodes12660MinimalAddPlayerWithZeroPropertyBlock) {
     EXPECT_NEAR(header2660->z, -125.23f, 1e-3f);
 }
 
-TEST(BedrockWireCodecTest, ParsesAndRemapsPlayerListAddEntries) {
+TEST(PacketCodecTest, ParsesAndRemapsPlayerListAddEntries) {
+    auto const& codec = ports::packetCodec();
     std::string const skinTail{"\xde\xad\xbe\xef\x00\x01\x02\x03trailing_skin_blob", 26};
 
     auto verifyPlayerListAddAndRemap = [&](bool cerealFormat, uint32_t count) {
@@ -394,14 +367,14 @@ TEST(BedrockWireCodecTest, ParsesAndRemapsPlayerListAddEntries) {
         plBuf.writeString("Alice");
         plBuf.write(skinTail.data(), skinTail.size());
 
-        auto const entries = parsePlayerListHeaderEntries(plBuf.view());
+        auto const entries = codec.parsePlayerListEntries(plBuf.view());
         ASSERT_EQ(entries.size(), 1u);
         EXPECT_FALSE(entries[0].isRemove);
         EXPECT_TRUE(entries[0].uuid == kAliceUuid);
         EXPECT_EQ(entries[0].uniqueId, 1001);
         EXPECT_EQ(entries[0].name, "Alice");
 
-        auto const remapped = remapPlayerListFirstEntry(
+        auto const remapped = codec.remapPlayerListFirstEntry(
             plBuf.view(),
             int64_t{1001},
             kAliceUuid,
@@ -409,7 +382,7 @@ TEST(BedrockWireCodecTest, ParsesAndRemapsPlayerListAddEntries) {
             kSyntheticRecordedPlayerUuid
         );
         ASSERT_TRUE(remapped.has_value());
-        auto const remappedEntries = parsePlayerListHeaderEntries(*remapped);
+        auto const remappedEntries = codec.parsePlayerListEntries(*remapped);
         ASSERT_EQ(remappedEntries.size(), 1u);
         EXPECT_FALSE(remappedEntries[0].isRemove);
         EXPECT_TRUE(remappedEntries[0].uuid == kSyntheticRecordedPlayerUuid);
@@ -420,7 +393,7 @@ TEST(BedrockWireCodecTest, ParsesAndRemapsPlayerListAddEntries) {
         ASSERT_GE(remappedSv.size(), skinTail.size());
         EXPECT_EQ(remappedSv.substr(remappedSv.size() - skinTail.size()), skinTail);
 
-        EXPECT_FALSE(remapPlayerListFirstEntry(
+        EXPECT_FALSE(codec.remapPlayerListFirstEntry(
                          plBuf.view(),
                          int64_t{-999},
                          kAliceUuid,
@@ -435,14 +408,14 @@ TEST(BedrockWireCodecTest, ParsesAndRemapsPlayerListAddEntries) {
     verifyPlayerListAddAndRemap(false, 1u);
 }
 
-TEST(BedrockWireCodecTest, ParsesCerealAndLegacyPlayerListRemoveEntries) {
+TEST(PacketCodecTest, ParsesCerealAndLegacyPlayerListRemoveEntries) {
     {
         ByteBuffer remCereal;
         remCereal.writeUnsignedVarInt(1u);
         remCereal.writeByte(0u);
         remCereal.writeByte(1u);
         remCereal.write(kAliceUuid.data(), kAliceUuid.size());
-        auto const parsedRemCereal = parsePlayerListHeaderEntries(remCereal.view());
+        auto const parsedRemCereal = ports::packetCodec().parsePlayerListEntries(remCereal.view());
         ASSERT_EQ(parsedRemCereal.size(), 1u);
         EXPECT_TRUE(parsedRemCereal[0].isRemove);
         EXPECT_TRUE(parsedRemCereal[0].uuid == kAliceUuid);
@@ -452,16 +425,27 @@ TEST(BedrockWireCodecTest, ParsesCerealAndLegacyPlayerListRemoveEntries) {
         remLegacy.writeByte(1u);
         remLegacy.writeUnsignedVarInt(1u);
         remLegacy.write(kAliceUuid.data(), kAliceUuid.size());
-        auto const parsedRemLegacy = parsePlayerListHeaderEntries(remLegacy.view());
+        auto const parsedRemLegacy = ports::packetCodec().parsePlayerListEntries(remLegacy.view());
         ASSERT_EQ(parsedRemLegacy.size(), 1u);
         EXPECT_TRUE(parsedRemLegacy[0].isRemove);
         EXPECT_TRUE(parsedRemLegacy[0].uuid == kAliceUuid);
     }
 }
 
-TEST(BedrockWireCodecTest, EncodesMovePlayerWithTeleportData) {
-    std::string const movePlayerBytes =
-        encodeMovePlayer(kRecordedPlayerRuntimeId, 1.0f, 65.5f, -3.0f, 10.0f, 90.0f, 95.0f, true, 42ULL, true);
+TEST(PacketCodecTest, EncodesMovePlayerWithTeleportData) {
+    ports::MovePlayerSpec const spec{
+        .runtimeId = kRecordedPlayerRuntimeId,
+        .x         = 1.0f,
+        .y         = 65.5f,
+        .z         = -3.0f,
+        .pitch     = 10.0f,
+        .yaw       = 90.0f,
+        .headYaw   = 95.0f,
+        .onGround  = true,
+        .tick      = 42ULL,
+        .teleport  = true,
+    };
+    auto const movePlayerBytes = ports::packetCodec().encodeMovePlayer(spec);
     ByteBuffer mpBuf(movePlayerBytes);
     auto const ridRes    = mpBuf.getUnsignedVarInt64();
     auto const pxRes     = mpBuf.getFloat();
@@ -501,54 +485,45 @@ TEST(BedrockWireCodecTest, EncodesMovePlayerWithTeleportData) {
     EXPECT_EQ(mpBuf.mReadPointer, movePlayerBytes.size());
 }
 
-TEST(BedrockWireCodecTest, EncodesMovePlayerWithoutTeleportAcrossOptionalLayouts) {
-    std::string const moveNoTpOpt =
-        encodeMovePlayer(kRecordedPlayerRuntimeId, 1.0f, 65.5f, -3.0f, 10.0f, 90.0f, 95.0f, true, 42ULL, false, true);
-    {
-        ByteBuffer buf(moveNoTpOpt);
-        (void)buf.getUnsignedVarInt64();
-        for (int i = 0; i < 6; ++i) {
-            (void)buf.getFloat();
-        }
-        auto const mode  = buf.getByte();
-        auto const og    = buf.getBool();
-        auto const ride  = buf.getUnsignedVarInt64();
-        auto const tpOpt = buf.getBool();
-        auto const tick  = buf.getUnsignedVarInt64();
-        ASSERT_TRUE(mode.has_value() && og.has_value() && ride.has_value() && tpOpt.has_value() && tick.has_value());
-        EXPECT_EQ(mode.value(), 0u);
-        EXPECT_TRUE(og.value());
-        EXPECT_EQ(ride.value(), 0ULL);
-        EXPECT_FALSE(tpOpt.value());
-        EXPECT_EQ(tick.value(), 42ULL);
-        EXPECT_EQ(buf.mReadPointer, moveNoTpOpt.size());
+TEST(PacketCodecTest, EncodesMovePlayerWithoutTeleport) {
+    ports::MovePlayerSpec const spec{
+        .runtimeId = kRecordedPlayerRuntimeId,
+        .onGround  = true,
+        .tick      = 42ULL,
+        .teleport  = false,
+    };
+    auto const moveNoTp = ports::packetCodec().encodeMovePlayer(spec);
+    ByteBuffer buf(moveNoTp);
+    (void)buf.getUnsignedVarInt64();
+    for (int i = 0; i < 6; ++i) {
+        (void)buf.getFloat();
     }
-
-    std::string const moveNoTpLegacy =
-        encodeMovePlayer(kRecordedPlayerRuntimeId, 1.0f, 65.5f, -3.0f, 10.0f, 90.0f, 95.0f, true, 42ULL, false, false);
-    EXPECT_EQ(moveNoTpLegacy.size() + 1u, moveNoTpOpt.size());
-    {
-        ByteBuffer buf(moveNoTpLegacy);
-        (void)buf.getUnsignedVarInt64();
-        for (int i = 0; i < 6; ++i) {
-            (void)buf.getFloat();
-        }
-        auto const mode = buf.getByte();
-        auto const og   = buf.getBool();
-        auto const ride = buf.getUnsignedVarInt64();
-        auto const tick = buf.getUnsignedVarInt64();
-        ASSERT_TRUE(mode.has_value() && og.has_value() && ride.has_value() && tick.has_value());
-        EXPECT_EQ(mode.value(), 0u);
-        EXPECT_TRUE(og.value());
-        EXPECT_EQ(ride.value(), 0ULL);
-        EXPECT_EQ(tick.value(), 42ULL);
-        EXPECT_EQ(buf.mReadPointer, moveNoTpLegacy.size());
-    }
+    auto const mode  = buf.getByte();
+    auto const og    = buf.getBool();
+    auto const ride  = buf.getUnsignedVarInt64();
+    auto const tpOpt = buf.getBool();
+    auto const tick  = buf.getUnsignedVarInt64();
+    ASSERT_TRUE(mode.has_value() && og.has_value() && ride.has_value() && tpOpt.has_value() && tick.has_value());
+    EXPECT_EQ(mode.value(), 0u);
+    EXPECT_TRUE(og.value());
+    EXPECT_EQ(ride.value(), 0ULL);
+    EXPECT_FALSE(tpOpt.value());
+    EXPECT_EQ(tick.value(), 42ULL);
+    EXPECT_EQ(buf.mReadPointer, moveNoTp.size());
 }
 
-TEST(BedrockWireCodecTest, EncodesMoveAbsoluteActor) {
-    std::string const moveActorBytes =
-        encodeMoveAbsoluteActor(6001ULL, 4.0f, 68.0f, 9.0f, 0.0f, 90.0f, 180.0f, true, false);
+TEST(PacketCodecTest, EncodesMoveAbsoluteActor) {
+    ports::MoveAbsoluteActorSpec const spec{
+        .runtimeId = 6001ULL,
+        .x         = 4.0f,
+        .y         = 68.0f,
+        .z         = 9.0f,
+        .yaw       = 90.0f,
+        .headYaw   = 180.0f,
+        .onGround  = true,
+        .teleport  = false,
+    };
+    auto const moveActorBytes = ports::packetCodec().encodeMoveAbsoluteActor(spec);
     ByteBuffer maBuf(moveActorBytes);
     auto const maRid   = maBuf.getUnsignedVarInt64();
     auto const maFlags = maBuf.getByte();
@@ -694,19 +669,33 @@ TEST(SubChunkCodecTest, PersistentColumnUsesTargetLevelChunkLayoutWithoutEmptySu
         "a\0b",
         14
     );
-    auto const legacy = encodePersistentChunkPackets(column, false);
-    auto const modern = encodePersistentChunkPackets(column, true);
-    EXPECT_EQ(legacy.levelChunkPayload, sevenFields);
-    EXPECT_EQ(modern.levelChunkPayload, sevenFields + '\0');
-    EXPECT_TRUE(legacy.subChunkPayload.empty());
-    EXPECT_TRUE(modern.subChunkPayload.empty());
+    auto const packets = ports::packetCodec().encodePersistentChunkPackets(column);
+    EXPECT_EQ(packets.levelChunkPayload, sevenFields + '\0');
+    EXPECT_TRUE(packets.subChunkPayload.empty());
+}
+
+TEST(PacketCodecTest, ExtractsChunkDimensionsAndRejectsInvalidPackets) {
+    format::PersistentChunkColumn const column{
+        .chunkX      = -65,
+        .chunkZ      = 130,
+        .dimensionId = 2,
+        .subChunks   = {{.allAir = true}},
+    };
+    auto const& codec   = ports::packetCodec();
+    auto const  packets = codec.encodePersistentChunkPackets(column);
+    EXPECT_EQ(codec.extractPacketDimension(PacketIds::FullChunkData, packets.levelChunkPayload), column.dimensionId);
+    EXPECT_EQ(codec.extractPacketDimension(PacketIds::SubChunkPacket, packets.subChunkPayload), column.dimensionId);
+    EXPECT_FALSE(codec.extractPacketDimension(PacketIds::FullChunkData, "\x80").has_value());
+    EXPECT_FALSE(codec.extractPacketDimension(PacketIds::SubChunkPacket, std::string_view{"\0", 1}).has_value());
+    EXPECT_FALSE(codec.extractPacketDimension(PacketIds::SubChunkRequestPacket, packets.subChunkPayload).has_value());
 }
 
 TEST(SubChunkCodecTest, LevelChunkAdaptsOnlyWhenClientBiomeUpdateLayoutChanges) {
     format::PersistentChunkColumn const
-               column{.chunkX = -65, .chunkZ = 130, .dimensionId = 2, .biomesAndBorders = std::string("a\0b", 3)};
-    auto const legacy = encodePersistentChunkPackets(column, false).levelChunkPayload;
-    auto const modern = encodePersistentChunkPackets(column, true).levelChunkPayload;
+        column{.chunkX = -65, .chunkZ = 130, .dimensionId = 2, .biomesAndBorders = std::string("a\0b", 3)};
+    auto const modern = ports::packetCodec().encodePersistentChunkPackets(column).levelChunkPayload;
+    ASSERT_FALSE(modern.empty());
+    auto const legacy = modern.substr(0, modern.size() - 1u);
     EXPECT_EQ(adaptLevelChunkClientBiomeUpdate(modern, false), legacy);
     EXPECT_EQ(adaptLevelChunkClientBiomeUpdate(legacy, true), modern);
     EXPECT_FALSE(adaptLevelChunkClientBiomeUpdate(legacy, false).has_value());
@@ -752,48 +741,70 @@ TEST(SubChunkCodecTest, PersistentEntriesPreserveOffsetsAirAndHeightMapRows) {
                              {.offsetX = -2, .offsetY = 7, .serializedSubChunk = "m", .heightMapType = 1, .heightMapBytes = heights},
                              },
     };
-    auto const                        packets = encodePersistentChunkPackets(column, true);
-    std::vector<IndexedSubChunkEntry> entries;
-    ASSERT_TRUE(parseSubChunkPacketEntries(packets.subChunkPayload, entries));
+    auto const& codec   = ports::packetCodec();
+    auto const  packets = codec.encodePersistentChunkPackets(column);
+    std::vector<SubChunkEntryData> entries;
+    ASSERT_TRUE(codec.parseSubChunkPacketEntries(packets.subChunkPayload, entries));
     ASSERT_EQ(entries.size(), 3u);
     EXPECT_TRUE((entries[0].coord == SubChunkCoord{1, -32, -5, 10}));
     EXPECT_TRUE((entries[1].coord == SubChunkCoord{1, -33, 0, 5}));
     EXPECT_TRUE((entries[2].coord == SubChunkCoord{1, -35, 3, 8}));
-    EXPECT_EQ(entries[0].rawTailAfterOffset, std::string("\x01\x01\x02s\0\0\0\0\0\0", 10));
-    EXPECT_EQ(entries[1].rawTailAfterOffset, std::string("\x06\0\0\0\0\0\0", 7));
-    std::string mappedTail("\x01\x01\x01m\x01\x01", 6);
-    for (std::size_t row = 0; row < 16; ++row) {
-        mappedTail.push_back('\x10');
-        mappedTail.append(heights, row * 16, 16);
+    EXPECT_EQ(entries[0].result, 1u);
+    EXPECT_EQ(entries[0].serializedSubChunk, std::string("s\0", 2));
+    EXPECT_EQ(entries[1].result, 6u);
+    EXPECT_FALSE(entries[1].serializedSubChunk.has_value());
+    EXPECT_EQ(entries[2].result, 1u);
+    EXPECT_EQ(entries[2].serializedSubChunk, "m");
+    EXPECT_EQ(entries[2].heightMapType, 1u);
+    ASSERT_TRUE(entries[2].heightMapData.has_value());
+    for (std::size_t i = 0; i < heights.size(); ++i) {
+        EXPECT_EQ(static_cast<uint8_t>((*entries[2].heightMapData)[i]), static_cast<uint8_t>(heights[i]));
     }
-    mappedTail.append(3, '\0'); // No render height map or blob ID.
-    EXPECT_EQ(entries[2].rawTailAfterOffset, mappedTail);
+    for (auto const& entry : entries) {
+        EXPECT_EQ(entry.renderHeightMapType, 0u);
+        EXPECT_FALSE(entry.renderHeightMapData.has_value());
+        EXPECT_FALSE(entry.blobId.has_value());
+    }
 }
 
 TEST(SubChunkCodecTest, ParsesSubChunkPacketEntriesAndRejectsTruncated) {
-    SyntheticSubChunkPacket const     subPkt = buildSyntheticSubChunkPacket();
-    std::vector<IndexedSubChunkEntry> indexed;
-    ASSERT_TRUE(parseSubChunkPacketEntries(subPkt.packetBytes, indexed));
+    auto const& codec  = ports::packetCodec();
+    auto const  subPkt = buildSyntheticSubChunkPacket();
+    std::vector<SubChunkEntryData> indexed;
+    ASSERT_TRUE(codec.parseSubChunkPacketEntries(subPkt, indexed));
     ASSERT_EQ(indexed.size(), 2u);
     EXPECT_TRUE((indexed[0].coord == SubChunkCoord{0, -32, 3, -6}));
-    EXPECT_EQ(indexed[0].rawTailAfterOffset, subPkt.expectedTail0);
+    EXPECT_EQ(indexed[0].result, 1u);
+    EXPECT_EQ(indexed[0].serializedSubChunk, std::string("\x09\x01\x02\x03\x04", 5));
+    EXPECT_EQ(indexed[0].heightMapType, 1u);
+    ASSERT_TRUE(indexed[0].heightMapData.has_value());
+    for (std::size_t row = 0; row < 16; ++row) {
+        EXPECT_EQ((*indexed[0].heightMapData)[row * 16], 0x10);
+        EXPECT_EQ((*indexed[0].heightMapData)[row * 16 + 1], 0x20);
+        EXPECT_EQ((*indexed[0].heightMapData)[row * 16 + 2], 0);
+    }
+    EXPECT_EQ(indexed[0].blobId, 0x1122334455667788ULL);
     EXPECT_TRUE((indexed[1].coord == SubChunkCoord{0, -33, 8, -11}));
-    EXPECT_EQ(indexed[1].rawTailAfterOffset, subPkt.expectedTail1);
+    EXPECT_EQ(indexed[1].result, 1u);
+    EXPECT_EQ(indexed[1].serializedSubChunk, std::string("\xaa\xbb\xcc", 3));
+    EXPECT_FALSE(indexed[1].heightMapData.has_value());
+    EXPECT_FALSE(indexed[1].blobId.has_value());
 
-    std::vector<IndexedSubChunkEntry> badOut;
-    std::string_view const            subView(subPkt.packetBytes);
-    EXPECT_FALSE(parseSubChunkPacketEntries(subView.substr(0, subView.size() - 1u), badOut));
+    std::vector<SubChunkEntryData> badOut;
+    std::string_view const         subView(subPkt);
+    EXPECT_FALSE(codec.parseSubChunkPacketEntries(subView.substr(0, subView.size() - 1u), badOut));
     EXPECT_TRUE(badOut.empty());
 }
 
 TEST(SubChunkCodecTest, DecodesCerealSubChunkRequestAndEncodesResponse) {
-    SyntheticSubChunkPacket const     subPkt = buildSyntheticSubChunkPacket();
-    std::vector<IndexedSubChunkEntry> indexed;
-    ASSERT_TRUE(parseSubChunkPacketEntries(subPkt.packetBytes, indexed));
+    auto const& codec = ports::packetCodec();
+    std::vector<SubChunkEntryData> indexed;
+    ASSERT_TRUE(codec.parseSubChunkPacketEntries(buildSyntheticSubChunkPacket(), indexed));
+    ASSERT_EQ(indexed.size(), 2u);
 
-    std::unordered_map<SubChunkCoord, std::string, SubChunkCoordHash> index;
+    std::unordered_map<SubChunkCoord, SubChunkEntryData, ports::SubChunkCoordHash> index;
     for (auto const& item : indexed) {
-        index.emplace(item.coord, item.rawTailAfterOffset);
+        index.emplace(item.coord, item);
     }
 
     ByteBuffer reqPkt;
@@ -809,7 +820,7 @@ TEST(SubChunkCodecTest, DecodesCerealSubChunkRequestAndEncodesResponse) {
     reqPkt.writeUnsignedInt(static_cast<uint32_t>(int32_t{4}));
     reqPkt.writeUnsignedInt(static_cast<uint32_t>(int32_t{-8}));
 
-    auto const decodedReq = decodeSubChunkRequestPacket(reqPkt.view());
+    auto const decodedReq = codec.decodeSubChunkRequestPacket(reqPkt.view());
     ASSERT_TRUE(decodedReq.has_value());
     EXPECT_EQ(decodedReq->dimension, 0);
     EXPECT_EQ(decodedReq->centerX, -33);
@@ -819,7 +830,7 @@ TEST(SubChunkCodecTest, DecodesCerealSubChunkRequestAndEncodesResponse) {
 
     std::size_t       matchedCount = 0;
     std::size_t       allAirCount  = 0;
-    std::string const response     = encodeSubChunkResponsePacket(
+    std::string const response     = codec.encodeSubChunkResponsePacket(
         decodedReq->dimension,
         decodedReq->centerX,
         decodedReq->centerY,
@@ -833,14 +844,21 @@ TEST(SubChunkCodecTest, DecodesCerealSubChunkRequestAndEncodesResponse) {
     EXPECT_EQ(matchedCount, 1u);
     EXPECT_EQ(allAirCount, 1u);
 
-    std::vector<IndexedSubChunkEntry> reparsed;
-    ASSERT_TRUE(parseSubChunkPacketEntries(response, reparsed));
+    std::vector<SubChunkEntryData> reparsed;
+    ASSERT_TRUE(codec.parseSubChunkPacketEntries(response, reparsed));
     ASSERT_EQ(reparsed.size(), 2u);
     EXPECT_TRUE((reparsed[0].coord == SubChunkCoord{0, -32, 3, -6}));
-    EXPECT_EQ(reparsed[0].rawTailAfterOffset, subPkt.expectedTail0);
+    EXPECT_EQ(reparsed[0].result, indexed[0].result);
+    EXPECT_EQ(reparsed[0].serializedSubChunk, indexed[0].serializedSubChunk);
+    EXPECT_EQ(reparsed[0].heightMapType, indexed[0].heightMapType);
+    EXPECT_TRUE(reparsed[0].heightMapData == indexed[0].heightMapData);
+    EXPECT_EQ(reparsed[0].blobId, indexed[0].blobId);
     EXPECT_TRUE((reparsed[1].coord == SubChunkCoord{0, -27, 6, -6}));
-    std::string const expectedAllAir("\x06\x00\x00\x00\x00\x00\x00", 7);
-    EXPECT_EQ(reparsed[1].rawTailAfterOffset, expectedAllAir);
+    EXPECT_EQ(reparsed[1].result, 6u);
+    EXPECT_FALSE(reparsed[1].serializedSubChunk.has_value());
+    EXPECT_FALSE(reparsed[1].heightMapData.has_value());
+    EXPECT_FALSE(reparsed[1].renderHeightMapData.has_value());
+    EXPECT_FALSE(reparsed[1].blobId.has_value());
 }
 
 [[nodiscard]] std::string encodeFixedSubChunkRequest(
@@ -872,7 +890,7 @@ TEST(SubChunkCodecTest, DecodesFixedWidthSubChunkRequest) {
     };
     std::string const encoded = encodeFixedSubChunkRequest(0, offsets, -33, -4, -8);
 
-    auto const decoded = decodeSubChunkRequestPacket(encoded);
+    auto const decoded = ports::packetCodec().decodeSubChunkRequestPacket(encoded);
     ASSERT_TRUE(decoded.has_value());
     EXPECT_EQ(decoded->dimension, 0);
     EXPECT_EQ(decoded->centerX, -33);
@@ -903,7 +921,7 @@ TEST(SubChunkCodecTest, DecodesEmptySubChunkRequest) {
     std::string const encoded = encodeFixedSubChunkRequest(2, {}, 10, -1, 0);
     EXPECT_EQ(encoded.size(), 20u);
 
-    auto const decoded = decodeSubChunkRequestPacket(encoded);
+    auto const decoded = ports::packetCodec().decodeSubChunkRequestPacket(encoded);
     ASSERT_TRUE(decoded.has_value());
     EXPECT_EQ(decoded->dimension, 2);
     EXPECT_EQ(decoded->centerX, 10);
@@ -918,9 +936,11 @@ TEST(SubChunkCodecTest, RejectsTruncatedSubChunkRequest) {
     };
     std::string const encoded = encodeFixedSubChunkRequest(0, one, -33, 4, -8);
     ASSERT_GT(encoded.size(), 1u);
-    EXPECT_FALSE(decodeSubChunkRequestPacket(std::string_view(encoded).substr(0, encoded.size() - 1u)).has_value());
-    EXPECT_FALSE(decodeSubChunkRequestPacket(std::string_view(encoded).substr(0, 19u)).has_value());
-    EXPECT_FALSE(decodeSubChunkRequestPacket({}).has_value());
+    auto const& codec = ports::packetCodec();
+    auto const  bytes = std::string_view(encoded);
+    EXPECT_FALSE(codec.decodeSubChunkRequestPacket(bytes.substr(0, bytes.size() - 1u)).has_value());
+    EXPECT_FALSE(codec.decodeSubChunkRequestPacket(bytes.substr(0, 19u)).has_value());
+    EXPECT_FALSE(codec.decodeSubChunkRequestPacket({}).has_value());
 }
 
 TEST(SubChunkCodecTest, RejectsTrailingBytesInSubChunkRequest) {
@@ -929,7 +949,7 @@ TEST(SubChunkCodecTest, RejectsTrailingBytesInSubChunkRequest) {
     };
     std::string encoded = encodeFixedSubChunkRequest(0, one, 0, 0, 0);
     encoded.push_back('\x00');
-    EXPECT_FALSE(decodeSubChunkRequestPacket(encoded).has_value());
+    EXPECT_FALSE(ports::packetCodec().decodeSubChunkRequestPacket(encoded).has_value());
 }
 
 TEST(SubChunkCodecTest, RejectsOversizedSubChunkRequestCount) {
@@ -941,7 +961,7 @@ TEST(SubChunkCodecTest, RejectsOversizedSubChunkRequestCount) {
         std::string(static_cast<std::size_t>(kOverCap) * 3u + 12u, '\0').data(),
         static_cast<std::size_t>(kOverCap) * 3u + 12u
     );
-    EXPECT_FALSE(decodeSubChunkRequestPacket(buf.view()).has_value());
+    EXPECT_FALSE(ports::packetCodec().decodeSubChunkRequestPacket(buf.view()).has_value());
 }
 
 [[nodiscard]] std::string encodeCerealV5SubChunkRequest(
@@ -1000,7 +1020,7 @@ TEST(SubChunkCodecTest, DecodesCerealV5SubChunkRequestWireSamples) {
         std::string const encoded = encodeCerealV5SubChunkRequest(tc.dim, offsets, -33, 4, -8);
         EXPECT_EQ(encoded.size(), tc.expectedBytes);
 
-        auto const decoded = decodeSubChunkRequestPacket(encoded);
+        auto const decoded = ports::packetCodec().decodeSubChunkRequestPacket(encoded);
         ASSERT_TRUE(decoded.has_value());
         EXPECT_EQ(decoded->dimension, tc.dim);
         EXPECT_EQ(decoded->centerX, -33);
@@ -1025,7 +1045,7 @@ TEST(SubChunkCodecTest, PrefersCerealV5OverFixedWidthOn20ByteAmbiguousPayload) {
     std::string const encoded = encodeCerealV5SubChunkRequest(0, twoZeroOffsets, 10, 20, -30);
     ASSERT_EQ(encoded.size(), 20u);
 
-    auto const decoded = decodeSubChunkRequestPacket(encoded);
+    auto const decoded = ports::packetCodec().decodeSubChunkRequestPacket(encoded);
     ASSERT_TRUE(decoded.has_value());
     EXPECT_EQ(decoded->dimension, 0);
     EXPECT_EQ(decoded->offsets.size(), 2u);
@@ -1039,11 +1059,13 @@ TEST(SubChunkCodecTest, RejectsInvalidCerealV5SubChunkRequest) {
         SubChunkRequestOffset{.dx = 1, .dy = -1, .dz = 2}
     };
     std::string const encoded = encodeCerealV5SubChunkRequest(-1, one, -33, 4, -8);
-    EXPECT_FALSE(decodeSubChunkRequestPacket(std::string_view(encoded).substr(0, encoded.size() - 1u)).has_value());
+    auto const& codec = ports::packetCodec();
+    auto const  bytes = std::string_view(encoded);
+    EXPECT_FALSE(codec.decodeSubChunkRequestPacket(bytes.substr(0, bytes.size() - 1u)).has_value());
 
     std::string withTrailing = encoded;
     withTrailing.push_back('\x00');
-    EXPECT_FALSE(decodeSubChunkRequestPacket(withTrailing).has_value());
+    EXPECT_FALSE(codec.decodeSubChunkRequestPacket(withTrailing).has_value());
 
     constexpr uint32_t kOverCap = 4097u;
     ByteBuffer         overBuf;
@@ -1053,7 +1075,7 @@ TEST(SubChunkCodecTest, RejectsInvalidCerealV5SubChunkRequest) {
         std::string(static_cast<std::size_t>(kOverCap) * 3u + 12u, '\0').data(),
         static_cast<std::size_t>(kOverCap) * 3u + 12u
     );
-    EXPECT_FALSE(decodeSubChunkRequestPacket(overBuf.view()).has_value());
+    EXPECT_FALSE(codec.decodeSubChunkRequestPacket(overBuf.view()).has_value());
 }
 
 [[nodiscard]] std::string encodeDimensionDataModernEntry(

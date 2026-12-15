@@ -4,11 +4,11 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
-#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IReplaySession.h"
+#include "playback/ports/PacketCodec.h"
 
 #include <atomic>
 #include <cstddef>
@@ -70,7 +70,8 @@ public:
     computeSafeSpawnAndInitialCamera(std::optional<format::PlaybackSnapshotContext> const& pose) noexcept;
 
     // Archive lifecycle
-    void               setTargetGameVersion(std::string_view gameVersion) noexcept;
+    // Kept for existing callers. The active packet codec owns the target wire format.
+    void               setTargetGameVersion(std::string_view) noexcept {}
     [[nodiscard]] bool openArchive(std::filesystem::path const& filePath, std::string* outError = nullptr);
     void               close() noexcept;
     [[nodiscard]] bool isOpen() const noexcept;
@@ -147,8 +148,8 @@ private:
     void resetStreamState(bool streamActive) noexcept;
     void resetSubChunkWaveState(uint64_t currentSubChunkReqCount) noexcept;
     void logUnmatchedSubChunkRequest(
-        protocol::DecodedSubChunkRequest const&             decoded,
-        std::vector<protocol::SubChunkRequestOffset> const& offsets
+        ports::DecodedSubChunkRequest const&             decoded,
+        std::vector<ports::SubChunkRequestOffset> const& offsets
     );
     void applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept;
     void applyTickPose(format::ReplayTickBatch const& batch);
@@ -174,8 +175,8 @@ private:
     format::PlaybackArchiveReader                                                         mArchiveReader;
     std::deque<InternalQueuedPacket>                                                      mPendingInjectQueue;
     std::vector<std::string>                                                              mSnapshotSubChunks;
-    std::unordered_map<protocol::SubChunkCoord, std::string, protocol::SubChunkCoordHash> mSubChunkIndex;
-    std::unordered_set<protocol::SubChunkCoord, protocol::SubChunkCoordHash>              mAnsweredSubChunks;
+    std::unordered_map<ports::SubChunkCoord, ports::SubChunkEntryData, ports::SubChunkCoordHash> mSubChunkIndex;
+    std::unordered_set<ports::SubChunkCoord, ports::SubChunkCoordHash>                     mAnsweredSubChunks;
     std::deque<std::string>                                                               mQueuedSubChunkRequests;
     std::deque<std::string>                                                               mPendingSubChunkQueue;
     uint64_t                                                                              mSubChunkLastReqCount{0};
@@ -197,7 +198,6 @@ private:
     // Guarded by mRosterMutex; callers must also synchronize stream state externally via ReplayEngine::mMutex.
     ReplayEntityRoster                       mEntityRoster;
     std::unordered_map<std::string, int64_t> mPlayerUuidChoices;
-    bool                                     mUseOptionalMovePlayerTeleportData{true};
     bool                                     mExternalStreamActive{false};
     bool                                     mInExternalSnapshot{false};
     bool                                     mFirstExternalSnapshotDone{false};

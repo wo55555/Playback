@@ -20,7 +20,7 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
-#include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/platform/io/LibzipArchive.h"
 #include "playback/ports/PlatformHost.h"
@@ -44,9 +44,8 @@ using core::format::PlaybackMeta;
 using core::format::PlaybackSnapshotContext;
 using core::format::ReplayPacketEvent;
 using core::format::ReplayTickBatch;
-using core::protocol::MinimalAddPlayerSpec;
+using ports::MinimalAddPlayerSpec;
 namespace PacketIds = core::protocol::PacketIds;
-using core::protocol::encodeMinimalAddPlayer;
 using core::recording::RecordingEngine;
 using core::recording::ReplayArchiveExporter;
 using core::replay::ReplayEngine;
@@ -242,8 +241,7 @@ void recordSampleSessionArchive(
     aliceSpec.x                               = 18.0f;
     aliceSpec.y                               = 64.0f;
     aliceSpec.z                               = -4.0f;
-    aliceSpec.includePassengerOfBlockOptional = true;
-    runtime.emitInboundPacket(PacketIds::AddPlayer, encodeMinimalAddPlayer(aliceSpec));
+    runtime.emitInboundPacket(PacketIds::AddPlayer, ports::packetCodec().encodeMinimalAddPlayer(aliceSpec));
     runtime.emitInboundPacket(PacketIds::SetTime, "set_time_active");
     runtime.emitInboundPacket(PacketIds::UpdateBlock, "block_update_tick_0");
 

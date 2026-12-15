@@ -1,10 +1,10 @@
 #pragma once
 
-#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/recording/EntityMovementTracker.h"
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IRecordingBackend.h"
+#include "playback/ports/PacketCodec.h"
 
 #include <array>
 #include <atomic>
@@ -99,7 +99,7 @@ private:
     EntityMovementTracker                  mEntityMovements;
     std::optional<int64_t>                 mLocalSourceUniqueId;
     std::optional<std::array<uint8_t, 16>> mLocalSourceUuid;
-    core::protocol::MinimalAddPlayerSpec   mLocalPlayerSpec{};
+    ports::MinimalAddPlayerSpec            mLocalPlayerSpec{};
     std::string                            mLocalPlayerPayload;
     bool                                   mPendingLocalPlayerPoseRefresh{false};
     ports::LivePose                        mLastValidPose{};

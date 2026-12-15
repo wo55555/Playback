@@ -1,8 +1,8 @@
 #pragma once
 
 #include "playback/core/format/PlaybackChunkCodec.h"
-#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/recording/ConfigurationPacketStore.h"
+#include "playback/ports/PacketCodec.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -44,10 +44,10 @@ public:
     [[nodiscard]] std::size_t subChunkCount() const noexcept { return mSubChunks.size(); }
     [[nodiscard]] std::size_t chunkBytes() const noexcept { return mFullChunkBytes + mSubChunkBytes; }
     [[nodiscard]] bool        hasSetTime() const noexcept { return mSetTimePacket.has_value(); }
-    [[nodiscard]] std::optional<protocol::StartGameIdentity> const& startGameIdentity() const noexcept {
+    [[nodiscard]] std::optional<ports::StartGameIdentity> const& startGameIdentity() const noexcept {
         return mStartGameIdentity;
     }
-    [[nodiscard]] std::optional<protocol::PlayerListEntrySummary> const& localPlayerIdentity() const noexcept {
+    [[nodiscard]] std::optional<ports::PlayerListEntrySummary> const& localPlayerIdentity() const noexcept {
         return mLocalPlayerCandidate;
     }
     [[nodiscard]] bool empty() const noexcept {
@@ -77,10 +77,10 @@ private:
     std::deque<ChunkEntry>                          mSubChunks;
     std::unordered_set<uint64_t>                    mSubChunkHashes;
     std::size_t                                     mSubChunkBytes{0};
-    std::optional<protocol::StartGameIdentity>      mStartGameIdentity;
+    std::optional<ports::StartGameIdentity>         mStartGameIdentity;
     std::deque<core::format::SerializedPacket>      mPlayerListPackets;
     std::deque<core::format::SerializedPacket>      mPlayerSkinPackets;
-    std::optional<protocol::PlayerListEntrySummary> mLocalPlayerCandidate;
+    std::optional<ports::PlayerListEntrySummary>    mLocalPlayerCandidate;
 };
 
 } // namespace playback::core::recording

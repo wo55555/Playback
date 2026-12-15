@@ -1,8 +1,8 @@
 #pragma once
 
 #include "playback/core/format/PlaybackChunkCodec.h"
-#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/ports/IGameRuntime.h"
+#include "playback/ports/PacketCodec.h"
 
 #include <array>
 #include <cstddef>
@@ -62,7 +62,7 @@ private:
 
     std::unordered_map<int64_t, TrackedEntity>                                              mEntities;
     std::unordered_map<std::array<uint8_t, 16>, int64_t, UuidHash>                          mUuidToUniqueId;
-    std::unordered_map<std::array<uint8_t, 16>, protocol::PlayerListEntrySummary, UuidHash> mPlayerListByUuid;
+    std::unordered_map<std::array<uint8_t, 16>, ports::PlayerListEntrySummary, UuidHash> mPlayerListByUuid;
 };
 
 } // namespace playback::core::replay

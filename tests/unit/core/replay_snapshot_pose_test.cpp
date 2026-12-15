@@ -10,7 +10,7 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
-#include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/ports/IReplayBackend.h"
@@ -25,10 +25,9 @@ using playback::core::format::EntityMoveSample;
 using playback::core::format::PlaybackArchiveWriteOptions;
 using playback::core::format::PlaybackArchiveWriter;
 using playback::core::format::PlaybackSnapshotContext;
-using playback::core::protocol::encodeMinimalAddPlayer;
 using playback::core::protocol::kRecordedPlayerRuntimeId;
 using playback::core::protocol::kRecordedPlayerUniqueId;
-using playback::core::protocol::MinimalAddPlayerSpec;
+using ports::MinimalAddPlayerSpec;
 using playback::testing::fakes::FakeZipArchive;
 
 class CountingReplayBackend final : public ports::IReplayBackend {
@@ -74,7 +73,7 @@ public:
     spec.x         = x;
     spec.y         = y - camera::kPlayerEyeHeight;
     spec.z         = z;
-    return encodeMinimalAddPlayer(spec);
+    return ports::packetCodec().encodeMinimalAddPlayer(spec);
 }
 
 [[nodiscard]] bool writePoseArchive(

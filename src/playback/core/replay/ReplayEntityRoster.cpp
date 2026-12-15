@@ -1,8 +1,10 @@
 #include "playback/core/replay/ReplayEntityRoster.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/ports/PacketCodec.h"
 
 #include <algorithm>
 #include <array>
@@ -55,7 +57,7 @@ void ReplayEntityRoster::observePacket(uint16_t packetId, std::string_view paylo
 }
 
 void ReplayEntityRoster::handleStartGame(std::string_view payload, bool isLocalPlayer) {
-    auto const identity = protocol::parseStartGameIdentity(payload);
+    auto const identity = ports::packetCodec().parseStartGameIdentity(payload);
     if (!identity) {
         return;
     }
@@ -81,7 +83,7 @@ void ReplayEntityRoster::handleStartGame(std::string_view payload, bool isLocalP
 }
 
 void ReplayEntityRoster::handlePlayerList(std::string_view payload) {
-    auto entries = protocol::parsePlayerListHeaderEntries(payload);
+    auto entries = ports::packetCodec().parsePlayerListEntries(payload);
     for (auto& summary : entries) {
         if (!protocol::isNonZeroUuid(summary.uuid)) {
             continue;
@@ -141,7 +143,7 @@ void ReplayEntityRoster::handlePlayerList(std::string_view payload) {
 }
 
 void ReplayEntityRoster::handleAddPlayer(std::string_view payload, bool isLocalPlayer) {
-    auto header = protocol::parseAddPlayerHeader(payload);
+    auto header = ports::packetCodec().parseAddPlayerHeader(payload);
     if (!header) {
         return;
     }

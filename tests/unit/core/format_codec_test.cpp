@@ -24,6 +24,7 @@
 #include "playback/core/action/ActionRegistry.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
@@ -41,9 +42,8 @@ namespace {
 
 using playback::core::replay::computeMemorySoundVolume;
 namespace ActionNames = playback::core::action::ActionNames;
-using playback::core::protocol::MinimalAddPlayerSpec;
+using ports::MinimalAddPlayerSpec;
 namespace PacketIds = playback::core::protocol::PacketIds;
-using playback::core::protocol::encodeMinimalAddPlayer;
 using playback::core::protocol::kRecordedPlayerUniqueId;
 using playback::integration::CompatCameraResolveInput;
 using playback::integration::CompatTrackCameraMode;
@@ -1077,7 +1077,7 @@ TEST(PlaybackArchiveTest, OrdersPlayerListBeforeCreateLocalPlayerOnRollover) {
     MinimalAddPlayerSpec spec;
     spec.uuid = localUuid;
     spec.name = "LocalHero";
-    writer.recordCreateLocalPlayer(encodeMinimalAddPlayer(spec));
+    writer.recordCreateLocalPlayer(ports::packetCodec().encodeMinimalAddPlayer(spec));
 
     writer.recordTick();
     writer.recordTick();
