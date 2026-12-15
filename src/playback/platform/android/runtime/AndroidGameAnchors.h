@@ -152,6 +152,8 @@ struct AndroidGameAnchors {
     uintptr_t mcOuterUpdateVa       = 0;
     int       mcSetSimTimePauseSlot = -1;
     uintptr_t mcSetSimTimePauseVa   = 0;
+    int       levelSetSimPausedSlot = -1;
+    uintptr_t levelSetSimPausedVa   = 0;
     int       mcSetSimTimeScaleSlot = -1;
     uintptr_t mcSetSimTimeScaleVa   = 0;
     int       mcGetSimPausedSlot    = -1;
@@ -560,6 +562,7 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool        hasPhase2PacketLayouts() const noexcept;
     [[nodiscard]] bool        hasWorldLaunchHooks() const noexcept;
     [[nodiscard]] bool        hasWorldTimeHooks() const noexcept;
+    [[nodiscard]] bool        hasLevelSimPauseHooks() const noexcept;
     [[nodiscard]] bool        hasLocalDimensionHooks() const noexcept;
     [[nodiscard]] bool        hasDimensionTransitionScreenHooks() const noexcept;
     [[nodiscard]] bool        hasSeekFreezeHooks() const noexcept;

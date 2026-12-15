@@ -81,6 +81,7 @@ GameRuntimeReplayBackend::GameRuntimeReplayBackend(ports::IGameRuntime& runtime)
 }
 
 GameRuntimeReplayBackend::~GameRuntimeReplayBackend() {
+    resetPauseState();
     mPersistentGeneration.reset();
     resetScreenPreview();
     mScreenGeneration.reset();
@@ -156,6 +157,7 @@ void GameRuntimeReplayBackend::mergeCompatibilityStats(format::ReplayCompatibili
 }
 
 bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error) {
+    resetPauseState();
     clearPendingPersistentOps();
     resetScreenPreview();
     mSeekDrainActive = false;
@@ -205,6 +207,7 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
 }
 
 void GameRuntimeReplayBackend::leaveReplayWorld() {
+    resetPauseState();
     clearPendingPersistentOps();
     if (mRuntime.capabilities().screenPreview
         && (mScreenPreviewState.active() || isReplayPoppableScreen(mRuntime.topScreenName()))) {
@@ -238,6 +241,7 @@ void GameRuntimeReplayBackend::leaveReplayWorld() {
 void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
     auto const outcome = mLifecycle.tick(mRuntime, dtSeconds);
     if (outcome.launchFailed || outcome.justFinishedCleanup) {
+        resetPauseState();
         clearPendingPersistentOps();
         resetScreenPreview();
         mSeekDrainActive = false;
@@ -603,13 +607,63 @@ void GameRuntimeReplayBackend::setWeatherOverride(ReplayWeatherMode mode) {
 
 void GameRuntimeReplayBackend::setSolidSky(bool enabled, uint32_t color) { mRuntime.setSolidSky(enabled, color); }
 
+void GameRuntimeReplayBackend::resetPauseState() {
+    mIsPaused             = false;
+    mSeekTargetTick       = -1;
+    mExportTimelineActive = false;
+    syncLevelSimPause(false);
+}
+
+bool GameRuntimeReplayBackend::shouldFreezeLevel() const noexcept {
+    return mIsPaused && !mExportTimelineActive && mSeekTargetTick < 0 && !mBulkSeekMode && !mInSnapshot
+        && mLifecycle.hasJoinedReplayWorld();
+}
+
+void GameRuntimeReplayBackend::syncLevelSimPause(bool freeze) {
+    if (mLevelSimFrozen == freeze) return;
+    mRuntime.setLevelSimPaused(freeze);
+    mLevelSimFrozen = freeze;
+}
+
+void GameRuntimeReplayBackend::endClientTick(bool freezeLevel) { syncLevelSimPause(freezeLevel); }
+
+void GameRuntimeReplayBackend::enforceReplayWorldTime(std::optional<float> partialTickOverride) {
+    mEnvironment.enforce(androidEnvironmentSample(mRuntime.isInWorld(), partialTickOverride));
+}
+
+void GameRuntimeReplayBackend::onPausedChanged(bool paused) {
+    mIsPaused = paused;
+    syncLevelSimPause(shouldFreezeLevel());
+    enforceReplayWorldTime();
+}
+
+void GameRuntimeReplayBackend::onSeekRequested(int targetTick, bool /*exportSeek*/, bool /*forceSnapshot*/) {
+    mSeekTargetTick = targetTick;
+    syncLevelSimPause(false);
+}
+
+void GameRuntimeReplayBackend::onSeekRedirectedInPlace(int newTargetTick, bool /*duringChunkInjection*/) {
+    mSeekTargetTick = newTargetTick;
+}
+
+void GameRuntimeReplayBackend::onSeekFinished(int landedTick, bool resumeAfterSeek) {
+    mCurrentTick    = landedTick;
+    mSeekTargetTick = -1;
+    mIsPaused       = !resumeAfterSeek;
+    syncLevelSimPause(shouldFreezeLevel());
+    enforceReplayWorldTime();
+}
+
 void GameRuntimeReplayBackend::setBulkSeekMode(bool active) {
     mBulkSeekMode = active;
     if (active) {
+        syncLevelSimPause(false);
         mSeekDrainActive = true;
         if (mPendingScreenProbe) cancelScreenProbe();
-    } else if (!mInSnapshot && isReplaySettled()) {
-        mSeekDrainActive = false;
+    } else {
+        mSeekTargetTick = -1;
+        syncLevelSimPause(shouldFreezeLevel());
+        if (!mInSnapshot && isReplaySettled()) mSeekDrainActive = false;
     }
 }
 
@@ -650,6 +704,8 @@ bool GameRuntimeReplayBackend::isReplaySettled() const {
 void GameRuntimeReplayBackend::moveExportObserver(keyframe::CameraRenderState const& pose) { setObserverPose(pose); }
 
 void GameRuntimeReplayBackend::onExportTimeline(bool active) {
+    mExportTimelineActive = active;
+    syncLevelSimPause(shouldFreezeLevel());
     mRuntime.setExportTimelineActive(active);
     mExportInitializing = active;
     if (active && mScreenGeneration) closeScreenPreview();
@@ -705,6 +761,9 @@ void GameRuntimeReplayBackend::setFollowingRecorder(bool following) {
 }
 
 void GameRuntimeReplayBackend::syncPreviewAfterSeek() {
+    mSeekTargetTick = -1;
+    syncLevelSimPause(shouldFreezeLevel());
+    enforceReplayWorldTime();
     if (!mScreenGeneration || mScreenPreviewState.activeMatchesLanding(mCurrentTick)) return;
     auto const* wanted = mScreenPreviewState.recordedScreenOpenAt(mCurrentTick);
     if (mScreenPreviewState.active() || !wanted) closeScreenPreview();
@@ -712,6 +771,7 @@ void GameRuntimeReplayBackend::syncPreviewAfterSeek() {
 }
 
 void GameRuntimeReplayBackend::afterReplayTickAdvanced(bool bulkCatchUp) {
+    if (!bulkCatchUp) syncLevelSimPause(shouldFreezeLevel());
     if (!mScreenGeneration || bulkCatchUp || mBulkSeekMode || mInSnapshot) return;
     consumeScreenProbe();
     if (!mScreenPreviewState.active()) {
@@ -994,13 +1054,20 @@ void GameRuntimeReplayBackend::pollDimensionTransition(std::chrono::steady_clock
     }
 }
 
-EnvironmentSample GameRuntimeReplayBackend::androidEnvironmentSample(bool inWorld) noexcept {
+EnvironmentSample GameRuntimeReplayBackend::androidEnvironmentSample(
+    bool                 inWorld,
+    std::optional<float> partialTickOverride
+) const noexcept {
     EnvironmentSample sample;
     sample.sessionActive  = true;
     sample.hasPlayer      = inWorld;
     sample.hasWeather     = inWorld;
-    sample.paused         = false;
-    sample.seekTargetTick = -1;
+    sample.paused         = mIsPaused;
+    sample.seekTargetTick = mSeekTargetTick;
+    if (partialTickOverride) {
+        sample.partialTickOverridePresent = true;
+        sample.partialTickOverride        = *partialTickOverride;
+    }
     return sample;
 }
 

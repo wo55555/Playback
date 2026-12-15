@@ -190,7 +190,13 @@ bool AndroidNativePacketCodec::parseStartGameEnvironment(
     auto settings = p.field(a.startGameSettingsOff);
     auto rules = readVecBounds(settings.field(a.levelSettingsGameRulesOff), a.gameRulesVecOff, a.gameRuleStride);
     ports::StartGameEnvironmentValues values;
-    values.daylightLocked = settings.get<int32_t>(a.levelSettingsDayCycleStopTimeOff) != -1;
+    // DaylightCycle::AlwaysDay (1) || LockTime (2), matching Win64. Stop-time is only the unresolved-offset fallback.
+    if (a.levelSettingsDaylightCycleOff >= 0) {
+        auto const cycle      = settings.get<uint8_t>(a.levelSettingsDaylightCycleOff);
+        values.daylightLocked = cycle == 1 || cycle == 2;
+    } else {
+        values.daylightLocked = settings.get<int32_t>(a.levelSettingsDayCycleStopTimeOff) != -1;
+    }
     if (values.daylightLocked) values.gameRuleDoDaylightCycle = out.gameRuleDoDaylightCycle;
     values.rainLevel = settings.get<float>(a.levelSettingsRainLevelOff);
     values.lightningLevel = settings.get<float>(a.levelSettingsLightningLevelOff);

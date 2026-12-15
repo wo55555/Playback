@@ -612,6 +612,9 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
                 }
                 syncAtomicsLocked();
             }
+            if (pauseSimulation && !mBackend.capabilities().usesClientTickLoop) {
+                mBackend.onPausedChanged(true);
+            }
         }
         if (mRuntime != nullptr) {
             mRuntime->setReplayIsolation(true, true, true);
@@ -1078,6 +1081,9 @@ void ReplayEngine::tickFrame(float dtSeconds) {
         if (pauseSimulation) {
             mRuntime->setSimulationPaused(true);
         }
+    }
+    if (justPrimedArchive && pauseSimulation && !mBackend.capabilities().usesClientTickLoop) {
+        mBackend.onPausedChanged(true);
     }
 
     if (!exportActive) {

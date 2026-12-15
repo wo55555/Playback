@@ -49,6 +49,7 @@ public:
     void setSimulationPaused(bool paused) override;
     void setSimulationTimeScale(float speed) override;
     void applyWorldTime(int32_t ticks) override;
+    void setLevelSimPaused(bool paused) override;
     void                  pinWeather(float rain, float lightning, float fog) override;
     void                  setDaylightCycleStopped(bool stopped) override;
     void                  setWorldEnvActive(bool active) override;

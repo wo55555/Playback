@@ -61,6 +61,7 @@ public:
 
     void setThirdPerson(bool enabled) override { thirdPerson = enabled; }
     void setSimulationPaused(bool paused) override { simulationPaused = paused; }
+    void setLevelSimPaused(bool paused) override { levelSimPaused = paused; ++setLevelSimPausedCalls; }
     void setSimulationTimeScale(float speed) override { simulationTimeScale = speed; }
     void setHudHidden(bool hidden) override { hudHidden = hidden; }
 
@@ -199,6 +200,8 @@ public:
     int                                                        clearCameraOverrideCalls{0};
     bool                                                       thirdPerson{false};
     bool                                                       simulationPaused{false};
+    bool                                                       levelSimPaused{false};
+    int                                                        setLevelSimPausedCalls{0};
     float                                                      simulationTimeScale{1.0f};
     bool                                                       hudHidden{false};
     std::string                                                lastLaunchedLevelName;

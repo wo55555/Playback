@@ -79,6 +79,7 @@ public:
     void clearCameraOverride() override { base.clearCameraOverride(); }
     void setThirdPerson(bool enabled) override { base.setThirdPerson(enabled); }
     void setSimulationPaused(bool paused) override { base.setSimulationPaused(paused); }
+    void setLevelSimPaused(bool paused) override { base.setLevelSimPaused(paused); }
     void setSimulationTimeScale(float speed) override { base.setSimulationTimeScale(speed); }
     void setHudHidden(bool hidden) override { base.setHudHidden(hidden); }
 
@@ -819,6 +820,102 @@ TEST(GameRuntimeReplaySupportTest, OverridesAndSetTimeForwardVisualWorldEnvToRun
     backend.setWeatherOverride(core::replay::ReplayWeatherMode::Recorded);
     ASSERT_FALSE(runtime.publishedWeatherOverrides.empty());
     EXPECT_EQ(runtime.publishedWeatherOverrides.back(), core::replay::ReplayWeatherMode::Recorded);
+}
+
+TEST(GameRuntimeReplaySupportTest, PauseFreezesLevelAndHoldsRecordedWorldTime) {
+    RecordingWorldEnvRuntime               runtime;
+    runtime.base.caps.worldLaunch = false;
+    runtime.base.inWorld          = true;
+    core::replay::GameRuntimeReplayBackend backend(runtime);
+    core::replay::ReplayWorldSpec          spec;
+    spec.levelName = "level-sim-pause";
+    std::string err;
+    ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
+    EXPECT_FALSE(runtime.base.levelSimPaused);
+    EXPECT_EQ(runtime.base.setLevelSimPausedCalls, 0);
+
+    backend.applyGamePacket(core::protocol::PacketIds::SetTime, encodeSetTimePayload(1000));
+    backend.onTickAdvanced(1, /*bulkSeek=*/false);
+    ASSERT_FALSE(runtime.publishedTimeStates.empty());
+    EXPECT_EQ(runtime.publishedTimeStates.back().recordedTicks, 1001);
+    EXPECT_TRUE(runtime.publishedTimeStates.back().daylightRunning);
+
+    backend.onPausedChanged(true);
+    EXPECT_TRUE(runtime.base.levelSimPaused);
+    EXPECT_EQ(runtime.base.setLevelSimPausedCalls, 1);
+    EXPECT_EQ(runtime.publishedTimeStates.back().recordedTicks, 1001);
+    EXPECT_FALSE(runtime.publishedTimeStates.back().daylightRunning);
+    EXPECT_FLOAT_EQ(runtime.publishedTimeStates.back().partialTick, 0.0f);
+
+    backend.enforceReplayWorldTime();
+    EXPECT_EQ(runtime.publishedTimeStates.back().recordedTicks, 1001);
+    EXPECT_FALSE(runtime.publishedTimeStates.back().daylightRunning);
+
+    backend.onPausedChanged(false);
+    EXPECT_FALSE(runtime.base.levelSimPaused);
+    EXPECT_EQ(runtime.base.setLevelSimPausedCalls, 2);
+    EXPECT_EQ(runtime.publishedTimeStates.back().recordedTicks, 1001);
+    EXPECT_TRUE(runtime.publishedTimeStates.back().daylightRunning);
+}
+
+TEST(GameRuntimeReplaySupportTest, SeekClientTickAndLeaveDriveLevelSimPause) {
+    RecordingWorldEnvRuntime               runtime;
+    runtime.base.caps.worldLaunch = false;
+    runtime.base.inWorld          = true;
+    core::replay::GameRuntimeReplayBackend backend(runtime);
+    core::replay::ReplayWorldSpec          spec;
+    spec.levelName = "level-sim-seek";
+    std::string err;
+    ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
+
+    backend.onPausedChanged(true);
+    EXPECT_TRUE(runtime.base.levelSimPaused);
+    int const frozenCalls = runtime.base.setLevelSimPausedCalls;
+
+    backend.onSeekRequested(12, false, false);
+    EXPECT_FALSE(runtime.base.levelSimPaused);
+    EXPECT_EQ(runtime.base.setLevelSimPausedCalls, frozenCalls + 1);
+
+    backend.onSeekFinished(12, false);
+    EXPECT_TRUE(runtime.base.levelSimPaused);
+    EXPECT_EQ(runtime.base.setLevelSimPausedCalls, frozenCalls + 2);
+
+    backend.endClientTick(true);
+    EXPECT_TRUE(runtime.base.levelSimPaused);
+    EXPECT_EQ(runtime.base.setLevelSimPausedCalls, frozenCalls + 2);
+    backend.endClientTick(false);
+    EXPECT_FALSE(runtime.base.levelSimPaused);
+    EXPECT_EQ(runtime.base.setLevelSimPausedCalls, frozenCalls + 3);
+    backend.endClientTick(false);
+    EXPECT_EQ(runtime.base.setLevelSimPausedCalls, frozenCalls + 3);
+    backend.endClientTick(true);
+    EXPECT_TRUE(runtime.base.levelSimPaused);
+    EXPECT_EQ(runtime.base.setLevelSimPausedCalls, frozenCalls + 4);
+    backend.endClientTick(true);
+    EXPECT_EQ(runtime.base.setLevelSimPausedCalls, frozenCalls + 4);
+
+    backend.leaveReplayWorld();
+    EXPECT_FALSE(runtime.base.levelSimPaused);
+    EXPECT_EQ(runtime.base.setLevelSimPausedCalls, frozenCalls + 5);
+}
+
+TEST(GameRuntimeReplaySupportTest, EnforceReplayWorldTimeForwardsPartialTick) {
+    RecordingWorldEnvRuntime               runtime;
+    runtime.base.caps.worldLaunch = false;
+    runtime.base.inWorld          = true;
+    core::replay::GameRuntimeReplayBackend backend(runtime);
+    core::replay::ReplayWorldSpec          spec;
+    spec.levelName = "level-sim-partial";
+    std::string err;
+    ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
+
+    backend.applyGamePacket(core::protocol::PacketIds::SetTime, encodeSetTimePayload(1000));
+    backend.enforceReplayWorldTime(0.35f);
+
+    ASSERT_FALSE(runtime.publishedTimeStates.empty());
+    EXPECT_EQ(runtime.publishedTimeStates.back().recordedTicks, 1000);
+    EXPECT_TRUE(runtime.publishedTimeStates.back().daylightRunning);
+    EXPECT_FLOAT_EQ(runtime.publishedTimeStates.back().partialTick, 0.35f);
 }
 
 } // namespace

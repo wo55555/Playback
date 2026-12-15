@@ -2489,6 +2489,7 @@ void AndroidGameRuntime::deleteWorldAsync(
                      onDone     = std::move(onDone),
                      removeDirSafe](void* ci) {
         AndroidGameAnchors const& a = mDetourAnchors;
+        bool nativeDeleteCalled = false;
         if (isSanePtr(ci)) {
             void* mg = getMinecraftGamePtr(ci, a);
             if (isSanePtr(mg) && isAnyServerActive(mg, a)) {
@@ -2512,11 +2513,19 @@ void AndroidGameRuntime::deleteWorldAsync(
                     if (isCodePtrInImage(delFn, a)) {
                         using LlcDeleteFn = void (*)(void*, std::string const*);
                         reinterpret_cast<LlcDeleteFn>(stripTag(delFn))(llc, &levelId);
+                        nativeDeleteCalled = true;
                     }
                 }
             }
         }
-        bool const ok = removeDirSafe(levelId, worldsRoot);
+        bool ok = false;
+        if (nativeDeleteCalled) {
+            std::error_code ec;
+            bool const stillExists = std::filesystem::exists(worldsRoot / core::util::utf8ToPath(levelId), ec);
+            ok = !ec && (!stillExists || removeDirSafe(levelId, worldsRoot));
+        } else {
+            ok = removeDirSafe(levelId, worldsRoot);
+        }
         if (auto* host = ports::tryPlatformHost()) {
             host->log(
                 ports::LogLevel::Info,
@@ -3213,6 +3222,38 @@ void AndroidGameRuntime::applyWorldTime(int32_t ticks) {
         // null pointer at ClientLevel+levelTimeManagerOff, skips the call.
         if (!timeManagerReady(level, a.levelTimeManagerOff)) return;
         reinterpret_cast<LevelSetTimeFn>(stripTag(fn))(level, ticks);
+    });
+}
+
+void AndroidGameRuntime::setLevelSimPaused(bool paused) {
+    if (mStopping.load(std::memory_order_acquire) || !mUpdateHooked.load(std::memory_order_acquire)
+        || !mDetourAnchors.hasLevelSimPauseHooks()) {
+        return;
+    }
+    enqueueGameTask([this, paused](void* ci) {
+        AndroidGameAnchors const& a = mDetourAnchors;
+        if (!isSanePtr(ci) || !a.hasLevelSimPauseHooks()) return;
+        uintptr_t       getLevel = a.ciGetLevelVa;
+        uintptr_t const ciVt     = readField<uintptr_t>(ci, 0);
+        if (isSaneAddr(ciVt) && stripTag(ciVt) == stripTag(a.vtableClientInstance)) {
+            uintptr_t const slotFn =
+                readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(ciVt)), a.ciGetLevelSlot * 8);
+            if (isCodePtrInImage(slotFn, a)) getLevel = slotFn;
+        }
+        if (!isCodePtrInImage(getLevel, a)) return;
+        void* level = reinterpret_cast<CiPtrFn>(stripTag(getLevel))(ci);
+        if (!isSanePtr(level)) return;
+
+        uintptr_t       fn = a.levelSetSimPausedVa;
+        uintptr_t const vt = readField<uintptr_t>(level, 0);
+        if (isSaneAddr(vt)) {
+            uintptr_t const slotFn =
+                readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(vt)), a.levelSetSimPausedSlot * 8);
+            if (isCodePtrInImage(slotFn, a)) fn = slotFn;
+        }
+        if (!isCodePtrInImage(fn, a)) return;
+        using LevelSetSimPausedFn = void (*)(void*, bool);
+        reinterpret_cast<LevelSetSimPausedFn>(stripTag(fn))(level, paused);
     });
 }
 

@@ -369,6 +369,7 @@ public:
 
     // Replay environment. pinWeather writes the overworld rain and lightning targets only.
     void                  applyWorldTime(int32_t ticks);
+    void                  setLevelSimPaused(bool paused);
     void                  pinWeather(float rain, float lightning, float fog);
     void                  setDaylightCycleStopped(bool stopped);
     [[nodiscard]] int32_t readLocalDimensionId() const noexcept;

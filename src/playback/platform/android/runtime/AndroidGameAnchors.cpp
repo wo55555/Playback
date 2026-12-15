@@ -5211,6 +5211,59 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         }
     }
 
+    // Level::setSimPaused and its adjacent getter access the same byte on this.
+    {
+        int tailSlot = -1;
+        if (out.mcSetSimTimePauseVa != 0) {
+            auto const [size, ins, count] = img.getFuncInsns(out.mcSetSimTimePauseVa, 80u);
+            for (size_t end = count; end >= 2u; --end) {
+                auto const br = decBrBlr(ins[end - 1u]);
+                if (!br || br->isBlr) continue;
+                auto const ld = decLdrXUimm(ins[end - 2u]);
+                if (ld && ld->rt == br->rn && ld->off % 8 == 0) {
+                    tailSlot = static_cast<int>(ld->off / 8);
+                    break;
+                }
+            }
+        }
+
+        int  slot        = -1;
+        int  matches     = 0;
+        bool tailMatched = false;
+        for (size_t i = 0; i + 1u < lvSlots.size(); ++i) {
+            auto const [setter, ns] = img.getInsns(lvSlots[i], 2u);
+            if (ns != 2u || setter[1] != kInsnRet) continue;
+            auto const st = decStrbUimm(setter[0]);
+            if (!st || st->rt != 1 || st->rn != 0) continue;
+            auto const [getter, ng] = img.getInsns(lvSlots[i + 1u], 2u);
+            if (ng != 2u || getter[1] != kInsnRet) continue;
+            auto const ld = decLdrbUimm(getter[0]);
+            if (!ld || ld->rt != 0 || ld->rn != 0 || ld->off != st->off) continue;
+            ++matches;
+            slot = static_cast<int>(i);
+            if (slot == tailSlot) tailMatched = true;
+        }
+        if (matches == 1) {
+            if (tailSlot >= 0 && !tailMatched) {
+                out.notes.push_back("Level::setSimPaused: pair slot " + std::to_string(slot)
+                                    + " differs from Minecraft tail slot " + std::to_string(tailSlot));
+            }
+        } else if (matches > 1) {
+            slot = tailMatched ? tailSlot : -1;
+        } else if (tailSlot >= 0 && static_cast<size_t>(tailSlot) < lvSlots.size()) {
+            auto const target = lvSlots[static_cast<size_t>(tailSlot)];
+            if (img.isText(target) && (target & 3u) == 0 && !img.isPltStub(target)) slot = tailSlot;
+        }
+        if (slot >= 0) {
+            out.levelSetSimPausedSlot = slot;
+            out.levelSetSimPausedVa   = lvSlots[static_cast<size_t>(slot)];
+            if (matches > 0) {
+                auto const st = decStrbUimm(*img.getInsns(out.levelSetSimPausedVa, 1u).first);
+                out.notes.push_back("Level::mSimPaused offset=" + std::to_string(st->off));
+            }
+        }
+    }
+
     // A2) ClientInstance::requestLeaveGame & requestLeaveGameAsync
     {
         auto const rlSlots = slotsFromXrefs(collectXrefs(hitsReqLeave), ciMap);
@@ -10632,6 +10685,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(subChunkStateSetVa)                                                                                              \
     X(levelTickVa)                                                                                                     \
     X(levelSetTimeVa)                                                                                                  \
+    X(levelSetSimPausedVa)                                                                                             \
     X(clientLevelGetDimensionVa)                                                                                       \
     X(serverLevelSubTickVa)                                                                                            \
     X(clientLevelTickVa)                                                                                               \
@@ -10826,6 +10880,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(timerPassedTimeOff)                                                                                              \
     X(levelTickSlot)                                                                                                   \
     X(levelSetTimeSlot)                                                                                                \
+    X(levelSetSimPausedSlot)                                                                                           \
     X(levelTimeManagerOff)                                                                                             \
     X(clientLevelGetDimensionSlot)                                                                                     \
     X(dimensionWeatherOff)                                                                                             \
@@ -11080,6 +11135,11 @@ bool AndroidGameAnchors::hasWorldTimeHooks() const noexcept {
         && ciGetLevelSlot >= 0;
 }
 
+bool AndroidGameAnchors::hasLevelSimPauseHooks() const noexcept {
+    return mcpeFound && ciGetLevelSlot >= 0 && levelSetSimPausedSlot >= 0 && levelSetSimPausedVa != 0
+        && levelSetSimPausedSlot < levelSlotCount;
+}
+
 bool AndroidGameAnchors::hasLocalDimensionHooks() const noexcept {
     // The DimensionType getter is the reader. ciGetLocalPlayer is how the game thread reaches the
     // Actor pointer the getter consumes unchanged.
@@ -11216,6 +11276,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"levelSettingsDisablePlayerInteractionsOff\": " << packets.levelSettingsDisablePlayerInteractionsOff << ",\n";
     os << "  \"levelSettingsDefaultSpawnOff\": " << packets.levelSettingsDefaultSpawnOff << ",\n";
     os << "  \"hasWorldTimeHooks\": " << (hasWorldTimeHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasLevelSimPauseHooks\": " << (hasLevelSimPauseHooks() ? "true" : "false") << ",\n";
     os << "  \"hasLocalDimensionHooks\": " << (hasLocalDimensionHooks() ? "true" : "false") << ",\n";
     os << "  \"hasDimensionTransitionScreenHooks\": " << (hasDimensionTransitionScreenHooks() ? "true" : "false")
        << ",\n";
@@ -11302,6 +11363,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"mcGetSimPaused\": " << mcGetSimPausedSlot << ",\n";
     os << "    \"levelTick\": " << levelTickSlot << ",\n";
     os << "    \"levelSetTime\": " << levelSetTimeSlot << ",\n";
+    os << "    \"levelSetSimPaused\": " << levelSetSimPausedSlot << ",\n";
     os << "    \"clientLevelGetDimension\": " << clientLevelGetDimensionSlot << ",\n";
     os << "    \"serverLevelSubTick\": " << serverLevelSubTickSlot << ",\n";
     os << "    \"sceneStackGetTopScreenName\": " << sceneStackGetTopScreenNameSlot << ",\n";
@@ -11454,6 +11516,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"sceneStackGetScheduledPopCount\": " << formatRvaHex(sceneStackGetScheduledPopCountVa, loadBias)
        << ",\n";
     os << "    \"levelFetchEntity\": " << formatRvaHex(levelFetchEntityVa, loadBias) << ",\n";
+    os << "    \"levelSetSimPaused\": " << formatRvaHex(levelSetSimPausedVa, loadBias) << ",\n";
     os << "    \"levelGetRuntimeEntity\": " << formatRvaHex(levelGetRuntimeEntityVa, loadBias) << ",\n";
     os << "    \"blockSourceSetBlock\": " << formatRvaHex(blockSourceSetBlockVa, loadBias) << ",\n";
     os << "    \"blockSourceSetExtraBlock\": " << formatRvaHex(blockSourceSetExtraBlockVa, loadBias) << ",\n";
@@ -11585,6 +11648,7 @@ std::string AndroidGameAnchors::summaryString() const {
         "mcpe=%s line=%s build=%s ms=%.1f coreCam=%d pkt=%d world=%d errs=%zu "
         "[CI=%d Lv=%d LP=%d Opt=%s] [tick=%d glr=%d lrcPos=0x%x simTimer=0x%x(inl=%d) nec(mp=%d,lcp=%d)] "
         "[mscOff=0x%x igssOff=0x%x mg(llc=%d,si=%d,iis=%d) llc(del=%d,has=%d,bp=%d) pkt(w=%d,r=%d/%d,h=0x%x)] "
+        "hasLevelSimPauseHooks=%d levelSetSimPausedSlot=%d levelSetSimPausedVa=0x%llx "
         "phase1PacketLayouts=%d phase2PacketLayouts=%d levelSettingsLaunchLayout=%d "
         "levelSettingsSeedOff=%d levelSettingsGameTypeOff=%d levelSettingsForceGameTypeOff=%d "
         "levelSettingsGeneratorOff=%d levelSettingsImmutableWorldOff=%d levelSettingsMultiplayerIntentOff=%d "
@@ -11621,6 +11685,9 @@ std::string AndroidGameAnchors::summaryString() const {
         packetReadSlot,
         packetReadImplSlot,
         static_cast<unsigned int>(std::max(0, packetHandlerOff)),
+        hasLevelSimPauseHooks() ? 1 : 0,
+        levelSetSimPausedSlot,
+        static_cast<unsigned long long>(levelSetSimPausedVa),
         hasPhase1PacketLayouts() ? 1 : 0,
         hasPhase2PacketLayouts() ? 1 : 0,
         packets.hasLevelSettingsLaunchLayout() ? 1 : 0,

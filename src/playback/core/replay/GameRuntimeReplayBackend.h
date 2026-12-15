@@ -81,6 +81,12 @@ public:
     void onMemorySound(ports::ReplayMemorySoundEvent const& event) override;
     void onModData(ports::ReplayModRecordEvent const& event) override;
     void onTickAdvanced(int32_t currentTick, bool bulkSeek) override;
+    void onPausedChanged(bool paused) override;
+    void onSeekRequested(int targetTick, bool exportSeek, bool forceSnapshot) override;
+    void onSeekFinished(int landedTick, bool resumeAfterSeek) override;
+    void onSeekRedirectedInPlace(int newTargetTick, bool duringChunkInjection) override;
+    void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt) override;
+    void endClientTick(bool freezeLevel) override;
     void setTimeOfDayOverride(std::optional<double> ticks) override;
     void setWeatherOverride(ReplayWeatherMode mode) override;
     void setSolidSky(bool enabled, uint32_t color) override;
@@ -145,9 +151,13 @@ private:
     void               dispatchScreenPacket(uint16_t packetId, std::string payload, bool closing = false);
     bool               closeScreenPreview();
 
-    // Android sample: the session is the backend's own world, so it is always active, never paused,
-    // and never mid-seek here. Partial tick stays at the default (no override, no entity sample).
-    [[nodiscard]] static EnvironmentSample androidEnvironmentSample(bool inWorld) noexcept;
+    void               resetPauseState();
+    [[nodiscard]] bool shouldFreezeLevel() const noexcept;
+    void               syncLevelSimPause(bool freeze);
+    [[nodiscard]] EnvironmentSample androidEnvironmentSample(
+        bool                 inWorld,
+        std::optional<float> partialTickOverride = std::nullopt
+    ) const noexcept;
 
     // Forwards world writes and visual environment state/overrides to the runtime.
     // readLevelTime stays absent, so the applier dedups against its own last-applied cache.
@@ -179,6 +189,10 @@ private:
     std::atomic<bool>                mHasWorldPlatformId{false};
     std::atomic<int32_t>             mWorldPlatformId{2};
     bool                             mBulkSeekMode{false};
+    bool                             mIsPaused{false};
+    int                              mSeekTargetTick{-1};
+    bool                             mExportTimelineActive{false};
+    bool                             mLevelSimFrozen{false};
     std::atomic<bool>                mSeekDrainActive{false};
     int32_t                          mCurrentTick{0};
 

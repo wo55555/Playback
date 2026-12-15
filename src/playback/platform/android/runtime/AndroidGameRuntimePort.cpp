@@ -191,6 +191,8 @@ void AndroidGameRuntimePort::setSimulationTimeScale(float speed) {
 
 void AndroidGameRuntimePort::applyWorldTime(int32_t ticks) { AndroidGameRuntime::instance().applyWorldTime(ticks); }
 
+void AndroidGameRuntimePort::setLevelSimPaused(bool paused) { AndroidGameRuntime::instance().setLevelSimPaused(paused); }
+
 void AndroidGameRuntimePort::pinWeather(float rain, float lightning, float fog) {
     AndroidGameRuntime::instance().pinWeather(rain, lightning, fog);
 }

@@ -113,6 +113,7 @@ public:
     virtual void clearCameraOverride()                                                             = 0;
     virtual void setThirdPerson(bool thirdPerson)                                                  = 0;
     virtual void setSimulationPaused(bool paused)                                                  = 0;
+    virtual void setLevelSimPaused(bool paused) { (void)paused; }
     virtual void setSimulationTimeScale(float speed)                                               = 0;
     virtual void setHudHidden(bool hidden)                                                         = 0;
 
