@@ -10,8 +10,14 @@
 #include "mc/network/MinecraftPacketIds.h"
 #include "mc/network/MinecraftPackets.h"
 #include "mc/network/Packet.h"
+#include "mc/network/packet/AddActorPacket.h"
 #include "mc/network/packet/AddPlayerPacket.h"
+#include "mc/network/packet/ChangeDimensionPacket.h"
+#include "mc/network/packet/ContainerClosePacket.h"
+#include "mc/network/packet/ContainerOpenPacket.h"
+#include "mc/network/packet/GameRulesChangedPacket.h"
 #include "mc/network/packet/LevelChunkPacket.h"
+#include "mc/network/packet/LevelEventPacket.h"
 #include "mc/network/packet/MoveActorAbsolutePacket.h"
 #include "mc/network/packet/MovePlayerPacket.h"
 #include "mc/network/packet/PlayerListPacket.h"
@@ -19,12 +25,19 @@
 #include "mc/network/packet/PlayerListPacketPayload.h"
 #endif
 #include "mc/network/packet/PlayerListPacketType.h"
+#include "mc/network/packet/RemoveActorPacket.h"
+#include "mc/network/packet/RemoveObjectivePacket.h"
+#include "mc/network/packet/SetDisplayObjectivePacket.h"
+#include "mc/network/packet/SetTimePacket.h"
 #include "mc/network/packet/StartGamePacket.h"
 #include "mc/network/packet/SubChunkPacket.h"
 #include "mc/network/packet/SubChunkRequestPacket.h"
+#include "mc/network/packet/UpdateEquipPacket.h"
+#include "mc/network/packet/UpdateTradePacket.h"
 #include "mc/world/actor/player/PlayerListEntry.h"
 #include "mc/world/level/DaylightCycle.h"
 #include "mc/world/level/LevelSettings.h"
+#include "mc/world/level/storage/GameRule.h"
 #include "mc/world/level/storage/GameRuleId.h"
 #include "mc/world/level/storage/GameRules.h"
 
@@ -84,6 +97,16 @@ void visitPlayerList(List& list, Add add, Remove remove) {
                 entry
             );
         }
+    }
+}
+
+template <class ActorPacket>
+std::string actorTypeName(ActorPacket const* packet) {
+    if constexpr (requires { packet->mActorType; }) {
+        return *packet->mActorType;
+    } else {
+        auto const& name = packet->mType->mCanonicalName->mStr;
+        return name.empty() ? *packet->mType->mFullName : name;
     }
 }
 
@@ -460,8 +483,231 @@ WindowsNativePacketCodec::extractPacketDimension(uint16_t packetId, std::string_
         } else if (packetId == static_cast<uint16_t>(MinecraftPacketIds::SubChunkPacket)) {
             auto packet = readPacket<SubChunkPacket>(MinecraftPacketIds::SubChunkPacket, payload);
             if (packet) return game::compat::dimensionIdValue(*packet->mDimensionType);
+        } else if (packetId == static_cast<uint16_t>(MinecraftPacketIds::ChangeDimension)) {
+            auto packet = readPacket<ChangeDimensionPacket>(MinecraftPacketIds::ChangeDimension, payload);
+            if (packet) return game::compat::dimensionIdValue(*packet->mDimensionId);
         }
         return std::nullopt;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<ports::SetTimePacketView>
+WindowsNativePacketCodec::parseSetTime(std::string_view payload) const noexcept {
+    try {
+        auto packet = readPacket<SetTimePacket>(MinecraftPacketIds::SetTime, payload);
+        if (!packet) return std::nullopt;
+        return ports::SetTimePacketView{packet->mTime};
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<ports::LevelEventPacketView>
+WindowsNativePacketCodec::parseLevelEvent(std::string_view payload) const noexcept {
+    try {
+        auto packet = readPacket<LevelEventPacket>(MinecraftPacketIds::LevelEvent, payload);
+        if (!packet) return std::nullopt;
+        auto const& pos = *packet->mPos;
+        if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) return std::nullopt;
+        return ports::LevelEventPacketView{packet->mEventId, pos.x, pos.y, pos.z, packet->mData};
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<ports::GameRulesChangedPacketView>
+WindowsNativePacketCodec::parseGameRulesChanged(std::string_view payload) const noexcept {
+    try {
+        auto packet = readPacket<GameRulesChangedPacket>(MinecraftPacketIds::GameRulesChanged, payload);
+        if (!packet) return std::nullopt;
+        auto const&                       rules = *packet->mRuleData->mRules;
+        ports::GameRulesChangedPacketView view;
+        view.rules.reserve(rules.size());
+        for (auto const& rule : rules) {
+            auto& entry    = view.rules.emplace_back();
+            entry.name     = *rule.mName;
+            entry.editable = rule.mCanBeModifiedByPlayer;
+            entry.type     = static_cast<ports::GameRuleType>(rule.mType);
+            switch (entry.type) {
+            case ports::GameRuleType::Invalid: break;
+            case ports::GameRuleType::Bool: entry.boolValue = std::get<bool>(*rule.mValue); break;
+            case ports::GameRuleType::Int: entry.intBits = std::bit_cast<uint32_t>(std::get<int>(*rule.mValue)); break;
+            case ports::GameRuleType::Float:
+                entry.floatValue = std::get<float>(*rule.mValue);
+                if (!std::isfinite(entry.floatValue)) return std::nullopt;
+                break;
+            default: return std::nullopt;
+            }
+        }
+        return view;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::string WindowsNativePacketCodec::encodeGameRulesChanged(std::span<ports::GameRuleEntry const> rules) const {
+    auto packet = makePacket<GameRulesChangedPacket>(MinecraftPacketIds::GameRulesChanged);
+    if (!packet) return {};
+    auto& nativeRules = *packet->mRuleData->mRules;
+    nativeRules.clear();
+    nativeRules.reserve(rules.size());
+    for (auto const& entry : rules) {
+        if (entry.type > ports::GameRuleType::Float) continue;
+        auto& rule = nativeRules.emplace_back(entry.name, entry.editable);
+        rule.mType = static_cast<GameRule::Type>(entry.type);
+        switch (entry.type) {
+        case ports::GameRuleType::Invalid: *rule.mValue = ::cereal::NullType{}; break;
+        case ports::GameRuleType::Bool: *rule.mValue = entry.boolValue; break;
+        case ports::GameRuleType::Int: *rule.mValue = std::bit_cast<int>(entry.intBits); break;
+        case ports::GameRuleType::Float: *rule.mValue = entry.floatValue; break;
+        }
+    }
+    return writePacket(*packet);
+}
+
+std::optional<ports::AddActorHeader>
+WindowsNativePacketCodec::parseAddActorHeader(std::string_view payload) const noexcept {
+    try {
+        auto packet = readPacket<AddActorPacket>(MinecraftPacketIds::AddActor, payload);
+        if (!packet) return std::nullopt;
+        auto const& pos = *packet->mPos;
+        auto const& rot = *packet->mRot;
+        if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z) || !std::isfinite(rot.x)
+            || !std::isfinite(rot.y) || !std::isfinite(packet->mYHeadRotation) || !std::isfinite(packet->mYBodyRotation)) {
+            return std::nullopt;
+        }
+        return ports::AddActorHeader{
+            packet->mEntityId->rawID,
+            packet->mRuntimeId->rawID,
+            actorTypeName(packet.get()),
+            pos.x,
+            pos.y,
+            pos.z,
+            rot.x,
+            rot.y,
+            packet->mYHeadRotation,
+            packet->mYBodyRotation
+        };
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<int64_t> WindowsNativePacketCodec::parseRemoveActorUniqueId(std::string_view payload) const noexcept {
+    try {
+        auto packet = readPacket<RemoveActorPacket>(MinecraftPacketIds::RemoveActor, payload);
+        if (!packet) return std::nullopt;
+        return packet->mEntityId->rawID;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<ports::SetDisplayObjectiveHeader>
+WindowsNativePacketCodec::parseSetDisplayObjectiveHeader(std::string_view payload) const noexcept {
+    try {
+        auto packet = readPacket<SetDisplayObjectivePacket>(MinecraftPacketIds::SetDisplayObjective, payload);
+        if (!packet) return std::nullopt;
+        return ports::SetDisplayObjectiveHeader{*packet->mDisplaySlotName, *packet->mObjectiveName};
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<std::string> WindowsNativePacketCodec::parseRemoveObjectiveName(std::string_view payload) const noexcept {
+    try {
+        auto packet = readPacket<RemoveObjectivePacket>(MinecraftPacketIds::RemoveObjective, payload);
+        if (!packet) return std::nullopt;
+        return *packet->mObjectiveName;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::string WindowsNativePacketCodec::encodeRemoveObjective(std::string_view objectiveName) const {
+    auto packet = makePacket<RemoveObjectivePacket>(MinecraftPacketIds::RemoveObjective);
+    if (!packet) return {};
+    *packet->mObjectiveName = objectiveName;
+    return writePacket(*packet);
+}
+
+std::optional<ports::ContainerOpenHeader>
+WindowsNativePacketCodec::parseContainerOpenHeader(std::string_view payload) const noexcept {
+    try {
+        auto packet = readPacket<ContainerOpenPacket>(MinecraftPacketIds::ContainerOpen, payload);
+        if (!packet) return std::nullopt;
+        return ports::ContainerOpenHeader{
+            static_cast<int8_t>(packet->mContainerId),
+            static_cast<int8_t>(packet->mType),
+            packet->mPos->x,
+            packet->mPos->y,
+            packet->mPos->z,
+            packet->mEntityUniqueID->rawID
+        };
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<ports::ContainerCloseHeader>
+WindowsNativePacketCodec::parseContainerCloseHeader(std::string_view payload) const noexcept {
+    try {
+        auto packet = readPacket<ContainerClosePacket>(MinecraftPacketIds::ContainerClose, payload);
+        if (!packet) return std::nullopt;
+        return ports::ContainerCloseHeader{
+            static_cast<int8_t>(packet->mContainerId),
+            static_cast<int8_t>(packet->mContainerType),
+            packet->mServerInitiatedClose
+        };
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::string WindowsNativePacketCodec::encodeContainerClose(
+    int8_t containerId,
+    int8_t containerType,
+    bool   serverInitiatedClose
+) const {
+    auto packet = makePacket<ContainerClosePacket>(MinecraftPacketIds::ContainerClose);
+    if (!packet) return {};
+    packet->mContainerId          = static_cast<ContainerID>(containerId);
+    packet->mContainerType        = static_cast<SharedTypes::Legacy::ContainerType>(containerType);
+    packet->mServerInitiatedClose = serverInitiatedClose;
+    return writePacket(*packet);
+}
+
+std::optional<ports::UpdateTradeHeader>
+WindowsNativePacketCodec::parseUpdateTradeHeader(std::string_view payload) const noexcept {
+    try {
+        auto packet = readPacket<UpdateTradePacket>(MinecraftPacketIds::UpdateTrade, payload);
+        if (!packet) return std::nullopt;
+        return ports::UpdateTradeHeader{
+            static_cast<int8_t>(packet->mContainerId),
+            static_cast<int8_t>(packet->mType),
+            packet->mSize,
+            packet->mTraderTier,
+            packet->mEntityUniqueID->rawID,
+            packet->mLastTradingPlayer->rawID
+        };
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<ports::UpdateEquipHeader>
+WindowsNativePacketCodec::parseUpdateEquipHeader(std::string_view payload) const noexcept {
+    try {
+        auto packet = readPacket<UpdateEquipPacket>(MinecraftPacketIds::UpdateEquip, payload);
+        if (!packet) return std::nullopt;
+        return ports::UpdateEquipHeader{
+            static_cast<int8_t>(packet->mContainerId),
+            static_cast<int8_t>(packet->mType),
+            packet->mSize,
+            packet->mEntityUniqueID->rawID
+        };
     } catch (...) {
         return std::nullopt;
     }

@@ -66,6 +66,46 @@ public:
 
     [[nodiscard]] virtual std::optional<int32_t>
     extractPacketDimension(uint16_t packetId, std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual std::optional<SetTimePacketView>
+    parseSetTime(std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual std::optional<LevelEventPacketView>
+    parseLevelEvent(std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual std::optional<GameRulesChangedPacketView>
+    parseGameRulesChanged(std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual std::string encodeGameRulesChanged(std::span<GameRuleEntry const> rules) const = 0;
+
+    [[nodiscard]] virtual std::optional<AddActorHeader>
+    parseAddActorHeader(std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual std::optional<int64_t>
+    parseRemoveActorUniqueId(std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual std::optional<SetDisplayObjectiveHeader>
+    parseSetDisplayObjectiveHeader(std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual std::optional<std::string>
+    parseRemoveObjectiveName(std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual std::string encodeRemoveObjective(std::string_view objectiveName) const = 0;
+
+    [[nodiscard]] virtual std::optional<ContainerOpenHeader>
+    parseContainerOpenHeader(std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual std::optional<ContainerCloseHeader>
+    parseContainerCloseHeader(std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual std::string
+    encodeContainerClose(int8_t containerId, int8_t containerType, bool serverInitiatedClose) const = 0;
+
+    [[nodiscard]] virtual std::optional<UpdateTradeHeader>
+    parseUpdateTradeHeader(std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual std::optional<UpdateEquipHeader>
+    parseUpdateEquipHeader(std::string_view payload) const noexcept = 0;
 };
 
 void setPacketCodec(IPacketCodec* codec) noexcept;

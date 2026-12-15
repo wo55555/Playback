@@ -75,6 +75,60 @@ public:
     [[nodiscard]] std::optional<int32_t> extractPacketDimension(uint16_t, std::string_view) const noexcept override {
         return std::nullopt;
     }
+
+    [[nodiscard]] std::optional<SetTimePacketView> parseSetTime(std::string_view) const noexcept override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<LevelEventPacketView> parseLevelEvent(std::string_view) const noexcept override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<GameRulesChangedPacketView>
+    parseGameRulesChanged(std::string_view) const noexcept override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::string encodeGameRulesChanged(std::span<GameRuleEntry const>) const override { return {}; }
+
+    [[nodiscard]] std::optional<AddActorHeader> parseAddActorHeader(std::string_view) const noexcept override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<int64_t> parseRemoveActorUniqueId(std::string_view) const noexcept override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<SetDisplayObjectiveHeader>
+    parseSetDisplayObjectiveHeader(std::string_view) const noexcept override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<std::string> parseRemoveObjectiveName(std::string_view) const noexcept override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::string encodeRemoveObjective(std::string_view) const override { return {}; }
+
+    [[nodiscard]] std::optional<ContainerOpenHeader>
+    parseContainerOpenHeader(std::string_view) const noexcept override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<ContainerCloseHeader>
+    parseContainerCloseHeader(std::string_view) const noexcept override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::string encodeContainerClose(int8_t, int8_t, bool) const override { return {}; }
+
+    [[nodiscard]] std::optional<UpdateTradeHeader> parseUpdateTradeHeader(std::string_view) const noexcept override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<UpdateEquipHeader> parseUpdateEquipHeader(std::string_view) const noexcept override {
+        return std::nullopt;
+    }
 };
 
 std::atomic<IPacketCodec*> gPacketCodec{nullptr};

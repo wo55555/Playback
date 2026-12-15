@@ -540,12 +540,277 @@ FakePacketCodec::extractPacketDimension(uint16_t packetId, std::string_view payl
     } else if (packetId == 174) { // SubChunkPacket
         bool cache{};
         if (!readFlag(buf, cache)) return std::nullopt;
+    } else if (packetId == 61) { // ChangeDimension: [dimensionId: zigzag varint]
     } else {
         return std::nullopt;
     }
     auto const dimension = buf.getVarInt();
     if (!dimension) return std::nullopt;
     return dimension.value();
+}
+
+std::optional<ports::SetTimePacketView> FakePacketCodec::parseSetTime(std::string_view payload) const noexcept {
+    ByteBuffer buf(payload);
+    auto const time = buf.getVarInt();
+    if (!time) return std::nullopt;
+    return ports::SetTimePacketView{.time = time.value()};
+}
+
+std::optional<ports::LevelEventPacketView> FakePacketCodec::parseLevelEvent(std::string_view payload) const noexcept {
+    ByteBuffer                  buf(payload);
+    ports::LevelEventPacketView out;
+    auto const                  eventId = buf.getVarInt();
+    if (!eventId) return std::nullopt;
+    out.eventId = eventId.value();
+    if (!readFloat(buf, out.x) || !readFloat(buf, out.y) || !readFloat(buf, out.z)) return std::nullopt;
+    auto const data = buf.getVarInt();
+    if (!data) return std::nullopt;
+    out.data = data.value();
+    return out;
+}
+
+namespace {
+
+constexpr uint64_t kMaxGameRuleNameLength     = 64;
+constexpr uint32_t kMaxGameRuleCount          = 256;
+constexpr uint64_t kMaxWireStringLength       = 256;
+constexpr uint64_t kMaxObjectiveStringLength  = 4096;
+
+bool knownGameRuleType(uint32_t type) noexcept {
+    return type == static_cast<uint32_t>(ports::GameRuleType::Invalid)
+        || type == static_cast<uint32_t>(ports::GameRuleType::Bool)
+        || type == static_cast<uint32_t>(ports::GameRuleType::Int)
+        || type == static_cast<uint32_t>(ports::GameRuleType::Float);
+}
+
+bool readGameRuleValue(ByteBuffer& buf, ports::GameRuleEntry& entry) noexcept {
+    switch (entry.type) {
+    case ports::GameRuleType::Invalid:
+        return true;
+    case ports::GameRuleType::Bool: {
+        auto const value = buf.getByte();
+        if (!value || value.value() > 1u) return false;
+        entry.boolValue = value.value() != 0u;
+        return true;
+    }
+    case ports::GameRuleType::Int: {
+        // GameRulesChanged writes a fixed little-endian uint32, not a zigzag varint.
+        auto const value = buf.getUnsignedInt();
+        if (!value) return false;
+        entry.intBits = value.value();
+        return true;
+    }
+    case ports::GameRuleType::Float: {
+        auto const value = buf.getFloat();
+        if (!value || !std::isfinite(value.value())) return false;
+        entry.floatValue = value.value();
+        return true;
+    }
+    }
+    return false;
+}
+
+} // namespace
+
+std::optional<ports::GameRulesChangedPacketView>
+FakePacketCodec::parseGameRulesChanged(std::string_view payload) const noexcept {
+    ByteBuffer                         buf(payload);
+    ports::GameRulesChangedPacketView  out;
+    auto const                         count = buf.getUnsignedVarInt();
+    if (!count || count.value() > kMaxGameRuleCount) return std::nullopt;
+    out.rules.reserve(count.value());
+    for (uint32_t index = 0; index < count.value(); ++index) {
+        ports::GameRuleEntry entry;
+        auto                 name = buf.getString(kMaxGameRuleNameLength);
+        if (!name) return std::nullopt;
+        entry.name = std::move(name.value());
+        auto const editable = buf.getByte();
+        if (!editable || editable.value() > 1u) return std::nullopt;
+        entry.editable = editable.value() != 0u;
+        auto const type = buf.getUnsignedVarInt();
+        if (!type || !knownGameRuleType(type.value())) return std::nullopt;
+        entry.type = static_cast<ports::GameRuleType>(type.value());
+        if (!readGameRuleValue(buf, entry)) return std::nullopt;
+        out.rules.push_back(std::move(entry));
+    }
+    return out;
+}
+
+std::string FakePacketCodec::encodeGameRulesChanged(std::span<ports::GameRuleEntry const> rules) const {
+    ByteBuffer buf;
+    uint32_t   validCount = 0;
+    for (auto const& rule : rules) {
+        if (knownGameRuleType(static_cast<uint32_t>(rule.type))) ++validCount;
+    }
+    buf.writeUnsignedVarInt(validCount);
+    for (auto const& rule : rules) {
+        if (!knownGameRuleType(static_cast<uint32_t>(rule.type))) continue;
+        buf.writeString(rule.name);
+        buf.writeBool(rule.editable);
+        buf.writeUnsignedVarInt(static_cast<uint32_t>(rule.type));
+        switch (rule.type) {
+        case ports::GameRuleType::Invalid:
+            break;
+        case ports::GameRuleType::Bool:
+            buf.writeBool(rule.boolValue);
+            break;
+        case ports::GameRuleType::Int:
+            buf.writeUnsignedInt(rule.intBits);
+            break;
+        case ports::GameRuleType::Float:
+            buf.writeFloat(rule.floatValue);
+            break;
+        }
+    }
+    return std::string(buf.view());
+}
+
+std::optional<ports::AddActorHeader> FakePacketCodec::parseAddActorHeader(std::string_view payload) const noexcept {
+    ByteBuffer            buf(payload);
+    ports::AddActorHeader out;
+    auto const            unique = buf.getVarInt64();
+    if (!unique) return std::nullopt;
+    out.uniqueId = unique.value();
+    auto const runtime = buf.getUnsignedVarInt64();
+    if (!runtime) return std::nullopt;
+    out.runtimeId = runtime.value();
+    auto actorType = buf.getString(kMaxWireStringLength);
+    if (!actorType) return std::nullopt;
+    out.actorType = std::move(actorType.value());
+    float velocity{};
+    if (!readFloat(buf, out.x) || !readFloat(buf, out.y) || !readFloat(buf, out.z) || !readFloat(buf, velocity)
+        || !readFloat(buf, velocity) || !readFloat(buf, velocity) || !readFloat(buf, out.pitch)
+        || !readFloat(buf, out.yaw) || !readFloat(buf, out.headYaw)) {
+        return std::nullopt;
+    }
+    auto const remaining = payload.size() - static_cast<std::size_t>(buf.mReadPointer);
+    if (remaining >= sizeof(float)) {
+        if (!readFloat(buf, out.bodyYaw)) return std::nullopt;
+    } else {
+        out.bodyYaw = out.yaw;
+    }
+    return out;
+}
+
+std::optional<int64_t> FakePacketCodec::parseRemoveActorUniqueId(std::string_view payload) const noexcept {
+    ByteBuffer buf(payload);
+    auto const unique = buf.getVarInt64();
+    if (!unique) return std::nullopt;
+    return unique.value();
+}
+
+std::optional<ports::SetDisplayObjectiveHeader>
+FakePacketCodec::parseSetDisplayObjectiveHeader(std::string_view payload) const noexcept {
+    ByteBuffer buf(payload);
+    auto       displaySlot = buf.getString(kMaxObjectiveStringLength);
+    if (!displaySlot) return std::nullopt;
+    auto objectiveName = buf.getString(kMaxObjectiveStringLength);
+    if (!objectiveName) return std::nullopt;
+    return ports::SetDisplayObjectiveHeader{
+        .displaySlot   = std::move(displaySlot.value()),
+        .objectiveName = std::move(objectiveName.value()),
+    };
+}
+
+std::optional<std::string> FakePacketCodec::parseRemoveObjectiveName(std::string_view payload) const noexcept {
+    ByteBuffer buf(payload);
+    auto       name = buf.getString(kMaxObjectiveStringLength);
+    if (!name || buf.mReadPointer != payload.size()) return std::nullopt;
+    return std::move(name.value());
+}
+
+std::string FakePacketCodec::encodeRemoveObjective(std::string_view objectiveName) const {
+    ByteBuffer buf;
+    buf.writeString(objectiveName);
+    return std::move(buf.mBuffer);
+}
+
+std::optional<ports::ContainerOpenHeader>
+FakePacketCodec::parseContainerOpenHeader(std::string_view payload) const noexcept {
+    ByteBuffer buf(payload);
+    auto const containerId   = buf.getByte();
+    auto const containerType = buf.getByte();
+    if (!containerId || !containerType) return std::nullopt;
+    auto const blockX = buf.getVarInt();
+    auto const blockY = buf.getVarInt();
+    auto const blockZ = buf.getVarInt();
+    auto const entity = buf.getVarInt64();
+    if (!blockX || !blockY || !blockZ || !entity || buf.mReadPointer != payload.size()) return std::nullopt;
+    return ports::ContainerOpenHeader{
+        .containerId    = static_cast<int8_t>(containerId.value()),
+        .containerType  = static_cast<int8_t>(containerType.value()),
+        .blockX         = blockX.value(),
+        .blockY         = blockY.value(),
+        .blockZ         = blockZ.value(),
+        .entityUniqueId = entity.value(),
+    };
+}
+
+std::optional<ports::ContainerCloseHeader>
+FakePacketCodec::parseContainerCloseHeader(std::string_view payload) const noexcept {
+    ByteBuffer buf(payload);
+    auto const containerId     = buf.getByte();
+    auto const containerType   = buf.getByte();
+    auto const serverInitiated = buf.getByte();
+    if (!containerId || !containerType || !serverInitiated || serverInitiated.value() > 1u
+        || buf.mReadPointer != payload.size()) {
+        return std::nullopt;
+    }
+    return ports::ContainerCloseHeader{
+        .containerId          = static_cast<int8_t>(containerId.value()),
+        .containerType        = static_cast<int8_t>(containerType.value()),
+        .serverInitiatedClose = serverInitiated.value() != 0u,
+    };
+}
+
+std::string FakePacketCodec::encodeContainerClose(
+    int8_t containerId,
+    int8_t containerType,
+    bool   serverInitiatedClose
+) const {
+    ByteBuffer buf;
+    buf.writeByte(static_cast<uint8_t>(containerId));
+    buf.writeByte(static_cast<uint8_t>(containerType));
+    buf.writeBool(serverInitiatedClose);
+    return std::move(buf.mBuffer);
+}
+
+std::optional<ports::UpdateTradeHeader>
+FakePacketCodec::parseUpdateTradeHeader(std::string_view payload) const noexcept {
+    ByteBuffer buf(payload);
+    auto const containerId   = buf.getByte();
+    auto const containerType = buf.getByte();
+    if (!containerId || !containerType) return std::nullopt;
+    auto const size              = buf.getVarInt();
+    auto const traderTier        = buf.getVarInt();
+    auto const entity            = buf.getVarInt64();
+    auto const lastTradingPlayer = buf.getVarInt64();
+    if (!size || !traderTier || !entity || !lastTradingPlayer) return std::nullopt;
+    return ports::UpdateTradeHeader{
+        .containerId       = static_cast<int8_t>(containerId.value()),
+        .containerType     = static_cast<int8_t>(containerType.value()),
+        .size              = size.value(),
+        .traderTier        = traderTier.value(),
+        .entityUniqueId    = entity.value(),
+        .lastTradingPlayer = lastTradingPlayer.value(),
+    };
+}
+
+std::optional<ports::UpdateEquipHeader>
+FakePacketCodec::parseUpdateEquipHeader(std::string_view payload) const noexcept {
+    ByteBuffer buf(payload);
+    auto const containerId   = buf.getByte();
+    auto const containerType = buf.getByte();
+    if (!containerId || !containerType) return std::nullopt;
+    auto const size   = buf.getVarInt();
+    auto const entity = buf.getVarInt64();
+    if (!size || !entity) return std::nullopt;
+    return ports::UpdateEquipHeader{
+        .containerId    = static_cast<int8_t>(containerId.value()),
+        .containerType  = static_cast<int8_t>(containerType.value()),
+        .size           = size.value(),
+        .entityUniqueId = entity.value(),
+    };
 }
 
 } // namespace playback::testing

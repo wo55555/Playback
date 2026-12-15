@@ -42,6 +42,32 @@ public:
     encodePersistentChunkPackets(core::format::PersistentChunkColumn const& col) const override;
     [[nodiscard]] std::optional<int32_t>
     extractPacketDimension(uint16_t packetId, std::string_view payload) const noexcept override;
+    [[nodiscard]] std::optional<ports::SetTimePacketView>
+    parseSetTime(std::string_view payload) const noexcept override;
+    [[nodiscard]] std::optional<ports::LevelEventPacketView>
+    parseLevelEvent(std::string_view payload) const noexcept override;
+    [[nodiscard]] std::optional<ports::GameRulesChangedPacketView>
+    parseGameRulesChanged(std::string_view payload) const noexcept override;
+    [[nodiscard]] std::string encodeGameRulesChanged(std::span<ports::GameRuleEntry const> rules) const override;
+    [[nodiscard]] std::optional<ports::AddActorHeader>
+    parseAddActorHeader(std::string_view payload) const noexcept override;
+    [[nodiscard]] std::optional<int64_t>
+    parseRemoveActorUniqueId(std::string_view payload) const noexcept override;
+    [[nodiscard]] std::optional<ports::SetDisplayObjectiveHeader>
+    parseSetDisplayObjectiveHeader(std::string_view payload) const noexcept override;
+    [[nodiscard]] std::optional<std::string>
+    parseRemoveObjectiveName(std::string_view payload) const noexcept override;
+    [[nodiscard]] std::string encodeRemoveObjective(std::string_view objectiveName) const override;
+    [[nodiscard]] std::optional<ports::ContainerOpenHeader>
+    parseContainerOpenHeader(std::string_view payload) const noexcept override;
+    [[nodiscard]] std::optional<ports::ContainerCloseHeader>
+    parseContainerCloseHeader(std::string_view payload) const noexcept override;
+    [[nodiscard]] std::string
+    encodeContainerClose(int8_t containerId, int8_t containerType, bool serverInitiatedClose) const override;
+    [[nodiscard]] std::optional<ports::UpdateTradeHeader>
+    parseUpdateTradeHeader(std::string_view payload) const noexcept override;
+    [[nodiscard]] std::optional<ports::UpdateEquipHeader>
+    parseUpdateEquipHeader(std::string_view payload) const noexcept override;
 };
 
 } // namespace playback::testing

@@ -144,4 +144,88 @@ struct EncodedPersistentChunkPackets {
     std::string subChunkPayload; // Empty when the column has no subchunks.
 };
 
+struct AddActorHeader {
+    int64_t     uniqueId{0};
+    uint64_t    runtimeId{0};
+    std::string actorType;
+    float       x{0.0f};
+    float       y{0.0f};
+    float       z{0.0f};
+    float       pitch{0.0f};
+    float       yaw{0.0f};
+    float       headYaw{0.0f};
+    float       bodyYaw{0.0f};
+};
+
+struct SetTimePacketView {
+    int32_t time{0};
+};
+
+struct LevelEventPacketView {
+    int32_t eventId{0};
+    float   x{0.0f};
+    float   y{0.0f};
+    float   z{0.0f};
+    int32_t data{0};
+};
+
+// GameRule::Type. Invalid is accepted on the wire but has no value bytes.
+enum class GameRuleType : uint32_t {
+    Invalid = 0,
+    Bool    = 1,
+    Int     = 2,
+    Float   = 3,
+};
+
+// One GameRulesChanged entry. Int is the raw little-endian uint32 bit pattern.
+// StartGame's zigzag varint encoding is a different packet and is not used here.
+struct GameRuleEntry {
+    std::string  name;
+    bool         editable{false};
+    GameRuleType type{GameRuleType::Invalid};
+    bool         boolValue{false};
+    uint32_t     intBits{0};
+    float        floatValue{0.0f};
+};
+
+struct GameRulesChangedPacketView {
+    std::vector<GameRuleEntry> rules;
+};
+
+struct SetDisplayObjectiveHeader {
+    std::string displaySlot;
+    std::string objectiveName;
+};
+
+struct ContainerOpenHeader {
+    int8_t  containerId{0};
+    int8_t  containerType{0};
+    int32_t blockX{0};
+    int32_t blockY{0};
+    int32_t blockZ{0};
+    int64_t entityUniqueId{-1};
+};
+
+struct ContainerCloseHeader {
+    int8_t containerId{0};
+    int8_t containerType{0};
+    bool   serverInitiatedClose{false};
+};
+
+struct UpdateTradeHeader {
+    int8_t  containerId{0};
+    int8_t  containerType{0};
+    int32_t size{0};
+    int32_t traderTier{0};
+    int64_t entityUniqueId{-1};
+    int64_t lastTradingPlayer{-1};
+};
+
+struct UpdateEquipHeader {
+    int8_t  containerId{0};
+    int8_t  containerType{0};
+    int32_t size{0};
+    int64_t entityUniqueId{-1};
+};
+
 } // namespace playback::ports
