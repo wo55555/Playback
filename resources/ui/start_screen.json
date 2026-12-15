@@ -30,9 +30,6 @@
   "main_buttons_panel/stacked_rows/ai_lesson_crafter_row/ai_lesson_crafter_button": {
     "size": [ 148, 30 ]
   },
-  "main_buttons_panel/stacked_rows/ai_lesson_crafter_row/new_tag_content": {
-    "size": [ 150, 32 ]
-  },
   "main_buttons_panel/stacked_rows/edu_featured_button/new_and_featured_button": {
     "size": [ 148, 30 ]
   },
