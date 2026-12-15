@@ -88,6 +88,10 @@ struct AndroidGameAnchors {
     // Core engine & lifecycle anchors
     int       ciUpdateSlot                = -1;
     uintptr_t ciUpdateVa                  = 0;
+    uintptr_t scopedItemRegistryCtorVa    = 0;
+    uintptr_t scopedItemRegistryDtorVa    = 0;
+    uintptr_t itemRegistryGetVa           = 0;
+    uintptr_t weakPtrReleaseWeakVa        = 0;
     int       ciGetLocalPlayerSlot        = -1;
     uintptr_t ciGetLocalPlayerVa          = 0;
     int       ciGetMinecraftGameSlot      = -1;
@@ -570,6 +574,7 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool        hasBlockRaycastHooks() const noexcept;
     [[nodiscard]] bool        hasPersistentBlockHooks() const noexcept;
     [[nodiscard]] bool        hasPersistentItemHooks() const noexcept;
+    [[nodiscard]] bool        hasItemRegistryScopeAnchors() const noexcept;
     [[nodiscard]] bool        hasExportFrameHooks() const noexcept;
     [[nodiscard]] bool        hasSolidSkyHooks() const noexcept;
     [[nodiscard]] bool        hasParticleClearHooks() const noexcept;

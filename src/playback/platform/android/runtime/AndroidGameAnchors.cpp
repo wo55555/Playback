@@ -4112,6 +4112,200 @@ void extractTimerAdvanceTimeOffsets(RuntimeImage const& img, AndroidGameAnchors&
 // in this same namespace, makes the call bind to that body instead of an undefined external symbol.
 void logAnchorStats(AndroidGameAnchors const& anchors);
 
+// The constructor clears the active flag and previous weak pointer, then passes
+// a temporary weak pointer on the stack to set(this, temporary).
+[[nodiscard]] bool isScopedItemRegistryCtor(RuntimeImage const& img, uintptr_t fn, uintptr_t set = 0) {
+    auto const [size, ins, count] = img.getFuncInsns(fn, 128);
+    bool activeZero = false, weakZero = false;
+    int temporary = -1;
+    for (size_t i = 0; i < count; ++i) {
+        // STRB WZR, [X0], #8 followed by an outlined weak pointer initializer.
+        if (ins[i] == 0x3800841fu && i + 1 < count) {
+            auto b = decBBl(ins[i + 1], fn + (i + 1) * 4);
+            if (!b || !b->isBl) return false;
+            auto [body, n] = img.getInsns(b->target, 1);
+            if (!n) return false;
+            auto s = decStpXSigned(body[0]);
+            activeZero = weakZero = s && !s->rn && !s->off && s->rt1 == 31 && s->rt2 == 31;
+        }
+        if (auto s = decStrbUimm(ins[i]); s && s->rn == 0 && s->off == 0 && s->rt == 31) activeZero = true;
+        if (auto s = decStpXSigned(ins[i]); s && s->rn == 0 && s->off == 8 && s->rt1 == 31 && s->rt2 == 31)
+            weakZero = true;
+        if (auto a = decAddXUimm(ins[i]); a && a->rd == 1 && a->rn == 31) temporary = a->imm;
+        if (auto b = decBBl(ins[i], fn + i * 4); b && b->isBl) {
+            if (!activeZero || !weakZero) return false;
+            if (temporary >= 0 && img.isText(b->target) && (!set || set == b->target)) {
+                for (size_t j = i; j && i - j < 8; --j) {
+                    auto s = decStpXSigned(ins[j - 1]);
+                    if (s && s->rn == 31 && s->off == temporary) return true;
+                }
+            }
+            temporary = -1;
+        }
+    }
+    return false;
+}
+
+struct RegistryCleanup {
+    uintptr_t reset   = 0;
+    uintptr_t release = 0;
+};
+
+[[nodiscard]] RegistryCleanup registryCleanup(RuntimeImage const& img, uintptr_t fn) {
+    auto const [size, ins, count] = img.getFuncInsns(fn, 32);
+    if (size > 32 * sizeof(uint32_t)) return {};
+    int       saved = -1;
+    uintptr_t reset = 0;
+    uintptr_t skip  = 0;
+    bool outlined = false;
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t const pc = fn + i * 4;
+        if (skip && pc >= skip) break;
+        if (!reset) {
+            if (auto m = decMovXReg(ins[i]); m && m->src == 0 && m->dst >= 19 && m->dst <= 28) saved = m->dst;
+        } else if (i + 1 < count) {
+            if (auto a = decAddXUimm(ins[i]); a && !a->rd && a->rn == saved && a->imm == 8) outlined = true;
+            auto l = decLdrXUimm(ins[i]);
+            auto z = decCbzX(ins[i + 1], pc + 4);
+            if (l && l->rt == 0 && l->rn == saved && l->off == 16 && z && z->reg == 0) skip = z->target;
+        }
+        if (auto b = decBBl(ins[i], pc)) {
+            if (!img.isText(b->target)) return {};
+            if (skip) return {reset, b->target};
+            if (outlined) {
+                auto [body, n] = img.getInsns(b->target, 3);
+                if (n < 3) return {};
+                auto l = decLdrXUimm(body[0]);
+                auto z = decCbzX(body[1], b->target + 4);
+                auto tail = decBBl(body[2], b->target + 8);
+                if (l && !l->rt && !l->rn && l->off == 8 && z && !z->reg && tail && img.isText(tail->target))
+                    return {reset, tail->target};
+                return {};
+            }
+            if (reset || saved < 0 || !b->isBl) return {};
+            reset = b->target;
+        }
+    }
+    return {};
+}
+
+struct RegistryTls {
+    uintptr_t           helper = 0;
+    std::set<uintptr_t> descriptors;
+    bool                returnsPair = false;
+};
+
+[[nodiscard]] RegistryTls registryTls(RuntimeImage const& img, uintptr_t fn, uintptr_t helper = 0) {
+    auto const [size, ins, count] = img.getFuncInsns(fn, 128);
+    RegistryTls tls;
+    tls.helper = helper;
+    int result = -1;
+    for (size_t i = 0; i < count; ++i) {
+        if (auto m = decMovXReg(ins[i]); m && m->src == 8 && m->dst >= 19 && m->dst <= 28) result = m->dst;
+        if (auto s = decStpXSigned(ins[i]); s && s->rn == result && s->off == 0) tls.returnsPair = true;
+        // The pair copy can also be outlined as copy(savedResult, &temporary).
+        if (auto m = decMovXReg(ins[i]); m && !m->dst && m->src == result && i + 1 < count) {
+            auto b = decBBl(ins[i + 1], fn + (i + 1) * 4);
+            if (!b || !b->isBl) continue;
+            auto [body, n] = img.getInsns(b->target, 2);
+            if (n < 2) continue;
+            auto l = decLdpXSigned(body[0]);
+            auto s = decStpXSigned(body[1]);
+            if (l && s && l->rn == 1 && !l->off && !s->rn && !s->off && l->rt1 == s->rt1 && l->rt2 == s->rt2)
+                tls.returnsPair = true;
+        }
+        auto page = decAdrp(ins[i], fn + i * 4);
+        if (!page || i + 2 >= count) continue;
+        auto add = decAddXUimm(ins[i + 1]);
+        if (!add || add->rn != page->rd || add->rd != 0) continue;
+        // A save of the indirect result register can be scheduled before BL.
+        for (size_t j = i + 2; j < count && j <= i + 4; ++j) {
+            auto b = decBBl(ins[j], fn + j * 4);
+            if (!b) continue;
+            if (b->isBl && img.isText(b->target)) {
+                if (!tls.helper) tls.helper = b->target;
+                if (b->target == tls.helper) tls.descriptors.insert(page->page + add->imm);
+            }
+            break;
+        }
+    }
+    return tls;
+}
+
+[[nodiscard]] uintptr_t findItemRegistryGet(RuntimeImage const& img, uintptr_t reset) {
+    auto const tls = registryTls(img, reset);
+    if (tls.descriptors.size() != 2) return 0;
+    constexpr uintptr_t radius = 0x4000;
+    auto it = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), reset - std::min(reset, radius));
+    uintptr_t match = 0;
+    for (; it != img.ehStarts.end() && *it <= reset + radius; ++it) {
+        if (*it == reset) continue;
+        auto const candidate = registryTls(img, *it, tls.helper);
+        if (!candidate.returnsPair || candidate.descriptors != tls.descriptors) continue;
+        if (match && match != *it) return 0;
+        match = *it;
+    }
+    return match;
+}
+
+void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchors& out, uintptr_t frame) {
+    auto const [size, ins, count] = img.getFuncInsns(frame, 8192);
+    struct StackCall {
+        uintptr_t fn;
+        int       slot;
+        int       source;
+    };
+    std::vector<StackCall> calls;
+    for (size_t i = 0; i < count; ++i) {
+        auto b = decBBl(ins[i], frame + i * 4);
+        if (!b || !b->isBl || !img.isText(b->target)) continue;
+        int args[] = {-1, -1};
+        for (size_t j = i; j && i - j < 8; --j) {
+            auto w = ins[j - 1];
+            if (decBBl(w, frame + (j - 1) * 4) || decBrBlr(w)) break;
+            if (auto a = decAddXUimm(w); a && a->rn == 31 && a->rd < 2 && args[a->rd] < 0) args[a->rd] = a->imm;
+        }
+        if (args[0] >= 0) calls.push_back({b->target, args[0], args[1]});
+    }
+    for (auto ctor = calls.begin(); ctor != calls.end(); ++ctor) {
+        if (ctor->source < 0 || ctor->slot - ctor->source != 16 || !isScopedItemRegistryCtor(img, ctor->fn)) continue;
+        for (auto dtor = std::next(ctor); dtor != calls.end(); ++dtor) {
+            if (dtor->slot != ctor->slot || dtor->fn == ctor->fn) continue;
+            auto const cleanup = registryCleanup(img, dtor->fn);
+            if (!cleanup.reset) continue;
+            out.scopedItemRegistryCtorVa = ctor->fn;
+            out.scopedItemRegistryDtorVa = dtor->fn;
+            out.weakPtrReleaseWeakVa     = cleanup.release;
+            out.itemRegistryGetVa        = findItemRegistryGet(img, cleanup.reset);
+            return;
+        }
+    }
+    // Inlined scope management calls set and reset directly on the same stack
+    // slot. Recover the out-of-line wrappers by matching their callees.
+    for (auto set = calls.begin(); set != calls.end(); ++set) {
+        for (auto reset = std::next(set); reset != calls.end(); ++reset) {
+            if (reset->slot != set->slot || reset->fn == set->fn) continue;
+            auto get = findItemRegistryGet(img, reset->fn);
+            if (!get) continue;
+            uintptr_t ctor = 0, dtor = 0, release = 0;
+            auto it = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), reset->fn - 0x4000u);
+            for (; it != img.ehStarts.end() && *it <= reset->fn + 0x4000u; ++it) {
+                if (isScopedItemRegistryCtor(img, *it, set->fn)) ctor = *it;
+                if (auto c = registryCleanup(img, *it); c.reset == reset->fn) {
+                    dtor = *it;
+                    release = c.release;
+                }
+            }
+            if (!ctor || !dtor) continue;
+            out.scopedItemRegistryCtorVa = ctor;
+            out.scopedItemRegistryDtorVa = dtor;
+            out.weakPtrReleaseWeakVa     = release;
+            out.itemRegistryGetVa        = get;
+            return;
+        }
+    }
+}
+
 [[nodiscard]] AndroidGameAnchors resolveFromRuntimeImage(RuntimeImage& img, bool emitLogs = true) {
     auto const         t0 = std::chrono::steady_clock::now();
     AndroidGameAnchors out;
@@ -4163,6 +4357,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     static constexpr std::string_view kStrIgpsRender =
         "virtual void InGamePlayScreen::_renderLevel(ScreenContext &, const FrameRenderObject &)";
     static constexpr std::string_view kStrMcFrameUpdate        = "Minecraft Game - Frame update";
+    static constexpr std::string_view kStrMcFrameUpdateLower   = "Minecraft Game - frame update";
     static constexpr std::string_view kStrMcOuterUpdate        = "Main app outer update";
     static constexpr std::string_view kStrUpdateGraphics       = "Update Graphics";
     static constexpr std::string_view kStrClearColorDepthScene = "[ClearColorDepth][Scene]";
@@ -4271,6 +4466,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         kStrHideHud,
         kStrIgpsRender,
         kStrMcFrameUpdate,
+        kStrMcFrameUpdateLower,
         kStrMcOuterUpdate,
         kStrUpdateGraphics,
         kStrClearColorDepthScene,
@@ -4621,7 +4817,9 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     auto const hitsLvTick                     = lookupExact(kStrLvTick);
     auto const hitsHideHud                    = lookupExact(kStrHideHud);
 
-    auto const             hitsMcFrameUpdate        = lookupExact(kStrMcFrameUpdate);
+    auto const             hitsMcFrameUpdateUpper   = lookupExact(kStrMcFrameUpdate);
+    auto const             hitsMcFrameUpdateLower   = lookupExact(kStrMcFrameUpdateLower);
+    auto const& hitsMcFrameUpdate = hitsMcFrameUpdateUpper.empty() ? hitsMcFrameUpdateLower : hitsMcFrameUpdateUpper;
     auto const             hitsMcOuterUpdate        = lookupExact(kStrMcOuterUpdate);
     auto const             hitsUpdateGraphics       = lookupExact(kStrUpdateGraphics);
     auto const             hitsClearColorDepthScene = lookupExact(kStrClearColorDepthScene);
@@ -4695,7 +4893,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     appendVec(hitsWorldLoadingProgressScreen);
     appendVec(hitsLvTick);
     appendVec(hitsHideHud);
-    appendVec(hitsMcFrameUpdate);
+    appendVec(hitsMcFrameUpdateUpper);
+    appendVec(hitsMcFrameUpdateLower);
     appendVec(hitsMcOuterUpdate);
     appendVec(hitsUpdateGraphics);
     appendVec(hitsClearColorDepthScene);
@@ -5517,6 +5716,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
         if (hitsMcFrameUpdate.size() == 1u) {
             if (uintptr_t const fn = soleContainingFn(hitsMcFrameUpdate)) {
                 mcFrameUpdateVa = fn;
+                resolveScopedItemRegistryAnchors(img, out, mcFrameUpdateVa);
             } else {
                 noteMiss("MinecraftGame::_update (frame update)", "expected 1 containing function");
             }
@@ -10650,6 +10850,10 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(msmSlotCount)                                                                                                    \
     X(llcSlotCount)                                                                                                    \
     X(ciUpdateVa)                                                                                                      \
+    X(scopedItemRegistryCtorVa)                                                                                        \
+    X(scopedItemRegistryDtorVa)                                                                                        \
+    X(itemRegistryGetVa)                                                                                               \
+    X(weakPtrReleaseWeakVa)                                                                                            \
     X(ciGetLocalPlayerVa)                                                                                              \
     X(ciGetMinecraftGameVa)                                                                                            \
     X(ciGetLevelVa)                                                                                                    \
@@ -11171,6 +11375,10 @@ bool AndroidGameAnchors::hasPersistentBlockHooks() const noexcept {
         && blockSourceSetExtraBlockSlot >= 0 && blockSourceSetExtraBlockVa;
 }
 
+bool AndroidGameAnchors::hasItemRegistryScopeAnchors() const noexcept {
+    return scopedItemRegistryCtorVa && scopedItemRegistryDtorVa && itemRegistryGetVa && weakPtrReleaseWeakVa;
+}
+
 bool AndroidGameAnchors::hasPersistentItemHooks() const noexcept {
     return mcpeFound && ciGetLevelVa && levelGetRuntimeEntitySlot >= 0 && levelGetRuntimeEntityVa && vtableActor
         && vtableStringByteInput && vtableCompoundTag && compoundTagDeletingDtorVa && nbtIoReadVa && vtableItemStack
@@ -11285,6 +11493,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"hasBlockRaycastHooks\": " << (hasBlockRaycastHooks() ? "true" : "false") << ",\n";
     os << "  \"hasPersistentBlockHooks\": " << (hasPersistentBlockHooks() ? "true" : "false") << ",\n";
     os << "  \"hasPersistentItemHooks\": " << (hasPersistentItemHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasItemRegistryScopeAnchors\": " << (hasItemRegistryScopeAnchors() ? "true" : "false") << ",\n";
     os << "  \"hasExportFrameHooks\": " << (hasExportFrameHooks() ? "true" : "false") << ",\n";
     os << "  \"hasSolidSkyHooks\": " << (hasSolidSkyHooks() ? "true" : "false") << ",\n";
     os << "  \"hasParticleClearHooks\": " << (hasParticleClearHooks() ? "true" : "false") << ",\n";
@@ -11557,6 +11766,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"dimensionTypeGetter\": " << formatRvaHex(dimensionTypeGetterVa, loadBias) << ",\n";
     os << "    \"clientLevelGetDimension\": " << formatRvaHex(clientLevelGetDimensionVa, loadBias) << ",\n";
     os << "    \"mcUpdateGraphics\": " << formatRvaHex(mcUpdateGraphicsVa, loadBias) << ",\n";
+    os << "    \"scopedItemRegistryCtor\": " << formatRvaHex(scopedItemRegistryCtorVa, loadBias) << ",\n";
+    os << "    \"scopedItemRegistryDtor\": " << formatRvaHex(scopedItemRegistryDtorVa, loadBias) << ",\n";
+    os << "    \"itemRegistryGet\": " << formatRvaHex(itemRegistryGetVa, loadBias) << ",\n";
+    os << "    \"weakPtrReleaseWeak\": " << formatRvaHex(weakPtrReleaseWeakVa, loadBias) << ",\n";
     os << "    \"mcOuterUpdate\": " << formatRvaHex(mcOuterUpdateVa, loadBias) << ",\n";
     os << "    \"timerAdvanceTime\": " << formatRvaHex(timerAdvanceTimeVa, loadBias) << ",\n";
     os << "    \"particleEngineTick\": " << formatRvaHex(particleEngineTickVa, loadBias) << ",\n";

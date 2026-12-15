@@ -478,6 +478,14 @@ private:
     };
 
     void enqueueGameTask(std::function<void(void* ci)> fn);
+    struct RawWeakPtr {
+        void* ptr{nullptr};
+        void* ctrl{nullptr};
+    };
+    static_assert(sizeof(RawWeakPtr) == 16);
+    class ScopedCapturedItemRegistry;
+    void captureItemRegistryOnGameThread() noexcept;
+    void releaseCapturedItemRegistry() noexcept;
     void drainGameTasks(void* ci);
     // Game thread only. Reads the WeakRef sret and discards it; the control block is not released.
     void        pinWeatherOnGameThread(void* level, float rain, float lightning) noexcept;
@@ -583,6 +591,10 @@ private:
     std::atomic<void*>           mMcNewFn{nullptr};
     std::atomic<void*>           mMcDeleteFn{nullptr};
     std::atomic<std::thread::id> mGameThreadId{};
+    std::atomic<bool>            mInGameUpdate{false};
+    mutable std::mutex           mItemRegistryMutex;
+    RawWeakPtr                   mCapturedItemRegistry{};
+    std::atomic<bool>            mLoggedItemRegistryCapture{false};
     std::atomic<bool>            mInClientInstanceUpdate{false};
     std::atomic<uint64_t>        mUpdateTicks{0};
     std::atomic<uint64_t>        mLevelTicks{0};

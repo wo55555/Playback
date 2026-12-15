@@ -1420,6 +1420,9 @@ bool AndroidGameRuntime::initialize() {
 
     mMcNewFn.store(resolveMinecraftNewFn(), std::memory_order_release);
     mMcDeleteFn.store(resolveMinecraftDeleteFn(), std::memory_order_release);
+    if (!mMcNewFn.load(std::memory_order_acquire) || !mMcDeleteFn.load(std::memory_order_acquire)) {
+        ports::logWarn("AndroidGameRuntime: failed to resolve Minecraft operator new or delete");
+    }
     mCiSceneStackOff = resolveCiSceneStackOff(mDetourAnchors);
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -1769,6 +1772,9 @@ bool AndroidGameRuntime::initialize() {
 
 void AndroidGameRuntime::shutdown() {
     mStopping.store(true, std::memory_order_release);
+    releaseCapturedItemRegistry();
+    mInGameUpdate.store(false, std::memory_order_release);
+    mLoggedItemRegistryCapture.store(false, std::memory_order_release);
     cancelAndroidGameAnchorsPrefetch();
     mRecordingPacketsActive.store(false, std::memory_order_release);
     mReplayIsolationActive.store(false, std::memory_order_release);
@@ -1956,6 +1962,7 @@ void AndroidGameRuntime::shutdown() {
             mMcDeleteFn.store(nullptr, std::memory_order_release);
             mInjectingPacket.store(nullptr, std::memory_order_release);
             mGameThreadId.store(std::thread::id{}, std::memory_order_release);
+            mInGameUpdate.store(false, std::memory_order_release);
             mInClientInstanceUpdate.store(false, std::memory_order_release);
             mInWorld.store(false, std::memory_order_release);
             mInServer.store(false, std::memory_order_release);
@@ -2180,7 +2187,82 @@ AndroidGameRuntime::RawSharedPtr AndroidGameRuntime::createNativePacket(uint16_t
 
 void AndroidGameRuntime::releaseNativeSharedPtr(RawSharedPtr& sp) noexcept { releaseMcSharedPtr(sp); }
 
+namespace {
+// AAPCS64 passes the result storage in x8. Weak ownership is released explicitly via MC.
+struct McWeakPtrSret {
+    void* ptr{nullptr};
+    void* ctrl{nullptr};
+    ~McWeakPtrSret() noexcept {}
+};
+static_assert(sizeof(McWeakPtrSret) == 16 && !std::is_trivially_destructible_v<McWeakPtrSret>);
+
+bool isLiveItemRegistry(void* ptr, void* ctrl) noexcept {
+    if (!isSanePtr(ptr) || !isSanePtr(ctrl)) return false;
+    // libc++ stores the strong count minus one after the control block's vptr.
+    auto const* owners = reinterpret_cast<int64_t const*>(static_cast<uint8_t*>(ctrl) + 8);
+    return __atomic_load_n(owners, __ATOMIC_ACQUIRE) >= 0;
+}
+
+void releaseRegistryWeak(void* ctrl, uintptr_t releaseVa) noexcept {
+    if (isSanePtr(ctrl)) reinterpret_cast<void (*)(void*)>(stripTag(releaseVa))(ctrl);
+}
+} // namespace
+
+void AndroidGameRuntime::captureItemRegistryOnGameThread() noexcept {
+    auto const& a = mDetourAnchors;
+    if (!a.hasItemRegistryScopeAnchors()) return;
+    auto const weak = reinterpret_cast<McWeakPtrSret (*)()>(stripTag(a.itemRegistryGetVa))();
+    void* release = weak.ctrl;
+    bool  logCapture = false;
+    if (isLiveItemRegistry(weak.ptr, weak.ctrl)) {
+        std::lock_guard lock(mItemRegistryMutex);
+        if (!mStopping.load(std::memory_order_acquire)) {
+            auto& current = mCapturedItemRegistry;
+            if (current.ptr != weak.ptr || current.ctrl != weak.ctrl) {
+                release = current.ctrl;
+                current = {weak.ptr, weak.ctrl};
+            }
+            logCapture = !mLoggedItemRegistryCapture.exchange(true, std::memory_order_relaxed);
+        }
+    }
+    releaseRegistryWeak(release, a.weakPtrReleaseWeakVa);
+    if (logCapture) ports::logInfo("AndroidGameRuntime: captured ItemRegistry on game thread");
+}
+
+void AndroidGameRuntime::releaseCapturedItemRegistry() noexcept {
+    RawWeakPtr old;
+    {
+        std::lock_guard lock(mItemRegistryMutex);
+        old = std::exchange(mCapturedItemRegistry, RawWeakPtr{});
+    }
+    releaseRegistryWeak(old.ctrl, mDetourAnchors.weakPtrReleaseWeakVa);
+}
+
+class AndroidGameRuntime::ScopedCapturedItemRegistry {
+public:
+    explicit ScopedCapturedItemRegistry(AndroidGameRuntime const& runtime) noexcept {
+        if (runtime.isOnGameThread() && runtime.mInGameUpdate.load(std::memory_order_acquire)) return;
+        std::lock_guard lock(runtime.mItemRegistryMutex);
+        auto const& weak = runtime.mCapturedItemRegistry;
+        if (!isLiveItemRegistry(weak.ptr, weak.ctrl)) return;
+        auto const& a = runtime.mDetourAnchors;
+        using Ctor = void (*)(void*, RawWeakPtr const*);
+        reinterpret_cast<Ctor>(stripTag(a.scopedItemRegistryCtorVa))(mScopeBuf, &weak);
+        mDtor = reinterpret_cast<void (*)(void*)>(stripTag(a.scopedItemRegistryDtorVa));
+    }
+    ScopedCapturedItemRegistry(ScopedCapturedItemRegistry const&) = delete;
+    ScopedCapturedItemRegistry& operator=(ScopedCapturedItemRegistry const&) = delete;
+    ~ScopedCapturedItemRegistry() noexcept {
+        if (mDtor) mDtor(mScopeBuf);
+    }
+
+private:
+    alignas(8) uint8_t mScopeBuf[0x18]{};
+    void (*mDtor)(void*){nullptr};
+};
+
 bool AndroidGameRuntime::readNativePacket(void* pkt, std::string_view payload) const noexcept {
+    ScopedCapturedItemRegistry registry(*this);
     auto const& a = mDetourAnchors;
     if (mStopping.load(std::memory_order_acquire) || !isSaneAddr(a.vtableReadOnlyBinaryStream)) return false;
     auto const readFnVa = resolveInstanceVtableFn(pkt, a.packetReadSlot, 0, a);
@@ -2193,6 +2275,7 @@ bool AndroidGameRuntime::readNativePacket(void* pkt, std::string_view payload) c
 }
 
 std::string AndroidGameRuntime::writeNativePacket(void const* pkt) const {
+    ScopedCapturedItemRegistry registry(*this);
     return serializePacket(pkt, mDetourAnchors, mMcDeleteFn.load(std::memory_order_acquire));
 }
 
@@ -3894,6 +3977,14 @@ void AndroidGameRuntime::applyCameraOverrideOnGameThread(
 
 bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     DetourDepthGuard depthGuard(mActiveDetours);
+    struct ClientInstanceUpdateScope {
+        std::atomic<bool>& flag;
+        bool               prev;
+        explicit ClientInstanceUpdateScope(std::atomic<bool>& f)
+        : flag(f),
+          prev(f.exchange(true, std::memory_order_acq_rel)) {}
+        ~ClientInstanceUpdateScope() { flag.store(prev, std::memory_order_release); }
+    } const gameUpdateScope(mInGameUpdate);
 
     if (isSanePtr(ci)) {
         mClientInstance.store(ci, std::memory_order_release);
@@ -3902,6 +3993,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
 
     AndroidGameAnchors const& anchors = mDetourAnchors;
     if (!mStopping.load(std::memory_order_acquire) && isSanePtr(ci)) {
+        captureItemRegistryOnGameThread();
         applyCameraOverrideOnGameThread(ci, anchors, true);
         reapplyExportViewportOnGameThread(ci);
     }
@@ -3919,14 +4011,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         return ret;
     }
 
-    struct ClientInstanceUpdateScope {
-        std::atomic<bool>& flag;
-        bool               prev;
-        explicit ClientInstanceUpdateScope(std::atomic<bool>& f)
-        : flag(f),
-          prev(f.exchange(true, std::memory_order_acq_rel)) {}
-        ~ClientInstanceUpdateScope() { flag.store(prev, std::memory_order_release); }
-    } const ciUpdateScope(mInClientInstanceUpdate);
+    ClientInstanceUpdateScope const ciUpdateScope(mInClientInstanceUpdate);
 
     uint64_t const tick = mUpdateTicks.fetch_add(1u, std::memory_order_relaxed) + 1u;
     refreshGameGuiScale(ci);
