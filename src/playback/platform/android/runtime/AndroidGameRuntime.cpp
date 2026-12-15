@@ -41,6 +41,7 @@
 #include <system_error>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace playback::platform::android {
@@ -266,6 +267,16 @@ static_assert(
 );
 
 using PacketReadFn = RawResult (*)(void* pkt, void* robs);
+using PacketReadWithCtxFn = RawResult (*)(void*, void*, void const*);
+
+struct ReadPacketCapture {
+    void*       packet{};
+    std::string bytes;
+    bool        valid{};
+    bool        decodedWithoutCapture{};
+    bool        oversized{};
+};
+thread_local ReadPacketCapture gReadPacket;
 
 // Matches Minecraft ReadOnlyBinaryStream layout (0x40 bytes) on Android ARM64 libc++.
 struct McReadOnlyBinaryStream {
@@ -311,6 +322,20 @@ struct ProxyDispatcher {
     DispatcherHandleFn origHandleFn{nullptr};
     int32_t            handlerOff{-1};
 };
+
+struct ProxyPacketVtable {
+    static constexpr uintptr_t kMagic    = 0x5042524541445654ULL;
+    static constexpr int       kCapacity = 64;
+
+    uintptr_t           magic{kMagic};
+    uintptr_t           origVtable{};
+    PacketReadWithCtxFn origReadWithCtxFn{};
+    uintptr_t           offsetToTop{};
+    uintptr_t           typeInfo{};
+    uintptr_t           slots[kCapacity]{};
+};
+static_assert(offsetof(ProxyPacketVtable, slots) - offsetof(ProxyPacketVtable, offsetToTop) == 16);
+static_assert(offsetof(ProxyPacketVtable, slots) - offsetof(ProxyPacketVtable, typeInfo) == 8);
 
 struct ScopedAtomicPtr {
     std::atomic<void*>& target;
@@ -1312,6 +1337,50 @@ struct AndroidGameRuntime::ProxyRegistry {
     std::shared_mutex                                 mutex;
     std::deque<ProxyDispatcher>                       storage;
     std::unordered_map<void const*, ProxyDispatcher*> byOriginal;
+    std::deque<ProxyPacketVtable>                     packetTables;
+    std::unordered_map<uintptr_t, ProxyPacketVtable*> packetByOriginal;
+    std::unordered_set<uintptr_t>                     packetVtables;
+
+    static ProxyPacketVtable const* fromSlots(uintptr_t vt) noexcept {
+        auto const* proxy = reinterpret_cast<ProxyPacketVtable const*>(vt - offsetof(ProxyPacketVtable, slots));
+        return proxy->magic == ProxyPacketVtable::kMagic ? proxy : nullptr;
+    }
+
+    static RawResult proxyPacketReadWithCtx(void* pkt, void* robs, void const* ctx) {
+        auto const* proxy = fromSlots(stripTag(readField<uintptr_t>(pkt, 0)));
+        if (proxy) writeField(pkt, 0, proxy->origVtable);
+
+        auto&            runtime = AndroidGameRuntime::instance();
+        DetourDepthGuard guard(runtime.mActiveDetours);
+        auto const*      stream  = static_cast<McReadOnlyBinaryStream const*>(robs);
+        size_t           begin   = 0;
+        bool             capture = proxy && !runtime.mStopping.load(std::memory_order_acquire)
+                    && runtime.mRecordingPacketsActive.load(std::memory_order_acquire) && isSanePtr(stream);
+        if (capture) {
+            begin   = stream->mReadPointer;
+            capture = stream->mView.data() && begin <= stream->mView.size();
+        }
+
+        // Keep a single result object so the original reader constructs directly in the caller's x8 buffer.
+        PacketReadWithCtxFn const origFn =
+            proxy ? proxy->origReadWithCtxFn : +[](void*, void*, void const*) { return RawResult{}; };
+        RawResult res      = origFn(pkt, robs, ctx);
+        gReadPacket        = {};
+        bool const decoded = proxy && (res.bytes[0x40] & 1u) != 0u;
+        if (decoded && capture && !stream->mHasOverflowed && stream->mView.data() && stream->mReadPointer >= begin
+            && stream->mReadPointer <= stream->mView.size()) {
+            size_t const len      = stream->mReadPointer - begin;
+            gReadPacket.oversized = len > kMaxSerializedPacketBytes;
+            if (!gReadPacket.oversized) gReadPacket.bytes.assign(stream->mView.data() + begin, len);
+            gReadPacket.packet = pkt;
+            gReadPacket.valid  = true;
+        } else if (decoded) {
+            // Recording can start between read and handle, after decoding consumed recipe state.
+            gReadPacket.packet                = pkt;
+            gReadPacket.decodedWithoutCapture = true;
+        }
+        return res;
+    }
 };
 
 AndroidGameRuntime& AndroidGameRuntime::instance() {
@@ -4499,6 +4568,41 @@ void const* AndroidGameRuntime::getOrCreateProxyDispatcher(void const* origHandl
     return &created;
 }
 
+uintptr_t AndroidGameRuntime::getOrCreateProxyPacketVtable(uintptr_t origVtable) {
+    auto const& a    = mDetourAnchors;
+    int const   slot = a.packetReadWithCtxSlot;
+    if (!mProxyRegistry || slot < 0 || slot >= ProxyPacketVtable::kCapacity || !isSaneAddr(origVtable)) return 0;
+
+    auto& registry = *mProxyRegistry;
+    {
+        std::shared_lock lock(registry.mutex);
+        auto const       it = registry.packetByOriginal.find(origVtable);
+        if (it != registry.packetByOriginal.end()) return reinterpret_cast<uintptr_t>(it->second->slots);
+        if (registry.packetVtables.contains(origVtable)) return 0;
+    }
+
+    auto const* origSlots = reinterpret_cast<uintptr_t const*>(stripTag(origVtable));
+    int         count     = 0;
+    while (count < ProxyPacketVtable::kCapacity && isCodePtrInImage(origSlots[count], a)) ++count;
+    if (count <= slot) return 0;
+
+    std::unique_lock lock(registry.mutex);
+    auto const       it = registry.packetByOriginal.find(origVtable);
+    if (it != registry.packetByOriginal.end()) return reinterpret_cast<uintptr_t>(it->second->slots);
+
+    auto& created             = registry.packetTables.emplace_back();
+    created.origVtable        = origVtable;
+    created.origReadWithCtxFn = reinterpret_cast<PacketReadWithCtxFn>(stripTag(origSlots[slot]));
+    created.offsetToTop       = origSlots[-2];
+    created.typeInfo          = origSlots[-1];
+    std::copy_n(origSlots, count, created.slots);
+    created.slots[slot] = reinterpret_cast<uintptr_t>(&ProxyRegistry::proxyPacketReadWithCtx);
+    auto const vt       = reinterpret_cast<uintptr_t>(created.slots);
+    registry.packetByOriginal.emplace(origVtable, &created);
+    registry.packetVtables.emplace(vt);
+    return vt;
+}
+
 void AndroidGameRuntime::clearCapturedNetworkState() {
     {
         std::lock_guard lock(mNetCaptureMutex);
@@ -4538,6 +4642,9 @@ AndroidGameRuntime::RawSharedPtr AndroidGameRuntime::onCreatePacket(int packetId
     void const* proxy = getOrCreateProxyDispatcher(origHandler);
     if (proxy != nullptr) {
         writeField<void const*>(sp.ptr, handlerOff, proxy);
+        if (auto const proxyVt = getOrCreateProxyPacketVtable(readField<uintptr_t>(sp.ptr, 0))) {
+            writeField(sp.ptr, 0, proxyVt);
+        }
     }
     return sp;
 }
@@ -4550,6 +4657,19 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
     }
     auto const* self = static_cast<ProxyDispatcher const*>(dispatcher);
     void*       pkt  = (isSanePtr(pktSp) && isSanePtr(pktSp->ptr)) ? pktSp->ptr : nullptr;
+
+    // Packets dispatched without a read still have the temporary vtable.
+    if (pkt && mProxyRegistry) {
+        auto const       vt = readField<uintptr_t>(pkt, 0);
+        std::shared_lock lock(mProxyRegistry->mutex);
+        if (mProxyRegistry->packetVtables.contains(vt)) {
+            if (auto const* proxy = ProxyRegistry::fromSlots(vt)) writeField(pkt, 0, proxy->origVtable);
+        }
+    }
+    ReadPacketCapture read;
+    if ((gReadPacket.valid || gReadPacket.decodedWithoutCapture) && gReadPacket.packet == pkt) {
+        read = std::exchange(gReadPacket, ReadPacketCapture{});
+    }
 
     // Always restore the original handler first so downstream code observes the real singleton.
     if (pkt != nullptr && self->handlerOff >= 0) {
@@ -4620,7 +4740,7 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
                 }
             }
 
-            if (recording) {
+            if (recording && !read.decodedWithoutCapture) {
                 auto const semantics = packet::describePacketLifecycle(packetId);
                 if (semantics.lifecycle != packet::PacketLifecycle::Ignore) {
                     PacketRecordCallback cb;
@@ -4629,13 +4749,15 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
                         cb = mPacketRecordCallback;
                     }
                     if (cb) {
-                        bool        oversized = false;
-                        std::string payload =
-                            serializePacket(pkt, a, mMcDeleteFn.load(std::memory_order_acquire), &oversized);
-                        if (oversized) {
+                        // Decoding can consume recipe state required by write(). Prefer the original wire bytes.
+                        if (!read.valid) {
+                            read.bytes =
+                                serializePacket(pkt, a, mMcDeleteFn.load(std::memory_order_acquire), &read.oversized);
+                        }
+                        if (read.oversized) {
                             warnOversizedPacket(packetId);
                         } else {
-                            cb(packetId, std::move(payload));
+                            cb(packetId, std::move(read.bytes));
                         }
                     }
                 }

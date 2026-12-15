@@ -508,6 +508,7 @@ private:
     void applyCameraOverrideOnGameThread(void* ci, AndroidGameAnchors const& anchors, bool beforeUpdate) noexcept;
     void resetTurnTrackingState() noexcept;
     void const* getOrCreateProxyDispatcher(void const* origHandler);
+    uintptr_t   getOrCreateProxyPacketVtable(uintptr_t origVtable);
     void        clearCapturedNetworkState();
     void        captureScreenModelFromController(void* ctrl, char const* source) noexcept;
     void        leavePauseScreen(void* ctrl) noexcept;
