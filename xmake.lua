@@ -446,6 +446,7 @@ local playback_core_files = {
     "src/playback/platform/io/LibzipArchive.cpp",
     "src/playback/platform/io/StbImageCodec.cpp",
     "src/playback/ports/PlatformHost.cpp",
+    "src/playback/ports/PacketCodec.cpp",
     "src/playback/ports/AudioFileDecoder.cpp",
     "src/playback/ports/GameAudioGainStage.cpp",
     "src/playback/ports/PcmAudioOutput.cpp",
@@ -844,7 +845,7 @@ target("playback_unit_tests")
     add_deps("playback_core")
     add_packages("snappy", "libzip", "stduuid", "xxhash")
     add_includedirs("include", "src", "tests")
-    add_files("tests/testing/test_main.cpp", "tests/testing/playback_archive_writer.cpp")
+    add_files("tests/testing/test_main.cpp", "tests/testing/FakePacketCodec.cpp", "tests/testing/playback_archive_writer.cpp")
     add_files(table.unpack(playback_unit_test_files))
     on_load(function (target)
         import("core.base.json")
@@ -864,7 +865,7 @@ target("playback_integration_tests")
     add_deps("playback_core")
     add_packages("snappy", "libzip", "stduuid", "xxhash")
     add_includedirs("include", "src", "tests")
-    add_files("tests/testing/test_main.cpp", "tests/testing/playback_archive_writer.cpp")
+    add_files("tests/testing/test_main.cpp", "tests/testing/FakePacketCodec.cpp", "tests/testing/playback_archive_writer.cpp")
     add_files(table.unpack(playback_integration_test_files))
     if is_plat("windows") then
         add_files("tests/platform/windows/downsample_shader_test.cpp")

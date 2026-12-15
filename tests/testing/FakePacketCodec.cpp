@@ -1,0 +1,549 @@
+#include "testing/FakePacketCodec.h"
+
+#include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/PersistentChunkCodec.h"
+
+#include <cmath>
+#include <cstring>
+#include <initializer_list>
+#include <iterator>
+#include <utility>
+
+namespace playback::testing {
+namespace {
+
+using core::format::ByteBuffer;
+using Uuid      = std::array<uint8_t, 16>;
+using HeightMap = std::array<int8_t, 256>;
+
+bool readBytes(ByteBuffer& buf, void* dest, std::size_t size) {
+    auto const bytes = buf.view();
+    if (buf.mReadPointer > bytes.size() || size > bytes.size() - buf.mReadPointer) return false;
+    std::memcpy(dest, bytes.data() + buf.mReadPointer, size);
+    buf.mReadPointer += size;
+    return true;
+}
+
+bool readFlag(ByteBuffer& buf, bool& flag) {
+    auto const byte = buf.getByte();
+    if (!byte || byte.value() > 1) return false;
+    flag = byte.value() != 0;
+    return true;
+}
+
+bool readFloat(ByteBuffer& buf, float& value) {
+    auto const field = buf.getFloat();
+    if (!field || !std::isfinite(field.value())) return false;
+    value = field.value();
+    return true;
+}
+
+bool readIdentity(ByteBuffer& buf, ports::StartGameIdentity& id) {
+    auto const unique   = buf.getVarInt64();
+    auto const runtime  = buf.getUnsignedVarInt64();
+    auto const gameType = buf.getVarInt();
+    if (!unique || !runtime || !gameType) return false;
+    id.entityUniqueId = unique.value();
+    id.runtimeId      = runtime.value();
+    id.gameType       = gameType.value();
+    return readFloat(buf, id.x) && readFloat(buf, id.y) && readFloat(buf, id.z) && readFloat(buf, id.pitch)
+        && readFloat(buf, id.yaw);
+}
+
+bool readRules(ByteBuffer& buf, ports::StartGameEnvironmentValues& values) {
+    auto const count = buf.getUnsignedVarInt();
+    if (!count || count.value() > (buf.view().size() - buf.mReadPointer) / 3) return false;
+    for (uint32_t i = 0; i < count.value(); ++i) {
+        auto name = buf.getString(32768);
+        bool flag{};
+        if (!name || !readFlag(buf, flag)) return false;
+        auto const type = buf.getUnsignedVarInt();
+        if (!type) return false;
+        switch (type.value()) {
+        case 0:
+            break;
+        case 1:
+            if (!readFlag(buf, flag)) return false;
+            for (char& ch : name.value()) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+            }
+            if (name.value() == "dodaylightcycle") values.gameRuleDoDaylightCycle = flag;
+            if (name.value() == "doweathercycle") values.gameRuleDoWeatherCycle = flag;
+            break;
+        case 2:
+            if (!buf.getVarInt()) return false;
+            break;
+        case 3: {
+            float ignored{};
+            if (!readFloat(buf, ignored)) return false;
+            break;
+        }
+        default:
+            return false;
+        }
+    }
+    return true;
+}
+
+struct FirstAdd {
+    uint32_t                      count{};
+    std::size_t                   uuidStart{};
+    std::size_t                   idEnd{};
+    ports::PlayerListEntrySummary entry;
+};
+
+// Only the first Add header is accessible without decoding the opaque skin payload.
+std::optional<FirstAdd> firstAdd(std::string_view payload) {
+    ByteBuffer buf(payload);
+    if (payload.empty()) return std::nullopt;
+    bool const cereal = payload.front() != 0;
+    if (!cereal) ++buf.mReadPointer;
+    auto const count = buf.getUnsignedVarInt();
+    if (!count || !count.value()) return std::nullopt;
+    if (cereal) {
+        auto const variant = buf.getByte();
+        auto const action  = buf.getByte();
+        if (!variant || !action || variant.value() != 1 || action.value() != 0) return std::nullopt;
+    }
+    FirstAdd add;
+    add.count     = count.value();
+    add.uuidStart = buf.mReadPointer;
+    if (!readBytes(buf, add.entry.uuid.data(), add.entry.uuid.size())) return std::nullopt;
+    auto const id = buf.getVarInt64();
+    add.idEnd     = buf.mReadPointer;
+    auto name     = buf.getString(256);
+    if (!id || !name) return std::nullopt;
+    add.entry.uniqueId = id.value();
+    add.entry.name     = std::move(name.value());
+    return add;
+}
+
+bool validPose(auto const& s) {
+    return std::isfinite(s.x) && std::isfinite(s.y) && std::isfinite(s.z) && std::isfinite(s.pitch)
+        && std::isfinite(s.yaw) && std::isfinite(s.headYaw);
+}
+
+void writePosition(ByteBuffer& buf, auto const& s) {
+    buf.writeFloat(s.x);
+    buf.writeFloat(s.y);
+    buf.writeFloat(s.z);
+}
+
+void writeRotation(ByteBuffer& buf, auto const& s) {
+    buf.writeFloat(s.pitch);
+    buf.writeFloat(s.yaw);
+    buf.writeFloat(s.headYaw);
+}
+
+uint8_t rotationByte(float angle) {
+    auto const scaled = std::floor(std::fmod(angle, 360.0f) * 256.0f / 360.0f);
+    return static_cast<uint8_t>(static_cast<int>(scaled));
+}
+
+} // namespace
+
+std::optional<ports::StartGameIdentity>
+FakePacketCodec::parseStartGameIdentity(std::string_view payload) const noexcept {
+    ByteBuffer               buf(payload);
+    ports::StartGameIdentity id;
+    if (!readIdentity(buf, id)) return std::nullopt;
+    return id;
+}
+
+bool FakePacketCodec::parseStartGameEnvironment(
+    std::string_view                   payload,
+    ports::StartGameEnvironmentValues& out
+) const noexcept {
+    ByteBuffer                        buf(payload);
+    ports::StartGameIdentity          id;
+    ports::StartGameEnvironmentValues values;
+    bool                              ignored{};
+    if (!readIdentity(buf, id) || !buf.getUnsignedInt64() || !buf.getByte() || !buf.getByte() || !buf.getString(32768))
+        return false;
+    // Dimension, generator, game mode, hardcore, difficulty and spawn position.
+    if (!buf.getVarInt() || !buf.getVarInt() || !buf.getVarInt() || !readFlag(buf, ignored) || !buf.getVarInt()
+        || !buf.getVarInt() || !buf.getVarInt() || !buf.getVarInt())
+        return false;
+    if (!readFlag(buf, ignored) || !buf.getVarInt() || !readFlag(buf, ignored) || !readFlag(buf, ignored)
+        || !readFlag(buf, ignored))
+        return false;
+    auto const stop = buf.getVarInt();
+    if (!stop || !buf.getUnsignedVarInt() || !readFlag(buf, ignored) || !buf.getString(32768)) return false;
+    values.daylightLocked = stop.value() != -1;
+    if (!readFloat(buf, values.rainLevel) || !readFloat(buf, values.lightningLevel) || !readRules(buf, values)) {
+        return false;
+    }
+    out = values;
+    return true;
+}
+
+std::optional<ports::AddPlayerHeader> FakePacketCodec::parseAddPlayerHeader(std::string_view payload) const noexcept {
+    ByteBuffer             buf(payload);
+    ports::AddPlayerHeader player;
+    if (!readBytes(buf, player.uuid.data(), player.uuid.size())) return std::nullopt;
+    auto       name    = buf.getString(256);
+    auto const runtime = buf.getUnsignedVarInt64();
+    if (!name || !runtime || !buf.getString(256)) return std::nullopt;
+    player.name      = std::move(name.value());
+    player.runtimeId = runtime.value();
+    float velocity{};
+    if (!readFloat(buf, player.x) || !readFloat(buf, player.y) || !readFloat(buf, player.z) || !readFloat(buf, velocity)
+        || !readFloat(buf, velocity) || !readFloat(buf, velocity) || !readFloat(buf, player.pitch)
+        || !readFloat(buf, player.yaw) || !readFloat(buf, player.headYaw)) {
+        return std::nullopt;
+    }
+    return player;
+}
+
+std::string FakePacketCodec::encodeMinimalAddPlayer(ports::MinimalAddPlayerSpec const& s) const {
+    if (s.name.size() > 256 || !validPose(s)) return {};
+    ByteBuffer buf;
+    buf.write(s.uuid.data(), s.uuid.size());
+    buf.writeString(s.name);
+    buf.writeUnsignedVarInt64(s.runtimeId);
+    buf.writeString("");
+    writePosition(buf, s);
+    for (int i = 0; i < 3; ++i) buf.writeFloat(0.0f);
+    writeRotation(buf, s);
+    buf.writeUnsignedInt64(0); // Empty held item
+    buf.writeVarInt(s.gameType);
+    for (int i = 0; i < 3; ++i) buf.writeUnsignedVarInt(0); // Metadata and properties
+    buf.writeUnsignedInt64(static_cast<uint64_t>(s.uniqueId));
+    buf.writeByte(0);
+    buf.writeByte(0);
+    buf.writeUnsignedVarInt(1); // One base ability layer
+    buf.writeByte(1);
+    buf.writeByte(0);
+    buf.writeUnsignedInt(0x000fffffu);
+    buf.writeUnsignedInt(0);
+    buf.writeFloat(0.05f);
+    buf.writeFloat(1.0f);
+    buf.writeFloat(0.1f);
+    buf.writeUnsignedVarInt(0); // Links
+    buf.writeBool(false);       // PassengerOfBlockArguments
+    buf.writeString("");
+    buf.writeUnsignedInt(0xffffffffu);
+    return std::move(buf.mBuffer);
+}
+
+std::vector<ports::PlayerListEntrySummary>
+FakePacketCodec::parsePlayerListEntries(std::string_view payload) const noexcept {
+    if (auto add = firstAdd(payload)) return {std::move(add->entry)};
+    if (payload.empty()) return {};
+    ByteBuffer buf(payload);
+    // Flat Remove starts with action 1. Cereal's single Remove starts with 1,0,1.
+    bool const flat = payload.front() == 1 && payload.size() > 1 && payload[1] != 0;
+    if (flat) ++buf.mReadPointer;
+    auto const count = buf.getUnsignedVarInt();
+    if (!count || !count.value() || payload.size() - buf.mReadPointer != count.value() * (flat ? 16ull : 18ull)) {
+        return {};
+    }
+    std::vector<ports::PlayerListEntrySummary> entries(count.value());
+    for (auto& entry : entries) {
+        if (!flat) {
+            auto const variant = buf.getByte();
+            auto const action  = buf.getByte();
+            if (!variant || !action || variant.value() != 0 || action.value() != 1) return {};
+        }
+        entry.isRemove = true;
+        if (!readBytes(buf, entry.uuid.data(), entry.uuid.size())) return {};
+    }
+    return entries;
+}
+
+std::optional<std::string> FakePacketCodec::remapPlayerListFirstEntry(
+    std::string_view       payload,
+    std::optional<int64_t> matchUniqueId,
+    std::optional<Uuid>    matchUuid,
+    int64_t                targetUniqueId,
+    Uuid const&            targetUuid
+) const {
+    auto const add = firstAdd(payload);
+    if (!add || (matchUniqueId && *matchUniqueId != add->entry.uniqueId) || (matchUuid && *matchUuid != add->entry.uuid)
+        || (!matchUniqueId && !matchUuid && add->count != 1))
+        return std::nullopt;
+    ByteBuffer buf;
+    buf.write(payload.data(), add->uuidStart);
+    buf.write(targetUuid.data(), targetUuid.size());
+    buf.writeVarInt64(targetUniqueId);
+    buf.write(payload.data() + add->idEnd, payload.size() - add->idEnd);
+    return std::move(buf.mBuffer);
+}
+
+std::string FakePacketCodec::encodeMovePlayer(ports::MovePlayerSpec const& s) const {
+    if (!validPose(s)) return {};
+    ByteBuffer buf;
+    buf.writeUnsignedVarInt64(s.runtimeId);
+    writePosition(buf, s);
+    writeRotation(buf, s);
+    buf.writeByte(s.teleport ? 2 : 0);
+    buf.writeBool(s.onGround);
+    buf.writeUnsignedVarInt64(0);
+    buf.writeBool(s.teleport);
+    if (s.teleport) {
+        buf.writeUnsignedInt(0);
+        buf.writeUnsignedInt(0);
+    }
+    buf.writeUnsignedVarInt64(s.tick);
+    return std::move(buf.mBuffer);
+}
+
+std::string FakePacketCodec::encodeMoveAbsoluteActor(ports::MoveAbsoluteActorSpec const& s) const {
+    if (!validPose(s)) return {};
+    ByteBuffer buf;
+    buf.writeUnsignedVarInt64(s.runtimeId);
+    buf.writeByte(static_cast<uint8_t>((s.onGround ? 1 : 0) | (s.teleport ? 2 : 0)));
+    writePosition(buf, s);
+    buf.writeByte(rotationByte(s.pitch));
+    buf.writeByte(rotationByte(s.yaw));
+    buf.writeByte(rotationByte(s.headYaw));
+    return std::move(buf.mBuffer);
+}
+
+namespace {
+
+constexpr uint32_t kMaxEntries = 8192;
+constexpr uint32_t kMaxOffsets = 4096;
+
+bool readCenter(ByteBuffer& buf, int32_t& x, int32_t& y, int32_t& z) {
+    auto const cx = buf.getUnsignedInt();
+    auto const cy = buf.getUnsignedInt();
+    auto const cz = buf.getUnsignedInt();
+    if (!cx || !cy || !cz) return false;
+    x = static_cast<int32_t>(cx.value());
+    y = static_cast<int32_t>(cy.value());
+    z = static_cast<int32_t>(cz.value());
+    return true;
+}
+
+bool readOffset(ByteBuffer& buf, ports::SubChunkRequestOffset& offset) {
+    auto const x = buf.getByte();
+    auto const y = buf.getByte();
+    auto const z = buf.getByte();
+    if (!x || !y || !z) return false;
+    offset = {static_cast<int8_t>(x.value()), static_cast<int8_t>(y.value()), static_cast<int8_t>(z.value())};
+    return true;
+}
+
+std::optional<ports::SubChunkCoord> absoluteCoord(ports::SubChunkCoord center, ports::SubChunkRequestOffset offset) {
+    int64_t const x = static_cast<int64_t>(center.x) + offset.dx;
+    int64_t const y = static_cast<int64_t>(center.y) + offset.dy;
+    int64_t const z = static_cast<int64_t>(center.z) + offset.dz;
+    if (!std::in_range<int32_t>(x) || !std::in_range<int32_t>(y) || !std::in_range<int32_t>(z)) return std::nullopt;
+    return ports::SubChunkCoord{
+        center.dimension,
+        static_cast<int32_t>(x),
+        static_cast<int32_t>(y),
+        static_cast<int32_t>(z)
+    };
+}
+
+bool readMap(ByteBuffer& buf, uint8_t& type, std::optional<HeightMap>& map) {
+    auto const tag = buf.getByte();
+    bool       present{};
+    if (!tag || tag.value() > 3 || !readFlag(buf, present)) return false;
+    type = tag.value();
+    if (!present) return true;
+    auto& data = map.emplace();
+    for (std::size_t row = 0; row < 16; ++row) {
+        // Short synthetic rows occupy the start of a zero-initialized 16-byte row.
+        auto const length = buf.getUnsignedVarInt();
+        if (!length || length.value() > 16 || !readBytes(buf, data.data() + row * 16, length.value())) return false;
+    }
+    return true;
+}
+
+bool readEntry(ByteBuffer& buf, ports::SubChunkEntryData& entry) {
+    auto const result = buf.getByte();
+    bool       present{};
+    if (!result || result.value() > 6 || !readFlag(buf, present)) return false;
+    entry.result = result.value();
+    if (present) {
+        auto bytes = buf.getString(buf.view().size());
+        if (!bytes) return false;
+        entry.serializedSubChunk = std::move(bytes.value());
+    }
+    if (!readMap(buf, entry.heightMapType, entry.heightMapData)
+        || !readMap(buf, entry.renderHeightMapType, entry.renderHeightMapData) || !readFlag(buf, present))
+        return false;
+    if (present) {
+        auto const blob = buf.getUnsignedInt64();
+        if (!blob) return false;
+        entry.blobId = blob.value();
+    }
+    return true;
+}
+
+void writeHeader(ByteBuffer& buf, ports::SubChunkCoord center, std::size_t count) {
+    buf.writeBool(false);
+    buf.writeVarInt(center.dimension);
+    buf.writeUnsignedInt(static_cast<uint32_t>(center.x));
+    buf.writeUnsignedInt(static_cast<uint32_t>(center.y));
+    buf.writeUnsignedInt(static_cast<uint32_t>(center.z));
+    buf.writeUnsignedVarInt(static_cast<uint32_t>(count));
+}
+
+void writeMap(ByteBuffer& buf, uint8_t type, std::optional<HeightMap> const& map) {
+    buf.writeByte(type);
+    buf.writeBool(map.has_value());
+    if (!map) return;
+    for (std::size_t row = 0; row < 16; ++row) {
+        buf.writeUnsignedVarInt(16);
+        buf.write(map->data() + row * 16, 16);
+    }
+}
+
+bool writeEntry(ByteBuffer& buf, ports::SubChunkRequestOffset offset, ports::SubChunkEntryData const& entry) {
+    if (entry.result > 6 || entry.heightMapType > 3 || entry.renderHeightMapType > 3
+        || (entry.serializedSubChunk && !std::in_range<uint32_t>(entry.serializedSubChunk->size())))
+        return false;
+    buf.writeByte(static_cast<uint8_t>(offset.dx));
+    buf.writeByte(static_cast<uint8_t>(offset.dy));
+    buf.writeByte(static_cast<uint8_t>(offset.dz));
+    buf.writeByte(entry.result);
+    buf.writeBool(entry.serializedSubChunk.has_value());
+    if (entry.serializedSubChunk) buf.writeString(*entry.serializedSubChunk);
+    writeMap(buf, entry.heightMapType, entry.heightMapData);
+    writeMap(buf, entry.renderHeightMapType, entry.renderHeightMapData);
+    buf.writeBool(entry.blobId.has_value());
+    if (entry.blobId) buf.writeUnsignedInt64(*entry.blobId);
+    return true;
+}
+
+} // namespace
+
+bool FakePacketCodec::parseSubChunkPacketEntries(
+    std::string_view                       payload,
+    std::vector<ports::SubChunkEntryData>& out
+) const {
+    ByteBuffer buf(payload);
+    bool       cache{};
+    if (!readFlag(buf, cache)) return false;
+    auto const           dimension = buf.getVarInt();
+    ports::SubChunkCoord center;
+    if (!dimension || !readCenter(buf, center.x, center.y, center.z)) return false;
+    center.dimension = dimension.value();
+    auto const count = buf.getUnsignedVarInt();
+    if (!count || count.value() > kMaxEntries || count.value() > (payload.size() - buf.mReadPointer) / 10) return false;
+    std::vector<ports::SubChunkEntryData> parsed(count.value());
+    for (auto& entry : parsed) {
+        ports::SubChunkRequestOffset offset;
+        if (!readOffset(buf, offset)) return false;
+        auto const coord = absoluteCoord(center, offset);
+        if (!coord || !readEntry(buf, entry)) return false;
+        entry.coord = *coord;
+    }
+    if (buf.mReadPointer != payload.size()) return false;
+    out.insert(out.end(), std::make_move_iterator(parsed.begin()), std::make_move_iterator(parsed.end()));
+    return true;
+}
+
+std::optional<ports::DecodedSubChunkRequest>
+FakePacketCodec::decodeSubChunkRequestPacket(std::string_view payload) const noexcept {
+    // A 20-byte Cereal request can also look like an empty fixed-width request.
+    for (bool cereal : {true, false}) {
+        ByteBuffer                    buf(payload);
+        ports::DecodedSubChunkRequest request;
+        if (cereal) {
+            auto const dim = buf.getVarInt();
+            if (!dim) continue;
+            request.dimension = dim.value();
+        } else {
+            auto const dim = buf.getUnsignedInt();
+            if (!dim) continue;
+            request.dimension = static_cast<int32_t>(dim.value());
+        }
+        auto const count = cereal ? buf.getUnsignedVarInt() : buf.getUnsignedInt();
+        if (!count || count.value() > kMaxOffsets || payload.size() - buf.mReadPointer != 3u * count.value() + 12u) {
+            continue;
+        }
+        request.offsets.resize(count.value());
+        for (auto& offset : request.offsets) {
+            if (!readOffset(buf, offset)) return std::nullopt;
+        }
+        if (!readCenter(buf, request.centerX, request.centerY, request.centerZ)) return std::nullopt;
+        return request;
+    }
+    return std::nullopt;
+}
+
+std::string FakePacketCodec::encodeSubChunkResponsePacket(
+    int32_t                                                                                             dimension,
+    int32_t                                                                                             centerX,
+    int32_t                                                                                             centerY,
+    int32_t                                                                                             centerZ,
+    std::span<ports::SubChunkRequestOffset const>                                                       offsets,
+    std::unordered_map<ports::SubChunkCoord, ports::SubChunkEntryData, ports::SubChunkCoordHash> const& index,
+    std::size_t*                                                                                        outMatchedCount,
+    std::size_t*                                                                                        outAllAirCount
+) const {
+    if (outMatchedCount) *outMatchedCount = 0;
+    if (outAllAirCount) *outAllAirCount = 0;
+    if (offsets.size() > kMaxEntries) return {};
+    ByteBuffer                 buf;
+    ports::SubChunkCoord const center{dimension, centerX, centerY, centerZ};
+    writeHeader(buf, center, offsets.size());
+    ports::SubChunkEntryData air;
+    air.result          = 6;
+    std::size_t matched = 0;
+    for (auto const& offset : offsets) {
+        auto const coord = absoluteCoord(center, offset);
+        if (!coord) return {};
+        auto const it = index.find(*coord);
+        if (!writeEntry(buf, offset, it == index.end() ? air : it->second)) return {};
+        if (it != index.end()) ++matched;
+    }
+    if (outMatchedCount) *outMatchedCount = matched;
+    if (outAllAirCount) *outAllAirCount = offsets.size() - matched;
+    return std::move(buf.mBuffer);
+}
+
+ports::EncodedPersistentChunkPackets
+FakePacketCodec::encodePersistentChunkPackets(core::format::PersistentChunkColumn const& col) const {
+    if (col.subChunks.size() > kMaxEntries || !std::in_range<uint32_t>(col.biomesAndBorders.size())) return {};
+    ByteBuffer level;
+    level.writeVarInt(col.chunkX);
+    level.writeVarInt(col.chunkZ);
+    level.writeVarInt(col.dimensionId);
+    level.writeUnsignedVarInt(0);
+    level.writeBool(true);
+    level.writeVarInt(-1);
+    level.writeBool(false);
+    level.writeUnsignedVarInt(0);
+    level.writeString(col.biomesAndBorders);
+    level.writeBool(false); // ClientBiomeUpdate
+
+    ByteBuffer                 chunks;
+    ports::SubChunkCoord const center{col.dimensionId, col.chunkX, col.minimumSubChunkY, col.chunkZ};
+    if (!col.subChunks.empty()) writeHeader(chunks, center, col.subChunks.size());
+    for (auto const& sub : col.subChunks) {
+        ports::SubChunkRequestOffset const offset{sub.offsetX, sub.offsetY, sub.offsetZ};
+        if (!absoluteCoord(center, offset)) return {};
+        ports::SubChunkEntryData entry;
+        entry.result = sub.allAir ? 6 : 1;
+        if (!sub.allAir || !sub.serializedSubChunk.empty()) entry.serializedSubChunk = sub.serializedSubChunk;
+        entry.heightMapType = static_cast<uint8_t>(sub.heightMapType);
+        if (entry.heightMapType == 1) {
+            if (sub.heightMapBytes.size() != 256) return {};
+            std::memcpy(entry.heightMapData.emplace().data(), sub.heightMapBytes.data(), 256);
+        }
+        if (!writeEntry(chunks, offset, entry)) return {};
+    }
+    return {std::move(level.mBuffer), std::move(chunks.mBuffer)};
+}
+
+std::optional<int32_t>
+FakePacketCodec::extractPacketDimension(uint16_t packetId, std::string_view payload) const noexcept {
+    ByteBuffer buf(payload);
+    if (packetId == 174) { // SubChunk
+        bool cache{};
+        if (!readFlag(buf, cache)) return std::nullopt;
+    } else if (packetId != 58) { // ChangeDimension
+        return std::nullopt;
+    }
+    auto const dimension = buf.getVarInt();
+    if (!dimension) return std::nullopt;
+    return dimension.value();
+}
+
+} // namespace playback::testing

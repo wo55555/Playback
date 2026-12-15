@@ -5,6 +5,7 @@
 #include "playback/platform/io/LibzipArchive.h"
 #include "playback/platform/windows/WindowsFfmpegRuntime.h"
 #include "playback/platform/windows/WindowsFmodGainStage.h"
+#include "playback/platform/windows/WindowsNativePacketCodec.h"
 #include "playback/platform/windows/WindowsPlatformHost.h"
 #include "playback/platform/windows/WindowsProcessIdentity.h"
 #include "playback/platform/windows/WindowsReplaySessionAdapter.h"
@@ -22,6 +23,7 @@ PlatformBundle createPlatformBundle(Playback& owner) {
     bundle.processIdentity     = std::make_unique<windows::WindowsProcessIdentity>();
     bundle.pcmAudioOutput      = std::make_unique<windows::WindowsWaveOutAudioOutput>();
     bundle.gameAudioGainStage  = std::make_unique<windows::WindowsFmodGainStage>();
+    bundle.packetCodec         = std::make_unique<windows::WindowsNativePacketCodec>();
     bundle.createReplaySession = []() -> std::unique_ptr<ports::IReplaySession> {
         return std::make_unique<windows::WindowsReplaySessionAdapter>();
     };

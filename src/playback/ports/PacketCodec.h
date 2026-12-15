@@ -1,0 +1,78 @@
+#pragma once
+
+#include "playback/ports/PacketModels.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace playback::ports {
+
+class IPacketCodec {
+public:
+    virtual ~IPacketCodec() = default;
+
+    [[nodiscard]] virtual std::optional<StartGameIdentity>
+    parseStartGameIdentity(std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual bool
+    parseStartGameEnvironment(std::string_view payload, StartGameEnvironmentValues& out) const noexcept = 0;
+
+    [[nodiscard]] virtual std::optional<AddPlayerHeader>
+    parseAddPlayerHeader(std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual std::string encodeMinimalAddPlayer(MinimalAddPlayerSpec const& spec) const = 0;
+
+    [[nodiscard]] virtual std::vector<PlayerListEntrySummary>
+    parsePlayerListEntries(std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual std::optional<std::string> remapPlayerListFirstEntry(
+        std::string_view                       payload,
+        std::optional<int64_t>                 matchUniqueId,
+        std::optional<std::array<uint8_t, 16>> matchUuid,
+        int64_t                                targetUniqueId,
+        std::array<uint8_t, 16> const&         targetUuid
+    ) const = 0;
+
+    [[nodiscard]] virtual std::string encodeMovePlayer(MovePlayerSpec const& spec) const = 0;
+
+    [[nodiscard]] virtual std::string encodeMoveAbsoluteActor(MoveAbsoluteActorSpec const& spec) const = 0;
+
+    [[nodiscard]] virtual bool
+    parseSubChunkPacketEntries(std::string_view payload, std::vector<SubChunkEntryData>& out) const = 0;
+
+    [[nodiscard]] virtual std::optional<DecodedSubChunkRequest>
+    decodeSubChunkRequestPacket(std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual std::string encodeSubChunkResponsePacket(
+        int32_t                                                                        dimension,
+        int32_t                                                                        centerX,
+        int32_t                                                                        centerY,
+        int32_t                                                                        centerZ,
+        std::span<SubChunkRequestOffset const>                                         offsets,
+        std::unordered_map<SubChunkCoord, SubChunkEntryData, SubChunkCoordHash> const& index,
+        std::size_t*                                                                   outMatchedCount = nullptr,
+        std::size_t*                                                                   outAllAirCount  = nullptr
+    ) const = 0;
+
+    [[nodiscard]] virtual EncodedPersistentChunkPackets
+    encodePersistentChunkPackets(core::format::PersistentChunkColumn const& col) const = 0;
+
+    [[nodiscard]] virtual std::optional<int32_t>
+    extractPacketDimension(uint16_t packetId, std::string_view payload) const noexcept = 0;
+};
+
+void setPacketCodec(IPacketCodec* codec) noexcept;
+
+[[nodiscard]] IPacketCodec* tryPacketCodec() noexcept;
+
+// Returns the active codec, or a process-local fallback stub in standalone tests.
+[[nodiscard]] IPacketCodec& packetCodec();
+
+} // namespace playback::ports

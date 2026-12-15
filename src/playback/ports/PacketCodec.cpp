@@ -1,0 +1,96 @@
+#include "playback/ports/PacketCodec.h"
+
+#include <atomic>
+
+namespace playback::ports {
+
+namespace {
+
+class DefaultFallbackPacketCodec final : public IPacketCodec {
+public:
+    [[nodiscard]] std::optional<StartGameIdentity> parseStartGameIdentity(std::string_view) const noexcept override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] bool
+    parseStartGameEnvironment(std::string_view, StartGameEnvironmentValues&) const noexcept override {
+        return false;
+    }
+
+    [[nodiscard]] std::optional<AddPlayerHeader> parseAddPlayerHeader(std::string_view) const noexcept override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::string encodeMinimalAddPlayer(MinimalAddPlayerSpec const&) const override { return {}; }
+
+    [[nodiscard]] std::vector<PlayerListEntrySummary> parsePlayerListEntries(std::string_view) const noexcept override {
+        return {};
+    }
+
+    [[nodiscard]] std::optional<std::string> remapPlayerListFirstEntry(
+        std::string_view,
+        std::optional<int64_t>,
+        std::optional<std::array<uint8_t, 16>>,
+        int64_t,
+        std::array<uint8_t, 16> const&
+    ) const override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::string encodeMovePlayer(MovePlayerSpec const&) const override { return {}; }
+
+    [[nodiscard]] std::string encodeMoveAbsoluteActor(MoveAbsoluteActorSpec const&) const override { return {}; }
+
+    [[nodiscard]] bool
+    parseSubChunkPacketEntries(std::string_view, std::vector<SubChunkEntryData>& out) const override {
+        out.clear();
+        return false;
+    }
+
+    [[nodiscard]] std::optional<DecodedSubChunkRequest>
+    decodeSubChunkRequestPacket(std::string_view) const noexcept override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::string encodeSubChunkResponsePacket(
+        int32_t,
+        int32_t,
+        int32_t,
+        int32_t,
+        std::span<SubChunkRequestOffset const>,
+        std::unordered_map<SubChunkCoord, SubChunkEntryData, SubChunkCoordHash> const&,
+        std::size_t* outMatchedCount,
+        std::size_t* outAllAirCount
+    ) const override {
+        if (outMatchedCount) *outMatchedCount = 0;
+        if (outAllAirCount) *outAllAirCount = 0;
+        return {};
+    }
+
+    [[nodiscard]] EncodedPersistentChunkPackets
+    encodePersistentChunkPackets(core::format::PersistentChunkColumn const&) const override {
+        return {};
+    }
+
+    [[nodiscard]] std::optional<int32_t> extractPacketDimension(uint16_t, std::string_view) const noexcept override {
+        return std::nullopt;
+    }
+};
+
+std::atomic<IPacketCodec*> gPacketCodec{nullptr};
+
+} // namespace
+
+void setPacketCodec(IPacketCodec* codec) noexcept { gPacketCodec.store(codec, std::memory_order_release); }
+
+IPacketCodec* tryPacketCodec() noexcept { return gPacketCodec.load(std::memory_order_acquire); }
+
+IPacketCodec& packetCodec() {
+    if (auto* codec = tryPacketCodec()) {
+        return *codec;
+    }
+    static DefaultFallbackPacketCodec fallback;
+    return fallback;
+}
+
+} // namespace playback::ports

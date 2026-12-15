@@ -1,0 +1,47 @@
+#pragma once
+
+#include "playback/ports/PacketCodec.h"
+
+namespace playback::testing {
+
+class FakePacketCodec final : public ports::IPacketCodec {
+public:
+    [[nodiscard]] std::optional<ports::StartGameIdentity>
+    parseStartGameIdentity(std::string_view payload) const noexcept override;
+    [[nodiscard]] bool
+    parseStartGameEnvironment(std::string_view payload, ports::StartGameEnvironmentValues& out) const noexcept override;
+    [[nodiscard]] std::optional<ports::AddPlayerHeader>
+                              parseAddPlayerHeader(std::string_view payload) const noexcept override;
+    [[nodiscard]] std::string encodeMinimalAddPlayer(ports::MinimalAddPlayerSpec const& spec) const override;
+    [[nodiscard]] std::vector<ports::PlayerListEntrySummary>
+                                             parsePlayerListEntries(std::string_view payload) const noexcept override;
+    [[nodiscard]] std::optional<std::string> remapPlayerListFirstEntry(
+        std::string_view                       payload,
+        std::optional<int64_t>                 matchUniqueId,
+        std::optional<std::array<uint8_t, 16>> matchUuid,
+        int64_t                                targetUniqueId,
+        std::array<uint8_t, 16> const&         targetUuid
+    ) const override;
+    [[nodiscard]] std::string encodeMovePlayer(ports::MovePlayerSpec const& spec) const override;
+    [[nodiscard]] std::string encodeMoveAbsoluteActor(ports::MoveAbsoluteActorSpec const& spec) const override;
+    [[nodiscard]] bool
+    parseSubChunkPacketEntries(std::string_view payload, std::vector<ports::SubChunkEntryData>& out) const override;
+    [[nodiscard]] std::optional<ports::DecodedSubChunkRequest>
+                              decodeSubChunkRequestPacket(std::string_view payload) const noexcept override;
+    [[nodiscard]] std::string encodeSubChunkResponsePacket(
+        int32_t                                                                                             dimension,
+        int32_t                                                                                             centerX,
+        int32_t                                                                                             centerY,
+        int32_t                                                                                             centerZ,
+        std::span<ports::SubChunkRequestOffset const>                                                       offsets,
+        std::unordered_map<ports::SubChunkCoord, ports::SubChunkEntryData, ports::SubChunkCoordHash> const& index,
+        std::size_t* outMatchedCount = nullptr,
+        std::size_t* outAllAirCount  = nullptr
+    ) const override;
+    [[nodiscard]] ports::EncodedPersistentChunkPackets
+    encodePersistentChunkPackets(core::format::PersistentChunkColumn const& col) const override;
+    [[nodiscard]] std::optional<int32_t>
+    extractPacketDimension(uint16_t packetId, std::string_view payload) const noexcept override;
+};
+
+} // namespace playback::testing

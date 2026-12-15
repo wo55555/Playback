@@ -404,6 +404,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/platform/io/LibzipArchive.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/io/StbImageCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/PlatformHost.cpp"
+    "${PLAYBACK_ROOT}/src/playback/ports/PacketCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/AudioFileDecoder.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/GameAudioGainStage.cpp"
     "${PLAYBACK_ROOT}/src/playback/ports/PcmAudioOutput.cpp"
@@ -740,6 +741,7 @@ set(PLAYBACK_INTEGRATION_TEST_SOURCES
 if(PLAYBACK_BUILD_TESTS)
     add_executable(playback_android_unit_tests
         "${PLAYBACK_ROOT}/tests/testing/test_main.cpp"
+        "${PLAYBACK_ROOT}/tests/testing/FakePacketCodec.cpp"
         "${PLAYBACK_ROOT}/tests/testing/playback_archive_writer.cpp"
         ${PLAYBACK_UNIT_TEST_SOURCES}
         "${PLAYBACK_ROOT}/tests/platform/android/entity_component_probe_test.cpp"
@@ -761,6 +763,7 @@ if(PLAYBACK_BUILD_TESTS)
 
     add_executable(playback_android_integration_tests
         "${PLAYBACK_ROOT}/tests/testing/test_main.cpp"
+        "${PLAYBACK_ROOT}/tests/testing/FakePacketCodec.cpp"
         "${PLAYBACK_ROOT}/tests/testing/playback_archive_writer.cpp"
         ${PLAYBACK_INTEGRATION_TEST_SOURCES}
     )

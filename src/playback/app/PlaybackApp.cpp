@@ -22,6 +22,7 @@
 #include "playback/ports/GameAudioGainStage.h"
 #include "playback/ports/IRecordingSession.h"
 #include "playback/ports/IReplaySession.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/ports/PcmAudioOutput.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ProcessIdentity.h"
@@ -104,9 +105,15 @@ void registerPlatformPorts(platform::PlatformBundle const& bundle) {
     if (bundle.gameAudioGainStage && ports::tryGameAudioGainStage() != bundle.gameAudioGainStage.get()) {
         ports::setGameAudioGainStage(bundle.gameAudioGainStage.get());
     }
+    if (bundle.packetCodec && ports::tryPacketCodec() != bundle.packetCodec.get()) {
+        ports::setPacketCodec(bundle.packetCodec.get());
+    }
 }
 
 void unregisterPlatformPorts(platform::PlatformBundle const& bundle) {
+    if (bundle.packetCodec && ports::tryPacketCodec() == bundle.packetCodec.get()) {
+        ports::setPacketCodec(nullptr);
+    }
     if (bundle.gameAudioGainStage && ports::tryGameAudioGainStage() == bundle.gameAudioGainStage.get()) {
         ports::setGameAudioGainStage(nullptr);
     }

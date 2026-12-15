@@ -2,6 +2,7 @@
 
 #include "playback/ports/GameAudioGainStage.h"
 #include "playback/ports/IReplaySession.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/ports/PcmAudioOutput.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ProcessIdentity.h"
@@ -22,6 +23,7 @@ struct PlatformBundle {
     std::unique_ptr<ports::IProcessIdentity>                processIdentity;
     std::unique_ptr<ports::IPcmAudioOutput>                 pcmAudioOutput;
     std::unique_ptr<ports::IGameAudioGainStage>             gameAudioGainStage;
+    std::unique_ptr<ports::IPacketCodec>                    packetCodec;
     std::function<std::unique_ptr<ports::IReplaySession>()> createReplaySession;
 };
 
