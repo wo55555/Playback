@@ -37,6 +37,7 @@ void ReplayWorldLifecycle::clearActiveWorldLocked() noexcept {
     mActiveLevelId.clear();
     mActiveLevelName.clear();
     mActiveWorldDir.clear();
+    mActiveSpec = {};
     mHasLaunchedReplayWorld.store(false, std::memory_order_release);
     mLaunchResult.reset();
 }
@@ -88,17 +89,10 @@ ReplayWorldLifecycle::beginReplayWorld(ports::IGameRuntime& runtime, ReplayWorld
 
     if (caps.worldLaunch && !worldsRoot.empty()) {
         std::string const newWorldId = createReplayWorldId();
-        std::string       worldErr;
-        if (!createReplayWorldDirectory(worldsRoot, newWorldId, spec, worldErr)) {
-            ports::logError("ReplayWorldLifecycle: failed to create replay world: {}", worldErr);
-            return {
-                false,
-                false,
-                worldErr.empty() ? std::string("failed to create replay world") : std::move(worldErr),
-            };
+        ReplayWorldSpec   launchSpec = spec;
+        if (launchSpec.levelName.empty()) {
+            launchSpec.levelName = "Playback Replay";
         }
-
-        std::string const launchLevelName = spec.levelName.empty() ? std::string("Playback Replay") : spec.levelName;
         bool              pendingLeaveExistingWorld = false;
         bool              pendingLaunchWorld        = false;
         std::shared_ptr<LaunchResult> launchResult;
@@ -107,7 +101,6 @@ ReplayWorldLifecycle::beginReplayWorld(ports::IGameRuntime& runtime, ReplayWorld
         {
             std::lock_guard lock(mMutex);
             if (isTransitioning()) {
-                removeWorldDirIfPresent(worldsRoot / util::utf8ToPath(newWorldId));
                 return {false, false, "replay world transition already in progress"};
             }
 
@@ -131,7 +124,8 @@ ReplayWorldLifecycle::beginReplayWorld(ports::IGameRuntime& runtime, ReplayWorld
             }
 
             mActiveLevelId   = newWorldId;
-            mActiveLevelName = launchLevelName;
+            mActiveLevelName = launchSpec.levelName;
+            mActiveSpec      = launchSpec;
             mActiveWorldDir  = worldsRoot / util::utf8ToPath(newWorldId);
             mHasLaunchedReplayWorld.store(true, std::memory_order_release);
             resetTimersLocked();
@@ -158,7 +152,7 @@ ReplayWorldLifecycle::beginReplayWorld(ports::IGameRuntime& runtime, ReplayWorld
         if (pendingLaunchWorld) {
             runtime.launchWorldAsync(
                 newWorldId,
-                launchLevelName,
+                launchSpec,
                 [result = std::move(launchResult)](bool ok, std::string error) {
                     if (!result) {
                         return;
@@ -286,7 +280,7 @@ ReplayWorldLifecycle::TickOutcome ReplayWorldLifecycle::tick(ports::IGameRuntime
     bool                          shouldCallDeleteAsync      = false;
     std::string                   deleteAsyncWorldId;
     std::string                   launchWorldId;
-    std::string                   launchLevelName;
+    ReplayWorldSpec               launchSpec;
     std::shared_ptr<LaunchResult> newLaunchResult;
     bool                          checkFallbackRemoveAll = false;
     std::filesystem::path         fallbackRemoveDir;
@@ -315,7 +309,7 @@ ReplayWorldLifecycle::TickOutcome ReplayWorldLifecycle::tick(ports::IGameRuntime
                     shouldLaunchWorld        = true;
                     shouldArmReplayIsolation = true;
                     launchWorldId            = mActiveLevelId;
-                    launchLevelName          = mActiveLevelName;
+                    launchSpec               = mActiveSpec;
                 }
             } else {
                 mLeaveSettleSec = 0.0f;
@@ -564,7 +558,7 @@ ReplayWorldLifecycle::TickOutcome ReplayWorldLifecycle::tick(ports::IGameRuntime
     if (shouldLaunchWorld && !launchWorldId.empty()) {
         runtime.launchWorldAsync(
             launchWorldId,
-            launchLevelName,
+            launchSpec,
             [result = std::move(newLaunchResult)](bool ok, std::string error) {
                 if (!result) {
                     return;

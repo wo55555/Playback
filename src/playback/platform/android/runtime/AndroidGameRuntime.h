@@ -2,6 +2,7 @@
 
 #include "playback/core/camera/CameraProjectionQueue.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
+#include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/replay/SeekFreezeController.h"
 #include "playback/core/runtime/OfflineTickGate.h"
 #include "playback/core/ui/RecordingHudModel.h"
@@ -239,10 +240,11 @@ public:
     [[nodiscard]] uint32_t applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch);
     [[nodiscard]] bool     applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry);
 
+    using LaunchWorldCallback = ports::IGameRuntime::LaunchWorldCallback;
     void launchReplayWorldAsync(
-        std::string                                     levelId,
-        std::string                                     levelName,
-        std::function<void(bool ok, std::string error)> onResult
+        std::string                   levelId,
+        core::replay::ReplayWorldSpec spec,
+        LaunchWorldCallback           onResult
     );
     void requestLeaveGameAsync();
     void

@@ -254,12 +254,11 @@ bool AndroidGameRuntimePort::isDimensionTransitionScreenVisible() const noexcept
 void AndroidGameRuntimePort::setHudHidden(bool hidden) { visuals::setHudHiddenForExport(hidden); }
 
 void AndroidGameRuntimePort::launchWorldAsync(
-    std::string         levelId,
-    std::string         levelName,
-    LaunchWorldCallback onResult
+    std::string                   levelId,
+    core::replay::ReplayWorldSpec spec,
+    LaunchWorldCallback           onResult
 ) {
-    AndroidGameRuntime::instance()
-        .launchReplayWorldAsync(std::move(levelId), std::move(levelName), std::move(onResult));
+    AndroidGameRuntime::instance().launchReplayWorldAsync(std::move(levelId), std::move(spec), std::move(onResult));
 }
 
 void AndroidGameRuntimePort::requestLeaveWorldAsync() { AndroidGameRuntime::instance().requestLeaveGameAsync(); }

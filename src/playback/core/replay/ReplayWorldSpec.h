@@ -25,17 +25,6 @@ struct ReplayWorldSpec {
 [[nodiscard]] bool             isReplayWorldId(std::string_view levelId) noexcept;
 [[nodiscard]] std::string      createReplayWorldId();
 
-// Builds complete Bedrock level.dat binary blob (8-byte LE header [version=10, payloadSize] + LE NBT root compound).
-[[nodiscard]] std::vector<uint8_t> buildReplayLevelDatBytes(ReplayWorldSpec const& spec);
-
-// Creates <worldsRoot>/<levelId>/ containing level.dat, level.dat_old, levelname.txt, and empty db/ directory.
-[[nodiscard]] bool createReplayWorldDirectory(
-    std::filesystem::path const& worldsRoot,
-    std::string const&           levelId,
-    ReplayWorldSpec const&       spec,
-    std::string&                 outError
-);
-
 // Lists existing directories in worldsRoot whose filename matches isReplayWorldId(...),
 // excluding activeLevelId if non-empty.
 [[nodiscard]] std::vector<std::string>

@@ -80,6 +80,7 @@ private:
     std::string           mActiveLevelId;
     std::string           mActiveLevelName;
     std::filesystem::path mActiveWorldDir;
+    ReplayWorldSpec       mActiveSpec{};
     std::string           mPendingDeleteWorldId;
     std::filesystem::path mPendingDeleteWorldDir;
 

@@ -3,6 +3,7 @@
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
+#include "playback/core/replay/ReplayWorldSpec.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -116,7 +117,7 @@ public:
     virtual void setHudHidden(bool hidden)                                                         = 0;
 
     // Replay world lifecycle
-    virtual void launchWorldAsync(std::string levelId, std::string levelName, LaunchWorldCallback onResult) = 0;
+    virtual void launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) = 0;
     virtual void requestLeaveWorldAsync()                                                                   = 0;
     virtual void deleteWorldAsync(std::string levelId, std::filesystem::path worldsRoot)                    = 0;
 

@@ -79,6 +79,16 @@ struct AndroidPacketAnchors {
     int32_t startGamePlayerGameTypeOff       = -1;
     int32_t startGamePosOff                  = -1;
     int32_t startGameRotOff                  = -1;
+    int32_t levelSettingsSeedOff                      = -1;
+    int32_t levelSettingsGameTypeOff                  = -1;
+    int32_t levelSettingsForceGameTypeOff             = -1;
+    int32_t levelSettingsGeneratorOff                 = -1;
+    int32_t levelSettingsImmutableWorldOff            = -1;
+    int32_t levelSettingsMultiplayerIntentOff         = -1;
+    int32_t levelSettingsLanBroadcastIntentOff        = -1;
+    int32_t levelSettingsDaylightCycleOff             = -1;
+    int32_t levelSettingsDisablePlayerInteractionsOff = -1;
+    int32_t levelSettingsDefaultSpawnOff              = -1;
     int32_t levelSettingsDayCycleStopTimeOff = -1;
     int32_t levelSettingsRainLevelOff        = -1;
     int32_t levelSettingsLightningLevelOff   = -1;
@@ -249,6 +259,29 @@ struct AndroidPacketAnchors {
             moveActorAbsRotXOff,
             moveActorAbsRotYOff,
             moveActorAbsRotHeadYOff
+        );
+    }
+
+    [[nodiscard]] inline bool hasLevelSettingsLaunchLayout() const noexcept {
+        return allResolved(
+            levelSettingsSeedOff,
+            levelSettingsGameTypeOff,
+            levelSettingsForceGameTypeOff,
+            levelSettingsGeneratorOff,
+            levelSettingsImmutableWorldOff,
+            levelSettingsMultiplayerIntentOff,
+            levelSettingsLanBroadcastIntentOff,
+            levelSettingsDaylightCycleOff,
+            levelSettingsDisablePlayerInteractionsOff,
+            levelSettingsDefaultSpawnOff,
+            levelSettingsDayCycleStopTimeOff,
+            levelSettingsGameRulesOff,
+            gameRulesVecOff,
+            gameRuleStride,
+            gameRuleEnabledOff,
+            gameRuleTypeOff,
+            gameRuleValueOff,
+            gameRuleNameOff
         );
     }
 

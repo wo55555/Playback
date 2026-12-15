@@ -11072,7 +11072,7 @@ bool AndroidGameAnchors::hasWorldLaunchHooks() const noexcept {
     return mcpeFound && mscTickVa != 0 && mscScreenModelOff >= 0 && msmStartLocalServerAsyncVa != 0
         && levelSettingsDefaultCtorVa != 0 && levelSettingsDtorVa != 0 && ciRequestLeaveGameAsyncVa != 0
         && ciIsLeaveGameDoneVa != 0 && mgGetLevelListCacheVa != 0 && mgGetServerInstanceVa != 0 && mgIsInServerVa != 0
-        && llcDeleteLevelSlot >= 0 && llcGetBasePathSlot >= 0;
+        && llcDeleteLevelSlot >= 0 && llcGetBasePathSlot >= 0 && packets.hasLevelSettingsLaunchLayout();
 }
 
 bool AndroidGameAnchors::hasWorldTimeHooks() const noexcept {
@@ -11204,6 +11204,17 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"phase1PacketLayouts\": " << (hasPhase1PacketLayouts() ? "true" : "false") << ",\n";
     os << "  \"phase2PacketLayouts\": " << (hasPhase2PacketLayouts() ? "true" : "false") << ",\n";
     os << "  \"hasWorldLaunchHooks\": " << (hasWorldLaunchHooks() ? "true" : "false") << ",\n";
+    os << "  \"levelSettingsLaunchLayout\": " << (packets.hasLevelSettingsLaunchLayout() ? "true" : "false") << ",\n";
+    os << "  \"levelSettingsSeedOff\": " << packets.levelSettingsSeedOff << ",\n";
+    os << "  \"levelSettingsGameTypeOff\": " << packets.levelSettingsGameTypeOff << ",\n";
+    os << "  \"levelSettingsForceGameTypeOff\": " << packets.levelSettingsForceGameTypeOff << ",\n";
+    os << "  \"levelSettingsGeneratorOff\": " << packets.levelSettingsGeneratorOff << ",\n";
+    os << "  \"levelSettingsImmutableWorldOff\": " << packets.levelSettingsImmutableWorldOff << ",\n";
+    os << "  \"levelSettingsMultiplayerIntentOff\": " << packets.levelSettingsMultiplayerIntentOff << ",\n";
+    os << "  \"levelSettingsLanBroadcastIntentOff\": " << packets.levelSettingsLanBroadcastIntentOff << ",\n";
+    os << "  \"levelSettingsDaylightCycleOff\": " << packets.levelSettingsDaylightCycleOff << ",\n";
+    os << "  \"levelSettingsDisablePlayerInteractionsOff\": " << packets.levelSettingsDisablePlayerInteractionsOff << ",\n";
+    os << "  \"levelSettingsDefaultSpawnOff\": " << packets.levelSettingsDefaultSpawnOff << ",\n";
     os << "  \"hasWorldTimeHooks\": " << (hasWorldTimeHooks() ? "true" : "false") << ",\n";
     os << "  \"hasLocalDimensionHooks\": " << (hasLocalDimensionHooks() ? "true" : "false") << ",\n";
     os << "  \"hasDimensionTransitionScreenHooks\": " << (hasDimensionTransitionScreenHooks() ? "true" : "false")
@@ -11567,14 +11578,18 @@ std::string AndroidGameAnchors::toJson() const {
 }
 
 std::string AndroidGameAnchors::summaryString() const {
-    char buf[768];
+    char buf[1280];
     std::snprintf(
         buf,
         sizeof(buf),
         "mcpe=%s line=%s build=%s ms=%.1f coreCam=%d pkt=%d world=%d errs=%zu "
         "[CI=%d Lv=%d LP=%d Opt=%s] [tick=%d glr=%d lrcPos=0x%x simTimer=0x%x(inl=%d) nec(mp=%d,lcp=%d)] "
         "[mscOff=0x%x igssOff=0x%x mg(llc=%d,si=%d,iis=%d) llc(del=%d,has=%d,bp=%d) pkt(w=%d,r=%d/%d,h=0x%x)] "
-        "phase1PacketLayouts=%d phase2PacketLayouts=%d",
+        "phase1PacketLayouts=%d phase2PacketLayouts=%d levelSettingsLaunchLayout=%d "
+        "levelSettingsSeedOff=%d levelSettingsGameTypeOff=%d levelSettingsForceGameTypeOff=%d "
+        "levelSettingsGeneratorOff=%d levelSettingsImmutableWorldOff=%d levelSettingsMultiplayerIntentOff=%d "
+        "levelSettingsLanBroadcastIntentOff=%d levelSettingsDaylightCycleOff=%d "
+        "levelSettingsDisablePlayerInteractionsOff=%d levelSettingsDefaultSpawnOff=%d",
         mcpeFound ? "1" : "0",
         majorLine.c_str(),
         buildIdHex.empty() ? "none" : buildIdHex.substr(0, std::min<size_t>(12u, buildIdHex.size())).c_str(),
@@ -11607,7 +11622,18 @@ std::string AndroidGameAnchors::summaryString() const {
         packetReadImplSlot,
         static_cast<unsigned int>(std::max(0, packetHandlerOff)),
         hasPhase1PacketLayouts() ? 1 : 0,
-        hasPhase2PacketLayouts() ? 1 : 0
+        hasPhase2PacketLayouts() ? 1 : 0,
+        packets.hasLevelSettingsLaunchLayout() ? 1 : 0,
+        packets.levelSettingsSeedOff,
+        packets.levelSettingsGameTypeOff,
+        packets.levelSettingsForceGameTypeOff,
+        packets.levelSettingsGeneratorOff,
+        packets.levelSettingsImmutableWorldOff,
+        packets.levelSettingsMultiplayerIntentOff,
+        packets.levelSettingsLanBroadcastIntentOff,
+        packets.levelSettingsDaylightCycleOff,
+        packets.levelSettingsDisablePlayerInteractionsOff,
+        packets.levelSettingsDefaultSpawnOff
     );
     return std::string(buf);
 }

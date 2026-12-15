@@ -2260,10 +2260,78 @@ std::filesystem::path AndroidGameRuntime::worldsRootPath() const {
     return "/storage/emulated/0/Android/data/com.mojang.minecraftpe/files/games/com.mojang/minecraftWorlds";
 }
 
+namespace {
+
+bool isReplayCycleRule(std::string_view name) noexcept {
+    auto matches = [name](std::string_view lower) {
+        return std::equal(name.begin(), name.end(), lower.begin(), lower.end(), [](char ch, char expected) {
+            return (ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch) == expected;
+        });
+    };
+    return matches("dodaylightcycle") || matches("doweathercycle");
+}
+
+template <size_t N>
+bool configureReplaySettings(
+    uint8_t (&settingsBuf)[N],
+    AndroidGameAnchors const&            a,
+    core::replay::ReplayWorldSpec const& spec
+) noexcept {
+    auto const& p = a.packets;
+    auto put = [&](int32_t off, auto const& value) {
+        if (off < 0 || static_cast<size_t>(off) + sizeof(value) > sizeof(settingsBuf)) return false;
+        writeField(settingsBuf, off, value);
+        return true;
+    };
+    int32_t const spawn[3]{spec.spawnX, spec.spawnY, spec.spawnZ};
+    if (!put(p.levelSettingsSeedOff, spec.randomSeed)
+        || !put(p.levelSettingsGameTypeOff, int32_t{6}) // Spectator
+        || !put(p.levelSettingsForceGameTypeOff, uint8_t{1})
+        || !put(p.levelSettingsGeneratorOff, int32_t{spec.useVoidGenerator ? 5 : 2}) // Void or Flat
+        || !put(p.levelSettingsDayCycleStopTimeOff, static_cast<int32_t>(spec.timeOfDay))
+        || !put(p.levelSettingsImmutableWorldOff, uint8_t{1})
+        || !put(p.levelSettingsMultiplayerIntentOff, uint8_t{0})
+        || !put(p.levelSettingsLanBroadcastIntentOff, uint8_t{0})
+        || !put(p.levelSettingsDaylightCycleOff, uint8_t{2}) // LockTime
+        || !put(p.levelSettingsDisablePlayerInteractionsOff, uint8_t{1})
+        || !put(p.levelSettingsDefaultSpawnOff, spawn)) {
+        return false;
+    }
+
+    if (p.levelSettingsGameRulesOff < 0 || p.gameRulesVecOff < 0 || p.gameRuleStride <= 0
+        || static_cast<size_t>(p.levelSettingsGameRulesOff) + p.gameRulesVecOff + 2 * sizeof(uintptr_t)
+               > sizeof(settingsBuf)) {
+        return false;
+    }
+    auto* const gameRulesPtr = settingsBuf + p.levelSettingsGameRulesOff;
+    auto* const vec          = gameRulesPtr + p.gameRulesVecOff;
+    auto const  begin        = readField<uintptr_t>(vec, 0);
+    auto const  end          = readField<uintptr_t>(vec, sizeof(uintptr_t));
+    auto const  stride       = static_cast<size_t>(p.gameRuleStride);
+    auto fits = [stride](int32_t off, size_t size) { return off >= 0 && static_cast<size_t>(off) + size <= stride; };
+    if (!isSaneAddr(begin) || end < begin || (end - begin) % stride != 0 || (end - begin) / stride > 256
+        || !fits(p.gameRuleNameOff, sizeof(McLibcxxString)) || !fits(p.gameRuleTypeOff, sizeof(uint8_t))
+        || !fits(p.gameRuleValueOff, sizeof(uint8_t)) || !fits(p.gameRuleEnabledOff, sizeof(uint8_t))) {
+        return false;
+    }
+    for (auto addr = begin; addr < end; addr += stride) {
+        auto* rule = reinterpret_cast<uint8_t*>(addr);
+        if (readField<uint8_t>(rule, p.gameRuleTypeOff) != 1
+            || !isReplayCycleRule(viewMcLibcxxString(rule + p.gameRuleNameOff))) {
+            continue;
+        }
+        writeField(rule, p.gameRuleValueOff, uint8_t{0});
+        writeField(rule, p.gameRuleEnabledOff, uint8_t{1});
+    }
+    return true;
+}
+
+} // namespace
+
 void AndroidGameRuntime::launchReplayWorldAsync(
-    std::string                                     levelId,
-    std::string                                     levelName,
-    std::function<void(bool ok, std::string error)> onResult
+    std::string                   levelId,
+    core::replay::ReplayWorldSpec spec,
+    LaunchWorldCallback           onResult
 ) {
     if (mStopping.load(std::memory_order_acquire) || !mUpdateHooked.load(std::memory_order_acquire)) {
         if (onResult) {
@@ -2273,9 +2341,9 @@ void AndroidGameRuntime::launchReplayWorldAsync(
     }
 
     enqueueGameTask([this,
-                     levelId   = std::move(levelId),
-                     levelName = std::move(levelName),
-                     onResult  = std::move(onResult)](void* ci) mutable {
+                     levelId  = std::move(levelId),
+                     spec     = std::move(spec),
+                     onResult = std::move(onResult)](void* ci) mutable {
         auto finish = [&](bool ok, std::string error) {
             if (onResult) {
                 onResult(ok, std::move(error));
@@ -2304,28 +2372,15 @@ void AndroidGameRuntime::launchReplayWorldAsync(
         }
 
         void* msm = mScreenModel.load(std::memory_order_acquire);
-        if (!isSanePtr(msm) || !isCodePtrInImage(a.msmStartLocalServerAsyncVa, a)
+        if (!isSanePtr(msm) || !a.hasWorldLaunchHooks() || !isCodePtrInImage(a.msmStartLocalServerAsyncVa, a)
             || !isCodePtrInImage(a.levelSettingsDefaultCtorVa, a) || !isCodePtrInImage(a.levelSettingsDtorVa, a)) {
             finish(false, "World launch anchors or ScreenModel unavailable");
             return;
         }
 
-        void* llc = getLevelListCachePtr(mg, a);
-        if (isSanePtr(llc) && a.llcRefreshLevelSlot >= 0) {
-            uintptr_t const llcVt = readField<uintptr_t>(llc, 0);
-            if (isSaneAddr(llcVt)) {
-                uintptr_t const refreshFn =
-                    readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(llcVt)), a.llcRefreshLevelSlot * 8);
-                if (isCodePtrInImage(refreshFn, a)) {
-                    using LlcStrFn = void (*)(void* llc, std::string const&);
-                    reinterpret_cast<LlcStrFn>(stripTag(refreshFn))(llc, levelId);
-                }
-            }
-        }
-
         std::string sanitizedName;
         sanitizedName.reserve(22);
-        for (unsigned char ch : levelName) {
+        for (unsigned char ch : spec.levelName) {
             if (ch >= 0x20u && ch <= 0x7Eu) {
                 sanitizedName.push_back(static_cast<char>(ch));
                 if (sanitizedName.size() >= 22u) {
@@ -2351,6 +2406,11 @@ void AndroidGameRuntime::launchReplayWorldAsync(
         alignas(16) uint8_t settingsBuf[0x800]{};
         using CtorDtorFn = void (*)(void*);
         reinterpret_cast<CtorDtorFn>(stripTag(a.levelSettingsDefaultCtorVa))(settingsBuf);
+        if (!configureReplaySettings(settingsBuf, a, spec)) {
+            reinterpret_cast<CtorDtorFn>(stripTag(a.levelSettingsDtorVa))(settingsBuf);
+            finish(false, "Invalid LevelSettings layout or GameRules vector");
+            return;
+        }
 
         using MsmStartLocalServerFn =
             void (*)(void* msm, std::string const* levelId, McLibcxxString* levelNameInOut, void const* levelSettings);

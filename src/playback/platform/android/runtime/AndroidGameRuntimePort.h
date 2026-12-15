@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IWorldPicker.h"
 
@@ -66,7 +67,7 @@ public:
     [[nodiscard]] bool    isDimensionTransitionScreenVisible() const noexcept override;
     void setHudHidden(bool hidden) override;
 
-    void launchWorldAsync(std::string levelId, std::string levelName, LaunchWorldCallback onResult) override;
+    void launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) override;
     void requestLeaveWorldAsync() override;
     void deleteWorldAsync(std::string levelId, std::filesystem::path worldsRoot) override;
 

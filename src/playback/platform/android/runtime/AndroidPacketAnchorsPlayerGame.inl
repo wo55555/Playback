@@ -101,7 +101,8 @@ uintptr_t address(RuntimeImage const& img, uintptr_t pc) {
 
 // Cereal installs a reader/writer pair after the field label. Only accept a
 // transfer from the decoded value or a string assignment on a saved object.
-int callback(RuntimeImage const& img, uintptr_t ref, char kind) {
+int callback(RuntimeImage const& img, uintptr_t ref, char kind, bool allowSetter = false) {
+    if (!ref) return -1;
     auto end = std::min(img.funcBounds(ref).second, ref + 64 * 4);
     for (auto pc = ref; pc < end; pc += 4) {
         auto fn = address(img, pc);
@@ -122,19 +123,57 @@ int callback(RuntimeImage const& img, uintptr_t ref, char kind) {
                     return a.off;
                 if (pair) continue;
                 auto load = kind == 'S' ? decLdrSUimm(w) : kind == 'W' ? decLdrWUimm(w)
-                          : kind == 'X' ? decLdrXUimm(w) : decLdrQUimm(w);
+                          : kind == 'X' ? decLdrXUimm(w) : kind == 'B' ? decLdrbUimm(w) : decLdrQUimm(w);
                 if (load && load->rn == 0 && load->rt == a.reg && !load->off) return a.off;
             }
+        }
+        // Some readers pass the decoded scalar to a setter instead of storing it inline.
+        if (!allowSetter) continue;
+        auto [ins, count] = img.getInsns(fn, img.funcSize(fn) / 4);
+        for (size_t i = 0; i < count; ++i) {
+            auto call = decBBl(ins[i], fn + i * 4);
+            if (!call || !call->isBl) continue;
+            auto w = word(img, img.resolveCallTarget(call->target));
+            auto store = kind == 'X' ? decStrXUimm(w) : kind == 'W' ? decStrWUimm(w) : decStrbUimm(w);
+            if (store && store->rn == 0 && store->rt == 1) return store->off;
         }
     }
     return -1;
 }
 
+void launchCtorFields(RuntimeImage const& img, AndroidGameAnchors& out) {
+    auto& p = out.packets;
+    if (out.levelSettingsDefaultCtorVa) {
+        int force = -1;
+        for (auto a : fields(img, out.levelSettingsDefaultCtorVa, 0)) {
+            if (a.kind == 'B' && a.reg == 31 && decStrbUimm(word(img, a.pc)) && p.levelSettingsGameTypeOff >= 0
+                && a.off > p.levelSettingsGameTypeOff && a.off < p.levelSettingsGeneratorOff)
+                force = a.off;
+            if (a.kind == 'W' && a.off == p.levelSettingsGeneratorOff && decStrWUimm(word(img, a.pc)))
+                p.levelSettingsForceGameTypeOff = force;
+
+            // The upper byte of the zeroed flag pair can also be cleared separately.
+            if (a.reg != 31 || p.levelSettingsDayCycleStopTimeOff < 0 || a.off <= p.levelSettingsDayCycleStopTimeOff)
+                continue;
+            if (a.kind == 'H' && a.off + 1 == p.levelSettingsRainLevelOff - 3)
+                p.levelSettingsImmutableWorldOff = a.off + 1;
+            if (a.kind == 'B' && a.off == p.levelSettingsRainLevelOff - 3)
+                p.levelSettingsImmutableWorldOff = a.off;
+        }
+    }
+    if (!out.levelSettingsFromLevelDataCtorVa || p.levelSettingsLanBroadcastIntentOff < 0) return;
+    for (auto a : fields(img, out.levelSettingsFromLevelDataCtorVa, 0)) {
+        if (a.kind == 'B' && a.reg != 31 && decStrbUimm(word(img, a.pc)) && a.off > p.levelSettingsLanBroadcastIntentOff
+            && a.off + 1 == p.levelSettingsDisablePlayerInteractionsOff)
+            p.levelSettingsDaylightCycleOff = a.off;
+    }
+}
+
 void rules(RuntimeImage const& img, AndroidGameAnchors& out, uintptr_t vt, uintptr_t registration) {
     auto& p = out.packets;
     if (!vt || !registration) return;
-    auto installs = [&](uintptr_t fn) {
-        for (auto a : fields(img, fn, 0)) {
+    auto installs = [&](uintptr_t fn, Fields const& accesses) {
+        for (auto a : accesses) {
             if (a.kind != 'X') continue;
             for (int i = 1; i <= 32 && a.pc >= fn + i * 4; ++i) {
                 auto pc = a.pc - i * 4;
@@ -144,14 +183,24 @@ void rules(RuntimeImage const& img, AndroidGameAnchors& out, uintptr_t vt, uintp
         return -1;
     };
     auto ctor = out.levelSettingsDefaultCtorVa;
-    p.levelSettingsGameRulesOff = installs(ctor);
-    for (auto a : fields(img, ctor, 0)) {
+    // Unwind cleanup after RET calls the destructor, which installs the same
+    // vtable but uses a saved base whose writeback bias was reset at RET.
+    auto [ctorIns, ctorCount] = img.getInsns(ctor, img.funcSize(ctor) / 4);
+    size_t end = 0;
+    while (end < ctorCount && ctorIns[end] != kInsnRet) ++end;
+    auto ctorEnd = ctor + end * 4;
+    auto accesses = fields(img, ctor, 0);
+    std::erase_if(accesses, [&](Access const& a) { return a.pc >= ctorEnd; });
+    p.levelSettingsGameRulesOff = installs(ctor, accesses);
+    for (auto a : accesses) {
         if (a.kind != 'a' || a.reg != 0 || a.off <= 0) continue;
         for (int i = 1; i <= 6; ++i) {
             auto pc = a.pc + i * 4;
+            if (pc >= ctorEnd) break;
             auto b = decBBl(word(img, pc), pc);
             if (!b || !b->isBl) continue;
-            if (installs(img.resolveCallTarget(b->target)) == 0) p.levelSettingsGameRulesOff = a.off;
+            auto target = img.resolveCallTarget(b->target);
+            if (installs(target, fields(img, target, 0)) == 0) p.levelSettingsGameRulesOff = a.off;
             break;
         }
     }
@@ -222,10 +271,17 @@ void rules(RuntimeImage const& img, AndroidGameAnchors& out, uintptr_t vt, uintp
 void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAnchors& out) {
     using namespace playerGame;
     auto& p = out.packets;
+    enum LaunchLabel {
+        Seed = 12, GameType, Generator, Spawn, Multiplayer, Lan, DisableInteractions,
+        LegacyMultiplayer, LegacyLan, LegacyDisableInteractions
+    };
     std::vector<std::string_view> const names{
         "15StartGamePacket", "15AddPlayerPacket", "16PlayerListPacket", "9GameRules",
         "Day Cycle Stop Time", "Rain Level", "Lightning Level", "doDayLightCycle", "doWeatherCycle",
-        "UUID", "Actor Unique ID", "Player Name"
+        "UUID", "Actor Unique ID", "Player Name",
+        "Seed", "Game Type", "Generator Type", "Default Spawn Block Position", "Multiplayer Game Intent",
+        "LAN Broadcast Intent", "Disable Player Interactions", "Was Multiplayer intended to be enabled?",
+        "Was LAN broadcasting intended to be enabled?", "DisablePlayerInteractions ?"
     };
     auto cache = img.findRodataCstrExactBatch(names);
     auto table = [&](int i) {
@@ -240,7 +296,7 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
     for (size_t i = 4; i < names.size(); ++i)
         for (auto va : cache[names[i]]) targets.push_back(va);
     auto xrefs = img.findAdrpAddXrefsBatch(targets);
-    std::array<std::vector<uintptr_t>, 12> refs;
+    std::vector<std::vector<uintptr_t>> refs(names.size());
     for (size_t i = 4; i < names.size(); ++i)
         for (auto va : cache[names[i]]) for (auto pc : xrefs[va]) refs[i].push_back(pc);
     auto related = [&](uintptr_t pc, int label) -> uintptr_t {
@@ -255,16 +311,36 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
     for (auto ref : refs[4]) {
         auto rain = related(ref, 5), lightning = related(ref, 6);
         if (!rain || !lightning) continue;
+        auto lsFn = img.funcBounds(ref).first;
+        auto spawn = related(ref, Spawn), disable = related(ref, DisableInteractions);
         int day = callback(img, ref, 'W'), r = callback(img, rain, 'S'), l = callback(img, lightning, 'S');
-        if (day < 0 || r < 0 || l < 0) {
+        if (spawn && disable && day >= 0 && r > day && l == r + 4) {
+            p.levelSettingsSeedOff = callback(img, related(ref, Seed), 'X', true);
+            p.levelSettingsGameTypeOff = callback(img, related(ref, GameType), 'W');
+            p.levelSettingsGeneratorOff = callback(img, related(ref, Generator), 'W');
+            p.levelSettingsDefaultSpawnOff = callback(img, spawn, 'X');
+            if (p.levelSettingsDefaultSpawnOff < 0) p.levelSettingsDefaultSpawnOff = callback(img, spawn, 'W');
+            p.levelSettingsMultiplayerIntentOff = callback(img, related(ref, Multiplayer), 'B');
+            p.levelSettingsLanBroadcastIntentOff = callback(img, related(ref, Lan), 'B');
+            p.levelSettingsDisablePlayerInteractionsOff = callback(img, disable, 'B');
+        } else {
+            // Preserve weather-only matches while looking for a complete launch schema or writer.
+            if (day >= 0 && r > day && l == r + 4) {
+                p.levelSettingsDayCycleStopTimeOff = day;
+                p.levelSettingsRainLevelOff = r;
+                p.levelSettingsLightningLevelOff = l;
+            }
+            day = -1;
             // BinaryStream labels and their scalar loads/stores share the same object.
-            auto direct = fields(img, img.funcBounds(ref).first);
-            auto nearest = [&](uintptr_t label, char kind, int base) {
+            auto direct = fields(img, lsFn, 0);
+            // All offsets are this-relative, including Seed read through X0 before the saved copy.
+            auto nearest = [&](uintptr_t label, char kind) {
+                if (!label) return -1;
                 uintptr_t distance = 32 * 4;
                 int off = -1;
                 for (auto a : direct) {
                     auto delta = a.pc > label ? a.pc - label : label - a.pc;
-                    if (a.kind == kind && a.base == base && delta < distance) {
+                    if (a.kind == kind && delta < distance) {
                         distance = delta;
                         off = a.off;
                     }
@@ -273,13 +349,41 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
             };
             for (auto a : direct) {
                 if ((a.kind != 'w' && a.kind != 'W') || a.base < 19 || a.base > 28) continue;
-                if (a.off != nearest(ref, a.kind, a.base)) continue;
+                if (a.off != nearest(ref, a.kind)) continue;
                 char scalar = a.kind == 'w' ? 's' : 'S';
-                int first = nearest(rain, scalar, a.base), second = nearest(lightning, scalar, a.base);
+                int first = nearest(rain, scalar), second = nearest(lightning, scalar);
                 if (first <= a.off || second != first + 4) continue;
+                if (a.kind == 'W') {
+                    p.levelSettingsDayCycleStopTimeOff = a.off;
+                    p.levelSettingsRainLevelOff = first;
+                    p.levelSettingsLightningLevelOff = second;
+                    continue;
+                }
                 day = a.off;
                 r = first;
                 l = second;
+                auto read = [&](int label, char kind) { return nearest(related(ref, label), kind); };
+                p.levelSettingsSeedOff = read(Seed, 'x');
+                p.levelSettingsGameTypeOff = read(GameType, 'w');
+                p.levelSettingsGeneratorOff = read(Generator, 'w');
+                p.levelSettingsMultiplayerIntentOff = read(LegacyMultiplayer, 'b');
+                p.levelSettingsLanBroadcastIntentOff = read(LegacyLan, 'b');
+                p.levelSettingsDisablePlayerInteractionsOff = read(LegacyDisableInteractions, 'b');
+                // BlockPos is serialized as three consecutive word reads before GameRules.
+                int start = -1, count = 0;
+                for (auto v : direct) {
+                    if (v.base != a.base || v.kind != 'w') continue;
+                    if (p.levelSettingsDisablePlayerInteractionsOff < 0 || v.off <= p.levelSettingsDisablePlayerInteractionsOff
+                        || v.off >= p.levelSettingsGameRulesOff) continue;
+                    if (!count || v.off != start + count * 4) {
+                        start = v.off;
+                        count = 0;
+                    }
+                    if (++count == 3) {
+                        p.levelSettingsDefaultSpawnOff = start;
+                        break;
+                    }
+                }
                 break;
             }
         }
@@ -290,6 +394,7 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
             break;
         }
     }
+    launchCtorFields(img, out);
     auto writers = [&](auto const& v) {
         std::set<uintptr_t> fns;
         for (int i : {int(out.packetWriteSlot), int(out.packetWriteWithModeSlot)})

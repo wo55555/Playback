@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/ports/IGameRuntime.h"
 
 #include <cstdint>
@@ -63,8 +64,10 @@ public:
     void setSimulationTimeScale(float speed) override { simulationTimeScale = speed; }
     void setHudHidden(bool hidden) override { hudHidden = hidden; }
 
-    void launchWorldAsync(std::string levelId, std::string levelName, LaunchWorldCallback onResult) override {
-        launchedWorlds.emplace_back(std::move(levelId), std::move(levelName));
+    void launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) override {
+        lastLaunchedLevelName = spec.levelName;
+        lastLaunchedSpec      = spec;
+        launchedWorlds.emplace_back(std::move(levelId), spec.levelName);
         if (onResult) {
             onResult(launchShouldSucceed, launchError);
         }
@@ -198,6 +201,8 @@ public:
     bool                                                       simulationPaused{false};
     float                                                      simulationTimeScale{1.0f};
     bool                                                       hudHidden{false};
+    std::string                                                lastLaunchedLevelName;
+    std::optional<core::replay::ReplayWorldSpec>               lastLaunchedSpec;
     std::vector<std::pair<std::string, std::string>>           launchedWorlds;
     int                                                        leaveWorldCalls{0};
     std::vector<std::pair<std::string, std::filesystem::path>> deletedWorlds;

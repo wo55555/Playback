@@ -44,7 +44,7 @@ public:
     void setSimulationTimeScale(float) override {}
     void setHudHidden(bool) override {}
 
-    void launchWorldAsync(std::string, std::string, LaunchWorldCallback) override {}
+    void launchWorldAsync(std::string, core::replay::ReplayWorldSpec, LaunchWorldCallback) override {}
     void requestLeaveWorldAsync() override {}
     void deleteWorldAsync(std::string, std::filesystem::path) override {}
 
@@ -82,8 +82,8 @@ public:
     void setSimulationTimeScale(float speed) override { base.setSimulationTimeScale(speed); }
     void setHudHidden(bool hidden) override { base.setHudHidden(hidden); }
 
-    void launchWorldAsync(std::string levelId, std::string levelName, LaunchWorldCallback onResult) override {
-        base.launchWorldAsync(std::move(levelId), std::move(levelName), std::move(onResult));
+    void launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) override {
+        base.launchWorldAsync(std::move(levelId), std::move(spec), std::move(onResult));
     }
     void requestLeaveWorldAsync() override { base.requestLeaveWorldAsync(); }
     void deleteWorldAsync(std::string levelId, std::filesystem::path root) override {
