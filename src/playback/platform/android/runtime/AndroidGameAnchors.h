@@ -8,6 +8,8 @@
 #include <string_view>
 #include <vector>
 
+#include "playback/platform/android/runtime/AndroidPacketAnchors.h"
+
 namespace playback::platform::android {
 
 // Runtime-resolved ARM64 anchors for Minecraft Bedrock Android (libminecraftpe.so).
@@ -545,6 +547,8 @@ struct AndroidGameAnchors {
     uintptr_t ciSetViewportInfoVa    = 0;
     int32_t   ciViewportInfoOff      = -1;
 
+    AndroidPacketAnchors packets{};
+
     // Diagnostics
     std::vector<std::string> errors;
     std::vector<std::string> notes;
@@ -552,6 +556,7 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool        hasCoreCameraHooks() const noexcept;
     [[nodiscard]] bool        hasPacketHooks() const noexcept;
     [[nodiscard]] bool        hasPacketReplayHooks() const noexcept;
+    [[nodiscard]] bool        hasPhase1PacketLayouts() const noexcept;
     [[nodiscard]] bool        hasWorldLaunchHooks() const noexcept;
     [[nodiscard]] bool        hasWorldTimeHooks() const noexcept;
     [[nodiscard]] bool        hasLocalDimensionHooks() const noexcept;

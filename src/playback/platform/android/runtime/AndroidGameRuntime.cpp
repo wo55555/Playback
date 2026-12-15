@@ -36,6 +36,7 @@
 #include <deque>
 #include <limits>
 #include <memory>
+#include <new>
 #include <shared_mutex>
 #include <system_error>
 #include <thread>
@@ -447,6 +448,19 @@ resolveInstanceVtableFn(void const* obj, int slot, uintptr_t fallbackVa, Android
         }
     }
     return isCodePtrInImage(fallbackVa, a) ? stripTag(fallbackVa) : 0;
+}
+
+[[nodiscard]] void* resolveMinecraftNewFn() noexcept {
+#if defined(__ANDROID__)
+    if (void* handle = ::dlopen("libminecraftpe.so", RTLD_NOLOAD | RTLD_NOW)) {
+        void* sym = ::dlsym(handle, "_Znwm");
+        ::dlclose(handle);
+        if (sym) return sym;
+    }
+    return ::dlsym(RTLD_DEFAULT, "_Znwm");
+#else
+    return reinterpret_cast<void*>(static_cast<void* (*)(std::size_t)>(&::operator new));
+#endif
 }
 
 [[nodiscard]] void* resolveMinecraftDeleteFn() noexcept {
@@ -1302,6 +1316,7 @@ bool AndroidGameRuntime::initialize() {
         return false;
     }
 
+    mMcNewFn.store(resolveMinecraftNewFn(), std::memory_order_release);
     mMcDeleteFn.store(resolveMinecraftDeleteFn(), std::memory_order_release);
     mCiSceneStackOff = resolveCiSceneStackOff(mDetourAnchors);
 
@@ -1835,6 +1850,7 @@ void AndroidGameRuntime::shutdown() {
             mRenderChunkRebuildCount.store(0u, std::memory_order_release);
             mUpdateGraphicsDepth.store(0, std::memory_order_release);
             mSavedExportThrottling = SavedExportThrottling{};
+            mMcNewFn.store(nullptr, std::memory_order_release);
             mMcDeleteFn.store(nullptr, std::memory_order_release);
             mInjectingPacket.store(nullptr, std::memory_order_release);
             mGameThreadId.store(std::thread::id{}, std::memory_order_release);
@@ -2035,6 +2051,51 @@ void AndroidGameRuntime::enqueueGameThreadCallback(std::function<void()> fn) {
         }
     });
 }
+
+bool AndroidGameRuntime::isPacketCodecReady() const noexcept {
+    auto const& a = mDetourAnchors;
+    return !mStopping.load(std::memory_order_acquire) && a.packets.hasPhase1PacketLayouts()
+        && isSaneAddr(a.vtableBinaryStream) && isSaneAddr(a.vtableReadOnlyBinaryStream) && a.packetGetIdSlot >= 0
+        && a.packetReadSlot >= 0 && a.packetWriteSlot >= 0
+        && (loadOrigPtr(mOrigCreatePacket) != nullptr || isCodePtrInImage(a.mcPacketsCreatePacketVa, a));
+}
+
+AndroidGameRuntime::RawSharedPtr AndroidGameRuntime::createNativePacket(uint16_t packetId) const noexcept {
+    if (mStopping.load(std::memory_order_acquire)) return {};
+    auto const& a      = mDetourAnchors;
+    auto        create = reinterpret_cast<CreatePacketFn>(loadOrigPtr(mOrigCreatePacket));
+    if (!create) {
+        if (!isCodePtrInImage(a.mcPacketsCreatePacketVa, a)) return {};
+        create = reinterpret_cast<CreatePacketFn>(stripTag(a.mcPacketsCreatePacketVa));
+    }
+    auto sp = create(static_cast<int>(packetId));
+    if (getPacketId(sp.ptr, a) != static_cast<int>(packetId)) {
+        releaseMcSharedPtr(sp);
+        return {};
+    }
+    return sp;
+}
+
+void AndroidGameRuntime::releaseNativeSharedPtr(RawSharedPtr& sp) noexcept { releaseMcSharedPtr(sp); }
+
+bool AndroidGameRuntime::readNativePacket(void* pkt, std::string_view payload) const noexcept {
+    auto const& a = mDetourAnchors;
+    if (mStopping.load(std::memory_order_acquire) || !isSaneAddr(a.vtableReadOnlyBinaryStream)) return false;
+    auto const readFnVa = resolveInstanceVtableFn(pkt, a.packetReadSlot, 0, a);
+    if (!readFnVa) return false;
+    McReadOnlyBinaryStream robs{};
+    robs.vptr           = stripTag(a.vtableReadOnlyBinaryStream);
+    robs.mView          = payload.empty() ? std::string_view("", 0) : payload;
+    RawResult const res = reinterpret_cast<PacketReadFn>(readFnVa)(pkt, &robs);
+    return ((res.bytes[0x40] & 1u) != 0u) && !robs.mHasOverflowed && robs.mReadPointer <= payload.size();
+}
+
+std::string AndroidGameRuntime::writeNativePacket(void const* pkt) const {
+    return serializePacket(pkt, mDetourAnchors, mMcDeleteFn.load(std::memory_order_acquire));
+}
+
+void* AndroidGameRuntime::mcNewFn() const noexcept { return mMcNewFn.load(std::memory_order_acquire); }
+void* AndroidGameRuntime::mcDeleteFn() const noexcept { return mMcDeleteFn.load(std::memory_order_acquire); }
 
 bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string_view payload) {
     if (mStopping.load(std::memory_order_acquire) || !isPacketReplayReady()) {

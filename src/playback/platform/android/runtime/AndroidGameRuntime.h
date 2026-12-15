@@ -226,6 +226,14 @@ public:
     bool injectPacketOnGameThread(uint16_t packetId, std::string_view payload);
     bool injectPacket(uint16_t packetId, std::string_view payload);
 
+    [[nodiscard]] bool         isPacketCodecReady() const noexcept;
+    [[nodiscard]] RawSharedPtr createNativePacket(uint16_t packetId) const noexcept;
+    static void                releaseNativeSharedPtr(RawSharedPtr& sp) noexcept;
+    [[nodiscard]] bool         readNativePacket(void* pkt, std::string_view payload) const noexcept;
+    [[nodiscard]] std::string  writeNativePacket(void const* pkt) const;
+    [[nodiscard]] void*        mcNewFn() const noexcept;
+    [[nodiscard]] void*        mcDeleteFn() const noexcept;
+
     [[nodiscard]] bool     hasPersistentBlockHooks() const noexcept;
     [[nodiscard]] bool     hasPersistentItemHooks() const noexcept;
     [[nodiscard]] uint32_t applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch);
@@ -568,6 +576,7 @@ private:
     void*                        mOrigDimensionGetTimeOfDay{nullptr};
     void*                        mOrigLrpTickRain{nullptr};
     void*                        mOrigTheEndDimensionTick{nullptr};
+    std::atomic<void*>           mMcNewFn{nullptr};
     std::atomic<void*>           mMcDeleteFn{nullptr};
     std::atomic<std::thread::id> mGameThreadId{};
     std::atomic<bool>            mInClientInstanceUpdate{false};

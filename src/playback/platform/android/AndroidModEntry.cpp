@@ -39,10 +39,12 @@
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/platform/android/runtime/AndroidGameRuntimePort.h"
+#include "playback/platform/android/runtime/AndroidNativePacketCodec.h"
 #include "playback/platform/io/LibzipArchive.h"
 #include "playback/platform/io/StbImageCodec.h"
 #include "playback/ports/GameAudioGainStage.h"
 #include "playback/ports/IRecordingSession.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/ports/PcmAudioOutput.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
@@ -244,12 +246,14 @@ public:
         mHost        = std::make_unique<AndroidPlatformHost>(mModDir, &ctx.logger());
         mZipArchive  = std::make_unique<io::LibzipArchive>();
         mAudioOutput = std::make_unique<AndroidAAudioOutput>();
+        mPacketCodec = std::make_unique<AndroidNativePacketCodec>();
         mHost->setJavaVm(ctx.javaVm());
         audio::hooks::setJavaVm(ctx.javaVm());
         AndroidEglOverlay::instance().setJavaVm(ctx.javaVm());
         ports::setPlatformHost(mHost.get());
         ports::setZipArchive(mZipArchive.get());
         ports::setPcmAudioOutput(mAudioOutput.get());
+        ports::setPacketCodec(mPacketCodec.get());
         prefetchAndroidGameAnchorsAsync();
 
         state::loadIgnoredCustomPacketsPreference();
@@ -293,6 +297,12 @@ public:
         }
         if (!ports::hasPcmAudioOutput()) {
             ports::setPcmAudioOutput(mAudioOutput.get());
+        }
+        if (!mPacketCodec) {
+            mPacketCodec = std::make_unique<AndroidNativePacketCodec>();
+        }
+        if (ports::tryPacketCodec() != mPacketCodec.get()) {
+            ports::setPacketCodec(mPacketCodec.get());
         }
         if (!mGameAudioGainStage) {
             mGameAudioGainStage = std::make_unique<AndroidFmodGainStage>();
@@ -947,6 +957,8 @@ public:
         audio::external::shutdownPreview();
         ports::setPcmAudioOutput(nullptr);
         mAudioOutput.reset();
+        ports::setPacketCodec(nullptr);
+        mPacketCodec.reset();
         if (mHost && ports::tryPlatformHost() == mHost.get()) {
             ports::setPlatformHost(nullptr);
         }
@@ -1130,6 +1142,7 @@ private:
     std::unique_ptr<AndroidPlatformHost>                      mHost;
     std::unique_ptr<io::LibzipArchive>                        mZipArchive;
     std::unique_ptr<AndroidAAudioOutput>                      mAudioOutput;
+    std::unique_ptr<AndroidNativePacketCodec>                 mPacketCodec;
     std::unique_ptr<AndroidFmodGainStage>                     mGameAudioGainStage;
     std::unique_ptr<AndroidGameRuntimePort>                   mRuntimePort;
     std::unique_ptr<core::recording::RecordingEngine>         mRecordingEngine;
