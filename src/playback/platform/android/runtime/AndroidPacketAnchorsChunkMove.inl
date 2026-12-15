@@ -12,10 +12,20 @@ struct Trace {
         return bytes.count(off) || halves.count(off) || words.count(off) || longs.count(off)
             || addresses.count(off) || stores.count(off);
     }
+    std::vector<int> vectorBegins() const {
+        std::vector<int> result;
+        for (auto next : {&stores, &longs}) {
+            for (int off : longs) {
+                if (off <= 0 || !next->count(off + 8)) continue;
+                if (result.empty() || off >= result.back() + 24) result.push_back(off);
+            }
+            if (!result.empty()) break;
+        }
+        return result;
+    }
     int vectorBegin() const {
-        for (int off : longs) if (off > 0 && stores.count(off + 8)) return off;
-        for (int off : longs) if (off > 0 && longs.count(off + 8)) return off;
-        return -1;
+        auto const vecs = vectorBegins();
+        return vecs.empty() ? -1 : vecs.front();
     }
 };
 
@@ -279,30 +289,55 @@ void resolvePhase1ChunkMovePacketAnchors(RuntimeImage const& img, AndroidGameAnc
             return true;
         };
         if (kind <= 1) {
-            int vec = d.vectorBegin();
-            if (vec < 0) continue;
-            int center = vec + 3 * 8; // vector begin/end/capacity
             scan(img, io, slot(out.packetReadImplSlot));
             if (kind == 1) {
+                auto const vecs = d.vectorBegins();
+                if (vecs.empty()) continue;
+                int offsetsVec = vecs.front();
+                int center = offsetsVec + 24;
                 auto dimensions = modeWrite.addresses;
-                bool payload = dimensions.count(vec - 8) || dimensions.count(vec - 4);
+                bool payload = dimensions.count(offsetsVec - 8) || dimensions.count(offsetsVec - 4);
                 if (!payload) {
+                    std::vector<int> matches;
+                    for (auto refs : {&io.addresses, &io.longs}) {
+                        for (int v : vecs) if (refs->count(v)) matches.push_back(v);
+                        if (!matches.empty()) break;
+                    }
+                    if (vecs.size() > 1 && matches.size() != 1) continue;
+                    if (!matches.empty()) offsetsVec = matches.front();
+
+                    // A request count may separate the offsets vector from the three coordinates.
+                    center = -1;
+                    for (int c : {offsetsVec + 28, offsetsVec + 24}) {
+                        if (io.words.count(c) && io.words.count(c + 4) && io.words.count(c + 8)) {
+                            center = c;
+                            break;
+                        }
+                    }
+                    if (center < 0 && vecs.size() == 1 && (io.has(offsetsVec + 24) || initialized(offsetsVec + 24, 12)))
+                        center = offsetsVec + 24;
+                    if (center < 0) continue;
                     dimensions = io.words;
                     dimensions.insert(io.stores.begin(), io.stores.end());
                     for (int off : io.addresses) if (initialized(off, 4)) dimensions.insert(off);
                 }
                 for (int dim : dimensions) {
-                    if (dim <= 0 || dim % 4 || alignTo(dim + 4, 8) != vec) continue;
+                    if (dim <= 0 || dim % 4) continue;
+                    int next = alignTo(dim + 4, 8);
+                    if (next != vecs.front() && next != offsetsVec) continue;
                     if (payload) {
-                        if (ctor.initialized.empty() ? vec != dim + 8 : !initialized(dim, 4) || !initialized(center, 12))
+                        if (ctor.initialized.empty() ? offsetsVec != dim + 8 : !initialized(dim, 4) || !initialized(center, 12))
                             continue;
-                    } else if (!io.has(center) && !initialized(center, 12)) continue;
+                    }
                     p.subChunkReqDimOff = dim;
-                    p.subChunkReqOffsetsVecOff = vec;
+                    p.subChunkReqOffsetsVecOff = offsetsVec;
                     p.subChunkReqCenterPosOff = center;
                     break;
                 }
             } else {
+                int vec = d.vectorBegin();
+                if (vec < 0) continue;
+                int center = vec + 3 * 8; // vector begin/end/capacity
                 io.addresses.insert(modeWrite.addresses.begin(), modeWrite.addresses.end());
                 io.targets.insert(modeWrite.targets.begin(), modeWrite.targets.end());
                 entries(img, out, d, io, vt.slots);
