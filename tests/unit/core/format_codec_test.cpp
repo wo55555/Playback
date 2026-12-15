@@ -23,7 +23,6 @@
 #include "playback/CompatApi.h"
 #include "playback/core/action/ActionRegistry.h"
 #include "playback/core/format/ByteBuffer.h"
-#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
@@ -1742,7 +1741,7 @@ TEST(CompatCameraTest, InteractiveFollowOverridesPreviewShots) {
     }
 }
 
-// --- TargetProfile, BedrockWireCodec RequestNetworkSettings, and PlaybackArchiveWriter unified cache tests ---
+// --- TargetProfile and PlaybackArchiveWriter unified cache tests ---
 
 TEST(TargetProfileTest, ResolvesNetworkProtocolVersionForGameVersion) {
     using playback::profiles::resolveNetworkProtocolVersionForGameVersion;
@@ -1769,37 +1768,6 @@ TEST(TargetProfileTest, ResolvesNetworkProtocolVersionForGameVersion) {
     EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("", 777), 777);
     EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("unknown", 777), 777);
     EXPECT_EQ(resolveNetworkProtocolVersionForGameVersion("unknown"), 0);
-}
-
-TEST(BedrockWireCodecTest, RoundtripsRequestNetworkSettingsProtocolVersion) {
-    using playback::core::protocol::encodeRequestNetworkSettingsPayload;
-    using playback::core::protocol::parseRequestNetworkSettingsProtocolVersion;
-
-    for (int32_t const protocol : {944, 975, 2168, 2193, 2225}) {
-        std::string const encoded = encodeRequestNetworkSettingsPayload(protocol);
-        ASSERT_EQ(encoded.size(), 4u);
-        uint32_t const uval = static_cast<uint32_t>(protocol);
-        EXPECT_EQ(static_cast<uint8_t>(encoded[0]), static_cast<uint8_t>((uval >> 24) & 0xFFu));
-        EXPECT_EQ(static_cast<uint8_t>(encoded[1]), static_cast<uint8_t>((uval >> 16) & 0xFFu));
-        EXPECT_EQ(static_cast<uint8_t>(encoded[2]), static_cast<uint8_t>((uval >> 8) & 0xFFu));
-        EXPECT_EQ(static_cast<uint8_t>(encoded[3]), static_cast<uint8_t>(uval & 0xFFu));
-
-        auto const decoded = parseRequestNetworkSettingsProtocolVersion(encoded);
-        ASSERT_TRUE(decoded.has_value());
-        EXPECT_EQ(*decoded, protocol);
-    }
-
-    EXPECT_FALSE(parseRequestNetworkSettingsProtocolVersion("").has_value());
-    EXPECT_FALSE(parseRequestNetworkSettingsProtocolVersion(std::string_view("\x00\x00\x08", 3)).has_value());
-
-    std::string const zeroPayload(4, '\0');
-    EXPECT_FALSE(parseRequestNetworkSettingsProtocolVersion(zeroPayload).has_value());
-
-    std::string const negOnePayload(4, '\xFF');
-    EXPECT_FALSE(parseRequestNetworkSettingsProtocolVersion(negOnePayload).has_value());
-
-    std::string const minIntPayload("\x80\x00\x00\x00", 4);
-    EXPECT_FALSE(parseRequestNetworkSettingsProtocolVersion(minIntPayload).has_value());
 }
 
 TEST(PlaybackArchiveWriterTest, WritesUnifiedChunkCacheAndPersistsStorageVersion) {

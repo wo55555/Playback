@@ -1,10 +1,10 @@
 #include "playback/core/recording/GameRuntimeRecordingBackend.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
-#include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
 
 #include <cmath>
@@ -456,15 +456,8 @@ ports::RecordingSnapshotStatus GameRuntimeRecordingBackend::stepRotationSnapshot
 
 std::optional<int32_t>
 GameRuntimeRecordingBackend::extractPacketDimension(uint16_t packetId, std::string_view payload) const {
-    if (packetId == core::protocol::PacketIds::ChangeDimension) {
-        core::format::ByteBuffer buf(payload);
-        auto const               dimId = buf.getVarInt();
-        if (!dimId) {
-            return std::nullopt;
-        }
-        return dimId.value();
-    }
-    if (packetId == core::protocol::PacketIds::FullChunkData || packetId == core::protocol::PacketIds::SubChunkPacket) {
+    if (packetId == core::protocol::PacketIds::ChangeDimension || packetId == core::protocol::PacketIds::FullChunkData
+        || packetId == core::protocol::PacketIds::SubChunkPacket) {
         return ports::packetCodec().extractPacketDimension(packetId, payload);
     }
     return std::nullopt;

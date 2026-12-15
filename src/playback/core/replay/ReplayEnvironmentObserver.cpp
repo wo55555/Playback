@@ -1,7 +1,7 @@
 #include "playback/core/replay/ReplayEnvironmentObserver.h"
 
-#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/ports/PacketCodec.h"
 
 #include <string>
 #include <vector>
@@ -47,14 +47,14 @@ ObserveResult ReplayEnvironmentObserver::observe(
     bool             timelineChunksStreaming
 ) {
     if (packetId == protocol::PacketIds::SetTime) {
-        if (auto const parsed = protocol::parseSetTime(payload)) {
+        if (auto const parsed = ports::packetCodec().parseSetTime(payload)) {
             mState.setRecordedTime(parsed->time);
         }
         return {};
     }
 
     if (packetId == protocol::PacketIds::LevelEvent) {
-        auto const parsed = protocol::parseLevelEvent(payload);
+        auto const parsed = ports::packetCodec().parseLevelEvent(payload);
         if (!parsed) {
             return {};
         }
@@ -80,7 +80,7 @@ ObserveResult ReplayEnvironmentObserver::observe(
         return {};
     }
 
-    auto const parsed = protocol::parseGameRulesChanged(payload);
+    auto const parsed = ports::packetCodec().parseGameRulesChanged(payload);
     if (!parsed) {
         return {};
     }
@@ -88,7 +88,7 @@ ObserveResult ReplayEnvironmentObserver::observe(
     bool hasCycleRule = false;
     for (auto const& rule : parsed->rules) {
         if (equalsIgnoreCase(rule.name, "dodaylightcycle")) {
-            if (rule.type == protocol::GameRuleType::Bool) {
+            if (rule.type == ports::GameRuleType::Bool) {
                 (void)mState.noteDaylightCycleRule(
                     rule.boolValue,
                     processingSnapshot,
@@ -98,7 +98,7 @@ ObserveResult ReplayEnvironmentObserver::observe(
             }
             hasCycleRule = true;
         } else if (equalsIgnoreCase(rule.name, "doweathercycle")) {
-            if (rule.type == protocol::GameRuleType::Bool) {
+            if (rule.type == ports::GameRuleType::Bool) {
                 mState.noteWeatherCycleRule(rule.boolValue);
             }
             hasCycleRule = true;
@@ -108,7 +108,7 @@ ObserveResult ReplayEnvironmentObserver::observe(
         return {};
     }
 
-    std::vector<protocol::GameRuleEntry> kept;
+    std::vector<ports::GameRuleEntry> kept;
     kept.reserve(parsed->rules.size());
     for (auto const& rule : parsed->rules) {
         if (!isCycleRule(rule.name)) {
@@ -122,7 +122,7 @@ ObserveResult ReplayEnvironmentObserver::observe(
     return ObserveResult{
         .consumed          = false,
         .cycleRuleFiltered = true,
-        .rewritten         = protocol::encodeGameRulesChanged(kept),
+        .rewritten         = ports::packetCodec().encodeGameRulesChanged(kept),
     };
 }
 

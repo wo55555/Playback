@@ -1,7 +1,6 @@
 #include "playback/core/replay/ReplayEntityRoster.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
-#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/ports/PacketCodec.h"
@@ -197,7 +196,7 @@ void ReplayEntityRoster::handleAddPlayer(std::string_view payload, bool isLocalP
 }
 
 void ReplayEntityRoster::handleAddActor(std::string_view payload) {
-    auto header = protocol::parseAddActorHeader(payload);
+    auto header = ports::packetCodec().parseAddActorHeader(payload);
     if (!header) {
         return;
     }
@@ -220,7 +219,7 @@ void ReplayEntityRoster::handleAddActor(std::string_view payload) {
 }
 
 void ReplayEntityRoster::handleRemoveActor(std::string_view payload) {
-    auto const uid = protocol::parseRemoveActorUniqueId(payload);
+    auto const uid = ports::packetCodec().parseRemoveActorUniqueId(payload);
     if (!uid) {
         return;
     }

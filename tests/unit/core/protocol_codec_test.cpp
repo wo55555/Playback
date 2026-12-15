@@ -192,29 +192,31 @@ TEST(ReplayIdentityTest, FormatsUuidAndEvaluatesVersionWildcards) {
     EXPECT_TRUE(isGameVersionAtLeast("26.60.1", 60));
 }
 
-// --- BedrockWireCodec tests ---
+// --- PacketCodec tests ---
 
-TEST(BedrockWireCodecTest, ParsesSetTimeAndRejectsTruncated) {
+TEST(PacketCodecTest, ParsesSetTimeAndRejectsTruncated) {
+    auto const& codec = ports::packetCodec();
     for (int32_t const time : {int32_t{0}, int32_t{13000}, int32_t{-1}, std::numeric_limits<int32_t>::min()}) {
         ByteBuffer buf;
         buf.writeVarInt(time);
-        auto const parsed = parseSetTime(buf.view());
+        auto const parsed = codec.parseSetTime(buf.view());
         ASSERT_TRUE(parsed.has_value());
         EXPECT_EQ(parsed->time, time);
     }
-    EXPECT_FALSE(parseSetTime({}).has_value());
-    EXPECT_FALSE(parseSetTime(std::string_view{"\x80", 1}).has_value());
+    EXPECT_FALSE(codec.parseSetTime({}).has_value());
+    EXPECT_FALSE(codec.parseSetTime(std::string_view{"\x80", 1}).has_value());
 }
 
-TEST(BedrockWireCodecTest, ParsesLevelEventAndRejectsTruncated) {
-    ByteBuffer buf;
+TEST(PacketCodecTest, ParsesLevelEventAndRejectsTruncated) {
+    auto const& codec = ports::packetCodec();
+    ByteBuffer  buf;
     buf.writeVarInt(3001);
     buf.writeFloat(1.5f);
     buf.writeFloat(-64.0f);
     buf.writeFloat(8.25f);
     buf.writeVarInt(-7);
 
-    auto const parsed = parseLevelEvent(buf.view());
+    auto const parsed = codec.parseLevelEvent(buf.view());
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(parsed->eventId, 3001);
     EXPECT_NEAR(parsed->x, 1.5f, 1e-4f);
@@ -222,11 +224,11 @@ TEST(BedrockWireCodecTest, ParsesLevelEventAndRejectsTruncated) {
     EXPECT_NEAR(parsed->z, 8.25f, 1e-4f);
     EXPECT_EQ(parsed->data, -7);
 
-    EXPECT_FALSE(parseLevelEvent(std::string_view{"\x80", 1}).has_value());
+    EXPECT_FALSE(codec.parseLevelEvent(std::string_view{"\x80", 1}).has_value());
     auto const truncated = buf.view().substr(0, buf.view().size() - 1);
-    EXPECT_FALSE(parseLevelEvent(truncated).has_value());
+    EXPECT_FALSE(codec.parseLevelEvent(truncated).has_value());
     EXPECT_FALSE(
-        parseLevelEvent(std::string_view{"\x01\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00\x00", 13}).has_value()
+        codec.parseLevelEvent(std::string_view{"\x01\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00\x00", 13}).has_value()
     );
 }
 
@@ -256,7 +258,7 @@ TEST(PacketCodecTest, ParsesStartGameIdentityAndRejectsTruncated) {
     EXPECT_FALSE(ports::packetCodec().parseStartGameIdentity(std::string_view{"\x01\x02", 2}).has_value());
 }
 
-TEST(BedrockWireCodecTest, ParsesAddActorHeaderAndRemoveActorUniqueId) {
+TEST(PacketCodecTest, ParsesAddActorHeaderAndRemoveActorUniqueId) {
     ByteBuffer aaBuf;
     aaBuf.writeVarInt64(-3001);
     aaBuf.writeUnsignedVarInt64(6001ULL);
@@ -272,7 +274,7 @@ TEST(BedrockWireCodecTest, ParsesAddActorHeaderAndRemoveActorUniqueId) {
     aaBuf.writeFloat(50.0f);
     aaBuf.writeFloat(40.0f);
 
-    auto const parsedActor = parseAddActorHeader(aaBuf.view());
+    auto const parsedActor = ports::packetCodec().parseAddActorHeader(aaBuf.view());
     ASSERT_TRUE(parsedActor.has_value());
     EXPECT_EQ(parsedActor->uniqueId, -3001);
     EXPECT_EQ(parsedActor->runtimeId, 6001ULL);
@@ -287,7 +289,7 @@ TEST(BedrockWireCodecTest, ParsesAddActorHeaderAndRemoveActorUniqueId) {
 
     ByteBuffer raBuf;
     raBuf.writeVarInt64(-3001);
-    auto const parsedRemove = parseRemoveActorUniqueId(raBuf.view());
+    auto const parsedRemove = ports::packetCodec().parseRemoveActorUniqueId(raBuf.view());
     ASSERT_TRUE(parsedRemove.has_value());
     EXPECT_EQ(*parsedRemove, -3001);
 }
@@ -549,39 +551,40 @@ TEST(PacketCodecTest, EncodesMoveAbsoluteActor) {
 }
 
 std::string ruleBytes(
-    std::string_view name,
-    bool             editable,
-    GameRuleType     type,
-    std::uint8_t     boolByte  = 0,
-    std::uint32_t    intBits   = 0,
-    float            floatBits = 0.0f
+    std::string_view    name,
+    bool                editable,
+    ports::GameRuleType type,
+    std::uint8_t        boolByte  = 0,
+    std::uint32_t       intBits   = 0,
+    float               floatBits = 0.0f
 ) {
     ByteBuffer buf;
     buf.writeString(name);
     buf.writeBool(editable);
     buf.writeUnsignedVarInt(static_cast<std::uint32_t>(type));
     switch (type) {
-    case GameRuleType::Invalid:
+    case ports::GameRuleType::Invalid:
         break;
-    case GameRuleType::Bool:
+    case ports::GameRuleType::Bool:
         buf.writeByte(boolByte);
         break;
-    case GameRuleType::Int:
+    case ports::GameRuleType::Int:
         buf.writeUnsignedInt(intBits);
         break;
-    case GameRuleType::Float:
+    case ports::GameRuleType::Float:
         buf.writeFloat(floatBits);
         break;
     }
     return std::string(buf.view());
 }
 
-TEST(BedrockWireCodecTest, ParsesAndEncodesGameRulesChanged) {
+TEST(PacketCodecTest, ParsesAndEncodesGameRulesChanged) {
+    auto const& codec = ports::packetCodec();
     {
-        std::string const keep       = ruleBytes("keepInventory", true, GameRuleType::Bool, 1u);
-        std::string const randomTick = ruleBytes("randomtickspeed", false, GameRuleType::Int, 0u, 0x01020304u);
-        std::string const spawn      = ruleBytes("spawnradius", true, GameRuleType::Float, 0u, 0u, 8.5f);
-        std::string const invalid    = ruleBytes("unused", false, GameRuleType::Invalid);
+        std::string const keep       = ruleBytes("keepInventory", true, ports::GameRuleType::Bool, 1u);
+        std::string const randomTick = ruleBytes("randomtickspeed", false, ports::GameRuleType::Int, 0u, 0x01020304u);
+        std::string const spawn      = ruleBytes("spawnradius", true, ports::GameRuleType::Float, 0u, 0u, 8.5f);
+        std::string const invalid    = ruleBytes("unused", false, ports::GameRuleType::Invalid);
         ByteBuffer        rules;
         rules.writeUnsignedVarInt(4u);
         rules.write(keep.data(), keep.size());
@@ -589,72 +592,72 @@ TEST(BedrockWireCodecTest, ParsesAndEncodesGameRulesChanged) {
         rules.write(spawn.data(), spawn.size());
         rules.write(invalid.data(), invalid.size());
 
-        auto const parsed = parseGameRulesChanged(rules.view());
+        auto const parsed = codec.parseGameRulesChanged(rules.view());
         ASSERT_TRUE(parsed.has_value());
         ASSERT_EQ(parsed->rules.size(), 4u);
         EXPECT_EQ(parsed->rules[0].name, "keepInventory");
         EXPECT_TRUE(parsed->rules[0].editable);
-        EXPECT_EQ(parsed->rules[0].type, GameRuleType::Bool);
+        EXPECT_EQ(parsed->rules[0].type, ports::GameRuleType::Bool);
         EXPECT_TRUE(parsed->rules[0].boolValue);
-        EXPECT_EQ(parsed->rules[1].type, GameRuleType::Int);
+        EXPECT_EQ(parsed->rules[1].type, ports::GameRuleType::Int);
         EXPECT_EQ(parsed->rules[1].intBits, 0x01020304u);
-        EXPECT_EQ(parsed->rules[2].type, GameRuleType::Float);
+        EXPECT_EQ(parsed->rules[2].type, ports::GameRuleType::Float);
         EXPECT_NEAR(parsed->rules[2].floatValue, 8.5f, 1e-4f);
-        EXPECT_EQ(parsed->rules[3].type, GameRuleType::Invalid);
+        EXPECT_EQ(parsed->rules[3].type, ports::GameRuleType::Invalid);
 
-        std::string const encoded = encodeGameRulesChanged(parsed->rules);
+        std::string const encoded = codec.encodeGameRulesChanged(parsed->rules);
         EXPECT_EQ(encoded, std::string(rules.view()));
     }
 
-    EXPECT_FALSE(parseGameRulesChanged({}).has_value());
-    EXPECT_FALSE(parseGameRulesChanged(std::string_view{"\x80", 1}).has_value());
-    std::string const truncated = ruleBytes("keepInventory", true, GameRuleType::Bool, 1u);
+    EXPECT_FALSE(codec.parseGameRulesChanged({}).has_value());
+    EXPECT_FALSE(codec.parseGameRulesChanged(std::string_view{"\x80", 1}).has_value());
+    std::string const truncated = ruleBytes("keepInventory", true, ports::GameRuleType::Bool, 1u);
     ByteBuffer        shortPacket;
     shortPacket.writeUnsignedVarInt(1u);
     shortPacket.write(truncated.data(), truncated.size() - 1u);
-    EXPECT_FALSE(parseGameRulesChanged(shortPacket.view()).has_value());
+    EXPECT_FALSE(codec.parseGameRulesChanged(shortPacket.view()).has_value());
 }
 
-TEST(BedrockWireCodecTest, RejectsUnknownGameRuleValueEncoding) {
+TEST(PacketCodecTest, RejectsUnknownGameRuleValueEncoding) {
     ByteBuffer rules;
     rules.writeUnsignedVarInt(1u);
     rules.writeString("doFireTick");
     rules.writeBool(true);
     rules.writeUnsignedVarInt(4u);
     rules.writeByte(1u);
-    EXPECT_FALSE(parseGameRulesChanged(rules.view()).has_value());
+    EXPECT_FALSE(ports::packetCodec().parseGameRulesChanged(rules.view()).has_value());
 }
 
-TEST(BedrockWireCodecTest, SkipsUnknownGameRuleTypeAndWritesExactCount) {
-    GameRuleEntry validBool;
+TEST(PacketCodecTest, SkipsUnknownGameRuleTypeAndWritesExactCount) {
+    ports::GameRuleEntry validBool;
     validBool.name      = "keepInventory";
     validBool.editable  = true;
-    validBool.type      = GameRuleType::Bool;
+    validBool.type      = ports::GameRuleType::Bool;
     validBool.boolValue = true;
 
-    GameRuleEntry unknownRule;
+    ports::GameRuleEntry unknownRule;
     unknownRule.name     = "unknownRule";
     unknownRule.editable = false;
-    unknownRule.type     = static_cast<GameRuleType>(99);
+    unknownRule.type     = static_cast<ports::GameRuleType>(99);
 
-    GameRuleEntry validInt;
+    ports::GameRuleEntry validInt;
     validInt.name     = "randomtickspeed";
     validInt.editable = false;
-    validInt.type     = GameRuleType::Int;
+    validInt.type     = ports::GameRuleType::Int;
     validInt.intBits  = 3u;
 
-    std::vector<GameRuleEntry> const rules{validBool, unknownRule, validInt};
-    std::string const                encoded = encodeGameRulesChanged(rules);
-    auto const                       parsed  = parseGameRulesChanged(encoded);
+    std::vector<ports::GameRuleEntry> const rules{validBool, unknownRule, validInt};
+    std::string const                       encoded = ports::packetCodec().encodeGameRulesChanged(rules);
+    auto const                              parsed  = ports::packetCodec().parseGameRulesChanged(encoded);
     ASSERT_TRUE(parsed.has_value());
     ASSERT_EQ(parsed->rules.size(), 2u);
     EXPECT_EQ(parsed->rules[0].name, "keepInventory");
     EXPECT_TRUE(parsed->rules[0].editable);
-    EXPECT_EQ(parsed->rules[0].type, GameRuleType::Bool);
+    EXPECT_EQ(parsed->rules[0].type, ports::GameRuleType::Bool);
     EXPECT_TRUE(parsed->rules[0].boolValue);
     EXPECT_EQ(parsed->rules[1].name, "randomtickspeed");
     EXPECT_FALSE(parsed->rules[1].editable);
-    EXPECT_EQ(parsed->rules[1].type, GameRuleType::Int);
+    EXPECT_EQ(parsed->rules[1].type, ports::GameRuleType::Int);
     EXPECT_EQ(parsed->rules[1].intBits, 3u);
 }
 
@@ -1078,41 +1081,7 @@ TEST(SubChunkCodecTest, RejectsInvalidCerealV5SubChunkRequest) {
     EXPECT_FALSE(codec.decodeSubChunkRequestPacket(overBuf.view()).has_value());
 }
 
-[[nodiscard]] std::string encodeDimensionDataModernEntry(
-    std::string_view               name,
-    int32_t                        minHeight,
-    int32_t                        heightRange,
-    int32_t                        generatorType,
-    int32_t                        dimensionType,
-    std::array<uint8_t, 16> const& packId,
-    std::string_view               defaultBiome,
-    int32_t                        cloudHeight,
-    uint8_t                        renderClouds
-) {
-    ByteBuffer buf;
-    buf.writeString(name);
-    buf.writeVarInt(minHeight);
-    buf.writeVarInt(heightRange);
-    buf.writeVarInt(generatorType);
-    buf.writeVarInt(dimensionType);
-    buf.write(packId.data(), packId.size());
-    buf.writeString(defaultBiome);
-    buf.writeVarInt(cloudHeight);
-    buf.writeByte(renderClouds);
-    return std::string(buf.view());
-}
-
-[[nodiscard]] std::string
-encodeDimensionDataLegacyEntry(std::string_view name, int32_t maxHeight, int32_t minHeight, int32_t generatorType) {
-    ByteBuffer buf;
-    buf.writeString(name);
-    buf.writeVarInt(maxHeight);
-    buf.writeVarInt(minHeight);
-    buf.writeVarInt(generatorType);
-    return std::string(buf.view());
-}
-
-TEST(BedrockWireCodecTest, ValidatesRecordedHeightRanges) {
+TEST(ReplayDimensionStateTest, ValidatesRecordedHeightRanges) {
     EXPECT_TRUE(playback::core::replay::isValidRecordedHeightRange(-64, 320));
     EXPECT_TRUE(playback::core::replay::isValidRecordedHeightRange(0, 128));
     EXPECT_TRUE(playback::core::replay::isValidRecordedHeightRange(0, 256));
@@ -1127,210 +1096,6 @@ TEST(BedrockWireCodecTest, ValidatesRecordedHeightRanges) {
     EXPECT_FALSE(playback::core::replay::isValidRecordedHeightRange(-32784, 0));
     EXPECT_FALSE(playback::core::replay::isValidRecordedHeightRange(0, 32768));
     EXPECT_FALSE(playback::core::replay::isValidRecordedHeightRange(-32768, 32768));
-}
-
-TEST(BedrockWireCodecTest, ParsesDimensionDataModernMultiEntry) {
-    constexpr std::array<uint8_t, 16> kZeroPackId{};
-    constexpr std::array<uint8_t, 16> kCustomPackId{
-        0x01,
-        0x23,
-        0x45,
-        0x67,
-        0x89,
-        0xab,
-        0xcd,
-        0xef,
-        0xfe,
-        0xdc,
-        0xba,
-        0x98,
-        0x76,
-        0x54,
-        0x32,
-        0x10,
-    };
-
-    ByteBuffer payload;
-    payload.writeUnsignedVarInt(3u);
-    auto const nether = encodeDimensionDataModernEntry("minecraft:nether", 0, 128, 1, 1, kZeroPackId, "hell", 192, 0u);
-    auto const theEnd =
-        encodeDimensionDataModernEntry("minecraft:the_end", 0, 256, 2, 2, kZeroPackId, "the_end", 128, 0u);
-    auto const custom =
-        encodeDimensionDataModernEntry("custom:sky_realm", -64, 384, 4, 1000, kCustomPackId, "plains", 256, 1u);
-    payload.write(nether.data(), nether.size());
-    payload.write(theEnd.data(), theEnd.size());
-    payload.write(custom.data(), custom.size());
-
-    auto const parsed = parseDimensionData(payload.view());
-    ASSERT_TRUE(parsed.has_value());
-    ASSERT_EQ(parsed->definitions.size(), 3u);
-
-    auto const& d0 = parsed->definitions[0];
-    EXPECT_EQ(d0.name, "minecraft:nether");
-    EXPECT_EQ(d0.minHeight, 0);
-    EXPECT_EQ(d0.maxHeight, 128);
-    EXPECT_EQ(d0.generatorType, 1);
-    ASSERT_TRUE(d0.dimensionType.has_value());
-    EXPECT_EQ(*d0.dimensionType, 1);
-    ASSERT_TRUE(d0.packId.has_value());
-    EXPECT_EQ(*d0.packId, kZeroPackId);
-    ASSERT_TRUE(d0.defaultBiome.has_value());
-    EXPECT_EQ(*d0.defaultBiome, "hell");
-    ASSERT_TRUE(d0.cloudHeight.has_value());
-    EXPECT_EQ(*d0.cloudHeight, 192);
-    ASSERT_TRUE(d0.renderClouds.has_value());
-    EXPECT_FALSE(*d0.renderClouds);
-
-    auto const& d1 = parsed->definitions[1];
-    EXPECT_EQ(d1.name, "minecraft:the_end");
-    EXPECT_EQ(d1.minHeight, 0);
-    EXPECT_EQ(d1.maxHeight, 256);
-    EXPECT_EQ(d1.generatorType, 2);
-    ASSERT_TRUE(d1.dimensionType.has_value());
-    EXPECT_EQ(*d1.dimensionType, 2);
-    ASSERT_TRUE(d1.packId.has_value());
-    EXPECT_EQ(*d1.packId, kZeroPackId);
-    ASSERT_TRUE(d1.defaultBiome.has_value());
-    EXPECT_EQ(*d1.defaultBiome, "the_end");
-    ASSERT_TRUE(d1.cloudHeight.has_value());
-    EXPECT_EQ(*d1.cloudHeight, 128);
-    ASSERT_TRUE(d1.renderClouds.has_value());
-    EXPECT_FALSE(*d1.renderClouds);
-
-    auto const& d2 = parsed->definitions[2];
-    EXPECT_EQ(d2.name, "custom:sky_realm");
-    EXPECT_EQ(d2.minHeight, -64);
-    EXPECT_EQ(d2.maxHeight, 320);
-    EXPECT_EQ(d2.generatorType, 4);
-    ASSERT_TRUE(d2.dimensionType.has_value());
-    EXPECT_EQ(*d2.dimensionType, 1000);
-    ASSERT_TRUE(d2.packId.has_value());
-    EXPECT_EQ(*d2.packId, kCustomPackId);
-    ASSERT_TRUE(d2.defaultBiome.has_value());
-    EXPECT_EQ(*d2.defaultBiome, "plains");
-    ASSERT_TRUE(d2.cloudHeight.has_value());
-    EXPECT_EQ(*d2.cloudHeight, 256);
-    ASSERT_TRUE(d2.renderClouds.has_value());
-    EXPECT_TRUE(*d2.renderClouds);
-}
-
-TEST(BedrockWireCodecTest, ParsesDimensionDataEmptyAndLegacy) {
-    ByteBuffer emptyList;
-    emptyList.writeUnsignedVarInt(0u);
-    auto const emptyParsed = parseDimensionData(emptyList.view());
-    ASSERT_TRUE(emptyParsed.has_value());
-    EXPECT_TRUE(emptyParsed->definitions.empty());
-
-    ByteBuffer legacyPayload;
-    legacyPayload.writeUnsignedVarInt(2u);
-    auto const nether    = encodeDimensionDataLegacyEntry("minecraft:nether", 128, 0, 1);
-    auto const overworld = encodeDimensionDataLegacyEntry("minecraft:overworld", 320, -64, 1);
-    legacyPayload.write(nether.data(), nether.size());
-    legacyPayload.write(overworld.data(), overworld.size());
-
-    auto const parsed = parseDimensionData(legacyPayload.view());
-    ASSERT_TRUE(parsed.has_value());
-    ASSERT_EQ(parsed->definitions.size(), 2u);
-
-    auto const& d0 = parsed->definitions[0];
-    EXPECT_EQ(d0.name, "minecraft:nether");
-    EXPECT_EQ(d0.minHeight, 0);
-    EXPECT_EQ(d0.maxHeight, 128);
-    EXPECT_EQ(d0.generatorType, 1);
-    EXPECT_FALSE(d0.dimensionType.has_value());
-    EXPECT_FALSE(d0.packId.has_value());
-    EXPECT_FALSE(d0.defaultBiome.has_value());
-    EXPECT_FALSE(d0.cloudHeight.has_value());
-    EXPECT_FALSE(d0.renderClouds.has_value());
-
-    auto const& d1 = parsed->definitions[1];
-    EXPECT_EQ(d1.name, "minecraft:overworld");
-    EXPECT_EQ(d1.minHeight, -64);
-    EXPECT_EQ(d1.maxHeight, 320);
-    EXPECT_EQ(d1.generatorType, 1);
-    EXPECT_FALSE(d1.dimensionType.has_value());
-    EXPECT_FALSE(d1.packId.has_value());
-    EXPECT_FALSE(d1.defaultBiome.has_value());
-    EXPECT_FALSE(d1.cloudHeight.has_value());
-    EXPECT_FALSE(d1.renderClouds.has_value());
-}
-
-TEST(BedrockWireCodecTest, RejectsInvalidDimensionDataPayloads) {
-    EXPECT_FALSE(parseDimensionData({}).has_value());
-
-    constexpr std::array<uint8_t, 16> kPackId{};
-    ByteBuffer                        modernBuf;
-    modernBuf.writeUnsignedVarInt(1u);
-    auto const modernEntry = encodeDimensionDataModernEntry("minecraft:nether", 0, 128, 1, 1, kPackId, "hell", 192, 0u);
-    modernBuf.write(modernEntry.data(), modernEntry.size());
-
-    // Truncated modern payload
-    EXPECT_FALSE(parseDimensionData(modernBuf.view().substr(0, modernBuf.view().size() - 1u)).has_value());
-
-    // Trailing byte on modern payload
-    std::string modernWithTrailing(modernBuf.view());
-    modernWithTrailing.push_back('\x00');
-    EXPECT_FALSE(parseDimensionData(modernWithTrailing).has_value());
-
-    // Trailing byte on empty list
-    EXPECT_FALSE(parseDimensionData(std::string_view("\x00\x00", 2)).has_value());
-
-    // Invalid renderClouds (> 1)
-    ByteBuffer badRenderClouds;
-    badRenderClouds.writeUnsignedVarInt(1u);
-    auto const badRenderEntry =
-        encodeDimensionDataModernEntry("minecraft:nether", 0, 128, 1, 1, kPackId, "hell", 192, 2u);
-    badRenderClouds.write(badRenderEntry.data(), badRenderEntry.size());
-    EXPECT_FALSE(parseDimensionData(badRenderClouds.view()).has_value());
-
-    // Non-positive heightRange (0 and negative)
-    for (int32_t const badRange : {int32_t{0}, int32_t{-16}}) {
-        ByteBuffer badHeight;
-        badHeight.writeUnsignedVarInt(1u);
-        auto const badEntry =
-            encodeDimensionDataModernEntry("minecraft:nether", 0, badRange, 1, 1, kPackId, "hell", 192, 0u);
-        badHeight.write(badEntry.data(), badEntry.size());
-        EXPECT_FALSE(parseDimensionData(badHeight.view()).has_value());
-    }
-
-    // Overflowing minimumY + heightRange
-    ByteBuffer overflowHeight;
-    overflowHeight.writeUnsignedVarInt(1u);
-    auto const overflowEntry = encodeDimensionDataModernEntry(
-        "custom:overflow",
-        std::numeric_limits<int32_t>::max(),
-        16,
-        1,
-        1001,
-        kPackId,
-        "plains",
-        192,
-        1u
-    );
-    overflowHeight.write(overflowEntry.data(), overflowEntry.size());
-    EXPECT_FALSE(parseDimensionData(overflowHeight.view()).has_value());
-
-    // Legacy truncated, trailing byte, and inverted height
-    ByteBuffer legacyBuf;
-    legacyBuf.writeUnsignedVarInt(1u);
-    auto const legacyEntry = encodeDimensionDataLegacyEntry("minecraft:nether", 128, 0, 1);
-    legacyBuf.write(legacyEntry.data(), legacyEntry.size());
-    EXPECT_FALSE(parseDimensionData(legacyBuf.view().substr(0, legacyBuf.view().size() - 1u)).has_value());
-
-    std::string legacyWithTrailing(legacyBuf.view());
-    legacyWithTrailing.push_back('\x01');
-    EXPECT_FALSE(parseDimensionData(legacyWithTrailing).has_value());
-
-    ByteBuffer invertedLegacy;
-    invertedLegacy.writeUnsignedVarInt(1u);
-    auto const invertedEntry = encodeDimensionDataLegacyEntry("minecraft:nether", 0, 128, 1);
-    invertedLegacy.write(invertedEntry.data(), invertedEntry.size());
-    EXPECT_FALSE(parseDimensionData(invertedLegacy.view()).has_value());
-
-    // Count > 256 rejected
-    ByteBuffer overCap;
-    overCap.writeUnsignedVarInt(257u);
-    EXPECT_FALSE(parseDimensionData(overCap.view()).has_value());
 }
 
 [[nodiscard]] std::string encodeSetDisplayObjectivePayload(
@@ -1349,55 +1114,58 @@ TEST(BedrockWireCodecTest, RejectsInvalidDimensionDataPayloads) {
     return std::move(buf.mBuffer);
 }
 
-TEST(BedrockWireCodecTest, ParsesSetDisplayObjectiveHeader) {
-    auto const fullPayload = encodeSetDisplayObjectivePayload("sidebar", "kills", "Top Kills", "dummy", 1);
-    auto const parsed      = parseSetDisplayObjectiveHeader(fullPayload);
+TEST(PacketCodecTest, ParsesSetDisplayObjectiveHeader) {
+    auto const& codec       = ports::packetCodec();
+    auto const  fullPayload = encodeSetDisplayObjectivePayload("sidebar", "kills", "Top Kills", "dummy", 1);
+    auto const  parsed      = codec.parseSetDisplayObjectiveHeader(fullPayload);
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(parsed->displaySlot, "sidebar");
     EXPECT_EQ(parsed->objectiveName, "kills");
 
     auto const emptyObjPayload = encodeSetDisplayObjectivePayload("list", "", "", "dummy", 0);
-    auto const emptyObjParsed  = parseSetDisplayObjectiveHeader(emptyObjPayload);
+    auto const emptyObjParsed  = codec.parseSetDisplayObjectiveHeader(emptyObjPayload);
     ASSERT_TRUE(emptyObjParsed.has_value());
     EXPECT_EQ(emptyObjParsed->displaySlot, "list");
     EXPECT_EQ(emptyObjParsed->objectiveName, "");
 
     // Empty payload and truncated payloads
-    EXPECT_FALSE(parseSetDisplayObjectiveHeader({}).has_value());
+    EXPECT_FALSE(codec.parseSetDisplayObjectiveHeader({}).has_value());
 
     ByteBuffer onlySlot;
     onlySlot.writeString("sidebar");
-    EXPECT_FALSE(parseSetDisplayObjectiveHeader(onlySlot.view()).has_value());
+    EXPECT_FALSE(codec.parseSetDisplayObjectiveHeader(onlySlot.view()).has_value());
 
     ByteBuffer truncatedObjective;
     truncatedObjective.writeString("sidebar");
     truncatedObjective.writeUnsignedVarInt(10u);
     truncatedObjective.write("abc", 3u);
-    EXPECT_FALSE(parseSetDisplayObjectiveHeader(truncatedObjective.view()).has_value());
+    EXPECT_FALSE(codec.parseSetDisplayObjectiveHeader(truncatedObjective.view()).has_value());
 }
 
-TEST(BedrockWireCodecTest, RoundTripsAndValidatesRemoveObjective) {
-    auto const encoded = encodeRemoveObjective("sidebar_stats");
-    auto const parsed  = parseRemoveObjectiveName(encoded);
+TEST(PacketCodecTest, RoundTripsAndValidatesRemoveObjective) {
+    auto const& codec   = ports::packetCodec();
+    auto const  encoded = codec.encodeRemoveObjective("sidebar_stats");
+    auto const  parsed  = codec.parseRemoveObjectiveName(encoded);
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(*parsed, "sidebar_stats");
 
-    auto const emptyEncoded = encodeRemoveObjective("");
-    auto const emptyParsed  = parseRemoveObjectiveName(emptyEncoded);
+    auto const emptyEncoded = codec.encodeRemoveObjective("");
+    auto const emptyParsed  = codec.parseRemoveObjectiveName(emptyEncoded);
     ASSERT_TRUE(emptyParsed.has_value());
     EXPECT_EQ(*emptyParsed, "");
 
     // Trailing byte rejected
     std::string withTrailing = encoded;
     withTrailing.push_back('\x00');
-    EXPECT_FALSE(parseRemoveObjectiveName(withTrailing).has_value());
+    EXPECT_FALSE(codec.parseRemoveObjectiveName(withTrailing).has_value());
 
     // Empty and truncated payloads rejected
-    EXPECT_FALSE(parseRemoveObjectiveName({}).has_value());
-    EXPECT_FALSE(parseRemoveObjectiveName(std::string_view(encoded).substr(0, encoded.size() - 1u)).has_value());
+    EXPECT_FALSE(codec.parseRemoveObjectiveName({}).has_value());
+    EXPECT_FALSE(codec.parseRemoveObjectiveName(std::string_view(encoded).substr(0, encoded.size() - 1u)).has_value());
 }
 
-TEST(BedrockWireCodecTest, TracksScoreboardObjectivesAndBuildsRemovalPayloads) {
+TEST(ReplayScoreboardTrackerTest, TracksScoreboardObjectivesAndBuildsRemovalPayloads) {
+    auto const& codec = ports::packetCodec();
     playback::core::replay::ReplayScoreboardTracker tracker;
     EXPECT_TRUE(tracker.empty());
     EXPECT_EQ(tracker.size(), 0u);
@@ -1424,7 +1192,7 @@ TEST(BedrockWireCodecTest, TracksScoreboardObjectivesAndBuildsRemovalPayloads) {
     EXPECT_FALSE(tracker.contains(""));
 
     // Observe RemoveObjective (106)
-    tracker.observePacket(PacketIds::RemoveObjective, encodeRemoveObjective("m_board"));
+    tracker.observePacket(PacketIds::RemoveObjective, codec.encodeRemoveObjective("m_board"));
     EXPECT_EQ(tracker.size(), 2u);
     EXPECT_FALSE(tracker.contains("m_board"));
 
@@ -1445,8 +1213,8 @@ TEST(BedrockWireCodecTest, TracksScoreboardObjectivesAndBuildsRemovalPayloads) {
     EXPECT_TRUE(tracker.empty());
     ASSERT_EQ(payloads.size(), 2u);
 
-    auto const decoded0 = parseRemoveObjectiveName(payloads[0]);
-    auto const decoded1 = parseRemoveObjectiveName(payloads[1]);
+    auto const decoded0 = codec.parseRemoveObjectiveName(payloads[0]);
+    auto const decoded1 = codec.parseRemoveObjectiveName(payloads[1]);
     ASSERT_TRUE(decoded0.has_value());
     ASSERT_TRUE(decoded1.has_value());
     EXPECT_EQ(*decoded0, "alpha");
@@ -1460,7 +1228,8 @@ TEST(BedrockWireCodecTest, TracksScoreboardObjectivesAndBuildsRemovalPayloads) {
     EXPECT_EQ(tracker.size(), 0u);
 }
 
-TEST(BedrockWireCodecTest, ParsesContainerOpenAndCloseHeaders) {
+TEST(PacketCodecTest, ParsesContainerOpenAndCloseHeaders) {
+    auto const& codec = ports::packetCodec();
     // Valid ContainerOpen with negative block coordinates and negative entity unique ID
     ByteBuffer openBuf;
     openBuf.writeByte(static_cast<uint8_t>(int8_t{2}));
@@ -1470,7 +1239,7 @@ TEST(BedrockWireCodecTest, ParsesContainerOpenAndCloseHeaders) {
     openBuf.writeVarInt(-512);
     openBuf.writeVarInt64(-9876543210LL);
 
-    auto const parsedOpen = parseContainerOpenHeader(openBuf.view());
+    auto const parsedOpen = codec.parseContainerOpenHeader(openBuf.view());
     ASSERT_TRUE(parsedOpen.has_value());
     EXPECT_EQ(parsedOpen->containerId, 2);
     EXPECT_EQ(parsedOpen->containerType, 0);
@@ -1482,24 +1251,24 @@ TEST(BedrockWireCodecTest, ParsesContainerOpenAndCloseHeaders) {
     // Trailing-byte rejection on ContainerOpen
     std::string openWithTrailing(openBuf.view());
     openWithTrailing.push_back('\x00');
-    EXPECT_FALSE(parseContainerOpenHeader(openWithTrailing).has_value());
+    EXPECT_FALSE(codec.parseContainerOpenHeader(openWithTrailing).has_value());
 
     // Truncated ContainerOpen payloads rejected
-    EXPECT_FALSE(parseContainerOpenHeader({}).has_value());
-    EXPECT_FALSE(parseContainerOpenHeader(openBuf.view().substr(0, 1u)).has_value());
-    EXPECT_FALSE(parseContainerOpenHeader(openBuf.view().substr(0, 2u)).has_value());
-    EXPECT_FALSE(parseContainerOpenHeader(openBuf.view().substr(0, openBuf.view().size() - 1u)).has_value());
+    EXPECT_FALSE(codec.parseContainerOpenHeader({}).has_value());
+    EXPECT_FALSE(codec.parseContainerOpenHeader(openBuf.view().substr(0, 1u)).has_value());
+    EXPECT_FALSE(codec.parseContainerOpenHeader(openBuf.view().substr(0, 2u)).has_value());
+    EXPECT_FALSE(codec.parseContainerOpenHeader(openBuf.view().substr(0, openBuf.view().size() - 1u)).has_value());
 
     // ContainerClose encode / parse round-trip
-    auto const closeServer       = encodeContainerClose(5, 0, true);
-    auto const parsedCloseServer = parseContainerCloseHeader(closeServer);
+    auto const closeServer       = codec.encodeContainerClose(5, 0, true);
+    auto const parsedCloseServer = codec.parseContainerCloseHeader(closeServer);
     ASSERT_TRUE(parsedCloseServer.has_value());
     EXPECT_EQ(parsedCloseServer->containerId, 5);
     EXPECT_EQ(parsedCloseServer->containerType, 0);
     EXPECT_TRUE(parsedCloseServer->serverInitiatedClose);
 
-    auto const closeClient       = encodeContainerClose(-1, -9, false);
-    auto const parsedCloseClient = parseContainerCloseHeader(closeClient);
+    auto const closeClient       = codec.encodeContainerClose(-1, -9, false);
+    auto const parsedCloseClient = codec.parseContainerCloseHeader(closeClient);
     ASSERT_TRUE(parsedCloseClient.has_value());
     EXPECT_EQ(parsedCloseClient->containerId, -1);
     EXPECT_EQ(parsedCloseClient->containerType, -9);
@@ -1508,18 +1277,19 @@ TEST(BedrockWireCodecTest, ParsesContainerOpenAndCloseHeaders) {
     // Invalid bool byte (> 1) rejected
     std::string const invalidBool2{static_cast<char>(5), static_cast<char>(0), static_cast<char>(2)};
     std::string const invalidBoolFF{static_cast<char>(5), static_cast<char>(0), static_cast<char>(0xff)};
-    EXPECT_FALSE(parseContainerCloseHeader(invalidBool2).has_value());
-    EXPECT_FALSE(parseContainerCloseHeader(invalidBoolFF).has_value());
+    EXPECT_FALSE(codec.parseContainerCloseHeader(invalidBool2).has_value());
+    EXPECT_FALSE(codec.parseContainerCloseHeader(invalidBoolFF).has_value());
 
     // Trailing-byte and truncated ContainerClose payloads rejected
     std::string closeWithTrailing = closeServer;
     closeWithTrailing.push_back('\x00');
-    EXPECT_FALSE(parseContainerCloseHeader(closeWithTrailing).has_value());
-    EXPECT_FALSE(parseContainerCloseHeader({}).has_value());
-    EXPECT_FALSE(parseContainerCloseHeader(std::string_view(closeServer).substr(0, 2u)).has_value());
+    EXPECT_FALSE(codec.parseContainerCloseHeader(closeWithTrailing).has_value());
+    EXPECT_FALSE(codec.parseContainerCloseHeader({}).has_value());
+    EXPECT_FALSE(codec.parseContainerCloseHeader(std::string_view(closeServer).substr(0, 2u)).has_value());
 }
 
-TEST(BedrockWireCodecTest, ParsesUpdateTradeAndUpdateEquipHeaders) {
+TEST(PacketCodecTest, ParsesUpdateTradeAndUpdateEquipHeaders) {
+    auto const& codec = ports::packetCodec();
     // UpdateTrade header prefix with negative ZigZag32/64 values and trailing NBT bytes preserved
     ByteBuffer tradeBuf;
     tradeBuf.writeByte(static_cast<uint8_t>(int8_t{3}));
@@ -1531,7 +1301,7 @@ TEST(BedrockWireCodecTest, ParsesUpdateTradeAndUpdateEquipHeaders) {
     std::size_t const tradeHeaderSize = static_cast<std::size_t>(tradeBuf.getWritePointer());
     tradeBuf.write("\x0a\x00\x00\xde\xad\xbe\xef", 7u);
 
-    auto const parsedTrade = parseUpdateTradeHeader(tradeBuf.view());
+    auto const parsedTrade = codec.parseUpdateTradeHeader(tradeBuf.view());
     ASSERT_TRUE(parsedTrade.has_value());
     EXPECT_EQ(parsedTrade->containerId, 3);
     EXPECT_EQ(parsedTrade->containerType, 15);
@@ -1541,10 +1311,10 @@ TEST(BedrockWireCodecTest, ParsesUpdateTradeAndUpdateEquipHeaders) {
     EXPECT_EQ(parsedTrade->lastTradingPlayer, -1000000007LL);
 
     // Truncated UpdateTrade headers rejected
-    EXPECT_FALSE(parseUpdateTradeHeader({}).has_value());
-    EXPECT_FALSE(parseUpdateTradeHeader(tradeBuf.view().substr(0, 1u)).has_value());
-    EXPECT_FALSE(parseUpdateTradeHeader(tradeBuf.view().substr(0, 2u)).has_value());
-    EXPECT_FALSE(parseUpdateTradeHeader(tradeBuf.view().substr(0, tradeHeaderSize - 1u)).has_value());
+    EXPECT_FALSE(codec.parseUpdateTradeHeader({}).has_value());
+    EXPECT_FALSE(codec.parseUpdateTradeHeader(tradeBuf.view().substr(0, 1u)).has_value());
+    EXPECT_FALSE(codec.parseUpdateTradeHeader(tradeBuf.view().substr(0, 2u)).has_value());
+    EXPECT_FALSE(codec.parseUpdateTradeHeader(tradeBuf.view().substr(0, tradeHeaderSize - 1u)).has_value());
 
     // UpdateEquip header prefix with negative ZigZag32/64 values and trailing NBT bytes preserved
     ByteBuffer equipBuf;
@@ -1555,7 +1325,7 @@ TEST(BedrockWireCodecTest, ParsesUpdateTradeAndUpdateEquipHeaders) {
     std::size_t const equipHeaderSize = static_cast<std::size_t>(equipBuf.getWritePointer());
     equipBuf.write("\x0a\x01\x02\x03\x00", 5u);
 
-    auto const parsedEquip = parseUpdateEquipHeader(equipBuf.view());
+    auto const parsedEquip = codec.parseUpdateEquipHeader(equipBuf.view());
     ASSERT_TRUE(parsedEquip.has_value());
     EXPECT_EQ(parsedEquip->containerId, 4);
     EXPECT_EQ(parsedEquip->containerType, 12);
@@ -1563,13 +1333,13 @@ TEST(BedrockWireCodecTest, ParsesUpdateTradeAndUpdateEquipHeaders) {
     EXPECT_EQ(parsedEquip->entityUniqueId, -7777777777LL);
 
     // Truncated UpdateEquip headers rejected
-    EXPECT_FALSE(parseUpdateEquipHeader({}).has_value());
-    EXPECT_FALSE(parseUpdateEquipHeader(equipBuf.view().substr(0, 1u)).has_value());
-    EXPECT_FALSE(parseUpdateEquipHeader(equipBuf.view().substr(0, 2u)).has_value());
-    EXPECT_FALSE(parseUpdateEquipHeader(equipBuf.view().substr(0, equipHeaderSize - 1u)).has_value());
+    EXPECT_FALSE(codec.parseUpdateEquipHeader({}).has_value());
+    EXPECT_FALSE(codec.parseUpdateEquipHeader(equipBuf.view().substr(0, 1u)).has_value());
+    EXPECT_FALSE(codec.parseUpdateEquipHeader(equipBuf.view().substr(0, 2u)).has_value());
+    EXPECT_FALSE(codec.parseUpdateEquipHeader(equipBuf.view().substr(0, equipHeaderSize - 1u)).has_value());
 }
 
-TEST(BedrockWireCodecTest, TracksScreenPreviewIntervalsAndPoppableScreens) {
+TEST(ReplayScreenPreviewStateTest, TracksScreenPreviewIntervalsAndPoppableScreens) {
     // Poppable screen classification
     EXPECT_TRUE(playback::core::replay::isReplayPoppableScreen("inventory_screen"));
     EXPECT_TRUE(playback::core::replay::isReplayPoppableScreen("small_chest_screen"));

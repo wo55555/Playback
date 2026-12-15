@@ -1,7 +1,6 @@
 #include "playback/core/replay/ReplayPacketStreamer.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
-#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayDimensionState.h"
@@ -1240,7 +1239,7 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
                 }
             }
         } else if (evt.packetId == protocol::PacketIds::RemoveActor) {
-            if (auto const uid = protocol::parseRemoveActorUniqueId(evt.payload)) {
+            if (auto const uid = ports::packetCodec().parseRemoveActorUniqueId(evt.payload)) {
                 mEntityPoses.erase(*uid);
             }
         }

@@ -1,7 +1,6 @@
 #include "playback/core/replay/ReplayArchiveDispatch.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
-#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayDimensionState.h"
@@ -732,7 +731,7 @@ void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt,
             mPlayerUuidChoices.try_emplace(std::move(uuidStr), uid);
         }
     } else if (pkt.packetId == protocol::PacketIds::RemoveActor) {
-        if (auto const uid = protocol::parseRemoveActorUniqueId(pkt.payload)) {
+        if (auto const uid = ports::packetCodec().parseRemoveActorUniqueId(pkt.payload)) {
             mEntityPoses.erase(*uid);
             mPoseHistory.remove(renderKeyFor(*uid));
         }

@@ -28,7 +28,6 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
-#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/ports/PacketCodec.h"
@@ -1390,7 +1389,7 @@ TEST(GameRuntimeReplayBackendTest, ClearsTrackedObjectivesBeforeNextSnapshot) {
     backend.applyGamePacket(PacketIds::SetDisplayObjective, makeSetDisplayObjective("sidebar", "objAlpha"));
     backend.applyGamePacket(PacketIds::SetDisplayObjective, makeSetDisplayObjective("list", "objBeta"));
     backend.endSnapshot(0);
-    backend.applyGamePacket(PacketIds::RemoveObjective, playback::core::protocol::encodeRemoveObjective("objAlpha"));
+    backend.applyGamePacket(PacketIds::RemoveObjective, ports::packetCodec().encodeRemoveObjective("objAlpha"));
 
     backend.clearPendingDispatches();
     runtime.injectedPackets.clear();
@@ -1405,12 +1404,12 @@ TEST(GameRuntimeReplayBackendTest, ClearsTrackedObjectivesBeforeNextSnapshot) {
     ASSERT_EQ(runtime.injectedPackets.size(), 2u);
     EXPECT_EQ(runtime.injectedPackets[0].first, PacketIds::RemoveObjective);
     EXPECT_EQ(
-        playback::core::protocol::parseRemoveObjectiveName(runtime.injectedPackets[0].second),
+        ports::packetCodec().parseRemoveObjectiveName(runtime.injectedPackets[0].second),
         std::optional<std::string>{"objBeta"}
     );
     EXPECT_EQ(runtime.injectedPackets[1].first, PacketIds::SetDisplayObjective);
     auto const secondHeader =
-        playback::core::protocol::parseSetDisplayObjectiveHeader(runtime.injectedPackets[1].second);
+        ports::packetCodec().parseSetDisplayObjectiveHeader(runtime.injectedPackets[1].second);
     ASSERT_TRUE(secondHeader.has_value());
     EXPECT_EQ(secondHeader->objectiveName, "objGamma");
 
@@ -1428,7 +1427,7 @@ TEST(GameRuntimeReplayBackendTest, ClearsTrackedObjectivesBeforeNextSnapshot) {
     ASSERT_EQ(runtime.injectedPackets.size(), 1u);
     EXPECT_EQ(runtime.injectedPackets[0].first, PacketIds::SetDisplayObjective);
     auto const freshHeader =
-        playback::core::protocol::parseSetDisplayObjectiveHeader(runtime.injectedPackets[0].second);
+        ports::packetCodec().parseSetDisplayObjectiveHeader(runtime.injectedPackets[0].second);
     ASSERT_TRUE(freshHeader.has_value());
     EXPECT_EQ(freshHeader->objectiveName, "objDelta");
 

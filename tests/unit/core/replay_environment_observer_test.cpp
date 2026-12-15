@@ -1,8 +1,8 @@
 #include "playback/core/replay/ReplayEnvironmentObserver.h"
 
 #include "playback/core/format/ByteBuffer.h"
-#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/ports/PacketCodec.h"
 
 #include <string>
 #include <string_view>
@@ -14,9 +14,6 @@ namespace playback::core::replay {
 namespace {
 
 using playback::core::format::ByteBuffer;
-using playback::core::protocol::encodeGameRulesChanged;
-using playback::core::protocol::GameRuleEntry;
-using playback::core::protocol::GameRuleType;
 namespace PacketIds = playback::core::protocol::PacketIds;
 
 std::string setTimePayload(std::int32_t ticks) {
@@ -35,19 +32,19 @@ std::string levelEventPayload(std::int32_t eventId, std::int32_t data) {
     return std::string(buf.view());
 }
 
-GameRuleEntry boolRule(std::string name, bool value) {
-    GameRuleEntry rule;
+ports::GameRuleEntry boolRule(std::string name, bool value) {
+    ports::GameRuleEntry rule;
     rule.name      = std::move(name);
     rule.editable  = true;
-    rule.type      = GameRuleType::Bool;
+    rule.type      = ports::GameRuleType::Bool;
     rule.boolValue = value;
     return rule;
 }
 
-GameRuleEntry intRule(std::string name, std::uint32_t bits) {
-    GameRuleEntry rule;
+ports::GameRuleEntry intRule(std::string name, std::uint32_t bits) {
+    ports::GameRuleEntry rule;
     rule.name    = std::move(name);
-    rule.type    = GameRuleType::Int;
+    rule.type    = ports::GameRuleType::Int;
     rule.intBits = bits;
     return rule;
 }
@@ -109,19 +106,20 @@ TEST(ReplayEnvironmentObserverTest, UnrelatedLevelEventForwardsUnchanged) {
 TEST(ReplayEnvironmentObserverTest, FiltersCycleRulesAndKeepsOthers) {
     ReplayEnvironmentState     state;
     ReplayEnvironmentObserver  observer(state);
-    std::vector<GameRuleEntry> rules{
+    std::vector<ports::GameRuleEntry> rules{
         boolRule("doDaylightCycle", false),
         intRule("randomtickspeed", 3u),
         boolRule("DOWEATHERCYCLE", true),
     };
 
-    ObserveResult const result = observer.observe(PacketIds::GameRulesChanged, encodeGameRulesChanged(rules));
+    ObserveResult const result =
+        observer.observe(PacketIds::GameRulesChanged, ports::packetCodec().encodeGameRulesChanged(rules));
     EXPECT_FALSE(result.consumed);
     ASSERT_TRUE(result.rewritten.has_value());
     EXPECT_FALSE(state.doDaylightCycle());
     EXPECT_TRUE(state.doWeatherCycle());
 
-    auto const rewritten = playback::core::protocol::parseGameRulesChanged(*result.rewritten);
+    auto const rewritten = ports::packetCodec().parseGameRulesChanged(*result.rewritten);
     ASSERT_TRUE(rewritten.has_value());
     ASSERT_EQ(rewritten->rules.size(), 1u);
     EXPECT_EQ(rewritten->rules[0].name, "randomtickspeed");
@@ -129,26 +127,28 @@ TEST(ReplayEnvironmentObserverTest, FiltersCycleRulesAndKeepsOthers) {
 }
 
 TEST(ReplayEnvironmentObserverTest, NonBoolCycleRuleIsFilteredButNotNoted) {
-    ReplayEnvironmentState     state;
-    ReplayEnvironmentObserver  observer(state);
-    std::vector<GameRuleEntry> rules{intRule("dodaylightcycle", 7u), boolRule("pvp", true)};
+    ReplayEnvironmentState            state;
+    ReplayEnvironmentObserver         observer(state);
+    std::vector<ports::GameRuleEntry> rules{intRule("dodaylightcycle", 7u), boolRule("pvp", true)};
 
-    ObserveResult const result = observer.observe(PacketIds::GameRulesChanged, encodeGameRulesChanged(rules));
+    ObserveResult const result =
+        observer.observe(PacketIds::GameRulesChanged, ports::packetCodec().encodeGameRulesChanged(rules));
     EXPECT_FALSE(result.consumed);
     EXPECT_TRUE(state.doDaylightCycle());
     ASSERT_TRUE(result.rewritten.has_value());
-    auto const rewritten = playback::core::protocol::parseGameRulesChanged(*result.rewritten);
+    auto const rewritten = ports::packetCodec().parseGameRulesChanged(*result.rewritten);
     ASSERT_TRUE(rewritten.has_value());
     ASSERT_EQ(rewritten->rules.size(), 1u);
     EXPECT_EQ(rewritten->rules[0].name, "pvp");
 }
 
 TEST(ReplayEnvironmentObserverTest, EmptyFilteredRulesAreConsumed) {
-    ReplayEnvironmentState     state;
-    ReplayEnvironmentObserver  observer(state);
-    std::vector<GameRuleEntry> rules{boolRule("dodaylightcycle", true), boolRule("doweathercycle", false)};
+    ReplayEnvironmentState            state;
+    ReplayEnvironmentObserver         observer(state);
+    std::vector<ports::GameRuleEntry> rules{boolRule("dodaylightcycle", true), boolRule("doweathercycle", false)};
 
-    ObserveResult const result = observer.observe(PacketIds::GameRulesChanged, encodeGameRulesChanged(rules));
+    ObserveResult const result =
+        observer.observe(PacketIds::GameRulesChanged, ports::packetCodec().encodeGameRulesChanged(rules));
     EXPECT_TRUE(result.consumed);
     EXPECT_FALSE(result.rewritten.has_value());
     EXPECT_TRUE(state.doDaylightCycle());
@@ -158,25 +158,35 @@ TEST(ReplayEnvironmentObserverTest, EmptyFilteredRulesAreConsumed) {
 TEST(ReplayEnvironmentObserverTest, DaylightSwallowFlagsComeFromCaller) {
     ReplayEnvironmentState state;
     state.applyStartGame(true, true, true, 0.0f, 0.0f);
-    ReplayEnvironmentObserver  observer(state);
-    std::vector<GameRuleEntry> rules{boolRule("dodaylightcycle", true)};
+    ReplayEnvironmentObserver         observer(state);
+    std::vector<ports::GameRuleEntry> rules{boolRule("dodaylightcycle", true)};
 
-    ObserveResult const swallowed =
-        observer.observe(PacketIds::GameRulesChanged, encodeGameRulesChanged(rules), true, false, false);
+    ObserveResult const swallowed = observer.observe(
+        PacketIds::GameRulesChanged,
+        ports::packetCodec().encodeGameRulesChanged(rules),
+        true,
+        false,
+        false
+    );
     EXPECT_TRUE(swallowed.consumed);
     EXPECT_FALSE(state.doDaylightCycle());
 
-    ObserveResult const accepted =
-        observer.observe(PacketIds::GameRulesChanged, encodeGameRulesChanged(rules), false, false, false);
+    ObserveResult const accepted = observer.observe(
+        PacketIds::GameRulesChanged,
+        ports::packetCodec().encodeGameRulesChanged(rules),
+        false,
+        false,
+        false
+    );
     EXPECT_TRUE(accepted.consumed);
     EXPECT_TRUE(state.doDaylightCycle());
 }
 
 TEST(ReplayEnvironmentObserverTest, UnrelatedRulesForwardUntouched) {
-    ReplayEnvironmentState     state;
-    ReplayEnvironmentObserver  observer(state);
-    std::vector<GameRuleEntry> rules{boolRule("pvp", false), intRule("randomtickspeed", 4u)};
-    std::string const          payload = encodeGameRulesChanged(rules);
+    ReplayEnvironmentState            state;
+    ReplayEnvironmentObserver         observer(state);
+    std::vector<ports::GameRuleEntry> rules{boolRule("pvp", false), intRule("randomtickspeed", 4u)};
+    std::string const                 payload = ports::packetCodec().encodeGameRulesChanged(rules);
 
     ObserveResult const result = observer.observe(PacketIds::GameRulesChanged, payload);
     EXPECT_FALSE(result.consumed);
@@ -231,22 +241,25 @@ TEST(ReplayEnvironmentObserverTest, CycleRuleFilteredTracksPureMixedAndNonCycleR
     ReplayEnvironmentState    state;
     ReplayEnvironmentObserver observer(state);
 
-    std::vector<GameRuleEntry> const pureRules{boolRule("dodaylightcycle", false)};
-    ObserveResult const pure = observer.observe(PacketIds::GameRulesChanged, encodeGameRulesChanged(pureRules));
+    std::vector<ports::GameRuleEntry> const pureRules{boolRule("dodaylightcycle", false)};
+    ObserveResult const                     pure =
+        observer.observe(PacketIds::GameRulesChanged, ports::packetCodec().encodeGameRulesChanged(pureRules));
     EXPECT_TRUE(pure.consumed);
     EXPECT_FALSE(pure.weatherEventChanged);
     EXPECT_TRUE(pure.cycleRuleFiltered);
     EXPECT_FALSE(pure.rewritten.has_value());
 
-    std::vector<GameRuleEntry> const mixedRules{boolRule("doweathercycle", false), boolRule("pvp", true)};
-    ObserveResult const mixed = observer.observe(PacketIds::GameRulesChanged, encodeGameRulesChanged(mixedRules));
+    std::vector<ports::GameRuleEntry> const mixedRules{boolRule("doweathercycle", false), boolRule("pvp", true)};
+    ObserveResult const                     mixed =
+        observer.observe(PacketIds::GameRulesChanged, ports::packetCodec().encodeGameRulesChanged(mixedRules));
     EXPECT_FALSE(mixed.consumed);
     EXPECT_FALSE(mixed.weatherEventChanged);
     EXPECT_TRUE(mixed.cycleRuleFiltered);
     EXPECT_TRUE(mixed.rewritten.has_value());
 
-    std::vector<GameRuleEntry> const nonCycleRules{boolRule("pvp", false), intRule("randomtickspeed", 3u)};
-    ObserveResult const nonCycle = observer.observe(PacketIds::GameRulesChanged, encodeGameRulesChanged(nonCycleRules));
+    std::vector<ports::GameRuleEntry> const nonCycleRules{boolRule("pvp", false), intRule("randomtickspeed", 3u)};
+    ObserveResult const                     nonCycle =
+        observer.observe(PacketIds::GameRulesChanged, ports::packetCodec().encodeGameRulesChanged(nonCycleRules));
     EXPECT_FALSE(nonCycle.consumed);
     EXPECT_FALSE(nonCycle.weatherEventChanged);
     EXPECT_FALSE(nonCycle.cycleRuleFiltered);

@@ -1,5 +1,5 @@
 #include "playback/core/format/ByteBuffer.h"
-#include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/GameRuntimeReplayBackend.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
@@ -19,9 +19,8 @@ namespace {
 namespace PacketIds = playback::core::protocol::PacketIds;
 
 using playback::core::format::ByteBuffer;
-using playback::core::protocol::encodeGameRulesChanged;
-using playback::core::protocol::GameRuleEntry;
-using playback::core::protocol::GameRuleType;
+using ports::GameRuleEntry;
+using ports::GameRuleType;
 using playback::testing::fakes::FakeGameRuntime;
 
 // Manual StartGame body walked by applyStartGameEnvironment. A day-cycle stop
@@ -89,7 +88,7 @@ std::string daylightRule(bool value) {
     rule.type      = GameRuleType::Bool;
     rule.boolValue = value;
     GameRuleEntry const rules[]{rule};
-    return encodeGameRulesChanged(rules);
+    return ports::packetCodec().encodeGameRulesChanged(rules);
 }
 
 // Already in a world and unable to launch one, so enterReplayWorld joins immediately

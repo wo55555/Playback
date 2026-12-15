@@ -1,7 +1,7 @@
 #pragma once
 
-#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/ports/PacketCodec.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -20,14 +20,14 @@ class ReplayScoreboardTracker {
 public:
     void observePacket(uint16_t packetId, std::string_view payload) {
         if (packetId == protocol::PacketIds::SetDisplayObjective) {
-            if (auto header = protocol::parseSetDisplayObjectiveHeader(payload);
+            if (auto header = ports::packetCodec().parseSetDisplayObjectiveHeader(payload);
                 header && !header->objectiveName.empty()) {
                 mObjectiveNames.emplace(std::move(header->objectiveName));
             }
             return;
         }
         if (packetId == protocol::PacketIds::RemoveObjective) {
-            if (auto name = protocol::parseRemoveObjectiveName(payload); name && !name->empty()) {
+            if (auto name = ports::packetCodec().parseRemoveObjectiveName(payload); name && !name->empty()) {
                 mObjectiveNames.erase(*name);
             }
         }
@@ -62,7 +62,7 @@ public:
         std::vector<std::string> payloads;
         payloads.reserve(names.size());
         for (auto const& name : names) {
-            payloads.push_back(protocol::encodeRemoveObjective(name));
+            payloads.push_back(ports::packetCodec().encodeRemoveObjective(name));
         }
         return payloads;
     }

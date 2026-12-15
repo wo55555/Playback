@@ -36,22 +36,22 @@ namespace {
 }
 
 // Trade and equipment screens identify an entity, but have no block position.
-std::optional<protocol::ContainerOpenHeader> screenHeader(uint16_t packetId, std::string_view payload) {
+std::optional<ports::ContainerOpenHeader> screenHeader(uint16_t packetId, std::string_view payload) {
     using namespace protocol::PacketIds;
     if (packetId == ContainerOpen) {
-        auto const open = protocol::parseContainerOpenHeader(payload);
+        auto const open = ports::packetCodec().parseContainerOpenHeader(payload);
         if (!open || open->containerType == -1) return std::nullopt; // Inventory
         return open;
     }
-    protocol::ContainerOpenHeader header{.containerType = -1};
+    ports::ContainerOpenHeader header{.containerType = -1};
     if (packetId == UpdateTrade) {
-        auto const trade = protocol::parseUpdateTradeHeader(payload);
+        auto const trade = ports::packetCodec().parseUpdateTradeHeader(payload);
         if (!trade) return std::nullopt;
         header.containerId    = trade->containerId;
         header.containerType  = trade->containerType;
         header.entityUniqueId = trade->entityUniqueId;
     } else if (packetId == UpdateEquip) {
-        auto const equip = protocol::parseUpdateEquipHeader(payload);
+        auto const equip = ports::packetCodec().parseUpdateEquipHeader(payload);
         if (!equip) return std::nullopt;
         header.containerId    = equip->containerId;
         header.containerType  = equip->containerType;
@@ -363,7 +363,7 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
             return;
         }
         if (packetId == protocol::PacketIds::RemoveActor) {
-            if (auto const id = protocol::parseRemoveActorUniqueId(payload)) {
+            if (auto const id = ports::packetCodec().parseRemoveActorUniqueId(payload)) {
                 if (mScreenPreviewState.shouldCloseForRemovedActor(*id)) closeScreenPreview();
                 if (mPendingScreenProbe && mPendingScreenProbe->preview.entityRaw == *id) cancelScreenProbe();
             }
@@ -735,7 +735,7 @@ void GameRuntimeReplayBackend::trackScreenPacket(uint16_t packetId, std::string_
     if (isScreenPreviewCloser(packetId)) {
         std::optional<int> closeId;
         if (packetId == protocol::PacketIds::ContainerClose) {
-            auto const close = protocol::parseContainerCloseHeader(payload);
+            auto const close = ports::packetCodec().parseContainerCloseHeader(payload);
             if (close && close->containerId != -1) closeId = close->containerId;
         }
         if (mScreenPreviewState.recordClose(packetId, closeId, mCurrentTick, seeking)) closeScreenPreview();
@@ -830,7 +830,7 @@ bool GameRuntimeReplayBackend::closeScreenPreview() {
     if (auto const& active = mScreenPreviewState.active()) {
         mRuntime.setContainerKeepOpen(false);
         if (isContainerScreenOpener(active->packetId)) {
-            auto payload = protocol::encodeContainerClose(
+            auto payload = ports::packetCodec().encodeContainerClose(
                 static_cast<int8_t>(active->id),
                 static_cast<int8_t>(active->type),
                 /*serverInitiatedClose=*/true

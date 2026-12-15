@@ -1,7 +1,6 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
-#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/GameRuntimeReplayBackend.h"
 #include "playback/core/replay/ReplayEngine.h"
@@ -255,7 +254,7 @@ struct RuntimeReplay {
     void expectClosed() const {
         ASSERT_EQ(runtime.injectedPackets.size(), 2u);
         EXPECT_EQ(runtime.injectedPackets.back().first, Packets::ContainerClose);
-        EXPECT_EQ(runtime.injectedPackets.back().second, core::protocol::encodeContainerClose(5, 0, true));
+        EXPECT_EQ(runtime.injectedPackets.back().second, ports::packetCodec().encodeContainerClose(5, 0, true));
         EXPECT_EQ(runtime.poppedScreens, std::vector<std::string>{"small_chest_screen"});
         ASSERT_FALSE(runtime.containerKeepOpenHistory.empty());
         EXPECT_FALSE(runtime.containerKeepOpenHistory.back());
@@ -507,7 +506,7 @@ TEST(GameRuntimeReplaySupportTest, ContainerChecksInventoryEntityAndBlockBeforeO
         EXPECT_EQ(h.runtime.injectedPackets.front().second, payload);
         EXPECT_EQ(h.runtime.containerKeepOpenHistory, std::vector<bool>{true});
         h.runtime.topScreen = "small_chest_screen";
-        h.backend.applyGamePacket(Packets::ContainerClose, core::protocol::encodeContainerClose(5, 0, false));
+        h.backend.applyGamePacket(Packets::ContainerClose, ports::packetCodec().encodeContainerClose(5, 0, false));
         h.expectClosed();
     }
 }
@@ -542,7 +541,7 @@ TEST(GameRuntimeReplaySupportTest, RecordedCloseCancelsDeferredBlockProbe) {
     h.runtime.knownBlockEntities.emplace(-2, 64, 7);
     h.backend.applyGamePacket(Packets::ContainerOpen, containerOpen());
     ASSERT_EQ(h.runtime.pendingGameThreadTasks.size(), 1u);
-    h.backend.applyGamePacket(Packets::ContainerClose, core::protocol::encodeContainerClose(5, 0, true));
+    h.backend.applyGamePacket(Packets::ContainerClose, ports::packetCodec().encodeContainerClose(5, 0, true));
     h.runtime.drainGameThreadTasks();
     h.backend.afterReplayTickAdvanced(false);
     h.runtime.drainGameThreadTasks();
