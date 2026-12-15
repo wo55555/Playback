@@ -365,6 +365,8 @@ public:
     // True only after readLocalDimensionId has returned >= 0 once in the current world session.
     [[nodiscard]] bool    hasObservedLocalDimension() const noexcept;
     [[nodiscard]] bool    isDimensionTransitionScreenVisible() const noexcept;
+    // Zero until the game thread observes a valid scale and reciprocal.
+    [[nodiscard]] float gameGuiScale() const noexcept;
 
     [[nodiscard]] std::vector<state::ViewportEntityView> queryWorldEntities() const;
 
@@ -490,6 +492,7 @@ private:
     void                 processPendingBlockPick();
     void                 clearBlockPickState();
     void        refreshReplayEnvironment(void* ci) noexcept;
+    void                 refreshGameGuiScale(void* ci) noexcept;
     void captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
     void applyCameraOverrideOnGameThread(void* ci, AndroidGameAnchors const& anchors, bool beforeUpdate) noexcept;
     void resetTurnTrackingState() noexcept;
@@ -545,6 +548,7 @@ private:
     std::atomic<bool>            mSuppressServerSubTick{false};
     std::atomic<bool>            mHasServerNetId{false};
     std::atomic<void*>           mClientInstance{nullptr};
+    std::atomic<float>           mGameGuiScale{0.0f};
     std::atomic<void*>           mScreenModel{nullptr};
     std::atomic<void*>           mClientNetworkHandler{nullptr};
     std::atomic<void*>           mInjectingPacket{nullptr};

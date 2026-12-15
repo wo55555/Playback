@@ -3092,6 +3092,110 @@ struct RprSlotInfo {
     return mask & ~overwrittenGpRegMask(w);
 }
 
+// GuiData initializes the scale to 3.0f and stores its floating-point reciprocal next to it.
+// The compiler can reorder the stores, use STP, or copy both floats from a constant pool.
+void collectGuiScaleOffsets(
+    RuntimeImage const& img,
+    uintptr_t           fn,
+    uint32_t const*     ins,
+    size_t              count,
+    std::set<int32_t>&  offsets
+) {
+    struct Store {
+        size_t  index;
+        int32_t off;
+        bool    scale;
+        bool    fp;
+    };
+    std::vector<Store>        stores;
+    uint32_t                  thisRegs = 1u; // x0
+    uint32_t                  threeW   = 0;
+    uint32_t                  threeS   = 0;
+    std::array<uintptr_t, 32> pages{};
+    uint32_t                  pageRegs = 0, packedX = 0, packedD = 0;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t const w = ins[i];
+        // D and X loads/stores differ only in the V bit for these addressing modes.
+        bool const     simd  = (w & 0x04000000u) != 0u;
+        uint32_t const gpOp  = w & ~0x04000000u;
+        auto           store = decStrXUimm(gpOp);
+        if (!store) store = decSturX(gpOp);
+        if (store && ((simd ? packedD : packedX) & (1u << store->rt)) && (thisRegs & (1u << store->rn))
+            && store->off >= 0x10 && store->off <= 0x200) {
+            offsets.insert(store->off);
+        }
+        auto record = [&](uint8_t base, int32_t off, uint8_t rt, bool fp) {
+            if (!(thisRegs & (1u << base)) || off < 0x10 || off > 0x200 + 4) return;
+            bool const scale = ((fp ? threeS : threeW) & (1u << rt)) != 0u;
+            if (!scale && !fp) return;
+            for (auto it = stores.rbegin(); it != stores.rend() && i - it->index <= 32u; ++it) {
+                if (scale && it->fp && it->off == off + 4) offsets.insert(off);
+                if (fp && it->scale && off == it->off + 4) offsets.insert(it->off);
+            }
+            stores.push_back({i, off, scale, fp});
+        };
+        if (auto const sw = decStrWUimm(w)) {
+            record(sw->rn, sw->off, sw->rt, false);
+        } else if (auto const ss = decStrSUimm(w)) {
+            record(ss->rn, ss->off, ss->rt, true);
+        } else if (auto const pair = decStpWSigned(w & ~0x04000000u)) {
+            // STP S and STP W share the signed offset encoding apart from the V bit.
+            bool const fp = (w & 0x04000000u) != 0u;
+            record(pair->rn, pair->off, pair->rt1, fp);
+            record(pair->rn, pair->off + 4, pair->rt2, fp);
+        }
+
+        thisRegs = updateTrackedRegMask(thisRegs, w);
+        if (!thisRegs) break;
+        uint32_t const dst      = 1u << (w & 31u);
+        uint32_t const src      = 1u << ((w >> 5) & 31u);
+        uint32_t       fpWrites = 0;
+        if ((w & 0x0E000000u) == 0x0E000000u || (w & 0x0E400000u) == 0x0C400000u) {
+            fpWrites = dst;
+            if ((w & 0x3E000000u) == 0x2C000000u) fpWrites |= 1u << ((w >> 10) & 31u);
+        }
+        packedD &= ~fpWrites;
+        if ((w & 0x3F000000u) == 0x1C000000u) packedD &= ~dst;         // SIMD literal load
+        if ((w & 0xFFFFFFE0u) == 0x1E211000u                           // FMOV Sd, #3.0
+            || ((w & 0xFFFFFC00u) == 0x1E270000u && (threeW & src))) { // FMOV Sd, Wn
+            threeS |= dst;
+        } else {
+            threeS &= ~fpWrites;
+        }
+        auto const bl  = decBBl(w, 0);
+        auto const blr = decBrBlr(w);
+        if ((bl && bl->isBl) || (blr && blr->isBlr)) {
+            threeS  &= 0x0000FF00u; // s8-s15 are preserved
+            packedD &= 0x0000FF00u;
+        }
+        uint32_t const overwritten  = overwrittenGpRegMask(w);
+        threeW                     &= ~overwritten;
+        if ((w & 0xFFFFFFE0u) == 0x52A80800u && (w & 31u) != 31u) { // MOVZ Wd, #0x4040, LSL #16
+            threeW |= dst;
+        }
+
+        // Resolve the address before invalidating the base for LDR Xn, [Xn, #imm].
+        uintptr_t const pc   = fn + i * 4u;
+        uintptr_t       pool = 0;
+        if (auto const ld = decLdrXUimm(gpOp); ld && (pageRegs & src)) {
+            pool = pages[ld->rn] + ld->off;
+        } else if ((gpOp & 0xFF000000u) == 0x58000000u) { // LDR Xt/Dt, literal
+            pool = pc + signExt((w >> 5) & 0x7FFFFu, 19) * 4;
+        }
+        pageRegs &= ~overwritten;
+        packedX  &= ~overwritten;
+        if (auto const ad = decAdrp(w, pc); ad && ad->rd < 31u) {
+            pages[ad->rd]  = ad->page;
+            pageRegs      |= dst;
+        }
+        if (pool && img.isRodata(pool) && img.isReadableAddr(pool, sizeof(uint64_t))
+            && img.readRelroU64(pool) == 0x3EAAAAAB40400000ULL) {
+            if (simd) packedD |= dst;
+            else if ((w & 31u) != 31u) packedX |= dst;
+        }
+    }
+}
+
 // Scans [startIdx, endIdx) for consecutive 32-bit loads at `+offW` and `+(offW + 4)`
 // (`0 <= offW <= 0x80`) from `resReg` before `xRes` is overwritten.
 [[nodiscard]] std::optional<int32_t>
@@ -5719,6 +5823,13 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
 
     // A8) ClientInstance::getGuiData (best-effort when GuiData RTTI is present)
     if (!guiDataCtorFns.empty()) {
+        std::set<int32_t> scaleOffsets;
+        for (uintptr_t f : guiDataCtorFns) {
+            auto const [size, ins, count] = img.getFuncInsns(f);
+            if (ins) collectGuiScaleOffsets(img, f, ins, count, scaleOffsets);
+        }
+        if (scaleOffsets.size() == 1u) out.guiDataScaleOff = *scaleOffsets.begin();
+
         int32_t guiOff = -1;
         for (uintptr_t f : guiDataCtorFns) {
             auto it = branchCallerMap.find(f);
@@ -10693,6 +10804,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
     X(ciRequestLeaveGameAsyncSlot)                                                                                     \
     X(ciGetGuiDataSlot)                                                                                                \
     X(ciGuiDataOff)                                                                                                    \
+    X(guiDataScaleOff)                                                                                                 \
     X(ciOnGameEventNotificationSlot)                                                                                   \
     X(mcSetSimTimePauseSlot)                                                                                           \
     X(mcSetSimTimeScaleSlot)                                                                                           \

@@ -1120,5 +1120,27 @@ TEST(TouchAndInputCoreTest, CompactMovementAutoHideAndFreeCameraMotionDetector) 
     EXPECT_FALSE(detector.update(true, 5.0f, 5.0f, 5.0f));
 }
 
+TEST(TouchAndInputCoreTest, CompactTimelineIgnoresCameraJitterAndTeleports) {
+    FreeCameraMotionDetector detector;
+    CompactMovementAutoHide  autoHide;
+    auto const               hiddenAt = [&](double time, float x, float y, float z) {
+        return autoHide.update({.freeCameraTranslating = detector.update(true, x, y, z), .nowSec = time});
+    };
+
+    EXPECT_FALSE(hiddenAt(0.0, 0.0f, 0.0f, 0.0f));
+    EXPECT_FALSE(hiddenAt(0.1, 0.0f, 0.0f, 0.0f));
+    EXPECT_FALSE(hiddenAt(0.2, 0.005f, -0.005f, 0.005f));
+    EXPECT_FALSE(hiddenAt(0.3, 100.0f, 64.0f, -30.0f));
+    EXPECT_TRUE(hiddenAt(0.4, 100.0f, 64.0f, -29.75f));
+}
+
+TEST(TouchAndInputCoreTest, FreeCameraMotionIncludesStepLimitAndRebasesAboveIt) {
+    FreeCameraMotionDetector detector;
+    EXPECT_FALSE(detector.update(true, 0.0f, 0.0f, 0.0f));
+    EXPECT_TRUE(detector.update(true, 2.5f, 0.0f, 0.0f));
+    EXPECT_FALSE(detector.update(true, 2.5f, 2.0f, 2.0f));
+    EXPECT_TRUE(detector.update(true, 2.5f, 2.1f, 2.0f));
+}
+
 } // namespace
 } // namespace playback::core::ui

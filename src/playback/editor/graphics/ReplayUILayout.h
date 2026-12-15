@@ -62,6 +62,18 @@ inline constexpr float kBaseFontSize = 14.0f;
     return std::clamp(clampedDpi * densityUiScaleTierFactor(tier), 0.85f, 5.5f);
 }
 
+[[nodiscard]] constexpr float
+resolveAndroidBaseUiScale(float nativeDensity, float gameGuiScale, float width, float height) noexcept {
+    return gameGuiScale > 0.0f ? std::clamp(gameGuiScale * 0.58f, 1.0f, 4.5f)
+                               : resolveDisplayDpiScale(nativeDensity, width, height);
+}
+
+[[nodiscard]] constexpr float resolveCompactShellScale(float uiScale, float safeW, float safeH) noexcept {
+    float const desired = uiScale > 0.5f ? uiScale / 1.45f : safeW / 1280.0f;
+    float const maxFit  = std::max(0.72f, std::min({2.80f, safeW / 680.0f, safeH / 410.0f}));
+    return std::clamp(desired, 0.72f, maxFit);
+}
+
 // Auto resolves to its concrete tier first, so stepping from Auto moves relative to what is on screen.
 [[nodiscard]] constexpr core::ui::UiScaleTier steppedUiScaleTier(
     core::ui::UiScaleTier tier,

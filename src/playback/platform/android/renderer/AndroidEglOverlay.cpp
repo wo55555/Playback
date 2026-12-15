@@ -11,6 +11,7 @@
 #include "playback/platform/android/AndroidJniBridge.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/renderer/AndroidExportFrameCapture.h"
+#include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ui/foundation/Context.h"
 #include "playback/ui/foundation/UiFontLoader.h"
@@ -106,24 +107,21 @@ struct AndroidWindowMetricsSnapshot {
     core::ui::SafeAreaInsets safeArea{};
 };
 
-[[nodiscard]] AndroidWindowMetricsSnapshot queryAndroidWindowMetrics() noexcept {
+[[nodiscard]] AndroidWindowMetricsSnapshot queryAndroidWindowMetrics(void* preferredVm) noexcept {
     AndroidWindowMetricsSnapshot snapshot{};
 
-    using GetCreatedJavaVMsFn = jint (*)(JavaVM**, jsize, jsize*);
-    auto getCreatedJavaVMs    = reinterpret_cast<GetCreatedJavaVMsFn>(
-        resolveSymbol("JNI_GetCreatedJavaVMs", {"libnativehelper.so", "libart.so"})
-    );
-    if (!getCreatedJavaVMs) {
-        return snapshot;
+    auto* vm = static_cast<JavaVM*>(preferredVm);
+    if (!vm) {
+        using GetCreatedJavaVMsFn = jint (*)(JavaVM**, jsize, jsize*);
+        auto getCreatedJavaVMs    = reinterpret_cast<GetCreatedJavaVMsFn>(
+            resolveSymbol("JNI_GetCreatedJavaVMs", {"libnativehelper.so", "libart.so"})
+        );
+        jsize vmCount = 0;
+        if (!getCreatedJavaVMs || getCreatedJavaVMs(&vm, 1, &vmCount) != JNI_OK || vmCount <= 0 || !vm) {
+            return snapshot;
+        }
     }
 
-    JavaVM* vmBuf[1]{};
-    jsize   vmCount = 0;
-    if (getCreatedJavaVMs(vmBuf, 1, &vmCount) != JNI_OK || vmCount <= 0 || !vmBuf[0]) {
-        return snapshot;
-    }
-
-    JavaVM*    vm           = vmBuf[0];
     JNIEnv*    env          = nullptr;
     bool       attachedHere = false;
     jint const envStatus    = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
@@ -1434,7 +1432,7 @@ float AndroidEglOverlay::resolveDisplayDensity(int width, int height) noexcept {
     bool const dimensionsChanged = (width != mCachedDensityWidth || height != mCachedDensityHeight);
     if (dimensionsChanged || (mCachedNativeDensity <= 0.0f && (mDensityRetryCountdown-- <= 0))) {
         float const prevDensity = mCachedNativeDensity;
-        float const queried     = queryAndroidWindowMetrics().density;
+        float const queried     = queryAndroidWindowMetrics(mJavaVm.load(std::memory_order_acquire)).density;
         mCachedDensityWidth     = width;
         mCachedDensityHeight    = height;
         if (queried > 0.0f) {
@@ -1474,7 +1472,7 @@ void AndroidEglOverlay::refreshAndroidWindowMetrics(int width, int height) noexc
     mLastMetricsSurfaceH   = height;
     mLastMetricsQueryFrame = frame;
 
-    AndroidWindowMetricsSnapshot const snapshot = queryAndroidWindowMetrics();
+    auto const snapshot = queryAndroidWindowMetrics(mJavaVm.load(std::memory_order_acquire));
     setFontScale(snapshot.fontScale);
     if (snapshot.hasSafeArea) {
         setSafeAreaInsets(
@@ -1509,34 +1507,32 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height, bool seekFrozen)
     float const w             = static_cast<float>(width);
     float const h             = static_cast<float>(height);
     bool const  exportResized = mExportRenderSizeActive.load(std::memory_order_acquire);
-    float       dpiScale      = 1.0f;
+    int         nativeW       = width;
+    int         nativeH       = height;
     if (!exportResized) {
         mNativeWindowWidth.store(width, std::memory_order_relaxed);
         mNativeWindowHeight.store(height, std::memory_order_relaxed);
-        AndroidInputBridge::instance().setCoordinateScale(1.0f, 1.0f);
-        float const nativeDensity = resolveDisplayDensity(width, height);
-        dpiScale                  = editor::ui::resolveDisplayDpiScale(nativeDensity, w, h);
     } else {
-        int const nativeW = mNativeWindowWidth.load(std::memory_order_relaxed);
-        int const nativeH = mNativeWindowHeight.load(std::memory_order_relaxed);
-        if (nativeW > 0 && nativeH > 0) {
-            float const scaleX = w / static_cast<float>(nativeW);
-            float const scaleY = h / static_cast<float>(nativeH);
-            AndroidInputBridge::instance().setCoordinateScale(scaleX, scaleY);
-            float const nativeDensity = resolveDisplayDensity(nativeW, nativeH);
-            dpiScale                  = editor::ui::resolveDisplayDpiScale(
-                           nativeDensity,
-                           static_cast<float>(nativeW),
-                           static_cast<float>(nativeH)
-                       )
-                     * std::min(scaleX, scaleY);
-        } else {
-            AndroidInputBridge::instance().setCoordinateScale(1.0f, 1.0f);
-            float const nativeDensity = resolveDisplayDensity(width, height);
-            dpiScale                  = editor::ui::resolveDisplayDpiScale(nativeDensity, w, h);
+        int const cachedW = mNativeWindowWidth.load(std::memory_order_relaxed);
+        int const cachedH = mNativeWindowHeight.load(std::memory_order_relaxed);
+        if (cachedW > 0 && cachedH > 0) {
+            nativeW = cachedW;
+            nativeH = cachedH;
         }
     }
-    float const uiScale = editor::ui::calculateDensityUiScale(editor::ui::currentUiScaleTier(), dpiScale);
+    float const nativeWidth   = static_cast<float>(nativeW);
+    float const nativeHeight  = static_cast<float>(nativeH);
+    float const scaleX        = nativeW > 0 ? w / nativeWidth : 1.0f;
+    float const scaleY        = nativeH > 0 ? h / nativeHeight : 1.0f;
+    float const resizeScale   = std::min(scaleX, scaleY);
+    float const nativeDensity = resolveDisplayDensity(nativeW, nativeH);
+    float const gameGuiScale  = AndroidGameRuntime::instance().gameGuiScale();
+    float const dpiScale = editor::ui::resolveDisplayDpiScale(nativeDensity, nativeWidth, nativeHeight) * resizeScale;
+    float const effectiveBaseScale =
+        editor::ui::resolveAndroidBaseUiScale(nativeDensity, gameGuiScale, nativeWidth, nativeHeight) * resizeScale;
+    float const requestedScale =
+        editor::ui::calculateDensityUiScale(editor::ui::currentUiScaleTier(), effectiveBaseScale);
+    AndroidInputBridge::instance().setCoordinateScale(scaleX, scaleY);
 
     auto& io                   = ImGui::GetIO();
     io.DisplaySize             = ImVec2(w, h);
@@ -1553,11 +1549,15 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height, bool seekFrozen)
     dm.framebufferWidth  = w;
     dm.framebufferHeight = h;
     dm.dpiScale          = dpiScale;
-    dm.userScale         = uiScale;
     dm.fontScale         = fontScale();
     dm.setInputCapabilities(core::ui::globalInputModeTracker().capabilities());
     dm.preference        = editor::ui::currentLayoutPreference();
     dm.safeArea          = safeAreaInsets();
+    float const safeW      = w - dm.safeArea.left - dm.safeArea.right;
+    float const safeH      = h - dm.safeArea.top - dm.safeArea.bottom;
+    float const shellScale = editor::ui::resolveCompactShellScale(requestedScale, safeW, safeH);
+    float const uiScale    = std::min(requestedScale, shellScale * 1.45f);
+    dm.userScale           = uiScale;
     auto const uiMetrics = core::ui::buildUiMetrics(dm, uiScale);
     editor::ui::setCurrentDisplayMetrics(dm);
     editor::ui::setCurrentUiMetrics(uiMetrics);

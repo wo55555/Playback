@@ -3,9 +3,12 @@
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
+#include "playback/editor/graphics/CameraRenderHooks.h"
+#include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
+#include "playback/editor/ui/panels/EntityMenuModel.h"
 #include "playback/editor/ui/panels/TimelinePanel.h"
 #include "playback/editor/ui/panels/ViewportPanel.h"
 #include "playback/exporting/ExportTypes.h"
@@ -1164,14 +1167,18 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
 
     float const displayW = displaySize.x;
     float const displayH = displaySize.y;
-    float const s        = std::clamp(displayW / 1280.0f, 0.72f, 1.45f);
 
     core::ui::DisplayMetrics dm = ctx.displayMetrics;
     if (dm.framebufferWidth <= 0.0f || dm.framebufferHeight <= 0.0f) {
         dm.framebufferWidth  = displayW;
         dm.framebufferHeight = displayH;
     }
-    core::ui::RectF const safeRect = core::ui::computeSafeRect(dm);
+    core::ui::RectF safeRect =
+        ctx.layoutSolution.safeRect.empty() ? core::ui::computeSafeRect(dm) : ctx.layoutSolution.safeRect;
+    if (safeRect.empty()) {
+        safeRect = {0.0f, 0.0f, displayW, displayH};
+    }
+    float const s = editor::ui::resolveCompactShellScale(ctx.uiMetrics.scale, safeRect.w, safeRect.h);
 
     // 1. Background full-bleed viewport.
     ImGui::SetNextWindowPos({0.0f, 0.0f});
@@ -1260,13 +1267,19 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
     float freeCamX      = 0.0f;
     float freeCamY      = 0.0f;
     float freeCamZ      = 0.0f;
-    for (auto const& e : ctx.state.viewportEntities) {
-        if (e.choice.empty() && e.recorder && e.player) {
+    auto  freeCamera    = graphics::currentRendererCameraState();
+    if (!freeCamera && ctx.cameraProjection) freeCamera = ctx.cameraProjection->sampledState;
+    if (freeCamera) {
+        hasFreeCamPos = true;
+        freeCamX      = freeCamera->x;
+        freeCamY      = freeCamera->y;
+        freeCamZ      = freeCamera->z;
+    } else if (ctx.cameraProjection) {
+        if (auto const eye = entity_menu::eyeFromViewProjection(ctx.cameraProjection->viewProjection)) {
             hasFreeCamPos = true;
-            freeCamX      = e.x;
-            freeCamY      = e.y;
-            freeCamZ      = e.z;
-            break;
+            freeCamX      = eye->x;
+            freeCamY      = eye->y;
+            freeCamZ      = eye->z;
         }
     }
     bool const freeCamEligible = hasFreeCamPos && !ctx.state.followingRecordedPlayer && !ctx.state.seekPending

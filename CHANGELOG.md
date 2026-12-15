@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The compact timeline stays visible when the free camera jumps, the Android preview no longer covers the live world with a viewport matte, and the editor scale follows the game interface scale.
 - Replay worlds now open paused at tick zero and stay on the initial snapshot until playback is resumed.
 - Fixed desktop startup loading translations before reading config.json, so changing locale in config.json now takes effect immediately.
 - Fixed the desktop top menu bar displaying double divider lines and vertical misalignment between menu items and status text.

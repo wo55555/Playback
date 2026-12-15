@@ -923,11 +923,11 @@ void DetailsPanel::drawSettingsPage(EditorFrameContext const& ctx) {
             ImGui::PopID();
         }
         if (current == core::ui::UiScaleTier::Auto) {
-            drawWrappedHint(
-                "playback.refactorEditor.inspector.uiScaleAutoHint"_tr(
-                    static_cast<int>(calculateReplayUIScale(current, ImGui::GetIO().DisplaySize.y) * 100.0f)
-                )
-            );
+            int const percent =
+                ctx.uiMetrics.isTouch()
+                    ? static_cast<int>(std::lround(ctx.uiMetrics.scale * 100.0f))
+                    : static_cast<int>(calculateReplayUIScale(current, ImGui::GetIO().DisplaySize.y) * 100.0f);
+            drawWrappedHint("playback.refactorEditor.inspector.uiScaleAutoHint"_tr(percent));
         }
         property::endCard();
     }

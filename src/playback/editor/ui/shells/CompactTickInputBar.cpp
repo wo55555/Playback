@@ -1,6 +1,7 @@
 #include "playback/editor/ui/shells/CompactTickInputBar.h"
 
 #include "playback/core/i18n/I18n.h"
+#include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/ui/EditorTheme.h"
 
 #include "imgui.h"
@@ -81,7 +82,12 @@ float CompactTickInputBar::draw(EditorFrameContext const& ctx, float imeHeightPx
         }
     }
 
-    float const s         = std::clamp(displayW / 1280.0f, 0.72f, 1.45f);
+    core::ui::RectF safeRect = ctx.layoutSolution.safeRect.empty() ? core::ui::computeSafeRect(ctx.displayMetrics)
+                                                                   : ctx.layoutSolution.safeRect;
+    if (safeRect.empty()) {
+        safeRect = {0.0f, 0.0f, displayW, displayH};
+    }
+    float const s         = editor::ui::resolveCompactShellScale(ctx.uiMetrics.scale, safeRect.w, safeRect.h);
     float const barH      = std::round(64.0f * s);
     float const imeH      = imeHeightPx > 1.0f ? imeHeightPx : std::round(288.0f * s);
     float const barBottom = displayH - imeH;

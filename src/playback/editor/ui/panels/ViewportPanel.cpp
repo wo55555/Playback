@@ -495,6 +495,9 @@ void ViewportPanel::drawEntityPickMenu(EditorFrameContext const& ctx) {
     ImGui::EndPopup();
 }
 
+static void
+drawGuidesInFrame(ImDrawList* drawList, core::ui::guides::GuideSet const& guides, core::ui::guides::Box const& frame);
+
 void ViewportPanel::draw(EditorFrameContext const& ctx, bool maximized) {
     bool const compact = ctx.uiMetrics.isCompact();
 
@@ -504,22 +507,22 @@ void ViewportPanel::draw(EditorFrameContext const& ctx, bool maximized) {
     ImVec2 const sceneMin           = ImGui::GetCursorScreenPos();
     ImVec2 const sceneMax{sceneMin.x + sceneSize.x, sceneMin.y + sceneSize.y};
 
-    core::ui::guides::Box const frame = core::ui::guides::fitAspect(
-        {
-            {sceneMin.x, sceneMin.y},
-            {sceneMax.x, sceneMax.y}
-    },
-        ctx.ui.videoAspectRatio
-    );
+    // Compact passthrough projects and picks against the entire live framebuffer.
+    bool const                  fullScene = compact && overlayPassthrough;
+    core::ui::guides::Box const scene{
+        {sceneMin.x, sceneMin.y},
+        {sceneMax.x, sceneMax.y}
+    };
+    auto const   frame = fullScene ? scene : core::ui::guides::fitAspect(scene, ctx.ui.videoAspectRatio);
     ImVec2 const videoMin(frame.min.x, frame.min.y);
     ImVec2 const videoMax(frame.max.x, frame.max.y);
     ImVec2 const videoSize(frame.width(), frame.height());
     mVideoRect = {videoMin, videoMax};
 
-    if (overlayPassthrough) {
-        // Leave videoMin..videoMax transparent so the live 3D framebuffer passes straight through;
-        // on Compact, tint surrounding strips gently so the live 3D world renders edge-to-edge full-bleed.
-        ImU32 const matteColour = compact ? IM_COL32(10, 12, 16, 72) : theme::kViewportBg;
+    if (!overlayPassthrough) {
+        drawList->AddRectFilled(sceneMin, sceneMax, theme::kViewportBg);
+    } else if (!fullScene) {
+        ImU32 const matteColour = theme::kViewportBg;
         if (videoMin.y > sceneMin.y) {
             drawList->AddRectFilled({sceneMin.x, sceneMin.y}, {sceneMax.x, videoMin.y}, matteColour);
         }
@@ -532,8 +535,6 @@ void ViewportPanel::draw(EditorFrameContext const& ctx, bool maximized) {
         if (sceneMax.x > videoMax.x) {
             drawList->AddRectFilled({videoMax.x, videoMin.y}, {sceneMax.x, videoMax.y}, matteColour);
         }
-    } else {
-        drawList->AddRectFilled(sceneMin, sceneMax, theme::kViewportBg);
     }
 
     bool const exportActive = exporting::isExportActive(ctx.state.exportStatus.state);
@@ -544,43 +545,18 @@ void ViewportPanel::draw(EditorFrameContext const& ctx, bool maximized) {
         mCameraPath.draw(ctx, mVideoRect, drawList);
         // Guides live only on this window's draw list, which the export capture never sees; while an export runs they
         // are skipped as well so the preview matches the frames being written.
-        if (ctx.ui.compositionGuides.any() && !exportActive) drawCompositionGuides(drawList, ctx.ui.compositionGuides);
-    } else {
-        mCameraPath.clear();
-    }
-    if (compact && overlayPassthrough) {
-        if (!maximized && !exportActive && videoSize.x > 0.0f && videoSize.y > 0.0f) {
-            float const     leg    = std::min({16.0f * ctx.uiMetrics.dpiScale, videoSize.x * 0.5f, videoSize.y * 0.5f});
-            float const     stroke = 1.5f * ctx.uiMetrics.dpiScale;
-            constexpr ImU32 kBracketColour = IM_COL32(255, 255, 255, 165);
-            if (leg > 0.0f && stroke > 0.0f) {
-                ImVec2 const tl[3]{
-                    {videoMin.x,       videoMin.y + leg},
-                    videoMin,
-                    {videoMin.x + leg, videoMin.y      }
-                };
-                ImVec2 const tr[3]{
-                    {videoMax.x - leg, videoMin.y      },
-                    {videoMax.x,       videoMin.y      },
-                    {videoMax.x,       videoMin.y + leg}
-                };
-                ImVec2 const bl[3]{
-                    {videoMin.x,       videoMax.y - leg},
-                    {videoMin.x,       videoMax.y      },
-                    {videoMin.x + leg, videoMax.y      }
-                };
-                ImVec2 const br[3]{
-                    {videoMax.x - leg, videoMax.y      },
-                    videoMax,
-                    {videoMax.x,       videoMax.y - leg}
-                };
-                drawList->AddPolyline(tl, 3, kBracketColour, ImDrawFlags_None, stroke);
-                drawList->AddPolyline(tr, 3, kBracketColour, ImDrawFlags_None, stroke);
-                drawList->AddPolyline(bl, 3, kBracketColour, ImDrawFlags_None, stroke);
-                drawList->AddPolyline(br, 3, kBracketColour, ImDrawFlags_None, stroke);
+        if (ctx.ui.compositionGuides.any() && !exportActive) {
+            if (fullScene) {
+                auto const guideFrame = core::ui::guides::fitAspect(scene, ctx.ui.videoAspectRatio);
+                drawGuidesInFrame(drawList, ctx.ui.compositionGuides, guideFrame);
+            } else {
+                drawCompositionGuides(drawList, ctx.ui.compositionGuides);
             }
         }
     } else {
+        mCameraPath.clear();
+    }
+    if (!fullScene) {
         // Neutral 1px frame: the accent blue is reserved for selection state elsewhere in the editor.
         drawList->AddRect(videoMin, videoMax, theme::kBorder);
     }
@@ -1023,6 +999,11 @@ void ViewportPanel::drawCompositionGuides(ImDrawList* drawList, core::ui::guides
         {mVideoRect.min.x, mVideoRect.min.y},
         {mVideoRect.max.x, mVideoRect.max.y}
     };
+    drawGuidesInFrame(drawList, guides, frame);
+}
+
+static void
+drawGuidesInFrame(ImDrawList* drawList, core::ui::guides::GuideSet const& guides, core::ui::guides::Box const& frame) {
     auto const geometry = core::ui::guides::buildGuides(frame, guides);
     // Thin white over a wider dark stroke so the guides read on both bright and dark scenes.
     float const line   = std::max(1.0f, std::round(metrics::scale()));
@@ -1033,7 +1014,7 @@ void ViewportPanel::drawCompositionGuides(ImDrawList* drawList, core::ui::guides
         return ImVec2{std::floor(p.x) + 0.5f, std::floor(p.y) + 0.5f};
     };
 
-    drawList->PushClipRect(mVideoRect.min, mVideoRect.max, true);
+    drawList->PushClipRect({frame.min.x, frame.min.y}, {frame.max.x, frame.max.y}, true);
     for (auto const [colour, thickness] : {
              std::pair{shadow, halo},
              std::pair{stroke, line}

@@ -135,6 +135,7 @@ struct AndroidGameAnchors {
     int       ciGetGuiDataSlot                   = -1;
     uintptr_t ciGetGuiDataVa                     = 0;
     int32_t   ciGuiDataOff                       = -1;
+    int32_t   guiDataScaleOff                    = -1;
     int       ciOnGameEventNotificationSlot      = -1;
     uintptr_t ciOnGameEventNotificationVa        = 0;
     // ClientInstance::onTick body. Secondary vtable (offset_to_top -0x60) slot 5 is a

@@ -2,6 +2,7 @@
 
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
+#include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/ui/EditorFrameContext.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/Widgets.h"
@@ -175,8 +176,6 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
         return;
     }
 
-    float const s = std::clamp(displaySize.x / 1280.0f, 0.72f, 1.45f);
-
     bool closeMenu  = false;
     bool backToRoot = false;
 
@@ -218,6 +217,7 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
     if (safeRect.empty()) {
         safeRect = {0.0f, 0.0f, displaySize.x, displaySize.y};
     }
+    float const s      = editor::ui::resolveCompactShellScale(ctx.uiMetrics.scale, safeRect.w, safeRect.h);
     float const minTop = std::max(safeRect.y, ctx.layoutSolution.nativeTopExclusionRect.bottom() + 6.0f * s);
     float const maxBot = std::max(minTop + 1.0f, safeRect.bottom());
 

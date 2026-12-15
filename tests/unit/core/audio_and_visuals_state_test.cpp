@@ -369,4 +369,30 @@ TEST(ReplayUILayoutTest, ComputesDensityDpiAndUiScaleAcrossTiers) {
     EXPECT_FLOAT_EQ(eui::calculateDensityUiScale(ui::UiScaleTier::Huge, 4.5f), 5.5f);
 }
 
+TEST(ReplayUILayoutTest, AndroidBaseScalePrefersGameGuiScaleThenDensityThenViewport) {
+    using playback::editor::ui::resolveAndroidBaseUiScale;
+
+    EXPECT_FLOAT_EQ(resolveAndroidBaseUiScale(2.5f, 3.0f, 1280.0f, 720.0f), 1.74f);
+    EXPECT_FLOAT_EQ(resolveAndroidBaseUiScale(2.5f, 5.0f, 1920.0f, 1080.0f), 2.90f);
+    EXPECT_FLOAT_EQ(resolveAndroidBaseUiScale(2.5f, 6.0f, 2780.0f, 1264.0f), 3.48f);
+    EXPECT_FLOAT_EQ(resolveAndroidBaseUiScale(2.5f, 1.0f, 1280.0f, 720.0f), 1.0f);
+    EXPECT_FLOAT_EQ(resolveAndroidBaseUiScale(2.5f, 9.0f, 2780.0f, 1264.0f), 4.5f);
+    EXPECT_FLOAT_EQ(resolveAndroidBaseUiScale(2.5f, 0.0f, 1920.0f, 1080.0f), 2.5f);
+    EXPECT_FLOAT_EQ(resolveAndroidBaseUiScale(0.0f, -1.0f, 1600.0f, 760.0f), 2.0f);
+}
+
+TEST(ReplayUILayoutTest, CompactShellScaleFitsSafeViewport) {
+    using playback::editor::ui::resolveCompactShellScale;
+
+    EXPECT_FLOAT_EQ(resolveCompactShellScale(1.74f, 1280.0f, 720.0f), 1.2f);
+    EXPECT_FLOAT_EQ(resolveCompactShellScale(2.90f, 1920.0f, 1080.0f), 2.0f);
+    EXPECT_FLOAT_EQ(resolveCompactShellScale(3.48f, 2780.0f, 1264.0f), 2.4f);
+    EXPECT_FLOAT_EQ(resolveCompactShellScale(0.5f, 1920.0f, 1080.0f), 1.5f);
+    EXPECT_FLOAT_EQ(resolveCompactShellScale(5.5f, 1280.0f, 720.0f), 720.0f / 410.0f);
+    EXPECT_FLOAT_EQ(resolveCompactShellScale(5.5f, 1020.0f, 1080.0f), 1.5f);
+    EXPECT_FLOAT_EQ(resolveCompactShellScale(5.5f, 2780.0f, 1264.0f), 2.8f);
+    EXPECT_FLOAT_EQ(resolveCompactShellScale(5.5f, 320.0f, 180.0f), 0.72f);
+    EXPECT_FLOAT_EQ(resolveCompactShellScale(0.85f, 1280.0f, 720.0f), 0.72f);
+}
+
 } // namespace

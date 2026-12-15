@@ -270,7 +270,8 @@ private:
 
 class FreeCameraMotionDetector {
 public:
-    static constexpr float kMinDisplacement = 0.015f;
+    static constexpr float kMinDisplacement    = 0.015f;
+    static constexpr float kMaxSingleFrameStep = 2.5f;
 
     bool update(bool eligible, float x, float y, float z) noexcept {
         if (!eligible || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
@@ -292,7 +293,8 @@ public:
             mLastX = x;
             mLastY = y;
             mLastZ = z;
-            return true;
+            // A teleport or camera reset establishes a new baseline without hiding the dock.
+            return dist <= kMaxSingleFrameStep;
         }
         return false;
     }

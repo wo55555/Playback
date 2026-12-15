@@ -3309,6 +3309,30 @@ void AndroidGameRuntime::drainGameTasks(void* ci) {
     }
 }
 
+float AndroidGameRuntime::gameGuiScale() const noexcept { return mGameGuiScale.load(std::memory_order_relaxed); }
+
+void AndroidGameRuntime::refreshGameGuiScale(void* ci) noexcept {
+    auto const& a = mDetourAnchors;
+    if (!isSanePtr(ci) || a.ciGuiDataOff < 0 || a.guiDataScaleOff < 0) return;
+
+    uintptr_t       guiData = 0;
+    uintptr_t const field   = stripTag(reinterpret_cast<uintptr_t>(ci)) + static_cast<uintptr_t>(a.ciGuiDataOff);
+    if (!readProcessMemory(field, sizeof(guiData), &guiData) || !isSaneAddr(guiData)) return;
+
+    float scales[2]{};
+    if (!readProcessMemory(stripTag(guiData) + static_cast<uintptr_t>(a.guiDataScaleOff), sizeof(scales), scales))
+        return;
+    auto const [scale, invScale] = scales;
+    if (!std::isfinite(scale) || !std::isfinite(invScale) || scale < 0.5f || scale > 12.0f
+        || std::abs(scale * invScale - 1.0f) >= 0.05f) {
+        return;
+    }
+    float const previous = mGameGuiScale.exchange(scale, std::memory_order_relaxed);
+    if (std::abs(scale - previous) > 0.01f) {
+        ports::logInfo("AndroidGameRuntime: GUI scale changed from {} to {}", previous, scale);
+    }
+}
+
 void AndroidGameRuntime::refreshReplayEnvironment(void* ci) noexcept {
     AndroidGameAnchors const& a = mDetourAnchors;
 
@@ -3640,6 +3664,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     } const ciUpdateScope(mInClientInstanceUpdate);
 
     uint64_t const tick = mUpdateTicks.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    refreshGameGuiScale(ci);
     drainGameTasks(ci);
 
     bool const prevInWorld  = mInWorld.load(std::memory_order_relaxed);
