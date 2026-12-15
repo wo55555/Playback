@@ -351,6 +351,9 @@ void ReplayEngine::tickClientTick() {
                 mClientTickClock.markTickAdvanced(std::chrono::steady_clock::now());
                 syncAtomicsLocked();
             }
+            if (mRuntime != nullptr && isPaused()) {
+                mRuntime->setSimulationPaused(true);
+            }
         }
         if (needWorldReady) {
             return;

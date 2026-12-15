@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Replay worlds now open paused at tick zero and stay on the initial snapshot until playback is resumed.
 - Fixed desktop startup loading translations before reading config.json, so changing locale in config.json now takes effect immediately.
 - Fixed the desktop top menu bar displaying double divider lines and vertical misalignment between menu items and status text.
 - Fixed desktop and timeline icon glyphs sitting misaligned relative to adjacent labels and controls in the transport bar, track headers, and dropdown chips.

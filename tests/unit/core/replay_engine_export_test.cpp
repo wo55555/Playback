@@ -141,6 +141,7 @@ TEST(ReplayEngineExportTest, BeginPausesAndQueuesForcedSeek) {
     ExportSession session;
     ASSERT_TRUE(session.start()) << session.error;
 
+    ASSERT_TRUE(session.engine.setPaused(false));
     EXPECT_FALSE(session.engine.isPaused());
     ASSERT_TRUE(session.engine.beginExportTimeline(3));
     EXPECT_TRUE(session.engine.isPaused());
@@ -328,6 +329,7 @@ TEST(ReplayEngineExportTest, UnsettledInjectionKeepsPrepareWaiting) {
 TEST(ReplayEngineExportTest, EndRestoresAndNotifiesTimelineOnce) {
     ExportSession session;
     ASSERT_TRUE(session.start()) << session.error;
+    ASSERT_TRUE(session.engine.setPaused(false));
     ASSERT_TRUE(session.engine.beginExportTimeline(2));
     EXPECT_TRUE(session.engine.isSeekPending());
 
@@ -460,6 +462,8 @@ TEST(ReplayEngineExportTest, ExportObserverViewpointUsesFreeCameraNotLiveActor) 
 
     ReplayEngine engine(runtime);
     ASSERT_TRUE(engine.start("memory/export_observer.playback")) << "runtime engine failed to start";
+    EXPECT_TRUE(engine.isPaused());
+    EXPECT_TRUE(runtime.simulationPaused);
     // The primed snapshot stays queued, so the world is not settled. Export still asks for the observer
     // viewpoint at the start tick (OfflineRenderBoundary.cpp:107), and that query must not wait on settle.
 
@@ -547,6 +551,7 @@ TEST(ReplayEngineExportTest, CompatCameraIsStoredAndPublishStaysNoOp) {
 TEST(ReplayEngineExportTest, NonExportTickFrameStillAdvancesAndIgnoresSeekFailure) {
     ExportSession session;
     ASSERT_TRUE(session.start()) << session.error;
+    ASSERT_TRUE(session.engine.setPaused(false));
 
     int const before = session.engine.getCurrentTick();
     session.engine.tickFrame(1.0f);

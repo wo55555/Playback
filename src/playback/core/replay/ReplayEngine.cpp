@@ -545,7 +545,7 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
             mLegacyData    = std::move(legacyData);
         }
 
-        mClock.reset(totalTicks, false);
+        mClock.reset(totalTicks, true);
         mClientTickClock.reset();
         mClientTickFreezeTrack        = {};
         mPreviewPlayheadTick          = 0;
@@ -571,6 +571,8 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
         mSawWorldActive = ws.active || ws.transitioning || ws.joined || ws.ready;
     }
 
+    // Keep the simulation running until the world can accept its initial snapshot.
+    bool pauseSimulation = false;
     if (ws.ready) {
         bool callWorldReady = false;
         bool doPrime        = false;
@@ -602,6 +604,7 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
             } else {
                 std::lock_guard lock(mMutex);
                 mClock.setCurrentAndAppliedTick(mDispatch.appliedTick());
+                pauseSimulation      = mClock.isPaused();
                 mPreviewPlayheadTick = mClock.currentTick();
                 mClientTickClock.markTickAdvanced(std::chrono::steady_clock::now());
                 if (auto const pose = mDispatch.sampleEntityAnchor(ReplaySampleTime{0, 1}, {})) {
@@ -616,7 +619,7 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
     }
 
     if (mRuntime != nullptr) {
-        mRuntime->setSimulationPaused(false);
+        mRuntime->setSimulationPaused(pauseSimulation);
         mRuntime->setSimulationTimeScale(1.0f);
     }
     return true;
@@ -925,6 +928,7 @@ void ReplayEngine::tickFrame(float dtSeconds) {
     }
 
     bool                                      justPrimedArchive = false;
+    bool                                      pauseSimulation   = false;
     ReplayCameraController::FrameCameraOutput camOut{};
     {
         std::unique_lock lock(mMutex);
@@ -938,6 +942,8 @@ void ReplayEngine::tickFrame(float dtSeconds) {
                     "ReplayEngine: primeInitialSnapshot failed on world ready: {}",
                     snapErr.empty() ? "unknown error" : snapErr
                 );
+            } else {
+                pauseSimulation = mClock.isPaused();
             }
             mSnapshotPrimed   = true;
             justPrimedArchive = true;
@@ -1069,6 +1075,9 @@ void ReplayEngine::tickFrame(float dtSeconds) {
 
     if (justPrimedArchive && mRuntime != nullptr) {
         mRuntime->setReplayIsolation(true, true, true);
+        if (pauseSimulation) {
+            mRuntime->setSimulationPaused(true);
+        }
     }
 
     if (!exportActive) {

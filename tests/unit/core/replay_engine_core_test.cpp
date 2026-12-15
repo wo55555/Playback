@@ -1647,6 +1647,7 @@ TEST(ReplayEngineTest, SampleRecordedPlayerViewInterpolatesBetweenTicks) {
     PackStatusReplayBackend backend;
     ReplayEngine            engine(backend);
     ASSERT_TRUE(engine.start("memory/engine_recorded_view.playback")) << "start failed";
+    ASSERT_TRUE(engine.setPaused(false));
     // ReplayClock.cpp:139-140: one tick is 1/20 s at speed 1, so 0.075 s lands on tick 1 with a half partial.
     // ReplaySession.cpp:916 and ReplayPlaybackClock.cpp:117 then sample appliedTick - 1 plus that partial,
     // which is the open [1, 2] interval the dispatch blends (replay_engine_core_test.cpp:1346).
@@ -1697,6 +1698,7 @@ TEST(ReplayEngineTest, SampleRecordedPlayerViewEmptyWithoutRecordedPose) {
     PackStatusReplayBackend backend;
     ReplayEngine            engine(backend);
     ASSERT_TRUE(engine.start("memory/engine_no_pose.playback")) << "start failed";
+    ASSERT_TRUE(engine.setPaused(false));
     engine.tickFrame(0.075f);
 
     auto const time = engine.getEntityRenderSampleTime();
@@ -1971,6 +1973,7 @@ TEST(ReplayEngineTest, FreeCameraStaysAtInitialSeedWhenAnchorAppearsLater) {
     std::string               err;
     ASSERT_TRUE(startSpawnArchive(engine, zip, "memory/anchor_later.playback", context, std::span{&move, 1}, &err))
         << err;
+    ASSERT_TRUE(engine.setPaused(false));
     engine.tickFrame(0.075f);
 
     // PC does not re-seed the free camera when the anchor appears after open
@@ -2882,6 +2885,39 @@ TEST(ReplayEngineTest, R2ArchiveOpenCompatStatsAndPassThroughHooks) {
     EXPECT_EQ(backend.callOrder[1], "schedulePendingReload");
 }
 
+TEST(ReplayEngineTest, StartsPausedAndHoldsFirstSnapshotAtTickZeroUntilResumed) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    FakeZipArchive         zip;
+    ScopedFakeZipArchive   scopedZip(zip);
+
+    std::string err;
+    ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/start_paused.playback", 3, 2, false, &err)) << err;
+    R2EngineHooksReplayBackend backend;
+    backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = false};
+    ReplayEngine engine(backend);
+    ASSERT_TRUE(engine.start("memory/start_paused.playback"));
+    EXPECT_TRUE(engine.isPaused());
+    EXPECT_EQ(backend.beginSnapshotCount, 0);
+
+    backend.world.ready = true;
+    engine.tickFrame(0.075f);
+    engine.tickFrame(0.05f);
+    EXPECT_EQ(backend.endSnapshotCount, 1);
+    EXPECT_TRUE(engine.isPaused());
+    EXPECT_EQ(engine.getCurrentTick(), 0);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 0);
+    EXPECT_TRUE(backend.tickAdvancedCalls.empty());
+
+    ASSERT_TRUE(engine.setPaused(false));
+    engine.tickFrame(0.075f);
+    EXPECT_EQ(engine.getCurrentTick(), 1);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 1);
+    engine.requestStop();
+}
+
 TEST(ReplayEngineTest, R2TickClientTickWorldReadyInjectionHoldAndDeferredSnapshot) {
     FakePlatformHost host;
     host.gameVersion     = "1.26.60";
@@ -2914,6 +2950,7 @@ TEST(ReplayEngineTest, R2TickClientTickWorldReadyInjectionHoldAndDeferredSnapsho
     EXPECT_EQ(backend.endSnapshotCount, 1);
 
     // Chunk injection hold prevents tick advance until Completed
+    ASSERT_TRUE(engine.setPaused(false));
     backend.drainResult = ports::InjectionDrainStatus::HoldsReplay;
     engine.tickClientTick();
     engine.tickClientTick();
@@ -2967,6 +3004,7 @@ TEST(ReplayEngineTest, TickFrameHoldsClockAndPacketsUntilSeekDrainCompletes) {
     backend.world                   = ports::ReplayWorldState{.active = true, .joined = true, .ready = true};
     ReplayEngine engine(backend);
     ASSERT_TRUE(engine.start("memory/seek_drain.playback"));
+    ASSERT_TRUE(engine.setPaused(false));
     ASSERT_FALSE(engine.isPaused());
 
     backend.seekDrainPending = true;
@@ -3007,6 +3045,7 @@ TEST(ReplayEngineTest, R2TickClientTickSteppingSeekAndFreezeTrack) {
 
     ReplayEngine engine(backend);
     ASSERT_TRUE(engine.start("memory/r2_client_tick_step.playback"));
+    ASSERT_TRUE(engine.setPaused(false));
     EXPECT_EQ(backend.beginSnapshotCount, 1);
 
     // Normal 20Hz stepping
@@ -3081,6 +3120,7 @@ TEST(ReplayEngineTest, R3PrepClientTickContinuousExportAndCutSeek) {
 
     ReplayEngine engine(backend);
     ASSERT_TRUE(engine.start("memory/r3_export_contract.playback"));
+    ASSERT_TRUE(engine.setPaused(false));
     engine.tickClientTick();
     EXPECT_EQ(engine.currentChunkIndex(), 0);
     EXPECT_FALSE(engine.hasPendingChunkBoundary());
@@ -3162,6 +3202,7 @@ TEST(ReplayEngineTest, R3PrepClientTickMidTickInterruptSkipsAfterAdvanceUntilRes
 
     ReplayEngine engine(backend);
     ASSERT_TRUE(engine.start("memory/r3_mid_tick_interrupt.playback"));
+    ASSERT_TRUE(engine.setPaused(false));
     engine.tickClientTick();
     backend.gamePackets.clear();
     backend.afterReplayTickAdvancedCalls.clear();
@@ -3377,6 +3418,7 @@ TEST(ReplayEngineTest, TickFramePreviewSamplesCustomThirdPersonAndLookAtWithoutD
 
     ReplayEngine engine(backend);
     ASSERT_TRUE(engine.start("memory/android_preview_deadlock.playback"));
+    ASSERT_TRUE(engine.setPaused(false));
 
     int        entitySamplerCalls = 0;
     int        validAnchorCalls   = 0;
@@ -3427,6 +3469,7 @@ TEST(ReplayEngineTest, TickFrameSkipsPreviewCameraAndSamplingDuringActiveExport)
 
     ReplayEngine engine(backend);
     ASSERT_TRUE(engine.start("memory/android_export_camera_guard.playback"));
+    ASSERT_TRUE(engine.setPaused(false));
 
     int        entitySamplerCalls = 0;
     int        validAnchorCalls   = 0;

@@ -608,6 +608,8 @@ TEST(ReplayEngineTest, RecordToReplayFullRoundTripDispatchesAllV1Actions) {
     EXPECT_TRUE(replay.isActive());
     EXPECT_TRUE(replay.isReplayWorldReady());
     EXPECT_GE(replay.getTotalTicks(), 5);
+    EXPECT_TRUE(replay.isPaused());
+    ASSERT_TRUE(replay.setPaused(false));
 
     int const totalTicks = replay.getTotalTicks();
     for (int i = 0; i < totalTicks - 1; ++i) {
@@ -972,6 +974,8 @@ TEST(ReplayEngineTest, SequentialPlaybackReloadsSnapshotModChannelDictAcrossChun
     ReplayEngine      replay(replayBackend);
 
     ASSERT_TRUE(replay.start(archivePath));
+    EXPECT_TRUE(replay.isPaused());
+    ASSERT_TRUE(replay.setPaused(false));
     for (int i = 0; i < replay.getTotalTicks() - 1; ++i) {
         replay.tickFrame(0.05f);
     }
@@ -1006,6 +1010,8 @@ TEST(ReplayEngineTest, SequentialPlaybackDispatchesForcedSnapshotAcrossChunks) {
     ReplayEngine      replay(replayBackend);
 
     ASSERT_TRUE(replay.start(archivePath));
+    EXPECT_TRUE(replay.isPaused());
+    ASSERT_TRUE(replay.setPaused(false));
     EXPECT_EQ(replayBackend.beginSnapshotChunks, (std::vector<int32_t>{0}));
     EXPECT_EQ(replayBackend.endSnapshotChunks, (std::vector<int32_t>{0}));
 
@@ -1117,6 +1123,8 @@ TEST(ReplayEngineTest, SeekAcrossChunksDispatchesModBaselineAndRecordWithExactTi
     FakeReplayBackend replayBackend;
     ReplayEngine      replay(replayBackend);
     ASSERT_TRUE(replay.start(archivePath));
+    EXPECT_TRUE(replay.isPaused());
+    ASSERT_TRUE(replay.setPaused(false));
 
     replayBackend.modEvents.clear();
     replay.requestSeek(5);
