@@ -118,6 +118,7 @@ public:
     [[nodiscard]] std::string                              userReplaySubjectChoice() const override;
     void                                                   setReplaySubjectChoice(std::string choice) override;
     [[nodiscard]] std::optional<int64_t> resolveReplaySubjectRawId(std::string const& choice) const override;
+    [[nodiscard]] uint64_t               entityBindingRevision() const;
     [[nodiscard]] bool                   isFollowingRecordedPlayer() const noexcept override;
     void                                 setFollowRecordedPlayer(bool follow) override;
     [[nodiscard]] bool                   isFollowThirdPerson() const noexcept override;
@@ -200,6 +201,7 @@ public:
 private:
     struct PublishedDispatchSnapshot {
         bool                                       isOpen{};
+        uint64_t                                   dispatchBindingRevision{0};
         int                                        currentChunkIndex{};
         bool                                       hasPendingChunkBoundary{};
         bool                                       hasDeferredSnapshot{};
@@ -219,7 +221,7 @@ private:
 
     // Owner-only helpers, including all frame/client seek helpers below. Never reacquire the owner lock.
     void stopOwned();
-    void publishDispatch();
+    void publishDispatch(bool newSession = false);
     template <class Operation>
     bool mutateDispatch(Operation operation) {
         bool const result = operation(*mDispatch);
@@ -237,9 +239,10 @@ private:
     void queueExportSeekLocked(int tick, bool forceSnapshot);
     // The tick a pending archive seek left behind. requestSeek moves the clock optimistically; export settle must not.
     // Consumes a queued archive seek. Caller must not hold mMutex. A failed export seek latches mExportFailed.
-    bool consumePendingSeek(bool exportActive);
-    bool executeFrameSeek(int worldTarget, bool exportActive, bool forceSnapshot);
-    void finishFrameSeek(bool exportActive);
+    bool               consumePendingSeek(bool exportActive);
+    bool               executeFrameSeek(int worldTarget, bool exportActive, bool forceSnapshot);
+    void               finishFrameSeek(bool exportActive);
+    [[nodiscard]] bool exportFollowsRecorderLocked() const;
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
                        sampleEntityAnchorLocked(ReplaySampleTime const& time, std::string_view choice) const;
     [[nodiscard]] int  previewWorldTargetTickLocked(int playheadTick) const noexcept;
@@ -265,6 +268,9 @@ private:
     ReplayCameraController                           mCamera;
     std::unique_ptr<ReplayArchiveDispatch>           mDispatch{std::make_unique<ReplayArchiveDispatch>()};
     std::shared_ptr<PublishedDispatchSnapshot const> mPublishedSnapshot{std::make_shared<PublishedDispatchSnapshot>()};
+    // Fold source changes into one generation even when a new session restarts its dispatch counter.
+    mutable uint64_t mBindingGeneration{0};
+    mutable uint64_t mLastBackendBindingRevision{0};
 
     std::filesystem::path   mReplayFilePath;
     LegacyReplayLoaderFn    mLegacyLoader;

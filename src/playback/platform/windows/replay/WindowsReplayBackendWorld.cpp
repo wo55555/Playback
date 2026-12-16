@@ -779,6 +779,7 @@ void WindowsReplayBackend::resetDimensionScopedReplayState() {
     visuals::setReplaySubject(std::nullopt);
     mEntityRenderKeys.clear();
     visuals::clearReplayEntityPoses();
+    bumpEntityBindingRevision();
     {
         std::scoped_lock lock(mPendingLevelChunksMutex);
         mPendingLevelChunks.clear();
@@ -793,10 +794,12 @@ bool WindowsReplayBackend::refreshReplayPlayer() {
     auto* player = client ? client->getLocalPlayer() : nullptr;
     if (!player || !isReplayLevel(player->getLevel())) {
         // Stale on failure: callers must not act on a player object the engine may have already destroyed.
+        if (mReplayPlayer) bumpEntityBindingRevision();
         mReplayPlayer = nullptr;
         return false;
     }
 
+    if (mReplayPlayer != player) bumpEntityBindingRevision();
     mReplayPlayer = player;
     mClientThreadId.store(std::this_thread::get_id(), std::memory_order_release);
     if (auto const pending = pendingReplayDimension(); pending && player->getDimensionId() != *pending) {
@@ -816,6 +819,7 @@ bool WindowsReplayBackend::clearRecordedEntities() {
     mEntityRenderKeys.clear();
     visuals::clearReplayEntityPoses();
     mRecordedPlayerIds.clear();
+    bumpEntityBindingRevision();
     mSeekBulkCatchUpDirty = false;
     if (mRecordedEntityIds.empty()) return true;
     if (!mNetworkHandler) return false;
@@ -1120,6 +1124,7 @@ void WindowsReplayBackend::onLevelJoined(Player& player) {
     mClientThreadId.store(std::this_thread::get_id(), std::memory_order_release);
     mReplayWorldJoined.store(true, std::memory_order_release);
     mReplayPlayer = &player;
+    bumpEntityBindingRevision();
     if (!refreshReplayPlayer()) {
         detail::getLogger().error("Replay player is unavailable immediately after joining the replay world");
     }

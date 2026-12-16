@@ -181,6 +181,7 @@ bool WindowsReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const& co
     mPlaybackSpeed          = 1.0f;
     mMemorySoundSlot        = 0;
     mActionError.reset();
+    bumpEntityBindingRevision();
     return true;
 }
 
@@ -418,6 +419,14 @@ void WindowsReplayBackend::setWeatherOverride(core::replay::ReplayWeatherMode mo
 }
 
 void WindowsReplayBackend::setSolidSky(bool enabled, uint32_t color) { visuals::setReplaySolidSky(enabled, color); }
+
+uint64_t WindowsReplayBackend::entityBindingRevision() const {
+    return mEntityBindingRevision.load(std::memory_order_acquire);
+}
+
+void WindowsReplayBackend::bumpEntityBindingRevision() noexcept {
+    mEntityBindingRevision.fetch_add(1, std::memory_order_release);
+}
 
 void WindowsReplayBackend::applyEntityVisibility(
     state::editing::model::SceneVisibility const& visibility,
@@ -738,6 +747,7 @@ void WindowsReplayBackend::clearReplayData() {
     clearReplayPlayers(true);
     visuals::setReplaySubject(std::nullopt);
     mEntityRenderKeys.clear();
+    bumpEntityBindingRevision();
     visuals::clearReplayEntityPoses();
     mReplayScoreboard.clear();
     mCenterChunkPositions.clear();

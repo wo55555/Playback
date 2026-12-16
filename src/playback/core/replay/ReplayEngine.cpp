@@ -275,14 +275,28 @@ interpolateLegacySamples(std::vector<LegacyReplaySample> const& samples, double 
     return ports::LivePose{};
 }
 
+using CameraMode = state::editing::model::CameraKeyframeMode;
+
+void publishCameraFeedback(
+    ports::IReplayBackend&     backend,
+    CameraMode                 mode,
+    bool                       followingRecorder,
+    ports::AudioListenerSample listener
+) {
+    listener.followingRecorder = followingRecorder;
+    backend.setFollowingRecorder(followingRecorder, followingRecorder && mode == CameraMode::FirstPerson);
+    backend.setAudioListenerSample(listener);
+}
+
 } // namespace
 
 ReplayEngine::ReplayEngine(ports::IReplayBackend& backend) : mBackend(backend) {}
 
-void ReplayEngine::publishDispatch() {
+void ReplayEngine::publishDispatch(bool newSession) {
     auto  next                     = std::make_shared<PublishedDispatchSnapshot>();
     auto& d                        = *mDispatch;
     next->isOpen                   = d.isOpen();
+    next->dispatchBindingRevision  = d.bindingRevision();
     next->currentChunkIndex        = d.currentChunkIndex();
     next->hasPendingChunkBoundary  = d.hasPendingChunkBoundary();
     next->hasDeferredSnapshot      = d.hasDeferredSnapshot();
@@ -308,6 +322,9 @@ void ReplayEngine::publishDispatch() {
     std::shared_ptr<PublishedDispatchSnapshot const> retired;
     {
         std::lock_guard lock(mMutex);
+        if (newSession || next->dispatchBindingRevision != mPublishedSnapshot->dispatchBindingRevision) {
+            ++mBindingGeneration;
+        }
         retired = std::exchange(mPublishedSnapshot, std::move(next));
     }
     // No reader can still be sampling the retired buffer. Restore the writer's history
@@ -358,7 +375,7 @@ void ReplayEngine::enterLiveSession() {
     bool resetLifecycle = false;
     if (!mActive.load(std::memory_order_acquire)) {
         mDispatch->close();
-        publishDispatch();
+        publishDispatch(true);
     }
     {
         std::lock_guard lock(mMutex);
@@ -580,7 +597,7 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
     }
 
     mDispatch = std::move(staged);
-    publishDispatch();
+    publishDispatch(true);
     {
         std::lock_guard lock(mMutex);
         mReplayFilePath = filePath;
@@ -692,6 +709,7 @@ void ReplayEngine::stopOwned() {
     audio::external::stopPreview();
     audio::preview::reset();
 
+    publishCameraFeedback(mBackend, CameraMode::Interpolated, false, {});
     mBackend.clearCameraOverride();
     mBackend.setThirdPerson(false);
     mBackend.setSimulationPaused(false);
@@ -770,7 +788,7 @@ bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
         }
 
         mDispatch = std::move(staged);
-        publishDispatch();
+        publishDispatch(true);
         std::unique_lock lock(mMutex);
         mReplayHasServerResourcePacks          = hasServerPacks;
         mLoadedWithServerResourcePacksDisabled = hasServerPacks && disablePacks;
@@ -1003,7 +1021,10 @@ void ReplayEngine::tickFrame(float dtSeconds) {
             mBackend.setHudHidden(false);
         }
         if (firstFailure) mBackend.onSessionFailure("Replay world failed");
-        if (ws.failed || worldDroppedToIdle) return;
+        if (ws.failed || worldDroppedToIdle) {
+            publishCameraFeedback(mBackend, CameraMode::Interpolated, false, {});
+            return;
+        }
     }
 
     if (!mActive.load(std::memory_order_acquire) || (!liveSession && !ws.ready)) {
@@ -1024,25 +1045,16 @@ void ReplayEngine::tickFrame(float dtSeconds) {
     ports::LivePose const livePose = readBackendLivePose(mBackend);
 
     // Seek and step run outside the lock. An export timeline never lets wall time move the playhead.
-    auto const caps                         = mBackend.capabilities();
-    bool const screenPreview                = !caps.usesClientTickLoop && caps.supportsScreenPreview;
-    bool       exportActive                 = false;
-    bool       followingRecorder            = false;
-    bool       followingRecorderFirstPerson = false;
-    bool       gateSnapshot                 = false;
+    auto const caps          = mBackend.capabilities();
+    bool const screenPreview = !caps.usesClientTickLoop && caps.supportsScreenPreview;
+    bool       exportActive  = false;
+    bool       gateSnapshot  = false;
     {
         std::lock_guard lock(mMutex);
         exportActive =
             mActive.load(std::memory_order_acquire) && mExport.phase() != ReplayExportTimelinePhase::Inactive;
-        if (!caps.usesClientTickLoop && mCamera.isFollowingRecordedPlayer()) {
-            auto const choice = mCamera.userSubjectChoice();
-            followingRecorder =
-                choice.empty() || mDispatch->resolveSubjectRawId(choice) == protocol::kRecordedPlayerUniqueId;
-            followingRecorderFirstPerson = followingRecorder && !mCamera.isFollowThirdPerson();
-        }
         gateSnapshot = screenPreview && !mLiveSession && mDispatch->isOpen() && !mSnapshotPrimed;
     }
-    if (!caps.usesClientTickLoop) mBackend.setFollowingRecorder(followingRecorder, followingRecorderFirstPerson);
     if (gateSnapshot) {
         auto const gate = mBackend.prepareMutationForSnapshot();
         if (gate == ports::MutationGateStatus::Wait) return;
@@ -1056,6 +1068,9 @@ void ReplayEngine::tickFrame(float dtSeconds) {
     bool                                      pausedAtEnd      = false;
     std::optional<bool>                       pauseNotify;
     ReplayCameraController::FrameCameraOutput camOut{};
+    CameraMode                                effectiveMode     = CameraMode::Interpolated;
+    bool                                      followingRecorder = false;
+    ports::AudioListenerSample                listener{livePose.x, livePose.y, livePose.z, livePose.valid};
     {
         std::unique_lock lock(mMutex);
         bool const       isArchiveReplay = mDispatch->isOpen();
@@ -1195,29 +1210,49 @@ void ReplayEngine::tickFrame(float dtSeconds) {
         syncAtomicsLocked();
         pauseNotify = takePauseNotificationLocked();
 
-        if (!exportActive) {
+        if (exportActive) {
+            effectiveMode     = mExport.shotMode();
+            followingRecorder = exportFollowsRecorderLocked();
+            if (auto const& pose = mExport.cameraViewpoint()) {
+                listener = {pose->x, pose->y, pose->z, true};
+            }
+        } else {
             auto const                                camSampleTime = mClock.cameraRenderSampleTime(true);
             ReplayCameraController::PreSampledPreview preSampledPreview{};
+            std::string                               previewSubject;
             if (mCamera.wantsPreviewTimelineSample() && camSampleTime.has_value()) {
                 lock.unlock();
                 if (auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview)) {
-                    if (auto const shot = timeline->shotAt(camSampleTime->floorTick());
-                        shot && shot.isEvaluatorDriven()) {
-                        preSampledPreview.sampled = true;
-                        if (auto const eval = timeline->sample(*camSampleTime)) {
-                            preSampledPreview.state = eval->state;
+                    if (auto const shot = timeline->shotAt(camSampleTime->floorTick())) {
+                        effectiveMode  = shot.mode;
+                        previewSubject = shot.subject;
+                        if (shot.isEvaluatorDriven()) {
+                            preSampledPreview.sampled = true;
+                            if (auto const eval = timeline->sample(*camSampleTime)) {
+                                preSampledPreview.state = eval->state;
+                            }
                         }
                     }
                 }
                 lock.lock();
             }
 
+            bool const manualFollow    = mCamera.isFollowingRecordedPlayer();
+            auto const effectiveChoice = manualFollow ? mCamera.effectiveSubjectChoice() : std::move(previewSubject);
             std::optional<keyframe::CameraRenderState> followedAnchor;
-            if (mCamera.isFollowingRecordedPlayer()) {
+            if (manualFollow) {
+                effectiveMode = mCamera.isFollowThirdPerson() ? CameraMode::ThirdPerson : CameraMode::FirstPerson;
                 // Null at applied tick 0 is the PC trail (history has no previous tick), not a missing sample.
                 if (auto const entSampleTime = mClock.entityRenderSampleTime(true)) {
-                    followedAnchor = sampleEntityAnchorLocked(*entSampleTime, mCamera.userSubjectChoice());
+                    followedAnchor = sampleEntityAnchorLocked(*entSampleTime, effectiveChoice);
                 }
+            } else if (!mCamera.wantsPreviewTimelineSample()) {
+                effectiveMode = CameraMode::Interpolated;
+            }
+            std::optional<int64_t> resolvedSubjectId;
+            if (effectiveMode != CameraMode::Interpolated) {
+                resolvedSubjectId = mDispatch->resolveSubjectRawId(effectiveChoice);
+                followingRecorder = effectiveChoice.empty() || resolvedSubjectId == protocol::kRecordedPlayerUniqueId;
             }
 
             camOut = mCamera.evaluateFrame(
@@ -1235,11 +1270,14 @@ void ReplayEngine::tickFrame(float dtSeconds) {
                     auto const clipped = mBackend.clipCameraRay(anchor, target);
                     lock.lock();
                     return clipped;
-                }
+                },
+                resolvedSubjectId
             );
+            if (camOut.applyOverride) listener = {camOut.x, camOut.y, camOut.z, true};
         }
     }
 
+    publishCameraFeedback(mBackend, effectiveMode, followingRecorder, listener);
     if (pauseSimulation || pausedAtEnd) {
         mBackend.setSimulationPaused(true);
     }
@@ -1587,7 +1625,7 @@ std::optional<keyframe::CameraRenderState> ReplayEngine::sampleRecordedPlayerVie
         return std::nullopt;
     }
     std::lock_guard lock(mMutex);
-    return sampleEntityAnchorLocked(time, {});
+    return sampleEntityAnchorLocked(time, mCamera.effectiveSubjectChoice());
 }
 
 state::editing::model::Vec3 ReplayEngine::clipCameraRay(
@@ -1614,7 +1652,7 @@ std::optional<ports::CapturedCameraPose> ReplayEngine::captureClientCamera() con
     std::optional<keyframe::CameraRenderState> followedAnchor;
     if (mCamera.isFollowingRecordedPlayer()) {
         if (auto const sampleTime = mClock.entityRenderSampleTime(joined || mActive.load(std::memory_order_acquire))) {
-            followedAnchor = sampleEntityAnchorLocked(*sampleTime, mCamera.userSubjectChoice());
+            followedAnchor = sampleEntityAnchorLocked(*sampleTime, mCamera.effectiveSubjectChoice());
         }
     }
     auto const camera = mCamera;
@@ -1656,6 +1694,16 @@ std::optional<int64_t> ReplayEngine::resolveReplaySubjectRawId(std::string const
     std::lock_guard lock(mMutex);
     if (choice.empty() && mPublishedSnapshot->isOpen) return protocol::kRecordedPlayerUniqueId;
     return mPublishedSnapshot->poses->resolveSubjectRawId(choice);
+}
+
+uint64_t ReplayEngine::entityBindingRevision() const {
+    auto const      revision = mBackend.entityBindingRevision();
+    std::lock_guard lock(mMutex);
+    if (revision != mLastBackendBindingRevision) {
+        mLastBackendBindingRevision = revision;
+        ++mBindingGeneration;
+    }
+    return mBindingGeneration;
 }
 
 bool ReplayEngine::isFollowingRecordedPlayer() const noexcept {
@@ -1704,7 +1752,7 @@ void ReplayEngine::adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, floa
     std::optional<keyframe::CameraRenderState> followedAnchor;
     if (mCamera.isFollowingRecordedPlayer()) {
         if (auto const sampleTime = mClock.entityRenderSampleTime(joined || mActive.load(std::memory_order_acquire))) {
-            followedAnchor = sampleEntityAnchorLocked(*sampleTime, mCamera.userSubjectChoice());
+            followedAnchor = sampleEntityAnchorLocked(*sampleTime, mCamera.effectiveSubjectChoice());
         }
     }
     mCamera.adjustThirdPersonOrbit(deltaYaw, deltaPitch, deltaDistance, followedAnchor);
@@ -2051,8 +2099,17 @@ void ReplayEngine::setExportCameraViewpoint(std::optional<keyframe::CameraRender
     mExport.setCameraViewpoint(std::move(viewpoint));
 }
 
+bool ReplayEngine::exportFollowsRecorderLocked() const {
+    if (mExport.shotMode() == CameraMode::Interpolated) return false;
+    auto const choice = mExport.shotSubject().value_or(mCamera.effectiveSubjectChoice());
+    return choice.empty()
+        || mPublishedSnapshot->poses->resolveSubjectRawId(choice) == protocol::kRecordedPlayerUniqueId;
+}
+
 void ReplayEngine::updateExportObserver(keyframe::CameraRenderState const& viewpoint) {
     auto const world = mBackend.worldState();
+    CameraMode mode;
+    bool       followingRecorder;
     {
         std::lock_guard lock(mMutex);
         bool const      joined = mLiveSession || world.joined || world.ready;
@@ -2061,7 +2118,10 @@ void ReplayEngine::updateExportObserver(keyframe::CameraRenderState const& viewp
             || !std::isfinite(viewpoint.pitch) || !std::isfinite(viewpoint.yaw)) {
             return;
         }
+        mode              = mExport.shotMode();
+        followingRecorder = exportFollowsRecorderLocked();
     }
+    publishCameraFeedback(mBackend, mode, followingRecorder, {viewpoint.x, viewpoint.y, viewpoint.z, true});
     mBackend.moveExportObserver(viewpoint);
 }
 
@@ -2255,9 +2315,12 @@ void ReplayEngine::setShotSubject(std::optional<std::string> subject) {
     }
     {
         std::lock_guard lock(mMutex);
-        std::string     choice = subject.value_or(std::string{});
-        if (!nativeObserver && mCamera.userSubjectChoice() == choice) return;
-        mCamera.setSubjectChoice(std::move(choice));
+        if (!nativeObserver && mCamera.shotSubjectOverride() == subject) return;
+        if (subject) {
+            mCamera.setShotSubjectOverride(std::move(subject));
+        } else {
+            mCamera.clearShotSubjectOverride();
+        }
     }
     // A new subject must not keep the previous visibility push.
     mBackend.invalidateEntityVisibility();
@@ -2314,6 +2377,7 @@ void ReplayEngine::saveLayoutPreferences() {
 }
 
 void ReplayEngine::clearSessionStateLocked() noexcept {
+    ++mBindingGeneration;
     mActive.store(false, std::memory_order_release);
     mLiveSession = false;
     mLiveSessionAtomic.store(false, std::memory_order_release);

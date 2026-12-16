@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -44,11 +45,13 @@ public:
     void                                                  setPacketCaptureEnabled(bool enabled) override;
     [[nodiscard]] ports::LivePose                         readLivePose() const override;
     [[nodiscard]] std::vector<ports::WorldEntitySnapshot> queryWorldEntities() const override;
-    void                                                  setSimulationPaused(bool paused) override;
-    void                                                  setSimulationTimeScale(float scale) override;
-    void                                                  clearCameraOverride() override;
-    void                                                  setThirdPerson(bool enabled) override;
-    void                                                  setHudHidden(bool hidden) override;
+    [[nodiscard]] uint64_t                                entityBindingRevision() const override;
+    void setAudioListenerSample(ports::AudioListenerSample const& sample) override;
+    void setSimulationPaused(bool paused) override;
+    void setSimulationTimeScale(float scale) override;
+    void clearCameraOverride() override;
+    void setThirdPerson(bool enabled) override;
+    void setHudHidden(bool hidden) override;
 
     [[nodiscard]] ports::IGameRuntime&                    runtime() noexcept;
     [[nodiscard]] ports::IGameRuntime const&              runtime() const noexcept;
@@ -166,6 +169,7 @@ private:
     void flushPendingPersistentOps();
 
     struct PendingScreenProbe;
+    struct PendingScreenOpen;
 
     void               resetScreenPreview();
     void               cancelScreenProbe();
@@ -173,7 +177,8 @@ private:
     void               trackScreenPacket(uint16_t packetId, std::string_view payload);
     [[nodiscard]] bool canOpenScreenPreview() const;
     void               openScreenPreview(RecordedScreen const& screen);
-    void               activateScreenPreview(ActiveScreenPreview preview, std::string payload);
+    void               queueScreenOpen(ActiveScreenPreview preview, std::string payload);
+    void               consumeScreenOpen();
     void               dispatchScreenPacket(uint16_t packetId, std::string payload, bool closing = false);
     bool               closeScreenPreview();
 
@@ -259,12 +264,15 @@ private:
 
     ReplayScreenPreviewState            mScreenPreviewState;
     std::shared_ptr<PendingScreenProbe> mPendingScreenProbe;
+    std::shared_ptr<PendingScreenOpen>  mPendingScreenOpen;
     // One token per world. A new generation invalidates queued opens and outstanding world checks.
     std::shared_ptr<std::atomic<uint64_t>> mScreenGeneration;
     std::atomic<bool>                      mWaitingForScreenClose{false};
     bool                                   mFollowingRecorder{false};
     bool                                   mFollowingRecorderFirstPerson{false};
     bool                                   mExportInitializing{false};
+    std::mutex                             mAudioListenerMutex;
+    ports::AudioListenerSample             mAudioListenerSample{};
 
     // Last dimension this backend has accepted. -1 until a snapshot or ChangeDimension names one.
     int32_t                                              mAcceptedDimensionId{-1};

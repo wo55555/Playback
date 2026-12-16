@@ -944,6 +944,7 @@ bool WindowsReplayBackend::applyGamePacketInternal(
                 }
             }
         }(playerList);
+        bumpEntityBindingRevision();
     }
 
     if (packetId == MinecraftPacketIds::PlayerSkin) {
@@ -1325,6 +1326,8 @@ bool WindowsReplayBackend::applyGamePacketInternal(
         rebindReplaySubject();
     }
 
+    if (addsEntity || packetId == MinecraftPacketIds::StartGame) bumpEntityBindingRevision();
+
     switch (packetId) {
     case MinecraftPacketIds::RemoveActor: {
         auto const id = *static_cast<RemoveActorPacket const&>(*packet).mEntityId;
@@ -1339,6 +1342,7 @@ bool WindowsReplayBackend::applyGamePacketInternal(
         mReplayHandBobTick.erase(id.rawID);
         mReplayWalkAnimations.erase(id.rawID);
         markReplayPlayerAbsent(id);
+        bumpEntityBindingRevision();
         if (removedKey && visuals::isReplaySubject(*removedKey)) visuals::setReplaySubject(std::nullopt);
         rebindReplaySubject();
         break;

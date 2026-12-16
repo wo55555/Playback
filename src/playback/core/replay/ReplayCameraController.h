@@ -59,8 +59,12 @@ public:
 
     void syncFreeCameraFromLivePose(ports::LivePose const& live) noexcept;
 
-    [[nodiscard]] std::string userSubjectChoice() const;
-    void                      setSubjectChoice(std::string choice);
+    [[nodiscard]] std::string                       userSubjectChoice() const;
+    void                                            setSubjectChoice(std::string choice);
+    void                                            setShotSubjectOverride(std::optional<std::string> choice);
+    void                                            clearShotSubjectOverride();
+    [[nodiscard]] std::optional<std::string> const& shotSubjectOverride() const noexcept;
+    [[nodiscard]] std::string                       effectiveSubjectChoice() const;
 
     [[nodiscard]] bool isFollowingRecordedPlayer() const noexcept;
     void               setFollowRecordedPlayer(bool follow) noexcept;
@@ -100,10 +104,13 @@ public:
                                sampleEntityFn,
         ports::LivePose const& livePose,
         PreSampledPreview      preSampledPreview = {},
-        CameraRayClipFn const& clipRayFn         = {}
+        CameraRayClipFn const& clipRayFn         = {},
+        std::optional<int64_t> resolvedSubjectId = std::nullopt
     );
 
 private:
+    void endFollow() noexcept;
+    void resetFollowOrbitState() noexcept;
     void requestNativePoseSync() noexcept;
     void seedOrbitFromAnchor(keyframe::CameraRenderState const& anchor) noexcept;
     [[nodiscard]] keyframe::CameraRenderState
@@ -116,7 +123,11 @@ private:
     bool                        mSuppressTimelinePreview{false};
     bool                        mFollowingRecordedPlayer{false};
     bool                        mFollowThirdPerson{false};
-    std::string                 mSubjectChoice;
+    std::string                 mUserSubjectChoice;
+    // An engaged empty string explicitly selects the recorder.
+    std::optional<std::string>  mShotSubjectOverride;
+    std::optional<int64_t>      mResolvedSubjectId;
+    std::optional<float>        mLastAnchorFov;
     state::editing::model::Vec3 mOrbitOffset{};
     float                       mOrbitDist{4.0f};
     float                       mOrbitYaw{0.0f};

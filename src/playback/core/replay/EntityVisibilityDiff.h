@@ -134,7 +134,7 @@ public:
 
     [[nodiscard]] std::optional<EntityVisibilityState> computeUpdate(
         state::editing::model::SceneVisibility const& visibility,
-        std::size_t                                   subjectGeneration,
+        uint64_t                                      bindingRevision,
         SubjectIdResolver const&                      resolveSubject
     );
 
@@ -143,7 +143,7 @@ public:
 private:
     std::optional<state::editing::model::SceneVisibility> mVisibility;
     std::optional<EntityVisibilityState>                  mPushed;
-    std::size_t                                           mSubjectGeneration{};
+    uint64_t                                              mBindingRevision{};
 };
 
 } // namespace playback::core::replay

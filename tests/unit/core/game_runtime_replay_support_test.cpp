@@ -358,9 +358,9 @@ namespace Packets = core::protocol::PacketIds;
 using Gate        = ports::MutationGateStatus;
 using Preview     = core::replay::ReplayScreenPreviewState;
 
-std::string containerOpen(int64_t entity = -1, int8_t type = 0) {
+std::string containerOpen(int64_t entity = -1, int8_t type = 0, uint8_t id = 5) {
     core::format::ByteBuffer buf;
-    buf.writeByte(5);
+    buf.writeByte(id);
     buf.writeByte(static_cast<uint8_t>(type));
     buf.writeVarInt(-2);
     buf.writeVarInt(64);
@@ -717,15 +717,99 @@ TEST(GameRuntimeReplaySupportTest, DeferredEntityProbePublishesBeforeInjectionAn
     h.runtime.drainGameThreadTasks();
     EXPECT_TRUE(h.runtime.containerKeepOpenHistory.empty());
     h.backend.afterReplayTickAdvanced(false);
-    EXPECT_EQ(h.runtime.containerKeepOpenHistory, std::vector<bool>{true});
+    EXPECT_TRUE(h.runtime.containerKeepOpenHistory.empty());
     EXPECT_TRUE(h.runtime.injectedPackets.empty());
     h.runtime.drainGameThreadTasks();
     ASSERT_EQ(h.runtime.injectedPackets.size(), 1u);
     EXPECT_EQ(h.runtime.injectedPackets.front().second, containerOpen(42));
     h.runtime.topScreen = "small_chest_screen";
+    h.backend.afterReplayTickAdvanced(false);
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory, std::vector<bool>{true});
     h.backend.setFollowingRecorder(false);
     h.runtime.drainGameThreadTasks();
     h.expectClosed();
+}
+
+TEST(GameRuntimeReplaySupportTest, PendingPreviewCommitsOnlyAfterNativeInjectionSucceeds) {
+    RuntimeReplay h;
+    h.join();
+    h.runtime.autoRunGameThreadTasks = false;
+    auto const payload               = containerOpen(-1, 1);
+    h.backend.applyGamePacket(Packets::ContainerOpen, payload);
+    h.backend.onTickAdvanced(1, false);
+    h.backend.afterReplayTickAdvanced(false);
+    EXPECT_TRUE(h.runtime.injectedPackets.empty());
+    EXPECT_TRUE(h.runtime.containerKeepOpenHistory.empty());
+
+    h.runtime.drainGameThreadTasks();
+    ASSERT_EQ(h.runtime.injectedPackets.size(), 1u);
+    EXPECT_EQ(h.runtime.injectedPackets.front().second, payload);
+    EXPECT_TRUE(h.runtime.containerKeepOpenHistory.empty());
+    h.backend.afterReplayTickAdvanced(false);
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory, std::vector<bool>{true});
+    h.backend.setFollowingRecorder(false);
+    h.runtime.drainGameThreadTasks();
+    ASSERT_EQ(h.runtime.injectedPackets.size(), 2u);
+    EXPECT_EQ(h.runtime.injectedPackets.back().first, Packets::ContainerClose);
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory, (std::vector<bool>{true, false}));
+}
+
+TEST(GameRuntimeReplaySupportTest, RejectedPreviewAllowsRetryWithoutClosingFailedOpen) {
+    RuntimeReplay h;
+    h.join();
+    h.runtime.autoRunGameThreadTasks = false;
+    h.runtime.injectPacketResult     = false;
+    auto const payload               = containerOpen(-1, 1);
+    h.backend.applyGamePacket(Packets::ContainerOpen, payload);
+    h.runtime.drainGameThreadTasks();
+    h.backend.afterReplayTickAdvanced(false);
+    ASSERT_EQ(h.runtime.injectedPackets.size(), 1u); // The fake records rejected attempts too.
+    EXPECT_TRUE(h.runtime.containerKeepOpenHistory.empty());
+
+    h.runtime.injectPacketResult = true;
+    h.backend.onTickAdvanced(1, false);
+    h.backend.afterReplayTickAdvanced(false);
+    h.runtime.drainGameThreadTasks();
+    h.backend.afterReplayTickAdvanced(false);
+    ASSERT_EQ(h.runtime.injectedPackets.size(), 2u);
+    EXPECT_EQ(h.runtime.injectedPackets.back().first, Packets::ContainerOpen);
+    EXPECT_EQ(h.runtime.injectedPackets.back().second, payload);
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory, std::vector<bool>{true});
+}
+
+TEST(GameRuntimeReplaySupportTest, RecordedCloseInvalidatesPendingPreviewBeforeNextOpen) {
+    RuntimeReplay h;
+    h.join();
+    h.runtime.autoRunGameThreadTasks = false;
+    h.backend.applyGamePacket(Packets::ContainerOpen, containerOpen(-1, 1));
+    h.backend.applyGamePacket(Packets::ContainerClose, ports::packetCodec().encodeContainerClose(5, 1, true));
+    auto const next = containerOpen(-1, 1, 6);
+    h.backend.applyGamePacket(Packets::ContainerOpen, next);
+    EXPECT_TRUE(h.runtime.containerKeepOpenHistory.empty());
+    h.runtime.drainGameThreadTasks();
+    h.backend.afterReplayTickAdvanced(false);
+    ASSERT_EQ(h.runtime.injectedPackets.size(), 1u);
+    EXPECT_EQ(h.runtime.injectedPackets.front().first, Packets::ContainerOpen);
+    EXPECT_EQ(h.runtime.injectedPackets.front().second, next);
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory, std::vector<bool>{true});
+}
+
+TEST(GameRuntimeReplaySupportTest, ReplacementPreviewClosesPredecessorBeforeOpeningNewContainer) {
+    RuntimeReplay h;
+    h.join();
+    h.openChest();
+    h.runtime.autoRunGameThreadTasks = false;
+    auto const next                  = containerOpen(-1, 1, 6);
+    h.backend.applyGamePacket(Packets::ContainerOpen, next);
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory, (std::vector<bool>{true, false}));
+    h.runtime.drainGameThreadTasks();
+    ASSERT_EQ(h.runtime.injectedPackets.size(), 3u);
+    EXPECT_EQ(h.runtime.injectedPackets[1].first, Packets::ContainerClose);
+    EXPECT_EQ(h.runtime.injectedPackets[1].second, ports::packetCodec().encodeContainerClose(5, 0, true));
+    EXPECT_EQ(h.runtime.injectedPackets[2].first, Packets::ContainerOpen);
+    EXPECT_EQ(h.runtime.injectedPackets[2].second, next);
+    h.backend.afterReplayTickAdvanced(false);
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory, (std::vector<bool>{true, false, true}));
 }
 
 TEST(GameRuntimeReplaySupportTest, DiscardedScreenProbeAllowsRetryOnNextTick) {
@@ -1252,11 +1336,81 @@ TEST(GameRuntimeReplaySupportTest, MemorySoundDispatchRespectsPausePreviewDropAn
     backend.setFollowingRecorder(false, false);
     backend.onMemorySound(event);
     EXPECT_EQ(runtime.memorySounds.size(), 1u);
-    event.is3D = true;
+    event.is3D                           = true;
+    runtime.base.caps.nativeSpatialAudio = false;
+    backend.onMemorySound(event);
+    EXPECT_EQ(runtime.memorySounds.size(), 1u);
+    runtime.base.caps.nativeSpatialAudio = true;
     backend.onMemorySound(event);
     ASSERT_EQ(runtime.memorySounds.size(), 2u);
     EXPECT_TRUE(runtime.memorySounds.back().is3D);
     EXPECT_FLOAT_EQ(runtime.memorySounds.back().volume, event.volume);
+}
+
+TEST(GameRuntimeReplaySupportTest, SoftwareSpatialAudioUsesPublishedListenerThenLivePoseFallback) {
+    PreviewAudioStateGuard   guard;
+    RecordingWorldEnvRuntime runtime;
+    runtime.base.caps.memoryAudio        = true;
+    runtime.base.caps.nativeSpatialAudio = false;
+    runtime.base.livePose                = {.x = 6.0f, .y = 70.0f, .valid = true};
+    runtime.base.worldEntities.push_back({.x = 10.0f, .y = 70.0f, .recorder = true});
+    core::replay::GameRuntimeReplayBackend backend(runtime);
+    std::vector<uint8_t> const             blob{1};
+    ports::ReplayMemorySoundEvent const    event{
+           .soundName   = "voice",
+           .is3D        = true,
+           .minDistance = 2.0f,
+           .maxDistance = 10.0f,
+           .volume      = 0.8f,
+           .blob        = &blob,
+    };
+    backend.setAudioListenerSample({.x = 12.0f, .y = 70.0f, .valid = true});
+    backend.onMemorySound(event);
+    ASSERT_EQ(runtime.memorySounds.size(), 1u);
+    EXPECT_FLOAT_EQ(runtime.memorySounds.back().volume, event.volume);
+
+    backend.setAudioListenerSample({.x = 16.0f, .y = 70.0f, .valid = true});
+    backend.onMemorySound(event);
+    ASSERT_EQ(runtime.memorySounds.size(), 2u);
+    EXPECT_NEAR(runtime.memorySounds.back().volume, 0.2f, 0.00001f);
+
+    backend.setAudioListenerSample({.x = 21.0f, .y = 70.0f, .valid = true});
+    backend.onMemorySound(event);
+    EXPECT_EQ(runtime.memorySounds.size(), 2u);
+
+    backend.setAudioListenerSample({});
+    backend.onMemorySound(event);
+    ASSERT_EQ(runtime.memorySounds.size(), 3u);
+    EXPECT_NEAR(runtime.memorySounds.back().volume, 0.45f, 0.00001f);
+}
+
+TEST(GameRuntimeReplaySupportTest, NativeSpatialAudioForwards3DParametersWithoutSoftwareFalloff) {
+    PreviewAudioStateGuard   guard;
+    RecordingWorldEnvRuntime runtime;
+    runtime.base.caps.memoryAudio        = true;
+    runtime.base.caps.nativeSpatialAudio = true;
+    runtime.base.worldEntities.push_back({.x = 10.0f, .y = 70.0f, .recorder = true});
+    core::replay::GameRuntimeReplayBackend backend(runtime);
+    std::vector<uint8_t> const             blob{1};
+    ports::ReplayMemorySoundEvent const    event{
+           .soundName   = "voice",
+           .is3D        = true,
+           .minDistance = 2.0f,
+           .maxDistance = 10.0f,
+           .volume      = 0.8f,
+           .pitch       = 1.25f,
+           .blob        = &blob,
+    };
+    backend.setAudioListenerSample({.x = 16.0f, .y = 70.0f, .valid = true});
+    backend.onMemorySound(event);
+    ASSERT_EQ(runtime.memorySounds.size(), 1u);
+    auto const& request = runtime.memorySounds.front();
+    EXPECT_TRUE(request.is3D);
+    EXPECT_FLOAT_EQ(request.minDistance, event.minDistance);
+    EXPECT_FLOAT_EQ(request.maxDistance, event.maxDistance);
+    EXPECT_FLOAT_EQ(request.volume, event.volume);
+    EXPECT_FLOAT_EQ(request.pitch, event.pitch);
+    EXPECT_FALSE(request.useLegacyMaxDistance);
 }
 
 TEST(GameRuntimeReplaySupportTest, SeekParticleWindowClearsStaleParticlesOnceAndAllowsParticlesInFinal40Ticks) {

@@ -24,10 +24,10 @@ resolveKey(std::string_view key, EntityVisibilityDiff::SubjectIdResolver const& 
 
 std::optional<EntityVisibilityState> EntityVisibilityDiff::computeUpdate(
     state::editing::model::SceneVisibility const& visibility,
-    std::size_t                                   subjectGeneration,
+    uint64_t                                      bindingRevision,
     SubjectIdResolver const&                      resolveSubject
 ) {
-    if (mPushed && mVisibility && *mVisibility == visibility && mSubjectGeneration == subjectGeneration) {
+    if (mPushed && mVisibility && *mVisibility == visibility && mBindingRevision == bindingRevision) {
         return std::nullopt;
     }
 
@@ -48,8 +48,8 @@ std::optional<EntityVisibilityState> EntityVisibilityDiff::computeUpdate(
         }
     }
 
-    mVisibility        = visibility;
-    mSubjectGeneration = subjectGeneration;
+    mVisibility      = visibility;
+    mBindingRevision = bindingRevision;
     if (mPushed && *mPushed == next) {
         return std::nullopt;
     }
@@ -61,7 +61,7 @@ std::optional<EntityVisibilityState> EntityVisibilityDiff::computeUpdate(
 void EntityVisibilityDiff::invalidate() noexcept {
     mVisibility.reset();
     mPushed.reset();
-    mSubjectGeneration = 0;
+    mBindingRevision = 0;
 }
 
 } // namespace playback::core::replay

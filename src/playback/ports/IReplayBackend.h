@@ -65,6 +65,14 @@ struct ReplayLocalViewSample {
     float yaw{};
 };
 
+struct AudioListenerSample {
+    float x{0.0f};
+    float y{0.0f};
+    float z{0.0f};
+    bool  valid{false};
+    bool  followingRecorder{false};
+};
+
 struct ReplayMemorySoundEvent {
     std::string                 soundName;
     uint64_t                    contentHash{};
@@ -140,6 +148,8 @@ public:
     virtual void                   setPacketCaptureEnabled(bool enabled) { (void)enabled; }
     [[nodiscard]] virtual LivePose readLivePose() const { return {}; }
     [[nodiscard]] virtual std::vector<WorldEntitySnapshot> queryWorldEntities() const { return {}; }
+    [[nodiscard]] virtual uint64_t                         entityBindingRevision() const { return 0; }
+    virtual void                                           setAudioListenerSample(AudioListenerSample const&) {}
     virtual void                                           setSimulationPaused(bool paused) { (void)paused; }
     virtual void                                           setSimulationTimeScale(float scale) { (void)scale; }
     virtual void                                           clearCameraOverride() {}

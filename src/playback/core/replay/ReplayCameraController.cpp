@@ -17,6 +17,10 @@ namespace {
 
 constexpr uint32_t kMaxNativeSyncFrames = 6u;
 
+float anchorFov(float fov, float fallback) noexcept {
+    return fov > 10.0f ? core::camera::sanitizeCameraFov(fov, fallback) : fallback;
+}
+
 keyframe::CameraRenderState clipCameraPose(
     state::editing::model::Vec3 const&             anchor,
     keyframe::CameraRenderState                    pose,
@@ -34,15 +38,14 @@ keyframe::CameraRenderState clipCameraPose(
 } // namespace
 
 void ReplayCameraController::reset() noexcept {
+    endFollow();
     mFreePose                = FreeCameraPose{};
     mLastAppliedPose         = {};
     mHasAppliedPose          = false;
     mFullscreenNativeControl = false;
     mSuppressTimelinePreview = false;
-    mFollowingRecordedPlayer = false;
-    mFollowThirdPerson       = false;
-    mSubjectChoice.clear();
-    resetThirdPersonOrbit();
+    mUserSubjectChoice.clear();
+    mShotSubjectOverride.reset();
     mWasApplyingOverride     = false;
     mPendingNativeSyncFrames = 0;
     mPendingNativeSyncPushed = false;
@@ -89,13 +92,56 @@ void ReplayCameraController::syncFreeCameraFromLivePose(ports::LivePose const& l
     mHasAppliedPose  = true;
 }
 
-std::string ReplayCameraController::userSubjectChoice() const { return mSubjectChoice; }
+std::string ReplayCameraController::userSubjectChoice() const { return mUserSubjectChoice; }
 
-void ReplayCameraController::setSubjectChoice(std::string choice) { mSubjectChoice = std::move(choice); }
+void ReplayCameraController::setSubjectChoice(std::string choice) {
+    if (!mShotSubjectOverride && choice != mUserSubjectChoice) resetFollowOrbitState();
+    mUserSubjectChoice = std::move(choice);
+}
+
+void ReplayCameraController::setShotSubjectOverride(std::optional<std::string> choice) {
+    auto const& previous = mShotSubjectOverride ? *mShotSubjectOverride : mUserSubjectChoice;
+    auto const& next     = choice ? *choice : mUserSubjectChoice;
+    if (previous != next) resetFollowOrbitState();
+    mShotSubjectOverride = std::move(choice);
+}
+
+void ReplayCameraController::clearShotSubjectOverride() { setShotSubjectOverride(std::nullopt); }
+
+std::optional<std::string> const& ReplayCameraController::shotSubjectOverride() const noexcept {
+    return mShotSubjectOverride;
+}
+
+std::string ReplayCameraController::effectiveSubjectChoice() const {
+    return mShotSubjectOverride.value_or(mUserSubjectChoice);
+}
 
 bool ReplayCameraController::isFollowingRecordedPlayer() const noexcept { return mFollowingRecordedPlayer; }
 
-void ReplayCameraController::setFollowRecordedPlayer(bool follow) noexcept { mFollowingRecordedPlayer = follow; }
+void ReplayCameraController::setFollowRecordedPlayer(bool follow) noexcept {
+    if (!follow) {
+        endFollow();
+        return;
+    }
+    mFollowingRecordedPlayer = true;
+}
+
+void ReplayCameraController::endFollow() noexcept {
+    if (mFollowingRecordedPlayer && mLastAnchorFov) {
+        auto pose = mLastAppliedPose;
+        pose.fov  = *mLastAnchorFov;
+        parkObserver(pose);
+    }
+    mFollowingRecordedPlayer = false;
+    mFollowThirdPerson       = false;
+    resetFollowOrbitState();
+}
+
+void ReplayCameraController::resetFollowOrbitState() noexcept {
+    mResolvedSubjectId.reset();
+    mLastAnchorFov.reset();
+    resetThirdPersonOrbit();
+}
 
 bool ReplayCameraController::isFollowThirdPerson() const noexcept { return mFollowThirdPerson; }
 
@@ -110,7 +156,7 @@ ports::OrbitCameraSnapshot ReplayCameraController::thirdPersonOrbitSnapshot() co
         .distance = mOrbitDist,
         .yaw      = mOrbitYaw,
         .pitch    = mOrbitPitch,
-        .fov      = mFreePose.fov,
+        .fov      = mLastAnchorFov.value_or(mFreePose.fov),
     };
 }
 
@@ -193,17 +239,9 @@ void ReplayCameraController::parkObserver(keyframe::CameraRenderState const& pos
 }
 
 void ReplayCameraController::teleportToAnchor(keyframe::CameraRenderState const& anchor) noexcept {
-    mFollowingRecordedPlayer = false;
-    auto const placed        = keyframe::placeBesideEntity(anchor);
-    mFreePose.x              = placed.x;
-    mFreePose.y              = placed.y;
-    mFreePose.z              = placed.z;
-    mFreePose.yaw            = placed.yaw;
-    mFreePose.pitch          = core::camera::sanitizeCameraPitch(placed.pitch);
-    mFreePose.fov            = core::camera::sanitizeCameraFov(placed.fov, core::camera::kDefaultCameraFov);
-    mLastAppliedPose = {mFreePose.x, mFreePose.y, mFreePose.z, mFreePose.yaw, mFreePose.pitch, 0.0f, mFreePose.fov};
-    mHasAppliedPose  = true;
-    requestNativePoseSync();
+    endFollow();
+    auto const placed = keyframe::placeBesideEntity(anchor);
+    seedFreeCamera(placed.x, placed.y, placed.z, placed.yaw, placed.pitch, anchorFov(anchor.fov, mFreePose.fov));
 }
 
 keyframe::CameraRenderState ReplayCameraController::orbitCameraPose(
@@ -217,7 +255,7 @@ keyframe::CameraRenderState ReplayCameraController::orbitCameraPose(
         mOrbitInitialized ? mOrbitYaw : anchor.yaw,
         mOrbitInitialized ? mOrbitPitch : std::clamp(anchor.pitch, -89.0f, 89.0f),
         0.0f,
-        anchor.fov,
+        anchorFov(anchor.fov, mFreePose.fov),
         false
     );
     return clipCameraPose(orbitPose.anchor, orbitPose.camera, clipRayFn);
@@ -233,6 +271,7 @@ ports::CapturedCameraPose ReplayCameraController::captureClientCamera(
         if (mFollowThirdPerson) {
             pose = orbitCameraPose(*followedAnchor, clipRayFn);
         }
+        pose.fov = anchorFov(followedAnchor->fov, mFreePose.fov);
         return ports::CapturedCameraPose{pose.x, pose.y, pose.z, pose.yaw, pose.pitch, pose.roll, pose.fov};
     }
 
@@ -285,11 +324,13 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
                            sampleEntityFn,
     ports::LivePose const& livePose,
     PreSampledPreview      preSampledPreview,
-    CameraRayClipFn const& clipRayFn
+    CameraRayClipFn const& clipRayFn,
+    std::optional<int64_t> resolvedSubjectId
 ) {
     (void)liveSession;
     FrameCameraOutput out{};
     if (!sessionActive) {
+        endFollow();
         keyframe::setPreviewCameraApplied(false);
         if (mWasApplyingOverride) {
             out.clearOverride    = true;
@@ -314,7 +355,9 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
     };
 
     if (mFollowingRecordedPlayer) {
-        thirdPersonFlag = mFollowThirdPerson;
+        if (mResolvedSubjectId && mResolvedSubjectId != resolvedSubjectId) resetFollowOrbitState();
+        mResolvedSubjectId = resolvedSubjectId;
+        thirdPersonFlag    = mFollowThirdPerson;
         if (followedAnchor.has_value()) {
             if (mFollowThirdPerson) {
                 seedOrbitFromAnchor(*followedAnchor);
@@ -322,6 +365,10 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
             } else {
                 cameraToApply = *followedAnchor;
             }
+            cameraToApply.fov = anchorFov(followedAnchor->fov, mFreePose.fov);
+            mLastAnchorFov    = cameraToApply.fov;
+        } else {
+            mLastAnchorFov.reset();
         }
     } else if (camSampleTime.has_value() && wantsPreviewTimelineSample()) {
         if (auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview)) {

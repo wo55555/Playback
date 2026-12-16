@@ -19,7 +19,7 @@
 namespace playback::platform::windows {
 
 ports::RuntimeCapabilities WindowsGameRuntime::capabilities() const noexcept {
-    return {.packetCapture = true, .packetCodec = true, .clientTick = true};
+    return {.packetCapture = true, .packetCodec = true, .clientTick = true, .nativeSpatialAudio = true};
 }
 
 void WindowsGameRuntime::setFovProvider(FovProvider provider) {

@@ -27,10 +27,25 @@ std::size_t ReplayEntityRoster::UuidHash::operator()(std::array<uint8_t, 16> con
     return static_cast<std::size_t>(mixed ^ (mixed >> 32));
 }
 
+ReplayEntityRoster& ReplayEntityRoster::operator=(ReplayEntityRoster other) noexcept {
+    // Checkpoints carry old bindings, but the live roster owns the revision clock.
+    mEntities.swap(other.mEntities);
+    mUuidToUniqueId.swap(other.mUuidToUniqueId);
+    mPlayerListByUuid.swap(other.mPlayerListByUuid);
+    restoreRevisionAtLeast(other.mBindingRevision);
+    return *this;
+}
+
+void ReplayEntityRoster::restoreRevisionAtLeast(uint64_t minRevision) noexcept {
+    mBindingRevision = std::max(mBindingRevision, minRevision);
+    bumpBindingRevision();
+}
+
 void ReplayEntityRoster::clear() noexcept {
     mEntities.clear();
     mUuidToUniqueId.clear();
     mPlayerListByUuid.clear();
+    bumpBindingRevision();
 }
 
 void ReplayEntityRoster::observePacket(uint16_t packetId, std::string_view payload, bool isLocalPlayer) {
@@ -47,6 +62,13 @@ void ReplayEntityRoster::observePacket(uint16_t packetId, std::string_view paylo
     case protocol::PacketIds::AddActor:
         handleAddActor(payload);
         break;
+    case protocol::PacketIds::AddItemActor:
+    case protocol::PacketIds::AddPainting: {
+        auto const ids = packetId == protocol::PacketIds::AddItemActor ? ports::packetCodec().parseAddItemActor(payload)
+                                                                       : ports::packetCodec().parseAddPainting(payload);
+        if (ids) observeSimpleActorSpawn(ids->uniqueId, ids->runtimeId, packetId);
+        break;
+    }
     case protocol::PacketIds::RemoveActor:
         handleRemoveActor(payload);
         break;
@@ -65,7 +87,11 @@ void ReplayEntityRoster::handleStartGame(std::string_view payload, bool isLocalP
     uint64_t const rid   = isLocalPlayer ? protocol::kRecordedPlayerRuntimeId : identity->runtimeId;
     bool const     local = isLocalPlayer || uid == protocol::kRecordedPlayerUniqueId;
 
-    auto& entry                 = mEntities[uid];
+    auto& entry = mEntities[uid];
+    if (!entry.isPlayer || !entry.hasResolvedUniqueId || entry.runtimeId != rid
+        || entry.isRecordedLocalPlayer != local) {
+        bumpBindingRevision();
+    }
     entry.uniqueId              = uid;
     entry.runtimeId             = rid;
     entry.x                     = identity->x;
@@ -91,8 +117,8 @@ void ReplayEntityRoster::handlePlayerList(std::string_view payload) {
             continue;
         }
         if (summary.isRemove) {
-            mUuidToUniqueId.erase(summary.uuid);
-            mPlayerListByUuid.erase(summary.uuid);
+            auto const erased = mUuidToUniqueId.erase(summary.uuid);
+            if (mPlayerListByUuid.erase(summary.uuid) || erased) bumpBindingRevision();
             continue;
         }
 
@@ -100,6 +126,8 @@ void ReplayEntityRoster::handlePlayerList(std::string_view payload) {
         auto const uniqueId = summary.uniqueId;
         auto const name     = summary.name;
 
+        auto const previous = mUuidToUniqueId.find(uuid);
+        bool       changed  = previous == mUuidToUniqueId.end() || previous->second != uniqueId;
         mUuidToUniqueId.insert_or_assign(uuid, uniqueId);
         mPlayerListByUuid.insert_or_assign(uuid, std::move(summary));
 
@@ -115,6 +143,7 @@ void ReplayEntityRoster::handlePlayerList(std::string_view payload) {
         if (oldKeyToMove.has_value()) {
             auto node = mEntities.extract(*oldKeyToMove);
             if (!node.empty()) {
+                changed                           = true;
                 node.key()                        = uniqueId;
                 node.mapped().uniqueId            = uniqueId;
                 node.mapped().hasResolvedUniqueId = true;
@@ -124,8 +153,11 @@ void ReplayEntityRoster::handlePlayerList(std::string_view payload) {
                 auto insertRes = mEntities.insert(std::move(node));
                 if (!insertRes.inserted) {
                     // Target uniqueId already existed; keep existing entry updated with resolved metadata.
-                    auto& it                       = insertRes.position;
-                    it->second.spawned             = it->second.spawned || insertRes.node.mapped().spawned;
+                    auto& it = insertRes.position;
+                    if (insertRes.node.mapped().spawnPacketId && !it->second.isRecordedLocalPlayer) {
+                        it->second.spawnPacketId = insertRes.node.mapped().spawnPacketId;
+                        it->second.runtimeId     = insertRes.node.mapped().runtimeId;
+                    }
                     it->second.uuid                = uuid;
                     it->second.isPlayer            = true;
                     it->second.hasResolvedUniqueId = true;
@@ -135,6 +167,7 @@ void ReplayEntityRoster::handlePlayerList(std::string_view payload) {
                 }
             }
         } else if (auto it = mEntities.find(uniqueId); it != mEntities.end()) {
+            changed = changed || it->second.uuid != uuid || !it->second.isPlayer || !it->second.hasResolvedUniqueId;
             it->second.uuid                = uuid;
             it->second.isPlayer            = true;
             it->second.hasResolvedUniqueId = true;
@@ -142,6 +175,7 @@ void ReplayEntityRoster::handlePlayerList(std::string_view payload) {
                 it->second.name = name;
             }
         }
+        if (changed) bumpBindingRevision();
     }
 }
 
@@ -175,7 +209,10 @@ void ReplayEntityRoster::handleAddPlayer(std::string_view payload, bool isLocalP
         uniqueId = static_cast<int64_t>(header->runtimeId);
     }
 
-    auto& entry     = mEntities[uniqueId];
+    auto& entry   = mEntities[uniqueId];
+    bool  changed = entry.spawnPacketId != protocol::PacketIds::AddPlayer || entry.runtimeId != runtimeId
+                || entry.uuid != header->uuid || entry.isRecordedLocalPlayer != local
+                || entry.hasResolvedUniqueId != resolved;
     entry.uniqueId  = uniqueId;
     entry.runtimeId = runtimeId;
     entry.uuid      = header->uuid;
@@ -196,11 +233,14 @@ void ReplayEntityRoster::handleAddPlayer(std::string_view payload, bool isLocalP
     entry.isRecordedLocalPlayer = local;
     entry.hasResolvedUniqueId   = resolved;
     entry.hasPosition           = true;
-    entry.spawned               = true;
+    entry.spawnPacketId         = protocol::PacketIds::AddPlayer;
 
     if (local && protocol::isNonZeroUuid(entry.uuid)) {
+        auto const previous = mUuidToUniqueId.find(entry.uuid);
+        changed             = changed || previous == mUuidToUniqueId.end() || previous->second != uniqueId;
         mUuidToUniqueId.insert_or_assign(entry.uuid, uniqueId);
     }
+    if (changed) bumpBindingRevision();
 }
 
 void ReplayEntityRoster::handleAddActor(std::string_view payload) {
@@ -209,22 +249,31 @@ void ReplayEntityRoster::handleAddActor(std::string_view payload) {
         return;
     }
 
-    auto& entry                 = mEntities[header->uniqueId];
-    entry.uniqueId              = header->uniqueId;
-    entry.runtimeId             = header->runtimeId;
-    entry.actorType             = std::move(header->actorType);
-    entry.x                     = header->x;
-    entry.y                     = header->y;
-    entry.z                     = header->z;
-    entry.pitch                 = header->pitch;
-    entry.yaw                   = header->yaw;
-    entry.headYaw               = header->headYaw;
-    entry.height                = 1.5f;
-    entry.isPlayer              = false;
-    entry.isRecordedLocalPlayer = false;
-    entry.hasResolvedUniqueId   = true;
-    entry.hasPosition           = true;
-    entry.spawned               = true;
+    observeSimpleActorSpawn(header->uniqueId, header->runtimeId, protocol::PacketIds::AddActor);
+    auto& entry       = mEntities.at(header->uniqueId);
+    entry.actorType   = std::move(header->actorType);
+    entry.x           = header->x;
+    entry.y           = header->y;
+    entry.z           = header->z;
+    entry.pitch       = header->pitch;
+    entry.yaw         = header->yaw;
+    entry.headYaw     = header->headYaw;
+    entry.hasPosition = true;
+}
+
+void ReplayEntityRoster::observeSimpleActorSpawn(int64_t uniqueId, uint64_t runtimeId, uint16_t packetId) {
+    auto& entry = mEntities[uniqueId];
+    if (entry.spawnPacketId == packetId && entry.runtimeId == runtimeId && !entry.isPlayer) return;
+
+    entry                     = {};
+    entry.uniqueId            = uniqueId;
+    entry.runtimeId           = runtimeId;
+    entry.height              = 1.5f;
+    entry.hasResolvedUniqueId = true;
+    entry.spawnPacketId       = packetId;
+    if (packetId == protocol::PacketIds::AddItemActor) entry.actorType = "minecraft:item";
+    if (packetId == protocol::PacketIds::AddPainting) entry.actorType = "minecraft:painting";
+    bumpBindingRevision();
 }
 
 void ReplayEntityRoster::handleRemoveActor(std::string_view payload) {
@@ -232,7 +281,11 @@ void ReplayEntityRoster::handleRemoveActor(std::string_view payload) {
     if (!uid) {
         return;
     }
-    mEntities.erase(*uid);
+    observeActorRemoval(*uid);
+}
+
+void ReplayEntityRoster::observeActorRemoval(int64_t uniqueId) {
+    if (mEntities.erase(uniqueId)) bumpBindingRevision();
 }
 
 void ReplayEntityRoster::observeEntityMoves(std::span<format::EntityMoveSample const> samples) {
@@ -250,6 +303,7 @@ void ReplayEntityRoster::observeEntityMoves(std::span<format::EntityMoveSample c
             entry.isRecordedLocalPlayer = true;
             entry.hasResolvedUniqueId   = true;
             it                          = mEntities.find(sample.actorUniqueId);
+            bumpBindingRevision();
         }
 
         auto&      entry    = it->second;
@@ -261,9 +315,10 @@ void ReplayEntityRoster::observeEntityMoves(std::span<format::EntityMoveSample c
         entry.yaw           = sample.yaw;
         entry.headYaw       = sample.headYaw;
         entry.hasPosition   = true;
-        if (sample.isPlayer) {
+        if (sample.isPlayer && !entry.isPlayer) {
             entry.isPlayer = true;
             entry.height   = 1.8f;
+            bumpBindingRevision();
         }
     }
 }
@@ -340,7 +395,7 @@ std::vector<int64_t> ReplayEntityRoster::spawnedEntityUniqueIds() const {
     std::vector<int64_t> ids;
     ids.reserve(mEntities.size());
     for (auto const& [uniqueId, entry] : mEntities) {
-        if (entry.spawned) ids.push_back(uniqueId);
+        if (entry.spawnPacketId) ids.push_back(uniqueId);
     }
     std::sort(ids.begin(), ids.end());
     return ids;

@@ -1402,13 +1402,7 @@ void EditorController::publishState(bool hudVisible) {
             )
         );
         mSession.enforceReplayWorldTime();
-        uint64_t subjectGeneration = replayPlayers.size();
-        for (auto const& player : replayPlayers) {
-            subjectGeneration = subjectGeneration * 31 + static_cast<uint64_t>(std::hash<std::string>{}(player.uuid));
-            subjectGeneration = subjectGeneration * 31 + (player.present ? 1u : 0u) + (player.recorder ? 2u : 0u);
-        }
-        subjectGeneration = subjectGeneration * 31 + (mSession.resolveReplaySubjectRawId({}) ? 1u : 0u);
-        mSession.applyEntityVisibility(mProject.visibility, subjectGeneration);
+        mSession.applyEntityVisibility(mProject.visibility, mSession.entityBindingRevision());
     } else {
         // Exports apply their own scene's visibility, and a reload may renumber actors: resolve again afterwards.
         mSession.invalidateEntityVisibility();

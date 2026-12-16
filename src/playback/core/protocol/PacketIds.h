@@ -20,6 +20,7 @@ inline constexpr uint16_t TakeItemActor                           = 17;
 inline constexpr uint16_t MoveAbsoluteActor                       = 18;
 inline constexpr uint16_t MovePlayer                              = 19;
 inline constexpr uint16_t UpdateBlock                             = 21;
+inline constexpr uint16_t AddPainting                             = 22;
 inline constexpr uint16_t LevelSoundEventV1Deprecated             = 24;
 inline constexpr uint16_t LevelEvent                              = 25;
 inline constexpr uint16_t TileEvent                               = 26;

@@ -43,19 +43,24 @@ public:
         float   camFov{70.0f};
     };
 
-    struct PacketTicket {
-        uint64_t                           generation{0};
-        uint64_t                           seq{0}; // Zero when returned before snapshot ordering.
-        std::shared_ptr<std::atomic<bool>> completed;
+    enum class PacketTicketState : uint8_t { Pending, Completed, Rejected, Stale };
+    using PacketOutcome = std::shared_ptr<std::atomic<PacketTicketState>>;
 
-        [[nodiscard]] bool valid() const noexcept { return generation != 0 && completed != nullptr; }
+    struct PacketTicket {
+        uint64_t      generation{0};
+        uint64_t      seq{0}; // Zero when returned before snapshot ordering.
+        PacketOutcome outcome;
+
+        [[nodiscard]] bool valid() const noexcept { return generation != 0 && outcome != nullptr; }
     };
 
     struct QueuedPacket {
-        uint16_t                           packetId{0};
-        std::string                        payload;
-        uint64_t                           postOrderSeq{0};
-        std::shared_ptr<std::atomic<bool>> completed{};
+        uint16_t      packetId{0};
+        std::string   payload;
+        uint64_t      postOrderSeq{0};
+        PacketOutcome outcome{};
+        uint64_t      rosterTicket{0};
+        bool          isLocalPlayer{false};
     };
 
     ReplayPacketStreamer();
@@ -87,9 +92,10 @@ public:
         bool             bulkSeek,
         bool             allowSeekParticles = false
     );
-    [[nodiscard]] bool isPacketTicketCompleted(PacketTicket const& ticket) const noexcept;
-    [[nodiscard]] bool isPacketTicketStale(PacketTicket const& ticket) const noexcept;
-    void               endExternalSnapshot();
+    [[nodiscard]] PacketTicketState packetTicketState(PacketTicket const& ticket) const noexcept;
+    [[nodiscard]] bool              isPacketTicketCompleted(PacketTicket const& ticket) const noexcept;
+    [[nodiscard]] bool              isPacketTicketStale(PacketTicket const& ticket) const noexcept;
+    void                            endExternalSnapshot();
     void pushExternalEntityMoves(std::span<format::EntityMoveSample const> moves, int tick, bool snapTeleport);
     void setExternalAppliedTick(int tick) noexcept;
 
@@ -99,6 +105,8 @@ public:
         std::span<std::string const> pendingSubChunkRequests = {}
     );
     void                                    clearPendingQueues() noexcept;
+    void                                    clearAcceptedNativeEntities() noexcept;
+    [[nodiscard]] uint64_t                  bindingRevision() const noexcept;
     void                                    resetDimensionScopedState(uint64_t currentSubChunkReqCount) noexcept;
     [[nodiscard]] std::vector<QueuedPacket> popNextInjectBatch(
         std::size_t maxNormal   = kDefaultMaxNormalBatch,
@@ -127,22 +135,23 @@ public:
 
 private:
     struct PacketEvent {
-        uint16_t                           packetId{};
-        std::string                        payload;
-        bool                               isSnapshot{};
-        bool                               isLocalPlayer{};
-        bool                               isConfiguration{};
-        uint64_t                           postOrderSeq{0};
-        std::shared_ptr<std::atomic<bool>> completed{};
+        uint16_t      packetId{};
+        std::string   payload;
+        bool          isSnapshot{};
+        bool          isLocalPlayer{};
+        bool          isConfiguration{};
+        uint64_t      postOrderSeq{0};
+        PacketOutcome outcome{};
     };
 
     struct InternalQueuedPacket {
-        uint16_t                           packetId{0};
-        std::string                        payload;
-        bool                               isInitialSnapshot{false};
-        uint64_t                           rosterTicket{0};
-        uint64_t                           postOrderSeq{0};
-        std::shared_ptr<std::atomic<bool>> completed{};
+        uint16_t      packetId{0};
+        std::string   payload;
+        bool          isInitialSnapshot{false};
+        uint64_t      rosterTicket{0};
+        uint64_t      postOrderSeq{0};
+        PacketOutcome outcome{};
+        bool          isLocalPlayer{false};
     };
 
     struct TrackedEntityPose {
@@ -173,7 +182,6 @@ private:
     std::shared_ptr<std::atomic<bool>>     mStreamActive;
     std::shared_ptr<std::atomic<uint64_t>> mStreamGeneration;
     uint64_t                               mNextPostOrderSeq{0};
-    uint64_t                               mCompletedPostOrderSeq{0}; // Guarded by streamerLifetimeMutex.
     std::shared_ptr<std::atomic<int>>      mInjectInFlight;
     std::atomic<uint64_t>                  mInjectedOkCount{0};
     std::atomic<uint64_t>                  mInjectedFailCount{0};
@@ -203,6 +211,9 @@ private:
     // Guarded by mRosterMutex; callers must also synchronize stream state externally via ReplayEngine::mMutex.
     ReplayEntityRoster                       mEntityRoster;
     std::unordered_map<std::string, int64_t> mPlayerUuidChoices;
+    ReplayEntityRoster                       mAcceptedRoster;
+    decltype(mPlayerUuidChoices)             mAcceptedPlayerUuidChoices;
+    uint64_t                                 mNativeWorldGeneration{1};
 
     // Seek and movement encoding need the speculative roster before injection completes.
     struct RosterChange {
@@ -218,15 +229,21 @@ private:
     };
     std::optional<RosterCheckpoint> mRosterCheckpoint;
     uint64_t                        mNextRosterTicket{};
-    void                            observeRosterPacket(PacketEvent const& evt);
-    void observeRosterMoves(std::span<format::EntityMoveSample const> moves, uint64_t ticket = 0);
-    void finishRosterTicket(uint64_t ticket, bool accepted);
-    std::vector<QueuedPacket>
-         takeInjectBatch(std::size_t maxNormal, std::size_t maxSubChunk, std::vector<uint64_t>* tickets);
-    bool mExternalStreamActive{false};
-    bool mInExternalSnapshot{false};
-    bool mFirstExternalSnapshotDone{false};
-    std::vector<PacketEvent> mExternalSnapshotBuffer;
+    void                            observeRosterPacket(
+                                   ReplayEntityRoster&           roster,
+                                   decltype(mPlayerUuidChoices)& choices,
+                                   uint16_t                      packetId,
+                                   std::string_view              payload,
+                                   bool                          isLocalPlayer
+                               );
+    void                      observeRosterMoves(std::span<format::EntityMoveSample const> moves, uint64_t ticket = 0);
+    void                      finishRosterTicket(uint64_t ticket, bool accepted);
+    void                      clearPendingQueuesLocked() noexcept;
+    std::vector<QueuedPacket> takeInjectBatch(std::size_t maxNormal, std::size_t maxSubChunk);
+    bool                      mExternalStreamActive{false};
+    bool                      mInExternalSnapshot{false};
+    bool                      mFirstExternalSnapshotDone{false};
+    std::vector<PacketEvent>  mExternalSnapshotBuffer;
 };
 
 } // namespace playback::core::replay

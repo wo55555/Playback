@@ -58,6 +58,7 @@ public:
     [[nodiscard]] format::ReplayCompatibilityReport const&            compatibilityReport() const noexcept;
     [[nodiscard]] ReplayChunkSchedule const&                          schedule() const noexcept;
     [[nodiscard]] ReplayEntityRoster const&                           roster() const noexcept;
+    [[nodiscard]] uint64_t                                            bindingRevision() const noexcept;
     [[nodiscard]] bool                                                usingPersistentChunks() const noexcept;
     [[nodiscard]] bool                                                hasPendingChunkBoundary() const noexcept;
     [[nodiscard]] int                                                 currentChunkIndex() const noexcept;

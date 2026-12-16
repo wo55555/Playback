@@ -11,7 +11,9 @@
 
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/ports/IReplayBackend.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/models/CameraKeyframe.h"
 #include "testing/fakes/fake_game_runtime.h"
@@ -93,6 +95,16 @@ public:
 
     void invalidateEntityVisibility() noexcept override { ++visibilityInvalidations; }
 
+    void setFollowingRecorder(bool following, bool firstPerson) override {
+        followingRecorder   = following;
+        recorderFirstPerson = firstPerson;
+    }
+
+    void setAudioListenerSample(ports::AudioListenerSample const& sample) override { listener = sample; }
+
+    ports::AudioListenerSample                 listener{};
+    bool                                       followingRecorder{false};
+    bool                                       recorderFirstPerson{false};
     ports::ReplayWorldState                    world{};
     bool                                       settled{true};
     bool                                       unsettleOnGamePacket{false};
@@ -548,7 +560,7 @@ TEST(ReplayEngineExportTest, SetShotSubjectInvalidatesVisibilityOnChange) {
     ASSERT_TRUE(session.start()) << session.error;
 
     session.engine.setShotSubject(std::string("actor-1"));
-    EXPECT_EQ(session.engine.userReplaySubjectChoice(), "actor-1");
+    EXPECT_TRUE(session.engine.userReplaySubjectChoice().empty());
     EXPECT_EQ(session.backend.visibilityInvalidations, 1);
 
     session.engine.setShotSubject(std::string("actor-1"));
@@ -557,6 +569,99 @@ TEST(ReplayEngineExportTest, SetShotSubjectInvalidatesVisibilityOnChange) {
     session.engine.setShotSubject(std::nullopt);
     EXPECT_TRUE(session.engine.userReplaySubjectChoice().empty());
     EXPECT_EQ(session.backend.visibilityInvalidations, 2);
+}
+
+TEST(ReplayEngineExportTest, PersonShotSamplesOverrideAndRestoresPersistentSubject) {
+    ExportSession                 session;
+    PlaybackArchiveWriter         writer;
+    PlaybackSnapshotContext const recorder{.x = 10.0f, .y = 64.0f};
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "ExportSubjects",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 944,
+            .ticksPerChunk   = 20,
+        },
+        recorder
+    );
+    ports::MinimalAddPlayerSpec player{};
+    player.uuid      = protocol::kSyntheticRecordedPlayerUuid;
+    player.name      = "Recorder";
+    player.runtimeId = protocol::kRecordedPlayerRuntimeId;
+    player.uniqueId  = protocol::kRecordedPlayerUniqueId;
+    player.x         = recorder.x;
+    player.y         = recorder.y;
+    writer.recordCreateLocalPlayer(ports::packetCodec().encodeMinimalAddPlayer(player));
+    auto const addPlayer = [&](uint8_t id, std::string const& name, float x) {
+        player.uuid      = {};
+        player.uuid[0]   = id;
+        player.name      = name;
+        player.runtimeId = 5000 + id;
+        player.uniqueId  = 5000 + id;
+        player.x         = x;
+        writer.recordPacket(PacketIds::AddPlayer, ports::packetCodec().encodeMinimalAddPlayer(player));
+        return protocol::formatUuidString(player.uuid);
+    };
+    auto const user = addPlayer(2, "B", 20.0f);
+    auto const shot = addPlayer(3, "C", 30.0f);
+    writer.recordTick();
+    writer.recordTick();
+    ASSERT_TRUE(writer.finishAndSave(session.zip, "memory/export_subjects.playback", &session.error)) << session.error;
+    auto& engine = session.engine;
+    ASSERT_TRUE(engine.start("memory/export_subjects.playback"));
+    engine.setReplaySubjectChoice(user);
+    ASSERT_TRUE(engine.beginExportTimeline(1));
+    engine.tickFrame(0.0f);
+    ASSERT_TRUE(engine.finishExportTimelineInitialization());
+
+    auto const checkPose = [&](float expectedX) {
+        auto const pose = engine.sampleRecordedPlayerView(ReplaySampleTime{1, 1});
+        ASSERT_TRUE(pose.has_value());
+        EXPECT_FLOAT_EQ(pose->x, expectedX);
+        EXPECT_EQ(engine.userReplaySubjectChoice(), user);
+    };
+    checkPose(20.0f);
+    engine.setShotSubject(shot);
+    checkPose(30.0f);
+    engine.setShotSubject(std::string{});
+    checkPose(10.0f);
+    engine.setShotSubject(std::nullopt);
+    checkPose(20.0f);
+}
+
+TEST(ReplayEngineExportTest, ExportObserverAndFramePublishMatchingListenerAndRecorderFlags) {
+    ExportSession session;
+    ASSERT_TRUE(session.start()) << session.error;
+    auto& engine = session.engine;
+    engine.setReplaySubjectChoice("actor-2");
+    ASSERT_TRUE(engine.beginExportTimeline(1));
+    engine.tickFrame(0.0f);
+    ASSERT_TRUE(engine.finishExportTimelineInitialization());
+
+    auto const checkFeedback = [&](keyframe::CameraRenderState const& pose, bool following, bool firstPerson) {
+        auto const& backend = session.backend;
+        EXPECT_TRUE(backend.listener.valid);
+        EXPECT_FLOAT_EQ(backend.listener.x, pose.x);
+        EXPECT_FLOAT_EQ(backend.listener.y, pose.y);
+        EXPECT_FLOAT_EQ(backend.listener.z, pose.z);
+        EXPECT_EQ(backend.listener.followingRecorder, following);
+        EXPECT_EQ(backend.followingRecorder, following);
+        EXPECT_EQ(backend.recorderFirstPerson, firstPerson);
+    };
+    keyframe::CameraRenderState const eye{8.0f, 9.0f, 10.0f, 20.0f, 1.0f, 0.0f, 50.0f};
+    keyframe::CameraRenderState const orbit{12.0f, 13.0f, 14.0f, 20.0f, 1.0f, 0.0f, 50.0f};
+    engine.setExportCompatCamera(CameraKeyframeMode::FirstPerson, std::string{});
+    engine.updateExportObserver(eye);
+    checkFeedback(eye, true, true);
+
+    engine.setExportCompatCamera(CameraKeyframeMode::ThirdPerson, std::string{});
+    engine.setExportCameraViewpoint(orbit);
+    engine.tickFrame(0.0f);
+    checkFeedback(orbit, true, false);
+
+    engine.setExportCompatCamera(CameraKeyframeMode::FirstPerson, std::nullopt);
+    engine.updateExportObserver(eye);
+    checkFeedback(eye, false, false);
 }
 
 TEST(ReplayEngineExportTest, CompatCameraIsStoredAndPublishStaysNoOp) {

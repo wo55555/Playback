@@ -167,6 +167,7 @@ public:
     virtual void requestTeleportToRecordedPlayer()                                                           = 0;
     [[nodiscard]] virtual std::vector<ReplayPlayerInfo> replayPlayers() const                                = 0;
     [[nodiscard]] virtual std::vector<ReplayEntityInfo> replayEntities() const                               = 0;
+    [[nodiscard]] virtual uint64_t                      entityBindingRevision() const { return 0; }
 
     // World environment & entity visibility
     virtual void setTimeOfDayOverride(std::optional<double> ticks) noexcept { (void)ticks; }

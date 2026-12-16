@@ -189,6 +189,7 @@ struct RuntimeCapabilities {
     bool dimensionChange{false};
     bool solidSky{false};
     bool clientTick{false};
+    bool nativeSpatialAudio{false};
 };
 
 struct RuntimeMemorySoundRequest {

@@ -21,14 +21,14 @@ namespace playback::exporting {
 
 namespace {
 
-constexpr auto     ReplayTickWaitTimeout = std::chrono::seconds{2};
-constexpr auto     RenderWaitTimeout     = std::chrono::seconds{30};
-constexpr auto     RenderWaitLogInterval = std::chrono::seconds{2};
+constexpr auto ReplayTickWaitTimeout = std::chrono::seconds{2};
+constexpr auto RenderWaitTimeout     = std::chrono::seconds{30};
+constexpr auto RenderWaitLogInterval = std::chrono::seconds{2};
 // Far longer than a frame takes to render; it only bounds the stall when the capture does not come.
-constexpr auto     SubmittedCaptureWait  = std::chrono::milliseconds{1000};
-constexpr auto     WarmupSceneTimeout    = std::chrono::seconds{30};
-constexpr auto     ForcedLoadingDelay    = std::chrono::seconds{5};
-constexpr uint32_t StableWarmupFrames    = 3;
+constexpr auto     SubmittedCaptureWait = std::chrono::milliseconds{1000};
+constexpr auto     WarmupSceneTimeout   = std::chrono::seconds{30};
+constexpr auto     ForcedLoadingDelay   = std::chrono::seconds{5};
+constexpr uint32_t StableWarmupFrames   = 3;
 // Renderer time per warm-up render: one tick, 50 ms.
 constexpr float WarmupStepTicks = 1.0f;
 
@@ -146,17 +146,17 @@ bool OfflineRenderBoundary::open(
         return false;
     }
 
-    mTimelineInitialized           = false;
-    mInitializationTickObserved    = false;
-    mTimelapse                     = settings.timelapse || keyframeTimelapse;
-    mPendingCutHandled             = false;
-    mExportTimeOfDayTrack          = project.timeOfDayTrack;
-    mExportWeatherTrack            = project.weatherTrack;
-    mExportDaytimeOverrideEnabled  = project.daytimeOverrideEnabled;
-    mExportDaytimeOverrideTicks    = state::editing::model::clampTimeOfDayTicks(project.daytimeOverrideTicks);
-    mExportWeatherOverride         = project.weatherOverride;
-    mExportSkyMode                 = project.skyMode;
-    mExportSkyColor                = project.skyColor;
+    mTimelineInitialized          = false;
+    mInitializationTickObserved   = false;
+    mTimelapse                    = settings.timelapse || keyframeTimelapse;
+    mPendingCutHandled            = false;
+    mExportTimeOfDayTrack         = project.timeOfDayTrack;
+    mExportWeatherTrack           = project.weatherTrack;
+    mExportDaytimeOverrideEnabled = project.daytimeOverrideEnabled;
+    mExportDaytimeOverrideTicks   = state::editing::model::clampTimeOfDayTicks(project.daytimeOverrideTicks);
+    mExportWeatherOverride        = project.weatherOverride;
+    mExportSkyMode                = project.skyMode;
+    mExportSkyColor               = project.skyColor;
     if (alphaKey && mPort.skyBeforeForce) {
         // The key only exists while the solid sky is drawn, so the export forces it whatever the world page says.
         mSkyBeforeExport = mPort.skyBeforeForce();
@@ -166,12 +166,12 @@ bool OfflineRenderBoundary::open(
     mExportVisibility = project.visibility;
     mExportVisibilityDiff.invalidate();
     applyExportWorldEnv(static_cast<double>(startTick), 0.0f);
-    mCaptureArmed                  = false;
-    mWarmupFrames                  = settings.warmupFrames;
-    mWarmupFramesRemaining         = mWarmupFrames;
-    mWarmupStableFrames            = 0;
-    mExtraRendersDone              = 0;
-    mExtraRendersComplete          = false;
+    mCaptureArmed          = false;
+    mWarmupFrames          = settings.warmupFrames;
+    mWarmupFramesRemaining = mWarmupFrames;
+    mWarmupStableFrames    = 0;
+    mExtraRendersDone      = 0;
+    mExtraRendersComplete  = false;
     setExportChunkFadeSkip(true);
     snapExportChunkFade();
     mWarmupStartedAt               = {};
@@ -261,9 +261,9 @@ void OfflineRenderBoundary::close() {
     restoreForcedSky();
     mExportVisibility = {};
     mExportVisibilityDiff.invalidate();
-    mCaptureArmed                  = false;
-    mState                         = OfflineRenderBoundaryState::Closed;
-    mError                         = OfflineRenderBoundaryError::None;
+    mCaptureArmed = false;
+    mState        = OfflineRenderBoundaryState::Closed;
+    mError        = OfflineRenderBoundaryError::None;
     mMessage.clear();
 }
 
@@ -305,10 +305,10 @@ void OfflineRenderBoundary::cancel() {
     restoreForcedSky();
     mExportVisibility = {};
     mExportVisibilityDiff.invalidate();
-    mCaptureArmed                  = false;
-    mState                         = OfflineRenderBoundaryState::Cancelled;
-    mError                         = OfflineRenderBoundaryError::None;
-    mMessage                       = "Offline rendering was cancelled";
+    mCaptureArmed = false;
+    mState        = OfflineRenderBoundaryState::Cancelled;
+    mError        = OfflineRenderBoundaryError::None;
+    mMessage      = "Offline rendering was cancelled";
 }
 
 OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& frame) {
@@ -350,7 +350,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
                 std::chrono::duration_cast<std::chrono::microseconds>(begin - mFrameStartedAt).count()
             );
             mChunkSettleMicros += settleMicros;
-            mPrepareMicros += prepareAndSettleMicros > settleMicros ? prepareAndSettleMicros - settleMicros : 0;
+            mPrepareMicros     += prepareAndSettleMicros > settleMicros ? prepareAndSettleMicros - settleMicros : 0;
             mExtraRenderMicros +=
                 static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(end - begin).count());
             mCaptureMicros +=
@@ -375,15 +375,15 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
         if (captureStatus.bufferedFrames + captureStatus.inFlightFrames >= mCaptureCapacity) {
             return waiting(OfflineRenderWaitReason::CaptureCapacity, OfflineRenderStepResult::Backpressured);
         }
-        mPendingFrame           = frame;
-        mPendingCutHandled      = false;
-        mFrameTimeSpent         = false;
-        mExtraRendersDone       = 0;
-        mExtraRendersComplete   = false;
+        mPendingFrame         = frame;
+        mPendingCutHandled    = false;
+        mFrameTimeSpent       = false;
+        mExtraRendersDone     = 0;
+        mExtraRendersComplete = false;
         resetChunkSettleState();
-        mFrameStartedAt         = now();
-        mExtraRendersStartedAt  = {};
-        mExtraRendersEndedAt    = {};
+        mFrameStartedAt        = now();
+        mExtraRendersStartedAt = {};
+        mExtraRendersEndedAt   = {};
         // Only the first frame and the first one of a new dimension have a warm-up to run.
         mState = !mTimelineInitialized ? OfflineRenderBoundaryState::InitializingReplay
                : warmupComplete()      ? OfflineRenderBoundaryState::PreparingReplay
@@ -391,7 +391,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
     }
 
     if (mTimelineInitialized && !mPendingCutHandled) {
-        mPendingCutHandled  = true;
+        mPendingCutHandled      = true;
         int const  nextTick     = targetTick(*mPendingFrame);
         int const  applied      = mReplay.getAppliedReplayTick();
         bool const hardCut      = mPendingFrame->hardCut;
@@ -429,10 +429,10 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
         mTickGateSuspendedForDimension = true;
         mDimensionLoadingForced        = false;
         // The new dimension starts from a cold renderer, so it is owed the whole warm-up again.
-        mWarmupFramesRemaining         = mWarmupFrames;
-        mWarmupStableFrames            = 0;
-        mWarmupStartedAt               = {};
-        mWarmupLastLoggedAt            = {};
+        mWarmupFramesRemaining = mWarmupFrames;
+        mWarmupStableFrames    = 0;
+        mWarmupStartedAt       = {};
+        mWarmupLastLoggedAt    = {};
         mLastSettledChunk.reset();
         mInitialChunkSettleDone = false;
         setOfflineRenderActivityActive(false);
@@ -800,9 +800,9 @@ std::optional<visuals::CapturedFrame> OfflineRenderBoundary::finishDownload() {
 
 OfflineRenderBoundaryStatus OfflineRenderBoundary::status() {
     OfflineRenderBoundaryStatus result;
-    result.state                 = mState;
-    result.error                 = mError;
-    result.message               = mMessage;
+    result.state   = mState;
+    result.error   = mError;
+    result.message = mMessage;
     if (auto* const frameCapture = capture()) {
         result.capture = frameCapture->exportCaptureStatus();
     } else {
@@ -1226,8 +1226,8 @@ bool OfflineRenderBoundary::advanceChunkSettle(ExportFramePlan const& frame) {
     uint32_t const maxPasses          = isMajorBoundary ? 600u : 80u;
     bool const     settled            = mChunkSettleZeroStreak >= requiredZeroStreak;
     bool const     hitCap             = mChunkSettlePasses >= maxPasses || elapsed >= maxTime;
-    bool const     stalled = inFlight > 0 && !madeProgress && inFlight >= mChunkSettleBestInFlight
-                          && now - mChunkSettleLastProgressAt >= 1500ms;
+    bool const     stalled            = inFlight > 0 && !madeProgress && inFlight >= mChunkSettleBestInFlight
+                      && now - mChunkSettleLastProgressAt >= 1500ms;
     if (settled || hitCap || stalled) {
         if (!settled) {
             ports::logDebug(
@@ -1295,9 +1295,9 @@ void OfflineRenderBoundary::fault(OfflineRenderBoundaryError error, std::string 
     restoreForcedSky();
     mExportVisibility = {};
     mExportVisibilityDiff.invalidate();
-    mState                         = OfflineRenderBoundaryState::Faulted;
-    mError                         = error;
-    mMessage                       = std::move(message);
+    mState   = OfflineRenderBoundaryState::Faulted;
+    mError   = error;
+    mMessage = std::move(message);
 }
 
 void OfflineRenderBoundary::applyExportWorldEnv(double replayTick, std::optional<float> partialTick) {
@@ -1316,12 +1316,11 @@ void OfflineRenderBoundary::applyExportWorldEnv(double replayTick, std::optional
         );
     }
     mReplay.enforceReplayWorldTime(partialTick);
-    // Player keys resolve once the player has been seen, so retry when the player list grows.
-    size_t const subjectGeneration = mExportVisibility.hiddenEntities.empty() ? 0 : mReplay.replayPlayers().size();
-    if (auto update =
-            mExportVisibilityDiff.computeUpdate(mExportVisibility, subjectGeneration, [this](std::string_view key) {
-                return mReplay.resolveReplaySubjectRawId(std::string(key));
-            })) {
+    if (auto update = mExportVisibilityDiff.computeUpdate(
+            mExportVisibility,
+            mReplay.entityBindingRevision(),
+            [this](std::string_view key) { return mReplay.resolveReplaySubjectRawId(std::string(key)); }
+        )) {
         if (mPort.pushEntityVisibility) mPort.pushEntityVisibility(std::move(*update));
     }
 }

@@ -204,6 +204,9 @@ ReplayChunkSchedule const& ReplayArchiveDispatch::schedule() const noexcept { re
 
 ReplayEntityRoster const& ReplayArchiveDispatch::roster() const noexcept { return mRoster; }
 
+// UUID choices and fallback subjects share the roster's revision, including its clear() on each reload.
+uint64_t ReplayArchiveDispatch::bindingRevision() const noexcept { return mRoster.bindingRevision(); }
+
 bool ReplayArchiveDispatch::usingPersistentChunks() const noexcept { return mUsingPersistentChunks; }
 
 bool ReplayArchiveDispatch::hasPendingChunkBoundary() const noexcept {
@@ -778,9 +781,13 @@ void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt,
                 }
                 auto uuidStr = protocol::formatUuidString(entry.uuid);
                 if (entry.isRemove) {
-                    mPlayerUuidChoices.erase(uuidStr);
+                    if (mPlayerUuidChoices.erase(uuidStr)) mRoster.bumpBindingRevision();
                 } else {
-                    mPlayerUuidChoices.insert_or_assign(std::move(uuidStr), entry.uniqueId);
+                    auto const [it, inserted] = mPlayerUuidChoices.try_emplace(std::move(uuidStr), entry.uniqueId);
+                    if (inserted || it->second != entry.uniqueId) {
+                        it->second = entry.uniqueId;
+                        mRoster.bumpBindingRevision();
+                    }
                 }
             }
         }
@@ -790,11 +797,11 @@ void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt,
             bool const    local   = pkt.isLocalPlayer || header->runtimeId == protocol::kRecordedPlayerRuntimeId;
             int64_t const uid     = local ? protocol::kRecordedPlayerUniqueId : static_cast<int64_t>(header->runtimeId);
             auto          uuidStr = protocol::formatUuidString(header->uuid);
-            mPlayerUuidChoices.try_emplace(std::move(uuidStr), uid);
+            if (mPlayerUuidChoices.try_emplace(std::move(uuidStr), uid).second) mRoster.bumpBindingRevision();
         }
     } else if (pkt.packetId == protocol::PacketIds::RemoveActor) {
         if (auto const uid = ports::packetCodec().parseRemoveActorUniqueId(pkt.payload)) {
-            mEntityPoses.erase(*uid);
+            if (mEntityPoses.erase(*uid)) mRoster.bumpBindingRevision();
             mPoseHistory.remove(renderKeyFor(*uid));
         }
     }
@@ -952,6 +959,9 @@ void ReplayArchiveDispatch::applyTickPose(format::ReplayTickBatch const& batch) 
             0.0f,
             sanitizeFov(cam.fov),
         };
+        if (!mHasLatestPose && !mRoster.resolveRuntimeId(protocol::kRecordedPlayerUniqueId)) {
+            mRoster.bumpBindingRevision();
+        }
         mHasLatestPose = true;
         queueRecordedCamera(cam, true);
     } else if (batch.localCamera.has_value()) {
@@ -998,6 +1008,11 @@ void ReplayArchiveDispatch::applyTickPose(format::ReplayTickBatch const& batch) 
         // A snapshot seed is still pending. Replacing its current keeps the first tick a point, which is what
         // PC's first movement does to the pose queued by AddPlayer.
         auto const previous = mEntityPoses.find(move.actorUniqueId);
+        // A move can introduce a fallback subject without a preceding spawn packet.
+        if ((previous == mEntityPoses.end() || previous->second.isPlayer != isPlayer)
+            && !mRoster.resolveRuntimeId(move.actorUniqueId)) {
+            mRoster.bumpBindingRevision();
+        }
         auto const seeded =
             previous == mEntityPoses.end() ? poseFromAnchor(anchorPose) : poseFromAnchor(previous->second.anchorPose);
         queueRecordedPose(move.actorUniqueId, seeded, poseFromAnchor(anchorPose));

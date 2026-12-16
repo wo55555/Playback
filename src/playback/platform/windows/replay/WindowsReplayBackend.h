@@ -190,13 +190,14 @@ public:
     [[nodiscard]] std::optional<ports::CapturedCameraPose> captureClientCamera() const override;
     [[nodiscard]] state::editing::model::Vec3
     clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const override;
-    void setTimeOfDayOverride(std::optional<double> ticks) override;
-    void setWeatherOverride(core::replay::ReplayWeatherMode mode) override;
-    void setSolidSky(bool enabled, uint32_t color) override;
-    void applyEntityVisibility(
-        state::editing::model::SceneVisibility const& visibility,
-        uint64_t                                      subjectGeneration
-    ) override;
+    void                   setTimeOfDayOverride(std::optional<double> ticks) override;
+    void                   setWeatherOverride(core::replay::ReplayWeatherMode mode) override;
+    void                   setSolidSky(bool enabled, uint32_t color) override;
+    [[nodiscard]] uint64_t entityBindingRevision() const override;
+    void                   applyEntityVisibility(
+                          state::editing::model::SceneVisibility const& visibility,
+                          uint64_t                                      subjectGeneration
+                      ) override;
     void clearEntityVisibility() override;
     void invalidateEntityVisibility() noexcept override;
 
@@ -498,6 +499,7 @@ private:
     [[nodiscard]] bool hasActionError() const noexcept { return mActionError.has_value(); }
     void               clearActionError() noexcept { mActionError.reset(); }
     void               clearReplayData();
+    void               bumpEntityBindingRevision() noexcept;
     void               finishWorldCleanup();
     void               clearPendingReloadState() noexcept;
     [[nodiscard]] bool isActive() const noexcept { return mActive.load(std::memory_order_acquire); }
@@ -863,6 +865,7 @@ private:
     std::unordered_map<int64_t, ReplayWalkAnimationState> mReplayWalkAnimations;
     std::unique_ptr<ReplayHotbarStore>                    mReplayHotbars;
     core::replay::EntityVisibilityDiff                    mEntityVisibilityDiff;
+    std::atomic<uint64_t>                                 mEntityBindingRevision{1};
 
     // Observer camera, follow/orbit, HUD mirror, roster & block pick state
     bool                                       mObserverPreviewInRange{false};

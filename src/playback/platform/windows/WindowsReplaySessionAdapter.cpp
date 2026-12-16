@@ -293,6 +293,8 @@ std::vector<ports::ReplayPlayerInfo> WindowsReplaySessionAdapter::replayPlayers(
     return mEngine->replayPlayers();
 }
 
+uint64_t WindowsReplaySessionAdapter::entityBindingRevision() const { return mEngine->entityBindingRevision(); }
+
 std::vector<ports::ReplayEntityInfo> WindowsReplaySessionAdapter::replayEntities() const {
     return mEngine->replayEntities();
 }

@@ -85,6 +85,7 @@ public:
     void requestTeleportToRecordedPlayer() override;
     [[nodiscard]] std::vector<ports::ReplayPlayerInfo> replayPlayers() const override;
     [[nodiscard]] std::vector<ports::ReplayEntityInfo> replayEntities() const override;
+    [[nodiscard]] uint64_t                             entityBindingRevision() const override;
 
     // World environment & entity visibility
     void setTimeOfDayOverride(std::optional<double> ticks) noexcept override;

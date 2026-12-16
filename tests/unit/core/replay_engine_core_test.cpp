@@ -153,6 +153,20 @@ makeSingleEntrySubChunkPacket(int32_t x, int32_t y, int32_t z, std::string_view 
     return std::make_shared<playback::keyframe::CameraTimelineEvaluator>(project, std::string("cam_1"));
 }
 
+[[nodiscard]] std::string makeActorSpawn(uint16_t packetId, int64_t uniqueId, uint64_t runtimeId) {
+    ByteBuffer buf;
+    buf.writeVarInt64(uniqueId);
+    buf.writeUnsignedVarInt64(runtimeId);
+    if (packetId == PacketIds::AddActor) {
+        buf.writeString("minecraft:pig");
+        buf.writeFloat(5.0f);
+        buf.writeFloat(64.0f);
+        buf.writeFloat(6.0f);
+        for (int i = 0; i < 6; ++i) buf.writeFloat(0.0f);
+    }
+    return std::move(buf.mBuffer);
+}
+
 void populateSampleRoster(ReplayEntityRoster& roster) {
     std::string const skinTail{"\xde\xad\xbe\xef\x00\x01\x02\x03trailing_skin_blob", 26};
 
@@ -186,20 +200,7 @@ void populateSampleRoster(ReplayEntityRoster& roster) {
     recSpec.z         = 2.0f;
     roster.observePacket(PacketIds::AddPlayer, ports::packetCodec().encodeMinimalAddPlayer(recSpec), true);
 
-    ByteBuffer pigBuf;
-    pigBuf.writeVarInt64(-3001);
-    pigBuf.writeUnsignedVarInt64(6001ULL);
-    pigBuf.writeString("minecraft:pig");
-    pigBuf.writeFloat(5.0f);
-    pigBuf.writeFloat(64.0f);
-    pigBuf.writeFloat(6.0f);
-    pigBuf.writeFloat(0.0f);
-    pigBuf.writeFloat(0.0f);
-    pigBuf.writeFloat(0.0f);
-    pigBuf.writeFloat(0.0f);
-    pigBuf.writeFloat(0.0f);
-    pigBuf.writeFloat(0.0f);
-    roster.observePacket(PacketIds::AddActor, pigBuf.view());
+    roster.observePacket(PacketIds::AddActor, makeActorSpawn(PacketIds::AddActor, -3001, 6001));
 }
 
 // --- ReplayClock tests ---
@@ -476,6 +477,78 @@ TEST(ReplayCameraControllerTest, AdjustsFreeCameraAndThirdPersonOrbit) {
 
     cam.resetThirdPersonOrbit();
     EXPECT_NEAR(cam.thirdPersonOrbitSnapshot().yaw, 0.0f, 0.01f);
+}
+
+TEST(ReplayCameraControllerTest, FollowExitAndTeleportClearThirdPersonAndOrbit) {
+    for (bool teleport : {false, true}) {
+        ReplayCameraController cam;
+        cam.setFollowRecordedPlayer(true);
+        cam.setFollowThirdPerson(true);
+        cam.adjustThirdPersonOrbit(35.0f, 12.0f, 3.0f);
+        ASSERT_GT(cam.thirdPersonOrbitSnapshot().distance, 4.0f);
+        if (teleport) {
+            cam.teleportToAnchor({10.0f, 72.0f, 5.0f, 45.0f, 8.0f, 0.0f, 83.0f});
+            EXPECT_FLOAT_EQ(cam.freeCamera().fov, 83.0f);
+        } else {
+            cam.setFollowRecordedPlayer(false);
+        }
+        EXPECT_FALSE(cam.isFollowingRecordedPlayer());
+        EXPECT_FALSE(cam.isFollowThirdPerson());
+        auto const orbit = cam.thirdPersonOrbitSnapshot();
+        EXPECT_FLOAT_EQ(orbit.yaw, 0.0f);
+        EXPECT_FLOAT_EQ(orbit.pitch, 15.0f);
+        EXPECT_FLOAT_EQ(orbit.distance, 4.0f);
+    }
+}
+
+TEST(ReplayCameraControllerTest, SubjectChoiceAndResolvedIdChangesReseedThirdPersonOrbit) {
+    ReplayCameraController      cam;
+    keyframe::CameraRenderState anchor{10.0f, 72.0f, 5.0f, 30.0f, 8.0f, 0.0f, 81.0f};
+    auto const                  frame = [&](int64_t id) {
+        return cam.evaluateFrame(true, false, std::nullopt, anchor, {}, {}, {}, {}, id);
+    };
+    cam.setSubjectChoice("alice");
+    cam.setFollowRecordedPlayer(true);
+    cam.setFollowThirdPerson(true);
+    ASSERT_TRUE(frame(100).applyOverride);
+    cam.adjustThirdPersonOrbit(25.0f, 12.0f, 3.0f);
+    cam.setSubjectChoice("alice");
+    ASSERT_TRUE(frame(100).applyOverride);
+    ASSERT_GT(cam.thirdPersonOrbitSnapshot().distance, 4.0f);
+
+    cam.setSubjectChoice("bob");
+    EXPECT_FLOAT_EQ(cam.thirdPersonOrbitSnapshot().distance, 4.0f);
+    anchor.yaw = -45.0f;
+    ASSERT_TRUE(frame(100).applyOverride);
+    EXPECT_FLOAT_EQ(cam.thirdPersonOrbitSnapshot().yaw, -45.0f);
+
+    cam.adjustThirdPersonOrbit(20.0f, 10.0f, 2.0f);
+    anchor.yaw   = 90.0f;
+    anchor.pitch = -12.0f;
+    ASSERT_TRUE(frame(200).applyOverride);
+    auto const orbit = cam.thirdPersonOrbitSnapshot();
+    EXPECT_FLOAT_EQ(orbit.yaw, 90.0f);
+    EXPECT_FLOAT_EQ(orbit.pitch, -12.0f);
+    EXPECT_FLOAT_EQ(orbit.distance, 4.0f);
+}
+
+TEST(ReplayCameraControllerTest, OrbitSnapshotAndFollowExitUseSanitizedAnchorFov) {
+    for (float fov : {85.0f, 0.0f}) {
+        ReplayCameraController cam;
+        cam.seedFreeCamera(0.0f, 70.0f, 0.0f, 0.0f, 0.0f, 53.0f);
+        cam.setFollowRecordedPlayer(true);
+        cam.setFollowThirdPerson(true);
+        keyframe::CameraRenderState const anchor{10.0f, 72.0f, 5.0f, 30.0f, 8.0f, 0.0f, fov};
+        auto const                        frame = cam.evaluateFrame(true, false, std::nullopt, anchor, {}, {});
+        ASSERT_TRUE(frame.applyOverride);
+        float const expected = fov == 0.0f ? 53.0f : 85.0f;
+        EXPECT_FLOAT_EQ(frame.fov, expected);
+        EXPECT_FLOAT_EQ(cam.thirdPersonOrbitSnapshot().fov, expected);
+        EXPECT_FLOAT_EQ(cam.captureClientCamera(anchor, {}).fov, expected);
+        cam.setFollowRecordedPlayer(false);
+        EXPECT_FLOAT_EQ(cam.freeCamera().x, frame.x);
+        EXPECT_FLOAT_EQ(cam.freeCamera().fov, expected);
+    }
 }
 
 TEST(ReplayCameraControllerTest, SwitchesOverrideBetweenEditorAndFullscreenNative) {
@@ -794,6 +867,28 @@ TEST(EntityVisibilityDiffTest, DeduplicatesResolvedSetsAndInvalidates) {
 
     diff.invalidate();
     EXPECT_TRUE(diff.computeUpdate(vis, 3, lateResolver).has_value());
+}
+
+TEST(EntityVisibilityDiffTest, BindingRevisionReresolvesUnchangedUuidAndDeduplicatesSameId) {
+    EntityVisibilityDiff                   diff;
+    state::editing::model::SceneVisibility vis;
+    auto const                             alice = formatUuidString(kAliceUuid);
+    vis.hiddenEntities                           = {alice};
+    int64_t    id                                = 5001;
+    auto const resolver                          = [&](std::string_view key) -> std::optional<int64_t> {
+        if (key == alice) return id;
+        return std::nullopt;
+    };
+    auto const initial = diff.computeUpdate(vis, 10, resolver);
+    ASSERT_TRUE(initial.has_value());
+    EXPECT_TRUE(initial->hiddenUniqueIds.contains(5001));
+    id = 5002;
+    EXPECT_FALSE(diff.computeUpdate(vis, 10, resolver).has_value());
+    auto const rebound = diff.computeUpdate(vis, 11, resolver);
+    ASSERT_TRUE(rebound.has_value());
+    EXPECT_EQ(rebound->hiddenUniqueIds.size(), 1u);
+    EXPECT_TRUE(rebound->hiddenUniqueIds.contains(5002));
+    EXPECT_FALSE(diff.computeUpdate(vis, 12, resolver).has_value());
 }
 
 TEST(EntityVisibilityFilterTest, ClassifiesActorTypesAndProjectileFlags) {
@@ -1177,7 +1272,7 @@ TEST(ReplayPacketStreamerTest, ClearPendingQueuesInvalidatesInFlightGameThreadBa
     EXPECT_TRUE(streamer.isSettled());
 }
 
-TEST(ReplayPacketStreamerTest, BeginExternalSnapshotEmitsRemoveActorForSpawnedEntitiesBeforeClear) {
+TEST(ReplayPacketStreamerTest, BeginExternalSnapshotRemovesOnlyAcceptedEntitiesBeforeNewPackets) {
     FakeGameRuntime runtime;
     runtime.autoRunGameThreadTasks = false;
     ReplayPacketStreamer streamer;
@@ -1190,16 +1285,142 @@ TEST(ReplayPacketStreamerTest, BeginExternalSnapshotEmitsRemoveActorForSpawnedEn
     EXPECT_EQ(runtime.injectedPackets.front().first, PacketIds::AddPlayer);
     ASSERT_EQ(streamer.entityRoster().spawnedEntityUniqueIds(), std::vector<int64_t>{kRecordedPlayerUniqueId});
 
+    auto const pending = makeActorSpawn(PacketIds::AddActor, -3001, 6001);
+    streamer.pushExternalPacket(PacketIds::AddActor, pending, false, false, false);
+    ASSERT_TRUE(streamer.entityRoster().resolveRuntimeId(-3001).has_value());
     streamer.beginExternalSnapshot(0, {});
+    EXPECT_FALSE(streamer.entityRoster().resolveRuntimeId(-3001).has_value());
     EXPECT_FALSE(streamer.entityRoster().resolveRuntimeId(kRecordedPlayerUniqueId).has_value());
     streamer.pushExternalPacket(PacketIds::FullChunkData, "new_chunk", false, false, false);
     streamer.endExternalSnapshot();
     auto const batch = streamer.popNextInjectBatch();
     ASSERT_EQ(batch.size(), 2u);
     EXPECT_EQ(batch[0].packetId, PacketIds::RemoveActor);
+    EXPECT_GT(batch[0].rosterTicket, 0u);
     EXPECT_EQ(ports::packetCodec().parseRemoveActorUniqueId(batch[0].payload), kRecordedPlayerUniqueId);
     EXPECT_EQ(batch[1].packetId, PacketIds::FullChunkData);
     EXPECT_EQ(batch[1].payload, "new_chunk");
+}
+
+TEST(ReplayPacketStreamerTest, CancelledRemoveActorStillRequiresSnapshotCleanup) {
+    FakeGameRuntime      runtime;
+    ReplayPacketStreamer streamer;
+    streamer.beginExternalStream();
+    auto const spawn = makeActorSpawn(PacketIds::AddActor, -3001, 6001);
+    streamer.pushExternalPacket(PacketIds::AddActor, spawn, false, false, false);
+    streamer.dispatchInjectBatch(runtime, true);
+    ASSERT_EQ(streamer.injectedOkCount(), 1u);
+
+    runtime.autoRunGameThreadTasks = false;
+    auto const removal             = ports::packetCodec().encodeRemoveActor(-3001);
+    streamer.pushExternalPacket(PacketIds::RemoveActor, removal, false, false, false);
+    ASSERT_FALSE(streamer.entityRoster().resolveRuntimeId(-3001).has_value());
+    streamer.dispatchInjectBatch(runtime, true);
+    ASSERT_EQ(runtime.pendingGameThreadTasks.size(), 1u);
+    streamer.clearPendingQueues();
+    runtime.drainGameThreadTasks();
+    ASSERT_EQ(runtime.injectedPackets.size(), 1u);
+
+    streamer.beginExternalSnapshot(0, {});
+    streamer.endExternalSnapshot();
+    auto const batch = streamer.popNextInjectBatch();
+    ASSERT_EQ(batch.size(), 1u);
+    EXPECT_EQ(batch.front().packetId, PacketIds::RemoveActor);
+    EXPECT_EQ(batch.front().payload, removal);
+    EXPECT_GT(batch.front().rosterTicket, 0u);
+}
+
+TEST(ReplayPacketStreamerTest, FailedActorItemAndPaintingSpawnsLeaveNoPhantomCleanup) {
+    for (auto packetId : {PacketIds::AddActor, PacketIds::AddItemActor, PacketIds::AddPainting}) {
+        FakeGameRuntime      runtime;
+        ReplayPacketStreamer streamer;
+        streamer.beginExternalStream();
+        runtime.injectPacketResult = false;
+        auto const spawn           = makeActorSpawn(packetId, -3001, 6001);
+        streamer.pushExternalPacket(packetId, spawn, false, false, false);
+        ASSERT_EQ(streamer.entityRoster().spawnedEntityUniqueIds(), std::vector<int64_t>{-3001});
+        streamer.dispatchInjectBatch(runtime, true);
+        ASSERT_EQ(streamer.injectedFailCount(), 1u);
+        EXPECT_EQ(streamer.entityRoster().size(), 0u);
+        streamer.beginExternalSnapshot(0, {});
+        streamer.endExternalSnapshot();
+        EXPECT_TRUE(streamer.popNextInjectBatch().empty());
+    }
+}
+
+TEST(ReplayPacketStreamerTest, AcceptedItemsAndPaintingsRetryTicketedCleanupUntilConfirmedOrCleared) {
+    for (auto packetId : {PacketIds::AddItemActor, PacketIds::AddPainting}) {
+        FakeGameRuntime      runtime;
+        ReplayPacketStreamer streamer;
+        streamer.beginExternalStream();
+        auto const spawn = makeActorSpawn(packetId, -3001, 6001);
+        streamer.pushExternalPacket(packetId, spawn, false, false, false);
+        streamer.dispatchInjectBatch(runtime, true);
+        ASSERT_EQ(streamer.injectedOkCount(), 1u);
+        auto const snapshot = [&] {
+            streamer.beginExternalSnapshot(0, {});
+            streamer.endExternalSnapshot();
+        };
+        snapshot();
+        // Raw dequeue rejects the ticket; the next snapshot must retry the native removal.
+        auto const batch = streamer.popNextInjectBatch();
+        ASSERT_EQ(batch.size(), 1u);
+        EXPECT_EQ(batch.front().packetId, PacketIds::RemoveActor);
+        EXPECT_EQ(ports::packetCodec().parseRemoveActorUniqueId(batch.front().payload), -3001);
+        EXPECT_GT(batch.front().rosterTicket, 0u);
+        snapshot();
+        runtime.injectPacketResult = false;
+        streamer.dispatchInjectBatch(runtime, true);
+        ASSERT_EQ(streamer.injectedFailCount(), 1u);
+        snapshot();
+        runtime.injectPacketResult = true;
+        ASSERT_EQ(streamer.pendingNormalCount(), 1u);
+        streamer.dispatchInjectBatch(runtime, true);
+        ASSERT_EQ(streamer.injectedOkCount(), 1u);
+        snapshot();
+        EXPECT_TRUE(streamer.popNextInjectBatch().empty());
+
+        streamer.pushExternalPacket(packetId, spawn, false, false, false);
+        streamer.dispatchInjectBatch(runtime, true);
+        ASSERT_EQ(streamer.injectedOkCount(), 2u);
+        streamer.clearAcceptedNativeEntities();
+        snapshot();
+        EXPECT_TRUE(streamer.popNextInjectBatch().empty());
+    }
+}
+
+TEST(ReplayPacketStreamerTest, BindingRevisionAdvancesOnChangesRollbacksAndResetsButNotMovement) {
+    FakeGameRuntime      runtime;
+    ReplayPacketStreamer streamer;
+    streamer.beginExternalStream();
+    auto const initial = streamer.bindingRevision();
+    auto const spawn   = makeActorSpawn(PacketIds::AddActor, -3001, 6001);
+    streamer.pushExternalPacket(PacketIds::AddActor, spawn, false, false, false);
+    auto const pending = streamer.bindingRevision();
+    EXPECT_GT(pending, initial);
+    streamer.dispatchInjectBatch(runtime, true);
+    auto const accepted = streamer.bindingRevision();
+    EXPECT_GT(accepted, pending);
+
+    EntityMoveSample const move{.actorUniqueId = -3001, .x = 15.0f, .y = 65.0f, .z = 8.0f};
+    streamer.pushExternalEntityMoves(std::span{&move, 1}, 1, false);
+    streamer.dispatchInjectBatch(runtime, true);
+    EXPECT_EQ(streamer.bindingRevision(), accepted);
+
+    auto const removal = ports::packetCodec().encodeRemoveActor(-3001);
+    streamer.pushExternalPacket(PacketIds::RemoveActor, removal, false, false, false);
+    auto const removing = streamer.bindingRevision();
+    EXPECT_GT(removing, accepted);
+    runtime.injectPacketResult = false;
+    streamer.dispatchInjectBatch(runtime, true);
+    auto const rolledBack = streamer.bindingRevision();
+    EXPECT_GT(rolledBack, removing);
+    EXPECT_TRUE(streamer.entityRoster().resolveRuntimeId(-3001).has_value());
+    streamer.resetDimensionScopedState(0);
+    auto const reset = streamer.bindingRevision();
+    EXPECT_GT(reset, rolledBack);
+    streamer.endExternalStream();
+    EXPECT_GT(streamer.bindingRevision(), reset);
 }
 
 TEST(ReplayPacketStreamerTest, PushExternalPacketBulkSeekRespectsAllowSeekParticlesFlag) {

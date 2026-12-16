@@ -99,7 +99,7 @@ bool ReplayPacketStreamer::isChunkPacketId(uint16_t packetId) noexcept {
 
 bool ReplayPacketStreamer::isEntitySpawnPacketId(uint16_t packetId) noexcept {
     using namespace protocol::PacketIds;
-    return packetId == AddPlayer || packetId == AddActor;
+    return packetId == AddPlayer || packetId == AddActor || packetId == AddItemActor || packetId == AddPainting;
 }
 
 ReplayPacketStreamer::SpawnAndCameraSeed ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(
@@ -157,6 +157,7 @@ void ReplayPacketStreamer::beginExternalStream() noexcept {
 void ReplayPacketStreamer::endExternalStream() noexcept {
     mExternalStreamActive = false;
     resetStreamState(false);
+    clearAcceptedNativeEntities();
 }
 
 void ReplayPacketStreamer::resetStreamState(bool streamActive) noexcept {
@@ -181,24 +182,22 @@ void ReplayPacketStreamer::beginExternalSnapshot(
     format::PlaybackSnapshotContext const& ctx
 ) {
     mInExternalSnapshot = true;
-    mExternalSnapshotBuffer.clear();
-    auto const staleActorIds = [this] {
+    std::vector<int64_t> staleActorIds;
+    {
+        std::lock_guard lifetimeLock(streamerLifetimeMutex);
         std::lock_guard rosterLock(mRosterMutex);
-        return mEntityRoster.spawnedEntityUniqueIds();
-    }();
-    resetDimensionScopedState(currentSubChunkReqCount);
+        clearPendingQueuesLocked();
+        staleActorIds = mAcceptedRoster.spawnedEntityUniqueIds();
+        mEntityRoster.clear();
+        mPlayerUuidChoices.clear();
+        mEntityPoses.clear();
+    }
+    resetSubChunkWaveState(currentSubChunkReqCount);
     for (int64_t uid : staleActorIds) {
         auto payload = ports::packetCodec().encodeRemoveActor(uid);
         if (!payload.empty()) {
-            mPendingInjectQueue.push_back(
-                InternalQueuedPacket{
-                    .packetId          = protocol::PacketIds::RemoveActor,
-                    .payload           = std::move(payload),
-                    .isInitialSnapshot = false,
-                    .rosterTicket      = 0,
-                    .postOrderSeq      = ++mNextPostOrderSeq,
-                }
-            );
+            PacketEvent removal{.packetId = protocol::PacketIds::RemoveActor, .payload = std::move(payload)};
+            enqueueFilteredPackets(std::span{&removal, 1}, false, false);
         }
     }
     mSnapshotOrSeekPrimed = true;
@@ -214,12 +213,18 @@ uint64_t ReplayPacketStreamer::currentStreamGeneration() const noexcept {
     return mStreamGeneration->load(std::memory_order_acquire);
 }
 
+ReplayPacketStreamer::PacketTicketState
+ReplayPacketStreamer::packetTicketState(PacketTicket const& ticket) const noexcept {
+    if (!ticket.valid() || ticket.generation != currentStreamGeneration()) return PacketTicketState::Stale;
+    return ticket.outcome->load(std::memory_order_acquire);
+}
+
 bool ReplayPacketStreamer::isPacketTicketStale(PacketTicket const& ticket) const noexcept {
-    return !ticket.valid() || ticket.generation != currentStreamGeneration();
+    return packetTicketState(ticket) == PacketTicketState::Stale;
 }
 
 bool ReplayPacketStreamer::isPacketTicketCompleted(PacketTicket const& ticket) const noexcept {
-    return !isPacketTicketStale(ticket) && ticket.completed->load(std::memory_order_acquire);
+    return packetTicketState(ticket) == PacketTicketState::Completed;
 }
 
 std::optional<ReplayPacketStreamer::PacketTicket> ReplayPacketStreamer::pushExternalPacket(
@@ -245,16 +250,16 @@ std::optional<ReplayPacketStreamer::PacketTicket> ReplayPacketStreamer::pushExte
         .isSnapshot      = mInExternalSnapshot,
         .isLocalPlayer   = isLocalPlayer,
         .isConfiguration = isConfiguration,
-        .completed       = inject ? std::make_shared<std::atomic<bool>>(false) : nullptr,
+        .outcome = inject ? std::make_shared<std::atomic<PacketTicketState>>(PacketTicketState::Pending) : nullptr,
     };
     if (mInExternalSnapshot) {
         mExternalSnapshotBuffer.push_back(std::move(event));
         if (!inject) return std::nullopt;
-        return PacketTicket{currentStreamGeneration(), 0, mExternalSnapshotBuffer.back().completed};
+        return PacketTicket{currentStreamGeneration(), 0, mExternalSnapshotBuffer.back().outcome};
     }
     enqueueFilteredPackets(std::span{&event, 1}, /*isInitialSnapshot=*/false, /*deferSubChunks=*/false);
     if (!inject) return std::nullopt;
-    return PacketTicket{currentStreamGeneration(), event.postOrderSeq, std::move(event.completed)};
+    return PacketTicket{currentStreamGeneration(), event.postOrderSeq, std::move(event.outcome)};
 }
 
 void ReplayPacketStreamer::endExternalSnapshot() {
@@ -438,14 +443,17 @@ void ReplayPacketStreamer::tickSubChunkWaves(
 }
 
 void ReplayPacketStreamer::clearPendingQueues() noexcept {
-    {
-        std::lock_guard lifetimeLock(streamerLifetimeMutex);
-        mStreamGeneration->fetch_add(1, std::memory_order_acq_rel);
-        mCompletedPostOrderSeq = 0;
-    }
+    std::lock_guard lifetimeLock(streamerLifetimeMutex);
+    std::lock_guard rosterLock(mRosterMutex);
+    clearPendingQueuesLocked();
+    mEntityRoster      = mAcceptedRoster;
+    mPlayerUuidChoices = mAcceptedPlayerUuidChoices;
+}
+
+void ReplayPacketStreamer::clearPendingQueuesLocked() noexcept {
+    mStreamGeneration->fetch_add(1, std::memory_order_acq_rel);
     mNextPostOrderSeq = 0;
     mExternalSnapshotBuffer.clear();
-    std::lock_guard rosterLock(mRosterMutex);
     mRosterCheckpoint.reset();
     mPendingInjectQueue.clear();
     mPendingSubChunkQueue.clear();
@@ -453,12 +461,26 @@ void ReplayPacketStreamer::clearPendingQueues() noexcept {
     mInitialSnapshotRemaining = 0;
 }
 
+uint64_t ReplayPacketStreamer::bindingRevision() const noexcept {
+    std::lock_guard rosterLock(mRosterMutex);
+    // Both counters advance even on clear and assignment (including checkpoint rollback).
+    return mEntityRoster.bindingRevision() + mAcceptedRoster.bindingRevision();
+}
+
+void ReplayPacketStreamer::clearAcceptedNativeEntities() noexcept {
+    std::lock_guard rosterLock(mRosterMutex);
+    ++mNativeWorldGeneration;
+    mAcceptedRoster.clear();
+    mAcceptedPlayerUuidChoices.clear();
+}
+
 void ReplayPacketStreamer::resetDimensionScopedState(uint64_t currentSubChunkReqCount) noexcept {
-    clearPendingQueues();
     resetSubChunkWaveState(currentSubChunkReqCount);
-    mEntityPoses.clear();
     {
+        std::lock_guard lifetimeLock(streamerLifetimeMutex);
         std::lock_guard rosterLock(mRosterMutex);
+        clearPendingQueuesLocked();
+        mEntityPoses.clear();
         mEntityRoster.clear();
         mPlayerUuidChoices.clear();
     }
@@ -466,11 +488,18 @@ void ReplayPacketStreamer::resetDimensionScopedState(uint64_t currentSubChunkReq
 
 std::vector<ReplayPacketStreamer::QueuedPacket>
 ReplayPacketStreamer::popNextInjectBatch(std::size_t maxNormal, std::size_t maxSubChunk) {
-    return takeInjectBatch(maxNormal, maxSubChunk, nullptr);
+    auto batch = takeInjectBatch(maxNormal, maxSubChunk);
+    // A raw dequeue has no native acknowledgement path.
+    std::lock_guard rosterLock(mRosterMutex);
+    for (auto const& packet : batch) {
+        if (packet.rosterTicket) finishRosterTicket(packet.rosterTicket, false);
+        if (packet.outcome) packet.outcome->store(PacketTicketState::Rejected, std::memory_order_release);
+    }
+    return batch;
 }
 
 std::vector<ReplayPacketStreamer::QueuedPacket>
-ReplayPacketStreamer::takeInjectBatch(std::size_t maxNormal, std::size_t maxSubChunk, std::vector<uint64_t>* tickets) {
+ReplayPacketStreamer::takeInjectBatch(std::size_t maxNormal, std::size_t maxSubChunk) {
     std::vector<QueuedPacket> batch;
     if (!mPendingInjectQueue.empty()) {
         std::size_t const count = std::min(maxNormal, mPendingInjectQueue.size());
@@ -481,20 +510,14 @@ ReplayPacketStreamer::takeInjectBatch(std::size_t maxNormal, std::size_t maxSubC
             if (item.isInitialSnapshot && mInitialSnapshotRemaining > 0) {
                 --mInitialSnapshotRemaining;
             }
-            if (item.rosterTicket) {
-                if (tickets) {
-                    tickets->resize(count);
-                    (*tickets)[i] = item.rosterTicket;
-                } else {
-                    finishRosterTicket(item.rosterTicket, true);
-                }
-            }
             batch.push_back(
                 QueuedPacket{
-                    .packetId     = item.packetId,
-                    .payload      = std::move(item.payload),
-                    .postOrderSeq = item.postOrderSeq,
-                    .completed    = std::move(item.completed),
+                    .packetId      = item.packetId,
+                    .payload       = std::move(item.payload),
+                    .postOrderSeq  = item.postOrderSeq,
+                    .outcome       = std::move(item.outcome),
+                    .rosterTicket  = item.rosterTicket,
+                    .isLocalPlayer = item.isLocalPlayer,
                 }
             );
         }
@@ -517,8 +540,7 @@ void ReplayPacketStreamer::dispatchInjectBatch(ports::IGameRuntime& runtime, boo
         return;
     }
 
-    std::vector<uint64_t> tickets;
-    auto                  batch = takeInjectBatch(kDefaultMaxNormalBatch, kDefaultMaxSubChunkBatch, &tickets);
+    auto batch = takeInjectBatch(kDefaultMaxNormalBatch, kDefaultMaxSubChunkBatch);
     if (batch.empty()) {
         return;
     }
@@ -528,21 +550,30 @@ void ReplayPacketStreamer::dispatchInjectBatch(ports::IGameRuntime& runtime, boo
     auto           streamGeneration = mStreamGeneration;
     uint64_t const generation       = streamGeneration->load(std::memory_order_acquire);
     auto           inFlight         = mInjectInFlight;
-    auto           pendingTickets   = std::make_shared<std::vector<uint64_t>>(std::move(tickets));
-    auto           completion       = std::make_shared<ports::GameThreadOnceGuard>(
-        [this, alive, streamGeneration, generation, pendingTickets, inFlight] {
-            if (!pendingTickets->empty()) {
-                std::lock_guard lifetimeLock(streamerLifetimeMutex);
-                if (alive->load(std::memory_order_acquire)
-                    && streamGeneration->load(std::memory_order_acquire) == generation) {
-                    for (uint64_t ticket : *pendingTickets) {
-                        if (ticket) finishRosterTicket(ticket, false);
-                    }
+    uint64_t const worldGeneration  = [this] {
+        std::lock_guard rosterLock(mRosterMutex);
+        return mNativeWorldGeneration;
+    }();
+    struct Dispatch {
+        std::vector<QueuedPacket> packets;
+        std::size_t               next{0};
+    };
+    auto pending = std::make_shared<Dispatch>(Dispatch{std::move(batch)});
+    auto completion =
+        std::make_shared<ports::GameThreadOnceGuard>([this, alive, streamGeneration, generation, pending, inFlight] {
+            std::lock_guard lifetimeLock(streamerLifetimeMutex);
+            if (alive->load(std::memory_order_acquire)
+                && streamGeneration->load(std::memory_order_acquire) == generation
+                && pending->next < pending->packets.size()) {
+                std::lock_guard rosterLock(mRosterMutex);
+                for (; pending->next < pending->packets.size(); ++pending->next) {
+                    auto const& pkt = pending->packets[pending->next];
+                    if (pkt.rosterTicket) finishRosterTicket(pkt.rosterTicket, false);
+                    if (pkt.outcome) pkt.outcome->store(PacketTicketState::Rejected, std::memory_order_release);
                 }
             }
             inFlight->fetch_sub(1, std::memory_order_acq_rel);
-        }
-    );
+        });
     inFlight->fetch_add(1, std::memory_order_acq_rel);
 
     runtime.enqueueGameThread([this,
@@ -551,30 +582,46 @@ void ReplayPacketStreamer::dispatchInjectBatch(ports::IGameRuntime& runtime, boo
                                streamActive     = std::move(streamActive),
                                streamGeneration = std::move(streamGeneration),
                                generation,
-                               completion     = std::move(completion),
-                               pendingTickets = std::move(pendingTickets),
-                               batch          = std::move(batch)]() mutable {
+                               worldGeneration,
+                               completion = std::move(completion),
+                               pending    = std::move(pending)]() mutable {
         auto const streamIsStale = [&] {
             return !alive->load(std::memory_order_acquire) || !streamActive->load(std::memory_order_acquire)
                 || streamGeneration->load(std::memory_order_acquire) != generation;
         };
-        for (std::size_t i = 0; i < batch.size(); ++i) {
-            auto const& pkt = batch[i];
+        for (; pending->next < pending->packets.size(); ++pending->next) {
+            auto const& pkt = pending->packets[pending->next];
             if (streamIsStale()) {
                 break;
             }
             bool const      accepted = runtime.injectPacketOnGameThread(pkt.packetId, pkt.payload);
             std::lock_guard lifetimeLock(streamerLifetimeMutex);
-            if (streamIsStale()) {
-                break;
+            if (!alive->load(std::memory_order_acquire)) break;
+            if (pkt.rosterTicket) {
+                std::lock_guard rosterLock(mRosterMutex);
+                // Cancellation can race the native call. Its side effects still belong to this world.
+                if (accepted && worldGeneration == mNativeWorldGeneration) {
+                    observeRosterPacket(
+                        mAcceptedRoster,
+                        mAcceptedPlayerUuidChoices,
+                        pkt.packetId,
+                        pkt.payload,
+                        pkt.isLocalPlayer
+                    );
+                    if (pkt.packetId == protocol::PacketIds::RemoveActor) {
+                        if (auto uid = ports::packetCodec().parseRemoveActorUniqueId(pkt.payload)) {
+                            mEntityPoses.erase(*uid);
+                        }
+                    }
+                }
+                if (!streamIsStale()) finishRosterTicket(pkt.rosterTicket, accepted);
             }
-            if (pkt.postOrderSeq > mCompletedPostOrderSeq) {
-                mCompletedPostOrderSeq = pkt.postOrderSeq;
-            }
-            if (pkt.completed) pkt.completed->store(true, std::memory_order_release);
-            if (!pendingTickets->empty() && (*pendingTickets)[i]) {
-                finishRosterTicket((*pendingTickets)[i], accepted);
-                (*pendingTickets)[i] = 0;
+            if (streamIsStale()) break;
+            if (pkt.outcome) {
+                pkt.outcome->store(
+                    accepted ? PacketTicketState::Completed : PacketTicketState::Rejected,
+                    std::memory_order_release
+                );
             }
             if (accepted) {
                 mInjectedOkCount.fetch_add(1, std::memory_order_relaxed);
@@ -627,10 +674,12 @@ std::optional<keyframe::CameraRenderState> ReplayPacketStreamer::sampleEntityAnc
         if (mHasLatestPose) {
             return mLatestPose;
         }
+        std::lock_guard rosterLock(mRosterMutex);
         if (auto const it = mEntityPoses.find(protocol::kRecordedPlayerUniqueId); it != mEntityPoses.end()) {
             return it->second.anchorPose;
         }
     } else if (auto const rawId = resolveSubjectRawId(subject)) {
+        std::lock_guard rosterLock(mRosterMutex);
         if (auto const it = mEntityPoses.find(*rawId); it != mEntityPoses.end()) {
             return it->second.anchorPose;
         }
@@ -745,6 +794,7 @@ std::vector<ports::ReplayPlayerInfo> ReplayPacketStreamer::replayPlayers() const
         );
     }
 
+    std::lock_guard rosterLock(mRosterMutex);
     for (auto const& [actorId, tracked] : mEntityPoses) {
         if (!tracked.isPlayer || actorId == protocol::kRecordedPlayerUniqueId || seenIds.contains(actorId)) {
             continue;
@@ -779,7 +829,7 @@ std::vector<ports::ReplayEntityInfo> ReplayPacketStreamer::replayEntities(float 
     std::unordered_set<int64_t> seenIds;
     bool                        hasRecorder = false;
 
-    out.reserve(worldEntities.size() + mEntityPoses.size() + 1);
+    out.reserve(worldEntities.size() + 1);
     for (auto const& snap : worldEntities) {
         if (snap.recorder) {
             hasRecorder = true;
@@ -824,6 +874,7 @@ std::vector<ports::ReplayEntityInfo> ReplayPacketStreamer::replayEntities(float 
         );
     }
 
+    std::lock_guard rosterLock(mRosterMutex);
     for (auto const& [actorId, tracked] : mEntityPoses) {
         if (actorId == protocol::kRecordedPlayerUniqueId || seenIds.contains(actorId)) {
             continue;
@@ -987,7 +1038,6 @@ void ReplayPacketStreamer::observeRosterMoves(std::span<format::EntityMoveSample
 }
 
 void ReplayPacketStreamer::finishRosterTicket(uint64_t ticket, bool accepted) {
-    std::lock_guard rosterLock(mRosterMutex);
     if (!mRosterCheckpoint || ticket < mRosterCheckpoint->changes.front().ticket) {
         return;
     }
@@ -998,7 +1048,8 @@ void ReplayPacketStreamer::finishRosterTicket(uint64_t ticket, bool accepted) {
         mPlayerUuidChoices = checkpoint.choices;
         for (auto const& change : checkpoint.changes) {
             if (change.moves.empty()) {
-                observeRosterPacket(change.event);
+                auto const& evt = change.event;
+                observeRosterPacket(mEntityRoster, mPlayerUuidChoices, evt.packetId, evt.payload, evt.isLocalPlayer);
             } else {
                 mEntityRoster.observeEntityMoves(change.moves);
             }
@@ -1009,31 +1060,44 @@ void ReplayPacketStreamer::finishRosterTicket(uint64_t ticket, bool accepted) {
     }
 }
 
-void ReplayPacketStreamer::observeRosterPacket(PacketEvent const& evt) {
-    mEntityRoster.observePacket(evt.packetId, evt.payload, evt.isLocalPlayer);
-    if (evt.packetId == protocol::PacketIds::PlayerList) {
+void ReplayPacketStreamer::observeRosterPacket(
+    ReplayEntityRoster&           roster,
+    decltype(mPlayerUuidChoices)& choices,
+    uint16_t                      packetId,
+    std::string_view              payload,
+    bool                          isLocalPlayer
+) {
+    // ReplayEntityRoster also decodes simple item/painting spawns and actor removals.
+    roster.observePacket(packetId, payload, isLocalPlayer);
+    if (packetId == protocol::PacketIds::PlayerList) {
         std::vector<ports::PlayerListEntrySummary> entries;
-        if (ports::packetCodec().parsePlayerListEntries(evt.payload, entries)) {
+        if (ports::packetCodec().parsePlayerListEntries(payload, entries)) {
             for (auto const& entry : entries) {
                 if (!protocol::isNonZeroUuid(entry.uuid)) {
                     continue;
                 }
                 auto uuidStr = protocol::formatUuidString(entry.uuid);
                 if (entry.isRemove) {
-                    mPlayerUuidChoices.erase(uuidStr);
+                    if (choices.erase(uuidStr)) roster.bumpBindingRevision();
                 } else {
-                    mPlayerUuidChoices.insert_or_assign(std::move(uuidStr), entry.uniqueId);
+                    auto [it, inserted] = choices.try_emplace(std::move(uuidStr), entry.uniqueId);
+                    if (inserted || it->second != entry.uniqueId) {
+                        it->second = entry.uniqueId;
+                        roster.bumpBindingRevision();
+                    }
                 }
             }
         }
-    } else if (evt.packetId == protocol::PacketIds::AddPlayer) {
-        auto const header = ports::packetCodec().parseAddPlayerHeader(evt.payload);
+    } else if (packetId == protocol::PacketIds::AddPlayer) {
+        auto const header = ports::packetCodec().parseAddPlayerHeader(payload);
         if (header && protocol::isNonZeroUuid(header->uuid)) {
-            auto uuidStr = protocol::formatUuidString(header->uuid);
-            if (evt.isLocalPlayer || header->runtimeId == protocol::kRecordedPlayerRuntimeId) {
-                mPlayerUuidChoices.insert_or_assign(std::move(uuidStr), protocol::kRecordedPlayerUniqueId);
-            } else {
-                mPlayerUuidChoices.try_emplace(std::move(uuidStr), static_cast<int64_t>(header->runtimeId));
+            auto       uuidStr  = protocol::formatUuidString(header->uuid);
+            bool const local    = isLocalPlayer || header->runtimeId == protocol::kRecordedPlayerRuntimeId;
+            auto const uid      = local ? protocol::kRecordedPlayerUniqueId : static_cast<int64_t>(header->runtimeId);
+            auto [it, inserted] = choices.try_emplace(std::move(uuidStr), uid);
+            if (inserted || (local && it->second != uid)) {
+                it->second = uid;
+                roster.bumpBindingRevision();
             }
         }
     }
@@ -1047,10 +1111,10 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
     auto enqueueOne = [&](PacketEvent& evt) {
         uint64_t ticket = 0;
         using namespace protocol::PacketIds;
-        if (evt.packetId == AddPlayer || evt.packetId == AddActor || evt.packetId == RemoveActor
-            || evt.packetId == PlayerList || evt.packetId == StartGame) {
+        if (isEntitySpawnPacketId(evt.packetId) || evt.packetId == RemoveActor || evt.packetId == PlayerList
+            || evt.packetId == StartGame) {
             std::lock_guard rosterLock(mRosterMutex);
-            if (evt.packetId == AddPlayer && shouldInjectReplayPacket(evt.packetId, evt.isSnapshot)) {
+            if (shouldInjectReplayPacket(evt.packetId, evt.isSnapshot)) {
                 if (!mRosterCheckpoint) {
                     mRosterCheckpoint.emplace(RosterCheckpoint{mEntityRoster, mPlayerUuidChoices, {}, 0});
                 }
@@ -1060,7 +1124,7 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
             if (mRosterCheckpoint) {
                 mRosterCheckpoint->changes.push_back({.ticket = ticket, .event = evt, .moves = {}});
             }
-            observeRosterPacket(evt);
+            observeRosterPacket(mEntityRoster, mPlayerUuidChoices, evt.packetId, evt.payload, evt.isLocalPlayer);
         }
         std::optional<uint64_t> teleportLocalRuntimeId;
         if (evt.packetId == protocol::PacketIds::AddPlayer) {
@@ -1071,10 +1135,6 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
                     && (std::abs(mLatestPose.x) > 1e-3f || std::abs(mLatestPose.z) > 1e-3f)) {
                     teleportLocalRuntimeId = header->runtimeId;
                 }
-            }
-        } else if (evt.packetId == protocol::PacketIds::RemoveActor) {
-            if (auto const uid = ports::packetCodec().parseRemoveActorUniqueId(evt.payload)) {
-                mEntityPoses.erase(*uid);
             }
         }
 
@@ -1091,9 +1151,9 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
             if (deferSubChunks) {
                 mSnapshotSubChunks.push_back(
                     QueuedPacket{
-                        .packetId  = evt.packetId,
-                        .payload   = evt.payload,
-                        .completed = evt.completed,
+                        .packetId = evt.packetId,
+                        .payload  = evt.payload,
+                        .outcome  = evt.outcome,
                     }
                 );
                 return;
@@ -1107,7 +1167,8 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
                 .isInitialSnapshot = isInitialSnapshot,
                 .rosterTicket      = ticket,
                 .postOrderSeq      = evt.postOrderSeq,
-                .completed         = evt.completed,
+                .outcome           = evt.outcome,
+                .isLocalPlayer     = evt.isLocalPlayer,
             }
         );
         if (isInitialSnapshot) {

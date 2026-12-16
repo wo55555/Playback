@@ -20,9 +20,19 @@ namespace playback::core::replay {
 // without depending on Minecraft SDK actor classes.
 class ReplayEntityRoster {
 public:
-    void clear() noexcept;
+    ReplayEntityRoster()                              = default;
+    ReplayEntityRoster(ReplayEntityRoster const&)     = default;
+    ReplayEntityRoster(ReplayEntityRoster&&) noexcept = default;
+    ReplayEntityRoster& operator=(ReplayEntityRoster other) noexcept;
+
+    [[nodiscard]] uint64_t bindingRevision() const noexcept { return mBindingRevision; }
+    void                   bumpBindingRevision() noexcept { ++mBindingRevision; }
+    void                   restoreRevisionAtLeast(uint64_t minRevision) noexcept;
+    void                   clear() noexcept;
 
     void observePacket(uint16_t packetId, std::string_view payload, bool isLocalPlayer = false);
+    void observeSimpleActorSpawn(int64_t uniqueId, uint64_t runtimeId, uint16_t packetId);
+    void observeActorRemoval(int64_t uniqueId);
     void observeEntityMoves(std::span<format::EntityMoveSample const> samples);
 
     [[nodiscard]] std::optional<uint64_t>                 resolveRuntimeId(int64_t uniqueId) const noexcept;
@@ -49,7 +59,7 @@ private:
         bool                    isRecordedLocalPlayer{false};
         bool                    hasResolvedUniqueId{false};
         bool                    hasPosition{false};
-        bool                    spawned{false};
+        uint16_t                spawnPacketId{0};
     };
 
     struct UuidHash {
@@ -61,6 +71,8 @@ private:
     void handleAddPlayer(std::string_view payload, bool isLocalPlayer);
     void handleAddActor(std::string_view payload);
     void handleRemoveActor(std::string_view payload);
+
+    uint64_t mBindingRevision{1};
 
     std::unordered_map<int64_t, TrackedEntity>                                           mEntities;
     std::unordered_map<std::array<uint8_t, 16>, int64_t, UuidHash>                       mUuidToUniqueId;
