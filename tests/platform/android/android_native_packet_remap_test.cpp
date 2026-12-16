@@ -1,6 +1,7 @@
 #include "playback/platform/android/runtime/AndroidNativePacketRemap.h"
 
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/platform/android/runtime/AndroidPacketAnchors.h"
 #include "playback/ports/PacketModels.h"
 #include "testing/test_framework.h"
@@ -139,7 +140,33 @@ std::string_view readMcStringView(uint8_t const* base, int32_t off) {
     return {reinterpret_cast<char const*>(ptr), len};
 }
 
-// Anchors matching 1.26.21.1 legacy row in m42_matrix_13.txt.
+// Shared extended remap offsets across 1.26.21.1 and 1.26.66.1 in m43_matrix.txt.
+void fillSharedExtendedAnchors(AndroidPacketAnchors& a) {
+    a.takeItemActorItemIdOff            = 0x30;
+    a.takeItemActorActorIdOff           = 0x38;
+    a.actorEventRuntimeIdOff            = 0x30;
+    a.mobEffectRuntimeIdOff             = 0x30;
+    a.updateAttributesRuntimeIdOff      = 0x30;
+    a.mobEquipmentRuntimeIdOff          = 0x30;
+    a.setActorDataRuntimeIdOff          = 0x30;
+    a.setActorMotionRuntimeIdOff        = 0x30;
+    a.animateRuntimeIdOff               = 0x30;
+    a.respawnRuntimeIdOff               = 0x40;
+    a.spawnParticleEffectActorIdOff     = 0x38;
+    a.levelSoundEventActorIdOff         = 0x48;
+    a.emoteRuntimeIdOff                 = 0x30;
+    a.emoteXuidOff                      = 0x58;
+    a.emotePlatformIdOff                = 0x70;
+    a.updatePlayerGameTypeTargetOff     = 0x38;
+    a.emoteListRuntimeIdOff             = 0x30;
+    a.motionPredictionHintsRuntimeIdOff = 0x30;
+    a.animateEntityRuntimeIdsVecOff     = 0x30;
+    a.updateAbilitiesTargetPlayerOff    = 0x30;
+    a.movementEffectRuntimeIdOff        = 0x30;
+    a.playerLocationIdOff               = 0x30;
+}
+
+// Anchors matching 1.26.21.1 legacy row in m42_matrix_13.txt and m43_matrix.txt.
 AndroidPacketAnchors makeLegacyAnchors() {
     AndroidPacketAnchors a;
     // AddPlayer (12)
@@ -209,10 +236,16 @@ AndroidPacketAnchors makeLegacyAnchors() {
     a.setScoreboardIdentityEntryStride         = 0x18;
     a.setScoreboardIdentityPlayerIdOff         = 0x10;
     a.setScoreboardIdentityHasOptionalPlayerId = false;
+
+    // Extended remap (M4.3) 1.26.21.1 legacy
+    fillSharedExtendedAnchors(a);
+    a.mobArmorEquipmentRuntimeIdOff    = 0x1c0;
+    a.bossEventBossIdOff               = 0x38;
+    a.playerUpdateEntityOverridesIdOff = 0x38;
     return a;
 }
 
-// Anchors matching 1.26.66.1 Cereal/variant row in m42_matrix_13.txt.
+// Anchors matching 1.26.66.1 Cereal/variant row in m42_matrix_13.txt and m43_matrix.txt.
 AndroidPacketAnchors makeVariantAnchors() {
     AndroidPacketAnchors a;
     // AddPlayer (12)
@@ -286,6 +319,12 @@ AndroidPacketAnchors makeVariantAnchors() {
     a.setScoreboardIdentityPlayerIdOff         = 0x10;
     a.setScoreboardIdentityHasOptionalPlayerId = true;
     a.setScoreboardIdentityPlayerIdHasValOff   = 0x18;
+
+    // Extended remap (M4.3) 1.26.66.1 Cereal
+    fillSharedExtendedAnchors(a);
+    a.mobArmorEquipmentRuntimeIdOff    = 0x30;
+    a.bossEventBossIdOff               = 0x30;
+    a.playerUpdateEntityOverridesIdOff = 0x30;
     return a;
 }
 
@@ -332,8 +371,14 @@ TEST(AndroidNativePacketRemapTest, LegacyAndVariantFixturesSatisfyRemapCorePredi
     auto const variant = makeVariantAnchors();
     EXPECT_TRUE(legacy.hasRemapCorePacketLayouts());
     EXPECT_TRUE(legacy.missingRemapCoreGroups().empty());
+    EXPECT_TRUE(legacy.hasRemapExtPacketLayouts());
+    EXPECT_TRUE(legacy.hasRemapAllPacketLayouts());
+    EXPECT_TRUE(legacy.missingRemapAllGroups().empty());
     EXPECT_TRUE(variant.hasRemapCorePacketLayouts());
     EXPECT_TRUE(variant.missingRemapCoreGroups().empty());
+    EXPECT_TRUE(variant.hasRemapExtPacketLayouts());
+    EXPECT_TRUE(variant.hasRemapAllPacketLayouts());
+    EXPECT_TRUE(variant.missingRemapAllGroups().empty());
 }
 
 TEST(AndroidNativePacketRemapTest, PlayerListLegacyAddRemapsTargetOnlyAndScrubsSsoAndHeap) {
@@ -374,7 +419,7 @@ TEST(AndroidNativePacketRemapTest, PlayerListLegacyAddRemapsTargetOnlyAndScrubsS
 
     setVectorBounds(pkt.data(), a.playerListEntriesVecOff, entries.data(), 3, a.playerListEntryStride);
 
-    EXPECT_TRUE(remapCoreNativePacketInPlace(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
+    EXPECT_TRUE(remapNativePacketInPlace(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
 
     // Target entries updated and privacy strings scrubbed.
     EXPECT_EQ(readAt<int64_t>(e1, a.playerListAddUniqueIdOff), kTargetUniqueId);
@@ -403,9 +448,7 @@ TEST(AndroidNativePacketRemapTest, PlayerListLegacyAddRemapsTargetOnlyAndScrubsS
     );
 
     // Re-running without match returns false and frees nothing further.
-    EXPECT_FALSE(
-        remapCoreNativePacketInPlace(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn)
-    );
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
     EXPECT_EQ(scoped.tracker.freedPointers.size(), 2u);
 }
 
@@ -421,13 +464,11 @@ TEST(AndroidNativePacketRemapTest, PlayerListLegacyRemoveRemapsMatchingUuidOnly)
     writeAt(e1, a.playerListRemoveUuidOff, kSourceUuid);
     setVectorBounds(pkt.data(), a.playerListEntriesVecOff, entries.data(), 2, a.playerListEntryStride);
 
-    EXPECT_TRUE(remapCoreNativePacketInPlace(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
+    EXPECT_TRUE(remapNativePacketInPlace(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
     EXPECT_EQ(readAt<UuidBytes>(e0, a.playerListRemoveUuidOff), kOtherUuid);
     EXPECT_EQ(readAt<UuidBytes>(e1, a.playerListRemoveUuidOff), kTargetUuid);
 
-    EXPECT_FALSE(
-        remapCoreNativePacketInPlace(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn)
-    );
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
 }
 
 TEST(AndroidNativePacketRemapTest, PlayerListVariantMixedAddRemoveAndThirdParty) {
@@ -468,7 +509,7 @@ TEST(AndroidNativePacketRemapTest, PlayerListVariantMixedAddRemoveAndThirdParty)
 
     setVectorBounds(pkt.data(), a.playerListEntriesVecOff, entries.data(), 4, a.playerListEntryStride);
 
-    EXPECT_TRUE(remapCoreNativePacketInPlace(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
+    EXPECT_TRUE(remapNativePacketInPlace(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
 
     EXPECT_EQ(readAt<int64_t>(e0, a.playerListAddUniqueIdOff), kOtherUniqueId);
     EXPECT_EQ(readAt<UuidBytes>(e0, a.playerListAddUuidOff), kOtherUuid);
@@ -487,9 +528,7 @@ TEST(AndroidNativePacketRemapTest, PlayerListVariantMixedAddRemoveAndThirdParty)
     EXPECT_EQ(scoped.tracker.freedPointers[0], static_cast<void*>(targetOnlinePtr));
 
     // Re-running on same packet must miss and return false.
-    EXPECT_FALSE(
-        remapCoreNativePacketInPlace(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn)
-    );
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
 }
 
 TEST(AndroidNativePacketRemapTest, PlayerSkinUuidHitAndMiss) {
@@ -497,19 +536,17 @@ TEST(AndroidNativePacketRemapTest, PlayerSkinUuidHitAndMiss) {
         alignas(16) std::array<uint8_t, 0x80> pkt{};
         writeAt(pkt.data(), a.playerSkinUuidOff, kSourceUuid);
 
-        EXPECT_TRUE(
-            remapCoreNativePacketInPlace(PacketIds::PlayerSkin, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn)
-        );
+        EXPECT_TRUE(remapNativePacketInPlace(PacketIds::PlayerSkin, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
         EXPECT_EQ(readAt<UuidBytes>(pkt.data(), a.playerSkinUuidOff), kTargetUuid);
 
         // Second pass no longer matches sourceUuid.
         EXPECT_FALSE(
-            remapCoreNativePacketInPlace(PacketIds::PlayerSkin, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn)
+            remapNativePacketInPlace(PacketIds::PlayerSkin, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn)
         );
 
         writeAt(pkt.data(), a.playerSkinUuidOff, kOtherUuid);
         EXPECT_FALSE(
-            remapCoreNativePacketInPlace(PacketIds::PlayerSkin, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn)
+            remapNativePacketInPlace(PacketIds::PlayerSkin, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn)
         );
         EXPECT_EQ(readAt<UuidBytes>(pkt.data(), a.playerSkinUuidOff), kOtherUuid);
     }
@@ -603,13 +640,13 @@ TEST(AndroidNativePacketRemapTest, SetScoreLegacyChangeAndRemove) {
 
     // Remove(1) skips entire packet and returns false.
     writeAt<uint8_t>(pkt.data(), a.setScoreTypeOff, 1);
-    EXPECT_FALSE(remapCoreNativePacketInPlace(PacketIds::SetScore, pkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::SetScore, pkt.data(), a, kDefaultSpec, nullptr));
     EXPECT_EQ(readAt<int64_t>(e0, a.setScorePlayerIdOff), kSourceUniqueId);
     EXPECT_EQ(readAt<int64_t>(e1, a.setScoreEntityIdOff), kSourceUniqueId);
 
     // Change(0) remaps matching Player & Entity only.
     writeAt<uint8_t>(pkt.data(), a.setScoreTypeOff, 0);
-    EXPECT_TRUE(remapCoreNativePacketInPlace(PacketIds::SetScore, pkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_TRUE(remapNativePacketInPlace(PacketIds::SetScore, pkt.data(), a, kDefaultSpec, nullptr));
 
     EXPECT_EQ(readAt<int64_t>(e0, a.setScorePlayerIdOff), kTargetUniqueId);
     EXPECT_EQ(readAt<int64_t>(e0, a.setScoreEntityIdOff), kSentinel);
@@ -655,7 +692,7 @@ TEST(AndroidNativePacketRemapTest, SetScoreVariantMixedTagsAndValueless) {
 
     setVectorBounds(pkt.data(), a.setScoreEntriesVecOff, entries.data(), 6, a.setScoreEntryStride);
 
-    EXPECT_TRUE(remapCoreNativePacketInPlace(PacketIds::SetScore, pkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_TRUE(remapNativePacketInPlace(PacketIds::SetScore, pkt.data(), a, kDefaultSpec, nullptr));
     EXPECT_EQ(readAt<int64_t>(e0, a.setScorePlayerIdOff), kSourceUniqueId);
     EXPECT_EQ(readAt<int64_t>(e1, a.setScorePlayerIdOff), kTargetUniqueId);
     EXPECT_EQ(readAt<int64_t>(e2, a.setScoreEntityIdOff), kTargetUniqueId);
@@ -664,7 +701,7 @@ TEST(AndroidNativePacketRemapTest, SetScoreVariantMixedTagsAndValueless) {
     EXPECT_EQ(readAt<int64_t>(e5, a.setScorePlayerIdOff), kOtherUniqueId);
 
     // Packet without matching Player/Entity entries returns false.
-    EXPECT_FALSE(remapCoreNativePacketInPlace(PacketIds::SetScore, pkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::SetScore, pkt.data(), a, kDefaultSpec, nullptr));
 }
 
 TEST(AndroidNativePacketRemapTest, SetScoreboardIdentityLegacyUpdateAndClear) {
@@ -686,12 +723,12 @@ TEST(AndroidNativePacketRemapTest, SetScoreboardIdentityLegacyUpdateAndClear) {
 
     // Clear(1) skips and returns false.
     writeAt<uint8_t>(pkt.data(), a.setScoreboardIdentityTypeOff, 1);
-    EXPECT_FALSE(remapCoreNativePacketInPlace(PacketIds::SetScoreboardIdentity, pkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::SetScoreboardIdentity, pkt.data(), a, kDefaultSpec, nullptr));
     EXPECT_EQ(readAt<int64_t>(e0, a.setScoreboardIdentityPlayerIdOff), kSourceUniqueId);
 
     // Update(0) remaps matching entry only.
     writeAt<uint8_t>(pkt.data(), a.setScoreboardIdentityTypeOff, 0);
-    EXPECT_TRUE(remapCoreNativePacketInPlace(PacketIds::SetScoreboardIdentity, pkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_TRUE(remapNativePacketInPlace(PacketIds::SetScoreboardIdentity, pkt.data(), a, kDefaultSpec, nullptr));
     EXPECT_EQ(readAt<int64_t>(e0, a.setScoreboardIdentityPlayerIdOff), kTargetUniqueId);
     EXPECT_EQ(readAt<int64_t>(e1, a.setScoreboardIdentityPlayerIdOff), kOtherUniqueId);
 }
@@ -726,18 +763,18 @@ TEST(AndroidNativePacketRemapTest, SetScoreboardIdentityCerealOptionalAndRemove)
 
     // Remove(1) skips and returns false.
     writeAt<uint8_t>(pkt.data(), a.setScoreboardIdentityTypeOff, 1);
-    EXPECT_FALSE(remapCoreNativePacketInPlace(PacketIds::SetScoreboardIdentity, pkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::SetScoreboardIdentity, pkt.data(), a, kDefaultSpec, nullptr));
     EXPECT_EQ(readAt<int64_t>(e2, a.setScoreboardIdentityPlayerIdOff), kSourceUniqueId);
 
     // Update(0) remaps engaged entry 2, leaves disengaged entry 0 and other entry 1 untouched.
     writeAt<uint8_t>(pkt.data(), a.setScoreboardIdentityTypeOff, 0);
-    EXPECT_TRUE(remapCoreNativePacketInPlace(PacketIds::SetScoreboardIdentity, pkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_TRUE(remapNativePacketInPlace(PacketIds::SetScoreboardIdentity, pkt.data(), a, kDefaultSpec, nullptr));
     EXPECT_EQ(readAt<int64_t>(e0, a.setScoreboardIdentityPlayerIdOff), kSourceUniqueId);
     EXPECT_EQ(readAt<int64_t>(e1, a.setScoreboardIdentityPlayerIdOff), kOtherUniqueId);
     EXPECT_EQ(readAt<int64_t>(e2, a.setScoreboardIdentityPlayerIdOff), kTargetUniqueId);
 
     // Re-running with only disengaged sourceUniqueId returns false.
-    EXPECT_FALSE(remapCoreNativePacketInPlace(PacketIds::SetScoreboardIdentity, pkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::SetScoreboardIdentity, pkt.data(), a, kDefaultSpec, nullptr));
 }
 
 TEST(AndroidNativePacketRemapTest, AddPlayerSubjectMatchRemapsIdsLinksAndScrubsPrivacy) {
@@ -783,9 +820,7 @@ TEST(AndroidNativePacketRemapTest, AddPlayerSubjectMatchRemapsIdsLinksAndScrubsP
         writeAt<int64_t>(l2, a.actorLinkBOff, 5004);
         setVectorBounds(pkt.data(), a.addPlayerLinksVecOff, links.data(), 3, a.actorLinkStride);
 
-        EXPECT_TRUE(
-            remapCoreNativePacketInPlace(PacketIds::AddPlayer, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn)
-        );
+        EXPECT_TRUE(remapNativePacketInPlace(PacketIds::AddPlayer, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
 
         EXPECT_EQ(readAt<int64_t>(pkt.data(), a.addPlayerTargetUniqueIdOff), kTargetUniqueId);
         EXPECT_EQ(readAt<uint64_t>(pkt.data(), a.addPlayerRuntimeIdOff), kTargetRuntimeId);
@@ -831,9 +866,7 @@ TEST(AndroidNativePacketRemapTest, AddPlayerLinksOnlyMatchPreservesOtherPlayerSu
         writeAt<int64_t>(l1, a.actorLinkBOff, 7001);
         setVectorBounds(pkt.data(), a.addPlayerLinksVecOff, links.data(), 2, a.actorLinkStride);
 
-        EXPECT_TRUE(
-            remapCoreNativePacketInPlace(PacketIds::AddPlayer, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn)
-        );
+        EXPECT_TRUE(remapNativePacketInPlace(PacketIds::AddPlayer, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
 
         // Link endpoint remapped while other player subject and privacy strings stay intact.
         EXPECT_EQ(readAt<int64_t>(l0, a.actorLinkAOff), kOtherUniqueId);
@@ -849,9 +882,7 @@ TEST(AndroidNativePacketRemapTest, AddPlayerLinksOnlyMatchPreservesOtherPlayerSu
         EXPECT_TRUE(scoped.tracker.freedPointers.empty());
 
         // Second pass has neither subject nor link match and returns false.
-        EXPECT_FALSE(
-            remapCoreNativePacketInPlace(PacketIds::AddPlayer, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn)
-        );
+        EXPECT_FALSE(remapNativePacketInPlace(PacketIds::AddPlayer, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
     }
 }
 
@@ -874,7 +905,7 @@ TEST(AndroidNativePacketRemapTest, AddActorMultipleLinksBidirectionalRemap) {
         writeAt<int64_t>(l2, a.actorLinkBOff, 9004);
         setVectorBounds(pkt.data(), a.addActorLinksVecOff, links.data(), 3, a.actorLinkStride);
 
-        EXPECT_TRUE(remapCoreNativePacketInPlace(PacketIds::AddActor, pkt.data(), a, kDefaultSpec, nullptr));
+        EXPECT_TRUE(remapNativePacketInPlace(PacketIds::AddActor, pkt.data(), a, kDefaultSpec, nullptr));
         EXPECT_EQ(readAt<int64_t>(pkt.data(), a.addActorEntityIdOff), 9001);
         EXPECT_EQ(readAt<uint64_t>(pkt.data(), a.addActorRuntimeIdOff), 9002);
         EXPECT_EQ(readAt<int64_t>(l0, a.actorLinkAOff), kTargetUniqueId);
@@ -884,7 +915,7 @@ TEST(AndroidNativePacketRemapTest, AddActorMultipleLinksBidirectionalRemap) {
         EXPECT_EQ(readAt<int64_t>(l2, a.actorLinkAOff), 9003);
         EXPECT_EQ(readAt<int64_t>(l2, a.actorLinkBOff), 9004);
 
-        EXPECT_FALSE(remapCoreNativePacketInPlace(PacketIds::AddActor, pkt.data(), a, kDefaultSpec, nullptr));
+        EXPECT_FALSE(remapNativePacketInPlace(PacketIds::AddActor, pkt.data(), a, kDefaultSpec, nullptr));
     }
 }
 
@@ -895,26 +926,26 @@ TEST(AndroidNativePacketRemapTest, SetActorLinkRemapsAAndB) {
     // Match A only.
     writeAt<int64_t>(pkt.data(), a.setActorLinkOff + a.actorLinkAOff, kSourceUniqueId);
     writeAt<int64_t>(pkt.data(), a.setActorLinkOff + a.actorLinkBOff, 3001);
-    EXPECT_TRUE(remapCoreNativePacketInPlace(PacketIds::SetActorLink, pkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_TRUE(remapNativePacketInPlace(PacketIds::SetActorLink, pkt.data(), a, kDefaultSpec, nullptr));
     EXPECT_EQ(readAt<int64_t>(pkt.data(), a.setActorLinkOff + a.actorLinkAOff), kTargetUniqueId);
     EXPECT_EQ(readAt<int64_t>(pkt.data(), a.setActorLinkOff + a.actorLinkBOff), 3001);
 
     // Match B only.
     writeAt<int64_t>(pkt.data(), a.setActorLinkOff + a.actorLinkAOff, 3002);
     writeAt<int64_t>(pkt.data(), a.setActorLinkOff + a.actorLinkBOff, kSourceUniqueId);
-    EXPECT_TRUE(remapCoreNativePacketInPlace(PacketIds::SetActorLink, pkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_TRUE(remapNativePacketInPlace(PacketIds::SetActorLink, pkt.data(), a, kDefaultSpec, nullptr));
     EXPECT_EQ(readAt<int64_t>(pkt.data(), a.setActorLinkOff + a.actorLinkAOff), 3002);
     EXPECT_EQ(readAt<int64_t>(pkt.data(), a.setActorLinkOff + a.actorLinkBOff), kTargetUniqueId);
 
     // Match both A and B.
     writeAt<int64_t>(pkt.data(), a.setActorLinkOff + a.actorLinkAOff, kSourceUniqueId);
     writeAt<int64_t>(pkt.data(), a.setActorLinkOff + a.actorLinkBOff, kSourceUniqueId);
-    EXPECT_TRUE(remapCoreNativePacketInPlace(PacketIds::SetActorLink, pkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_TRUE(remapNativePacketInPlace(PacketIds::SetActorLink, pkt.data(), a, kDefaultSpec, nullptr));
     EXPECT_EQ(readAt<int64_t>(pkt.data(), a.setActorLinkOff + a.actorLinkAOff), kTargetUniqueId);
     EXPECT_EQ(readAt<int64_t>(pkt.data(), a.setActorLinkOff + a.actorLinkBOff), kTargetUniqueId);
 
     // No match.
-    EXPECT_FALSE(remapCoreNativePacketInPlace(PacketIds::SetActorLink, pkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::SetActorLink, pkt.data(), a, kDefaultSpec, nullptr));
 }
 
 TEST(AndroidNativePacketRemapTest, RemoveActorAndPlayerActionRemap) {
@@ -922,17 +953,17 @@ TEST(AndroidNativePacketRemapTest, RemoveActorAndPlayerActionRemap) {
 
     alignas(16) std::array<uint8_t, 0x60> removePkt{};
     writeAt<int64_t>(removePkt.data(), a.removeActorEntityIdOff, kSourceUniqueId);
-    EXPECT_TRUE(remapCoreNativePacketInPlace(PacketIds::RemoveActor, removePkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_TRUE(remapNativePacketInPlace(PacketIds::RemoveActor, removePkt.data(), a, kDefaultSpec, nullptr));
     EXPECT_EQ(readAt<int64_t>(removePkt.data(), a.removeActorEntityIdOff), kTargetUniqueId);
-    EXPECT_FALSE(remapCoreNativePacketInPlace(PacketIds::RemoveActor, removePkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::RemoveActor, removePkt.data(), a, kDefaultSpec, nullptr));
 
     alignas(16) std::array<uint8_t, 0x60> actionPkt{};
     writeAt<uint64_t>(actionPkt.data(), a.playerActionRuntimeIdOff, kSourceRuntimeId);
     writeAt<int32_t>(actionPkt.data(), a.playerActionActionOff, 5);
-    EXPECT_TRUE(remapCoreNativePacketInPlace(PacketIds::PlayerAction, actionPkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_TRUE(remapNativePacketInPlace(PacketIds::PlayerAction, actionPkt.data(), a, kDefaultSpec, nullptr));
     EXPECT_EQ(readAt<uint64_t>(actionPkt.data(), a.playerActionRuntimeIdOff), kTargetRuntimeId);
     EXPECT_EQ(readAt<int32_t>(actionPkt.data(), a.playerActionActionOff), 5);
-    EXPECT_FALSE(remapCoreNativePacketInPlace(PacketIds::PlayerAction, actionPkt.data(), a, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::PlayerAction, actionPkt.data(), a, kDefaultSpec, nullptr));
 }
 
 TEST(AndroidNativePacketRemapTest, MissingAnchorsNullPacketUnsupportedIdAndEmptySpecReturnFalse) {
@@ -953,68 +984,362 @@ TEST(AndroidNativePacketRemapTest, MissingAnchorsNullPacketUnsupportedIdAndEmpty
     };
 
     for (uint16_t const id : kCoreIds) {
-        EXPECT_FALSE(remapCoreNativePacketInPlace(id, nullptr, validAnchors, kDefaultSpec, &FreeTracker::freeFn));
-        EXPECT_FALSE(remapCoreNativePacketInPlace(id, pkt.data(), emptyAnchors, kDefaultSpec, &FreeTracker::freeFn));
-        EXPECT_FALSE(remapCoreNativePacketInPlace(
-            id,
-            pkt.data(),
-            validAnchors,
-            ports::LocalPlayerRemapSpec{},
-            &FreeTracker::freeFn
-        ));
+        EXPECT_FALSE(remapNativePacketInPlace(id, nullptr, validAnchors, kDefaultSpec, &FreeTracker::freeFn));
+        EXPECT_FALSE(remapNativePacketInPlace(id, pkt.data(), emptyAnchors, kDefaultSpec, &FreeTracker::freeFn));
+        EXPECT_FALSE(
+            remapNativePacketInPlace(id, pkt.data(), validAnchors, ports::LocalPlayerRemapSpec{}, &FreeTracker::freeFn)
+        );
     }
 
-    EXPECT_FALSE(remapCoreNativePacketInPlace(PacketIds::StartGame, pkt.data(), validAnchors, kDefaultSpec, nullptr));
-    EXPECT_FALSE(remapCoreNativePacketInPlace(PacketIds::MovePlayer, pkt.data(), validAnchors, kDefaultSpec, nullptr));
-    EXPECT_FALSE(remapCoreNativePacketInPlace(9999, pkt.data(), validAnchors, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::StartGame, pkt.data(), validAnchors, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::MovePlayer, pkt.data(), validAnchors, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::SubChunkPacket, pkt.data(), validAnchors, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(uint16_t{9}, pkt.data(), validAnchors, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(9999, pkt.data(), validAnchors, kDefaultSpec, nullptr));
 
     auto brokenAddPlayer                 = validAnchors;
     brokenAddPlayer.addPlayerLinksVecOff = -1;
-    EXPECT_FALSE(
-        remapCoreNativePacketInPlace(PacketIds::AddPlayer, pkt.data(), brokenAddPlayer, kDefaultSpec, nullptr)
-    );
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::AddPlayer, pkt.data(), brokenAddPlayer, kDefaultSpec, nullptr));
 
     auto brokenAddActor                = validAnchors;
     brokenAddActor.addActorLinksVecOff = -1;
-    EXPECT_FALSE(remapCoreNativePacketInPlace(PacketIds::AddActor, pkt.data(), brokenAddActor, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::AddActor, pkt.data(), brokenAddActor, kDefaultSpec, nullptr));
 
     auto brokenLink            = validAnchors;
     brokenLink.setActorLinkOff = -1;
-    EXPECT_FALSE(remapCoreNativePacketInPlace(PacketIds::SetActorLink, pkt.data(), brokenLink, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::SetActorLink, pkt.data(), brokenLink, kDefaultSpec, nullptr));
 
     auto brokenRemove                   = validAnchors;
     brokenRemove.removeActorEntityIdOff = -1;
-    EXPECT_FALSE(remapCoreNativePacketInPlace(PacketIds::RemoveActor, pkt.data(), brokenRemove, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::RemoveActor, pkt.data(), brokenRemove, kDefaultSpec, nullptr));
 
     auto brokenAction                     = validAnchors;
     brokenAction.playerActionRuntimeIdOff = -1;
-    EXPECT_FALSE(
-        remapCoreNativePacketInPlace(PacketIds::PlayerAction, pkt.data(), brokenAction, kDefaultSpec, nullptr)
-    );
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::PlayerAction, pkt.data(), brokenAction, kDefaultSpec, nullptr));
 
     auto brokenPlayerList                    = validAnchors;
     brokenPlayerList.playerListEntriesVecOff = -1;
-    EXPECT_FALSE(
-        remapCoreNativePacketInPlace(PacketIds::PlayerList, pkt.data(), brokenPlayerList, kDefaultSpec, nullptr)
-    );
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::PlayerList, pkt.data(), brokenPlayerList, kDefaultSpec, nullptr));
 
     auto brokenSkin              = validAnchors;
     brokenSkin.playerSkinUuidOff = -1;
-    EXPECT_FALSE(remapCoreNativePacketInPlace(PacketIds::PlayerSkin, pkt.data(), brokenSkin, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::PlayerSkin, pkt.data(), brokenSkin, kDefaultSpec, nullptr));
 
     auto brokenScore                  = validAnchors;
     brokenScore.setScoreEntriesVecOff = -1;
-    EXPECT_FALSE(remapCoreNativePacketInPlace(PacketIds::SetScore, pkt.data(), brokenScore, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::SetScore, pkt.data(), brokenScore, kDefaultSpec, nullptr));
 
     auto brokenIdentity                               = validAnchors;
     brokenIdentity.setScoreboardIdentityEntriesVecOff = -1;
-    EXPECT_FALSE(remapCoreNativePacketInPlace(
-        PacketIds::SetScoreboardIdentity,
-        pkt.data(),
-        brokenIdentity,
-        kDefaultSpec,
-        nullptr
-    ));
+    EXPECT_FALSE(
+        remapNativePacketInPlace(PacketIds::SetScoreboardIdentity, pkt.data(), brokenIdentity, kDefaultSpec, nullptr)
+    );
+}
+
+struct SingleIdPacketCase {
+    uint16_t packetId;
+    int32_t AndroidPacketAnchors::* field;
+};
+
+template <typename IdType, size_t N>
+void verifySingleIdExtendedPackets(
+    std::array<SingleIdPacketCase, N> const& cases,
+    IdType                                   sourceId,
+    IdType                                   targetId,
+    IdType                                   otherId
+) {
+    for (auto const& a : {makeLegacyAnchors(), makeVariantAnchors()}) {
+        for (auto const& entry : cases) {
+            SCOPED_TRACE(entry.packetId);
+            int32_t const off = a.*(entry.field);
+            ASSERT_GE(off, 0);
+            EXPECT_TRUE(hasRemapLayout(entry.packetId, a));
+
+            alignas(16) std::array<uint8_t, 0x200> pkt{};
+            writeAt<IdType>(pkt.data(), off, sourceId);
+            EXPECT_TRUE(remapNativePacketInPlace(entry.packetId, pkt.data(), a, kDefaultSpec, nullptr));
+            EXPECT_EQ(readAt<IdType>(pkt.data(), off), targetId);
+            EXPECT_FALSE(remapNativePacketInPlace(entry.packetId, pkt.data(), a, kDefaultSpec, nullptr));
+            EXPECT_EQ(readAt<IdType>(pkt.data(), off), targetId);
+
+            writeAt<IdType>(pkt.data(), off, otherId);
+            EXPECT_FALSE(remapNativePacketInPlace(entry.packetId, pkt.data(), a, kDefaultSpec, nullptr));
+            EXPECT_EQ(readAt<IdType>(pkt.data(), off), otherId);
+
+            auto broken           = a;
+            broken.*(entry.field) = -1;
+            writeAt<IdType>(pkt.data(), off, sourceId);
+            EXPECT_FALSE(hasRemapLayout(entry.packetId, broken));
+            EXPECT_FALSE(remapNativePacketInPlace(entry.packetId, pkt.data(), broken, kDefaultSpec, nullptr));
+            EXPECT_EQ(readAt<IdType>(pkt.data(), off), sourceId);
+
+            EXPECT_FALSE(remapNativePacketInPlace(entry.packetId, nullptr, a, kDefaultSpec, nullptr));
+            EXPECT_FALSE(
+                remapNativePacketInPlace(entry.packetId, pkt.data(), a, ports::LocalPlayerRemapSpec{}, nullptr)
+            );
+        }
+    }
+}
+
+TEST(AndroidNativePacketRemapTest, Parity31Packets) {
+    auto const                 legacy  = makeLegacyAnchors();
+    auto const                 variant = makeVariantAnchors();
+    AndroidPacketAnchors const empty{};
+
+    EXPECT_EQ(core::recording::kLocalPlayerRemapPackets.size(), 31u);
+    for (auto const& entry : core::recording::kLocalPlayerRemapPackets) {
+        SCOPED_TRACE(entry.packetId);
+        EXPECT_TRUE(hasRemapLayout(entry.packetId, legacy));
+        EXPECT_TRUE(hasRemapLayout(entry.packetId, variant));
+        EXPECT_FALSE(hasRemapLayout(entry.packetId, empty));
+    }
+
+    constexpr std::array<uint16_t, 6> kNonRemapIds{
+        PacketIds::StartGame,
+        PacketIds::MovePlayer,
+        uint16_t{9}, // TextPacket
+        PacketIds::SubChunkPacket,
+        PacketIds::SetTime,
+        uint16_t{9999}
+    };
+    alignas(16) std::array<uint8_t, 0x200> pkt{};
+    for (uint16_t const id : kNonRemapIds) {
+        SCOPED_TRACE(id);
+        EXPECT_FALSE(hasRemapLayout(id, legacy));
+        EXPECT_FALSE(hasRemapLayout(id, variant));
+        EXPECT_FALSE(hasRemapLayout(id, empty));
+        EXPECT_FALSE(remapNativePacketInPlace(id, pkt.data(), legacy, kDefaultSpec, &FreeTracker::freeFn));
+        EXPECT_FALSE(remapNativePacketInPlace(id, pkt.data(), variant, kDefaultSpec, &FreeTracker::freeFn));
+    }
+}
+
+TEST(AndroidNativePacketRemapTest, TakeItemActorItemActorBothAndMiss) {
+    for (auto const& a : {makeLegacyAnchors(), makeVariantAnchors()}) {
+        alignas(16) std::array<uint8_t, 0x80> pkt{};
+
+        // Item runtime ID only match.
+        writeAt<uint64_t>(pkt.data(), a.takeItemActorItemIdOff, kSourceRuntimeId);
+        writeAt<uint64_t>(pkt.data(), a.takeItemActorActorIdOff, kOtherRuntimeId);
+        EXPECT_TRUE(remapNativePacketInPlace(PacketIds::TakeItemActor, pkt.data(), a, kDefaultSpec, nullptr));
+        EXPECT_EQ(readAt<uint64_t>(pkt.data(), a.takeItemActorItemIdOff), kTargetRuntimeId);
+        EXPECT_EQ(readAt<uint64_t>(pkt.data(), a.takeItemActorActorIdOff), kOtherRuntimeId);
+
+        // Actor runtime ID only match.
+        writeAt<uint64_t>(pkt.data(), a.takeItemActorItemIdOff, kOtherRuntimeId);
+        writeAt<uint64_t>(pkt.data(), a.takeItemActorActorIdOff, kSourceRuntimeId);
+        EXPECT_TRUE(remapNativePacketInPlace(PacketIds::TakeItemActor, pkt.data(), a, kDefaultSpec, nullptr));
+        EXPECT_EQ(readAt<uint64_t>(pkt.data(), a.takeItemActorItemIdOff), kOtherRuntimeId);
+        EXPECT_EQ(readAt<uint64_t>(pkt.data(), a.takeItemActorActorIdOff), kTargetRuntimeId);
+
+        // Both fields match.
+        writeAt<uint64_t>(pkt.data(), a.takeItemActorItemIdOff, kSourceRuntimeId);
+        writeAt<uint64_t>(pkt.data(), a.takeItemActorActorIdOff, kSourceRuntimeId);
+        EXPECT_TRUE(remapNativePacketInPlace(PacketIds::TakeItemActor, pkt.data(), a, kDefaultSpec, nullptr));
+        EXPECT_EQ(readAt<uint64_t>(pkt.data(), a.takeItemActorItemIdOff), kTargetRuntimeId);
+        EXPECT_EQ(readAt<uint64_t>(pkt.data(), a.takeItemActorActorIdOff), kTargetRuntimeId);
+
+        // Neither matches.
+        writeAt<uint64_t>(pkt.data(), a.takeItemActorItemIdOff, kOtherRuntimeId);
+        writeAt<uint64_t>(pkt.data(), a.takeItemActorActorIdOff, kOtherRuntimeId + 1);
+        EXPECT_FALSE(remapNativePacketInPlace(PacketIds::TakeItemActor, pkt.data(), a, kDefaultSpec, nullptr));
+        EXPECT_EQ(readAt<uint64_t>(pkt.data(), a.takeItemActorItemIdOff), kOtherRuntimeId);
+        EXPECT_EQ(readAt<uint64_t>(pkt.data(), a.takeItemActorActorIdOff), kOtherRuntimeId + 1);
+
+        // Missing or colliding anchors return false.
+        auto missingItem                   = a;
+        missingItem.takeItemActorItemIdOff = -1;
+        EXPECT_FALSE(hasRemapLayout(PacketIds::TakeItemActor, missingItem));
+        EXPECT_FALSE(
+            remapNativePacketInPlace(PacketIds::TakeItemActor, pkt.data(), missingItem, kDefaultSpec, nullptr)
+        );
+
+        auto missingActor                    = a;
+        missingActor.takeItemActorActorIdOff = -1;
+        EXPECT_FALSE(hasRemapLayout(PacketIds::TakeItemActor, missingActor));
+        EXPECT_FALSE(
+            remapNativePacketInPlace(PacketIds::TakeItemActor, pkt.data(), missingActor, kDefaultSpec, nullptr)
+        );
+
+        auto colliding                    = a;
+        colliding.takeItemActorActorIdOff = colliding.takeItemActorItemIdOff;
+        EXPECT_FALSE(hasRemapLayout(PacketIds::TakeItemActor, colliding));
+        EXPECT_FALSE(remapNativePacketInPlace(PacketIds::TakeItemActor, pkt.data(), colliding, kDefaultSpec, nullptr));
+    }
+}
+
+TEST(AndroidNativePacketRemapTest, EmoteRuntimeIdRemapPrivacyScrubAndCorruptStringSafety) {
+    for (auto const& a : {makeLegacyAnchors(), makeVariantAnchors()}) {
+        ScopedFreeTracker                      scoped;
+        alignas(16) std::array<uint8_t, 0x100> pkt{};
+
+        // Hit with SSO Xuid + heap PlatformId.
+        writeAt<uint64_t>(pkt.data(), a.emoteRuntimeIdOff, kSourceRuntimeId);
+        writeMcSsoString(pkt.data(), a.emoteXuidOff, "emote_xuid_sso");
+        char* const platformPtr1 =
+            writeMcHeapString(pkt.data(), a.emotePlatformIdOff, "emote_platform_heap_0123456789ab", scoped.tracker);
+        EXPECT_TRUE(remapNativePacketInPlace(PacketIds::Emote, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
+        EXPECT_EQ(readAt<uint64_t>(pkt.data(), a.emoteRuntimeIdOff), kTargetRuntimeId);
+        EXPECT_TRUE(isMcStringEmpty(pkt.data(), a.emoteXuidOff));
+        EXPECT_TRUE(isMcStringEmpty(pkt.data(), a.emotePlatformIdOff));
+        ASSERT_EQ(scoped.tracker.freedPointers.size(), 1u);
+        EXPECT_EQ(scoped.tracker.freedPointers[0], static_cast<void*>(platformPtr1));
+        EXPECT_FALSE(remapNativePacketInPlace(PacketIds::Emote, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
+        EXPECT_EQ(scoped.tracker.freedPointers.size(), 1u);
+
+        // Hit with heap Xuid + heap PlatformId.
+        writeAt<uint64_t>(pkt.data(), a.emoteRuntimeIdOff, kSourceRuntimeId);
+        char* const xuidPtr =
+            writeMcHeapString(pkt.data(), a.emoteXuidOff, "emote_xuid_heap_0123456789abcdef", scoped.tracker);
+        char* const platformPtr2 =
+            writeMcHeapString(pkt.data(), a.emotePlatformIdOff, "emote_plat_heap_0123456789abcdef", scoped.tracker);
+        EXPECT_TRUE(remapNativePacketInPlace(PacketIds::Emote, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
+        EXPECT_EQ(readAt<uint64_t>(pkt.data(), a.emoteRuntimeIdOff), kTargetRuntimeId);
+        EXPECT_TRUE(isMcStringEmpty(pkt.data(), a.emoteXuidOff));
+        EXPECT_TRUE(isMcStringEmpty(pkt.data(), a.emotePlatformIdOff));
+        ASSERT_EQ(scoped.tracker.freedPointers.size(), 3u);
+        EXPECT_EQ(scoped.tracker.freedPointers[1], static_cast<void*>(xuidPtr));
+        EXPECT_EQ(scoped.tracker.freedPointers[2], static_cast<void*>(platformPtr2));
+
+        // Miss preserves runtime ID and both privacy strings untouched.
+        scoped.tracker.reset();
+        writeAt<uint64_t>(pkt.data(), a.emoteRuntimeIdOff, kOtherRuntimeId);
+        char* const otherXuidPtr =
+            writeMcHeapString(pkt.data(), a.emoteXuidOff, "other_emote_xuid_heap_0123456789", scoped.tracker);
+        char* const otherPlatPtr =
+            writeMcHeapString(pkt.data(), a.emotePlatformIdOff, "other_emote_plat_heap_0123456789", scoped.tracker);
+        EXPECT_FALSE(remapNativePacketInPlace(PacketIds::Emote, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
+        EXPECT_EQ(readAt<uint64_t>(pkt.data(), a.emoteRuntimeIdOff), kOtherRuntimeId);
+        EXPECT_EQ(readMcStringView(pkt.data(), a.emoteXuidOff), "other_emote_xuid_heap_0123456789");
+        EXPECT_EQ(readMcStringView(pkt.data(), a.emotePlatformIdOff), "other_emote_plat_heap_0123456789");
+        EXPECT_TRUE(scoped.tracker.freedPointers.empty());
+        EXPECT_EQ(
+            std::find(scoped.tracker.freedPointers.begin(), scoped.tracker.freedPointers.end(), otherXuidPtr),
+            scoped.tracker.freedPointers.end()
+        );
+        EXPECT_EQ(
+            std::find(scoped.tracker.freedPointers.begin(), scoped.tracker.freedPointers.end(), otherPlatPtr),
+            scoped.tracker.freedPointers.end()
+        );
+
+        // Corrupted Xuid (SSO len 23 > 22) rejects safely without overwriting runtime ID.
+        std::memset(pkt.data(), 0, pkt.size());
+        writeAt<uint64_t>(pkt.data(), a.emoteRuntimeIdOff, kSourceRuntimeId);
+        pkt[static_cast<size_t>(a.emoteXuidOff)] = static_cast<uint8_t>(23u << 1);
+        writeMcSsoString(pkt.data(), a.emotePlatformIdOff, "ok_platform");
+        EXPECT_FALSE(remapNativePacketInPlace(PacketIds::Emote, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
+        EXPECT_EQ(readAt<uint64_t>(pkt.data(), a.emoteRuntimeIdOff), kSourceRuntimeId);
+
+        // Valid SSO Xuid + corrupted PlatformId rejects safely without overwriting runtime ID.
+        writeMcSsoString(pkt.data(), a.emoteXuidOff, "ok_xuid");
+        pkt[static_cast<size_t>(a.emotePlatformIdOff)] = static_cast<uint8_t>(23u << 1);
+        EXPECT_FALSE(remapNativePacketInPlace(PacketIds::Emote, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn));
+        EXPECT_EQ(readAt<uint64_t>(pkt.data(), a.emoteRuntimeIdOff), kSourceRuntimeId);
+
+        // Heap string with missing freeFn rejects safely without overwriting runtime ID.
+        writeMcHeapString(pkt.data(), a.emoteXuidOff, "heap_no_free_fn_0123456789abcdef", scoped.tracker);
+        writeMcSsoString(pkt.data(), a.emotePlatformIdOff, "ok_platform");
+        EXPECT_FALSE(remapNativePacketInPlace(PacketIds::Emote, pkt.data(), a, kDefaultSpec, nullptr));
+        EXPECT_EQ(readAt<uint64_t>(pkt.data(), a.emoteRuntimeIdOff), kSourceRuntimeId);
+
+        // Missing anchors return false.
+        auto missingXuid         = a;
+        missingXuid.emoteXuidOff = -1;
+        EXPECT_FALSE(hasRemapLayout(PacketIds::Emote, missingXuid));
+        EXPECT_FALSE(
+            remapNativePacketInPlace(PacketIds::Emote, pkt.data(), missingXuid, kDefaultSpec, &FreeTracker::freeFn)
+        );
+    }
+}
+
+TEST(AndroidNativePacketRemapTest, AnimateEntityVectorRemapEmptyMissAndInvalidBounds) {
+    for (auto const& a : {makeLegacyAnchors(), makeVariantAnchors()}) {
+        alignas(16) std::array<uint8_t, 0x80> pkt{};
+        alignas(16) std::array<uint64_t, 4>
+                    ids{kOtherRuntimeId, kSourceRuntimeId, kOtherRuntimeId + 1, kSourceRuntimeId};
+        auto* const rawIds = reinterpret_cast<uint8_t*>(ids.data());
+
+        // Multi-element [other, source, other, source] remaps all matching entries.
+        setVectorBounds(pkt.data(), a.animateEntityRuntimeIdsVecOff, rawIds, ids.size(), sizeof(uint64_t));
+        EXPECT_TRUE(remapNativePacketInPlace(PacketIds::TriggerAnimation, pkt.data(), a, kDefaultSpec, nullptr));
+        EXPECT_EQ(ids[0], kOtherRuntimeId);
+        EXPECT_EQ(ids[1], kTargetRuntimeId);
+        EXPECT_EQ(ids[2], kOtherRuntimeId + 1);
+        EXPECT_EQ(ids[3], kTargetRuntimeId);
+
+        // No match on re-run returns false and preserves values.
+        EXPECT_FALSE(remapNativePacketInPlace(PacketIds::TriggerAnimation, pkt.data(), a, kDefaultSpec, nullptr));
+        EXPECT_EQ(ids[0], kOtherRuntimeId);
+        EXPECT_EQ(ids[1], kTargetRuntimeId);
+        EXPECT_EQ(ids[2], kOtherRuntimeId + 1);
+        EXPECT_EQ(ids[3], kTargetRuntimeId);
+
+        // Empty vectors return false.
+        setVectorBounds(pkt.data(), a.animateEntityRuntimeIdsVecOff, nullptr, 0, sizeof(uint64_t));
+        EXPECT_FALSE(remapNativePacketInPlace(PacketIds::TriggerAnimation, pkt.data(), a, kDefaultSpec, nullptr));
+        auto const begin = reinterpret_cast<uintptr_t>(ids.data());
+        writeAt(pkt.data(), a.animateEntityRuntimeIdsVecOff, std::array<uintptr_t, 3>{begin, begin, begin});
+        EXPECT_FALSE(remapNativePacketInPlace(PacketIds::TriggerAnimation, pkt.data(), a, kDefaultSpec, nullptr));
+
+        // Invalid vector bounds: end < begin.
+        ids = {kSourceRuntimeId, kSourceRuntimeId, kOtherRuntimeId, kOtherRuntimeId};
+        writeAt(pkt.data(), a.animateEntityRuntimeIdsVecOff, std::array<uintptr_t, 3>{begin + 16, begin, begin + 16});
+        EXPECT_FALSE(remapNativePacketInPlace(PacketIds::TriggerAnimation, pkt.data(), a, kDefaultSpec, nullptr));
+        EXPECT_EQ(ids[0], kSourceRuntimeId);
+        EXPECT_EQ(ids[1], kSourceRuntimeId);
+
+        // Invalid vector bounds: non-8B aligned end.
+        writeAt(pkt.data(), a.animateEntityRuntimeIdsVecOff, std::array<uintptr_t, 3>{begin, begin + 4, begin + 4});
+        EXPECT_FALSE(remapNativePacketInPlace(PacketIds::TriggerAnimation, pkt.data(), a, kDefaultSpec, nullptr));
+        EXPECT_EQ(ids[0], kSourceRuntimeId);
+
+        // Invalid vector bounds: non-8B aligned capacity.
+        writeAt(pkt.data(), a.animateEntityRuntimeIdsVecOff, std::array<uintptr_t, 3>{begin, begin + 8, begin + 12});
+        EXPECT_FALSE(remapNativePacketInPlace(PacketIds::TriggerAnimation, pkt.data(), a, kDefaultSpec, nullptr));
+        EXPECT_EQ(ids[0], kSourceRuntimeId);
+
+        // Missing anchor returns false.
+        auto missingVec                          = a;
+        missingVec.animateEntityRuntimeIdsVecOff = -1;
+        EXPECT_FALSE(hasRemapLayout(PacketIds::TriggerAnimation, missingVec));
+        EXPECT_FALSE(
+            remapNativePacketInPlace(PacketIds::TriggerAnimation, pkt.data(), missingVec, kDefaultSpec, nullptr)
+        );
+    }
+}
+
+TEST(AndroidNativePacketRemapTest, ExtendedSingleRuntimeIdPacketsDualGenerationBatch) {
+    constexpr std::array<SingleIdPacketCase, 12> kRuntimeCases{
+        {
+         {PacketIds::ActorEvent, &AndroidPacketAnchors::actorEventRuntimeIdOff},
+         {PacketIds::MobEffect, &AndroidPacketAnchors::mobEffectRuntimeIdOff},
+         {PacketIds::UpdateAttributes, &AndroidPacketAnchors::updateAttributesRuntimeIdOff},
+         {PacketIds::PlayerEquipment, &AndroidPacketAnchors::mobEquipmentRuntimeIdOff},
+         {PacketIds::MobArmorEquipment, &AndroidPacketAnchors::mobArmorEquipmentRuntimeIdOff},
+         {PacketIds::SetActorData, &AndroidPacketAnchors::setActorDataRuntimeIdOff},
+         {PacketIds::SetActorMotion, &AndroidPacketAnchors::setActorMotionRuntimeIdOff},
+         {PacketIds::Animate, &AndroidPacketAnchors::animateRuntimeIdOff},
+         {PacketIds::Respawn, &AndroidPacketAnchors::respawnRuntimeIdOff},
+         {PacketIds::EmoteList, &AndroidPacketAnchors::emoteListRuntimeIdOff},
+         {PacketIds::MotionPredictionHints, &AndroidPacketAnchors::motionPredictionHintsRuntimeIdOff},
+         {PacketIds::MovementEffect, &AndroidPacketAnchors::movementEffectRuntimeIdOff},
+         }
+    };
+    verifySingleIdExtendedPackets<uint64_t>(kRuntimeCases, kSourceRuntimeId, kTargetRuntimeId, kOtherRuntimeId);
+}
+
+TEST(AndroidNativePacketRemapTest, ExtendedSingleUniqueIdPacketsDualGenerationBatch) {
+    constexpr std::array<SingleIdPacketCase, 7> kUniqueCases{
+        {
+         {PacketIds::BossEvent, &AndroidPacketAnchors::bossEventBossIdOff},
+         {PacketIds::SpawnParticleEffect, &AndroidPacketAnchors::spawnParticleEffectActorIdOff},
+         {PacketIds::LevelSoundEvent, &AndroidPacketAnchors::levelSoundEventActorIdOff},
+         {PacketIds::UpdatePlayerGameType, &AndroidPacketAnchors::updatePlayerGameTypeTargetOff},
+         {PacketIds::UpdateAbilitiesPacket, &AndroidPacketAnchors::updateAbilitiesTargetPlayerOff},
+         {PacketIds::PlayerUpdateEntityOverridesPacket, &AndroidPacketAnchors::playerUpdateEntityOverridesIdOff},
+         {PacketIds::PlayerLocation, &AndroidPacketAnchors::playerLocationIdOff},
+         }
+    };
+    verifySingleIdExtendedPackets<int64_t>(kUniqueCases, kSourceUniqueId, kTargetUniqueId, kOtherUniqueId);
 }
 
 } // namespace

@@ -3,8 +3,10 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/recording/LocalPlayerRemap.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
+#include <iterator>
 #include <optional>
 
 namespace playback::platform::android {
@@ -51,8 +53,18 @@ struct Entries {
 };
 static_assert(sizeof(Entries) == 24);
 
-// Distinguish an empty string from an invalid layout when scrubbing private fields.
-std::optional<bool> clearString(uint8_t* base, int32_t off, McFreeFn freeFn) noexcept {
+struct StringLayout {
+    uint8_t* data;
+    void*    allocation;
+    bool     nonempty;
+
+    void clear(McFreeFn freeFn) const noexcept {
+        std::memset(data, 0, 24);
+        if (allocation) freeFn(allocation);
+    }
+};
+
+std::optional<StringLayout> inspectString(uint8_t* base, int32_t off, McFreeFn freeFn) noexcept {
     if (!base || off < 0) return {};
     auto     s   = base + off;
     uint64_t len = s[0] >> 1;
@@ -65,9 +77,15 @@ std::optional<bool> clearString(uint8_t* base, int32_t off, McFreeFn freeFn) noe
     } else if (len > 22) {
         return {};
     }
-    std::memset(s, 0, 24);
-    if (old) freeFn(old);
-    return len != 0;
+    return StringLayout{s, old, len != 0};
+}
+
+// Distinguish an empty string from an invalid layout when scrubbing private fields.
+std::optional<bool> clearString(uint8_t* base, int32_t off, McFreeFn freeFn) noexcept {
+    auto layout = inspectString(base, off, freeFn);
+    if (!layout) return {};
+    layout->clear(freeFn);
+    return layout->nonempty;
 }
 
 bool remapList(
@@ -105,58 +123,30 @@ bool remapList(
     });
     return valid && matched;
 }
-} // namespace
 
-bool clearMcLibcxxString(uint8_t* base, int32_t off, McFreeFn freeFn) noexcept {
-    return clearString(base, off, freeFn).value_or(false);
-}
+using Anchors = AndroidPacketAnchors;
 
-bool detail::hasCoreRemapLayout(uint16_t packetId, AndroidPacketAnchors const& a) noexcept {
-    switch (packetId) {
-    case ids::AddPlayer:
-        return a.hasAddPlayerRemapLayout();
-    case ids::AddActor:
-        return a.hasAddActorRemapLayout();
-    case ids::RemoveActor:
-        return a.hasRemoveActorPacketLayout();
-    case ids::PlayerAction:
-        return a.hasPlayerActionPacketLayout();
-    case ids::SetActorLink:
-        return a.hasSetActorLinkPacketLayout();
-    case ids::PlayerList:
-        return a.hasPlayerListRemapLayout();
-    case ids::PlayerSkin:
-        return a.hasPlayerSkinPacketLayout();
-    case ids::SetScore:
-        return a.hasSetScorePacketLayout();
-    case ids::SetScoreboardIdentity:
-        return a.hasSetScoreboardIdentityPacketLayout();
-    default:
-        return false;
+struct Remap {
+    uint8_t*                           p;
+    Anchors const&                     a;
+    ports::LocalPlayerRemapSpec const& spec;
+    McFreeFn                           freeFn;
+
+    bool runtime(uint8_t* base, int32_t off) const noexcept {
+        return remapField<uint64_t>(base, off, spec, recording::remapRuntimeIdIfMatches);
     }
-}
-
-bool remapCoreNativePacketInPlace(
-    uint16_t                           packetId,
-    uint8_t*                           p,
-    AndroidPacketAnchors const&        a,
-    ports::LocalPlayerRemapSpec const& spec,
-    McFreeFn                           freeFn
-) noexcept {
-    if (!p || !detail::hasCoreRemapLayout(packetId, a)) return false;
-    auto unique = [&](uint8_t* base, int32_t off) {
+    bool unique(uint8_t* base, int32_t off) const noexcept {
         return remapField<int64_t>(base, off, spec, recording::remapUniqueIdIfMatches);
-    };
-    auto link = [&](uint8_t* e) {
+    }
+    bool link(uint8_t* e) const noexcept {
         bool matched  = unique(e, a.actorLinkAOff);
         matched      |= unique(e, a.actorLinkBOff);
         return matched;
-    };
-    switch (packetId) {
-    case ids::AddPlayer: {
+    }
+    bool addPlayer() const noexcept {
         auto links = load<Entries>(p, a.addPlayerLinksVecOff);
         if (!links.valid(a.actorLinkStride)) return false;
-        bool linksMatched = links.remap(a.actorLinkStride, link);
+        bool linksMatched = links.remap(a.actorLinkStride, [this](uint8_t* e) { return link(e); });
         auto id           = load<int64_t>(p, a.addPlayerTargetUniqueIdOff);
         auto runtime      = load<uint64_t>(p, a.addPlayerRuntimeIdOff);
         auto uuid         = load<UuidBytes>(p, a.addPlayerUuidOff);
@@ -168,19 +158,18 @@ bool remapCoreNativePacketInPlace(
         store(p, a.addPlayerUuidOff, spec.targetUuid);
         return true;
     }
-    case ids::AddActor:
-        return load<Entries>(p, a.addActorLinksVecOff).remap(a.actorLinkStride, link);
-    case ids::RemoveActor:
-        return unique(p, a.removeActorEntityIdOff);
-    case ids::PlayerAction:
-        return remapField<uint64_t>(p, a.playerActionRuntimeIdOff, spec, recording::remapRuntimeIdIfMatches);
-    case ids::SetActorLink:
-        return link(p + a.setActorLinkOff);
-    case ids::PlayerList:
-        return remapList(p, a, spec, freeFn);
-    case ids::PlayerSkin:
+    bool addActor() const noexcept {
+        auto links = load<Entries>(p, a.addActorLinksVecOff);
+        return links.remap(a.actorLinkStride, [this](uint8_t* e) { return link(e); });
+    }
+    bool removeActor() const noexcept { return unique(p, a.removeActorEntityIdOff); }
+    bool playerAction() const noexcept { return runtime(p, a.playerActionRuntimeIdOff); }
+    bool setActorLink() const noexcept { return link(p + a.setActorLinkOff); }
+    bool playerList() const noexcept { return remapList(p, a, spec, freeFn); }
+    bool playerSkin() const noexcept {
         return remapField<UuidBytes>(p, a.playerSkinUuidOff, spec, recording::remapUuidIfMatches);
-    case ids::SetScore: {
+    }
+    bool setScore() const noexcept {
         bool variant = a.setScoreIsVariantLayout;
         if (!variant && (p[a.setScoreTypeOff] != 0 || a.setScoreIdentityTypeOff >= a.setScoreEntryStride)) return false;
         auto scores = load<Entries>(p, a.setScoreEntriesVecOff);
@@ -191,7 +180,7 @@ bool remapCoreNativePacketInPlace(
             return false;
         });
     }
-    case ids::SetScoreboardIdentity: {
+    bool setScoreboardIdentity() const noexcept {
         if (p[a.setScoreboardIdentityTypeOff] != 0) return false;
         auto identities = load<Entries>(p, a.setScoreboardIdentityEntriesVecOff);
         return identities.remap(a.setScoreboardIdentityEntryStride, [&](uint8_t* e) {
@@ -200,9 +189,131 @@ bool remapCoreNativePacketInPlace(
             return unique(e, a.setScoreboardIdentityPlayerIdOff);
         });
     }
-    default:
-        return false;
+    bool takeItemActor() const noexcept {
+        bool matched  = runtime(p, a.takeItemActorItemIdOff);
+        matched      |= runtime(p, a.takeItemActorActorIdOff);
+        return matched;
     }
+    bool emote() const noexcept {
+        auto id = load<uint64_t>(p, a.emoteRuntimeIdOff);
+        if (!recording::remapRuntimeIdIfMatches(id, spec)) return false;
+        if (a.emoteXuidOff - a.emoteRuntimeIdOff < 8 || a.emotePlatformIdOff - a.emoteXuidOff < 24) return false;
+        auto xuid     = inspectString(p, a.emoteXuidOff, freeFn);
+        auto platform = inspectString(p, a.emotePlatformIdOff, freeFn);
+        if (!xuid || !platform || (xuid->allocation && xuid->allocation == platform->allocation)) return false;
+        xuid->clear(freeFn);
+        platform->clear(freeFn);
+        store(p, a.emoteRuntimeIdOff, spec.targetRuntimeId);
+        return true;
+    }
+    bool animateEntity() const noexcept {
+        auto idsVec = load<Entries>(p, a.animateEntityRuntimeIdsVecOff);
+        return idsVec.remap(sizeof(uint64_t), [this](uint8_t* e) { return runtime(e, 0); });
+    }
+};
+
+struct RemapEntry {
+    uint16_t packetId;
+    bool (*hasLayout)(Anchors const&) noexcept;
+    bool (*remap)(Remap const&) noexcept;
+};
+
+template <bool (Anchors::*Layout)() const noexcept, bool (Remap::*Apply)() const noexcept>
+constexpr RemapEntry packet(uint16_t id) noexcept {
+    return {
+        id,
+        [](Anchors const& a) noexcept { return (a.*Layout)(); },
+        [](Remap const& r) noexcept { return (r.*Apply)(); }
+    };
+}
+
+template <int32_t Anchors::* Offset, auto Apply>
+constexpr RemapEntry field(uint16_t id) noexcept {
+    return {
+        id,
+        [](Anchors const& a) noexcept { return a.*Offset >= 0; },
+        [](Remap const& r) noexcept { return (r.*Apply)(r.p, r.a.*Offset); }
+    };
+}
+
+constexpr RemapEntry kRemapEntries[] = {
+    packet<&Anchors::hasAddPlayerRemapLayout, &Remap::addPlayer>(ids::AddPlayer),
+    packet<&Anchors::hasAddActorRemapLayout, &Remap::addActor>(ids::AddActor),
+    packet<&Anchors::hasRemoveActorPacketLayout, &Remap::removeActor>(ids::RemoveActor),
+    packet<&Anchors::hasTakeItemActorPacketLayout, &Remap::takeItemActor>(ids::TakeItemActor),
+    field<&Anchors::actorEventRuntimeIdOff, &Remap::runtime>(ids::ActorEvent),
+    field<&Anchors::mobEffectRuntimeIdOff, &Remap::runtime>(ids::MobEffect),
+    field<&Anchors::updateAttributesRuntimeIdOff, &Remap::runtime>(ids::UpdateAttributes),
+    field<&Anchors::mobEquipmentRuntimeIdOff, &Remap::runtime>(ids::PlayerEquipment),
+    field<&Anchors::mobArmorEquipmentRuntimeIdOff, &Remap::runtime>(ids::MobArmorEquipment),
+    packet<&Anchors::hasPlayerActionPacketLayout, &Remap::playerAction>(ids::PlayerAction),
+    field<&Anchors::setActorDataRuntimeIdOff, &Remap::runtime>(ids::SetActorData),
+    field<&Anchors::setActorMotionRuntimeIdOff, &Remap::runtime>(ids::SetActorMotion),
+    packet<&Anchors::hasSetActorLinkPacketLayout, &Remap::setActorLink>(ids::SetActorLink),
+    field<&Anchors::animateRuntimeIdOff, &Remap::runtime>(ids::Animate),
+    field<&Anchors::respawnRuntimeIdOff, &Remap::runtime>(ids::Respawn),
+    packet<&Anchors::hasPlayerListRemapLayout, &Remap::playerList>(ids::PlayerList),
+    field<&Anchors::bossEventBossIdOff, &Remap::unique>(ids::BossEvent),
+    packet<&Anchors::hasPlayerSkinPacketLayout, &Remap::playerSkin>(ids::PlayerSkin),
+    packet<&Anchors::hasSetScorePacketLayout, &Remap::setScore>(ids::SetScore),
+    packet<&Anchors::hasSetScoreboardIdentityPacketLayout, &Remap::setScoreboardIdentity>(ids::SetScoreboardIdentity),
+    field<&Anchors::spawnParticleEffectActorIdOff, &Remap::unique>(ids::SpawnParticleEffect),
+    field<&Anchors::levelSoundEventActorIdOff, &Remap::unique>(ids::LevelSoundEvent),
+    packet<&Anchors::hasEmotePacketLayout, &Remap::emote>(ids::Emote),
+    field<&Anchors::updatePlayerGameTypeTargetOff, &Remap::unique>(ids::UpdatePlayerGameType),
+    field<&Anchors::emoteListRuntimeIdOff, &Remap::runtime>(ids::EmoteList),
+    field<&Anchors::motionPredictionHintsRuntimeIdOff, &Remap::runtime>(ids::MotionPredictionHints),
+    packet<&Anchors::hasAnimateEntityPacketLayout, &Remap::animateEntity>(ids::TriggerAnimation),
+    field<&Anchors::updateAbilitiesTargetPlayerOff, &Remap::unique>(ids::UpdateAbilitiesPacket),
+    field<&Anchors::movementEffectRuntimeIdOff, &Remap::runtime>(ids::MovementEffect),
+    field<&Anchors::playerUpdateEntityOverridesIdOff, &Remap::unique>(ids::PlayerUpdateEntityOverridesPacket),
+    field<&Anchors::playerLocationIdOff, &Remap::unique>(ids::PlayerLocation),
+};
+
+static_assert(std::size(kRemapEntries) == core::recording::kLocalPlayerRemapPackets.size());
+static_assert(
+    [] {
+        for (std::size_t i = 0; i < std::size(kRemapEntries); ++i) {
+            auto const& entry = kRemapEntries[i];
+            if (!entry.hasLayout || !entry.remap
+                || entry.packetId != core::recording::kLocalPlayerRemapPackets[i].packetId)
+                return false;
+            if (i && kRemapEntries[i - 1].packetId >= entry.packetId) return false;
+        }
+        return true;
+    }(),
+    "Android remap handlers must match every policy in ascending packet ID order"
+);
+
+RemapEntry const* findEntry(uint16_t packetId) noexcept {
+    auto it = std::lower_bound(
+        std::begin(kRemapEntries),
+        std::end(kRemapEntries),
+        packetId,
+        [](RemapEntry const& entry, uint16_t id) { return entry.packetId < id; }
+    );
+    return it != std::end(kRemapEntries) && it->packetId == packetId ? it : nullptr;
+}
+} // namespace
+
+bool clearMcLibcxxString(uint8_t* base, int32_t off, McFreeFn freeFn) noexcept {
+    return clearString(base, off, freeFn).value_or(false);
+}
+
+bool hasRemapLayout(uint16_t packetId, AndroidPacketAnchors const& anchors) noexcept {
+    auto entry = findEntry(packetId);
+    return entry && entry->hasLayout(anchors);
+}
+
+bool remapNativePacketInPlace(
+    uint16_t                           packetId,
+    uint8_t*                           packetBase,
+    AndroidPacketAnchors const&        anchors,
+    ports::LocalPlayerRemapSpec const& spec,
+    McFreeFn                           freeFn
+) noexcept {
+    auto entry = findEntry(packetId);
+    return packetBase && entry && entry->hasLayout(anchors) && entry->remap({packetBase, anchors, spec, freeFn});
 }
 
 bool setPlayerSkinTrustedInPlace(uint8_t* p, AndroidPacketAnchors const& a, bool trusted) noexcept {

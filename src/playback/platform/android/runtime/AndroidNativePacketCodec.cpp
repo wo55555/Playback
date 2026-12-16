@@ -263,10 +263,10 @@ std::optional<std::string> AndroidNativePacketCodec::remapLocalPlayerPacket(
     std::optional<uint32_t>
 ) const try {
     if (!core::recording::canRemapLocalPlayerPacket(packetId, spec)) return {};
-    if (!detail::hasCoreRemapLayout(packetId, Runtime::instance().anchors().packets)) return {};
+    if (!hasRemapLayout(packetId, Runtime::instance().anchors().packets)) return {};
     ScopedNativePacket p(packetId, payload);
     auto               freeFn = reinterpret_cast<McFreeFn>(p.rt.mcDeleteFn());
-    if (!remapCoreNativePacketInPlace(packetId, p.base, p.a, spec, freeFn)) return {};
+    if (!remapNativePacketInPlace(packetId, p.base, p.a, spec, freeFn)) return {};
     auto result = p.write();
     if (result.empty()) return {};
     return result;

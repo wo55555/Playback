@@ -290,6 +290,52 @@ struct AndroidPacketAnchors {
         return missing;
     }
 
+    // Extended remap offsets are relative to the packet, including nested payload fields.
+    int32_t takeItemActorItemIdOff            = -1;
+    int32_t takeItemActorActorIdOff           = -1;
+    int32_t actorEventRuntimeIdOff            = -1;
+    int32_t mobEffectRuntimeIdOff             = -1;
+    int32_t updateAttributesRuntimeIdOff      = -1;
+    int32_t mobEquipmentRuntimeIdOff          = -1;
+    int32_t mobArmorEquipmentRuntimeIdOff     = -1;
+    int32_t setActorDataRuntimeIdOff          = -1;
+    int32_t setActorMotionRuntimeIdOff        = -1;
+    int32_t animateRuntimeIdOff               = -1;
+    int32_t respawnRuntimeIdOff               = -1;
+    int32_t bossEventBossIdOff                = -1;
+    int32_t spawnParticleEffectActorIdOff     = -1;
+    int32_t levelSoundEventActorIdOff         = -1;
+    int32_t emoteRuntimeIdOff                 = -1;
+    int32_t emoteXuidOff                      = -1;
+    int32_t emotePlatformIdOff                = -1;
+    int32_t updatePlayerGameTypeTargetOff     = -1;
+    int32_t emoteListRuntimeIdOff             = -1;
+    int32_t motionPredictionHintsRuntimeIdOff = -1;
+    int32_t animateEntityRuntimeIdsVecOff     = -1;
+    int32_t updateAbilitiesTargetPlayerOff    = -1;
+    int32_t movementEffectRuntimeIdOff        = -1;
+    int32_t playerUpdateEntityOverridesIdOff  = -1;
+    int32_t playerLocationIdOff               = -1;
+
+    [[nodiscard]] bool hasTakeItemActorPacketLayout() const noexcept {
+        return allResolved(takeItemActorItemIdOff, takeItemActorActorIdOff)
+            && takeItemActorItemIdOff != takeItemActorActorIdOff;
+    }
+    [[nodiscard]] bool hasEmotePacketLayout() const noexcept {
+        return allResolved(emoteRuntimeIdOff, emoteXuidOff, emotePlatformIdOff) && emoteRuntimeIdOff < emoteXuidOff
+            && emoteXuidOff < emotePlatformIdOff;
+    }
+    [[nodiscard]] bool hasAnimateEntityPacketLayout() const noexcept { return animateEntityRuntimeIdsVecOff >= 0; }
+    [[nodiscard]] bool hasRemapExtPacketLayouts() const noexcept { return checkRemapExtGroups(nullptr); }
+    [[nodiscard]] bool hasRemapAllPacketLayouts() const noexcept {
+        return hasRemapCorePacketLayouts() && hasRemapExtPacketLayouts();
+    }
+    [[nodiscard]] std::vector<std::string_view> missingRemapAllGroups() const {
+        auto missing = missingRemapCoreGroups();
+        checkRemapExtGroups(&missing);
+        return missing;
+    }
+
     // Cereal requires the four engaged offsets. Legacy ignores them.
     [[nodiscard]] inline bool hasSubChunkPacketLayout() const noexcept {
         bool const common = allResolved(
@@ -581,6 +627,38 @@ struct AndroidPacketAnchors {
     }
 
 private:
+    bool checkRemapExtGroups(std::vector<std::string_view>* missing) const {
+        bool complete = true;
+        auto check    = [&](std::string_view name, bool ready) {
+            if (ready) return;
+            complete = false;
+            if (missing) missing->push_back(name);
+        };
+        check("TakeItemActorPacket", hasTakeItemActorPacketLayout());
+        check("ActorEventPacket", actorEventRuntimeIdOff >= 0);
+        check("MobEffectPacket", mobEffectRuntimeIdOff >= 0);
+        check("UpdateAttributesPacket", updateAttributesRuntimeIdOff >= 0);
+        check("MobEquipmentPacket", mobEquipmentRuntimeIdOff >= 0);
+        check("MobArmorEquipmentPacket", mobArmorEquipmentRuntimeIdOff >= 0);
+        check("SetActorDataPacket", setActorDataRuntimeIdOff >= 0);
+        check("SetActorMotionPacket", setActorMotionRuntimeIdOff >= 0);
+        check("AnimatePacket", animateRuntimeIdOff >= 0);
+        check("RespawnPacket", respawnRuntimeIdOff >= 0);
+        check("BossEventPacket", bossEventBossIdOff >= 0);
+        check("SpawnParticleEffectPacket", spawnParticleEffectActorIdOff >= 0);
+        check("LevelSoundEventPacket", levelSoundEventActorIdOff >= 0);
+        check("EmotePacket", hasEmotePacketLayout());
+        check("UpdatePlayerGameTypePacket", updatePlayerGameTypeTargetOff >= 0);
+        check("EmoteListPacket", emoteListRuntimeIdOff >= 0);
+        check("MotionPredictionHintsPacket", motionPredictionHintsRuntimeIdOff >= 0);
+        check("AnimateEntityPacket", hasAnimateEntityPacketLayout());
+        check("UpdateAbilitiesPacket", updateAbilitiesTargetPlayerOff >= 0);
+        check("MovementEffectPacket", movementEffectRuntimeIdOff >= 0);
+        check("PlayerUpdateEntityOverridesPacket", playerUpdateEntityOverridesIdOff >= 0);
+        check("PlayerLocationPacket", playerLocationIdOff >= 0);
+        return complete;
+    }
+
     [[nodiscard]] static constexpr bool resolved(int32_t offset) noexcept { return offset >= 0; }
 
     template <typename... Offsets>

@@ -10,7 +10,8 @@ namespace playback::platform::android {
 using McFreeFn = void (*)(void*) noexcept;
 
 [[nodiscard]] bool clearMcLibcxxString(uint8_t* base, int32_t off, McFreeFn freeFn) noexcept;
-[[nodiscard]] bool remapCoreNativePacketInPlace(
+[[nodiscard]] bool hasRemapLayout(uint16_t packetId, AndroidPacketAnchors const& anchors) noexcept;
+[[nodiscard]] bool remapNativePacketInPlace(
     uint16_t                           packetId,
     uint8_t*                           packetBase,
     AndroidPacketAnchors const&        anchors,
@@ -19,9 +20,5 @@ using McFreeFn = void (*)(void*) noexcept;
 ) noexcept;
 [[nodiscard]] bool
 setPlayerSkinTrustedInPlace(uint8_t* packetBase, AndroidPacketAnchors const& anchors, bool trusted) noexcept;
-
-namespace detail {
-[[nodiscard]] bool hasCoreRemapLayout(uint16_t packetId, AndroidPacketAnchors const& anchors) noexcept;
-} // namespace detail
 
 } // namespace playback::platform::android

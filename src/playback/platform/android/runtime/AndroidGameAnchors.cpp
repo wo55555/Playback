@@ -4315,6 +4315,7 @@ void extractTimerAdvanceTimeOffsets(RuntimeImage const& img, AndroidGameAnchors&
 #include "playback/platform/android/runtime/AndroidPacketAnchorsEnvActor.inl"
 #include "playback/platform/android/runtime/AndroidPacketAnchorsUiContainer.inl"
 #include "playback/platform/android/runtime/AndroidPacketAnchorsRemapCore.inl"
+#include "playback/platform/android/runtime/AndroidPacketAnchorsRemapExt.inl"
 // clang-format on
 
 // Body is in the anonymous namespace reopened after the field table below. Declaring it here,
@@ -11011,6 +11012,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     resolvePhase2EnvActorPacketAnchors(img, out);
     resolvePhase2UiContainerPacketAnchors(img, out);
     resolveRemapCorePacketAnchors(img, out);
+    resolveRemapExtPacketAnchors(img, out);
 
     out.majorLine = detectMajorLine(out);
 
