@@ -453,13 +453,19 @@ void TimelinePanel::draw(EditorFrameContext const& ctx, bool allowInput, Display
     int displayTick = mPendingSeekTick >= 0 ? mPendingSeekTick : state.currentTick;
     if (mRulerDragTick >= 0) displayTick = mRulerDragTick;
 
-    ImVec2 const fullMin   = ImGui::GetCursorScreenPos();
-    ImVec2 const available = ImGui::GetContentRegionAvail();
-    float const  minHeight = options.compactSheetMode ? 100.0f : 140.0f;
-    if (available.x < 220.0f || available.y < minHeight) return;
+    constexpr float minWidth  = 220.0f;
+    ImVec2 const    fullMin   = ImGui::GetCursorScreenPos();
+    ImVec2          available = ImGui::GetContentRegionAvail();
+    float const     minHeight = options.compactSheetMode ? 100.0f : 140.0f;
+    if (available.x < minWidth || available.y < minHeight) return;
 
-    float const uiScale     = metrics::scale();
-    bool const  touch       = ctx.uiMetrics.isTouch();
+    float const uiScale = metrics::scale();
+    bool const  touch   = ctx.uiMetrics.isTouch();
+    // Reserve the desktop gutter before sizing both the toolbar and the interactive canvas.
+    if (!touch && !options.compactSheetMode) {
+        available.x = std::max(minWidth, available.x - std::round(12.0f * uiScale));
+    }
+
     bool const  medium      = ctx.uiMetrics.layoutClass == core::ui::LayoutClass::Medium;
     float const touchMinHit = touch ? std::clamp(ctx.uiMetrics.minHitSizePx, 36.0f * uiScale, 44.0f * uiScale) : 0.0f;
     float const touchRowH =
