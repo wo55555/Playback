@@ -1,3 +1,4 @@
+#include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/exporting/ExportActivity.h"
@@ -7,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 namespace playback::audio {
 namespace {
@@ -51,15 +53,15 @@ public:
 
     [[nodiscard]] std::size_t inFlightCount() const noexcept override { return 0; }
 
-    // Return 0 slots so ExternalPreviewEngine never reads disk or spawns decode work.
-    [[nodiscard]] std::size_t availableSlotCount() const noexcept override { return 0; }
+    [[nodiscard]] std::size_t availableSlotCount() const noexcept override { return slots; }
 
-    [[nodiscard]] bool submitBuffer(int16_t const* /*pcmInterleaved*/, std::size_t /*sampleCount*/) override {
+    [[nodiscard]] bool submitBuffer(int16_t const*, std::size_t) override {
         ++submitCount;
         return true;
     }
 
     ports::PcmAudioSpec lastSpec{};
+    std::size_t         slots{0};
     bool                open_{false};
     int                 openCount{0};
     int                 closeCount{0};
@@ -96,12 +98,18 @@ class ScopedPcmAudioOutputGuard {
 public:
     explicit ScopedPcmAudioOutputGuard(ports::IPcmAudioOutput* output) : prevOutput_(ports::tryPcmAudioOutput()) {
         external::shutdownPreview();
+        external::shutdownAudioCache();
         ports::setPcmAudioOutput(output);
+        external::startupAudioCache();
+        external::startupPreview();
     }
 
     ~ScopedPcmAudioOutputGuard() {
         external::shutdownPreview();
+        external::shutdownAudioCache();
         ports::setPcmAudioOutput(prevOutput_);
+        external::startupAudioCache();
+        external::startupPreview();
     }
 
     ScopedPcmAudioOutputGuard(ScopedPcmAudioOutputGuard const&)            = delete;
@@ -269,6 +277,45 @@ TEST(PreviewAudioTest, ExternalPreviewSkipsOpenWithoutPortOrPlayableTracks) {
     external::shutdownPreview();
     EXPECT_EQ(fakeOutput.closeCount, 1);
     EXPECT_FALSE(fakeOutput.isOpen());
+}
+
+TEST(PreviewAudioTest, CacheRejectsUncachedRequestsUntilExplicitRestart) {
+    ScopedPcmAudioOutputGuard guard(nullptr);
+    constexpr char            path[] = "missing_cache_stub.ogg";
+    external::shutdownAudioCache();
+    auto rejected = external::getOrRequestAudioAsset(path);
+    ASSERT_TRUE(rejected && rejected->state == external::AudioLoadState::Failed);
+    std::weak_ptr<external::DecodedAudioAsset const> weak = rejected;
+    rejected.reset();
+    EXPECT_TRUE(weak.expired());
+
+    external::startupAudioCache();
+    auto const pending = external::getOrRequestAudioAsset(path);
+    ASSERT_TRUE(pending && pending->state == external::AudioLoadState::Pending);
+}
+
+TEST(PreviewAudioTest, PreviewRequiresExplicitRestartAfterShutdown) {
+    FakePcmAudioOutput        output;
+    ScopedPcmAudioOutputGuard guard(&output);
+    auto const                project = makePlayableProject();
+    auto                      update = [&] { external::updatePreview(project, 0.0L, true, false, false, 1.0f, false); };
+
+    update();
+    ASSERT_TRUE(output.isOpen());
+    external::shutdownPreview();
+    output.slots = 1;
+    update();
+    EXPECT_FALSE(output.isOpen());
+    EXPECT_EQ(output.openCount, 1);
+    EXPECT_EQ(output.submitCount, 0);
+    auto const pending = external::getOrRequestAudioAsset(project.audioTracks.front().clips.front().filePath);
+    ASSERT_TRUE(pending && pending->state == external::AudioLoadState::Pending);
+    external::startupPreview();
+    update();
+    EXPECT_TRUE(output.isOpen());
+    EXPECT_EQ(output.openCount, 2);
+    EXPECT_EQ(output.resetCount, 2);
+    EXPECT_EQ(output.submitCount, 1);
 }
 
 } // namespace

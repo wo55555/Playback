@@ -1,6 +1,7 @@
 #include "playback/exporting/ReplayExportService.h"
 
 #include "playback/exporting/ReplayExportDriver.h"
+#include "playback/keyframe/TimelapseTimelineEvaluator.h"
 
 #include <utility>
 
@@ -44,10 +45,20 @@ bool ReplayExportService::startExport(
     state::editing::model::EditorStateExt const& project,
     std::optional<std::string>                   cameraFallback
 ) {
+    if (isExportActive()) return false;
+    // Only a fixed interval suppresses game audio. A keyframed track overrides the preset's interval.
+    bool const gameAudio = settings.audio && (!settings.timelapse || keyframe::hasActiveTimelapseTrack(project));
+    if (gameAudio && (!mOptions.exportAvailable || !mDriver || !mDriver->isGameAudioCaptureAvailable())) {
+        mCoordinator.fail(ExportError::CaptureUnavailable, "Game audio capture is unavailable for this export");
+        return false;
+    }
     if (!mOptions.exportAvailable || !mDriver) return false;
     // The coordinator treats a PNG sequence as always available, so a platform that cannot write one (or any other
     // format its probe rejects) is stopped here, before the driver installs its clock or pauses the replay.
-    if (!isExportFormatAvailable(exportFormatForContainer(settings.container))) return false;
+    if (!isExportFormatAvailable(exportFormatForContainer(settings.container))) {
+        if (gameAudio) mCoordinator.fail(ExportError::CaptureUnavailable, "The selected export format is unavailable");
+        return false;
+    }
     return mDriver->start(std::move(settings), project, std::move(cameraFallback));
 }
 

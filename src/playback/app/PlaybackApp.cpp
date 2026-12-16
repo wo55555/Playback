@@ -120,6 +120,11 @@ void registerPlatformPorts(platform::PlatformBundle const& bundle) {
     }
 }
 
+void unbindEditorCallbacks() {
+    editor::setThumbnailCaptureProviderSink({});
+    editor::bindEditorApp(nullptr, nullptr, nullptr, nullptr, nullptr);
+}
+
 void unregisterPlatformPorts(platform::PlatformBundle const& bundle) {
     ports::unregisterPortIfOwner(bundle.packetCodec.get(), &ports::tryPacketCodec, &ports::setPacketCodec);
     ports::unregisterPortIfOwner(
@@ -155,10 +160,8 @@ PlaybackApp::PlaybackApp(Playback& owner, platform::PlatformBundle platformBundl
 PlaybackApp::~PlaybackApp() {
     if (mShutDown) return;
 
-    editor::setThumbnailCaptureProviderSink({});
+    unbindEditorCallbacks();
     visuals::setReplaySolidSkySupportProbe(nullptr);
-
-    editor::bindEditorApp(nullptr, nullptr, nullptr, nullptr, nullptr);
 
     // CRITICAL Windows exit-safety:
     // During normal disable()/unhook(), mEditorRuntime is explicitly detached before mPlatformBundle ports are
@@ -172,11 +175,9 @@ PlaybackApp::~PlaybackApp() {
         (void)mPlatformBundle.recordingHost.release();
         (void)mReplaySessionAdapter.release();
     } else {
-        mEditorRuntime.detach(false);
+        detachEditorRuntime();
         mPlatformBundle.recordingHost.reset();
-        mReplaySessionAdapter.reset();
-        audio::external::shutdownPreview();
-        audio::external::shutdownAudioCache();
+        if (mPlatformBundle.gameAudioGainStage) mPlatformBundle.gameAudioGainStage->reset();
     }
 
     unregisterPlatformPorts(mPlatformBundle);
@@ -226,8 +227,8 @@ bool PlaybackApp::hook() {
     if (!editor::graphics::hookSeekFreeze(true)) {
         ports::logWarn("Unable to install the seek freeze hook; seeks will show catch-up frames");
     }
-    if (audio::hooks::install()) {
-        (void)audio::exportcap::install();
+    if (!audio::hooks::install() || !audio::exportcap::install()) {
+        ports::logWarn("Unable to install FMOD game audio capture; game audio export is disabled");
     }
     if (!audio::hookMemorySounds(true)) {
         ports::logWarn(
@@ -385,11 +386,6 @@ bool PlaybackApp::unhook() {
         return false;
     }
 
-    audio::external::shutdownPreview();
-    audio::external::shutdownAudioCache();
-    (void)audio::hookMemorySounds(false);
-    audio::exportcap::uninstall();
-    audio::hooks::uninstall();
     if (!editor::graphics::hookSeekFreeze(false)) {
         ports::logWarn("Unable to remove the seek freeze hook during shutdown");
     }
@@ -399,13 +395,20 @@ bool PlaybackApp::unhook() {
     screen::hookRecordControls(false);
     screen::hookMainMenu(false);
     mEventListeners.clear();
+    unbindEditorCallbacks();
+    if (mReplaySessionAdapter) mReplaySessionAdapter->resetExport();
+    if (recordingHost) recordingHost->prepareForDisable();
+    detachEditorRuntime();
+    if (mPlatformBundle.gameAudioGainStage) mPlatformBundle.gameAudioGainStage->reset();
+    (void)audio::hookMemorySounds(false);
+    audio::exportcap::uninstall();
+    audio::hooks::uninstall();
     mLevelId.clear();
     mMode.store(PlaybackMode::Unknown);
     mCameraRenderInstalled = false;
     mGuiScaleInstalled     = false;
     mRuntimeInstalled      = false;
-    detachEditorRuntime();
-    mActiveRuntime = false;
+    mActiveRuntime         = false;
     return true;
 }
 
@@ -470,8 +473,9 @@ void PlaybackApp::attachEditorRuntime() {
 }
 
 void PlaybackApp::detachEditorRuntime() {
-    editor::setThumbnailCaptureProviderSink({});
-    editor::bindEditorApp(nullptr, nullptr, nullptr, nullptr, nullptr);
+    // Join decoder work while the registered platform ports and session are still alive.
+    audio::external::shutdownPreview();
+    audio::external::shutdownAudioCache();
     mEditorRuntime.detach(false);
     // Destroy session adapter after mEditorRuntime.detach() because EditorController holds a reference to it.
     mReplaySessionAdapter.reset();
@@ -539,6 +543,8 @@ bool PlaybackApp::load() {
 bool PlaybackApp::enable() {
     mShutDown = false;
     registerPlatformPorts(mPlatformBundle);
+    audio::external::startupAudioCache();
+    audio::external::startupPreview();
     ports::logDebug("Recording replays for Minecraft {}", core::format::PlaybackMeta::currentGameVersion());
     logStartupDiagnostics();
     if (mPlatformBundle.recordingHost) {
@@ -548,14 +554,18 @@ bool PlaybackApp::enable() {
         if (auto* vm = mEditorRuntime.recordingViewModel()) {
             vm->setSession(nullptr);
         }
+        if (mPlatformBundle.recordingHost) mPlatformBundle.recordingHost->prepareForDisable();
+        unbindEditorCallbacks();
+        detachEditorRuntime();
         ports::logError("Playback cannot enable because its required runtime hooks are unavailable");
         return false;
     }
     attachEditorRuntime();
     // Creating a probe DXGI factory is invalid while load() holds the loader lock.
     if (!editor::hookReplayUI(true)) {
-        detachEditorRuntime();
-        mActiveRuntime = false;
+        unbindEditorCallbacks();
+        mEditorRuntime.detach(false);
+        mReplaySessionAdapter.reset();
         ports::logError("Replay UI hooks are unavailable; replay support will continue without them");
     }
     return true;
@@ -570,7 +580,6 @@ bool PlaybackApp::disable() {
     }
 
     exporting::applyExportEcoMode(false);
-    if (mPlatformBundle.recordingHost) mPlatformBundle.recordingHost->prepareForDisable();
     if (!unhook()) {
         ports::logError("Playback cannot disable because its runtime hooks could not be removed safely");
         return false;
@@ -579,9 +588,6 @@ bool PlaybackApp::disable() {
     // Reverse-order teardown: UI hooks and editor runtime were detached in unhook().
     // Keep mPlatformBundle owned until ~PlaybackApp() so a subsequent disable() -> enable() cycle
     // can cleanly re-register the ports without recreating them.
-    detachEditorRuntime();
-    audio::external::shutdownPreview();
-    audio::external::shutdownAudioCache();
     unregisterPlatformPorts(mPlatformBundle);
     mActiveRuntime = false;
     mShutDown      = true;

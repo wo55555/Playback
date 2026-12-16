@@ -32,6 +32,7 @@ extern "C" {
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -58,6 +59,8 @@ using audio::external::loadAudioFileSync;
 using audio::external::mixExternalAudioForExport;
 using audio::external::shutdownAudioCache;
 using audio::external::shutdownPreview;
+using audio::external::startupAudioCache;
+using audio::external::startupPreview;
 using audio::external::stopPreview;
 using audio::external::updatePreview;
 using exporting::AudioCodec;
@@ -103,11 +106,18 @@ private:
 
 class ScopedCoreTeardown {
 public:
-    ScopedCoreTeardown() { stopEncoderDetection(); }
+    ScopedCoreTeardown() {
+        stopEncoderDetection();
+        startupAudioCache();
+        startupPreview();
+    }
 
     ~ScopedCoreTeardown() {
         stopEncoderDetection();
+        shutdownPreview();
         shutdownAudioCache();
+        startupAudioCache();
+        startupPreview();
     }
 
     ScopedCoreTeardown(ScopedCoreTeardown const&)            = delete;
@@ -603,18 +613,45 @@ TEST(ProcessExportCoreTest, ExternalAudioCacheDecodesWavAndFfmpegPipeAndMixes) {
     EXPECT_GT(std::filesystem::file_size(mixedPath), std::uintmax_t{44});
 }
 
+class TestAudioDecoder final : public ports::IAudioFileDecoder {
+public:
+    std::optional<std::string>
+    decodeFile(std::filesystem::path const&, ports::DecodedPcmStream& stream, uint64_t) const override {
+        int const call = ++calls;
+        if (call == 1) {
+            exited.set_value_at_thread_exit();
+            entered.set_value();
+            if (release.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+                timedOut = true;
+                return "Decoder release timed out";
+            }
+        }
+        stream.sampleRate = 48000;
+        stream.channels   = 2;
+        stream.pcmInterleaved.assign(96000, call == 1 ? 0.25f : 0.5f);
+        return std::nullopt;
+    }
+
+    mutable std::atomic<int>   calls{0};
+    mutable std::atomic<bool>  timedOut{false};
+    mutable std::promise<void> entered;
+    mutable std::promise<void> exited;
+    std::shared_future<void>   release;
+};
+
 class ScopedPcmAudioOutputGuard {
 public:
     explicit ScopedPcmAudioOutputGuard(ports::IPcmAudioOutput* output) noexcept
     : mPrevious(ports::tryPcmAudioOutput()) {
         shutdownPreview();
         ports::setPcmAudioOutput(output);
+        startupPreview();
     }
 
     ~ScopedPcmAudioOutputGuard() {
         shutdownPreview();
         ports::setPcmAudioOutput(mPrevious);
-        shutdownAudioCache();
+        startupPreview();
     }
 
     ScopedPcmAudioOutputGuard(ScopedPcmAudioOutputGuard const&)            = delete;
@@ -724,6 +761,81 @@ bool waitForAudioAssetReady(std::string const& utf8Path, std::chrono::millisecon
     }
     auto const asset = getOrRequestAudioAsset(utf8Path);
     return asset && asset->state == AudioLoadState::Ready;
+}
+
+TEST(ProcessExportCoreTest, ConcurrentShutdownRejectsRequestsUntilBlockedWorkerHasExited) {
+    ScopedTempDir const    tempDir("external_audio_shutdown");
+    FakePlatformHost       host(tempDir.path());
+    ScopedFakePlatformHost hostGuard(host);
+    auto const             blockedFile = tempDir.child("blocked.ogg");
+    auto const             lateFile    = tempDir.child("late.ogg");
+    writeTextFile(blockedFile, "OggS dummy non-WAV bytes");
+    writeTextFile(lateFile, "OggS dummy non-WAV bytes");
+    auto const blockedPath = core::util::pathToUtf8(blockedFile);
+    auto const latePath    = core::util::pathToUtf8(lateFile);
+
+    TestAudioDecoder   decoder;
+    std::promise<void> release;
+    decoder.release = release.get_future().share();
+    ports::ScopedPortRegistration<ports::IAudioFileDecoder> const decoderGuard(
+        &decoder,
+        &ports::tryAudioFileDecoder,
+        &ports::setAudioFileDecoder
+    );
+    ScopedCoreTeardown teardown;
+    auto const         exited  = decoder.exited.get_future().share();
+    auto const         pending = getOrRequestAudioAsset(blockedPath);
+    ASSERT_TRUE(pending && pending->state == AudioLoadState::Pending);
+    ASSERT_EQ(decoder.entered.get_future().wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+    auto shutdown = [&] {
+        shutdownAudioCache();
+        return exited.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    };
+    auto rejectedUncached = [&] {
+        auto rejected = getOrRequestAudioAsset(latePath);
+        if (!rejected || rejected->state != AudioLoadState::Failed) return false;
+        std::weak_ptr<DecodedAudioAsset const> weak = rejected;
+        rejected.reset();
+        return weak.expired();
+    };
+    auto first = std::async(std::launch::async, shutdown);
+    auto late  = std::async(std::launch::async, [&] {
+        // Probe the existing key until admission closes, without queuing a second decode.
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        do {
+            auto const probe = getOrRequestAudioAsset(blockedPath);
+            if (probe && probe->state == AudioLoadState::Failed) return rejectedUncached();
+            std::this_thread::yield();
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    });
+    EXPECT_EQ(late.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    std::promise<void> secondStarted;
+    auto               second = std::async(std::launch::async, [&] {
+        secondStarted.set_value();
+        return shutdown();
+    });
+    secondStarted.get_future().wait();
+    EXPECT_EQ(second.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+    EXPECT_EQ(first.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    release.set_value();
+    EXPECT_TRUE(late.get());
+    EXPECT_TRUE(first.get());
+    EXPECT_TRUE(second.get());
+    EXPECT_FALSE(decoder.timedOut.load());
+    EXPECT_TRUE(rejectedUncached());
+    EXPECT_EQ(decoder.calls.load(), 1);
+
+    startupAudioCache();
+    auto const fresh = getOrRequestAudioAsset(blockedPath);
+    ASSERT_TRUE(fresh && fresh != pending && fresh->state == AudioLoadState::Pending);
+    ASSERT_TRUE(waitForAudioAssetReady(blockedPath, std::chrono::seconds(2)));
+    auto const ready = getOrRequestAudioAsset(blockedPath);
+    ASSERT_TRUE(ready && ready->frameCount() > 0);
+    EXPECT_FLOAT_EQ(ready->pcmInterleaved.front(), 0.5f);
+    ASSERT_TRUE(waitForAudioAssetReady(latePath, std::chrono::seconds(2)));
+    EXPECT_EQ(decoder.calls.load(), 3);
 }
 
 EditorStateExt makeExternalAudioPreviewProject(std::string const& wavUtf8Path, double clipDurationSeconds) {

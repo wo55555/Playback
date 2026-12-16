@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -41,6 +42,7 @@ enum class Phase : int {
     Capturing,  // export frames: PCM queued for the WAV
 };
 
+std::atomic<bool> gInstalled{false};
 std::atomic<bool> gArmed{false};
 std::atomic<bool> gOwnsOutput{false}; // output switched to NRT; game update/enable/device calls are held back
 std::atomic<int>  gPhase{int(Phase::Discarding)};
@@ -68,8 +70,30 @@ std::optional<std::array<uint8_t, 16>> gPendingDevice;
 // Sample ledger and downmixed PCM queue (timeline state guarded by gMutex; PCM queue self-guarded).
 core::exporting::ExportAudioLedger gLedger;
 
-WavWriter             gWav;
-std::filesystem::path gSidecar;
+WavWriter gWav;
+
+// Guarded by gMutex. A job remains pending even if FMOD disappears and releases the mixer gate.
+struct CaptureJob {
+    bool                                 mJobArmed{};
+    bool                                 mJobInterrupted{};
+    bool                                 mJobWriteFailed{};
+    std::string                          mJobError;
+    uint64_t                             mJobFramesWritten{};
+    std::filesystem::path                mJobSidecarPath;
+    exporting::AudioExportCaptureOutcome mLastOutcome;
+    uint64_t                             mSystemGeneration{};
+
+    void interrupt(char const* reason) {
+        mJobInterrupted = true;
+        if (mJobError.empty()) mJobError = reason;
+    }
+
+    void writeFailed(char const* reason) {
+        mJobWriteFailed = true;
+        if (mJobError.empty()) mJobError = reason;
+    }
+};
+CaptureJob gJob;
 
 // Counters for the summary lines. Window counters reset after each summary line.
 std::atomic<int64_t> gInch1{0}, gInch2{0}, gInch6{0}, gInch8{0}, gInchOther{0};
@@ -197,8 +221,9 @@ void logWindowLocked(char const* tag) {
 // One bare System::update on this thread: under NRT it mixes one block through the capture DSP.
 void mixOneBlockLocked() {
     tDriving = true;
-    gOrigUpdate(gSystem);
+    int const result = gOrigUpdate(gSystem);
     tDriving = false;
+    if (result != FMOD_OK) gJob.interrupt("FMOD System::update failed during audio capture");
 }
 
 void releaseDspLocked() {
@@ -215,7 +240,7 @@ void releaseDspLocked() {
 // Put the game's output and driver back (setOutput restarts on driver 0, so the driver is set after), then replay
 // the enable/device calls the game made in the meantime.
 void restoreOutputLocked() {
-    if (!gOwnsOutput.exchange(false)) return;
+    if (!gOwnsOutput.load()) return;
     int output = -1, driver = -1;
     gApi->getOutput(gSystem, &output);
     int setOutputResult = 0, setDriverResult = 0;
@@ -239,6 +264,7 @@ void restoreOutputLocked() {
     std::optional<std::array<uint8_t, 16>> device;
     {
         std::lock_guard plock(gPendingMutex);
+        gOwnsOutput = false;
         enable = std::exchange(gPendingEnable, std::nullopt);
         device = std::exchange(gPendingDevice, std::nullopt);
     }
@@ -252,17 +278,28 @@ void restoreOutputLocked() {
     }
 }
 
-void disarmLocked(char const* why) {
-    ports::logWarn("Export audio capture: {}; audio export disabled", why);
-    releaseDspLocked();
-    restoreOutputLocked();
+void forgetReplacedSystemLocked() {
+    // The old handles are invalid, including the DSP. Never restore them on the replacement system.
+    if (gJob.mJobArmed) gJob.interrupt("FMOD system replaced during audio capture");
+    gOwnsOutput = false;
+    gDsp = gMaster = gSystem = gSoundSystem = nullptr;
+    gCapturing                              = false;
+    gPhase                                  = int(Phase::Discarding);
     gArmed = false;
     hooks::setGateUpdateFloat(false);
 }
 
-bool attachDspLocked() {
+bool systemStillLiveLocked() {
+    auto const current = hooks::currentSystemSnapshot();
+    if (gSystem && current.system == gSystem && current.generation == gJob.mSystemGeneration) return true;
+    forgetReplacedSystemLocked();
+    return false;
+}
+
+char const* attachDspLocked() {
     void* master = nullptr;
-    if (gApi->getMasterChannelGroup(gSystem, &master) != 0 || !master) return false;
+    if (gApi->getMasterChannelGroup(gSystem, &master) != FMOD_OK || !master)
+        return "FMOD master channel group unavailable";
     gMaster = master;
 
     FMOD_DSP_DESCRIPTION desc = {};
@@ -274,11 +311,14 @@ bool attachDspLocked() {
     desc.shouldiprocess   = reinterpret_cast<void*>(&captureShouldProcess);
 
     void* dsp = nullptr;
-    if (gApi->createDSP(gSystem, &desc, &dsp) != 0 || !dsp) return false;
+    if (gApi->createDSP(gSystem, &desc, &dsp) != FMOD_OK || !dsp) {
+        if (dsp) gApi->dspRelease(dsp);
+        return "FMOD capture DSP creation failed";
+    }
     gPhase = int(Phase::Discarding);
     if (gApi->groupAddDSP(master, FMOD_CHANNELCONTROL_DSP_TAIL, dsp) != 0) {
         gApi->dspRelease(dsp);
-        return false;
+        return "FMOD capture DSP attachment failed";
     }
     gDsp       = dsp;
     gCapturing = true;
@@ -286,7 +326,7 @@ bool attachDspLocked() {
     if (gApi->groupGetDSPIndex) gApi->groupGetDSPIndex(master, dsp, &index);
     if (gApi->groupGetNumDSPs) gApi->groupGetNumDSPs(master, &count);
     ports::logInfo("Export audio capture: DSP attached to master TAIL dspIndex={} numDSPs={}", index, count);
-    return true;
+    return nullptr;
 }
 
 // Move exactly `need` samples into the WAV: drop owed samples first, then copy, pad any shortfall.
@@ -306,27 +346,73 @@ void writeSamplesLocked(int64_t need) {
     }
 }
 
-bool openWavLocked() {
-    if (gSidecar.empty()) return false;
-    gWavOk = gWav.open(gSidecar, gLedger.isStereo() ? uint16_t{2} : uint16_t{1});
-    if (!gWavOk) ports::logWarn("Export audio capture: unable to open sidecar WAV {}", gSidecar.string());
-    return gWavOk;
+void checkFrameWriteLocked() {
+    if (!gWav.isOpen() || gWav.samplesPerChannel() != static_cast<uint64_t>(gLedger.writtenSamples())) {
+        gJob.writeFailed("Failed to write an audio frame to the sidecar WAV");
+        return;
+    }
+    ++gJob.mJobFramesWritten;
 }
 
-void padTailLocked() {
-    if (gCapturing && gWavOk) {
-        if (uint64_t const target = gLedger.tailPadTarget(); target > 0) gWav.padTo(target);
+// WavWriter counts attempted writes. Verify the bytes and backfilled RIFF sizes after close as well.
+void validateWavLocked() {
+    auto const samples = static_cast<uint64_t>(gLedger.idealSamples(gLedger.acceptedFrames()));
+    auto const stride  = gWav.channels() * sizeof(float);
+    if (gJob.mJobFramesWritten != static_cast<uint64_t>(gLedger.acceptedFrames()) || gWav.samplesPerChannel() != samples
+        || (gLedger.acceptedFrames() && !samples)) {
+        return gJob.writeFailed("Incomplete audio frame data in sidecar WAV");
     }
+    if (samples > (UINT32_MAX - 36) / stride) return gJob.writeFailed("Sidecar WAV exceeds RIFF size limit");
+    auto const      bytes = samples * stride;
+    std::error_code ec;
+    auto const      size = std::filesystem::file_size(gJob.mJobSidecarPath, ec);
+    if (ec) return gJob.writeFailed("Sidecar WAV missing or inaccessible after capture");
+    if (size != 44 + bytes) return gJob.writeFailed("Sidecar WAV size does not match captured audio");
+    std::ifstream        file(gJob.mJobSidecarPath, std::ios::binary);
+    std::array<char, 44> header{};
+    auto const           word = [&](size_t offset) {
+        uint32_t value{};
+        std::memcpy(&value, header.data() + offset, sizeof(value));
+        return value;
+    };
+    if (!file.read(header.data(), header.size()) || std::memcmp(header.data(), "RIFF", 4)
+        || std::memcmp(header.data() + 8, "WAVEfmt ", 8) || std::memcmp(header.data() + 36, "data", 4)
+        || word(4) != 36 + bytes || word(16) != 16 || word(20) != (3u | (uint32_t(gWav.channels()) << 16))
+        || word(24) != WavWriter::SampleRate || word(28) != WavWriter::SampleRate * stride
+        || word(32) != (stride | (uint32_t(WavWriter::BitsPerSample) << 16)) || word(40) != bytes) {
+        gJob.writeFailed("Invalid or unfinished sidecar WAV header");
+    }
+}
+
+void finalizeLocked() {
+    if (!gJob.mJobArmed) return;
+    if (!systemStillLiveLocked() || !gCapturing || !gDsp) gJob.interrupt("Capture DSP lost before finalization");
+    if (!gWav.isOpen()) gJob.writeFailed("Sidecar WAV closed before finalization");
+    if (uint64_t const target = gLedger.tailPadTarget(); target > 0) gWav.padTo(target);
+    gWav.finalize();
+    gWavOk = false;
+    validateWavLocked();
+    gJob.mJobArmed    = false;
+    gJob.mLastOutcome = {!gJob.mJobInterrupted && !gJob.mJobWriteFailed, gJob.mJobSidecarPath, gJob.mJobError};
+}
+
+bool hasRequiredApi(CApi const& api) noexcept {
+    return api.getOutput && api.setOutput && api.getDriver && api.setDriver && api.getMasterChannelGroup
+        && api.createDSP && api.groupAddDSP && api.groupStop && api.groupRemoveDSP && api.dspRelease;
 }
 
 } // namespace
 
+bool isAvailable() noexcept {
+    return gInstalled.load() && hasRequiredApi(hooks::fmodApi()) && hooks::origUpdateFn() && hooks::origUpdateFloatFn();
+}
+
 bool install() {
+    gInstalled       = false;
     gApi             = &hooks::fmodApi();
     gOrigUpdateFloat = hooks::origUpdateFloatFn();
     gOrigUpdate      = hooks::origUpdateFn();
-    if (!gApi->getOutput || !gApi->setOutput || !gApi->getDriver || !gApi->setDriver || !gApi->getMasterChannelGroup
-        || !gApi->createDSP || !gApi->groupAddDSP || !gApi->groupStop || !gApi->groupRemoveDSP || !gApi->dspRelease) {
+    if (!hasRequiredApi(*gApi) || !gOrigUpdate || !gOrigUpdateFloat) {
         ports::logWarn("Export audio capture: required FMOD symbols are unavailable; audio export disabled");
         gApi = nullptr;
         return false;
@@ -337,18 +423,16 @@ bool install() {
     policy.onSystemReady    = [](void* system) {
         if (!gArmed.load()) return;
         std::lock_guard lock(gMutex);
-        if (system == gSystem) return;
-        // A fresh system means the old one (and our DSP) is gone; nothing to restore on it.
-        gOwnsOutput = false;
-        gDsp        = nullptr;
-        gCapturing  = false;
-        gArmed      = false;
-        hooks::setGateUpdateFloat(false);
+        // A synchronous re-init inside a driven update is detected by the caller's generation check.
+        if (!gArmed.load() || tDriving) return;
+        if (system == gSystem && hooks::currentSystemSnapshot().generation == gJob.mSystemGeneration) return;
+        forgetReplacedSystemLocked();
         ports::logWarn("Export audio capture: FMOD system re-initialised during export; audio export disabled");
     };
     policy.deferEnable = [](bool enable) {
         if (!gOwnsOutput.load()) return false;
         std::lock_guard plock(gPendingMutex);
+        if (!gOwnsOutput.load()) return false;
         gPendingEnable = enable;
         return true;
     };
@@ -357,25 +441,56 @@ bool install() {
         std::array<uint8_t, 16> id{};
         std::memcpy(id.data(), deviceId, id.size());
         std::lock_guard plock(gPendingMutex);
+        if (!gOwnsOutput.load()) return false;
         gPendingDevice = id;
         return true;
     };
     policy.skipStreamPauseWait = [] { return gOwnsOutput.load(); };
     hooks::setPolicy(std::move(policy));
+    gInstalled = true;
     return true;
 }
 
 void uninstall() {
+    gInstalled = false;
     exportEnd();
     hooks::setPolicy({});
 }
 
-void exportBegin(exporting::ExportSettings const& settings) {
-    if (!gApi) return;
+exporting::AudioExportBeginResult exportBegin(exporting::ExportSettings const& settings) {
     std::lock_guard lock(gMutex);
+    if (gArmed.load() || gJob.mJobArmed) return {false, "An audio capture job is already active"};
+    gJob            = {};
+    auto const fail = [](char const* reason) -> exporting::AudioExportBeginResult {
+        if (gSystem) systemStillLiveLocked();
+        releaseDspLocked();
+        restoreOutputLocked();
+        hooks::setGateUpdateFloat(false);
+        if (gWav.isOpen()) {
+            gWav.finalize();
+            std::error_code ec;
+            std::filesystem::remove(gJob.mJobSidecarPath, ec);
+            if (ec) ports::logWarn("Export audio capture: failed to remove incomplete WAV: {}", ec.message());
+        }
+        gWavOk  = false;
+        gSystem = gSoundSystem = gMaster = nullptr;
+        gJob.mJobSidecarPath.clear();
+        gJob.mLastOutcome = {false, {}, reason};
+        ports::logWarn("Export audio capture: {}", reason);
+        return {false, reason};
+    };
+    gOrigUpdate      = hooks::origUpdateFn();
+    gOrigUpdateFloat = hooks::origUpdateFloatFn();
+    if (!gOrigUpdate) return fail("FMOD System::update hook unavailable");
+    if (!gOrigUpdateFloat) return fail("SoundSystemFMOD::update(float) hook unavailable");
+    if (!isAvailable()) return fail("FMOD audio capture is not installed or required API symbols are missing");
+    auto const snapshot    = hooks::currentSystemSnapshot();
+    gSystem                = snapshot.system;
+    gJob.mSystemGeneration = snapshot.generation;
+    gSoundSystem           = hooks::currentSoundSystem();
+    if (!gSystem) return fail("No live FMOD system");
+    if (!gSoundSystem) return fail("No live SoundSystemFMOD instance");
     gLedger.reset(settings.frameRate.numerator, settings.frameRate.denominator, settings.audioStereo);
-    gSidecar     = settings.outputDirectory / exporting::utf8Path(exporting::audioCaptureFileName(settings));
-    gWavOk       = false;
     gSavedOutput = -1;
     gSavedDriver = -1;
     {
@@ -384,50 +499,49 @@ void exportBegin(exporting::ExportSettings const& settings) {
         gPendingDevice.reset();
     }
     resetCounters();
-    openWavLocked();
-    gArmed = true;
+    try {
+        gJob.mJobSidecarPath =
+            settings.outputDirectory / exporting::utf8Path(exporting::audioCaptureFileName(settings));
+        gWavOk = gWav.open(gJob.mJobSidecarPath, gLedger.isStereo() ? uint16_t{2} : uint16_t{1});
+    } catch (std::filesystem::filesystem_error const&) {
+        return fail("Invalid or inaccessible audio sidecar WAV path");
+    }
+    if (!gWavOk) return fail("Unable to create the audio sidecar WAV");
+    if (!systemStillLiveLocked()) return fail("FMOD system replaced while opening the audio sidecar WAV");
     // Swallow the game's own SoundSystemFMOD::update(float) so replayed sounds stay paused during the seek; the export
     // calls it once per accepted frame instead.
     hooks::setGateUpdateFloat(true);
-    gSoundSystem = hooks::currentSoundSystem();
-    gSystem      = hooks::currentSystem();
-    if (!gSoundSystem || !gSystem) {
-        disarmLocked("no live FMOD system");
-        gWav.finalize();
-        return;
-    }
-
-    gApi->getOutput(gSystem, &gSavedOutput);
-    gApi->getDriver(gSystem, &gSavedDriver);
+    if (gApi->getOutput(gSystem, &gSavedOutput) != FMOD_OK || gSavedOutput < 0)
+        return fail("Unable to save the current FMOD output");
+    if (gApi->getDriver(gSystem, &gSavedDriver) != FMOD_OK || gSavedDriver < 0)
+        return fail("Unable to save the current FMOD driver");
     gOwnsOutput      = true; // defer enable/device changes from here on
     int const result = gApi->setOutput(gSystem, FMOD_OUTPUTTYPE_NOSOUND_NRT);
     int       output = -1;
-    gApi->getOutput(gSystem, &output);
-    if (result != 0 || output != FMOD_OUTPUTTYPE_NOSOUND_NRT) {
+    if (result != FMOD_OK || gApi->getOutput(gSystem, &output) != FMOD_OK || output != FMOD_OUTPUTTYPE_NOSOUND_NRT) {
         ports::logWarn("Export audio capture: setOutput(NOSOUND_NRT) result={} output={}", result, output);
-        disarmLocked("unable to switch FMOD to non-real-time output");
-        gWav.finalize();
-        return;
+        return fail("Unable to switch FMOD to NOSOUND_NRT output");
     }
-    if (!attachDspLocked()) {
-        disarmLocked("unable to attach the capture DSP");
-        gWav.finalize();
-        return;
-    }
+    if (!systemStillLiveLocked()) return fail("FMOD system replaced while switching output");
+    if (auto const* reason = attachDspLocked()) return fail(reason);
+    gArmed = true;
+    if (!systemStillLiveLocked()) return fail("FMOD system replaced while attaching capture DSP");
+    gJob.mJobArmed = true;
     ports::logInfo(
-        "Export audio capture: armed (NRT), savedOutput={} savedDriver={} sidecar={} channels={} fps={}/{}",
+        "Export audio capture: armed (NRT), savedOutput={} savedDriver={} channels={} fps={}/{}",
         gSavedOutput,
         gSavedDriver,
-        gSidecar.string(),
         gLedger.isStereo() ? 2 : 1,
         gLedger.frameNum(),
         gLedger.frameDen()
     );
+    return {true, {}};
 }
 
 void exportEnd() {
-    bool const      wasArmed = gArmed.exchange(false);
     std::lock_guard lock(gMutex);
+    bool const      wasArmed = gArmed.exchange(false);
+    if (!wasArmed && !gJob.mJobArmed) return;
     if (wasArmed) {
         logWindowLocked("frames");
         ports::logInfo(
@@ -444,13 +558,13 @@ void exportEnd() {
             toDb(gTotalPeak)
         );
     }
-    padTailLocked();
+    finalizeLocked();
+    if (gSystem) systemStillLiveLocked();
     // Kill the export-timeline sounds so they do not resume on the real output.
     if (gCapturing && gMaster && gApi) gApi->groupStop(gMaster);
     releaseDspLocked();
     if (gApi) restoreOutputLocked();
     hooks::setGateUpdateFloat(false);
-    gWav.finalize();
     gSystem      = nullptr;
     gSoundSystem = nullptr;
     gMaster      = nullptr;
@@ -460,7 +574,11 @@ void exportEnd() {
 void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
     if (!gArmed.load()) return;
     std::lock_guard lock(gMutex);
-    if (!gSoundSystem || !gCapturing) return;
+    if (!gJob.mJobArmed || !gArmed.load() || !systemStillLiveLocked()) return;
+    if (!gSoundSystem || !gCapturing || !gDsp || !gMaster) {
+        gJob.interrupt("FMOD capture DSP or sound system lost during export");
+        return;
+    }
 
     auto const transition = gLedger.beginFrame(frameIndex, hardCut);
     if (transition == core::exporting::AudioFrameTransition::DuplicateIgnored) return;
@@ -469,7 +587,10 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
         // the ledger at zero.
         gApi->groupStop(gMaster);
         gPhase = int(Phase::Discarding);
-        for (int i = 0; i < FirstFrameFlushUpdates; ++i) mixOneBlockLocked();
+        for (int i = 0; i < FirstFrameFlushUpdates; ++i) {
+            mixOneBlockLocked();
+            if (!systemStillLiveLocked()) return;
+        }
         gLedger.resetTimelineAfterFirstFrameFlush();
         gPhase = int(Phase::Capturing);
         ports::logInfo("Export audio capture: first frame accepted, seek sounds stopped");
@@ -477,7 +598,10 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
         // Cut boundary between non-contiguous clips: stop sounds spawned during the cut seek and flush the stop ramp.
         gApi->groupStop(gMaster);
         gPhase = int(Phase::Discarding);
-        for (int i = 0; i < FirstFrameFlushUpdates; ++i) mixOneBlockLocked();
+        for (int i = 0; i < FirstFrameFlushUpdates; ++i) {
+            mixOneBlockLocked();
+            if (!systemStillLiveLocked()) return;
+        }
         gLedger.clearQueuedPcm();
         gLedger.resetPadDebt();
         gPhase = int(Phase::Capturing);
@@ -495,6 +619,7 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
         gOrigUpdateFloat(gSoundSystem, gLedger.frameDurationSeconds());
         tDriving = false;
     }
+    if (!systemStillLiveLocked()) return;
     double const ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++gWin.updates;
     gWin.updMsSum += ms;
@@ -512,6 +637,7 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
         if (uint64_t const padTarget = gLedger.consumeMutedFrame(need); gWavOk && padTarget > 0) {
             gWav.padTo(padTarget);
         }
+        checkFrameWriteLocked();
         gPhase = int(Phase::Capturing);
         if (gLedger.acceptedFrames() % SummaryEvery == 0) logWindowLocked("frames");
         return;
@@ -523,12 +649,14 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
     while (gLedger.needsMoreSamples(need) && mixes < maxMixes) {
         int64_t const before = gBlocks.load();
         mixOneBlockLocked();
+        if (!systemStillLiveLocked()) return;
         ++mixes;
         if (gBlocks.load() == before) break; // the DSP did not run: output not started or suspended
     }
     gWin.mixUpdates  += mixes;
     gTotalMixUpdates += mixes;
     if (gLedger.needsMoreSamples(need)) {
+        gJob.interrupt("FMOD capture DSP stopped supplying audio samples during export");
         ++gWin.stalledFrames;
         if (gTotalStalledFrames++ == 0)
             ports::logWarn(
@@ -537,23 +665,31 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
             );
     }
     writeSamplesLocked(need);
+    checkFrameWriteLocked();
     gTotalPeak = std::max(gTotalPeak, gWin.peak);
     if (gLedger.acceptedFrames() % SummaryEvery == 0) logWindowLocked("frames");
 }
 
 void finalizeSidecar() {
     std::lock_guard lock(gMutex);
-    padTailLocked();
-    gWav.finalize();
+    finalizeLocked();
+}
+
+exporting::AudioExportCaptureOutcome captureOutcome() {
+    std::lock_guard lock(gMutex);
+    return gJob.mLastOutcome;
 }
 
 bool sessionActive() { return gArmed.load(); }
 
-bool capturing() { return gCapturing; }
+bool capturing() {
+    std::lock_guard lock(gMutex);
+    return gCapturing && gJob.mJobArmed;
+}
 
 std::filesystem::path sidecarPath() {
     std::lock_guard lock(gMutex);
-    return gSidecar;
+    return gJob.mJobSidecarPath;
 }
 
 } // namespace playback::audio::exportcap

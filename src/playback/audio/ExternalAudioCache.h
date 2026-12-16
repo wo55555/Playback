@@ -32,6 +32,9 @@ struct DecodedAudioAsset {
 
 void clearAudioCache();
 
+// Call after registering audio ports to allow requests again after shutdown.
+void startupAudioCache();
+
 void shutdownAudioCache();
 
 } // namespace playback::audio::external

@@ -16,6 +16,8 @@ void updatePreview(
 
 void stopPreview();
 
+void startupPreview();
+
 void shutdownPreview();
 
 } // namespace playback::audio::external

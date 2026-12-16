@@ -131,6 +131,7 @@ struct ServiceLog {
     int  clockHooks{};
     bool clockInstalled{false};
     bool idleGuardInstalled{true};
+    bool gameAudioAvailable{true};
     bool formatProbeResult{true};
     int  formatProbeCalls{};
     int  ticksBeforeClientUpdate{};
@@ -283,7 +284,12 @@ struct ServiceHarness {
             log.clockInstalled = enable;
             return true;
         };
-        port.exportBegin                 = [this](ExportSettings const&) { ++log.exportBegins; };
+        port.isGameAudioCaptureAvailable = [this] { return log.gameAudioAvailable; };
+        port.exportBegin                 = [this](ExportSettings const&) {
+            ++log.exportBegins;
+            return AudioExportBeginResult{true, {}};
+        };
+        port.captureOutcome = [] { return AudioExportCaptureOutcome{false, {}, "No game audio captured"}; };
         port.exportEnd                   = [this] { ++log.exportEnds; };
         port.takeOfflineReplayTickPacing = [] { return runtime::OfflineReplayTickPacing{}; };
         port.makeRenderBoundary          = [this](ports::IReplaySession& replay) {
@@ -350,6 +356,39 @@ ExportSettings makeSettings(ExportContainer container = ExportContainer::PngSequ
     settings.audio         = false;
     settings.externalAudio = false;
     return settings;
+}
+
+// A2-R3-08: the service rejects unavailable game audio before the driver starts work.
+TEST(ReplayExportServiceTest, RequestedGameAudioUnavailableReportsCaptureUnavailable) {
+    ServiceHarness harness;
+    harness.attachRenderer();
+    harness.log.gameAudioAvailable = false;
+    auto settings                  = makeSettings();
+    settings.audio                 = true;
+
+    EXPECT_FALSE(harness.service->startExport(settings, makeProject()));
+    auto const status = harness.service->exportStatus();
+    EXPECT_EQ(status.state, ExportState::Faulted);
+    EXPECT_EQ(status.error, ExportError::CaptureUnavailable);
+    EXPECT_FALSE(status.message.empty());
+    EXPECT_FALSE(harness.service->isExportActive());
+    EXPECT_EQ(harness.log.exportBegins, 0);
+    EXPECT_EQ(harness.log.exportEnds, 0);
+    EXPECT_EQ(harness.log.writerBuilds, 0);
+    EXPECT_EQ(harness.log.clockHooks, 0);
+    EXPECT_EQ(harness.session.setPausedCalls, 0);
+}
+
+TEST(ReplayExportServiceTest, FixedTimelapseBypassesUnavailableGameAudio) {
+    ServiceHarness harness;
+    harness.attachRenderer();
+    harness.log.gameAudioAvailable = false;
+    auto settings                  = makeSettings();
+    settings.audio                 = true;
+    settings.timelapse             = true;
+    ASSERT_TRUE(harness.service->startExport(settings, makeProject()));
+    EXPECT_EQ(harness.service->exportStatus().state, ExportState::Running);
+    EXPECT_EQ(harness.log.exportBegins, 0);
 }
 
 TEST(ReplayExportServiceTest, StartRejectedWhenFormatUnavailable) {

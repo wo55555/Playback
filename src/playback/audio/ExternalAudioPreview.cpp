@@ -51,13 +51,11 @@ class ExternalPreviewEngine {
 public:
     ExternalPreviewEngine() : mScratchPcm(kSamplesPerBuffer, 0) {}
 
-    ~ExternalPreviewEngine() {
+    ~ExternalPreviewEngine() { shutdown(); }
+
+    void startup() {
         std::lock_guard lock(mMutex);
-        if (auto* output = ports::tryPcmAudioOutput()) {
-            output->close();
-        }
-        mStreamAnchored  = false;
-        mNextWriteOutSec = 0.0;
+        mPreviewShutDown = false;
     }
 
     void update(
@@ -69,12 +67,12 @@ public:
         float                                        masterVolume,
         bool                                         masterMuted
     ) {
+        std::lock_guard lock(mMutex);
+        if (mPreviewShutDown) return;
         if (!playing || seeking || exporting || masterMuted || !hasPlayableExternalAudio(project.audioTracks)) {
-            stop();
+            stopLocked();
             return;
         }
-
-        std::lock_guard lock(mMutex);
 
         if (!ports::hasPcmAudioOutput()) {
             return;
@@ -121,20 +119,17 @@ public:
 
     void stop() {
         std::lock_guard lock(mMutex);
-        if (auto* output = ports::tryPcmAudioOutput()) {
-            if (output->isOpen() && (mStreamAnchored || output->inFlightCount() > 0)) {
-                output->reset();
-            }
-        }
-        mStreamAnchored  = false;
-        mNextWriteOutSec = 0.0;
+        if (!mPreviewShutDown) stopLocked();
     }
 
     void shutdown() {
         std::lock_guard lock(mMutex);
+        if (mPreviewShutDown) return;
+        mPreviewShutDown = true;
         if (auto* output = ports::tryPcmAudioOutput()) {
             output->close();
         }
+        mScratchPcm.clear();
         mMapping.reset();
         mCachedSpeedTrack     = {};
         mCachedTimelapseTrack = {};
@@ -144,6 +139,16 @@ public:
     }
 
 private:
+    void stopLocked() {
+        if (auto* output = ports::tryPcmAudioOutput()) {
+            if (output->isOpen() && (mStreamAnchored || output->inFlightCount() > 0)) {
+                output->reset();
+            }
+        }
+        mStreamAnchored  = false;
+        mNextWriteOutSec = 0.0;
+    }
+
     bool ensureMapping(state::editing::model::EditorStateExt const& project) {
         if (!mMapping || mCachedTotalTicks != project.totalTicks
             || !sameSpeedTrack(mCachedSpeedTrack, project.speedTrack)
@@ -231,6 +236,7 @@ private:
 
     std::mutex                                mMutex;
     std::vector<int16_t>                      mScratchPcm;
+    bool                                      mPreviewShutDown{false};
     bool                                      mStreamAnchored{false};
     double                                    mNextWriteOutSec{0.0};
     std::optional<keyframe::SpeedTimeMapping> mMapping;
@@ -259,6 +265,8 @@ void updatePreview(
 }
 
 void stopPreview() { previewEngine().stop(); }
+
+void startupPreview() { previewEngine().startup(); }
 
 void shutdownPreview() { previewEngine().shutdown(); }
 

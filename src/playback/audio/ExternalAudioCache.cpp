@@ -153,10 +153,28 @@ class AudioCacheManager {
 public:
     ~AudioCacheManager() { shutdown(); }
 
+    void startup() {
+        std::unique_lock lock(mMutex);
+        mShutdownCv.wait(lock, [this] { return !mShuttingDown; });
+        if (mLifecycleOpen) return;
+        mStopRequested = false;
+        mLifecycleOpen = true;
+    }
+
     std::shared_ptr<DecodedAudioAsset const> getOrRequest(std::string const& utf8Path) {
+        {
+            std::lock_guard lock(mMutex);
+            if (mShuttingDown || !mLifecycleOpen) {
+                return makeFailedAsset(utf8Path, "Audio cache is shut down");
+            }
+        }
+        // Keep filesystem queries outside the lock, then recheck before admitting work.
         CacheKey const key = buildCacheKey(utf8Path);
 
         std::lock_guard lock(mMutex);
+        if (mShuttingDown || !mLifecycleOpen) {
+            return makeFailedAsset(utf8Path, "Audio cache is shut down");
+        }
         if (auto it = mCache.find(key); it != mCache.end()) {
             return it->second;
         }
@@ -167,8 +185,7 @@ public:
         mCache.emplace(key, pending);
 
         if (!mWorker.joinable()) {
-            mStopRequested = false;
-            mWorker        = std::thread(&AudioCacheManager::workerLoop, this);
+            mWorker = std::thread(&AudioCacheManager::workerLoop, this);
         }
 
         mQueue.push_back(DecodeTask{key, utf8Path, mGeneration});
@@ -184,19 +201,28 @@ public:
     }
 
     void shutdown() {
-        std::thread threadToJoin;
-        {
-            std::lock_guard lock(mMutex);
-            mStopRequested = true;
-            ++mGeneration;
-            mQueue.clear();
-            mCache.clear();
-            threadToJoin = std::move(mWorker);
+        std::unique_lock lock(mMutex);
+        if (mShuttingDown) {
+            mShutdownCv.wait(lock, [this] { return !mShuttingDown; });
+            return;
         }
+        if (!mLifecycleOpen) return;
+
+        mShuttingDown  = true;
+        mLifecycleOpen = false;
+        mStopRequested = true;
+        mQueue.clear();
+        ++mGeneration;
         mCv.notify_all();
+        std::thread threadToJoin = std::move(mWorker);
+        lock.unlock();
         if (threadToJoin.joinable()) {
             threadToJoin.join();
         }
+        lock.lock();
+        mCache.clear();
+        mShuttingDown = false;
+        mShutdownCv.notify_all();
     }
 
 private:
@@ -225,11 +251,14 @@ private:
 
     std::mutex                                                                           mMutex;
     std::condition_variable                                                              mCv;
+    std::condition_variable                                                              mShutdownCv;
     std::unordered_map<CacheKey, std::shared_ptr<DecodedAudioAsset const>, CacheKeyHash> mCache;
     std::deque<DecodeTask>                                                               mQueue;
     std::thread                                                                          mWorker;
     uint64_t                                                                             mGeneration{0};
     bool                                                                                 mStopRequested{false};
+    bool                                                                                 mShuttingDown{false};
+    bool                                                                                 mLifecycleOpen{true};
 };
 
 AudioCacheManager& cacheManager() {
@@ -281,6 +310,8 @@ std::shared_ptr<DecodedAudioAsset const> getOrRequestAudioAsset(std::string cons
 }
 
 void clearAudioCache() { cacheManager().clear(); }
+
+void startupAudioCache() { cacheManager().startup(); }
 
 void shutdownAudioCache() { cacheManager().shutdown(); }
 

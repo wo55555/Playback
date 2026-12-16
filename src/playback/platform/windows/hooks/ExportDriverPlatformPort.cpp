@@ -21,7 +21,9 @@ ExportDriverPlatformPort makeWindowsExportDriverPlatformPort() {
 
     port.applyExportEcoMode = [](bool active) { applyExportEcoMode(active); };
 
-    port.exportBegin     = [](ExportSettings const& settings) { audio::exportcap::exportBegin(settings); };
+    port.isGameAudioCaptureAvailable = [] { return audio::exportcap::isAvailable(); };
+    port.exportBegin     = [](ExportSettings const& settings) { return audio::exportcap::exportBegin(settings); };
+    port.captureOutcome  = [] { return audio::exportcap::captureOutcome(); };
     port.finalizeSidecar = [] { audio::exportcap::finalizeSidecar(); };
     port.sidecarPath     = [] { return audio::exportcap::sidecarPath(); };
     port.exportEnd       = [] { audio::exportcap::exportEnd(); };

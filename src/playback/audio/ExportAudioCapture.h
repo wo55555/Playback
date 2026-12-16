@@ -1,11 +1,9 @@
 #pragma once
 
+#include "playback/exporting/ExportDriverPlatformPort.h"
+
 #include <cstdint>
 #include <filesystem>
-
-namespace playback::exporting {
-struct ExportSettings;
-}
 
 // Export-audio capture: takes over the game's FMOD system during export, drives the mixer from the frame ledger, and
 // captures the master-group mix to a sidecar WAV. Registers policy callbacks on playback::audio::hooks.
@@ -15,10 +13,11 @@ namespace playback::audio::exportcap {
 // symbols are missing (returns false and the whole audio path stays inert).
 bool install();
 void uninstall();
+[[nodiscard]] bool isAvailable() noexcept;
 
 // Arm the session at export start (before the timeline seek). Gates the game mixer and switches the FMOD output
 // to NOSOUND_NRT. endTick/frameRate come from the export plan.
-void exportBegin(exporting::ExportSettings const& settings);
+[[nodiscard]] exporting::AudioExportBeginResult exportBegin(exporting::ExportSettings const& settings);
 
 // Disarm and clean up. Idempotent; called on success, cancel, and failure alike.
 void exportEnd();
@@ -29,6 +28,7 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut = false, bool muteAudio =
 
 // Close the sidecar WAV after the video is fully written, so the muxer can consume it.
 void finalizeSidecar();
+[[nodiscard]] exporting::AudioExportCaptureOutcome captureOutcome();
 
 [[nodiscard]] bool                  sessionActive();
 [[nodiscard]] bool                  capturing(); // DSP attached and receiving PCM

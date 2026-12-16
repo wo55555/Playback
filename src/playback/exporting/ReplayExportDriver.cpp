@@ -132,12 +132,18 @@ void ReplayExportDriver::releaseExportTimingLease() {
     }
 }
 
+bool ReplayExportDriver::isGameAudioCaptureAvailable() const {
+    return mPlatform.exportBegin && (!mPlatform.isGameAudioCaptureAvailable || mPlatform.isGameAudioCaptureAvailable());
+}
+
 bool ReplayExportDriver::start(
     ExportSettings                               settings,
     state::editing::model::EditorStateExt const& project,
     std::optional<std::string>                   cameraFallback
 ) {
     if (isActive()) return false;
+    mGameAudioCaptureRequested = false;
+    mTemporaryAudioCapture.clear();
     if (!mPlatform.isIdleDetectionGuardInstalled || !mPlatform.isIdleDetectionGuardInstalled()) {
         mCoordinator.fail(
             ExportError::CaptureUnavailable,
@@ -191,9 +197,23 @@ bool ReplayExportDriver::start(
         fail(ExportError::InvalidSettings, "The export plan was not retained by the coordinator");
         return false;
     }
+    mGameAudioCaptureRequested = mPlan->settings.audio;
+    if (mGameAudioCaptureRequested) {
+        if (!isGameAudioCaptureAvailable()) {
+            fail(ExportError::CaptureUnavailable, "Game audio capture is unavailable for this export");
+            return false;
+        }
+        auto beginRes = mPlatform.exportBegin(mPlan->settings);
+        if (!beginRes.ok) {
+            fail(
+                ExportError::CaptureUnavailable,
+                beginRes.errorMessage.empty() ? "Unable to start game audio capture" : std::move(beginRes.errorMessage)
+            );
+            return false;
+        }
+        mGameAudioCaptureArmed = true;
+    }
     mExportAudioTracks = project.audioTracks;
-    if (mPlan->settings.audio && mPlatform.exportBegin) mPlatform.exportBegin(mPlan->settings);
-    visuals::setHudHiddenForExport(mPlan->settings.hideHud);
 
     bool const previousPaused = mReplay.isPaused();
     if (!mReplay.setPaused(true)) {
@@ -201,6 +221,7 @@ bool ReplayExportDriver::start(
         return false;
     }
     mPreviousPaused = previousPaused;
+    visuals::setHudHiddenForExport(mPlan->settings.hideHud);
 
     if (!mRenderBoundary->open(ExportCaptureCapacity, mPlan->settings, project, std::move(cameraFallback))) {
         auto const boundaryStatus = mRenderBoundary->status();
@@ -264,16 +285,37 @@ bool ReplayExportDriver::start(
     return true;
 }
 
-void ReplayExportDriver::finalizeAudio() {
-    if (mPlatform.finalizeSidecar) mPlatform.finalizeSidecar();
-    // capturing() is already false here: finish() runs exportEnd() before the Completed state is reached.
-    // Gate the mux on the sidecar having real audio data instead, which survives exportEnd().
-    if (!mPlan) return;
+bool ReplayExportDriver::finalizeAudio() {
+    if (!mPlan) {
+        fail(ExportError::InvalidSettings, "The export plan was lost before audio finalization");
+        return false;
+    }
 
-    auto const      sidecar = mPlatform.sidecarPath ? mPlatform.sidecarPath() : std::filesystem::path{};
-    std::error_code sidecarEc;
-    bool const      hasGameAudio =
-        mPlan->settings.audio && !sidecar.empty() && std::filesystem::file_size(sidecar, sidecarEc) > 44 && !sidecarEc;
+    // finish() has already disarmed capture. Validate this job's result before mixing any external tracks.
+    std::filesystem::path sidecar;
+    bool const            hasGameAudio = mGameAudioCaptureRequested;
+    if (hasGameAudio) {
+        if (mPlatform.finalizeSidecar) mPlatform.finalizeSidecar();
+        AudioExportCaptureOutcome outcome;
+        if (mPlatform.captureOutcome) {
+            outcome = mPlatform.captureOutcome();
+        } else if (mPlatform.sidecarPath) {
+            outcome.sidecarPath = mPlatform.sidecarPath();
+            outcome.ok          = true;
+        }
+        sidecar = std::move(outcome.sidecarPath);
+        if (!sidecar.empty()) mTemporaryAudioCapture = sidecar;
+        std::error_code ec;
+        // An empty PCM WAV still has its 44-byte header.
+        if (!outcome.ok || sidecar.empty() || std::filesystem::file_size(sidecar, ec) <= 44 || ec) {
+            fail(
+                ExportError::CaptureUnavailable,
+                outcome.errorMessage.empty() ? "Game audio capture failed or produced no audio"
+                                             : std::move(outcome.errorMessage)
+            );
+            return false;
+        }
+    }
     bool const hasExternalAudio =
         mPlan->settings.externalAudio && playback::audio::external::hasPlayableExternalAudio(mExportAudioTracks);
 
@@ -324,7 +366,13 @@ void ReplayExportDriver::finalizeAudio() {
     }
     // The capture of a muxed export is temporary; it only stays when muxing it failed, and the mux has
     // logged its path then.
-    if (!(muxFailed && finalAudioWav == sidecar)) discardMuxedAudioCapture();
+    if (muxFailed && finalAudioWav == sidecar) mTemporaryAudioCapture.clear();
+    else discardMuxedAudioCapture();
+    if (muxFailed && hasGameAudio) {
+        fail(ExportError::CaptureUnavailable, "Unable to mux the captured game audio into the video");
+        return false;
+    }
+    return true;
 }
 
 void ReplayExportDriver::tick() try {
@@ -355,7 +403,7 @@ void ReplayExportDriver::tick() try {
                 }
             }
             // The video file is final at this point; close the sidecar WAV and mux audio into the MP4 if applicable.
-            finalizeAudio();
+            if (!finalizeAudio()) return;
             auto const finalBytes = mPlan ? measureExportedVideoBytes(mPlan->outputPath, mPlan->settings.format) : 0;
             auto const finalElapsed =
                 std::chrono::duration<double>(mPauseClock.activeElapsed(std::chrono::steady_clock::now())).count();
@@ -515,6 +563,8 @@ void ReplayExportDriver::reset() {
     mCoordinator.reset();
     updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
     mPlan.reset();
+    mGameAudioCaptureRequested = false;
+    mTemporaryAudioCapture.clear();
     mExportAudioTracks.clear();
     mStartedEncoderName.clear();
     mReadyFrames.clear();
@@ -684,19 +734,29 @@ void ReplayExportDriver::finish() {
 
 void ReplayExportDriver::fail(ExportError error, std::string message) {
     ports::logError("Video export failed at frame {}: {}", mNextFrameIndex, message);
-    closeCapture(true);
+    // Audio can reject a job before the replay or renderer has been touched, or after both were restored.
+    if (mPreviousPaused) closeCapture(true);
+    else releaseExportTimingLease();
     mCoordinator.fail(error, std::move(message));
     restoreReplayState();
+    // The writer has already completed when audio finalization fails; there is no cancellation left to poll.
+    if (mPhase == Phase::Finalizing) {
+        mExportAudioTracks.clear();
+        discardMuxedAudioCapture();
+        updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
+        mPhase = Phase::Faulted;
+        return;
+    }
     mPhase = Phase::Cancelling;
 }
 
 void ReplayExportDriver::discardMuxedAudioCapture() {
     // Runs after restoreReplayState(), whose exportEnd() has closed the capture file.
-    if (!mPlan || !mPlan->settings.audio || mPlan->settings.format != ExportFormat::Mp4Video
+    if (!mPlan || !mGameAudioCaptureRequested || mPlan->settings.format != ExportFormat::Mp4Video
         || !containerMuxesAudio(mPlan->settings.container)) {
         return;
     }
-    auto const sidecar = mPlatform.sidecarPath ? mPlatform.sidecarPath() : std::filesystem::path{};
+    auto const sidecar = std::exchange(mTemporaryAudioCapture, std::filesystem::path{});
     if (sidecar.empty()
         || sidecar != mPlan->settings.outputDirectory / utf8Path(audioCaptureFileName(mPlan->settings))) {
         return;
@@ -709,14 +769,19 @@ void ReplayExportDriver::discardMuxedAudioCapture() {
 
 void ReplayExportDriver::restoreReplayState() {
     // exportEnd is idempotent and must run on every exit path (success, cancel, fault); this is the common funnel.
-    if (mPlatform.exportEnd) mPlatform.exportEnd();
-    visuals::setHudHiddenForExport(false);
-    if (mPreviousPaused) {
-        bool const previousPaused = *mPreviousPaused;
-        mPreviousPaused.reset();
-        if (mReplay.isActive()) (void)mReplay.setPaused(previousPaused);
+    if (std::exchange(mGameAudioCaptureArmed, false)) {
+        if (mPlatform.exportEnd) mPlatform.exportEnd();
+        // Only a successfully armed job owns a sidecar. A rejected begin may still expose the previous job's path.
+        if (mPlatform.sidecarPath) mTemporaryAudioCapture = mPlatform.sidecarPath();
     }
-    if (mReplay.isActive()) mReplay.publishCompatSnapshot();
+    if (!mPreviousPaused) return;
+    visuals::setHudHiddenForExport(false);
+    bool const previousPaused = *mPreviousPaused;
+    mPreviousPaused.reset();
+    if (mReplay.isActive()) {
+        (void)mReplay.setPaused(previousPaused);
+        mReplay.publishCompatSnapshot();
+    }
 }
 
 void ReplayExportDriver::closeCapture(bool cancelled) {

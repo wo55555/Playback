@@ -346,6 +346,8 @@ public:
             mGameAudioGainStage = std::make_unique<AndroidFmodGainStage>();
         }
         ports::setGameAudioGainStage(mGameAudioGainStage.get());
+        audio::external::startupAudioCache();
+        audio::external::startupPreview();
 
         mEnabled.store(true, std::memory_order_release);
         mAlive = std::make_shared<std::atomic<bool>>(true);
@@ -561,7 +563,9 @@ private:
         };
         sources.restoreRenderSize      = [] { AndroidGameRuntime::instance().restoreExportRenderSize(); };
         auto driverPlatform            = playback::exporting::makeSoftwareExportDriverPlatformPort(std::move(sources));
+        driverPlatform.isGameAudioCaptureAvailable = playback::audio::exportcap::isAvailable;
         driverPlatform.exportBegin     = playback::audio::exportcap::exportBegin;
+        driverPlatform.captureOutcome              = playback::audio::exportcap::captureOutcome;
         driverPlatform.finalizeSidecar = playback::audio::exportcap::finalizeSidecar;
         driverPlatform.sidecarPath     = playback::audio::exportcap::sidecarPath;
         driverPlatform.exportEnd       = playback::audio::exportcap::exportEnd;
@@ -742,7 +746,8 @@ private:
         AndroidGameRuntime::instance().setNativeUiCallbacks(std::move(uiCallbacks));
 
         AndroidGameRuntime::instance().setTickCallback([this](int tickDelta, uint32_t packetsDelta) {
-            if (mRecordingEngine) {
+            std::lock_guard lock(mRecordingTickMutex);
+            if (mEnabled.load(std::memory_order_acquire) && mRecordingEngine) {
                 mRecordingEngine->onGameTick(tickDelta, packetsDelta);
             }
         });
@@ -916,7 +921,6 @@ public:
             mHost->cancelActiveFilePick();
         }
         mAutoPausedRecording.store(false, std::memory_order_release);
-        mEncoderDetectionStarted.store(false, std::memory_order_release);
         AndroidGameRuntime::instance().setSeekFreezeCallbacks({}, {});
         (void)editor::graphics::hookSeekFreeze(false);
         AndroidEglOverlay::instance().setSeekFreezeCaptureArmed(false);
@@ -926,13 +930,15 @@ public:
         }
         mNativeUiPackPresent.store(false, std::memory_order_release);
         mExportingActive.store(false, std::memory_order_release);
-        exporting::stopEncoderDetection();
-        audio::external::stopPreview();
 
         AndroidEglOverlay::instance().setExportRenderSizeActive(false);
         AndroidGameRuntime::instance().restoreExportRenderSize();
         AndroidEglOverlay::instance().setFrameRenderCallback({});
         AndroidGameRuntime::instance().setTickCallback({});
+        {
+            // A tick may already have copied the callback before it was cleared.
+            std::lock_guard lock(mRecordingTickMutex);
+        }
         AndroidGameRuntime::instance().setPacketRecordCallback({});
         AndroidGameRuntime::instance().setMemorySoundRecordCallback({});
         AndroidGameRuntime::instance().setWorldExitCallback({});
@@ -942,6 +948,16 @@ public:
         AndroidGameRuntime::instance().setNativeUiCallbacks({});
         AndroidGameRuntime::instance().setRecordingPacketsActive(false);
         AndroidGameRuntime::instance().setReplayIsolation(false, false, false);
+        AndroidEglOverlay::instance().setExportFrameCapture(nullptr);
+        AndroidEglOverlay::instance().uninstallHook();
+        AndroidInputBridge::instance().uninstall();
+        if (!AndroidEglOverlay::instance().waitForActiveDetours(1000)) {
+            ports::logError("Playback cannot disable while an Android render callback is still active");
+            return false;
+        }
+        AndroidGameRuntime::instance().waitForActiveDetours(1000);
+        mEncoderDetectionStarted.store(false, std::memory_order_release);
+        exporting::stopEncoderDetection();
         mUiHost.bind({});
         mUiHost.reset();
         mTouchMovementHidden.store(false, std::memory_order_release);
@@ -953,11 +969,9 @@ public:
             if (auto* editorVm = mEditorRuntime.editorViewModel()) {
                 editorVm->setWorldPicker(nullptr);
             }
-            mEditorRuntime.detach(/*resetState=*/true);
         }
-        mRecordingSession.reset();
         integration::setCompatRecorderSource(nullptr);
-        mCompatRecorderSource.reset();
+        if (mExportService) mExportService->resetExport();
         if (mReplaySession) {
             mReplaySession->setExportRendererAvailable(false);
             mReplaySession->requestStop();
@@ -965,20 +979,23 @@ public:
         if (mRecordingEngine) {
             mRecordingEngine->onWorldExited();
             mRecordingEngine->detachPacketObserver();
+            mRecordingEngine->waitForExport();
         }
         AndroidGameRuntime::instance().clearCameraOverride();
         AndroidGameRuntime::instance().setForceHideHud(false);
 
-        AndroidEglOverlay::instance().setExportFrameCapture(nullptr);
-        AndroidEglOverlay::instance().uninstallHook();
-        AndroidInputBridge::instance().uninstall();
         visuals::hookReplayEntityVisibility(false);
         visuals::setReplaySolidSkySupportProbe(nullptr);
         visuals::hookReplayWorldEnv(false);
         AndroidGameRuntime::instance().shutdown();
         AndroidGameRuntime::instance().waitForActiveDetours(1000);
-        (void)AndroidEglOverlay::instance().waitForActiveDetours(1000);
 
+        // No tick, render or export producer may queue more work while the decoder joins.
+        audio::external::shutdownPreview();
+        audio::external::shutdownAudioCache();
+        mEditorRuntime.detach(/*resetState=*/true);
+        mRecordingSession.reset();
+        mCompatRecorderSource.reset();
         if (mReplaySession) {
             mReplaySession->attachExportService(nullptr);
         }
@@ -987,8 +1004,11 @@ public:
         mExportRendererAnnounced = false;
         mReplaySession.reset();
         mReplayBackend.reset();
-        audio::external::shutdownPreview();
-        audio::external::shutdownAudioCache();
+        mRecordingEngine.reset();
+        mRecordingBackend.reset();
+        mRuntimePort.reset();
+        if (mGameAudioGainStage) mGameAudioGainStage->reset();
+        if (mHost) mHost->setGameAudioCaptureSupported(false);
         audio::exportcap::uninstall();
         audio::hooks::uninstall();
         ports::unregisterPortIfOwner(
@@ -997,24 +1017,19 @@ public:
             &ports::setGameAudioGainStage
         );
         mGameAudioGainStage.reset();
-        mRecordingEngine.reset();
-        mRecordingBackend.reset();
-        mRuntimePort.reset();
+        ports::unregisterPortIfOwner(mAudioOutput.get(), &ports::tryPcmAudioOutput, &ports::setPcmAudioOutput);
+        ports::unregisterPortIfOwner(mAudioFileDecoder.get(), &ports::tryAudioFileDecoder, &ports::setAudioFileDecoder);
+        ports::unregisterPortIfOwner(mZipArchive.get(), &ports::tryZipArchive, &ports::setZipArchive);
 
         if (mHost) {
-            mHost->setGameAudioCaptureSupported(false);
             (void)mHost->saveConfig();
         }
         return true;
     }
 
     bool unload(pl::mod::ModContext& ctx) {
-        (void)disable(ctx);
-        audio::external::shutdownPreview();
-        audio::external::shutdownAudioCache();
-        ports::unregisterPortIfOwner(mAudioOutput.get(), &ports::tryPcmAudioOutput, &ports::setPcmAudioOutput);
+        if (!disable(ctx)) return false;
         mAudioOutput.reset();
-        ports::unregisterPortIfOwner(mAudioFileDecoder.get(), &ports::tryAudioFileDecoder, &ports::setAudioFileDecoder);
         mAudioFileDecoder.reset();
         ports::unregisterPortIfOwner(mPacketCodec.get(), &ports::tryPacketCodec, &ports::setPacketCodec);
         mPacketCodec.reset();
@@ -1022,7 +1037,6 @@ public:
         mPreferencesStore.reset();
         ports::unregisterPortIfOwner(mImageCodec.get(), &ports::tryImageCodec, &ports::setImageCodec);
         mImageCodec.reset();
-        ports::unregisterPortIfOwner(mZipArchive.get(), &ports::tryZipArchive, &ports::setZipArchive);
         mZipArchive.reset();
         ports::unregisterPortIfOwner(mHost.get(), &ports::tryPlatformHost, &ports::setPlatformHost);
         mHost.reset();
@@ -1233,6 +1247,7 @@ private:
     std::atomic<bool>                     mTouchMovementHidden{false};
     bool                                  mPrevHideNativeMovement{false};
     AndroidActivityLifecycleHook          mActivityLifecycleHook;
+    std::mutex                            mRecordingTickMutex;
     std::mutex                            mReplayTickMutex;
     std::mutex                            mEditorTickMutex;
     std::chrono::steady_clock::time_point mLastReplayTickTime{};

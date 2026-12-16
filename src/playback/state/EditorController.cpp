@@ -88,6 +88,31 @@ resolveExportJobProject(state::editing::model::EditorStateExt const& project, Qu
     return result;
 }
 
+std::optional<state::editing::model::EditorStateExt> prepareExportJob(
+    ports::IReplaySession&                       session,
+    state::editing::model::EditorStateExt const& project,
+    QueuedExportJob const&                       job
+) {
+    auto jobProject = resolveExportJobProject(project, job);
+    if (!jobProject) {
+        session.failExport(exporting::ExportError::InvalidTimeline, "The selected scene no longer exists");
+        return std::nullopt;
+    }
+    auto compiled = exporting::ExportPlanCompiler::compile(job.settings, *jobProject);
+    if (!compiled) {
+        session.failExport(compiled.error, std::move(compiled.message));
+        return std::nullopt;
+    }
+    if (compiled.plan->settings.audio && !ports::platformHost().traits().supportsGameAudioCapture) {
+        session.failExport(
+            exporting::ExportError::CaptureUnavailable,
+            "Game audio capture is unavailable for this export"
+        );
+        return std::nullopt;
+    }
+    return jobProject;
+}
+
 void applyCurrentThirdPersonOrbit(state::editing::model::CameraKeyframe& key, ports::IReplaySession const& session) {
     auto const orbit              = session.thirdPersonOrbitSnapshot();
     key.mode                      = state::editing::model::CameraKeyframeMode::ThirdPerson;
@@ -1508,19 +1533,17 @@ void EditorController::startExportBatch(std::vector<QueuedExportJob> jobs, bool 
 
     state::editing::ClipOps::syncActiveSceneFromWorking(mProject);
 
-    for (auto const& job : jobs) {
-        auto jobProject = resolveExportJobProject(mProject, job);
-        if (!jobProject) {
-            mSession.failExport(exporting::ExportError::InvalidTimeline, "The selected scene no longer exists");
+    // Preflight pending jobs first so the first job's capability check is current when it starts.
+    for (size_t i = 1; i < jobs.size(); ++i) {
+        if (!prepareExportJob(mSession, mProject, jobs[i])) {
             publishState(hudVisible);
             return;
         }
-        auto compiled = exporting::ExportPlanCompiler::compile(job.settings, *jobProject);
-        if (!compiled) {
-            mSession.failExport(compiled.error, std::move(compiled.message));
-            publishState(hudVisible);
-            return;
-        }
+    }
+    auto firstProject = prepareExportJob(mSession, mProject, jobs.front());
+    if (!firstProject) {
+        publishState(hudVisible);
+        return;
     }
 
     mExportBatchTotal = static_cast<uint32_t>(jobs.size());
@@ -1529,13 +1552,13 @@ void EditorController::startExportBatch(std::vector<QueuedExportJob> jobs, bool 
     for (size_t i = 1; i < jobs.size(); ++i) mPendingExportBatch.push_back(std::move(jobs[i]));
 
     int const  preExportTick  = std::max(0, mSession.getCurrentTick());
-    auto       firstProject   = resolveExportJobProject(mProject, jobs.front());
     auto const cameraFallback = (jobs.front().sceneId.empty() || jobs.front().sceneId == mProject.activeSceneId)
                                   ? mPreviewCameraId
                                   : std::nullopt;
-    if (!firstProject || !mSession.startExport(std::move(jobs.front().settings), *firstProject, cameraFallback)) {
+    if (!mSession.startExport(std::move(jobs.front().settings), *firstProject, cameraFallback)) {
         clearExportBatch();
         mPreExportTick.reset();
+        publishState(hudVisible);
         return;
     }
     mPreExportTick = preExportTick;
@@ -1556,15 +1579,14 @@ void EditorController::advanceExportBatchIfNeeded() {
     ++mExportBatchIndex;
     mExportBatchLabel = nextJob.label;
 
-    auto jobProject = resolveExportJobProject(mProject, nextJob);
+    mSession.resetExport();
+    auto jobProject = prepareExportJob(mSession, mProject, nextJob);
     if (!jobProject) {
         clearExportBatch();
-        mSession.failExport(exporting::ExportError::InvalidTimeline, "The selected scene no longer exists");
         return;
     }
     auto const cameraFallback =
         (nextJob.sceneId.empty() || nextJob.sceneId == mProject.activeSceneId) ? mPreviewCameraId : std::nullopt;
-    mSession.resetExport();
     if (!mSession.startExport(std::move(nextJob.settings), *jobProject, cameraFallback)) {
         clearExportBatch();
     }

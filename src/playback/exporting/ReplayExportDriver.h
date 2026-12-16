@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -49,6 +50,7 @@ public:
     void               reset();
 
     [[nodiscard]] bool isAvailable() const;
+    [[nodiscard]] bool isGameAudioCaptureAvailable() const;
     [[nodiscard]] bool isActive() const;
 
 private:
@@ -83,7 +85,7 @@ private:
     // True when parked; only called where the boundary holds no frame, so none of its wait timers are running.
     [[nodiscard]] bool parkIfPaused(ExportState state);
     // Muxes the finished video's audio, or keeps the sidecar WAV when the container has no audio stream.
-    void finalizeAudio();
+    [[nodiscard]] bool finalizeAudio();
 
     ExportCoordinator&                             mCoordinator;
     ports::IReplaySession&                         mReplay;
@@ -106,6 +108,9 @@ private:
     uint64_t                                       mDriverTicks{};
     bool                                           mClockLeaseAcquired{};
     bool                                           mThrottlingLeaseAcquired{};
+    bool                                           mGameAudioCaptureRequested{false};
+    bool                                           mGameAudioCaptureArmed{false};
+    std::filesystem::path                          mTemporaryAudioCapture;
     // No frame has been handed to the boundary since the last one was submitted.
     bool  mAtFrameBoundary{true};
     bool  mParked{};

@@ -19,6 +19,17 @@ namespace playback::exporting {
 
 class OfflineRenderBoundary;
 
+struct AudioExportBeginResult {
+    bool        ok{false};
+    std::string errorMessage;
+};
+
+struct AudioExportCaptureOutcome {
+    bool                  ok{false};
+    std::filesystem::path sidecarPath;
+    std::string           errorMessage;
+};
+
 // Platform calls ReplayExportDriver makes. Null functions are unbound.
 struct ExportDriverPlatformPort {
     std::function<bool()> isIdleDetectionGuardInstalled;
@@ -31,10 +42,12 @@ struct ExportDriverPlatformPort {
 
     std::function<void(bool)> applyExportEcoMode;
 
-    std::function<void(ExportSettings const&)> exportBegin;
-    std::function<void()>                      finalizeSidecar;
-    std::function<std::filesystem::path()>     sidecarPath;
-    std::function<void()>                      exportEnd;
+    std::function<bool()>                                        isGameAudioCaptureAvailable;
+    std::function<AudioExportBeginResult(ExportSettings const&)> exportBegin;
+    std::function<void()>                                        finalizeSidecar;
+    std::function<std::filesystem::path()>                       sidecarPath;
+    std::function<AudioExportCaptureOutcome()>                   captureOutcome;
+    std::function<void()>                                        exportEnd;
 
     std::function<
         bool(std::filesystem::path const&, std::filesystem::path const&, ExportContainer, AudioCodec, uint32_t)>

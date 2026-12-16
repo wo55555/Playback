@@ -1,6 +1,7 @@
 #include "playback/platform/windows/WindowsPlatformHost.h"
 
 #include "playback/Playback.h"
+#include "playback/audio/ExportAudioCapture.h"
 #include "playback/game/compat/SdkCompat.h"
 
 #include "ll/api/Versions.h"
@@ -231,7 +232,7 @@ ports::PlatformTraits WindowsPlatformHost::traits() const noexcept {
         .supportsFilePicker         = true,
         .supportsRevealPath         = true,
         .supportsVideoEncoding      = true,
-        .supportsGameAudioCapture   = true,
+        .supportsGameAudioCapture   = audio::exportcap::isAvailable(),
         .supportsExternalAudio      = true,
         .usesOverlayViewport        = false,
         .exportsAtNativeSurfaceSize = false,

@@ -160,7 +160,11 @@ struct PlatformLog {
     int                   mixCalls{};
     bool                  muxResult{true};
     bool                  mixResult{true};
-    std::filesystem::path sidecar;
+    bool                      gameAudioAvailable{true};
+    std::string               beginError;
+    AudioExportCaptureOutcome outcome{false, {}, "No game audio captured"};
+    int                       outcomeCalls{};
+    std::filesystem::path     mixedGameAudio;
     bool                  clockInstalled{false};
     int                   throughputRecords{};
     uint64_t              lastWorkPixels{};
@@ -225,11 +229,20 @@ struct DriverHarness {
         port.setExportThrottlingDisabled = [this](bool disabled) {
             platform.events.push_back(disabled ? "disable throttling" : "restore throttling");
         };
-        port.applyExportEcoMode = [this](bool active) { platform.ecoMode.push_back(active); };
-        port.exportBegin        = [this](ExportSettings const&) { ++platform.exportBegins; };
+        port.applyExportEcoMode          = [this](bool active) { platform.ecoMode.push_back(active); };
+        port.isGameAudioCaptureAvailable = [this] { return platform.gameAudioAvailable; };
+        port.exportBegin                 = [this](ExportSettings const&) {
+            ++platform.exportBegins;
+            if (!platform.beginError.empty()) return AudioExportBeginResult{false, platform.beginError};
+            return AudioExportBeginResult{true, {}};
+        };
         port.exportEnd       = [this] { ++platform.exportEnds; };
         port.finalizeSidecar = [this] { ++platform.finalizeSidecars; };
-        port.sidecarPath     = [this] { return platform.sidecar; };
+        port.sidecarPath     = [this] { return platform.outcome.sidecarPath; };
+        port.captureOutcome  = [this] {
+            ++platform.outcomeCalls;
+            return platform.outcome;
+        };
         port.muxAudioIntoVideo =
             [this](std::filesystem::path const&, std::filesystem::path const&, ExportContainer, AudioCodec, uint32_t) {
                 ++platform.muxCalls;
@@ -238,10 +251,11 @@ struct DriverHarness {
         port.mixExternalAudioForExport = [this](
                                              CompiledExportPlan const&,
                                              std::vector<state::editing::model::AudioTrack> const&,
-                                             std::filesystem::path const&,
+                                             std::filesystem::path const& gameAudio,
                                              std::filesystem::path const&
                                          ) {
             ++platform.mixCalls;
+            platform.mixedGameAudio = gameAudio;
             return platform.mixResult;
         };
         if (bindStatsPorts) {
@@ -481,6 +495,49 @@ TEST(ReplayExportDriverTest, StartHooksClockAndEnablesEcoMode) {
     EXPECT_EQ(harness.platform.exportBegins, 0);
 }
 
+// A2-R3-08: both audio startup failures occur after writer open but before replay mutation.
+TEST(ReplayExportDriverTest, GameAudioStartupFailureCancelsWriterAndReleasesTimingWithoutTouchingReplay) {
+    for (bool available : {false, true}) {
+        DriverHarness harness;
+        harness.attachRenderer();
+        harness.platform.gameAudioAvailable = available;
+        if (available) harness.platform.beginError = "audio device lost";
+        harness.session.paused = false;
+        auto settings          = makeSettings();
+        settings.audio         = true;
+        settings.hideHud       = true;
+
+        EXPECT_FALSE(harness.driver->start(settings, makeProject()));
+        auto const status = harness.coordinator.status();
+        EXPECT_EQ(status.state, ExportState::Faulted);
+        EXPECT_EQ(status.error, ExportError::CaptureUnavailable);
+        if (available) EXPECT_EQ(status.message, harness.platform.beginError);
+        ASSERT_NE(harness.writer, nullptr);
+        EXPECT_EQ(harness.writer->cancelCalls, 1);
+        EXPECT_EQ(harness.writer->status().state, FrameWriterState::Cancelled);
+        EXPECT_FALSE(harness.platform.clockInstalled);
+        EXPECT_EQ(harness.session.compatPublishes, 0);
+        EXPECT_FALSE(visuals::isWholeHudHiddenNow());
+        harness.driver->tick();
+        EXPECT_FALSE(harness.driver->isActive());
+        EXPECT_FALSE(isExportActivityActive());
+        EXPECT_EQ(harness.executor->openCalls, 0);
+        EXPECT_EQ(harness.session.setPausedCalls, 0);
+        EXPECT_FALSE(harness.session.paused);
+        EXPECT_FALSE(visuals::isWholeHudHiddenNow());
+        EXPECT_TRUE(harness.platform.ecoMode.empty());
+        harness.driver.reset();
+        EXPECT_EQ(harness.platform.exportBegins, available ? 1 : 0);
+        EXPECT_EQ(harness.platform.exportEnds, 0);
+        EXPECT_EQ(harness.platform.finalizeSidecars, 0);
+        EXPECT_EQ(harness.platform.outcomeCalls, 0);
+        EXPECT_EQ(
+            harness.platform.events,
+            (std::vector<std::string>{"install", "disable throttling", "restore throttling", "unhook"})
+        );
+    }
+}
+
 TEST(ReplayExportDriverTest, CancelRestoresEcoModeAndClock) {
     DriverHarness harness;
     harness.attachRenderer();
@@ -496,11 +553,27 @@ TEST(ReplayExportDriverTest, CancelRestoresEcoModeAndClock) {
     // Cancel changes the flag once, so the restore is one false. The catch-path false only runs if cancel throws.
     EXPECT_EQ(harness.platform.ecoMode, (std::vector<bool>{true, false}));
     EXPECT_EQ(harness.platform.clockHooks, (std::vector<bool>{true, false}));
-    EXPECT_EQ(harness.platform.exportEnds, 2);
+    EXPECT_EQ(harness.platform.exportEnds, 0);
     EXPECT_TRUE(harness.session.paused);
     EXPECT_GT(harness.executor->closeCalls, 0);
     EXPECT_EQ(harness.coordinator.status().state, ExportState::Cancelled);
     expectReleasedOnce(harness);
+}
+
+TEST(ReplayExportDriverTest, CancelEndsArmedGameAudioOnceWithoutFinalizing) {
+    DriverHarness harness;
+    harness.attachRenderer();
+    auto settings  = makeSettings();
+    settings.audio = true;
+    ASSERT_TRUE(harness.driver->start(settings, makeProject()));
+    harness.driver->cancel();
+    harness.driver->tick();
+    EXPECT_EQ(harness.coordinator.status().state, ExportState::Cancelled);
+    expectReleasedOnce(harness);
+    EXPECT_EQ(harness.platform.exportBegins, 1);
+    EXPECT_EQ(harness.platform.exportEnds, 1);
+    EXPECT_EQ(harness.platform.finalizeSidecars, 0);
+    EXPECT_EQ(harness.platform.outcomeCalls, 0);
 }
 
 TEST(ReplayExportDriverTest, FinishWithoutAudioSkipsMux) {
@@ -517,24 +590,18 @@ TEST(ReplayExportDriverTest, FinishWithoutAudioSkipsMux) {
     EXPECT_FALSE(harness.driver->isActive());
     EXPECT_FALSE(isExportActivityActive());
     EXPECT_EQ(harness.platform.exportBegins, 0);
-    EXPECT_EQ(harness.platform.finalizeSidecars, 1);
+    EXPECT_EQ(harness.platform.finalizeSidecars, 0);
+    EXPECT_EQ(harness.platform.outcomeCalls, 0);
     EXPECT_EQ(harness.platform.muxCalls, 0);
     EXPECT_EQ(harness.platform.mixCalls, 0);
-    EXPECT_EQ(harness.platform.exportEnds, 2);
-    EXPECT_FALSE(isExportActivityActive());
+    EXPECT_EQ(harness.platform.exportEnds, 0);
     ASSERT_NE(harness.writer, nullptr);
     EXPECT_EQ(harness.writer->finishCalls, 1);
     EXPECT_FALSE(harness.writer->submitted.empty());
     expectReleasedOnce(harness);
 }
 
-TEST(ReplayExportDriverTest, FinishWithExternalAudioCallsFinalizeAndMix) {
-    DriverHarness harness;
-    harness.attachRenderer();
-    // A PNG sequence is written in-process, so the plan does not need a detected video encoder.
-    auto settings                             = makeSettings();
-    settings.audio                            = false;
-    settings.externalAudio                    = true;
+state::editing::model::EditorStateExt makeProjectWithExternalAudio() {
     auto                              project = makeProject();
     state::editing::model::AudioTrack track;
     track.id      = "audio-1";
@@ -545,18 +612,74 @@ TEST(ReplayExportDriverTest, FinishWithExternalAudioCallsFinalizeAndMix) {
     clip.volume   = 1.0f;
     track.clips.push_back(std::move(clip));
     project.audioTracks.push_back(std::move(track));
-    EXPECT_TRUE(harness.driver->start(settings, project));
+    return project;
+}
 
-    pumpUntil(harness, ExportState::Completed);
+TEST(ReplayExportDriverTest, InvalidGameAudioFailsBeforeExternalMixCanConcealIt) {
+    AudioExportCaptureOutcome const outcomes[] = {
+        {false, {},                             "capture interrupted"     },
+        {true,  "missing-a2-r3-08/sidecar.wav", {}                        },
+        {true,  {},                             {}                        },
+        {false, {},                             "empty game audio sidecar"},
+    };
+    for (auto const& outcome : outcomes) {
+        for (bool external : {false, true}) {
+            DriverHarness harness;
+            harness.attachRenderer();
+            harness.session.paused   = false;
+            harness.platform.outcome = outcome;
+            auto settings            = makeSettings();
+            settings.audio           = true;
+            settings.externalAudio   = external;
+            ASSERT_TRUE(harness.driver->start(settings, makeProjectWithExternalAudio()));
+            pumpUntil(harness, ExportState::Faulted);
 
-    // Game-audio mux reads the sidecar size from disk, so it is not reachable from an in-memory fake.
-    // External audio is decided in memory: finalize runs, the mix is attempted, and a failed mix skips the mux.
-    EXPECT_EQ(harness.coordinator.status().state, ExportState::Completed);
-    EXPECT_EQ(harness.platform.exportBegins, 0);
-    EXPECT_EQ(harness.platform.finalizeSidecars, 1);
-    EXPECT_EQ(harness.platform.mixCalls, 1);
-    EXPECT_EQ(harness.platform.muxCalls, 0);
-    EXPECT_EQ(harness.platform.exportEnds, 2);
+            auto const status = harness.coordinator.status();
+            EXPECT_EQ(status.state, ExportState::Faulted);
+            EXPECT_EQ(status.error, ExportError::CaptureUnavailable);
+            if (!outcome.errorMessage.empty()) EXPECT_EQ(status.message, outcome.errorMessage);
+            EXPECT_FALSE(harness.driver->isActive());
+            EXPECT_FALSE(isExportActivityActive());
+            EXPECT_FALSE(harness.session.paused);
+            EXPECT_EQ(harness.platform.mixCalls, 0);
+            EXPECT_EQ(harness.platform.muxCalls, 0);
+            expectReleasedOnce(harness);
+            EXPECT_EQ(harness.platform.exportBegins, 1);
+            EXPECT_EQ(harness.platform.exportEnds, 1);
+            EXPECT_EQ(harness.platform.finalizeSidecars, 1);
+            EXPECT_EQ(harness.platform.outcomeCalls, 1);
+        }
+    }
+}
+
+TEST(ReplayExportDriverTest, ExternalAudioMixesWithoutCaptureWhenGameAudioDisabledOrStrippedByTimelapse) {
+    for (bool fixedTimelapse : {false, true}) {
+        DriverHarness harness;
+        harness.attachRenderer();
+        harness.platform.gameAudioAvailable = false;
+        auto settings                       = makeSettings();
+        settings.audio                      = fixedTimelapse;
+        settings.timelapse                  = fixedTimelapse;
+        // Cover the 40-tick clip in one timelapse frame: the fake replay only completes seeks at tick zero.
+        settings.timelapseIntervalMs = 2000;
+        settings.externalAudio       = true;
+        ASSERT_TRUE(harness.driver->start(settings, makeProjectWithExternalAudio()));
+        auto const plan = harness.coordinator.plan();
+        ASSERT_TRUE(plan);
+        EXPECT_EQ(plan->settings.timelapse, fixedTimelapse);
+        EXPECT_FALSE(plan->settings.audio);
+        EXPECT_TRUE(plan->settings.externalAudio);
+        pumpUntil(harness, ExportState::Completed);
+
+        EXPECT_EQ(harness.coordinator.status().state, ExportState::Completed);
+        EXPECT_EQ(harness.platform.exportBegins, 0);
+        EXPECT_EQ(harness.platform.finalizeSidecars, 0);
+        EXPECT_EQ(harness.platform.outcomeCalls, 0);
+        EXPECT_EQ(harness.platform.mixCalls, 1);
+        EXPECT_TRUE(harness.platform.mixedGameAudio.empty());
+        EXPECT_EQ(harness.platform.muxCalls, 0);
+        EXPECT_EQ(harness.platform.exportEnds, 0);
+    }
 }
 
 TEST(ReplayExportDriverTest, DriverRestoresPausedStateAfterExport) {
