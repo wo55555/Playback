@@ -11,6 +11,7 @@
 #include "playback/editor/ui/panels/EntityMenuModel.h"
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
 #include "playback/keyframe/WeatherTimelineEvaluator.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/ui/component/SearchBar.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
@@ -629,20 +630,23 @@ void DetailsPanel::drawWorldRenderFilterCard(EditorFrameContext const& ctx) {
     struct Pill {
         bool Visibility::* flag;
         std::string        label;
+        bool               supported{true};
     };
+    bool const       supportsHideParticles = ports::platformHost().traits().supportsHideParticles;
     std::array const pills{
-        Pill{&Visibility::hidePlayers,       "playback.refactorEditor.world.filter.players"_tr()      },
-        Pill{&Visibility::hideSpectators,    "playback.refactorEditor.world.filter.spectators"_tr()   },
-        Pill{&Visibility::hideHostileMobs,   "playback.refactorEditor.world.filter.hostileMobs"_tr()  },
-        Pill{&Visibility::hidePassiveMobs,   "playback.refactorEditor.world.filter.passiveMobs"_tr()  },
-        Pill{&Visibility::hideItemDrops,     "playback.refactorEditor.world.filter.itemDrops"_tr()    },
-        Pill{&Visibility::hideXpOrbs,        "playback.refactorEditor.world.filter.xpOrbs"_tr()       },
-        Pill{&Visibility::hideProjectiles,   "playback.refactorEditor.world.filter.projectiles"_tr()  },
+        Pill{&Visibility::hidePlayers, "playback.refactorEditor.world.filter.players"_tr()},
+        Pill{&Visibility::hideSpectators, "playback.refactorEditor.world.filter.spectators"_tr()},
+        Pill{&Visibility::hideHostileMobs, "playback.refactorEditor.world.filter.hostileMobs"_tr()},
+        Pill{&Visibility::hidePassiveMobs, "playback.refactorEditor.world.filter.passiveMobs"_tr()},
+        Pill{&Visibility::hideItemDrops, "playback.refactorEditor.world.filter.itemDrops"_tr()},
+        Pill{&Visibility::hideXpOrbs, "playback.refactorEditor.world.filter.xpOrbs"_tr()},
+        Pill{&Visibility::hideProjectiles, "playback.refactorEditor.world.filter.projectiles"_tr()},
         Pill{&Visibility::hideOtherEntities, "playback.refactorEditor.world.filter.otherEntities"_tr()},
-        Pill{&Visibility::hideParticles,     "playback.refactorEditor.world.filter.particles"_tr()    },
+        Pill{&Visibility::hideParticles, "playback.refactorEditor.world.filter.particles"_tr(), supportsHideParticles},
     };
     auto const& visibility = ctx.state.project->visibility;
-    auto const  shown      = std::ranges::count_if(pills, [&](Pill const& pill) { return !(visibility.*pill.flag); });
+    auto const  isShown    = [&](Pill const& pill) { return !pill.supported || !(visibility.*pill.flag); };
+    auto const  shown      = std::ranges::count_if(pills, isShown);
 
     std::string const         title = "playback.refactorEditor.world.renderFilter"_tr();
     CollapsibleCardSpec const spec{
@@ -673,8 +677,9 @@ void DetailsPanel::drawWorldRenderFilterCard(EditorFrameContext const& ctx) {
     for (size_t i = 0; i < pills.size(); ++i) {
         if (i % static_cast<size_t>(cols) != 0) ImGui::SameLine(0.0f, gap);
         auto const& pill = pills[i];
-        bool const  on   = !(visibility.*pill.flag);
+        bool const  on   = isShown(pill);
         ImGui::PushID(static_cast<int>(i));
+        ImGui::BeginDisabled(!pill.supported);
         bool const   clicked = ImGui::InvisibleButton("##world-filter", {cellW, chipH});
         bool const   hovered = ImGui::IsItemHovered();
         ImVec2 const min     = ImGui::GetItemRectMin();
@@ -697,7 +702,8 @@ void DetailsPanel::drawWorldRenderFilterCard(EditorFrameContext const& ctx) {
             pill.label.c_str()
         );
         dl->PopClipRect();
-        if (clicked) {
+        ImGui::EndDisabled();
+        if (pill.supported && clicked) {
             Visibility next = visibility;
             next.*pill.flag = on;
             EditorAction action{EditorActionType::SetVisibilityFilter};

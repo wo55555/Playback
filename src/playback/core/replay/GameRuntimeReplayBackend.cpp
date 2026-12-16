@@ -121,21 +121,25 @@ void GameRuntimeReplayBackend::setDimensionPollTime(std::optional<std::chrono::s
 }
 
 ports::ReplayBackendCapabilities GameRuntimeReplayBackend::capabilities() const noexcept {
-    auto const caps = mRuntime.capabilities();
-    return ports::ReplayBackendCapabilities{
-        .supportsLiveWorld        = true,
-        .supportsSeekFreeze       = caps.seekFreeze,
-        .supportsDimensionChange  = true,
-        .supportsPersistentChunks = caps.packetReplay && caps.persistentBlocks && caps.persistentItems,
-        .supportsResourcePacks    = caps.resourcePacks,
-        .supportsMemoryAudio      = caps.memoryAudio,
-        .supportsModData          = true,
-        .supportsScreenPreview    = caps.screenPreview,
-        .supportsBlockRaycast     = caps.blockRaycast,
+    auto const caps   = mRuntime.capabilities();
+    auto       result = ports::ReplayBackendCapabilities{
+              .supportsLiveWorld        = true,
+              .supportsSeekFreeze       = caps.seekFreeze,
+              .supportsDimensionChange  = true,
+              .supportsPersistentChunks = caps.packetReplay && caps.persistentBlocks && caps.persistentItems,
+              .supportsResourcePacks    = caps.resourcePacks,
+              .supportsMemoryAudio      = caps.memoryAudio,
+              .supportsModData          = true,
+              .supportsScreenPreview    = caps.screenPreview,
+              .supportsBlockRaycast     = caps.blockRaycast,
     };
+    result.supportsCameraRoll    = caps.cameraRoll;
+    result.supportsHideParticles = caps.hideParticles;
+    return result;
 }
 
 void GameRuntimeReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const& context) {
+    advanceEnvironmentGeneration();
     mStreamer.resetInjectCounts();
     clearPendingPersistentOps();
     mCrossVersionMode      = context.compatibilityReport.mode != format::ReplayCompatibilityMode::SameProtocol;
@@ -200,8 +204,8 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     resetDimensionTracking();
     mScoreboardTracker.clear();
     mInSnapshot = false;
-    mEnvironment.reset();
-    mStartGameDaylightStopSent = false;
+    mEnvironment.state().reset();
+    advanceEnvironmentGeneration();
     mEntityVisibility.invalidate();
     mRuntime.clearEntityVisibility();
     mRuntime.setWorldEnvActive(true);
@@ -237,8 +241,8 @@ void GameRuntimeReplayBackend::leaveReplayWorld() {
     resetDimensionTracking();
     mScoreboardTracker.clear();
     mInSnapshot = false;
-    mEnvironment.reset();
-    mStartGameDaylightStopSent = false;
+    mEnvironment.state().reset();
+    advanceEnvironmentGeneration();
     mEntityVisibility.invalidate();
     mRuntime.clearEntityVisibility();
     mRuntime.setExportTimelineActive(false);
@@ -266,8 +270,8 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
         resetDimensionTracking();
         mScoreboardTracker.clear();
         mInSnapshot = false;
-        mEnvironment.reset();
-        mStartGameDaylightStopSent = false;
+        mEnvironment.state().reset();
+        advanceEnvironmentGeneration();
         mEntityVisibility.invalidate();
         mRuntime.clearEntityVisibility();
         mRuntime.setExportTimelineActive(false);
@@ -285,6 +289,7 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
     consumeScreenProbe();
 
     if (outcome.justEnteredReplayWorld) {
+        advanceEnvironmentGeneration();
         (void)mRuntime.takePendingSubChunkRequests();
     }
 
@@ -292,6 +297,8 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
     std::vector<std::string> const subChunkRequests = mRuntime.takePendingSubChunkRequests();
     mStreamer.tickSubChunkWaves(dtSeconds, subChunkReqCount, subChunkRequests);
     mStreamer.dispatchInjectBatch(mRuntime, !mDimensionCoordinator.isPending());
+    applyStartGameDaylightStop();
+    if (invalidateInjectedEnvironment()) mEnvironment.enforce(androidEnvironmentSample(mRuntime.isInWorld()));
     if (!mDimensionCoordinator.isPending()) flushPendingPersistentOps();
     if (!mBulkSeekMode && !mInSnapshot && isReplaySettled()) mSeekDrainActive = false;
 }
@@ -375,10 +382,7 @@ void GameRuntimeReplayBackend::applyConfigurationPacket(uint16_t packetId, std::
         // That one-shot stop stays in the backend: the controller cannot publish daylight before a
         // time exists, and its daylight cache is private, so the skip lives here.
         applyStartGameEnvironment(mEnvironment.state(), payload);
-        if (mEnvironment.state().startGameDaylightLocked() && !mStartGameDaylightStopSent) {
-            mWorldEnvironment.setDaylightCycleStopped(true);
-            mStartGameDaylightStopSent = true;
-        }
+        applyStartGameDaylightStop();
         mEnvironment.enforce(androidEnvironmentSample(mRuntime.isInWorld()));
     }
     mStreamer.pushExternalPacket(packetId, payload, /*isConfiguration=*/true, /*isLocalPlayer=*/false, mBulkSeekMode);
@@ -454,6 +458,18 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
         mBulkSeekMode,
         allowSeekParticles
     );
+    if (packetId == protocol::PacketIds::SetTime) {
+        mEnvironment.invalidateAppliedTime();
+        mEnvTimeOverwritePending = true;
+        mEnvTimeOverwriteInjectCount =
+            mStreamer.injectedOkCount() + mStreamer.injectedFailCount() + mStreamer.pendingNormalCount();
+    }
+    if (observed.weatherEventChanged) {
+        mEnvironment.invalidateAppliedWeather();
+        mEnvWeatherOverwritePending = true;
+        mEnvWeatherOverwriteInjectCount =
+            mStreamer.injectedOkCount() + mStreamer.injectedFailCount() + mStreamer.pendingNormalCount();
+    }
 }
 
 void GameRuntimeReplayBackend::applyPersistentChunk(std::string_view payload) {
@@ -699,7 +715,44 @@ void GameRuntimeReplayBackend::syncLevelSimPause(bool freeze) {
 void GameRuntimeReplayBackend::endClientTick(bool freezeLevel) { syncLevelSimPause(freezeLevel); }
 
 void GameRuntimeReplayBackend::enforceReplayWorldTime(std::optional<float> partialTickOverride) {
+    (void)invalidateInjectedEnvironment();
+    applyStartGameDaylightStop();
     mEnvironment.enforce(androidEnvironmentSample(mRuntime.isInWorld(), partialTickOverride));
+}
+
+void GameRuntimeReplayBackend::advanceEnvironmentGeneration() {
+    mEnvironment.advanceWorldGeneration();
+    mStartGameDaylightStop      = std::make_shared<std::atomic<bool>>(false);
+    mEnvTimeOverwritePending    = false;
+    mEnvWeatherOverwritePending = false;
+}
+
+void GameRuntimeReplayBackend::applyStartGameDaylightStop() {
+    if (!mEnvironment.state().startGameDaylightLocked() || mEnvironment.state().doDaylightCycle()) return;
+    auto const token = mStartGameDaylightStop;
+    if (token->exchange(true)) return;
+    // A failure re-arms only this world's one-shot, even if the backend has since been destroyed.
+    mWorldEnvironment.setDaylightCycleStoppedAsync(true, [token](bool applied) {
+        if (!applied) token->store(false);
+    });
+}
+
+bool GameRuntimeReplayBackend::invalidateInjectedEnvironment() {
+    if (!mEnvTimeOverwritePending && !mEnvWeatherOverwritePending) return false;
+    uint64_t const completed   = mStreamer.injectedOkCount() + mStreamer.injectedFailCount();
+    bool const     settled     = mStreamer.isSettled();
+    bool           invalidated = false;
+    if (mEnvTimeOverwritePending && (completed >= mEnvTimeOverwriteInjectCount || settled)) {
+        mEnvironment.invalidateAppliedTime();
+        mEnvTimeOverwritePending = false;
+        invalidated              = true;
+    }
+    if (mEnvWeatherOverwritePending && (completed >= mEnvWeatherOverwriteInjectCount || settled)) {
+        mEnvironment.invalidateAppliedWeather();
+        mEnvWeatherOverwritePending = false;
+        invalidated                 = true;
+    }
+    return invalidated;
 }
 
 void GameRuntimeReplayBackend::onPausedChanged(bool paused) {
@@ -1036,6 +1089,7 @@ DimensionEnsureOutcome GameRuntimeReplayBackend::ensureDimension(
     std::chrono::steady_clock::time_point now
 ) {
     auto const outcome = mDimensionCoordinator.ensure(dimensionId, pose, false, now, [this] {
+        advanceEnvironmentGeneration();
         if (mRuntime.capabilities().screenPreview) (void)closeScreenPreview();
         clearPendingDispatches();
         mStreamer.resetDimensionScopedState(mRuntime.subChunkRequestCount());
@@ -1044,6 +1098,7 @@ DimensionEnsureOutcome GameRuntimeReplayBackend::ensureDimension(
         return true;
     });
     if (outcome == DimensionEnsureOutcome::Ready) {
+        if (dimensionId >= 0 && dimensionId != mAcceptedDimensionId) advanceEnvironmentGeneration();
         mAcceptedDimensionId = dimensionId;
     } else if (outcome == DimensionEnsureOutcome::Failed) {
         mDimensionTransitionFailed = true;
@@ -1055,6 +1110,7 @@ DimensionEnsureOutcome GameRuntimeReplayBackend::ensureDimension(
 void GameRuntimeReplayBackend::pollDimensionTransition(std::chrono::steady_clock::time_point now) {
     auto const outcome = mDimensionCoordinator.poll(now);
     if (outcome == DimensionPollOutcome::Completed) {
+        advanceEnvironmentGeneration();
         mAcceptedDimensionId = mDimensionCoordinator.lastCompletedDimensionId();
         clearPendingDispatches();
         mStreamer.resetDimensionScopedState(mRuntime.subChunkRequestCount());
@@ -1112,6 +1168,27 @@ void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::writeWeather(
 
 void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::setDaylightCycleStopped(bool stopped) {
     mRuntime.setDaylightCycleStopped(stopped);
+}
+
+void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::applyLevelTimeAsync(int ticks, ApplyCallback onComplete) {
+    mRuntime.applyWorldTimeAsync(ticks, std::move(onComplete));
+}
+
+void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::writeWeatherAsync(
+    float rain,
+    float lightning,
+    bool /*writeFog*/,
+    float         fog,
+    ApplyCallback onComplete
+) {
+    mRuntime.pinWeatherAsync(rain, lightning, fog, std::move(onComplete));
+}
+
+void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::setDaylightCycleStoppedAsync(
+    bool          stopped,
+    ApplyCallback onComplete
+) {
+    mRuntime.setDaylightCycleStoppedAsync(stopped, std::move(onComplete));
 }
 
 void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::publishTimeState(

@@ -76,6 +76,141 @@ TEST(GameRuntimeReplayBackendDimensionTest, NoPendingByDefault) {
     EXPECT_TRUE(harness.backend.capabilities().supportsDimensionChange);
 }
 
+class RetryDaylightRuntime final : public ports::IGameRuntime {
+public:
+    std::vector<bool> attempts;
+
+    void setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback complete) override {
+        attempts.push_back(stopped);
+        complete(attempts.size() > 1);
+    }
+
+    ports::IDimensionRuntime&               dimensionRuntime() noexcept override { return dimension; }
+    ports::RuntimeCapabilities              capabilities() const noexcept override { return {}; }
+    bool                                    isInWorld() const noexcept override { return true; }
+    bool                                    isInServer() const noexcept override { return false; }
+    bool                                    isLeaveWorldDone() const noexcept override { return true; }
+    std::filesystem::path                   worldsRootPath() const override { return {}; }
+    ports::LivePose                         readLivePose() const override { return {}; }
+    std::vector<ports::WorldEntitySnapshot> queryWorldEntities() const override { return {}; }
+    bool                                    isOnGameThread() const noexcept override { return true; }
+    std::optional<ports::RuntimeVec3>
+    clipCameraRay(ports::RuntimeVec3 const&, ports::RuntimeVec3 const&) const override {
+        return {};
+    }
+    void                     applyCameraOverride(float, float, float, float, float, float) override {}
+    void                     clearCameraOverride() override {}
+    void                     setThirdPerson(bool) override {}
+    void                     setSimulationPaused(bool) override {}
+    void                     setLevelSimPaused(bool) override {}
+    void                     setSimulationTimeScale(float) override {}
+    void                     setHudHidden(bool) override {}
+    void                     launchWorldAsync(std::string, ReplayWorldSpec, LaunchWorldCallback) override {}
+    void                     requestLeaveWorldAsync() override {}
+    void                     deleteWorldAsync(std::string, std::filesystem::path) override {}
+    void                     setInboundPacketObserver(InboundPacketObserver) override {}
+    void                     setPacketCaptureEnabled(bool) override {}
+    void                     setReplayIsolation(bool, bool, bool) override {}
+    void                     enqueueGameThread(GameThreadTask task) override { task(); }
+    bool                     injectPacketOnGameThread(uint16_t, std::string_view) override { return true; }
+    uint64_t                 subChunkRequestCount() const noexcept override { return 0; }
+    std::vector<std::string> takePendingSubChunkRequests() override { return {}; }
+    void                     applyWorldTime(int32_t) override {}
+    void                     pinWeather(float, float, float) override {}
+    void                     setDaylightCycleStopped(bool) override {}
+    void                     setWorldEnvActive(bool) override {}
+    void                     publishWorldTimeState(int, bool, float) override {}
+    void                     publishWorldTimeOverride(std::optional<double>) override {}
+    void                     publishWeatherOverride(ReplayWeatherMode) override {}
+    void                     setSolidSky(bool, uint32_t) override {}
+    void                     setEntityVisibility(EntityVisibilityState const&) override {}
+    void                     clearEntityVisibility() override {}
+    void                     clearReplayParticles() override {}
+    void                     setExportTimelineActive(bool) override {}
+
+private:
+    FakeGameRuntime dimension;
+};
+
+format::ByteBuffer lockedStartGame() {
+    format::ByteBuffer buf;
+    buf.writeVarInt64(-1);
+    buf.writeUnsignedVarInt64(1);
+    buf.writeVarInt(1);
+    for (int i = 0; i < 5; ++i) buf.writeFloat(0.0f); // Position and rotation.
+    buf.writeUnsignedInt64(1);
+    buf.writeByte(0);
+    buf.writeByte(0);
+    buf.writeString("minecraft:plains");
+    buf.writeVarInt(0);
+    buf.writeVarInt(1);
+    buf.writeVarInt(0);
+    buf.writeBool(false);
+    buf.writeVarInt(2);
+    buf.writeVarInt(0);
+    buf.writeVarInt(64);
+    buf.writeVarInt(0);
+    buf.writeBool(false);
+    buf.writeVarInt(0);
+    buf.writeBool(false);
+    buf.writeBool(false);
+    buf.writeBool(false);
+    buf.writeVarInt(1261); // Day cycle stop time.
+    buf.writeUnsignedVarInt(0);
+    buf.writeBool(false);
+    buf.writeString("");
+    buf.writeFloat(0.0f);
+    buf.writeFloat(0.0f);
+    buf.writeUnsignedVarInt(0); // No game rule overrides.
+    return buf;
+}
+
+TEST(GameRuntimeReplayBackendDimensionTest, FailedStartGameDaylightStopRetriesOnNextEnforce) {
+    FakePlatformHost         host;
+    ScopedFakePlatformHost   scopedHost(host);
+    RetryDaylightRuntime     runtime;
+    GameRuntimeReplayBackend backend(runtime);
+    backend.applyConfigurationPacket(protocol::PacketIds::StartGame, lockedStartGame().view());
+    ASSERT_EQ(runtime.attempts, (std::vector<bool>{true}));
+    backend.enforceReplayWorldTime();
+    EXPECT_EQ(runtime.attempts, (std::vector<bool>{true, true}));
+    backend.enforceReplayWorldTime();
+    EXPECT_EQ(runtime.attempts.size(), 2u);
+}
+
+TEST(GameRuntimeReplayBackendDimensionTest, CameraRollAndParticleCapabilitiesTrackRuntimeIndependently) {
+    JoinedBackend harness;
+    for (bool cameraRoll : {true, false}) {
+        harness.runtime.caps.cameraRoll    = cameraRoll;
+        harness.runtime.caps.hideParticles = !cameraRoll;
+        auto const caps                    = harness.backend.capabilities();
+        EXPECT_EQ(caps.supportsCameraRoll, cameraRoll);
+        EXPECT_EQ(caps.supportsHideParticles, !cameraRoll);
+    }
+}
+
+TEST(GameRuntimeReplayBackendDimensionTest, QueuedSetTimeReappliesLockOnlyAfterItsBatchCompletes) {
+    JoinedBackend harness;
+    harness.backend.setTimeOfDayOverride(6000.0);
+    for (size_t i = 0; i < ReplayPacketStreamer::kDefaultMaxNormalBatch; ++i) {
+        harness.backend.applyGamePacket(protocol::PacketIds::UpdateBlock, "ahead");
+    }
+    format::ByteBuffer time;
+    time.writeVarInt(9000);
+    harness.backend.applyGamePacket(protocol::PacketIds::SetTime, time.view());
+    harness.backend.enforceReplayWorldTime();
+    auto const writesBeforeDispatch = harness.runtime.appliedWorldTimes.size();
+    ASSERT_GT(writesBeforeDispatch, 0u);
+    harness.poll();
+    ASSERT_EQ(harness.backend.streamer().pendingNormalCount(), 1u);
+    EXPECT_EQ(harness.runtime.appliedWorldTimes.size(), writesBeforeDispatch);
+    harness.poll();
+    ASSERT_FALSE(harness.runtime.injectedPackets.empty());
+    EXPECT_EQ(harness.runtime.injectedPackets.back().first, protocol::PacketIds::SetTime);
+    EXPECT_EQ(harness.runtime.appliedWorldTimes.size(), writesBeforeDispatch + 1);
+    EXPECT_EQ(harness.runtime.appliedWorldTimes.back(), 6000);
+}
+
 TEST(GameRuntimeReplayBackendDimensionTest, DimensionChangeMarksPending) {
     JoinedBackend harness;
     harness.backend.beginDimensionChange(1);
@@ -105,7 +240,7 @@ TEST(GameRuntimeReplayBackendDimensionTest, ChangeDimensionPacketMarksPendingWit
 }
 
 TEST(GameRuntimeReplayBackendDimensionTest, ChangeDimensionUsesPacketPositionAndGatesOrdinaryPackets) {
-    JoinedBackend harness;
+    JoinedBackend      harness;
     format::ByteBuffer packet;
     packet.writeVarInt(2);
     packet.writeFloat(-12.5f);
@@ -202,7 +337,7 @@ TEST(GameRuntimeReplayBackendDimensionTest, SinglePointReplayIsolationTracksLife
 
 TEST(GameRuntimeReplayBackendDimensionTest, MismatchOrUnavailableClientInterruptsSettling) {
     JoinedBackend harness;
-    auto& snapshot = harness.runtime.dimensionSnapshot;
+    auto&         snapshot = harness.runtime.dimensionSnapshot;
     harness.backend.beginDimensionChange(1);
     harness.poll();
     harness.poll();
@@ -313,7 +448,7 @@ TEST(GameRuntimeReplayBackendDimensionTest, SameDimensionSnapshotIsReadyWithoutT
 
 TEST(GameRuntimeReplayBackendDimensionTest, CrossDimensionSnapshotDefersWithRecordedPose) {
     JoinedBackend harness;
-    auto const ctx = snapshotInDimension(1);
+    auto const    ctx = snapshotInDimension(1);
     EXPECT_EQ(harness.backend.prepareSnapshot(1, ctx), SnapshotPrepareResult::Deferred);
     EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
     EXPECT_FALSE(harness.runtime.suppressServerSubTick);

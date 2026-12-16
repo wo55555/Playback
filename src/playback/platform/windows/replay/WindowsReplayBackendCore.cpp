@@ -116,7 +116,7 @@ void WindowsReplayBackend::bindSession(ports::IReplaySession* session, core::rep
 }
 
 ports::ReplayBackendCapabilities WindowsReplayBackend::capabilities() const noexcept {
-    return ports::ReplayBackendCapabilities{
+    ports::ReplayBackendCapabilities caps{
         .supportsLiveWorld         = true,
         .supportsSeekFreeze        = true,
         .supportsDimensionChange   = true,
@@ -132,15 +132,17 @@ ports::ReplayBackendCapabilities WindowsReplayBackend::capabilities() const noex
         .ownsNativeObserverCamera  = true,
         .ownsNativeEntityRoster    = true,
     };
+    caps.supportsCameraRoll    = true;
+    caps.supportsHideParticles = true;
+    return caps;
 }
 
 void WindowsReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const& context) {
-    mReplayFilePath        = context.filePath;
-    mMeta                  = context.meta;
-    mCompatibilityMode     = context.compatibilityReport.mode;
-    mUsingPersistentChunks = context.usingPersistentChunks;
-    mSnapshotContexts      = context.snapshotContexts;
-    mInitialConfigPackets  = context.initialConfigPackets;
+    mReplayFilePath       = context.filePath;
+    mMeta                 = context.meta;
+    mCompatibilityMode    = context.compatibilityReport.mode;
+    mSnapshotContexts     = context.snapshotContexts;
+    mInitialConfigPackets = context.initialConfigPackets;
     mActiveSnapshotContext.reset();
     {
         std::scoped_lock lock(mCompatibilityMutex);
@@ -150,7 +152,6 @@ void WindowsReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const& co
         mDroppedBlocks       = 0;
         mDroppedEntities     = 0;
         mDroppedItems        = 0;
-        mRecordedGameVersion = mMeta.gameVersion;
     }
 
     mCurrentTick            = 0;
@@ -636,7 +637,7 @@ void WindowsReplayBackend::clearReplayData() {
     mObserverServerPositionDirty = false;
     mLastObserverServerSyncChunk.reset();
     invalidateObserverServerSync();
-    mEnvironment.state().reset();
+    mEnvironment.reset();
     mWeatherRendererNeedsPrime = false;
     mLastPrimedWeatherPos.reset();
     mReplayHasServerResourcePacks          = false;
@@ -666,9 +667,8 @@ void WindowsReplayBackend::clearReplayData() {
     mReplayPlayer = nullptr;
     clearNetworkContext();
     mReplayFilePath.clear();
-    mMeta                  = core::format::PlaybackMeta{};
-    mCompatibilityMode     = core::format::ReplayCompatibilityMode::SameProtocol;
-    mUsingPersistentChunks = false;
+    mMeta              = core::format::PlaybackMeta{};
+    mCompatibilityMode = core::format::ReplayCompatibilityMode::SameProtocol;
     {
         std::scoped_lock lock(mCompatibilityMutex);
         mCompatibilityReport = {};
@@ -677,7 +677,6 @@ void WindowsReplayBackend::clearReplayData() {
         mDroppedBlocks       = 0;
         mDroppedEntities     = 0;
         mDroppedItems        = 0;
-        mRecordedGameVersion.clear();
     }
     mSnapshotContexts.clear();
     mInitialConfigPackets.clear();

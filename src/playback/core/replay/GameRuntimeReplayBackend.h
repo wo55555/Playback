@@ -158,6 +158,9 @@ private:
     bool               closeScreenPreview();
 
     void               resetPauseState();
+    void               advanceEnvironmentGeneration();
+    void               applyStartGameDaylightStop();
+    [[nodiscard]] bool invalidateInjectedEnvironment();
     [[nodiscard]] bool shouldFreezeLevel() const noexcept;
     void               syncLevelSimPause(bool freeze);
     [[nodiscard]] EnvironmentSample
@@ -172,8 +175,12 @@ private:
         explicit GameRuntimeWorldEnvironment(ports::IGameRuntime& runtime) noexcept : mRuntime(runtime) {}
 
         void applyLevelTime(int ticks) override;
+        void applyLevelTimeAsync(int ticks, ApplyCallback onComplete) override;
         void writeWeather(float rain, float lightning, bool writeFog, float fog) override;
+        void
+        writeWeatherAsync(float rain, float lightning, bool writeFog, float fog, ApplyCallback onComplete) override;
         void setDaylightCycleStopped(bool stopped) override;
+        void setDaylightCycleStoppedAsync(bool stopped, ApplyCallback onComplete) override;
         void publishTimeState(int recordedTicks, bool daylightRunning, float partialTick) override;
         void publishTimeOverride(std::optional<double> ticks) override;
         void publishWeatherOverride(ReplayWeatherMode mode) override;
@@ -231,7 +238,11 @@ private:
     bool mInSnapshot{false};
     // StartGame records no time, so evaluate cannot publish the locked-cycle stop. This one-shot
     // mirrors that immediate setDaylightCycleStopped(true) and is cleared with the applier cache.
-    bool mStartGameDaylightStopSent{false};
+    std::shared_ptr<std::atomic<bool>> mStartGameDaylightStop{std::make_shared<std::atomic<bool>>(false)};
+    bool                               mEnvTimeOverwritePending{false};
+    bool                               mEnvWeatherOverwritePending{false};
+    uint64_t                           mEnvTimeOverwriteInjectCount{0};
+    uint64_t                           mEnvWeatherOverwriteInjectCount{0};
     // True only while this backend owns an active ModDataRegistry replay session.
     bool mModSessionActive{false};
 };

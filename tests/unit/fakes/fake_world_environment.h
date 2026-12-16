@@ -4,6 +4,7 @@
 
 #include <optional>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace playback::testing::fakes {
@@ -26,6 +27,9 @@ struct RecordedTimeState {
 class FakeWorldEnvironment final : public ports::IWorldEnvironment {
 public:
     std::optional<int> scriptedLevelTime;
+    bool               asyncResult{true};
+    bool               deferWeather{false};
+    ApplyCallback      pendingWeather;
 
     std::vector<int>                             appliedLevelTimes;
     std::vector<RecordedWeatherWrite>            weatherWrites;
@@ -44,6 +48,22 @@ public:
     }
 
     void setDaylightCycleStopped(bool stopped) override { daylightStopped.push_back(stopped); }
+
+    void applyLevelTimeAsync(int ticks, ApplyCallback onComplete) override {
+        applyLevelTime(ticks);
+        onComplete(asyncResult);
+    }
+
+    void setDaylightCycleStoppedAsync(bool stopped, ApplyCallback onComplete) override {
+        setDaylightCycleStopped(stopped);
+        onComplete(asyncResult);
+    }
+
+    void writeWeatherAsync(float rain, float lightning, bool writeFog, float fog, ApplyCallback onComplete) override {
+        writeWeather(rain, lightning, writeFog, fog);
+        if (deferWeather) pendingWeather = std::move(onComplete);
+        else onComplete(asyncResult);
+    }
 
     void publishTimeState(int recordedTicks, bool daylightRunning, float partialTick) override {
         timeStates.push_back(RecordedTimeState{recordedTicks, daylightRunning, partialTick});

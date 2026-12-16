@@ -45,6 +45,9 @@ public:
     };
 
     using PreSampledPreview = playback::core::replay::PreSampledPreview;
+    using CameraRayClipFn =
+        std::function<state::editing::model::
+                          Vec3(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target)>;
 
     void reset() noexcept;
 
@@ -66,7 +69,12 @@ public:
     void               setFollowThirdPerson(bool thirdPerson) noexcept;
 
     [[nodiscard]] ports::OrbitCameraSnapshot thirdPersonOrbitSnapshot() const noexcept;
-    void adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, float deltaDistance) noexcept;
+    void                                     adjustThirdPersonOrbit(
+                                            float                                             deltaYaw,
+                                            float                                             deltaPitch,
+                                            float                                             deltaDistance,
+                                            std::optional<keyframe::CameraRenderState> const& seedAnchor = std::nullopt
+                                        ) noexcept;
     void resetThirdPersonOrbit() noexcept;
 
     void adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) noexcept;
@@ -75,7 +83,8 @@ public:
 
     [[nodiscard]] ports::CapturedCameraPose captureClientCamera(
         std::optional<keyframe::CameraRenderState> const& followedAnchor,
-        ports::LivePose const&                            livePose
+        ports::LivePose const&                            livePose,
+        CameraRayClipFn const&                            clipRayFn = {}
     ) const noexcept;
 
     [[nodiscard]] bool wantsPreviewTimelineSample() const noexcept {
@@ -90,11 +99,15 @@ public:
         std::function<std::optional<keyframe::CameraRenderState>(ReplaySampleTime const&, std::string const&)> const&
                                sampleEntityFn,
         ports::LivePose const& livePose,
-        PreSampledPreview      preSampledPreview = {}
+        PreSampledPreview      preSampledPreview = {},
+        CameraRayClipFn const& clipRayFn         = {}
     );
 
 private:
     void requestNativePoseSync() noexcept;
+    void seedOrbitFromAnchor(keyframe::CameraRenderState const& anchor) noexcept;
+    [[nodiscard]] keyframe::CameraRenderState
+    orbitCameraPose(keyframe::CameraRenderState const& anchor, CameraRayClipFn const& clipRayFn) const noexcept;
 
     FreeCameraPose              mFreePose{};
     keyframe::CameraRenderState mLastAppliedPose{};
@@ -108,6 +121,7 @@ private:
     float                       mOrbitDist{4.0f};
     float                       mOrbitYaw{0.0f};
     float                       mOrbitPitch{15.0f};
+    bool                        mOrbitInitialized{false};
     bool                        mWasApplyingOverride{false};
     uint32_t                    mPendingNativeSyncFrames{0};
     bool                        mPendingNativeSyncPushed{false};

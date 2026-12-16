@@ -92,6 +92,19 @@ uint32_t solidSkyClearRgba() noexcept {
     return ((gSolidSkyColor.load(std::memory_order_relaxed) & 0xFFFFFFu) << 8) | 0xFFu;
 }
 
+SolidSkyEvalResult evaluateReplaySolidSky(SolidSkyEvalInputs const& in) noexcept {
+    SolidSkyEvalResult res{.apply = in.active && in.solidSkyEnabled};
+    if (in.active && !in.rendererSupported) {
+        res.reason = ReplaySkyInactiveReason::Renderer;
+    } else if (in.active && (!in.hasDimension || in.dimensionId != 0 || in.isEndDimensionView)) {
+        res.reason = ReplaySkyInactiveReason::Dimension;
+    } else if (in.active && in.cameraUnderLiquid) {
+        res.reason = ReplaySkyInactiveReason::UnderLiquid;
+    }
+    if (res.reason != ReplaySkyInactiveReason::None) res.apply = false;
+    return res;
+}
+
 void recordReplaySolidSkyEvaluation(bool applied, ReplaySkyInactiveReason reason) noexcept {
     gSolidSkyBlocker.store(static_cast<uint8_t>(reason), std::memory_order_relaxed);
     gSolidSkyReason.store(static_cast<uint8_t>(reason), std::memory_order_relaxed);

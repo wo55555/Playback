@@ -16,9 +16,7 @@
 namespace playback::platform::android {
 
 // Adapts AndroidGameRuntime to the platform-independent ports::IGameRuntime interface.
-class AndroidGameRuntimePort final
-    : public ports::IGameRuntime
-    , public ports::IWorldPicker {
+class AndroidGameRuntimePort final : public ports::IGameRuntime, public ports::IWorldPicker {
 public:
     AndroidGameRuntimePort() = default;
     ~AndroidGameRuntimePort() override;
@@ -43,48 +41,54 @@ public:
     [[nodiscard]] std::optional<ports::RuntimeVec3>
     clipCameraRay(ports::RuntimeVec3 const& anchor, ports::RuntimeVec3 const& target) const override;
 
-    void applyCameraOverride(float x, float y, float z, float yaw, float pitch, float fov) override;
-    void clearCameraOverride() override;
-    void setThirdPerson(bool thirdPerson) override;
-    void setSimulationPaused(bool paused) override;
-    void setSimulationTimeScale(float speed) override;
-    void applyWorldTime(int32_t ticks) override;
-    void setLevelSimPaused(bool paused) override;
-    void                  pinWeather(float rain, float lightning, float fog) override;
-    void                  setDaylightCycleStopped(bool stopped) override;
-    void                  setWorldEnvActive(bool active) override;
-    void                  publishWorldTimeState(int recordedTicks, bool daylightRunning, float partialTick) override;
-    void                  publishWorldTimeOverride(std::optional<double> ticks) override;
-    void                  publishWeatherOverride(core::replay::ReplayWeatherMode mode) override;
-    void                  setSolidSky(bool enabled, uint32_t color) override;
-    void                  setEntityVisibility(core::replay::EntityVisibilityState const& state) override;
-    void                  clearEntityVisibility() override;
-    void                  clearReplayParticles() override;
-    void                  setExportTimelineActive(bool active) override;
-    [[nodiscard]] bool    mountReplayResourcePacks(std::filesystem::path const& replayFile) override;
-    void                  unmountReplayResourcePacks() override;
+    void               applyCameraOverride(float x, float y, float z, float yaw, float pitch, float fov) override;
+    void               clearCameraOverride() override;
+    void               setThirdPerson(bool thirdPerson) override;
+    void               setSimulationPaused(bool paused) override;
+    void               setSimulationTimeScale(float speed) override;
+    void               applyWorldTime(int32_t ticks) override;
+    void               setLevelSimPaused(bool paused) override;
+    void               pinWeather(float rain, float lightning, float fog) override;
+    void               setDaylightCycleStopped(bool stopped) override;
+    void               applyWorldTimeAsync(int32_t ticks, EnvApplyCallback onComplete) override;
+    void               pinWeatherAsync(float rain, float lightning, float fog, EnvApplyCallback onComplete) override;
+    void               setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback onComplete) override;
+    void               setWorldEnvActive(bool active) override;
+    void               publishWorldTimeState(int recordedTicks, bool daylightRunning, float partialTick) override;
+    void               publishWorldTimeOverride(std::optional<double> ticks) override;
+    void               publishWeatherOverride(core::replay::ReplayWeatherMode mode) override;
+    void               setSolidSky(bool enabled, uint32_t color) override;
+    void               setEntityVisibility(core::replay::EntityVisibilityState const& state) override;
+    void               clearEntityVisibility() override;
+    void               clearReplayParticles() override;
+    void               setExportTimelineActive(bool active) override;
+    [[nodiscard]] bool mountReplayResourcePacks(std::filesystem::path const& replayFile) override;
+    void               unmountReplayResourcePacks() override;
     [[nodiscard]] ports::IDimensionRuntime& dimensionRuntime() noexcept override;
-    void setHudHidden(bool hidden) override;
+    void                                    setHudHidden(bool hidden) override;
 
-    void launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) override;
+    void
+    launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) override;
     void requestLeaveWorldAsync() override;
     void deleteWorldAsync(std::string levelId, std::filesystem::path worldsRoot) override;
 
-    void                   setInboundPacketObserver(InboundPacketObserver observer) override;
-    void                   setPacketCaptureEnabled(bool active) override;
-    void                   setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick) override;
-    void                   enqueueGameThread(GameThreadTask task) override;
-    [[nodiscard]] bool     injectPacketOnGameThread(uint16_t packetId, std::string_view payload) override;
+    void               setInboundPacketObserver(InboundPacketObserver observer) override;
+    void               setPacketCaptureEnabled(bool active) override;
+    void               setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick) override;
+    void               enqueueGameThread(GameThreadTask task) override;
+    [[nodiscard]] bool injectPacketOnGameThread(uint16_t packetId, std::string_view payload) override;
     [[nodiscard]] uint32_t
     applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch) override;
     [[nodiscard]] bool
     applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry) override;
-    [[nodiscard]] uint64_t subChunkRequestCount() const noexcept override;
+    [[nodiscard]] uint64_t                 subChunkRequestCount() const noexcept override;
     [[nodiscard]] std::vector<std::string> takePendingSubChunkRequests() override;
 
-    [[nodiscard]] std::optional<std::array<int, 3>>
-    pickBlock(std::array<float, 3> const& origin, std::array<float, 3> const& direction, float maxDistance)
-        const override;
+    [[nodiscard]] std::optional<std::array<int, 3>> pickBlock(
+        std::array<float, 3> const& origin,
+        std::array<float, 3> const& direction,
+        float                       maxDistance
+    ) const override;
     [[nodiscard]] uint64_t requestBlockPick(
         std::array<float, 3> const& origin,
         std::array<float, 3> const& direction,

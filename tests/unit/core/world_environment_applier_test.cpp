@@ -139,6 +139,57 @@ TEST(WorldEnvironmentApplierTest, AndroidSecondIdenticalEnforceDoesNotReapply) {
     EXPECT_EQ(sink.daylightStopped.size(), 1u);
 }
 
+TEST(WorldEnvironmentApplierTest, FailedAsyncWritesRetryUntilConfirmed) {
+    FakeWorldEnvironment    sink;
+    WorldEnvironmentApplier controller{sink};
+    controller.state().setRecordedTime(1000);
+    controller.state().noteStartRaining(65535);
+    sink.asyncResult = false;
+    controller.enforce(liveSample());
+    sink.asyncResult = true;
+    controller.enforce(liveSample());
+    controller.enforce(liveSample());
+
+    EXPECT_EQ(sink.appliedLevelTimes, (std::vector<int>{1000, 1000}));
+    EXPECT_EQ(sink.daylightStopped, (std::vector<bool>{false, false}));
+    ASSERT_EQ(sink.weatherWrites.size(), 2u);
+    EXPECT_TRUE(sink.weatherWrites.back().writeFog);
+    EXPECT_FLOAT_EQ(sink.weatherWrites.back().rain, 1.0f);
+}
+
+TEST(WorldEnvironmentApplierTest, PreviousWorldWeatherCompletionCannotCommitRecordedRain) {
+    FakeWorldEnvironment    sink;
+    WorldEnvironmentApplier controller{sink};
+    controller.state().noteStartRaining(65535);
+    sink.deferWeather = true;
+    controller.enforce(liveSample());
+    ASSERT_TRUE(sink.pendingWeather);
+    controller.advanceWorldGeneration();
+    sink.pendingWeather(true);
+    sink.deferWeather = false;
+    controller.enforce(liveSample());
+    ASSERT_EQ(sink.weatherWrites.size(), 2u);
+    EXPECT_TRUE(sink.weatherWrites.back().writeFog);
+    EXPECT_FLOAT_EQ(sink.weatherWrites.back().fog, 1.0f);
+}
+
+TEST(WorldEnvironmentApplierTest, InvalidatingTimeOrWeatherReappliesOnlyThatValue) {
+    FakeWorldEnvironment    sink;
+    WorldEnvironmentApplier controller{sink};
+    controller.state().setRecordedTime(1000);
+    controller.state().noteStartRaining(65535);
+    controller.enforce(liveSample());
+    controller.invalidateAppliedTime();
+    controller.enforce(liveSample());
+    EXPECT_EQ(sink.appliedLevelTimes, (std::vector<int>{1000, 1000}));
+    EXPECT_EQ(sink.weatherWrites.size(), 1u);
+    controller.invalidateAppliedWeather();
+    controller.enforce(liveSample());
+    EXPECT_EQ(sink.appliedLevelTimes.size(), 2u);
+    ASSERT_EQ(sink.weatherWrites.size(), 2u);
+    EXPECT_FLOAT_EQ(sink.weatherWrites.back().rain, 1.0f);
+}
+
 TEST(WorldEnvironmentApplierTest, AndroidFogEqualsRainWhenWriteFogIsFalse) {
     FakeWorldEnvironment    sink;
     WorldEnvironmentApplier controller{sink};

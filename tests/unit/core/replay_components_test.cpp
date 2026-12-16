@@ -1,10 +1,13 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
+#include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayChunkSchedule.h"
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayModDataRouter.h"
+#include "playback/keyframe/CameraTimelineRegistry.h"
+#include "playback/keyframe/ThirdPersonPullBack.h"
 #include "playback/ports/ZipArchive.h"
 
 #include <chrono>
@@ -80,6 +83,86 @@ ReplayChunkSchedule makeSampleSchedule() {
     };
     schedule.load(chunks, 180, {100});
     return schedule;
+}
+
+constexpr keyframe::CameraRenderState followEye{2.0f, 64.0f, -3.0f, 50.0f, -30.0f, 0.0f, 70.0f};
+
+// Check the full ray and its clipped endpoint independently of the camera output.
+ReplayCameraController::CameraRayClipFn followClip(float yaw, float pitch) {
+    auto eye            = followEye;
+    eye.yaw             = yaw;
+    eye.pitch           = pitch;
+    auto const expected = keyframe::thirdPersonFollowPose(eye, nullptr);
+    return [expected](auto const& anchor, auto const& target) {
+        EXPECT_FLOAT_EQ(anchor.x, followEye.x);
+        EXPECT_FLOAT_EQ(anchor.y, followEye.y);
+        EXPECT_FLOAT_EQ(anchor.z, followEye.z);
+        EXPECT_NEAR(target.x, expected.x, 0.0001f);
+        EXPECT_NEAR(target.y, expected.y, 0.0001f);
+        EXPECT_NEAR(target.z, expected.z, 0.0001f);
+        return anchor;
+    };
+}
+
+void expectClippedFollow(auto const& pose, float yaw, float pitch) {
+    EXPECT_FLOAT_EQ(pose.x, followEye.x);
+    EXPECT_FLOAT_EQ(pose.y, followEye.y);
+    EXPECT_FLOAT_EQ(pose.z, followEye.z);
+    EXPECT_FLOAT_EQ(pose.yaw, yaw);
+    EXPECT_FLOAT_EQ(pose.pitch, pitch);
+}
+
+TEST(ReplayCameraControllerTest, ManualThirdPersonSeedsFromEyeOnFirstAdjustmentOrFrame) {
+    ReplayCameraController camera;
+    camera.setFollowRecordedPlayer(true);
+    camera.setFollowThirdPerson(true);
+    camera.adjustThirdPersonOrbit(10.0f, 5.0f, 0.0f, followEye);
+    auto frame = camera.evaluateFrame(true, false, {}, followEye, {}, {}, {}, followClip(60.0f, -25.0f));
+    EXPECT_TRUE(frame.applyOverride);
+    expectClippedFollow(frame, 60.0f, -25.0f);
+
+    camera.resetThirdPersonOrbit();
+    frame = camera.evaluateFrame(true, false, {}, followEye, {}, {}, {}, followClip(followEye.yaw, followEye.pitch));
+    expectClippedFollow(frame, followEye.yaw, followEye.pitch);
+    EXPECT_FLOAT_EQ(camera.thirdPersonOrbitSnapshot().yaw, followEye.yaw);
+    EXPECT_FLOAT_EQ(camera.thirdPersonOrbitSnapshot().pitch, followEye.pitch);
+}
+
+TEST(ReplayCameraControllerTest, CapturesClippedThirdPersonPoseBeforeFirstFrame) {
+    ReplayCameraController camera;
+    camera.setFollowRecordedPlayer(true);
+    camera.setFollowThirdPerson(true);
+    auto const pose = camera.captureClientCamera(followEye, {}, followClip(followEye.yaw, followEye.pitch));
+    expectClippedFollow(pose, followEye.yaw, followEye.pitch);
+}
+
+TEST(ReplayCameraControllerTest, ThirdPersonPreviewClipsAlongSubjectViewRay) {
+    namespace model = state::editing::model;
+    model::EditorStateExt project;
+    project.totalTicks       = 10;
+    auto& track              = project.cameras.emplace_back();
+    track.id                 = "camera";
+    auto& clip               = track.clips.emplace_back();
+    clip.inTick              = 0;
+    clip.outTick             = 10;
+    track.keysByTick[0].mode = model::CameraKeyframeMode::ThirdPerson;
+    auto timeline            = std::make_shared<keyframe::CameraTimelineEvaluator>(project, track.id);
+    ASSERT_FALSE(timeline->shotAt(1).isEvaluatorDriven());
+    keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+    ReplayCameraController camera;
+    auto const             frame = camera.evaluateFrame(
+        true,
+        false,
+        ReplaySampleTime{1, 1},
+        {},
+        [](auto const&, auto const&) { return followEye; },
+        {},
+        {},
+        followClip(followEye.yaw, followEye.pitch)
+    );
+    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+    EXPECT_TRUE(frame.thirdPersonValue);
+    expectClippedFollow(frame, followEye.yaw, followEye.pitch);
 }
 
 TEST(ReplayChunkScheduleTest, LocatesTicksAcrossMultiChunkScheduleAndClampsOutOfRange) {

@@ -1204,7 +1204,8 @@ void ReplayEngine::tickFrame(float dtSeconds) {
                     return sampleEntityAnchorLocked(time, choice);
                 },
                 livePose,
-                preSampledPreview
+                preSampledPreview,
+                [this](auto const& anchor, auto const& target) { return mBackend.clipCameraRay(anchor, target); }
             );
         }
     }
@@ -1582,7 +1583,9 @@ std::optional<ports::CapturedCameraPose> ReplayEngine::captureClientCamera() con
             followedAnchor = sampleEntityAnchorLocked(*sampleTime, mCamera.userSubjectChoice());
         }
     }
-    return mCamera.captureClientCamera(followedAnchor, livePose);
+    return mCamera.captureClientCamera(followedAnchor, livePose, [this](auto const& anchor, auto const& target) {
+        return mBackend.clipCameraRay(anchor, target);
+    });
 }
 
 ports::OrbitCameraSnapshot ReplayEngine::thirdPersonOrbitSnapshot() const {
@@ -1659,8 +1662,15 @@ void ReplayEngine::adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, floa
         mBackend.adjustNativeThirdPersonOrbit(deltaYaw, deltaPitch, deltaDistance);
         return;
     }
-    std::lock_guard lock(mMutex);
-    mCamera.adjustThirdPersonOrbit(deltaYaw, deltaPitch, deltaDistance);
+    bool const                                 joined = hasJoinedReplayWorld();
+    std::lock_guard                            lock(mMutex);
+    std::optional<keyframe::CameraRenderState> followedAnchor;
+    if (mCamera.isFollowingRecordedPlayer()) {
+        if (auto const sampleTime = mClock.entityRenderSampleTime(joined || mActive.load(std::memory_order_acquire))) {
+            followedAnchor = sampleEntityAnchorLocked(*sampleTime, mCamera.userSubjectChoice());
+        }
+    }
+    mCamera.adjustThirdPersonOrbit(deltaYaw, deltaPitch, deltaDistance, followedAnchor);
 }
 
 void ReplayEngine::adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) {

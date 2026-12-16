@@ -171,6 +171,8 @@ ports::PlatformTraits AndroidPlatformHost::traits() const noexcept {
         .supportsExternalAudio      = true,
         .usesOverlayViewport        = true,
         .exportsAtNativeSurfaceSize = false,
+        .supportsCameraRoll         = false,
+        .supportsHideParticles      = false,
     };
 }
 

@@ -9,6 +9,7 @@
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/keyframe/SpeedTimelineEvaluator.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/ClipOps.h"
 
 #include "imgui.h"
@@ -197,12 +198,12 @@ bool drawTargetDropdownButton(char const* id, char const* label, char const* ico
 
 template <typename OnPickFn>
 void drawCompactSubjectPicker(
-    char const*         idPrefix,
+    char const*               idPrefix,
     EditorFrameContext const& ctx,
-    char const*         label,
-    std::string const&  currentUuid,
-    bool                mixed,
-    OnPickFn&&          onPick
+    char const*               label,
+    std::string const&        currentUuid,
+    bool                      mixed,
+    OnPickFn&&                onPick
 ) {
     ImGui::PushID(idPrefix);
     ImGui::TextDisabled("%s", label);
@@ -321,7 +322,7 @@ void clearTransformDrafts() noexcept {
 }
 
 void drawMixedCutsFooter(
-    EditorFrameContext const&                                    ctx,
+    EditorFrameContext const&                              ctx,
     std::vector<state::editing::model::KeyframeRef> const& refs,
     size_t                                                 keyframeCount,
     bool                                                   anySelectedKeyframeUnlocked
@@ -1446,7 +1447,7 @@ bool DetailsPanel::drawKeyframes(EditorFrameContext const& ctx) {
 }
 
 void DetailsPanel::drawKeyframeInterpolationRows(
-    EditorFrameContext const&                          ctx,
+    EditorFrameContext const&                    ctx,
     state::editing::model::CameraEntity const&   camera,
     int                                          originalTick,
     state::editing::model::CameraKeyframe const& keyframe
@@ -1606,12 +1607,13 @@ bool DetailsPanel::drawKeyframe(EditorFrameContext const& ctx) {
         }
     }
 
-    int         tick       = originalTick;
-    float const scale      = metrics::scale();
-    float const labelWidth = keyframeLabelWidth();
-    auto const  yawLabel   = "playback.refactorEditor.details.yaw"_tr();
-    auto const  pitchLabel = "playback.refactorEditor.details.pitch"_tr();
-    auto const  rollLabel  = "playback.refactorEditor.details.roll"_tr();
+    int         tick         = originalTick;
+    float const scale        = metrics::scale();
+    float const labelWidth   = keyframeLabelWidth();
+    auto const  yawLabel     = "playback.refactorEditor.details.yaw"_tr();
+    auto const  pitchLabel   = "playback.refactorEditor.details.pitch"_tr();
+    auto const  rollLabel    = "playback.refactorEditor.details.roll"_tr();
+    bool const  supportsRoll = ports::platformHost().traits().supportsCameraRoll;
     if (camera->locked || !isFree) {
         sPositionDraft.clear();
         sRotationDraft.clear();
@@ -1802,6 +1804,7 @@ bool DetailsPanel::drawKeyframe(EditorFrameContext const& ctx) {
             ImGui::Dummy({0.0f, 2.0f * scale});
             float roll      = key->second.roll;
             bool  rollEnded = false;
+            ImGui::BeginDisabled(!supportsRoll);
             property::numericSliderRow(
                 "##roll",
                 rollLabel.c_str(),
@@ -1814,7 +1817,8 @@ bool DetailsPanel::drawKeyframe(EditorFrameContext const& ctx) {
                 ctx.uiMetrics.enableAntiDriftNumeric,
                 &rollEnded
             );
-            if (rollEnded && std::isfinite(roll)) {
+            ImGui::EndDisabled();
+            if (supportsRoll && rollEnded && std::isfinite(roll)) {
                 bool const draft = sRotationDraft.matches(camera->id, originalTick);
                 auto const pose  = rotationCommitValues(
                     key->second.yaw,
@@ -2093,6 +2097,7 @@ bool DetailsPanel::drawKeyframe(EditorFrameContext const& ctx) {
             ImGui::Dummy({0.0f, 2.0f * scale});
             float roll3p      = key->second.thirdPersonRoll;
             bool  roll3pEnded = false;
+            ImGui::BeginDisabled(!supportsRoll);
             property::numericSliderRow(
                 "##keyframe-3p-roll",
                 rollLabel.c_str(),
@@ -2105,7 +2110,8 @@ bool DetailsPanel::drawKeyframe(EditorFrameContext const& ctx) {
                 ctx.uiMetrics.enableAntiDriftNumeric,
                 &roll3pEnded
             );
-            if (roll3pEnded && std::isfinite(roll3p)) {
+            ImGui::EndDisabled();
+            if (supportsRoll && roll3pEnded && std::isfinite(roll3p)) {
                 bool const draft = sThirdPersonRotationDraft.matches(camera->id, originalTick);
                 auto const pose  = rotationCommitValues(
                     key->second.thirdPersonYaw,

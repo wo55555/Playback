@@ -297,6 +297,34 @@ TEST(ReplayWorldEnvCoreTest, ResolvesRecordedAndOverrideTimeWeatherAndSolidSky) 
     EXPECT_EQ(vis::rainFallbackBiome(), nullptr);
 }
 
+TEST(ReplayWorldEnvCoreTest, EvaluatesSolidSkyForDimensionLiquidAndRenderer) {
+    namespace vis = playback::visuals;
+    using Reason  = vis::ReplaySkyInactiveReason;
+    vis::SolidSkyEvalInputs
+         input{.active = true, .solidSkyEnabled = true, .rendererSupported = true, .hasDimension = true};
+    auto check = [&](bool apply, Reason reason) {
+        auto const result = vis::evaluateReplaySolidSky(input);
+        EXPECT_EQ(result.apply, apply);
+        EXPECT_EQ(result.reason, reason);
+    };
+    check(true, Reason::None);
+    input.solidSkyEnabled = false;
+    for (int dimension : {1, 2}) {
+        input.dimensionId = dimension;
+        check(false, Reason::Dimension);
+    }
+    input.dimensionId        = 0;
+    input.solidSkyEnabled    = true;
+    input.isEndDimensionView = true;
+    check(false, Reason::Dimension);
+    input.isEndDimensionView = false;
+    input.cameraUnderLiquid  = true;
+    check(false, Reason::UnderLiquid);
+    input.cameraUnderLiquid = false;
+    input.rendererSupported = false;
+    check(false, Reason::Renderer);
+}
+
 TEST(RecordIndicatorAndUiLayoutTest, RestoresLastVisibleIndicatorPositionAndTracksLayoutMetrics) {
     IndicatorAndUiLayoutGuard guard;
     namespace cfg = playback::configuration;

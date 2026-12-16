@@ -39,6 +39,8 @@ struct ReplayBackendCapabilities {
     bool usesClientTickLoop{false};
     bool ownsNativeObserverCamera{false};
     bool ownsNativeEntityRoster{false};
+    bool supportsCameraRoll{false};
+    bool supportsHideParticles{false};
 };
 
 struct ReplayCameraOffsetEvent {

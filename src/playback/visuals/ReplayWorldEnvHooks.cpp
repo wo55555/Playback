@@ -1,9 +1,10 @@
-﻿#include "ReplayWorldEnvHooks.h"
+#include "ReplayWorldEnvHooks.h"
 
 #include "RenderChunkEvictionHooks.h"
 #include "ReplayWorldEnvState.h"
 #include "playback/game/AdaptiveHook.h"
 #include "playback/game/HookGroup.h"
+#include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/game/sym/SignatureResolve.h"
 #include "playback/ports/PlatformHost.h"
@@ -495,21 +496,18 @@ void suppressSolidSkyStarBrightness(StorageT& skyState) noexcept {
 }
 
 void applySolidSky(::ViewRenderObject& view, ::Dimension const* dim, bool active) noexcept {
-    auto reason = ReplaySkyInactiveReason::None;
-    bool apply  = active && isReplaySolidSkyEnabled();
-    if (active && !isReplaySolidSkyRendererSupported()) {
-        reason = ReplaySkyInactiveReason::Renderer;
-    } else if (active
-               && (dim == nullptr || dim->getDimensionId() != DimensionType{0}
-                   || isEndDimensionViewData(view.mViewData))) {
-        reason = ReplaySkyInactiveReason::Dimension;
-    } else if (active && isCameraUnderLiquidViewData(view.mViewData)) {
-        reason = ReplaySkyInactiveReason::UnderLiquid;
-    }
-    if (reason != ReplaySkyInactiveReason::None) apply = false;
+    auto const res = evaluateReplaySolidSky({
+        .active             = active,
+        .solidSkyEnabled    = isReplaySolidSkyEnabled(),
+        .rendererSupported  = active && isReplaySolidSkyRendererSupported(),
+        .hasDimension       = dim != nullptr,
+        .dimensionId        = active && dim ? game::compat::dimensionIdValue(dim->getDimensionId()) : 0,
+        .isEndDimensionView = active && isEndDimensionViewData(view.mViewData),
+        .cameraUnderLiquid  = active && isCameraUnderLiquidViewData(view.mViewData),
+    });
     // Recorded even while the solid sky is off, so an export can tell beforehand whether it would apply.
-    recordReplaySolidSkyEvaluation(apply, reason);
-    if (!apply) return;
+    recordReplaySolidSkyEvaluation(res.apply, res.reason);
+    if (!res.apply) return;
 
     suppressSolidSkyViewData(view.mViewData);
     suppressSolidSkyStarBrightness(view.mSkyState);

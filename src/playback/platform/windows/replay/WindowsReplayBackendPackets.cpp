@@ -3,6 +3,7 @@
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayEngine.h"
 #include "playback/core/replay/ReplayEnvironmentObserver.h"
@@ -19,7 +20,6 @@
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/network/LegacyClientNetworkHandler.h"
 #include "mc/client/player/LocalPlayer.h"
-#include "mc/deps/core/utility/BinaryStream.h"
 #include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
 #include "mc/deps/nbt/CompoundTag.h"
 #include "mc/deps/shared_types/legacy/actor/ArmorSlot.h"
@@ -33,7 +33,6 @@
 #include "mc/network/packet/ClientboundMapItemDataPacket.h"
 #include "mc/network/packet/InventoryContentPacket.h"
 #include "mc/network/packet/InventorySlotPacket.h"
-#include "mc/network/packet/LevelChunkPacket.h"
 #include "mc/network/packet/MobEquipmentPacket.h"
 #include "mc/network/packet/PlayerHotbarPacket.h"
 #include "mc/network/packet/PlayerListPacket.h"
@@ -45,7 +44,6 @@
 #include "mc/network/packet/RemoveActorPacket.h"
 #include "mc/network/packet/RemoveObjectivePacket.h"
 #include "mc/network/packet/SetDisplayObjectivePacket.h"
-#include "mc/network/packet/SubChunkPacket.h"
 #include "mc/network/packet/UpdateAttributesPacket.h"
 #include "mc/network/packet/UpdatePlayerGameTypePacket.h"
 #include "mc/world/ContainerID.h"
@@ -71,13 +69,11 @@
 #include "mc/world/level/saveddata/maps/MapItemSavedData.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -478,84 +474,16 @@ void WindowsReplayBackend::applyPersistentChunk(std::string_view payload) {
             return;
         }
 
-        auto levelBase = MinecraftPackets::createPacket(MinecraftPacketIds::FullChunkData);
-        if (!levelBase || levelBase->getId() != MinecraftPacketIds::FullChunkData) {
+        auto const encoded = ports::packetCodec().encodePersistentChunkPackets(*col);
+        if (encoded.levelChunkPayload.empty() || (!col->subChunks.empty() && encoded.subChunkPayload.empty())) {
             recordDroppedFrames();
             return;
         }
-        auto& level           = static_cast<LevelChunkPacket&>(*levelBase);
-        level.mPos            = ChunkPos{col->chunkX, col->chunkZ};
-        level.mDimensionId    = game::compat::makeDimensionType(col->dimensionId);
-        level.mCacheEnabled   = false;
-        level.mSubChunksCount = 0;
-        [](auto& pkt) {
-            if constexpr (requires { pkt.mClientNeedsToRequestSubchunks; }) {
-                pkt.mClientNeedsToRequestSubchunks = true;
-            }
-        }(level);
-        level.mClientRequestSubChunkLimit = -1;
-        level.mCacheMetadata->clear();
-        level.mSerializedChunk = col->biomesAndBorders;
-
-        BinaryStream levelStream;
-        level.write(levelStream);
-        int const levelIndex =
-            cacheInlineChunkPacket(MinecraftPacketIds::FullChunkData, std::move(levelStream.mBuffer));
-        enqueueCachedChunkPacket(levelIndex, true);
-
-        if (!col->subChunks.empty()) {
-            auto subBase = MinecraftPackets::createPacket(MinecraftPacketIds::SubChunkPacket);
-            if (!subBase || subBase->getId() != MinecraftPacketIds::SubChunkPacket) {
-                recordDroppedFrames();
-                return;
-            }
-            auto& subChunkPacket          = static_cast<SubChunkPacket&>(*subBase);
-            subChunkPacket.mCacheEnabled  = false;
-            subChunkPacket.mDimensionType = game::compat::makeDimensionType(col->dimensionId);
-            subChunkPacket.mCenterPos     = SubChunkPos{col->chunkX, col->minimumSubChunkY, col->chunkZ};
-            subChunkPacket.mSubChunkData->clear();
-            subChunkPacket.mSubChunkData->reserve(col->subChunks.size());
-
-            for (auto const& persistentSub : col->subChunks) {
-                SubChunkPacket::SubChunkPosOffset offset{};
-                offset.mX         = static_cast<schar>(persistentSub.offsetX);
-                offset.mY         = static_cast<schar>(persistentSub.offsetY);
-                offset.mZ         = static_cast<schar>(persistentSub.offsetZ);
-                auto const result = persistentSub.allAir ? SubChunkPacket::SubChunkRequestResult::SuccessAllAir
-                                                         : SubChunkPacket::SubChunkRequestResult::Success;
-                subChunkPacket.mSubChunkData->emplace_back(offset, result);
-                auto& entry               = subChunkPacket.mSubChunkData->back();
-                entry.mSerializedSubChunk = persistentSub.serializedSubChunk;
-                [](auto& d) {
-                    if constexpr (requires { d.mBlobId->reset(); }) {
-                        d.mBlobId = std::nullopt;
-                    } else {
-                        d.mBlobId = 0;
-                    }
-                }(entry);
-
-                auto& hm                = *entry.mHeightMapData;
-                hm.mRenderHeightMapType = SubChunkPacket::HeightMapDataType::NoData;
-                if (persistentSub.heightMapType == 1 && persistentSub.heightMapBytes.size() == 256) {
-                    hm.mHeightMapType = SubChunkPacket::HeightMapDataType::HasData;
-                    std::array<std::array<schar, 16>, 16> hmArray{};
-                    std::memcpy(hmArray.data(), persistentSub.heightMapBytes.data(), 256);
-                    hm.mSubchunkHeightMap = hmArray;
-                } else {
-                    hm.mHeightMapType = static_cast<SubChunkPacket::HeightMapDataType>(persistentSub.heightMapType);
-                    [](auto& mapField) {
-                        if constexpr (requires { mapField->reset(); }) {
-                            mapField->reset();
-                        }
-                    }(hm.mSubchunkHeightMap);
-                }
-            }
-
-            BinaryStream subChunkStream;
-            subChunkPacket.write(subChunkStream);
-            int const subIndex =
-                cacheInlineChunkPacket(MinecraftPacketIds::SubChunkPacket, std::move(subChunkStream.mBuffer));
-            enqueueCachedChunkPacket(subIndex, false);
+        int const levelIdx = cacheInlineChunkPacket(MinecraftPacketIds::FullChunkData, encoded.levelChunkPayload);
+        enqueueCachedChunkPacket(levelIdx, true);
+        if (!encoded.subChunkPayload.empty()) {
+            int const subIdx = cacheInlineChunkPacket(MinecraftPacketIds::SubChunkPacket, encoded.subChunkPayload);
+            enqueueCachedChunkPacket(subIdx, false);
         }
     } catch (std::exception const& exception) {
         getLogger().warn("Dropping persistent chunk in cross-version mode: {}", exception.what());
@@ -564,6 +492,15 @@ void WindowsReplayBackend::applyPersistentChunk(std::string_view payload) {
         getLogger().warn("Dropping persistent chunk in cross-version mode");
         recordDroppedFrames();
     }
+}
+
+void WindowsReplayBackend::applyPersistentBlockUpdate(core::format::PersistentBlockUpdateEntry const& entry) {
+    if (!isCrossVersionMode()) return;
+    auto const* dimension   = mReplayDimension.load(std::memory_order_acquire);
+    auto const  dimensionId = mDimensionTransition.pendingDimensionId().value_or(
+        dimension ? game::compat::dimensionIdValue(dimension->getDimensionId()) : 0
+    );
+    applyPersistentBlockUpdates({.dimensionId = dimensionId, .entries = {entry}});
 }
 
 void WindowsReplayBackend::applyPersistentBlockUpdates(core::format::PersistentBlockUpdates const& batch) {

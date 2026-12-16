@@ -34,6 +34,8 @@ ports::RuntimeCapabilities AndroidGameRuntimePort::capabilities() const noexcept
     caps.blockRaycast             = rt.hasBlockRaycastHooks();
     caps.persistentBlocks         = rt.hasPersistentBlockHooks();
     caps.persistentItems          = rt.hasPersistentItemHooks();
+    caps.cameraRoll               = false;
+    caps.hideParticles            = false;
     return caps;
 }
 
@@ -189,16 +191,28 @@ void AndroidGameRuntimePort::setSimulationTimeScale(float speed) {
     AndroidGameRuntime::instance().setSimTimeScale(speed);
 }
 
-void AndroidGameRuntimePort::applyWorldTime(int32_t ticks) { AndroidGameRuntime::instance().applyWorldTime(ticks); }
+void AndroidGameRuntimePort::applyWorldTime(int32_t ticks) { applyWorldTimeAsync(ticks, {}); }
 
-void AndroidGameRuntimePort::setLevelSimPaused(bool paused) { AndroidGameRuntime::instance().setLevelSimPaused(paused); }
-
-void AndroidGameRuntimePort::pinWeather(float rain, float lightning, float fog) {
-    AndroidGameRuntime::instance().pinWeather(rain, lightning, fog);
+void AndroidGameRuntimePort::setLevelSimPaused(bool paused) {
+    AndroidGameRuntime::instance().setLevelSimPaused(paused);
 }
 
-void AndroidGameRuntimePort::setDaylightCycleStopped(bool stopped) {
-    AndroidGameRuntime::instance().setDaylightCycleStopped(stopped);
+void AndroidGameRuntimePort::pinWeather(float rain, float lightning, float fog) {
+    pinWeatherAsync(rain, lightning, fog, {});
+}
+
+void AndroidGameRuntimePort::setDaylightCycleStopped(bool stopped) { setDaylightCycleStoppedAsync(stopped, {}); }
+
+void AndroidGameRuntimePort::applyWorldTimeAsync(int32_t ticks, EnvApplyCallback onComplete) {
+    AndroidGameRuntime::instance().applyWorldTime(ticks, std::move(onComplete));
+}
+
+void AndroidGameRuntimePort::pinWeatherAsync(float rain, float lightning, float fog, EnvApplyCallback onComplete) {
+    AndroidGameRuntime::instance().pinWeather(rain, lightning, fog, std::move(onComplete));
+}
+
+void AndroidGameRuntimePort::setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback onComplete) {
+    AndroidGameRuntime::instance().setDaylightCycleStopped(stopped, std::move(onComplete));
 }
 
 void AndroidGameRuntimePort::setWorldEnvActive(bool active) { visuals::setReplayWorldEnvActive(active); }

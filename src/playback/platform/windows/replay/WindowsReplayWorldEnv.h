@@ -26,11 +26,15 @@ public:
 
     [[nodiscard]] bool alwaysApplyWeatherAndDaylight() const noexcept override;
 
-    void applyLevelTime(int ticks) override;
+    void applyLevelTime(int ticks) override { applyLevelTimeAsync(ticks, {}); }
+    void applyLevelTimeAsync(int ticks, ApplyCallback onComplete) override;
 
     // Rain and lightning are always written. Fog is written only when writeFog is set; the float is the
     // controller's stand-in (rain) when writeFog is false and must be ignored.
-    void writeWeather(float rain, float lightning, bool writeFog, float fog) override;
+    void writeWeather(float rain, float lightning, bool writeFog, float fog) override {
+        writeWeatherAsync(rain, lightning, writeFog, fog, {});
+    }
+    void writeWeatherAsync(float rain, float lightning, bool writeFog, float fog, ApplyCallback onComplete) override;
 
     void publishTimeState(int recordedTicks, bool daylightRunning, float partialTick) override;
 
@@ -65,19 +69,29 @@ inline bool WindowsReplayWorldEnv::alwaysApplyWeatherAndDaylight() const noexcep
     return mBackend.mReplayPlayer != nullptr;
 }
 
-inline void WindowsReplayWorldEnv::applyLevelTime(int ticks) {
+inline void WindowsReplayWorldEnv::applyLevelTimeAsync(int ticks, ApplyCallback onComplete) {
     if (!mBackend.mReplayPlayer) {
+        if (onComplete) onComplete(false);
         return;
     }
     mBackend.mReplayPlayer->getLevel().setTime(ticks);
+    if (onComplete) onComplete(true);
 }
 
-inline void WindowsReplayWorldEnv::writeWeather(float rain, float lightning, bool writeFog, float fog) {
+inline void WindowsReplayWorldEnv::writeWeatherAsync(
+    float         rain,
+    float         lightning,
+    bool          writeFog,
+    float         fog,
+    ApplyCallback onComplete
+) {
     if (!mBackend.mReplayPlayer) {
+        if (onComplete) onComplete(false);
         return;
     }
     auto& dimension = mBackend.mReplayPlayer->getDimension();
     if (!dimension.mHasWeather || !dimension.mWeather) {
+        if (onComplete) onComplete(false);
         return;
     }
     auto& weather                 = *dimension.mWeather.get();
@@ -90,6 +104,7 @@ inline void WindowsReplayWorldEnv::writeWeather(float rain, float lightning, boo
     if (writeFog) {
         weather.mFogLevel = fog;
     }
+    if (onComplete) onComplete(true);
 }
 
 inline void WindowsReplayWorldEnv::publishTimeState(int recordedTicks, bool daylightRunning, float partialTick) {

@@ -2,6 +2,7 @@
 
 #include "playback/core/replay/ReplayWeatherMode.h"
 
+#include <functional>
 #include <optional>
 
 namespace playback::ports {
@@ -11,6 +12,8 @@ namespace playback::ports {
 // cannot read the live level clock (Android); the controller then dedups against its own cache.
 class IWorldEnvironment {
 public:
+    using ApplyCallback = std::function<void(bool applied)>;
+
     virtual ~IWorldEnvironment() = default;
 
     [[nodiscard]] virtual std::optional<int> readLevelTime() const { return std::nullopt; }
@@ -21,6 +24,10 @@ public:
     [[nodiscard]] virtual bool alwaysApplyWeatherAndDaylight() const noexcept { return readLevelTime().has_value(); }
 
     virtual void applyLevelTime(int ticks) { (void)ticks; }
+    virtual void applyLevelTimeAsync(int ticks, ApplyCallback onComplete) {
+        applyLevelTime(ticks);
+        if (onComplete) onComplete(true);
+    }
 
     virtual void writeWeather(float rain, float lightning, bool writeFog, float fog) {
         (void)rain;
@@ -29,7 +36,16 @@ public:
         (void)fog;
     }
 
+    virtual void writeWeatherAsync(float rain, float lightning, bool writeFog, float fog, ApplyCallback onComplete) {
+        writeWeather(rain, lightning, writeFog, fog);
+        if (onComplete) onComplete(true);
+    }
+
     virtual void setDaylightCycleStopped(bool stopped) { (void)stopped; }
+    virtual void setDaylightCycleStoppedAsync(bool stopped, ApplyCallback onComplete) {
+        setDaylightCycleStopped(stopped);
+        if (onComplete) onComplete(true);
+    }
 
     virtual void publishTimeState(int recordedTicks, bool daylightRunning, float partialTick) {
         (void)recordedTicks;

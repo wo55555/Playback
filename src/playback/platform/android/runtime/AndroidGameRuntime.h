@@ -107,10 +107,11 @@ struct SoundSystemFmodTargets {
 // Manages live Android ARM64 runtime hooks against libminecraftpe.so using resolved anchors.
 class AndroidGameRuntime {
 public:
-    using TickCallback          = std::function<void(int tickDelta, uint32_t packetsDelta)>;
+    using TickCallback              = std::function<void(int tickDelta, uint32_t packetsDelta)>;
     using PacketRecordCallback      = std::function<void(uint16_t packetId, std::string payload)>;
     using MemorySoundRecordCallback = std::function<void(std::string_view, char const*, size_t)>;
     using WorldExitCallback         = std::function<void()>;
+    using EnvApplyCallback          = ports::IGameRuntime::EnvApplyCallback;
     using SeekFreezeInputProvider   = std::function<core::replay::SeekFreezeInputs()>;
     using SeekFreezePumpCallback    = std::function<void()>;
     using WorldEntitiesProvider     = std::function<std::optional<std::vector<ports::WorldEntitySnapshot>>()>;
@@ -212,16 +213,13 @@ public:
     [[nodiscard]] bool                     hasBlockEntity(int32_t x, int32_t y, int32_t z) const;
     [[nodiscard]] bool                     hasBlockRaycastHooks() const noexcept;
     [[nodiscard]] std::optional<ports::RuntimeVec3>
-                                           clipCameraRay(ports::RuntimeVec3 anchor, ports::RuntimeVec3 target) const;
+    clipCameraRay(ports::RuntimeVec3 anchor, ports::RuntimeVec3 target) const;
     [[nodiscard]] std::optional<std::array<int, 3>>
-                                           pickBlock(std::array<float, 3> const& origin, std::array<float, 3> const& direction, float maxDistance) const;
-    [[nodiscard]] uint64_t                 requestBlockPick(
-        std::array<float, 3> const& origin,
-        std::array<float, 3> const& direction,
-        float                       maxDistance
-    );
-    [[nodiscard]] ports::BlockPickResult   pollBlockPick(uint64_t token) const;
-    [[nodiscard]] std::string              currentMajorLine() const;
+    pickBlock(std::array<float, 3> const& origin, std::array<float, 3> const& direction, float maxDistance) const;
+    [[nodiscard]] uint64_t
+    requestBlockPick(std::array<float, 3> const& origin, std::array<float, 3> const& direction, float maxDistance);
+    [[nodiscard]] ports::BlockPickResult pollBlockPick(uint64_t token) const;
+    [[nodiscard]] std::string            currentMajorLine() const;
 
     void enqueueGameThreadCallback(std::function<void()> fn);
     bool injectPacketOnGameThread(uint16_t packetId, std::string_view payload);
@@ -241,11 +239,7 @@ public:
     [[nodiscard]] bool     applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry);
 
     using LaunchWorldCallback = ports::IGameRuntime::LaunchWorldCallback;
-    void launchReplayWorldAsync(
-        std::string                   levelId,
-        core::replay::ReplayWorldSpec spec,
-        LaunchWorldCallback           onResult
-    );
+    void launchReplayWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult);
     void requestLeaveGameAsync();
     void
     deleteWorldAsync(std::string levelId, std::filesystem::path worldsRoot, std::function<void(bool ok)> onDone = {});
@@ -287,15 +281,15 @@ public:
     bool               beginOfflineTickGate();
     void               endOfflineTickGate();
     core::runtime::OfflineReplayTickRequestResult
-         requestOfflineReplayTick(core::runtime::OfflineReplayTickToken& token);
+                       requestOfflineReplayTick(core::runtime::OfflineReplayTickToken& token);
     [[nodiscard]] bool wasOfflineReplayTickCompleted(core::runtime::OfflineReplayTickToken token) const;
     [[nodiscard]] std::optional<core::runtime::OfflineReplayTickCompletion>
     getOfflineReplayTickCompletion(core::runtime::OfflineReplayTickToken token) const;
     [[nodiscard]] core::runtime::OfflineReplayTickPacing takeOfflineReplayTickPacing();
     void                                                 setAppliedReplayTickProvider(std::function<int()> provider);
     void                                                 grantPendingOfflineReplayTick();
-    void endOfflineReplayTickGrant();
-    void setExportThrottlingDisabled(bool disable);
+    void                                                 endOfflineReplayTickGrant();
+    void                                                 setExportThrottlingDisabled(bool disable);
 
     [[nodiscard]] bool configureExportRenderSize(uint32_t width, uint32_t height);
     void               restoreExportRenderSize();
@@ -310,16 +304,16 @@ public:
     void                   resetRenderChunkGeometry(void* renderChunkGeometry) const noexcept;
 
     [[nodiscard]] SoundSystemFmodTargets soundSystemFmodTargets() const noexcept;
-    bool                setFmodNrtHooksEnabled(bool enable);
-    [[nodiscard]] bool  isFmodNrtHooksInstalled() const noexcept;
-    void                setFmodGateUpdateFloat(bool gate) noexcept;
-    void                setFmodGateSystemUpdate(bool gate) noexcept;
-    void                setFmodSkipStreamPauseWait(bool skip) noexcept;
-    [[nodiscard]] void* currentSoundSystemFmod() const noexcept;
-    [[nodiscard]] void* currentFmodSystem() const noexcept;
-    [[nodiscard]] bool  isSoundSystemFmodEnabled() const noexcept;
-    bool                driveSoundSystemFmodUpdate(float dt) noexcept;
-    int                 driveFmodSystemUpdate() noexcept;
+    bool                                 setFmodNrtHooksEnabled(bool enable);
+    [[nodiscard]] bool                   isFmodNrtHooksInstalled() const noexcept;
+    void                                 setFmodGateUpdateFloat(bool gate) noexcept;
+    void                                 setFmodGateSystemUpdate(bool gate) noexcept;
+    void                                 setFmodSkipStreamPauseWait(bool skip) noexcept;
+    [[nodiscard]] void*                  currentSoundSystemFmod() const noexcept;
+    [[nodiscard]] void*                  currentFmodSystem() const noexcept;
+    [[nodiscard]] bool                   isSoundSystemFmodEnabled() const noexcept;
+    bool                                 driveSoundSystemFmodUpdate(float dt) noexcept;
+    int                                  driveFmodSystemUpdate() noexcept;
 
     bool                setEntityRenderHooksEnabled(bool enable);
     [[nodiscard]] bool  isEntityRenderHooksInstalled() const noexcept;
@@ -368,14 +362,14 @@ public:
     void setSimTimeScale(float scale);
 
     // Replay environment. pinWeather writes the overworld rain and lightning targets only.
-    void                  applyWorldTime(int32_t ticks);
+    void                  applyWorldTime(int32_t ticks, EnvApplyCallback onComplete = {});
     void                  setLevelSimPaused(bool paused);
-    void                  pinWeather(float rain, float lightning, float fog);
-    void                  setDaylightCycleStopped(bool stopped);
+    void                  pinWeather(float rain, float lightning, float fog, EnvApplyCallback onComplete = {});
+    void                  setDaylightCycleStopped(bool stopped, EnvApplyCallback onComplete = {});
     [[nodiscard]] int32_t readLocalDimensionId() const noexcept;
     // True only after readLocalDimensionId has returned >= 0 once in the current world session.
-    [[nodiscard]] bool    hasObservedLocalDimension() const noexcept;
-    [[nodiscard]] bool    isDimensionTransitionScreenVisible() const noexcept;
+    [[nodiscard]] bool                               hasObservedLocalDimension() const noexcept;
+    [[nodiscard]] bool                               isDimensionTransitionScreenVisible() const noexcept;
     [[nodiscard]] ports::DimensionTransitionSnapshot readDimensionTransitionSnapshot() const noexcept;
     void
     requestDimensionTeleport(ports::DimensionTeleportRequest request, ports::IDimensionRuntime::Completion completion);
@@ -402,12 +396,12 @@ public:
                 void const* bindingNameOverride,
                 void*       bag
             );
-    uint32_t onHudScreenControllerTick(void* ctrl);
-    void     onLrcCameraPosUpdater(void* lrc, void* camState);
-    float    onLrpGetFov(void* lrp, float alpha, bool applyEffects);
-    float    onDimensionGetTimeOfDay(void* dim, int32_t time, float alpha);
-    void     onLrpTickRain(void* lrp);
-    void     onTheEndDimensionTick(void* dim);
+    uint32_t        onHudScreenControllerTick(void* ctrl);
+    void            onLrcCameraPosUpdater(void* lrc, void* camState);
+    float           onLrpGetFov(void* lrp, float alpha, bool applyEffects);
+    float           onDimensionGetTimeOfDay(void* dim, int32_t time, float alpha);
+    void            onLrpTickRain(void* lrp);
+    void            onTheEndDimensionTick(void* dim);
     bool            onContainerIsStillValid(size_t index, void* ctrl);
     RawOpaqueVector onExtractRenderTextObjects(
         void*       self,
@@ -425,10 +419,10 @@ public:
     onSceneClearPassCreate(void* graph, void const* name, void* resource, void* colorClear, void* depthStencilClear);
     void      onLrcRenderSky(void* arg0, void* arg1, void* arg2, void* arg3);
     void      onLrcRenderClouds(void* closure);
-    void onMcUpdateGraphics(void* mg, void const* ci, void const* timer);
-    void onGameRendererRenderCurrentFrame(void* gr, float partialTick);
-    void onClientInstanceOnTick(void* ci, int nTick = 0, int maxTick = 0);
-    void onTimerAdvanceTime(void* timer, float maxDelta, bool isSim);
+    void      onMcUpdateGraphics(void* mg, void const* ci, void const* timer);
+    void      onGameRendererRenderCurrentFrame(void* gr, float partialTick);
+    void      onClientInstanceOnTick(void* ci, int nTick = 0, int maxTick = 0);
+    void      onTimerAdvanceTime(void* timer, float maxDelta, bool isSim);
     uintptr_t onRenderChunkEndRebuild(
         void*     renderChunkShared,
         uintptr_t a1,
@@ -481,7 +475,16 @@ private:
         float fov{70.0f};
     };
 
-    void enqueueGameTask(std::function<void(void* ci)> fn);
+    struct GameTask {
+        std::function<void(void* ci)> run;
+        bool                          notifyOnDiscard{false};
+
+        // Environment writes use a null client to complete a discarded request with failure.
+        void discard() {
+            if (notifyOnDiscard && run) run(nullptr);
+        }
+    };
+    void enqueueGameTask(std::function<void(void* ci)> fn, bool notifyOnDiscard = false);
     struct RawWeakPtr {
         void* ptr{nullptr};
         void* ctrl{nullptr};
@@ -492,10 +495,10 @@ private:
     void releaseCapturedItemRegistry() noexcept;
     void drainGameTasks(void* ci);
     // Game thread only. Reads the WeakRef sret and discards it; the control block is not released.
-    void        pinWeatherOnGameThread(void* level, float rain, float lightning) noexcept;
-    void*       pollTopScreenName(void* ci);
-    void*       localBlockSourceOnGameThread() const;
-    bool        syncMcUpdateGraphicsHookLocked();
+    [[nodiscard]] bool pinWeatherOnGameThread(void* level, float rain, float lightning) noexcept;
+    void*              pollTopScreenName(void* ci);
+    void*              localBlockSourceOnGameThread() const;
+    bool               syncMcUpdateGraphicsHookLocked();
     struct CameraRay {
         ports::RuntimeVec3 anchor, target;
     };
@@ -512,8 +515,8 @@ private:
         std::array<float, 3> const& direction,
         float                       maxDistance
     ) const;
-    void                 processPendingBlockPick();
-    void                 clearBlockPickState();
+    void processPendingBlockPick();
+    void clearBlockPickState();
     struct PendingDimensionTeleport {
         ports::DimensionTeleportRequest      request;
         ports::IDimensionRuntime::Completion completion;
@@ -521,19 +524,19 @@ private:
         int32_t                              fromDim;
         void*                                serverLevel;
     };
-    void                 updateLocalDimensionSnapshot(void* ci) noexcept;
-    void                 clearDimensionRuntime();
-    bool                 executeDimensionTeleport(void* serverLevel, PendingDimensionTeleport const& task);
-    void                 refreshGameGuiScale(void* ci) noexcept;
+    void updateLocalDimensionSnapshot(void* ci) noexcept;
+    void clearDimensionRuntime();
+    bool executeDimensionTeleport(void* serverLevel, PendingDimensionTeleport const& task);
+    void refreshGameGuiScale(void* ci) noexcept;
     void captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
     void applyCameraOverrideOnGameThread(void* ci, AndroidGameAnchors const& anchors, bool beforeUpdate) noexcept;
     void resetTurnTrackingState() noexcept;
-    void const* getOrCreateProxyDispatcher(void const* origHandler);
-    uintptr_t   getOrCreateProxyPacketVtable(uintptr_t origVtable);
-    void        clearCapturedNetworkState();
-    void        captureScreenModelFromController(void* ctrl, char const* source) noexcept;
-    void        leavePauseScreen(void* ctrl) noexcept;
-    void        captureSoundSystemFmod(void* ssf) noexcept;
+    void const*        getOrCreateProxyDispatcher(void const* origHandler);
+    uintptr_t          getOrCreateProxyPacketVtable(uintptr_t origVtable);
+    void               clearCapturedNetworkState();
+    void               captureScreenModelFromController(void* ctrl, char const* source) noexcept;
+    void               leavePauseScreen(void* ctrl) noexcept;
+    void               captureSoundSystemFmod(void* ssf) noexcept;
     [[nodiscard]] bool isActorFilteredOut(void const* actor) const noexcept;
     [[nodiscard]] bool isSpectatorPlayer(uintptr_t actorAddr) const noexcept;
     [[nodiscard]] bool
@@ -627,14 +630,14 @@ private:
     // Game-thread only. First Actor base address logged per world entry, and the last update tick a
     // not-ready probe stage was logged (one line per second of frames, no sleep).
     bool     mLoggedDimensionProbeBase = false;
-    uint64_t mDimensionProbeLogTick   = 0;
+    uint64_t mDimensionProbeLogTick    = 0;
 
     // Game-thread snapshot of the local dimension id. readLocalDimensionId() is noexcept and
     // called from the replay tick thread, which must not chase live WeakRefs.
     std::atomic<int32_t> mLocalDimensionId{-1};
     // Stays false until a real id is published, then true until the world is left or reset.
-    LocalDimensionReadLatch mLocalDimensionReadLatch{};
-    std::atomic<bool>    mDimensionTransitionScreen{false};
+    LocalDimensionReadLatch                 mLocalDimensionReadLatch{};
+    std::atomic<bool>                       mDimensionTransitionScreen{false};
     mutable std::mutex                      mDimensionMutex;
     bool                                    mClientAvailable{false};
     bool                                    mLocalPlayerAvailable{false};
@@ -699,13 +702,13 @@ private:
     mutable std::mutex                           mNetCaptureMutex;
     std::array<uint8_t, kNetworkIdentifierBytes> mCapturedServerNetId{};
 
-    std::mutex                                mTaskMutex;
-    std::queue<std::function<void(void* ci)>> mGameTasks;
+    std::mutex           mTaskMutex;
+    std::queue<GameTask> mGameTasks;
 
     std::mutex   mTickCallbackMutex;
     TickCallback mTickCallback;
 
-    std::mutex           mPacketRecordCallbackMutex;
+    std::mutex                mPacketRecordCallbackMutex;
     PacketRecordCallback      mPacketRecordCallback;
     std::mutex                mMemorySoundRecordMutex;
     MemorySoundRecordCallback mMemorySoundRecordCallback;
@@ -793,23 +796,23 @@ private:
         uint8_t grLowFreqUI{0};
     };
 
-    std::mutex         mExportClockMutex;
+    std::mutex                         mExportClockMutex;
     std::atomic<bool>                  mSeekFreezeHookEnabled{false};
     std::mutex                         mSeekFreezeMutex;
     SeekFreezeInputProvider            mSeekFreezeInputProvider;
     SeekFreezePumpCallback             mSeekFreezePump;
     core::replay::SeekFreezeController mSeekFreezeController;
-    std::atomic<bool>  mMcUpdateGraphicsHooked{false};
-    std::atomic<bool>  mTimerAdvanceTimeHooked{false};
-    std::atomic<bool>  mClientInstanceOnTickHooked{false};
-    std::atomic<bool>  mGameRendererRenderCurrentFrameHooked{false};
-    std::atomic<bool>  mExportClockHooked{false};
-    void*              mOrigMcUpdateGraphics{nullptr};
-    void*              mOrigTimerAdvanceTime{nullptr};
-    void*              mOrigClientInstanceOnTick{nullptr};
-    void*              mOrigGameRendererRenderCurrentFrame{nullptr};
-    std::atomic<void*> mGameRenderer{nullptr};
-    std::atomic<int>   mUpdateGraphicsDepth{0};
+    std::atomic<bool>                  mMcUpdateGraphicsHooked{false};
+    std::atomic<bool>                  mTimerAdvanceTimeHooked{false};
+    std::atomic<bool>                  mClientInstanceOnTickHooked{false};
+    std::atomic<bool>                  mGameRendererRenderCurrentFrameHooked{false};
+    std::atomic<bool>                  mExportClockHooked{false};
+    void*                              mOrigMcUpdateGraphics{nullptr};
+    void*                              mOrigTimerAdvanceTime{nullptr};
+    void*                              mOrigClientInstanceOnTick{nullptr};
+    void*                              mOrigGameRendererRenderCurrentFrame{nullptr};
+    std::atomic<void*>                 mGameRenderer{nullptr};
+    std::atomic<int>                   mUpdateGraphicsDepth{0};
 
     mutable std::mutex             mOfflineTickGateMutex;
     core::runtime::OfflineTickGate mOfflineTickGate;

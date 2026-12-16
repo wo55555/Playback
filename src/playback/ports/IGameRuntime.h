@@ -70,9 +70,9 @@ public:
 
     virtual ~IDimensionRuntime() = default;
 
-    virtual void requestDimensionTeleport(DimensionTeleportRequest request, Completion completion) = 0;
+    virtual void requestDimensionTeleport(DimensionTeleportRequest request, Completion completion)     = 0;
     [[nodiscard]] virtual DimensionTransitionSnapshot readDimensionTransitionSnapshot() const noexcept = 0;
-    [[nodiscard]] virtual bool sendDimensionChangeAck() = 0;
+    [[nodiscard]] virtual bool                        sendDimensionChangeAck()                         = 0;
 };
 
 struct WorldEntitySnapshot {
@@ -101,6 +101,8 @@ struct RuntimeCapabilities {
     bool blockRaycast{false};
     bool persistentBlocks{false};
     bool persistentItems{false};
+    bool cameraRoll{false};
+    bool hideParticles{false};
 };
 
 struct RuntimeMemorySoundRequest {
@@ -162,7 +164,8 @@ public:
     virtual void setHudHidden(bool hidden)                                                         = 0;
 
     // Replay world lifecycle
-    virtual void launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) = 0;
+    virtual void
+    launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) = 0;
     virtual void requestLeaveWorldAsync()                                                                   = 0;
     virtual void deleteWorldAsync(std::string levelId, std::filesystem::path worldsRoot)                    = 0;
 
@@ -189,6 +192,20 @@ public:
     virtual void applyWorldTime(int32_t ticks)                      = 0;
     virtual void pinWeather(float rain, float lightning, float fog) = 0;
     virtual void setDaylightCycleStopped(bool stopped)              = 0;
+
+    using EnvApplyCallback = std::function<void(bool applied)>;
+    virtual void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback onComplete) {
+        applyWorldTime(ticks);
+        if (onComplete) onComplete(true);
+    }
+    virtual void pinWeatherAsync(float rain, float lightning, float fog, EnvApplyCallback onComplete) {
+        pinWeather(rain, lightning, fog);
+        if (onComplete) onComplete(true);
+    }
+    virtual void setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback onComplete) {
+        setDaylightCycleStopped(stopped);
+        if (onComplete) onComplete(true);
+    }
 
     // Publish recorded state and overrides to the replay environment hooks.
     virtual void setWorldEnvActive(bool active)                                                    = 0;

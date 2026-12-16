@@ -4,6 +4,7 @@
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
+#include "playback/keyframe/ThirdPersonPullBack.h"
 #include "playback/state/editing/models/CameraKeyframe.h"
 
 #include <algorithm>
@@ -16,6 +17,20 @@ namespace {
 
 constexpr uint32_t kMaxNativeSyncFrames = 6u;
 
+keyframe::CameraRenderState clipCameraPose(
+    state::editing::model::Vec3 const&             anchor,
+    keyframe::CameraRenderState                    pose,
+    ReplayCameraController::CameraRayClipFn const& clipRayFn
+) noexcept {
+    if (clipRayFn) {
+        auto const clipped = clipRayFn(anchor, {pose.x, pose.y, pose.z});
+        pose.x             = clipped.x;
+        pose.y             = clipped.y;
+        pose.z             = clipped.z;
+    }
+    return pose;
+}
+
 } // namespace
 
 void ReplayCameraController::reset() noexcept {
@@ -27,10 +42,7 @@ void ReplayCameraController::reset() noexcept {
     mFollowingRecordedPlayer = false;
     mFollowThirdPerson       = false;
     mSubjectChoice.clear();
-    mOrbitOffset         = {};
-    mOrbitDist           = 4.0f;
-    mOrbitYaw                = 0.0f;
-    mOrbitPitch              = 15.0f;
+    resetThirdPersonOrbit();
     mWasApplyingOverride     = false;
     mPendingNativeSyncFrames = 0;
     mPendingNativeSyncPushed = false;
@@ -87,7 +99,10 @@ void ReplayCameraController::setFollowRecordedPlayer(bool follow) noexcept { mFo
 
 bool ReplayCameraController::isFollowThirdPerson() const noexcept { return mFollowThirdPerson; }
 
-void ReplayCameraController::setFollowThirdPerson(bool thirdPerson) noexcept { mFollowThirdPerson = thirdPerson; }
+void ReplayCameraController::setFollowThirdPerson(bool thirdPerson) noexcept {
+    if (thirdPerson && !mFollowThirdPerson) resetThirdPersonOrbit();
+    mFollowThirdPerson = thirdPerson;
+}
 
 ports::OrbitCameraSnapshot ReplayCameraController::thirdPersonOrbitSnapshot() const noexcept {
     return ports::OrbitCameraSnapshot{
@@ -99,7 +114,23 @@ ports::OrbitCameraSnapshot ReplayCameraController::thirdPersonOrbitSnapshot() co
     };
 }
 
-void ReplayCameraController::adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, float deltaDistance) noexcept {
+void ReplayCameraController::seedOrbitFromAnchor(keyframe::CameraRenderState const& anchor) noexcept {
+    if (mOrbitInitialized) return;
+    mOrbitYaw         = anchor.yaw;
+    mOrbitPitch       = std::clamp(anchor.pitch, -89.0f, 89.0f);
+    mOrbitDist        = 4.0f;
+    mOrbitOffset      = {};
+    mOrbitInitialized = true;
+}
+
+void ReplayCameraController::adjustThirdPersonOrbit(
+    float                                             deltaYaw,
+    float                                             deltaPitch,
+    float                                             deltaDistance,
+    std::optional<keyframe::CameraRenderState> const& seedAnchor
+) noexcept {
+    if (seedAnchor) seedOrbitFromAnchor(*seedAnchor);
+    mOrbitInitialized  = true;
     float const dYaw   = std::isfinite(deltaYaw) ? deltaYaw : 0.0f;
     float const dPitch = std::isfinite(deltaPitch) ? deltaPitch : 0.0f;
     float const dDist  = std::isfinite(deltaDistance) ? deltaDistance : 0.0f;
@@ -112,10 +143,11 @@ void ReplayCameraController::adjustThirdPersonOrbit(float deltaYaw, float deltaP
 }
 
 void ReplayCameraController::resetThirdPersonOrbit() noexcept {
-    mOrbitYaw    = 0.0f;
-    mOrbitPitch  = 15.0f;
-    mOrbitDist   = 4.0f;
-    mOrbitOffset = {0.0f, 0.0f, 0.0f};
+    mOrbitInitialized = false;
+    mOrbitYaw         = 0.0f;
+    mOrbitPitch       = 15.0f;
+    mOrbitDist        = 4.0f;
+    mOrbitOffset      = {0.0f, 0.0f, 0.0f};
 }
 
 void ReplayCameraController::adjustFreeCamera(
@@ -174,24 +206,32 @@ void ReplayCameraController::teleportToAnchor(keyframe::CameraRenderState const&
     requestNativePoseSync();
 }
 
+keyframe::CameraRenderState ReplayCameraController::orbitCameraPose(
+    keyframe::CameraRenderState const& anchor,
+    CameraRayClipFn const&             clipRayFn
+) const noexcept {
+    auto const orbitPose = keyframe::computeCustomThirdPersonPose(
+        anchor,
+        mOrbitOffset,
+        mOrbitDist,
+        mOrbitInitialized ? mOrbitYaw : anchor.yaw,
+        mOrbitInitialized ? mOrbitPitch : std::clamp(anchor.pitch, -89.0f, 89.0f),
+        0.0f,
+        anchor.fov,
+        false
+    );
+    return clipCameraPose(orbitPose.anchor, orbitPose.camera, clipRayFn);
+}
+
 ports::CapturedCameraPose ReplayCameraController::captureClientCamera(
     std::optional<keyframe::CameraRenderState> const& followedAnchor,
-    ports::LivePose const&                            livePose
+    ports::LivePose const&                            livePose,
+    CameraRayClipFn const&                            clipRayFn
 ) const noexcept {
     if (mFollowingRecordedPlayer && followedAnchor.has_value()) {
         keyframe::CameraRenderState pose = *followedAnchor;
         if (mFollowThirdPerson) {
-            pose = keyframe::computeCustomThirdPersonPose(
-                       *followedAnchor,
-                       mOrbitOffset,
-                       mOrbitDist,
-                       mOrbitYaw,
-                       mOrbitPitch,
-                       0.0f,
-                       followedAnchor->fov,
-                       false
-            )
-                       .camera;
+            pose = orbitCameraPose(*followedAnchor, clipRayFn);
         }
         return ports::CapturedCameraPose{pose.x, pose.y, pose.z, pose.yaw, pose.pitch, pose.roll, pose.fov};
     }
@@ -244,7 +284,8 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
     std::function<std::optional<keyframe::CameraRenderState>(ReplaySampleTime const&, std::string const&)> const&
                            sampleEntityFn,
     ports::LivePose const& livePose,
-    PreSampledPreview      preSampledPreview
+    PreSampledPreview      preSampledPreview,
+    CameraRayClipFn const& clipRayFn
 ) {
     (void)liveSession;
     FrameCameraOutput out{};
@@ -276,17 +317,8 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
         thirdPersonFlag = mFollowThirdPerson;
         if (followedAnchor.has_value()) {
             if (mFollowThirdPerson) {
-                cameraToApply = keyframe::computeCustomThirdPersonPose(
-                                    *followedAnchor,
-                                    mOrbitOffset,
-                                    mOrbitDist,
-                                    mOrbitYaw,
-                                    mOrbitPitch,
-                                    0.0f,
-                                    followedAnchor->fov,
-                                    false
-                )
-                                    .camera;
+                seedOrbitFromAnchor(*followedAnchor);
+                cameraToApply = orbitCameraPose(*followedAnchor, clipRayFn);
             } else {
                 cameraToApply = *followedAnchor;
             }
@@ -308,17 +340,8 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
                     if (sampleEntityFn) {
                         if (auto const eye = sampleEntityFn(*camSampleTime, shot.subject)) {
                             if (thirdPersonFlag) {
-                                cameraToApply = keyframe::computeCustomThirdPersonPose(
-                                                    *eye,
-                                                    {0.0f, 0.0f, 0.0f},
-                                                    4.0f,
-                                                    eye->yaw,
-                                                    15.0f,
-                                                    0.0f,
-                                                    eye->fov,
-                                                    false
-                                )
-                                                    .camera;
+                                auto const target = keyframe::thirdPersonFollowPose(*eye, nullptr, nullptr, 4.0f, 0.0f);
+                                cameraToApply     = clipCameraPose({eye->x, eye->y, eye->z}, target, clipRayFn);
                             } else {
                                 cameraToApply = *eye;
                             }

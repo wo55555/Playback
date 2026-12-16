@@ -137,10 +137,10 @@ public:
     [[nodiscard]] bool loadedWithServerResourcePacksDisabled() const noexcept {
         return mLoadedWithServerResourcePacksDisabled;
     }
-    void               schedulePendingReload(std::filesystem::path const& filePath, int restoreTick) override;
-    void               mergeCompatibilityStats(core::format::ReplayCompatibilityReport& report) const override;
-    void               enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt) override;
-    void               publishCompatSnapshot() const override;
+    void schedulePendingReload(std::filesystem::path const& filePath, int restoreTick) override;
+    void mergeCompatibilityStats(core::format::ReplayCompatibilityReport& report) const override;
+    void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt) override;
+    void publishCompatSnapshot() const override;
 
     // Snapshot, packet, chunk & persistent dispatch
     [[nodiscard]] ports::SnapshotPrepareResult
@@ -157,6 +157,7 @@ public:
     void               onModData(ports::ReplayModRecordEvent const& event) override;
     void               applyPersistentChunk(std::string_view payload) override;
     void               applyPersistentBlockUpdates(core::format::PersistentBlockUpdates const& batch) override;
+    void               applyPersistentBlockUpdate(core::format::PersistentBlockUpdateEntry const& entry) override;
     void               applyPersistentItemUpdate(core::format::PersistentItemUpdateEntry const& entry) override;
     [[nodiscard]] bool shouldInterruptCurrentTick() const noexcept override;
     [[nodiscard]] bool shouldDispatchMemorySounds() const noexcept override;
@@ -282,7 +283,7 @@ public:
     [[nodiscard]] bool shouldSuppressNativeChunk(ChunkPos const& pos, DimensionType packetDimension) const override;
 
     // Render / camera / screen / pick
-    void allowServerSubTicks(int count = 2) noexcept override;
+    void               allowServerSubTicks(int count = 2) noexcept override;
     [[nodiscard]] bool hasPendingObserverServerSync() const noexcept override {
         return mObserverServerSyncCompletedSequence.load(std::memory_order_acquire)
              < mObserverServerSyncSequence.load(std::memory_order_acquire);
@@ -725,8 +726,6 @@ private:
     uint32_t                                mDroppedBlocks{0};
     uint32_t                                mDroppedEntities{0};
     uint32_t                                mDroppedItems{0};
-    std::string                             mRecordedGameVersion;
-    bool                                    mUsingPersistentChunks{false};
     std::vector<core::format::PlaybackSnapshotContext>   mSnapshotContexts;
     std::vector<core::format::SerializedPacket>          mInitialConfigPackets;
     std::optional<core::format::PlaybackSnapshotContext> mActiveSnapshotContext;

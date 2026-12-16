@@ -5,8 +5,11 @@
 #include "playback/ports/IWorldEnvironment.h"
 
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
+#include <tuple>
 
 namespace playback::core::replay {
 
@@ -41,7 +44,13 @@ public:
 
     void enforce(EnvironmentSample const& sample) noexcept;
 
-    void reset() noexcept;
+    void                   reset() noexcept;
+    void                   advanceWorldGeneration() noexcept;
+    void                   invalidateAppliedTime() noexcept;
+    void                   invalidateAppliedWeather() noexcept;
+    void                   invalidateAppliedDaylight() noexcept;
+    void                   invalidateAppliedCache() noexcept;
+    [[nodiscard]] uint64_t worldGeneration() const noexcept;
 
     void setTimeOfDayOverride(std::optional<double> ticks) noexcept;
     void setWeatherOverride(ReplayWeatherMode mode) noexcept;
@@ -50,17 +59,20 @@ private:
     [[nodiscard]] EnvironmentApplyInputs assemble(EnvironmentSample const& sample) const noexcept;
 
     ports::IWorldEnvironment& mSink;
-    ReplayEnvironmentState         mState;
-    ReplayEnvironmentObserver      mObserver{mState};
-    // Last level time written. Stands in for currentLevelTime when the sink cannot read the clock,
-    // and skips a second applyLevelTime of the same value (Android has no live read).
-    std::optional<int> mLastAppliedLevelTime;
-    // Last rain/lightning/fog triple written. Skips a second writeWeather of the same triple when
-    // the sink cannot read the clock (Android pinWeather). A live read republishes every enforce.
-    std::optional<std::tuple<float, float, float>> mLastWrittenWeather;
-    // Last stopped flag passed to setDaylightCycleStopped. nullopt until a time is published.
-    // PC's sink no-ops the call; Android skips it when the flag is unchanged.
-    std::optional<bool> mLastDaylightStopped;
+    ReplayEnvironmentState    mState;
+    ReplayEnvironmentObserver mObserver{mState};
+    struct ConfirmedCache {
+        std::mutex                                     mutex;
+        uint64_t                                       worldGeneration{0};
+        std::optional<int>                             appliedLevelTime, pendingLevelTime;
+        std::optional<std::tuple<float, float, float>> writtenWeather, pendingWeather;
+        std::optional<bool>                            daylightStopped, pendingDaylightStopped;
+        std::optional<EnvironmentCommand>              pendingWeatherCommitCmd;
+        uint64_t                                       timeRevision{0}, weatherRevision{0}, daylightRevision{0};
+        void                                           clear() noexcept;
+    };
+    std::shared_ptr<ConfirmedCache> mConfirmed{std::make_shared<ConfirmedCache>()};
+    void                            commitConfirmedWeather() noexcept;
 };
 
 } // namespace playback::core::replay

@@ -40,6 +40,8 @@ struct PlatformTraits {
     bool      usesOverlayViewport{false};
     // Capture is the EGL surface and cannot be resized to the export size, so 0x0 means that surface.
     bool exportsAtNativeSurfaceSize{false};
+    bool supportsCameraRoll{true};
+    bool supportsHideParticles{true};
 };
 
 struct FileFilter {
