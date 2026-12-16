@@ -20,6 +20,59 @@ local function load_matrix(io, os, path, json)
     return matrix, targets_by_id, active_targets
 end
 
+local function load_sources(os, path, json)
+    local sources_path = path.join(os.projectdir(), "targets", "sources.json")
+    local sources = json.loadfile(sources_path)
+    if type(sources) ~= "table" or not sources.schema or type(sources.mod) ~= "table" or type(sources.tests) ~= "table" then
+        os.raise("Missing or malformed Playback source manifest: " .. sources_path)
+    end
+    local function check_list(name, list)
+        if type(list) ~= "table" then
+            os.raise("Expected source list '" .. name .. "' in " .. sources_path)
+        end
+        for i, file in pairs(list) do
+            if type(i) ~= "number" or type(file) ~= "string" or file == "" then
+                os.raise("Invalid source in '" .. name .. "' in " .. sources_path)
+            end
+        end
+    end
+    for _, name in ipairs({"core", "ui", "editor_ui", "ui_gallery"}) do
+        check_list(name, sources[name])
+    end
+    for _, name in ipairs({"shared", "windows", "android"}) do
+        check_list("mod." .. name, sources.mod[name])
+    end
+    for _, name in ipairs({"support", "unit_shared_sources", "unit", "integration", "windows_integration", "android_unit"}) do
+        check_list("tests." .. name, sources.tests[name])
+    end
+    return sources
+end
+
+local function add_source_list(target, list)
+    for _, f in ipairs(list or {}) do
+        target:add("files", f)
+    end
+end
+
+local function validate_target_platform(entry, config)
+    local prefix = "Playback target " .. entry.id .. ": "
+    if entry.os ~= "windows" and entry.os ~= "android" then
+        return prefix .. "unsupported matrix OS: " .. tostring(entry.os)
+    end
+    if type(entry.arch) ~= "string" or entry.arch == "" then
+        return prefix .. "missing matrix architecture"
+    end
+    local plat = config.get("plat")
+    local arch = config.get("arch")
+    if plat and plat ~= "" and plat ~= entry.os then
+        return prefix .. "expected plat=" .. entry.os .. ", got " .. plat
+    end
+    local android_arm64_alias = entry.os == "android" and entry.arch == "arm64" and arch == "arm64-v8a"
+    if arch and arch ~= "" and arch ~= entry.arch and not android_arm64_alias then
+        return prefix .. "expected arch=" .. entry.arch .. ", got " .. arch
+    end
+end
+
 local function resolve_active_target(io, os, path, json, config)
     local matrix, targets_by_id, active_targets = load_matrix(io, os, path, json)
     local selected_id = config.get("target_id")
@@ -34,6 +87,10 @@ local function resolve_active_target(io, os, path, json, config)
     local entry = targets_by_id[selected_id]
     if not entry then
         os.raise("Unknown Playback target_id: " .. tostring(selected_id))
+    end
+    local platform_error = validate_target_platform(entry, config)
+    if platform_error then
+        os.raise(platform_error)
     end
     return matrix, entry, active_targets
 end
@@ -245,6 +302,7 @@ option("playback_target")
         option:set_value(entry.id)
         config.set("_pb_target_id", entry.id, {force = true})
         config.set("_pb_os", entry.os, {force = true})
+        config.set("_pb_arch", entry.arch, {force = true})
         config.set("_pb_levilamina", entry.levilamina, {force = true})
         config.set("_pb_toolchain", entry.toolchain, {force = true})
         config.set("_pb_mod_version", resolve_mod_version(os, matrix.version, entry), {force = true})
@@ -364,167 +422,6 @@ local function apply_matrix_defines(target, active_target)
     end
 end
 
-local playback_core_files = {
-    "src/playback/audio/AudioWaveform.cpp",
-    "src/playback/audio/AvAudioDecoder.cpp",
-    "src/playback/audio/ExportAudioMuxer.cpp",
-    "src/playback/audio/ExportAudioWav.cpp",
-    "src/playback/audio/ExternalAudioCache.cpp",
-    "src/playback/audio/ExternalAudioMixer.cpp",
-    "src/playback/audio/ExternalAudioPreview.cpp",
-    "src/playback/audio/PreviewAudioState.cpp",
-    "src/playback/audio/WavDecode.cpp",
-    "src/playback/configuration/ConfigStore.cpp",
-    "src/playback/core/action/ActionRegistry.cpp",
-    "src/playback/core/exporting/ExportAudioLedger.cpp",
-    "src/playback/core/format/AsyncArchiveWriter.cpp",
-    "src/playback/core/format/ChunkCacheCodec.cpp",
-    "src/playback/core/format/ModDataCodec.cpp",
-    "src/playback/core/format/PlaybackArchiveReader.cpp",
-    "src/playback/core/format/PlaybackChunkCodec.cpp",
-    "src/playback/core/format/PlaybackMeta.cpp",
-    "src/playback/core/i18n/I18n.cpp",
-    "src/playback/core/io/ReplayPackArchive.cpp",
-    "src/playback/core/keyframe/RecordedPlayerView.cpp",
-    "src/playback/core/protocol/BedrockWireCodec.cpp",
-    "src/playback/core/recording/ConfigurationPacketStore.cpp",
-    "src/playback/core/recording/DeferredSensitivePacketQueue.cpp",
-    "src/playback/core/recording/EntityMovementTracker.cpp",
-    "src/playback/core/recording/GameRuntimeRecordingBackend.cpp",
-    "src/playback/core/recording/LocalViewTracker.cpp",
-    "src/playback/core/recording/MemorySoundRecorder.cpp",
-    "src/playback/core/recording/ModDataRecorder.cpp",
-    "src/playback/core/recording/PassiveWorldCache.cpp",
-    "src/playback/core/recording/LocalPlayerRemap.cpp",
-    "src/playback/core/recording/TerrainPacketFilter.cpp",
-    "src/playback/core/recording/RecordingEngine.cpp",
-    "src/playback/core/recording/RecordingNaming.cpp",
-    "src/playback/core/recording/ReplayArchiveExporter.cpp",
-    "src/playback/core/replay/DeferredSeekMoveCoalescer.cpp",
-    "src/playback/core/replay/EntityVisibilityDiff.cpp",
-    "src/playback/core/replay/EntityPoseInterpolation.cpp",
-    "src/playback/core/replay/GameRuntimeReplayBackend.cpp",
-    "src/playback/core/replay/LegacyReplayLoader.cpp",
-    "src/playback/core/replay/ReplayArchiveDispatch.cpp",
-    "src/playback/core/replay/ReplayCameraController.cpp",
-    "src/playback/core/replay/ReplayChunkSchedule.cpp",
-    "src/playback/core/replay/ReplayClock.cpp",
-    "src/playback/core/replay/ReplayConfigPacketFilter.cpp",
-    "src/playback/core/replay/ReplayDimensionState.cpp",
-    "src/playback/core/replay/ReplayDimensionCoordinator.cpp",
-    "src/playback/core/replay/ReplayEngine.cpp",
-    "src/playback/core/replay/ReplayEngineClientTick.cpp",
-    "src/playback/core/replay/ReplayExportTimelineState.cpp",
-    "src/playback/core/replay/ReplayEntityRoster.cpp",
-    "src/playback/core/replay/ReplayEnvironmentState.cpp",
-    "src/playback/core/replay/ReplayEnvironmentObserver.cpp",
-    "src/playback/core/replay/WorldEnvironmentApplier.cpp",
-    "src/playback/core/replay/ReplayStartGameEnvironment.cpp",
-    "src/playback/core/replay/ReplayMemorySoundCache.cpp",
-    "src/playback/core/replay/ReplayModDataRouter.cpp",
-    "src/playback/core/replay/ReplayPacketPolicy.cpp",
-    "src/playback/core/replay/ReplayPacketStreamer.cpp",
-    "src/playback/core/replay/ReplayPlaybackClock.cpp",
-    "src/playback/core/replay/ReplayScreenPreviewState.cpp",
-    "src/playback/core/replay/ReplaySeekDeferralState.cpp",
-    "src/playback/core/replay/ReplayWorldLifecycle.cpp",
-    "src/playback/core/replay/ReplayWorldSpec.cpp",
-    "src/playback/core/replay/SeekFreezeController.cpp",
-    "src/playback/core/replay/TerrainChunkInjectionPlan.cpp",
-    "src/playback/core/ui/AdaptiveLayoutSolver.cpp",
-    "src/playback/core/ui/FileBrowserModel.cpp",
-    "src/playback/core/ui/FloatingPillModel.cpp",
-    "src/playback/core/ui/GestureRecognizer.cpp",
-    "src/playback/core/ui/InputModeTracker.cpp",
-    "src/playback/core/ui/KeyInputRouter.cpp",
-    "src/playback/core/ui/PointerOwnership.cpp",
-    "src/playback/core/ui/RecordingHudModel.cpp",
-    "src/playback/core/ui/SettingsSchema.cpp",
-    "src/playback/core/ui/TouchDisambiguator.cpp",
-    "src/playback/core/ui/UiFontPlan.cpp",
-    "src/playback/integration/CompatApi.cpp",
-    "src/playback/integration/ModDataRegistry.cpp",
-    "src/playback/io/ReplayLibrary.cpp",
-    "src/playback/media/AvSupport.cpp",
-    "src/playback/packet/PacketLifecycle.cpp",
-    "src/playback/platform/io/LibzipArchive.cpp",
-    "src/playback/platform/io/StbImageCodec.cpp",
-    "src/playback/ports/PlatformHost.cpp",
-    "src/playback/ports/PacketCodec.cpp",
-    "src/playback/ports/AudioFileDecoder.cpp",
-    "src/playback/ports/GameAudioGainStage.cpp",
-    "src/playback/ports/ImageCodec.cpp",
-    "src/playback/ports/PcmAudioOutput.cpp",
-    "src/playback/ports/PreferencesStore.cpp",
-    "src/playback/ports/ProcessIdentity.cpp",
-    "src/playback/ports/ZipArchive.cpp",
-    "src/playback/profiles/ActiveProfile.cpp",
-    "src/playback/utils/PathUtils.cpp",
-    "src/playback/keyframe/CameraKeyframeChange.cpp",
-    "src/playback/keyframe/CameraKeyframeHandler.cpp",
-    "src/playback/keyframe/CameraTimelineEvaluator.cpp",
-    "src/playback/keyframe/CameraTimelineRegistry.cpp",
-    "src/playback/keyframe/FreezeTimelineEvaluator.cpp",
-    "src/playback/keyframe/KeyframeTrack.cpp",
-    "src/playback/keyframe/SpeedTimelineEvaluator.cpp",
-    "src/playback/keyframe/TimelapseTimelineEvaluator.cpp",
-    "src/playback/keyframe/TimeOfDayTimelineEvaluator.cpp",
-    "src/playback/keyframe/WeatherTimelineEvaluator.cpp",
-    "src/playback/state/EditorContext.cpp",
-    "src/playback/state/browser/ReplayBrowserViewModel.cpp",
-    "src/playback/state/editor/EditorViewModel.cpp",
-    "src/playback/state/recording/RecordingViewModel.cpp",
-    "src/playback/state/editing/CameraBindingOps.cpp",
-    "src/playback/state/editing/ClipOps.cpp",
-    "src/playback/state/editing/ProjectSerializer.cpp",
-    "src/playback/state/editing/ProjectStore.cpp",
-    "src/playback/state/editing/models/SelectionModel.cpp",
-    "src/playback/state/editing/commands/AudioCommands.cpp",
-    "src/playback/state/editing/commands/CameraCommands.cpp",
-    "src/playback/state/editing/commands/ClipCommands.cpp",
-    "src/playback/state/editing/commands/CommandFactory.cpp",
-    "src/playback/state/editing/commands/CommandStack.cpp",
-    "src/playback/state/editing/commands/FreezeCommands.cpp",
-    "src/playback/state/editing/commands/MarkerCommands.cpp",
-    "src/playback/state/editing/commands/SpeedCommands.cpp",
-    "src/playback/state/editing/commands/TimeOfDayCommands.cpp",
-    "src/playback/state/editing/commands/TimelapseCommands.cpp",
-    "src/playback/state/editing/commands/VisibilityCommands.cpp",
-    "src/playback/state/editing/commands/WeatherCommands.cpp",
-    "src/playback/exporting/EcoModeJournal.cpp",
-    "src/playback/exporting/EncoderCatalog.cpp",
-    "src/playback/exporting/EncoderDetection.cpp",
-    "src/playback/exporting/ExportCoordinator.cpp",
-    "src/playback/exporting/ExportEstimate.cpp",
-    "src/playback/exporting/ExportKeyframeApplier.cpp",
-    "src/playback/exporting/ExportNaming.cpp",
-    "src/playback/exporting/ExportNormalize.cpp",
-    "src/playback/exporting/ExportPageModel.cpp",
-    "src/playback/exporting/ExportPresets.cpp",
-    "src/playback/exporting/ExportSummary.cpp",
-    "src/playback/exporting/AvVideoSession.cpp",
-    "src/playback/exporting/FfmpegVideoWriter.cpp",
-    "src/playback/exporting/FrameWorkerPool.cpp",
-    "src/playback/exporting/PngSequenceWriter.cpp",
-    "src/playback/exporting/UserExportPresets.cpp",
-    "src/playback/editor/ui/panels/StatusBarText.cpp",
-    "src/playback/screen/RecordIndicatorState.cpp",
-    "src/playback/visuals/FramePixelBufferPool.cpp",
-    "src/playback/visuals/PixelSourceExportCapture.cpp",
-    "src/playback/visuals/FrameTap.cpp",
-    "src/playback/visuals/ReplayHudVisibilityState.cpp",
-    "src/playback/visuals/ReplayThumbnail.cpp",
-    "src/playback/visuals/ReplayWorldEnvCore.cpp",
-    "src/playback/exporting/ExportPlanCompiler.cpp",
-    "src/playback/exporting/OfflineRenderBoundary.cpp",
-    "src/playback/exporting/ReplayExportDriver.cpp",
-    "src/playback/exporting/ReplayExportService.cpp",
-    "src/playback/exporting/SoftwareOfflineRender.cpp",
-    "src/playback/exporting/TransparentBackground.cpp",
-    "src/playback/editor/graphics/ReplayUILayout.cpp",
-    "src/playback/editor/input/EditorInputState.cpp",
-}
-
 local function add_core_header_deps(target, project)
     local ll_pkg = project.required_package("levilamina")
     if ll_pkg then
@@ -575,30 +472,16 @@ target("playback_core")
         add_packages("playback-ffmpeg", {public = true})
     end
     add_includedirs("include", "src", {public = true})
-    add_files(table.unpack(playback_core_files))
     on_load(function (target)
         import("core.base.json")
         import("core.project.config")
         import("core.project.project")
         local _, active_target = resolve_active_target(io, os, path, json, config)
+        local sources = load_sources(os, path, json)
+        add_source_list(target, sources.core)
         apply_matrix_defines(target, active_target)
         add_core_header_deps(target, project)
     end)
-
-local playback_ui_files = {
-    "src/playback/ui/component/Button.cpp",
-    "src/playback/ui/component/ListItem.cpp",
-    "src/playback/ui/component/Overlay.cpp",
-    "src/playback/ui/component/SearchBar.cpp",
-    "src/playback/ui/component/Selection.cpp",
-    "src/playback/ui/component/Surface.cpp",
-    "src/playback/ui/foundation/Context.cpp",
-    "src/playback/ui/foundation/Interaction.cpp",
-    "src/playback/ui/foundation/Painter.cpp",
-    "src/playback/ui/foundation/UiFontLoader.cpp",
-    "src/playback/ui/theme/Theme.cpp",
-    "src/playback/editor/input/KeyMap.cpp",
-}
 
 target("playback_ui")
     set_kind("static")
@@ -606,11 +489,12 @@ target("playback_ui")
     add_deps("playback_core")
     add_packages("imgui", {public = true})
     add_includedirs("include", "src", {public = true})
-    add_files(table.unpack(playback_ui_files))
     on_load(function (target)
         import("core.base.json")
         import("core.project.config")
         local _, active_target = resolve_active_target(io, os, path, json, config)
+        local sources = load_sources(os, path, json)
+        add_source_list(target, sources.ui)
         apply_matrix_defines(target, active_target)
     end)
 
@@ -639,55 +523,22 @@ target("playback")
         add_defines("DEBUG")
     end
     add_headerfiles("include/**.h", "src/**.h")
-    if pb_os == "android" then
-        local playback_android_mod_files = {
-            "src/playback/audio/ExportAudioCapture.cpp",
-            "src/playback/platform/android/AndroidModEntry.cpp",
-            "src/playback/platform/android/audio/AndroidAudioHooks.cpp",
-            "src/playback/platform/android/audio/AndroidFmodGainStage.cpp",
-            "src/playback/platform/android/AndroidPlatformHost.cpp",
-            "src/playback/platform/android/AndroidFeatureStubs.cpp",
-            "src/playback/platform/android/AndroidJniBridge.cpp",
-            "src/playback/platform/android/audio/AndroidAAudioOutput.cpp",
-            "src/playback/platform/android/input/AndroidInputBridge.cpp",
-            "src/playback/platform/android/renderer/AndroidEglOverlay.cpp",
-            "src/playback/platform/android/renderer/AndroidExportFrameCapture.cpp",
-            "src/playback/platform/android/renderer/AndroidFilePickerOverlay.cpp",
-            "src/playback/platform/android/renderer/AndroidHudOverlay.cpp",
-            "src/playback/platform/android/runtime/AndroidActivityLifecycleHook.cpp",
-            "src/playback/platform/android/runtime/AndroidGameAnchors.cpp",
-            "src/playback/platform/android/runtime/AndroidGameRuntime.cpp",
-            "src/playback/platform/android/runtime/AndroidGameRuntimePort.cpp",
-            "src/playback/platform/android/runtime/AndroidNativePacketCodec.cpp",
-            "src/playback/platform/android/runtime/AndroidNativePacketRemap.cpp",
-            "src/playback/utils/ShellUtils.cpp",
-            "src/playback/state/EditorController.cpp",
-            "src/playback/state/EditorLayoutStore.cpp",
-            "src/playback/app/EditorRuntimeHost.cpp",
-            "src/playback/app/PlaybackUiHost.cpp",
-            "src/playback/screen/select_replay/SelectReplayScreen.cpp",
-            "src/playback/screen/RecordDialogs.cpp",
-        }
-        add_files(table.unpack(playback_android_mod_files))
-        add_files("src/playback/editor/ui/**.cpp")
-        remove_files("src/playback/editor/ui/panels/StatusBarText.cpp")
-        local windows_only_files = {}
-        if #windows_only_files > 0 then
-            remove_files(table.unpack(windows_only_files))
-        end
-    else
-        add_files("src/**.cpp")
-        remove_files(table.unpack(playback_core_files))
-        remove_files(table.unpack(playback_ui_files))
-        remove_files("src/playback/ui/gallery/**.cpp")
-        remove_files("src/playback/platform/android/**.cpp")
-    end
     add_includedirs("include", "src")
     set_symbols("debug")
     on_load(function (target)
         import("core.base.json")
         import("core.project.config")
         local matrix, active_target, active_targets = resolve_active_target(io, os, path, json, config)
+        local sources = load_sources(os, path, json)
+        add_source_list(target, sources.editor_ui)
+        add_source_list(target, sources.mod.shared)
+        if active_target.os == "android" then
+            add_source_list(target, sources.mod.android)
+        elseif active_target.os == "windows" then
+            add_source_list(target, sources.mod.windows)
+        else
+            os.raise("Unsupported Playback mod OS: " .. tostring(active_target.os))
+        end
         sync_and_verify_manifests(io, os, path, json, matrix, active_targets)
         apply_matrix_defines(target, active_target)
     end)
@@ -777,102 +628,6 @@ target("playback")
         end
     end)
 
-local playback_unit_test_files = {
-    "tests/platform/android/android_native_packet_remap_test.cpp",
-    "tests/unit/audio/av_audio_decoder_test.cpp",
-    "tests/unit/audio/preview_audio_test.cpp",
-    "tests/unit/audio/wav_decode_test.cpp",
-    "tests/unit/core/action_registry_test.cpp",
-    "tests/unit/core/adaptive_ui_core_test.cpp",
-    "tests/unit/core/audio_and_visuals_state_test.cpp",
-    "tests/unit/core/byte_buffer_test.cpp",
-    "tests/unit/core/camera_basis_math_test.cpp",
-    "tests/unit/core/camera_projection_queue_test.cpp",
-    "tests/unit/core/compat_api_test.cpp",
-    "tests/unit/core/configuration_packet_store_test.cpp",
-    "tests/unit/core/entity_pose_interpolation_test.cpp",
-    "tests/unit/core/export_audio_ledger_test.cpp",
-    "tests/unit/core/file_browser_model_test.cpp",
-    "tests/unit/core/format_codec_test.cpp",
-    "tests/unit/core/gain_stage_lifecycle_test.cpp",
-    "tests/unit/core/game_runtime_replay_support_test.cpp",
-    "tests/unit/core/game_runtime_replay_native_ports_test.cpp",
-    "tests/unit/core/hud_and_overlay_policy_test.cpp",
-    "tests/unit/core/input_routing_test.cpp",
-    "tests/unit/core/offline_tick_gate_test.cpp",
-    "tests/unit/core/protocol_codec_test.cpp",
-    "tests/unit/core/local_player_remap_test.cpp",
-    "tests/unit/core/recorded_player_view_test.cpp",
-    "tests/unit/core/recording_components_test.cpp",
-    "tests/unit/core/replay_snapshot_pose_test.cpp",
-    "tests/unit/core/replay_components_test.cpp",
-    "tests/unit/core/replay_engine_core_test.cpp",
-    "tests/unit/core/replay_engine_export_test.cpp",
-    "tests/unit/core/replay_export_timeline_state_test.cpp",
-    "tests/unit/core/game_runtime_replay_backend_dimension_test.cpp",
-    "tests/unit/core/replay_dimension_coordinator_test.cpp",
-    "tests/unit/core/replay_environment_state_test.cpp",
-    "tests/unit/core/replay_environment_apply_test.cpp",
-    "tests/unit/core/world_environment_applier_test.cpp",
-    "tests/unit/core/replay_environment_observer_test.cpp",
-    "tests/unit/core/replay_pack_archive_test.cpp",
-    "tests/unit/core/replay_packet_isolation_test.cpp",
-    "tests/unit/core/replay_packet_policy_test.cpp",
-    "tests/unit/core/replay_start_game_environment_test.cpp",
-    "tests/unit/core/replay_playback_clock_test.cpp",
-    "tests/unit/core/replay_seek_deferral_state_test.cpp",
-    "tests/unit/core/seek_freeze_controller_test.cpp",
-    "tests/unit/core/terrain_chunk_injection_plan_test.cpp",
-    "tests/unit/core/touch_and_input_core_test.cpp",
-    "tests/unit/core/ui_font_plan_test.cpp",
-    "tests/unit/editor/editor_presentation_helpers_test.cpp",
-    "tests/unit/editor/rotation_commit_test.cpp",
-    "tests/unit/editor/subject_label_test.cpp",
-    "tests/unit/exporting/export_coordinator_test.cpp",
-    "tests/unit/exporting/export_keyframe_applier_test.cpp",
-    "tests/unit/exporting/export_core_runtime_test.cpp",
-    "tests/unit/exporting/export_drag_scroll_test.cpp",
-    "tests/unit/exporting/export_page_model_test.cpp",
-    "tests/unit/exporting/export_pause_and_transparency_test.cpp",
-    "tests/unit/exporting/export_pipeline_config_test.cpp",
-    "tests/unit/exporting/frame_writer_contract_test.cpp",
-    "tests/unit/exporting/offline_render_boundary_fault_test.cpp",
-    "tests/unit/exporting/offline_render_boundary_test.cpp",
-    "tests/unit/exporting/replay_export_driver_test.cpp",
-    "tests/unit/exporting/replay_export_service_test.cpp",
-    "tests/unit/exporting/software_offline_render_test.cpp",
-    "tests/unit/keyframe/keyframe_evaluators_test.cpp",
-    "tests/unit/keyframe/third_person_pull_back_test.cpp",
-    "tests/unit/media/av_support_test.cpp",
-    "tests/unit/ports/replay_session_defaults_test.cpp",
-    "tests/unit/state/editing_commands_test.cpp",
-    "tests/unit/state/editor_view_model_test.cpp",
-    "tests/unit/state/recording_view_model_test.cpp",
-    "tests/unit/state/replay_browser_view_model_test.cpp",
-    "tests/unit/state/state_primitives_test.cpp",
-    "tests/unit/visuals/pixel_source_export_capture_test.cpp",
-    "tests/unit/visuals/replay_hud_game_type_test.cpp",
-    "tests/unit/visuals/thumbnail_cache_and_capture_test.cpp",
-}
-
-local playback_integration_test_files = {
-    "tests/integration/archive_roundtrip_test.cpp",
-    "tests/integration/async_archive_writer_test.cpp",
-    "tests/integration/audio_export_wav_test.cpp",
-    "tests/integration/av_video_mux_test.cpp",
-    "tests/integration/contracts/platform_host_contract_test.cpp",
-    "tests/integration/contracts/preferences_store_contract_test.cpp",
-    "tests/integration/contracts/zip_archive_contract_test.cpp",
-    "tests/integration/legacy_replay_loader_test.cpp",
-    "tests/integration/project_persistence_test.cpp",
-    "tests/integration/png_sequence_writer_test.cpp",
-    "tests/integration/process_export_core_test.cpp",
-    "tests/integration/recording_engine_test.cpp",
-    "tests/integration/replay_engine_test.cpp",
-    "tests/integration/replay_environment_backend_test.cpp",
-    "tests/integration/replay_library_test.cpp",
-}
-
 target("playback_unit_tests")
     set_default(false)
     set_kind("binary")
@@ -880,17 +635,17 @@ target("playback_unit_tests")
     add_deps("playback_core")
     add_packages("snappy", "libzip", "stduuid", "xxhash")
     add_includedirs("include", "src", "tests")
-    add_files(
-        "tests/testing/test_main.cpp",
-        "tests/testing/fake_packet_codec.cpp",
-        "tests/testing/playback_archive_writer.cpp",
-        "src/playback/platform/android/runtime/AndroidNativePacketRemap.cpp"
-    )
-    add_files(table.unpack(playback_unit_test_files))
     on_load(function (target)
         import("core.base.json")
         import("core.project.config")
         local _, active_target = resolve_active_target(io, os, path, json, config)
+        local sources = load_sources(os, path, json)
+        add_source_list(target, sources.tests.support)
+        add_source_list(target, sources.tests.unit_shared_sources)
+        add_source_list(target, sources.tests.unit)
+        if active_target.os == "android" then
+            add_source_list(target, sources.tests.android_unit)
+        end
         apply_matrix_defines(target, active_target)
     end)
     after_build(function (target)
@@ -905,16 +660,19 @@ target("playback_integration_tests")
     add_deps("playback_core")
     add_packages("snappy", "libzip", "stduuid", "xxhash")
     add_includedirs("include", "src", "tests")
-    add_files("tests/testing/test_main.cpp", "tests/testing/fake_packet_codec.cpp", "tests/testing/playback_archive_writer.cpp")
-    add_files(table.unpack(playback_integration_test_files))
     if is_plat("windows") then
-        add_files("tests/platform/windows/downsample_shader_test.cpp")
         add_syslinks("d3d11", "d3dcompiler")
     end
     on_load(function (target)
         import("core.base.json")
         import("core.project.config")
         local _, active_target = resolve_active_target(io, os, path, json, config)
+        local sources = load_sources(os, path, json)
+        add_source_list(target, sources.tests.support)
+        add_source_list(target, sources.tests.integration)
+        if active_target.os == "windows" then
+            add_source_list(target, sources.tests.windows_integration)
+        end
         apply_matrix_defines(target, active_target)
     end)
     after_build(function (target)
@@ -935,8 +693,6 @@ target("ui-preview")
     add_syslinks("d3d11", "dxgi", "user32", "gdi32")
     add_files(
         "src/playback/app/PlaybackUiHost.cpp",
-        "src/playback/ui/gallery/ComponentGallery.cpp",
-        "src/playback/editor/ui/**.cpp",
         "src/playback/screen/RecordDialogs.cpp",
         "src/playback/screen/select_replay/SelectReplayScreen.cpp",
         "src/playback/editor/graphics/ReplayUILayout.cpp",
@@ -947,11 +703,13 @@ target("ui-preview")
         "tools/ui_preview/UiPreviewStubs.cpp",
         "tools/ui_preview/main.cpp"
     )
-    remove_files("src/playback/editor/ui/panels/StatusBarText.cpp")
     on_load(function (target)
         import("core.base.json")
         import("core.project.config")
         local _, active_target = resolve_active_target(io, os, path, json, config)
+        local sources = load_sources(os, path, json)
+        add_source_list(target, sources.editor_ui)
+        add_source_list(target, sources.ui_gallery)
         apply_matrix_defines(target, active_target)
         local repo_root = os.projectdir():gsub("\\", "/")
         target:add("defines", 'PLAYBACK_UI_PREVIEW_REPO_ROOT="' .. repo_root .. '"')

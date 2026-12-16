@@ -43,12 +43,19 @@ FORBIDDEN_LEGACY_COMPAT_PATTERNS = (
 )
 FORBIDDEN_LL_I18N_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]ll/api/i18n/I18n\.h[>"]')
 DIRECT_MOD_LOGGER_CALL = re.compile(r'getSelf\(\)\.getLogger\(\)')
-FORBIDDEN_ANDROID_IN_WINDOWS = re.compile(r'^\s*#\s*include\s*[<"](jni\.h|android/)', re.IGNORECASE)
+FORBIDDEN_ANDROID_IN_WINDOWS = re.compile(
+    r'^\s*#\s*include\s*[<"](jni\.h|android/|egl/|gles[23]?/|aaudio/)', re.IGNORECASE
+)
 FORBIDDEN_WINDOWS_IN_ANDROID = re.compile(
     r'^\s*#\s*include\s*[<"](Windows\.h|windows\.h|d3d|dxgi|wrl/|shellapi\.h|shobjidl\.h|mmsystem\.h)',
     re.IGNORECASE,
 )
-FORBIDDEN_DIRECT_PLATFORM_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]playback/platform/(windows|android)/')
+FORBIDDEN_SHARED_INCLUDE = re.compile(
+    r'^\s*#\s*include\s*[<"](?:[^>"\n]*/)?(?:mc/|ll/|platform/(?:windows|android)/|'
+    r'windows\.h|winuser\.h|winbase\.h|wingdi\.h|winsock2?\.h|d3d|dxgi|wrl[./]|'
+    r'shellapi\.h|shobjidl(?:_core)?\.h|shlobj\.h|mmsystem\.h|jni\.h|android/|egl/|gles[23]?/|aaudio/|bgfx[./])',
+    re.IGNORECASE,
+)
 FORBIDDEN_EDITOR_D3D_INCLUDES = re.compile(
     r'^\s*#\s*include\s*[<"](d3d11\.h|d3d12\.h|d3dcompiler\.h|dxgi[^>"]*\.h|wrl/[^>"]*\.h)[>"]',
     re.IGNORECASE,
@@ -70,8 +77,13 @@ FORBIDDEN_LL_SERVICE_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]ll/api/service
 FORBIDDEN_LL_SERVICE_USAGE = re.compile(r'\bll::service::')
 FORBIDDEN_RAW_SIG_LITERAL = re.compile(r'"\s*_sig\b')
 FORBIDDEN_SHARED_PLATFORM_MACRO = re.compile(
-    r'\b(_WIN32|__ANDROID__|PLAYBACK_PLATFORM_ANDROID|PLAYBACK_ANDROID_PRELOADER)\b'
+    r'^\s*#\s*(?:if|elif)(?:n?def)?\b.*\b(?:_WIN32|__ANDROID__|PLAYBACK_PLATFORM_ANDROID|'
+    r'PLAYBACK_ANDROID_PRELOADER|PLAYBACK_PLATFORM_WINDOWS)\b'
 )
+CPP_IMPLEMENTATIONS = {'.cpp', '.cc', '.cxx', '.c++', '.C', '.cppm', '.ixx'}
+CPP_FILES = CPP_IMPLEMENTATIONS | {'.h', '.hh', '.hpp', '.hxx', '.inl', '.ipp', '.inc', '.tpp', '.tcc', '.c'}
+SOURCE_GROUPS = ('core', 'ui', 'editor_ui', 'mod.shared', 'mod.windows', 'mod.android', 'ui_gallery')
+TEST_GROUPS = ('tests.support', 'tests.unit', 'tests.integration', 'tests.windows_integration', 'tests.android_unit')
 LL_VERSION_CONSTRAINT_RE = re.compile(r'^\d+\.\d+\.\*$')
 VALID_PACKAGING_MODES = {"levilamina", "preloader-universal"}
 
@@ -81,39 +93,40 @@ def strip_cmake_comments(text: str) -> str:
     return pattern.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", text)
 
 
-def parse_cmake_source_list(var_name: str, tag: str) -> tuple[list[str], list[str]]:
-    cmake_path = ROOT / "android" / "CMakeLists.txt"
-    if not cmake_path.is_file():
-        return [], [f"[{tag}] android/CMakeLists.txt is missing"]
+def _load_source_manifest() -> tuple[dict[str, list[str]], list[str]]:
+    try:
+        manifest = json.loads((ROOT / 'targets/sources.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        return {}, [f'[source-manifest] cannot read targets/sources.json: {exc}']
+    if not isinstance(manifest, dict) or type(manifest.get('schema')) is not int or manifest['schema'] != 1:
+        return {}, ['[source-manifest] targets/sources.json requires schema 1']
 
-    cleaned = strip_cmake_comments(cmake_path.read_text(encoding="utf-8"))
-    match = re.search(rf'\bset\s*\(\s*{re.escape(var_name)}\b(.*?)\)', cleaned, re.DOTALL)
-    if not match:
-        return [], [f"[{tag}] could not find {var_name} block in android/CMakeLists.txt"]
-
-    files: list[str] = []
-    for quoted, bare in re.findall(r'"([^"]+)"|(\S+)', match.group(1)):
-        token = (quoted or bare).strip()
-        if not token:
+    groups: dict[str, list[str]] = {}
+    errors: list[str] = []
+    for key in (*SOURCE_GROUPS, *TEST_GROUPS, 'tests.unit_shared_sources'):
+        entries = manifest
+        for part in key.split('.'):
+            entries = entries.get(part) if isinstance(entries, dict) else None
+        if not isinstance(entries, list) or not all(isinstance(p, str) for p in entries):
+            errors.append(f'[source-manifest] {key} must be a list of paths')
             continue
-        if token.startswith("${PLAYBACK_ROOT}/"):
-            token = token[len("${PLAYBACK_ROOT}/"):]
-        files.append(token)
-    return files, []
-
-
-def parse_lua_file_list(var_name: str, tag: str) -> tuple[list[str], list[str]]:
-    xmake_path = ROOT / "xmake.lua"
-    if not xmake_path.is_file():
-        return [], [f"[{tag}] xmake.lua is missing"]
-
-    cleaned = strip_lua_comments(xmake_path.read_text(encoding="utf-8"))
-    match = re.search(rf'\blocal\s+{re.escape(var_name)}\s*=\s*\{{([^}}]*)\}}', cleaned, re.DOTALL)
-    if not match:
-        return [], [f"[{tag}] could not find {var_name} block in xmake.lua"]
-
-    files = re.findall(r'["\']([^"\']+)["\']', match.group(1))
-    return files, []
+        if entries != sorted(entries):
+            errors.append(f'[source-manifest] {key} must be lexicographically sorted')
+        seen: set[str] = set()
+        groups[key] = []
+        for rel in entries:
+            if rel in seen:
+                errors.append(f'[source-manifest] duplicate in {key}: {rel}')
+                continue
+            seen.add(rel)
+            path = pathlib.Path(rel)
+            if ('\\' in rel or path.anchor or '..' in path.parts or path.as_posix() != rel or '\0' in rel):
+                errors.append(f'[source-manifest] {key} requires relative paths with forward slashes: {rel!r}')
+            elif not (ROOT / path).is_file():
+                errors.append(f'[source-manifest] {key} lists missing file: {rel!r}')
+            else:
+                groups[key].append(rel)
+    return groups, errors
 
 
 def _scan_core_purity_file(file_path: pathlib.Path, rel: str, errors: list[str]) -> None:
@@ -123,7 +136,7 @@ def _scan_core_purity_file(file_path: pathlib.Path, rel: str, errors: list[str])
             errors.append(f"[core-purity] {rel}:{lineno}: forbidden include: {line.strip()}")
 
 
-def check_core_purity() -> list[str]:
+def check_core_purity(groups: dict[str, list[str]] | None = None) -> list[str]:
     errors: list[str] = []
     checked_paths: set[str] = set()
 
@@ -144,13 +157,11 @@ def check_core_purity() -> list[str]:
             checked_paths.add(rel)
             _scan_core_purity_file(file_path, rel, errors)
 
-    core_files, parse_errors = parse_lua_file_list("playback_core_files", "core-purity")
-    errors.extend(parse_errors)
-    for rel_path in core_files:
+    if groups is None:
+        groups, parse_errors = _load_source_manifest()
+        errors.extend(parse_errors)
+    for rel_path in groups.get('core', []):
         file_path = ROOT / rel_path
-        if not file_path.is_file():
-            errors.append(f"[core-purity] xmake.lua lists missing file: '{rel_path}'")
-            continue
         if rel_path not in checked_paths:
             checked_paths.add(rel_path)
             _scan_core_purity_file(file_path, rel_path, errors)
@@ -207,6 +218,13 @@ def check_matrix_and_tooth() -> list[str]:
     tooth = json.loads(tooth_path.read_text(encoding="utf-8"))
 
     version = matrix.get("version")
+    android_path = ROOT / 'android/manifest.json'
+    if not android_path.is_file():
+        errors.append('[matrix] android/manifest.json is missing')
+    else:
+        android_version = json.loads(android_path.read_text(encoding='utf-8')).get('version')
+        if not isinstance(version, str) or not version.strip() or version != android_version:
+            errors.append(f'[matrix] version {version!r} must match android/manifest.json version {android_version!r}')
     if tooth.get("version") != version:
         errors.append(f"[tooth] version '{tooth.get('version')}' does not match targets/matrix.json '{version}'")
 
@@ -217,7 +235,14 @@ def check_matrix_and_tooth() -> list[str]:
     default_found = False
 
     for target in targets:
+        if not isinstance(target, dict):
+            errors.append('[matrix] each target must be an object')
+            continue
         tid = target.get("id", "")
+        if target.get('os') not in ('windows', 'android'):
+            errors.append(f"[matrix] target '{tid}' os must be windows or android")
+        if not isinstance(target.get('arch'), str) or not target['arch'].strip():
+            errors.append(f"[matrix] target '{tid}' requires a non-empty arch")
         if not tid or tid in seen_ids:
             errors.append(f"[matrix] invalid or duplicate target id: '{tid}'")
             continue
@@ -260,7 +285,7 @@ def check_matrix_and_tooth() -> list[str]:
                     )
 
         profile_rel = target.get("profile", "")
-        if not profile_rel or not (ROOT / profile_rel).is_file():
+        if not isinstance(profile_rel, str) or not profile_rel or not (ROOT / profile_rel).is_file():
             errors.append(f"[matrix] target '{tid}' profile does not exist: '{profile_rel}'")
 
         if "variants" in target:
@@ -410,25 +435,6 @@ def check_platform_isolation() -> list[str]:
                         f"[platform-isolation] {rel}:{lineno}: Android backend must not include Windows/D3D headers: {line.strip()}"
                     )
 
-    entry_files: list[pathlib.Path] = []
-    playback_cpp = ROOT / "src" / "playback" / "Playback.cpp"
-    if playback_cpp.is_file():
-        entry_files.append(playback_cpp)
-    app_dir = ROOT / "src" / "playback" / "app"
-    if app_dir.exists():
-        entry_files.extend(
-            p for p in sorted(app_dir.rglob("*")) if p.suffix in (".h", ".hpp", ".cpp")
-        )
-
-    for file_path in entry_files:
-        rel = file_path.relative_to(ROOT).as_posix()
-        for lineno, line in enumerate(file_path.read_text(encoding="utf-8").splitlines(), 1):
-            if FORBIDDEN_DIRECT_PLATFORM_INCLUDE.search(line):
-                errors.append(
-                    f"[platform-isolation] {rel}:{lineno}: direct platform backend include is forbidden; "
-                    f"use playback/platform/PlatformFactory.h and playback/ports/: {line.strip()}"
-                )
-
     return errors
 
 
@@ -522,83 +528,6 @@ def check_exporting_isolation() -> list[str]:
     return errors
 
 
-def parse_windows_only_files() -> tuple[list[str], list[str]]:
-    xmake_path = ROOT / "xmake.lua"
-    if not xmake_path.is_file():
-        return [], ["[windows-only] xmake.lua is missing"]
-
-    cleaned = strip_lua_comments(xmake_path.read_text(encoding="utf-8"))
-    match = re.search(r'\blocal\s+windows_only_files\s*=\s*\{([^}]*)\}', cleaned, re.DOTALL)
-    if not match:
-        return [], ["[windows-only] could not find windows_only_files block in xmake.lua"]
-
-    files = re.findall(r'["\']([^"\']+)["\']', match.group(1))
-    return files, []
-
-
-def check_windows_only_files() -> list[str]:
-    windows_only_list, errors = parse_windows_only_files()
-    if errors:
-        return errors
-
-    for rel_path in windows_only_list:
-        if not (ROOT / rel_path).is_file():
-            errors.append(f"[windows-only] xmake.lua lists missing file: '{rel_path}'")
-
-    windows_only_set = set(windows_only_list)
-    windows_include_re = re.compile(r'^\s*#\s*include\s*[<"]Windows\.h[>"]', re.IGNORECASE)
-    pp_directive_re = re.compile(r'^\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)$')
-
-    src_root = ROOT / "src" / "playback"
-    if not src_root.exists():
-        return errors
-
-    for file_path in sorted(src_root.rglob("*")):
-        if file_path.suffix not in (".h", ".hpp", ".cpp"):
-            continue
-        rel = file_path.relative_to(ROOT).as_posix()
-        if rel.startswith("src/playback/platform/windows/") or rel in windows_only_set:
-            continue
-
-        cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
-        # Stack of (is_positive_win32_guard, is_ifndef_win32) for active #if blocks.
-        pp_stack: list[tuple[bool, bool]] = []
-        for lineno, line in enumerate(cleaned.splitlines(), 1):
-            pp_match = pp_directive_re.match(line)
-            if pp_match:
-                directive, rest = pp_match.group(1), pp_match.group(2)
-                if directive == "ifdef":
-                    pp_stack.append((bool(re.search(r'\b_WIN32\b', rest)), False))
-                elif directive == "ifndef":
-                    is_ifndef_win32 = bool(re.search(r'\b_WIN32\b', rest))
-                    pp_stack.append((False, is_ifndef_win32))
-                elif directive == "if":
-                    is_win32 = bool(re.search(r'\b_WIN32\b', rest)) and not bool(
-                        re.search(r'!\s*defined\s*(?:\(\s*_WIN32\s*\)|_WIN32\b)', rest)
-                    )
-                    pp_stack.append((is_win32, False))
-                elif directive == "elif" and pp_stack:
-                    is_win32 = bool(re.search(r'\b_WIN32\b', rest)) and not bool(
-                        re.search(r'!\s*defined\s*(?:\(\s*_WIN32\s*\)|_WIN32\b)', rest)
-                    )
-                    pp_stack[-1] = (is_win32, False)
-                elif directive == "else" and pp_stack:
-                    _, was_ifndef_win32 = pp_stack[-1]
-                    pp_stack[-1] = (was_ifndef_win32, False)
-                elif directive == "endif" and pp_stack:
-                    pp_stack.pop()
-                continue
-
-            if windows_include_re.search(line):
-                if not any(is_win32 for is_win32, _ in pp_stack):
-                    errors.append(
-                        f"[windows-guard] {rel}:{lineno}: unguarded Windows.h include outside "
-                        f"platform/windows/ and windows_only_files: {line.strip()}"
-                    )
-
-    return errors
-
-
 def check_game_service_discipline() -> list[str]:
     errors: list[str] = []
     src_root = ROOT / "src" / "playback"
@@ -671,97 +600,81 @@ def check_no_raw_signatures() -> list[str]:
     return errors
 
 
-def _check_xmake_cmake_list_sync(lua_var: str, cmake_var: str, ignored_cmake_token: str = "") -> list[str]:
+def check_source_manifest_and_build_parity(groups: dict[str, list[str]] | None = None) -> list[str]:
     errors: list[str] = []
-    xmake_files, xmake_errs = parse_lua_file_list(lua_var, "android-cmake-sync")
-    cmake_files, cmake_errs = parse_cmake_source_list(cmake_var, "android-cmake-sync")
-    errors.extend(xmake_errs)
-    errors.extend(cmake_errs)
+    if groups is None:
+        groups, errors = _load_source_manifest()
 
-    if not xmake_errs and not cmake_errs:
-        if len(xmake_files) != len(set(xmake_files)):
-            errors.append(f"[android-cmake-sync] duplicate entries in xmake.lua {lua_var}")
-        if len(cmake_files) != len(set(cmake_files)):
-            errors.append(f"[android-cmake-sync] duplicate entries in android/CMakeLists.txt {cmake_var}")
-
-        xmake_set = set(xmake_files)
-        cmake_set = set(cmake_files)
-        cmake_set.discard(ignored_cmake_token)
-        for missing in sorted(xmake_set - cmake_set):
-            errors.append(
-                f"[android-cmake-sync] xmake.lua {lua_var} entry missing from "
-                f"android/CMakeLists.txt {cmake_var}: '{missing}'"
-            )
-        for extra in sorted(cmake_set - xmake_set):
-            errors.append(
-                f"[android-cmake-sync] android/CMakeLists.txt {cmake_var} entry missing from "
-                f"xmake.lua {lua_var}: '{extra}'"
-            )
-    return errors
-
-
-def check_android_cmake_sync() -> list[str]:
-    errors: list[str] = []
-    errors.extend(_check_xmake_cmake_list_sync("playback_core_files", "PLAYBACK_CORE_SOURCES"))
-    errors.extend(_check_xmake_cmake_list_sync("playback_ui_files", "PLAYBACK_UI_SOURCES"))
-    errors.extend(_check_xmake_cmake_list_sync(
-        "playback_android_mod_files", "PLAYBACK_ANDROID_MOD_SOURCES", "${PLAYBACK_EDITOR_UI_SOURCES}"
-    ))
-
-    cmake_path = ROOT / "android" / "CMakeLists.txt"
-    if cmake_path.is_file():
-        cmake = strip_cmake_comments(cmake_path.read_text(encoding="utf-8"))
-        if not re.search(r'\bfile\s*\(\s*READ\s+"\$\{PLAYBACK_ROOT\}/targets/matrix\.json"', cmake, re.I):
-            errors.append("[android-cmake-sync] android/CMakeLists.txt must read targets/matrix.json")
-        if re.search(r'\bPLAYBACK_MC_VERSION\s*=\s*"?\d|\bandroid_arm64_\d+\.h\b', cmake):
-            errors.append("[android-cmake-sync] Android MC version and profile must come from targets/matrix.json")
-
-    manifest_path = ROOT / "android" / "manifest.json"
-    matrix_path = ROOT / "targets" / "matrix.json"
-    if not manifest_path.is_file():
-        errors.append("[android-cmake-sync] android/manifest.json is missing")
-    elif matrix_path.is_file():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
-        manifest_ver = manifest.get("version")
-        matrix_ver = matrix.get("version")
-        if not isinstance(manifest_ver, str) or not manifest_ver:
-            errors.append("[android-cmake-sync] android/manifest.json missing valid 'version'")
-        elif manifest_ver != matrix_ver:
-            errors.append(
-                f"[android-cmake-sync] android/manifest.json version '{manifest_ver}' "
-                f"does not match targets/matrix.json '{matrix_ver}'"
-            )
-
-    return errors
-
-
-def check_no_platform_macros_in_shared() -> list[str]:
-    errors: list[str] = []
-    shared_dirs = (
-        "src/playback/core",
-        "src/playback/ports",
-        "src/playback/profiles",
-        "src/playback/state",
-        "src/playback/keyframe",
-        "src/playback/configuration",
-        "src/playback/ui",
-    )
-    for rel_dir in shared_dirs:
-        base = ROOT / rel_dir
-        if not base.exists():
+    # unit_shared_sources references production providers; it does not own test files.
+    for directory, keys in (('src', SOURCE_GROUPS), ('tests', TEST_GROUPS)):
+        if not all(key in groups for key in keys):
             continue
-        for file_path in sorted(base.rglob("*")):
-            if file_path.suffix not in (".h", ".hpp", ".cpp"):
-                continue
-            rel = file_path.relative_to(ROOT).as_posix()
-            cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
-            for lineno, line in enumerate(cleaned.splitlines(), 1):
-                if FORBIDDEN_SHARED_PLATFORM_MACRO.search(line):
-                    errors.append(
-                        f"[shared-platform-macro] {rel}:{lineno}: platform macro forbidden in shared layer: "
-                        f"{line.strip()}"
-                    )
+        expected = {
+            path.relative_to(ROOT).as_posix() for path in (ROOT / directory).rglob('*')
+            if (path.suffix == '.C' or path.suffix.lower() in CPP_IMPLEMENTATIONS) and path.is_file()
+        }
+        owners: dict[str, str] = {}
+        for key in keys:
+            for rel in groups[key]:
+                if rel in owners:
+                    errors.append(f'[source-manifest] {rel} provided by both {owners[rel]} and {key}')
+                owners[rel] = key
+        for rel in sorted(expected - owners.keys()):
+            errors.append(f'[source-manifest] orphan implementation: {rel}')
+        for rel in sorted(owners.keys() - expected):
+            errors.append(f'[source-manifest] {owners[rel]}: not a {directory}/ implementation: {rel}')
+
+    windows = 'src/playback/platform/windows/'
+    android = 'src/playback/platform/android/'
+    for key in ('core', 'ui', 'editor_ui', 'mod.shared', 'mod.windows', 'mod.android'):
+        forbidden = {'mod.windows': (android,), 'mod.android': (windows,)}.get(key, (windows, android))
+        for rel in groups.get(key, []):
+            if rel.startswith(forbidden):
+                errors.append(f'[source-manifest] {key} must not provide {rel}')
+
+    build_rules = {
+        'legacy windows_only_files': r'\bwindows_only_files\b',
+        'production source glob': (
+            r'''\b(?:src|editor/ui)/[^\s"')]*?[*?\[][^\s"')]*?'''
+            r'''(?:\.(?:c|cc|cpp|cxx|c\+\+|cppm|ixx)\b|[*?](?=[\s"')]|$))'''
+        ),
+        'hardcoded MC version': r'''\bPLAYBACK_MC_VERSION\s*=\s*["']?\d''',
+        'hardcoded profile path': (
+            r'''\bPLAYBACK_ACTIVE_PROFILE_HEADER\s*=\s*["'][^"'$]'''
+            r'|\bprofiles/targets/[\w.-]+\.h\b|\b(?:android_arm64|win_x64)_\d+\.h\b'
+        ),
+    }
+    for rel, strip_comments in (('xmake.lua', strip_lua_comments), ('android/CMakeLists.txt', strip_cmake_comments)):
+        path = ROOT / rel
+        if not path.is_file():
+            errors.append(f'[build-parity] {rel} is missing')
+            continue
+        text = strip_comments(path.read_text(encoding='utf-8')).replace('\\', '/')
+        for name in ('sources', 'matrix'):
+            if not re.search(rf'''\btargets(?:/|["']\s*,\s*["']){name}\.json\b''', text):
+                errors.append(f'[build-parity] {rel} must reference targets/{name}.json')
+        for reason, pattern in build_rules.items():
+            for match in re.finditer(pattern, text, re.IGNORECASE):
+                errors.append(f'[build-parity] {rel}: {reason}: {match.group()}')
+    return errors
+
+
+def check_shared_layer_purity() -> list[str]:
+    errors: list[str] = []
+    portability_headers = {'src/playback/game/compat/AbiCompat.h', 'src/playback/utils/TimeUtils.h'}
+    for path in sorted((ROOT / 'src/playback').rglob('*')):
+        if path.suffix.lower() not in CPP_FILES or not path.is_file():
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        if rel.startswith(('src/playback/platform/windows/', 'src/playback/platform/android/')):
+            continue
+        check_guards = rel not in portability_headers
+        cleaned = strip_cpp_comments(path.read_text(encoding='utf-8-sig').replace('\\\n', ''))
+        for lineno, line in enumerate(cleaned.splitlines(), 1):
+            if FORBIDDEN_SHARED_INCLUDE.search(line.replace('\\', '/')):
+                errors.append(f'[shared-purity] {rel}:{lineno}: forbidden include: {line.strip()}')
+            if check_guards and FORBIDDEN_SHARED_PLATFORM_MACRO.search(line):
+                errors.append(f'[shared-platform-macro] {rel}:{lineno}: forbidden guard: {line.strip()}')
     return errors
 
 
@@ -853,7 +766,7 @@ def check_no_legacy_ui_tokens() -> list[str]:
     return errors
 
 
-def check_test_architecture() -> list[str]:
+def check_test_architecture(groups: dict[str, list[str]] | None = None) -> list[str]:
     errors: list[str] = []
 
     for legacy_dir in ("core", "editor", "support"):
@@ -863,10 +776,24 @@ def check_test_architecture() -> list[str]:
                 "use tests/{testing,unit,integration,platform}/"
             )
 
-    errors.extend(_check_xmake_cmake_list_sync("playback_unit_test_files", "PLAYBACK_UNIT_TEST_SOURCES"))
-    errors.extend(
-        _check_xmake_cmake_list_sync("playback_integration_test_files", "PLAYBACK_INTEGRATION_TEST_SOURCES")
-    )
+    if groups is None:
+        groups, parse_errors = _load_source_manifest()
+        errors.extend(parse_errors)
+    for kind in ('unit', 'integration'):
+        listed = set(groups.get(f'tests.{kind}', []))
+        expected = {p.relative_to(ROOT).as_posix() for p in (ROOT / 'tests' / kind).rglob('*')
+                    if (p.suffix == '.C' or p.suffix.lower() in CPP_IMPLEMENTATIONS) and p.is_file()}
+        for rel in sorted(expected - listed):
+            errors.append(f'[test-arch] tests.{kind} missing implementation: {rel}')
+        for rel in sorted(listed - expected):
+            if kind == 'unit' and rel.startswith('tests/platform/'):
+                continue
+            errors.append(f'[test-arch] tests.{kind} unexpected implementation: {rel}')
+    for key, prefix in (('tests.windows_integration', 'tests/platform/windows/'),
+                        ('tests.android_unit', 'tests/platform/android/')):
+        for rel in groups.get(key, []):
+            if not rel.startswith(prefix):
+                errors.append(f'[test-arch] {key} must reside under {prefix}: {rel}')
 
     forbidden_cross_platform_include = re.compile(
         r'^\s*#\s*include\s*[<"]'
@@ -1007,8 +934,9 @@ def check_no_retired_legacy_modules() -> list[str]:
 
 
 def main() -> int:
-    errors: list[str] = []
-    errors.extend(check_core_purity())
+    groups, errors = _load_source_manifest()
+    errors.extend(check_source_manifest_and_build_parity(groups))
+    errors.extend(check_core_purity(groups))
     errors.extend(check_no_legacy_compat_macros())
     errors.extend(check_no_game_variants())
     errors.extend(check_no_retired_legacy_modules())
@@ -1024,13 +952,11 @@ def main() -> int:
     errors.extend(check_exporting_isolation())
     errors.extend(check_platform_isolation())
     errors.extend(check_no_common_directories())
-    errors.extend(check_windows_only_files())
-    errors.extend(check_no_platform_macros_in_shared())
+    errors.extend(check_shared_layer_purity())
     errors.extend(check_no_legacy_ui_tokens())
     errors.extend(check_no_ui_singletons())
     errors.extend(check_no_legacy_ui_god_classes())
-    errors.extend(check_android_cmake_sync())
-    errors.extend(check_test_architecture())
+    errors.extend(check_test_architecture(groups))
     errors.extend(check_matrix_and_tooth())
     errors.extend(check_static_symbols())
 

@@ -278,13 +278,27 @@ endif()
 set(PLAYBACK_ANDROID_TARGET_ID "android-arm64-26.60" CACHE STRING "Target ID from targets/matrix.json")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PLAYBACK_ROOT}/targets/matrix.json")
 file(READ "${PLAYBACK_ROOT}/targets/matrix.json" playback_matrix)
+string(JSON PLAYBACK_MOD_VERSION GET "${playback_matrix}" version)
 string(JSON target_count LENGTH "${playback_matrix}" targets)
 set(target_index 0)
 while(target_index LESS target_count)
     string(JSON matrix_id GET "${playback_matrix}" targets ${target_index} id)
     if(matrix_id STREQUAL PLAYBACK_ANDROID_TARGET_ID)
+        string(JSON target_os GET "${playback_matrix}" targets ${target_index} os)
+        string(JSON target_arch GET "${playback_matrix}" targets ${target_index} arch)
+        if(NOT target_os STREQUAL "android" OR NOT target_arch STREQUAL "arm64")
+            message(FATAL_ERROR "Target '${matrix_id}' must be android/arm64, got ${target_os}/${target_arch}")
+        endif()
+        set(expected_android_abi "arm64-v8a")
+        if(DEFINED CMAKE_ANDROID_ARCH_ABI AND NOT CMAKE_ANDROID_ARCH_ABI STREQUAL ""
+           AND NOT CMAKE_ANDROID_ARCH_ABI STREQUAL expected_android_abi)
+            message(FATAL_ERROR "Target '${matrix_id}' requires ABI '${expected_android_abi}', got '${CMAKE_ANDROID_ARCH_ABI}'")
+        endif()
         string(JSON mc_version GET "${playback_matrix}" targets ${target_index} mc_version)
         string(JSON profile GET "${playback_matrix}" targets ${target_index} profile)
+        if(NOT EXISTS "${PLAYBACK_ROOT}/${profile}" OR IS_DIRECTORY "${PLAYBACK_ROOT}/${profile}")
+            message(FATAL_ERROR "Missing profile for '${matrix_id}': ${PLAYBACK_ROOT}/${profile}")
+        endif()
         string(REGEX REPLACE "^src/" "" profile_header "${profile}")
         break()
     endif()
@@ -340,167 +354,32 @@ target_compile_options(imgui PRIVATE
     -fvisibility-inlines-hidden
 )
 
-# Core domain static library (matches xmake.lua playback_core_files)
-set(PLAYBACK_CORE_SOURCES
-    "${PLAYBACK_ROOT}/src/playback/audio/AudioWaveform.cpp"
-    "${PLAYBACK_ROOT}/src/playback/audio/AvAudioDecoder.cpp"
-    "${PLAYBACK_ROOT}/src/playback/audio/ExportAudioMuxer.cpp"
-    "${PLAYBACK_ROOT}/src/playback/audio/ExportAudioWav.cpp"
-    "${PLAYBACK_ROOT}/src/playback/audio/ExternalAudioCache.cpp"
-    "${PLAYBACK_ROOT}/src/playback/audio/ExternalAudioMixer.cpp"
-    "${PLAYBACK_ROOT}/src/playback/audio/ExternalAudioPreview.cpp"
-    "${PLAYBACK_ROOT}/src/playback/audio/PreviewAudioState.cpp"
-    "${PLAYBACK_ROOT}/src/playback/audio/WavDecode.cpp"
-    "${PLAYBACK_ROOT}/src/playback/configuration/ConfigStore.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/action/ActionRegistry.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/exporting/ExportAudioLedger.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/format/AsyncArchiveWriter.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/format/ChunkCacheCodec.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/format/ModDataCodec.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackArchiveReader.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackChunkCodec.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/format/PlaybackMeta.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/i18n/I18n.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/io/ReplayPackArchive.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/keyframe/RecordedPlayerView.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/protocol/BedrockWireCodec.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/recording/ConfigurationPacketStore.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/recording/DeferredSensitivePacketQueue.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/recording/EntityMovementTracker.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/recording/GameRuntimeRecordingBackend.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/recording/LocalViewTracker.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/recording/MemorySoundRecorder.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/recording/ModDataRecorder.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/recording/PassiveWorldCache.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/recording/LocalPlayerRemap.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/recording/TerrainPacketFilter.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/recording/RecordingEngine.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/recording/RecordingNaming.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/recording/ReplayArchiveExporter.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/DeferredSeekMoveCoalescer.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/EntityVisibilityDiff.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/EntityPoseInterpolation.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/GameRuntimeReplayBackend.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/LegacyReplayLoader.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayArchiveDispatch.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayCameraController.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayChunkSchedule.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayClock.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayConfigPacketFilter.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayDimensionState.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayDimensionCoordinator.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayEngine.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayEngineClientTick.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayExportTimelineState.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayEntityRoster.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayEnvironmentState.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayEnvironmentObserver.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/WorldEnvironmentApplier.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayStartGameEnvironment.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayMemorySoundCache.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayModDataRouter.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayPacketPolicy.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayPacketStreamer.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayPlaybackClock.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayScreenPreviewState.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplaySeekDeferralState.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayWorldLifecycle.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/ReplayWorldSpec.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/SeekFreezeController.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/replay/TerrainChunkInjectionPlan.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/ui/AdaptiveLayoutSolver.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/ui/FileBrowserModel.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/ui/FloatingPillModel.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/ui/GestureRecognizer.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/ui/InputModeTracker.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/ui/KeyInputRouter.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/ui/PointerOwnership.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/ui/RecordingHudModel.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/ui/SettingsSchema.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/ui/TouchDisambiguator.cpp"
-    "${PLAYBACK_ROOT}/src/playback/core/ui/UiFontPlan.cpp"
-    "${PLAYBACK_ROOT}/src/playback/integration/CompatApi.cpp"
-    "${PLAYBACK_ROOT}/src/playback/integration/ModDataRegistry.cpp"
-    "${PLAYBACK_ROOT}/src/playback/io/ReplayLibrary.cpp"
-    "${PLAYBACK_ROOT}/src/playback/media/AvSupport.cpp"
-    "${PLAYBACK_ROOT}/src/playback/packet/PacketLifecycle.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/io/LibzipArchive.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/io/StbImageCodec.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ports/PlatformHost.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ports/PacketCodec.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ports/AudioFileDecoder.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ports/GameAudioGainStage.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ports/ImageCodec.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ports/PcmAudioOutput.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ports/PreferencesStore.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ports/ProcessIdentity.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ports/ZipArchive.cpp"
-    "${PLAYBACK_ROOT}/src/playback/profiles/ActiveProfile.cpp"
-    "${PLAYBACK_ROOT}/src/playback/utils/PathUtils.cpp"
-    "${PLAYBACK_ROOT}/src/playback/keyframe/CameraKeyframeChange.cpp"
-    "${PLAYBACK_ROOT}/src/playback/keyframe/CameraKeyframeHandler.cpp"
-    "${PLAYBACK_ROOT}/src/playback/keyframe/CameraTimelineEvaluator.cpp"
-    "${PLAYBACK_ROOT}/src/playback/keyframe/CameraTimelineRegistry.cpp"
-    "${PLAYBACK_ROOT}/src/playback/keyframe/FreezeTimelineEvaluator.cpp"
-    "${PLAYBACK_ROOT}/src/playback/keyframe/KeyframeTrack.cpp"
-    "${PLAYBACK_ROOT}/src/playback/keyframe/SpeedTimelineEvaluator.cpp"
-    "${PLAYBACK_ROOT}/src/playback/keyframe/TimelapseTimelineEvaluator.cpp"
-    "${PLAYBACK_ROOT}/src/playback/keyframe/TimeOfDayTimelineEvaluator.cpp"
-    "${PLAYBACK_ROOT}/src/playback/keyframe/WeatherTimelineEvaluator.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/EditorContext.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/browser/ReplayBrowserViewModel.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editor/EditorViewModel.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/recording/RecordingViewModel.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/CameraBindingOps.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/ClipOps.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/ProjectSerializer.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/ProjectStore.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/models/SelectionModel.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/commands/AudioCommands.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/commands/CameraCommands.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/commands/ClipCommands.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/commands/CommandFactory.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/commands/CommandStack.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/commands/FreezeCommands.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/commands/MarkerCommands.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/commands/SpeedCommands.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/commands/TimeOfDayCommands.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/commands/TimelapseCommands.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/commands/VisibilityCommands.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/editing/commands/WeatherCommands.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/EcoModeJournal.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/EncoderCatalog.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/EncoderDetection.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/ExportCoordinator.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/ExportEstimate.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/ExportKeyframeApplier.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/ExportNaming.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/ExportNormalize.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/ExportPageModel.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/ExportPresets.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/ExportSummary.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/AvVideoSession.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/FfmpegVideoWriter.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/FrameWorkerPool.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/PngSequenceWriter.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/UserExportPresets.cpp"
-    "${PLAYBACK_ROOT}/src/playback/editor/ui/panels/StatusBarText.cpp"
-    "${PLAYBACK_ROOT}/src/playback/screen/RecordIndicatorState.cpp"
-    "${PLAYBACK_ROOT}/src/playback/visuals/FramePixelBufferPool.cpp"
-    "${PLAYBACK_ROOT}/src/playback/visuals/PixelSourceExportCapture.cpp"
-    "${PLAYBACK_ROOT}/src/playback/visuals/FrameTap.cpp"
-    "${PLAYBACK_ROOT}/src/playback/visuals/ReplayHudVisibilityState.cpp"
-    "${PLAYBACK_ROOT}/src/playback/visuals/ReplayThumbnail.cpp"
-    "${PLAYBACK_ROOT}/src/playback/visuals/ReplayWorldEnvCore.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/ExportPlanCompiler.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/OfflineRenderBoundary.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/ReplayExportDriver.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/ReplayExportService.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/SoftwareOfflineRender.cpp"
-    "${PLAYBACK_ROOT}/src/playback/exporting/TransparentBackground.cpp"
-    "${PLAYBACK_ROOT}/src/playback/editor/graphics/ReplayUILayout.cpp"
-    "${PLAYBACK_ROOT}/src/playback/editor/input/EditorInputState.cpp"
-)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PLAYBACK_ROOT}/targets/sources.json")
+file(READ "${PLAYBACK_ROOT}/targets/sources.json" playback_sources)
+
+# ARGN is the path to an array in the shared source manifest. JSON errors are fatal by default.
+function(_pb_read_manifest_sources OUT_VAR JSON_CONTENT)
+    string(JSON _type TYPE "${JSON_CONTENT}" ${ARGN})
+    if(NOT _type STREQUAL "ARRAY")
+        message(FATAL_ERROR "Expected a source array at '${ARGN}' in targets/sources.json")
+    endif()
+    string(JSON _len LENGTH "${JSON_CONTENT}" ${ARGN})
+    set(_sources "")
+    if(_len GREATER 0)
+        math(EXPR _last "${_len} - 1")
+        foreach(_index RANGE ${_last})
+            string(JSON _relative GET "${JSON_CONTENT}" ${ARGN} ${_index})
+            set(_source "${PLAYBACK_ROOT}/${_relative}")
+            if(NOT EXISTS "${_source}" OR IS_DIRECTORY "${_source}")
+                message(FATAL_ERROR "Missing source in targets/sources.json (${ARGN}): ${_source}")
+            endif()
+            list(APPEND _sources "${_source}")
+        endforeach()
+    endif()
+    set(${OUT_VAR} "${_sources}" PARENT_SCOPE)
+endfunction()
+
+_pb_read_manifest_sources(PLAYBACK_CORE_SOURCES "${playback_sources}" core)
 
 add_library(playback_core STATIC ${PLAYBACK_CORE_SOURCES})
 set_target_properties(playback_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -520,20 +399,7 @@ target_compile_options(playback_core PRIVATE
     -fvisibility-inlines-hidden
 )
 
-set(PLAYBACK_UI_SOURCES
-    "${PLAYBACK_ROOT}/src/playback/ui/component/Button.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ui/component/ListItem.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ui/component/Overlay.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ui/component/SearchBar.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ui/component/Selection.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ui/component/Surface.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ui/foundation/Context.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ui/foundation/Interaction.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ui/foundation/Painter.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ui/foundation/UiFontLoader.cpp"
-    "${PLAYBACK_ROOT}/src/playback/ui/theme/Theme.cpp"
-    "${PLAYBACK_ROOT}/src/playback/editor/input/KeyMap.cpp"
-)
+_pb_read_manifest_sources(PLAYBACK_UI_SOURCES "${playback_sources}" ui)
 
 add_library(playback_ui STATIC ${PLAYBACK_UI_SOURCES})
 set_target_properties(playback_ui PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -543,40 +409,12 @@ target_link_libraries(playback_ui PUBLIC playback_core imgui)
 target_compile_options(playback_ui PRIVATE -Wall -Wextra -Wno-unused-parameter -fvisibility=hidden -fvisibility-inlines-hidden)
 
 # Android shared native mod: libplayback_android.so
-file(GLOB_RECURSE PLAYBACK_EDITOR_UI_SOURCES CONFIGURE_DEPENDS
-    "${PLAYBACK_ROOT}/src/playback/editor/ui/*.cpp"
-)
-list(REMOVE_ITEM PLAYBACK_EDITOR_UI_SOURCES
-    "${PLAYBACK_ROOT}/src/playback/editor/ui/panels/StatusBarText.cpp"
-)
-
+_pb_read_manifest_sources(PLAYBACK_EDITOR_UI_SOURCES "${playback_sources}" editor_ui)
+_pb_read_manifest_sources(PLAYBACK_MOD_SHARED_SOURCES "${playback_sources}" mod shared)
+_pb_read_manifest_sources(PLAYBACK_MOD_ANDROID_SOURCES "${playback_sources}" mod android)
 set(PLAYBACK_ANDROID_MOD_SOURCES
-    "${PLAYBACK_ROOT}/src/playback/audio/ExportAudioCapture.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidModEntry.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/audio/AndroidAudioHooks.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/audio/AndroidFmodGainStage.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidPlatformHost.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidFeatureStubs.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/AndroidJniBridge.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/audio/AndroidAAudioOutput.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/input/AndroidInputBridge.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/renderer/AndroidEglOverlay.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/renderer/AndroidExportFrameCapture.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/renderer/AndroidFilePickerOverlay.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/renderer/AndroidHudOverlay.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidActivityLifecycleHook.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameAnchors.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameRuntime.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameRuntimePort.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidNativePacketCodec.cpp"
-    "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidNativePacketRemap.cpp"
-    "${PLAYBACK_ROOT}/src/playback/utils/ShellUtils.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/EditorController.cpp"
-    "${PLAYBACK_ROOT}/src/playback/state/EditorLayoutStore.cpp"
-    "${PLAYBACK_ROOT}/src/playback/app/EditorRuntimeHost.cpp"
-    "${PLAYBACK_ROOT}/src/playback/app/PlaybackUiHost.cpp"
-    "${PLAYBACK_ROOT}/src/playback/screen/select_replay/SelectReplayScreen.cpp"
-    "${PLAYBACK_ROOT}/src/playback/screen/RecordDialogs.cpp"
+    ${PLAYBACK_MOD_SHARED_SOURCES}
+    ${PLAYBACK_MOD_ANDROID_SOURCES}
     ${PLAYBACK_EDITOR_UI_SOURCES}
 )
 
@@ -616,14 +454,17 @@ target_link_options(playback_android PRIVATE
     -Wl,--exclude-libs,ALL
 )
 
-# Read mod version from android/manifest.json and package playback-android-<version>-arm64-v8a.levipack
+# The packaged manifest must agree with the release version in targets/matrix.json.
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/manifest.json")
 file(READ "${CMAKE_CURRENT_LIST_DIR}/manifest.json" PLAYBACK_ANDROID_MANIFEST_JSON)
-string(JSON PLAYBACK_MOD_VERSION ERROR_VARIABLE PLAYBACK_MANIFEST_JSON_ERR
+string(JSON PLAYBACK_MANIFEST_VERSION ERROR_VARIABLE PLAYBACK_MANIFEST_JSON_ERR
     GET "${PLAYBACK_ANDROID_MANIFEST_JSON}" "version")
-if(PLAYBACK_MANIFEST_JSON_ERR OR NOT PLAYBACK_MOD_VERSION)
+if(PLAYBACK_MANIFEST_JSON_ERR OR NOT PLAYBACK_MANIFEST_VERSION)
     message(FATAL_ERROR
         "Failed to read 'version' from ${CMAKE_CURRENT_LIST_DIR}/manifest.json: ${PLAYBACK_MANIFEST_JSON_ERR}")
+endif()
+if(NOT PLAYBACK_MANIFEST_VERSION STREQUAL PLAYBACK_MOD_VERSION)
+    message(FATAL_ERROR "android/manifest.json version '${PLAYBACK_MANIFEST_VERSION}' does not match targets/matrix.json version '${PLAYBACK_MOD_VERSION}'")
 endif()
 
 set(PLAYBACK_STAGE_ROOT "${CMAKE_BINARY_DIR}/mod_stage")
@@ -674,115 +515,18 @@ add_custom_command(
 
 add_custom_target(playback_android_levipack ALL DEPENDS "${PLAYBACK_LEVIPACK_OUTPUT}")
 
-set(PLAYBACK_UNIT_TEST_SOURCES
-    "${PLAYBACK_ROOT}/tests/platform/android/android_native_packet_remap_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/audio/av_audio_decoder_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/audio/preview_audio_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/audio/wav_decode_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/action_registry_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/adaptive_ui_core_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/audio_and_visuals_state_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/byte_buffer_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/camera_basis_math_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/camera_projection_queue_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/compat_api_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/configuration_packet_store_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/entity_pose_interpolation_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/export_audio_ledger_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/file_browser_model_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/format_codec_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/gain_stage_lifecycle_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/game_runtime_replay_support_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/game_runtime_replay_native_ports_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/hud_and_overlay_policy_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/input_routing_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/offline_tick_gate_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/protocol_codec_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/local_player_remap_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/recorded_player_view_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/recording_components_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/replay_snapshot_pose_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/replay_components_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/replay_engine_core_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/replay_engine_export_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/replay_export_timeline_state_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/game_runtime_replay_backend_dimension_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/replay_dimension_coordinator_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/replay_environment_state_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/replay_environment_apply_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/world_environment_applier_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/replay_environment_observer_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/replay_pack_archive_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/replay_packet_isolation_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/replay_packet_policy_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/replay_start_game_environment_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/replay_playback_clock_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/replay_seek_deferral_state_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/seek_freeze_controller_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/terrain_chunk_injection_plan_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/touch_and_input_core_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/core/ui_font_plan_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/editor/editor_presentation_helpers_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/editor/rotation_commit_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/editor/subject_label_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/exporting/export_coordinator_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/exporting/export_keyframe_applier_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/exporting/export_core_runtime_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/exporting/export_drag_scroll_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/exporting/export_page_model_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/exporting/export_pause_and_transparency_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/exporting/export_pipeline_config_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/exporting/frame_writer_contract_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/exporting/offline_render_boundary_fault_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/exporting/offline_render_boundary_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/exporting/replay_export_driver_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/exporting/replay_export_service_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/exporting/software_offline_render_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/keyframe/keyframe_evaluators_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/keyframe/third_person_pull_back_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/media/av_support_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/ports/replay_session_defaults_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/state/editing_commands_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/state/editor_view_model_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/state/recording_view_model_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/state/replay_browser_view_model_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/state/state_primitives_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/visuals/pixel_source_export_capture_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/visuals/replay_hud_game_type_test.cpp"
-    "${PLAYBACK_ROOT}/tests/unit/visuals/thumbnail_cache_and_capture_test.cpp"
-)
-
-set(PLAYBACK_INTEGRATION_TEST_SOURCES
-    "${PLAYBACK_ROOT}/tests/integration/archive_roundtrip_test.cpp"
-    "${PLAYBACK_ROOT}/tests/integration/async_archive_writer_test.cpp"
-    "${PLAYBACK_ROOT}/tests/integration/audio_export_wav_test.cpp"
-    "${PLAYBACK_ROOT}/tests/integration/av_video_mux_test.cpp"
-    "${PLAYBACK_ROOT}/tests/integration/contracts/platform_host_contract_test.cpp"
-    "${PLAYBACK_ROOT}/tests/integration/contracts/preferences_store_contract_test.cpp"
-    "${PLAYBACK_ROOT}/tests/integration/contracts/zip_archive_contract_test.cpp"
-    "${PLAYBACK_ROOT}/tests/integration/legacy_replay_loader_test.cpp"
-    "${PLAYBACK_ROOT}/tests/integration/project_persistence_test.cpp"
-    "${PLAYBACK_ROOT}/tests/integration/png_sequence_writer_test.cpp"
-    "${PLAYBACK_ROOT}/tests/integration/process_export_core_test.cpp"
-    "${PLAYBACK_ROOT}/tests/integration/recording_engine_test.cpp"
-    "${PLAYBACK_ROOT}/tests/integration/replay_engine_test.cpp"
-    "${PLAYBACK_ROOT}/tests/integration/replay_environment_backend_test.cpp"
-    "${PLAYBACK_ROOT}/tests/integration/replay_library_test.cpp"
-)
-
 if(PLAYBACK_BUILD_TESTS)
+    _pb_read_manifest_sources(PLAYBACK_TEST_SUPPORT_SOURCES "${playback_sources}" tests support)
+    _pb_read_manifest_sources(PLAYBACK_UNIT_SHARED_SOURCES "${playback_sources}" tests unit_shared_sources)
+    _pb_read_manifest_sources(PLAYBACK_UNIT_TEST_SOURCES "${playback_sources}" tests unit)
+    _pb_read_manifest_sources(PLAYBACK_ANDROID_UNIT_TEST_SOURCES "${playback_sources}" tests android_unit)
+    _pb_read_manifest_sources(PLAYBACK_INTEGRATION_TEST_SOURCES "${playback_sources}" tests integration)
+
     add_executable(playback_android_unit_tests
-        "${PLAYBACK_ROOT}/tests/testing/test_main.cpp"
-        "${PLAYBACK_ROOT}/tests/testing/fake_packet_codec.cpp"
-        "${PLAYBACK_ROOT}/tests/testing/playback_archive_writer.cpp"
+        ${PLAYBACK_TEST_SUPPORT_SOURCES}
+        ${PLAYBACK_UNIT_SHARED_SOURCES}
         ${PLAYBACK_UNIT_TEST_SOURCES}
-        "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidNativePacketRemap.cpp"
-        "${PLAYBACK_ROOT}/tests/platform/android/entity_component_probe_test.cpp"
-        "${PLAYBACK_ROOT}/tests/platform/android/local_dimension_read_latch_test.cpp"
-        "${PLAYBACK_ROOT}/tests/platform/android/android_game_anchors_weather_test.cpp"
-        "${PLAYBACK_ROOT}/tests/platform/android/android_game_anchors_hud_container_test.cpp"
-        "${PLAYBACK_ROOT}/tests/platform/android/android_game_anchors_offline_time_test.cpp"
-        "${PLAYBACK_ROOT}/tests/platform/android/android_weather_pin_test.cpp"
+        ${PLAYBACK_ANDROID_UNIT_TEST_SOURCES}
     )
     target_include_directories(playback_android_unit_tests PRIVATE
         "${PLAYBACK_ROOT}/include"
@@ -795,9 +539,7 @@ if(PLAYBACK_BUILD_TESTS)
     target_link_options(playback_android_unit_tests PRIVATE -static-libstdc++)
 
     add_executable(playback_android_integration_tests
-        "${PLAYBACK_ROOT}/tests/testing/test_main.cpp"
-        "${PLAYBACK_ROOT}/tests/testing/fake_packet_codec.cpp"
-        "${PLAYBACK_ROOT}/tests/testing/playback_archive_writer.cpp"
+        ${PLAYBACK_TEST_SUPPORT_SOURCES}
         ${PLAYBACK_INTEGRATION_TEST_SOURCES}
     )
     target_include_directories(playback_android_integration_tests PRIVATE
