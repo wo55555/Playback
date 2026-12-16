@@ -18,9 +18,9 @@
 
 namespace playback::platform::windows {
 
-ports::RuntimeCapabilities WindowsGameRuntime::capabilities() const noexcept {
-    return {.packetCapture = true, .packetCodec = true, .clientTick = true, .nativeSpatialAudio = true};
-}
+void WindowsGameRuntime::setReplayContext(replay::WindowsReplayContext* context) noexcept { mReplayContext = context; }
+
+replay::WindowsReplayContext* WindowsGameRuntime::replayContext() const noexcept { return mReplayContext; }
 
 void WindowsGameRuntime::setFovProvider(FovProvider provider) {
     std::lock_guard lock(mCallbackMutex);
@@ -173,34 +173,8 @@ ports::DimensionTransitionSnapshot WindowsGameRuntime::readDimensionTransitionSn
     return snapshot;
 }
 
-void WindowsGameRuntime::requestDimensionTeleport(ports::DimensionTeleportRequest request, Completion onComplete) {
-    if (onComplete) onComplete({request.generation, ports::DimensionTeleportStatus::Failed});
-}
-
 void WindowsGameRuntime::launchWorldAsync(std::string, core::replay::ReplayWorldSpec, LaunchWorldCallback onResult) {
     if (onResult) onResult(false, "Replay runtime not wired yet");
-}
-
-void WindowsGameRuntime::applyWorldTimeAsync(int32_t, EnvApplyCallback onComplete, ports::WorldWriteGuard const&) {
-    if (onComplete) onComplete(false);
-}
-
-void WindowsGameRuntime::pinWeatherAsync(
-    float,
-    float,
-    float,
-    EnvApplyCallback onComplete,
-    ports::WorldWriteGuard const&
-) {
-    if (onComplete) onComplete(false);
-}
-
-void WindowsGameRuntime::setDaylightCycleStoppedAsync(
-    bool,
-    EnvApplyCallback onComplete,
-    ports::WorldWriteGuard const&
-) {
-    if (onComplete) onComplete(false);
 }
 
 } // namespace playback::platform::windows
