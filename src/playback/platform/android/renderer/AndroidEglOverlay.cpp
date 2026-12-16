@@ -725,12 +725,7 @@ void AndroidEglOverlay::uninstallHook() {
         mCapture.ok      = false;
     }
     mCaptureCv.notify_all();
-    {
-        std::lock_guard lock(mThumbnailCaptureMutex);
-        mThumbnailCapturePending = false;
-        mThumbnailCaptureReady   = false;
-    }
-    mThumbnailCaptureCv.notify_all();
+    cancelReplayThumbnailCapture(0);
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     mHookOwner->eglHook.reset();
@@ -874,6 +869,7 @@ bool AndroidEglOverlay::waitForActiveDetours(int timeoutMs) const noexcept {
 
 void AndroidEglOverlay::onActivityPause() {
     mPaused.store(true, std::memory_order_release);
+    cancelReplayThumbnailCapture(0);
     AndroidInputBridge::instance().releaseAllForPause();
     AndroidInputBridge::instance().setSoftKeyboardActive(false);
 
@@ -940,48 +936,48 @@ bool AndroidEglOverlay::captureNextFrameRgba(
     return true;
 }
 
-bool AndroidEglOverlay::consumeCapturedReplayThumbnailRgba(
-    std::vector<uint8_t>& outRgba,
-    int&                  outW,
-    int&                  outH,
-    int                   waitMs
-) {
-    std::unique_lock lock(mThumbnailCaptureMutex);
-    if (waitMs > 0 && mThumbnailCapturePending && !mThumbnailCaptureReady) {
-        (void)mThumbnailCaptureCv.wait_for(lock, std::chrono::milliseconds(waitMs), [&]() {
-            return mThumbnailCaptureReady || !mHooked.load(std::memory_order_acquire)
-                || mPaused.load(std::memory_order_acquire);
-        });
-    }
-    if (!mThumbnailCaptureReady || mThumbnailCaptureW <= 0 || mThumbnailCaptureH <= 0
-        || mThumbnailCaptureRgba.empty()) {
-        mThumbnailCapturePending = false;
-        return false;
-    }
-    outRgba                  = std::move(mThumbnailCaptureRgba);
-    outW                     = mThumbnailCaptureW;
-    outH                     = mThumbnailCaptureH;
-    mThumbnailCaptureW       = 0;
-    mThumbnailCaptureH       = 0;
-    mThumbnailCaptureReady   = false;
-    mThumbnailCapturePending = false;
-    return true;
-}
+void AndroidEglOverlay::requestReplayThumbnailCapture() { requestReplayThumbnailCapture(0); }
 
-void AndroidEglOverlay::requestReplayThumbnailCapture() {
-    if (!mCaptureArbitrator.canStartThumbnail()) {
+void AndroidEglOverlay::requestReplayThumbnailCapture(uint64_t sessionId) {
+    if (!mCaptureArbitrator.canStartThumbnail() || sessionId == 0) {
         return;
     }
-    std::lock_guard lock(mThumbnailCaptureMutex);
-    mThumbnailCaptureReady = false;
-    mThumbnailCaptureRgba.clear();
-    mThumbnailCaptureW       = 0;
-    mThumbnailCaptureH       = 0;
-    mThumbnailCapturePending = true;
+    {
+        std::lock_guard lock(mThumbnailCaptureMutex);
+        mThumbnailCaptureReady = false;
+        mThumbnailCaptureRgba.clear();
+        mThumbnailCaptureW           = 0;
+        mThumbnailCaptureH           = 0;
+        mThumbnailRequestedSessionId = sessionId;
+        mThumbnailCapturedSessionId  = 0;
+        mThumbnailCapturePending     = true;
+    }
+    mThumbnailCaptureCv.notify_all();
+}
+
+void AndroidEglOverlay::cancelReplayThumbnailCapture(uint64_t sessionId) {
+    {
+        std::lock_guard lock(mThumbnailCaptureMutex);
+        if (sessionId != 0 && sessionId != mThumbnailRequestedSessionId && sessionId != mThumbnailCapturedSessionId) {
+            return;
+        }
+        mThumbnailCapturePending = false;
+        mThumbnailCaptureReady   = false;
+        mThumbnailCaptureRgba.clear();
+        mThumbnailCaptureW           = 0;
+        mThumbnailCaptureH           = 0;
+        mThumbnailRequestedSessionId = 0;
+        mThumbnailCapturedSessionId  = 0;
+    }
+    mThumbnailCaptureCv.notify_all();
 }
 
 bool AndroidEglOverlay::saveReplayThumbnail(std::filesystem::path const& output) {
-    if (!mCaptureArbitrator.canSaveThumbnail()) {
+    return saveReplayThumbnail(0, output);
+}
+
+bool AndroidEglOverlay::saveReplayThumbnail(uint64_t sessionId, std::filesystem::path const& output) {
+    if (sessionId == 0 || !mCaptureArbitrator.canSaveThumbnail()) {
         return false;
     }
 
@@ -991,29 +987,27 @@ bool AndroidEglOverlay::saveReplayThumbnail(std::filesystem::path const& output)
 
     {
         std::unique_lock lock(mThumbnailCaptureMutex);
-        if (mThumbnailCapturePending && !mThumbnailCaptureReady) {
+        if (mThumbnailCapturePending && mThumbnailRequestedSessionId == sessionId && !mThumbnailCaptureReady) {
             (void)mThumbnailCaptureCv.wait_for(lock, std::chrono::milliseconds(1000), [&]() {
-                return mThumbnailCaptureReady || !mHooked.load(std::memory_order_acquire)
-                    || mPaused.load(std::memory_order_acquire) || !mCaptureArbitrator.canSaveThumbnail();
+                return !mThumbnailCapturePending || mThumbnailRequestedSessionId != sessionId || mThumbnailCaptureReady
+                    || !mHooked.load(std::memory_order_acquire) || mPaused.load(std::memory_order_acquire)
+                    || !mCaptureArbitrator.canSaveThumbnail();
             });
         }
-        if (mThumbnailCaptureReady && mThumbnailCaptureW > 0 && mThumbnailCaptureH > 0
-            && !mThumbnailCaptureRgba.empty()) {
-            rgba                   = std::move(mThumbnailCaptureRgba);
-            w                      = mThumbnailCaptureW;
-            h                      = mThumbnailCaptureH;
-            mThumbnailCaptureReady = false;
+        if (mThumbnailRequestedSessionId == sessionId) {
+            mThumbnailCapturePending     = false;
+            mThumbnailRequestedSessionId = 0;
         }
-        mThumbnailCapturePending = false;
-    }
-
-    if (rgba.empty()) {
-        if (!mCaptureArbitrator.canSaveThumbnail()) {
+        if (!mThumbnailCaptureReady || mThumbnailCapturedSessionId != sessionId) {
             return false;
         }
-        if (!captureNextFrameRgba(rgba, w, h, 1500, true)) {
-            return false;
-        }
+        rgba                        = std::move(mThumbnailCaptureRgba);
+        w                           = mThumbnailCaptureW;
+        h                           = mThumbnailCaptureH;
+        mThumbnailCaptureW          = 0;
+        mThumbnailCaptureH          = 0;
+        mThumbnailCaptureReady      = false;
+        mThumbnailCapturedSessionId = 0;
     }
     if (w <= 0 || h <= 0 || rgba.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 4u) {
         return false;
@@ -1026,7 +1020,12 @@ bool AndroidEglOverlay::saveReplayThumbnail(std::filesystem::path const& output)
     frame.pixelFormat = visuals::FramePixelFormat::Rgba8;
     frame.pixels.resize(rgba.size());
     std::memcpy(frame.pixels.data(), rgba.data(), rgba.size());
-    return visuals::writeReplayThumbnailPng(output, frame, 640, 360);
+    return visuals::writeReplayThumbnailPng(
+        output,
+        frame,
+        visuals::kReplayThumbnailWidth,
+        visuals::kReplayThumbnailHeight
+    );
 }
 
 void* AndroidEglOverlay::acquireReplayThumbnailTexture(std::filesystem::path const& path) {
@@ -1352,9 +1351,10 @@ void AndroidEglOverlay::servicePendingThumbnail(int width, int height) {
         {
             std::lock_guard lock(mThumbnailCaptureMutex);
             if (mThumbnailCapturePending) {
-                mThumbnailCapturePending = false;
-                mThumbnailCaptureReady   = false;
-                hadPending               = true;
+                mThumbnailCapturePending     = false;
+                mThumbnailCaptureReady       = false;
+                mThumbnailRequestedSessionId = 0;
+                hadPending                   = true;
             }
         }
         if (hadPending) {
@@ -1363,10 +1363,12 @@ void AndroidEglOverlay::servicePendingThumbnail(int width, int height) {
         return;
     }
 
-    bool shouldCapture = false;
+    bool     shouldCapture     = false;
+    uint64_t capturedSessionId = 0;
     {
         std::lock_guard lock(mThumbnailCaptureMutex);
-        shouldCapture = mThumbnailCapturePending;
+        shouldCapture     = mThumbnailCapturePending;
+        capturedSessionId = mThumbnailRequestedSessionId;
     }
     if (!shouldCapture) return;
 
@@ -1374,12 +1376,13 @@ void AndroidEglOverlay::servicePendingThumbnail(int width, int height) {
     bool const           ok = readDefaultFramebufferRgba(width, height, rgba);
     {
         std::lock_guard lock(mThumbnailCaptureMutex);
-        if (mThumbnailCapturePending) {
-            mThumbnailCapturePending = false;
-            mThumbnailCaptureReady   = ok;
-            mThumbnailCaptureW       = ok ? width : 0;
-            mThumbnailCaptureH       = ok ? height : 0;
-            mThumbnailCaptureRgba    = std::move(rgba);
+        if (mThumbnailCapturePending && mThumbnailRequestedSessionId == capturedSessionId && capturedSessionId != 0) {
+            mThumbnailCapturedSessionId = ok ? capturedSessionId : 0;
+            mThumbnailCapturePending    = false;
+            mThumbnailCaptureReady      = ok;
+            mThumbnailCaptureW          = ok ? width : 0;
+            mThumbnailCaptureH          = ok ? height : 0;
+            if (ok) mThumbnailCaptureRgba = std::move(rgba);
         }
     }
     mThumbnailCaptureCv.notify_all();
@@ -1481,7 +1484,10 @@ void AndroidEglOverlay::refreshAndroidWindowMetrics(int width, int height) noexc
         mDensityRetryCountdown  = 0;
         if (std::abs(prevDensity - snapshot.density) > 0.001f) {
             ports::logInfo(
-                "AndroidEglOverlay: resolved display density {:.2f} for {}x{}", snapshot.density, width, height
+                "AndroidEglOverlay: resolved display density {:.2f} for {}x{}",
+                snapshot.density,
+                width,
+                height
             );
         }
     }
@@ -1563,14 +1569,14 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height, bool seekFrozen)
     dm.dpiScale          = dpiScale;
     dm.fontScale         = fontScale();
     dm.setInputCapabilities(core::ui::globalInputModeTracker().capabilities());
-    dm.preference        = editor::ui::currentLayoutPreference();
-    dm.safeArea          = safeAreaInsets();
+    dm.preference          = editor::ui::currentLayoutPreference();
+    dm.safeArea            = safeAreaInsets();
     float const safeW      = w - dm.safeArea.left - dm.safeArea.right;
     float const safeH      = h - dm.safeArea.top - dm.safeArea.bottom;
     float const shellScale = editor::ui::resolveCompactShellScale(requestedScale, safeW, safeH);
     float const uiScale    = std::min(requestedScale, shellScale * 1.45f);
     dm.userScale           = uiScale;
-    auto const uiMetrics = core::ui::buildUiMetrics(dm, uiScale);
+    auto const uiMetrics   = core::ui::buildUiMetrics(dm, uiScale);
     editor::ui::setCurrentDisplayMetrics(dm);
     editor::ui::setCurrentUiMetrics(uiMetrics);
     editor::ui::metrics::setActiveUiMetrics(uiMetrics);

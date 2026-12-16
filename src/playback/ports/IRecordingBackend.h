@@ -5,6 +5,7 @@
 #include "playback/core/recording/ReplayArchiveExporter.h"
 #include "playback/ports/IGameRuntime.h"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -15,6 +16,20 @@
 #include <vector>
 
 namespace playback::ports {
+
+struct RecordingSessionIdentity {
+    uint64_t                sessionId{0};
+    std::array<uint8_t, 16> localPlayerTargetUuid{};
+};
+
+enum class RecordingExportState : uint8_t { Idle, Queued, Exporting, Saved, Failed };
+
+struct RecordingExportStatus {
+    RecordingExportState  state{RecordingExportState::Idle};
+    std::filesystem::path outputPath;
+    std::filesystem::path stagingDir;
+    std::string           error;
+};
 
 struct RecordingBackendCapabilities {
     bool packetCapture{false};
@@ -157,9 +172,19 @@ public:
         return false;
     }
 
+    virtual void               requestThumbnailCapture(uint64_t /*sessionId*/) { requestThumbnailCapture(); }
+    virtual void               cancelThumbnailCapture(uint64_t /*sessionId*/) {}
+    [[nodiscard]] virtual bool saveCapturedThumbnailPng(uint64_t /*sessionId*/, std::filesystem::path const& outPath) {
+        return saveCapturedThumbnailPng(outPath);
+    }
+
     // Lifecycle & snapshot/tick hooks
     virtual void onWorldSessionChanged(uint64_t worldSessionId) { (void)worldSessionId; }
     virtual void onRecordingStarted(std::filesystem::path const& stagingDir) { (void)stagingDir; }
+    virtual void
+    onRecordingStarted(std::filesystem::path const& stagingDir, RecordingSessionIdentity const& /*session*/) {
+        onRecordingStarted(stagingDir);
+    }
     virtual void onRecordingStopped() {}
     virtual void onRecordingAborted() {}
     virtual void onRecordingFailed(std::string_view reason) { (void)reason; }

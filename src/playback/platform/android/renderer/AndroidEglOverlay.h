@@ -35,7 +35,10 @@ public:
 
     void                setContext(state::EditorContext* context) override;
     void                requestReplayThumbnailCapture() override;
+    void                requestReplayThumbnailCapture(uint64_t sessionId) override;
+    void                cancelReplayThumbnailCapture(uint64_t sessionId) override;
     [[nodiscard]] bool  saveReplayThumbnail(std::filesystem::path const& output) override;
+    [[nodiscard]] bool  saveReplayThumbnail(uint64_t sessionId, std::filesystem::path const& output) override;
     [[nodiscard]] void* acquireReplayThumbnailTexture(std::filesystem::path const& path) override;
 
     void setFrameRenderCallback(FrameRenderCallback cb);
@@ -68,7 +71,6 @@ public:
         int                   timeoutMs       = 2000,
         bool                  captureBeforeUi = true
     );
-    bool consumeCapturedReplayThumbnailRgba(std::vector<uint8_t>& outRgba, int& outW, int& outH, int waitMs = 0);
     // Swap-detour only: the EGL context must already be current. Reads the default framebuffer before overlay UI.
     bool readFramebufferForExport(uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba);
 
@@ -190,6 +192,8 @@ private:
 
     // One-shot world thumbnail capture for Recorder.
     std::mutex              mThumbnailCaptureMutex;
+    uint64_t                mThumbnailRequestedSessionId{0};
+    uint64_t                mThumbnailCapturedSessionId{0};
     std::condition_variable mThumbnailCaptureCv;
     bool                    mThumbnailCapturePending{false};
     bool                    mThumbnailCaptureReady{false};

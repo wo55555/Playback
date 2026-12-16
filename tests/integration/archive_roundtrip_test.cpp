@@ -1,4 +1,5 @@
 #include "playback/core/format/PlaybackArchiveReader.h"
+#include "playback/core/recording/GameRuntimeRecordingBackend.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/recording/ReplayArchiveExporter.h"
 #include "playback/core/replay/ReplayEngine.h"
@@ -46,6 +47,7 @@ using core::format::ReplayPacketEvent;
 using core::format::ReplayTickBatch;
 using ports::MinimalAddPlayerSpec;
 namespace PacketIds = core::protocol::PacketIds;
+using core::recording::GameRuntimeRecordingBackend;
 using core::recording::RecordingEngine;
 using core::recording::ReplayArchiveExporter;
 using core::replay::ReplayEngine;
@@ -217,7 +219,8 @@ void recordSampleSessionArchive(
     std::filesystem::path const& replaysDir,
     std::filesystem::path&       outSavedPath
 ) {
-    RecordingEngine recorder(runtime, replaysDir);
+    GameRuntimeRecordingBackend recBackend(runtime);
+    RecordingEngine             recorder(recBackend, replaysDir);
     recorder.attachPacketObserver();
     EXPECT_TRUE(runtime.packetCaptureEnabled);
 

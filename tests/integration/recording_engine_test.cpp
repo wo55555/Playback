@@ -3,21 +3,30 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/recording/GameRuntimeRecordingBackend.h"
 #include "playback/core/recording/RecordingEngine.h"
+#include "playback/core/recording/ReplayArchiveExporter.h"
 #include "playback/platform/io/LibzipArchive.h"
+#include "playback/ports/IArchiveEntryWriter.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IRecordingBackend.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
+#include "playback/visuals/ReplayThumbnail.h"
 
+#include "testing/fake_packet_codec.h"
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
 #include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -39,7 +48,9 @@ using core::format::ReplayPacketEvent;
 using core::format::ReplayTickBatch;
 using core::format::SerializedPacket;
 namespace PacketIds = core::protocol::PacketIds;
+using core::recording::GameRuntimeRecordingBackend;
 using core::recording::RecordingEngine;
+using core::recording::ReplayArchiveExporter;
 using platform::io::LibzipArchive;
 using ports::IGameRuntime;
 using ports::IRecordingBackend;
@@ -318,6 +329,95 @@ private:
     }
 };
 
+void stageOneTick(RecordingEngine& engine) {
+    std::string err;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    engine.onGameTick(1, 0);
+    ASSERT_TRUE(engine.finishToPending(&err)) << err;
+    ASSERT_TRUE(engine.hasPendingRecording());
+}
+
+TEST(RecordingEngineTest, ExportReplayRejectsMissingChunkAndMissingCachePreservingStaging) {
+    ScopedTempDir          temp("recording_missing_entries");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    for (auto const* missing : {"chunk_0.bin", "level_chunk_caches/0.bin"}) {
+        FakeRecordingBackend backend;
+        RecordingEngine      engine(backend, temp.child("replays"));
+        stageOneTick(engine);
+        auto const& staging = backend.lastStagingDir;
+        auto const  meta    = ReplayArchiveExporter::tryReadMeta(staging / "metadata.json");
+        ASSERT_TRUE(meta.has_value());
+        ASSERT_TRUE(meta->chunks.contains("chunk_0.bin"));
+        ASSERT_TRUE(std::filesystem::remove(staging / missing)) << missing;
+        std::string err;
+        EXPECT_FALSE(ReplayArchiveExporter::exportReplay(staging, temp.child("bad.mcpr"), "bad", {}, &err)) << missing;
+        EXPECT_FALSE(err.empty()) << missing;
+        EXPECT_TRUE(std::filesystem::is_directory(staging)) << missing;
+        engine.discardPendingRecording();
+    }
+}
+
+TEST(RecordingEngineTest, ExportStatusTracksSavedAndPreservesPendingOnFailure) {
+    ScopedTempDir          temp("recording_export_status");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+    FakeRecordingBackend   backend;
+    RecordingEngine        engine(backend, temp.child("replays"));
+    stageOneTick(engine);
+    ASSERT_TRUE(std::filesystem::remove(backend.lastStagingDir / "chunk_0.bin"));
+
+    std::filesystem::path savedPath;
+    std::string           err;
+    ASSERT_FALSE(engine.savePendingRecording("bad", &savedPath, &err));
+    EXPECT_FALSE(err.empty());
+    EXPECT_TRUE(engine.hasPendingRecording());
+    auto const failed = engine.exportStatus();
+    EXPECT_EQ(failed.state, ports::RecordingExportState::Failed);
+    EXPECT_EQ(failed.stagingDir, backend.lastStagingDir);
+    EXPECT_TRUE(std::filesystem::is_directory(failed.stagingDir));
+    EXPECT_FALSE(failed.error.empty());
+    EXPECT_TRUE(engine.lastSavedPath().empty());
+
+    engine.discardPendingRecording();
+    err.clear();
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    engine.onGameTick(1, 0);
+    ASSERT_TRUE(engine.stopAndSave(&savedPath, &err)) << err;
+    EXPECT_TRUE(std::filesystem::is_regular_file(savedPath));
+    auto const saved = engine.exportStatus();
+    EXPECT_EQ(saved.state, ports::RecordingExportState::Saved);
+    EXPECT_EQ(saved.outputPath, savedPath);
+    EXPECT_EQ(engine.lastSavedPath(), savedPath);
+}
+
+TEST(RecordingEngineTest, ExportReplayPackWriterUsesAbstractArchiveEntryWriter) {
+    ScopedTempDir          temp("recording_pack_writer");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+    FakeRecordingBackend   backend;
+    RecordingEngine        engine(backend, temp.child("replays"));
+    stageOneTick(engine);
+
+    std::array<uint8_t, 4> const                      bytes{0x41, 0x00, 0xff, 0x42};
+    core::recording::ReplayResourcePackWriterFn const writePacks = [&](ports::IArchiveEntryWriter&  writer,
+                                                                       std::filesystem::path const& staging) {
+        EXPECT_EQ(staging, backend.lastStagingDir);
+        EXPECT_TRUE(writer.writeBuffer("resource_packs/custom.txt", bytes, ports::ArchiveCompression::Store));
+        return core::recording::ReplayResourcePackStats{1, 1, bytes.size()};
+    };
+    auto const  output = temp.child("packs.mcpr");
+    std::string err;
+    ASSERT_TRUE(ReplayArchiveExporter::exportReplay(backend.lastStagingDir, output, "packs", writePacks, &err)) << err;
+    auto const entry = zipPort.get().readEntry(output, "resource_packs/custom.txt", 4096, &err);
+    ASSERT_TRUE(entry.has_value()) << err;
+    EXPECT_EQ(std::vector<uint8_t>(entry->begin(), entry->end()), std::vector<uint8_t>(bytes.begin(), bytes.end()));
+}
+
 TEST(RecordingEngineTest, LiveSnapshotBackendRecordsRotatesAndExportsValidArchive) {
     ScopedTempDir    temp("live_snapshot_rotate");
     FakePlatformHost host(temp.path());
@@ -542,8 +642,9 @@ TEST(RecordingEngineTest, StartRecordingRejectsMissingPacketCodecAndClientTickCa
     runtime.inWorld = true;
     runtime.caps    = kRecordingCapabilities;
 
-    RecordingEngine engine(runtime, temp.child("replays"));
-    std::string     err;
+    GameRuntimeRecordingBackend backend(runtime);
+    RecordingEngine             engine(backend, temp.child("replays"));
+    std::string                 err;
     runtime.caps.packetCodec = false;
     ASSERT_FALSE(engine.startRecording(&err));
     EXPECT_FALSE(engine.isRecording());
@@ -574,7 +675,7 @@ TEST(RecordingEngineTest, PausedRecordingUpdatesBaselineWithoutWritingTimelinePa
     runtime.worldsRoot = temp.child("worlds");
     runtime.livePose   = LivePose{10.0f, 70.0f, -20.0f, 45.0f, 10.0f, 75.0f, true};
 
-    RecordingEngine engine(runtime, temp.child("replays"));
+    RecordingEngine engine(std::make_unique<GameRuntimeRecordingBackend>(runtime), temp.child("replays"));
     engine.setChunkDurationTicks(10);
     engine.attachPacketObserver();
     runtime.emitInboundPacket(PacketIds::StartGame, "initial_start_game");
@@ -658,7 +759,7 @@ TEST(RecordingEngineTest, PassiveCacheBackendSeedsAndSavesAcrossWorldExit) {
     runtime.inWorld    = true;
     runtime.livePose   = LivePose{10.0f, 70.0f, -20.0f, 45.0f, 10.0f, 70.0f, true};
 
-    RecordingEngine engine(runtime, replaysDir);
+    RecordingEngine engine(std::make_unique<GameRuntimeRecordingBackend>(runtime), replaysDir);
     engine.attachPacketObserver();
     EXPECT_TRUE(runtime.packetCaptureEnabled);
 
@@ -825,7 +926,7 @@ TEST(RecordingEngineTest, PassiveBackendRotatesChunksAndTracksPoseMovementAndCam
     runtime.inWorld    = true;
     runtime.livePose   = LivePose{10.0f, 70.0f, -20.0f, 45.0f, 10.0f, 75.0f, true};
 
-    RecordingEngine engine(runtime, replaysDir);
+    RecordingEngine engine(std::make_unique<GameRuntimeRecordingBackend>(runtime), replaysDir);
     engine.setChunkDurationTicks(10);
     engine.attachPacketObserver();
 
@@ -876,7 +977,7 @@ TEST(RecordingEngineTest, SkipsEmptyObservedPacketWithoutShiftingCacheOrCounts) 
     runtime.inWorld    = true;
     runtime.livePose   = LivePose{10.0f, 70.0f, -20.0f, 45.0f, 10.0f, 75.0f, true};
 
-    RecordingEngine engine(runtime, replaysDir);
+    RecordingEngine engine(std::make_unique<GameRuntimeRecordingBackend>(runtime), replaysDir);
     engine.attachPacketObserver();
 
     runtime.emitInboundPacket(PacketIds::StartGame, "skip_start_game");
@@ -932,6 +1033,188 @@ TEST(RecordingEngineTest, SkipsEmptyObservedPacketWithoutShiftingCacheOrCounts) 
     EXPECT_EQ(keptFullChunks, 1);
 }
 
+class ScopedFakePacketCodec {
+public:
+    ScopedFakePacketCodec() : mPrevious(ports::tryPacketCodec()) { ports::setPacketCodec(&mCodec); }
+    ~ScopedFakePacketCodec() { ports::setPacketCodec(mPrevious); }
+
+    ScopedFakePacketCodec(ScopedFakePacketCodec const&)            = delete;
+    ScopedFakePacketCodec& operator=(ScopedFakePacketCodec const&) = delete;
+
+private:
+    testing::FakePacketCodec mCodec;
+    ports::IPacketCodec*     mPrevious;
+};
+
+TEST(RecordingEngineTest, SessionTargetUuidIsConsistentAcrossSnapshotsAndTimelineAndChangesPerSession) {
+    ScopedTempDir          temp("recording_session_uuid");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+    ScopedFakePacketCodec  codec;
+
+    using Uuid = std::array<uint8_t, 16>;
+    Uuid const      source{0x11};
+    Uuid const      uuidA{0xaa};
+    Uuid const      uuidB{0xbb};
+    int             generated = 0;
+    FakeGameRuntime runtime;
+    runtime.caps          = kRecordingCapabilities;
+    runtime.inWorld       = true;
+    runtime.localIdentity = {runtime.sessionId, 42, 7, source, "Local", true};
+    runtime.livePose      = LivePose{1.0f, 64.0f, 2.0f, 90.0f, 0.0f, 75.0f, true};
+    GameRuntimeRecordingBackend backend(runtime);
+    RecordingEngine             engine(backend, temp.child("replays"));
+    engine.setTargetUuidGenerator([&] { return generated++ == 0 ? uuidA : uuidB; });
+    engine.setChunkDurationTicks(10);
+    engine.attachPacketObserver();
+
+    ByteBuffer start;
+    start.writeVarInt64(42);
+    start.writeUnsignedVarInt64(7);
+    start.writeVarInt(1);
+    for (float value : {1.0f, 64.0f, 2.0f, 0.0f, 90.0f}) start.writeFloat(value);
+    runtime.emitInboundPacket(PacketIds::StartGame, std::string(start.view()));
+    ByteBuffer list;
+    list.writeUnsignedVarInt(1);
+    list.writeByte(1);
+    list.writeByte(0);
+    list.write(source.data(), source.size());
+    list.writeVarInt64(42);
+    list.writeString("Local");
+    runtime.emitInboundPacket(PacketIds::PlayerList, std::string(list.view()));
+
+    std::string err;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    auto const first = engine.activeSessionIdentity();
+    EXPECT_EQ(first.localPlayerTargetUuid, uuidA);
+    engine.onGameTick(1, 0);
+    auto const skin = [](Uuid const& uuid) {
+        return std::string(reinterpret_cast<char const*>(uuid.data()), uuid.size()) + "skin";
+    };
+    runtime.emitInboundPacket(PacketIds::PlayerSkin, skin(source));
+    for (int tick = 1; tick < 15; ++tick) engine.onGameTick(1, 0);
+    std::filesystem::path savedPath;
+    ASSERT_TRUE(engine.stopAndSave(&savedPath, &err)) << err;
+
+    PlaybackArchiveReader reader;
+    ASSERT_TRUE(reader.open(zipPort.get(), savedPath, &err)) << err;
+    // Leave the reader at chunk zero for the live timeline check below.
+    for (int chunk : {1, 0}) {
+        std::vector<ReplayPacketEvent> packets;
+        ASSERT_TRUE(reader.loadChunkSnapshot(chunk, packets, nullptr, &err)) << err;
+        auto const local = std::find_if(packets.begin(), packets.end(), [](auto const& p) { return p.isLocalPlayer; });
+        ASSERT_TRUE(local != packets.end());
+        auto const player = ports::packetCodec().parseAddPlayerHeader(local->payload);
+        ASSERT_TRUE(player.has_value());
+        EXPECT_EQ(player->uuid, first.localPlayerTargetUuid);
+    }
+    bool sawSkin = false;
+    for (int tick = 0; tick < 10; ++tick) {
+        ReplayTickBatch batch;
+        bool            reachedEnd = false;
+        ASSERT_TRUE(reader.readNextTick(batch, reachedEnd, &err)) << err;
+        if (reachedEnd) break;
+        for (auto const& packet : batch.packets) {
+            if (packet.packetId != PacketIds::PlayerSkin) continue;
+            EXPECT_EQ(packet.payload, skin(uuidA));
+            sawSkin = true;
+        }
+    }
+    EXPECT_TRUE(sawSkin);
+
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    auto const second = engine.activeSessionIdentity();
+    EXPECT_EQ(second.sessionId, first.sessionId + 1);
+    EXPECT_EQ(second.localPlayerTargetUuid, uuidB);
+    EXPECT_NE(second.localPlayerTargetUuid, first.localPlayerTargetUuid);
+    EXPECT_EQ(generated, 2);
+    engine.discard();
+    engine.detachPacketObserver();
+}
+
+class SessionThumbnailProvider final : public visuals::ReplayThumbnailCaptureProvider {
+public:
+    void requestReplayThumbnailCapture() override { requestReplayThumbnailCapture(0); }
+    bool saveReplayThumbnail(std::filesystem::path const& output) override { return saveReplayThumbnail(0, output); }
+
+    void requestReplayThumbnailCapture(uint64_t sessionId) override {
+        requestedSessions.push_back(sessionId);
+        frame = sessionId;
+    }
+
+    void cancelReplayThumbnailCapture(uint64_t sessionId) override {
+        cancelledSessions.push_back(sessionId);
+        if (sessionId == 0 || frame == sessionId) frame.reset();
+    }
+
+    bool saveReplayThumbnail(uint64_t sessionId, std::filesystem::path const& output) override {
+        savedSessions.push_back(sessionId);
+        if (sessionId == 0 || frame != sessionId) return false;
+        std::ofstream file(output, std::ios::binary);
+        file << "PNG";
+        file.close();
+        return file.good();
+    }
+
+    std::vector<uint64_t>   requestedSessions;
+    std::vector<uint64_t>   cancelledSessions;
+    std::vector<uint64_t>   savedSessions;
+    std::optional<uint64_t> frame;
+};
+
+TEST(RecordingEngineTest, ThumbnailCaptureIsSessionBoundAndClearsOnDiscardAndRestart) {
+    ScopedTempDir          temp("recording_session_thumbnail");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+    FakeGameRuntime        runtime;
+    runtime.caps    = kRecordingCapabilities;
+    runtime.inWorld = true;
+    SessionThumbnailProvider    provider;
+    GameRuntimeRecordingBackend backend(runtime);
+    backend.setThumbnailProvider(&provider);
+    RecordingEngine engine(backend, temp.child("replays"));
+    constexpr int   capture = RecordingEngine::THUMBNAIL_CAPTURE_TICKS;
+    constexpr int   settled = capture + RecordingEngine::THUMBNAIL_SETTLE_TICKS;
+    std::string     err;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    for (int tick = 1; tick < settled; ++tick) {
+        engine.onGameTick(1, 0);
+        if (tick < capture) {
+            EXPECT_TRUE(provider.requestedSessions.empty());
+        } else {
+            EXPECT_TRUE(engine.isThumbnailPending());
+        }
+    }
+    EXPECT_EQ(provider.requestedSessions, std::vector<uint64_t>{1});
+    engine.discard();
+    EXPECT_TRUE(
+        std::find(provider.cancelledSessions.begin(), provider.cancelledSessions.end(), 1u)
+        != provider.cancelledSessions.end()
+    );
+    EXPECT_FALSE(provider.frame.has_value());
+    EXPECT_FALSE(engine.isThumbnailPending());
+
+    std::filesystem::path savedPath;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    for (int tick = 0; tick < 5; ++tick) engine.onGameTick(1, 0);
+    ASSERT_TRUE(engine.stopAndSave(&savedPath, &err)) << err;
+    EXPECT_TRUE(provider.savedSessions.empty());
+    ASSERT_TRUE(std::filesystem::is_regular_file(savedPath));
+    EXPECT_FALSE(zipPort.get().readEntry(savedPath, "icon.png", 4096, nullptr).has_value());
+
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    for (int tick = 0; tick < settled; ++tick) engine.onGameTick(1, 0);
+    EXPECT_FALSE(engine.isThumbnailPending());
+    EXPECT_EQ(provider.requestedSessions, (std::vector<uint64_t>{1, 3}));
+    ASSERT_TRUE(engine.stopAndSave(&savedPath, &err)) << err;
+    EXPECT_EQ(provider.savedSessions, std::vector<uint64_t>{3});
+    auto const icon = zipPort.get().readEntry(savedPath, "icon.png", 4096, &err);
+    ASSERT_TRUE(icon.has_value()) << err;
+    EXPECT_EQ(*icon, "PNG");
+}
+
 TEST(RecordingEngineTest, AppliesReplayModeProviderAndThumbnailRequestCallback) {
     testing::ScopedTempDir                       temp("recording_engine_callbacks");
     testing::fakes::FakePlatformHost             host(temp.path());
@@ -941,10 +1224,11 @@ TEST(RecordingEngineTest, AppliesReplayModeProviderAndThumbnailRequestCallback) 
     runtime.inWorld = true;
     runtime.caps    = kRecordingCapabilities;
 
-    RecordingEngine engine(runtime, temp.child("replays"));
-
-    bool inReplayMode = true;
-    engine.setReplayModeProvider([&]() { return inReplayMode; });
+    bool                        inReplayMode      = true;
+    int                         thumbnailRequests = 0;
+    GameRuntimeRecordingBackend backend(runtime);
+    RecordingEngine             engine(backend, temp.child("replays"));
+    backend.setReplayModeProvider([&]() { return inReplayMode; });
     EXPECT_TRUE(engine.isReplayMode());
     std::string err;
     EXPECT_FALSE(engine.startRecording(&err));
@@ -953,9 +1237,8 @@ TEST(RecordingEngineTest, AppliesReplayModeProviderAndThumbnailRequestCallback) 
     inReplayMode = false;
     EXPECT_FALSE(engine.isReplayMode());
 
-    int thumbnailRequests = 0;
-    engine.setThumbnailCaptureCallback([]() { return std::vector<uint8_t>{1u, 2u, 3u}; });
-    engine.setThumbnailRequestCallback([&]() { ++thumbnailRequests; });
+    backend.setThumbnailCaptureCallback([]() { return std::vector<uint8_t>{1u, 2u, 3u}; });
+    backend.setThumbnailRequestCallback([&]() { ++thumbnailRequests; });
 
     err.clear();
     ASSERT_TRUE(engine.startRecording(&err));

@@ -1,15 +1,15 @@
 #pragma once
 
 #include "playback/core/format/PlaybackMeta.h"
+#include "playback/ports/IArchiveEntryWriter.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <string>
 #include <string_view>
-
-struct zip;
 
 namespace playback::core::recording {
 
@@ -20,7 +20,7 @@ struct ReplayResourcePackStats {
 };
 
 using ReplayResourcePackWriterFn =
-    std::function<ReplayResourcePackStats(struct zip* archive, std::filesystem::path const& recordDir)>;
+    std::function<ReplayResourcePackStats(ports::IArchiveEntryWriter& writer, std::filesystem::path const& recordDir)>;
 
 class ReplayArchiveExporter {
 public:
@@ -30,7 +30,8 @@ public:
         std::filesystem::path const&      recordDir,
         std::filesystem::path const&      outputFile,
         std::string_view                  name,
-        ReplayResourcePackWriterFn const& writeResourcePacks = {}
+        ReplayResourcePackWriterFn const& writeResourcePacks = {},
+        std::string*                      error              = nullptr
     );
 };
 

@@ -5,6 +5,7 @@
 #include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
 #include "playback/io/ReplayResourcePacks.h"
+#include "playback/ports/IArchiveEntryWriter.h"
 
 #include "ll/api/thread/ThreadPoolExecutor.h"
 
@@ -16,6 +17,7 @@
 #include "mc/world/level/storage/LevelData.h"
 
 #include <algorithm>
+#include <bit>
 #include <filesystem>
 #include <functional>
 #include <latch>
@@ -215,13 +217,40 @@ void Recorder::requestThumbnailCapture() {
     }
 }
 
+void Recorder::requestThumbnailCapture(uint64_t sessionId) {
+    if (auto* provider = mThumbnailCaptureProvider.load(std::memory_order_acquire)) {
+        provider->requestReplayThumbnailCapture(sessionId);
+    }
+}
+
+void Recorder::cancelThumbnailCapture(uint64_t sessionId) {
+    if (auto* provider = mThumbnailCaptureProvider.load(std::memory_order_acquire)) {
+        provider->cancelReplayThumbnailCapture(sessionId);
+    }
+}
+
 bool Recorder::saveCapturedThumbnailPng(std::filesystem::path const& outPath) {
     auto* provider = mThumbnailCaptureProvider.load(std::memory_order_acquire);
     return provider != nullptr && provider->saveReplayThumbnail(outPath);
 }
 
+bool Recorder::saveCapturedThumbnailPng(uint64_t sessionId, std::filesystem::path const& outPath) {
+    auto* provider = mThumbnailCaptureProvider.load(std::memory_order_acquire);
+    return provider != nullptr && provider->saveReplayThumbnail(sessionId, outPath);
+}
+
 void Recorder::onRecordingStarted(std::filesystem::path const& stagingDir) {
+    onRecordingStarted(stagingDir, ports::RecordingSessionIdentity{});
+}
+
+void Recorder::onRecordingStarted(
+    std::filesystem::path const&           stagingDir,
+    ports::RecordingSessionIdentity const& session
+) {
     resetBackendCaches(true);
+    if (std::ranges::any_of(session.localPlayerTargetUuid, [](uint8_t byte) { return byte != 0; })) {
+        mRecordedLocalPlayerUuid = std::bit_cast<mce::UUID>(session.localPlayerTargetUuid);
+    }
     if (Playback::getInstance().getConfig().record.embedServerPacks) {
         mPackWorker = std::make_unique<packs::PackEmbedWorker>(stagingDir);
     } else {
@@ -270,8 +299,8 @@ ports::RecordingPackExportJob Recorder::takePackExportJob() {
                 }
             },
         .writeResourcePacks =
-            [](struct zip* archive, std::filesystem::path const& dir) {
-                auto const stats = packs::writeReplayResourcePacks(archive, dir);
+            [](ports::IArchiveEntryWriter& writer, std::filesystem::path const& dir) {
+                auto const stats = packs::writeReplayResourcePacks(writer, dir);
                 return core::recording::ReplayResourcePackStats{stats.packs, stats.entries, stats.bytes};
             },
     };

@@ -5,6 +5,7 @@
 #include "playback/core/recording/TerrainPacketFilter.h"
 #include "playback/ports/PacketCodec.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -45,11 +46,13 @@ public:
     void
     observePacket(uint16_t packetId, std::string payload, std::optional<uint32_t> serializationMode = std::nullopt);
 
-    [[nodiscard]] ports::LocalPlayerRemapSpec buildLocalPlayerRemapSpec() const noexcept;
-    [[nodiscard]] PassiveWorldSnapshot        collectSnapshot(
-               std::optional<ports::LocalPlayerRemapSpec> specOverride      = std::nullopt,
-               std::optional<int32_t>                     targetDimensionId = std::nullopt
-           ) const;
+    [[nodiscard]] ports::LocalPlayerRemapSpec
+    buildLocalPlayerRemapSpec(std::optional<std::array<uint8_t, 16>> targetUuid = std::nullopt) const noexcept;
+    [[nodiscard]] PassiveWorldSnapshot collectSnapshot(
+        std::optional<ports::LocalPlayerRemapSpec> remapSpecOverride = std::nullopt,
+        std::optional<int32_t>                     targetDimensionId = std::nullopt,
+        std::optional<std::array<uint8_t, 16>>     targetUuid        = std::nullopt
+    ) const;
 
     [[nodiscard]] TerrainFilterStats const&      terrainStats() const noexcept { return mTerrainStats; }
     [[nodiscard]] ConfigurationStoreStats const& configStats() const noexcept { return mConfigStore.stats(); }

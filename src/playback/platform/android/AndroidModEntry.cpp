@@ -9,6 +9,7 @@
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/configuration/Config.h"
 #include "playback/core/i18n/I18n.h"
+#include "playback/core/recording/GameRuntimeRecordingBackend.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/replay/LegacyReplayLoader.h"
 #include "playback/core/replay/ReplayEngine.h"
@@ -93,7 +94,6 @@ extern "C" {
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -455,41 +455,11 @@ private:
             );
             mHost->setRuntimeVersionInfo(std::move(gameVersion), runtimeProto);
         }
-        mRenderThreadIdHash.store(0, std::memory_order_release);
 
-        mRuntimePort     = std::make_unique<AndroidGameRuntimePort>();
-        mRecordingEngine = std::make_unique<core::recording::RecordingEngine>(*mRuntimePort);
-        mRecordingEngine->setThumbnailCaptureCallback([this]() -> std::vector<uint8_t> {
-            std::size_t const renderTid = mRenderThreadIdHash.load(std::memory_order_acquire);
-            bool const        onRenderThread =
-                renderTid != 0 && std::hash<std::thread::id>{}(std::this_thread::get_id()) == renderTid;
-            std::vector<uint8_t> rgba;
-            int                  w = 0;
-            int                  h = 0;
-            bool                 gotFrame =
-                AndroidEglOverlay::instance().consumeCapturedReplayThumbnailRgba(rgba, w, h, onRenderThread ? 0 : 400);
-            if (!gotFrame && !onRenderThread) {
-                gotFrame = AndroidEglOverlay::instance().captureNextFrameRgba(rgba, w, h, 600, true);
-            }
-            if (!gotFrame || w <= 0 || h <= 0) {
-                return {};
-            }
-            std::vector<uint8_t> png;
-            if (!io::encodeRgbaPngToMemory(
-                    static_cast<uint32_t>(w),
-                    static_cast<uint32_t>(h),
-                    rgba.data(),
-                    static_cast<uint32_t>(w) * 4u,
-                    png,
-                    true
-                )) {
-                return {};
-            }
-            return png;
-        });
-        mRecordingEngine->setThumbnailRequestCallback([]() {
-            AndroidEglOverlay::instance().requestReplayThumbnailCapture();
-        });
+        mRuntimePort      = std::make_unique<AndroidGameRuntimePort>();
+        mRecordingBackend = std::make_unique<core::recording::GameRuntimeRecordingBackend>(*mRuntimePort);
+        mRecordingBackend->setThumbnailProvider(&AndroidEglOverlay::instance());
+        mRecordingEngine = std::make_unique<core::recording::RecordingEngine>(*mRecordingBackend);
         mRecordingEngine->attachPacketObserver();
         mCompatRecorderSource = std::make_unique<AndroidCompatRecorderSource>(*mRecordingEngine);
         integration::setCompatRecorderSource(mCompatRecorderSource.get());
@@ -503,7 +473,7 @@ private:
             }
         });
         mReplaySession->sweepOrphanWorldsIfIdle();
-        mRecordingEngine->setReplayModeProvider([this]() {
+        mRecordingBackend->setReplayModeProvider([this]() {
             return mReplaySession && (mReplaySession->isActive() || mReplaySession->isReplayWorldTransitioning());
         });
 
@@ -716,8 +686,9 @@ private:
             core::ui::RecordingHudInputs inputs{};
             inputs.replayOrExportActive = !mReplaySession || !mRecordingEngine || mReplaySession->isActive()
                                        || mReplaySession->isReplayWorldTransitioning() || exportingNow;
-            inputs.recordingActive = mRecordingEngine ? mRecordingEngine->isRecording() : false;
-            inputs.recordingPaused = mRecordingEngine ? mRecordingEngine->isPaused() : false;
+            inputs.recordingActive  = mRecordingEngine ? mRecordingEngine->isRecording() : false;
+            inputs.recordingPaused  = mRecordingEngine ? mRecordingEngine->isPaused() : false;
+            inputs.thumbnailPending = mRecordingEngine ? mRecordingEngine->isThumbnailPending() : false;
 
             switch (screen::recordingIndicatorPosition()) {
             case configuration::RecordingIndicatorPosition::Hidden:
@@ -1001,8 +972,8 @@ public:
         );
         mGameAudioGainStage.reset();
         mRecordingEngine.reset();
+        mRecordingBackend.reset();
         mRuntimePort.reset();
-        mRenderThreadIdHash.store(0, std::memory_order_release);
 
         if (mHost) {
             mHost->setGameAudioCaptureSupported(false);
@@ -1041,7 +1012,6 @@ private:
     }
 
     void onRenderFrame(int surfaceW, int surfaceH, float dpiScale) {
-        mRenderThreadIdHash.store(std::hash<std::thread::id>{}(std::this_thread::get_id()), std::memory_order_release);
         if (!mEncoderDetectionStarted.exchange(true, std::memory_order_acq_rel)) {
             exporting::startEncoderDetection();
         }
@@ -1114,7 +1084,9 @@ private:
 
         mReplaySession->setFullscreenNativeControl(preFrame.nativeEditControl, preFrame.suppressPreview);
 
-        bool const hideNativeHud = exportingNow || mTouchMovementHidden.load(std::memory_order_acquire);
+        bool const thumbnailPending = mRecordingEngine && mRecordingEngine->isThumbnailPending();
+        bool const hideNativeHud =
+            exportingNow || thumbnailPending || mTouchMovementHidden.load(std::memory_order_acquire);
         AndroidGameRuntime::instance().setForceHideHud(hideNativeHud);
 
         if (transitioning) {
@@ -1138,7 +1110,8 @@ private:
             if (!mEnabled.load(std::memory_order_acquire)) return;
             editorController->tickExportDuringGraphics();
         }
-        if (!transitioning && active == app::ActiveUiSurface::None && !(mHost && mHost->isFilePickerOpen())) {
+        if (!thumbnailPending && !transitioning && active == app::ActiveUiSurface::None
+            && !(mHost && mHost->isFilePickerOpen())) {
             bool const nativeUiActive = mNativeUiPackPresent.load(std::memory_order_acquire)
                                      && AndroidGameRuntime::instance().isNativeUiHooked();
             if (!nativeUiActive && !preFrame.recordDialog && mStudioPillEnabled.load(std::memory_order_acquire)
@@ -1168,7 +1141,7 @@ private:
         bool const            modalOpen     = editorSurfaceActive && mUiHost.isEditorModalOpen();
 
         mTouchMovementHidden.store(hideMovement, std::memory_order_release);
-        AndroidGameRuntime::instance().setForceHideHud(exportingNow || hideMovement);
+        AndroidGameRuntime::instance().setForceHideHud(exportingNow || hideMovement || thumbnailPending);
         AndroidEglOverlay::instance().setNumericSoftKeyboardRequested(tickInputOpen);
         if (hideMovement && !mPrevHideNativeMovement) {
             AndroidInputBridge::instance().releaseAllForPause();
@@ -1192,34 +1165,34 @@ private:
         AndroidInputBridge::instance().setOverlayHitRects(hitRects, consumeAll);
     }
 
-    std::string                                               mModId;
-    std::filesystem::path                                     mModDir;
-    std::unique_ptr<AndroidPlatformHost>                      mHost;
-    std::unique_ptr<io::LibzipArchive>                        mZipArchive;
-    std::unique_ptr<io::StbImageCodec>                        mImageCodec;
-    std::unique_ptr<audio::external::AvAudioFileDecoder>      mAudioFileDecoder;
-    std::unique_ptr<state::FilePreferencesStore>              mPreferencesStore;
-    std::unique_ptr<AndroidAAudioOutput>                      mAudioOutput;
-    std::unique_ptr<AndroidNativePacketCodec>                 mPacketCodec;
-    std::unique_ptr<AndroidFmodGainStage>                     mGameAudioGainStage;
-    std::unique_ptr<AndroidGameRuntimePort>                   mRuntimePort;
-    std::unique_ptr<core::recording::RecordingEngine>         mRecordingEngine;
-    std::unique_ptr<AndroidCompatRecorderSource>              mCompatRecorderSource;
-    std::shared_ptr<core::replay::ReplayEngine>               mReplaySession;
-    std::unique_ptr<AndroidExportFrameCapture>                mExportCapture;
-    std::unique_ptr<playback::exporting::ReplayExportService> mExportService;
-    bool                                                      mExportRendererAnnounced{false};
-    std::unique_ptr<AndroidRecordingSessionAdapter>           mRecordingSession;
-    app::EditorRuntimeHost                                    mEditorRuntime;
-    app::PlaybackUiHost                                       mUiHost;
-    std::atomic<std::size_t>                                  mRenderThreadIdHash{0};
-    std::mutex                                                mEnableLifecycleMutex;
-    std::mutex                                                mDeferredMutex;
-    ALooper*                                                  mDeferredLooper{nullptr};
-    int                                                       mDeferredFd{-1};
-    int                                                       mDeferredYields{0};
-    bool                                                      mEglHooked{false};
-    bool                                                      mLifecycleHooked{false};
+    std::string                                                   mModId;
+    std::filesystem::path                                         mModDir;
+    std::unique_ptr<AndroidPlatformHost>                          mHost;
+    std::unique_ptr<io::LibzipArchive>                            mZipArchive;
+    std::unique_ptr<io::StbImageCodec>                            mImageCodec;
+    std::unique_ptr<audio::external::AvAudioFileDecoder>          mAudioFileDecoder;
+    std::unique_ptr<state::FilePreferencesStore>                  mPreferencesStore;
+    std::unique_ptr<AndroidAAudioOutput>                          mAudioOutput;
+    std::unique_ptr<AndroidNativePacketCodec>                     mPacketCodec;
+    std::unique_ptr<AndroidFmodGainStage>                         mGameAudioGainStage;
+    std::unique_ptr<AndroidGameRuntimePort>                       mRuntimePort;
+    std::unique_ptr<core::recording::GameRuntimeRecordingBackend> mRecordingBackend;
+    std::unique_ptr<core::recording::RecordingEngine>             mRecordingEngine;
+    std::unique_ptr<AndroidCompatRecorderSource>                  mCompatRecorderSource;
+    std::shared_ptr<core::replay::ReplayEngine>                   mReplaySession;
+    std::unique_ptr<AndroidExportFrameCapture>                    mExportCapture;
+    std::unique_ptr<playback::exporting::ReplayExportService>     mExportService;
+    bool                                                          mExportRendererAnnounced{false};
+    std::unique_ptr<AndroidRecordingSessionAdapter>               mRecordingSession;
+    app::EditorRuntimeHost                                        mEditorRuntime;
+    app::PlaybackUiHost                                           mUiHost;
+    std::mutex                                                    mEnableLifecycleMutex;
+    std::mutex                                                    mDeferredMutex;
+    ALooper*                                                      mDeferredLooper{nullptr};
+    int                                                           mDeferredFd{-1};
+    int                                                           mDeferredYields{0};
+    bool                                                          mEglHooked{false};
+    bool                                                          mLifecycleHooked{false};
 
     std::atomic<bool>                     mEnabled{false};
     std::atomic<bool>                     mEncoderDetectionStarted{false};

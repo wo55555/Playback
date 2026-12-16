@@ -3,7 +3,7 @@
 #include "playback/configuration/Config.h"
 #include "playback/core/action/ActionRegistry.h"
 #include "playback/core/protocol/PacketIds.h"
-#include "playback/core/recording/GameRuntimeRecordingBackend.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/RecordingNaming.h"
 #include "playback/core/recording/ReplayArchiveExporter.h"
 #include "playback/core/util/PathUtf8.h"
@@ -15,9 +15,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <fstream>
 #include <iterator>
 #include <random>
+#include <stdexcept>
 #include <system_error>
 #include <utility>
 
@@ -52,37 +52,45 @@ void setOptionalError(std::string* error, std::string message) {
     }
 }
 
-[[nodiscard]] bool writePngBytesToFile(std::filesystem::path const& outPath, std::vector<uint8_t> const& bytes) {
-    if (outPath.empty() || bytes.empty()) {
-        return false;
-    }
-    std::error_code ec;
-    if (auto const parent = outPath.parent_path(); !parent.empty()) {
-        std::filesystem::create_directories(parent, ec);
-        if (ec) {
-            return false;
+[[nodiscard]] std::array<uint8_t, 16> generateTargetUuid(RecordingEngine::TargetUuidGeneratorFn const& fn) noexcept {
+    try {
+        std::array<uint8_t, 16> uuid{};
+        if (fn) {
+            uuid = fn();
+        } else {
+            static std::mutex      rngMutex;
+            std::lock_guard        lock(rngMutex);
+            static std::mt19937_64 generator(std::random_device{}());
+            for (auto& byte : uuid) {
+                byte = static_cast<uint8_t>(generator());
+            }
         }
+        if (uuid == std::array<uint8_t, 16>{}) {
+            return core::protocol::kSyntheticRecordedPlayerUuid;
+        }
+        if (!fn) {
+            uuid[6] = (uuid[6] & 0x0f) | 0x40;
+            uuid[8] = (uuid[8] & 0x3f) | 0x80;
+        }
+        return uuid;
+    } catch (...) {
+        return core::protocol::kSyntheticRecordedPlayerUuid;
     }
-    std::ofstream file(outPath, std::ios::binary | std::ios::trunc);
-    if (!file.is_open()) {
-        return false;
-    }
-    file.write(reinterpret_cast<char const*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    file.flush();
-    return static_cast<bool>(file);
 }
 
 } // namespace
 
 RecordingEngine::RecordingEngine(ports::IRecordingBackend& backend, std::filesystem::path replaysDirOverride)
-: mOwnedRuntimeBackend(nullptr),
-  mBackend(backend),
+: mBackend(backend),
   mAlive(std::make_shared<std::atomic<bool>>(true)),
   mReplaysDirOverride(std::move(replaysDirOverride)) {}
 
-RecordingEngine::RecordingEngine(ports::IGameRuntime& runtime, std::filesystem::path replaysDirOverride)
-: mOwnedRuntimeBackend(std::make_unique<GameRuntimeRecordingBackend>(runtime)),
-  mBackend(*mOwnedRuntimeBackend),
+RecordingEngine::RecordingEngine(
+    std::unique_ptr<ports::IRecordingBackend> ownedBackend,
+    std::filesystem::path                     replaysDirOverride
+)
+: mOwnedBackend(std::move(ownedBackend)),
+  mBackend(mOwnedBackend ? *mOwnedBackend : throw std::invalid_argument("Recording backend is required")),
   mAlive(std::make_shared<std::atomic<bool>>(true)),
   mReplaysDirOverride(std::move(replaysDirOverride)) {}
 
@@ -106,6 +114,7 @@ RecordingEngine::~RecordingEngine() {
         }
     }
     if (aborted) {
+        mBackend.cancelThumbnailCapture(activeSessionIdentity().sessionId);
         mBackend.onRecordingAborted();
     }
     if (writerToCancel) {
@@ -113,25 +122,9 @@ RecordingEngine::~RecordingEngine() {
     }
 }
 
-void RecordingEngine::setThumbnailCaptureCallback(ThumbnailPngCaptureFn fn) {
-    if (mOwnedRuntimeBackend) {
-        mOwnedRuntimeBackend->setThumbnailCaptureCallback(fn);
-    }
+void RecordingEngine::setTargetUuidGenerator(TargetUuidGeneratorFn fn) {
     std::lock_guard lock(mMutex);
-    mHasThumbnailCallback.store(static_cast<bool>(fn), std::memory_order_release);
-    mThumbnailCaptureFn = std::move(fn);
-}
-
-void RecordingEngine::setThumbnailRequestCallback(ThumbnailRequestFn fn) {
-    if (mOwnedRuntimeBackend) {
-        mOwnedRuntimeBackend->setThumbnailRequestCallback(std::move(fn));
-    }
-}
-
-void RecordingEngine::setReplayModeProvider(std::function<bool()> fn) {
-    if (mOwnedRuntimeBackend) {
-        mOwnedRuntimeBackend->setReplayModeProvider(std::move(fn));
-    }
+    mTargetUuidGenerator = std::move(fn);
 }
 
 void RecordingEngine::setReplaysDirectory(std::filesystem::path dir) {
@@ -170,11 +163,20 @@ void RecordingEngine::detachPacketObserver() {
 bool RecordingEngine::startRecording(std::string* error) {
     std::lock_guard opLock(mOpMutex);
 
+    if (mState.load(std::memory_order_acquire) != State::Idle || mSaving.load(std::memory_order_acquire)) {
+        setOptionalError(error, "Recording is already active");
+        return false;
+    }
+    mBackend.cancelThumbnailCapture(0);
+
     if (mBackend.isReplayMode()) {
         setOptionalError(error, "Cannot start recording during replay mode");
         return false;
     }
 
+    if (hasPendingRecording()) {
+        waitForExport();
+    }
     if (mHasPendingRecording.load(std::memory_order_acquire)) {
         std::string pendingErr;
         if (!savePendingRecordingImpl({}, nullptr, &pendingErr)) {
@@ -206,11 +208,6 @@ bool RecordingEngine::startRecording(std::string* error) {
     }
     if (caps.requireInWorldToStart && !mBackend.isInWorld()) {
         setOptionalError(error, "Recording requires a local player in world");
-        return false;
-    }
-
-    if (mState.load(std::memory_order_acquire) != State::Idle || mSaving.load(std::memory_order_acquire)) {
-        setOptionalError(error, "Recording is already active");
         return false;
     }
 
@@ -252,7 +249,9 @@ bool RecordingEngine::startRecording(std::string* error) {
         mLocalView.clear();
         mLocalView.configureRate(configuration::clampLocalPlayerUpdatesPerSecond(mBackend.localViewSampleRate()));
 
-        mBackend.onRecordingStarted(mArchiveWriter->recordPath());
+        mActiveSessionIdentity.sessionId             = mNextSessionId.fetch_add(1, std::memory_order_relaxed) + 1;
+        mActiveSessionIdentity.localPlayerTargetUuid = generateTargetUuid(mTargetUuidGenerator);
+        mBackend.onRecordingStarted(mArchiveWriter->recordPath(), mActiveSessionIdentity);
         mState.store(State::Recording, std::memory_order_release);
 
         if (caps.passivePacketCache && !writeInitialSnapshotIfNeededLocked()) {
@@ -331,6 +330,15 @@ bool RecordingEngine::togglePause() {
 bool RecordingEngine::stopAndSave(std::filesystem::path* outSavedPath, std::string* error) {
     std::lock_guard opLock(mOpMutex);
 
+    if (hasPendingRecording()) {
+        waitForExport();
+        if (!hasPendingRecording()) {
+            if (outSavedPath) {
+                *outSavedPath = lastSavedPath();
+            }
+            return true;
+        }
+    }
     if (mHasPendingRecording.load(std::memory_order_acquire)) {
         std::string pendingErr;
         bool const  savedPending = savePendingRecordingImpl({}, outSavedPath, &pendingErr);
@@ -339,7 +347,6 @@ bool RecordingEngine::stopAndSave(std::filesystem::path* outSavedPath, std::stri
             {
                 std::lock_guard lock(mMutex);
                 pendingPath = mPendingRecordPath;
-                clearPendingStateLocked();
             }
             ports::logError(
                 "RecordingEngine: unsaved replay data left at {}: {}",
@@ -439,7 +446,8 @@ bool RecordingEngine::savePendingRecording(
 }
 
 void RecordingEngine::discardPendingRecording() {
-    std::lock_guard       opLock(mOpMutex);
+    std::lock_guard opLock(mOpMutex);
+    waitForExport();
     std::filesystem::path pendingPath;
     {
         std::lock_guard lock(mMutex);
@@ -468,6 +476,9 @@ void RecordingEngine::discardPendingRecording() {
 
 void RecordingEngine::onWorldExited() {
     std::lock_guard opLock(mOpMutex);
+    if (hasPendingRecording()) {
+        waitForExport();
+    }
     if (mHasPendingRecording.load(std::memory_order_acquire)) {
         std::string saveErr;
         if (!savePendingRecordingImpl({}, nullptr, &saveErr)) {
@@ -475,7 +486,6 @@ void RecordingEngine::onWorldExited() {
             {
                 std::lock_guard lock(mMutex);
                 pendingPath = mPendingRecordPath;
-                clearPendingStateLocked();
             }
             ports::logError(
                 "RecordingEngine: failed to auto-save pending recording on world exit (kept at {}): {}",
@@ -692,7 +702,7 @@ bool RecordingEngine::isThumbnailPending() const noexcept {
     if (mState.load(std::memory_order_acquire) != State::Recording) {
         return false;
     }
-    if (!mBackend.hasThumbnailProvider() && !mHasThumbnailCallback.load(std::memory_order_acquire)) {
+    if (!mBackend.hasThumbnailProvider()) {
         return false;
     }
     return !mThumbnailCaptureRequested.load(std::memory_order_acquire)
@@ -722,6 +732,16 @@ uint64_t RecordingEngine::recordedPacketCount() const noexcept {
 std::filesystem::path RecordingEngine::lastSavedPath() const {
     std::lock_guard lock(mMutex);
     return mLastSavedPath;
+}
+
+ports::RecordingSessionIdentity RecordingEngine::activeSessionIdentity() const {
+    std::lock_guard lock(mMutex);
+    return mActiveSessionIdentity;
+}
+
+ports::RecordingExportStatus RecordingEngine::exportStatus() const {
+    std::lock_guard lock(mMutex);
+    return mExportStatus;
 }
 
 bool RecordingEngine::closeRecording(std::string* error) {
@@ -772,21 +792,29 @@ bool RecordingEngine::closeRecording(std::string* error) {
 
 std::filesystem::path RecordingEngine::finishSaver(std::string* error) {
     std::unique_ptr<core::format::AsyncArchiveWriter> writer;
-    ThumbnailPngCaptureFn                             thumbnailFn;
+    uint64_t                                          sessionId;
     bool                                              thumbnailRequested = false;
 
     {
         std::lock_guard lock(mMutex);
+        sessionId = mActiveSessionIdentity.sessionId;
         if (!mArchiveWriter) {
+            mBackend.cancelThumbnailCapture(sessionId);
+            mActiveSessionIdentity = {};
             mState.store(State::Idle, std::memory_order_release);
             setOptionalError(error, "Replay saver is not initialized");
             return {};
         }
         mSaving.store(true, std::memory_order_release);
         writer             = std::move(mArchiveWriter);
-        thumbnailFn        = mThumbnailCaptureFn;
         thumbnailRequested = mThumbnailCaptureRequested.load(std::memory_order_acquire);
     }
+
+    struct CancelThumbnail {
+        ports::IRecordingBackend& backend;
+        uint64_t                  id;
+        ~CancelThumbnail() { backend.cancelThumbnailCapture(id); }
+    } cancelThumbnail{mBackend, sessionId};
 
     auto                       replayPath = writer->finish();
     std::optional<std::string> saverError = writer->error();
@@ -798,6 +826,7 @@ std::filesystem::path RecordingEngine::finishSaver(std::string* error) {
     {
         std::lock_guard lock(mMutex);
         mState.store(State::Idle, std::memory_order_release);
+        mActiveSessionIdentity = {};
         mSaving.store(false, std::memory_order_release);
     }
 
@@ -812,18 +841,9 @@ std::filesystem::path RecordingEngine::finishSaver(std::string* error) {
         return {};
     }
 
-    bool const saveThumbnail =
-        thumbnailRequested
-        || (mBackend.capabilities().passivePacketCache && (mBackend.hasThumbnailProvider() || thumbnailFn));
-    if (saveThumbnail) {
-        std::filesystem::path const iconPath   = replayPath / "icon.png";
-        bool                        savedThumb = false;
-        if (mBackend.hasThumbnailProvider()) {
-            savedThumb = mBackend.saveCapturedThumbnailPng(iconPath);
-        } else if (thumbnailFn) {
-            savedThumb = writePngBytesToFile(iconPath, thumbnailFn());
-        }
-        if (!savedThumb && thumbnailRequested) {
+    if (thumbnailRequested && sessionId != 0 && mBackend.hasThumbnailProvider()) {
+        std::filesystem::path const iconPath = replayPath / "icon.png";
+        if (!mBackend.saveCapturedThumbnailPng(sessionId, iconPath)) {
             ports::logWarn(
                 "RecordingEngine: unable to save replay thumbnail for {}",
                 core::util::pathToUtf8(replayPath)
@@ -839,102 +859,102 @@ bool RecordingEngine::exportRecording(
     std::string const&           fileBaseName,
     std::string_view             metaName,
     std::filesystem::path*       outSavedPath,
-    std::string*                 error
+    std::string*                 error,
+    bool                         clearPendingOnSuccess
 ) {
+    using ports::RecordingExportState;
+    waitForExport();
     std::filesystem::path replayDir;
     {
         std::lock_guard lock(mMutex);
-        replayDir = mReplaysDirOverride;
-    }
-    if (replayDir.empty()) {
-        replayDir = utils::PathUtils::getReplaysDir();
+        mExportStatus = {RecordingExportState::Queued, {}, stagingDir, {}};
+        replayDir     = mReplaysDirOverride;
     }
 
-    std::error_code ec;
-    std::filesystem::create_directories(replayDir, ec);
-    if (ec) {
-        std::string const errText = "Error while trying to create replay folder: " + ec.message();
-        ports::logError("RecordingEngine: {}", errText);
-        setOptionalError(error, errText);
-        return false;
-    }
-
-    waitForExport();
-
-    std::filesystem::path const   outputPath = resolveUniqueReplayPath(replayDir, fileBaseName);
-    ports::RecordingPackExportJob packJob    = mBackend.takePackExportJob();
-
-    bool const asyncExport = mBackend.capabilities().supportsAsyncExport && outSavedPath == nullptr && error == nullptr;
-    if (asyncExport) {
-        {
-            std::lock_guard lock(mMutex);
-            mLastSavedPath = outputPath;
+    auto fail = [this, alive = mAlive, stagingDir, error](std::string message) {
+        if (message.empty()) {
+            message = "Failed to export .playback archive";
         }
-        mExportThread = std::thread([stagingDir,
-                                     outputPath,
-                                     name    = std::string(metaName),
-                                     packJob = std::move(packJob)]() mutable {
+        if (alive->load(std::memory_order_acquire)) {
+            std::lock_guard lock(mMutex);
+            mExportStatus = {RecordingExportState::Failed, {}, stagingDir, message};
+        }
+        ports::logError("RecordingEngine: failed to export {}: {}", core::util::pathToUtf8(stagingDir), message);
+        setOptionalError(error, std::move(message));
+        return false;
+    };
+
+    try {
+        if (replayDir.empty()) {
+            replayDir = utils::PathUtils::getReplaysDir();
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(replayDir, ec);
+        if (ec) {
+            return fail("Error while trying to create replay folder: " + ec.message());
+        }
+
+        auto run = [this,
+                    alive = mAlive,
+                    stagingDir,
+                    outputPath = resolveUniqueReplayPath(replayDir, fileBaseName),
+                    name       = std::string(metaName),
+                    packJob    = mBackend.takePackExportJob(),
+                    clearPendingOnSuccess,
+                    outSavedPath,
+                    fail]() mutable {
             auto const startedAt = std::chrono::steady_clock::now();
             try {
+                if (alive->load(std::memory_order_acquire)) {
+                    std::lock_guard lock(mMutex);
+                    mExportStatus.state = RecordingExportState::Exporting;
+                }
                 if (packJob.finalizeStagedPacks) {
                     packJob.finalizeStagedPacks(stagingDir);
                 }
-                if (!ReplayArchiveExporter::exportReplay(stagingDir, outputPath, name, packJob.writeResourcePacks)) {
-                    ports::logError("RecordingEngine: failed to export replay {}", core::util::pathToUtf8(outputPath));
-                    return;
+                std::string exportErr;
+                if (!ReplayArchiveExporter::exportReplay(
+                        stagingDir,
+                        outputPath,
+                        name,
+                        packJob.writeResourcePacks,
+                        &exportErr
+                    )) {
+                    return fail(std::move(exportErr));
+                }
+                if (alive->load(std::memory_order_acquire)) {
+                    std::lock_guard lock(mMutex);
+                    mLastSavedPath = outputPath;
+                    mExportStatus  = {RecordingExportState::Saved, outputPath, {}, {}};
+                    if (clearPendingOnSuccess && mPendingRecordPath == stagingDir) {
+                        clearPendingStateLocked();
+                    }
+                }
+                if (outSavedPath) {
+                    *outSavedPath = outputPath;
                 }
                 ports::logInfo(
                     "Exported replay {} in {:.1f} ms",
                     core::util::pathToUtf8(outputPath.filename()),
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startedAt).count()
                 );
+                return true;
             } catch (std::exception const& exception) {
-                ports::logError(
-                    "RecordingEngine: failed to export replay {}: {}",
-                    core::util::pathToUtf8(outputPath),
-                    exception.what()
-                );
+                return fail(exception.what());
             } catch (...) {
-                ports::logError(
-                    "RecordingEngine: failed to export replay {}: unknown error",
-                    core::util::pathToUtf8(outputPath)
-                );
+                return fail("Unknown error while exporting .playback archive");
             }
-        });
-        return true;
-    }
-
-    auto const startedAt = std::chrono::steady_clock::now();
-    try {
-        if (packJob.finalizeStagedPacks) {
-            packJob.finalizeStagedPacks(stagingDir);
+        };
+        if (mBackend.capabilities().supportsAsyncExport && !outSavedPath && !error) {
+            mExportThread = std::thread(std::move(run));
+            return true;
         }
-        if (!ReplayArchiveExporter::exportReplay(stagingDir, outputPath, metaName, packJob.writeResourcePacks)) {
-            setOptionalError(error, "Failed to export .playback archive");
-            return false;
-        }
+        return run();
     } catch (std::exception const& exception) {
-        setOptionalError(error, exception.what());
-        return false;
+        return fail(exception.what());
     } catch (...) {
-        setOptionalError(error, "Unknown error while exporting .playback archive");
-        return false;
+        return fail("Unknown error while preparing .playback export");
     }
-
-    {
-        std::lock_guard lock(mMutex);
-        mLastSavedPath = outputPath;
-    }
-    if (outSavedPath != nullptr) {
-        *outSavedPath = outputPath;
-    }
-
-    ports::logInfo(
-        "Exported replay {} in {:.1f} ms",
-        core::util::pathToUtf8(outputPath.filename()),
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startedAt).count()
-    );
-    return true;
 }
 
 bool RecordingEngine::savePendingRecordingImpl(
@@ -942,6 +962,7 @@ bool RecordingEngine::savePendingRecordingImpl(
     std::filesystem::path* outSavedPath,
     std::string*           error
 ) {
+    waitForExport();
     std::filesystem::path pendingPath;
     std::string           defaultName;
     {
@@ -958,16 +979,7 @@ bool RecordingEngine::savePendingRecordingImpl(
     std::string const baseName =
         trimmed.empty() ? (defaultName.empty() ? formatTimestampName() : defaultName) : trimmed;
 
-    if (!exportRecording(pendingPath, baseName, trimmed, outSavedPath, error)) {
-        ports::logError("RecordingEngine: failed to save finished recording");
-        return false;
-    }
-
-    {
-        std::lock_guard lock(mMutex);
-        clearPendingStateLocked();
-    }
-    return true;
+    return exportRecording(pendingPath, baseName, trimmed, outSavedPath, error, true);
 }
 
 void RecordingEngine::endTickLocked(bool close, int tickDelta) {
@@ -1529,9 +1541,8 @@ bool RecordingEngine::writeTickBoundaryLocked() {
     int const writtenTicks = mRecordedTicks.fetch_add(1, std::memory_order_acq_rel) + 1;
 
     if (!mThumbnailCaptureRequested.load(std::memory_order_acquire) && writtenTicks >= THUMBNAIL_CAPTURE_TICKS
-        && mState.load(std::memory_order_acquire) == State::Recording && mBackend.isInWorldForThumbnail()
-        && mBackend.hasThumbnailProvider()) {
-        mBackend.requestThumbnailCapture();
+        && mBackend.hasThumbnailProvider() && mBackend.isInWorldForThumbnail()) {
+        mBackend.requestThumbnailCapture(mActiveSessionIdentity.sessionId);
         mThumbnailRequestTick.store(writtenTicks, std::memory_order_release);
         mThumbnailCaptureRequested.store(true, std::memory_order_release);
     }
@@ -1582,6 +1593,7 @@ void RecordingEngine::failRecordingLocked(std::string_view reason) {
 }
 
 void RecordingEngine::abortRecordingLocked() {
+    mBackend.cancelThumbnailCapture(mActiveSessionIdentity.sessionId);
     mBackend.onRecordingAborted();
     if (mArchiveWriter) {
         mArchiveWriter->cancel();
@@ -1600,6 +1612,7 @@ void RecordingEngine::clearPendingStateLocked() {
 }
 
 void RecordingEngine::resetActiveRecordingStateLocked() {
+    mActiveSessionIdentity = {};
     mState.store(State::Idle, std::memory_order_release);
     mNeedsInitialSnapshot.store(true, std::memory_order_release);
     mHasOpenChunk.store(false, std::memory_order_release);

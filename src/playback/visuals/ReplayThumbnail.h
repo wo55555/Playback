@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "FrameTap.h"
 
@@ -10,12 +10,20 @@
 
 namespace playback::visuals {
 
+inline constexpr uint32_t kReplayThumbnailWidth  = 640;
+inline constexpr uint32_t kReplayThumbnailHeight = 360;
+
 class ReplayThumbnailCaptureProvider {
 public:
     virtual ~ReplayThumbnailCaptureProvider() = default;
 
     virtual void               requestReplayThumbnailCapture()                          = 0;
     [[nodiscard]] virtual bool saveReplayThumbnail(std::filesystem::path const& output) = 0;
+    virtual void requestReplayThumbnailCapture(uint64_t /*sessionId*/) { requestReplayThumbnailCapture(); }
+    virtual void cancelReplayThumbnailCapture(uint64_t /*sessionId*/) {}
+    [[nodiscard]] virtual bool saveReplayThumbnail(uint64_t /*sessionId*/, std::filesystem::path const& output) {
+        return saveReplayThumbnail(output);
+    }
 };
 
 struct ReplayThumbnailPixels {

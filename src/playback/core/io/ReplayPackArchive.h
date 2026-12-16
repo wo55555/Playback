@@ -1,5 +1,7 @@
 #pragma once
 
+#include "playback/ports/IArchiveEntryWriter.h"
+
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -12,8 +14,6 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
-
-struct zip;
 
 namespace playback::core::io::packs {
 
@@ -94,7 +94,8 @@ EmbedJobResult embedServerPacks(
 size_t completeServerPacks(std::filesystem::path const& recordDir);
 
 // Export thread: clones each pack zip (or leftover pack directory) into resource_packs/<folder>/... of dest.
-[[nodiscard]] PackExportStats writeReplayResourcePacks(struct zip* archive, std::filesystem::path const& recordDir);
+[[nodiscard]] PackExportStats
+writeReplayResourcePacks(ports::IArchiveEntryWriter& writer, std::filesystem::path const& recordDir);
 
 // Independent of AsyncArchiveWriter so pack I/O cannot stall chunk writes.
 class PackEmbedWorker {

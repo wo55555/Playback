@@ -214,7 +214,8 @@ void PassiveWorldCache::observeTerrain(uint16_t packetId, std::string payload) {
     while (mChunkBytes > kMaxChunkBytes) eraseChunk(mChunks.begin()->first);
 }
 
-ports::LocalPlayerRemapSpec PassiveWorldCache::buildLocalPlayerRemapSpec() const noexcept {
+ports::LocalPlayerRemapSpec
+PassiveWorldCache::buildLocalPlayerRemapSpec(std::optional<std::array<uint8_t, 16>> targetUuid) const noexcept {
     ports::LocalPlayerRemapSpec spec;
     if (mStartGameIdentity) {
         spec.sourceUniqueId  = mStartGameIdentity->entityUniqueId;
@@ -225,13 +226,15 @@ ports::LocalPlayerRemapSpec PassiveWorldCache::buildLocalPlayerRemapSpec() const
     }
     spec.targetUniqueId  = core::protocol::kRecordedPlayerUniqueId;
     spec.targetRuntimeId = core::protocol::kRecordedPlayerRuntimeId;
-    spec.targetUuid      = core::protocol::kSyntheticRecordedPlayerUuid;
+    if (targetUuid == std::array<uint8_t, 16>{}) targetUuid.reset();
+    spec.targetUuid = targetUuid.value_or(core::protocol::kSyntheticRecordedPlayerUuid);
     return spec;
 }
 
 PassiveWorldSnapshot PassiveWorldCache::collectSnapshot(
-    std::optional<ports::LocalPlayerRemapSpec> specOverride,
-    std::optional<int32_t>                     targetDimensionId
+    std::optional<ports::LocalPlayerRemapSpec> remapSpecOverride,
+    std::optional<int32_t>                     targetDimensionId,
+    std::optional<std::array<uint8_t, 16>>     targetUuid
 ) const {
     PassiveWorldSnapshot snapshot;
     snapshot.configurationPackets = mConfigStore.packets();
@@ -256,7 +259,9 @@ PassiveWorldSnapshot PassiveWorldCache::collectSnapshot(
         snapshot.snapshotGamePackets.push_back(*mSetTimePacket);
     }
 
-    auto const spec          = specOverride.value_or(buildLocalPlayerRemapSpec());
+    auto const defaults = buildLocalPlayerRemapSpec(targetUuid);
+    auto       spec     = remapSpecOverride.value_or(defaults);
+    if (targetUuid || spec.targetUuid == std::array<uint8_t, 16>{}) spec.targetUuid = defaults.targetUuid;
     auto const appendPackets = [&](auto const& packets) {
         for (auto const& pkt : packets) {
             if (canRemapLocalPlayerPacket(pkt.packetId, spec)) {

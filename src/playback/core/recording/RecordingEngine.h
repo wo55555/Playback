@@ -7,10 +7,10 @@
 #include "playback/core/recording/LocalViewTracker.h"
 #include "playback/core/recording/MemorySoundRecorder.h"
 #include "playback/core/recording/ModDataRecorder.h"
-#include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IRecordingBackend.h"
 #include "playback/ports/IRecordingSession.h"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -28,21 +28,21 @@
 
 namespace playback::core::recording {
 
-class GameRuntimeRecordingBackend;
-
 // Unified SDK-agnostic recording engine backed by AsyncArchiveWriter, ReplayArchiveExporter,
 // and ports::IRecordingBackend. PC and Android share one packet-capture pipeline.
 class RecordingEngine final : public ports::IRecordingSession {
 public:
-    using ThumbnailPngCaptureFn = std::function<std::vector<uint8_t>()>;
-    using ThumbnailRequestFn    = std::function<void()>;
+    using TargetUuidGeneratorFn = std::function<std::array<uint8_t, 16>()>;
 
     static constexpr int RECORD_CHUNK_TICKS      = 20 * 60 * 5;
     static constexpr int THUMBNAIL_CAPTURE_TICKS = 20;
     static constexpr int THUMBNAIL_SETTLE_TICKS  = 10;
 
     explicit RecordingEngine(ports::IRecordingBackend& backend, std::filesystem::path replaysDirOverride = {});
-    explicit RecordingEngine(ports::IGameRuntime& runtime, std::filesystem::path replaysDirOverride = {});
+    explicit RecordingEngine(
+        std::unique_ptr<ports::IRecordingBackend> ownedBackend,
+        std::filesystem::path                     replaysDirOverride = {}
+    );
     ~RecordingEngine() override;
 
     RecordingEngine(RecordingEngine const&)            = delete;
@@ -50,9 +50,7 @@ public:
     RecordingEngine(RecordingEngine&&)                 = delete;
     RecordingEngine& operator=(RecordingEngine&&)      = delete;
 
-    void setThumbnailCaptureCallback(ThumbnailPngCaptureFn fn);
-    void setThumbnailRequestCallback(ThumbnailRequestFn fn);
-    void setReplayModeProvider(std::function<bool()> fn);
+    void setTargetUuidGenerator(TargetUuidGeneratorFn fn);
     void setReplaysDirectory(std::filesystem::path dir);
     void setChunkDurationTicks(int ticks) noexcept;
 
@@ -107,17 +105,19 @@ public:
 
     void recordLocalViewFrame(float alpha);
 
-    [[nodiscard]] bool                  isReplayMode() const override;
-    [[nodiscard]] bool                  isActive() const noexcept override;
-    [[nodiscard]] bool                  isRecording() const noexcept;
-    [[nodiscard]] bool                  isPaused() const noexcept;
-    [[nodiscard]] bool                  isThumbnailPending() const noexcept;
-    [[nodiscard]] bool                  hasPendingRecording() const noexcept override;
-    [[nodiscard]] std::string           pendingRecordingName() const override;
-    [[nodiscard]] int                   recordedTicks() const noexcept;
-    [[nodiscard]] int64_t               getCurrentTick() const noexcept;
-    [[nodiscard]] uint64_t              recordedPacketCount() const noexcept;
-    [[nodiscard]] std::filesystem::path lastSavedPath() const;
+    [[nodiscard]] bool                            isReplayMode() const override;
+    [[nodiscard]] bool                            isActive() const noexcept override;
+    [[nodiscard]] bool                            isRecording() const noexcept;
+    [[nodiscard]] bool                            isPaused() const noexcept;
+    [[nodiscard]] bool                            isThumbnailPending() const noexcept;
+    [[nodiscard]] bool                            hasPendingRecording() const noexcept override;
+    [[nodiscard]] std::string                     pendingRecordingName() const override;
+    [[nodiscard]] int                             recordedTicks() const noexcept;
+    [[nodiscard]] int64_t                         getCurrentTick() const noexcept;
+    [[nodiscard]] uint64_t                        recordedPacketCount() const noexcept;
+    [[nodiscard]] std::filesystem::path           lastSavedPath() const;
+    [[nodiscard]] ports::RecordingSessionIdentity activeSessionIdentity() const;
+    [[nodiscard]] ports::RecordingExportStatus    exportStatus() const;
 
 private:
     enum class State : uint8_t { Idle, Recording, Paused, Closing };
@@ -129,7 +129,8 @@ private:
                          std::string const&           fileBaseName,
                          std::string_view             metaName,
                          std::filesystem::path*       outSavedPath,
-                         std::string*                 error
+                         std::string*                 error,
+                         bool                         clearPendingOnSuccess = false
                      );
     bool savePendingRecordingImpl(std::string_view customName, std::filesystem::path* outSavedPath, std::string* error);
 
@@ -156,18 +157,21 @@ private:
     void updateCaptureForPause(bool paused);
     void applyPacketCaptureEnabled(bool enabled, bool force = false);
 
-    std::unique_ptr<GameRuntimeRecordingBackend> mOwnedRuntimeBackend;
-    ports::IRecordingBackend&                    mBackend;
-    std::shared_ptr<std::atomic<bool>>           mAlive;
+    std::unique_ptr<ports::IRecordingBackend> mOwnedBackend;
+    ports::IRecordingBackend&                 mBackend;
+    std::shared_ptr<std::atomic<bool>>        mAlive;
 
     mutable std::mutex mOpMutex;
     mutable std::mutex mMutex;
     mutable std::mutex mCaptureStateMutex;
 
     std::filesystem::path mReplaysDirOverride;
-    ThumbnailPngCaptureFn mThumbnailCaptureFn;
-    std::atomic<bool>     mHasThumbnailCallback{false};
+    TargetUuidGeneratorFn mTargetUuidGenerator;
     std::atomic<bool>     mObserverAttached{false};
+
+    std::atomic<uint64_t>           mNextSessionId{0};
+    ports::RecordingSessionIdentity mActiveSessionIdentity{};
+    ports::RecordingExportStatus    mExportStatus{};
 
     std::unique_ptr<core::format::AsyncArchiveWriter> mArchiveWriter;
     core::format::PlaybackMeta                        mMetadata;

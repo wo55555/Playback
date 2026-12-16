@@ -42,7 +42,10 @@ public:
         state::editor::EditorViewModel*         editorVm = nullptr
     ) override;
     void               requestReplayThumbnailCapture() override;
+    void               requestReplayThumbnailCapture(uint64_t sessionId) override;
+    void               cancelReplayThumbnailCapture(uint64_t sessionId) override;
     [[nodiscard]] bool saveReplayThumbnail(std::filesystem::path const& output) override;
+    [[nodiscard]] bool saveReplayThumbnail(uint64_t sessionId, std::filesystem::path const& output) override;
 
     // Export capture of the back buffer, which holds the overlay-free world, so no MSAA or resize is needed.
     [[nodiscard]] bool

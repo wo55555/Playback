@@ -105,6 +105,11 @@ void logRejectedSeedPose(bool& logged, char const* source, float y) {
 
 GameRuntimeRecordingBackend::GameRuntimeRecordingBackend(ports::IGameRuntime& runtime) : mRuntime(runtime) {}
 
+void GameRuntimeRecordingBackend::setThumbnailProvider(visuals::ReplayThumbnailCaptureProvider* provider) {
+    std::lock_guard lock(mMutex);
+    mThumbnailProvider = provider;
+}
+
 void GameRuntimeRecordingBackend::setThumbnailCaptureCallback(ThumbnailPngCaptureFn fn) {
     std::lock_guard lock(mMutex);
     mThumbnailCaptureFn = std::move(fn);
@@ -177,7 +182,7 @@ int64_t GameRuntimeRecordingBackend::currentLocalPlayerRuntimeId() const {
     bool const      verified  = live.isValid() && (!sessionId || live.worldSessionId == sessionId);
     if (verified && live.runtimeId) return static_cast<int64_t>(*live.runtimeId);
     if (mLocalSourceWorldSessionId && sessionId != mLocalSourceWorldSessionId) return 0;
-    auto spec = mPassiveCache.buildLocalPlayerRemapSpec();
+    auto spec = mPassiveCache.buildLocalPlayerRemapSpec(activeTargetUuidLocked());
     if (!mHandshakeRejected) {
         if (verified && conflicts(spec, live)) return 0;
         if (spec.sourceRuntimeId) return static_cast<int64_t>(*spec.sourceRuntimeId);
@@ -358,34 +363,44 @@ bool GameRuntimeRecordingBackend::hasPassiveCacheData() const noexcept {
 bool GameRuntimeRecordingBackend::hasThumbnailProvider() const noexcept {
     try {
         std::lock_guard lock(mMutex);
-        return static_cast<bool>(mThumbnailCaptureFn);
+        return mThumbnailProvider != nullptr || static_cast<bool>(mThumbnailCaptureFn);
     } catch (...) {
         return false;
     }
 }
 
-void GameRuntimeRecordingBackend::requestThumbnailCapture() {
-    ThumbnailRequestFn fn;
+void GameRuntimeRecordingBackend::requestThumbnailCapture() { requestThumbnailCapture(0); }
+
+void GameRuntimeRecordingBackend::requestThumbnailCapture(uint64_t sessionId) {
+    if (sessionId == 0) return;
+    visuals::ReplayThumbnailCaptureProvider* provider;
+    ThumbnailRequestFn                       fn;
     {
         std::lock_guard lock(mMutex);
-        fn = mThumbnailRequestFn;
+        mThumbnailSessionId = sessionId;
+        provider            = mThumbnailProvider;
+        fn                  = mThumbnailRequestFn;
     }
-    if (fn) {
+    if (provider) {
+        provider->requestReplayThumbnailCapture(sessionId);
+    } else if (fn) {
         fn();
     }
 }
 
-bool GameRuntimeRecordingBackend::saveCapturedThumbnailPng(std::filesystem::path const& outPath) {
-    if (outPath.empty()) {
-        return false;
-    }
-
-    ThumbnailPngCaptureFn fn;
+void GameRuntimeRecordingBackend::cancelThumbnailCapture(uint64_t sessionId) {
+    visuals::ReplayThumbnailCaptureProvider* provider;
     {
         std::lock_guard lock(mMutex);
-        fn = mThumbnailCaptureFn;
+        if (sessionId == 0 || sessionId == mThumbnailSessionId) mThumbnailSessionId = 0;
+        provider = mThumbnailProvider;
     }
-    if (!fn) {
+    if (provider) provider->cancelReplayThumbnailCapture(sessionId);
+}
+
+static bool
+writeThumbnailPng(GameRuntimeRecordingBackend::ThumbnailPngCaptureFn const& fn, std::filesystem::path const& outPath) {
+    if (!fn || outPath.empty()) {
         return false;
     }
 
@@ -426,6 +441,30 @@ bool GameRuntimeRecordingBackend::saveCapturedThumbnailPng(std::filesystem::path
     return true;
 }
 
+bool GameRuntimeRecordingBackend::saveCapturedThumbnailPng(std::filesystem::path const& outPath) {
+    ThumbnailPngCaptureFn fn;
+    {
+        std::lock_guard lock(mMutex);
+        if (mThumbnailSessionId != 0) return false;
+        fn = mThumbnailCaptureFn;
+    }
+    return writeThumbnailPng(fn, outPath);
+}
+
+bool GameRuntimeRecordingBackend::saveCapturedThumbnailPng(uint64_t sessionId, std::filesystem::path const& outPath) {
+    visuals::ReplayThumbnailCaptureProvider* provider;
+    ThumbnailPngCaptureFn                    fn;
+    {
+        std::lock_guard lock(mMutex);
+        if (sessionId == 0 || sessionId != mThumbnailSessionId) return false;
+        mThumbnailSessionId = 0;
+        provider            = mThumbnailProvider;
+        fn                  = mThumbnailCaptureFn;
+    }
+    if (provider) return provider->saveReplayThumbnail(sessionId, outPath);
+    return writeThumbnailPng(fn, outPath);
+}
+
 void GameRuntimeRecordingBackend::resetLocalSourceLocked() {
     mLocalSourceUniqueId.reset();
     mLocalSourceRuntimeId.reset();
@@ -441,7 +480,7 @@ ports::LocalPlayerRemapSpec GameRuntimeRecordingBackend::buildLocalPlayerRemapSp
     syncWorldSessionLocked(sessionId);
     auto const live     = mRuntime.readLocalIdentity();
     bool const verified = live.isValid() && (!sessionId || live.worldSessionId == sessionId);
-    auto       spec     = mPassiveCache.buildLocalPlayerRemapSpec();
+    auto       spec     = mPassiveCache.buildLocalPlayerRemapSpec(activeTargetUuidLocked());
     if (!mHandshakeRejected && verified && conflicts(spec, live)) {
         // Keep unrelated configuration and terrain, but quarantine this handshake until the next epoch.
         resetLocalSourceLocked();
@@ -547,7 +586,7 @@ void GameRuntimeRecordingBackend::seedLocalPlayerLocked(ports::LivePose const& l
     mLatestSnapshotContext.viewPitch          = posePitch;
 
     ports::MinimalAddPlayerSpec spec;
-    spec.uuid                      = core::protocol::kSyntheticRecordedPlayerUuid;
+    spec.uuid                      = activeTargetUuidLocked();
     spec.name                      = mLocalSourceName.empty() ? "Player" : mLocalSourceName;
     spec.runtimeId                 = core::protocol::kRecordedPlayerRuntimeId;
     spec.uniqueId                  = core::protocol::kRecordedPlayerUniqueId;
@@ -564,10 +603,21 @@ void GameRuntimeRecordingBackend::seedLocalPlayerLocked(ports::LivePose const& l
 }
 
 void GameRuntimeRecordingBackend::onRecordingStarted(std::filesystem::path const& stagingDir) {
+    onRecordingStarted(stagingDir, ports::RecordingSessionIdentity{0, core::protocol::kSyntheticRecordedPlayerUuid});
+}
+
+void GameRuntimeRecordingBackend::onRecordingStarted(
+    std::filesystem::path const&           stagingDir,
+    ports::RecordingSessionIdentity const& session
+) {
     (void)stagingDir;
     auto const            liveDimensionId = readLiveDimensionId();
     ports::LivePose const livePose        = mRuntime.readLivePose();
     std::lock_guard       lock(mMutex);
+    mActiveSessionIdentity = session;
+    if (activeTargetUuidLocked() == std::array<uint8_t, 16>{}) {
+        mActiveSessionIdentity.localPlayerTargetUuid = core::protocol::kSyntheticRecordedPlayerUuid;
+    }
     syncWorldSessionLocked(mRuntime.worldSessionId());
     mTerrainStats = {};
     if (liveDimensionId.has_value()) {
@@ -581,9 +631,19 @@ void GameRuntimeRecordingBackend::onRecordingStarted(std::filesystem::path const
     mLastEmittedCamera          = {};
 }
 
+void GameRuntimeRecordingBackend::onRecordingStopped() {
+    std::lock_guard lock(mMutex);
+    mActiveSessionIdentity = {0, core::protocol::kSyntheticRecordedPlayerUuid};
+}
+
+void GameRuntimeRecordingBackend::onRecordingAborted() { onRecordingStopped(); }
+
 void GameRuntimeRecordingBackend::fillSnapshotBundleLocked(ports::RecordingSnapshotBundle& out) {
-    PassiveWorldSnapshot passiveSnap =
-        mPassiveCache.collectSnapshot(buildLocalPlayerRemapSpecLocked(), mLatestSnapshotContext.dimensionId);
+    PassiveWorldSnapshot passiveSnap = mPassiveCache.collectSnapshot(
+        buildLocalPlayerRemapSpecLocked(),
+        mLatestSnapshotContext.dimensionId,
+        activeTargetUuidLocked()
+    );
     out                      = ports::RecordingSnapshotBundle{};
     out.context              = mLatestSnapshotContext;
     out.configurationPackets = std::move(passiveSnap.configurationPackets);

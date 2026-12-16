@@ -15,7 +15,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <format>
 #include <fstream>
 #include <memory>
@@ -454,27 +453,20 @@ bool writeIndexFile(std::filesystem::path const& root, nlohmann::json const& ind
     return true;
 }
 
-bool addStoredBuffer(zip_t* archive, std::string const& entryName, void* data, zip_uint64_t size) {
-    auto* source = zip_source_buffer(archive, data, size, 1);
-    if (!source) {
-        std::free(data);
-        ports::logWarn("Unable to create zip source for {}: {}", entryName, zip_strerror(archive));
-        return false;
-    }
-    auto index = zip_file_add(archive, entryName.c_str(), source, ZIP_FL_OVERWRITE | ZIP_FL_ENC_UTF_8);
-    if (index < 0) {
-        zip_source_free(source);
-        ports::logWarn("Unable to add {} to zip: {}", entryName, zip_strerror(archive));
-        return false;
-    }
-    if (zip_set_file_compression(archive, static_cast<zip_uint64_t>(index), ZIP_CM_STORE, 0) != 0) {
-        ports::logWarn("Unable to store {} uncompressed: {}", entryName, zip_strerror(archive));
-    }
-    return true;
+bool storePackFile(
+    ports::IArchiveEntryWriter&  writer,
+    std::string_view             entryName,
+    std::filesystem::path const& file,
+    size_t                       size
+) {
+    std::ifstream        input(file, std::ios::binary);
+    std::vector<uint8_t> data(size);
+    if (size) input.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(size));
+    return input && writer.writeBuffer(entryName, data, ports::ArchiveCompression::Store);
 }
 
 bool clonePackZip(
-    zip_t*                       dest,
+    ports::IArchiveEntryWriter&  writer,
     std::filesystem::path const& packZip,
     std::string const&           folder,
     PackExportStats&             stats
@@ -506,11 +498,9 @@ bool clonePackZip(
             ports::logWarn("Unable to read {} from {}", name, toUtf8(packZip));
             continue;
         }
-        auto  entryName = std::string(ArchiveRoot) + folder + "/" + std::string(name);
-        auto* buffer    = static_cast<char*>(std::malloc(data->empty() ? 1 : data->size()));
-        if (!buffer) continue;
-        if (!data->empty()) std::memcpy(buffer, data->data(), data->size());
-        if (addStoredBuffer(dest, entryName, buffer, data->size())) {
+        auto entryName = std::string(ArchiveRoot) + folder + "/" + std::string(name);
+        auto bytes     = std::span<uint8_t const>(reinterpret_cast<uint8_t const*>(data->data()), data->size());
+        if (writer.writeBuffer(entryName, bytes, ports::ArchiveCompression::Store)) {
             stats.bytes += data->size();
             ++stats.entries;
         }
@@ -520,7 +510,7 @@ bool clonePackZip(
 }
 
 bool clonePackDirectory(
-    zip_t*                       dest,
+    ports::IArchiveEntryWriter&  writer,
     std::filesystem::path const& directory,
     std::string const&           folder,
     PackExportStats&             stats
@@ -536,18 +526,8 @@ bool clonePackDirectory(
         std::replace(relativeName.begin(), relativeName.end(), '\\', '/');
         auto size = it->file_size(ec);
         if (ec) break;
-        auto* buffer = static_cast<char*>(std::malloc(size == 0 ? 1 : static_cast<size_t>(size)));
-        if (!buffer) continue;
-        {
-            std::ifstream input(it->path(), std::ios::binary);
-            if (size > 0) input.read(buffer, static_cast<std::streamsize>(size));
-            if (!input) {
-                std::free(buffer);
-                continue;
-            }
-        }
         auto entryName = std::string(ArchiveRoot) + folder + "/" + relativeName;
-        if (addStoredBuffer(dest, entryName, buffer, size)) {
+        if (storePackFile(writer, entryName, it->path(), static_cast<size_t>(size))) {
             stats.bytes += size;
             ++stats.entries;
         }
@@ -811,9 +791,8 @@ size_t completeServerPacks(std::filesystem::path const& recordDir) {
     }
 }
 
-PackExportStats writeReplayResourcePacks(struct zip* archive, std::filesystem::path const& recordDir) {
+PackExportStats writeReplayResourcePacks(ports::IArchiveEntryWriter& writer, std::filesystem::path const& recordDir) {
     PackExportStats stats;
-    if (!archive) return stats;
     auto            root = recordDir / "resource_packs";
     std::error_code ec;
     if (!std::filesystem::is_directory(root, ec)) return stats;
@@ -828,14 +807,8 @@ PackExportStats writeReplayResourcePacks(struct zip* archive, std::filesystem::p
     auto indexPath = root / "index.json";
     if (std::filesystem::is_regular_file(indexPath, ec)) {
         auto size = std::filesystem::file_size(indexPath, ec);
-        if (!ec) {
-            auto* buffer = static_cast<char*>(std::malloc(size == 0 ? 1 : static_cast<size_t>(size)));
-            if (buffer) {
-                std::ifstream input(indexPath, std::ios::binary);
-                if (size > 0) input.read(buffer, static_cast<std::streamsize>(size));
-                if (input) addStoredBuffer(archive, std::string(IndexEntry), buffer, size);
-                else std::free(buffer);
-            }
+        if (ec || !storePackFile(writer, IndexEntry, indexPath, static_cast<size_t>(size))) {
+            ports::logWarn("Unable to export resource pack index");
         }
     }
 
@@ -843,11 +816,11 @@ PackExportStats writeReplayResourcePacks(struct zip* archive, std::filesystem::p
         auto zipPath = root / (folder + ".zip");
         auto dirPath = root / folder;
         if (std::filesystem::is_regular_file(zipPath, ec)) {
-            clonePackZip(archive, zipPath, folder, stats);
+            clonePackZip(writer, zipPath, folder, stats);
             continue;
         }
         if (std::filesystem::is_directory(dirPath, ec)) {
-            clonePackDirectory(archive, dirPath, folder, stats);
+            clonePackDirectory(writer, dirPath, folder, stats);
         }
     }
     return stats;

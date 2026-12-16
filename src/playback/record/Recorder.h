@@ -433,8 +433,15 @@ public:
     void                                              setPacketCaptureEnabled(bool enabled) override;
     [[nodiscard]] bool                                hasThumbnailProvider() const noexcept override;
     void                                              requestThumbnailCapture() override;
-    [[nodiscard]] bool                          saveCapturedThumbnailPng(std::filesystem::path const& outPath) override;
-    void                                        onRecordingStarted(std::filesystem::path const& stagingDir) override;
+    void                                              requestThumbnailCapture(uint64_t sessionId) override;
+    void                                              cancelThumbnailCapture(uint64_t sessionId) override;
+    [[nodiscard]] bool saveCapturedThumbnailPng(std::filesystem::path const& outPath) override;
+    [[nodiscard]] bool saveCapturedThumbnailPng(uint64_t sessionId, std::filesystem::path const& outPath) override;
+    void               onRecordingStarted(std::filesystem::path const& stagingDir) override;
+    void               onRecordingStarted(
+                      std::filesystem::path const&           stagingDir,
+                      ports::RecordingSessionIdentity const& session
+                  ) override;
     void                                        onRecordingStopped() override;
     void                                        onRecordingAborted() override;
     void                                        onRecordingFailed(std::string_view reason) override;

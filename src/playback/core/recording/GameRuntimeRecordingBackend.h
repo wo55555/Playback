@@ -1,11 +1,13 @@
 #pragma once
 
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/EntityMovementTracker.h"
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/core/recording/TerrainPacketFilter.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IRecordingBackend.h"
 #include "playback/ports/PacketCodec.h"
+#include "playback/visuals/ReplayThumbnail.h"
 
 #include <array>
 #include <atomic>
@@ -29,6 +31,7 @@ public:
 
     explicit GameRuntimeRecordingBackend(ports::IGameRuntime& runtime);
 
+    void setThumbnailProvider(visuals::ReplayThumbnailCaptureProvider* provider);
     void setThumbnailCaptureCallback(ThumbnailPngCaptureFn fn);
     void setThumbnailRequestCallback(ThumbnailRequestFn fn);
     void setReplayModeProvider(std::function<bool()> fn);
@@ -65,9 +68,18 @@ public:
 
     [[nodiscard]] bool hasThumbnailProvider() const noexcept override;
     void               requestThumbnailCapture() override;
+    void               requestThumbnailCapture(uint64_t sessionId) override;
+    void               cancelThumbnailCapture(uint64_t sessionId) override;
     [[nodiscard]] bool saveCapturedThumbnailPng(std::filesystem::path const& outPath) override;
+    [[nodiscard]] bool saveCapturedThumbnailPng(uint64_t sessionId, std::filesystem::path const& outPath) override;
 
     void onRecordingStarted(std::filesystem::path const& stagingDir) override;
+    void onRecordingStarted(
+        std::filesystem::path const&           stagingDir,
+        ports::RecordingSessionIdentity const& session
+    ) override;
+    void onRecordingStopped() override;
+    void onRecordingAborted() override;
 
     [[nodiscard]] ports::RecordingSnapshotStatus stepInitialSnapshot(
         ports::RecordingSnapshotBundle& out,
@@ -103,6 +115,10 @@ private:
         bool operator==(EmittedCameraState const&) const = default;
     };
 
+    [[nodiscard]] std::array<uint8_t, 16> const& activeTargetUuidLocked() const noexcept {
+        return mActiveSessionIdentity.localPlayerTargetUuid;
+    }
+
     [[nodiscard]] std::optional<int32_t>      readLiveDimensionId() const noexcept;
     void                                      refreshPassiveCacheNonEmptyLocked();
     void                                      syncWorldSessionLocked(uint64_t sessionId);
@@ -112,11 +128,14 @@ private:
     void                                      seedLocalPlayerLocked(ports::LivePose const& livePose);
     void                                      fillSnapshotBundleLocked(ports::RecordingSnapshotBundle& out);
 
-    ports::IGameRuntime&  mRuntime;
-    mutable std::mutex    mMutex;
-    ThumbnailPngCaptureFn mThumbnailCaptureFn;
-    ThumbnailRequestFn    mThumbnailRequestFn;
-    std::function<bool()> mReplayModeFn;
+    ports::IGameRuntime&                     mRuntime;
+    mutable std::mutex                       mMutex;
+    ports::RecordingSessionIdentity          mActiveSessionIdentity{0, core::protocol::kSyntheticRecordedPlayerUuid};
+    visuals::ReplayThumbnailCaptureProvider* mThumbnailProvider{nullptr};
+    uint64_t                                 mThumbnailSessionId{0};
+    ThumbnailPngCaptureFn                    mThumbnailCaptureFn;
+    ThumbnailRequestFn                       mThumbnailRequestFn;
+    std::function<bool()>                    mReplayModeFn;
 
     PassiveWorldCache  mPassiveCache;
     TerrainFilterStats mTerrainStats{};
