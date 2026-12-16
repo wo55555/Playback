@@ -8,6 +8,7 @@
 #include <uuid.h>
 #include <xxhash.h>
 
+#include <algorithm>
 #include <format>
 #include <fstream>
 #include <ios>
@@ -72,7 +73,8 @@ struct AsyncArchiveWriter::ChunkHasher {
     }
 };
 
-AsyncArchiveWriter::AsyncArchiveWriter(std::filesystem::path stagingDirOverride) {
+AsyncArchiveWriter::AsyncArchiveWriter(std::filesystem::path stagingDirOverride, size_t maxShardRawBytes)
+: mMaxShardRawBytes(std::min(maxShardRawBytes, kMaxCacheShardRawBytes)) {
     try {
         if (stagingDirOverride.empty()) {
             mRecordPath = createRecordPath();
@@ -135,15 +137,6 @@ void AsyncArchiveWriter::workerLoop() {
         }
         if (shouldFlush) {
             flushCurrentChunkCacheFile();
-
-            int32_t const expectedCacheFiles =
-                (mTotalWrittenChunkPackets + kAsyncChunkCacheSliceSize - 1) / kAsyncChunkCacheSliceSize;
-            if (!hasError() && mWrittenChunkCacheFiles != expectedCacheFiles) {
-                recordError(
-                    "Chunk cache is incomplete: expected " + std::to_string(expectedCacheFiles) + " files, wrote "
-                    + std::to_string(mWrittenChunkCacheFiles)
-                );
-            }
         }
     } catch (std::exception const& exception) {
         recordError("Async archive worker failed: " + std::string(exception.what()));
@@ -257,8 +250,8 @@ std::optional<std::string> AsyncArchiveWriter::error() const {
 }
 
 int32_t AsyncArchiveWriter::cacheChunkPayload(int32_t cacheKeyId, std::string_view payload) {
-    if (payload.size() > std::numeric_limits<uint32_t>::max()) {
-        throw std::runtime_error("Chunk cache payload exceeds 4GB limit");
+    if (mMaxShardRawBytes < sizeof(uint32_t) || payload.size() > mMaxShardRawBytes - sizeof(uint32_t)) {
+        throw std::runtime_error("Chunk cache entry exceeds shard byte limit");
     }
 
     uint32_t const      payloadSize = static_cast<uint32_t>(payload.size());
@@ -272,27 +265,18 @@ int32_t AsyncArchiveWriter::cacheChunkPayload(int32_t cacheKeyId, std::string_vi
         }
     }
 
-    int32_t const index      = mTotalWrittenChunkPackets;
-    int32_t const sliceIndex = index / kAsyncChunkCacheSliceSize;
-    if (mCurrentChunkCacheIndex >= 0 && sliceIndex != mCurrentChunkCacheIndex) {
+    size_t const entryBytes = sizeof(uint32_t) + payload.size();
+    if (mCurrentShardEntries == kAsyncChunkCacheSliceSize
+        || mChunkCacheOutput.getWritePointer() > mMaxShardRawBytes - entryBytes) {
         flushCurrentChunkCacheFile();
     }
-    mCurrentChunkCacheIndex = sliceIndex;
-    ++mTotalWrittenChunkPackets;
-
-    uint64_t const startWriterIndex = mChunkCacheOutput.getWritePointer();
-    mChunkCacheOutput.writeUnsignedInt(0);
+    if (mTotalWrittenChunkPackets == std::numeric_limits<int32_t>::max()) {
+        throw std::runtime_error("Chunk cache index limit exceeded");
+    }
+    int32_t const index = mTotalWrittenChunkPackets++;
+    ++mCurrentShardEntries;
+    mChunkCacheOutput.writeUnsignedInt(payloadSize);
     mChunkCacheOutput.write(payload.data(), payload.size());
-    uint64_t const endWriterIndex = mChunkCacheOutput.getWritePointer();
-
-    uint32_t const size         = static_cast<uint32_t>(endWriterIndex - startWriterIndex - 4);
-    uint8_t const  sizeBytes[4] = {
-        static_cast<uint8_t>(size & 0xFFu),
-        static_cast<uint8_t>((size >> 8) & 0xFFu),
-        static_cast<uint8_t>((size >> 16) & 0xFFu),
-        static_cast<uint8_t>((size >> 24) & 0xFFu),
-    };
-    mChunkCacheOutput.writeAt(startWriterIndex, sizeBytes, sizeof(sizeBytes));
 
     bucket.push_back(
         CachedChunkKey{
@@ -307,58 +291,50 @@ int32_t AsyncArchiveWriter::cacheChunkPayload(int32_t cacheKeyId, std::string_vi
 }
 
 void AsyncArchiveWriter::flushCurrentChunkCacheFile() {
-    if (mCurrentChunkCacheIndex < 0) {
+    if (mCurrentShardEntries == 0) {
         return;
     }
 
-    if (mChunkCacheOutput.empty() || mChunkCacheOutput.getWritePointer() == 0) {
-        recordError("Chunk cache buffer " + std::to_string(mCurrentChunkCacheIndex) + " is empty");
-        return;
-    }
-
-    writeChunkCacheFile(mChunkCacheOutput, mCurrentChunkCacheIndex);
+    writeChunkCacheFile(mChunkCacheOutput, mWrittenChunkCacheFiles);
     mChunkCacheOutput.clear();
-    mCurrentChunkCacheIndex = -1;
+    mCurrentShardEntries = 0;
 }
 
 void AsyncArchiveWriter::writeChunkCacheFile(PlaybackBuffer const& chunkCacheOutput, int32_t sliceIndex) {
-    if (chunkCacheOutput.empty() || chunkCacheOutput.getWritePointer() == 0) {
-        return;
-    }
-
     std::error_code ec;
     auto const      levelChunkCachePath = mRecordPath / "level_chunk_caches";
     std::filesystem::create_directories(levelChunkCachePath, ec);
     if (ec) {
-        recordError("Failed to create chunk cache directory " + levelChunkCachePath.string() + ": " + ec.message());
-        return;
+        throw std::runtime_error(
+            "Failed to create chunk cache directory " + levelChunkCachePath.string() + ": " + ec.message()
+        );
     }
 
     std::string_view const rawView = chunkCacheOutput.view();
     std::string            compressed;
     snappy::Compress(rawView.data(), rawView.size(), &compressed);
+    if (compressed.size() > kMaxCacheShardRawBytes) {
+        throw std::runtime_error("Compressed chunk cache exceeds archive reader file limit");
+    }
 
     auto const    cacheFilePath = levelChunkCachePath / (std::to_string(sliceIndex) + ".bin");
     std::ofstream file(cacheFilePath, std::ios::binary | std::ios::trunc);
     if (!file.is_open()) {
-        recordError("Failed to open chunk cache file " + cacheFilePath.string());
-        return;
+        throw std::runtime_error("Failed to open chunk cache file " + cacheFilePath.string());
     }
 
     file.write(compressed.data(), static_cast<std::streamsize>(compressed.size()));
     file.flush();
     if (!file) {
-        recordError("Failed to write chunk cache file " + cacheFilePath.string());
         file.close();
         std::filesystem::remove(cacheFilePath, ec);
-        return;
+        throw std::runtime_error("Failed to write chunk cache file " + cacheFilePath.string());
     }
 
     file.close();
     if (file.fail()) {
-        recordError("Failed to close chunk cache file " + cacheFilePath.string());
         std::filesystem::remove(cacheFilePath, ec);
-        return;
+        throw std::runtime_error("Failed to close chunk cache file " + cacheFilePath.string());
     }
 
     ++mWrittenChunkCacheFiles;

@@ -1,11 +1,13 @@
-﻿#include "TimelapseTimelineEvaluator.h"
+#include "TimelapseTimelineEvaluator.h"
 
 #include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <iterator>
-#include <limits>
+#include <new>
+#include <stdexcept>
+#include <string>
 
 namespace playback::keyframe {
 namespace {
@@ -67,60 +69,43 @@ findSegmentAt(TimelapseTrack const& track, long double replayTick) noexcept {
     return value;
 }
 
-[[nodiscard]] std::optional<double> parseNonNegativeDecimal(std::string_view token) noexcept {
-    if (token.empty()) return std::nullopt;
-    bool hasDigit = false;
-    bool hasDot   = false;
-    for (char c : token) {
-        if (c >= '0' && c <= '9') {
-            hasDigit = true;
-        } else if (c == '.') {
-            if (hasDot) return std::nullopt;
-            hasDot = true;
-        } else {
-            return std::nullopt;
-        }
-    }
-    if (!hasDigit) return std::nullopt;
-    double value = 0.0;
-#if defined(_MSC_VER)
-    auto const res = std::from_chars(token.data(), token.data() + token.size(), value, std::chars_format::fixed);
-    if (res.ec != std::errc{} || res.ptr != token.data() + token.size() || !std::isfinite(value) || value < 0.0) {
-        return std::nullopt;
-    }
-#else
-    double fracScale = 0.1;
-    bool   inFrac    = false;
-    for (char c : token) {
-        if (c == '.') {
-            inFrac = true;
-            continue;
-        }
-        int const digit = c - '0';
-        if (!inFrac) {
-            value = value * 10.0 + static_cast<double>(digit);
-        } else {
-            value     += static_cast<double>(digit) * fracScale;
-            fracScale *= 0.1;
-        }
-    }
-    if (!std::isfinite(value) || value < 0.0) {
-        return std::nullopt;
-    }
-#endif
-    return value;
-}
+struct DecimalTicks {
+    int64_t     wholeTicks{};
+    std::string fraction; // Decimal digits of a tick, most significant first, stored as values 0..9.
 
-[[nodiscard]] std::optional<int> secondsToClampedTicks(double seconds) noexcept {
-    if (!std::isfinite(seconds) || seconds < 0.0) return std::nullopt;
-    double const raw = seconds * 20.0;
-    if (!std::isfinite(raw)) return std::nullopt;
-    if (raw >= static_cast<double>(MaxTimelapseOutputTicks)) return MaxTimelapseOutputTicks;
-    long long const rounded = std::llround(raw);
-    return clampTimelapseOutputTicks(
-        static_cast<int>(std::clamp<long long>(rounded, MinTimelapseOutputTicks, MaxTimelapseOutputTicks))
-    );
-}
+    bool add(std::string_view token, int ticksPerUnit, bool clockSeconds = false) {
+        auto const dot   = token.find('.');
+        auto const whole = token.substr(0, dot);
+        if (whole.empty()) return false;
+        int64_t units = 0;
+        for (char c : whole) {
+            if (c < '0' || c > '9') return false;
+            units = std::min<int64_t>(MaxTimelapseOutputTicks, units * 10 + (c - '0'));
+        }
+        if (clockSeconds && units >= 60) return false;
+
+        int carry = 0;
+        if (dot != std::string_view::npos) {
+            auto const digits = token.substr(dot + 1);
+            if (digits.empty()) return false;
+            if (digits.size() > fraction.size()) fraction.resize(digits.size(), 0);
+            // Add right to left so even sub-millisecond terms can carry into a half tick.
+            for (size_t i = digits.size(); i > 0; --i) {
+                char const c = digits[i - 1];
+                if (c < '0' || c > '9') return false;
+                int const sum   = (c - '0') * ticksPerUnit + fraction[i - 1] + carry;
+                fraction[i - 1] = static_cast<char>(sum % 10);
+                carry           = sum / 10;
+            }
+        }
+        wholeTicks = std::min<int64_t>(MaxTimelapseOutputTicks, wholeTicks + units * ticksPerUnit + carry);
+        return true;
+    }
+
+    int rounded() const noexcept {
+        return clampTimelapseOutputTicks(static_cast<int>(wholeTicks) + (!fraction.empty() && fraction.front() >= 5));
+    }
+};
 
 } // namespace
 
@@ -217,7 +202,7 @@ int suggestTimelapseOutputTicks(TimelapseTrack const& track, int tick) noexcept 
     return clampTimelapseOutputTicks(prevOut + 1);
 }
 
-std::optional<int> parseTimelapseDurationTicks(std::string_view text) noexcept {
+std::optional<int> parseTimelapseDurationTicks(std::string_view text) noexcept try {
     std::string_view const trimmed = trimWhitespace(text);
     if (trimmed.empty()) return std::nullopt;
 
@@ -229,6 +214,7 @@ std::optional<int> parseTimelapseDurationTicks(std::string_view text) noexcept {
         );
     }
 
+    DecimalTicks total;
     if (trimmed.find(':') != std::string_view::npos) {
         std::string_view parts[3];
         size_t           partCount = 0;
@@ -243,20 +229,16 @@ std::optional<int> parseTimelapseDurationTicks(std::string_view text) noexcept {
             parts[partCount++] = trimmed.substr(start, pos - start);
             start              = pos + 1;
         }
-        if (partCount == 2) {
-            auto const mm = parseNonNegativeInt(parts[0]);
-            auto const ss = parseNonNegativeDecimal(parts[1]);
-            if (!mm || !ss || *ss >= 60.0) return std::nullopt;
-            return secondsToClampedTicks(static_cast<double>(*mm) * 60.0 + *ss);
-        }
+        auto const mm = parseNonNegativeInt(parts[partCount - 2]);
+        if (!mm || (partCount == 3 && *mm >= 60)) return std::nullopt;
+        total.wholeTicks = std::min<int64_t>(*mm, MaxTimelapseOutputTicks) * 1200;
         if (partCount == 3) {
             auto const hh = parseNonNegativeInt(parts[0]);
-            auto const mm = parseNonNegativeInt(parts[1]);
-            auto const ss = parseNonNegativeDecimal(parts[2]);
-            if (!hh || !mm || !ss || *mm >= 60 || *ss >= 60.0) return std::nullopt;
-            return secondsToClampedTicks(static_cast<double>(*hh) * 3600.0 + static_cast<double>(*mm) * 60.0 + *ss);
+            if (!hh) return std::nullopt;
+            total.wholeTicks += std::min<int64_t>(*hh, MaxTimelapseOutputTicks) * 72000;
         }
-        return std::nullopt;
+        if (!total.add(parts[partCount - 1], 20, true)) return std::nullopt;
+        return total.rounded();
     }
 
     bool hasAlpha = false;
@@ -268,7 +250,6 @@ std::optional<int> parseTimelapseDurationTicks(std::string_view text) noexcept {
     }
 
     if (hasAlpha) {
-        double totalSeconds = 0.0;
         size_t idx          = 0;
         bool   parsedAny    = false;
         while (idx < trimmed.size()) {
@@ -280,26 +261,28 @@ std::optional<int> parseTimelapseDurationTicks(std::string_view text) noexcept {
                 ++idx;
             }
             if (idx == numStart || idx >= trimmed.size()) return std::nullopt;
-            auto const val = parseNonNegativeDecimal(trimmed.substr(numStart, idx - numStart));
-            if (!val) return std::nullopt;
+            auto const token = trimmed.substr(numStart, idx - numStart);
 
             char const unit = trimmed[idx++];
-            double     mult = 0.0;
-            if (unit == 'h' || unit == 'H') mult = 3600.0;
-            else if (unit == 'm' || unit == 'M') mult = 60.0;
-            else if (unit == 's' || unit == 'S') mult = 1.0;
+            int        ticksPerUnit;
+            if (unit == 'h' || unit == 'H') ticksPerUnit = 72000;
+            else if (unit == 'm' || unit == 'M') ticksPerUnit = 1200;
+            else if (unit == 's' || unit == 'S') ticksPerUnit = 20;
             else return std::nullopt;
 
-            totalSeconds += (*val) * mult;
+            if (!total.add(token, ticksPerUnit)) return std::nullopt;
             parsedAny     = true;
         }
         if (!parsedAny) return std::nullopt;
-        return secondsToClampedTicks(totalSeconds);
+        return total.rounded();
     }
 
-    auto const sec = parseNonNegativeDecimal(trimmed);
-    if (!sec) return std::nullopt;
-    return secondsToClampedTicks(*sec);
+    if (!total.add(trimmed, 20)) return std::nullopt;
+    return total.rounded();
+} catch (std::bad_alloc const&) {
+    return std::nullopt;
+} catch (std::length_error const&) {
+    return std::nullopt;
 }
 
 } // namespace playback::keyframe

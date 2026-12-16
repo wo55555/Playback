@@ -358,6 +358,21 @@ TEST(FreezeEvaluatorTest, EvaluatesInstantDelayedContiguousAndUnfrozenSpans) {
     EXPECT_EQ(spans[0].frozenDelay, 5);
 }
 
+TEST(TimelapseEvaluatorTest, RoundsExactDecimalDurationsHalfUpAtTwentyTicksPerSecond) {
+    EXPECT_EQ(parseTimelapseDurationTicks("1.225"), 25);
+    EXPECT_EQ(parseTimelapseDurationTicks("0.025"), 1);
+    EXPECT_EQ(parseTimelapseDurationTicks("0.075"), 2);
+    EXPECT_EQ(parseTimelapseDurationTicks("1.275"), 26);
+    EXPECT_EQ(parseTimelapseDurationTicks("0.0249"), 0);
+    EXPECT_EQ(parseTimelapseDurationTicks("\t3 \r\n"), 60);
+    EXPECT_EQ(parseTimelapseDurationTicks("1.25"), 25);
+    EXPECT_EQ(parseTimelapseDurationTicks("0:59.999"), 1200);
+    EXPECT_EQ(parseTimelapseDurationTicks("0.0004m 0.001s"), 1);
+    EXPECT_EQ(parseTimelapseDurationTicks("0.0249999999999999999999999"), 0);
+    EXPECT_EQ(parseTimelapseDurationTicks("9999999999999999999999999"), state::editing::model::MaxTimelapseOutputTicks);
+    EXPECT_FALSE(parseTimelapseDurationTicks("9999999999999999999999999.1.2").has_value());
+}
+
 TEST(TimelapseEvaluatorTest, EvaluatesSegmentsSuggestsOutputsAndParsesDurations) {
     TimelapseTrack track;
     track.keysByTick.emplace(20, TimelapseKeyframe{10});

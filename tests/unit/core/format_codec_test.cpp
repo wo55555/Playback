@@ -1,3 +1,4 @@
+#include "playback/core/format/AsyncArchiveWriter.h"
 #include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/PlaybackArchiveReader.h"
@@ -11,6 +12,8 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <span>
@@ -24,17 +27,18 @@
 #include "playback/CompatApi.h"
 #include "playback/core/action/ActionRegistry.h"
 #include "playback/core/format/ByteBuffer.h"
-#include "playback/ports/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/integration/ModDataRegistry.h"
 #include "playback/packet/CustomPacketFilter.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/profiles/TargetProfile.h"
 #include "testing/builders/test_data_builders.h"
 #include "testing/fakes/fake_platform_host.h"
 #include "testing/fakes/fake_zip_archive.h"
+#include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::format {
@@ -325,6 +329,40 @@ makeChannelDesc(uint32_t kind, uint32_t version, char const* name, ChannelSink& 
 }
 
 // --- ChunkCacheCodec tests ---
+
+TEST(ChunkCacheCodecTest, WriterSplitsAtRawByteLimitIncludingLengthPrefixes) {
+    static_assert(kMaxCacheShardRawBytes == 256u * 1024u * 1024u);
+    constexpr size_t       byteLimit = 12;
+    testing::ScopedTempDir dir;
+    AsyncArchiveWriter     writer(dir.path(), byteLimit);
+    ASSERT_TRUE(writer.writePersistentChunks({"abc", "x", "abc", "12345678", "z"}));
+    ASSERT_EQ(writer.finish(), dir.path());
+
+    auto const                                  cacheDir = dir.child("level_chunk_caches");
+    std::vector<std::vector<std::string>> const expected{
+        {"abc", "x"},
+        {"12345678"},
+        {"z"}
+    };
+    for (size_t i = 0; i < expected.size(); ++i) {
+        std::ifstream file(cacheDir / (std::to_string(i) + ".bin"), std::ios::binary);
+        ASSERT_TRUE(file.is_open());
+        std::string              compressed{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        std::vector<std::string> decoded;
+        ASSERT_TRUE(decodeChunkCache(asBytes(compressed), decoded, byteLimit));
+        EXPECT_EQ(decoded, expected[i]);
+    }
+    EXPECT_FALSE(std::filesystem::exists(cacheDir / "3.bin"));
+}
+
+TEST(ChunkCacheCodecTest, WriterRejectsSingleEntryExceedingRawByteLimit) {
+    testing::ScopedTempDir dir;
+    AsyncArchiveWriter     writer(dir.path(), 8);
+    ASSERT_TRUE(writer.writePersistentChunks({"12345"}));
+    EXPECT_TRUE(writer.finish().empty());
+    EXPECT_TRUE(writer.hasError());
+    EXPECT_FALSE(std::filesystem::exists(dir.child("level_chunk_caches/0.bin")));
+}
 
 TEST(ChunkCacheCodecTest, RoundTripsEmptyPayloadList) {
     std::string              compressed;

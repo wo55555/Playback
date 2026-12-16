@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
@@ -42,7 +43,10 @@ public:
         std::string blob;
     };
 
-    explicit AsyncArchiveWriter(std::filesystem::path stagingDirOverride = {});
+    explicit AsyncArchiveWriter(
+        std::filesystem::path stagingDirOverride = {},
+        size_t                maxShardRawBytes   = kMaxCacheShardRawBytes
+    );
     ~AsyncArchiveWriter();
 
     AsyncArchiveWriter(AsyncArchiveWriter const&)            = delete;
@@ -101,9 +105,10 @@ private:
     std::unordered_map<uint64_t, std::vector<CachedChunkKey>> mCachedChunkKeys;
     PlaybackBuffer                                            mChunkCacheOutput;
 
-    int32_t mTotalWrittenChunkPackets{0};
-    int32_t mCurrentChunkCacheIndex{-1};
-    int32_t mWrittenChunkCacheFiles{0};
+    int32_t      mTotalWrittenChunkPackets{0};
+    size_t const mMaxShardRawBytes;
+    int32_t      mCurrentShardEntries{0};
+    int32_t      mWrittenChunkCacheFiles{0};
 
     std::unordered_set<uint64_t> mSavedMemorySounds;
 };

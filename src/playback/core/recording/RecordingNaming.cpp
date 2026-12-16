@@ -1,5 +1,6 @@
 #include "playback/core/recording/RecordingNaming.h"
 
+#include "playback/core/util/PathUtf8.h"
 #include "playback/utils/TimeUtils.h"
 
 #include <uuid.h>
@@ -65,7 +66,7 @@ std::filesystem::path resolveUniqueReplayPath(std::filesystem::path const& repla
         }
         filename += kExtension;
 
-        std::filesystem::path candidate = replayDir / filename;
+        std::filesystem::path candidate = replayDir / util::utf8ToPath(filename);
         std::error_code       ec;
         bool const            exists = std::filesystem::exists(candidate, ec);
         if (ec) {
@@ -76,7 +77,7 @@ std::filesystem::path resolveUniqueReplayPath(std::filesystem::path const& repla
         }
     }
 
-    return replayDir / (uuidReplayName() + std::string(kExtension));
+    return replayDir / util::utf8ToPath(uuidReplayName() + std::string(kExtension));
 }
 
 } // namespace playback::core::recording
