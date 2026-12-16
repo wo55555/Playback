@@ -50,16 +50,14 @@ public:
     void setThirdPerson(bool thirdPerson) override;
     void setSimulationPaused(bool paused) override;
     void setSimulationTimeScale(float speed) override;
-    void applyWorldTime(int32_t ticks) override;
     void setLevelSimPaused(bool paused) override;
-    void pinWeather(float rain, float lightning, float fog) override;
-    void setDaylightCycleStopped(bool stopped) override;
     void
     applyWorldTimeAsync(int32_t ticks, EnvApplyCallback onComplete, ports::WorldWriteGuard const& guard = {}) override;
     void pinWeatherAsync(
         float                         rain,
         float                         lightning,
         float                         fog,
+        bool                          writeFog,
         EnvApplyCallback              onComplete,
         ports::WorldWriteGuard const& guard = {}
     ) override;
@@ -79,7 +77,7 @@ public:
     void               ageReplayParticles() override;
     void               setExportTimelineActive(bool active) override;
     [[nodiscard]] bool mountReplayResourcePacks(std::filesystem::path const& replayFile) override;
-    void               unmountReplayResourcePacks() override;
+    [[nodiscard]] bool unmountReplayResourcePacks() override;
     [[nodiscard]] ports::IDimensionRuntime& dimensionRuntime() noexcept override;
     void                                    setHudHidden(bool hidden) override;
 

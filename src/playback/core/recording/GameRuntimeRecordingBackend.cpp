@@ -1322,18 +1322,6 @@ void GameRuntimeRecordingBackend::collectPassiveMovementLocked(
     }
 }
 
-void GameRuntimeRecordingBackend::clearTickStateCaches() {
-    std::unique_lock lock(mMutex);
-    auto const       native = mNativePorts;
-    mEntityMovements.clear();
-    mTicksSinceLastRecordedMove = 0;
-    mHasEmittedCameraInChunk    = false;
-    mLastEmittedCamera          = {};
-    lock.unlock();
-    if (native.entitySampler) native.entitySampler->clearTickStateCaches();
-    if (native.viewSampler) native.viewSampler->resetCameraSampleCache();
-}
-
 void GameRuntimeRecordingBackend::onChunkSnapshotCommitted(ports::RecordingSnapshotBundle const& bundle) {
     std::unique_lock lock(mMutex);
     auto const       native        = mNativePorts;

@@ -162,29 +162,26 @@ public:
         uint32_t color{0};
     };
 
-    void applyWorldTime(int32_t ticks) override { appliedWorldTimes.push_back(ticks); }
-
-    void pinWeather(float rain, float lightning, float fog) override { pinnedWeather = {rain, lightning, fog}; }
-
-    void setDaylightCycleStopped(bool stopped) override { daylightStoppedCalls.push_back(stopped); }
-
     void
     applyWorldTimeAsync(int32_t ticks, EnvApplyCallback complete, ports::WorldWriteGuard const& guard = {}) override {
         lastWorldTimeWriteGuard = guard;
         lastWorldWriteGuard     = guard;
-        applyWorldTime(ticks);
+        appliedWorldTimes.push_back(ticks);
         if (complete) complete(true);
     }
     void pinWeatherAsync(
         float                         rain,
         float                         lightning,
         float                         fog,
+        bool                          writeFog,
         EnvApplyCallback              complete,
         ports::WorldWriteGuard const& guard = {}
     ) override {
         lastWeatherWriteGuard = guard;
         lastWorldWriteGuard   = guard;
-        pinWeather(rain, lightning, fog);
+        lastWriteFog          = writeFog;
+        if (!writeFog) fog = pinnedWeather ? std::get<2>(*pinnedWeather) : 0.0f;
+        pinnedWeather = {rain, lightning, fog};
         if (complete) complete(true);
     }
     void setDaylightCycleStoppedAsync(
@@ -194,11 +191,11 @@ public:
     ) override {
         lastDaylightWriteGuard = guard;
         lastWorldWriteGuard    = guard;
-        setDaylightCycleStopped(stopped);
+        daylightStoppedCalls.push_back(stopped);
         if (complete) complete(true);
     }
     bool mountReplayResourcePacks(std::filesystem::path const&) override { return false; }
-    void unmountReplayResourcePacks() override {}
+    bool unmountReplayResourcePacks() override { return unmountResult; }
     bool playMemorySound(ports::RuntimeMemorySoundRequest const&) override { return false; }
     void clearMemorySoundCache() override {}
 
@@ -343,6 +340,8 @@ public:
     uint64_t                                                   subChunkRequestsCount{0};
     std::vector<int32_t>                                       appliedWorldTimes;
     std::optional<std::tuple<float, float, float>>             pinnedWeather;
+    bool                                                       lastWriteFog{false};
+    bool                                                       unmountResult{true};
     std::vector<bool>                                          daylightStoppedCalls;
     std::optional<ports::WorldWriteGuard>                      lastWorldTimeWriteGuard;
     std::optional<ports::WorldWriteGuard>                      lastWeatherWriteGuard;

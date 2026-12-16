@@ -6,13 +6,6 @@ namespace playback::ports {
 
 namespace {
 
-class NullGameAudioGainStage final : public IGameAudioGainStage {
-public:
-    void applyGain(float, bool) override {}
-
-    void reset() override {}
-};
-
 std::atomic<IGameAudioGainStage*> gGameAudioGainStage{nullptr};
 
 } // namespace
@@ -25,12 +18,20 @@ bool hasGameAudioGainStage() noexcept { return gGameAudioGainStage.load(std::mem
 
 IGameAudioGainStage* tryGameAudioGainStage() noexcept { return gGameAudioGainStage.load(std::memory_order_acquire); }
 
-IGameAudioGainStage& gameAudioGainStage() noexcept {
-    if (auto* stage = gGameAudioGainStage.load(std::memory_order_acquire)) {
-        return *stage;
+bool applyGameAudioGain(float gain, bool active) noexcept {
+    if (auto* stage = tryGameAudioGainStage()) {
+        stage->applyGain(gain, active);
+        return true;
     }
-    static NullGameAudioGainStage fallback;
-    return fallback;
+    return false;
+}
+
+bool resetGameAudioGain() noexcept {
+    if (auto* stage = tryGameAudioGainStage()) {
+        stage->reset();
+        return true;
+    }
+    return false;
 }
 
 } // namespace playback::ports

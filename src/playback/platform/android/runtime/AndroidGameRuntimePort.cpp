@@ -227,17 +227,9 @@ void AndroidGameRuntimePort::setSimulationTimeScale(float speed) {
     AndroidGameRuntime::instance().setSimTimeScale(speed);
 }
 
-void AndroidGameRuntimePort::applyWorldTime(int32_t ticks) { applyWorldTimeAsync(ticks, {}); }
-
 void AndroidGameRuntimePort::setLevelSimPaused(bool paused) {
     AndroidGameRuntime::instance().setLevelSimPaused(paused);
 }
-
-void AndroidGameRuntimePort::pinWeather(float rain, float lightning, float fog) {
-    pinWeatherAsync(rain, lightning, fog, {});
-}
-
-void AndroidGameRuntimePort::setDaylightCycleStopped(bool stopped) { setDaylightCycleStoppedAsync(stopped, {}); }
 
 void AndroidGameRuntimePort::applyWorldTimeAsync(
     int32_t                       ticks,
@@ -251,10 +243,11 @@ void AndroidGameRuntimePort::pinWeatherAsync(
     float                         rain,
     float                         lightning,
     float                         fog,
+    bool                          writeFog,
     EnvApplyCallback              onComplete,
     ports::WorldWriteGuard const& guard
 ) {
-    AndroidGameRuntime::instance().pinWeatherAsync(rain, lightning, fog, std::move(onComplete), guard);
+    AndroidGameRuntime::instance().pinWeatherAsync(rain, lightning, fog, writeFog, std::move(onComplete), guard);
 }
 
 void AndroidGameRuntimePort::setDaylightCycleStoppedAsync(
@@ -301,8 +294,8 @@ bool AndroidGameRuntimePort::mountReplayResourcePacks(std::filesystem::path cons
     return AndroidGameRuntime::instance().mountReplayResourcePacks(replayFile);
 }
 
-void AndroidGameRuntimePort::unmountReplayResourcePacks() {
-    AndroidGameRuntime::instance().unmountReplayResourcePacks();
+bool AndroidGameRuntimePort::unmountReplayResourcePacks() {
+    return AndroidGameRuntime::instance().unmountReplayResourcePacks();
 }
 
 ports::IDimensionRuntime& AndroidGameRuntimePort::dimensionRuntime() noexcept { return mDimensionRuntime; }

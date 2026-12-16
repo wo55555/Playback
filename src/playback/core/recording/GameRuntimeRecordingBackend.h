@@ -120,7 +120,6 @@ public:
     ) override;
     void collectPendingPacketsDelta(ports::RecordingTickDelta& out) override;
     void collectTickStateDelta(ports::RecordingTickDelta& out, ports::LivePose const* pinnedPose) override;
-    void clearTickStateCaches() override;
     void onChunkSnapshotCommitted(ports::RecordingSnapshotBundle const& bundle) override;
 
 private:

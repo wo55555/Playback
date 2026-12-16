@@ -83,20 +83,18 @@ public:
     void applyWorldTimeAsync(int32_t, EnvApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
         if (complete) complete(false);
     }
-    void pinWeatherAsync(float, float, float, EnvApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
+    void
+    pinWeatherAsync(float, float, float, bool, EnvApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
         if (complete) complete(false);
     }
     void setDaylightCycleStoppedAsync(bool, EnvApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
         if (complete) complete(false);
     }
     bool mountReplayResourcePacks(std::filesystem::path const&) override { return false; }
-    void unmountReplayResourcePacks() override {}
+    bool                                   unmountReplayResourcePacks() override { return true; }
     bool playMemorySound(ports::RuntimeMemorySoundRequest const&) override { return false; }
     void clearMemorySoundCache() override {}
-    [[nodiscard]] std::vector<std::string>  takePendingSubChunkRequests() override { return {}; }
-    void                                    applyWorldTime(int32_t) override {}
-    void                                    pinWeather(float, float, float) override {}
-    void                                    setDaylightCycleStopped(bool) override {}
+    [[nodiscard]] std::vector<std::string> takePendingSubChunkRequests() override { return {}; }
     void                                    setWorldEnvActive(bool) override {}
     void                                    publishWorldTimeState(int, bool, float) override {}
     void                                    publishWorldTimeOverride(std::optional<double>) override {}
@@ -137,7 +135,10 @@ public:
         mountedReplayFiles.push_back(replayFile);
         return mountReplayResourcePacksResult;
     }
-    void unmountReplayResourcePacks() override { ++unmountCalls; }
+    bool unmountReplayResourcePacks() override {
+        ++unmountCalls;
+        return base.unmountReplayResourcePacks();
+    }
 
     [[nodiscard]] ports::RuntimeCapabilities capabilities() const noexcept override { return base.capabilities(); }
     [[nodiscard]] uint64_t                   worldSessionId() const noexcept override { return base.worldSessionId(); }
@@ -204,7 +205,6 @@ public:
         return base.takePendingSubChunkRequests();
     }
 
-    void applyWorldTime(int32_t ticks) override { base.applyWorldTime(ticks); }
     ports::PersistentBlockApplyResult
     applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch) override {
         return base.applyPersistentBlockUpdatesOnGameThread(batch);
@@ -220,10 +220,11 @@ public:
         float                         rain,
         float                         lightning,
         float                         fog,
+        bool                          writeFog,
         EnvApplyCallback              complete,
         ports::WorldWriteGuard const& guard = {}
     ) override {
-        base.pinWeatherAsync(rain, lightning, fog, std::move(complete), guard);
+        base.pinWeatherAsync(rain, lightning, fog, writeFog, std::move(complete), guard);
     }
     void setDaylightCycleStoppedAsync(
         bool                          stopped,
@@ -232,8 +233,6 @@ public:
     ) override {
         base.setDaylightCycleStoppedAsync(stopped, std::move(complete), guard);
     }
-    void pinWeather(float rain, float lightning, float fog) override { base.pinWeather(rain, lightning, fog); }
-    void setDaylightCycleStopped(bool stopped) override { base.setDaylightCycleStopped(stopped); }
 
     void setWorldEnvActive(bool active) override { worldEnvActiveCalls.push_back(active); }
     void publishWorldTimeState(int recordedTicks, bool daylightRunning, float partialTick) override {
@@ -291,10 +290,10 @@ TEST(GameRuntimeReplaySupportTest, MinimalDimensionRuntimeSnapshotDefaultsToUnkn
 
 TEST(GameRuntimeReplaySupportTest, FakeRecordsWorldTimeWeatherAndVisualEnvironmentCalls) {
     fakes::FakeGameRuntime runtime;
-    runtime.applyWorldTime(0);
-    runtime.applyWorldTime(18000);
-    runtime.pinWeather(0.75f, 1.0f, 0.25f);
-    runtime.setDaylightCycleStopped(true);
+    runtime.applyWorldTimeAsync(0, {});
+    runtime.applyWorldTimeAsync(18000, {});
+    runtime.pinWeatherAsync(0.75f, 1.0f, 0.25f, true, {});
+    runtime.setDaylightCycleStoppedAsync(true, {});
     runtime.setWorldEnvActive(true);
     runtime.publishWorldTimeState(12000, true, 0.25f);
     runtime.publishWorldTimeOverride(6000.0);
@@ -1274,6 +1273,44 @@ TEST(GameRuntimeReplaySupportTest, ReloadReplayResourcePacksMountsAndUnmountsVia
     EXPECT_EQ(runtime.mountedReplayFiles.size(), 1u);
     EXPECT_EQ(runtime.unmountCalls, 1);
     EXPECT_EQ(backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::None);
+}
+
+TEST(GameRuntimeReplaySupportTest, UnmountReplayResourcePacksFailureReportsFailedStatus) {
+    fakes::FakePlatformHost       host;
+    fakes::ScopedFakePlatformHost scopedHost(host);
+    RecordingWorldEnvRuntime      runtime;
+    runtime.base.caps.resourcePacks = true;
+    core::replay::GameRuntimeReplayBackend backend(runtime);
+    ASSERT_TRUE(backend.reloadReplayResourcePacks("memory/pack.playback"));
+
+    runtime.base.unmountResult = false;
+    std::string error;
+    EXPECT_FALSE(backend.reloadReplayResourcePacks({}, &error));
+    EXPECT_EQ(runtime.unmountCalls, 1);
+    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::Failed);
+
+    runtime.base.unmountResult = true;
+    EXPECT_TRUE(backend.reloadReplayResourcePacks({}));
+    EXPECT_EQ(backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::None);
+}
+
+TEST(GameRuntimeReplaySupportTest, WeatherOverrideForwardsWriteFogFalseAndPreservesFog) {
+    fakes::FakePlatformHost                host;
+    fakes::ScopedFakePlatformHost          scopedHost(host);
+    RecordingWorldEnvRuntime               runtime;
+    core::replay::GameRuntimeReplayBackend backend(runtime);
+    joinWorldEnvReplay(runtime, backend, "weather-no-fog");
+    runtime.base.pinWeatherAsync(0.0f, 0.0f, 0.25f, true, {});
+    ASSERT_TRUE(runtime.base.lastWriteFog);
+
+    backend.setWeatherOverride(core::replay::ReplayWeatherMode::Thunder);
+    backend.enforceReplayWorldTime();
+    EXPECT_FALSE(runtime.base.lastWriteFog);
+    ASSERT_TRUE(runtime.base.pinnedWeather.has_value());
+    EXPECT_FLOAT_EQ(std::get<0>(*runtime.base.pinnedWeather), 1.0f);
+    EXPECT_FLOAT_EQ(std::get<1>(*runtime.base.pinnedWeather), 1.0f);
+    EXPECT_FLOAT_EQ(std::get<2>(*runtime.base.pinnedWeather), 0.25f);
 }
 
 TEST(GameRuntimeReplaySupportTest, OverridesAndSetTimeForwardVisualWorldEnvToRuntime) {

@@ -79,15 +79,13 @@ public:
                        applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const&) override;
     [[nodiscard]] bool applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const&) override;
 
-    void applyWorldTime(int32_t) override;
-    void pinWeather(float, float, float) override;
     void primeWeatherRendererIfNeeded();
-    void setDaylightCycleStopped(bool) override;
     void applyWorldTimeAsync(int32_t, EnvApplyCallback onComplete, ports::WorldWriteGuard const& guard = {}) override;
     void pinWeatherAsync(
         float,
         float,
         float,
+        bool                          writeFog,
         EnvApplyCallback              onComplete,
         ports::WorldWriteGuard const& guard = {}
     ) override;
@@ -104,7 +102,7 @@ public:
     void               ageReplayParticles() override;
     void               setExportTimelineActive(bool) override;
     [[nodiscard]] bool mountReplayResourcePacks(std::filesystem::path const&) override { return false; }
-    void               unmountReplayResourcePacks() override {}
+    [[nodiscard]] bool unmountReplayResourcePacks() override { return true; }
     [[nodiscard]] bool playMemorySound(ports::RuntimeMemorySoundRequest const&) override;
     void               clearMemorySoundCache() override;
 

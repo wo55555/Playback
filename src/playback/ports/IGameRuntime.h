@@ -280,16 +280,13 @@ public:
     applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry) = 0;
 
     // Apply level time and dimension weather on the game thread.
-    virtual void applyWorldTime(int32_t ticks)                      = 0;
-    virtual void pinWeather(float rain, float lightning, float fog) = 0;
-    virtual void setDaylightCycleStopped(bool stopped)              = 0;
-
     using EnvApplyCallback = std::function<void(bool applied)>;
     virtual void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback onComplete, WorldWriteGuard const& guard = {}) = 0;
     virtual void pinWeatherAsync(
         float                  rain,
         float                  lightning,
         float                  fog,
+        bool                   writeFog,
         EnvApplyCallback       onComplete,
         WorldWriteGuard const& guard = {}
     ) = 0;
@@ -312,7 +309,7 @@ public:
 
     // Optional replay resource packs
     [[nodiscard]] virtual bool mountReplayResourcePacks(std::filesystem::path const& replayFile) = 0;
-    virtual void               unmountReplayResourcePacks()                                      = 0;
+    [[nodiscard]] virtual bool unmountReplayResourcePacks()                                      = 0;
 
     // Optional memory audio. The name and audio bytes are borrowed for the duration of the call.
     [[nodiscard]] virtual bool playMemorySound(RuntimeMemorySoundRequest const& request) = 0;

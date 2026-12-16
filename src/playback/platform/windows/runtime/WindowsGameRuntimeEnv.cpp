@@ -31,7 +31,7 @@ bool writeTime(Player& player, int32_t ticks) {
     return true;
 }
 
-bool writeWeather(Player& player, float rain, float lightning, float fog) {
+bool writeWeather(Player& player, float rain, float lightning, float fog, bool writeFog) {
     auto& dimension = player.getDimension();
     if (!dimension.mHasWeather || !dimension.mWeather) return false;
 
@@ -42,8 +42,7 @@ bool writeWeather(Player& player, float rain, float lightning, float fog) {
     weather.mLightningLevel       = lightning;
     weather.mOldLightningLevel    = lightning;
     weather.mTargetLightningLevel = lightning;
-    // The runtime backend already substitutes rain when recorded fog is unavailable.
-    if (std::isfinite(fog) && fog >= 0.0f) weather.mFogLevel = fog;
+    if (writeFog && std::isfinite(fog) && fog >= 0.0f) weather.mFogLevel = fog;
     return true;
 }
 
@@ -83,18 +82,6 @@ void postToGameThread(
 
 } // namespace
 
-void WindowsGameRuntime::applyWorldTime(int32_t timeTicks) {
-    if (auto* player = environmentPlayer(mReplayContext)) writeTime(*player, timeTicks);
-}
-
-void WindowsGameRuntime::pinWeather(float rainLevel, float lightningLevel, float fogLevel) {
-    if (auto* player = environmentPlayer(mReplayContext)) writeWeather(*player, rainLevel, lightningLevel, fogLevel);
-}
-
-void WindowsGameRuntime::setDaylightCycleStopped(bool stopped) {
-    if (auto* player = environmentPlayer(mReplayContext)) lockDaylight(*player, stopped);
-}
-
 void WindowsGameRuntime::primeWeatherRendererIfNeeded() {
     auto* context = mReplayContext;
     if (!context || !context->sessionActive || !context->worldReady || context->dimensionTransitionPending
@@ -133,14 +120,15 @@ void WindowsGameRuntime::applyWorldTimeAsync(
 }
 
 void WindowsGameRuntime::pinWeatherAsync(
-    float                         rainLevel,
-    float                         lightningLevel,
-    float                         fogLevel,
+    float                         rain,
+    float                         lightning,
+    float                         fog,
+    bool                          writeFog,
     EnvApplyCallback              onComplete,
     ports::WorldWriteGuard const& guard
 ) {
-    postToGameThread(*this, guard, std::move(onComplete), [rainLevel, lightningLevel, fogLevel](Player& player) {
-        return writeWeather(player, rainLevel, lightningLevel, fogLevel);
+    postToGameThread(*this, guard, std::move(onComplete), [rain, lightning, fog, writeFog](Player& player) {
+        return writeWeather(player, rain, lightning, fog, writeFog);
     });
 }
 

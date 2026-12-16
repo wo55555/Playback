@@ -86,22 +86,15 @@ public:
         return {.dropped = static_cast<uint32_t>(batch.entries.size())};
     }
     bool applyPersistentItemUpdateOnGameThread(format::PersistentItemUpdateEntry const&) override { return false; }
-    void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
-        applyWorldTime(ticks);
+    void applyWorldTimeAsync(int32_t, EnvApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
         if (complete) complete(true);
     }
-    void pinWeatherAsync(
-        float            rain,
-        float            lightning,
-        float            fog,
-        EnvApplyCallback complete,
-        ports::WorldWriteGuard const& = {}
-    ) override {
-        pinWeather(rain, lightning, fog);
+    void
+    pinWeatherAsync(float, float, float, bool, EnvApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
         if (complete) complete(true);
     }
     bool mountReplayResourcePacks(std::filesystem::path const&) override { return false; }
-    void unmountReplayResourcePacks() override {}
+    bool unmountReplayResourcePacks() override { return true; }
     bool playMemorySound(ports::RuntimeMemorySoundRequest const&) override { return false; }
     void clearMemorySoundCache() override {}
 
@@ -151,9 +144,6 @@ public:
     bool                     injectPacketOnGameThread(uint16_t, std::string_view) override { return true; }
     uint64_t                 subChunkRequestCount() const noexcept override { return 0; }
     std::vector<std::string> takePendingSubChunkRequests() override { return {}; }
-    void                     applyWorldTime(int32_t) override {}
-    void                     pinWeather(float, float, float) override {}
-    void                     setDaylightCycleStopped(bool) override {}
     void                     setWorldEnvActive(bool) override {}
     void                     publishWorldTimeState(int, bool, float) override {}
     void                     publishWorldTimeOverride(std::optional<double>) override {}

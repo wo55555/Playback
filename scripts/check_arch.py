@@ -52,7 +52,7 @@ FORBIDDEN_WINDOWS_IN_ANDROID = re.compile(
     re.IGNORECASE,
 )
 FORBIDDEN_SHARED_INCLUDE = re.compile(
-    r'(?:^|/)(?:mc/|ll/|platform/(?:windows|android)/|'
+    r'(?:^|/)(?:mc/|ll/|platform/|'
     r'windows\.h|winuser\.h|winbase\.h|wingdi\.h|winsock2?\.h|d3d|dxgi|wrl[./]|'
     r'shellapi\.h|shobjidl(?:_core)?\.h|shlobj\.h|mmsystem\.h|jni\.h|android/|egl/|gles[23]?/|aaudio/|bgfx[./])',
     re.IGNORECASE,
@@ -79,7 +79,7 @@ FORBIDDEN_LL_SERVICE_USAGE = re.compile(r'\bll::service::')
 FORBIDDEN_RAW_SIG_LITERAL = re.compile(r'"\s*_sig\b')
 FORBIDDEN_SHARED_PLATFORM_MACRO = re.compile(
     r'^\s*#\s*(?:if|elif)(?:n?def)?\b.*\b(?:_WIN32|_WIN64|WIN32|__WIN32__|_WINDOWS|WINAPI_FAMILY|'
-    r'__ANDROID__|PLAYBACK_PLATFORM_ANDROID|'
+    r'_MSC_VER|__ANDROID__|__ANDROID_API__|PLAYBACK_PLATFORM_ANDROID|'
     r'PLAYBACK_ANDROID_PRELOADER|PLAYBACK_PLATFORM_WINDOWS)\b'
 )
 CPP_IMPLEMENTATIONS = {'.cpp', '.cc', '.cxx', '.c++', '.C', '.cppm', '.ixx'}
@@ -213,10 +213,10 @@ def _matches_ll_line(constraint: object, target: dict) -> bool:
     if not match:
         return False
     line = target.get('mc_version')
+    # The legacy 26.50 Windows target ships for Minecraft 26.51.
+    if target.get('id') == 'win-x64-26.50' and line == '26.50':
+        line = '26.51'
     if match['wildcard']:
-        # The legacy 26.50 Windows target ships for Minecraft 26.51.
-        if target.get('id') == 'win-x64-26.50' and line == '26.50':
-            line = '26.51'
         return match['wildcard'] == line
     major, minor = match['lower'].split('.')
     return match['lower'] == line and match['upper'] == f'{major}.{int(minor) + 1}.0'
@@ -624,24 +624,37 @@ def _check_xmake_mod_wiring(text: str) -> list[str]:
     if re.search(r'''\bos\s*\.\s*projectdir\s*\(\s*\)\s*(?:,|\.\.|/)\s*["']/*(?:\./)*bin(?:/|["'])''', text):
         errors.append('[build-parity] xmake.lua: hardcoded os.projectdir()/bin packaging')
 
-    # Restrict positive matches to playback's load callback, not another target or after_build.
-    target = re.search(
-        r'''(?ms)^[ \t]*target\s*\(\s*["']playback["']\s*\)(.*?)(?=^[ \t]*target(?:_end)?\s*\(|\Z)''', text
-    )
-    body = target[1] if target else ''
-    callback = re.search(r'(?ms)^[ \t]*on_load\s*\(\s*function\s*\(\s*target\s*\)(.*?)^[ \t]*end\s*\)', body)
-    load = callback[1] if callback else ''
-    for platform in ('android', 'windows'):
-        # Require a direct source addition in the matching arm. Counting all references
-        # also catches an extra cross-platform addition inside a nested conditional.
-        guard = rf'''^[ \t]*(?:if|elseif)\s+active_target\s*\.\s*os\s*==\s*["']{platform}["']\s+then\s+'''
-        source = rf'\bsources\s*\.\s*mod\s*\.\s*{platform}\b'
-        addition = rf'add_source_list\s*\(\s*target\s*,\s*{source}\s*\)'
-        if not re.search(guard + addition, load, re.MULTILINE) or len(re.findall(source, body)) != 1:
-            errors.append(
-                f'[build-parity] xmake.lua: playback must add sources.mod.{platform} only in '
-                f'the active_target.os == "{platform}" branch'
-            )
+    required = {
+        'playback_core': ('core',),
+        'playback_ui': ('ui',),
+        'playback': ('editor_ui', 'mod.shared', 'mod.android', 'mod.windows'),
+        'playback_unit_tests': ('tests.support', 'tests.unit_shared_sources', 'tests.unit', 'tests.android_unit'),
+        'playback_integration_tests': ('tests.support', 'tests.integration', 'tests.windows_integration'),
+        'ui-preview': ('editor_ui', 'ui_gallery'),
+    }
+    platforms = {'mod.android': 'android', 'mod.windows': 'windows',
+                 'tests.android_unit': 'android', 'tests.windows_integration': 'windows'}
+    # Count only direct additions in the consuming target's load callback.
+    for name, keys in required.items():
+        target = re.search(
+            rf'''(?ms)^[ \t]*target\s*\(\s*["']{name}["']\s*\)(.*?)(?=^[ \t]*target(?:_end)?\s*\(|\Z)''', text
+        )
+        body = target[1] if target else ''
+        callback = re.search(r'(?ms)^[ \t]*on_load\s*\(\s*function\s*\(\s*target\s*\)(.*?)^[ \t]*end\s*\)', body)
+        load = callback[1] if callback else ''
+        shared = re.split(r'(?m)^[ \t]*if\b', load, maxsplit=1)[0]
+        for key in keys:
+            source = r'\bsources\s*\.\s*' + r'\s*\.\s*'.join(key.split('.')) + r'\b'
+            addition = rf'add_source_list\s*\(\s*target\s*,\s*{source}\s*\)'
+            platform = platforms.get(key)
+            if platform:
+                guard = rf'''^[ \t]*(?:if|elseif)\s+active_target\s*\.\s*os\s*==\s*["']{platform}["']\s+then\s+'''
+                valid = re.search(guard + addition, load, re.MULTILINE) and len(re.findall(source, body)) == 1
+            else:
+                valid = re.search(r'^[ \t]*' + addition, shared, re.MULTILINE)
+            if not valid:
+                where = f' only in the active_target.os == "{platform}" branch' if platform else ' unconditionally'
+                errors.append(f'[build-parity] xmake.lua: {name} must add sources.{key}{where}')
     return errors
 
 
@@ -650,30 +663,43 @@ def _check_android_mod_wiring(text: str) -> list[str]:
     if re.search(r'''\bmod["']?(?:\s+|\.)["']?windows\b''', text, re.IGNORECASE):
         errors.append('[build-parity] android/CMakeLists.txt must not reference mod.windows')
 
-    # Follow manifest variables through set(...) into the actual shared library.
+    # Follow manifest variables through set(...) into each consuming target.
+    required = {
+        'playback_core': ('add_library', 'STATIC', {'core'}),
+        'playback_ui': ('add_library', 'STATIC', {'ui'}),
+        'playback_android': ('add_library', 'SHARED', {'mod.shared', 'mod.android', 'editor_ui'}),
+        'playback_android_unit_tests': ('add_executable', '', {
+            'tests.support', 'tests.unit_shared_sources', 'tests.unit', 'tests.android_unit',
+        }),
+        'playback_android_integration_tests': ('add_executable', '', {'tests.support', 'tests.integration'}),
+    }
     groups: dict[str, set[str]] = {}
-    linked: set[str] = set()
+    linked: dict[str, set[str]] = {}
     for command, arguments in re.findall(
-        r'(?im)^[ \t]*(_pb_read_manifest_sources|set|add_library)\s*\(([^()]*)\)', text
+        r'(?im)^[ \t]*(_pb_read_manifest_sources|set|add_library|add_executable)\s*\(([^()]*)\)', text
     ):
         args = arguments.replace('"', '').split()
         if not args:
             continue
         if command.lower() == '_pb_read_manifest_sources':
-            if len(args) == 4 and args[1:3] == ['${playback_sources}', 'mod']:
-                groups[args[0]] = {args[3]}
+            if len(args) in (3, 4) and args[1] == '${playback_sources}':
+                groups[args[0]] = {'.'.join(args[2:])}
             else:
                 groups.pop(args[0], None)
             continue
         used = set()
-        for var in re.findall(r'\$\{(\w+)\}', arguments):
-            used.update(groups.get(var, ()))
+        for arg in args[1:]:
+            if var := re.fullmatch(r'\$\{(\w+)\}', arg):
+                used.update(groups.get(var[1], ()))
         if command.lower() == 'set':
             groups[args[0]] = used
-        elif args[:2] == ['playback_android', 'SHARED']:
-            linked.update(used)
-    for missing in sorted({'shared', 'android'} - linked):
-        errors.append(f'[build-parity] android/CMakeLists.txt: playback_android must load mod.{missing}')
+        elif args[0] in required:
+            kind, linkage, _ = required[args[0]]
+            if command.lower() == kind and (not linkage or args[1:2] == [linkage]):
+                linked[args[0]] = used
+    for name, (_, _, keys) in required.items():
+        for missing in sorted(keys - linked.get(name, set())):
+            errors.append(f'[build-parity] android/CMakeLists.txt: {name} must load {missing}')
     return errors
 
 
@@ -758,6 +784,9 @@ def _forbidden_shared_include(line: str, rel: str, unit_pending: list[str] | Non
         return not (unit_pending is None and rel == 'src/playback/profiles/ActiveProfile.h'
                     and directive[1].strip() == 'PLAYBACK_ACTIVE_PROFILE_HEADER')
     name = (literal[1] or literal[2]).replace('\\', '/')
+    # The ZIP adapter may include its own header, but shared clients may not.
+    if rel == 'src/playback/platform/io/LibzipArchive.cpp' and name == 'playback/platform/io/LibzipArchive.h':
+        return False
     candidates = [posixpath.normpath(name)]
     if unit_pending is not None:
         android = 'src/playback/platform/android/'
@@ -802,6 +831,18 @@ def _scan_shared_purity(
         if _forbidden_shared_include(line, rel, unit_pending):
             errors.append(f'[shared-purity] {rel}:{lineno}: forbidden include: {line.strip()}')
         if not allow_portability and lineno != export_guard and FORBIDDEN_SHARED_PLATFORM_MACRO.search(line):
+            # Keep the existing compiler-specific file open, warning pragmas and test paths local.
+            following = lines[lineno].strip() if lineno < len(lines) else ''
+            if (rel == 'src/playback/exporting/ExportNaming.cpp' and line.strip() == '#if defined(_MSC_VER)'
+                    and following == 'std::FILE* file = nullptr;' and lineno + 1 < len(lines)
+                    and '_wfopen_s(' in lines[lineno + 1]):
+                continue
+            if (rel == 'src/playback/platform/io/StbImageCodec.cpp' and line.strip() == '#elif defined(_MSC_VER)'
+                    and following in ('#pragma warning(push, 0)', '#pragma warning(pop)')):
+                continue
+            if (rel.startswith('tests/unit/') and line.strip() == '#ifdef _WIN32' and lineno > 1
+                    and lines[lineno - 2].strip() == 'std::filesystem::path androidTestExportRoot() {'):
+                continue
             errors.append(f'[shared-platform-macro] {rel}:{lineno}: forbidden guard: {line.strip()}')
     return errors
 
@@ -962,15 +1003,14 @@ def check_test_architecture(groups: dict[str, list[str]] | None = None) -> list[
                         f"forbidden in cross-platform tests: {line.strip()}"
                     )
 
-    forbidden_unit_io_include = re.compile(
-        r'^\s*#\s*include\s*[<"](testing/scoped_temp_dir\.h|playback/platform/io/LibzipArchive\.h)'
-    )
+    forbidden_unit_io_include = re.compile(r'^\s*#\s*include\s*[<"](testing/scoped_temp_dir\.h)')
     unit_base = ROOT / "tests" / "unit"
     if unit_base.exists():
         for file_path in sorted(unit_base.rglob("*")):
-            if file_path.suffix not in (".h", ".hpp", ".cpp"):
+            if file_path.suffix.lower() not in CPP_FILES or not file_path.is_file():
                 continue
             rel = file_path.relative_to(ROOT).as_posix()
+            errors.extend(_scan_shared_purity(rel))
             cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
             for lineno, line in enumerate(cleaned.splitlines(), 1):
                 match = forbidden_unit_io_include.search(line)

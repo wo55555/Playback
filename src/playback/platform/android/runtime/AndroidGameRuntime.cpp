@@ -1819,6 +1819,10 @@ bool AndroidGameRuntime::shutdown() {
             if (!restore()) ports::logWarn("AndroidGameRuntime: export throttling restore lost its live client");
         }
     }
+    // Removal still needs the update hook and the live repository.
+    if (!unmountReplayResourcePacks()) {
+        ports::logWarn("AndroidGameRuntime: replay pack removal unconfirmed during shutdown; retaining mount");
+    }
     mStopping.store(true, std::memory_order_release);
     mResourcePackRepoReady.store(false, std::memory_order_release);
     setExportSubjectHidden(false);
@@ -1902,7 +1906,6 @@ bool AndroidGameRuntime::shutdown() {
     setExportSubjectProvider({});
     setAppliedReplayTickProvider({});
     clearEntityVisibility();
-    unmountReplayResourcePacks();
 
     {
         std::lock_guard lock(mBgfxResizeMutex);
@@ -3557,14 +3560,15 @@ void AndroidGameRuntime::pinWeatherAsync(
     float rain,
     float lightning,
     float /*fog*/,
+    bool                          writeFog,
     EnvApplyCallback              onComplete,
     ports::WorldWriteGuard const& guard
 ) {
-    // The fog float is ignored: the renderer rewrites it every frame, so writing it fights the game.
     enqueueGameTask(
-        [this, rain, lightning, guard, onComplete = std::move(onComplete)](void* ci) {
+        [this, rain, lightning, writeFog, guard, onComplete = std::move(onComplete)](void* ci) {
             EnvApplyResult result{onComplete};
-            if (!isSanePtr(ci)) return;
+            // Android exposes only rain and lightning targets. Don't acknowledge a renderer-owned fog write.
+            if (writeFog || !isSanePtr(ci)) return;
             AndroidGameAnchors const& a     = mDetourAnchors;
             bool const                ready = a.clientLevelGetDimensionSlot >= 0 && a.dimensionWeatherOff >= 0
                             && a.weatherRainTargetOff >= 0 && a.weatherLightningTargetOff >= 0
@@ -7674,7 +7678,7 @@ bool AndroidGameRuntime::addWorldResourcePacksOnGameThread(std::string_view worl
     return applyWorldResourcePacksOnGameThread(worldPath, true);
 }
 
-bool AndroidGameRuntime::removePacksLoadedFromWorldOnGameThread() const noexcept {
+bool AndroidGameRuntime::removePacksLoadedFromWorldOnGameThread(std::string_view worldPath) const noexcept {
     void* const rpr = getResourcePackRepositoryOnGameThread();
     if (!isSanePtr(rpr)) {
         return false;
@@ -7682,11 +7686,14 @@ bool AndroidGameRuntime::removePacksLoadedFromWorldOnGameThread() const noexcept
     AndroidGameAnchors const& a = mDetourAnchors;
     uintptr_t const           fn =
         resolveRprVtableFn(rpr, a.rprRemovePacksLoadedFromWorldSlot, a.rprRemovePacksLoadedFromWorldVa, a);
-    if (fn == 0) {
+    if (fn == 0 || a.rprCurrentWorldPathOff < 0 || worldPath.empty()) {
         return false;
     }
+    // The native call returns void. Only remove our source and confirm that the same repository dropped it.
+    auto const* currentPath = static_cast<char const*>(rpr) + a.rprCurrentWorldPathOff;
+    if (viewMcLibcxxString(currentPath) != worldPath) return false;
     reinterpret_cast<RprVoidFn>(fn)(rpr);
-    return true;
+    return getResourcePackRepositoryOnGameThread() == rpr && viewMcLibcxxString(currentPath).empty();
 }
 
 bool AndroidGameRuntime::runOnGameThreadSync(std::function<bool()> fn) {
@@ -7752,7 +7759,9 @@ bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& r
     }
     std::filesystem::path const sharedTempDir = dataDir / "temp";
 
-    unmountReplayResourcePacks();
+    // Serialize the entire replacement, but never block the game thread behind a pending game task.
+    std::unique_lock lock(mResourcePackMutex, std::try_to_lock);
+    if (!lock || !unmountReplayResourcePacksLocked()) return false;
 
     std::optional<core::io::packs::PreparedPackMount> mounted;
     try {
@@ -7781,11 +7790,8 @@ bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& r
         return false;
     }
 
-    {
-        std::lock_guard lock(mResourcePackMutex);
-        mActivePackMountDir      = mounted->mountDir;
-        mActivePackSharedTempDir = sharedTempDir;
-    }
+    mActivePackMountDir      = mounted->mountDir;
+    mActivePackSharedTempDir = sharedTempDir;
     ports::logInfo(
         "AndroidGameRuntime: mounted {} replay resource packs ({} files{})",
         mounted->mountedFolders,
@@ -7795,24 +7801,24 @@ bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& r
     return true;
 }
 
-void AndroidGameRuntime::unmountReplayResourcePacks() {
-    std::filesystem::path mountDir;
-    std::filesystem::path sharedTempDir;
-    {
-        std::lock_guard lock(mResourcePackMutex);
-        if (mActivePackMountDir.empty()) {
-            return;
-        }
-        mountDir      = std::move(mActivePackMountDir);
-        sharedTempDir = std::move(mActivePackSharedTempDir);
-        mActivePackMountDir.clear();
-        mActivePackSharedTempDir.clear();
+bool AndroidGameRuntime::unmountReplayResourcePacks() {
+    std::unique_lock lock(mResourcePackMutex, std::try_to_lock);
+    return lock && unmountReplayResourcePacksLocked();
+}
+
+bool AndroidGameRuntime::unmountReplayResourcePacksLocked() {
+    if (mActivePackMountDir.empty()) return true;
+    if (mStopping.load(std::memory_order_acquire)) return false;
+
+    auto const worldPath = core::util::pathToUtf8(mActivePackMountDir);
+    if (!runOnGameThreadSync([this, worldPath]() { return removePacksLoadedFromWorldOnGameThread(worldPath); })) {
+        return false;
     }
 
-    if (!mStopping.load(std::memory_order_acquire)) {
-        (void)runOnGameThreadSync([this]() { return removePacksLoadedFromWorldOnGameThread(); });
-    }
-
+    auto mountDir      = std::move(mActivePackMountDir);
+    auto sharedTempDir = std::move(mActivePackSharedTempDir);
+    mActivePackMountDir.clear();
+    mActivePackSharedTempDir.clear();
     restoreWorldPackDir(mountDir);
     if (!sharedTempDir.empty()) {
         try {
@@ -7824,6 +7830,7 @@ void AndroidGameRuntime::unmountReplayResourcePacks() {
         std::error_code ec;
         std::filesystem::remove_all(mountDir, ec);
     }
+    return true;
 }
 
 } // namespace playback::platform::android

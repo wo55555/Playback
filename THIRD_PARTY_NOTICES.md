@@ -4,7 +4,7 @@ Playback uses the following third-party projects. Their licenses remain with the
 
 | Project                                                      | Version or range          | License                                                                 |
 | ------------------------------------------------------------ | ------------------------- | ----------------------------------------------------------------------- |
-| [LeviLamina](https://github.com/LiteLDev/LeviLamina)         | `26.20.*`                 | LGPL-3.0 for non-closed-source portions                                 |
+| [LeviLamina](https://github.com/LiteLDev/LeviLamina)         | Windows: `26.10.*`, `26.20.*`, `>=26.40.5 <26.41.0`, `26.51.*`, `>=26.60.12 <26.61.0` | LGPL-3.0 for non-closed-source portions                                 |
 | [SymbolProvider](https://github.com/LiteLDev/SymbolProvider) | `1.3.0` (via LeviLamina)  | Public Domain statement in source; no standalone license file           |
 | [Dear ImGui](https://github.com/ocornut/imgui)               | `1.92.7`                  | MIT                                                                     |
 | [libzip](https://github.com/nih-at/libzip)                   | `1.11.4`                  | BSD-3-Clause                                                            |

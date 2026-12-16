@@ -2,6 +2,7 @@
 
 #include "playback/exporting/ExportActivity.h"
 #include "playback/ports/GameAudioGainStage.h"
+#include "playback/ports/PlatformHost.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,6 +17,18 @@ std::atomic_bool   gClipMuted{false};
 std::atomic<float> gVolume{1.0f};
 std::atomic_bool   gSilentWhilePaused{true};
 std::atomic_bool   gDropNewSounds{false};
+std::atomic_bool   gGainUnavailable{false};
+
+void checkGainResult(bool applied) {
+    if (applied) {
+        gGainUnavailable.store(false, std::memory_order_relaxed);
+    } else if (!gGainUnavailable.exchange(true, std::memory_order_relaxed)) {
+        ports::logMessage(
+            ports::LogLevel::Warn,
+            "Preview audio: game gain stage unavailable; gain changes not applied"
+        );
+    }
+}
 
 } // namespace
 
@@ -63,12 +76,12 @@ void update(bool replayActive, bool replayPaused, bool replaySeeking, bool expor
     setShouldDropNewSounds(dropping);
     bool const  muted = isMuted() || isClipMuted();
     float const gain  = !previewing ? 1.0f : muted ? 0.0f : volume();
-    ports::gameAudioGainStage().applyGain(gain, !exporting);
+    checkGainResult(ports::applyGameAudioGain(gain, !exporting));
 }
 
 void reset() {
     resetPlaybackState();
-    ports::gameAudioGainStage().reset();
+    checkGainResult(ports::resetGameAudioGain());
 }
 
 } // namespace playback::audio::preview

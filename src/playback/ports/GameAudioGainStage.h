@@ -18,7 +18,9 @@ void setGameAudioGainStage(IGameAudioGainStage* stage) noexcept;
 
 [[nodiscard]] IGameAudioGainStage* tryGameAudioGainStage() noexcept;
 
-// Returns the active game audio gain-stage backend, or a fallback no-op stub.
-[[nodiscard]] IGameAudioGainStage& gameAudioGainStage() noexcept;
+// Both operations return false when no gain stage is registered.
+[[nodiscard]] bool applyGameAudioGain(float gain, bool active) noexcept;
+
+[[nodiscard]] bool resetGameAudioGain() noexcept;
 
 } // namespace playback::ports

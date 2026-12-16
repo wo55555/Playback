@@ -4,6 +4,7 @@
 #include "playback/exporting/ExportActivity.h"
 #include "playback/ports/GameAudioGainStage.h"
 #include "playback/ports/PcmAudioOutput.h"
+#include "testing/fakes/fake_platform_host.h"
 #include "testing/test_framework.h"
 
 #include <cstddef>
@@ -140,6 +141,33 @@ state::editing::model::EditorStateExt makePlayableProject() {
 
     project.audioTracks.push_back(track);
     return project;
+}
+
+TEST(PreviewAudioTest, GainOperationsReturnFalseWithoutRegisteredStage) {
+    ScopedPreviewAudioGuard guard(nullptr);
+    EXPECT_FALSE(ports::applyGameAudioGain(0.4f, true));
+    EXPECT_FALSE(ports::resetGameAudioGain());
+}
+
+TEST(PreviewAudioTest, PreviewRecoversWhenGainStageRegistersLate) {
+    testing::fakes::FakePlatformHost       host;
+    testing::fakes::ScopedFakePlatformHost scopedHost(host);
+    RecordingGainStage                     stage;
+    ScopedPreviewAudioGuard                guard(nullptr);
+    preview::setVolume(0.4f);
+    preview::update(true, true, false, false);
+    EXPECT_TRUE(preview::shouldDropNewSounds());
+    preview::reset();
+    EXPECT_FALSE(preview::shouldDropNewSounds());
+    preview::update(true, false, false, false);
+
+    ports::setGameAudioGainStage(&stage);
+    preview::update(true, false, false, false);
+    EXPECT_EQ(stage.applyCount, 1);
+    EXPECT_FLOAT_EQ(stage.lastTargetGain, 0.4f);
+    EXPECT_TRUE(stage.lastAllowStageChange);
+    preview::reset();
+    EXPECT_EQ(stage.resetCount, 1);
 }
 
 TEST(PreviewAudioTest, UpdateComputesGainAndDropSoundsAcrossPlaybackStates) {

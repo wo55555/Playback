@@ -122,8 +122,8 @@ GameRuntimeReplayBackend::~GameRuntimeReplayBackend() {
     if (auto* launch = mNativePorts.worldLaunch) {
         if (mStreamer.hasActiveStream() || serverResourcePackStatus() == ports::ServerResourcePackStatus::Loaded)
             (void)launch->disableReplayResourcePacks(nullptr);
-    } else {
-        mRuntime.unmountReplayResourcePacks();
+    } else if (!mRuntime.unmountReplayResourcePacks()) {
+        ports::logError("GameRuntimeReplayBackend: failed to unmount replay resource packs during destruction");
     }
     mRuntime.setWorldEnvActive(false);
 }
@@ -346,8 +346,10 @@ bool GameRuntimeReplayBackend::reloadReplayResourcePacks(std::filesystem::path c
     if (!replayFile.empty() && status == ServerResourcePackStatus::None) {
         status = mRuntime.mountReplayResourcePacks(replayFile) ? ServerResourcePackStatus::Loaded
                                                                : ServerResourcePackStatus::Failed;
-    } else {
-        mRuntime.unmountReplayResourcePacks();
+    } else if (!mRuntime.unmountReplayResourcePacks()) {
+        mServerResourcePackStatus = ServerResourcePackStatus::Failed;
+        if (error) *error = "failed to unmount replay resource packs";
+        return false;
     }
     mServerResourcePackStatus = status;
     if (status == ServerResourcePackStatus::Failed) {
@@ -479,7 +481,10 @@ void GameRuntimeReplayBackend::leaveReplayWorld() {
     advanceEnvironmentGeneration();
     clearEntityVisibility();
     mRuntime.setExportTimelineActive(false);
-    if (!mNativePorts.worldLaunch) mRuntime.unmountReplayResourcePacks();
+    if (!mNativePorts.worldLaunch && !mRuntime.unmountReplayResourcePacks()) {
+        mServerResourcePackStatus = ports::ServerResourcePackStatus::Failed;
+        ports::logError("GameRuntimeReplayBackend: failed to unmount replay resource packs on world exit");
+    }
     setSolidSky(false, 0);
     mRuntime.setWorldEnvActive(false);
     mRuntime.clearCameraOverride();
@@ -523,8 +528,12 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
         advanceEnvironmentGeneration();
         clearEntityVisibility();
         mRuntime.setExportTimelineActive(false);
-        mRuntime.unmountReplayResourcePacks();
-        mServerResourcePackStatus = ports::ServerResourcePackStatus::None;
+        if (mRuntime.unmountReplayResourcePacks()) {
+            mServerResourcePackStatus = ports::ServerResourcePackStatus::None;
+        } else {
+            mServerResourcePackStatus = ports::ServerResourcePackStatus::Failed;
+            ports::logError("GameRuntimeReplayBackend: failed to unmount replay resource packs during world cleanup");
+        }
         setSolidSky(false, 0);
         mRuntime.setWorldEnvActive(false);
         mRuntime.clearCameraOverride();
@@ -1840,14 +1849,14 @@ void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::applyLevelTimeAsync(
 }
 
 void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::writeWeatherAsync(
-    float rain,
-    float lightning,
-    bool /*writeFog*/,
+    float                         rain,
+    float                         lightning,
+    bool                          writeFog,
     float                         fog,
     ApplyCallback                 onComplete,
     ports::WorldWriteGuard const& guard
 ) {
-    mRuntime.pinWeatherAsync(rain, lightning, fog, std::move(onComplete), guard);
+    mRuntime.pinWeatherAsync(rain, lightning, fog, writeFog, std::move(onComplete), guard);
 }
 
 void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::setDaylightCycleStoppedAsync(

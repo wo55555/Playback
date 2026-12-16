@@ -362,9 +362,9 @@ public:
     bool                refreshResourcePacksOnGameThread() const noexcept;
     bool                addWorldPackSourceOnGameThread(std::string_view worldPath) const noexcept;
     bool                addWorldResourcePacksOnGameThread(std::string_view worldPath) const noexcept;
-    bool                removePacksLoadedFromWorldOnGameThread() const noexcept;
+    bool                removePacksLoadedFromWorldOnGameThread(std::string_view worldPath) const noexcept;
     [[nodiscard]] bool  mountReplayResourcePacks(std::filesystem::path const& replayFile);
-    void                unmountReplayResourcePacks();
+    [[nodiscard]] bool  unmountReplayResourcePacks();
 
     [[nodiscard]] bool     isContainerKeepOpenAvailable() const noexcept;
     [[nodiscard]] bool     isContainerKeepOpenInstalled() const noexcept;
@@ -390,6 +390,7 @@ public:
         float                         rain,
         float                         lightning,
         float                         fog,
+        bool                          writeFog,
         EnvApplyCallback              onComplete = {},
         ports::WorldWriteGuard const& guard      = {}
     );
@@ -578,6 +579,7 @@ private:
     [[nodiscard]] bool
          applyWorldResourcePacksOnGameThread(std::string_view worldPath, bool refreshPacks) const noexcept;
     bool runOnGameThreadSync(std::function<bool()> fn);
+    [[nodiscard]] bool unmountReplayResourcePacksLocked();
 
     std::unique_ptr<HookOwner>     mHookOwner;
     std::unique_ptr<ProxyRegistry> mProxyRegistry;

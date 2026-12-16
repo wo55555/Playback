@@ -206,7 +206,6 @@ public:
     )                                                                                       = 0;
     virtual void collectPendingPacketsDelta(RecordingTickDelta& out)                        = 0;
     virtual void collectTickStateDelta(RecordingTickDelta& out, LivePose const* pinnedPose) = 0;
-    virtual void clearTickStateCaches()                                                     = 0;
     virtual void onChunkSnapshotCommitted(RecordingSnapshotBundle const& bundle)            = 0;
 
     [[nodiscard]] virtual RecordingPackExportJob takePackExportJob() = 0;

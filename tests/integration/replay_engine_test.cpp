@@ -186,8 +186,7 @@ public:
     void collectPendingPacketsDelta(RecordingTickDelta& out) override {
         flushDeferredTerrainBeforeTick(out.packets, out.persistentChunks);
     }
-    void clearTickStateCaches() override {}
-    void onChunkSnapshotCommitted(RecordingSnapshotBundle const&) override { clearTickStateCaches(); }
+    void onChunkSnapshotCommitted(RecordingSnapshotBundle const&) override {}
 
     [[nodiscard]] RecordingBackendCapabilities capabilities() const noexcept override { return caps; }
 
