@@ -157,6 +157,11 @@ public:
 
     [[nodiscard]] int currentProtocolVersion() const override { return 924; }
 
+    [[nodiscard]] std::filesystem::path exportRootDir() const override {
+        if (!mAndroidTouch.load(std::memory_order_acquire)) return {};
+        return dataDir() / "exports";
+    }
+
 private:
     mutable std::mutex              mMutex;
     std::filesystem::path           mRepoRoot;
@@ -243,26 +248,7 @@ namespace playback::editor::graphics {
 
 bool isTimelineRenderingEnabled() { return false; }
 
-bool isD3D12RendererActive() { return false; }
-
-bool hookD3D12(bool enable) {
-    (void)enable;
-    return false;
-}
-
-bool hookRendererInit(bool enable) {
-    (void)enable;
-    return false;
-}
-
-bool waitForActiveDetours() { return false; }
-
 IOverlayRenderer& overlayRenderer() { return ui_preview::previewOverlayInstance(); }
-
-bool hookReplayMouse(bool enable) {
-    (void)enable;
-    return false;
-}
 
 void setReplayMouseInputActive(bool active) { (void)active; }
 
@@ -290,10 +276,6 @@ void setReplayGameViewportExclusion(float left, float top, float right, float bo
     (void)bottom;
 }
 
-void endReplayMouseFrame(void* window) { (void)window; }
-
-void updateReplayMouseOwnership(ClientInstance& client) { (void)client; }
-
 bool hookCameraRender(bool enable) {
     (void)enable;
     return false;
@@ -315,7 +297,7 @@ std::optional<keyframe::CameraRenderState> currentRendererCameraState() {
 
 std::optional<RenderCameraProjection> currentRenderCameraProjection() { return std::nullopt; }
 
-void useSubmittedCameraProjection(bgfx::Frame const* frame) { (void)frame; }
+void useSubmittedCameraProjection() {}
 
 } // namespace playback::editor::graphics
 

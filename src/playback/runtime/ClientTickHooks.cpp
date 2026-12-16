@@ -4,7 +4,6 @@
 #include "playback/Playback.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/editor/ReplayUI.h"
-#include "playback/editor/graphics/ReplayMouseHook.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
@@ -12,6 +11,7 @@
 #include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/platform/windows/recording/WindowsChunkMutationBarrier.h"
 #include "playback/platform/windows/recording/WindowsRecordingHost.h"
+#include "playback/platform/windows/render/WindowsReplayMouseHook.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/replay/WindowsReplayHookBridge.h"
 

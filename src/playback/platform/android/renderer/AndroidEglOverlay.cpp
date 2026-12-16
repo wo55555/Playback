@@ -1773,23 +1773,6 @@ IOverlayRenderer& overlayRenderer() { return platform::android::AndroidEglOverla
 
 bool isTimelineRenderingEnabled() { return platform::android::AndroidEglOverlay::instance().isHooked(); }
 
-bool isD3D12RendererActive() { return false; }
-
-bool hookD3D12(bool enable) {
-    if (enable) {
-        return platform::android::AndroidEglOverlay::instance().installHook();
-    }
-    platform::android::AndroidEglOverlay::instance().uninstallHook();
-    return true;
-}
-
-bool hookRendererInit(bool enable) {
-    (void)enable;
-    return true;
-}
-
-bool waitForActiveDetours() { return platform::android::AndroidEglOverlay::instance().waitForActiveDetours(); }
-
 } // namespace playback::editor::graphics
 
 #endif // defined(PLAYBACK_ANDROID_PRELOADER)

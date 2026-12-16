@@ -5,6 +5,10 @@
 #include <cstdint>
 #include <functional>
 
+namespace playback::ports {
+class IWorldPicker;
+} // namespace playback::ports
+
 namespace playback::visuals {
 class ReplayThumbnailCaptureProvider;
 } // namespace playback::visuals
@@ -25,6 +29,16 @@ enum class RecordDialogKind : std::uint8_t;
 } // namespace playback::state
 
 namespace playback::editor {
+
+struct OverlayLifecycleCallbacks {
+    std::function<bool(bool)> hookRendererInit;
+    std::function<bool(bool)> hookOverlay;
+    std::function<bool(bool)> hookInput;
+    std::function<void()>     onTickObserverPreview;
+};
+
+// The platform owns the picker and must keep it alive until the UI is unhooked.
+void setPlatformOverlayBindings(ports::IWorldPicker* picker, OverlayLifecycleCallbacks callbacks);
 
 using ThumbnailCaptureProviderSink = std::function<void(visuals::ReplayThumbnailCaptureProvider*)>;
 

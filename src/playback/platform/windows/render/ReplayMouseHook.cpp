@@ -1,4 +1,5 @@
-﻿#include "playback/editor/graphics/ReplayMouseHook.h"
+#include "playback/editor/graphics/ReplayMouseHook.h"
+#include "playback/platform/windows/render/WindowsReplayMouseHook.h"
 
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/core/ui/GestureRecognizer.h"
@@ -69,10 +70,10 @@ std::atomic<MouseOwner> gMouseOwner{MouseOwner::Inactive};
 
 std::mutex               gGameViewportMutex;
 core::ui::ViewportRegion gGameViewportRegion{};
-std::atomic<float> gInputScaleX{1.0f};
-std::atomic<float> gInputScaleY{1.0f};
-std::atomic<float> gCaptureRequestX{};
-std::atomic<float> gCaptureRequestY{};
+std::atomic<float>       gInputScaleX{1.0f};
+std::atomic<float>       gInputScaleY{1.0f};
+std::atomic<float>       gCaptureRequestX{};
+std::atomic<float>       gCaptureRequestY{};
 
 std::mutex               gQueuedEventsMutex;
 std::vector<QueuedEvent> gQueuedEvents;

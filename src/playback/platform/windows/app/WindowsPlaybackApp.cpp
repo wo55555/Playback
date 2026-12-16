@@ -1,4 +1,4 @@
-#include "playback/app/PlaybackApp.h"
+#include "playback/platform/windows/app/WindowsPlaybackApp.h"
 
 #include "playback/app/PlaybackUiHost.h"
 #include "playback/audio/AudioHooks.h"
@@ -20,6 +20,7 @@
 #include "playback/game/Services.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/platform/windows/editor/WindowsReplayUI.h"
 #include "playback/ports/AudioFileDecoder.h"
 #include "playback/ports/GameAudioGainStage.h"
 #include "playback/ports/IPreferencesStore.h"
@@ -66,7 +67,11 @@
 #include <system_error>
 #include <utility>
 
-namespace playback::app {
+namespace playback::platform::windows::app {
+
+namespace editor  = ::playback::editor;
+namespace replay  = ::playback::replay;
+namespace runtime = ::playback::runtime;
 
 namespace {
 
@@ -151,13 +156,13 @@ void unregisterPlatformPorts(platform::PlatformBundle const& bundle) {
 
 } // namespace
 
-PlaybackApp::PlaybackApp(Playback& owner, platform::PlatformBundle platformBundle)
+WindowsPlaybackApp::WindowsPlaybackApp(Playback& owner, platform::PlatformBundle platformBundle)
 : mOwner(owner),
   mPlatformBundle(std::move(platformBundle)) {
     registerPlatformPorts(mPlatformBundle);
 }
 
-PlaybackApp::~PlaybackApp() {
+WindowsPlaybackApp::~WindowsPlaybackApp() {
     if (mShutDown) return;
 
     unbindEditorCallbacks();
@@ -165,7 +170,7 @@ PlaybackApp::~PlaybackApp() {
 
     // CRITICAL Windows exit-safety:
     // During normal disable()/unhook(), mEditorRuntime is explicitly detached before mPlatformBundle ports are
-    // unregistered. If ~PlaybackApp() runs during abrupt process exit without disable() (for example on window close /
+    // unregistered. If ~WindowsPlaybackApp() runs during abrupt process exit without disable() (e.g. window close /
     // ExitProcess), the OS may have already killed worker threads and destroyed statics in other translation units.
     // Calling ~EditorController() on a potentially live export or session in that state can deadlock or touch dead
     // statics, so releaseForAbruptExit() intentionally preserves the exit-safety guarantee when mActiveRuntime is still
@@ -183,18 +188,18 @@ PlaybackApp::~PlaybackApp() {
     unregisterPlatformPorts(mPlatformBundle);
 }
 
-configuration::Config& PlaybackApp::config() { return mConfig; }
+configuration::Config& WindowsPlaybackApp::config() { return mConfig; }
 
-std::set<ll::event::ListenerPtr>& PlaybackApp::eventListeners() { return mEventListeners; }
+std::set<ll::event::ListenerPtr>& WindowsPlaybackApp::eventListeners() { return mEventListeners; }
 
-void PlaybackApp::setupCommands() {
+void WindowsPlaybackApp::setupCommands() {
     auto& commandConfig = mConfig.command;
 
     runtime::command::registerPlaybackCommand();
     runtime::command::registerRecordCommand(commandConfig.record);
 }
 
-bool PlaybackApp::hook() {
+bool WindowsPlaybackApp::hook() {
     if (mRuntimeInstalled) return true;
 
     screen::hookMainMenu(true);
@@ -293,7 +298,7 @@ bool PlaybackApp::hook() {
     return true;
 }
 
-bool PlaybackApp::unhook() {
+bool WindowsPlaybackApp::unhook() {
     if (!mRuntimeInstalled) return true;
 
     if (mGuiScaleInstalled && !exporting::hookGuiScale(false)) return false;
@@ -396,6 +401,7 @@ bool PlaybackApp::unhook() {
     screen::hookMainMenu(false);
     mEventListeners.clear();
     unbindEditorCallbacks();
+    platform::windows::editor::resetWindowsReplayUIBindings();
     if (mReplaySessionAdapter) mReplaySessionAdapter->resetExport();
     if (recordingHost) recordingHost->prepareForDisable();
     detachEditorRuntime();
@@ -412,7 +418,7 @@ bool PlaybackApp::unhook() {
     return true;
 }
 
-bool PlaybackApp::refreshMode() {
+bool WindowsPlaybackApp::refreshMode() {
     auto level = playback::game::clientLevel();
     if (!level) {
         if (mMode.load() != PlaybackMode::Unknown) {
@@ -426,7 +432,7 @@ bool PlaybackApp::refreshMode() {
     return mMode.load() != PlaybackMode::Unknown;
 }
 
-void PlaybackApp::refreshMode(Level& level) {
+void WindowsPlaybackApp::refreshMode(Level& level) {
     auto const& levelId = level.getLevelId();
     if (levelId.empty()) return;
 
@@ -439,11 +445,11 @@ void PlaybackApp::refreshMode(Level& level) {
     mMode.store(mode);
 }
 
-PlaybackMode PlaybackApp::mode() const { return mMode.load(); }
+PlaybackMode WindowsPlaybackApp::mode() const { return mMode.load(); }
 
-bool PlaybackApp::isReplayMode() const { return mMode.load() == PlaybackMode::Replay; }
+bool WindowsPlaybackApp::isReplayMode() const { return mMode.load() == PlaybackMode::Replay; }
 
-void PlaybackApp::attachEditorRuntime() {
+void WindowsPlaybackApp::attachEditorRuntime() {
     if (!mReplaySessionAdapter && mPlatformBundle.createReplaySession) {
         mReplaySessionAdapter = mPlatformBundle.createReplaySession();
     }
@@ -457,7 +463,7 @@ void PlaybackApp::attachEditorRuntime() {
         mEditorRuntime.attach(
             *mReplaySessionAdapter,
             recordingHost ? recordingHost->recordingSession() : nullptr,
-            PlaybackUiHost::makeDefaultRuntimeCallbacks(),
+            playback::app::PlaybackUiHost::makeDefaultRuntimeCallbacks(),
             /*initializeEditorVm=*/false,
             mPlatformBundle.preferencesStore.get()
         );
@@ -472,7 +478,7 @@ void PlaybackApp::attachEditorRuntime() {
     mActiveRuntime = true;
 }
 
-void PlaybackApp::detachEditorRuntime() {
+void WindowsPlaybackApp::detachEditorRuntime() {
     // Join decoder work while the registered platform ports and session are still alive.
     audio::external::shutdownPreview();
     audio::external::shutdownAudioCache();
@@ -481,7 +487,7 @@ void PlaybackApp::detachEditorRuntime() {
     mReplaySessionAdapter.reset();
 }
 
-void PlaybackApp::logStartupDiagnostics() {
+void WindowsPlaybackApp::logStartupDiagnostics() {
     if (mDiagnosticsLogged) return;
     mDiagnosticsLogged = true;
 
@@ -498,7 +504,7 @@ void PlaybackApp::logStartupDiagnostics() {
     );
 }
 
-bool PlaybackApp::load() {
+bool WindowsPlaybackApp::load() {
     configureLogLevel(mOwner);
 
     auto const configDir  = mOwner.getSelf().getConfigDir();
@@ -527,12 +533,15 @@ bool PlaybackApp::load() {
         ports::logError("Failed to load I18n: {}", result.error);
     }
 
+    platform::windows::editor::installWindowsReplayUIBindings();
     if (!editor::hookReplayUIRendererInit(true)) {
         ports::logError("Unable to install the early D3D12 renderer hook; the replay timeline may be unavailable");
     }
     if (!hook()) {
         if (!editor::hookReplayUIRendererInit(false)) {
             ports::logError("Unable to roll back the early D3D12 renderer hook after runtime hook failure");
+        } else {
+            platform::windows::editor::resetWindowsReplayUIBindings();
         }
         ports::logError("Playback cannot load because its required network hooks are unavailable");
         return false;
@@ -540,7 +549,7 @@ bool PlaybackApp::load() {
     return true;
 }
 
-bool PlaybackApp::enable() {
+bool WindowsPlaybackApp::enable() {
     mShutDown = false;
     registerPlatformPorts(mPlatformBundle);
     audio::external::startupAudioCache();
@@ -560,6 +569,7 @@ bool PlaybackApp::enable() {
         ports::logError("Playback cannot enable because its required runtime hooks are unavailable");
         return false;
     }
+    platform::windows::editor::installWindowsReplayUIBindings();
     attachEditorRuntime();
     // Creating a probe DXGI factory is invalid while load() holds the loader lock.
     if (!editor::hookReplayUI(true)) {
@@ -571,7 +581,7 @@ bool PlaybackApp::enable() {
     return true;
 }
 
-bool PlaybackApp::disable() {
+bool WindowsPlaybackApp::disable() {
     if (auto* bridge = replay::tryActiveReplayHookBridge();
         bridge && (bridge->isIsolatingReplayWorld() || bridge->isReplayWorldCleanupPending())) {
         bridge->stop();
@@ -586,7 +596,7 @@ bool PlaybackApp::disable() {
     }
 
     // Reverse-order teardown: UI hooks and editor runtime were detached in unhook().
-    // Keep mPlatformBundle owned until ~PlaybackApp() so a subsequent disable() -> enable() cycle
+    // Keep mPlatformBundle owned until ~WindowsPlaybackApp() so a subsequent disable() -> enable() cycle
     // can cleanly re-register the ports without recreating them.
     unregisterPlatformPorts(mPlatformBundle);
     mActiveRuntime = false;
@@ -594,4 +604,4 @@ bool PlaybackApp::disable() {
     return true;
 }
 
-} // namespace playback::app
+} // namespace playback::platform::windows::app

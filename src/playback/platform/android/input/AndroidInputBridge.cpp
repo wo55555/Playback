@@ -552,7 +552,8 @@ void AndroidInputBridge::inspectJavaMouseMotionEvent(void* envPtr, void* motionE
     bool const inExclusion          = isInPassthroughExclusion(x, y);
     bool const consumeAll           = !inExclusion && mOverlayConsumeAll.load(std::memory_order_acquire);
     bool const overOverlay          = !inExclusion && hitTestOverlay(x, y);
-    bool const consume = consumeAll || overOverlay || (activeOverlayButtons != 0) || (prevButtons != 0 && buttonMask == 0);
+    bool const consume =
+        consumeAll || overOverlay || (activeOverlayButtons != 0) || (prevButtons != 0 && buttonMask == 0);
 
     mLastJavaMouseConsumed.store(consume, std::memory_order_release);
     if (!consume) {
@@ -721,7 +722,7 @@ bool AndroidInputBridge::handleKeyFromUiThread(int keyCode, uint32_t unicodeChar
         return false;
     }
 
-    bool const overlayVisible = mOverlayConsumeAll.load(std::memory_order_acquire);
+    bool const                overlayVisible = mOverlayConsumeAll.load(std::memory_order_acquire);
     core::ui::KeyRouteContext ctx{};
     ctx.forceUi             = overlayVisible;
     ctx.isEditorOwnedEscape = (keyCode == kKeyCodeEscape || keyCode == kKeyCodeBack);
@@ -1193,15 +1194,6 @@ void resetInputState() {
 
 namespace playback::editor::graphics {
 
-bool hookReplayMouse(bool enable) {
-    if (enable) {
-        platform::android::AndroidInputBridge::instance().install();
-    } else {
-        platform::android::AndroidInputBridge::instance().uninstall();
-    }
-    return true;
-}
-
 void setReplayMouseInputActive(bool active) {
     platform::android::gMouseInputActive.store(active, std::memory_order_release);
     playback::editor::input::setGameInputCaptured(active);
@@ -1237,10 +1229,6 @@ void setReplayGameViewportExclusion(float left, float top, float right, float bo
     (void)right;
     (void)bottom;
 }
-
-void endReplayMouseFrame(void* window) { (void)window; }
-
-void updateReplayMouseOwnership(ClientInstance& client) { (void)client; }
 
 } // namespace playback::editor::graphics
 

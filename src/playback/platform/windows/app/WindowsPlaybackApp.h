@@ -18,18 +18,18 @@ namespace playback::ports {
 class IReplaySession;
 } // namespace playback::ports
 
-namespace playback::app {
+namespace playback::platform::windows::app {
 
 // Explicit lifecycle root owned by Playback, centralizing runtime ownership and teardown order.
-class PlaybackApp {
+class WindowsPlaybackApp {
 public:
-    PlaybackApp(Playback& owner, platform::PlatformBundle platformBundle);
-    ~PlaybackApp();
+    WindowsPlaybackApp(Playback& owner, platform::PlatformBundle platformBundle);
+    ~WindowsPlaybackApp();
 
-    PlaybackApp(PlaybackApp const&)            = delete;
-    PlaybackApp& operator=(PlaybackApp const&) = delete;
-    PlaybackApp(PlaybackApp&&)                 = delete;
-    PlaybackApp& operator=(PlaybackApp&&)      = delete;
+    WindowsPlaybackApp(WindowsPlaybackApp const&)            = delete;
+    WindowsPlaybackApp& operator=(WindowsPlaybackApp const&) = delete;
+    WindowsPlaybackApp(WindowsPlaybackApp&&)                 = delete;
+    WindowsPlaybackApp& operator=(WindowsPlaybackApp&&)      = delete;
 
     [[nodiscard]] configuration::Config&            config();
     [[nodiscard]] std::set<ll::event::ListenerPtr>& eventListeners();
@@ -58,7 +58,7 @@ private:
     configuration::Config                  mConfig;
     platform::PlatformBundle               mPlatformBundle;
     std::unique_ptr<ports::IReplaySession> mReplaySessionAdapter;
-    EditorRuntimeHost                      mEditorRuntime;
+    playback::app::EditorRuntimeHost       mEditorRuntime;
     std::set<ll::event::ListenerPtr>       mEventListeners;
     std::atomic<PlaybackMode>              mMode{PlaybackMode::Unknown};
     std::string                            mLevelId;
@@ -70,4 +70,4 @@ private:
     bool                                   mDiagnosticsLogged{};
 };
 
-} // namespace playback::app
+} // namespace playback::platform::windows::app

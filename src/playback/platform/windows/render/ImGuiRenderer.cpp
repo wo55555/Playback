@@ -5,6 +5,7 @@
 #include "playback/platform/windows/render/D3D12Compat.h"
 #include "playback/platform/windows/render/D3D12FrameTapBackend.h"
 #include "playback/platform/windows/render/D3D12Hooks.h"
+#include "playback/platform/windows/render/WindowsReplayMouseHook.h"
 
 #include "playback/app/PlaybackUiHost.h"
 #include "playback/core/ui/OverlayFramePolicy.h"

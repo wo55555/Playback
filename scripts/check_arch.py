@@ -313,7 +313,7 @@ def check_host_port_discipline() -> list[str]:
     allowed_logger_files = {
         "src/playback/platform/windows/WindowsPlatformHost.cpp",
         "src/playback/platform/android/AndroidPlatformHost.cpp",
-        "src/playback/app/PlaybackApp.cpp",
+        "src/playback/platform/windows/app/WindowsPlaybackApp.cpp",
     }
     for file_path in sorted(src_root.rglob("*")):
         if file_path.suffix not in (".h", ".hpp", ".cpp"):

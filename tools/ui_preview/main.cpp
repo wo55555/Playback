@@ -24,7 +24,6 @@
 #include "playback/core/ui/InputModeTracker.h"
 #include "playback/core/ui/UiMetrics.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
-#include "playback/editor/ui/EditorRootView.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/platform/io/StbImageCodec.h"
 #include "playback/ports/IPreferencesStore.h"
@@ -1097,26 +1096,28 @@ public:
     void saveRecordingIndicator(playback::configuration::RecordingIndicatorPosition position) override {
         mRecordingIndicator = position;
     }
-    void loadIgnoredCustomPackets() override {}
+    [[nodiscard]] playback::ports::ReplayPreferences loadReplayPreferences() override { return mReplay; }
+    void saveReplayPreferences(playback::ports::ReplayPreferences const& prefs) override { mReplay = prefs; }
 
 private:
     playback::ports::EditorLayoutPreferences            mLayout{};
+    playback::ports::ReplayPreferences                  mReplay{};
     playback::configuration::RecordingIndicatorPosition mRecordingIndicator{
         playback::configuration::RecordingIndicatorPosition::TopRight
     };
 };
 
 struct PreviewApp {
-    D3D11Context                                                      d3d;
-    StyleTracker                                                      styleTracker;
-    MockDataBundle                                                    mock;
-    playback::ui::gallery::GalleryState                               galleryState;
-    std::vector<ComPtr<ID3D11ShaderResourceView>>                     ownedTextures;
-    ID3D11ShaderResourceView*                                         viewportSrv{nullptr};
-    playback::state::browser::ReplayBrowserViewModel                  browserViewModel;
-    PreviewPreferencesStore                                           editorPreferences;
-    playback::state::editor::EditorViewModel                          editorViewModel;
-    playback::app::PlaybackUiHost                                     uiHost;
+    D3D11Context                                     d3d;
+    StyleTracker                                     styleTracker;
+    MockDataBundle                                   mock;
+    playback::ui::gallery::GalleryState              galleryState;
+    std::vector<ComPtr<ID3D11ShaderResourceView>>    ownedTextures;
+    ID3D11ShaderResourceView*                        viewportSrv{nullptr};
+    playback::state::browser::ReplayBrowserViewModel browserViewModel;
+    PreviewPreferencesStore                          editorPreferences;
+    playback::state::editor::EditorViewModel         editorViewModel;
+    playback::app::PlaybackUiHost                    uiHost;
 
     bool initTextures(std::filesystem::path const& backdropPath) {
         std::unordered_map<std::string, void*> perPathSrvs;
@@ -1155,7 +1156,7 @@ struct PreviewApp {
     void setupMockCallbacks() {
         browserViewModel.setDomainSubmitter([](playback::state::EditorAction action) { (void)action; });
         editorViewModel.setPreferencesStore(&editorPreferences);
-        editorViewModel.setRuntimeCallbacks(playback::editor::ui::EditorRootView::makeDefaultRuntimeCallbacks());
+        editorViewModel.setRuntimeCallbacks(playback::app::PlaybackUiHost::makeDefaultRuntimeCallbacks());
         editorViewModel.setDomainSubmitter([this](playback::state::EditorAction action) {
             using playback::state::EditorActionType;
             switch (action.type) {
