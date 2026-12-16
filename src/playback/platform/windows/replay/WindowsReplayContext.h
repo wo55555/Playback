@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/core/replay/ReplayDimensionState.h"
+#include "playback/keyframe/CameraRenderState.h"
 
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/legacy/ActorUniqueID.h"
@@ -44,6 +45,18 @@ struct ReplayDimensionProfile {
     std::unordered_map<int, RecordedCustomDimension>                    customDimensions;
 };
 
+struct CoreObserverRenderState {
+    bool                                       followViewActive{false};
+    std::optional<int64_t>                     effectiveSubjectId;
+    bool                                       followingRecorder{false};
+    bool                                       thirdPerson{false};
+    std::optional<keyframe::CameraRenderState> evaluatedCamera;
+    std::optional<keyframe::CameraRenderState> eyeAnchor;
+    bool                                       parkPending{false};
+    uint64_t                                   bindingRevision{0};
+    bool                                       waitingForScreenClose{false};
+};
+
 // Owned by WindowsReplayHost. The runtime and native ports borrow this context and its SDK handles.
 struct WindowsReplayContext {
     std::atomic<bool>             sessionActive{false};
@@ -55,6 +68,8 @@ struct WindowsReplayContext {
     std::atomic<bool>             levelSimFrozen{false};
     std::atomic<bool>             paused{false};
     std::atomic<bool>             exportTimelineActive{false};
+    std::atomic<bool>             followViewActive{false};
+    std::atomic<bool>             waitingForScreenClose{false};
     std::atomic<bool>             weatherRendererNeedsPrime{false};
     std::atomic<int>              allowedServerSubTicks{0};
     std::atomic<uint64_t>         seekFinishCount{0};
@@ -66,6 +81,7 @@ struct WindowsReplayContext {
 
     // Game-thread handles. Guard shared access with stateMutex; never call into the SDK or HUD under the lock.
     mutable std::mutex                               stateMutex;
+    CoreObserverRenderState                          observerRenderState;
     Player*                                          replayPlayer{nullptr};
     LegacyClientNetworkHandler*                      networkHandler{nullptr};
     std::weak_ptr<MinecraftScreenModel>              screenModel;
@@ -76,6 +92,9 @@ struct WindowsReplayContext {
     std::function<bool(ItemStack const&, int, bool)> divertFollowedHudItem;
     std::function<bool(Packet const&)>               beforeInjectLevelChunk;
     std::function<void(Packet const&)>               rollbackInjectLevelChunk;
+
+    void                                  publishObserverRenderState(CoreObserverRenderState state);
+    [[nodiscard]] CoreObserverRenderState snapshotObserverRenderState() const;
 
     Player*                        refreshReplayPlayerAndDimension();
     [[nodiscard]] Level*           replayLevel() const noexcept;

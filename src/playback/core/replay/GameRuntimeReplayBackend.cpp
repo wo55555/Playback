@@ -304,17 +304,17 @@ void GameRuntimeReplayBackend::mergeCompatibilityStats(format::ReplayCompatibili
         static_cast<uint32_t>(std::min<uint64_t>(mStreamer.injectedFailCount(), std::numeric_limits<uint32_t>::max()));
     report.droppedPackets += mDroppedLocalPlayerPackets.load(std::memory_order_relaxed);
     report.droppedPackets += mFailedNativeChunks;
-    report.droppedFrames += mPersistentDrops->mDroppedFrames.load(std::memory_order_relaxed);
-    report.droppedBlocks += mPersistentDrops->mDroppedBlocks.load(std::memory_order_relaxed);
-    report.droppedItems  += mPersistentDrops->mDroppedItems.load(std::memory_order_relaxed);
+    report.droppedFrames  += mPersistentDrops->mDroppedFrames.load(std::memory_order_relaxed);
+    report.droppedBlocks  += mPersistentDrops->mDroppedBlocks.load(std::memory_order_relaxed);
+    report.droppedItems   += mPersistentDrops->mDroppedItems.load(std::memory_order_relaxed);
 }
 
 bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error) {
     resetPauseState();
     clearPendingPersistentOps();
     resetScreenPreview();
-    mSessionFailed   = false;
-    auto const caps  = mRuntime.capabilities();
+    mSessionFailed     = false;
+    auto const  caps   = mRuntime.capabilities();
     auto* const launch = mNativePorts.worldLaunch;
     if (!launch && !caps.worldLaunch) {
         if (error != nullptr) {
@@ -348,7 +348,7 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     }
     mExpectedWorldName = spec.levelName;
     if (caps.screenPreview) mScreenGeneration = std::make_shared<std::atomic<uint64_t>>(0);
-    mCurrentTick  = 0;
+    mCurrentTick = 0;
     resetDimensionTracking();
     mScoreboardTracker.clear();
     mInSnapshot = false;
@@ -393,7 +393,7 @@ void GameRuntimeReplayBackend::leaveReplayWorld() {
         mModSessionActive = false;
         integration::ModDataRegistry::instance().endReplaySession();
     }
-    mCurrentTick  = 0;
+    mCurrentTick = 0;
     resetDimensionTracking();
     mScoreboardTracker.clear();
     mInSnapshot = false;
@@ -437,7 +437,7 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
             mModSessionActive = false;
             integration::ModDataRegistry::instance().endReplaySession();
         }
-        mCurrentTick  = 0;
+        mCurrentTick = 0;
         resetDimensionTracking();
         mScoreboardTracker.clear();
         mInSnapshot = false;
@@ -832,8 +832,8 @@ void GameRuntimeReplayBackend::holdItemUseBetweenTicks() {
     if (mNativePorts.entityView) mNativePorts.entityView->holdItemUseBetweenTicks();
 }
 
-void GameRuntimeReplayBackend::beforePreviewTickAdvance(int /*nextTick*/) {
-    if (mNativePorts.entityView) mNativePorts.entityView->beforePreviewTickAdvance();
+void GameRuntimeReplayBackend::beforePreviewTickAdvance(int nextTick) {
+    if (mNativePorts.entityView) mNativePorts.entityView->beforePreviewTickAdvance(nextTick);
 }
 
 bool GameRuntimeReplayBackend::shouldDispatchMemorySounds() const noexcept {
@@ -1089,9 +1089,9 @@ void GameRuntimeReplayBackend::beforeSeekCatchUpTick(
     bool bulkCatchUp
 ) {
     mSeekDrainActive = true;
-    mCurrentTick    = currentTick;
-    mSeekTargetTick = targetTick;
-    mSeekIsExport   = exportSeek;
+    mCurrentTick     = currentTick;
+    mSeekTargetTick  = targetTick;
+    mSeekIsExport    = exportSeek;
     if (!isInSeekParticleWindow(currentTick, targetTick, exportSeek)) {
         mSeekParticlesCleared = false;
         mSeekParticlesStale   = true;

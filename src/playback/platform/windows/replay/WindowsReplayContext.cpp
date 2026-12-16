@@ -12,6 +12,18 @@
 
 namespace playback::platform::windows::replay {
 
+void WindowsReplayContext::publishObserverRenderState(CoreObserverRenderState state) {
+    std::scoped_lock lock(stateMutex);
+    observerRenderState = std::move(state);
+    followViewActive.store(observerRenderState.followViewActive, std::memory_order_release);
+    waitingForScreenClose.store(observerRenderState.waitingForScreenClose, std::memory_order_release);
+}
+
+CoreObserverRenderState WindowsReplayContext::snapshotObserverRenderState() const {
+    std::scoped_lock lock(stateMutex);
+    return observerRenderState;
+}
+
 IClientInstance* WindowsReplayContext::clientInstance() const noexcept {
     auto client = game::clientInstance();
     return client ? &client.value() : nullptr;
@@ -117,6 +129,9 @@ void WindowsReplayContext::resetForSessionEnd() {
     levelSimFrozen             = false;
     paused                     = false;
     exportTimelineActive       = false;
+    observerRenderState        = {};
+    followViewActive           = false;
+    waitingForScreenClose      = false;
     weatherRendererNeedsPrime  = false;
     allowedServerSubTicks      = 0;
     seekFinishCount            = 0;

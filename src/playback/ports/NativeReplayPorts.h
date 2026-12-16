@@ -41,11 +41,11 @@ public:
         std::filesystem::path const& replayFile,
         ConfigurationPackets         packets,
         std::string*                 error
-    )                                                                                                         = 0;
-    [[nodiscard]] virtual bool disableReplayResourcePacks(std::string* error)                                 = 0;
-    [[nodiscard]] virtual bool prepareStartGame(ConfigurationPackets packets, std::string* error)             = 0;
-    [[nodiscard]] virtual bool prepareRecordedBlockRegistry(ConfigurationPackets packets, std::string* error) = 0;
-    [[nodiscard]] virtual bool prepareRecordedItemRegistry(ConfigurationPackets packets, std::string* error)  = 0;
+    )                                                                                                           = 0;
+    [[nodiscard]] virtual bool disableReplayResourcePacks(std::string* error)                                   = 0;
+    [[nodiscard]] virtual bool prepareStartGame(ConfigurationPackets packets, std::string* error)               = 0;
+    [[nodiscard]] virtual bool prepareRecordedBlockRegistry(ConfigurationPackets packets, std::string* error)   = 0;
+    [[nodiscard]] virtual bool prepareRecordedItemRegistry(ConfigurationPackets packets, std::string* error)    = 0;
     virtual void prepareCustomDimensions(ConfigurationPackets configPackets, SnapshotContexts snapshotContexts) = 0;
     [[nodiscard]] virtual bool
     schedulePendingReload(std::filesystem::path const& filePath, int restoreTick, std::string* error) = 0;
@@ -105,7 +105,7 @@ public:
     virtual void               applyEntityMoves(std::span<core::format::EntityMoveSample const> moves)              = 0;
     virtual void               applyLocalViewSamples(std::span<ReplayLocalViewSample const> samples)                = 0;
     virtual void               holdItemUseBetweenTicks()                                                            = 0;
-    virtual void               beforePreviewTickAdvance()                                                           = 0;
+    virtual void               beforePreviewTickAdvance(int nextTick)                                               = 0;
     virtual void               updateEntityComponents(int64_t actorId, uint16_t packetId, std::string_view payload) = 0;
     virtual void               applyObserverSkin(int64_t playerId)                                                  = 0;
     virtual void               restoreObserverSkin()                                                                = 0;

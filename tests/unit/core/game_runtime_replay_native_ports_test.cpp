@@ -119,7 +119,8 @@ struct FakeNativeChunkInjection final : ports::INativeChunkInjection {
 struct FakeNativeEntityView final : ports::INativeEntityView {
     std::vector<core::format::EntityMoveSample> moves;
     float                                       yaw{};
-    bool                                        hidden{}, held{}, advanced{}, skinRestored{}, hudRestored{};
+    int                                         nextPreviewTick{};
+    bool                                        hidden{}, held{}, skinRestored{}, hudRestored{};
 
     std::vector<ports::ReplayEntityInfo> nativeReplayEntities() const override { return {}; }
     std::vector<ports::ReplayPlayerInfo> nativeReplayPlayers() const override { return {}; }
@@ -136,7 +137,7 @@ struct FakeNativeEntityView final : ports::INativeEntityView {
         if (!samples.empty()) yaw = samples.front().yaw;
     }
     void holdItemUseBetweenTicks() override { held = true; }
-    void beforePreviewTickAdvance() override { advanced = true; }
+    void beforePreviewTickAdvance(int nextTick) override { nextPreviewTick = nextTick; }
     void updateEntityComponents(int64_t, uint16_t, std::string_view) override {}
     void applyObserverSkin(int64_t) override {}
     void restoreObserverSkin() override { skinRestored = true; }
@@ -382,7 +383,7 @@ TEST(GameRuntimeReplayNativePortsTest, EntityViewAndObserverCameraPortDelegation
     backend.beforePreviewTickAdvance(4);
     EXPECT_EQ(h.view.yaw, 45);
     EXPECT_TRUE(h.view.held);
-    EXPECT_TRUE(h.view.advanced);
+    EXPECT_EQ(h.view.nextPreviewTick, 4);
 
     auto const captured = backend.captureClientCamera();
     ASSERT_TRUE(captured.has_value());
