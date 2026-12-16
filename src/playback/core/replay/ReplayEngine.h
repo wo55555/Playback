@@ -28,6 +28,18 @@ class ReplayExportService;
 
 namespace playback::core::replay {
 
+struct ObserverRenderSnapshot {
+    bool                                       followViewActive{false};
+    std::optional<int64_t>                     effectiveSubjectId;
+    bool                                       followingRecorder{false};
+    bool                                       thirdPerson{false};
+    std::optional<keyframe::CameraRenderState> evaluatedCamera;
+    std::optional<keyframe::CameraRenderState> eyeAnchor;
+    bool                                       parkPending{false};
+    uint64_t                                   bindingRevision{0};
+    bool                                       waitingForScreenClose{false};
+};
+
 // Unified platform-independent replay engine implementing ports::IReplaySession
 // over ReplayClock, ReplayCameraController, ReplayArchiveDispatch, and ports::IReplayBackend.
 class ReplayEngine final : public ports::IReplaySession {
@@ -51,11 +63,15 @@ public:
     void setSaveLayoutPreferencesCallback(SaveLayoutPreferencesFn fn);
 
     // Session lifecycle helpers
-    void sweepOrphanWorldsIfIdle();
-    void enterLiveSession();
-    void exitLiveSession();
-    void tickFrame(float dtSeconds);
-    void tickClientTick();
+    void                                 sweepOrphanWorldsIfIdle();
+    void                                 enterLiveSession();
+    void                                 exitLiveSession();
+    void                                 tickFrame(float dtSeconds);
+    void                                 tickClientTick();
+    void                                 updateControlPlane();
+    void                                 evaluateCameraPresentation();
+    [[nodiscard]] ObserverRenderSnapshot observerRenderSnapshot() const;
+    [[nodiscard]] uint64_t               seekFinishCount() const noexcept;
     void setFullscreenNativeControl(bool enabled, bool suppressTimelinePreview = false) noexcept;
 
     [[nodiscard]] bool                                    isReplayWorldTransitioning() const noexcept;
@@ -220,20 +236,23 @@ private:
     };
 
     // Owner-only helpers, including all frame/client seek helpers below. Never reacquire the owner lock.
-    void stopOwned();
-    void publishDispatch(bool newSession = false);
+    void                                      stopOwned();
+    void                                      tickClientTickOwned();
+    [[nodiscard]] bool                        checkWorldLifecycleOwned(ports::ReplayWorldState const& world);
+    ReplayCameraController::FrameCameraOutput evaluateCameraPresentation(ports::LivePose const& livePose);
+    void                                      publishDispatch(bool newSession = false);
     template <class Operation>
     bool mutateDispatch(Operation operation) {
         bool const result = operation(*mDispatch);
         publishDispatch();
         return result;
     }
-    void                              clearSessionStateLocked() noexcept;
-    void                              syncAtomicsLocked() noexcept;
-    void                              failReplaySession(std::string_view reason);
+    void                                    clearSessionStateLocked() noexcept;
+    void                                    syncAtomicsLocked() noexcept;
+    void                                    failReplaySession(std::string_view reason);
     [[nodiscard]] ports::MutationGateStatus gateSnapshotMutation(std::string_view failure);
     [[nodiscard]] ports::MutationGateStatus gatePendingChunkBoundarySnapshot();
-    [[nodiscard]] std::optional<bool> takePauseNotificationLocked() noexcept;
+    [[nodiscard]] std::optional<bool>       takePauseNotificationLocked() noexcept;
     // Caller holds mMutex. Reads only engine state; world and injection facts come from the caller.
     [[nodiscard]] ReplayExportTimelineSettle
     exportTimelineSettleLocked(ports::ReplayWorldState const& world, bool injectionPending) const;
@@ -269,6 +288,8 @@ private:
     ReplayPlaybackClock                              mClientTickClock;
     ReplayArchiveDispatch::SeekOptions               mFrameSeekOptions{};
     ReplayCameraController                           mCamera;
+    ObserverRenderSnapshot                           mObserverRenderSnapshot;
+    std::optional<keyframe::CameraRenderState>       mPendingObserverPark;
     std::unique_ptr<ReplayArchiveDispatch>           mDispatch{std::make_unique<ReplayArchiveDispatch>()};
     std::shared_ptr<PublishedDispatchSnapshot const> mPublishedSnapshot{std::make_shared<PublishedDispatchSnapshot>()};
     // Fold source changes into one generation even when a new session restarts its dispatch counter.
@@ -310,15 +331,16 @@ private:
     // Android has no deferred reader-boundary handoff; the field exists so Settle stays shaped like the PC one.
     bool mReaderBoundaryPending{false};
 
-    std::atomic<bool>  mActive{false};
-    std::atomic<bool>  mLiveSessionAtomic{false};
-    std::atomic<bool>  mSeekPending{false};
-    std::atomic<int>   mCurrentTickAtomic{0};
-    std::atomic<int>   mPreviewPlayheadTickAtomic{0};
-    std::atomic<int>   mAppliedTickAtomic{0};
-    std::atomic<float> mPreviewPartialTickAtomic{0.0f};
-    std::atomic<bool>  mFollowingRecordedPlayerAtomic{false};
-    std::atomic<bool>  mFollowThirdPersonAtomic{false};
+    std::atomic<uint64_t> mSeekFinishCount{0};
+    std::atomic<bool>     mActive{false};
+    std::atomic<bool>     mLiveSessionAtomic{false};
+    std::atomic<bool>     mSeekPending{false};
+    std::atomic<int>      mCurrentTickAtomic{0};
+    std::atomic<int>      mPreviewPlayheadTickAtomic{0};
+    std::atomic<int>      mAppliedTickAtomic{0};
+    std::atomic<float>    mPreviewPartialTickAtomic{0.0f};
+    std::atomic<bool>     mFollowingRecordedPlayerAtomic{false};
+    std::atomic<bool>     mFollowThirdPersonAtomic{false};
 };
 
 } // namespace playback::core::replay

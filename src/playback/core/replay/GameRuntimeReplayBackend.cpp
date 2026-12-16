@@ -2,6 +2,7 @@
 
 #include "playback/CompatApi.h"
 #include "playback/audio/PreviewAudio.h"
+#include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
@@ -25,6 +26,11 @@
 namespace playback::core::replay {
 
 namespace {
+
+ports::INativeObserverCamera::Perspective nativePerspective(bool thirdPerson) {
+    using Perspective = ports::INativeObserverCamera::Perspective;
+    return thirdPerson ? Perspective::ThirdPersonBack : Perspective::FirstPerson;
+}
 
 // Trade and equipment screens identify an entity, but have no block position.
 std::optional<ports::ContainerOpenHeader> screenHeader(uint16_t packetId, std::string_view payload) {
@@ -122,8 +128,11 @@ GameRuntimeReplayBackend::~GameRuntimeReplayBackend() {
 }
 
 void GameRuntimeReplayBackend::setNativePorts(ports::NativeReplayPorts ports) noexcept {
-    if (ports.entityView != mNativePorts.entityView || ports.observerCamera != mNativePorts.observerCamera)
+    if (ports.entityView != mNativePorts.entityView || ports.observerCamera != mNativePorts.observerCamera) {
         mEntityVisibility.invalidate();
+        mNativeFollow.reset();
+    }
+    if (ports.entityView != mNativePorts.entityView) mNativeSnapshotPackets.clear();
     mNativePorts = ports;
 }
 
@@ -161,7 +170,79 @@ void GameRuntimeReplayBackend::setSimulationTimeScale(float scale) { mRuntime.se
 
 void GameRuntimeReplayBackend::clearCameraOverride() { mRuntime.clearCameraOverride(); }
 
-void GameRuntimeReplayBackend::setThirdPerson(bool enabled) { mRuntime.setThirdPerson(enabled); }
+void GameRuntimeReplayBackend::setThirdPerson(bool enabled) {
+    mRuntime.setThirdPerson(enabled);
+    if (mNativeFollow) {
+        syncNativeFollowPresentation(
+            mNativeFollow->subjectId,
+            mNativeFollow->followActive,
+            mNativeFollow->followingRecorder,
+            enabled
+        );
+    } else if (auto* camera = mNativePorts.observerCamera) {
+        camera->setPerspective(nativePerspective(enabled));
+    }
+}
+
+void GameRuntimeReplayBackend::syncNativeFollowPresentation(
+    std::optional<int64_t> subjectId,
+    bool                   followActive,
+    bool                   followingRecorder,
+    bool                   thirdPerson
+) {
+    auto* view   = mNativePorts.entityView;
+    auto* camera = mNativePorts.observerCamera;
+    if (!view && !camera) return;
+
+    NativeFollowPresentation const next{subjectId, followActive, followingRecorder, thirdPerson};
+    if (mNativeFollow == next) return;
+    auto const previous = std::exchange(mNativeFollow, next);
+    auto const oldId    = previous && previous->followActive ? previous->subjectId : std::nullopt;
+    auto const newId    = followActive ? subjectId : std::nullopt;
+    bool const changed  = !previous || previous->followActive != followActive || oldId != newId
+                      || previous->followingRecorder != followingRecorder;
+    if (view) {
+        if (oldId && oldId != newId) {
+            view->setSubjectHidden(*oldId, false);
+            view->restoreObserverSkin();
+            view->restoreFollowedPlayerHud();
+        }
+        if (newId) {
+            if (changed) {
+                view->applyObserverSkin(*newId);
+                view->syncFollowedPlayerHud(*newId);
+                view->syncFollowedPlayerHotbar(*newId);
+            }
+            view->setSubjectHidden(*newId, !thirdPerson);
+        }
+    }
+    if (camera) {
+        if (previous && previous->followActive && (!followActive || (oldId && !newId))) {
+            camera->invalidateObserverServerSync();
+        }
+        if (changed || previous->thirdPerson != thirdPerson) camera->setPerspective(nativePerspective(thirdPerson));
+    }
+}
+
+void GameRuntimeReplayBackend::resetNativeFollowPresentation() {
+    if (auto* view = mNativePorts.entityView) {
+        if (mNativeFollow && mNativeFollow->followActive && mNativeFollow->subjectId) {
+            view->setSubjectHidden(*mNativeFollow->subjectId, false);
+        }
+        view->restoreObserverSkin();
+        view->restoreFollowedPlayerHud();
+    }
+    mNativeFollow.reset();
+    if (auto* camera = mNativePorts.observerCamera) camera->invalidateObserverServerSync();
+}
+
+std::optional<keyframe::CameraRenderState> GameRuntimeReplayBackend::sampleNativeEntityAnchorFallback(
+    core::replay::ReplaySampleTime const& time,
+    int64_t                               actorId
+) const {
+    if (auto* view = mNativePorts.entityView) return view->sampleEntityAnchor(time, actorId);
+    return std::nullopt;
+}
 
 void GameRuntimeReplayBackend::setHudHidden(bool hidden) {
     mHudHidden = hidden;
@@ -368,10 +449,8 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
 }
 
 void GameRuntimeReplayBackend::leaveReplayWorld() {
-    if (auto* view = mNativePorts.entityView) {
-        view->restoreObserverSkin();
-        view->restoreFollowedPlayerHud();
-    }
+    resetNativeFollowPresentation();
+    mNativeSnapshotPackets.clear();
     if (auto* chunks = mNativePorts.chunkInjection) {
         chunks->clearPendingInjectionQueues();
         chunks->releaseRetainedChunks();
@@ -551,6 +630,22 @@ void GameRuntimeReplayBackend::beginSnapshot(int32_t, core::format::PlaybackSnap
         integration::ModDataRegistry::instance().resetReplayChannels();
     }
     mEnvironment.state().restoreInitialDaylightCycle();
+    if (auto* view = mNativePorts.entityView) {
+        mNativeSnapshotPackets.clear();
+        if (mNativeFollow && mNativeFollow->followActive) resetNativeFollowPresentation();
+
+        // Include both staged spawns and actors whose pending removal is about to be cancelled.
+        auto ids = mStreamer.entityRoster().spawnedEntityUniqueIds();
+        mStreamer.clearPendingQueues(); // Rolls the visible roster back to accepted native spawns.
+        auto const accepted = mStreamer.entityRoster().spawnedEntityUniqueIds();
+        ids.insert(ids.end(), accepted.begin(), accepted.end());
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        if (view->clearRecordedEntities(ids)) mStreamer.clearAcceptedNativeEntities();
+
+        auto objectives = mScoreboardTracker;
+        if (view->clearReplayObjectives(objectives.takeObjectives())) mScoreboardTracker.clear();
+    }
     mStreamer.beginExternalSnapshot(mRuntime.subChunkRequestCount(), ctx);
     auto const removalPayloads = mScoreboardTracker.takeRemovalPayloads();
     for (auto const& payload : removalPayloads) {
@@ -568,6 +663,11 @@ void GameRuntimeReplayBackend::endSnapshot(int32_t chunkIndex) {
     (void)chunkIndex;
     mInSnapshot = false;
     mStreamer.endExternalSnapshot();
+    // Snapshot spawns only become resolvable after the streamer orders and observes the whole batch.
+    for (auto const& packet : mNativeSnapshotPackets) {
+        forwardNativeEntityPacket(packet.packetId, packet.payload, packet.localPlayer);
+    }
+    mNativeSnapshotPackets.clear();
     flushPendingPersistentOps();
     finishSeekDrainIfSettled();
 }
@@ -681,9 +781,75 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
         allowSeekParticles
     );
     if (ticket.has_value()) {
+        if (mNativePorts.entityView) forwardNativeEntityPacket(packetId, packet);
         if (packetId == protocol::PacketIds::SetTime) mEnvTimeTicket = ticket;
         if (observed.weatherEventChanged) mEnvWeatherTicket = ticket;
     }
+}
+
+std::optional<int64_t> GameRuntimeReplayBackend::nativeActorId(uint64_t runtimeId) {
+    if (runtimeId == protocol::kRecordedPlayerRuntimeId) return protocol::kRecordedPlayerUniqueId;
+    auto const& roster = mStreamer.entityRoster();
+    if (mNativeRosterRevision != roster.bindingRevision()) {
+        mNativeActorIds.clear();
+        for (auto const id : roster.spawnedEntityUniqueIds()) {
+            if (auto const runtime = roster.resolveRuntimeId(id)) mNativeActorIds.insert_or_assign(*runtime, id);
+        }
+        mNativeRosterRevision = roster.bindingRevision();
+    }
+    auto const it = mNativeActorIds.find(runtimeId);
+    if (it == mNativeActorIds.end()) return std::nullopt;
+    return it->second;
+}
+
+void GameRuntimeReplayBackend::forwardNativeEntityPacket(
+    uint16_t         packetId,
+    std::string_view payload,
+    bool             localPlayer
+) {
+    using namespace protocol::PacketIds;
+    auto* view = mNativePorts.entityView;
+    if (!view) return;
+    switch (packetId) {
+    case AddActor:
+    case AddItemActor:
+    case AddPainting:
+    case AddPlayer:
+    case RemoveActor:
+    case SetActorData:
+    case PlayerEquipment:
+    case MobArmorEquipment:
+    case UpdateAttributes:
+    case MobEffect:
+    case ActorEvent:
+        break;
+    default:
+        return;
+    }
+    if (mInSnapshot) {
+        mNativeSnapshotPackets.push_back({packetId, std::string(payload), localPlayer});
+        return;
+    }
+
+    std::optional<int64_t> actorId;
+    auto const&            codec = ports::packetCodec();
+    if (localPlayer) {
+        actorId = protocol::kRecordedPlayerUniqueId;
+    } else if (packetId == AddPlayer) {
+        if (auto header = codec.parseAddPlayerHeader(payload)) actorId = nativeActorId(header->runtimeId);
+    } else if (packetId == AddActor) {
+        if (auto header = codec.parseAddActorHeader(payload)) actorId = header->uniqueId;
+    } else if (packetId == AddItemActor || packetId == AddPainting) {
+        auto const ids = packetId == AddItemActor ? codec.parseAddItemActor(payload) : codec.parseAddPainting(payload);
+        if (ids) actorId = ids->uniqueId;
+    } else if (packetId == RemoveActor) {
+        actorId = codec.parseRemoveActorUniqueId(payload);
+    } else {
+        // All supported component packets start with an unsigned runtime ID, not a unique actor ID.
+        auto const runtimeId = format::ByteBuffer(payload).getUnsignedVarInt64();
+        if (runtimeId) actorId = nativeActorId(runtimeId.value());
+    }
+    if (actorId) view->updateEntityComponents(*actorId, packetId, payload);
 }
 
 std::optional<int32_t> GameRuntimeReplayBackend::persistentDimension(int32_t recordedId) const {
@@ -810,13 +976,14 @@ void GameRuntimeReplayBackend::applyLocalPlayerPayload(std::string_view payload)
         return;
     }
     if (mInSnapshot) mSnapshotLocalPlayerApplied = true;
-    mStreamer.pushExternalPacket(
+    auto const ticket = mStreamer.pushExternalPacket(
         protocol::PacketIds::AddPlayer,
         payload,
         /*isConfiguration=*/false,
         /*isLocalPlayer=*/true,
         mBulkSeekMode
     );
+    if (ticket && mNativePorts.entityView) forwardNativeEntityPacket(protocol::PacketIds::AddPlayer, payload, true);
 }
 
 void GameRuntimeReplayBackend::applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) {
@@ -1150,6 +1317,7 @@ void GameRuntimeReplayBackend::setBulkSeekMode(bool active) {
 }
 
 void GameRuntimeReplayBackend::discardQueuedDispatches() {
+    mNativeSnapshotPackets.clear();
     if (mNativePorts.chunkInjection) mNativePorts.chunkInjection->clearPendingInjectionQueues();
     clearPendingPersistentOps();
     mStreamer.clearPendingQueues();
@@ -1563,6 +1731,7 @@ DimensionEnsureOutcome GameRuntimeReplayBackend::ensureDimension(
 ) {
     auto const outcome = mDimensionCoordinator.ensure(dimensionId, pose, false, now, [this] {
         if (!mRuntime.capabilities().dimensionChange) return false;
+        resetNativeFollowPresentation();
         advanceEnvironmentGeneration();
         if (mRuntime.capabilities().screenPreview) (void)closeScreenPreview();
         discardQueuedDispatches();
@@ -1574,6 +1743,7 @@ DimensionEnsureOutcome GameRuntimeReplayBackend::ensureDimension(
     if (outcome == DimensionEnsureOutcome::Ready) {
         // The runtime may have completed the switch before ensure() observed the request.
         if (dimensionId >= 0 && mAcceptedDimensionId >= 0 && dimensionId != mAcceptedDimensionId) {
+            resetNativeFollowPresentation();
             if (mRuntime.capabilities().screenPreview) (void)closeScreenPreview();
             mStreamer.clearAcceptedNativeEntities();
             mEntityVisibility.invalidate();

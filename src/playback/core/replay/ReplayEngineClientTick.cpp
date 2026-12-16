@@ -108,6 +108,7 @@ bool ReplayEngine::beginClientTickSeek(
 
     if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
     if (noOpLanding) {
+        mSeekFinishCount.fetch_add(1, std::memory_order_release);
         mBackend.onSeekFinished(clampedTarget, resumeAfterNoOp);
         return true;
     }
@@ -178,6 +179,7 @@ void ReplayEngine::finishClientTickSeek() {
     }
 
     if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
+    mSeekFinishCount.fetch_add(1, std::memory_order_release);
     mBackend.onSeekFinished(landedTick, resumeAfterSeek);
     mBackend.syncPreviewAfterSeek();
 }
@@ -260,10 +262,16 @@ bool ReplayEngine::tryRedirectClientTickSeek(bool duringChunkInjection) {
 }
 
 void ReplayEngine::tickClientTick() {
-    std::lock_guard owner(mArchiveOwnerMutex);
-    if (!mActive.load(std::memory_order_acquire)) {
-        return;
+    {
+        std::lock_guard owner(mArchiveOwnerMutex);
+        if (!mActive.load(std::memory_order_acquire)) return;
+        tickClientTickOwned();
     }
+    // Publish after endClientTick, including paused ticks, mutation gates and seek landings.
+    evaluateCameraPresentation();
+}
+
+void ReplayEngine::tickClientTickOwned() {
     if (!mBackend.beginClientTick()) {
         return;
     }

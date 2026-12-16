@@ -1,31 +1,42 @@
 #pragma once
 
 #include "playback/ports/IReplaySession.h"
+#include "playback/replay/WindowsReplayHookBridge.h"
 
 #include <memory>
 
 namespace playback::core::replay {
+class GameRuntimeReplayBackend;
 class ReplayEngine;
-}
+} // namespace playback::core::replay
 
 namespace playback::exporting {
 class ReplayExportService;
 }
 
-namespace playback::platform::windows::replay {
-class WindowsReplayBackend;
+namespace playback::platform::windows {
+class WindowsGameRuntime;
 }
 
-namespace playback::platform::windows {
+namespace playback::platform::windows::replay {
 
-class WindowsReplaySessionAdapter final : public ports::IReplaySession {
+struct WindowsReplayContext;
+class WindowsNativeWorldLaunch;
+class WindowsNativeChunkInjection;
+class WindowsNativeEntityView;
+class WindowsNativeObserverCamera;
+
+class WindowsReplayHost final : public ports::IReplaySession, public playback::replay::IWindowsReplayHookBridge {
 public:
-    WindowsReplaySessionAdapter();
-    ~WindowsReplaySessionAdapter() override;
+    WindowsReplayHost();
+    ~WindowsReplayHost() override;
 
-    WindowsReplaySessionAdapter(WindowsReplaySessionAdapter const&)            = delete;
-    WindowsReplaySessionAdapter& operator=(WindowsReplaySessionAdapter const&) = delete;
+    WindowsReplayHost(WindowsReplayHost const&)            = delete;
+    WindowsReplayHost& operator=(WindowsReplayHost const&) = delete;
+    WindowsReplayHost(WindowsReplayHost&&)                 = delete;
+    WindowsReplayHost& operator=(WindowsReplayHost&&)      = delete;
 
+    // IReplaySession
     [[nodiscard]] ports::ReplaySessionCapabilities capabilities() const noexcept override;
     [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override;
 
@@ -150,10 +161,74 @@ public:
     void stopExternalAudioPreview() override;
     void saveLayoutPreferences() override;
 
+    // IWindowsReplayHookBridge: lifecycle / tick
+    void               onLevelStartJoin() override;
+    void               onLevelJoinCancelled() override;
+    void               onLevelJoined(Player&) override;
+    void               onLevelExit() override;
+    [[nodiscard]] bool matchesReplayLevel(Level const&) const override;
+    void               stop() override;
+    void               tick() override;
+    void               updateControlPlane() override;
+    void               tryFinalizeWorldCleanup() override;
+    [[nodiscard]] bool shouldSuppressServerSubTick(Level&) noexcept override;
+    [[nodiscard]] bool isIsolatingReplayWorld() const noexcept override;
+    [[nodiscard]] bool isReplayWorldCleanupPending() const noexcept override;
+
+    // Export / observer synchronization
+    void                             allowServerSubTicks(int count = 2) noexcept override;
+    [[nodiscard]] bool               hasPendingObserverServerSync() const noexcept override;
+    [[nodiscard]] IClientInstance*   getExportClientInstance() const noexcept override;
+    [[nodiscard]] std::optional<int> getObserverDimensionId() const noexcept override;
+
+    // Network / chunks / packs
+    [[nodiscard]] bool                                           isInjectingPacket(Packet const*) const override;
+    [[nodiscard]] std::shared_ptr<ResourcePacksInfoPacket const> getReplayResourcePacksInfo() const override;
+    [[nodiscard]] std::shared_ptr<ResourcePackStackPacket const> getReplayResourcePackStack() const override;
+    void                                                         applyRecordedBlockRegistry() override;
+    [[nodiscard]] bool                                           hasRecordedItemRegistry() const override;
+    [[nodiscard]] std::shared_ptr<ItemRegistryPacket const>      takeRecordedItemRegistry() override;
+    void               logRecordedItemRegistryApplied(ItemRegistryPacket const&) const override;
+    void               onLevelChunkHandled(ChunkPos const&, Dimension const&) override;
+    void               configureReplayDimension(DimensionArguments&) const override;
+    [[nodiscard]] bool isReplayWorldLevelId(std::string_view) const override;
+    [[nodiscard]] bool shouldIsolateChunkPackets() const override;
+    void               captureNetworkContext(LegacyClientNetworkHandler&) override;
+    [[nodiscard]] bool shouldSuppressNativeChunk(ChunkPos const&, DimensionType) const override;
+
+    // Render / camera / screen / pick
+    [[nodiscard]] Player*  getReplayPlayer() const noexcept override;
+    [[nodiscard]] uint64_t seekFinishCount() const noexcept override;
+    [[nodiscard]] bool     isFollowViewActive() const noexcept override;
+    [[nodiscard]] std::unique_ptr<visuals::ScopedReplayEntityPose>
+    createReplayEntityRenderScope(core::replay::ReplaySampleTime const&) override;
+    [[nodiscard]] std::optional<keyframe::CameraRenderState>
+         pinFollowObserverForRender(std::optional<core::replay::ReplaySampleTime> = std::nullopt) override;
+    void syncFollowedPlayerHud() override;
+    [[nodiscard]] bool isWaitingForScreenClose() const noexcept override;
+    void               setMinecraftScreenModel(std::shared_ptr<MinecraftScreenModel> const&) override;
+    void               updateObserverPreview() override;
+    [[nodiscard]] std::optional<std::array<int, 3>>
+    pickBlock(state::editing::model::Vec3 const&, state::editing::model::Vec3 const&, float) const override;
+    [[nodiscard]] uint64_t
+    requestBlockPick(state::editing::model::Vec3 const&, state::editing::model::Vec3 const&, float) override;
+    [[nodiscard]] ports::BlockPickResult pollBlockPickPort(uint64_t) const override;
+
 private:
-    std::unique_ptr<replay::WindowsReplayBackend>   mBackend;
-    std::unique_ptr<core::replay::ReplayEngine>     mEngine;
-    std::unique_ptr<exporting::ReplayExportService> mExportService;
+    void teardown();
+    void syncObserverRenderStateToContext();
+    void initExportService();
+
+    // Dependencies precede their consumers so teardown runs in reverse order.
+    std::unique_ptr<WindowsReplayContext>                   mContext;
+    std::unique_ptr<WindowsGameRuntime>                     mRuntime;
+    std::unique_ptr<WindowsNativeWorldLaunch>               mWorldLaunch;
+    std::unique_ptr<WindowsNativeChunkInjection>            mChunkInjection;
+    std::unique_ptr<WindowsNativeEntityView>                mEntityView;
+    std::unique_ptr<WindowsNativeObserverCamera>            mObserverCamera;
+    std::unique_ptr<core::replay::GameRuntimeReplayBackend> mBackend;
+    std::unique_ptr<core::replay::ReplayEngine>             mEngine;
+    std::unique_ptr<exporting::ReplayExportService>         mExportService;
 };
 
-} // namespace playback::platform::windows
+} // namespace playback::platform::windows::replay

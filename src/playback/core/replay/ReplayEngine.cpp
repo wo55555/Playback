@@ -823,6 +823,7 @@ bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
         syncAtomicsLocked();
         lock.unlock();
         if (clampedTick > 0 && !pending) {
+            mSeekFinishCount.fetch_add(1, std::memory_order_release);
             mBackend.onSeekFinished(landedTick, !paused);
             mBackend.syncPreviewAfterSeek();
         }
@@ -986,15 +987,19 @@ void ReplayEngine::finishFrameSeek(bool exportActive) {
         syncAtomicsLocked();
     }
     if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
+    mSeekFinishCount.fetch_add(1, std::memory_order_release);
     mBackend.onSeekFinished(landedTick, resumeAfterSeek);
     mBackend.syncPreviewAfterSeek();
 }
 
-void ReplayEngine::tickFrame(float dtSeconds) {
-    std::lock_guard owner(mArchiveOwnerMutex);
-    mBackend.tickWorldLifecycle(dtSeconds);
-    auto const ws = mBackend.worldState();
+uint64_t ReplayEngine::seekFinishCount() const noexcept { return mSeekFinishCount.load(std::memory_order_acquire); }
 
+ObserverRenderSnapshot ReplayEngine::observerRenderSnapshot() const {
+    std::lock_guard lock(mMutex);
+    return mObserverRenderSnapshot;
+}
+
+bool ReplayEngine::checkWorldLifecycleOwned(ports::ReplayWorldState const& ws) {
     bool const activeBeforeCheck = mActive.load(std::memory_order_acquire);
     bool const liveSession       = mLiveSessionAtomic.load(std::memory_order_acquire);
 
@@ -1004,6 +1009,7 @@ void ReplayEngine::tickFrame(float dtSeconds) {
         {
             std::lock_guard lock(mMutex);
             if (ws.failed) {
+                mObserverRenderSnapshot   = {};
                 bool const alreadyHandled = mFrameFailureHandled;
                 if (mExport.phase() != ReplayExportTimelinePhase::Inactive) {
                     mExportFailed = true;
@@ -1039,14 +1045,45 @@ void ReplayEngine::tickFrame(float dtSeconds) {
         if (firstFailure) mBackend.onSessionFailure("Replay world failed");
         if (ws.failed || worldDroppedToIdle) {
             publishCameraFeedback(mBackend, CameraMode::Interpolated, false, {});
-            return;
+            return false;
         }
     }
+    return true;
+}
 
-    if (!mActive.load(std::memory_order_acquire) || (!liveSession && !ws.ready)) {
+void ReplayEngine::updateControlPlane() {
+    std::lock_guard owner(mArchiveOwnerMutex);
+    // Launch, dimension polling and teardown must run even when there is no client tick.
+    mBackend.tickWorldLifecycle(0.0f);
+    auto const ws = mBackend.worldState();
+    if (!checkWorldLifecycleOwned(ws) || !mActive.load(std::memory_order_acquire)) return;
+    bool const waiting = mBackend.isWaitingForScreenClose();
+    {
+        std::lock_guard lock(mMutex);
+        mObserverRenderSnapshot.waitingForScreenClose = waiting;
+    }
+    if (!ws.ready || !ws.networkReady || ws.dimensionTransitionPending || waiting) return;
+    if (ws.readerBoundaryPending || mBackend.chunkInjectionHoldsReplay()) {
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+        if (mBackend.drainPendingInjection(deadline, isExportSeekRequested()) == ports::InjectionDrainStatus::Failed) {
+            failReplaySession("Chunk injection failed");
+        }
+    }
+}
+
+void ReplayEngine::tickFrame(float dtSeconds) {
+    std::lock_guard owner(mArchiveOwnerMutex);
+    mBackend.tickWorldLifecycle(dtSeconds);
+    auto const ws = mBackend.worldState();
+    if (!checkWorldLifecycleOwned(ws)) return;
+    bool const activeBeforeCheck = mActive.load(std::memory_order_acquire);
+    bool const liveSession       = mLiveSessionAtomic.load(std::memory_order_acquire);
+
+    if (!activeBeforeCheck || (!liveSession && !ws.ready)) {
         ReplayCameraController::FrameCameraOutput camOut{};
         {
             std::lock_guard lock(mMutex);
+            mObserverRenderSnapshot = {};
             camOut = mCamera.evaluateFrame(false, false, std::nullopt, std::nullopt, {}, ports::LivePose{});
         }
         if (camOut.clearOverride) {
@@ -1061,21 +1098,17 @@ void ReplayEngine::tickFrame(float dtSeconds) {
     ports::LivePose const livePose = readBackendLivePose(mBackend);
 
     // Seek and step run outside the lock. An export timeline never lets wall time move the playhead.
-    auto const caps          = mBackend.capabilities();
-    bool       exportActive  = false;
+    auto const caps         = mBackend.capabilities();
+    bool       exportActive = false;
     {
         std::lock_guard lock(mMutex);
         exportActive =
             mActive.load(std::memory_order_acquire) && mExport.phase() != ReplayExportTimelinePhase::Inactive;
     }
-    bool const                                seekDrainPending = mBackend.isSeekDrainPending();
-    bool                                      pauseSimulation  = false;
-    bool                                      pausedAtEnd      = false;
-    std::optional<bool>                       pauseNotify;
-    ReplayCameraController::FrameCameraOutput camOut{};
-    CameraMode                                effectiveMode     = CameraMode::Interpolated;
-    bool                                      followingRecorder = false;
-    ports::AudioListenerSample                listener{livePose.x, livePose.y, livePose.z, livePose.valid};
+    bool const          seekDrainPending = mBackend.isSeekDrainPending();
+    bool                pauseSimulation  = false;
+    bool                pausedAtEnd      = false;
+    std::optional<bool> pauseNotify;
     {
         std::unique_lock lock(mMutex);
         bool const       isArchiveReplay = mDispatch->isOpen();
@@ -1212,15 +1245,97 @@ void ReplayEngine::tickFrame(float dtSeconds) {
 
         syncAtomicsLocked();
         pauseNotify = takePauseNotificationLocked();
+    }
+    auto const camOut = evaluateCameraPresentation(livePose);
+    if (pauseSimulation || pausedAtEnd) {
+        mBackend.setSimulationPaused(true);
+    }
+    if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
 
+    if (!exportActive) {
+        if (camOut.clearOverride) {
+            mBackend.clearCameraOverride();
+        }
+        if (camOut.setThirdPerson) {
+            mBackend.setThirdPerson(camOut.thirdPersonValue);
+        }
+        if (camOut.applyOverride) {
+            mBackend.setObserverPose(
+                keyframe::CameraRenderState{camOut.x, camOut.y, camOut.z, camOut.yaw, camOut.pitch, 0.0f, camOut.fov}
+            );
+        }
+    }
+    if (!caps.usesClientTickLoop) mBackend.afterReplayTickAdvanced(false);
+    audio::preview::update(isActive(), isPaused(), isSeekPending(), isExportActive());
+}
+
+void ReplayEngine::evaluateCameraPresentation() {
+    std::lock_guard owner(mArchiveOwnerMutex);
+    if (!isReplayWorldReady()) {
+        bool const      waiting = mBackend.isWaitingForScreenClose();
+        std::lock_guard lock(mMutex);
+        mObserverRenderSnapshot                       = {};
+        mObserverRenderSnapshot.waitingForScreenClose = waiting;
+        return;
+    }
+    evaluateCameraPresentation(readBackendLivePose(mBackend));
+}
+
+ReplayCameraController::FrameCameraOutput ReplayEngine::evaluateCameraPresentation(ports::LivePose const& livePose) {
+    auto const             caps = mBackend.capabilities();
+    ObserverRenderSnapshot render;
+    render.bindingRevision       = entityBindingRevision();
+    render.waitingForScreenClose = mBackend.isWaitingForScreenClose();
+    ReplayCameraController::FrameCameraOutput camOut{};
+    CameraMode                                effectiveMode = CameraMode::Interpolated;
+    ports::AudioListenerSample                listener{livePose.x, livePose.y, livePose.z, livePose.valid};
+    auto const                                partial = caps.usesClientTickLoop ? previewPartialTick() : 0.0f;
+    bool const nativeFollow = caps.ownsNativeObserverCamera && mBackend.isNativeFollowingRecordedPlayer();
+    bool const nativeThird  = nativeFollow && mBackend.isNativeFollowThirdPerson();
+    auto const nativeChoice = nativeFollow ? mBackend.nativeUserSubjectChoice() : std::string{};
+    {
+        std::unique_lock lock(mMutex);
+        auto const       camSampleTime = caps.usesClientTickLoop
+                                           ? ReplayPlaybackClock::cameraSample(mPreviewPlayheadTick, partial)
+                                           : mClock.cameraRenderSampleTime(true);
+        auto const       entityTime    = caps.usesClientTickLoop
+                                           ? ReplayPlaybackClock::entitySample(mClock.appliedTick(), partial)
+                                           : mClock.entityRenderSampleTime(true);
+        auto             sampleEye     = [&](ReplaySampleTime const& time, std::string const& choice) {
+            if (!caps.ownsNativeEntityRoster) return sampleEntityAnchorLocked(time, choice);
+            lock.unlock();
+            auto eye = mBackend.sampleNativeEntityAnchor(time, choice);
+            lock.lock();
+            return eye;
+        };
+        auto resolveFollow = [&](std::string const& choice) {
+            if (caps.ownsNativeEntityRoster) {
+                lock.unlock();
+                render.effectiveSubjectId = mBackend.resolveNativeSubjectRawId(choice);
+                lock.lock();
+            } else {
+                // Only the owned dispatch knows whether the empty recorder choice is bound.
+                render.effectiveSubjectId = mDispatch->resolveSubjectRawId(choice);
+            }
+            render.followingRecorder = choice.empty() || render.effectiveSubjectId == protocol::kRecordedPlayerUniqueId;
+            if (entityTime) render.eyeAnchor = sampleEye(*entityTime, choice);
+        };
+        if (caps.ownsNativeObserverCamera) {
+            if (nativeFollow) mCamera.setSubjectChoice(nativeChoice);
+            mCamera.setFollowRecordedPlayer(nativeFollow);
+            mCamera.setFollowThirdPerson(nativeThird);
+        }
+        bool const exportActive = mExport.phase() != ReplayExportTimelinePhase::Inactive;
         if (exportActive) {
-            effectiveMode     = mExport.shotMode();
-            followingRecorder = exportFollowsRecorderLocked();
+            effectiveMode          = mExport.shotMode();
+            render.evaluatedCamera = mExport.cameraViewpoint();
+            if (effectiveMode != CameraMode::Interpolated) {
+                resolveFollow(mExport.shotSubject().value_or(mCamera.effectiveSubjectChoice()));
+            }
             if (auto const& pose = mExport.cameraViewpoint()) {
                 listener = {pose->x, pose->y, pose->z, true};
             }
         } else {
-            auto const                                camSampleTime = mClock.cameraRenderSampleTime(true);
             ReplayCameraController::PreSampledPreview preSampledPreview{};
             std::string                               previewSubject;
             if (mCamera.wantsPreviewTimelineSample() && camSampleTime.has_value()) {
@@ -1242,29 +1357,23 @@ void ReplayEngine::tickFrame(float dtSeconds) {
 
             bool const manualFollow    = mCamera.isFollowingRecordedPlayer();
             auto const effectiveChoice = manualFollow ? mCamera.effectiveSubjectChoice() : std::move(previewSubject);
-            std::optional<keyframe::CameraRenderState> followedAnchor;
             if (manualFollow) {
                 effectiveMode = mCamera.isFollowThirdPerson() ? CameraMode::ThirdPerson : CameraMode::FirstPerson;
-                // Null at applied tick 0 is the PC trail (history has no previous tick), not a missing sample.
-                if (auto const entSampleTime = mClock.entityRenderSampleTime(true)) {
-                    followedAnchor = sampleEntityAnchorLocked(*entSampleTime, effectiveChoice);
-                }
             } else if (!mCamera.wantsPreviewTimelineSample()) {
                 effectiveMode = CameraMode::Interpolated;
             }
-            std::optional<int64_t> resolvedSubjectId;
             if (effectiveMode != CameraMode::Interpolated) {
-                resolvedSubjectId = mDispatch->resolveSubjectRawId(effectiveChoice);
-                followingRecorder = effectiveChoice.empty() || resolvedSubjectId == protocol::kRecordedPlayerUniqueId;
+                resolveFollow(effectiveChoice);
             }
 
             camOut = mCamera.evaluateFrame(
                 true,
-                isLive,
+                mLiveSession,
                 camSampleTime,
-                followedAnchor,
-                [this](ReplaySampleTime const& time, std::string const& choice) {
-                    return sampleEntityAnchorLocked(time, choice);
+                render.eyeAnchor,
+                [&sampleEye, &render](ReplaySampleTime const& time, std::string const& choice) {
+                    render.eyeAnchor = sampleEye(time, choice);
+                    return render.eyeAnchor;
                 },
                 livePose,
                 preSampledPreview,
@@ -1274,33 +1383,32 @@ void ReplayEngine::tickFrame(float dtSeconds) {
                     lock.lock();
                     return clipped;
                 },
-                resolvedSubjectId
+                render.effectiveSubjectId
             );
-            if (camOut.applyOverride) listener = {camOut.x, camOut.y, camOut.z, true};
+            if (camOut.applyOverride) {
+                listener               = {camOut.x, camOut.y, camOut.z, true};
+                render.evaluatedCamera = keyframe::CameraRenderState{
+                    camOut.x,
+                    camOut.y,
+                    camOut.z,
+                    camOut.yaw,
+                    camOut.pitch,
+                    0.0f,
+                    camOut.fov
+                };
+            }
+            if (mPendingObserverPark && effectiveMode == CameraMode::Interpolated) {
+                render.parkPending     = true;
+                render.evaluatedCamera = mPendingObserverPark;
+                if (!render.waitingForScreenClose) mPendingObserverPark.reset();
+            }
         }
+        render.followViewActive = effectiveMode != CameraMode::Interpolated;
+        render.thirdPerson      = effectiveMode == CameraMode::ThirdPerson;
+        mObserverRenderSnapshot = render;
     }
-
-    publishCameraFeedback(mBackend, effectiveMode, followingRecorder, listener);
-    if (pauseSimulation || pausedAtEnd) {
-        mBackend.setSimulationPaused(true);
-    }
-    if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
-
-    if (!exportActive) {
-        if (camOut.clearOverride) {
-            mBackend.clearCameraOverride();
-        }
-        if (camOut.setThirdPerson) {
-            mBackend.setThirdPerson(camOut.thirdPersonValue);
-        }
-        if (camOut.applyOverride) {
-            mBackend.setObserverPose(
-                keyframe::CameraRenderState{camOut.x, camOut.y, camOut.z, camOut.yaw, camOut.pitch, 0.0f, camOut.fov}
-            );
-        }
-    }
-    if (!caps.usesClientTickLoop) mBackend.afterReplayTickAdvanced(false);
-    audio::preview::update(isActive(), isPaused(), isSeekPending(), isExportActive());
+    publishCameraFeedback(mBackend, effectiveMode, render.followingRecorder, listener);
+    return camOut;
 }
 
 void ReplayEngine::setFullscreenNativeControl(bool enabled, bool suppressTimelinePreview) noexcept {
@@ -1780,12 +1888,11 @@ void ReplayEngine::resetThirdPersonOrbit() {
 }
 
 void ReplayEngine::requestParkObserver(keyframe::CameraRenderState const& pose) {
-    if (mBackend.capabilities().ownsNativeObserverCamera) {
-        mBackend.requestNativeParkObserver(pose);
-        return;
-    }
+    bool const native = mBackend.capabilities().ownsNativeObserverCamera;
+    if (native) mBackend.requestNativeParkObserver(pose);
     std::lock_guard lock(mMutex);
-    mCamera.parkObserver(pose);
+    if (!native) mCamera.parkObserver(pose);
+    mPendingObserverPark = pose;
 }
 
 void ReplayEngine::requestTeleportToRecordedPlayer() {
@@ -2063,13 +2170,7 @@ std::optional<keyframe::CameraRenderState> ReplayEngine::currentCameraViewpoint(
     if (mBackend.capabilities().ownsNativeObserverCamera) {
         return mBackend.nativeCurrentCameraViewpoint();
     }
-    // A backend-only engine has no free-camera controller of its own, so the backend capture is the viewpoint.
-    // PC export never asks this: it reads the renderer camera first (OfflineRenderPlatformPort.cpp:33,
-    // OfflineRenderBoundary.cpp:104) and only falls back here, and WindowsReplaySessionAdapter answers from
-    // ReplaySession (WindowsReplaySessionAdapter.cpp:422), which reads the replay player actor
-    // (ReplaySession.cpp:1040). The runtime engine is the Android path. Its backend capture is the live local
-    // player (GameRuntimeReplayBackend.cpp:376), which a scrub parks on a keyframe, so the observer viewpoint
-    // is the controller free-camera pose instead. That is the pose the editor free camera shows.
+    // The live actor can be parked on a keyframe while the editor displays the controller's free camera.
     if (!mBackend.capabilities().usesFreeCameraViewpoint) {
         if (!isReadyForExport()) return std::nullopt;
         auto const captured = mBackend.captureClientCamera();
@@ -2417,6 +2518,8 @@ void ReplayEngine::clearSessionStateLocked() noexcept {
     mClientTickWorldReadyNotified = false;
     mPreviewPlayheadTickAtomic.store(0, std::memory_order_release);
     mFullscreenNativeControl = false;
+    mObserverRenderSnapshot  = {};
+    mPendingObserverPark.reset();
     mCamera.reset();
     syncAtomicsLocked();
 }

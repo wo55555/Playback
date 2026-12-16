@@ -10,9 +10,9 @@
 #include "playback/platform/windows/WindowsNativePacketCodec.h"
 #include "playback/platform/windows/WindowsPlatformHost.h"
 #include "playback/platform/windows/WindowsProcessIdentity.h"
-#include "playback/platform/windows/WindowsReplaySessionAdapter.h"
 #include "playback/platform/windows/WindowsWaveOutAudioOutput.h"
 #include "playback/platform/windows/recording/WindowsRecordingHost.h"
+#include "playback/platform/windows/replay/WindowsReplayHost.h"
 #include "playback/state/EditorLayoutStore.h"
 
 #include <memory>
@@ -33,7 +33,7 @@ PlatformBundle createPlatformBundle(Playback& owner) {
     bundle.packetCodec         = std::make_unique<windows::WindowsNativePacketCodec>();
     bundle.recordingHost       = std::make_unique<windows::recording::WindowsRecordingHost>();
     bundle.createReplaySession = []() -> std::unique_ptr<ports::IReplaySession> {
-        return std::make_unique<windows::WindowsReplaySessionAdapter>();
+        return std::make_unique<windows::replay::WindowsReplayHost>();
     };
     return bundle;
 }

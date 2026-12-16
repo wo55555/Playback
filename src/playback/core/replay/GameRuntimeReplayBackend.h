@@ -22,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -39,12 +40,12 @@ public:
     GameRuntimeReplayBackend(GameRuntimeReplayBackend&&)                 = delete;
     GameRuntimeReplayBackend& operator=(GameRuntimeReplayBackend&&)      = delete;
 
-    void                                                  setNativePorts(ports::NativeReplayPorts ports) noexcept;
+    void                               setNativePorts(ports::NativeReplayPorts ports) noexcept;
     [[nodiscard]] ports::IWorldPicker* worldPicker() const noexcept { return mNativePorts.observerCamera; }
-    void                                                  setTargetGameVersion(std::string_view version) override;
-    void                                                  resetWorldLifecycle() override;
-    void                                                  setPacketCaptureEnabled(bool enabled) override;
-    [[nodiscard]] ports::LivePose                         readLivePose() const override;
+    void                               setTargetGameVersion(std::string_view version) override;
+    void                               resetWorldLifecycle() override;
+    void                               setPacketCaptureEnabled(bool enabled) override;
+    [[nodiscard]] ports::LivePose      readLivePose() const override;
     [[nodiscard]] std::vector<ports::WorldEntitySnapshot> queryWorldEntities() const override;
     [[nodiscard]] uint64_t                                entityBindingRevision() const override;
     void setAudioListenerSample(ports::AudioListenerSample const& sample) override;
@@ -53,6 +54,14 @@ public:
     void clearCameraOverride() override;
     void setThirdPerson(bool enabled) override;
     void setHudHidden(bool hidden) override;
+    void syncNativeFollowPresentation(
+        std::optional<int64_t> subjectId,
+        bool                   followActive,
+        bool                   followingRecorder,
+        bool                   thirdPerson
+    );
+    [[nodiscard]] std::optional<keyframe::CameraRenderState>
+    sampleNativeEntityAnchorFallback(core::replay::ReplaySampleTime const& time, int64_t actorId) const;
 
     [[nodiscard]] ports::IGameRuntime&                    runtime() noexcept;
     [[nodiscard]] ports::IGameRuntime const&              runtime() const noexcept;
@@ -93,26 +102,26 @@ public:
 
     // Packet & camera dispatch
     [[nodiscard]] ports::SnapshotPrepareResult
-                       prepareSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) override;
-    void               beginSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) override;
-    void               endSnapshot(int32_t chunkIndex) override;
-    void               applyConfigurationPacket(uint16_t packetId, std::string_view payload) override;
-    void               applyGamePacket(uint16_t packetId, std::string_view payload) override;
-    void               applyPersistentChunk(std::string_view payload) override;
-    void               applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch) override;
-    void               applyPersistentBlockUpdate(format::PersistentBlockUpdateEntry const& entry) override;
-    void               applyPersistentItemUpdate(format::PersistentItemUpdateEntry const& entry) override;
-    void               beginDimensionChange(int32_t dimensionId) override;
-    void               applyLocalPlayerPayload(std::string_view payload) override;
-    void               applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) override;
-    void               onLocalViewSamples(std::span<ports::ReplayLocalViewSample const> samples) override;
-    void               onLocalCameraOffset(ports::ReplayCameraOffsetEvent const& event) override;
-    void               onPlaybackSpeedChanged(float speed) override;
-    void               publishCompatSnapshot() const override;
-    void               onExportCompatCameraChanged(
-                      state::editing::model::CameraKeyframeMode mode,
-                      std::optional<std::string_view>           subject
-                  ) override;
+         prepareSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) override;
+    void beginSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) override;
+    void endSnapshot(int32_t chunkIndex) override;
+    void applyConfigurationPacket(uint16_t packetId, std::string_view payload) override;
+    void applyGamePacket(uint16_t packetId, std::string_view payload) override;
+    void applyPersistentChunk(std::string_view payload) override;
+    void applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch) override;
+    void applyPersistentBlockUpdate(format::PersistentBlockUpdateEntry const& entry) override;
+    void applyPersistentItemUpdate(format::PersistentItemUpdateEntry const& entry) override;
+    void beginDimensionChange(int32_t dimensionId) override;
+    void applyLocalPlayerPayload(std::string_view payload) override;
+    void applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) override;
+    void onLocalViewSamples(std::span<ports::ReplayLocalViewSample const> samples) override;
+    void onLocalCameraOffset(ports::ReplayCameraOffsetEvent const& event) override;
+    void onPlaybackSpeedChanged(float speed) override;
+    void publishCompatSnapshot() const override;
+    void onExportCompatCameraChanged(
+        state::editing::model::CameraKeyframeMode mode,
+        std::optional<std::string_view>           subject
+    ) override;
     [[nodiscard]] bool shouldDispatchMemorySounds() const noexcept override;
     void               onMemorySound(ports::ReplayMemorySoundEvent const& event) override;
     void               onModData(ports::ReplayModRecordEvent const& event) override;
@@ -125,20 +134,20 @@ public:
     [[nodiscard]] bool canRedirectSeekInPlace(int newTargetTick, bool duringChunkInjection) const override;
     [[nodiscard]] bool onSeekWindowEntered(int currentTick, int targetTick, bool exportSeek) override;
     [[nodiscard]] bool flushSeekLandingChunks() override;
-    void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt) override;
+    void               enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt) override;
     [[nodiscard]] bool beginClientTick() override;
-    void endClientTick(bool freezeLevel) override;
+    void               endClientTick(bool freezeLevel) override;
     void               onWorldReady() override;
     [[nodiscard]] ports::InjectionDrainStatus
     drainPendingInjection(std::optional<std::chrono::steady_clock::time_point> deadline, bool isExportSeek) override;
     [[nodiscard]] bool chunkInjectionHoldsReplay() const noexcept override;
     void               holdItemUseBetweenTicks() override;
     void               beforePreviewTickAdvance(int nextTick) override;
-    void setTimeOfDayOverride(std::optional<double> ticks) override;
-    void setWeatherOverride(ReplayWeatherMode mode) override;
-    void setSolidSky(bool enabled, uint32_t color) override;
-    void setBulkSeekMode(bool active) override;
-    void clearPendingDispatches() override;
+    void               setTimeOfDayOverride(std::optional<double> ticks) override;
+    void               setWeatherOverride(ReplayWeatherMode mode) override;
+    void               setSolidSky(bool enabled, uint32_t color) override;
+    void               setBulkSeekMode(bool active) override;
+    void               clearPendingDispatches() override;
     [[nodiscard]] bool isSeekDrainPending() const noexcept override;
     [[nodiscard]] bool shouldInterruptCurrentTick() const noexcept override;
     void               onSessionFailure(std::string_view reason) override;
@@ -169,6 +178,23 @@ public:
     void invalidateEntityVisibility() noexcept override;
 
 private:
+    struct NativeFollowPresentation {
+        std::optional<int64_t> subjectId;
+        bool                   followActive;
+        bool                   followingRecorder;
+        bool                   thirdPerson;
+
+        bool operator==(NativeFollowPresentation const&) const = default;
+    };
+    struct NativeEntityPacket {
+        uint16_t    packetId;
+        std::string payload;
+        bool        localPlayer;
+    };
+    void resetNativeFollowPresentation();
+    void forwardNativeEntityPacket(uint16_t packetId, std::string_view payload, bool localPlayer = false);
+    [[nodiscard]] std::optional<int64_t> nativeActorId(uint64_t runtimeId);
+
     [[nodiscard]] bool     hasJoinedReplayWorld() const noexcept;
     void                   consumeChunkReceipts();
     DimensionEnsureOutcome ensureDimension(
@@ -188,8 +214,8 @@ private:
     };
 
     [[nodiscard]] std::optional<int32_t> persistentDimension(int32_t recordedId = -1) const;
-    void clearPendingPersistentOps();
-    void flushPendingPersistentOps();
+    void                                 clearPendingPersistentOps();
+    void                                 flushPendingPersistentOps();
     void                                 discardQueuedDispatches();
     void                                 resetSeekState();
     void                                 finishSeekDrainIfSettled();
@@ -255,32 +281,36 @@ private:
         ports::IGameRuntime& mRuntime;
     };
 
-    ports::IGameRuntime&        mRuntime;
-    ports::NativeReplayPorts    mNativePorts{};
-    std::vector<format::SerializedPacket> mNativeConfigPackets;
-    uint32_t                              mFailedNativeChunks{0};
-    int32_t                               mTotalTicks{0};
-    float                                 mPlaybackSpeed{1.0f};
-    bool                                  mHudHidden{false};
-    GameRuntimeWorldEnvironment mWorldEnvironment{mRuntime};
-    WorldEnvironmentApplier     mEnvironment{mWorldEnvironment};
-    ReplayWorldLifecycle        mLifecycle;
-    std::string                 mExpectedWorldName;
-    ReplayPacketStreamer        mStreamer;
-    ReplayDimensionCoordinator  mDimensionCoordinator;
-    ReplayScoreboardTracker     mScoreboardTracker;
-    EntityVisibilityDiff        mEntityVisibility;
-    bool                        mBulkSeekMode{false};
-    bool                        mIsPaused{false};
-    int                         mSeekTargetTick{-1};
-    bool                        mSeekIsExport{false};
-    bool                        mSeekParticlesCleared{false};
-    bool                        mSeekParticlesStale{false};
-    std::optional<int>          mLastAgedSeekTick;
-    bool                        mExportTimelineActive{false};
-    bool                        mLevelSimFrozen{false};
-    std::atomic<bool>           mSeekDrainActive{false};
-    int32_t                     mCurrentTick{0};
+    ports::IGameRuntime&                    mRuntime;
+    ports::NativeReplayPorts                mNativePorts{};
+    std::optional<NativeFollowPresentation> mNativeFollow;
+    std::vector<NativeEntityPacket>         mNativeSnapshotPackets;
+    std::unordered_map<uint64_t, int64_t>   mNativeActorIds;
+    uint64_t                                mNativeRosterRevision{0};
+    std::vector<format::SerializedPacket>   mNativeConfigPackets;
+    uint32_t                                mFailedNativeChunks{0};
+    int32_t                                 mTotalTicks{0};
+    float                                   mPlaybackSpeed{1.0f};
+    bool                                    mHudHidden{false};
+    GameRuntimeWorldEnvironment             mWorldEnvironment{mRuntime};
+    WorldEnvironmentApplier                 mEnvironment{mWorldEnvironment};
+    ReplayWorldLifecycle                    mLifecycle;
+    std::string                             mExpectedWorldName;
+    ReplayPacketStreamer                    mStreamer;
+    ReplayDimensionCoordinator              mDimensionCoordinator;
+    ReplayScoreboardTracker                 mScoreboardTracker;
+    EntityVisibilityDiff                    mEntityVisibility;
+    bool                                    mBulkSeekMode{false};
+    bool                                    mIsPaused{false};
+    int                                     mSeekTargetTick{-1};
+    bool                                    mSeekIsExport{false};
+    bool                                    mSeekParticlesCleared{false};
+    bool                                    mSeekParticlesStale{false};
+    std::optional<int>                      mLastAgedSeekTick;
+    bool                                    mExportTimelineActive{false};
+    bool                                    mLevelSimFrozen{false};
+    std::atomic<bool>                       mSeekDrainActive{false};
+    int32_t                                 mCurrentTick{0};
 
     bool                                         mIncludeClientBiomeUpdate{false};
     bool                                         mCrossVersionMode{false};
@@ -312,7 +342,7 @@ private:
     bool                                                 mSessionFailed{false};
     std::optional<std::chrono::steady_clock::time_point> mDimensionPollTime;
     // True between beginSnapshot and endSnapshot. GameRulesChanged daylight rules are swallowed then.
-    bool mInSnapshot{false};
+    bool                  mInSnapshot{false};
     bool                  mSnapshotLocalPlayerApplied{false};
     std::atomic<uint32_t> mDroppedLocalPlayerPackets{0};
     // StartGame records no time, so evaluate cannot publish the locked-cycle stop. This one-shot
