@@ -29,6 +29,8 @@ public:
     [[nodiscard]] ports::EncodedPersistentChunkPackets
     encodePersistentChunkPackets(core::format::PersistentChunkColumn const&) const override;
     [[nodiscard]] std::optional<int32_t> extractPacketDimension(uint16_t, std::string_view) const noexcept override;
+    [[nodiscard]] std::optional<ports::ChangeDimensionTarget>
+    parseChangeDimension(std::string_view payload) const noexcept override;
     [[nodiscard]] std::optional<ports::SetTimePacketView> parseSetTime(std::string_view) const noexcept override;
     [[nodiscard]] std::optional<ports::LevelEventPacketView> parseLevelEvent(std::string_view) const noexcept override;
     [[nodiscard]] std::optional<ports::GameRulesChangedPacketView>

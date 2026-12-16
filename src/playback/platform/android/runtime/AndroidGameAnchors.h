@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -42,6 +43,7 @@ struct AndroidGameAnchors {
     uintptr_t   vtableItemStackBase   = 0;
     uintptr_t   vtableTheEndDimension = 0;
     uintptr_t   vtableLocalPlayer     = 0;
+    uintptr_t   vtableServerPlayer    = 0;
     uintptr_t   vtablePlayer          = 0;
     uintptr_t   vtableActor           = 0;
     uintptr_t   vtableSceneStack      = 0;
@@ -72,6 +74,7 @@ struct AndroidGameAnchors {
     int blockSourceSlotCount     = 0;
     int theEndDimensionSlotCount = 0;
     int lpSlotCount              = 0;
+    int serverPlayerSlotCount    = 0;
     int playerSlotCount          = 0;
     int actorSlotCount           = 0;
     int sceneStackSlotCount      = 0;
@@ -277,12 +280,23 @@ struct AndroidGameAnchors {
     int       theEndDimensionTickSlot       = -1;
     uintptr_t theEndDimensionTickVa         = 0;
     int32_t   theEndDimensionDragonFightOff = -1;
-    // ClientLevel::getDimension(DimensionType) -> WeakRef<Dimension>. Prefers ClientLevel vtable
-    // slot 7 (pure lookup, avoiding getOrCreateDimension at slot 6) and falls back to slot 6 only
-    // if slot 7 does not match the 4-insn prefix
+    // ClientLevel::getDimension(DimensionType) -> WeakRef<Dimension>. Prefer the second of the
+    // adjacent create/lookup thunks matching the 4-insn prefix
     // `ldr x9,[x0,#imm]; and x1,x1,#imm; ldr x0,[x9,#imm]; b <shared>`. Optional.
     int       clientLevelGetDimensionSlot = -1;
     uintptr_t clientLevelGetDimensionVa   = 0;
+    // Optional server dimension request chain and paged component layouts.
+    int       serverLevelGetOrCreateDimensionSlot   = -1;
+    uintptr_t serverLevelGetOrCreateDimensionVa     = 0;
+    int       serverLevelGetPlayerByUuidSlot        = -1;
+    uintptr_t serverLevelGetPlayerByUuidVa          = 0;
+    int       serverPlayerChangeDimensionSlot       = -1;
+    uintptr_t serverPlayerChangeDimensionVa         = 0;
+    int       levelRequestPlayerChangeDimensionSlot = -1;
+    uintptr_t levelRequestPlayerChangeDimensionVa   = 0;
+    int32_t   dimensionWaitComponentStride          = -1;
+    int32_t   userEntityIdComponentStride           = -1;
+    int32_t   userEntityIdUuidOff                   = -1;
     // Dimension::mWeather and the Weather rain/lightning targets. The pointer is the `str` written
     // immediately after the `bl` to the Weather constructor in the Dimension constructor (the
     // constructor VA comes from that `bl`, never from a store inside the constructor); the targets
@@ -568,6 +582,17 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool        hasWorldTimeHooks() const noexcept;
     [[nodiscard]] bool        hasLevelSimPauseHooks() const noexcept;
     [[nodiscard]] bool        hasLocalDimensionHooks() const noexcept;
+    [[nodiscard]] bool        hasDimensionTeleportHooks() const noexcept;
+    [[nodiscard]] bool        hasDimensionAckHooks() const noexcept;
+    // Call on the server thread with a live level and player. Returns whether the request was dispatched.
+    [[nodiscard]] bool requestPlayerChangeDimension(
+        void*                level,
+        void*                player,
+        int32_t              fromDim,
+        int32_t              toDim,
+        std::array<float, 3> fromPos,
+        std::array<float, 3> toPos
+    ) const;
     [[nodiscard]] bool        hasDimensionTransitionScreenHooks() const noexcept;
     [[nodiscard]] bool        hasSeekFreezeHooks() const noexcept;
     [[nodiscard]] bool        hasScreenPreviewHooks() const noexcept;

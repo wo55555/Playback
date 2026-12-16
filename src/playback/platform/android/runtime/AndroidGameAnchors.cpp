@@ -1,4 +1,5 @@
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
+#include "playback/platform/android/runtime/EntityComponentProbe.h"
 
 #include "playback/ports/PlatformHost.h"
 
@@ -3570,6 +3571,211 @@ std::vector<uintptr_t> directCalls(RuntimeImage const& img, uintptr_t fn, bool i
     return calls;
 }
 
+// Follow the dense table load into the indexed group load. The field displacement is immaterial.
+int componentStride(RuntimeImage const& img, uintptr_t hash) {
+    auto const [size, p, n] = img.getFuncInsns(hash, 96);
+    for (size_t i = 1; i < n; ++i) {
+        if (p[i] == kInsnRet || arm64decode::isBl(p[i])) break;
+        if ((p[i] & 0xFFFFFC00u) != 0x92401800u && (p[i] & 0xFFFFFC00u) != 0x12001800u) continue;
+        unsigned const           index = p[i] & 31u;
+        unsigned                 group = 32;
+        std::array<uint32_t, 32> factors{};
+        std::array<int64_t, 32>  scales{};
+        for (size_t j = i > 12 ? i - 12 : 0; j < std::min(n, i + 10); ++j) {
+            uint32_t const w  = p[j];
+            unsigned const rd = w & 31u, rn = (w >> 5) & 31u, rm = (w >> 16) & 31u;
+            if ((w & 0x7FE00000u) == 0x52800000u) factors[rd] = (w >> 5) & 0xFFFFu;
+            if ((w & 0x7FE00000u) == 0x72A00000u) factors[rd] = (factors[rd] & 0xFFFFu) | ((w << 11) & 0xFFFF0000u);
+            if ((w & 0xFFE0FC00u) == 0xF8606800u) {
+                for (size_t k = j; k > 0 && j - k < 8;) {
+                    auto const ld = decLdrXUimm(p[--k]);
+                    if (ld && ld->rt == rn) {
+                        group = rd;
+                        break;
+                    }
+                }
+            }
+            if (j == i) scales[index] = 1;
+            if (j <= i) continue;
+            if (w == kInsnRet || arm64decode::isBl(w)) break;
+            // Track index coefficients through LSL and shifted ADD/SUB (including negative intermediates).
+            unsigned const shift = (w >> 10) & 63u;
+            if ((w & 0x7FE00000u) == 0x53000000u || (w & 0xFFC00000u) == 0xD3400000u) {
+                unsigned const bits = w >> 31 ? 64 : 32;
+                unsigned const left = bits - 1 - shift;
+                if (left < 31 && ((w >> 16) & 63u) == left + 1) {
+                    auto const scale = scales[rn] * (int64_t{1} << left);
+                    scales[rd]       = scale >= INT32_MIN && scale <= INT32_MAX ? scale : 0;
+                }
+            }
+            if ((w & 0x3FE00000u) == 0x0B000000u && shift < 31) {
+                int64_t const sign  = (w & 0x40000000u) ? -1 : 1;
+                auto const    scale = scales[rn] + scales[rm] * (sign * (int64_t{1} << shift));
+                if (rn == group && scale > 0 && scale <= INT32_MAX) return static_cast<int>(scale);
+                scales[rd] = scale >= INT32_MIN && scale <= INT32_MAX ? scale : 0;
+            }
+            // MADD/MUL, UMADDL/UMULL and SMADDL/SMULL. The factor may precede the index mask.
+            unsigned const addend = (w >> 10) & 31u;
+            if (group == 32 || (w & 0x7F008000u) != 0x1B000000u || (addend != group && addend != 31)) continue;
+            unsigned const factor = rn == index ? factors[rm] : rm == index ? factors[rn] : 0;
+            if (factor && factor <= INT32_MAX) return static_cast<int>(factor);
+        }
+    }
+    return -1;
+}
+
+// The UUID is returned by value in x0:x1.
+int uuidGetterOffset(RuntimeImage const& img, uintptr_t target) {
+    auto const [q, count] = img.getInsns(img.resolveVeneer(target), 3);
+    if (count != 3 || q[2] != kInsnRet) return -1;
+    auto const pair = decLdpXSigned(q[0]);
+    auto const move = decMovXReg(q[1]);
+    return pair && pair->rn == 0 && pair->rt2 == 1 && move && move->dst == 0 && move->src == pair->rt1 ? pair->off : -1;
+}
+
+bool uuidPredicate(RuntimeImage const& img, uintptr_t fn, std::set<int>& offsets) {
+    auto const [size, p, n] = img.getFuncInsns(fn, 160);
+    int  off                = -1;
+    bool found              = false;
+    for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+        // The inlined getter loads a full UUID into one of the two CMEQ .2d operands.
+        if (i + 1 < n && (p[i + 1] & 0xFFE0FC00u) == 0x6EE08C00u) {
+            auto load = decLdrQUimm(p[i]);
+            if ((p[i] & 0xFFE00C00u) == 0x3CC00000u) {
+                load = MemOp{
+                    static_cast<uint8_t>(p[i] & 31u),
+                    static_cast<uint8_t>((p[i] >> 5) & 31u),
+                    static_cast<int32_t>(signExt((p[i] >> 12) & 0x1FFu, 9))
+                };
+            }
+            if (load && load->rn != 31 && load->off >= 0
+                && (load->rt == ((p[i + 1] >> 5) & 31u) || load->rt == ((p[i + 1] >> 16) & 31u))) {
+                offsets.insert(load->off);
+                found = true;
+            }
+        }
+        if (auto b = decBBl(p[i], fn + 4 * i); b && b->isBl) off = uuidGetterOffset(img, b->target);
+        if (off < 0 || i + 3 >= n || !decLdpXSigned(p[i]) || (p[i + 1] & 0xFFE0FC1Fu) != 0xEB00001Fu
+            || (p[i + 2] & 0xFFE0FC1Fu) != 0xFA400000u || p[i + 3] != 0x1A9F17E0u)
+            continue;
+        offsets.insert(off);
+        found = true;
+    }
+    return found;
+}
+
+// A forwarding slot loads the implementation object into x0 and tail-calls its method.
+uintptr_t levelThunkTarget(RuntimeImage const& img, uintptr_t slotVa) {
+    auto const [p, n] = img.getInsns(slotVa, 2);
+    if (n != 2 || (p[0] & 0xFFC003FFu) != 0xF9400000u) return 0;
+    auto const branch = decBBl(p[1], slotVa + 4);
+    if (!branch || branch->isBl || !img.isText(branch->target)) return 0;
+    return img.resolveVeneer(branch->target);
+}
+
+void resolveUuidLookup(
+    RuntimeImage const&                                img,
+    AndroidGameAnchors&                                out,
+    std::vector<uintptr_t> const&                      slots,
+    std::vector<std::pair<uint32_t, uintptr_t>> const& hashes
+) {
+    std::set<int>    offsets;
+    std::vector<int> matches;
+    for (size_t s = 0; s < slots.size(); ++s) {
+        auto const      target  = levelThunkTarget(img, slots[s]);
+        uintptr_t const fn      = target ? target : slots[s];
+        bool            found   = false;
+        auto const [size, p, n] = img.getFuncInsns(fn, 160);
+        for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+            auto const page = decAdrp(p[i], fn + 4 * i);
+            if (!page) continue;
+            for (size_t j = i + 1; j < std::min(n, i + 8); ++j) {
+                auto const add = decAddXUimm(p[j]);
+                if (!add || add->rn != page->rd) continue;
+                uintptr_t const vt    = page->page + add->imm;
+                auto const      range = img.relroRange;
+                if (vt < range.start + 16 || vt + 8 > range.end || img.readRelroI64(vt - 16) != 0) break;
+                uintptr_t const ti = img.readRelroU64(vt - 8);
+                if (ti < range.start || ti > range.end - 16) break;
+                auto const name = img.readRodataCstr(img.readRelroU64(ti + 8));
+                if (name && name->find("findPlayerByUUID") != std::string::npos) found = true;
+                for (uintptr_t a = vt; a + 8 <= range.end && a < vt + 256; a += 8) {
+                    auto const method = img.readRelroU64(a);
+                    if (!img.isText(method)) break;
+                    if (uuidPredicate(img, method, offsets)) found = true;
+                }
+                break;
+            }
+        }
+        if (found) matches.push_back(static_cast<int>(s));
+    }
+    if (matches.size() == 1) {
+        out.serverLevelGetPlayerByUuidSlot = matches.front();
+        out.serverLevelGetPlayerByUuidVa   = slots[matches.front()];
+    } else out.notes.push_back("ServerLevel::getPlayer(UUID): matching slots=" + std::to_string(matches.size()));
+    // If the comparison was rescheduled, check the first consumer of each verified dense address.
+    if (offsets.empty() && out.userEntityIdComponentStride > 0) {
+        for (auto [id, hash] : hashes) {
+            if (id != kUserEntityIdentifierComponentId || componentStride(img, hash) != out.userEntityIdComponentStride)
+                continue;
+            auto const [size, p, n] = img.getFuncInsns(hash, 96);
+            for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+                auto const b = decBBl(p[i], hash + i * 4);
+                if (!b || !b->isBl) continue;
+                if (int off = uuidGetterOffset(img, b->target); off >= 0) offsets.insert(off);
+                break;
+            }
+        }
+    }
+    if (offsets.size() == 1 && *offsets.begin() + 16 <= out.userEntityIdComponentStride)
+        out.userEntityIdUuidOff = *offsets.begin();
+    else out.notes.push_back("UserEntityIdentifierComponent: UUID offset missing, ambiguous or outside stride");
+}
+
+void resolveDimensionRequest(
+    RuntimeImage const&           img,
+    AndroidGameAnchors&           out,
+    std::vector<uintptr_t> const& players,
+    std::vector<uintptr_t> const& levels
+) {
+    std::set<std::pair<int, int>> matches;
+    for (size_t s = 0; s < players.size(); ++s) {
+        auto const [size, p, n] = img.getFuncInsns(players[s]);
+        bool timeout            = false;
+        for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+            if (auto mov = decMovzW(p[i]); mov && mov->imm16 == 300) {
+                timeout = true;
+                break;
+            }
+        }
+        if (!timeout) continue;
+        // Level receives the stack request in x2 even when construction is inlined.
+        for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+            if (!arm64decode::blrReg(p[i])) continue;
+            int const slot = virtualSlot(p, i);
+            if (slot < 0 || static_cast<size_t>(slot) >= levels.size() || !levelThunkTarget(img, levels[slot]))
+                continue;
+            for (size_t j = i; j > 0 && i - j < 24;) {
+                auto const w = p[--j];
+                if (arm64decode::isBl(w) || decBrBlr(w)) break;
+                if (auto add = decAddXUimm(w); add && add->rd == 2) {
+                    if (add->rn == 31) matches.emplace(static_cast<int>(s), slot);
+                    break;
+                }
+                if (auto mov = decMovXReg(w); mov && mov->dst == 2) break;
+                if (auto load = decLdrXUimm(w); load && load->rt == 2) break;
+            }
+        }
+    }
+    if (matches.size() != 1) {
+        out.notes.push_back("ServerPlayer::changeDimension: Level request matches=" + std::to_string(matches.size()));
+        return;
+    }
+    std::tie(out.serverPlayerChangeDimensionSlot, out.levelRequestPlayerChangeDimensionSlot) = *matches.begin();
+    out.serverPlayerChangeDimensionVa       = players[out.serverPlayerChangeDimensionSlot];
+    out.levelRequestPlayerChangeDimensionVa = levels[out.levelRequestPlayerChangeDimensionSlot];
+}
+
 int immediateArg(uint32_t const* ins, size_t call, uint8_t reg) {
     for (size_t i = call; i && call - i < 24;) {
         auto const w = ins[--i];
@@ -4388,6 +4594,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
         "21TickTimeManagerClient",
         "24WorldClockRegistryClient",
         "11LocalPlayer",
+        "12ServerPlayer",
         "6Player",
         "5Actor",
         "10SceneStack",
@@ -4526,6 +4733,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     resolveRequired("WorldClockRegistryClient", {"24WorldClockRegistryClient"}, false);
     resolveRequired("LocalPlayer", {"11LocalPlayer"}, true);
     resolveRequired("Player", {"6Player"}, true);
+    resolveRequired("ServerPlayer", {"12ServerPlayer"}, false);
     resolveRequired("Actor", {"5Actor"}, true);
     resolveRequired("SceneStack", {"10SceneStack"}, true);
     out.optionsRttiClass = resolveRequired("Options", {"14OptionRegistry", "7Options"}, true);
@@ -4614,6 +4822,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     assignVt("TheEndDimension", out.vtableTheEndDimension, &out.theEndDimensionSlotCount);
     assignVt("LocalPlayer", out.vtableLocalPlayer, &out.lpSlotCount);
     assignVt("Player", out.vtablePlayer, &out.playerSlotCount);
+    assignVt("ServerPlayer", out.vtableServerPlayer, &out.serverPlayerSlotCount);
     assignVt("Actor", out.vtableActor, &out.actorSlotCount);
     assignVt("SceneStack", out.vtableSceneStack, &out.sceneStackSlotCount);
     assignVt("Options", out.vtableOptions, &out.optionsSlotCount);
@@ -6644,6 +6853,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
         std::vector<int32_t> floatOffs;
     };
     struct FusedTextScanResults {
+        std::vector<std::pair<uint32_t, uintptr_t>> componentHashes;
         std::vector<std::pair<uintptr_t, size_t>> weatherCtorCalls; // (target, wordIdx)
         std::vector<WeatherApplySiteHit>          weatherApplyHits;
         std::vector<uintptr_t>                    dimTypePatHits;
@@ -6721,6 +6931,12 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
                 size_t const tileEnd = std::min(tileStart + kTileWords, wEnd);
                 for (size_t i = tileStart; i < tileEnd; ++i) {
                     uint32_t const w = words[i];
+                    if ((w & 0xFFE00000u) == 0x52800000u && i + 1 < n
+                        && (words[i + 1] & 0xFFE0001Fu) == (0x72A00000u | (w & 31u))) {
+                        uint32_t const id = ((w >> 5) & 0xFFFFu) | ((words[i + 1] << 11) & 0xFFFF0000u);
+                        if (id == kLocalPlayerDimensionWaitComponentId || id == kUserEntityIdentifierComponentId)
+                            local.componentHashes.emplace_back(id, img.textRange.start + i * 4);
+                    }
                     if ((w & 0xFC000000u) == 0x94000000u) {
                         int64_t const   disp = signExt(w & 0x03FFFFFFu, 26) * 4;
                         uintptr_t const target =
@@ -6809,6 +7025,11 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
             }
             fusedTextHits.dimTypePatHits
                 .insert(fusedTextHits.dimTypePatHits.end(), local.dimTypePatHits.begin(), local.dimTypePatHits.end());
+            fusedTextHits.componentHashes.insert(
+                fusedTextHits.componentHashes.end(),
+                local.componentHashes.begin(),
+                local.componentHashes.end()
+            );
             fusedTextHits.particleTickHits.insert(
                 fusedTextHits.particleTickHits.end(),
                 local.particleTickHits.begin(),
@@ -6895,8 +7116,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     }
 
     // B0c) ClientLevel::getDimension(DimensionType) -> WeakRef<Dimension>. Optional.
-    // Prefers slot 7 of the ClientLevel primary vtable (pure lookup getDimension, avoiding
-    // getOrCreateDimension at slot 6) and falls back to slot 6 only if slot 7 does not match.
+    // The first forwarding thunk creates a dimension. The adjacent second thunk only looks it up.
     // The body is four instructions:
     // `ldr x9,[x0,#imm]; and x1,x1,#imm; ldr x0,[x9,#imm]; b <shared>`.
     {
@@ -6914,22 +7134,34 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
                 && masksType && tail && !tail->isBl && img.isText(tail->target);
         };
 
-        int       matchedSlot = -1;
-        uintptr_t matchedVa   = 0;
-        for (int const candSlot : {7, 6}) {
-            if (static_cast<size_t>(candSlot) < clvSlots.size()
-                && matchesGetDimPrefix(clvSlots[static_cast<size_t>(candSlot)])) {
-                matchedSlot = candSlot;
-                matchedVa   = clvSlots[static_cast<size_t>(candSlot)];
-                break;
-            }
-        }
-        if (matchedSlot >= 0) {
-            out.clientLevelGetDimensionSlot = matchedSlot;
-            out.clientLevelGetDimensionVa   = matchedVa;
+        auto const create = std::find_if(slvSlots.begin(), slvSlots.end(), matchesGetDimPrefix);
+        if (create != slvSlots.end()) {
+            out.serverLevelGetOrCreateDimensionSlot = static_cast<int>(create - slvSlots.begin());
+            out.serverLevelGetOrCreateDimensionVa   = *create;
+        } else out.notes.push_back("ServerLevel::getOrCreateDimension: no matching forwarding prefix");
+        auto lookup = std::find_if(clvSlots.begin(), clvSlots.end(), matchesGetDimPrefix);
+        if (lookup != clvSlots.end()) {
+            if (lookup + 1 != clvSlots.end() && matchesGetDimPrefix(lookup[1])) ++lookup;
+            out.clientLevelGetDimensionSlot = static_cast<int>(lookup - clvSlots.begin());
+            out.clientLevelGetDimensionVa   = *lookup;
         } else if (!clvSlots.empty()) {
-            out.notes.push_back("ClientLevel::getDimension: neither slot 7 nor slot 6 matches body prefix");
+            out.notes.push_back("ClientLevel::getDimension: no matching forwarding prefix");
         }
+        auto stride = [&](uint32_t id, char const* name) {
+            std::set<int> candidates;
+            for (auto [key, va] : fusedTextHits.componentHashes) {
+                if (key != id) continue;
+                if (int value = componentStride(img, va); value > 0) candidates.insert(value);
+            }
+            if (candidates.size() == 1) return *candidates.begin();
+            out.notes.push_back(std::string(name) + ": dense stride candidates=" + std::to_string(candidates.size()));
+            return -1;
+        };
+        out.dimensionWaitComponentStride =
+            stride(kLocalPlayerDimensionWaitComponentId, "LocalPlayerDimensionWaitComponent");
+        out.userEntityIdComponentStride = stride(kUserEntityIdentifierComponentId, "UserEntityIdentifierComponent");
+        resolveUuidLookup(img, out, slvSlots, fusedTextHits.componentHashes);
+        resolveDimensionRequest(img, out, getSlots("ServerPlayer"), slvSlots);
     }
 
     // B0t) Dimension::getTimeOfDay(int, float). Optional: a miss is a note.
@@ -10803,6 +11035,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     X(vtableTheEndDimension)                                                                                           \
     X(vtableLocalPlayer)                                                                                               \
     X(vtablePlayer)                                                                                                    \
+    X(vtableServerPlayer)                                                                                              \
     X(vtableActor)                                                                                                     \
     X(vtableSceneStack)                                                                                                \
     X(vtableBlockSource)                                                                                               \
@@ -10833,6 +11066,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     X(theEndDimensionSlotCount)                                                                                        \
     X(lpSlotCount)                                                                                                     \
     X(playerSlotCount)                                                                                                 \
+    X(serverPlayerSlotCount)                                                                                           \
     X(actorSlotCount)                                                                                                  \
     X(sceneStackSlotCount)                                                                                             \
     X(blockSourceSlotCount)                                                                                            \
@@ -10891,6 +11125,10 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     X(levelSetTimeVa)                                                                                                  \
     X(levelSetSimPausedVa)                                                                                             \
     X(clientLevelGetDimensionVa)                                                                                       \
+    X(serverLevelGetOrCreateDimensionVa)                                                                               \
+    X(serverLevelGetPlayerByUuidVa)                                                                                    \
+    X(serverPlayerChangeDimensionVa)                                                                                   \
+    X(levelRequestPlayerChangeDimensionVa)                                                                             \
     X(serverLevelSubTickVa)                                                                                            \
     X(clientLevelTickVa)                                                                                               \
     X(sceneStackGetTopScreenNameVa)                                                                                    \
@@ -11087,6 +11325,13 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     X(levelSetSimPausedSlot)                                                                                           \
     X(levelTimeManagerOff)                                                                                             \
     X(clientLevelGetDimensionSlot)                                                                                     \
+    X(serverLevelGetOrCreateDimensionSlot)                                                                             \
+    X(serverLevelGetPlayerByUuidSlot)                                                                                  \
+    X(serverPlayerChangeDimensionSlot)                                                                                 \
+    X(levelRequestPlayerChangeDimensionSlot)                                                                           \
+    X(dimensionWaitComponentStride)                                                                                    \
+    X(userEntityIdComponentStride)                                                                                     \
+    X(userEntityIdUuidOff)                                                                                             \
     X(dimensionWeatherOff)                                                                                             \
     X(weatherRainTargetOff)                                                                                            \
     X(weatherLightningTargetOff)                                                                                       \
@@ -11350,6 +11595,42 @@ bool AndroidGameAnchors::hasLocalDimensionHooks() const noexcept {
     return mcpeFound && ciGetLocalPlayerVa != 0 && dimensionTypeGetterVa != 0;
 }
 
+bool AndroidGameAnchors::hasDimensionTeleportHooks() const noexcept {
+    return mcpeFound && vtableServerPlayer && serverLevelSubTickVa && serverLevelGetOrCreateDimensionSlot >= 0
+        && serverLevelGetOrCreateDimensionVa && serverLevelGetPlayerByUuidSlot >= 0 && serverLevelGetPlayerByUuidVa
+        && serverPlayerChangeDimensionSlot >= 0 && serverPlayerChangeDimensionVa
+        && levelRequestPlayerChangeDimensionSlot >= 0 && levelRequestPlayerChangeDimensionVa
+        && userEntityIdComponentStride > 0 && userEntityIdUuidOff >= 0 && ciGetLocalPlayerVa;
+}
+
+bool AndroidGameAnchors::hasDimensionAckHooks() const noexcept {
+    return mcpeFound && ciGetLocalPlayerVa && dimensionWaitComponentStride > 0 && loopbackSendToServerVa
+        && mcPacketsCreatePacketVa && packets.hasPlayerActionPacketLayout();
+}
+
+bool AndroidGameAnchors::requestPlayerChangeDimension(
+    void*                level,
+    void*                player,
+    int32_t              fromDim,
+    int32_t              toDim,
+    std::array<float, 3> fromPos,
+    std::array<float, 3> toPos
+) const {
+    if (!level || !player || !hasDimensionTeleportHooks()) return false;
+    struct ChangeDimensionRequest {
+        int32_t              state, fromDim, toDim;
+        std::array<float, 3> fromPos, toPos;
+        bool                 usePortal, respawn;
+        uint16_t             reserved;
+        uint64_t             agentTag;
+    };
+    static_assert(sizeof(ChangeDimensionRequest) == 48);
+    ChangeDimensionRequest request{0, fromDim, toDim, fromPos, toPos, false, false, 0, 0};
+    using RequestFn = void (*)(void*, void*, ChangeDimensionRequest*);
+    reinterpret_cast<RequestFn>(levelRequestPlayerChangeDimensionVa)(level, player, &request);
+    return true;
+}
+
 bool AndroidGameAnchors::hasDimensionTransitionScreenHooks() const noexcept {
     return mcpeFound && ciIsProgressScreenVa != 0 && ciIsWorldLoadingProgressScreenVa != 0;
 }
@@ -11486,6 +11767,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"hasWorldTimeHooks\": " << (hasWorldTimeHooks() ? "true" : "false") << ",\n";
     os << "  \"hasLevelSimPauseHooks\": " << (hasLevelSimPauseHooks() ? "true" : "false") << ",\n";
     os << "  \"hasLocalDimensionHooks\": " << (hasLocalDimensionHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasDimensionTeleportHooks\": " << (hasDimensionTeleportHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasDimensionAckHooks\": " << (hasDimensionAckHooks() ? "true" : "false") << ",\n";
     os << "  \"hasDimensionTransitionScreenHooks\": " << (hasDimensionTransitionScreenHooks() ? "true" : "false")
        << ",\n";
     os << "  \"hasSeekFreezeHooks\": " << (hasSeekFreezeHooks() ? "true" : "false") << ",\n";
@@ -11519,6 +11802,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"TheEndDimension\": " << formatRvaHex(vtableTheEndDimension, loadBias) << ",\n";
     os << "    \"LocalPlayer\": " << formatRvaHex(vtableLocalPlayer, loadBias) << ",\n";
     os << "    \"Player\": " << formatRvaHex(vtablePlayer, loadBias) << ",\n";
+    os << "    \"ServerPlayer\": " << formatRvaHex(vtableServerPlayer, loadBias) << ",\n";
     os << "    \"Actor\": " << formatRvaHex(vtableActor, loadBias) << ",\n";
     os << "    \"SceneStack\": " << formatRvaHex(vtableSceneStack, loadBias) << ",\n";
     os << "    \"BlockSource\": " << formatRvaHex(vtableBlockSource, loadBias) << ",\n";
@@ -11574,6 +11858,11 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"levelSetTime\": " << levelSetTimeSlot << ",\n";
     os << "    \"levelSetSimPaused\": " << levelSetSimPausedSlot << ",\n";
     os << "    \"clientLevelGetDimension\": " << clientLevelGetDimensionSlot << ",\n";
+    os << "    \"serverPlayerSlotCount\": " << serverPlayerSlotCount << ",\n";
+    os << "    \"serverLevelGetOrCreateDimension\": " << serverLevelGetOrCreateDimensionSlot << ",\n";
+    os << "    \"serverLevelGetPlayerByUuid\": " << serverLevelGetPlayerByUuidSlot << ",\n";
+    os << "    \"serverPlayerChangeDimension\": " << serverPlayerChangeDimensionSlot << ",\n";
+    os << "    \"levelRequestPlayerChangeDimension\": " << levelRequestPlayerChangeDimensionSlot << ",\n";
     os << "    \"serverLevelSubTick\": " << serverLevelSubTickSlot << ",\n";
     os << "    \"sceneStackGetTopScreenName\": " << sceneStackGetTopScreenNameSlot << ",\n";
     os << "    \"ciGetCurrentSceneStack\": " << ciGetCurrentSceneStackSlot << ",\n";
@@ -11709,6 +11998,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"actorSpatialNetworkDataOff\": " << formatSignedHex(actorSpatialNetworkDataOff) << ",\n";
     os << "    \"actorCategoriesOff\": " << formatSignedHex(actorCategoriesOff) << ",\n";
     os << "    \"subChunkStride\": " << formatSignedHex(subChunkStride) << ",\n";
+    os << "    \"dimensionWaitComponentStride\": " << formatSignedHex(dimensionWaitComponentStride) << ",\n";
+    os << "    \"userEntityIdComponentStride\": " << formatSignedHex(userEntityIdComponentStride) << ",\n";
+    os << "    \"userEntityIdUuidOff\": " << formatSignedHex(userEntityIdUuidOff) << ",\n";
     os << "    \"mgResourcePackRepoOff\": " << formatSignedHex(mgResourcePackRepoOff) << ",\n";
     os << "    \"rprCurrentWorldPathOff\": " << formatSignedHex(rprCurrentWorldPathOff) << ",\n";
     os << "    \"bgfxRenderFrameResolutionOff\": " << formatSignedHex(bgfxRenderFrameResolutionOff) << ",\n";
@@ -11765,6 +12057,12 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"lpApplyTurnDelta\": " << formatRvaHex(lpApplyTurnDeltaVa, loadBias) << ",\n";
     os << "    \"dimensionTypeGetter\": " << formatRvaHex(dimensionTypeGetterVa, loadBias) << ",\n";
     os << "    \"clientLevelGetDimension\": " << formatRvaHex(clientLevelGetDimensionVa, loadBias) << ",\n";
+    os << "    \"serverLevelGetOrCreateDimension\": " << formatRvaHex(serverLevelGetOrCreateDimensionVa, loadBias)
+       << ",\n";
+    os << "    \"serverLevelGetPlayerByUuid\": " << formatRvaHex(serverLevelGetPlayerByUuidVa, loadBias) << ",\n";
+    os << "    \"serverPlayerChangeDimension\": " << formatRvaHex(serverPlayerChangeDimensionVa, loadBias) << ",\n";
+    os << "    \"levelRequestPlayerChangeDimension\": " << formatRvaHex(levelRequestPlayerChangeDimensionVa, loadBias)
+       << ",\n";
     os << "    \"mcUpdateGraphics\": " << formatRvaHex(mcUpdateGraphicsVa, loadBias) << ",\n";
     os << "    \"scopedItemRegistryCtor\": " << formatRvaHex(scopedItemRegistryCtorVa, loadBias) << ",\n";
     os << "    \"scopedItemRegistryDtor\": " << formatRvaHex(scopedItemRegistryDtorVa, loadBias) << ",\n";

@@ -417,6 +417,19 @@ std::optional<int32_t> AndroidNativePacketCodec::extractPacketDimension(uint16_t
     return p.get<int32_t>(id == 58 ? p.a.levelChunkDimOff : p.a.subChunkDimOff);
 } catch (...) { return {}; }
 
+std::optional<ports::ChangeDimensionTarget>
+AndroidNativePacketCodec::parseChangeDimension(std::string_view payload) const noexcept try {
+    ScopedNativePacket           p(61, payload);
+    ports::ChangeDimensionTarget target{p.get<int32_t>(p.a.changeDimensionDimOff)};
+    if (p.a.changeDimensionPosOff >= 0) {
+        auto const [x, y, z] = p.get<std::array<float, 3>>(p.a.changeDimensionPosOff);
+        if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) target = {target.dimensionId, x, y, z, true};
+    }
+    return target;
+} catch (...) {
+    return {};
+}
+
 std::optional<ports::SetTimePacketView>
 AndroidNativePacketCodec::parseSetTime(std::string_view payload) const noexcept try {
     ScopedNativePacket p(10, payload);

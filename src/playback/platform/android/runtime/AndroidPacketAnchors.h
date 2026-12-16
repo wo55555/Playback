@@ -157,6 +157,11 @@ struct AndroidPacketAnchors {
 
     // ChangeDimensionPacket (61)
     int32_t changeDimensionDimOff = -1;
+    int32_t changeDimensionPosOff = -1;
+
+    // PlayerActionPacket (36)
+    int32_t playerActionActionOff    = -1;
+    int32_t playerActionRuntimeIdOff = -1;
 
     // SetDisplayObjectivePacket (107)
     int32_t setDisplayObjSlotOff = -1;
@@ -384,7 +389,11 @@ struct AndroidPacketAnchors {
     }
 
     [[nodiscard]] inline bool hasChangeDimensionPacketLayout() const noexcept {
-        return allResolved(changeDimensionDimOff);
+        return allResolved(changeDimensionDimOff, changeDimensionPosOff);
+    }
+
+    [[nodiscard]] inline bool hasPlayerActionPacketLayout() const noexcept {
+        return allResolved(playerActionActionOff, playerActionRuntimeIdOff);
     }
 
     [[nodiscard]] inline bool hasSetDisplayObjectivePacketLayout() const noexcept {
@@ -432,7 +441,7 @@ struct AndroidPacketAnchors {
     [[nodiscard]] inline bool hasPhase2PacketLayouts() const noexcept {
         return hasGameRulesChangedPacketLayout() && hasSetTimePacketLayout() && hasLevelEventPacketLayout()
             && hasAddActorPacketLayout() && hasRemoveActorPacketLayout() && hasChangeDimensionPacketLayout()
-            && hasSetDisplayObjectivePacketLayout() && hasRemoveObjectivePacketLayout()
+            && hasPlayerActionPacketLayout() && hasSetDisplayObjectivePacketLayout() && hasRemoveObjectivePacketLayout()
             && hasContainerOpenPacketLayout() && hasContainerClosePacketLayout() && hasUpdateTradePacketLayout()
             && hasUpdateEquipPacketLayout();
     }
@@ -466,6 +475,7 @@ struct AndroidPacketAnchors {
         if (!hasAddActorPacketLayout()) missing.emplace_back("AddActorPacket");
         if (!hasRemoveActorPacketLayout()) missing.emplace_back("RemoveActorPacket");
         if (!hasChangeDimensionPacketLayout()) missing.emplace_back("ChangeDimensionPacket");
+        if (!hasPlayerActionPacketLayout()) missing.emplace_back("PlayerActionPacket");
         if (!hasSetDisplayObjectivePacketLayout()) missing.emplace_back("SetDisplayObjectivePacket");
         if (!hasRemoveObjectivePacketLayout()) missing.emplace_back("RemoveObjectivePacket");
         if (!hasContainerOpenPacketLayout()) missing.emplace_back("ContainerOpenPacket");

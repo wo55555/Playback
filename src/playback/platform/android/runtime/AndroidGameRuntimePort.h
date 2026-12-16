@@ -66,6 +66,7 @@ public:
     [[nodiscard]] bool    supportsDimensionReads() const noexcept override;
     [[nodiscard]] int32_t readLocalDimensionId() const noexcept override;
     [[nodiscard]] bool    isDimensionTransitionScreenVisible() const noexcept override;
+    [[nodiscard]] ports::IDimensionRuntime& dimensionRuntime() noexcept override;
     void setHudHidden(bool hidden) override;
 
     void launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) override;
@@ -95,6 +96,14 @@ public:
     [[nodiscard]] ports::BlockPickResult pollBlockPick(uint64_t token) const override;
 
 private:
+    class DimensionRuntimeAdapter final : public ports::IDimensionRuntime {
+    public:
+        void requestDimensionTeleport(ports::DimensionTeleportRequest request, Completion completion) override;
+        [[nodiscard]] ports::DimensionTransitionSnapshot readDimensionTransitionSnapshot() const noexcept override;
+        [[nodiscard]] bool                               sendDimensionChangeAck() override;
+    };
+    DimensionRuntimeAdapter mDimensionRuntime;
+
     std::mutex                          mMemorySoundMutex;
     void*                               mMemorySoundSystem{};
     std::unordered_map<uint64_t, void*> mMemorySounds;

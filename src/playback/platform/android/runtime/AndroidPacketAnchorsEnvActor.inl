@@ -185,6 +185,70 @@ void levelEvent(RuntimeImage const& img, AndroidPacketAnchors& p, Labels l, Fiel
     }
 }
 
+void changeDimension(RuntimeImage const& img, AndroidPacketAnchors& p, Labels& l, Fields const& f, int base) {
+    constexpr int step = sizeof(float);
+    if (base > 0) {
+        if (!l["Dimension ID"] || !l["Position"] || !l["Respawn"]) return;
+        int rel = transferOff(img, l["Position"], 'V', l["Respawn"], sizeof(int32_t));
+        if (rel < 0 && callback(img, l["Respawn"], 'B', true) == int(sizeof(int32_t)) + 3 * step)
+            rel = sizeof(int32_t);
+        if (rel != int(sizeof(int32_t))) return;
+        p.changeDimensionDimOff = base;
+        p.changeDimensionPosOff = base + rel;
+        return;
+    }
+    // A typed dimension accessor can take the adjusted payload pointer instead of loading a word.
+    int dim = nearest(f, l["Dimension ID"], "w");
+    if (dim < 0) {
+        for (auto a : f) if (a.kind == 'w' && a.off > 0 && has(f, "as", a.off + int(sizeof(int32_t)))) {
+            if (dim > 0 && dim != a.off) return;
+            dim = a.off;
+        }
+    }
+    if (dim < 0) dim = payload(img, f);
+    if (dim <= 0) return;
+    int pos = dim + int(sizeof(int32_t));
+    if (!has(f, "a", pos)) {
+        int components = 0;
+        for (auto v : f) {
+            if (v.kind != 's') continue;
+            if (v.off != pos + components * step) return;
+            if (++components == 3) break;
+        }
+        if (components != 3) return;
+    }
+    p.changeDimensionDimOff = dim;
+    p.changeDimensionPosOff = pos;
+}
+
+void playerAction(RuntimeImage const& img, AndroidPacketAnchors& p, Labels& l, Fields const& f, int base) {
+    auto actionRef = l["Action"] ? l["Action"] : l["Action Type"];
+    auto runtimeRef = l["Actor Runtime ID"] ? l["Actor Runtime ID"] : l["Runtime Entity ID"];
+    int action = -1, runtime = -1;
+    if (base > 0) {
+        if (!actionRef || !runtimeRef) return;
+        action = callback(img, actionRef, 'W', true);
+        runtime = callback(img, runtimeRef, 'X', true);
+        if (action < 0 || runtime < 0) return;
+        action += base;
+        runtime += base;
+    } else {
+        // Face is also a word. Only Action directly precedes the runtime ID.
+        int namedAction = nearest(f, actionRef, "w"), namedRuntime = nearest(f, runtimeRef, "x");
+        for (auto a : f) {
+            if (a.kind != 'w' || a.off <= 0 || (namedAction > 0 && a.off != namedAction)) continue;
+            int id = a.off + int(sizeof(int32_t));
+            if (!has(f, "x", id) || (namedRuntime > 0 && id != namedRuntime)) continue;
+            if (action > 0 && action != a.off) return;
+            action = a.off;
+            runtime = id;
+        }
+    }
+    if (action <= 0 || runtime != action + int(sizeof(int32_t)) || runtime % alignof(uint64_t)) return;
+    p.playerActionActionOff = action;
+    p.playerActionRuntimeIdOff = runtime;
+}
+
 bool ruleLoop(RuntimeImage const& img, uintptr_t fn, AndroidPacketAnchors& p) {
     auto [ins, n] = img.getInsns(fn, img.funcSize(fn) / 4);
     bool stride = false;
@@ -377,9 +441,10 @@ void resolvePhase2EnvActorPacketAnchors(RuntimeImage const& img, AndroidGameAnch
     using namespace phase2EnvActor;
     auto& p = out.packets;
     std::vector<std::string_view> names{"13SetTimePacket", "16LevelEventPacket", "17RemoveActorPacket",
-        "21ChangeDimensionPacket", "22GameRulesChangedPacket", "14AddActorPacket"};
+        "21ChangeDimensionPacket", "22GameRulesChangedPacket", "14AddActorPacket", "18PlayerActionPacket"};
     auto cache = img.findRodataCstrExactBatch(names);
     int eventBase = -1, actorBase = -1, str = -1;
+    int dimensionBase = -1, actionBase = -1;
     for (size_t i = 0; i < names.size(); ++i) {
         auto tables = img.resolvePrimaryVtable(names[i], &cache);
         if (tables.size() != 1 || tables.front().slots.empty()) continue;
@@ -395,6 +460,12 @@ void resolvePhase2EnvActorPacketAnchors(RuntimeImage const& img, AndroidGameAnch
             if (i == 1) {
                 if (base > 0) eventBase = base;
                 if (l["Event Id"]) levelEvent(img, p, l, f, 0);
+            } else if (i == 3) {
+                if (base > 0) dimensionBase = base;
+                if (!p.hasChangeDimensionPacketLayout()) changeDimension(img, p, l, f, 0);
+            } else if (i == 6) {
+                if (base > 0) actionBase = base;
+                if (!p.hasPlayerActionPacketLayout()) playerAction(img, p, l, f, 0);
             } else if (i == 4) {
                 if (p.gameRuleStride > 0) ruleVector(img, p, dtor, f);
             } else if (i == 5) {
@@ -402,8 +473,8 @@ void resolvePhase2EnvActorPacketAnchors(RuntimeImage const& img, AndroidGameAnch
                 if (base <= 0) base = payload(img, fields(img, dtor, 0), true);
                 if (base > 0) if (int type = actorString(img, dtor, base); type > 0) { actorBase = base; str = type; }
             } else {
-                auto& off = i == 0 ? p.setTimeTimeOff : i == 2 ? p.removeActorEntityIdOff : p.changeDimensionDimOff;
-                auto ref = i == 0 ? l["Time"] : i == 3 ? l["Dimension ID"] : l["Target Actor ID"];
+                auto& off = i == 0 ? p.setTimeTimeOff : p.removeActorEntityIdOff;
+                auto ref = i == 0 ? l["Time"] : l["Target Actor ID"];
                 if (i == 2 && !ref) ref = l["Actor Unique ID"];
                 int direct = nearest(f, ref, i == 2 ? "x" : "w");
                 if (direct > 0) off = direct;
@@ -416,12 +487,26 @@ void resolvePhase2EnvActorPacketAnchors(RuntimeImage const& img, AndroidGameAnch
             }
         }
     }
-    auto seeds = img.findRodataCstrTailBatch({"Rule Can Be Modified", "Can Be Modified By Player", "Y Body Rotation", "Event Id"});
+    std::vector<std::string_view> keys{"Rule Can Be Modified", "Can Be Modified By Player", "Y Body Rotation", "Event Id"};
+    if (dimensionBase > 0 && !p.hasChangeDimensionPacketLayout()) keys.push_back("Respawn");
+    if (actionBase > 0 && !p.hasPlayerActionPacketLayout()) {
+        keys.push_back("Actor Runtime ID");
+        keys.push_back("Runtime Entity ID");
+    }
+    auto seeds = img.findRodataCstrTailBatch(keys);
     std::vector<uintptr_t> targets;
     for (auto const& [key, hits] : seeds) targets.insert(targets.end(), hits.begin(), hits.end());
     auto refs = img.findAdrpAddXrefsBatch(targets);
     for (auto const& [key, hits] : seeds) for (auto va : hits) for (auto ref : refs[va]) {
-        if (key == "Y Body Rotation") {
+        if (key == "Respawn") {
+            if (p.hasChangeDimensionPacketLayout()) continue;
+            auto l = labels(img, img.funcBounds(ref).first);
+            changeDimension(img, p, l, {}, dimensionBase);
+        } else if (key == "Actor Runtime ID" || key == "Runtime Entity ID") {
+            if (p.hasPlayerActionPacketLayout()) continue;
+            auto l = labels(img, img.funcBounds(ref).first);
+            playerAction(img, p, l, {}, actionBase);
+        } else if (key == "Y Body Rotation") {
             if (actorBase <= 0 || p.addActorEntityIdOff >= 0) continue;
             auto l = labels(img, img.funcBounds(ref).first);
             if (l["Y Head Rotation"] && l["Actor Type"]) actor(img, p, l, {}, actorBase, str);

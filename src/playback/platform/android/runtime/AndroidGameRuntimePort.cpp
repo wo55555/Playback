@@ -253,6 +253,24 @@ bool AndroidGameRuntimePort::isDimensionTransitionScreenVisible() const noexcept
     return AndroidGameRuntime::instance().isDimensionTransitionScreenVisible();
 }
 
+ports::IDimensionRuntime& AndroidGameRuntimePort::dimensionRuntime() noexcept { return mDimensionRuntime; }
+
+void AndroidGameRuntimePort::DimensionRuntimeAdapter::requestDimensionTeleport(
+    ports::DimensionTeleportRequest request,
+    Completion                      completion
+) {
+    AndroidGameRuntime::instance().requestDimensionTeleport(std::move(request), std::move(completion));
+}
+
+ports::DimensionTransitionSnapshot
+AndroidGameRuntimePort::DimensionRuntimeAdapter::readDimensionTransitionSnapshot() const noexcept {
+    return AndroidGameRuntime::instance().readDimensionTransitionSnapshot();
+}
+
+bool AndroidGameRuntimePort::DimensionRuntimeAdapter::sendDimensionChangeAck() {
+    return AndroidGameRuntime::instance().sendDimensionChangeAck();
+}
+
 void AndroidGameRuntimePort::setHudHidden(bool hidden) { visuals::setHudHiddenForExport(hidden); }
 
 void AndroidGameRuntimePort::launchWorldAsync(

@@ -1478,7 +1478,7 @@ bool AndroidGameRuntime::initialize() {
         );
         if (handle.installed() && loadOrigPtr(mOrigLoopbackSend) != nullptr) {
             mHookOwner->packetHook = std::move(handle);
-            mPacketHooked.store(true, std::memory_order_release);
+            mLoopbackSendHooked.store(true, std::memory_order_release);
         } else {
             handle.reset();
             clearOrigPtr(mOrigLoopbackSend);
@@ -1773,6 +1773,7 @@ bool AndroidGameRuntime::initialize() {
 
 void AndroidGameRuntime::shutdown() {
     mStopping.store(true, std::memory_order_release);
+    clearDimensionRuntime();
     releaseCapturedItemRegistry();
     mInGameUpdate.store(false, std::memory_order_release);
     mLoggedItemRegistryCapture.store(false, std::memory_order_release);
@@ -1859,7 +1860,7 @@ void AndroidGameRuntime::shutdown() {
 #endif
         mUpdateHooked.store(false, std::memory_order_release);
         mLevelTickHooked.store(false, std::memory_order_release);
-        mPacketHooked.store(false, std::memory_order_release);
+        mLoopbackSendHooked.store(false, std::memory_order_release);
         mMscTickHooked.store(false, std::memory_order_release);
         mSmscTickHooked.store(false, std::memory_order_release);
         mServerSubTickHooked.store(false, std::memory_order_release);
@@ -2098,7 +2099,7 @@ AndroidRuntimeStatus AndroidGameRuntime::status() const {
     }
     out.updateHooked            = mUpdateHooked.load(std::memory_order_acquire);
     out.levelTickHooked         = mLevelTickHooked.load(std::memory_order_acquire);
-    out.packetHooked            = mPacketHooked.load(std::memory_order_acquire);
+    out.packetHooked                = mLoopbackSendHooked.load(std::memory_order_acquire);
     out.mscTickHooked           = mMscTickHooked.load(std::memory_order_acquire);
     out.serverSubTickHooked     = mServerSubTickHooked.load(std::memory_order_acquire);
     out.createPacketHooked      = mCreatePacketHooked.load(std::memory_order_acquire);
@@ -3549,6 +3550,163 @@ bool AndroidGameRuntime::isDimensionTransitionScreenVisible() const noexcept {
     return mDimensionTransitionScreen.load(std::memory_order_acquire);
 }
 
+ports::DimensionTransitionSnapshot AndroidGameRuntime::readDimensionTransitionSnapshot() const noexcept {
+    std::lock_guard                    lock(mDimensionMutex);
+    ports::DimensionTransitionSnapshot snapshot;
+    snapshot.localDimensionId     = readLocalDimensionId();
+    snapshot.playerAvailable      = mLocalPlayerAvailable;
+    snapshot.clientAvailable      = mClientAvailable;
+    snapshot.waitingForAck        = mLocalDimensionWaitingForAck;
+    snapshot.loadingScreenVisible = isDimensionTransitionScreenVisible();
+    snapshot.readyToRender        = isInWorld() && snapshot.clientAvailable && !snapshot.loadingScreenVisible;
+    return snapshot;
+}
+
+void AndroidGameRuntime::clearDimensionRuntime() {
+    std::optional<PendingDimensionTeleport> pending;
+    {
+        std::lock_guard lock(mDimensionMutex);
+        mLocalDimensionId.store(-1, std::memory_order_release);
+        mDimensionTransitionScreen.store(false, std::memory_order_release);
+        mClientAvailable             = false;
+        mLocalPlayerAvailable        = false;
+        mLocalDimensionWaitingForAck = false;
+        mLocalPlayerRuntimeId        = 0;
+        mLocalPlayerUuid             = {};
+        mServerLevel                 = nullptr;
+        mLoopbackSender              = nullptr;
+        ++mDimensionRequestSerial;
+        pending.swap(mPendingDimensionTeleport);
+    }
+    if (pending && pending->completion) {
+        pending->completion({pending->request.generation, ports::DimensionTeleportStatus::Cancelled});
+    }
+}
+
+void AndroidGameRuntime::requestDimensionTeleport(
+    ports::DimensionTeleportRequest      request,
+    ports::IDimensionRuntime::Completion completion
+) {
+    using Status = ports::DimensionTeleportStatus;
+    if (request.cancellation.isCancelled()) {
+        if (completion) completion({request.generation, Status::Cancelled});
+        return;
+    }
+    std::unique_lock lock(mDimensionMutex);
+    auto const&      a      = mDetourAnchors;
+    char const*      reason = nullptr;
+    if (mStopping.load()) reason = "runtime stopping";
+    else if (!request.targetPose) reason = "missing target pose";
+    else if (!a.hasDimensionTeleportHooks() || !mServerSubTickHooked.load()) reason = "missing server hooks";
+    else if (!isSanePtr(mServerLevel)) reason = "missing server level";
+    else if (!mLocalPlayerUuid[0] && !mLocalPlayerUuid[1]) reason = "missing player UUID";
+    if (reason) {
+        lock.unlock();
+        ports::logWarn("AndroidGameRuntime: dimension teleport {} failed: {}", request.generation, reason);
+        if (completion) completion({request.generation, Status::Failed});
+        return;
+    }
+    auto const serial = ++mDimensionRequestSerial;
+    PendingDimensionTeleport
+         task{std::move(request), std::move(completion), mLocalPlayerUuid, readLocalDimensionId(), mServerLevel};
+    auto previous = std::exchange(mPendingDimensionTeleport, std::nullopt);
+    if (previous && previous->completion) {
+        // Complete the old request before publishing its replacement. The callback may re-enter or leave the world.
+        lock.unlock();
+        previous->completion({previous->request.generation, Status::Cancelled});
+        lock.lock();
+    }
+    if (serial != mDimensionRequestSerial || mStopping.load() || task.request.cancellation.isCancelled()) {
+        lock.unlock();
+        if (task.completion) task.completion({task.request.generation, Status::Cancelled});
+        return;
+    }
+    mPendingDimensionTeleport.emplace(std::move(task));
+    lock.unlock();
+}
+
+bool AndroidGameRuntime::executeDimensionTeleport(void* serverLevel, PendingDimensionTeleport const& task) {
+    auto const& a       = mDetourAnchors;
+    auto const& request = task.request;
+    auto const  target  = request.targetDimensionId;
+    if (task.fromDim < 0 || target < 0 || request.cancellation.isCancelled() || mStopping.load()) return false;
+    auto const getDimension = resolveInstanceVtableFn(
+        serverLevel,
+        a.serverLevelGetOrCreateDimensionSlot,
+        a.serverLevelGetOrCreateDimensionVa,
+        a
+    );
+    if (!getDimension) return false;
+    // Discard the WeakRef without releasing its control block, as in pinWeatherOnGameThread.
+    WeakRefSret const dimRef = reinterpret_cast<GetDimensionFn>(getDimension)(serverLevel, target);
+    if (!isSanePtr(dimRef.ptr)) return false;
+    using GetPlayerFn    = void* (*)(void*, uint64_t const*);
+    auto const getPlayer = resolveInstanceVtableFn(serverLevel, a.serverLevelGetPlayerByUuidSlot, 0, a);
+    if (!getPlayer) return false;
+    void* const serverPlayer = reinterpret_cast<GetPlayerFn>(getPlayer)(serverLevel, task.uuid.data());
+    if (!isSanePtr(serverPlayer) || request.cancellation.isCancelled() || mStopping.load()) return false;
+
+    struct Position {
+        float x, y, z;
+    };
+    auto const&    pose = *request.targetPose;
+    Position const toPos{pose.x, pose.y - 1.62f, pose.z};
+    if (request.relocateWithinDimension && task.fromDim == target) {
+        using TeleportFn    = void (*)(void*, Position const*, bool, int32_t, int32_t, bool);
+        auto const teleport = resolveInstanceVtableFn(serverPlayer, a.actorTeleportToSlot, 0, a);
+        if (!teleport) return false;
+        reinterpret_cast<TeleportFn>(teleport)(serverPlayer, &toPos, true, 0, 1, false);
+    } else {
+        struct RawChangeDimensionRequest {
+            int32_t  state, fromDim, toDim;
+            Position fromPos, toPos;
+            uint8_t  usePortal, respawn;
+            uint16_t padding;
+            void*    agentTag;
+        };
+        static_assert(sizeof(RawChangeDimensionRequest) == 0x30);
+        using ChangeFn    = void (*)(void*, void*, RawChangeDimensionRequest*);
+        auto const change = resolveInstanceVtableFn(serverLevel, a.levelRequestPlayerChangeDimensionSlot, 0, a);
+        if (!change) return false;
+        RawChangeDimensionRequest req{0, task.fromDim, target, toPos, toPos, 0, 0, 0, nullptr};
+        reinterpret_cast<ChangeFn>(change)(serverLevel, serverPlayer, &req);
+    }
+    return true;
+}
+
+bool AndroidGameRuntime::sendDimensionChangeAck() {
+    auto const& a = mDetourAnchors;
+    void*       sender;
+    uint64_t    runtimeId;
+    {
+        std::lock_guard lock(mDimensionMutex);
+        if (mStopping.load() || !a.hasDimensionAckHooks() || !mLoopbackSendHooked.load()
+            || !loadOrigPtr(mOrigLoopbackSend) || !isSanePtr(mLoopbackSender) || !mLocalPlayerRuntimeId)
+            return false;
+        sender    = mLoopbackSender;
+        runtimeId = mLocalPlayerRuntimeId;
+    }
+    auto send = [this, sender, runtimeId](void*) {
+        {
+            std::lock_guard lock(mDimensionMutex);
+            if (mStopping.load() || mLoopbackSender != sender || mLocalPlayerRuntimeId != runtimeId) return false;
+        }
+        auto const origLoopbackSend = reinterpret_cast<LoopbackSendFn>(loadOrigPtr(mOrigLoopbackSend));
+        if (!origLoopbackSend) return false;
+        auto pkt = createNativePacket(36);
+        if (!pkt.ptr) return false;
+        writeField(pkt.ptr, mDetourAnchors.packets.playerActionActionOff, int32_t{14});
+        writeField(pkt.ptr, mDetourAnchors.packets.playerActionRuntimeIdOff, runtimeId);
+        origLoopbackSend(sender, pkt.ptr);
+        releaseNativeSharedPtr(pkt);
+        return true;
+    };
+    if (isOnGameThread()) return send(nullptr);
+    if (!mUpdateHooked.load()) return false;
+    enqueueGameTask(std::move(send));
+    return true;
+}
+
 void AndroidGameRuntime::setSimTimeScale(float scale) {
     float const clamped = std::isfinite(scale) ? std::clamp(scale, kMinSimTimeScale, kMaxSimTimeScale) : 1.0f;
     enqueueGameTask([this, clamped](void* ci) {
@@ -3669,7 +3827,7 @@ void AndroidGameRuntime::refreshGameGuiScale(void* ci) noexcept {
     }
 }
 
-void AndroidGameRuntime::refreshReplayEnvironment(void* ci) noexcept {
+void AndroidGameRuntime::updateLocalDimensionSnapshot(void* ci) noexcept {
     AndroidGameAnchors const& a = mDetourAnchors;
 
     bool transition = false;
@@ -3681,20 +3839,41 @@ void AndroidGameRuntime::refreshReplayEnvironment(void* ci) noexcept {
             transition = reinterpret_cast<CiBoolFn>(stripTag(a.ciIsWorldLoadingProgressScreenVa))(ci);
         }
     }
-    mDimensionTransitionScreen.store(transition, std::memory_order_release);
+    bool const clientAvailable = mInWorld.load(std::memory_order_acquire) && isSanePtr(ci);
+    void*      lp              = nullptr;
+    if (clientAvailable && isCodePtrInImage(a.ciGetLocalPlayerVa, a)) {
+        lp = reinterpret_cast<CiGetLocalPlayerFn>(stripTag(a.ciGetLocalPlayerVa))(ci);
+    }
+    uint8_t                 waiting{};
+    uint64_t                runtimeId{};
+    std::array<uint64_t, 2> uuid{};
 
     // Dimension id is the DimensionTypeComponent reached from the Actor pointer itself, not an Actor
     // field and not Actor+8. The getter aborts when the component is missing, so it runs only on the
     // game thread, only for a local player already spawned in the world, and only after a fault-safe
     // probe of the same entt layout says the component is present. Otherwise the cache stays -1.
     int32_t id = -1;
-    if (mInWorld.load(std::memory_order_relaxed) && isSanePtr(ci) && a.hasLocalDimensionHooks()
-        && isCodePtrInImage(a.ciGetLocalPlayerVa, a) && isCodePtrInImage(a.dimensionTypeGetterVa, a)) {
-        void* lp = reinterpret_cast<CiGetLocalPlayerFn>(stripTag(a.ciGetLocalPlayerVa))(ci);
-        if (isSanePtr(lp)) {
+    if (isSanePtr(lp)) {
+        uintptr_t const actorAddress = reinterpret_cast<uintptr_t>(lp);
+        auto const      probe        = [actorAddress](uint32_t component, int32_t stride, int32_t offset, auto& value) {
+            if (stride <= 0 || offset < 0) return;
+            auto const result = probeEntityComponentBytes(
+                readProcessMemory,
+                actorAddress,
+                component,
+                stride,
+                offset,
+                &value,
+                sizeof(value)
+            );
+            if (result.stage != ProbeStage::ok) value = {};
+        };
+        probe(kLocalPlayerDimensionWaitComponentId, a.dimensionWaitComponentStride, 0, waiting);
+        probe(kRuntimeIdComponentId, sizeof(runtimeId), 0, runtimeId);
+        probe(kUserEntityIdentifierComponentId, a.userEntityIdComponentStride, a.userEntityIdUuidOff, uuid);
+        if (a.hasLocalDimensionHooks() && isCodePtrInImage(a.dimensionTypeGetterVa, a)) {
             // The getter and the probe both take the Actor pointer unchanged. Adding 8 lands the
             // registry and entity loads on the wrong fields.
-            uintptr_t const actorAddress = reinterpret_cast<uintptr_t>(lp);
             if (!mLoggedDimensionProbeBase) {
                 mLoggedDimensionProbeBase = true;
                 ports::logInfo("AndroidGameRuntime: [DimProbe] base={:#x} actor={:#x}", actorAddress, actorAddress);
@@ -3737,6 +3916,14 @@ void AndroidGameRuntime::refreshReplayEnvironment(void* ci) noexcept {
             }
         }
     }
+    std::lock_guard lock(mDimensionMutex);
+    if (mStopping.load(std::memory_order_acquire)) return;
+    mClientAvailable             = clientAvailable;
+    mLocalPlayerAvailable        = isSanePtr(lp);
+    mLocalDimensionWaitingForAck = waiting != 0;
+    mLocalPlayerRuntimeId        = runtimeId;
+    mLocalPlayerUuid             = uuid;
+    mDimensionTransitionScreen.store(transition, std::memory_order_release);
     // A later frame that cannot read again keeps the latch: one successful id makes reads supported.
     mLocalDimensionReadLatch.observe(id);
     mLocalDimensionId.store(id, std::memory_order_release);
@@ -4017,7 +4204,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     mInWorld.store(inGame, std::memory_order_release);
     if (prevInWorld && !inGame) {
         // The next world has not published an id yet, so dimension reads are unsupported again.
-        mLocalDimensionId.store(-1, std::memory_order_release);
+        clearDimensionRuntime();
         mLocalDimensionReadLatch.reset();
         mLoggedDimensionId.store(false, std::memory_order_release);
         mLoggedDimensionProbe.store(false, std::memory_order_release);
@@ -4040,6 +4227,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     bool const leaveFinishedEdge   = !prevLeaveDone && leaveDoneNow && !inGame && !inServer;
     if (exitedWorldOrServer || leaveFinishedEdge) {
         if (exitedWorldOrServer) {
+            if (!prevInWorld) clearDimensionRuntime();
             clearCapturedNetworkState();
         }
         ports::logInfo(
@@ -4110,7 +4298,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     if (mReplayIsolationActive.load(std::memory_order_acquire) || (tick % 15u) == 1u) {
         pollTopScreenName(ci);
     }
-    refreshReplayEnvironment(ci);
+    updateLocalDimensionSnapshot(ci);
     processPendingCameraRay();
     processPendingBlockPick();
 
@@ -4145,6 +4333,24 @@ void AndroidGameRuntime::onLevelTick(void* level) {
 void AndroidGameRuntime::onServerLevelSubTick(void* serverLevel) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
+    std::optional<PendingDimensionTeleport> pending;
+    {
+        std::lock_guard lock(mDimensionMutex);
+        if (!mStopping.load()) {
+            mServerLevel = serverLevel;
+            pending.swap(mPendingDimensionTeleport);
+        }
+    }
+    if (pending) {
+        using Status          = ports::DimensionTeleportStatus;
+        auto const& request   = pending->request;
+        bool const  sameLevel = pending->serverLevel == serverLevel;
+        bool const  success   = sameLevel && executeDimensionTeleport(serverLevel, *pending);
+        auto        status    = success ? Status::Succeeded : Status::Failed;
+        if (!sameLevel || mStopping.load() || request.cancellation.isCancelled()) status = Status::Cancelled;
+        if (pending->completion) pending->completion({request.generation, status});
+    }
+
     if (!mStopping.load(std::memory_order_acquire) && mReplayIsolationActive.load(std::memory_order_acquire)
         && mSuppressServerSubTick.load(std::memory_order_acquire)) {
         return;
@@ -4160,6 +4366,10 @@ void AndroidGameRuntime::onLoopbackSend(void* sender, void* packet) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
     if (!mStopping.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard lock(mDimensionMutex);
+            if (!mStopping.load()) mLoopbackSender = sender;
+        }
         mObservedPackets.fetch_add(1u, std::memory_order_relaxed);
         mPacketsSinceTick.fetch_add(1u, std::memory_order_relaxed);
 
@@ -6238,8 +6448,8 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
             mGameRenderer.store(gr, std::memory_order_release);
         }
         void* const ci = mClientInstance.load(std::memory_order_acquire);
-        if (visuals::isReplayWorldEnvActive() && isSanePtr(ci)) {
-            refreshReplayEnvironment(ci);
+        if (visuals::isReplayWorldEnvActive() && isSanePtr(ci) && isOnGameThread()) {
+            updateLocalDimensionSnapshot(ci);
         }
         reapplyExportViewportOnGameThread(ci);
     }

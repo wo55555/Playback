@@ -376,6 +376,10 @@ public:
     // True only after readLocalDimensionId has returned >= 0 once in the current world session.
     [[nodiscard]] bool    hasObservedLocalDimension() const noexcept;
     [[nodiscard]] bool    isDimensionTransitionScreenVisible() const noexcept;
+    [[nodiscard]] ports::DimensionTransitionSnapshot readDimensionTransitionSnapshot() const noexcept;
+    void
+    requestDimensionTeleport(ports::DimensionTeleportRequest request, ports::IDimensionRuntime::Completion completion);
+    [[nodiscard]] bool sendDimensionChangeAck();
     // Zero until the game thread observes a valid scale and reciprocal.
     [[nodiscard]] float gameGuiScale() const noexcept;
 
@@ -510,7 +514,16 @@ private:
     ) const;
     void                 processPendingBlockPick();
     void                 clearBlockPickState();
-    void        refreshReplayEnvironment(void* ci) noexcept;
+    struct PendingDimensionTeleport {
+        ports::DimensionTeleportRequest      request;
+        ports::IDimensionRuntime::Completion completion;
+        std::array<uint64_t, 2>              uuid;
+        int32_t                              fromDim;
+        void*                                serverLevel;
+    };
+    void                 updateLocalDimensionSnapshot(void* ci) noexcept;
+    void                 clearDimensionRuntime();
+    bool                 executeDimensionTeleport(void* serverLevel, PendingDimensionTeleport const& task);
     void                 refreshGameGuiScale(void* ci) noexcept;
     void captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
     void applyCameraOverrideOnGameThread(void* ci, AndroidGameAnchors const& anchors, bool beforeUpdate) noexcept;
@@ -540,7 +553,7 @@ private:
     std::atomic<int>             mActiveDetours{0};
     std::atomic<bool>            mUpdateHooked{false};
     std::atomic<bool>            mLevelTickHooked{false};
-    std::atomic<bool>            mPacketHooked{false};
+    std::atomic<bool>            mLoopbackSendHooked{false};
     std::atomic<bool>            mMscTickHooked{false};
     std::atomic<bool>            mSmscTickHooked{false};
     std::atomic<bool>            mServerSubTickHooked{false};
@@ -622,6 +635,16 @@ private:
     // Stays false until a real id is published, then true until the world is left or reset.
     LocalDimensionReadLatch mLocalDimensionReadLatch{};
     std::atomic<bool>    mDimensionTransitionScreen{false};
+    mutable std::mutex                      mDimensionMutex;
+    bool                                    mClientAvailable{false};
+    bool                                    mLocalPlayerAvailable{false};
+    bool                                    mLocalDimensionWaitingForAck{false};
+    uint64_t                                mLocalPlayerRuntimeId{0};
+    std::array<uint64_t, 2>                 mLocalPlayerUuid{};
+    void*                                   mServerLevel{nullptr};
+    void*                                   mLoopbackSender{nullptr};
+    uint64_t                                mDimensionRequestSerial{0};
+    std::optional<PendingDimensionTeleport> mPendingDimensionTeleport;
 
     std::mutex               mPendingSubChunkRequestsMutex;
     std::vector<std::string> mPendingSubChunkRequests;
