@@ -27,17 +27,28 @@ public:
     [[nodiscard]] bool alwaysApplyWeatherAndDaylight() const noexcept override;
 
     void applyLevelTime(int ticks) override { applyLevelTimeAsync(ticks, {}); }
-    void applyLevelTimeAsync(int ticks, ApplyCallback onComplete) override;
+    void applyLevelTimeAsync(int ticks, ApplyCallback onComplete, ports::WorldWriteGuard const& guard = {}) override;
 
     // Rain and lightning are always written. Fog is written only when writeFog is set; the float is the
     // controller's stand-in (rain) when writeFog is false and must be ignored.
     void writeWeather(float rain, float lightning, bool writeFog, float fog) override {
         writeWeatherAsync(rain, lightning, writeFog, fog, {});
     }
-    void writeWeatherAsync(float rain, float lightning, bool writeFog, float fog, ApplyCallback onComplete) override;
+    void writeWeatherAsync(
+        float                         rain,
+        float                         lightning,
+        bool                          writeFog,
+        float                         fog,
+        ApplyCallback                 onComplete,
+        ports::WorldWriteGuard const& guard = {}
+    ) override;
 
     void setDaylightCycleStopped(bool stopped) override { setDaylightCycleStoppedAsync(stopped, {}); }
-    void setDaylightCycleStoppedAsync(bool stopped, ApplyCallback onComplete) override;
+    void setDaylightCycleStoppedAsync(
+        bool                          stopped,
+        ApplyCallback                 onComplete,
+        ports::WorldWriteGuard const& guard = {}
+    ) override;
 
     void publishTimeState(int recordedTicks, bool daylightRunning, float partialTick) override;
 
@@ -72,12 +83,17 @@ inline bool WindowsReplayWorldEnv::alwaysApplyWeatherAndDaylight() const noexcep
     return mBackend.mReplayPlayer != nullptr;
 }
 
-inline void WindowsReplayWorldEnv::setDaylightCycleStoppedAsync(bool stopped, ApplyCallback onComplete) {
+inline void WindowsReplayWorldEnv::setDaylightCycleStoppedAsync(
+    bool          stopped,
+    ApplyCallback onComplete,
+    ports::WorldWriteGuard const&
+) {
     // Replay world rules permanently disable doDaylightCycle.
     if (onComplete) onComplete(mBackend.mReplayPlayer != nullptr && stopped);
 }
 
-inline void WindowsReplayWorldEnv::applyLevelTimeAsync(int ticks, ApplyCallback onComplete) {
+inline void
+WindowsReplayWorldEnv::applyLevelTimeAsync(int ticks, ApplyCallback onComplete, ports::WorldWriteGuard const&) {
     if (!mBackend.mReplayPlayer) {
         if (onComplete) onComplete(false);
         return;
@@ -91,7 +107,8 @@ inline void WindowsReplayWorldEnv::writeWeatherAsync(
     float         lightning,
     bool          writeFog,
     float         fog,
-    ApplyCallback onComplete
+    ApplyCallback onComplete,
+    ports::WorldWriteGuard const&
 ) {
     if (!mBackend.mReplayPlayer) {
         if (onComplete) onComplete(false);

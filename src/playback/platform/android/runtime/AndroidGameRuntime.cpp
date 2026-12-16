@@ -2551,6 +2551,7 @@ void AndroidGameRuntime::launchReplayWorldAsync(
     core::replay::ReplayWorldSpec spec,
     LaunchWorldCallback           onResult
 ) {
+    uint64_t const gen = ++mLaunchGeneration;
     if (mStopping.load(std::memory_order_acquire) || !mUpdateHooked.load(std::memory_order_acquire)) {
         if (onResult) {
             onResult(false, "Runtime update hook unavailable");
@@ -2558,7 +2559,7 @@ void AndroidGameRuntime::launchReplayWorldAsync(
         return;
     }
 
-    enqueueGameTask([this, levelId = std::move(levelId), spec = std::move(spec), onResult = std::move(onResult)](
+    enqueueGameTask([this, gen, levelId = std::move(levelId), spec = std::move(spec), onResult = std::move(onResult)](
                         void* ci
                     ) mutable {
         auto finish = [&](bool ok, std::string error) {
@@ -2567,6 +2568,10 @@ void AndroidGameRuntime::launchReplayWorldAsync(
             }
         };
 
+        if (mLaunchGeneration.load(std::memory_order_acquire) != gen) {
+            finish(false, "launch cancelled");
+            return;
+        }
         if (!isSanePtr(ci)) {
             finish(false, "ClientInstance unavailable");
             return;
@@ -2631,6 +2636,11 @@ void AndroidGameRuntime::launchReplayWorldAsync(
 
         using MsmStartLocalServerFn =
             void (*)(void* msm, std::string const* levelId, McLibcxxString* levelNameInOut, void const* levelSettings);
+        if (mLaunchGeneration.load(std::memory_order_acquire) != gen) {
+            reinterpret_cast<CtorDtorFn>(stripTag(a.levelSettingsDtorVa))(settingsBuf);
+            finish(false, "launch cancelled");
+            return;
+        }
         reinterpret_cast<MsmStartLocalServerFn>(stripTag(a.msmStartLocalServerAsyncVa))(
             msm,
             &levelId,
@@ -2661,7 +2671,10 @@ void AndroidGameRuntime::launchReplayWorldAsync(
     });
 }
 
+void AndroidGameRuntime::cancelPendingWorldLaunch() { ++mLaunchGeneration; }
+
 void AndroidGameRuntime::requestLeaveGameAsync() {
+    cancelPendingWorldLaunch();
     clearCapturedNetworkState();
     if (mStopping.load(std::memory_order_acquire) || !mUpdateHooked.load(std::memory_order_acquire)) {
         return;
@@ -2761,6 +2774,11 @@ AndroidLivePose AndroidGameRuntime::readLivePose() const noexcept {
 }
 
 uint64_t AndroidGameRuntime::worldSessionId() const noexcept { return mWorldSessionId.load(std::memory_order_acquire); }
+
+ports::ActiveWorldIdentity AndroidGameRuntime::activeWorldIdentity() const {
+    std::lock_guard lock(mDimensionMutex);
+    return {worldSessionId(), mObservedLevelId, mObservedWorldName, mInServer.load(std::memory_order_acquire)};
+}
 
 ports::LocalIdentitySnapshot AndroidGameRuntime::readLocalIdentity() const {
     std::lock_guard              lock(mDimensionMutex);
@@ -3414,9 +3432,25 @@ void AndroidGameRuntime::setSimPaused(bool paused) {
     });
 }
 
-void AndroidGameRuntime::applyWorldTime(int32_t ticks, EnvApplyCallback onComplete) {
+bool AndroidGameRuntime::passesWorldWriteGuardOnGameThread(ports::WorldWriteGuard const& guard, void* level) const {
+    if (!mInWorld.load(std::memory_order_acquire) || isDimensionTransitionScreenVisible()) return false;
+    void* const clientLevel = mClientLevel.load(std::memory_order_acquire);
+    if (clientLevel && level != clientLevel) return false;
+
+    std::lock_guard lock(mDimensionMutex);
+    return (guard.expectedWorldSessionId == 0 || worldSessionId() == guard.expectedWorldSessionId)
+        && (guard.expectedLevelId.empty() || mObservedLevelId.empty() || mObservedLevelId == guard.expectedLevelId)
+        && (guard.expectedWorldName.empty() || mObservedWorldName.empty()
+            || mObservedWorldName == guard.expectedWorldName);
+}
+
+void AndroidGameRuntime::applyWorldTimeAsync(
+    int32_t                       ticks,
+    EnvApplyCallback              onComplete,
+    ports::WorldWriteGuard const& guard
+) {
     enqueueGameTask(
-        [this, ticks, onComplete = std::move(onComplete)](void* ci) {
+        [this, ticks, guard, onComplete = std::move(onComplete)](void* ci) {
             EnvApplyResult result{onComplete};
             if (!isSanePtr(ci)) return;
             AndroidGameAnchors const& a = mDetourAnchors;
@@ -3453,6 +3487,7 @@ void AndroidGameRuntime::applyWorldTime(int32_t ticks, EnvApplyCallback onComple
             // setTime dereferences the time manager and is not null-safe. An unresolved offset, or a
             // null pointer at ClientLevel+levelTimeManagerOff, skips the call.
             if (!timeManagerReady(level, a.levelTimeManagerOff)) return;
+            if (!passesWorldWriteGuardOnGameThread(guard, level)) return;
             reinterpret_cast<LevelSetTimeFn>(stripTag(fn))(level, ticks);
             result.applied = true;
         },
@@ -3492,10 +3527,16 @@ void AndroidGameRuntime::setLevelSimPaused(bool paused) {
     });
 }
 
-void AndroidGameRuntime::pinWeather(float rain, float lightning, float /*fog*/, EnvApplyCallback onComplete) {
+void AndroidGameRuntime::pinWeatherAsync(
+    float rain,
+    float lightning,
+    float /*fog*/,
+    EnvApplyCallback              onComplete,
+    ports::WorldWriteGuard const& guard
+) {
     // The fog float is ignored: the renderer rewrites it every frame, so writing it fights the game.
     enqueueGameTask(
-        [this, rain, lightning, onComplete = std::move(onComplete)](void* ci) {
+        [this, rain, lightning, guard, onComplete = std::move(onComplete)](void* ci) {
             EnvApplyResult result{onComplete};
             if (!isSanePtr(ci)) return;
             AndroidGameAnchors const& a     = mDetourAnchors;
@@ -3518,15 +3559,20 @@ void AndroidGameRuntime::pinWeather(float rain, float lightning, float /*fog*/, 
             }
             void* level = reinterpret_cast<CiPtrFn>(stripTag(getLevel))(ci);
             if (!isSanePtr(level)) return;
+            if (!passesWorldWriteGuardOnGameThread(guard, level)) return;
             result.applied = pinWeatherOnGameThread(level, rain, lightning);
         },
         /*notifyOnDiscard=*/true
     );
 }
 
-void AndroidGameRuntime::setDaylightCycleStopped(bool stopped, EnvApplyCallback onComplete) {
+void AndroidGameRuntime::setDaylightCycleStoppedAsync(
+    bool                          stopped,
+    EnvApplyCallback              onComplete,
+    ports::WorldWriteGuard const& guard
+) {
     enqueueGameTask(
-        [this, stopped, onComplete = std::move(onComplete)](void* ci) {
+        [this, stopped, guard, onComplete = std::move(onComplete)](void* ci) {
             EnvApplyResult result{onComplete};
             if (!isSanePtr(ci)) return;
             AndroidGameAnchors const& a = mDetourAnchors;
@@ -3556,6 +3602,7 @@ void AndroidGameRuntime::setDaylightCycleStopped(bool stopped, EnvApplyCallback 
             void* level = reinterpret_cast<CiPtrFn>(stripTag(getLevel))(ci);
             if (!isSanePtr(level)) return;
 
+            if (!passesWorldWriteGuardOnGameThread(guard, level)) return;
             result.applied = setDaylightCycleStoppedInLevel(
                 level,
                 a.levelTimeManagerOff,
@@ -3595,7 +3642,9 @@ bool AndroidGameRuntime::pinWeatherOnGameThread(void* level, float rain, float l
     // Non-trivial destructor so AAPCS64 returns the WeakRef through x8. The pin only reads the
     // object pointer: releasing the control block would run the game's destructor and can free the
     // Dimension out from under the renderer. The 16 bytes are discarded.
-    WeakRefSret ref       = reinterpret_cast<GetDimensionFn>(stripTag(fn))(level, kOverworldDimensionType);
+    int32_t const localId = readLocalDimensionId();
+    WeakRefSret   ref =
+        reinterpret_cast<GetDimensionFn>(stripTag(fn))(level, localId >= 0 ? localId : kOverworldDimensionType);
     void* const dimension = ref.ptr;
     if (!isSanePtr(dimension)) return false;
     return pinWeatherTargets(
@@ -3636,7 +3685,11 @@ void AndroidGameRuntime::clearDimensionRuntime(bool endSession) {
     std::optional<PendingDimensionTeleport> pending;
     {
         std::scoped_lock lock(mDimensionMutex, mTickDedupMutex);
-        if (endSession) mWorldSessionId.store(0, std::memory_order_release);
+        if (endSession) {
+            mWorldSessionId.store(0, std::memory_order_release);
+            mObservedLevelId.clear();
+            mObservedWorldName.clear();
+        }
         mClientLevel.store(nullptr, std::memory_order_release);
         mServerLevelAtomic.store(nullptr, std::memory_order_release);
         mClientTickDeduplicator.reset();
@@ -5117,10 +5170,21 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
     bool const isolating  = mReplayIsolationActive.load(std::memory_order_acquire);
     bool const recording  = mRecordingPacketsActive.load(std::memory_order_acquire);
 
-    if (!isInjected && (isolating || recording)) {
+    bool const observeIdentity = a.packets.hasStartGameWorldIdentity();
+    if (!isInjected && (isolating || recording || observeIdentity)) {
         int const rawPacketId = getPacketId(pkt, a);
         if (rawPacketId >= 0 && rawPacketId <= 0xFFFF) {
             auto const packetId = static_cast<uint16_t>(rawPacketId);
+
+            // StartGame can arrive before recording or replay isolation is enabled.
+            if (observeIdentity && packetId == core::protocol::PacketIds::StartGame) {
+                auto const*     bytes     = static_cast<uint8_t const*>(pkt);
+                auto const      levelId   = viewMcLibcxxString(bytes + a.packets.startGameLevelIdOff);
+                auto const      worldName = viewMcLibcxxString(bytes + a.packets.startGameLevelNameOff);
+                std::lock_guard lock(mDimensionMutex);
+                mObservedLevelId   = levelId.substr(0, 256);
+                mObservedWorldName = worldName.substr(0, 256);
+            }
 
             if (isolating) {
                 core::protocol::ReplayPacketIsolationContext context;

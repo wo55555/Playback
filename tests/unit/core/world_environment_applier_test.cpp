@@ -245,16 +245,24 @@ public:
     [[nodiscard]] bool alwaysApplyWeatherAndDaylight() const noexcept override { return true; }
 
     void applyLevelTime(int) override {}
-    void applyLevelTimeAsync(int ticks, ApplyCallback complete) override {
+    void applyLevelTimeAsync(int ticks, ApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
         applyLevelTime(ticks);
         if (complete) complete(true);
     }
-    void writeWeatherAsync(float rain, float lightning, bool writeFog, float fog, ApplyCallback complete) override {
+    void writeWeatherAsync(
+        float         rain,
+        float         lightning,
+        bool          writeFog,
+        float         fog,
+        ApplyCallback complete,
+        ports::WorldWriteGuard const& = {}
+    ) override {
         writeWeather(rain, lightning, writeFog, fog);
         if (complete) complete(true);
     }
     void setDaylightCycleStopped(bool) override {}
-    void setDaylightCycleStoppedAsync(bool stopped, ApplyCallback complete) override {
+    void
+    setDaylightCycleStoppedAsync(bool stopped, ApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
         setDaylightCycleStopped(stopped);
         if (complete) complete(true);
     }
@@ -284,6 +292,101 @@ TEST(WorldEnvironmentApplierTest, PcRewritesWeatherEveryTickBeforeFirstSetTime) 
         EXPECT_TRUE(write.writeFog);
         EXPECT_FLOAT_EQ(write.fog, 1.0f);
     }
+}
+
+TEST(WorldEnvironmentApplierTest, WorldWriteGuardCarriesIdentityAndIgnoresStaleCompletions) {
+    FakeWorldEnvironment sink;
+    sink.deferTime     = true;
+    sink.deferDaylight = true;
+    sink.deferWeather  = true;
+    WorldEnvironmentApplier controller{sink};
+    controller.advanceWorldGeneration();
+    controller.state().setRecordedTime(1000);
+    controller.state().noteStartRaining(65535);
+
+    auto sample              = liveSample();
+    sample.worldGeneration   = controller.worldGeneration();
+    sample.worldSessionId    = 42;
+    sample.expectedLevelId   = "lvl-1";
+    sample.expectedWorldName = "World One";
+
+    controller.enforce(sample);
+    ASSERT_TRUE(sink.lastTimeWriteGuard.has_value());
+    ASSERT_TRUE(sink.lastDaylightWriteGuard.has_value());
+    ASSERT_TRUE(sink.lastWeatherWriteGuard.has_value());
+    for (auto const& guard : {*sink.lastTimeWriteGuard, *sink.lastDaylightWriteGuard, *sink.lastWeatherWriteGuard}) {
+        EXPECT_EQ(guard.worldGeneration, 1u);
+        EXPECT_EQ(guard.expectedWorldSessionId, 42u);
+        EXPECT_EQ(guard.expectedLevelId, "lvl-1");
+        EXPECT_EQ(guard.expectedWorldName, "World One");
+    }
+
+    auto staleTime     = std::move(sink.pendingTime);
+    auto staleDaylight = std::move(sink.pendingDaylight);
+    auto staleWeather  = std::move(sink.pendingWeather);
+    ASSERT_TRUE(static_cast<bool>(staleTime));
+    ASSERT_TRUE(static_cast<bool>(staleDaylight));
+    ASSERT_TRUE(static_cast<bool>(staleWeather));
+
+    // Switch world session & generation, then fire the stale callbacks from the old world.
+    controller.advanceWorldGeneration();
+    sample.worldGeneration   = controller.worldGeneration();
+    sample.worldSessionId    = 43;
+    sample.expectedLevelId   = "lvl-2";
+    sample.expectedWorldName = "World Two";
+
+    staleTime(true);
+    staleDaylight(true);
+    staleWeather(true);
+
+    sink.deferTime     = false;
+    sink.deferDaylight = false;
+    sink.deferWeather  = false;
+    controller.enforce(sample);
+
+    EXPECT_EQ(sink.appliedLevelTimes.size(), 2u);
+    EXPECT_EQ(sink.daylightStopped.size(), 2u);
+    EXPECT_EQ(sink.weatherWrites.size(), 2u);
+    ASSERT_TRUE(sink.lastWeatherWriteGuard.has_value());
+    EXPECT_EQ(sink.lastWeatherWriteGuard->worldGeneration, 2u);
+    EXPECT_EQ(sink.lastWeatherWriteGuard->expectedWorldSessionId, 43u);
+    EXPECT_EQ(sink.lastWeatherWriteGuard->expectedLevelId, "lvl-2");
+    EXPECT_EQ(sink.lastWeatherWriteGuard->expectedWorldName, "World Two");
+}
+
+TEST(WorldEnvironmentApplierTest, UnsupportedCapabilitiesAreNotConfirmedAndDimensionIdPreserved) {
+    FakeWorldEnvironment    sink;
+    WorldEnvironmentApplier controller{sink};
+    controller.state().setRecordedTime(1000);
+    controller.state().noteStartRaining(65535);
+
+    auto sample                 = liveSample();
+    sample.dimensionId          = 1;
+    sample.supportsWeatherWrite = false;
+    sample.supportsFogWrite     = false;
+    sample.supportsDaylightStop = false;
+
+    controller.enforce(sample);
+    EXPECT_EQ(sample.dimensionId, std::optional<int32_t>{1});
+    EXPECT_EQ(sink.appliedLevelTimes, (std::vector<int>{1000}));
+    EXPECT_TRUE(sink.weatherWrites.empty());
+    EXPECT_TRUE(sink.daylightStopped.empty());
+
+    // Enabling weather + daylight stop later must write both (neither was falsely confirmed).
+    sample.supportsWeatherWrite = true;
+    sample.supportsDaylightStop = true;
+    controller.enforce(sample);
+    EXPECT_EQ(sink.daylightStopped.size(), 1u);
+    ASSERT_EQ(sink.weatherWrites.size(), 1u);
+    EXPECT_FALSE(sink.weatherWrites[0].writeFog);
+
+    // Enabling fog write later must rewrite weather with writeFog=true (fog was not falsely confirmed).
+    sample.supportsFogWrite = true;
+    controller.enforce(sample);
+    ASSERT_EQ(sink.weatherWrites.size(), 2u);
+    EXPECT_TRUE(sink.weatherWrites[1].writeFog);
+    EXPECT_FLOAT_EQ(sink.weatherWrites[1].fog, 1.0f);
+    EXPECT_EQ(sample.dimensionId, std::optional<int32_t>{1});
 }
 
 } // namespace

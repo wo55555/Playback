@@ -20,8 +20,14 @@ namespace playback::testing::fakes {
 
 class FakeGameRuntime final : public ports::IGameRuntime, public ports::IDimensionRuntime {
 public:
-    [[nodiscard]] ports::RuntimeCapabilities   capabilities() const noexcept override { return caps; }
-    [[nodiscard]] uint64_t                     worldSessionId() const noexcept override { return sessionId; }
+    [[nodiscard]] ports::RuntimeCapabilities capabilities() const noexcept override { return caps; }
+    [[nodiscard]] uint64_t                   worldSessionId() const noexcept override { return sessionId; }
+    [[nodiscard]] ports::ActiveWorldIdentity activeWorldIdentity() const override {
+        auto identity = worldIdentity;
+        if (identity.worldSessionId == 0) identity.worldSessionId = sessionId;
+        if (!identity.isRemoteServer) identity.isRemoteServer = inServer;
+        return identity;
+    }
     [[nodiscard]] ports::LocalIdentitySnapshot readLocalIdentity() const override { return localIdentity; }
 
     [[nodiscard]] bool isInWorld() const noexcept override { return inWorld; }
@@ -87,6 +93,8 @@ public:
     void deleteWorldAsync(std::string levelId, std::filesystem::path root) override {
         deletedWorlds.emplace_back(std::move(levelId), std::move(root));
     }
+
+    void cancelPendingWorldLaunch() override { ++cancelPendingWorldLaunchCalls; }
 
     void setInboundPacketObserver(InboundPacketObserver observer) override {
         inboundPacketObserver = std::move(observer);
@@ -157,15 +165,32 @@ public:
 
     void setDaylightCycleStopped(bool stopped) override { daylightStoppedCalls.push_back(stopped); }
 
-    void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback complete) override {
+    void
+    applyWorldTimeAsync(int32_t ticks, EnvApplyCallback complete, ports::WorldWriteGuard const& guard = {}) override {
+        lastWorldTimeWriteGuard = guard;
+        lastWorldWriteGuard     = guard;
         applyWorldTime(ticks);
         if (complete) complete(true);
     }
-    void pinWeatherAsync(float rain, float lightning, float fog, EnvApplyCallback complete) override {
+    void pinWeatherAsync(
+        float                         rain,
+        float                         lightning,
+        float                         fog,
+        EnvApplyCallback              complete,
+        ports::WorldWriteGuard const& guard = {}
+    ) override {
+        lastWeatherWriteGuard = guard;
+        lastWorldWriteGuard   = guard;
         pinWeather(rain, lightning, fog);
         if (complete) complete(true);
     }
-    void setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback complete) override {
+    void setDaylightCycleStoppedAsync(
+        bool                          stopped,
+        EnvApplyCallback              complete,
+        ports::WorldWriteGuard const& guard = {}
+    ) override {
+        lastDaylightWriteGuard = guard;
+        lastWorldWriteGuard    = guard;
         setDaylightCycleStopped(stopped);
         if (complete) complete(true);
     }
@@ -258,6 +283,7 @@ public:
         .clientTick      = true,
     };
     uint64_t                                sessionId{1};
+    ports::ActiveWorldIdentity              worldIdentity{};
     ports::LocalIdentitySnapshot            localIdentity{};
     bool                                    inWorld{false};
     bool                                    inServer{false};
@@ -298,6 +324,7 @@ public:
     std::string                                                lastLaunchedLevelName;
     std::optional<core::replay::ReplayWorldSpec>               lastLaunchedSpec;
     std::vector<std::pair<std::string, std::string>>           launchedWorlds;
+    int                                                        cancelPendingWorldLaunchCalls{0};
     int                                                        leaveWorldCalls{0};
     std::vector<std::pair<std::string, std::filesystem::path>> deletedWorlds;
     InboundPacketObserver                                      inboundPacketObserver;
@@ -312,6 +339,10 @@ public:
     std::vector<int32_t>                                       appliedWorldTimes;
     std::optional<std::tuple<float, float, float>>             pinnedWeather;
     std::vector<bool>                                          daylightStoppedCalls;
+    std::optional<ports::WorldWriteGuard>                      lastWorldTimeWriteGuard;
+    std::optional<ports::WorldWriteGuard>                      lastWeatherWriteGuard;
+    std::optional<ports::WorldWriteGuard>                      lastDaylightWriteGuard;
+    std::optional<ports::WorldWriteGuard>                      lastWorldWriteGuard;
     std::vector<bool>                                          worldEnvActiveCalls;
     std::vector<PublishedWorldTimeState>                       publishedWorldTimeStates;
     std::vector<std::optional<double>>                         publishedWorldTimeOverrides;

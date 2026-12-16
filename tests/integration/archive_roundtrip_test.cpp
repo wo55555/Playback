@@ -500,7 +500,8 @@ TEST(ArchiveRoundtripTest, ReplayEnginePlaysBackRecordedEntitiesAndChunks) {
     runtime.leaveWorldDone = true;
     for (int i = 0; i < 20 && !session.hasJoinedReplayWorld(); ++i) {
         session.tickFrame(0.1f);
-        if (!runtime.launchedWorlds.empty()) {
+        if (!runtime.inWorld && !runtime.launchedWorlds.empty()) {
+            ++runtime.sessionId;
             runtime.inWorld = true;
         }
     }

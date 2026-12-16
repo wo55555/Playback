@@ -2,8 +2,8 @@
 namespace playerGame {
 struct Access {
     uintptr_t pc;
-    char kind; // a = address, p = pair, upper case = store
-    int base, reg, off, imm;
+    char      kind; // a = address, p = pair, upper case = store
+    int       base, reg, off, imm;
 };
 using Fields = std::vector<Access>;
 
@@ -15,64 +15,76 @@ uint32_t word(RuntimeImage const& img, uintptr_t pc) {
 // Track copies of the object argument, including addresses of nested payloads.
 // With no argument, retain the original base for matching local instruction groups.
 Fields fields(RuntimeImage const& img, uintptr_t fn, int arg = -1, std::set<uintptr_t> const* roots = nullptr) {
-    Fields result;
-    constexpr int unknown = -0x40000000;
-    std::array<int, 32> bias, imm{};
+    Fields               result;
+    constexpr int        unknown = -0x40000000;
+    std::array<int, 32>  bias, imm{};
     std::array<bool, 32> saved{};
     bias.fill(unknown);
     size_t until = 0;
     if (arg >= 0) bias[arg] = 0;
     auto [p, n] = img.getInsns(fn, img.funcSize(fn) / 4);
     for (size_t i = 0; i < n; ++i) {
-        auto w = p[i];
+        auto w  = p[i];
         auto pc = fn + i * 4;
-        int d = w & 31, r = (w >> 5) & 31;
+        int  d = w & 31, r = (w >> 5) & 31;
         auto emit = [&](char k, int off) {
             bool raw = arg < 0 && !roots;
             if (r != 31 && (raw || (bias[r] != unknown && (!roots || i <= until))))
                 result.push_back({pc, k, r, d, off + (raw ? 0 : bias[r]), imm[d]});
         };
-        auto kill = [&](int reg) { bias[reg] = unknown; imm[reg] = 0; };
+        auto kill = [&](int reg) {
+            bias[reg] = unknown;
+            imm[reg]  = 0;
+        };
         if (auto m = decMovXReg(w)) {
-            bias[d] = bias[m->src]; imm[d] = imm[m->src];
+            bias[d] = bias[m->src];
+            imm[d]  = imm[m->src];
             if (arg >= 0 && !roots && d >= 19 && d <= 28 && bias[d] == 0) saved[d] = true;
         } else if (auto a = decAddXUimm(w)) {
             emit('a', a->imm);
             bias[d] = bias[r] == unknown ? unknown : bias[r] + int(a->imm);
-            imm[d] = 0;
+            imm[d]  = 0;
         } else if ((w & 0x3a000000u) == 0x28000000u || (w & 0x3b000000u) == 0x39000000u
                    || (w & 0x3b200000u) == 0x38000000u) {
             bool pair = !(w & (1u << 28)), vec = w & (1u << 26), load = w & (1u << 22);
             bool scaled = !pair && (w & (1u << 24));
-            int mode = scaled ? 0 : (w >> (pair ? 23 : 10)) & 3, size = w >> 30;
-            int scale = pair ? (vec ? size + 2 : 2 + (size >> 1)) : vec && (w & (1u << 23)) ? 4 : size;
-            int delta = pair ? int(signExt((w >> 15) & 127, 7)) * (1 << scale)
-                      : scaled ? int((w >> 10) & 4095) << scale : int(signExt((w >> 12) & 511, 9));
-            char k = (vec ? "bhsdq" : "bhwx")[scale];
+            int  mode = scaled ? 0 : (w >> (pair ? 23 : 10)) & 3, size = w >> 30;
+            int  scale = pair ? (vec ? size + 2 : 2 + (size >> 1)) : vec && (w & (1u << 23)) ? 4 : size;
+            int  delta = pair   ? int(signExt((w >> 15) & 127, 7)) * (1 << scale)
+                       : scaled ? int((w >> 10) & 4095) << scale
+                                : int(signExt((w >> 12) & 511, 9));
+            char k     = (vec ? "bhsdq" : "bhwx")[scale];
             if (!vec && pair && scale == 3 && load) k = 'p';
             if (!vec && !pair && !size && mode == 3 && load) k = 'n';
             if (pair || vec || !(w & (1u << 23))) emit(load ? k : char(k - 'a' + 'A'), mode == 1 ? 0 : delta);
             if ((mode & 1) && bias[r] != unknown) bias[r] += delta;
             if (!vec && load) {
-                auto restore = [&](int t) { if ((r != 31 && r != 29) || t < 19) kill(t); };
+                auto restore = [&](int t) {
+                    if ((r != 31 && r != 29) || t < 19) kill(t);
+                };
                 restore(d);
                 if (pair) restore((w >> 10) & 31);
             }
         } else if ((w & 0xfc000000u) == 0x94000000u || (w & 0xfffffc1fu) == 0xd63f0000u) {
             for (int t = 0; t < 19; ++t) kill(t);
-        } else if (auto z = decMovzW(w)) { kill(d); imm[d] = z->imm16; }
-        else if (decMovWReg(w)) { bias[d] = unknown; imm[d] = imm[(w >> 16) & 31]; }
-        else if ((w & 0x1f000000u) == 0x10000000u || decSubXUimm(w) || (w & 0xffe08000u) == 0x9b000000u) kill(d);
+        } else if (auto z = decMovzW(w)) {
+            kill(d);
+            imm[d] = z->imm16;
+        } else if (decMovWReg(w)) {
+            bias[d] = unknown;
+            imm[d]  = imm[(w >> 16) & 31];
+        } else if ((w & 0x1f000000u) == 0x10000000u || decSubXUimm(w) || (w & 0xffe08000u) == 0x9b000000u) kill(d);
         else if (arg >= 0 && !roots) {
-            auto b = decBBl(w, pc);
+            auto b  = decBBl(w, pc);
             auto br = decBrBlr(w);
             if (w == kInsnRet || (b && !b->isBl) || (br && !br->isBlr))
-                for (int t = 19; t <= 28; ++t) if (saved[t]) bias[t] = imm[t] = 0;
+                for (int t = 19; t <= 28; ++t)
+                    if (saved[t]) bias[t] = imm[t] = 0;
         }
         if (roots && roots->count(pc)) {
             bias.fill(unknown);
             bias[(w & 0xfc000000u) == 0x94000000u ? 0 : d] = 0;
-            until = i + 40;
+            until                                          = i + 40;
         }
         kill(31);
     }
@@ -81,19 +93,17 @@ Fields fields(RuntimeImage const& img, uintptr_t fn, int arg = -1, std::set<uint
 
 bool has(Fields const& f, std::string_view kinds, int off) {
     return off >= 0 && std::any_of(f.begin(), f.end(), [&](Access const& a) {
-        return a.off == off && kinds.find(a.kind) != kinds.npos;
-    });
+               return a.off == off && kinds.find(a.kind) != kinds.npos;
+           });
 }
 
 uintptr_t address(RuntimeImage const& img, uintptr_t pc) {
     auto w = word(img, pc);
-    if ((w & 0x9f000000u) == 0x10000000u)
-        return pc + signExt(((w >> 3) & 0x1ffffc) | ((w >> 29) & 3), 21);
+    if ((w & 0x9f000000u) == 0x10000000u) return pc + signExt(((w >> 3) & 0x1ffffc) | ((w >> 29) & 3), 21);
     if (auto a = decAddXUimm(w)) {
         for (int i = 1; i <= 12; ++i) {
             auto prev = pc - i * 4;
-            if (auto page = decAdrp(word(img, prev), prev); page && page->rd == a->rn)
-                return page->page + a->imm;
+            if (auto page = decAdrp(word(img, prev), prev); page && page->rd == a->rn) return page->page + a->imm;
         }
     }
     return 0;
@@ -122,8 +132,11 @@ int callback(RuntimeImage const& img, uintptr_t ref, char kind, bool allowSetter
                 if (auto l = decLdpXSigned(w); (pair || kind == 'X') && l && !l->rn && !l->off && l->rt1 == a.reg)
                     return a.off;
                 if (pair) continue;
-                auto load = kind == 'S' ? decLdrSUimm(w) : kind == 'W' ? decLdrWUimm(w)
-                          : kind == 'X' ? decLdrXUimm(w) : kind == 'B' ? decLdrbUimm(w) : decLdrQUimm(w);
+                auto load = kind == 'S' ? decLdrSUimm(w)
+                          : kind == 'W' ? decLdrWUimm(w)
+                          : kind == 'X' ? decLdrXUimm(w)
+                          : kind == 'B' ? decLdrbUimm(w)
+                                        : decLdrQUimm(w);
                 if (load && load->rn == 0 && load->rt == a.reg && !load->off) return a.off;
             }
         }
@@ -133,7 +146,7 @@ int callback(RuntimeImage const& img, uintptr_t ref, char kind, bool allowSetter
         for (size_t i = 0; i < count; ++i) {
             auto call = decBBl(ins[i], fn + i * 4);
             if (!call || !call->isBl) continue;
-            auto w = word(img, img.resolveCallTarget(call->target));
+            auto w     = word(img, img.resolveCallTarget(call->target));
             auto store = kind == 'X' ? decStrXUimm(w) : kind == 'W' ? decStrWUimm(w) : decStrbUimm(w);
             if (store && store->rn == 0 && store->rt == 1) return store->off;
         }
@@ -157,8 +170,7 @@ void launchCtorFields(RuntimeImage const& img, AndroidGameAnchors& out) {
                 continue;
             if (a.kind == 'H' && a.off + 1 == p.levelSettingsRainLevelOff - 3)
                 p.levelSettingsImmutableWorldOff = a.off + 1;
-            if (a.kind == 'B' && a.off == p.levelSettingsRainLevelOff - 3)
-                p.levelSettingsImmutableWorldOff = a.off;
+            if (a.kind == 'B' && a.off == p.levelSettingsRainLevelOff - 3) p.levelSettingsImmutableWorldOff = a.off;
         }
     }
     if (!out.levelSettingsFromLevelDataCtorVa || p.levelSettingsLanBroadcastIntentOff < 0) return;
@@ -186,9 +198,9 @@ void rules(RuntimeImage const& img, AndroidGameAnchors& out, uintptr_t vt, uintp
     // Unwind cleanup after RET calls the destructor, which installs the same
     // vtable but uses a saved base whose writeback bias was reset at RET.
     auto [ctorIns, ctorCount] = img.getInsns(ctor, img.funcSize(ctor) / 4);
-    size_t end = 0;
+    size_t end                = 0;
     while (end < ctorCount && ctorIns[end] != kInsnRet) ++end;
-    auto ctorEnd = ctor + end * 4;
+    auto ctorEnd  = ctor + end * 4;
     auto accesses = fields(img, ctor, 0);
     std::erase_if(accesses, [&](Access const& a) { return a.pc >= ctorEnd; });
     p.levelSettingsGameRulesOff = installs(ctor, accesses);
@@ -207,13 +219,17 @@ void rules(RuntimeImage const& img, AndroidGameAnchors& out, uintptr_t vt, uintp
     // Follow the registration helpers and adjacent GameRules accessors. MADD's
     // accumulator must be the vector begin loaded by the same function.
     std::set<uintptr_t> methods{registration}, helpers, calls;
-    struct Product { uintptr_t fn, pc; int stride; };
+    struct Product {
+        uintptr_t fn, pc;
+        int       stride;
+    };
     std::vector<Product> products;
-    auto it = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), registration);
+    auto                 it = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), registration);
     for (int i = 0; i < 64 && it != img.ehStarts.end(); ++i, ++it) methods.insert(*it);
     auto [code, count] = img.getInsns(registration, img.funcSize(registration) / 4);
     for (size_t i = 0; i < count; ++i)
-        if (auto b = decBBl(code[i], registration + i * 4); b && b->isBl && img.isText(b->target)) methods.insert(b->target);
+        if (auto b = decBBl(code[i], registration + i * 4); b && b->isBl && img.isText(b->target))
+            methods.insert(b->target);
     for (auto fn : methods) {
         auto [ins, n] = img.getInsns(fn, img.funcSize(fn) / 4);
         for (size_t i = 0; i < n; ++i) {
@@ -230,7 +246,7 @@ void rules(RuntimeImage const& img, AndroidGameAnchors& out, uintptr_t vt, uintp
             if (stride <= 0 || stride % 8 || acc == 31) continue;
             products.push_back({fn, fn + i * 4, stride});
             if (p.gameRuleStride < 0 && vec >= 0 && dst == 0 && has(fields(img, fn, 0), "xp", vec)) {
-                p.gameRuleStride = stride;
+                p.gameRuleStride  = stride;
                 p.gameRulesVecOff = vec;
             }
         }
@@ -239,12 +255,15 @@ void rules(RuntimeImage const& img, AndroidGameAnchors& out, uintptr_t vt, uintp
     Fields members;
     for (auto fn : methods) {
         std::set<uintptr_t> roots;
-        for (auto m : products) if (m.fn == fn && m.stride == p.gameRuleStride) roots.insert(m.pc);
+        for (auto m : products)
+            if (m.fn == fn && m.stride == p.gameRuleStride) roots.insert(m.pc);
         if (roots.empty()) continue;
         helpers.insert(fn);
-        for (auto a : fields(img, fn)) if (a.kind == 'n' && a.off > 0 && a.off + 24 <= p.gameRuleStride)
-            for (auto pc : roots) if (pc < a.pc && a.pc <= pc + 16 * 4 && int(word(img, pc) & 31) == a.base)
-                p.gameRuleNameOff = a.off;
+        for (auto a : fields(img, fn))
+            if (a.kind == 'n' && a.off > 0 && a.off + 24 <= p.gameRuleStride)
+                for (auto pc : roots)
+                    if (pc < a.pc && a.pc <= pc + 16 * 4 && int(word(img, pc) & 31) == a.base)
+                        p.gameRuleNameOff = a.off;
         for (auto a : fields(img, fn, -1, &roots)) members.push_back(a);
     }
     for (size_t i = 0; i < count; ++i) {
@@ -254,17 +273,22 @@ void rules(RuntimeImage const& img, AndroidGameAnchors& out, uintptr_t vt, uintp
     auto writes = fields(img, registration, -1, &calls);
     writes.insert(writes.end(), members.begin(), members.end());
     std::set<int> ones, twos;
-    for (auto a : writes) if (a.kind == 'B' && a.off >= 0 && a.off < p.gameRuleNameOff) {
-        if (a.imm == 1) ones.insert(a.off);
-        if (a.imm == 2) twos.insert(a.off);
-    }
-    for (int t : twos) if (ones.count(t) && ones.count(t - 1)) {
-        p.gameRuleEnabledOff = t - 1;
-        p.gameRuleTypeOff = t;
-        for (int v = t + 1; v < p.gameRuleNameOff; ++v)
-            if (!(v % 4) && has(writes, "B", v) && has(writes, "W", v)) { p.gameRuleValueOff = v; break; }
-        break;
-    }
+    for (auto a : writes)
+        if (a.kind == 'B' && a.off >= 0 && a.off < p.gameRuleNameOff) {
+            if (a.imm == 1) ones.insert(a.off);
+            if (a.imm == 2) twos.insert(a.off);
+        }
+    for (int t : twos)
+        if (ones.count(t) && ones.count(t - 1)) {
+            p.gameRuleEnabledOff = t - 1;
+            p.gameRuleTypeOff    = t;
+            for (int v = t + 1; v < p.gameRuleNameOff; ++v)
+                if (!(v % 4) && has(writes, "B", v) && has(writes, "W", v)) {
+                    p.gameRuleValueOff = v;
+                    break;
+                }
+            break;
+        }
 }
 } // namespace playerGame
 
@@ -272,16 +296,44 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
     using namespace playerGame;
     auto& p = out.packets;
     enum LaunchLabel {
-        Seed = 12, GameType, Generator, Spawn, Multiplayer, Lan, DisableInteractions,
-        LegacyMultiplayer, LegacyLan, LegacyDisableInteractions
+        Seed = 12,
+        GameType,
+        Generator,
+        Spawn,
+        Multiplayer,
+        Lan,
+        DisableInteractions,
+        LegacyMultiplayer,
+        LegacyLan,
+        LegacyDisableInteractions,
+        LevelId,
+        LevelName
     };
     std::vector<std::string_view> const names{
-        "15StartGamePacket", "15AddPlayerPacket", "16PlayerListPacket", "9GameRules",
-        "Day Cycle Stop Time", "Rain Level", "Lightning Level", "doDayLightCycle", "doWeatherCycle",
-        "UUID", "Actor Unique ID", "Player Name",
-        "Seed", "Game Type", "Generator Type", "Default Spawn Block Position", "Multiplayer Game Intent",
-        "LAN Broadcast Intent", "Disable Player Interactions", "Was Multiplayer intended to be enabled?",
-        "Was LAN broadcasting intended to be enabled?", "DisablePlayerInteractions ?"
+        "15StartGamePacket",
+        "15AddPlayerPacket",
+        "16PlayerListPacket",
+        "9GameRules",
+        "Day Cycle Stop Time",
+        "Rain Level",
+        "Lightning Level",
+        "doDayLightCycle",
+        "doWeatherCycle",
+        "UUID",
+        "Actor Unique ID",
+        "Player Name",
+        "Seed",
+        "Game Type",
+        "Generator Type",
+        "Default Spawn Block Position",
+        "Multiplayer Game Intent",
+        "LAN Broadcast Intent",
+        "Disable Player Interactions",
+        "Was Multiplayer intended to be enabled?",
+        "Was LAN broadcasting intended to be enabled?",
+        "DisablePlayerInteractions ?",
+        "Level ID",
+        "Level Name"
     };
     auto cache = img.findRodataCstrExactBatch(names);
     auto table = [&](int i) {
@@ -291,44 +343,47 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
     auto slot = [&](VtableCandidate const& v, int i) -> uintptr_t {
         return i >= 0 && size_t(i) < v.slots.size() ? img.resolveVeneer(v.slots[i]) : 0;
     };
-    auto start = table(0), add = table(1), list = table(2);
+    auto                   start = table(0), add = table(1), list = table(2);
     std::vector<uintptr_t> targets;
     for (size_t i = 4; i < names.size(); ++i)
         for (auto va : cache[names[i]]) targets.push_back(va);
-    auto xrefs = img.findAdrpAddXrefsBatch(targets);
+    auto                                xrefs = img.findAdrpAddXrefsBatch(targets);
     std::vector<std::vector<uintptr_t>> refs(names.size());
     for (size_t i = 4; i < names.size(); ++i)
-        for (auto va : cache[names[i]]) for (auto pc : xrefs[va]) refs[i].push_back(pc);
+        for (auto va : cache[names[i]])
+            for (auto pc : xrefs[va]) refs[i].push_back(pc);
     auto related = [&](uintptr_t pc, int label) -> uintptr_t {
         auto [lo, hi] = img.funcBounds(pc);
-        for (auto ref : refs[label]) if (ref >= lo && ref < hi) return ref;
+        for (auto ref : refs[label])
+            if (ref >= lo && ref < hi) return ref;
         return 0;
     };
-    for (auto ref : refs[7]) if (related(ref, 8)) {
-        rules(img, out, table(3).vtable, img.funcBounds(ref).first);
-        break;
-    }
+    for (auto ref : refs[7])
+        if (related(ref, 8)) {
+            rules(img, out, table(3).vtable, img.funcBounds(ref).first);
+            break;
+        }
     for (auto ref : refs[4]) {
         auto rain = related(ref, 5), lightning = related(ref, 6);
         if (!rain || !lightning) continue;
-        auto lsFn = img.funcBounds(ref).first;
+        auto lsFn  = img.funcBounds(ref).first;
         auto spawn = related(ref, Spawn), disable = related(ref, DisableInteractions);
-        int day = callback(img, ref, 'W'), r = callback(img, rain, 'S'), l = callback(img, lightning, 'S');
+        int  day = callback(img, ref, 'W'), r = callback(img, rain, 'S'), l = callback(img, lightning, 'S');
         if (spawn && disable && day >= 0 && r > day && l == r + 4) {
-            p.levelSettingsSeedOff = callback(img, related(ref, Seed), 'X', true);
-            p.levelSettingsGameTypeOff = callback(img, related(ref, GameType), 'W');
-            p.levelSettingsGeneratorOff = callback(img, related(ref, Generator), 'W');
+            p.levelSettingsSeedOff         = callback(img, related(ref, Seed), 'X', true);
+            p.levelSettingsGameTypeOff     = callback(img, related(ref, GameType), 'W');
+            p.levelSettingsGeneratorOff    = callback(img, related(ref, Generator), 'W');
             p.levelSettingsDefaultSpawnOff = callback(img, spawn, 'X');
             if (p.levelSettingsDefaultSpawnOff < 0) p.levelSettingsDefaultSpawnOff = callback(img, spawn, 'W');
-            p.levelSettingsMultiplayerIntentOff = callback(img, related(ref, Multiplayer), 'B');
-            p.levelSettingsLanBroadcastIntentOff = callback(img, related(ref, Lan), 'B');
+            p.levelSettingsMultiplayerIntentOff         = callback(img, related(ref, Multiplayer), 'B');
+            p.levelSettingsLanBroadcastIntentOff        = callback(img, related(ref, Lan), 'B');
             p.levelSettingsDisablePlayerInteractionsOff = callback(img, disable, 'B');
         } else {
             // Preserve weather-only matches while looking for a complete launch schema or writer.
             if (day >= 0 && r > day && l == r + 4) {
                 p.levelSettingsDayCycleStopTimeOff = day;
-                p.levelSettingsRainLevelOff = r;
-                p.levelSettingsLightningLevelOff = l;
+                p.levelSettingsRainLevelOff        = r;
+                p.levelSettingsLightningLevelOff   = l;
             }
             day = -1;
             // BinaryStream labels and their scalar loads/stores share the same object.
@@ -337,12 +392,12 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
             auto nearest = [&](uintptr_t label, char kind) {
                 if (!label) return -1;
                 uintptr_t distance = 32 * 4;
-                int off = -1;
+                int       off      = -1;
                 for (auto a : direct) {
                     auto delta = a.pc > label ? a.pc - label : label - a.pc;
                     if (a.kind == kind && delta < distance) {
                         distance = delta;
-                        off = a.off;
+                        off      = a.off;
                     }
                 }
                 return off;
@@ -351,30 +406,31 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
                 if ((a.kind != 'w' && a.kind != 'W') || a.base < 19 || a.base > 28) continue;
                 if (a.off != nearest(ref, a.kind)) continue;
                 char scalar = a.kind == 'w' ? 's' : 'S';
-                int first = nearest(rain, scalar), second = nearest(lightning, scalar);
+                int  first = nearest(rain, scalar), second = nearest(lightning, scalar);
                 if (first <= a.off || second != first + 4) continue;
                 if (a.kind == 'W') {
                     p.levelSettingsDayCycleStopTimeOff = a.off;
-                    p.levelSettingsRainLevelOff = first;
-                    p.levelSettingsLightningLevelOff = second;
+                    p.levelSettingsRainLevelOff        = first;
+                    p.levelSettingsLightningLevelOff   = second;
                     continue;
                 }
-                day = a.off;
-                r = first;
-                l = second;
-                auto read = [&](int label, char kind) { return nearest(related(ref, label), kind); };
-                p.levelSettingsSeedOff = read(Seed, 'x');
-                p.levelSettingsGameTypeOff = read(GameType, 'w');
+                day                         = a.off;
+                r                           = first;
+                l                           = second;
+                auto read                   = [&](int label, char kind) { return nearest(related(ref, label), kind); };
+                p.levelSettingsSeedOff      = read(Seed, 'x');
+                p.levelSettingsGameTypeOff  = read(GameType, 'w');
                 p.levelSettingsGeneratorOff = read(Generator, 'w');
-                p.levelSettingsMultiplayerIntentOff = read(LegacyMultiplayer, 'b');
-                p.levelSettingsLanBroadcastIntentOff = read(LegacyLan, 'b');
+                p.levelSettingsMultiplayerIntentOff         = read(LegacyMultiplayer, 'b');
+                p.levelSettingsLanBroadcastIntentOff        = read(LegacyLan, 'b');
                 p.levelSettingsDisablePlayerInteractionsOff = read(LegacyDisableInteractions, 'b');
                 // BlockPos is serialized as three consecutive word reads before GameRules.
                 int start = -1, count = 0;
                 for (auto v : direct) {
                     if (v.base != a.base || v.kind != 'w') continue;
-                    if (p.levelSettingsDisablePlayerInteractionsOff < 0 || v.off <= p.levelSettingsDisablePlayerInteractionsOff
-                        || v.off >= p.levelSettingsGameRulesOff) continue;
+                    if (p.levelSettingsDisablePlayerInteractionsOff < 0
+                        || v.off <= p.levelSettingsDisablePlayerInteractionsOff || v.off >= p.levelSettingsGameRulesOff)
+                        continue;
                     if (!count || v.off != start + count * 4) {
                         start = v.off;
                         count = 0;
@@ -389,8 +445,8 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
         }
         if (day >= 0 && r > day && l == r + 4) {
             p.levelSettingsDayCycleStopTimeOff = day;
-            p.levelSettingsRainLevelOff = r;
-            p.levelSettingsLightningLevelOff = l;
+            p.levelSettingsRainLevelOff        = r;
+            p.levelSettingsLightningLevelOff   = l;
             break;
         }
     }
@@ -411,20 +467,69 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
     };
     auto sw = written(start);
     auto sh = fields(img, out.cnhHandleStartGameVa, 2);
-    for (auto a : sh) if (a.kind == 'a' && a.off > 0 && has(sw, "a", a.off))
-        if (p.startGameSettingsOff < 0 || a.off < p.startGameSettingsOff)
-            p.startGameSettingsOff = a.off;
-    for (auto f : {&sh, &sw}) for (auto a : *f) {
-        if (p.startGamePosOff >= 0 || a.kind != 'x' || !has(*f, "x", a.off + 8) || !has(*f, "w", a.off + 16)) continue;
-        int pos = a.off + 20;
-        if (f == &sh ? !(has(sh, "a", pos) && has(sh, "a", pos + 12))
-                     : !(has(sw, "s", pos) && has(sw, "s", pos + 4) && has(sw, "s", pos + 8)
-                         && has(sw, "s", pos + 12) && has(sw, "s", pos + 16))) continue;
-        p.startGameEntityIdOff = a.off;
-        p.startGameRuntimeIdOff = a.off + 8;
-        p.startGamePlayerGameTypeOff = a.off + 16;
-        p.startGamePosOff = pos;
-        p.startGameRotOff = pos + 12;
+    for (auto a : sh)
+        if (a.kind == 'a' && a.off > 0 && has(sw, "a", a.off))
+            if (p.startGameSettingsOff < 0 || a.off < p.startGameSettingsOff) p.startGameSettingsOff = a.off;
+    for (auto f : {&sh, &sw})
+        for (auto a : *f) {
+            if (p.startGamePosOff >= 0 || a.kind != 'x' || !has(*f, "x", a.off + 8) || !has(*f, "w", a.off + 16))
+                continue;
+            int pos = a.off + 20;
+            if (f == &sh ? !(has(sh, "a", pos) && has(sh, "a", pos + 12))
+                         : !(has(sw, "s", pos) && has(sw, "s", pos + 4) && has(sw, "s", pos + 8)
+                             && has(sw, "s", pos + 12) && has(sw, "s", pos + 16)))
+                continue;
+            p.startGameEntityIdOff       = a.off;
+            p.startGameRuntimeIdOff      = a.off + 8;
+            p.startGamePlayerGameTypeOff = a.off + 16;
+            p.startGamePosOff            = pos;
+            p.startGameRotOff            = pos + 12;
+        }
+    if (p.startGameSettingsOff >= 0) {
+        for (auto idRef : refs[LevelId]) {
+            auto nameRef = related(idRef, LevelName);
+            if (!nameRef) continue;
+            int idOff   = callback(img, idRef, 'a');
+            int nameOff = callback(img, nameRef, 'a');
+            if (idOff > 0 && nameOff > idOff
+                && (p.startGameRotOff < 0 || p.startGameSettingsOff + idOff > p.startGameRotOff)) {
+                p.startGameLevelIdOff   = p.startGameSettingsOff + idOff;
+                p.startGameLevelNameOff = p.startGameSettingsOff + nameOff;
+                break;
+            }
+        }
+    }
+    if (p.startGameLevelIdOff < 0 || p.startGameLevelNameOff < 0) {
+        auto startWriters  = writers(start);
+        auto nearestString = [&](uintptr_t fn, uintptr_t ref, int minOff, int maxOff) {
+            uintptr_t bestPc  = 0;
+            int       bestOff = -1;
+            for (auto a : sw) {
+                if (a.pc < fn || a.pc >= ref || ref - a.pc > 32 * 4) continue;
+                if (a.kind != 'b' || a.off <= 0 || (minOff >= 0 && a.off <= minOff) || (maxOff >= 0 && a.off > maxOff)
+                    || a.off % 8)
+                    continue;
+                if (!has(sw, "a", a.off + 1) || !has(sw, "x", a.off + 8)) continue;
+                if (a.pc > bestPc) {
+                    bestPc  = a.pc;
+                    bestOff = a.off;
+                }
+            }
+            return bestOff;
+        };
+        for (auto idRef : refs[LevelId]) {
+            auto fn = img.funcBounds(idRef).first;
+            if (!startWriters.count(fn)) continue;
+            auto nameRef = related(idRef, LevelName);
+            if (!nameRef) continue;
+            int idOff = nearestString(fn, idRef, p.startGameRotOff, -1);
+            if (idOff < 0) continue;
+            int nameOff = nearestString(fn, nameRef, idOff, idOff + 48);
+            if (nameOff < 0) continue;
+            p.startGameLevelIdOff   = idOff;
+            p.startGameLevelNameOff = nameOff;
+            break;
+        }
     }
     auto legacy = [](Fields const& f) {
         int uuid = -1, name = -1, last = -1;
@@ -433,60 +538,70 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
                 if (uuid < 0 && last >= 0 && a.off == last + 8) uuid = last;
                 last = a.off;
             }
-            if (name < 0 && (a.kind == 'b' || a.kind == 'n') && has(f, "a", a.off + 1) && has(f, "p", a.off + 8)) name = a.off;
+            if (name < 0 && (a.kind == 'b' || a.kind == 'n') && has(f, "a", a.off + 1) && has(f, "p", a.off + 8))
+                name = a.off;
         }
         return std::pair{uuid, name};
     };
     auto aw = written(add);
     auto ah = fields(img, out.cnhHandleAddPlayerVa, 2);
     for (auto a : ah) {
-        if (a.kind == 'a' && a.reg == 0) for (int i = 1; i <= 6; ++i) {
-            auto pc = a.pc + i * 4;
-            auto b = decBBl(word(img, pc), pc);
-            if (!b || !b->isBl) continue;
-            auto fn = img.resolveCallTarget(b->target);
-            auto x = decLdrXUimm(word(img, fn));
-            if (x && !x->rt && !x->rn && word(img, fn + 4) == kInsnRet && p.addPlayerTargetUniqueIdOff < 0)
-                p.addPlayerTargetUniqueIdOff = a.off + x->off;
-            break;
-        }
-        if ((a.kind == 'p' || a.kind == 'a' || a.kind == 'q') && has(aw, "apq", a.off)
-            && has(ah, "a", a.off + 16) && has(ah, "x", a.off + 40)) {
-            p.addPlayerUuidOff = a.off;
-            p.addPlayerNameOff = a.off + 16;
+        if (a.kind == 'a' && a.reg == 0)
+            for (int i = 1; i <= 6; ++i) {
+                auto pc = a.pc + i * 4;
+                auto b  = decBBl(word(img, pc), pc);
+                if (!b || !b->isBl) continue;
+                auto fn = img.resolveCallTarget(b->target);
+                auto x  = decLdrXUimm(word(img, fn));
+                if (x && !x->rt && !x->rn && word(img, fn + 4) == kInsnRet && p.addPlayerTargetUniqueIdOff < 0)
+                    p.addPlayerTargetUniqueIdOff = a.off + x->off;
+                break;
+            }
+        if ((a.kind == 'p' || a.kind == 'a' || a.kind == 'q') && has(aw, "apq", a.off) && has(ah, "a", a.off + 16)
+            && has(ah, "x", a.off + 40)) {
+            p.addPlayerUuidOff      = a.off;
+            p.addPlayerNameOff      = a.off + 16;
             p.addPlayerRuntimeIdOff = p.addPlayerNameOff + 24;
-            for (auto t : ah) if (t.kind == 'w' && t.pc + 6 * 4 >= a.pc && t.pc <= a.pc + 6 * 4) p.addPlayerGameTypeOff = t.off;
+            for (auto t : ah)
+                if (t.kind == 'w' && t.pc + 6 * 4 >= a.pc && t.pc <= a.pc + 6 * 4) p.addPlayerGameTypeOff = t.off;
         }
         if (a.kind == 'd' && has(ah, "s", a.off + 8)) {
-            for (auto pos : ah) if (pos.kind == 'a' && pos.reg == 1 && pos.pc > a.pc && pos.pc < a.pc + 6 * 4) {
-                p.addPlayerPosOff = pos.off;
-                p.addPlayerRotOff = a.off;
-                p.addPlayerHeadYawOff = a.off + 8;
-            }
+            for (auto pos : ah)
+                if (pos.kind == 'a' && pos.reg == 1 && pos.pc > a.pc && pos.pc < a.pc + 6 * 4) {
+                    p.addPlayerPosOff     = pos.off;
+                    p.addPlayerRotOff     = a.off;
+                    p.addPlayerHeadYawOff = a.off + 8;
+                }
         }
     }
     if (has(aw, "sd", p.addPlayerPosOff) && has(aw, "sd", p.addPlayerRotOff) && has(aw, "s", p.addPlayerHeadYawOff)) {
-        auto [u, name] = legacy(aw);
-        p.addPlayerUuidOff = u;
-        p.addPlayerNameOff = name;
+        auto [u, name]               = legacy(aw);
+        p.addPlayerUuidOff           = u;
+        p.addPlayerNameOff           = name;
         p.addPlayerTargetUniqueIdOff = -1;
         bool named = false, yaw = false;
-        int abilities = -1;
+        int  abilities = -1;
         for (auto a : aw) {
             if (a.kind == 'h' && (word(img, a.pc) & 0xffe00c00u) == 0x78400c00u) abilities = a.base;
             if (a.kind == 'p' && a.off == name + 8) named = true;
             if (a.kind == 's' && a.off == p.addPlayerHeadYawOff) yaw = true;
-            if (named && a.kind == 'x' && a.off != u && a.off != u + 8) { p.addPlayerRuntimeIdOff = a.off; named = false; }
-            if (yaw && a.kind == 'w') { p.addPlayerGameTypeOff = a.off; yaw = false; }
+            if (named && a.kind == 'x' && a.off != u && a.off != u + 8) {
+                p.addPlayerRuntimeIdOff = a.off;
+                named                   = false;
+            }
+            if (yaw && a.kind == 'w') {
+                p.addPlayerGameTypeOff = a.off;
+                yaw                    = false;
+            }
             if (a.kind == 'x' && a.base == abilities && a.off != u && a.off != u + 8 && p.addPlayerTargetUniqueIdOff < 0
                 && (word(img, a.pc) & 0xfff00c00u) == 0xf8500000u)
                 p.addPlayerTargetUniqueIdOff = a.off;
         }
     }
 
-    auto dtor = slot(list, 0);
-    auto df = fields(img, dtor, 0);
-    auto raw = fields(img, dtor);
+    auto dtor     = slot(list, 0);
+    auto df       = fields(img, dtor, 0);
+    auto raw      = fields(img, dtor);
     auto [ins, n] = img.getInsns(dtor, img.funcSize(dtor) / 4);
     for (auto a : df) {
         if (a.kind != 'p' && !(a.kind == 'x' && has(df, "x", a.off - 8))) continue;
@@ -497,25 +612,25 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
             int stride = sub->imm;
             if (stride <= p.playerListEntryStride) continue;
             p.playerListEntriesVecOff = a.kind == 'p' ? a.off : a.off - 8;
-            p.playerListEntryStride = stride;
+            p.playerListEntryStride   = stride;
             for (auto t : raw) {
                 if (t.kind != 'w' || (t.base != end && t.base != sub->rd)) continue;
                 int tag = t.off < 0 ? stride + t.off : t.off;
                 if (tag <= 0 || tag + 4 > stride) continue;
-                int dispatch = -1;
-                bool cmn = false;
+                int  dispatch = -1;
+                bool cmn      = false;
                 for (int j = 1; j <= (cmn ? 16 : 8); ++j) {
                     auto w = word(img, t.pc + j * 4);
                     if ((w & 0xfffffc1fu) == 0x3100041fu && int((w >> 5) & 31) == t.reg && t.off < 0) cmn = true;
                     if (cmn && (w & 0xffe0fc00u) == 0xf8607800u && int((w >> 16) & 31) == t.reg) dispatch = w & 31;
                     bool call = (w & 0xfffffc1fu) == 0xd63f0000u && int((w >> 5) & 31) == dispatch;
-                    bool cmp = (w & 0xfffffc1fu) == 0x7100041fu && int((w >> 5) & 31) == t.reg;
+                    bool cmp  = (w & 0xfffffc1fu) == 0x7100041fu && int((w >> 5) & 31) == t.reg;
                     bool zero = (w & 0x7e000000u) == 0x34000000u && int(w & 31) == t.reg;
                     auto cond = word(img, t.pc + (j + 1) * 4);
                     if (!call && (j > 8 || (!zero && !(cmp && (cond & 0xff00001eu) == 0x54000000u)))) continue;
-                    p.playerListIsVariantLayout = true;
-                    p.playerListVariantTagOff = tag;
-                    p.playerListVariantAddTag = 1;
+                    p.playerListIsVariantLayout  = true;
+                    p.playerListVariantTagOff    = tag;
+                    p.playerListVariantAddTag    = 1;
                     p.playerListVariantRemoveTag = 0;
                 }
             }
@@ -523,46 +638,53 @@ void resolvePhase1PlayerGamePacketAnchors(RuntimeImage const& img, AndroidGameAn
     }
     if (p.playerListIsVariantLayout) {
         for (auto id : refs[10]) {
-            auto [lo, hi] = img.funcBounds(id);
+            auto [lo, hi]  = img.funcBounds(id);
             uintptr_t uuid = 0, earlier = 0, name = hi;
-            for (auto ref : refs[9]) if (ref >= lo && ref < id) uuid = std::max(uuid, ref);
-            for (auto ref : refs[11]) if (ref > id && ref < name) name = ref;
+            for (auto ref : refs[9])
+                if (ref >= lo && ref < id) uuid = std::max(uuid, ref);
+            for (auto ref : refs[11])
+                if (ref > id && ref < name) name = ref;
             if (!uuid || name == hi) continue;
             int u = callback(img, uuid, 'Q'), x = callback(img, id, 'X'), s = callback(img, name, 'a');
             if (u < 0 || x != u + 16 || s != x + 8 || s + 24 > p.playerListVariantTagOff) continue;
-            p.playerListAddUuidOff = u;
+            p.playerListAddUuidOff     = u;
             p.playerListAddUniqueIdOff = x;
-            p.playerListAddNameOff = s;
-            for (auto ref : refs[9]) if (ref >= lo && ref < uuid) earlier = std::max(earlier, ref);
+            p.playerListAddNameOff     = s;
+            for (auto ref : refs[9])
+                if (ref >= lo && ref < uuid) earlier = std::max(earlier, ref);
             p.playerListRemoveUuidOff = earlier ? std::max(0, callback(img, earlier, 'Q')) : 0;
             break;
         }
     } else {
         auto rf = fields(img, slot(list, out.packetReadImplSlot), 0);
-        for (auto a : written(list)) if (a.kind == 'b' && has(rf, "bB", a.off)) p.playerListActionOff = a.off;
-        auto seen = writers(list);
+        for (auto a : written(list))
+            if (a.kind == 'b' && has(rf, "bB", a.off)) p.playerListActionOff = a.off;
+        auto                                   seen = writers(list);
         std::vector<std::pair<uintptr_t, int>> queue;
         for (auto fn : seen) queue.emplace_back(fn, 0);
         for (size_t i = 0; i < queue.size(); ++i) {
             auto [fn, depth] = queue[i];
-            auto wf = fields(img, fn, 0);
-            auto [u, name] = legacy(wf);
-            if (u >= 0 && name >= 0 && name + 24 <= p.playerListEntryStride) for (auto x : wf) {
-                if (x.kind != 'x' || x.off < 0 || x.off == u || x.off == u + 8 || x.off >= u + 24) continue;
-                p.playerListRemoveUuidOff = p.playerListAddUuidOff = u;
-                p.playerListAddUniqueIdOff = x.off;
-                p.playerListAddNameOff = name;
-                return;
-            }
+            auto wf          = fields(img, fn, 0);
+            auto [u, name]   = legacy(wf);
+            if (u >= 0 && name >= 0 && name + 24 <= p.playerListEntryStride)
+                for (auto x : wf) {
+                    if (x.kind != 'x' || x.off < 0 || x.off == u || x.off == u + 8 || x.off >= u + 24) continue;
+                    p.playerListRemoveUuidOff = p.playerListAddUuidOff = u;
+                    p.playerListAddUniqueIdOff                         = x.off;
+                    p.playerListAddNameOff                             = name;
+                    return;
+                }
             if (depth == 3) continue;
             for (uintptr_t pc = fn, end = fn + img.funcSize(fn); pc < end; pc += 4) {
-                auto b = decBBl(word(img, pc), pc);
+                auto b      = decBBl(word(img, pc), pc);
                 auto target = b ? img.resolveCallTarget(b->target) : address(img, pc);
                 if (depth < 2 && img.isText(target) && word(img, target) == 0xaa0203e0u) { // mov x0,x2
                     auto tail = decBBl(word(img, target + 4), target + 4);
-                    if (tail && !tail->isBl && seen.insert(tail->target).second) queue.emplace_back(tail->target, depth + 2);
+                    if (tail && !tail->isBl && seen.insert(tail->target).second)
+                        queue.emplace_back(tail->target, depth + 2);
                 }
-                if (img.isText(target) && !(target & 3) && img.funcBounds(target).first == target && seen.insert(target).second)
+                if (img.isText(target) && !(target & 3) && img.funcBounds(target).first == target
+                    && seen.insert(target).second)
                     queue.emplace_back(target, depth + 1);
             }
         }

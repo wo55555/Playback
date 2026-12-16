@@ -183,8 +183,8 @@ private:
     [[nodiscard]] bool invalidateInjectedEnvironment();
     [[nodiscard]] bool shouldFreezeLevel() const noexcept;
     void               syncLevelSimPause(bool freeze);
-    [[nodiscard]] EnvironmentSample
-    androidEnvironmentSample(bool inWorld, std::optional<float> partialTickOverride = std::nullopt) const noexcept;
+    [[nodiscard]] ports::WorldEnvironmentSample
+    buildEnvironmentSample(std::optional<float> partialTickOverride = std::nullopt) const;
 
     // Forwards world writes and visual environment state/overrides to the runtime.
     // readLevelTime stays absent, so the applier dedups against its own last-applied cache.
@@ -199,12 +199,23 @@ private:
         void                             notePrimeWeatherRenderer() override {}
 
         void applyLevelTime(int ticks) override;
-        void applyLevelTimeAsync(int ticks, ApplyCallback onComplete) override;
-        void writeWeather(float rain, float lightning, bool writeFog, float fog) override;
         void
-        writeWeatherAsync(float rain, float lightning, bool writeFog, float fog, ApplyCallback onComplete) override;
+        applyLevelTimeAsync(int ticks, ApplyCallback onComplete, ports::WorldWriteGuard const& guard = {}) override;
+        void writeWeather(float rain, float lightning, bool writeFog, float fog) override;
+        void writeWeatherAsync(
+            float                         rain,
+            float                         lightning,
+            bool                          writeFog,
+            float                         fog,
+            ApplyCallback                 onComplete,
+            ports::WorldWriteGuard const& guard = {}
+        ) override;
         void setDaylightCycleStopped(bool stopped) override;
-        void setDaylightCycleStoppedAsync(bool stopped, ApplyCallback onComplete) override;
+        void setDaylightCycleStoppedAsync(
+            bool                          stopped,
+            ApplyCallback                 onComplete,
+            ports::WorldWriteGuard const& guard = {}
+        ) override;
         void publishTimeState(int recordedTicks, bool daylightRunning, float partialTick) override;
         void publishTimeOverride(std::optional<double> ticks) override;
         void publishWeatherOverride(ReplayWeatherMode mode) override;
@@ -218,6 +229,7 @@ private:
     GameRuntimeWorldEnvironment mWorldEnvironment{mRuntime};
     WorldEnvironmentApplier     mEnvironment{mWorldEnvironment};
     ReplayWorldLifecycle        mLifecycle;
+    std::string                 mExpectedWorldName;
     ReplayPacketStreamer        mStreamer;
     ReplayDimensionCoordinator  mDimensionCoordinator;
     ReplayScoreboardTracker     mScoreboardTracker;
@@ -264,10 +276,8 @@ private:
     // StartGame records no time, so evaluate cannot publish the locked-cycle stop. This one-shot
     // mirrors that immediate setDaylightCycleStopped(true) and is cleared with the applier cache.
     std::shared_ptr<std::atomic<bool>> mStartGameDaylightStop{std::make_shared<std::atomic<bool>>(false)};
-    bool                               mEnvTimeOverwritePending{false};
-    bool                               mEnvWeatherOverwritePending{false};
-    uint64_t                           mEnvTimeOverwriteInjectCount{0};
-    uint64_t                           mEnvWeatherOverwriteInjectCount{0};
+    std::optional<ReplayPacketStreamer::PacketTicket> mEnvTimeTicket;
+    std::optional<ReplayPacketStreamer::PacketTicket> mEnvWeatherTicket;
     // True only while this backend owns an active ModDataRegistry replay session.
     bool mModSessionActive{false};
 };

@@ -213,6 +213,7 @@ public:
     [[nodiscard]] std::filesystem::path        worldsRootPath() const;
     [[nodiscard]] AndroidLivePose              readLivePose() const noexcept;
     [[nodiscard]] uint64_t                     worldSessionId() const noexcept;
+    [[nodiscard]] ports::ActiveWorldIdentity   activeWorldIdentity() const;
     [[nodiscard]] ports::LocalIdentitySnapshot readLocalIdentity() const;
     [[nodiscard]] bool                         isClientTickReady() const noexcept;
     [[nodiscard]] std::string                  currentTopScreen() const;
@@ -251,6 +252,7 @@ public:
 
     using LaunchWorldCallback = ports::IGameRuntime::LaunchWorldCallback;
     void launchReplayWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult);
+    void cancelPendingWorldLaunch();
     void requestLeaveGameAsync();
     void
     deleteWorldAsync(std::string levelId, std::filesystem::path worldsRoot, std::function<void(bool ok)> onDone = {});
@@ -372,11 +374,21 @@ public:
     void setSimPaused(bool paused);
     void setSimTimeScale(float scale);
 
-    // Replay environment. pinWeather writes the overworld rain and lightning targets only.
-    void                  applyWorldTime(int32_t ticks, EnvApplyCallback onComplete = {});
-    void                  setLevelSimPaused(bool paused);
-    void                  pinWeather(float rain, float lightning, float fog, EnvApplyCallback onComplete = {});
-    void                  setDaylightCycleStopped(bool stopped, EnvApplyCallback onComplete = {});
+    // Replay environment. Weather targets follow the observed local dimension.
+    void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback onComplete = {}, ports::WorldWriteGuard const& guard = {});
+    void setLevelSimPaused(bool paused);
+    void pinWeatherAsync(
+        float                         rain,
+        float                         lightning,
+        float                         fog,
+        EnvApplyCallback              onComplete = {},
+        ports::WorldWriteGuard const& guard      = {}
+    );
+    void setDaylightCycleStoppedAsync(
+        bool                          stopped,
+        EnvApplyCallback              onComplete = {},
+        ports::WorldWriteGuard const& guard      = {}
+    );
     [[nodiscard]] int32_t readLocalDimensionId() const noexcept;
     // True only after readLocalDimensionId has returned >= 0 once in the current world session.
     [[nodiscard]] bool                               hasObservedLocalDimension() const noexcept;
@@ -506,6 +518,7 @@ private:
     void releaseCapturedItemRegistry() noexcept;
     void drainGameTasks(void* ci);
     // Game thread only. Reads the WeakRef sret and discards it; the control block is not released.
+    [[nodiscard]] bool passesWorldWriteGuardOnGameThread(ports::WorldWriteGuard const& guard, void* level) const;
     [[nodiscard]] bool pinWeatherOnGameThread(void* level, float rain, float lightning) noexcept;
     void*              pollTopScreenName(void* ci);
     void*              localBlockSourceOnGameThread() const;
@@ -625,6 +638,7 @@ private:
     std::atomic<bool>                       mInClientInstanceUpdate{false};
     std::atomic<uint64_t>                   mUpdateTicks{0};
     std::atomic<uint64_t>                   mLevelTicks{0};
+    std::atomic<uint64_t>                   mLaunchGeneration{0};
     std::atomic<uint64_t>                   mWorldSessionId{0};
     std::atomic<uint64_t>                   mWorldSessionCounter{0};
     std::atomic<void*>                      mClientLevel{nullptr};
@@ -656,6 +670,8 @@ private:
     LocalDimensionReadLatch                 mLocalDimensionReadLatch{};
     std::atomic<bool>                       mDimensionTransitionScreen{false};
     mutable std::mutex                      mDimensionMutex;
+    std::string                             mObservedLevelId;
+    std::string                             mObservedWorldName;
     bool                                    mClientAvailable{false};
     bool                                    mLocalPlayerAvailable{false};
     bool                                    mLocalDimensionWaitingForAck{false};

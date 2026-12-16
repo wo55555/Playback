@@ -146,6 +146,10 @@ uint64_t AndroidGameRuntimePort::worldSessionId() const noexcept {
     return AndroidGameRuntime::instance().worldSessionId();
 }
 
+ports::ActiveWorldIdentity AndroidGameRuntimePort::activeWorldIdentity() const {
+    return AndroidGameRuntime::instance().activeWorldIdentity();
+}
+
 ports::LocalIdentitySnapshot AndroidGameRuntimePort::readLocalIdentity() const {
     return AndroidGameRuntime::instance().readLocalIdentity();
 }
@@ -220,16 +224,30 @@ void AndroidGameRuntimePort::pinWeather(float rain, float lightning, float fog) 
 
 void AndroidGameRuntimePort::setDaylightCycleStopped(bool stopped) { setDaylightCycleStoppedAsync(stopped, {}); }
 
-void AndroidGameRuntimePort::applyWorldTimeAsync(int32_t ticks, EnvApplyCallback onComplete) {
-    AndroidGameRuntime::instance().applyWorldTime(ticks, std::move(onComplete));
+void AndroidGameRuntimePort::applyWorldTimeAsync(
+    int32_t                       ticks,
+    EnvApplyCallback              onComplete,
+    ports::WorldWriteGuard const& guard
+) {
+    AndroidGameRuntime::instance().applyWorldTimeAsync(ticks, std::move(onComplete), guard);
 }
 
-void AndroidGameRuntimePort::pinWeatherAsync(float rain, float lightning, float fog, EnvApplyCallback onComplete) {
-    AndroidGameRuntime::instance().pinWeather(rain, lightning, fog, std::move(onComplete));
+void AndroidGameRuntimePort::pinWeatherAsync(
+    float                         rain,
+    float                         lightning,
+    float                         fog,
+    EnvApplyCallback              onComplete,
+    ports::WorldWriteGuard const& guard
+) {
+    AndroidGameRuntime::instance().pinWeatherAsync(rain, lightning, fog, std::move(onComplete), guard);
 }
 
-void AndroidGameRuntimePort::setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback onComplete) {
-    AndroidGameRuntime::instance().setDaylightCycleStopped(stopped, std::move(onComplete));
+void AndroidGameRuntimePort::setDaylightCycleStoppedAsync(
+    bool                          stopped,
+    EnvApplyCallback              onComplete,
+    ports::WorldWriteGuard const& guard
+) {
+    AndroidGameRuntime::instance().setDaylightCycleStoppedAsync(stopped, std::move(onComplete), guard);
 }
 
 void AndroidGameRuntimePort::setWorldEnvActive(bool active) { visuals::setReplayWorldEnvActive(active); }
@@ -297,6 +315,8 @@ void AndroidGameRuntimePort::launchWorldAsync(
 ) {
     AndroidGameRuntime::instance().launchReplayWorldAsync(std::move(levelId), std::move(spec), std::move(onResult));
 }
+
+void AndroidGameRuntimePort::cancelPendingWorldLaunch() { AndroidGameRuntime::instance().cancelPendingWorldLaunch(); }
 
 void AndroidGameRuntimePort::requestLeaveWorldAsync() { AndroidGameRuntime::instance().requestLeaveGameAsync(); }
 

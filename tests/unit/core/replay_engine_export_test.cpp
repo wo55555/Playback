@@ -459,9 +459,10 @@ TEST(ReplayEngineExportTest, ExportObserverViewpointUsesFreeCameraNotLiveActor) 
     ASSERT_TRUE(writer.finishAndSave(zip, "memory/export_observer.playback", &error)) << error;
 
     FakeGameRuntime runtime;
-    runtime.caps.worldLaunch = true;
-    runtime.worldsRoot       = "memory/worlds";
-    runtime.inWorld          = false;
+    runtime.caps.worldLaunch  = true;
+    runtime.caps.packetReplay = true;
+    runtime.worldsRoot        = "memory/worlds";
+    runtime.inWorld           = false;
     // Actor pose left by a scrub. Distinct from the free camera the editor shows.
     runtime.livePose = ports::LivePose{1.50f, 50.72f, 102.50f, 90.0f, -15.0f, 60.0f, true};
 

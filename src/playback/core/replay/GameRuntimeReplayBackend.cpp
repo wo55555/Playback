@@ -101,7 +101,11 @@ void GameRuntimeReplayBackend::setNativePorts(ports::NativeReplayPorts ports) no
 
 void GameRuntimeReplayBackend::setTargetGameVersion(std::string_view /*version*/) {}
 
-void GameRuntimeReplayBackend::resetWorldLifecycle() { mLifecycle.reset(); }
+void GameRuntimeReplayBackend::resetWorldLifecycle() {
+    mRuntime.cancelPendingWorldLaunch();
+    mLifecycle.reset();
+    mExpectedWorldName.clear();
+}
 
 void GameRuntimeReplayBackend::setPacketCaptureEnabled(bool enabled) { mRuntime.setPacketCaptureEnabled(enabled); }
 
@@ -257,6 +261,7 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
         }
         return false;
     }
+    mExpectedWorldName = spec.levelName;
     if (caps.screenPreview) mScreenGeneration = std::make_shared<std::atomic<uint64_t>>(0);
     mBulkSeekMode = false;
     mCurrentTick  = 0;
@@ -316,6 +321,7 @@ void GameRuntimeReplayBackend::leaveReplayWorld() {
 void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
     auto const outcome = mLifecycle.tick(mRuntime, dtSeconds);
     if (outcome.launchFailed || outcome.justFinishedCleanup) {
+        mExpectedWorldName.clear();
         resetPauseState();
         clearPendingPersistentOps();
         resetScreenPreview();
@@ -359,23 +365,25 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
     mStreamer.tickSubChunkWaves(dtSeconds, subChunkReqCount, subChunkRequests);
     mStreamer.dispatchInjectBatch(mRuntime, !mDimensionCoordinator.isPending());
     applyStartGameDaylightStop();
-    if (invalidateInjectedEnvironment()) mEnvironment.enforce(androidEnvironmentSample(mRuntime.isInWorld()));
+    if (invalidateInjectedEnvironment()) mEnvironment.enforce(buildEnvironmentSample());
     if (!mDimensionCoordinator.isPending()) flushPendingPersistentOps();
     if (!mBulkSeekMode && !mInSnapshot && isReplaySettled()) mSeekDrainActive = false;
 }
 
 ports::ReplayWorldState GameRuntimeReplayBackend::worldState() const {
-    bool const joined        = mLifecycle.hasJoinedReplayWorld();
-    bool const transitioning = mLifecycle.isTransitioning();
-    bool const inWorld       = mRuntime.isInWorld();
+    bool const joined            = mLifecycle.hasJoinedReplayWorld();
+    bool const transitioning     = mLifecycle.isTransitioning();
+    bool const inWorld           = mRuntime.isInWorld();
+    bool const packetReplayReady = mRuntime.capabilities().packetReplay;
 
     return ports::ReplayWorldState{
         .active                     = mLifecycle.phase() != ReplayWorldPhase::Idle,
         .joined                     = joined,
-        .ready                      = joined && inWorld,
+        .ready                      = joined && inWorld && packetReplayReady,
         .transitioning              = transitioning,
         .dimensionTransitionPending = mDimensionCoordinator.isPending(),
         .statusBanner               = mLifecycle.statusBanner(),
+        .networkReady               = packetReplayReady,
         .failed                     = mDimensionTransitionFailed || mSessionFailed,
     };
 }
@@ -443,7 +451,7 @@ void GameRuntimeReplayBackend::applyConfigurationPacket(uint16_t packetId, std::
         // time exists, and its daylight cache is private, so the skip lives here.
         applyStartGameEnvironment(mEnvironment.state(), payload);
         applyStartGameDaylightStop();
-        mEnvironment.enforce(androidEnvironmentSample(mRuntime.isInWorld()));
+        mEnvironment.enforce(buildEnvironmentSample());
     }
     mStreamer.pushExternalPacket(packetId, payload, /*isConfiguration=*/true, /*isLocalPlayer=*/false, mBulkSeekMode);
 }
@@ -514,7 +522,7 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
     }
     bool const allowSeekParticles =
         mBulkSeekMode && isInSeekParticleWindow(mCurrentTick, mSeekTargetTick, mSeekIsExport);
-    mStreamer.pushExternalPacket(
+    auto const ticket = mStreamer.pushExternalPacket(
         packetId,
         adapted ? std::string_view{*adapted} : forwarded,
         /*isConfiguration=*/false,
@@ -522,17 +530,9 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
         mBulkSeekMode,
         allowSeekParticles
     );
-    if (packetId == protocol::PacketIds::SetTime) {
-        mEnvironment.invalidateAppliedTime();
-        mEnvTimeOverwritePending = true;
-        mEnvTimeOverwriteInjectCount =
-            mStreamer.injectedOkCount() + mStreamer.injectedFailCount() + mStreamer.pendingNormalCount();
-    }
-    if (observed.weatherEventChanged) {
-        mEnvironment.invalidateAppliedWeather();
-        mEnvWeatherOverwritePending = true;
-        mEnvWeatherOverwriteInjectCount =
-            mStreamer.injectedOkCount() + mStreamer.injectedFailCount() + mStreamer.pendingNormalCount();
+    if (ticket.has_value()) {
+        if (packetId == protocol::PacketIds::SetTime) mEnvTimeTicket = ticket;
+        if (observed.weatherEventChanged) mEnvWeatherTicket = ticket;
     }
 }
 
@@ -738,18 +738,18 @@ void GameRuntimeReplayBackend::onTickAdvanced(int32_t currentTick, bool bulkSeek
     // A bulk seek only advances the recorded clock; the apply happens once when the seek ends.
     mEnvironment.state().advanceRecordedTime();
     if (!bulkSeek) {
-        mEnvironment.enforce(androidEnvironmentSample(mRuntime.isInWorld()));
+        mEnvironment.enforce(buildEnvironmentSample());
     }
 }
 
 void GameRuntimeReplayBackend::setTimeOfDayOverride(std::optional<double> ticks) {
     mEnvironment.setTimeOfDayOverride(ticks);
-    mEnvironment.enforce(androidEnvironmentSample(mRuntime.isInWorld()));
+    mEnvironment.enforce(buildEnvironmentSample());
 }
 
 void GameRuntimeReplayBackend::setWeatherOverride(ReplayWeatherMode mode) {
     mEnvironment.setWeatherOverride(mode);
-    mEnvironment.enforce(androidEnvironmentSample(mRuntime.isInWorld()));
+    mEnvironment.enforce(buildEnvironmentSample());
 }
 
 void GameRuntimeReplayBackend::setSolidSky(bool enabled, uint32_t color) { mRuntime.setSolidSky(enabled, color); }
@@ -780,42 +780,54 @@ void GameRuntimeReplayBackend::endClientTick(bool freezeLevel) { syncLevelSimPau
 void GameRuntimeReplayBackend::enforceReplayWorldTime(std::optional<float> partialTickOverride) {
     (void)invalidateInjectedEnvironment();
     applyStartGameDaylightStop();
-    mEnvironment.enforce(androidEnvironmentSample(mRuntime.isInWorld(), partialTickOverride));
+    mEnvironment.enforce(buildEnvironmentSample(partialTickOverride));
 }
 
 void GameRuntimeReplayBackend::advanceEnvironmentGeneration() {
     mEnvironment.advanceWorldGeneration();
-    mStartGameDaylightStop      = std::make_shared<std::atomic<bool>>(false);
-    mEnvTimeOverwritePending    = false;
-    mEnvWeatherOverwritePending = false;
+    mStartGameDaylightStop = std::make_shared<std::atomic<bool>>(false);
+    mEnvTimeTicket.reset();
+    mEnvWeatherTicket.reset();
 }
 
 void GameRuntimeReplayBackend::applyStartGameDaylightStop() {
     if (!mEnvironment.state().startGameDaylightLocked() || mEnvironment.state().doDaylightCycle()) return;
     auto const token = mStartGameDaylightStop;
-    if (token->exchange(true)) return;
+    if (token->load()) return;
+    auto const sample = buildEnvironmentSample();
+    if (!sample.supportsDaylightStop || token->exchange(true)) return;
+    ports::WorldWriteGuard const guard{
+        .worldGeneration        = sample.worldGeneration,
+        .expectedWorldSessionId = sample.worldSessionId,
+        .expectedLevelId        = sample.expectedLevelId,
+        .expectedWorldName      = sample.expectedWorldName,
+    };
     // A failure re-arms only this world's one-shot, even if the backend has since been destroyed.
-    mWorldEnvironment.setDaylightCycleStoppedAsync(true, [token](bool applied) {
-        if (!applied) token->store(false);
-    });
+    mWorldEnvironment.setDaylightCycleStoppedAsync(
+        true,
+        [token](bool applied) {
+            if (!applied) token->store(false);
+        },
+        guard
+    );
 }
 
 bool GameRuntimeReplayBackend::invalidateInjectedEnvironment() {
-    if (!mEnvTimeOverwritePending && !mEnvWeatherOverwritePending) return false;
-    uint64_t const completed   = mStreamer.injectedOkCount() + mStreamer.injectedFailCount();
-    bool const     settled     = mStreamer.isSettled();
-    bool           invalidated = false;
-    if (mEnvTimeOverwritePending && (completed >= mEnvTimeOverwriteInjectCount || settled)) {
-        mEnvironment.invalidateAppliedTime();
-        mEnvTimeOverwritePending = false;
-        invalidated              = true;
-    }
-    if (mEnvWeatherOverwritePending && (completed >= mEnvWeatherOverwriteInjectCount || settled)) {
-        mEnvironment.invalidateAppliedWeather();
-        mEnvWeatherOverwritePending = false;
-        invalidated                 = true;
-    }
-    return invalidated;
+    auto const consumeCompleted = [this](std::optional<ReplayPacketStreamer::PacketTicket>& ticket) {
+        if (!ticket) return false;
+        if (mStreamer.isPacketTicketStale(*ticket)) {
+            ticket.reset();
+            return false;
+        }
+        if (!mStreamer.isPacketTicketCompleted(*ticket)) return false;
+        ticket.reset();
+        return true;
+    };
+    bool const timeCompleted    = consumeCompleted(mEnvTimeTicket);
+    bool const weatherCompleted = consumeCompleted(mEnvWeatherTicket);
+    if (timeCompleted) mEnvironment.invalidateAppliedTime();
+    if (weatherCompleted) mEnvironment.invalidateAppliedWeather();
+    return timeCompleted || weatherCompleted;
 }
 
 void GameRuntimeReplayBackend::onPausedChanged(bool paused) {
@@ -1199,16 +1211,31 @@ void GameRuntimeReplayBackend::publishReplayIsolation(std::optional<bool> dimens
     }
 }
 
-EnvironmentSample GameRuntimeReplayBackend::androidEnvironmentSample(
-    bool                 inWorld,
-    std::optional<float> partialTickOverride
-) const noexcept {
-    EnvironmentSample sample;
-    sample.sessionActive  = true;
-    sample.hasPlayer      = inWorld;
-    sample.hasWeather     = inWorld;
-    sample.paused         = mIsPaused;
-    sample.seekTargetTick = mSeekTargetTick;
+ports::WorldEnvironmentSample
+GameRuntimeReplayBackend::buildEnvironmentSample(std::optional<float> partialTickOverride) const {
+    bool const                    inWorld = mRuntime.isInWorld();
+    ports::WorldEnvironmentSample sample;
+    if (inWorld) {
+        auto const localDimensionId = mRuntime.dimensionRuntime().readDimensionTransitionSnapshot().localDimensionId;
+        if (localDimensionId >= 0) {
+            sample.dimensionId = localDimensionId;
+        } else if (mAcceptedDimensionId >= 0 && !mDimensionCoordinator.isPending()) {
+            sample.dimensionId = mAcceptedDimensionId;
+        }
+    }
+    sample.sessionActive         = true;
+    sample.hasPlayer             = inWorld;
+    sample.paused                = mIsPaused;
+    sample.seekTargetTick        = mSeekTargetTick;
+    sample.worldGeneration       = mEnvironment.worldGeneration();
+    sample.worldSessionId        = mRuntime.worldSessionId();
+    sample.expectedLevelId       = mLifecycle.activeLevelId();
+    sample.expectedWorldName     = mExpectedWorldName;
+    sample.supportsLevelTimeRead = false;
+    sample.supportsWeatherWrite  = inWorld && sample.dimensionId.has_value();
+    sample.supportsFogWrite      = false;
+    sample.supportsDaylightStop  = inWorld;
+    sample.hasWeather            = sample.supportsWeatherWrite;
     if (partialTickOverride) {
         sample.partialTickOverridePresent = true;
         sample.partialTickOverride        = *partialTickOverride;
@@ -1235,25 +1262,31 @@ void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::setDaylightCycleStop
     mRuntime.setDaylightCycleStopped(stopped);
 }
 
-void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::applyLevelTimeAsync(int ticks, ApplyCallback onComplete) {
-    mRuntime.applyWorldTimeAsync(ticks, std::move(onComplete));
+void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::applyLevelTimeAsync(
+    int                           ticks,
+    ApplyCallback                 onComplete,
+    ports::WorldWriteGuard const& guard
+) {
+    mRuntime.applyWorldTimeAsync(ticks, std::move(onComplete), guard);
 }
 
 void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::writeWeatherAsync(
     float rain,
     float lightning,
     bool /*writeFog*/,
-    float         fog,
-    ApplyCallback onComplete
+    float                         fog,
+    ApplyCallback                 onComplete,
+    ports::WorldWriteGuard const& guard
 ) {
-    mRuntime.pinWeatherAsync(rain, lightning, fog, std::move(onComplete));
+    mRuntime.pinWeatherAsync(rain, lightning, fog, std::move(onComplete), guard);
 }
 
 void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::setDaylightCycleStoppedAsync(
-    bool          stopped,
-    ApplyCallback onComplete
+    bool                          stopped,
+    ApplyCallback                 onComplete,
+    ports::WorldWriteGuard const& guard
 ) {
-    mRuntime.setDaylightCycleStoppedAsync(stopped, std::move(onComplete));
+    mRuntime.setDaylightCycleStoppedAsync(stopped, std::move(onComplete), guard);
 }
 
 void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::publishTimeState(

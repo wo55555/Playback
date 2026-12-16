@@ -27,7 +27,11 @@ class FakeWorldEnvironment final : public ports::IWorldEnvironment {
 public:
     std::optional<int> scriptedLevelTime;
     bool               asyncResult{true};
+    bool               deferTime{false};
+    bool               deferDaylight{false};
     bool               deferWeather{false};
+    ApplyCallback      pendingTime;
+    ApplyCallback      pendingDaylight;
     ApplyCallback      pendingWeather;
 
     std::vector<int>                             appliedLevelTimes;
@@ -37,6 +41,10 @@ public:
     std::vector<std::optional<double>>           timeOverrides;
     std::vector<core::replay::ReplayWeatherMode> weatherOverrides;
     int                                          primeNotes{0};
+    std::optional<ports::WorldWriteGuard>        lastTimeWriteGuard;
+    std::optional<ports::WorldWriteGuard>        lastDaylightWriteGuard;
+    std::optional<ports::WorldWriteGuard>        lastWeatherWriteGuard;
+    std::optional<ports::WorldWriteGuard>        lastWriteGuard;
 
     [[nodiscard]] std::optional<int> readLevelTime() const override { return scriptedLevelTime; }
     [[nodiscard]] bool alwaysApplyWeatherAndDaylight() const noexcept override { return scriptedLevelTime.has_value(); }
@@ -49,17 +57,36 @@ public:
 
     void setDaylightCycleStopped(bool stopped) override { daylightStopped.push_back(stopped); }
 
-    void applyLevelTimeAsync(int ticks, ApplyCallback onComplete) override {
+    void applyLevelTimeAsync(int ticks, ApplyCallback onComplete, ports::WorldWriteGuard const& guard = {}) override {
+        lastTimeWriteGuard = guard;
+        lastWriteGuard     = guard;
         applyLevelTime(ticks);
-        onComplete(asyncResult);
+        if (deferTime) pendingTime = std::move(onComplete);
+        else onComplete(asyncResult);
     }
 
-    void setDaylightCycleStoppedAsync(bool stopped, ApplyCallback onComplete) override {
+    void setDaylightCycleStoppedAsync(
+        bool                          stopped,
+        ApplyCallback                 onComplete,
+        ports::WorldWriteGuard const& guard = {}
+    ) override {
+        lastDaylightWriteGuard = guard;
+        lastWriteGuard         = guard;
         setDaylightCycleStopped(stopped);
-        onComplete(asyncResult);
+        if (deferDaylight) pendingDaylight = std::move(onComplete);
+        else onComplete(asyncResult);
     }
 
-    void writeWeatherAsync(float rain, float lightning, bool writeFog, float fog, ApplyCallback onComplete) override {
+    void writeWeatherAsync(
+        float                         rain,
+        float                         lightning,
+        bool                          writeFog,
+        float                         fog,
+        ApplyCallback                 onComplete,
+        ports::WorldWriteGuard const& guard = {}
+    ) override {
+        lastWeatherWriteGuard = guard;
+        lastWriteGuard        = guard;
         writeWeather(rain, lightning, writeFog, fog);
         if (deferWeather) pendingWeather = std::move(onComplete);
         else onComplete(asyncResult);

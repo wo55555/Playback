@@ -80,6 +80,21 @@ struct LivePose {
     [[nodiscard]] bool isComplete() const noexcept { return positionValid() && rotationValid(); }
 };
 
+struct ActiveWorldIdentity {
+    uint64_t    worldSessionId{0};
+    std::string levelId;
+    std::string worldName;
+    bool        isRemoteServer{false};
+};
+
+// Queued writes must copy this guard and validate it against the live world before applying.
+struct WorldWriteGuard {
+    uint64_t    worldGeneration{0};
+    uint64_t    expectedWorldSessionId{0};
+    std::string expectedLevelId;
+    std::string expectedWorldName;
+};
+
 struct LocalIdentitySnapshot {
     uint64_t                               worldSessionId{0};
     std::optional<int64_t>                 uniqueId;
@@ -215,6 +230,10 @@ public:
     [[nodiscard]] virtual LivePose                         readLivePose() const              = 0;
     [[nodiscard]] virtual std::vector<WorldEntitySnapshot> queryWorldEntities() const        = 0;
 
+    [[nodiscard]] virtual ActiveWorldIdentity activeWorldIdentity() const {
+        return {.worldSessionId = worldSessionId(), .isRemoteServer = isInServer()};
+    }
+
     [[nodiscard]] virtual bool isOnGameThread() const noexcept = 0;
     [[nodiscard]] virtual std::optional<RuntimeVec3>
     clipCameraRay(RuntimeVec3 const& anchor, RuntimeVec3 const& target) const = 0;
@@ -241,6 +260,7 @@ public:
     launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) = 0;
     virtual void requestLeaveWorldAsync()                                                                   = 0;
     virtual void deleteWorldAsync(std::string levelId, std::filesystem::path worldsRoot)                    = 0;
+    virtual void cancelPendingWorldLaunch() {}
 
     // Packet capture and replay streaming
     virtual void                   setInboundPacketObserver(InboundPacketObserver observer)                      = 0;
@@ -262,10 +282,17 @@ public:
     virtual void pinWeather(float rain, float lightning, float fog) = 0;
     virtual void setDaylightCycleStopped(bool stopped)              = 0;
 
-    using EnvApplyCallback                                                       = std::function<void(bool applied)>;
-    virtual void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback onComplete) = 0;
-    virtual void pinWeatherAsync(float rain, float lightning, float fog, EnvApplyCallback onComplete) = 0;
-    virtual void setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback onComplete)              = 0;
+    using EnvApplyCallback = std::function<void(bool applied)>;
+    virtual void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback onComplete, WorldWriteGuard const& guard = {}) = 0;
+    virtual void pinWeatherAsync(
+        float                  rain,
+        float                  lightning,
+        float                  fog,
+        EnvApplyCallback       onComplete,
+        WorldWriteGuard const& guard = {}
+    ) = 0;
+    virtual void
+    setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback onComplete, WorldWriteGuard const& guard = {}) = 0;
 
     // Publish recorded state and overrides to the replay environment hooks.
     virtual void setWorldEnvActive(bool active)                                                    = 0;

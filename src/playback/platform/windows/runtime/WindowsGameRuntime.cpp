@@ -10,7 +10,9 @@
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/entity/components/LocalPlayerDimensionWaitComponent.h"
 #include "mc/legacy/ActorRuntimeID.h"
+#include "mc/world/level/Level.h"
 #include "mc/world/level/dimension/Dimension.h"
+#include "mc/world/level/storage/LevelData.h"
 
 #include <bit>
 
@@ -128,6 +130,19 @@ ports::LivePose WindowsGameRuntime::readLivePose() const {
     return pose;
 }
 
+ports::ActiveWorldIdentity WindowsGameRuntime::activeWorldIdentity() const {
+    ports::ActiveWorldIdentity identity{
+        .worldSessionId = worldSessionId(),
+        .isRemoteServer = isInServer(),
+    };
+    if (!isInWorld()) return identity;
+    if (auto const level = game::clientLevel()) {
+        identity.levelId   = level->getLevelId();
+        identity.worldName = level->getLevelData().mLevelName;
+    }
+    return identity;
+}
+
 std::string WindowsGameRuntime::topScreenName() const {
     auto const client = game::clientInstance();
     return client ? client->getTopScreenName() : "";
@@ -166,15 +181,25 @@ void WindowsGameRuntime::launchWorldAsync(std::string, core::replay::ReplayWorld
     if (onResult) onResult(false, "Replay runtime not wired yet");
 }
 
-void WindowsGameRuntime::applyWorldTimeAsync(int32_t, EnvApplyCallback onComplete) {
+void WindowsGameRuntime::applyWorldTimeAsync(int32_t, EnvApplyCallback onComplete, ports::WorldWriteGuard const&) {
     if (onComplete) onComplete(false);
 }
 
-void WindowsGameRuntime::pinWeatherAsync(float, float, float, EnvApplyCallback onComplete) {
+void WindowsGameRuntime::pinWeatherAsync(
+    float,
+    float,
+    float,
+    EnvApplyCallback onComplete,
+    ports::WorldWriteGuard const&
+) {
     if (onComplete) onComplete(false);
 }
 
-void WindowsGameRuntime::setDaylightCycleStoppedAsync(bool, EnvApplyCallback onComplete) {
+void WindowsGameRuntime::setDaylightCycleStoppedAsync(
+    bool,
+    EnvApplyCallback onComplete,
+    ports::WorldWriteGuard const&
+) {
     if (onComplete) onComplete(false);
 }
 

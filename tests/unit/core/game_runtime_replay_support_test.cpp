@@ -77,13 +77,13 @@ public:
     bool applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const&) override {
         return false;
     }
-    void applyWorldTimeAsync(int32_t, EnvApplyCallback complete) override {
+    void applyWorldTimeAsync(int32_t, EnvApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
         if (complete) complete(false);
     }
-    void pinWeatherAsync(float, float, float, EnvApplyCallback complete) override {
+    void pinWeatherAsync(float, float, float, EnvApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
         if (complete) complete(false);
     }
-    void setDaylightCycleStoppedAsync(bool, EnvApplyCallback complete) override {
+    void setDaylightCycleStoppedAsync(bool, EnvApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
         if (complete) complete(false);
     }
     bool mountReplayResourcePacks(std::filesystem::path const&) override { return false; }
@@ -137,6 +137,7 @@ public:
 
     [[nodiscard]] ports::RuntimeCapabilities capabilities() const noexcept override { return base.capabilities(); }
     [[nodiscard]] uint64_t                   worldSessionId() const noexcept override { return base.worldSessionId(); }
+    [[nodiscard]] ports::ActiveWorldIdentity activeWorldIdentity() const override { return base.activeWorldIdentity(); }
     [[nodiscard]] ports::LocalIdentitySnapshot readLocalIdentity() const override { return base.readLocalIdentity(); }
     [[nodiscard]] bool                         isInWorld() const noexcept override { return base.isInWorld(); }
     [[nodiscard]] bool                         isInServer() const noexcept override { return base.isInServer(); }
@@ -170,12 +171,18 @@ public:
 
     void
     launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) override {
+        if (deferLaunch) {
+            pendingLaunchCallbacks.push_back(std::move(onResult));
+            base.launchWorldAsync(std::move(levelId), std::move(spec), {});
+            return;
+        }
         base.launchWorldAsync(std::move(levelId), std::move(spec), std::move(onResult));
     }
     void requestLeaveWorldAsync() override { base.requestLeaveWorldAsync(); }
     void deleteWorldAsync(std::string levelId, std::filesystem::path root) override {
         base.deleteWorldAsync(std::move(levelId), std::move(root));
     }
+    void cancelPendingWorldLaunch() override { base.cancelPendingWorldLaunch(); }
 
     void setInboundPacketObserver(InboundPacketObserver observer) override {
         base.setInboundPacketObserver(std::move(observer));
@@ -201,14 +208,25 @@ public:
     bool applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry) override {
         return base.applyPersistentItemUpdateOnGameThread(entry);
     }
-    void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback complete) override {
-        base.applyWorldTimeAsync(ticks, std::move(complete));
+    void
+    applyWorldTimeAsync(int32_t ticks, EnvApplyCallback complete, ports::WorldWriteGuard const& guard = {}) override {
+        base.applyWorldTimeAsync(ticks, std::move(complete), guard);
     }
-    void pinWeatherAsync(float rain, float lightning, float fog, EnvApplyCallback complete) override {
-        base.pinWeatherAsync(rain, lightning, fog, std::move(complete));
+    void pinWeatherAsync(
+        float                         rain,
+        float                         lightning,
+        float                         fog,
+        EnvApplyCallback              complete,
+        ports::WorldWriteGuard const& guard = {}
+    ) override {
+        base.pinWeatherAsync(rain, lightning, fog, std::move(complete), guard);
     }
-    void setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback complete) override {
-        base.setDaylightCycleStoppedAsync(stopped, std::move(complete));
+    void setDaylightCycleStoppedAsync(
+        bool                          stopped,
+        EnvApplyCallback              complete,
+        ports::WorldWriteGuard const& guard = {}
+    ) override {
+        base.setDaylightCycleStoppedAsync(stopped, std::move(complete), guard);
     }
     void pinWeather(float rain, float lightning, float fog) override { base.pinWeather(rain, lightning, fog); }
     void setDaylightCycleStopped(bool stopped) override { base.setDaylightCycleStopped(stopped); }
@@ -239,6 +257,8 @@ public:
 
     std::vector<ports::RuntimeMemorySoundRequest> memorySounds;
     int                                           memoryCacheClears{0};
+    bool                                          deferLaunch{false};
+    std::vector<LaunchWorldCallback>              pendingLaunchCallbacks;
     fakes::FakeGameRuntime                        base;
     std::vector<bool>                             worldEnvActiveCalls;
     std::vector<PublishedTimeState>               publishedTimeStates;
@@ -863,6 +883,7 @@ TEST(GameRuntimeReplaySupportTest, FrameLoopRetriesInitialSnapshotAndPendingSeek
     ASSERT_TRUE(writer.finishAndSave(zip, "memory/gate.playback", &error)) << error;
 
     ASSERT_FALSE(h.backend.capabilities().usesClientTickLoop);
+    h.runtime.caps.packetReplay = true;
     core::replay::ReplayEngine engine(h.backend);
     ASSERT_TRUE(engine.start("memory/gate.playback"));
     h.runtime.inWorld = true;
@@ -1366,6 +1387,208 @@ TEST(GameRuntimeReplaySupportTest, MountReplayResourcePacksFailureReportsFailedS
     EXPECT_FALSE(backend.reloadReplayResourcePacks("memory/pack_fail.playback", &error));
     EXPECT_FALSE(error.empty());
     EXPECT_EQ(backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::Failed);
+}
+
+TEST(GameRuntimeReplaySupportTest, ReplayWorldLifecycleValidatesWorldIdentityBeforeEntering) {
+    RecordingWorldEnvRuntime runtime;
+    runtime.deferLaunch           = true;
+    runtime.base.caps.worldLaunch = true;
+    runtime.base.worldsRoot       = "memory/worlds";
+    runtime.base.sessionId        = 10;
+    runtime.base.inWorld          = false;
+    core::replay::ReplayWorldLifecycle lifecycle;
+    core::replay::ReplayWorldSpec      spec;
+    spec.levelName = "expected-replay-world";
+
+    ASSERT_TRUE(lifecycle.beginReplayWorld(runtime, spec).ok);
+    ASSERT_EQ(lifecycle.phase(), core::replay::ReplayWorldPhase::LaunchingWorld);
+    ASSERT_EQ(runtime.pendingLaunchCallbacks.size(), 1u);
+
+    // (a) inWorld before launch completion callback reports ok == true must stay in LaunchingWorld.
+    runtime.base.inWorld                      = true;
+    runtime.base.sessionId                    = 11;
+    runtime.base.worldIdentity.worldSessionId = 11;
+    runtime.base.worldIdentity.levelId        = lifecycle.activeLevelId();
+    runtime.base.worldIdentity.worldName      = lifecycle.expectedWorldName();
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_FALSE(lifecycle.tick(runtime, 0.25f).justEnteredReplayWorld);
+    }
+    EXPECT_FALSE(lifecycle.hasJoinedReplayWorld());
+
+    runtime.pendingLaunchCallbacks.front()(true, {});
+
+    // (b) Remote server must be rejected even after launch callback succeeds.
+    runtime.base.inServer = true;
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_FALSE(lifecycle.tick(runtime, 0.25f).justEnteredReplayWorld);
+    }
+    runtime.base.inServer                     = false;
+    runtime.base.worldIdentity.isRemoteServer = true;
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_FALSE(lifecycle.tick(runtime, 0.25f).justEnteredReplayWorld);
+    }
+    runtime.base.worldIdentity.isRemoteServer = false;
+
+    // (c) Mismatched levelId or worldName must be rejected.
+    runtime.base.worldIdentity.levelId = "other-level";
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_FALSE(lifecycle.tick(runtime, 0.25f).justEnteredReplayWorld);
+    }
+    runtime.base.worldIdentity.levelId   = lifecycle.activeLevelId();
+    runtime.base.worldIdentity.worldName = "Other World";
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_FALSE(lifecycle.tick(runtime, 0.25f).justEnteredReplayWorld);
+    }
+    runtime.base.worldIdentity.worldName = lifecycle.expectedWorldName();
+
+    // Only enters InReplayWorld once launchResultOk == true and identity matches across settle window.
+    EXPECT_FALSE(lifecycle.tick(runtime, 0.25f).justEnteredReplayWorld);
+    EXPECT_TRUE(lifecycle.tick(runtime, 0.25f).justEnteredReplayWorld);
+    EXPECT_TRUE(lifecycle.hasJoinedReplayWorld());
+    EXPECT_EQ(lifecycle.phase(), core::replay::ReplayWorldPhase::InReplayWorld);
+
+    // (d) Launching while already in a prior world captures its session ID and rejects stale re-entry.
+    RecordingWorldEnvRuntime priorWorldRuntime;
+    priorWorldRuntime.deferLaunch           = true;
+    priorWorldRuntime.base.caps.worldLaunch = true;
+    priorWorldRuntime.base.worldsRoot       = "memory/worlds";
+    priorWorldRuntime.base.inWorld          = true;
+    priorWorldRuntime.base.sessionId        = 41;
+
+    core::replay::ReplayWorldLifecycle priorWorldLifecycle;
+    ASSERT_TRUE(priorWorldLifecycle.beginReplayWorld(priorWorldRuntime, spec).ok);
+    ASSERT_EQ(priorWorldLifecycle.phase(), core::replay::ReplayWorldPhase::LeavingExistingWorld);
+
+    priorWorldRuntime.base.inWorld        = false;
+    priorWorldRuntime.base.leaveWorldDone = true;
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_FALSE(priorWorldLifecycle.tick(priorWorldRuntime, 0.25f).justEnteredReplayWorld);
+    }
+    ASSERT_EQ(priorWorldLifecycle.phase(), core::replay::ReplayWorldPhase::LaunchingWorld);
+    ASSERT_EQ(priorWorldRuntime.pendingLaunchCallbacks.size(), 1u);
+    priorWorldRuntime.pendingLaunchCallbacks.front()(true, {});
+
+    priorWorldRuntime.base.inWorld                      = true;
+    priorWorldRuntime.base.sessionId                    = 41;
+    priorWorldRuntime.base.worldIdentity.worldSessionId = 41;
+    priorWorldRuntime.base.worldIdentity.levelId        = priorWorldLifecycle.activeLevelId();
+    priorWorldRuntime.base.worldIdentity.worldName      = priorWorldLifecycle.expectedWorldName();
+    for (int i = 0; i < 2; ++i) {
+        EXPECT_FALSE(priorWorldLifecycle.tick(priorWorldRuntime, 0.25f).justEnteredReplayWorld);
+    }
+    EXPECT_FALSE(priorWorldLifecycle.hasJoinedReplayWorld());
+
+    priorWorldRuntime.base.sessionId                    = 42;
+    priorWorldRuntime.base.worldIdentity.worldSessionId = 42;
+    EXPECT_FALSE(priorWorldLifecycle.tick(priorWorldRuntime, 0.25f).justEnteredReplayWorld);
+    EXPECT_TRUE(priorWorldLifecycle.tick(priorWorldRuntime, 0.25f).justEnteredReplayWorld);
+    EXPECT_TRUE(priorWorldLifecycle.hasJoinedReplayWorld());
+    EXPECT_EQ(priorWorldLifecycle.phase(), core::replay::ReplayWorldPhase::InReplayWorld);
+}
+
+TEST(GameRuntimeReplaySupportTest, ReplayWorldLifecycleCancelsPendingLaunchAndIgnoresLateCallbackOnStop) {
+    RecordingWorldEnvRuntime runtime;
+    runtime.deferLaunch           = true;
+    runtime.base.caps.worldLaunch = true;
+    runtime.base.worldsRoot       = "memory/worlds";
+    runtime.base.inWorld          = false;
+
+    core::replay::ReplayWorldLifecycle lifecycle;
+    core::replay::ReplayWorldSpec      spec;
+    spec.levelName = "cancel-pending-launch";
+    ASSERT_TRUE(lifecycle.beginReplayWorld(runtime, spec).ok);
+    ASSERT_EQ(lifecycle.phase(), core::replay::ReplayWorldPhase::LaunchingWorld);
+    ASSERT_EQ(runtime.pendingLaunchCallbacks.size(), 1u);
+
+    lifecycle.beginStop(runtime);
+    EXPECT_GE(runtime.base.cancelPendingWorldLaunchCalls, 1);
+    EXPECT_FALSE(lifecycle.hasJoinedReplayWorld());
+
+    // Late stale callback and unrelated world arrival must be ignored.
+    runtime.pendingLaunchCallbacks.front()(true, {});
+    runtime.base.inWorld               = true;
+    runtime.base.worldIdentity.levelId = "unrelated-world";
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_FALSE(lifecycle.tick(runtime, 0.25f).justEnteredReplayWorld);
+    }
+    EXPECT_FALSE(lifecycle.hasJoinedReplayWorld());
+    EXPECT_NE(lifecycle.phase(), core::replay::ReplayWorldPhase::InReplayWorld);
+}
+
+TEST(GameRuntimeReplaySupportTest, WorldStateRequiresPacketReplayCapabilityBeforeReady) {
+    RuntimeReplay h;
+    h.runtime.caps.packetReplay = false;
+    h.join();
+
+    auto const unready = h.backend.worldState();
+    EXPECT_TRUE(unready.joined);
+    EXPECT_TRUE(unready.joined);
+    EXPECT_FALSE(unready.ready);
+    EXPECT_FALSE(unready.networkReady);
+
+    h.runtime.caps.packetReplay = true;
+    auto const ready            = h.backend.worldState();
+    EXPECT_TRUE(ready.joined);
+    EXPECT_TRUE(ready.joined);
+    EXPECT_TRUE(ready.ready);
+    EXPECT_TRUE(ready.networkReady);
+}
+
+TEST(GameRuntimeReplaySupportTest, PostOrderPacketTicketsWaitForExactSetTimeAndWeatherBatchCompletion) {
+    RuntimeReplay h;
+    h.runtime.caps.packetReplay = true;
+    h.join();
+
+    h.backend.setTimeOfDayOverride(6000.0);
+    h.backend.setWeatherOverride(core::replay::ReplayWeatherMode::Clear);
+    h.backend.enforceReplayWorldTime();
+    h.runtime.appliedWorldTimes.clear();
+    h.runtime.pinnedWeather.reset();
+    h.runtime.autoRunGameThreadTasks = false;
+
+    // SetTime buffered inside an external snapshot behind an earlier in-flight batch.
+    h.backend.applyGamePacket(Packets::FullChunkData, "earlier_time_batch");
+    h.backend.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(h.runtime.pendingGameThreadTasks.size(), 1u);
+
+    h.backend.beginSnapshot(0, {});
+    h.backend.applyGamePacket(Packets::SetTime, encodeSetTimePayload(12000));
+    h.backend.endSnapshot(0);
+
+    // Completing the earlier batch must not satisfy the SetTime ticket prematurely.
+    h.runtime.drainGameThreadTasks();
+    h.backend.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(h.runtime.pendingGameThreadTasks.size(), 1u);
+    EXPECT_TRUE(h.runtime.appliedWorldTimes.empty());
+
+    // Re-enforcement triggers only after the SetTime batch finishes native handling.
+    h.runtime.drainGameThreadTasks();
+    h.backend.tickWorldLifecycle(0.05f);
+    EXPECT_EQ(h.runtime.appliedWorldTimes, std::vector<int32_t>{6000});
+
+    // Weather LevelEvent queued behind an earlier in-flight batch.
+    core::format::ByteBuffer weatherBuf;
+    weatherBuf.writeVarInt(3001);
+    weatherBuf.writeFloat(0.0f);
+    weatherBuf.writeFloat(0.0f);
+    weatherBuf.writeFloat(0.0f);
+    weatherBuf.writeVarInt(65535);
+
+    h.backend.applyGamePacket(Packets::FullChunkData, "earlier_weather_batch");
+    h.backend.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(h.runtime.pendingGameThreadTasks.size(), 1u);
+
+    h.backend.applyGamePacket(Packets::LevelEvent, weatherBuf.view());
+
+    h.runtime.drainGameThreadTasks();
+    h.backend.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(h.runtime.pendingGameThreadTasks.size(), 1u);
+    EXPECT_FALSE(h.runtime.pinnedWeather.has_value());
+
+    h.runtime.drainGameThreadTasks();
+    h.backend.tickWorldLifecycle(0.05f);
+    ASSERT_TRUE(h.runtime.pinnedWeather.has_value());
+    EXPECT_FLOAT_EQ(std::get<0>(*h.runtime.pinnedWeather), 0.0f);
 }
 
 } // namespace

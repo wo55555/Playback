@@ -34,6 +34,7 @@ public:
     [[nodiscard]] bool                               isLeaveWorldDone() const noexcept override { return !isInWorld(); }
     [[nodiscard]] ports::LocalIdentitySnapshot       readLocalIdentity() const override;
     [[nodiscard]] ports::LivePose                    readLivePose() const override;
+    [[nodiscard]] ports::ActiveWorldIdentity         activeWorldIdentity() const override;
     [[nodiscard]] std::filesystem::path              worldsRootPath() const override { return {}; }
     [[nodiscard]] std::string                        topScreenName() const override;
     [[nodiscard]] ports::DimensionTransitionSnapshot readDimensionTransitionSnapshot() const noexcept override;
@@ -75,12 +76,19 @@ public:
         return false;
     }
 
-    void               applyWorldTime(int32_t) override {}
-    void               pinWeather(float, float, float) override {}
-    void               setDaylightCycleStopped(bool) override {}
-    void               applyWorldTimeAsync(int32_t, EnvApplyCallback onComplete) override;
-    void               pinWeatherAsync(float, float, float, EnvApplyCallback onComplete) override;
-    void               setDaylightCycleStoppedAsync(bool, EnvApplyCallback onComplete) override;
+    void applyWorldTime(int32_t) override {}
+    void pinWeather(float, float, float) override {}
+    void setDaylightCycleStopped(bool) override {}
+    void applyWorldTimeAsync(int32_t, EnvApplyCallback onComplete, ports::WorldWriteGuard const& guard = {}) override;
+    void pinWeatherAsync(
+        float,
+        float,
+        float,
+        EnvApplyCallback              onComplete,
+        ports::WorldWriteGuard const& guard = {}
+    ) override;
+    void
+    setDaylightCycleStoppedAsync(bool, EnvApplyCallback onComplete, ports::WorldWriteGuard const& guard = {}) override;
     void               setWorldEnvActive(bool) override {}
     void               publishWorldTimeState(int, bool, float) override {}
     void               publishWorldTimeOverride(std::optional<double>) override {}

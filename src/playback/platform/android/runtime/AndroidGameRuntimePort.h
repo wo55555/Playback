@@ -31,6 +31,7 @@ public:
     [[nodiscard]] std::filesystem::path                   worldsRootPath() const override;
     [[nodiscard]] ports::LivePose                         readLivePose() const override;
     [[nodiscard]] uint64_t                                worldSessionId() const noexcept override;
+    [[nodiscard]] ports::ActiveWorldIdentity              activeWorldIdentity() const override;
     [[nodiscard]] ports::LocalIdentitySnapshot            readLocalIdentity() const override;
     [[nodiscard]] std::vector<ports::WorldEntitySnapshot> queryWorldEntities() const override;
     [[nodiscard]] bool                                    isOnGameThread() const noexcept override;
@@ -43,18 +44,29 @@ public:
     [[nodiscard]] std::optional<ports::RuntimeVec3>
     clipCameraRay(ports::RuntimeVec3 const& anchor, ports::RuntimeVec3 const& target) const override;
 
-    void               applyCameraOverride(float x, float y, float z, float yaw, float pitch, float fov) override;
-    void               clearCameraOverride() override;
-    void               setThirdPerson(bool thirdPerson) override;
-    void               setSimulationPaused(bool paused) override;
-    void               setSimulationTimeScale(float speed) override;
-    void               applyWorldTime(int32_t ticks) override;
-    void               setLevelSimPaused(bool paused) override;
-    void               pinWeather(float rain, float lightning, float fog) override;
-    void               setDaylightCycleStopped(bool stopped) override;
-    void               applyWorldTimeAsync(int32_t ticks, EnvApplyCallback onComplete) override;
-    void               pinWeatherAsync(float rain, float lightning, float fog, EnvApplyCallback onComplete) override;
-    void               setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback onComplete) override;
+    void applyCameraOverride(float x, float y, float z, float yaw, float pitch, float fov) override;
+    void clearCameraOverride() override;
+    void setThirdPerson(bool thirdPerson) override;
+    void setSimulationPaused(bool paused) override;
+    void setSimulationTimeScale(float speed) override;
+    void applyWorldTime(int32_t ticks) override;
+    void setLevelSimPaused(bool paused) override;
+    void pinWeather(float rain, float lightning, float fog) override;
+    void setDaylightCycleStopped(bool stopped) override;
+    void
+    applyWorldTimeAsync(int32_t ticks, EnvApplyCallback onComplete, ports::WorldWriteGuard const& guard = {}) override;
+    void pinWeatherAsync(
+        float                         rain,
+        float                         lightning,
+        float                         fog,
+        EnvApplyCallback              onComplete,
+        ports::WorldWriteGuard const& guard = {}
+    ) override;
+    void setDaylightCycleStoppedAsync(
+        bool                          stopped,
+        EnvApplyCallback              onComplete,
+        ports::WorldWriteGuard const& guard = {}
+    ) override;
     void               setWorldEnvActive(bool active) override;
     void               publishWorldTimeState(int recordedTicks, bool daylightRunning, float partialTick) override;
     void               publishWorldTimeOverride(std::optional<double> ticks) override;
@@ -71,6 +83,7 @@ public:
 
     void
     launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) override;
+    void cancelPendingWorldLaunch() override;
     void requestLeaveWorldAsync() override;
     void deleteWorldAsync(std::string levelId, std::filesystem::path worldsRoot) override;
 

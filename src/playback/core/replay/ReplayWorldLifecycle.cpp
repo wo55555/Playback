@@ -33,9 +33,43 @@ void removeWorldDirIfPresent(std::filesystem::path const& worldDir) {
 
 } // namespace
 
+void ReplayWorldLifecycle::dispatchLaunch(ports::IGameRuntime& runtime, uint64_t generation) {
+    std::lock_guard             dispatchLock(mLaunchDispatchMutex);
+    std::weak_ptr<LaunchResult> pending;
+    std::string                 levelId;
+    ReplayWorldSpec             spec;
+    {
+        std::lock_guard lock(mMutex);
+        // A phase-change callback may have stopped or replaced this launch.
+        if (phase() != ReplayWorldPhase::LaunchingWorld || generation != mLaunchGeneration) {
+            return;
+        }
+        mLaunchResult = std::make_shared<LaunchResult>(generation);
+        pending       = mLaunchResult;
+        levelId       = mActiveLevelId;
+        spec          = mActiveSpec;
+    }
+    runtime.launchWorldAsync(std::move(levelId), std::move(spec), [pending](bool ok, std::string error) {
+        if (auto result = pending.lock()) {
+            std::lock_guard lock(result->mutex);
+            result->ok    = ok;
+            result->error = std::move(error);
+            result->ready.store(true, std::memory_order_release);
+        }
+    });
+}
+
+bool ReplayWorldLifecycle::matchesLaunchLocked(ports::ActiveWorldIdentity const& identity, bool inServer) const {
+    return !inServer && !identity.isRemoteServer
+        && (mPreLaunchWorldSessionId == 0 || identity.worldSessionId != mPreLaunchWorldSessionId)
+        && (identity.levelId.empty() || mActiveLevelId.empty() || identity.levelId == mActiveLevelId)
+        && (identity.worldName.empty() || mExpectedWorldName.empty() || identity.worldName == mExpectedWorldName);
+}
+
 void ReplayWorldLifecycle::clearActiveWorldLocked() noexcept {
     mActiveLevelId.clear();
-    mActiveLevelName.clear();
+    mExpectedWorldName.clear();
+    mPreLaunchWorldSessionId = 0;
     mActiveWorldDir.clear();
     mActiveSpec = {};
     mHasLaunchedReplayWorld.store(false, std::memory_order_release);
@@ -48,6 +82,7 @@ void ReplayWorldLifecycle::resetTimersLocked() noexcept {
     mLaunchSettleSec       = 0.0f;
     mLeaveGraceSec         = 0.0f;
     mDeleteAsyncDispatched = false;
+    mIdentityWarningLogged = false;
 }
 
 void ReplayWorldLifecycle::setPhaseChangeCallback(std::function<void()> callback) {
@@ -98,19 +133,19 @@ ReplayWorldLifecycle::beginReplayWorld(ports::IGameRuntime& runtime, ReplayWorld
         return {false, "replay worlds directory unavailable"};
     }
 
-    bool const inWorld  = runtime.isInWorld();
-    bool const inServer = runtime.isInServer();
+    bool const     inWorld  = runtime.isInWorld();
+    bool const     inServer = runtime.isInServer();
+    uint64_t const session  = runtime.worldSessionId();
 
     std::string const newWorldId = createReplayWorldId();
     ReplayWorldSpec   launchSpec = spec;
     if (launchSpec.levelName.empty()) {
         launchSpec.levelName = "Playback Replay";
     }
-    bool                          pendingLeaveExistingWorld = false;
-    bool                          pendingLaunchWorld        = false;
-    std::shared_ptr<LaunchResult> launchResult;
-    std::vector<std::string>      immediateDeletes;
-    std::function<void()>         phaseChangeCallback;
+    bool                     pendingLeaveExistingWorld = false;
+    uint64_t                 launchGeneration          = 0;
+    std::vector<std::string> immediateDeletes;
+    std::function<void()>    phaseChangeCallback;
 
     {
         std::lock_guard lock(mMutex);
@@ -137,22 +172,22 @@ ReplayWorldLifecycle::beginReplayWorld(ports::IGameRuntime& runtime, ReplayWorld
             }
         }
 
-        mActiveLevelId   = newWorldId;
-        mActiveLevelName = launchSpec.levelName;
-        mActiveSpec      = launchSpec;
-        mActiveWorldDir  = worldsRoot / util::utf8ToPath(newWorldId);
+        ++mLaunchGeneration;
+        mLaunchResult.reset();
+        mActiveLevelId           = newWorldId;
+        mExpectedWorldName       = launchSpec.levelName;
+        mPreLaunchWorldSessionId = (inWorld || inServer) ? session : 0;
+        mActiveSpec              = std::move(launchSpec);
+        mActiveWorldDir          = worldsRoot / util::utf8ToPath(newWorldId);
         mHasLaunchedReplayWorld.store(true, std::memory_order_release);
         resetTimersLocked();
 
         if (inWorld || inServer) {
             mPhase.store(ReplayWorldPhase::LeavingExistingWorld, std::memory_order_release);
-            mLaunchResult.reset();
             pendingLeaveExistingWorld = inWorld;
         } else {
             mPhase.store(ReplayWorldPhase::LaunchingWorld, std::memory_order_release);
-            launchResult       = std::make_shared<LaunchResult>();
-            mLaunchResult      = launchResult;
-            pendingLaunchWorld = true;
+            launchGeneration = mLaunchGeneration;
         }
         phaseChangeCallback = mPhaseChangeCallback;
     }
@@ -166,32 +201,25 @@ ReplayWorldLifecycle::beginReplayWorld(ports::IGameRuntime& runtime, ReplayWorld
     if (pendingLeaveExistingWorld) {
         runtime.requestLeaveWorldAsync();
     }
-    if (pendingLaunchWorld) {
-        runtime
-            .launchWorldAsync(newWorldId, launchSpec, [result = std::move(launchResult)](bool ok, std::string error) {
-                if (!result) {
-                    return;
-                }
-                {
-                    std::lock_guard lock(result->mutex);
-                    result->ok    = ok;
-                    result->error = std::move(error);
-                }
-                result->ready.store(true, std::memory_order_release);
-            });
+    if (launchGeneration != 0) {
+        dispatchLaunch(runtime, launchGeneration);
     }
     return {true, {}};
 }
 
 void ReplayWorldLifecycle::beginStop(ports::IGameRuntime& runtime) {
+    std::unique_lock            dispatchLock(mLaunchDispatchMutex);
     bool const                  inWorld    = runtime.isInWorld();
     bool const                  inServer   = runtime.isInServer();
     bool const                  leaveDone  = runtime.isLeaveWorldDone();
     std::filesystem::path const worldsRoot = runtime.worldsRootPath();
 
-    bool                     shouldRequestLeave = false;
-    bool                     shouldDeleteAsync  = false;
-    std::string              deleteAsyncWorldId;
+    auto const  identity     = inWorld && phase() == ReplayWorldPhase::LaunchingWorld ? runtime.activeWorldIdentity()
+                                                                                      : ports::ActiveWorldIdentity{};
+    bool        cancelLaunch = false;
+    bool        shouldRequestLeave = false;
+    bool        shouldDeleteAsync  = false;
+    std::string deleteAsyncWorldId;
     std::vector<std::string> extraWorldIdsToDelete;
     std::function<void()>    phaseChangeCallback;
 
@@ -200,9 +228,11 @@ void ReplayWorldLifecycle::beginStop(ports::IGameRuntime& runtime) {
         ReplayWorldPhase const currentPhase = mPhase.load(std::memory_order_acquire);
         bool const             launched     = mHasLaunchedReplayWorld.load(std::memory_order_acquire);
 
-        if ((currentPhase == ReplayWorldPhase::InReplayWorld || currentPhase == ReplayWorldPhase::LaunchingWorld
-             || currentPhase == ReplayWorldPhase::LeavingExistingWorld)
-            && launched && !mActiveLevelId.empty()) {
+        cancelLaunch =
+            currentPhase == ReplayWorldPhase::LaunchingWorld || currentPhase == ReplayWorldPhase::LeavingExistingWorld;
+        if ((currentPhase == ReplayWorldPhase::InReplayWorld || cancelLaunch) && launched && !mActiveLevelId.empty()) {
+            bool const unrelated = currentPhase == ReplayWorldPhase::LaunchingWorld && (inWorld || inServer)
+                                && !matchesLaunchLocked(identity, inServer);
             if (!mPendingDeleteWorldId.empty()) {
                 if (!inWorld && !inServer) {
                     extraWorldIdsToDelete.push_back(std::move(mPendingDeleteWorldId));
@@ -218,9 +248,9 @@ void ReplayWorldLifecycle::beginStop(ports::IGameRuntime& runtime) {
             clearActiveWorldLocked();
             resetTimersLocked();
 
-            if (!inWorld && !inServer) {
+            if (unrelated || (!inWorld && !inServer)) {
                 mPhase.store(ReplayWorldPhase::DeletingWorld, std::memory_order_release);
-                if (leaveDone && !mPendingDeleteWorldId.empty() && !worldsRoot.empty()) {
+                if (!unrelated && leaveDone && !mPendingDeleteWorldId.empty() && !worldsRoot.empty()) {
                     shouldDeleteAsync      = true;
                     deleteAsyncWorldId     = mPendingDeleteWorldId;
                     mDeleteAsyncDispatched = true;
@@ -238,6 +268,10 @@ void ReplayWorldLifecycle::beginStop(ports::IGameRuntime& runtime) {
         phaseChangeCallback = mPhaseChangeCallback;
     }
 
+    if (cancelLaunch) {
+        runtime.cancelPendingWorldLaunch();
+    }
+    dispatchLock.unlock();
     if (phaseChangeCallback) {
         phaseChangeCallback();
     }
@@ -267,18 +301,18 @@ ReplayWorldLifecycle::TickOutcome ReplayWorldLifecycle::tick(ports::IGameRuntime
     bool const                  leaveDone  = runtime.isLeaveWorldDone();
     std::filesystem::path const worldsRoot = runtime.worldsRootPath();
 
-    TickOutcome                   outcome{};
-    std::vector<std::string>      worldIdsToDelete;
-    bool                          shouldRequestLeave    = false;
-    bool                          shouldLaunchWorld     = false;
-    bool                          shouldCallDeleteAsync = false;
-    std::string                   deleteAsyncWorldId;
-    std::string                   launchWorldId;
-    ReplayWorldSpec               launchSpec;
-    std::shared_ptr<LaunchResult> newLaunchResult;
-    bool                          checkFallbackRemoveAll = false;
-    std::filesystem::path         fallbackRemoveDir;
-    std::function<void()>         phaseChangeCallback;
+    auto const  identity = inWorld && phase() == ReplayWorldPhase::LaunchingWorld ? runtime.activeWorldIdentity()
+                                                                                  : ports::ActiveWorldIdentity{};
+    TickOutcome outcome{};
+    std::vector<std::string> worldIdsToDelete;
+    bool                     shouldRequestLeave    = false;
+    uint64_t                 launchGeneration      = 0;
+    uint64_t                 timedOutGeneration    = 0;
+    bool                     shouldCallDeleteAsync = false;
+    std::string              deleteAsyncWorldId;
+    bool                     checkFallbackRemoveAll = false;
+    std::filesystem::path    fallbackRemoveDir;
+    std::function<void()>    phaseChangeCallback;
 
     {
         std::lock_guard        lock(mMutex);
@@ -300,17 +334,13 @@ ReplayWorldLifecycle::TickOutcome ReplayWorldLifecycle::tick(ports::IGameRuntime
                     }
                     mPhase.store(ReplayWorldPhase::LaunchingWorld, std::memory_order_release);
                     resetTimersLocked();
-                    newLaunchResult   = std::make_shared<LaunchResult>();
-                    mLaunchResult     = newLaunchResult;
-                    shouldLaunchWorld = true;
-                    launchWorldId     = mActiveLevelId;
-                    launchSpec        = mActiveSpec;
+                    launchGeneration = mLaunchGeneration;
                 }
             } else {
                 mLeaveSettleSec = 0.0f;
             }
 
-            if (!shouldLaunchWorld && mWorldPhaseElapsedSec >= kLeaveTimeoutSec) {
+            if (launchGeneration == 0 && mWorldPhaseElapsedSec >= kLeaveTimeoutSec) {
                 if (!mActiveLevelId.empty()) {
                     worldIdsToDelete.push_back(std::move(mActiveLevelId));
                 }
@@ -339,13 +369,25 @@ ReplayWorldLifecycle::TickOutcome ReplayWorldLifecycle::tick(ports::IGameRuntime
             bool        launchResultReady = false;
             bool        launchResultOk    = false;
             std::string launchResultError;
-            if (mLaunchResult && mLaunchResult->ready.load(std::memory_order_acquire)) {
+            if (mLaunchResult && mLaunchResult->generation == mLaunchGeneration
+                && mLaunchResult->ready.load(std::memory_order_acquire)) {
                 launchResultReady = true;
                 std::lock_guard resLock(mLaunchResult->mutex);
                 launchResultOk    = mLaunchResult->ok;
                 launchResultError = mLaunchResult->error;
             }
 
+            bool const matches = matchesLaunchLocked(identity, inServer);
+            if (inWorld && !matches && !mIdentityWarningLogged) {
+                mIdentityWarningLogged = true;
+                ports::logWarn(
+                    "ReplayWorldLifecycle: ignoring unrelated world expectedId={} actualId={} session={} remote={}",
+                    mActiveLevelId,
+                    identity.levelId,
+                    identity.worldSessionId,
+                    inServer || identity.isRemoteServer
+                );
+            }
             if (launchResultReady && !launchResultOk) {
                 if (!mActiveLevelId.empty()) {
                     if (!inWorld && !inServer) {
@@ -363,7 +405,7 @@ ReplayWorldLifecycle::TickOutcome ReplayWorldLifecycle::tick(ports::IGameRuntime
                 outcome.launchFailed  = true;
                 outcome.failureReason = reason;
                 ports::logWarn("ReplayWorldLifecycle: replay world launch failed: {}", reason);
-            } else if (inWorld) {
+            } else if (launchResultReady && launchResultOk && inWorld && matches) {
                 mLaunchSettleSec += dt;
                 if (mLaunchSettleSec >= kLaunchSettleSec) {
                     ports::logInfo(
@@ -381,6 +423,7 @@ ReplayWorldLifecycle::TickOutcome ReplayWorldLifecycle::tick(ports::IGameRuntime
 
             if (mPhase.load(std::memory_order_acquire) == ReplayWorldPhase::LaunchingWorld
                 && mWorldPhaseElapsedSec >= kLaunchTimeoutSec) {
+                timedOutGeneration              = mLaunchGeneration;
                 std::string           failedId  = std::move(mActiveLevelId);
                 std::filesystem::path failedDir = std::move(mActiveWorldDir);
                 clearActiveWorldLocked();
@@ -394,7 +437,10 @@ ReplayWorldLifecycle::TickOutcome ReplayWorldLifecycle::tick(ports::IGameRuntime
                 outcome.launchFailed  = true;
                 outcome.failureReason = "timed out launching replay world";
 
-                if ((inWorld || inServer) && !failedId.empty()) {
+                if ((inWorld || inServer) && !matches) {
+                    mOrphanSweepDone.store(false, std::memory_order_release);
+                    mPhase.store(ReplayWorldPhase::Idle, std::memory_order_release);
+                } else if (inWorld && !failedId.empty()) {
                     mPendingDeleteWorldId  = std::move(failedId);
                     mPendingDeleteWorldDir = std::move(failedDir);
                     mPhase.store(ReplayWorldPhase::LeavingReplayWorld, std::memory_order_release);
@@ -523,6 +569,14 @@ ReplayWorldLifecycle::TickOutcome ReplayWorldLifecycle::tick(ports::IGameRuntime
         }
     }
 
+    if (timedOutGeneration != 0) {
+        std::lock_guard  dispatchLock(mLaunchDispatchMutex);
+        std::unique_lock lock(mMutex);
+        if (timedOutGeneration == mLaunchGeneration) {
+            lock.unlock();
+            runtime.cancelPendingWorldLaunch();
+        }
+    }
     if (phaseChangeCallback) {
         phaseChangeCallback();
     }
@@ -540,22 +594,8 @@ ReplayWorldLifecycle::TickOutcome ReplayWorldLifecycle::tick(ports::IGameRuntime
     if (shouldRequestLeave) {
         runtime.requestLeaveWorldAsync();
     }
-    if (shouldLaunchWorld && !launchWorldId.empty()) {
-        runtime.launchWorldAsync(
-            launchWorldId,
-            launchSpec,
-            [result = std::move(newLaunchResult)](bool ok, std::string error) {
-                if (!result) {
-                    return;
-                }
-                {
-                    std::lock_guard lock(result->mutex);
-                    result->ok    = ok;
-                    result->error = std::move(error);
-                }
-                result->ready.store(true, std::memory_order_release);
-            }
-        );
+    if (launchGeneration != 0) {
+        dispatchLaunch(runtime, launchGeneration);
     }
 
     return outcome;
@@ -595,19 +635,30 @@ std::string ReplayWorldLifecycle::activeLevelId() const {
     return mActiveLevelId;
 }
 
+std::string ReplayWorldLifecycle::expectedWorldName() const {
+    std::lock_guard lock(mMutex);
+    return mExpectedWorldName;
+}
+
 std::filesystem::path ReplayWorldLifecycle::activeWorldDir() const {
     std::lock_guard lock(mMutex);
     return mActiveWorldDir;
 }
 
-void ReplayWorldLifecycle::reset() noexcept {
-    std::lock_guard lock(mMutex);
-    mPhase.store(ReplayWorldPhase::Idle, std::memory_order_release);
-    mOrphanSweepDone.store(false, std::memory_order_release);
-    mPendingDeleteWorldId.clear();
-    mPendingDeleteWorldDir.clear();
-    clearActiveWorldLocked();
-    resetTimersLocked();
+void ReplayWorldLifecycle::reset(ports::IGameRuntime* runtime) noexcept {
+    std::lock_guard dispatchLock(mLaunchDispatchMutex);
+    {
+        std::lock_guard lock(mMutex);
+        mPhase.store(ReplayWorldPhase::Idle, std::memory_order_release);
+        mOrphanSweepDone.store(false, std::memory_order_release);
+        mPendingDeleteWorldId.clear();
+        mPendingDeleteWorldDir.clear();
+        clearActiveWorldLocked();
+        resetTimersLocked();
+    }
+    if (runtime) {
+        runtime->cancelPendingWorldLaunch();
+    }
 }
 
 } // namespace playback::core::replay

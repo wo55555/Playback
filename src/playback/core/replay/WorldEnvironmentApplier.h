@@ -13,17 +13,7 @@
 
 namespace playback::core::replay {
 
-// Platform facts sampled at the moment world time and weather are applied. No Level or Dimension.
-struct EnvironmentSample {
-    bool                 sessionActive{false};
-    bool                 hasPlayer{false};
-    bool                 hasWeather{false};
-    bool                 paused{false};
-    int                  seekTargetTick{-1};
-    bool                 partialTickOverridePresent{false};
-    float                partialTickOverride{0.0f};
-    std::optional<float> entityPartialTick;
-};
+using EnvironmentSample = ports::WorldEnvironmentSample;
 
 // Owns recorded environment state and turns an EnvironmentSample into sink writes.
 // Callers still note packets and advance the recorded clock on state(); enforce is the apply.
@@ -56,20 +46,25 @@ public:
     void setWeatherOverride(ReplayWeatherMode mode) noexcept;
 
 private:
-    [[nodiscard]] EnvironmentApplyInputs assemble(EnvironmentSample const& sample) const noexcept;
+    [[nodiscard]] EnvironmentApplyInputs
+    assemble(EnvironmentSample const& sample, std::optional<int> liveTime) const noexcept;
 
     ports::IWorldEnvironment& mSink;
     ReplayEnvironmentState    mState;
     ReplayEnvironmentObserver mObserver{mState};
     struct ConfirmedCache {
-        std::mutex                                     mutex;
-        uint64_t                                       worldGeneration{0};
-        std::optional<int>                             appliedLevelTime, pendingLevelTime;
-        std::optional<std::tuple<float, float, float>> writtenWeather, pendingWeather;
-        std::optional<bool>                            daylightStopped, pendingDaylightStopped;
-        std::optional<EnvironmentCommand>              pendingWeatherCommitCmd;
-        uint64_t                                       timeRevision{0}, weatherRevision{0}, daylightRevision{0};
-        void                                           clear() noexcept;
+        using Weather = std::tuple<float, float, std::optional<float>>;
+
+        std::mutex                        mutex;
+        uint64_t                          worldGeneration{0}, worldSessionId{0};
+        std::optional<int>                appliedLevelTime, pendingLevelTime;
+        std::optional<Weather>            writtenWeather, pendingWeather;
+        std::optional<bool>               daylightStopped, pendingDaylightStopped;
+        std::optional<EnvironmentCommand> pendingWeatherCommitCmd;
+        uint64_t                          timeRevision{0}, weatherRevision{0}, daylightRevision{0};
+        bool                              supportsFogWrite{true};
+        void                              clearWeather() noexcept;
+        void                              clear() noexcept;
     };
     std::shared_ptr<ConfirmedCache> mConfirmed{std::make_shared<ConfirmedCache>()};
     void                            commitConfirmedWeather() noexcept;

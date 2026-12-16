@@ -86,11 +86,17 @@ public:
         return {.dropped = static_cast<uint32_t>(batch.entries.size())};
     }
     bool applyPersistentItemUpdateOnGameThread(format::PersistentItemUpdateEntry const&) override { return false; }
-    void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback complete) override {
+    void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
         applyWorldTime(ticks);
         if (complete) complete(true);
     }
-    void pinWeatherAsync(float rain, float lightning, float fog, EnvApplyCallback complete) override {
+    void pinWeatherAsync(
+        float            rain,
+        float            lightning,
+        float            fog,
+        EnvApplyCallback complete,
+        ports::WorldWriteGuard const& = {}
+    ) override {
         pinWeather(rain, lightning, fog);
         if (complete) complete(true);
     }
@@ -99,7 +105,8 @@ public:
     bool playMemorySound(ports::RuntimeMemorySoundRequest const&) override { return false; }
     void clearMemorySoundCache() override {}
 
-    void setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback complete) override {
+    void
+    setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
         attempts.push_back(stopped);
         complete(attempts.size() > 1);
     }

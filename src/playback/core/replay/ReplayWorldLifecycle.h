@@ -58,28 +58,39 @@ public:
     [[nodiscard]] bool                  isTransitioning() const noexcept;
     [[nodiscard]] std::string           statusBanner() const;
     [[nodiscard]] std::string           activeLevelId() const;
+    [[nodiscard]] std::string           expectedWorldName() const;
     [[nodiscard]] std::filesystem::path activeWorldDir() const;
 
-    void reset() noexcept;
+    void reset(ports::IGameRuntime* runtime = nullptr) noexcept;
 
 private:
     struct LaunchResult {
+        explicit LaunchResult(uint64_t generation) : generation(generation) {}
+
+        uint64_t const    generation;
         std::atomic<bool> ready{false};
         std::mutex        mutex;
         bool              ok{false};
         std::string       error;
     };
 
-    void clearActiveWorldLocked() noexcept;
-    void resetTimersLocked() noexcept;
+    void               dispatchLaunch(ports::IGameRuntime& runtime, uint64_t generation);
+    [[nodiscard]] bool matchesLaunchLocked(ports::ActiveWorldIdentity const& identity, bool inServer) const;
+    void               clearActiveWorldLocked() noexcept;
+    void               resetTimersLocked() noexcept;
 
+    // Serialize native enqueue/cancel without holding mMutex across runtime calls.
+    std::mutex                    mLaunchDispatchMutex;
     mutable std::mutex            mMutex;
     std::atomic<ReplayWorldPhase> mPhase{ReplayWorldPhase::Idle};
     std::atomic<bool>             mHasLaunchedReplayWorld{false};
     std::atomic<bool>             mOrphanSweepDone{false};
 
     std::string           mActiveLevelId;
-    std::string           mActiveLevelName;
+    std::string           mExpectedWorldName;
+    uint64_t              mPreLaunchWorldSessionId{0};
+    uint64_t              mLaunchGeneration{0};
+    bool                  mIdentityWarningLogged{false};
     std::filesystem::path mActiveWorldDir;
     ReplayWorldSpec       mActiveSpec{};
     std::string           mPendingDeleteWorldId;

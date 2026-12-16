@@ -43,9 +43,19 @@ public:
         float   camFov{70.0f};
     };
 
+    struct PacketTicket {
+        uint64_t                           generation{0};
+        uint64_t                           seq{0}; // Zero when returned before snapshot ordering.
+        std::shared_ptr<std::atomic<bool>> completed;
+
+        [[nodiscard]] bool valid() const noexcept { return generation != 0 && completed != nullptr; }
+    };
+
     struct QueuedPacket {
-        uint16_t    packetId{0};
-        std::string payload;
+        uint16_t                           packetId{0};
+        std::string                        payload;
+        uint64_t                           postOrderSeq{0};
+        std::shared_ptr<std::atomic<bool>> completed{};
     };
 
     ReplayPacketStreamer();
@@ -69,7 +79,7 @@ public:
     void               endExternalStream() noexcept;
     [[nodiscard]] bool hasActiveStream() const noexcept;
     void beginExternalSnapshot(uint64_t currentSubChunkReqCount, format::PlaybackSnapshotContext const& ctx);
-    void pushExternalPacket(
+    std::optional<PacketTicket> pushExternalPacket(
         uint16_t         packetId,
         std::string_view payload,
         bool             isConfiguration,
@@ -77,7 +87,9 @@ public:
         bool             bulkSeek,
         bool             allowSeekParticles = false
     );
-    void endExternalSnapshot();
+    [[nodiscard]] bool isPacketTicketCompleted(PacketTicket const& ticket) const noexcept;
+    [[nodiscard]] bool isPacketTicketStale(PacketTicket const& ticket) const noexcept;
+    void               endExternalSnapshot();
     void pushExternalEntityMoves(std::span<format::EntityMoveSample const> moves, int tick, bool snapTeleport);
     void setExternalAppliedTick(int tick) noexcept;
 
@@ -115,18 +127,22 @@ public:
 
 private:
     struct PacketEvent {
-        uint16_t    packetId{};
-        std::string payload;
-        bool        isSnapshot{};
-        bool        isLocalPlayer{};
-        bool        isConfiguration{};
+        uint16_t                           packetId{};
+        std::string                        payload;
+        bool                               isSnapshot{};
+        bool                               isLocalPlayer{};
+        bool                               isConfiguration{};
+        uint64_t                           postOrderSeq{0};
+        std::shared_ptr<std::atomic<bool>> completed{};
     };
 
     struct InternalQueuedPacket {
-        uint16_t    packetId{0};
-        std::string payload;
-        bool        isInitialSnapshot{false};
-        uint64_t    rosterTicket{0};
+        uint16_t                           packetId{0};
+        std::string                        payload;
+        bool                               isInitialSnapshot{false};
+        uint64_t                           rosterTicket{0};
+        uint64_t                           postOrderSeq{0};
+        std::shared_ptr<std::atomic<bool>> completed{};
     };
 
     struct TrackedEntityPose {
@@ -143,8 +159,9 @@ private:
         ports::DecodedSubChunkRequest const&             decoded,
         std::vector<ports::SubChunkRequestOffset> const& offsets
     );
-    void applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept;
-    void enqueueFilteredPackets(std::vector<PacketEvent> const& events, bool isInitialSnapshot, bool deferSubChunks);
+    void                   applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept;
+    [[nodiscard]] uint64_t currentStreamGeneration() const noexcept;
+    void enqueueFilteredPackets(std::span<PacketEvent> events, bool isInitialSnapshot, bool deferSubChunks);
     void enqueueEntityMoves(
         std::span<format::EntityMoveSample const> moves,
         int                                       tick,
@@ -155,16 +172,18 @@ private:
     std::shared_ptr<std::atomic<bool>>     mAlive;
     std::shared_ptr<std::atomic<bool>>     mStreamActive;
     std::shared_ptr<std::atomic<uint64_t>> mStreamGeneration;
+    uint64_t                               mNextPostOrderSeq{0};
+    uint64_t                               mCompletedPostOrderSeq{0}; // Guarded by streamerLifetimeMutex.
     std::shared_ptr<std::atomic<int>>      mInjectInFlight;
     std::atomic<uint64_t>                  mInjectedOkCount{0};
     std::atomic<uint64_t>                  mInjectedFailCount{0};
 
     std::deque<InternalQueuedPacket>                                                             mPendingInjectQueue;
-    std::vector<std::string>                                                                     mSnapshotSubChunks;
+    std::vector<QueuedPacket>                                                                    mSnapshotSubChunks;
     std::unordered_map<ports::SubChunkCoord, ports::SubChunkEntryData, ports::SubChunkCoordHash> mSubChunkIndex;
     std::unordered_set<ports::SubChunkCoord, ports::SubChunkCoordHash>                           mAnsweredSubChunks;
     std::deque<std::string>                        mQueuedSubChunkRequests;
-    std::deque<std::string>                        mPendingSubChunkQueue;
+    std::deque<QueuedPacket>                       mPendingSubChunkQueue;
     uint64_t                                       mSubChunkLastReqCount{0};
     int                                            mSubChunkWaveCount{0};
     float                                          mFallbackSubChunkTimerSec{0.0f};

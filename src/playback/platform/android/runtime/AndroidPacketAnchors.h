@@ -80,6 +80,8 @@ struct AndroidPacketAnchors {
     int32_t startGamePlayerGameTypeOff                = -1;
     int32_t startGamePosOff                           = -1;
     int32_t startGameRotOff                           = -1;
+    int32_t startGameLevelIdOff                       = -1;
+    int32_t startGameLevelNameOff                     = -1;
     int32_t levelSettingsSeedOff                      = -1;
     int32_t levelSettingsGameTypeOff                  = -1;
     int32_t levelSettingsForceGameTypeOff             = -1;
@@ -463,6 +465,10 @@ struct AndroidPacketAnchors {
             gameRuleValueOff,
             gameRuleNameOff
         );
+    }
+
+    [[nodiscard]] bool hasStartGameWorldIdentity() const noexcept {
+        return startGameLevelIdOff >= 0 && startGameLevelNameOff >= 0;
     }
 
     [[nodiscard]] inline bool hasAddPlayerPacketLayout() const noexcept {
