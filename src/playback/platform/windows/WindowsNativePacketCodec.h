@@ -22,6 +22,7 @@ public:
     [[nodiscard]] std::vector<ports::PlayerListEntrySummary>
     parsePlayerListEntries(std::string_view payload) const noexcept override;
 
+    // A missing replacement lets the caller keep the original serialized payload.
     [[nodiscard]] std::optional<std::string> remapLocalPlayerPacket(
         uint16_t                           packetId,
         std::string_view                   payload,
@@ -29,6 +30,7 @@ public:
         std::optional<uint32_t>            serializationMode = std::nullopt
     ) const override;
 
+    // Trusted replay skins must also have their primary-user flag cleared.
     [[nodiscard]] std::optional<std::string> setPlayerSkinTrusted(
         std::string_view        payload,
         bool                    trusted,

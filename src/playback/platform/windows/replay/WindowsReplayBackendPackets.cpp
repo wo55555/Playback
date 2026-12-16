@@ -12,6 +12,7 @@
 #include "playback/game/compat/SdkCompat.h"
 #include "playback/integration/ModDataRegistry.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
 #include "playback/visuals/ReplayHudHooks.h"
 
@@ -848,8 +849,12 @@ bool WindowsReplayBackend::applyGamePacketInternal(
         return true;
     }
 
-    std::string_view const packetPayload = observed.rewritten ? std::string_view{*observed.rewritten} : payload;
-    ReadOnlyBinaryStream   stream(packetPayload, false);
+    std::string_view const     packetPayload = observed.rewritten ? std::string_view{*observed.rewritten} : payload;
+    std::optional<std::string> trustedSkin;
+    if (packetId == MinecraftPacketIds::PlayerSkin) {
+        trustedSkin = ports::packetCodec().setPlayerSkinTrusted(packetPayload, true);
+    }
+    ReadOnlyBinaryStream stream(trustedSkin ? std::string_view{*trustedSkin} : packetPayload, false);
     if (isCrossVersionMode()) {
         bool readOk = false;
         try {
@@ -1001,7 +1006,6 @@ bool WindowsReplayBackend::applyGamePacketInternal(
             getLogger().debug("Skipping a replay player skin packet without usable skin data");
             return true;
         }
-        applyTrustedReplaySkin(skin);
     }
 
     if (packetId == MinecraftPacketIds::ChangeDimension) {

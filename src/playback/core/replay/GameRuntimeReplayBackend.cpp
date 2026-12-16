@@ -411,6 +411,8 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
     std::optional<std::string> adapted;
     if (mCrossVersionMode && packetId == protocol::PacketIds::FullChunkData) {
         adapted = protocol::adaptLevelChunkClientBiomeUpdate(forwarded, mIncludeClientBiomeUpdate);
+    } else if (packetId == protocol::PacketIds::PlayerSkin) {
+        adapted = ports::packetCodec().setPlayerSkinTrusted(forwarded, true);
     }
     mStreamer.pushExternalPacket(
         packetId,

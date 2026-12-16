@@ -255,6 +255,194 @@ FakePacketCodec::parsePlayerListEntries(std::string_view payload) const noexcept
     return entries;
 }
 
+namespace {
+namespace Packets = core::protocol::PacketIds;
+using namespace core::recording;
+
+enum class Wire { Unique, Runtime, Skin, Player, Links, Pair, List, Score, Identity, Emote, Items, Animation };
+struct Dispatch {
+    uint16_t id;
+    Wire     wire;
+};
+constexpr Dispatch kDispatch[]{
+    {Packets::AddPlayer,                         Wire::Player   },
+    {Packets::AddActor,                          Wire::Links    },
+    {Packets::RemoveActor,                       Wire::Unique   },
+    {Packets::TakeItemActor,                     Wire::Items    },
+    {Packets::ActorEvent,                        Wire::Runtime  },
+    {Packets::MobEffect,                         Wire::Runtime  },
+    {Packets::UpdateAttributes,                  Wire::Runtime  },
+    {Packets::PlayerEquipment,                   Wire::Runtime  },
+    {Packets::MobArmorEquipment,                 Wire::Runtime  },
+    {Packets::PlayerAction,                      Wire::Runtime  },
+    {Packets::SetActorData,                      Wire::Runtime  },
+    {Packets::SetActorMotion,                    Wire::Runtime  },
+    {Packets::SetActorLink,                      Wire::Pair     },
+    {Packets::Animate,                           Wire::Runtime  },
+    {Packets::Respawn,                           Wire::Runtime  },
+    {Packets::PlayerList,                        Wire::List     },
+    {Packets::BossEvent,                         Wire::Unique   },
+    {Packets::PlayerSkin,                        Wire::Skin     },
+    {Packets::SetScore,                          Wire::Score    },
+    {Packets::SetScoreboardIdentity,             Wire::Identity },
+    {Packets::SpawnParticleEffect,               Wire::Unique   },
+    {Packets::LevelSoundEvent,                   Wire::Unique   },
+    {Packets::Emote,                             Wire::Emote    },
+    {Packets::UpdatePlayerGameType,              Wire::Unique   },
+    {Packets::EmoteList,                         Wire::Runtime  },
+    {Packets::MotionPredictionHints,             Wire::Runtime  },
+    {Packets::TriggerAnimation,                  Wire::Animation},
+    {Packets::UpdateAbilitiesPacket,             Wire::Unique   },
+    {Packets::MovementEffect,                    Wire::Runtime  },
+    {Packets::PlayerUpdateEntityOverridesPacket, Wire::Unique   },
+    {Packets::PlayerLocation,                    Wire::Unique   },
+};
+static_assert(std::size(kDispatch) == 31 && std::size(kDispatch) == kLocalPlayerRemapPackets.size());
+static_assert([] {
+    for (std::size_t i = 0; i < std::size(kDispatch); ++i) {
+        if (kDispatch[i].id != kLocalPlayerRemapPackets[i].packetId) return false;
+    }
+    return true;
+}());
+
+// Copy untouched ranges verbatim, starting only at the first match.
+struct RemapWire {
+    ByteBuffer                         in;
+    ports::LocalPlayerRemapSpec const& spec;
+    ByteBuffer                         out{};
+    std::size_t                        copied{};
+
+    void replace(std::size_t start) {
+        out.write(in.view().data() + copied, start - copied);
+        copied = in.mReadPointer;
+    }
+
+    bool unique() {
+        auto const start = in.mReadPointer;
+        auto       id    = in.getVarInt64();
+        if (!id) return false;
+        if (remapUniqueIdIfMatches(id.value(), spec)) {
+            replace(start);
+            out.writeVarInt64(id.value());
+        }
+        return true;
+    }
+
+    bool runtime(bool emote = false) {
+        auto const start = in.mReadPointer;
+        auto       id    = in.getUnsignedVarInt64();
+        if (!id) return false;
+        if (remapRuntimeIdIfMatches(id.value(), spec)) {
+            replace(start);
+            out.writeUnsignedVarInt64(id.value());
+            if (emote) return privacy(true);
+        }
+        return true;
+    }
+
+    bool privacy(bool local) {
+        auto const start = in.mReadPointer;
+        if (!in.getString(32768) || !in.getString(32768)) return false;
+        if (local) {
+            replace(start);
+            out.writeString("");
+            out.writeString("");
+        }
+        return true;
+    }
+
+    bool repeated(auto field) {
+        auto const count = in.getUnsignedVarInt();
+        if (!count) return false;
+        for (uint32_t i = 0; i < count.value(); ++i) {
+            if (!field()) return false;
+        }
+        return true;
+    }
+
+    bool links() {
+        return repeated([&] { return unique() && unique(); });
+    }
+
+    bool player() {
+        auto const uid = in.getVarInt64();
+        auto const rid = in.getUnsignedVarInt64();
+        Uuid       uuid{};
+        if (!uid || !rid || !readBytes(in, uuid.data(), uuid.size())) return false;
+        bool const local = matchesLocalPlayerIdentity(uid.value(), rid.value(), uuid, spec);
+        if (local) {
+            replace(0);
+            out.writeVarInt64(spec.targetUniqueId);
+            out.writeUnsignedVarInt64(spec.targetRuntimeId);
+            out.write(spec.targetUuid.data(), spec.targetUuid.size());
+        }
+        return links() && privacy(local);
+    }
+
+    bool listEntry() {
+        auto const variant = in.getByte();
+        auto const action  = in.getByte();
+        if (!variant || !action || action.value() > 1 || variant.value() != 1 - action.value()) return false;
+        auto const start = in.mReadPointer;
+        Uuid       uuid{};
+        if (!readBytes(in, uuid.data(), uuid.size())) return false;
+        if (action.value() == 1) {
+            if (remapUuidIfMatches(uuid, spec)) {
+                replace(start);
+                out.write(uuid.data(), uuid.size());
+            }
+            return true;
+        }
+        auto const uid = in.getVarInt64();
+        if (!uid) return false;
+        bool const local = matchesLocalPlayerIdentity(uid.value(), std::nullopt, uuid, spec);
+        if (local) {
+            replace(start);
+            out.write(spec.targetUuid.data(), spec.targetUuid.size());
+            out.writeVarInt64(spec.targetUniqueId);
+        }
+        return in.getString(256) && privacy(local);
+    }
+
+    bool decode(Wire wire) {
+        switch (wire) {
+        case Wire::Unique:
+            return unique();
+        case Wire::Runtime:
+            return runtime();
+        case Wire::Player:
+            return player();
+        case Wire::Links:
+            return links();
+        case Wire::Pair:
+            return unique() && unique();
+        case Wire::List:
+            return repeated([&] { return listEntry(); });
+        case Wire::Score:
+            return repeated([&] {
+                auto const type = in.getByte();
+                if (!type) return false;
+                if (type.value() == 3) return static_cast<bool>(in.getString(256));
+                return (type.value() == 1 || type.value() == 2) && unique();
+            });
+        case Wire::Identity: {
+            auto const action = in.getByte();
+            return action && action.value() == 0 && repeated([&] { return in.getVarInt64() && unique(); });
+        }
+        case Wire::Emote:
+            return runtime(true);
+        case Wire::Items:
+            return runtime() && runtime();
+        case Wire::Animation:
+            return repeated([&] { return runtime(); });
+        case Wire::Skin:
+            return false;
+        }
+        return false;
+    }
+};
+} // namespace
+
 std::optional<std::string> FakePacketCodec::remapLocalPlayerPacket(
     uint16_t                           packetId,
     std::string_view                   payload,
@@ -262,9 +450,14 @@ std::optional<std::string> FakePacketCodec::remapLocalPlayerPacket(
     std::optional<uint32_t>            serializationMode
 ) const {
     (void)serializationMode;
-    if (!core::recording::canRemapLocalPlayerPacket(packetId, spec)) return std::nullopt;
+    if (!core::recording::canRemapLocalPlayerPacket(packetId, spec) || payload.empty()) return std::nullopt;
+    auto const* desc = core::recording::findLocalPlayerRemapDescriptor(packetId);
+    auto const  wire = kDispatch[desc - core::recording::kLocalPlayerRemapPackets.data()].wire;
 
-    if (packetId == core::protocol::PacketIds::PlayerList) {
+    RemapWire  rewrite{ByteBuffer(payload), spec};
+    bool const decoded = rewrite.decode(wire);
+    // Older fixtures expose only the first Add header, even when the count exceeds one.
+    if (wire == Wire::List && (!decoded || payload.front() == 0 || payload.starts_with("\x01\x01"))) {
         auto const add = firstAdd(payload);
         if (!add
             || !core::recording::matchesLocalPlayerIdentity(add->entry.uniqueId, std::nullopt, add->entry.uuid, spec)) {
@@ -278,7 +471,7 @@ std::optional<std::string> FakePacketCodec::remapLocalPlayerPacket(
         return std::move(buf.mBuffer);
     }
 
-    if (packetId == core::protocol::PacketIds::PlayerSkin) {
+    if (wire == Wire::Skin) {
         if (payload.size() < 17) return std::nullopt;
         Uuid uuid{};
         std::memcpy(uuid.data(), payload.data(), uuid.size());
@@ -288,30 +481,9 @@ std::optional<std::string> FakePacketCodec::remapLocalPlayerPacket(
         return out;
     }
 
-    auto const* desc = core::recording::findLocalPlayerRemapDescriptor(packetId);
-    if (!desc) return std::nullopt;
-    switch (desc->kind) {
-    case core::recording::LocalPlayerRemapKind::UniqueId: {
-        ByteBuffer buf(payload);
-        auto       id = buf.getVarInt64();
-        if (!id || !core::recording::remapUniqueIdIfMatches(id.value(), spec)) return std::nullopt;
-        ByteBuffer out;
-        out.writeVarInt64(id.value());
-        out.write(payload.data() + buf.mReadPointer, payload.size() - buf.mReadPointer);
-        return std::move(out.mBuffer);
-    }
-    case core::recording::LocalPlayerRemapKind::RuntimeId: {
-        ByteBuffer buf(payload);
-        auto       id = buf.getUnsignedVarInt64();
-        if (!id || !core::recording::remapRuntimeIdIfMatches(id.value(), spec)) return std::nullopt;
-        ByteBuffer out;
-        out.writeUnsignedVarInt64(id.value());
-        out.write(payload.data() + buf.mReadPointer, payload.size() - buf.mReadPointer);
-        return std::move(out.mBuffer);
-    }
-    default:
-        return std::nullopt;
-    }
+    if (!decoded || !rewrite.copied) return std::nullopt;
+    rewrite.out.write(payload.data() + rewrite.copied, payload.size() - rewrite.copied);
+    return std::move(rewrite.out.mBuffer);
 }
 
 std::optional<std::string> FakePacketCodec::setPlayerSkinTrusted(

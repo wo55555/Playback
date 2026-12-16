@@ -59,15 +59,4 @@ void                             syncAddActorPacketTransform(Packet& packet, Act
 [[nodiscard]] std::optional<int64_t>  heldMapId(ItemStack const& item);
 [[nodiscard]] std::unique_ptr<Packet> makeHeldMapPacket(Player& player, int64_t mapId);
 
-bool remapUniqueId(ActorUniqueID& id, ActorUniqueID source, ActorUniqueID target);
-bool remapRecordedPlayerReferences(
-    Packet&          packet,
-    ActorUniqueID    sourceUniqueId,
-    ActorRuntimeID   sourceRuntimeId,
-    mce::UUID const& sourceUuid,
-    ActorUniqueID    targetUniqueId,
-    ActorRuntimeID   targetRuntimeId,
-    mce::UUID const& targetUuid
-);
-
 } // namespace playback::record::detail

@@ -4,6 +4,7 @@
 
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/game/compat/DimensionCompat.h"
 
 #include "mc/deps/core/utility/BinaryStream.h"
@@ -11,31 +12,64 @@
 #include "mc/network/MinecraftPacketIds.h"
 #include "mc/network/MinecraftPackets.h"
 #include "mc/network/Packet.h"
+#include "mc/network/packet/ActorEventPacket.h"
 #include "mc/network/packet/AddActorPacket.h"
 #include "mc/network/packet/AddPlayerPacket.h"
+#include "mc/network/packet/AnimateEntityPacket.h"
+#include "mc/network/packet/AnimatePacket.h"
+#include "mc/network/packet/BossEventPacket.h"
 #include "mc/network/packet/ChangeDimensionPacket.h"
 #include "mc/network/packet/ContainerClosePacket.h"
 #include "mc/network/packet/ContainerOpenPacket.h"
+#include "mc/network/packet/EmoteListPacket.h"
+#include "mc/network/packet/EmotePacket.h"
 #include "mc/network/packet/GameRulesChangedPacket.h"
 #include "mc/network/packet/LevelChunkPacket.h"
 #include "mc/network/packet/LevelEventPacket.h"
+#include "mc/network/packet/LevelSoundEventPacket.h"
+#include "mc/network/packet/MobArmorEquipmentPacket.h"
+#include "mc/network/packet/MobEffectPacket.h"
+#include "mc/network/packet/MobEquipmentPacket.h"
+#include "mc/network/packet/MotionPredictionHintsPacket.h"
 #include "mc/network/packet/MoveActorAbsolutePacket.h"
 #include "mc/network/packet/MovePlayerPacket.h"
+#include "mc/network/packet/MovementEffectPacket.h"
+#include "mc/network/packet/PlayerActionPacket.h"
 #include "mc/network/packet/PlayerListPacket.h"
 #if __has_include("mc/network/packet/PlayerListPacketPayload.h")
 #include "mc/network/packet/PlayerListPacketPayload.h"
 #endif
 #include "mc/network/packet/PlayerListPacketType.h"
+#include "mc/network/packet/PlayerLocationPacket.h"
 #include "mc/network/packet/PlayerSkinPacket.h"
+#include "mc/network/packet/PlayerUpdateEntityOverridesPacket.h"
 #include "mc/network/packet/RemoveActorPacket.h"
 #include "mc/network/packet/RemoveObjectivePacket.h"
+#include "mc/network/packet/RespawnPacket.h"
+#if __has_include("mc/network/packet/SetScorePacketPayload.h")
+#include "mc/network/packet/SetScorePacketPayload.h"
+#else
+#include "mc/network/packet/ScorePacketInfo.h"
+#endif
+#include "mc/network/packet/ScoreboardIdentityPacketInfo.h"
+#include "mc/network/packet/SetActorDataPacket.h"
+#include "mc/network/packet/SetActorLinkPacket.h"
+#include "mc/network/packet/SetActorMotionPacket.h"
 #include "mc/network/packet/SetDisplayObjectivePacket.h"
+#include "mc/network/packet/SetScorePacket.h"
+#include "mc/network/packet/SetScoreboardIdentityPacket.h"
 #include "mc/network/packet/SetTimePacket.h"
+#include "mc/network/packet/SpawnParticleEffectPacket.h"
 #include "mc/network/packet/StartGamePacket.h"
 #include "mc/network/packet/SubChunkPacket.h"
 #include "mc/network/packet/SubChunkRequestPacket.h"
+#include "mc/network/packet/TakeItemActorPacket.h"
+#include "mc/network/packet/UpdateAbilitiesPacket.h"
+#include "mc/network/packet/UpdateAttributesPacket.h"
 #include "mc/network/packet/UpdateEquipPacket.h"
+#include "mc/network/packet/UpdatePlayerGameTypePacket.h"
 #include "mc/network/packet/UpdateTradePacket.h"
+#include "mc/world/actor/ActorLink.h"
 #include "mc/world/actor/player/PlayerListEntry.h"
 #include "mc/world/actor/player/SerializedSkinImpl.h"
 #include "mc/world/actor/player/SerializedSkinRef.h"
@@ -47,9 +81,11 @@
 #include "mc/world/level/storage/GameRuleId.h"
 #include "mc/world/level/storage/GameRules.h"
 
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <type_traits>
 #include <utility>
@@ -110,6 +146,219 @@ void visitPlayerList(List& list, Add add, Remove remove) {
         }
     }
 }
+
+using RemapSpec = ports::LocalPlayerRemapSpec;
+namespace ids   = core::protocol::PacketIds;
+
+bool remapUnique(ActorUniqueID& id, RemapSpec const& spec) {
+    return core::recording::remapUniqueIdIfMatches(id.rawID, spec);
+}
+
+bool remapRuntime(ActorRuntimeID& id, RemapSpec const& spec) {
+    return core::recording::remapRuntimeIdIfMatches(id.rawID, spec);
+}
+
+bool remapUuid(mce::UUID& uuid, RemapSpec const& spec) {
+    auto bytes = std::bit_cast<UuidBytes>(uuid);
+    if (!core::recording::remapUuidIfMatches(bytes, spec)) return false;
+    uuid = std::bit_cast<mce::UUID>(bytes);
+    return true;
+}
+
+bool remapLink(ActorLink& link, RemapSpec const& spec) {
+    bool matched  = remapUnique(link.A, spec);
+    matched      |= remapUnique(link.B, spec);
+    return matched;
+}
+
+template <class T>
+bool remapLinks(T& pkt, RemapSpec const& spec) {
+    bool matched = false;
+    for (auto& link : *pkt.mLinks) matched |= remapLink(link, spec);
+    return matched;
+}
+
+template <class T>
+bool remapAddPlayer(T& pkt, RemapSpec const& spec) {
+    bool const linksMatched = remapLinks(pkt, spec);
+    auto&      uniqueId     = [&]() -> ActorUniqueID& {
+        if constexpr (requires { pkt.mEntityId; }) return *pkt.mEntityId;
+        else return *pkt.mAbilitiesData->mTargetPlayer;
+    }();
+    auto const uuid = std::bit_cast<UuidBytes>(*pkt.mUuid);
+    if (!core::recording::matchesLocalPlayerIdentity(uniqueId.rawID, pkt.mRuntimeId->rawID, uuid, spec)) {
+        return linksMatched;
+    }
+    uniqueId.rawID        = spec.targetUniqueId;
+    pkt.mRuntimeId->rawID = spec.targetRuntimeId;
+    pkt.mUuid             = std::bit_cast<mce::UUID>(spec.targetUuid);
+    core::recording::scrubPrivacyString(*pkt.mPlatformOnlineId);
+    core::recording::scrubPrivacyString(*pkt.mDeviceId);
+    return true;
+}
+
+bool remapPlayerList(PlayerListPacket& pkt, RemapSpec const& spec) {
+    bool matched = false;
+    visitPlayerList(
+        pkt,
+        [&](auto& item) {
+            auto const uuid = std::bit_cast<UuidBytes>(*item.mUUID);
+            if (!core::recording::matchesLocalPlayerIdentity(item.mId->rawID, std::nullopt, uuid, spec)) return;
+            item.mId->rawID = spec.targetUniqueId;
+            item.mUUID      = std::bit_cast<mce::UUID>(spec.targetUuid);
+            core::recording::scrubPrivacyString(*item.mXUID);
+            core::recording::scrubPrivacyString(*item.mPlatformOnlineId);
+            matched = true;
+        },
+        [&](auto& item) { matched |= remapUuid(*item.mUUID, spec); }
+    );
+    return matched;
+}
+
+bool remapScores(SetScorePacket& pkt, RemapSpec const& spec) {
+    bool matched = false;
+#if __has_include("mc/network/packet/SetScorePacketPayload.h")
+    for (auto& info : *pkt.mScoreInfo) {
+        if (auto* player = std::get_if<ChangePlayerScore>(&info)) {
+            matched |= core::recording::remapUniqueIdIfMatches(player->mPlayerId->mActorUniqueId, spec);
+        } else if (auto* entity = std::get_if<ChangeEntityScore>(&info)) {
+            matched |= remapUnique(entity->mEntityId, spec);
+        }
+    }
+#else
+    if (pkt.mType != ScorePacketType::Change) return false;
+    for (auto& info : *pkt.mScoreInfo) {
+        if (info.mIdentityType == IdentityDefinition::Type::Player) {
+            matched |= core::recording::remapUniqueIdIfMatches(info.mPlayerId->mActorUniqueId, spec);
+        } else if (info.mIdentityType == IdentityDefinition::Type::Entity) {
+            matched |= remapUnique(info.mEntityId, spec);
+        }
+    }
+#endif
+    return matched;
+}
+
+template <class T>
+bool remapScoreboardIdentity(T& pkt, RemapSpec const& spec) {
+    if (pkt.mType != ScoreboardIdentityPacketType::Update) return false;
+    bool matched = false;
+    for (auto& entry : *pkt.mIdentityInfo) {
+        if constexpr (requires { entry.mPlayerId->mActorUniqueId; }) {
+            matched |= core::recording::remapUniqueIdIfMatches(entry.mPlayerId->mActorUniqueId, spec);
+        } else {
+            auto& playerId = *entry.mPlayerId;
+            if (playerId) matched |= core::recording::remapUniqueIdIfMatches(*playerId, spec);
+        }
+    }
+    return matched;
+}
+
+bool remapTakeItem(TakeItemActorPacket& pkt, RemapSpec const& spec) {
+    bool matched  = remapRuntime(pkt.mItemId, spec);
+    matched      |= remapRuntime(pkt.mActorId, spec);
+    return matched;
+}
+
+bool remapAnimation(AnimateEntityPacket& pkt, RemapSpec const& spec) {
+    bool matched = false;
+    for (auto& id : *pkt.mRuntimeIds) matched |= remapRuntime(id, spec);
+    return matched;
+}
+
+bool remapEmote(EmotePacket& pkt, RemapSpec const& spec) {
+    if (!remapRuntime(pkt.mRuntimeId, spec)) return false;
+    core::recording::scrubPrivacyString(*pkt.mXuid);
+    core::recording::scrubPrivacyString(*pkt.mPlatformId);
+    return true;
+}
+
+template <class T>
+bool remapRuntimeField(T& pkt, RemapSpec const& spec) {
+    return remapRuntime(pkt.mRuntimeId, spec);
+}
+
+template <class T, auto Field>
+bool remapUniqueField(T& pkt, RemapSpec const& spec) {
+    return remapUnique(pkt.*Field, spec);
+}
+
+bool remapActorData(SetActorDataPacket& pkt, RemapSpec const& spec) { return remapRuntime(pkt.mId, spec); }
+bool remapActorLink(SetActorLinkPacket& pkt, RemapSpec const& spec) { return remapLink(*pkt.mLink, spec); }
+bool remapSkin(PlayerSkinPacket& pkt, RemapSpec const& spec) { return remapUuid(*pkt.mUUID, spec); }
+bool remapAbilities(UpdateAbilitiesPacket& pkt, RemapSpec const& spec) {
+    return remapUnique(*pkt.mData->mTargetPlayer, spec);
+}
+
+using RemapHandler =
+    std::optional<std::string> (*)(MinecraftPacketIds, std::string_view, RemapSpec const&, std::optional<uint32_t>);
+
+template <class T, bool (*Remap)(T&, RemapSpec const&) = remapRuntimeField<T>>
+std::optional<std::string> remapPacket(
+    MinecraftPacketIds      id,
+    std::string_view        payload,
+    RemapSpec const&        spec,
+    std::optional<uint32_t> serializationMode
+) {
+    auto packet = readPacket<T>(id, payload, serializationMode);
+    if (!packet || !Remap(*packet, spec)) return std::nullopt;
+    return writePacket(*packet);
+}
+
+template <class T, auto Field>
+constexpr RemapHandler uniquePacket = remapPacket<T, remapUniqueField<T, Field>>;
+
+struct RemapEntry {
+    uint16_t     packetId;
+    RemapHandler fn;
+};
+
+constexpr RemapEntry kRemapHandlers[] = {
+    {ids::AddPlayer, remapPacket<AddPlayerPacket, remapAddPlayer<AddPlayerPacket>>},
+    {ids::AddActor, remapPacket<AddActorPacket, remapLinks<AddActorPacket>>},
+    {ids::RemoveActor, uniquePacket<RemoveActorPacket, &RemoveActorPacket::mEntityId>},
+    {ids::TakeItemActor, remapPacket<TakeItemActorPacket, remapTakeItem>},
+    {ids::ActorEvent, remapPacket<ActorEventPacket>},
+    {ids::MobEffect, remapPacket<MobEffectPacket>},
+    {ids::UpdateAttributes, remapPacket<UpdateAttributesPacket>},
+    {ids::PlayerEquipment, remapPacket<MobEquipmentPacket>},
+    {ids::MobArmorEquipment, remapPacket<MobArmorEquipmentPacket>},
+    {ids::PlayerAction, remapPacket<PlayerActionPacket>},
+    {ids::SetActorData, remapPacket<SetActorDataPacket, remapActorData>},
+    {ids::SetActorMotion, remapPacket<SetActorMotionPacket>},
+    {ids::SetActorLink, remapPacket<SetActorLinkPacket, remapActorLink>},
+    {ids::Animate, remapPacket<AnimatePacket>},
+    {ids::Respawn, remapPacket<RespawnPacket>},
+    {ids::PlayerList, remapPacket<PlayerListPacket, remapPlayerList>},
+    {ids::BossEvent, uniquePacket<BossEventPacket, &BossEventPacket::mBossID>},
+    {ids::PlayerSkin, remapPacket<PlayerSkinPacket, remapSkin>},
+    {ids::SetScore, remapPacket<SetScorePacket, remapScores>},
+    {ids::SetScoreboardIdentity,
+     remapPacket<SetScoreboardIdentityPacket, remapScoreboardIdentity<SetScoreboardIdentityPacket>>},
+    {ids::SpawnParticleEffect, uniquePacket<SpawnParticleEffectPacket, &SpawnParticleEffectPacket::mActorId>},
+    {ids::LevelSoundEvent, uniquePacket<LevelSoundEventPacket, &LevelSoundEventPacket::mActor>},
+    {ids::Emote, remapPacket<EmotePacket, remapEmote>},
+    {ids::UpdatePlayerGameType, uniquePacket<UpdatePlayerGameTypePacket, &UpdatePlayerGameTypePacket::mTargetPlayer>},
+    {ids::EmoteList, remapPacket<EmoteListPacket>},
+    {ids::MotionPredictionHints, remapPacket<MotionPredictionHintsPacket>},
+    {ids::TriggerAnimation, remapPacket<AnimateEntityPacket, remapAnimation>},
+    {ids::UpdateAbilitiesPacket, remapPacket<UpdateAbilitiesPacket, remapAbilities>},
+    {ids::MovementEffect, remapPacket<MovementEffectPacket>},
+    {ids::PlayerUpdateEntityOverridesPacket,
+     uniquePacket<PlayerUpdateEntityOverridesPacket, &PlayerUpdateEntityOverridesPacket::mId>},
+    {ids::PlayerLocation, uniquePacket<PlayerLocationPacket, &PlayerLocationPacket::mId>},
+};
+
+static_assert(std::size(kRemapHandlers) == core::recording::kLocalPlayerRemapPackets.size());
+static_assert(
+    [] {
+        for (std::size_t i = 0; i < std::size(kRemapHandlers); ++i) {
+            auto const& entry = kRemapHandlers[i];
+            if (!entry.fn || entry.packetId != core::recording::kLocalPlayerRemapPackets[i].packetId) return false;
+        }
+        return true;
+    }(),
+    "Every local player remap policy must have a Windows handler in packet ID order"
+);
 
 template <class ActorPacket>
 std::string actorTypeName(ActorPacket const* packet) {
@@ -331,40 +580,13 @@ std::optional<std::string> WindowsNativePacketCodec::remapLocalPlayerPacket(
     ports::LocalPlayerRemapSpec const& spec,
     std::optional<uint32_t>            serializationMode
 ) const try {
-    if (!spec.sourceUniqueId && !spec.sourceUuid) return std::nullopt;
-    auto const targetUuid  = std::bit_cast<mce::UUID>(spec.targetUuid);
-    auto       matchesUuid = [&](auto const& item) {
-        return spec.sourceUuid && std::bit_cast<UuidBytes>(*item.mUUID) == *spec.sourceUuid;
-    };
-    if (packetId == core::protocol::PacketIds::PlayerSkin) {
-        if (!spec.sourceUuid) return std::nullopt;
-        auto packet = readPacket<PlayerSkinPacket>(MinecraftPacketIds::PlayerSkin, payload, serializationMode);
-        if (!packet || !matchesUuid(*packet)) return std::nullopt;
-        packet->mUUID = targetUuid;
-        return writePacket(*packet);
-    }
-    if (packetId != core::protocol::PacketIds::PlayerList) return std::nullopt;
-    auto packet = readPacket<PlayerListPacket>(MinecraftPacketIds::PlayerList, payload, serializationMode);
-    if (!packet) return std::nullopt;
-    bool matched = false;
-    visitPlayerList(
-        *packet,
-        [&](auto& item) {
-            if ((!spec.sourceUniqueId || item.mId->rawID != *spec.sourceUniqueId) && !matchesUuid(item)) return;
-            item.mUUID = targetUuid;
-            item.mId   = ActorUniqueID{spec.targetUniqueId};
-            item.mXUID->clear();
-            item.mPlatformOnlineId->clear();
-            matched = true;
-        },
-        [&](auto& item) {
-            if (!matchesUuid(item)) return;
-            item.mUUID = targetUuid;
-            matched    = true;
+    if (!core::recording::canRemapLocalPlayerPacket(packetId, spec)) return std::nullopt;
+    for (auto const& entry : kRemapHandlers) {
+        if (entry.packetId == packetId) {
+            return entry.fn(static_cast<MinecraftPacketIds>(packetId), payload, spec, serializationMode);
         }
-    );
-    if (!matched) return std::nullopt;
-    return writePacket(*packet);
+    }
+    return std::nullopt;
 } catch (...) {
     return std::nullopt;
 }
@@ -376,10 +598,11 @@ std::optional<std::string> WindowsNativePacketCodec::setPlayerSkinTrusted(
 ) const try {
     auto packet = readPacket<PlayerSkinPacket>(MinecraftPacketIds::PlayerSkin, payload, serializationMode);
     if (!packet || !packet->mSkin->mSkinImpl) return std::nullopt;
-    auto&      flag   = packet->mSkin->mSkinImpl->mObject.mIsTrustedSkin;
+    auto&      skin   = packet->mSkin->mSkinImpl->mObject;
     auto const target = trusted ? TrustedSkinFlag::True : TrustedSkinFlag::False;
-    if (flag == target) return std::nullopt;
-    flag = target;
+    if (skin.mIsTrustedSkin == target && !(trusted && skin.mIsPrimaryUser)) return std::nullopt;
+    skin.mIsTrustedSkin = target;
+    if (trusted) skin.mIsPrimaryUser = false;
     return writePacket(*packet);
 } catch (...) {
     return std::nullopt;

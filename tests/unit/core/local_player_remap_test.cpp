@@ -4,9 +4,12 @@
 #include "playback/core/recording/GameRuntimeRecordingBackend.h"
 #include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/core/recording/PassiveWorldCache.h"
+#include "playback/core/replay/GameRuntimeReplayBackend.h"
+#include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/ports/PacketCodec.h"
 #include "testing/FakePacketCodec.h"
 #include "testing/fakes/fake_game_runtime.h"
+#include "testing/fakes/fake_platform_host.h"
 #include "testing/test_framework.h"
 
 #include <array>
@@ -133,6 +136,217 @@ buildPlayerSkinPayload(std::array<uint8_t, 16> const& uuid, bool trusted, std::s
         buf.write(tail.data(), tail.size());
     }
     return std::move(buf.mBuffer);
+}
+
+namespace P                                    = protocol::PacketIds;
+using Uuid                                     = std::array<uint8_t, 16>;
+constexpr auto                        kTargetU = protocol::kRecordedPlayerUniqueId;
+constexpr auto                        kTargetR = protocol::kRecordedPlayerRuntimeId;
+constexpr auto                        kTargetG = protocol::kSyntheticRecordedPlayerUuid;
+constexpr ports::LocalPlayerRemapSpec kSpec{42, 7, kLocalUuid, kTargetU, kTargetR, kTargetG};
+
+void writePrivacy(ByteBuffer& buf, bool scrubbed) {
+    buf.writeString(scrubbed ? "" : "xuid");
+    buf.writeString(scrubbed ? "" : "platform");
+}
+
+std::string addPlayer(int64_t uid, uint64_t rid, Uuid const& uuid, int64_t link, bool scrubbed) {
+    ByteBuffer buf;
+    buf.writeVarInt64(uid);
+    buf.writeUnsignedVarInt64(rid);
+    buf.write(uuid.data(), uuid.size());
+    buf.writeUnsignedVarInt(1);
+    buf.writeVarInt64(99);
+    buf.writeVarInt64(link);
+    writePrivacy(buf, scrubbed);
+    return std::move(buf.mBuffer);
+}
+
+std::string mixedList(int64_t uid, Uuid const& uuid, bool scrubbed) {
+    ByteBuffer buf;
+    buf.writeUnsignedVarInt(4);
+    auto add = [&](Uuid const& id, int64_t unique, std::string_view name, bool clear) {
+        buf.writeByte(1);
+        buf.writeByte(0);
+        buf.write(id.data(), id.size());
+        buf.writeVarInt64(unique);
+        buf.writeString(name);
+        writePrivacy(buf, clear);
+    };
+    add(kOtherUuid, 99, "Other", false);
+    add(uuid, uid, "Local", scrubbed);
+    for (auto const& id : {uuid, kOtherUuid}) {
+        buf.writeByte(0);
+        buf.writeByte(1);
+        buf.write(id.data(), id.size());
+    }
+    return std::move(buf.mBuffer);
+}
+
+std::string fixture(uint16_t id, bool mapped) {
+    auto const  uid  = mapped ? kTargetU : int64_t{42};
+    auto const  rid  = mapped ? kTargetR : uint64_t{7};
+    auto const& uuid = mapped ? kTargetG : kLocalUuid;
+    ByteBuffer  buf;
+    switch (id) {
+    case P::AddPlayer:
+        return addPlayer(uid, rid, uuid, uid, mapped);
+    case P::PlayerList:
+        return mixedList(uid, uuid, mapped);
+    case P::PlayerSkin:
+        return buildPlayerSkinPayload(uuid, false, "skin");
+    case P::AddActor:
+        buf.writeUnsignedVarInt(2);
+        buf.writeVarInt64(uid);
+        buf.writeVarInt64(99);
+        buf.writeVarInt64(99);
+        buf.writeVarInt64(uid);
+        break;
+    case P::SetActorLink:
+        buf.writeVarInt64(uid);
+        buf.writeVarInt64(uid);
+        break;
+    case P::SetScore:
+        buf.writeUnsignedVarInt(4);
+        buf.writeByte(1);
+        buf.writeVarInt64(uid);
+        buf.writeByte(3);
+        buf.writeString("42");
+        buf.writeByte(2);
+        buf.writeVarInt64(uid);
+        buf.writeByte(1);
+        buf.writeVarInt64(99);
+        break;
+    case P::SetScoreboardIdentity:
+        buf.writeByte(0);
+        buf.writeUnsignedVarInt(2);
+        buf.writeVarInt64(42);
+        buf.writeVarInt64(99);
+        buf.writeVarInt64(11);
+        buf.writeVarInt64(uid);
+        break;
+    case P::Emote:
+        buf.writeUnsignedVarInt64(rid);
+        writePrivacy(buf, mapped);
+        break;
+    case P::TakeItemActor:
+        buf.writeUnsignedVarInt64(88);
+        buf.writeUnsignedVarInt64(rid);
+        break;
+    case P::TriggerAnimation:
+        buf.writeUnsignedVarInt(4);
+        buf.writeUnsignedVarInt64(88);
+        buf.writeUnsignedVarInt64(rid);
+        buf.writeUnsignedVarInt64(66);
+        buf.writeUnsignedVarInt64(rid);
+        break;
+    default:
+        return findLocalPlayerRemapDescriptor(id)->kind == LocalPlayerRemapKind::UniqueId
+                 ? buildUniqueIdPayload(uid, "tail")
+                 : buildRuntimeIdPayload(rid, "tail");
+    }
+    buf.writeString("tail");
+    return std::move(buf.mBuffer);
+}
+
+void expectRemap(uint16_t id, std::string const& input, std::string const& expected) {
+    auto const result = ports::packetCodec().remapLocalPlayerPacket(id, input, kSpec);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(*result, expected);
+}
+
+TEST(LocalPlayerRemapParityTest, EveryPacketMatchesOrReturnsNullWithoutReencoding) {
+    ScopedFakePacketCodec scopedCodec;
+    auto const&           codec = ports::packetCodec();
+    auto                  miss  = kSpec;
+    miss.sourceUniqueId         = 1234;
+    miss.sourceRuntimeId        = 5678;
+    miss.sourceUuid             = Uuid{};
+    for (auto const& entry : kLocalPlayerRemapPackets) {
+        auto const id    = entry.packetId;
+        auto const input = fixture(id, false);
+        expectRemap(id, input, fixture(id, true));
+        EXPECT_FALSE(codec.remapLocalPlayerPacket(id, input, miss).has_value());
+        EXPECT_FALSE(codec.remapLocalPlayerPacket(id, input, {}).has_value());
+    }
+}
+
+TEST(LocalPlayerRemapParityTest, AddPlayerCouplesAnyBodyMatchButIsolatesLinks) {
+    ScopedFakePacketCodec scopedCodec;
+    auto const            expected = addPlayer(kTargetU, kTargetR, kTargetG, 99, true);
+    expectRemap(P::AddPlayer, addPlayer(42, 88, kOtherUuid, 99, false), expected);
+    expectRemap(P::AddPlayer, addPlayer(99, 7, kOtherUuid, 99, false), expected);
+    expectRemap(P::AddPlayer, addPlayer(99, 88, kLocalUuid, 99, false), expected);
+    expectRemap(P::AddPlayer, addPlayer(99, 88, kOtherUuid, 42, false), addPlayer(99, 88, kOtherUuid, kTargetU, false));
+}
+
+TEST(LocalPlayerRemapParityTest, PlayerListPreservesOtherEntriesAndScrubsOnlyLocalAdd) {
+    ScopedFakePacketCodec scopedCodec;
+    expectRemap(P::PlayerList, mixedList(99, kLocalUuid, false), mixedList(kTargetU, kTargetG, true));
+}
+
+TEST(LocalPlayerRemapParityTest, ScoresRemapPlayerAndEntityButPreserveFakeAndRemove) {
+    ScopedFakePacketCodec scopedCodec;
+    for (auto id : {P::SetScore, P::SetScoreboardIdentity}) expectRemap(id, fixture(id, false), fixture(id, true));
+    ByteBuffer remove;
+    remove.writeByte(1);
+    remove.writeUnsignedVarInt(1);
+    remove.writeVarInt64(42);
+    EXPECT_FALSE(ports::packetCodec().remapLocalPlayerPacket(P::SetScoreboardIdentity, remove.view(), kSpec));
+}
+
+TEST(LocalPlayerRemapParityTest, LinksRemapBothEndpointsIndependently) {
+    ScopedFakePacketCodec scopedCodec;
+    expectRemap(P::AddActor, fixture(P::AddActor, false), fixture(P::AddActor, true));
+    auto const other    = buildUniqueIdPayload(99, "");
+    auto const local    = buildUniqueIdPayload(42, "");
+    auto const recorded = buildUniqueIdPayload(kTargetU, "");
+    expectRemap(P::SetActorLink, local + other, recorded + other);
+    expectRemap(P::SetActorLink, other + local, other + recorded);
+}
+
+TEST(LocalPlayerRemapParityTest, RuntimeListsItemsAndEmotePrivacy) {
+    ScopedFakePacketCodec scopedCodec;
+    for (auto id : {P::Emote, P::TakeItemActor, P::TriggerAnimation})
+        expectRemap(id, fixture(id, false), fixture(id, true));
+    auto const actor = buildRuntimeIdPayload(88, "");
+    expectRemap(P::TakeItemActor, buildRuntimeIdPayload(7, actor), buildRuntimeIdPayload(kTargetR, actor));
+}
+
+TEST(LocalPlayerRemapIntegrationTest, RecordingFiltersAll31Packets) {
+    ScopedFakePacketCodec           scopedCodec;
+    testing::fakes::FakeGameRuntime runtime;
+    GameRuntimeRecordingBackend     backend(runtime);
+    auto                            start = buildStartGamePayload(42, 7);
+    auto                            list  = buildPlayerListAddPayload(kLocalUuid, 42, "Local", "");
+    EXPECT_FALSE(backend.filterObservedPacket(P::StartGame, start));
+    ASSERT_TRUE(backend.filterObservedPacket(P::PlayerList, list));
+    for (auto const& entry : kLocalPlayerRemapPackets) {
+        auto input = fixture(entry.packetId, false);
+        EXPECT_TRUE(backend.filterObservedPacket(entry.packetId, input));
+        EXPECT_EQ(input, fixture(entry.packetId, true));
+    }
+}
+
+TEST(LocalPlayerRemapIntegrationTest, ReplayTrustsSkinBeforeInjectionAndPreservesFallback) {
+    ScopedFakePacketCodec                  scopedCodec;
+    testing::fakes::FakePlatformHost       host;
+    testing::fakes::ScopedFakePlatformHost scopedHost(host);
+    testing::fakes::FakeGameRuntime        runtime;
+    runtime.inWorld           = true;
+    runtime.onGameThread      = true;
+    runtime.caps.worldLaunch  = true;
+    runtime.caps.packetReplay = true;
+    runtime.localDimensionId  = 0;
+    core::replay::GameRuntimeReplayBackend backend(runtime);
+    ASSERT_TRUE(backend.enterReplayWorld({}, nullptr));
+    backend.applyGamePacket(P::PlayerSkin, buildPlayerSkinPayload(kLocalUuid, false, "skin"));
+    backend.applyGamePacket(P::PlayerSkin, buildPlayerSkinPayload(kOtherUuid, true, "other"));
+    backend.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(runtime.injectedPackets.size(), 2u);
+    EXPECT_EQ(runtime.injectedPackets[0].first, P::PlayerSkin);
+    EXPECT_EQ(runtime.injectedPackets[0].second, buildPlayerSkinPayload(kLocalUuid, true, "skin"));
+    EXPECT_EQ(runtime.injectedPackets[1].second, buildPlayerSkinPayload(kOtherUuid, true, "other"));
 }
 
 TEST(LocalPlayerRemapTableTest, ConstexprTableHas31StrictlyAscendingUniqueEntries) {
