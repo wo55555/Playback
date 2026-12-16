@@ -456,7 +456,6 @@ private:
         integration::setCompatRecorderSource(mCompatRecorderSource.get());
 
         mReplaySession = std::make_shared<core::replay::ReplayEngine>(*mRuntimePort);
-        mReplaySession->setWorldPlatformId(2);
         mReplaySession->setLegacyReplayLoader(&core::replay::loadLegacyReplay);
         mReplaySession->setSaveLayoutPreferencesCallback([]() { state::saveEditorLayoutPreferences(); });
         mReplaySession->sweepOrphanWorldsIfIdle();

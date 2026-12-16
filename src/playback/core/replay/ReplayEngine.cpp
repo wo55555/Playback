@@ -306,16 +306,6 @@ void ReplayEngine::setSaveLayoutPreferencesCallback(SaveLayoutPreferencesFn fn) 
     mSaveLayoutFn = std::move(fn);
 }
 
-void ReplayEngine::setWorldPlatformId(int32_t platformId) noexcept {
-    {
-        std::lock_guard lock(mMutex);
-        mWorldPlatformId = platformId;
-    }
-    if (mOwnedRuntimeBackend != nullptr) {
-        mOwnedRuntimeBackend->setWorldPlatformId(platformId);
-    }
-}
-
 void ReplayEngine::sweepOrphanWorldsIfIdle() { mBackend.sweepOrphanWorldsIfIdle(); }
 
 void ReplayEngine::enterLiveSession() {
@@ -419,11 +409,9 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
     }
 
     LegacyReplayLoaderFn legacyLoader;
-    int32_t              platformId = 2;
     {
         std::lock_guard lock(mMutex);
         legacyLoader = mLegacyLoader;
-        platformId   = mWorldPlatformId;
     }
 
     std::string const runtimeGameVer  = ports::platformHost().currentGameVersion();
@@ -466,7 +454,6 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
             spec.spawnZ    = seed.spawnZ;
             spec.useVoidGenerator = true;
             spec.networkVersion   = runtimeProtoVer;
-            spec.platformId       = platformId;
 
             camX     = seed.camX;
             camY     = seed.camY;
@@ -514,7 +501,6 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
         spec.levelName = legacyData.displayName.empty() ? std::string("Playback Replay") : legacyData.displayName;
         spec.useVoidGenerator = false;
         spec.networkVersion   = runtimeProtoVer;
-        spec.platformId       = platformId;
 
         if (!legacyData.samples.empty()) {
             auto const& s0 = legacyData.samples.front();

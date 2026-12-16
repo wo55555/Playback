@@ -89,11 +89,6 @@ GameRuntimeReplayBackend::~GameRuntimeReplayBackend() {
     mRuntime.setWorldEnvActive(false);
 }
 
-void GameRuntimeReplayBackend::setWorldPlatformId(int32_t platformId) noexcept {
-    mWorldPlatformId.store(platformId, std::memory_order_release);
-    mHasWorldPlatformId.store(true, std::memory_order_release);
-}
-
 void GameRuntimeReplayBackend::setTargetGameVersion(std::string /*version*/) {}
 
 ports::IGameRuntime& GameRuntimeReplayBackend::runtime() noexcept { return mRuntime; }
@@ -184,13 +179,8 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
         return false;
     }
 
-    ReplayWorldSpec effectiveSpec = spec;
-    if (mHasWorldPlatformId.load(std::memory_order_acquire)) {
-        effectiveSpec.platformId = mWorldPlatformId.load(std::memory_order_acquire);
-    }
-
     mStreamer.beginExternalStream();
-    auto const outcome = mLifecycle.beginReplayWorld(mRuntime, effectiveSpec);
+    auto const outcome = mLifecycle.beginReplayWorld(mRuntime, spec);
     if (!outcome.ok) {
         mStreamer.endExternalStream();
         if (error != nullptr) {
@@ -209,8 +199,8 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     mEntityVisibility.invalidate();
     mRuntime.clearEntityVisibility();
     mRuntime.setWorldEnvActive(true);
-    if (!effectiveSpec.replayFile.empty()) {
-        (void)mRuntime.mountReplayResourcePacks(effectiveSpec.replayFile);
+    if (!spec.replayFile.empty()) {
+        (void)mRuntime.mountReplayResourcePacks(spec.replayFile);
     }
     integration::ModDataRegistry::instance().beginReplaySession();
     mModSessionActive = true;
@@ -546,24 +536,22 @@ void GameRuntimeReplayBackend::flushPendingPersistentOps() {
         std::make_move_iterator(mPendingPersistentOps.end())
     );
     mPendingPersistentOps.clear();
+    auto completion = std::make_shared<ports::GameThreadOnceGuard>([inFlight = mPersistentInFlight] {
+        inFlight->fetch_sub(1, std::memory_order_acq_rel);
+    });
     mPersistentInFlight->fetch_add(1, std::memory_order_acq_rel);
     mRuntime.enqueueGameThread([runtime    = &mRuntime,
                                 session    = std::weak_ptr{mPersistentGeneration},
                                 generation = mPersistentGeneration->load(),
-                                inFlight   = mPersistentInFlight,
+                                completion = std::move(completion),
                                 drops      = mPersistentDrops,
                                 ops        = std::move(ops)] {
-        struct InFlightGuard {
-            std::atomic<int>& counter;
-            ~InFlightGuard() { counter.fetch_sub(1, std::memory_order_acq_rel); }
-        } guard{*inFlight};
-
         for (auto const& op : ops) {
             auto const current = session.lock();
-            if (!current || current->load() != generation) return;
+            if (!current || current->load() != generation) break;
             if (auto const* blocks = std::get_if<format::PersistentBlockUpdates>(&op)) {
-                auto const dropped = runtime->applyPersistentBlockUpdatesOnGameThread(*blocks);
-                drops->mDroppedBlocks.fetch_add(dropped, std::memory_order_relaxed);
+                auto const result = runtime->applyPersistentBlockUpdatesOnGameThread(*blocks);
+                drops->mDroppedBlocks.fetch_add(result.dropped, std::memory_order_relaxed);
             } else {
                 auto const& item = std::get<format::PersistentItemUpdateEntry>(op);
                 if (!runtime->applyPersistentItemUpdateOnGameThread(item)) {
@@ -571,6 +559,7 @@ void GameRuntimeReplayBackend::flushPendingPersistentOps() {
                 }
             }
         }
+        completion->finish();
     });
 }
 
@@ -999,16 +988,17 @@ void GameRuntimeReplayBackend::openScreenPreview(RecordedScreen const& screen) {
     }
 
     // Only publish the world query result from the game thread. The replay thread owns all preview state.
-    auto probe          = std::make_shared<PendingScreenProbe>();
-    probe->generation   = mScreenGeneration->load();
-    probe->preview      = preview;
-    probe->payload      = screen.payload;
+    auto probe        = std::make_shared<PendingScreenProbe>();
+    probe->generation = mScreenGeneration->load();
+    probe->preview    = preview;
+    probe->payload    = screen.payload;
+    auto completion =
+        std::make_shared<ports::GameThreadOnceGuard>([probe] { probe->done.store(true, std::memory_order_release); });
     mPendingScreenProbe = probe;
-    mRuntime.enqueueGameThread([session = std::weak_ptr{mScreenGeneration}, probe, check] {
+    mRuntime.enqueueGameThread([session = std::weak_ptr{mScreenGeneration}, probe, check, completion] {
         auto const current = session.lock();
-        if (!current || current->load() != probe->generation) return;
-        probe->found = check();
-        probe->done.store(true, std::memory_order_release);
+        if (current && current->load() == probe->generation) probe->found = check();
+        completion->finish();
     });
 }
 

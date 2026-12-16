@@ -9,15 +9,14 @@
 namespace playback::core::replay {
 
 struct ReplayWorldSpec {
-    std::string levelName{"Playback Replay"};
-    int32_t     spawnX{0};
-    int32_t     spawnY{72};
-    int32_t     spawnZ{0};
-    int64_t     timeOfDay{6000};
-    int64_t     randomSeed{0};
-    bool        useVoidGenerator{false}; // true -> GeneratorType::Void (5), false -> GeneratorType::Flat (2)
+    std::string           levelName{"Playback Replay"};
+    int32_t               spawnX{0};
+    int32_t               spawnY{72};
+    int32_t               spawnZ{0};
+    int64_t               timeOfDay{6000};
+    int64_t               randomSeed{0};
+    bool                  useVoidGenerator{false}; // true -> GeneratorType::Void (5), false -> GeneratorType::Flat (2)
     int32_t               networkVersion{0};       // optional; if <= 0, omitted so Bedrock uses its current version
-    int32_t               platformId{2};           // Bedrock Platform tag (2 = Android, 7 = Windows)
     std::filesystem::path replayFile;              // optional path for mounting embedded server resource packs
 };
 

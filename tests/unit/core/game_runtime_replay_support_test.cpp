@@ -38,6 +38,12 @@ public:
     [[nodiscard]] ports::LivePose                         readLivePose() const override { return {}; }
     [[nodiscard]] std::vector<ports::WorldEntitySnapshot> queryWorldEntities() const override { return {}; }
     [[nodiscard]] bool                                    isOnGameThread() const noexcept override { return false; }
+    std::string                                           topScreenName() const override { return {}; }
+    bool     popTopScreenIfExpected(std::string_view) override { return false; }
+    void     setContainerKeepOpen(bool) override {}
+    uint64_t containerKeepOpenOverrides() const noexcept override { return 0; }
+    bool     hasEntity(int64_t) const override { return false; }
+    bool     hasBlockEntity(int32_t, int32_t, int32_t) const override { return false; }
     [[nodiscard]] std::optional<ports::RuntimeVec3>
     clipCameraRay(ports::RuntimeVec3 const&, ports::RuntimeVec3 const&) const override {
         return std::nullopt;
@@ -61,6 +67,26 @@ public:
     void                   enqueueGameThread(GameThreadTask) override {}
     [[nodiscard]] bool     injectPacketOnGameThread(uint16_t, std::string_view) override { return false; }
     [[nodiscard]] uint64_t subChunkRequestCount() const noexcept override { return 0; }
+    ports::PersistentBlockApplyResult
+    applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch) override {
+        return {.dropped = static_cast<uint32_t>(batch.entries.size())};
+    }
+    bool applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const&) override {
+        return false;
+    }
+    void applyWorldTimeAsync(int32_t, EnvApplyCallback complete) override {
+        if (complete) complete(false);
+    }
+    void pinWeatherAsync(float, float, float, EnvApplyCallback complete) override {
+        if (complete) complete(false);
+    }
+    void setDaylightCycleStoppedAsync(bool, EnvApplyCallback complete) override {
+        if (complete) complete(false);
+    }
+    bool mountReplayResourcePacks(std::filesystem::path const&) override { return false; }
+    void unmountReplayResourcePacks() override {}
+    bool playMemorySound(ports::RuntimeMemorySoundRequest const&) override { return false; }
+    void clearMemorySoundCache() override {}
     [[nodiscard]] std::vector<std::string>  takePendingSubChunkRequests() override { return {}; }
     void                                    applyWorldTime(int32_t) override {}
     void                                    pinWeather(float, float, float) override {}
@@ -115,6 +141,12 @@ public:
         return base.queryWorldEntities();
     }
     [[nodiscard]] bool isOnGameThread() const noexcept override { return base.isOnGameThread(); }
+    std::string        topScreenName() const override { return base.topScreenName(); }
+    bool popTopScreenIfExpected(std::string_view expected) override { return base.popTopScreenIfExpected(expected); }
+    void setContainerKeepOpen(bool enabled) override { base.setContainerKeepOpen(enabled); }
+    uint64_t containerKeepOpenOverrides() const noexcept override { return base.containerKeepOpenOverrides(); }
+    bool     hasEntity(int64_t id) const override { return base.hasEntity(id); }
+    bool     hasBlockEntity(int32_t x, int32_t y, int32_t z) const override { return base.hasBlockEntity(x, y, z); }
     [[nodiscard]] std::optional<ports::RuntimeVec3>
     clipCameraRay(ports::RuntimeVec3 const& anchor, ports::RuntimeVec3 const& target) const override {
         return base.clipCameraRay(anchor, target);
@@ -156,6 +188,22 @@ public:
     }
 
     void applyWorldTime(int32_t ticks) override { base.applyWorldTime(ticks); }
+    ports::PersistentBlockApplyResult
+    applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch) override {
+        return base.applyPersistentBlockUpdatesOnGameThread(batch);
+    }
+    bool applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry) override {
+        return base.applyPersistentItemUpdateOnGameThread(entry);
+    }
+    void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback complete) override {
+        base.applyWorldTimeAsync(ticks, std::move(complete));
+    }
+    void pinWeatherAsync(float rain, float lightning, float fog, EnvApplyCallback complete) override {
+        base.pinWeatherAsync(rain, lightning, fog, std::move(complete));
+    }
+    void setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback complete) override {
+        base.setDaylightCycleStoppedAsync(stopped, std::move(complete));
+    }
     void pinWeather(float rain, float lightning, float fog) override { base.pinWeather(rain, lightning, fog); }
     void setDaylightCycleStopped(bool stopped) override { base.setDaylightCycleStopped(stopped); }
 
@@ -467,6 +515,34 @@ TEST(GameRuntimeReplaySupportTest, PersistentUpdatesFollowChunkAndEntityDispatch
     EXPECT_EQ(report.droppedItems, 8u);
 }
 
+TEST(GameRuntimeReplaySupportTest, DiscardedPacketBatchReleasesStreamerInFlightCount) {
+    RuntimeReplay h;
+    h.runtime.caps.packetReplay = true;
+    h.join();
+    h.runtime.autoRunGameThreadTasks = false;
+    h.backend.applyGamePacket(Packets::FullChunkData, "chunk");
+    h.backend.tickWorldLifecycle(0.05f);
+    ASSERT_FALSE(h.runtime.pendingGameThreadTasks.empty());
+    ASSERT_FALSE(h.backend.streamer().isSettled());
+    h.runtime.discardGameThreadTasks();
+    EXPECT_TRUE(h.backend.streamer().isSettled());
+    EXPECT_TRUE(h.runtime.injectedPackets.empty());
+}
+
+TEST(GameRuntimeReplaySupportTest, DiscardedPersistentBatchReleasesBackendInFlightCount) {
+    RuntimeReplay h;
+    h.joinPersistent();
+    h.runtime.autoRunGameThreadTasks = false;
+    h.backend.applyPersistentBlockUpdate({.x = 1});
+    h.backend.applyPersistentItemUpdate({.actorUniqueId = 2});
+    h.backend.tickWorldLifecycle(0.05f);
+    ASSERT_FALSE(h.runtime.pendingGameThreadTasks.empty());
+    ASSERT_FALSE(h.backend.isReplaySettled());
+    h.runtime.discardGameThreadTasks();
+    EXPECT_TRUE(h.backend.isReplaySettled());
+    EXPECT_TRUE(h.runtime.persistentCallOrder.empty());
+}
+
 TEST(GameRuntimeReplaySupportTest, ReplayResetsInvalidatePostedAndPendingPersistentUpdates) {
     enum class Reset { Snapshot, Clear, Leave };
     for (auto reset : {Reset::Snapshot, Reset::Clear, Reset::Leave}) {
@@ -622,6 +698,31 @@ TEST(GameRuntimeReplaySupportTest, DeferredEntityProbePublishesBeforeInjectionAn
     h.backend.setFollowingRecorder(false);
     h.runtime.drainGameThreadTasks();
     h.expectClosed();
+}
+
+TEST(GameRuntimeReplaySupportTest, DiscardedScreenProbeAllowsRetryOnNextTick) {
+    RuntimeReplay h;
+    h.join();
+    h.runtime.onGameThread           = false;
+    h.runtime.autoRunGameThreadTasks = false;
+    h.runtime.knownEntities.insert(42);
+    h.backend.applyGamePacket(Packets::ContainerOpen, containerOpen(42));
+    ASSERT_EQ(h.runtime.pendingGameThreadTasks.size(), 1u);
+    h.runtime.discardGameThreadTasks();
+    h.backend.afterReplayTickAdvanced(false);
+    EXPECT_TRUE(h.runtime.pendingGameThreadTasks.empty());
+    EXPECT_TRUE(h.runtime.containerKeepOpenHistory.empty());
+    EXPECT_TRUE(h.runtime.injectedPackets.empty());
+
+    // At the next tick the recorded screen is eligible again. A stale probe would block this retry.
+    h.backend.onTickAdvanced(1, false);
+    h.backend.afterReplayTickAdvanced(false);
+    ASSERT_EQ(h.runtime.pendingGameThreadTasks.size(), 1u);
+    h.runtime.drainGameThreadTasks();
+    h.backend.afterReplayTickAdvanced(false);
+    h.runtime.drainGameThreadTasks();
+    ASSERT_EQ(h.runtime.injectedPackets.size(), 1u);
+    EXPECT_EQ(h.runtime.injectedPackets.front().first, Packets::ContainerOpen);
 }
 
 TEST(GameRuntimeReplaySupportTest, RecordedCloseCancelsDeferredBlockProbe) {

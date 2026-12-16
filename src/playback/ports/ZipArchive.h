@@ -27,9 +27,7 @@ public:
         std::string*                 error = nullptr
     ) const = 0;
 
-    [[nodiscard]] virtual bool hasEntry(std::filesystem::path const& archivePath, std::string_view entryName) const {
-        return readEntry(archivePath, entryName, 64ULL * 1024ULL * 1024ULL, nullptr).has_value();
-    }
+    [[nodiscard]] virtual bool hasEntry(std::filesystem::path const& archivePath, std::string_view entryName) const = 0;
 
     [[nodiscard]] virtual bool replaceEntry(
         std::filesystem::path const& archivePath,

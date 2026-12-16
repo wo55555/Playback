@@ -22,8 +22,7 @@ struct RecordedTimeState {
     float partialTick{0.0f};
 };
 
-// Hand-written sink. scriptedLevelTime engaged means PC mode (a live clock read);
-// left disengaged means Android mode (readLevelTime stays the port default).
+// An available live clock selects PC weather and daylight behavior.
 class FakeWorldEnvironment final : public ports::IWorldEnvironment {
 public:
     std::optional<int> scriptedLevelTime;
@@ -40,6 +39,7 @@ public:
     int                                          primeNotes{0};
 
     [[nodiscard]] std::optional<int> readLevelTime() const override { return scriptedLevelTime; }
+    [[nodiscard]] bool alwaysApplyWeatherAndDaylight() const noexcept override { return scriptedLevelTime.has_value(); }
 
     void applyLevelTime(int ticks) override { appliedLevelTimes.push_back(ticks); }
 

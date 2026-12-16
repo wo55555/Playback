@@ -1168,7 +1168,6 @@ TEST(ReplayWorldLifecycleTest, ForwardsNativeSpecWithoutWritingLevelDat) {
     spec.spawnY           = 64;
     spec.spawnZ           = -3;
     spec.randomSeed       = 0x5EEDC0DELL;
-    spec.platformId       = 7;
 
     playback::testing::ScopedTempDir temp("replay_native_launch");
 

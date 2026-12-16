@@ -32,6 +32,26 @@ private:
 int sampleSlotTargetA(int v) { return v + 1; }
 int sampleSlotTargetB(int v) { return v + 2; }
 
+TEST(PlatformHostContractTest, DefaultAndFallbackTraitsReportNoCapabilities) {
+    ScopedPlatformHostRestore restoreGuard;
+    setPlatformHost(nullptr);
+
+    for (auto const& traits : {PlatformTraits{}, platformHost().traits()}) {
+        EXPECT_FALSE(traits.hasDesktopWindow);
+        EXPECT_FALSE(traits.supportsExternalProcess);
+        EXPECT_FALSE(traits.caseSensitiveFs);
+        EXPECT_FALSE(traits.supportsFilePicker);
+        EXPECT_FALSE(traits.supportsRevealPath);
+        EXPECT_FALSE(traits.supportsVideoEncoding);
+        EXPECT_FALSE(traits.supportsGameAudioCapture);
+        EXPECT_FALSE(traits.supportsExternalAudio);
+        EXPECT_FALSE(traits.usesOverlayViewport);
+        EXPECT_FALSE(traits.exportsAtNativeSurfaceSize);
+        EXPECT_FALSE(traits.supportsCameraRoll);
+        EXPECT_FALSE(traits.supportsHideParticles);
+    }
+}
+
 TEST(PlatformHostContractTest, GlobalPortRegistrationScopedRestoreAndFallbackStub) {
     ScopedPlatformHostRestore restoreGuard;
     ScopedTempDir             temp("platform_host_port");
@@ -46,6 +66,7 @@ TEST(PlatformHostContractTest, GlobalPortRegistrationScopedRestoreAndFallbackStu
     EXPECT_FALSE(fallback.requestDeferredWindowClose(nullptr));
     EXPECT_EQ(fallback.currentProtocolVersion(), 0);
     EXPECT_TRUE(fallback.currentGameVersion().empty());
+    EXPECT_TRUE(fallback.exportRootDir().empty());
 
     bool                                 callbackInvoked = false;
     std::optional<std::filesystem::path> pickedPath      = temp.child("sentinel");

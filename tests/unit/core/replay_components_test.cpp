@@ -34,6 +34,10 @@ public:
 
     [[nodiscard]] int readEntryCallCount() const noexcept { return mReadEntryCallCount; }
 
+    [[nodiscard]] bool hasEntry(std::filesystem::path const&, std::string_view entryName) const override {
+        return mEntries.contains(std::string(entryName));
+    }
+
     [[nodiscard]] std::optional<std::string> readEntry(
         std::filesystem::path const& /*archivePath*/,
         std::string_view entryName,

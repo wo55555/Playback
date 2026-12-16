@@ -14,9 +14,32 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace playback::ports {
+
+struct PersistentBlockApplyResult {
+    uint32_t applied{0};
+    uint32_t filtered{0};
+    uint32_t deferred{0};
+    uint32_t dropped{0};
+};
+
+// Shared by copies of a queued game-thread task. The last copy also completes a discarded task.
+class GameThreadOnceGuard {
+public:
+    explicit GameThreadOnceGuard(std::function<void()> onDone) : mOnDone(std::move(onDone)) {}
+    ~GameThreadOnceGuard() { finish(); }
+
+    void finish() {
+        if (!mDone.exchange(true, std::memory_order_acq_rel)) mOnDone();
+    }
+
+private:
+    std::atomic<bool>     mDone{false};
+    std::function<void()> mOnDone;
+};
 
 struct RuntimeVec3 {
     float x{0.0f};
@@ -147,12 +170,12 @@ public:
     clipCameraRay(RuntimeVec3 const& anchor, RuntimeVec3 const& target) const = 0;
 
     // Optional screen preview controls and world queries.
-    [[nodiscard]] virtual std::string topScreenName() const { return {}; }
-    virtual bool                      popTopScreenIfExpected(std::string_view /*expected*/) { return false; }
-    virtual void                      setContainerKeepOpen(bool /*enabled*/) {}
-    [[nodiscard]] virtual uint64_t    containerKeepOpenOverrides() const noexcept { return 0; }
-    [[nodiscard]] virtual bool        hasEntity(int64_t /*uniqueId*/) const { return false; }
-    [[nodiscard]] virtual bool hasBlockEntity(int32_t /*x*/, int32_t /*y*/, int32_t /*z*/) const { return false; }
+    [[nodiscard]] virtual std::string topScreenName() const                                 = 0;
+    virtual bool                      popTopScreenIfExpected(std::string_view expected)     = 0;
+    virtual void                      setContainerKeepOpen(bool enabled)                    = 0;
+    [[nodiscard]] virtual uint64_t    containerKeepOpenOverrides() const noexcept           = 0;
+    [[nodiscard]] virtual bool        hasEntity(int64_t uniqueId) const                     = 0;
+    [[nodiscard]] virtual bool        hasBlockEntity(int32_t x, int32_t y, int32_t z) const = 0;
 
     // Camera, simulation and HUD controls
     virtual void applyCameraOverride(float x, float y, float z, float yaw, float pitch, float fov) = 0;
@@ -178,34 +201,21 @@ public:
     [[nodiscard]] virtual uint64_t subChunkRequestCount() const noexcept                                         = 0;
     [[nodiscard]] virtual std::vector<std::string> takePendingSubChunkRequests()                                 = 0;
 
-    // Optional persistent replay updates. Block batches report the number of dropped entries.
-    [[nodiscard]] virtual uint32_t
-    applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& /*batch*/) {
-        return 0;
-    }
+    // Persistent replay updates.
+    [[nodiscard]] virtual PersistentBlockApplyResult
+    applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch) = 0;
     [[nodiscard]] virtual bool
-    applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& /*entry*/) {
-        return false;
-    }
+    applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry) = 0;
 
     // Apply level time and dimension weather on the game thread.
     virtual void applyWorldTime(int32_t ticks)                      = 0;
     virtual void pinWeather(float rain, float lightning, float fog) = 0;
     virtual void setDaylightCycleStopped(bool stopped)              = 0;
 
-    using EnvApplyCallback = std::function<void(bool applied)>;
-    virtual void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback onComplete) {
-        applyWorldTime(ticks);
-        if (onComplete) onComplete(true);
-    }
-    virtual void pinWeatherAsync(float rain, float lightning, float fog, EnvApplyCallback onComplete) {
-        pinWeather(rain, lightning, fog);
-        if (onComplete) onComplete(true);
-    }
-    virtual void setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback onComplete) {
-        setDaylightCycleStopped(stopped);
-        if (onComplete) onComplete(true);
-    }
+    using EnvApplyCallback                                                       = std::function<void(bool applied)>;
+    virtual void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback onComplete) = 0;
+    virtual void pinWeatherAsync(float rain, float lightning, float fog, EnvApplyCallback onComplete) = 0;
+    virtual void setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback onComplete)              = 0;
 
     // Publish recorded state and overrides to the replay environment hooks.
     virtual void setWorldEnvActive(bool active)                                                    = 0;
@@ -221,12 +231,12 @@ public:
     virtual void setExportTimelineActive(bool active)                                  = 0;
 
     // Optional replay resource packs
-    [[nodiscard]] virtual bool mountReplayResourcePacks(std::filesystem::path const& /*replayFile*/) { return false; }
-    virtual void               unmountReplayResourcePacks() {}
+    [[nodiscard]] virtual bool mountReplayResourcePacks(std::filesystem::path const& replayFile) = 0;
+    virtual void               unmountReplayResourcePacks()                                      = 0;
 
     // Optional memory audio. The name and audio bytes are borrowed for the duration of the call.
-    virtual bool playMemorySound(RuntimeMemorySoundRequest const&) { return false; }
-    virtual void clearMemorySoundCache() {}
+    [[nodiscard]] virtual bool playMemorySound(RuntimeMemorySoundRequest const& request) = 0;
+    virtual void               clearMemorySoundCache()                                   = 0;
 };
 
 } // namespace playback::ports

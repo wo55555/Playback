@@ -244,6 +244,25 @@ public:
 
     [[nodiscard]] bool alwaysApplyWeatherAndDaylight() const noexcept override { return true; }
 
+    void applyLevelTime(int) override {}
+    void applyLevelTimeAsync(int ticks, ApplyCallback complete) override {
+        applyLevelTime(ticks);
+        if (complete) complete(true);
+    }
+    void writeWeatherAsync(float rain, float lightning, bool writeFog, float fog, ApplyCallback complete) override {
+        writeWeather(rain, lightning, writeFog, fog);
+        if (complete) complete(true);
+    }
+    void setDaylightCycleStopped(bool) override {}
+    void setDaylightCycleStoppedAsync(bool stopped, ApplyCallback complete) override {
+        setDaylightCycleStopped(stopped);
+        if (complete) complete(true);
+    }
+    void publishTimeState(int, bool, float) override {}
+    void publishTimeOverride(std::optional<double>) override {}
+    void publishWeatherOverride(ReplayWeatherMode) override {}
+    void notePrimeWeatherRenderer() override {}
+
     void writeWeather(float rain, float lightning, bool writeFog, float fog) override {
         weatherWrites.push_back({rain, lightning, writeFog, fog});
     }

@@ -36,6 +36,9 @@ public:
     }
     void writeWeatherAsync(float rain, float lightning, bool writeFog, float fog, ApplyCallback onComplete) override;
 
+    void setDaylightCycleStopped(bool stopped) override { setDaylightCycleStoppedAsync(stopped, {}); }
+    void setDaylightCycleStoppedAsync(bool stopped, ApplyCallback onComplete) override;
+
     void publishTimeState(int recordedTicks, bool daylightRunning, float partialTick) override;
 
     void publishTimeOverride(std::optional<double> ticks) override;
@@ -67,6 +70,11 @@ inline std::optional<int> WindowsReplayWorldEnv::readLevelTime() const {
 
 inline bool WindowsReplayWorldEnv::alwaysApplyWeatherAndDaylight() const noexcept {
     return mBackend.mReplayPlayer != nullptr;
+}
+
+inline void WindowsReplayWorldEnv::setDaylightCycleStoppedAsync(bool stopped, ApplyCallback onComplete) {
+    // Replay world rules permanently disable doDaylightCycle.
+    if (onComplete) onComplete(mBackend.mReplayPlayer != nullptr && stopped);
 }
 
 inline void WindowsReplayWorldEnv::applyLevelTimeAsync(int ticks, ApplyCallback onComplete) {

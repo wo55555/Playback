@@ -16,6 +16,12 @@ namespace playback::testing::fakes {
 
 class FakeZipArchive final : public ports::IZipArchive {
 public:
+    [[nodiscard]] bool hasEntry(std::filesystem::path const& archivePath, std::string_view entryName) const override {
+        auto const key = normalizePath(archivePath);
+        auto const it  = archives.find(key);
+        return !corruptedArchives.contains(key) && it != archives.end() && it->second.contains(std::string(entryName));
+    }
+
     [[nodiscard]] std::optional<std::string> readEntry(
         std::filesystem::path const& archivePath,
         std::string_view             entryName,

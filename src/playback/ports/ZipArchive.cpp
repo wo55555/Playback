@@ -10,6 +10,8 @@ constexpr std::string_view kUnavailableError = "ZIP archive backend unavailable"
 
 class NullZipArchive final : public IZipArchive {
 public:
+    [[nodiscard]] bool hasEntry(std::filesystem::path const&, std::string_view) const override { return false; }
+
     [[nodiscard]] std::optional<std::string>
     readEntry(std::filesystem::path const&, std::string_view, std::size_t, std::string* error) const override {
         if (error) {

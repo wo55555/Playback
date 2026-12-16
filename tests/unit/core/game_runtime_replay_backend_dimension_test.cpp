@@ -81,6 +81,24 @@ class RetryDaylightRuntime final : public ports::IGameRuntime {
 public:
     std::vector<bool> attempts;
 
+    ports::PersistentBlockApplyResult
+    applyPersistentBlockUpdatesOnGameThread(format::PersistentBlockUpdates const& batch) override {
+        return {.dropped = static_cast<uint32_t>(batch.entries.size())};
+    }
+    bool applyPersistentItemUpdateOnGameThread(format::PersistentItemUpdateEntry const&) override { return false; }
+    void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback complete) override {
+        applyWorldTime(ticks);
+        if (complete) complete(true);
+    }
+    void pinWeatherAsync(float rain, float lightning, float fog, EnvApplyCallback complete) override {
+        pinWeather(rain, lightning, fog);
+        if (complete) complete(true);
+    }
+    bool mountReplayResourcePacks(std::filesystem::path const&) override { return false; }
+    void unmountReplayResourcePacks() override {}
+    bool playMemorySound(ports::RuntimeMemorySoundRequest const&) override { return false; }
+    void clearMemorySoundCache() override {}
+
     void setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback complete) override {
         attempts.push_back(stopped);
         complete(attempts.size() > 1);
@@ -95,6 +113,12 @@ public:
     ports::LivePose                         readLivePose() const override { return {}; }
     std::vector<ports::WorldEntitySnapshot> queryWorldEntities() const override { return {}; }
     bool                                    isOnGameThread() const noexcept override { return true; }
+    std::string                             topScreenName() const override { return {}; }
+    bool                                    popTopScreenIfExpected(std::string_view) override { return false; }
+    void                                    setContainerKeepOpen(bool) override {}
+    uint64_t                                containerKeepOpenOverrides() const noexcept override { return 0; }
+    bool                                    hasEntity(int64_t) const override { return false; }
+    bool                                    hasBlockEntity(int32_t, int32_t, int32_t) const override { return false; }
     std::optional<ports::RuntimeVec3>
     clipCameraRay(ports::RuntimeVec3 const&, ports::RuntimeVec3 const&) const override {
         return {};

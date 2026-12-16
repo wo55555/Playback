@@ -80,10 +80,24 @@ public:
     std::filesystem::path configDirectory;
     std::filesystem::path exportRootDirectory;
     configuration::Config hostConfig;
-    ports::PlatformTraits hostTraits;
-    ports::UiFontPaths    fontPaths;
-    std::string           gameVersion;
-    int                   protocolVersion{0};
+    ports::PlatformTraits hostTraits{
+        .defaultInputMode           = ports::InputMode::MouseKeyboard,
+        .hasDesktopWindow           = true,
+        .supportsExternalProcess    = true,
+        .caseSensitiveFs            = false,
+        .supportsFilePicker         = true,
+        .supportsRevealPath         = true,
+        .supportsVideoEncoding      = true,
+        .supportsGameAudioCapture   = true,
+        .supportsExternalAudio      = true,
+        .usesOverlayViewport        = false,
+        .exportsAtNativeSurfaceSize = false,
+        .supportsCameraRoll         = true,
+        .supportsHideParticles      = true,
+    };
+    ports::UiFontPaths fontPaths;
+    std::string        gameVersion;
+    int                protocolVersion{0};
 
     mutable std::vector<std::pair<ports::LogLevel, std::string>> logs;
     std::vector<std::filesystem::path>                           revealedPaths;

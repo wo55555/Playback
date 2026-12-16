@@ -224,10 +224,19 @@ void WindowsPlatformHost::log(ports::LogLevel level, std::string_view message) c
 
 ports::PlatformTraits WindowsPlatformHost::traits() const noexcept {
     return ports::PlatformTraits{
-        .defaultInputMode        = ports::InputMode::MouseKeyboard,
-        .hasDesktopWindow        = true,
-        .supportsExternalProcess = true,
-        .caseSensitiveFs         = false,
+        .defaultInputMode           = ports::InputMode::MouseKeyboard,
+        .hasDesktopWindow           = true,
+        .supportsExternalProcess    = true,
+        .caseSensitiveFs            = false,
+        .supportsFilePicker         = true,
+        .supportsRevealPath         = true,
+        .supportsVideoEncoding      = true,
+        .supportsGameAudioCapture   = true,
+        .supportsExternalAudio      = true,
+        .usesOverlayViewport        = false,
+        .exportsAtNativeSurfaceSize = false,
+        .supportsCameraRoll         = true,
+        .supportsHideParticles      = true,
     };
 }
 
@@ -317,6 +326,8 @@ bool WindowsPlatformHost::requestDeferredWindowClose(void* nativeWindow) {
     auto* hwnd = static_cast<HWND>(nativeWindow);
     return IsWindow(hwnd) && PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0;
 }
+
+std::filesystem::path WindowsPlatformHost::exportRootDir() const { return {}; }
 
 std::string WindowsPlatformHost::currentGameVersion() const { return game::compat::currentGameVersionString(); }
 

@@ -77,7 +77,7 @@ public:
     void               setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick) override;
     void               enqueueGameThread(GameThreadTask task) override;
     [[nodiscard]] bool injectPacketOnGameThread(uint16_t packetId, std::string_view payload) override;
-    [[nodiscard]] uint32_t
+    [[nodiscard]] ports::PersistentBlockApplyResult
     applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch) override;
     [[nodiscard]] bool
     applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry) override;

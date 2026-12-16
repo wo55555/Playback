@@ -233,10 +233,11 @@ public:
     [[nodiscard]] void*        mcNewFn() const noexcept;
     [[nodiscard]] void*        mcDeleteFn() const noexcept;
 
-    [[nodiscard]] bool     hasPersistentBlockHooks() const noexcept;
-    [[nodiscard]] bool     hasPersistentItemHooks() const noexcept;
-    [[nodiscard]] uint32_t applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch);
-    [[nodiscard]] bool     applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry);
+    [[nodiscard]] bool hasPersistentBlockHooks() const noexcept;
+    [[nodiscard]] bool hasPersistentItemHooks() const noexcept;
+    [[nodiscard]] ports::PersistentBlockApplyResult
+                       applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch);
+    [[nodiscard]] bool applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry);
 
     using LaunchWorldCallback = ports::IGameRuntime::LaunchWorldCallback;
     void launchReplayWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult);

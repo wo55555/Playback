@@ -53,7 +53,7 @@ namespace {
     auto port               = exporting::makeWindowsExportDriverPlatformPort();
     port.makeRenderBoundary = [backend](ports::IReplaySession& replay) {
         auto renderPort = exporting::makeWindowsOfflineRenderPlatformPort(editor::graphics::gImGuiRenderer);
-        renderPort.setExportChunkFadeSkip = visuals::setExportChunkFadeSkip;
+        renderPort.setExportChunkFadeSkip    = visuals::setExportChunkFadeSkip;
         renderPort.snapLoadedRenderChunkFade = [backend] {
             auto* const client = backend->getExportClientInstance();
             auto const  dim    = backend->getObserverDimensionId();
@@ -104,7 +104,6 @@ WindowsReplaySessionAdapter::WindowsReplaySessionAdapter()
           }
       )
   ) {
-    mEngine->setWorldPlatformId(1);
     mEngine->setSaveLayoutPreferencesCallback([]() { state::saveEditorLayoutPreferences(); });
     mEngine->attachExportService(mExportService.get());
     mBackend->bindSession(this, mEngine.get());

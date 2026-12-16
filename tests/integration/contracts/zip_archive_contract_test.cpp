@@ -78,6 +78,8 @@ void verifyZipArchiveContract(
     ));
 
     // Binary, UTF-8 text, and empty entry roundtrips.
+    EXPECT_TRUE(archive.hasEntry(archivePath, "empty.dat"));
+    EXPECT_FALSE(archive.hasEntry(archivePath, "does/not/exist.txt"));
     auto const readText = archive.readEntry(archivePath, "text/meta.json", 4096, &err);
     ASSERT_TRUE(readText.has_value());
     EXPECT_EQ(*readText, utf8Text);
@@ -103,6 +105,7 @@ void verifyZipArchiveContract(
     err.clear();
     EXPECT_FALSE(archive.readEntry(archivePath, "bin/payload.bin", 16, &err).has_value());
     EXPECT_FALSE(err.empty());
+    EXPECT_TRUE(archive.hasEntry(archivePath, "bin/payload.bin"));
 
     // replaceEntry updates target entry while preserving untouched entries.
     std::string const updatedMeta = "{\"schemaVersion\":1,\"updated\":true}";
@@ -152,6 +155,13 @@ TEST(ZipArchiveContractTest, FakeZipArchiveSatisfiesContract) {
     verifyZipArchiveContract(fakeArchive, temp.path(), "FakeZipArchive");
 }
 
+TEST(ZipArchiveContractTest, FakeZipEntryLookupIgnoresPayloadSize) {
+    FakeZipArchive              archive;
+    std::filesystem::path const path = "large.playback";
+    archive.archives[path]["large.bin"].resize(64u * 1024u * 1024u + 1u);
+    EXPECT_TRUE(archive.hasEntry(path, "large.bin"));
+}
+
 TEST(ZipArchiveContractTest, LibzipArchiveSatisfiesContract) {
     ScopedTempDir                         temp("zip_contract_libzip");
     playback::platform::io::LibzipArchive libzipArchive;
@@ -165,6 +175,8 @@ TEST(ZipArchiveContractTest, GlobalZipArchivePortAndNullFallback) {
 
     setZipArchive(nullptr);
     EXPECT_FALSE(hasZipArchive());
+
+    EXPECT_FALSE(zipArchive().hasEntry(temp.child("x.playback"), "a"));
 
     std::string err;
     EXPECT_FALSE(zipArchive().readEntry(temp.child("x.playback"), "a", 128, &err).has_value());

@@ -29,19 +29,19 @@ struct InputCapabilities {
 
 struct PlatformTraits {
     InputMode defaultInputMode{InputMode::MouseKeyboard};
-    bool      hasDesktopWindow{true};
-    bool      supportsExternalProcess{true};
+    bool      hasDesktopWindow{false};
+    bool      supportsExternalProcess{false};
     bool      caseSensitiveFs{false};
-    bool      supportsFilePicker{true};
-    bool      supportsRevealPath{true};
-    bool      supportsVideoEncoding{true};
-    bool      supportsGameAudioCapture{true};
-    bool      supportsExternalAudio{true};
+    bool      supportsFilePicker{false};
+    bool      supportsRevealPath{false};
+    bool      supportsVideoEncoding{false};
+    bool      supportsGameAudioCapture{false};
+    bool      supportsExternalAudio{false};
     bool      usesOverlayViewport{false};
     // Capture is the EGL surface and cannot be resized to the export size, so 0x0 means that surface.
     bool exportsAtNativeSurfaceSize{false};
-    bool supportsCameraRoll{true};
-    bool supportsHideParticles{true};
+    bool supportsCameraRoll{false};
+    bool supportsHideParticles{false};
 };
 
 struct FileFilter {
@@ -92,13 +92,13 @@ public:
 
     virtual bool requestDeferredWindowClose(void* nativeWindow) = 0;
 
-    [[nodiscard]] virtual std::string currentGameVersion() const { return {}; }
+    [[nodiscard]] virtual std::string currentGameVersion() const = 0;
 
-    [[nodiscard]] virtual int currentProtocolVersion() const { return 0; }
+    [[nodiscard]] virtual int currentProtocolVersion() const = 0;
 
     // Empty on PC, so the export page keeps its default relative output directory. Android returns the
     // workspace exports folder created with the data directory.
-    [[nodiscard]] virtual std::filesystem::path exportRootDir() const { return {}; }
+    [[nodiscard]] virtual std::filesystem::path exportRootDir() const = 0;
 };
 
 void setPlatformHost(IPlatformHost* host) noexcept;

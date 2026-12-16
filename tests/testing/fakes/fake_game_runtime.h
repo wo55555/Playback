@@ -4,6 +4,7 @@
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/ports/IGameRuntime.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -39,9 +40,10 @@ public:
         if (!delayScreenPop) topScreen = "hud_screen";
         return true;
     }
-    void               setContainerKeepOpen(bool enabled) override { containerKeepOpenHistory.push_back(enabled); }
-    [[nodiscard]] bool hasEntity(int64_t id) const override { return knownEntities.contains(id); }
-    [[nodiscard]] bool hasBlockEntity(int32_t x, int32_t y, int32_t z) const override {
+    void                   setContainerKeepOpen(bool enabled) override { containerKeepOpenHistory.push_back(enabled); }
+    [[nodiscard]] uint64_t containerKeepOpenOverrides() const noexcept override { return 0; }
+    [[nodiscard]] bool     hasEntity(int64_t id) const override { return knownEntities.contains(id); }
+    [[nodiscard]] bool     hasBlockEntity(int32_t x, int32_t y, int32_t z) const override {
         return knownBlockEntities.contains({x, y, z});
     }
     [[nodiscard]] std::optional<ports::RuntimeVec3>
@@ -61,11 +63,15 @@ public:
 
     void setThirdPerson(bool enabled) override { thirdPerson = enabled; }
     void setSimulationPaused(bool paused) override { simulationPaused = paused; }
-    void setLevelSimPaused(bool paused) override { levelSimPaused = paused; ++setLevelSimPausedCalls; }
+    void setLevelSimPaused(bool paused) override {
+        levelSimPaused = paused;
+        ++setLevelSimPausedCalls;
+    }
     void setSimulationTimeScale(float speed) override { simulationTimeScale = speed; }
     void setHudHidden(bool hidden) override { hudHidden = hidden; }
 
-    void launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) override {
+    void
+    launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) override {
         lastLaunchedLevelName = spec.levelName;
         lastLaunchedSpec      = spec;
         launchedWorlds.emplace_back(std::move(levelId), spec.levelName);
@@ -108,11 +114,13 @@ public:
         return injectPacketResult;
     }
 
-    [[nodiscard]] uint32_t
+    [[nodiscard]] ports::PersistentBlockApplyResult
     applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch) override {
         appliedPersistentBlockBatches.push_back(batch);
         persistentCallOrder.emplace_back("blocks");
-        return persistentBlockDropCount;
+        auto const count   = static_cast<uint32_t>(batch.entries.size());
+        auto const dropped = std::min(count, persistentBlockDropCount);
+        return {.applied = count - dropped, .dropped = dropped};
     }
 
     [[nodiscard]] bool
@@ -146,6 +154,23 @@ public:
     void pinWeather(float rain, float lightning, float fog) override { pinnedWeather = {rain, lightning, fog}; }
 
     void setDaylightCycleStopped(bool stopped) override { daylightStoppedCalls.push_back(stopped); }
+
+    void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback complete) override {
+        applyWorldTime(ticks);
+        if (complete) complete(true);
+    }
+    void pinWeatherAsync(float rain, float lightning, float fog, EnvApplyCallback complete) override {
+        pinWeather(rain, lightning, fog);
+        if (complete) complete(true);
+    }
+    void setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback complete) override {
+        setDaylightCycleStopped(stopped);
+        if (complete) complete(true);
+    }
+    bool mountReplayResourcePacks(std::filesystem::path const&) override { return false; }
+    void unmountReplayResourcePacks() override {}
+    bool playMemorySound(ports::RuntimeMemorySoundRequest const&) override { return false; }
+    void clearMemorySoundCache() override {}
 
     void setWorldEnvActive(bool active) override { worldEnvActiveCalls.push_back(active); }
 
@@ -200,6 +225,8 @@ public:
             inboundPacketObserver(packetId, std::move(payload));
         }
     }
+
+    void discardGameThreadTasks() { pendingGameThreadTasks.clear(); }
 
     void drainGameThreadTasks() {
         while (!pendingGameThreadTasks.empty()) {
@@ -286,16 +313,16 @@ public:
     std::vector<Completion>                      teleportCompletions;
     bool                                         autoCompleteTeleport{true};
     ports::DimensionTeleportStatus               teleportResult{ports::DimensionTeleportStatus::Succeeded};
-    ports::DimensionTransitionSnapshot dimensionSnapshot{
-        .localDimensionId     = 0,
-        .playerAvailable      = true,
-        .clientAvailable      = true,
-        .waitingForAck        = false,
-        .loadingScreenVisible = false,
-        .readyToRender        = true,
+    ports::DimensionTransitionSnapshot           dimensionSnapshot{
+                  .localDimensionId     = 0,
+                  .playerAvailable      = true,
+                  .clientAvailable      = true,
+                  .waitingForAck        = false,
+                  .loadingScreenVisible = false,
+                  .readyToRender        = true,
     };
-    bool                                         ackResult{true};
-    int                                          ackCalls{0};
+    bool ackResult{true};
+    int  ackCalls{0};
 };
 
 } // namespace playback::testing::fakes

@@ -22,6 +22,12 @@ public:
 
     [[nodiscard]] PlatformTraits traits() const noexcept override { return {}; }
 
+    [[nodiscard]] std::string currentGameVersion() const override { return {}; }
+
+    [[nodiscard]] int currentProtocolVersion() const override { return 0; }
+
+    [[nodiscard]] std::filesystem::path exportRootDir() const override { return {}; }
+
     bool patchVtableSlot(void**, void*, void**) override { return false; }
 
     void requestFilePick(FilePickRequest, FilePickCallback callback) override {

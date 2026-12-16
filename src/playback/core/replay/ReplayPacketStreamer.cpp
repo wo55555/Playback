@@ -22,6 +22,9 @@ namespace playback::core::replay {
 
 namespace {
 
+// Serialize callback access to the streamer with teardown. Never hold this across runtime injection.
+std::mutex streamerLifetimeMutex;
+
 [[nodiscard]] float sanitizeAngle(float value) noexcept { return std::isfinite(value) ? value : 0.0f; }
 
 [[nodiscard]] float sanitizePitch(float value) noexcept {
@@ -52,6 +55,7 @@ ReplayPacketStreamer::ReplayPacketStreamer()
   mInjectInFlight(std::make_shared<std::atomic<int>>(0)) {}
 
 ReplayPacketStreamer::~ReplayPacketStreamer() {
+    std::lock_guard lifetimeLock(streamerLifetimeMutex);
     mStreamGeneration->fetch_add(1, std::memory_order_acq_rel);
     mAlive->store(false, std::memory_order_release);
     mStreamActive->store(false, std::memory_order_release);
@@ -506,6 +510,21 @@ void ReplayPacketStreamer::dispatchInjectBatch(ports::IGameRuntime& runtime, boo
     auto           streamGeneration = mStreamGeneration;
     uint64_t const generation       = streamGeneration->load(std::memory_order_acquire);
     auto           inFlight         = mInjectInFlight;
+    auto           pendingTickets   = std::make_shared<std::vector<uint64_t>>(std::move(tickets));
+    auto           completion       = std::make_shared<ports::GameThreadOnceGuard>(
+        [this, alive, streamGeneration, generation, pendingTickets, inFlight] {
+            if (!pendingTickets->empty()) {
+                std::lock_guard lifetimeLock(streamerLifetimeMutex);
+                if (alive->load(std::memory_order_acquire)
+                    && streamGeneration->load(std::memory_order_acquire) == generation) {
+                    for (uint64_t ticket : *pendingTickets) {
+                        if (ticket) finishRosterTicket(ticket, false);
+                    }
+                }
+            }
+            inFlight->fetch_sub(1, std::memory_order_acq_rel);
+        }
+    );
     inFlight->fetch_add(1, std::memory_order_acq_rel);
 
     runtime.enqueueGameThread([this,
@@ -514,23 +533,11 @@ void ReplayPacketStreamer::dispatchInjectBatch(ports::IGameRuntime& runtime, boo
                                streamActive     = std::move(streamActive),
                                streamGeneration = std::move(streamGeneration),
                                generation,
-                               inFlight = std::move(inFlight),
-                               tickets  = std::move(tickets),
-                               batch    = std::move(batch)]() mutable {
-        struct InFlightGuard {
-            std::shared_ptr<std::atomic<int>> counter;
-            ~InFlightGuard() {
-                if (counter) {
-                    counter->fetch_sub(1, std::memory_order_acq_rel);
-                }
-            }
-        } guard{std::move(inFlight)};
-
-        if (!alive->load(std::memory_order_acquire)) {
-            return;
-        }
+                               completion     = std::move(completion),
+                               pendingTickets = std::move(pendingTickets),
+                               batch          = std::move(batch)]() mutable {
         auto const streamIsStale = [&] {
-            return !streamActive->load(std::memory_order_acquire)
+            return !alive->load(std::memory_order_acquire) || !streamActive->load(std::memory_order_acquire)
                 || streamGeneration->load(std::memory_order_acquire) != generation;
         };
         for (std::size_t i = 0; i < batch.size(); ++i) {
@@ -538,12 +545,14 @@ void ReplayPacketStreamer::dispatchInjectBatch(ports::IGameRuntime& runtime, boo
             if (streamIsStale()) {
                 break;
             }
-            bool const accepted = runtime.injectPacketOnGameThread(pkt.packetId, pkt.payload);
+            bool const      accepted = runtime.injectPacketOnGameThread(pkt.packetId, pkt.payload);
+            std::lock_guard lifetimeLock(streamerLifetimeMutex);
             if (streamIsStale()) {
                 break;
             }
-            if (!tickets.empty() && tickets[i]) {
-                finishRosterTicket(tickets[i], accepted);
+            if (!pendingTickets->empty() && (*pendingTickets)[i]) {
+                finishRosterTicket((*pendingTickets)[i], accepted);
+                (*pendingTickets)[i] = 0;
             }
             if (accepted) {
                 mInjectedOkCount.fetch_add(1, std::memory_order_relaxed);
@@ -551,6 +560,7 @@ void ReplayPacketStreamer::dispatchInjectBatch(ports::IGameRuntime& runtime, boo
                 mInjectedFailCount.fetch_add(1, std::memory_order_relaxed);
             }
         }
+        completion->finish();
     });
 }
 

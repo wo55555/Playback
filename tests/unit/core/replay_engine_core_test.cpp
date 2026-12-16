@@ -865,7 +865,6 @@ TEST(ReplayWorldLifecycleTest, RejectsExistingWorldWhenLaunchOrWorldsRootUnavail
     ReplayWorldSpec spec{};
     spec.levelName        = "Unit Test Void";
     spec.useVoidGenerator = true;
-    spec.platformId       = 7;
 
     FakeGameRuntime runtime;
     runtime.caps.worldLaunch = false;
@@ -1573,7 +1572,6 @@ TEST(GameRuntimeReplayBackendTest, StreamsSnapshotsEntityMovesAndSubChunkWaves) 
     ReplayWorldSpec spec{};
     spec.levelName        = "Backend Push Test";
     spec.useVoidGenerator = true;
-    spec.platformId       = 7;
 
     std::string err;
     ASSERT_TRUE(backend.enterReplayWorld(spec, &err));

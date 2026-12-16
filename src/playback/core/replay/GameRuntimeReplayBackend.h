@@ -36,7 +36,6 @@ public:
     GameRuntimeReplayBackend(GameRuntimeReplayBackend&&)                 = delete;
     GameRuntimeReplayBackend& operator=(GameRuntimeReplayBackend&&)      = delete;
 
-    void setWorldPlatformId(int32_t platformId) noexcept;
     void setTargetGameVersion(std::string version);
 
     [[nodiscard]] ports::IGameRuntime&                    runtime() noexcept;
@@ -174,6 +173,10 @@ private:
     public:
         explicit GameRuntimeWorldEnvironment(ports::IGameRuntime& runtime) noexcept : mRuntime(runtime) {}
 
+        [[nodiscard]] std::optional<int> readLevelTime() const override { return std::nullopt; }
+        [[nodiscard]] bool               alwaysApplyWeatherAndDaylight() const noexcept override { return false; }
+        void                             notePrimeWeatherRenderer() override {}
+
         void applyLevelTime(int ticks) override;
         void applyLevelTimeAsync(int ticks, ApplyCallback onComplete) override;
         void writeWeather(float rain, float lightning, bool writeFog, float fog) override;
@@ -197,8 +200,6 @@ private:
     ReplayDimensionCoordinator  mDimensionCoordinator;
     ReplayScoreboardTracker     mScoreboardTracker;
     EntityVisibilityDiff        mEntityVisibility;
-    std::atomic<bool>           mHasWorldPlatformId{false};
-    std::atomic<int32_t>        mWorldPlatformId{2};
     bool                        mBulkSeekMode{false};
     bool                        mIsPaused{false};
     int                         mSeekTargetTick{-1};

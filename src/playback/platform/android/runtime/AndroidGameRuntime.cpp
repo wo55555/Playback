@@ -2855,14 +2855,14 @@ bool AndroidGameRuntime::hasPersistentItemHooks() const noexcept {
         && isCodePtrInImage(a.actorSetOffhandSlotVa, a) && isCodePtrInImage(a.actorSetArmorVa, a);
 }
 
-uint32_t
+ports::PersistentBlockApplyResult
 AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch) {
     auto const count = static_cast<uint32_t>(batch.entries.size());
-    if (!isOnGameThread() || !hasPersistentBlockHooks()) return count;
+    if (!isOnGameThread() || !hasPersistentBlockHooks()) return {0, 0, 0, count};
     int32_t const dimension = readLocalDimensionId();
-    if (dimension >= 0 && dimension != batch.dimensionId) return 0;
+    if (dimension >= 0 && dimension != batch.dimensionId) return {0, count, 0, 0};
     void* const source = localBlockSourceOnGameThread();
-    if (!isSanePtr(source)) return count;
+    if (!isSanePtr(source)) return {0, 0, 0, count};
 
     struct BlockPos {
         int32_t x, y, z;
@@ -2878,7 +2878,7 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
     auto const setExtraBlock = reinterpret_cast<SetExtraBlock>(
         resolveInstanceVtableFn(source, a.blockSourceSetExtraBlockSlot, a.blockSourceSetExtraBlockVa, a)
     );
-    if (!setBlock || !setExtraBlock) return count;
+    if (!setBlock || !setExtraBlock) return {0, 0, 0, count};
 
     // W4.9: structure change context, shared by all primary-layer writes in this batch.
     alignas(16) uint8_t changeCtx[0x40]{};
@@ -2886,6 +2886,7 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
     std::memcpy(changeCtx + 0x20, &structure, sizeof(structure));
     changeCtx[0x24] = 1;
 
+    uint32_t applied = 0;
     uint32_t dropped = 0;
     for (auto const& entry : batch.entries) {
         try {
@@ -2900,14 +2901,15 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
                 continue;
             }
             BlockPos const pos{entry.x, entry.y, entry.z};
-            bool const     applied = entry.layer == 0 ? setBlock(source, &pos, result.block, 3, nullptr, changeCtx)
+            bool const     written = entry.layer == 0 ? setBlock(source, &pos, result.block, 3, nullptr, changeCtx)
                                                       : setExtraBlock(source, &pos, result.block, 3);
-            if (!applied) ++dropped;
+            if (written) ++applied;
+            else ++dropped;
         } catch (...) {
             ++dropped;
         }
     }
-    return dropped;
+    return {applied, 0, 0, dropped};
 }
 
 bool AndroidGameRuntime::applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry) {

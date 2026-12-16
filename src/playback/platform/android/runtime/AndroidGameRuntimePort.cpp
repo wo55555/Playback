@@ -307,7 +307,7 @@ bool AndroidGameRuntimePort::injectPacketOnGameThread(uint16_t packetId, std::st
     return AndroidGameRuntime::instance().injectPacketOnGameThread(packetId, payload);
 }
 
-uint32_t
+ports::PersistentBlockApplyResult
 AndroidGameRuntimePort::applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch) {
     return AndroidGameRuntime::instance().applyPersistentBlockUpdatesOnGameThread(batch);
 }

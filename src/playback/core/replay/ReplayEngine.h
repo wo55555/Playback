@@ -49,7 +49,6 @@ public:
     void attachExportService(exporting::ReplayExportService* service) noexcept;
     void setLegacyReplayLoader(LegacyReplayLoaderFn fn);
     void setSaveLayoutPreferencesCallback(SaveLayoutPreferencesFn fn);
-    void setWorldPlatformId(int32_t platformId) noexcept;
 
     // Session lifecycle helpers
     void sweepOrphanWorldsIfIdle();
@@ -111,7 +110,7 @@ public:
     sampleRecordedPlayerView(ReplaySampleTime const& time) const;
     [[nodiscard]] state::editing::model::Vec3
     clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const override;
-    void setShotSubject(std::optional<std::string> subject) override;
+    void                                      setShotSubject(std::optional<std::string> subject) override;
     [[nodiscard]] keyframe::CameraRenderState thirdPersonView(keyframe::CameraRenderState const& eye) const override;
     void                                      publishCompatSnapshot() const override;
     [[nodiscard]] std::optional<ports::CapturedCameraPose> captureClientCamera() const override;
@@ -212,7 +211,7 @@ private:
     void executeFrameSeek(int worldTarget, bool exportActive, bool forceSnapshot);
     void finishFrameSeek(bool exportActive);
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
-    sampleEntityAnchorLocked(ReplaySampleTime const& time, std::string_view choice) const;
+                       sampleEntityAnchorLocked(ReplaySampleTime const& time, std::string_view choice) const;
     [[nodiscard]] int  previewWorldTargetTickLocked(int playheadTick) const noexcept;
     [[nodiscard]] bool beginClientTickSeek(
         int          targetTick,
@@ -230,22 +229,21 @@ private:
     ports::IReplayBackend&                    mBackend;
     ports::IGameRuntime*                      mRuntime{nullptr};
 
-    mutable std::mutex                 mMutex;
-    ReplayClock                        mClock;
-    ReplayPlaybackClock                mClientTickClock;
-    ReplayCameraController             mCamera;
-    ReplayArchiveDispatch              mDispatch;
+    mutable std::mutex     mMutex;
+    ReplayClock            mClock;
+    ReplayPlaybackClock    mClientTickClock;
+    ReplayCameraController mCamera;
+    ReplayArchiveDispatch  mDispatch;
 
-    std::filesystem::path                   mReplayFilePath;
-    LegacyReplayLoaderFn                    mLegacyLoader;
-    SaveLayoutPreferencesFn                 mSaveLayoutFn;
-    int32_t                                 mWorldPlatformId{2};
-    bool                                    mLiveSession{false};
-    bool                                    mFullscreenNativeControl{false};
-    bool                                    mSnapshotPrimed{false};
-    bool                                    mSawWorldActive{false};
-    bool                                    mFrameFailureHandled{false};
-    std::optional<int>                      mPendingSeekTick;
+    std::filesystem::path   mReplayFilePath;
+    LegacyReplayLoaderFn    mLegacyLoader;
+    SaveLayoutPreferencesFn mSaveLayoutFn;
+    bool                    mLiveSession{false};
+    bool                    mFullscreenNativeControl{false};
+    bool                    mSnapshotPrimed{false};
+    bool                    mSawWorldActive{false};
+    bool                    mFrameFailureHandled{false};
+    std::optional<int>      mPendingSeekTick;
     // Tick the clock showed before requestSeek moved it. Set only for an optimistic archive seek.
     std::optional<int>                      mTickBeforePendingSeek;
     int                                     mPreviewPlayheadTick{0};

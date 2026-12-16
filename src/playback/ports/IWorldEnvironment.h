@@ -7,58 +7,36 @@
 
 namespace playback::ports {
 
-// Narrow environment writes. Optional hooks default to no-op so Android implements the three
-// world writes and PC implements the rest. readLevelTime returns nullopt when the platform
-// cannot read the live level clock (Android); the controller then dedups against its own cache.
+// When the live clock is unavailable, the controller deduplicates against its own cache.
 class IWorldEnvironment {
 public:
     using ApplyCallback = std::function<void(bool applied)>;
 
     virtual ~IWorldEnvironment() = default;
 
-    [[nodiscard]] virtual std::optional<int> readLevelTime() const { return std::nullopt; }
+    [[nodiscard]] virtual std::optional<int> readLevelTime() const = 0;
 
-    // True when the platform sink expects every-tick daylight/weather writes (PC), even before
-    // readLevelTime() returns a value. Defaults to readLevelTime().has_value() so existing test
-    // fakes and Android sinks keep dedup semantics unchanged.
-    [[nodiscard]] virtual bool alwaysApplyWeatherAndDaylight() const noexcept { return readLevelTime().has_value(); }
+    // True when the platform expects daylight and weather writes every tick.
+    [[nodiscard]] virtual bool alwaysApplyWeatherAndDaylight() const noexcept = 0;
 
-    virtual void applyLevelTime(int ticks) { (void)ticks; }
-    virtual void applyLevelTimeAsync(int ticks, ApplyCallback onComplete) {
-        applyLevelTime(ticks);
-        if (onComplete) onComplete(true);
-    }
+    virtual void applyLevelTime(int ticks)                                = 0;
+    virtual void applyLevelTimeAsync(int ticks, ApplyCallback onComplete) = 0;
 
-    virtual void writeWeather(float rain, float lightning, bool writeFog, float fog) {
-        (void)rain;
-        (void)lightning;
-        (void)writeFog;
-        (void)fog;
-    }
+    virtual void writeWeather(float rain, float lightning, bool writeFog, float fog) = 0;
 
-    virtual void writeWeatherAsync(float rain, float lightning, bool writeFog, float fog, ApplyCallback onComplete) {
-        writeWeather(rain, lightning, writeFog, fog);
-        if (onComplete) onComplete(true);
-    }
+    virtual void writeWeatherAsync(float rain, float lightning, bool writeFog, float fog, ApplyCallback onComplete) = 0;
 
-    virtual void setDaylightCycleStopped(bool stopped) { (void)stopped; }
-    virtual void setDaylightCycleStoppedAsync(bool stopped, ApplyCallback onComplete) {
-        setDaylightCycleStopped(stopped);
-        if (onComplete) onComplete(true);
-    }
+    virtual void setDaylightCycleStopped(bool stopped)                                = 0;
+    virtual void setDaylightCycleStoppedAsync(bool stopped, ApplyCallback onComplete) = 0;
 
-    virtual void publishTimeState(int recordedTicks, bool daylightRunning, float partialTick) {
-        (void)recordedTicks;
-        (void)daylightRunning;
-        (void)partialTick;
-    }
+    virtual void publishTimeState(int recordedTicks, bool daylightRunning, float partialTick) = 0;
 
-    virtual void publishTimeOverride(std::optional<double> ticks) { (void)ticks; }
+    virtual void publishTimeOverride(std::optional<double> ticks) = 0;
 
-    virtual void publishWeatherOverride(core::replay::ReplayWeatherMode mode) { (void)mode; }
+    virtual void publishWeatherOverride(core::replay::ReplayWeatherMode mode) = 0;
 
     // Flag only. PC still primes the weather renderer; this hook does not.
-    virtual void notePrimeWeatherRenderer() {}
+    virtual void notePrimeWeatherRenderer() = 0;
 };
 
 } // namespace playback::ports
