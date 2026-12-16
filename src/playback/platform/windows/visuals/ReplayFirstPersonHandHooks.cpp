@@ -1,7 +1,5 @@
-﻿#include "ReplayFirstPersonHandHooks.h"
+#include "playback/visuals/ReplayFirstPersonHandHooks.h"
 
-#include "ReplayEntityInterpolator.h"
-#include "ReplayHandArm.h"
 #include "playback/game/AdaptiveHook.h"
 #include "playback/game/HookGroup.h"
 #include "playback/game/Services.h"
@@ -10,6 +8,8 @@
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/TargetProfile.h"
+#include "playback/visuals/ReplayEntityInterpolator.h"
+#include "playback/visuals/ReplayHandArm.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/game/ClientInputCallbacks.h"

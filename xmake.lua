@@ -671,10 +671,10 @@ target("playback")
         add_files(table.unpack(playback_android_mod_files))
         add_files("src/playback/editor/ui/**.cpp")
         remove_files("src/playback/editor/ui/panels/StatusBarText.cpp")
-        local windows_only_files = {
-            "src/playback/visuals/ReplayContainerKeepOpenHook.cpp",
-        }
-        remove_files(table.unpack(windows_only_files))
+        local windows_only_files = {}
+        if #windows_only_files > 0 then
+            remove_files(table.unpack(windows_only_files))
+        end
     else
         add_files("src/**.cpp")
         remove_files(table.unpack(playback_core_files))

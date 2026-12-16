@@ -1,4 +1,4 @@
-#include "ReplayAttachableHooks.h"
+#include "playback/visuals/ReplayAttachableHooks.h"
 
 #include "playback/Playback.h"
 #include "playback/game/AdaptiveHook.h"

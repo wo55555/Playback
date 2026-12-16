@@ -1,9 +1,9 @@
-﻿#include "ReplaySubjectHideHooks.h"
+#include "playback/visuals/ReplaySubjectHideHooks.h"
 
-#include "ReplayEntityInterpolator.h"
-#include "ReplayFirstPersonHandHooks.h"
 #include "playback/game/AdaptiveHook.h"
 #include "playback/ports/PlatformHost.h"
+#include "playback/visuals/ReplayEntityInterpolator.h"
+#include "playback/visuals/ReplayFirstPersonHandHooks.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/renderer/BaseActorRenderContext.h"

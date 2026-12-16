@@ -1,4 +1,4 @@
-#include "ClientCameraCapture.h"
+#include "playback/visuals/ClientCameraCapture.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/game/Services.h"

@@ -1,11 +1,11 @@
-#include "ReplayHudHooks.h"
+#include "playback/visuals/ReplayHudHooks.h"
 
-#include "ReplayEntityInterpolator.h"
-#include "ReplayHudVisibility.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/OptionsCompat.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/replay/WindowsReplayHookBridge.h"
+#include "playback/visuals/ReplayEntityInterpolator.h"
+#include "playback/visuals/ReplayHudVisibility.h"
 
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/ListenerBase.h"

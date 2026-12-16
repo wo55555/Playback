@@ -1,4 +1,4 @@
-﻿#include "PlaybackSetEquipmentPacket.h"
+#include "playback/packet/PlaybackSetEquipmentPacket.h"
 
 #include "mc/network/MinecraftPacketIds.h"
 #include "mc/network/MinecraftPackets.h"

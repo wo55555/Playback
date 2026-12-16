@@ -1,13 +1,13 @@
-#include "RenderChunkEvictionHooks.h"
+#include "playback/visuals/RenderChunkEvictionHooks.h"
 
-#include "ReplayWorldEnvHooks.h"
-#include "ReplayWorldEnvState.h"
 #include "playback/game/AdaptiveHook.h"
 #include "playback/game/Services.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/game/sym/SignatureResolve.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
+#include "playback/visuals/ReplayWorldEnvHooks.h"
+#include "playback/visuals/ReplayWorldEnvState.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/game/IClientInstance.h"

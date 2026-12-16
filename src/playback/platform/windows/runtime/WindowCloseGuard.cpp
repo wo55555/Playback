@@ -1,4 +1,4 @@
-#include "WindowCloseGuard.h"
+#include "playback/runtime/WindowCloseGuard.h"
 
 #include "playback/editor/ReplayUI.h"
 #include "playback/exporting/ExportActivity.h"

@@ -66,10 +66,4 @@ OrigSetOutputDeviceFn origSetOutputDeviceFn();
 // fmod.dll C API entry points resolved by install().
 fmod::CApi const& fmodApi();
 
-// Android FMOD setOutput/setDriver need a JNI attach. The host injects the VM from ModContext so lookup does not
-// depend on JNI_GetCreatedJavaVMs being visible. uninstall() does not clear it.
-#if defined(__ANDROID__)
-void setJavaVm(void* javaVm) noexcept;
-#endif
-
 } // namespace playback::audio::hooks

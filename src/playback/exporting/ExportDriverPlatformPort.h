@@ -1,7 +1,7 @@
 #pragma once
 
+#include "playback/core/runtime/OfflineTickGate.h"
 #include "playback/exporting/ExportTypes.h"
-#include "playback/runtime/ClientTickHooks.h"
 #include "playback/state/editing/models/Track.h"
 
 #include <cstdint>
@@ -13,6 +13,10 @@
 
 namespace playback::ports {
 class IReplaySession;
+}
+
+namespace playback::runtime {
+using core::runtime::OfflineReplayTickPacing;
 }
 
 namespace playback::exporting {
@@ -69,8 +73,5 @@ struct ExportDriverPlatformPort {
     std::function<void(std::string const& key, uint64_t actualVideoBytes, uint64_t estimatedMidpointBytes)>
         recordExportSize;
 };
-
-// Windows binding. Defined only in the Windows build of the exporting layer.
-[[nodiscard]] ExportDriverPlatformPort makeWindowsExportDriverPlatformPort();
 
 } // namespace playback::exporting

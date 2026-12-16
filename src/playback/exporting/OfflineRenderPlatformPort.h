@@ -3,8 +3,8 @@
 #include "OfflineRenderClockHooks.h"
 
 #include "playback/core/replay/EntityVisibilityDiff.h"
+#include "playback/core/runtime/OfflineTickGate.h"
 #include "playback/keyframe/CameraRenderState.h"
-#include "playback/runtime/ClientTickHooks.h"
 
 #include <chrono>
 #include <cstddef>
@@ -12,6 +12,12 @@
 #include <functional>
 #include <optional>
 #include <utility>
+
+namespace playback::runtime {
+using core::runtime::OfflineReplayTickCompletion;
+using core::runtime::OfflineReplayTickRequestResult;
+using core::runtime::OfflineReplayTickToken;
+} // namespace playback::runtime
 
 namespace playback::visuals {
 class IExportFrameCapture;
@@ -67,8 +73,5 @@ struct OfflineRenderPlatformPort {
 [[nodiscard]] inline std::chrono::steady_clock::time_point nowOr(OfflineRenderPlatformPort const& port) {
     return port.now ? port.now() : std::chrono::steady_clock::now();
 }
-
-// Windows binding. Defined only in the Windows build of the exporting layer.
-[[nodiscard]] OfflineRenderPlatformPort makeWindowsOfflineRenderPlatformPort(visuals::IExportFrameCapture& capture);
 
 } // namespace playback::exporting

@@ -7,6 +7,8 @@
 #include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/IdleDetectionHooks.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
+#include "playback/platform/windows/hooks/WindowsExportPlatformPorts.h"
+#include "playback/runtime/ClientTickHooks.h"
 
 namespace playback::exporting {
 

@@ -35,6 +35,7 @@
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/android/AndroidPlatformHost.h"
 #include "playback/platform/android/audio/AndroidAAudioOutput.h"
+#include "playback/platform/android/audio/AndroidAudioHooks.h"
 #include "playback/platform/android/audio/AndroidFmodGainStage.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"

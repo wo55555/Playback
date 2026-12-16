@@ -1,13 +1,13 @@
-#include "ReplayEntityVisibility.h"
+#include "playback/visuals/ReplayEntityVisibility.h"
 
-#include "ReplayFirstPersonHandHooks.h"
-#include "ReplayHudVisibility.h"
 #include "playback/game/AdaptiveHook.h"
 #include "playback/game/HookGroup.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/game/sym/SignatureResolve.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
+#include "playback/visuals/ReplayFirstPersonHandHooks.h"
+#include "playback/visuals/ReplayHudVisibility.h"
 
 #include "mc/client/gui/Font.h"
 #include "mc/client/gui/screens/ScreenContext.h"

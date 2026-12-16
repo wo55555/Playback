@@ -1,4 +1,4 @@
-#include "ReplayContainerKeepOpenHook.h"
+#include "playback/visuals/ReplayContainerKeepOpenHook.h"
 
 #include "playback/game/AdaptiveHook.h"
 #include "playback/game/sym/GameSymbols.h"

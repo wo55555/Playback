@@ -1,4 +1,4 @@
-﻿#include "MainMenuHooks.h"
+#include "playback/screen/MainMenuHooks.h"
 
 #include "playback/editor/ReplayUI.h"
 #include "playback/game/AdaptiveHook.h"

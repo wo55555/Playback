@@ -1,10 +1,10 @@
-#include "ReplayHudVisibility.h"
+#include "playback/visuals/ReplayHudVisibility.h"
 
-#include "ReplayHudHooks.h"
 #include "playback/Playback.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/replay/WindowsReplayHookBridge.h"
+#include "playback/visuals/ReplayHudHooks.h"
 
 #include "ll/api/memory/Hook.h"
 

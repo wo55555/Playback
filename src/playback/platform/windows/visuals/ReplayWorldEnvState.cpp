@@ -1,4 +1,4 @@
-#include "ReplayWorldEnvState.h"
+#include "playback/visuals/ReplayWorldEnvState.h"
 
 #include "playback/game/Services.h"
 #include "playback/game/compat/OptionsCompat.h"

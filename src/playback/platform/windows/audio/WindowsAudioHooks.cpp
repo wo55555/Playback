@@ -1,7 +1,7 @@
-#include "AudioHooks.h"
+#include "playback/audio/AudioHooks.h"
 
-#include "FmodMinimal.h"
-#include "PreviewAudio.h"
+#include "playback/audio/FmodMinimal.h"
+#include "playback/audio/PreviewAudio.h"
 
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/ports/PlatformHost.h"

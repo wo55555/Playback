@@ -1,4 +1,4 @@
-#include "RecordControlsHooks.h"
+#include "playback/screen/RecordControlsHooks.h"
 
 #include "playback/Playback.h"
 #include "playback/editor/ReplayUI.h"

@@ -1,5 +1,6 @@
 #if defined(__ANDROID__)
 
+#include "playback/platform/android/audio/AndroidAudioHooks.h"
 #include "playback/audio/AudioHooks.h"
 #include "playback/audio/FmodMinimal.h"
 #include "playback/audio/PreviewAudio.h"

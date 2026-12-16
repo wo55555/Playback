@@ -1,4 +1,4 @@
-#include "Command.h"
+#include "playback/runtime/command/Command.h"
 
 #include "playback/Playback.h"
 #include "playback/configuration/Config.h"

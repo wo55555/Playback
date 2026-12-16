@@ -1,5 +1,5 @@
-#include "ClientTickHooks.h"
-#include "WindowCloseGuard.h"
+#include "playback/runtime/ClientTickHooks.h"
+#include "playback/runtime/WindowCloseGuard.h"
 
 #include "playback/Playback.h"
 #include "playback/audio/PreviewAudio.h"
