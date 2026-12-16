@@ -153,7 +153,7 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     clearPendingPersistentOps();
     resetScreenPreview();
     mSeekDrainActive = false;
-    auto const caps = mRuntime.capabilities();
+    auto const caps  = mRuntime.capabilities();
     if (!caps.worldLaunch && !mRuntime.isInWorld()) {
         if (error != nullptr) {
             *error = "replay world launcher not ready and not in world";
@@ -294,13 +294,11 @@ ports::ReplayWorldState GameRuntimeReplayBackend::worldState() const {
 
 void GameRuntimeReplayBackend::sweepOrphanWorldsIfIdle() { mLifecycle.sweepOrphanWorldsIfIdle(mRuntime); }
 
-ports::SnapshotPrepareResult GameRuntimeReplayBackend::prepareSnapshot(
-    int32_t,
-    core::format::PlaybackSnapshotContext const& ctx
-) {
+ports::SnapshotPrepareResult
+GameRuntimeReplayBackend::prepareSnapshot(int32_t, core::format::PlaybackSnapshotContext const& ctx) {
     ports::LivePose const pose{ctx.x, ctx.y, ctx.z, ctx.yaw, ctx.pitch, 70.0f, true};
-    auto const now = mDimensionPollTime.value_or(std::chrono::steady_clock::now());
-    auto const outcome = ensureDimension(ctx.dimensionId, pose, now);
+    auto const            now     = mDimensionPollTime.value_or(std::chrono::steady_clock::now());
+    auto const            outcome = ensureDimension(ctx.dimensionId, pose, now);
     if (outcome == DimensionEnsureOutcome::Ready) return ports::SnapshotPrepareResult::Ready;
     if (outcome == DimensionEnsureOutcome::Pending) return ports::SnapshotPrepareResult::Deferred;
     return ports::SnapshotPrepareResult::Failed;
@@ -413,6 +411,8 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
         adapted = protocol::adaptLevelChunkClientBiomeUpdate(forwarded, mIncludeClientBiomeUpdate);
     } else if (packetId == protocol::PacketIds::PlayerSkin) {
         adapted = ports::packetCodec().setPlayerSkinTrusted(forwarded, true);
+    } else if (packetId == protocol::PacketIds::PlayerList) {
+        adapted = ports::packetCodec().setPlayerListSkinsTrusted(forwarded, true);
     }
     mStreamer.pushExternalPacket(
         packetId,

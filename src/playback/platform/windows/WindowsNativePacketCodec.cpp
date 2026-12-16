@@ -290,18 +290,21 @@ bool remapAbilities(UpdateAbilitiesPacket& pkt, RemapSpec const& spec) {
 }
 
 using RemapHandler =
-    std::optional<std::string> (*)(MinecraftPacketIds, std::string_view, RemapSpec const&, std::optional<uint32_t>);
+    ports::LocalPlayerRemapResult (*)(MinecraftPacketIds, std::string_view, RemapSpec const&, std::optional<uint32_t>);
 
 template <class T, bool (*Remap)(T&, RemapSpec const&) = remapRuntimeField<T>>
-std::optional<std::string> remapPacket(
+ports::LocalPlayerRemapResult remapPacket(
     MinecraftPacketIds      id,
     std::string_view        payload,
     RemapSpec const&        spec,
     std::optional<uint32_t> serializationMode
 ) {
     auto packet = readPacket<T>(id, payload, serializationMode);
-    if (!packet || !Remap(*packet, spec)) return std::nullopt;
-    return writePacket(*packet);
+    if (!packet) return {ports::LocalPlayerRemapStatus::Failed, {}};
+    if (!Remap(*packet, spec)) return {ports::LocalPlayerRemapStatus::NotMatched, {}};
+    auto written = writePacket(*packet);
+    if (written.empty()) return {ports::LocalPlayerRemapStatus::Failed, {}};
+    return {ports::LocalPlayerRemapStatus::Remapped, std::move(written)};
 }
 
 template <class T, auto Field>
@@ -468,6 +471,16 @@ void appendEntry(SubChunkPacket& packet, ports::SubChunkRequestOffset off, ports
     setOptional(*maps.mSubchunkRenderHeightMap, toNative(data.renderHeightMapData));
 }
 
+bool trustNativeSkin(SerializedSkinRef& skinRef, bool trusted) {
+    if (!skinRef.mSkinImpl) return false;
+    auto&      skin   = skinRef.mSkinImpl->mObject;
+    auto const target = trusted ? TrustedSkinFlag::True : TrustedSkinFlag::False;
+    if (skin.mIsTrustedSkin == target && !(trusted && skin.mIsPrimaryUser)) return false;
+    skin.mIsTrustedSkin = target;
+    if (trusted) skin.mIsPrimaryUser = false;
+    return true;
+}
+
 } // namespace
 
 std::optional<ports::StartGameIdentity>
@@ -537,7 +550,7 @@ WindowsNativePacketCodec::parseAddPlayerHeader(std::string_view payload) const n
     }
 }
 
-std::string WindowsNativePacketCodec::encodeMinimalAddPlayer(ports::MinimalAddPlayerSpec const& spec) const {
+std::string WindowsNativePacketCodec::encodeMinimalAddPlayer(ports::MinimalAddPlayerSpec const& spec) const try {
     auto packet = makePacket<AddPlayerPacket>(MinecraftPacketIds::AddPlayer);
     if (!packet) return {};
     packet->mUuid           = std::bit_cast<mce::UUID>(spec.uuid);
@@ -552,6 +565,8 @@ std::string WindowsNativePacketCodec::encodeMinimalAddPlayer(ports::MinimalAddPl
         else p.mEntityId = id;
     }(*packet, ActorUniqueID{spec.uniqueId});
     return writePacket(*packet);
+} catch (...) {
+    return {};
 }
 
 std::vector<ports::PlayerListEntrySummary>
@@ -574,21 +589,23 @@ WindowsNativePacketCodec::parsePlayerListEntries(std::string_view payload) const
     }
 }
 
-std::optional<std::string> WindowsNativePacketCodec::remapLocalPlayerPacket(
+ports::LocalPlayerRemapResult WindowsNativePacketCodec::remapLocalPlayerPacket(
     uint16_t                           packetId,
     std::string_view                   payload,
     ports::LocalPlayerRemapSpec const& spec,
     std::optional<uint32_t>            serializationMode
 ) const try {
-    if (!core::recording::canRemapLocalPlayerPacket(packetId, spec)) return std::nullopt;
+    if (!core::recording::canRemapLocalPlayerPacket(packetId, spec)) {
+        return {ports::LocalPlayerRemapStatus::NotMatched, {}};
+    }
     for (auto const& entry : kRemapHandlers) {
         if (entry.packetId == packetId) {
             return entry.fn(static_cast<MinecraftPacketIds>(packetId), payload, spec, serializationMode);
         }
     }
-    return std::nullopt;
+    return {ports::LocalPlayerRemapStatus::Failed, {}};
 } catch (...) {
-    return std::nullopt;
+    return {ports::LocalPlayerRemapStatus::Failed, {}};
 }
 
 std::optional<std::string> WindowsNativePacketCodec::setPlayerSkinTrusted(
@@ -597,18 +614,28 @@ std::optional<std::string> WindowsNativePacketCodec::setPlayerSkinTrusted(
     std::optional<uint32_t> serializationMode
 ) const try {
     auto packet = readPacket<PlayerSkinPacket>(MinecraftPacketIds::PlayerSkin, payload, serializationMode);
-    if (!packet || !packet->mSkin->mSkinImpl) return std::nullopt;
-    auto&      skin   = packet->mSkin->mSkinImpl->mObject;
-    auto const target = trusted ? TrustedSkinFlag::True : TrustedSkinFlag::False;
-    if (skin.mIsTrustedSkin == target && !(trusted && skin.mIsPrimaryUser)) return std::nullopt;
-    skin.mIsTrustedSkin = target;
-    if (trusted) skin.mIsPrimaryUser = false;
+    if (!packet || !trustNativeSkin(*packet->mSkin, trusted)) return std::nullopt;
     return writePacket(*packet);
 } catch (...) {
     return std::nullopt;
 }
 
-std::string WindowsNativePacketCodec::encodeMovePlayer(ports::MovePlayerSpec const& spec) const {
+std::optional<std::string> WindowsNativePacketCodec::setPlayerListSkinsTrusted(
+    std::string_view        payload,
+    bool                    trusted,
+    std::optional<uint32_t> serializationMode
+) const try {
+    auto packet = readPacket<PlayerListPacket>(MinecraftPacketIds::PlayerList, payload, serializationMode);
+    if (!packet) return std::nullopt;
+    bool changed = false;
+    visitPlayerList(*packet, [&](auto& item) { changed |= trustNativeSkin(*item.mSkin, trusted); }, [](auto&) {});
+    if (!changed) return std::nullopt;
+    return writePacket(*packet);
+} catch (...) {
+    return std::nullopt;
+}
+
+std::string WindowsNativePacketCodec::encodeMovePlayer(ports::MovePlayerSpec const& spec) const try {
     auto packet = makePacket<MovePlayerPacket>(MinecraftPacketIds::MovePlayer);
     if (!packet) return {};
     packet->mPlayerID     = ActorRuntimeID{spec.runtimeId};
@@ -619,9 +646,11 @@ std::string WindowsNativePacketCodec::encodeMovePlayer(ports::MovePlayerSpec con
     packet->mTick->mValue = spec.tick;
     setTeleport(*packet, spec.teleport);
     return writePacket(*packet);
+} catch (...) {
+    return {};
 }
 
-std::string WindowsNativePacketCodec::encodeMoveAbsoluteActor(ports::MoveAbsoluteActorSpec const& spec) const {
+std::string WindowsNativePacketCodec::encodeMoveAbsoluteActor(ports::MoveAbsoluteActorSpec const& spec) const try {
     auto packet = makePacket<MoveActorAbsolutePacket>(MinecraftPacketIds::MoveAbsoluteActor);
     if (!packet) return {};
     auto& move         = *packet->mMoveData;
@@ -633,12 +662,14 @@ std::string WindowsNativePacketCodec::encodeMoveAbsoluteActor(ports::MoveAbsolut
     move.mRotYHead     = rotationByte(spec.headYaw);
     move.mRotYBody     = move.mRotY;
     return writePacket(*packet);
+} catch (...) {
+    return {};
 }
 
 bool WindowsNativePacketCodec::parseSubChunkPacketEntries(
     std::string_view                       payload,
     std::vector<ports::SubChunkEntryData>& out
-) const {
+) const try {
     auto packet = readPacket<SubChunkPacket>(MinecraftPacketIds::SubChunkPacket, payload);
     if (!packet) return false;
     auto const dimension = game::compat::dimensionIdValue(*packet->mDimensionType);
@@ -650,6 +681,9 @@ bool WindowsNativePacketCodec::parseSubChunkPacketEntries(
         out.push_back(std::move(data));
     }
     return true;
+} catch (...) {
+    out.clear();
+    return false;
 }
 
 std::optional<ports::DecodedSubChunkRequest>
@@ -681,7 +715,7 @@ std::string WindowsNativePacketCodec::encodeSubChunkResponsePacket(
     std::unordered_map<ports::SubChunkCoord, ports::SubChunkEntryData, ports::SubChunkCoordHash> const& index,
     std::size_t*                                                                                        outMatchedCount,
     std::size_t*                                                                                        outAllAirCount
-) const {
+) const try {
     if (outMatchedCount) *outMatchedCount = 0;
     if (outAllAirCount) *outAllAirCount = 0;
     SubChunkPos const center{centerX, centerY, centerZ};
@@ -703,10 +737,12 @@ std::string WindowsNativePacketCodec::encodeSubChunkResponsePacket(
     if (outMatchedCount) *outMatchedCount = matched;
     if (outAllAirCount) *outAllAirCount = offsets.size() - matched;
     return payload;
+} catch (...) {
+    return {};
 }
 
 ports::EncodedPersistentChunkPackets
-WindowsNativePacketCodec::encodePersistentChunkPackets(core::format::PersistentChunkColumn const& col) const {
+WindowsNativePacketCodec::encodePersistentChunkPackets(core::format::PersistentChunkColumn const& col) const try {
     auto level = makePacket<LevelChunkPacket>(MinecraftPacketIds::FullChunkData);
     if (!level) return {};
     level->mPos            = ChunkPos{col.chunkX, col.chunkZ};
@@ -739,6 +775,8 @@ WindowsNativePacketCodec::encodePersistentChunkPackets(core::format::PersistentC
     }
     packets.subChunkPayload = writePacket(*sub);
     return packets;
+} catch (...) {
+    return {};
 }
 
 std::optional<int32_t>
@@ -798,14 +836,20 @@ WindowsNativePacketCodec::parseGameRulesChanged(std::string_view payload) const 
             entry.editable = rule.mCanBeModifiedByPlayer;
             entry.type     = static_cast<ports::GameRuleType>(rule.mType);
             switch (entry.type) {
-            case ports::GameRuleType::Invalid: break;
-            case ports::GameRuleType::Bool: entry.boolValue = std::get<bool>(*rule.mValue); break;
-            case ports::GameRuleType::Int: entry.intBits = std::bit_cast<uint32_t>(std::get<int>(*rule.mValue)); break;
+            case ports::GameRuleType::Invalid:
+                break;
+            case ports::GameRuleType::Bool:
+                entry.boolValue = std::get<bool>(*rule.mValue);
+                break;
+            case ports::GameRuleType::Int:
+                entry.intBits = std::bit_cast<uint32_t>(std::get<int>(*rule.mValue));
+                break;
             case ports::GameRuleType::Float:
                 entry.floatValue = std::get<float>(*rule.mValue);
                 if (!std::isfinite(entry.floatValue)) return std::nullopt;
                 break;
-            default: return std::nullopt;
+            default:
+                return std::nullopt;
             }
         }
         return view;
@@ -814,7 +858,7 @@ WindowsNativePacketCodec::parseGameRulesChanged(std::string_view payload) const 
     }
 }
 
-std::string WindowsNativePacketCodec::encodeGameRulesChanged(std::span<ports::GameRuleEntry const> rules) const {
+std::string WindowsNativePacketCodec::encodeGameRulesChanged(std::span<ports::GameRuleEntry const> rules) const try {
     auto packet = makePacket<GameRulesChangedPacket>(MinecraftPacketIds::GameRulesChanged);
     if (!packet) return {};
     auto& nativeRules = *packet->mRuleData->mRules;
@@ -825,13 +869,23 @@ std::string WindowsNativePacketCodec::encodeGameRulesChanged(std::span<ports::Ga
         auto& rule = nativeRules.emplace_back(entry.name, entry.editable);
         rule.mType = static_cast<GameRule::Type>(entry.type);
         switch (entry.type) {
-        case ports::GameRuleType::Invalid: *rule.mValue = ::cereal::NullType{}; break;
-        case ports::GameRuleType::Bool: *rule.mValue = entry.boolValue; break;
-        case ports::GameRuleType::Int: *rule.mValue = std::bit_cast<int>(entry.intBits); break;
-        case ports::GameRuleType::Float: *rule.mValue = entry.floatValue; break;
+        case ports::GameRuleType::Invalid:
+            *rule.mValue = ::cereal::NullType{};
+            break;
+        case ports::GameRuleType::Bool:
+            *rule.mValue = entry.boolValue;
+            break;
+        case ports::GameRuleType::Int:
+            *rule.mValue = std::bit_cast<int>(entry.intBits);
+            break;
+        case ports::GameRuleType::Float:
+            *rule.mValue = entry.floatValue;
+            break;
         }
     }
     return writePacket(*packet);
+} catch (...) {
+    return {};
 }
 
 std::optional<ports::AddActorHeader>
@@ -842,7 +896,8 @@ WindowsNativePacketCodec::parseAddActorHeader(std::string_view payload) const no
         auto const& pos = *packet->mPos;
         auto const& rot = *packet->mRot;
         if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z) || !std::isfinite(rot.x)
-            || !std::isfinite(rot.y) || !std::isfinite(packet->mYHeadRotation) || !std::isfinite(packet->mYBodyRotation)) {
+            || !std::isfinite(rot.y) || !std::isfinite(packet->mYHeadRotation)
+            || !std::isfinite(packet->mYBodyRotation)) {
             return std::nullopt;
         }
         return ports::AddActorHeader{
@@ -893,11 +948,13 @@ std::optional<std::string> WindowsNativePacketCodec::parseRemoveObjectiveName(st
     }
 }
 
-std::string WindowsNativePacketCodec::encodeRemoveObjective(std::string_view objectiveName) const {
+std::string WindowsNativePacketCodec::encodeRemoveObjective(std::string_view objectiveName) const try {
     auto packet = makePacket<RemoveObjectivePacket>(MinecraftPacketIds::RemoveObjective);
     if (!packet) return {};
     *packet->mObjectiveName = objectiveName;
     return writePacket(*packet);
+} catch (...) {
+    return {};
 }
 
 std::optional<ports::ContainerOpenHeader>
@@ -937,13 +994,15 @@ std::string WindowsNativePacketCodec::encodeContainerClose(
     int8_t containerId,
     int8_t containerType,
     bool   serverInitiatedClose
-) const {
+) const try {
     auto packet = makePacket<ContainerClosePacket>(MinecraftPacketIds::ContainerClose);
     if (!packet) return {};
     packet->mContainerId          = static_cast<ContainerID>(containerId);
     packet->mContainerType        = static_cast<SharedTypes::Legacy::ContainerType>(containerType);
     packet->mServerInitiatedClose = serverInitiatedClose;
     return writePacket(*packet);
+} catch (...) {
+    return {};
 }
 
 std::optional<ports::UpdateTradeHeader>

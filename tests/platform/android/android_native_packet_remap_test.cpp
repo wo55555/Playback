@@ -214,6 +214,7 @@ AndroidPacketAnchors makeLegacyAnchors() {
     a.playerListAddNameOff             = 0x18;
     a.playerListAddXuidOff             = 0x30;
     a.playerListAddPlatformOnlineIdOff = 0x48;
+    a.playerListAddSkinRefOff          = 0x60;
 
     // PlayerSkin (93)
     a.playerSkinUuidOff            = 0x30;
@@ -292,6 +293,7 @@ AndroidPacketAnchors makeVariantAnchors() {
     a.playerListAddNameOff             = 0x18;
     a.playerListAddXuidOff             = 0x38;
     a.playerListAddPlatformOnlineIdOff = 0x68;
+    a.playerListAddSkinRefOff          = 0x58;
     a.playerListVariantTagOff          = 0x80;
     a.playerListVariantRemoveTag       = 0;
     a.playerListVariantAddTag          = 1;
@@ -370,15 +372,22 @@ TEST(AndroidNativePacketRemapTest, LegacyAndVariantFixturesSatisfyRemapCorePredi
     auto const legacy  = makeLegacyAnchors();
     auto const variant = makeVariantAnchors();
     EXPECT_TRUE(legacy.hasRemapCorePacketLayouts());
+    EXPECT_TRUE(legacy.hasPlayerListSkinLayout());
     EXPECT_TRUE(legacy.missingRemapCoreGroups().empty());
     EXPECT_TRUE(legacy.hasRemapExtPacketLayouts());
     EXPECT_TRUE(legacy.hasRemapAllPacketLayouts());
     EXPECT_TRUE(legacy.missingRemapAllGroups().empty());
     EXPECT_TRUE(variant.hasRemapCorePacketLayouts());
+    EXPECT_TRUE(variant.hasPlayerListSkinLayout());
     EXPECT_TRUE(variant.missingRemapCoreGroups().empty());
     EXPECT_TRUE(variant.hasRemapExtPacketLayouts());
     EXPECT_TRUE(variant.hasRemapAllPacketLayouts());
     EXPECT_TRUE(variant.missingRemapAllGroups().empty());
+
+    auto missingSkinLegacy                    = legacy;
+    missingSkinLegacy.playerListAddSkinRefOff = -1;
+    EXPECT_FALSE(missingSkinLegacy.hasPlayerListSkinLayout());
+    EXPECT_FALSE(missingSkinLegacy.hasRemapCorePacketLayouts());
 }
 
 TEST(AndroidNativePacketRemapTest, PlayerListLegacyAddRemapsTargetOnlyAndScrubsSsoAndHeap) {
@@ -1340,6 +1349,175 @@ TEST(AndroidNativePacketRemapTest, ExtendedSingleUniqueIdPacketsDualGenerationBa
          }
     };
     verifySingleIdExtendedPackets<int64_t>(kUniqueCases, kSourceUniqueId, kTargetUniqueId, kOtherUniqueId);
+}
+
+TEST(AndroidNativePacketRemapTest, RemapNativePacketInPlaceStatusDistinguishesNotMatchedRemappedFailed) {
+    for (auto const& a : {makeLegacyAnchors(), makeVariantAnchors()}) {
+        ScopedFreeTracker                     scoped;
+        alignas(16) std::array<uint8_t, 0x80> pkt{};
+        alignas(16) std::array<uint8_t, 0x90> entry{};
+        uint8_t* const                        e = entry.data();
+
+        // Valid remote entry returns NotMatched.
+        if (a.playerListIsVariantLayout) {
+            writeAt<int32_t>(e, a.playerListVariantTagOff, a.playerListVariantAddTag);
+        } else {
+            writeAt<uint8_t>(pkt.data(), a.playerListActionOff, 0);
+        }
+        writeAt(e, a.playerListAddUuidOff, kOtherUuid);
+        writeAt(e, a.playerListAddUniqueIdOff, kOtherUniqueId);
+        writeMcSsoString(e, a.playerListAddXuidOff, "other_xuid");
+        writeMcSsoString(e, a.playerListAddPlatformOnlineIdOff, "other_online");
+        setVectorBounds(pkt.data(), a.playerListEntriesVecOff, e, 1, a.playerListEntryStride);
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn),
+            ports::LocalPlayerRemapStatus::NotMatched
+        );
+
+        // Local entry with valid privacy strings returns Remapped.
+        writeAt(e, a.playerListAddUuidOff, kSourceUuid);
+        writeAt(e, a.playerListAddUniqueIdOff, kSourceUniqueId);
+        writeMcSsoString(e, a.playerListAddXuidOff, "local_xuid");
+        writeMcSsoString(e, a.playerListAddPlatformOnlineIdOff, "local_online");
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn),
+            ports::LocalPlayerRemapStatus::Remapped
+        );
+        EXPECT_EQ(readAt<int64_t>(e, a.playerListAddUniqueIdOff), kTargetUniqueId);
+        EXPECT_EQ(readAt<UuidBytes>(e, a.playerListAddUuidOff), kTargetUuid);
+
+        // Missing layout or null packet returns Failed.
+        auto missingLayout                 = a;
+        missingLayout.playerListAddXuidOff = -1;
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(
+                PacketIds::PlayerList,
+                pkt.data(),
+                missingLayout,
+                kDefaultSpec,
+                &FreeTracker::freeFn
+            ),
+            ports::LocalPlayerRemapStatus::Failed
+        );
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(PacketIds::PlayerList, nullptr, a, kDefaultSpec, &FreeTracker::freeFn),
+            ports::LocalPlayerRemapStatus::Failed
+        );
+
+        // Invalid vector bounds return Failed.
+        auto const begin = reinterpret_cast<uintptr_t>(e);
+        writeAt(pkt.data(), a.playerListEntriesVecOff, std::array<uintptr_t, 3>{begin + 8, begin, begin + 8});
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn),
+            ports::LocalPlayerRemapStatus::Failed
+        );
+
+        // Corrupted privacy string fails scrubbing and preserves original local IDs.
+        setVectorBounds(pkt.data(), a.playerListEntriesVecOff, e, 1, a.playerListEntryStride);
+        writeAt(e, a.playerListAddUuidOff, kSourceUuid);
+        writeAt(e, a.playerListAddUniqueIdOff, kSourceUniqueId);
+        e[static_cast<size_t>(a.playerListAddXuidOff)] = static_cast<uint8_t>(23u << 1);
+        writeMcSsoString(e, a.playerListAddPlatformOnlineIdOff, "local_online");
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(PacketIds::PlayerList, pkt.data(), a, kDefaultSpec, &FreeTracker::freeFn),
+            ports::LocalPlayerRemapStatus::Failed
+        );
+        EXPECT_EQ(readAt<int64_t>(e, a.playerListAddUniqueIdOff), kSourceUniqueId);
+        EXPECT_EQ(readAt<UuidBytes>(e, a.playerListAddUuidOff), kSourceUuid);
+    }
+}
+
+TEST(AndroidNativePacketRemapTest, SetPlayerListSkinsTrustedInPlaceCoversLegacyAndVariantLayouts) {
+    // Legacy flat PlayerList layout: Add entries updated, null skin skipped, Remove skipped.
+    {
+        auto const                                a = makeLegacyAnchors();
+        alignas(16) std::array<uint8_t, 0x80>     pkt{};
+        alignas(16) std::array<uint8_t, 0x68 * 3> entries{};
+        alignas(16) std::array<uint8_t, 0x200>    skin0{};
+        alignas(16) std::array<uint8_t, 0x200>    skin2{};
+
+        uint8_t* const e0 = entries.data() + 0 * a.playerListEntryStride;
+        uint8_t* const e1 = entries.data() + 1 * a.playerListEntryStride;
+        uint8_t* const e2 = entries.data() + 2 * a.playerListEntryStride;
+
+        writeAt<uint8_t>(skin0.data(), a.serializedSkinTrustedOff, 1);
+        writeAt<uint8_t>(skin0.data(), a.serializedSkinPrimaryUserOff, 1);
+        writeAt<uint8_t>(skin2.data(), a.serializedSkinTrustedOff, 2);
+        writeAt<uint8_t>(skin2.data(), a.serializedSkinPrimaryUserOff, 1);
+
+        writeAt<uintptr_t>(e0, a.playerListAddSkinRefOff, reinterpret_cast<uintptr_t>(skin0.data()));
+        writeAt<uintptr_t>(e1, a.playerListAddSkinRefOff, 0);
+        writeAt<uintptr_t>(e2, a.playerListAddSkinRefOff, reinterpret_cast<uintptr_t>(skin2.data()));
+        setVectorBounds(pkt.data(), a.playerListEntriesVecOff, entries.data(), 3, a.playerListEntryStride);
+
+        // Remove action skips all entries and returns false.
+        writeAt<uint8_t>(pkt.data(), a.playerListActionOff, 1);
+        EXPECT_FALSE(setPlayerListSkinsTrustedInPlace(pkt.data(), a, true));
+        EXPECT_EQ(readAt<uint8_t>(skin0.data(), a.serializedSkinTrustedOff), 1);
+        EXPECT_EQ(readAt<uint8_t>(skin0.data(), a.serializedSkinPrimaryUserOff), 1);
+
+        // Add action trusts skin0 and clears primaryUser on both skin0 and skin2.
+        writeAt<uint8_t>(pkt.data(), a.playerListActionOff, 0);
+        EXPECT_TRUE(setPlayerListSkinsTrustedInPlace(pkt.data(), a, true));
+        EXPECT_EQ(readAt<uint8_t>(skin0.data(), a.serializedSkinTrustedOff), 2);
+        EXPECT_EQ(readAt<uint8_t>(skin0.data(), a.serializedSkinPrimaryUserOff), 0);
+        EXPECT_EQ(readAt<uint8_t>(skin2.data(), a.serializedSkinTrustedOff), 2);
+        EXPECT_EQ(readAt<uint8_t>(skin2.data(), a.serializedSkinPrimaryUserOff), 0);
+
+        // Re-running with trusted=true is idempotent and returns false.
+        EXPECT_FALSE(setPlayerListSkinsTrustedInPlace(pkt.data(), a, true));
+
+        // Setting trusted=false reverts trusted flag and second call is idempotent.
+        EXPECT_TRUE(setPlayerListSkinsTrustedInPlace(pkt.data(), a, false));
+        EXPECT_EQ(readAt<uint8_t>(skin0.data(), a.serializedSkinTrustedOff), 1);
+        EXPECT_EQ(readAt<uint8_t>(skin2.data(), a.serializedSkinTrustedOff), 1);
+        EXPECT_FALSE(setPlayerListSkinsTrustedInPlace(pkt.data(), a, false));
+    }
+
+    // Variant PlayerList layout: mixed Add/Remove and null skin pointer.
+    {
+        auto const                                a = makeVariantAnchors();
+        alignas(16) std::array<uint8_t, 0x80>     pkt{};
+        alignas(16) std::array<uint8_t, 0x88 * 3> entries{};
+        alignas(16) std::array<uint8_t, 0x200>    skinAdd{};
+        alignas(16) std::array<uint8_t, 0x200>    skinRemove{};
+
+        uint8_t* const e0 = entries.data() + 0 * a.playerListEntryStride;
+        uint8_t* const e1 = entries.data() + 1 * a.playerListEntryStride;
+        uint8_t* const e2 = entries.data() + 2 * a.playerListEntryStride;
+
+        writeAt<uint8_t>(skinAdd.data(), a.serializedSkinTrustedOff, 1);
+        writeAt<uint8_t>(skinAdd.data(), a.serializedSkinPrimaryUserOff, 1);
+        writeAt<uint8_t>(skinRemove.data(), a.serializedSkinTrustedOff, 1);
+        writeAt<uint8_t>(skinRemove.data(), a.serializedSkinPrimaryUserOff, 1);
+
+        writeAt<int32_t>(e0, a.playerListVariantTagOff, a.playerListVariantAddTag);
+        writeAt<uintptr_t>(e0, a.playerListAddSkinRefOff, reinterpret_cast<uintptr_t>(skinAdd.data()));
+        writeAt<int32_t>(e1, a.playerListVariantTagOff, a.playerListVariantAddTag);
+        writeAt<uintptr_t>(e1, a.playerListAddSkinRefOff, 0);
+        writeAt<int32_t>(e2, a.playerListVariantTagOff, a.playerListVariantRemoveTag);
+        writeAt<uintptr_t>(e2, a.playerListAddSkinRefOff, reinterpret_cast<uintptr_t>(skinRemove.data()));
+        setVectorBounds(pkt.data(), a.playerListEntriesVecOff, entries.data(), 3, a.playerListEntryStride);
+
+        EXPECT_TRUE(setPlayerListSkinsTrustedInPlace(pkt.data(), a, true));
+        EXPECT_EQ(readAt<uint8_t>(skinAdd.data(), a.serializedSkinTrustedOff), 2);
+        EXPECT_EQ(readAt<uint8_t>(skinAdd.data(), a.serializedSkinPrimaryUserOff), 0);
+        EXPECT_EQ(readAt<uint8_t>(skinRemove.data(), a.serializedSkinTrustedOff), 1);
+        EXPECT_EQ(readAt<uint8_t>(skinRemove.data(), a.serializedSkinPrimaryUserOff), 1);
+        EXPECT_FALSE(setPlayerListSkinsTrustedInPlace(pkt.data(), a, true));
+
+        // Null packet, missing anchors, and invalid vector bounds return false.
+        EXPECT_FALSE(setPlayerListSkinsTrustedInPlace(nullptr, a, true));
+        auto missingRef                    = a;
+        missingRef.playerListAddSkinRefOff = -1;
+        EXPECT_FALSE(setPlayerListSkinsTrustedInPlace(pkt.data(), missingRef, true));
+        auto missingTrusted                     = a;
+        missingTrusted.serializedSkinTrustedOff = -1;
+        EXPECT_FALSE(setPlayerListSkinsTrustedInPlace(pkt.data(), missingTrusted, true));
+        auto const begin = reinterpret_cast<uintptr_t>(entries.data());
+        writeAt(pkt.data(), a.playerListEntriesVecOff, std::array<uintptr_t, 3>{begin + 8, begin, begin + 8});
+        EXPECT_FALSE(setPlayerListSkinsTrustedInPlace(pkt.data(), a, true));
+    }
 }
 
 } // namespace

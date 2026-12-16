@@ -14,14 +14,19 @@ public:
                               parseAddPlayerHeader(std::string_view payload) const noexcept override;
     [[nodiscard]] std::string encodeMinimalAddPlayer(ports::MinimalAddPlayerSpec const& spec) const override;
     [[nodiscard]] std::vector<ports::PlayerListEntrySummary>
-                                             parsePlayerListEntries(std::string_view payload) const noexcept override;
-    [[nodiscard]] std::optional<std::string> remapLocalPlayerPacket(
+    parsePlayerListEntries(std::string_view payload) const noexcept override;
+    [[nodiscard]] ports::LocalPlayerRemapResult remapLocalPlayerPacket(
         uint16_t                           packetId,
         std::string_view                   payload,
         ports::LocalPlayerRemapSpec const& spec,
         std::optional<uint32_t>            serializationMode = std::nullopt
     ) const override;
     [[nodiscard]] std::optional<std::string> setPlayerSkinTrusted(
+        std::string_view        payload,
+        bool                    trusted,
+        std::optional<uint32_t> serializationMode = std::nullopt
+    ) const override;
+    [[nodiscard]] std::optional<std::string> setPlayerListSkinsTrusted(
         std::string_view        payload,
         bool                    trusted,
         std::optional<uint32_t> serializationMode = std::nullopt
@@ -51,17 +56,15 @@ public:
     [[nodiscard]] std::optional<ports::LevelEventPacketView>
     parseLevelEvent(std::string_view payload) const noexcept override;
     [[nodiscard]] std::optional<ports::GameRulesChangedPacketView>
-    parseGameRulesChanged(std::string_view payload) const noexcept override;
+                              parseGameRulesChanged(std::string_view payload) const noexcept override;
     [[nodiscard]] std::string encodeGameRulesChanged(std::span<ports::GameRuleEntry const> rules) const override;
     [[nodiscard]] std::optional<ports::AddActorHeader>
-    parseAddActorHeader(std::string_view payload) const noexcept override;
-    [[nodiscard]] std::optional<int64_t>
-    parseRemoveActorUniqueId(std::string_view payload) const noexcept override;
+                                         parseAddActorHeader(std::string_view payload) const noexcept override;
+    [[nodiscard]] std::optional<int64_t> parseRemoveActorUniqueId(std::string_view payload) const noexcept override;
     [[nodiscard]] std::optional<ports::SetDisplayObjectiveHeader>
     parseSetDisplayObjectiveHeader(std::string_view payload) const noexcept override;
-    [[nodiscard]] std::optional<std::string>
-    parseRemoveObjectiveName(std::string_view payload) const noexcept override;
-    [[nodiscard]] std::string encodeRemoveObjective(std::string_view objectiveName) const override;
+    [[nodiscard]] std::optional<std::string> parseRemoveObjectiveName(std::string_view payload) const noexcept override;
+    [[nodiscard]] std::string                encodeRemoveObjective(std::string_view objectiveName) const override;
     [[nodiscard]] std::optional<ports::ContainerOpenHeader>
     parseContainerOpenHeader(std::string_view payload) const noexcept override;
     [[nodiscard]] std::optional<ports::ContainerCloseHeader>

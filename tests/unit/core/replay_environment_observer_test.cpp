@@ -49,8 +49,10 @@ public:
     parseStartGameIdentity(std::string_view payload) const noexcept override {
         return inner.parseStartGameIdentity(payload);
     }
-    [[nodiscard]] bool
-    parseStartGameEnvironment(std::string_view payload, ports::StartGameEnvironmentValues& out) const noexcept override {
+    [[nodiscard]] bool parseStartGameEnvironment(
+        std::string_view                   payload,
+        ports::StartGameEnvironmentValues& out
+    ) const noexcept override {
         return inner.parseStartGameEnvironment(payload, out);
     }
     [[nodiscard]] std::optional<ports::AddPlayerHeader>
@@ -64,7 +66,7 @@ public:
     parsePlayerListEntries(std::string_view payload) const noexcept override {
         return inner.parsePlayerListEntries(payload);
     }
-    [[nodiscard]] std::optional<std::string> remapLocalPlayerPacket(
+    [[nodiscard]] ports::LocalPlayerRemapResult remapLocalPlayerPacket(
         uint16_t                           packetId,
         std::string_view                   payload,
         ports::LocalPlayerRemapSpec const& spec,
@@ -78,6 +80,13 @@ public:
         std::optional<uint32_t> serializationMode = std::nullopt
     ) const override {
         return inner.setPlayerSkinTrusted(payload, trusted, serializationMode);
+    }
+    [[nodiscard]] std::optional<std::string> setPlayerListSkinsTrusted(
+        std::string_view        payload,
+        bool                    trusted,
+        std::optional<uint32_t> serializationMode = std::nullopt
+    ) const override {
+        return inner.setPlayerListSkinsTrusted(payload, trusted, serializationMode);
     }
     [[nodiscard]] std::string encodeMovePlayer(ports::MovePlayerSpec const& spec) const override {
         return inner.encodeMovePlayer(spec);
@@ -104,7 +113,14 @@ public:
         std::size_t* outAllAirCount  = nullptr
     ) const override {
         return inner.encodeSubChunkResponsePacket(
-            dimension, centerX, centerY, centerZ, offsets, index, outMatchedCount, outAllAirCount
+            dimension,
+            centerX,
+            centerY,
+            centerZ,
+            offsets,
+            index,
+            outMatchedCount,
+            outAllAirCount
         );
     }
     [[nodiscard]] ports::EncodedPersistentChunkPackets
@@ -116,18 +132,25 @@ public:
         return inner.extractPacketDimension(packetId, payload);
     }
     [[nodiscard]] std::optional<ports::SetTimePacketView>
-    parseSetTime(std::string_view payload) const noexcept override { return inner.parseSetTime(payload); }
+    parseSetTime(std::string_view payload) const noexcept override {
+        return inner.parseSetTime(payload);
+    }
     [[nodiscard]] std::optional<ports::LevelEventPacketView>
-    parseLevelEvent(std::string_view payload) const noexcept override { return inner.parseLevelEvent(payload); }
+    parseLevelEvent(std::string_view payload) const noexcept override {
+        return inner.parseLevelEvent(payload);
+    }
     [[nodiscard]] std::optional<ports::GameRulesChangedPacketView>
     parseGameRulesChanged(std::string_view payload) const noexcept override {
         return inner.parseGameRulesChanged(payload);
     }
-    [[nodiscard]] std::string encodeGameRulesChanged(std::span<ports::GameRuleEntry const>) const override { return {}; }
+    [[nodiscard]] std::string encodeGameRulesChanged(std::span<ports::GameRuleEntry const>) const override {
+        return {};
+    }
     [[nodiscard]] std::optional<ports::AddActorHeader>
-    parseAddActorHeader(std::string_view payload) const noexcept override { return inner.parseAddActorHeader(payload); }
-    [[nodiscard]] std::optional<int64_t>
-    parseRemoveActorUniqueId(std::string_view payload) const noexcept override {
+    parseAddActorHeader(std::string_view payload) const noexcept override {
+        return inner.parseAddActorHeader(payload);
+    }
+    [[nodiscard]] std::optional<int64_t> parseRemoveActorUniqueId(std::string_view payload) const noexcept override {
         return inner.parseRemoveActorUniqueId(payload);
     }
     [[nodiscard]] std::optional<ports::SetDisplayObjectiveHeader>
@@ -238,8 +261,8 @@ TEST(ReplayEnvironmentObserverTest, UnrelatedLevelEventForwardsUnchanged) {
 }
 
 TEST(ReplayEnvironmentObserverTest, FiltersCycleRulesAndKeepsOthers) {
-    ReplayEnvironmentState     state;
-    ReplayEnvironmentObserver  observer(state);
+    ReplayEnvironmentState            state;
+    ReplayEnvironmentObserver         observer(state);
     std::vector<ports::GameRuleEntry> rules{
         boolRule("doDaylightCycle", false),
         intRule("randomtickspeed", 3u),

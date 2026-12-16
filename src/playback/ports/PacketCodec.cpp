@@ -1,5 +1,7 @@
 #include "playback/ports/PacketCodec.h"
 
+#include "playback/core/recording/LocalPlayerRemap.h"
+
 #include <atomic>
 
 namespace playback::ports {
@@ -27,17 +29,25 @@ public:
         return {};
     }
 
-    [[nodiscard]] std::optional<std::string> remapLocalPlayerPacket(
-        uint16_t,
+    [[nodiscard]] LocalPlayerRemapResult remapLocalPlayerPacket(
+        uint16_t packetId,
         std::string_view,
-        LocalPlayerRemapSpec const&,
+        LocalPlayerRemapSpec const& spec,
         std::optional<uint32_t>
     ) const override {
-        return std::nullopt;
+        if (core::recording::canRemapLocalPlayerPacket(packetId, spec)) {
+            return {LocalPlayerRemapStatus::Failed, {}};
+        }
+        return {LocalPlayerRemapStatus::NotMatched, {}};
     }
 
     [[nodiscard]] std::optional<std::string>
     setPlayerSkinTrusted(std::string_view, bool, std::optional<uint32_t>) const override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<std::string>
+    setPlayerListSkinsTrusted(std::string_view, bool, std::optional<uint32_t>) const override {
         return std::nullopt;
     }
 
@@ -134,8 +144,7 @@ public:
         return std::nullopt;
     }
 
-    [[nodiscard]] std::optional<ChangeDimensionTarget>
-    parseChangeDimension(std::string_view) const noexcept override {
+    [[nodiscard]] std::optional<ChangeDimensionTarget> parseChangeDimension(std::string_view) const noexcept override {
         return std::nullopt;
     }
 };

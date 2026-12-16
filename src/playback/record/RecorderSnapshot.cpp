@@ -1,6 +1,7 @@
 #include "RecorderInternal.h"
 
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/game/compat/DimensionCompat.h"
@@ -270,31 +271,6 @@ void Recorder::resetChunkSnapshot() {
     mSnapshotCamera.reset();
     mSnapshotDimension.reset();
     mSnapshotFailure.clear();
-}
-
-Recorder::SnapshotCaptureResult Recorder::captureChunkSnapshot(
-    std::chrono::steady_clock::duration& barrierWait,
-    std::chrono::milliseconds            barrierTimeout
-) {
-    resetChunkSnapshot();
-
-    SnapshotColumnsJob job;
-    auto const         prepared = prepareSnapshotColumns(
-        job,
-        barrierWait,
-        barrierTimeout,
-        &mSnapshotColumnCache,
-        mSnapshotColumnCacheDimension,
-        &mSnapshotCarriedDirtyColumns
-    );
-    if (prepared != SnapshotCaptureResult::Success) {
-        restoreSnapshotDirtyColumns(job);
-        return prepared;
-    }
-    runSnapshotColumns(job);
-    auto const finished = finishSnapshotColumns(job);
-    if (finished != SnapshotCaptureResult::Success) restoreSnapshotDirtyColumns(job);
-    return finished;
 }
 
 void Recorder::restoreSnapshotDirtyColumns(SnapshotColumnsJob& job) {
@@ -954,8 +930,7 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
             return true;
         });
 
-        auto const                              playerUniqueId = finalPlayer->getOrCreateUniqueID();
-        auto const                              playerUuid     = finalPlayer->getUuid().asString();
+        auto const                              playerUuid = finalPlayer->getUuid().asString();
         std::vector<PlayerListEntry>            identity;
         std::unordered_map<std::string, size_t> identityIndex;
         auto const                              hasUsableSkin = [](SerializedSkinRef const& skin) {
@@ -984,13 +959,6 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
                     }
                 }
             }
-            auto const entryId = entry.mId->rawID;
-            if (entry.mUUID->asString() == playerUuid || (entryId != 0 && entryId == playerUniqueId.rawID)) {
-                entry.mId   = *mRecordedLocalPlayerId;
-                entry.mUUID = *mRecordedLocalPlayerUuid;
-                entry.mXUID->clear();
-                entry.mPlatformOnlineId->clear();
-            }
             auto const key = entry.mUUID->asString();
             if (key.empty()) return;
             auto const found = identityIndex.find(key);
@@ -1009,6 +977,44 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
         for (auto const& listed : level.getPlayerList()) upsertIdentity(PlayerListEntry(listed.second));
         upsertIdentity(PlayerListEntry(*finalPlayer));
         for (auto const* player : spawnPlayers) upsertIdentity(PlayerListEntry(*player));
+
+        ports::LocalPlayerRemapSpec const snapshotRemapSpec{
+            .sourceUniqueId  = finalPlayer->getOrCreateUniqueID().rawID,
+            .sourceRuntimeId = finalPlayer->getRuntimeID().rawID,
+            .sourceUuid      = std::bit_cast<std::array<uint8_t, 16>>(finalPlayer->getUuid()),
+            .targetUniqueId  = mRecordedLocalPlayerId->rawID,
+            .targetRuntimeId = mRecordedLocalPlayerRuntimeId->rawID,
+            .targetUuid      = std::bit_cast<std::array<uint8_t, 16>>(*mRecordedLocalPlayerUuid),
+        };
+        auto appendRemappedEntityPacket = [this, &entityPackets, &snapshotRemapSpec](Packet const& packet) -> bool {
+            BinaryStream stream;
+            packet.write(stream);
+            auto const packetId = static_cast<uint16_t>(packet.getId());
+            if (core::recording::canRemapLocalPlayerPacket(packetId, snapshotRemapSpec)) {
+                std::optional<uint32_t> mode;
+                if constexpr (requires { packet.getSerializationMode(); }) {
+                    mode = static_cast<uint32_t>(packet.getSerializationMode());
+                }
+                auto remap =
+                    ports::packetCodec().remapLocalPlayerPacket(packetId, stream.mBuffer, snapshotRemapSpec, mode);
+                if (remap.remapped()) {
+                    entityPackets.push_back({static_cast<int32_t>(packetId), std::move(remap.payload)});
+                    return true;
+                }
+                if (remap.failed()) {
+                    detail::getRecorderLogger()
+                        .warn("Unable to remap snapshot entity packet {} (id={})", packet.getName(), packetId);
+                    auto const* descriptor = core::recording::findLocalPlayerRemapDescriptor(packetId);
+                    if (descriptor && descriptor->scrubsPrivacyStrings) {
+                        mSnapshotFailure = "Unable to remap privacy-sensitive snapshot packet";
+                        return false;
+                    }
+                    return true;
+                }
+            }
+            entityPackets.push_back({static_cast<int32_t>(packetId), std::move(stream.mBuffer)});
+            return true;
+        };
 
         if (!identity.empty()) {
             auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::PlayerList);
@@ -1031,7 +1037,7 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
 #else
             for (auto& entry : identity) playerListPacket.mEntries->emplace_back(std::move(entry));
 #endif
-            appendEntityPacket(playerListPacket);
+            if (!appendRemappedEntityPacket(playerListPacket)) return SnapshotCaptureResult::Failed;
         }
 
         auto appendActorState = [&](Actor const& actor, ActorRuntimeID runtimeId) {
@@ -1064,40 +1070,21 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
             return true;
         };
 
-        ports::LocalPlayerRemapSpec const snapshotRemapSpec{
-            .sourceUniqueId  = finalPlayer->getOrCreateUniqueID().rawID,
-            .sourceRuntimeId = finalPlayer->getRuntimeID().rawID,
-            .sourceUuid      = std::bit_cast<std::array<uint8_t, 16>>(finalPlayer->getUuid()),
-            .targetUniqueId  = mRecordedLocalPlayerId->rawID,
-            .targetRuntimeId = mRecordedLocalPlayerRuntimeId->rawID,
-            .targetUuid      = std::bit_cast<std::array<uint8_t, 16>>(*mRecordedLocalPlayerUuid),
-        };
-        auto appendRemappedEntityPacket = [&entityPackets, &snapshotRemapSpec](Packet const& packet) {
-            BinaryStream stream;
-            packet.write(stream);
-            auto const packetId = static_cast<uint16_t>(packet.getId());
-            if (auto remapped =
-                    ports::packetCodec().remapLocalPlayerPacket(packetId, stream.mBuffer, snapshotRemapSpec)) {
-                entityPackets.push_back({static_cast<int32_t>(packetId), std::move(*remapped)});
-            } else {
-                entityPackets.push_back({static_cast<int32_t>(packetId), std::move(stream.mBuffer)});
-            }
-        };
-
         // The recorded local player is required snapshot state, independent of the transient runtime actor list.
         auto recordedPlayer             = createSnapshotAddPlayerPacket(*finalPlayer);
         recordedPlayer->mPlayerGameType = finalPlayer->getPlayerGameType();
         BinaryStream recordedPlayerStream;
         recordedPlayer->write(recordedPlayerStream);
-        if (auto remapped = ports::packetCodec().remapLocalPlayerPacket(
-                core::protocol::PacketIds::AddPlayer,
-                recordedPlayerStream.mBuffer,
-                snapshotRemapSpec
-            )) {
-            mSnapshotLocalPlayerPayload = std::move(*remapped);
-        } else {
-            mSnapshotLocalPlayerPayload = std::move(recordedPlayerStream.mBuffer);
+        auto localPlayerRemap = ports::packetCodec().remapLocalPlayerPacket(
+            core::protocol::PacketIds::AddPlayer,
+            recordedPlayerStream.mBuffer,
+            snapshotRemapSpec
+        );
+        if (!localPlayerRemap.remapped()) {
+            mSnapshotFailure = "Unable to remap recorded local player snapshot packet";
+            return SnapshotCaptureResult::Failed;
         }
+        mSnapshotLocalPlayerPayload = std::move(localPlayerRemap.payload);
         if (!appendActorState(*finalPlayer, *mRecordedLocalPlayerRuntimeId)) {
             return SnapshotCaptureResult::Failed;
         }
@@ -1139,7 +1126,7 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
             detail::syncAddActorPacketTransform(*packet, *actor);
             serializedActorIds.insert(actor->getOrCreateUniqueID().rawID);
             if (game::compat::isActorRiding(*actor)) ridingActors.push_back(actor);
-            appendRemappedEntityPacket(*packet);
+            if (!appendRemappedEntityPacket(*packet)) return SnapshotCaptureResult::Failed;
             if (!appendActorState(*actor, actor->getRuntimeID())) return SnapshotCaptureResult::Failed;
         }
         for (auto* player : spawnPlayers) {
@@ -1148,7 +1135,7 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
             serializedPlayers.insert(playerId);
             serializedActorIds.insert(playerId);
             if (game::compat::isActorRiding(*player)) ridingActors.push_back(player);
-            appendEntityPacket(*packet);
+            if (!appendRemappedEntityPacket(*packet)) return SnapshotCaptureResult::Failed;
             if (!appendActorState(*player, player->getRuntimeID())) return SnapshotCaptureResult::Failed;
         }
         for (auto const* rider : ridingActors) {
@@ -1168,7 +1155,7 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
             link.mImmediate              = true;
             link.mPassengerInitiated     = false;
             link.mVehicleAngularVelocity = 0.0f;
-            appendRemappedEntityPacket(*linkPacket);
+            if (!appendRemappedEntityPacket(*linkPacket)) return SnapshotCaptureResult::Failed;
         }
         detail::getRecorderLogger().debug(
             "replay snapshot players runtime={} listed={} serialized={} deadSkipped={} identity={}",
@@ -1201,7 +1188,6 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
             displayedObjectives.emplace(&objective);
         }
 
-        auto const localPlayerId = finalPlayer->getOrCreateUniqueID();
         for (auto const* objective : displayedObjectives) {
             for (auto const& [scoreboardId, score] : *objective->mScores) {
 #if __has_include("mc/network/packet/SetScorePacketPayload.h")
@@ -1211,17 +1197,8 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
                     std::visit(
                         [&](auto& entry) {
                             using Entry = std::decay_t<decltype(entry)>;
-                            if constexpr (std::is_same_v<Entry, RemoveScore>) {
-                                return;
-                            } else {
+                            if constexpr (!std::is_same_v<Entry, RemoveScore>) {
                                 entry.mScoreValue = score;
-                                if constexpr (std::is_same_v<Entry, ChangePlayerScore>) {
-                                    if (entry.mPlayerId->mActorUniqueId == localPlayerId.rawID) {
-                                        entry.mPlayerId->mActorUniqueId = mRecordedLocalPlayerId->rawID;
-                                    }
-                                } else if constexpr (std::is_same_v<Entry, ChangeEntityScore>) {
-                                    if (entry.mEntityId == localPlayerId) entry.mEntityId = *mRecordedLocalPlayerId;
-                                }
                             }
                         },
                         info
@@ -1231,13 +1208,9 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
                 SetScorePacket packet(ScorePacketType::Change, scoreboardId, *objective);
                 for (auto& info : *packet.mScoreInfo) {
                     info.mScoreValue = score;
-                    if (info.mPlayerId->mActorUniqueId == localPlayerId.rawID) {
-                        info.mPlayerId->mActorUniqueId = mRecordedLocalPlayerId->rawID;
-                    }
-                    if (info.mEntityId == localPlayerId) info.mEntityId = *mRecordedLocalPlayerId;
                 }
 #endif
-                appendEntityPacket(packet);
+                if (!appendRemappedEntityPacket(packet)) return SnapshotCaptureResult::Failed;
             }
         }
     } catch (std::exception const& exception) {

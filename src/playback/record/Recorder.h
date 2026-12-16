@@ -231,14 +231,14 @@ private:
     std::unordered_map<int32_t, std::unordered_set<ChunkPos>> mPendingPortableChunks;
     std::mutex                                                mPendingPortableChunksMutex;
     core::recording::EntityMovementTracker                    mEntityMovementTracker;
-    std::optional<ActorUniqueID>                           mRecordedLocalPlayerId;
-    std::optional<ActorRuntimeID>                          mRecordedLocalPlayerRuntimeId;
-    std::optional<mce::UUID>                               mRecordedLocalPlayerUuid;
-    std::optional<std::string>                             mLastLocalPlayerDataPacket;
-    std::string                                            mLocalPlayerDataScratch;
-    std::optional<PlaybackSetEquipmentPacket>              mLastLocalPlayerEquipmentPacket;
-    std::optional<int>                                     mLastLocalPlayerSwingTime;
-    bool                                                   mLocalFormOpen{};
+    std::optional<ActorUniqueID>                              mRecordedLocalPlayerId;
+    std::optional<ActorRuntimeID>                             mRecordedLocalPlayerRuntimeId;
+    std::optional<mce::UUID>                                  mRecordedLocalPlayerUuid;
+    std::optional<std::string>                                mLastLocalPlayerDataPacket;
+    std::string                                               mLocalPlayerDataScratch;
+    std::optional<PlaybackSetEquipmentPacket>                 mLastLocalPlayerEquipmentPacket;
+    std::optional<int>                                        mLastLocalPlayerSwingTime;
+    bool                                                      mLocalFormOpen{};
     // Inventory slots 0-35, armor, offhand, attributes and the selected slot. Must stay >= Recorder.cpp HudCacheSize.
     std::array<std::optional<std::string>, 48> mLastLocalHudPackets;
     // Last item written for inventory slots 0-35, armor and the offhand. Unchanged slots skip serialization.
@@ -278,9 +278,6 @@ private:
     }
 
     void resetBackendCaches(bool startingNewRecording);
-
-    [[nodiscard]] SnapshotCaptureResult
-    captureChunkSnapshot(std::chrono::steady_clock::duration& barrierWait, std::chrono::milliseconds barrierTimeout);
 
     // Walks the loaded columns under the mutation barrier. Cached entries are copied when their dimension matches.
     [[nodiscard]] SnapshotCaptureResult prepareSnapshotColumns(

@@ -32,7 +32,7 @@ public:
     [[nodiscard]] virtual std::vector<PlayerListEntrySummary>
     parsePlayerListEntries(std::string_view payload) const noexcept = 0;
 
-    [[nodiscard]] virtual std::optional<std::string> remapLocalPlayerPacket(
+    [[nodiscard]] virtual LocalPlayerRemapResult remapLocalPlayerPacket(
         uint16_t                    packetId,
         std::string_view            payload,
         LocalPlayerRemapSpec const& spec,
@@ -40,6 +40,12 @@ public:
     ) const = 0;
 
     [[nodiscard]] virtual std::optional<std::string> setPlayerSkinTrusted(
+        std::string_view        payload,
+        bool                    trusted,
+        std::optional<uint32_t> serializationMode = std::nullopt
+    ) const = 0;
+
+    [[nodiscard]] virtual std::optional<std::string> setPlayerListSkinsTrusted(
         std::string_view        payload,
         bool                    trusted,
         std::optional<uint32_t> serializationMode = std::nullopt
@@ -72,8 +78,7 @@ public:
     [[nodiscard]] virtual std::optional<int32_t>
     extractPacketDimension(uint16_t packetId, std::string_view payload) const noexcept = 0;
 
-    [[nodiscard]] virtual std::optional<SetTimePacketView>
-    parseSetTime(std::string_view payload) const noexcept = 0;
+    [[nodiscard]] virtual std::optional<SetTimePacketView> parseSetTime(std::string_view payload) const noexcept = 0;
 
     [[nodiscard]] virtual std::optional<LevelEventPacketView>
     parseLevelEvent(std::string_view payload) const noexcept = 0;
@@ -86,8 +91,7 @@ public:
     [[nodiscard]] virtual std::optional<AddActorHeader>
     parseAddActorHeader(std::string_view payload) const noexcept = 0;
 
-    [[nodiscard]] virtual std::optional<int64_t>
-    parseRemoveActorUniqueId(std::string_view payload) const noexcept = 0;
+    [[nodiscard]] virtual std::optional<int64_t> parseRemoveActorUniqueId(std::string_view payload) const noexcept = 0;
 
     [[nodiscard]] virtual std::optional<SetDisplayObjectiveHeader>
     parseSetDisplayObjectiveHeader(std::string_view payload) const noexcept = 0;

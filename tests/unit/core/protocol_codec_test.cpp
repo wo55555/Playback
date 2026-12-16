@@ -351,7 +351,7 @@ TEST(PacketCodecTest, Encodes12660MinimalAddPlayerWithZeroPropertyBlock) {
 }
 
 TEST(PacketCodecTest, ParsesAndRemapsPlayerListAddEntries) {
-    auto const& codec = ports::packetCodec();
+    auto const&       codec = ports::packetCodec();
     std::string const skinTail{"\xde\xad\xbe\xef\x00\x01\x02\x03trailing_skin_blob", 26};
 
     auto verifyPlayerListAddAndRemap = [&](bool cerealFormat, uint32_t count) {
@@ -383,15 +383,17 @@ TEST(PacketCodecTest, ParsesAndRemapsPlayerListAddEntries) {
             .targetUuid     = kSyntheticRecordedPlayerUuid,
         };
         auto const remapped = codec.remapLocalPlayerPacket(PacketIds::PlayerList, plBuf.view(), matchSpec);
-        ASSERT_TRUE(remapped.has_value());
-        auto const remappedEntries = codec.parsePlayerListEntries(*remapped);
+        ASSERT_EQ(remapped.status, ports::LocalPlayerRemapStatus::Remapped);
+        ASSERT_TRUE(remapped.remapped());
+        EXPECT_FALSE(remapped.failed());
+        auto const remappedEntries = codec.parsePlayerListEntries(remapped.payload);
         ASSERT_EQ(remappedEntries.size(), 1u);
         EXPECT_FALSE(remappedEntries[0].isRemove);
         EXPECT_TRUE(remappedEntries[0].uuid == kSyntheticRecordedPlayerUuid);
         EXPECT_EQ(remappedEntries[0].uniqueId, kRecordedPlayerUniqueId);
         EXPECT_EQ(remappedEntries[0].name, "Alice");
 
-        std::string_view const remappedSv(*remapped);
+        std::string_view const remappedSv(remapped.payload);
         ASSERT_GE(remappedSv.size(), skinTail.size());
         EXPECT_EQ(remappedSv.substr(remappedSv.size() - skinTail.size()), skinTail);
 
@@ -400,13 +402,19 @@ TEST(PacketCodecTest, ParsesAndRemapsPlayerListAddEntries) {
             .targetUniqueId = kRecordedPlayerUniqueId,
             .targetUuid     = kSyntheticRecordedPlayerUuid,
         };
-        EXPECT_FALSE(codec.remapLocalPlayerPacket(PacketIds::PlayerList, plBuf.view(), mismatchSpec).has_value());
+        auto const mismatched = codec.remapLocalPlayerPacket(PacketIds::PlayerList, plBuf.view(), mismatchSpec);
+        EXPECT_EQ(mismatched.status, ports::LocalPlayerRemapStatus::NotMatched);
+        EXPECT_FALSE(mismatched.remapped());
+        EXPECT_FALSE(mismatched.failed());
 
         ports::LocalPlayerRemapSpec const emptySourceSpec{
             .targetUniqueId = kRecordedPlayerUniqueId,
             .targetUuid     = kSyntheticRecordedPlayerUuid,
         };
-        EXPECT_FALSE(codec.remapLocalPlayerPacket(PacketIds::PlayerList, plBuf.view(), emptySourceSpec).has_value());
+        auto const emptySource = codec.remapLocalPlayerPacket(PacketIds::PlayerList, plBuf.view(), emptySourceSpec);
+        EXPECT_EQ(emptySource.status, ports::LocalPlayerRemapStatus::NotMatched);
+        EXPECT_FALSE(emptySource.remapped());
+        EXPECT_FALSE(emptySource.failed());
     };
 
     verifyPlayerListAddAndRemap(true, 1u);
@@ -429,26 +437,28 @@ TEST(PacketCodecTest, RemapsLocalPlayerPacketsAndTogglesPlayerSkinTrusted) {
         .targetUuid = kSyntheticRecordedPlayerUuid,
     };
     auto const remappedSkin = codec.remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), uuidSpec);
-    ASSERT_TRUE(remappedSkin.has_value());
-    ASSERT_EQ(remappedSkin->size(), skinBuf.view().size());
+    ASSERT_EQ(remappedSkin.status, ports::LocalPlayerRemapStatus::Remapped);
+    ASSERT_EQ(remappedSkin.payload.size(), skinBuf.view().size());
     EXPECT_EQ(
-        std::string_view(*remappedSkin).substr(0, 16),
+        std::string_view(remappedSkin.payload).substr(0, 16),
         std::string_view(reinterpret_cast<char const*>(kSyntheticRecordedPlayerUuid.data()), 16)
     );
-    EXPECT_EQ((*remappedSkin)[16], '\0');
-    EXPECT_EQ(std::string_view(*remappedSkin).substr(17), tail);
+    EXPECT_EQ(remappedSkin.payload[16], '\0');
+    EXPECT_EQ(std::string_view(remappedSkin.payload).substr(17), tail);
 
     ports::LocalPlayerRemapSpec const uniqueOnlySpec{
         .sourceUniqueId = int64_t{1001},
         .targetUniqueId = kRecordedPlayerUniqueId,
     };
-    EXPECT_FALSE(codec.remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), uniqueOnlySpec).has_value());
+    auto const skinNoSource = codec.remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), uniqueOnlySpec);
+    EXPECT_EQ(skinNoSource.status, ports::LocalPlayerRemapStatus::NotMatched);
 
     ports::LocalPlayerRemapSpec const mismatchUuidSpec{
         .sourceUuid = kSyntheticRecordedPlayerUuid,
         .targetUuid = kAliceUuid,
     };
-    EXPECT_FALSE(codec.remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), mismatchUuidSpec).has_value());
+    auto const skinMismatch = codec.remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), mismatchUuidSpec);
+    EXPECT_EQ(skinMismatch.status, ports::LocalPlayerRemapStatus::NotMatched);
 
     // setPlayerSkinTrusted toggles flag and returns nullopt when already matching or too short.
     EXPECT_FALSE(codec.setPlayerSkinTrusted(skinBuf.view(), false).has_value());
@@ -468,11 +478,12 @@ TEST(PacketCodecTest, RemapsLocalPlayerPacketsAndTogglesPlayerSkinTrusted) {
     removeBuf.writeVarInt64(1001);
     removeBuf.write(tail.data(), tail.size());
     auto const remappedRemove = codec.remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), uniqueOnlySpec);
-    ASSERT_TRUE(remappedRemove.has_value());
-    ByteBuffer checkRemove(*remappedRemove);
+    ASSERT_EQ(remappedRemove.status, ports::LocalPlayerRemapStatus::Remapped);
+    ByteBuffer checkRemove(remappedRemove.payload);
     EXPECT_EQ(checkRemove.getVarInt64().value(), kRecordedPlayerUniqueId);
-    EXPECT_EQ(remappedRemove->substr(checkRemove.mReadPointer), tail);
-    EXPECT_FALSE(codec.remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), uuidSpec).has_value());
+    EXPECT_EQ(remappedRemove.payload.substr(checkRemove.mReadPointer), tail);
+    auto const removeMismatch = codec.remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), uuidSpec);
+    EXPECT_EQ(removeMismatch.status, ports::LocalPlayerRemapStatus::NotMatched);
 
     // RuntimeId packet (PlayerAction): UnsignedVarInt64 + tail
     ByteBuffer actionBuf;
@@ -483,11 +494,63 @@ TEST(PacketCodecTest, RemapsLocalPlayerPacketsAndTogglesPlayerSkinTrusted) {
         .targetRuntimeId = kRecordedPlayerRuntimeId,
     };
     auto const remappedAction = codec.remapLocalPlayerPacket(PacketIds::PlayerAction, actionBuf.view(), runtimeSpec);
-    ASSERT_TRUE(remappedAction.has_value());
-    ByteBuffer checkAction(*remappedAction);
+    ASSERT_EQ(remappedAction.status, ports::LocalPlayerRemapStatus::Remapped);
+    ByteBuffer checkAction(remappedAction.payload);
     EXPECT_EQ(checkAction.getUnsignedVarInt64().value(), kRecordedPlayerRuntimeId);
-    EXPECT_EQ(remappedAction->substr(checkAction.mReadPointer), tail);
-    EXPECT_FALSE(codec.remapLocalPlayerPacket(PacketIds::PlayerAction, actionBuf.view(), uniqueOnlySpec).has_value());
+    EXPECT_EQ(remappedAction.payload.substr(checkAction.mReadPointer), tail);
+    auto const actionMismatch = codec.remapLocalPlayerPacket(PacketIds::PlayerAction, actionBuf.view(), uniqueOnlySpec);
+    EXPECT_EQ(actionMismatch.status, ports::LocalPlayerRemapStatus::NotMatched);
+
+    // Truncated or malformed payloads report Failed.
+    auto const emptyRemove = codec.remapLocalPlayerPacket(PacketIds::RemoveActor, {}, uniqueOnlySpec);
+    EXPECT_EQ(emptyRemove.status, ports::LocalPlayerRemapStatus::Failed);
+    EXPECT_TRUE(emptyRemove.failed());
+    auto const shortSkin = codec.remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view().substr(0, 16), uuidSpec);
+    EXPECT_EQ(shortSkin.status, ports::LocalPlayerRemapStatus::Failed);
+    auto const truncatedAction =
+        codec.remapLocalPlayerPacket(PacketIds::PlayerAction, std::string_view{"\x80", 1}, runtimeSpec);
+    EXPECT_EQ(truncatedAction.status, ports::LocalPlayerRemapStatus::Failed);
+    auto const badList =
+        codec.remapLocalPlayerPacket(PacketIds::PlayerList, std::string_view{"\x01\x02", 2}, uniqueOnlySpec);
+    EXPECT_EQ(badList.status, ports::LocalPlayerRemapStatus::Failed);
+
+    // SetScoreboardIdentity: Remove (action == 1) is NotMatched; invalid or empty action is Failed.
+    auto const identityRemove =
+        codec.remapLocalPlayerPacket(PacketIds::SetScoreboardIdentity, std::string_view{"\x01", 1}, uniqueOnlySpec);
+    EXPECT_EQ(identityRemove.status, ports::LocalPlayerRemapStatus::NotMatched);
+    auto const identityBad =
+        codec.remapLocalPlayerPacket(PacketIds::SetScoreboardIdentity, std::string_view{"\x02", 1}, uniqueOnlySpec);
+    EXPECT_EQ(identityBad.status, ports::LocalPlayerRemapStatus::Failed);
+    auto const identityTruncated =
+        codec.remapLocalPlayerPacket(PacketIds::SetScoreboardIdentity, std::string_view{"\x00", 1}, uniqueOnlySpec);
+    EXPECT_EQ(identityTruncated.status, ports::LocalPlayerRemapStatus::Failed);
+
+    // setPlayerListSkinsTrusted toggles trusted flag byte after entry name and is idempotent.
+    ByteBuffer plTrustBuf;
+    plTrustBuf.writeUnsignedVarInt(1u);
+    plTrustBuf.writeByte(1u);
+    plTrustBuf.writeByte(0u);
+    plTrustBuf.write(kAliceUuid.data(), kAliceUuid.size());
+    plTrustBuf.writeVarInt64(1001);
+    plTrustBuf.writeString("Alice");
+    std::size_t const trustOffset = plTrustBuf.view().size();
+    plTrustBuf.writeByte(0u);
+    plTrustBuf.write(tail.data(), tail.size());
+
+    EXPECT_FALSE(codec.setPlayerListSkinsTrusted(plTrustBuf.view(), false).has_value());
+    auto const trustedList = codec.setPlayerListSkinsTrusted(plTrustBuf.view(), true);
+    ASSERT_TRUE(trustedList.has_value());
+    EXPECT_EQ((*trustedList)[trustOffset], '\x01');
+    EXPECT_EQ(std::string_view(*trustedList).substr(trustOffset + 1u), tail);
+    EXPECT_FALSE(codec.setPlayerListSkinsTrusted(*trustedList, true).has_value());
+    auto const untrustedList = codec.setPlayerListSkinsTrusted(*trustedList, false);
+    ASSERT_TRUE(untrustedList.has_value());
+    EXPECT_EQ(*untrustedList, plTrustBuf.view());
+
+    std::string nonBoolList(plTrustBuf.view());
+    nonBoolList[trustOffset] = '\x02';
+    EXPECT_FALSE(codec.setPlayerListSkinsTrusted(nonBoolList, true).has_value());
+    EXPECT_FALSE(codec.setPlayerListSkinsTrusted(plTrustBuf.view().substr(0, trustOffset), true).has_value());
 }
 
 TEST(PacketCodecTest, ParsesCerealAndLegacyPlayerListRemoveEntries) {
@@ -775,7 +838,7 @@ TEST(PacketCodecTest, ExtractsChunkDimensionsAndRejectsInvalidPackets) {
 
 TEST(SubChunkCodecTest, LevelChunkAdaptsOnlyWhenClientBiomeUpdateLayoutChanges) {
     format::PersistentChunkColumn const
-        column{.chunkX = -65, .chunkZ = 130, .dimensionId = 2, .biomesAndBorders = std::string("a\0b", 3)};
+               column{.chunkX = -65, .chunkZ = 130, .dimensionId = 2, .biomesAndBorders = std::string("a\0b", 3)};
     auto const modern = ports::packetCodec().encodePersistentChunkPackets(column).levelChunkPayload;
     ASSERT_FALSE(modern.empty());
     auto const legacy = modern.substr(0, modern.size() - 1u);
@@ -824,8 +887,8 @@ TEST(SubChunkCodecTest, PersistentEntriesPreserveOffsetsAirAndHeightMapRows) {
                              {.offsetX = -2, .offsetY = 7, .serializedSubChunk = "m", .heightMapType = 1, .heightMapBytes = heights},
                              },
     };
-    auto const& codec   = ports::packetCodec();
-    auto const  packets = codec.encodePersistentChunkPackets(column);
+    auto const&                    codec   = ports::packetCodec();
+    auto const                     packets = codec.encodePersistentChunkPackets(column);
     std::vector<SubChunkEntryData> entries;
     ASSERT_TRUE(codec.parseSubChunkPacketEntries(packets.subChunkPayload, entries));
     ASSERT_EQ(entries.size(), 3u);
@@ -851,8 +914,8 @@ TEST(SubChunkCodecTest, PersistentEntriesPreserveOffsetsAirAndHeightMapRows) {
 }
 
 TEST(SubChunkCodecTest, ParsesSubChunkPacketEntriesAndRejectsTruncated) {
-    auto const& codec  = ports::packetCodec();
-    auto const  subPkt = buildSyntheticSubChunkPacket();
+    auto const&                    codec  = ports::packetCodec();
+    auto const                     subPkt = buildSyntheticSubChunkPacket();
     std::vector<SubChunkEntryData> indexed;
     ASSERT_TRUE(codec.parseSubChunkPacketEntries(subPkt, indexed));
     ASSERT_EQ(indexed.size(), 2u);
@@ -880,7 +943,7 @@ TEST(SubChunkCodecTest, ParsesSubChunkPacketEntriesAndRejectsTruncated) {
 }
 
 TEST(SubChunkCodecTest, DecodesCerealSubChunkRequestAndEncodesResponse) {
-    auto const& codec = ports::packetCodec();
+    auto const&                    codec = ports::packetCodec();
     std::vector<SubChunkEntryData> indexed;
     ASSERT_TRUE(codec.parseSubChunkPacketEntries(buildSyntheticSubChunkPacket(), indexed));
     ASSERT_EQ(indexed.size(), 2u);
@@ -1142,8 +1205,8 @@ TEST(SubChunkCodecTest, RejectsInvalidCerealV5SubChunkRequest) {
         SubChunkRequestOffset{.dx = 1, .dy = -1, .dz = 2}
     };
     std::string const encoded = encodeCerealV5SubChunkRequest(-1, one, -33, 4, -8);
-    auto const& codec = ports::packetCodec();
-    auto const  bytes = std::string_view(encoded);
+    auto const&       codec   = ports::packetCodec();
+    auto const        bytes   = std::string_view(encoded);
     EXPECT_FALSE(codec.decodeSubChunkRequestPacket(bytes.substr(0, bytes.size() - 1u)).has_value());
 
     std::string withTrailing = encoded;
@@ -1245,7 +1308,7 @@ TEST(PacketCodecTest, RoundTripsAndValidatesRemoveObjective) {
 }
 
 TEST(ReplayScoreboardTrackerTest, TracksScoreboardObjectivesAndBuildsRemovalPayloads) {
-    auto const& codec = ports::packetCodec();
+    auto const&                                     codec = ports::packetCodec();
     playback::core::replay::ReplayScoreboardTracker tracker;
     EXPECT_TRUE(tracker.empty());
     EXPECT_EQ(tracker.size(), 0u);

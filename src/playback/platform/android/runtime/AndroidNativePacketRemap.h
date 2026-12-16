@@ -18,7 +18,16 @@ using McFreeFn = void (*)(void*) noexcept;
     ports::LocalPlayerRemapSpec const& spec,
     McFreeFn                           freeFn
 ) noexcept;
+[[nodiscard]] ports::LocalPlayerRemapStatus remapNativePacketInPlaceStatus(
+    uint16_t                           packetId,
+    uint8_t*                           packetBase,
+    AndroidPacketAnchors const&        anchors,
+    ports::LocalPlayerRemapSpec const& spec,
+    McFreeFn                           freeFn
+) noexcept;
 [[nodiscard]] bool
 setPlayerSkinTrustedInPlace(uint8_t* packetBase, AndroidPacketAnchors const& anchors, bool trusted) noexcept;
+[[nodiscard]] bool
+setPlayerListSkinsTrustedInPlace(uint8_t* packetBase, AndroidPacketAnchors const& anchors, bool trusted) noexcept;
 
 } // namespace playback::platform::android

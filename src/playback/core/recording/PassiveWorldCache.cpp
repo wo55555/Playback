@@ -268,8 +268,13 @@ PassiveWorldSnapshot PassiveWorldCache::collectSnapshot(
     auto const appendPackets = [&](auto const& packets) {
         for (auto const& pkt : packets) {
             if (canRemapLocalPlayerPacket(pkt.packetId, spec)) {
-                if (auto remapped = ports::packetCodec().remapLocalPlayerPacket(pkt.packetId, pkt.payload, spec)) {
-                    snapshot.snapshotGamePackets.push_back({pkt.packetId, std::move(*remapped)});
+                auto remap = ports::packetCodec().remapLocalPlayerPacket(pkt.packetId, pkt.payload, spec);
+                if (remap.remapped()) {
+                    snapshot.snapshotGamePackets.push_back({pkt.packetId, std::move(remap.payload)});
+                    continue;
+                }
+                if (remap.failed()) {
+                    // Skip packets that failed remapping so unredacted identity data is not written.
                     continue;
                 }
             }

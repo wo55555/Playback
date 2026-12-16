@@ -91,6 +91,7 @@ struct FirstAdd {
     uint32_t                      count{};
     std::size_t                   uuidStart{};
     std::size_t                   idEnd{};
+    std::size_t                   nameEnd{};
     ports::PlayerListEntrySummary entry;
 };
 
@@ -114,6 +115,7 @@ std::optional<FirstAdd> firstAdd(std::string_view payload) {
     auto const id = buf.getVarInt64();
     add.idEnd     = buf.mReadPointer;
     auto name     = buf.getString(256);
+    add.nameEnd   = buf.mReadPointer;
     if (!id || !name) return std::nullopt;
     add.entry.uniqueId = id.value();
     add.entry.name     = std::move(name.value());
@@ -427,7 +429,9 @@ struct RemapWire {
             });
         case Wire::Identity: {
             auto const action = in.getByte();
-            return action && action.value() == 0 && repeated([&] { return in.getVarInt64() && unique(); });
+            if (!action) return false;
+            if (action.value() == 1) return true;
+            return action.value() == 0 && repeated([&] { return in.getVarInt64() && unique(); });
         }
         case Wire::Emote:
             return runtime(true);
@@ -443,47 +447,56 @@ struct RemapWire {
 };
 } // namespace
 
-std::optional<std::string> FakePacketCodec::remapLocalPlayerPacket(
+ports::LocalPlayerRemapResult FakePacketCodec::remapLocalPlayerPacket(
     uint16_t                           packetId,
     std::string_view                   payload,
     ports::LocalPlayerRemapSpec const& spec,
     std::optional<uint32_t>            serializationMode
 ) const {
     (void)serializationMode;
-    if (!core::recording::canRemapLocalPlayerPacket(packetId, spec) || payload.empty()) return std::nullopt;
+    using ports::LocalPlayerRemapStatus;
+    if (!core::recording::canRemapLocalPlayerPacket(packetId, spec)) {
+        return {LocalPlayerRemapStatus::NotMatched, {}};
+    }
+    if (payload.empty()) {
+        return {LocalPlayerRemapStatus::Failed, {}};
+    }
     auto const* desc = core::recording::findLocalPlayerRemapDescriptor(packetId);
     auto const  wire = kDispatch[desc - core::recording::kLocalPlayerRemapPackets.data()].wire;
+
+    if (wire == Wire::Skin) {
+        if (payload.size() < 17) return {LocalPlayerRemapStatus::Failed, {}};
+        Uuid uuid{};
+        std::memcpy(uuid.data(), payload.data(), uuid.size());
+        if (!core::recording::remapUuidIfMatches(uuid, spec)) return {LocalPlayerRemapStatus::NotMatched, {}};
+        std::string out(payload);
+        std::memcpy(out.data(), uuid.data(), uuid.size());
+        return {LocalPlayerRemapStatus::Remapped, std::move(out)};
+    }
 
     RemapWire  rewrite{ByteBuffer(payload), spec};
     bool const decoded = rewrite.decode(wire);
     // Older fixtures expose only the first Add header, even when the count exceeds one.
     if (wire == Wire::List && (!decoded || payload.front() == 0 || payload.starts_with("\x01\x01"))) {
         auto const add = firstAdd(payload);
-        if (!add
-            || !core::recording::matchesLocalPlayerIdentity(add->entry.uniqueId, std::nullopt, add->entry.uuid, spec)) {
-            return std::nullopt;
+        if (!add) {
+            return {decoded ? LocalPlayerRemapStatus::NotMatched : LocalPlayerRemapStatus::Failed, {}};
+        }
+        if (!core::recording::matchesLocalPlayerIdentity(add->entry.uniqueId, std::nullopt, add->entry.uuid, spec)) {
+            return {LocalPlayerRemapStatus::NotMatched, {}};
         }
         ByteBuffer buf;
         buf.write(payload.data(), add->uuidStart);
         buf.write(spec.targetUuid.data(), spec.targetUuid.size());
         buf.writeVarInt64(spec.targetUniqueId);
         buf.write(payload.data() + add->idEnd, payload.size() - add->idEnd);
-        return std::move(buf.mBuffer);
+        return {LocalPlayerRemapStatus::Remapped, std::move(buf.mBuffer)};
     }
 
-    if (wire == Wire::Skin) {
-        if (payload.size() < 17) return std::nullopt;
-        Uuid uuid{};
-        std::memcpy(uuid.data(), payload.data(), uuid.size());
-        if (!core::recording::remapUuidIfMatches(uuid, spec)) return std::nullopt;
-        std::string out(payload);
-        std::memcpy(out.data(), uuid.data(), uuid.size());
-        return out;
-    }
-
-    if (!decoded || !rewrite.copied) return std::nullopt;
+    if (!decoded) return {LocalPlayerRemapStatus::Failed, {}};
+    if (!rewrite.copied) return {LocalPlayerRemapStatus::NotMatched, {}};
     rewrite.out.write(payload.data() + rewrite.copied, payload.size() - rewrite.copied);
-    return std::move(rewrite.out.mBuffer);
+    return {LocalPlayerRemapStatus::Remapped, std::move(rewrite.out.mBuffer)};
 }
 
 std::optional<std::string> FakePacketCodec::setPlayerSkinTrusted(
@@ -497,6 +510,23 @@ std::optional<std::string> FakePacketCodec::setPlayerSkinTrusted(
     if (current == trusted) return std::nullopt;
     std::string out(payload);
     out[16] = static_cast<char>(trusted ? 1 : 0);
+    return out;
+}
+
+std::optional<std::string> FakePacketCodec::setPlayerListSkinsTrusted(
+    std::string_view        payload,
+    bool                    trusted,
+    std::optional<uint32_t> serializationMode
+) const {
+    (void)serializationMode;
+    auto const add = firstAdd(payload);
+    if (!add || add->nameEnd >= payload.size()) return std::nullopt;
+    auto const raw = static_cast<uint8_t>(payload[add->nameEnd]);
+    if (raw > 1u) return std::nullopt;
+    bool const current = raw != 0u;
+    if (current == trusted) return std::nullopt;
+    std::string out(payload);
+    out[add->nameEnd] = static_cast<char>(trusted ? 1 : 0);
     return out;
 }
 
@@ -801,10 +831,10 @@ std::optional<ports::LevelEventPacketView> FakePacketCodec::parseLevelEvent(std:
 
 namespace {
 
-constexpr uint64_t kMaxGameRuleNameLength     = 64;
-constexpr uint32_t kMaxGameRuleCount          = 256;
-constexpr uint64_t kMaxWireStringLength       = 256;
-constexpr uint64_t kMaxObjectiveStringLength  = 4096;
+constexpr uint64_t kMaxGameRuleNameLength    = 64;
+constexpr uint32_t kMaxGameRuleCount         = 256;
+constexpr uint64_t kMaxWireStringLength      = 256;
+constexpr uint64_t kMaxObjectiveStringLength = 4096;
 
 bool knownGameRuleType(uint32_t type) noexcept {
     return type == static_cast<uint32_t>(ports::GameRuleType::Invalid)
@@ -844,19 +874,19 @@ bool readGameRuleValue(ByteBuffer& buf, ports::GameRuleEntry& entry) noexcept {
 
 std::optional<ports::GameRulesChangedPacketView>
 FakePacketCodec::parseGameRulesChanged(std::string_view payload) const noexcept {
-    ByteBuffer                         buf(payload);
-    ports::GameRulesChangedPacketView  out;
-    auto const                         count = buf.getUnsignedVarInt();
+    ByteBuffer                        buf(payload);
+    ports::GameRulesChangedPacketView out;
+    auto const                        count = buf.getUnsignedVarInt();
     if (!count || count.value() > kMaxGameRuleCount) return std::nullopt;
     out.rules.reserve(count.value());
     for (uint32_t index = 0; index < count.value(); ++index) {
         ports::GameRuleEntry entry;
         auto                 name = buf.getString(kMaxGameRuleNameLength);
         if (!name) return std::nullopt;
-        entry.name = std::move(name.value());
+        entry.name          = std::move(name.value());
         auto const editable = buf.getByte();
         if (!editable || editable.value() > 1u) return std::nullopt;
-        entry.editable = editable.value() != 0u;
+        entry.editable  = editable.value() != 0u;
         auto const type = buf.getUnsignedVarInt();
         if (!type || !knownGameRuleType(type.value())) return std::nullopt;
         entry.type = static_cast<ports::GameRuleType>(type.value());
@@ -900,10 +930,10 @@ std::optional<ports::AddActorHeader> FakePacketCodec::parseAddActorHeader(std::s
     ports::AddActorHeader out;
     auto const            unique = buf.getVarInt64();
     if (!unique) return std::nullopt;
-    out.uniqueId = unique.value();
+    out.uniqueId       = unique.value();
     auto const runtime = buf.getUnsignedVarInt64();
     if (!runtime) return std::nullopt;
-    out.runtimeId = runtime.value();
+    out.runtimeId  = runtime.value();
     auto actorType = buf.getString(kMaxWireStringLength);
     if (!actorType) return std::nullopt;
     out.actorType = std::move(actorType.value());
@@ -993,11 +1023,8 @@ FakePacketCodec::parseContainerCloseHeader(std::string_view payload) const noexc
     };
 }
 
-std::string FakePacketCodec::encodeContainerClose(
-    int8_t containerId,
-    int8_t containerType,
-    bool   serverInitiatedClose
-) const {
+std::string
+FakePacketCodec::encodeContainerClose(int8_t containerId, int8_t containerType, bool serverInitiatedClose) const {
     ByteBuffer buf;
     buf.writeByte(static_cast<uint8_t>(containerId));
     buf.writeByte(static_cast<uint8_t>(containerType));

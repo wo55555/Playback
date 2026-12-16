@@ -81,6 +81,20 @@ struct LocalPlayerRemapSpec {
     }
 };
 
+enum class LocalPlayerRemapStatus : uint8_t {
+    NotMatched,
+    Remapped,
+    Failed,
+};
+
+struct LocalPlayerRemapResult {
+    LocalPlayerRemapStatus status{LocalPlayerRemapStatus::NotMatched};
+    std::string            payload;
+
+    [[nodiscard]] bool remapped() const noexcept { return status == LocalPlayerRemapStatus::Remapped; }
+    [[nodiscard]] bool failed() const noexcept { return status == LocalPlayerRemapStatus::Failed; }
+};
+
 struct MovePlayerSpec {
     uint64_t runtimeId{0};
     float    x{0.0f};

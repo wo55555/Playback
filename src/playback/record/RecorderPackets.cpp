@@ -1105,9 +1105,15 @@ void Recorder::recordGamePacket(Packet const& packet, std::string_view payload) 
                 if constexpr (requires { packet.getSerializationMode(); }) {
                     mode = static_cast<uint32_t>(packet.getSerializationMode());
                 }
-                if (auto remapped =
-                        ports::packetCodec().remapLocalPlayerPacket(rawPacketId, stream.mBuffer, spec, mode)) {
-                    stream.mBuffer = std::move(*remapped);
+                auto remap = ports::packetCodec().remapLocalPlayerPacket(rawPacketId, stream.mBuffer, spec, mode);
+                if (remap.remapped()) {
+                    stream.mBuffer = std::move(remap.payload);
+                } else if (remap.failed()) {
+                    detail::getRecorderLogger().warn(
+                        "Dropping incoming game packet {} because local player remap failed",
+                        packet.getName()
+                    );
+                    return;
                 }
             }
         }
@@ -1152,17 +1158,6 @@ void Recorder::partitionDimensionTransition(int32_t oldDimensionId, int32_t newD
         bool   seenTargetChangeDimension = false;
         for (auto& pending : mPendingGamePackets) {
             bool belongsToNewDimension = seenTargetChangeDimension;
-            if (!seenTargetChangeDimension
-                && pending.mPacketId == static_cast<int32_t>(MinecraftPacketIds::ChangeDimension)) {
-                auto                 packet = MinecraftPackets::createPacket(MinecraftPacketIds::ChangeDimension);
-                ReadOnlyBinaryStream input(pending.mPayload, false);
-                if (packet && packet->read(input) && input.ensureReadCompleted()
-                    && game::compat::dimensionIdValue(*static_cast<ChangeDimensionPacket const&>(*packet).mDimensionId)
-                           == newDimensionId) {
-                    seenTargetChangeDimension = true;
-                    belongsToNewDimension     = true;
-                }
-            }
             if (pending.mPacketId == DeferredChunkPacketId) {
                 if (deferredIndex < mDeferredCompletedChunks.size()) {
                     auto& deferred = mDeferredCompletedChunks[deferredIndex];
@@ -1175,23 +1170,16 @@ void Recorder::partitionDimensionTransition(int32_t oldDimensionId, int32_t newD
                     }
                 }
                 ++deferredIndex;
-            } else if (!belongsToNewDimension
-                       && pending.mPacketId == static_cast<int32_t>(MinecraftPacketIds::FullChunkData)) {
-                auto                 packet = MinecraftPackets::createPacket(MinecraftPacketIds::FullChunkData);
-                ReadOnlyBinaryStream input(pending.mPayload, false);
-                if (packet && packet->read(input)) {
-                    belongsToNewDimension =
-                        game::compat::dimensionIdValue(*static_cast<LevelChunkPacket const&>(*packet).mDimensionId)
-                        == newDimensionId;
-                }
-            } else if (!belongsToNewDimension
-                       && pending.mPacketId == static_cast<int32_t>(MinecraftPacketIds::SubChunkPacket)) {
-                auto                 packet = MinecraftPackets::createPacket(MinecraftPacketIds::SubChunkPacket);
-                ReadOnlyBinaryStream input(pending.mPayload, false);
-                if (packet && packet->read(input)) {
-                    belongsToNewDimension =
-                        game::compat::dimensionIdValue(*static_cast<SubChunkPacket const&>(*packet).mDimensionType)
-                        == newDimensionId;
+            } else if (!belongsToNewDimension) {
+                if (auto const packetDimension = ports::packetCodec().extractPacketDimension(
+                        static_cast<uint16_t>(pending.mPacketId),
+                        pending.mPayload
+                    );
+                    packetDimension && *packetDimension == newDimensionId) {
+                    if (pending.mPacketId == static_cast<int32_t>(MinecraftPacketIds::ChangeDimension)) {
+                        seenTargetChangeDimension = true;
+                    }
+                    belongsToNewDimension = true;
                 }
             }
             if (belongsToNewDimension) {

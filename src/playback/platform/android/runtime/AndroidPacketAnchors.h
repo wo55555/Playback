@@ -17,24 +17,24 @@ namespace playback::platform::android {
 // ctor are branch-only. levelChunkClientReqLimitWidth is a byte width, not a sentinel.
 struct AndroidPacketAnchors {
     // SubChunkPacket (174)
-    bool    subChunkIsCerealLayout        = false;
-    int32_t subChunkCacheEnabledOff       = -1;
-    int32_t subChunkDimOff                = -1;
-    int32_t subChunkDataVecOff            = -1;
-    int32_t subChunkCenterPosOff          = -1;
-    int32_t subChunkEntryStride           = -1;
-    int32_t subChunkEntryPosOff           = -1;
-    int32_t subChunkEntryResultOff        = -1;
-    int32_t subChunkEntryDataStrOff       = -1;
-    int32_t subChunkEntryDataEngagedOff   = -1;
-    int32_t subChunkEntryHmTypeOff        = -1;
-    int32_t subChunkEntryHmDataOff        = -1;
-    int32_t subChunkEntryHmEngagedOff     = -1;
-    int32_t subChunkEntryRhmTypeOff       = -1;
-    int32_t subChunkEntryRhmDataOff       = -1;
-    int32_t subChunkEntryRhmEngagedOff    = -1;
-    int32_t subChunkEntryBlobIdOff        = -1;
-    int32_t subChunkEntryBlobEngagedOff   = -1;
+    bool    subChunkIsCerealLayout      = false;
+    int32_t subChunkCacheEnabledOff     = -1;
+    int32_t subChunkDimOff              = -1;
+    int32_t subChunkDataVecOff          = -1;
+    int32_t subChunkCenterPosOff        = -1;
+    int32_t subChunkEntryStride         = -1;
+    int32_t subChunkEntryPosOff         = -1;
+    int32_t subChunkEntryResultOff      = -1;
+    int32_t subChunkEntryDataStrOff     = -1;
+    int32_t subChunkEntryDataEngagedOff = -1;
+    int32_t subChunkEntryHmTypeOff      = -1;
+    int32_t subChunkEntryHmDataOff      = -1;
+    int32_t subChunkEntryHmEngagedOff   = -1;
+    int32_t subChunkEntryRhmTypeOff     = -1;
+    int32_t subChunkEntryRhmDataOff     = -1;
+    int32_t subChunkEntryRhmEngagedOff  = -1;
+    int32_t subChunkEntryBlobIdOff      = -1;
+    int32_t subChunkEntryBlobEngagedOff = -1;
 
     // SubChunkRequestPacket (175)
     int32_t subChunkReqDimOff        = -1;
@@ -42,15 +42,15 @@ struct AndroidPacketAnchors {
     int32_t subChunkReqCenterPosOff  = -1;
 
     // LevelChunkPacket (58)
-    int32_t levelChunkPosXOff                  = -1;
-    int32_t levelChunkDimOff                   = -1;
-    int32_t levelChunkSubChunksCountOff        = -1;
-    int32_t levelChunkClientNeedsSubchunksOff  = -1;
-    int32_t levelChunkClientReqLimitOff        = -1;
-    int32_t levelChunkClientReqLimitHasValOff  = -1;
-    int32_t levelChunkClientReqLimitWidth      = 0;
-    int32_t levelChunkCacheEnabledOff          = -1;
-    int32_t levelChunkSerializedOff            = -1;
+    int32_t levelChunkPosXOff                 = -1;
+    int32_t levelChunkDimOff                  = -1;
+    int32_t levelChunkSubChunksCountOff       = -1;
+    int32_t levelChunkClientNeedsSubchunksOff = -1;
+    int32_t levelChunkClientReqLimitOff       = -1;
+    int32_t levelChunkClientReqLimitHasValOff = -1;
+    int32_t levelChunkClientReqLimitWidth     = 0;
+    int32_t levelChunkCacheEnabledOff         = -1;
+    int32_t levelChunkSerializedOff           = -1;
 
     // MovePlayerPacket (19). movePlayerTeleportHasValueOff is optional.
     int32_t movePlayerRuntimeIdOff          = -1;
@@ -74,12 +74,12 @@ struct AndroidPacketAnchors {
     int32_t moveActorAbsRotBodyYOff  = -1;
 
     // StartGamePacket (11) + LevelSettings + GameRules
-    int32_t startGameSettingsOff             = -1;
-    int32_t startGameEntityIdOff             = -1;
-    int32_t startGameRuntimeIdOff            = -1;
-    int32_t startGamePlayerGameTypeOff       = -1;
-    int32_t startGamePosOff                  = -1;
-    int32_t startGameRotOff                  = -1;
+    int32_t startGameSettingsOff                      = -1;
+    int32_t startGameEntityIdOff                      = -1;
+    int32_t startGameRuntimeIdOff                     = -1;
+    int32_t startGamePlayerGameTypeOff                = -1;
+    int32_t startGamePosOff                           = -1;
+    int32_t startGameRotOff                           = -1;
     int32_t levelSettingsSeedOff                      = -1;
     int32_t levelSettingsGameTypeOff                  = -1;
     int32_t levelSettingsForceGameTypeOff             = -1;
@@ -90,16 +90,16 @@ struct AndroidPacketAnchors {
     int32_t levelSettingsDaylightCycleOff             = -1;
     int32_t levelSettingsDisablePlayerInteractionsOff = -1;
     int32_t levelSettingsDefaultSpawnOff              = -1;
-    int32_t levelSettingsDayCycleStopTimeOff = -1;
-    int32_t levelSettingsRainLevelOff        = -1;
-    int32_t levelSettingsLightningLevelOff   = -1;
-    int32_t levelSettingsGameRulesOff        = -1;
-    int32_t gameRulesVecOff                  = -1;
-    int32_t gameRuleStride                   = -1;
-    int32_t gameRuleEnabledOff               = -1;
-    int32_t gameRuleTypeOff                  = -1;
-    int32_t gameRuleValueOff                 = -1;
-    int32_t gameRuleNameOff                  = -1;
+    int32_t levelSettingsDayCycleStopTimeOff          = -1;
+    int32_t levelSettingsRainLevelOff                 = -1;
+    int32_t levelSettingsLightningLevelOff            = -1;
+    int32_t levelSettingsGameRulesOff                 = -1;
+    int32_t gameRulesVecOff                           = -1;
+    int32_t gameRuleStride                            = -1;
+    int32_t gameRuleEnabledOff                        = -1;
+    int32_t gameRuleTypeOff                           = -1;
+    int32_t gameRuleValueOff                          = -1;
+    int32_t gameRuleNameOff                           = -1;
 
     // AddPlayerPacket (12)
     int32_t addPlayerUuidOff           = -1;
@@ -123,18 +123,19 @@ struct AndroidPacketAnchors {
     int32_t playerListAddUniqueIdOff   = -1;
     int32_t playerListAddNameOff       = -1;
     int32_t playerListRemoveUuidOff    = -1;
+    int32_t playerListAddSkinRefOff    = -1;
 
     // GameRulesChangedPacket (72). Shares GameRule stride/type/value/name with StartGame.
     // Owning rules need either a native constructor or its decoded inline stores.
-    int32_t   gameRuleEditableOff        = -1;
-    int32_t   gameRuleVariantTagOff      = -1;
-    int32_t   gameRulesChangedVecOff     = -1;
-    uintptr_t gameRuleDefaultCtorVa      = 0; // ELF VA offline, relocated VA at runtime
-    int32_t   gameRuleInlineSentinelOff  = -1;
-    int32_t   gameRuleInlineFlagsOff     = -1;
-    int32_t   gameRuleInlineConfigOff    = -1;
-    uint64_t  gameRuleInlineConfigVal    = 0;
-    bool      gameRuleNeedsDefaultCtor   = false;
+    int32_t   gameRuleEditableOff       = -1;
+    int32_t   gameRuleVariantTagOff     = -1;
+    int32_t   gameRulesChangedVecOff    = -1;
+    uintptr_t gameRuleDefaultCtorVa     = 0; // ELF VA offline, relocated VA at runtime
+    int32_t   gameRuleInlineSentinelOff = -1;
+    int32_t   gameRuleInlineFlagsOff    = -1;
+    int32_t   gameRuleInlineConfigOff   = -1;
+    uint64_t  gameRuleInlineConfigVal   = 0;
+    bool      gameRuleNeedsDefaultCtor  = false;
 
     // SetTimePacket (10)
     int32_t setTimeTimeOff = -1;
@@ -248,6 +249,11 @@ struct AndroidPacketAnchors {
     [[nodiscard]] bool hasPlayerListRemapLayout() const noexcept {
         return hasPlayerListPacketLayout() && allResolved(playerListAddXuidOff, playerListAddPlatformOnlineIdOff);
     }
+    [[nodiscard]] bool hasPlayerListSkinLayout() const noexcept {
+        return hasPlayerListPacketLayout() && playerListEntryStride >= 8 && playerListAddSkinRefOff >= 0
+            && playerListAddSkinRefOff <= playerListEntryStride - 8
+            && allResolved(serializedSkinTrustedOff, serializedSkinPrimaryUserOff);
+    }
     [[nodiscard]] bool hasPlayerSkinPacketLayout() const noexcept {
         return allResolved(playerSkinUuidOff, playerSkinRefOff, serializedSkinTrustedOff, serializedSkinPrimaryUserOff);
     }
@@ -274,7 +280,8 @@ struct AndroidPacketAnchors {
     [[nodiscard]] bool hasRemapCorePacketLayouts() const noexcept {
         return hasAddPlayerRemapLayout() && hasAddActorRemapLayout() && hasRemoveActorPacketLayout()
             && hasPlayerActionPacketLayout() && hasSetActorLinkPacketLayout() && hasPlayerListRemapLayout()
-            && hasPlayerSkinPacketLayout() && hasSetScorePacketLayout() && hasSetScoreboardIdentityPacketLayout();
+            && hasPlayerListSkinLayout() && hasPlayerSkinPacketLayout() && hasSetScorePacketLayout()
+            && hasSetScoreboardIdentityPacketLayout();
     }
     [[nodiscard]] std::vector<std::string_view> missingRemapCoreGroups() const {
         std::vector<std::string_view> missing;
@@ -284,6 +291,7 @@ struct AndroidPacketAnchors {
         if (!hasPlayerActionPacketLayout()) missing.emplace_back("PlayerActionPacket");
         if (!hasSetActorLinkPacketLayout()) missing.emplace_back("SetActorLinkPacket");
         if (!hasPlayerListRemapLayout()) missing.emplace_back("PlayerListPacket");
+        if (!hasPlayerListSkinLayout()) missing.emplace_back("PlayerListSkin");
         if (!hasPlayerSkinPacketLayout()) missing.emplace_back("PlayerSkinPacket");
         if (!hasSetScorePacketLayout()) missing.emplace_back("SetScorePacket");
         if (!hasSetScoreboardIdentityPacketLayout()) missing.emplace_back("SetScoreboardIdentityPacket");
@@ -376,8 +384,7 @@ struct AndroidPacketAnchors {
             levelChunkCacheEnabledOff,
             levelChunkSerializedOff
         );
-        bool const clientRequest = levelChunkClientNeedsSubchunksOff >= 0
-                                || levelChunkClientReqLimitHasValOff >= 0;
+        bool const clientRequest = levelChunkClientNeedsSubchunksOff >= 0 || levelChunkClientReqLimitHasValOff >= 0;
         return core && clientRequest;
     }
 
@@ -505,9 +512,7 @@ struct AndroidPacketAnchors {
             && (!gameRuleNeedsDefaultCtor || gameRuleDefaultCtorVa != 0 || hasGameRuleInlineInit());
     }
 
-    [[nodiscard]] inline bool hasSetTimePacketLayout() const noexcept {
-        return allResolved(setTimeTimeOff);
-    }
+    [[nodiscard]] inline bool hasSetTimePacketLayout() const noexcept { return allResolved(setTimeTimeOff); }
 
     [[nodiscard]] inline bool hasLevelEventPacketLayout() const noexcept {
         return allResolved(levelEventIdOff, levelEventPosOff, levelEventDataOff);
@@ -541,9 +546,7 @@ struct AndroidPacketAnchors {
         return allResolved(setDisplayObjSlotOff, setDisplayObjNameOff);
     }
 
-    [[nodiscard]] inline bool hasRemoveObjectivePacketLayout() const noexcept {
-        return allResolved(removeObjNameOff);
-    }
+    [[nodiscard]] inline bool hasRemoveObjectivePacketLayout() const noexcept { return allResolved(removeObjNameOff); }
 
     [[nodiscard]] inline bool hasContainerOpenPacketLayout() const noexcept {
         return allResolved(containerOpenIdOff, containerOpenTypeOff, containerOpenPosOff, containerOpenEntityIdOff);
