@@ -177,4 +177,8 @@ void WindowsGameRuntime::launchWorldAsync(std::string, core::replay::ReplayWorld
     if (onResult) onResult(false, "Replay runtime not wired yet");
 }
 
+void WindowsGameRuntime::cancelPendingWorldLaunch() {
+    // The fallback above completes synchronously. WindowsNativeWorldLaunch owns and cancels native launches.
+}
+
 } // namespace playback::platform::windows

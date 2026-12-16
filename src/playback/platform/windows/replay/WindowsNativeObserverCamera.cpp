@@ -186,19 +186,6 @@ void WindowsNativeObserverCamera::teleportReplayPlayer(keyframe::CameraRenderSta
     mObserverServerPositionDirty = true;
 }
 
-WindowsNativeObserverCamera::Perspective WindowsNativeObserverCamera::perspective() const {
-    auto client = game::clientInstance();
-    if (!client) return Perspective::FirstPerson;
-    switch (client->getOptions().getPlayerViewPerspective()) {
-    case 1:
-        return Perspective::ThirdPersonBack;
-    case 2:
-        return Perspective::ThirdPersonFront;
-    default:
-        return Perspective::FirstPerson;
-    }
-}
-
 void WindowsNativeObserverCamera::setPerspective(Perspective perspective) {
     auto client = game::clientInstance();
     if (!client) return;

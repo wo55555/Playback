@@ -197,6 +197,28 @@ TEST(ProjectPersistenceTest, ProjectStoreRecoversFromBackupAndFailsCleanlyWhenCo
     EXPECT_EQ(recovered.totalTicks, 111);
 }
 
+TEST(ProjectPersistenceTest, SavePreservesValidBackupWhenPrimaryIsCorrupt) {
+    ScopedTempDir  temp("project_save_after_corruption");
+    auto const     path   = temp.child("project.pbproj");
+    auto const     backup = ProjectStore::backupPathFor(path);
+    EditorStateExt state;
+    std::string    err;
+    state.projectName = "Original";
+    ASSERT_TRUE(ProjectStore::save(state, path, err)) << err;
+    state.projectName = "Intermediate";
+    ASSERT_TRUE(ProjectStore::save(state, path, err)) << err;
+    ASSERT_TRUE(ProjectStore::exists(backup));
+    writeRawFile(path, "{broken");
+
+    state.projectName = "Replacement";
+    ASSERT_TRUE(ProjectStore::save(state, path, err)) << err;
+    EditorStateExt loaded;
+    ASSERT_TRUE(ProjectStore::load(path, loaded, err)) << err;
+    EXPECT_EQ(loaded.projectName, "Replacement");
+    ASSERT_TRUE(ProjectStore::load(backup, loaded, err)) << err;
+    EXPECT_EQ(loaded.projectName, "Original");
+}
+
 TEST(ProjectPersistenceTest, ExportPresetStoreSaveLoadDeleteAndCorruptFile) {
     ScopedTempDir               temp("export_preset_store");
     std::filesystem::path const presetFile = temp.child("config/export-presets.json");

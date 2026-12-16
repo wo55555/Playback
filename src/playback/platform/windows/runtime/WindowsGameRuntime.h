@@ -68,6 +68,7 @@ public:
     void setHudHidden(bool) override;
 
     void launchWorldAsync(std::string, core::replay::ReplayWorldSpec, LaunchWorldCallback onResult) override;
+    void cancelPendingWorldLaunch() override;
     void requestLeaveWorldAsync() override {}
     void deleteWorldAsync(std::string, std::filesystem::path) override {}
     void setReplayIsolation(bool, bool, bool) override;

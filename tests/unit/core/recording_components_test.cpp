@@ -603,7 +603,7 @@ void observeStartGame(GameRuntimeRecordingBackend& backend, float x, float y, fl
 void seedRememberedPose(testing::fakes::FakeGameRuntime& runtime, GameRuntimeRecordingBackend& backend, float y) {
     runtime.livePose = ports::LivePose{1.0f, y, 2.0f, 10.0f, -5.0f, 80.0f, true};
     ports::RecordingTickDelta delta;
-    backend.collectTickStateDelta(delta);
+    backend.collectTickStateDelta(delta, nullptr);
     runtime.livePose.valid = false;
 }
 
@@ -613,7 +613,7 @@ struct SeededSnapshot {
 };
 
 [[nodiscard]] SeededSnapshot seedAndRead(GameRuntimeRecordingBackend& backend) {
-    backend.onRecordingStarted({});
+    backend.onRecordingStarted({}, {});
     ports::RecordingSnapshotBundle bundle;
     auto const                     status = backend.stepInitialSnapshot(bundle, false, false, nullptr);
     EXPECT_EQ(status, ports::RecordingSnapshotStatus::Ready);
@@ -1504,13 +1504,13 @@ TEST(GameRuntimeRecordingBackendTest, ComponentWiseFiniteLivePosePreservesValidC
     auto& pose = runtime.livePose;
     pose       = {.x = 1, .y = 70, .z = 3, .valid = false, .hasPosition = true, .hasRotation = false};
     ports::RecordingTickDelta incomplete;
-    backend.collectTickStateDelta(incomplete);
+    backend.collectTickStateDelta(incomplete, nullptr);
     EXPECT_TRUE(incomplete.entityMoves.empty());
     EXPECT_FALSE(incomplete.cameraSample.has_value());
 
     auto const expectMove = [&](float x) {
         ports::RecordingTickDelta delta;
-        backend.collectTickStateDelta(delta);
+        backend.collectTickStateDelta(delta, nullptr);
         ASSERT_EQ(delta.entityMoves.size(), 1u);
         auto const& move = delta.entityMoves.front();
         EXPECT_FLOAT_EQ(move.x, x);
@@ -1609,10 +1609,10 @@ TEST(GameRuntimeRecordingBackendTest, FiltersMovementCustomConfigAndRefreshesRot
     packet::setIgnoredCustomPackets({});
 
     // stepRotationSnapshot refreshes out.localPlayerPayload from latest collectTickStateDelta pose.
-    backend.onRecordingStarted({});
+    backend.onRecordingStarted({}, {});
     runtime.livePose = ports::LivePose{15.5f, 82.0f, -24.25f, 135.0f, -12.0f, 70.0f, true};
     ports::RecordingTickDelta delta;
-    backend.collectTickStateDelta(delta);
+    backend.collectTickStateDelta(delta, nullptr);
 
     ports::RecordingSnapshotBundle rotBundle;
     EXPECT_EQ(backend.stepRotationSnapshot(rotBundle, false, nullptr), ports::RecordingSnapshotStatus::Ready);
@@ -1808,7 +1808,7 @@ TEST(GameRuntimeRecordingBackendTest, PartitionRetainsDestinationTerrainUntilCom
     for (bool keepOld : {false, true}) {
         NativePortFixture           f;
         GameRuntimeRecordingBackend backend(f.runtime, f.native);
-        backend.onRecordingStarted({});
+        backend.onRecordingStarted({}, {});
         f.terrain.disposition = ports::TerrainCaptureDisposition::ReconstructedImmediate;
         auto target           = fullChunkAt(1, "blob", true);
         EXPECT_FALSE(backend.filterObservedPacket(id, target));
@@ -1878,18 +1878,18 @@ TEST(GameRuntimeRecordingBackendTest, NativeRecordingPortsWiringAndCapabilities)
         ASSERT_EQ(backend.stepInitialSnapshot(snapshot, false, false, nullptr), ports::RecordingSnapshotStatus::Ready);
         EXPECT_EQ(f.world.registries, std::vector<std::string>{expected});
     };
-    backend.onRecordingStarted({});
+    backend.onRecordingStarted({}, {});
     checkRegistry("synthetic-1");
     f.world.registry = "synthetic-2";
     checkRegistry("synthetic-1");
     backend.onRecordingStopped();
-    backend.onRecordingStarted({});
+    backend.onRecordingStarted({}, {});
     checkRegistry("synthetic-2");
     std::string real = "real";
     (void)backend.filterObservedPacket(protocol::PacketIds::ItemRegistryPacket, real);
     checkRegistry("real");
     backend.onRecordingStopped();
-    backend.onRecordingStarted({});
+    backend.onRecordingStarted({}, {});
     checkRegistry("real");
     backend.onRecordingStopped();
 }
@@ -1946,7 +1946,7 @@ TEST(GameRuntimeRecordingBackendTest, TerrainCaptureReconstructionAndDegradedFal
         if (mode == Disposition::NotHandled) native.terrainCapture = nullptr;
         f.terrain.disposition = mode;
         GameRuntimeRecordingBackend backend(f.runtime, native);
-        backend.onRecordingStarted({});
+        backend.onRecordingStarted({}, {});
         auto blob = fullChunkAt(0, "blob", true);
         EXPECT_FALSE(backend.filterObservedPacket(id, blob));
         bool const deferred  = mode == Disposition::DeferredForReconstruction;
@@ -1982,7 +1982,7 @@ TEST(GameRuntimeRecordingBackendTest, NonDefaultSerializationModeRejectedAcrossN
     NativePortFixture           f;
     GameRuntimeRecordingBackend backend(f.runtime, f.native);
     observeStartGame(backend, 1, 64, 2);
-    backend.onRecordingStarted({});
+    backend.onRecordingStarted({}, {});
     f.entities.observed.clear();
     auto payload = ports::packetCodec().encodeRemoveActor(42);
     EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::RemoveActor, payload, 1u));

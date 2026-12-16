@@ -797,6 +797,27 @@ std::string AndroidNativePacketCodec::encodeRemoveActor(int64_t uniqueId) const 
     return {};
 }
 
+std::optional<ports::ActorSpawnIds>
+AndroidNativePacketCodec::parseActorSpawnIds(std::string_view payload) const noexcept {
+    auto const readVarUInt64 = [&payload]() noexcept -> std::optional<uint64_t> {
+        uint64_t value = 0;
+        for (unsigned shift = 0; shift < 64 && !payload.empty(); shift += 7) {
+            auto const byte = static_cast<uint8_t>(payload.front());
+            payload.remove_prefix(1);
+            if (shift == 63 && byte > 1) return std::nullopt;
+            value |= static_cast<uint64_t>(byte & 0x7f) << shift;
+            if ((byte & 0x80) == 0) return value;
+        }
+        return std::nullopt;
+    };
+    auto const encoded = readVarUInt64();
+    if (!encoded) return std::nullopt;
+    auto const runtimeId = readVarUInt64();
+    if (!runtimeId) return std::nullopt;
+    auto const magnitude = static_cast<int64_t>(*encoded >> 1);
+    return ports::ActorSpawnIds{(*encoded & 1) ? ~magnitude : magnitude, *runtimeId};
+}
+
 std::optional<int64_t> AndroidNativePacketCodec::parseRemoveActorUniqueId(std::string_view payload) const noexcept try {
     ScopedNativePacket p(14, payload);
     return p.get<int64_t>(p.a.removeActorEntityIdOff);

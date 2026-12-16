@@ -39,7 +39,6 @@ public:
     [[nodiscard]] core::replay::SubChunkPlanMeta decodeSubChunkMeta(int index, std::string_view payload) const override;
 
     [[nodiscard]] bool retainChunk(int32_t dimensionId, core::replay::ChunkColumnKey column) override;
-    void               releaseChunk(int32_t dimensionId, core::replay::ChunkColumnKey column) override;
     void               releaseRetainedChunks() override;
     void               setNativeChunkSuppression(bool enabled) override;
 

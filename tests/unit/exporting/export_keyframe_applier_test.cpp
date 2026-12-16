@@ -1,6 +1,5 @@
 #include "playback/exporting/ExportKeyframeApplier.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
-#include "playback/ports/IReplaySession.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/models/CameraEntity.h"
 #include "playback/state/editing/models/EditorStateExt.h"
@@ -10,94 +9,13 @@
 #include <utility>
 #include <vector>
 
+#include "testing/fakes/fake_replay_session.h"
 #include "testing/test_framework.h"
 
 namespace playback::exporting {
 namespace {
 
-class FakeReplaySession final : public ports::IReplaySession {
-public:
-    [[nodiscard]] ports::ReplaySessionCapabilities capabilities() const noexcept override { return {}; }
-    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
-        return ports::ServerResourcePackStatus::None;
-    }
-    [[nodiscard]] bool                  start(std::filesystem::path const&) override { return false; }
-    void                                requestStop() override {}
-    [[nodiscard]] bool                  isActive() const noexcept override { return active; }
-    [[nodiscard]] bool                  hasJoinedReplayWorld() const noexcept override { return false; }
-    [[nodiscard]] bool                  isReplayWorldReady() const override { return false; }
-    [[nodiscard]] std::filesystem::path getReplayFilePath() const override { return {}; }
-    [[nodiscard]] std::string           recordedGameVersion() const override { return {}; }
-    [[nodiscard]] core::format::ReplayCompatibilityReport compatibilityReport() const override { return {}; }
-
-    [[nodiscard]] bool             isPaused() const override { return false; }
-    [[nodiscard]] bool             setPaused(bool) override { return false; }
-    [[nodiscard]] int              getCurrentTick() const override { return 0; }
-    [[nodiscard]] int              getAppliedReplayTick() const override { return 0; }
-    [[nodiscard]] int              getTotalTicks() const override { return 0; }
-    [[nodiscard]] float            previewPartialTick() const noexcept override { return 0.0f; }
-    [[nodiscard]] bool             isSeekPending() const noexcept override { return false; }
-    void                           requestSeek(int) override {}
-    [[nodiscard]] float            getPlaybackSpeed() const override { return 1.0f; }
-    void                           adjustPlaybackSpeed(int) override {}
-    void                           setPlaybackSpeed(float) override {}
-    void                           setClipSpeedScale(float) noexcept override {}
-    [[nodiscard]] std::vector<int> getDimensionTransitionTicks() const override { return dimensionTransitions; }
-
-    void setPreviewFreezeTrack(state::editing::model::FreezeTrack const&) override {}
-    [[nodiscard]] std::optional<core::replay::ReplaySampleTime> getEntityRenderSampleTime() const noexcept override {
-        return std::nullopt;
-    }
-    [[nodiscard]] std::optional<core::replay::ReplaySampleTime> getCameraRenderSampleTime() const noexcept override {
-        return std::nullopt;
-    }
-    [[nodiscard]] std::optional<keyframe::CameraRenderState>
-    sampleEntityAnchor(core::replay::ReplaySampleTime const&, std::string const& choice) const override {
-        lastAnchorChoice = choice;
-        return anchor;
-    }
-    [[nodiscard]] state::editing::model::Vec3
-    clipCameraRay(state::editing::model::Vec3 const&, state::editing::model::Vec3 const& target) const override {
-        ++clipCalls;
-        return target;
-    }
-    void setShotSubject(std::optional<std::string> subject) override {
-        ++shotSubjectCalls;
-        shotSubject = std::move(subject);
-    }
-    [[nodiscard]] keyframe::CameraRenderState thirdPersonView(keyframe::CameraRenderState const& eye) const override {
-        ++thirdPersonCalls;
-        auto pulled  = eye;
-        pulled.z    -= 4.0f;
-        return pulled;
-    }
-    void                                                   publishCompatSnapshot() const override { ++compatPublishes; }
-    [[nodiscard]] std::optional<ports::CapturedCameraPose> captureClientCamera() const override { return std::nullopt; }
-    [[nodiscard]] ports::OrbitCameraSnapshot               thirdPersonOrbitSnapshot() const override { return {}; }
-    [[nodiscard]] std::string                              userReplaySubjectChoice() const override { return {}; }
-    void                                                   setReplaySubjectChoice(std::string) override {}
-    [[nodiscard]] bool isFollowingRecordedPlayer() const noexcept override { return false; }
-    void               setFollowRecordedPlayer(bool) override {}
-    [[nodiscard]] bool isFollowThirdPerson() const noexcept override { return false; }
-    void               setFollowThirdPerson(bool) override {}
-    void               adjustThirdPersonOrbit(float, float, float) override {}
-    void               adjustFreeCamera(float, float, float, float, float) override {}
-    void               resetThirdPersonOrbit() override {}
-    void               requestParkObserver(keyframe::CameraRenderState const&) override {}
-    void               requestTeleportToRecordedPlayer() override {}
-    [[nodiscard]] std::vector<ports::ReplayPlayerInfo> replayPlayers() const override { return {}; }
-    [[nodiscard]] std::vector<ports::ReplayEntityInfo> replayEntities() const override { return {}; }
-
-    bool                                       active{false};
-    std::vector<int>                           dimensionTransitions;
-    std::optional<keyframe::CameraRenderState> anchor;
-    mutable std::string                        lastAnchorChoice;
-    mutable int                                clipCalls{};
-    int                                        shotSubjectCalls{};
-    std::optional<std::string>                 shotSubject{std::string{"user"}};
-    mutable int                                thirdPersonCalls{};
-    mutable int                                compatPublishes{};
-};
+using playback::testing::fakes::FakeReplaySession;
 
 struct VisualCalls {
     int  hiddenCalls{};

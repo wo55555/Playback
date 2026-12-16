@@ -163,15 +163,12 @@ public:
 
     // Thumbnail hooks
     [[nodiscard]] virtual bool hasThumbnailProvider() const noexcept                                              = 0;
-    virtual void               requestThumbnailCapture()                                                          = 0;
     virtual void               requestThumbnailCapture(uint64_t sessionId)                                        = 0;
     virtual void               cancelThumbnailCapture(uint64_t sessionId)                                         = 0;
-    [[nodiscard]] virtual bool saveCapturedThumbnailPng(std::filesystem::path const& outPath)                     = 0;
     [[nodiscard]] virtual bool saveCapturedThumbnailPng(uint64_t sessionId, std::filesystem::path const& outPath) = 0;
 
     // Lifecycle & snapshot/tick hooks
-    virtual void onWorldSessionChanged(uint64_t worldSessionId)              = 0;
-    virtual void onRecordingStarted(std::filesystem::path const& stagingDir) = 0;
+    virtual void onWorldSessionChanged(uint64_t worldSessionId) = 0;
     virtual void
     onRecordingStarted(std::filesystem::path const& stagingDir, RecordingSessionIdentity const& session)    = 0;
     virtual void onRecordingStopped()                                                                       = 0;
@@ -194,8 +191,6 @@ public:
 
     virtual void discardRotationSnapshot() = 0;
 
-    [[nodiscard]] virtual bool isDimensionLoading() const = 0;
-
     [[nodiscard]] virtual std::optional<int32_t>
     extractPacketDimension(uint16_t packetId, std::string_view payload) const = 0;
 
@@ -210,7 +205,6 @@ public:
         std::vector<std::string>&                    persistentChunks
     )                                                                                       = 0;
     virtual void collectPendingPacketsDelta(RecordingTickDelta& out)                        = 0;
-    virtual void collectTickStateDelta(RecordingTickDelta& out)                             = 0;
     virtual void collectTickStateDelta(RecordingTickDelta& out, LivePose const* pinnedPose) = 0;
     virtual void clearTickStateCaches()                                                     = 0;
     virtual void onChunkSnapshotCommitted(RecordingSnapshotBundle const& bundle)            = 0;

@@ -293,6 +293,7 @@ void publishCameraFeedback(
 ReplayEngine::ReplayEngine(ports::IReplayBackend& backend) : mBackend(backend) {}
 
 void ReplayEngine::publishDispatch(bool newSession) {
+    if (newSession) mLastLifecycleTick = std::chrono::steady_clock::now();
     auto  next                     = std::make_shared<PublishedDispatchSnapshot>();
     auto& d                        = *mDispatch;
     next->isOpen                   = d.isOpen();
@@ -473,7 +474,6 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
     std::string const runtimeGameVer  = ports::platformHost().currentGameVersion();
     int const         runtimeProtoVer = ports::platformHost().currentProtocolVersion();
 
-    mBackend.setTargetGameVersion(runtimeGameVer);
     auto staged                    = std::make_unique<ReplayArchiveDispatch>();
     staged->mPoseHistory.recording = true;
 
@@ -764,7 +764,6 @@ bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
             || !mBackend.reloadReplayResourcePacks(packPath, &openErr)) {
             return false;
         }
-        mBackend.setTargetGameVersion(runtimeGameVer);
         mBackend.clearPendingDispatches();
         std::string snapErr;
         if (!staged->primeInitialSnapshot(mBackend, &snapErr)) {
@@ -845,6 +844,7 @@ bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
         return false;
     }
 
+    mLastLifecycleTick = std::chrono::steady_clock::now();
     std::lock_guard lock(mMutex);
     mLegacyData          = std::move(reloaded);
     mHasLegacyData       = true;
@@ -867,6 +867,7 @@ bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
 }
 
 void ReplayEngine::queueExportSeekLocked(int tick, bool forceSnapshot) {
+    mLifecycleResetRequested.store(true, std::memory_order_relaxed);
     int const maxTick = std::max(0, mClock.totalTicks());
     int const clamped = std::clamp(tick, 0, maxTick);
     if (mPublishedSnapshot->isOpen) {
@@ -944,6 +945,7 @@ bool ReplayEngine::consumePendingSeek(bool exportActive) {
 }
 
 bool ReplayEngine::executeFrameSeek(int worldTarget, bool exportActive) {
+    mLastLifecycleTick = std::chrono::steady_clock::now();
     std::string seekErr;
     bool const  ok = mDispatch->seekToTick(worldTarget, mBackend, mFrameSeekOptions, &seekErr);
     publishDispatch();
@@ -1000,6 +1002,7 @@ ObserverRenderSnapshot ReplayEngine::observerRenderSnapshot() const {
 }
 
 bool ReplayEngine::checkWorldLifecycleOwned(ports::ReplayWorldState const& ws) {
+    if (ws.dimensionTransitionPending) mLastLifecycleTick = std::chrono::steady_clock::now();
     bool const activeBeforeCheck = mActive.load(std::memory_order_acquire);
     bool const liveSession       = mLiveSessionAtomic.load(std::memory_order_acquire);
 
@@ -1054,7 +1057,11 @@ bool ReplayEngine::checkWorldLifecycleOwned(ports::ReplayWorldState const& ws) {
 void ReplayEngine::updateControlPlane() {
     std::lock_guard owner(mArchiveOwnerMutex);
     // Launch, dimension polling and teardown must run even when there is no client tick.
-    mBackend.tickWorldLifecycle(0.0f);
+    auto const now     = std::chrono::steady_clock::now();
+    auto const elapsed = std::chrono::duration<float>(now - std::exchange(mLastLifecycleTick, now)).count();
+    // A seek starts a new settlement window. Discard excess stall time rather than carrying it forward.
+    bool const reset = mLifecycleResetRequested.exchange(false, std::memory_order_relaxed);
+    mBackend.tickWorldLifecycle(reset ? 0.0f : std::clamp(elapsed, 0.0f, 0.25f));
     auto const ws = mBackend.worldState();
     if (!checkWorldLifecycleOwned(ws) || !mActive.load(std::memory_order_acquire)) return;
     bool const waiting = mBackend.isWaitingForScreenClose();
@@ -1073,6 +1080,8 @@ void ReplayEngine::updateControlPlane() {
 
 void ReplayEngine::tickFrame(float dtSeconds) {
     std::lock_guard owner(mArchiveOwnerMutex);
+    mLifecycleResetRequested.store(false, std::memory_order_relaxed);
+    mLastLifecycleTick = std::chrono::steady_clock::now();
     mBackend.tickWorldLifecycle(dtSeconds);
     auto const ws = mBackend.worldState();
     if (!checkWorldLifecycleOwned(ws)) return;
@@ -1587,6 +1596,7 @@ void ReplayEngine::requestSeek(int tick) {
         clamped                 = std::clamp(tick, 0, maxTick);
 
         int const landedTick = mTickBeforePendingSeek.value_or(mClock.currentTick());
+        mLifecycleResetRequested.store(true, std::memory_order_relaxed);
         mClock.seek(clamped);
         if (mPublishedSnapshot->isOpen) {
             // Remember the landed tick so an export timeline can tell this optimistic move from a consumed seek.
@@ -2400,6 +2410,7 @@ void ReplayEngine::saveLayoutPreferences() {
 }
 
 void ReplayEngine::clearSessionStateLocked() noexcept {
+    mLastLifecycleTick = std::chrono::steady_clock::now();
     ++mBindingGeneration;
     mActive.store(false, std::memory_order_release);
     mLiveSession = false;

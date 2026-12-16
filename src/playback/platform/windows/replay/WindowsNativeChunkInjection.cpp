@@ -135,19 +135,6 @@ bool WindowsNativeChunkInjection::retainChunk(int32_t dimensionId, core::replay:
     return true;
 }
 
-void WindowsNativeChunkInjection::releaseChunk(int32_t dimensionId, core::replay::ChunkColumnKey column) {
-    RetainedChunks::node_type released;
-    {
-        std::scoped_lock lock(mMutex);
-        released = mRetainedChunks.extract(
-            ColumnKey{
-                dimensionId,
-                ChunkPos{column.x, column.z}
-        }
-        );
-    }
-}
-
 void WindowsNativeChunkInjection::releaseRetainedChunks() {
     RetainedChunks released;
     {

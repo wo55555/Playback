@@ -100,27 +100,6 @@ visuals::EntityRenderPose actorPose(Actor const& actor) {
 
 } // namespace
 
-std::vector<ports::ReplayEntityInfo> WindowsNativeEntityView::nativeReplayEntities() const {
-    std::lock_guard lock(mReplayEntitiesMutex);
-    return mReplayEntities;
-}
-
-std::vector<ports::ReplayPlayerInfo> WindowsNativeEntityView::nativeReplayPlayers() const {
-    std::vector<ports::ReplayPlayerInfo> players;
-    {
-        std::lock_guard lock(mReplayPlayersMutex);
-        players.reserve(mReplayPlayers.size());
-        for (auto const& [uuid, record] : mReplayPlayers) {
-            players.push_back({uuid, record.name, record.recorder, record.present});
-        }
-    }
-    std::sort(players.begin(), players.end(), [](auto const& a, auto const& b) {
-        if (a.recorder != b.recorder) return a.recorder;
-        return a.name < b.name;
-    });
-    return players;
-}
-
 void WindowsNativeEntityView::setEntityVisibility(core::replay::EntityVisibilityState const& state) {
     visuals::setEntityVisibility(state);
 }

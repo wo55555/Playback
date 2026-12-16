@@ -34,6 +34,7 @@ class MinimalGameRuntime final : public ports::IGameRuntime {
 public:
     [[nodiscard]] ports::RuntimeCapabilities              capabilities() const noexcept override { return {}; }
     [[nodiscard]] uint64_t                                worldSessionId() const noexcept override { return 0; }
+    [[nodiscard]] ports::ActiveWorldIdentity              activeWorldIdentity() const override { return {}; }
     [[nodiscard]] ports::LocalIdentitySnapshot            readLocalIdentity() const override { return {}; }
     [[nodiscard]] bool                                    isInWorld() const noexcept override { return false; }
     [[nodiscard]] bool                                    isInServer() const noexcept override { return false; }
@@ -62,6 +63,7 @@ public:
     void setHudHidden(bool) override {}
 
     void launchWorldAsync(std::string, core::replay::ReplayWorldSpec, LaunchWorldCallback) override {}
+    void cancelPendingWorldLaunch() override {}
     void requestLeaveWorldAsync() override {}
     void deleteWorldAsync(std::string, std::filesystem::path) override {}
 
@@ -103,6 +105,7 @@ public:
     void                                    setEntityVisibility(core::replay::EntityVisibilityState const&) override {}
     void                                    clearEntityVisibility() override {}
     void                                    clearReplayParticles() override {}
+    void                                    ageReplayParticles() override {}
     void                                    setExportTimelineActive(bool) override {}
     [[nodiscard]] ports::IDimensionRuntime& dimensionRuntime() noexcept override { return mDimensionRuntime; }
 

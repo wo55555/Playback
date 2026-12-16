@@ -6,11 +6,10 @@ namespace playback::platform::io {
 
 class LibzipArchive final : public ports::IZipArchive {
 public:
-    [[nodiscard]] std::optional<std::string> readEntry(
+    [[nodiscard]] ports::ZipEntryReadResult readEntryDetailed(
         std::filesystem::path const& archivePath,
         std::string_view             entryName,
-        std::size_t                  maxBytes,
-        std::string*                 error = nullptr
+        std::size_t                  maxBytes
     ) const override;
 
     [[nodiscard]] bool hasEntry(std::filesystem::path const& archivePath, std::string_view entryName) const override;
@@ -26,7 +25,7 @@ public:
         std::filesystem::path const&             archivePath,
         std::vector<ports::ZipWriteEntry> const& entries,
         std::string&                             error
-    ) const override;
+    ) const;
 };
 
 } // namespace playback::platform::io

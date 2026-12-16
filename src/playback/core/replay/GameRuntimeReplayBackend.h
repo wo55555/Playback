@@ -42,7 +42,6 @@ public:
 
     void                               setNativePorts(ports::NativeReplayPorts ports) noexcept;
     [[nodiscard]] ports::IWorldPicker* worldPicker() const noexcept { return mNativePorts.observerCamera; }
-    void                               setTargetGameVersion(std::string_view version) override;
     void                               resetWorldLifecycle() override;
     void                               setPacketCaptureEnabled(bool enabled) override;
     [[nodiscard]] ports::LivePose      readLivePose() const override;
@@ -255,10 +254,8 @@ private:
         [[nodiscard]] bool               alwaysApplyWeatherAndDaylight() const noexcept override { return false; }
         void                             notePrimeWeatherRenderer() override {}
 
-        void applyLevelTime(int ticks) override;
         void
         applyLevelTimeAsync(int ticks, ApplyCallback onComplete, ports::WorldWriteGuard const& guard = {}) override;
-        void writeWeather(float rain, float lightning, bool writeFog, float fog) override;
         void writeWeatherAsync(
             float                         rain,
             float                         lightning,
@@ -267,7 +264,6 @@ private:
             ApplyCallback                 onComplete,
             ports::WorldWriteGuard const& guard = {}
         ) override;
-        void setDaylightCycleStopped(bool stopped) override;
         void setDaylightCycleStoppedAsync(
             bool                          stopped,
             ApplyCallback                 onComplete,

@@ -75,6 +75,7 @@ public:
     void               setEntityVisibility(core::replay::EntityVisibilityState const& state) override;
     void               clearEntityVisibility() override;
     void               clearReplayParticles() override;
+    void               ageReplayParticles() override;
     void               setExportTimelineActive(bool active) override;
     [[nodiscard]] bool mountReplayResourcePacks(std::filesystem::path const& replayFile) override;
     void               unmountReplayResourcePacks() override;

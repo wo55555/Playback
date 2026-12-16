@@ -652,7 +652,7 @@ TEST(LocalPlayerRemapIntegrationTest, StopDropsUnresolvedPacketsBeforeIdentityAr
     testing::fakes::ScopedFakePlatformHost scopedHost(host);
     testing::fakes::FakeGameRuntime        runtime;
     GameRuntimeRecordingBackend            backend(runtime);
-    backend.onRecordingStarted({});
+    backend.onRecordingStarted({}, {});
     auto skin = buildPlayerSkinPayload(kLocalUuid, false, "skin");
     EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::PlayerSkin, skin));
     EXPECT_EQ(backend.sensitivePacketStats().deferredCount, 1u);
@@ -875,6 +875,10 @@ public:
     [[nodiscard]] std::optional<ports::AddActorHeader>
     parseAddActorHeader(std::string_view payload) const noexcept override {
         return mInner.parseAddActorHeader(payload);
+    }
+    [[nodiscard]] std::optional<ports::ActorSpawnIds>
+    parseActorSpawnIds(std::string_view payload) const noexcept override {
+        return mInner.parseActorSpawnIds(payload);
     }
     [[nodiscard]] std::optional<int64_t> parseRemoveActorUniqueId(std::string_view payload) const noexcept override {
         return mInner.parseRemoveActorUniqueId(payload);

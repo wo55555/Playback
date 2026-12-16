@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <iterator>
 #include <random>
 #include <stdexcept>
@@ -80,6 +81,45 @@ void setOptionalError(std::string* error, std::string message) {
 
 } // namespace
 
+struct RecordingEngine::CallbackGate {
+    std::mutex              mutex;
+    std::condition_variable cv;
+    bool                    accepting = true;
+    std::size_t             inFlight  = 0;
+};
+
+class RecordingEngine::InFlightLease {
+public:
+    [[nodiscard]] static InFlightLease tryAcquire(std::shared_ptr<CallbackGate> const& gate) {
+        std::lock_guard lock(gate->mutex);
+        if (!gate->accepting) {
+            return InFlightLease(nullptr);
+        }
+        ++gate->inFlight;
+        return InFlightLease(gate);
+    }
+
+    InFlightLease(InFlightLease const&)            = delete;
+    InFlightLease& operator=(InFlightLease const&) = delete;
+
+    ~InFlightLease() {
+        if (!mGate) {
+            return;
+        }
+        std::lock_guard lock(mGate->mutex);
+        if (--mGate->inFlight == 0) {
+            mGate->cv.notify_all();
+        }
+    }
+
+    explicit operator bool() const noexcept { return static_cast<bool>(mGate); }
+
+private:
+    explicit InFlightLease(std::shared_ptr<CallbackGate> gate) noexcept : mGate(std::move(gate)) {}
+
+    std::shared_ptr<CallbackGate> mGate;
+};
+
 RecordingEngine::RecordingEngine(ports::IRecordingBackend& backend, std::filesystem::path replaysDirOverride)
 : mBackend(backend),
   mAlive(std::make_shared<std::atomic<bool>>(true)),
@@ -96,10 +136,7 @@ RecordingEngine::RecordingEngine(
 
 RecordingEngine::~RecordingEngine() {
     mAlive->store(false, std::memory_order_release);
-    if (mObserverAttached.load(std::memory_order_acquire)) {
-        mBackend.setInboundPacketObserver({});
-        mObserverAttached.store(false, std::memory_order_release);
-    }
+    detachPacketObserver();
     waitForExport();
 
     std::unique_ptr<core::format::AsyncArchiveWriter> writerToCancel;
@@ -142,28 +179,31 @@ void RecordingEngine::setDimensionTransitionTimeoutTicks(int ticks) noexcept {
 }
 
 void RecordingEngine::attachPacketObserver() {
-    auto alive = mAlive;
-    mBackend.setInboundPacketObserver([this, alive](ports::ObservedInboundPacket packet) {
-        if (!alive->load(std::memory_order_acquire)) {
-            return;
+    std::lock_guard observerLock(mObserverMutex);
+    if (mCallbackGate) {
+        return;
+    }
+    auto const gate = std::make_shared<CallbackGate>();
+    mCallbackGate   = gate;
+    mBackend.setInboundPacketObserver([this, gate](ports::ObservedInboundPacket packet) {
+        if (auto lease = InFlightLease::tryAcquire(gate)) {
+            onObservedPacket(packet.packetId, std::move(packet.payload), packet.serializationMode);
         }
-        onObservedPacket(packet.packetId, std::move(packet.payload), packet.serializationMode);
     });
     mBackend.setCaptureCallbacks({
         .onLocalViewFrame =
-            [this, alive](float alpha) {
-                if (alive->load(std::memory_order_acquire)) recordLocalViewFrame(alpha);
+            [this, gate](float alpha) {
+                if (auto lease = InFlightLease::tryAcquire(gate)) recordLocalViewFrame(alpha);
             },
         .onDimensionTransitionPending =
-            [this, alive](int32_t target) {
-                if (alive->load(std::memory_order_acquire)) notifyDimensionTransitionPending(target);
+            [this, gate](int32_t target) {
+                if (auto lease = InFlightLease::tryAcquire(gate)) notifyDimensionTransitionPending(target);
             },
         .onMemorySound =
-            [this, alive](auto... args) {
-                if (alive->load(std::memory_order_acquire)) recordMemorySound(args...);
+            [this, gate](auto... args) {
+                if (auto lease = InFlightLease::tryAcquire(gate)) recordMemorySound(args...);
             },
     });
-    mObserverAttached.store(true, std::memory_order_release);
 
     bool const captureReady = mBackend.capabilities().packetCapture;
     bool const inWorld      = mBackend.isInWorld();
@@ -174,10 +214,24 @@ void RecordingEngine::attachPacketObserver() {
 }
 
 void RecordingEngine::detachPacketObserver() {
-    mObserverAttached.store(false, std::memory_order_release);
+    std::lock_guard observerLock(mObserverMutex);
+    auto const      gate = mCallbackGate;
+    if (!gate) {
+        applyPacketCaptureEnabled(false);
+        return;
+    }
+    {
+        std::lock_guard lock(gate->mutex);
+        gate->accepting = false;
+    }
     mBackend.setInboundPacketObserver({});
     mBackend.setCaptureCallbacks({});
-    applyPacketCaptureEnabled(false);
+    applyPacketCaptureEnabled(false, true);
+
+    // Backend copies may still run, but only previously admitted callbacks can touch this engine.
+    std::unique_lock lock(gate->mutex);
+    gate->cv.wait(lock, [&] { return gate->inFlight == 0; });
+    mCallbackGate.reset();
 }
 
 bool RecordingEngine::startRecording(std::string* error) {

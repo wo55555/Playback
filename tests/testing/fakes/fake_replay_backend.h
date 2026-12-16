@@ -20,7 +20,6 @@ public:
     void                                           setUsingPersistentChunks(bool) override {}
     [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override { return {}; }
 
-    void                                                  setTargetGameVersion(std::string_view) override {}
     void                                                  resetWorldLifecycle() override {}
     void                                                  setPacketCaptureEnabled(bool) override {}
     [[nodiscard]] ports::LivePose                         readLivePose() const override { return {}; }

@@ -222,6 +222,7 @@ public:
     void clearEntityVisibility() override { ++clearEntityVisibilityCalls; }
 
     void clearReplayParticles() override { ++clearReplayParticlesCalls; }
+    void ageReplayParticles() override { ++ageReplayParticlesCalls; }
 
     void setExportTimelineActive(bool active) override { exportTimelineActiveCalls.push_back(active); }
 
@@ -351,6 +352,7 @@ public:
     std::vector<core::replay::EntityVisibilityState>           entityVisibilityCalls;
     int                                                        clearEntityVisibilityCalls{0};
     int                                                        clearReplayParticlesCalls{0};
+    int                                                        ageReplayParticlesCalls{0};
     std::vector<bool>                                          exportTimelineActiveCalls;
 
     std::vector<ports::DimensionTeleportRequest> teleportRequests;

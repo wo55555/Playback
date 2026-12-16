@@ -140,7 +140,6 @@ public:
     [[nodiscard]] virtual ServerResourcePackStatus  serverResourcePackStatus() const noexcept = 0;
 
     // Runtime controls
-    virtual void                                           setTargetGameVersion(std::string_view version)     = 0;
     virtual void                                           resetWorldLifecycle()                              = 0;
     virtual void                                           setPacketCaptureEnabled(bool enabled)              = 0;
     [[nodiscard]] virtual LivePose                         readLivePose() const                               = 0;

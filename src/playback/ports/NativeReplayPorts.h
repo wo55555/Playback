@@ -74,7 +74,6 @@ public:
     [[nodiscard]] virtual ApplyResult applyRequestModeLevelChunkDirect(std::string_view payload)             = 0;
     [[nodiscard]] virtual ApplyResult applySubChunkDirect(std::string_view payload)                          = 0;
     [[nodiscard]] virtual bool        retainChunk(int32_t dimensionId, core::replay::ChunkColumnKey column)  = 0;
-    virtual void                      releaseChunk(int32_t dimensionId, core::replay::ChunkColumnKey column) = 0;
     virtual void                      releaseRetainedChunks()                                                = 0;
     virtual void                      setNativeChunkSuppression(bool enabled)                                = 0;
     [[nodiscard]] virtual InjectionDrainStatus
@@ -95,9 +94,7 @@ public:
         virtual ~RenderPoseScope() = default;
     };
 
-    virtual ~INativeEntityView()                                                     = default;
-    [[nodiscard]] virtual std::vector<ReplayEntityInfo> nativeReplayEntities() const = 0;
-    [[nodiscard]] virtual std::vector<ReplayPlayerInfo> nativeReplayPlayers() const  = 0;
+    virtual ~INativeEntityView() = default;
     [[nodiscard]] virtual std::optional<keyframe::CameraRenderState>
     sampleEntityAnchor(core::replay::ReplaySampleTime const& time, int64_t actorId) const = 0;
     [[nodiscard]] virtual std::unique_ptr<RenderPoseScope>
@@ -127,12 +124,8 @@ public:
     [[nodiscard]] virtual std::optional<CapturedCameraPose> captureClientCamera() const                   = 0;
     virtual void                      pinCameraForRender(keyframe::CameraRenderState const& pose)         = 0;
     virtual void                      setObserverPose(keyframe::CameraRenderState const& pose)            = 0;
-    virtual void                      parkObserverAtPose(keyframe::CameraRenderState const& pose)         = 0;
-    virtual void                      teleportReplayPlayer(keyframe::CameraRenderState const& pose)       = 0;
-    virtual void                      syncObserverServerPosition(keyframe::CameraRenderState const& pose) = 0;
     virtual void                      invalidateObserverServerSync() noexcept                             = 0;
     [[nodiscard]] virtual bool        hasPendingObserverServerSync() const noexcept                       = 0;
-    [[nodiscard]] virtual Perspective perspective() const                                                 = 0;
     virtual void                      setPerspective(Perspective perspective)                             = 0;
     [[nodiscard]] virtual state::editing::model::Vec3
     clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const = 0;

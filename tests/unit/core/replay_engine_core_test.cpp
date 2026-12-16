@@ -15,6 +15,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -1121,7 +1122,8 @@ TEST(ReplayPacketStreamerTest, StreamsSeededArchiveAndDeduplicatesSubChunkWaves)
 
     std::filesystem::path const archivePath("memory/streamer_test.playback");
     std::string                 err;
-    ASSERT_TRUE(writer.finishAndSave(fakeZip, archivePath, &err));
+    ASSERT_TRUE(writer.finishAndSave(fakeZip, archivePath, &err)) << err;
+    ASSERT_TRUE(fakeZip.hasEntry(archivePath, "metadata.json"));
 
     FakeGameRuntime          runtime;
     GameRuntimeReplayBackend backend(runtime);
@@ -3818,6 +3820,31 @@ void checkLongSeekCatchUp(bool exportSeek) {
 TEST(ReplayArchiveDispatchTest, PreviewSeekFlushesBulkMovesBeforeFinalFortyTicks) { checkLongSeekCatchUp(false); }
 
 TEST(ReplayArchiveDispatchTest, LongExportSeekNeverEntersBulkMode) { checkLongSeekCatchUp(true); }
+
+TEST(ReplayEngineTest, ControlPlaneMeasuresElapsedTimeAndRefreshesBaselineOnFrame) {
+    struct Backend final : playback::testing::StubReplayBackend {
+        std::vector<float> deltas;
+        void               tickWorldLifecycle(float dtSeconds) override { deltas.push_back(dtSeconds); }
+    } backend;
+    ReplayEngine engine{backend};
+    using Clock = std::chrono::steady_clock;
+    engine.updateControlPlane();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    engine.updateControlPlane();
+    ASSERT_EQ(backend.deltas.size(), 2u);
+    EXPECT_GT(backend.deltas.back(), 0.0f);
+
+    // Bound the next delta by measured wall time so scheduling delays cannot cause a false failure.
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    auto const beforeFrame = Clock::now();
+    engine.tickFrame(0.05f);
+    engine.updateControlPlane();
+    auto const sinceFrame = std::chrono::duration<float>(Clock::now() - beforeFrame).count();
+    ASSERT_EQ(backend.deltas.size(), 4u);
+    EXPECT_FLOAT_EQ(backend.deltas[2], 0.05f);
+    EXPECT_GE(backend.deltas[3], 0.0f);
+    EXPECT_LE(backend.deltas[3], sinceFrame);
+}
 
 struct FrameReplayTestSession {
     FakePlatformHost           host;

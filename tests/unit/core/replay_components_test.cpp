@@ -1,13 +1,19 @@
+#include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
+#include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayChunkSchedule.h"
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayModDataRouter.h"
+#include "playback/core/replay/ReplayPacketStreamer.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/ports/ZipArchive.h"
 
 #include <chrono>
@@ -16,11 +22,14 @@
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
+#include "testing/fakes/fake_game_runtime.h"
+#include "testing/fakes/fake_replay_backend.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::replay {
@@ -38,33 +47,27 @@ public:
         return mEntries.contains(std::string(entryName));
     }
 
-    [[nodiscard]] std::optional<std::string> readEntry(
+    [[nodiscard]] ports::ZipEntryReadResult readEntryDetailed(
         std::filesystem::path const& /*archivePath*/,
         std::string_view entryName,
-        std::size_t      maxBytes,
-        std::string* /*error*/
+        std::size_t      maxBytes
     ) const override {
         ++mReadEntryCallCount;
         mLastEntryName = std::string(entryName);
         auto const it  = mEntries.find(mLastEntryName);
-        if (it == mEntries.end() || it->second.size() > maxBytes) {
-            return std::nullopt;
+        if (it == mEntries.end()) {
+            return {ports::ZipEntryReadStatus::NotFound, {}, "Missing entry"};
         }
-        return it->second;
+        if (it->second.size() > maxBytes) {
+            return {ports::ZipEntryReadStatus::TooLarge, {}, "Entry exceeds size limit"};
+        }
+        return {ports::ZipEntryReadStatus::Ok, it->second, {}};
     }
 
     [[nodiscard]] bool replaceEntry(
         std::filesystem::path const& /*archivePath*/,
         std::string_view /*entryName*/,
         std::string_view /*content*/,
-        std::string& /*error*/
-    ) const override {
-        return false;
-    }
-
-    [[nodiscard]] bool writeArchive(
-        std::filesystem::path const& /*archivePath*/,
-        std::vector<ports::ZipWriteEntry> const& /*entries*/,
         std::string& /*error*/
     ) const override {
         return false;
@@ -77,6 +80,119 @@ private:
     mutable int                                  mReadEntryCallCount{0};
     mutable std::string                          mLastEntryName;
 };
+
+std::string indexedSubChunkPayload() {
+    ports::SubChunkEntryData entry{};
+    entry.coord              = {0, 0, 4, 0};
+    entry.result             = 1;
+    entry.serializedSubChunk = std::string("\x09\x00\x01\x02", 4);
+    return ports::packetCodec().encodeSubChunkPacket(0, 0, 4, 0, std::span{&entry, 1});
+}
+
+TEST(ReplayPacketStreamerTest, IndexedSnapshotTicketCompletesAtCacheInsertion) {
+    ReplayPacketStreamer streamer;
+    streamer.beginExternalStream();
+    streamer.beginExternalSnapshot(0, {});
+    auto const ticket =
+        streamer.pushExternalPacket(protocol::PacketIds::SubChunkPacket, indexedSubChunkPayload(), false, false, false);
+    ASSERT_TRUE(ticket.has_value());
+    EXPECT_EQ(streamer.packetTicketState(*ticket), ReplayPacketStreamer::PacketTicketState::Pending);
+    streamer.endExternalSnapshot();
+    ASSERT_EQ(streamer.indexedSubChunkCount(), 1u);
+    EXPECT_TRUE(streamer.isPacketTicketCompleted(*ticket));
+    EXPECT_EQ(streamer.pendingSubChunkCount(), 0u);
+}
+
+TEST(ReplayPacketStreamerTest, MixedSnapshotSettlesIndexedAndFallbackTickets) {
+    playback::testing::fakes::FakeGameRuntime runtime;
+    ReplayPacketStreamer                      streamer;
+    streamer.beginExternalStream();
+    streamer.beginExternalSnapshot(0, {});
+    auto const push = [&](std::string_view payload) {
+        return streamer.pushExternalPacket(protocol::PacketIds::SubChunkPacket, payload, false, false, false);
+    };
+    auto const indexed  = push(indexedSubChunkPayload());
+    auto const fallback = push("bad");
+    ASSERT_TRUE(indexed.has_value());
+    ASSERT_TRUE(fallback.has_value());
+    streamer.endExternalSnapshot();
+    ASSERT_EQ(streamer.indexedSubChunkCount(), 1u);
+    EXPECT_TRUE(streamer.isPacketTicketCompleted(*indexed));
+    EXPECT_EQ(streamer.packetTicketState(*fallback), ReplayPacketStreamer::PacketTicketState::Pending);
+    streamer.tickSubChunkWaves(2.0f, 0);
+    ASSERT_EQ(streamer.pendingSubChunkCount(), 1u);
+    streamer.dispatchInjectBatch(runtime, true);
+    runtime.drainGameThreadTasks();
+    EXPECT_EQ(streamer.injectedOkCount(), 1u);
+    EXPECT_TRUE(streamer.isPacketTicketCompleted(*indexed));
+    EXPECT_TRUE(streamer.isPacketTicketCompleted(*fallback));
+    EXPECT_TRUE(streamer.isInitialSnapshotDrained());
+}
+
+TEST(ReplayArchiveDispatchTest, MatchesStreamerSubjectPrecedenceWhenPlayerListPrecedesAddPlayer) {
+    format::PlaybackChunkWriter writer;
+    writer.writeHeader();
+    writer.startSnapshot();
+    writer.writeSnapshotContext(format::PlaybackSnapshotContext{.dimensionId = 0, .dimensionName = "overworld"});
+    playback::testing::fakes::FakeGameRuntime runtime;
+    ReplayPacketStreamer                      streamer;
+    streamer.beginExternalStream();
+    auto const addPlayer = [&](uint8_t tag, bool listed, bool local) {
+        ports::MinimalAddPlayerSpec player{};
+        player.uuid[0]   = tag;
+        player.name      = "Player" + std::to_string(tag);
+        player.runtimeId = 5000 + tag;
+        player.uniqueId  = 2000 + tag;
+        if (listed) {
+            format::ByteBuffer list;
+            list.writeByte(0);
+            list.writeUnsignedVarInt(1);
+            list.write(player.uuid.data(), player.uuid.size());
+            list.writeVarInt64(player.uniqueId);
+            list.writeString(player.name);
+            writer.writeGamePacket(protocol::PacketIds::PlayerList, list.view());
+            streamer.pushExternalPacket(protocol::PacketIds::PlayerList, list.view(), false, false, false);
+        }
+        auto const payload = ports::packetCodec().encodeMinimalAddPlayer(player);
+        if (local) writer.writeCreateLocalPlayer(payload);
+        else writer.writeGamePacket(protocol::PacketIds::AddPlayer, payload);
+        streamer.pushExternalPacket(protocol::PacketIds::AddPlayer, payload, false, local, false);
+        return protocol::formatUuidString(player.uuid);
+    };
+    auto const listed   = addPlayer(1, true, false);
+    auto const fallback = addPlayer(2, false, false);
+    auto const local    = addPlayer(3, true, true);
+    streamer.dispatchInjectBatch(runtime, true);
+    runtime.drainGameThreadTasks();
+    ASSERT_EQ(streamer.injectedOkCount(), 5u);
+    writer.endSnapshot();
+    writer.writeNextTick();
+
+    format::PlaybackMeta meta;
+    meta.schemaVersion   = format::PlaybackMeta::SchemaVersion;
+    meta.replayUuid      = "subject-precedence";
+    meta.name            = "SubjectPrecedence";
+    meta.worldName       = "TestWorld";
+    meta.totalTicks      = 1;
+    meta.gameVersion     = "1.26.60";
+    meta.protocolVersion = 944;
+    meta.chunks.insert("chunk_0.bin", format::PlaybackChunkMeta{1, false});
+    FakeZipArchive zip;
+    zip.setEntry("metadata.json", meta.toJson());
+    zip.setEntry("chunk_0.bin", writer.popBuffer());
+    playback::testing::StubReplayBackend backend;
+    ReplayArchiveDispatch                dispatch;
+    std::string                          error;
+    ASSERT_TRUE(dispatch.open(zip, "memory/subjects.playback", "1.26.60", 944, &error)) << error;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &error)) << error;
+    auto const check = [&](std::string_view uuid, int64_t expected) {
+        EXPECT_EQ(streamer.resolveSubjectRawId(uuid), std::optional<int64_t>{expected});
+        EXPECT_EQ(dispatch.resolveSubjectRawId(uuid), std::optional<int64_t>{expected});
+    };
+    check(listed, 2001);
+    check(fallback, 5002);
+    check(local, protocol::kRecordedPlayerUniqueId);
+}
 
 ReplayChunkSchedule makeSampleSchedule() {
     ReplayChunkSchedule                          schedule;

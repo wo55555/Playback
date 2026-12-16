@@ -13,7 +13,6 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/ports/PacketCodec.h"
-#include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/models/CameraKeyframe.h"
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
@@ -485,7 +484,6 @@ TEST(ReplayEngineExportTest, ExportObserverViewpointUsesFreeCameraNotLiveActor) 
     runtime.livePose = ports::LivePose{1.50f, 50.72f, 102.50f, 90.0f, -15.0f, 60.0f, true};
 
     GameRuntimeReplayBackend replayBackend(runtime);
-    replayBackend.setTargetGameVersion(ports::platformHost().currentGameVersion());
     ReplayEngine engine(replayBackend);
     ASSERT_TRUE(engine.start("memory/export_observer.playback")) << "runtime engine failed to start";
     // The second frame completes the dedicated world launch and primes the initial snapshot.

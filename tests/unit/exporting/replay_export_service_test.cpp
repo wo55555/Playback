@@ -148,6 +148,10 @@ public:
     }
     [[nodiscard]] bool                  start(std::filesystem::path const&) override { return false; }
     void                                requestStop() override {}
+    [[nodiscard]] bool                  requestReloadCurrentReplay(int) override { return false; }
+    [[nodiscard]] bool                  hasPendingReload() const noexcept override { return false; }
+    [[nodiscard]] bool                  replayHasServerResourcePacks() const noexcept override { return false; }
+    [[nodiscard]] bool loadedWithServerResourcePacksDisabled() const noexcept override { return false; }
     [[nodiscard]] bool                  isActive() const noexcept override { return active; }
     [[nodiscard]] bool                  hasJoinedReplayWorld() const noexcept override { return false; }
     [[nodiscard]] bool                  isReplayWorldReady() const override { return false; }
@@ -207,11 +211,71 @@ public:
     void               resetThirdPersonOrbit() override {}
     void               requestParkObserver(keyframe::CameraRenderState const&) override {}
     void               requestTeleportToRecordedPlayer() override {}
-    // OfflineRenderBoundary::open asks the session to begin the timeline. The port default returns false and the
-    // boundary then refuses to open.
+    [[nodiscard]] std::optional<int64_t> resolveReplaySubjectRawId(std::string const&) const override {
+        return std::nullopt;
+    }
+    [[nodiscard]] uint64_t entityBindingRevision() const override { return 0; }
+    void                   setTimeOfDayOverride(std::optional<double>) noexcept override {}
+    void                   setWeatherOverride(core::replay::ReplayWeatherMode) noexcept override {}
+    void                   enforceReplayWorldTime(std::optional<float>) override {}
+    void                   setSolidSky(bool, uint32_t) noexcept override {}
+    void                   applyEntityVisibility(state::editing::model::SceneVisibility const&, uint64_t) override {}
+    void                   clearEntityVisibility() override {}
+    void                   invalidateEntityVisibility() noexcept override {}
+
+    // Record front-end reentry separately from legitimate timeline calls.
+    [[nodiscard]] bool         isExportAvailable() const override { return recordCall(); }
+    [[nodiscard]] bool         isExportFormatAvailable(ExportFormat) const override { return recordCall(); }
+    [[nodiscard]] bool         isExportActive() const override { return recordCall(); }
+    [[nodiscard]] ExportStatus exportStatus() const override {
+        recordCall();
+        return {};
+    }
+    void setExportRendererAvailable(bool) override { recordCall(); }
+    [[nodiscard]] bool
+    startExport(ExportSettings, state::editing::model::EditorStateExt const&, std::optional<std::string>) override {
+        return recordCall();
+    }
+    void               failExport(ExportError, std::string) override { recordCall(); }
+    void               cancelExport() override { recordCall(); }
+    [[nodiscard]] bool pauseExport() override { return recordCall(); }
+    [[nodiscard]] bool resumeExport() override { return recordCall(); }
+    void               resetExport() override { recordCall(); }
+    void               tickExportBeforeClientUpdate() override { recordCall(); }
+    void               tickExportDuringGraphics() override { recordCall(); }
+    void               tickExport() override { recordCall(); }
+
+    [[nodiscard]] std::optional<keyframe::CameraRenderState> currentCameraViewpoint() const noexcept override {
+        return std::nullopt;
+    }
+    [[nodiscard]] std::optional<keyframe::CameraRenderState> exportCameraViewpoint() const noexcept override {
+        return std::nullopt;
+    }
+    void setExportCameraViewpoint(std::optional<keyframe::CameraRenderState>) noexcept override {}
+    void updateExportObserver(keyframe::CameraRenderState const&) override {}
+    void setExportCompatCamera(state::editing::model::CameraKeyframeMode, std::optional<std::string>) override {}
     [[nodiscard]] bool beginExportTimeline(int) override { return true; }
     [[nodiscard]] bool beginExportCutSeek(int, bool) override { return true; }
     void               endExportTimeline() override {}
+    [[nodiscard]] ports::ReplayExportTickState prepareExportTick(int) override {
+        return ports::ReplayExportTickState::Unavailable;
+    }
+    [[nodiscard]] bool  finishExportTimelineInitialization() override { return false; }
+    [[nodiscard]] bool  isDimensionTransitionPending() const noexcept override { return false; }
+    void                setPreviewClipMuted(bool) noexcept override {}
+    [[nodiscard]] float previewAudioVolume() const noexcept override { return 1.0f; }
+    [[nodiscard]] bool  isPreviewAudioMuted() const noexcept override { return false; }
+    void                updateExternalAudioPreview(
+                       state::editing::model::EditorStateExt const&,
+                       long double,
+                       bool,
+                       bool,
+                       bool,
+                       float,
+                       bool
+                   ) override {}
+    void stopExternalAudioPreview() override {}
+    void saveLayoutPreferences() override {}
 
     [[nodiscard]] std::vector<ports::ReplayPlayerInfo> replayPlayers() const override { return {}; }
     [[nodiscard]] std::vector<ports::ReplayEntityInfo> replayEntities() const override { return {}; }
@@ -221,7 +285,13 @@ public:
     bool paused{false};
     int  setPausedCalls{};
 
-    mutable std::vector<int> calls;
+    mutable int exportFrontEndCalls{};
+
+private:
+    bool recordCall() const {
+        ++exportFrontEndCalls;
+        return false;
+    }
 };
 
 struct ServiceHarness {
@@ -535,7 +605,7 @@ TEST(ReplayExportServiceTest, ServiceDoesNotReenterSessionExport) {
 
     // The service drives the session's timeline, never its export front end, so a session that is itself the engine
     // cannot recurse through these calls.
-    EXPECT_TRUE(harness.session.calls.empty());
+    EXPECT_EQ(harness.session.exportFrontEndCalls, 0);
 }
 
 } // namespace
@@ -629,7 +699,7 @@ TEST(ReplayEngineExportFrontEndTest, TickForwardingOrder) {
 
     EXPECT_TRUE(engine.isExportActive());
     EXPECT_EQ(engine.exportStatus().state, exporting::ExportState::Paused);
-    EXPECT_TRUE(harness.session.calls.empty());
+    EXPECT_EQ(harness.session.exportFrontEndCalls, 0);
 }
 
 } // namespace

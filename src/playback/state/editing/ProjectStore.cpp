@@ -5,7 +5,10 @@
 #include "playback/state/editing/ProjectSerializer.h"
 #include "playback/utils/PathUtils.h"
 
+#include <chrono>
+#include <exception>
 #include <fstream>
+#include <iterator>
 #include <system_error>
 #include <utility>
 
@@ -25,6 +28,83 @@ std::string sanitizeStem(std::string_view replayPath) {
         }
     }
     return stem;
+}
+
+enum class LoadResult { Valid, Invalid, ReadError };
+
+LoadResult loadValidatedFile(
+    std::filesystem::path const& path,
+    model::EditorStateExt&       project,
+    std::string&                 payload,
+    std::string&                 error
+) {
+    std::error_code ec;
+    auto const      size = std::filesystem::file_size(path, ec);
+    std::ifstream   input(path, std::ios::binary);
+    if (ec || !input) {
+        error = "unable to open " + core::util::pathToUtf8(path);
+        return LoadResult::ReadError;
+    }
+    payload.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    if (input.bad() || payload.size() != size) {
+        error = "incomplete read of " + core::util::pathToUtf8(path);
+        return LoadResult::ReadError;
+    }
+    try {
+        return deserializeProject(payload, project, error) ? LoadResult::Valid : LoadResult::Invalid;
+    } catch (std::exception const& e) {
+        error = e.what();
+        return LoadResult::Invalid;
+    }
+}
+
+// Reserve both staging names exclusively on the destination filesystem, even across processes.
+struct SaveStaging {
+    std::filesystem::path directory;
+    std::filesystem::path primary;
+    std::filesystem::path backup;
+
+    bool create(std::filesystem::path const& parent, std::string& error) {
+        auto const      stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        std::error_code ec;
+        for (int i = 0; i < 16; ++i) {
+            auto candidate = parent / (".pbproj.tmp." + std::to_string(stamp) + "." + std::to_string(i));
+            if (std::filesystem::create_directory(candidate, ec)) {
+                directory = std::move(candidate);
+                primary   = directory / "project";
+                backup    = directory / "backup";
+                return true;
+            }
+            if (ec) break;
+        }
+        error = "unable to stage project: " + (ec ? ec.message() : std::string("temporary name collision"));
+        return false;
+    }
+
+    ~SaveStaging() {
+        if (directory.empty()) return;
+        std::error_code ec;
+        std::filesystem::remove(primary, ec);
+        std::filesystem::remove(backup, ec);
+        std::filesystem::remove(directory, ec);
+    }
+};
+
+bool writeCheckedFile(std::filesystem::path const& path, std::string const& payload, std::string& error) {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    if (!output) {
+        error = "unable to open " + core::util::pathToUtf8(path);
+        return false;
+    }
+    output << payload;
+    output.flush();
+    output.close();
+    std::error_code ec;
+    auto const      size = std::filesystem::file_size(path, ec);
+    if (!output.fail() && !output.bad() && !ec && size != 0 && size == payload.size()) return true;
+    error = "write, flush or close failed for " + core::util::pathToUtf8(path);
+    if (ec) error += ": " + ec.message();
+    return false;
 }
 
 } // namespace
@@ -51,64 +131,54 @@ bool ProjectStore::save(model::EditorStateExt const& project, std::filesystem::p
     auto const      parent = path.parent_path();
     if (!parent.empty()) {
         std::filesystem::create_directories(parent, ec);
-        if (ec && !std::filesystem::is_directory(parent)) {
+        if (ec) {
             error = ec.message();
             return false;
         }
     }
 
-    auto const temporary = std::filesystem::path(path).concat(".tmp");
-    {
-        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-        if (!output) {
-            error = "unable to open " + core::util::pathToUtf8(temporary);
-            return false;
-        }
-        output << serializeProject(project);
-        if (!output) {
-            error = "write failed for " + core::util::pathToUtf8(temporary);
-            return false;
-        }
-    }
-
-    if (exists(path)) {
-        auto const      backup = backupPathFor(path);
-        std::error_code backupEc;
-        std::filesystem::copy_file(path, backup, std::filesystem::copy_options::overwrite_existing, backupEc);
-        if (backupEc) {
-            ports::logWarn(
-                "Unable to update backup project {}: {}",
-                core::util::pathToUtf8(backup),
-                backupEc.message()
-            );
-        }
-    }
-
-    ec.clear();
-    std::filesystem::rename(temporary, path, ec);
-    if (ec) {
-        std::error_code removeEc;
-        std::filesystem::remove(temporary, removeEc);
-        error = ec.message();
+    SaveStaging staging;
+    if (!staging.create(parent, error) || !writeCheckedFile(staging.primary, serializeProject(project), error)) {
         return false;
     }
+
+    bool const hasPrimary = std::filesystem::exists(path, ec);
+    if (ec) {
+        error = "unable to inspect project " + core::util::pathToUtf8(path) + ": " + ec.message();
+        return false;
+    }
+    if (hasPrimary) {
+        model::EditorStateExt previous;
+        std::string           payload;
+        auto const            result = loadValidatedFile(path, previous, payload, error);
+        if (result == LoadResult::ReadError) return false;
+        if (result == LoadResult::Valid) {
+            // Rotate exactly the bytes we validated. A corrupt primary must leave .old intact.
+            if (!writeCheckedFile(staging.backup, payload, error)) return false;
+            auto const backup = backupPathFor(path);
+            std::filesystem::rename(staging.backup, backup, ec);
+            if (ec) {
+                error = "unable to replace project backup " + core::util::pathToUtf8(backup) + ": " + ec.message();
+                return false;
+            }
+        }
+    }
+
+    // Replace in place: a failed rename leaves the primary and any valid backup available.
+    std::filesystem::rename(staging.primary, path, ec);
+    if (ec) {
+        error = "unable to commit project " + core::util::pathToUtf8(path) + ": " + ec.message();
+        return false;
+    }
+    error.clear();
     return true;
 }
 
 bool ProjectStore::load(std::filesystem::path const& path, model::EditorStateExt& project, std::string& error) {
-    auto const loadFile = [](std::filesystem::path const& filePath, model::EditorStateExt& out, std::string& outError) {
-        std::ifstream input(filePath, std::ios::binary);
-        if (!input) {
-            outError = "unable to open " + core::util::pathToUtf8(filePath);
-            return false;
-        }
-        std::string const payload{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-        return deserializeProject(payload, out, outError);
-    };
-
     model::EditorStateExt loaded;
+    std::string           payload;
     std::string           primaryError;
-    if (loadFile(path, loaded, primaryError)) {
+    if (loadValidatedFile(path, loaded, payload, primaryError) == LoadResult::Valid) {
         project = std::move(loaded);
         error.clear();
         return true;
@@ -119,7 +189,7 @@ bool ProjectStore::load(std::filesystem::path const& path, model::EditorStateExt
         if (exists(backup)) {
             model::EditorStateExt recovered;
             std::string           backupError;
-            if (loadFile(backup, recovered, backupError)) {
+            if (loadValidatedFile(backup, recovered, payload, backupError) == LoadResult::Valid) {
                 project = std::move(recovered);
                 error.clear();
                 ports::logWarn(

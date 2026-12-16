@@ -15,15 +15,6 @@ struct DecodedRgbaImage {
     std::vector<uint8_t> rgba;
 };
 
-[[nodiscard]] bool encodeRgbaPngToMemory(
-    uint32_t              width,
-    uint32_t              height,
-    uint8_t const*        rgba,
-    uint32_t              rowPitch,
-    std::vector<uint8_t>& pngOut,
-    bool                  keepAlpha = true
-);
-
 [[nodiscard]] bool encodeRgbaPngToFile(
     std::filesystem::path const& output,
     uint32_t                     width,
@@ -43,15 +34,6 @@ struct DecodedRgbaImage {
 
 class StbImageCodec final : public ports::IImageCodec {
 public:
-    [[nodiscard]] bool encodeRgbaPngToMemory(
-        uint32_t              width,
-        uint32_t              height,
-        uint8_t const*        rgba,
-        uint32_t              rowPitch,
-        std::vector<uint8_t>& pngOut,
-        bool                  keepAlpha = true
-    ) const override;
-
     [[nodiscard]] bool encodeRgbaPngToFile(
         std::filesystem::path const& output,
         uint32_t                     width,

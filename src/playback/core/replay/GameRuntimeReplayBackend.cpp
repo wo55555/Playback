@@ -136,8 +136,6 @@ void GameRuntimeReplayBackend::setNativePorts(ports::NativeReplayPorts ports) no
     mNativePorts = ports;
 }
 
-void GameRuntimeReplayBackend::setTargetGameVersion(std::string_view /*version*/) {}
-
 void GameRuntimeReplayBackend::resetWorldLifecycle() {
     resetPauseState();
     resetScreenPreview();
@@ -1824,25 +1822,6 @@ GameRuntimeReplayBackend::buildEnvironmentSample(std::optional<float> partialTic
         sample.partialTickOverride        = *partialTickOverride;
     }
     return sample;
-}
-
-void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::applyLevelTime(int ticks) {
-    mRuntime.applyWorldTime(ticks);
-}
-
-void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::writeWeather(
-    float rain,
-    float lightning,
-    bool  writeFog,
-    float fog
-) {
-    // The applier already substitutes rain for fog when writeFog is false. Do not map it again.
-    (void)writeFog;
-    mRuntime.pinWeather(rain, lightning, fog);
-}
-
-void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::setDaylightCycleStopped(bool stopped) {
-    mRuntime.setDaylightCycleStopped(stopped);
 }
 
 void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::applyLevelTimeAsync(

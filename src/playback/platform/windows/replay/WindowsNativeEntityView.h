@@ -28,8 +28,6 @@ public:
     WindowsNativeEntityView(WindowsNativeEntityView const&)            = delete;
     WindowsNativeEntityView& operator=(WindowsNativeEntityView const&) = delete;
 
-    [[nodiscard]] std::vector<ports::ReplayEntityInfo> nativeReplayEntities() const override;
-    [[nodiscard]] std::vector<ports::ReplayPlayerInfo> nativeReplayPlayers() const override;
     void               setEntityVisibility(core::replay::EntityVisibilityState const& state) override;
     void               clearEntityVisibility() override;
     void               setSubjectHidden(int64_t actorId, bool hidden) override;

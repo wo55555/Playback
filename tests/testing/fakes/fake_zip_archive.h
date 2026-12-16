@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <filesystem>
 #include <map>
-#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -22,40 +21,28 @@ public:
         return !corruptedArchives.contains(key) && it != archives.end() && it->second.contains(std::string(entryName));
     }
 
-    [[nodiscard]] std::optional<std::string> readEntry(
+    [[nodiscard]] ports::ZipEntryReadResult readEntryDetailed(
         std::filesystem::path const& archivePath,
         std::string_view             entryName,
-        std::size_t                  maxBytes,
-        std::string*                 error = nullptr
+        std::size_t                  maxBytes
     ) const override {
+        using Status   = ports::ZipEntryReadStatus;
         auto const key = normalizePath(archivePath);
         if (corruptedArchives.contains(key)) {
-            if (error != nullptr) {
-                *error = "Corrupt archive";
-            }
-            return std::nullopt;
+            return {Status::Error, {}, "Corrupt archive"};
         }
         auto const archiveIt = archives.find(key);
         if (archiveIt == archives.end()) {
-            if (error != nullptr) {
-                *error = "Archive not found";
-            }
-            return std::nullopt;
+            return {Status::Error, {}, "Archive not found"};
         }
         auto const entryIt = archiveIt->second.find(std::string(entryName));
         if (entryIt == archiveIt->second.end()) {
-            if (error != nullptr) {
-                *error = "Entry not found";
-            }
-            return std::nullopt;
+            return {Status::NotFound, {}, "Entry not found"};
         }
         if (entryIt->second.size() > maxBytes) {
-            if (error != nullptr) {
-                *error = "Entry exceeds maxBytes";
-            }
-            return std::nullopt;
+            return {Status::TooLarge, {}, "Entry exceeds maxBytes"};
         }
-        return entryIt->second;
+        return {Status::Ok, entryIt->second, {}};
     }
 
     [[nodiscard]] bool replaceEntry(
@@ -86,7 +73,7 @@ public:
         std::filesystem::path const&             archivePath,
         std::vector<ports::ZipWriteEntry> const& entries,
         std::string&                             error
-    ) const override {
+    ) const {
         if (archivePath.empty()) {
             error = "Archive path is empty";
             return false;

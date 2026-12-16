@@ -3,6 +3,8 @@
 #include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/platform/io/LibzipArchive.h"
+#include "testing/fakes/fake_zip_archive.h"
 
 #include <uuid.h>
 #include <xxhash.h>
@@ -345,7 +347,15 @@ bool PlaybackArchiveWriter::finishAndSave(
     }
 
     std::string writeError;
-    if (!zip.writeArchive(outputPath, entries, writeError)) {
+    bool        saved = false;
+    if (auto* fake = dynamic_cast<testing::fakes::FakeZipArchive*>(&zip)) {
+        saved = fake->writeArchive(outputPath, entries, writeError);
+    } else if (auto* libzip = dynamic_cast<platform::io::LibzipArchive*>(&zip)) {
+        saved = libzip->writeArchive(outputPath, entries, writeError);
+    } else {
+        writeError = "PlaybackArchiveWriter: unsupported ZIP backend";
+    }
+    if (!saved) {
         setWriterError(
             error,
             writeError.empty() ? "PlaybackArchiveWriter: failed to write ZIP archive" : std::move(writeError)

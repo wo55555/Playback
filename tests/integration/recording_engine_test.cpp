@@ -26,9 +26,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <span>
@@ -164,18 +167,15 @@ public:
     void clearPassiveCache() override {}
     bool hasPassiveCacheData() const noexcept override { return false; }
 
-    bool hasThumbnailProvider() const noexcept override { return false; }
-    void requestThumbnailCapture() override {}
+    bool                          hasThumbnailProvider() const noexcept override { return false; }
     void requestThumbnailCapture(uint64_t) override {}
-    void cancelThumbnailCapture(uint64_t) override {}
-    bool saveCapturedThumbnailPng(std::filesystem::path const&) override { return false; }
+    void                          cancelThumbnailCapture(uint64_t) override {}
     bool saveCapturedThumbnailPng(uint64_t, std::filesystem::path const&) override { return false; }
     void onSnapshotConfigurationPackets(std::vector<SerializedPacket> const&) override {}
     ports::RecordingPackExportJob takePackExportJob() override { return {}; }
     void                          releaseWorkerPool() override {}
     void                          discardRotationSnapshot() override { rotationPending = false; }
 
-    bool                   isDimensionLoading() const override { return false; }
     std::optional<int32_t> extractPacketDimension(uint16_t, std::string_view) const override { return std::nullopt; }
     void                   beginDimensionTransitionStaging(int32_t) override {}
     void                   abortDimensionTransitionStaging() override {}
@@ -186,7 +186,6 @@ public:
     void collectPendingPacketsDelta(RecordingTickDelta& out) override {
         flushDeferredTerrainBeforeTick(out.packets, out.persistentChunks);
     }
-    void collectTickStateDelta(RecordingTickDelta& out, LivePose const*) override { collectTickStateDelta(out); }
     void clearTickStateCaches() override {}
     void onChunkSnapshotCommitted(RecordingSnapshotBundle const&) override { clearTickStateCaches(); }
 
@@ -214,13 +213,9 @@ public:
 
     void setPacketCaptureEnabled(bool enabled) override { packetCaptureEnabled = enabled; }
 
-    void onRecordingStarted(std::filesystem::path const& stagingDir) override {
+    void onRecordingStarted(std::filesystem::path const& stagingDir, ports::RecordingSessionIdentity const&) override {
         lastStagingDir = stagingDir;
         ++recordingStartedCalls;
-    }
-
-    void onRecordingStarted(std::filesystem::path const& stagingDir, ports::RecordingSessionIdentity const&) override {
-        onRecordingStarted(stagingDir);
     }
 
     void onRecordingStopped() override { ++recordingStoppedCalls; }
@@ -265,7 +260,7 @@ public:
         return RecordingSnapshotStatus::Ready;
     }
 
-    void collectTickStateDelta(RecordingTickDelta& out) override {
+    void collectTickStateDelta(RecordingTickDelta& out, LivePose const*) override {
         if (!tickStateFailure.empty()) {
             out.failure = tickStateFailure;
             return;
@@ -1153,6 +1148,145 @@ bool saveAndReadChunks(
     return true;
 }
 
+struct ObserverTestBackend final : FakeRecordingBackend {
+    ports::RecordingCaptureCallbacks callbacks;
+    std::function<void()>            onPacket, onView, onUnregister;
+    int                              transitions{};
+
+    ObserverTestBackend() { viewSampleRate = 40; }
+
+    void setCaptureCallbacks(ports::RecordingCaptureCallbacks value) override {
+        callbacks = std::move(value);
+        if (!callbacks.onLocalViewFrame && onUnregister) onUnregister();
+    }
+    bool filterObservedPacket(uint16_t, std::string&, std::optional<uint32_t>) override {
+        if (onPacket) onPacket();
+        return true;
+    }
+    RecordingViewRotation readLocalViewRotation() const override {
+        if (onView) onView();
+        return FakeRecordingBackend::readLocalViewRotation();
+    }
+    void beginDimensionTransitionStaging(int32_t) override { ++transitions; }
+};
+
+enum class ObserverSource { Inbound, LocalView };
+
+void checkObserverDrain(ObserverSource source, bool destroy) {
+    std::promise<void>  entered, release, unregistered;
+    auto                resume = release.get_future();
+    auto                inside = entered.get_future();
+    auto                closed = unregistered.get_future();
+    RecordingTestWorld  world;
+    ObserverTestBackend backend;
+    auto                engine = std::make_unique<RecordingEngine>(backend, world.temp.child("replays"));
+    engine->attachPacketObserver();
+    std::string err;
+    ASSERT_TRUE(engine->startRecording(&err)) << err;
+    auto const inbound = backend.inboundObserver;
+    auto const view    = backend.callbacks.onLocalViewFrame;
+    ASSERT_TRUE(inbound && view);
+
+    auto& hook = source == ObserverSource::Inbound ? backend.onPacket : backend.onView;
+    hook       = [&] {
+        entered.set_value();
+        (void)resume.wait_for(std::chrono::seconds(30));
+    };
+    backend.onUnregister = [&] { unregistered.set_value(); };
+    // Dispatch a copy, just as a runtime may do before unregistering its observer.
+    auto       callback = std::async(std::launch::async, [=] {
+        if (source == ObserverSource::Inbound) inbound({PacketIds::UpdateBlock, "live", std::nullopt});
+        else view(0.5f);
+    });
+    bool const admitted = inside.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    if (!admitted) {
+        release.set_value();
+        callback.get();
+        backend.onUnregister = {};
+        ASSERT_TRUE(admitted);
+        return;
+    }
+    auto teardown = std::async(std::launch::async, [&] {
+        if (destroy) engine.reset();
+        else engine->detachPacketObserver();
+    });
+    // Start the negative check only once teardown has actually removed the sinks.
+    bool const removed = closed.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    bool const blocked = teardown.wait_for(std::chrono::milliseconds(200)) == std::future_status::timeout;
+    release.set_value();
+    ASSERT_TRUE(callback.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    callback.get();
+    ASSERT_TRUE(teardown.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    teardown.get();
+    backend.onUnregister = {};
+    hook                 = {};
+    EXPECT_TRUE(removed);
+    EXPECT_TRUE(blocked);
+}
+
+TEST(RecordingEngineTest, InFlightInboundObserverBlocksDetachAndDestruction) {
+    checkObserverDrain(ObserverSource::Inbound, false);
+    checkObserverDrain(ObserverSource::Inbound, true);
+}
+
+TEST(RecordingEngineTest, InFlightLocalViewObserverBlocksDetachAndDestruction) {
+    checkObserverDrain(ObserverSource::LocalView, false);
+    checkObserverDrain(ObserverSource::LocalView, true);
+}
+
+TEST(RecordingEngineTest, StaleObserversStayClosedAcrossReattachAndDestruction) {
+    RecordingTestWorld  world;
+    ObserverTestBackend backend;
+    auto                engine = std::make_unique<RecordingEngine>(backend, world.temp.child("replays"));
+    engine->attachPacketObserver();
+    std::string err;
+    ASSERT_TRUE(engine->startRecording(&err)) << err;
+    engine->onGameTick(1, 0);
+    int packets{}, views{};
+    backend.onPacket = [&] { ++packets; };
+    backend.onView   = [&] { ++views; };
+    auto capture     = [&] {
+        return [packet = backend.inboundObserver, native = backend.callbacks](std::string_view name) {
+            packet({PacketIds::UpdateBlock, std::string(name), std::nullopt});
+            native.onLocalViewFrame(0.5f);
+            native.onMemorySound(name, "RIFF", 4, true, 1.f, 16.f, 1.f, 1.f, false, false);
+            native.onDimensionTransitionPending(1);
+        };
+    };
+    auto const stale = capture();
+    engine->detachPacketObserver();
+    stale("detached");
+    engine->attachPacketObserver();
+    stale("superseded");
+    EXPECT_EQ(packets, 0);
+    EXPECT_EQ(views, 0);
+    EXPECT_EQ(backend.transitions, 0);
+
+    auto const fresh = capture();
+    fresh("fresh");
+    EXPECT_EQ(packets, 1);
+    EXPECT_EQ(views, 1);
+    EXPECT_EQ(backend.transitions, 1);
+    backend.callbacks.onDimensionTransitionPending(0); // Return to the original dimension before flushing.
+    engine->onGameTick(1, 1);
+    std::vector<RecordedChunk> chunks;
+    ASSERT_TRUE(saveAndReadChunks(*engine, world.zip.get(), chunks, err)) << err;
+    std::vector<std::string> sounds;
+    for (auto const& chunk : chunks) {
+        for (auto const& tick : chunk.ticks) {
+            for (auto const& sound : tick.memorySounds) sounds.emplace_back(sound.soundName);
+        }
+    }
+    EXPECT_EQ(sounds, std::vector<std::string>{"fresh"});
+    engine.reset();
+    auto const finalViews = views;
+    stale("expired");
+    fresh("closed");
+    EXPECT_EQ(packets, 1);
+    EXPECT_EQ(views, finalViews);
+    EXPECT_EQ(backend.transitions, 1);
+}
+
 using PlayerUuid = std::array<uint8_t, 16>;
 
 void emitLocalIdentity(FakeGameRuntime& runtime, PlayerUuid const& source) {
@@ -1365,12 +1499,9 @@ public:
     bool hasPassiveCacheData() const noexcept override { return false; }
 
     bool hasThumbnailProvider() const noexcept override { return false; }
-    void requestThumbnailCapture() override {}
     void requestThumbnailCapture(uint64_t) override {}
     void cancelThumbnailCapture(uint64_t) override {}
-    bool saveCapturedThumbnailPng(std::filesystem::path const&) override { return false; }
     bool saveCapturedThumbnailPng(uint64_t, std::filesystem::path const&) override { return false; }
-    void onRecordingStarted(std::filesystem::path const& path) override { mBackend.onRecordingStarted(path); }
     void onRecordingFailed(std::string_view) override {}
     void onPendingRecordingDiscarded() override { onRecordingAborted(); }
     void onSnapshotConfigurationPackets(std::vector<SerializedPacket> const&) override {}
@@ -1378,7 +1509,6 @@ public:
     void                          releaseWorkerPool() override {}
     void                          discardRotationSnapshot() override { mBackend.discardRotationSnapshot(); }
 
-    bool                   isDimensionLoading() const override { return false; }
     std::optional<int32_t> extractPacketDimension(uint16_t, std::string_view) const override { return std::nullopt; }
     void                   beginDimensionTransitionStaging(int32_t) override {}
     void                   abortDimensionTransitionStaging() override {}
@@ -1413,7 +1543,6 @@ public:
         }
         return status;
     }
-    void collectTickStateDelta(RecordingTickDelta& out) override { mBackend.collectTickStateDelta(out); }
     void collectTickStateDelta(RecordingTickDelta& out, LivePose const* pinned) override {
         mBackend.collectTickStateDelta(out, pinned);
     }

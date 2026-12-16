@@ -1,10 +1,13 @@
 #include "playback/core/format/PlaybackMeta.h"
 
+#include "playback/core/format/PlaybackArchiveLimits.h"
 #include "playback/ports/PlatformHost.h"
 
 #include "nlohmann/json.hpp"
 
+#include <cstdint>
 #include <format>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -42,8 +45,19 @@ nlohmann::ordered_json metaToJson(PlaybackMeta const& meta) {
     return json;
 }
 
+int readNonnegativeInt(nlohmann::ordered_json const& value, char const* field) {
+    if (!value.is_number_integer() || (!value.is_number_unsigned() && value.get<std::int64_t>() < 0)
+        || value.get<std::uint64_t>() > (std::numeric_limits<int>::max)()) {
+        throw std::invalid_argument(std::format("Playback metadata {} must be an integer in [0, INT_MAX]", field));
+    }
+    return value.get<int>();
+}
+
 PlaybackChunkMeta chunkMetaFromJson(nlohmann::ordered_json const& json) {
-    return PlaybackChunkMeta{json.at("duration").get<int>(), json.at("forcePlaySnapshot").get<bool>()};
+    return PlaybackChunkMeta{
+        readNonnegativeInt(json.at("duration"), "duration"),
+        json.at("forcePlaySnapshot").get<bool>()
+    };
 }
 
 PlaybackMeta metaFromJson(nlohmann::ordered_json const& json) {
@@ -52,7 +66,7 @@ PlaybackMeta metaFromJson(nlohmann::ordered_json const& json) {
     if (schemaIt == json.end() || !schemaIt->is_number_integer()) {
         throw std::invalid_argument("Playback metadata schemaVersion must be an integer");
     }
-    int const schemaVersion = schemaIt->get<int>();
+    int const schemaVersion = readNonnegativeInt(*schemaIt, "schemaVersion");
     if (schemaVersion != PlaybackMeta::SchemaVersion) {
         throw std::invalid_argument(std::format("Unsupported playback metadata schemaVersion: {}", schemaVersion));
     }
@@ -62,7 +76,7 @@ PlaybackMeta metaFromJson(nlohmann::ordered_json const& json) {
     }
     meta.name       = json.at("name").get<std::string>();
     meta.worldName  = json.at("worldName").get<std::string>();
-    meta.totalTicks = json.at("totalTicks").get<int>();
+    meta.totalTicks = readNonnegativeInt(json.at("totalTicks"), "totalTicks");
     if (auto const it = json.find("gameVersion"); it != json.end() && it->is_string()) {
         meta.gameVersion = it->get<std::string>();
     }
@@ -78,8 +92,13 @@ PlaybackMeta metaFromJson(nlohmann::ordered_json const& json) {
         throw std::invalid_argument("Playback metadata chunks must be an object");
     }
 
+    std::int64_t runningTick = 0;
     for (auto it = chunks.begin(); it != chunks.end(); ++it) {
-        meta.chunks.insert_or_assign(it.key(), chunkMetaFromJson(it.value()));
+        auto const chunk = chunkMetaFromJson(it.value());
+        if (!tryAddCheckedDurationMs(runningTick, chunk.duration)) {
+            throw std::invalid_argument("Playback metadata chunk durations exceed INT_MAX");
+        }
+        meta.chunks.insert_or_assign(it.key(), chunk);
     }
     return meta;
 }

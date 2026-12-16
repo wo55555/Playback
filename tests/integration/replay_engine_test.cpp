@@ -163,15 +163,10 @@ public:
     bool hasPassiveCacheData() const noexcept override { return false; }
 
     bool hasThumbnailProvider() const noexcept override { return false; }
-    void requestThumbnailCapture() override {}
     void requestThumbnailCapture(uint64_t) override {}
     void cancelThumbnailCapture(uint64_t) override {}
-    bool saveCapturedThumbnailPng(std::filesystem::path const&) override { return false; }
     bool saveCapturedThumbnailPng(uint64_t, std::filesystem::path const&) override { return false; }
-    void onRecordingStarted(std::filesystem::path const&) override {}
-    void onRecordingStarted(std::filesystem::path const& path, ports::RecordingSessionIdentity const&) override {
-        onRecordingStarted(path);
-    }
+    void onRecordingStarted(std::filesystem::path const&, ports::RecordingSessionIdentity const&) override {}
     void                          onRecordingStopped() override {}
     void                          onRecordingAborted() override {}
     void                          onRecordingFailed(std::string_view) override {}
@@ -181,7 +176,6 @@ public:
     void                          releaseWorkerPool() override {}
     void                          discardRotationSnapshot() override { rotationPending = false; }
 
-    bool                   isDimensionLoading() const override { return false; }
     std::optional<int32_t> extractPacketDimension(uint16_t, std::string_view) const override { return std::nullopt; }
     void                   beginDimensionTransitionStaging(int32_t) override {}
     void                   abortDimensionTransitionStaging() override {}
@@ -192,7 +186,6 @@ public:
     void collectPendingPacketsDelta(RecordingTickDelta& out) override {
         flushDeferredTerrainBeforeTick(out.packets, out.persistentChunks);
     }
-    void collectTickStateDelta(RecordingTickDelta& out, LivePose const*) override { collectTickStateDelta(out); }
     void clearTickStateCaches() override {}
     void onChunkSnapshotCommitted(RecordingSnapshotBundle const&) override { clearTickStateCaches(); }
 
@@ -251,7 +244,7 @@ public:
         return RecordingSnapshotStatus::Ready;
     }
 
-    void collectTickStateDelta(RecordingTickDelta& out) override {
+    void collectTickStateDelta(RecordingTickDelta& out, LivePose const*) override {
         for (auto& pkt : queuedPackets) {
             out.packets.push_back(std::move(pkt));
         }
@@ -974,7 +967,7 @@ TEST(ReplayEngineTest, PreviewAudioHooksReflectStateAndResetClipMuteOnStop) {
 
 void writeSyntheticTwoChunkArchive(
     std::filesystem::path const& archivePath,
-    IZipArchive&                 zip,
+    LibzipArchive&               zip,
     bool                         chunk1ForcePlaySnapshot
 ) {
     namespace ActionNames = core::action::ActionNames;

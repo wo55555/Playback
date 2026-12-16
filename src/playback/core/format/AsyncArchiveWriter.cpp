@@ -1,6 +1,7 @@
 #include "playback/core/format/AsyncArchiveWriter.h"
 
 #include "playback/core/action/ActionRegistry.h"
+#include "playback/core/format/PlaybackArchiveLimits.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/utils/PathUtils.h"
 
@@ -313,7 +314,7 @@ void AsyncArchiveWriter::writeChunkCacheFile(PlaybackBuffer const& chunkCacheOut
     std::string_view const rawView = chunkCacheOutput.view();
     std::string            compressed;
     snappy::Compress(rawView.data(), rawView.size(), &compressed);
-    if (compressed.size() > kMaxCacheShardRawBytes) {
+    if (compressed.size() > kMaxArchiveChunkOrCacheBytes) {
         throw std::runtime_error("Compressed chunk cache exceeds archive reader file limit");
     }
 
@@ -537,8 +538,13 @@ bool AsyncArchiveWriter::writeReplayChunk(std::string chunkName, std::string met
                        metadataJson = std::move(metadataJson),
                        this](PlaybackChunkWriter& writer) {
             std::string const chunkData = writer.popBuffer();
+            if (metadataJson.empty() || metadataJson.size() > kMaxArchiveMetaBytes) {
+                throw std::runtime_error("Invalid replay metadata size");
+            }
+            if (chunkData.empty() || chunkData.size() > kMaxArchiveChunkOrCacheBytes) {
+                throw std::runtime_error("Invalid replay chunk size: " + chunkName);
+            }
 
-            std::error_code             ec;
             std::filesystem::path const chunkFile = mRecordPath / chunkName;
 
             std::ofstream chunk(chunkFile, std::ios::binary | std::ios::trunc);
@@ -555,35 +561,27 @@ bool AsyncArchiveWriter::writeReplayChunk(std::string chunkName, std::string met
                 throw std::runtime_error("Failed to close chunk file " + chunkFile.string());
             }
 
-            std::filesystem::path const metaFile   = mRecordPath / "metadata.json";
-            bool const                  metaExists = std::filesystem::exists(metaFile, ec);
-            if (ec) {
-                throw std::runtime_error("Failed to check metadata file: " + ec.message());
-            }
-            if (metaExists) {
-                std::filesystem::path const oldMeta = mRecordPath / "metadata.json.old";
-                std::filesystem::remove(oldMeta, ec);
-                if (ec) {
-                    throw std::runtime_error("Failed to remove old metadata backup: " + ec.message());
-                }
-                std::filesystem::rename(metaFile, oldMeta, ec);
-                if (ec) {
-                    throw std::runtime_error("Failed to rename metadata.json to .old: " + ec.message());
-                }
-            }
+            auto const metaFile = mRecordPath / "metadata.json";
+            auto const tempFile = mRecordPath / "metadata.json.tmp";
+            auto const backup   = mRecordPath / "metadata.json.old.tmp";
+            try {
+                std::ofstream meta(tempFile, std::ios::binary | std::ios::trunc);
+                if (!meta) throw std::runtime_error("Failed to open temporary metadata file");
+                meta.write(metadataJson.data(), static_cast<std::streamsize>(metadataJson.size()));
+                meta.flush();
+                meta.close();
+                if (!meta) throw std::runtime_error("Failed to write or close temporary metadata file");
 
-            std::ofstream meta(metaFile, std::ios::binary | std::ios::trunc);
-            if (!meta) {
-                throw std::runtime_error("Failed to open metadata file " + metaFile.string());
-            }
-            meta.write(metadataJson.data(), static_cast<std::streamsize>(metadataJson.size()));
-            meta.flush();
-            if (!meta) {
-                throw std::runtime_error("Failed to write metadata to " + metaFile.string());
-            }
-            meta.close();
-            if (meta.fail()) {
-                throw std::runtime_error("Failed to close metadata file " + metaFile.string());
+                // Keep both recovery paths intact until the new primary is safely published.
+                bool const rotate = std::filesystem::exists(metaFile);
+                if (rotate) std::filesystem::copy_file(metaFile, backup);
+                std::filesystem::rename(tempFile, metaFile);
+                if (rotate) std::filesystem::rename(backup, mRecordPath / "metadata.json.old");
+            } catch (...) {
+                std::error_code ignored;
+                std::filesystem::remove(tempFile, ignored);
+                std::filesystem::remove(backup, ignored);
+                throw;
             }
         });
     } catch (std::exception const& exception) {

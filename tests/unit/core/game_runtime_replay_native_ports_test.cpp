@@ -100,7 +100,6 @@ struct FakeNativeChunkInjection final : ports::INativeChunkInjection {
         retained.emplace_back(dimension, column);
         return true;
     }
-    void                        releaseChunk(int32_t, ChunkColumnKey) override {}
     void                        releaseRetainedChunks() override { ++releases; }
     void                        setNativeChunkSuppression(bool enabled) override { suppressed = enabled; }
     ports::InjectionDrainStatus drainPendingInjection(Deadline until, bool exporting) override {
@@ -122,8 +121,6 @@ struct FakeNativeEntityView final : ports::INativeEntityView {
     int                                         nextPreviewTick{};
     bool                                        hidden{}, held{}, skinRestored{}, hudRestored{};
 
-    std::vector<ports::ReplayEntityInfo> nativeReplayEntities() const override { return {}; }
-    std::vector<ports::ReplayPlayerInfo> nativeReplayPlayers() const override { return {}; }
     std::optional<CameraRenderState> sampleEntityAnchor(core::replay::ReplaySampleTime const&, int64_t) const override {
         return {};
     }
@@ -171,12 +168,8 @@ struct FakeNativeObserverCamera final : ports::INativeObserverCamera {
     }
     void        pinCameraForRender(CameraRenderState const& value) override { pinned = value; }
     void        setObserverPose(CameraRenderState const& value) override { pose = value; }
-    void        parkObserverAtPose(CameraRenderState const&) override {}
-    void        teleportReplayPlayer(CameraRenderState const&) override {}
-    void        syncObserverServerPosition(CameraRenderState const&) override {}
     void        invalidateObserverServerSync() noexcept override {}
     bool        hasPendingObserverServerSync() const noexcept override { return false; }
-    Perspective perspective() const override { return Perspective::FirstPerson; }
     void        setPerspective(Perspective) override {}
     Vec3        clipCameraRay(Vec3 const& a, Vec3 const& b) const override { return {(a.x + b.x) / 2, 0, 0}; }
     void        setSolidSky(bool enabled, uint32_t color) override { sky = enabled ? color : 0; }

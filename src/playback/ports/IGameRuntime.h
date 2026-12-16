@@ -232,9 +232,7 @@ public:
     [[nodiscard]] virtual LivePose                         readLivePose() const              = 0;
     [[nodiscard]] virtual std::vector<WorldEntitySnapshot> queryWorldEntities() const        = 0;
 
-    [[nodiscard]] virtual ActiveWorldIdentity activeWorldIdentity() const {
-        return {.worldSessionId = worldSessionId(), .isRemoteServer = isInServer()};
-    }
+    [[nodiscard]] virtual ActiveWorldIdentity activeWorldIdentity() const = 0;
 
     [[nodiscard]] virtual bool isOnGameThread() const noexcept = 0;
     [[nodiscard]] virtual std::optional<RuntimeVec3>
@@ -262,7 +260,7 @@ public:
     launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) = 0;
     virtual void requestLeaveWorldAsync()                                                                   = 0;
     virtual void deleteWorldAsync(std::string levelId, std::filesystem::path worldsRoot)                    = 0;
-    virtual void cancelPendingWorldLaunch() {}
+    virtual void cancelPendingWorldLaunch()                                                                 = 0;
 
     // Packet capture and replay streaming
     virtual void                   setInboundPacketObserver(InboundPacketObserver observer)                      = 0;
@@ -308,7 +306,7 @@ public:
     virtual void clearEntityVisibility()                                               = 0;
     virtual void clearReplayParticles()                                                = 0;
     virtual void setExportTimelineActive(bool active)                                  = 0;
-    virtual void ageReplayParticles() {}
+    virtual void ageReplayParticles()                                                  = 0;
 
     // Optional replay resource packs
     [[nodiscard]] virtual bool mountReplayResourcePacks(std::filesystem::path const& replayFile) = 0;

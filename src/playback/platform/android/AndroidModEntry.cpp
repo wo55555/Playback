@@ -246,11 +246,17 @@ private:
 class PlaybackAndroidMod {
 public:
     static PlaybackAndroidMod& instance() {
-        static PlaybackAndroidMod mod;
+        // Only successful disable/unload may destroy callback targets. Static destruction
+        // cannot be cancelled when a detour is still using this object at process exit.
+        static auto& mod = *new PlaybackAndroidMod;
         return mod;
     }
 
     bool load(pl::mod::ModContext& ctx) {
+        if (mDisablePending.load(std::memory_order_acquire)) {
+            ports::logError("Playback cannot reload until Android disable succeeds");
+            return false;
+        }
         mModId            = ctx.id();
         mModDir           = ctx.modRootPath();
         mHost             = std::make_unique<AndroidPlatformHost>(mModDir, &ctx.logger());
@@ -296,6 +302,10 @@ public:
     }
 
     bool enable(pl::mod::ModContext& ctx) {
+        if (mDisablePending.load(std::memory_order_acquire)) {
+            ports::logError("Playback cannot re-enable until Android disable succeeds");
+            return false;
+        }
         auto const start = std::chrono::steady_clock::now();
         if (!mHost) {
             if (!load(ctx)) {
@@ -470,7 +480,6 @@ private:
         integration::setCompatRecorderSource(mCompatRecorderSource.get());
 
         mReplayBackend = std::make_unique<core::replay::GameRuntimeReplayBackend>(*mRuntimePort);
-        mReplayBackend->setTargetGameVersion(ports::platformHost().currentGameVersion());
         mReplaySession = std::make_shared<core::replay::ReplayEngine>(*mReplayBackend);
         mReplaySession->setLegacyReplayLoader(&core::replay::loadLegacyReplay);
         mReplaySession->setSaveLayoutPreferencesCallback([this]() {
@@ -910,6 +919,7 @@ private:
 public:
     bool disable(pl::mod::ModContext& ctx) {
         (void)ctx;
+        mDisablePending.store(true, std::memory_order_release);
         {
             std::lock_guard lock(mReplayTickMutex);
             mEnabled.store(false, std::memory_order_release);
@@ -923,7 +933,6 @@ public:
         }
         mAutoPausedRecording.store(false, std::memory_order_release);
         AndroidGameRuntime::instance().setSeekFreezeCallbacks({}, {});
-        (void)editor::graphics::hookSeekFreeze(false);
         AndroidEglOverlay::instance().setSeekFreezeCaptureArmed(false);
         if (mAlive) {
             mAlive->store(false, std::memory_order_release);
@@ -956,11 +965,14 @@ public:
             ports::logError("Playback cannot disable while an Android render callback is still active");
             return false;
         }
-        AndroidGameRuntime::instance().waitForActiveDetours(1000);
+        auto& runtime = AndroidGameRuntime::instance();
+        if (!runtime.waitForActiveDetours(1000)) {
+            ports::logError("Playback Android runtime detour drain timed out; retaining callback owners for retry");
+            return false;
+        }
+        (void)editor::graphics::hookSeekFreeze(false);
         mEncoderDetectionStarted.store(false, std::memory_order_release);
         exporting::stopEncoderDetection();
-        mUiHost.bind({});
-        mUiHost.reset();
         mTouchMovementHidden.store(false, std::memory_order_release);
         mPrevHideNativeMovement = false;
         AndroidEglOverlay::instance().setNumericSoftKeyboardRequested(false);
@@ -988,9 +1000,19 @@ public:
         visuals::hookReplayEntityVisibility(false);
         visuals::setReplaySolidSkySupportProbe(nullptr);
         visuals::hookReplayWorldEnv(false);
-        AndroidGameRuntime::instance().shutdown();
-        AndroidGameRuntime::instance().waitForActiveDetours(1000);
+        if (!runtime.shutdown()) {
+            ports::logError("Playback Android runtime shutdown failed; retaining callback owners for retry");
+            return false;
+        }
+        if (!runtime.waitForActiveDetours(1000)) {
+            ports::logError(
+                "Playback Android detours still active after shutdown; retaining callback owners for retry"
+            );
+            return false;
+        }
 
+        mUiHost.bind({});
+        mUiHost.reset();
         // No tick, render or export producer may queue more work while the decoder joins.
         audio::external::shutdownPreview();
         audio::external::shutdownAudioCache();
@@ -1025,6 +1047,7 @@ public:
         if (mHost) {
             (void)mHost->saveConfig();
         }
+        mDisablePending.store(false, std::memory_order_release);
         return true;
     }
 
@@ -1237,6 +1260,7 @@ private:
     bool                                                          mLifecycleHooked{false};
 
     std::atomic<bool>                     mEnabled{false};
+    std::atomic<bool>                     mDisablePending{false};
     std::atomic<bool>                     mEncoderDetectionStarted{false};
     std::shared_ptr<std::atomic<bool>>    mAlive;
     std::atomic<bool>                     mStudioPillEnabled{true};

@@ -6,9 +6,18 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace playback::ports {
+
+enum class ZipEntryReadStatus { Ok, NotFound, TooLarge, Error };
+
+struct ZipEntryReadResult {
+    ZipEntryReadStatus status = ZipEntryReadStatus::Error;
+    std::string        data;
+    std::string        error;
+};
 
 struct ZipWriteEntry {
     std::string          name;
@@ -20,12 +29,27 @@ class IZipArchive {
 public:
     virtual ~IZipArchive() = default;
 
-    [[nodiscard]] virtual std::optional<std::string> readEntry(
+    [[nodiscard]] virtual ZipEntryReadResult readEntryDetailed(
+        std::filesystem::path const& archivePath,
+        std::string_view             entryName,
+        std::size_t                  maxBytes
+    ) const = 0;
+
+    [[nodiscard]] std::optional<std::string> readEntry(
         std::filesystem::path const& archivePath,
         std::string_view             entryName,
         std::size_t                  maxBytes,
         std::string*                 error = nullptr
-    ) const = 0;
+    ) const {
+        auto result = readEntryDetailed(archivePath, entryName, maxBytes);
+        if (error) {
+            *error = std::move(result.error);
+        }
+        if (result.status != ZipEntryReadStatus::Ok) {
+            return std::nullopt;
+        }
+        return std::move(result.data);
+    }
 
     [[nodiscard]] virtual bool hasEntry(std::filesystem::path const& archivePath, std::string_view entryName) const = 0;
 
@@ -34,12 +58,6 @@ public:
         std::string_view             entryName,
         std::string_view             content,
         std::string&                 error
-    ) const = 0;
-
-    [[nodiscard]] virtual bool writeArchive(
-        std::filesystem::path const&      archivePath,
-        std::vector<ZipWriteEntry> const& entries,
-        std::string&                      error
     ) const = 0;
 };
 

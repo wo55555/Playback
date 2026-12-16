@@ -1,6 +1,9 @@
 #include "playback/core/replay/ReplayChunkSchedule.h"
 
+#include "playback/core/format/PlaybackArchiveLimits.h"
+
 #include <algorithm>
+#include <cstdint>
 #include <utility>
 
 namespace playback::core::replay {
@@ -15,19 +18,22 @@ void ReplayChunkSchedule::load(
     mDimensionTransitionTicks = std::move(dimensionTransitionTicks);
     mChunks.reserve(chunks.size());
 
-    int runningTick = 0;
+    std::int64_t runningTick = 0;
     for (std::size_t i = 0; i < chunks.size(); ++i) {
-        int const duration = std::max(0, chunks[i].duration);
+        int const startTick = static_cast<int>(runningTick);
+        if (!core::format::tryAddCheckedDurationMs(runningTick, chunks[i].duration)) {
+            clear();
+            return;
+        }
         mChunks.push_back(
             Entry{
                 .name              = "chunk_" + std::to_string(i) + ".bin",
-                .startTick         = runningTick,
-                .duration          = duration,
-                .endTick           = runningTick + duration,
+                .startTick         = startTick,
+                .duration          = chunks[i].duration,
+                .endTick           = static_cast<int>(runningTick),
                 .forcePlaySnapshot = chunks[i].forcePlaySnapshot,
             }
         );
-        runningTick += duration;
     }
 }
 

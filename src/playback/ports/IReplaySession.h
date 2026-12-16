@@ -103,17 +103,14 @@ public:
     // Lifecycle
     [[nodiscard]] virtual bool start(std::filesystem::path const& filePath) = 0;
     virtual void               requestStop()                                = 0;
-    [[nodiscard]] virtual bool requestReloadCurrentReplay(int restoreTick) {
-        (void)restoreTick;
-        return false;
-    }
+    [[nodiscard]] virtual bool                  requestReloadCurrentReplay(int restoreTick)            = 0;
     [[nodiscard]] virtual bool                  isActive() const noexcept             = 0;
     [[nodiscard]] virtual bool                  hasJoinedReplayWorld() const noexcept = 0;
     [[nodiscard]] virtual bool                  isReplayWorldReady() const            = 0;
-    [[nodiscard]] virtual bool                  hasPendingReload() const noexcept { return false; }
-    [[nodiscard]] virtual std::filesystem::path getReplayFilePath() const = 0;
-    [[nodiscard]] virtual bool                  replayHasServerResourcePacks() const noexcept { return false; }
-    [[nodiscard]] virtual bool                  loadedWithServerResourcePacksDisabled() const noexcept { return false; }
+    [[nodiscard]] virtual bool                  hasPendingReload() const noexcept                      = 0;
+    [[nodiscard]] virtual std::filesystem::path getReplayFilePath() const                              = 0;
+    [[nodiscard]] virtual bool                  replayHasServerResourcePacks() const noexcept          = 0;
+    [[nodiscard]] virtual bool                  loadedWithServerResourcePacksDisabled() const noexcept = 0;
     [[nodiscard]] virtual std::string           recordedGameVersion() const                   = 0;
     [[nodiscard]] virtual core::format::ReplayCompatibilityReport compatibilityReport() const = 0;
 
@@ -141,21 +138,16 @@ public:
     [[nodiscard]] virtual state::editing::model::Vec3
     clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const = 0;
     // Pins `subject` (empty is the recorder) for a person camera track; nullopt hands the subject back.
-    virtual void setShotSubject(std::optional<std::string> subject) { (void)subject; }
-    // Pulls an eye pose back behind the subject like vanilla F5. Default keeps the eye pose.
-    [[nodiscard]] virtual keyframe::CameraRenderState thirdPersonView(keyframe::CameraRenderState const& eye) const {
-        return eye;
-    }
-    // Republishes the session snapshot other mods read. Default is a no-op until a platform adapter owns one.
-    virtual void                                            publishCompatSnapshot() const {}
+    virtual void setShotSubject(std::optional<std::string> subject) = 0;
+    // Pulls an eye pose back behind the subject like vanilla F5.
+    [[nodiscard]] virtual keyframe::CameraRenderState thirdPersonView(keyframe::CameraRenderState const& eye) const = 0;
+    // Republishes the session snapshot other mods read.
+    virtual void                                            publishCompatSnapshot() const                   = 0;
     [[nodiscard]] virtual std::optional<CapturedCameraPose> captureClientCamera() const                = 0;
     [[nodiscard]] virtual OrbitCameraSnapshot               thirdPersonOrbitSnapshot() const           = 0;
     [[nodiscard]] virtual std::string                       userReplaySubjectChoice() const            = 0;
     virtual void                                            setReplaySubjectChoice(std::string choice) = 0;
-    [[nodiscard]] virtual std::optional<int64_t>            resolveReplaySubjectRawId(std::string const& choice) const {
-        (void)choice;
-        return std::nullopt;
-    }
+    [[nodiscard]] virtual std::optional<int64_t> resolveReplaySubjectRawId(std::string const& choice) const = 0;
     [[nodiscard]] virtual bool isFollowingRecordedPlayer() const noexcept                                    = 0;
     virtual void               setFollowRecordedPlayer(bool follow)                                          = 0;
     [[nodiscard]] virtual bool isFollowThirdPerson() const noexcept                                          = 0;
@@ -167,82 +159,56 @@ public:
     virtual void requestTeleportToRecordedPlayer()                                                           = 0;
     [[nodiscard]] virtual std::vector<ReplayPlayerInfo> replayPlayers() const                                = 0;
     [[nodiscard]] virtual std::vector<ReplayEntityInfo> replayEntities() const                               = 0;
-    [[nodiscard]] virtual uint64_t                      entityBindingRevision() const { return 0; }
+    [[nodiscard]] virtual uint64_t                      entityBindingRevision() const                        = 0;
 
     // World environment & entity visibility
-    virtual void setTimeOfDayOverride(std::optional<double> ticks) noexcept { (void)ticks; }
-    virtual void setWeatherOverride(core::replay::ReplayWeatherMode mode) noexcept { (void)mode; }
-    virtual void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt) {
-        (void)partialTickOverride;
-    }
-    virtual void setSolidSky(bool enabled, uint32_t color) noexcept {
-        (void)enabled;
-        (void)color;
-    }
+    virtual void setTimeOfDayOverride(std::optional<double> ticks) noexcept                      = 0;
+    virtual void setWeatherOverride(core::replay::ReplayWeatherMode mode) noexcept               = 0;
+    virtual void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt) = 0;
+    virtual void setSolidSky(bool enabled, uint32_t color) noexcept                              = 0;
     virtual void
-    applyEntityVisibility(state::editing::model::SceneVisibility const& visibility, uint64_t subjectGeneration) {
-        (void)visibility;
-        (void)subjectGeneration;
-    }
-    virtual void clearEntityVisibility() {}
-    virtual void invalidateEntityVisibility() noexcept {}
+    applyEntityVisibility(state::editing::model::SceneVisibility const& visibility, uint64_t subjectGeneration) = 0;
+    virtual void clearEntityVisibility()                                                                        = 0;
+    virtual void invalidateEntityVisibility() noexcept                                                          = 0;
 
     // Export pipeline
-    [[nodiscard]] virtual bool isExportAvailable() const { return false; }
-    [[nodiscard]] virtual bool isExportFormatAvailable(exporting::ExportFormat format) const {
-        (void)format;
-        return false;
-    }
-    [[nodiscard]] virtual bool                    isExportActive() const { return false; }
-    [[nodiscard]] virtual exporting::ExportStatus exportStatus() const { return {}; }
-    virtual void                                  setExportRendererAvailable(bool available) { (void)available; }
+    [[nodiscard]] virtual bool                    isExportAvailable() const                                     = 0;
+    [[nodiscard]] virtual bool                    isExportFormatAvailable(exporting::ExportFormat format) const = 0;
+    [[nodiscard]] virtual bool                    isExportActive() const                                        = 0;
+    [[nodiscard]] virtual exporting::ExportStatus exportStatus() const                                          = 0;
+    virtual void                                  setExportRendererAvailable(bool available)                    = 0;
     [[nodiscard]] virtual bool                    startExport(
                            exporting::ExportSettings                    settings,
                            state::editing::model::EditorStateExt const& project,
                            std::optional<std::string>                   cameraFallback = std::nullopt
-                       ) {
-        (void)settings;
-        (void)project;
-        (void)cameraFallback;
-        return false;
-    }
-    virtual void failExport(exporting::ExportError error, std::string message) {
-        (void)error;
-        (void)message;
-    }
-    virtual void               cancelExport() {}
-    [[nodiscard]] virtual bool pauseExport() { return false; }
-    [[nodiscard]] virtual bool resumeExport() { return false; }
-    virtual void               resetExport() {}
-    virtual void               tickExportBeforeClientUpdate() { tickExport(); }
-    virtual void               tickExportDuringGraphics() { tickExport(); }
-    virtual void               tickExport() {}
+                       )                                                                     = 0;
+    virtual void               failExport(exporting::ExportError error, std::string message) = 0;
+    virtual void               cancelExport()                                                = 0;
+    [[nodiscard]] virtual bool pauseExport()                                                 = 0;
+    [[nodiscard]] virtual bool resumeExport()                                                = 0;
+    virtual void               resetExport()                                                 = 0;
+    virtual void               tickExportBeforeClientUpdate()                                = 0;
+    virtual void               tickExportDuringGraphics()                                    = 0;
+    virtual void               tickExport()                                                  = 0;
 
-    // Export timeline. Defaults are inert so a platform without a replay world still compiles.
-    [[nodiscard]] virtual std::optional<keyframe::CameraRenderState> currentCameraViewpoint() const noexcept {
-        return std::nullopt;
-    }
-    [[nodiscard]] virtual std::optional<keyframe::CameraRenderState> exportCameraViewpoint() const noexcept {
-        return std::nullopt;
-    }
-    virtual void setExportCameraViewpoint(std::optional<keyframe::CameraRenderState>) noexcept {}
-    virtual void updateExportObserver(keyframe::CameraRenderState const&) {}
-    virtual void setExportCompatCamera(state::editing::model::CameraKeyframeMode, std::optional<std::string>) {}
-    [[nodiscard]] virtual bool beginExportTimeline(int) { return false; }
-    [[nodiscard]] virtual bool beginExportCutSeek(int, bool forceSnapshot = true) {
-        (void)forceSnapshot;
-        return false;
-    }
-    [[nodiscard]] virtual ReplayExportTickState prepareExportTick(int) { return ReplayExportTickState::Unavailable; }
-    [[nodiscard]] virtual bool                  finishExportTimelineInitialization() { return false; }
-    virtual void                                endExportTimeline() {}
-    [[nodiscard]] virtual bool                  isDimensionTransitionPending() const noexcept { return false; }
-    [[nodiscard]] virtual bool                  isReadyForExport() const { return false; }
+    // Export timeline
+    [[nodiscard]] virtual std::optional<keyframe::CameraRenderState> currentCameraViewpoint() const noexcept  = 0;
+    [[nodiscard]] virtual std::optional<keyframe::CameraRenderState> exportCameraViewpoint() const noexcept   = 0;
+    virtual void setExportCameraViewpoint(std::optional<keyframe::CameraRenderState>) noexcept                = 0;
+    virtual void updateExportObserver(keyframe::CameraRenderState const&)                                     = 0;
+    virtual void setExportCompatCamera(state::editing::model::CameraKeyframeMode, std::optional<std::string>) = 0;
+    [[nodiscard]] virtual bool                  beginExportTimeline(int)                                      = 0;
+    [[nodiscard]] virtual bool                  beginExportCutSeek(int, bool forceSnapshot = true)            = 0;
+    [[nodiscard]] virtual ReplayExportTickState prepareExportTick(int)                                        = 0;
+    [[nodiscard]] virtual bool                  finishExportTimelineInitialization()                          = 0;
+    virtual void                                endExportTimeline()                                           = 0;
+    [[nodiscard]] virtual bool                  isDimensionTransitionPending() const noexcept                 = 0;
+    [[nodiscard]] virtual bool                  isReadyForExport() const                                      = 0;
 
     // Preview audio & layout hook
-    virtual void                setPreviewClipMuted(bool muted) noexcept { (void)muted; }
-    [[nodiscard]] virtual float previewAudioVolume() const noexcept { return 1.0f; }
-    [[nodiscard]] virtual bool  isPreviewAudioMuted() const noexcept { return false; }
+    virtual void                setPreviewClipMuted(bool muted) noexcept = 0;
+    [[nodiscard]] virtual float previewAudioVolume() const noexcept      = 0;
+    [[nodiscard]] virtual bool  isPreviewAudioMuted() const noexcept     = 0;
     virtual void                updateExternalAudioPreview(
                        state::editing::model::EditorStateExt const& project,
                        long double                                  replayTick,
@@ -251,17 +217,9 @@ public:
                        bool                                         exporting,
                        float                                        masterVolume,
                        bool                                         masterMuted
-                   ) {
-        (void)project;
-        (void)replayTick;
-        (void)playing;
-        (void)seeking;
-        (void)exporting;
-        (void)masterVolume;
-        (void)masterMuted;
-    }
-    virtual void stopExternalAudioPreview() {}
-    virtual void saveLayoutPreferences() {}
+                   )                        = 0;
+    virtual void stopExternalAudioPreview() = 0;
+    virtual void saveLayoutPreferences()    = 0;
 };
 
 } // namespace playback::ports

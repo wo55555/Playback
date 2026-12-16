@@ -1,6 +1,7 @@
 #include "playback/core/recording/ReplayArchiveExporter.h"
 
 #include "playback/core/format/ChunkCacheCodec.h"
+#include "playback/core/format/PlaybackArchiveLimits.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/ports/PlatformHost.h"
@@ -16,9 +17,10 @@
 #include <fstream>
 #include <map>
 #include <memory>
-#include <sstream>
+#include <random>
 #include <stdexcept>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
 
 namespace playback::core::recording {
@@ -97,10 +99,13 @@ std::string readStagedFile(fs::path const& root, std::string const& name, std::v
     auto const path = root / name;
     if (!fs::is_regular_file(path)) throw std::runtime_error("Missing replay file: " + name);
     auto const size = fs::file_size(path);
-    if (!size) throw std::runtime_error("Empty replay file: " + name);
+    if (!size || size > format::kMaxArchiveChunkOrCacheBytes) {
+        throw std::runtime_error("Empty or oversized replay file: " + name);
+    }
     std::string   bytes(static_cast<size_t>(size), '\0');
     std::ifstream input(path, std::ios::binary);
-    if (!input.read(bytes.data(), static_cast<std::streamsize>(size))) {
+    if (!input.read(bytes.data(), static_cast<std::streamsize>(size))
+        || input.peek() != std::char_traits<char>::eof()) {
         throw std::runtime_error("Cannot read replay file: " + name);
     }
     staged.push_back({name, size});
@@ -130,11 +135,23 @@ size_t countCacheEntries(std::string const& compressed, std::string const& name)
     return count;
 }
 
-size_t stageCaches(fs::path const& root, std::vector<StagedFile>& staged) {
+// Cache indices are global. Track each shard by its exclusive upper bound during backup recovery.
+using CacheCoverage = std::map<size_t, bool>;
+
+size_t stageCaches(fs::path const& root, std::vector<StagedFile>& staged, CacheCoverage* coverage) {
+    size_t     total = 0;
+    auto const stage = [&](std::string const& name) {
+        auto const count  = countCacheEntries(readStagedFile(root, name, staged), name);
+        total            += count;
+        if (coverage) {
+            if (!count) throw std::runtime_error("Empty cache shard during backup recovery: " + name);
+            coverage->emplace(total, false);
+        }
+    };
     auto const directory = root / "level_chunk_caches";
     if (!fs::exists(directory)) {
-        if (!fs::exists(root / "level_chunk_cache")) return 0;
-        return countCacheEntries(readStagedFile(root, "level_chunk_cache", staged), "level_chunk_cache");
+        if (fs::exists(root / "level_chunk_cache")) stage("level_chunk_cache");
+        return total;
     }
 
     std::map<size_t, std::string> shards;
@@ -149,34 +166,38 @@ size_t stageCaches(fs::path const& root, std::vector<StagedFile>& staged) {
         }
         shards.emplace(index, "level_chunk_caches/" + file);
     }
-    size_t total = 0;
-    size_t next  = 0;
+    size_t next = 0;
     for (auto const& [index, name] : shards) {
         if (index != next) throw std::runtime_error("Missing cache shard: " + std::to_string(next) + ".bin");
-        total += countCacheEntries(readStagedFile(root, name, staged), name);
+        stage(name);
         ++next;
     }
     return total;
 }
 
 struct CacheReferenceSink final : format::IPlaybackActionSink {
-    explicit CacheReferenceSink(size_t count) : total(count) {}
+    CacheReferenceSink(size_t count, CacheCoverage* shards) : total(count), coverage(shards) {}
 
     void onLevelChunkCached(int32_t idx) override { check(idx); }
     void onSubChunkCached(int32_t idx) override { check(idx); }
     void onPersistentChunkCached(int32_t idx) override { check(idx); }
 
     void check(int32_t idx) {
-        if (idx < 0 || static_cast<size_t>(idx) >= total) invalid = idx;
+        if (idx < 0 || static_cast<size_t>(idx) >= total) {
+            invalid = idx;
+        } else if (coverage) {
+            coverage->upper_bound(static_cast<size_t>(idx))->second = true;
+        }
     }
 
     size_t                 total;
+    CacheCoverage*         coverage;
     std::optional<int32_t> invalid;
 };
 
-void validateChunk(std::string const& name, std::string_view bytes, size_t totalCacheEntries) {
+void validateChunk(std::string const& name, std::string_view bytes, size_t totalCacheEntries, CacheCoverage* coverage) {
     format::PlaybackChunkReader reader;
-    CacheReferenceSink          sink(totalCacheEntries);
+    CacheReferenceSink          sink(totalCacheEntries, coverage);
     std::string                 chunkErr;
     if (!reader.open(bytes, &chunkErr) || (reader.snapshotSize() > 0 && !reader.readSnapshot(sink, &chunkErr))) {
         throw std::runtime_error("Invalid replay chunk " + name + ": " + chunkErr);
@@ -189,6 +210,41 @@ void validateChunk(std::string const& name, std::string_view bytes, size_t total
     }
     if (sink.invalid)
         throw std::runtime_error(name + " references missing cache index " + std::to_string(*sink.invalid));
+}
+
+void checkStagingCoverage(fs::path const& root, std::vector<StagedFile> const& staged, CacheCoverage const& coverage) {
+    for (auto const& [end, referenced] : coverage) {
+        if (!referenced) throw std::runtime_error("Backup metadata leaves a staged cache shard unreferenced");
+    }
+    std::unordered_set<std::string> included;
+    for (auto const& file : staged) {
+        if (fs::file_size(root / file.name) != file.size) {
+            throw std::runtime_error("Staged replay file changed during export: " + file.name);
+        }
+        included.insert(file.name);
+    }
+    auto const check = [&](std::string const& name) {
+        if (!included.contains(name)) throw std::runtime_error("Metadata omits staged replay file: " + name);
+    };
+    for (auto const& entry : fs::directory_iterator(root)) {
+        auto const name = core::util::pathToUtf8(entry.path().filename());
+        if (name == "level_chunk_caches") {
+            for (auto const& shard : fs::directory_iterator(entry.path())) {
+                check(name + "/" + core::util::pathToUtf8(shard.path().filename()));
+            }
+        } else if (name == "level_chunk_cache" || name.starts_with("chunk_") || name.ends_with(".bin")) {
+            check(name);
+        }
+    }
+}
+
+void checkTimeline(format::PlaybackMeta const& meta) {
+    std::int64_t duration = 0;
+    for (auto const& [name, chunk] : meta.chunks) {
+        if (!format::tryAddCheckedDurationMs(duration, chunk.duration)) {
+            throw std::runtime_error("Invalid replay timeline duration at " + name);
+        }
+    }
 }
 
 void verifyArchive(
@@ -211,15 +267,17 @@ void verifyArchive(
         offset += static_cast<size_t>(n);
     }
     char extra{};
-    if (zip_fread(file.get(), &extra, 1) != 0 || zip_fclose(file.release()) != 0 || json != metadata
-        || format::PlaybackMeta::fromJson(json).chunks.size() != chunks) {
+    if (zip_fread(file.get(), &extra, 1) != 0 || zip_fclose(file.release()) != 0 || json != metadata) {
         throw std::runtime_error("Invalid archived metadata.json");
     }
+    auto const parsed = format::PlaybackMeta::fromJson(json);
+    if (parsed.chunks.size() != chunks) throw std::runtime_error("Invalid archived chunk count");
+    checkTimeline(parsed);
     for (auto const& [name, size] : files) {
         zip_stat_t stat{};
         zip_stat_init(&stat);
         if (zip_stat(zip.get(), name.c_str(), 0, &stat) != 0 || !(stat.valid & ZIP_STAT_SIZE) || !stat.size
-            || stat.size != size) {
+            || stat.size > format::kMaxArchiveChunkOrCacheBytes || stat.size != size) {
             throw std::runtime_error("Missing or incorrectly sized archive entry: " + name);
         }
     }
@@ -235,41 +293,52 @@ bool ReplayArchiveExporter::exportReplay(
     std::string*                      error
 ) {
     if (error) error->clear();
-    bool removeOutput = false;
-    auto fail         = [&](char const* message) {
-        if (removeOutput) {
+    fs::path temporary;
+    bool     ownsTemporary = false;
+    auto     fail          = [&](char const* message) {
+        if (ownsTemporary) {
             std::error_code ignored;
-            fs::remove(outputFile, ignored);
+            fs::remove(temporary, ignored);
         }
         if (error) *error = message;
         ports::logError("Cannot export replay: {}", message);
         return false;
     };
     try {
-        auto meta = tryReadMeta(recordDir / "metadata.json");
-        if (!meta) meta = tryReadMeta(recordDir / "metadata.json.old");
+        auto       meta       = tryReadMeta(recordDir / "metadata.json");
+        bool const recovering = !meta || meta->chunks.empty();
+        if (recovering) meta = tryReadMeta(recordDir / "metadata.json.old");
         if (!meta) throw std::runtime_error("Missing or invalid metadata.json and metadata.json.old");
         if (meta->chunks.empty()) throw std::runtime_error("Replay metadata has no chunks");
+        if (name.size() > format::kMaxArchiveMetaBytes) throw std::runtime_error("Replay name exceeds metadata limit");
         if (!name.empty()) meta->name = name;
+        auto const metadata = meta->toJson();
+        if (metadata.empty() || metadata.size() > format::kMaxArchiveMetaBytes) {
+            throw std::runtime_error("Invalid exported replay metadata size");
+        }
 
         std::vector<StagedFile> staged;
-        auto const              totalCacheEntries = stageCaches(recordDir, staged);
+        CacheCoverage           coverage;
+        auto* const             tracking          = recovering ? &coverage : nullptr;
+        auto const              totalCacheEntries = stageCaches(recordDir, staged, tracking);
         for (auto const& [chunkName, _] : meta->chunks) {
-            validateChunk(chunkName, readStagedFile(recordDir, chunkName, staged), totalCacheEntries);
+            validateChunk(chunkName, readStagedFile(recordDir, chunkName, staged), totalCacheEntries, tracking);
         }
+        if (recovering) checkStagingCoverage(recordDir, staged, coverage);
 
-        auto const metadata   = meta->toJson();
-        auto const outputPath = core::util::pathToUtf8(outputFile);
         // The verified archive must survive cleanup of the staging directory.
-        auto const relative = fs::relative(fs::absolute(outputFile), fs::absolute(recordDir));
-        if (!relative.empty() && *relative.begin() != "..") {
+        auto const parent   = fs::absolute(outputFile).parent_path();
+        auto const relative = fs::relative(parent, fs::absolute(recordDir));
+        if ((!relative.empty() && *relative.begin() != "..") || outputFile.filename().empty()) {
             return fail("Replay output must be outside the recording directory");
         }
-        if (!outputFile.parent_path().empty()) fs::create_directories(outputFile.parent_path());
-        int       zipError{};
-        ZipHandle archive(zip_open(outputPath.c_str(), ZIP_CREATE | ZIP_TRUNCATE, &zipError), &zip_discard);
+        fs::create_directories(parent);
+        temporary             = parent / (".playback-" + std::to_string(std::random_device{}()) + ".tmp");
+        auto const outputPath = core::util::pathToUtf8(temporary);
+        int        zipError{};
+        ZipHandle  archive(zip_open(outputPath.c_str(), ZIP_CREATE | ZIP_EXCL, &zipError), &zip_discard);
         if (!archive) throw std::runtime_error("Cannot create replay archive: " + std::to_string(zipError));
-        removeOutput = true;
+        ownsTemporary = true;
 
         LibzipArchiveEntryWriter    implementation(archive.get());
         ports::IArchiveEntryWriter& writer   = implementation;
@@ -304,6 +373,9 @@ bool ReplayArchiveExporter::exportReplay(
         if (zip_close(archive.get()) < 0) throw std::runtime_error(zip_strerror(archive.get()));
         (void)archive.release();
         verifyArchive(outputPath, metadata, meta->chunks.size(), staged);
+        // A failed metadata publication can also leave a readable but stale primary.
+        checkStagingCoverage(recordDir, staged, coverage);
+        fs::rename(temporary, outputFile);
     } catch (std::exception const& e) {
         return fail(e.what());
     } catch (...) {
@@ -317,22 +389,20 @@ bool ReplayArchiveExporter::exportReplay(
 }
 
 std::optional<format::PlaybackMeta> ReplayArchiveExporter::tryReadMeta(std::filesystem::path const& file) {
-    std::ifstream metadata(file, std::ios::binary);
-    if (!metadata.is_open()) {
-        ports::logError("Metadata JSON doesn't exist!");
-        return std::nullopt;
-    }
-
-    std::stringstream buffer;
-    buffer << metadata.rdbuf();
-
     try {
-        std::string const json = buffer.str();
-        if (json.empty()) {
-            ports::logError("Metadata JSON is empty");
-            return std::nullopt;
+        auto const size = fs::file_size(file);
+        if (!size || size > format::kMaxArchiveMetaBytes) {
+            throw std::runtime_error("Empty or oversized replay metadata");
         }
-        return format::PlaybackMeta::fromJson(json);
+        std::string   json(static_cast<size_t>(size), '\0');
+        std::ifstream metadata(file, std::ios::binary);
+        if (!metadata.read(json.data(), static_cast<std::streamsize>(size))
+            || metadata.peek() != std::char_traits<char>::eof()) {
+            throw std::runtime_error("Cannot read replay metadata");
+        }
+        auto meta = format::PlaybackMeta::fromJson(json);
+        checkTimeline(meta);
+        return meta;
     } catch (std::exception const& e) {
         ports::logError("Failed to read playback metadata: {}", e.what());
         return std::nullopt;

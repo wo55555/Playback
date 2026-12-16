@@ -114,6 +114,7 @@ public:
     ports::IDimensionRuntime&               dimensionRuntime() noexcept override { return dimension; }
     ports::RuntimeCapabilities              capabilities() const noexcept override { return {}; }
     uint64_t                                worldSessionId() const noexcept override { return 1; }
+    ports::ActiveWorldIdentity activeWorldIdentity() const override { return {worldSessionId(), {}, {}, false}; }
     ports::LocalIdentitySnapshot            readLocalIdentity() const override { return {}; }
     bool                                    isInWorld() const noexcept override { return true; }
     bool                                    isInServer() const noexcept override { return false; }
@@ -140,6 +141,7 @@ public:
     void                     setSimulationTimeScale(float) override {}
     void                     setHudHidden(bool) override {}
     void                     launchWorldAsync(std::string, ReplayWorldSpec, LaunchWorldCallback) override {}
+    void                     cancelPendingWorldLaunch() override {}
     void                     requestLeaveWorldAsync() override {}
     void                     deleteWorldAsync(std::string, std::filesystem::path) override {}
     void                     setInboundPacketObserver(InboundPacketObserver) override {}
@@ -160,6 +162,7 @@ public:
     void                     setEntityVisibility(EntityVisibilityState const&) override {}
     void                     clearEntityVisibility() override {}
     void                     clearReplayParticles() override {}
+    void                     ageReplayParticles() override {}
     void                     setExportTimelineActive(bool) override {}
 
 private:

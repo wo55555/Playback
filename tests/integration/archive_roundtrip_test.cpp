@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -426,6 +427,61 @@ TEST(ArchiveRoundtripTest, ExporterPackagesStagedDirectoryIntoMcprArchive) {
     EXPECT_EQ(batch.packets[0].payload, "exported_block_0");
 }
 
+void checkStaleBackupExport(bool extraCache) {
+    ScopedTempDir          temp("archive_stale_backup");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+    auto const             staging = temp.child("staging");
+    auto const             output  = temp.child("exports/existing.mcpr");
+    auto const             extra   = staging / (extraCache ? "level_chunk_caches/0.bin" : "chunk_1.bin");
+
+    PlaybackChunkWriter writer;
+    writer.writeHeader();
+    writer.startSnapshot();
+    writer.writeSnapshotContext(makeInitialSnapshotContext());
+    writer.endSnapshot();
+    writer.writeNextTick();
+    auto const   chunk = writer.popBuffer();
+    PlaybackMeta meta;
+    meta.totalTicks = 1;
+    meta.chunks.insert("chunk_0.bin", PlaybackChunkMeta{1, false});
+    auto const backup = meta.toJson();
+    writeFileBytes(staging / "metadata.json.old", backup);
+    writeFileBytes(staging / "metadata.json", "{broken");
+    writeFileBytes(staging / "chunk_0.bin", chunk);
+    std::string newer;
+    if (extraCache) {
+        ASSERT_TRUE(core::format::encodeChunkCache({"newer-cache"}, newer));
+    } else {
+        newer = chunk;
+    }
+    writeFileBytes(extra, newer);
+    writeFileBytes(output, "previous export");
+    ASSERT_TRUE(ReplayArchiveExporter::tryReadMeta(staging / "metadata.json.old").has_value());
+
+    EXPECT_FALSE(ReplayArchiveExporter::exportReplay(staging, output, "Recovered"));
+    auto readBytes = [](std::filesystem::path const& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    EXPECT_EQ(readBytes(output), "previous export");
+    EXPECT_EQ(readBytes(extra), newer);
+    EXPECT_EQ(readBytes(staging / "chunk_0.bin"), chunk);
+    EXPECT_EQ(readBytes(staging / "metadata.json.old"), backup);
+    EXPECT_EQ(readBytes(staging / "metadata.json"), "{broken");
+
+    // The same backup is sufficient once the unreferenced data is gone.
+    ASSERT_TRUE(std::filesystem::remove(extra));
+    EXPECT_TRUE(ReplayArchiveExporter::exportReplay(staging, temp.child("recovered.mcpr"), "Recovered"));
+}
+
+TEST(ArchiveRoundtripTest, StaleBackupPreservesNewerChunkAndExistingDestination) { checkStaleBackupExport(false); }
+
+TEST(ArchiveRoundtripTest, StaleBackupPreservesUnreferencedCacheAndExistingDestination) {
+    checkStaleBackupExport(true);
+}
+
 TEST(ArchiveRoundtripTest, RecordingEngineCapturesBaselineAndActivePacketsToArchive) {
     ScopedTempDir    temp("engine_capture");
     FakePlatformHost host(temp.path());
@@ -489,7 +545,6 @@ TEST(ArchiveRoundtripTest, ReplayEnginePlaysBackRecordedEntitiesAndChunks) {
     recordSampleSessionArchive(runtime, replaysDir, savedPath);
 
     core::replay::GameRuntimeReplayBackend replayBackend(runtime);
-    replayBackend.setTargetGameVersion(ports::platformHost().currentGameVersion());
     ReplayEngine session(replayBackend);
     ASSERT_TRUE(session.start(savedPath));
     EXPECT_TRUE(session.isActive());

@@ -23,6 +23,15 @@
 
 namespace playback::core::replay {
 
+// Apply the same subject bindings to archive, speculative, and accepted rosters.
+void observeReplayRosterPacket(
+    ReplayEntityRoster&                       roster,
+    std::unordered_map<std::string, int64_t>& choices,
+    uint16_t                                  packetId,
+    std::string_view                          payload,
+    bool                                      isLocalPlayer
+);
+
 // Streams externally supplied replay packets and paces two-phase Void terrain injection.
 class ReplayPacketStreamer {
 public:
@@ -202,7 +211,7 @@ private:
     std::atomic<uint64_t>                  mInjectedFailCount{0};
 
     std::deque<InternalQueuedPacket>                                                             mPendingInjectQueue;
-    std::vector<QueuedPacket>                                                                    mSnapshotSubChunks;
+    std::vector<QueuedPacket>                                                                    mFallbackSubChunks;
     std::unordered_map<ports::SubChunkCoord, ports::SubChunkEntryData, ports::SubChunkCoordHash> mSubChunkIndex;
     std::unordered_set<ports::SubChunkCoord, ports::SubChunkCoordHash>                           mAnsweredSubChunks;
     std::deque<ports::DecodedSubChunkRequest>      mQueuedSubChunkRequests;
@@ -212,7 +221,7 @@ private:
     int                                            mSubChunkWaveCount{0};
     float                                          mFallbackSubChunkTimerSec{0.0f};
     float                                          mFallbackSubChunkWaitSec{0.0f};
-    bool                                           mFallbackSubChunkDispatched{false};
+    std::size_t                                    mDeferredSnapshotSubChunkCount{0};
     bool                                           mSnapshotLevelChunksDone{false};
     bool                                           mSnapshotOrSeekPrimed{false};
     bool                                           mInitialSnapshotQueued{false};
@@ -246,13 +255,6 @@ private:
     };
     std::optional<RosterCheckpoint> mRosterCheckpoint;
     uint64_t                        mNextRosterTicket{};
-    void                            observeRosterPacket(
-                                   ReplayEntityRoster&           roster,
-                                   decltype(mPlayerUuidChoices)& choices,
-                                   uint16_t                      packetId,
-                                   std::string_view              payload,
-                                   bool                          isLocalPlayer
-                               );
     void                      observeRosterMoves(std::span<format::EntityMoveSample const> moves, uint64_t ticket = 0);
     void                      finishRosterTicket(uint64_t ticket, bool accepted);
     void                      clearPendingQueuesLocked() noexcept;

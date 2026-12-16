@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <system_error>
+#include <utility>
 
 namespace playback::platform::io {
 
@@ -39,71 +40,58 @@ void removeQuietly(std::filesystem::path const& path) noexcept {
 
 } // namespace
 
-std::optional<std::string> LibzipArchive::readEntry(
+ports::ZipEntryReadResult LibzipArchive::readEntryDetailed(
     std::filesystem::path const& archivePath,
     std::string_view             entryName,
-    std::size_t                  maxBytes,
-    std::string*                 error
+    std::size_t                  maxBytes
 ) const {
-    if (error) {
-        error->clear();
-    }
+    using ports::ZipEntryReadStatus;
 
     std::string openError;
     auto        archive = openZip(archivePath, ZIP_RDONLY, openError);
     if (!archive) {
-        if (error) {
-            *error = std::move(openError);
-        }
-        return std::nullopt;
+        return {ZipEntryReadStatus::Error, {}, std::move(openError)};
     }
 
     std::string const nameStr(entryName);
     zip_stat_t        stat{};
     zip_stat_init(&stat);
     if (zip_stat(archive.get(), nameStr.c_str(), 0, &stat) != 0) {
-        if (error) {
-            *error = zip_strerror(archive.get());
-        }
-        return std::nullopt;
+        auto const status = zip_error_code_zip(zip_get_error(archive.get())) == ZIP_ER_NOENT
+                              ? ZipEntryReadStatus::NotFound
+                              : ZipEntryReadStatus::Error;
+        return {status, {}, zip_strerror(archive.get())};
     }
 
-    if ((stat.valid & ZIP_STAT_SIZE) == 0 || stat.size > maxBytes) {
-        if (error) {
-            *error = "Archive entry size is unavailable or exceeds the allowed limit";
-        }
-        return std::nullopt;
+    if ((stat.valid & ZIP_STAT_SIZE) == 0) {
+        return {ZipEntryReadStatus::Error, {}, "Archive entry size is unavailable"};
+    }
+    if (stat.size > maxBytes) {
+        return {ZipEntryReadStatus::TooLarge, {}, "Archive entry size exceeds the allowed limit"};
+    }
+    if ((stat.valid & ZIP_STAT_INDEX) == 0) {
+        return {ZipEntryReadStatus::Error, {}, "Archive entry index is unavailable"};
     }
 
-    std::unique_ptr<zip_file_t, decltype(&zip_fclose)> file(zip_fopen(archive.get(), nameStr.c_str(), 0), &zip_fclose);
+    std::unique_ptr<zip_file_t, decltype(&zip_fclose)> file(zip_fopen_index(archive.get(), stat.index, 0), &zip_fclose);
     if (!file) {
-        if (error) {
-            *error = zip_strerror(archive.get());
-        }
-        return std::nullopt;
+        return {ZipEntryReadStatus::Error, {}, zip_strerror(archive.get())};
     }
 
     std::string data(static_cast<std::size_t>(stat.size), '\0');
-    std::size_t totalRead = 0;
-    while (totalRead < data.size()) {
-        zip_int64_t const readBytes = zip_fread(file.get(), data.data() + totalRead, data.size() - totalRead);
-        if (readBytes <= 0) {
-            if (error) {
-                *error = readBytes < 0 ? zip_file_strerror(file.get()) : "Unexpected end of archive entry";
-            }
-            return std::nullopt;
-        }
-        totalRead += static_cast<std::size_t>(readBytes);
+    auto const  readBytes = zip_fread(file.get(), data.data(), data.size());
+    if (readBytes < 0) {
+        return {ZipEntryReadStatus::Error, {}, zip_file_strerror(file.get())};
+    }
+    if (static_cast<zip_uint64_t>(readBytes) != stat.size) {
+        return {ZipEntryReadStatus::Error, {}, "Unexpected end of archive entry"};
     }
 
     if (zip_fclose(file.release()) != 0) {
-        if (error) {
-            *error = zip_strerror(archive.get());
-        }
-        return std::nullopt;
+        return {ZipEntryReadStatus::Error, {}, zip_strerror(archive.get())};
     }
 
-    return data;
+    return {ZipEntryReadStatus::Ok, std::move(data), {}};
 }
 
 bool LibzipArchive::hasEntry(std::filesystem::path const& archivePath, std::string_view entryName) const {

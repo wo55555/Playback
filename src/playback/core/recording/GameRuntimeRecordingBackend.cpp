@@ -542,8 +542,6 @@ bool GameRuntimeRecordingBackend::hasThumbnailProvider() const noexcept {
     }
 }
 
-void GameRuntimeRecordingBackend::requestThumbnailCapture() { requestThumbnailCapture(0); }
-
 void GameRuntimeRecordingBackend::requestThumbnailCapture(uint64_t sessionId) {
     if (sessionId == 0) return;
     visuals::ReplayThumbnailCaptureProvider* provider;
@@ -613,16 +611,6 @@ writeThumbnailPng(GameRuntimeRecordingBackend::ThumbnailPngCaptureFn const& fn, 
         return false;
     }
     return true;
-}
-
-bool GameRuntimeRecordingBackend::saveCapturedThumbnailPng(std::filesystem::path const& outPath) {
-    ThumbnailPngCaptureFn fn;
-    {
-        std::lock_guard lock(mMutex);
-        if (mThumbnailSessionId != 0) return false;
-        fn = mThumbnailCaptureFn;
-    }
-    return writeThumbnailPng(fn, outPath);
 }
 
 bool GameRuntimeRecordingBackend::saveCapturedThumbnailPng(uint64_t sessionId, std::filesystem::path const& outPath) {
@@ -790,10 +778,6 @@ void GameRuntimeRecordingBackend::seedLocalPlayerLocked(
     mLocalPlayerSpec               = seed.localPlayerSpec;
     mPendingLocalPlayerPoseRefresh = seed.pendingLocalPlayerPoseRefresh;
     mLocalPlayerPayload            = std::move(seed.localPlayerPayload);
-}
-
-void GameRuntimeRecordingBackend::onRecordingStarted(std::filesystem::path const& stagingDir) {
-    onRecordingStarted(stagingDir, ports::RecordingSessionIdentity{0, core::protocol::kSyntheticRecordedPlayerUuid});
 }
 
 void GameRuntimeRecordingBackend::onRecordingStarted(
@@ -1061,11 +1045,6 @@ ports::RecordingSnapshotStatus GameRuntimeRecordingBackend::stepRotationSnapshot
     return ports::RecordingSnapshotStatus::Ready;
 }
 
-bool GameRuntimeRecordingBackend::isDimensionLoading() const {
-    auto const dimSnap = mRuntime.dimensionRuntime().readDimensionTransitionSnapshot();
-    return dimSnap.loadingScreenVisible || dimSnap.waitingForAck;
-}
-
 std::optional<int32_t>
 GameRuntimeRecordingBackend::extractPacketDimension(uint16_t packetId, std::string_view payload) const {
     if (packetId == core::protocol::PacketIds::ChangeDimension || packetId == core::protocol::PacketIds::FullChunkData
@@ -1229,10 +1208,6 @@ void GameRuntimeRecordingBackend::flushDeferredTerrainBeforeTick(
 void GameRuntimeRecordingBackend::collectPendingPacketsDelta(ports::RecordingTickDelta& out) {
     flushDeferredTerrainBeforeTick(out.packets, out.persistentChunks);
     if (auto* entities = nativePortsSnapshot().entitySampler) entities->drainPersistentUpdates(out);
-}
-
-void GameRuntimeRecordingBackend::collectTickStateDelta(ports::RecordingTickDelta& out) {
-    collectTickStateDelta(out, nullptr);
 }
 
 void GameRuntimeRecordingBackend::collectTickStateDelta(

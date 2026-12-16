@@ -5,6 +5,7 @@
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
+#include "playback/core/replay/ReplayPacketStreamer.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
@@ -813,36 +814,8 @@ void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt,
         return;
     }
 
-    mRoster.observePacket(pkt.packetId, pkt.payload, pkt.isLocalPlayer);
-
-    if (pkt.packetId == protocol::PacketIds::PlayerList) {
-        std::vector<ports::PlayerListEntrySummary> entries;
-        if (ports::packetCodec().parsePlayerListEntries(pkt.payload, entries)) {
-            for (auto const& entry : entries) {
-                if (!protocol::isNonZeroUuid(entry.uuid)) {
-                    continue;
-                }
-                auto uuidStr = protocol::formatUuidString(entry.uuid);
-                if (entry.isRemove) {
-                    if (mPlayerUuidChoices.erase(uuidStr)) mRoster.bumpBindingRevision();
-                } else {
-                    auto const [it, inserted] = mPlayerUuidChoices.try_emplace(std::move(uuidStr), entry.uniqueId);
-                    if (inserted || it->second != entry.uniqueId) {
-                        it->second = entry.uniqueId;
-                        mRoster.bumpBindingRevision();
-                    }
-                }
-            }
-        }
-    } else if (pkt.packetId == protocol::PacketIds::AddPlayer) {
-        if (auto const header = ports::packetCodec().parseAddPlayerHeader(pkt.payload);
-            header && protocol::isNonZeroUuid(header->uuid)) {
-            bool const    local   = pkt.isLocalPlayer || header->runtimeId == protocol::kRecordedPlayerRuntimeId;
-            int64_t const uid     = local ? protocol::kRecordedPlayerUniqueId : static_cast<int64_t>(header->runtimeId);
-            auto          uuidStr = protocol::formatUuidString(header->uuid);
-            if (mPlayerUuidChoices.try_emplace(std::move(uuidStr), uid).second) mRoster.bumpBindingRevision();
-        }
-    } else if (pkt.packetId == protocol::PacketIds::RemoveActor) {
+    observeReplayRosterPacket(mRoster, mPlayerUuidChoices, pkt.packetId, pkt.payload, pkt.isLocalPlayer);
+    if (pkt.packetId == protocol::PacketIds::RemoveActor) {
         if (auto const uid = ports::packetCodec().parseRemoveActorUniqueId(pkt.payload)) {
             if (mEntityPoses.erase(*uid)) mRoster.bumpBindingRevision();
             mPoseHistory.remove(renderKeyFor(*uid));

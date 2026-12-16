@@ -17,15 +17,6 @@ class IImageCodec {
 public:
     virtual ~IImageCodec() = default;
 
-    [[nodiscard]] virtual bool encodeRgbaPngToMemory(
-        uint32_t              width,
-        uint32_t              height,
-        uint8_t const*        rgba,
-        uint32_t              rowPitch,
-        std::vector<uint8_t>& pngOut,
-        bool                  keepAlpha = true
-    ) const = 0;
-
     [[nodiscard]] virtual bool encodeRgbaPngToFile(
         std::filesystem::path const& output,
         uint32_t                     width,

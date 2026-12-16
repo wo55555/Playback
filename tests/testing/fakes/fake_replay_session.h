@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -22,6 +23,10 @@ public:
 
     [[nodiscard]] bool                  start(std::filesystem::path const&) override { return false; }
     void                                requestStop() override {}
+    [[nodiscard]] bool                  requestReloadCurrentReplay(int) override { return false; }
+    [[nodiscard]] bool                  hasPendingReload() const noexcept override { return false; }
+    [[nodiscard]] bool                  replayHasServerResourcePacks() const noexcept override { return false; }
+    [[nodiscard]] bool loadedWithServerResourcePacksDisabled() const noexcept override { return false; }
     [[nodiscard]] bool                  isActive() const noexcept override { return active; }
     [[nodiscard]] bool                  hasJoinedReplayWorld() const noexcept override { return false; }
     [[nodiscard]] bool                  isReplayWorldReady() const override { return false; }
@@ -84,6 +89,9 @@ public:
     [[nodiscard]] ports::OrbitCameraSnapshot               thirdPersonOrbitSnapshot() const override { return {}; }
     [[nodiscard]] std::string                              userReplaySubjectChoice() const override { return {}; }
     void                                                   setReplaySubjectChoice(std::string) override {}
+    [[nodiscard]] std::optional<int64_t> resolveReplaySubjectRawId(std::string const&) const override {
+        return std::nullopt;
+    }
     [[nodiscard]] bool isFollowingRecordedPlayer() const noexcept override { return false; }
     void               setFollowRecordedPlayer(bool) override {}
     [[nodiscard]] bool isFollowThirdPerson() const noexcept override { return false; }
@@ -95,6 +103,36 @@ public:
     void               requestTeleportToRecordedPlayer() override {}
     [[nodiscard]] std::vector<ports::ReplayPlayerInfo> replayPlayers() const override { return {}; }
     [[nodiscard]] std::vector<ports::ReplayEntityInfo> replayEntities() const override { return {}; }
+    [[nodiscard]] uint64_t                             entityBindingRevision() const override { return 0; }
+
+    void setTimeOfDayOverride(std::optional<double>) noexcept override {}
+    void setWeatherOverride(core::replay::ReplayWeatherMode) noexcept override {}
+    void enforceReplayWorldTime(std::optional<float> = std::nullopt) override {}
+    void setSolidSky(bool, uint32_t) noexcept override {}
+    void applyEntityVisibility(state::editing::model::SceneVisibility const&, uint64_t) override {}
+    void clearEntityVisibility() override {}
+    void invalidateEntityVisibility() noexcept override {}
+
+    [[nodiscard]] bool isExportAvailable() const override { return false; }
+    [[nodiscard]] bool isExportFormatAvailable(exporting::ExportFormat) const override { return false; }
+    [[nodiscard]] bool isExportActive() const override { return false; }
+    [[nodiscard]] exporting::ExportStatus exportStatus() const override { return {}; }
+    void                                  setExportRendererAvailable(bool) override {}
+    [[nodiscard]] bool                    startExport(
+                           exporting::ExportSettings,
+                           state::editing::model::EditorStateExt const&,
+                           std::optional<std::string> = std::nullopt
+                       ) override {
+        return false;
+    }
+    void               failExport(exporting::ExportError, std::string) override {}
+    void               cancelExport() override {}
+    [[nodiscard]] bool pauseExport() override { return false; }
+    [[nodiscard]] bool resumeExport() override { return false; }
+    void               resetExport() override {}
+    void               tickExportBeforeClientUpdate() override {}
+    void               tickExportDuringGraphics() override {}
+    void               tickExport() override {}
 
     [[nodiscard]] std::optional<keyframe::CameraRenderState> currentCameraViewpoint() const noexcept override {
         return currentViewpoint;
@@ -107,6 +145,7 @@ public:
         ++setViewpointCalls;
     }
     void updateExportObserver(keyframe::CameraRenderState const&) override { ++observerUpdates; }
+    void setExportCompatCamera(state::editing::model::CameraKeyframeMode, std::optional<std::string>) override {}
 
     [[nodiscard]] bool beginExportTimeline(int tick) override {
         ++beginTimelineCalls;
@@ -134,11 +173,27 @@ public:
     void               endExportTimeline() override { ++endTimelineCalls; }
     [[nodiscard]] bool isDimensionTransitionPending() const noexcept override { return dimensionTransitionPending; }
 
+    void                setPreviewClipMuted(bool muted) noexcept override { previewClipMuted = muted; }
+    [[nodiscard]] float previewAudioVolume() const noexcept override { return 1.0f; }
+    [[nodiscard]] bool  isPreviewAudioMuted() const noexcept override { return previewClipMuted; }
+    void                updateExternalAudioPreview(
+                       state::editing::model::EditorStateExt const&,
+                       long double,
+                       bool,
+                       bool,
+                       bool,
+                       float,
+                       bool
+                   ) override {}
+    void stopExternalAudioPreview() override {}
+    void saveLayoutPreferences() override {}
+
     ports::ReplaySessionCapabilities           sessionCapabilities{};
     ports::ServerResourcePackStatus            resourcePackStatus{ports::ServerResourcePackStatus::None};
     bool                                       active{false};
     bool                                       readyForExport{false};
     bool                                       paused{false};
+    bool                                       previewClipMuted{false};
     bool                                       setPausedResult{true};
     int                                        setPausedCalls{};
     int                                        appliedTick{0};
@@ -175,5 +230,7 @@ public:
     int                                       seekCalls{};
     int                                       lastSeekTick{-1};
 };
+
+static_assert(!std::is_abstract_v<FakeReplaySession>);
 
 } // namespace playback::testing::fakes

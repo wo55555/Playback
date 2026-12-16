@@ -244,9 +244,7 @@ public:
 
     [[nodiscard]] bool alwaysApplyWeatherAndDaylight() const noexcept override { return true; }
 
-    void applyLevelTime(int) override {}
-    void applyLevelTimeAsync(int ticks, ApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
-        applyLevelTime(ticks);
+    void applyLevelTimeAsync(int, ApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
         if (complete) complete(true);
     }
     void writeWeatherAsync(
@@ -257,23 +255,16 @@ public:
         ApplyCallback complete,
         ports::WorldWriteGuard const& = {}
     ) override {
-        writeWeather(rain, lightning, writeFog, fog);
+        weatherWrites.push_back({rain, lightning, writeFog, fog});
         if (complete) complete(true);
     }
-    void setDaylightCycleStopped(bool) override {}
-    void
-    setDaylightCycleStoppedAsync(bool stopped, ApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
-        setDaylightCycleStopped(stopped);
+    void setDaylightCycleStoppedAsync(bool, ApplyCallback complete, ports::WorldWriteGuard const& = {}) override {
         if (complete) complete(true);
     }
     void publishTimeState(int, bool, float) override {}
     void publishTimeOverride(std::optional<double>) override {}
     void publishWeatherOverride(ReplayWeatherMode) override {}
     void notePrimeWeatherRenderer() override {}
-
-    void writeWeather(float rain, float lightning, bool writeFog, float fog) override {
-        weatherWrites.push_back({rain, lightning, writeFog, fog});
-    }
 };
 
 TEST(WorldEnvironmentApplierTest, PcRewritesWeatherEveryTickBeforeFirstSetTime) {

@@ -78,13 +78,10 @@ public:
     [[nodiscard]] bool                 hasPassiveCacheData() const noexcept override;
 
     [[nodiscard]] bool hasThumbnailProvider() const noexcept override;
-    void               requestThumbnailCapture() override;
     void               requestThumbnailCapture(uint64_t sessionId) override;
     void               cancelThumbnailCapture(uint64_t sessionId) override;
-    [[nodiscard]] bool saveCapturedThumbnailPng(std::filesystem::path const& outPath) override;
     [[nodiscard]] bool saveCapturedThumbnailPng(uint64_t sessionId, std::filesystem::path const& outPath) override;
 
-    void onRecordingStarted(std::filesystem::path const& stagingDir) override;
     void onRecordingStarted(
         std::filesystem::path const&           stagingDir,
         ports::RecordingSessionIdentity const& session
@@ -109,7 +106,6 @@ public:
     [[nodiscard]] ports::RecordingSnapshotStatus
     stepRotationSnapshot(ports::RecordingSnapshotBundle& out, bool finalPass, std::string* error) override;
 
-    [[nodiscard]] bool isDimensionLoading() const override;
     [[nodiscard]] std::optional<int32_t>
          extractPacketDimension(uint16_t packetId, std::string_view payload) const override;
     void beginDimensionTransitionStaging(int32_t targetDimensionId) override;
@@ -123,7 +119,6 @@ public:
         std::vector<std::string>&                    persistentChunks
     ) override;
     void collectPendingPacketsDelta(ports::RecordingTickDelta& out) override;
-    void collectTickStateDelta(ports::RecordingTickDelta& out) override;
     void collectTickStateDelta(ports::RecordingTickDelta& out, ports::LivePose const* pinnedPose) override;
     void clearTickStateCaches() override;
     void onChunkSnapshotCommitted(ports::RecordingSnapshotBundle const& bundle) override;

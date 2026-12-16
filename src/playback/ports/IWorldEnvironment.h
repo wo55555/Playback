@@ -46,10 +46,7 @@ public:
     // True when the platform expects daylight and weather writes every tick.
     [[nodiscard]] virtual bool alwaysApplyWeatherAndDaylight() const noexcept = 0;
 
-    virtual void applyLevelTime(int ticks)                                                                   = 0;
     virtual void applyLevelTimeAsync(int ticks, ApplyCallback onComplete, WorldWriteGuard const& guard = {}) = 0;
-
-    virtual void writeWeather(float rain, float lightning, bool writeFog, float fog) = 0;
 
     virtual void writeWeatherAsync(
         float                  rain,
@@ -60,7 +57,6 @@ public:
         WorldWriteGuard const& guard = {}
     ) = 0;
 
-    virtual void setDaylightCycleStopped(bool stopped) = 0;
     virtual void
     setDaylightCycleStoppedAsync(bool stopped, ApplyCallback onComplete, WorldWriteGuard const& guard = {}) = 0;
 

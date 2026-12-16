@@ -54,11 +54,8 @@ private:
     return bytes;
 }
 
-void verifyZipArchiveContract(
-    IZipArchive&                 archive,
-    std::filesystem::path const& workDir,
-    std::string_view             backendName
-) {
+template <typename Archive>
+void verifyZipArchiveContract(Archive& archive, std::filesystem::path const& workDir, std::string_view backendName) {
     SCOPED_TRACE(backendName);
 
     std::filesystem::path const archivePath = workDir / "contract_roundtrip.playback";
@@ -80,9 +77,10 @@ void verifyZipArchiveContract(
     // Binary, UTF-8 text, and empty entry roundtrips.
     EXPECT_TRUE(archive.hasEntry(archivePath, "empty.dat"));
     EXPECT_FALSE(archive.hasEntry(archivePath, "does/not/exist.txt"));
-    auto const readText = archive.readEntry(archivePath, "text/meta.json", 4096, &err);
-    ASSERT_TRUE(readText.has_value());
-    EXPECT_EQ(*readText, utf8Text);
+    auto const readText = archive.readEntryDetailed(archivePath, "text/meta.json", utf8Text.size());
+    ASSERT_EQ(readText.status, ZipEntryReadStatus::Ok);
+    EXPECT_EQ(readText.data, utf8Text);
+    EXPECT_TRUE(readText.error.empty());
 
     auto const readBin = archive.readEntry(archivePath, "bin/payload.bin", 4096, &err);
     ASSERT_TRUE(readBin.has_value());
@@ -92,19 +90,24 @@ void verifyZipArchiveContract(
     ASSERT_TRUE(readEmpty.has_value());
     EXPECT_TRUE(readEmpty->empty());
 
-    // Missing entry and missing archive return std::nullopt with non-empty error.
+    // Only an absent entry in a readable archive is NotFound.
+    auto const missing = archive.readEntryDetailed(archivePath, "does/not/exist.txt", 4096);
+    EXPECT_EQ(missing.status, ZipEntryReadStatus::NotFound);
+    EXPECT_TRUE(missing.data.empty());
     err.clear();
     EXPECT_FALSE(archive.readEntry(archivePath, "does/not/exist.txt", 4096, &err).has_value());
     EXPECT_FALSE(err.empty());
 
-    err.clear();
-    EXPECT_FALSE(archive.readEntry(workDir / "missing_archive.playback", "text/meta.json", 4096, &err).has_value());
-    EXPECT_FALSE(err.empty());
+    auto const unavailable = archive.readEntryDetailed(workDir / "missing_archive.playback", "text/meta.json", 4096);
+    EXPECT_EQ(unavailable.status, ZipEntryReadStatus::Error);
+    EXPECT_TRUE(unavailable.data.empty());
+    EXPECT_FALSE(unavailable.error.empty());
 
     // Rejects entry exceeding maxBytes.
-    err.clear();
-    EXPECT_FALSE(archive.readEntry(archivePath, "bin/payload.bin", 16, &err).has_value());
-    EXPECT_FALSE(err.empty());
+    auto const oversized = archive.readEntryDetailed(archivePath, "bin/payload.bin", 16);
+    EXPECT_EQ(oversized.status, ZipEntryReadStatus::TooLarge);
+    EXPECT_TRUE(oversized.data.empty());
+    EXPECT_FALSE(oversized.error.empty());
     EXPECT_TRUE(archive.hasEntry(archivePath, "bin/payload.bin"));
 
     // replaceEntry updates target entry while preserving untouched entries.
@@ -186,24 +189,20 @@ TEST(ZipArchiveContractTest, GlobalZipArchivePortAndNullFallback) {
     EXPECT_FALSE(zipArchive().replaceEntry(temp.child("x.playback"), "a", "b", err));
     EXPECT_EQ(err, "ZIP archive backend unavailable");
 
-    err.clear();
-    EXPECT_FALSE(zipArchive().writeArchive(temp.child("x.playback"), {}, err));
-    EXPECT_EQ(err, "ZIP archive backend unavailable");
+    EXPECT_EQ(zipArchive().readEntryDetailed(temp.child("x.playback"), "a", 128).status, ZipEntryReadStatus::Error);
 
     {
         ScopedFakeZipArchive scopedFake(fakeArchive);
         EXPECT_TRUE(hasZipArchive());
         EXPECT_EQ(&zipArchive(), &fakeArchive);
 
-        ASSERT_TRUE(
-            zipArchive().writeArchive(
-                temp.child("port.playback"),
-                {
-                    ZipWriteEntry{"hello.txt", toBytes("world")}
+        ASSERT_TRUE(fakeArchive.writeArchive(
+            temp.child("port.playback"),
+            {
+                ZipWriteEntry{"hello.txt", toBytes("world")}
         },
-                err
-            )
-        );
+            err
+        ));
         auto const entry = zipArchive().readEntry(temp.child("port.playback"), "hello.txt", 128, &err);
         ASSERT_TRUE(entry.has_value());
         EXPECT_EQ(*entry, "world");

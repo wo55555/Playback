@@ -1405,7 +1405,9 @@ struct AndroidGameRuntime::ProxyRegistry {
 };
 
 AndroidGameRuntime& AndroidGameRuntime::instance() {
-    static AndroidGameRuntime runtime;
+    // Explicit shutdown owns teardown. Static destruction cannot veto member destruction
+    // on a drain timeout, and outstanding packets can still reference the proxy registry.
+    static auto& runtime = *new AndroidGameRuntime;
     return runtime;
 }
 
@@ -1413,7 +1415,7 @@ AndroidGameRuntime::AndroidGameRuntime()
 : mHookOwner(std::make_unique<HookOwner>()),
   mProxyRegistry(std::make_unique<ProxyRegistry>()) {}
 
-AndroidGameRuntime::~AndroidGameRuntime() { shutdown(); }
+AndroidGameRuntime::~AndroidGameRuntime() = default;
 
 bool AndroidGameRuntime::initialize() {
     std::unique_lock lock(mLifecycleMutex);
@@ -1795,7 +1797,7 @@ bool AndroidGameRuntime::initialize() {
     return updateHookedResult;
 }
 
-void AndroidGameRuntime::shutdown() {
+bool AndroidGameRuntime::shutdown() {
     // Fence new disables before the final game-thread restore. Once stopping is set, queued
     // work is discarded and ClientInstance::update no longer services the sync gate.
     bool restoreThrottle;
@@ -1819,16 +1821,62 @@ void AndroidGameRuntime::shutdown() {
         }
     }
     mStopping.store(true, std::memory_order_release);
-    clearDimensionRuntime(true);
-    releaseCapturedItemRegistry();
-    mInGameUpdate.store(false, std::memory_order_release);
-    mLoggedItemRegistryCapture.store(false, std::memory_order_release);
-    cancelAndroidGameAnchorsPrefetch();
     mRecordingPacketsActive.store(false, std::memory_order_release);
     mReplayIsolationActive.store(false, std::memory_order_release);
     mReplayWorldJoined.store(false, std::memory_order_release);
     mSuppressServerSubTick.store(false, std::memory_order_release);
     mForceHideHud.store(false, std::memory_order_release);
+    {
+        // Detach all registrations together, including optional hooks. Their normal
+        // disable helpers also clear original pointers and must wait for the drain.
+        HookOwner        retired;
+        std::scoped_lock lock(
+            mLifecycleMutex,
+            mHudVisibilityMutex,
+            mBgfxResizeMutex,
+            mContainerKeepOpenMutex,
+            mOfflineRenderTimeMutex,
+            mSolidSkyMutex,
+            mExportClockMutex,
+            mRenderChunkMutex,
+            mFmodNrtMutex,
+            mEntityRenderMutex
+        );
+        if (mHookOwner) retired = std::move(*mHookOwner);
+        mUpdateHooked.store(false, std::memory_order_release);
+        mLevelTickHooked.store(false, std::memory_order_release);
+        mLoopbackSendHooked.store(false, std::memory_order_release);
+        mMscTickHooked.store(false, std::memory_order_release);
+        mSmscTickHooked.store(false, std::memory_order_release);
+        mServerSubTickHooked.store(false, std::memory_order_release);
+        mCreatePacketHooked.store(false, std::memory_order_release);
+        mOptionsGetHideHudHooked.store(false, std::memory_order_release);
+        mScHandleEventHooked.store(false, std::memory_order_release);
+        mScBindHooked.store(false, std::memory_order_release);
+        mHscTickHooked.store(false, std::memory_order_release);
+        mLrcCameraPosUpdaterHooked.store(false, std::memory_order_release);
+        mLrpGetFovHooked.store(false, std::memory_order_release);
+        mDimensionGetTimeOfDayHooked.store(false, std::memory_order_release);
+        mLrpTickRainHooked.store(false, std::memory_order_release);
+        mTheEndDimensionTickHooked.store(false, std::memory_order_release);
+        mSsfLoadFromMemoryHooked.store(false, std::memory_order_release);
+        mNativeUiHooked.store(false, std::memory_order_release);
+        mHasWorldLaunchHooks.store(false, std::memory_order_release);
+        mHasPacketReplayHooks.store(false, std::memory_order_release);
+        mNameTagHooked.store(false, std::memory_order_release);
+        mBgfxGlContextResizeHooked.store(false, std::memory_order_release);
+        mBgfxResizeHooked.store(false, std::memory_order_release);
+    } // Release the locks before retired unhooks, then drain without holding any locks.
+    if (!waitForActiveDetours()) {
+        ports::logError("AndroidGameRuntime: detour drain timed out; retaining runtime state for shutdown retry");
+        return false;
+    }
+
+    clearDimensionRuntime(true);
+    releaseCapturedItemRegistry();
+    mInGameUpdate.store(false, std::memory_order_release);
+    mLoggedItemRegistryCapture.store(false, std::memory_order_release);
+    cancelAndroidGameAnchorsPrefetch();
     mLoggedFirstSubChunkReqBytes.store(false, std::memory_order_release);
     {
         std::lock_guard lock(mPendingSubChunkRequestsMutex);
@@ -1851,17 +1899,9 @@ void AndroidGameRuntime::shutdown() {
     (void)setFmodNrtHooksEnabled(false);
     (void)setEntityRenderHooksEnabled(false);
     setExportSubjectProvider({});
+    setAppliedReplayTickProvider({});
     clearEntityVisibility();
     unmountReplayResourcePacks();
-    {
-        std::lock_guard lock(mHudVisibilityMutex);
-#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-        if (mHookOwner) {
-            mHookOwner->extractRenderTextObjectsHook.reset();
-        }
-#endif
-        mNameTagHooked.store(false, std::memory_order_release);
-    }
 
     {
         std::lock_guard lock(mBgfxResizeMutex);
@@ -1870,65 +1910,9 @@ void AndroidGameRuntime::shutdown() {
         mExportRenderRestorePending.store(false, std::memory_order_release);
         mExportRestoreSuppressFrames.store(0, std::memory_order_release);
         mSuppressGlContextResize.store(false, std::memory_order_release);
-#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-        if (mHookOwner) {
-            mHookOwner->bgfxGlSubmitHook.reset();
-            mHookOwner->bgfxGlContextResizeHook.reset();
-        }
-#endif
         clearOrigPtr(mOrigBgfxGlSubmit);
         clearOrigPtr(mOrigBgfxGlContextResize);
-        mBgfxGlContextResizeHooked.store(false, std::memory_order_release);
-        mBgfxResizeHooked.store(false, std::memory_order_release);
     }
-
-    {
-        std::lock_guard lock(mLifecycleMutex);
-#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-        if (mHookOwner) {
-            mHookOwner->ssfLoadFromMemoryHook.reset();
-            mHookOwner->theEndDimensionTickHook.reset();
-            mHookOwner->lrpTickRainHook.reset();
-            mHookOwner->dimensionGetTimeOfDayHook.reset();
-            mHookOwner->lrpGetFovHook.reset();
-            mHookOwner->lrcCameraPosUpdaterHook.reset();
-            mHookOwner->hscTickHook.reset();
-            mHookOwner->scBind4Hook.reset();
-            mHookOwner->scHandleEventHook.reset();
-            mHookOwner->optionsGetHideHudHook.reset();
-            mHookOwner->createPacketHook.reset();
-            mHookOwner->serverSubTickHook.reset();
-            mHookOwner->smscTickHook.reset();
-            mHookOwner->mscTickHook.reset();
-            mHookOwner->packetHook.reset();
-            mHookOwner->levelTickHook.reset();
-            mHookOwner->updateHook.reset();
-        }
-#endif
-        mUpdateHooked.store(false, std::memory_order_release);
-        mLevelTickHooked.store(false, std::memory_order_release);
-        mLoopbackSendHooked.store(false, std::memory_order_release);
-        mMscTickHooked.store(false, std::memory_order_release);
-        mSmscTickHooked.store(false, std::memory_order_release);
-        mServerSubTickHooked.store(false, std::memory_order_release);
-        mCreatePacketHooked.store(false, std::memory_order_release);
-        mOptionsGetHideHudHooked.store(false, std::memory_order_release);
-        mScHandleEventHooked.store(false, std::memory_order_release);
-        mScBindHooked.store(false, std::memory_order_release);
-        mHscTickHooked.store(false, std::memory_order_release);
-        mLrcCameraPosUpdaterHooked.store(false, std::memory_order_release);
-        mLrpGetFovHooked.store(false, std::memory_order_release);
-        mDimensionGetTimeOfDayHooked.store(false, std::memory_order_release);
-        mLrpTickRainHooked.store(false, std::memory_order_release);
-        mTheEndDimensionTickHooked.store(false, std::memory_order_release);
-        mSsfLoadFromMemoryHooked.store(false, std::memory_order_release);
-        mNativeUiHooked.store(false, std::memory_order_release);
-        mHasWorldLaunchHooks.store(false, std::memory_order_release);
-        mHasPacketReplayHooks.store(false, std::memory_order_release);
-    }
-
-    // Drain active detours after unhooking and before clearing anchors or callbacks.
-    waitForActiveDetours();
     mExportViewportSaved = false;
     setMemorySoundRecordCallback({});
 
@@ -1981,6 +1965,7 @@ void AndroidGameRuntime::shutdown() {
             clearOrigPtr(mOrigServerLevelSubTick);
             clearOrigPtr(mOrigLoopbackSend);
             clearOrigPtr(mOrigMscTick);
+            clearOrigPtr(mOrigSmscTick);
             clearOrigPtr(mOrigCreatePacket);
             clearOrigPtr(mOrigOptionsGetHideHud);
             clearOrigPtr(mOrigScHandleEvent);
@@ -2062,17 +2047,19 @@ void AndroidGameRuntime::shutdown() {
         std::lock_guard wlock(mWorldsPathMutex);
         mWorldsBasePath.clear();
     }
+    return true;
 }
 
-void AndroidGameRuntime::waitForActiveDetours(int timeoutMs) const noexcept {
-    auto const clampedMs = timeoutMs > 0 ? timeoutMs : 0;
-    auto const deadline  = std::chrono::steady_clock::now() + std::chrono::milliseconds(clampedMs);
-    while (mActiveDetours.load(std::memory_order_acquire) > 0) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            break;
-        }
+bool AndroidGameRuntime::waitForActiveDetours(int timeoutMs) const noexcept {
+    if (mActiveDetours.load(std::memory_order_acquire) == 0) return true;
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (mActiveDetours.load(std::memory_order_acquire) == 0) {
+            return std::chrono::steady_clock::now() < deadline;
+        }
     }
+    return false;
 }
 
 void AndroidGameRuntime::setTickCallback(TickCallback cb) {

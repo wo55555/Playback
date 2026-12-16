@@ -168,6 +168,10 @@ public:
     parseAddActorHeader(std::string_view payload) const noexcept override {
         return inner.parseAddActorHeader(payload);
     }
+    [[nodiscard]] std::optional<ports::ActorSpawnIds>
+    parseActorSpawnIds(std::string_view payload) const noexcept override {
+        return inner.parseActorSpawnIds(payload);
+    }
     [[nodiscard]] std::optional<int64_t> parseRemoveActorUniqueId(std::string_view payload) const noexcept override {
         return inner.parseRemoveActorUniqueId(payload);
     }

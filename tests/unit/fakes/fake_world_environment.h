@@ -49,18 +49,10 @@ public:
     [[nodiscard]] std::optional<int> readLevelTime() const override { return scriptedLevelTime; }
     [[nodiscard]] bool alwaysApplyWeatherAndDaylight() const noexcept override { return scriptedLevelTime.has_value(); }
 
-    void applyLevelTime(int ticks) override { appliedLevelTimes.push_back(ticks); }
-
-    void writeWeather(float rain, float lightning, bool writeFog, float fog) override {
-        weatherWrites.push_back(RecordedWeatherWrite{rain, lightning, writeFog, fog});
-    }
-
-    void setDaylightCycleStopped(bool stopped) override { daylightStopped.push_back(stopped); }
-
     void applyLevelTimeAsync(int ticks, ApplyCallback onComplete, ports::WorldWriteGuard const& guard = {}) override {
         lastTimeWriteGuard = guard;
         lastWriteGuard     = guard;
-        applyLevelTime(ticks);
+        appliedLevelTimes.push_back(ticks);
         if (deferTime) pendingTime = std::move(onComplete);
         else onComplete(asyncResult);
     }
@@ -72,7 +64,7 @@ public:
     ) override {
         lastDaylightWriteGuard = guard;
         lastWriteGuard         = guard;
-        setDaylightCycleStopped(stopped);
+        daylightStopped.push_back(stopped);
         if (deferDaylight) pendingDaylight = std::move(onComplete);
         else onComplete(asyncResult);
     }
@@ -87,7 +79,7 @@ public:
     ) override {
         lastWeatherWriteGuard = guard;
         lastWriteGuard        = guard;
-        writeWeather(rain, lightning, writeFog, fog);
+        weatherWrites.push_back(RecordedWeatherWrite{rain, lightning, writeFog, fog});
         if (deferWeather) pendingWeather = std::move(onComplete);
         else onComplete(asyncResult);
     }

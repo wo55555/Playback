@@ -21,11 +21,13 @@
 #include <utility>
 #include <vector>
 
+#include "nlohmann/json.hpp"
 #include "playback/CompatApi.h"
 #include "playback/core/action/ActionRegistry.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/ReplayChunkSchedule.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/integration/ModDataRegistry.h"
@@ -1197,6 +1199,124 @@ TEST(PlaybackArchiveTest, OrdersPlayerListBeforeCreateLocalPlayerOnRollover) {
 }
 
 // --- PlaybackMeta & ReplayCompatibility tests ---
+
+TEST(PlaybackMetaTest, RejectsInvalidChunkDurationsAndCumulativeOverflow) {
+    constexpr int limit = (std::numeric_limits<int>::max)();
+    PlaybackMeta  meta;
+    meta.chunks.insert("chunk_0.bin", PlaybackChunkMeta{limit, false});
+    auto json = nlohmann::ordered_json::parse(meta.toJson());
+    EXPECT_NO_THROW(PlaybackMeta::fromJson(json.dump()));
+    for (auto const& value : nlohmann::ordered_json::array({1.5, "1", -1, std::int64_t{limit} + 1})) {
+        json["chunks"]["chunk_0.bin"]["duration"] = value;
+        EXPECT_THROW(PlaybackMeta::fromJson(json.dump()), std::invalid_argument);
+    }
+    meta.chunks.insert("chunk_1.bin", PlaybackChunkMeta{1, false});
+    EXPECT_THROW(PlaybackMeta::fromJson(meta.toJson()), std::invalid_argument);
+}
+
+TEST(ReplayChunkScheduleTest, ClearsPartialScheduleOnTimelineOverflow) {
+    constexpr int               limit = (std::numeric_limits<int>::max)();
+    replay::ReplayChunkSchedule schedule;
+    schedule.load(
+        {
+            {limit - 1, false},
+            {1,         true }
+    },
+        limit,
+        {1}
+    );
+    ASSERT_EQ(schedule.chunkCount(), 2u);
+    schedule.load(
+        {
+            {limit, false},
+            {1,     true }
+    },
+        limit,
+        {1}
+    );
+    EXPECT_TRUE(schedule.empty());
+    EXPECT_EQ(schedule.totalTicks(), 0);
+    EXPECT_TRUE(schedule.dimensionTransitionTicks().empty());
+    EXPECT_FALSE(schedule.locateTick(0).valid);
+}
+
+TEST(PlaybackArchiveTest, RejectsTimelineOverflowAndClosesReader) {
+    FakeZipArchive              fake;
+    std::filesystem::path const path = "overflow.playback";
+    writeMultiChunkTestArchive(fake, path);
+    PlaybackArchiveReader reader;
+    std::string           error;
+    ASSERT_TRUE(reader.open(fake, path, &error)) << error;
+    PlaybackMeta meta;
+    meta.chunks.insert("chunk_0.bin", PlaybackChunkMeta{(std::numeric_limits<int>::max)(), false});
+    meta.chunks.insert("chunk_1.bin", PlaybackChunkMeta{1, false});
+    ASSERT_TRUE(fake.replaceEntry(path, "metadata.json", meta.toJson(), error));
+    error.clear();
+    EXPECT_FALSE(reader.open(fake, path, &error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_FALSE(reader.isOpen());
+    EXPECT_EQ(reader.chunkCount(), 0);
+    EXPECT_EQ(reader.totalTicks(), 0);
+}
+
+TEST(PlaybackArchiveTest, FallsBackToLevelCacheOnlyForMissingSubCache) {
+    using Status = ports::ZipEntryReadStatus;
+    using Path   = std::filesystem::path;
+    struct CacheZip final : ports::IZipArchive {
+        FakeZipArchive fake;
+        Status         status     = Status::NotFound;
+        mutable int    levelReads = 0;
+
+        ports::ZipEntryReadResult
+        readEntryDetailed(Path const& path, std::string_view name, std::size_t cap) const override {
+            if (name == "sub_chunk_caches/0.bin") return {status, {}, "sub-cache unavailable"};
+            if (name == "level_chunk_caches/0.bin") ++levelReads;
+            return fake.readEntryDetailed(path, name, cap);
+        }
+        bool hasEntry(Path const& path, std::string_view name) const override { return fake.hasEntry(path, name); }
+        bool
+        replaceEntry(Path const& path, std::string_view name, std::string_view data, std::string& err) const override {
+            return fake.replaceEntry(path, name, data, err);
+        }
+    } zip;
+
+    Path const          path = "cache.playback";
+    PlaybackChunkWriter writer;
+    writer.writeHeader();
+    writer.startSnapshot();
+    writer.writeSubChunkCached(0);
+    writer.endSnapshot();
+    writer.writeNextTick();
+    PlaybackMeta meta;
+    meta.chunks.insert("chunk_0.bin", PlaybackChunkMeta{1, false});
+    std::string cache, error;
+    ASSERT_TRUE(encodeChunkCache({"level-only"}, cache));
+    ASSERT_TRUE(zip.fake.writeArchive(path, {}, error));
+    ASSERT_TRUE(zip.replaceEntry(path, "metadata.json", meta.toJson(), error));
+    ASSERT_TRUE(zip.replaceEntry(path, "chunk_0.bin", writer.popBuffer(), error));
+    ASSERT_TRUE(zip.replaceEntry(path, "level_chunk_caches/0.bin", cache, error));
+
+    for (auto status : {Status::NotFound, Status::Error, Status::TooLarge}) {
+        zip.status     = status;
+        zip.levelReads = 0;
+        PlaybackArchiveReader reader;
+        ASSERT_TRUE(reader.open(zip, path, &error)) << error;
+        ReplaySnapshotBatch snapshot;
+        error.clear();
+        bool const loaded = reader.loadChunkSnapshot(0, snapshot, &error);
+        if (status == Status::NotFound) {
+            ASSERT_TRUE(loaded) << error;
+            ASSERT_EQ(snapshot.packets.size(), 1u);
+            EXPECT_EQ(snapshot.packets.front().payload, "level-only");
+            EXPECT_EQ(zip.levelReads, 1);
+        } else {
+            EXPECT_FALSE(loaded);
+            EXPECT_FALSE(error.empty());
+            EXPECT_TRUE(snapshot.packets.empty());
+            EXPECT_EQ(zip.levelReads, 0);
+        }
+    }
+}
 
 TEST(PlaybackMetaTest, RoundTripsJsonAndReadsHostVersions) {
     FakePlatformHost host;

@@ -64,7 +64,7 @@ private:
 }
 
 void writePlaybackArchive(
-    IZipArchive const&           zip,
+    LibzipArchive const&         zip,
     std::filesystem::path const& path,
     PlaybackMeta const&          meta,
     std::vector<uint8_t> const&  iconPng = {}

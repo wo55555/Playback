@@ -184,8 +184,9 @@ public:
     AndroidGameRuntime& operator=(AndroidGameRuntime&&)      = delete;
 
     bool initialize();
-    void shutdown();
-    void waitForActiveDetours(int timeoutMs = 500) const noexcept;
+    // On timeout the runtime stays stopped; retain callback owners and retry shutdown.
+    [[nodiscard]] bool shutdown();
+    [[nodiscard]] bool waitForActiveDetours(int timeoutMs = 500) const noexcept;
 
     void setTickCallback(TickCallback cb);
     void setPacketRecordCallback(PacketRecordCallback cb);

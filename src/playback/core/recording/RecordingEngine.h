@@ -125,6 +125,9 @@ public:
     [[nodiscard]] int                             pendingCatchupTicks() const noexcept;
 
 private:
+    struct CallbackGate;
+    class InFlightLease;
+
     enum class State : uint8_t { Idle, Recording, Paused, Closing };
 
     bool                  closeRecording(std::string* error);
@@ -177,7 +180,10 @@ private:
 
     std::filesystem::path mReplaysDirOverride;
     TargetUuidGeneratorFn mTargetUuidGenerator;
-    std::atomic<bool>     mObserverAttached{false};
+
+    // Only attach/detach take this lock; callbacks use their captured gate instead.
+    std::mutex                    mObserverMutex;
+    std::shared_ptr<CallbackGate> mCallbackGate;
 
     std::atomic<uint64_t>           mNextSessionId{0};
     ports::RecordingSessionIdentity mActiveSessionIdentity{};

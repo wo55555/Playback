@@ -134,7 +134,7 @@ public:
     [[nodiscard]] std::string                              userReplaySubjectChoice() const override;
     void                                                   setReplaySubjectChoice(std::string choice) override;
     [[nodiscard]] std::optional<int64_t> resolveReplaySubjectRawId(std::string const& choice) const override;
-    [[nodiscard]] uint64_t               entityBindingRevision() const;
+    [[nodiscard]] uint64_t               entityBindingRevision() const override;
     [[nodiscard]] bool                   isFollowingRecordedPlayer() const noexcept override;
     void                                 setFollowRecordedPlayer(bool follow) override;
     [[nodiscard]] bool                   isFollowThirdPerson() const noexcept override;
@@ -283,6 +283,9 @@ private:
 
     // Writers acquire archive owner before session state. Readers only acquire mMutex.
     mutable std::mutex                               mArchiveOwnerMutex;
+    // Only the archive owner advances the baseline. Seek requests can arrive on other threads.
+    std::chrono::steady_clock::time_point            mLastLifecycleTick{std::chrono::steady_clock::now()};
+    std::atomic<bool>                                mLifecycleResetRequested{false};
     mutable std::mutex                               mMutex;
     ReplayClock                                      mClock;
     ReplayPlaybackClock                              mClientTickClock;

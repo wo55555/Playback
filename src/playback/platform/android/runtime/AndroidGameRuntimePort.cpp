@@ -274,6 +274,10 @@ void AndroidGameRuntimePort::clearEntityVisibility() { AndroidGameRuntime::insta
 
 void AndroidGameRuntimePort::clearReplayParticles() { AndroidGameRuntime::instance().requestClearReplayParticles(); }
 
+void AndroidGameRuntimePort::ageReplayParticles() {
+    // Android advances particles in the engine tick and exposes no separate replay step.
+}
+
 void AndroidGameRuntimePort::setExportTimelineActive(bool /*active*/) {
     // The offline renderer owns native clock hooks and throttling for its entire session.
 }

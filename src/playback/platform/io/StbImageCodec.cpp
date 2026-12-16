@@ -126,62 +126,6 @@ computeScaledDimensions(uint32_t width, uint32_t height, uint32_t maxOutWidth, u
 
 } // namespace
 
-bool encodeRgbaPngToMemory(
-    uint32_t              width,
-    uint32_t              height,
-    uint8_t const*        rgba,
-    uint32_t              rowPitch,
-    std::vector<uint8_t>& pngOut,
-    bool                  keepAlpha
-) {
-    pngOut.clear();
-    int strideBytes = 0;
-    if (!validateRgbaEncodeArgs(width, height, rgba, rowPitch, strideBytes)) return false;
-
-    std::vector<uint8_t> rgbBuffer;
-    void const*          pixelData   = rgba;
-    int                  channels    = 4;
-    int                  pixelStride = strideBytes;
-    if (!keepAlpha) {
-        rgbBuffer   = packRgbaToRgb(width, height, rgba, strideBytes);
-        pixelData   = rgbBuffer.data();
-        channels    = 3;
-        pixelStride = static_cast<int>(width * 3);
-    }
-
-    struct MemoryWriteContext {
-        std::vector<uint8_t>* buffer{};
-        bool                  ok{true};
-    };
-
-    MemoryWriteContext ctx{&pngOut, true};
-    auto const         writeCallback = [](void* context, void* data, int size) {
-        auto* state = static_cast<MemoryWriteContext*>(context);
-        if (!state || !state->buffer || !state->ok || !data || size < 0) {
-            if (state) state->ok = false;
-            return;
-        }
-        if (size == 0) return;
-        auto const* bytes = static_cast<uint8_t const*>(data);
-        state->buffer->insert(state->buffer->end(), bytes, bytes + size);
-    };
-
-    int const encoded = stbi_write_png_to_func(
-        writeCallback,
-        &ctx,
-        static_cast<int>(width),
-        static_cast<int>(height),
-        channels,
-        pixelData,
-        pixelStride
-    );
-    if (encoded == 0 || !ctx.ok || pngOut.empty()) {
-        pngOut.clear();
-        return false;
-    }
-    return true;
-}
-
 bool encodeRgbaPngToFile(
     std::filesystem::path const& output,
     uint32_t                     width,
@@ -305,17 +249,6 @@ bool decodePngToRgba(
 
     output = std::move(result);
     return true;
-}
-
-bool StbImageCodec::encodeRgbaPngToMemory(
-    uint32_t              width,
-    uint32_t              height,
-    uint8_t const*        rgba,
-    uint32_t              rowPitch,
-    std::vector<uint8_t>& pngOut,
-    bool                  keepAlpha
-) const {
-    return platform::io::encodeRgbaPngToMemory(width, height, rgba, rowPitch, pngOut, keepAlpha);
 }
 
 bool StbImageCodec::encodeRgbaPngToFile(

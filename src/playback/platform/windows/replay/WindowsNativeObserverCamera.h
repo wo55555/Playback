@@ -31,12 +31,9 @@ public:
     }
 
     [[nodiscard]] std::optional<ports::CapturedCameraPose> captureClientCamera() const override;
-    void                      pinCameraForRender(keyframe::CameraRenderState const& pose) override;
-    void                      setObserverPose(keyframe::CameraRenderState const& pose) override;
-    void                      parkObserverAtPose(keyframe::CameraRenderState const& pose) override;
-    void                      teleportReplayPlayer(keyframe::CameraRenderState const& pose) override;
-    [[nodiscard]] Perspective perspective() const override;
-    void                      setPerspective(Perspective perspective) override;
+    void pinCameraForRender(keyframe::CameraRenderState const& pose) override;
+    void setObserverPose(keyframe::CameraRenderState const& pose) override;
+    void setPerspective(Perspective perspective) override;
     [[nodiscard]] state::editing::model::Vec3
     clipCameraRay(state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) const override;
     void setSolidSky(bool enabled, uint32_t color) override;
@@ -51,7 +48,6 @@ public:
     ) override;
     void tickWeatherRendererIfNeeded() override;
 
-    void               syncObserverServerPosition(keyframe::CameraRenderState const& pose) override;
     void               invalidateObserverServerSync() noexcept override;
     [[nodiscard]] bool hasPendingObserverServerSync() const noexcept override;
     [[nodiscard]] bool isFollowViewActive() const noexcept;
@@ -75,6 +71,10 @@ public:
     void                                 processPendingBlockPicks();
 
 private:
+    void parkObserverAtPose(keyframe::CameraRenderState const& pose);
+    void teleportReplayPlayer(keyframe::CameraRenderState const& pose);
+    void syncObserverServerPosition(keyframe::CameraRenderState const& pose);
+
     // Camera, rendering and effects. BlockSource access for both clipping and picking is client-thread only.
     [[nodiscard]] bool isOnClientThread() const noexcept;
 
