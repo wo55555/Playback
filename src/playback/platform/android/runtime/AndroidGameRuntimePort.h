@@ -30,6 +30,8 @@ public:
     [[nodiscard]] bool                                    isLeaveWorldDone() const noexcept override;
     [[nodiscard]] std::filesystem::path                   worldsRootPath() const override;
     [[nodiscard]] ports::LivePose                         readLivePose() const override;
+    [[nodiscard]] uint64_t                                worldSessionId() const noexcept override;
+    [[nodiscard]] ports::LocalIdentitySnapshot            readLocalIdentity() const override;
     [[nodiscard]] std::vector<ports::WorldEntitySnapshot> queryWorldEntities() const override;
     [[nodiscard]] bool                                    isOnGameThread() const noexcept override;
     [[nodiscard]] std::string                             topScreenName() const override;

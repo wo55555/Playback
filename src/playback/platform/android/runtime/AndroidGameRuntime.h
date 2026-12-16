@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/core/camera/CameraProjectionQueue.h"
+#include "playback/core/recording/ClientTickDeduplicator.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/replay/SeekFreezeController.h"
@@ -43,6 +44,11 @@ struct AndroidLivePose {
     float pitch{0.0f};
     float fov{70.0f};
     bool  valid{false};
+    bool  hasPosition{false};
+    bool  hasRotation{false};
+    bool  hasFov{false};
+    bool  hasGrounded{false};
+    bool  onGround{true};
 };
 
 struct AndroidRuntimeStatus {
@@ -108,7 +114,7 @@ struct SoundSystemFmodTargets {
 class AndroidGameRuntime {
 public:
     using TickCallback              = std::function<void(int tickDelta, uint32_t packetsDelta)>;
-    using PacketRecordCallback      = std::function<void(uint16_t packetId, std::string payload)>;
+    using PacketRecordCallback      = ports::IGameRuntime::InboundPacketObserver;
     using MemorySoundRecordCallback = std::function<void(std::string_view, char const*, size_t)>;
     using WorldExitCallback         = std::function<void()>;
     using EnvApplyCallback          = ports::IGameRuntime::EnvApplyCallback;
@@ -203,16 +209,19 @@ public:
         return mSubChunkRequestCount.load(std::memory_order_acquire);
     }
     [[nodiscard]] uint64_t updateTickCount() const noexcept { return mUpdateTicks.load(std::memory_order_acquire); }
-    [[nodiscard]] std::vector<std::string> takePendingSubChunkRequests();
-    [[nodiscard]] std::filesystem::path    worldsRootPath() const;
-    [[nodiscard]] AndroidLivePose          readLivePose() const noexcept;
-    [[nodiscard]] std::string              currentTopScreen() const;
-    [[nodiscard]] bool                     hasScreenPreviewHooks() const noexcept;
-    [[nodiscard]] bool                     isOnGameThread() const noexcept;
-    bool                                   popTopScreenIfExpected(std::string_view expected);
-    [[nodiscard]] bool                     hasEntity(int64_t uniqueId) const;
-    [[nodiscard]] bool                     hasBlockEntity(int32_t x, int32_t y, int32_t z) const;
-    [[nodiscard]] bool                     hasBlockRaycastHooks() const noexcept;
+    [[nodiscard]] std::vector<std::string>     takePendingSubChunkRequests();
+    [[nodiscard]] std::filesystem::path        worldsRootPath() const;
+    [[nodiscard]] AndroidLivePose              readLivePose() const noexcept;
+    [[nodiscard]] uint64_t                     worldSessionId() const noexcept;
+    [[nodiscard]] ports::LocalIdentitySnapshot readLocalIdentity() const;
+    [[nodiscard]] bool                         isClientTickReady() const noexcept;
+    [[nodiscard]] std::string                  currentTopScreen() const;
+    [[nodiscard]] bool                         hasScreenPreviewHooks() const noexcept;
+    [[nodiscard]] bool                         isOnGameThread() const noexcept;
+    bool                                       popTopScreenIfExpected(std::string_view expected);
+    [[nodiscard]] bool                         hasEntity(int64_t uniqueId) const;
+    [[nodiscard]] bool                         hasBlockEntity(int32_t x, int32_t y, int32_t z) const;
+    [[nodiscard]] bool                         hasBlockRaycastHooks() const noexcept;
     [[nodiscard]] std::optional<ports::RuntimeVec3>
     clipCameraRay(ports::RuntimeVec3 anchor, ports::RuntimeVec3 target) const;
     [[nodiscard]] std::optional<std::array<int, 3>>
@@ -527,7 +536,7 @@ private:
         void*                                serverLevel;
     };
     void updateLocalDimensionSnapshot(void* ci) noexcept;
-    void clearDimensionRuntime();
+    void clearDimensionRuntime(bool endSession);
     bool executeDimensionTeleport(void* serverLevel, PendingDimensionTeleport const& task);
     void refreshGameGuiScale(void* ci) noexcept;
     void captureWorldsBasePath(void* mg, AndroidGameAnchors const& anchors);
@@ -554,81 +563,87 @@ private:
     AndroidGameAnchors mDetourAnchors{};
     int32_t            mCiSceneStackOff{-1};
 
-    std::atomic<bool>            mStopping{false};
-    std::atomic<int>             mActiveDetours{0};
-    std::atomic<bool>            mUpdateHooked{false};
-    std::atomic<bool>            mLevelTickHooked{false};
-    std::atomic<bool>            mLoopbackSendHooked{false};
-    std::atomic<bool>            mMscTickHooked{false};
-    std::atomic<bool>            mSmscTickHooked{false};
-    std::atomic<bool>            mServerSubTickHooked{false};
-    std::atomic<bool>            mCreatePacketHooked{false};
-    std::atomic<bool>            mOptionsGetHideHudHooked{false};
-    std::atomic<bool>            mScHandleEventHooked{false};
-    std::atomic<bool>            mScBindHooked{false};
-    std::atomic<bool>            mHscTickHooked{false};
-    std::atomic<bool>            mLrcCameraPosUpdaterHooked{false};
-    std::atomic<bool>            mLrpGetFovHooked{false};
-    std::atomic<bool>            mDimensionGetTimeOfDayHooked{false};
-    std::atomic<bool>            mLrpTickRainHooked{false};
-    std::atomic<bool>            mTheEndDimensionTickHooked{false};
-    std::atomic<bool>            mNativeUiHooked{false};
-    std::atomic<bool>            mForceHideHud{false};
-    std::atomic<bool>            mHasWorldLaunchHooks{false};
-    std::atomic<bool>            mHasPacketReplayHooks{false};
-    std::atomic<bool>            mInWorld{false};
-    std::atomic<bool>            mInServer{false};
-    std::atomic<bool>            mIsLeaveGameDone{true};
-    std::atomic<bool>            mWorldsPathCaptured{false};
-    std::atomic<bool>            mRecordingPacketsActive{false};
-    std::atomic<bool>            mReplayIsolationActive{false};
-    std::atomic<bool>            mReplayWorldJoined{false};
-    std::atomic<bool>            mSuppressServerSubTick{false};
-    std::atomic<bool>            mHasServerNetId{false};
-    std::atomic<void*>           mClientInstance{nullptr};
-    std::atomic<float>           mGameGuiScale{0.0f};
-    std::atomic<void*>           mScreenModel{nullptr};
-    std::atomic<void*>           mClientNetworkHandler{nullptr};
-    std::atomic<void*>           mInjectingPacket{nullptr};
-    void*                        mOrigUpdate{nullptr};
-    void*                        mOrigLevelTick{nullptr};
-    void*                        mOrigServerLevelSubTick{nullptr};
-    void*                        mOrigLoopbackSend{nullptr};
-    void*                        mOrigMscTick{nullptr};
-    void*                        mOrigSmscTick{nullptr};
-    void*                        mOrigCreatePacket{nullptr};
-    void*                        mOrigOptionsGetHideHud{nullptr};
-    void*                        mOrigScHandleEvent{nullptr};
-    void*                        mOrigScBind4{nullptr};
-    void*                        mOrigHscTick{nullptr};
-    void*                        mOrigLrcCameraPosUpdater{nullptr};
-    void*                        mOrigLrpGetFov{nullptr};
-    void*                        mOrigDimensionGetTimeOfDay{nullptr};
-    void*                        mOrigLrpTickRain{nullptr};
-    void*                        mOrigTheEndDimensionTick{nullptr};
-    std::atomic<void*>           mMcNewFn{nullptr};
-    std::atomic<void*>           mMcDeleteFn{nullptr};
-    std::atomic<std::thread::id> mGameThreadId{};
-    std::atomic<bool>            mInGameUpdate{false};
-    mutable std::mutex           mItemRegistryMutex;
-    RawWeakPtr                   mCapturedItemRegistry{};
-    std::atomic<bool>            mLoggedItemRegistryCapture{false};
-    std::atomic<bool>            mInClientInstanceUpdate{false};
-    std::atomic<uint64_t>        mUpdateTicks{0};
-    std::atomic<uint64_t>        mLevelTicks{0};
-    std::atomic<uint64_t>        mObservedPackets{0};
-    std::atomic<uint32_t>        mPacketsSinceTick{0};
-    std::atomic<uint64_t>        mInjectReadFailCount{0};
-    std::atomic<uint64_t>        mSubChunkRequestCount{0};
-    std::atomic<uint64_t>        mDroppedLocalFullChunkCount{0};
-    std::atomic<bool>            mLoggedFirstInjectFullChunk{false};
-    std::atomic<bool>            mLoggedFirstInjectSubChunk{false};
-    std::atomic<bool>            mLoggedFirstSubChunkReqBytes{false};
-    std::atomic<bool>            mLoggedWorldTimeUnresolved{false};
-    std::atomic<bool>            mLoggedWeatherPinUnresolved{false};
-    std::atomic<bool>            mLoggedDaylightStopUnresolved{false};
-    std::atomic<bool>            mLoggedDimensionId{false};
-    std::atomic<bool>            mLoggedDimensionProbe{false};
+    std::atomic<bool>                       mStopping{false};
+    std::atomic<int>                        mActiveDetours{0};
+    std::atomic<bool>                       mUpdateHooked{false};
+    std::atomic<bool>                       mLevelTickHooked{false};
+    std::atomic<bool>                       mLoopbackSendHooked{false};
+    std::atomic<bool>                       mMscTickHooked{false};
+    std::atomic<bool>                       mSmscTickHooked{false};
+    std::atomic<bool>                       mServerSubTickHooked{false};
+    std::atomic<bool>                       mCreatePacketHooked{false};
+    std::atomic<bool>                       mOptionsGetHideHudHooked{false};
+    std::atomic<bool>                       mScHandleEventHooked{false};
+    std::atomic<bool>                       mScBindHooked{false};
+    std::atomic<bool>                       mHscTickHooked{false};
+    std::atomic<bool>                       mLrcCameraPosUpdaterHooked{false};
+    std::atomic<bool>                       mLrpGetFovHooked{false};
+    std::atomic<bool>                       mDimensionGetTimeOfDayHooked{false};
+    std::atomic<bool>                       mLrpTickRainHooked{false};
+    std::atomic<bool>                       mTheEndDimensionTickHooked{false};
+    std::atomic<bool>                       mNativeUiHooked{false};
+    std::atomic<bool>                       mForceHideHud{false};
+    std::atomic<bool>                       mHasWorldLaunchHooks{false};
+    std::atomic<bool>                       mHasPacketReplayHooks{false};
+    std::atomic<bool>                       mInWorld{false};
+    std::atomic<bool>                       mInServer{false};
+    std::atomic<bool>                       mIsLeaveGameDone{true};
+    std::atomic<bool>                       mWorldsPathCaptured{false};
+    std::atomic<bool>                       mRecordingPacketsActive{false};
+    std::atomic<bool>                       mReplayIsolationActive{false};
+    std::atomic<bool>                       mReplayWorldJoined{false};
+    std::atomic<bool>                       mSuppressServerSubTick{false};
+    std::atomic<bool>                       mHasServerNetId{false};
+    std::atomic<void*>                      mClientInstance{nullptr};
+    std::atomic<float>                      mGameGuiScale{0.0f};
+    std::atomic<void*>                      mScreenModel{nullptr};
+    std::atomic<void*>                      mClientNetworkHandler{nullptr};
+    std::atomic<void*>                      mInjectingPacket{nullptr};
+    void*                                   mOrigUpdate{nullptr};
+    void*                                   mOrigLevelTick{nullptr};
+    void*                                   mOrigServerLevelSubTick{nullptr};
+    void*                                   mOrigLoopbackSend{nullptr};
+    void*                                   mOrigMscTick{nullptr};
+    void*                                   mOrigSmscTick{nullptr};
+    void*                                   mOrigCreatePacket{nullptr};
+    void*                                   mOrigOptionsGetHideHud{nullptr};
+    void*                                   mOrigScHandleEvent{nullptr};
+    void*                                   mOrigScBind4{nullptr};
+    void*                                   mOrigHscTick{nullptr};
+    void*                                   mOrigLrcCameraPosUpdater{nullptr};
+    void*                                   mOrigLrpGetFov{nullptr};
+    void*                                   mOrigDimensionGetTimeOfDay{nullptr};
+    void*                                   mOrigLrpTickRain{nullptr};
+    void*                                   mOrigTheEndDimensionTick{nullptr};
+    std::atomic<void*>                      mMcNewFn{nullptr};
+    std::atomic<void*>                      mMcDeleteFn{nullptr};
+    std::atomic<std::thread::id>            mGameThreadId{};
+    std::atomic<bool>                       mInGameUpdate{false};
+    mutable std::mutex                      mItemRegistryMutex;
+    RawWeakPtr                              mCapturedItemRegistry{};
+    std::atomic<bool>                       mLoggedItemRegistryCapture{false};
+    std::atomic<bool>                       mInClientInstanceUpdate{false};
+    std::atomic<uint64_t>                   mUpdateTicks{0};
+    std::atomic<uint64_t>                   mLevelTicks{0};
+    std::atomic<uint64_t>                   mWorldSessionId{0};
+    std::atomic<uint64_t>                   mWorldSessionCounter{0};
+    std::atomic<void*>                      mClientLevel{nullptr};
+    std::atomic<void*>                      mServerLevelAtomic{nullptr};
+    std::mutex                              mTickDedupMutex;
+    core::recording::ClientTickDeduplicator mClientTickDeduplicator;
+    std::atomic<uint64_t>                   mObservedPackets{0};
+    std::atomic<uint32_t>                   mPacketsSinceTick{0};
+    std::atomic<uint64_t>                   mInjectReadFailCount{0};
+    std::atomic<uint64_t>                   mSubChunkRequestCount{0};
+    std::atomic<uint64_t>                   mDroppedLocalFullChunkCount{0};
+    std::atomic<bool>                       mLoggedFirstInjectFullChunk{false};
+    std::atomic<bool>                       mLoggedFirstInjectSubChunk{false};
+    std::atomic<bool>                       mLoggedFirstSubChunkReqBytes{false};
+    std::atomic<bool>                       mLoggedWorldTimeUnresolved{false};
+    std::atomic<bool>                       mLoggedWeatherPinUnresolved{false};
+    std::atomic<bool>                       mLoggedDaylightStopUnresolved{false};
+    std::atomic<bool>                       mLoggedDimensionId{false};
+    std::atomic<bool>                       mLoggedDimensionProbe{false};
     // Game-thread only. First Actor base address logged per world entry, and the last update tick a
     // not-ready probe stage was logged (one line per second of frames, no sleep).
     bool     mLoggedDimensionProbeBase = false;
@@ -644,6 +659,8 @@ private:
     bool                                    mClientAvailable{false};
     bool                                    mLocalPlayerAvailable{false};
     bool                                    mLocalDimensionWaitingForAck{false};
+    uint64_t                                mLocalIdentityWorldSessionId{0};
+    std::optional<int64_t>                  mLocalPlayerUniqueId;
     uint64_t                                mLocalPlayerRuntimeId{0};
     std::array<uint64_t, 2>                 mLocalPlayerUuid{};
     void*                                   mServerLevel{nullptr};

@@ -125,14 +125,17 @@ void Recorder::recordLocalViewFrame(float alpha) { mEngine.recordLocalViewFrame(
 void Recorder::endTick(bool close) { mEngine.endTick(close); }
 
 ports::RecordingBackendCapabilities Recorder::capabilities() const noexcept {
-    return ports::RecordingBackendCapabilities{
-        .packetCapture                  = false,
+    ports::RecordingBackendCapabilities caps{
+        .packetCapture                  = true,
         .passivePacketCache             = false,
         .requireInWorldToStart          = true,
         .supportsPersistentCrossVersion = true,
         .supportsResourcePackEmbed      = true,
         .supportsAsyncExport            = true,
     };
+    caps.packetCodec = true;
+    caps.clientTick  = true;
+    return caps;
 }
 
 bool Recorder::isReplayMode() const noexcept { return Playback::getInstance().isReplayMode(); }

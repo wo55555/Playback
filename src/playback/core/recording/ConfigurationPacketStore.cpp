@@ -1,13 +1,34 @@
 #include "playback/core/recording/ConfigurationPacketStore.h"
 
+#include "playback/core/protocol/PacketIds.h"
+
+#include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <utility>
 
 namespace playback::core::recording {
 
+ConfigurationRetentionClass
+classifyConfigurationRetention(uint16_t packetId, packet::PacketLifecycleSemantics const& semantics) noexcept {
+    using enum ConfigurationRetentionClass;
+    if (semantics.lifecycle == packet::PacketLifecycle::PreWorldHandshake) return ProtectedHandshake;
+    switch (packetId) {
+    case protocol::PacketIds::StartGame:
+    case protocol::PacketIds::ItemRegistryPacket:
+    case protocol::PacketIds::BiomeDefinitionList:
+    case protocol::PacketIds::AvailableActorIDList:
+    case protocol::PacketIds::CraftingData:
+        return RequiredRegistry;
+    default:
+        return semantics.keepsSequence() ? Sequence : LatestState;
+    }
+}
+
 void ConfigurationPacketStore::clear() noexcept {
     mPackets.clear();
-    mProtected.clear();
+    mClasses.clear();
+    mStats = {};
     mIndices.clear();
 }
 
@@ -18,16 +39,27 @@ void ConfigurationPacketStore::erase(uint16_t packetId) {
             continue;
         }
         if (writeIdx != readIdx) {
-            mPackets[writeIdx]   = std::move(mPackets[readIdx]);
-            mProtected[writeIdx] = mProtected[readIdx];
+            mPackets[writeIdx] = std::move(mPackets[readIdx]);
+            mClasses[writeIdx] = mClasses[readIdx];
         }
         ++writeIdx;
     }
     if (writeIdx != mPackets.size()) {
         mPackets.resize(writeIdx);
-        mProtected.resize(writeIdx);
+        mClasses.resize(writeIdx);
         rebuildIndices();
     }
+}
+
+bool ConfigurationPacketStore::observe(
+    uint16_t                                packetId,
+    std::string                             payload,
+    packet::PacketLifecycleSemantics const& semantics,
+    ConfigurationStorePolicy const&         policy
+) {
+    if (semantics.startsConfigurationEpoch) clear();
+    if (semantics.supersedes) erase(*semantics.supersedes);
+    return retain(packetId, std::move(payload), classifyConfigurationRetention(packetId, semantics), policy);
 }
 
 bool ConfigurationPacketStore::observe(
@@ -46,53 +78,72 @@ bool ConfigurationPacketStore::observe(
         erase(*supersedes);
     }
 
-    if (auto const existing = mIndices.find(packetId); existing != mIndices.end()) {
-        auto const idx    = existing->second;
-        auto&      cached = mPackets[idx];
-        if (cached.payload == payload) {
-            mProtected[idx] = static_cast<uint8_t>(mProtected[idx] || protectFromEviction);
-            return false;
-        }
-        if (keepsSequence) {
-            appendPacket(packetId, std::move(payload), maxPackets, protectFromEviction);
-        } else {
-            cached.payload  = std::move(payload);
-            mProtected[idx] = static_cast<uint8_t>(mProtected[idx] || protectFromEviction);
-        }
-        return true;
-    }
-
-    appendPacket(packetId, std::move(payload), maxPackets, protectFromEviction);
-    return true;
+    using enum ConfigurationRetentionClass;
+    auto const cap       = maxPackets ? maxPackets : (std::numeric_limits<std::size_t>::max)();
+    auto const retention = protectFromEviction ? ProtectedHandshake : (keepsSequence ? Sequence : LatestState);
+    return retain(packetId, std::move(payload), retention, {cap, cap, cap, cap}, protectFromEviction);
 }
 
-void ConfigurationPacketStore::appendPacket(
-    uint16_t    packetId,
-    std::string payload,
-    std::size_t maxPackets,
-    bool        protectFromEviction
+bool ConfigurationPacketStore::retain(
+    uint16_t                        packetId,
+    std::string                     payload,
+    ConfigurationRetentionClass     retention,
+    ConfigurationStorePolicy const& policy,
+    bool                            legacyProtectedFallback
 ) {
-    if (maxPackets > 0 && mPackets.size() >= maxPackets) {
-        while (mPackets.size() >= maxPackets) {
-            std::size_t victim = 0;
-            for (std::size_t i = 0; i < mProtected.size(); ++i) {
-                if (mProtected[i] == 0) {
-                    victim = i;
-                    break;
-                }
-            }
-            mPackets.erase(mPackets.begin() + static_cast<std::ptrdiff_t>(victim));
-            mProtected.erase(mProtected.begin() + static_cast<std::ptrdiff_t>(victim));
+    using enum ConfigurationRetentionClass;
+    if (auto const existing = mIndices.find(packetId); existing != mIndices.end()) {
+        auto const idx = existing->second;
+        if (retention != Sequence && mClasses[idx] != ProtectedHandshake && mClasses[idx] != RequiredRegistry) {
+            mClasses[idx] = retention;
         }
-        mPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
-        mProtected.push_back(static_cast<uint8_t>(protectFromEviction));
-        rebuildIndices();
-        return;
+        if (mPackets[idx].payload == payload) return false;
+        if (retention != Sequence) {
+            mPackets[idx].payload = std::move(payload);
+            return true;
+        }
     }
 
+    auto const count = [&](ConfigurationRetentionClass kind) {
+        return static_cast<std::size_t>(std::count(mClasses.begin(), mClasses.end(), kind));
+    };
+    auto const reject = [&] {
+        if (retention == ProtectedHandshake) ++mStats.rejectedProtectedOverflow;
+        if (retention == RequiredRegistry) ++mStats.rejectedRegistryOverflow;
+        return false;
+    };
+    if ((!legacyProtectedFallback && retention == ProtectedHandshake
+         && count(ProtectedHandshake) >= policy.maxProtectedPackets)
+        || (retention == RequiredRegistry && count(RequiredRegistry) >= policy.maxRequiredRegistryPackets)
+        || (retention == Sequence && policy.maxSequencePackets == 0)) {
+        return reject();
+    }
+    if (size() >= policy.maxTotalPackets) {
+        // Only the legacy protected overload permits rotating a full set of handshakes.
+        auto const fixed = count(RequiredRegistry) + (legacyProtectedFallback ? 0u : count(ProtectedHandshake));
+        if (fixed >= policy.maxTotalPackets) return reject();
+    }
+
+    auto       sequences = retention == Sequence ? count(Sequence) : 0u;
+    auto const before    = size();
+    while (size() >= policy.maxTotalPackets || (retention == Sequence && sequences >= policy.maxSequencePackets)) {
+        auto victim = std::find(mClasses.begin(), mClasses.end(), Sequence);
+        if (victim != mClasses.end()) {
+            ++mStats.evictedSequence;
+            if (retention == Sequence) --sequences;
+        } else {
+            victim = std::find(mClasses.begin(), mClasses.end(), LatestState);
+            if (victim != mClasses.end()) ++mStats.evictedLatest;
+            else victim = std::find(mClasses.begin(), mClasses.end(), ProtectedHandshake);
+        }
+        mPackets.erase(mPackets.begin() + (victim - mClasses.begin()));
+        mClasses.erase(victim);
+    }
+    if (before != size()) rebuildIndices();
     mIndices.insert_or_assign(packetId, mPackets.size());
     mPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
-    mProtected.push_back(static_cast<uint8_t>(protectFromEviction));
+    mClasses.push_back(retention);
+    return true;
 }
 
 void ConfigurationPacketStore::rebuildIndices() {

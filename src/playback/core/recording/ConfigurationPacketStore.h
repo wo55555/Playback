@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/packet/PacketLifecycle.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -11,10 +12,36 @@
 
 namespace playback::core::recording {
 
+enum class ConfigurationRetentionClass : uint8_t { ProtectedHandshake, RequiredRegistry, LatestState, Sequence };
+
+struct ConfigurationStorePolicy {
+    std::size_t maxTotalPackets{512u};
+    std::size_t maxProtectedPackets{64u};
+    std::size_t maxRequiredRegistryPackets{64u};
+    std::size_t maxSequencePackets{256u};
+};
+
+struct ConfigurationStoreStats {
+    uint64_t evictedSequence{0};
+    uint64_t evictedLatest{0};
+    uint64_t rejectedProtectedOverflow{0};
+    uint64_t rejectedRegistryOverflow{0};
+};
+
+[[nodiscard]] ConfigurationRetentionClass
+classifyConfigurationRetention(uint16_t packetId, packet::PacketLifecycleSemantics const& semantics) noexcept;
+
 class ConfigurationPacketStore {
 public:
-    void clear() noexcept;
-    void erase(uint16_t packetId);
+    void                                         clear() noexcept;
+    void                                         erase(uint16_t packetId);
+    [[nodiscard]] ConfigurationStoreStats const& stats() const noexcept { return mStats; }
+    bool                                         observe(
+                                                uint16_t                                packetId,
+                                                std::string                             payload,
+                                                packet::PacketLifecycleSemantics const& semantics,
+                                                ConfigurationStorePolicy const&         policy = {}
+                                            );
     bool observe(
         uint16_t                packetId,
         std::string             payload,
@@ -31,11 +58,18 @@ public:
     [[nodiscard]] bool                                               empty() const noexcept { return mPackets.empty(); }
 
 private:
-    void appendPacket(uint16_t packetId, std::string payload, std::size_t maxPackets, bool protectFromEviction);
+    bool retain(
+        uint16_t                        packetId,
+        std::string                     payload,
+        ConfigurationRetentionClass     retention,
+        ConfigurationStorePolicy const& policy,
+        bool                            legacyProtectedFallback = false
+    );
     void rebuildIndices();
 
     std::vector<core::format::SerializedPacket> mPackets;
-    std::vector<uint8_t>                        mProtected;
+    std::vector<ConfigurationRetentionClass>    mClasses;
+    ConfigurationStoreStats                     mStats;
     std::unordered_map<uint16_t, std::size_t>   mIndices;
 };
 

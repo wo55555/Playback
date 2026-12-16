@@ -77,7 +77,8 @@ public:
     void waitForExport();
     void releaseWorkerPool();
 
-    void onObservedPacket(uint16_t packetId, std::string payload);
+    void
+    onObservedPacket(uint16_t packetId, std::string payload, std::optional<uint32_t> serializationMode = std::nullopt);
     void onGameTick(int tickDelta, uint32_t packetsThisTick);
     void endTick(bool close);
     void syncPassiveCapture(bool inWorld, bool replayActive);
@@ -152,6 +153,7 @@ private:
     void resetActiveRecordingStateLocked();
     void logRecordedGamePacketSummaryLocked() const;
     void restorePassiveCaptureState();
+    void updateCaptureForPause(bool paused);
     void applyPacketCaptureEnabled(bool enabled, bool force = false);
 
     std::unique_ptr<GameRuntimeRecordingBackend> mOwnedRuntimeBackend;

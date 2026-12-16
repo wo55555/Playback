@@ -20,9 +20,9 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
-#include "playback/ports/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/platform/io/LibzipArchive.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 
@@ -236,11 +236,11 @@ void recordSampleSessionArchive(
     MinimalAddPlayerSpec aliceSpec{};
     aliceSpec.uuid = {0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x46, 0x17, 0x88, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f};
     aliceSpec.name = "Alice";
-    aliceSpec.runtimeId                       = 7777ULL;
-    aliceSpec.uniqueId                        = -7777;
-    aliceSpec.x                               = 18.0f;
-    aliceSpec.y                               = 64.0f;
-    aliceSpec.z                               = -4.0f;
+    aliceSpec.runtimeId = 7777ULL;
+    aliceSpec.uniqueId  = -7777;
+    aliceSpec.x         = 18.0f;
+    aliceSpec.y         = 64.0f;
+    aliceSpec.z         = -4.0f;
     runtime.emitInboundPacket(PacketIds::AddPlayer, ports::packetCodec().encodeMinimalAddPlayer(aliceSpec));
     runtime.emitInboundPacket(PacketIds::SetTime, "set_time_active");
     runtime.emitInboundPacket(PacketIds::UpdateBlock, "block_update_tick_0");
@@ -419,7 +419,14 @@ TEST(ArchiveRoundtripTest, RecordingEngineCapturesBaselineAndActivePacketsToArch
     ScopedLibzipPort       zipPort;
 
     FakeGameRuntime runtime;
-    runtime.caps       = RuntimeCapabilities{true, true, true, true};
+    runtime.caps = RuntimeCapabilities{
+        .packetCapture = true,
+        .packetReplay  = true,
+        .worldLaunch   = true,
+        .nativeUi      = true,
+        .packetCodec   = true,
+        .clientTick    = true,
+    };
     runtime.worldsRoot = temp.child("worlds");
     runtime.inWorld    = true;
     runtime.livePose   = LivePose{12.5f, 70.0f, -8.25f, 45.0f, -10.0f, 70.0f, true};
@@ -446,7 +453,14 @@ TEST(ArchiveRoundtripTest, ReplayEnginePlaysBackRecordedEntitiesAndChunks) {
     ScopedLibzipPort       zipPort;
 
     FakeGameRuntime runtime;
-    runtime.caps       = RuntimeCapabilities{true, true, true, true};
+    runtime.caps = RuntimeCapabilities{
+        .packetCapture = true,
+        .packetReplay  = true,
+        .worldLaunch   = true,
+        .nativeUi      = true,
+        .packetCodec   = true,
+        .clientTick    = true,
+    };
     runtime.worldsRoot = temp.child("worlds");
     runtime.inWorld    = true;
     runtime.livePose   = LivePose{12.5f, 70.0f, -8.25f, 45.0f, -10.0f, 70.0f, true};

@@ -31,6 +31,15 @@ struct TerrainFilterResult {
     std::optional<int32_t>                 dimension;
     std::vector<ports::SubChunkCoord>      subChunkCoords;
     std::size_t                            droppedSubChunks{0};
+    bool                                   decoded{false};
+};
+
+struct TerrainFilterStats {
+    uint64_t filteredSubChunkPackets{0};
+    uint64_t droppedSubChunkEntries{0};
+    uint64_t degradedBlobTerrainPackets{0};
+    uint64_t degradedInvalidTerrainPackets{0};
+    uint64_t degradedUnparsedTerrainPackets{0};
 };
 
 [[nodiscard]] TerrainFilterResult

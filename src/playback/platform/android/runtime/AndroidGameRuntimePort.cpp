@@ -24,6 +24,7 @@ ports::RuntimeCapabilities AndroidGameRuntimePort::capabilities() const noexcept
     ports::RuntimeCapabilities caps{};
     auto const&                rt = AndroidGameRuntime::instance();
     caps.packetCapture            = rt.isPacketCaptureReady();
+    caps.clientTick               = rt.isClientTickReady();
     caps.packetReplay             = rt.isPacketReplayReady();
     caps.worldLaunch              = rt.canLaunchReplayWorld();
     caps.nativeUi                 = rt.isNativeUiHooked();
@@ -141,16 +142,29 @@ std::filesystem::path AndroidGameRuntimePort::worldsRootPath() const {
     return AndroidGameRuntime::instance().worldsRootPath();
 }
 
+uint64_t AndroidGameRuntimePort::worldSessionId() const noexcept {
+    return AndroidGameRuntime::instance().worldSessionId();
+}
+
+ports::LocalIdentitySnapshot AndroidGameRuntimePort::readLocalIdentity() const {
+    return AndroidGameRuntime::instance().readLocalIdentity();
+}
+
 ports::LivePose AndroidGameRuntimePort::readLivePose() const {
     auto const pose = AndroidGameRuntime::instance().readLivePose();
     return ports::LivePose{
-        .x     = pose.x,
-        .y     = pose.y,
-        .z     = pose.z,
-        .yaw   = pose.yaw,
-        .pitch = pose.pitch,
-        .fov   = pose.fov,
-        .valid = pose.valid,
+        .x           = pose.x,
+        .y           = pose.y,
+        .z           = pose.z,
+        .yaw         = pose.yaw,
+        .pitch       = pose.pitch,
+        .fov         = pose.fov,
+        .valid       = pose.valid,
+        .hasPosition = pose.hasPosition,
+        .hasRotation = pose.hasRotation,
+        .hasFov      = pose.hasFov,
+        .hasGrounded = pose.hasGrounded,
+        .onGround    = pose.onGround,
     };
 }
 

@@ -106,6 +106,8 @@ public:
 
     ports::IDimensionRuntime&               dimensionRuntime() noexcept override { return dimension; }
     ports::RuntimeCapabilities              capabilities() const noexcept override { return {}; }
+    uint64_t                                worldSessionId() const noexcept override { return 1; }
+    ports::LocalIdentitySnapshot            readLocalIdentity() const override { return {}; }
     bool                                    isInWorld() const noexcept override { return true; }
     bool                                    isInServer() const noexcept override { return false; }
     bool                                    isLeaveWorldDone() const noexcept override { return true; }

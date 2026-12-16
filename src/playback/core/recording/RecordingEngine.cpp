@@ -145,11 +145,11 @@ void RecordingEngine::setChunkDurationTicks(int ticks) noexcept {
 
 void RecordingEngine::attachPacketObserver() {
     auto alive = mAlive;
-    mBackend.setInboundPacketObserver([this, alive = std::move(alive)](uint16_t packetId, std::string payload) {
+    mBackend.setInboundPacketObserver([this, alive = std::move(alive)](ports::ObservedInboundPacket packet) {
         if (!alive->load(std::memory_order_acquire)) {
             return;
         }
-        onObservedPacket(packetId, std::move(payload));
+        onObservedPacket(packet.packetId, std::move(packet.payload), packet.serializationMode);
     });
     mObserverAttached.store(true, std::memory_order_release);
 
@@ -194,6 +194,14 @@ bool RecordingEngine::startRecording(std::string* error) {
     auto const caps = mBackend.capabilities();
     if (caps.passivePacketCache && !caps.packetCapture) {
         setOptionalError(error, "Packet capture is not supported by backend");
+        return false;
+    }
+    if (caps.passivePacketCache && !caps.packetCodec) {
+        setOptionalError(error, "Packet codec is not ready in backend");
+        return false;
+    }
+    if (!caps.clientTick) {
+        setOptionalError(error, "Client tick source is not ready in backend");
         return false;
     }
     if (caps.requireInWorldToStart && !mBackend.isInWorld()) {
@@ -266,6 +274,14 @@ bool RecordingEngine::startRecording(std::string* error) {
     return true;
 }
 
+void RecordingEngine::updateCaptureForPause(bool paused) {
+    auto const caps = mBackend.capabilities();
+    if (caps.packetCapture) {
+        bool const suppressed = mSuppressPassiveCapture.load(std::memory_order_acquire) || mBackend.isReplayMode();
+        applyPacketCaptureEnabled(!suppressed && (!paused || caps.passivePacketCache), true);
+    }
+}
+
 bool RecordingEngine::pause() {
     std::lock_guard opLock(mOpMutex);
     {
@@ -275,9 +291,7 @@ bool RecordingEngine::pause() {
         }
         mState.store(State::Paused, std::memory_order_release);
     }
-    if (mBackend.capabilities().packetCapture) {
-        applyPacketCaptureEnabled(false, true);
-    }
+    updateCaptureForPause(true);
     return true;
 }
 
@@ -290,9 +304,7 @@ bool RecordingEngine::resume() {
         }
         mState.store(State::Recording, std::memory_order_release);
     }
-    if (mBackend.capabilities().packetCapture) {
-        applyPacketCaptureEnabled(true, true);
-    }
+    updateCaptureForPause(false);
     return true;
 }
 
@@ -312,9 +324,7 @@ bool RecordingEngine::togglePause() {
             return false;
         }
     }
-    if (mBackend.capabilities().packetCapture) {
-        applyPacketCaptureEnabled(!nextPaused, true);
-    }
+    updateCaptureForPause(nextPaused);
     return true;
 }
 
@@ -511,23 +521,28 @@ void RecordingEngine::notifyDimensionTransitionPending(int32_t targetDimensionId
     mDimensionTransitionPending.store(true, std::memory_order_release);
 }
 
-void RecordingEngine::onObservedPacket(uint16_t packetId, std::string payload) {
+void RecordingEngine::onObservedPacket(
+    uint16_t                packetId,
+    std::string             payload,
+    std::optional<uint32_t> serializationMode
+) {
     auto const state = mState.load(std::memory_order_acquire);
-    if (state == State::Idle) {
+    if (state == State::Idle || state == State::Paused) {
         if (mSuppressPassiveCapture.load(std::memory_order_acquire) || !mBackend.capabilities().passivePacketCache) {
             return;
         }
 
         std::lock_guard lock(mMutex);
-        if (mState.load(std::memory_order_acquire) != State::Idle || mSaving.load(std::memory_order_acquire)
+        if (mState.load(std::memory_order_acquire) != state
+            || (state == State::Idle && mSaving.load(std::memory_order_acquire))
             || mSuppressPassiveCapture.load(std::memory_order_acquire)) {
             return;
         }
-        mBackend.onIdleObservedPacket(packetId, std::move(payload));
-        return;
-    }
-
-    if (state == State::Paused) {
+        if (state == State::Paused) {
+            mBackend.onPausedObservedPacket(packetId, std::move(payload), serializationMode);
+        } else {
+            mBackend.onIdleObservedPacket(packetId, std::move(payload), serializationMode);
+        }
         return;
     }
 
@@ -548,7 +563,7 @@ void RecordingEngine::onObservedPacket(uint16_t packetId, std::string payload) {
     if (cur != State::Recording && cur != State::Closing) {
         return;
     }
-    if (!mBackend.filterObservedPacket(packetId, payload)) {
+    if (!mBackend.filterObservedPacket(packetId, payload, serializationMode)) {
         return;
     }
     mPendingObservedPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
@@ -588,10 +603,11 @@ void RecordingEngine::syncPassiveCapture(bool inWorld, bool replayActive) {
 
     mSuppressPassiveCapture.store(replayActive, std::memory_order_release);
 
-    bool const captureReady = mBackend.capabilities().packetCapture;
+    auto const caps         = mBackend.capabilities();
     bool const recordingNow = isRecording();
     bool const pausedNow    = isPaused();
-    bool const wantCapture  = !replayActive && captureReady && !pausedNow && (inWorld || recordingNow);
+    bool const wantCapture =
+        !replayActive && caps.packetCapture && (pausedNow ? caps.passivePacketCache : (inWorld || recordingNow));
     bool const shouldClearPassiveCache =
         mBackend.hasPassiveCacheData() && (replayActive || (!replayActive && !recordingNow && !inWorld));
 

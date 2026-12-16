@@ -5,7 +5,9 @@
 #include "playback/core/replay/ReplayWeatherMode.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -55,6 +57,45 @@ struct LivePose {
     float pitch{0.0f};
     float fov{70.0f};
     bool  valid{false};
+    bool  hasPosition{false};
+    bool  hasRotation{false};
+    bool  hasFov{false};
+    bool  hasGrounded{false};
+    bool  onGround{true};
+
+    [[nodiscard]] bool hasExplicitComponentFlags() const noexcept {
+        return hasPosition || hasRotation || hasFov || hasGrounded;
+    }
+    [[nodiscard]] bool positionValid() const noexcept {
+        return (hasExplicitComponentFlags() ? hasPosition : valid) && std::isfinite(x) && std::isfinite(y)
+            && std::isfinite(z);
+    }
+    [[nodiscard]] bool rotationValid() const noexcept {
+        return (hasExplicitComponentFlags() ? hasRotation : valid) && std::isfinite(yaw) && std::isfinite(pitch);
+    }
+    [[nodiscard]] bool fovValid() const noexcept {
+        return (hasExplicitComponentFlags() ? hasFov : valid) && std::isfinite(fov) && fov > 1.0f && fov < 179.0f;
+    }
+    [[nodiscard]] bool groundedValid() const noexcept { return hasGrounded; }
+    [[nodiscard]] bool isComplete() const noexcept { return positionValid() && rotationValid(); }
+};
+
+struct LocalIdentitySnapshot {
+    uint64_t                               worldSessionId{0};
+    std::optional<int64_t>                 uniqueId;
+    std::optional<uint64_t>                runtimeId;
+    std::optional<std::array<uint8_t, 16>> uuid;
+    std::string                            name;
+    bool                                   playerAvailable{false};
+
+    [[nodiscard]] bool hasAnyIdentity() const noexcept { return uniqueId || runtimeId || uuid; }
+    [[nodiscard]] bool isValid() const noexcept { return worldSessionId != 0 && playerAvailable && hasAnyIdentity(); }
+};
+
+struct ObservedInboundPacket {
+    uint16_t                packetId{0};
+    std::string             payload;
+    std::optional<uint32_t> serializationMode;
 };
 
 struct DimensionCancelToken {
@@ -129,6 +170,7 @@ struct RuntimeCapabilities {
     bool packetCodec{false};
     bool dimensionChange{false};
     bool solidSky{false};
+    bool clientTick{false};
 };
 
 struct RuntimeMemorySoundRequest {
@@ -149,7 +191,7 @@ struct RuntimeMemorySoundRequest {
 // from platform-specific game engine hooks.
 class IGameRuntime {
 public:
-    using InboundPacketObserver = std::function<void(uint16_t packetId, std::string payload)>;
+    using InboundPacketObserver = std::function<void(ObservedInboundPacket packet)>;
     using LaunchWorldCallback   = std::function<void(bool ok, std::string error)>;
     using GameThreadTask        = std::function<void()>;
 
@@ -164,6 +206,8 @@ public:
     [[nodiscard]] virtual bool                             isInWorld() const noexcept        = 0;
     [[nodiscard]] virtual bool                             isInServer() const noexcept       = 0;
     [[nodiscard]] virtual bool                             isLeaveWorldDone() const noexcept = 0;
+    [[nodiscard]] virtual uint64_t                         worldSessionId() const noexcept   = 0;
+    [[nodiscard]] virtual LocalIdentitySnapshot            readLocalIdentity() const         = 0;
     [[nodiscard]] virtual std::filesystem::path            worldsRootPath() const            = 0;
     [[nodiscard]] virtual LivePose                         readLivePose() const              = 0;
     [[nodiscard]] virtual std::vector<WorldEntitySnapshot> queryWorldEntities() const        = 0;

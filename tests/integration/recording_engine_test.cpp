@@ -57,6 +57,15 @@ using testing::fakes::FakeGameRuntime;
 using testing::fakes::FakePlatformHost;
 using testing::fakes::ScopedFakePlatformHost;
 
+constexpr RuntimeCapabilities kRecordingCapabilities{
+    .packetCapture = true,
+    .packetReplay  = true,
+    .worldLaunch   = true,
+    .nativeUi      = true,
+    .packetCodec   = true,
+    .clientTick    = true,
+};
+
 class ScopedLibzipPort {
 public:
     ScopedLibzipPort() noexcept
@@ -239,12 +248,14 @@ public:
 
     void emitPacket(uint16_t packetId, std::string payload) {
         if (inboundObserver) {
-            inboundObserver(packetId, std::move(payload));
+            inboundObserver(ports::ObservedInboundPacket{packetId, std::move(payload), std::nullopt});
         }
     }
 
     RecordingBackendCapabilities caps{
         .packetCapture                  = true,
+        .packetCodec                    = true,
+        .clientTick                     = true,
         .passivePacketCache             = false,
         .requireInWorldToStart          = true,
         .supportsPersistentCrossVersion = true,
@@ -523,6 +534,113 @@ TEST(RecordingEngineTest, LiveSnapshotBackendDimensionTransitionSplitsChunk) {
     EXPECT_EQ(dim1Ctx.dimensionId, 1);
 }
 
+TEST(RecordingEngineTest, StartRecordingRejectsMissingPacketCodecAndClientTickCapabilities) {
+    ScopedTempDir          temp("recording_capabilities");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    FakeGameRuntime        runtime;
+    runtime.inWorld = true;
+    runtime.caps    = kRecordingCapabilities;
+
+    RecordingEngine engine(runtime, temp.child("replays"));
+    std::string     err;
+    runtime.caps.packetCodec = false;
+    ASSERT_FALSE(engine.startRecording(&err));
+    EXPECT_FALSE(engine.isRecording());
+
+    runtime.caps.packetCodec = true;
+    runtime.caps.clientTick  = false;
+    err.clear();
+    ASSERT_FALSE(engine.startRecording(&err));
+    EXPECT_FALSE(engine.isRecording());
+
+    runtime.caps.clientTick = true;
+    err.clear();
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    engine.discard();
+}
+
+TEST(RecordingEngineTest, PausedRecordingUpdatesBaselineWithoutWritingTimelinePackets) {
+    ScopedTempDir    temp("paused_passive_cache");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+
+    FakeGameRuntime runtime;
+    runtime.caps       = kRecordingCapabilities;
+    runtime.inWorld    = true;
+    runtime.worldsRoot = temp.child("worlds");
+    runtime.livePose   = LivePose{10.0f, 70.0f, -20.0f, 45.0f, 10.0f, 75.0f, true};
+
+    RecordingEngine engine(runtime, temp.child("replays"));
+    engine.setChunkDurationTicks(10);
+    engine.attachPacketObserver();
+    runtime.emitInboundPacket(PacketIds::StartGame, "initial_start_game");
+    std::string err;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    engine.onGameTick(1, 0);
+    ASSERT_TRUE(engine.pause());
+    EXPECT_TRUE(runtime.packetCaptureEnabled);
+    auto const beforePause = engine.recordedPacketCount();
+    runtime.emitInboundPacket(PacketIds::StartGame, "paused_start_game");
+    runtime.emitInboundPacket(PacketIds::UpdateBlock, "paused_update");
+    engine.onGameTick(1, 0);
+    EXPECT_EQ(engine.recordedPacketCount(), beforePause);
+
+    ASSERT_TRUE(engine.resume());
+    runtime.emitInboundPacket(PacketIds::UpdateBlock, "resumed_update");
+    for (int step = 0; step < 3; ++step) {
+        engine.onGameTick(5, 1);
+    }
+
+    std::filesystem::path savedPath;
+    ASSERT_TRUE(engine.stopAndSave(&savedPath, &err)) << err;
+    engine.detachPacketObserver();
+    PlaybackArchiveReader reader;
+    ASSERT_TRUE(reader.open(zipPort.get(), savedPath, &err)) << err;
+    ASSERT_GE(reader.meta().chunks.size(), 2u);
+    std::vector<ReplayPacketEvent> snapshot;
+    ASSERT_TRUE(reader.loadChunkSnapshot(1, snapshot, nullptr, &err)) << err;
+    bool sawPausedConfig = false;
+    for (auto const& packet : snapshot) {
+        if (packet.packetId == PacketIds::StartGame && packet.payload == "paused_start_game") {
+            sawPausedConfig = true;
+        }
+    }
+    EXPECT_TRUE(sawPausedConfig);
+
+    // loadChunkSnapshot rewinds the reader onto the requested chunk, so the chunk 1 snapshot check above left
+    // the cursor past chunk 0, where resumed_update was written before rotation. Reposition to each chunk and
+    // read only that chunk's ticks, so every timeline segment is checked exactly once.
+    bool sawResumedUpdate = false;
+    int  chunkIdx         = 0;
+    int  chunkStartTick   = 0;
+    for (auto const& [chunkName, chunkMeta] : reader.meta().chunks) {
+        (void)chunkName;
+        int const                      chunkEndTick = chunkStartTick + std::max(0, chunkMeta.duration);
+        std::vector<ReplayPacketEvent> chunkSnapshot;
+        ASSERT_TRUE(reader.loadChunkSnapshot(chunkIdx, chunkSnapshot, nullptr, &err)) << err;
+        while (true) {
+            ReplayTickBatch batch;
+            bool            reachedEnd = false;
+            ASSERT_TRUE(reader.readNextTick(batch, reachedEnd, &err)) << err;
+            if (reachedEnd || batch.tickIndex >= chunkEndTick) break;
+            for (auto const& packet : batch.packets) {
+                EXPECT_NE(packet.payload, "paused_start_game");
+                EXPECT_NE(packet.payload, "paused_update");
+                if (packet.packetId == PacketIds::UpdateBlock && packet.payload == "resumed_update") {
+                    sawResumedUpdate = true;
+                }
+            }
+        }
+        chunkStartTick = chunkEndTick;
+        ++chunkIdx;
+    }
+    EXPECT_TRUE(sawResumedUpdate);
+}
+
 TEST(RecordingEngineTest, PassiveCacheBackendSeedsAndSavesAcrossWorldExit) {
     ScopedTempDir    temp("passive_cache_save");
     FakePlatformHost host(temp.path());
@@ -535,7 +653,7 @@ TEST(RecordingEngineTest, PassiveCacheBackendSeedsAndSavesAcrossWorldExit) {
     std::filesystem::create_directories(replaysDir);
 
     FakeGameRuntime runtime;
-    runtime.caps       = RuntimeCapabilities{true, true, true, true};
+    runtime.caps       = kRecordingCapabilities;
     runtime.worldsRoot = temp.child("worlds");
     runtime.inWorld    = true;
     runtime.livePose   = LivePose{10.0f, 70.0f, -20.0f, 45.0f, 10.0f, 70.0f, true};
@@ -702,7 +820,7 @@ TEST(RecordingEngineTest, PassiveBackendRotatesChunksAndTracksPoseMovementAndCam
     std::filesystem::create_directories(replaysDir);
 
     FakeGameRuntime runtime;
-    runtime.caps       = RuntimeCapabilities{true, true, true, true};
+    runtime.caps       = kRecordingCapabilities;
     runtime.worldsRoot = temp.child("worlds");
     runtime.inWorld    = true;
     runtime.livePose   = LivePose{10.0f, 70.0f, -20.0f, 45.0f, 10.0f, 75.0f, true};
@@ -753,7 +871,7 @@ TEST(RecordingEngineTest, SkipsEmptyObservedPacketWithoutShiftingCacheOrCounts) 
     std::filesystem::create_directories(replaysDir);
 
     FakeGameRuntime runtime;
-    runtime.caps       = RuntimeCapabilities{true, true, true, true};
+    runtime.caps       = kRecordingCapabilities;
     runtime.worldsRoot = temp.child("worlds");
     runtime.inWorld    = true;
     runtime.livePose   = LivePose{10.0f, 70.0f, -20.0f, 45.0f, 10.0f, 75.0f, true};
@@ -821,7 +939,7 @@ TEST(RecordingEngineTest, AppliesReplayModeProviderAndThumbnailRequestCallback) 
 
     testing::fakes::FakeGameRuntime runtime;
     runtime.inWorld = true;
-    runtime.caps    = ports::RuntimeCapabilities{true, true, true, true};
+    runtime.caps    = kRecordingCapabilities;
 
     RecordingEngine engine(runtime, temp.child("replays"));
 

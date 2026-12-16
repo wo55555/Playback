@@ -32,6 +32,8 @@ namespace {
 class MinimalGameRuntime final : public ports::IGameRuntime {
 public:
     [[nodiscard]] ports::RuntimeCapabilities              capabilities() const noexcept override { return {}; }
+    [[nodiscard]] uint64_t                                worldSessionId() const noexcept override { return 0; }
+    [[nodiscard]] ports::LocalIdentitySnapshot            readLocalIdentity() const override { return {}; }
     [[nodiscard]] bool                                    isInWorld() const noexcept override { return false; }
     [[nodiscard]] bool                                    isInServer() const noexcept override { return false; }
     [[nodiscard]] bool                                    isLeaveWorldDone() const noexcept override { return true; }
@@ -134,8 +136,10 @@ public:
     void unmountReplayResourcePacks() override { ++unmountCalls; }
 
     [[nodiscard]] ports::RuntimeCapabilities capabilities() const noexcept override { return base.capabilities(); }
-    [[nodiscard]] bool                       isInWorld() const noexcept override { return base.isInWorld(); }
-    [[nodiscard]] bool                       isInServer() const noexcept override { return base.isInServer(); }
+    [[nodiscard]] uint64_t                   worldSessionId() const noexcept override { return base.worldSessionId(); }
+    [[nodiscard]] ports::LocalIdentitySnapshot readLocalIdentity() const override { return base.readLocalIdentity(); }
+    [[nodiscard]] bool                         isInWorld() const noexcept override { return base.isInWorld(); }
+    [[nodiscard]] bool                         isInServer() const noexcept override { return base.isInServer(); }
     [[nodiscard]] bool                  isLeaveWorldDone() const noexcept override { return base.isLeaveWorldDone(); }
     [[nodiscard]] std::filesystem::path worldsRootPath() const override { return base.worldsRootPath(); }
     [[nodiscard]] ports::LivePose       readLivePose() const override { return base.readLivePose(); }

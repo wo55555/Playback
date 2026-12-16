@@ -20,7 +20,9 @@ namespace playback::testing::fakes {
 
 class FakeGameRuntime final : public ports::IGameRuntime, public ports::IDimensionRuntime {
 public:
-    [[nodiscard]] ports::RuntimeCapabilities capabilities() const noexcept override { return caps; }
+    [[nodiscard]] ports::RuntimeCapabilities   capabilities() const noexcept override { return caps; }
+    [[nodiscard]] uint64_t                     worldSessionId() const noexcept override { return sessionId; }
+    [[nodiscard]] ports::LocalIdentitySnapshot readLocalIdentity() const override { return localIdentity; }
 
     [[nodiscard]] bool isInWorld() const noexcept override { return inWorld; }
     [[nodiscard]] bool isInServer() const noexcept override { return inServer; }
@@ -220,9 +222,13 @@ public:
         return ackResult;
     }
 
-    void emitInboundPacket(uint16_t packetId, std::string payload) {
+    void emitInboundPacket(
+        uint16_t                packetId,
+        std::string             payload,
+        std::optional<uint32_t> serializationMode = std::nullopt
+    ) {
         if (inboundPacketObserver) {
-            inboundPacketObserver(packetId, std::move(payload));
+            inboundPacketObserver(ports::ObservedInboundPacket{packetId, std::move(payload), serializationMode});
         }
     }
 
@@ -249,7 +255,10 @@ public:
         .packetCodec     = true,
         .dimensionChange = true,
         .solidSky        = true,
+        .clientTick      = true,
     };
+    uint64_t                                sessionId{1};
+    ports::LocalIdentitySnapshot            localIdentity{};
     bool                                    inWorld{false};
     bool                                    inServer{false};
     bool                                    leaveWorldDone{true};

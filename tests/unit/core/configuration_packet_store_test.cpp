@@ -1,3 +1,4 @@
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/core/recording/ConfigurationPacketStore.h"
 
 #include <cstdint>
@@ -8,6 +9,44 @@
 
 namespace playback::core::recording {
 namespace {
+
+TEST(ConfigurationPacketStoreTest, RetentionClassesProtectHandshakeAndRequiredRegistriesFromSequenceOverflow) {
+    ConfigurationPacketStore       store;
+    ConfigurationStorePolicy const policy{6, 1, 2, 2};
+    auto const                     observe = [&](uint16_t id, std::string const& payload) {
+        return store.observe(id, payload, packet::describePacketLifecycle(id), policy);
+    };
+
+    ASSERT_TRUE(observe(protocol::PacketIds::ResourcePacksInfo, "packs"));
+    // Exercise StartGame's registry retention independently of the pre-world lifecycle override.
+    packet::PacketLifecycleSemantics const registry{packet::PacketLifecycle::SnapshotLatest};
+    ASSERT_TRUE(store.observe(protocol::PacketIds::StartGame, "start", registry, policy));
+    ASSERT_TRUE(observe(protocol::PacketIds::ItemRegistryPacket, "items"));
+    ASSERT_TRUE(observe(protocol::PacketIds::AvailableCommands, "commands"));
+    for (int i = 0; i < 16; ++i) {
+        ASSERT_TRUE(observe(protocol::PacketIds::UpdateSoftEnum, std::to_string(i)));
+        EXPECT_TRUE(store.contains(protocol::PacketIds::ResourcePacksInfo));
+        EXPECT_TRUE(store.contains(protocol::PacketIds::StartGame));
+        EXPECT_TRUE(store.contains(protocol::PacketIds::ItemRegistryPacket));
+    }
+    EXPECT_EQ(store.stats().evictedSequence, 14u);
+    EXPECT_EQ(store.stats().evictedLatest, 0u);
+    EXPECT_FALSE(observe(protocol::PacketIds::ResourcePackStack, "stack"));
+    EXPECT_FALSE(observe(protocol::PacketIds::BiomeDefinitionList, "biomes"));
+    EXPECT_FALSE(store.contains(protocol::PacketIds::ResourcePackStack));
+    EXPECT_FALSE(store.contains(protocol::PacketIds::BiomeDefinitionList));
+    EXPECT_TRUE(observe(protocol::PacketIds::ItemRegistryPacket, "updated items"));
+    EXPECT_EQ(store.stats().rejectedProtectedOverflow, 1u);
+    EXPECT_EQ(store.stats().rejectedRegistryOverflow, 1u);
+    ASSERT_EQ(store.size(), 6u);
+    EXPECT_EQ(store.packets()[0].payload, "packs");
+    EXPECT_EQ(store.packets()[1].payload, "start");
+    EXPECT_EQ(store.packets()[2].packetId, protocol::PacketIds::ItemRegistryPacket);
+    EXPECT_EQ(store.packets()[2].payload, "updated items");
+    EXPECT_EQ(store.packets()[3].payload, "commands");
+    EXPECT_EQ(store.packets()[4].payload, "14");
+    EXPECT_EQ(store.packets()[5].payload, "15");
+}
 
 TEST(ConfigurationPacketStoreTest, InitialStateContainsSizeAndClear) {
     ConfigurationPacketStore store;

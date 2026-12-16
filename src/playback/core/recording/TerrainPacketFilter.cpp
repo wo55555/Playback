@@ -16,6 +16,7 @@ TerrainFilterResult filterTerrainPacket(uint16_t packetId, std::string_view payl
             result.status = TerrainFilterStatus::DegradedInvalid;
             return result;
         }
+        result.decoded = true;
         if (header->cacheEnabled) {
             result.status = TerrainFilterStatus::DegradedBlobDependent;
             return result;
@@ -28,7 +29,8 @@ TerrainFilterResult filterTerrainPacket(uint16_t packetId, std::string_view payl
 
     if (packetId == core::protocol::PacketIds::SubChunkPacket) {
         ports::DecodedSubChunkPacket decoded;
-        if (!codec.parseSubChunkPacket(payload, decoded) || decoded.entries.empty()) {
+        result.decoded = codec.parseSubChunkPacket(payload, decoded);
+        if (!result.decoded || decoded.entries.empty()) {
             result.status = TerrainFilterStatus::DegradedInvalid;
             return result;
         }

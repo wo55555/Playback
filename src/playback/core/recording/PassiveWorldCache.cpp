@@ -5,69 +5,22 @@
 #include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/packet/PacketLifecycle.h"
 
-#include <xxhash.h>
-
 #include <utility>
 #include <vector>
 
 namespace playback::core::recording {
 
-namespace {
-
-template <typename Deque>
-void evictOldestChunk(Deque& deque, std::unordered_set<uint64_t>& hashes, std::size_t& bytes) {
-    auto const& oldest = deque.front();
-    hashes.erase(oldest.hash);
-    bytes -= oldest.payload.size();
-    deque.pop_front();
-}
-
-template <typename Deque>
-void insertDeduplicatedChunk(
-    Deque&                        primaryDeque,
-    std::unordered_set<uint64_t>& primaryHashes,
-    std::size_t&                  primaryBytes,
-    std::size_t                   maxPrimaryCount,
-    Deque&                        secondaryDeque,
-    std::unordered_set<uint64_t>& secondaryHashes,
-    std::size_t&                  secondaryBytes,
-    std::size_t                   maxTotalBytes,
-    std::string                   payload,
-    std::optional<int32_t>        dimensionId
-) {
-    if (payload.size() > maxTotalBytes) {
-        return;
-    }
-
-    uint64_t const hash = XXH3_64bits(payload.data(), payload.size());
-    if (primaryHashes.contains(hash)) {
-        return;
-    }
-
-    while (primaryDeque.size() >= maxPrimaryCount
-           || (!primaryDeque.empty() && primaryBytes + secondaryBytes + payload.size() > maxTotalBytes)) {
-        evictOldestChunk(primaryDeque, primaryHashes, primaryBytes);
-    }
-    while (!secondaryDeque.empty() && primaryBytes + secondaryBytes + payload.size() > maxTotalBytes) {
-        evictOldestChunk(secondaryDeque, secondaryHashes, secondaryBytes);
-    }
-
-    primaryBytes += payload.size();
-    primaryHashes.insert(hash);
-    primaryDeque.push_back({hash, std::move(payload), dimensionId});
-}
-
-} // namespace
-
 void PassiveWorldCache::clear() noexcept {
+    ++mEpoch;
     mConfigStore.clear();
     mSetTimePacket.reset();
+    mTerrainStats = {};
+    mChunks.clear();
     mFullChunks.clear();
-    mFullChunkHashes.clear();
-    mFullChunkBytes = 0;
     mSubChunks.clear();
-    mSubChunkHashes.clear();
-    mSubChunkBytes = 0;
+    mFullSeqByCoord.clear();
+    mLatestSeqByCoord.clear();
+    mChunkBytes = 0;
     mTrackedDimensionId.reset();
     mStartGameIdentity.reset();
     mPlayerListPackets.clear();
@@ -76,31 +29,23 @@ void PassiveWorldCache::clear() noexcept {
     mLocalPlayerCandidate.reset();
 }
 
-void PassiveWorldCache::setCurrentDimension(int32_t dimensionId) noexcept { mTrackedDimensionId = dimensionId; }
-
-void PassiveWorldCache::observeConfigurationPacket(
-    uint16_t                packetId,
-    std::string             payload,
-    bool                    startsEpoch,
-    std::optional<uint16_t> supersedes,
-    bool                    keepsSequence,
-    bool                    protectFromEviction
-) {
-    if (startsEpoch) {
+void PassiveWorldCache::onWorldSessionChanged(uint64_t worldSessionId) noexcept {
+    if (worldSessionId == 0 || (mWorldSessionId != 0 && mWorldSessionId != worldSessionId)) {
         clear();
     }
-    mConfigStore.observe(
-        packetId,
-        std::move(payload),
-        startsEpoch,
-        supersedes,
-        keepsSequence,
-        kMaxConfigPackets,
-        protectFromEviction
-    );
+    mWorldSessionId = worldSessionId;
 }
 
-void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
+void PassiveWorldCache::setCurrentDimension(int32_t dimensionId) noexcept {
+    if (dimensionId >= 0) mTrackedDimensionId = dimensionId;
+    else mTrackedDimensionId.reset();
+}
+
+void PassiveWorldCache::observePacket(
+    uint16_t                packetId,
+    std::string             payload,
+    std::optional<uint32_t> serializationMode
+) {
     bool const isFullChunk       = (packetId == core::protocol::PacketIds::FullChunkData);
     bool const isSubChunk        = (packetId == core::protocol::PacketIds::SubChunkPacket);
     bool const isSetTime         = (packetId == core::protocol::PacketIds::SetTime);
@@ -128,17 +73,10 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
     }
 
     if (isConfig) {
+        if (semantics.startsConfigurationEpoch) clear();
         bool const isStartGame = (packetId == core::protocol::PacketIds::StartGame);
         auto       parsedStart = isStartGame ? ports::packetCodec().parseStartGameIdentity(payload) : std::nullopt;
-        bool const protectFromEviction = (semantics.lifecycle == packet::PacketLifecycle::PreWorldHandshake);
-        observeConfigurationPacket(
-            packetId,
-            std::move(payload),
-            semantics.startsConfigurationEpoch,
-            semantics.supersedes,
-            semantics.keepsSequence(),
-            protectFromEviction
-        );
+        mConfigStore.observe(packetId, std::move(payload), semantics, kConfigPolicy);
         if (isStartGame) {
             mStartGameIdentity = std::move(parsedStart);
             mLocalPlayerCandidate.reset();
@@ -156,11 +94,21 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
         std::vector<ports::PlayerListEntrySummary> entries;
         if (ports::packetCodec().parsePlayerListEntries(payload, entries)) {
             for (auto const& entry : entries) {
-                if (entry.isRemove) continue;
-                if (mObservedPlayersByUniqueId.contains(entry.uniqueId)
-                    || mObservedPlayersByUniqueId.size() < kMaxObservedPlayers) {
-                    mObservedPlayersByUniqueId[entry.uniqueId] = entry;
+                std::erase_if(mObservedPlayersByUniqueId, [&](auto const& player) {
+                    return player.second.uuid == entry.uuid && (entry.isRemove || player.first != entry.uniqueId);
+                });
+                if (mLocalPlayerCandidate && mLocalPlayerCandidate->uuid == entry.uuid
+                    && (entry.isRemove || mLocalPlayerCandidate->uniqueId != entry.uniqueId)) {
+                    mLocalPlayerCandidate.reset();
                 }
+                if (entry.isRemove) continue;
+                if (!mObservedPlayersByUniqueId.contains(entry.uniqueId)
+                    && mObservedPlayersByUniqueId.size() >= kMaxObservedPlayers) {
+                    auto victim = mObservedPlayersByUniqueId.begin();
+                    if (mLocalPlayerCandidate && victim->first == mLocalPlayerCandidate->uniqueId) ++victim;
+                    mObservedPlayersByUniqueId.erase(victim);
+                }
+                mObservedPlayersByUniqueId.insert_or_assign(entry.uniqueId, entry);
                 if (mStartGameIdentity.has_value() && entry.uniqueId == mStartGameIdentity->entityUniqueId) {
                     mLocalPlayerCandidate = entry;
                 }
@@ -169,7 +117,7 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
         if (mPlayerListPackets.size() >= kMaxPlayerListPackets) {
             mPlayerListPackets.pop_front();
         }
-        mPlayerListPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
+        mPlayerListPackets.push_back({packetId, std::move(payload), serializationMode});
         return;
     }
 
@@ -177,43 +125,93 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
         if (mPlayerSkinPackets.size() >= kMaxPlayerSkinPackets) {
             mPlayerSkinPackets.pop_front();
         }
-        mPlayerSkinPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
+        mPlayerSkinPackets.push_back({packetId, std::move(payload), serializationMode});
         return;
     }
 
-    auto dimensionId = ports::packetCodec().extractPacketDimension(packetId, payload);
-    if (!dimensionId.has_value() || *dimensionId < 0) {
-        dimensionId = mTrackedDimensionId;
-    }
+    observeTerrain(packetId, std::move(payload));
+}
 
-    if (isFullChunk) {
-        insertDeduplicatedChunk(
-            mFullChunks,
-            mFullChunkHashes,
-            mFullChunkBytes,
-            kMaxFullChunks,
-            mSubChunks,
-            mSubChunkHashes,
-            mSubChunkBytes,
-            kMaxChunkBytes,
-            std::move(payload),
-            dimensionId
-        );
+void PassiveWorldCache::eraseChunk(uint64_t seqId) {
+    auto const  it    = mChunks.find(seqId);
+    auto const& entry = it->second;
+    if (entry.packetId == protocol::PacketIds::FullChunkData) {
+        mFullChunks.erase(seqId);
+        if (entry.fullKey) mFullSeqByCoord.erase(*entry.fullKey);
+    } else {
+        mSubChunks.erase(seqId);
+        for (auto const& c : entry.coords) {
+            auto owner = mLatestSeqByCoord.find({mEpoch, entry.dimensionId, c.x, c.y, c.z});
+            if (owner != mLatestSeqByCoord.end() && owner->second == seqId) mLatestSeqByCoord.erase(owner);
+        }
+    }
+    mChunkBytes -= entry.payload.size();
+    mChunks.erase(it);
+}
+
+void PassiveWorldCache::observeTerrain(uint16_t packetId, std::string payload) {
+    auto filter      = filterTerrainPacket(packetId, payload, ports::packetCodec());
+    auto dimensionId = filter.dimension;
+    switch (filter.status) {
+    case TerrainFilterStatus::DegradedBlobDependent:
+        ++mTerrainStats.degradedBlobTerrainPackets;
+        return;
+    case TerrainFilterStatus::DegradedInvalid:
+        if (filter.decoded) {
+            ++mTerrainStats.degradedInvalidTerrainPackets;
+            return;
+        }
+        ++mTerrainStats.degradedUnparsedTerrainPackets;
+        dimensionId = ports::packetCodec().extractPacketDimension(packetId, payload);
+        break;
+    case TerrainFilterStatus::Filtered:
+        payload.swap(filter.filteredPayload);
+        ++mTerrainStats.filteredSubChunkPackets;
+        mTerrainStats.droppedSubChunkEntries += filter.droppedSubChunks;
+        break;
+    case TerrainFilterStatus::Accepted:
+        break;
+    case TerrainFilterStatus::NotTerrain:
         return;
     }
+    if (payload.size() > kMaxChunkBytes) return;
+    if (!dimensionId || *dimensionId < 0) dimensionId = mTrackedDimensionId;
 
-    insertDeduplicatedChunk(
-        mSubChunks,
-        mSubChunkHashes,
-        mSubChunkBytes,
-        kMaxSubChunks,
-        mFullChunks,
-        mFullChunkHashes,
-        mFullChunkBytes,
-        kMaxChunkBytes,
-        std::move(payload),
-        dimensionId
-    );
+    bool const full  = packetId == protocol::PacketIds::FullChunkData;
+    auto const seqId = ++mNextSeqId;
+    ChunkEntry entry{packetId, std::move(payload), dimensionId, std::nullopt, {}};
+    if (filter.status == TerrainFilterStatus::DegradedInvalid) {
+        // Without coordinates, only an immediately repeated packet is redundant.
+        if (!mChunks.empty()) {
+            auto const& last = mChunks.rbegin()->second;
+            if (last.packetId == packetId && !last.fullKey && last.coords.empty() && last.dimensionId == dimensionId
+                && last.payload == entry.payload)
+                return;
+        }
+    } else if (full) {
+        auto const& header = *filter.levelChunk;
+        entry.fullKey.emplace(mEpoch, dimensionId, header.chunkX, header.chunkZ);
+        if (auto old = mFullSeqByCoord.find(*entry.fullKey); old != mFullSeqByCoord.end()) eraseChunk(old->second);
+        mFullSeqByCoord.emplace(*entry.fullKey, seqId);
+    } else {
+        entry.coords = std::move(filter.subChunkCoords);
+        for (auto const& c : entry.coords) {
+            auto [owner, inserted] = mLatestSeqByCoord.try_emplace(SubKey{mEpoch, dimensionId, c.x, c.y, c.z}, seqId);
+            if (!inserted) {
+                if (owner->second == seqId) continue;
+                auto const oldSeqId = std::exchange(owner->second, seqId);
+                if (--mChunks.at(oldSeqId).liveCoordCount == 0) eraseChunk(oldSeqId);
+            }
+            ++entry.liveCoordCount;
+        }
+    }
+
+    mChunkBytes += entry.payload.size();
+    mChunks.emplace(seqId, std::move(entry));
+    auto& ids = full ? mFullChunks : mSubChunks;
+    ids.insert(seqId);
+    if (ids.size() > (full ? kMaxFullChunks : kMaxSubChunks)) eraseChunk(*ids.begin());
+    while (mChunkBytes > kMaxChunkBytes) eraseChunk(mChunks.begin()->first);
 }
 
 ports::LocalPlayerRemapSpec PassiveWorldCache::buildLocalPlayerRemapSpec() const noexcept {
@@ -244,19 +242,11 @@ PassiveWorldSnapshot PassiveWorldCache::collectSnapshot(
     };
 
     snapshot.chunkPackets.reserve(mFullChunks.size() + mSubChunks.size());
-    for (auto const& entry : mFullChunks) {
+    for (auto const& [seqId, entry] : mChunks) {
         if (!matchesTargetDimension(entry)) continue;
-        snapshot.chunkPackets.push_back(
-            core::format::SerializedPacket{core::protocol::PacketIds::FullChunkData, entry.payload}
-        );
-        ++snapshot.fullChunkCount;
-    }
-    for (auto const& entry : mSubChunks) {
-        if (!matchesTargetDimension(entry)) continue;
-        snapshot.chunkPackets.push_back(
-            core::format::SerializedPacket{core::protocol::PacketIds::SubChunkPacket, entry.payload}
-        );
-        ++snapshot.subChunkCount;
+        snapshot.chunkPackets.push_back({entry.packetId, entry.payload});
+        if (entry.packetId == protocol::PacketIds::FullChunkData) ++snapshot.fullChunkCount;
+        else ++snapshot.subChunkCount;
     }
 
     snapshot.snapshotGamePackets.reserve(
@@ -270,7 +260,8 @@ PassiveWorldSnapshot PassiveWorldCache::collectSnapshot(
     auto const appendPackets = [&](auto const& packets) {
         for (auto const& pkt : packets) {
             if (canRemapLocalPlayerPacket(pkt.packetId, spec)) {
-                auto remap = ports::packetCodec().remapLocalPlayerPacket(pkt.packetId, pkt.payload, spec);
+                auto remap =
+                    ports::packetCodec().remapLocalPlayerPacket(pkt.packetId, pkt.payload, spec, pkt.serializationMode);
                 if (remap.remapped()) {
                     snapshot.snapshotGamePackets.push_back({pkt.packetId, std::move(remap.payload)});
                     continue;
@@ -280,7 +271,7 @@ PassiveWorldSnapshot PassiveWorldCache::collectSnapshot(
                     continue;
                 }
             }
-            snapshot.snapshotGamePackets.push_back(pkt);
+            snapshot.snapshotGamePackets.push_back({pkt.packetId, pkt.payload});
         }
     };
     appendPackets(mPlayerListPackets);

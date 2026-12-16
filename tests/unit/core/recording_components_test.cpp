@@ -1,6 +1,7 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/recording/ClientTickDeduplicator.h"
 #include "playback/core/recording/EntityMovementTracker.h"
 #include "playback/core/recording/GameRuntimeRecordingBackend.h"
 #include "playback/core/recording/LocalViewTracker.h"
@@ -22,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "testing/fake_packet_codec.h"
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
 #include "testing/test_framework.h"
@@ -577,7 +579,7 @@ TEST(RecordingNamingTest, FormatTimestampNameMatchesIsoLikeFilenamePattern) {
 constexpr float kUnresolvedSpawnY = 32769.621f;
 constexpr float kDefaultSeedY     = 72.0f;
 
-[[nodiscard]] std::string startGamePayload(float x, float y, float z) {
+[[nodiscard]] std::string startGamePayload(float x, float y, float z, float pitch = 0.0f, float yaw = 90.0f) {
     core::format::ByteBuffer buf;
     buf.writeVarInt64(42);
     buf.writeUnsignedVarInt64(7ULL);
@@ -585,8 +587,8 @@ constexpr float kDefaultSeedY     = 72.0f;
     buf.writeFloat(x);
     buf.writeFloat(y);
     buf.writeFloat(z);
-    buf.writeFloat(0.0f);
-    buf.writeFloat(90.0f);
+    buf.writeFloat(pitch);
+    buf.writeFloat(yaw);
     return std::string(buf.view());
 }
 
@@ -939,6 +941,144 @@ buildPlayerListAddPayload(std::array<uint8_t, 16> const& uuid, int64_t uniqueId,
     return payload;
 }
 
+TEST(ClientTickDeduplicatorTest, AcceptsOnlyClientTicksOnceUntilReset) {
+    ClientTickDeduplicator ticks;
+    int                    client{}, server{};
+    EXPECT_FALSE(ticks.shouldAccept(nullptr, nullptr, &server, true, 10));
+    EXPECT_FALSE(ticks.shouldAccept(&server, &client, &server, true, 10));
+    EXPECT_FALSE(ticks.shouldAccept(&server, nullptr, &server, true, 10));
+    EXPECT_FALSE(ticks.shouldAccept(&client, nullptr, &server, false, 10));
+    EXPECT_TRUE(ticks.shouldAccept(&client, &client, &server, true, 10));
+    EXPECT_FALSE(ticks.shouldAccept(&client, &client, &server, true, 10));
+    EXPECT_TRUE(ticks.shouldAccept(&client, nullptr, &server, true, 11));
+    EXPECT_FALSE(ticks.shouldAccept(&client, &client, &server, true, 11));
+    ticks.reset();
+    EXPECT_TRUE(ticks.shouldAccept(&client, &client, &server, true, 11));
+}
+
+class ScopedFakePacketCodec {
+public:
+    ScopedFakePacketCodec() : mPrevious(ports::tryPacketCodec()) { ports::setPacketCodec(&mCodec); }
+    ~ScopedFakePacketCodec() { ports::setPacketCodec(mPrevious); }
+
+    ScopedFakePacketCodec(ScopedFakePacketCodec const&)            = delete;
+    ScopedFakePacketCodec& operator=(ScopedFakePacketCodec const&) = delete;
+
+private:
+    testing::FakePacketCodec mCodec;
+    ports::IPacketCodec*     mPrevious;
+};
+
+[[nodiscard]] std::string fullChunkAt(int32_t dimension, std::string_view state, bool cached = false) {
+    format::ByteBuffer buf;
+    buf.writeVarInt(2);
+    buf.writeVarInt(3);
+    buf.writeVarInt(dimension);
+    buf.writeUnsignedVarInt(1);
+    buf.writeBool(false); // Request mode
+    buf.writeBool(cached);
+    buf.writeString(state);
+    return std::string(buf.view());
+}
+
+[[nodiscard]] std::string subChunkAt(int32_t dimension, std::string_view state, bool includeFailure = false) {
+    std::vector<ports::SubChunkEntryData> entries;
+    if (!state.empty()) {
+        auto& entry              = entries.emplace_back();
+        entry.coord              = {dimension, 2, 4, 3};
+        entry.result             = ports::kSubChunkResultSuccess;
+        entry.serializedSubChunk = std::string(state);
+    }
+    if (includeFailure) {
+        auto& entry  = entries.emplace_back();
+        entry.coord  = {dimension, 2, 5, 3};
+        entry.result = 2;
+    }
+    return ports::packetCodec().encodeSubChunkPacket(dimension, 2, 4, 3, entries);
+}
+
+TEST(PassiveWorldCacheTest, CoordinateDedupKeepsLatestStateAcrossRevertsAndIsolatesDimensions) {
+    ScopedFakePacketCodec const codec;
+    for (auto const id : {protocol::PacketIds::FullChunkData, protocol::PacketIds::SubChunkPacket}) {
+        PassiveWorldCache cache;
+        auto const        packet = id == protocol::PacketIds::FullChunkData ? fullChunkAt : subChunkAt;
+        auto const        a      = packet(0, "A", false);
+        auto const        b      = packet(0, "B", false);
+        auto const        other  = packet(1, "other", false);
+        ASSERT_TRUE(a != b && !a.empty() && !b.empty() && !other.empty());
+        cache.observePacket(id, a);
+        cache.observePacket(id, b);
+        auto const changed = cache.collectSnapshot(std::nullopt, 0);
+        ASSERT_EQ(changed.chunkPackets.size(), 1u);
+        EXPECT_EQ(changed.chunkPackets.front().payload, b);
+        cache.observePacket(id, a);
+        cache.observePacket(id, other);
+        auto const dim0 = cache.collectSnapshot(std::nullopt, 0);
+        auto const dim1 = cache.collectSnapshot(std::nullopt, 1);
+        ASSERT_EQ(dim0.chunkPackets.size(), 1u);
+        ASSERT_EQ(dim1.chunkPackets.size(), 1u);
+        EXPECT_EQ(dim0.chunkPackets.front().payload, a);
+        EXPECT_EQ(dim1.chunkPackets.front().payload, other);
+    }
+}
+
+TEST(PassiveWorldCacheTest, UnparsedTerrainKeepsArrivalOrderWithAdjacentOnlyDedup) {
+    ScopedFakePacketCodec const codec;
+    PassiveWorldCache           cache;
+    for (auto const* payload : {"A", "A", "B", "A"}) {
+        cache.observePacket(protocol::PacketIds::FullChunkData, payload);
+    }
+    auto const snapshot = cache.collectSnapshot();
+    ASSERT_EQ(snapshot.chunkPackets.size(), 3u);
+    EXPECT_EQ(snapshot.chunkPackets[0].payload, "A");
+    EXPECT_EQ(snapshot.chunkPackets[1].payload, "B");
+    EXPECT_EQ(snapshot.chunkPackets[2].payload, "A");
+    EXPECT_TRUE(cache.terrainStats().degradedUnparsedTerrainPackets > 0u);
+}
+
+TEST(PassiveWorldCacheTest, DropsBlobDependentAndInvalidTerrainAndFiltersPartialSubChunks) {
+    ScopedFakePacketCodec const codec;
+    PassiveWorldCache           cache;
+    cache.observePacket(protocol::PacketIds::FullChunkData, fullChunkAt(0, "blob", true));
+    cache.observePacket(protocol::PacketIds::SubChunkPacket, subChunkAt(0, "", true));
+    EXPECT_TRUE(cache.collectSnapshot().chunkPackets.empty());
+    EXPECT_EQ(cache.terrainStats().degradedBlobTerrainPackets, 1u);
+    EXPECT_EQ(cache.terrainStats().degradedInvalidTerrainPackets, 1u);
+
+    cache.observePacket(protocol::PacketIds::SubChunkPacket, subChunkAt(0, "valid", true));
+    auto const snapshot = cache.collectSnapshot();
+    ASSERT_EQ(snapshot.chunkPackets.size(), 1u);
+    EXPECT_EQ(snapshot.chunkPackets.front().payload, subChunkAt(0, "valid"));
+    EXPECT_EQ(cache.terrainStats().filteredSubChunkPackets, 1u);
+    EXPECT_EQ(cache.terrainStats().droppedSubChunkEntries, 1u);
+}
+
+TEST(PassiveWorldCacheTest, PlayerListRemoveClearsLocalCandidateAndWorldSessionChangeResetsCache) {
+    ScopedFakePacketCodec const   codec;
+    PassiveWorldCache             cache;
+    std::array<uint8_t, 16> const uuid{0x41};
+    cache.onWorldSessionChanged(1);
+    cache.observePacket(protocol::PacketIds::StartGame, startGamePayload(1, 64, 2));
+    cache.observePacket(protocol::PacketIds::PlayerList, buildPlayerListAddPayload(uuid, 42, "Local"));
+    ASSERT_TRUE(cache.localPlayerIdentity().has_value());
+    EXPECT_EQ(cache.localPlayerIdentity()->uuid, uuid);
+    format::ByteBuffer remove;
+    remove.writeUnsignedVarInt(1);
+    remove.writeByte(0);
+    remove.writeByte(1);
+    remove.write(uuid.data(), uuid.size());
+    cache.observePacket(protocol::PacketIds::PlayerList, std::string(remove.view()));
+    EXPECT_FALSE(cache.localPlayerIdentity().has_value());
+    EXPECT_FALSE(cache.buildLocalPlayerRemapSpec().sourceUuid.has_value());
+    cache.observePacket(protocol::PacketIds::FullChunkData, fullChunkAt(0, "old"));
+    ASSERT_TRUE(cache.startGameIdentity().has_value());
+    ASSERT_EQ(cache.fullChunkCount(), 1u);
+    cache.onWorldSessionChanged(2);
+    EXPECT_TRUE(cache.empty());
+    EXPECT_FALSE(cache.buildLocalPlayerRemapSpec().hasAnySource());
+    EXPECT_TRUE(cache.collectSnapshot().chunkPackets.empty());
+}
+
 TEST(PassiveWorldCacheTest, IsolatesSubChunksByTargetDimensionAndPreservesDimensionlessPackets) {
     PassiveWorldCache cache;
     std::string const dim0Payload          = subChunkPacketPayload(false, 0);
@@ -1027,6 +1167,139 @@ TEST(PassiveWorldCacheTest, DefersLocalIdentityUntilStartGameMatchesObservedPlay
     EXPECT_EQ(postStartSpec.sourceRuntimeId, std::optional<uint64_t>{7ULL});
     std::optional<std::array<uint8_t, 16>> const kExpectedUuid{kLocalUuid};
     EXPECT_EQ(postStartSpec.sourceUuid, kExpectedUuid);
+}
+
+TEST(GameRuntimeRecordingBackendTest, VerifiedLiveIdentityCompletesMissingHandshakeAndResolvesConflicts) {
+    ScopedFakePacketCodec const     codec;
+    testing::fakes::FakeGameRuntime runtime;
+    GameRuntimeRecordingBackend     backend(runtime);
+    using Uuid = std::array<uint8_t, 16>;
+    Uuid const first{0x11}, second{0x22};
+    auto const expectName = [&](std::string_view expected) {
+        auto const snapshot = seedAndRead(backend);
+        auto const player = ports::packetCodec().parseAddPlayerHeader(snapshot.bundle.localPlayerPayload.value_or(""));
+        ASSERT_TRUE(player.has_value());
+        EXPECT_EQ(player->name, expected);
+    };
+    auto const expectUnique = [&](int64_t source, int64_t expected) {
+        auto payload = ports::packetCodec().encodeRemoveActor(source);
+        ASSERT_TRUE(backend.filterObservedPacket(protocol::PacketIds::RemoveActor, payload));
+        EXPECT_EQ(payload, ports::packetCodec().encodeRemoveActor(expected));
+    };
+    auto const expectUuid = [&](Uuid const& source, Uuid const& expected) {
+        auto const skin = [](Uuid const& uuid) {
+            return std::string(reinterpret_cast<char const*>(uuid.data()), uuid.size()) + "skin";
+        };
+        auto payload = skin(source);
+        ASSERT_TRUE(backend.filterObservedPacket(protocol::PacketIds::PlayerSkin, payload));
+        EXPECT_EQ(payload, skin(expected));
+    };
+
+    runtime.localIdentity = {runtime.sessionId, 81, 91, first, "Live", true};
+    expectName("Live");
+    EXPECT_EQ(backend.currentLocalPlayerRuntimeId(), 91);
+    expectUnique(81, protocol::kRecordedPlayerUniqueId);
+    expectUuid(first, protocol::kSyntheticRecordedPlayerUuid);
+
+    runtime.localIdentity = {runtime.sessionId, std::nullopt, std::nullopt, first, "", true};
+    observeStartGame(backend, 1, 64, 2);
+    EXPECT_EQ(backend.currentLocalPlayerRuntimeId(), 7);
+    expectUnique(42, protocol::kRecordedPlayerUniqueId);
+    expectUuid(first, protocol::kSyntheticRecordedPlayerUuid);
+    backend.onIdleObservedPacket(protocol::PacketIds::PlayerList, buildPlayerListAddPayload(first, 42, "Handshake"));
+    runtime.localIdentity = {runtime.sessionId, 42, std::nullopt, std::nullopt, "", true};
+    expectName("Handshake");
+    expectUuid(first, protocol::kSyntheticRecordedPlayerUuid);
+
+    // A conflicting live identity must not inherit even the otherwise missing runtime ID.
+    runtime.localIdentity = {runtime.sessionId, 83, std::nullopt, second, "Verified", true};
+    expectName("Verified");
+    EXPECT_EQ(backend.currentLocalPlayerRuntimeId(), 0);
+    expectUnique(42, 42);
+    expectUuid(first, first);
+    expectUnique(83, protocol::kRecordedPlayerUniqueId);
+    expectUuid(second, protocol::kSyntheticRecordedPlayerUuid);
+
+    runtime.localIdentity.runtimeId = 93;
+    expectName("Verified");
+    EXPECT_EQ(backend.currentLocalPlayerRuntimeId(), 93);
+    ++runtime.sessionId; // The live snapshot still belongs to the previous world.
+    backend.onWorldSessionChanged(runtime.sessionId);
+    EXPECT_EQ(backend.currentLocalPlayerRuntimeId(), 0);
+    expectName("Player");
+    expectUnique(83, 83);
+    expectUuid(second, second);
+}
+
+TEST(GameRuntimeRecordingBackendTest, ComponentWiseFiniteLivePosePreservesValidComponentsAndSkipsIncomplete) {
+    ScopedFakePacketCodec const                  codec;
+    testing::fakes::FakePlatformHost             host;
+    testing::fakes::ScopedFakePlatformHost const scopedHost(host);
+    testing::fakes::FakeGameRuntime              runtime;
+    GameRuntimeRecordingBackend                  backend(runtime);
+    float const                                  nan = std::numeric_limits<float>::quiet_NaN();
+    backend.onIdleObservedPacket(protocol::PacketIds::StartGame, startGamePayload(nan, 64, 2, 12, nan));
+    auto const seeded = seedAndRead(backend);
+    expectDefaultSeed(seeded);
+    EXPECT_FLOAT_EQ(seeded.bundle.context.yaw, 0.0f);
+    EXPECT_FLOAT_EQ(seeded.bundle.context.pitch, 0.0f);
+
+    auto& pose = runtime.livePose;
+    pose       = {.x = 1, .y = 70, .z = 3, .valid = false, .hasPosition = true, .hasRotation = false};
+    ports::RecordingTickDelta incomplete;
+    backend.collectTickStateDelta(incomplete);
+    EXPECT_TRUE(incomplete.entityMoves.empty());
+    EXPECT_FALSE(incomplete.cameraSample.has_value());
+
+    auto const expectMove = [&](float x) {
+        ports::RecordingTickDelta delta;
+        backend.collectTickStateDelta(delta);
+        ASSERT_EQ(delta.entityMoves.size(), 1u);
+        auto const& move = delta.entityMoves.front();
+        EXPECT_FLOAT_EQ(move.x, x);
+        EXPECT_FLOAT_EQ(move.yaw, 35.0f);
+        EXPECT_FLOAT_EQ(move.pitch, -8.0f);
+        EXPECT_FALSE(move.onGround);
+    };
+    pose.valid = pose.hasRotation = pose.hasGrounded = true;
+    pose.onGround                                    = false;
+    pose.yaw                                         = 35;
+    pose.pitch                                       = -8;
+    expectMove(1);
+    pose.x     = 2;
+    pose.valid = pose.hasRotation = false;
+    pose.yaw = pose.pitch = 0;
+    expectMove(2);
+    pose.x     = 3;
+    pose.valid = pose.hasRotation = true;
+    pose.yaw                      = nan;
+    expectMove(3);
+}
+
+TEST(GameRuntimeRecordingBackendTest, FilterObservedPacketDropsBlobTerrainAndTracksFilteredSubChunks) {
+    ScopedFakePacketCodec const                  codec;
+    testing::fakes::FakePlatformHost             host;
+    testing::fakes::ScopedFakePlatformHost const scopedHost(host);
+    testing::fakes::FakeGameRuntime              runtime;
+    GameRuntimeRecordingBackend                  backend(runtime);
+    auto                                         blob    = fullChunkAt(0, "blob", true);
+    auto                                         failed  = subChunkAt(0, "", true);
+    auto                                         partial = subChunkAt(0, "valid", true);
+    EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::FullChunkData, blob));
+    EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::SubChunkPacket, failed));
+    ASSERT_TRUE(backend.filterObservedPacket(protocol::PacketIds::SubChunkPacket, partial));
+    EXPECT_EQ(partial, subChunkAt(0, "valid"));
+    auto const stats = backend.terrainStats();
+    EXPECT_EQ(stats.degradedBlobTerrainPackets, 1u);
+    EXPECT_EQ(stats.degradedInvalidTerrainPackets, 1u);
+    EXPECT_EQ(stats.filteredSubChunkPackets, 1u);
+    EXPECT_EQ(stats.droppedSubChunkEntries, 1u);
+
+    observeStartGame(backend, 1, 64, 2);
+    auto sensitive = ports::packetCodec().encodeRemoveActor(42);
+    EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::RemoveActor, sensitive, 1u));
+    ASSERT_TRUE(backend.filterObservedPacket(protocol::PacketIds::RemoveActor, sensitive, 0u));
+    EXPECT_EQ(sensitive, ports::packetCodec().encodeRemoveActor(protocol::kRecordedPlayerUniqueId));
 }
 
 TEST(GameRuntimeRecordingBackendTest, FiltersMovementCustomConfigAndRefreshesRotationPose) {

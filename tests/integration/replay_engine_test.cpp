@@ -241,6 +241,8 @@ public:
 
     RecordingBackendCapabilities caps{
         .packetCapture                  = true,
+        .packetCodec                    = true,
+        .clientTick                     = true,
         .passivePacketCache             = false,
         .requireInWorldToStart          = true,
         .supportsPersistentCrossVersion = true,

@@ -2,15 +2,18 @@
 
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/recording/ConfigurationPacketStore.h"
+#include "playback/core/recording/TerrainPacketFilter.h"
 #include "playback/ports/PacketCodec.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace playback::core::recording {
@@ -36,9 +39,11 @@ public:
     static constexpr std::size_t kMaxObservedPlayers   = 256u;
 
     void clear() noexcept;
+    void onWorldSessionChanged(uint64_t worldSessionId) noexcept;
     void setCurrentDimension(int32_t dimensionId) noexcept;
 
-    void observePacket(uint16_t packetId, std::string payload);
+    void
+    observePacket(uint16_t packetId, std::string payload, std::optional<uint32_t> serializationMode = std::nullopt);
 
     [[nodiscard]] ports::LocalPlayerRemapSpec buildLocalPlayerRemapSpec() const noexcept;
     [[nodiscard]] PassiveWorldSnapshot        collectSnapshot(
@@ -46,11 +51,13 @@ public:
                std::optional<int32_t>                     targetDimensionId = std::nullopt
            ) const;
 
-    [[nodiscard]] std::size_t configCount() const noexcept { return mConfigStore.size(); }
-    [[nodiscard]] std::size_t fullChunkCount() const noexcept { return mFullChunks.size(); }
-    [[nodiscard]] std::size_t subChunkCount() const noexcept { return mSubChunks.size(); }
-    [[nodiscard]] std::size_t chunkBytes() const noexcept { return mFullChunkBytes + mSubChunkBytes; }
-    [[nodiscard]] bool        hasSetTime() const noexcept { return mSetTimePacket.has_value(); }
+    [[nodiscard]] TerrainFilterStats const&      terrainStats() const noexcept { return mTerrainStats; }
+    [[nodiscard]] ConfigurationStoreStats const& configStats() const noexcept { return mConfigStore.stats(); }
+    [[nodiscard]] std::size_t                    configCount() const noexcept { return mConfigStore.size(); }
+    [[nodiscard]] std::size_t                    fullChunkCount() const noexcept { return mFullChunks.size(); }
+    [[nodiscard]] std::size_t                    subChunkCount() const noexcept { return mSubChunks.size(); }
+    [[nodiscard]] std::size_t                    chunkBytes() const noexcept { return mChunkBytes; }
+    [[nodiscard]] bool                           hasSetTime() const noexcept { return mSetTimePacket.has_value(); }
     [[nodiscard]] std::optional<ports::StartGameIdentity> const& startGameIdentity() const noexcept {
         return mStartGameIdentity;
     }
@@ -63,33 +70,44 @@ public:
     }
 
 private:
-    struct ChunkEntry {
-        uint64_t               hash{};
-        std::string            payload;
-        std::optional<int32_t> dimensionId;
+    static constexpr ConfigurationStorePolicy kConfigPolicy{kMaxConfigPackets};
+    using FullKey = std::tuple<uint64_t, std::optional<int32_t>, int32_t, int32_t>;
+    using SubKey  = std::tuple<uint64_t, std::optional<int32_t>, int32_t, int32_t, int32_t>;
+
+    struct PlayerPacket {
+        uint16_t                packetId;
+        std::string             payload;
+        std::optional<uint32_t> serializationMode;
     };
 
-    void observeConfigurationPacket(
-        uint16_t                packetId,
-        std::string             payload,
-        bool                    startsEpoch,
-        std::optional<uint16_t> supersedes,
-        bool                    keepsSequence,
-        bool                    protectFromEviction = false
-    );
+    struct ChunkEntry {
+        uint16_t                          packetId;
+        std::string                       payload;
+        std::optional<int32_t>            dimensionId;
+        std::optional<FullKey>            fullKey;
+        std::vector<ports::SubChunkCoord> coords;
+        std::size_t                       liveCoordCount{0};
+    };
 
+    void observeTerrain(uint16_t packetId, std::string payload);
+    void eraseChunk(uint64_t seqId);
+
+    uint64_t                                                   mEpoch{0};
+    uint64_t                                                   mWorldSessionId{0};
     ConfigurationPacketStore                                   mConfigStore;
     std::optional<core::format::SerializedPacket>              mSetTimePacket;
-    std::deque<ChunkEntry>                                     mFullChunks;
-    std::unordered_set<uint64_t>                               mFullChunkHashes;
-    std::size_t                                                mFullChunkBytes{0};
-    std::deque<ChunkEntry>                                     mSubChunks;
-    std::unordered_set<uint64_t>                               mSubChunkHashes;
-    std::size_t                                                mSubChunkBytes{0};
+    TerrainFilterStats                                         mTerrainStats;
+    uint64_t                                                   mNextSeqId{0};
+    std::map<uint64_t, ChunkEntry>                             mChunks;
+    std::set<uint64_t>                                         mFullChunks;
+    std::set<uint64_t>                                         mSubChunks;
+    std::map<FullKey, uint64_t>                                mFullSeqByCoord;
+    std::map<SubKey, uint64_t>                                 mLatestSeqByCoord;
+    std::size_t                                                mChunkBytes{0};
     std::optional<int32_t>                                     mTrackedDimensionId;
     std::optional<ports::StartGameIdentity>                    mStartGameIdentity;
-    std::deque<core::format::SerializedPacket>                 mPlayerListPackets;
-    std::deque<core::format::SerializedPacket>                 mPlayerSkinPackets;
+    std::deque<PlayerPacket>                                   mPlayerListPackets;
+    std::deque<PlayerPacket>                                   mPlayerSkinPackets;
     std::unordered_map<int64_t, ports::PlayerListEntrySummary> mObservedPlayersByUniqueId;
     std::optional<ports::PlayerListEntrySummary>               mLocalPlayerCandidate;
 };

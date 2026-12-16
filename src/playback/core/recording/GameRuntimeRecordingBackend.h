@@ -2,6 +2,7 @@
 
 #include "playback/core/recording/EntityMovementTracker.h"
 #include "playback/core/recording/PassiveWorldCache.h"
+#include "playback/core/recording/TerrainPacketFilter.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IRecordingBackend.h"
 #include "playback/ports/PacketCodec.h"
@@ -42,10 +43,25 @@ public:
     void setInboundPacketObserver(ports::IGameRuntime::InboundPacketObserver observer) override;
     void setPacketCaptureEnabled(bool enabled) override;
 
-    void               onIdleObservedPacket(uint16_t packetId, std::string payload) override;
-    [[nodiscard]] bool filterObservedPacket(uint16_t packetId, std::string& payload) override;
-    void               clearPassiveCache() override;
-    [[nodiscard]] bool hasPassiveCacheData() const noexcept override;
+    void onWorldSessionChanged(uint64_t worldSessionId) override;
+    void onIdleObservedPacket(
+        uint16_t                packetId,
+        std::string             payload,
+        std::optional<uint32_t> serializationMode = std::nullopt
+    ) override;
+    void onPausedObservedPacket(
+        uint16_t                packetId,
+        std::string             payload,
+        std::optional<uint32_t> serializationMode = std::nullopt
+    ) override;
+    [[nodiscard]] bool filterObservedPacket(
+        uint16_t                packetId,
+        std::string&            payload,
+        std::optional<uint32_t> serializationMode = std::nullopt
+    ) override;
+    [[nodiscard]] TerrainFilterStats terrainStats() const noexcept;
+    void                             clearPassiveCache() override;
+    [[nodiscard]] bool               hasPassiveCacheData() const noexcept override;
 
     [[nodiscard]] bool hasThumbnailProvider() const noexcept override;
     void               requestThumbnailCapture() override;
@@ -87,12 +103,14 @@ private:
         bool operator==(EmittedCameraState const&) const = default;
     };
 
-    [[nodiscard]] std::optional<int32_t> readLiveDimensionId() const noexcept;
-    void                                 refreshPassiveCacheNonEmptyLocked();
-    [[nodiscard]] ports::LocalPlayerRemapSpec buildLocalPlayerRemapSpecLocked() const noexcept;
-    void                                      refreshLocalSourceLocked() noexcept;
-    void seedLocalPlayerLocked(ports::LivePose const& livePose);
-    void fillSnapshotBundleLocked(ports::RecordingSnapshotBundle& out);
+    [[nodiscard]] std::optional<int32_t>      readLiveDimensionId() const noexcept;
+    void                                      refreshPassiveCacheNonEmptyLocked();
+    void                                      syncWorldSessionLocked(uint64_t sessionId);
+    void                                      resetLocalSourceLocked();
+    [[nodiscard]] ports::LocalPlayerRemapSpec buildLocalPlayerRemapSpecLocked();
+    void                                      refreshLocalSourceLocked();
+    void                                      seedLocalPlayerLocked(ports::LivePose const& livePose);
+    void                                      fillSnapshotBundleLocked(ports::RecordingSnapshotBundle& out);
 
     ports::IGameRuntime&  mRuntime;
     mutable std::mutex    mMutex;
@@ -100,10 +118,14 @@ private:
     ThumbnailRequestFn    mThumbnailRequestFn;
     std::function<bool()> mReplayModeFn;
 
-    PassiveWorldCache mPassiveCache;
-    std::atomic<bool> mPassiveCacheNonEmpty{false};
+    PassiveWorldCache  mPassiveCache;
+    TerrainFilterStats mTerrainStats{};
+    std::atomic<bool>  mPassiveCacheNonEmpty{false};
 
     EntityMovementTracker                  mEntityMovements;
+    uint64_t                               mLocalSourceWorldSessionId{0};
+    std::string                            mLocalSourceName;
+    bool                                   mHandshakeRejected{false};
     std::optional<int64_t>                 mLocalSourceUniqueId;
     std::optional<uint64_t>                mLocalSourceRuntimeId;
     std::optional<std::array<uint8_t, 16>> mLocalSourceUuid;

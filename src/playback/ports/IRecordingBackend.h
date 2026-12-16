@@ -11,12 +11,15 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace playback::ports {
 
 struct RecordingBackendCapabilities {
     bool packetCapture{false};
+    bool packetCodec{false};
+    bool clientTick{false};
     bool passivePacketCache{false};
     bool requireInWorldToStart{true};
     bool supportsPersistentCrossVersion{false};
@@ -117,13 +120,30 @@ public:
 
     // Optional packet-observation hooks. Defaults are safe no-ops so backends without a
     // passive cache ignore idle packets and pass every observed payload through unchanged.
-    virtual void onIdleObservedPacket(uint16_t packetId, std::string payload) {
+    virtual void onIdleObservedPacket(
+        uint16_t                packetId,
+        std::string             payload,
+        std::optional<uint32_t> serializationMode = std::nullopt
+    ) {
         (void)packetId;
         (void)payload;
+        (void)serializationMode;
     }
-    [[nodiscard]] virtual bool filterObservedPacket(uint16_t packetId, std::string& payload) {
+    virtual void onPausedObservedPacket(
+        uint16_t                packetId,
+        std::string             payload,
+        std::optional<uint32_t> serializationMode = std::nullopt
+    ) {
+        onIdleObservedPacket(packetId, std::move(payload), serializationMode);
+    }
+    [[nodiscard]] virtual bool filterObservedPacket(
+        uint16_t                packetId,
+        std::string&            payload,
+        std::optional<uint32_t> serializationMode = std::nullopt
+    ) {
         (void)packetId;
         (void)payload;
+        (void)serializationMode;
         return true;
     }
     virtual void               clearPassiveCache() {}
@@ -138,6 +158,7 @@ public:
     }
 
     // Lifecycle & snapshot/tick hooks
+    virtual void onWorldSessionChanged(uint64_t worldSessionId) { (void)worldSessionId; }
     virtual void onRecordingStarted(std::filesystem::path const& stagingDir) { (void)stagingDir; }
     virtual void onRecordingStopped() {}
     virtual void onRecordingAborted() {}
