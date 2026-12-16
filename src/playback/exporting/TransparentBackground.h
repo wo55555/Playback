@@ -3,6 +3,7 @@
 #include "ExportTypes.h"
 
 #include <cstdint>
+#include <optional>
 
 namespace playback::exporting {
 
@@ -50,6 +51,9 @@ transparentBackgroundBlock(TransparentBackgroundConditions const& conditions) no
 }
 
 // Live check against the current renderer and the last rendered view; for the export page and export start.
-[[nodiscard]] TransparentBackgroundBlock queryTransparentBackground(ExportSettings const& settings) noexcept;
+[[nodiscard]] TransparentBackgroundBlock queryTransparentBackground(
+    ExportSettings const& settings,
+    std::optional<bool>   rendererSupportedOverride = std::nullopt
+) noexcept;
 
 } // namespace playback::exporting

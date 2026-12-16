@@ -37,6 +37,10 @@ using ports::MinimalAddPlayerSpec;
 class CountingReplayBackend final : public ports::IReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
+    void                                           setUsingPersistentChunks(bool) override {}
+    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
+        return ports::ServerResourcePackStatus::None;
+    }
 
     [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override { return true; }
     void               leaveReplayWorld() override {}

@@ -22,6 +22,8 @@ bool hookCameraRender(bool enable) {
 
 bool isCameraRenderInstalled() { return platform::android::AndroidGameRuntime::instance().isCameraRenderInstalled(); }
 
+bool isCameraRenderHooked() noexcept { return false; }
+
 std::optional<keyframe::CameraRenderState> currentRendererCameraState() {
     if (auto state = platform::android::AndroidGameRuntime::instance().currentRendererCameraState()) {
         return state;
@@ -44,9 +46,9 @@ bool hookSeekFreeze(bool enable) {
     return platform::android::AndroidGameRuntime::instance().setSeekFreezeEnabled(enable);
 }
 
-bool isSeekDisplayFrozen() noexcept {
-    return platform::android::AndroidGameRuntime::instance().isSeekDisplayFrozen();
-}
+bool isSeekDisplayFrozen() noexcept { return platform::android::AndroidGameRuntime::instance().isSeekDisplayFrozen(); }
+
+bool isSeekFreezeHooked() noexcept { return platform::android::AndroidGameRuntime::instance().isSeekFreezeHooked(); }
 
 } // namespace playback::editor::graphics
 
@@ -135,6 +137,8 @@ bool areReplayParticlesHidden() noexcept {
     return platform::android::AndroidGameRuntime::instance().areReplayParticlesHidden();
 }
 
+bool isReplayParticleHideHooked() noexcept { return false; }
+
 // --- ReplayHudVisibility.h ---
 
 void hookReplayHudVisibility(bool enable) {
@@ -142,22 +146,6 @@ void hookReplayHudVisibility(bool enable) {
 }
 
 // --- ReplayWorldEnvHooks.h ---
-
-namespace {
-
-bool androidIsReplaySolidSkyRendererSupported() noexcept {
-    return areReplaySolidSkyHooksReady() && platform::android::AndroidGameRuntime::instance().isSolidSkyHooked();
-}
-
-struct SolidSkySupportProbeRegistrar {
-    SolidSkySupportProbeRegistrar() noexcept {
-        setReplaySolidSkySupportProbe(&androidIsReplaySolidSkyRendererSupported);
-    }
-};
-
-SolidSkySupportProbeRegistrar const gSolidSkySupportProbeRegistrar{};
-
-} // namespace
 
 bool hookReplayWorldEnv(bool enable) {
     if (!enable) {

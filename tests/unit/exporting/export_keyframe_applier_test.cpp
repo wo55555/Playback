@@ -17,6 +17,10 @@ namespace {
 
 class FakeReplaySession final : public ports::IReplaySession {
 public:
+    [[nodiscard]] ports::ReplaySessionCapabilities capabilities() const noexcept override { return {}; }
+    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
+        return ports::ServerResourcePackStatus::None;
+    }
     [[nodiscard]] bool                  start(std::filesystem::path const&) override { return false; }
     void                                requestStop() override {}
     [[nodiscard]] bool                  isActive() const noexcept override { return active; }

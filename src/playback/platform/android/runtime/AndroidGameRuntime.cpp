@@ -2142,12 +2142,19 @@ AndroidGameAnchors const& AndroidGameRuntime::anchors() const noexcept { return 
 bool AndroidGameRuntime::isInWorld() const noexcept { return mInWorld.load(std::memory_order_acquire); }
 
 bool AndroidGameRuntime::canLaunchReplayWorld() const noexcept {
-    return mHasWorldLaunchHooks.load(std::memory_order_acquire)
+    return !mStopping.load(std::memory_order_acquire) && mUpdateHooked.load(std::memory_order_acquire)
+        && mHasWorldLaunchHooks.load(std::memory_order_acquire)
         && isSanePtr(mClientInstance.load(std::memory_order_acquire))
         && isSanePtr(mScreenModel.load(std::memory_order_acquire));
 }
 
 bool AndroidGameRuntime::isInServer() const noexcept { return mInServer.load(std::memory_order_acquire); }
+
+bool AndroidGameRuntime::canChangeDimension() const noexcept {
+    return !mStopping.load(std::memory_order_acquire) && mDetourAnchors.hasDimensionTeleportHooks()
+        && mServerSubTickHooked.load(std::memory_order_acquire) && mDetourAnchors.hasDimensionAckHooks()
+        && mLoopbackSendHooked.load(std::memory_order_acquire);
+}
 
 bool AndroidGameRuntime::isLeaveGameDone() const noexcept { return mIsLeaveGameDone.load(std::memory_order_acquire); }
 

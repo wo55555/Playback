@@ -44,7 +44,7 @@
 #include "playback/visuals/ReplayHudHooks.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplaySubjectHideHooks.h"
-#include "playback/visuals/ReplayWorldEnvHooks.h"
+#include "playback/visuals/ReplayWorldEnvState.h"
 
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/client/ClientCancelJoinLevelEvent.h"
@@ -165,6 +165,8 @@ PlaybackApp::PlaybackApp(Playback& owner, platform::PlatformBundle platformBundl
 PlaybackApp::~PlaybackApp() {
     if (mShutDown) return;
 
+    visuals::setReplaySolidSkySupportProbe(nullptr);
+
     editor::bindEditorApp(nullptr, nullptr, nullptr, nullptr, nullptr);
 
     // CRITICAL Windows exit-safety:
@@ -240,7 +242,10 @@ bool PlaybackApp::hook() {
     }
     screen::hookRecordControls(true);
     visuals::hookReplayHudVisibility(true);
-    if (!visuals::hookReplayWorldEnv(true)) {
+    if (visuals::hookReplayWorldEnv(true)) {
+        visuals::setReplaySolidSkySupportProbe(&visuals::isPcSolidSkyRendererSupported);
+    } else {
+        visuals::setReplaySolidSkySupportProbe(nullptr);
         ports::logWarn("Unable to install replay world environment hooks");
     }
 
@@ -394,6 +399,7 @@ bool PlaybackApp::unhook() {
     if (!editor::graphics::hookSeekFreeze(false)) {
         ports::logWarn("Unable to remove the seek freeze hook during shutdown");
     }
+    visuals::setReplaySolidSkySupportProbe(nullptr);
     visuals::hookReplayWorldEnv(false);
     visuals::hookReplayHudVisibility(false);
     screen::hookRecordControls(false);

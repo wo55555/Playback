@@ -10,7 +10,8 @@ class Path;
 
 namespace playback::audio {
 
-bool hookMemorySounds(bool enable);
+bool               hookMemorySounds(bool enable);
+[[nodiscard]] bool isMemorySoundHooked() noexcept;
 
 uint64_t playMemorySound(
     SoundEngine&        soundEngine,

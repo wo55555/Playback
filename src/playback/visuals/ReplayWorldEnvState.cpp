@@ -8,22 +8,12 @@
 
 namespace playback::visuals {
 
-namespace {
-
-bool pcIsReplaySolidSkyRendererSupported() noexcept {
+bool isPcSolidSkyRendererSupported() noexcept {
     if (!areReplaySolidSkyHooksReady()) return false;
     auto client = game::clientInstance();
-    if (!client) return true;
+    if (!client) return false;
     return game::compat::isSolidSkyRendererSupported(*client);
 }
-
-struct SolidSkySupportProbeRegistrar {
-    SolidSkySupportProbeRegistrar() noexcept { setReplaySolidSkySupportProbe(&pcIsReplaySolidSkyRendererSupported); }
-};
-
-SolidSkySupportProbeRegistrar const gSolidSkySupportProbeRegistrar{};
-
-} // namespace
 
 void pinWeatherLevels(Weather& weather, ReplayWeatherMode mode) noexcept {
     auto const  levels            = core::replay::resolveWeatherOverride(mode);

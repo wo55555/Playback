@@ -44,6 +44,8 @@ namespace playback::visuals {
 
 namespace {
 
+std::atomic_bool gParticleHooksInstalled{};
+
 struct VisibilityState {
     EntityVisibilitySnapshot snapshot;
     bool                     filtersActors{};
@@ -396,10 +398,7 @@ concept HasParticleSystemRender = requires {
     requires kIsVoidFnPtr<decltype(&SystemEngineT::render)>;
 };
 
-template <
-    typename DispatcherT   = ::ActorRenderDispatcher,
-    typename EngineT       = ::ParticleEngine,
-    typename SystemEngineT = ::ParticleSystemEngine>
+template <typename DispatcherT = ::ActorRenderDispatcher>
 game::HookGroup buildEntityVisibilityHooks() {
     std::vector<game::HookSlot> slots;
     if constexpr (kHasRenderBasic<DispatcherT>) {
@@ -443,6 +442,12 @@ game::HookGroup buildEntityVisibilityHooks() {
             )
         );
     }
+    return game::HookGroup{std::move(slots)};
+}
+
+template <typename EngineT = ::ParticleEngine, typename SystemEngineT = ::ParticleSystemEngine>
+game::HookGroup buildParticleHooks() {
+    std::vector<game::HookSlot> slots;
     if constexpr (HasParticleLayerRender<EngineT>) {
         using Hook = ParticleSkipHook<EngineT, decltype(&EngineT::render), ParticleLayerRenderTag<EngineT>>;
         slots.push_back(game::makeHookSlot<Hook>("ParticleEngine::render"));
@@ -463,16 +468,23 @@ game::HookGroup buildEntityVisibilityHooks() {
 } // namespace
 
 void hookReplayEntityVisibility(bool enable) {
-    static game::HookGroup hooks = buildEntityVisibilityHooks();
+    static game::HookGroup hooks     = buildEntityVisibilityHooks();
+    static game::HookGroup particles = buildParticleHooks();
     if (enable) {
         if (!hooks.installAll("Replay entity visibility")) {
             ports::logWarn("Replay entity visibility hooks incomplete");
         }
+        particles.installAll("Replay particle visibility");
+        gParticleHooksInstalled.store(particles.allInstalled(), std::memory_order_release);
         return;
     }
     clearEntityVisibility();
+    gParticleHooksInstalled.store(false, std::memory_order_release);
+    particles.uninstall();
     hooks.uninstall();
 }
+
+bool isReplayParticleHideHooked() noexcept { return gParticleHooksInstalled.load(std::memory_order_acquire); }
 
 void setEntityVisibility(EntityVisibilitySnapshot snapshot) {
     bool const filtersActors = core::replay::filtersAnyActor(snapshot);

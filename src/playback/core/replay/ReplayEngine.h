@@ -38,6 +38,9 @@ public:
     explicit ReplayEngine(ports::IGameRuntime& runtime);
     ~ReplayEngine() override;
 
+    [[nodiscard]] ports::ReplaySessionCapabilities capabilities() const noexcept override;
+    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override;
+
     ReplayEngine(ReplayEngine const&)            = delete;
     ReplayEngine& operator=(ReplayEngine const&) = delete;
     ReplayEngine(ReplayEngine&&)                 = delete;

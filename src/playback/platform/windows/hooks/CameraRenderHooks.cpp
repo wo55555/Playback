@@ -1059,7 +1059,9 @@ bool hookCameraRender(bool enable) {
     return true;
 }
 
-bool isCameraRenderInstalled() { return gInstalled.load(std::memory_order_acquire); }
+bool isCameraRenderHooked() noexcept { return gInstalled.load(std::memory_order_acquire); }
+
+bool isCameraRenderInstalled() { return isCameraRenderHooked(); }
 
 std::optional<keyframe::CameraRenderState> currentRendererCameraState() {
     std::scoped_lock lock(gRendererCameraMutex);

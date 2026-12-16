@@ -13,6 +13,10 @@ namespace {
 
 class MinimalReplaySession final : public playback::ports::IReplaySession {
 public:
+    [[nodiscard]] playback::ports::ReplaySessionCapabilities capabilities() const noexcept override { return {}; }
+    [[nodiscard]] playback::ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
+        return playback::ports::ServerResourcePackStatus::None;
+    }
     [[nodiscard]] bool                  start(std::filesystem::path const&) override { return false; }
     void                                requestStop() override {}
     [[nodiscard]] bool                  isActive() const noexcept override { return false; }

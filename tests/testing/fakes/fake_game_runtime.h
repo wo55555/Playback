@@ -245,7 +245,11 @@ public:
         ++subChunkRequestsCount;
     }
 
-    ports::RuntimeCapabilities              caps;
+    ports::RuntimeCapabilities caps{
+        .packetCodec     = true,
+        .dimensionChange = true,
+        .solidSky        = true,
+    };
     bool                                    inWorld{false};
     bool                                    inServer{false};
     bool                                    leaveWorldDone{true};

@@ -57,6 +57,7 @@
 #include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
+#include "playback/visuals/ReplayWorldEnvState.h"
 
 #include "imgui.h"
 
@@ -402,6 +403,9 @@ private:
         bool const exportAudioOk = fmodHooksOk && audio::exportcap::install();
         mHost->setGameAudioCaptureSupported(exportAudioOk);
         if (runtimeOk) {
+            visuals::setReplaySolidSkySupportProbe([]() noexcept {
+                return visuals::areReplaySolidSkyHooksReady() && AndroidGameRuntime::instance().isSolidSkyHooked();
+            });
             visuals::hookReplayWorldEnv(true);
             visuals::hookReplayEntityVisibility(true);
         }
@@ -928,6 +932,7 @@ public:
         AndroidEglOverlay::instance().uninstallHook();
         AndroidInputBridge::instance().uninstall();
         visuals::hookReplayEntityVisibility(false);
+        visuals::setReplaySolidSkySupportProbe(nullptr);
         visuals::hookReplayWorldEnv(false);
         AndroidGameRuntime::instance().shutdown();
         AndroidGameRuntime::instance().waitForActiveDetours(1000);

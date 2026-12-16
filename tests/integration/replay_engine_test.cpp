@@ -322,6 +322,10 @@ public:
     };
 
     [[nodiscard]] ReplayBackendCapabilities capabilities() const noexcept override { return caps; }
+    void setUsingPersistentChunks(bool enabled) override { usingPersistentChunks = enabled; }
+    [[nodiscard]] ports::ServerResourcePackStatus serverResourcePackStatus() const noexcept override {
+        return ports::ServerResourcePackStatus::None;
+    }
 
     [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const& spec, std::string* error) override {
         (void)error;
@@ -456,6 +460,7 @@ public:
     };
 
     ReplayWorldState               worldStateValue{};
+    bool                           usingPersistentChunks{false};
     std::optional<ReplayWorldSpec> lastWorldSpec;
     int                            enterWorldCalls{0};
     int                            leaveWorldCalls{0};

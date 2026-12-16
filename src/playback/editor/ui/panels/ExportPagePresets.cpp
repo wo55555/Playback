@@ -36,6 +36,7 @@ namespace ex = playback::exporting;
 namespace export_page_detail {
 
 bool supportsVideoExport() noexcept;
+bool supportsSolidSky() noexcept;
 
 std::vector<ex::ExportPreset> pngSequenceBuiltInPresets() {
     auto const makePngPreset = [](std::string id, std::string nameKey, uint32_t width, uint32_t height, int64_t fps) {
@@ -160,7 +161,12 @@ void ExportPage::selectPreset(ex::ExportPreset const& preset) {
     if (!traits.supportsGameAudioCapture) {
         copy.audio = false;
     }
-    auto changes = ex::selectExportPreset(mState, copy, mCaps, ex::queryTransparentBackground(mState.settings));
+    auto changes = ex::selectExportPreset(
+        mState,
+        copy,
+        mCaps,
+        ex::queryTransparentBackground(mState.settings, export_page_detail::supportsSolidSky())
+    );
     if (!traits.supportsExternalAudio) {
         mState.settings.externalAudio = false;
     }

@@ -21,6 +21,22 @@ struct EditorStateExt;
 
 namespace playback::ports {
 
+enum class ServerResourcePackStatus : uint8_t { None, Skipped, Loaded, Failed, Unavailable };
+
+struct ReplaySessionCapabilities {
+    bool supportsLiveWorld{false};
+    bool supportsSeekFreeze{false};
+    bool supportsDimensionChange{false};
+    bool supportsPersistentChunks{false};
+    bool supportsResourcePacks{false};
+    bool supportsMemoryAudio{false};
+    bool supportsScreenPreview{false};
+    bool supportsBlockRaycast{false};
+    bool supportsCameraRoll{false};
+    bool supportsHideParticles{false};
+    bool supportsSolidSky{false};
+};
+
 // Mirrors the replay export-tick machine. Unavailable: no export timeline. Waiting: world or reader not settled.
 // Ready: the requested tick is applied. Invalid: the tick is outside the active timeline. Failed: replay aborted.
 enum class ReplayExportTickState : uint8_t { Unavailable, Waiting, Ready, Invalid, Failed };
@@ -81,6 +97,9 @@ class IReplaySession {
 public:
     virtual ~IReplaySession() = default;
 
+    [[nodiscard]] virtual ReplaySessionCapabilities capabilities() const noexcept             = 0;
+    [[nodiscard]] virtual ServerResourcePackStatus  serverResourcePackStatus() const noexcept = 0;
+
     // Lifecycle
     [[nodiscard]] virtual bool start(std::filesystem::path const& filePath) = 0;
     virtual void               requestStop()                                = 0;
@@ -129,10 +148,10 @@ public:
     }
     // Republishes the session snapshot other mods read. Default is a no-op until a platform adapter owns one.
     virtual void                                            publishCompatSnapshot() const {}
-    [[nodiscard]] virtual std::optional<CapturedCameraPose> captureClientCamera() const                       = 0;
-    [[nodiscard]] virtual OrbitCameraSnapshot               thirdPersonOrbitSnapshot() const                  = 0;
-    [[nodiscard]] virtual std::string                       userReplaySubjectChoice() const                   = 0;
-    virtual void                                            setReplaySubjectChoice(std::string choice)        = 0;
+    [[nodiscard]] virtual std::optional<CapturedCameraPose> captureClientCamera() const                = 0;
+    [[nodiscard]] virtual OrbitCameraSnapshot               thirdPersonOrbitSnapshot() const           = 0;
+    [[nodiscard]] virtual std::string                       userReplaySubjectChoice() const            = 0;
+    virtual void                                            setReplaySubjectChoice(std::string choice) = 0;
     [[nodiscard]] virtual std::optional<int64_t>            resolveReplaySubjectRawId(std::string const& choice) const {
         (void)choice;
         return std::nullopt;

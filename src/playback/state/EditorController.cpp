@@ -1,4 +1,4 @@
-﻿#include "EditorController.h"
+#include "EditorController.h"
 
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/replay/ReplaySampleTime.h"
@@ -189,8 +189,8 @@ void EditorController::reset() {
     mActiveReplayPath.clear();
     mProjectFile.clear();
     mProjectError.clear();
-    mLastHistoryEvent               = {};
-    mEditorReadyLatched             = false;
+    mLastHistoryEvent   = {};
+    mEditorReadyLatched = false;
     mCachedSubjectChoice.clear();
     mCachedSubjectLabel.clear();
     mResumePlaybackAfterSeek        = false;
@@ -242,7 +242,7 @@ void EditorController::ensureProject(int totalTicks, std::string_view replayPath
     mProjectTotalTicks = totalTicks;
     loadProjectForReplay(replayPath);
     mCommandStack.markSaved();
-    mLastAutosave  = std::chrono::steady_clock::now();
+    mLastAutosave = std::chrono::steady_clock::now();
     publishCameraTimeline();
 }
 
@@ -285,8 +285,8 @@ bool EditorController::saveProject(std::filesystem::path const& path) {
     mProjectFile = path;
     mProjectError.clear();
     mCommandStack.markSaved();
-    mLastAutosave  = std::chrono::steady_clock::now();
-    mLastSavedAt   = std::chrono::system_clock::now();
+    mLastAutosave = std::chrono::steady_clock::now();
+    mLastSavedAt  = std::chrono::system_clock::now();
     ports::logDebug("Saved editor project {}", pathToUtf8(path));
     return true;
 }
@@ -485,10 +485,10 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                     static_cast<float>(freeCam->y),
                     static_cast<float>(freeCam->z),
                 };
-                key.yaw      = freeCam->yaw;
-                key.pitch    = freeCam->pitch;
-                key.roll     = freeCam->roll;
-                key.fov      = freeCam->fov;
+                key.yaw   = freeCam->yaw;
+                key.pitch = freeCam->pitch;
+                key.roll  = freeCam->roll;
+                key.fov   = freeCam->fov;
             }
             if (freeCam && subjectEye) {
                 auto const params = keyframe::captureCustomThirdPersonFromFreeCamera(
@@ -501,7 +501,7 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                 key.thirdPersonYaw      = params.yaw;
                 key.thirdPersonPitch    = params.pitch;
                 if (std::abs(params.roll) > 1e-3f) key.thirdPersonRoll = params.roll;
-                key.thirdPersonFov      = params.fov;
+                key.thirdPersonFov = params.fov;
             }
             ports::logDebug("Captured custom third-person keyframe (camera={}, tick={})", action.id, action.tick);
             mCommandStack.push(
@@ -691,18 +691,17 @@ void EditorController::applyEditorAction(EditorAction const& action) {
             if (auto const keyIt = camIt->keysByTick.find(std::clamp(action.tick, 0, mProject.totalTicks));
                 keyIt != camIt->keysByTick.end()) {
                 auto const& existing = keyIt->second;
-                if (existing.mode == state::editing::model::CameraKeyframeMode::ThirdPerson && existing.thirdPersonCustom
-                    && settings.thirdPersonCustom
+                if (existing.mode == state::editing::model::CameraKeyframeMode::ThirdPerson
+                    && existing.thirdPersonCustom && settings.thirdPersonCustom
                     && settings.thirdPersonFollowRotation != existing.thirdPersonFollowRotation) {
-                    bool const onlyFollowRotationToggled =
-                        settings.thirdPersonDistance == existing.thirdPersonDistance
-                        && settings.thirdPersonYaw == existing.thirdPersonYaw
-                        && settings.thirdPersonPitch == existing.thirdPersonPitch
-                        && settings.thirdPersonRoll == existing.thirdPersonRoll
-                        && settings.thirdPersonFov == existing.thirdPersonFov
-                        && settings.thirdPersonOffset.x == existing.thirdPersonOffset.x
-                        && settings.thirdPersonOffset.y == existing.thirdPersonOffset.y
-                        && settings.thirdPersonOffset.z == existing.thirdPersonOffset.z;
+                    bool const onlyFollowRotationToggled = settings.thirdPersonDistance == existing.thirdPersonDistance
+                                                        && settings.thirdPersonYaw == existing.thirdPersonYaw
+                                                        && settings.thirdPersonPitch == existing.thirdPersonPitch
+                                                        && settings.thirdPersonRoll == existing.thirdPersonRoll
+                                                        && settings.thirdPersonFov == existing.thirdPersonFov
+                                                        && settings.thirdPersonOffset.x == existing.thirdPersonOffset.x
+                                                        && settings.thirdPersonOffset.y == existing.thirdPersonOffset.y
+                                                        && settings.thirdPersonOffset.z == existing.thirdPersonOffset.z;
                     if (action.value || onlyFollowRotationToggled) {
                         auto const sampleTime =
                             mSession.getEntityRenderSampleTime().value_or(mSession.getCameraRenderSampleTime().value_or(
@@ -750,8 +749,9 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         );
         break;
     case EditorActionType::SetKeyframesLookAt: {
-        std::optional<float> const offsetY =
-            (action.secondaryTick == 0 && std::isfinite(action.speed)) ? std::optional<float>{action.speed} : std::nullopt;
+        std::optional<float> const offsetY = (action.secondaryTick == 0 && std::isfinite(action.speed))
+                                               ? std::optional<float>{action.speed}
+                                               : std::nullopt;
         mCommandStack.push(
             CommandFactory::createSetKeyframesLookAt(action.keyframeRefs, action.value, action.secondaryId, offsetY),
             mProject
@@ -773,10 +773,10 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                 static_cast<float>(freeCam->y),
                 static_cast<float>(freeCam->z),
             };
-            updated.yaw      = freeCam->yaw;
-            updated.pitch    = freeCam->pitch;
+            updated.yaw   = freeCam->yaw;
+            updated.pitch = freeCam->pitch;
             if (std::abs(freeCam->roll) > 1e-3f) updated.roll = freeCam->roll;
-            updated.fov      = freeCam->fov;
+            updated.fov = freeCam->fov;
             mCommandStack.push(
                 CommandFactory::createUpdateCameraKeyframePose(action.id, action.tick, std::move(updated)),
                 mProject
@@ -797,9 +797,9 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                         static_cast<float>(freeCam->y),
                         static_cast<float>(freeCam->z),
                     };
-                    updated.yaw      = freeCam->yaw;
-                    updated.pitch    = freeCam->pitch;
-                    updated.fov      = freeCam->fov;
+                    updated.yaw   = freeCam->yaw;
+                    updated.pitch = freeCam->pitch;
+                    updated.fov   = freeCam->fov;
                 }
                 mCommandStack.push(
                     CommandFactory::createUpdateCameraKeyframePose(action.id, action.tick, std::move(updated)),
@@ -1347,9 +1347,9 @@ void EditorController::publishState(bool hudVisible) {
         mCachedSubjectLabel  = liveSubjectLabel;
     }
     state.replaySubjectLabel = mCachedSubjectChoice == state.replaySubjectChoice ? mCachedSubjectLabel : std::string{};
-    state.playbackSpeed = mSession.getPlaybackSpeed();
-    state.currentTick   = std::max(0, mSession.getCurrentTick());
-    state.totalTicks    = std::max(0, mSession.getTotalTicks());
+    state.playbackSpeed      = mSession.getPlaybackSpeed();
+    state.currentTick        = std::max(0, mSession.getCurrentTick());
+    state.totalTicks         = std::max(0, mSession.getTotalTicks());
     if (state.editorVisible != mEditorVisibleLogged) {
         mEditorVisibleLogged = state.editorVisible;
         ports::logDebug(
@@ -1377,6 +1377,7 @@ void EditorController::publishState(bool hudVisible) {
     mProject.playbackSpeed                      = state.playbackSpeed;
     state.replayHasServerResourcePacks          = mSession.replayHasServerResourcePacks();
     state.loadedWithServerResourcePacksDisabled = mSession.loadedWithServerResourcePacksDisabled();
+    state.serverResourcePackStatus              = mSession.serverResourcePackStatus();
     state.disableServerResourcePacks            = ports::platformHost().config().replay.disableServerResourcePacks;
     if (sessionActive) {
         state.recordedGameVersion = mSession.recordedGameVersion();
@@ -1412,8 +1413,8 @@ void EditorController::publishState(bool hudVisible) {
         // Exports apply their own scene's visibility, and a reload may renumber actors: resolve again afterwards.
         mSession.invalidateEntityVisibility();
     }
-    state.project                    = std::make_shared<state::editing::model::EditorStateExt>(mProject);
-    state.cameraTimeline             = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview);
+    state.project        = std::make_shared<state::editing::model::EditorStateExt>(mProject);
+    state.cameraTimeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Preview);
     state.activeCameraId =
         keyframe::resolveActiveCameraId(state.followingRecordedPlayer, state.cameraTimeline.get(), state.currentTick);
     if (state.cameraTimeline) {
@@ -1429,18 +1430,18 @@ void EditorController::publishState(bool hudVisible) {
         }
     }
     state.previewFreeView               = mPreviewFreeView;
-    state.canUndo                    = mCommandStack.canUndo();
-    state.canRedo                    = mCommandStack.canRedo();
-    state.undoCount                  = mCommandStack.undoCount();
-    state.redoCount                  = mCommandStack.redoCount();
-    state.undoLabel                  = mCommandStack.undoLabel();
-    state.redoLabel                  = mCommandStack.redoLabel();
-    state.undoHistory                = mCommandStack.recentUndoLabels(20);
-    state.redoHistory                = mCommandStack.recentRedoLabels(20);
-    state.historyEvent               = mLastHistoryEvent;
-    state.persistence.dirty          = state.editorVisible && isProjectDirty();
-    state.persistence.projectFile    = mProjectFile.empty() ? std::string{} : mProjectFile.filename().string();
-    state.persistence.error          = mProjectError;
+    state.canUndo                       = mCommandStack.canUndo();
+    state.canRedo                       = mCommandStack.canRedo();
+    state.undoCount                     = mCommandStack.undoCount();
+    state.redoCount                     = mCommandStack.redoCount();
+    state.undoLabel                     = mCommandStack.undoLabel();
+    state.redoLabel                     = mCommandStack.redoLabel();
+    state.undoHistory                   = mCommandStack.recentUndoLabels(20);
+    state.redoHistory                   = mCommandStack.recentRedoLabels(20);
+    state.historyEvent                  = mLastHistoryEvent;
+    state.persistence.dirty             = state.editorVisible && isProjectDirty();
+    state.persistence.projectFile       = mProjectFile.empty() ? std::string{} : mProjectFile.filename().string();
+    state.persistence.error             = mProjectError;
     state.persistence.savedAt           = mLastSavedAt;
     state.persistence.autosaveInSeconds = -1;
     if (state.persistence.dirty && !mProjectFile.empty()) {
@@ -1448,9 +1449,10 @@ void EditorController::publishState(bool hudVisible) {
         state.persistence.autosaveInSeconds =
             std::max(0, static_cast<int>(std::chrono::ceil<std::chrono::seconds>(left).count()));
     }
-    state.capabilities.cameraEditing = state.editorVisible;
-    state.capabilities.videoEditing  = state.editorVisible;
-    state.capabilities.videoExport   = state.editorVisible && mSession.isExportAvailable();
+    static_cast<ports::ReplaySessionCapabilities&>(state.capabilities) = mSession.capabilities();
+    state.capabilities.cameraEditing                                   = state.editorVisible;
+    state.capabilities.videoEditing                                    = state.editorVisible;
+    state.capabilities.videoExport = state.editorVisible && mSession.isExportAvailable();
     state.capabilities.ffmpegVideoExport =
         state.capabilities.videoExport && mSession.isExportFormatAvailable(exporting::ExportFormat::Mp4Video);
     state.exportStatus = currentExportStatus;
@@ -1462,10 +1464,10 @@ void EditorController::publishState(bool hudVisible) {
         state.exportStatus.batchTotal = mExportBatchTotal;
         state.exportStatus.batchLabel = mExportBatchLabel;
     }
-    state.browser.visible   = mBrowserVisible;
-    state.browser.operation = mBrowserOperation;
-    state.browser.error     = mBrowserError;
-    state.browser.snapshot  = mBrowserSnapshot;
+    state.browser.visible       = mBrowserVisible;
+    state.browser.operation     = mBrowserOperation;
+    state.browser.error         = mBrowserError;
+    state.browser.snapshot      = mBrowserSnapshot;
     state.activeReplayWorldName = activeReplayWorldName();
     mContext.publish(std::move(state));
 }
@@ -1692,9 +1694,9 @@ void EditorController::tick(bool hudVisible) {
                 } else {
                     mResumePlaybackAfterSeek = false;
                     mPreExportTick.reset();
-                    mPreviewFreeView         = false;
-                    mActiveReplayPath        = replayPreferenceKey(replay->path);
-                    mBrowserVisible          = false;
+                    mPreviewFreeView  = false;
+                    mActiveReplayPath = replayPreferenceKey(replay->path);
+                    mBrowserVisible   = false;
                     mBrowserError.clear();
                 }
             });
@@ -1851,8 +1853,8 @@ void EditorController::tick(bool hudVisible) {
             loaded.totalTicks          = mProject.totalTicks;
             state::editing::ClipOps::ensureDefaultScene(loaded);
             state::editing::ClipOps::syncTotalTicks(loaded, loadedTotalTicks);
-            mProject                     = std::move(loaded);
-            mProjectFile                 = target;
+            mProject     = std::move(loaded);
+            mProjectFile = target;
             mProjectError.clear();
             mCommandStack.clear();
             mCommandStack.markSaved();

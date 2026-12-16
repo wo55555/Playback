@@ -125,6 +125,18 @@ WindowsReplaySessionAdapter::~WindowsReplaySessionAdapter() {
     mBackend.reset();
 }
 
+ports::ReplaySessionCapabilities WindowsReplaySessionAdapter::capabilities() const noexcept {
+    return mEngine->capabilities();
+}
+
+ports::ServerResourcePackStatus WindowsReplaySessionAdapter::serverResourcePackStatus() const noexcept {
+    auto const backendStatus = mBackend->serverResourcePackStatus();
+    if (backendStatus != ports::ServerResourcePackStatus::None) {
+        return backendStatus;
+    }
+    return mEngine->serverResourcePackStatus();
+}
+
 bool WindowsReplaySessionAdapter::start(std::filesystem::path const& filePath) { return mEngine->start(filePath); }
 
 void WindowsReplaySessionAdapter::requestStop() { mEngine->requestStop(); }

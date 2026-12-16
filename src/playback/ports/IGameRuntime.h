@@ -126,6 +126,9 @@ struct RuntimeCapabilities {
     bool persistentItems{false};
     bool cameraRoll{false};
     bool hideParticles{false};
+    bool packetCodec{false};
+    bool dimensionChange{false};
+    bool solidSky{false};
 };
 
 struct RuntimeMemorySoundRequest {

@@ -4,6 +4,7 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/replay/GameRuntimeReplayBackend.h"
+#include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayEngine.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
@@ -124,10 +125,11 @@ class RecordingWorldEnvRuntime final : public ports::IGameRuntime {
 public:
     std::vector<std::filesystem::path> mountedReplayFiles;
     int                                unmountCalls{0};
+    bool                               mountReplayResourcePacksResult{true};
 
     bool mountReplayResourcePacks(std::filesystem::path const& replayFile) override {
         mountedReplayFiles.push_back(replayFile);
-        return true;
+        return mountReplayResourcePacksResult;
     }
     void unmountReplayResourcePacks() override { ++unmountCalls; }
 
@@ -619,6 +621,8 @@ TEST(GameRuntimeReplaySupportTest, SeekDrainSurvivesBulkAndSnapshotUntilDispatch
     EXPECT_FALSE(backend.isSeekDrainPending());
     h.runtime.caps.seekFreeze = false;
     backend.setBulkSeekMode(true);
+    EXPECT_TRUE(backend.isSeekDrainPending());
+    backend.clearPendingDispatches();
     EXPECT_FALSE(backend.isSeekDrainPending());
 }
 
@@ -1010,15 +1014,20 @@ void joinWorldEnvReplay(
 }
 
 TEST(GameRuntimeReplaySupportTest, ReloadReplayResourcePacksMountsAndUnmountsViaRuntime) {
-    RecordingWorldEnvRuntime               runtime;
+    fakes::FakePlatformHost       host;
+    fakes::ScopedFakePlatformHost scopedHost(host);
+    RecordingWorldEnvRuntime      runtime;
+    runtime.base.caps.resourcePacks = true;
     core::replay::GameRuntimeReplayBackend backend(runtime);
     std::filesystem::path const            replayFile = "memory/pack.playback";
     backend.reloadReplayResourcePacks(replayFile);
     EXPECT_EQ(runtime.mountedReplayFiles, std::vector<std::filesystem::path>{replayFile});
     EXPECT_EQ(runtime.unmountCalls, 0);
+    EXPECT_EQ(backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::Loaded);
     backend.reloadReplayResourcePacks({});
     EXPECT_EQ(runtime.mountedReplayFiles.size(), 1u);
     EXPECT_EQ(runtime.unmountCalls, 1);
+    EXPECT_EQ(backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::None);
 }
 
 TEST(GameRuntimeReplaySupportTest, OverridesAndSetTimeForwardVisualWorldEnvToRuntime) {
@@ -1253,6 +1262,104 @@ TEST(GameRuntimeReplaySupportTest, SeekParticleWindowClearsStaleParticlesOnceAnd
             EXPECT_EQ(h.runtime.clearReplayParticlesCalls, 1);
         }
     }
+}
+
+TEST(GameRuntimeReplaySupportTest, PersistentChunksRequirePacketCodec) {
+    RuntimeReplay h;
+    h.runtime.caps.packetReplay     = true;
+    h.runtime.caps.persistentBlocks = true;
+    h.runtime.caps.persistentItems  = true;
+    h.runtime.caps.packetCodec      = false;
+    EXPECT_FALSE(h.backend.capabilities().supportsPersistentChunks);
+    h.runtime.caps.packetCodec = true;
+    EXPECT_TRUE(h.backend.capabilities().supportsPersistentChunks);
+}
+
+TEST(GameRuntimeReplaySupportTest, LiveWorldAndDimensionChangeCapabilitiesTrackRuntime) {
+    RuntimeReplay h;
+    for (int mask = 0; mask < 4; ++mask) {
+        h.runtime.caps.worldLaunch     = (mask & 1) != 0;
+        h.runtime.caps.dimensionChange = (mask & 2) != 0;
+        auto const caps                = h.backend.capabilities();
+        EXPECT_EQ(caps.supportsLiveWorld, h.runtime.caps.worldLaunch);
+        EXPECT_EQ(caps.supportsDimensionChange, h.runtime.caps.dimensionChange);
+    }
+}
+
+TEST(GameRuntimeReplaySupportTest, SeekDrainPendingStaysIndependentOfSeekFreezeCapability) {
+    RuntimeReplay h;
+    h.runtime.caps.seekFreeze = false;
+    h.join();
+    EXPECT_FALSE(h.backend.capabilities().supportsSeekFreeze);
+    EXPECT_FALSE(h.backend.isSeekDrainPending());
+    h.backend.setBulkSeekMode(true);
+    EXPECT_TRUE(h.backend.isSeekDrainPending());
+    h.backend.setBulkSeekMode(false);
+    EXPECT_FALSE(h.backend.isSeekDrainPending());
+}
+
+TEST(GameRuntimeReplaySupportTest, ReplayArchiveDispatchPersistentChunkFallbackPropagatesToBackend) {
+    class FallbackSpyBackend final : public ports::IReplayBackend {
+    public:
+        [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override {
+            ports::ReplayBackendCapabilities caps;
+            caps.supportsPersistentChunks = true;
+            return caps;
+        }
+        void setUsingPersistentChunks(bool enabled) override { usingPersistentChunksCalls.push_back(enabled); }
+        [[nodiscard]] ports::ServerResourcePackStatus serverResourcePackStatus() const noexcept override {
+            return ports::ServerResourcePackStatus::None;
+        }
+        [[nodiscard]] bool enterReplayWorld(core::replay::ReplayWorldSpec const&, std::string*) override {
+            return true;
+        }
+        void                                  leaveReplayWorld() override {}
+        [[nodiscard]] ports::ReplayWorldState worldState() const override { return {}; }
+        void                                  applyConfigurationPacket(uint16_t, std::string_view) override {}
+        void                                  applyGamePacket(uint16_t, std::string_view) override {}
+
+        std::vector<bool> usingPersistentChunksCalls;
+    };
+
+    fakes::FakePlatformHost             host;
+    fakes::ScopedFakePlatformHost       scopedHost(host);
+    fakes::FakeZipArchive               zip;
+    fakes::ScopedFakeZipArchive         scopedZip(zip);
+    core::format::PlaybackArchiveWriter writer;
+    writer.begin(
+        {
+            .displayName     = "Fallback",
+            .gameVersion     = "1.26.20",
+            .protocolVersion = 924,
+            .storageVersion  = 1,
+            .ticksPerChunk   = 20,
+        },
+        {}
+    );
+    writer.recordSnapshotPacket(Packets::FullChunkData, "native_chunk");
+    writer.recordTick();
+    std::string error;
+    ASSERT_TRUE(writer.finishAndSave(zip, "memory/persistent_fallback.playback", &error)) << error;
+
+    core::replay::ReplayArchiveDispatch dispatch;
+    ASSERT_TRUE(dispatch.open(zip, "memory/persistent_fallback.playback", "1.26.60", 944, &error)) << error;
+    ASSERT_TRUE(dispatch.usingPersistentChunks());
+
+    FallbackSpyBackend backend;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &error)) << error;
+    EXPECT_FALSE(dispatch.usingPersistentChunks());
+    EXPECT_EQ(backend.usingPersistentChunksCalls, std::vector<bool>{false});
+}
+
+TEST(GameRuntimeReplaySupportTest, MountReplayResourcePacksFailureReportsFailedStatus) {
+    fakes::FakePlatformHost       host;
+    fakes::ScopedFakePlatformHost scopedHost(host);
+    RecordingWorldEnvRuntime      runtime;
+    runtime.base.caps.resourcePacks        = true;
+    runtime.mountReplayResourcePacksResult = false;
+    core::replay::GameRuntimeReplayBackend backend(runtime);
+    backend.reloadReplayResourcePacks("memory/pack_fail.playback");
+    EXPECT_EQ(backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::Failed);
 }
 
 } // namespace

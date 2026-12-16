@@ -72,6 +72,7 @@ bool WindowsReplayBackend::prepareReplayResourcePacks(std::vector<core::format::
     mReplayCachedResourcePacksLoaded       = false;
     mReplayHasServerResourcePacks          = false;
     mLoadedWithServerResourcePacksDisabled = false;
+    mServerResourcePackStatus.store(ports::ServerResourcePackStatus::None, std::memory_order_release);
 
     auto client = playback::game::clientInstance();
     if (!client) return false;
@@ -98,6 +99,7 @@ bool WindowsReplayBackend::prepareReplayResourcePacks(std::vector<core::format::
     auto const* serializedInfo  = findPacket(MinecraftPacketIds::ResourcePacksInfo);
     auto const* serializedStack = findPacket(MinecraftPacketIds::ResourcePackStack);
 
+    bool                                     decodeFailed = false;
     std::shared_ptr<ResourcePacksInfoPacket> info;
     if (serializedInfo) {
         try {
@@ -105,6 +107,7 @@ bool WindowsReplayBackend::prepareReplayResourcePacks(std::vector<core::format::
             if (!game::compat::resourcePacksOf(*info).empty()) mReplayHasServerResourcePacks = true;
         } catch (std::exception const& exception) {
             if (!isCrossVersionMode()) throw;
+            decodeFailed = true;
             getLogger().warn(
                 "Dropping incompatible recorded ResourcePacksInfo packet in cross-version mode: {}",
                 exception.what()
@@ -120,6 +123,7 @@ bool WindowsReplayBackend::prepareReplayResourcePacks(std::vector<core::format::
             if (!stack->mTexturePackIdsAndVersions->empty()) mReplayHasServerResourcePacks = true;
         } catch (std::exception const& exception) {
             if (!isCrossVersionMode()) throw;
+            decodeFailed = true;
             getLogger().warn(
                 "Dropping incompatible recorded ResourcePackStack packet in cross-version mode: {}",
                 exception.what()
@@ -131,6 +135,9 @@ bool WindowsReplayBackend::prepareReplayResourcePacks(std::vector<core::format::
     bool const disabled                    = ports::platformHost().config().replay.disableServerResourcePacks;
     mLoadedWithServerResourcePacksDisabled = disabled;
     if (disabled) {
+        if (mReplayHasServerResourcePacks) {
+            mServerResourcePackStatus.store(ports::ServerResourcePackStatus::Skipped, std::memory_order_release);
+        }
         getLogger().debug(
             "Skipping recorded server resource packs (disabled by config, replayHasPacks={})",
             mReplayHasServerResourcePacks
@@ -138,7 +145,8 @@ bool WindowsReplayBackend::prepareReplayResourcePacks(std::vector<core::format::
         return true;
     }
 
-    auto& repository = client->getResourcePackRepository();
+    bool  mountFailed = false;
+    auto& repository  = client->getResourcePackRepository();
     if (info) {
         auto keys                        = game::compat::collectPacksInfoKeys(*info);
         mReplayCachedResourcePacksLoaded = true;
@@ -147,13 +155,25 @@ bool WindowsReplayBackend::prepareReplayResourcePacks(std::vector<core::format::
         try {
             mMountedReplayPacks = io::packs::mountReplayPacks(repository, *info, mReplayFilePath);
         } catch (std::exception const& exception) {
+            mountFailed = true;
             getLogger().warn("Unable to mount embedded resource packs, using the local cache: {}", exception.what());
         }
     }
 
-    if (!stack || !info) return true;
+    if (!stack || !info) {
+        if (mReplayHasServerResourcePacks || decodeFailed) {
+            mServerResourcePackStatus.store(ports::ServerResourcePackStatus::Failed, std::memory_order_release);
+        }
+        return true;
+    }
     mReplayResourcePacksInfo.store(std::move(info), std::memory_order_release);
     mReplayResourcePackStack.store(std::move(stack), std::memory_order_release);
+    if (mReplayHasServerResourcePacks) {
+        mServerResourcePackStatus.store(
+            mountFailed ? ports::ServerResourcePackStatus::Failed : ports::ServerResourcePackStatus::Loaded,
+            std::memory_order_release
+        );
+    }
     return true;
 }
 
@@ -546,6 +566,7 @@ WindowsReplayBackend::injectRecordedBlockMaterialComponents(std::vector<Recorded
 void WindowsReplayBackend::releaseReplayResourcePacks() {
     mReplayResourcePacksInfo.store(nullptr, std::memory_order_release);
     mReplayResourcePackStack.store(nullptr, std::memory_order_release);
+    mServerResourcePackStatus.store(ports::ServerResourcePackStatus::None, std::memory_order_release);
     if (!mReplayCachedResourcePacksLoaded) return;
     mReplayCachedResourcePacksLoaded = false;
 

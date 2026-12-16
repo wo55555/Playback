@@ -141,6 +141,10 @@ struct ServiceLog {
 // Session the service drives. FakeReplaySession is final, so the call log lives beside a copy of its knobs.
 class RecordingSession final : public ports::IReplaySession {
 public:
+    [[nodiscard]] ports::ReplaySessionCapabilities capabilities() const noexcept override { return {}; }
+    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
+        return ports::ServerResourcePackStatus::None;
+    }
     [[nodiscard]] bool                  start(std::filesystem::path const&) override { return false; }
     void                                requestStop() override {}
     [[nodiscard]] bool                  isActive() const noexcept override { return active; }
@@ -505,6 +509,10 @@ namespace {
 class FrontEndBackend final : public ports::IReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
+    void                                           setUsingPersistentChunks(bool) override {}
+    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
+        return ports::ServerResourcePackStatus::None;
+    }
     [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override { return false; }
     void               leaveReplayWorld() override {}
     [[nodiscard]] ports::ReplayWorldState worldState() const override { return {}; }

@@ -13,12 +13,19 @@ namespace playback::testing::fakes {
 // In-memory replay port. Defaults are inert; tests set the knobs they drive.
 class FakeReplaySession final : public ports::IReplaySession {
 public:
+    [[nodiscard]] ports::ReplaySessionCapabilities capabilities() const noexcept override {
+        return sessionCapabilities;
+    }
+    [[nodiscard]] ports::ServerResourcePackStatus serverResourcePackStatus() const noexcept override {
+        return resourcePackStatus;
+    }
+
     [[nodiscard]] bool                  start(std::filesystem::path const&) override { return false; }
     void                                requestStop() override {}
     [[nodiscard]] bool                  isActive() const noexcept override { return active; }
     [[nodiscard]] bool                  hasJoinedReplayWorld() const noexcept override { return false; }
     [[nodiscard]] bool                  isReplayWorldReady() const override { return false; }
-    [[nodiscard]] bool                                    isReadyForExport() const override { return readyForExport; }
+    [[nodiscard]] bool                  isReadyForExport() const override { return readyForExport; }
     [[nodiscard]] std::filesystem::path getReplayFilePath() const override { return {}; }
     [[nodiscard]] std::string           recordedGameVersion() const override { return {}; }
     [[nodiscard]] core::format::ReplayCompatibilityReport compatibilityReport() const override { return {}; }
@@ -127,6 +134,8 @@ public:
     void               endExportTimeline() override { ++endTimelineCalls; }
     [[nodiscard]] bool isDimensionTransitionPending() const noexcept override { return dimensionTransitionPending; }
 
+    ports::ReplaySessionCapabilities           sessionCapabilities{};
+    ports::ServerResourcePackStatus            resourcePackStatus{ports::ServerResourcePackStatus::None};
     bool                                       active{false};
     bool                                       readyForExport{false};
     bool                                       paused{false};

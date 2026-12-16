@@ -1,7 +1,10 @@
 #include "playback/platform/windows/replay/WindowsReplayBackendInternal.h"
 
+#include "playback/audio/MemorySoundHooks.h"
 #include "playback/core/replay/ReplayEngine.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
+#include "playback/editor/graphics/CameraRenderHooks.h"
+#include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/game/Services.h"
 #include "playback/integration/CompatClock.h"
@@ -12,6 +15,7 @@
 #include "playback/visuals/ReplayHudHooks.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
+#include "playback/visuals/ReplayWorldEnvState.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/network/LegacyClientNetworkHandler.h"
@@ -116,31 +120,38 @@ void WindowsReplayBackend::bindSession(ports::IReplaySession* session, core::rep
 }
 
 ports::ReplayBackendCapabilities WindowsReplayBackend::capabilities() const noexcept {
-    ports::ReplayBackendCapabilities caps{
-        .supportsLiveWorld         = true,
-        .supportsSeekFreeze        = true,
-        .supportsDimensionChange   = true,
-        .supportsPersistentChunks  = true,
-        .supportsResourcePacks     = true,
-        .supportsMemoryAudio       = true,
-        .supportsModData           = true,
-        .supportsScreenPreview     = true,
-        .supportsBlockRaycast      = true,
-        .supportsAsyncWorldReload  = true,
-        .supportsDeferredSnapshots = true,
-        .usesClientTickLoop        = true,
-        .ownsNativeObserverCamera  = true,
-        .ownsNativeEntityRoster    = true,
+    return ports::ReplayBackendCapabilities{
+        .supportsLiveWorld        = true,
+        .supportsSeekFreeze       = editor::graphics::isSeekFreezeHooked(),
+        .supportsDimensionChange  = true,
+        .supportsPersistentChunks = true,
+        .supportsResourcePacks    = true,
+        .supportsMemoryAudio      = audio::isMemorySoundHooked(),
+        .supportsModData          = true,
+        .supportsScreenPreview    = true,
+        .supportsBlockRaycast     = true,
+        .supportsAsyncWorldReload = true,
+        .usesClientTickLoop       = true,
+        .ownsNativeObserverCamera = true,
+        .ownsNativeEntityRoster   = true,
+        .supportsCameraRoll       = editor::graphics::isCameraRenderHooked(),
+        .supportsHideParticles    = visuals::isReplayParticleHideHooked(),
+        .supportsSolidSky         = visuals::isPcSolidSkyRendererSupported(),
     };
-    caps.supportsCameraRoll    = true;
-    caps.supportsHideParticles = true;
-    return caps;
+}
+
+void WindowsReplayBackend::setUsingPersistentChunks(bool enabled) { mUsingPersistentChunks = enabled; }
+
+ports::ServerResourcePackStatus WindowsReplayBackend::serverResourcePackStatus() const noexcept {
+    return mServerResourcePackStatus.load(std::memory_order_acquire);
 }
 
 void WindowsReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const& context) {
-    mReplayFilePath       = context.filePath;
-    mMeta                 = context.meta;
-    mCompatibilityMode    = context.compatibilityReport.mode;
+    mReplayFilePath        = context.filePath;
+    mMeta                  = context.meta;
+    mCompatibilityMode     = context.compatibilityReport.mode;
+    mUsingPersistentChunks = context.usingPersistentChunks;
+    mServerResourcePackStatus.store(ports::ServerResourcePackStatus::None, std::memory_order_release);
     mSnapshotContexts     = context.snapshotContexts;
     mInitialConfigPackets = context.initialConfigPackets;
     mActiveSnapshotContext.reset();
@@ -642,6 +653,8 @@ void WindowsReplayBackend::clearReplayData() {
     mLastPrimedWeatherPos.reset();
     mReplayHasServerResourcePacks          = false;
     mLoadedWithServerResourcePacksDisabled = false;
+    mServerResourcePackStatus.store(ports::ServerResourcePackStatus::None, std::memory_order_release);
+    mUsingPersistentChunks = false;
     mReplayStartGame.reset();
     mReplayDimensionDataPayloads.clear();
     mScreenPreviewState.reset();

@@ -391,10 +391,12 @@ void ExportPage::drawRangeCard(EditorFrameContext const& ctx) {
             if (typed) draft = value;
             if (typed || left) {
                 if (auto const range = ex::editedTickRange({start, end}, totalTicks, isIn, draft, left)) {
-                    ctx.dispatch(state::editor::actions::SetExportRange{
-                        range->in >= 0 ? std::optional<int>(range->in) : std::nullopt,
-                        range->out >= 0 ? std::optional<int>(range->out) : std::nullopt
-                    });
+                    ctx.dispatch(
+                        state::editor::actions::SetExportRange{
+                            range->in >= 0 ? std::optional<int>(range->in) : std::nullopt,
+                            range->out >= 0 ? std::optional<int>(range->out) : std::nullopt
+                        }
+                    );
                 }
             }
             ImGui::SameLine(0.0f, gap);
@@ -770,8 +772,9 @@ void ExportPage::drawBackgroundCard(EditorFrameContext const& ctx) {
     auto&             s     = mState.settings;
     std::string const title = "playback.refactorEditor.export.cardBackground"_tr();
     if (!beginCollapsibleCard({"##export-background", title.c_str()}, mBackgroundOpen)) return;
-    char const* const reason      = ex::transparentDisabledReason(ex::queryTransparentBackground(s));
-    bool              transparent = s.transparentBackground;
+    char const* const reason =
+        ex::transparentDisabledReason(ex::queryTransparentBackground(s, ctx.state.capabilities.supportsSolidSky));
+    bool transparent = s.transparentBackground;
     if (property::switchRow(
             "##export-transparent",
             "playback.refactorEditor.export.transparentBackground"_tr(),
@@ -860,9 +863,9 @@ void ExportPage::drawAudioCard(EditorFrameContext const& ctx) {
     }
     std::string const   title = "playback.refactorEditor.export.tabAudio"_tr();
     CollapsibleCardSpec spec{"##export-audio", title.c_str(), badge};
-    spec.badgeCompact  = badge.substr(0, badge.rfind(" · "));
-    bool gameAudio     = s.audio && !fixedTimelapse;
-    bool extAudio      = s.externalAudio;
+    spec.badgeCompact = badge.substr(0, badge.rfind(" · "));
+    bool gameAudio    = s.audio && !fixedTimelapse;
+    bool extAudio     = s.externalAudio;
     if (supportsGameAudio) {
         spec.switchValue   = &gameAudio;
         spec.switchEnabled = !fixedTimelapse;

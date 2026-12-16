@@ -632,7 +632,7 @@ void DetailsPanel::drawWorldRenderFilterCard(EditorFrameContext const& ctx) {
         std::string        label;
         bool               supported{true};
     };
-    bool const       supportsHideParticles = ports::platformHost().traits().supportsHideParticles;
+    bool const       supportsHideParticles = ctx.state.capabilities.supportsHideParticles;
     std::array const pills{
         Pill{&Visibility::hidePlayers, "playback.refactorEditor.world.filter.players"_tr()},
         Pill{&Visibility::hideSpectators, "playback.refactorEditor.world.filter.spectators"_tr()},
@@ -989,7 +989,7 @@ void DetailsPanel::drawWorldEnvironmentCard(EditorFrameContext const& ctx) {
 
         beginGroup(skyLabel);
         using state::editing::model::SkyMode;
-        bool const rendererSupported = visuals::isReplaySolidSkyRendererSupported();
+        bool const rendererSupported = ctx.state.capabilities.supportsSolidSky;
         bool const solid             = project->skyMode == SkyMode::Solid;
         auto const submitSky         = [&](SkyMode mode, int color) {
             if (project->skyMode != mode || project->skyColor != color) {

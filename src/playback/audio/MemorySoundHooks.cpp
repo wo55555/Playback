@@ -23,6 +23,8 @@ namespace playback::audio {
 
 namespace {
 
+std::atomic_bool gMemorySoundHooked{};
+
 constexpr uint64_t MaxMemorySoundBytes = 16ull * 1024ull * 1024ull;
 
 thread_local bool gReplayingMemorySound = false;
@@ -481,7 +483,13 @@ MemorySoundReplayScope::MemorySoundReplayScope() : mPrevious(gReplayingMemorySou
 
 MemorySoundReplayScope::~MemorySoundReplayScope() { gReplayingMemorySound = mPrevious; }
 
-bool hookMemorySounds(bool enable) { return hookMemorySoundsImpl(enable); }
+bool hookMemorySounds(bool enable) {
+    bool const success = hookMemorySoundsImpl(enable);
+    if (success) gMemorySoundHooked.store(enable, std::memory_order_release);
+    return success;
+}
+
+bool isMemorySoundHooked() noexcept { return gMemorySoundHooked.load(std::memory_order_acquire); }
 
 uint64_t playMemorySound(
     SoundEngine&        soundEngine,

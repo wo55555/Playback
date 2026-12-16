@@ -1613,7 +1613,7 @@ bool DetailsPanel::drawKeyframe(EditorFrameContext const& ctx) {
     auto const  yawLabel     = "playback.refactorEditor.details.yaw"_tr();
     auto const  pitchLabel   = "playback.refactorEditor.details.pitch"_tr();
     auto const  rollLabel    = "playback.refactorEditor.details.roll"_tr();
-    bool const  supportsRoll = ports::platformHost().traits().supportsCameraRoll;
+    bool const  supportsRoll = ctx.state.capabilities.supportsCameraRoll;
     if (camera->locked || !isFree) {
         sPositionDraft.clear();
         sRotationDraft.clear();

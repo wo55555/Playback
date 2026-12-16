@@ -54,6 +54,8 @@ public:
     [[nodiscard]] bool dimensionTransitionFailed() const noexcept { return mDimensionTransitionFailed; }
 
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override;
+    void                                           setUsingPersistentChunks(bool enabled) override;
+    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override;
     void                                           onArchiveOpened(ports::ReplayArchiveContext const& context) override;
     void reloadReplayResourcePacks(std::filesystem::path const& replayFile) override;
     void mergeCompatibilityStats(format::ReplayCompatibilityReport& report) const override;
@@ -211,10 +213,12 @@ private:
     std::atomic<bool>           mSeekDrainActive{false};
     int32_t                     mCurrentTick{0};
 
-    bool    mIncludeClientBiomeUpdate{false};
-    bool    mCrossVersionMode{false};
-    bool    mUsingPersistentChunks{false};
-    uint8_t mStorageVersion{0};
+    bool                                         mIncludeClientBiomeUpdate{false};
+    bool                                         mCrossVersionMode{false};
+    bool                                         mUsingPersistentChunks{false};
+    bool                                         mArchiveHasServerResourcePacks{false};
+    std::atomic<ports::ServerResourcePackStatus> mServerResourcePackStatus{ports::ServerResourcePackStatus::None};
+    uint8_t                                      mStorageVersion{0};
 
     std::deque<PendingPersistentOp>        mPendingPersistentOps;
     std::shared_ptr<std::atomic<uint64_t>> mPersistentGeneration{std::make_shared<std::atomic<uint64_t>>(0)};

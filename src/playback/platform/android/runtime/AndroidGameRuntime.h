@@ -194,6 +194,7 @@ public:
     [[nodiscard]] AndroidGameAnchors const& anchors() const noexcept;
     [[nodiscard]] bool                      isInWorld() const noexcept;
     [[nodiscard]] bool                      canLaunchReplayWorld() const noexcept;
+    [[nodiscard]] bool                      canChangeDimension() const noexcept;
     [[nodiscard]] bool                      isInServer() const noexcept;
     [[nodiscard]] bool                      isLeaveGameDone() const noexcept;
     [[nodiscard]] bool                      isPacketCaptureReady() const noexcept;

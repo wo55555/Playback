@@ -126,6 +126,8 @@ public:
     // =========================================================================
 
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override;
+    void                                           setUsingPersistentChunks(bool enabled) override;
+    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override;
 
     // World lifecycle & reload
     [[nodiscard]] bool enterReplayWorld(core::replay::ReplayWorldSpec const& spec, std::string* error) override;
@@ -767,8 +769,10 @@ private:
     std::optional<std::filesystem::path>                        mMountedReplayPacks;
     bool                                                        mReplayHasServerResourcePacks{false};
     bool                                                        mLoadedWithServerResourcePacksDisabled{false};
-    std::shared_ptr<StartGamePacket const>                      mReplayStartGame;
-    std::vector<core::replay::RecordedDimensionDataPayload>     mReplayDimensionDataPayloads;
+    std::atomic<ports::ServerResourcePackStatus> mServerResourcePackStatus{ports::ServerResourcePackStatus::None};
+    bool                                         mUsingPersistentChunks{false};
+    std::shared_ptr<StartGamePacket const>       mReplayStartGame;
+    std::vector<core::replay::RecordedDimensionDataPayload> mReplayDimensionDataPayloads;
     // applyRecordedBlockRegistry runs from two hooks that can fire concurrently while the replay world loads.
     std::recursive_mutex mRecordedBlockRegistryMutex;
     bool                 mRecordedBlockRegistryApplied{false};

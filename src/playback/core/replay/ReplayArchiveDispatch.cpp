@@ -543,6 +543,7 @@ bool ReplayArchiveDispatch::dispatchSnapshot(int chunkIndex, ports::IReplayBacke
             chunkIndex
         );
         mUsingPersistentChunks = false;
+        backend.setUsingPersistentChunks(false);
     }
     if (prep == ports::SnapshotPrepareResult::Deferred) {
         mDeferredSnapshotChunk = chunkIndex;

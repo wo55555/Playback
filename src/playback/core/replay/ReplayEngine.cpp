@@ -152,7 +152,6 @@ struct SpawnAndCameraSeed {
 
     std::vector<format::ReplayPacketEvent> packets;
     if (dispatch.loadInitialSnapshotPackets(packets)) {
-        hasServerPacks = snapshotDeclaresServerResourcePacks(packets) || archiveHasEmbeddedResourcePacks(filePath);
         for (auto const& packet : packets) {
             if (spec && packet.packetId == protocol::PacketIds::StartGame) {
                 ports::StartGameEnvironmentValues env{};
@@ -163,7 +162,9 @@ struct SpawnAndCameraSeed {
             if (packet.isConfiguration) context.initialConfigPackets.push_back({packet.packetId, packet.payload});
         }
     }
-    context.compatibilityReport = dispatch.compatibilityReport();
+    hasServerPacks = snapshotDeclaresServerResourcePacks(packets) || archiveHasEmbeddedResourcePacks(filePath);
+    context.hasServerResourcePacks = hasServerPacks;
+    context.compatibilityReport    = dispatch.compatibilityReport();
     return context;
 }
 
@@ -721,8 +722,8 @@ bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
         mReplayHasServerResourcePacks          = hasServerPacks;
         mLoadedWithServerResourcePacksDisabled = hasServerPacks && disablePacks;
         lock.unlock();
-        mBackend.reloadReplayResourcePacks((hasServerPacks && !disablePacks) ? targetPath : std::filesystem::path{});
         mBackend.onArchiveOpened(archiveCtx);
+        mBackend.reloadReplayResourcePacks((hasServerPacks && !disablePacks) ? targetPath : std::filesystem::path{});
         std::string snapErr;
         if (!mDispatch.primeInitialSnapshot(mBackend, &snapErr)) {
             ports::logWarn(
@@ -1896,6 +1897,30 @@ void ReplayEngine::tickExportDuringGraphics() {
 
 void ReplayEngine::tickExport() {
     if (mExportService) mExportService->tickExport();
+}
+
+ports::ReplaySessionCapabilities ReplayEngine::capabilities() const noexcept {
+    auto const caps = mBackend.capabilities();
+    return {
+        .supportsLiveWorld        = caps.supportsLiveWorld,
+        .supportsSeekFreeze       = caps.supportsSeekFreeze,
+        .supportsDimensionChange  = caps.supportsDimensionChange,
+        .supportsPersistentChunks = caps.supportsPersistentChunks,
+        .supportsResourcePacks    = caps.supportsResourcePacks,
+        .supportsMemoryAudio      = caps.supportsMemoryAudio,
+        .supportsScreenPreview    = caps.supportsScreenPreview,
+        .supportsBlockRaycast     = caps.supportsBlockRaycast,
+        .supportsCameraRoll       = caps.supportsCameraRoll,
+        .supportsHideParticles    = caps.supportsHideParticles,
+        .supportsSolidSky         = caps.supportsSolidSky,
+    };
+}
+
+ports::ServerResourcePackStatus ReplayEngine::serverResourcePackStatus() const noexcept {
+    std::lock_guard lock(mMutex);
+    if (!mReplayHasServerResourcePacks) return ports::ServerResourcePackStatus::None;
+    if (mLoadedWithServerResourcePacksDisabled) return ports::ServerResourcePackStatus::Skipped;
+    return mBackend.serverResourcePackStatus();
 }
 
 bool ReplayEngine::replayHasServerResourcePacks() const noexcept {

@@ -29,7 +29,10 @@ ports::RuntimeCapabilities AndroidGameRuntimePort::capabilities() const noexcept
     caps.nativeUi                 = rt.isNativeUiHooked();
     caps.resourcePacks            = rt.hasResourcePackRepoHooks();
     caps.memoryAudio              = hasFmodMemoryPlaybackApi();
-    caps.seekFreeze               = rt.isSeekFreezeHooked() || rt.hasSeekFreezeHooks();
+    caps.seekFreeze               = rt.isSeekFreezeHooked();
+    caps.packetCodec              = rt.isPacketCodecReady();
+    caps.dimensionChange          = rt.canChangeDimension();
+    caps.solidSky                 = rt.isSolidSkyHooked();
     caps.screenPreview            = rt.hasScreenPreviewHooks();
     caps.blockRaycast             = rt.hasBlockRaycastHooks();
     caps.persistentBlocks         = rt.hasPersistentBlockHooks();

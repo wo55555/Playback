@@ -1,9 +1,10 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
+#include "playback/ports/IReplaySession.h"
 #include "playback/state/ReplayBrowserState.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 
@@ -30,7 +31,7 @@ struct EditorHistoryEvent {
     size_t                 steps{1};
 };
 
-struct EditorCapabilities {
+struct EditorCapabilities : ports::ReplaySessionCapabilities {
     bool cameraEditing{};
     bool videoEditing{};
     bool videoExport{};
@@ -78,19 +79,20 @@ struct ViewportEntityView {
 };
 
 struct EditorState {
-    bool                                                         replayVisible{};
-    bool                                                         editorVisible{};
-    bool                                                         hudVisible{};
-    bool                                                         paused{};
-    bool                                                         seekPending{};
-    bool                                                         followingRecordedPlayer{};
-    bool                                                         followThirdPerson{};
-    bool                                                         replayHasServerResourcePacks{};
-    bool                                                         loadedWithServerResourcePacksDisabled{};
-    bool                                                         disableServerResourcePacks{};
-    std::string                                                  recordedGameVersion;
-    core::format::ReplayCompatibilityReport                      compatibilityReport{};
-    std::string                                                  replaySubjectChoice;
+    bool                                    replayVisible{};
+    bool                                    editorVisible{};
+    bool                                    hudVisible{};
+    bool                                    paused{};
+    bool                                    seekPending{};
+    bool                                    followingRecordedPlayer{};
+    bool                                    followThirdPerson{};
+    bool                                    replayHasServerResourcePacks{};
+    bool                                    loadedWithServerResourcePacksDisabled{};
+    ports::ServerResourcePackStatus         serverResourcePackStatus{ports::ServerResourcePackStatus::None};
+    bool                                    disableServerResourcePacks{};
+    std::string                             recordedGameVersion;
+    core::format::ReplayCompatibilityReport compatibilityReport{};
+    std::string                             replaySubjectChoice;
     // Last published name of replaySubjectChoice. Kept when that entity is unloaded this frame.
     std::string replaySubjectLabel;
     // The camera track under the playhead, if any.

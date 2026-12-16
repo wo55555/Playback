@@ -316,7 +316,7 @@ void ViewportPanel::pickCoordsAt(EditorFrameContext const& ctx, ImVec2 const& mo
     }
     if (!eye) return;
     mPickedCoords = entity_menu::formatCameraCoords(eye->x, eye->y, eye->z);
-    if (ctx.cameraProjection) {
+    if (ctx.cameraProjection && ctx.state.capabilities.supportsBlockRaycast) {
         auto const [ndcX, ndcY] = entity_menu::screenToNdc(
             mouse.x,
             mouse.y,
@@ -469,11 +469,8 @@ void ViewportPanel::drawEntityPickMenu(EditorFrameContext const& ctx) {
             if (result.state != ports::BlockPickState::Pending) {
                 mPendingBlockPickToken = 0;
                 if (result.state == ports::BlockPickState::Hit) {
-                    mPickedCoords = entity_menu::formatBlockCoords(
-                        result.blockPos[0],
-                        result.blockPos[1],
-                        result.blockPos[2]
-                    );
+                    mPickedCoords =
+                        entity_menu::formatBlockCoords(result.blockPos[0], result.blockPos[1], result.blockPos[2]);
                     mPickedCoordsIsBlock = true;
                 }
             }
@@ -597,8 +594,8 @@ void ViewportPanel::draw(EditorFrameContext const& ctx, bool maximized) {
             );
         }
     }
-    bool const dragFreeCamLookActive = ctx.uiMetrics.isTouch() && !overlayPassthrough
-                                    && ctx.state.editorVisible && !ctx.state.followingRecordedPlayer && !exportActive;
+    bool const dragFreeCamLookActive = ctx.uiMetrics.isTouch() && !overlayPassthrough && ctx.state.editorVisible
+                                    && !ctx.state.followingRecordedPlayer && !exportActive;
     if (dragFreeCamLookActive && ImGui::IsItemActive() && ImGui::IsMouseDown(ImGuiMouseButton_Left)
         && !ctx.gesture.pinchActive && !ctx.gesture.twoFingerPanActive) {
         ImVec2 const delta = ImGui::GetIO().MouseDelta;
@@ -718,9 +715,9 @@ void ViewportPanel::drawToolbar(EditorFrameContext const& ctx) {
             state.replaySubjectChoice,
             state.replaySubjectLabel
         );
-        cameraLabel        = state.followThirdPerson ? "playback.refactorEditor.viewport.followSubjectThird"_tr(subject)
-                                                     : "playback.refactorEditor.viewport.followSubject"_tr(subject);
-        cameraIcon         = state.followThirdPerson ? ICON_USER : ICON_EYE;
+        cameraLabel = state.followThirdPerson ? "playback.refactorEditor.viewport.followSubjectThird"_tr(subject)
+                                              : "playback.refactorEditor.viewport.followSubject"_tr(subject);
+        cameraIcon  = state.followThirdPerson ? ICON_USER : ICON_EYE;
     } else if (selectedCamera && !state.previewFreeView) {
         chipCamera  = selectedCamera;
         cameraLabel = selectedCamera->name;
@@ -1010,9 +1007,7 @@ drawGuidesInFrame(ImDrawList* drawList, core::ui::guides::GuideSet const& guides
     float const halo   = line + 2.0f;
     ImU32 const stroke = IM_COL32(0xff, 0xff, 0xff, 0x8c);
     ImU32 const shadow = IM_COL32(0x00, 0x00, 0x00, 0x66);
-    auto const  snap   = [](core::ui::guides::Point p) {
-        return ImVec2{std::floor(p.x) + 0.5f, std::floor(p.y) + 0.5f};
-    };
+    auto const  snap = [](core::ui::guides::Point p) { return ImVec2{std::floor(p.x) + 0.5f, std::floor(p.y) + 0.5f}; };
 
     drawList->PushClipRect({frame.min.x, frame.min.y}, {frame.max.x, frame.max.y}, true);
     for (auto const [colour, thickness] : {
@@ -1109,7 +1104,11 @@ void ViewportPanel::drawInfoOverlay(EditorFrameContext const& ctx, ImVec2 const&
     drawList->AddText({boxMin.x + padX, boxMin.y + padY + lineY * 2.0f}, theme::kTextDim, lens);
 }
 
-void ViewportPanel::drawFloatingTransport(EditorFrameContext const& ctx, ImVec2 const& sceneMin, ImVec2 const& sceneMax) {
+void ViewportPanel::drawFloatingTransport(
+    EditorFrameContext const& ctx,
+    ImVec2 const&             sceneMin,
+    ImVec2 const&             sceneMax
+) {
     auto const&   state        = ctx.state;
     float const   unit         = metrics::iconButton();
     constexpr int kButtons     = 6;
@@ -1153,15 +1152,13 @@ void ViewportPanel::drawFloatingTransport(EditorFrameContext const& ctx, ImVec2 
 
     if (button("##fv-start", 0, VectorIcon::SkipStart, "playback.refactorEditor.timeline.skipToStart"_tr())) {
         ctx.dispatch(
-            state::editor::actions::SeekTo{
-                state::editing::TimelineNavigation::resolveSmartEdgeTick(
-                    state.currentTick,
-                    state.totalTicks,
-                    ctx.ui.exportUi.startTick.value_or(-1),
-                    ctx.ui.exportUi.endTick.value_or(-1),
-                    false
-                )
-            }
+            state::editor::actions::SeekTo{state::editing::TimelineNavigation::resolveSmartEdgeTick(
+                state.currentTick,
+                state.totalTicks,
+                ctx.ui.exportUi.startTick.value_or(-1),
+                ctx.ui.exportUi.endTick.value_or(-1),
+                false
+            )}
         );
     }
     if (button("##fv-back", 1, VectorIcon::StepBack, "playback.refactorEditor.timeline.previousTick"_tr())) {
@@ -1179,15 +1176,13 @@ void ViewportPanel::drawFloatingTransport(EditorFrameContext const& ctx, ImVec2 
     }
     if (button("##fv-end", 4, VectorIcon::SkipEnd, "playback.refactorEditor.timeline.skipToEnd"_tr())) {
         ctx.dispatch(
-            state::editor::actions::SeekTo{
-                state::editing::TimelineNavigation::resolveSmartEdgeTick(
-                    state.currentTick,
-                    state.totalTicks,
-                    ctx.ui.exportUi.startTick.value_or(-1),
-                    ctx.ui.exportUi.endTick.value_or(-1),
-                    true
-                )
-            }
+            state::editor::actions::SeekTo{state::editing::TimelineNavigation::resolveSmartEdgeTick(
+                state.currentTick,
+                state.totalTicks,
+                ctx.ui.exportUi.startTick.value_or(-1),
+                ctx.ui.exportUi.endTick.value_or(-1),
+                true
+            )}
         );
     }
     if (button("##fv-restore", 5, VectorIcon::Restore, "playback.refactorEditor.timeline.restore"_tr())) {

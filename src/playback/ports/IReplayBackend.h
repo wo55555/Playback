@@ -25,7 +25,7 @@
 namespace playback::ports {
 
 struct ReplayBackendCapabilities {
-    bool supportsLiveWorld{true};
+    bool supportsLiveWorld{false};
     bool supportsSeekFreeze{false};
     bool supportsDimensionChange{false};
     bool supportsPersistentChunks{false};
@@ -35,12 +35,12 @@ struct ReplayBackendCapabilities {
     bool supportsScreenPreview{false};
     bool supportsBlockRaycast{false};
     bool supportsAsyncWorldReload{false};
-    bool supportsDeferredSnapshots{false};
     bool usesClientTickLoop{false};
     bool ownsNativeObserverCamera{false};
     bool ownsNativeEntityRoster{false};
     bool supportsCameraRoll{false};
     bool supportsHideParticles{false};
+    bool supportsSolidSky{false};
 };
 
 struct ReplayCameraOffsetEvent {
@@ -119,6 +119,7 @@ struct ReplayArchiveContext {
     bool                                               usingPersistentChunks{false};
     std::vector<core::format::PlaybackSnapshotContext> snapshotContexts;
     std::vector<core::format::SerializedPacket>        initialConfigPackets;
+    bool                                               hasServerResourcePacks{false};
 };
 
 // SDK-agnostic backend port bridging platform-independent replay playback to a world/render runtime.
@@ -126,7 +127,9 @@ class IReplayBackend {
 public:
     virtual ~IReplayBackend() = default;
 
-    [[nodiscard]] virtual ReplayBackendCapabilities capabilities() const noexcept = 0;
+    [[nodiscard]] virtual ReplayBackendCapabilities capabilities() const noexcept             = 0;
+    virtual void                                    setUsingPersistentChunks(bool enabled)    = 0;
+    [[nodiscard]] virtual ServerResourcePackStatus  serverResourcePackStatus() const noexcept = 0;
 
     // World lifecycle & dimensions
     [[nodiscard]] virtual bool enterReplayWorld(core::replay::ReplayWorldSpec const& spec, std::string* error) = 0;

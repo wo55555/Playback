@@ -18,6 +18,7 @@ void                            pinWeatherLevels(Weather& weather, ReplayWeather
 [[nodiscard]] Biome const* rainFallbackBiome() noexcept;
 
 using SolidSkySupportProbe = bool (*)() noexcept;
+[[nodiscard]] bool isPcSolidSkyRendererSupported() noexcept;
 struct SolidSkyEvalInputs {
     bool    active{false};
     bool    solidSkyEnabled{false};

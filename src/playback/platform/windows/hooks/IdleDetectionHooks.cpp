@@ -66,14 +66,14 @@ struct ModernOpenPauseMenuHook
 template <typename T = ::MinecraftGame>
 bool installOpenPauseMenuHook() {
     if constexpr (profiles::kActiveProfile.osName != "windows") {
-        return true;
+        return false;
     } else if constexpr (HasMinecraftGameOpenPauseMenu<T>) {
         return LegacyOpenPauseMenuHook<T>::hook() == 0;
     } else {
 #if __has_include("mc/client/gui/SceneStackNavigation.h")
         return ModernOpenPauseMenuHook<>::hook() == 0;
 #else
-        return true;
+        return false;
 #endif
     }
 }

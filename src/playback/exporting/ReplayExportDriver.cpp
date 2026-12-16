@@ -1,4 +1,4 @@
-﻿#include "ReplayExportDriver.h"
+#include "ReplayExportDriver.h"
 
 #include "ExportActivity.h"
 
@@ -146,7 +146,8 @@ bool ReplayExportDriver::start(
     }
 
     if (settings.transparentBackground) {
-        if (auto const block = queryTransparentBackground(settings); block != TransparentBackgroundBlock::None) {
+        if (auto const block = queryTransparentBackground(settings, mReplay.capabilities().supportsSolidSky);
+            block != TransparentBackgroundBlock::None) {
             if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
             mCoordinator.fail(ExportError::InvalidSettings, transparentBackgroundBlockMessage(block));
             mPhase = Phase::Faulted;

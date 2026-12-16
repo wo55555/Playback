@@ -412,9 +412,9 @@ void DetailsPanel::drawRail(EditorFrameContext const& ctx, float width, float he
 
     struct Entry {
         state::editor::InspectorPage page;
-        char const*   icon;
-        std::string   tooltip;
-        bool          enabled;
+        char const*                  icon;
+        std::string                  tooltip;
+        bool                         enabled;
     };
     std::array const entries{
         Entry{
@@ -541,9 +541,9 @@ void DetailsPanel::drawCompactHeader(EditorFrameContext const& ctx, float width,
 
     struct Entry {
         state::editor::InspectorPage page;
-        char const*   icon;
-        std::string   label;
-        std::string   tooltip;
+        char const*                  icon;
+        std::string                  label;
+        std::string                  tooltip;
     };
     std::array const entries{
         Entry{
@@ -1005,9 +1005,11 @@ void DetailsPanel::drawSettingsPage(EditorFrameContext const& ctx) {
                             return currentSim == core::ui::inputModeFromName(val);
                         },
                         [&](std::string_view val) {
-                            ctx.dispatch(state::editor::actions::SetSimulatedInputMode{
-                                val == "auto" ? std::nullopt : core::ui::inputModeFromName(val)
-                            });
+                            ctx.dispatch(
+                                state::editor::actions::SetSimulatedInputMode{
+                                    val == "auto" ? std::nullopt : core::ui::inputModeFromName(val)
+                                }
+                            );
                         }
                     );
                     ImGui::PopID();
@@ -1104,11 +1106,29 @@ void DetailsPanel::drawSettingsPage(EditorFrameContext const& ctx) {
             ctx.submitAction(std::move(action));
         }
 
-        std::string const statusText = !ctx.state.replayHasServerResourcePacks
-                                         ? "playback.refactorEditor.inspector.serverPacksNoneHint"_tr()
-                                         : (ctx.state.loadedWithServerResourcePacksDisabled
-                                                ? "playback.refactorEditor.inspector.serverPacksSkippedHint"_tr()
-                                                : "playback.refactorEditor.inspector.serverPacksLoadedHint"_tr());
+        std::string statusText;
+        switch (ctx.state.serverResourcePackStatus) {
+        case ports::ServerResourcePackStatus::None:
+            statusText = "playback.refactorEditor.inspector.serverPacksNoneHint"_tr();
+            break;
+        case ports::ServerResourcePackStatus::Skipped:
+            statusText = "playback.refactorEditor.inspector.serverPacksSkippedHint"_tr();
+            break;
+        case ports::ServerResourcePackStatus::Loaded:
+            statusText = "playback.refactorEditor.inspector.serverPacksLoadedHint"_tr();
+            break;
+        case ports::ServerResourcePackStatus::Failed:
+            statusText = i18n::Catalog::instance().hasKey("playback.refactorEditor.inspector.serverPacksFailedHint")
+                           ? "playback.refactorEditor.inspector.serverPacksFailedHint"_tr()
+                           : "Failed to mount server resource packs for this replay.";
+            break;
+        case ports::ServerResourcePackStatus::Unavailable:
+            statusText =
+                i18n::Catalog::instance().hasKey("playback.refactorEditor.inspector.serverPacksUnavailableHint")
+                    ? "playback.refactorEditor.inspector.serverPacksUnavailableHint"_tr()
+                    : "Server resource packs are not supported by the current platform runtime.";
+            break;
+        }
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextDisabled("%s", statusText.c_str());
         ImGui::TextDisabled("%s", "playback.refactorEditor.inspector.disableServerResourcePacksHint"_tr().c_str());

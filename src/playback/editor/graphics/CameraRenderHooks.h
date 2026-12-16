@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/visuals/ReplaySampleTime.h"
@@ -24,6 +24,7 @@ struct RenderCameraProjection {
 };
 
 [[nodiscard]] bool                                       hookCameraRender(bool enable);
+[[nodiscard]] bool                                       isCameraRenderHooked() noexcept;
 [[nodiscard]] bool                                       isCameraRenderInstalled();
 [[nodiscard]] std::optional<keyframe::CameraRenderState> currentRendererCameraState();
 [[nodiscard]] std::optional<RenderCameraProjection>      currentRenderCameraProjection();

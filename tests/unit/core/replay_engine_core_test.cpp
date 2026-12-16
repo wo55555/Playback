@@ -1230,6 +1230,10 @@ TEST(ReplayMemorySoundPolicyTest, EffectiveVolumeAttenuatesNon3DSoundsOutsideFir
 class PackStatusReplayBackend final : public ports::IReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
+    void                                           setUsingPersistentChunks(bool) override {}
+    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
+        return ports::ServerResourcePackStatus::None;
+    }
 
     [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override {
         world.active = true;
@@ -1251,6 +1255,10 @@ public:
 class SpecCapturingReplayBackend final : public ports::IReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
+    void                                           setUsingPersistentChunks(bool) override {}
+    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
+        return ports::ServerResourcePackStatus::None;
+    }
 
     [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const& entered, std::string*) override {
         spec         = entered;
@@ -1753,6 +1761,10 @@ TEST(GameRuntimeReplayBackendTest, ClearsTrackedObjectivesBeforeNextSnapshot) {
 class CountingReplayBackend final : public ports::IReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
+    void                                           setUsingPersistentChunks(bool) override {}
+    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
+        return ports::ServerResourcePackStatus::None;
+    }
 
     [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override { return true; }
     void               leaveReplayWorld() override {}
@@ -2121,6 +2133,10 @@ TEST(ReplayBackendExportContractTest, ReportsSettledOnlyWhenBothQueuesDrain) {
 class SpawnCaptureReplayBackend final : public ports::IReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
+    void                                           setUsingPersistentChunks(bool) override {}
+    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
+        return ports::ServerResourcePackStatus::None;
+    }
 
     [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const& entered, std::string*) override {
         spec         = entered;
@@ -2314,6 +2330,10 @@ public:
         caps.supportsPersistentChunks = supportsPersistentChunks;
         return caps;
     }
+    void setUsingPersistentChunks(bool enabled) override { usingPersistentChunksCalls.push_back(enabled); }
+    [[nodiscard]] ports::ServerResourcePackStatus serverResourcePackStatus() const noexcept override {
+        return ports::ServerResourcePackStatus::None;
+    }
 
     [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override { return true; }
     void               leaveReplayWorld() override {}
@@ -2362,10 +2382,11 @@ public:
         lastAdvancedTick = currentTick;
     }
 
-    bool supportsPersistentChunks{false};
-    bool deferNextSnapshot{false};
-    bool interruptAfterFirstGamePacket{false};
-    bool dispatchMemorySounds{true};
+    bool              supportsPersistentChunks{false};
+    bool              deferNextSnapshot{false};
+    bool              interruptAfterFirstGamePacket{false};
+    bool              dispatchMemorySounds{true};
+    std::vector<bool> usingPersistentChunksCalls;
 
     int                                            beginSnapshotCount{0};
     int                                            endSnapshotCount{0};
@@ -3016,6 +3037,10 @@ public:
     ports::ReplayWorldState          world{};
 
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return caps; }
+    void                                           setUsingPersistentChunks(bool) override {}
+    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
+        return ports::ServerResourcePackStatus::None;
+    }
 
     [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override {
         callOrder.emplace_back("enterReplayWorld");
@@ -3294,9 +3319,8 @@ struct FrameReplayTestSession {
 
 TEST(ReplayEngineTest, FrameSeekFinishesOnceAfterDimensionTransitionAndCatchUp) {
     FrameReplayTestSession session;
-    auto&                  backend         = session.backend;
-    auto&                  engine          = session.engine;
-    backend.caps.supportsDeferredSnapshots = true;
+    auto&                  backend = session.backend;
+    auto&                  engine  = session.engine;
     session.start(4, 2);
     backend.deferNextSnapshot = true;
     engine.requestSeek(6);
@@ -3568,9 +3592,8 @@ TEST(ReplayEngineTest, R2TickClientTickWorldReadyInjectionHoldAndDeferredSnapsho
     ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/r2_client_tick_wait.playback", 3, 2, false, &err)) << err;
 
     R2EngineHooksReplayBackend backend;
-    backend.caps.usesClientTickLoop        = true;
-    backend.caps.supportsDeferredSnapshots = true;
-    backend.world                          = ports::ReplayWorldState{.active = true, .joined = true, .ready = false};
+    backend.caps.usesClientTickLoop = true;
+    backend.world                   = ports::ReplayWorldState{.active = true, .joined = true, .ready = false};
 
     ReplayEngine engine(backend);
     ASSERT_TRUE(engine.start("memory/r2_client_tick_wait.playback"));
@@ -3883,6 +3906,10 @@ public:
         caps.usesClientTickLoop     = false;
         caps.ownsNativeEntityRoster = false;
         return caps;
+    }
+    void                                          setUsingPersistentChunks(bool) override {}
+    [[nodiscard]] ports::ServerResourcePackStatus serverResourcePackStatus() const noexcept override {
+        return ports::ServerResourcePackStatus::None;
     }
 
     [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override {

@@ -56,6 +56,13 @@ bool requiresBlockEntity(int type) {
     return type == 0 || type == 2 || type == 4 || type == 6 || type == 7 || type == 8 || type == 27 || type == 28;
 }
 
+ports::ServerResourcePackStatus unmountedPackStatus(bool hasPacks, bool supported) {
+    using ports::ServerResourcePackStatus;
+    if (!hasPacks) return ServerResourcePackStatus::None;
+    if (ports::platformHost().config().replay.disableServerResourcePacks) return ServerResourcePackStatus::Skipped;
+    return supported ? ServerResourcePackStatus::None : ServerResourcePackStatus::Unavailable;
+}
+
 } // namespace
 
 struct GameRuntimeReplayBackend::PendingScreenProbe {
@@ -118,22 +125,27 @@ void GameRuntimeReplayBackend::setDimensionPollTime(std::optional<std::chrono::s
 ports::ReplayBackendCapabilities GameRuntimeReplayBackend::capabilities() const noexcept {
     auto const caps   = mRuntime.capabilities();
     auto       result = ports::ReplayBackendCapabilities{
-              .supportsLiveWorld        = true,
-              .supportsSeekFreeze       = caps.seekFreeze,
-              .supportsDimensionChange  = true,
-              .supportsPersistentChunks = caps.packetReplay && caps.persistentBlocks && caps.persistentItems,
-              .supportsResourcePacks    = caps.resourcePacks,
-              .supportsMemoryAudio      = caps.memoryAudio,
-              .supportsModData          = true,
-              .supportsScreenPreview    = caps.screenPreview,
-              .supportsBlockRaycast     = caps.blockRaycast,
+              .supportsLiveWorld       = caps.worldLaunch,
+              .supportsSeekFreeze      = caps.seekFreeze,
+              .supportsDimensionChange = caps.dimensionChange,
+              .supportsPersistentChunks =
+            caps.packetReplay && caps.packetCodec && caps.persistentBlocks && caps.persistentItems,
+              .supportsResourcePacks = caps.resourcePacks,
+              .supportsMemoryAudio   = caps.memoryAudio,
+              .supportsModData       = true,
+              .supportsScreenPreview = caps.screenPreview,
+              .supportsBlockRaycast  = caps.blockRaycast,
     };
     result.supportsCameraRoll    = caps.cameraRoll;
     result.supportsHideParticles = caps.hideParticles;
+    result.supportsSolidSky      = caps.solidSky;
     return result;
 }
 
 void GameRuntimeReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const& context) {
+    mArchiveHasServerResourcePacks = context.hasServerResourcePacks;
+    mServerResourcePackStatus =
+        unmountedPackStatus(mArchiveHasServerResourcePacks, mRuntime.capabilities().resourcePacks);
     advanceEnvironmentGeneration();
     mStreamer.resetInjectCounts();
     clearPendingPersistentOps();
@@ -144,12 +156,25 @@ void GameRuntimeReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const
 }
 
 void GameRuntimeReplayBackend::reloadReplayResourcePacks(std::filesystem::path const& replayFile) {
-    if (!replayFile.empty()) {
-        (void)mRuntime.mountReplayResourcePacks(replayFile);
+    using ports::ServerResourcePackStatus;
+    auto status = unmountedPackStatus(
+        mArchiveHasServerResourcePacks || !replayFile.empty(),
+        mRuntime.capabilities().resourcePacks
+    );
+    if (!replayFile.empty() && status == ServerResourcePackStatus::None) {
+        status = mRuntime.mountReplayResourcePacks(replayFile) ? ServerResourcePackStatus::Loaded
+                                                               : ServerResourcePackStatus::Failed;
     } else {
         mRuntime.unmountReplayResourcePacks();
     }
+    mServerResourcePackStatus = status;
 }
+
+ports::ServerResourcePackStatus GameRuntimeReplayBackend::serverResourcePackStatus() const noexcept {
+    return mServerResourcePackStatus.load();
+}
+
+void GameRuntimeReplayBackend::setUsingPersistentChunks(bool enabled) { mUsingPersistentChunks = enabled; }
 
 void GameRuntimeReplayBackend::mergeCompatibilityStats(format::ReplayCompatibilityReport& report) const {
     report.droppedPackets +=
@@ -199,9 +224,7 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     mEntityVisibility.invalidate();
     mRuntime.clearEntityVisibility();
     mRuntime.setWorldEnvActive(true);
-    if (!spec.replayFile.empty()) {
-        (void)mRuntime.mountReplayResourcePacks(spec.replayFile);
-    }
+    reloadReplayResourcePacks(spec.replayFile);
     integration::ModDataRegistry::instance().beginReplaySession();
     mModSessionActive = true;
 
@@ -212,6 +235,8 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
 }
 
 void GameRuntimeReplayBackend::leaveReplayWorld() {
+    mArchiveHasServerResourcePacks = false;
+    mServerResourcePackStatus      = ports::ServerResourcePackStatus::None;
     resetPauseState();
     clearPendingPersistentOps();
     if (mRuntime.capabilities().screenPreview
@@ -266,6 +291,7 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
         mRuntime.clearEntityVisibility();
         mRuntime.setExportTimelineActive(false);
         mRuntime.unmountReplayResourcePacks();
+        mServerResourcePackStatus = ports::ServerResourcePackStatus::None;
         mRuntime.setSolidSky(false, 0);
         mRuntime.setWorldEnvActive(false);
         mRuntime.clearCameraOverride();
@@ -331,8 +357,7 @@ GameRuntimeReplayBackend::prepareSnapshot(int32_t, core::format::PlaybackSnapsho
     return ports::SnapshotPrepareResult::Failed;
 }
 
-void GameRuntimeReplayBackend::beginSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) {
-    (void)prepareSnapshot(chunkIndex, ctx);
+void GameRuntimeReplayBackend::beginSnapshot(int32_t, core::format::PlaybackSnapshotContext const& ctx) {
     clearPendingPersistentOps();
     mSeekDrainActive = true;
     cancelScreenProbe();
@@ -815,7 +840,7 @@ void GameRuntimeReplayBackend::clearPendingDispatches() {
 }
 
 bool GameRuntimeReplayBackend::isSeekDrainPending() const noexcept {
-    return mRuntime.capabilities().seekFreeze && mSeekDrainActive.load(std::memory_order_acquire);
+    return mSeekDrainActive.load(std::memory_order_acquire);
 }
 
 void GameRuntimeReplayBackend::setObserverPose(keyframe::CameraRenderState const& pose) {
@@ -1079,6 +1104,7 @@ DimensionEnsureOutcome GameRuntimeReplayBackend::ensureDimension(
     std::chrono::steady_clock::time_point now
 ) {
     auto const outcome = mDimensionCoordinator.ensure(dimensionId, pose, false, now, [this] {
+        if (!mRuntime.capabilities().dimensionChange) return false;
         advanceEnvironmentGeneration();
         if (mRuntime.capabilities().screenPreview) (void)closeScreenPreview();
         clearPendingDispatches();

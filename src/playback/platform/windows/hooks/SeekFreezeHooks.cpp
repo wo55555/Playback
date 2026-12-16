@@ -17,6 +17,7 @@
 #include "mc/client/game/MinecraftGame.h"
 #include "mc/util/Timer.h"
 
+#include <atomic>
 #include <chrono>
 
 namespace playback::editor::graphics {
@@ -24,6 +25,7 @@ namespace playback::editor::graphics {
 namespace {
 
 core::replay::SeekFreezeController gController;
+std::atomic_bool                   gInstalled{};
 
 LL_TYPE_INSTANCE_HOOK(
     SeekFreezeUpdateGraphicsHook,
@@ -89,16 +91,17 @@ LL_TYPE_INSTANCE_HOOK(
 } // namespace
 
 bool hookSeekFreeze(bool enable) {
-    static bool installed{};
     if (enable) {
-        if (!installed) installed = SeekFreezeUpdateGraphicsHook::hook() == 0;
-        ports::logInfo("Seek freeze hooks: updateGraphics={}", installed);
-        return installed;
+        if (!gInstalled) gInstalled = SeekFreezeUpdateGraphicsHook::hook() == 0;
+        ports::logInfo("Seek freeze hooks: updateGraphics={}", gInstalled.load());
+        return gInstalled;
     }
-    if (installed && SeekFreezeUpdateGraphicsHook::unhook()) installed = false;
+    if (gInstalled && SeekFreezeUpdateGraphicsHook::unhook()) gInstalled = false;
     gController.reset();
-    return !installed;
+    return !gInstalled;
 }
+
+bool isSeekFreezeHooked() noexcept { return gInstalled.load(std::memory_order_acquire); }
 
 bool isSeekDisplayFrozen() noexcept { return gController.isDisplayFrozen(); }
 

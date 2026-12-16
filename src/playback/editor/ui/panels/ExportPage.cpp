@@ -209,10 +209,15 @@ float computeWidestExportLabel(bool supportsVideo, float scale, float ctrlH) {
 namespace export_page_detail {
 
 bool gSupportsVideoExport = true;
+bool gSupportsSolidSky    = false;
 
 void setSupportsVideoExport(bool supported) noexcept { gSupportsVideoExport = supported; }
 
 bool supportsVideoExport() noexcept { return gSupportsVideoExport; }
+
+void setSupportsSolidSky(bool supported) noexcept { gSupportsSolidSky = supported; }
+
+bool supportsSolidSky() noexcept { return gSupportsSolidSky; }
 
 std::vector<ex::ExportPreset> pngSequenceBuiltInPresets();
 
@@ -429,8 +434,8 @@ void ExportPage::ensureInitialized() {
         return;
     }
     mCaps.reset();
-    auto const pngPresets = export_page_detail::pngSequenceBuiltInPresets();
-    auto const nativeIt   = std::find_if(pngPresets.begin(), pngPresets.end(), [](ex::ExportPreset const& preset) {
+    auto const pngPresets    = export_page_detail::pngSequenceBuiltInPresets();
+    auto const nativeIt      = std::find_if(pngPresets.begin(), pngPresets.end(), [](ex::ExportPreset const& preset) {
         return preset.id == "builtin.png-native";
     });
     bool const nativeSurface = ports::platformHost().traits().exportsAtNativeSurfaceSize;
@@ -493,6 +498,7 @@ void ExportPage::updateReadiness(EditorFrameContext const& ctx) {
     auto const  traits        = ports::platformHost().traits();
     bool const  supportsVideo = state.capabilities.ffmpegVideoExport && traits.supportsVideoEncoding;
     export_page_detail::setSupportsVideoExport(supportsVideo);
+    export_page_detail::setSupportsSolidSky(state.capabilities.supportsSolidSky);
     if (supportsVideo) {
         mCaps = ex::detectedEncoderCapabilities();
     } else {
@@ -675,7 +681,7 @@ void ExportPage::updateReadiness(EditorFrameContext const& ctx) {
                 mPreflight.valid = false;
                 break;
             }
-            mFrameCount += compiled.plan->frameCount;
+            mFrameCount   += compiled.plan->frameCount;
             auto const& p  = *compiled.plan;
             if (firstPlan) {
                 mPreflight.requestedStartTick = p.requestedStartTick;
@@ -709,12 +715,12 @@ void ExportPage::updateReadiness(EditorFrameContext const& ctx) {
         mCaps,
         hasExternalTracks && traits.supportsExternalAudio,
         softwareSummaryLabel,
-        ex::queryTransparentBackground(base)
+        ex::queryTransparentBackground(base, state.capabilities.supportsSolidSky)
     );
     if (mReadiness.ready) {
         bool const formatAvailable = s.container == ex::ExportContainer::PngSequence || supportsVideo;
-        bool const nativeSize      = traits.exportsAtNativeSurfaceSize && s.resolutionX == 0 && s.resolutionY == 0
-                               && s.ssaa == 1;
+        bool const nativeSize =
+            traits.exportsAtNativeSurfaceSize && s.resolutionX == 0 && s.resolutionY == 0 && s.ssaa == 1;
         bool const validCapture = nativeSize
                                || ((s.resolutionX >= export_page_detail::kMinExportDimension
                                     && s.resolutionY >= export_page_detail::kMinExportDimension
@@ -917,14 +923,14 @@ void ExportPage::drawFooter(EditorFrameContext const& ctx) {
                 nativeH = static_cast<uint32_t>(std::lround(display.y));
             }
         }
-        auto const bytes = ex::estimateOutputBytes(s, mFrameCount, encoderName, &stats, nativeW, nativeH);
+        auto const  bytes = ex::estimateOutputBytes(s, mFrameCount, encoderName, &stats, nativeW, nativeH);
         std::string line;
         if (isPngOnly) {
             double const durationSec = static_cast<double>(mFrameCount) / static_cast<double>(std::max(1, fps()));
-            line                      = "playback.refactorEditor.export.rangeDuration"_tr(durationSec, mFrameCount)
-                 + " · " + "playback.refactorEditor.export.estimateApprox"_tr(ex::formatByteRange(bytes));
+            line = "playback.refactorEditor.export.rangeDuration"_tr(durationSec, mFrameCount) + " · "
+                 + "playback.refactorEditor.export.estimateApprox"_tr(ex::formatByteRange(bytes));
         } else {
-            line = "playback.refactorEditor.export.estimateApprox"_tr(ex::formatByteRange(bytes));
+            line  = "playback.refactorEditor.export.estimateApprox"_tr(ex::formatByteRange(bytes));
             line += "playback.refactorEditor.export.estimateBasis"_tr();
         }
         if (auto const seconds = ex::estimateDurationSeconds(s, mFrameCount, stats)) {
@@ -1271,7 +1277,7 @@ void ExportPage::drawModalContent(EditorFrameContext const& ctx, ImTextureID pre
                 : orderedClips.empty() ? "playback.refactorEditor.export.disabledSingleClipNone"
                                        : nullptr,
             };
-            int mode = static_cast<int>(s.rangeMode);
+            int mode              = static_cast<int>(s.rangeMode);
             gCompactControlHeight = ctrlH;
             if (export_page_detail::segmented("##compact-range-mode", labels, mode, reasons)) {
                 s.rangeMode = static_cast<ex::ExportRangeMode>(mode);
