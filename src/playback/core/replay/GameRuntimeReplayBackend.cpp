@@ -238,12 +238,12 @@ bool GameRuntimeReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const
             return false;
         }
         if (!launch->prepareStartGame(packets, error) || !launch->prepareRecordedBlockRegistry(packets, error)
-            || !launch->prepareRecordedItemRegistry(packets, error)
-            || !launch->prepareCustomDimensions(packets, error)) {
+            || !launch->prepareRecordedItemRegistry(packets, error)) {
             (void)launch->disableReplayResourcePacks(nullptr);
             mServerResourcePackStatus = ports::ServerResourcePackStatus::None;
             return false;
         }
+        launch->prepareCustomDimensions(packets, context.snapshotContexts);
     }
     return true;
 }

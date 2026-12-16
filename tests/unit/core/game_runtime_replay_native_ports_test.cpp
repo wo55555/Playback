@@ -30,6 +30,8 @@ struct FakeNativeWorldLaunch final : ports::INativeWorldLaunch {
     Path                          mounted, reload;
     int                           restoreTick{-1}, ticks{}, sweeps{}, leaves{}, disables{};
     std::vector<std::string>      preparation;
+    SnapshotContexts              snapshots;
+    bool                          dimensionConfigValid{};
 
     bool enterReplayWorld(core::replay::ReplayWorldSpec const& spec, std::string*) override {
         level = spec.levelName;
@@ -52,7 +54,10 @@ struct FakeNativeWorldLaunch final : ports::INativeWorldLaunch {
     bool prepareStartGame(ConfigurationPackets p, std::string*) override { return record("start", p); }
     bool prepareRecordedBlockRegistry(ConfigurationPackets p, std::string*) override { return record("blocks", p); }
     bool prepareRecordedItemRegistry(ConfigurationPackets p, std::string*) override { return record("items", p); }
-    bool prepareCustomDimensions(ConfigurationPackets p, std::string*) override { return record("dimensions", p); }
+    void prepareCustomDimensions(ConfigurationPackets configPackets, SnapshotContexts snapshotContexts) override {
+        dimensionConfigValid = record("dimensions", configPackets);
+        snapshots            = snapshotContexts;
+    }
     bool schedulePendingReload(Path const& file, int tick, std::string*) override {
         reload      = file;
         restoreTick = tick;
@@ -242,7 +247,11 @@ TEST(GameRuntimeReplayNativePortsTest, WorldLaunchPortDelegationAndLifecycleObse
     archive.filePath               = "native.zip";
     archive.hasServerResourcePacks = true;
     archive.initialConfigPackets.push_back({packets::StartGame, "cfg"});
+    archive.snapshotContexts.resize(2);
     ASSERT_TRUE(backend.onArchiveOpened(archive));
+    EXPECT_TRUE(h.world.dimensionConfigValid);
+    EXPECT_EQ(h.world.snapshots.size(), archive.snapshotContexts.size());
+    EXPECT_EQ(h.world.snapshots.data(), archive.snapshotContexts.data());
     EXPECT_EQ(h.world.mounted, archive.filePath);
     EXPECT_EQ(backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::Loaded);
     EXPECT_EQ(h.world.preparation, (std::vector<std::string>{"mount", "start", "blocks", "items", "dimensions"}));

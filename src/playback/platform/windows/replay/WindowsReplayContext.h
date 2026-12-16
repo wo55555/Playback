@@ -74,6 +74,8 @@ struct WindowsReplayContext {
     std::optional<::Vec3>                            lastPrimedWeatherPos;
     uint8_t                                          memorySoundSlot{0};
     std::function<bool(ItemStack const&, int, bool)> divertFollowedHudItem;
+    std::function<bool(Packet const&)>               beforeInjectLevelChunk;
+    std::function<void(Packet const&)>               rollbackInjectLevelChunk;
 
     Player*                        refreshReplayPlayerAndDimension();
     [[nodiscard]] Level*           replayLevel() const noexcept;

@@ -178,8 +178,24 @@ bool WindowsGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
         trustSkin(skin);
     }
 
-    replay::WindowsReplayContext::InjectionGuard guard(*context, packet.get());
-    packet->mHandler->handle(handler->mServerGuid.get(), *handler, packet);
+    decltype(context->rollbackInjectLevelChunk) rollback;
+    if (id == MinecraftPacketIds::FullChunkData) {
+        decltype(context->beforeInjectLevelChunk) before;
+        {
+            std::scoped_lock lock(context->stateMutex);
+            before   = context->beforeInjectLevelChunk;
+            rollback = context->rollbackInjectLevelChunk;
+        }
+        if (before && !before(*packet)) return false;
+    }
+
+    try {
+        replay::WindowsReplayContext::InjectionGuard guard(*context, packet.get());
+        packet->mHandler->handle(handler->mServerGuid.get(), *handler, packet);
+    } catch (...) {
+        if (rollback) rollback(*packet);
+        return false;
+    }
     return true;
 } catch (...) {
     return false;

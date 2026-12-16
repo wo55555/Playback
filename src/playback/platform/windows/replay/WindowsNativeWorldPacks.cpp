@@ -1,0 +1,307 @@
+#include "playback/platform/windows/replay/WindowsNativeWorldLaunch.h"
+
+#include "playback/game/Services.h"
+#include "playback/game/compat/PackCompat.h"
+#include "playback/game/compat/SdkCompat.h"
+#include "playback/io/ReplayResourcePacks.h"
+#include "playback/ports/PlatformHost.h"
+#include "playback/ports/PortLogger.h"
+
+#include "mc/client/game/ClientInstance.h"
+#include "mc/deps/core/resource/PackIdVersion.h"
+#include "mc/deps/core/string/HashedString.h"
+#include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
+#include "mc/deps/nbt/CompoundTag.h"
+#include "mc/network/MinecraftPacketIds.h"
+#include "mc/network/MinecraftPackets.h"
+#include "mc/network/packet/ItemData.h"
+#include "mc/network/packet/ItemRegistryPacket.h"
+#include "mc/network/packet/PackInfoData.h"
+#include "mc/network/packet/PacksInfoData.h"
+#include "mc/network/packet/ResourcePackStackPacket.h"
+#include "mc/network/packet/ResourcePacksInfoPacket.h"
+#include "mc/network/packet/StartGamePacket.h"
+#include "mc/resources/IResourcePackRepository.h"
+#include "mc/world/item/registry/ItemRegistryManager.h"
+#include "mc/world/item/registry/ItemRegistryRef.h"
+#if __has_include("mc/world/level/block/definition/ServerBlockProperty.h")
+#include "mc/world/level/block/definition/ServerBlockProperty.h"
+#endif
+
+#include <format>
+#include <stdexcept>
+#include <utility>
+
+namespace playback::platform::windows::replay {
+namespace {
+
+core::format::SerializedPacket const*
+lastPacket(WindowsNativeWorldLaunch::ConfigurationPackets packets, MinecraftPacketIds id) {
+    for (auto it = packets.rbegin(); it != packets.rend(); ++it) {
+        if (it->packetId == static_cast<uint16_t>(id)) return &*it;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+bool WindowsNativeWorldLaunch::mountReplayResourcePacks(
+    std::filesystem::path const& replayFile,
+    ConfigurationPackets         packets,
+    std::string*                 error
+) {
+    if (error) error->clear();
+    releaseReplayResourcePacks();
+    mReplayFilePath                        = replayFile;
+    mReplayHasServerResourcePacks          = false;
+    mLoadedWithServerResourcePacksDisabled = false;
+
+    auto decodePacket = [](core::format::SerializedPacket const& serialized) {
+        auto packet = MinecraftPackets::createPacket(static_cast<MinecraftPacketIds>(serialized.packetId));
+        if (!packet) throw std::runtime_error("Unable to create a recorded resource-pack packet");
+
+        ReadOnlyBinaryStream stream(serialized.payload, false);
+        if (!packet->read(stream) || !stream.ensureReadCompleted()) {
+            throw std::runtime_error(
+                std::format("Unable to decode recorded resource-pack packet {}", serialized.packetId)
+            );
+        }
+        return packet;
+    };
+
+    try {
+        auto client = game::clientInstance();
+        if (!client) throw std::runtime_error("Unable to mount replay resource packs without a client");
+
+        std::shared_ptr<ResourcePacksInfoPacket> info;
+        if (auto const* serialized = lastPacket(packets, MinecraftPacketIds::ResourcePacksInfo)) {
+            info = std::static_pointer_cast<ResourcePacksInfoPacket>(decodePacket(*serialized));
+            if (!game::compat::resourcePacksOf(*info).empty()) mReplayHasServerResourcePacks = true;
+        }
+        std::shared_ptr<ResourcePackStackPacket> stack;
+        if (auto const* serialized = lastPacket(packets, MinecraftPacketIds::ResourcePackStack)) {
+            stack = std::static_pointer_cast<ResourcePackStackPacket>(decodePacket(*serialized));
+            if (!stack->mTexturePackIdsAndVersions->empty()) mReplayHasServerResourcePacks = true;
+        }
+
+        if (ports::platformHost().config().replay.disableServerResourcePacks) {
+            return disableReplayResourcePacks(error);
+        }
+
+        bool  mountFailed = false;
+        auto& repository  = client->getResourcePackRepository();
+        if (info) {
+            auto keys                        = game::compat::collectPacksInfoKeys(*info);
+            mReplayCachedResourcePacksLoaded = true;
+            repository.addCachedResourcePacks(&keys);
+            // Embedded packs take precedence over the local download cache.
+            try {
+                mMountedReplayPacks = io::packs::mountReplayPacks(repository, *info, mReplayFilePath);
+            } catch (std::exception const& exception) {
+                mountFailed = true;
+                ports::portLogger().warn(
+                    "Unable to mount embedded resource packs, using the local cache: {}",
+                    exception.what()
+                );
+            }
+        }
+
+        if (!stack || !info) {
+            if (mReplayHasServerResourcePacks) {
+                mServerResourcePackStatus.store(ports::ServerResourcePackStatus::Failed, std::memory_order_release);
+            }
+            return true;
+        }
+        mReplayResourcePacksInfo.store(std::move(info), std::memory_order_release);
+        mReplayResourcePackStack.store(std::move(stack), std::memory_order_release);
+        if (mReplayHasServerResourcePacks) {
+            mServerResourcePackStatus.store(
+                mountFailed ? ports::ServerResourcePackStatus::Failed : ports::ServerResourcePackStatus::Loaded,
+                std::memory_order_release
+            );
+        }
+        return true;
+    } catch (std::exception const& exception) {
+        if (error) *error = exception.what();
+    } catch (...) {
+        if (error) *error = "Unable to mount replay resource packs";
+    }
+    releaseReplayResourcePacks();
+    mServerResourcePackStatus.store(ports::ServerResourcePackStatus::Failed, std::memory_order_release);
+    return false;
+}
+
+bool WindowsNativeWorldLaunch::disableReplayResourcePacks(std::string* error) {
+    if (error) error->clear();
+    releaseReplayResourcePacks();
+    mLoadedWithServerResourcePacksDisabled = true;
+    if (mReplayHasServerResourcePacks) {
+        mServerResourcePackStatus.store(ports::ServerResourcePackStatus::Skipped, std::memory_order_release);
+    }
+    return true;
+}
+
+std::shared_ptr<ResourcePacksInfoPacket const> WindowsNativeWorldLaunch::getReplayResourcePacksInfo() const {
+    return mReplayResourcePacksInfo.load(std::memory_order_acquire);
+}
+
+std::shared_ptr<ResourcePackStackPacket const> WindowsNativeWorldLaunch::getReplayResourcePackStack() const {
+    return mReplayResourcePackStack.load(std::memory_order_acquire);
+}
+
+ports::ServerResourcePackStatus WindowsNativeWorldLaunch::serverResourcePackStatus() const noexcept {
+    return mServerResourcePackStatus.load(std::memory_order_acquire);
+}
+
+void WindowsNativeWorldLaunch::releaseReplayResourcePacks() {
+    mReplayResourcePacksInfo.store(nullptr, std::memory_order_release);
+    mReplayResourcePackStack.store(nullptr, std::memory_order_release);
+    mServerResourcePackStatus.store(ports::ServerResourcePackStatus::None, std::memory_order_release);
+    if (!mReplayCachedResourcePacksLoaded) return;
+    mReplayCachedResourcePacksLoaded = false;
+
+    if (auto client = game::clientInstance()) {
+        try {
+            client->getResourcePackRepository().removePacksLoadedFromCache();
+        } catch (std::exception const& exception) {
+            ports::portLogger().error(
+                "Unable to release replay resource packs loaded from cache: {}",
+                exception.what()
+            );
+        } catch (...) {
+            ports::portLogger().error("Unable to release replay resource packs loaded from cache");
+        }
+    }
+    // Remove files only after dropping the repository's cache sources pointing at the mount.
+    if (mMountedReplayPacks) {
+        io::packs::removeMountedPacks(*mMountedReplayPacks);
+        mMountedReplayPacks.reset();
+    }
+}
+
+bool WindowsNativeWorldLaunch::prepareStartGame(ConfigurationPackets packets, std::string* error) {
+    if (error) error->clear();
+    std::lock_guard lock(mRecordedBlockRegistryMutex);
+    mReplayStartGame.reset();
+    mRecordedBlockRegistryApplied = false;
+
+    auto const* serialized = lastPacket(packets, MinecraftPacketIds::StartGame);
+    if (!serialized) {
+        ports::portLogger().debug("Replay contains no recorded StartGame packet; custom blocks stay unregistered");
+        return true;
+    }
+
+    try {
+        auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::StartGame);
+        if (!packet) throw std::runtime_error("Unable to create a recorded StartGame packet");
+
+        ReadOnlyBinaryStream stream(serialized->payload, false);
+        if (!packet->read(stream) || !stream.ensureReadCompleted()) {
+            throw std::runtime_error("Unable to decode the recorded StartGame packet");
+        }
+
+        auto startGame = std::static_pointer_cast<StartGamePacket>(std::move(packet));
+        ports::portLogger().debug("Replay carries {} recorded block properties", startGame->mBlockProperties->size());
+        mReplayStartGame = std::move(startGame);
+    } catch (std::exception const& exception) {
+        ports::portLogger().error("Unable to prepare the recorded block registry: {}", exception.what());
+    } catch (...) {
+        ports::portLogger().error("Unable to prepare the recorded block registry");
+    }
+    return true;
+}
+
+bool WindowsNativeWorldLaunch::prepareRecordedItemRegistry(ConfigurationPackets packets, std::string* error) {
+    if (error) error->clear();
+    std::lock_guard lock(mReplayItemRegistryMutex);
+    mReplayItemRegistryPayload.clear();
+    mRecordedItemRegistryApplied.store(false, std::memory_order_release);
+    if (auto const* serialized = lastPacket(packets, MinecraftPacketIds::ItemRegistryPacket)) {
+        mReplayItemRegistryPayload = serialized->payload;
+    } else {
+        ports::portLogger().warn("Replay has no item registry; custom items in this recording stay unresolved");
+    }
+    return true;
+}
+
+bool WindowsNativeWorldLaunch::hasRecordedItemRegistry() const noexcept {
+    std::lock_guard lock(mReplayItemRegistryMutex);
+    return !mReplayItemRegistryPayload.empty();
+}
+
+std::shared_ptr<ItemRegistryPacket const> WindowsNativeWorldLaunch::takeRecordedItemRegistry() {
+    std::string payload;
+    {
+        std::lock_guard lock(mReplayItemRegistryMutex);
+        payload.swap(mReplayItemRegistryPayload);
+    }
+    if (payload.empty()) return nullptr;
+
+    auto restore = [&] {
+        std::lock_guard lock(mReplayItemRegistryMutex);
+        if (mReplayItemRegistryPayload.empty()) mReplayItemRegistryPayload = std::move(payload);
+    };
+    auto decode = [&]() -> std::shared_ptr<ItemRegistryPacket const> {
+        auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::ItemRegistryPacket);
+        if (!packet) throw std::runtime_error("Unable to create a recorded item registry packet");
+
+        ReadOnlyBinaryStream stream(payload, false);
+        if (!packet->read(stream) || !stream.ensureReadCompleted()) {
+            throw std::runtime_error("Unable to decode the recorded item registry");
+        }
+        mRecordedItemRegistryApplied.store(true, std::memory_order_release);
+        return std::static_pointer_cast<ItemRegistryPacket const>(std::move(packet));
+    };
+
+    // ItemRegistryPacket::read asserts without a live thread-local registry. Keep the bytes for a later
+    // join packet if neither the dispatcher nor the client has installed a registry yet.
+    try {
+        if (ItemRegistryManager::getItemRegistry().mWeakRegistry.expired()) {
+            auto client = game::clientInstance();
+            if (!client) {
+                restore();
+                ports::portLogger().error(
+                    "Unable to decode the recorded item registry because the client is unavailable"
+                );
+                return nullptr;
+            }
+            auto registry = client->getItemRegistry();
+            if (registry.mWeakRegistry.expired()) {
+                restore();
+                ports::portLogger().error(
+                    "Unable to decode the recorded item registry because the client item registry is not ready"
+                );
+                return nullptr;
+            }
+            ItemRegistryManager::ScopedItemRegistry scope(registry.mWeakRegistry);
+            return decode();
+        }
+        return decode();
+    } catch (std::exception const& exception) {
+        ports::portLogger().error("Unable to prepare the recorded item registry: {}", exception.what());
+    } catch (...) {
+        ports::portLogger().error("Unable to prepare the recorded item registry");
+    }
+    return nullptr;
+}
+
+void WindowsNativeWorldLaunch::logRecordedItemRegistryApplied(ItemRegistryPacket const& packet) const {
+    auto client = game::clientInstance();
+    if (!client) return;
+    auto const registry = client->getItemRegistry();
+    // lookupByName locks the ref and asserts when it is empty.
+    if (registry.mWeakRegistry.expired()) return;
+
+    int custom   = 0;
+    int resolved = 0;
+    for (auto const& item : *packet.mItems) {
+        auto const& name = item.mName->getString();
+        if (name.starts_with("minecraft:")) continue;
+        ++custom;
+        if (registry.lookupByName(HashedString{name})) ++resolved;
+    }
+    ports::portLogger()
+        .info("Registered recorded item ids items={} custom={} resolved={}", packet.mItems->size(), custom, resolved);
+}
+
+} // namespace playback::platform::windows::replay

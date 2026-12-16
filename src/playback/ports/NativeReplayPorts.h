@@ -31,6 +31,7 @@ struct NativeWorldLaunchState {
 class INativeWorldLaunch {
 public:
     using ConfigurationPackets = std::span<core::format::SerializedPacket const>;
+    using SnapshotContexts     = std::span<core::format::PlaybackSnapshotContext const>;
 
     virtual ~INativeWorldLaunch() = default;
     [[nodiscard]] virtual bool enterReplayWorld(core::replay::ReplayWorldSpec const& spec, std::string* error) = 0;
@@ -45,7 +46,7 @@ public:
     [[nodiscard]] virtual bool prepareStartGame(ConfigurationPackets packets, std::string* error)             = 0;
     [[nodiscard]] virtual bool prepareRecordedBlockRegistry(ConfigurationPackets packets, std::string* error) = 0;
     [[nodiscard]] virtual bool prepareRecordedItemRegistry(ConfigurationPackets packets, std::string* error)  = 0;
-    [[nodiscard]] virtual bool prepareCustomDimensions(ConfigurationPackets packets, std::string* error)      = 0;
+    virtual void prepareCustomDimensions(ConfigurationPackets configPackets, SnapshotContexts snapshotContexts) = 0;
     [[nodiscard]] virtual bool
     schedulePendingReload(std::filesystem::path const& filePath, int restoreTick, std::string* error) = 0;
     [[nodiscard]] virtual bool hasPendingReload() const noexcept                                      = 0;

@@ -129,8 +129,10 @@ void WindowsReplayContext::resetForSessionEnd() {
     recordedLocalPlayerId.reset();
     dirtySnapshotColumns.clear();
     lastPrimedWeatherPos.reset();
-    memorySoundSlot       = 0;
-    divertFollowedHudItem = nullptr;
+    memorySoundSlot          = 0;
+    divertFollowedHudItem    = nullptr;
+    beforeInjectLevelChunk   = nullptr;
+    rollbackInjectLevelChunk = nullptr;
 }
 
 } // namespace playback::platform::windows::replay
