@@ -17,7 +17,7 @@
 
 namespace playback::testing::fakes {
 
-class FakeGameRuntime final : public ports::IGameRuntime {
+class FakeGameRuntime final : public ports::IGameRuntime, public ports::IDimensionRuntime {
 public:
     [[nodiscard]] ports::RuntimeCapabilities capabilities() const noexcept override { return caps; }
 
@@ -144,6 +144,26 @@ public:
         return dimensionTransitionScreenVisible;
     }
 
+    void requestDimensionTeleport(ports::DimensionTeleportRequest request, Completion completion) override {
+        teleportRequests.push_back(std::move(request));
+        teleportCompletions.push_back(std::move(completion));
+        if (autoCompleteTeleport) completeTeleport(teleportRequests.size() - 1, teleportResult);
+    }
+
+    void completeTeleport(std::size_t index, ports::DimensionTeleportStatus status) {
+        auto completion = teleportCompletions.at(index);
+        if (completion) completion({teleportRequests.at(index).generation, status});
+    }
+
+    [[nodiscard]] ports::DimensionTransitionSnapshot readDimensionTransitionSnapshot() const noexcept override {
+        return dimensionSnapshot;
+    }
+
+    [[nodiscard]] bool sendDimensionChangeAck() override {
+        ++ackCalls;
+        return ackResult;
+    }
+
     void emitInboundPacket(uint16_t packetId, std::string payload) {
         if (inboundPacketObserver) {
             inboundPacketObserver(packetId, std::move(payload));
@@ -225,6 +245,14 @@ public:
     bool    dimensionReadsSupported{true};
     int32_t localDimensionId{-1};
     bool    dimensionTransitionScreenVisible{false};
+
+    std::vector<ports::DimensionTeleportRequest> teleportRequests;
+    std::vector<Completion>                      teleportCompletions;
+    bool                                         autoCompleteTeleport{true};
+    ports::DimensionTeleportStatus               teleportResult{ports::DimensionTeleportStatus::Succeeded};
+    ports::DimensionTransitionSnapshot           dimensionSnapshot;
+    bool                                         ackResult{true};
+    int                                          ackCalls{0};
 };
 
 } // namespace playback::testing::fakes

@@ -5,10 +5,12 @@
 #include "playback/core/replay/ReplayWeatherMode.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -30,6 +32,47 @@ struct LivePose {
     float pitch{0.0f};
     float fov{70.0f};
     bool  valid{false};
+};
+
+struct DimensionCancelToken {
+    std::shared_ptr<std::atomic<bool>> state;
+
+    [[nodiscard]] bool isCancelled() const noexcept { return state && state->load(std::memory_order_acquire); }
+};
+
+struct DimensionTeleportRequest {
+    uint64_t                generation{0};
+    int32_t                 targetDimensionId{0};
+    std::optional<LivePose> targetPose;
+    bool                    relocateWithinDimension{false};
+    DimensionCancelToken    cancellation;
+};
+
+enum class DimensionTeleportStatus : uint8_t { Succeeded, Failed, Cancelled };
+
+struct DimensionTeleportResult {
+    uint64_t                generation{0};
+    DimensionTeleportStatus status{DimensionTeleportStatus::Failed};
+};
+
+struct DimensionTransitionSnapshot {
+    int32_t localDimensionId{-1};
+    bool    playerAvailable{false};
+    bool    clientAvailable{false};
+    bool    waitingForAck{false};
+    bool    loadingScreenVisible{false};
+    bool    readyToRender{false};
+};
+
+class IDimensionRuntime {
+public:
+    using Completion = std::function<void(DimensionTeleportResult)>;
+
+    virtual ~IDimensionRuntime() = default;
+
+    virtual void requestDimensionTeleport(DimensionTeleportRequest request, Completion completion) = 0;
+    [[nodiscard]] virtual DimensionTransitionSnapshot readDimensionTransitionSnapshot() const noexcept = 0;
+    [[nodiscard]] virtual bool sendDimensionChangeAck() = 0;
 };
 
 struct WorldEntitySnapshot {
