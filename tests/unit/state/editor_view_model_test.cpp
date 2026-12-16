@@ -275,7 +275,7 @@ TEST_F(EditorViewModelTest, SyncDomainStateDisplaysHistoryToastAndExportErrorOnc
     EXPECT_FALSE(vm_.uiState().feedback.error.open);
 
     // A later fault with no message and no error code still opens the dialog.
-    domain.exportStatus.state   = ExportState::Idle;
+    domain.exportStatus.state = ExportState::Idle;
     domain.exportStatus.message.clear();
     domain.exportStatus.error = playback::exporting::ExportError::None;
     vm_.syncDomainState(domain, 0.016f);
@@ -308,9 +308,70 @@ TEST_F(EditorViewModelTest, ResetSessionSavesPreferencesAndClearsTransientState)
     EXPECT_FALSE(vm_.uiState().feedback.error.open);
 }
 
+TEST_F(EditorViewModelTest, GatesEveryExportPresetBeforeChangingUiOrConsumingSequenceNumbers) {
+    vm_.initialize();
+    auto domain                     = makeDomainState("replays/test.playback");
+    domain.capabilities.videoExport = true;
+    vm_.syncDomainState(domain, 0.0f);
+    vm_.dispatch(actions::OpenExportScene{"previous_scene"});
+    ASSERT_EQ(vm_.uiState().exportPresetRequest.seq, 1ULL);
+
+    auto check = [&](ExportState state, bool allowed, char const* scenario) {
+        SCOPED_TRACE(scenario);
+        domain.exportStatus.state = state;
+        vm_.syncDomainState(domain, 0.0f);
+        EXPECT_EQ(canOpenExport(vm_.uiState()), allowed);
+        EXPECT_EQ(vm_.canOpenExport(), allowed);
+
+        auto dispatch = [&](EditorUiAction const& action, char const* preset) {
+            SCOPED_TRACE(preset);
+            vm_.dispatch(actions::OpenSettingsModal{});
+            vm_.dispatch(actions::SetInspectorDrawerOpen{true});
+            vm_.dispatch(actions::OpenTickInput{TickInputTarget::Playhead, 40, 0, 200});
+            auto const previous = vm_.uiState().exportPresetRequest;
+
+            vm_.dispatch(action);
+            auto const& ui = vm_.uiState();
+            if (allowed) {
+                EXPECT_EQ(ui.activeModal, EditorModal::Export);
+                EXPECT_FALSE(ui.inspectorDrawerOpen);
+                EXPECT_FALSE(ui.tickInput.open);
+                EXPECT_EQ(ui.exportPresetRequest.seq, previous.seq + 1);
+            } else {
+                EXPECT_EQ(ui.activeModal, EditorModal::Settings);
+                EXPECT_TRUE(ui.inspectorDrawerOpen);
+                EXPECT_TRUE(ui.tickInput.open);
+                EXPECT_EQ(ui.exportPresetRequest, previous);
+            }
+        };
+        dispatch(actions::OpenExportDialog{}, "dialog");
+        dispatch(actions::OpenExportSingleClip{"clip_0"}, "single clip");
+        dispatch(actions::OpenExportScene{"scene_2"}, "scene");
+    };
+
+    check(ExportState::Preparing, false, "preparing");
+    check(ExportState::Running, false, "running");
+    check(ExportState::Paused, false, "paused");
+    check(ExportState::Finalizing, false, "finalizing");
+    check(ExportState::Cancelling, false, "cancelling");
+    check(ExportState::Completed, true, "completed");
+    check(ExportState::Cancelled, true, "cancelled");
+    check(ExportState::Faulted, true, "faulted");
+
+    domain.capabilities.videoExport = false;
+    check(ExportState::Idle, false, "video export unsupported");
+    domain.capabilities.videoExport = true;
+    domain.totalTicks               = 0;
+    check(ExportState::Idle, false, "empty replay");
+    domain.totalTicks = 1;
+    check(ExportState::Idle, true, "idle with one tick");
+}
+
 TEST_F(EditorViewModelTest, DispatchesExportPresetAndInspectorFocusRequests) {
     vm_.initialize();
-    vm_.syncDomainState(makeDomainState("replays/test.playback"), 0.0f);
+    auto domain                     = makeDomainState("replays/test.playback");
+    domain.capabilities.videoExport = true;
+    vm_.syncDomainState(domain, 0.0f);
 
     auto const initialPage = vm_.uiState().inspectorPage;
     vm_.dispatch(actions::SetInspectorDrawerOpen{true});

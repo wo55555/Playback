@@ -269,9 +269,7 @@ void CompactMenuModal::draw(EditorShellPanels& panels, EditorFrameContext const&
             float const cellW  = std::max(1.0f, (innerW - colGap) * 0.5f);
             float const cellH  = 72.0f * s;
 
-            bool const exportActive = ctx.state.exportStatus.state == exporting::ExportState::Running
-                                   || ctx.state.exportStatus.state == exporting::ExportState::Paused;
-            bool const canExport  = ctx.state.capabilities.videoExport && ctx.state.totalTicks > 0 && !exportActive;
+            bool const canExport  = state::editor::canOpenExport(ctx.ui);
             bool const hasReceipt = ctx.ui.exportUi.hasLastCompletedExport;
 
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {0.0f, 0.0f});

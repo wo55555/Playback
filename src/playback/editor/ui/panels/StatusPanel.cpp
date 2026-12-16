@@ -75,9 +75,8 @@ void StatusPanel::draw(EditorFrameContext const& ctx) {
             std::min(exportStatus.totalFrames, std::max(exportStatus.submittedFrames, exportStatus.writtenFrames));
         percent = static_cast<int>(completed * 100 / exportStatus.totalFrames);
     }
-    bool const canOpenExport = state.capabilities.videoExport && state.totalTicks > 0;
-    auto const status =
-        sb::exportStatusText(exportStatus.state, percent, canOpenExport, ctx.ui.exportUi.readiness);
+    bool const  canOpenExport = state::editor::canOpenExport(ctx.ui);
+    auto const  status = sb::exportStatusText(exportStatus.state, percent, canOpenExport, ctx.ui.exportUi.readiness);
     std::string rightText;
     std::string rightTooltip;
     switch (status.kind) {

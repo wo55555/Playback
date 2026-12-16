@@ -590,8 +590,7 @@ void TimelinePanel::drawContextMenus(EditorFrameContext const& ctx) {
                 ctx.submitAction(std::move(action));
             }
             ImGui::Separator();
-            bool const canExport = ctx.state.capabilities.videoExport
-                                && !exporting::isExportActive(ctx.state.exportStatus.state) && ctx.state.totalTicks > 0;
+            bool const canExport = state::editor::canOpenExport(ctx.ui);
             if (ImGui::MenuItem(
                     "playback.refactorEditor.timeline.exportScene"_tr().c_str(),
                     nullptr,
@@ -736,8 +735,7 @@ void TimelinePanel::drawContextMenus(EditorFrameContext const& ctx) {
                 ctx.submitAction(std::move(action));
             }
             ImGui::Separator();
-            bool const canExport = ctx.state.capabilities.videoExport
-                                && !exporting::isExportActive(ctx.state.exportStatus.state) && ctx.state.totalTicks > 0;
+            bool const canExport = state::editor::canOpenExport(ctx.ui);
             if (ImGui::MenuItem(
                     "playback.refactorEditor.timeline.exportClip"_tr().c_str(),
                     nullptr,

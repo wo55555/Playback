@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 
 namespace playback::audio::fmod {
@@ -8,6 +9,12 @@ struct CApi;
 
 // Hooks on the game's FMOD system that let the export-audio capture drive the mixer itself.
 namespace playback::audio::hooks {
+
+struct FmodSystemSnapshot {
+    void*    system{nullptr};
+    uint64_t generation{0};
+};
+[[nodiscard]] FmodSystemSnapshot currentSystemSnapshot() noexcept;
 
 // Returns true only when every hook the audio export needs is installed.
 bool install();

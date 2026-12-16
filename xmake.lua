@@ -794,6 +794,7 @@ local playback_unit_test_files = {
     "tests/unit/core/export_audio_ledger_test.cpp",
     "tests/unit/core/file_browser_model_test.cpp",
     "tests/unit/core/format_codec_test.cpp",
+    "tests/unit/core/gain_stage_lifecycle_test.cpp",
     "tests/unit/core/game_runtime_replay_support_test.cpp",
     "tests/unit/core/game_runtime_replay_native_ports_test.cpp",
     "tests/unit/core/hud_and_overlay_policy_test.cpp",

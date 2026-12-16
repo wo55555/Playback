@@ -1,4 +1,4 @@
-﻿#include "EditorMenuBar.h"
+#include "EditorMenuBar.h"
 
 #include "playback/core/i18n/I18n.h"
 #include "playback/editor/input/KeyMap.h"
@@ -155,7 +155,6 @@ void EditorMenuBar::draw(EditorFrameContext const& ctx) {
 
 void EditorMenuBar::drawMenus(EditorFrameContext const& ctx) {
     auto const& state          = ctx.state;
-    auto const& capabilities   = state.capabilities;
     auto const  exportActive   = exporting::isExportActive(state.exportStatus.state);
     auto const  exportShortcut = input::KeyMap::displayString(input::EditorKeybind::OpenExport);
     auto const  undoShortcut   = input::KeyMap::displayString(input::EditorKeybind::Undo);
@@ -191,7 +190,7 @@ void EditorMenuBar::drawMenus(EditorFrameContext const& ctx) {
                     "playback.refactorEditor.menu.exportEllipsis"_tr().c_str(),
                     exportShortcut.c_str(),
                     false,
-                    capabilities.videoExport && !exportActive && state.totalTicks > 0
+                    state::editor::canOpenExport(ctx.ui)
                 )) {
                 ctx.dispatch(state::editor::actions::OpenExportDialog{});
             }

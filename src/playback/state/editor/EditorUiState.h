@@ -127,43 +127,43 @@ struct TimelineCapabilities {
 };
 
 struct EditorUiState {
-    state::EditorState                                       domain{};
-    state::editing::model::SelectionModel                    selection{};
-    EditorWorkspaceMode                                      mode{EditorWorkspaceMode::Edit};
-    InspectorPage                                            inspectorPage{InspectorPage::Selection};
-    EditorModal                                              activeModal{EditorModal::None};
-    TickInputState                                           tickInput{};
-    TimelineTool                                             timelineTool{TimelineTool::Select};
-    ShortcutKeyframeLensMode                                 shortcutKeyframeLensMode{ShortcutKeyframeLensMode::FreeCamera};
-    bool                                                     viewportMaximized{false};
-    bool                                                     cameraPathVisible{true};
-    bool                                                     infoOverlayVisible{false};
-    bool                                                     autoPreviewEnabled{true};
-    bool                                                     snapEnabled{true};
-    core::ui::guides::GuideSet                               compositionGuides{};
-    float                                                    detailsWidthRatio{0.215f};
-    float                                                    timelineHeightRatio{0.281f};
-    float                                                    trackListWidthRatio{0.18f};
-    float                                                    timelineZoomScale{1.0f};
-    float                                                    timelineHorizontalScroll{0.0f};
-    float                                                    videoAspectRatio{16.0f / 9.0f};
-    core::ui::UiScaleTier                                    uiScaleTier{core::ui::UiScaleTier::Auto};
-    core::ui::LayoutPreference                               layoutPreference{core::ui::LayoutPreference::Auto};
-    std::optional<ports::InputMode>                          simulatedInputMode{};
-    bool                                                     inspectorDrawerOpen{false};
-    bool                                                     compactTimelineExpanded{false};
-    bool                                                     compactTimelinePinned{false};
-    bool                                                     thirdPersonOrbitModeActive{false};
-    std::array<bool, visuals::HudElementCount>               hudElementsShown{true, true, true, true, true, true, true, true};
-    PreviewAudioUiState                                      previewAudio{};
-    ExportUiState                                            exportUi{};
-    TimelineCapabilities                                     timelineCapabilities{};
-    feedback::FeedbackState                                  feedback{};
-    InspectorFocusRequest                                    focusRequest{};
-    ExportPresetRequest                                      exportPresetRequest{};
-    TimelineIntent                                           lastTimelineIntent{};
-    std::string                                              activeReplayPath;
-    std::map<std::string, ports::TimelineViewPreferences>    timelineViewPreferences;
+    state::EditorState                         domain{};
+    state::editing::model::SelectionModel      selection{};
+    EditorWorkspaceMode                        mode{EditorWorkspaceMode::Edit};
+    InspectorPage                              inspectorPage{InspectorPage::Selection};
+    EditorModal                                activeModal{EditorModal::None};
+    TickInputState                             tickInput{};
+    TimelineTool                               timelineTool{TimelineTool::Select};
+    ShortcutKeyframeLensMode                   shortcutKeyframeLensMode{ShortcutKeyframeLensMode::FreeCamera};
+    bool                                       viewportMaximized{false};
+    bool                                       cameraPathVisible{true};
+    bool                                       infoOverlayVisible{false};
+    bool                                       autoPreviewEnabled{true};
+    bool                                       snapEnabled{true};
+    core::ui::guides::GuideSet                 compositionGuides{};
+    float                                      detailsWidthRatio{0.215f};
+    float                                      timelineHeightRatio{0.281f};
+    float                                      trackListWidthRatio{0.18f};
+    float                                      timelineZoomScale{1.0f};
+    float                                      timelineHorizontalScroll{0.0f};
+    float                                      videoAspectRatio{16.0f / 9.0f};
+    core::ui::UiScaleTier                      uiScaleTier{core::ui::UiScaleTier::Auto};
+    core::ui::LayoutPreference                 layoutPreference{core::ui::LayoutPreference::Auto};
+    std::optional<ports::InputMode>            simulatedInputMode{};
+    bool                                       inspectorDrawerOpen{false};
+    bool                                       compactTimelineExpanded{false};
+    bool                                       compactTimelinePinned{false};
+    bool                                       thirdPersonOrbitModeActive{false};
+    std::array<bool, visuals::HudElementCount> hudElementsShown{true, true, true, true, true, true, true, true};
+    PreviewAudioUiState                        previewAudio{};
+    ExportUiState                              exportUi{};
+    TimelineCapabilities                       timelineCapabilities{};
+    feedback::FeedbackState                    feedback{};
+    InspectorFocusRequest                      focusRequest{};
+    ExportPresetRequest                        exportPresetRequest{};
+    TimelineIntent                             lastTimelineIntent{};
+    std::string                                activeReplayPath;
+    std::map<std::string, ports::TimelineViewPreferences> timelineViewPreferences;
 
     [[nodiscard]] bool isHudElementShown(visuals::HudElement element) const noexcept {
         auto const index = static_cast<std::size_t>(element);
@@ -174,5 +174,10 @@ struct EditorUiState {
         return domain.project;
     }
 };
+
+[[nodiscard]] inline bool canOpenExport(EditorUiState const& state) noexcept {
+    return state.domain.capabilities.videoExport && state.domain.totalTicks > 0
+        && !exporting::isExportActive(state.domain.exportStatus.state);
+}
 
 } // namespace playback::state::editor

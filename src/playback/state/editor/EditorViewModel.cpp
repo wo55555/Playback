@@ -668,6 +668,7 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
 
                 // Export & Range
                 [&](actions::OpenExportDialog const&) {
+                    if (!state::editor::canOpenExport(s)) return false;
                     s.activeModal         = EditorModal::Export;
                     s.inspectorDrawerOpen = false;
                     s.tickInput.open      = false;
@@ -676,6 +677,7 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     return true;
                 },
                 [&](actions::OpenExportSingleClip const& act) {
+                    if (!state::editor::canOpenExport(s)) return false;
                     s.activeModal         = EditorModal::Export;
                     s.inspectorDrawerOpen = false;
                     s.tickInput.open      = false;
@@ -687,6 +689,7 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     return true;
                 },
                 [&](actions::OpenExportScene const& act) {
+                    if (!state::editor::canOpenExport(s)) return false;
                     s.activeModal         = EditorModal::Export;
                     s.inspectorDrawerOpen = false;
                     s.tickInput.open      = false;
@@ -1026,6 +1029,8 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
 }
 
 EditorUiState const& EditorViewModel::uiState() const noexcept { return mStore.value(); }
+
+bool EditorViewModel::canOpenExport() const noexcept { return state::editor::canOpenExport(uiState()); }
 
 core::util::StateStore<EditorUiState> const& EditorViewModel::store() const noexcept { return mStore; }
 

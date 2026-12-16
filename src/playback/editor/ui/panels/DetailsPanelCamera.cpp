@@ -693,8 +693,7 @@ bool DetailsPanel::drawClip(EditorFrameContext const& ctx) {
             ctx.submitAction(std::move(action));
         }
         property::separator();
-        bool const canExport = ctx.state.capabilities.videoExport
-                            && !exporting::isExportActive(ctx.state.exportStatus.state) && project->totalTicks > 0;
+        bool const canExport = state::editor::canOpenExport(ctx.ui) && project->totalTicks > 0;
         if (property::actionButton(
                 "playback.refactorEditor.details.exportClip"_tr().c_str(),
                 canExport,

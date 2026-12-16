@@ -1,6 +1,9 @@
 #pragma once
 
+#include "playback/core/audio/GainStageLifecycle.h"
 #include "playback/ports/GameAudioGainStage.h"
+
+#include <memory>
 
 namespace playback::platform::windows {
 
@@ -13,10 +16,13 @@ public:
     void reset() override;
 
 private:
-    void* mDspSystem{nullptr};
-    void* mMaster{nullptr};
-    void* mDsp{nullptr};
-    bool  mAttachFailed{false};
+    void clearStage(core::audio::GainStageDecision decision);
+
+    core::audio::GainStageLifecycle             mLifecycle;
+    std::shared_ptr<core::audio::GainRampState> mRamp;
+    void*                                       mDspSystem{nullptr};
+    void*                                       mMaster{nullptr};
+    void*                                       mDsp{nullptr};
 };
 
 } // namespace playback::platform::windows

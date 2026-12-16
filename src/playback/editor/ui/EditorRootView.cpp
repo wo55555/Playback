@@ -148,7 +148,7 @@ void EditorRootView::resetExportClock() {
     mLastBatchIndex   = 0;
 }
 
-void EditorRootView::consumePendingRequests(state::editor::EditorUiState const& ui, bool exportActive) {
+void EditorRootView::consumePendingRequests(state::editor::EditorUiState const& ui, bool) {
     if (ui.focusRequest.seq != mLastFocusSeq) {
         mLastFocusSeq = ui.focusRequest.seq;
         switch (ui.focusRequest.target) {
@@ -178,7 +178,7 @@ void EditorRootView::consumePendingRequests(state::editor::EditorUiState const& 
     if (ui.exportPresetRequest.seq != mLastExportPresetSeq) {
         mLastExportPresetSeq = ui.exportPresetRequest.seq;
         if (ui.exportPresetRequest.kind != state::editor::ExportPresetRequest::Kind::None
-            && ui.domain.capabilities.videoExport && ui.domain.totalTicks > 0 && !exportActive) {
+            && state::editor::canOpenExport(ui)) {
             auto const project = ui.domain.project;
             int const  inTick  = project ? project->exportInTick : -1;
             int const  outTick = project ? project->exportOutTick : -1;
@@ -928,7 +928,7 @@ void EditorRootView::handleKeyboardShortcuts(EditorFrameContext const& ctx) {
         return;
     }
     if (input::KeyMap::pressed(EditorKeybind::OpenExport)) {
-        if (ctx.state.capabilities.videoExport && ctx.state.totalTicks > 0) {
+        if (state::editor::canOpenExport(ctx.ui)) {
             ctx.dispatch(actions::OpenExportDialog{});
         }
         return;

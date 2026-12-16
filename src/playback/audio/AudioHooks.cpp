@@ -25,6 +25,7 @@ class SoundSystemFMOD;
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <utility>
 
 namespace playback::audio::hooks {
@@ -60,8 +61,11 @@ Hook gPlaySoundHook;
 
 fmod::CApi         gApi;
 Policy             gPolicy;
-std::atomic<void*> gSystem{nullptr};
-std::atomic<void*> gSoundSystem{nullptr};
+std::mutex         gSystemMutex;
+FmodSystemSnapshot gSystem;
+void*              gSoundSystem{nullptr};
+bool               gCapturing{false};
+uint64_t           gInstallEpoch{0};
 std::atomic<bool>  gGateUpdateFloat{false};
 thread_local bool  gDrivingUpdateFloat = false;
 
@@ -73,14 +77,29 @@ void resolve(HMODULE module, char const* name, Fn& out) {
 #endif
 
 int updateDetour(void* system) {
+    {
+        std::lock_guard lock(gSystemMutex);
+        if (gCapturing && system != gSystem.system) gSystem = {system, gSystem.generation + 1};
+    }
     if (gPolicy.shouldGateUpdate && gPolicy.shouldGateUpdate()) return 0; // FMOD_OK; the export ledger drives mixing.
-    gSystem.store(system);
     return reinterpret_cast<OrigUpdateFn>(gUpdateHook.original)(system);
 }
 
 int initDetour(void* system, int maxChannels, unsigned flags, void* extra) {
+    uint64_t epoch;
+    {
+        std::lock_guard lock(gSystemMutex);
+        epoch = gInstallEpoch;
+    }
     int const result = reinterpret_cast<InitFn>(gInitHook.original)(system, maxChannels, flags, extra);
-    if (result == 0 && gPolicy.onSystemReady) gPolicy.onSystemReady(system);
+    if (result != 0) return result;
+    {
+        std::lock_guard lock(gSystemMutex);
+        if (!gCapturing || epoch != gInstallEpoch) return result;
+        // A successful re-init invalidates DSP handles even when FMOD reuses the address.
+        gSystem = {system, gSystem.generation + 1};
+    }
+    if (gPolicy.onSystemReady) gPolicy.onSystemReady(system);
     return result;
 }
 
@@ -99,7 +118,10 @@ int playSoundDetour(void* system, void* sound, void* group, bool paused, void** 
 // Capture the live instance, then either swallow the game's own drive (while the export owns the mixer) or run the
 // game-layer tick (unpause + listeners + cleanup + one System::update).
 void updateFloatDetour(void* soundSystem, float dt) {
-    gSoundSystem.store(soundSystem, std::memory_order_relaxed);
+    {
+        std::lock_guard lock(gSystemMutex);
+        if (gCapturing) gSoundSystem = soundSystem;
+    }
     if (gGateUpdateFloat.load(std::memory_order_relaxed) && !gDrivingUpdateFloat) return;
     reinterpret_cast<OrigUpdateFloatFn>(gUpdateFloatHook.original)(soundSystem, dt);
 }
@@ -334,6 +356,10 @@ bool install() {
     if (!installHook(gPlaySoundHook, &playSoundDetour, "System::playSound") || !gApi.channelStop || !gApi.groupGetName)
         ports::logWarn("Preview audio: silent while paused is unavailable");
 
+    {
+        std::lock_guard lock(gSystemMutex);
+        gCapturing = true;
+    }
     std::array const installed{
         installHook(gUpdateHook, &updateDetour, "System::update"),
         installHook(gInitHook, &initDetour, "System::init"),
@@ -353,6 +379,13 @@ bool install() {
 
 void uninstall() {
     preview::reset();
+    {
+        std::lock_guard lock(gSystemMutex);
+        gCapturing = false;
+        ++gInstallEpoch;
+        gSystem      = {nullptr, gSystem.generation + 1};
+        gSoundSystem = nullptr;
+    }
     gPolicy = {};
     gGateUpdateFloat.store(false, std::memory_order_relaxed);
     removeHook(gPlaySoundHook, &playSoundDetour);
@@ -368,11 +401,19 @@ void setPolicy(Policy policy) { gPolicy = std::move(policy); }
 
 OrigUpdateFn origUpdateFn() { return reinterpret_cast<OrigUpdateFn>(gUpdateHook.original); }
 
-void* currentSystem() { return gSystem.load(); }
+FmodSystemSnapshot currentSystemSnapshot() noexcept {
+    std::lock_guard lock(gSystemMutex);
+    return gSystem;
+}
+
+void* currentSystem() { return currentSystemSnapshot().system; }
 
 OrigUpdateFloatFn origUpdateFloatFn() { return reinterpret_cast<OrigUpdateFloatFn>(gUpdateFloatHook.original); }
 
-void* currentSoundSystem() { return gSoundSystem.load(); }
+void* currentSoundSystem() {
+    std::lock_guard lock(gSystemMutex);
+    return gSoundSystem;
+}
 
 void setGateUpdateFloat(bool gate) { gGateUpdateFloat.store(gate, std::memory_order_relaxed); }
 

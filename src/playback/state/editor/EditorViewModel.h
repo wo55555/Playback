@@ -68,6 +68,7 @@ public:
 
     [[nodiscard]] EditorUiState const&                         uiState() const noexcept;
     [[nodiscard]] core::util::StateStore<EditorUiState> const& store() const noexcept;
+    [[nodiscard]] bool                                         canOpenExport() const noexcept;
 
     [[nodiscard]] state::editing::model::SelectionModel&       selection() noexcept;
     [[nodiscard]] state::editing::model::SelectionModel const& selection() const noexcept;

@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <jni.h>
 #include <memory>
+#include <mutex>
 #include <utility>
 
 #if defined(PLAYBACK_ANDROID_PRELOADER)
@@ -23,7 +24,10 @@ namespace {
 
 fmod::CApi                    gApi{};
 std::shared_ptr<Policy const> gPolicy;
-std::atomic<void*>            gSystem{}, gSoundSystem{};
+std::mutex                    gSystemMutex;
+FmodSystemSnapshot            gSystem{};
+void*                         gSoundSystem{};
+uint64_t                      gHookEpoch{};
 std::atomic<bool>             gGateUpdateFloat{};
 thread_local unsigned         gDriveDepth{};
 
@@ -181,17 +185,37 @@ void resolveApi() {
     }
 }
 
+// Caller holds gSystemMutex. A successful init can reuse the same address.
+void captureSystem(void* system, bool initialized = false) {
+    if (initialized || (system && gSystem.system != system)) {
+        gSystem.system = system;
+        ++gSystem.generation;
+    }
+}
+
 int updateDetour(void* system) {
+    {
+        std::lock_guard lock(gSystemMutex);
+        if (gHookEpoch & 1) captureSystem(system);
+    }
     auto policy = std::atomic_load(&gPolicy);
     if (policy && policy->shouldGateUpdate && policy->shouldGateUpdate()) return fmod::FMOD_OK;
-    gSystem.store(system);
     return origUpdateFn()(system);
 }
 
 int initDetour(void* system, int channels, unsigned flags, void* extra) {
+    uint64_t epoch;
+    {
+        std::lock_guard lock(gSystemMutex);
+        epoch = gHookEpoch;
+    }
     int const result = reinterpret_cast<decltype(&initDetour)>(gInit.original)(system, channels, flags, extra);
     if (result == fmod::FMOD_OK) {
-        gSystem.store(system);
+        {
+            std::lock_guard lock(gSystemMutex);
+            if (!(epoch & 1) || epoch != gHookEpoch) return result;
+            captureSystem(system, true);
+        }
         auto policy = std::atomic_load(&gPolicy);
         if (policy && policy->onSystemReady) policy->onSystemReady(system);
     }
@@ -211,11 +235,15 @@ int playSoundDetour(void* system, void* sound, void* group, Flag paused, void** 
 }
 
 void updateFloatDetour(void* soundSystem, float dt) {
-    gSoundSystem.store(soundSystem);
-    if (soundSystem && gFmodSystemOff >= 0 && !gSystem.load()) {
-        auto const* field    = static_cast<uint8_t const*>(soundSystem) + gFmodSystemOff;
-        void*       expected = nullptr;
-        gSystem.compare_exchange_strong(expected, *reinterpret_cast<void* const*>(field));
+    {
+        std::lock_guard lock(gSystemMutex);
+        if (gHookEpoch & 1) {
+            gSoundSystem = soundSystem;
+            if (soundSystem && gFmodSystemOff >= 0) {
+                auto const* field = static_cast<uint8_t const*>(soundSystem) + gFmodSystemOff;
+                captureSystem(*reinterpret_cast<void* const*>(field));
+            }
+        }
     }
     if (gGateUpdateFloat.load() && !gDriveDepth) return;
     origUpdateFloatFn()(soundSystem, dt);
@@ -248,8 +276,13 @@ bool install() {
 #if defined(PLAYBACK_ANDROID_PRELOADER)
     if (gStreamPause.handle.installed()) return true;
     auto const targets = platform::android::AndroidGameRuntime::instance().soundSystemFmodTargets();
-    gFmodSystemOff     = targets.fmodSystemOff;
-    gLibrary           = dlopen("libfmod.so", RTLD_NOLOAD | RTLD_NOW);
+    {
+        std::lock_guard lock(gSystemMutex);
+        // Odd epochs accept captures; invalidate in-flight init calls across uninstall/reinstall.
+        ++gHookEpoch;
+        gFmodSystemOff = targets.fmodSystemOff;
+    }
+    gLibrary = dlopen("libfmod.so", RTLD_NOLOAD | RTLD_NOW);
     if (!gLibrary) gLibrary = dlopen("libfmod.so", RTLD_LAZY);
     resolveApi();
     if (!gUpdate.attach(resolve("_ZN4FMOD6System6updateEv", "FMOD_System_Update"), &updateDetour)
@@ -286,10 +319,15 @@ void uninstall() {
     gUpdateFloat.reset();
     gInit.reset();
     gUpdate.reset();
-    gSystem.store(nullptr);
-    gSoundSystem.store(nullptr);
-    gFmodSystemOff = -1;
-    gApi           = {};
+    {
+        std::lock_guard lock(gSystemMutex);
+        if (gHookEpoch & 1) ++gHookEpoch;
+        gSystem.system = nullptr;
+        ++gSystem.generation;
+        gSoundSystem   = nullptr;
+        gFmodSystemOff = -1;
+    }
+    gApi = {};
 #if defined(PLAYBACK_ANDROID_PRELOADER)
     gCppPlaySound = nullptr;
     gCppSetPaused = nullptr;
@@ -300,11 +338,18 @@ void uninstall() {
 }
 
 void setPolicy(Policy policy) { std::atomic_store(&gPolicy, std::make_shared<Policy const>(std::move(policy))); }
-OrigUpdateFn      origUpdateFn() { return reinterpret_cast<OrigUpdateFn>(gUpdate.original); }
-void*             currentSystem() { return gSystem.load(); }
+OrigUpdateFn       origUpdateFn() { return reinterpret_cast<OrigUpdateFn>(gUpdate.original); }
+FmodSystemSnapshot currentSystemSnapshot() noexcept {
+    std::lock_guard lock(gSystemMutex);
+    return gSystem;
+}
+void*             currentSystem() { return currentSystemSnapshot().system; }
 OrigUpdateFloatFn origUpdateFloatFn() { return reinterpret_cast<OrigUpdateFloatFn>(gUpdateFloat.original); }
-void*             currentSoundSystem() { return gSoundSystem.load(); }
-void              setGateUpdateFloat(bool gate) { gGateUpdateFloat.store(gate); }
+void*             currentSoundSystem() {
+    std::lock_guard lock(gSystemMutex);
+    return gSoundSystem;
+}
+void setGateUpdateFloat(bool gate) { gGateUpdateFloat.store(gate); }
 UpdateFloatDriveScope::UpdateFloatDriveScope() { ++gDriveDepth; }
 UpdateFloatDriveScope::~UpdateFloatDriveScope() { --gDriveDepth; }
 OrigEnableFn          origEnableFn() { return reinterpret_cast<OrigEnableFn>(gEnable.original); }
