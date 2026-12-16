@@ -140,25 +140,24 @@ public:
     [[nodiscard]] virtual LivePose                         readLivePose() const              = 0;
     [[nodiscard]] virtual std::vector<WorldEntitySnapshot> queryWorldEntities() const        = 0;
 
-    // Optional game-thread, screen preview and world queries.
-    [[nodiscard]] virtual bool        isOnGameThread() const noexcept { return false; }
+    [[nodiscard]] virtual bool isOnGameThread() const noexcept = 0;
+    [[nodiscard]] virtual std::optional<RuntimeVec3>
+    clipCameraRay(RuntimeVec3 const& anchor, RuntimeVec3 const& target) const = 0;
+
+    // Optional screen preview controls and world queries.
     [[nodiscard]] virtual std::string topScreenName() const { return {}; }
     virtual bool                      popTopScreenIfExpected(std::string_view /*expected*/) { return false; }
     virtual void                      setContainerKeepOpen(bool /*enabled*/) {}
     [[nodiscard]] virtual uint64_t    containerKeepOpenOverrides() const noexcept { return 0; }
     [[nodiscard]] virtual bool        hasEntity(int64_t /*uniqueId*/) const { return false; }
     [[nodiscard]] virtual bool hasBlockEntity(int32_t /*x*/, int32_t /*y*/, int32_t /*z*/) const { return false; }
-    [[nodiscard]] virtual std::optional<RuntimeVec3>
-    clipCameraRay(RuntimeVec3 const& /*anchor*/, RuntimeVec3 const& /*target*/) const {
-        return std::nullopt;
-    }
 
     // Camera, simulation and HUD controls
     virtual void applyCameraOverride(float x, float y, float z, float yaw, float pitch, float fov) = 0;
     virtual void clearCameraOverride()                                                             = 0;
     virtual void setThirdPerson(bool thirdPerson)                                                  = 0;
     virtual void setSimulationPaused(bool paused)                                                  = 0;
-    virtual void setLevelSimPaused(bool paused) { (void)paused; }
+    virtual void setLevelSimPaused(bool paused)                                                    = 0;
     virtual void setSimulationTimeScale(float speed)                                               = 0;
     virtual void setHudHidden(bool hidden)                                                         = 0;
 
@@ -173,8 +172,8 @@ public:
     virtual void                   setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick) = 0;
     virtual void                   enqueueGameThread(GameThreadTask task)                                        = 0;
     [[nodiscard]] virtual bool     injectPacketOnGameThread(uint16_t packetId, std::string_view payload)         = 0;
-    [[nodiscard]] virtual uint64_t subChunkRequestCount() const noexcept { return 0; }
-    [[nodiscard]] virtual std::vector<std::string> takePendingSubChunkRequests() { return {}; }
+    [[nodiscard]] virtual uint64_t subChunkRequestCount() const noexcept                                         = 0;
+    [[nodiscard]] virtual std::vector<std::string> takePendingSubChunkRequests()                                 = 0;
 
     // Optional persistent replay updates. Block batches report the number of dropped entries.
     [[nodiscard]] virtual uint32_t
@@ -186,39 +185,29 @@ public:
         return false;
     }
 
-    // Set the level time on the game thread. Default: no-op.
-    virtual void applyWorldTime(int32_t /*ticks*/) {}
-    // Write the dimension weather levels (rain, lightning, fog). Default: no-op.
-    virtual void pinWeather(float /*rain*/, float /*lightning*/, float /*fog*/) {}
-    // Freeze or release the daylight cycle (time-object stopped flag). Default: no-op.
-    virtual void setDaylightCycleStopped(bool /*stopped*/) {}
-    // Enable or disable visual world-environment hooks for the active replay session. Default: no-op.
-    virtual void setWorldEnvActive(bool /*active*/) {}
-    // Publish recorded world time state for visual hooks. Default: no-op.
-    virtual void publishWorldTimeState(int /*recordedTicks*/, bool /*daylightRunning*/, float /*partialTick*/) {}
-    // Publish optional time-of-day override for visual hooks. Default: no-op.
-    virtual void publishWorldTimeOverride(std::optional<double> /*ticks*/) {}
-    // Publish weather override mode for visual hooks. Default: no-op.
-    virtual void publishWeatherOverride(core::replay::ReplayWeatherMode /*mode*/) {}
-    // True when readLocalDimensionId reports real ids. Default false: the id is always unknown (-1),
-    // so a replay backend must not wait on a dimension it can never observe. A runtime that can read
-    // ids only after the local player exists reports false until the first id >= 0 of the session.
-    [[nodiscard]] virtual bool supportsDimensionReads() const noexcept { return false; }
-    // Local player dimension id, or -1 when unknown.
-    [[nodiscard]] virtual int32_t readLocalDimensionId() const noexcept { return -1; }
-    // True while a loading or progress screen covers a dimension transition.
-    [[nodiscard]] virtual bool isDimensionTransitionScreenVisible() const noexcept { return false; }
+    // Apply level time and dimension weather on the game thread.
+    virtual void applyWorldTime(int32_t ticks)                      = 0;
+    virtual void pinWeather(float rain, float lightning, float fog) = 0;
+    virtual void setDaylightCycleStopped(bool stopped)              = 0;
 
-    // Solid sky override, entity visibility, particles, export timeline, and replay resource packs. Default: no-op.
-    virtual void               setSolidSky(bool /*enabled*/, uint32_t /*color*/) {}
-    virtual void               setEntityVisibility(core::replay::EntityVisibilityState const& /*state*/) {}
-    virtual void               clearEntityVisibility() {}
-    virtual void               clearReplayParticles() {}
-    virtual void               setExportTimelineActive(bool /*active*/) {}
+    // Publish recorded state and overrides to the replay environment hooks.
+    virtual void setWorldEnvActive(bool active)                                                    = 0;
+    virtual void publishWorldTimeState(int recordedTicks, bool daylightRunning, float partialTick) = 0;
+    virtual void publishWorldTimeOverride(std::optional<double> ticks)                             = 0;
+    virtual void publishWeatherOverride(core::replay::ReplayWeatherMode mode)                      = 0;
+
+    // Replay visuals and export timeline
+    virtual void setSolidSky(bool enabled, uint32_t color)                             = 0;
+    virtual void setEntityVisibility(core::replay::EntityVisibilityState const& state) = 0;
+    virtual void clearEntityVisibility()                                               = 0;
+    virtual void clearReplayParticles()                                                = 0;
+    virtual void setExportTimelineActive(bool active)                                  = 0;
+
+    // Optional replay resource packs
     [[nodiscard]] virtual bool mountReplayResourcePacks(std::filesystem::path const& /*replayFile*/) { return false; }
     virtual void               unmountReplayResourcePacks() {}
 
-    // The name and audio bytes are borrowed for the duration of the call.
+    // Optional memory audio. The name and audio bytes are borrowed for the duration of the call.
     virtual bool playMemorySound(RuntimeMemorySoundRequest const&) { return false; }
     virtual void clearMemorySoundCache() {}
 };

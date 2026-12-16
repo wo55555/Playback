@@ -114,10 +114,7 @@ bool GameRuntimeRecordingBackend::isReplayMode() const noexcept {
 bool GameRuntimeRecordingBackend::isInWorld() const noexcept { return mRuntime.isInWorld() || mRuntime.isInServer(); }
 
 std::optional<int32_t> GameRuntimeRecordingBackend::readLiveDimensionId() const noexcept {
-    if (!mRuntime.supportsDimensionReads()) {
-        return std::nullopt;
-    }
-    int32_t const dimId = mRuntime.readLocalDimensionId();
+    int32_t const dimId = mRuntime.dimensionRuntime().readDimensionTransitionSnapshot().localDimensionId;
     if (dimId < 0) {
         return std::nullopt;
     }

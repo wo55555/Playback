@@ -130,21 +130,50 @@ public:
         return out;
     }
 
+    struct PublishedWorldTimeState {
+        int   recordedTicks{0};
+        bool  daylightRunning{false};
+        float partialTick{0.0f};
+    };
+
+    struct SolidSkyState {
+        bool     enabled{false};
+        uint32_t color{0};
+    };
+
     void applyWorldTime(int32_t ticks) override { appliedWorldTimes.push_back(ticks); }
 
     void pinWeather(float rain, float lightning, float fog) override { pinnedWeather = {rain, lightning, fog}; }
 
     void setDaylightCycleStopped(bool stopped) override { daylightStoppedCalls.push_back(stopped); }
 
-    [[nodiscard]] ports::IDimensionRuntime& dimensionRuntime() noexcept override { return *this; }
+    void setWorldEnvActive(bool active) override { worldEnvActiveCalls.push_back(active); }
 
-    [[nodiscard]] bool supportsDimensionReads() const noexcept override { return dimensionReadsSupported; }
-
-    [[nodiscard]] int32_t readLocalDimensionId() const noexcept override { return localDimensionId; }
-
-    [[nodiscard]] bool isDimensionTransitionScreenVisible() const noexcept override {
-        return dimensionTransitionScreenVisible;
+    void publishWorldTimeState(int recordedTicks, bool daylightRunning, float partialTick) override {
+        publishedWorldTimeStates.push_back(PublishedWorldTimeState{recordedTicks, daylightRunning, partialTick});
     }
+
+    void publishWorldTimeOverride(std::optional<double> ticks) override {
+        publishedWorldTimeOverrides.push_back(ticks);
+    }
+
+    void publishWeatherOverride(core::replay::ReplayWeatherMode mode) override {
+        publishedWeatherOverrides.push_back(mode);
+    }
+
+    void setSolidSky(bool enabled, uint32_t color) override { solidSkyCalls.push_back(SolidSkyState{enabled, color}); }
+
+    void setEntityVisibility(core::replay::EntityVisibilityState const& state) override {
+        entityVisibilityCalls.push_back(state);
+    }
+
+    void clearEntityVisibility() override { ++clearEntityVisibilityCalls; }
+
+    void clearReplayParticles() override { ++clearReplayParticlesCalls; }
+
+    void setExportTimelineActive(bool active) override { exportTimelineActiveCalls.push_back(active); }
+
+    [[nodiscard]] ports::IDimensionRuntime& dimensionRuntime() noexcept override { return *this; }
 
     void requestDimensionTeleport(ports::DimensionTeleportRequest request, Completion completion) override {
         teleportRequests.push_back(std::move(request));
@@ -243,10 +272,15 @@ public:
     std::vector<int32_t>                                       appliedWorldTimes;
     std::optional<std::tuple<float, float, float>>             pinnedWeather;
     std::vector<bool>                                          daylightStoppedCalls;
-    // Existing backend tests observe dimension ids, so the fake reports them unless a test opts out.
-    bool    dimensionReadsSupported{true};
-    int32_t localDimensionId{-1};
-    bool    dimensionTransitionScreenVisible{false};
+    std::vector<bool>                                          worldEnvActiveCalls;
+    std::vector<PublishedWorldTimeState>                       publishedWorldTimeStates;
+    std::vector<std::optional<double>>                         publishedWorldTimeOverrides;
+    std::vector<core::replay::ReplayWeatherMode>               publishedWeatherOverrides;
+    std::vector<SolidSkyState>                                 solidSkyCalls;
+    std::vector<core::replay::EntityVisibilityState>           entityVisibilityCalls;
+    int                                                        clearEntityVisibilityCalls{0};
+    int                                                        clearReplayParticlesCalls{0};
+    std::vector<bool>                                          exportTimelineActiveCalls;
 
     std::vector<ports::DimensionTeleportRequest> teleportRequests;
     std::vector<Completion>                      teleportCompletions;

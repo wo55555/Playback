@@ -63,9 +63,6 @@ public:
     void                  setExportTimelineActive(bool active) override;
     [[nodiscard]] bool    mountReplayResourcePacks(std::filesystem::path const& replayFile) override;
     void                  unmountReplayResourcePacks() override;
-    [[nodiscard]] bool    supportsDimensionReads() const noexcept override;
-    [[nodiscard]] int32_t readLocalDimensionId() const noexcept override;
-    [[nodiscard]] bool    isDimensionTransitionScreenVisible() const noexcept override;
     [[nodiscard]] ports::IDimensionRuntime& dimensionRuntime() noexcept override;
     void setHudHidden(bool hidden) override;
 

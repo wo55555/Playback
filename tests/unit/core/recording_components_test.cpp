@@ -703,43 +703,34 @@ TEST(GameRuntimeRecordingBackendTest, CurrentDimensionReadsLiveRuntimeAndFallsBa
     testing::fakes::FakeGameRuntime runtime;
     GameRuntimeRecordingBackend     backend(runtime);
 
-    runtime.dimensionReadsSupported = true;
-    runtime.localDimensionId        = 0;
-    auto dim                        = backend.currentDimension();
+    runtime.dimensionSnapshot.localDimensionId = 0;
+    auto dim                                   = backend.currentDimension();
     EXPECT_TRUE(dim.valid);
     EXPECT_EQ(dim.dimensionId, 0);
     EXPECT_EQ(dim.minHeight, -64);
     EXPECT_EQ(dim.maxHeight, 320);
     EXPECT_EQ(dim.name, "Overworld");
 
-    runtime.localDimensionId = 1;
-    dim                      = backend.currentDimension();
+    runtime.dimensionSnapshot.localDimensionId = 1;
+    dim                                        = backend.currentDimension();
     EXPECT_TRUE(dim.valid);
     EXPECT_EQ(dim.dimensionId, 1);
     EXPECT_EQ(dim.minHeight, 0);
     EXPECT_EQ(dim.maxHeight, 128);
     EXPECT_EQ(dim.name, "Nether");
 
-    runtime.localDimensionId = 2;
-    dim                      = backend.currentDimension();
+    runtime.dimensionSnapshot.localDimensionId = 2;
+    dim                                        = backend.currentDimension();
     EXPECT_TRUE(dim.valid);
     EXPECT_EQ(dim.dimensionId, 2);
     EXPECT_EQ(dim.minHeight, 0);
     EXPECT_EQ(dim.maxHeight, 256);
     EXPECT_EQ(dim.name, "TheEnd");
 
-    // Track Nether via idle ChangeDimension packet, then disable or invalidate live reads.
+    // Track Nether via idle ChangeDimension packet, then invalidate live reads.
     backend.onIdleObservedPacket(core::protocol::PacketIds::ChangeDimension, changeDimensionPayload(1));
-    runtime.localDimensionId = -1;
-    dim                      = backend.currentDimension();
-    EXPECT_EQ(dim.dimensionId, 1);
-    EXPECT_EQ(dim.minHeight, 0);
-    EXPECT_EQ(dim.maxHeight, 128);
-    EXPECT_EQ(dim.name, "Nether");
-
-    runtime.localDimensionId        = 2;
-    runtime.dimensionReadsSupported = false;
-    dim                             = backend.currentDimension();
+    runtime.dimensionSnapshot.localDimensionId = -1;
+    dim                                        = backend.currentDimension();
     EXPECT_EQ(dim.dimensionId, 1);
     EXPECT_EQ(dim.minHeight, 0);
     EXPECT_EQ(dim.maxHeight, 128);
@@ -760,7 +751,7 @@ TEST(GameRuntimeRecordingBackendTest, NonOverworldSnapshotBoundsAndRejectsOutOfR
     // Nether rejects StartGame pose above 128.
     {
         testing::fakes::FakeGameRuntime runtime;
-        runtime.localDimensionId = 1;
+        runtime.dimensionSnapshot.localDimensionId = 1;
         GameRuntimeRecordingBackend backend(runtime);
         observeStartGame(backend, 10.0f, 200.0f, -5.0f);
 
@@ -776,7 +767,7 @@ TEST(GameRuntimeRecordingBackendTest, NonOverworldSnapshotBoundsAndRejectsOutOfR
     // Nether rejects StartGame pose below 0.
     {
         testing::fakes::FakeGameRuntime runtime;
-        runtime.localDimensionId = 1;
+        runtime.dimensionSnapshot.localDimensionId = 1;
         GameRuntimeRecordingBackend backend(runtime);
         observeStartGame(backend, 10.0f, -10.0f, -5.0f);
 
@@ -791,7 +782,7 @@ TEST(GameRuntimeRecordingBackendTest, NonOverworldSnapshotBoundsAndRejectsOutOfR
     // Nether rejects out-of-range remembered pose and falls back to in-range StartGame pose.
     {
         testing::fakes::FakeGameRuntime runtime;
-        runtime.localDimensionId = 1;
+        runtime.dimensionSnapshot.localDimensionId = 1;
         GameRuntimeRecordingBackend backend(runtime);
         seedRememberedPose(runtime, backend, 200.0f);
         observeStartGame(backend, 6.0f, 64.0f, -2.0f);
@@ -810,7 +801,7 @@ TEST(GameRuntimeRecordingBackendTest, NonOverworldSnapshotBoundsAndRejectsOutOfR
     // TheEnd uses 0..256 bounds and name "TheEnd".
     {
         testing::fakes::FakeGameRuntime runtime;
-        runtime.localDimensionId = 2;
+        runtime.dimensionSnapshot.localDimensionId = 2;
         GameRuntimeRecordingBackend backend(runtime);
         observeStartGame(backend, 4.0f, 180.0f, 9.0f);
 
@@ -870,7 +861,7 @@ TEST(GameRuntimeRecordingBackendTest, ExtractPacketDimensionParsesChangeDimensio
 
 TEST(GameRuntimeRecordingBackendTest, DimensionTransitionRefreshesSnapshotBoundsAndClearsStalePose) {
     testing::fakes::FakeGameRuntime runtime;
-    runtime.localDimensionId = 0;
+    runtime.dimensionSnapshot.localDimensionId = 0;
     GameRuntimeRecordingBackend backend(runtime);
 
     // Seed a remembered Overworld pose at y=200 (valid in Overworld, out of range in Nether).
@@ -882,7 +873,7 @@ TEST(GameRuntimeRecordingBackendTest, DimensionTransitionRefreshesSnapshotBounds
     EXPECT_NEAR(overworldSeed.bundle.context.y, 200.0f, 1e-3f);
 
     // Transition to Nether without a live pose yet: stale Overworld pose must be cleared.
-    runtime.localDimensionId = -1;
+    runtime.dimensionSnapshot.localDimensionId = -1;
     backend.commitDimensionTransition(1);
     backend.onDimensionChanged(0, 1);
 
@@ -897,7 +888,7 @@ TEST(GameRuntimeRecordingBackendTest, DimensionTransitionRefreshesSnapshotBounds
     EXPECT_NEAR(netherBundle.context.y, kDefaultSeedY, 1e-3f);
 
     // Transition to TheEnd with a fresh live pose.
-    runtime.localDimensionId = 2;
+    runtime.dimensionSnapshot.localDimensionId = 2;
     runtime.livePose         = ports::LivePose{12.0f, 90.0f, -8.0f, 45.0f, 5.0f, 75.0f, true};
     backend.commitDimensionTransition(2);
     backend.onDimensionChanged(1, 2);

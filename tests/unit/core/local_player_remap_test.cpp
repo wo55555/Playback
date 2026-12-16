@@ -337,7 +337,7 @@ TEST(LocalPlayerRemapIntegrationTest, ReplayTrustsSkinBeforeInjectionAndPreserve
     runtime.onGameThread      = true;
     runtime.caps.worldLaunch  = true;
     runtime.caps.packetReplay = true;
-    runtime.localDimensionId  = 0;
+    runtime.dimensionSnapshot.localDimensionId = 0;
     core::replay::GameRuntimeReplayBackend backend(runtime);
     ASSERT_TRUE(backend.enterReplayWorld({}, nullptr));
     backend.applyGamePacket(P::PlayerSkin, buildPlayerSkinPayload(kLocalUuid, false, "skin"));

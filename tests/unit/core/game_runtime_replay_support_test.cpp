@@ -36,11 +36,17 @@ public:
     [[nodiscard]] std::filesystem::path                   worldsRootPath() const override { return {}; }
     [[nodiscard]] ports::LivePose                         readLivePose() const override { return {}; }
     [[nodiscard]] std::vector<ports::WorldEntitySnapshot> queryWorldEntities() const override { return {}; }
+    [[nodiscard]] bool                                    isOnGameThread() const noexcept override { return false; }
+    [[nodiscard]] std::optional<ports::RuntimeVec3>
+    clipCameraRay(ports::RuntimeVec3 const&, ports::RuntimeVec3 const&) const override {
+        return std::nullopt;
+    }
 
     void applyCameraOverride(float, float, float, float, float, float) override {}
     void clearCameraOverride() override {}
     void setThirdPerson(bool) override {}
     void setSimulationPaused(bool) override {}
+    void setLevelSimPaused(bool) override {}
     void setSimulationTimeScale(float) override {}
     void setHudHidden(bool) override {}
 
@@ -53,6 +59,20 @@ public:
     void               setReplayIsolation(bool, bool, bool) override {}
     void               enqueueGameThread(GameThreadTask) override {}
     [[nodiscard]] bool injectPacketOnGameThread(uint16_t, std::string_view) override { return false; }
+    [[nodiscard]] uint64_t                  subChunkRequestCount() const noexcept override { return 0; }
+    [[nodiscard]] std::vector<std::string>  takePendingSubChunkRequests() override { return {}; }
+    void                                    applyWorldTime(int32_t) override {}
+    void                                    pinWeather(float, float, float) override {}
+    void                                    setDaylightCycleStopped(bool) override {}
+    void                                    setWorldEnvActive(bool) override {}
+    void                                    publishWorldTimeState(int, bool, float) override {}
+    void                                    publishWorldTimeOverride(std::optional<double>) override {}
+    void                                    publishWeatherOverride(core::replay::ReplayWeatherMode) override {}
+    void                                    setSolidSky(bool, uint32_t) override {}
+    void                                    setEntityVisibility(core::replay::EntityVisibilityState const&) override {}
+    void                                    clearEntityVisibility() override {}
+    void                                    clearReplayParticles() override {}
+    void                                    setExportTimelineActive(bool) override {}
     [[nodiscard]] ports::IDimensionRuntime& dimensionRuntime() noexcept override { return mDimensionRuntime; }
 
 private:
@@ -83,6 +103,11 @@ public:
     [[nodiscard]] ports::LivePose       readLivePose() const override { return base.readLivePose(); }
     [[nodiscard]] std::vector<ports::WorldEntitySnapshot> queryWorldEntities() const override {
         return base.queryWorldEntities();
+    }
+    [[nodiscard]] bool isOnGameThread() const noexcept override { return base.isOnGameThread(); }
+    [[nodiscard]] std::optional<ports::RuntimeVec3>
+    clipCameraRay(ports::RuntimeVec3 const& anchor, ports::RuntimeVec3 const& target) const override {
+        return base.clipCameraRay(anchor, target);
     }
 
     void applyCameraOverride(float x, float y, float z, float yaw, float pitch, float fov) override {
@@ -131,13 +156,15 @@ public:
     void publishWeatherOverride(core::replay::ReplayWeatherMode mode) override {
         publishedWeatherOverrides.push_back(mode);
     }
+    void setSolidSky(bool enabled, uint32_t color) override { base.setSolidSky(enabled, color); }
+    void setEntityVisibility(core::replay::EntityVisibilityState const& state) override {
+        base.setEntityVisibility(state);
+    }
+    void clearEntityVisibility() override { base.clearEntityVisibility(); }
+    void clearReplayParticles() override { base.clearReplayParticles(); }
+    void setExportTimelineActive(bool active) override { base.setExportTimelineActive(active); }
 
     [[nodiscard]] ports::IDimensionRuntime& dimensionRuntime() noexcept override { return base.dimensionRuntime(); }
-    [[nodiscard]] bool    supportsDimensionReads() const noexcept override { return base.supportsDimensionReads(); }
-    [[nodiscard]] int32_t readLocalDimensionId() const noexcept override { return base.readLocalDimensionId(); }
-    [[nodiscard]] bool    isDimensionTransitionScreenVisible() const noexcept override {
-        return base.isDimensionTransitionScreenVisible();
-    }
 
     bool playMemorySound(ports::RuntimeMemorySoundRequest const& request) override {
         memorySounds.push_back(request);
@@ -160,31 +187,35 @@ std::string encodeSetTimePayload(int32_t ticks) {
     return std::string(buf.view());
 }
 
-TEST(GameRuntimeReplaySupportTest, InterfaceDefaultsAreUnknownAndHidden) {
+TEST(GameRuntimeReplaySupportTest, MinimalDimensionRuntimeSnapshotDefaultsToUnknown) {
     MinimalGameRuntime runtime;
-    EXPECT_FALSE(runtime.supportsDimensionReads());
-    EXPECT_EQ(runtime.readLocalDimensionId(), -1);
-    EXPECT_FALSE(runtime.isDimensionTransitionScreenVisible());
+    auto const         snapshot = runtime.dimensionRuntime().readDimensionTransitionSnapshot();
+    EXPECT_EQ(snapshot.localDimensionId, -1);
+    EXPECT_FALSE(snapshot.playerAvailable);
+    EXPECT_FALSE(snapshot.clientAvailable);
+    EXPECT_FALSE(snapshot.waitingForAck);
+    EXPECT_FALSE(snapshot.loadingScreenVisible);
+    EXPECT_FALSE(snapshot.readyToRender);
 }
 
-TEST(GameRuntimeReplaySupportTest, InterfaceDefaultWritesAreNoOps) {
-    MinimalGameRuntime runtime;
-    runtime.applyWorldTime(12000);
-    runtime.pinWeather(1.0f, 0.5f, 0.25f);
+TEST(GameRuntimeReplaySupportTest, FakeRecordsWorldTimeWeatherAndVisualEnvironmentCalls) {
+    fakes::FakeGameRuntime runtime;
+    runtime.applyWorldTime(0);
+    runtime.applyWorldTime(18000);
+    runtime.pinWeather(0.75f, 1.0f, 0.25f);
     runtime.setDaylightCycleStopped(true);
     runtime.setWorldEnvActive(true);
     runtime.publishWorldTimeState(12000, true, 0.25f);
     runtime.publishWorldTimeOverride(6000.0);
     runtime.publishWeatherOverride(core::replay::ReplayWeatherMode::Rain);
-    EXPECT_EQ(runtime.readLocalDimensionId(), -1);
-    EXPECT_FALSE(runtime.isDimensionTransitionScreenVisible());
-}
-
-TEST(GameRuntimeReplaySupportTest, FakeRecordsWorldTimeAndWeather) {
-    fakes::FakeGameRuntime runtime;
-    runtime.applyWorldTime(0);
-    runtime.applyWorldTime(18000);
-    runtime.pinWeather(0.75f, 1.0f, 0.25f);
+    runtime.setSolidSky(true, 0xFF112233u);
+    core::replay::EntityVisibilityState visibility;
+    visibility.hidePlayers = true;
+    visibility.hiddenUniqueIds.insert(42);
+    runtime.setEntityVisibility(visibility);
+    runtime.clearEntityVisibility();
+    runtime.clearReplayParticles();
+    runtime.setExportTimelineActive(true);
 
     ASSERT_EQ(runtime.appliedWorldTimes.size(), 2u);
     EXPECT_EQ(runtime.appliedWorldTimes[0], 0);
@@ -193,18 +224,49 @@ TEST(GameRuntimeReplaySupportTest, FakeRecordsWorldTimeAndWeather) {
     EXPECT_FLOAT_EQ(std::get<0>(*runtime.pinnedWeather), 0.75f);
     EXPECT_FLOAT_EQ(std::get<1>(*runtime.pinnedWeather), 1.0f);
     EXPECT_FLOAT_EQ(std::get<2>(*runtime.pinnedWeather), 0.25f);
+    EXPECT_EQ(runtime.daylightStoppedCalls, (std::vector<bool>{true}));
+    EXPECT_EQ(runtime.worldEnvActiveCalls, (std::vector<bool>{true}));
+    ASSERT_EQ(runtime.publishedWorldTimeStates.size(), 1u);
+    EXPECT_EQ(runtime.publishedWorldTimeStates[0].recordedTicks, 12000);
+    EXPECT_TRUE(runtime.publishedWorldTimeStates[0].daylightRunning);
+    EXPECT_FLOAT_EQ(runtime.publishedWorldTimeStates[0].partialTick, 0.25f);
+    ASSERT_EQ(runtime.publishedWorldTimeOverrides.size(), 1u);
+    ASSERT_TRUE(runtime.publishedWorldTimeOverrides[0].has_value());
+    EXPECT_DOUBLE_EQ(*runtime.publishedWorldTimeOverrides[0], 6000.0);
+    EXPECT_EQ(
+        runtime.publishedWeatherOverrides,
+        (std::vector<core::replay::ReplayWeatherMode>{core::replay::ReplayWeatherMode::Rain})
+    );
+    ASSERT_EQ(runtime.solidSkyCalls.size(), 1u);
+    EXPECT_TRUE(runtime.solidSkyCalls[0].enabled);
+    EXPECT_EQ(runtime.solidSkyCalls[0].color, 0xFF112233u);
+    ASSERT_EQ(runtime.entityVisibilityCalls.size(), 1u);
+    EXPECT_TRUE(runtime.entityVisibilityCalls[0].hidePlayers);
+    EXPECT_TRUE(runtime.entityVisibilityCalls[0].hiddenUniqueIds.contains(42));
+    EXPECT_EQ(runtime.clearEntityVisibilityCalls, 1);
+    EXPECT_EQ(runtime.clearReplayParticlesCalls, 1);
+    EXPECT_EQ(runtime.exportTimelineActiveCalls, (std::vector<bool>{true}));
 }
 
-TEST(GameRuntimeReplaySupportTest, FakeReturnsConfiguredDimensionAndScreen) {
+TEST(GameRuntimeReplaySupportTest, FakeForwardsConfiguredDimensionTransitionSnapshot) {
     fakes::FakeGameRuntime runtime;
-    EXPECT_TRUE(runtime.supportsDimensionReads());
-    EXPECT_EQ(runtime.readLocalDimensionId(), -1);
-    EXPECT_FALSE(runtime.isDimensionTransitionScreenVisible());
+    auto const             initial = runtime.dimensionRuntime().readDimensionTransitionSnapshot();
+    EXPECT_EQ(initial.localDimensionId, 0);
+    EXPECT_TRUE(initial.playerAvailable);
+    EXPECT_TRUE(initial.clientAvailable);
+    EXPECT_FALSE(initial.waitingForAck);
+    EXPECT_FALSE(initial.loadingScreenVisible);
+    EXPECT_TRUE(initial.readyToRender);
 
-    runtime.localDimensionId                 = 2;
-    runtime.dimensionTransitionScreenVisible = true;
-    EXPECT_EQ(runtime.readLocalDimensionId(), 2);
-    EXPECT_TRUE(runtime.isDimensionTransitionScreenVisible());
+    runtime.dimensionSnapshot.localDimensionId     = 2;
+    runtime.dimensionSnapshot.waitingForAck        = true;
+    runtime.dimensionSnapshot.loadingScreenVisible = true;
+    runtime.dimensionSnapshot.readyToRender        = false;
+    auto const updated                             = runtime.dimensionRuntime().readDimensionTransitionSnapshot();
+    EXPECT_EQ(updated.localDimensionId, 2);
+    EXPECT_TRUE(updated.waitingForAck);
+    EXPECT_TRUE(updated.loadingScreenVisible);
+    EXPECT_FALSE(updated.readyToRender);
 }
 
 namespace Packets = core::protocol::PacketIds;
@@ -229,9 +291,9 @@ struct RuntimeReplay {
     core::replay::GameRuntimeReplayBackend backend{runtime};
 
     RuntimeReplay() {
-        host.gameVersion           = "1.26.60";
-        runtime.inWorld            = true;
-        runtime.localDimensionId   = 0;
+        host.gameVersion                           = "1.26.60";
+        runtime.inWorld                            = true;
+        runtime.dimensionSnapshot.localDimensionId = 0;
         runtime.onGameThread       = true;
         runtime.caps.worldLaunch   = true;
         runtime.caps.screenPreview = true;

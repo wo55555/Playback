@@ -239,20 +239,6 @@ void AndroidGameRuntimePort::unmountReplayResourcePacks() {
     AndroidGameRuntime::instance().unmountReplayResourcePacks();
 }
 
-bool AndroidGameRuntimePort::supportsDimensionReads() const noexcept {
-    // Hooks existing is not the same as a readable id. Until the first successful read the
-    // snapshot stays -1, and the replay backend must take the recorded id instead of tracking it.
-    return AndroidGameRuntime::instance().hasObservedLocalDimension();
-}
-
-int32_t AndroidGameRuntimePort::readLocalDimensionId() const noexcept {
-    return AndroidGameRuntime::instance().readLocalDimensionId();
-}
-
-bool AndroidGameRuntimePort::isDimensionTransitionScreenVisible() const noexcept {
-    return AndroidGameRuntime::instance().isDimensionTransitionScreenVisible();
-}
-
 ports::IDimensionRuntime& AndroidGameRuntimePort::dimensionRuntime() noexcept { return mDimensionRuntime; }
 
 void AndroidGameRuntimePort::DimensionRuntimeAdapter::requestDimensionTeleport(
