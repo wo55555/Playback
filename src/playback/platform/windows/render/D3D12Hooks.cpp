@@ -218,7 +218,7 @@ LL_TYPE_INSTANCE_HOOK(
                            && exporting::isOfflineRenderActivityActive()
                            && classifySubmission(render) == exporting::SceneSubmissionKind::Scene;
     origin(render, clearQuad, textVideoMemBlitter);
-    useSubmittedCameraProjection(render);
+    useSubmittedCameraProjection();
     // The back buffer is complete here. Its Present only comes with the next frame the game sends, so capturing now
     // spares the export a second pass of the game loop for every frame.
     if (exporting::finishOfflineRenderSceneSubmission(entry, carriesScene)) {
@@ -242,7 +242,7 @@ LL_TYPE_INSTANCE_HOOK(
                            && exporting::isOfflineRenderActivityActive()
                            && classifySubmission(render) == exporting::SceneSubmissionKind::Scene;
     origin(render, clearQuad, textVideoMemBlitter);
-    useSubmittedCameraProjection(render);
+    useSubmittedCameraProjection();
     (void)exporting::finishOfflineRenderSceneSubmission(entry, carriesScene);
 }
 

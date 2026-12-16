@@ -27,19 +27,23 @@ public:
     using TimelineActionHandler = std::function<void(TimelineIntent const&)>;
 
     struct RuntimeCallbacks {
-        std::function<void(core::ui::UiScaleTier)>                  onUiScaleTierChanged;
-        std::function<void(core::ui::LayoutPreference)>             onLayoutPreferenceChanged;
-        std::function<void(std::optional<ports::InputMode>)>        onSimulatedInputModeChanged;
-        std::function<void(visuals::HudElement, bool)>              onHudElementShownChanged;
-        std::function<bool(visuals::HudElement)>                    queryHudElementShown;
-        std::function<void(bool)>                                   onPreviewAudioMutedChanged;
-        std::function<void(float)>                                  onPreviewAudioVolumeChanged;
-        std::function<void(bool)>                                   onPreviewAudioSilentWhilePausedChanged;
-        std::function<PreviewAudioUiState()>                        queryPreviewAudio;
-        std::function<void(std::optional<int>, std::optional<int>)> onExportRangeChanged;
-        std::function<void(bool, int)>                              onMarkExportPoint;
-        std::function<void()>                                       onClearExportRange;
-        std::function<std::string(state::EditorHistoryEvent const&)> formatHistoryToast;
+        std::function<void(core::ui::UiScaleTier)>                     onUiScaleTierChanged;
+        std::function<void(core::ui::LayoutPreference)>                onLayoutPreferenceChanged;
+        std::function<void(std::optional<ports::InputMode>)>           onSimulatedInputModeChanged;
+        std::function<void(visuals::HudElement, bool)>                 onHudElementShownChanged;
+        std::function<bool(visuals::HudElement)>                       queryHudElementShown;
+        std::function<void(bool)>                                      onPreviewAudioMutedChanged;
+        std::function<void(float)>                                     onPreviewAudioVolumeChanged;
+        std::function<void(bool)>                                      onPreviewAudioSilentWhilePausedChanged;
+        std::function<PreviewAudioUiState()>                           queryPreviewAudio;
+        std::function<bool()>                                          queryPreviewAudioMuted;
+        std::function<float()>                                         queryPreviewAudioVolume;
+        std::function<bool()>                                          queryPreviewAudioSilentWhilePaused;
+        std::function<void(configuration::RecordingIndicatorPosition)> onRecordingIndicatorChanged;
+        std::function<void(std::optional<int>, std::optional<int>)>    onExportRangeChanged;
+        std::function<void(bool, int)>                                 onMarkExportPoint;
+        std::function<void()>                                          onClearExportRange;
+        std::function<std::string(state::EditorHistoryEvent const&)>   formatHistoryToast;
     };
 
     explicit EditorViewModel(
@@ -56,6 +60,7 @@ public:
 
     void initialize();
     void savePreferences();
+    void setRecordingIndicatorPosition(configuration::RecordingIndicatorPosition pos);
     void resetSession();
 
     void syncDomainState(state::EditorState const& domain, float dtSeconds);
@@ -69,17 +74,11 @@ public:
 
     [[nodiscard]] ports::IWorldPicker* worldPicker() const noexcept { return mWorldPicker; }
 
-    [[nodiscard]] std::optional<std::array<int, 3>> pickBlock(
-        std::array<float, 3> const& origin,
-        std::array<float, 3> const& direction,
-        float                       maxDistance
-    ) const;
+    [[nodiscard]] std::optional<std::array<int, 3>>
+    pickBlock(std::array<float, 3> const& origin, std::array<float, 3> const& direction, float maxDistance) const;
 
-    [[nodiscard]] std::uint64_t requestBlockPick(
-        std::array<float, 3> const& origin,
-        std::array<float, 3> const& direction,
-        float                       maxDistance
-    );
+    [[nodiscard]] std::uint64_t
+    requestBlockPick(std::array<float, 3> const& origin, std::array<float, 3> const& direction, float maxDistance);
 
     [[nodiscard]] ports::BlockPickResult pollBlockPick(std::uint64_t token) const;
 

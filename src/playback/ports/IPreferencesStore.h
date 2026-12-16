@@ -7,12 +7,24 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace playback::ports {
 
 struct TimelineViewPreferences {
     float zoomScale{1.0f};
     float horizontalScroll{};
+};
+
+struct PreviewAudioPreferences {
+    bool  muted{false};
+    float volume{1.0f};
+    bool  silentWhilePaused{true};
+};
+
+struct ReplayPreferences {
+    bool                     disableServerResourcePacks{false};
+    std::vector<std::string> ignoredCustomPackets;
 };
 
 struct EditorLayoutPreferences {
@@ -33,17 +45,24 @@ struct EditorLayoutPreferences {
     bool                                           shortcutKeyframeLensFreeCamera{false};
     float                                          trackListWidthRatio{0.18f};
     std::map<std::string, TimelineViewPreferences> timelineViews;
+    std::map<std::string, bool>                    hudVisibility;
+    std::optional<PreviewAudioPreferences>         previewAudio;
 };
 
 class IPreferencesStore {
 public:
     virtual ~IPreferencesStore() = default;
 
-    [[nodiscard]] virtual EditorLayoutPreferences                   loadEditorLayout()                            = 0;
-    virtual void                                                    saveEditorLayout(EditorLayoutPreferences const& prefs) = 0;
-    [[nodiscard]] virtual configuration::RecordingIndicatorPosition loadRecordingIndicator()                      = 0;
-    virtual void                                                    saveRecordingIndicator(configuration::RecordingIndicatorPosition position) = 0;
-    virtual void                                                    loadIgnoredCustomPackets()                    = 0;
+    [[nodiscard]] virtual EditorLayoutPreferences loadEditorLayout()                                     = 0;
+    virtual void                                  saveEditorLayout(EditorLayoutPreferences const& prefs) = 0;
+    [[nodiscard]] virtual configuration::RecordingIndicatorPosition loadRecordingIndicator()             = 0;
+    virtual void saveRecordingIndicator(configuration::RecordingIndicatorPosition position)              = 0;
+    [[nodiscard]] virtual ReplayPreferences loadReplayPreferences()                                      = 0;
+    virtual void                            saveReplayPreferences(ReplayPreferences const& prefs)        = 0;
 };
+
+void                             setPreferencesStore(IPreferencesStore* store) noexcept;
+[[nodiscard]] bool               hasPreferencesStore() noexcept;
+[[nodiscard]] IPreferencesStore* tryPreferencesStore() noexcept;
 
 } // namespace playback::ports

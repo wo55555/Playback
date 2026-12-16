@@ -1,7 +1,10 @@
 #pragma once
 
+#include "playback/ports/AudioFileDecoder.h"
 #include "playback/ports/GameAudioGainStage.h"
+#include "playback/ports/IPreferencesStore.h"
 #include "playback/ports/IReplaySession.h"
+#include "playback/ports/ImageCodec.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/ports/PcmAudioOutput.h"
 #include "playback/ports/PlatformHost.h"
@@ -20,6 +23,9 @@ namespace playback::platform {
 struct PlatformBundle {
     std::unique_ptr<ports::IPlatformHost>                   host;
     std::unique_ptr<ports::IZipArchive>                     zipArchive;
+    std::unique_ptr<ports::IImageCodec>                     imageCodec;
+    std::unique_ptr<ports::IAudioFileDecoder>               audioFileDecoder;
+    std::unique_ptr<ports::IPreferencesStore>               preferencesStore;
     std::unique_ptr<ports::IProcessIdentity>                processIdentity;
     std::unique_ptr<ports::IPcmAudioOutput>                 pcmAudioOutput;
     std::unique_ptr<ports::IGameAudioGainStage>             gameAudioGainStage;

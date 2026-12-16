@@ -1,3 +1,4 @@
+#include "playback/audio/AvAudioDecoder.h"
 #include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExportAudioWav.h"
 #include "playback/audio/ExternalAudioCache.h"
@@ -10,7 +11,9 @@
 #include "playback/exporting/FfmpegVideoWriter.h"
 #include "playback/media/AvRaii.h"
 #include "playback/media/AvSupport.h"
+#include "playback/ports/AudioFileDecoder.h"
 #include "playback/ports/PcmAudioOutput.h"
+#include "playback/ports/ScopedPortRegistration.h"
 
 extern "C" {
 #include <libavutil/channel_layout.h>
@@ -516,10 +519,16 @@ void writeConstantFlacMka(
 }
 
 TEST(ProcessExportCoreTest, ExternalAudioCacheDecodesWavAndFfmpegPipeAndMixes) {
-    ScopedTempDir const    tempDir("external_audio_cache");
-    FakePlatformHost       host(tempDir.path());
-    ScopedFakePlatformHost   hostGuard(host);
-    ScopedCoreTeardown       teardown;
+    ScopedTempDir const                                           tempDir("external_audio_cache");
+    FakePlatformHost                                              host(tempDir.path());
+    ScopedFakePlatformHost                                        hostGuard(host);
+    audio::external::AvAudioFileDecoder                           avDecoder;
+    ports::ScopedPortRegistration<ports::IAudioFileDecoder> const audioDecoderGuard(
+        &avDecoder,
+        &ports::tryAudioFileDecoder,
+        &ports::setAudioFileDecoder
+    );
+    ScopedCoreTeardown teardown;
 
     constexpr std::size_t wavFrames = 4800u;
     auto const            wavPath   = tempDir.child("game_sidecar.wav");

@@ -21,7 +21,8 @@ void EditorRuntimeHost::attach(
     ports::IReplaySession&                           replaySession,
     ports::IRecordingSession*                        recordingSession,
     state::editor::EditorViewModel::RuntimeCallbacks runtimeCallbacks,
-    bool                                             initializeEditorVm
+    bool                                             initializeEditorVm,
+    ports::IPreferencesStore*                        preferencesStore
 ) {
     if (!mContext) {
         mContext = std::make_unique<state::EditorContext>();
@@ -40,13 +41,20 @@ void EditorRuntimeHost::attach(
     mBrowserVm->setDomainSubmitter([ctx = mContext.get()](state::EditorAction action) {
         if (ctx) ctx->submit(std::move(action));
     });
-    if (!mPreferencesStore) {
-        mPreferencesStore = std::make_unique<state::FilePreferencesStore>();
+    ports::IPreferencesStore* effectivePreferencesStore =
+        preferencesStore ? preferencesStore : ports::tryPreferencesStore();
+    if (!effectivePreferencesStore) {
+        if (!mPreferencesStore) {
+            mPreferencesStore = std::make_unique<state::FilePreferencesStore>();
+        }
+        effectivePreferencesStore = mPreferencesStore.get();
+    } else {
+        mPreferencesStore.reset();
     }
     if (!mEditorVm) {
-        mEditorVm = std::make_unique<state::editor::EditorViewModel>(mPreferencesStore.get());
+        mEditorVm = std::make_unique<state::editor::EditorViewModel>(effectivePreferencesStore);
     } else {
-        mEditorVm->setPreferencesStore(mPreferencesStore.get());
+        mEditorVm->setPreferencesStore(effectivePreferencesStore);
     }
     mEditorVm->setRuntimeCallbacks(std::move(runtimeCallbacks));
     mEditorVm->setDomainSubmitter([ctx = mContext.get()](state::EditorAction action) {

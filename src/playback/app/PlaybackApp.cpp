@@ -1,5 +1,6 @@
 #include "playback/app/PlaybackApp.h"
 
+#include "playback/app/PlaybackUiHost.h"
 #include "playback/audio/AudioHooks.h"
 #include "playback/audio/ExportAudioCapture.h"
 #include "playback/audio/ExternalAudioCache.h"
@@ -10,7 +11,6 @@
 #include "playback/editor/ReplayUI.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
-#include "playback/editor/ui/EditorRootView.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/GuiScaleHooks.h"
 #include "playback/exporting/IdleDetectionHooks.h"
@@ -19,13 +19,18 @@
 #include "playback/game/Services.h"
 #include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/game/sym/GameSymbols.h"
+#include "playback/packet/PacketLifecycle.h"
+#include "playback/ports/AudioFileDecoder.h"
 #include "playback/ports/GameAudioGainStage.h"
+#include "playback/ports/IPreferencesStore.h"
 #include "playback/ports/IRecordingSession.h"
 #include "playback/ports/IReplaySession.h"
+#include "playback/ports/ImageCodec.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/ports/PcmAudioOutput.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ProcessIdentity.h"
+#include "playback/ports/ScopedPortRegistration.h"
 #include "playback/ports/ZipArchive.h"
 #include "playback/profiles/TargetProfile.h"
 #include "playback/record/ChunkMutationBarrier.h"
@@ -35,7 +40,6 @@
 #include "playback/runtime/command/Command.h"
 #include "playback/screen/MainMenuHooks.h"
 #include "playback/screen/RecordControlsHooks.h"
-#include "playback/state/EditorLayoutStore.h"
 #include "playback/state/recording/RecordingViewModel.h"
 #include "playback/visuals/ReplayAttachableHooks.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
@@ -93,8 +97,17 @@ void registerPlatformPorts(platform::PlatformBundle const& bundle) {
     if (bundle.host && ports::tryPlatformHost() != bundle.host.get()) {
         ports::setPlatformHost(bundle.host.get());
     }
-    if (bundle.zipArchive) {
+    if (bundle.zipArchive && ports::tryZipArchive() != bundle.zipArchive.get()) {
         ports::setZipArchive(bundle.zipArchive.get());
+    }
+    if (bundle.imageCodec && ports::tryImageCodec() != bundle.imageCodec.get()) {
+        ports::setImageCodec(bundle.imageCodec.get());
+    }
+    if (bundle.audioFileDecoder && ports::tryAudioFileDecoder() != bundle.audioFileDecoder.get()) {
+        ports::setAudioFileDecoder(bundle.audioFileDecoder.get());
+    }
+    if (bundle.preferencesStore && ports::tryPreferencesStore() != bundle.preferencesStore.get()) {
+        ports::setPreferencesStore(bundle.preferencesStore.get());
     }
     if (bundle.processIdentity && ports::tryProcessIdentity() != bundle.processIdentity.get()) {
         ports::setProcessIdentity(bundle.processIdentity.get());
@@ -111,24 +124,27 @@ void registerPlatformPorts(platform::PlatformBundle const& bundle) {
 }
 
 void unregisterPlatformPorts(platform::PlatformBundle const& bundle) {
-    if (bundle.packetCodec && ports::tryPacketCodec() == bundle.packetCodec.get()) {
-        ports::setPacketCodec(nullptr);
-    }
-    if (bundle.gameAudioGainStage && ports::tryGameAudioGainStage() == bundle.gameAudioGainStage.get()) {
-        ports::setGameAudioGainStage(nullptr);
-    }
-    if (bundle.pcmAudioOutput && ports::tryPcmAudioOutput() == bundle.pcmAudioOutput.get()) {
-        ports::setPcmAudioOutput(nullptr);
-    }
-    if (bundle.processIdentity && ports::tryProcessIdentity() == bundle.processIdentity.get()) {
-        ports::setProcessIdentity(nullptr);
-    }
-    if (bundle.zipArchive) {
-        ports::setZipArchive(nullptr);
-    }
-    if (bundle.host && ports::tryPlatformHost() == bundle.host.get()) {
-        ports::setPlatformHost(nullptr);
-    }
+    ports::unregisterPortIfOwner(bundle.packetCodec.get(), &ports::tryPacketCodec, &ports::setPacketCodec);
+    ports::unregisterPortIfOwner(
+        bundle.gameAudioGainStage.get(),
+        &ports::tryGameAudioGainStage,
+        &ports::setGameAudioGainStage
+    );
+    ports::unregisterPortIfOwner(bundle.pcmAudioOutput.get(), &ports::tryPcmAudioOutput, &ports::setPcmAudioOutput);
+    ports::unregisterPortIfOwner(bundle.processIdentity.get(), &ports::tryProcessIdentity, &ports::setProcessIdentity);
+    ports::unregisterPortIfOwner(
+        bundle.preferencesStore.get(),
+        &ports::tryPreferencesStore,
+        &ports::setPreferencesStore
+    );
+    ports::unregisterPortIfOwner(
+        bundle.audioFileDecoder.get(),
+        &ports::tryAudioFileDecoder,
+        &ports::setAudioFileDecoder
+    );
+    ports::unregisterPortIfOwner(bundle.imageCodec.get(), &ports::tryImageCodec, &ports::setImageCodec);
+    ports::unregisterPortIfOwner(bundle.zipArchive.get(), &ports::tryZipArchive, &ports::setZipArchive);
+    ports::unregisterPortIfOwner(bundle.host.get(), &ports::tryPlatformHost, &ports::setPlatformHost);
 }
 
 class WindowsRecordingSession final : public ports::IRecordingSession {
@@ -184,6 +200,8 @@ PlaybackApp::~PlaybackApp() {
         mEditorRuntime.detach(false);
         mRecordingSession.reset();
         mReplaySessionAdapter.reset();
+        audio::external::shutdownPreview();
+        audio::external::shutdownAudioCache();
     }
 
     unregisterPlatformPorts(mPlatformBundle);
@@ -457,8 +475,9 @@ void PlaybackApp::attachEditorRuntime() {
         mEditorRuntime.attach(
             *mReplaySessionAdapter,
             mRecordingSession.get(),
-            editor::ui::EditorRootView::makeDefaultRuntimeCallbacks(),
-            /*initializeEditorVm=*/false
+            PlaybackUiHost::makeDefaultRuntimeCallbacks(),
+            /*initializeEditorVm=*/false,
+            mPlatformBundle.preferencesStore.get()
         );
     }
     editor::bindEditorApp(
@@ -513,8 +532,13 @@ bool PlaybackApp::load() {
         }
     }
 
-    state::loadIgnoredCustomPacketsPreference();
-    state::loadRecordingIndicatorPreference();
+    if (mPlatformBundle.preferencesStore) {
+        auto const replayPrefs                    = mPlatformBundle.preferencesStore->loadReplayPreferences();
+        mConfig.replay.disableServerResourcePacks = replayPrefs.disableServerResourcePacks;
+        mConfig.replay.ignoredCustomPackets       = replayPrefs.ignoredCustomPackets;
+        packet::setIgnoredCustomPackets(mConfig.replay.ignoredCustomPackets);
+        screen::setRecordingIndicatorPosition(mPlatformBundle.preferencesStore->loadRecordingIndicator());
+    }
 
     if (auto result = playback::i18n::loadDirectory(mOwner.getSelf().getLangDir(), mConfig.locale); !result.ok) {
         ports::logError("Failed to load I18n: {}", result.error);
@@ -576,6 +600,8 @@ bool PlaybackApp::disable() {
     // Keep mPlatformBundle owned until ~PlaybackApp() so a subsequent disable() -> enable() cycle
     // can cleanly re-register the ports without recreating them.
     detachEditorRuntime();
+    audio::external::shutdownPreview();
+    audio::external::shutdownAudioCache();
     unregisterPlatformPorts(mPlatformBundle);
     mActiveRuntime = false;
     mShutDown      = true;

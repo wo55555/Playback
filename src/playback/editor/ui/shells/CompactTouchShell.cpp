@@ -3,7 +3,6 @@
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
-#include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/Widgets.h"
@@ -204,8 +203,8 @@ bool compactButton(char const* id, char const* label, ImVec2 size, PillButtonOpt
     }
 
     bool const hasIcon = (opts.icon != nullptr && *opts.icon != '\0') || opts.vectorIcon.has_value() || opts.pencilIcon;
-    bool const  hasLabel = (label != nullptr && *label != '\0');
-    float const vecBox   = std::min(size.y * 0.78f, std::max(28.0f * s, ImGui::GetFontSize() * 1.65f));
+    bool const hasLabel = (label != nullptr && *label != '\0');
+    float const vecBox  = std::min(size.y * 0.78f, std::max(28.0f * s, ImGui::GetFontSize() * 1.65f));
     float const iconW =
         opts.vectorIcon.has_value() ? vecBox * 0.62f : (hasIcon ? std::max(14.0f * s, metrics::iconGlyph()) : 0.0f);
     float const  gap    = (hasIcon && hasLabel) ? (opts.vectorIcon.has_value() ? 7.0f * s : 6.0f * s) : 0.0f;
@@ -1267,7 +1266,7 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
     float freeCamX      = 0.0f;
     float freeCamY      = 0.0f;
     float freeCamZ      = 0.0f;
-    auto  freeCamera    = graphics::currentRendererCameraState();
+    auto  freeCamera    = ctx.rendererCamera;
     if (!freeCamera && ctx.cameraProjection) freeCamera = ctx.cameraProjection->sampledState;
     if (freeCamera) {
         hasFreeCamPos = true;

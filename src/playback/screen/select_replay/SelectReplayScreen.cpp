@@ -8,9 +8,9 @@
 #include "playback/editor/ui/components/MessageDialog.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
+#include "playback/ports/IPreferencesStore.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/screen/RecordControlsHooks.h"
-#include "playback/state/EditorLayoutStore.h"
 #include "playback/ui/component/Button.h"
 #include "playback/ui/component/SearchBar.h"
 #include "playback/ui/component/Selection.h"
@@ -1466,12 +1466,11 @@ void SelectReplayScreen::drawTopBar(
                    .explicitHeightPx = controlH,
         }
     );
-    ImVec2 const sortMin = ImGui::GetItemRectMin();
-    ImVec2 const sortMax = ImGui::GetItemRectMax();
-    auto const&  uiState = vm.uiState();
-    bool const   hasCustomQuery =
-        uiState.filter != browser::ReplayFilter::All || uiState.sortBy != browser::BrowserSort::LastModified
-        || !uiState.sortDescending;
+    ImVec2 const sortMin        = ImGui::GetItemRectMin();
+    ImVec2 const sortMax        = ImGui::GetItemRectMax();
+    auto const&  uiState        = vm.uiState();
+    bool const   hasCustomQuery = uiState.filter != browser::ReplayFilter::All
+                             || uiState.sortBy != browser::BrowserSort::LastModified || !uiState.sortDescending;
     if (hasCustomQuery) {
         drawActivityDot(draw, sortMax, sortMin.y, scale, theme::kSurfaceBase);
     }
@@ -1613,7 +1612,7 @@ void SelectReplayScreen::drawTopBar(
         for (auto const& [pos, label] : indicatorOptions) {
             if (ImGui::MenuItem(label.c_str(), nullptr, currentPos == pos)) {
                 screen::setRecordingIndicatorPosition(pos);
-                playback::state::saveRecordingIndicatorPreference(pos);
+                if (auto* store = ports::tryPreferencesStore()) store->saveRecordingIndicator(pos);
             }
         }
         ImGui::PopStyleVar();
@@ -2895,12 +2894,12 @@ void SelectReplayScreen::drawDetailContent(
         float const extW    = std::ceil(iconLabelWidth(ICON_LOCK, kExtText, extGap) + extPadX * 2.0f);
         ImGui::SetWindowFontScale(kFontScaleBody);
 
-        float const buttonsW       = cancelW + ctrlGap + saveW;
-        bool const  wrap           = innerW < std::round(80.0f * unit) + extW + ctrlGap * 2.0f + buttonsW;
-        float const inputW         = std::max(1.0f, innerW - extW - ctrlGap - (wrap ? 0.0f : buttonsW + ctrlGap));
-        float const buttonY        = ctrlY + (wrap ? ctrlH + ctrlGap : 0.0f);
-        headerTotalH              += buttonY - ctrlY;
-        float const inputX        = padX;
+        float const buttonsW  = cancelW + ctrlGap + saveW;
+        bool const  wrap      = innerW < std::round(80.0f * unit) + extW + ctrlGap * 2.0f + buttonsW;
+        float const inputW    = std::max(1.0f, innerW - extW - ctrlGap - (wrap ? 0.0f : buttonsW + ctrlGap));
+        float const buttonY   = ctrlY + (wrap ? ctrlH + ctrlGap : 0.0f);
+        headerTotalH         += buttonY - ctrlY;
+        float const inputX    = padX;
 
         std::array<char, 256> buffer{};
         std::copy_n(ui.renameBuffer.data(), std::min(ui.renameBuffer.size(), buffer.size() - 1), buffer.data());
@@ -3549,9 +3548,9 @@ void SelectReplayScreen::drawDetailContent(
 
         // Right column: flat de-boxed KV metadata above + bottom-pinned action stack below.
         float const actionTopGap   = std::round((isCompact ? 10.0f : 14.0f) * unit);
-        float const metaAvailH   = std::max(0.0f, innerH - actionStackH - actionTopGap);
-        float const baseRowH     = std::round(isCompact ? (18.0f * dp) : (30.0f * scale));
-        float const minCompactH  = std::ceil(ImGui::GetFontSize() * kFontScaleMeta) + std::round(4.0f * dp);
+        float const metaAvailH     = std::max(0.0f, innerH - actionStackH - actionTopGap);
+        float const baseRowH       = std::round(isCompact ? (18.0f * dp) : (30.0f * scale));
+        float const minCompactH    = std::ceil(ImGui::GetFontSize() * kFontScaleMeta) + std::round(4.0f * dp);
         float const minDesktopRowH = std::round(26.0f * scale);
         bool const  showPathRow    = !isCompact && supportsReveal && metaAvailH >= minDesktopRowH * 5.0f + 2.0f;
         float       rowH           = baseRowH;

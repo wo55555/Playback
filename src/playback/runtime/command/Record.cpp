@@ -1,10 +1,10 @@
-﻿#include "Command.h"
+#include "Command.h"
 
 #include "playback/Playback.h"
 #include "playback/configuration/Config.h"
+#include "playback/ports/IPreferencesStore.h"
 #include "playback/record/Recorder.h"
 #include "playback/screen/RecordControlsHooks.h"
-#include "playback/state/EditorLayoutStore.h"
 
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
@@ -82,7 +82,7 @@ void registerRecordCommand(configuration::CommandConfigStruct& config) {
     };
     auto applyIndicator = [reportIndicator](configuration::RecordingIndicatorPosition position, CommandOutput& output) {
         screen::setRecordingIndicatorPosition(position);
-        state::saveRecordingIndicatorPreference(position);
+        if (auto* store = ports::tryPreferencesStore()) store->saveRecordingIndicator(position);
         reportIndicator(output);
     };
     recordCommand.overload().text("indicator").execute([applyIndicator](CommandOrigin const&, CommandOutput& output) {
@@ -114,7 +114,9 @@ void registerRecordCommand(configuration::CommandConfigStruct& config) {
         .text("on")
         .execute([reportIndicator](CommandOrigin const&, CommandOutput& output) {
             screen::setRecordingIndicatorEnabled(true);
-            state::saveRecordingIndicatorPreference(screen::recordingIndicatorPosition());
+            if (auto* store = ports::tryPreferencesStore()) {
+                store->saveRecordingIndicator(screen::recordingIndicatorPosition());
+            }
             reportIndicator(output);
         });
     recordCommand.overload()

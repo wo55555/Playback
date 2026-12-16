@@ -6,6 +6,7 @@
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
 #include "playback/keyframe/WeatherTimelineEvaluator.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
 #include "playback/state/editing/commands/MarkerCommands.h"
@@ -838,6 +839,7 @@ bool TimelinePanel::addWeatherKeyframeAt(EditorFrameContext const& ctx, int tick
 }
 
 bool TimelinePanel::promptAndAddAudioClip(EditorFrameContext const& ctx, std::string const& trackId, int tick) {
+    if (!ports::platformHost().traits().supportsFilePicker) return false;
     auto const project = ctx.state.project;
     if (!project) return false;
     auto const* track = state::editing::ClipOps::findAudioTrack(*project, trackId);
@@ -909,7 +911,7 @@ void TimelinePanel::seekAdjacentMarker(EditorFrameContext const& ctx, bool forwa
 }
 
 int TimelinePanel::snapToEditPoints(
-    EditorFrameContext const&                                 ctx,
+    EditorFrameContext const&                           ctx,
     int                                                 tick,
     float                                               pixelsPerTick,
     bool                                                includePlayhead,

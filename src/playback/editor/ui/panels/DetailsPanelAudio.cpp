@@ -7,6 +7,7 @@
 #include "playback/editor/ui/components/PropertyControls.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/utils/ShellUtils.h"
 
@@ -290,12 +291,14 @@ bool DetailsPanel::drawAudioTrack(EditorFrameContext const& ctx) {
             "playback.refactorEditor.details.cardPlayheadKeyframe"_tr().c_str()
         )) {
         property::textRow("playback.refactorEditor.details.tick"_tr().c_str(), formatTick(playheadTick).c_str());
+        bool const canPickFile = ports::platformHost().traits().supportsFilePicker;
         if (property::actionButton(
                 "playback.refactorEditor.audio.addAudioFile"_tr().c_str(),
-                editable,
+                editable && canPickFile,
                 property::ButtonVariant::Primary,
                 ICON_AUDIO
-            )) {
+            )
+            && canPickFile) {
             utils::requestPickAudioFile([pending = mPendingAudioPick,
                                          trackId = track->id,
                                          playheadTick](std::optional<std::filesystem::path> picked) {
@@ -444,7 +447,12 @@ bool DetailsPanel::drawAudioClip(EditorFrameContext const& ctx) {
                     mAudioClipPathEditing = false;
                 }
                 ImGui::SameLine(0.0f, gap);
-                if (ImGui::Button((browseLabel + "##audio-clip-browse").c_str(), {browseW, 0.0f})) {
+                bool const canPickFile = ports::platformHost().traits().supportsFilePicker;
+                ImGui::BeginDisabled(!canPickFile);
+                bool const browseClicked =
+                    ImGui::Button((browseLabel + "##audio-clip-browse").c_str(), {browseW, 0.0f});
+                ImGui::EndDisabled();
+                if (browseClicked && canPickFile) {
                     utils::requestPickAudioFile(
                         [pending = mPendingAudioPick,
                          trackId = track->id,

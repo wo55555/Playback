@@ -1,5 +1,4 @@
 #include "ExternalAudioCache.h"
-#include "AvAudioDecoder.h"
 #include "ExternalAudioMixer.h"
 #include "WavDecode.h"
 
@@ -262,24 +261,18 @@ std::shared_ptr<DecodedAudioAsset const> loadAudioFileSync(std::string const& ut
         return makeFailedAsset(utf8Path, wavResult.errorMessage);
     }
 
-    if (auto* decoder = ports::tryAudioFileDecoder()) {
-        ports::DecodedPcmStream stream;
-        if (auto decodeErr = decoder->decodeFile(*maybePath, stream, MaxDecodedFrames); decodeErr.has_value()) {
-            return makeFailedAsset(utf8Path, std::move(*decodeErr));
-        }
-        if (auto normErr =
-                normalizePcmToDecodedAsset(stream.pcmInterleaved, stream.sampleRate, stream.channels, *asset);
-            normErr.has_value()) {
-            return makeFailedAsset(utf8Path, std::move(*normErr));
-        }
-        return asset;
+    auto* decoder = ports::tryAudioFileDecoder();
+    if (!decoder) {
+        return makeFailedAsset(utf8Path, "Platform audio decoder unavailable");
     }
-
-    if (auto decodeErr = decodeAudioFileTo48kStereoFloat(*maybePath, asset->pcmInterleaved, MaxDecodedFrames);
-        decodeErr.has_value()) {
+    ports::DecodedPcmStream stream;
+    if (auto decodeErr = decoder->decodeFile(*maybePath, stream, MaxDecodedFrames); decodeErr.has_value()) {
         return makeFailedAsset(utf8Path, std::move(*decodeErr));
     }
-    finalizeDecodedAsset(*asset);
+    if (auto normErr = normalizePcmToDecodedAsset(stream.pcmInterleaved, stream.sampleRate, stream.channels, *asset);
+        normErr.has_value()) {
+        return makeFailedAsset(utf8Path, std::move(*normErr));
+    }
     return asset;
 }
 

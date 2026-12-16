@@ -23,6 +23,7 @@ struct EditorFrameContext {
     state::EditorState const&                       state;
     state::editing::model::SelectionModel&          selection;
     std::optional<graphics::RenderCameraProjection> cameraProjection;
+    std::optional<keyframe::CameraRenderState>      rendererCamera;
     core::ui::DisplayMetrics                        displayMetrics{};
     core::ui::UiMetrics                             uiMetrics{};
     core::ui::EditorLayoutSolution                  layoutSolution{};
@@ -34,9 +35,7 @@ struct EditorFrameContext {
         vm.dispatch(state::editor::actions::SubmitDomain{std::move(action)});
     }
 
-    [[nodiscard]] std::shared_ptr<state::editing::model::EditorStateExt const> project() const {
-        return state.project;
-    }
+    [[nodiscard]] std::shared_ptr<state::editing::model::EditorStateExt const> project() const { return state.project; }
 
     [[nodiscard]] ports::IWorldPicker* worldPicker() const noexcept { return vm.worldPicker(); }
 };

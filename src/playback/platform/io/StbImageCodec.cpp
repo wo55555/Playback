@@ -307,4 +307,44 @@ bool decodePngToRgba(
     return true;
 }
 
+bool StbImageCodec::encodeRgbaPngToMemory(
+    uint32_t              width,
+    uint32_t              height,
+    uint8_t const*        rgba,
+    uint32_t              rowPitch,
+    std::vector<uint8_t>& pngOut,
+    bool                  keepAlpha
+) const {
+    return platform::io::encodeRgbaPngToMemory(width, height, rgba, rowPitch, pngOut, keepAlpha);
+}
+
+bool StbImageCodec::encodeRgbaPngToFile(
+    std::filesystem::path const& output,
+    uint32_t                     width,
+    uint32_t                     height,
+    uint8_t const*               rgba,
+    uint32_t                     rowPitch,
+    bool                         keepAlpha
+) const {
+    return platform::io::encodeRgbaPngToFile(output, width, height, rgba, rowPitch, keepAlpha);
+}
+
+bool StbImageCodec::decodePngToRgba(
+    std::span<uint8_t const> png,
+    ports::DecodedRgbaImage& output,
+    uint32_t                 maxDimension,
+    uint32_t                 maxOutWidth,
+    uint32_t                 maxOutHeight
+) const {
+    output = {};
+    DecodedRgbaImage decoded;
+    if (!platform::io::decodePngToRgba(png, decoded, maxDimension, maxOutWidth, maxOutHeight)) {
+        return false;
+    }
+    output.width  = decoded.width;
+    output.height = decoded.height;
+    output.rgba   = std::move(decoded.rgba);
+    return true;
+}
+
 } // namespace playback::platform::io

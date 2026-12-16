@@ -24,9 +24,7 @@ Overloaded(Ts...) -> Overloaded<Ts...>;
     return std::isfinite(value) ? std::clamp(value, minVal, maxVal) : fallback;
 }
 
-[[nodiscard]] int clampTick(int tick, int totalTicks) noexcept {
-    return std::clamp(tick, 0, std::max(0, totalTicks));
-}
+[[nodiscard]] int clampTick(int tick, int totalTicks) noexcept { return std::clamp(tick, 0, std::max(0, totalTicks)); }
 
 [[nodiscard]] std::string defaultHistoryToastMessage(state::EditorHistoryEvent const& event) {
     if (event.kind == state::EditorHistoryEventKind::None) return {};
@@ -40,7 +38,8 @@ Overloaded(Ts...) -> Overloaded<Ts...>;
     return prefix;
 }
 
-[[nodiscard]] state::EditorAction makeExportRangeDomainAction(std::optional<int> startTick, std::optional<int> endTick) {
+[[nodiscard]] state::EditorAction
+makeExportRangeDomainAction(std::optional<int> startTick, std::optional<int> endTick) {
     state::EditorAction action{state::EditorActionType::SetSceneExportRange};
     action.tick          = startTick.value_or(-1);
     action.secondaryTick = endTick.value_or(-1);
@@ -51,6 +50,24 @@ Overloaded(Ts...) -> Overloaded<Ts...>;
     return a.ready == b.ready && a.summary == b.summary && a.issueLangKey == b.issueLangKey;
 }
 
+struct HudPreferenceKey {
+    visuals::HudElement element;
+    char const*         key;
+};
+
+constexpr std::array<HudPreferenceKey, visuals::HudElementCount> kHudPreferenceKeys{
+    {
+     {visuals::HudElement::Chat, "chat"},
+     {visuals::HudElement::BossBar, "bossBar"},
+     {visuals::HudElement::Title, "title"},
+     {visuals::HudElement::Scoreboard, "scoreboard"},
+     {visuals::HudElement::ActionBar, "actionBar"},
+     {visuals::HudElement::Hotbar, "hotbar"},
+     {visuals::HudElement::PlayerNameTags, "playerNameTags"},
+     {visuals::HudElement::MobNameTags, "mobNameTags"},
+     }
+};
+
 } // namespace
 
 EditorViewModel::EditorViewModel(
@@ -58,9 +75,9 @@ EditorViewModel::EditorViewModel(
     ports::IWorldPicker*      worldPicker,
     SubmitDomainAction        submitDomainAction
 )
-    : mPreferencesStore(prefsStore),
-      mWorldPicker(worldPicker),
-      mSubmitDomainAction(std::move(submitDomainAction)) {}
+: mPreferencesStore(prefsStore),
+  mWorldPicker(worldPicker),
+  mSubmitDomainAction(std::move(submitDomainAction)) {}
 
 void EditorViewModel::setPreferencesStore(ports::IPreferencesStore* prefsStore) { mPreferencesStore = prefsStore; }
 
@@ -84,19 +101,19 @@ void EditorViewModel::initialize() {
     mLastExportState     = exporting::ExportState::Idle;
 
     mStore.update([&](EditorUiState& s) {
-        s.mode                     = EditorWorkspaceMode::Edit;
-        s.activeModal              = EditorModal::None;
-        s.tickInput                = {};
-        s.detailsWidthRatio        = clampFinite(prefs.detailsWidthRatio, 0.15f, 0.50f, 0.215f);
-        s.timelineHeightRatio      = clampFinite(prefs.timelineHeightRatio, 0.15f, 0.65f, 0.281f);
-        s.videoAspectRatio         = clampFinite(prefs.videoAspectRatio, 0.25f, 4.0f, 16.0f / 9.0f);
-        s.cameraPathVisible        = prefs.cameraPathVisible;
-        s.infoOverlayVisible       = prefs.infoOverlayVisible;
-        s.autoPreviewEnabled       = prefs.autoPreviewEnabled;
-        s.compositionGuides        = core::ui::guides::GuideSet{
-            .thirds = prefs.compositionGuidesThirds,
-            .centre = prefs.compositionGuidesCentre,
-            .safe   = prefs.compositionGuidesSafe,
+        s.mode                = EditorWorkspaceMode::Edit;
+        s.activeModal         = EditorModal::None;
+        s.tickInput           = {};
+        s.detailsWidthRatio   = clampFinite(prefs.detailsWidthRatio, 0.15f, 0.50f, 0.215f);
+        s.timelineHeightRatio = clampFinite(prefs.timelineHeightRatio, 0.15f, 0.65f, 0.281f);
+        s.videoAspectRatio    = clampFinite(prefs.videoAspectRatio, 0.25f, 4.0f, 16.0f / 9.0f);
+        s.cameraPathVisible   = prefs.cameraPathVisible;
+        s.infoOverlayVisible  = prefs.infoOverlayVisible;
+        s.autoPreviewEnabled  = prefs.autoPreviewEnabled;
+        s.compositionGuides   = core::ui::guides::GuideSet{
+              .thirds = prefs.compositionGuidesThirds,
+              .centre = prefs.compositionGuidesCentre,
+              .safe   = prefs.compositionGuidesSafe,
         };
         s.snapEnabled              = prefs.snapEnabled;
         s.uiScaleTier              = core::ui::uiScaleTierFromName(prefs.uiScaleTierName);
@@ -109,16 +126,36 @@ void EditorViewModel::initialize() {
         s.timelineZoomScale        = 1.0f;
         s.timelineHorizontalScroll = 0.0f;
         s.activeReplayPath.clear();
-        s.timelineViewPreferences  = prefs.timelineViews;
+        s.timelineViewPreferences = prefs.timelineViews;
 
         if (mCallbacks.queryHudElementShown) {
             for (std::size_t i = 0; i < visuals::HudElementCount; ++i) {
                 s.hudElementsShown[i] = mCallbacks.queryHudElementShown(static_cast<visuals::HudElement>(i));
             }
         }
+        for (auto const& entry : kHudPreferenceKeys) {
+            if (auto const it = prefs.hudVisibility.find(entry.key); it != prefs.hudVisibility.end()) {
+                s.hudElementsShown[static_cast<std::size_t>(entry.element)] = it->second;
+            }
+        }
         if (mCallbacks.queryPreviewAudio) {
             s.previewAudio        = mCallbacks.queryPreviewAudio();
             s.previewAudio.volume = clampFinite(s.previewAudio.volume, 0.0f, 1.0f, 1.0f);
+        } else {
+            if (mCallbacks.queryPreviewAudioMuted) {
+                s.previewAudio.muted = mCallbacks.queryPreviewAudioMuted();
+            }
+            if (mCallbacks.queryPreviewAudioVolume) {
+                s.previewAudio.volume = clampFinite(mCallbacks.queryPreviewAudioVolume(), 0.0f, 1.0f, 1.0f);
+            }
+            if (mCallbacks.queryPreviewAudioSilentWhilePaused) {
+                s.previewAudio.silentWhilePaused = mCallbacks.queryPreviewAudioSilentWhilePaused();
+            }
+        }
+        if (prefs.previewAudio) {
+            s.previewAudio.muted             = prefs.previewAudio->muted;
+            s.previewAudio.volume            = clampFinite(prefs.previewAudio->volume, 0.0f, 1.0f, 1.0f);
+            s.previewAudio.silentWhilePaused = prefs.previewAudio->silentWhilePaused;
         }
     });
 
@@ -131,6 +168,24 @@ void EditorViewModel::initialize() {
     }
     if (mCallbacks.onSimulatedInputModeChanged) {
         mCallbacks.onSimulatedInputModeChanged(state.simulatedInputMode);
+    }
+    if (mCallbacks.onHudElementShownChanged) {
+        for (auto const& entry : kHudPreferenceKeys) {
+            if (auto const it = prefs.hudVisibility.find(entry.key); it != prefs.hudVisibility.end()) {
+                mCallbacks.onHudElementShownChanged(entry.element, it->second);
+            }
+        }
+    }
+    if (prefs.previewAudio) {
+        if (mCallbacks.onPreviewAudioMutedChanged) {
+            mCallbacks.onPreviewAudioMutedChanged(state.previewAudio.muted);
+        }
+        if (mCallbacks.onPreviewAudioVolumeChanged) {
+            mCallbacks.onPreviewAudioVolumeChanged(state.previewAudio.volume);
+        }
+        if (mCallbacks.onPreviewAudioSilentWhilePausedChanged) {
+            mCallbacks.onPreviewAudioSilentWhilePausedChanged(state.previewAudio.silentWhilePaused);
+        }
     }
 }
 
@@ -162,7 +217,40 @@ void EditorViewModel::savePreferences() {
             ports::TimelineViewPreferences{s.timelineZoomScale, s.timelineHorizontalScroll}
         );
     }
+    if (mCallbacks.queryHudElementShown) {
+        for (auto const& entry : kHudPreferenceKeys) {
+            prefs.hudVisibility.insert_or_assign(entry.key, mCallbacks.queryHudElementShown(entry.element));
+        }
+    }
+    if (mCallbacks.queryPreviewAudioMuted || mCallbacks.queryPreviewAudioVolume
+        || mCallbacks.queryPreviewAudioSilentWhilePaused) {
+        ports::PreviewAudioPreferences audioPrefs;
+        audioPrefs.muted =
+            mCallbacks.queryPreviewAudioMuted ? mCallbacks.queryPreviewAudioMuted() : s.previewAudio.muted;
+        audioPrefs.volume =
+            mCallbacks.queryPreviewAudioVolume ? mCallbacks.queryPreviewAudioVolume() : s.previewAudio.volume;
+        audioPrefs.silentWhilePaused = mCallbacks.queryPreviewAudioSilentWhilePaused
+                                         ? mCallbacks.queryPreviewAudioSilentWhilePaused()
+                                         : s.previewAudio.silentWhilePaused;
+        prefs.previewAudio           = audioPrefs;
+    } else if (mCallbacks.queryPreviewAudio) {
+        auto const queried = mCallbacks.queryPreviewAudio();
+        prefs.previewAudio = ports::PreviewAudioPreferences{
+            .muted             = queried.muted,
+            .volume            = queried.volume,
+            .silentWhilePaused = queried.silentWhilePaused,
+        };
+    }
     mPreferencesStore->saveEditorLayout(prefs);
+}
+
+void EditorViewModel::setRecordingIndicatorPosition(configuration::RecordingIndicatorPosition pos) {
+    if (mCallbacks.onRecordingIndicatorChanged) {
+        mCallbacks.onRecordingIndicatorChanged(pos);
+    }
+    if (mPreferencesStore) {
+        mPreferencesStore->saveRecordingIndicator(pos);
+    }
 }
 
 void EditorViewModel::resetSession() {
@@ -174,7 +262,7 @@ void EditorViewModel::resetSession() {
     mLastExportState     = exporting::ExportState::Idle;
 
     mStore.update([&](EditorUiState& s) {
-        s.domain                     = {};
+        s.domain = {};
         s.selection.clear();
         s.mode                       = EditorWorkspaceMode::Edit;
         s.activeModal                = EditorModal::None;
@@ -216,7 +304,8 @@ void EditorViewModel::syncDomainState(state::EditorState const& domain, float dt
 
     if (domain.historyEvent.seq != mLastHistoryEventSeq) {
         mLastHistoryEventSeq = domain.historyEvent.seq;
-        if (domain.historyEvent.kind != state::EditorHistoryEventKind::None && nextMode != EditorWorkspaceMode::Render) {
+        if (domain.historyEvent.kind != state::EditorHistoryEventKind::None
+            && nextMode != EditorWorkspaceMode::Render) {
             std::string message = mCallbacks.formatHistoryToast ? mCallbacks.formatHistoryToast(domain.historyEvent)
                                                                 : defaultHistoryToastMessage(domain.historyEvent);
             if (!message.empty()) {
@@ -242,9 +331,8 @@ void EditorViewModel::syncDomainState(state::EditorState const& domain, float dt
             s.inspectorDrawerOpen             = false;
             s.tickInput.open                  = false;
         }
-        s.thirdPersonOrbitModeActive =
-            domain.editorVisible && domain.followingRecordedPlayer && domain.followThirdPerson
-            && (nextMode == EditorWorkspaceMode::Edit);
+        s.thirdPersonOrbitModeActive = domain.editorVisible && domain.followingRecordedPlayer
+                                    && domain.followThirdPerson && (nextMode == EditorWorkspaceMode::Edit);
 
         if (incomingReplayPath != s.activeReplayPath) {
             if (!s.activeReplayPath.empty()) {
@@ -257,8 +345,9 @@ void EditorViewModel::syncDomainState(state::EditorState const& domain, float dt
             s.selection.clear();
             auto const it = s.timelineViewPreferences.find(s.activeReplayPath);
             if (!s.activeReplayPath.empty() && it != s.timelineViewPreferences.end()) {
-                s.timelineZoomScale        = clampFinite(it->second.zoomScale, 1.0f, 20.0f, 1.0f);
-                s.timelineHorizontalScroll = std::max(0.0f, std::isfinite(it->second.horizontalScroll) ? it->second.horizontalScroll : 0.0f);
+                s.timelineZoomScale = clampFinite(it->second.zoomScale, 1.0f, 20.0f, 1.0f);
+                s.timelineHorizontalScroll =
+                    std::max(0.0f, std::isfinite(it->second.horizontalScroll) ? it->second.horizontalScroll : 0.0f);
             } else {
                 s.timelineZoomScale        = 1.0f;
                 s.timelineHorizontalScroll = 0.0f;
@@ -272,22 +361,22 @@ void EditorViewModel::syncDomainState(state::EditorState const& domain, float dt
 }
 
 void EditorViewModel::dispatch(EditorUiAction const& action) {
-    std::optional<state::EditorAction>       pendingDomainAction;
-    std::optional<TimelineIntent>            pendingTimelineIntent;
-    bool                                     shouldSavePrefs      = false;
-    std::optional<core::ui::UiScaleTier>     changedUiScaleTier;
-    std::optional<core::ui::LayoutPreference> changedLayoutPref;
-    bool                                     notifySimulatedInput = false;
-    std::optional<ports::InputMode>          changedSimulatedInput;
+    std::optional<state::EditorAction>                  pendingDomainAction;
+    std::optional<TimelineIntent>                       pendingTimelineIntent;
+    bool                                                shouldSavePrefs = false;
+    std::optional<core::ui::UiScaleTier>                changedUiScaleTier;
+    std::optional<core::ui::LayoutPreference>           changedLayoutPref;
+    bool                                                notifySimulatedInput = false;
+    std::optional<ports::InputMode>                     changedSimulatedInput;
     std::optional<std::pair<visuals::HudElement, bool>> changedHudElement;
-    std::optional<bool>                      changedAudioMuted;
-    std::optional<float>                     changedAudioVolume;
-    std::optional<bool>                      changedAudioSilent;
-    bool                                     notifyExportRange    = false;
-    std::optional<int>                       exportRangeStart;
-    std::optional<int>                       exportRangeEnd;
-    std::optional<std::pair<bool, int>>      markExportArg;
-    bool                                     notifyClearExport    = false;
+    std::optional<bool>                                 changedAudioMuted;
+    std::optional<float>                                changedAudioVolume;
+    std::optional<bool>                                 changedAudioSilent;
+    bool                                                notifyExportRange = false;
+    std::optional<int>                                  exportRangeStart;
+    std::optional<int>                                  exportRangeEnd;
+    std::optional<std::pair<bool, int>>                 markExportArg;
+    bool                                                notifyClearExport = false;
 
     mStore.update([&](EditorUiState& s) {
         auto emitTimelineIntent = [&](TimelineIntent::Kind kind, int tickArg = 0) {
@@ -436,13 +525,14 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     return changed;
                 },
                 [&](actions::SetTimelineViewMetrics const& act) {
-                    float const clampedTrack  = clampFinite(act.trackListWidthRatio, 0.05f, 0.60f, s.trackListWidthRatio);
+                    float const clampedTrack =
+                        clampFinite(act.trackListWidthRatio, 0.05f, 0.60f, s.trackListWidthRatio);
                     float const clampedZoom   = clampFinite(act.zoomScale, 1.0f, 20.0f, s.timelineZoomScale);
-                    float const clampedScroll = std::isfinite(act.horizontalScroll) ? std::max(0.0f, act.horizontalScroll)
-                                                                                    : s.timelineHorizontalScroll;
-                    bool const  changed       = (s.trackListWidthRatio != clampedTrack)
-                                             || (s.timelineZoomScale != clampedZoom)
-                                             || (s.timelineHorizontalScroll != clampedScroll);
+                    float const clampedScroll = std::isfinite(act.horizontalScroll)
+                                                  ? std::max(0.0f, act.horizontalScroll)
+                                                  : s.timelineHorizontalScroll;
+                    bool const changed = (s.trackListWidthRatio != clampedTrack) || (s.timelineZoomScale != clampedZoom)
+                                      || (s.timelineHorizontalScroll != clampedScroll);
                     s.trackListWidthRatio      = clampedTrack;
                     s.timelineZoomScale        = clampedZoom;
                     s.timelineHorizontalScroll = clampedScroll;
@@ -581,7 +671,8 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     s.activeModal         = EditorModal::Export;
                     s.inspectorDrawerOpen = false;
                     s.tickInput.open      = false;
-                    s.exportPresetRequest = ExportPresetRequest{++mExportPresetSeq, ExportPresetRequest::Kind::Default, {}};
+                    s.exportPresetRequest =
+                        ExportPresetRequest{++mExportPresetSeq, ExportPresetRequest::Kind::Default, {}};
                     return true;
                 },
                 [&](actions::OpenExportSingleClip const& act) {
@@ -680,8 +771,8 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     return true;
                 },
                 [&](actions::SetPreviewAudioVolume const& act) {
-                    float const clamped  = clampFinite(act.volume, 0.0f, 1.0f, s.previewAudio.volume);
-                    bool const  changed  = (s.previewAudio.volume != clamped);
+                    float const clamped   = clampFinite(act.volume, 0.0f, 1.0f, s.previewAudio.volume);
+                    bool const  changed   = (s.previewAudio.volume != clamped);
                     s.previewAudio.volume = clamped;
                     changedAudioVolume    = clamped;
                     shouldSavePrefs       = act.commit;
@@ -759,12 +850,13 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     if (!project) return false;
                     // A negative tick means "no pending drag-seek": fall back to the domain playhead.
                     // Callers that captured the timeline's pending display tick pass it explicitly.
-                    int const playheadTick = act.tick < 0 ? s.domain.currentTick : act.tick;
-                    int const tick         = clampTick(playheadTick, s.domain.totalTicks);
+                    int const                     playheadTick = act.tick < 0 ? s.domain.currentTick : act.tick;
+                    int const                     tick         = clampTick(playheadTick, s.domain.totalTicks);
                     static std::vector<int> const emptyTransitions;
-                    auto const&                   transitions =
-                        s.domain.cameraTimeline ? s.domain.cameraTimeline->dimensionTransitionTicks() : emptyTransitions;
-                    auto const hit = state::editing::ClipOps::resolveExportToggleClip(
+                    auto const&                   transitions = s.domain.cameraTimeline
+                                                                  ? s.domain.cameraTimeline->dimensionTransitionTicks()
+                                                                  : emptyTransitions;
+                    auto const                    hit         = state::editing::ClipOps::resolveExportToggleClip(
                         *project,
                         s.selection,
                         tick,
@@ -812,7 +904,7 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     s.focusRequest        = InspectorFocusRequest{
                         ++mFocusSeq,
                         InspectorFocusRequest::Target::SpeedKeyframe,
-                        {},
+                               {},
                         act.tick,
                     };
                     return true;
@@ -823,7 +915,7 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     s.focusRequest        = InspectorFocusRequest{
                         ++mFocusSeq,
                         InspectorFocusRequest::Target::FreezeKeyframe,
-                        {},
+                               {},
                         act.tick,
                     };
                     return true;
@@ -834,7 +926,7 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     s.focusRequest        = InspectorFocusRequest{
                         ++mFocusSeq,
                         InspectorFocusRequest::Target::TimelapseKeyframe,
-                        {},
+                               {},
                         act.tick,
                     };
                     return true;
@@ -845,7 +937,7 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     s.focusRequest        = InspectorFocusRequest{
                         ++mFocusSeq,
                         InspectorFocusRequest::Target::TimeOfDayKeyframe,
-                        {},
+                               {},
                         act.tick,
                     };
                     return true;
@@ -856,7 +948,7 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     s.focusRequest        = InspectorFocusRequest{
                         ++mFocusSeq,
                         InspectorFocusRequest::Target::WeatherKeyframe,
-                        {},
+                               {},
                         act.tick,
                     };
                     return true;

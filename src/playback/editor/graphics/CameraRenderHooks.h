@@ -8,10 +8,6 @@
 #include <cstdint>
 #include <optional>
 
-namespace bgfx {
-struct Frame;
-}
-
 namespace playback::editor::graphics {
 
 struct RenderCameraProjection {
@@ -28,6 +24,6 @@ struct RenderCameraProjection {
 [[nodiscard]] bool                                       isCameraRenderInstalled();
 [[nodiscard]] std::optional<keyframe::CameraRenderState> currentRendererCameraState();
 [[nodiscard]] std::optional<RenderCameraProjection>      currentRenderCameraProjection();
-void                                                     useSubmittedCameraProjection(bgfx::Frame const* frame);
+void                                                     useSubmittedCameraProjection();
 
 } // namespace playback::editor::graphics

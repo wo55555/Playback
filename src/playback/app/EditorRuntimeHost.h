@@ -38,7 +38,8 @@ public:
         ports::IReplaySession&                           replaySession,
         ports::IRecordingSession*                        recordingSession,
         state::editor::EditorViewModel::RuntimeCallbacks runtimeCallbacks,
-        bool                                             initializeEditorVm = true
+        bool                                             initializeEditorVm = true,
+        ports::IPreferencesStore*                        preferencesStore   = nullptr
     );
     void detach(bool resetState = false);
     void releaseForAbruptExit() noexcept;

@@ -3,7 +3,6 @@
 #include "EntityMenuModel.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
-#include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/input/KeyMap.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/PlayerPicker.h"
@@ -311,8 +310,7 @@ void ViewportPanel::pickCoordsAt(EditorFrameContext const& ctx, ImVec2 const& mo
     std::optional<entity_menu::Vec3> eye;
     if (ctx.cameraProjection) eye = entity_menu::eyeFromViewProjection(ctx.cameraProjection->viewProjection);
     if (!eye) {
-        if (auto const camera = graphics::currentRendererCameraState())
-            eye = entity_menu::Vec3{camera->x, camera->y, camera->z};
+        if (auto const& camera = ctx.rendererCamera) eye = entity_menu::Vec3{camera->x, camera->y, camera->z};
     }
     if (!eye) return;
     mPickedCoords = entity_menu::formatCameraCoords(eye->x, eye->y, eye->z);
@@ -1039,7 +1037,7 @@ void ViewportPanel::drawInfoOverlay(EditorFrameContext const& ctx, ImVec2 const&
     }
     if (!drawn && ctx.cameraProjection)
         drawn = entity_menu::poseFromViewProjection(ctx.cameraProjection->viewProjection);
-    if (!drawn) drawn = graphics::currentRendererCameraState();
+    if (!drawn) drawn = ctx.rendererCamera;
     if (!drawn) return;
 
     auto const& pose = *drawn;

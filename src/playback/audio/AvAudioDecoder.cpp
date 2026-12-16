@@ -285,4 +285,19 @@ std::optional<std::string> decodeAudioFileTo48kStereoFloat(
     return std::nullopt;
 }
 
+std::optional<std::string> AvAudioFileDecoder::decodeFile(
+    std::filesystem::path const& filePath,
+    ports::DecodedPcmStream&     outStream,
+    uint64_t                     maxFramesAt48k
+) const {
+    outStream = {};
+    if (auto err = decodeAudioFileTo48kStereoFloat(filePath, outStream.pcmInterleaved, maxFramesAt48k);
+        err.has_value()) {
+        return err;
+    }
+    outStream.sampleRate = 48000;
+    outStream.channels   = 2;
+    return std::nullopt;
+}
+
 } // namespace playback::audio::external

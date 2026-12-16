@@ -3,7 +3,9 @@
 #include "playback/app/EditorRuntimeHost.h"
 #include "playback/app/PlaybackUiHost.h"
 #include "playback/audio/AudioHooks.h"
+#include "playback/audio/AvAudioDecoder.h"
 #include "playback/audio/ExportAudioCapture.h"
+#include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/configuration/Config.h"
 #include "playback/core/i18n/I18n.h"
@@ -42,11 +44,15 @@
 #include "playback/platform/android/runtime/AndroidNativePacketCodec.h"
 #include "playback/platform/io/LibzipArchive.h"
 #include "playback/platform/io/StbImageCodec.h"
+#include "playback/ports/AudioFileDecoder.h"
 #include "playback/ports/GameAudioGainStage.h"
+#include "playback/ports/IPreferencesStore.h"
 #include "playback/ports/IRecordingSession.h"
+#include "playback/ports/ImageCodec.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/ports/PcmAudioOutput.h"
 #include "playback/ports/PlatformHost.h"
+#include "playback/ports/ScopedPortRegistration.h"
 #include "playback/ports/ZipArchive.h"
 #include "playback/profiles/TargetProfile.h"
 #include "playback/screen/RecordControlsHooks.h"
@@ -242,23 +248,34 @@ public:
     }
 
     bool load(pl::mod::ModContext& ctx) {
-        mModId       = ctx.id();
-        mModDir      = ctx.modRootPath();
-        mHost        = std::make_unique<AndroidPlatformHost>(mModDir, &ctx.logger());
-        mZipArchive  = std::make_unique<io::LibzipArchive>();
-        mAudioOutput = std::make_unique<AndroidAAudioOutput>();
-        mPacketCodec = std::make_unique<AndroidNativePacketCodec>();
+        mModId            = ctx.id();
+        mModDir           = ctx.modRootPath();
+        mHost             = std::make_unique<AndroidPlatformHost>(mModDir, &ctx.logger());
+        mZipArchive       = std::make_unique<io::LibzipArchive>();
+        mImageCodec       = std::make_unique<io::StbImageCodec>();
+        mAudioFileDecoder = std::make_unique<audio::external::AvAudioFileDecoder>();
+        mPreferencesStore = std::make_unique<state::FilePreferencesStore>();
+        mAudioOutput      = std::make_unique<AndroidAAudioOutput>();
+        mPacketCodec      = std::make_unique<AndroidNativePacketCodec>();
         mHost->setJavaVm(ctx.javaVm());
         audio::hooks::setJavaVm(ctx.javaVm());
         AndroidEglOverlay::instance().setJavaVm(ctx.javaVm());
         ports::setPlatformHost(mHost.get());
         ports::setZipArchive(mZipArchive.get());
+        ports::setImageCodec(mImageCodec.get());
+        ports::setAudioFileDecoder(mAudioFileDecoder.get());
+        ports::setPreferencesStore(mPreferencesStore.get());
         ports::setPcmAudioOutput(mAudioOutput.get());
         ports::setPacketCodec(mPacketCodec.get());
         prefetchAndroidGameAnchorsAsync();
 
-        state::loadIgnoredCustomPacketsPreference();
-        state::loadRecordingIndicatorPreference();
+        if (mPreferencesStore && mHost) {
+            auto const replayPrefs                            = mPreferencesStore->loadReplayPreferences();
+            mHost->config().replay.disableServerResourcePacks = replayPrefs.disableServerResourcePacks;
+            mHost->config().replay.ignoredCustomPackets       = replayPrefs.ignoredCustomPackets;
+            packet::setIgnoredCustomPackets(mHost->config().replay.ignoredCustomPackets);
+            screen::setRecordingIndicatorPosition(mPreferencesStore->loadRecordingIndicator());
+        }
 
         auto const langDir = mModDir / "lang";
         if (auto res = i18n::loadDirectory(langDir, mHost->config().locale); !res.ok) {
@@ -290,8 +307,26 @@ public:
         if (!mZipArchive) {
             mZipArchive = std::make_unique<io::LibzipArchive>();
         }
-        if (!ports::hasZipArchive()) {
+        if (ports::tryZipArchive() != mZipArchive.get()) {
             ports::setZipArchive(mZipArchive.get());
+        }
+        if (!mImageCodec) {
+            mImageCodec = std::make_unique<io::StbImageCodec>();
+        }
+        if (ports::tryImageCodec() != mImageCodec.get()) {
+            ports::setImageCodec(mImageCodec.get());
+        }
+        if (!mAudioFileDecoder) {
+            mAudioFileDecoder = std::make_unique<audio::external::AvAudioFileDecoder>();
+        }
+        if (ports::tryAudioFileDecoder() != mAudioFileDecoder.get()) {
+            ports::setAudioFileDecoder(mAudioFileDecoder.get());
+        }
+        if (!mPreferencesStore) {
+            mPreferencesStore = std::make_unique<state::FilePreferencesStore>();
+        }
+        if (ports::tryPreferencesStore() != mPreferencesStore.get()) {
+            ports::setPreferencesStore(mPreferencesStore.get());
         }
         if (!mAudioOutput) {
             mAudioOutput = std::make_unique<AndroidAAudioOutput>();
@@ -461,7 +496,12 @@ private:
 
         mReplaySession = std::make_shared<core::replay::ReplayEngine>(*mRuntimePort);
         mReplaySession->setLegacyReplayLoader(&core::replay::loadLegacyReplay);
-        mReplaySession->setSaveLayoutPreferencesCallback([]() { state::saveEditorLayoutPreferences(); });
+        mReplaySession->setSaveLayoutPreferencesCallback([this]() {
+            if (mPreferencesStore && mHost) {
+                auto const& rc = mHost->config().replay;
+                mPreferencesStore->saveReplayPreferences({rc.disableServerResourcePacks, rc.ignoredCustomPackets});
+            }
+        });
         mReplaySession->sweepOrphanWorldsIfIdle();
         mRecordingEngine->setReplayModeProvider([this]() {
             return mReplaySession && (mReplaySession->isActive() || mReplaySession->isReplayWorldTransitioning());
@@ -635,12 +675,17 @@ private:
         mEditorRuntime.attach(
             *mReplaySession,
             mRecordingSession.get(),
-            editor::ui::EditorRootView::makeDefaultRuntimeCallbacks(),
-            /*initializeEditorVm=*/true
+            app::PlaybackUiHost::makeDefaultRuntimeCallbacks(),
+            /*initializeEditorVm=*/true,
+            mPreferencesStore.get()
         );
         if (auto* editorVm = mEditorRuntime.editorViewModel()) {
             editorVm->setWorldPicker(mRuntimePort.get());
         }
+        mUiHost.setCameraProviders({
+            [] { return AndroidGameRuntime::instance().currentRenderCameraProjection(); },
+            [] { return AndroidGameRuntime::instance().currentRendererCameraState(); },
+        });
         mUiHost.bind({
             mEditorRuntime.browserViewModel(),
             mEditorRuntime.recordingViewModel(),
@@ -945,9 +990,15 @@ public:
         mExportCapture.reset();
         mExportRendererAnnounced = false;
         mReplaySession.reset();
+        audio::external::shutdownPreview();
+        audio::external::shutdownAudioCache();
         audio::exportcap::uninstall();
         audio::hooks::uninstall();
-        ports::setGameAudioGainStage(nullptr);
+        ports::unregisterPortIfOwner(
+            mGameAudioGainStage.get(),
+            &ports::tryGameAudioGainStage,
+            &ports::setGameAudioGainStage
+        );
         mGameAudioGainStage.reset();
         mRecordingEngine.reset();
         mRuntimePort.reset();
@@ -963,15 +1014,20 @@ public:
     bool unload(pl::mod::ModContext& ctx) {
         (void)disable(ctx);
         audio::external::shutdownPreview();
-        ports::setPcmAudioOutput(nullptr);
+        audio::external::shutdownAudioCache();
+        ports::unregisterPortIfOwner(mAudioOutput.get(), &ports::tryPcmAudioOutput, &ports::setPcmAudioOutput);
         mAudioOutput.reset();
-        ports::setPacketCodec(nullptr);
+        ports::unregisterPortIfOwner(mAudioFileDecoder.get(), &ports::tryAudioFileDecoder, &ports::setAudioFileDecoder);
+        mAudioFileDecoder.reset();
+        ports::unregisterPortIfOwner(mPacketCodec.get(), &ports::tryPacketCodec, &ports::setPacketCodec);
         mPacketCodec.reset();
-        if (mHost && ports::tryPlatformHost() == mHost.get()) {
-            ports::setPlatformHost(nullptr);
-        }
-        ports::setZipArchive(nullptr);
+        ports::unregisterPortIfOwner(mPreferencesStore.get(), &ports::tryPreferencesStore, &ports::setPreferencesStore);
+        mPreferencesStore.reset();
+        ports::unregisterPortIfOwner(mImageCodec.get(), &ports::tryImageCodec, &ports::setImageCodec);
+        mImageCodec.reset();
+        ports::unregisterPortIfOwner(mZipArchive.get(), &ports::tryZipArchive, &ports::setZipArchive);
         mZipArchive.reset();
+        ports::unregisterPortIfOwner(mHost.get(), &ports::tryPlatformHost, &ports::setPlatformHost);
         mHost.reset();
         return true;
     }
@@ -1065,7 +1121,7 @@ private:
             drawReplayWorldTransitionToast(surfaceW, surfaceH, dpiScale, mReplaySession->replayWorldStatusBanner());
         }
         AndroidGameRuntime::instance().setViewportDimensions(surfaceW, surfaceH);
-        editor::graphics::useSubmittedCameraProjection(nullptr);
+        editor::graphics::useSubmittedCameraProjection();
         mUiHost.setSoftKeyboardHeightPx(static_cast<float>(AndroidEglOverlay::instance().softKeyboardHeightPx()));
         auto const active = mUiHost.drawFrame(
             state,
@@ -1140,6 +1196,9 @@ private:
     std::filesystem::path                                     mModDir;
     std::unique_ptr<AndroidPlatformHost>                      mHost;
     std::unique_ptr<io::LibzipArchive>                        mZipArchive;
+    std::unique_ptr<io::StbImageCodec>                        mImageCodec;
+    std::unique_ptr<audio::external::AvAudioFileDecoder>      mAudioFileDecoder;
+    std::unique_ptr<state::FilePreferencesStore>              mPreferencesStore;
     std::unique_ptr<AndroidAAudioOutput>                      mAudioOutput;
     std::unique_ptr<AndroidNativePacketCodec>                 mPacketCodec;
     std::unique_ptr<AndroidFmodGainStage>                     mGameAudioGainStage;

@@ -482,5 +482,47 @@ TEST(WavDecodeTest, LoadAudioFileSyncUsesRegisteredPlatformDecoderForNonWav) {
     EXPECT_EQ(failedAsset->errorMessage, "Simulated decoder failure");
 }
 
+TEST(WavDecodeTest, LoadAudioFileSyncFailsCleanlyWithoutRegisteredDecoder) {
+    struct ScopedNullAudioFileDecoder {
+        explicit ScopedNullAudioFileDecoder() noexcept : mPrevious(ports::tryAudioFileDecoder()) {
+            ports::setAudioFileDecoder(nullptr);
+        }
+
+        ~ScopedNullAudioFileDecoder() noexcept { ports::setAudioFileDecoder(mPrevious); }
+
+        ScopedNullAudioFileDecoder(ScopedNullAudioFileDecoder const&)            = delete;
+        ScopedNullAudioFileDecoder& operator=(ScopedNullAudioFileDecoder const&) = delete;
+
+    private:
+        ports::IAudioFileDecoder* mPrevious{nullptr};
+    };
+
+    static std::atomic<uint64_t> counter{0};
+    auto const                   seq   = counter.fetch_add(1, std::memory_order_relaxed) + 1;
+    auto const                   ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+    auto const                   path =
+        std::filesystem::temp_directory_path() / std::format("pb_wav_decode_no_decoder_{}_{}.ogg", ticks, seq);
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << "OggS";
+    }
+    struct Cleanup {
+        std::filesystem::path target;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove(target, ec);
+        }
+    } cleanup{path};
+
+    auto const        u8Path = path.u8string();
+    std::string const utf8Path(reinterpret_cast<char const*>(u8Path.data()), u8Path.size());
+
+    ScopedNullAudioFileDecoder const nullDecoderGuard;
+    auto const                       asset = loadAudioFileSync(utf8Path);
+    ASSERT_NE(asset, nullptr);
+    EXPECT_EQ(asset->state, AudioLoadState::Failed);
+    EXPECT_EQ(asset->errorMessage, "Platform audio decoder unavailable");
+}
+
 } // namespace
 } // namespace playback::audio::external

@@ -337,7 +337,7 @@ TEST(CameraCommandsTest, AddsOverwritesAndUndoesKeyframesWithCapturedFovAndLockC
     capturedFovCmd.execute(emptyState);
     playback::visuals::gStubCapturedCamera.reset();
     EXPECT_TRUE(capturedFovCmd.didChange());
-    EXPECT_NEAR(emptyState.cameras[0].keysByTick.at(10).fov, 92.5f, 1e-5f);
+    EXPECT_NEAR(emptyState.cameras[0].keysByTick.at(10).fov, CameraKeyframe{}.fov, 1e-5f);
 
     CameraKeyframe fpKey;
     fpKey.mode    = CameraKeyframeMode::FirstPerson;

@@ -1,15 +1,11 @@
 #include "playback/editor/ui/EditorRootView.h"
 
-#include "playback/audio/PreviewAudio.h"
 #include "playback/core/i18n/I18n.h"
-#include "playback/core/ui/InputModeTracker.h"
-#include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/input/KeyMap.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/FeedbackOverlay.h"
-#include "playback/editor/ui/components/HistoryLabel.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
 #include "playback/editor/ui/panels/InspectorCards.h"
@@ -17,7 +13,6 @@
 #include "playback/exporting/ExportTypes.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
-#include "playback/visuals/ReplayHudVisibility.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -96,7 +91,7 @@ struct ScopedTimelineActionHandler {
         state::editor::EditorViewModel&                       vm,
         state::editor::EditorViewModel::TimelineActionHandler handler
     )
-        : mVm(vm) {
+    : mVm(vm) {
         mVm.setTimelineActionHandler(std::move(handler));
     }
 
@@ -116,15 +111,15 @@ void EditorRootView::initializeInput() { input::KeyMap::initialize(); }
 void EditorRootView::resetVisualState() {
     mViewportPanel.clearCameraPath();
     resetExportClock();
-    mExportModeWasActive    = false;
-    mFollowExitTapArmed     = false;
-    mExitHoldBlocked        = false;
-    mExitHoldSeconds        = 0.0f;
-    mLastTouchBackTimeSec   = -10.0;
-    mEscapeConsumedByPopup  = false;
-    mShellOverlayRect       = {};
-    mLastFocusSeq           = 0;
-    mLastExportPresetSeq    = 0;
+    mExportModeWasActive   = false;
+    mFollowExitTapArmed    = false;
+    mExitHoldBlocked       = false;
+    mExitHoldSeconds       = 0.0f;
+    mLastTouchBackTimeSec  = -10.0;
+    mEscapeConsumedByPopup = false;
+    mShellOverlayRect      = {};
+    mLastFocusSeq          = 0;
+    mLastExportPresetSeq   = 0;
     mLastActiveReplayPath.clear();
     mLastEditorLayoutClass.reset();
     mEditorLayoutSolution = {};
@@ -143,42 +138,7 @@ Rect EditorRootView::viewportOverlayRect() const {
     return mViewportPanel.overlayRect();
 }
 
-state::editor::EditorViewModel::RuntimeCallbacks EditorRootView::makeDefaultRuntimeCallbacks() {
-    state::editor::EditorViewModel::RuntimeCallbacks callbacks{};
-    callbacks.onUiScaleTierChanged = [](core::ui::UiScaleTier tier) { setCurrentUiScaleTier(tier); };
-    callbacks.onLayoutPreferenceChanged = [](core::ui::LayoutPreference pref) { setCurrentLayoutPreference(pref); };
-    callbacks.onSimulatedInputModeChanged = [](std::optional<ports::InputMode> mode) {
-        core::ui::globalInputModeTracker().setSimulatedInputMode(mode);
-    };
-    callbacks.onHudElementShownChanged = [](visuals::HudElement element, bool shown) {
-        visuals::setHudElementShown(element, shown);
-    };
-    callbacks.queryHudElementShown = [](visuals::HudElement element) { return visuals::isHudElementShown(element); };
-    callbacks.onPreviewAudioMutedChanged = [](bool muted) { audio::preview::setMuted(muted); };
-    callbacks.onPreviewAudioVolumeChanged = [](float volume) { audio::preview::setVolume(volume); };
-    callbacks.onPreviewAudioSilentWhilePausedChanged = [](bool silent) { audio::preview::setSilentWhilePaused(silent); };
-    callbacks.queryPreviewAudio = []() {
-        return state::editor::PreviewAudioUiState{
-            .muted             = audio::preview::isMuted(),
-            .volume            = audio::preview::volume(),
-            .silentWhilePaused = audio::preview::isSilentWhilePaused(),
-        };
-    };
-    callbacks.formatHistoryToast = [](state::EditorHistoryEvent const& event) -> std::string {
-        if (event.kind == state::EditorHistoryEventKind::None) return {};
-        auto const labelText = translateHistoryLabel(event.label);
-        if (event.kind == state::EditorHistoryEventKind::Undo) {
-            return event.steps > 1 ? "playback.refactorEditor.toast.undoSteps"_tr(event.steps, labelText)
-                                   : "playback.refactorEditor.toast.undo"_tr(labelText);
-        }
-        if (event.kind == state::EditorHistoryEventKind::Redo) {
-            return event.steps > 1 ? "playback.refactorEditor.toast.redoSteps"_tr(event.steps, labelText)
-                                   : "playback.refactorEditor.toast.redo"_tr(labelText);
-        }
-        return {};
-    };
-    return callbacks;
-}
+void EditorRootView::setCameraProviders(CameraProviders providers) { mCameraProviders = std::move(providers); }
 
 void EditorRootView::resetExportClock() {
     mExportClock.reset(Clock::now());
@@ -222,12 +182,8 @@ void EditorRootView::consumePendingRequests(state::editor::EditorUiState const& 
             auto const project = ui.domain.project;
             int const  inTick  = project ? project->exportInTick : -1;
             int const  outTick = project ? project->exportOutTick : -1;
-            mDetailsPanel.exportPage().prepare(
-                ui.domain.totalTicks,
-                ui.domain.capabilities.ffmpegVideoExport,
-                inTick,
-                outTick
-            );
+            mDetailsPanel.exportPage()
+                .prepare(ui.domain.totalTicks, ui.domain.capabilities.ffmpegVideoExport, inTick, outTick);
             if (ui.exportPresetRequest.kind == state::editor::ExportPresetRequest::Kind::SingleClip) {
                 mDetailsPanel.exportPage().presetSingleClip(ui.exportPresetRequest.targetId);
             } else if (ui.exportPresetRequest.kind == state::editor::ExportPresetRequest::Kind::Scene) {
@@ -252,7 +208,8 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
             ui,
             domain,
             vm.selection(),
-            graphics::currentRenderCameraProjection(),
+            mCameraProviders.projection ? mCameraProviders.projection() : std::nullopt,
+            mCameraProviders.rendererCamera ? mCameraProviders.rendererCamera() : std::nullopt,
             currentDisplayMetrics(),
             currentUiMetrics(),
             mEditorLayoutSolution,
@@ -303,11 +260,12 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
     mLastEditorLayoutClass       = mEditorLayoutSolution.layoutClass;
     mShellOverlayRect            = {};
 
-    bool const isCompact       = mEditorLayoutSolution.layoutClass == core::ui::LayoutClass::Compact;
-    bool const usesDrawer      = usesOverlayInspectorDrawer(mEditorLayoutSolution.layoutClass);
-    bool const popupOrTextOpen = ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
-    mEscapeConsumedByPopup     = !exportActive && popupOrTextOpen;
-    bool escapeConsumedByUi    = !exportActive
+    bool const isCompact  = mEditorLayoutSolution.layoutClass == core::ui::LayoutClass::Compact;
+    bool const usesDrawer = usesOverlayInspectorDrawer(mEditorLayoutSolution.layoutClass);
+    bool const popupOrTextOpen =
+        ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+    mEscapeConsumedByPopup  = !exportActive && popupOrTextOpen;
+    bool escapeConsumedByUi = !exportActive
                            && (ui.viewportMaximized || (usesDrawer && ui.inspectorDrawerOpen)
                                || (isCompact && ui.compactTimelineExpanded) || popupOrTextOpen);
     if (!exportActive && domain.editorVisible) widgets::closeTopPopupOnEscape();
@@ -319,93 +277,86 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
         vm.uiState(),
         vm.uiState().domain,
         vm.selection(),
-        graphics::currentRenderCameraProjection(),
+        mCameraProviders.projection ? mCameraProviders.projection() : std::nullopt,
+        mCameraProviders.rendererCamera ? mCameraProviders.rendererCamera() : std::nullopt,
         displayMetrics,
         uiMetrics,
         mEditorLayoutSolution,
         currentGestureOutput(),
     };
 
-    ScopedTimelineActionHandler timelineHandlerScope(
-        vm,
-        [this, &ctx](state::editor::TimelineIntent const& intent) {
-            using Kind = state::editor::TimelineIntent::Kind;
-            switch (intent.kind) {
-            case Kind::None:
-                break;
-            case Kind::SeekTo:
-                mTimelinePanel.seekTo(ctx, intent.tickArg);
-                break;
-            case Kind::SeekRelative:
-                mTimelinePanel.seekRelative(ctx, intent.tickArg);
-                break;
-            case Kind::DeleteSelection:
-                (void)mTimelinePanel.deleteSelection(ctx);
-                break;
-            case Kind::AddKeyframeAtPlayhead:
-                mTimelinePanel.flushDebouncedSeek(ctx);
-                (void)mTimelinePanel.addKeyframeAtPlayhead(ctx);
-                break;
-            case Kind::AddCameraKeyframeAtPlayhead: {
-                if (!mTimelinePanel.addCameraKeyframeBlockedReason(ctx).empty()) break;
-                int const tick =
-                    std::clamp(mTimelinePanel.displayTick(ctx), 0, std::max(0, ctx.state.totalTicks));
-                mTimelinePanel.flushDebouncedSeek(ctx);
-                auto target = state::editing::ClipOps::resolveCameraKeyframeTarget(
-                    *ctx.state.project,
-                    ctx.selection,
-                    tick
-                );
-                state::EditorAction action{state::EditorActionType::AddCameraKeyframe};
-                action.id   = target.cameraId;
-                action.tick = tick;
-                if (ctx.ui.shortcutKeyframeLensMode == state::editor::ShortcutKeyframeLensMode::FreeCamera) {
-                    action.value = true;
-                    action.kind  = static_cast<int>(state::editing::model::CameraKeyframeMode::Interpolated);
-                }
-                ctx.submitAction(std::move(action));
-                mTimelinePanel.queueCameraKeyframeSelection(std::move(target.cameraId), tick);
-                ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
-                break;
+    ScopedTimelineActionHandler timelineHandlerScope(vm, [this, &ctx](state::editor::TimelineIntent const& intent) {
+        using Kind = state::editor::TimelineIntent::Kind;
+        switch (intent.kind) {
+        case Kind::None:
+            break;
+        case Kind::SeekTo:
+            mTimelinePanel.seekTo(ctx, intent.tickArg);
+            break;
+        case Kind::SeekRelative:
+            mTimelinePanel.seekRelative(ctx, intent.tickArg);
+            break;
+        case Kind::DeleteSelection:
+            (void)mTimelinePanel.deleteSelection(ctx);
+            break;
+        case Kind::AddKeyframeAtPlayhead:
+            mTimelinePanel.flushDebouncedSeek(ctx);
+            (void)mTimelinePanel.addKeyframeAtPlayhead(ctx);
+            break;
+        case Kind::AddCameraKeyframeAtPlayhead: {
+            if (!mTimelinePanel.addCameraKeyframeBlockedReason(ctx).empty()) break;
+            int const tick = std::clamp(mTimelinePanel.displayTick(ctx), 0, std::max(0, ctx.state.totalTicks));
+            mTimelinePanel.flushDebouncedSeek(ctx);
+            auto target = state::editing::ClipOps::resolveCameraKeyframeTarget(*ctx.state.project, ctx.selection, tick);
+            state::EditorAction action{state::EditorActionType::AddCameraKeyframe};
+            action.id   = target.cameraId;
+            action.tick = tick;
+            if (ctx.ui.shortcutKeyframeLensMode == state::editor::ShortcutKeyframeLensMode::FreeCamera) {
+                action.value = true;
+                action.kind  = static_cast<int>(state::editing::model::CameraKeyframeMode::Interpolated);
             }
-            case Kind::SelectAllKeyframes:
-                (void)mTimelinePanel.selectAllKeyframes(ctx);
-                break;
-            case Kind::CopySelection:
-                (void)mTimelinePanel.copySelection(ctx);
-                break;
-            case Kind::PasteAtPlayhead:
-                mTimelinePanel.flushDebouncedSeek(ctx);
-                (void)mTimelinePanel.pasteAtPlayhead(ctx);
-                break;
-            case Kind::AddMarkerAtPlayhead:
-                mTimelinePanel.flushDebouncedSeek(ctx);
-                (void)mTimelinePanel.addMarkerAtPlayhead(ctx);
-                break;
-            case Kind::SplitClipAtPlayhead:
-                mTimelinePanel.flushDebouncedSeek(ctx);
-                (void)mTimelinePanel.splitClipAtPlayhead(ctx);
-                break;
-            case Kind::TrimClipInAtPlayhead:
-                mTimelinePanel.flushDebouncedSeek(ctx);
-                (void)mTimelinePanel.trimClipAtPlayhead(ctx, true);
-                break;
-            case Kind::TrimClipOutAtPlayhead:
-                mTimelinePanel.flushDebouncedSeek(ctx);
-                (void)mTimelinePanel.trimClipAtPlayhead(ctx, false);
-                break;
-            case Kind::ZoomIn:
-                mTimelinePanel.zoomIn();
-                break;
-            case Kind::ZoomOut:
-                mTimelinePanel.zoomOut();
-                break;
-            case Kind::ResetZoom:
-                mTimelinePanel.resetZoom();
-                break;
-            }
+            ctx.submitAction(std::move(action));
+            mTimelinePanel.queueCameraKeyframeSelection(std::move(target.cameraId), tick);
+            ctx.dispatch(state::editor::actions::ShowSelectionInspector{});
+            break;
         }
-    );
+        case Kind::SelectAllKeyframes:
+            (void)mTimelinePanel.selectAllKeyframes(ctx);
+            break;
+        case Kind::CopySelection:
+            (void)mTimelinePanel.copySelection(ctx);
+            break;
+        case Kind::PasteAtPlayhead:
+            mTimelinePanel.flushDebouncedSeek(ctx);
+            (void)mTimelinePanel.pasteAtPlayhead(ctx);
+            break;
+        case Kind::AddMarkerAtPlayhead:
+            mTimelinePanel.flushDebouncedSeek(ctx);
+            (void)mTimelinePanel.addMarkerAtPlayhead(ctx);
+            break;
+        case Kind::SplitClipAtPlayhead:
+            mTimelinePanel.flushDebouncedSeek(ctx);
+            (void)mTimelinePanel.splitClipAtPlayhead(ctx);
+            break;
+        case Kind::TrimClipInAtPlayhead:
+            mTimelinePanel.flushDebouncedSeek(ctx);
+            (void)mTimelinePanel.trimClipAtPlayhead(ctx, true);
+            break;
+        case Kind::TrimClipOutAtPlayhead:
+            mTimelinePanel.flushDebouncedSeek(ctx);
+            (void)mTimelinePanel.trimClipAtPlayhead(ctx, false);
+            break;
+        case Kind::ZoomIn:
+            mTimelinePanel.zoomIn();
+            break;
+        case Kind::ZoomOut:
+            mTimelinePanel.zoomOut();
+            break;
+        case Kind::ResetZoom:
+            mTimelinePanel.resetZoom();
+            break;
+        }
+    });
 
     mTimelinePanel.applyPendingSelection(ctx);
 
@@ -440,14 +391,13 @@ void EditorRootView::draw(state::editor::EditorViewModel& vm) {
         );
         vm.dispatch(
             state::editor::actions::SyncTimelineCapabilities{
-                .capabilities =
-                    {
-                        .addCameraKeyframeBlockedReason = mTimelinePanel.addCameraKeyframeBlockedReason(ctx),
-                        .canSplitClipAtPlayhead         = mTimelinePanel.canSplitClipAtPlayhead(ctx),
-                        .canTrimClipInAtPlayhead        = mTimelinePanel.canTrimClipAtPlayhead(ctx, true),
-                        .canTrimClipOutAtPlayhead       = mTimelinePanel.canTrimClipAtPlayhead(ctx, false),
-                    },
-            }
+                .capabilities = {
+                                 .addCameraKeyframeBlockedReason = mTimelinePanel.addCameraKeyframeBlockedReason(ctx),
+                                 .canSplitClipAtPlayhead         = mTimelinePanel.canSplitClipAtPlayhead(ctx),
+                                 .canTrimClipInAtPlayhead        = mTimelinePanel.canTrimClipAtPlayhead(ctx, true),
+                                 .canTrimClipOutAtPlayhead       = mTimelinePanel.canTrimClipAtPlayhead(ctx, false),
+                                 },
+        }
         );
 
         EditorShellPanels panels{
@@ -567,9 +517,9 @@ void EditorRootView::drawExportModal(EditorFrameContext const& ctx) {
     ImGui::End();
     ImGui::PopStyleColor();
 
-    float const  uiScale = metrics::scale();
-    auto const&  style   = ImGui::GetStyle();
-    ImVec2 const padding{24.0f * uiScale, 22.0f * uiScale};
+    float const     uiScale = metrics::scale();
+    auto const&     style   = ImGui::GetStyle();
+    ImVec2 const    padding{24.0f * uiScale, 22.0f * uiScale};
     core::ui::RectF safeRect = core::ui::computeSafeRect(ctx.displayMetrics);
     if (safeRect.empty()) {
         safeRect = {0.0f, 0.0f, displaySize.x, displaySize.y};

@@ -12,8 +12,9 @@
 #include "playback/keyframe/FirstPersonView.h"
 #include "playback/platform/windows/render/ImGuiRenderer.h"
 #include "playback/platform/windows/replay/WindowsReplayBackend.h"
+#include "playback/ports/IPreferencesStore.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/replay/WindowsReplayHookBridge.h"
-#include "playback/state/EditorLayoutStore.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 
@@ -104,7 +105,12 @@ WindowsReplaySessionAdapter::WindowsReplaySessionAdapter()
           }
       )
   ) {
-    mEngine->setSaveLayoutPreferencesCallback([]() { state::saveEditorLayoutPreferences(); });
+    mEngine->setSaveLayoutPreferencesCallback([]() {
+        if (auto* store = ports::tryPreferencesStore()) {
+            auto const& rc = ports::platformHost().config().replay;
+            store->saveReplayPreferences({rc.disableServerResourcePacks, rc.ignoredCustomPackets});
+        }
+    });
     mEngine->attachExportService(mExportService.get());
     mBackend->bindSession(this, mEngine.get());
     playback::replay::setActiveReplaySession(this);

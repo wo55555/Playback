@@ -26,15 +26,25 @@ public:
         recordingIndicator = position;
     }
 
-    void loadIgnoredCustomPackets() override { ++loadIgnoredCustomPacketsCalls; }
+    [[nodiscard]] ports::ReplayPreferences loadReplayPreferences() override {
+        ++loadReplayPreferencesCalls;
+        return replayPreferences;
+    }
+
+    void saveReplayPreferences(ports::ReplayPreferences const& prefs) override {
+        ++saveReplayPreferencesCalls;
+        replayPreferences = prefs;
+    }
 
     ports::EditorLayoutPreferences            editorLayout;
     configuration::RecordingIndicatorPosition recordingIndicator{configuration::RecordingIndicatorPosition::TopRight};
+    ports::ReplayPreferences                  replayPreferences;
     int                                       loadEditorLayoutCalls{0};
     int                                       saveEditorLayoutCalls{0};
     int                                       loadRecordingIndicatorCalls{0};
     int                                       saveRecordingIndicatorCalls{0};
-    int                                       loadIgnoredCustomPacketsCalls{0};
+    int                                       loadReplayPreferencesCalls{0};
+    int                                       saveReplayPreferencesCalls{0};
 };
 
 } // namespace playback::testing::fakes

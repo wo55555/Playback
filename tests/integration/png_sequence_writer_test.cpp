@@ -6,6 +6,9 @@
 #include "playback/exporting/ExportTypes.h"
 #include "playback/exporting/PngSequenceWriter.h"
 #include "playback/exporting/ReplayExportDriver.h"
+#include "playback/platform/io/StbImageCodec.h"
+#include "playback/ports/ImageCodec.h"
+#include "playback/ports/ScopedPortRegistration.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 #include "playback/visuals/ExportFrameCapture.h"
 #include "playback/visuals/FrameCaptureTypes.h"
@@ -31,6 +34,11 @@ namespace playback::exporting {
 namespace {
 
 using testing::ScopedTempDir;
+
+struct ScopedStbImageCodec {
+    platform::io::StbImageCodec                       codec;
+    ports::ScopedPortRegistration<ports::IImageCodec> guard{&codec, &ports::tryImageCodec, &ports::setImageCodec};
+};
 
 CompiledExportPlan makePngPlan(std::filesystem::path const& outputDirectory) {
     CompiledExportPlan plan;
@@ -85,9 +93,10 @@ bool hasPngSignature(std::filesystem::path const& path) {
 }
 
 TEST(PngSequenceWriterTest, WritesSequentialZeroPaddedPngFiles) {
-    ScopedTempDir const temp("png_sequence_write");
-    auto const          output = temp.child("frames");
-    PngSequenceWriter   writer(4);
+    ScopedStbImageCodec const codec;
+    ScopedTempDir const       temp("png_sequence_write");
+    auto const                output = temp.child("frames");
+    PngSequenceWriter         writer(4);
     ASSERT_TRUE(writer.open(makePngPlan(output)));
 
     for (uint64_t index = 0; index < 3; ++index) {
@@ -113,9 +122,10 @@ TEST(PngSequenceWriterTest, WritesSequentialZeroPaddedPngFiles) {
 }
 
 TEST(PngSequenceWriterTest, CancelStopsAndReportsStatus) {
-    ScopedTempDir const temp("png_sequence_cancel");
-    auto const          output = temp.child("frames");
-    PngSequenceWriter   writer(4);
+    ScopedStbImageCodec const codec;
+    ScopedTempDir const       temp("png_sequence_cancel");
+    auto const                output = temp.child("frames");
+    PngSequenceWriter         writer(4);
     ASSERT_TRUE(writer.open(makePngPlan(output)));
 
     auto frame = makeTinyFrame(0, 9);
@@ -131,9 +141,10 @@ TEST(PngSequenceWriterTest, CancelStopsAndReportsStatus) {
 }
 
 TEST(PngSequenceWriterTest, FinishFlushesQueuedFrames) {
-    ScopedTempDir const temp("png_sequence_finish");
-    auto const          output = temp.child("frames");
-    PngSequenceWriter   writer(1);
+    ScopedStbImageCodec const codec;
+    ScopedTempDir const       temp("png_sequence_finish");
+    auto const                output = temp.child("frames");
+    PngSequenceWriter         writer(1);
     ASSERT_TRUE(writer.open(makePngPlan(output)));
 
     auto first = makeTinyFrame(0, 4);
@@ -152,9 +163,10 @@ TEST(PngSequenceWriterTest, FinishFlushesQueuedFrames) {
 }
 
 TEST(PngSequenceWriterTest, RejectsOutOfOrderFrameIndex) {
-    ScopedTempDir const temp("png_sequence_order");
-    auto const          output = temp.child("frames");
-    PngSequenceWriter   writer(4);
+    ScopedStbImageCodec const codec;
+    ScopedTempDir const       temp("png_sequence_order");
+    auto const                output = temp.child("frames");
+    PngSequenceWriter         writer(4);
     ASSERT_TRUE(writer.open(makePngPlan(output)));
 
     auto skipped = makeTinyFrame(2, 7);
@@ -413,8 +425,9 @@ void pumpDriverToCompletion(ExportDriverHarness& harness, uint32_t width, uint32
 }
 
 TEST(PngSequenceWriterTest, DriverRecordsSummedPngSequenceBytesOnly) {
-    ScopedTempDir const temp("png_sequence_driver_size");
-    ExportDriverHarness harness([](ExportFormat) -> std::unique_ptr<IFrameWriter> {
+    ScopedStbImageCodec const codec;
+    ScopedTempDir const       temp("png_sequence_driver_size");
+    ExportDriverHarness       harness([](ExportFormat) -> std::unique_ptr<IFrameWriter> {
         return std::make_unique<PngSequenceWriter>(4);
     });
 

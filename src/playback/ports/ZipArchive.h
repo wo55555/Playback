@@ -47,6 +47,8 @@ void setZipArchive(IZipArchive* archive) noexcept;
 
 [[nodiscard]] bool hasZipArchive() noexcept;
 
+[[nodiscard]] IZipArchive* tryZipArchive() noexcept;
+
 // Returns the active ZIP archive backend, or a fallback stub returning "ZIP archive backend unavailable".
 [[nodiscard]] IZipArchive& zipArchive() noexcept;
 

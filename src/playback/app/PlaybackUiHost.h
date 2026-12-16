@@ -31,6 +31,9 @@ public:
     void bind(Bindings bindings);
     void reset();
     void setGameTexture(ImTextureID texture);
+    void setCameraProviders(editor::ui::EditorRootView::CameraProviders providers);
+
+    [[nodiscard]] static state::editor::EditorViewModel::RuntimeCallbacks makeDefaultRuntimeCallbacks();
 
     [[nodiscard]] bool             isRecordingDialogVisible() const noexcept;
     [[nodiscard]] bool             thirdPersonOrbitModeActive() const noexcept;

@@ -8,6 +8,7 @@
 
 #include "playback/app/PlaybackUiHost.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
+#include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/editor/input/EditorInput.h"
@@ -248,10 +249,10 @@ struct ImGuiRenderer::Impl {
     void syncCaptureArbitratorLocked() noexcept {
         captureArbitrator.setExportActive(exportCaptureCapacity != 0 || exportCaptureReopenCapacity != 0);
     }
-    EditorContext*               editorContext{};
+    EditorContext*                editorContext{};
     playback::app::PlaybackUiHost uiHost;
     // Set by renderInternal (render thread) so the D3D11/D3D12 draw paths below see it.
-    bool                         recordDialogActive{};
+    bool                                 recordDialogActive{};
     IDXGISwapChain*                      swapChain{};
     ComPtr<IDXGISwapChain3>              swapChain3;
     ComPtr<ID3D12Device>                 device;
@@ -425,12 +426,7 @@ struct ImGuiRenderer::Impl {
         );
     }
 
-    void drawOverlayUiFrame(
-        EditorState const& state,
-        float              dtSeconds,
-        bool               allowEditor,
-        ImTextureID        gameTexture
-    ) {
+    void drawOverlayUiFrame(EditorState const& state, float dtSeconds, bool allowEditor, ImTextureID gameTexture) {
         playback::ui::FrameScope uiFrame(ui::currentDisplayMetrics(), ui::currentUiMetrics());
         beginThumbnailFrame();
         if (!state.browser.visible && allowEditor) {
@@ -1297,7 +1293,12 @@ struct ImGuiRenderer::Impl {
 
 ImGuiRenderer gImGuiRenderer;
 
-ImGuiRenderer::ImGuiRenderer() : mImpl(std::make_unique<Impl>()) {}
+ImGuiRenderer::ImGuiRenderer() : mImpl(std::make_unique<Impl>()) {
+    mImpl->uiHost.setCameraProviders({
+        [] { return playback::editor::graphics::currentRenderCameraProjection(); },
+        [] { return playback::editor::graphics::currentRendererCameraState(); },
+    });
+}
 ImGuiRenderer::~ImGuiRenderer() = default;
 
 void ImGuiRenderer::setContext(EditorContext* context) {
@@ -1692,8 +1693,7 @@ bool ImGuiRenderer::renderInternal(
         ImGui::NewFrame();
         {
             // During export only captured frames refresh the copy, so show the latest one instead of this slot.
-            auto const textureIndex =
-                exportOverlay || seekFrozen ? p.lastGameTextureIndex : std::optional<UINT>{fi};
+            auto const textureIndex = exportOverlay || seekFrozen ? p.lastGameTextureIndex : std::optional<UINT>{fi};
             p.drawOverlayUiFrame(
                 state,
                 io.DeltaTime,

@@ -1075,7 +1075,7 @@ std::optional<RenderCameraProjection> currentRenderCameraProjection() {
     return gProjectionQueue.current();
 }
 
-void useSubmittedCameraProjection(bgfx::Frame const*) {
+void useSubmittedCameraProjection() {
     std::scoped_lock lock(gRendererCameraMutex);
     gProjectionQueue.consumeSubmitted();
 }

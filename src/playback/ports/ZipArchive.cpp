@@ -41,6 +41,8 @@ void setZipArchive(IZipArchive* archive) noexcept { gZipArchive.store(archive, s
 
 bool hasZipArchive() noexcept { return gZipArchive.load(std::memory_order_acquire) != nullptr; }
 
+IZipArchive* tryZipArchive() noexcept { return gZipArchive.load(std::memory_order_acquire); }
+
 IZipArchive& zipArchive() noexcept {
     if (auto* archive = gZipArchive.load(std::memory_order_acquire)) {
         return *archive;

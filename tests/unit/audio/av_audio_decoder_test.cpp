@@ -4,6 +4,8 @@
 #include "playback/core/util/PathUtf8.h"
 #include "playback/media/AvRaii.h"
 #include "playback/media/AvSupport.h"
+#include "playback/ports/AudioFileDecoder.h"
+#include "playback/ports/ScopedPortRegistration.h"
 
 extern "C" {
 #include <libavutil/channel_layout.h>
@@ -231,6 +233,13 @@ void verifyEncodedAndDecoded(
     EXPECT_GE(frames, minFrames);
     EXPECT_LE(frames, maxFrames);
     EXPECT_GT(computeRms(pcm), 0.1);
+
+    AvAudioFileDecoder                                            avDecoder;
+    ports::ScopedPortRegistration<ports::IAudioFileDecoder> const decoderGuard(
+        &avDecoder,
+        &ports::tryAudioFileDecoder,
+        &ports::setAudioFileDecoder
+    );
 
     auto const asset = loadAudioFileSync(core::util::pathToUtf8(filePath));
     ASSERT_NE(asset, nullptr);

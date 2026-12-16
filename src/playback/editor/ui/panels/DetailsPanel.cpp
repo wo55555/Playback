@@ -9,7 +9,6 @@
 #include "playback/editor/ui/iconfont.h"
 #include "playback/exporting/ExportPlanCompiler.h"
 #include "playback/screen/RecordControlsHooks.h"
-#include "playback/state/EditorLayoutStore.h"
 #include "playback/state/editing/ClipOps.h"
 
 #include "imgui.h"
@@ -1194,7 +1193,7 @@ void DetailsPanel::drawSettingsPage(EditorFrameContext const& ctx) {
             ImGui::PushID(static_cast<int>(entry.pos));
             if (property::choiceChip(cache.labels[i].c_str(), current == entry.pos, w, theme::kTextDim)) {
                 screen::setRecordingIndicatorPosition(entry.pos);
-                playback::state::saveRecordingIndicatorPreference(entry.pos);
+                ctx.vm.setRecordingIndicatorPosition(entry.pos);
             }
             ImGui::PopID();
         }

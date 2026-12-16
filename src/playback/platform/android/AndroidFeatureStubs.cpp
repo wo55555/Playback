@@ -35,8 +35,7 @@ std::optional<RenderCameraProjection> currentRenderCameraProjection() {
     return platform::android::AndroidGameRuntime::instance().currentRenderCameraProjection();
 }
 
-void useSubmittedCameraProjection(bgfx::Frame const* frame) {
-    (void)frame;
+void useSubmittedCameraProjection() {
     platform::android::AndroidGameRuntime::instance().useSubmittedCameraProjection();
 }
 

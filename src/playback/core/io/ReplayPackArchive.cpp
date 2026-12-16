@@ -3,6 +3,8 @@
 #include "playback/ports/PlatformHost.h"
 
 #include "xxhash.h"
+// Streaming libzip is designated shared cross-platform archive infrastructure for multi-megabyte streaming I/O;
+// ports::IZipArchive covers testable metadata and small single-entry operations.
 #include "zip.h"
 
 #include <nlohmann/json.hpp>

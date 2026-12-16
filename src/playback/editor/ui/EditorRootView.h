@@ -19,6 +19,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -26,11 +27,11 @@ namespace playback::editor::ui {
 
 class EditorRootView {
 public:
-    EditorRootView() = default;
-    EditorRootView(EditorRootView const&) = delete;
+    EditorRootView()                                 = default;
+    EditorRootView(EditorRootView const&)            = delete;
     EditorRootView& operator=(EditorRootView const&) = delete;
-    EditorRootView(EditorRootView&&) = delete;
-    EditorRootView& operator=(EditorRootView&&) = delete;
+    EditorRootView(EditorRootView&&)                 = delete;
+    EditorRootView& operator=(EditorRootView&&)      = delete;
 
     void initializeInput();
     void resetVisualState();
@@ -47,9 +48,14 @@ public:
     }
     void setSoftKeyboardHeightPx(float heightPx) noexcept { mCompactTouchShell.setSoftKeyboardHeightPx(heightPx); }
 
-    void draw(state::editor::EditorViewModel& vm);
+    struct CameraProviders {
+        std::function<std::optional<graphics::RenderCameraProjection>()> projection;
+        std::function<std::optional<keyframe::CameraRenderState>()>      rendererCamera;
+    };
 
-    [[nodiscard]] static state::editor::EditorViewModel::RuntimeCallbacks makeDefaultRuntimeCallbacks();
+    void setCameraProviders(CameraProviders providers);
+
+    void draw(state::editor::EditorViewModel& vm);
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -82,14 +88,15 @@ private:
     std::uint32_t               mLastBatchIndex{0};
     bool                        mExportModeWasActive{false};
 
-    bool          mFollowExitTapArmed{false};
-    bool          mExitHoldBlocked{false};
-    float         mExitHoldSeconds{0.0f};
-    double        mLastTouchBackTimeSec{-10.0};
-    bool          mEscapeConsumedByPopup{false};
-    std::uint64_t mLastFocusSeq{0};
-    std::uint64_t mLastExportPresetSeq{0};
-    std::string   mLastActiveReplayPath;
+    bool            mFollowExitTapArmed{false};
+    bool            mExitHoldBlocked{false};
+    float           mExitHoldSeconds{0.0f};
+    double          mLastTouchBackTimeSec{-10.0};
+    bool            mEscapeConsumedByPopup{false};
+    std::uint64_t   mLastFocusSeq{0};
+    std::uint64_t   mLastExportPresetSeq{0};
+    std::string     mLastActiveReplayPath;
+    CameraProviders mCameraProviders{};
 };
 
 } // namespace playback::editor::ui
