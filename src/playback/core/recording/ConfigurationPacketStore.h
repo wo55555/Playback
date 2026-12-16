@@ -21,7 +21,8 @@ public:
         bool                    startsEpoch,
         std::optional<uint16_t> supersedes,
         bool                    keepsSequence,
-        std::size_t             maxPackets = 0
+        std::size_t             maxPackets          = 0,
+        bool                    protectFromEviction = false
     );
 
     [[nodiscard]] bool contains(uint16_t packetId) const noexcept { return mIndices.contains(packetId); }
@@ -30,10 +31,11 @@ public:
     [[nodiscard]] bool                                               empty() const noexcept { return mPackets.empty(); }
 
 private:
-    void appendPacket(uint16_t packetId, std::string payload, std::size_t maxPackets);
+    void appendPacket(uint16_t packetId, std::string payload, std::size_t maxPackets, bool protectFromEviction);
     void rebuildIndices();
 
     std::vector<core::format::SerializedPacket> mPackets;
+    std::vector<uint8_t>                        mProtected;
     std::unordered_map<uint16_t, std::size_t>   mIndices;
 };
 

@@ -122,6 +122,18 @@ void RecordingEngine::setThumbnailCaptureCallback(ThumbnailPngCaptureFn fn) {
     mThumbnailCaptureFn = std::move(fn);
 }
 
+void RecordingEngine::setThumbnailRequestCallback(ThumbnailRequestFn fn) {
+    if (mOwnedRuntimeBackend) {
+        mOwnedRuntimeBackend->setThumbnailRequestCallback(std::move(fn));
+    }
+}
+
+void RecordingEngine::setReplayModeProvider(std::function<bool()> fn) {
+    if (mOwnedRuntimeBackend) {
+        mOwnedRuntimeBackend->setReplayModeProvider(std::move(fn));
+    }
+}
+
 void RecordingEngine::setReplaysDirectory(std::filesystem::path dir) {
     std::lock_guard lock(mMutex);
     mReplaysDirOverride = std::move(dir);

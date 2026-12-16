@@ -35,6 +35,7 @@ class GameRuntimeRecordingBackend;
 class RecordingEngine final : public ports::IRecordingSession {
 public:
     using ThumbnailPngCaptureFn = std::function<std::vector<uint8_t>()>;
+    using ThumbnailRequestFn    = std::function<void()>;
 
     static constexpr int RECORD_CHUNK_TICKS      = 20 * 60 * 5;
     static constexpr int THUMBNAIL_CAPTURE_TICKS = 20;
@@ -50,6 +51,8 @@ public:
     RecordingEngine& operator=(RecordingEngine&&)      = delete;
 
     void setThumbnailCaptureCallback(ThumbnailPngCaptureFn fn);
+    void setThumbnailRequestCallback(ThumbnailRequestFn fn);
+    void setReplayModeProvider(std::function<bool()> fn);
     void setReplaysDirectory(std::filesystem::path dir);
     void setChunkDurationTicks(int ticks) noexcept;
 

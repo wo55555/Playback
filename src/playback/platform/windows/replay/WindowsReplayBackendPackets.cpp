@@ -771,9 +771,18 @@ bool WindowsReplayBackend::applyGamePacketInternal(
         || packetId == MinecraftPacketIds::ShowModalForm || packetId == MinecraftPacketIds::ClientboundCloseScreen) {
         return trackScreenPacket(packetId, payload);
     }
+    auto const rawPacketId = static_cast<uint16_t>(packetId);
     // An older recording may still carry packets the recorder now ignores.
     auto const semantics = packet::describePacketLifecycle(packetId);
-    if (semantics.lifecycle == packet::PacketLifecycle::Ignore) return true;
+    if (semantics.lifecycle == packet::PacketLifecycle::Ignore) {
+        if (!packet::isEntityMovementPacket(rawPacketId)) return true;
+        if (mReplayPlayer) {
+            auto const runtimeId = packet::readMovementPacketRuntimeId(rawPacketId, payload);
+            if (runtimeId && *runtimeId == mReplayPlayer->getRuntimeID().rawID) {
+                return true;
+            }
+        }
+    }
 
     // Registration handshakes belong only to the live peer connection and must not mutate PacketPeers during replay.
     if (packetId == MinecraftPacketIds::LeviLaminaRuntimePacket
@@ -787,7 +796,6 @@ bool WindowsReplayBackend::applyGamePacketInternal(
         && (mRecordedItemRegistryApplied.load(std::memory_order_acquire) || isCrossVersionMode())) {
         return true;
     }
-    auto const rawPacketId = static_cast<uint16_t>(packetId);
     if (isInSeekBulkCatchUp() && core::replay::shouldDropPacketDuringSeekCatchUp(rawPacketId, payload)) {
         return true;
     }

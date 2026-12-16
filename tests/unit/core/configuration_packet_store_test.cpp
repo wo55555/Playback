@@ -202,5 +202,55 @@ TEST(ConfigurationPacketStoreTest, MaxPacketsEvictsOldestEntriesAndKeepsIndexMap
     EXPECT_FALSE(store.observe(4, "p4", false, std::nullopt, false, 2));
 }
 
+TEST(ConfigurationPacketStoreTest, ProtectedPacketsResistEvictionAndFallbackToIndexZeroWhenAllProtected) {
+    // Protected early packets survive eviction while oldest unprotected packet is evicted first.
+    {
+        ConfigurationPacketStore store;
+        EXPECT_TRUE(store.observe(1, "p1", false, std::nullopt, false, 3, true));
+        EXPECT_TRUE(store.observe(2, "p2", false, std::nullopt, false, 3, false));
+        EXPECT_TRUE(store.observe(3, "p3", false, std::nullopt, false, 3, true));
+
+        EXPECT_TRUE(store.observe(4, "p4", false, std::nullopt, false, 3, false));
+        ASSERT_EQ(store.size(), 3u);
+        EXPECT_TRUE(store.contains(1));
+        EXPECT_FALSE(store.contains(2));
+        EXPECT_TRUE(store.contains(3));
+        EXPECT_TRUE(store.contains(4));
+        EXPECT_EQ(store.packets()[0].packetId, 1u);
+        EXPECT_EQ(store.packets()[1].packetId, 3u);
+        EXPECT_EQ(store.packets()[2].packetId, 4u);
+
+        // Index map remains consistent after selective eviction.
+        EXPECT_FALSE(store.observe(1, "p1", false, std::nullopt, false, 3, false));
+        EXPECT_TRUE(store.observe(3, "p3-v2", false, std::nullopt, false, 3, false));
+        EXPECT_TRUE(store.observe(4, "p4-v2", false, std::nullopt, false, 3, false));
+        ASSERT_EQ(store.size(), 3u);
+        EXPECT_EQ(store.packets()[1].payload, "p3-v2");
+        EXPECT_EQ(store.packets()[2].payload, "p4-v2");
+    }
+
+    // When every entry is protected, eviction falls back to index 0 and keeps index map consistent.
+    {
+        ConfigurationPacketStore store;
+        EXPECT_TRUE(store.observe(10, "a", false, std::nullopt, false, 2, true));
+        EXPECT_TRUE(store.observe(20, "b", false, std::nullopt, false, 2, true));
+        EXPECT_TRUE(store.observe(30, "c", false, std::nullopt, false, 2, true));
+
+        ASSERT_EQ(store.size(), 2u);
+        EXPECT_FALSE(store.contains(10));
+        EXPECT_TRUE(store.contains(20));
+        EXPECT_TRUE(store.contains(30));
+        EXPECT_EQ(store.packets()[0].packetId, 20u);
+        EXPECT_EQ(store.packets()[1].packetId, 30u);
+
+        EXPECT_FALSE(store.observe(20, "b", false, std::nullopt, false, 2, true));
+        EXPECT_TRUE(store.observe(20, "b-updated", false, std::nullopt, false, 2, true));
+        EXPECT_TRUE(store.observe(30, "c-updated", false, std::nullopt, false, 2, true));
+        ASSERT_EQ(store.size(), 2u);
+        EXPECT_EQ(store.packets()[0].payload, "b-updated");
+        EXPECT_EQ(store.packets()[1].payload, "c-updated");
+    }
+}
+
 } // namespace
 } // namespace playback::core::recording

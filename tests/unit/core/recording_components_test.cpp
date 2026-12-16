@@ -1,13 +1,17 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/ByteBuffer.h"
-#include "playback/ports/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/recording/EntityMovementTracker.h"
 #include "playback/core/recording/GameRuntimeRecordingBackend.h"
 #include "playback/core/recording/LocalViewTracker.h"
 #include "playback/core/recording/MemorySoundRecorder.h"
 #include "playback/core/recording/ModDataRecorder.h"
+#include "playback/core/recording/PassiveWorldCache.h"
+#include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/recording/RecordingNaming.h"
+#include "playback/packet/CustomPacketFilter.h"
+#include "playback/packet/PacketLifecycle.h"
+#include "playback/ports/PacketCodec.h"
 
 #include <array>
 #include <atomic>
@@ -21,6 +25,7 @@
 
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
+#include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::recording {
@@ -904,6 +909,225 @@ TEST(GameRuntimeRecordingBackendTest, DimensionTransitionRefreshesSnapshotBounds
     EXPECT_NEAR(endBundle.context.x, 12.0f, 1e-3f);
     EXPECT_NEAR(endBundle.context.y, 90.0f, 1e-3f);
     EXPECT_NEAR(endBundle.context.z, -8.0f, 1e-3f);
+}
+
+[[nodiscard]] std::string buildRuntimeIdPacketPayload(uint64_t runtimeId, std::string_view tail) {
+    core::format::ByteBuffer buf;
+    buf.writeUnsignedVarInt64(runtimeId);
+    if (!tail.empty()) {
+        buf.write(tail.data(), tail.size());
+    }
+    return std::string(buf.view());
+}
+
+[[nodiscard]] std::string
+buildPlayerListAddPayload(std::array<uint8_t, 16> const& uuid, int64_t uniqueId, std::string_view name) {
+    core::format::ByteBuffer buf;
+    buf.writeUnsignedVarInt(1u);
+    buf.writeByte(1u);
+    buf.writeByte(0u);
+    buf.write(uuid.data(), uuid.size());
+    buf.writeVarInt64(uniqueId);
+    buf.writeString(name);
+    return std::string(buf.view());
+}
+
+[[nodiscard]] std::string buildCustomRuntimePacketPayload(uint64_t runtimeId, std::string_view body) {
+    std::string payload(sizeof(uint64_t), '\0');
+    for (std::size_t i = 0; i < sizeof(uint64_t); ++i) {
+        payload[i] = static_cast<char>((runtimeId >> (i * 8u)) & 0xFFu);
+    }
+    payload.append(body);
+    return payload;
+}
+
+TEST(PassiveWorldCacheTest, IsolatesSubChunksByTargetDimensionAndPreservesDimensionlessPackets) {
+    PassiveWorldCache cache;
+    std::string const dim0Payload          = subChunkPacketPayload(false, 0);
+    std::string const dim1Payload          = subChunkPacketPayload(false, 1);
+    std::string const dimensionlessPayload = "synthetic_dimless_subchunk";
+
+    cache.observePacket(core::protocol::PacketIds::SubChunkPacket, dim0Payload);
+    cache.observePacket(core::protocol::PacketIds::SubChunkPacket, dim1Payload);
+    cache.observePacket(core::protocol::PacketIds::SubChunkPacket, dimensionlessPayload);
+
+    auto const snap0 = cache.collectSnapshot(std::nullopt, 0);
+    EXPECT_EQ(snap0.subChunkCount, 2u);
+    ASSERT_EQ(snap0.chunkPackets.size(), 2u);
+    EXPECT_EQ(snap0.chunkPackets[0].payload, dim0Payload);
+    EXPECT_EQ(snap0.chunkPackets[1].payload, dimensionlessPayload);
+
+    auto const snap1 = cache.collectSnapshot(std::nullopt, 1);
+    EXPECT_EQ(snap1.subChunkCount, 2u);
+    ASSERT_EQ(snap1.chunkPackets.size(), 2u);
+    EXPECT_EQ(snap1.chunkPackets[0].payload, dim1Payload);
+    EXPECT_EQ(snap1.chunkPackets[1].payload, dimensionlessPayload);
+
+    auto const snapAll = cache.collectSnapshot(std::nullopt, std::nullopt);
+    EXPECT_EQ(snapAll.subChunkCount, 3u);
+    EXPECT_EQ(snapAll.chunkPackets.size(), 3u);
+}
+
+TEST(PassiveWorldCacheTest, DefersLocalIdentityUntilStartGameMatchesObservedPlayerList) {
+    constexpr std::array<uint8_t, 16> kRemoteUuid{
+        0x21,
+        0x22,
+        0x23,
+        0x24,
+        0x25,
+        0x26,
+        0x47,
+        0x28,
+        0x89,
+        0x2a,
+        0x2b,
+        0x2c,
+        0x2d,
+        0x2e,
+        0x2f,
+        0x30,
+    };
+    constexpr std::array<uint8_t, 16> kLocalUuid{
+        0x11,
+        0x12,
+        0x13,
+        0x14,
+        0x15,
+        0x16,
+        0x47,
+        0x18,
+        0x89,
+        0x1a,
+        0x1b,
+        0x1c,
+        0x1d,
+        0x1e,
+        0x1f,
+        0x20,
+    };
+
+    PassiveWorldCache cache;
+    cache.observePacket(core::protocol::PacketIds::PlayerList, buildPlayerListAddPayload(kRemoteUuid, 100, "Remote"));
+    cache.observePacket(core::protocol::PacketIds::PlayerList, buildPlayerListAddPayload(kLocalUuid, 42, "Local"));
+
+    EXPECT_FALSE(cache.startGameIdentity().has_value());
+    EXPECT_FALSE(cache.localPlayerIdentity().has_value());
+    auto const preStartSpec = cache.buildLocalPlayerRemapSpec();
+    EXPECT_FALSE(preStartSpec.sourceUniqueId.has_value());
+    EXPECT_FALSE(preStartSpec.sourceRuntimeId.has_value());
+    EXPECT_FALSE(preStartSpec.sourceUuid.has_value());
+
+    // StartGame carries uniqueId=42 and runtimeId=7, matching the cached PlayerList entry.
+    cache.observePacket(core::protocol::PacketIds::StartGame, startGamePayload(0.0f, 64.0f, 0.0f));
+    ASSERT_TRUE(cache.startGameIdentity().has_value());
+    ASSERT_TRUE(cache.localPlayerIdentity().has_value());
+    EXPECT_EQ(cache.localPlayerIdentity()->uniqueId, 42);
+    EXPECT_EQ(cache.localPlayerIdentity()->uuid, kLocalUuid);
+
+    auto const postStartSpec = cache.buildLocalPlayerRemapSpec();
+    EXPECT_EQ(postStartSpec.sourceUniqueId, std::optional<int64_t>{42});
+    EXPECT_EQ(postStartSpec.sourceRuntimeId, std::optional<uint64_t>{7ULL});
+    std::optional<std::array<uint8_t, 16>> const kExpectedUuid{kLocalUuid};
+    EXPECT_EQ(postStartSpec.sourceUuid, kExpectedUuid);
+}
+
+TEST(GameRuntimeRecordingBackendTest, FiltersMovementCustomConfigAndRefreshesRotationPose) {
+    struct ScopedIgnoredCustomPacketsReset {
+        ~ScopedIgnoredCustomPacketsReset() { packet::setIgnoredCustomPackets({}); }
+    } const resetIgnored;
+
+    testing::fakes::FakeGameRuntime runtime;
+    GameRuntimeRecordingBackend     backend(runtime);
+
+    EXPECT_EQ(backend.currentLocalPlayerRuntimeId(), 0);
+    observeStartGame(backend, 2.0f, 70.0f, -4.0f);
+    EXPECT_EQ(backend.currentLocalPlayerRuntimeId(), 7);
+
+    // Local movement packets (runtimeId=7) are dropped; remote movement packets are forwarded.
+    for (uint16_t const moveId : {
+             core::protocol::PacketIds::MovePlayer,
+             core::protocol::PacketIds::MoveAbsoluteActor,
+             core::protocol::PacketIds::MoveDeltaActor,
+         }) {
+        std::string localMove = buildRuntimeIdPacketPayload(7ULL, "local_move");
+        EXPECT_FALSE(backend.filterObservedPacket(moveId, localMove));
+
+        std::string       remoteMove         = buildRuntimeIdPacketPayload(999ULL, "remote_move");
+        std::string const expectedRemoteMove = remoteMove;
+        EXPECT_TRUE(backend.filterObservedPacket(moveId, remoteMove));
+        EXPECT_EQ(remoteMove, expectedRemoteMove);
+    }
+
+    // SnapshotLatest / SnapshotSequence go to passive cache without timeline double-write.
+    std::string cmdsPayload = "cmds_v1";
+    EXPECT_FALSE(backend.filterObservedPacket(core::protocol::PacketIds::AvailableCommands, cmdsPayload));
+    std::string craftPayload = "craft_v1";
+    EXPECT_FALSE(backend.filterObservedPacket(core::protocol::PacketIds::CraftingData, craftPayload));
+    EXPECT_TRUE(backend.hasPassiveCacheData());
+
+    // CustomRuntimePacket filters levilamina:register and configured ignored packets.
+    std::string registerPkt =
+        buildCustomRuntimePacketPayload(packet::hashCustomPacketId("levilamina:register", 0), "reg");
+    EXPECT_FALSE(backend.filterObservedPacket(core::protocol::PacketIds::CustomRuntimePacket, registerPkt));
+
+    std::string keepPkt = buildCustomRuntimePacketPayload(packet::hashCustomPacketId("custom:keep", 0), "keep");
+    EXPECT_TRUE(backend.filterObservedPacket(core::protocol::PacketIds::CustomRuntimePacket, keepPkt));
+
+    packet::setIgnoredCustomPackets({"custom:drop@2"});
+    std::string dropPkt = buildCustomRuntimePacketPayload(packet::hashCustomPacketId("custom:drop", 2), "drop");
+    EXPECT_FALSE(backend.filterObservedPacket(core::protocol::PacketIds::CustomRuntimePacket, dropPkt));
+    EXPECT_TRUE(backend.filterObservedPacket(core::protocol::PacketIds::CustomRuntimePacket, keepPkt));
+    packet::setIgnoredCustomPackets({});
+
+    // stepRotationSnapshot refreshes out.localPlayerPayload from latest collectTickStateDelta pose.
+    backend.onRecordingStarted({});
+    runtime.livePose = ports::LivePose{15.5f, 82.0f, -24.25f, 135.0f, -12.0f, 70.0f, true};
+    ports::RecordingTickDelta delta;
+    backend.collectTickStateDelta(delta);
+
+    ports::RecordingSnapshotBundle rotBundle;
+    EXPECT_EQ(backend.stepRotationSnapshot(rotBundle, false, nullptr), ports::RecordingSnapshotStatus::Ready);
+    auto const parsed = ports::packetCodec().parseAddPlayerHeader(rotBundle.localPlayerPayload.value_or(""));
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_NEAR(parsed->x, 15.5f, 1e-3f);
+    EXPECT_NEAR(parsed->y, 82.0f - core::camera::kPlayerEyeHeight, 1e-3f);
+    EXPECT_NEAR(parsed->z, -24.25f, 1e-3f);
+    EXPECT_NEAR(parsed->yaw, 135.0f, 1e-3f);
+    EXPECT_NEAR(parsed->pitch, -12.0f, 1e-3f);
+}
+
+TEST(RecordingEngineTest, AppliesReplayModeProviderAndThumbnailRequestCallback) {
+    testing::ScopedTempDir                       temp("recording_engine_callbacks");
+    testing::fakes::FakePlatformHost             host(temp.path());
+    testing::fakes::ScopedFakePlatformHost const scopedHost(host);
+
+    testing::fakes::FakeGameRuntime runtime;
+    runtime.inWorld = true;
+    runtime.caps    = ports::RuntimeCapabilities{true, true, true, true};
+
+    RecordingEngine engine(runtime, temp.child("replays"));
+
+    bool inReplayMode = true;
+    engine.setReplayModeProvider([&]() { return inReplayMode; });
+    EXPECT_TRUE(engine.isReplayMode());
+    std::string err;
+    EXPECT_FALSE(engine.startRecording(&err));
+    EXPECT_FALSE(err.empty());
+
+    inReplayMode = false;
+    EXPECT_FALSE(engine.isReplayMode());
+
+    int thumbnailRequests = 0;
+    engine.setThumbnailCaptureCallback([]() { return std::vector<uint8_t>{1u, 2u, 3u}; });
+    engine.setThumbnailRequestCallback([&]() { ++thumbnailRequests; });
+
+    err.clear();
+    ASSERT_TRUE(engine.startRecording(&err));
+    for (int tick = 0; tick < RecordingEngine::THUMBNAIL_CAPTURE_TICKS; ++tick) {
+        engine.onGameTick(1, 0);
+    }
+    EXPECT_EQ(thumbnailRequests, 1);
+    engine.discard();
 }
 
 } // namespace

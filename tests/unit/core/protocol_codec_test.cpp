@@ -1419,6 +1419,63 @@ TEST(PacketCodecTest, ParsesUpdateTradeAndUpdateEquipHeaders) {
     EXPECT_FALSE(codec.parseUpdateEquipHeader(equipBuf.view().substr(0, equipHeaderSize - 1u)).has_value());
 }
 
+TEST(PacketLifecycleTest, IdentifiesEntityMovementPacketsAndReadsRuntimeId) {
+    EXPECT_TRUE(playback::packet::isEntityMovementPacket(PacketIds::MoveAbsoluteActor));
+    EXPECT_TRUE(playback::packet::isEntityMovementPacket(PacketIds::MovePlayer));
+    EXPECT_TRUE(playback::packet::isEntityMovementPacket(PacketIds::MoveDeltaActor));
+
+    EXPECT_FALSE(playback::packet::isEntityMovementPacket(PacketIds::StartGame));
+    EXPECT_FALSE(playback::packet::isEntityMovementPacket(PacketIds::SetTime));
+    EXPECT_FALSE(playback::packet::isEntityMovementPacket(PacketIds::CorrectPlayerMovePredictionPacket));
+    EXPECT_FALSE(playback::packet::isEntityMovementPacket(0u));
+    EXPECT_FALSE(playback::packet::isEntityMovementPacket(65535u));
+
+    // Single-byte varint64 with trailing payload bytes
+    std::string const singleBytePayload = std::string("\x07\xaa\xbb", 3);
+    EXPECT_EQ(
+        playback::packet::readMovementPacketRuntimeId(PacketIds::MovePlayer, singleBytePayload),
+        std::optional<uint64_t>{7ULL}
+    );
+    EXPECT_EQ(
+        playback::packet::readMovementPacketRuntimeId(PacketIds::MoveAbsoluteActor, std::string("\x00", 1)),
+        std::optional<uint64_t>{0ULL}
+    );
+    EXPECT_EQ(
+        playback::packet::readMovementPacketRuntimeId(PacketIds::MoveDeltaActor, std::string("\x7f", 1)),
+        std::optional<uint64_t>{127ULL}
+    );
+
+    // Multi-byte varint64
+    ByteBuffer multiBuf;
+    multiBuf.writeUnsignedVarInt64(0x123456789abcdef0ULL);
+    multiBuf.writeByte(0x55u);
+    EXPECT_EQ(
+        playback::packet::readMovementPacketRuntimeId(PacketIds::MoveAbsoluteActor, multiBuf.view()),
+        std::optional<uint64_t>{0x123456789abcdef0ULL}
+    );
+
+    ByteBuffer maxBuf;
+    maxBuf.writeUnsignedVarInt64(std::numeric_limits<uint64_t>::max());
+    EXPECT_EQ(
+        playback::packet::readMovementPacketRuntimeId(PacketIds::MoveDeltaActor, maxBuf.view()),
+        std::optional<uint64_t>{std::numeric_limits<uint64_t>::max()}
+    );
+
+    // Reject non-movement packets, empty payload, truncated varint, and overlong varint
+    EXPECT_FALSE(playback::packet::readMovementPacketRuntimeId(PacketIds::SetTime, singleBytePayload).has_value());
+    EXPECT_FALSE(playback::packet::readMovementPacketRuntimeId(PacketIds::MovePlayer, "").has_value());
+    EXPECT_FALSE(
+        playback::packet::readMovementPacketRuntimeId(PacketIds::MovePlayer, std::string("\x80", 1)).has_value()
+    );
+    EXPECT_FALSE(
+        playback::packet::readMovementPacketRuntimeId(PacketIds::MoveAbsoluteActor, std::string("\x80\x80", 2))
+            .has_value()
+    );
+    std::string overlongVarint(10, '\x80');
+    overlongVarint.push_back('\x01');
+    EXPECT_FALSE(playback::packet::readMovementPacketRuntimeId(PacketIds::MoveDeltaActor, overlongVarint).has_value());
+}
+
 TEST(ReplayScreenPreviewStateTest, TracksScreenPreviewIntervalsAndPoppableScreens) {
     // Poppable screen classification
     EXPECT_TRUE(playback::core::replay::isReplayPoppableScreen("inventory_screen"));

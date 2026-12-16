@@ -417,7 +417,6 @@ private:
             mHost->setRuntimeVersionInfo(std::move(gameVersion), runtimeProto);
         }
         mRenderThreadIdHash.store(0, std::memory_order_release);
-        mThumbnailRequestedForRecording = false;
 
         mRuntimePort     = std::make_unique<AndroidGameRuntimePort>();
         mRecordingEngine = std::make_unique<core::recording::RecordingEngine>(*mRuntimePort);
@@ -449,6 +448,9 @@ private:
             }
             return png;
         });
+        mRecordingEngine->setThumbnailRequestCallback([]() {
+            AndroidEglOverlay::instance().requestReplayThumbnailCapture();
+        });
         mRecordingEngine->attachPacketObserver();
         mCompatRecorderSource = std::make_unique<AndroidCompatRecorderSource>(*mRecordingEngine);
         integration::setCompatRecorderSource(mCompatRecorderSource.get());
@@ -458,6 +460,9 @@ private:
         mReplaySession->setLegacyReplayLoader(&core::replay::loadLegacyReplay);
         mReplaySession->setSaveLayoutPreferencesCallback([]() { state::saveEditorLayoutPreferences(); });
         mReplaySession->sweepOrphanWorldsIfIdle();
+        mRecordingEngine->setReplayModeProvider([this]() {
+            return mReplaySession && (mReplaySession->isActive() || mReplaySession->isReplayWorldTransitioning());
+        });
 
         auto& overlay = AndroidEglOverlay::instance();
         mExportCapture =
@@ -943,7 +948,6 @@ public:
         mRecordingEngine.reset();
         mRuntimePort.reset();
         mRenderThreadIdHash.store(0, std::memory_order_release);
-        mThumbnailRequestedForRecording = false;
 
         if (mHost) {
             mHost->setGameAudioCaptureSupported(false);
@@ -1012,15 +1016,6 @@ private:
             mRuntimePort->isInWorld() || mRuntimePort->isInServer(),
             replaySuppressesCapture
         );
-
-        bool const recordingNow = mRecordingEngine->isRecording();
-        if (!recordingNow) {
-            mThumbnailRequestedForRecording = false;
-        } else if (!mThumbnailRequestedForRecording && !mRecordingEngine->isPaused()
-                   && mRecordingEngine->recordedTicks() >= 10) {
-            AndroidEglOverlay::instance().requestReplayThumbnailCapture();
-            mThumbnailRequestedForRecording = true;
-        }
 
         bool const hudVisible = !mReplaySession->isReplayWorldTransitioning() && mReplaySession->isReplayWorldReady();
         {
@@ -1175,7 +1170,6 @@ private:
     std::atomic<bool>                     mTouchMovementHidden{false};
     bool                                  mPrevHideNativeMovement{false};
     AndroidActivityLifecycleHook          mActivityLifecycleHook;
-    bool                                  mThumbnailRequestedForRecording{false};
     std::mutex                            mReplayTickMutex;
     std::mutex                            mEditorTickMutex;
     std::chrono::steady_clock::time_point mLastReplayTickTime{};

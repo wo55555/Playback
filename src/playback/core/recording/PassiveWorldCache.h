@@ -9,6 +9,7 @@
 #include <deque>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -32,14 +33,18 @@ public:
     static constexpr std::size_t kMaxChunkBytes        = 24u * 1024u * 1024u;
     static constexpr std::size_t kMaxPlayerListPackets = 128u;
     static constexpr std::size_t kMaxPlayerSkinPackets = 64u;
+    static constexpr std::size_t kMaxObservedPlayers   = 256u;
 
     void clear() noexcept;
+    void setCurrentDimension(int32_t dimensionId) noexcept;
 
     void observePacket(uint16_t packetId, std::string payload);
 
     [[nodiscard]] ports::LocalPlayerRemapSpec buildLocalPlayerRemapSpec() const noexcept;
-    [[nodiscard]] PassiveWorldSnapshot
-    collectSnapshot(std::optional<ports::LocalPlayerRemapSpec> specOverride = std::nullopt) const;
+    [[nodiscard]] PassiveWorldSnapshot        collectSnapshot(
+               std::optional<ports::LocalPlayerRemapSpec> specOverride      = std::nullopt,
+               std::optional<int32_t>                     targetDimensionId = std::nullopt
+           ) const;
 
     [[nodiscard]] std::size_t configCount() const noexcept { return mConfigStore.size(); }
     [[nodiscard]] std::size_t fullChunkCount() const noexcept { return mFullChunks.size(); }
@@ -59,8 +64,9 @@ public:
 
 private:
     struct ChunkEntry {
-        uint64_t    hash{};
-        std::string payload;
+        uint64_t               hash{};
+        std::string            payload;
+        std::optional<int32_t> dimensionId;
     };
 
     void observeConfigurationPacket(
@@ -68,21 +74,24 @@ private:
         std::string             payload,
         bool                    startsEpoch,
         std::optional<uint16_t> supersedes,
-        bool                    keepsSequence
+        bool                    keepsSequence,
+        bool                    protectFromEviction = false
     );
 
-    ConfigurationPacketStore                        mConfigStore;
-    std::optional<core::format::SerializedPacket>   mSetTimePacket;
-    std::deque<ChunkEntry>                          mFullChunks;
-    std::unordered_set<uint64_t>                    mFullChunkHashes;
-    std::size_t                                     mFullChunkBytes{0};
-    std::deque<ChunkEntry>                          mSubChunks;
-    std::unordered_set<uint64_t>                    mSubChunkHashes;
-    std::size_t                                     mSubChunkBytes{0};
-    std::optional<ports::StartGameIdentity>         mStartGameIdentity;
-    std::deque<core::format::SerializedPacket>      mPlayerListPackets;
-    std::deque<core::format::SerializedPacket>      mPlayerSkinPackets;
-    std::optional<ports::PlayerListEntrySummary>    mLocalPlayerCandidate;
+    ConfigurationPacketStore                                   mConfigStore;
+    std::optional<core::format::SerializedPacket>              mSetTimePacket;
+    std::deque<ChunkEntry>                                     mFullChunks;
+    std::unordered_set<uint64_t>                               mFullChunkHashes;
+    std::size_t                                                mFullChunkBytes{0};
+    std::deque<ChunkEntry>                                     mSubChunks;
+    std::unordered_set<uint64_t>                               mSubChunkHashes;
+    std::size_t                                                mSubChunkBytes{0};
+    std::optional<int32_t>                                     mTrackedDimensionId;
+    std::optional<ports::StartGameIdentity>                    mStartGameIdentity;
+    std::deque<core::format::SerializedPacket>                 mPlayerListPackets;
+    std::deque<core::format::SerializedPacket>                 mPlayerSkinPackets;
+    std::unordered_map<int64_t, ports::PlayerListEntrySummary> mObservedPlayersByUniqueId;
+    std::optional<ports::PlayerListEntrySummary>               mLocalPlayerCandidate;
 };
 
 } // namespace playback::core::recording

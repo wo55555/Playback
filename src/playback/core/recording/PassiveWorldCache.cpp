@@ -32,7 +32,8 @@ void insertDeduplicatedChunk(
     std::unordered_set<uint64_t>& secondaryHashes,
     std::size_t&                  secondaryBytes,
     std::size_t                   maxTotalBytes,
-    std::string                   payload
+    std::string                   payload,
+    std::optional<int32_t>        dimensionId
 ) {
     if (payload.size() > maxTotalBytes) {
         return;
@@ -53,7 +54,7 @@ void insertDeduplicatedChunk(
 
     primaryBytes += payload.size();
     primaryHashes.insert(hash);
-    primaryDeque.push_back({hash, std::move(payload)});
+    primaryDeque.push_back({hash, std::move(payload), dimensionId});
 }
 
 } // namespace
@@ -67,34 +68,57 @@ void PassiveWorldCache::clear() noexcept {
     mSubChunks.clear();
     mSubChunkHashes.clear();
     mSubChunkBytes = 0;
+    mTrackedDimensionId.reset();
     mStartGameIdentity.reset();
     mPlayerListPackets.clear();
     mPlayerSkinPackets.clear();
+    mObservedPlayersByUniqueId.clear();
     mLocalPlayerCandidate.reset();
 }
+
+void PassiveWorldCache::setCurrentDimension(int32_t dimensionId) noexcept { mTrackedDimensionId = dimensionId; }
 
 void PassiveWorldCache::observeConfigurationPacket(
     uint16_t                packetId,
     std::string             payload,
     bool                    startsEpoch,
     std::optional<uint16_t> supersedes,
-    bool                    keepsSequence
+    bool                    keepsSequence,
+    bool                    protectFromEviction
 ) {
     if (startsEpoch) {
         clear();
     }
-    mConfigStore.observe(packetId, std::move(payload), startsEpoch, supersedes, keepsSequence, kMaxConfigPackets);
+    mConfigStore.observe(
+        packetId,
+        std::move(payload),
+        startsEpoch,
+        supersedes,
+        keepsSequence,
+        kMaxConfigPackets,
+        protectFromEviction
+    );
 }
 
 void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
-    bool const isFullChunk  = (packetId == core::protocol::PacketIds::FullChunkData);
-    bool const isSubChunk   = (packetId == core::protocol::PacketIds::SubChunkPacket);
-    bool const isSetTime    = (packetId == core::protocol::PacketIds::SetTime);
-    bool const isPlayerList = (packetId == core::protocol::PacketIds::PlayerList);
-    bool const isPlayerSkin = (packetId == core::protocol::PacketIds::PlayerSkin);
-    auto const semantics    = packet::describePacketLifecycle(packetId);
-    bool const isConfig     = semantics.isConfiguration();
-    if (!isFullChunk && !isSubChunk && !isSetTime && !isPlayerList && !isPlayerSkin && !isConfig) {
+    bool const isFullChunk       = (packetId == core::protocol::PacketIds::FullChunkData);
+    bool const isSubChunk        = (packetId == core::protocol::PacketIds::SubChunkPacket);
+    bool const isSetTime         = (packetId == core::protocol::PacketIds::SetTime);
+    bool const isPlayerList      = (packetId == core::protocol::PacketIds::PlayerList);
+    bool const isPlayerSkin      = (packetId == core::protocol::PacketIds::PlayerSkin);
+    bool const isChangeDimension = (packetId == core::protocol::PacketIds::ChangeDimension);
+    auto const semantics         = packet::describePacketLifecycle(packetId);
+    bool const isConfig          = semantics.isConfiguration();
+    if (!isFullChunk && !isSubChunk && !isSetTime && !isPlayerList && !isPlayerSkin && !isChangeDimension
+        && !isConfig) {
+        return;
+    }
+
+    if (isChangeDimension) {
+        if (auto const dimId = ports::packetCodec().extractPacketDimension(packetId, payload);
+            dimId.has_value() && *dimId >= 0) {
+            mTrackedDimensionId = *dimId;
+        }
         return;
     }
 
@@ -106,18 +130,23 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
     if (isConfig) {
         bool const isStartGame = (packetId == core::protocol::PacketIds::StartGame);
         auto       parsedStart = isStartGame ? ports::packetCodec().parseStartGameIdentity(payload) : std::nullopt;
+        bool const protectFromEviction = (semantics.lifecycle == packet::PacketLifecycle::PreWorldHandshake);
         observeConfigurationPacket(
             packetId,
             std::move(payload),
             semantics.startsConfigurationEpoch,
             semantics.supersedes,
-            semantics.keepsSequence()
+            semantics.keepsSequence(),
+            protectFromEviction
         );
         if (isStartGame) {
             mStartGameIdentity = std::move(parsedStart);
-            if (mStartGameIdentity.has_value() && mLocalPlayerCandidate.has_value()
-                && mLocalPlayerCandidate->uniqueId != mStartGameIdentity->entityUniqueId) {
-                mLocalPlayerCandidate.reset();
+            mLocalPlayerCandidate.reset();
+            if (mStartGameIdentity.has_value()) {
+                if (auto const it = mObservedPlayersByUniqueId.find(mStartGameIdentity->entityUniqueId);
+                    it != mObservedPlayersByUniqueId.end()) {
+                    mLocalPlayerCandidate = it->second;
+                }
             }
         }
         return;
@@ -125,11 +154,15 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
 
     if (isPlayerList) {
         auto entries = ports::packetCodec().parsePlayerListEntries(payload);
-        for (auto& entry : entries) {
+        for (auto const& entry : entries) {
             if (entry.isRemove) continue;
-            if (mStartGameIdentity && entry.uniqueId != mStartGameIdentity->entityUniqueId) continue;
-            if (mStartGameIdentity || !mLocalPlayerCandidate) mLocalPlayerCandidate = std::move(entry);
-            break;
+            if (mObservedPlayersByUniqueId.contains(entry.uniqueId)
+                || mObservedPlayersByUniqueId.size() < kMaxObservedPlayers) {
+                mObservedPlayersByUniqueId[entry.uniqueId] = entry;
+            }
+            if (mStartGameIdentity.has_value() && entry.uniqueId == mStartGameIdentity->entityUniqueId) {
+                mLocalPlayerCandidate = entry;
+            }
         }
         if (mPlayerListPackets.size() >= kMaxPlayerListPackets) {
             mPlayerListPackets.pop_front();
@@ -146,6 +179,11 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
         return;
     }
 
+    auto dimensionId = ports::packetCodec().extractPacketDimension(packetId, payload);
+    if (!dimensionId.has_value() || *dimensionId < 0) {
+        dimensionId = mTrackedDimensionId;
+    }
+
     if (isFullChunk) {
         insertDeduplicatedChunk(
             mFullChunks,
@@ -156,7 +194,8 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
             mSubChunkHashes,
             mSubChunkBytes,
             kMaxChunkBytes,
-            std::move(payload)
+            std::move(payload),
+            dimensionId
         );
         return;
     }
@@ -170,7 +209,8 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
         mFullChunkHashes,
         mFullChunkBytes,
         kMaxChunkBytes,
-        std::move(payload)
+        std::move(payload),
+        dimensionId
     );
 }
 
@@ -179,11 +219,9 @@ ports::LocalPlayerRemapSpec PassiveWorldCache::buildLocalPlayerRemapSpec() const
     if (mStartGameIdentity) {
         spec.sourceUniqueId  = mStartGameIdentity->entityUniqueId;
         spec.sourceRuntimeId = mStartGameIdentity->runtimeId;
-    } else if (mLocalPlayerCandidate) {
-        spec.sourceUniqueId = mLocalPlayerCandidate->uniqueId;
-    }
-    if (mLocalPlayerCandidate && mLocalPlayerCandidate->uniqueId == spec.sourceUniqueId) {
-        spec.sourceUuid = mLocalPlayerCandidate->uuid;
+        if (mLocalPlayerCandidate && mLocalPlayerCandidate->uniqueId == spec.sourceUniqueId) {
+            spec.sourceUuid = mLocalPlayerCandidate->uuid;
+        }
     }
     spec.targetUniqueId  = core::protocol::kRecordedPlayerUniqueId;
     spec.targetRuntimeId = core::protocol::kRecordedPlayerRuntimeId;
@@ -191,22 +229,32 @@ ports::LocalPlayerRemapSpec PassiveWorldCache::buildLocalPlayerRemapSpec() const
     return spec;
 }
 
-PassiveWorldSnapshot PassiveWorldCache::collectSnapshot(std::optional<ports::LocalPlayerRemapSpec> specOverride) const {
+PassiveWorldSnapshot PassiveWorldCache::collectSnapshot(
+    std::optional<ports::LocalPlayerRemapSpec> specOverride,
+    std::optional<int32_t>                     targetDimensionId
+) const {
     PassiveWorldSnapshot snapshot;
     snapshot.configurationPackets = mConfigStore.packets();
-    snapshot.fullChunkCount       = mFullChunks.size();
-    snapshot.subChunkCount        = mSubChunks.size();
+
+    auto const matchesTargetDimension = [&](ChunkEntry const& entry) {
+        return !targetDimensionId.has_value() || !entry.dimensionId.has_value()
+            || *entry.dimensionId == *targetDimensionId;
+    };
 
     snapshot.chunkPackets.reserve(mFullChunks.size() + mSubChunks.size());
     for (auto const& entry : mFullChunks) {
+        if (!matchesTargetDimension(entry)) continue;
         snapshot.chunkPackets.push_back(
             core::format::SerializedPacket{core::protocol::PacketIds::FullChunkData, entry.payload}
         );
+        ++snapshot.fullChunkCount;
     }
     for (auto const& entry : mSubChunks) {
+        if (!matchesTargetDimension(entry)) continue;
         snapshot.chunkPackets.push_back(
             core::format::SerializedPacket{core::protocol::PacketIds::SubChunkPacket, entry.payload}
         );
+        ++snapshot.subChunkCount;
     }
 
     snapshot.snapshotGamePackets.reserve(

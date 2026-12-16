@@ -24,16 +24,19 @@ namespace playback::core::recording {
 class GameRuntimeRecordingBackend final : public ports::IRecordingBackend {
 public:
     using ThumbnailPngCaptureFn = std::function<std::vector<uint8_t>()>;
+    using ThumbnailRequestFn    = std::function<void()>;
 
     explicit GameRuntimeRecordingBackend(ports::IGameRuntime& runtime);
 
     void setThumbnailCaptureCallback(ThumbnailPngCaptureFn fn);
+    void setThumbnailRequestCallback(ThumbnailRequestFn fn);
     void setReplayModeProvider(std::function<bool()> fn);
 
     [[nodiscard]] ports::RecordingBackendCapabilities capabilities() const noexcept override;
     [[nodiscard]] bool                                isReplayMode() const noexcept override;
     [[nodiscard]] bool                                isInWorld() const noexcept override;
     [[nodiscard]] ports::RecordingDimensionInfo       currentDimension() const override;
+    [[nodiscard]] int64_t                             currentLocalPlayerRuntimeId() const override;
     [[nodiscard]] ports::LivePose                     readLivePose() const override;
 
     void setInboundPacketObserver(ports::IGameRuntime::InboundPacketObserver observer) override;
@@ -45,6 +48,7 @@ public:
     [[nodiscard]] bool hasPassiveCacheData() const noexcept override;
 
     [[nodiscard]] bool hasThumbnailProvider() const noexcept override;
+    void               requestThumbnailCapture() override;
     [[nodiscard]] bool saveCapturedThumbnailPng(std::filesystem::path const& outPath) override;
 
     void onRecordingStarted(std::filesystem::path const& stagingDir) override;
@@ -93,6 +97,7 @@ private:
     ports::IGameRuntime&  mRuntime;
     mutable std::mutex    mMutex;
     ThumbnailPngCaptureFn mThumbnailCaptureFn;
+    ThumbnailRequestFn    mThumbnailRequestFn;
     std::function<bool()> mReplayModeFn;
 
     PassiveWorldCache mPassiveCache;

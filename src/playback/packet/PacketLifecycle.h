@@ -66,4 +66,30 @@ template <typename Enum>
 void                                   setIgnoredCustomPackets(std::vector<std::string> const& specs);
 [[nodiscard]] bool                     isIgnoredCustomPacket(std::string_view payload) noexcept;
 
+[[nodiscard]] constexpr bool isEntityMovementPacket(uint16_t packetId) noexcept {
+    return packetId == core::protocol::PacketIds::MoveAbsoluteActor
+        || packetId == core::protocol::PacketIds::MoveDeltaActor || packetId == core::protocol::PacketIds::MovePlayer;
+}
+
+[[nodiscard]] constexpr std::optional<uint64_t>
+readMovementPacketRuntimeId(uint16_t packetId, std::string_view payload) noexcept {
+    if (!isEntityMovementPacket(packetId) || payload.empty()) {
+        return std::nullopt;
+    }
+    uint64_t value = 0;
+    unsigned shift = 0;
+    for (char ch : payload) {
+        if (shift >= 64) {
+            return std::nullopt;
+        }
+        auto const byte  = static_cast<uint8_t>(ch);
+        value           |= static_cast<uint64_t>(byte & 0x7Fu) << shift;
+        if ((byte & 0x80u) == 0) {
+            return value;
+        }
+        shift += 7;
+    }
+    return std::nullopt;
+}
+
 } // namespace playback::packet

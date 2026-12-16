@@ -5025,7 +5025,8 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
 
             if (recording && !read.decodedWithoutCapture) {
                 auto const semantics = packet::describePacketLifecycle(packetId);
-                if (semantics.lifecycle != packet::PacketLifecycle::Ignore) {
+                if (semantics.lifecycle != packet::PacketLifecycle::Ignore
+                    || packet::isEntityMovementPacket(packetId)) {
                     PacketRecordCallback cb;
                     {
                         std::lock_guard lock(mPacketRecordCallbackMutex);
