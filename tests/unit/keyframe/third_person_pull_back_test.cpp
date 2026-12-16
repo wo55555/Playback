@@ -110,5 +110,57 @@ TEST(ThirdPersonPullBackTest, MissKeepsTheFullPullBack) {
     EXPECT_FLOAT_EQ(pose.roll, eye.roll);
 }
 
+TEST(ThirdPersonPullBackTest, NearestCornerHitSubtractsWallMarginOnce) {
+    ThirdPersonClipHit const anchor{};
+    ThirdPersonClipHit const target{0.0f, 0.0f, -4.0f};
+    auto const cast = [](ThirdPersonClipHit from, ThirdPersonClipHit) -> std::optional<ThirdPersonClipHit> {
+        bool const nearest = from.x > 0.0f && from.y < 0.0f && from.z > 0.0f;
+        return ThirdPersonClipHit{from.x, from.y, from.z - (nearest ? 2.0f : 3.0f)};
+    };
+
+    auto const clipped = clipCameraBoxDistance(anchor, target, 0.35f, cast);
+    EXPECT_NEAR(clipped.value_or(-1.0f), 1.65f, 1e-5f);
+}
+
+TEST(ThirdPersonPullBackTest, EightCornerMissesPreserveTarget) {
+    ThirdPersonClipHit const anchor{1.0f, 2.0f, 3.0f};
+    ThirdPersonClipHit const target{1.0f, 2.0f, -1.0f};
+    int calls   = 0;
+    int corners = 0;
+    auto const cast = [&](ThirdPersonClipHit from, ThirdPersonClipHit to) -> std::optional<ThirdPersonClipHit> {
+        ++calls;
+        int const index = (from.x > anchor.x) | ((from.y > anchor.y) << 1) | ((from.z > anchor.z) << 2);
+        corners |= 1 << index;
+        EXPECT_NEAR(to.x, from.x, 1e-5f);
+        EXPECT_NEAR(to.y, from.y, 1e-5f);
+        EXPECT_NEAR(to.z, from.z - 4.0f, 1e-5f);
+        return std::nullopt;
+    };
+
+    auto const clipped = clipCameraBoxDistance(anchor, target, CameraWallMargin, cast);
+    EXPECT_EQ(calls, 8);
+    EXPECT_EQ(corners, 0xff);
+    EXPECT_FALSE(clipped.has_value());
+    auto const position = clippedCameraPosition(anchor, target, 4.0f, clipped);
+    EXPECT_FLOAT_EQ(position.x, target.x);
+    EXPECT_FLOAT_EQ(position.y, target.y);
+    EXPECT_FLOAT_EQ(position.z, target.z);
+}
+
+TEST(ThirdPersonPullBackTest, ZeroFollowMarginPreservesBoxClearance) {
+    auto const eye = eyeAt(0.0f, 0.0f);
+    ThirdPersonClipHit const anchor{eye.x, eye.y, eye.z};
+    ThirdPersonClipHit const target{eye.x, eye.y, eye.z - 4.0f};
+    auto const cast = [](ThirdPersonClipHit from, ThirdPersonClipHit) -> std::optional<ThirdPersonClipHit> {
+        return ThirdPersonClipHit{from.x, from.y, from.z - 2.0f};
+    };
+    auto const clipped = clipCameraBoxDistance(anchor, target, CameraWallMargin, cast);
+    ClipProbe probe;
+    probe.hit = clippedCameraPosition(anchor, target, 4.0f, clipped);
+
+    auto const pose = thirdPersonFollowPose(eye, recordClip, &probe, 4.0f, 0.0f);
+    EXPECT_NEAR(pose.z, -1.8f, 1e-5f);
+}
+
 } // namespace
 } // namespace playback::keyframe

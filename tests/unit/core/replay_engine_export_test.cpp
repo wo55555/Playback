@@ -513,8 +513,9 @@ TEST(ReplayEngineExportTest, ThirdPersonViewClipsAgainstBackendRay) {
 
     session.backend.clipHit = state::editing::model::Vec3{0.0f, 0.0f, -1.0f};
     auto const clipped      = session.engine.thirdPersonView(eye);
-    EXPECT_GT(clipped.z, -1.0f);
-    EXPECT_LT(clipped.z, 0.0f);
+    EXPECT_NEAR(clipped.z, -1.0f, 0.001f);
+    EXPECT_GT(clipped.z, full.z);
+    EXPECT_LT(clipped.z, eye.z);
 }
 
 TEST(ReplayEngineExportTest, SetShotSubjectInvalidatesVisibilityOnChange) {

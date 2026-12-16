@@ -14,6 +14,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -37,6 +38,10 @@
 #include "testing/test_framework.h"
 
 namespace playback::core::format {
+namespace detail {
+uint32_t checkedChunkPayloadLength(uint64_t begin, uint64_t end);
+} // namespace detail
+
 namespace {
 
 using playback::core::replay::computeMemorySoundVolume;
@@ -413,6 +418,55 @@ TEST(ChunkCacheCodecTest, RejectsMalformedAndTruncatedStreams) {
 }
 
 // --- PlaybackChunkCodec tests ---
+
+TEST(PlaybackChunkCodecTest, ChecksPayloadLengthBoundaries) {
+    constexpr uint64_t begin = 17;
+    constexpr uint64_t maxLength = std::numeric_limits<uint32_t>::max();
+    EXPECT_EQ(detail::checkedChunkPayloadLength(begin, begin), 0u);
+    EXPECT_EQ(detail::checkedChunkPayloadLength(begin, begin + maxLength), maxLength);
+    EXPECT_THROW(detail::checkedChunkPayloadLength(begin, begin + maxLength + 1), std::overflow_error);
+    EXPECT_THROW(detail::checkedChunkPayloadLength(begin, begin - 1), std::overflow_error);
+}
+
+TEST(PlaybackChunkCodecTest, PreservesWriterStateAfterTruncatedLengthFields) {
+    PlaybackChunkWriter writer;
+    writer.startSnapshot();
+    writer.stream().clear();
+    EXPECT_THROW(writer.endSnapshot(), std::overflow_error);
+    EXPECT_TRUE(writer.stream().view().empty());
+    writer.stream().writeUnsignedInt(0);
+    writer.endSnapshot();
+
+    writer.startAction(ActionNames::CreateLocalPlayer);
+    auto const saved = writer.stream();
+    writer.stream().clear();
+    EXPECT_THROW(writer.finishAction(ActionNames::CreateLocalPlayer), std::overflow_error);
+    EXPECT_TRUE(writer.stream().view().empty());
+    writer.stream() = saved;
+    writer.finishAction(ActionNames::CreateLocalPlayer);
+}
+
+TEST(PlaybackChunkCodecTest, RoundTripsBackfilledSnapshotAndActionLengths) {
+    PlaybackChunkWriter writer;
+    writer.startSnapshot();
+    writer.writeCreateLocalPlayer("abc");
+    writer.endSnapshot();
+
+    ByteBuffer frames(writer.stream().view());
+    EXPECT_EQ(frames.getUnsignedInt().value(), 8u);
+    ASSERT_TRUE(frames.getUnsignedVarInt());
+    EXPECT_EQ(frames.getUnsignedInt().value(), 3u);
+
+    auto const          bytes = writer.popBuffer();
+    PlaybackChunkReader reader;
+    RecordedChunkEvents events;
+    RecordingActionSink sink(events);
+    ASSERT_TRUE(reader.open(bytes));
+    EXPECT_EQ(reader.snapshotSize(), 8u);
+    ASSERT_TRUE(reader.readSnapshot(sink));
+    ASSERT_EQ(events.localPlayers.size(), 1u);
+    EXPECT_EQ(events.localPlayers.front(), "abc");
+}
 
 TEST(PlaybackChunkCodecTest, RoundTripsSnapshotContextAndPackets) {
     PlaybackSnapshotContext const expectedCtx = makeSampleChunkContext();

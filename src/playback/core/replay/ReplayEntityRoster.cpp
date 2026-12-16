@@ -159,6 +159,9 @@ void ReplayEntityRoster::handleAddPlayer(std::string_view payload, bool isLocalP
         resolved  = true;
     } else if (protocol::isNonZeroUuid(header->uuid)) {
         if (auto const it = mUuidToUniqueId.find(header->uuid); it != mUuidToUniqueId.end()) {
+            if (it->second == protocol::kRecordedPlayerUniqueId) {
+                return;
+            }
             uniqueId = it->second;
             resolved = true;
         } else {

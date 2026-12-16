@@ -14,7 +14,46 @@ struct ThirdPersonClipHit {
     float z{};
 };
 
-// Distance from the eye to the first camera-blocking block along the segment, or nullopt when nothing blocks it.
+inline constexpr float CameraWallMargin = 0.2f;
+
+// Measure each hit from its own corner so the offset never contributes to the pull-back distance.
+template <class Point, class CastRay>
+[[nodiscard]] std::optional<float> clipCameraBoxDistance(
+    Point const& anchor, Point const& target, float wallMargin, CastRay&& castRay
+) {
+    std::optional<float> nearest;
+    for (int corner = 0; corner < 8; ++corner) {
+        float const x = (corner & 1) ? 0.1f : -0.1f;
+        float const y = (corner & 2) ? 0.1f : -0.1f;
+        float const z = (corner & 4) ? 0.1f : -0.1f;
+        Point const from{anchor.x + x, anchor.y + y, anchor.z + z};
+        Point const to{target.x + x, target.y + y, target.z + z};
+        if (auto const hit = castRay(from, to)) {
+            float const dx = hit->x - from.x;
+            float const dy = hit->y - from.y;
+            float const dz = hit->z - from.z;
+            float const d  = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (std::isfinite(d) && (!nearest || d < *nearest)) nearest = d;
+        }
+    }
+    if (nearest) *nearest = std::max(0.0f, *nearest - wallMargin);
+    return nearest;
+}
+
+template <class Point>
+[[nodiscard]] Point clippedCameraPosition(
+    Point const& anchor, Point const& target, float distance, std::optional<float> clipped
+) {
+    if (!clipped || *clipped >= distance) return target;
+    float const scale = *clipped / distance;
+    return {
+        anchor.x + (target.x - anchor.x) * scale,
+        anchor.y + (target.y - anchor.y) * scale,
+        anchor.z + (target.z - anchor.z) * scale
+    };
+}
+
+// First camera-blocking point along the segment, or nullopt when nothing blocks it.
 // The callback receives the eye and the point `distance` back along the view ray.
 using ThirdPersonClip =
     std::optional<ThirdPersonClipHit> (*)(CameraRenderState const& eye, CameraRenderState const& target, void* user);

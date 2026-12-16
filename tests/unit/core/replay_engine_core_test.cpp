@@ -556,6 +556,71 @@ TEST(ReplayEntityRosterTest, TracksPlayersAndActorsFromSpawnPackets) {
     EXPECT_FALSE(roster.isKnownPlayer(-3001));
 }
 
+TEST(ReplayEntityRosterTest, RemoteAddPlayerWithSameUuidCannotReplaceRecorder) {
+    ReplayEntityRoster roster;
+    MinimalAddPlayerSpec player{};
+    player.uuid      = kAliceUuid;
+    player.runtimeId = 5001;
+    player.uniqueId  = 5001;
+    player.name      = "Original";
+    roster.observePacket(PacketIds::AddPlayer, ports::packetCodec().encodeMinimalAddPlayer(player), true);
+    ASSERT_EQ(roster.resolveRuntimeId(kRecordedPlayerUniqueId), std::optional<uint64_t>{kRecordedPlayerRuntimeId});
+    EXPECT_FALSE(roster.resolveRuntimeId(5001).has_value());
+
+    player.runtimeId = 5002;
+    player.uniqueId  = 5002;
+    player.name      = "Other";
+    roster.observePacket(PacketIds::AddPlayer, ports::packetCodec().encodeMinimalAddPlayer(player), false);
+    EXPECT_EQ(roster.resolveRuntimeId(kRecordedPlayerUniqueId), std::optional<uint64_t>{kRecordedPlayerRuntimeId});
+    auto const entities = roster.toWorldEntities();
+    ASSERT_FALSE(entities.empty());
+    EXPECT_TRUE(entities.front().recorder);
+    EXPECT_TRUE(entities.front().choice.empty());
+    EXPECT_EQ(entities.front().label, "Original");
+}
+
+TEST(ReplayPacketStreamerTest, FailedAddPlayerPreservesRegisteredUuidAndRejectsNewIdentity) {
+    FakeGameRuntime      runtime;
+    ReplayPacketStreamer streamer;
+    streamer.beginExternalStream();
+    MinimalAddPlayerSpec player{};
+    player.uuid      = kAliceUuid;
+    player.runtimeId = 5001;
+    player.uniqueId  = 5001;
+    player.name      = "Alice";
+    auto inject = [&](bool local) {
+        auto const payload = ports::packetCodec().encodeMinimalAddPlayer(player);
+        streamer.pushExternalPacket(PacketIds::AddPlayer, payload, false, local, false);
+        streamer.dispatchInjectBatch(runtime, true);
+        runtime.drainGameThreadTasks();
+    };
+    inject(false);
+    auto const alice = formatUuidString(kAliceUuid);
+    ASSERT_EQ(streamer.injectedOkCount(), 1u);
+    ASSERT_EQ(streamer.resolveSubjectRawId(alice), std::optional<int64_t>{5001});
+    ASSERT_EQ(streamer.snapshotWorldEntities().size(), 1u);
+
+    runtime.injectPacketResult = false;
+    player.name                = "Rejected";
+    player.runtimeId           = kRecordedPlayerRuntimeId;
+    player.uniqueId            = kRecordedPlayerUniqueId;
+    inject(true);
+    EXPECT_EQ(streamer.injectedFailCount(), 1u);
+    EXPECT_EQ(streamer.resolveSubjectRawId(alice), std::optional<int64_t>{5001});
+    EXPECT_EQ(streamer.snapshotWorldEntities().size(), 1u);
+
+    player.uuid[0] ^= 1;
+    player.runtimeId = 5002;
+    player.uniqueId  = 5002;
+    inject(false);
+    EXPECT_EQ(streamer.injectedFailCount(), 2u);
+    EXPECT_FALSE(streamer.resolveSubjectRawId(formatUuidString(player.uuid)).has_value());
+    auto const entities = streamer.snapshotWorldEntities();
+    ASSERT_EQ(entities.size(), 1u);
+    EXPECT_EQ(entities.front().choice, alice);
+    EXPECT_EQ(entities.front().label, "Alice");
+}
+
 TEST(ReplayEntityRosterTest, UpdatesWorldEntityPositionsOnMovesAndRemovesActors) {
     ReplayEntityRoster roster;
     populateSampleRoster(roster);
@@ -2151,7 +2216,7 @@ TEST(ReplayEngineTest, FreeCameraStaysAtInitialSeedWhenAnchorAppearsLater) {
     );
 }
 
-class R2ContractReplayBackend final : public ports::IReplayBackend {
+class R2ContractReplayBackend : public ports::IReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override {
         ports::ReplayBackendCapabilities caps;
@@ -2225,6 +2290,115 @@ public:
     std::vector<std::string>                       memorySounds;
     std::vector<ports::ReplayModRecordEvent>       modRecords;
 };
+
+TEST(ReplayArchiveDispatchTest, CrossChunkRewindReplacesEntitiesAndRestoresSnapshotInOrder) {
+    namespace ActionNames = core::action::ActionNames;
+    struct TraceBackend final : R2ContractReplayBackend {
+        std::vector<std::string> events;
+        void beginSnapshot(int32_t index, PlaybackSnapshotContext const&) override {
+            events.push_back("begin" + std::to_string(index));
+        }
+        void applyGamePacket(uint16_t id, std::string_view payload) override {
+            events.push_back(id == PacketIds::AddPlayer ? "player" : "unexpected");
+            R2ContractReplayBackend::applyGamePacket(id, payload);
+        }
+        void applyPersistentChunk(std::string_view payload) override { events.emplace_back(payload); }
+        void applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch) override {
+            events.push_back("blocks" + std::to_string(batch.entries.size()));
+        }
+        void applyPersistentItemUpdate(format::PersistentItemUpdateEntry const& entry) override {
+            events.push_back(entry.itemNbt);
+        }
+        void endSnapshot(int32_t index) override { events.push_back("end" + std::to_string(index)); }
+    } backend;
+    backend.supportsPersistentChunks = true;
+
+    auto spawn = [](uint64_t id) {
+        MinimalAddPlayerSpec spec{};
+        spec.uuid      = kAliceUuid;
+        spec.uuid[0]   = static_cast<uint8_t>(id);
+        spec.runtimeId = id;
+        spec.uniqueId  = static_cast<int64_t>(id);
+        spec.name      = std::to_string(id);
+        return ports::packetCodec().encodeMinimalAddPlayer(spec);
+    };
+    auto segment = [&](int index) {
+        format::PlaybackChunkWriter writer;
+        writer.writeHeader();
+        writer.startSnapshot();
+        writer.writeSnapshotContext(PlaybackSnapshotContext{.dimensionId = 0, .dimensionName = "overworld"});
+        writer.writeGamePacket(PacketIds::AddPlayer, spawn(index == 0 ? 101 : 201));
+        writer.writeGamePacket(PacketIds::AddPlayer, spawn(index == 0 ? 102 : 202));
+        writer.startAction(ActionNames::PersistentChunkCached);
+        writer.stream().writeVarInt(index);
+        writer.finishAction(ActionNames::PersistentChunkCached);
+        writer.startAction(ActionNames::PersistentBlockUpdate);
+        format::writePersistentBlockUpdates(writer.stream(), format::PersistentBlockUpdates{
+            .dimensionId = 0,
+            .entries     = {format::PersistentBlockUpdateEntry{1, 64, 2, 0u, "block"}},
+        });
+        writer.finishAction(ActionNames::PersistentBlockUpdate);
+        writer.startAction(ActionNames::PersistentItemUpdate);
+        format::writePersistentItemUpdates(writer.stream(), format::PersistentItemUpdates{
+            .entries = {format::PersistentItemUpdateEntry{
+                101, 101ULL, format::PersistentItemSlotKind::MainHand, true, index == 0 ? "earlyItem" : "lateItem"
+            }},
+        });
+        writer.finishAction(ActionNames::PersistentItemUpdate);
+        writer.endSnapshot();
+        writer.writeNextTick();
+        return writer.popBuffer();
+    };
+    format::PlaybackMeta meta;
+    meta.schemaVersion   = format::PlaybackMeta::SchemaVersion;
+    meta.replayUuid      = "rewind-uuid";
+    meta.name            = "Rewind";
+    meta.worldName       = "TestWorld";
+    meta.totalTicks      = 2;
+    meta.gameVersion     = "1.26.10";
+    meta.protocolVersion = 900;
+    meta.storageVersion  = 1;
+    meta.chunks.insert("chunk_0.bin", format::PlaybackChunkMeta{1, false});
+    meta.chunks.insert("chunk_1.bin", format::PlaybackChunkMeta{1, false});
+    FakeZipArchive zip;
+    std::string    cache, err;
+    ASSERT_TRUE(format::encodeChunkCache({"earlyChunk", "lateChunk"}, cache));
+    ASSERT_TRUE(zip.writeArchive("memory/rewind.playback", {
+        ports::ZipWriteEntry{"metadata.json", toByteVector(meta.toJson())},
+        ports::ZipWriteEntry{"chunk_0.bin", toByteVector(segment(0))},
+        ports::ZipWriteEntry{"chunk_1.bin", toByteVector(segment(1))},
+        ports::ZipWriteEntry{"level_chunk_caches/0.bin", toByteVector(cache)},
+    }, err)) << err;
+
+    ReplayArchiveDispatch dispatch;
+    ASSERT_TRUE(dispatch.open(zip, "memory/rewind.playback", "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.seekToTick(1, backend, &err)) << err;
+    ASSERT_EQ(dispatch.roster().size(), 2u);
+    ASSERT_TRUE(dispatch.roster().isKnownPlayer(201));
+    ASSERT_TRUE(dispatch.roster().isKnownPlayer(202));
+    auto const late = dispatch.roster().toWorldEntities();
+    for (auto const& player : late) {
+        ASSERT_TRUE(dispatch.resolveSubjectRawId(player.choice).has_value());
+    }
+
+    backend.events.clear();
+    backend.gamePackets.clear();
+    ASSERT_TRUE(dispatch.seekToTick(0, backend, &err)) << err;
+    std::vector<std::string> const expected{"begin0", "player", "player", "earlyChunk", "blocks1", "earlyItem", "end0"};
+    EXPECT_EQ(backend.events, expected);
+    ASSERT_EQ(backend.gamePackets.size(), 2u);
+    EXPECT_EQ(backend.gamePackets[0].second, spawn(101));
+    EXPECT_EQ(backend.gamePackets[1].second, spawn(102));
+    EXPECT_EQ(dispatch.roster().size(), 2u);
+    EXPECT_TRUE(dispatch.roster().isKnownPlayer(101));
+    EXPECT_TRUE(dispatch.roster().isKnownPlayer(102));
+    EXPECT_FALSE(dispatch.roster().resolveRuntimeId(201).has_value());
+    EXPECT_FALSE(dispatch.roster().resolveRuntimeId(202).has_value());
+    for (auto const& player : late) {
+        EXPECT_FALSE(dispatch.resolveSubjectRawId(player.choice).has_value());
+    }
+}
 
 TEST(PlaybackArchiveReaderTest, ReadsPersistentSnapshotAndTickUpdatesAndChunkMetadata) {
     namespace ActionNames = core::action::ActionNames;

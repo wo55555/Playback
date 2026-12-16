@@ -9,6 +9,7 @@
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
+#include "playback/keyframe/ThirdPersonPullBack.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/visuals/ReplayHudVisibility.h"
@@ -2990,27 +2991,20 @@ std::optional<float> AndroidGameRuntime::clipDistanceOnGameThread(CameraRay cons
     int const              maxDist            = static_cast<int>(std::ceil(distance)) + 1;
     constexpr int          collisionForCamera = 2;
     McLibcxxFunction const shouldCheckBlock{};
-    auto const             result = reinterpret_cast<ClipFn>(stripTag(a.blockSourceClipVa))(
-        source,
-        ray.anchor,
-        ray.target,
-        false,
-        collisionForCamera,
-        maxDist,
-        false,
-        false,
-        nullptr,
-        shouldCheckBlock,
-        false
-    );
-    // W4.13: even a miss can carry a weak control block.
-    if (void* const weakCtrl = readField<void*>(result.hit, 0x40)) {
-        reinterpret_cast<DeleteVoidFn>(stripTag(a.hitResultWeakRefReleaseVa))(weakCtrl);
-    }
-    if (readField<uint32_t>(result.hit, 0x18) != 0) return std::nullopt;
-    float const hitDist = rayDistance(ray.anchor, readField<ports::RuntimeVec3>(result.hit, 0x2c));
-    if (!std::isfinite(hitDist)) return std::nullopt;
-    return std::clamp(hitDist - 0.2f, 0.0f, distance);
+    auto const clip = reinterpret_cast<ClipFn>(stripTag(a.blockSourceClipVa));
+    auto const castRay = [&](ports::RuntimeVec3 const& from, ports::RuntimeVec3 const& to)
+        -> std::optional<ports::RuntimeVec3> {
+        auto const result = clip(
+            source, from, to, false, collisionForCamera, maxDist, false, false, nullptr, shouldCheckBlock, false
+        );
+        // Even a miss can carry a weak control block.
+        if (void* const weakCtrl = readField<void*>(result.hit, 0x40)) {
+            reinterpret_cast<DeleteVoidFn>(stripTag(a.hitResultWeakRefReleaseVa))(weakCtrl);
+        }
+        if (readField<uint32_t>(result.hit, 0x18) != 0) return std::nullopt;
+        return readField<ports::RuntimeVec3>(result.hit, 0x2c);
+    };
+    return keyframe::clipCameraBoxDistance(ray.anchor, ray.target, keyframe::CameraWallMargin, castRay);
 }
 
 void AndroidGameRuntime::processPendingCameraRay() {
@@ -3052,13 +3046,7 @@ AndroidGameRuntime::clipCameraRay(ports::RuntimeVec3 anchor, ports::RuntimeVec3 
             clipped = mCachedClipDistance;
         }
     }
-    if (!clipped || *clipped >= distance) return target;
-    float const scale = *clipped / distance;
-    return ports::RuntimeVec3{
-        anchor.x + (target.x - anchor.x) * scale,
-        anchor.y + (target.y - anchor.y) * scale,
-        anchor.z + (target.z - anchor.z) * scale
-    };
+    return keyframe::clippedCameraPosition(anchor, target, distance, clipped);
 }
 
 std::optional<std::array<int, 3>> AndroidGameRuntime::pickBlockOnGameThread(

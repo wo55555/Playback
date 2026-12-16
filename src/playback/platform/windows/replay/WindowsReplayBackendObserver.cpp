@@ -145,19 +145,22 @@ void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const
     detail::applyHudAttribute(*attributes, data, instance);
 }
 
-// Like vanilla third person: back along the view ray from the eyes, stopping short of the first camera-blocking block.
-keyframe::CameraRenderState thirdPersonFollowPose(Player& observer, keyframe::CameraRenderState const& eye) {
-    auto const clip = [](keyframe::CameraRenderState const& from,
-                         keyframe::CameraRenderState const& to,
-                         void*                              user) -> std::optional<keyframe::ThirdPersonClipHit> {
-        constexpr float Distance = 4.0f;
-        auto&           source   = *static_cast<Player*>(user);
-        auto const      hit      = source.getDimensionBlockSource().clip(
+template <class Point>
+Point clipCameraBox(Player& observer, Point const& anchor, Point const& target) {
+    float const dx       = target.x - anchor.x;
+    float const dy       = target.y - anchor.y;
+    float const dz       = target.z - anchor.z;
+    float const distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!std::isfinite(distance) || distance <= 1e-4f) return target;
+    auto&      source  = observer.getDimensionBlockSource();
+    int const  maxDist = static_cast<int>(std::ceil(distance)) + 1;
+    auto const castRay = [&](Point const& from, Point const& to) -> std::optional<keyframe::ThirdPersonClipHit> {
+        auto const hit = source.clip(
             Vec3{from.x, from.y, from.z},
             Vec3{to.x, to.y, to.z},
             false,
             ShapeType::CollisionForCamera,
-            static_cast<int>(Distance) + 1,
+            maxDist,
             false,
             false,
             nullptr,
@@ -167,7 +170,20 @@ keyframe::CameraRenderState thirdPersonFollowPose(Player& observer, keyframe::Ca
         if (hit.mType != HitResultType::Tile) return std::nullopt;
         return keyframe::ThirdPersonClipHit{hit.mPos.x, hit.mPos.y, hit.mPos.z};
     };
-    return keyframe::thirdPersonFollowPose(eye, clip, &observer);
+    auto const clipped = keyframe::clipCameraBoxDistance(anchor, target, keyframe::CameraWallMargin, castRay);
+    return keyframe::clippedCameraPosition(anchor, target, distance, clipped);
+}
+
+keyframe::CameraRenderState thirdPersonFollowPose(Player& observer, keyframe::CameraRenderState const& eye) {
+    auto const clip = [](keyframe::CameraRenderState const& from,
+                         keyframe::CameraRenderState const& to,
+                         void*                              user) -> std::optional<keyframe::ThirdPersonClipHit> {
+        using Point = keyframe::ThirdPersonClipHit;
+        auto const hit = clipCameraBox(*static_cast<Player*>(user), Point{from.x, from.y, from.z}, Point{to.x, to.y, to.z});
+        if (hit.x == to.x && hit.y == to.y && hit.z == to.z) return std::nullopt;
+        return hit;
+    };
+    return keyframe::thirdPersonFollowPose(eye, clip, &observer, 4.0f, 0.0f);
 }
 
 // Parks a free-camera observer just outside the recorded player's view-dithering radius, falling back to other
@@ -311,36 +327,7 @@ state::editing::model::Vec3 WindowsReplayBackend::clipCameraRay(
     if (!isOnClientThread()) return target;
     if (!mReplayPlayer || !mReplayWorldJoined.load(std::memory_order_acquire) || pendingReplayDimension())
         return target;
-    float const dx       = target.x - anchor.x;
-    float const dy       = target.y - anchor.y;
-    float const dz       = target.z - anchor.z;
-    float const distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-    if (!std::isfinite(distance) || distance <= 1e-4f) return target;
-
-    constexpr float WallMargin = 0.2f;
-    ::Vec3 const    start{anchor.x, anchor.y, anchor.z};
-    ::Vec3 const    end{target.x, target.y, target.z};
-    auto const      hit = mReplayPlayer->getDimensionBlockSource().clip(
-        start,
-        end,
-        false,
-        ShapeType::CollisionForCamera,
-        static_cast<int>(std::ceil(distance)) + 1,
-        false,
-        false,
-        nullptr,
-        [](BlockSource const&, Block const&, bool) { return true; },
-        false
-    );
-    if (hit.mType != HitResultType::Tile) return target;
-
-    float const hx      = hit.mPos.x - anchor.x;
-    float const hy      = hit.mPos.y - anchor.y;
-    float const hz      = hit.mPos.z - anchor.z;
-    float const hitDist = std::sqrt(hx * hx + hy * hy + hz * hz);
-    float const clamped = std::clamp(hitDist - WallMargin, 0.0f, distance);
-    float const scale   = clamped / distance;
-    return {anchor.x + dx * scale, anchor.y + dy * scale, anchor.z + dz * scale};
+    return clipCameraBox(*mReplayPlayer, anchor, target);
 }
 
 void WindowsReplayBackend::moveExportObserver(keyframe::CameraRenderState const& pose) {

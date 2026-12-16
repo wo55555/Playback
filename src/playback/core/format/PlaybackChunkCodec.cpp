@@ -5,12 +5,22 @@
 #include <algorithm>
 #include <format>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace playback::core::format {
+
+namespace detail {
+uint32_t checkedChunkPayloadLength(uint64_t begin, uint64_t end) {
+    if (end < begin || end - begin > std::numeric_limits<uint32_t>::max()) {
+        throw std::overflow_error("Chunk payload length is outside uint32_t range");
+    }
+    return static_cast<uint32_t>(end - begin);
+}
+} // namespace detail
 
 namespace {
 
@@ -44,7 +54,8 @@ bool scanRegionFrames(std::string_view regionBytes, core::action::ChunkActionTab
     return true;
 }
 
-void writeUnsignedIntAt(ByteBuffer& buffer, uint64_t pos, uint32_t value) {
+void backfillPayloadLength(ByteBuffer& buffer, uint64_t pos) {
+    uint32_t const value = detail::checkedChunkPayloadLength(pos + sizeof(uint32_t), buffer.getWritePointer());
     uint8_t const bytes[4] = {
         static_cast<uint8_t>(value & 0xFFu),
         static_cast<uint8_t>((value >> 8) & 0xFFu),
@@ -883,11 +894,8 @@ void PlaybackChunkWriter::endSnapshot() {
     if (mSnapshotSizePos < 0) {
         throw std::runtime_error("Snapshot size position was not set");
     }
+    backfillPayloadLength(mStream, static_cast<uint64_t>(mSnapshotSizePos));
     mState = State::WritingData;
-
-    uint32_t const snapshotSize =
-        static_cast<uint32_t>(mStream.getWritePointer() - static_cast<uint64_t>(mSnapshotSizePos) - 4);
-    writeUnsignedIntAt(mStream, static_cast<uint64_t>(mSnapshotSizePos), snapshotSize);
 }
 
 void PlaybackChunkWriter::startAndFinishAction(std::string_view actionName) {
@@ -933,15 +941,12 @@ void PlaybackChunkWriter::finishAction(std::string_view actionName) {
     if (*mWritingAction != actionName) {
         throw std::runtime_error("finishAction() called with mismatched action");
     }
-    mWritingAction.reset();
-
     if (mActionSizePos < 0) {
         throw std::runtime_error("Action size position was not set");
     }
 
-    uint32_t const actionSize =
-        static_cast<uint32_t>(mStream.getWritePointer() - static_cast<uint64_t>(mActionSizePos) - 4);
-    writeUnsignedIntAt(mStream, static_cast<uint64_t>(mActionSizePos), actionSize);
+    backfillPayloadLength(mStream, static_cast<uint64_t>(mActionSizePos));
+    mWritingAction.reset();
     mActionSizePos = -1;
 }
 

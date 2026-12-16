@@ -55,7 +55,7 @@ public:
     void setRecordedTime(int ticks) noexcept;
     void clearRecordedTime() noexcept;
 
-    // Advances the recorded clock one tick while daylight is cycling and a time is already known.
+    // Weather advances every replay tick, independently of the daylight clock.
     void advanceRecordedTime() noexcept;
 
     // Restores the daylight rule captured at StartGame, leaving weather and time untouched.
@@ -71,10 +71,11 @@ public:
 
     void noteWeatherCycleRule(bool value) noexcept;
 
-    void noteStartRaining(int eventData) noexcept;
-    void noteStopRaining() noexcept;
-    void noteStartThunderstorm(int eventData) noexcept;
-    void noteStopThunderstorm() noexcept;
+    enum class WeatherUpdate { Baseline, Timeline };
+    void noteStartRaining(int eventData, WeatherUpdate update = WeatherUpdate::Baseline) noexcept;
+    void noteStopRaining(WeatherUpdate update = WeatherUpdate::Baseline) noexcept;
+    void noteStartThunderstorm(int eventData, WeatherUpdate update = WeatherUpdate::Baseline) noexcept;
+    void noteStopThunderstorm(WeatherUpdate update = WeatherUpdate::Baseline) noexcept;
 
     void setTimeOfDayOverride(std::optional<double> ticks) noexcept;
     void setWeatherOverride(ReplayWeatherMode mode) noexcept;
@@ -84,6 +85,7 @@ public:
     [[nodiscard]] bool                  initialDoDaylightCycle() const noexcept;
     [[nodiscard]] bool                  startGameDaylightLocked() const noexcept;
     [[nodiscard]] bool                  doWeatherCycle() const noexcept;
+    // Recorded levels are event targets. evaluate() emits the current interpolated levels.
     [[nodiscard]] float                 recordedRain() const noexcept;
     [[nodiscard]] float                 recordedLightning() const noexcept;
     [[nodiscard]] std::optional<double> timeOfDayOverride() const noexcept;
@@ -101,8 +103,10 @@ private:
     bool                  mInitialDoDaylightCycle{true};
     bool                  mStartGameDaylightLocked{false};
     bool                  mDoWeatherCycle{true};
-    float                 mRecordedRain{0.0f};
-    float                 mRecordedLightning{0.0f};
+    double                mRecordedRain{0.0};
+    double                mRecordedLightning{0.0};
+    float                 mRainTarget{0.0f};
+    float                 mLightningTarget{0.0f};
     std::optional<double> mTimeOfDayOverride;
     ReplayWeatherMode     mWeatherOverride{ReplayWeatherMode::Recorded};
     ReplayWeatherMode     mLastAppliedWeather{ReplayWeatherMode::Recorded};

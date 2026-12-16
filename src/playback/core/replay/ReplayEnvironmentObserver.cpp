@@ -59,18 +59,21 @@ ObserveResult ReplayEnvironmentObserver::observe(
         if (!parsed) {
             return {};
         }
+        using Update = ReplayEnvironmentState::WeatherUpdate;
+        bool const snapshot = processingSnapshot || (chunkInjectionPending && !timelineChunksStreaming);
+        auto const update   = snapshot ? Update::Baseline : Update::Timeline;
         switch (parsed->eventId) {
         case kStartRaining:
-            mState.noteStartRaining(parsed->data);
+            mState.noteStartRaining(parsed->data, update);
             return ObserveResult{.weatherEventChanged = true};
         case kStartThunderstorm:
-            mState.noteStartThunderstorm(parsed->data);
+            mState.noteStartThunderstorm(parsed->data, update);
             return ObserveResult{.weatherEventChanged = true};
         case kStopRaining:
-            mState.noteStopRaining();
+            mState.noteStopRaining(update);
             return ObserveResult{.weatherEventChanged = true};
         case kStopThunderstorm:
-            mState.noteStopThunderstorm();
+            mState.noteStopThunderstorm(update);
             return ObserveResult{.weatherEventChanged = true};
         default:
             return {};

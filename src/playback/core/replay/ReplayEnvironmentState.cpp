@@ -11,6 +11,15 @@ namespace {
     return std::clamp(static_cast<float>(eventData) / 65535.0f, 0.0f, 1.0f);
 }
 
+[[nodiscard]] double advanceIntensity(double current, double target) noexcept {
+    constexpr double step = 0.01;
+    // Absorb rounding residue when a fade reverses and returns to zero.
+    if (std::abs(target - current) <= step + 1e-12) {
+        return target;
+    }
+    return current + std::copysign(step, target - current);
+}
+
 } // namespace
 
 void ReplayEnvironmentState::reset() noexcept {
@@ -19,8 +28,8 @@ void ReplayEnvironmentState::reset() noexcept {
     mInitialDoDaylightCycle  = true;
     mStartGameDaylightLocked = false;
     mDoWeatherCycle          = true;
-    mRecordedRain            = 0.0f;
-    mRecordedLightning       = 0.0f;
+    mRecordedRain            = mRainTarget = 0.0f;
+    mRecordedLightning       = mLightningTarget = 0.0f;
     mTimeOfDayOverride.reset();
     mWeatherOverride           = ReplayWeatherMode::Recorded;
     mLastAppliedWeather        = ReplayWeatherMode::Recorded;
@@ -39,8 +48,8 @@ void ReplayEnvironmentState::applyStartGame(
     mInitialDoDaylightCycle  = daylightLocked ? false : gameRuleDoDaylightCycle;
     mDoDaylightCycle         = mInitialDoDaylightCycle;
     mDoWeatherCycle          = gameRuleDoWeatherCycle;
-    mRecordedRain            = rainLevel;
-    mRecordedLightning       = lightningLevel;
+    mRecordedRain            = mRainTarget = rainLevel;
+    mRecordedLightning       = mLightningTarget = lightningLevel;
 }
 
 void ReplayEnvironmentState::setRecordedTime(int ticks) noexcept { mRecordedTime = ticks; }
@@ -48,6 +57,8 @@ void ReplayEnvironmentState::setRecordedTime(int ticks) noexcept { mRecordedTime
 void ReplayEnvironmentState::clearRecordedTime() noexcept { mRecordedTime.reset(); }
 
 void ReplayEnvironmentState::advanceRecordedTime() noexcept {
+    mRecordedRain      = advanceIntensity(mRecordedRain, mRainTarget);
+    mRecordedLightning = advanceIntensity(mRecordedLightning, mLightningTarget);
     if (mRecordedTime && mDoDaylightCycle) {
         ++*mRecordedTime;
     }
@@ -73,17 +84,23 @@ bool ReplayEnvironmentState::noteDaylightCycleRule(
 
 void ReplayEnvironmentState::noteWeatherCycleRule(bool value) noexcept { mDoWeatherCycle = value; }
 
-void ReplayEnvironmentState::noteStartRaining(int eventData) noexcept {
-    mRecordedRain = clampLevelEventIntensity(eventData);
+void ReplayEnvironmentState::noteStartRaining(int eventData, WeatherUpdate update) noexcept {
+    mRainTarget = clampLevelEventIntensity(eventData);
+    if (update == WeatherUpdate::Baseline) {
+        mRecordedRain = mRainTarget;
+    }
 }
 
-void ReplayEnvironmentState::noteStopRaining() noexcept { mRecordedRain = 0.0f; }
+void ReplayEnvironmentState::noteStopRaining(WeatherUpdate update) noexcept { noteStartRaining(0, update); }
 
-void ReplayEnvironmentState::noteStartThunderstorm(int eventData) noexcept {
-    mRecordedLightning = clampLevelEventIntensity(eventData);
+void ReplayEnvironmentState::noteStartThunderstorm(int eventData, WeatherUpdate update) noexcept {
+    mLightningTarget = clampLevelEventIntensity(eventData);
+    if (update == WeatherUpdate::Baseline) {
+        mRecordedLightning = mLightningTarget;
+    }
 }
 
-void ReplayEnvironmentState::noteStopThunderstorm() noexcept { mRecordedLightning = 0.0f; }
+void ReplayEnvironmentState::noteStopThunderstorm(WeatherUpdate update) noexcept { noteStartThunderstorm(0, update); }
 
 void ReplayEnvironmentState::setTimeOfDayOverride(std::optional<double> ticks) noexcept { mTimeOfDayOverride = ticks; }
 
@@ -105,9 +122,9 @@ bool ReplayEnvironmentState::startGameDaylightLocked() const noexcept { return m
 
 bool ReplayEnvironmentState::doWeatherCycle() const noexcept { return mDoWeatherCycle; }
 
-float ReplayEnvironmentState::recordedRain() const noexcept { return mRecordedRain; }
+float ReplayEnvironmentState::recordedRain() const noexcept { return mRainTarget; }
 
-float ReplayEnvironmentState::recordedLightning() const noexcept { return mRecordedLightning; }
+float ReplayEnvironmentState::recordedLightning() const noexcept { return mLightningTarget; }
 
 std::optional<double> ReplayEnvironmentState::timeOfDayOverride() const noexcept { return mTimeOfDayOverride; }
 
@@ -166,13 +183,13 @@ EnvironmentCommand ReplayEnvironmentState::evaluate(EnvironmentApplyInputs const
             cmd.fog          = levels->fog;
         } else {
             bool const modeChanged         = (mWeatherOverride != mLastAppliedWeather);
-            bool const recordedRainChanged = (mRecordedRain != mLastAppliedRecordedRain);
+            bool const recordedRainChanged = (static_cast<float>(mRecordedRain) != mLastAppliedRecordedRain);
             cmd.writeWeather               = true;
-            cmd.rain                       = mRecordedRain;
-            cmd.lightning                  = mRecordedLightning;
+            cmd.rain                       = static_cast<float>(mRecordedRain);
+            cmd.lightning                  = static_cast<float>(mRecordedLightning);
             if (modeChanged || recordedRainChanged) {
                 cmd.writeFog = true;
-                cmd.fog      = mRecordedRain;
+                cmd.fog      = cmd.rain;
                 if (mRecordedRain > 0.0f) {
                     cmd.primeWeatherRenderer = true;
                 }

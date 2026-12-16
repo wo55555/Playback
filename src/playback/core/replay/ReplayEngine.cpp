@@ -2087,7 +2087,9 @@ keyframe::CameraRenderState ReplayEngine::thirdPersonView(keyframe::CameraRender
             if (hit.x == to.x && hit.y == to.y && hit.z == to.z) return std::nullopt;
             return keyframe::ThirdPersonClipHit{hit.x, hit.y, hit.z};
         },
-        const_cast<ports::IReplayBackend*>(&mBackend)
+        const_cast<ports::IReplayBackend*>(&mBackend),
+        4.0f,
+        0.0f // The backend already applied the wall margin.
     );
 }
 

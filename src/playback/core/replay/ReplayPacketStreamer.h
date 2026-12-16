@@ -135,6 +135,7 @@ private:
         uint16_t    packetId{0};
         std::string payload;
         bool        isInitialSnapshot{false};
+        uint64_t    rosterTicket{0};
     };
 
     struct TrackedEntityPose {
@@ -198,6 +199,27 @@ private:
     // Guarded by mRosterMutex; callers must also synchronize stream state externally via ReplayEngine::mMutex.
     ReplayEntityRoster                       mEntityRoster;
     std::unordered_map<std::string, int64_t> mPlayerUuidChoices;
+
+    // Seek and movement encoding need the speculative roster before injection completes.
+    struct RosterChange {
+        uint64_t                              ticket{};
+        format::ReplayPacketEvent             event{};
+        std::vector<format::EntityMoveSample> moves;
+    };
+    struct RosterCheckpoint {
+        ReplayEntityRoster           roster;
+        decltype(mPlayerUuidChoices) choices;
+        std::vector<RosterChange>    changes;
+        std::size_t                  pending{};
+    };
+    std::optional<RosterCheckpoint> mRosterCheckpoint;
+    uint64_t                        mNextRosterTicket{};
+    void observeRosterPacket(format::ReplayPacketEvent const& evt);
+    void observeRosterMoves(std::span<format::EntityMoveSample const> moves, uint64_t ticket = 0);
+    void finishRosterTicket(uint64_t ticket, bool accepted);
+    std::vector<QueuedPacket> takeInjectBatch(
+        std::size_t maxNormal, std::size_t maxSubChunk, std::vector<uint64_t>* tickets
+    );
     bool                                     mExternalStreamActive{false};
     bool                                     mInExternalSnapshot{false};
     bool                                     mFirstExternalSnapshotDone{false};

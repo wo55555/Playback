@@ -106,6 +106,68 @@ TEST(ReplayEnvironmentStateTest, RainAndThunderClampLevelEventIntensity) {
     EXPECT_TRUE(state.doWeatherCycle());
 }
 
+TEST(ReplayEnvironmentStateTest, TimelineWeatherAdvancesWithoutDaylightAndClampsAtTargets) {
+    using Update = ReplayEnvironmentState::WeatherUpdate;
+    ReplayEnvironmentState state;
+    state.applyStartGame(true, false, false, 0.0f, 0.0f);
+    state.noteStartRaining(65535, Update::Timeline);
+    state.noteStartThunderstorm(1000, Update::Timeline);
+    EXPECT_FALSE(state.needsPrecipitation());
+    EXPECT_FLOAT_EQ(state.evaluate(activeInputs()).rain, 0.0f);
+    state.advanceRecordedTime();
+    auto const first = state.evaluate(activeInputs());
+    EXPECT_FLOAT_EQ(first.rain, 0.01f);
+    EXPECT_FLOAT_EQ(first.lightning, 0.01f);
+    EXPECT_FLOAT_EQ(first.fog, first.rain);
+    EXPECT_TRUE(state.needsPrecipitation());
+    for (int i = 1; i < 50; ++i) {
+        state.advanceRecordedTime();
+    }
+    auto const halfway = state.evaluate(activeInputs());
+    EXPECT_FLOAT_EQ(halfway.rain, 0.5f);
+    EXPECT_FLOAT_EQ(halfway.lightning, 1000.0f / 65535.0f);
+
+    state.noteStopRaining(Update::Timeline);
+    state.noteStopThunderstorm(Update::Timeline);
+    EXPECT_FLOAT_EQ(state.evaluate(activeInputs()).rain, 0.5f);
+    state.advanceRecordedTime();
+    auto const fading = state.evaluate(activeInputs());
+    EXPECT_FLOAT_EQ(fading.rain, 0.49f);
+    EXPECT_NEAR(fading.lightning, halfway.lightning - 0.01f, 1e-6f);
+    for (int i = 1; i < 50; ++i) {
+        state.advanceRecordedTime();
+    }
+    EXPECT_FALSE(state.needsPrecipitation());
+    EXPECT_FLOAT_EQ(state.evaluate(activeInputs()).lightning, 0.0f);
+}
+
+TEST(ReplayEnvironmentStateTest, SeekWeatherBaselineDiscardsPendingTimelineTargets) {
+    using Update = ReplayEnvironmentState::WeatherUpdate;
+    ReplayEnvironmentState state;
+    state.noteStartRaining(65535, Update::Timeline);
+    state.noteStartThunderstorm(65535, Update::Timeline);
+    state.advanceRecordedTime();
+    state.restoreInitialDaylightCycle();
+    state.noteStartRaining(32768, Update::Baseline);
+    state.noteStopThunderstorm(Update::Baseline);
+    auto const restored = state.evaluate(activeInputs());
+    EXPECT_FLOAT_EQ(restored.rain, 32768.0f / 65535.0f);
+    EXPECT_FLOAT_EQ(restored.lightning, 0.0f);
+    state.advanceRecordedTime();
+    EXPECT_FLOAT_EQ(state.evaluate(activeInputs()).rain, restored.rain);
+    EXPECT_FLOAT_EQ(state.evaluate(activeInputs()).lightning, restored.lightning);
+
+    state.noteStopRaining(Update::Timeline);
+    state.applyStartGame(false, true, true, 0.4f, 0.2f);
+    state.advanceRecordedTime();
+    EXPECT_FLOAT_EQ(state.evaluate(activeInputs()).rain, 0.4f);
+    EXPECT_FLOAT_EQ(state.evaluate(activeInputs()).lightning, 0.2f);
+    state.reset();
+    state.advanceRecordedTime();
+    EXPECT_FALSE(state.needsPrecipitation());
+    EXPECT_FLOAT_EQ(state.evaluate(activeInputs()).lightning, 0.0f);
+}
+
 TEST(ReplayEnvironmentStateTest, WeatherModesWriteRainLightningFogAndPrime) {
     ReplayEnvironmentState state;
     state.setRecordedTime(1000);
