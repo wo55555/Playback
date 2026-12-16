@@ -1,15 +1,15 @@
-#include "playback/visuals/ReplayFirstPersonHandHooks.h"
+#include "playback/platform/windows/visuals/ReplayFirstPersonHandHooks.h"
 
-#include "playback/game/AdaptiveHook.h"
 #include "playback/game/HookGroup.h"
-#include "playback/game/Services.h"
-#include "playback/game/compat/EntityCompat.h"
 #include "playback/game/compat/OptionsCompat.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
+#include "playback/platform/windows/game/AdaptiveHook.h"
+#include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/game/compat/EntityCompat.h"
+#include "playback/platform/windows/visuals/ReplayHandArm.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/TargetProfile.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
-#include "playback/visuals/ReplayHandArm.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/game/ClientInputCallbacks.h"
@@ -207,7 +207,7 @@ struct HandSway {
     Vec2          hand{};
     Vec2          vel{};
     // Native clock minus steady_clock, in seconds; the smallest observed value is the closest to the true offset.
-    double        clockOffset{std::numeric_limits<double>::infinity()};
+    double clockOffset{std::numeric_limits<double>::infinity()};
 };
 
 HandSway gSway;
@@ -245,8 +245,8 @@ public:
         auto*      subjectRotation = subject.mBuiltInComponents->mActorRotationComponent.get();
         auto const sample          = sampleReplaySubjectNausea(); // stamped with the subject's sample time
         if (!mRotation || !subjectRotation || !sample || !viewBobbingEnabled()) {
-            mRotation    = nullptr;
-            gSway.tick   = -1.0L;
+            mRotation  = nullptr;
+            gSway.tick = -1.0L;
             return;
         }
 
@@ -274,7 +274,7 @@ public:
             screen.mLastPlayerAngleVel = Vec2{};
             screen.mLastPlayerRotation = mRotation->mRot.get();
             // A negative native dt is replaced by 0.2 s, so the margin covers the offset's measurement error.
-            screen.mLastTime           = mStart + sway.clockOffset - HandSwayClockMargin;
+            screen.mLastTime = mStart + sway.clockOffset - HandSwayClockMargin;
         }
         mWrittenTime = screen.mLastTime;
     }
@@ -438,11 +438,11 @@ public:
     ScopedHandAction& operator=(ScopedHandAction const&) = delete;
 
 private:
-    Player&                           mObserver;
-    float                             mAttackAnim{};
-    float                             mOAttackAnim{};
-    int                               mSwingTime{};
-    bool                              mSwinging{};
+    Player& mObserver;
+    float   mAttackAnim{};
+    float   mOAttackAnim{};
+    int     mSwingTime{};
+    bool    mSwinging{};
 #if __has_include("mc/world/item/HandSlot.h")
     std::optional<HandSlot> mSwingingHand;
 #endif

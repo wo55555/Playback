@@ -2,9 +2,9 @@
 
 #include "playback/core/replay/ReplayReloadState.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
-#include "playback/game/Services.h"
+#include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/PortLogger.h"
-#include "playback/replay/WindowsReplayHookBridge.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/game/IMinecraftGame.h"

@@ -1,8 +1,8 @@
 #include "playback/visuals/ClientCameraCapture.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
-#include "playback/game/Services.h"
-#include "playback/replay/WindowsReplayHookBridge.h"
+#include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"

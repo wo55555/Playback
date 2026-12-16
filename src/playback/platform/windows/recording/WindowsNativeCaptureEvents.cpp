@@ -3,10 +3,10 @@
 #include "WindowsNativeEntitySampler.h"
 #include "WindowsNativeSnapshotState.h"
 #include "WindowsNativeTerrainCapture.h"
-#include "playback/game/Services.h"
-#include "playback/game/compat/DimensionCompat.h"
 #include "playback/packet/PacketLifecycle.h"
-#include "playback/packet/PlaybackSetEquipmentPacket.h"
+#include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/game/compat/DimensionCompat.h"
+#include "playback/platform/windows/packet/PlaybackSetEquipmentPacket.h"
 #include "playback/platform/windows/runtime/WindowsGameRuntime.h"
 #include "playback/ports/PlatformHost.h"
 

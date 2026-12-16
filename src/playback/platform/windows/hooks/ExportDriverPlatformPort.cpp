@@ -5,10 +5,10 @@
 #include "playback/audio/ExternalAudioMixer.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/ExportPresets.h"
-#include "playback/exporting/IdleDetectionHooks.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
+#include "playback/platform/windows/hooks/IdleDetectionHooks.h"
 #include "playback/platform/windows/hooks/WindowsExportPlatformPorts.h"
-#include "playback/runtime/ClientTickHooks.h"
+#include "playback/platform/windows/runtime/ClientTickHooks.h"
 
 namespace playback::exporting {
 

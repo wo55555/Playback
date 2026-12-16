@@ -1,8 +1,8 @@
 #pragma once
 
 #include "playback/core/replay/ReplaySampleTime.h"
-#include "playback/game/compat/DimensionCompat.h"
 #include "playback/keyframe/CameraRenderState.h"
+#include "playback/platform/windows/game/compat/DimensionCompat.h"
 #include "playback/ports/IReplaySession.h"
 #include "playback/ports/IWorldPicker.h"
 #include "playback/state/editing/models/MathTypes.h"
@@ -52,10 +52,10 @@ public:
     [[nodiscard]] virtual bool isReplayWorldCleanupPending() const noexcept = 0;
 
     // Export / observer synchronization
-    virtual void                             allowServerSubTicks(int count = 2) noexcept = 0;
+    virtual void                             allowServerSubTicks(int count = 2) noexcept   = 0;
     [[nodiscard]] virtual bool               hasPendingObserverServerSync() const noexcept = 0;
-    [[nodiscard]] virtual IClientInstance*    getExportClientInstance() const noexcept = 0;
-    [[nodiscard]] virtual std::optional<int> getObserverDimensionId() const noexcept = 0;
+    [[nodiscard]] virtual IClientInstance*   getExportClientInstance() const noexcept      = 0;
+    [[nodiscard]] virtual std::optional<int> getObserverDimensionId() const noexcept       = 0;
 
     // Network / chunks / packs
     [[nodiscard]] virtual bool                                           isInjectingPacket(Packet const*) const = 0;

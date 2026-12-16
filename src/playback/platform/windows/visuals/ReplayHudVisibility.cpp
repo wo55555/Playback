@@ -1,9 +1,9 @@
 #include "playback/visuals/ReplayHudVisibility.h"
 
-#include "playback/Playback.h"
 #include "playback/exporting/ExportActivity.h"
+#include "playback/platform/windows/Playback.h"
+#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/replay/WindowsReplayHookBridge.h"
 #include "playback/visuals/ReplayHudHooks.h"
 
 #include "ll/api/memory/Hook.h"
@@ -117,8 +117,8 @@ LL_TYPE_INSTANCE_HOOK(
     &HudScreenController::$tick,
     ::ui::DirtyFlag
 ) {
-    auto       result = origin();
-    bool       dirty  = syncReplayHudGameType(*this);
+    auto result = origin();
+    bool dirty  = syncReplayHudGameType(*this);
     // HUD bindings only re-evaluate on a dirty tick; ignore 3D name tag bits here.
     auto const mask = hudScreenHiddenMaskNow();
     if (gLastHiddenMask.exchange(mask, std::memory_order_relaxed) != mask) dirty = true;

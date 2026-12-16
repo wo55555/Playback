@@ -1,8 +1,8 @@
 #include "playback/exporting/ExportEcoMode.h"
 
 #include "playback/exporting/EcoModeJournal.h"
-#include "playback/game/Services.h"
 #include "playback/game/compat/OptionsCompat.h"
+#include "playback/platform/windows/game/Services.h"
 #include "playback/ports/PlatformHost.h"
 
 #include "mc/client/game/ClientInstance.h"

@@ -1,11 +1,11 @@
 #include "WindowsNativeEntitySampler.h"
 
 #include "playback/core/protocol/ReplayIdentityConstants.h"
-#include "playback/game/Services.h"
-#include "playback/game/compat/ClientLevelCompat.h"
-#include "playback/game/compat/SdkCompat.h"
+#include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/game/compat/ClientLevelCompat.h"
+#include "playback/platform/windows/game/compat/SdkCompat.h"
+#include "playback/platform/windows/utils/MapItemId.h"
 #include "playback/ports/PortLogger.h"
-#include "playback/utils/MapItemId.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"

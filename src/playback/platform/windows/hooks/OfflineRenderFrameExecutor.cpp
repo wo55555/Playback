@@ -1,8 +1,8 @@
-#include "playback/exporting/OfflineRenderFrameExecutor.h"
+#include "playback/platform/windows/hooks/OfflineRenderFrameExecutor.h"
 
-#include "playback/game/Services.h"
-#include "playback/game/compat/EntityCompat.h"
-#include "playback/game/compat/RenderCompat.h"
+#include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/game/compat/EntityCompat.h"
+#include "playback/platform/windows/game/compat/RenderCompat.h"
 #include "playback/ports/IReplaySession.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/visuals/ExportFrameCapture.h"

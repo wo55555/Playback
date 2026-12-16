@@ -1,6 +1,6 @@
 #include "playback/platform/windows/replay/WindowsNativeWorldLaunch.h"
 
-#include "playback/game/compat/DimensionCompat.h"
+#include "playback/platform/windows/game/compat/DimensionCompat.h"
 #include "playback/ports/PortLogger.h"
 
 #include "mc/client/network/LegacyClientNetworkHandler.h"

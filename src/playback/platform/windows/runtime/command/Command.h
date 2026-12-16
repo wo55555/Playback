@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/configuration/Config.h"
 

@@ -1,7 +1,7 @@
-#include "playback/runtime/command/Command.h"
+#include "playback/platform/windows/runtime/command/Command.h"
 
-#include "playback/Playback.h"
 #include "playback/configuration/Config.h"
+#include "playback/platform/windows/Playback.h"
 #include "playback/platform/windows/recording/WindowsRecordingHost.h"
 #include "playback/ports/IPreferencesStore.h"
 #include "playback/screen/RecordControlsHooks.h"

@@ -1,6 +1,6 @@
 #include "WindowsResourcePackSource.h"
 
-#include "playback/Playback.h"
+#include "playback/platform/windows/Playback.h"
 
 #include <utility>
 

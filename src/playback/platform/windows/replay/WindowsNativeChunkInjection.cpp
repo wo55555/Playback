@@ -1,6 +1,6 @@
 #include "playback/platform/windows/replay/WindowsNativeChunkInjection.h"
 
-#include "playback/game/compat/DimensionCompat.h"
+#include "playback/platform/windows/game/compat/DimensionCompat.h"
 #include "playback/platform/windows/replay/WindowsReplayContext.h"
 
 #include "mc/deps/core/utility/ReadOnlyBinaryStream.h"

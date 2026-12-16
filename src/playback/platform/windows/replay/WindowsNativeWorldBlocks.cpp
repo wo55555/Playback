@@ -1,8 +1,8 @@
 #include "playback/platform/windows/replay/WindowsNativeWorldLaunch.h"
 
 #include "playback/core/format/PlaybackMeta.h"
-#include "playback/game/Services.h"
-#include "playback/game/compat/SdkCompat.h"
+#include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/game/compat/SdkCompat.h"
 #include "playback/ports/PortLogger.h"
 #include "playback/ports/ZipArchive.h"
 

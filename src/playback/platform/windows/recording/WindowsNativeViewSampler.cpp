@@ -1,7 +1,7 @@
 #include "WindowsNativeViewSampler.h"
 
-#include "playback/Playback.h"
-#include "playback/game/Services.h"
+#include "playback/platform/windows/Playback.h"
+#include "playback/platform/windows/game/Services.h"
 #include "playback/visuals/ClientCameraCapture.h"
 
 #include "mc/client/game/ClientInstance.h"

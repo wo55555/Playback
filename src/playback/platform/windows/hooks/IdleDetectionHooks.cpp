@@ -1,8 +1,8 @@
-#include "playback/exporting/IdleDetectionHooks.h"
+#include "playback/platform/windows/hooks/IdleDetectionHooks.h"
 
 #include "playback/editor/input/EditorInput.h"
 #include "playback/exporting/ExportActivity.h"
-#include "playback/game/AdaptiveHook.h"
+#include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/profiles/ActiveProfile.h"
 
 #include "ll/api/memory/Hook.h"

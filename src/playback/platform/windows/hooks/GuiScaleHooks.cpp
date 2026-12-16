@@ -1,6 +1,6 @@
-#include "playback/exporting/GuiScaleHooks.h"
+#include "playback/platform/windows/hooks/GuiScaleHooks.h"
 
-#include "playback/game/AdaptiveHook.h"
+#include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/profiles/ActiveProfile.h"
 
 #include "ll/api/memory/Hook.h"

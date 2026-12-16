@@ -3,7 +3,7 @@
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
-#include "playback/game/compat/DimensionCompat.h"
+#include "playback/platform/windows/game/compat/DimensionCompat.h"
 
 #include "mc/deps/core/utility/BinaryStream.h"
 #include "mc/network/MinecraftPacketIds.h"

@@ -1,13 +1,13 @@
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 
-#include "playback/game/AdaptiveHook.h"
 #include "playback/game/HookGroup.h"
-#include "playback/game/compat/DimensionCompat.h"
 #include "playback/game/sym/GameSymbols.h"
-#include "playback/game/sym/SignatureResolve.h"
+#include "playback/platform/windows/game/AdaptiveHook.h"
+#include "playback/platform/windows/game/compat/DimensionCompat.h"
+#include "playback/platform/windows/game/sym/SignatureResolve.h"
+#include "playback/platform/windows/visuals/RenderChunkEvictionHooks.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
-#include "playback/visuals/RenderChunkEvictionHooks.h"
 #include "playback/visuals/ReplayWorldEnvState.h"
 
 #include "ll/api/memory/Hook.h"

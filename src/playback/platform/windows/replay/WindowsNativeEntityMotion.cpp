@@ -3,7 +3,7 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/editor/input/EditorInput.h"
-#include "playback/game/compat/EntityCompat.h"
+#include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/ports/PacketCodec.h"
 
 #include "mc/client/network/LegacyClientNetworkHandler.h"

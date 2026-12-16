@@ -1,8 +1,8 @@
 #include "playback/platform/windows/WindowsPlatformHost.h"
 
-#include "playback/Playback.h"
 #include "playback/audio/ExportAudioCapture.h"
-#include "playback/game/compat/SdkCompat.h"
+#include "playback/platform/windows/Playback.h"
+#include "playback/platform/windows/game/compat/SdkCompat.h"
 
 #include "ll/api/Versions.h"
 

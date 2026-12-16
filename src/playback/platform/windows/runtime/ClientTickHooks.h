@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/core/runtime/OfflineTickGate.h"
 

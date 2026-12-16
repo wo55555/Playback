@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/game/compat/DimensionCompat.h"
+#include "playback/platform/windows/game/compat/DimensionCompat.h"
 #include "playback/ports/NativeReplayPorts.h"
 
 #include "mc/world/level/ChunkPos.h"

@@ -1,9 +1,9 @@
 #include "playback/visuals/ReplayHudHooks.h"
 
-#include "playback/game/Services.h"
 #include "playback/game/compat/OptionsCompat.h"
+#include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/replay/WindowsReplayHookBridge.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 

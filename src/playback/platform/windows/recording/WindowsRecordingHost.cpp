@@ -2,8 +2,8 @@
 
 #include "WindowsChunkMutationBarrier.h"
 #include "WindowsNativeCaptureEvents.h"
-#include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/integration/CompatClock.h"
+#include "playback/platform/windows/game/compat/ClientLevelCompat.h"
 
 #include <atomic>
 #include <utility>

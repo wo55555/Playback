@@ -2,9 +2,9 @@
 #include "WindowsNativeViewSampler.h"
 #include "WindowsRecordingHooksInternal.h"
 
-#include "playback/game/compat/SdkCompat.h"
+#include "playback/platform/windows/game/compat/SdkCompat.h"
+#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/replay/WindowsReplayHookBridge.h"
 
 #include "ll/api/memory/Hook.h"
 

@@ -1,9 +1,9 @@
-#include "playback/visuals/ReplayAttachableHooks.h"
+#include "playback/platform/windows/visuals/ReplayAttachableHooks.h"
 
-#include "playback/Playback.h"
-#include "playback/game/AdaptiveHook.h"
 #include "playback/game/HookGroup.h"
 #include "playback/game/sym/GameSymbols.h"
+#include "playback/platform/windows/Playback.h"
+#include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
 
@@ -134,7 +134,7 @@ void repairMissingParentHierarchies(
     size_t const boneMapSizeBefore = boneMap.size();
     {
         std::scoped_lock lock(gUnresolvedParentHierarchiesMutex);
-        bool const allAlreadyUnresolved =
+        bool const       allAlreadyUnresolved =
             std::ranges::all_of(missingHierarchies, [&](SkeletalHierarchyIndex hierarchy) {
                 return gUnresolvedParentHierarchies.contains(
                     UnresolvedParentHierarchyKey{&parentAc, hierarchy, boneMapSizeBefore}
@@ -187,9 +187,7 @@ void repairMissingParentHierarchies(
             gUnresolvedParentHierarchies.clear();
         }
         for (auto const hierarchy : stillMissing) {
-            gUnresolvedParentHierarchies.insert(
-                UnresolvedParentHierarchyKey{&parentAc, hierarchy, boneMapSizeAfter}
-            );
+            gUnresolvedParentHierarchies.insert(UnresolvedParentHierarchyKey{&parentAc, hierarchy, boneMapSizeAfter});
         }
     }
 

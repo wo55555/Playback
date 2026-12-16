@@ -4,9 +4,9 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/LocalPlayerRemap.h"
-#include "playback/game/compat/ClientLevelCompat.h"
-#include "playback/game/compat/EntityCompat.h"
-#include "playback/packet/PlaybackSetEquipmentPacket.h"
+#include "playback/platform/windows/game/compat/ClientLevelCompat.h"
+#include "playback/platform/windows/game/compat/EntityCompat.h"
+#include "playback/platform/windows/packet/PlaybackSetEquipmentPacket.h"
 #include "playback/ports/PortLogger.h"
 
 #include "mc/client/player/LocalPlayer.h"

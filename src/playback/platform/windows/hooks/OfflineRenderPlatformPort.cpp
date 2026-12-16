@@ -3,7 +3,7 @@
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/platform/windows/hooks/WindowsExportPlatformPorts.h"
-#include "playback/runtime/ClientTickHooks.h"
+#include "playback/platform/windows/runtime/ClientTickHooks.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 

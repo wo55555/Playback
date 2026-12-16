@@ -9,10 +9,10 @@
 
 #include "playback/platform/windows/replay/WindowsNativeObserverCamera.h"
 
-#include "playback/game/Services.h"
-#include "playback/game/compat/EntityCompat.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
+#include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/platform/windows/replay/WindowsReplayContext.h"
 #include "playback/visuals/ClientCameraCapture.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"

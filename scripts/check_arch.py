@@ -604,9 +604,9 @@ def check_game_service_discipline() -> list[str]:
     src_root = ROOT / "src" / "playback"
     if not src_root.exists():
         return errors
-    allowed_file = "src/playback/game/Services.h"
+    allowed_file = "src/playback/platform/windows/game/Services.h"
     guidance = (
-        "use playback/game/Services.h "
+        "use playback/platform/windows/game/Services.h "
         "(clientInstance(), clientLevel(), serverLevel(), serverNetworkHandler())"
     )
     for file_path in sorted(src_root.rglob("*")):
@@ -653,7 +653,7 @@ def check_no_raw_signatures() -> list[str]:
     src_root = ROOT / "src" / "playback"
     if not src_root.exists():
         return errors
-    excluded_file = "src/playback/game/sym/SignatureResolve.h"
+    excluded_file = "src/playback/platform/windows/game/sym/SignatureResolve.h"
     for file_path in sorted(src_root.rglob("*")):
         if file_path.suffix not in (".h", ".hpp", ".cpp"):
             continue
@@ -666,7 +666,7 @@ def check_no_raw_signatures() -> list[str]:
                 errors.append(
                     f"[raw-signature] {rel}:{lineno}: raw \"\"_sig literal is forbidden; "
                     "bind signatures in GameSymbols.h (sig::keys) + profiles/targets/*.h "
-                    f"and resolve via SignatureResolve.h: {line.strip()}"
+                    f"and resolve via playback/platform/windows/game/sym/SignatureResolve.h: {line.strip()}"
                 )
     return errors
 

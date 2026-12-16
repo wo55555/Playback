@@ -6,7 +6,7 @@
 #include "WindowsNativeWorldLaunch.h"
 #include "WindowsReplayContext.h"
 #include "playback/core/replay/ReplayEngine.h"
-#include "playback/game/compat/DimensionCompat.h"
+#include "playback/platform/windows/game/compat/DimensionCompat.h"
 #include "playback/platform/windows/runtime/WindowsGameRuntime.h"
 
 #include "mc/world/actor/player/Player.h"

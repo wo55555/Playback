@@ -1,6 +1,6 @@
 #include "playback/platform/windows/replay/WindowsNativeChunkInjection.h"
 
-#include "playback/game/compat/SubChunkCompat.h"
+#include "playback/platform/windows/game/compat/SubChunkCompat.h"
 #include "playback/platform/windows/replay/WindowsReplayContext.h"
 #include "playback/ports/PortLogger.h"
 

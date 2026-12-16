@@ -3,12 +3,12 @@
 #include "WindowsRecordingHooksInternal.h"
 
 #include "playback/core/protocol/PacketIds.h"
-#include "playback/game/Services.h"
-#include "playback/game/compat/SdkCompat.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/game/compat/SdkCompat.h"
+#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
+#include "playback/platform/windows/runtime/VtablePatch.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/replay/WindowsReplayHookBridge.h"
-#include "playback/runtime/VtablePatch.h"
 
 #include "ll/api/memory/Hook.h"
 #include "ll/api/memory/Memory.h"

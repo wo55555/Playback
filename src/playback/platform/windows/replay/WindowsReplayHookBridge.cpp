@@ -1,4 +1,4 @@
-#include "playback/replay/WindowsReplayHookBridge.h"
+#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 
 #include <atomic>
 

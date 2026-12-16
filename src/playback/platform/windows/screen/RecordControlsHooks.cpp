@@ -1,13 +1,13 @@
 #include "playback/screen/RecordControlsHooks.h"
 
-#include "playback/Playback.h"
 #include "playback/editor/ReplayUI.h"
 #include "playback/exporting/ExportActivity.h"
-#include "playback/game/AdaptiveHook.h"
+#include "playback/platform/windows/Playback.h"
+#include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/recording/WindowsRecordingHost.h"
+#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
-#include "playback/replay/WindowsReplayHookBridge.h"
 #include "playback/state/recording/RecordingViewModel.h"
 
 #include "ll/api/memory/Hook.h"

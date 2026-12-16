@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/io/ReplayResourcePacks.h"
+#include "playback/platform/windows/io/ReplayResourcePacks.h"
 #include "playback/ports/NativeRecordingPorts.h"
 
 #include <memory>

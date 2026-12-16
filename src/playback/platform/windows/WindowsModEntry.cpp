@@ -1,4 +1,4 @@
-#include "playback/Playback.h"
+#include "playback/platform/windows/Playback.h"
 
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/platform/PlatformFactory.h"

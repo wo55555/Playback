@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "mc/world/item/ItemStack.h"
 

@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/io/ReplayPackArchive.h"

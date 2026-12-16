@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ReplayEntityInterpolator.h"
+#include "playback/visuals/ReplayEntityInterpolator.h"
 
 namespace playback::visuals {
 

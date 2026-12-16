@@ -6,9 +6,9 @@
 #include "WindowsSnapshotEntitySerializer.h"
 
 #include "playback/core/protocol/PacketIds.h"
-#include "playback/game/Services.h"
-#include "playback/game/compat/ClientLevelCompat.h"
-#include "playback/game/compat/DimensionCompat.h"
+#include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/game/compat/ClientLevelCompat.h"
+#include "playback/platform/windows/game/compat/DimensionCompat.h"
 
 #include "ll/api/thread/ThreadPoolExecutor.h"
 #include "mc/client/game/ClientInstance.h"

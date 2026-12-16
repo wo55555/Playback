@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "mc/deps/shared_types/legacy/EquipmentSlot.h"
 #include "mc/legacy/ActorRuntimeID.h"

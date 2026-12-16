@@ -1,6 +1,6 @@
 #include "playback/visuals/ReplayEntityInterpolator.h"
 
-#include "playback/game/compat/EntityCompat.h"
+#include "playback/platform/windows/game/compat/EntityCompat.h"
 
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
@@ -53,9 +53,9 @@ std::atomic_bool     gSubjectIsPlayer{true};
 std::atomic<float>   gSubjectEyeHeight{0.0f}; // feet to eyes of a non-player subject
 std::atomic_uint8_t  gSubjectHidden{0};
 // A third-person follow view sits behind the subject, so the follow reason no longer hides its model.
-std::atomic_bool     gSubjectThirdPerson{false};
-std::atomic<float>   gSubjectViewWeight{0.0f}; // blend of the recorded sleeping view at the last followed sample
-std::atomic<float>   gSubjectSleepTicks{0.0f}; // consecutive sleeping ticks at the last followed sample
+std::atomic_bool   gSubjectThirdPerson{false};
+std::atomic<float> gSubjectViewWeight{0.0f}; // blend of the recorded sleeping view at the last followed sample
+std::atomic<float> gSubjectSleepTicks{0.0f}; // consecutive sleeping ticks at the last followed sample
 
 std::optional<EntityRenderKey> subjectKey() noexcept {
     auto const packed = gSubject.load(std::memory_order_acquire);
@@ -126,8 +126,8 @@ resolveActorRidingAttachment(Actor const& actor, std::unordered_map<Actor const*
     auto const* vehicleRotation    = vehicle->mBuiltInComponents->mActorRotationComponent.get();
     if (!stateVector || !vehicleStateVector || !vehicleRotation) return std::nullopt;
 
-    Vec3 const origPos        = stateVector->mPos.get();
-    Vec3 const vehicleOrigPos = vehicleStateVector->mPos.get();
+    Vec3 const                 origPos        = stateVector->mPos.get();
+    Vec3 const                 vehicleOrigPos = vehicleStateVector->mPos.get();
     EntityRenderPosition const rel{
         origPos.x - vehicleOrigPos.x,
         origPos.y - vehicleOrigPos.y,
@@ -346,7 +346,7 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
                 ~(static_cast<uint8_t>(SubjectHideReason::Follow) | static_cast<uint8_t>(SubjectHideReason::Session))
             );
         }
-        auto const subject = hiddenMask != 0 ? subjectKey() : std::nullopt;
+        auto const                                        subject = hiddenMask != 0 ? subjectKey() : std::nullopt;
         std::unordered_map<Actor const*, EntityRenderKey> actorKeys;
         actorKeys.reserve(targets.size());
         std::vector<EntityRenderTarget const*> nonRidingTargets;
@@ -669,7 +669,7 @@ void setReplaySubject(std::optional<EntityRenderKey> key) {
 }
 
 void noteReplaySubjectPosture(int64_t tick, bool snap, ReplaySubjectPosture const& posture) {
-    bool const  recorder = isReplaySubjectRecorder();
+    bool const recorder = isReplaySubjectRecorder();
     // The measured offsets are a player's; another entity keeps its own eye height.
     bool const  player   = isReplaySubjectPlayer();
     float const target   = !recorder && player && (posture.swimming || posture.crawling || posture.gliding)
@@ -689,7 +689,7 @@ void noteReplaySubjectPosture(int64_t tick, bool snap, ReplaySubjectPosture cons
         if (std::abs(target - offset) < 0.001f) offset = target;
         slept = sleeping && !recorder ? slept + 1.0f : 0.0f;
     }
-    gPostureTick = tick;
+    gPostureTick       = tick;
     float const weight = sleeping && !recorder ? 1.0f : 0.0f;
     gPostureOffsetY.store(offset, std::memory_order_relaxed);
     gPostureViewWeight.store(weight, std::memory_order_relaxed);
@@ -725,7 +725,7 @@ bool isReplaySubject(EntityRenderKey const& key) noexcept {
 }
 
 void setReplaySubjectHidden(SubjectHideReason reason, bool hidden) {
-    auto const bit = static_cast<uint8_t>(reason);
+    auto const     bit      = static_cast<uint8_t>(reason);
     constexpr auto viewMask = static_cast<uint8_t>(SubjectHideReason::Follow)
                             | static_cast<uint8_t>(SubjectHideReason::Export)
                             | static_cast<uint8_t>(SubjectHideReason::Preview);

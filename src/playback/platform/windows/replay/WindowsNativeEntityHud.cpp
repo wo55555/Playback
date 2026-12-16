@@ -1,6 +1,6 @@
 #include "playback/platform/windows/replay/WindowsNativeEntityView.h"
 
-#include "playback/game/compat/SdkCompat.h"
+#include "playback/platform/windows/game/compat/SdkCompat.h"
 #include "playback/visuals/ReplayHudHooks.h"
 
 #include "mc/deps/ecs/gamerefs_entity/EntityContext.h"

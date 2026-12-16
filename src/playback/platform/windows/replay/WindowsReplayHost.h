@@ -1,7 +1,7 @@
 #pragma once
 
+#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/IReplaySession.h"
-#include "playback/replay/WindowsReplayHookBridge.h"
 
 #include <memory>
 

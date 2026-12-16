@@ -1,7 +1,7 @@
 #pragma once
 
 #include "playback/core/recording/EntityMovementTracker.h"
-#include "playback/packet/PlaybackSetEquipmentPacket.h"
+#include "playback/platform/windows/packet/PlaybackSetEquipmentPacket.h"
 #include "playback/ports/NativeRecordingPorts.h"
 
 #include "mc/deps/core/math/Vec2.h"

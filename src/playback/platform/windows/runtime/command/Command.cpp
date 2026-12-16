@@ -1,6 +1,6 @@
-#include "playback/runtime/command/Command.h"
+#include "playback/platform/windows/runtime/command/Command.h"
 
-#include "playback/Playback.h"
+#include "playback/platform/windows/Playback.h"
 
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"

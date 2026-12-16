@@ -1,7 +1,7 @@
 #include "playback/platform/windows/runtime/WindowsGameRuntime.h"
 
-#include "playback/audio/MemorySoundHooks.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
+#include "playback/platform/windows/audio/MemorySoundHooks.h"
 #include "playback/platform/windows/replay/WindowsReplayContext.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayHudVisibility.h"

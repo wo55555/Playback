@@ -3,8 +3,8 @@
 #include "playback/core/replay/SeekFreezeController.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/exporting/ExportActivity.h"
+#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/replay/WindowsReplayHookBridge.h"
 
 #include "ll/api/memory/Hook.h"
 

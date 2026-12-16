@@ -1,11 +1,11 @@
 #include "WindowsNativeCaptureEvents.h"
 #include "WindowsRecordingHooksInternal.h"
 
-#include "playback/game/AdaptiveHook.h"
-#include "playback/game/Services.h"
+#include "playback/platform/windows/game/AdaptiveHook.h"
+#include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
-#include "playback/replay/WindowsReplayHookBridge.h"
 
 #include "ll/api/memory/Hook.h"
 

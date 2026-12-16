@@ -1,7 +1,7 @@
 #include "playback/visuals/ReplayWorldEnvState.h"
 
-#include "playback/game/Services.h"
 #include "playback/game/compat/OptionsCompat.h"
+#include "playback/platform/windows/game/Services.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/world/level/Weather.h"

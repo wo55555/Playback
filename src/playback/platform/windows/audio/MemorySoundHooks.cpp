@@ -1,7 +1,7 @@
-#include "playback/audio/MemorySoundHooks.h"
+#include "playback/platform/windows/audio/MemorySoundHooks.h"
 
-#include "playback/game/AdaptiveHook.h"
 #include "playback/game/sym/GameSymbols.h"
+#include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/recording/WindowsNativeCaptureEvents.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"

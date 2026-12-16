@@ -1,7 +1,7 @@
 #include "WindowsChunkMutationBarrier.h"
 
-#include "playback/game/Services.h"
-#include "playback/game/compat/ClientLevelCompat.h"
+#include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/game/compat/ClientLevelCompat.h"
 #include "playback/ports/PlatformHost.h"
 
 #include "ll/api/memory/Hook.h"

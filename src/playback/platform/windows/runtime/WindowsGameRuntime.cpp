@@ -1,9 +1,9 @@
 #include "WindowsGameRuntime.h"
 
 #include "playback/core/protocol/PacketIds.h"
-#include "playback/game/Services.h"
-#include "playback/game/compat/DimensionCompat.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/game/compat/DimensionCompat.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/game/IMinecraftGame.h"

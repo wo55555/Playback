@@ -1,9 +1,9 @@
 #include "playback/platform/windows/replay/WindowsNativeWorldLaunch.h"
 
-#include "playback/game/Services.h"
-#include "playback/game/compat/PackCompat.h"
-#include "playback/game/compat/SdkCompat.h"
-#include "playback/io/ReplayResourcePacks.h"
+#include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/game/compat/PackCompat.h"
+#include "playback/platform/windows/game/compat/SdkCompat.h"
+#include "playback/platform/windows/io/ReplayResourcePacks.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/PortLogger.h"
 

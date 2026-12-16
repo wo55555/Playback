@@ -1,9 +1,9 @@
-#include "playback/visuals/ReplaySubjectHideHooks.h"
+#include "playback/platform/windows/visuals/ReplaySubjectHideHooks.h"
 
-#include "playback/game/AdaptiveHook.h"
+#include "playback/platform/windows/game/AdaptiveHook.h"
+#include "playback/platform/windows/visuals/ReplayFirstPersonHandHooks.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
-#include "playback/visuals/ReplayFirstPersonHandHooks.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/renderer/BaseActorRenderContext.h"
