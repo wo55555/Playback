@@ -64,14 +64,20 @@ public:
     parsePlayerListEntries(std::string_view payload) const noexcept override {
         return inner.parsePlayerListEntries(payload);
     }
-    [[nodiscard]] std::optional<std::string> remapPlayerListFirstEntry(
-        std::string_view                       payload,
-        std::optional<int64_t>                 matchUniqueId,
-        std::optional<std::array<uint8_t, 16>> matchUuid,
-        int64_t                                targetUniqueId,
-        std::array<uint8_t, 16> const&         targetUuid
+    [[nodiscard]] std::optional<std::string> remapLocalPlayerPacket(
+        uint16_t                           packetId,
+        std::string_view                   payload,
+        ports::LocalPlayerRemapSpec const& spec,
+        std::optional<uint32_t>            serializationMode = std::nullopt
     ) const override {
-        return inner.remapPlayerListFirstEntry(payload, matchUniqueId, matchUuid, targetUniqueId, targetUuid);
+        return inner.remapLocalPlayerPacket(packetId, payload, spec, serializationMode);
+    }
+    [[nodiscard]] std::optional<std::string> setPlayerSkinTrusted(
+        std::string_view        payload,
+        bool                    trusted,
+        std::optional<uint32_t> serializationMode = std::nullopt
+    ) const override {
+        return inner.setPlayerSkinTrusted(payload, trusted, serializationMode);
     }
     [[nodiscard]] std::string encodeMovePlayer(ports::MovePlayerSpec const& spec) const override {
         return inner.encodeMovePlayer(spec);

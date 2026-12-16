@@ -22,12 +22,17 @@ public:
     [[nodiscard]] std::vector<ports::PlayerListEntrySummary>
     parsePlayerListEntries(std::string_view payload) const noexcept override;
 
-    [[nodiscard]] std::optional<std::string> remapPlayerListFirstEntry(
-        std::string_view                       payload,
-        std::optional<int64_t>                 matchUniqueId,
-        std::optional<std::array<uint8_t, 16>> matchUuid,
-        int64_t                                targetUniqueId,
-        std::array<uint8_t, 16> const&         targetUuid
+    [[nodiscard]] std::optional<std::string> remapLocalPlayerPacket(
+        uint16_t                           packetId,
+        std::string_view                   payload,
+        ports::LocalPlayerRemapSpec const& spec,
+        std::optional<uint32_t>            serializationMode = std::nullopt
+    ) const override;
+
+    [[nodiscard]] std::optional<std::string> setPlayerSkinTrusted(
+        std::string_view        payload,
+        bool                    trusted,
+        std::optional<uint32_t> serializationMode = std::nullopt
     ) const override;
 
     [[nodiscard]] std::string encodeMovePlayer(ports::MovePlayerSpec const& spec) const override;

@@ -2,11 +2,11 @@
 
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/packet/PacketLifecycle.h"
 
 #include <xxhash.h>
 
-#include <array>
 #include <utility>
 #include <vector>
 
@@ -174,7 +174,24 @@ void PassiveWorldCache::observePacket(uint16_t packetId, std::string payload) {
     );
 }
 
-PassiveWorldSnapshot PassiveWorldCache::collectSnapshot() const {
+ports::LocalPlayerRemapSpec PassiveWorldCache::buildLocalPlayerRemapSpec() const noexcept {
+    ports::LocalPlayerRemapSpec spec;
+    if (mStartGameIdentity) {
+        spec.sourceUniqueId  = mStartGameIdentity->entityUniqueId;
+        spec.sourceRuntimeId = mStartGameIdentity->runtimeId;
+    } else if (mLocalPlayerCandidate) {
+        spec.sourceUniqueId = mLocalPlayerCandidate->uniqueId;
+    }
+    if (mLocalPlayerCandidate && mLocalPlayerCandidate->uniqueId == spec.sourceUniqueId) {
+        spec.sourceUuid = mLocalPlayerCandidate->uuid;
+    }
+    spec.targetUniqueId  = core::protocol::kRecordedPlayerUniqueId;
+    spec.targetRuntimeId = core::protocol::kRecordedPlayerRuntimeId;
+    spec.targetUuid      = core::protocol::kSyntheticRecordedPlayerUuid;
+    return spec;
+}
+
+PassiveWorldSnapshot PassiveWorldCache::collectSnapshot(std::optional<ports::LocalPlayerRemapSpec> specOverride) const {
     PassiveWorldSnapshot snapshot;
     snapshot.configurationPackets = mConfigStore.packets();
     snapshot.fullChunkCount       = mFullChunks.size();
@@ -199,34 +216,20 @@ PassiveWorldSnapshot PassiveWorldCache::collectSnapshot() const {
         snapshot.snapshotGamePackets.push_back(*mSetTimePacket);
     }
 
-    std::optional<int64_t> sourceUniqueId;
-    if (mStartGameIdentity.has_value()) {
-        sourceUniqueId = mStartGameIdentity->entityUniqueId;
-    } else if (mLocalPlayerCandidate.has_value()) {
-        sourceUniqueId = mLocalPlayerCandidate->uniqueId;
-    }
-    std::optional<std::array<uint8_t, 16>> sourceUuid;
-    if (mLocalPlayerCandidate.has_value()
-        && (!mStartGameIdentity.has_value() || mLocalPlayerCandidate->uniqueId == mStartGameIdentity->entityUniqueId)) {
-        sourceUuid = mLocalPlayerCandidate->uuid;
-    }
-
-    for (auto const& pkt : mPlayerListPackets) {
-        if (auto remapped = ports::packetCodec().remapPlayerListFirstEntry(
-                pkt.payload,
-                sourceUniqueId,
-                sourceUuid,
-                core::protocol::kRecordedPlayerUniqueId,
-                core::protocol::kSyntheticRecordedPlayerUuid
-            )) {
-            snapshot.snapshotGamePackets.push_back(core::format::SerializedPacket{pkt.packetId, std::move(*remapped)});
-        } else {
+    auto const spec          = specOverride.value_or(buildLocalPlayerRemapSpec());
+    auto const appendPackets = [&](auto const& packets) {
+        for (auto const& pkt : packets) {
+            if (canRemapLocalPlayerPacket(pkt.packetId, spec)) {
+                if (auto remapped = ports::packetCodec().remapLocalPlayerPacket(pkt.packetId, pkt.payload, spec)) {
+                    snapshot.snapshotGamePackets.push_back({pkt.packetId, std::move(*remapped)});
+                    continue;
+                }
+            }
             snapshot.snapshotGamePackets.push_back(pkt);
         }
-    }
-    for (auto const& pkt : mPlayerSkinPackets) {
-        snapshot.snapshotGamePackets.push_back(pkt);
-    }
+    };
+    appendPackets(mPlayerListPackets);
+    appendPackets(mPlayerSkinPackets);
 
     return snapshot;
 }

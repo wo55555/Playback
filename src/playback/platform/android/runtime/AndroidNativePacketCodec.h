@@ -14,9 +14,14 @@ public:
     [[nodiscard]] std::optional<ports::AddPlayerHeader> parseAddPlayerHeader(std::string_view) const noexcept override;
     [[nodiscard]] std::string encodeMinimalAddPlayer(ports::MinimalAddPlayerSpec const&) const override;
     [[nodiscard]] std::vector<ports::PlayerListEntrySummary> parsePlayerListEntries(std::string_view) const noexcept override;
-    [[nodiscard]] std::optional<std::string> remapPlayerListFirstEntry(
-        std::string_view, std::optional<int64_t>, std::optional<Uuid>, int64_t, Uuid const&
+    [[nodiscard]] std::optional<std::string> remapLocalPlayerPacket(
+        uint16_t,
+        std::string_view,
+        ports::LocalPlayerRemapSpec const&,
+        std::optional<uint32_t> = std::nullopt
     ) const override;
+    [[nodiscard]] std::optional<std::string>
+    setPlayerSkinTrusted(std::string_view, bool, std::optional<uint32_t> = std::nullopt) const override;
     [[nodiscard]] std::string encodeMovePlayer(ports::MovePlayerSpec const&) const override;
     [[nodiscard]] std::string encodeMoveAbsoluteActor(ports::MoveAbsoluteActorSpec const&) const override;
     [[nodiscard]] bool parseSubChunkPacketEntries(std::string_view, std::vector<ports::SubChunkEntryData>&) const override;

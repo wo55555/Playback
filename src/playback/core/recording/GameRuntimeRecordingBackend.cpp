@@ -3,6 +3,7 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
@@ -186,18 +187,18 @@ bool GameRuntimeRecordingBackend::filterObservedPacket(uint16_t packetId, std::s
         refreshPassiveCacheNonEmptyLocked();
     }
 
+    if (semantics.startsConfigurationEpoch || packetId == core::protocol::PacketIds::StartGame
+        || packetId == core::protocol::PacketIds::PlayerList) {
+        refreshLocalSourceLocked();
+    }
+
     if (isConfig && semantics.lifecycle == packet::PacketLifecycle::PreWorldHandshake) {
         return false;
     }
 
-    if (packetId == core::protocol::PacketIds::PlayerList) {
-        if (auto remapped = ports::packetCodec().remapPlayerListFirstEntry(
-                payload,
-                mLocalSourceUniqueId,
-                mLocalSourceUuid,
-                core::protocol::kRecordedPlayerUniqueId,
-                core::protocol::kSyntheticRecordedPlayerUuid
-            )) {
+    auto const spec = buildLocalPlayerRemapSpecLocked();
+    if (canRemapLocalPlayerPacket(packetId, spec)) {
+        if (auto remapped = ports::packetCodec().remapLocalPlayerPacket(packetId, payload, spec)) {
             payload = std::move(*remapped);
         }
     }
@@ -207,6 +208,7 @@ bool GameRuntimeRecordingBackend::filterObservedPacket(uint16_t packetId, std::s
 void GameRuntimeRecordingBackend::clearPassiveCache() {
     std::lock_guard lock(mMutex);
     mPassiveCache.clear();
+    refreshLocalSourceLocked();
     mLastValidPose      = {};
     mCurrentDimensionId = 0;
     mPassiveCacheNonEmpty.store(false, std::memory_order_release);
@@ -274,6 +276,23 @@ bool GameRuntimeRecordingBackend::saveCapturedThumbnailPng(std::filesystem::path
         return false;
     }
     return true;
+}
+
+void GameRuntimeRecordingBackend::refreshLocalSourceLocked() noexcept {
+    auto const spec       = mPassiveCache.buildLocalPlayerRemapSpec();
+    mLocalSourceUniqueId  = spec.sourceUniqueId;
+    mLocalSourceRuntimeId = spec.sourceRuntimeId;
+    mLocalSourceUuid      = spec.sourceUuid;
+}
+
+ports::LocalPlayerRemapSpec GameRuntimeRecordingBackend::buildLocalPlayerRemapSpecLocked() const noexcept {
+    auto spec = mPassiveCache.buildLocalPlayerRemapSpec();
+    if (!spec.sourceUniqueId) spec.sourceUniqueId = mLocalSourceUniqueId;
+    if (spec.sourceUniqueId == mLocalSourceUniqueId) {
+        if (!spec.sourceRuntimeId) spec.sourceRuntimeId = mLocalSourceRuntimeId;
+        if (!spec.sourceUuid) spec.sourceUuid = mLocalSourceUuid;
+    }
+    return spec;
 }
 
 void GameRuntimeRecordingBackend::seedLocalPlayerLocked(ports::LivePose const& livePose) {
@@ -355,15 +374,7 @@ void GameRuntimeRecordingBackend::seedLocalPlayerLocked(ports::LivePose const& l
     mLatestSnapshotContext.viewYaw            = poseYaw;
     mLatestSnapshotContext.viewPitch          = posePitch;
 
-    if (startGame.has_value()) {
-        mLocalSourceUniqueId = startGame->entityUniqueId;
-    } else if (localIdentity.has_value()) {
-        mLocalSourceUniqueId = localIdentity->uniqueId;
-    } else {
-        mLocalSourceUniqueId.reset();
-    }
-    mLocalSourceUuid =
-        localIdentity.has_value() ? std::optional<std::array<uint8_t, 16>>{localIdentity->uuid} : std::nullopt;
+    refreshLocalSourceLocked();
 
     ports::MinimalAddPlayerSpec spec;
     spec.uuid      = core::protocol::kSyntheticRecordedPlayerUuid;
@@ -398,7 +409,7 @@ void GameRuntimeRecordingBackend::onRecordingStarted(std::filesystem::path const
 }
 
 void GameRuntimeRecordingBackend::fillSnapshotBundleLocked(ports::RecordingSnapshotBundle& out) {
-    PassiveWorldSnapshot passiveSnap = mPassiveCache.collectSnapshot();
+    PassiveWorldSnapshot passiveSnap = mPassiveCache.collectSnapshot(buildLocalPlayerRemapSpecLocked());
     out                              = ports::RecordingSnapshotBundle{};
     out.context                      = mLatestSnapshotContext;
     out.configurationPackets         = std::move(passiveSnap.configurationPackets);

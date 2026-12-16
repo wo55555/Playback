@@ -1,6 +1,7 @@
 #include "playback/platform/android/runtime/AndroidNativePacketCodec.h"
 
 #include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
 #include <cmath>
@@ -253,26 +254,41 @@ AndroidNativePacketCodec::parsePlayerListEntries(std::string_view payload) const
     return out;
 } catch (...) { return {}; }
 
-std::optional<std::string> AndroidNativePacketCodec::remapPlayerListFirstEntry(
-    std::string_view payload, std::optional<int64_t> id, std::optional<Uuid> uuid, int64_t targetId, Uuid const& targetUuid
+std::optional<std::string> AndroidNativePacketCodec::remapLocalPlayerPacket(
+    uint16_t                           packetId,
+    std::string_view                   payload,
+    ports::LocalPlayerRemapSpec const& spec,
+    std::optional<uint32_t>
 ) const try {
-    ScopedNativePacket p(63, payload);
+    if (packetId != core::protocol::PacketIds::PlayerList || (!spec.sourceUniqueId && !spec.sourceUuid)) return {};
+    ScopedNativePacket p(packetId, payload);
     auto& a = p.a;
     auto list = readVecBounds(p, a.playerListEntriesVecOff, a.playerListEntryStride);
-    if (!id && !uuid && list.count != 1) return {};
+    bool               matched = false;
     for (size_t i = 0; i < list.count; ++i) {
         auto e = list[i];
-        if (isRemove(p, e)) continue;
-        if ((id && e.get<int64_t>(a.playerListAddUniqueIdOff) != *id)
-            || (uuid && e.get<Uuid>(a.playerListAddUuidOff) != *uuid)) continue;
-        e.put(a.playerListAddUniqueIdOff, targetId);
-        e.put(a.playerListAddUuidOff, targetUuid);
-        auto result = p.write();
-        if (result.empty()) return {};
-        return result;
+        bool const remove  = isRemove(p, e);
+        auto const uuidOff = remove ? a.playerListRemoveUuidOff : a.playerListAddUuidOff;
+        bool const matchId =
+            !remove && spec.sourceUniqueId && e.get<int64_t>(a.playerListAddUniqueIdOff) == *spec.sourceUniqueId;
+        if (!matchId && (!spec.sourceUuid || e.get<Uuid>(uuidOff) != *spec.sourceUuid)) continue;
+        if (!remove) e.put(a.playerListAddUniqueIdOff, spec.targetUniqueId);
+        e.put(uuidOff, spec.targetUuid);
+        matched = true;
     }
+    if (!matched) return {};
+    auto result = p.write();
+    if (result.empty()) return {};
+    return result;
+} catch (...) {
     return {};
-} catch (...) { return {}; }
+}
+
+std::optional<std::string>
+AndroidNativePacketCodec::setPlayerSkinTrusted(std::string_view, bool, std::optional<uint32_t>) const {
+    // M4.2 adds the PlayerSkin anchors.
+    return std::nullopt;
+}
 
 std::string AndroidNativePacketCodec::encodeMovePlayer(ports::MovePlayerSpec const& s) const try {
     ScopedNativePacket p(19);

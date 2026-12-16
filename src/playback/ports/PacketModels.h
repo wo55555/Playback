@@ -68,6 +68,19 @@ struct PlayerListEntrySummary {
     bool                    isRemove{false};
 };
 
+struct LocalPlayerRemapSpec {
+    std::optional<int64_t>                 sourceUniqueId;
+    std::optional<uint64_t>                sourceRuntimeId;
+    std::optional<std::array<uint8_t, 16>> sourceUuid;
+    int64_t                                targetUniqueId{0};
+    uint64_t                               targetRuntimeId{0};
+    std::array<uint8_t, 16>                targetUuid{};
+
+    [[nodiscard]] bool hasAnySource() const noexcept {
+        return sourceUniqueId.has_value() || sourceRuntimeId.has_value() || sourceUuid.has_value();
+    }
+};
+
 struct MovePlayerSpec {
     uint64_t runtimeId{0};
     float    x{0.0f};

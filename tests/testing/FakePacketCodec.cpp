@@ -2,6 +2,8 @@
 
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/recording/LocalPlayerRemap.h"
 
 #include <cmath>
 #include <cstring>
@@ -253,23 +255,77 @@ FakePacketCodec::parsePlayerListEntries(std::string_view payload) const noexcept
     return entries;
 }
 
-std::optional<std::string> FakePacketCodec::remapPlayerListFirstEntry(
-    std::string_view       payload,
-    std::optional<int64_t> matchUniqueId,
-    std::optional<Uuid>    matchUuid,
-    int64_t                targetUniqueId,
-    Uuid const&            targetUuid
+std::optional<std::string> FakePacketCodec::remapLocalPlayerPacket(
+    uint16_t                           packetId,
+    std::string_view                   payload,
+    ports::LocalPlayerRemapSpec const& spec,
+    std::optional<uint32_t>            serializationMode
 ) const {
-    auto const add = firstAdd(payload);
-    if (!add || (matchUniqueId && *matchUniqueId != add->entry.uniqueId) || (matchUuid && *matchUuid != add->entry.uuid)
-        || (!matchUniqueId && !matchUuid && add->count != 1))
+    (void)serializationMode;
+    if (!core::recording::canRemapLocalPlayerPacket(packetId, spec)) return std::nullopt;
+
+    if (packetId == core::protocol::PacketIds::PlayerList) {
+        auto const add = firstAdd(payload);
+        if (!add
+            || !core::recording::matchesLocalPlayerIdentity(add->entry.uniqueId, std::nullopt, add->entry.uuid, spec)) {
+            return std::nullopt;
+        }
+        ByteBuffer buf;
+        buf.write(payload.data(), add->uuidStart);
+        buf.write(spec.targetUuid.data(), spec.targetUuid.size());
+        buf.writeVarInt64(spec.targetUniqueId);
+        buf.write(payload.data() + add->idEnd, payload.size() - add->idEnd);
+        return std::move(buf.mBuffer);
+    }
+
+    if (packetId == core::protocol::PacketIds::PlayerSkin) {
+        if (payload.size() < 17) return std::nullopt;
+        Uuid uuid{};
+        std::memcpy(uuid.data(), payload.data(), uuid.size());
+        if (!core::recording::remapUuidIfMatches(uuid, spec)) return std::nullopt;
+        std::string out(payload);
+        std::memcpy(out.data(), uuid.data(), uuid.size());
+        return out;
+    }
+
+    auto const* desc = core::recording::findLocalPlayerRemapDescriptor(packetId);
+    if (!desc) return std::nullopt;
+    switch (desc->kind) {
+    case core::recording::LocalPlayerRemapKind::UniqueId: {
+        ByteBuffer buf(payload);
+        auto       id = buf.getVarInt64();
+        if (!id || !core::recording::remapUniqueIdIfMatches(id.value(), spec)) return std::nullopt;
+        ByteBuffer out;
+        out.writeVarInt64(id.value());
+        out.write(payload.data() + buf.mReadPointer, payload.size() - buf.mReadPointer);
+        return std::move(out.mBuffer);
+    }
+    case core::recording::LocalPlayerRemapKind::RuntimeId: {
+        ByteBuffer buf(payload);
+        auto       id = buf.getUnsignedVarInt64();
+        if (!id || !core::recording::remapRuntimeIdIfMatches(id.value(), spec)) return std::nullopt;
+        ByteBuffer out;
+        out.writeUnsignedVarInt64(id.value());
+        out.write(payload.data() + buf.mReadPointer, payload.size() - buf.mReadPointer);
+        return std::move(out.mBuffer);
+    }
+    default:
         return std::nullopt;
-    ByteBuffer buf;
-    buf.write(payload.data(), add->uuidStart);
-    buf.write(targetUuid.data(), targetUuid.size());
-    buf.writeVarInt64(targetUniqueId);
-    buf.write(payload.data() + add->idEnd, payload.size() - add->idEnd);
-    return std::move(buf.mBuffer);
+    }
+}
+
+std::optional<std::string> FakePacketCodec::setPlayerSkinTrusted(
+    std::string_view        payload,
+    bool                    trusted,
+    std::optional<uint32_t> serializationMode
+) const {
+    (void)serializationMode;
+    if (payload.size() < 17) return std::nullopt;
+    bool const current = payload[16] != 0;
+    if (current == trusted) return std::nullopt;
+    std::string out(payload);
+    out[16] = static_cast<char>(trusted ? 1 : 0);
+    return out;
 }
 
 std::string FakePacketCodec::encodeMovePlayer(ports::MovePlayerSpec const& s) const {

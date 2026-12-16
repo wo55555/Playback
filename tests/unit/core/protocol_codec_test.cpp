@@ -376,13 +376,13 @@ TEST(PacketCodecTest, ParsesAndRemapsPlayerListAddEntries) {
         EXPECT_EQ(entries[0].uniqueId, 1001);
         EXPECT_EQ(entries[0].name, "Alice");
 
-        auto const remapped = codec.remapPlayerListFirstEntry(
-            plBuf.view(),
-            int64_t{1001},
-            kAliceUuid,
-            kRecordedPlayerUniqueId,
-            kSyntheticRecordedPlayerUuid
-        );
+        ports::LocalPlayerRemapSpec const matchSpec{
+            .sourceUniqueId = int64_t{1001},
+            .sourceUuid     = kAliceUuid,
+            .targetUniqueId = kRecordedPlayerUniqueId,
+            .targetUuid     = kSyntheticRecordedPlayerUuid,
+        };
+        auto const remapped = codec.remapLocalPlayerPacket(PacketIds::PlayerList, plBuf.view(), matchSpec);
         ASSERT_TRUE(remapped.has_value());
         auto const remappedEntries = codec.parsePlayerListEntries(*remapped);
         ASSERT_EQ(remappedEntries.size(), 1u);
@@ -395,19 +395,99 @@ TEST(PacketCodecTest, ParsesAndRemapsPlayerListAddEntries) {
         ASSERT_GE(remappedSv.size(), skinTail.size());
         EXPECT_EQ(remappedSv.substr(remappedSv.size() - skinTail.size()), skinTail);
 
-        EXPECT_FALSE(codec.remapPlayerListFirstEntry(
-                         plBuf.view(),
-                         int64_t{-999},
-                         kAliceUuid,
-                         kRecordedPlayerUniqueId,
-                         kSyntheticRecordedPlayerUuid
-        )
-                         .has_value());
+        ports::LocalPlayerRemapSpec const mismatchSpec{
+            .sourceUniqueId = int64_t{-999},
+            .targetUniqueId = kRecordedPlayerUniqueId,
+            .targetUuid     = kSyntheticRecordedPlayerUuid,
+        };
+        EXPECT_FALSE(codec.remapLocalPlayerPacket(PacketIds::PlayerList, plBuf.view(), mismatchSpec).has_value());
+
+        ports::LocalPlayerRemapSpec const emptySourceSpec{
+            .targetUniqueId = kRecordedPlayerUniqueId,
+            .targetUuid     = kSyntheticRecordedPlayerUuid,
+        };
+        EXPECT_FALSE(codec.remapLocalPlayerPacket(PacketIds::PlayerList, plBuf.view(), emptySourceSpec).has_value());
     };
 
     verifyPlayerListAddAndRemap(true, 1u);
     verifyPlayerListAddAndRemap(true, 2u);
     verifyPlayerListAddAndRemap(false, 1u);
+}
+
+TEST(PacketCodecTest, RemapsLocalPlayerPacketsAndTogglesPlayerSkinTrusted) {
+    auto const&       codec = ports::packetCodec();
+    std::string const tail{"\xaa\xbb\xcc\xdd", 4};
+
+    // PlayerSkin: 16B UUID + 1B trusted + tail
+    ByteBuffer skinBuf;
+    skinBuf.write(kAliceUuid.data(), kAliceUuid.size());
+    skinBuf.writeByte(0u);
+    skinBuf.write(tail.data(), tail.size());
+
+    ports::LocalPlayerRemapSpec const uuidSpec{
+        .sourceUuid = kAliceUuid,
+        .targetUuid = kSyntheticRecordedPlayerUuid,
+    };
+    auto const remappedSkin = codec.remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), uuidSpec);
+    ASSERT_TRUE(remappedSkin.has_value());
+    ASSERT_EQ(remappedSkin->size(), skinBuf.view().size());
+    EXPECT_EQ(
+        std::string_view(*remappedSkin).substr(0, 16),
+        std::string_view(reinterpret_cast<char const*>(kSyntheticRecordedPlayerUuid.data()), 16)
+    );
+    EXPECT_EQ((*remappedSkin)[16], '\0');
+    EXPECT_EQ(std::string_view(*remappedSkin).substr(17), tail);
+
+    ports::LocalPlayerRemapSpec const uniqueOnlySpec{
+        .sourceUniqueId = int64_t{1001},
+        .targetUniqueId = kRecordedPlayerUniqueId,
+    };
+    EXPECT_FALSE(codec.remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), uniqueOnlySpec).has_value());
+
+    ports::LocalPlayerRemapSpec const mismatchUuidSpec{
+        .sourceUuid = kSyntheticRecordedPlayerUuid,
+        .targetUuid = kAliceUuid,
+    };
+    EXPECT_FALSE(codec.remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), mismatchUuidSpec).has_value());
+
+    // setPlayerSkinTrusted toggles flag and returns nullopt when already matching or too short.
+    EXPECT_FALSE(codec.setPlayerSkinTrusted(skinBuf.view(), false).has_value());
+    auto const trustedSkin = codec.setPlayerSkinTrusted(skinBuf.view(), true);
+    ASSERT_TRUE(trustedSkin.has_value());
+    ASSERT_EQ(trustedSkin->size(), skinBuf.view().size());
+    EXPECT_EQ((*trustedSkin)[16], '\x01');
+    EXPECT_EQ(std::string_view(*trustedSkin).substr(17), tail);
+    EXPECT_FALSE(codec.setPlayerSkinTrusted(*trustedSkin, true).has_value());
+    auto const untrustedSkin = codec.setPlayerSkinTrusted(*trustedSkin, false);
+    ASSERT_TRUE(untrustedSkin.has_value());
+    EXPECT_EQ(*untrustedSkin, skinBuf.view());
+    EXPECT_FALSE(codec.setPlayerSkinTrusted(skinBuf.view().substr(0, 16), true).has_value());
+
+    // UniqueId packet (RemoveActor): VarInt64 + tail
+    ByteBuffer removeBuf;
+    removeBuf.writeVarInt64(1001);
+    removeBuf.write(tail.data(), tail.size());
+    auto const remappedRemove = codec.remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), uniqueOnlySpec);
+    ASSERT_TRUE(remappedRemove.has_value());
+    ByteBuffer checkRemove(*remappedRemove);
+    EXPECT_EQ(checkRemove.getVarInt64().value(), kRecordedPlayerUniqueId);
+    EXPECT_EQ(remappedRemove->substr(checkRemove.mReadPointer), tail);
+    EXPECT_FALSE(codec.remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), uuidSpec).has_value());
+
+    // RuntimeId packet (PlayerAction): UnsignedVarInt64 + tail
+    ByteBuffer actionBuf;
+    actionBuf.writeUnsignedVarInt64(2002);
+    actionBuf.write(tail.data(), tail.size());
+    ports::LocalPlayerRemapSpec const runtimeSpec{
+        .sourceRuntimeId = uint64_t{2002},
+        .targetRuntimeId = kRecordedPlayerRuntimeId,
+    };
+    auto const remappedAction = codec.remapLocalPlayerPacket(PacketIds::PlayerAction, actionBuf.view(), runtimeSpec);
+    ASSERT_TRUE(remappedAction.has_value());
+    ByteBuffer checkAction(*remappedAction);
+    EXPECT_EQ(checkAction.getUnsignedVarInt64().value(), kRecordedPlayerRuntimeId);
+    EXPECT_EQ(remappedAction->substr(checkAction.mReadPointer), tail);
+    EXPECT_FALSE(codec.remapLocalPlayerPacket(PacketIds::PlayerAction, actionBuf.view(), uniqueOnlySpec).has_value());
 }
 
 TEST(PacketCodecTest, ParsesCerealAndLegacyPlayerListRemoveEntries) {

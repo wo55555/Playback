@@ -27,13 +27,17 @@ public:
         return {};
     }
 
-    [[nodiscard]] std::optional<std::string> remapPlayerListFirstEntry(
+    [[nodiscard]] std::optional<std::string> remapLocalPlayerPacket(
+        uint16_t,
         std::string_view,
-        std::optional<int64_t>,
-        std::optional<std::array<uint8_t, 16>>,
-        int64_t,
-        std::array<uint8_t, 16> const&
+        LocalPlayerRemapSpec const&,
+        std::optional<uint32_t>
     ) const override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] std::optional<std::string>
+    setPlayerSkinTrusted(std::string_view, bool, std::optional<uint32_t>) const override {
         return std::nullopt;
     }
 

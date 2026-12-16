@@ -32,12 +32,17 @@ public:
     [[nodiscard]] virtual std::vector<PlayerListEntrySummary>
     parsePlayerListEntries(std::string_view payload) const noexcept = 0;
 
-    [[nodiscard]] virtual std::optional<std::string> remapPlayerListFirstEntry(
-        std::string_view                       payload,
-        std::optional<int64_t>                 matchUniqueId,
-        std::optional<std::array<uint8_t, 16>> matchUuid,
-        int64_t                                targetUniqueId,
-        std::array<uint8_t, 16> const&         targetUuid
+    [[nodiscard]] virtual std::optional<std::string> remapLocalPlayerPacket(
+        uint16_t                    packetId,
+        std::string_view            payload,
+        LocalPlayerRemapSpec const& spec,
+        std::optional<uint32_t>     serializationMode = std::nullopt
+    ) const = 0;
+
+    [[nodiscard]] virtual std::optional<std::string> setPlayerSkinTrusted(
+        std::string_view        payload,
+        bool                    trusted,
+        std::optional<uint32_t> serializationMode = std::nullopt
     ) const = 0;
 
     [[nodiscard]] virtual std::string encodeMovePlayer(MovePlayerSpec const& spec) const = 0;

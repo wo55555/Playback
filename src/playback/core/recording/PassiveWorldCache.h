@@ -37,7 +37,9 @@ public:
 
     void observePacket(uint16_t packetId, std::string payload);
 
-    [[nodiscard]] PassiveWorldSnapshot collectSnapshot() const;
+    [[nodiscard]] ports::LocalPlayerRemapSpec buildLocalPlayerRemapSpec() const noexcept;
+    [[nodiscard]] PassiveWorldSnapshot
+    collectSnapshot(std::optional<ports::LocalPlayerRemapSpec> specOverride = std::nullopt) const;
 
     [[nodiscard]] std::size_t configCount() const noexcept { return mConfigStore.size(); }
     [[nodiscard]] std::size_t fullChunkCount() const noexcept { return mFullChunks.size(); }

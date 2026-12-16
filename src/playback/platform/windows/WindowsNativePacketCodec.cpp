@@ -3,6 +3,7 @@
 #include "playback/platform/windows/WindowsNativePacketCodec.h"
 
 #include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/game/compat/DimensionCompat.h"
 
 #include "mc/deps/core/utility/BinaryStream.h"
@@ -25,6 +26,7 @@
 #include "mc/network/packet/PlayerListPacketPayload.h"
 #endif
 #include "mc/network/packet/PlayerListPacketType.h"
+#include "mc/network/packet/PlayerSkinPacket.h"
 #include "mc/network/packet/RemoveActorPacket.h"
 #include "mc/network/packet/RemoveObjectivePacket.h"
 #include "mc/network/packet/SetDisplayObjectivePacket.h"
@@ -35,6 +37,9 @@
 #include "mc/network/packet/UpdateEquipPacket.h"
 #include "mc/network/packet/UpdateTradePacket.h"
 #include "mc/world/actor/player/PlayerListEntry.h"
+#include "mc/world/actor/player/SerializedSkinImpl.h"
+#include "mc/world/actor/player/SerializedSkinRef.h"
+#include "mc/world/actor/player/TrustedSkinFlag.h"
 #include "mc/world/level/DaylightCycle.h"
 #include "mc/world/level/LevelSeed64.h"
 #include "mc/world/level/LevelSettings.h"
@@ -67,10 +72,15 @@ std::shared_ptr<T> makePacket(MinecraftPacketIds id) {
 }
 
 template <class T>
-std::shared_ptr<T> readPacket(MinecraftPacketIds id, std::string_view payload) {
+std::shared_ptr<T>
+readPacket(MinecraftPacketIds id, std::string_view payload, std::optional<uint32_t> serializationMode = std::nullopt) {
     // Some payload packets hide Packet::read(stream) with a reflection overload.
     auto packet = makePacket(id);
     if (!packet) return {};
+    if (serializationMode) {
+        using Mode = std::remove_cvref_t<decltype(packet->getSerializationMode())>;
+        packet->setSerializationMode(static_cast<Mode>(*serializationMode));
+    }
     ReadOnlyBinaryStream stream(payload, false);
     if (!packet->read(stream) || !stream.ensureReadCompleted()) return {};
     return std::static_pointer_cast<T>(std::move(packet));
@@ -315,30 +325,64 @@ WindowsNativePacketCodec::parsePlayerListEntries(std::string_view payload) const
     }
 }
 
-std::optional<std::string> WindowsNativePacketCodec::remapPlayerListFirstEntry(
-    std::string_view         payload,
-    std::optional<int64_t>   matchUniqueId,
-    std::optional<UuidBytes> matchUuid,
-    int64_t                  targetUniqueId,
-    UuidBytes const&         targetUuid
-) const {
-    auto packet = readPacket<PlayerListPacket>(MinecraftPacketIds::PlayerList, payload);
-    if (!packet || (!matchUniqueId && !matchUuid && packet->mEntries->size() != 1)) return std::nullopt;
+std::optional<std::string> WindowsNativePacketCodec::remapLocalPlayerPacket(
+    uint16_t                           packetId,
+    std::string_view                   payload,
+    ports::LocalPlayerRemapSpec const& spec,
+    std::optional<uint32_t>            serializationMode
+) const try {
+    if (!spec.sourceUniqueId && !spec.sourceUuid) return std::nullopt;
+    auto const targetUuid  = std::bit_cast<mce::UUID>(spec.targetUuid);
+    auto       matchesUuid = [&](auto const& item) {
+        return spec.sourceUuid && std::bit_cast<UuidBytes>(*item.mUUID) == *spec.sourceUuid;
+    };
+    if (packetId == core::protocol::PacketIds::PlayerSkin) {
+        if (!spec.sourceUuid) return std::nullopt;
+        auto packet = readPacket<PlayerSkinPacket>(MinecraftPacketIds::PlayerSkin, payload, serializationMode);
+        if (!packet || !matchesUuid(*packet)) return std::nullopt;
+        packet->mUUID = targetUuid;
+        return writePacket(*packet);
+    }
+    if (packetId != core::protocol::PacketIds::PlayerList) return std::nullopt;
+    auto packet = readPacket<PlayerListPacket>(MinecraftPacketIds::PlayerList, payload, serializationMode);
+    if (!packet) return std::nullopt;
     bool matched = false;
     visitPlayerList(
         *packet,
         [&](auto& item) {
-            if (matched) return;
-            if (matchUniqueId && item.mId->rawID != *matchUniqueId) return;
-            if (matchUuid && std::bit_cast<UuidBytes>(*item.mUUID) != *matchUuid) return;
-            item.mUUID = std::bit_cast<mce::UUID>(targetUuid);
-            item.mId   = ActorUniqueID{targetUniqueId};
-            matched    = true;
+            if ((!spec.sourceUniqueId || item.mId->rawID != *spec.sourceUniqueId) && !matchesUuid(item)) return;
+            item.mUUID = targetUuid;
+            item.mId   = ActorUniqueID{spec.targetUniqueId};
+            item.mXUID->clear();
+            item.mPlatformOnlineId->clear();
+            matched = true;
         },
-        [](auto const&) {}
+        [&](auto& item) {
+            if (!matchesUuid(item)) return;
+            item.mUUID = targetUuid;
+            matched    = true;
+        }
     );
     if (!matched) return std::nullopt;
     return writePacket(*packet);
+} catch (...) {
+    return std::nullopt;
+}
+
+std::optional<std::string> WindowsNativePacketCodec::setPlayerSkinTrusted(
+    std::string_view        payload,
+    bool                    trusted,
+    std::optional<uint32_t> serializationMode
+) const try {
+    auto packet = readPacket<PlayerSkinPacket>(MinecraftPacketIds::PlayerSkin, payload, serializationMode);
+    if (!packet || !packet->mSkin->mSkinImpl) return std::nullopt;
+    auto&      flag   = packet->mSkin->mSkinImpl->mObject.mIsTrustedSkin;
+    auto const target = trusted ? TrustedSkinFlag::True : TrustedSkinFlag::False;
+    if (flag == target) return std::nullopt;
+    flag = target;
+    return writePacket(*packet);
+} catch (...) {
+    return std::nullopt;
 }
 
 std::string WindowsNativePacketCodec::encodeMovePlayer(ports::MovePlayerSpec const& spec) const {

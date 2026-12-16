@@ -85,6 +85,8 @@ private:
 
     [[nodiscard]] std::optional<int32_t> readLiveDimensionId() const noexcept;
     void                                 refreshPassiveCacheNonEmptyLocked();
+    [[nodiscard]] ports::LocalPlayerRemapSpec buildLocalPlayerRemapSpecLocked() const noexcept;
+    void                                      refreshLocalSourceLocked() noexcept;
     void seedLocalPlayerLocked(ports::LivePose const& livePose);
     void fillSnapshotBundleLocked(ports::RecordingSnapshotBundle& out);
 
@@ -98,6 +100,7 @@ private:
 
     EntityMovementTracker                  mEntityMovements;
     std::optional<int64_t>                 mLocalSourceUniqueId;
+    std::optional<uint64_t>                mLocalSourceRuntimeId;
     std::optional<std::array<uint8_t, 16>> mLocalSourceUuid;
     ports::MinimalAddPlayerSpec            mLocalPlayerSpec{};
     std::string                            mLocalPlayerPayload;
