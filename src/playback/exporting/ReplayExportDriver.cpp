@@ -100,6 +100,38 @@ void ReplayExportDriver::setRendererAvailable(bool available) {
     }
 }
 
+bool ReplayExportDriver::acquireExportTimingLease() {
+    if (mClockLeaseAcquired || mThrottlingLeaseAcquired) return true;
+
+    auto const& installed = mPlatform.isOfflineRenderClockInstalled;
+    if (!installed || !installed()) {
+        if (!mPlatform.hookOfflineRenderClock) return false;
+        // Even a failed install may leave a partial hook that needs rollback.
+        mClockLeaseAcquired = true;
+        if (!mPlatform.hookOfflineRenderClock(true)) {
+            releaseExportTimingLease();
+            return false;
+        }
+    }
+    // A successful hook request does not guarantee that the clock is ready.
+    if (installed && !installed()) {
+        releaseExportTimingLease();
+        return false;
+    }
+    if (mPlatform.setExportThrottlingDisabled) {
+        mPlatform.setExportThrottlingDisabled(true);
+        mThrottlingLeaseAcquired = true;
+    }
+    return true;
+}
+
+void ReplayExportDriver::releaseExportTimingLease() {
+    if (std::exchange(mThrottlingLeaseAcquired, false)) mPlatform.setExportThrottlingDisabled(false);
+    if (std::exchange(mClockLeaseAcquired, false) && !mPlatform.hookOfflineRenderClock(false)) {
+        ports::logError("Unable to remove export-scoped offline render hooks");
+    }
+}
+
 bool ReplayExportDriver::start(
     ExportSettings                               settings,
     state::editing::model::EditorStateExt const& project,
@@ -114,8 +146,7 @@ bool ReplayExportDriver::start(
         mPhase = Phase::Faulted;
         return false;
     }
-    bool const clockInstalled = mPlatform.isOfflineRenderClockInstalled && mPlatform.isOfflineRenderClockInstalled();
-    if (!clockInstalled && !(mPlatform.hookOfflineRenderClock && mPlatform.hookOfflineRenderClock(true))) {
+    if (!acquireExportTimingLease()) {
         mCoordinator.fail(
             ExportError::CaptureUnavailable,
             "The offline render clock could not be installed for this export"
@@ -123,47 +154,40 @@ bool ReplayExportDriver::start(
         mPhase = Phase::Faulted;
         return false;
     }
-    if (!mRenderBoundary) {
-        if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
-        mCoordinator.fail(ExportError::CaptureUnavailable, "The offline renderer boundary is unavailable");
+    auto const rejectStart = [this](ExportError error, std::string message) {
+        releaseExportTimingLease();
+        mCoordinator.fail(error, std::move(message));
         mPhase = Phase::Faulted;
         return false;
+    };
+    if (!mRenderBoundary) {
+        return rejectStart(ExportError::CaptureUnavailable, "The offline renderer boundary is unavailable");
     }
     if (!mReplay.isActive()) {
-        if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
-        mCoordinator.fail(ExportError::ReplayUnavailable, "A replay must be active before video export can start");
-        mPhase = Phase::Faulted;
-        return false;
+        return rejectStart(ExportError::ReplayUnavailable, "A replay must be active before video export can start");
     }
     if (!mReplay.isReadyForExport()) {
-        if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
-        mCoordinator.fail(
+        return rejectStart(
             ExportError::ReplayUnavailable,
             "The replay is still loading; wait for the replay scene to become ready before starting export"
         );
-        mPhase = Phase::Faulted;
-        return false;
     }
 
     if (settings.transparentBackground) {
         if (auto const block = queryTransparentBackground(settings, mReplay.capabilities().supportsSolidSky);
             block != TransparentBackgroundBlock::None) {
-            if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
-            mCoordinator.fail(ExportError::InvalidSettings, transparentBackgroundBlockMessage(block));
-            mPhase = Phase::Faulted;
-            return false;
+            return rejectStart(ExportError::InvalidSettings, transparentBackgroundBlockMessage(block));
         }
     }
 
     if (!mCoordinator.start(std::move(settings), project)) {
-        if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
+        releaseExportTimingLease();
         mPhase = Phase::Faulted;
         return false;
     }
 
     mPlan = mCoordinator.plan();
     if (!mPlan) {
-        if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
         fail(ExportError::InvalidSettings, "The export plan was not retained by the coordinator");
         return false;
     }
@@ -173,14 +197,12 @@ bool ReplayExportDriver::start(
 
     bool const previousPaused = mReplay.isPaused();
     if (!mReplay.setPaused(true)) {
-        if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
         fail(ExportError::ReplayUnavailable, "Unable to pause the replay for export");
         return false;
     }
     mPreviousPaused = previousPaused;
 
     if (!mRenderBoundary->open(ExportCaptureCapacity, mPlan->settings, project, std::move(cameraFallback))) {
-        if (mPlatform.hookOfflineRenderClock) (void)mPlatform.hookOfflineRenderClock(false);
         auto const boundaryStatus = mRenderBoundary->status();
         fail(
             ExportError::CaptureUnavailable,
@@ -717,9 +739,7 @@ void ReplayExportDriver::closeCapture(bool cancelled) {
         if (cancelled) mRenderBoundary->cancel();
         else mRenderBoundary->close();
     }
-    if (mPlatform.hookOfflineRenderClock && !mPlatform.hookOfflineRenderClock(false)) {
-        ports::logError("Unable to remove export-scoped offline render hooks after capture close");
-    }
+    releaseExportTimingLease();
     mReadyFrames.clear();
 }
 

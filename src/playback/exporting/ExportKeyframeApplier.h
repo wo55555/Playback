@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -36,6 +36,7 @@ public:
         state::editing::model::EditorStateExt const& project,
         std::optional<std::string>                   cameraFallback = std::nullopt
     );
+    void resetSubjectPresentation();
     void reset();
 
 private:

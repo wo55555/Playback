@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "ExportCoordinator.h"
 #include "ExportDriverPlatformPort.h"
@@ -74,6 +74,8 @@ private:
     void                      fail(ExportError error, std::string message);
     void                      restoreReplayState();
     void                      discardMuxedAudioCapture();
+    [[nodiscard]] bool        acquireExportTimingLease();
+    void                      releaseExportTimingLease();
     void                      closeCapture(bool cancelled);
     // Charges elapsed time to whichever reason the driver was parked on, so a frame's cost splits by cause.
     void accumulateWait(std::chrono::steady_clock::time_point now);
@@ -102,6 +104,8 @@ private:
     ExportPauseClock                               mPauseClock;
     std::optional<OfflineRenderWaitReason>         mWaitCharged;
     uint64_t                                       mDriverTicks{};
+    bool                                           mClockLeaseAcquired{};
+    bool                                           mThrottlingLeaseAcquired{};
     // No frame has been handed to the boundary since the last one was submitted.
     bool  mAtFrameBoundary{true};
     bool  mParked{};

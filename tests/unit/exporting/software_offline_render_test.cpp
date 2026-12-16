@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace playback::exporting {
 namespace {
@@ -54,8 +55,10 @@ struct Counters {
     // The session whose applied tick the gate reports. A client update moves it, as the game tick does.
     testing::fakes::FakeReplaySession* session{};
 
-    [[nodiscard]] SoftwareOfflineRenderSources sources() {
+    [[nodiscard]] SoftwareOfflineRenderSources
+    sources(SoftwareOfflineRenderTimingMode mode = SoftwareOfflineRenderTimingMode::SoftwareCounters) {
         SoftwareOfflineRenderSources wired;
+        wired.timingMode          = mode;
         wired.clientUpdateCount   = [this] { return updates; };
         wired.presentedFrameCount = [this] { return presented; };
         wired.now                 = [this] { return clock; };
@@ -99,8 +102,59 @@ ExportFramePlan frameAt(uint64_t index, int64_t tick) {
     return frame;
 }
 
+TEST(SoftwareOfflineRenderTest, NativeRequiredRejectsMissingOrUnreadyClockDespiteCounters) {
+    Counters counters;
+    EXPECT_EQ(SoftwareOfflineRenderSources{}.timingMode, SoftwareOfflineRenderTimingMode::NativeRequired);
+    for (bool bound : {false, true}) {
+        auto sources = counters.sources(SoftwareOfflineRenderTimingMode::NativeRequired);
+        if (bound) sources.isOfflineRenderClockInstalled = [] { return false; };
+        auto const driver = makeSoftwareExportDriverPlatformPort(sources);
+        auto const port   = makeSoftwareOfflineRenderPlatformPort(sources);
+        counters.runOneFrame();
+        EXPECT_FALSE(driver.isOfflineRenderClockInstalled());
+        EXPECT_FALSE(port.isClockInstalled());
+        OfflineRenderClockToken token;
+        EXPECT_EQ(port.publishClockSample(sampleAt(1), token), OfflineRenderClockPublishResult::Unavailable);
+        EXPECT_FALSE(token);
+    }
+}
+
+TEST(SoftwareOfflineRenderTest, NativeRequiredRejectsMissingOrFailedClockHook) {
+    Counters counters;
+    auto     sources = counters.sources(SoftwareOfflineRenderTimingMode::NativeRequired);
+    EXPECT_FALSE(makeSoftwareExportDriverPlatformPort(sources).hookOfflineRenderClock(true));
+    bool requested{};
+    sources.hookOfflineRenderClock = [&](bool enable) {
+        requested = enable;
+        return false;
+    };
+    EXPECT_FALSE(makeSoftwareExportDriverPlatformPort(sources).hookOfflineRenderClock(true));
+    EXPECT_TRUE(requested);
+}
+
+TEST(SoftwareOfflineRenderTest, SoftwareCountersDriveClockAndTickWithoutNativeTiming) {
+    Counters counters;
+    auto     sources      = counters.sources(SoftwareOfflineRenderTimingMode::SoftwareCounters);
+    sources.beginTickGate = [] { return false; };
+    auto const port       = makeSoftwareOfflineRenderPlatformPort(sources);
+    ASSERT_TRUE(port.isClockInstalled());
+    ASSERT_TRUE(port.beginTickGate());
+    runtime::OfflineReplayTickToken tick;
+    OfflineRenderClockToken         sample;
+    ASSERT_EQ(port.requestTick(tick), runtime::OfflineReplayTickRequestResult::Requested);
+    ASSERT_EQ(port.publishClockSample(sampleAt(1), sample), OfflineRenderClockPublishResult::Published);
+    EXPECT_FALSE(port.wasTickCompleted(tick));
+    EXPECT_FALSE(port.wasSampleApplied(sample));
+    counters.runOneFrame();
+    EXPECT_TRUE(port.wasTickCompleted(tick));
+    EXPECT_TRUE(port.wasSampleApplied(sample));
+    port.clearClockSample(sample);
+    port.endTickGate();
+}
+
 TEST(SoftwareOfflineRenderTest, TickGateUnavailableWithoutClientUpdates) {
     SoftwareOfflineRenderSources sources;
+    sources.timingMode          = SoftwareOfflineRenderTimingMode::SoftwareCounters;
     sources.presentedFrameCount = [] { return uint64_t{0}; };
     auto const port             = makeSoftwareOfflineRenderPlatformPort(sources);
 
@@ -255,7 +309,9 @@ TEST(SoftwareOfflineRenderTest, ClockPublishRejectsASecondSampleUntilCleared) {
 }
 
 TEST(SoftwareOfflineRenderTest, ClockUnavailableWithoutPresentedFrameCount) {
-    auto const port = makeSoftwareOfflineRenderPlatformPort(SoftwareOfflineRenderSources{});
+    SoftwareOfflineRenderSources sources;
+    sources.timingMode = SoftwareOfflineRenderTimingMode::SoftwareCounters;
+    auto const port    = makeSoftwareOfflineRenderPlatformPort(sources);
     EXPECT_FALSE(port.isClockInstalled());
 
     OfflineRenderClockToken token;
@@ -462,16 +518,15 @@ TEST(SoftwareOfflineRenderTest, ExecutorHonorsExtraRendersPollsCaptureAndDrivesR
     Counters counters;
     int      beginCalls{};
     int      endCalls{};
-    bool     throttlingDisabled{};
-    int      throttlingCalls{};
+    std::vector<bool> throttling;
 
     auto sources                        = counters.sources();
     sources.beginRenderTime             = [&] { ++beginCalls; };
     sources.endRenderTime               = [&] { ++endCalls; };
-    sources.setExportThrottlingDisabled = [&](bool disabled) {
-        throttlingDisabled = disabled;
-        ++throttlingCalls;
-    };
+    sources.setExportThrottlingDisabled = [&](bool disabled) { throttling.push_back(disabled); };
+    auto const driver                   = makeSoftwareExportDriverPlatformPort(sources);
+    ASSERT_TRUE(driver.setExportThrottlingDisabled);
+    driver.setExportThrottlingDisabled(true);
 
     auto const state    = makeSoftwareOfflineRenderState(std::move(sources));
     auto       executor = makeSoftwareFrameExecutor(state);
@@ -483,8 +538,7 @@ TEST(SoftwareOfflineRenderTest, ExecutorHonorsExtraRendersPollsCaptureAndDrivesR
     EXPECT_EQ(executor->extraRenders(), 3u);
     EXPECT_EQ(beginCalls, 1);
     EXPECT_EQ(endCalls, 0);
-    EXPECT_TRUE(throttlingDisabled);
-    EXPECT_EQ(throttlingCalls, 1);
+    EXPECT_EQ(throttling, (std::vector<bool>{true}));
 
     executor->pollCapture();
     executor->pollCapture();
@@ -493,16 +547,18 @@ TEST(SoftwareOfflineRenderTest, ExecutorHonorsExtraRendersPollsCaptureAndDrivesR
     executor->close();
     EXPECT_EQ(executor->extraRenders(), 0u);
     EXPECT_EQ(endCalls, 1);
-    EXPECT_FALSE(throttlingDisabled);
-    EXPECT_EQ(throttlingCalls, 2);
+    EXPECT_EQ(throttling, (std::vector<bool>{true}));
 
     // Repeated close() must not re-fire onExecutorClose().
     executor->close();
     EXPECT_EQ(endCalls, 1);
-    EXPECT_EQ(throttlingCalls, 2);
+    executor.reset();
+    EXPECT_EQ(throttling, (std::vector<bool>{true}));
+    driver.setExportThrottlingDisabled(false);
+    EXPECT_EQ(throttling, (std::vector<bool>{true, false}));
 }
 
-TEST(SoftwareOfflineRenderTest, PlatformPortForwardsVisualHooksAndDelegatesNativeTickGateWithFallback) {
+TEST(SoftwareOfflineRenderTest, PlatformPortForwardsVisualHooksAndRequiresNativeTickGate) {
     Counters counters;
     bool     cameraCalled{};
     bool     visibilityCalled{};
@@ -515,7 +571,7 @@ TEST(SoftwareOfflineRenderTest, PlatformPortForwardsVisualHooksAndDelegatesNativ
     bool     nativeCompletionCalled{};
     bool     nativeBeginResult = true;
 
-    auto sources           = counters.sources();
+    auto sources           = counters.sources(SoftwareOfflineRenderTimingMode::NativeRequired);
     sources.rendererCamera = [&]() -> std::optional<keyframe::CameraRenderState> {
         cameraCalled = true;
         return keyframe::CameraRenderState{};
@@ -576,17 +632,16 @@ TEST(SoftwareOfflineRenderTest, PlatformPortForwardsVisualHooksAndDelegatesNativ
     port.endTickGate();
     EXPECT_TRUE(nativeEndCalled);
 
-    // Fallback to software clientUpdateCount gate when native beginTickGate returns false.
     nativeBeginResult   = false;
     nativeRequestCalled = false;
-    ASSERT_TRUE(port.beginTickGate());
-    runtime::OfflineReplayTickToken swToken;
-    EXPECT_EQ(port.requestTick(swToken), runtime::OfflineReplayTickRequestResult::Requested);
+    EXPECT_FALSE(port.beginTickGate());
+    runtime::OfflineReplayTickToken rejected;
+    EXPECT_EQ(port.requestTick(rejected), runtime::OfflineReplayTickRequestResult::Unavailable);
+    EXPECT_FALSE(rejected);
     EXPECT_FALSE(nativeRequestCalled);
-    EXPECT_FALSE(port.wasTickCompleted(swToken));
     counters.runClientUpdate();
-    EXPECT_TRUE(port.wasTickCompleted(swToken));
-    port.endTickGate();
+    EXPECT_FALSE(port.wasTickCompleted(rejected));
+    EXPECT_FALSE(port.tickCompletion(rejected).has_value());
 }
 
 TEST(SoftwareOfflineRenderTest, PublishAndClearDriveExportCameraContextAndRenderTimeHooks) {
@@ -630,7 +685,7 @@ TEST(SoftwareOfflineRenderTest, PublishAndClearDriveExportCameraContextAndRender
     EXPECT_EQ(finishCalls, 1);
 }
 
-TEST(SoftwareOfflineRenderTest, PublishResetsSubjectFlagsWhenCameraSampleIsMissing) {
+TEST(SoftwareOfflineRenderTest, PublishTransitionsFromFirstPersonToThirdPersonToMissingSubject) {
     Counters          counters;
     std::vector<bool> hiddenCalls;
     std::vector<bool> thirdPersonCalls;
@@ -675,27 +730,17 @@ TEST(SoftwareOfflineRenderTest, PublishResetsSubjectFlagsWhenCameraSampleIsMissi
 
     OfflineRenderClockToken token;
     ASSERT_EQ(port.publishClockSample(sampleAt(2), token), OfflineRenderClockPublishResult::Published);
-    ASSERT_EQ(hiddenCalls.size(), 1u);
-    ASSERT_EQ(thirdPersonCalls.size(), 1u);
-    EXPECT_TRUE(hiddenCalls.back());
-    EXPECT_FALSE(thirdPersonCalls.back());
     port.clearClockSample(token);
 
     ASSERT_EQ(port.publishClockSample(sampleAt(5), token), OfflineRenderClockPublishResult::Published);
-    ASSERT_EQ(hiddenCalls.size(), 2u);
-    ASSERT_EQ(thirdPersonCalls.size(), 2u);
-    EXPECT_FALSE(hiddenCalls.back());
-    EXPECT_TRUE(thirdPersonCalls.back());
     port.clearClockSample(token);
 
     ASSERT_EQ(port.publishClockSample(sampleAt(10), token), OfflineRenderClockPublishResult::Published);
-    ASSERT_EQ(hiddenCalls.size(), 3u);
-    ASSERT_EQ(thirdPersonCalls.size(), 3u);
-    EXPECT_FALSE(hiddenCalls.back());
-    EXPECT_FALSE(thirdPersonCalls.back());
     port.clearClockSample(token);
 
     keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Export, timeline);
+    EXPECT_EQ(hiddenCalls, (std::vector<bool>{true, false, false}));
+    EXPECT_EQ(thirdPersonCalls, (std::vector<bool>{false, true, false}));
 }
 
 TEST(SoftwareOfflineRenderTest, ExecutorConfiguresSupersampledRenderSizeAndRestoresOnCloseAndDtor) {

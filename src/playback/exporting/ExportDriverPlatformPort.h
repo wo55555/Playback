@@ -25,6 +25,7 @@ struct ExportDriverPlatformPort {
 
     std::function<bool(bool)> hookOfflineRenderClock;
     std::function<bool()>     isOfflineRenderClockInstalled;
+    std::function<void(bool)> setExportThrottlingDisabled;
 
     std::function<runtime::OfflineReplayTickPacing()> takeOfflineReplayTickPacing;
 

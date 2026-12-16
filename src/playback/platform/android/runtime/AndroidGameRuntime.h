@@ -332,6 +332,8 @@ public:
     [[nodiscard]] bool  isEntityRenderHooksInstalled() const noexcept;
     void                setEntityVisibility(core::replay::EntityVisibilityState state);
     void                clearEntityVisibility();
+    void                setExportSubjectProvider(std::function<std::optional<int64_t>()> provider);
+    void                setExportSubjectHidden(bool hidden);
     [[nodiscard]] bool  areReplayParticlesHidden() const noexcept;
     [[nodiscard]] void* getActorSpatialNetworkData(void const* actor) const noexcept;
 
@@ -517,6 +519,7 @@ private:
     void captureItemRegistryOnGameThread() noexcept;
     void releaseCapturedItemRegistry() noexcept;
     void drainGameTasks(void* ci);
+    void applyExportThrottling(void* ci);
     // Game thread only. Reads the WeakRef sret and discards it; the control block is not released.
     [[nodiscard]] bool passesWorldWriteGuardOnGameThread(ports::WorldWriteGuard const& guard, void* level) const;
     [[nodiscard]] bool pinWeatherOnGameThread(void* level, float rain, float lightning) noexcept;
@@ -856,7 +859,10 @@ private:
     mutable std::mutex             mAppliedReplayTickProviderMutex;
     std::function<int()>           mAppliedReplayTickProvider;
 
-    // Game-thread only: saved original throttling state for export disable/restore.
+    // Serialize queued changes with the final restore before the update hook is removed.
+    std::mutex            mExportThrottleMutex;
+    bool                  mExportThrottleClosing{false};
+    bool                  mExportThrottleRequested{false};
     SavedExportThrottling mSavedExportThrottling{};
 
     std::mutex            mRenderChunkMutex;
@@ -886,10 +892,13 @@ private:
     void*                               mOrigActorRenderDispatcherRender6{nullptr};
     void*                               mOrigActorRenderDispatcherRender5{nullptr};
     void*                               mOrigActorRenderDispatcherRender3{nullptr};
-    mutable std::shared_mutex           mEntityVisibilityMutex;
-    core::replay::EntityVisibilityState mEntityVisibility{};
-    std::atomic<bool>                   mEntityVisibilityFiltersActors{false};
-    std::atomic<bool>                   mEntityVisibilityHideParticles{false};
+    mutable std::shared_mutex               mEntityVisibilityMutex;
+    std::function<std::optional<int64_t>()> mExportSubjectProvider;
+    std::atomic<int64_t>                    mExportHiddenUniqueId{0};
+    std::atomic<uint64_t>                   mExportHiddenRuntimeId{0};
+    core::replay::EntityVisibilityState     mEntityVisibility{};
+    std::atomic<bool>                       mEntityVisibilityFiltersActors{false};
+    std::atomic<bool>                       mEntityVisibilityHideParticles{false};
 
     mutable std::mutex    mResourcePackMutex;
     std::filesystem::path mActivePackMountDir;

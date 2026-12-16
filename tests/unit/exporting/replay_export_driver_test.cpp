@@ -27,6 +27,8 @@ using testing::fakes::FakeReplaySession;
 
 class FakeFrameExecutor final : public IOfflineRenderFrameExecutor {
 public:
+    explicit FakeFrameExecutor(std::vector<std::string>& log) : events(log) {}
+
     [[nodiscard]] bool
     open(ExportSettings const&, state::editing::model::EditorStateExt const&, std::optional<std::string>) override {
         ++openCalls;
@@ -36,6 +38,7 @@ public:
     }
     void close() override {
         ++closeCalls;
+        if (opened) events.push_back("boundary closed");
         opened = false;
     }
     [[nodiscard]] OfflineRenderFrameExecutionResult
@@ -58,6 +61,7 @@ public:
     [[nodiscard]] bool isUiStable() const override { return true; }
     bool               forceFinishDimensionLoading() const override { return false; }
 
+    std::vector<std::string>&         events;
     bool                              openResult{true};
     bool                              opened{false};
     int                               openCalls{};
@@ -111,6 +115,7 @@ class RecordingWriter final : public IFrameWriter {
 public:
     [[nodiscard]] bool open(CompiledExportPlan const&) override {
         ++openCalls;
+        if (!openResult) return false;
         status_.state = FrameWriterState::Running;
         return true;
     }
@@ -132,6 +137,7 @@ public:
     void                            wait() override { ++waitCalls; }
     [[nodiscard]] FrameWriterStatus status() const override { return status_; }
 
+    bool                  openResult{true};
     int                   openCalls{};
     int                   finishCalls{};
     int                   cancelCalls{};
@@ -141,6 +147,10 @@ public:
 };
 
 struct PlatformLog {
+    std::vector<std::string> events;
+    bool                     hookResult{true};
+    bool                     clockReady{true};
+    bool                     writerOpenResult{true};
     std::vector<bool>     clockHooks;
     std::vector<bool>     ecoMode;
     int                   exportBegins{};
@@ -193,6 +203,7 @@ struct DriverHarness {
         ExportCoordinatorPorts ports;
         ports.makeWriter = [this](ExportFormat) -> std::unique_ptr<IFrameWriter> {
             auto created = std::make_unique<RecordingWriter>();
+            created->openResult = platform.writerOpenResult;
             writer       = created.get();
             return created;
         };
@@ -203,11 +214,16 @@ struct DriverHarness {
     [[nodiscard]] ExportDriverPlatformPort makePlatform() {
         ExportDriverPlatformPort port;
         port.isIdleDetectionGuardInstalled = [] { return true; };
-        port.isOfflineRenderClockInstalled = [this] { return platform.clockInstalled; };
+        port.isOfflineRenderClockInstalled = [this] { return platform.clockInstalled && platform.clockReady; };
         port.hookOfflineRenderClock        = [this](bool enable) {
             platform.clockHooks.push_back(enable);
+            platform.events.push_back(enable ? "install" : "unhook");
+            // Installation may have changed platform state before reporting failure.
             platform.clockInstalled = enable;
-            return true;
+            return !enable || platform.hookResult;
+        };
+        port.setExportThrottlingDisabled = [this](bool disabled) {
+            platform.events.push_back(disabled ? "disable throttling" : "restore throttling");
         };
         port.applyExportEcoMode = [this](bool active) { platform.ecoMode.push_back(active); };
         port.exportBegin        = [this](ExportSettings const&) { ++platform.exportBegins; };
@@ -251,7 +267,7 @@ struct DriverHarness {
     }
 
     [[nodiscard]] std::unique_ptr<OfflineRenderBoundary> makeBoundary(ports::IReplaySession& replay) {
-        auto owned = std::make_unique<FakeFrameExecutor>();
+        auto owned = std::make_unique<FakeFrameExecutor>(platform.events);
         executor   = owned.get();
         clock      = std::chrono::steady_clock::time_point{};
         OfflineRenderPlatformPort port;
@@ -335,6 +351,87 @@ void pumpUntil(DriverHarness& harness, ExportState, int limit = 24) {
     }
 }
 
+TEST(ReplayExportDriverTest, FailedInstallOrReadinessRollsBackBeforeThrottling) {
+    for (bool installSucceeded : {false, true}) {
+        DriverHarness harness;
+        harness.attachRenderer();
+        harness.platform.hookResult = installSucceeded;
+        harness.platform.clockReady = !installSucceeded;
+        EXPECT_FALSE(harness.driver->start(makeSettings(), makeProject()));
+        EXPECT_EQ(harness.coordinator.status().error, ExportError::CaptureUnavailable);
+        EXPECT_FALSE(harness.platform.clockInstalled);
+        EXPECT_EQ(harness.executor->openCalls, 0);
+        EXPECT_EQ(harness.platform.events, (std::vector<std::string>{"install", "unhook"}));
+        harness.driver.reset();
+        EXPECT_EQ(harness.platform.events.size(), 2u);
+    }
+}
+
+TEST(ReplayExportDriverTest, WriterOpenFailureRestoresThrottlingBeforeRemovingClock) {
+    DriverHarness harness;
+    harness.attachRenderer();
+    harness.platform.writerOpenResult = false;
+    EXPECT_FALSE(harness.driver->start(makeSettings(), makeProject()));
+    EXPECT_EQ(harness.coordinator.status().error, ExportError::WriterUnavailable);
+    EXPECT_EQ(harness.executor->openCalls, 0);
+    EXPECT_EQ(
+        harness.platform.events,
+        (std::vector<std::string>{"install", "disable throttling", "restore throttling", "unhook"})
+    );
+    harness.driver.reset();
+    EXPECT_EQ(harness.platform.events.size(), 4u);
+}
+
+void expectReleasedOnce(DriverHarness& harness) {
+    std::vector<std::string> const
+        expected{"install", "disable throttling", "boundary closed", "restore throttling", "unhook"};
+    EXPECT_EQ(harness.platform.events, expected);
+    if (harness.driver) {
+        harness.driver->reset();
+        harness.driver->reset();
+        harness.driver.reset();
+        EXPECT_EQ(harness.platform.events, expected);
+    }
+}
+
+TEST(ReplayExportDriverTest, BoundaryOpenFailureClosesExecutorThenReleasesTimingOnce) {
+    DriverHarness harness;
+    harness.attachRenderer();
+    harness.capture.openResult = false;
+    EXPECT_FALSE(harness.driver->start(makeSettings(), makeProject()));
+    EXPECT_EQ(harness.coordinator.status().error, ExportError::CaptureUnavailable);
+    EXPECT_EQ(harness.capture.openCalls, 1);
+    expectReleasedOnce(harness);
+}
+
+TEST(ReplayExportDriverTest, ActiveResetAndDestructionCloseBoundaryBeforeReleasingTimingOnce) {
+    for (bool destroy : {false, true}) {
+        DriverHarness harness;
+        harness.attachRenderer();
+        ASSERT_TRUE(harness.driver->start(makeSettings(), makeProject()));
+        EXPECT_EQ(harness.platform.events, (std::vector<std::string>{"install", "disable throttling"}));
+        if (destroy) harness.driver.reset();
+        else harness.driver->reset();
+        expectReleasedOnce(harness);
+    }
+}
+
+TEST(ReplayExportDriverTest, PreinstalledClockSurvivesCancellationResetAndDestruction) {
+    DriverHarness harness;
+    harness.platform.clockInstalled = true;
+    harness.attachRenderer();
+    ASSERT_TRUE(harness.driver->start(makeSettings(), makeProject()));
+    harness.driver->cancel();
+    harness.driver->reset();
+    harness.driver.reset();
+    EXPECT_TRUE(harness.platform.clockInstalled);
+    EXPECT_TRUE(harness.platform.clockHooks.empty());
+    EXPECT_EQ(
+        harness.platform.events,
+        (std::vector<std::string>{"disable throttling", "boundary closed", "restore throttling"})
+    );
+}
+
 TEST(ReplayExportDriverTest, StartFailsWhenSessionNotActive) {
     DriverHarness harness;
     harness.session.active = false;
@@ -403,6 +500,7 @@ TEST(ReplayExportDriverTest, CancelRestoresEcoModeAndClock) {
     EXPECT_TRUE(harness.session.paused);
     EXPECT_GT(harness.executor->closeCalls, 0);
     EXPECT_EQ(harness.coordinator.status().state, ExportState::Cancelled);
+    expectReleasedOnce(harness);
 }
 
 TEST(ReplayExportDriverTest, FinishWithoutAudioSkipsMux) {
@@ -427,6 +525,7 @@ TEST(ReplayExportDriverTest, FinishWithoutAudioSkipsMux) {
     ASSERT_NE(harness.writer, nullptr);
     EXPECT_EQ(harness.writer->finishCalls, 1);
     EXPECT_FALSE(harness.writer->submitted.empty());
+    expectReleasedOnce(harness);
 }
 
 TEST(ReplayExportDriverTest, FinishWithExternalAudioCallsFinalizeAndMix) {

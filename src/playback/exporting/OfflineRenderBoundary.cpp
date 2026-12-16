@@ -399,6 +399,7 @@ OfflineRenderStepResult OfflineRenderBoundary::advance(ExportFramePlan const& fr
                                && !isClientTimeLagged(*mPendingFrame) && nextTick - applied > 1;
         bool const needSeek = hardCut || nextTick < applied || (mTimelapse && nextTick - applied > 1) || unfreezeJump;
         if (needSeek) {
+            if (mKeyframes) mKeyframes->resetSubjectPresentation();
             if (!mReplay.beginExportCutSeek(nextTick, hardCut || nextTick < applied)) {
                 fault(
                     OfflineRenderBoundaryError::ReplayUnavailable,

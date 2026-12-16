@@ -1422,6 +1422,10 @@ bool AndroidGameRuntime::initialize() {
     }
 
     mStopping.store(false, std::memory_order_release);
+    {
+        std::lock_guard throttleLock(mExportThrottleMutex);
+        mExportThrottleClosing = false;
+    }
     double mainWaitMs = 0.0;
     bool   prefetched = false;
     mAnchors          = takeOrResolveAndroidGameAnchors(&mainWaitMs, &prefetched);
@@ -1792,6 +1796,28 @@ bool AndroidGameRuntime::initialize() {
 }
 
 void AndroidGameRuntime::shutdown() {
+    // Fence new disables before the final game-thread restore. Once stopping is set, queued
+    // work is discarded and ClientInstance::update no longer services the sync gate.
+    bool restoreThrottle;
+    {
+        std::lock_guard lock(mExportThrottleMutex);
+        mExportThrottleClosing   = true;
+        mExportThrottleRequested = false;
+        restoreThrottle          = mSavedExportThrottling.saved;
+    }
+    if (restoreThrottle) {
+        auto restore = [this] {
+            applyExportThrottling(mClientInstance.load(std::memory_order_acquire));
+            std::lock_guard lock(mExportThrottleMutex);
+            return !mSavedExportThrottling.saved;
+        };
+        if (!runOnGameThreadSync(restore)) {
+            // The client may already have stopped pumping updates. The sync gate has cancelled
+            // or joined its callback, and the throttle lock serializes any last in-flight update.
+            ports::logWarn("AndroidGameRuntime: restoring export throttling during teardown without a client update");
+            if (!restore()) ports::logWarn("AndroidGameRuntime: export throttling restore lost its live client");
+        }
+    }
     mStopping.store(true, std::memory_order_release);
     clearDimensionRuntime(true);
     releaseCapturedItemRegistry();
@@ -1824,6 +1850,7 @@ void AndroidGameRuntime::shutdown() {
     (void)setRenderChunkHooksEnabled(false);
     (void)setFmodNrtHooksEnabled(false);
     (void)setEntityRenderHooksEnabled(false);
+    setExportSubjectProvider({});
     clearEntityVisibility();
     unmountReplayResourcePacks();
     {
@@ -1985,7 +2012,10 @@ void AndroidGameRuntime::shutdown() {
             mFmodSystem.store(nullptr, std::memory_order_release);
             mRenderChunkRebuildCount.store(0u, std::memory_order_release);
             mUpdateGraphicsDepth.store(0, std::memory_order_release);
-            mSavedExportThrottling = SavedExportThrottling{};
+            {
+                std::lock_guard throttleLock(mExportThrottleMutex);
+                mSavedExportThrottling = SavedExportThrottling{};
+            }
             mMcNewFn.store(nullptr, std::memory_order_release);
             mMcDeleteFn.store(nullptr, std::memory_order_release);
             mInjectingPacket.store(nullptr, std::memory_order_release);
@@ -3922,6 +3952,8 @@ void AndroidGameRuntime::enqueueGameTask(std::function<void(void* ci)> fn, bool 
 }
 
 void AndroidGameRuntime::drainGameTasks(void* ci) {
+    // Coalesce cross-thread requests outside the bounded task queue so a restore cannot be evicted.
+    applyExportThrottling(ci);
     std::queue<GameTask> local;
     {
         std::lock_guard lock(mTaskMutex);
@@ -6350,7 +6382,7 @@ bool AndroidGameRuntime::setExportClockHooksEnabled(bool enable) {
     }
 
     std::lock_guard lock(mExportClockMutex);
-    if (mExportClockHooked.load(std::memory_order_acquire)) {
+    if (isExportClockHooksInstalled()) {
         return true;
     }
 
@@ -6514,74 +6546,75 @@ void AndroidGameRuntime::endOfflineReplayTickGrant() {
 }
 
 void AndroidGameRuntime::setExportThrottlingDisabled(bool disable) {
-    enqueueGameTask([this, disable](void* ci) {
-        if (mStopping.load(std::memory_order_acquire) || !isSanePtr(ci)) {
-            return;
+    {
+        std::lock_guard lock(mExportThrottleMutex);
+        if (disable && (mExportThrottleClosing || mStopping.load(std::memory_order_acquire))) return;
+        mExportThrottleRequested = disable;
+    }
+    if (isOnGameThread()) applyExportThrottling(mClientInstance.load(std::memory_order_acquire));
+}
+
+void AndroidGameRuntime::applyExportThrottling(void* ci) {
+    std::lock_guard lock(mExportThrottleMutex);
+    bool const      disable = mExportThrottleRequested;
+    if (disable == mSavedExportThrottling.saved || !isSanePtr(ci)) return;
+    AndroidGameAnchors const& a = mDetourAnchors;
+
+    void* gr = mGameRenderer.load(std::memory_order_acquire);
+    if (!isSanePtr(gr) && a.mgGameRendererOff >= 0) {
+        if (void* const mg = getMinecraftGamePtr(ci, a); isSanePtr(mg)) {
+            gr = readField<void*>(mg, a.mgGameRendererOff);
+            if (isSanePtr(gr)) {
+                mGameRenderer.store(gr, std::memory_order_release);
+            }
         }
-        AndroidGameAnchors const& a = mDetourAnchors;
+    }
 
-        void* gr = mGameRenderer.load(std::memory_order_acquire);
-        if (!isSanePtr(gr) && a.mgGameRendererOff >= 0) {
-            if (void* const mg = getMinecraftGamePtr(ci, a); isSanePtr(mg)) {
-                gr = readField<void*>(mg, a.mgGameRendererOff);
-                if (isSanePtr(gr)) {
-                    mGameRenderer.store(gr, std::memory_order_release);
-                }
-            }
-        }
-
-        if (disable) {
-            if (mSavedExportThrottling.saved) {
-                return;
-            }
-            bool const canCi = isCodePtrInImage(a.ciSetThrottlingVa, a) && a.ciThrottlingEnabledOff >= 0
-                            && a.ciThrottlingTickFreqOff >= 0 && a.ciThrottlingRenderFreqOff >= 0;
-            bool const canGr = isSanePtr(gr) && isCodePtrInImage(a.gameRendererSetLowFreqUIRenderVa, a)
-                            && a.gameRendererLowFreqUIRenderOff >= 0;
-            if (!canCi && !canGr) {
-                return;
-            }
-
-            SavedExportThrottling saved{};
-            saved.saved = true;
-            if (canCi) {
-                saved.ciSaved      = true;
-                saved.ciEnabled    = readField<uint8_t>(ci, a.ciThrottlingEnabledOff);
-                saved.ciTickFreq   = readField<int32_t>(ci, a.ciThrottlingTickFreqOff);
-                saved.ciRenderFreq = readField<float>(ci, a.ciThrottlingRenderFreqOff);
-                reinterpret_cast<CiSetThrottlingFn>(stripTag(a.ciSetThrottlingVa))(ci, false, 0, 0.0f);
-            }
-            if (canGr) {
-                saved.grSaved     = true;
-                saved.grLowFreqUI = readField<uint8_t>(gr, a.gameRendererLowFreqUIRenderOff);
-                reinterpret_cast<GameRendererSetLowFreqUIRenderFn>(stripTag(a.gameRendererSetLowFreqUIRenderVa))(
-                    gr,
-                    false
-                );
-            }
-            mSavedExportThrottling = saved;
+    if (disable) {
+        bool const canCi = isCodePtrInImage(a.ciSetThrottlingVa, a) && a.ciThrottlingEnabledOff >= 0
+                        && a.ciThrottlingTickFreqOff >= 0 && a.ciThrottlingRenderFreqOff >= 0;
+        bool const canGr = isSanePtr(gr) && isCodePtrInImage(a.gameRendererSetLowFreqUIRenderVa, a)
+                        && a.gameRendererLowFreqUIRenderOff >= 0;
+        if (!canCi && !canGr) {
             return;
         }
 
-        if (!mSavedExportThrottling.saved) {
-            return;
+        SavedExportThrottling saved{};
+        saved.saved = true;
+        if (canCi) {
+            saved.ciSaved      = true;
+            saved.ciEnabled    = readField<uint8_t>(ci, a.ciThrottlingEnabledOff);
+            saved.ciTickFreq   = readField<int32_t>(ci, a.ciThrottlingTickFreqOff);
+            saved.ciRenderFreq = readField<float>(ci, a.ciThrottlingRenderFreqOff);
+            reinterpret_cast<CiSetThrottlingFn>(stripTag(a.ciSetThrottlingVa))(ci, false, 0, 0.0f);
         }
-        SavedExportThrottling const saved = std::exchange(mSavedExportThrottling, SavedExportThrottling{});
-        if (saved.ciSaved && isCodePtrInImage(a.ciSetThrottlingVa, a)) {
-            reinterpret_cast<CiSetThrottlingFn>(stripTag(a.ciSetThrottlingVa))(
-                ci,
-                saved.ciEnabled != 0,
-                saved.ciTickFreq,
-                saved.ciRenderFreq
-            );
+        if (canGr) {
+            saved.grSaved     = true;
+            saved.grLowFreqUI = readField<uint8_t>(gr, a.gameRendererLowFreqUIRenderOff);
+            reinterpret_cast<GameRendererSetLowFreqUIRenderFn>(stripTag(a.gameRendererSetLowFreqUIRenderVa))(gr, false);
         }
-        if (saved.grSaved && isSanePtr(gr) && isCodePtrInImage(a.gameRendererSetLowFreqUIRenderVa, a)) {
-            reinterpret_cast<GameRendererSetLowFreqUIRenderFn>(stripTag(a.gameRendererSetLowFreqUIRenderVa))(
-                gr,
-                saved.grLowFreqUI != 0
-            );
-        }
-    });
+        mSavedExportThrottling = saved;
+        return;
+    }
+
+    auto& saved = mSavedExportThrottling;
+    if (saved.ciSaved && isCodePtrInImage(a.ciSetThrottlingVa, a)) {
+        reinterpret_cast<CiSetThrottlingFn>(stripTag(a.ciSetThrottlingVa))(
+            ci,
+            saved.ciEnabled != 0,
+            saved.ciTickFreq,
+            saved.ciRenderFreq
+        );
+        saved.ciSaved = false;
+    }
+    if (saved.grSaved && isSanePtr(gr) && isCodePtrInImage(a.gameRendererSetLowFreqUIRenderVa, a)) {
+        reinterpret_cast<GameRendererSetLowFreqUIRenderFn>(stripTag(a.gameRendererSetLowFreqUIRenderVa))(
+            gr,
+            saved.grLowFreqUI != 0
+        );
+        saved.grSaved = false;
+    }
+    saved.saved = saved.ciSaved || saved.grSaved;
 }
 
 void AndroidGameRuntime::onMcUpdateGraphics(void* mg, void const* ci, void const* timer) {
@@ -7219,6 +7252,54 @@ bool AndroidGameRuntime::isEntityRenderHooksInstalled() const noexcept {
     return mEntityRenderHooked.load(std::memory_order_acquire);
 }
 
+void AndroidGameRuntime::setExportSubjectProvider(std::function<std::optional<int64_t>()> provider) {
+    std::unique_lock lock(mEntityVisibilityMutex);
+    mExportSubjectProvider = std::move(provider);
+    mExportHiddenRuntimeId.store(0, std::memory_order_release);
+    mExportHiddenUniqueId.store(0, std::memory_order_release);
+}
+
+void AndroidGameRuntime::setExportSubjectHidden(bool hidden) {
+    std::function<std::optional<int64_t>()> provider;
+    if (hidden) {
+        std::shared_lock lock(mEntityVisibilityMutex);
+        provider = mExportSubjectProvider;
+    }
+    // Never call into the session under a render lock. A shot may change on consecutive hidden frames.
+    auto const id       = provider ? provider().value_or(0) : 0;
+    bool const recorded = id == core::protocol::kRecordedPlayerUniqueId;
+    {
+        std::unique_lock lock(mEntityVisibilityMutex);
+        if (hidden && (!mExportSubjectProvider || mStopping.load())) return;
+        mExportHiddenRuntimeId.store(
+            recorded ? core::protocol::kRecordedPlayerRuntimeId : 0,
+            std::memory_order_release
+        );
+        mExportHiddenUniqueId.store(id, std::memory_order_release);
+    }
+    if (!id || recorded) return;
+
+    // Session IDs are unique IDs, not runtime IDs. Keep the unique ID usable for the very first
+    // render while a request from the EGL thread is waiting for the next client update.
+    auto resolve = [this, id](void*) {
+        if (mStopping.load() || mExportHiddenUniqueId.load() != id) return;
+        auto* const level = mClientLevel.load(std::memory_order_acquire);
+        if (!isSanePtr(level)) return;
+        auto const& a  = mDetourAnchors;
+        auto const  fn = resolveInstanceVtableFn(level, a.levelFetchEntitySlot, a.levelFetchEntityVa, a);
+        if (!fn) return;
+        using FetchEntity = void* (*)(void*, int64_t, bool);
+        auto* const actor = reinterpret_cast<FetchEntity>(fn)(level, id, false);
+        if (!isSanePtr(actor)) return;
+        auto const runtimeId =
+            probeEnttActorComponent<uint64_t>(stripTag(reinterpret_cast<uintptr_t>(actor)), kRuntimeIdComponentId);
+        std::unique_lock lock(mEntityVisibilityMutex);
+        if (mExportHiddenUniqueId.load() == id) mExportHiddenRuntimeId.store(runtimeId.value_or(0));
+    };
+    if (isOnGameThread()) resolve(nullptr);
+    else enqueueGameTask(std::move(resolve));
+}
+
 void AndroidGameRuntime::setEntityVisibility(core::replay::EntityVisibilityState state) {
     bool const filtersActors = core::replay::filtersAnyActor(state);
     bool const hideParticles = state.hideParticles;
@@ -7263,10 +7344,13 @@ bool AndroidGameRuntime::isSpectatorPlayer(uintptr_t actorAddr) const noexcept {
 }
 
 bool AndroidGameRuntime::isActorFilteredOut(void const* actor) const noexcept {
-    if (!isSanePtr(actor) || !mEntityVisibilityFiltersActors.load(std::memory_order_acquire)) {
+    if (!isSanePtr(actor)) return false;
+    bool const exportHidden = mExportHiddenUniqueId.load(std::memory_order_acquire) != 0;
+    if (!exportHidden && !mEntityVisibilityFiltersActors.load(std::memory_order_acquire)) {
         return false;
     }
-    if (!visuals::isReplayHudContextActive()) {
+    bool const hudActive = visuals::isReplayHudContextActive();
+    if (!exportHidden && !hudActive) {
         return false;
     }
 
@@ -7285,15 +7369,21 @@ bool AndroidGameRuntime::isActorFilteredOut(void const* actor) const noexcept {
         && ((mDetourAnchors.vtableRemotePlayer != 0 && vptr == stripTag(mDetourAnchors.vtableRemotePlayer))
             || (mDetourAnchors.vtablePlayer != 0 && vptr == stripTag(mDetourAnchors.vtablePlayer)));
 
-    std::shared_lock lock(mEntityVisibilityMutex);
-    if (!mEntityVisibilityFiltersActors.load(std::memory_order_acquire)) {
+    std::shared_lock       lock(mEntityVisibilityMutex);
+    std::optional<int64_t> uniqueId;
+    if (auto const id = mExportHiddenUniqueId.load(); id != 0) {
+        auto const runtimeId = mExportHiddenRuntimeId.load();
+        if (runtimeId && probeEnttActorComponent<uint64_t>(actorAddr, kRuntimeIdComponentId) == runtimeId) return true;
+        uniqueId = probeEnttActorComponent<int64_t>(actorAddr, kActorUniqueIdComponentId);
+        if (uniqueId == id) return true;
+    }
+    if (!hudActive || !mEntityVisibilityFiltersActors.load(std::memory_order_acquire)) {
         return false;
     }
     auto const& s = mEntityVisibility;
 
-    std::optional<int64_t> uniqueId;
     if (!s.hiddenUniqueIds.empty()) {
-        uniqueId = probeEnttActorComponent<int64_t>(actorAddr, kActorUniqueIdComponentId);
+        if (!uniqueId) uniqueId = probeEnttActorComponent<int64_t>(actorAddr, kActorUniqueIdComponentId);
         if (core::replay::isEntityFilteredOut(s, false, false, uniqueId, std::nullopt, std::nullopt)) {
             return true;
         }

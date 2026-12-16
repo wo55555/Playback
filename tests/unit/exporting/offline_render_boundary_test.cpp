@@ -2,6 +2,7 @@
 #include "playback/exporting/OfflineRenderClockState.h"
 #include "playback/exporting/OfflineRenderRetryPolicy.h"
 #include "playback/exporting/OfflineRenderTimeState.h"
+#include "playback/exporting/SoftwareOfflineRender.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/models/EditorStateExt.h"
@@ -13,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -75,6 +77,7 @@ public:
     [[nodiscard]] bool openExportCapture(uint32_t capacity, uint32_t downsample, std::optional<uint32_t>) override {
         ++openCalls;
         openDownsample = downsample;
+        if (onOpen) onOpen();
         if (!openResult) return false;
         openCapacity        = capacity;
         captureStatus.state = visuals::FrameTapState::Active;
@@ -102,6 +105,7 @@ public:
     [[nodiscard]] bool                    canCaptureSubmittedScene() const override { return true; }
     void                                  pollFrameCapture() override { ++pollCalls; }
 
+    std::function<void()>               onOpen;
     bool                                openResult{true};
     int                                 openCalls{};
     int                                 closeCalls{};
@@ -140,7 +144,11 @@ struct Harness {
         build(settings, {});
     }
 
-    void build(ExportSettings const& settings, state::editing::model::EditorStateExt const& project) {
+    void build(
+        ExportSettings const&                        settings,
+        state::editing::model::EditorStateExt const& project,
+        SoftwareOfflineRenderSources const*          sources = nullptr
+    ) {
         auto owned                        = std::make_unique<FakeFrameExecutor>();
         executor                          = owned.get();
         executor->executorStatus.uiStable = true;
@@ -154,6 +162,12 @@ struct Harness {
             return OfflineRenderClockPublishResult::Published;
         };
         port.clearClockSample = [this](OfflineRenderClockToken token) { clearedClockIds.push_back(token.id); };
+        if (sources) {
+            auto const software       = makeSoftwareOfflineRenderPlatformPort(*sources);
+            port.publishClockSample   = software.publishClockSample;
+            port.clearClockSample     = software.clearClockSample;
+            port.pushEntityVisibility = software.pushEntityVisibility;
+        }
         port.wasSampleApplied = [](OfflineRenderClockToken) { return true; };
         port.beginTickGate    = [this] {
             ++beginTickGateCalls;
@@ -416,6 +430,115 @@ TEST(OfflineRenderBoundaryTest, FreezeAndTimelapseKeyframesAreSkippedOrApplied) 
     EXPECT_EQ(harness.session.cutSeekCalls, 1);
     EXPECT_EQ(harness.session.lastCutSeekTick, 6);
     EXPECT_FALSE(harness.session.lastCutSeekForced);
+}
+
+struct SubjectHarness {
+    bool                                  hidden{};
+    bool                                  thirdPerson{};
+    std::vector<int>                      revealsAtSeekCount;
+    core::replay::EntityVisibilityState   visibility;
+    ExportSettings                        settings;
+    state::editing::model::EditorStateExt project;
+    Harness                               harness;
+
+    SubjectHarness() {
+        settings.startTick    = 0;
+        settings.endTick      = 40;
+        settings.warmupFrames = 1;
+        project.totalTicks    = 40;
+        state::editing::model::CameraEntity camera;
+        camera.id = "subject-camera";
+        state::editing::model::Clip clip;
+        clip.id      = "subject-clip";
+        clip.inTick  = 0;
+        clip.outTick = 40;
+        camera.clips.push_back(clip);
+        state::editing::model::CameraKeyframe key;
+        key.mode = state::editing::model::CameraKeyframeMode::FirstPerson;
+        camera.keysByTick.emplace(0, key);
+        project.cameras.push_back(std::move(camera));
+        state::editing::ClipOps::ensureDefaultScene(project, "Scene 1", "Clip 1");
+        project.visibility.hideItemDrops = true;
+
+        SoftwareOfflineRenderSources sources;
+        sources.timingMode           = SoftwareOfflineRenderTimingMode::SoftwareCounters;
+        sources.presentedFrameCount  = [] { return uint64_t{0}; };
+        sources.pushEntityVisibility = [this](core::replay::EntityVisibilityState state) {
+            visibility = std::move(state);
+        };
+        sources.setSubjectHidden = [this](bool value) {
+            hidden = value;
+            if (!value) revealsAtSeekCount.push_back(harness.session.cutSeekCalls);
+        };
+        sources.setSubjectThirdPerson = [this](bool value) { thirdPerson = value; };
+        harness.build(settings, project, &sources);
+
+        ExportKeyframePorts ports;
+        ports.session                  = &harness.session;
+        ports.setSubjectHidden         = sources.setSubjectHidden;
+        ports.setSubjectThirdPerson    = sources.setSubjectThirdPerson;
+        ports.sampleRecordedPlayerView = [](visuals::ReplaySampleTime const&) { return keyframe::CameraRenderState{}; };
+        harness.boundary->setKeyframePorts(std::move(ports));
+    }
+
+    void submitFirstPersonFrame() {
+        ASSERT_TRUE(harness.boundary->open(4, settings, project));
+        deliver(harness, makeFrame(0, 0));
+        ASSERT_TRUE(hidden);
+        ASSERT_TRUE(visibility.hideItemDrops);
+        revealsAtSeekCount.clear();
+    }
+};
+
+TEST(OfflineRenderBoundaryTest, CutRevealsSubjectBeforeSeekAndKeepsCameraTimelineAndVisibility) {
+    SubjectHarness subject;
+    subject.submitFirstPersonFrame();
+    auto&      harness  = subject.harness;
+    auto const timeline = keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Export);
+    ASSERT_NE(timeline, nullptr);
+    auto cut                    = makeFrame(1, 15);
+    cut.hardCut                 = true;
+    harness.session.seekPending = true;
+    ASSERT_EQ(harness.boundary->advance(cut), OfflineRenderStepResult::Waiting);
+    EXPECT_EQ(harness.session.cutSeekCalls, 1);
+    EXPECT_EQ(harness.session.lastCutSeekTick, 15);
+    EXPECT_EQ(subject.revealsAtSeekCount, (std::vector<int>{0}));
+    EXPECT_FALSE(subject.hidden);
+    EXPECT_FALSE(subject.thirdPerson);
+    EXPECT_TRUE(subject.visibility.hideItemDrops);
+    EXPECT_EQ(keyframe::currentCameraTimeline(keyframe::CameraTimelineSource::Export), timeline);
+    EXPECT_TRUE(keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Export, {15, 1}).has_value());
+}
+
+TEST(OfflineRenderBoundaryTest, CancelAndCompletionClearOnlyExportSubjectPresentation) {
+    for (bool cancel : {false, true}) {
+        SubjectHarness subject;
+        subject.submitFirstPersonFrame();
+        if (cancel) subject.harness.boundary->cancel();
+        else subject.harness.boundary->close();
+        EXPECT_FALSE(subject.hidden);
+        EXPECT_FALSE(subject.revealsAtSeekCount.empty());
+        EXPECT_TRUE(subject.visibility.hideItemDrops);
+        EXPECT_FALSE(keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Export));
+    }
+}
+
+TEST(OfflineRenderBoundaryTest, FailedOpenReleasesSubjectPresentationAndPreservesUnrelatedVisibility) {
+    SubjectHarness subject;
+    subject.visibility.hideItemDrops = true;
+    subject.harness.capture.onOpen   = [&] {
+        subject.revealsAtSeekCount.clear();
+        subject.hidden      = true;
+        subject.thirdPerson = true;
+    };
+    subject.harness.capture.openResult = false;
+    EXPECT_FALSE(subject.harness.boundary->open(4, subject.settings, subject.project));
+    EXPECT_EQ(subject.harness.capture.openCalls, 1);
+    EXPECT_FALSE(subject.hidden);
+    EXPECT_FALSE(subject.thirdPerson);
+    EXPECT_FALSE(subject.revealsAtSeekCount.empty());
+    EXPECT_TRUE(subject.visibility.hideItemDrops);
+    EXPECT_FALSE(keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Export));
 }
 
 TEST(OfflineRenderBoundaryTest, OpenPublishesExportCameraTimelineAndCloseResetsIt) {

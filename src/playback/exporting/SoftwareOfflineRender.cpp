@@ -16,9 +16,11 @@ namespace playback::exporting {
 
 namespace {
 
-// The Windows gate returns false from begin until its hooks are installed, and Unavailable from a request while the
-// gate is down. A missing counter is the software equivalent of those hooks not being installed.
-[[nodiscard]] bool bound(std::function<uint64_t()> const& counter) { return static_cast<bool>(counter); }
+[[nodiscard]] bool clockReady(SoftwareOfflineRenderSources const& sources) {
+    return sources.presentedFrameCount
+        && (sources.timingMode == SoftwareOfflineRenderTimingMode::SoftwareCounters
+            || (sources.isOfflineRenderClockInstalled && sources.isOfflineRenderClockInstalled()));
+}
 
 } // namespace
 
@@ -46,12 +48,10 @@ public:
         }
     }
 
-    [[nodiscard]] bool clockInstalled() const { return bound(mSources.presentedFrameCount); }
-
     [[nodiscard]] OfflineRenderClockPublishResult
     publish(OfflineRenderClockSample sample, OfflineRenderClockToken& token) {
         token = {};
-        if (!clockInstalled()) return OfflineRenderClockPublishResult::Unavailable;
+        if (!clockReady(mSources)) return OfflineRenderClockPublishResult::Unavailable;
         if (!sample.replayTime.isValid() || !sample.clientTime.isValid()) {
             return OfflineRenderClockPublishResult::InvalidSample;
         }
@@ -137,7 +137,9 @@ public:
             mTickCompletion.reset();
             return true;
         }
-        if (!bound(mSources.clientUpdateCount)) return false;
+        if (mSources.timingMode != SoftwareOfflineRenderTimingMode::SoftwareCounters || !mSources.clientUpdateCount) {
+            return false;
+        }
         std::scoped_lock lock(mMutex);
         if (mTickGateActive) return false;
         mUsingNativeTickGate = false;
@@ -167,14 +169,13 @@ public:
         bool useNative = false;
         {
             std::scoped_lock lock(mMutex);
+            if (!mTickGateActive) return runtime::OfflineReplayTickRequestResult::Unavailable;
             useNative = mUsingNativeTickGate;
         }
         if (useNative) {
             return mSources.requestTick ? mSources.requestTick(token)
                                         : runtime::OfflineReplayTickRequestResult::Unavailable;
         }
-        if (!bound(mSources.clientUpdateCount)) return runtime::OfflineReplayTickRequestResult::Unavailable;
-
         std::scoped_lock lock(mMutex);
         if (!mTickGateActive) return runtime::OfflineReplayTickRequestResult::Unavailable;
         if (mTickPending) return runtime::OfflineReplayTickRequestResult::Busy;
@@ -228,12 +229,10 @@ public:
 
     void onExecutorOpen() {
         if (mSources.beginRenderTime) mSources.beginRenderTime();
-        if (mSources.setExportThrottlingDisabled) mSources.setExportThrottlingDisabled(true);
     }
 
     void onExecutorClose() {
         if (mSources.endRenderTime) mSources.endRenderTime();
-        if (mSources.setExportThrottlingDisabled) mSources.setExportThrottlingDisabled(false);
     }
 
     [[nodiscard]] bool hasRenderSizeHook() const noexcept { return static_cast<bool>(mSources.configureRenderSize); }
@@ -405,7 +404,7 @@ OfflineRenderPlatformPort
 makeSoftwareOfflineRenderPlatformPort(std::shared_ptr<SoftwareOfflineRenderState> const& state) {
     auto const held = state ? state : std::make_shared<SoftwareOfflineRenderState>(SoftwareOfflineRenderSources{});
     OfflineRenderPlatformPort port;
-    port.isClockInstalled   = [held] { return held->clockInstalled(); };
+    port.isClockInstalled   = [held] { return clockReady(held->sources()); };
     port.publishClockSample = [held](OfflineRenderClockSample sample, OfflineRenderClockToken& token) {
         return held->publish(std::move(sample), token);
     };
@@ -435,12 +434,11 @@ makeSoftwareFrameExecutor(std::shared_ptr<SoftwareOfflineRenderState> const& sta
 ExportDriverPlatformPort makeSoftwareExportDriverPlatformPort(SoftwareOfflineRenderSources sources) {
     ExportDriverPlatformPort port;
     port.isIdleDetectionGuardInstalled = [] { return true; };
-    port.hookOfflineRenderClock        = sources.hookOfflineRenderClock ? sources.hookOfflineRenderClock
-                                                                        : std::function<bool(bool)>{[](bool) { return true; }};
-    port.isOfflineRenderClockInstalled =
-        sources.isOfflineRenderClockInstalled
-            ? sources.isOfflineRenderClockInstalled
-            : std::function<bool()>{[sources] { return bound(sources.presentedFrameCount); }};
+    port.hookOfflineRenderClock = [hook = sources.hookOfflineRenderClock, mode = sources.timingMode](bool enable) {
+        return hook ? hook(enable) : mode == SoftwareOfflineRenderTimingMode::SoftwareCounters;
+    };
+    port.isOfflineRenderClockInstalled = [sources] { return clockReady(sources); };
+    port.setExportThrottlingDisabled   = sources.setExportThrottlingDisabled;
     if (sources.takeTickPacing) port.takeOfflineReplayTickPacing = sources.takeTickPacing;
     port.mixExternalAudioForExport = [](CompiledExportPlan const&                             plan,
                                         std::vector<state::editing::model::AudioTrack> const& tracks,

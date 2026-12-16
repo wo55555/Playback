@@ -1,4 +1,4 @@
-﻿#include "ExportKeyframeApplier.h"
+#include "ExportKeyframeApplier.h"
 
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/ports/PlatformHost.h"
@@ -63,10 +63,13 @@ void ExportKeyframeApplier::configure(
     );
 }
 
-void ExportKeyframeApplier::reset() {
+void ExportKeyframeApplier::resetSubjectPresentation() {
     if (mPorts.setSubjectHidden) mPorts.setSubjectHidden(false);
-    // The export left the follow view, so nothing is in third person any more.
     if (mPorts.setSubjectThirdPerson) mPorts.setSubjectThirdPerson(false);
+}
+
+void ExportKeyframeApplier::reset() {
+    resetSubjectPresentation();
     keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Export, mTimeline);
     // Person tracks pinned their subjects; the user's choice comes back.
     if (mTimeline && mPorts.session) mPorts.session->setShotSubject(std::nullopt);

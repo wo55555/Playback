@@ -274,10 +274,8 @@ void AndroidGameRuntimePort::clearEntityVisibility() { AndroidGameRuntime::insta
 
 void AndroidGameRuntimePort::clearReplayParticles() { AndroidGameRuntime::instance().requestClearReplayParticles(); }
 
-void AndroidGameRuntimePort::setExportTimelineActive(bool active) {
-    auto& rt = AndroidGameRuntime::instance();
-    (void)rt.setExportClockHooksEnabled(active);
-    rt.setExportThrottlingDisabled(active);
+void AndroidGameRuntimePort::setExportTimelineActive(bool /*active*/) {
+    // The offline renderer owns native clock hooks and throttling for its entire session.
 }
 
 bool AndroidGameRuntimePort::mountReplayResourcePacks(std::filesystem::path const& replayFile) {

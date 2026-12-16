@@ -31,6 +31,7 @@
 #include "playback/exporting/SoftwareOfflineRender.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/io/ReplayLibrary.h"
+#include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/android/AndroidPlatformHost.h"
 #include "playback/platform/android/audio/AndroidAAudioOutput.h"
@@ -507,6 +508,7 @@ private:
         coordinatorPorts.onFrameAccepted = playback::audio::exportcap::onFrameAccepted;
 
         playback::exporting::SoftwareOfflineRenderSources sources;
+        sources.timingMode           = exporting::SoftwareOfflineRenderTimingMode::NativeRequired;
         sources.clientUpdateCount    = [] { return AndroidGameRuntime::instance().updateTickCount(); };
         sources.presentedFrameCount  = [] { return AndroidEglOverlay::instance().frameCount(); };
         sources.now                  = {};
@@ -534,8 +536,10 @@ private:
         };
         sources.takeTickPacing         = [] { return AndroidGameRuntime::instance().takeOfflineReplayTickPacing(); };
         sources.hookOfflineRenderClock = [](bool enable) {
-            (void)AndroidGameRuntime::instance().setExportClockHooksEnabled(enable);
-            return true;
+            return AndroidGameRuntime::instance().setExportClockHooksEnabled(enable);
+        };
+        sources.isOfflineRenderClockInstalled = [] {
+            return AndroidGameRuntime::instance().isExportClockHooksInstalled();
         };
         sources.beginRenderTime = [] { AndroidGameRuntime::instance().beginOfflineRenderTime(); };
         sources.advanceRenderTime =
@@ -547,6 +551,7 @@ private:
         sources.setExportThrottlingDisabled = [](bool disable) {
             AndroidGameRuntime::instance().setExportThrottlingDisabled(disable);
         };
+        sources.setSubjectHidden = [](bool hidden) { AndroidGameRuntime::instance().setExportSubjectHidden(hidden); };
         sources.setSubjectThirdPerson = [](bool thirdPerson) {
             AndroidGameRuntime::instance().setThirdPerson(thirdPerson);
         };
@@ -575,6 +580,9 @@ private:
                                                       mReplaySession.get()](visuals::ReplaySampleTime const& time) {
             return session->sampleRecordedPlayerView(time);
         };
+        keyframePorts.setSubjectHidden = [](bool hidden) {
+            AndroidGameRuntime::instance().setExportSubjectHidden(hidden);
+        };
         keyframePorts.setSubjectThirdPerson = [](bool thirdPerson) {
             AndroidGameRuntime::instance().setThirdPerson(thirdPerson);
         };
@@ -593,6 +601,19 @@ private:
 
         std::weak_ptr<std::atomic<bool>> const          weakAlive   = mAlive;
         std::weak_ptr<core::replay::ReplayEngine> const weakSession = mReplaySession;
+        AndroidGameRuntime::instance().setExportSubjectProvider([weakSession]() -> std::optional<int64_t> {
+            auto const session = weakSession.lock();
+            if (!session || !session->isActive()) return std::nullopt;
+            // The published export sample can precede the next observer snapshot by a frame.
+            auto const context = keyframe::currentCameraTimelineRenderContext();
+            if (context && context->source == keyframe::CameraTimelineSource::Export && context->sample
+                && context->sample->subject) {
+                return session->resolveReplaySubjectRawId(*context->sample->subject);
+            }
+            auto const view = session->observerRenderSnapshot();
+            if (view.followViewActive && view.effectiveSubjectId) return view.effectiveSubjectId;
+            return session->resolveReplaySubjectRawId(session->userReplaySubjectChoice());
+        });
         AndroidGameRuntime::instance().setAppliedReplayTickProvider([this, weakAlive, weakSession]() -> int {
             auto const alive = weakAlive.lock();
             if (!alive || !alive->load(std::memory_order_acquire) || !mEnabled.load(std::memory_order_acquire)) {
@@ -916,6 +937,7 @@ public:
         AndroidGameRuntime::instance().setMemorySoundRecordCallback({});
         AndroidGameRuntime::instance().setWorldExitCallback({});
         AndroidGameRuntime::instance().setWorldEntitiesProvider({});
+        AndroidGameRuntime::instance().setExportSubjectProvider({});
         AndroidGameRuntime::instance().setAppliedReplayTickProvider({});
         AndroidGameRuntime::instance().setNativeUiCallbacks({});
         AndroidGameRuntime::instance().setRecordingPacketsActive(false);
