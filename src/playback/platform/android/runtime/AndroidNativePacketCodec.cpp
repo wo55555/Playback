@@ -2,7 +2,9 @@
 
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
+#include "playback/platform/android/runtime/AndroidNativePacketRemap.h"
 
 #include <cmath>
 #include <cstring>
@@ -260,23 +262,11 @@ std::optional<std::string> AndroidNativePacketCodec::remapLocalPlayerPacket(
     ports::LocalPlayerRemapSpec const& spec,
     std::optional<uint32_t>
 ) const try {
-    if (packetId != core::protocol::PacketIds::PlayerList || (!spec.sourceUniqueId && !spec.sourceUuid)) return {};
+    if (!core::recording::canRemapLocalPlayerPacket(packetId, spec)) return {};
+    if (!detail::hasCoreRemapLayout(packetId, Runtime::instance().anchors().packets)) return {};
     ScopedNativePacket p(packetId, payload);
-    auto& a = p.a;
-    auto list = readVecBounds(p, a.playerListEntriesVecOff, a.playerListEntryStride);
-    bool               matched = false;
-    for (size_t i = 0; i < list.count; ++i) {
-        auto e = list[i];
-        bool const remove  = isRemove(p, e);
-        auto const uuidOff = remove ? a.playerListRemoveUuidOff : a.playerListAddUuidOff;
-        bool const matchId =
-            !remove && spec.sourceUniqueId && e.get<int64_t>(a.playerListAddUniqueIdOff) == *spec.sourceUniqueId;
-        if (!matchId && (!spec.sourceUuid || e.get<Uuid>(uuidOff) != *spec.sourceUuid)) continue;
-        if (!remove) e.put(a.playerListAddUniqueIdOff, spec.targetUniqueId);
-        e.put(uuidOff, spec.targetUuid);
-        matched = true;
-    }
-    if (!matched) return {};
+    auto               freeFn = reinterpret_cast<McFreeFn>(p.rt.mcDeleteFn());
+    if (!remapCoreNativePacketInPlace(packetId, p.base, p.a, spec, freeFn)) return {};
     auto result = p.write();
     if (result.empty()) return {};
     return result;
@@ -285,9 +275,16 @@ std::optional<std::string> AndroidNativePacketCodec::remapLocalPlayerPacket(
 }
 
 std::optional<std::string>
-AndroidNativePacketCodec::setPlayerSkinTrusted(std::string_view, bool, std::optional<uint32_t>) const {
-    // M4.2 adds the PlayerSkin anchors.
-    return std::nullopt;
+AndroidNativePacketCodec::setPlayerSkinTrusted(std::string_view payload, bool trusted, std::optional<uint32_t>) const
+    try {
+    if (!Runtime::instance().anchors().packets.hasPlayerSkinPacketLayout()) return {};
+    ScopedNativePacket p(core::protocol::PacketIds::PlayerSkin, payload);
+    if (!setPlayerSkinTrustedInPlace(p.base, p.a, trusted)) return {};
+    auto result = p.write();
+    if (result.empty()) return {};
+    return result;
+} catch (...) {
+    return {};
 }
 
 std::string AndroidNativePacketCodec::encodeMovePlayer(ports::MovePlayerSpec const& s) const try {

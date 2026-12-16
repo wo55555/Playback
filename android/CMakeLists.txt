@@ -546,6 +546,7 @@ set(PLAYBACK_ANDROID_MOD_SOURCES
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameRuntime.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidGameRuntimePort.cpp"
     "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidNativePacketCodec.cpp"
+    "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidNativePacketRemap.cpp"
     "${PLAYBACK_ROOT}/src/playback/utils/ShellUtils.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/EditorController.cpp"
     "${PLAYBACK_ROOT}/src/playback/state/EditorLayoutStore.cpp"
@@ -749,6 +750,8 @@ if(PLAYBACK_BUILD_TESTS)
         "${PLAYBACK_ROOT}/tests/testing/FakePacketCodec.cpp"
         "${PLAYBACK_ROOT}/tests/testing/playback_archive_writer.cpp"
         ${PLAYBACK_UNIT_TEST_SOURCES}
+        "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidNativePacketRemap.cpp"
+        "${PLAYBACK_ROOT}/tests/platform/android/android_native_packet_remap_test.cpp"
         "${PLAYBACK_ROOT}/tests/platform/android/entity_component_probe_test.cpp"
         "${PLAYBACK_ROOT}/tests/platform/android/local_dimension_read_latch_test.cpp"
         "${PLAYBACK_ROOT}/tests/platform/android/android_game_anchors_weather_test.cpp"

@@ -4309,10 +4309,13 @@ void extractTimerAdvanceTimeOffsets(RuntimeImage const& img, AndroidGameAnchors&
     }
 }
 
+// clang-format off
 #include "playback/platform/android/runtime/AndroidPacketAnchorsChunkMove.inl"
 #include "playback/platform/android/runtime/AndroidPacketAnchorsPlayerGame.inl"
 #include "playback/platform/android/runtime/AndroidPacketAnchorsEnvActor.inl"
 #include "playback/platform/android/runtime/AndroidPacketAnchorsUiContainer.inl"
+#include "playback/platform/android/runtime/AndroidPacketAnchorsRemapCore.inl"
+// clang-format on
 
 // Body is in the anonymous namespace reopened after the field table below. Declaring it here,
 // in this same namespace, makes the call bind to that body instead of an undefined external symbol.
@@ -11007,6 +11010,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     resolvePhase1PlayerGamePacketAnchors(img, out);
     resolvePhase2EnvActorPacketAnchors(img, out);
     resolvePhase2UiContainerPacketAnchors(img, out);
+    resolveRemapCorePacketAnchors(img, out);
 
     out.majorLine = detectMajorLine(out);
 

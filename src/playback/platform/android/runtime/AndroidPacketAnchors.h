@@ -4,6 +4,7 @@
 // Every int32_t offset defaults to -1 (unresolved). A phase is usable only when its
 // hasPhase*PacketLayouts() predicate is true. This header does not read process memory.
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -194,6 +195,100 @@ struct AndroidPacketAnchors {
     int32_t updateEquipContainerTypeOff = -1;
     int32_t updateEquipSizeOff          = -1;
     int32_t updateEquipEntityIdOff      = -1;
+
+    // Remap core. Vector members are packet-relative, element members are entry-relative.
+    int32_t addPlayerLinksVecOff             = -1;
+    int32_t addPlayerPlatformOnlineIdOff     = -1;
+    int32_t addPlayerDeviceIdOff             = -1;
+    int32_t addActorLinksVecOff              = -1;
+    int32_t actorLinkStride                  = -1;
+    int32_t actorLinkAOff                    = -1;
+    int32_t actorLinkBOff                    = -1;
+    int32_t setActorLinkOff                  = -1;
+    int32_t playerListAddXuidOff             = -1;
+    int32_t playerListAddPlatformOnlineIdOff = -1;
+    int32_t playerSkinUuidOff                = -1;
+    int32_t playerSkinRefOff                 = -1;
+    // Relative to the referenced SerializedSkinImpl.
+    int32_t serializedSkinTrustedOff     = -1;
+    int32_t serializedSkinPrimaryUserOff = -1;
+
+    bool    setScoreIsVariantLayout  = false;
+    int32_t setScoreTypeOff          = -1;
+    int32_t setScoreEntriesVecOff    = -1;
+    int32_t setScoreEntryStride      = -1;
+    int32_t setScoreIdentityTypeOff  = -1;
+    int32_t setScorePlayerIdOff      = -1;
+    int32_t setScoreEntityIdOff      = -1;
+    int32_t setScoreVariantTagOff    = -1;
+    int32_t setScoreVariantPlayerTag = -1;
+    int32_t setScoreVariantEntityTag = -1;
+
+    int32_t setScoreboardIdentityTypeOff             = -1;
+    int32_t setScoreboardIdentityEntriesVecOff       = -1;
+    int32_t setScoreboardIdentityEntryStride         = -1;
+    int32_t setScoreboardIdentityPlayerIdOff         = -1;
+    bool    setScoreboardIdentityHasOptionalPlayerId = false;
+    int32_t setScoreboardIdentityPlayerIdHasValOff   = -1;
+
+    [[nodiscard]] bool hasActorLinkLayout() const noexcept {
+        return actorLinkAOff >= 0 && actorLinkBOff > actorLinkAOff && actorLinkStride >= 8
+            && actorLinkStride - 8 >= actorLinkBOff;
+    }
+    [[nodiscard]] bool hasAddPlayerRemapLayout() const noexcept {
+        return hasAddPlayerPacketLayout() && hasActorLinkLayout()
+            && allResolved(addPlayerLinksVecOff, addPlayerPlatformOnlineIdOff, addPlayerDeviceIdOff);
+    }
+    [[nodiscard]] bool hasAddActorRemapLayout() const noexcept {
+        return hasAddActorPacketLayout() && hasActorLinkLayout() && addActorLinksVecOff >= 0;
+    }
+    [[nodiscard]] bool hasSetActorLinkPacketLayout() const noexcept {
+        return hasActorLinkLayout() && setActorLinkOff >= 0;
+    }
+    [[nodiscard]] bool hasPlayerListRemapLayout() const noexcept {
+        return hasPlayerListPacketLayout() && allResolved(playerListAddXuidOff, playerListAddPlatformOnlineIdOff);
+    }
+    [[nodiscard]] bool hasPlayerSkinPacketLayout() const noexcept {
+        return allResolved(playerSkinUuidOff, playerSkinRefOff, serializedSkinTrustedOff, serializedSkinPrimaryUserOff);
+    }
+    [[nodiscard]] bool hasSetScorePacketLayout() const noexcept {
+        if (!allResolved(setScoreEntriesVecOff, setScorePlayerIdOff, setScoreEntityIdOff) || setScoreEntryStride < 8
+            || std::max(setScorePlayerIdOff, setScoreEntityIdOff) > setScoreEntryStride - 8)
+            return false;
+        if (!setScoreIsVariantLayout) return allResolved(setScoreTypeOff, setScoreIdentityTypeOff);
+        return allResolved(setScoreVariantTagOff, setScoreVariantPlayerTag, setScoreVariantEntityTag)
+            && setScoreVariantPlayerTag != setScoreVariantEntityTag && setScoreVariantTagOff <= setScoreEntryStride - 4;
+    }
+    [[nodiscard]] bool hasSetScoreboardIdentityPacketLayout() const noexcept {
+        return allResolved(
+                   setScoreboardIdentityTypeOff,
+                   setScoreboardIdentityEntriesVecOff,
+                   setScoreboardIdentityPlayerIdOff
+               )
+            && setScoreboardIdentityEntryStride >= 8
+            && setScoreboardIdentityPlayerIdOff <= setScoreboardIdentityEntryStride - 8
+            && (!setScoreboardIdentityHasOptionalPlayerId
+                || (setScoreboardIdentityPlayerIdHasValOff >= 0
+                    && setScoreboardIdentityPlayerIdHasValOff < setScoreboardIdentityEntryStride));
+    }
+    [[nodiscard]] bool hasRemapCorePacketLayouts() const noexcept {
+        return hasAddPlayerRemapLayout() && hasAddActorRemapLayout() && hasRemoveActorPacketLayout()
+            && hasPlayerActionPacketLayout() && hasSetActorLinkPacketLayout() && hasPlayerListRemapLayout()
+            && hasPlayerSkinPacketLayout() && hasSetScorePacketLayout() && hasSetScoreboardIdentityPacketLayout();
+    }
+    [[nodiscard]] std::vector<std::string_view> missingRemapCoreGroups() const {
+        std::vector<std::string_view> missing;
+        if (!hasAddPlayerRemapLayout()) missing.emplace_back("AddPlayerPacket");
+        if (!hasAddActorRemapLayout()) missing.emplace_back("AddActorPacket");
+        if (!hasRemoveActorPacketLayout()) missing.emplace_back("RemoveActorPacket");
+        if (!hasPlayerActionPacketLayout()) missing.emplace_back("PlayerActionPacket");
+        if (!hasSetActorLinkPacketLayout()) missing.emplace_back("SetActorLinkPacket");
+        if (!hasPlayerListRemapLayout()) missing.emplace_back("PlayerListPacket");
+        if (!hasPlayerSkinPacketLayout()) missing.emplace_back("PlayerSkinPacket");
+        if (!hasSetScorePacketLayout()) missing.emplace_back("SetScorePacket");
+        if (!hasSetScoreboardIdentityPacketLayout()) missing.emplace_back("SetScoreboardIdentityPacket");
+        return missing;
+    }
 
     // Cereal requires the four engaged offsets. Legacy ignores them.
     [[nodiscard]] inline bool hasSubChunkPacketLayout() const noexcept {

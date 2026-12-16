@@ -750,6 +750,7 @@ target("playback")
     end)
 
 local playback_unit_test_files = {
+    "tests/platform/android/android_native_packet_remap_test.cpp",
     "tests/unit/audio/av_audio_decoder_test.cpp",
     "tests/unit/audio/preview_audio_test.cpp",
     "tests/unit/audio/wav_decode_test.cpp",
@@ -849,7 +850,12 @@ target("playback_unit_tests")
     add_deps("playback_core")
     add_packages("snappy", "libzip", "stduuid", "xxhash")
     add_includedirs("include", "src", "tests")
-    add_files("tests/testing/test_main.cpp", "tests/testing/FakePacketCodec.cpp", "tests/testing/playback_archive_writer.cpp")
+    add_files(
+        "tests/testing/test_main.cpp",
+        "tests/testing/FakePacketCodec.cpp",
+        "tests/testing/playback_archive_writer.cpp",
+        "src/playback/platform/android/runtime/AndroidNativePacketRemap.cpp"
+    )
     add_files(table.unpack(playback_unit_test_files))
     on_load(function (target)
         import("core.base.json")
