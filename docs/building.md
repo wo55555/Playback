@@ -20,7 +20,7 @@ Playback uses a **single-branch unified build matrix** defined in [`targets/matr
 | --- | --- | --- | --- | --- |
 | `win-x64-26.10` | `26.10.*` | `client_mc26_10` | `msvc` | `Playback-mc26.10-windows-x64.zip` |
 | `win-x64-26.20` | `26.20.*` | `client_mc26_20` | `clang-cl` | `Playback-mc26.20-windows-x64.zip` |
-| `win-x64-26.40` | `26.40.*` (`>=26.40.5 <26.50.0`) | `client_mc26_40` | `clang-cl` | `Playback-mc26.40-windows-x64.zip` |
+| `win-x64-26.40` | `26.40.*` (`>=26.40.5 <26.41.0`) | `client_mc26_40` | `clang-cl` | `Playback-mc26.40-windows-x64.zip` |
 | `win-x64-26.50` | `26.51.*` | `client_mc26_50` | `clang-cl` | `Playback-mc26.50-windows-x64.zip` |
 | `win-x64-26.60` | `26.60.*` (`>=26.60.12 <26.61.0` for `1.26.60.5`) | `client_mc26_60` | `clang-cl` | `Playback-mc26.60-windows-x64.zip` |
 
@@ -36,6 +36,8 @@ xmake build editor-unit-tests && xmake run editor-unit-tests
 xmake
 python3 scripts/check_arch.py
 ```
+
+Xmake stages all packaged output under `<builddir>/bin/`, leaving the source tree's `bin/` untouched. All `bin/` paths below are relative to the build directory selected with `xmake f -o <builddir>`.
 
 The packaged mod is written to `bin/playback/`. Native translations are copied to `bin/playback/lang/`, the icon font is copied to `bin/playback/fonts/`, and the lightweight main-menu button pack is installed under `bin/playback/resource_packs/playback-ui/`. The same button pack is generated as `bin/playback-ui.mcpack` for standalone manual import; it does not contain the replay browser, which is rendered natively.
 

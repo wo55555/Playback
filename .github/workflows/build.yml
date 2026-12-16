@@ -227,7 +227,7 @@ jobs:
         with:
           name: ${{ github.event.repository.name }}-${{ github.sha }}-${{ matrix.target.id }}
           path: |
-            bin/
+            build/bin/
 
   build-android:
     needs:

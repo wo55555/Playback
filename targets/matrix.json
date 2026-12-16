@@ -1,6 +1,7 @@
 {
   "version": "0.4.4",
   "default_pr_target": "win-x64-26.20",
+  "default_android_target": "android-arm64-26.60",
   "targets": [
     {
       "id": "win-x64-26.10",
@@ -44,9 +45,9 @@
       "mc_version": "26.40",
       "mc_code": 2640,
       "packaging": "levilamina",
-      "levilamina": "26.40.*",
+      "levilamina": ">=26.40.5 <26.41.0",
       "tooth_label": "client_mc26_40",
-      "tooth_ll_dep": "26.40.*",
+      "tooth_ll_dep": ">=26.40.5 <26.41.0",
       "asset_name": "Playback-mc26.40-windows-x64.zip",
       "toolchain": "clang-cl",
       "ci_runner": "windows-2025",
@@ -81,9 +82,9 @@
       "mc_version": "26.60",
       "mc_code": 2660,
       "packaging": "levilamina",
-      "levilamina": "26.60.*",
+      "levilamina": ">=26.60.12 <26.61.0",
       "tooth_label": "client_mc26_60",
-      "tooth_ll_dep": "26.60.*",
+      "tooth_ll_dep": ">=26.60.12 <26.61.0",
       "asset_name": "Playback-mc26.60-windows-x64.zip",
       "toolchain": "clang-cl",
       "ci_runner": "windows-2025",

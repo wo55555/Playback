@@ -77,9 +77,19 @@ local function resolve_active_target(io, os, path, json, config)
     local matrix, targets_by_id, active_targets = load_matrix(io, os, path, json)
     local selected_id = config.get("target_id")
     if not selected_id or selected_id == "" then
+        local android = config.get("plat") == "android"
         local mc_shorthand = config.get("mc")
         if mc_shorthand and mc_shorthand ~= "" then
-            selected_id = "win-x64-" .. mc_shorthand
+            selected_id = (android and "android-arm64-" or "win-x64-") .. mc_shorthand
+        elseif android then
+            selected_id = matrix.default_android_target
+            if not selected_id or selected_id == "" then
+                for _, entry in ipairs(matrix.targets) do
+                    if entry.os == "android" then
+                        selected_id = entry.id
+                    end
+                end
+            end
         else
             selected_id = matrix.default_pr_target
         end
@@ -277,6 +287,9 @@ option("mc")
 option_end()
 
 local function resolve_mod_version(os, playback_version, active_target)
+    if active_target.packaging == "preloader-universal" then
+        return playback_version
+    end
     local version_override = os.getenv("PLAYBACK_VERSION")
     local raw = (version_override and version_override:match("%S")) and version_override or playback_version
     raw = raw:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^v", "")
@@ -303,34 +316,29 @@ option("playback_target")
         config.set("_pb_target_id", entry.id, {force = true})
         config.set("_pb_os", entry.os, {force = true})
         config.set("_pb_arch", entry.arch, {force = true})
-        config.set("_pb_levilamina", entry.levilamina, {force = true})
+        config.set("_pb_levilamina", entry.levilamina or "", {force = true})
         config.set("_pb_toolchain", entry.toolchain, {force = true})
         config.set("_pb_mod_version", resolve_mod_version(os, matrix.version, entry), {force = true})
     end)
 option_end()
 
-local pb_os         = get_config("_pb_os")
+local pb_os         = get_config("plat") or get_config("_pb_os")
 local pb_levilamina = get_config("_pb_levilamina")
 local pb_toolchain  = get_config("_pb_toolchain")
 
-if pb_levilamina and pb_levilamina ~= "" then
+if pb_os == "windows" and pb_levilamina and pb_levilamina ~= "" then
     add_requires("levilamina " .. pb_levilamina, {configs = {target_type = get_config("target_type")}})
     add_requires("levibuildscript")
+end
 
-    add_requires("stduuid")
-    add_requires("xxhash")
-    add_requires("libzip")
-    add_requires("stb 2025.03.14")
-    add_requires("snappy")
-    if pb_os == "android" then
-        add_requires("imgui v1.92.7", {configs = {opengl3 = true}})
-    else
-        add_requires("imgui v1.92.7", {configs = {dx11 = true, dx12 = true}})
-    end
-    -- Android links static FFmpeg via android/CMakeLists.txt rather than the Win64 playback-ffmpeg DLL bundle.
-    if pb_os == "windows" then
-        add_requires("playback-ffmpeg 8.1.2")
-    end
+add_requires("stduuid", "xxhash", "libzip", "snappy")
+add_requires("stb 2025.03.14")
+if pb_os == "android" then
+    add_requires("nlohmann_json", "glm")
+    add_requires("imgui v1.92.7", {configs = {opengl3 = true, freetype = true}})
+elseif pb_os == "windows" then
+    add_requires("imgui v1.92.7", {configs = {dx11 = true, dx12 = true}})
+    add_requires("playback-ffmpeg 8.1.2")
 end
 
 if is_plat("windows") and not has_config("vs_runtime") then
@@ -404,8 +412,8 @@ local function apply_common_target_flags()
         elseif pb_toolchain == "msvc" then
             set_toolchains("msvc")
         end
-    elseif is_plat("android") then
-        add_defines("PLAYBACK_PLATFORM_ANDROID=1", "PLAYBACK_ANDROID_PRELOADER=1")
+    elseif pb_os == "android" then
+        add_defines("PLAYBACK_PLATFORM_ANDROID=1", "PLAYBACK_ANDROID_PRELOADER=1", "IMGUI_IMPL_OPENGL_ES3")
         add_cxflags("-Wall", "-Wextra", "-Wno-unused-parameter", "-fPIC")
     end
 end
@@ -431,6 +439,34 @@ local function add_core_header_deps(target, project)
             end
         end
     end
+end
+
+local function add_android_ffmpeg(target, os, path, config)
+    local prefix = os.getenv("PLAYBACK_ANDROID_FFMPEG_DIR")
+    if not prefix or prefix == "" then
+        prefix = path.join(config.builddir(), "ffmpeg-arm64")
+    end
+    prefix = path.absolute(prefix)
+    local function require_file(file)
+        if not os.isfile(file) then
+            os.raise("Missing " .. file .. "; set PLAYBACK_ANDROID_FFMPEG_DIR to the Android ARM64 FFmpeg prefix built by scripts/build_ffmpeg_android")
+        end
+    end
+    local include = path.join(prefix, "include")
+    require_file(path.join(include, "libavcodec", "avcodec.h"))
+    target:add("sysincludedirs", include, {public = true})
+    for _, name in ipairs({"avformat", "avcodec", "swscale", "swresample", "avutil", "x264"}) do
+        local archive = path.join(prefix, "lib", "lib" .. name .. ".a")
+        require_file(archive)
+        target:add("links", archive, {public = true})
+    end
+    for _, name in ipairs({"vpx", "fdk-aac", "opus"}) do
+        local archive = path.join(prefix, "lib", "lib" .. name .. ".a")
+        if os.isfile(archive) then
+            target:add("links", archive, {public = true})
+        end
+    end
+    target:add("syslinks", "z", "m", "android", "mediandk", "dl", "log", {public = true})
 end
 
 local function find_ffmpeg_dlls(os, path, project)
@@ -470,6 +506,8 @@ target("playback_core")
     add_packages("stb")
     if is_plat("windows") then
         add_packages("playback-ffmpeg", {public = true})
+    elseif pb_os == "android" then
+        add_packages("nlohmann_json", "glm", {public = true})
     end
     add_includedirs("include", "src", {public = true})
     on_load(function (target)
@@ -480,7 +518,11 @@ target("playback_core")
         local sources = load_sources(os, path, json)
         add_source_list(target, sources.core)
         apply_matrix_defines(target, active_target)
-        add_core_header_deps(target, project)
+        if active_target.os == "android" then
+            add_android_ffmpeg(target, os, path, config)
+        else
+            add_core_header_deps(target, project)
+        end
     end)
 
 target("playback_ui")
@@ -499,24 +541,24 @@ target("playback_ui")
     end)
 
 target("playback")
-    add_rules("@levibuildscript/linkrule")
-    add_rules("@levibuildscript/modpacker", {
-        modVersion = get_config("_pb_mod_version") or ""
-    })
     add_deps("playback_core")
     add_deps("playback_ui")
     apply_common_target_flags()
-    add_packages("levilamina")
     add_packages("stduuid")
     add_packages("xxhash")
     add_packages("libzip")
     add_packages("stb")
     add_packages("imgui")
     add_packages("snappy")
-    if is_plat("windows") then
+    if pb_os == "windows" then
+        add_rules("@levibuildscript/linkrule")
+        add_packages("levilamina")
         add_syslinks("d3d11", "d3d12", "dxgi", "dcomp", "d3dcompiler", "ole32", "shell32", "gdi32", "winmm", "delayimp")
-    elseif is_plat("android") then
-        add_syslinks("log", "android", "EGL", "GLESv3", "mediandk", "aaudio")
+    elseif pb_os == "android" then
+        set_basename("playback_android")
+        add_syslinks("EGL", "GLESv3", "aaudio", "log", "android")
+        add_cxxflags("-fvisibility=hidden", "-fvisibility-inlines-hidden")
+        add_shflags("-Wl,-z,max-page-size=16384", "-Wl,-z,common-page-size=16384", "-Wl,--exclude-libs,ALL", {force = true})
     end
     set_kind("shared")
     if is_mode("debug") then
@@ -534,6 +576,12 @@ target("playback")
         add_source_list(target, sources.mod.shared)
         if active_target.os == "android" then
             add_source_list(target, sources.mod.android)
+            local preloader = os.getenv("PLAYBACK_ANDROID_PRELOADER_DIR")
+            if preloader and preloader ~= "" then
+                target:add("includedirs", path.join(preloader, "include"))
+                target:add("linkdirs", path.join(preloader, "lib"))
+                target:add("links", "preloader")
+            end
         elseif active_target.os == "windows" then
             add_source_list(target, sources.mod.windows)
         else
@@ -556,48 +604,68 @@ target("playback")
         import("core.project.config")
         import("core.project.project")
 
-        local _, active_target = resolve_active_target(io, os, path, json, config)
-
-        local output_dir = path.join(os.projectdir(), "bin", target:name())
+        local matrix, active_target = resolve_active_target(io, os, path, json, config)
+        local bindir = path.join(path.absolute(config.builddir()), "bin")
+        local output_dir = path.join(bindir, target:name())
+        if active_target.os == "android" then
+            output_dir = path.join(bindir, "android-stage", "Playback")
+        end
+        if os.isdir(output_dir) then
+            os.rm(output_dir)
+        end
         os.mkdir(output_dir)
-        os.cp(path.join(os.projectdir(), "LICENSE"), output_dir)
-        os.cp(path.join(os.projectdir(), "THIRD_PARTY_NOTICES.md"), output_dir)
+        local root = os.projectdir()
+        os.cp(path.join(root, "LICENSE"), output_dir)
+        os.cp(path.join(root, "THIRD_PARTY_NOTICES.md"), output_dir)
+        os.cp(path.join(root, "licenses"), path.join(output_dir, "licenses"))
+        os.cp(path.join(root, "src", "lang"), path.join(output_dir, "lang"))
+        assert(os.isfile(path.join(root, "assets", "fonts", "lucide.ttf")), "icon font asset was not found")
+        os.cp(path.join(root, "assets", "fonts"), path.join(output_dir, "fonts"))
 
-        local license_source = path.join(os.projectdir(), "licenses")
-        local license_dir = path.join(output_dir, "licenses")
-        os.tryrm(license_dir)
-        os.cp(license_source, license_dir)
-
-        local lang_source = path.join(os.projectdir(), "src", "lang")
-        local lang_dir = path.join(output_dir, "lang")
-        os.tryrm(lang_dir)
-        os.cp(lang_source, lang_dir)
-
-        local font_source = path.join(os.projectdir(), "assets", "fonts", "lucide.ttf")
-        local font_dir    = path.join(output_dir, "fonts")
-        assert(os.isfile(font_source), "icon font asset was not found")
-        os.tryrm(font_dir)
-        os.mkdir(font_dir)
-        os.cp(font_source, font_dir)
+        local resource_dir = path.join(root, "resources")
+        assert(os.isfile(path.join(resource_dir, "manifest.json")), "resource pack manifest.json was not found")
+        assert(os.isfile(path.join(resource_dir, "ui", "start_screen.json")), "main-menu button resource was not found")
+        if active_target.os == "android" then
+            local manifest = path.join(root, "android", "manifest.json")
+            local metadata = json.loadfile(manifest)
+            if not metadata or metadata.version ~= matrix.version then
+                os.raise("android/manifest.json version must match targets/matrix.json version " .. matrix.version)
+            end
+            os.cp(manifest, output_dir)
+            os.cp(target:targetfile(), path.join(output_dir, "libplayback_android.so"))
+            os.cp(resource_dir, path.join(output_dir, "resources", "minecraft_resource_packs", "playback-ui"))
+            local levipack = path.join(bindir, active_target.asset_name)
+            local zip = levipack .. ".zip"
+            os.tryrm(zip)
+            archive.archive(zip, "Playback", {curdir = path.directory(output_dir), recurse = true})
+            os.tryrm(levipack)
+            os.mv(zip, levipack)
+            cprint("${bright green}[Playback]: ${reset}Android package generated to " .. levipack)
+            return
+        end
 
         if active_target.os == "windows" then
-            os.tryrm(path.join(output_dir, "tools", "ffmpeg.exe"))
+            local binary = target:targetfile()
+            os.cp(binary, output_dir)
+            local pdb = path.join(path.directory(binary), path.basename(binary) .. ".pdb")
+            if os.isfile(pdb) then
+                os.cp(pdb, output_dir)
+            end
+            local template = io.readfile(path.join(root, "manifest.json"))
+            local manifest = template:gsub("%${(%w+)}", {
+                modName = target:name(),
+                modFile = path.filename(binary),
+                modVersion = resolve_mod_version(os, matrix.version, active_target),
+                modPlatform = config.get("target_type") or "client"
+            })
+            io.writefile(path.join(output_dir, "manifest.json"), manifest)
             for _, dll in ipairs(find_ffmpeg_dlls(os, path, project)) do
                 os.cp(dll, path.join(output_dir, path.filename(dll)))
             end
-        end
 
-        local resource_dir = path.join(os.projectdir(), "resources")
-        if os.isdir(resource_dir) then
             local installed_pack = path.join(output_dir, "resource_packs", target:name() .. "-ui")
-            local mcpack         = path.join(os.projectdir(), "bin", target:name() .. "-ui.mcpack")
+            local mcpack         = path.join(bindir, target:name() .. "-ui.mcpack")
             local mcpack_zip     = mcpack .. ".zip"
-            assert(os.isfile(path.join(resource_dir, "manifest.json")), "resource pack manifest.json was not found")
-            assert(
-                os.isfile(path.join(resource_dir, "ui", "start_screen.json")),
-                "main-menu button resource was not found"
-            )
-            os.tryrm(installed_pack)
             os.cp(resource_dir, installed_pack)
             os.tryrm(mcpack)
             os.tryrm(mcpack_zip)
@@ -608,9 +676,7 @@ target("playback")
             os.mv(mcpack_zip, mcpack)
             cprint("${bright green}[Playback]: ${reset}Main-menu button resource pack installed to " .. installed_pack)
             cprint("${bright green}[Playback]: ${reset}Standalone UI resource pack generated to " .. mcpack)
-        end
 
-        if active_target.os == "windows" then
             import("lib.detect.find_tool")
             local script_path  = path.join(os.projectdir(), "scripts", "check_symbols.py")
             local buildir      = path.absolute(config.builddir())

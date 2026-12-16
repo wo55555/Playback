@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import posixpath
 import re
 import sys
 
@@ -14,7 +15,7 @@ SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from check_symbols import check_static_symbols, strip_cpp_comments, strip_lua_comments
+from check_symbols import CPP_COMMENT_OR_STR_RE, check_static_symbols, strip_cpp_comments, strip_lua_comments
 
 ROOT = SCRIPT_DIR.parent
 
@@ -51,7 +52,7 @@ FORBIDDEN_WINDOWS_IN_ANDROID = re.compile(
     re.IGNORECASE,
 )
 FORBIDDEN_SHARED_INCLUDE = re.compile(
-    r'^\s*#\s*include\s*[<"](?:[^>"\n]*/)?(?:mc/|ll/|platform/(?:windows|android)/|'
+    r'(?:^|/)(?:mc/|ll/|platform/(?:windows|android)/|'
     r'windows\.h|winuser\.h|winbase\.h|wingdi\.h|winsock2?\.h|d3d|dxgi|wrl[./]|'
     r'shellapi\.h|shobjidl(?:_core)?\.h|shlobj\.h|mmsystem\.h|jni\.h|android/|egl/|gles[23]?/|aaudio/|bgfx[./])',
     re.IGNORECASE,
@@ -77,14 +78,17 @@ FORBIDDEN_LL_SERVICE_INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]ll/api/service
 FORBIDDEN_LL_SERVICE_USAGE = re.compile(r'\bll::service::')
 FORBIDDEN_RAW_SIG_LITERAL = re.compile(r'"\s*_sig\b')
 FORBIDDEN_SHARED_PLATFORM_MACRO = re.compile(
-    r'^\s*#\s*(?:if|elif)(?:n?def)?\b.*\b(?:_WIN32|__ANDROID__|PLAYBACK_PLATFORM_ANDROID|'
+    r'^\s*#\s*(?:if|elif)(?:n?def)?\b.*\b(?:_WIN32|_WIN64|WIN32|__WIN32__|_WINDOWS|WINAPI_FAMILY|'
+    r'__ANDROID__|PLAYBACK_PLATFORM_ANDROID|'
     r'PLAYBACK_ANDROID_PRELOADER|PLAYBACK_PLATFORM_WINDOWS)\b'
 )
 CPP_IMPLEMENTATIONS = {'.cpp', '.cc', '.cxx', '.c++', '.C', '.cppm', '.ixx'}
 CPP_FILES = CPP_IMPLEMENTATIONS | {'.h', '.hh', '.hpp', '.hxx', '.inl', '.ipp', '.inc', '.tpp', '.tcc', '.c'}
 SOURCE_GROUPS = ('core', 'ui', 'editor_ui', 'mod.shared', 'mod.windows', 'mod.android', 'ui_gallery')
 TEST_GROUPS = ('tests.support', 'tests.unit', 'tests.integration', 'tests.windows_integration', 'tests.android_unit')
-LL_VERSION_CONSTRAINT_RE = re.compile(r'^\d+\.\d+\.\*$')
+LL_VERSION_CONSTRAINT_RE = re.compile(
+    r'^(?:(?P<wildcard>\d+\.\d+)\.\*|>=(?P<lower>\d+\.\d+)\.\d+\s+<(?P<upper>\d+\.\d+\.\d+))$'
+)
 VALID_PACKAGING_MODES = {"levilamina", "preloader-universal"}
 
 
@@ -204,6 +208,20 @@ def check_no_game_variants() -> list[str]:
     return []
 
 
+def _matches_ll_line(constraint: object, target: dict) -> bool:
+    match = isinstance(constraint, str) and LL_VERSION_CONSTRAINT_RE.fullmatch(constraint)
+    if not match:
+        return False
+    line = target.get('mc_version')
+    if match['wildcard']:
+        # The legacy 26.50 Windows target ships for Minecraft 26.51.
+        if target.get('id') == 'win-x64-26.50' and line == '26.50':
+            line = '26.51'
+        return match['wildcard'] == line
+    major, minor = match['lower'].split('.')
+    return match['lower'] == line and match['upper'] == f'{major}.{int(minor) + 1}.0'
+
+
 def check_matrix_and_tooth() -> list[str]:
     errors: list[str] = []
     matrix_path = ROOT / "targets" / "matrix.json"
@@ -258,14 +276,12 @@ def check_matrix_and_tooth() -> list[str]:
         elif packaging == "levilamina":
             ll_ver = target.get("levilamina", "")
             tooth_dep = target.get("tooth_ll_dep", "")
-            if not isinstance(ll_ver, str) or not LL_VERSION_CONSTRAINT_RE.match(ll_ver):
-                errors.append(
-                    f"[matrix] target '{tid}' levilamina '{ll_ver}' must match ^\\d+\\.\\d+\\.\\*$ (latest release per fixed game version)"
-                )
-            if not isinstance(tooth_dep, str) or not LL_VERSION_CONSTRAINT_RE.match(tooth_dep):
-                errors.append(
-                    f"[matrix] target '{tid}' tooth_ll_dep '{tooth_dep}' must match ^\\d+\\.\\d+\\.\\*$ (latest release per fixed game version)"
-                )
+            for key, value in (('levilamina', ll_ver), ('tooth_ll_dep', tooth_dep)):
+                if not _matches_ll_line(value, target):
+                    errors.append(
+                        f"[matrix] target '{tid}' {key} '{value}' must be a wildcard or bounded range "
+                        f"for mc_version {target.get('mc_version')!r} (exclusive upper bound: next minor .0)"
+                    )
             if ll_ver != tooth_dep:
                 errors.append(
                     f"[matrix] target '{tid}' levilamina '{ll_ver}' != tooth_ll_dep '{tooth_dep}'"
@@ -302,6 +318,9 @@ def check_matrix_and_tooth() -> list[str]:
 
     if not default_found:
         errors.append(f"[matrix] default_pr_target '{default_pr}' is not listed in targets[]")
+    default_android = matrix.get('default_android_target')
+    if not isinstance(default_android, str) or seen_ids.get(default_android, {}).get('os') != 'android':
+        errors.append(f'[matrix] default_android_target {default_android!r} must identify an Android target')
 
     tooth_variants = {v.get("label"): v for v in tooth.get("variants", [])}
     for label, target in active_by_label.items():
@@ -600,6 +619,64 @@ def check_no_raw_signatures() -> list[str]:
     return errors
 
 
+def _check_xmake_mod_wiring(text: str) -> list[str]:
+    errors: list[str] = []
+    if re.search(r'''\bos\s*\.\s*projectdir\s*\(\s*\)\s*(?:,|\.\.|/)\s*["']/*(?:\./)*bin(?:/|["'])''', text):
+        errors.append('[build-parity] xmake.lua: hardcoded os.projectdir()/bin packaging')
+
+    # Restrict positive matches to playback's load callback, not another target or after_build.
+    target = re.search(
+        r'''(?ms)^[ \t]*target\s*\(\s*["']playback["']\s*\)(.*?)(?=^[ \t]*target(?:_end)?\s*\(|\Z)''', text
+    )
+    body = target[1] if target else ''
+    callback = re.search(r'(?ms)^[ \t]*on_load\s*\(\s*function\s*\(\s*target\s*\)(.*?)^[ \t]*end\s*\)', body)
+    load = callback[1] if callback else ''
+    for platform in ('android', 'windows'):
+        # Require a direct source addition in the matching arm. Counting all references
+        # also catches an extra cross-platform addition inside a nested conditional.
+        guard = rf'''^[ \t]*(?:if|elseif)\s+active_target\s*\.\s*os\s*==\s*["']{platform}["']\s+then\s+'''
+        source = rf'\bsources\s*\.\s*mod\s*\.\s*{platform}\b'
+        addition = rf'add_source_list\s*\(\s*target\s*,\s*{source}\s*\)'
+        if not re.search(guard + addition, load, re.MULTILINE) or len(re.findall(source, body)) != 1:
+            errors.append(
+                f'[build-parity] xmake.lua: playback must add sources.mod.{platform} only in '
+                f'the active_target.os == "{platform}" branch'
+            )
+    return errors
+
+
+def _check_android_mod_wiring(text: str) -> list[str]:
+    errors: list[str] = []
+    if re.search(r'''\bmod["']?(?:\s+|\.)["']?windows\b''', text, re.IGNORECASE):
+        errors.append('[build-parity] android/CMakeLists.txt must not reference mod.windows')
+
+    # Follow manifest variables through set(...) into the actual shared library.
+    groups: dict[str, set[str]] = {}
+    linked: set[str] = set()
+    for command, arguments in re.findall(
+        r'(?im)^[ \t]*(_pb_read_manifest_sources|set|add_library)\s*\(([^()]*)\)', text
+    ):
+        args = arguments.replace('"', '').split()
+        if not args:
+            continue
+        if command.lower() == '_pb_read_manifest_sources':
+            if len(args) == 4 and args[1:3] == ['${playback_sources}', 'mod']:
+                groups[args[0]] = {args[3]}
+            else:
+                groups.pop(args[0], None)
+            continue
+        used = set()
+        for var in re.findall(r'\$\{(\w+)\}', arguments):
+            used.update(groups.get(var, ()))
+        if command.lower() == 'set':
+            groups[args[0]] = used
+        elif args[:2] == ['playback_android', 'SHARED']:
+            linked.update(used)
+    for missing in sorted({'shared', 'android'} - linked):
+        errors.append(f'[build-parity] android/CMakeLists.txt: playback_android must load mod.{missing}')
+    return errors
+
+
 def check_source_manifest_and_build_parity(groups: dict[str, list[str]] | None = None) -> list[str]:
     errors: list[str] = []
     if groups is None:
@@ -632,6 +709,18 @@ def check_source_manifest_and_build_parity(groups: dict[str, list[str]] | None =
             if rel.startswith(forbidden):
                 errors.append(f'[source-manifest] {key} must not provide {rel}')
 
+    pending = list(groups.get('tests.unit_shared_sources', []))
+    visited: set[str] = set()
+    while pending:
+        rel = pending.pop()
+        if rel in visited:
+            continue
+        visited.add(rel)
+        if rel.lower().startswith(windows):
+            errors.append(f'[source-manifest] tests.unit_shared_sources must not provide {rel}')
+            continue
+        errors.extend(_scan_shared_purity(rel, unit_pending=pending))
+
     build_rules = {
         'legacy windows_only_files': r'\bwindows_only_files\b',
         'production source glob': (
@@ -650,6 +739,7 @@ def check_source_manifest_and_build_parity(groups: dict[str, list[str]] | None =
             errors.append(f'[build-parity] {rel} is missing')
             continue
         text = strip_comments(path.read_text(encoding='utf-8')).replace('\\', '/')
+        errors.extend(_check_xmake_mod_wiring(text) if rel == 'xmake.lua' else _check_android_mod_wiring(text))
         for name in ('sources', 'matrix'):
             if not re.search(rf'''\btargets(?:/|["']\s*,\s*["']){name}\.json\b''', text):
                 errors.append(f'[build-parity] {rel} must reference targets/{name}.json')
@@ -659,22 +749,76 @@ def check_source_manifest_and_build_parity(groups: dict[str, list[str]] | None =
     return errors
 
 
+def _forbidden_shared_include(line: str, rel: str, unit_pending: list[str] | None = None) -> bool:
+    directive = re.match(r'^\s*#\s*include\b\s*(.*)', line)
+    if not directive:
+        return False
+    literal = re.fullmatch(r'(?:<([^>]+)>|"([^"]+)")\s*', directive[1])
+    if not literal:  # Macro-expanded operands cannot be audited statically.
+        return not (unit_pending is None and rel == 'src/playback/profiles/ActiveProfile.h'
+                    and directive[1].strip() == 'PLAYBACK_ACTIVE_PROFILE_HEADER')
+    name = (literal[1] or literal[2]).replace('\\', '/')
+    candidates = [posixpath.normpath(name)]
+    if unit_pending is not None:
+        android = 'src/playback/platform/android/'
+        target = posixpath.normpath(posixpath.join('src', name))
+        if literal[2]:  # Quoted includes search the including file's directory first.
+            local = posixpath.normpath(posixpath.join(posixpath.dirname(rel), name))
+            if local.startswith(android) and (ROOT / local).is_file():
+                target = local
+        if target.startswith(android):
+            path = ROOT / target
+            if (FORBIDDEN_SHARED_INCLUDE.search(target[len(android):]) or not path.is_file()
+                    or not path.resolve().is_relative_to((ROOT / android).resolve())):
+                return True
+            unit_pending.append(target)
+            return False
+    if '..' in name.split('/'):
+        candidates.append(posixpath.normpath(posixpath.join(posixpath.dirname(rel), name)))
+    return any(FORBIDDEN_SHARED_INCLUDE.search(path) for path in candidates)
+
+
+def _scan_shared_purity(
+    rel: str, *, allow_portability: bool = False, public_api: bool = False, unit_pending: list[str] | None = None
+) -> list[str]:
+    errors: list[str] = []
+    text = (ROOT / rel).read_text(encoding='utf-8-sig').replace('\\\n', '')
+    # C++ comments separate tokens: #include/**/HEADER is still a macro include.
+    cleaned = CPP_COMMENT_OR_STR_RE.sub(
+        lambda m: m[0] if m[0].startswith('"') else ' ' + '\n' * m[0].count('\n'), text
+    )
+    lines = cleaned.splitlines()
+    export_guard = None
+    if public_api:
+        # Exempt just the guard introducing PLAYBACK_API's visibility definitions.
+        export = re.search(
+            r'(?m)^[ \t]*#\s*if\s+defined\s*\(\s*_WIN32\s*\)\s*\n'
+            r'\s*#\s*ifdef\s+PLAYBACK_API_EXPORTS\s*\n'
+            r'\s*#\s*define\s+PLAYBACK_API\s+__declspec\s*\(\s*dllexport\s*\)', cleaned
+        )
+        if export:
+            export_guard = cleaned.count('\n', 0, export.start()) + 1
+    for lineno, line in enumerate(lines, 1):
+        if _forbidden_shared_include(line, rel, unit_pending):
+            errors.append(f'[shared-purity] {rel}:{lineno}: forbidden include: {line.strip()}')
+        if not allow_portability and lineno != export_guard and FORBIDDEN_SHARED_PLATFORM_MACRO.search(line):
+            errors.append(f'[shared-platform-macro] {rel}:{lineno}: forbidden guard: {line.strip()}')
+    return errors
+
+
 def check_shared_layer_purity() -> list[str]:
     errors: list[str] = []
     portability_headers = {'src/playback/game/compat/AbiCompat.h', 'src/playback/utils/TimeUtils.h'}
-    for path in sorted((ROOT / 'src/playback').rglob('*')):
-        if path.suffix.lower() not in CPP_FILES or not path.is_file():
-            continue
-        rel = path.relative_to(ROOT).as_posix()
-        if rel.startswith(('src/playback/platform/windows/', 'src/playback/platform/android/')):
-            continue
-        check_guards = rel not in portability_headers
-        cleaned = strip_cpp_comments(path.read_text(encoding='utf-8-sig').replace('\\\n', ''))
-        for lineno, line in enumerate(cleaned.splitlines(), 1):
-            if FORBIDDEN_SHARED_INCLUDE.search(line.replace('\\', '/')):
-                errors.append(f'[shared-purity] {rel}:{lineno}: forbidden include: {line.strip()}')
-            if check_guards and FORBIDDEN_SHARED_PLATFORM_MACRO.search(line):
-                errors.append(f'[shared-platform-macro] {rel}:{lineno}: forbidden guard: {line.strip()}')
+    for directory in ('src/playback', 'include/playback'):
+        for path in sorted((ROOT / directory).rglob('*')):
+            if path.suffix.lower() not in CPP_FILES or not path.is_file():
+                continue
+            rel = path.relative_to(ROOT).as_posix()
+            if rel.startswith(('src/playback/platform/windows/', 'src/playback/platform/android/')):
+                continue
+            errors.extend(_scan_shared_purity(
+                rel, allow_portability=rel in portability_headers, public_api=rel == 'include/playback/CompatApi.h'
+            ))
     return errors
 
 

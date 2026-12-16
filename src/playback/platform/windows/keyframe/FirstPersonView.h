@@ -1,6 +1,6 @@
-﻿#pragma once
+#pragma once
 
-#include "CameraRenderState.h"
+#include "playback/keyframe/CameraRenderState.h"
 #include "playback/visuals/ReplaySampleTime.h"
 
 #include <optional>

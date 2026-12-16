@@ -224,7 +224,6 @@
     ],
     "windows": [
       "src/playback/editor/ReplayUI.cpp",
-      "src/playback/keyframe/FirstPersonView.cpp",
       "src/playback/platform/windows/MemoryOperators.cpp",
       "src/playback/platform/windows/WindowsFfmpegRuntime.cpp",
       "src/playback/platform/windows/WindowsFmodGainStage.cpp",
@@ -252,6 +251,7 @@
       "src/playback/platform/windows/hooks/OfflineRenderTimeHooks.cpp",
       "src/playback/platform/windows/hooks/SeekFreezeHooks.cpp",
       "src/playback/platform/windows/io/ReplayResourcePacks.cpp",
+      "src/playback/platform/windows/keyframe/FirstPersonView.cpp",
       "src/playback/platform/windows/packet/PlaybackSetEquipmentPacket.cpp",
       "src/playback/platform/windows/recording/WindowsChunkMutationBarrier.cpp",
       "src/playback/platform/windows/recording/WindowsClientViewHooks.cpp",

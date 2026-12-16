@@ -35,6 +35,24 @@
 
 namespace ui_preview {
 
+playback::ports::PlatformTraits androidPreviewTraits() noexcept {
+    return playback::ports::PlatformTraits{
+        .defaultInputMode           = playback::ports::InputMode::Touch,
+        .hasDesktopWindow           = false,
+        .supportsExternalProcess    = false,
+        .caseSensitiveFs            = true,
+        .supportsFilePicker         = true,
+        .supportsRevealPath         = true,
+        .supportsVideoEncoding      = true,
+        .supportsGameAudioCapture   = false, // Android enables this only after capture initialization succeeds.
+        .supportsExternalAudio      = true,
+        .usesOverlayViewport        = true,
+        .exportsAtNativeSurfaceSize = false,
+        .supportsCameraRoll         = false,
+        .supportsHideParticles      = false,
+    };
+}
+
 namespace {
 
 class PreviewPlatformHost final : public playback::ports::IPlatformHost {
@@ -45,8 +63,9 @@ public:
         mTempRoot = std::move(tempRoot);
     }
 
-    void setAndroidTouchProfile(bool isAndroidTouch) noexcept {
-        mAndroidTouch.store(isAndroidTouch, std::memory_order_release);
+    void setAndroidTouchProfile(std::optional<playback::ports::PlatformTraits> traits) {
+        std::scoped_lock lock(mMutex);
+        mAndroidTraits = traits;
     }
 
     [[nodiscard]] std::filesystem::path modDir() const override {
@@ -73,19 +92,8 @@ public:
     }
 
     [[nodiscard]] playback::ports::PlatformTraits traits() const noexcept override {
-        if (mAndroidTouch.load(std::memory_order_acquire)) {
-            return playback::ports::PlatformTraits{
-                .defaultInputMode        = playback::ports::InputMode::Touch,
-                .hasDesktopWindow        = false,
-                .supportsExternalProcess = false,
-                .caseSensitiveFs         = true,
-                .supportsFilePicker      = false,
-                .supportsRevealPath      = false,
-                .supportsVideoEncoding   = false,
-                .supportsExternalAudio   = false,
-                .usesOverlayViewport     = true,
-            };
-        }
+        std::scoped_lock lock(mMutex);
+        if (mAndroidTraits) return *mAndroidTraits;
         return playback::ports::PlatformTraits{
             .defaultInputMode        = playback::ports::InputMode::MouseKeyboard,
             .hasDesktopWindow        = true,
@@ -158,16 +166,17 @@ public:
     [[nodiscard]] int currentProtocolVersion() const override { return 924; }
 
     [[nodiscard]] std::filesystem::path exportRootDir() const override {
-        if (!mAndroidTouch.load(std::memory_order_acquire)) return {};
-        return dataDir() / "exports";
+        std::scoped_lock lock(mMutex);
+        if (!mAndroidTraits) return {};
+        return mTempRoot / "data" / "exports";
     }
 
 private:
-    mutable std::mutex              mMutex;
-    std::filesystem::path           mRepoRoot;
-    std::filesystem::path           mTempRoot;
-    std::atomic<bool>               mAndroidTouch{false};
-    playback::configuration::Config mConfig{};
+    mutable std::mutex                             mMutex;
+    std::filesystem::path                          mRepoRoot;
+    std::filesystem::path                          mTempRoot;
+    playback::configuration::Config                mConfig{};
+    std::optional<playback::ports::PlatformTraits> mAndroidTraits;
 };
 
 class PreviewOverlayRenderer final : public playback::editor::graphics::IOverlayRenderer {
@@ -224,7 +233,9 @@ void configurePreviewHost(std::filesystem::path const& repoRoot, std::filesystem
     playback::ports::setPlatformHost(&host);
 }
 
-void setPreviewHostProfile(bool isAndroidTouch) { previewHostInstance().setAndroidTouchProfile(isAndroidTouch); }
+void setPreviewHostProfile(std::optional<playback::ports::PlatformTraits> androidTraits) {
+    previewHostInstance().setAndroidTouchProfile(androidTraits);
+}
 
 void setPreviewThumbnailTextures(void* defaultSrv, std::unordered_map<std::string, void*> perPathSrvs) {
     auto& overlay = previewOverlayInstance();

@@ -164,7 +164,7 @@ jobs:
         with:
           name: ${{ github.event.repository.name }}-${{ env.TAG }}-${{ matrix.target.id }}
           path: |
-            bin/
+            build/bin/
 
   build-android:
     needs:

@@ -1,4 +1,4 @@
-﻿#include "FirstPersonView.h"
+#include "playback/platform/windows/keyframe/FirstPersonView.h"
 
 #include "playback/core/keyframe/RecordedPlayerView.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"

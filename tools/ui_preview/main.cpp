@@ -60,7 +60,8 @@
 
 namespace ui_preview {
 void configurePreviewHost(std::filesystem::path const& repoRoot, std::filesystem::path const& tempRoot);
-void setPreviewHostProfile(bool isAndroidTouch);
+playback::ports::PlatformTraits androidPreviewTraits() noexcept;
+void                            setPreviewHostProfile(std::optional<playback::ports::PlatformTraits> androidTraits);
 void setPreviewThumbnailTextures(void* defaultSrv, std::unordered_map<std::string, void*> perPathSrvs);
 void resetPreviewRuntimeState();
 } // namespace ui_preview
@@ -697,10 +698,17 @@ struct StyleTracker {
     playback::core::ui::UiMetrics      lastUiMetrics{};
     playback::core::ui::GestureOutput  simulatedGesture{};
 
+    // Degraded scenarios can override a copy of androidPreviewTraits() for their frames.
+    std::optional<playback::ports::PlatformTraits> androidTraitsOverride;
+
     void applyFrameMetrics(int width, int height, float dpiScale, bool isAndroidTouch, float deltaTime) {
         using namespace playback;
 
-        ui_preview::setPreviewHostProfile(isAndroidTouch);
+        if (isAndroidTouch) {
+            ui_preview::setPreviewHostProfile(androidTraitsOverride.value_or(ui_preview::androidPreviewTraits()));
+        } else {
+            ui_preview::setPreviewHostProfile(std::nullopt);
+        }
         auto& tracker = core::ui::globalInputModeTracker();
         tracker.reset(isAndroidTouch ? ports::InputMode::Touch : ports::InputMode::MouseKeyboard);
 
@@ -1041,10 +1049,9 @@ MockDataBundle buildMockData() {
     es.undoHistory              = {"Move Keyframe", "Add Camera 2", "Set FOV 96.8"};
     es.project                  = project;
     es.capabilities             = EditorCapabilities{
-                    .cameraEditing     = true,
-                    .videoEditing      = true,
-                    .videoExport       = true,
-                    .ffmpegVideoExport = true,
+                    .cameraEditing = true,
+                    .videoEditing  = true,
+                    .videoExport   = true,
     };
     es.persistence.projectFile = "replays/replay-overworld-01.pbproj";
     es.browser                 = bundle.browserState;
@@ -1181,6 +1188,9 @@ struct PreviewApp {
             playback::ui::gallery::drawComponentGallery(galleryState);
             return;
         }
+        auto& capabilities = mock.editorState.capabilities;
+        capabilities.ffmpegVideoExport =
+            capabilities.videoExport && playback::ports::platformHost().traits().supportsVideoEncoding;
         mock.editorState.browser.visible = (screen == PreviewScreen::ReplayBrowser);
         uiHost.drawFrame(
             mock.editorState,

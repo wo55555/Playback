@@ -9,6 +9,14 @@ if(ANDROID AND NOT CMAKE_ANDROID_ARCH_ABI AND ANDROID_ABI)
     set(CMAKE_ANDROID_ARCH_ABI "${ANDROID_ABI}")
 endif()
 
+set(expected_android_abi "arm64-v8a")
+if(NOT ANDROID OR NOT CMAKE_SYSTEM_NAME STREQUAL "Android"
+   OR NOT DEFINED CMAKE_ANDROID_ARCH_ABI OR NOT CMAKE_ANDROID_ARCH_ABI STREQUAL expected_android_abi)
+    message(FATAL_ERROR
+        "Playback requires the Android NDK toolchain with ABI '${expected_android_abi}', "
+        "got system '${CMAKE_SYSTEM_NAME}' and ABI '${CMAKE_ANDROID_ARCH_ABI}'")
+endif()
+
 set(PLAYBACK_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
 
 option(PLAYBACK_ANDROID_ENABLE_FREETYPE "Enable FreeType for Dear ImGui CJK font rendering" ON)
@@ -275,9 +283,12 @@ if(PLAYBACK_ANDROID_ENABLE_FREETYPE AND NOT PLAYBACK_FREETYPE_DIR)
     set(PLAYBACK_FREETYPE_DIR "${freetype_SOURCE_DIR}")
 endif()
 
-set(PLAYBACK_ANDROID_TARGET_ID "android-arm64-26.60" CACHE STRING "Target ID from targets/matrix.json")
+set(PLAYBACK_ANDROID_TARGET_ID "" CACHE STRING "Target ID from targets/matrix.json (empty = default_android_target)")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PLAYBACK_ROOT}/targets/matrix.json")
 file(READ "${PLAYBACK_ROOT}/targets/matrix.json" playback_matrix)
+if(PLAYBACK_ANDROID_TARGET_ID STREQUAL "")
+    string(JSON PLAYBACK_ANDROID_TARGET_ID GET "${playback_matrix}" default_android_target)
+endif()
 string(JSON PLAYBACK_MOD_VERSION GET "${playback_matrix}" version)
 string(JSON target_count LENGTH "${playback_matrix}" targets)
 set(target_index 0)
@@ -288,11 +299,6 @@ while(target_index LESS target_count)
         string(JSON target_arch GET "${playback_matrix}" targets ${target_index} arch)
         if(NOT target_os STREQUAL "android" OR NOT target_arch STREQUAL "arm64")
             message(FATAL_ERROR "Target '${matrix_id}' must be android/arm64, got ${target_os}/${target_arch}")
-        endif()
-        set(expected_android_abi "arm64-v8a")
-        if(DEFINED CMAKE_ANDROID_ARCH_ABI AND NOT CMAKE_ANDROID_ARCH_ABI STREQUAL ""
-           AND NOT CMAKE_ANDROID_ARCH_ABI STREQUAL expected_android_abi)
-            message(FATAL_ERROR "Target '${matrix_id}' requires ABI '${expected_android_abi}', got '${CMAKE_ANDROID_ARCH_ABI}'")
         endif()
         string(JSON mc_version GET "${playback_matrix}" targets ${target_index} mc_version)
         string(JSON profile GET "${playback_matrix}" targets ${target_index} profile)
@@ -472,6 +478,7 @@ set(PLAYBACK_STAGE_DIR "${PLAYBACK_STAGE_ROOT}/Playback")
 set(PLAYBACK_LEVIPACK_OUTPUT "${CMAKE_BINARY_DIR}/playback-android-${PLAYBACK_MOD_VERSION}-arm64-v8a.levipack")
 
 file(GLOB PLAYBACK_LANG_FILES CONFIGURE_DEPENDS "${PLAYBACK_ROOT}/src/lang/*.json")
+file(GLOB_RECURSE PLAYBACK_LICENSE_FILES CONFIGURE_DEPENDS "${PLAYBACK_ROOT}/licenses/*")
 file(GLOB_RECURSE PLAYBACK_RESOURCE_PACK_FILES CONFIGURE_DEPENDS "${PLAYBACK_ROOT}/resources/*")
 
 set(_pb_strip_cmd)
@@ -484,6 +491,9 @@ add_custom_command(
     DEPENDS
         playback_android
         "${CMAKE_CURRENT_LIST_DIR}/manifest.json"
+        "${PLAYBACK_ROOT}/LICENSE"
+        "${PLAYBACK_ROOT}/THIRD_PARTY_NOTICES.md"
+        ${PLAYBACK_LICENSE_FILES}
         "${PLAYBACK_ROOT}/assets/fonts/lucide.ttf"
         ${PLAYBACK_LANG_FILES}
         ${PLAYBACK_RESOURCE_PACK_FILES}
@@ -494,6 +504,13 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "${CMAKE_CURRENT_LIST_DIR}/manifest.json"
         "${PLAYBACK_STAGE_DIR}/manifest.json"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${PLAYBACK_ROOT}/LICENSE"
+        "${PLAYBACK_ROOT}/THIRD_PARTY_NOTICES.md"
+        "${PLAYBACK_STAGE_DIR}/"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+        "${PLAYBACK_ROOT}/licenses"
+        "${PLAYBACK_STAGE_DIR}/licenses"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
         "$<TARGET_FILE:playback_android>"
         "${PLAYBACK_STAGE_DIR}/libplayback_android.so"
