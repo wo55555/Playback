@@ -4,6 +4,7 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayDimensionState.h"
+#include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
@@ -83,6 +84,35 @@ toBackendModEvent(RoutedModRecord routed, int64_t tick, bool isBaseline, bool ca
         .payload        = std::move(routed.payload),
         .catchUp        = catchUp,
     };
+}
+
+void dispatchPersistentUpdates(
+    auto const&            batch,
+    ports::IReplayBackend& backend,
+    bool                   allowPersistentChunks,
+    bool                   allowCrossVersionEdits
+) {
+    if (allowPersistentChunks && !batch.persistentChunks.empty() && backend.capabilities().supportsPersistentChunks) {
+        for (auto const& chunkPayload : batch.persistentChunks) {
+            backend.applyPersistentChunk(chunkPayload);
+        }
+    }
+    // Falling back to native terrain does not disable cross-version block and item edits.
+    if (!allowCrossVersionEdits) {
+        return;
+    }
+    if (!batch.persistentBlockUpdateBatches.empty()) {
+        for (auto const& blockBatch : batch.persistentBlockUpdateBatches) {
+            backend.applyPersistentBlockUpdates(blockBatch);
+        }
+    } else {
+        for (auto const& blockUpdate : batch.persistentBlockUpdates) {
+            backend.applyPersistentBlockUpdate(blockUpdate);
+        }
+    }
+    for (auto const& itemUpdate : batch.persistentItemUpdates) {
+        backend.applyPersistentItemUpdate(itemUpdate);
+    }
 }
 
 } // namespace
@@ -219,7 +249,7 @@ int ReplayArchiveDispatch::chunkCount() const noexcept { return mReader.chunkCou
 
 bool ReplayArchiveDispatch::hasDeferredSnapshot() const noexcept { return mHasDeferredSnapshot; }
 
-bool ReplayArchiveDispatch::hasInterruptedTick() const noexcept { return mHasInFlightTick; }
+bool ReplayArchiveDispatch::hasInterruptedTick() const noexcept { return mHasInFlightTick || mWaitingForBoundary; }
 
 bool ReplayArchiveDispatch::nextChunkForcesSnapshot() const noexcept {
     return isOpen() && mReader.nextForcedSnapshotChunk().has_value();
@@ -368,12 +398,26 @@ bool ReplayArchiveDispatch::stepOneTick(
         return true;
     }
 
+    // A wait interrupts the step before reading any packets. Retry the same reader boundary on resume.
+    mWaitingForBoundary     = false;
     std::size_t forcedGuard = 0;
     while (auto const forcedChunk = mReader.nextForcedSnapshotChunk()) {
         if (++forcedGuard > mSchedule.chunkCount()) {
             break;
         }
-        if (!dispatchSnapshot(*forcedChunk, backend, error)) {
+        auto const gate = backend.prepareMutationForSnapshot();
+        if (gate == ports::MutationGateStatus::Wait) {
+            mWaitingForBoundary = true;
+            return true;
+        }
+        if (gate == ports::MutationGateStatus::Failed) {
+            setOptionalError(
+                error,
+                "ReplayArchiveDispatch: backend failed to prepare mutation for chunk boundary snapshot"
+            );
+            return false;
+        }
+        if (!beginChunkSnapshot(*forcedChunk, backend, error)) {
             return false;
         }
         if (hasDeferredSnapshot()) {
@@ -557,6 +601,18 @@ bool ReplayArchiveDispatch::dispatchSnapshot(int chunkIndex, ports::IReplayBacke
         return false;
     }
 
+    // Older snapshots may omit the local player. Validate every supplied action, including duplicates,
+    // before preparing the world or replacing the roster, even if application will be deferred.
+    for (auto const& pkt : snap.packets) {
+        if (pkt.isLocalPlayer && (pkt.payload.empty() || !ports::packetCodec().parseAddPlayerHeader(pkt.payload))) {
+            setOptionalError(
+                error,
+                "ReplayArchiveDispatch: invalid CreateLocalPlayer in chunk " + std::to_string(chunkIndex)
+            );
+            return false;
+        }
+    }
+
     auto const prep = backend.prepareSnapshot(chunkIndex, snap.context);
     if (prep == ports::SnapshotPrepareResult::Failed) {
         setOptionalError(
@@ -605,7 +661,12 @@ void ReplayArchiveDispatch::applyLoadedSnapshot(
 
     backend.beginSnapshot(chunkIndex, snap.context);
 
+    bool localPlayerApplied = false;
     for (auto const& pkt : snap.packets) {
+        if (pkt.isLocalPlayer && std::exchange(localPlayerApplied, true)) {
+            ++mCompatibilityReport.droppedFrames;
+            continue;
+        }
         dispatchPacket(pkt, backend);
     }
 
@@ -618,21 +679,12 @@ void ReplayArchiveDispatch::applyLoadedSnapshot(
         backend
     );
 
-    for (auto const& chunkPayload : snap.persistentChunks) {
-        backend.applyPersistentChunk(chunkPayload);
-    }
-    if (!snap.persistentBlockUpdateBatches.empty()) {
-        for (auto const& blockBatch : snap.persistentBlockUpdateBatches) {
-            backend.applyPersistentBlockUpdates(blockBatch);
-        }
-    } else {
-        for (auto const& blockUpdate : snap.persistentBlockUpdates) {
-            backend.applyPersistentBlockUpdate(blockUpdate);
-        }
-    }
-    for (auto const& itemUpdate : snap.persistentItemUpdates) {
-        backend.applyPersistentItemUpdate(itemUpdate);
-    }
+    dispatchPersistentUpdates(
+        snap,
+        backend,
+        mUsingPersistentChunks,
+        mCompatibilityReport.mode != format::ReplayCompatibilityMode::SameProtocol
+    );
 
     backend.endSnapshot(chunkIndex);
 }
@@ -746,21 +798,12 @@ void ReplayArchiveDispatch::dispatchTickBatch(
         backend
     );
 
-    for (auto const& chunkPayload : batch.persistentChunks) {
-        backend.applyPersistentChunk(chunkPayload);
-    }
-    if (!batch.persistentBlockUpdateBatches.empty()) {
-        for (auto const& blockBatch : batch.persistentBlockUpdateBatches) {
-            backend.applyPersistentBlockUpdates(blockBatch);
-        }
-    } else {
-        for (auto const& blockUpdate : batch.persistentBlockUpdates) {
-            backend.applyPersistentBlockUpdate(blockUpdate);
-        }
-    }
-    for (auto const& itemUpdate : batch.persistentItemUpdates) {
-        backend.applyPersistentItemUpdate(itemUpdate);
-    }
+    dispatchPersistentUpdates(
+        batch,
+        backend,
+        mUsingPersistentChunks,
+        mCompatibilityReport.mode != format::ReplayCompatibilityMode::SameProtocol
+    );
 
     backend.onTickAdvanced(mCurrentTick, bulkSeek);
 }
@@ -855,15 +898,20 @@ bool ReplayArchiveDispatch::stepAndFlushBulkSeek(
     ports::IReplayBackend& backend,
     std::string*           error
 ) {
-    if (steps <= 0) {
-        return true;
-    }
-    backend.setBulkSeekMode(true);
-    bool ok = true;
+    bool bulkActive = false;
+    bool ok         = true;
     for (int i = 0; i < steps; ++i) {
-        backend.beforeSeekCatchUpTick(mCurrentTick, targetTick, exportSeek, true);
+        bool const nextBulk = isBulkSeekCatchUpTick(mCurrentTick, targetTick, exportSeek);
+        if (bulkActive != nextBulk) {
+            if (bulkActive) {
+                flushCoalescedSeekMoves(backend);
+            }
+            backend.setBulkSeekMode(nextBulk);
+            bulkActive = nextBulk;
+        }
+        backend.beforeSeekCatchUpTick(mCurrentTick, targetTick, exportSeek, nextBulk);
         bool reachedEnd = false;
-        if (!stepOneTick(backend, true, reachedEnd, error)) {
+        if (!stepOneTick(backend, nextBulk, reachedEnd, error)) {
             ok = false;
             break;
         }
@@ -871,18 +919,13 @@ bool ReplayArchiveDispatch::stepAndFlushBulkSeek(
             break;
         }
     }
-    if (ok) {
-        flushCoalescedSeekMoves(backend);
-    }
+    flushCoalescedSeekMoves(backend);
     backend.setBulkSeekMode(false);
-    if (!ok) {
-        clearCoalescedSeekMoves();
-        return false;
-    }
-    return true;
+    return ok;
 }
 
 void ReplayArchiveDispatch::clearInFlightTick() noexcept {
+    mWaitingForBoundary      = false;
     mHasInFlightTick         = false;
     mInFlightBatch           = {};
     mInFlightNextPacketIndex = 0;

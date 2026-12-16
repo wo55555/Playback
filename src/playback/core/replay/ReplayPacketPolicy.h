@@ -7,6 +7,11 @@ namespace playback::core::replay {
 
 inline constexpr int kSeekParticleWindowTicks = 40;
 
+// The caller also checks whether chunk injection is holding replay.
+[[nodiscard]] constexpr bool isBulkSeekCatchUpTick(int currentTick, int targetTick, bool exportSeek) noexcept {
+    return !exportSeek && currentTick < static_cast<int64_t>(targetTick) - kSeekParticleWindowTicks;
+}
+
 [[nodiscard]] constexpr bool isInSeekParticleWindow(int currentTick, int targetTick, bool exportSeek) noexcept {
     return !exportSeek && targetTick >= 0 && currentTick >= targetTick - kSeekParticleWindowTicks;
 }

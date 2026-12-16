@@ -211,6 +211,7 @@ private:
     bool                              mHasDeferredSnapshot{false};
     int                               mDeferredSnapshotChunk{0};
     format::ReplaySnapshotBatch       mDeferredSnapshot{};
+    bool                              mWaitingForBoundary{false};
     bool                              mHasInFlightTick{false};
     format::ReplayTickBatch           mInFlightBatch{};
     std::size_t                       mInFlightNextPacketIndex{0};

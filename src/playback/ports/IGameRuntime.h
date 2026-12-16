@@ -190,6 +190,7 @@ struct RuntimeCapabilities {
     bool solidSky{false};
     bool clientTick{false};
     bool nativeSpatialAudio{false};
+    bool particleAging{false};
 };
 
 struct RuntimeMemorySoundRequest {
@@ -307,6 +308,7 @@ public:
     virtual void clearEntityVisibility()                                               = 0;
     virtual void clearReplayParticles()                                                = 0;
     virtual void setExportTimelineActive(bool active)                                  = 0;
+    virtual void ageReplayParticles() {}
 
     // Optional replay resource packs
     [[nodiscard]] virtual bool mountReplayResourcePacks(std::filesystem::path const& replayFile) = 0;

@@ -231,6 +231,8 @@ private:
     void                              clearSessionStateLocked() noexcept;
     void                              syncAtomicsLocked() noexcept;
     void                              failReplaySession(std::string_view reason);
+    [[nodiscard]] ports::MutationGateStatus gateSnapshotMutation(std::string_view failure);
+    [[nodiscard]] ports::MutationGateStatus gatePendingChunkBoundarySnapshot();
     [[nodiscard]] std::optional<bool> takePauseNotificationLocked() noexcept;
     // Caller holds mMutex. Reads only engine state; world and injection facts come from the caller.
     [[nodiscard]] ReplayExportTimelineSettle
@@ -240,7 +242,7 @@ private:
     // The tick a pending archive seek left behind. requestSeek moves the clock optimistically; export settle must not.
     // Consumes a queued archive seek. Caller must not hold mMutex. A failed export seek latches mExportFailed.
     bool               consumePendingSeek(bool exportActive);
-    bool               executeFrameSeek(int worldTarget, bool exportActive, bool forceSnapshot);
+    bool               executeFrameSeek(int worldTarget, bool exportActive);
     void               finishFrameSeek(bool exportActive);
     [[nodiscard]] bool exportFollowsRecorderLocked() const;
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
@@ -265,6 +267,7 @@ private:
     mutable std::mutex                               mMutex;
     ReplayClock                                      mClock;
     ReplayPlaybackClock                              mClientTickClock;
+    ReplayArchiveDispatch::SeekOptions               mFrameSeekOptions{};
     ReplayCameraController                           mCamera;
     std::unique_ptr<ReplayArchiveDispatch>           mDispatch{std::make_unique<ReplayArchiveDispatch>()};
     std::shared_ptr<PublishedDispatchSnapshot const> mPublishedSnapshot{std::make_shared<PublishedDispatchSnapshot>()};

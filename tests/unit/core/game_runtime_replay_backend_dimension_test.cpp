@@ -260,6 +260,28 @@ TEST(GameRuntimeReplayBackendDimensionTest, DimensionChangeMarksPending) {
     EXPECT_TRUE(harness.runtime.injectedPackets.empty());
 }
 
+TEST(GameRuntimeReplayBackendDimensionTest, SeekDrainWithoutFreezeWaitsForDimensionSettlement) {
+    JoinedBackend harness;
+    harness.runtime.caps.seekFreeze = false;
+    auto& backend                   = harness.backend;
+    ASSERT_FALSE(backend.capabilities().supportsSeekFreeze);
+    backend.onSeekRequested(80, false, false);
+    backend.beginDimensionChange(1);
+    backend.onSeekFinished(80, false);
+    ASSERT_TRUE(backend.worldState().dimensionTransitionPending);
+    EXPECT_TRUE(backend.isSeekDrainPending());
+    EXPECT_FALSE(backend.isReplaySettled());
+
+    harness.runtime.dimensionSnapshot.localDimensionId = 1;
+    harness.poll();
+    EXPECT_TRUE(backend.isSeekDrainPending());
+    EXPECT_FALSE(backend.isReplaySettled());
+    harness.poll();
+    EXPECT_FALSE(backend.worldState().dimensionTransitionPending);
+    EXPECT_FALSE(backend.isSeekDrainPending());
+    EXPECT_TRUE(backend.isReplaySettled());
+}
+
 TEST(GameRuntimeReplayBackendDimensionTest, ChangeDimensionPacketMarksPendingWithoutInject) {
     JoinedBackend harness;
     harness.backend.applyGamePacket(protocol::PacketIds::ChangeDimension, encodeChangeDimension(2));

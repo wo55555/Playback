@@ -165,8 +165,12 @@ private:
         std::atomic<uint32_t> mDroppedItems{0};
     };
 
+    [[nodiscard]] std::optional<int32_t> persistentDimension(int32_t recordedId = -1) const;
     void clearPendingPersistentOps();
     void flushPendingPersistentOps();
+    void                                 discardQueuedDispatches();
+    void                                 resetSeekState();
+    void                                 finishSeekDrainIfSettled();
 
     struct PendingScreenProbe;
     struct PendingScreenOpen;
@@ -245,6 +249,7 @@ private:
     bool                        mSeekIsExport{false};
     bool                        mSeekParticlesCleared{false};
     bool                        mSeekParticlesStale{false};
+    std::optional<int>          mLastAgedSeekTick;
     bool                        mExportTimelineActive{false};
     bool                        mLevelSimFrozen{false};
     std::atomic<bool>           mSeekDrainActive{false};
@@ -281,6 +286,8 @@ private:
     std::optional<std::chrono::steady_clock::time_point> mDimensionPollTime;
     // True between beginSnapshot and endSnapshot. GameRulesChanged daylight rules are swallowed then.
     bool mInSnapshot{false};
+    bool                  mSnapshotLocalPlayerApplied{false};
+    std::atomic<uint32_t> mDroppedLocalPlayerPackets{0};
     // StartGame records no time, so evaluate cannot publish the locked-cycle stop. This one-shot
     // mirrors that immediate setDaylightCycleStopped(true) and is cleared with the applier cache.
     std::shared_ptr<std::atomic<bool>> mStartGameDaylightStop{std::make_shared<std::atomic<bool>>(false)};

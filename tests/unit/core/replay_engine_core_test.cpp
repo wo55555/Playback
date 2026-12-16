@@ -1191,6 +1191,68 @@ TEST(ReplayPacketStreamerTest, StreamsSeededArchiveAndDeduplicatesSubChunkWaves)
     EXPECT_FALSE(dispatch.isOpen());
 }
 
+TEST(ReplayPacketStreamerTest, DrainTracksPhaseOneAndDiscardsUnserviceableSubChunkRequests) {
+    FakeGameRuntime      runtime;
+    ReplayPacketStreamer streamer;
+    streamer.beginExternalStream();
+    streamer.beginExternalSnapshot(0, {});
+    EXPECT_TRUE(streamer.drainState().phase1Pending);
+    EXPECT_FALSE(streamer.isSettled());
+    streamer.pushExternalPacket(PacketIds::FullChunkData, "full", false, false, false);
+    auto const subChunk = makeSingleEntrySubChunkPacket(0, 4, 0, std::string_view("\x09\x00\x01\x02", 4));
+    streamer.pushExternalPacket(PacketIds::SubChunkPacket, subChunk, false, false, false);
+    std::array const requests{
+        makeSubChunkRequestPacket(0, 0, 4, 0, {{0, 0, 0}}
+            ),
+        makeSubChunkRequestPacket(0, 9, 4, 0, {{0, 0, 0}}
+            ),
+    };
+    streamer.tickSubChunkWaves(0.0f, 2, requests);
+    streamer.endExternalSnapshot();
+    EXPECT_EQ(streamer.discardedSubChunkRequestCount(), 1u);
+    EXPECT_TRUE(streamer.drainState().phase1Pending);
+    EXPECT_TRUE(streamer.drainState().queuedSubChunkRequestsPending);
+    EXPECT_EQ(streamer.pendingSubChunkCount(), 0u);
+
+    streamer.dispatchInjectBatch(runtime, true);
+    streamer.tickSubChunkWaves(0.0f, 2);
+    EXPECT_FALSE(streamer.drainState().phase1Pending);
+    EXPECT_FALSE(streamer.drainState().queuedSubChunkRequestsPending);
+    ASSERT_EQ(streamer.pendingSubChunkCount(), 1u);
+    EXPECT_FALSE(streamer.isSettled());
+    streamer.dispatchInjectBatch(runtime, true);
+    ASSERT_TRUE(streamer.isSettled());
+
+    // Neither an already answered request nor an unknown coordinate can produce another wave.
+    streamer.tickSubChunkWaves(0.0f, 4, requests);
+    EXPECT_EQ(streamer.discardedSubChunkRequestCount(), 3u);
+    EXPECT_TRUE(streamer.isSettled());
+    streamer.endExternalStream();
+}
+
+TEST(ReplayPacketStreamerTest, SnapshotWithoutSubChunkIndexDiscardsRequestsAndSettles) {
+    ReplayPacketStreamer streamer;
+    streamer.beginExternalStream();
+    streamer.beginExternalSnapshot(0, {});
+    auto const request = makeSubChunkRequestPacket(
+        0,
+        0,
+        4,
+        0,
+        {
+            {0, 0, 0}
+    }
+    );
+    streamer.tickSubChunkWaves(0.0f, 1, std::span{&request, 1});
+    streamer.endExternalSnapshot();
+    EXPECT_EQ(streamer.discardedSubChunkRequestCount(), 1u);
+    EXPECT_FALSE(streamer.drainState().queuedSubChunkRequestsPending);
+    streamer.tickSubChunkWaves(0.0f, 2, std::span{&request, 1});
+    EXPECT_EQ(streamer.discardedSubChunkRequestCount(), 2u);
+    EXPECT_TRUE(streamer.isSettled());
+    streamer.endExternalStream();
+}
+
 TEST(ReplayPacketStreamerTest, TeleportsLegacyOriginAddPlayerAndDeliversUnparseableSubChunkOnce) {
     FakePlatformHost host;
     host.gameVersion     = "1.26.60";
@@ -2656,6 +2718,61 @@ public:
     std::vector<ports::ReplayModRecordEvent>       modRecords;
 };
 
+TEST(ReplayArchiveDispatchTest, DropsDuplicateLocalPlayerAndRejectsCorruptSnapshotWithoutReplacingRoster) {
+    struct Backend final : R2ContractReplayBackend {
+        std::vector<std::string> localPlayers;
+        void applyLocalPlayerPayload(std::string_view payload) override { localPlayers.emplace_back(payload); }
+    } backend;
+    auto const player = ports::packetCodec().encodeMinimalAddPlayer(MinimalAddPlayerSpec{});
+    auto const chunk  = [&](std::string_view secondPlayer) {
+        format::PlaybackChunkWriter writer;
+        writer.writeHeader();
+        writer.startSnapshot();
+        writer.writeSnapshotContext(PlaybackSnapshotContext{.dimensionId = 0, .dimensionName = "overworld"});
+        writer.writeCreateLocalPlayer(player);
+        writer.writeCreateLocalPlayer(secondPlayer);
+        writer.endSnapshot();
+        writer.writeNextTick();
+        return toByteVector(writer.popBuffer());
+    };
+    format::PlaybackMeta meta;
+    meta.schemaVersion   = format::PlaybackMeta::SchemaVersion;
+    meta.replayUuid      = "local-player-validation";
+    meta.name            = "LocalPlayerValidation";
+    meta.worldName       = "TestWorld";
+    meta.totalTicks      = 2;
+    meta.gameVersion     = "1.26.60";
+    meta.protocolVersion = 944;
+    meta.chunks.insert("chunk_0.bin", format::PlaybackChunkMeta{1, false});
+    meta.chunks.insert("chunk_1.bin", format::PlaybackChunkMeta{1, true});
+    FakeZipArchive zip;
+    std::string    err;
+    auto const     path = "memory/local_player_validation.playback";
+    ASSERT_TRUE(zip.writeArchive(
+        path,
+        {
+            ports::ZipWriteEntry{"metadata.json", toByteVector(meta.toJson())},
+            ports::ZipWriteEntry{"chunk_0.bin",   chunk(player)              },
+            ports::ZipWriteEntry{"chunk_1.bin",   chunk("bad")               },
+    },
+        err
+    )) << err;
+    ReplayArchiveDispatch dispatch;
+    ASSERT_TRUE(dispatch.open(zip, path, "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_EQ(backend.localPlayers, (std::vector<std::string>{player}));
+    EXPECT_EQ(dispatch.compatibilityReport().droppedFrames, 1u);
+    ASSERT_TRUE(dispatch.roster().isKnownPlayer(kRecordedPlayerUniqueId));
+    auto const revision = dispatch.bindingRevision();
+
+    EXPECT_FALSE(dispatch.beginChunkSnapshot(1, backend, &err));
+    EXPECT_NE(err.find("CreateLocalPlayer"), std::string::npos);
+    EXPECT_EQ(dispatch.bindingRevision(), revision);
+    EXPECT_TRUE(dispatch.roster().isKnownPlayer(kRecordedPlayerUniqueId));
+    EXPECT_EQ(backend.beginSnapshotCount, 1);
+    EXPECT_EQ(backend.localPlayers.size(), 1u);
+}
+
 TEST(ReplayArchiveDispatchTest, CrossChunkRewindReplacesEntitiesAndRestoresSnapshotInOrder) {
     namespace ActionNames = core::action::ActionNames;
     struct TraceBackend final : R2ContractReplayBackend {
@@ -3040,6 +3157,7 @@ TEST(ReplayArchiveDispatchTest, SuppressesNativeChunksCrossVersionOnlyWhenBacken
 }
 
 TEST(ReplayArchiveDispatchTest, FallsBackToNativeChunksWhenCrossVersionSnapshotLacksPersistentChunks) {
+    namespace ActionNames = core::action::ActionNames;
     FakePlatformHost            host;
     ScopedFakePlatformHost      scopedHost(host);
     format::PlaybackChunkWriter writer;
@@ -3051,24 +3169,65 @@ TEST(ReplayArchiveDispatchTest, FallsBackToNativeChunksWhenCrossVersionSnapshotL
     writer.writeGamePacket(PacketIds::SubChunkPacket, "native_sub_tick");
     writer.writeNextTick();
 
+    format::PlaybackChunkWriter later;
+    later.writeHeader();
+    later.startSnapshot();
+    later.writeSnapshotContext(PlaybackSnapshotContext{.dimensionId = 0, .dimensionName = "overworld"});
+    later.startAction(ActionNames::PersistentChunkCached);
+    later.stream().writeVarInt(0);
+    later.finishAction(ActionNames::PersistentChunkCached);
+    later.startAction(ActionNames::PersistentBlockUpdate);
+    format::writePersistentBlockUpdates(
+        later.stream(),
+        format::PersistentBlockUpdates{
+            .dimensionId = 0,
+            .entries     = {format::PersistentBlockUpdateEntry{1, 64, 2, 0u, "snap_block"}},
+        }
+    );
+    later.finishAction(ActionNames::PersistentBlockUpdate);
+    later.endSnapshot();
+    later.startAction(ActionNames::PersistentChunkCached);
+    later.stream().writeVarInt(1);
+    later.finishAction(ActionNames::PersistentChunkCached);
+    later.startAction(ActionNames::PersistentItemUpdate);
+    format::writePersistentItemUpdates(
+        later.stream(),
+        format::PersistentItemUpdates{
+            .entries = {format::PersistentItemUpdateEntry{
+                10,
+                20ULL,
+                format::PersistentItemSlotKind::MainHand,
+                true,
+                "tick_item"
+            }},
+        }
+    );
+    later.finishAction(ActionNames::PersistentItemUpdate);
+    later.writeNextTick();
+    std::string cache;
+    ASSERT_TRUE(format::encodeChunkCache({"persistent_snap", "persistent_tick"}, cache));
+
     format::PlaybackMeta meta;
     meta.schemaVersion   = format::PlaybackMeta::SchemaVersion;
     meta.replayUuid      = "native-chunk-fallback-uuid";
     meta.name            = "NativeChunkFallback";
     meta.worldName       = "TestWorld";
-    meta.totalTicks      = 1;
+    meta.totalTicks      = 2;
     meta.gameVersion     = "1.26.10";
     meta.protocolVersion = 900;
     meta.storageVersion  = 1;
     meta.chunks.insert("chunk_0.bin", format::PlaybackChunkMeta{1, false});
+    meta.chunks.insert("chunk_1.bin", format::PlaybackChunkMeta{1, true});
 
     FakeZipArchive zip;
     std::string    err;
     ASSERT_TRUE(zip.writeArchive(
         "memory/native_chunk_fallback.playback",
         {
-            ports::ZipWriteEntry{"metadata.json", toByteVector(meta.toJson())     },
-            ports::ZipWriteEntry{"chunk_0.bin",   toByteVector(writer.popBuffer())},
+            ports::ZipWriteEntry{"metadata.json",            toByteVector(meta.toJson())     },
+            ports::ZipWriteEntry{"chunk_0.bin",              toByteVector(writer.popBuffer())},
+            ports::ZipWriteEntry{"chunk_1.bin",              toByteVector(later.popBuffer()) },
+            ports::ZipWriteEntry{"level_chunk_caches/0.bin", toByteVector(cache)             },
     },
         err
     )) << err;
@@ -3088,7 +3247,16 @@ TEST(ReplayArchiveDispatchTest, FallsBackToNativeChunksWhenCrossVersionSnapshotL
     ASSERT_EQ(backend.gamePackets.size(), 2u);
     EXPECT_EQ(backend.gamePackets[1].first, PacketIds::SubChunkPacket);
     EXPECT_EQ(backend.gamePackets[1].second, "native_sub_tick");
+    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
+    EXPECT_EQ(backend.beginSnapshotCount, 2);
+    EXPECT_EQ(dispatch.appliedTick(), 2);
+    EXPECT_FALSE(dispatch.usingPersistentChunks());
     EXPECT_TRUE(backend.persistentChunks.empty());
+    ASSERT_EQ(backend.persistentBlockUpdateBatches.size(), 1u);
+    ASSERT_EQ(backend.persistentBlockUpdateBatches.front().entries.size(), 1u);
+    EXPECT_EQ(backend.persistentBlockUpdateBatches.front().entries.front().blockNbt, "snap_block");
+    ASSERT_EQ(backend.persistentItemUpdates.size(), 1u);
+    EXPECT_EQ(backend.persistentItemUpdates.front().itemNbt, "tick_item");
 }
 
 TEST(ReplayArchiveDispatchTest, SetsModRecordCatchUpFlagAndRespectsShouldDispatchMemorySounds) {
@@ -3352,6 +3520,10 @@ public:
     }
     void publishCompatSnapshot() const override { ++publishCompatSnapshotCount; }
 
+    [[nodiscard]] ports::MutationGateStatus prepareMutationForSnapshot() override {
+        ++snapshotGateCalls;
+        return snapshotGate;
+    }
     [[nodiscard]] ports::SnapshotPrepareResult
     prepareSnapshot(int32_t chunkIndex, format::PlaybackSnapshotContext const&) override {
         if (chunkIndex == failingSnapshotChunk) {
@@ -3444,6 +3616,8 @@ public:
     }
 
     // Recorded state
+    ports::MutationGateStatus                     snapshotGate{ports::MutationGateStatus::Ready};
+    int                                           snapshotGateCalls{0};
     int                                           failingSnapshotChunk{-1};
     int                                           previewSyncCalls{0};
     std::vector<bool>                             bulkSeekCalls;
@@ -3583,12 +3757,91 @@ TEST(ReplayArchiveDispatchTest, ChunkStartSeekSkipsCatchUpAndDeferredSeekResumes
     EXPECT_EQ(
         backend.tickAdvancedCalls,
         (std::vector<std::pair<int32_t, bool>>{
-            {1, true},
-            {2, true}
+            {1, false},
+            {2, false}
     })
     );
-    EXPECT_EQ(backend.bulkSeekCalls, (std::vector<bool>{true, false}));
+    for (bool bulk : backend.bulkSeekCalls) {
+        EXPECT_FALSE(bulk);
+    }
 }
+
+void checkLongSeekCatchUp(bool exportSeek) {
+    struct SeekBackend final : R2ContractReplayBackend {
+        bool                                expectedExport{false};
+        bool                                bulk{false};
+        bool                                enteredBulk{false};
+        std::vector<std::pair<int, bool>>   before;
+        std::vector<std::pair<int, bool>>   advanced;
+        std::vector<std::pair<float, bool>> moves;
+
+        void setBulkSeekMode(bool active) override {
+            if (bulk && !active) {
+                EXPECT_EQ(advanced.size(), 2u);
+                EXPECT_EQ(moves.size(), 1u);
+            }
+            enteredBulk |= active;
+            bulk         = active;
+        }
+        void beforeSeekCatchUpTick(int tick, int target, bool exporting, bool catchUp) override {
+            EXPECT_EQ(target, 42);
+            EXPECT_EQ(exporting, expectedExport);
+            EXPECT_EQ(catchUp, bulk);
+            before.emplace_back(tick, catchUp);
+        }
+        void onTickAdvanced(int32_t tick, bool catchUp) override {
+            EXPECT_EQ(catchUp, bulk);
+            advanced.emplace_back(tick, catchUp);
+        }
+        void applyEntityMoves(std::span<EntityMoveSample const> samples) override {
+            for (auto const& sample : samples) moves.emplace_back(sample.x, bulk);
+        }
+    } backend;
+    backend.expectedExport = exportSeek;
+    PlaybackArchiveWriter writer;
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "LongSeek",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 944,
+            .ticksPerChunk   = 60,
+        },
+        PlaybackSnapshotContext{.dimensionId = 0, .dimensionName = "overworld"}
+    );
+    for (int tick = 1; tick <= 42; ++tick) {
+        EntityMoveSample const move{.actorUniqueId = -3001, .x = static_cast<float>(tick), .y = 64.0f};
+        writer.recordMoveEntities(std::span{&move, 1});
+        writer.recordTick();
+    }
+    FakeZipArchive        zip;
+    std::string           err;
+    auto const            path = "memory/long_seek.playback";
+    ReplayArchiveDispatch dispatch;
+    ASSERT_TRUE(writer.finishAndSave(zip, path, &err)) << err;
+    ASSERT_TRUE(dispatch.open(zip, path, "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.seekToTick(42, backend, ReplayArchiveDispatch::SeekOptions{.exportSeek = exportSeek}, &err))
+        << err;
+    EXPECT_EQ(backend.enteredBulk, !exportSeek);
+    EXPECT_FALSE(backend.bulk);
+    ASSERT_EQ(backend.before.size(), 42u);
+    ASSERT_EQ(backend.advanced.size(), 42u);
+    for (int i = 0; i < 42; ++i) {
+        bool const expectedBulk = !exportSeek && i < 2;
+        EXPECT_EQ(backend.before[i], std::make_pair(i, expectedBulk));
+        EXPECT_EQ(backend.advanced[i], std::make_pair(i + 1, expectedBulk));
+    }
+    // Preview coalesces ticks 1 and 2 into a single move delivered while bulk mode is still active.
+    int const firstMove = exportSeek ? 1 : 2;
+    ASSERT_EQ(backend.moves.size(), exportSeek ? 42u : 41u);
+    for (int tick = firstMove; tick <= 42; ++tick) {
+        EXPECT_EQ(backend.moves[tick - firstMove], std::make_pair(static_cast<float>(tick), !exportSeek && tick == 2));
+    }
+}
+
+TEST(ReplayArchiveDispatchTest, PreviewSeekFlushesBulkMovesBeforeFinalFortyTicks) { checkLongSeekCatchUp(false); }
+
+TEST(ReplayArchiveDispatchTest, LongExportSeekNeverEntersBulkMode) { checkLongSeekCatchUp(true); }
 
 struct FrameReplayTestSession {
     FakePlatformHost           host;
@@ -3605,12 +3858,60 @@ struct FrameReplayTestSession {
         backend.world        = {.active = true, .joined = true, .ready = true};
     }
 
-    void start(int ticksPerChunk, int chunkCount) {
+    void start(int ticksPerChunk, int chunkCount, bool forceChunkSnapshots = false) {
         std::string err;
-        ASSERT_TRUE(writeMultiChunkR2Archive(zip, path, ticksPerChunk, chunkCount, false, &err)) << err;
+        ASSERT_TRUE(writeMultiChunkR2Archive(zip, path, ticksPerChunk, chunkCount, false, &err, forceChunkSnapshots))
+            << err;
         ASSERT_TRUE(engine.start(path));
     }
 };
+
+TEST(ReplayEngineTest, FrameWaitsAtForcedSnapshotBoundaryUntilMutationReady) {
+    FrameReplayTestSession session;
+    auto&                  backend = session.backend;
+    auto&                  engine  = session.engine;
+    session.start(2, 2, true);
+    ASSERT_TRUE(engine.setPaused(false));
+    engine.tickFrame(0.10f);
+    ASSERT_TRUE(engine.hasPendingChunkBoundary());
+    ASSERT_EQ(engine.getCurrentTick(), 2);
+    backend.snapshotGateCalls = 0;
+    backend.snapshotGate      = ports::MutationGateStatus::Wait;
+    engine.tickFrame(0.05f);
+    EXPECT_EQ(backend.snapshotGateCalls, 1);
+    EXPECT_TRUE(engine.hasPendingChunkBoundary());
+    EXPECT_EQ(engine.getCurrentTick(), 2);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 2);
+    EXPECT_EQ(backend.beginSnapshotCount, 1);
+    EXPECT_EQ(backend.tickAdvancedCalls.size(), 2u);
+
+    backend.snapshotGate = ports::MutationGateStatus::Ready;
+    engine.tickFrame(0.05f);
+    EXPECT_GT(backend.snapshotGateCalls, 1);
+    EXPECT_FALSE(engine.hasPendingChunkBoundary());
+    EXPECT_EQ(engine.getCurrentTick(), 3);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 3);
+    EXPECT_EQ(backend.beginSnapshotCount, 2);
+    EXPECT_EQ(backend.lastSnapshotChunk, 1);
+    EXPECT_EQ(backend.tickAdvancedCalls.size(), 3u);
+    EXPECT_TRUE(backend.failures.empty());
+}
+
+TEST(ReplayEngineTest, FrameReportsFailedForcedSnapshotMutation) {
+    FrameReplayTestSession session;
+    session.start(2, 2, true);
+    ASSERT_TRUE(session.engine.setPaused(false));
+    session.engine.tickFrame(0.10f);
+    ASSERT_TRUE(session.engine.hasPendingChunkBoundary());
+    session.backend.snapshotGateCalls = 0;
+    session.backend.snapshotGate      = ports::MutationGateStatus::Failed;
+    session.engine.tickFrame(0.05f);
+    EXPECT_EQ(session.backend.snapshotGateCalls, 1);
+    ASSERT_EQ(session.backend.failures.size(), 1u);
+    EXPECT_FALSE(session.backend.failures.front().empty());
+    EXPECT_EQ(session.backend.beginSnapshotCount, 1);
+    EXPECT_EQ(session.backend.tickAdvancedCalls.size(), 2u);
+}
 
 TEST(ReplayEngineTest, FrameSeekFinishesOnceAfterDimensionTransitionAndCatchUp) {
     FrameReplayTestSession session;
@@ -3637,8 +3938,8 @@ TEST(ReplayEngineTest, FrameSeekFinishesOnceAfterDimensionTransitionAndCatchUp) 
     EXPECT_EQ(
         backend.tickAdvancedCalls,
         (std::vector<std::pair<int32_t, bool>>{
-            {5, true},
-            {6, true}
+            {5, false},
+            {6, false}
     })
     );
     EXPECT_EQ(
@@ -4660,9 +4961,12 @@ TEST(ReplayEngineTest, FailedSeekAndFailedStepKeepLastCommittedTickAndNotifyFail
         ASSERT_EQ(engine.getCurrentTick(), 2);
         ASSERT_EQ(engine.getAppliedReplayTick(), 2);
 
-        // Tick 3 commits cleanly; tick 4 enters chunk 1's forced snapshot and fails.
+        // Tick 3 commits cleanly; the next frame gates chunk 1's forced snapshot before tick 4.
         backend.failingSnapshotChunk = 1;
         engine.tickFrame(0.10f);
+        ASSERT_TRUE(engine.hasPendingChunkBoundary());
+        ASSERT_TRUE(backend.failures.empty());
+        engine.tickFrame(0.05f);
         EXPECT_EQ(backend.failures.size(), 1u);
         EXPECT_EQ(engine.getCurrentTick(), 3);
         EXPECT_EQ(engine.getAppliedReplayTick(), 3);

@@ -1,9 +1,11 @@
 #include "playback/audio/PreviewAudio.h"
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/replay/ReplayEngine.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
@@ -13,6 +15,7 @@
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IRecordingBackend.h"
 #include "playback/ports/IReplayBackend.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 
@@ -340,7 +343,13 @@ private:
         if (includePersistentSnapshotChunk) {
             bundle.persistentChunks.push_back("persistent_chunk_snap_payload");
         }
-        bundle.localPlayerPayload = "local_player_snapshot_payload";
+        ports::MinimalAddPlayerSpec player;
+        player.runtimeId          = core::protocol::kRecordedPlayerRuntimeId;
+        player.uniqueId           = core::protocol::kRecordedPlayerUniqueId;
+        player.x                  = bundle.context.x;
+        player.y                  = bundle.context.y - core::camera::kPlayerEyeHeight;
+        player.z                  = bundle.context.z;
+        bundle.localPlayerPayload = ports::packetCodec().encodeMinimalAddPlayer(player);
         return bundle;
     }
 };
@@ -544,15 +553,14 @@ public:
 };
 
 [[nodiscard]] std::filesystem::path
-recordTwoChunkFullArchive(std::filesystem::path const& replaysDir, bool includeAllV1Actions) {
+recordTwoChunkFullArchive(std::filesystem::path const& replaysDir, bool includeAllV1Actions, int ticksPerChunk = 3) {
     FakeRecordingBackend recBackend;
     recBackend.includePersistentSnapshotChunk = includeAllV1Actions;
     recBackend.viewSampleRate                 = includeAllV1Actions ? 60 : 20;
 
     RecordingEngine recorder(recBackend, replaysDir);
-    // Unified rotation uses N rather than N + 1. Five live ticks plus one closing tick
-    // produce chunks [0..2] and [3..5], placing the tick-4 seek in the second chunk.
-    recorder.setChunkDurationTicks(3);
+    // Reserve the last tick of the second chunk for the closing tick.
+    recorder.setChunkDurationTicks(ticksPerChunk);
     recorder.attachPacketObserver();
 
     std::string err;
@@ -565,7 +573,7 @@ recordTwoChunkFullArchive(std::filesystem::path const& replaysDir, bool includeA
     std::array<uint8_t, 3> const statePayload{0x10, 0x20, 0x30};
     std::array<uint8_t, 2> const eventPayload{0xAA, 0xBB};
 
-    for (int tick = 0; tick < 5; ++tick) {
+    for (int tick = 0; tick < 2 * ticksPerChunk - 1; ++tick) {
         recBackend.livePose.x     += 1.5f;
         recBackend.livePose.yaw   += 5.0f;
         recBackend.livePose.pitch += 1.0f;
@@ -729,9 +737,9 @@ TEST(ReplayEngineTest, RecordToReplayFullRoundTripDispatchesAllV1Actions) {
     EXPECT_TRUE(sawStateMod);
     EXPECT_TRUE(sawEventMod);
 
-    EXPECT_GE(replayBackend.persistentChunks.size(), 2u);
-    EXPECT_FALSE(replayBackend.persistentBlockUpdates.empty());
-    EXPECT_FALSE(replayBackend.persistentItemUpdates.empty());
+    EXPECT_TRUE(replayBackend.persistentChunks.empty());
+    EXPECT_TRUE(replayBackend.persistentBlockUpdates.empty());
+    EXPECT_TRUE(replayBackend.persistentItemUpdates.empty());
 
     // Seeking into chunk 1 reloads its snapshot without re-applying identical config packets.
     replay.requestSeek(totalTicks - 1);
@@ -739,6 +747,19 @@ TEST(ReplayEngineTest, RecordToReplayFullRoundTripDispatchesAllV1Actions) {
     EXPECT_EQ(replayBackend.configPackets.size(), 1u);
 
     replay.requestStop();
+
+    host.protocolVersion = 945;
+    FakeReplayBackend crossVersionBackend;
+    ReplayEngine      crossVersionReplay(crossVersionBackend);
+    ASSERT_TRUE(crossVersionReplay.start(savedPath));
+    ASSERT_TRUE(crossVersionReplay.setPaused(false));
+    for (int i = 0; i < totalTicks; ++i) {
+        crossVersionReplay.tickFrame(0.05f);
+    }
+    EXPECT_GE(crossVersionBackend.persistentChunks.size(), 2u);
+    EXPECT_FALSE(crossVersionBackend.persistentBlockUpdates.empty());
+    EXPECT_FALSE(crossVersionBackend.persistentItemUpdates.empty());
+    crossVersionReplay.requestStop();
 }
 
 TEST(ReplayEngineTest, SeekForwardAndBackwardAcrossChunksCoalescesEntityMoves) {
@@ -752,20 +773,23 @@ TEST(ReplayEngineTest, SeekForwardAndBackwardAcrossChunksCoalescesEntityMoves) {
     std::filesystem::path const replaysDir = temp.child("replays");
     std::filesystem::create_directories(replaysDir);
 
-    std::filesystem::path const savedPath = recordTwoChunkFullArchive(replaysDir, false);
+    // Reload chunk 1, coalesce its first five moves, then replay the final 40 individually.
+    constexpr int               ticksPerChunk = 48;
+    constexpr int               targetTick    = ticksPerChunk + 45;
+    std::filesystem::path const savedPath     = recordTwoChunkFullArchive(replaysDir, false, ticksPerChunk);
     ASSERT_FALSE(savedPath.empty());
 
     FakeReplayBackend replayBackend;
     ReplayEngine      replay(replayBackend);
     ASSERT_TRUE(replay.start(savedPath));
-    ASSERT_GE(replay.getTotalTicks(), 5);
+    ASSERT_GT(replay.getTotalTicks(), targetTick);
 
     replayBackend.resetSeekTelemetry();
-    replay.requestSeek(4);
+    replay.requestSeek(targetTick);
     EXPECT_TRUE(replay.isSeekPending());
     replay.tickFrame(0.0f);
     EXPECT_FALSE(replay.isSeekPending());
-    EXPECT_EQ(replay.getCurrentTick(), 4);
+    EXPECT_EQ(replay.getCurrentTick(), targetTick);
 
     // Verify ordering: setBulkSeekMode(true) -> coalesced applyEntityMoves -> setBulkSeekMode(false) ->
     // onSeekFinished -> syncPreviewAfterSeek.
@@ -781,12 +805,19 @@ TEST(ReplayEngineTest, SeekForwardAndBackwardAcrossChunksCoalescesEntityMoves) {
     auto const syncIt = std::find(finishedIt, trace.end(), FakeReplayBackend::SeekTraceKind::SyncPreview);
     EXPECT_NE(syncIt, trace.end());
 
-    // Coalesced moves should contain at most one latest sample for actor 5001 (tick 3 => x = 23.0f).
-    EXPECT_EQ(replayBackend.coalescedSeekMoves.size(), 1u);
-    if (!replayBackend.coalescedSeekMoves.empty()) {
-        EXPECT_EQ(replayBackend.coalescedSeekMoves[0].actorUniqueId, 5001);
-        EXPECT_NEAR(replayBackend.coalescedSeekMoves[0].x, 23.0f, 1e-3f);
-    }
+    EXPECT_EQ(std::count(trace.begin(), trace.end(), FakeReplayBackend::SeekTraceKind::EntityMoves), 1);
+    ASSERT_EQ(replayBackend.coalescedSeekMoves.size(), 1u);
+    EXPECT_EQ(replayBackend.coalescedSeekMoves[0].actorUniqueId, 5001);
+    // Tick 52 is the last bulk sample; ticks 53..92 are inside the preview window.
+    EXPECT_NEAR(replayBackend.coalescedSeekMoves[0].x, 72.0f, 1e-3f);
+    EXPECT_EQ(
+        std::count_if(
+            replayBackend.entityMoves.begin(),
+            replayBackend.entityMoves.end(),
+            [](auto const& move) { return move.actorUniqueId == 5001 && move.x > 72.0f; }
+        ),
+        40
+    );
     EXPECT_EQ(replayBackend.syncPreviewAfterSeekCalls, 1);
 
     // Seek backward to tick 1: must reload chunk 0 snapshot.

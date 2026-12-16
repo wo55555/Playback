@@ -25,6 +25,11 @@ namespace {
 // Serialize callback access to the streamer with teardown. Never hold this across runtime injection.
 std::mutex streamerLifetimeMutex;
 
+// Offsets are checked for overflow once, when the request enters the queue.
+ports::SubChunkCoord requestCoord(ports::DecodedSubChunkRequest const& req, ports::SubChunkRequestOffset const& off) {
+    return {req.dimension, req.centerX + off.dx, req.centerY + off.dy, req.centerZ + off.dz};
+}
+
 [[nodiscard]] float sanitizeAngle(float value) noexcept { return std::isfinite(value) ? value : 0.0f; }
 
 [[nodiscard]] float sanitizePitch(float value) noexcept {
@@ -235,6 +240,7 @@ std::optional<ReplayPacketStreamer::PacketTicket> ReplayPacketStreamer::pushExte
     bool             bulkSeek,
     bool             allowSeekParticles
 ) {
+    // Bulk catch-up is a per-packet filter. Leaving it does not end the seek or cancel its drain.
     if (bulkSeek && shouldDropPacketDuringSeekCatchUp(packetId, payload, allowSeekParticles)) {
         return std::nullopt;
     }
@@ -274,6 +280,8 @@ void ReplayPacketStreamer::endExternalSnapshot() {
     mFirstExternalSnapshotDone = true;
     mInExternalSnapshot        = false;
     mExternalSnapshotBuffer.clear();
+    // Requests received while buffering the snapshot can only be resolved against the completed index.
+    std::erase_if(mQueuedSubChunkRequests, [this](auto const& req) { return discardUnserviceableRequest(req); });
     ports::logInfo(
         "ReplayPacketStreamer: queued external snapshot packets count={} deferred_subchunks={} indexed_subchunks={}",
         mPendingInjectQueue.size(),
@@ -299,6 +307,44 @@ void ReplayPacketStreamer::pushExternalEntityMoves(
 
 void ReplayPacketStreamer::setExternalAppliedTick(int tick) noexcept { mAppliedTick = tick; }
 
+bool ReplayPacketStreamer::discardUnserviceableRequest(ports::DecodedSubChunkRequest const& request) {
+    if (!mSubChunkIndex.empty() && !request.offsets.empty()) {
+        bool indexed = false;
+        for (auto const& off : request.offsets) {
+            auto const coord = requestCoord(request, off);
+            if (!mSubChunkIndex.contains(coord)) continue;
+            if (!mAnsweredSubChunks.contains(coord)) return false;
+            indexed = true;
+        }
+        if (!indexed) logUnmatchedSubChunkRequest(request, request.offsets);
+    }
+    ++mDiscardedSubChunkRequests;
+    return true;
+}
+
+void ReplayPacketStreamer::queueSubChunkRequest(std::string const& rawReq) {
+    if (rawReq.empty() || mQueuedSubChunkRequests.size() >= 512u || (!mInExternalSnapshot && mSubChunkIndex.empty())) {
+        ++mDiscardedSubChunkRequests;
+        return;
+    }
+    auto decoded = ports::packetCodec().decodeSubChunkRequestPacket(rawReq);
+    if (!decoded) {
+        ++mDiscardedSubChunkRequests;
+        if (!mSubChunkDecodeFailedLogged) {
+            mSubChunkDecodeFailedLogged = true;
+            ports::logWarn("ReplayPacketStreamer: failed to decode SubChunkRequestPacket (size={})", rawReq.size());
+        }
+        return;
+    }
+    std::erase_if(decoded->offsets, [&](auto const& off) {
+        return !std::in_range<int32_t>(int64_t{decoded->centerX} + off.dx)
+            || !std::in_range<int32_t>(int64_t{decoded->centerY} + off.dy)
+            || !std::in_range<int32_t>(int64_t{decoded->centerZ} + off.dz);
+    });
+    if (!mInExternalSnapshot && discardUnserviceableRequest(*decoded)) return;
+    mQueuedSubChunkRequests.push_back(std::move(*decoded));
+}
+
 void ReplayPacketStreamer::tickSubChunkWaves(
     float                        dtSeconds,
     uint64_t                     currentSubChunkReqCount,
@@ -311,9 +357,7 @@ void ReplayPacketStreamer::tickSubChunkWaves(
     float const dt = std::isfinite(dtSeconds) ? std::max(0.0f, dtSeconds) : 0.0f;
 
     for (auto const& rawReq : pendingSubChunkRequests) {
-        if (!rawReq.empty() && mQueuedSubChunkRequests.size() < 512u) {
-            mQueuedSubChunkRequests.push_back(rawReq);
-        }
+        queueSubChunkRequest(rawReq);
     }
 
     // Phase 1 completion: all LevelChunk and non-SubChunk snapshot packets drained.
@@ -333,70 +377,46 @@ void ReplayPacketStreamer::tickSubChunkWaves(
         }
     }
 
-    if (!mSnapshotLevelChunksDone) {
+    if (drainState().phase1Pending) {
         return;
     }
 
     // Phase 2A: Request-matched, once-per-subchunk response dispatch.
     if (!mSubChunkIndex.empty()) {
         while (!mQueuedSubChunkRequests.empty()) {
-            std::string rawReq = std::move(mQueuedSubChunkRequests.front());
+            auto decoded = std::move(mQueuedSubChunkRequests.front());
             mQueuedSubChunkRequests.pop_front();
-
-            auto const decoded = ports::packetCodec().decodeSubChunkRequestPacket(rawReq);
-            if (!decoded) {
-                if (!mSubChunkDecodeFailedLogged) {
-                    mSubChunkDecodeFailedLogged = true;
-                    ports::logWarn(
-                        "ReplayPacketStreamer: failed to decode SubChunkRequestPacket (size={})",
-                        rawReq.size()
-                    );
-                }
-                continue;
-            }
-            if (decoded->offsets.empty()) {
-                continue;
-            }
-
-            auto const coordFor = [&](ports::SubChunkRequestOffset const& off) {
-                return ports::SubChunkCoord{
-                    .dimension = decoded->dimension,
-                    .x         = static_cast<int32_t>(static_cast<int64_t>(decoded->centerX) + off.dx),
-                    .y         = static_cast<int32_t>(static_cast<int64_t>(decoded->centerY) + off.dy),
-                    .z         = static_cast<int32_t>(static_cast<int64_t>(decoded->centerZ) + off.dz),
-                };
-            };
+            // Preserve all-air companions in a mixed request, but never emit an entirely unmatched wave.
             std::vector<ports::SubChunkRequestOffset> filteredOffsets;
-            filteredOffsets.reserve(decoded->offsets.size());
-            for (auto const& off : decoded->offsets) {
-                if (mAnsweredSubChunks.insert(coordFor(off)).second) {
+            filteredOffsets.reserve(decoded.offsets.size());
+            for (auto const& off : decoded.offsets) {
+                if (mAnsweredSubChunks.insert(requestCoord(decoded, off)).second) {
                     filteredOffsets.push_back(off);
                 }
             }
             if (filteredOffsets.empty()) {
+                ++mDiscardedSubChunkRequests;
                 continue;
             }
 
             std::size_t matchedCount = 0;
             std::size_t allAirCount  = 0;
             std::string response     = ports::packetCodec().encodeSubChunkResponsePacket(
-                decoded->dimension,
-                decoded->centerX,
-                decoded->centerY,
-                decoded->centerZ,
+                decoded.dimension,
+                decoded.centerX,
+                decoded.centerY,
+                decoded.centerZ,
                 filteredOffsets,
                 mSubChunkIndex,
                 &matchedCount,
                 &allAirCount
             );
-            if (response.empty()) {
+            if (response.empty() || matchedCount == 0) {
+                ++mDiscardedSubChunkRequests;
                 for (auto const& off : filteredOffsets) {
-                    mAnsweredSubChunks.erase(coordFor(off));
+                    mAnsweredSubChunks.erase(requestCoord(decoded, off));
                 }
                 continue;
-            }
-            if (matchedCount == 0) {
-                logUnmatchedSubChunkRequest(*decoded, filteredOffsets);
             }
             mPendingSubChunkQueue.push_back(QueuedPacket{protocol::PacketIds::SubChunkPacket, std::move(response)});
             ++mSubChunkWaveCount;
@@ -416,9 +436,10 @@ void ReplayPacketStreamer::tickSubChunkWaves(
     }
 
     // Phase 2B: Fallback ONLY when subchunk packets could not be indexed (legacy/unparseable format).
-    // Wait >= 1.5s after requests stabilize, then inject deferred packets ONCE without re-blasting.
+    // Prefer a quiet window, but repeated unanswerable requests must not starve the one-shot fallback.
     if (!mSnapshotSubChunks.empty() && !mFallbackSubChunkDispatched) {
-        mQueuedSubChunkRequests.clear();
+        constexpr float quietWindowSec  = 1.5f;
+        mFallbackSubChunkWaitSec       += dt;
         if (currentSubChunkReqCount != mSubChunkLastReqCount) {
             mSubChunkLastReqCount     = currentSubChunkReqCount;
             mFallbackSubChunkTimerSec = 0.0f;
@@ -427,7 +448,8 @@ void ReplayPacketStreamer::tickSubChunkWaves(
         }
 
         if (mPendingInjectQueue.empty() && mPendingSubChunkQueue.empty()
-            && mInjectInFlight->load(std::memory_order_acquire) == 0 && mFallbackSubChunkTimerSec >= 1.5f) {
+            && mInjectInFlight->load(std::memory_order_acquire) == 0
+            && (mFallbackSubChunkTimerSec >= quietWindowSec || mFallbackSubChunkWaitSec >= 2.0f * quietWindowSec)) {
             mFallbackSubChunkDispatched = true;
             ++mSubChunkWaveCount;
             for (auto& packet : mSnapshotSubChunks) {
@@ -456,6 +478,7 @@ void ReplayPacketStreamer::clearPendingQueuesLocked() noexcept {
     mExternalSnapshotBuffer.clear();
     mRosterCheckpoint.reset();
     mPendingInjectQueue.clear();
+    mQueuedSubChunkRequests.clear();
     mPendingSubChunkQueue.clear();
     mSnapshotSubChunks.clear();
     mInitialSnapshotRemaining = 0;
@@ -637,12 +660,22 @@ std::size_t ReplayPacketStreamer::pendingNormalCount() const noexcept { return m
 
 std::size_t ReplayPacketStreamer::pendingSubChunkCount() const noexcept { return mPendingSubChunkQueue.size(); }
 
-bool ReplayPacketStreamer::isSettled() const noexcept {
+ReplayPacketStreamer::DrainState ReplayPacketStreamer::drainState() const noexcept {
     bool const fallbackSubChunksPending =
         mSubChunkIndex.empty() && !mSnapshotSubChunks.empty() && !mFallbackSubChunkDispatched;
-    return !mInExternalSnapshot && mPendingInjectQueue.empty() && mPendingSubChunkQueue.empty()
-        && !fallbackSubChunksPending && mInjectInFlight->load(std::memory_order_acquire) == 0;
+    return {
+        .phase1Pending                 = mInExternalSnapshot || (mSnapshotOrSeekPrimed && !mSnapshotLevelChunksDone),
+        .queuedSubChunkRequestsPending = !mSubChunkIndex.empty() && !mQueuedSubChunkRequests.empty(),
+        .injectionQueuePending         = !mPendingInjectQueue.empty() || !mPendingSubChunkQueue.empty()
+                              || fallbackSubChunksPending || mInjectInFlight->load(std::memory_order_acquire) != 0,
+    };
 }
+
+bool ReplayPacketStreamer::hasPendingWork() const noexcept { return drainState().anyPending(); }
+
+bool ReplayPacketStreamer::isSettled() const noexcept { return !hasPendingWork(); }
+
+uint64_t ReplayPacketStreamer::discardedSubChunkRequestCount() const noexcept { return mDiscardedSubChunkRequests; }
 
 std::size_t ReplayPacketStreamer::deferredSnapshotSubChunkCount() const noexcept { return mSnapshotSubChunks.size(); }
 
@@ -651,7 +684,7 @@ std::size_t ReplayPacketStreamer::indexedSubChunkCount() const noexcept { return
 int ReplayPacketStreamer::subChunkWaveCount() const noexcept { return mSubChunkWaveCount; }
 
 bool ReplayPacketStreamer::isInitialSnapshotDrained() const noexcept {
-    return mInitialSnapshotQueued && mInitialSnapshotRemaining == 0;
+    return mInitialSnapshotQueued && mInitialSnapshotRemaining == 0 && isSettled();
 }
 
 int ReplayPacketStreamer::appliedTick() const noexcept { return mAppliedTick; }
@@ -912,16 +945,11 @@ void ReplayPacketStreamer::logUnmatchedSubChunkRequest(
         return;
     }
 
-    auto const&                off = offsets.front();
-    ports::SubChunkCoord const key{
-        .dimension = decoded.dimension,
-        .x         = static_cast<int32_t>(static_cast<int64_t>(decoded.centerX) + off.dx),
-        .y         = static_cast<int32_t>(static_cast<int64_t>(decoded.centerY) + off.dy),
-        .z         = static_cast<int32_t>(static_cast<int64_t>(decoded.centerZ) + off.dz),
-    };
+    auto const& off = offsets.front();
+    auto const  key = requestCoord(decoded, off);
 
     struct NearKey {
-        int64_t              dist{};
+        double               dist{};
         ports::SubChunkCoord coord{};
     };
     std::array<NearKey, 3> nearest{};
@@ -932,9 +960,9 @@ void ReplayPacketStreamer::logUnmatchedSubChunkRequest(
         if (coord.dimension == key.dimension && coord.x == key.x && coord.z == key.z) {
             ++sameColumn;
         }
-        int64_t const dx   = static_cast<int64_t>(coord.x) - key.x;
-        int64_t const dz   = static_cast<int64_t>(coord.z) - key.z;
-        int64_t const dist = dx * dx + dz * dz;
+        double const  dx   = static_cast<double>(coord.x) - key.x;
+        double const  dz   = static_cast<double>(coord.z) - key.z;
+        double const  dist = dx * dx + dz * dz;
         int           slot = nearestCount;
         if (slot > 2) {
             slot = 2;
@@ -991,9 +1019,11 @@ void ReplayPacketStreamer::resetSubChunkWaveState(uint64_t currentSubChunkReqCou
     mAnsweredSubChunks.clear();
     mQueuedSubChunkRequests.clear();
     mPendingSubChunkQueue.clear();
+    mDiscardedSubChunkRequests  = 0;
     mSubChunkLastReqCount       = currentSubChunkReqCount;
     mSubChunkWaveCount          = 0;
     mFallbackSubChunkTimerSec   = 0.0f;
+    mFallbackSubChunkWaitSec    = 0.0f;
     mFallbackSubChunkDispatched = false;
     mSnapshotLevelChunksDone    = false;
     mSubChunkDecodeFailedLogged = false;

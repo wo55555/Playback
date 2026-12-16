@@ -799,6 +799,7 @@ bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
         mSnapshotPrimed    = true;
         bool const pending = clampedTick > 0 && (mDispatch->hasDeferredSnapshot() || mDispatch->hasInterruptedTick());
         if (pending) {
+            mFrameSeekOptions     = {};
             mActiveSeekTarget     = clampedTick;
             mActivePauseOnLanding = mClock.isPaused();
             mSeekPending.store(true, std::memory_order_release);
@@ -883,12 +884,28 @@ void ReplayEngine::queueExportSeekLocked(int tick, bool forceSnapshot) {
     syncAtomicsLocked();
 }
 
+ports::MutationGateStatus ReplayEngine::gateSnapshotMutation(std::string_view failure) {
+    auto const gate = mBackend.prepareMutationForSnapshot();
+    if (gate == ports::MutationGateStatus::Failed) failReplaySession(failure);
+    return gate;
+}
+
+ports::MutationGateStatus ReplayEngine::gatePendingChunkBoundarySnapshot() {
+    {
+        std::lock_guard lock(mMutex);
+        if (mPendingSeekTick.has_value() || !mDispatch || !mDispatch->hasPendingChunkBoundary()
+            || !mDispatch->nextChunkForcesSnapshot()) {
+            return ports::MutationGateStatus::Ready;
+        }
+    }
+    return gateSnapshotMutation("Backend failed to prepare mutation for chunk boundary snapshot");
+}
+
 bool ReplayEngine::consumePendingSeek(bool exportActive) {
     std::optional<bool> pauseNotify;
     auto const          caps          = mBackend.capabilities();
     bool const          screenPreview = !caps.usesClientTickLoop && caps.supportsScreenPreview;
     int                 worldTarget   = 0;
-    bool                forceSnapshot = false;
     {
         std::unique_lock lock(mMutex);
         if (!mPendingSeekTick.has_value() || !mDispatch->isOpen()) return true;
@@ -907,28 +924,27 @@ bool ReplayEngine::consumePendingSeek(bool exportActive) {
                 return false;
             }
         }
-        forceSnapshot = mExportForceSnapshot;
+        // Keep the original seek policy across deferred snapshots and interrupted ticks.
+        mFrameSeekOptions = ReplayArchiveDispatch::SeekOptions{
+            .forceSnapshot = mExportForceSnapshot,
+            .exportSeek    = mExport.seekRequested(),
+        };
         if (!exportActive && mClock.currentTick() != target) mClock.seek(target);
         mPendingSeekTick.reset();
         mTickBeforePendingSeek.reset();
         mExportForceSnapshot  = false;
         mActiveSeekTarget     = worldTarget;
         mActivePauseOnLanding = exportActive || mPendingPauseOnLanding;
-        if (worldTarget != mDispatch->currentTick() || forceSnapshot) mClock.setPaused(true);
+        if (worldTarget != mDispatch->currentTick() || mFrameSeekOptions.forceSnapshot) mClock.setPaused(true);
         pauseNotify = takePauseNotificationLocked();
     }
     if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
-    return executeFrameSeek(worldTarget, exportActive, forceSnapshot);
+    return executeFrameSeek(worldTarget, exportActive);
 }
 
-bool ReplayEngine::executeFrameSeek(int worldTarget, bool exportActive, bool forceSnapshot) {
+bool ReplayEngine::executeFrameSeek(int worldTarget, bool exportActive) {
     std::string seekErr;
-    bool const  ok = mDispatch->seekToTick(
-        worldTarget,
-        mBackend,
-        ReplayArchiveDispatch::SeekOptions{.forceSnapshot = forceSnapshot, .exportSeek = exportActive},
-        &seekErr
-    );
+    bool const  ok = mDispatch->seekToTick(worldTarget, mBackend, mFrameSeekOptions, &seekErr);
     publishDispatch();
     if (!ok) {
         failReplaySession(seekErr.empty() ? "Failed to seek replay" : seekErr);
@@ -1046,22 +1062,11 @@ void ReplayEngine::tickFrame(float dtSeconds) {
 
     // Seek and step run outside the lock. An export timeline never lets wall time move the playhead.
     auto const caps          = mBackend.capabilities();
-    bool const screenPreview = !caps.usesClientTickLoop && caps.supportsScreenPreview;
     bool       exportActive  = false;
-    bool       gateSnapshot  = false;
     {
         std::lock_guard lock(mMutex);
         exportActive =
             mActive.load(std::memory_order_acquire) && mExport.phase() != ReplayExportTimelinePhase::Inactive;
-        gateSnapshot = screenPreview && !mLiveSession && mDispatch->isOpen() && !mSnapshotPrimed;
-    }
-    if (gateSnapshot) {
-        auto const gate = mBackend.prepareMutationForSnapshot();
-        if (gate == ports::MutationGateStatus::Wait) return;
-        if (gate == ports::MutationGateStatus::Failed) {
-            failReplaySession("Backend failed to prepare mutation for snapshot");
-            return;
-        }
     }
     bool const                                seekDrainPending = mBackend.isSeekDrainPending();
     bool                                      pauseSimulation  = false;
@@ -1079,6 +1084,10 @@ void ReplayEngine::tickFrame(float dtSeconds) {
         if (!isLive && isArchiveReplay && !mSnapshotPrimed) {
             std::string snapErr;
             lock.unlock();
+            if (gateSnapshotMutation("Backend failed to prepare mutation for snapshot")
+                != ports::MutationGateStatus::Ready) {
+                return;
+            }
             bool const primed =
                 mutateDispatch([&](auto& dispatch) { return dispatch.primeInitialSnapshot(mBackend, &snapErr); });
             if (!primed) {
@@ -1105,29 +1114,19 @@ void ReplayEngine::tickFrame(float dtSeconds) {
                     std::string error;
                     bool        ok = true;
                     if (deferred) {
-                        if (screenPreview) {
-                            auto const gate = mBackend.prepareMutationForSnapshot();
-                            if (gate == ports::MutationGateStatus::Wait) return;
-                            if (gate == ports::MutationGateStatus::Failed) {
-                                error = "Backend failed to prepare mutation for snapshot";
-                                ok    = false;
-                            }
+                        if (gateSnapshotMutation("Backend failed to prepare mutation for snapshot")
+                            != ports::MutationGateStatus::Ready) {
+                            return;
                         }
-                        if (ok)
-                            ok = mutateDispatch([&](auto& dispatch) {
-                                return dispatch.flushDeferredSnapshot(mBackend, &error);
-                            });
+                        ok = mutateDispatch([&](auto& dispatch) {
+                            return dispatch.flushDeferredSnapshot(mBackend, &error);
+                        });
                     }
                     lock.lock();
                     int const activeTarget = mActiveSeekTarget;
                     lock.unlock();
                     if (ok && activeTarget >= 0) {
-                        ok = mDispatch->resumeSeekToTick(
-                            activeTarget,
-                            mBackend,
-                            ReplayArchiveDispatch::SeekOptions{.exportSeek = exportActive},
-                            &error
-                        );
+                        ok = mDispatch->resumeSeekToTick(activeTarget, mBackend, mFrameSeekOptions, &error);
                         publishDispatch();
                     } else if (ok && !deferred) {
                         ok = mutateDispatch([&](auto& dispatch) {
@@ -1161,15 +1160,19 @@ void ReplayEngine::tickFrame(float dtSeconds) {
                 if (plan.worldSteps > 0) {
                     std::string stepErr;
                     lock.unlock();
+                    if (gatePendingChunkBoundarySnapshot() != ports::MutationGateStatus::Ready) return;
                     if (!mutateDispatch([&](auto& dispatch) {
-                            return dispatch.stepTicks(
-                                plan.worldSteps,
-                                mBackend,
-                                false,
-                                &stepErr,
-                                &committedSteps,
-                                &dispatchReachedEnd
-                            );
+                            while (committedSteps < plan.worldSteps) {
+                                int stepped = 0;
+                                if (!dispatch.stepTicks(1, mBackend, false, &stepErr, &stepped, &dispatchReachedEnd)) {
+                                    return false;
+                                }
+                                if (!stepped) break;
+                                ++committedSteps;
+                                // Commit the prefix now; the next frame gates the boundary before crossing it.
+                                if (dispatch.hasPendingChunkBoundary() && dispatch.nextChunkForcesSnapshot()) break;
+                            }
+                            return true;
                         })) {
                         failReplaySession(stepErr.empty() ? "Failed to advance replay" : stepErr);
                         return;
@@ -2225,6 +2228,9 @@ ports::ReplayExportTickState ReplayEngine::prepareExportTick(int targetTick) {
     if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
 
     if (stepOne) {
+        auto const gate = gatePendingChunkBoundarySnapshot();
+        if (gate == ports::MutationGateStatus::Failed) return ports::ReplayExportTickState::Failed;
+        if (gate == ports::MutationGateStatus::Wait) return ports::ReplayExportTickState::Waiting;
         std::string stepErr;
         int         committedSteps = 0;
         bool        reachedEnd     = false;

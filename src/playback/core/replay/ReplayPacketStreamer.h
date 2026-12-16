@@ -31,6 +31,16 @@ public:
     static constexpr int         kMaxInjectInFlight       = 2;
     static constexpr int         kMaxSubChunkWaves        = 12;
 
+    struct DrainState {
+        bool phase1Pending{false};
+        bool queuedSubChunkRequestsPending{false};
+        bool injectionQueuePending{false};
+
+        [[nodiscard]] bool anyPending() const noexcept {
+            return phase1Pending || queuedSubChunkRequestsPending || injectionQueuePending;
+        }
+    };
+
     struct SpawnAndCameraSeed {
         int32_t spawnX{0};
         int32_t spawnY{72};
@@ -117,7 +127,10 @@ public:
     // Telemetry and state queries
     [[nodiscard]] std::size_t                                pendingNormalCount() const noexcept;
     [[nodiscard]] std::size_t                                pendingSubChunkCount() const noexcept;
+    [[nodiscard]] DrainState                                 drainState() const noexcept;
+    [[nodiscard]] bool                                       hasPendingWork() const noexcept;
     [[nodiscard]] bool                                       isSettled() const noexcept;
+    [[nodiscard]] uint64_t                                   discardedSubChunkRequestCount() const noexcept;
     [[nodiscard]] std::size_t                                deferredSnapshotSubChunkCount() const noexcept;
     [[nodiscard]] std::size_t                                indexedSubChunkCount() const noexcept;
     [[nodiscard]] int                                        subChunkWaveCount() const noexcept;
@@ -164,6 +177,8 @@ private:
 
     void resetStreamState(bool streamActive) noexcept;
     void resetSubChunkWaveState(uint64_t currentSubChunkReqCount) noexcept;
+    void queueSubChunkRequest(std::string const& rawReq);
+    bool discardUnserviceableRequest(ports::DecodedSubChunkRequest const& request);
     void logUnmatchedSubChunkRequest(
         ports::DecodedSubChunkRequest const&             decoded,
         std::vector<ports::SubChunkRequestOffset> const& offsets
@@ -190,11 +205,13 @@ private:
     std::vector<QueuedPacket>                                                                    mSnapshotSubChunks;
     std::unordered_map<ports::SubChunkCoord, ports::SubChunkEntryData, ports::SubChunkCoordHash> mSubChunkIndex;
     std::unordered_set<ports::SubChunkCoord, ports::SubChunkCoordHash>                           mAnsweredSubChunks;
-    std::deque<std::string>                        mQueuedSubChunkRequests;
+    std::deque<ports::DecodedSubChunkRequest>      mQueuedSubChunkRequests;
+    uint64_t                                       mDiscardedSubChunkRequests{0};
     std::deque<QueuedPacket>                       mPendingSubChunkQueue;
     uint64_t                                       mSubChunkLastReqCount{0};
     int                                            mSubChunkWaveCount{0};
     float                                          mFallbackSubChunkTimerSec{0.0f};
+    float                                          mFallbackSubChunkWaitSec{0.0f};
     bool                                           mFallbackSubChunkDispatched{false};
     bool                                           mSnapshotLevelChunksDone{false};
     bool                                           mSnapshotOrSeekPrimed{false};

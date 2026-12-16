@@ -121,6 +121,7 @@ void GameRuntimeReplayBackend::setNativePorts(ports::NativeReplayPorts ports) no
 void GameRuntimeReplayBackend::setTargetGameVersion(std::string_view /*version*/) {}
 
 void GameRuntimeReplayBackend::resetWorldLifecycle() {
+    resetPauseState();
     resetScreenPreview();
     setAudioListenerSample({});
     mStreamer.clearAcceptedNativeEntities();
@@ -205,6 +206,7 @@ bool GameRuntimeReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const
         unmountedPackStatus(mArchiveHasServerResourcePacks, mRuntime.capabilities().resourcePacks);
     advanceEnvironmentGeneration();
     mStreamer.resetInjectCounts();
+    mDroppedLocalPlayerPackets = 0;
     clearPendingPersistentOps();
     mCrossVersionMode      = context.compatibilityReport.mode != format::ReplayCompatibilityMode::SameProtocol;
     mUsingPersistentChunks = context.usingPersistentChunks;
@@ -256,6 +258,7 @@ void GameRuntimeReplayBackend::setUsingPersistentChunks(bool enabled) { mUsingPe
 void GameRuntimeReplayBackend::mergeCompatibilityStats(format::ReplayCompatibilityReport& report) const {
     report.droppedPackets +=
         static_cast<uint32_t>(std::min<uint64_t>(mStreamer.injectedFailCount(), std::numeric_limits<uint32_t>::max()));
+    report.droppedPackets += mDroppedLocalPlayerPackets.load(std::memory_order_relaxed);
     report.droppedFrames += mPersistentDrops->mDroppedFrames.load(std::memory_order_relaxed);
     report.droppedBlocks += mPersistentDrops->mDroppedBlocks.load(std::memory_order_relaxed);
     report.droppedItems  += mPersistentDrops->mDroppedItems.load(std::memory_order_relaxed);
@@ -265,7 +268,6 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     resetPauseState();
     clearPendingPersistentOps();
     resetScreenPreview();
-    mSeekDrainActive = false;
     mSessionFailed   = false;
     auto const caps  = mRuntime.capabilities();
     if (!caps.worldLaunch) {
@@ -292,7 +294,6 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     }
     mExpectedWorldName = spec.levelName;
     if (caps.screenPreview) mScreenGeneration = std::make_shared<std::atomic<uint64_t>>(0);
-    mBulkSeekMode = false;
     mCurrentTick  = 0;
     resetDimensionTracking();
     mScoreboardTracker.clear();
@@ -323,7 +324,6 @@ void GameRuntimeReplayBackend::leaveReplayWorld() {
         (void)closeScreenPreview();
     }
     resetScreenPreview();
-    mSeekDrainActive = false;
     mStreamer.endExternalStream();
     mStreamer.clearAcceptedNativeEntities();
     setAudioListenerSample({});
@@ -332,7 +332,6 @@ void GameRuntimeReplayBackend::leaveReplayWorld() {
         mModSessionActive = false;
         integration::ModDataRegistry::instance().endReplaySession();
     }
-    mBulkSeekMode = false;
     mCurrentTick  = 0;
     resetDimensionTracking();
     mScoreboardTracker.clear();
@@ -356,7 +355,6 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
         resetPauseState();
         clearPendingPersistentOps();
         resetScreenPreview();
-        mSeekDrainActive = false;
         mStreamer.endExternalStream();
         mStreamer.clearAcceptedNativeEntities();
         setAudioListenerSample({});
@@ -364,7 +362,6 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
             mModSessionActive = false;
             integration::ModDataRegistry::instance().endReplaySession();
         }
-        mBulkSeekMode = false;
         mCurrentTick  = 0;
         resetDimensionTracking();
         mScoreboardTracker.clear();
@@ -400,7 +397,7 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
     applyStartGameDaylightStop();
     if (invalidateInjectedEnvironment()) mEnvironment.enforce(buildEnvironmentSample());
     if (!mDimensionCoordinator.isPending()) flushPendingPersistentOps();
-    if (!mBulkSeekMode && !mInSnapshot && isReplaySettled()) mSeekDrainActive = false;
+    finishSeekDrainIfSettled();
 }
 
 ports::ReplayWorldState GameRuntimeReplayBackend::worldState() const {
@@ -447,7 +444,9 @@ void GameRuntimeReplayBackend::beginSnapshot(int32_t, core::format::PlaybackSnap
     clearPendingPersistentOps();
     mSeekDrainActive = true;
     cancelScreenProbe();
-    mInSnapshot = true;
+    mInSnapshot                 = true;
+    mSnapshotLocalPlayerApplied = false;
+    mLastAgedSeekTick.reset();
     mRuntime.clearReplayParticles();
     if (mModSessionActive) {
         integration::ModDataRegistry::instance().resetReplayChannels();
@@ -471,7 +470,7 @@ void GameRuntimeReplayBackend::endSnapshot(int32_t chunkIndex) {
     mInSnapshot = false;
     mStreamer.endExternalSnapshot();
     flushPendingPersistentOps();
-    if (!mBulkSeekMode && isReplaySettled()) mSeekDrainActive = false;
+    finishSeekDrainIfSettled();
 }
 
 void GameRuntimeReplayBackend::applyConfigurationPacket(uint16_t packetId, std::string_view payload) {
@@ -490,8 +489,7 @@ void GameRuntimeReplayBackend::applyConfigurationPacket(uint16_t packetId, std::
 }
 
 void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_view payload) {
-    if (mUsingPersistentChunks && capabilities().supportsPersistentChunks
-        && shouldDropCrossVersionBlockEdit(packetId, mCrossVersionMode, mStorageVersion)) {
+    if (shouldDropCrossVersionBlockEdit(packetId, mCrossVersionMode, mStorageVersion)) {
         return;
     }
     if (isScreenPreviewPacket(packetId)) {
@@ -572,13 +570,26 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
     }
 }
 
+std::optional<int32_t> GameRuntimeReplayBackend::persistentDimension(int32_t recordedId) const {
+    if (mDimensionCoordinator.isPending() || mDimensionTransitionFailed) return std::nullopt;
+    if (recordedId >= 0) return recordedId;
+    if (!mRuntime.isInWorld()) return std::nullopt;
+    auto const live = mRuntime.dimensionRuntime().readDimensionTransitionSnapshot();
+    if (live.waitingForAck || live.loadingScreenVisible) return std::nullopt;
+    if (live.localDimensionId >= 0) return live.localDimensionId;
+    if (mAcceptedDimensionId >= 0) return mAcceptedDimensionId;
+    return std::nullopt;
+}
+
 void GameRuntimeReplayBackend::applyPersistentChunk(std::string_view payload) {
-    if (!mCrossVersionMode || !capabilities().supportsPersistentChunks) return;
-    auto const col = format::decodePersistentChunkColumn(payload);
-    if (!col) {
+    if (!mUsingPersistentChunks || !mCrossVersionMode || !capabilities().supportsPersistentChunks) return;
+    auto       col       = format::decodePersistentChunkColumn(payload);
+    auto const dimension = col ? persistentDimension(col->dimensionId) : std::nullopt;
+    if (!dimension) {
         mPersistentDrops->mDroppedFrames.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    col->dimensionId   = *dimension;
     auto const packets = ports::packetCodec().encodePersistentChunkPackets(*col);
     if (packets.levelChunkPayload.empty()) {
         mPersistentDrops->mDroppedFrames.fetch_add(1, std::memory_order_relaxed);
@@ -604,30 +615,28 @@ void GameRuntimeReplayBackend::applyPersistentChunk(std::string_view payload) {
 
 void GameRuntimeReplayBackend::applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch) {
     if (!mCrossVersionMode || batch.entries.empty()) return;
-    if (!mRuntime.capabilities().persistentBlocks) {
+    auto const dimension = persistentDimension(batch.dimensionId);
+    if (!dimension || !mRuntime.capabilities().persistentBlocks) {
         auto const count = static_cast<uint32_t>(batch.entries.size());
         mPersistentDrops->mDroppedBlocks.fetch_add(count, std::memory_order_relaxed);
         return;
     }
-    mPendingPersistentOps.emplace_back(batch);
-    if (mBulkSeekMode || mInSnapshot) mSeekDrainActive = true;
+    auto& op                                                 = mPendingPersistentOps.emplace_back(batch);
+    std::get<format::PersistentBlockUpdates>(op).dimensionId = *dimension;
 }
 
 void GameRuntimeReplayBackend::applyPersistentBlockUpdate(format::PersistentBlockUpdateEntry const& entry) {
     if (!mCrossVersionMode) return;
-    auto const fallback  = mAcceptedDimensionId >= 0 ? mAcceptedDimensionId : 0;
-    auto const dimension = mDimensionCoordinator.pendingDimensionId().value_or(fallback);
-    applyPersistentBlockUpdates({.dimensionId = dimension, .entries = {entry}});
+    applyPersistentBlockUpdates({.dimensionId = -1, .entries = {entry}});
 }
 
 void GameRuntimeReplayBackend::applyPersistentItemUpdate(format::PersistentItemUpdateEntry const& entry) {
     if (!mCrossVersionMode) return;
-    if (!mRuntime.capabilities().persistentItems) {
+    if (!mRuntime.capabilities().persistentItems || !persistentDimension()) {
         mPersistentDrops->mDroppedItems.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     mPendingPersistentOps.emplace_back(entry);
-    if (mBulkSeekMode || mInSnapshot) mSeekDrainActive = true;
 }
 
 void GameRuntimeReplayBackend::clearPendingPersistentOps() {
@@ -678,9 +687,12 @@ void GameRuntimeReplayBackend::beginDimensionChange(int32_t dimensionId) {
 }
 
 void GameRuntimeReplayBackend::applyLocalPlayerPayload(std::string_view payload) {
-    if (payload.empty()) {
+    if ((mInSnapshot && mSnapshotLocalPlayerApplied) || payload.empty()
+        || !ports::packetCodec().parseAddPlayerHeader(payload)) {
+        mDroppedLocalPlayerPackets.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    if (mInSnapshot) mSnapshotLocalPlayerApplied = true;
     mStreamer.pushExternalPacket(
         protocol::PacketIds::AddPlayer,
         payload,
@@ -818,12 +830,19 @@ void GameRuntimeReplayBackend::setWeatherOverride(ReplayWeatherMode mode) {
 
 void GameRuntimeReplayBackend::setSolidSky(bool enabled, uint32_t color) { mRuntime.setSolidSky(enabled, color); }
 
-void GameRuntimeReplayBackend::resetPauseState() {
+void GameRuntimeReplayBackend::resetSeekState() {
+    mBulkSeekMode         = false;
+    mSeekTargetTick       = -1;
     mSeekIsExport         = false;
     mSeekParticlesCleared = false;
     mSeekParticlesStale   = false;
+    mLastAgedSeekTick.reset();
+}
+
+void GameRuntimeReplayBackend::resetPauseState() {
+    resetSeekState();
+    mSeekDrainActive      = false;
     mIsPaused             = false;
-    mSeekTargetTick       = -1;
     mExportTimelineActive = false;
     syncLevelSimPause(false);
 }
@@ -902,28 +921,41 @@ void GameRuntimeReplayBackend::onPausedChanged(bool paused) {
 
 void GameRuntimeReplayBackend::onSeekRequested(int targetTick, bool exportSeek, bool forceSnapshot) {
     if (mPendingScreenProbe || mPendingScreenOpen) cancelScreenProbe();
+    mSeekDrainActive      = true;
     mSeekTargetTick       = targetTick;
     mSeekIsExport         = exportSeek;
     mSeekParticlesCleared = false;
+    mLastAgedSeekTick.reset();
     if (forceSnapshot) mSeekParticlesStale = true;
     syncLevelSimPause(false);
 }
 
-void GameRuntimeReplayBackend::
-    beforeSeekCatchUpTick(int currentTick, int targetTick, bool exportSeek, bool /*bulkCatchUp*/) {
+void GameRuntimeReplayBackend::beforeSeekCatchUpTick(
+    int  currentTick,
+    int  targetTick,
+    bool exportSeek,
+    bool bulkCatchUp
+) {
+    mSeekDrainActive = true;
     mCurrentTick    = currentTick;
     mSeekTargetTick = targetTick;
     mSeekIsExport   = exportSeek;
-    if (isInSeekParticleWindow(currentTick, targetTick, exportSeek)) {
-        if (!mSeekParticlesCleared) {
-            mSeekParticlesCleared = true;
-            if (mSeekParticlesStale) {
-                mRuntime.clearReplayParticles();
-                mSeekParticlesStale = false;
-            }
+    if (!isInSeekParticleWindow(currentTick, targetTick, exportSeek)) {
+        mSeekParticlesCleared = false;
+        mSeekParticlesStale   = true;
+        return;
+    }
+    if (!mSeekParticlesCleared) {
+        mSeekParticlesCleared = true;
+        if (mSeekParticlesStale) {
+            mRuntime.clearReplayParticles();
+            mSeekParticlesStale = false;
         }
-    } else {
-        mSeekParticlesStale = true;
+    }
+    // A suspended tick may re-enter here after a dimension change or an injection drain.
+    if (!bulkCatchUp && mLastAgedSeekTick != currentTick && mRuntime.capabilities().particleAging) {
+        mLastAgedSeekTick = currentTick;
+        mRuntime.ageReplayParticles();
     }
 }
 
@@ -933,12 +965,11 @@ void GameRuntimeReplayBackend::onSeekRedirectedInPlace(int newTargetTick, bool /
 }
 
 void GameRuntimeReplayBackend::onSeekFinished(int landedTick, bool resumeAfterSeek) {
-    mSeekIsExport         = false;
-    mSeekParticlesCleared = false;
-    mSeekParticlesStale   = false;
-    mCurrentTick          = landedTick;
-    mSeekTargetTick       = -1;
-    mIsPaused             = !resumeAfterSeek;
+    if (mSeekParticlesStale || mSeekIsExport) mRuntime.clearReplayParticles();
+    resetSeekState();
+    mSeekDrainActive = mInSnapshot || !isReplaySettled();
+    mCurrentTick     = landedTick;
+    mIsPaused        = !resumeAfterSeek;
     syncLevelSimPause(shouldFreezeLevel());
     enforceReplayWorldTime();
 }
@@ -950,20 +981,28 @@ void GameRuntimeReplayBackend::setBulkSeekMode(bool active) {
         mSeekDrainActive = true;
         if (mPendingScreenProbe || mPendingScreenOpen) cancelScreenProbe();
     } else {
-        mSeekTargetTick       = -1;
-        mSeekIsExport         = false;
-        mSeekParticlesCleared = false;
-        mSeekParticlesStale   = false;
         syncLevelSimPause(shouldFreezeLevel());
-        if (!mInSnapshot && isReplaySettled()) mSeekDrainActive = false;
+        finishSeekDrainIfSettled();
     }
 }
 
-void GameRuntimeReplayBackend::clearPendingDispatches() {
+void GameRuntimeReplayBackend::discardQueuedDispatches() {
     clearPendingPersistentOps();
     mStreamer.clearPendingQueues();
-    mSeekDrainActive = false;
     if (mPendingScreenProbe || mPendingScreenOpen) cancelScreenProbe();
+}
+
+void GameRuntimeReplayBackend::clearPendingDispatches() {
+    discardQueuedDispatches();
+    resetSeekState();
+    mSeekDrainActive = false;
+}
+
+void GameRuntimeReplayBackend::finishSeekDrainIfSettled() {
+    // A preview seek leaves bulk mode before its final particle ticks. Only landing closes that window.
+    if (isSeekDrainPending() && mSeekTargetTick < 0 && !mBulkSeekMode && !mInSnapshot && isReplaySettled()) {
+        mSeekDrainActive = false;
+    }
 }
 
 bool GameRuntimeReplayBackend::isSeekDrainPending() const noexcept {
@@ -989,8 +1028,8 @@ state::editing::model::Vec3 GameRuntimeReplayBackend::clipCameraRay(
 }
 
 bool GameRuntimeReplayBackend::isReplaySettled() const {
-    return mStreamer.isSettled() && mPendingPersistentOps.empty()
-        && mPersistentInFlight->load(std::memory_order_acquire) == 0;
+    return !mStreamer.drainState().anyPending() && mPendingPersistentOps.empty()
+        && mPersistentInFlight->load(std::memory_order_acquire) == 0 && !worldState().dimensionTransitionPending;
 }
 
 void GameRuntimeReplayBackend::moveExportObserver(keyframe::CameraRenderState const& pose) { setObserverPose(pose); }
@@ -1068,10 +1107,6 @@ void GameRuntimeReplayBackend::setFollowingRecorder(bool following, bool firstPe
 }
 
 void GameRuntimeReplayBackend::syncPreviewAfterSeek() {
-    mSeekIsExport         = false;
-    mSeekParticlesCleared = false;
-    mSeekParticlesStale   = false;
-    mSeekTargetTick       = -1;
     syncLevelSimPause(shouldFreezeLevel());
     enforceReplayWorldTime();
     if (!mScreenGeneration || mScreenPreviewState.activeMatchesLanding(mCurrentTick)) return;
@@ -1290,7 +1325,7 @@ DimensionEnsureOutcome GameRuntimeReplayBackend::ensureDimension(
         if (!mRuntime.capabilities().dimensionChange) return false;
         advanceEnvironmentGeneration();
         if (mRuntime.capabilities().screenPreview) (void)closeScreenPreview();
-        clearPendingDispatches();
+        discardQueuedDispatches();
         mStreamer.resetDimensionScopedState(mRuntime.subChunkRequestCount());
         mEntityVisibility.invalidate();
         publishReplayIsolation(true);
@@ -1318,7 +1353,7 @@ void GameRuntimeReplayBackend::pollDimensionTransition(std::chrono::steady_clock
     if (outcome == DimensionPollOutcome::Completed) {
         advanceEnvironmentGeneration();
         mAcceptedDimensionId = mDimensionCoordinator.lastCompletedDimensionId();
-        clearPendingDispatches();
+        discardQueuedDispatches();
         mStreamer.resetDimensionScopedState(mRuntime.subChunkRequestCount());
         mStreamer.clearAcceptedNativeEntities();
         setAudioListenerSample({});

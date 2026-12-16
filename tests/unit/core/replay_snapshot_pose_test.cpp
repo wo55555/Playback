@@ -391,6 +391,7 @@ TEST(ReplaySnapshotPoseTest, SeekCatchUpDropsTransientEffectsAndOrdersDimensionD
     testing::fakes::ScopedFakeZipArchive scopedZip(zip);
     std::string                          err;
     std::filesystem::path const          archivePath("memory/seek_filter_test.playback");
+    constexpr int                        targetTick = 45;
 
     PlaybackArchiveWriter writer;
     writer.begin(
@@ -398,7 +399,7 @@ TEST(ReplaySnapshotPoseTest, SeekCatchUpDropsTransientEffectsAndOrdersDimensionD
             .displayName     = "SeekFilter",
             .gameVersion     = "1.26.60",
             .protocolVersion = 944,
-            .ticksPerChunk   = 20,
+            .ticksPerChunk   = targetTick + 2,
         },
         poseContext(10.5f, 64.62f, -4.5f, false)
     );
@@ -408,12 +409,13 @@ TEST(ReplaySnapshotPoseTest, SeekCatchUpDropsTransientEffectsAndOrdersDimensionD
     writer.recordCreateLocalPlayer(placeholderLocalPlayer(10.5f, 64.62f, -4.5f));
     writer.recordTick();
 
-    // Tick 1 is inside the particle window when seeking from tick 0 to tick 2.
+    // Tick 1 is outside the final 40 ticks, so only preview catch-up filters these effects.
     writer.recordPacket(protocol::PacketIds::PlaySound, "transient_sound");
     writer.recordPacket(protocol::PacketIds::SpawnParticleEffect, "transient_particle");
     writer.recordPacket(protocol::PacketIds::UpdateBlock, "persistent_block_edit");
-    writer.recordTick();
-    writer.recordTick();
+    for (int tick = 1; tick <= targetTick; ++tick) {
+        writer.recordTick();
+    }
     ASSERT_TRUE(writer.finishAndSave(zip, archivePath, &err)) << err;
 
     for (bool const exportSeek : {true, false}) {
@@ -423,8 +425,8 @@ TEST(ReplaySnapshotPoseTest, SeekCatchUpDropsTransientEffectsAndOrdersDimensionD
         ReplayArchiveDispatch           dispatch;
         backend.streamer().beginExternalStream();
         ASSERT_TRUE(dispatch.open(zip, archivePath, "1.26.60", 944, &err)) << err;
-        ASSERT_TRUE(dispatch.seekToTick(2, backend, {.exportSeek = exportSeek}, &err)) << err;
-        EXPECT_EQ(dispatch.currentTick(), 2);
+        ASSERT_TRUE(dispatch.seekToTick(targetTick, backend, {.exportSeek = exportSeek}, &err)) << err;
+        EXPECT_EQ(dispatch.currentTick(), targetTick);
         backend.streamer().dispatchInjectBatch(runtime, true);
 
         auto const& packets    = runtime.injectedPackets;
@@ -433,8 +435,8 @@ TEST(ReplaySnapshotPoseTest, SeekCatchUpDropsTransientEffectsAndOrdersDimensionD
                 return packet.first == packetId;
             });
         };
-        EXPECT_TRUE(findPacket(protocol::PacketIds::PlaySound) == packets.end());
-        EXPECT_EQ(findPacket(protocol::PacketIds::SpawnParticleEffect) != packets.end(), !exportSeek);
+        EXPECT_EQ(findPacket(protocol::PacketIds::PlaySound) != packets.end(), exportSeek);
+        EXPECT_EQ(findPacket(protocol::PacketIds::SpawnParticleEffect) != packets.end(), exportSeek);
         auto const block = findPacket(protocol::PacketIds::UpdateBlock);
         ASSERT_TRUE(block != packets.end());
         EXPECT_EQ(block->second, "persistent_block_edit");

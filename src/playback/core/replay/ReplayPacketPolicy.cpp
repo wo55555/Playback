@@ -101,6 +101,7 @@ bool shouldDropPacketDuringSeekCatchUp(uint16_t packetId, std::string_view paylo
 bool shouldDropCrossVersionBlockEdit(uint16_t packetId, bool crossVersionMode, uint8_t storageVersion) noexcept {
     namespace PacketIds = protocol::PacketIds;
 
+    // Raw block IDs are version-specific regardless of the terrain source selected for this snapshot.
     return crossVersionMode && storageVersion > 0
         && (packetId == PacketIds::UpdateBlock || packetId == PacketIds::UpdateBlockSynced
             || packetId == PacketIds::UpdateSubChunkBlocks);

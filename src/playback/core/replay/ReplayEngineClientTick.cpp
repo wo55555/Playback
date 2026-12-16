@@ -303,12 +303,8 @@ void ReplayEngine::tickClientTick() {
             if (world.dimensionTransitionPending) {
                 return;
             }
-            auto const gate = mBackend.prepareMutationForSnapshot();
-            if (gate == ports::MutationGateStatus::Failed) {
-                failReplaySession("Backend failed to prepare mutation for snapshot");
-                return;
-            }
-            if (gate == ports::MutationGateStatus::Wait) {
+            if (gateSnapshotMutation("Backend failed to prepare mutation for snapshot")
+                != ports::MutationGateStatus::Ready) {
                 return;
             }
             std::string snapErr;
@@ -420,24 +416,7 @@ void ReplayEngine::tickClientTick() {
         }
 
         if (!mBackend.chunkInjectionHoldsReplay()) {
-            bool needBoundarySnapshotGate = false;
-            {
-                std::lock_guard lock(mMutex);
-                if (!mPendingSeekTick.has_value() && mDispatch->hasPendingChunkBoundary()
-                    && mDispatch->nextChunkForcesSnapshot()) {
-                    needBoundarySnapshotGate = true;
-                }
-            }
-            if (needBoundarySnapshotGate) {
-                auto const snapGate = mBackend.prepareMutationForSnapshot();
-                if (snapGate == ports::MutationGateStatus::Failed) {
-                    failReplaySession("Backend failed to prepare mutation for chunk boundary snapshot");
-                    return;
-                }
-                if (snapGate == ports::MutationGateStatus::Wait) {
-                    return;
-                }
-            }
+            if (gatePendingChunkBoundarySnapshot() != ports::MutationGateStatus::Ready) return;
 
             bool needDequeueSeek  = false;
             int  gateTargetTick   = 0;
