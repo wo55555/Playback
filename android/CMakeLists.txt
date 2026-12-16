@@ -692,6 +692,7 @@ set(PLAYBACK_UNIT_TEST_SOURCES
     "${PLAYBACK_ROOT}/tests/unit/core/file_browser_model_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/format_codec_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/game_runtime_replay_support_test.cpp"
+    "${PLAYBACK_ROOT}/tests/unit/core/game_runtime_replay_native_ports_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/hud_and_overlay_policy_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/input_routing_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/core/offline_tick_gate_test.cpp"

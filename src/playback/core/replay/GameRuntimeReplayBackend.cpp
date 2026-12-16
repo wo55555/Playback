@@ -8,6 +8,7 @@
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayStartGameEnvironment.h"
+#include "playback/integration/CompatClock.h"
 #include "playback/integration/ModDataRegistry.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
@@ -109,14 +110,22 @@ GameRuntimeReplayBackend::~GameRuntimeReplayBackend() {
         mModSessionActive = false;
         integration::ModDataRegistry::instance().endReplaySession();
     }
-    mEntityVisibility.invalidate();
-    mRuntime.clearEntityVisibility();
+    clearEntityVisibility();
     mRuntime.setExportTimelineActive(false);
-    mRuntime.unmountReplayResourcePacks();
+    if (auto* launch = mNativePorts.worldLaunch) {
+        if (mStreamer.hasActiveStream() || serverResourcePackStatus() == ports::ServerResourcePackStatus::Loaded)
+            (void)launch->disableReplayResourcePacks(nullptr);
+    } else {
+        mRuntime.unmountReplayResourcePacks();
+    }
     mRuntime.setWorldEnvActive(false);
 }
 
-void GameRuntimeReplayBackend::setNativePorts(ports::NativeReplayPorts ports) noexcept { mNativePorts = ports; }
+void GameRuntimeReplayBackend::setNativePorts(ports::NativeReplayPorts ports) noexcept {
+    if (ports.entityView != mNativePorts.entityView || ports.observerCamera != mNativePorts.observerCamera)
+        mEntityVisibility.invalidate();
+    mNativePorts = ports;
+}
 
 void GameRuntimeReplayBackend::setTargetGameVersion(std::string_view /*version*/) {}
 
@@ -125,7 +134,8 @@ void GameRuntimeReplayBackend::resetWorldLifecycle() {
     resetScreenPreview();
     setAudioListenerSample({});
     mStreamer.clearAcceptedNativeEntities();
-    mRuntime.cancelPendingWorldLaunch();
+    if (mNativePorts.worldLaunch) mNativePorts.worldLaunch->cancelPendingWorldLaunch();
+    else mRuntime.cancelPendingWorldLaunch();
     mLifecycle.reset();
     mExpectedWorldName.clear();
 }
@@ -153,7 +163,10 @@ void GameRuntimeReplayBackend::clearCameraOverride() { mRuntime.clearCameraOverr
 
 void GameRuntimeReplayBackend::setThirdPerson(bool enabled) { mRuntime.setThirdPerson(enabled); }
 
-void GameRuntimeReplayBackend::setHudHidden(bool hidden) { mRuntime.setHudHidden(hidden); }
+void GameRuntimeReplayBackend::setHudHidden(bool hidden) {
+    mHudHidden = hidden;
+    mRuntime.setHudHidden(hidden);
+}
 
 ports::IGameRuntime& GameRuntimeReplayBackend::runtime() noexcept { return mRuntime; }
 
@@ -182,20 +195,22 @@ void GameRuntimeReplayBackend::setDimensionPollTime(std::optional<std::chrono::s
 ports::ReplayBackendCapabilities GameRuntimeReplayBackend::capabilities() const noexcept {
     auto const caps   = mRuntime.capabilities();
     auto       result = ports::ReplayBackendCapabilities{
-              .supportsLiveWorld       = caps.worldLaunch,
+              .supportsLiveWorld       = caps.worldLaunch || mNativePorts.worldLaunch != nullptr,
               .supportsSeekFreeze      = caps.seekFreeze,
               .supportsDimensionChange = caps.dimensionChange,
               .supportsPersistentChunks =
             caps.packetReplay && caps.packetCodec && caps.persistentBlocks && caps.persistentItems,
-              .supportsResourcePacks = caps.resourcePacks,
-              .supportsMemoryAudio   = caps.memoryAudio,
-              .supportsModData       = true,
-              .supportsScreenPreview = caps.screenPreview,
-              .supportsBlockRaycast  = caps.blockRaycast,
+              .supportsResourcePacks    = caps.resourcePacks || mNativePorts.worldLaunch != nullptr,
+              .supportsMemoryAudio      = caps.memoryAudio,
+              .supportsModData          = true,
+              .supportsScreenPreview    = caps.screenPreview,
+              .supportsBlockRaycast     = caps.blockRaycast || mNativePorts.observerCamera != nullptr,
+              .supportsAsyncWorldReload = mNativePorts.worldLaunch != nullptr,
+              .usesClientTickLoop       = caps.clientTick && mNativePorts.worldLaunch != nullptr,
     };
-    result.supportsCameraRoll      = caps.cameraRoll;
-    result.supportsHideParticles   = caps.hideParticles;
-    result.supportsSolidSky        = caps.solidSky;
+    result.supportsCameraRoll      = caps.cameraRoll || mNativePorts.observerCamera != nullptr;
+    result.supportsHideParticles   = caps.hideParticles || mNativePorts.observerCamera != nullptr;
+    result.supportsSolidSky        = caps.solidSky || mNativePorts.observerCamera != nullptr;
     result.usesFreeCameraViewpoint = (mNativePorts.observerCamera == nullptr);
     return result;
 }
@@ -203,7 +218,7 @@ ports::ReplayBackendCapabilities GameRuntimeReplayBackend::capabilities() const 
 bool GameRuntimeReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const& context, std::string* error) {
     mArchiveHasServerResourcePacks = context.hasServerResourcePacks;
     mServerResourcePackStatus =
-        unmountedPackStatus(mArchiveHasServerResourcePacks, mRuntime.capabilities().resourcePacks);
+        unmountedPackStatus(mArchiveHasServerResourcePacks, capabilities().supportsResourcePacks);
     advanceEnvironmentGeneration();
     mStreamer.resetInjectCounts();
     mDroppedLocalPlayerPackets = 0;
@@ -212,7 +227,24 @@ bool GameRuntimeReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const
     mUsingPersistentChunks = context.usingPersistentChunks;
     mStorageVersion        = static_cast<uint8_t>(std::clamp(context.meta.storageVersion, 0, 255));
     mPersistentDrops       = std::make_shared<PersistentDrops>();
+    mFailedNativeChunks    = 0;
+    mTotalTicks            = context.meta.totalTicks;
     if (error) error->clear();
+    if (auto* launch = mNativePorts.worldLaunch) {
+        mNativeConfigPackets = context.initialConfigPackets;
+        auto const& packets  = mNativeConfigPackets;
+        if (!reloadReplayResourcePacks(context.filePath, error)) {
+            (void)launch->disableReplayResourcePacks(nullptr);
+            return false;
+        }
+        if (!launch->prepareStartGame(packets, error) || !launch->prepareRecordedBlockRegistry(packets, error)
+            || !launch->prepareRecordedItemRegistry(packets, error)
+            || !launch->prepareCustomDimensions(packets, error)) {
+            (void)launch->disableReplayResourcePacks(nullptr);
+            mServerResourcePackStatus = ports::ServerResourcePackStatus::None;
+            return false;
+        }
+    }
     return true;
 }
 
@@ -220,8 +252,16 @@ bool GameRuntimeReplayBackend::reloadReplayResourcePacks(std::filesystem::path c
     using ports::ServerResourcePackStatus;
     auto status = unmountedPackStatus(
         mArchiveHasServerResourcePacks || !replayFile.empty(),
-        mRuntime.capabilities().resourcePacks
+        capabilities().supportsResourcePacks
     );
+    if (auto* launch = mNativePorts.worldLaunch) {
+        bool const mount = !replayFile.empty() && status == ServerResourcePackStatus::None;
+        bool const ok    = mount ? launch->mountReplayResourcePacks(replayFile, mNativeConfigPackets, error)
+                                 : launch->disableReplayResourcePacks(error);
+        if (mount && mArchiveHasServerResourcePacks) status = ServerResourcePackStatus::Loaded;
+        mServerResourcePackStatus = ok ? status : ServerResourcePackStatus::Failed;
+        return ok;
+    }
     if (!replayFile.empty() && status == ServerResourcePackStatus::None) {
         status = mRuntime.mountReplayResourcePacks(replayFile) ? ServerResourcePackStatus::Loaded
                                                                : ServerResourcePackStatus::Failed;
@@ -235,6 +275,10 @@ bool GameRuntimeReplayBackend::reloadReplayResourcePacks(std::filesystem::path c
     }
     if (error) error->clear();
     return true;
+}
+
+bool GameRuntimeReplayBackend::hasPendingReload() const noexcept {
+    return mNativePorts.worldLaunch && mNativePorts.worldLaunch->hasPendingReload();
 }
 
 bool GameRuntimeReplayBackend::schedulePendingReload(
@@ -259,6 +303,7 @@ void GameRuntimeReplayBackend::mergeCompatibilityStats(format::ReplayCompatibili
     report.droppedPackets +=
         static_cast<uint32_t>(std::min<uint64_t>(mStreamer.injectedFailCount(), std::numeric_limits<uint32_t>::max()));
     report.droppedPackets += mDroppedLocalPlayerPackets.load(std::memory_order_relaxed);
+    report.droppedPackets += mFailedNativeChunks;
     report.droppedFrames += mPersistentDrops->mDroppedFrames.load(std::memory_order_relaxed);
     report.droppedBlocks += mPersistentDrops->mDroppedBlocks.load(std::memory_order_relaxed);
     report.droppedItems  += mPersistentDrops->mDroppedItems.load(std::memory_order_relaxed);
@@ -270,13 +315,14 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     resetScreenPreview();
     mSessionFailed   = false;
     auto const caps  = mRuntime.capabilities();
-    if (!caps.worldLaunch) {
+    auto* const launch = mNativePorts.worldLaunch;
+    if (!launch && !caps.worldLaunch) {
         if (error != nullptr) {
             *error = "replay world launcher not ready";
         }
         return false;
     }
-    if (mRuntime.worldsRootPath().empty()) {
+    if (!launch && mRuntime.worldsRootPath().empty()) {
         if (error != nullptr) {
             *error = "replay worlds directory unavailable";
         }
@@ -284,13 +330,21 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     }
 
     mStreamer.beginExternalStream();
-    auto const outcome = mLifecycle.beginReplayWorld(mRuntime, spec);
-    if (!outcome.ok) {
-        mStreamer.endExternalStream();
-        if (error != nullptr) {
-            *error = outcome.error;
+    if (launch) {
+        if (!launch->enterReplayWorld(spec, error)) {
+            mStreamer.endExternalStream();
+            (void)launch->disableReplayResourcePacks(nullptr);
+            mServerResourcePackStatus = ports::ServerResourcePackStatus::None;
+            return false;
         }
-        return false;
+        publishReplayIsolation();
+    } else {
+        auto const outcome = mLifecycle.beginReplayWorld(mRuntime, spec);
+        if (!outcome.ok) {
+            mStreamer.endExternalStream();
+            if (error) *error = outcome.error;
+            return false;
+        }
     }
     mExpectedWorldName = spec.levelName;
     if (caps.screenPreview) mScreenGeneration = std::make_shared<std::atomic<uint64_t>>(0);
@@ -300,11 +354,10 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     mInSnapshot = false;
     mEnvironment.state().reset();
     advanceEnvironmentGeneration();
-    mEntityVisibility.invalidate();
-    mRuntime.clearEntityVisibility();
+    clearEntityVisibility();
     mRuntime.setWorldEnvActive(true);
     // Initial packs are optional; the pack status reports failures independently of world launch.
-    (void)reloadReplayResourcePacks(spec.replayFile);
+    if (!launch) (void)reloadReplayResourcePacks(spec.replayFile);
     integration::ModDataRegistry::instance().beginReplaySession();
     mModSessionActive = true;
 
@@ -315,6 +368,14 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
 }
 
 void GameRuntimeReplayBackend::leaveReplayWorld() {
+    if (auto* view = mNativePorts.entityView) {
+        view->restoreObserverSkin();
+        view->restoreFollowedPlayerHud();
+    }
+    if (auto* chunks = mNativePorts.chunkInjection) {
+        chunks->clearPendingInjectionQueues();
+        chunks->releaseRetainedChunks();
+    }
     mArchiveHasServerResourcePacks = false;
     mServerResourcePackStatus      = ports::ServerResourcePackStatus::None;
     resetPauseState();
@@ -338,18 +399,32 @@ void GameRuntimeReplayBackend::leaveReplayWorld() {
     mInSnapshot = false;
     mEnvironment.state().reset();
     advanceEnvironmentGeneration();
-    mEntityVisibility.invalidate();
-    mRuntime.clearEntityVisibility();
+    clearEntityVisibility();
     mRuntime.setExportTimelineActive(false);
-    mRuntime.unmountReplayResourcePacks();
-    mRuntime.setSolidSky(false, 0);
+    if (!mNativePorts.worldLaunch) mRuntime.unmountReplayResourcePacks();
+    setSolidSky(false, 0);
     mRuntime.setWorldEnvActive(false);
     mRuntime.clearCameraOverride();
-    mLifecycle.beginStop(mRuntime);
+    if (auto* launch = mNativePorts.worldLaunch) {
+        launch->leaveReplayWorld();
+        (void)launch->disableReplayResourcePacks(nullptr);
+        mNativeConfigPackets.clear();
+        mExpectedWorldName.clear();
+        mRuntime.setReplayIsolation(false, false, false);
+    } else {
+        mLifecycle.beginStop(mRuntime);
+    }
 }
 
 void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
-    auto const outcome = mLifecycle.tick(mRuntime, dtSeconds);
+    ReplayWorldLifecycle::TickOutcome outcome;
+    if (auto* launch = mNativePorts.worldLaunch) {
+        launch->tickWorldLaunch();
+        auto const state = launch->observeWorldLaunchState();
+        if (!state.joined || !state.networkReady || state.failed || state.cleanupPending) return;
+    } else {
+        outcome = mLifecycle.tick(mRuntime, dtSeconds);
+    }
     if (outcome.launchFailed || outcome.justFinishedCleanup) {
         mExpectedWorldName.clear();
         resetPauseState();
@@ -368,17 +443,16 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
         mInSnapshot = false;
         mEnvironment.state().reset();
         advanceEnvironmentGeneration();
-        mEntityVisibility.invalidate();
-        mRuntime.clearEntityVisibility();
+        clearEntityVisibility();
         mRuntime.setExportTimelineActive(false);
         mRuntime.unmountReplayResourcePacks();
         mServerResourcePackStatus = ports::ServerResourcePackStatus::None;
-        mRuntime.setSolidSky(false, 0);
+        setSolidSky(false, 0);
         mRuntime.setWorldEnvActive(false);
         mRuntime.clearCameraOverride();
     }
 
-    if (!mLifecycle.hasJoinedReplayWorld() || !mStreamer.hasActiveStream()) {
+    if (!hasJoinedReplayWorld() || !mStreamer.hasActiveStream()) {
         return;
     }
 
@@ -400,7 +474,28 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
     finishSeekDrainIfSettled();
 }
 
+bool GameRuntimeReplayBackend::hasJoinedReplayWorld() const noexcept {
+    return mNativePorts.worldLaunch ? mNativePorts.worldLaunch->observeWorldLaunchState().joined
+                                    : mLifecycle.hasJoinedReplayWorld();
+}
+
 ports::ReplayWorldState GameRuntimeReplayBackend::worldState() const {
+    if (auto* launch = mNativePorts.worldLaunch) {
+        auto const state  = launch->observeWorldLaunchState();
+        bool const failed = state.failed || mDimensionTransitionFailed || mSessionFailed;
+        bool const active = mStreamer.hasActiveStream() || state.joined;
+        bool const ready  = state.joined && state.networkReady && !state.cleanupPending && !failed;
+        return {
+            .active        = active,
+            .joined        = state.joined,
+            .ready         = ready,
+            .transitioning = state.cleanupPending || (active && (!ready || mDimensionCoordinator.isPending())),
+            .dimensionTransitionPending = mDimensionCoordinator.isPending(),
+            .networkReady               = state.networkReady,
+            .failed                     = failed,
+            .readerBoundaryPending      = chunkInjectionHoldsReplay(),
+        };
+    }
     bool const joined            = mLifecycle.hasJoinedReplayWorld();
     bool const transitioning     = mLifecycle.isTransitioning();
     bool const inWorld           = mRuntime.isInWorld();
@@ -428,7 +523,10 @@ void GameRuntimeReplayBackend::onSessionFailure(std::string_view reason) {
     leaveReplayWorld();
 }
 
-void GameRuntimeReplayBackend::sweepOrphanWorldsIfIdle() { mLifecycle.sweepOrphanWorldsIfIdle(mRuntime); }
+void GameRuntimeReplayBackend::sweepOrphanWorldsIfIdle() {
+    if (mNativePorts.worldLaunch) mNativePorts.worldLaunch->sweepOrphanWorldsIfIdle();
+    else mLifecycle.sweepOrphanWorldsIfIdle(mRuntime);
+}
 
 ports::SnapshotPrepareResult
 GameRuntimeReplayBackend::prepareSnapshot(int32_t, core::format::PlaybackSnapshotContext const& ctx) {
@@ -441,6 +539,7 @@ GameRuntimeReplayBackend::prepareSnapshot(int32_t, core::format::PlaybackSnapsho
 }
 
 void GameRuntimeReplayBackend::beginSnapshot(int32_t, core::format::PlaybackSnapshotContext const& ctx) {
+    if (mNativePorts.chunkInjection) mNativePorts.chunkInjection->resetForSnapshot();
     clearPendingPersistentOps();
     mSeekDrainActive = true;
     cancelScreenProbe();
@@ -507,13 +606,12 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
             }
         }
     }
-    // Android has no chunk-injection flag, so only the snapshot window swallows Always-Day rules.
     // Observed before the packet is pushed, matching the previous inline order.
     ObserveResult const observed = mEnvironment.observe(
         packetId,
         payload,
         /*processingSnapshot=*/mInSnapshot,
-        /*chunkInjectionPending=*/false,
+        /*chunkInjectionPending=*/chunkInjectionHoldsReplay(),
         /*timelineChunksStreaming=*/false
     );
     if (observed.consumed) {
@@ -554,11 +652,29 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
             adapted = std::move(transformed.payload);
         }
     }
+    auto const packet = adapted ? std::string_view{*adapted} : forwarded;
+    if (auto* chunks = mNativePorts.chunkInjection; chunks && !mDimensionCoordinator.isPending()) {
+        using ApplyResult = ports::INativeChunkInjection::ApplyResult;
+        std::optional<ApplyResult> result;
+        if (packetId == protocol::PacketIds::FullChunkData) {
+            auto const meta = chunks->decodeLevelChunkMeta(0, packet);
+            if (meta.decoded && !meta.cacheEnabled && meta.clientNeedsToRequestSubchunks)
+                result = chunks->applyRequestModeLevelChunkDirect(packet);
+        } else if (packetId == protocol::PacketIds::SubChunkPacket) {
+            auto const meta = chunks->decodeSubChunkMeta(0, packet);
+            if (meta.decoded && !meta.cacheEnabled) result = chunks->applySubChunkDirect(packet);
+        }
+        if (result) {
+            consumeChunkReceipts();
+            if (*result == ApplyResult::Applied) return;
+            // A direct write that could not claim its target still needs normal queued delivery.
+        }
+    }
     bool const allowSeekParticles =
         mBulkSeekMode && isInSeekParticleWindow(mCurrentTick, mSeekTargetTick, mSeekIsExport);
     auto const ticket = mStreamer.pushExternalPacket(
         packetId,
-        adapted ? std::string_view{*adapted} : forwarded,
+        packet,
         /*isConfiguration=*/false,
         /*isLocalPlayer=*/false,
         mBulkSeekMode,
@@ -645,8 +761,9 @@ void GameRuntimeReplayBackend::clearPendingPersistentOps() {
 }
 
 void GameRuntimeReplayBackend::flushPendingPersistentOps() {
-    if (mPendingPersistentOps.empty() || !mLifecycle.hasJoinedReplayWorld() || !mRuntime.isInWorld()
-        || mDimensionCoordinator.isPending() || !mStreamer.isSettled()) {
+    if (mPendingPersistentOps.empty() || !hasJoinedReplayWorld() || !mRuntime.isInWorld()
+        || mDimensionCoordinator.isPending() || !mStreamer.isSettled()
+        || (mNativePorts.chunkInjection && !mNativePorts.chunkInjection->isReplaySettled())) {
         return;
     }
 
@@ -703,7 +820,20 @@ void GameRuntimeReplayBackend::applyLocalPlayerPayload(std::string_view payload)
 }
 
 void GameRuntimeReplayBackend::applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) {
+    if (mNativePorts.entityView) return mNativePorts.entityView->applyEntityMoves(moves);
     mStreamer.pushExternalEntityMoves(moves, mCurrentTick, mBulkSeekMode);
+}
+
+void GameRuntimeReplayBackend::onLocalViewSamples(std::span<ports::ReplayLocalViewSample const> samples) {
+    if (mNativePorts.entityView) mNativePorts.entityView->applyLocalViewSamples(samples);
+}
+
+void GameRuntimeReplayBackend::holdItemUseBetweenTicks() {
+    if (mNativePorts.entityView) mNativePorts.entityView->holdItemUseBetweenTicks();
+}
+
+void GameRuntimeReplayBackend::beforePreviewTickAdvance(int /*nextTick*/) {
+    if (mNativePorts.entityView) mNativePorts.entityView->beforePreviewTickAdvance();
 }
 
 bool GameRuntimeReplayBackend::shouldDispatchMemorySounds() const noexcept {
@@ -828,9 +958,13 @@ void GameRuntimeReplayBackend::setWeatherOverride(ReplayWeatherMode mode) {
     mEnvironment.enforce(buildEnvironmentSample());
 }
 
-void GameRuntimeReplayBackend::setSolidSky(bool enabled, uint32_t color) { mRuntime.setSolidSky(enabled, color); }
+void GameRuntimeReplayBackend::setSolidSky(bool enabled, uint32_t color) {
+    if (mNativePorts.observerCamera) mNativePorts.observerCamera->setSolidSky(enabled, color);
+    else mRuntime.setSolidSky(enabled, color);
+}
 
 void GameRuntimeReplayBackend::resetSeekState() {
+    if (mBulkSeekMode && mNativePorts.chunkInjection) mNativePorts.chunkInjection->setNativeChunkSuppression(false);
     mBulkSeekMode         = false;
     mSeekTargetTick       = -1;
     mSeekIsExport         = false;
@@ -849,7 +983,7 @@ void GameRuntimeReplayBackend::resetPauseState() {
 
 bool GameRuntimeReplayBackend::shouldFreezeLevel() const noexcept {
     return mIsPaused && !mExportTimelineActive && mSeekTargetTick < 0 && !mBulkSeekMode && !mInSnapshot
-        && mLifecycle.hasJoinedReplayWorld();
+        && hasJoinedReplayWorld();
 }
 
 void GameRuntimeReplayBackend::syncLevelSimPause(bool freeze) {
@@ -858,12 +992,30 @@ void GameRuntimeReplayBackend::syncLevelSimPause(bool freeze) {
     mLevelSimFrozen = freeze;
 }
 
+bool GameRuntimeReplayBackend::beginClientTick() {
+    if (!mNativePorts.worldLaunch) return true;
+    auto const world = worldState();
+    if (!world.ready || world.dimensionTransitionPending) return false;
+    enforceReplayWorldTime();
+    return true;
+}
+
+void GameRuntimeReplayBackend::onWorldReady() {
+    if (mNativePorts.worldLaunch) {
+        publishReplayIsolation();
+        advanceEnvironmentGeneration();
+        (void)mRuntime.takePendingSubChunkRequests();
+    }
+    publishCompatSnapshot();
+}
+
 void GameRuntimeReplayBackend::endClientTick(bool freezeLevel) { syncLevelSimPause(freezeLevel); }
 
 void GameRuntimeReplayBackend::enforceReplayWorldTime(std::optional<float> partialTickOverride) {
     (void)invalidateInjectedEnvironment();
     applyStartGameDaylightStop();
     mEnvironment.enforce(buildEnvironmentSample(partialTickOverride));
+    if (mNativePorts.observerCamera) mNativePorts.observerCamera->tickWeatherRendererIfNeeded();
 }
 
 void GameRuntimeReplayBackend::advanceEnvironmentGeneration() {
@@ -959,6 +1111,16 @@ void GameRuntimeReplayBackend::beforeSeekCatchUpTick(
     }
 }
 
+bool GameRuntimeReplayBackend::canRedirectSeekInPlace(int newTargetTick, bool duringChunkInjection) const {
+    return mNativePorts.worldLaunch && mSeekTargetTick >= 0 && newTargetTick >= mCurrentTick && !mSeekIsExport
+        && !mExportTimelineActive && !mInSnapshot && !shouldInterruptCurrentTick()
+        && (!duringChunkInjection || !chunkInjectionHoldsReplay());
+}
+
+bool GameRuntimeReplayBackend::onSeekWindowEntered(int /*currentTick*/, int /*targetTick*/, bool /*exportSeek*/) {
+    return chunkInjectionHoldsReplay();
+}
+
 void GameRuntimeReplayBackend::onSeekRedirectedInPlace(int newTargetTick, bool /*duringChunkInjection*/) {
     if (mPendingScreenProbe || mPendingScreenOpen) cancelScreenProbe();
     mSeekTargetTick = newTargetTick;
@@ -975,6 +1137,7 @@ void GameRuntimeReplayBackend::onSeekFinished(int landedTick, bool resumeAfterSe
 }
 
 void GameRuntimeReplayBackend::setBulkSeekMode(bool active) {
+    if (mNativePorts.chunkInjection) mNativePorts.chunkInjection->setNativeChunkSuppression(active);
     mBulkSeekMode = active;
     if (active) {
         syncLevelSimPause(false);
@@ -987,6 +1150,7 @@ void GameRuntimeReplayBackend::setBulkSeekMode(bool active) {
 }
 
 void GameRuntimeReplayBackend::discardQueuedDispatches() {
+    if (mNativePorts.chunkInjection) mNativePorts.chunkInjection->clearPendingInjectionQueues();
     clearPendingPersistentOps();
     mStreamer.clearPendingQueues();
     if (mPendingScreenProbe || mPendingScreenOpen) cancelScreenProbe();
@@ -1009,7 +1173,48 @@ bool GameRuntimeReplayBackend::isSeekDrainPending() const noexcept {
     return mSeekDrainActive.load(std::memory_order_acquire);
 }
 
+void GameRuntimeReplayBackend::onLocalCameraOffset(ports::ReplayCameraOffsetEvent const& event) {
+    if (mNativePorts.observerCamera) mNativePorts.observerCamera->applyLocalCameraOffset(event);
+}
+
+void GameRuntimeReplayBackend::onPlaybackSpeedChanged(float speed) {
+    mPlaybackSpeed = speed;
+    if (mNativePorts.observerCamera) mNativePorts.observerCamera->onPlaybackSpeedChanged(speed);
+}
+
+void GameRuntimeReplayBackend::onExportCompatCameraChanged(
+    state::editing::model::CameraKeyframeMode mode,
+    std::optional<std::string_view>           subject
+) {
+    if (mNativePorts.observerCamera) mNativePorts.observerCamera->onExportCompatCameraChanged(mode, subject);
+}
+
+void GameRuntimeReplayBackend::publishCompatSnapshot() const {
+    if (!mNativePorts.observerCamera) return;
+    integration::CompatSessionSnapshot snapshot{};
+    if (mStreamer.hasActiveStream()) {
+        snapshot.replayActive      = true;
+        snapshot.previewing        = !mExportTimelineActive;
+        snapshot.paused            = mIsPaused && !mExportTimelineActive;
+        snapshot.catchingUp        = mSeekTargetTick >= 0 || mBulkSeekMode;
+        snapshot.firstPersonFollow = mFollowingRecorderFirstPerson;
+        snapshot.thirdPersonFollow = mFollowingRecorder && !mFollowingRecorderFirstPerson;
+        snapshot.wholeHudHidden    = mHudHidden;
+        snapshot.currentTick       = mCurrentTick;
+        snapshot.totalTicks        = mTotalTicks;
+        snapshot.playbackSpeed     = mPlaybackSpeed;
+        snapshot.replayTimeSeconds = mCurrentTick / 20.0;
+    }
+    mNativePorts.observerCamera->publishCompatSnapshot(snapshot);
+}
+
 void GameRuntimeReplayBackend::setObserverPose(keyframe::CameraRenderState const& pose) {
+    if (auto* camera = mNativePorts.observerCamera) {
+        camera->setObserverPose(pose);
+        camera->pinCameraForRender(pose);
+        camera->setCameraRoll(pose.roll);
+        return;
+    }
     mRuntime.applyCameraOverride(pose.x, pose.y, pose.z, pose.yaw, pose.pitch, pose.fov);
 }
 
@@ -1017,7 +1222,8 @@ state::editing::model::Vec3 GameRuntimeReplayBackend::clipCameraRay(
     state::editing::model::Vec3 const& anchor,
     state::editing::model::Vec3 const& target
 ) const {
-    if (!mRuntime.capabilities().blockRaycast || !mLifecycle.hasJoinedReplayWorld() || !mRuntime.isInWorld()
+    if (mNativePorts.observerCamera) return mNativePorts.observerCamera->clipCameraRay(anchor, target);
+    if (!mRuntime.capabilities().blockRaycast || !hasJoinedReplayWorld() || !mRuntime.isInWorld()
         || mDimensionCoordinator.isPending())
         return target;
     float const distance = std::hypot(target.x - anchor.x, target.y - anchor.y, target.z - anchor.z);
@@ -1027,9 +1233,39 @@ state::editing::model::Vec3 GameRuntimeReplayBackend::clipCameraRay(
     return {hit->x, hit->y, hit->z};
 }
 
+void GameRuntimeReplayBackend::consumeChunkReceipts() {
+    auto* chunks = mNativePorts.chunkInjection;
+    for (auto const& receipt : chunks->takeCompletionReceipts()) {
+        if (receipt.succeeded) (void)chunks->retainChunk(receipt.dimensionId, receipt.column);
+        else ++mFailedNativeChunks;
+    }
+}
+
+ports::InjectionDrainStatus GameRuntimeReplayBackend::drainPendingInjection(
+    std::optional<std::chrono::steady_clock::time_point> deadline,
+    bool                                                 isExportSeek
+) {
+    if (!mNativePorts.chunkInjection) return ports::InjectionDrainStatus::Idle;
+    auto const status = mNativePorts.chunkInjection->drainPendingInjection(deadline, isExportSeek);
+    consumeChunkReceipts();
+    return status;
+}
+
+bool GameRuntimeReplayBackend::chunkInjectionHoldsReplay() const noexcept {
+    return mNativePorts.chunkInjection && mNativePorts.chunkInjection->chunkInjectionHoldsReplay();
+}
+
+bool GameRuntimeReplayBackend::flushSeekLandingChunks() {
+    if (!mNativePorts.chunkInjection) return true;
+    bool const ok = mNativePorts.chunkInjection->flushSeekLandingChunks();
+    consumeChunkReceipts();
+    return ok;
+}
+
 bool GameRuntimeReplayBackend::isReplaySettled() const {
     return !mStreamer.drainState().anyPending() && mPendingPersistentOps.empty()
-        && mPersistentInFlight->load(std::memory_order_acquire) == 0 && !worldState().dimensionTransitionPending;
+        && mPersistentInFlight->load(std::memory_order_acquire) == 0 && !worldState().dimensionTransitionPending
+        && (!mNativePorts.chunkInjection || mNativePorts.chunkInjection->isReplaySettled());
 }
 
 void GameRuntimeReplayBackend::moveExportObserver(keyframe::CameraRenderState const& pose) { setObserverPose(pose); }
@@ -1173,7 +1409,7 @@ void GameRuntimeReplayBackend::trackScreenPacket(uint16_t packetId, std::string_
 bool GameRuntimeReplayBackend::canOpenScreenPreview() const {
     return mScreenGeneration && mFollowingRecorder && mSeekTargetTick < 0 && !mBulkSeekMode && !mInSnapshot
         && !mExportInitializing && !isWaitingForScreenClose() && !mScreenPreviewState.active()
-        && !mDimensionCoordinator.isPending() && mLifecycle.hasJoinedReplayWorld() && mRuntime.isInWorld();
+        && !mDimensionCoordinator.isPending() && hasJoinedReplayWorld() && mRuntime.isInWorld();
 }
 
 void GameRuntimeReplayBackend::openScreenPreview(RecordedScreen const& screen) {
@@ -1268,7 +1504,7 @@ void GameRuntimeReplayBackend::consumeScreenOpen() {
 }
 
 void GameRuntimeReplayBackend::dispatchScreenPacket(uint16_t packetId, std::string payload, bool closing) {
-    if (!mScreenGeneration || !mLifecycle.hasJoinedReplayWorld() || !mRuntime.isInWorld()) return;
+    if (!mScreenGeneration || !hasJoinedReplayWorld() || !mRuntime.isInWorld()) return;
     // A replacement invalidates a queued opener, but its predecessor's close must still run in this world.
     mRuntime.enqueueGameThread([runtime    = &mRuntime,
                                 session    = std::weak_ptr{mScreenGeneration},
@@ -1305,13 +1541,17 @@ void GameRuntimeReplayBackend::applyEntityVisibility(
             static_cast<std::size_t>(subjectGeneration),
             [this](std::string_view key) { return mStreamer.resolveSubjectRawId(key); }
         )) {
-        mRuntime.setEntityVisibility(*update);
+        if (mNativePorts.entityView) mNativePorts.entityView->setEntityVisibility(*update);
+        else mRuntime.setEntityVisibility(*update);
+        if (mNativePorts.observerCamera) mNativePorts.observerCamera->setHideParticles(update->hideParticles);
     }
 }
 
 void GameRuntimeReplayBackend::clearEntityVisibility() {
     mEntityVisibility.invalidate();
-    mRuntime.clearEntityVisibility();
+    if (mNativePorts.entityView) mNativePorts.entityView->clearEntityVisibility();
+    else mRuntime.clearEntityVisibility();
+    if (mNativePorts.observerCamera) mNativePorts.observerCamera->setHideParticles(false);
 }
 
 void GameRuntimeReplayBackend::invalidateEntityVisibility() noexcept { mEntityVisibility.invalidate(); }
@@ -1367,6 +1607,13 @@ void GameRuntimeReplayBackend::pollDimensionTransition(std::chrono::steady_clock
 }
 
 void GameRuntimeReplayBackend::publishReplayIsolation(std::optional<bool> dimensionPendingOverride) {
+    if (mNativePorts.worldLaunch) {
+        bool const active  = mStreamer.hasActiveStream();
+        bool const joined  = active && hasJoinedReplayWorld();
+        bool const pending = dimensionPendingOverride.value_or(mDimensionCoordinator.isPending());
+        mRuntime.setReplayIsolation(active, joined, joined && !pending);
+        return;
+    }
     auto const phase = mLifecycle.phase();
     if (phase == ReplayWorldPhase::InReplayWorld) {
         mRuntime.setReplayIsolation(true, true, !dimensionPendingOverride.value_or(mDimensionCoordinator.isPending()));
@@ -1478,6 +1725,7 @@ void GameRuntimeReplayBackend::resetDimensionTracking() noexcept {
 }
 
 std::optional<ports::CapturedCameraPose> GameRuntimeReplayBackend::captureClientCamera() const {
+    if (mNativePorts.observerCamera) return mNativePorts.observerCamera->captureClientCamera();
     ports::LivePose const pose = mRuntime.readLivePose();
     if (!pose.valid) {
         return std::nullopt;

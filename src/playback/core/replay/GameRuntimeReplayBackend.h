@@ -40,6 +40,7 @@ public:
     GameRuntimeReplayBackend& operator=(GameRuntimeReplayBackend&&)      = delete;
 
     void                                                  setNativePorts(ports::NativeReplayPorts ports) noexcept;
+    [[nodiscard]] ports::IWorldPicker* worldPicker() const noexcept { return mNativePorts.observerCamera; }
     void                                                  setTargetGameVersion(std::string_view version) override;
     void                                                  resetWorldLifecycle() override;
     void                                                  setPacketCaptureEnabled(bool enabled) override;
@@ -75,6 +76,7 @@ public:
     onArchiveOpened(ports::ReplayArchiveContext const& context, std::string* error = nullptr) override;
     [[nodiscard]] bool
     reloadReplayResourcePacks(std::filesystem::path const& replayFile, std::string* error = nullptr) override;
+    [[nodiscard]] bool hasPendingReload() const noexcept override;
     [[nodiscard]] bool schedulePendingReload(
         std::filesystem::path const& filePath,
         int                          restoreTick,
@@ -103,6 +105,14 @@ public:
     void               beginDimensionChange(int32_t dimensionId) override;
     void               applyLocalPlayerPayload(std::string_view payload) override;
     void               applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) override;
+    void               onLocalViewSamples(std::span<ports::ReplayLocalViewSample const> samples) override;
+    void               onLocalCameraOffset(ports::ReplayCameraOffsetEvent const& event) override;
+    void               onPlaybackSpeedChanged(float speed) override;
+    void               publishCompatSnapshot() const override;
+    void               onExportCompatCameraChanged(
+                      state::editing::model::CameraKeyframeMode mode,
+                      std::optional<std::string_view>           subject
+                  ) override;
     [[nodiscard]] bool shouldDispatchMemorySounds() const noexcept override;
     void               onMemorySound(ports::ReplayMemorySoundEvent const& event) override;
     void               onModData(ports::ReplayModRecordEvent const& event) override;
@@ -112,8 +122,18 @@ public:
     void beforeSeekCatchUpTick(int currentTick, int targetTick, bool exportSeek, bool bulkCatchUp) override;
     void onSeekFinished(int landedTick, bool resumeAfterSeek) override;
     void onSeekRedirectedInPlace(int newTargetTick, bool duringChunkInjection) override;
+    [[nodiscard]] bool canRedirectSeekInPlace(int newTargetTick, bool duringChunkInjection) const override;
+    [[nodiscard]] bool onSeekWindowEntered(int currentTick, int targetTick, bool exportSeek) override;
+    [[nodiscard]] bool flushSeekLandingChunks() override;
     void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt) override;
+    [[nodiscard]] bool beginClientTick() override;
     void endClientTick(bool freezeLevel) override;
+    void               onWorldReady() override;
+    [[nodiscard]] ports::InjectionDrainStatus
+    drainPendingInjection(std::optional<std::chrono::steady_clock::time_point> deadline, bool isExportSeek) override;
+    [[nodiscard]] bool chunkInjectionHoldsReplay() const noexcept override;
+    void               holdItemUseBetweenTicks() override;
+    void               beforePreviewTickAdvance(int nextTick) override;
     void setTimeOfDayOverride(std::optional<double> ticks) override;
     void setWeatherOverride(ReplayWeatherMode mode) override;
     void setSolidSky(bool enabled, uint32_t color) override;
@@ -149,6 +169,8 @@ public:
     void invalidateEntityVisibility() noexcept override;
 
 private:
+    [[nodiscard]] bool     hasJoinedReplayWorld() const noexcept;
+    void                   consumeChunkReceipts();
     DimensionEnsureOutcome ensureDimension(
         int32_t                               dimensionId,
         std::optional<ports::LivePose>        pose,
@@ -235,6 +257,11 @@ private:
 
     ports::IGameRuntime&        mRuntime;
     ports::NativeReplayPorts    mNativePorts{};
+    std::vector<format::SerializedPacket> mNativeConfigPackets;
+    uint32_t                              mFailedNativeChunks{0};
+    int32_t                               mTotalTicks{0};
+    float                                 mPlaybackSpeed{1.0f};
+    bool                                  mHudHidden{false};
     GameRuntimeWorldEnvironment mWorldEnvironment{mRuntime};
     WorldEnvironmentApplier     mEnvironment{mWorldEnvironment};
     ReplayWorldLifecycle        mLifecycle;

@@ -21,6 +21,13 @@ struct CompatSessionSnapshot;
 
 namespace playback::ports {
 
+struct NativeWorldLaunchState {
+    bool joined{false};
+    bool networkReady{false};
+    bool failed{false};
+    bool cleanupPending{false};
+};
+
 class INativeWorldLaunch {
 public:
     using ConfigurationPackets = std::span<core::format::SerializedPacket const>;
@@ -42,6 +49,10 @@ public:
     [[nodiscard]] virtual bool
     schedulePendingReload(std::filesystem::path const& filePath, int restoreTick, std::string* error) = 0;
     [[nodiscard]] virtual bool hasPendingReload() const noexcept                                      = 0;
+
+    [[nodiscard]] virtual NativeWorldLaunchState observeWorldLaunchState() const noexcept = 0;
+    virtual void                                 cancelPendingWorldLaunch()               = 0;
+    virtual void                                 tickWorldLaunch()                        = 0;
 };
 
 class INativeChunkInjection {
@@ -69,6 +80,11 @@ public:
     drainPendingInjection(std::optional<std::chrono::steady_clock::time_point> deadline, bool isExportSeek) = 0;
     [[nodiscard]] virtual bool                           isReplaySettled() const                            = 0;
     [[nodiscard]] virtual std::vector<CompletionReceipt> takeCompletionReceipts()                           = 0;
+
+    virtual void               resetForSnapshot()                         = 0;
+    virtual void               clearPendingInjectionQueues()              = 0;
+    [[nodiscard]] virtual bool flushSeekLandingChunks()                   = 0;
+    [[nodiscard]] virtual bool chunkInjectionHoldsReplay() const noexcept = 0;
 };
 
 class INativeEntityView {
@@ -86,6 +102,9 @@ public:
     [[nodiscard]] virtual std::unique_ptr<RenderPoseScope>
                                createReplayEntityRenderScope(core::replay::ReplaySampleTime const& sample)          = 0;
     virtual void               applyEntityMoves(std::span<core::format::EntityMoveSample const> moves)              = 0;
+    virtual void               applyLocalViewSamples(std::span<ReplayLocalViewSample const> samples)                = 0;
+    virtual void               holdItemUseBetweenTicks()                                                            = 0;
+    virtual void               beforePreviewTickAdvance()                                                           = 0;
     virtual void               updateEntityComponents(int64_t actorId, uint16_t packetId, std::string_view payload) = 0;
     virtual void               applyObserverSkin(int64_t playerId)                                                  = 0;
     virtual void               restoreObserverSkin()                                                                = 0;
@@ -120,6 +139,14 @@ public:
     virtual void setHideParticles(bool hidden)                                                                = 0;
     virtual void setCameraRoll(float degrees)                                                                 = 0;
     virtual void publishCompatSnapshot(integration::CompatSessionSnapshot const& snapshot) const              = 0;
+
+    virtual void applyLocalCameraOffset(ReplayCameraOffsetEvent const& event) = 0;
+    virtual void onPlaybackSpeedChanged(float speed)                          = 0;
+    virtual void onExportCompatCameraChanged(
+        state::editing::model::CameraKeyframeMode mode,
+        std::optional<std::string_view>           subject
+    )                                          = 0;
+    virtual void tickWeatherRendererIfNeeded() = 0;
 };
 
 struct NativeReplayPorts {
