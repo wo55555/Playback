@@ -199,6 +199,7 @@ public:
         (void)filePath;
         (void)restoreTick;
     }
+    virtual void reloadReplayResourcePacks(std::filesystem::path const& replayFile) { (void)replayFile; }
     virtual void mergeCompatibilityStats(core::format::ReplayCompatibilityReport& report) const { (void)report; }
     virtual void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt) {
         (void)partialTickOverride;

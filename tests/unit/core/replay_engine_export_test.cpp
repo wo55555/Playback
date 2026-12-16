@@ -453,15 +453,18 @@ TEST(ReplayEngineExportTest, ExportObserverViewpointUsesFreeCameraNotLiveActor) 
     ASSERT_TRUE(writer.finishAndSave(zip, "memory/export_observer.playback", &error)) << error;
 
     FakeGameRuntime runtime;
-    // An empty worlds root joins the world already loaded in memory, so export settle does not wait on a launch.
     runtime.caps.worldLaunch = true;
-    runtime.worldsRoot.clear();
-    runtime.inWorld = true;
+    runtime.worldsRoot       = "memory/worlds";
+    runtime.inWorld          = false;
     // Actor pose left by a scrub. Distinct from the free camera the editor shows.
     runtime.livePose = ports::LivePose{1.50f, 50.72f, 102.50f, 90.0f, -15.0f, 60.0f, true};
 
     ReplayEngine engine(runtime);
     ASSERT_TRUE(engine.start("memory/export_observer.playback")) << "runtime engine failed to start";
+    // The second frame completes the dedicated world launch and primes the initial snapshot.
+    runtime.inWorld = true;
+    engine.tickFrame(0.25f);
+    engine.tickFrame(0.25f);
     EXPECT_TRUE(engine.isPaused());
     EXPECT_TRUE(runtime.simulationPaused);
     // The primed snapshot stays queued, so the world is not settled. Export still asks for the observer

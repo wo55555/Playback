@@ -56,6 +56,7 @@ public:
 
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override;
     void                                           onArchiveOpened(ports::ReplayArchiveContext const& context) override;
+    void reloadReplayResourcePacks(std::filesystem::path const& replayFile) override;
     void mergeCompatibilityStats(format::ReplayCompatibilityReport& report) const override;
 
     // World lifecycle
@@ -94,6 +95,8 @@ public:
     void setBulkSeekMode(bool active) override;
     void clearPendingDispatches() override;
     [[nodiscard]] bool isSeekDrainPending() const noexcept override;
+    [[nodiscard]] bool shouldInterruptCurrentTick() const noexcept override;
+    void               onSessionFailure(std::string_view reason) override;
 
     [[nodiscard]] bool                      isWaitingForScreenClose() const noexcept override;
     [[nodiscard]] ports::MutationGateStatus prepareMutationForSnapshot() override;
@@ -128,6 +131,7 @@ private:
     );
     void pollDimensionTransition(std::chrono::steady_clock::time_point now);
     void resetDimensionTracking() noexcept;
+    void publishReplayIsolation(std::optional<bool> dimensionPendingOverride = std::nullopt);
 
     using PendingPersistentOp = std::variant<format::PersistentBlockUpdates, format::PersistentItemUpdateEntry>;
     struct PersistentDrops {
@@ -217,6 +221,7 @@ private:
     // Last dimension this backend has accepted. -1 until a snapshot or ChangeDimension names one.
     int32_t                                              mAcceptedDimensionId{-1};
     bool                                                 mDimensionTransitionFailed{false};
+    bool                                                 mSessionFailed{false};
     std::optional<std::chrono::steady_clock::time_point> mDimensionPollTime;
     // True between beginSnapshot and endSnapshot. GameRulesChanged daylight rules are swallowed then.
     bool mInSnapshot{false};

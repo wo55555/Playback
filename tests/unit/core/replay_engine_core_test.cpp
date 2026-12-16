@@ -202,7 +202,7 @@ void populateSampleRoster(ReplayEntityRoster& roster) {
 
 // --- ReplayClock tests ---
 
-TEST(ReplayClockTest, AdvancesWrapsPausesAndSamplesRenderTimes) {
+TEST(ReplayClockTest, AdvancesPausesAtEndAndSamplesRenderTimes) {
     EXPECT_NEAR(ReplayClock::snapPlaybackSpeed(1.05f), 1.0f, 1e-3f);
     EXPECT_NEAR(ReplayClock::stepPlaybackSpeed(1.0f, 1), 2.0f, 1e-3f);
     EXPECT_NEAR(ReplayClock::stepPlaybackSpeed(1.0f, -1), 0.5f, 1e-3f);
@@ -211,7 +211,7 @@ TEST(ReplayClockTest, AdvancesWrapsPausesAndSamplesRenderTimes) {
     clock.reset(10, false);
     auto const adv1 = clock.advanceFrame(0.15f);
     EXPECT_EQ(adv1.steps, 3);
-    EXPECT_FALSE(adv1.wrappedToStart);
+    EXPECT_FALSE(adv1.reachedEnd);
     EXPECT_EQ(clock.currentTick(), 3);
 
     clock.setPaused(true);
@@ -222,12 +222,13 @@ TEST(ReplayClockTest, AdvancesWrapsPausesAndSamplesRenderTimes) {
     clock.setPaused(false);
     // advanceFrame clamps dtSeconds to 0.25s (5 ticks at 1x) to guard against frame hitches.
     auto const advMid  = clock.advanceFrame(0.25f);
-    auto const advWrap = clock.advanceFrame(0.25f);
+    auto const advEnd  = clock.advanceFrame(0.25f);
     EXPECT_EQ(advMid.steps, 5);
-    EXPECT_FALSE(advMid.wrappedToStart);
-    EXPECT_TRUE(advWrap.wrappedToStart);
-    EXPECT_GE(clock.currentTick(), 0);
-    EXPECT_LT(clock.currentTick(), 10);
+    EXPECT_FALSE(advMid.reachedEnd);
+    EXPECT_TRUE(advEnd.reachedEnd);
+    EXPECT_FALSE(advEnd.worldSeekTarget.has_value());
+    EXPECT_TRUE(clock.isPaused());
+    EXPECT_EQ(clock.currentTick(), 9);
 
     auto const inactiveSample = clock.entityRenderSampleTime(false);
     EXPECT_FALSE(inactiveSample.has_value());
@@ -236,6 +237,38 @@ TEST(ReplayClockTest, AdvancesWrapsPausesAndSamplesRenderTimes) {
     auto const activeCamSample = clock.cameraRenderSampleTime(true);
     ASSERT_TRUE(activeCamSample.has_value());
     EXPECT_EQ(activeCamSample->floorTick(), 4);
+}
+
+state::editing::model::FreezeTrack freezeFromTickTwoUntilFive() {
+    state::editing::model::FreezeTrack track;
+    track.present       = true;
+    track.enabled       = true;
+    track.keysByTick[2] = {.frozen = true, .frozenDelay = 0};
+    track.keysByTick[5] = {.frozen = false, .frozenDelay = 0};
+    return track;
+}
+
+TEST(ReplayClockTest, HoldsWorldDuringFreezeAndSeeksOnRelease) {
+    ReplayClock clock;
+    clock.reset(6, false);
+    clock.setFreezeTrack(freezeFromTickTwoUntilFive());
+    EXPECT_EQ(clock.worldTargetTickForPlayhead(1), 1);
+    EXPECT_EQ(clock.worldTargetTickForPlayhead(4), 2);
+    EXPECT_EQ(clock.worldTargetTickForPlayhead(5), 5);
+    EXPECT_EQ(clock.advanceFrame(0.1f).steps, 2);
+
+    auto const frozen = clock.advanceFrame(0.1f);
+    EXPECT_EQ(frozen.steps, 0);
+    EXPECT_FALSE(frozen.worldSeekTarget.has_value());
+    EXPECT_EQ(clock.currentTick(), 4);
+    EXPECT_EQ(clock.appliedTick(), 2);
+
+    auto const release = clock.advanceFrame(0.05f);
+    EXPECT_EQ(release.worldSeekTarget, std::optional<int>{5});
+    EXPECT_EQ(release.steps, 0);
+    EXPECT_TRUE(clock.advanceFrame(0.05f).reachedEnd);
+    EXPECT_TRUE(clock.isPaused());
+    EXPECT_EQ(clock.currentTick(), 5);
 }
 
 // ReplaySession.cpp:916-938 and ReplayPlaybackClock.cpp:111-118. Entity pose trails the camera by one tick;
@@ -849,7 +882,7 @@ TEST(ReplayWorldLifecycleTest, ForwardsNativeSpecWithoutWritingLevelDat) {
     ReplayWorldLifecycle lifecycle;
     auto const           outcome = lifecycle.beginReplayWorld(runtime, spec);
     EXPECT_TRUE(outcome.ok);
-    EXPECT_FALSE(outcome.enteredImmediately);
+    EXPECT_FALSE(lifecycle.hasJoinedReplayWorld());
     ASSERT_EQ(runtime.launchedWorlds.size(), 1u);
     EXPECT_TRUE(isReplayWorldId(runtime.launchedWorlds.front().first));
     EXPECT_EQ(runtime.lastLaunchedLevelName, spec.levelName);
@@ -875,7 +908,7 @@ TEST(ReplayWorldLifecycleTest, ForwardsNativeSpecWithoutWritingLevelDat) {
     EXPECT_FALSE(wroteLevelDat);
 }
 
-TEST(ReplayWorldLifecycleTest, TransitionsInMemoryWithoutFilesystemWorldRoot) {
+TEST(ReplayWorldLifecycleTest, RejectsExistingWorldWhenLaunchOrWorldsRootUnavailable) {
     ReplayWorldSpec spec{};
     spec.levelName        = "Unit Test Void";
     spec.useVoidGenerator = true;
@@ -883,27 +916,25 @@ TEST(ReplayWorldLifecycleTest, TransitionsInMemoryWithoutFilesystemWorldRoot) {
 
     FakeGameRuntime runtime;
     runtime.caps.worldLaunch = false;
-    runtime.inWorld          = false;
+    runtime.inWorld          = true;
+    runtime.worldsRoot       = "memory/worlds";
 
     ReplayWorldLifecycle lifecycle;
     EXPECT_EQ(lifecycle.phase(), ReplayWorldPhase::Idle);
     auto const notReady = lifecycle.beginReplayWorld(runtime, spec);
     EXPECT_FALSE(notReady.ok);
-    EXPECT_FALSE(notReady.enteredImmediately);
+    EXPECT_FALSE(lifecycle.hasJoinedReplayWorld());
     EXPECT_FALSE(notReady.error.empty());
 
     runtime.caps.worldLaunch = true;
     runtime.worldsRoot.clear();
-    runtime.inWorld          = true;
-    auto const immediateJoin = lifecycle.beginReplayWorld(runtime, spec);
-    EXPECT_TRUE(immediateJoin.ok);
-    EXPECT_TRUE(immediateJoin.enteredImmediately);
-    EXPECT_TRUE(lifecycle.hasJoinedReplayWorld());
+    auto const missingRoot = lifecycle.beginReplayWorld(runtime, spec);
+    EXPECT_FALSE(missingRoot.ok);
+    EXPECT_FALSE(missingRoot.error.empty());
+    EXPECT_FALSE(lifecycle.hasJoinedReplayWorld());
     EXPECT_FALSE(lifecycle.hasLaunchedReplayWorld());
     EXPECT_FALSE(lifecycle.isTransitioning());
-    EXPECT_EQ(lifecycle.phase(), ReplayWorldPhase::InReplayWorld);
-
-    lifecycle.beginStop(runtime);
+    EXPECT_TRUE(runtime.launchedWorlds.empty());
     EXPECT_EQ(lifecycle.phase(), ReplayWorldPhase::Idle);
     EXPECT_TRUE(lifecycle.activeLevelId().empty());
     EXPECT_TRUE(lifecycle.activeWorldDir().empty());
@@ -1493,7 +1524,8 @@ TEST(GameRuntimeReplayBackendTest, StreamsSnapshotsEntityMovesAndSubChunkWaves) 
     FakeGameRuntime runtime;
     runtime.caps.worldLaunch  = true;
     runtime.caps.packetReplay = true;
-    runtime.inWorld           = true;
+    runtime.inWorld           = false;
+    runtime.worldsRoot        = "memory/worlds";
 
     GameRuntimeReplayBackend backend(runtime);
 
@@ -1504,6 +1536,10 @@ TEST(GameRuntimeReplayBackendTest, StreamsSnapshotsEntityMovesAndSubChunkWaves) 
 
     std::string err;
     ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
+    runtime.inWorld = true;
+    backend.tickWorldLifecycle(0.25f);
+    backend.tickWorldLifecycle(0.25f);
+    ASSERT_TRUE(backend.worldState().joined);
     EXPECT_TRUE(backend.streamer().hasActiveStream());
 
     PlaybackSnapshotContext ctx{};
@@ -1586,7 +1622,8 @@ TEST(GameRuntimeReplayBackendTest, ClearsTrackedObjectivesBeforeNextSnapshot) {
     FakeGameRuntime runtime;
     runtime.caps.worldLaunch  = true;
     runtime.caps.packetReplay = true;
-    runtime.inWorld           = true;
+    runtime.inWorld           = false;
+    runtime.worldsRoot        = "memory/worlds";
 
     GameRuntimeReplayBackend backend(runtime);
 
@@ -1596,6 +1633,10 @@ TEST(GameRuntimeReplayBackendTest, ClearsTrackedObjectivesBeforeNextSnapshot) {
 
     std::string err;
     ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
+    runtime.inWorld = true;
+    backend.tickWorldLifecycle(0.25f);
+    backend.tickWorldLifecycle(0.25f);
+    ASSERT_TRUE(backend.worldState().joined);
 
     auto makeSetDisplayObjective = [](std::string_view displaySlot, std::string_view objectiveName) {
         ByteBuffer buf;
@@ -1638,9 +1679,19 @@ TEST(GameRuntimeReplayBackendTest, ClearsTrackedObjectivesBeforeNextSnapshot) {
 
     // Leaving the replay world clears tracked objectives so a fresh session emits no stale removals.
     backend.leaveReplayWorld();
+    runtime.inWorld        = false;
+    runtime.leaveWorldDone = true;
+    for (int i = 0; i < 20 && backend.worldState().active; ++i) {
+        backend.tickWorldLifecycle(0.25f);
+    }
+    ASSERT_FALSE(backend.worldState().active);
     runtime.injectedPackets.clear();
 
     ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
+    runtime.inWorld = true;
+    backend.tickWorldLifecycle(0.25f);
+    backend.tickWorldLifecycle(0.25f);
+    ASSERT_TRUE(backend.worldState().joined);
     backend.beginSnapshot(0, ctx);
     backend.applyGamePacket(PacketIds::SetDisplayObjective, makeSetDisplayObjective("sidebar", "objDelta"));
     backend.endSnapshot(0);
@@ -2949,7 +3000,10 @@ public:
     void publishCompatSnapshot() const override { ++publishCompatSnapshotCount; }
 
     [[nodiscard]] ports::SnapshotPrepareResult
-    prepareSnapshot(int32_t, format::PlaybackSnapshotContext const&) override {
+    prepareSnapshot(int32_t chunkIndex, format::PlaybackSnapshotContext const&) override {
+        if (chunkIndex == failingSnapshotChunk) {
+            return ports::SnapshotPrepareResult::Failed;
+        }
         if (deferNextSnapshot) {
             deferNextSnapshot                = false;
             world.dimensionTransitionPending = true;
@@ -2993,6 +3047,11 @@ public:
     void onSeekFinished(int landedTick, bool resumeAfterSeek) override {
         seekFinishedCalls.emplace_back(landedTick, resumeAfterSeek);
     }
+    void setBulkSeekMode(bool active) override { bulkSeekCalls.push_back(active); }
+    void syncPreviewAfterSeek() override { ++previewSyncCalls; }
+    void onPausedChanged(bool paused) override { pausedChanges.push_back(paused); }
+    void onSessionFailure(std::string_view reason) override { failures.emplace_back(reason); }
+    void reloadReplayResourcePacks(std::filesystem::path const& path) override { packReloads.push_back(path); }
 
     // Native observer & roster overrides
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
@@ -3017,6 +3076,12 @@ public:
     }
 
     // Recorded state
+    int                                           failingSnapshotChunk{-1};
+    int                                           previewSyncCalls{0};
+    std::vector<bool>                             bulkSeekCalls;
+    std::vector<bool>                             pausedChanges;
+    std::vector<std::string>                      failures;
+    std::vector<std::filesystem::path>            packReloads;
     std::vector<std::string>                 callOrder;
     int                                      archiveOpenedCount{0};
     ports::ReplayArchiveContext              lastArchiveContext{};
@@ -3108,6 +3173,193 @@ public:
     bool const  ok = zip.writeArchive(path, entries, localErr);
     if (!ok && error != nullptr) *error = std::move(localErr);
     return ok;
+}
+
+TEST(ReplayArchiveDispatchTest, ChunkStartSeekSkipsCatchUpAndDeferredSeekResumesAfterFlush) {
+    FakeZipArchive zip;
+    std::string    err;
+    auto const     path = "memory/seek_catch_up.playback";
+    ASSERT_TRUE(writeMultiChunkR2Archive(zip, path, 4, 2, false, &err)) << err;
+    ReplayArchiveDispatch      dispatch;
+    R2EngineHooksReplayBackend backend;
+    ASSERT_TRUE(dispatch.open(zip, path, "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+
+    ASSERT_TRUE(dispatch.seekToTick(4, backend, &err)) << err;
+    EXPECT_EQ(dispatch.appliedTick(), 4);
+    EXPECT_EQ(backend.lastSnapshotChunk, 1);
+    EXPECT_TRUE(backend.tickAdvancedCalls.empty());
+    EXPECT_TRUE(backend.bulkSeekCalls.empty());
+    EXPECT_EQ(backend.previewSyncCalls, 0);
+
+    backend.deferNextSnapshot = true;
+    ASSERT_TRUE(dispatch.seekToTick(2, backend, &err)) << err;
+    ASSERT_TRUE(dispatch.hasDeferredSnapshot());
+    EXPECT_EQ(backend.beginSnapshotCount, 2);
+    EXPECT_TRUE(backend.tickAdvancedCalls.empty());
+    EXPECT_TRUE(backend.bulkSeekCalls.empty());
+    EXPECT_EQ(backend.previewSyncCalls, 0);
+
+    backend.world.dimensionTransitionPending = false;
+    ASSERT_TRUE(dispatch.flushDeferredSnapshot(backend, &err)) << err;
+    ASSERT_FALSE(dispatch.hasDeferredSnapshot());
+    EXPECT_EQ(dispatch.appliedTick(), 0);
+    ASSERT_TRUE(dispatch.resumeSeekToTick(2, backend, &err)) << err;
+    EXPECT_EQ(dispatch.appliedTick(), 2);
+    EXPECT_EQ(
+        backend.tickAdvancedCalls,
+        (std::vector<std::pair<int32_t, bool>>{
+            {1, true},
+            {2, true}
+    })
+    );
+    EXPECT_EQ(backend.bulkSeekCalls, (std::vector<bool>{true, false}));
+}
+
+struct FrameReplayTestSession {
+    FakePlatformHost           host;
+    ScopedFakePlatformHost     scopedHost{host};
+    FakeZipArchive             zip;
+    ScopedFakeZipArchive       scopedZip{zip};
+    R2EngineHooksReplayBackend backend;
+    ReplayEngine               engine{backend};
+    std::filesystem::path      path{"memory/frame_replay.playback"};
+
+    FrameReplayTestSession() {
+        host.gameVersion     = "1.26.60";
+        host.protocolVersion = 944;
+        backend.world        = {.active = true, .joined = true, .ready = true};
+    }
+
+    void start(int ticksPerChunk, int chunkCount) {
+        std::string err;
+        ASSERT_TRUE(writeMultiChunkR2Archive(zip, path, ticksPerChunk, chunkCount, false, &err)) << err;
+        ASSERT_TRUE(engine.start(path));
+    }
+};
+
+TEST(ReplayEngineTest, FrameSeekFinishesOnceAfterDimensionTransitionAndCatchUp) {
+    FrameReplayTestSession session;
+    auto&                  backend         = session.backend;
+    auto&                  engine          = session.engine;
+    backend.caps.supportsDeferredSnapshots = true;
+    session.start(4, 2);
+    backend.deferNextSnapshot = true;
+    engine.requestSeek(6);
+    engine.tickFrame(0.0f);
+    ASSERT_TRUE(backend.world.dimensionTransitionPending);
+    engine.tickFrame(0.05f);
+    EXPECT_TRUE(engine.isSeekPending());
+    EXPECT_EQ(backend.endSnapshotCount, 1);
+    EXPECT_TRUE(backend.tickAdvancedCalls.empty());
+    EXPECT_TRUE(backend.seekFinishedCalls.empty());
+    EXPECT_EQ(backend.previewSyncCalls, 0);
+
+    backend.world.dimensionTransitionPending = false;
+    engine.tickFrame(0.0f);
+    EXPECT_FALSE(engine.isSeekPending());
+    EXPECT_EQ(engine.getAppliedReplayTick(), 6);
+    EXPECT_EQ(engine.getCurrentTick(), 6);
+    EXPECT_EQ(backend.endSnapshotCount, 2);
+    EXPECT_EQ(
+        backend.tickAdvancedCalls,
+        (std::vector<std::pair<int32_t, bool>>{
+            {5, true},
+            {6, true}
+    })
+    );
+    EXPECT_EQ(
+        backend.seekFinishedCalls,
+        (std::vector<std::pair<int, bool>>{
+            {6, false}
+    })
+    );
+    EXPECT_EQ(backend.previewSyncCalls, 1);
+    engine.tickFrame(0.05f);
+    EXPECT_EQ(backend.seekFinishedCalls.size(), 1u);
+    EXPECT_EQ(backend.previewSyncCalls, 1);
+}
+
+TEST(ReplayEngineTest, FrameWorldFailureStopsSessionAndReportsOnce) {
+    FrameReplayTestSession session;
+    session.start(4, 1);
+    session.engine.requestSeek(2);
+    session.backend.world.failed = true;
+    session.engine.tickFrame(0.05f);
+    EXPECT_FALSE(session.engine.isActive());
+    EXPECT_FALSE(session.engine.isSeekPending());
+    session.engine.tickFrame(0.05f);
+    ASSERT_EQ(session.backend.failures.size(), 1u);
+    EXPECT_FALSE(session.backend.failures.front().empty());
+    EXPECT_TRUE(session.backend.tickAdvancedCalls.empty());
+}
+
+TEST(ReplayEngineTest, FramePausesAtFinalTickAndNotifiesBackendOnce) {
+    FrameReplayTestSession session;
+    session.start(4, 1);
+    ASSERT_TRUE(session.engine.setPaused(false));
+    session.backend.pausedChanges.clear();
+    session.engine.tickFrame(0.25f);
+    EXPECT_TRUE(session.engine.isPaused());
+    session.engine.tickFrame(0.25f);
+    EXPECT_EQ(session.engine.getCurrentTick(), 3);
+    EXPECT_EQ(session.engine.getAppliedReplayTick(), 3);
+    EXPECT_EQ(session.backend.pausedChanges, std::vector<bool>{true});
+}
+
+TEST(ReplayEngineTest, FrameFreezeAdvancesPlayheadThenSeeksWorldOnRelease) {
+    FrameReplayTestSession session;
+    session.start(8, 1);
+    auto& engine = session.engine;
+    engine.setPreviewFreezeTrack(freezeFromTickTwoUntilFive());
+    ASSERT_TRUE(engine.setPaused(false));
+    engine.tickFrame(0.1f);
+    engine.tickFrame(0.1f);
+    EXPECT_EQ(engine.getCurrentTick(), 4);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 2);
+    EXPECT_EQ(session.backend.tickAdvancedCalls.size(), 2u);
+    EXPECT_TRUE(session.backend.seekFinishedCalls.empty());
+    engine.tickFrame(0.05f);
+    EXPECT_EQ(engine.getCurrentTick(), 5);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 5);
+    EXPECT_EQ(
+        session.backend.seekFinishedCalls,
+        (std::vector<std::pair<int, bool>>{
+            {5, true}
+    })
+    );
+}
+
+TEST(ReplayEngineTest, InPlaceReloadMountsAndUnmountsServerPacks) {
+    FrameReplayTestSession session;
+    session.backend.caps.supportsResourcePacks                = true;
+    session.host.hostConfig.replay.disableServerResourcePacks = false;
+    std::string err;
+    ASSERT_TRUE(startArchiveWithPackPackets(
+        session.engine,
+        session.zip,
+        session.path,
+        makeResourcePacksInfoPayload(1),
+        {},
+        &err
+    )) << err;
+    ASSERT_TRUE(session.engine.replayHasServerResourcePacks());
+    session.backend.packReloads.clear();
+    ASSERT_TRUE(session.engine.requestReloadCurrentReplay(0));
+    EXPECT_EQ(session.backend.packReloads, std::vector<std::filesystem::path>{session.path});
+    session.host.hostConfig.replay.disableServerResourcePacks = true;
+    ASSERT_TRUE(session.engine.requestReloadCurrentReplay(0));
+    EXPECT_EQ(session.backend.packReloads, (std::vector<std::filesystem::path>{session.path, {}}));
+}
+
+TEST(ReplayEngineTest, InPlaceReloadReturnsFailureWhenInitialOrLandingSnapshotFails) {
+    for (int failingChunk : {0, 1}) {
+        FrameReplayTestSession session;
+        session.start(4, 2);
+        session.backend.failingSnapshotChunk = failingChunk;
+        EXPECT_FALSE(session.engine.requestReloadCurrentReplay(6)) << failingChunk;
+        EXPECT_EQ(session.backend.endSnapshotCount, 1 + failingChunk);
+    }
 }
 
 TEST(ReplayEngineTest, R2ArchiveOpenCompatStatsAndPassThroughHooks) {
@@ -3412,12 +3664,7 @@ TEST(ReplayEngineTest, R2TickClientTickSteppingSeekAndFreezeTrack) {
     EXPECT_EQ(engine.getAppliedReplayTick(), 6);
 
     // FreezeTrack: playhead advances across [2, 5) while world tick stays anchored at 2
-    state::editing::model::FreezeTrack freezeTrack;
-    freezeTrack.present       = true;
-    freezeTrack.enabled       = true;
-    freezeTrack.keysByTick[2] = state::editing::model::FreezeKeyframe{.frozen = true, .frozenDelay = 0};
-    freezeTrack.keysByTick[5] = state::editing::model::FreezeKeyframe{.frozen = false, .frozenDelay = 0};
-    engine.setPreviewFreezeTrack(freezeTrack);
+    engine.setPreviewFreezeTrack(freezeFromTickTwoUntilFive());
 
     engine.requestSeek(2);
     engine.tickClientTick();

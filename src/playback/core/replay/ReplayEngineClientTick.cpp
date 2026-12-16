@@ -29,10 +29,10 @@ int ReplayEngine::previewWorldTargetTickLocked(int playheadTick) const noexcept 
     int const totalTicks      = std::max(0, mClock.totalTicks());
     int const clampedPlayhead = std::clamp(playheadTick, 0, totalTicks);
     if (mExport.phase() != ReplayExportTimelinePhase::Inactive
-        || !keyframe::hasActiveFreezeTrack(mClientTickFreezeTrack)) {
+        || !keyframe::hasActiveFreezeTrack(mClock.freezeTrack())) {
         return clampedPlayhead;
     }
-    auto const eval = keyframe::evaluateFreezeAt(mClientTickFreezeTrack, static_cast<long double>(clampedPlayhead));
+    auto const eval = keyframe::evaluateFreezeAt(mClock.freezeTrack(), static_cast<long double>(clampedPlayhead));
     if (!eval.frozen) {
         return clampedPlayhead;
     }
@@ -766,7 +766,7 @@ void ReplayEngine::tickClientTick() {
         {
             std::lock_guard lock(mMutex);
             ticksToAdvance = mClientTickClock.accumulateClientTick();
-            freezeTrack    = mClientTickFreezeTrack;
+            freezeTrack    = mClock.freezeTrack();
             hasFreeze      = keyframe::hasActiveFreezeTrack(freezeTrack);
         }
 

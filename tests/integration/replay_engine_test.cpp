@@ -310,6 +310,7 @@ public:
         BulkSeekOn,
         BulkSeekOff,
         EntityMoves,
+        SeekFinished,
         SyncPreview,
     };
 
@@ -419,6 +420,8 @@ public:
     void clearEntityVisibility() override { ++clearEntityVisibilityCalls; }
 
     void invalidateEntityVisibility() noexcept override { ++invalidateEntityVisibilityCalls; }
+
+    void onSeekFinished(int, bool) override { seekTrace.push_back(SeekTraceKind::SeekFinished); }
 
     void syncPreviewAfterSeek() override {
         seekTrace.push_back(SeekTraceKind::SyncPreview);
@@ -704,7 +707,7 @@ TEST(ReplayEngineTest, SeekForwardAndBackwardAcrossChunksCoalescesEntityMoves) {
     EXPECT_EQ(replay.getCurrentTick(), 4);
 
     // Verify ordering: setBulkSeekMode(true) -> coalesced applyEntityMoves -> setBulkSeekMode(false) ->
-    // syncPreviewAfterSeek.
+    // onSeekFinished -> syncPreviewAfterSeek.
     auto const& trace = replayBackend.seekTrace;
     auto const  onIt  = std::find(trace.begin(), trace.end(), FakeReplayBackend::SeekTraceKind::BulkSeekOn);
     ASSERT_NE(onIt, trace.end());
@@ -712,7 +715,9 @@ TEST(ReplayEngineTest, SeekForwardAndBackwardAcrossChunksCoalescesEntityMoves) {
     ASSERT_NE(movesIt, trace.end());
     auto const offIt = std::find(movesIt, trace.end(), FakeReplayBackend::SeekTraceKind::BulkSeekOff);
     ASSERT_NE(offIt, trace.end());
-    auto const syncIt = std::find(offIt, trace.end(), FakeReplayBackend::SeekTraceKind::SyncPreview);
+    auto const finishedIt = std::find(offIt, trace.end(), FakeReplayBackend::SeekTraceKind::SeekFinished);
+    ASSERT_NE(finishedIt, trace.end());
+    auto const syncIt = std::find(finishedIt, trace.end(), FakeReplayBackend::SeekTraceKind::SyncPreview);
     EXPECT_NE(syncIt, trace.end());
 
     // Coalesced moves should contain at most one latest sample for actor 5001 (tick 3 => x = 23.0f).
@@ -721,7 +726,7 @@ TEST(ReplayEngineTest, SeekForwardAndBackwardAcrossChunksCoalescesEntityMoves) {
         EXPECT_EQ(replayBackend.coalescedSeekMoves[0].actorUniqueId, 5001);
         EXPECT_NEAR(replayBackend.coalescedSeekMoves[0].x, 23.0f, 1e-3f);
     }
-    EXPECT_GE(replayBackend.syncPreviewAfterSeekCalls, 1);
+    EXPECT_EQ(replayBackend.syncPreviewAfterSeekCalls, 1);
 
     // Seek backward to tick 1: must reload chunk 0 snapshot.
     replayBackend.resetSeekTelemetry();
@@ -837,10 +842,11 @@ TEST(ReplayEngineTest, RuntimeBackendModePlaysBackAndForwardsEnvAndVisibility) {
     replay.setPlaybackSpeed(2.0f);
     EXPECT_NEAR(replay.getPlaybackSpeed(), 2.0f, 1e-4f);
 
+    replayBackend.resetSeekTelemetry();
     EXPECT_TRUE(replay.requestReloadCurrentReplay(2));
     EXPECT_GE(replayBackend.clearPendingDispatchesCalls, 1);
     EXPECT_EQ(replay.getCurrentTick(), 2);
-    EXPECT_GE(replayBackend.syncPreviewAfterSeekCalls, 1);
+    EXPECT_EQ(replayBackend.syncPreviewAfterSeekCalls, 1);
 
     replay.requestStop();
     EXPECT_FALSE(replay.isActive());

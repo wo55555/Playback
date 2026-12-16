@@ -12,9 +12,10 @@ namespace playback::core::replay {
 class ReplayClock {
 public:
     struct FrameAdvance {
-        int   steps{0};
-        bool  wrappedToStart{false};
-        float partialTick{0.0f};
+        int                steps{0};
+        bool               reachedEnd{false};
+        std::optional<int> worldSeekTarget{};
+        float              partialTick{0.0f};
     };
 
     /// Snaps an arbitrary finite speed to the nearest entry on the PlaybackSpeeds ladder (clamped to [0.05, 20.0]).
@@ -44,6 +45,8 @@ public:
     void                setClipSpeedScale(float scale) noexcept;
 
     void setFreezeTrack(state::editing::model::FreezeTrack const& track);
+    [[nodiscard]] state::editing::model::FreezeTrack const& freezeTrack() const noexcept;
+    [[nodiscard]] int                                       worldTargetTickForPlayhead(int playheadTick) const noexcept;
 
     // Export timelines sample the landed playhead and skip freeze tracks, matching ReplaySession.
     void setExportTimelineActive(bool active) noexcept;

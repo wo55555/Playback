@@ -475,11 +475,35 @@ bool ReplayArchiveDispatch::seekToTick(
     if (!dispatchSnapshot(static_cast<int>(plan.targetChunkIndex), backend, error)) {
         return false;
     }
+    if (hasDeferredSnapshot()) {
+        return true;
+    }
 
     // The snapshot already occupies its start tick, so catch-up plays only the ticks after it. Stepping the local tick
     // itself would land one tick past the target, unlike the PC session's snapshot seek.
     int const catchUpTicks = std::max(0, plan.clampedGlobalTick - mCurrentTick);
+    if (catchUpTicks == 0) {
+        return true;
+    }
     return stepAndFlushBulkSeek(catchUpTicks, backend, error);
+}
+
+bool ReplayArchiveDispatch::resumeSeekToTick(int targetTick, ports::IReplayBackend& backend, std::string* error) {
+    if (!isOpen()) {
+        setOptionalError(error, "ReplayArchiveDispatch: archive is not open");
+        return false;
+    }
+    if (hasDeferredSnapshot()) {
+        return true;
+    }
+    int const maxTick       = std::max(0, mSchedule.totalTicks() - 1);
+    int const clampedTarget = std::clamp(targetTick, 0, maxTick);
+    if (!mHasInFlightTick && clampedTarget <= mCurrentTick) {
+        return true;
+    }
+    int const steps = mHasInFlightTick ? (1 + std::max(0, clampedTarget - mInFlightPostTick))
+                                       : std::max(0, clampedTarget - mCurrentTick);
+    return stepAndFlushBulkSeek(steps, backend, error);
 }
 
 bool ReplayArchiveDispatch::readersExhausted() const noexcept { return isOpen() && mReader.readersExhausted(); }
@@ -780,6 +804,9 @@ void ReplayArchiveDispatch::dispatchModDataBatch(
 }
 
 bool ReplayArchiveDispatch::stepAndFlushBulkSeek(int steps, ports::IReplayBackend& backend, std::string* error) {
+    if (steps <= 0) {
+        return true;
+    }
     backend.setBulkSeekMode(true);
     bool const ok = stepTicks(steps, backend, true, error);
     if (ok) {
@@ -790,7 +817,6 @@ bool ReplayArchiveDispatch::stepAndFlushBulkSeek(int steps, ports::IReplayBacken
         clearCoalescedSeekMoves();
         return false;
     }
-    backend.syncPreviewAfterSeek();
     return true;
 }
 

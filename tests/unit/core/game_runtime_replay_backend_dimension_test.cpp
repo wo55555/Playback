@@ -50,14 +50,17 @@ struct JoinedBackend {
         host.gameVersion          = "1.26.60";
         runtime.caps.worldLaunch  = true;
         runtime.caps.packetReplay = true;
-        runtime.inWorld           = true;
+        runtime.worldsRoot        = "memory/worlds";
+        runtime.inWorld           = false;
         ReplayWorldSpec spec;
         spec.levelName = "dimension";
         std::string err;
         EXPECT_TRUE(backend.enterReplayWorld(spec, &err));
+        runtime.inWorld = true;
+        backend.tickWorldLifecycle(0.25f);
+        backend.tickWorldLifecycle(0.25f);
         EXPECT_TRUE(backend.worldState().joined);
-        // Joining an existing world skips the launcher's isolation setup.
-        runtime.setReplayIsolation(true, true, true);
+        EXPECT_TRUE(runtime.replayIsolationActive && runtime.replayWorldJoined && runtime.suppressServerSubTick);
         backend.setDimensionPollTime(kStart);
     }
 
@@ -131,6 +134,70 @@ TEST(GameRuntimeReplayBackendDimensionTest, ChangeDimensionUsesPacketPositionAnd
     harness.poll();
     ASSERT_EQ(harness.runtime.injectedPackets.size(), 1u);
     EXPECT_EQ(harness.runtime.injectedPackets.front().second, "resumed");
+}
+
+TEST(GameRuntimeReplayBackendDimensionTest, ShouldInterruptCurrentTickTracksDimensionPendingAndFailures) {
+    {
+        JoinedBackend h;
+        EXPECT_FALSE(h.backend.shouldInterruptCurrentTick());
+        h.backend.beginDimensionChange(1);
+        EXPECT_TRUE(h.backend.shouldInterruptCurrentTick());
+        h.runtime.dimensionSnapshot.localDimensionId = 1;
+        h.poll();
+        h.poll();
+        EXPECT_FALSE(h.backend.shouldInterruptCurrentTick());
+        h.runtime.teleportResult = ports::DimensionTeleportStatus::Failed;
+        h.backend.beginDimensionChange(2);
+        ASSERT_TRUE(h.backend.dimensionTransitionFailed());
+        EXPECT_TRUE(h.backend.shouldInterruptCurrentTick());
+    }
+    JoinedBackend h;
+    h.backend.onSessionFailure("boom");
+    EXPECT_TRUE(h.backend.shouldInterruptCurrentTick());
+}
+
+TEST(GameRuntimeReplayBackendDimensionTest, SessionFailureAndDimensionFailureSetWorldFailedAndLeave) {
+    {
+        JoinedBackend h;
+        EXPECT_FALSE(h.backend.worldState().failed);
+        h.runtime.teleportResult = ports::DimensionTeleportStatus::Failed;
+        h.backend.beginDimensionChange(1);
+        EXPECT_TRUE(h.backend.worldState().failed);
+    }
+    JoinedBackend h;
+    ASSERT_TRUE(h.backend.worldState().joined);
+    h.backend.onSessionFailure("boom");
+    EXPECT_TRUE(h.backend.worldState().failed);
+    EXPECT_FALSE(h.backend.worldState().joined);
+}
+
+TEST(GameRuntimeReplayBackendDimensionTest, SinglePointReplayIsolationTracksLifecycleAndDimensionTransitions) {
+    FakePlatformHost         host;
+    ScopedFakePlatformHost   scopedHost(host);
+    FakeGameRuntime          runtime;
+    GameRuntimeReplayBackend backend(runtime);
+    runtime.caps.worldLaunch = true;
+    runtime.worldsRoot       = "memory/worlds";
+    runtime.inWorld          = false;
+    auto expectIsolation     = [&](bool active, bool joined, bool suppressSubTick) {
+        EXPECT_EQ(runtime.replayIsolationActive, active);
+        EXPECT_EQ(runtime.replayWorldJoined, joined);
+        EXPECT_EQ(runtime.suppressServerSubTick, suppressSubTick);
+    };
+    ASSERT_TRUE(backend.enterReplayWorld({}, nullptr));
+    expectIsolation(true, false, false);
+    runtime.inWorld = true;
+    backend.tickWorldLifecycle(0.25f);
+    backend.tickWorldLifecycle(0.25f);
+    expectIsolation(true, true, true);
+    backend.beginDimensionChange(1);
+    expectIsolation(true, true, false);
+    runtime.dimensionSnapshot.localDimensionId = 1;
+    backend.tickWorldLifecycle(0.05f);
+    backend.tickWorldLifecycle(0.05f);
+    expectIsolation(true, true, true);
+    backend.leaveReplayWorld();
+    expectIsolation(false, false, false);
 }
 
 TEST(GameRuntimeReplayBackendDimensionTest, MismatchOrUnavailableClientInterruptsSettling) {

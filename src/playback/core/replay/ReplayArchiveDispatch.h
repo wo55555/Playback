@@ -90,6 +90,7 @@ public:
     [[nodiscard]] bool seekToTick(int targetTick, ports::IReplayBackend& backend, std::string* error = nullptr);
     [[nodiscard]] bool
     seekToTick(int targetTick, ports::IReplayBackend& backend, SeekOptions options, std::string* error = nullptr);
+    [[nodiscard]] bool resumeSeekToTick(int targetTick, ports::IReplayBackend& backend, std::string* error = nullptr);
 
     // True once the open chunk's timeline is consumed and no later chunk remains.
     [[nodiscard]] bool readersExhausted() const noexcept;

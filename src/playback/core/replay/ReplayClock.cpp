@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 
 namespace playback::core::replay {
 
@@ -121,6 +122,21 @@ void ReplayClock::setClipSpeedScale(float scale) noexcept {
 
 void ReplayClock::setFreezeTrack(state::editing::model::FreezeTrack const& track) { mFreezeTrack = track; }
 
+state::editing::model::FreezeTrack const& ReplayClock::freezeTrack() const noexcept { return mFreezeTrack; }
+
+int ReplayClock::worldTargetTickForPlayhead(int playheadTick) const noexcept {
+    int const maxTick = std::max(0, mTotalTicks - 1);
+    int const clamped = std::clamp(playheadTick, 0, maxTick);
+    if (mExportTimelineActive || !keyframe::hasActiveFreezeTrack(mFreezeTrack)) {
+        return clamped;
+    }
+    auto const eval = keyframe::evaluateFreezeAt(mFreezeTrack, static_cast<long double>(clamped));
+    if (!eval.frozen) {
+        return clamped;
+    }
+    return static_cast<int>(std::clamp<int64_t>(static_cast<int64_t>(std::floor(eval.clientTick)), 0, maxTick));
+}
+
 void ReplayClock::setExportTimelineActive(bool active) noexcept { mExportTimelineActive = active; }
 
 ReplayClock::FrameAdvance ReplayClock::advanceFrame(float dtSeconds, int maxStepsPerFrame) noexcept {
@@ -148,28 +164,29 @@ ReplayClock::FrameAdvance ReplayClock::advanceFrame(float dtSeconds, int maxStep
 
         int const nextTick = mCurrentTick + 1;
         if (nextTick >= mTotalTicks) {
-            mCurrentTick          = 0;
-            mAppliedTick          = 0;
-            mTickAccumulator      = 0.0f;
-            mPreviewPartialTick   = 0.0f;
-            result.wrappedToStart = true;
-            result.partialTick    = 0.0f;
+            mCurrentTick        = std::max(0, mTotalTicks - 1);
+            mPaused             = true;
+            mTickAccumulator    = 0.0f;
+            mPreviewPartialTick = 0.0f;
+            result.reachedEnd   = true;
+            result.partialTick  = 0.0f;
             return result;
         }
 
         mCurrentTick = nextTick;
         if (hasFreeze) {
-            auto const eval = keyframe::evaluateFreezeAt(mFreezeTrack, static_cast<long double>(mCurrentTick));
-            if (!eval.frozen) {
+            int const targetWorldTick = worldTargetTickForPlayhead(mCurrentTick);
+            if (targetWorldTick == mAppliedTick) {
+                // World stays frozen (no step).
+            } else if (targetWorldTick == mAppliedTick + 1) {
                 ++result.steps;
-                mAppliedTick = mCurrentTick;
+                mAppliedTick = targetWorldTick;
             } else {
-                int const targetEntityTick =
-                    std::clamp(static_cast<int>(std::floor(eval.clientTick)), 0, mTotalTicks - 1);
-                if (targetEntityTick > mAppliedTick) {
-                    result.steps += (targetEntityTick - mAppliedTick);
-                    mAppliedTick  = targetEntityTick;
-                }
+                result.worldSeekTarget = targetWorldTick;
+                mAppliedTick           = targetWorldTick;
+                mPreviewPartialTick    = std::clamp(mTickAccumulator, 0.0f, 0.999f);
+                result.partialTick     = mPreviewPartialTick;
+                return result;
             }
         } else {
             ++result.steps;

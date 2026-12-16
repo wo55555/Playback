@@ -67,6 +67,7 @@ struct GameRuntimeReplayBackend::PendingScreenProbe {
 GameRuntimeReplayBackend::GameRuntimeReplayBackend(ports::IGameRuntime& runtime)
 : mRuntime(runtime),
   mDimensionCoordinator(mRuntime.dimensionRuntime()) {
+    mLifecycle.setPhaseChangeCallback([this]() { publishReplayIsolation(); });
     setTargetGameVersion(ports::platformHost().currentGameVersion());
 }
 
@@ -142,6 +143,14 @@ void GameRuntimeReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const
     mPersistentDrops       = std::make_shared<PersistentDrops>();
 }
 
+void GameRuntimeReplayBackend::reloadReplayResourcePacks(std::filesystem::path const& replayFile) {
+    if (!replayFile.empty()) {
+        (void)mRuntime.mountReplayResourcePacks(replayFile);
+    } else {
+        mRuntime.unmountReplayResourcePacks();
+    }
+}
+
 void GameRuntimeReplayBackend::mergeCompatibilityStats(format::ReplayCompatibilityReport& report) const {
     report.droppedFrames += mPersistentDrops->mDroppedFrames.load(std::memory_order_relaxed);
     report.droppedBlocks += mPersistentDrops->mDroppedBlocks.load(std::memory_order_relaxed);
@@ -153,10 +162,17 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     clearPendingPersistentOps();
     resetScreenPreview();
     mSeekDrainActive = false;
+    mSessionFailed   = false;
     auto const caps  = mRuntime.capabilities();
-    if (!caps.worldLaunch && !mRuntime.isInWorld()) {
+    if (!caps.worldLaunch) {
         if (error != nullptr) {
-            *error = "replay world launcher not ready and not in world";
+            *error = "replay world launcher not ready";
+        }
+        return false;
+    }
+    if (mRuntime.worldsRootPath().empty()) {
+        if (error != nullptr) {
+            *error = "replay worlds directory unavailable";
         }
         return false;
     }
@@ -289,7 +305,18 @@ ports::ReplayWorldState GameRuntimeReplayBackend::worldState() const {
         .transitioning              = transitioning,
         .dimensionTransitionPending = mDimensionCoordinator.isPending(),
         .statusBanner               = mLifecycle.statusBanner(),
+        .failed                     = mDimensionTransitionFailed || mSessionFailed,
     };
+}
+
+bool GameRuntimeReplayBackend::shouldInterruptCurrentTick() const noexcept {
+    return mSessionFailed || mDimensionTransitionFailed || mDimensionCoordinator.isPending();
+}
+
+void GameRuntimeReplayBackend::onSessionFailure(std::string_view reason) {
+    ports::logError("GameRuntimeReplayBackend: replay failed at tick {}: {}", mCurrentTick, reason);
+    mSessionFailed = true;
+    leaveReplayWorld();
 }
 
 void GameRuntimeReplayBackend::sweepOrphanWorldsIfIdle() { mLifecycle.sweepOrphanWorldsIfIdle(mRuntime); }
@@ -953,14 +980,14 @@ DimensionEnsureOutcome GameRuntimeReplayBackend::ensureDimension(
         clearPendingDispatches();
         mStreamer.resetDimensionScopedState(mRuntime.subChunkRequestCount());
         mEntityVisibility.invalidate();
-        if (mLifecycle.hasJoinedReplayWorld()) mRuntime.setReplayIsolation(true, true, false);
+        publishReplayIsolation(true);
         return true;
     });
     if (outcome == DimensionEnsureOutcome::Ready) {
         mAcceptedDimensionId = dimensionId;
     } else if (outcome == DimensionEnsureOutcome::Failed) {
         mDimensionTransitionFailed = true;
-        if (mLifecycle.hasJoinedReplayWorld()) mRuntime.setReplayIsolation(true, true, true);
+        publishReplayIsolation(false);
     }
     return outcome;
 }
@@ -977,7 +1004,18 @@ void GameRuntimeReplayBackend::pollDimensionTransition(std::chrono::steady_clock
     } else {
         return;
     }
-    if (mLifecycle.hasJoinedReplayWorld()) mRuntime.setReplayIsolation(true, true, true);
+    publishReplayIsolation(false);
+}
+
+void GameRuntimeReplayBackend::publishReplayIsolation(std::optional<bool> dimensionPendingOverride) {
+    auto const phase = mLifecycle.phase();
+    if (phase == ReplayWorldPhase::InReplayWorld) {
+        mRuntime.setReplayIsolation(true, true, !dimensionPendingOverride.value_or(mDimensionCoordinator.isPending()));
+    } else if (phase == ReplayWorldPhase::LeavingExistingWorld || phase == ReplayWorldPhase::LaunchingWorld) {
+        mRuntime.setReplayIsolation(true, false, false);
+    } else {
+        mRuntime.setReplayIsolation(false, false, false);
+    }
 }
 
 EnvironmentSample GameRuntimeReplayBackend::androidEnvironmentSample(

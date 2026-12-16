@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -27,7 +28,6 @@ class ReplayWorldLifecycle {
 public:
     struct StartWorldOutcome {
         bool        ok{false};
-        bool        enteredImmediately{false};
         std::string error;
     };
 
@@ -45,6 +45,7 @@ public:
     ReplayWorldLifecycle(ReplayWorldLifecycle&&)                 = delete;
     ReplayWorldLifecycle& operator=(ReplayWorldLifecycle&&)      = delete;
 
+    void setPhaseChangeCallback(std::function<void()> callback);
     void sweepOrphanWorldsIfIdle(ports::IGameRuntime& runtime);
 
     [[nodiscard]] StartWorldOutcome beginReplayWorld(ports::IGameRuntime& runtime, ReplayWorldSpec const& spec);
@@ -90,6 +91,7 @@ private:
     float                         mLeaveGraceSec{0.0f};
     bool                          mDeleteAsyncDispatched{false};
     std::shared_ptr<LaunchResult> mLaunchResult;
+    std::function<void()>         mPhaseChangeCallback;
 };
 
 } // namespace playback::core::replay

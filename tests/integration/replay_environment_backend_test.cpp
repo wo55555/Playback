@@ -91,19 +91,22 @@ std::string daylightRule(bool value) {
     return ports::packetCodec().encodeGameRulesChanged(rules);
 }
 
-// Already in a world and unable to launch one, so enterReplayWorld joins immediately
-// (ReplayWorldLifecycle's in-world path) and the streamer has an active stream.
+// Launch and join a dedicated replay world so the streamer has an active stream.
 struct JoinedBackend {
     FakeGameRuntime          runtime;
     GameRuntimeReplayBackend backend;
 
     JoinedBackend() : runtime(), backend(runtime) {
-        runtime.caps.worldLaunch = false;
-        runtime.inWorld          = true;
+        runtime.caps.worldLaunch = true;
+        runtime.worldsRoot       = "memory/worlds";
+        runtime.inWorld          = false;
         ReplayWorldSpec spec;
         spec.levelName = "environment";
         std::string err;
         EXPECT_TRUE(backend.enterReplayWorld(spec, &err));
+        runtime.inWorld = true;
+        backend.tickWorldLifecycle(0.25f);
+        backend.tickWorldLifecycle(0.25f);
         EXPECT_TRUE(backend.lifecycle().hasJoinedReplayWorld());
     }
 

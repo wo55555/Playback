@@ -336,13 +336,17 @@ TEST(LocalPlayerRemapIntegrationTest, ReplayTrustsSkinBeforeInjectionAndPreserve
     testing::fakes::FakePlatformHost       host;
     testing::fakes::ScopedFakePlatformHost scopedHost(host);
     testing::fakes::FakeGameRuntime        runtime;
-    runtime.inWorld                            = true;
+    runtime.worldsRoot                         = "memory/worlds";
+    runtime.inWorld                            = false;
     runtime.onGameThread                       = true;
     runtime.caps.worldLaunch                   = true;
     runtime.caps.packetReplay                  = true;
     runtime.dimensionSnapshot.localDimensionId = 0;
     core::replay::GameRuntimeReplayBackend backend(runtime);
     ASSERT_TRUE(backend.enterReplayWorld({}, nullptr));
+    runtime.inWorld = true;
+    backend.tickWorldLifecycle(0.25f);
+    backend.tickWorldLifecycle(0.25f);
     backend.applyGamePacket(P::PlayerSkin, buildPlayerSkinPayload(kLocalUuid, false, "skin"));
     backend.applyGamePacket(P::PlayerSkin, buildPlayerSkinPayload(kOtherUuid, true, "other"));
     backend.tickWorldLifecycle(0.05f);
@@ -882,13 +886,17 @@ TEST(LocalPlayerRemapIntegrationTest, ReplayTrustsPlayerListSkinsBeforeInjection
     testing::fakes::FakePlatformHost       host;
     testing::fakes::ScopedFakePlatformHost scopedHost(host);
     testing::fakes::FakeGameRuntime        runtime;
-    runtime.inWorld                            = true;
+    runtime.worldsRoot                         = "memory/worlds";
+    runtime.inWorld                            = false;
     runtime.onGameThread                       = true;
     runtime.caps.worldLaunch                   = true;
     runtime.caps.packetReplay                  = true;
     runtime.dimensionSnapshot.localDimensionId = 0;
     core::replay::GameRuntimeReplayBackend backend(runtime);
     ASSERT_TRUE(backend.enterReplayWorld({}, nullptr));
+    runtime.inWorld = true;
+    backend.tickWorldLifecycle(0.25f);
+    backend.tickWorldLifecycle(0.25f);
 
     std::string const untrusted = buildPlayerListAddPayload(kLocalUuid, 42, "Local", std::string_view("\x00", 1));
     std::string const trusted   = buildPlayerListAddPayload(kOtherUuid, 99, "Other", std::string_view("\x01", 1));

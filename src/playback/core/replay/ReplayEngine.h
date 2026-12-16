@@ -209,6 +209,8 @@ private:
     // The tick a pending archive seek left behind. requestSeek moves the clock optimistically; export settle must not.
     // Consumes a queued archive seek. Caller must not hold mMutex. A failed export seek latches mExportFailed.
     void consumePendingSeek(bool exportActive);
+    void executeFrameSeek(int worldTarget, bool exportActive, bool forceSnapshot);
+    void finishFrameSeek(bool exportActive);
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleEntityAnchorLocked(ReplaySampleTime const& time, std::string_view choice) const;
     [[nodiscard]] int  previewWorldTargetTickLocked(int playheadTick) const noexcept;
@@ -231,7 +233,6 @@ private:
     mutable std::mutex                 mMutex;
     ReplayClock                        mClock;
     ReplayPlaybackClock                mClientTickClock;
-    state::editing::model::FreezeTrack mClientTickFreezeTrack{};
     ReplayCameraController             mCamera;
     ReplayArchiveDispatch              mDispatch;
 
@@ -243,6 +244,7 @@ private:
     bool                                    mFullscreenNativeControl{false};
     bool                                    mSnapshotPrimed{false};
     bool                                    mSawWorldActive{false};
+    bool                                    mFrameFailureHandled{false};
     std::optional<int>                      mPendingSeekTick;
     // Tick the clock showed before requestSeek moved it. Set only for an optimistic archive seek.
     std::optional<int>                      mTickBeforePendingSeek;

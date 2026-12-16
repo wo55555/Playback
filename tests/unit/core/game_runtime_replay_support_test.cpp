@@ -95,6 +95,15 @@ struct PublishedTimeState {
 
 class RecordingWorldEnvRuntime final : public ports::IGameRuntime {
 public:
+    std::vector<std::filesystem::path> mountedReplayFiles;
+    int                                unmountCalls{0};
+
+    bool mountReplayResourcePacks(std::filesystem::path const& replayFile) override {
+        mountedReplayFiles.push_back(replayFile);
+        return true;
+    }
+    void unmountReplayResourcePacks() override { ++unmountCalls; }
+
     [[nodiscard]] ports::RuntimeCapabilities capabilities() const noexcept override { return base.capabilities(); }
     [[nodiscard]] bool                       isInWorld() const noexcept override { return base.isInWorld(); }
     [[nodiscard]] bool                       isInServer() const noexcept override { return base.isInServer(); }
@@ -292,7 +301,8 @@ struct RuntimeReplay {
 
     RuntimeReplay() {
         host.gameVersion                           = "1.26.60";
-        runtime.inWorld                            = true;
+        runtime.worldsRoot                         = "memory/worlds";
+        runtime.inWorld                            = false;
         runtime.dimensionSnapshot.localDimensionId = 0;
         runtime.onGameThread       = true;
         runtime.caps.worldLaunch   = true;
@@ -302,8 +312,11 @@ struct RuntimeReplay {
     }
 
     void join() {
-        EXPECT_TRUE(backend.enterReplayWorld({}, nullptr));
-        EXPECT_TRUE(backend.worldState().joined);
+        ASSERT_TRUE(backend.enterReplayWorld({}, nullptr));
+        runtime.inWorld = true;
+        backend.tickWorldLifecycle(0.25f);
+        backend.tickWorldLifecycle(0.25f);
+        ASSERT_TRUE(backend.worldState().joined);
         backend.setFollowingRecorder(true);
         runtime.containerKeepOpenHistory.clear();
     }
@@ -741,6 +754,10 @@ TEST(GameRuntimeReplaySupportTest, FrameLoopRetriesInitialSnapshotAndPendingSeek
     ASSERT_FALSE(h.backend.capabilities().usesClientTickLoop);
     core::replay::ReplayEngine engine(h.backend);
     ASSERT_TRUE(engine.start("memory/gate.playback"));
+    h.runtime.inWorld = true;
+    h.backend.tickWorldLifecycle(0.25f);
+    h.backend.tickWorldLifecycle(0.25f);
+    ASSERT_TRUE(h.backend.worldState().joined);
     h.runtime.topScreen = "inventory_screen";
     engine.tickFrame(0.0f);
     EXPECT_TRUE(engine.isWaitingForScreenClose());
@@ -832,6 +849,7 @@ TEST(GameRuntimeReplaySupportTest, MemorySoundSkipsBulkSeekAndSubthresholdEffect
 TEST(GameRuntimeReplaySupportTest, EnterLeaveAndDestroyToggleWorldEnvActive) {
     RecordingWorldEnvRuntime runtime;
     runtime.base.caps.worldLaunch = false;
+    runtime.base.worldsRoot       = "memory/worlds";
     runtime.base.inWorld          = false;
 
     core::replay::ReplayWorldSpec spec;
@@ -844,7 +862,20 @@ TEST(GameRuntimeReplaySupportTest, EnterLeaveAndDestroyToggleWorldEnvActive) {
         EXPECT_TRUE(runtime.worldEnvActiveCalls.empty());
 
         runtime.base.inWorld = true;
+        EXPECT_FALSE(backend.enterReplayWorld(spec, &err));
+        runtime.base.caps.worldLaunch = true;
+        runtime.base.worldsRoot.clear();
+        EXPECT_FALSE(backend.enterReplayWorld(spec, &err));
+        EXPECT_TRUE(runtime.worldEnvActiveCalls.empty());
+
+        runtime.base.worldsRoot = "memory/worlds";
+        runtime.base.inWorld    = false;
         ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
+        EXPECT_EQ(runtime.worldEnvActiveCalls, std::vector<bool>{true});
+        runtime.base.inWorld = true;
+        backend.tickWorldLifecycle(0.25f);
+        backend.tickWorldLifecycle(0.25f);
+        ASSERT_TRUE(backend.worldState().joined);
         ASSERT_EQ(runtime.worldEnvActiveCalls.size(), 1u);
         EXPECT_TRUE(runtime.worldEnvActiveCalls[0]);
 
@@ -857,16 +888,40 @@ TEST(GameRuntimeReplaySupportTest, EnterLeaveAndDestroyToggleWorldEnvActive) {
     EXPECT_FALSE(runtime.worldEnvActiveCalls[2]);
 }
 
-TEST(GameRuntimeReplaySupportTest, OverridesAndSetTimeForwardVisualWorldEnvToRuntime) {
-    RecordingWorldEnvRuntime runtime;
-    runtime.base.caps.worldLaunch = false;
-    runtime.base.inWorld          = true;
-
-    core::replay::GameRuntimeReplayBackend backend(runtime);
-    core::replay::ReplayWorldSpec          spec;
-    spec.levelName = "world-env-publish";
+void joinWorldEnvReplay(
+    RecordingWorldEnvRuntime&               runtime,
+    core::replay::GameRuntimeReplayBackend& backend,
+    std::string                             levelName
+) {
+    runtime.base.caps.worldLaunch = true;
+    runtime.base.worldsRoot       = "memory/worlds";
+    runtime.base.inWorld          = false;
+    core::replay::ReplayWorldSpec spec;
+    spec.levelName = std::move(levelName);
     std::string err;
     ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
+    runtime.base.inWorld = true;
+    backend.tickWorldLifecycle(0.25f);
+    backend.tickWorldLifecycle(0.25f);
+    ASSERT_TRUE(backend.worldState().joined);
+}
+
+TEST(GameRuntimeReplaySupportTest, ReloadReplayResourcePacksMountsAndUnmountsViaRuntime) {
+    RecordingWorldEnvRuntime               runtime;
+    core::replay::GameRuntimeReplayBackend backend(runtime);
+    std::filesystem::path const            replayFile = "memory/pack.playback";
+    backend.reloadReplayResourcePacks(replayFile);
+    EXPECT_EQ(runtime.mountedReplayFiles, std::vector<std::filesystem::path>{replayFile});
+    EXPECT_EQ(runtime.unmountCalls, 0);
+    backend.reloadReplayResourcePacks({});
+    EXPECT_EQ(runtime.mountedReplayFiles.size(), 1u);
+    EXPECT_EQ(runtime.unmountCalls, 1);
+}
+
+TEST(GameRuntimeReplaySupportTest, OverridesAndSetTimeForwardVisualWorldEnvToRuntime) {
+    RecordingWorldEnvRuntime               runtime;
+    core::replay::GameRuntimeReplayBackend backend(runtime);
+    joinWorldEnvReplay(runtime, backend, "world-env-publish");
 
     backend.setTimeOfDayOverride(6000.5);
     ASSERT_FALSE(runtime.publishedTimeOverrides.empty());
@@ -899,13 +954,8 @@ TEST(GameRuntimeReplaySupportTest, OverridesAndSetTimeForwardVisualWorldEnvToRun
 
 TEST(GameRuntimeReplaySupportTest, PauseFreezesLevelAndHoldsRecordedWorldTime) {
     RecordingWorldEnvRuntime               runtime;
-    runtime.base.caps.worldLaunch = false;
-    runtime.base.inWorld          = true;
     core::replay::GameRuntimeReplayBackend backend(runtime);
-    core::replay::ReplayWorldSpec          spec;
-    spec.levelName = "level-sim-pause";
-    std::string err;
-    ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
+    joinWorldEnvReplay(runtime, backend, "level-sim-pause");
     EXPECT_FALSE(runtime.base.levelSimPaused);
     EXPECT_EQ(runtime.base.setLevelSimPausedCalls, 0);
 
@@ -935,13 +985,8 @@ TEST(GameRuntimeReplaySupportTest, PauseFreezesLevelAndHoldsRecordedWorldTime) {
 
 TEST(GameRuntimeReplaySupportTest, SeekClientTickAndLeaveDriveLevelSimPause) {
     RecordingWorldEnvRuntime               runtime;
-    runtime.base.caps.worldLaunch = false;
-    runtime.base.inWorld          = true;
     core::replay::GameRuntimeReplayBackend backend(runtime);
-    core::replay::ReplayWorldSpec          spec;
-    spec.levelName = "level-sim-seek";
-    std::string err;
-    ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
+    joinWorldEnvReplay(runtime, backend, "level-sim-seek");
 
     backend.onPausedChanged(true);
     EXPECT_TRUE(runtime.base.levelSimPaused);
@@ -976,13 +1021,8 @@ TEST(GameRuntimeReplaySupportTest, SeekClientTickAndLeaveDriveLevelSimPause) {
 
 TEST(GameRuntimeReplaySupportTest, EnforceReplayWorldTimeForwardsPartialTick) {
     RecordingWorldEnvRuntime               runtime;
-    runtime.base.caps.worldLaunch = false;
-    runtime.base.inWorld          = true;
     core::replay::GameRuntimeReplayBackend backend(runtime);
-    core::replay::ReplayWorldSpec          spec;
-    spec.levelName = "level-sim-partial";
-    std::string err;
-    ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
+    joinWorldEnvReplay(runtime, backend, "level-sim-partial");
 
     backend.applyGamePacket(core::protocol::PacketIds::SetTime, encodeSetTimePayload(1000));
     backend.enforceReplayWorldTime(0.35f);
