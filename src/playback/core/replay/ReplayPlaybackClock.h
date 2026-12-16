@@ -58,13 +58,13 @@ public:
     // Pose history spans [appliedTick - 1, appliedTick], so entity sampling trails the camera by one tick.
     [[nodiscard]] static std::optional<ReplaySampleTime> entitySample(int appliedTick, float partial) noexcept;
 
-    [[nodiscard]] float playbackSpeed() const noexcept { return mPlaybackSpeed; }
-    [[nodiscard]] float clipSpeedScale() const noexcept { return mClipSpeedScale; }
+    [[nodiscard]] float playbackSpeed() const noexcept { return mPlaybackSpeed.load(std::memory_order_relaxed); }
+    [[nodiscard]] float clipSpeedScale() const noexcept { return mClipSpeedScale.load(std::memory_order_relaxed); }
     [[nodiscard]] float accumulator() const noexcept { return mTickAccumulator; }
 
 private:
-    float                  mPlaybackSpeed{1.0f};
-    float                  mClipSpeedScale{1.0f};
+    std::atomic<float>     mPlaybackSpeed{1.0f};
+    std::atomic<float>     mClipSpeedScale{1.0f};
     float                  mTickAccumulator{0.0f};
     std::atomic<TimePoint> mTickAdvancedAt{};
     std::atomic<float>     mFrozenPartial{-1.0f};

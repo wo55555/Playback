@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -106,6 +107,42 @@ public:
     [[nodiscard]] std::vector<ports::WorldEntitySnapshot> snapshotWorldEntities() const;
 
 private:
+    friend class ReplayEngine;
+
+    // EntityPoseHistory is move-only. For engine-owned archives, retain only the writes since
+    // publication so the retired sampling buffer can catch up outside the session lock.
+    struct BufferedPoseHistory : EntityPoseHistory {
+        bool                                                 recording{false};
+        bool                                                 resetPending{false};
+        std::vector<std::function<void(EntityPoseHistory&)>> changes;
+
+        void queuePose(EntityRenderKey key, EntityRenderPose previous, EntityRenderPose current) {
+            if (recording) changes.emplace_back([=](auto& h) { h.queuePose(key, previous, current); });
+            EntityPoseHistory::queuePose(key, previous, current);
+        }
+        void queueLocalViewSamples(EntityRenderKey key, std::vector<LocalViewSample> samples) {
+            if (recording) changes.emplace_back([=](auto& h) { h.queueLocalViewSamples(key, samples); });
+            EntityPoseHistory::queueLocalViewSamples(key, std::move(samples));
+        }
+        void queueCameraOffset(EntityRenderPosition offset, float fov, std::optional<EntityRenderPose> view) {
+            if (recording) changes.emplace_back([=](auto& h) { h.queueCameraOffset(offset, fov, view); });
+            EntityPoseHistory::queueCameraOffset(offset, fov, view);
+        }
+        void commit(int64_t tick) {
+            if (recording) changes.emplace_back([=](auto& h) { h.commit(tick); });
+            EntityPoseHistory::commit(tick);
+        }
+        void remove(EntityRenderKey key) {
+            if (recording) changes.emplace_back([=](auto& h) { h.remove(key); });
+            EntityPoseHistory::remove(key);
+        }
+        void clear() {
+            changes.clear();
+            resetPending = recording;
+            EntityPoseHistory::clear();
+        }
+    };
+
     struct TrackedEntityPose {
         keyframe::CameraRenderState anchorPose{};
         float                       x{0.0f};
@@ -175,7 +212,7 @@ private:
     keyframe::CameraRenderState       mLatestPose{};
     // Owned pose history for the recorded player and every other moved entity. PC keeps this in a process
     // singleton; core owns one per dispatch so two replays cannot share a camera.
-    EntityPoseHistory                              mPoseHistory;
+    BufferedPoseHistory                            mPoseHistory;
     int64_t                                        mPoseCommitTick{-1};
     bool                                           mRecorderPoseCommitted{false};
     std::unordered_map<int64_t, TrackedEntityPose> mEntityPoses;

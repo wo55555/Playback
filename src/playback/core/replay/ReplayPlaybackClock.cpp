@@ -9,16 +9,16 @@
 namespace playback::core::replay {
 
 ReplayPlaybackClock::ReplayPlaybackClock(ReplayPlaybackClock&& other) noexcept
-: mPlaybackSpeed{other.mPlaybackSpeed},
-  mClipSpeedScale{other.mClipSpeedScale},
+: mPlaybackSpeed{other.playbackSpeed()},
+  mClipSpeedScale{other.clipSpeedScale()},
   mTickAccumulator{other.mTickAccumulator},
   mTickAdvancedAt{other.mTickAdvancedAt.load(std::memory_order_acquire)},
   mFrozenPartial{other.mFrozenPartial.load(std::memory_order_acquire)} {}
 
 ReplayPlaybackClock& ReplayPlaybackClock::operator=(ReplayPlaybackClock&& other) noexcept {
     if (this == &other) return *this;
-    mPlaybackSpeed   = other.mPlaybackSpeed;
-    mClipSpeedScale  = other.mClipSpeedScale;
+    mPlaybackSpeed.store(other.playbackSpeed(), std::memory_order_relaxed);
+    mClipSpeedScale.store(other.clipSpeedScale(), std::memory_order_relaxed);
     mTickAccumulator = other.mTickAccumulator;
     mTickAdvancedAt.store(other.mTickAdvancedAt.load(std::memory_order_acquire), std::memory_order_release);
     mFrozenPartial.store(other.mFrozenPartial.load(std::memory_order_acquire), std::memory_order_release);
@@ -26,17 +26,18 @@ ReplayPlaybackClock& ReplayPlaybackClock::operator=(ReplayPlaybackClock&& other)
 }
 
 float ReplayPlaybackClock::effectiveSpeed() const noexcept {
-    float const base = mPlaybackSpeed > 0.0f ? mPlaybackSpeed : 1.0f;
-    return std::clamp(base * mClipSpeedScale, 0.01f, 32.0f);
+    float const speed = playbackSpeed();
+    float const base  = speed > 0.0f ? speed : 1.0f;
+    return std::clamp(base * clipSpeedScale(), 0.01f, 32.0f);
 }
 
 void ReplayPlaybackClock::setClipSpeedScale(float scale) noexcept {
-    mClipSpeedScale = std::isfinite(scale) ? std::clamp(scale, 0.01f, 32.0f) : 1.0f;
+    mClipSpeedScale.store(std::isfinite(scale) ? std::clamp(scale, 0.01f, 32.0f) : 1.0f, std::memory_order_relaxed);
 }
 
 bool ReplayPlaybackClock::adjustPlaybackSpeed(int direction) noexcept {
     if (direction == 0) return false;
-    mPlaybackSpeed   = ReplayClock::stepPlaybackSpeed(mPlaybackSpeed, direction);
+    mPlaybackSpeed.store(ReplayClock::stepPlaybackSpeed(playbackSpeed(), direction), std::memory_order_relaxed);
     mTickAccumulator = 0.0f;
     return true;
 }
@@ -44,15 +45,15 @@ bool ReplayPlaybackClock::adjustPlaybackSpeed(int direction) noexcept {
 bool ReplayPlaybackClock::setPlaybackSpeed(float speed) noexcept {
     if (!std::isfinite(speed)) return false;
     float const snapped = ReplayClock::snapPlaybackSpeed(speed);
-    if (std::abs(snapped - mPlaybackSpeed) < 0.0001f) return false;
-    mPlaybackSpeed   = snapped;
+    if (std::abs(snapped - playbackSpeed()) < 0.0001f) return false;
+    mPlaybackSpeed.store(snapped, std::memory_order_relaxed);
     mTickAccumulator = 0.0f;
     return true;
 }
 
 void ReplayPlaybackClock::reset() noexcept {
-    mPlaybackSpeed   = 1.0f;
-    mClipSpeedScale  = 1.0f;
+    mPlaybackSpeed.store(1.0f, std::memory_order_relaxed);
+    mClipSpeedScale.store(1.0f, std::memory_order_relaxed);
     mTickAccumulator = 0.0f;
     mTickAdvancedAt.store(TimePoint{}, std::memory_order_release);
     mFrozenPartial.store(-1.0f, std::memory_order_release);

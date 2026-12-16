@@ -14,6 +14,7 @@
 #include "playback/core/replay/ReplayWorldSpec.h"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -22,6 +23,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -2103,7 +2105,6 @@ TEST(ReplayArchiveDispatchTest, ForceSnapshotRebuildsWhereDefaultSeekStepsForwar
 TEST(ReplayBackendExportContractTest, ReportsSettledOnlyWhenBothQueuesDrain) {
     PackStatusReplayBackend const defaults;
     EXPECT_TRUE(defaults.isReplaySettled());
-    EXPECT_FALSE(defaults.replayReadersExhausted());
 
     FakePlatformHost host;
     host.gameVersion     = "1.26.60";
@@ -2114,7 +2115,6 @@ TEST(ReplayBackendExportContractTest, ReportsSettledOnlyWhenBothQueuesDrain) {
     GameRuntimeReplayBackend backend(runtime);
     EXPECT_TRUE(backend.isReplaySettled());
     EXPECT_FALSE(backend.worldState().dimensionTransitionPending);
-    EXPECT_FALSE(backend.replayReadersExhausted());
 
     backend.applyGamePacket(PacketIds::SetTime, "pending");
     EXPECT_FALSE(backend.isReplaySettled());
@@ -3057,16 +3057,37 @@ public:
         return interruptAfterGamePacketCount > 0 && gamePackets.size() >= interruptAfterGamePacketCount;
     }
 
-    void onArchiveOpened(ports::ReplayArchiveContext const& context) override {
+    [[nodiscard]] bool
+    onArchiveOpened(ports::ReplayArchiveContext const& context, std::string* error = nullptr) override {
         ++archiveOpenedCount;
         lastArchiveContext = context;
+        if (failNextArchiveOpen) {
+            failNextArchiveOpen = false;
+            if (error != nullptr) {
+                *error = "injected archive open failure";
+            }
+            return false;
+        }
+        return true;
     }
     [[nodiscard]] bool hasPendingReload() const noexcept override { return pendingReload; }
-    void               schedulePendingReload(std::filesystem::path const& filePath, int restoreTick) override {
+    [[nodiscard]] bool schedulePendingReload(
+        std::filesystem::path const& filePath,
+        int                          restoreTick,
+        std::string*                 error = nullptr
+    ) override {
         callOrder.emplace_back("schedulePendingReload");
+        if (failNextScheduleReload) {
+            failNextScheduleReload = false;
+            if (error != nullptr) {
+                *error = "injected schedule reload failure";
+            }
+            return false;
+        }
         pendingReload  = true;
         lastReloadPath = filePath;
         lastReloadTick = restoreTick;
+        return true;
     }
     void mergeCompatibilityStats(format::ReplayCompatibilityReport& report) const override {
         report.droppedPackets  += mergeDroppedPackets;
@@ -3130,7 +3151,18 @@ public:
     void syncPreviewAfterSeek() override { ++previewSyncCalls; }
     void onPausedChanged(bool paused) override { pausedChanges.push_back(paused); }
     void onSessionFailure(std::string_view reason) override { failures.emplace_back(reason); }
-    void reloadReplayResourcePacks(std::filesystem::path const& path) override { packReloads.push_back(path); }
+    [[nodiscard]] bool
+    reloadReplayResourcePacks(std::filesystem::path const& path, std::string* error = nullptr) override {
+        packReloads.push_back(path);
+        if (failNextPackReload) {
+            failNextPackReload = false;
+            if (error != nullptr) {
+                *error = "injected pack reload failure";
+            }
+            return false;
+        }
+        return true;
+    }
 
     // Native observer & roster overrides
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
@@ -3164,6 +3196,9 @@ public:
     std::vector<std::string>                      callOrder;
     int                                           archiveOpenedCount{0};
     ports::ReplayArchiveContext                   lastArchiveContext{};
+    bool                                          failNextArchiveOpen{false};
+    bool                                          failNextPackReload{false};
+    bool                                          failNextScheduleReload{false};
     bool                                          pendingReload{false};
     std::filesystem::path                         lastReloadPath;
     int                                           lastReloadTick{-1};
@@ -4168,6 +4203,132 @@ TEST(ReplayEngineTest, TickFrameSkipsPreviewCameraAndSamplingDuringActiveExport)
     EXPECT_EQ(engine.exportPhase(), ReplayExportTimelinePhase::Inactive);
     keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
     keyframe::setPreviewCameraApplied(false);
+    engine.requestStop();
+}
+
+// A3-P2-26: Staged reload failure propagation preserves active session or rejects async reload.
+TEST(ReplayEngineTest, StagedReloadPropagatesPackAndScheduleFailures) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    FakeZipArchive         zip;
+    ScopedFakeZipArchive   scopedZip(zip);
+
+    std::string err;
+    ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/staged_reload_failure.playback", 5, 1, false, &err)) << err;
+
+    // (a) Sync reload: pack reload failure returns false and leaves the active session/totalTicks intact.
+    R2EngineHooksReplayBackend syncBackend;
+    syncBackend.caps.supportsAsyncWorldReload = false;
+    syncBackend.caps.supportsResourcePacks    = true;
+    syncBackend.world                         = ports::ReplayWorldState{.active = true, .joined = true, .ready = true};
+
+    ReplayEngine syncEngine(syncBackend);
+    ASSERT_TRUE(syncEngine.start("memory/staged_reload_failure.playback"));
+    ASSERT_TRUE(syncEngine.isActive());
+    ASSERT_EQ(syncEngine.getTotalTicks(), 5);
+
+    syncBackend.failNextPackReload = true;
+    EXPECT_FALSE(syncEngine.requestReloadCurrentReplay(2));
+    EXPECT_TRUE(syncEngine.isActive());
+    EXPECT_EQ(syncEngine.getTotalTicks(), 5);
+    syncEngine.requestStop();
+
+    // (b) Async reload: schedulePendingReload failure returns false.
+    R2EngineHooksReplayBackend asyncBackend;
+    asyncBackend.caps.supportsAsyncWorldReload = true;
+    asyncBackend.world                         = ports::ReplayWorldState{.active = true, .joined = true, .ready = true};
+
+    ReplayEngine asyncEngine(asyncBackend);
+    ASSERT_TRUE(asyncEngine.start("memory/staged_reload_failure.playback"));
+    ASSERT_TRUE(asyncEngine.isActive());
+
+    asyncBackend.failNextScheduleReload = true;
+    EXPECT_FALSE(asyncEngine.requestReloadCurrentReplay(2));
+    EXPECT_FALSE(asyncEngine.hasPendingReload());
+    asyncEngine.requestStop();
+}
+
+// A3-P1-14: Concurrent snapshot/state reads remain consistent while another thread ticks and seeks.
+TEST(ReplayEngineTest, SnapshotQueriesRemainConsistentUnderConcurrentReads) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    FakeZipArchive         zip;
+    ScopedFakeZipArchive   scopedZip(zip);
+
+    std::string err;
+    ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/concurrent_snapshot_reads.playback", 6, 3, false, &err)) << err;
+
+    R2EngineHooksReplayBackend backend;
+    backend.caps.usesClientTickLoop     = false;
+    backend.caps.ownsNativeEntityRoster = true;
+    backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = true, .networkReady = true};
+    backend.nativePlayers = {
+        ports::ReplayPlayerInfo{.uuid = "u-1", .name = "Steve", .recorder = true, .present = true},
+    };
+    backend.nativeEntities = {
+        ports::ReplayEntityInfo{.choice = "ent-1", .label = "Zombie", .x = 1.0f, .y = 64.0f, .z = 2.0f},
+    };
+
+    ReplayEngine engine(backend);
+    ASSERT_TRUE(engine.start("memory/concurrent_snapshot_reads.playback"));
+    ASSERT_TRUE(engine.setPaused(false));
+
+    std::atomic<bool> writerDone{false};
+    std::thread       writer([&]() {
+        for (int i = 0; i < 200; ++i) {
+            engine.tickFrame(0.05f);
+            if (i % 25 == 0) {
+                engine.requestSeek((i * 3) % 18);
+            }
+            if (i % 40 == 0) {
+                (void)engine.setPaused((i % 80) == 0);
+            }
+        }
+        writerDone.store(true, std::memory_order_release);
+    });
+
+    std::thread reader([&]() {
+        int iterations = 0;
+        while (!writerDone.load(std::memory_order_acquire) || iterations < 200) {
+            ++iterations;
+            int const chunk = engine.currentChunkIndex();
+            EXPECT_GE(chunk, -1);
+            EXPECT_LT(chunk, 3);
+            (void)engine.hasPendingChunkBoundary();
+            (void)engine.hasDeferredSnapshot();
+
+            auto const transitions = engine.getDimensionTransitionTicks();
+            for (int tick : transitions) {
+                EXPECT_GE(tick, 0);
+                EXPECT_LT(tick, 18);
+            }
+
+            auto const players = engine.replayPlayers();
+            EXPECT_EQ(players.size(), 1u);
+            auto const entities = engine.replayEntities();
+            EXPECT_EQ(entities.size(), 1u);
+
+            auto const report = engine.compatibilityReport();
+            EXPECT_EQ(report.mode, format::ReplayCompatibilityMode::SameProtocol);
+
+            float const partial = engine.previewPartialTick();
+            EXPECT_TRUE(std::isfinite(partial));
+            EXPECT_GE(partial, 0.0f);
+            EXPECT_LE(partial, 1.0f);
+
+            (void)engine.getEntityRenderSampleTime();
+            (void)engine.getCameraRenderSampleTime();
+        }
+    });
+
+    writer.join();
+    reader.join();
+
+    EXPECT_TRUE(engine.isActive());
     engine.requestStop();
 }
 

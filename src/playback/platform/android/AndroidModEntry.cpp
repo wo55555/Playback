@@ -11,6 +11,7 @@
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/recording/GameRuntimeRecordingBackend.h"
 #include "playback/core/recording/RecordingEngine.h"
+#include "playback/core/replay/GameRuntimeReplayBackend.h"
 #include "playback/core/replay/LegacyReplayLoader.h"
 #include "playback/core/replay/ReplayEngine.h"
 #include "playback/core/replay/SeekFreezeController.h"
@@ -464,7 +465,9 @@ private:
         mCompatRecorderSource = std::make_unique<AndroidCompatRecorderSource>(*mRecordingEngine);
         integration::setCompatRecorderSource(mCompatRecorderSource.get());
 
-        mReplaySession = std::make_shared<core::replay::ReplayEngine>(*mRuntimePort);
+        mReplayBackend = std::make_unique<core::replay::GameRuntimeReplayBackend>(*mRuntimePort);
+        mReplayBackend->setTargetGameVersion(ports::platformHost().currentGameVersion());
+        mReplaySession = std::make_shared<core::replay::ReplayEngine>(*mReplayBackend);
         mReplaySession->setLegacyReplayLoader(&core::replay::loadLegacyReplay);
         mReplaySession->setSaveLayoutPreferencesCallback([this]() {
             if (mPreferencesStore && mHost) {
@@ -961,6 +964,7 @@ public:
         mExportCapture.reset();
         mExportRendererAnnounced = false;
         mReplaySession.reset();
+        mReplayBackend.reset();
         audio::external::shutdownPreview();
         audio::external::shutdownAudioCache();
         audio::exportcap::uninstall();
@@ -1179,6 +1183,7 @@ private:
     std::unique_ptr<core::recording::GameRuntimeRecordingBackend> mRecordingBackend;
     std::unique_ptr<core::recording::RecordingEngine>             mRecordingEngine;
     std::unique_ptr<AndroidCompatRecorderSource>                  mCompatRecorderSource;
+    std::unique_ptr<core::replay::GameRuntimeReplayBackend>       mReplayBackend;
     std::shared_ptr<core::replay::ReplayEngine>                   mReplaySession;
     std::unique_ptr<AndroidExportFrameCapture>                    mExportCapture;
     std::unique_ptr<playback::exporting::ReplayExportService>     mExportService;

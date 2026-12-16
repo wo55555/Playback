@@ -8,6 +8,7 @@
 #include "playback/core/replay/ReplayWeatherMode.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/keyframe/CameraRenderState.h"
+#include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IReplaySession.h"
 #include "playback/state/editing/models/CameraKeyframe.h"
 #include "playback/state/editing/models/MathTypes.h"
@@ -41,6 +42,8 @@ struct ReplayBackendCapabilities {
     bool supportsCameraRoll{false};
     bool supportsHideParticles{false};
     bool supportsSolidSky{false};
+    // The editor free camera supplies the viewpoint even while the live actor is parked after a scrub.
+    bool usesFreeCameraViewpoint{false};
 };
 
 struct ReplayCameraOffsetEvent {
@@ -131,6 +134,18 @@ public:
     virtual void                                    setUsingPersistentChunks(bool enabled)    = 0;
     [[nodiscard]] virtual ServerResourcePackStatus  serverResourcePackStatus() const noexcept = 0;
 
+    // Runtime controls with temporary defaults until the G2 cutover.
+    virtual void                   setTargetGameVersion(std::string_view version) { (void)version; }
+    virtual void                   resetWorldLifecycle() {}
+    virtual void                   setPacketCaptureEnabled(bool enabled) { (void)enabled; }
+    [[nodiscard]] virtual LivePose readLivePose() const { return {}; }
+    [[nodiscard]] virtual std::vector<WorldEntitySnapshot> queryWorldEntities() const { return {}; }
+    virtual void                                           setSimulationPaused(bool paused) { (void)paused; }
+    virtual void                                           setSimulationTimeScale(float scale) { (void)scale; }
+    virtual void                                           clearCameraOverride() {}
+    virtual void                                           setThirdPerson(bool enabled) { (void)enabled; }
+    virtual void                                           setHudHidden(bool hidden) { (void)hidden; }
+
     // World lifecycle & dimensions
     [[nodiscard]] virtual bool enterReplayWorld(core::replay::ReplayWorldSpec const& spec, std::string* error) = 0;
     virtual void               leaveReplayWorld()                                                              = 0;
@@ -194,17 +209,27 @@ public:
     virtual void moveExportObserver(keyframe::CameraRenderState const& pose) { setObserverPose(pose); }
     // Notifies the backend that an export timeline is driving playback, so it can freeze or resume the world.
     virtual void onExportTimeline(bool active) { (void)active; }
-    // True when every archive reader has been consumed while the playhead is still short of the export target.
-    virtual bool replayReadersExhausted() const { return false; }
 
     // Archive, reload, compatibility & snapshot preparation
-    virtual void               onArchiveOpened(ReplayArchiveContext const& context) { (void)context; }
+    [[nodiscard]] virtual bool onArchiveOpened(ReplayArchiveContext const& context, std::string* error = nullptr) {
+        (void)context;
+        (void)error;
+        return true;
+    }
     [[nodiscard]] virtual bool hasPendingReload() const noexcept { return false; }
-    virtual void               schedulePendingReload(std::filesystem::path const& filePath, int restoreTick) {
+    [[nodiscard]] virtual bool
+    schedulePendingReload(std::filesystem::path const& filePath, int restoreTick, std::string* error = nullptr) {
         (void)filePath;
         (void)restoreTick;
+        (void)error;
+        return true;
     }
-    virtual void reloadReplayResourcePacks(std::filesystem::path const& replayFile) { (void)replayFile; }
+    [[nodiscard]] virtual bool
+    reloadReplayResourcePacks(std::filesystem::path const& replayFile, std::string* error = nullptr) {
+        (void)replayFile;
+        (void)error;
+        return true;
+    }
     virtual void mergeCompatibilityStats(core::format::ReplayCompatibilityReport& report) const { (void)report; }
     virtual void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt) {
         (void)partialTickOverride;

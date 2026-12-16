@@ -470,9 +470,16 @@ ports::ReplayWorldState WindowsReplayBackend::worldState() const {
     return state;
 }
 
-void WindowsReplayBackend::schedulePendingReload(std::filesystem::path const& filePath, int restoreTick) {
+bool WindowsReplayBackend::schedulePendingReload(
+    std::filesystem::path const& filePath,
+    int                          restoreTick,
+    std::string*                 error
+) {
     if (filePath.empty()) {
-        return;
+        if (error) {
+            *error = "Cannot schedule pending reload: replay file path is empty";
+        }
+        return false;
     }
     mPendingReload                 = PendingReloadState{filePath};
     mPendingRestoreTickAfterReload = std::max(0, restoreTick);
@@ -481,6 +488,7 @@ void WindowsReplayBackend::schedulePendingReload(std::filesystem::path const& fi
         mPendingReload->replayPath,
         *mPendingRestoreTickAfterReload
     );
+    return true;
 }
 
 void WindowsReplayBackend::enforceReplayWorldTime(std::optional<float> partialTickOverride) {

@@ -385,7 +385,7 @@ struct RuntimeReplay {
         context.meta.storageVersion      = 1;
         context.compatibilityReport.mode = mode;
         context.usingPersistentChunks    = true;
-        backend.onArchiveOpened(context);
+        EXPECT_TRUE(backend.onArchiveOpened(context));
         join();
     }
 
@@ -1024,11 +1024,11 @@ TEST(GameRuntimeReplaySupportTest, ReloadReplayResourcePacksMountsAndUnmountsVia
     runtime.base.caps.resourcePacks = true;
     core::replay::GameRuntimeReplayBackend backend(runtime);
     std::filesystem::path const            replayFile = "memory/pack.playback";
-    backend.reloadReplayResourcePacks(replayFile);
+    EXPECT_TRUE(backend.reloadReplayResourcePacks(replayFile));
     EXPECT_EQ(runtime.mountedReplayFiles, std::vector<std::filesystem::path>{replayFile});
     EXPECT_EQ(runtime.unmountCalls, 0);
     EXPECT_EQ(backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::Loaded);
-    backend.reloadReplayResourcePacks({});
+    EXPECT_TRUE(backend.reloadReplayResourcePacks({}));
     EXPECT_EQ(runtime.mountedReplayFiles.size(), 1u);
     EXPECT_EQ(runtime.unmountCalls, 1);
     EXPECT_EQ(backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::None);
@@ -1165,7 +1165,7 @@ TEST(GameRuntimeReplaySupportTest, MergeCompatibilityStatsIncludesOrdinaryPacket
 
     ports::ReplayArchiveContext context;
     context.snapshotContexts.emplace_back();
-    h.backend.onArchiveOpened(context);
+    EXPECT_TRUE(h.backend.onArchiveOpened(context));
     EXPECT_EQ(h.backend.streamer().injectedFailCount(), 0u);
     core::format::ReplayCompatibilityReport fresh;
     h.backend.mergeCompatibilityStats(fresh);
@@ -1362,7 +1362,9 @@ TEST(GameRuntimeReplaySupportTest, MountReplayResourcePacksFailureReportsFailedS
     runtime.base.caps.resourcePacks        = true;
     runtime.mountReplayResourcePacksResult = false;
     core::replay::GameRuntimeReplayBackend backend(runtime);
-    backend.reloadReplayResourcePacks("memory/pack_fail.playback");
+    std::string                            error;
+    EXPECT_FALSE(backend.reloadReplayResourcePacks("memory/pack_fail.playback", &error));
+    EXPECT_FALSE(error.empty());
     EXPECT_EQ(backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::Failed);
 }
 

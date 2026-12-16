@@ -73,8 +73,9 @@ struct GameRuntimeReplayBackend::PendingScreenProbe {
     std::atomic<bool>   done{false};
 };
 
-GameRuntimeReplayBackend::GameRuntimeReplayBackend(ports::IGameRuntime& runtime)
+GameRuntimeReplayBackend::GameRuntimeReplayBackend(ports::IGameRuntime& runtime, ports::NativeReplayPorts nativePorts)
 : mRuntime(runtime),
+  mNativePorts(nativePorts),
   mDimensionCoordinator(mRuntime.dimensionRuntime()) {
     mLifecycle.setPhaseChangeCallback([this]() { publishReplayIsolation(); });
     mIncludeClientBiomeUpdate = protocol::isGameVersionAtLeast(ports::platformHost().currentGameVersion(), 60);
@@ -96,7 +97,29 @@ GameRuntimeReplayBackend::~GameRuntimeReplayBackend() {
     mRuntime.setWorldEnvActive(false);
 }
 
-void GameRuntimeReplayBackend::setTargetGameVersion(std::string /*version*/) {}
+void GameRuntimeReplayBackend::setNativePorts(ports::NativeReplayPorts ports) noexcept { mNativePorts = ports; }
+
+void GameRuntimeReplayBackend::setTargetGameVersion(std::string_view /*version*/) {}
+
+void GameRuntimeReplayBackend::resetWorldLifecycle() { mLifecycle.reset(); }
+
+void GameRuntimeReplayBackend::setPacketCaptureEnabled(bool enabled) { mRuntime.setPacketCaptureEnabled(enabled); }
+
+ports::LivePose GameRuntimeReplayBackend::readLivePose() const { return mRuntime.readLivePose(); }
+
+std::vector<ports::WorldEntitySnapshot> GameRuntimeReplayBackend::queryWorldEntities() const {
+    return mRuntime.queryWorldEntities();
+}
+
+void GameRuntimeReplayBackend::setSimulationPaused(bool paused) { mRuntime.setSimulationPaused(paused); }
+
+void GameRuntimeReplayBackend::setSimulationTimeScale(float scale) { mRuntime.setSimulationTimeScale(scale); }
+
+void GameRuntimeReplayBackend::clearCameraOverride() { mRuntime.clearCameraOverride(); }
+
+void GameRuntimeReplayBackend::setThirdPerson(bool enabled) { mRuntime.setThirdPerson(enabled); }
+
+void GameRuntimeReplayBackend::setHudHidden(bool hidden) { mRuntime.setHudHidden(hidden); }
 
 ports::IGameRuntime& GameRuntimeReplayBackend::runtime() noexcept { return mRuntime; }
 
@@ -136,13 +159,14 @@ ports::ReplayBackendCapabilities GameRuntimeReplayBackend::capabilities() const 
               .supportsScreenPreview = caps.screenPreview,
               .supportsBlockRaycast  = caps.blockRaycast,
     };
-    result.supportsCameraRoll    = caps.cameraRoll;
-    result.supportsHideParticles = caps.hideParticles;
-    result.supportsSolidSky      = caps.solidSky;
+    result.supportsCameraRoll      = caps.cameraRoll;
+    result.supportsHideParticles   = caps.hideParticles;
+    result.supportsSolidSky        = caps.solidSky;
+    result.usesFreeCameraViewpoint = (mNativePorts.observerCamera == nullptr);
     return result;
 }
 
-void GameRuntimeReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const& context) {
+bool GameRuntimeReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const& context, std::string* error) {
     mArchiveHasServerResourcePacks = context.hasServerResourcePacks;
     mServerResourcePackStatus =
         unmountedPackStatus(mArchiveHasServerResourcePacks, mRuntime.capabilities().resourcePacks);
@@ -153,9 +177,11 @@ void GameRuntimeReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const
     mUsingPersistentChunks = context.usingPersistentChunks;
     mStorageVersion        = static_cast<uint8_t>(std::clamp(context.meta.storageVersion, 0, 255));
     mPersistentDrops       = std::make_shared<PersistentDrops>();
+    if (error) error->clear();
+    return true;
 }
 
-void GameRuntimeReplayBackend::reloadReplayResourcePacks(std::filesystem::path const& replayFile) {
+bool GameRuntimeReplayBackend::reloadReplayResourcePacks(std::filesystem::path const& replayFile, std::string* error) {
     using ports::ServerResourcePackStatus;
     auto status = unmountedPackStatus(
         mArchiveHasServerResourcePacks || !replayFile.empty(),
@@ -168,6 +194,24 @@ void GameRuntimeReplayBackend::reloadReplayResourcePacks(std::filesystem::path c
         mRuntime.unmountReplayResourcePacks();
     }
     mServerResourcePackStatus = status;
+    if (status == ServerResourcePackStatus::Failed) {
+        if (error) *error = "failed to mount replay resource packs";
+        return false;
+    }
+    if (error) error->clear();
+    return true;
+}
+
+bool GameRuntimeReplayBackend::schedulePendingReload(
+    std::filesystem::path const& filePath,
+    int                          restoreTick,
+    std::string*                 error
+) {
+    if (mNativePorts.worldLaunch) {
+        return mNativePorts.worldLaunch->schedulePendingReload(filePath, restoreTick, error);
+    }
+    if (error) *error = "async world reload unsupported";
+    return false;
 }
 
 ports::ServerResourcePackStatus GameRuntimeReplayBackend::serverResourcePackStatus() const noexcept {
@@ -224,7 +268,8 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     mEntityVisibility.invalidate();
     mRuntime.clearEntityVisibility();
     mRuntime.setWorldEnvActive(true);
-    reloadReplayResourcePacks(spec.replayFile);
+    // Initial packs are optional; the pack status reports failures independently of world launch.
+    (void)reloadReplayResourcePacks(spec.replayFile);
     integration::ModDataRegistry::instance().beginReplaySession();
     mModSessionActive = true;
 

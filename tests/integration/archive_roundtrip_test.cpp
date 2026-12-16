@@ -2,6 +2,7 @@
 #include "playback/core/recording/GameRuntimeRecordingBackend.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/recording/ReplayArchiveExporter.h"
+#include "playback/core/replay/GameRuntimeReplayBackend.h"
 #include "playback/core/replay/ReplayEngine.h"
 #include "testing/playback_archive_writer.h"
 
@@ -487,7 +488,9 @@ TEST(ArchiveRoundtripTest, ReplayEnginePlaysBackRecordedEntitiesAndChunks) {
     std::filesystem::path savedPath;
     recordSampleSessionArchive(runtime, replaysDir, savedPath);
 
-    ReplayEngine session(runtime);
+    core::replay::GameRuntimeReplayBackend replayBackend(runtime);
+    replayBackend.setTargetGameVersion(ports::platformHost().currentGameVersion());
+    ReplayEngine session(replayBackend);
     ASSERT_TRUE(session.start(savedPath));
     EXPECT_TRUE(session.isActive());
     EXPECT_TRUE(session.isReplayWorldTransitioning());

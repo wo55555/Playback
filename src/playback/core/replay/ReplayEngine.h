@@ -1,7 +1,6 @@
 #pragma once
 
 #include "playback/core/format/ReplayCompatibility.h"
-#include "playback/core/replay/GameRuntimeReplayBackend.h"
 #include "playback/core/replay/LegacyReplayTypes.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayCameraController.h"
@@ -9,7 +8,6 @@
 #include "playback/core/replay/ReplayExportTimelineState.h"
 #include "playback/core/replay/ReplayPlaybackClock.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
-#include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IReplayBackend.h"
 #include "playback/ports/IReplaySession.h"
 
@@ -35,7 +33,6 @@ namespace playback::core::replay {
 class ReplayEngine final : public ports::IReplaySession {
 public:
     explicit ReplayEngine(ports::IReplayBackend& backend);
-    explicit ReplayEngine(ports::IGameRuntime& runtime);
     ~ReplayEngine() override;
 
     [[nodiscard]] ports::ReplaySessionCapabilities capabilities() const noexcept override;
@@ -201,6 +198,34 @@ public:
     void saveLayoutPreferences() override;
 
 private:
+    struct PublishedDispatchSnapshot {
+        bool                                       isOpen{};
+        int                                        currentChunkIndex{};
+        bool                                       hasPendingChunkBoundary{};
+        bool                                       hasDeferredSnapshot{};
+        bool                                       hasInterruptedTick{};
+        bool                                       readersExhausted{};
+        int                                        appliedTick{};
+        int                                        totalTicks{};
+        std::vector<int>                           dimensionTransitionTicks;
+        format::ReplayCompatibilityReport          compatibilityReport{};
+        std::optional<keyframe::CameraRenderState> initialCameraPose;
+        std::vector<ports::ReplayPlayerInfo>       players;
+        std::vector<ports::ReplayEntityInfo>       entities;
+        std::vector<ports::WorldEntitySnapshot>    worldEntities;
+        // A detached sampler: no reader, archive or backend. Readers never retain it past mMutex.
+        std::unique_ptr<ReplayArchiveDispatch> poses{std::make_unique<ReplayArchiveDispatch>()};
+    };
+
+    // Owner-only helpers, including all frame/client seek helpers below. Never reacquire the owner lock.
+    void stopOwned();
+    void publishDispatch();
+    template <class Operation>
+    bool mutateDispatch(Operation operation) {
+        bool const result = operation(*mDispatch);
+        publishDispatch();
+        return result;
+    }
     void clearSessionStateLocked() noexcept;
     void syncAtomicsLocked() noexcept;
     // Caller holds mMutex. Reads only engine state; world and injection facts come from the caller.
@@ -227,16 +252,17 @@ private:
     [[nodiscard]] bool tryRedirectClientTickSeek(bool duringChunkInjection);
 
     // Set by the platform. Not owned; null means the export front end stays inert.
-    exporting::ReplayExportService*           mExportService{nullptr};
-    std::unique_ptr<GameRuntimeReplayBackend> mOwnedRuntimeBackend;
-    ports::IReplayBackend&                    mBackend;
-    ports::IGameRuntime*                      mRuntime{nullptr};
+    exporting::ReplayExportService* mExportService{nullptr};
+    ports::IReplayBackend&          mBackend;
 
-    mutable std::mutex     mMutex;
-    ReplayClock            mClock;
-    ReplayPlaybackClock    mClientTickClock;
-    ReplayCameraController mCamera;
-    ReplayArchiveDispatch  mDispatch;
+    // Writers acquire archive owner before session state. Readers only acquire mMutex.
+    mutable std::mutex                               mArchiveOwnerMutex;
+    mutable std::mutex                               mMutex;
+    ReplayClock                                      mClock;
+    ReplayPlaybackClock                              mClientTickClock;
+    ReplayCameraController                           mCamera;
+    std::unique_ptr<ReplayArchiveDispatch>           mDispatch{std::make_unique<ReplayArchiveDispatch>()};
+    std::shared_ptr<PublishedDispatchSnapshot const> mPublishedSnapshot{std::make_shared<PublishedDispatchSnapshot>()};
 
     std::filesystem::path   mReplayFilePath;
     LegacyReplayLoaderFn    mLegacyLoader;

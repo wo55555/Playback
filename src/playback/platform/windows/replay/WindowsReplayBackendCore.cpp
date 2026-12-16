@@ -146,7 +146,8 @@ ports::ServerResourcePackStatus WindowsReplayBackend::serverResourcePackStatus()
     return mServerResourcePackStatus.load(std::memory_order_acquire);
 }
 
-void WindowsReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const& context) {
+bool WindowsReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const& context, std::string* error) {
+    (void)error;
     mReplayFilePath        = context.filePath;
     mMeta                  = context.meta;
     mCompatibilityMode     = context.compatibilityReport.mode;
@@ -180,6 +181,7 @@ void WindowsReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const& co
     mPlaybackSpeed          = 1.0f;
     mMemorySoundSlot        = 0;
     mActionError.reset();
+    return true;
 }
 
 void WindowsReplayBackend::mergeCompatibilityStats(core::format::ReplayCompatibilityReport& report) const {

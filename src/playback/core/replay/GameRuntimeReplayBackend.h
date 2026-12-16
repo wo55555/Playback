@@ -10,6 +10,7 @@
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IReplayBackend.h"
 #include "playback/ports/IWorldEnvironment.h"
+#include "playback/ports/NativeReplayPorts.h"
 
 #include <atomic>
 #include <chrono>
@@ -21,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 namespace playback::core::replay {
 
@@ -28,7 +30,7 @@ namespace playback::core::replay {
 // ReplayWorldLifecycle, and ReplayPacketStreamer into ports::IReplayBackend.
 class GameRuntimeReplayBackend final : public ports::IReplayBackend {
 public:
-    explicit GameRuntimeReplayBackend(ports::IGameRuntime& runtime);
+    explicit GameRuntimeReplayBackend(ports::IGameRuntime& runtime, ports::NativeReplayPorts nativePorts = {});
     ~GameRuntimeReplayBackend() override;
 
     GameRuntimeReplayBackend(GameRuntimeReplayBackend const&)            = delete;
@@ -36,7 +38,17 @@ public:
     GameRuntimeReplayBackend(GameRuntimeReplayBackend&&)                 = delete;
     GameRuntimeReplayBackend& operator=(GameRuntimeReplayBackend&&)      = delete;
 
-    void setTargetGameVersion(std::string version);
+    void                                                  setNativePorts(ports::NativeReplayPorts ports) noexcept;
+    void                                                  setTargetGameVersion(std::string_view version) override;
+    void                                                  resetWorldLifecycle() override;
+    void                                                  setPacketCaptureEnabled(bool enabled) override;
+    [[nodiscard]] ports::LivePose                         readLivePose() const override;
+    [[nodiscard]] std::vector<ports::WorldEntitySnapshot> queryWorldEntities() const override;
+    void                                                  setSimulationPaused(bool paused) override;
+    void                                                  setSimulationTimeScale(float scale) override;
+    void                                                  clearCameraOverride() override;
+    void                                                  setThirdPerson(bool enabled) override;
+    void                                                  setHudHidden(bool hidden) override;
 
     [[nodiscard]] ports::IGameRuntime&                    runtime() noexcept;
     [[nodiscard]] ports::IGameRuntime const&              runtime() const noexcept;
@@ -56,8 +68,15 @@ public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override;
     void                                           setUsingPersistentChunks(bool enabled) override;
     [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override;
-    void                                           onArchiveOpened(ports::ReplayArchiveContext const& context) override;
-    void reloadReplayResourcePacks(std::filesystem::path const& replayFile) override;
+    [[nodiscard]] bool
+    onArchiveOpened(ports::ReplayArchiveContext const& context, std::string* error = nullptr) override;
+    [[nodiscard]] bool
+    reloadReplayResourcePacks(std::filesystem::path const& replayFile, std::string* error = nullptr) override;
+    [[nodiscard]] bool schedulePendingReload(
+        std::filesystem::path const& filePath,
+        int                          restoreTick,
+        std::string*                 error = nullptr
+    ) override;
     void mergeCompatibilityStats(format::ReplayCompatibilityReport& report) const override;
 
     // World lifecycle
@@ -195,6 +214,7 @@ private:
     };
 
     ports::IGameRuntime&        mRuntime;
+    ports::NativeReplayPorts    mNativePorts{};
     GameRuntimeWorldEnvironment mWorldEnvironment{mRuntime};
     WorldEnvironmentApplier     mEnvironment{mWorldEnvironment};
     ReplayWorldLifecycle        mLifecycle;
