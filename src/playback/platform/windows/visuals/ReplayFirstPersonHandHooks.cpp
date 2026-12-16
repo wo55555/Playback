@@ -6,6 +6,7 @@
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/Services.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
+#include "playback/platform/windows/hooks/WindowsHookTeardown.h"
 #include "playback/platform/windows/visuals/ReplayHandArm.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/TargetProfile.h"
@@ -1144,17 +1145,18 @@ bool isReplayFirstPersonHandPass() { return gPassDepth > 0; }
 
 bool isReplayNauseaDistortionActive() { return gNauseaDistorting.load(std::memory_order_acquire); }
 
-void hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
+namespace {
+
+bool updateReplayFirstPersonHands(bool enable, uint8_t ownerMask) {
     static bool            installed = false;
     static game::HookGroup hooks;
     static uint8_t         owners = 0;
 
-    auto const bit = static_cast<uint8_t>(owner);
-    if (enable) owners |= bit;
-    else owners &= static_cast<uint8_t>(~bit);
+    if (enable) owners |= ownerMask;
+    else owners &= static_cast<uint8_t>(~ownerMask);
 
     if (enable) {
-        if (installed) return;
+        if (installed) return true;
         gHeights.reset();
         std::vector<game::HookSlot> slots{
             game::makeHookSlot<HandGameTypeHook>("gameType"),
@@ -1192,22 +1194,35 @@ void hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
         hooks               = game::HookGroup{std::move(slots)};
         auto const begin    = std::chrono::steady_clock::now();
         bool const complete = hooks.installAll("Replay first-person hand hooks");
-        installed           = true;
+        installed           = hooks.anyInstalled();
         ports::logDebug(
-            "Replay first-person hand hooks installed in {} ms",
+            "Replay first-person hand hook installation took {} ms",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count()
         );
         if (!complete) {
             ports::logWarn("Replay first-person hand hooks incomplete");
         }
-        return;
+        return installed;
     }
 
-    if (!installed || owners != 0) return;
-    hooks.uninstall();
+    if (!installed || owners != 0) return true;
+    if (!hooks.uninstall()) return false;
     hooks = game::HookGroup{};
     gHeights.reset();
     installed = false;
+    return true;
+}
+
+} // namespace
+
+void hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
+    updateReplayFirstPersonHands(enable, static_cast<uint8_t>(owner));
 }
 
 } // namespace playback::visuals
+
+namespace playback::platform::windows {
+
+bool tryUnhookReplayFirstPersonHands() { return playback::visuals::updateReplayFirstPersonHands(false, UINT8_MAX); }
+
+} // namespace playback::platform::windows

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/audio/AudioHooks.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IWorldPicker.h"
@@ -121,8 +122,10 @@ private:
     };
     DimensionRuntimeAdapter mDimensionRuntime;
 
+    bool syncMemorySoundSystemLocked();
+
     std::mutex                          mMemorySoundMutex;
-    void*                               mMemorySoundSystem{};
+    audio::hooks::FmodSystemSnapshot    mMemorySoundSystem{};
     std::unordered_map<uint64_t, void*> mMemorySounds;
     std::deque<uint64_t>                mMemorySoundOrder;
 };

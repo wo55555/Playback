@@ -2,6 +2,7 @@
 
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/windows/Playback.h"
+#include "playback/platform/windows/hooks/WindowsHookTeardown.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/visuals/ReplayHudHooks.h"
@@ -147,12 +148,23 @@ LL_TYPE_INSTANCE_HOOK(
     return origin(font, tessellator, actor, str, camTargetPos, a, color);
 }
 
+bool bindHooked    = false;
+bool tickHooked    = false;
+bool nameTagHooked = false;
+
+bool removeHudVisibilityHooks() {
+    if (nameTagHooked) nameTagHooked = !NameTagVisibilityHook::unhook();
+    if (tickHooked) tickHooked = !HudVisibilityTickHook::unhook();
+    if (bindHooked) bindHooked = !HudVisibilityBindHook::unhook();
+    if (nameTagHooked || tickHooked || bindHooked) return false;
+    setHudHiddenForExport(false);
+    gLastHiddenMask.store(UnknownMask, std::memory_order_relaxed);
+    return true;
+}
+
 } // namespace
 
 void hookReplayHudVisibility(bool enable) {
-    static bool bindHooked    = false;
-    static bool tickHooked    = false;
-    static bool nameTagHooked = false;
     if (enable) {
         if (!bindHooked) bindHooked = HudVisibilityBindHook::hook() == 0;
         if (!tickHooked) tickHooked = HudVisibilityTickHook::hook() == 0;
@@ -163,13 +175,13 @@ void hookReplayHudVisibility(bool enable) {
         if (!nameTagHooked) {
             ports::logWarn("Replay name tag visibility toggles are unavailable");
         }
-        return;
+    } else if (!platform::windows::tryUnhookReplayHudVisibility()) {
+        ports::logWarn("Failed to remove replay HUD visibility hooks");
     }
-    if (nameTagHooked) nameTagHooked = !NameTagVisibilityHook::unhook();
-    if (tickHooked) tickHooked = !HudVisibilityTickHook::unhook();
-    if (bindHooked) bindHooked = !HudVisibilityBindHook::unhook();
-    setHudHiddenForExport(false);
-    gLastHiddenMask.store(UnknownMask, std::memory_order_relaxed);
 }
 
 } // namespace playback::visuals
+
+namespace playback::platform::windows {
+bool tryUnhookReplayHudVisibility() { return visuals::removeHudVisibilityHooks(); }
+} // namespace playback::platform::windows

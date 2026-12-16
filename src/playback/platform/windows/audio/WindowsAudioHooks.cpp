@@ -4,6 +4,7 @@
 #include "playback/audio/PreviewAudio.h"
 
 #include "playback/game/sym/GameSymbols.h"
+#include "playback/platform/windows/hooks/WindowsHookTeardown.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
 
@@ -310,15 +311,18 @@ bool installStreamPauseHook() {
 #endif
 
 template <class Detour>
-void removeHook(Hook& hook, Detour detour) {
-    if (hook.installed && ll::memory::unhook(hook.target, ll::memory::toFuncPtr(detour))) hook.installed = false;
+bool removeHook(Hook& hook, Detour detour) {
+    if (!hook.installed) return true;
+    if (!ll::memory::unhook(hook.target, ll::memory::toFuncPtr(detour))) return false;
+    hook.installed = false;
+    return true;
 }
 
-void uninstallStreamPauseHook() {
+bool uninstallStreamPauseHook() {
     if constexpr (profiles::kActiveProfile.audioHooks.soundSystemFmodVtableRva == 0) {
-        removeHook(gStreamPauseHook, &streamPauseDirectDetour);
+        return removeHook(gStreamPauseHook, &streamPauseDirectDetour);
     } else {
-        removeHook(gStreamPauseHook, &streamPauseFallbackDetour);
+        return removeHook(gStreamPauseHook, &streamPauseFallbackDetour);
     }
 }
 
@@ -381,13 +385,27 @@ bool install() {
     bool const complete = std::ranges::all_of(installed, std::identity{});
     if (!complete) {
         ports::logWarn("Export audio hooks: incomplete; audio export disabled");
-        uninstall();
+        if (!platform::windows::tryUnhookWindowsAudioHooks()) {
+            ports::logError("Export audio hooks: rollback incomplete");
+        }
     }
     return complete;
 #endif
 }
 
-void uninstall() {
+static bool tryUninstall() {
+    // Attempt every removal before retiring state shared by the remaining detours.
+    std::array const removed{
+        removeHook(gPlaySoundHook, &playSoundDetour),
+        uninstallStreamPauseHook(),
+        removeHook(gSetOutputDeviceHook, &setOutputDeviceDetour),
+        removeHook(gEnableHook, &enableDetour),
+        removeHook(gUpdateFloatHook, &updateFloatDetour),
+        removeHook(gInitHook, &initDetour),
+        removeHook(gUpdateHook, &updateDetour),
+    };
+    if (!std::ranges::all_of(removed, std::identity{})) return false;
+
     preview::reset();
     {
         std::lock_guard lock(gSystemMutex);
@@ -398,13 +416,11 @@ void uninstall() {
     }
     setPolicy({});
     gGateUpdateFloat.store(false, std::memory_order_relaxed);
-    removeHook(gPlaySoundHook, &playSoundDetour);
-    uninstallStreamPauseHook();
-    removeHook(gSetOutputDeviceHook, &setOutputDeviceDetour);
-    removeHook(gEnableHook, &enableDetour);
-    removeHook(gUpdateFloatHook, &updateFloatDetour);
-    removeHook(gInitHook, &initDetour);
-    removeHook(gUpdateHook, &updateDetour);
+    return true;
+}
+
+void uninstall() {
+    if (!platform::windows::tryUnhookWindowsAudioHooks()) ports::logError("Unable to remove all Windows audio hooks");
 }
 
 void setPolicy(Policy policy) {
@@ -450,3 +466,5 @@ OrigSetOutputDeviceFn origSetOutputDeviceFn() {
 fmod::CApi const& fmodApi() { return gApi; }
 
 } // namespace playback::audio::hooks
+
+bool playback::platform::windows::tryUnhookWindowsAudioHooks() { return audio::hooks::tryUninstall(); }

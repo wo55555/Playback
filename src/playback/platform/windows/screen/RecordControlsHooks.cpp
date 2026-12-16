@@ -4,6 +4,7 @@
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/windows/Playback.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
+#include "playback/platform/windows/hooks/WindowsHookTeardown.h"
 #include "playback/platform/windows/recording/WindowsRecordingHost.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/PlatformHost.h"
@@ -389,22 +390,39 @@ LL_TYPE_INSTANCE_HOOK(
     return result;
 }
 
+namespace {
+
+bool gPauseHooked{};
+bool gHudHooked{};
+bool gTickHooked{};
+
+} // namespace
+
 void hookRecordControls(bool enable) {
-    static bool pauseHooked = false;
-    static bool hudHooked   = false;
-    static bool tickHooked  = false;
-    if (enable) {
-        if (!pauseHooked) pauseHooked = installPauseRegisterEventsHook();
-        if (!hudHooked) hudHooked = installHudRegisterEventsHook();
-        if (!tickHooked) tickHooked = HudRecordIndicatorTickHook::hook() == 0;
-        if (!pauseHooked) ports::logWarn("Pause-menu recording controls are unavailable");
-        if (!hudHooked || !tickHooked) ports::logWarn("Recording indicator is unavailable");
+    if (!enable) {
+        if (!platform::windows::tryUnhookRecordControls())
+            ports::logError("Unable to remove all record controls hooks");
         return;
     }
-    if (tickHooked) tickHooked = !HudRecordIndicatorTickHook::unhook();
-    if (hudHooked) hudHooked = !uninstallHudRegisterEventsHook();
-    if (pauseHooked) pauseHooked = !uninstallPauseRegisterEventsHook();
-    gLastHudSignature = -1;
+    if (!gPauseHooked) gPauseHooked = installPauseRegisterEventsHook();
+    if (!gHudHooked) gHudHooked = installHudRegisterEventsHook();
+    if (!gTickHooked) gTickHooked = HudRecordIndicatorTickHook::hook() == 0;
+    if (!gPauseHooked) ports::logWarn("Pause-menu recording controls are unavailable");
+    if (!gHudHooked || !gTickHooked) ports::logWarn("Recording indicator is unavailable");
 }
 
 } // namespace playback::screen
+
+namespace playback::platform::windows {
+
+bool tryUnhookRecordControls() {
+    using namespace playback::screen;
+    if (gTickHooked) gTickHooked = !HudRecordIndicatorTickHook::unhook();
+    if (gHudHooked) gHudHooked = !uninstallHudRegisterEventsHook();
+    if (gPauseHooked) gPauseHooked = !uninstallPauseRegisterEventsHook();
+    if (gTickHooked || gHudHooked || gPauseHooked) return false;
+    gLastHudSignature = -1;
+    return true;
+}
+
+} // namespace playback::platform::windows

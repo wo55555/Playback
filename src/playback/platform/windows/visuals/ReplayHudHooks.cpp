@@ -2,6 +2,7 @@
 
 #include "playback/game/compat/OptionsCompat.h"
 #include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/hooks/WindowsHookTeardown.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
@@ -23,6 +24,7 @@
 #include <atomic>
 #include <mutex>
 #include <optional>
+#include <type_traits>
 
 namespace playback::visuals {
 
@@ -127,24 +129,33 @@ void installReplayHudHooks() {
     }
 }
 
-void releaseReplayHudHooks() {
+static bool tryReleaseReplayHudHooks() {
     std::lock_guard lock(lifecycleMutex());
     gGameType.store(UnknownGameType, std::memory_order_release);
-    if (!gInstalled.exchange(false, std::memory_order_acq_rel)) return;
-    auto& bus = ll::event::EventBus::getInstance();
-    if (gAfterUiHighest) {
-        bus.removeListener(gAfterUiHighest);
-        gAfterUiHighest.reset();
-    }
-    if (gAfterUiLowest) {
-        bus.removeListener(gAfterUiLowest);
-        gAfterUiLowest.reset();
-    }
+    if (!gInstalled.load(std::memory_order_acquire)) return true;
+    auto&      bus            = ll::event::EventBus::getInstance();
+    auto const removeListener = [&bus](auto& listener) {
+        if (!listener) return;
+        if constexpr (std::is_void_v<decltype(bus.removeListener(listener))>) {
+            bus.removeListener(listener);
+        } else if (!bus.removeListener(listener)) {
+            return;
+        }
+        listener.reset();
+    };
+    removeListener(gAfterUiHighest);
+    removeListener(gAfterUiLowest);
     gInModHudRender = false;
     playback::game::compat::unwrapOptionsHideHud();
-    if (gSpectatorOk) ActorIsSpectatorHook::unhook();
-    if (gSurvivalUiOk) HudShowSurvivalUiHook::unhook();
-    gSurvivalUiOk = gSpectatorOk = false;
+    if (gSpectatorOk && ActorIsSpectatorHook::unhook()) gSpectatorOk = false;
+    if (gSurvivalUiOk && HudShowSurvivalUiHook::unhook()) gSurvivalUiOk = false;
+    if (gAfterUiHighest || gAfterUiLowest || gSpectatorOk || gSurvivalUiOk) return false;
+    gInstalled.store(false, std::memory_order_release);
+    return true;
+}
+
+void releaseReplayHudHooks() {
+    if (!platform::windows::tryUnhookReplayHud()) ports::logError("Unable to remove all replay HUD hooks");
 }
 
 bool syncReplayHudGameType(HudScreenController& controller) {
@@ -175,3 +186,5 @@ bool shouldShowFirstPersonModHud() {
 }
 
 } // namespace playback::visuals
+
+bool playback::platform::windows::tryUnhookReplayHud() { return visuals::tryReleaseReplayHudHooks(); }

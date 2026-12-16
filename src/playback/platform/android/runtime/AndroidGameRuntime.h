@@ -511,7 +511,7 @@ private:
         std::function<void(void* ci)> run;
         bool                          notifyOnDiscard{false};
 
-        // Environment writes use a null client to complete a discarded request with failure.
+        // World launches and environment writes complete with failure on a null client.
         void discard() {
             if (notifyOnDiscard && run) run(nullptr);
         }
@@ -741,6 +741,7 @@ private:
     mutable std::mutex                                   mBlockPickMutex;
     uint64_t                                             mNextBlockPickToken{1};
     std::optional<BlockPickRequest>                      mPendingBlockPick;
+    uint64_t                                             mInProgressBlockPickToken{0};
     std::unordered_map<uint64_t, ports::BlockPickResult> mCompletedBlockPick;
 
     mutable std::mutex    mWorldsPathMutex;
@@ -893,14 +894,14 @@ private:
     void*              mOrigSsfUpdateThunk{nullptr};
     void*              mOrigSsfStreamPause{nullptr};
 
-    std::mutex                          mEntityRenderMutex;
-    std::atomic<bool>                   mEntityRender6Hooked{false};
-    std::atomic<bool>                   mEntityRender5Hooked{false};
-    std::atomic<bool>                   mEntityRender3Hooked{false};
-    std::atomic<bool>                   mEntityRenderHooked{false};
-    void*                               mOrigActorRenderDispatcherRender6{nullptr};
-    void*                               mOrigActorRenderDispatcherRender5{nullptr};
-    void*                               mOrigActorRenderDispatcherRender3{nullptr};
+    std::mutex                              mEntityRenderMutex;
+    std::atomic<bool>                       mEntityRender6Hooked{false};
+    std::atomic<bool>                       mEntityRender5Hooked{false};
+    std::atomic<bool>                       mEntityRender3Hooked{false};
+    std::atomic<bool>                       mEntityRenderHooked{false};
+    void*                                   mOrigActorRenderDispatcherRender6{nullptr};
+    void*                                   mOrigActorRenderDispatcherRender5{nullptr};
+    void*                                   mOrigActorRenderDispatcherRender3{nullptr};
     mutable std::shared_mutex               mEntityVisibilityMutex;
     std::function<std::optional<int64_t>()> mExportSubjectProvider;
     std::atomic<int64_t>                    mExportHiddenUniqueId{0};

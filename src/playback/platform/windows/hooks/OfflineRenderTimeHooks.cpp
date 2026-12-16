@@ -2,6 +2,7 @@
 #include "playback/exporting/OfflineRenderTimeState.h"
 
 #include "playback/game/sym/GameSymbols.h"
+#include "playback/platform/windows/hooks/WindowsHookTeardown.h"
 #include "playback/ports/PlatformHost.h"
 
 #include "ll/api/memory/Hook.h"
@@ -910,10 +911,11 @@ void beginOfflineRenderTime() {
     gActive.store(true, std::memory_order_release);
 }
 
-void endOfflineRenderTime() {
-    std::scoped_lock lock(gStateMutex);
-    if (!gTimeState.end()) return;
-    if (gActive.load(std::memory_order_relaxed)) {
+namespace {
+
+bool endSessionLocked() {
+    bool const ended = gTimeState.end();
+    if (ended && gActive.load(std::memory_order_relaxed)) {
         // Offsets land before the switch flips, so a read in between still returns at least the virtual value.
         auto const real = gOriginal.load(std::memory_order_acquire)();
         for (auto& clock : gClocks) {
@@ -921,10 +923,19 @@ void endOfflineRenderTime() {
         }
         gActive.store(false, std::memory_order_release);
     }
-    reportSession();
+    if (ended) reportSession();
     // The screens kept the real time of their last render, so their next step is measured from there again.
-    if (gScreenHookInstalled && OfflineRenderScreenAnimationHook::unhook()) gScreenHookInstalled = false;
-    if (gParticleHookInstalled && OfflineRenderParticleSystemHook::unhook()) gParticleHookInstalled = false;
+    // Retry failed removals even if the session already ended.
+    if (gScreenHookInstalled) gScreenHookInstalled = !OfflineRenderScreenAnimationHook::unhook();
+    if (gParticleHookInstalled) gParticleHookInstalled = !OfflineRenderParticleSystemHook::unhook();
+    return !gScreenHookInstalled && !gParticleHookInstalled;
+}
+
+} // namespace
+
+void endOfflineRenderTime() {
+    std::scoped_lock lock(gStateMutex);
+    if (!endSessionLocked()) ports::logError("Unable to remove all offline render session hooks");
 }
 
 void advanceOfflineRenderTime(OfflineRenderClockKind kind, float deltaTicks, bool firstRender) {
@@ -947,21 +958,41 @@ void advanceOfflineRenderTimeForNativeFrame() {
 }
 
 void releaseOfflineRenderTimeHooks() {
-    std::scoped_lock lock(gStateMutex);
-    if (gInstall != InstallState::Installed) return;
-    gActive.store(false, std::memory_order_release);
-    gInstall = InstallState::Released;
-    if (writeSlot(gSlot, &queryCounterDetour, gOriginal.load(std::memory_order_acquire))) {
-        auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-        while (gInFlightQpcDetours.load(std::memory_order_acquire) != 0
-               && std::chrono::steady_clock::now() < deadline) {
-            if (!SwitchToThread()) Sleep(0);
-        }
-        // A later enable may patch again.
-        gInstall = InstallState::NotTried;
-    } else {
-        ports::logWarn("The renderer clock import changed after Playback patched it; left it in place");
+    if (!platform::windows::tryUnhookOfflineRenderTime()) {
+        ports::logError("Unable to remove all offline render time hooks");
     }
 }
 
 } // namespace playback::exporting
+
+namespace playback::platform::windows {
+
+bool tryUnhookOfflineRenderTime() {
+    using namespace playback::exporting;
+    std::scoped_lock lock(gStateMutex);
+    bool const       sessionRemoved = endSessionLocked();
+    gActive.store(false, std::memory_order_release);
+    if (gInstall == InstallState::Installed) {
+        if (!writeSlot(gSlot, &queryCounterDetour, gOriginal.load(std::memory_order_acquire))) {
+            ports::logWarn("Unable to restore the renderer clock import");
+            return false;
+        }
+        // The slot is restored. A retry only needs to drain outstanding calls.
+        gInstall = InstallState::Released;
+    }
+    if (gInstall == InstallState::Released) {
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+        while (gInFlightQpcDetours.load(std::memory_order_acquire) != 0) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                ports::logWarn("Timed out draining renderer clock detours");
+                return false;
+            }
+            if (!SwitchToThread()) Sleep(0);
+        }
+        // A later enable may patch again.
+        gInstall = InstallState::NotTried;
+    }
+    return sessionRemoved;
+}
+
+} // namespace playback::platform::windows

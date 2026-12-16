@@ -19,8 +19,13 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <stop_token>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -98,7 +103,29 @@ bool selectFileInExplorer(std::filesystem::path const& file) {
     return false;
 }
 
-std::optional<std::filesystem::path> runOpenDialog(ports::FilePickRequest const& request) {
+HRESULT showOpenDialog(IFileOpenDialog& dialog, std::stop_token const& stop) {
+    // Show pumps messages on the picker STA. Close the dialog there, never through a raw COM
+    // pointer on the thread joining the worker. Only one dialog can run on this worker.
+    struct Modal {
+        IFileOpenDialog&       dialog;
+        std::stop_token const& stop;
+    } modal{dialog, stop};
+    static thread_local Modal* current = nullptr;
+    auto const                 timer   = SetTimer(nullptr, 0, 200, [](HWND, UINT, UINT_PTR, DWORD) {
+        if (current && current->stop.stop_requested()) {
+            auto* closing = std::exchange(current, nullptr);
+            closing->dialog.Close(HRESULT_FROM_WIN32(ERROR_CANCELLED));
+        }
+    });
+    if (!timer) return E_FAIL;
+    current          = &modal;
+    HRESULT const hr = stop.stop_requested() ? HRESULT_FROM_WIN32(ERROR_CANCELLED) : dialog.Show(nullptr);
+    current          = nullptr;
+    KillTimer(nullptr, timer);
+    return hr;
+}
+
+std::optional<std::filesystem::path> runOpenDialog(ports::FilePickRequest const& request, std::stop_token const& stop) {
     HRESULT const init     = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     bool const    ownsInit = SUCCEEDED(init);
     // RPC_E_CHANGED_MODE means COM is already up on this thread in another mode, which is fine for a dialog.
@@ -166,7 +193,7 @@ std::optional<std::filesystem::path> runOpenDialog(ports::FilePickRequest const&
             }
         }
 
-        if (SUCCEEDED(dialog->Show(nullptr))) {
+        if (SUCCEEDED(showOpenDialog(*dialog, stop))) {
             IShellItem* result = nullptr;
             if (SUCCEEDED(dialog->GetResult(&result))) {
                 PWSTR name = nullptr;
@@ -186,14 +213,87 @@ std::optional<std::filesystem::path> runOpenDialog(ports::FilePickRequest const&
 
 } // namespace
 
+struct WindowsPlatformHost::PickerGuard {
+    struct Job {
+        ports::FilePickRequest  request;
+        ports::FilePickCallback callback;
+    };
+
+    std::mutex                   mutex;
+    std::condition_variable      cv;
+    std::uint64_t                generation{0};
+    std::optional<std::uint64_t> activeGeneration;
+    std::optional<Job>           pending;
+    bool                         acceptingCallbacks{true};
+    std::size_t                  inFlightCallbacks{0};
+    std::jthread                 worker;
+
+    bool accepting() {
+        std::lock_guard lock(mutex);
+        return acceptingCallbacks;
+    }
+
+    // Busy and startup-failure callbacks share the worker's admission and drain protocol.
+    void deliver(
+        std::unique_lock<std::mutex>         lock,
+        ports::FilePickCallback&             callback,
+        std::optional<std::filesystem::path> picked
+    ) {
+        if (!acceptingCallbacks || !callback) return;
+        ++inFlightCallbacks;
+        lock.unlock();
+        try {
+            callback(std::move(picked));
+        } catch (...) {
+            // A client exception must neither escape the worker nor strand the shutdown wait.
+        }
+        lock.lock();
+        --inFlightCallbacks;
+        cv.notify_all();
+    }
+
+    void run(std::stop_token const& stop) {
+        for (;;) {
+            std::unique_lock lock(mutex);
+            cv.wait(lock, [&] { return pending || !acceptingCallbacks; });
+            if (!pending) return;
+            auto const owner = *activeGeneration;
+            auto       job   = std::move(*pending);
+            pending.reset();
+            lock.unlock();
+
+            std::optional<std::filesystem::path> picked;
+            try {
+                if (!stop.stop_requested()) picked = runOpenDialog(job.request, stop);
+            } catch (...) {
+                // Treat a failed dialog as cancellation.
+            }
+
+            lock.lock();
+            if (activeGeneration != owner) {
+                lock.unlock();
+                continue;
+            }
+            // Release once before admission. A reentrant request queues the next generation.
+            activeGeneration.reset();
+            deliver(std::move(lock), job.callback, std::move(picked));
+        }
+    }
+};
+
 WindowsPlatformHost::WindowsPlatformHost(Playback& owner) noexcept
 : mOwner(owner),
   mPickerGuard(std::make_shared<PickerGuard>()) {}
 
 WindowsPlatformHost::~WindowsPlatformHost() {
-    if (mPickerGuard) {
-        mPickerGuard->shutdown.store(true, std::memory_order_release);
-    }
+    auto const       guard = mPickerGuard;
+    std::unique_lock lock(guard->mutex);
+    guard->acceptingCallbacks = false;
+    guard->worker.request_stop();
+    guard->cv.notify_all();
+    guard->cv.wait(lock, [&] { return guard->inFlightCallbacks == 0; });
+    lock.unlock();
+    if (guard->worker.joinable()) guard->worker.join();
 }
 
 std::filesystem::path WindowsPlatformHost::modDir() const { return mOwner.getSelf().getModDir(); }
@@ -234,7 +334,7 @@ ports::PlatformTraits WindowsPlatformHost::traits() const noexcept {
     bool const                              canSpawn =
         GetProcessMitigationPolicy(GetCurrentProcess(), ProcessChildProcessPolicy, &policy, sizeof(policy))
         && !policy.NoChildProcessCreation;
-    bool const canPick   = desktop && mPickerGuard && !mPickerGuard->shutdown.load(std::memory_order_acquire);
+    bool const canPick   = desktop && mPickerGuard->accepting();
     bool const canEncode = exporting::FfmpegVideoWriter::isAvailable() && exporting::isOfflineRenderClockAvailable();
     return ports::PlatformTraits{
         .defaultInputMode           = ports::InputMode::MouseKeyboard,
@@ -271,31 +371,26 @@ bool WindowsPlatformHost::patchVtableSlot(void** slot, void* newFn, void** oldFn
 }
 
 void WindowsPlatformHost::requestFilePick(ports::FilePickRequest request, ports::FilePickCallback callback) {
-    if (!mPickerGuard || mPickerGuard->shutdown.load(std::memory_order_acquire)) {
-        if (callback) callback(std::nullopt);
+    auto const       guard = mPickerGuard;
+    std::unique_lock lock(guard->mutex);
+    if (!guard->acceptingCallbacks) return;
+    if (guard->activeGeneration) {
+        guard->deliver(std::move(lock), callback, std::nullopt);
         return;
     }
 
-    bool expected = false;
-    if (!mPickerGuard->active.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        if (callback) callback(std::nullopt);
-        return;
-    }
-
-    std::thread([guard = mPickerGuard, req = std::move(request), cb = std::move(callback)]() mutable {
-        struct ActiveReset {
-            std::shared_ptr<PickerGuard> guard;
-            ~ActiveReset() {
-                if (guard) guard->active.store(false, std::memory_order_release);
-            }
-        } activeReset{guard};
-
-        auto picked = guard->shutdown.load(std::memory_order_acquire) ? std::nullopt : runOpenDialog(req);
-        guard->active.store(false, std::memory_order_release);
-        if (!guard->shutdown.load(std::memory_order_acquire) && cb) {
-            cb(std::move(picked));
+    // Start before claiming ownership, so a failed launch leaves the slot and callback intact.
+    if (!guard->worker.joinable()) {
+        try {
+            guard->worker = std::jthread([guard](std::stop_token stop) { guard->run(stop); });
+        } catch (...) {
+            guard->deliver(std::move(lock), callback, std::nullopt);
+            return;
         }
-    }).detach();
+    }
+    guard->pending.emplace(PickerGuard::Job{std::move(request), std::move(callback)});
+    guard->activeGeneration = ++guard->generation;
+    guard->cv.notify_one();
 }
 
 bool WindowsPlatformHost::revealPath(std::filesystem::path const& path) {

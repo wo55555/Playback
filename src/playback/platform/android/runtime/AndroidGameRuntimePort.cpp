@@ -1,6 +1,5 @@
 #include "playback/platform/android/runtime/AndroidGameRuntimePort.h"
 
-#include "playback/audio/AudioHooks.h"
 #include "playback/audio/FmodMinimal.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
@@ -23,45 +22,52 @@ AndroidGameRuntimePort::~AndroidGameRuntimePort() { clearMemorySoundCache(); }
 
 ports::RuntimeCapabilities AndroidGameRuntimePort::capabilities() const noexcept {
     ports::RuntimeCapabilities caps{};
-    auto const&                rt = AndroidGameRuntime::instance();
+    auto const&                rt       = AndroidGameRuntime::instance();
     bool const                 eglReady = AndroidEglOverlay::instance().isEglReady();
-    caps.packetCapture            = rt.isPacketCaptureReady();
-    caps.clientTick               = rt.isClientTickReady();
-    caps.packetReplay             = rt.isPacketReplayReady();
-    caps.worldLaunch              = rt.canLaunchReplayWorld();
+    caps.packetCapture                  = rt.isPacketCaptureReady();
+    caps.clientTick                     = rt.isClientTickReady();
+    caps.packetReplay                   = rt.isPacketReplayReady();
+    caps.worldLaunch                    = rt.canLaunchReplayWorld();
     caps.nativeUi                       = eglReady && rt.isNativeUiHooked();
     caps.resourcePacks                  = rt.areResourcePacksReady();
     caps.packEmbedding                  = rt.isPackEmbeddingReady();
     caps.memoryAudio                    = audio::hooks::currentSystem() != nullptr && hasFmodMemoryPlaybackApi();
     caps.seekFreeze                     = eglReady && rt.isSeekFreezeHooked();
-    caps.packetCodec              = rt.isPacketCodecReady();
-    caps.dimensionChange          = rt.canChangeDimension();
-    caps.solidSky                 = rt.isSolidSkyHooked();
+    caps.packetCodec                    = rt.isPacketCodecReady();
+    caps.dimensionChange                = rt.canChangeDimension();
+    caps.solidSky                       = rt.isSolidSkyHooked();
     caps.screenPreview                  = eglReady && rt.hasScreenPreviewHooks() && rt.isContainerKeepOpenAvailable();
     caps.subjectHiding                  = eglReady && rt.isSubjectHidingInstalled();
-    caps.blockRaycast             = rt.hasBlockRaycastHooks();
-    caps.persistentBlocks         = rt.hasPersistentBlockHooks();
-    caps.persistentItems          = rt.hasPersistentItemHooks();
-    caps.cameraRoll               = false;
-    caps.hideParticles            = false;
+    caps.blockRaycast                   = rt.hasBlockRaycastHooks();
+    caps.persistentBlocks               = rt.hasPersistentBlockHooks();
+    caps.persistentItems                = rt.hasPersistentItemHooks();
+    caps.cameraRoll                     = false;
+    caps.hideParticles                  = false;
     return caps;
+}
+
+bool AndroidGameRuntimePort::syncMemorySoundSystemLocked() {
+    auto const live = audio::hooks::currentSystemSnapshot();
+    if (live.system && live.system == mMemorySoundSystem.system && live.generation == mMemorySoundSystem.generation) {
+        return true;
+    }
+
+    // FMOD can reuse a system address. Handles from the previous generation are no longer safe to release.
+    mMemorySounds.clear();
+    mMemorySoundOrder.clear();
+    mMemorySoundSystem = live;
+    return false;
 }
 
 bool AndroidGameRuntimePort::playMemorySound(ports::RuntimeMemorySoundRequest const& request) {
     using namespace audio::fmod;
     std::lock_guard lock(mMemorySoundMutex);
     auto const&     api = audio::hooks::fmodApi();
-    auto*           sys = audio::hooks::currentSystem();
+    syncMemorySoundSystemLocked();
+    auto* const sys = mMemorySoundSystem.system;
     if (!sys || !request.data || request.size == 0 || request.size > 16u * 1024u * 1024u
         || !hasFmodMemoryPlaybackApi(api)) {
         return false;
-    }
-
-    if (sys != mMemorySoundSystem) {
-        // The previous system already freed its sounds.
-        mMemorySounds.clear();
-        mMemorySoundOrder.clear();
-        mMemorySoundSystem = sys;
     }
 
     void* sound = nullptr;
@@ -77,15 +83,18 @@ bool AndroidGameRuntimePort::playMemorySound(ports::RuntimeMemorySoundRequest co
             return false;
         }
         if (mMemorySounds.size() >= 64) {
+            if (!syncMemorySoundSystemLocked()) return false;
             auto oldest = mMemorySounds.find(mMemorySoundOrder.front());
             api.soundRelease(oldest->second);
             mMemorySounds.erase(oldest);
             mMemorySoundOrder.pop_front();
         }
+        if (!syncMemorySoundSystemLocked()) return false;
         mMemorySounds.emplace(request.contentHash, sound);
         mMemorySoundOrder.push_back(request.contentHash);
     }
 
+    if (!syncMemorySoundSystemLocked()) return false;
     void* channel = nullptr;
     if (api.playSound(sys, sound, nullptr, 1, &channel) != FMOD_OK || !channel) return false;
     api.channelSetVolume(channel, std::clamp(request.volume, 0.0f, 1.0f));
@@ -97,12 +106,14 @@ bool AndroidGameRuntimePort::playMemorySound(ports::RuntimeMemorySoundRequest co
 void AndroidGameRuntimePort::clearMemorySoundCache() {
     std::lock_guard lock(mMemorySoundMutex);
     auto const&     api = audio::hooks::fmodApi();
-    if (api.soundRelease && mMemorySoundSystem && mMemorySoundSystem == audio::hooks::currentSystem()) {
-        for (auto const& entry : mMemorySounds) api.soundRelease(entry.second);
+    while (syncMemorySoundSystemLocked() && api.soundRelease && !mMemorySounds.empty()) {
+        auto it = mMemorySounds.begin();
+        api.soundRelease(it->second);
+        mMemorySounds.erase(it);
     }
     mMemorySounds.clear();
     mMemorySoundOrder.clear();
-    mMemorySoundSystem = nullptr;
+    mMemorySoundSystem = {};
 }
 
 bool AndroidGameRuntimePort::isInWorld() const noexcept { return AndroidGameRuntime::instance().isInWorld(); }

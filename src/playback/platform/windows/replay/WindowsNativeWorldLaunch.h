@@ -15,6 +15,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -88,25 +89,31 @@ private:
     std::function<void(uint64_t)> mOnRestoreSeekRequested;
 
     // Cleanup / reload. A queued reload survives teardown of the outgoing world.
-    static constexpr int REPLAY_WORLD_DELETE_TIMEOUT_TICKS = 20 * 30;
+    using Clock                             = std::chrono::steady_clock;
+    static constexpr auto kLeaveTimeout     = std::chrono::seconds(30);
+    static constexpr auto kDeleteTimeout    = std::chrono::seconds(30);
+    static constexpr auto kOrphanRetryDelay = std::chrono::minutes(1);
     enum class CleanupState : uint8_t { None, WaitingForExit, ReadyToDelete, DeleteIssued };
 
     struct PendingReloadState {
-        std::filesystem::path                                replayPath;
-        std::optional<std::chrono::steady_clock::time_point> readySince;
-        std::optional<std::chrono::steady_clock::time_point> lastPopAt;
+        std::filesystem::path            replayPath;
+        std::optional<Clock::time_point> cleanupFinishedAt;
+        std::optional<Clock::time_point> lastPopAt;
     };
 
     void               setCleanupState(CleanupState state) noexcept;
+    void               advanceWorldDeletion(ClientInstance& client);
+    void               deferWorldCleanup(std::string_view reason);
     void               finishWorldCleanup();
     void               clearPendingReloadState() noexcept;
     [[nodiscard]] bool tryStartPendingReload(ClientInstance& client);
 
-    std::atomic<CleanupState>         mCleanupState{CleanupState::None};
-    int                               mCleanupWaitTicks{0};
-    bool                              mOrphanReplayWorldsScanned{false};
-    std::optional<PendingReloadState> mPendingReload;
-    std::optional<int>                mPendingRestoreTickAfterReload;
+    std::atomic<CleanupState>                          mCleanupState{CleanupState::None};
+    Clock::time_point                                  mCleanupDeadline{};
+    Clock::time_point                                  mNextOrphanSweep{};
+    std::unordered_map<std::string, Clock::time_point> mDeferredWorlds;
+    std::optional<PendingReloadState>                  mPendingReload;
+    std::optional<int>                                 mPendingRestoreTickAfterReload;
 
     // Packs / registries. The block property representation varies between SDK versions.
 #if __has_include("mc/world/level/block/definition/ServerBlockProperty.h")

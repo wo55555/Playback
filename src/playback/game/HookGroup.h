@@ -11,7 +11,7 @@ namespace playback::game {
 struct HookSlot {
     char const* name{};
     bool (*hook)(){};
-    void (*unhook)(){};
+    bool (*unhook)(){};
     bool installed{};
 };
 
@@ -20,7 +20,7 @@ template <typename HookType>
     return HookSlot{
         name,
         []() { return HookType::hook() == 0; },
-        []() { HookType::unhook(); },
+        []() { return static_cast<bool>(HookType::unhook()); },
         false,
     };
 }
@@ -52,7 +52,7 @@ public:
             }
         }
         if (!allOk) {
-            uninstall();
+            (void)uninstall();
         }
         return allOk;
     }
@@ -72,13 +72,25 @@ public:
         return allOk;
     }
 
-    void uninstall() {
+    [[nodiscard]] bool uninstall() {
+        bool allOk = true;
         for (auto it = mSlots.rbegin(); it != mSlots.rend(); ++it) {
-            if (it->installed && it->unhook != nullptr) {
-                it->unhook();
+            if (!it->installed) continue;
+            if (it->unhook && it->unhook()) {
                 it->installed = false;
+            } else {
+                ports::logWarn("Failed to unhook {}", it->name ? it->name : "<unnamed>");
+                allOk = false;
             }
         }
+        return allOk;
+    }
+
+    [[nodiscard]] bool anyInstalled() const noexcept {
+        for (auto const& slot : mSlots) {
+            if (slot.installed) return true;
+        }
+        return false;
     }
 
     [[nodiscard]] bool allInstalled() const noexcept {

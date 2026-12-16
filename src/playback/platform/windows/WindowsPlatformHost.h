@@ -2,7 +2,6 @@
 
 #include "playback/ports/PlatformHost.h"
 
-#include <atomic>
 #include <memory>
 
 namespace playback {
@@ -38,10 +37,7 @@ public:
     [[nodiscard]] int                   currentProtocolVersion() const override;
 
 private:
-    struct PickerGuard {
-        std::atomic<bool> active{false};
-        std::atomic<bool> shutdown{false};
-    };
+    struct PickerGuard;
 
     Playback&                    mOwner;
     std::shared_ptr<PickerGuard> mPickerGuard;

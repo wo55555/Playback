@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -55,9 +56,8 @@ public:
     void                                   setFontScale(float scale) noexcept;
     [[nodiscard]] float                    fontScale() const noexcept;
 
-    bool installHook();
-    void uninstallHook();
-    void shutdownImGui();
+    bool               installHook();
+    [[nodiscard]] bool uninstallHook();
 
     [[nodiscard]] bool     isHooked() const noexcept;
     [[nodiscard]] bool     isEglReady() const noexcept;
@@ -109,6 +109,9 @@ private:
     };
 
     void                ensureImGuiInitialized();
+    [[nodiscard]] bool  onOwningContext() const noexcept;
+    void                serviceBackendTeardown(std::unique_lock<std::mutex>& lock);
+    void                shutdownImGui();
     void                invalidateEglReadiness() noexcept;
     void                renderImGuiFrame(int width, int height, bool seekFrozen);
     void                captureFrozenGameFrame(int width, int height);
@@ -121,8 +124,8 @@ private:
     [[nodiscard]] bool  makeThumbnailCacheRoom(uint64_t bytesNeeded);
     void                clearThumbnailTextures(bool deleteGlObjects);
 
-    std::atomic<bool>                       mHooked{false};
-    std::atomic<bool>                       mPaused{false};
+    std::atomic<bool> mHooked{false};
+    std::atomic<bool> mPaused{false};
     // A swap already in flight at pause/teardown cannot publish readiness for the next generation.
     std::atomic<uint64_t>                   mEglGeneration{1};
     std::atomic<uint64_t>                   mReadyEglGeneration{0};
@@ -138,8 +141,15 @@ private:
     std::atomic<int>                        mSurfaceWidth{0};
     std::atomic<int>                        mSurfaceHeight{0};
     std::atomic<int>                        mMaxRenderTargetSize{0};
-    std::atomic<int>                        mActiveDetourDepth{0};
     void*                                   mOrigEglSwapBuffers{nullptr};
+
+    // Admission and the final zero-depth check share a lock. Never hold it during GL work or the real swap.
+    std::mutex                      mLifecycleMutex;
+    mutable std::mutex              mSwapMutex;
+    mutable std::condition_variable mSwapCv;
+    int                             mActiveDetourDepth{0};
+    bool                            mBackendBusy{false};
+    bool                            mTeardownPending{false};
 
     struct HookOwner;
     std::unique_ptr<HookOwner> mHookOwner;
@@ -149,7 +159,8 @@ private:
     state::EditorContext* mEditorContext{nullptr};
 
     // EGL render-thread ImGui & GL state.
-    ImGuiContext* mImguiContext{nullptr};
+    std::thread::id mBackendThread{};
+    ImGuiContext*   mImguiContext{nullptr};
 #if defined(__ANDROID__)
     EGLContext mBoundEglContext{EGL_NO_CONTEXT};
 #else

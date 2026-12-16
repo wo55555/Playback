@@ -2577,9 +2577,9 @@ void AndroidGameRuntime::launchReplayWorldAsync(
         return;
     }
 
-    enqueueGameTask([this, gen, levelId = std::move(levelId), spec = std::move(spec), onResult = std::move(onResult)](
-                        void* ci
-                    ) mutable {
+    auto launch = [this, gen, levelId = std::move(levelId), spec = std::move(spec), onResult = std::move(onResult)](
+                      void* ci
+                  ) mutable {
         auto finish = [&](bool ok, std::string error) {
             if (onResult) {
                 onResult(ok, std::move(error));
@@ -2686,7 +2686,8 @@ void AndroidGameRuntime::launchReplayWorldAsync(
             );
         }
         finish(true, {});
-    });
+    };
+    enqueueGameTask(std::move(launch), /*notifyOnDiscard=*/true);
 }
 
 void AndroidGameRuntime::cancelPendingWorldLaunch() { ++mLaunchGeneration; }
@@ -3255,7 +3256,7 @@ ports::BlockPickResult AndroidGameRuntime::pollBlockPick(uint64_t token) const {
     if (auto const it = mCompletedBlockPick.find(token); it != mCompletedBlockPick.end()) {
         return it->second;
     }
-    if (mPendingBlockPick && mPendingBlockPick->token == token) {
+    if (mInProgressBlockPickToken == token || (mPendingBlockPick && mPendingBlockPick->token == token)) {
         return ports::BlockPickResult{
             ports::BlockPickState::Pending,
             {0, 0, 0}
@@ -3270,12 +3271,14 @@ void AndroidGameRuntime::processPendingBlockPick() {
         std::lock_guard lock(mBlockPickMutex);
         if (!isInWorld() || isDimensionTransitionScreenVisible()) {
             mPendingBlockPick.reset();
+            mInProgressBlockPickToken = 0;
+            return;
+        }
+        if (!mPendingBlockPick || mInProgressBlockPickToken != 0) {
             return;
         }
         req.swap(mPendingBlockPick);
-    }
-    if (!req) {
-        return;
+        mInProgressBlockPickToken = req->token;
     }
     auto const             hit = pickBlockOnGameThread(req->origin, req->direction, req->maxDistance);
     ports::BlockPickResult result{};
@@ -3286,6 +3289,10 @@ void AndroidGameRuntime::processPendingBlockPick() {
         result.state = ports::BlockPickState::Miss;
     }
     std::lock_guard lock(mBlockPickMutex);
+    if (mInProgressBlockPickToken != req->token) {
+        return;
+    }
+    mInProgressBlockPickToken = 0;
     if (mCompletedBlockPick.size() >= 64) {
         mCompletedBlockPick.clear();
     }
@@ -3295,6 +3302,7 @@ void AndroidGameRuntime::processPendingBlockPick() {
 void AndroidGameRuntime::clearBlockPickState() {
     std::lock_guard lock(mBlockPickMutex);
     mPendingBlockPick.reset();
+    mInProgressBlockPickToken = 0;
     mCompletedBlockPick.clear();
 }
 
@@ -3833,7 +3841,7 @@ bool AndroidGameRuntime::sendDimensionChangeAck() {
         sender    = mLoopbackSender;
         runtimeId = mLocalPlayerRuntimeId;
     }
-    auto send = [this, sender, runtimeId](void*) {
+    return runOnGameThreadSync([this, sender, runtimeId] {
         {
             std::lock_guard lock(mDimensionMutex);
             if (mStopping.load() || mLoopbackSender != sender || mLocalPlayerRuntimeId != runtimeId) return false;
@@ -3847,11 +3855,7 @@ bool AndroidGameRuntime::sendDimensionChangeAck() {
         origLoopbackSend(sender, pkt.ptr);
         releaseNativeSharedPtr(pkt);
         return true;
-    };
-    if (isOnGameThread()) return send(nullptr);
-    if (!mUpdateHooked.load()) return false;
-    enqueueGameTask(std::move(send));
-    return true;
+    });
 }
 
 void AndroidGameRuntime::setSimTimeScale(float scale) {
@@ -7574,7 +7578,7 @@ void* AndroidGameRuntime::getResourcePackRepositoryOnGameThread() const noexcept
     if (!isSanePtr(ci)) {
         return nullptr;
     }
-    AndroidGameAnchors const& a = mDetourAnchors;
+    AndroidGameAnchors const& a     = mDetourAnchors;
     auto const                ready = [&a](void* rpr) {
         return resolveRprVtableFn(rpr, a.rprRefreshPacksSlot, a.rprRefreshPacksVa, a)
             && resolveRprVtableFn(rpr, a.rprAddWorldPackSourceSlot, a.rprAddWorldPackSourceVa, a)

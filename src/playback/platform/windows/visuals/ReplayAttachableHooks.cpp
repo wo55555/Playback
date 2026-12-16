@@ -4,6 +4,7 @@
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/platform/windows/Playback.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
+#include "playback/platform/windows/hooks/WindowsHookTeardown.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
 
@@ -334,9 +335,7 @@ struct AttachableSixArgHook
     }
 };
 
-} // namespace
-
-void hookReplayAttachables(bool enable, SubjectHideReason owner) {
+bool updateReplayAttachables(bool enable, uint8_t ownerMask) {
     static bool            installed = false;
     static uint8_t         owners    = 0;
     static game::HookGroup hooks     = [] {
@@ -349,29 +348,41 @@ void hookReplayAttachables(bool enable, SubjectHideReason owner) {
         return game::HookGroup(std::move(slots));
     }();
 
-    auto const bit = static_cast<uint8_t>(owner);
-    if (enable) owners |= bit;
-    else owners &= static_cast<uint8_t>(~bit);
+    if (enable) owners |= ownerMask;
+    else owners &= static_cast<uint8_t>(~ownerMask);
 
     if (enable) {
-        if (installed) return;
+        if (installed) return true;
         auto const begin  = std::chrono::steady_clock::now();
         bool const hooked = hooks.install("ReplayAttachableHooks");
-        installed         = true;
+        installed         = hooked;
         ports::logDebug(
-            "Replay attachable hooks installed in {} ms",
+            "Replay attachable hook installation took {} ms",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count()
         );
         if (!hooked) {
             ports::logWarn("Replay attachable hook failed to install");
         }
-        return;
+        return hooked;
     }
 
-    if (!installed || owners != 0) return;
-    hooks.uninstall();
+    if (!installed || owners != 0) return true;
+    if (!hooks.uninstall()) return false;
     clearUnresolvedParentHierarchies();
     installed = false;
+    return true;
+}
+
+} // namespace
+
+void hookReplayAttachables(bool enable, SubjectHideReason owner) {
+    updateReplayAttachables(enable, static_cast<uint8_t>(owner));
 }
 
 } // namespace playback::visuals
+
+namespace playback::platform::windows {
+
+bool tryUnhookReplayAttachables() { return playback::visuals::updateReplayAttachables(false, UINT8_MAX); }
+
+} // namespace playback::platform::windows

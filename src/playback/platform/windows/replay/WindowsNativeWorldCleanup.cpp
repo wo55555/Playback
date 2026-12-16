@@ -13,13 +13,38 @@
 #include "mc/deps/core/file/Path.h"
 #include "mc/world/level/storage/ILevelListCache.h"
 
+#include <Windows.h>
 #include <uuid.h>
 
 #include <algorithm>
 #include <exception>
 #include <system_error>
+#include <type_traits>
 
 namespace playback::platform::windows::replay {
+
+namespace {
+
+// A prefix alone is not proof that a directory belongs to Playback.
+bool validReplayId(std::string_view id) {
+    constexpr std::string_view shortPrefix = "pb_replay_";
+    auto const                 prefix = id.starts_with(shortPrefix) ? shortPrefix : core::replay::replayWorldIdPrefix();
+    if (!id.starts_with(prefix)) return false;
+    auto const suffix = id.substr(prefix.size());
+    auto const uuid   = uuids::uuid::from_string(suffix);
+    return uuid && uuids::to_string(*uuid) == suffix;
+}
+
+bool requestDeletion(auto& cache, std::string const& id) {
+    if constexpr (std::is_same_v<decltype(cache.deleteLevel(id)), bool>) {
+        return cache.deleteLevel(id);
+    } else {
+        cache.deleteLevel(id);
+        return true; // Completion is verified against both cache and disk on subsequent ticks.
+    }
+}
+
+} // namespace
 
 void WindowsNativeWorldLaunch::sweepOrphanWorldsIfIdle() {
     if (mContext.sessionActive || hasPendingReload() || isReplayWorldCleanupPending()) return;
@@ -47,103 +72,109 @@ bool WindowsNativeWorldLaunch::hasPendingReload() const noexcept { return mPendi
 void WindowsNativeWorldLaunch::tickWorldLaunch() { tryFinalizeWorldCleanup(); }
 
 void WindowsNativeWorldLaunch::tryFinalizeWorldCleanup() {
+    // Check deadlines before every readiness gate, including a missing client or worlds root.
+    auto const now   = Clock::now();
+    auto const state = mCleanupState.load(std::memory_order_acquire);
+    if (state != CleanupState::None && now >= mCleanupDeadline) {
+        deferWorldCleanup(state == CleanupState::WaitingForExit ? "leave timed out" : "deletion timed out");
+        return;
+    }
+    if (state == CleanupState::None && mPendingReload) {
+        auto& since = mPendingReload->cleanupFinishedAt;
+        if (!since) since = now;
+        if (now - *since >= std::chrono::milliseconds(core::replay::kPendingReloadTimeoutMs)) {
+            ports::portLogger().error("Aborting pending replay reload: client or menu did not become ready");
+            clearPendingReloadState();
+            return;
+        }
+    }
+
     auto client = game::clientInstance();
     if (!client || !client->isLeaveGameDone() || client->hasLevel() || client->isWorldActive()) return;
 
     auto& minecraft = client->getMinecraftGame_DEPRECATED();
     if (minecraft.isInServer() || minecraft.getServerInstance()) return;
 
-    if (!isReplayWorldCleanupPending()) {
+    if (state == CleanupState::None) {
         if (tryStartPendingReload(*client) || hasPendingReload()) return;
-        if (mContext.sessionActive || mOrphanReplayWorldsScanned || !mContext.replayLevelId().empty()) return;
+        if (mContext.sessionActive || now < mNextOrphanSweep || !mContext.replayLevelId().empty()) return;
+    } else if (state == CleanupState::WaitingForExit) {
+        mContext.joined = false;
+        setCleanupState(CleanupState::ReadyToDelete);
     }
 
+    try {
+        advanceWorldDeletion(*client);
+    } catch (std::exception const& e) {
+        deferWorldCleanup(e.what());
+    } catch (...) {
+        deferWorldCleanup("world cache operation failed");
+    }
+    if (!isReplayWorldCleanupPending()) (void)tryStartPendingReload(*client);
+}
+
+void WindowsNativeWorldLaunch::advanceWorldDeletion(ClientInstance& client) {
+    auto&      minecraft      = client.getMinecraftGame_DEPRECATED();
     auto&      cache          = minecraft.getLevelListCache();
     auto       basePathBuffer = cache.getBasePath();
     auto const worldsPath     = std::filesystem::path(basePathBuffer.get());
     if (worldsPath.empty()) return;
 
-    // A prefix alone is not proof that a directory belongs to Playback.
-    auto const validReplayId = [](std::string_view id) {
-        constexpr std::string_view shortPrefix = "pb_replay_";
-        auto const prefix = id.starts_with(shortPrefix) ? shortPrefix : core::replay::replayWorldIdPrefix();
-        if (!id.starts_with(prefix)) return false;
-        auto const suffix = id.substr(prefix.size());
-        auto const uuid   = uuids::uuid::from_string(suffix);
-        return uuid && uuids::to_string(*uuid) == suffix;
-    };
-
-    std::error_code ec;
-    auto            levelId = mContext.replayLevelId();
+    auto levelId = mContext.replayLevelId();
     if (!isReplayWorldCleanupPending()) {
+        auto const now = Clock::now();
+        std::erase_if(mDeferredWorlds, [now](auto const& entry) { return entry.second <= now; });
+        // A timed-out launch may still create its directory after this scan finishes.
+        mNextOrphanSweep = (Clock::time_point::max)();
+        for (auto const& entry : mDeferredWorlds) mNextOrphanSweep = std::min(mNextOrphanSweep, entry.second);
+        std::error_code                     ec;
         std::filesystem::directory_iterator it(worldsPath, ec), end;
         for (; !ec && it != end; it.increment(ec)) {
-            if (!it->is_directory(ec)) {
-                if (ec) break;
-                continue;
-            }
             auto const  name = it->path().filename().u8string();
             std::string candidate(reinterpret_cast<char const*>(name.data()), name.size());
-            if (!validReplayId(candidate)) continue;
+            if (!validReplayId(candidate) || mDeferredWorlds.contains(candidate)) continue;
             levelId = std::move(candidate);
             break;
         }
         if (ec) {
-            if (mCleanupWaitTicks++ == 0) {
-                ports::portLogger().error("Unable to scan for orphaned replay worlds: {}", ec.message());
-            }
+            deferWorldCleanup(ec.message());
             return;
         }
-        mCleanupWaitTicks = 0;
-        if (levelId.empty()) {
-            mOrphanReplayWorldsScanned = true;
-            return;
-        }
+        if (levelId.empty()) return;
         ports::portLogger().debug("Found orphaned replay world {}; scheduling removal", levelId);
         mContext.setReplayLevelId(levelId);
         setCleanupState(CleanupState::ReadyToDelete);
     }
 
-    if (mCleanupState == CleanupState::WaitingForExit) {
-        mContext.joined   = false;
-        mCleanupWaitTicks = 0;
-        setCleanupState(CleanupState::ReadyToDelete);
-    }
     if (!validReplayId(levelId)) {
-        if (mCleanupWaitTicks++ == 0)
-            ports::portLogger().error("Refusing to remove invalid replay world id {}", levelId);
+        deferWorldCleanup("invalid replay world id");
         return;
     }
 
-    bool const worldFilesExist = std::filesystem::exists(worldsPath / levelId, ec);
-    if (ec) {
-        if (mCleanupWaitTicks++ == 0) {
-            ports::portLogger().error("Unable to inspect replay world {}: {}", levelId, ec.message());
+    // Reject junctions as well as symbolic links before handing a directory to the game.
+    auto const worldPath       = worldsPath / levelId;
+    auto const attributes      = GetFileAttributesW(worldPath.c_str());
+    bool const worldFilesExist = attributes != INVALID_FILE_ATTRIBUTES;
+    if (!worldFilesExist) {
+        auto const error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+            deferWorldCleanup(std::error_code(static_cast<int>(error), std::system_category()).message());
+            return;
         }
+    } else if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        deferWorldCleanup("unsafe replay world directory");
         return;
     }
     if (!cache.hasLevelWithId(levelId) && !worldFilesExist) {
         ports::portLogger().debug("Removed replay world {}", levelId);
         finishWorldCleanup();
-        (void)tryStartPendingReload(*client);
         return;
     }
 
     if (mCleanupState == CleanupState::ReadyToDelete) {
         ports::portLogger().debug("Removing replay world {}", levelId);
         setCleanupState(CleanupState::DeleteIssued);
-        mCleanupWaitTicks = 0;
-        try {
-            cache.deleteLevel(levelId);
-        } catch (std::exception const& e) {
-            ports::portLogger().error("Unable to remove replay world {}: {}", levelId, e.what());
-        } catch (...) {
-            ports::portLogger().error("Unable to remove replay world {}", levelId);
-        }
-        return;
-    }
-    if (++mCleanupWaitTicks == REPLAY_WORLD_DELETE_TIMEOUT_TICKS) {
-        ports::portLogger().error("Replay world {} still exists after deletion was requested", levelId);
+        if (!requestDeletion(cache, levelId)) deferWorldCleanup("delete request rejected");
     }
 }
 
@@ -152,8 +183,25 @@ bool WindowsNativeWorldLaunch::isReplayWorldCleanupPending() const noexcept {
 }
 
 void WindowsNativeWorldLaunch::setCleanupState(CleanupState state) noexcept {
+    // Dispatching the async delete consumes the same budget as waiting for the cache.
+    if (state == CleanupState::WaitingForExit) mCleanupDeadline = Clock::now() + kLeaveTimeout;
+    if (state == CleanupState::ReadyToDelete) mCleanupDeadline = Clock::now() + kDeleteTimeout;
+    if (state == CleanupState::None) mCleanupDeadline = {};
     mCleanupState.store(state, std::memory_order_release);
     mContext.cleanupPending.store(state != CleanupState::None, std::memory_order_release);
+}
+
+void WindowsNativeWorldLaunch::deferWorldCleanup(std::string_view reason) {
+    auto const retryAt = Clock::now() + kOrphanRetryDelay;
+    if (!isReplayWorldCleanupPending()) {
+        mNextOrphanSweep = retryAt;
+        ports::portLogger().error("Deferring replay world scan: {}", reason);
+        return;
+    }
+    auto const id = mContext.replayLevelId();
+    mDeferredWorlds.insert_or_assign(id, retryAt);
+    ports::portLogger().error("Deferring cleanup of replay world {} to a later idle sweep: {}", id, reason);
+    finishWorldCleanup();
 }
 
 void WindowsNativeWorldLaunch::finishWorldCleanup() {
@@ -161,8 +209,8 @@ void WindowsNativeWorldLaunch::finishWorldCleanup() {
     // Leave the queued reload in place so session reset retains its restore tick.
     resetForSessionEnd();
     mContext.setReplayLevelId({});
-    mCleanupWaitTicks          = 0;
-    mOrphanReplayWorldsScanned = false;
+    mNextOrphanSweep = {};
+    if (mPendingReload) mPendingReload->cleanupFinishedAt = Clock::now();
     setCleanupState(CleanupState::None);
 }
 
@@ -180,11 +228,6 @@ bool WindowsNativeWorldLaunch::tryStartPendingReload(ClientInstance& client) {
     auto const now = std::chrono::steady_clock::now();
     bool const blocking =
         client.isShowingLoadingScreen() || client.isShowingProgressScreen() || client.isShowingWorldProgressScreen();
-    if (blocking) {
-        mPendingReload->readySince.reset();
-    } else if (!mPendingReload->readySince) {
-        mPendingReload->readySince = now;
-    }
 
     auto const   holder = client.getCurrentSceneStack();
     ISceneStack* stack  = holder.get();
@@ -203,8 +246,7 @@ bool WindowsNativeWorldLaunch::tryStartPendingReload(ClientInstance& client) {
         .screenModelReady      = modelReady,
         .popRateLimited        = mPendingReload->lastPopAt
                        && now - *mPendingReload->lastPopAt < milliseconds(core::replay::kPendingReloadPopCooldownMs),
-        .elapsedMs =
-            mPendingReload->readySince ? duration_cast<milliseconds>(now - *mPendingReload->readySince).count() : 0,
+        .elapsedMs = duration_cast<milliseconds>(now - mPendingReload->cleanupFinishedAt.value_or(now)).count(),
     };
     switch (core::replay::evaluatePendingReload(inputs)) {
     case core::replay::PendingReloadAction::PopToStartMenu:

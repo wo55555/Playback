@@ -3,6 +3,7 @@
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/platform/PlatformFactory.h"
 #include "playback/platform/windows/app/WindowsPlaybackApp.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 
 #include "ll/api/mod/RegisterHelper.h"
@@ -10,6 +11,15 @@
 #include <memory>
 
 namespace playback {
+namespace {
+
+bool removeEntityVisibility() {
+    if (visuals::tryHookReplayEntityVisibility(false)) return true;
+    ports::logError("Unable to remove replay entity visibility hooks; refusing to unload Playback");
+    return false;
+}
+
+} // namespace
 
 Playback::Playback()
 : mSelf(*ll::mod::NativeMod::current()),
@@ -30,15 +40,17 @@ void Playback::setupCommands() { mApp->setupCommands(); }
 
 bool Playback::hook() {
     if (!mApp->hook()) return false;
-    visuals::hookReplayEntityVisibility(true);
-    return true;
+    if (visuals::tryHookReplayEntityVisibility(true)) return true;
+    ports::logError("Unable to install replay entity visibility hooks; rolling back runtime hooks");
+    if (!unhook()) ports::logError("Playback hook rollback is incomplete");
+    return false;
 }
 
 bool Playback::unhook() {
     exporting::stopEncoderDetection();
-    if (!mApp->unhook()) return false;
-    visuals::hookReplayEntityVisibility(false);
-    return true;
+    bool const visibilityRemoved = removeEntityVisibility();
+    bool const runtimeRemoved    = mApp->unhook();
+    return visibilityRemoved && runtimeRemoved;
 }
 
 bool Playback::refreshMode() { return mApp->refreshMode(); }
@@ -53,15 +65,17 @@ bool Playback::load() { return mApp->load(); }
 
 bool Playback::enable() {
     if (!mApp->enable()) return false;
-    visuals::hookReplayEntityVisibility(true);
-    return true;
+    if (visuals::tryHookReplayEntityVisibility(true)) return true;
+    ports::logError("Unable to install replay entity visibility hooks; rolling back Playback enable");
+    if (!disable()) ports::logError("Playback enable rollback is incomplete");
+    return false;
 }
 
 bool Playback::disable() {
     exporting::stopEncoderDetection();
-    if (!mApp->disable()) return false;
-    visuals::hookReplayEntityVisibility(false);
-    return true;
+    bool const visibilityRemoved = removeEntityVisibility();
+    bool const runtimeDisabled   = mApp->disable();
+    return visibilityRemoved && runtimeDisabled;
 }
 
 } // namespace playback

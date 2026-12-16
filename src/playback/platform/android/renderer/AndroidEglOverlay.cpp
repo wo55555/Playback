@@ -623,11 +623,13 @@ unsigned int eglSwapBuffersDetour(void* dpy, void* surface) {
 }
 
 struct DetourDepthGuard {
-    std::atomic<int>& depth;
-    explicit DetourDepthGuard(std::atomic<int>& d) noexcept : depth(d) {
-        depth.fetch_add(1, std::memory_order_acq_rel);
+    std::unique_lock<std::mutex>& lock;
+    std::condition_variable&      cv;
+    int&                          depth;
+    ~DetourDepthGuard() {
+        if (!lock.owns_lock()) lock.lock();
+        if (--depth == 0) cv.notify_all();
     }
-    ~DetourDepthGuard() { depth.fetch_sub(1, std::memory_order_acq_rel); }
 };
 
 } // namespace
@@ -640,11 +642,12 @@ struct AndroidEglOverlay::HookOwner {
 
 AndroidEglOverlay::AndroidEglOverlay() : mHookOwner(std::make_unique<HookOwner>()) {}
 
-AndroidEglOverlay::~AndroidEglOverlay() { uninstallHook(); }
+AndroidEglOverlay::~AndroidEglOverlay() = default;
 
 AndroidEglOverlay& AndroidEglOverlay::instance() {
-    static AndroidEglOverlay instance;
-    return instance;
+    // A failed disable must keep the detour and its state alive, even during static destruction.
+    static auto* const instance = new AndroidEglOverlay;
+    return *instance;
 }
 
 void AndroidEglOverlay::setContext(state::EditorContext* context) {
@@ -682,8 +685,11 @@ float AndroidEglOverlay::fontScale() const noexcept { return mFontScale.load(std
 
 bool AndroidEglOverlay::installHook() {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-    if (mHooked.load(std::memory_order_acquire) && mHookOwner->eglHook.installed()) {
-        return true;
+    std::unique_lock lifecycle(mLifecycleMutex, std::try_to_lock);
+    if (!lifecycle) return false;
+    if (mHookOwner->eglHook.installed()) {
+        // An unsuccessful uninstall still owns this hook and must be retried first.
+        return mHooked.load(std::memory_order_acquire);
     }
     mHooked.store(false, std::memory_order_release);
     invalidateEglReadiness();
@@ -718,9 +724,15 @@ bool AndroidEglOverlay::installHook() {
 #endif
 }
 
-void AndroidEglOverlay::uninstallHook() {
-    mHooked.store(false, std::memory_order_release);
-    invalidateEglReadiness();
+bool AndroidEglOverlay::uninstallHook() {
+    std::unique_lock lifecycle(mLifecycleMutex, std::try_to_lock);
+    if (!lifecycle) return false;
+    {
+        std::lock_guard lock(mSwapMutex);
+        mHooked.store(false, std::memory_order_release);
+        invalidateEglReadiness();
+        mTeardownPending = true;
+    }
     {
         std::lock_guard lock(mCaptureMutex);
         mCapture.pending = false;
@@ -730,29 +742,55 @@ void AndroidEglOverlay::uninstallHook() {
     mCaptureCv.notify_all();
     cancelReplayThumbnailCapture(0);
 
+    std::unique_lock lock(mSwapMutex);
+    serviceBackendTeardown(lock);
+    if (!mSwapCv.wait_for(lock, std::chrono::seconds(2), [this] { return !mTeardownPending; })) {
+        lock.unlock();
+        ports::logError("AndroidEglOverlay: owning EGL context teardown timed out; retaining swap hook for retry");
+        return false;
+    }
+    if (!mSwapCv.wait_for(lock, std::chrono::seconds(2), [this] { return mActiveDetourDepth == 0; })) {
+        lock.unlock();
+        ports::logError("AndroidEglOverlay: swap detour drain timed out; retaining swap hook for retry");
+        return false;
+    }
+    // Keep admission closed from the last depth check until the trampoline is retired.
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     mHookOwner->eglHook.reset();
 #endif
-    bool const drained = waitForActiveDetours(2000);
-    setSeekFreezeCaptureArmed(false);
     clearOrigPtr(mOrigEglSwapBuffers);
+    lock.unlock();
+    setSeekFreezeCaptureArmed(false);
     mThumbnailLoader.stop();
-    if (drained) {
-        shutdownImGui();
-    } else {
-        ports::logWarn("AndroidEglOverlay: active EGL detours did not drain before uninstall; skipping ImGui teardown");
-    }
+    return true;
+}
+
+bool AndroidEglOverlay::onOwningContext() const noexcept {
+#if defined(__ANDROID__)
+    return mBackendThread == std::this_thread::get_id() && mBoundEglContext != EGL_NO_CONTEXT
+        && ::eglGetCurrentContext() == mBoundEglContext;
+#else
+    return false;
+#endif
+}
+
+void AndroidEglOverlay::serviceBackendTeardown(std::unique_lock<std::mutex>& lock) {
+    // A busy frame owns the non-atomic backend fields and will service the request on its way out.
+    if (!mTeardownPending || mBackendBusy) return;
+    if ((mImguiInitialized || mBoundEglContext) && !onOwningContext()) return;
+
+    mBackendBusy = true;
+    lock.unlock();
+    shutdownImGui();
+    lock.lock();
+    mBackendBusy     = false;
+    mTeardownPending = false;
+    mSwapCv.notify_all();
 }
 
 void AndroidEglOverlay::shutdownImGui() {
     invalidateEglReadiness();
-#if defined(__ANDROID__)
-    EGLContext const currentCtx   = ::eglGetCurrentContext();
-    bool const       onBoundGlCtx = (mBoundEglContext != EGL_NO_CONTEXT && currentCtx == mBoundEglContext);
-#else
-    bool const onBoundGlCtx = false;
-#endif
-
+    bool const onBoundGlCtx = onOwningContext();
     clearFrozenGameFrame(onBoundGlCtx);
     clearExportOffscreenFbo(onBoundGlCtx);
     clearThumbnailTextures(onBoundGlCtx);
@@ -760,22 +798,15 @@ void AndroidEglOverlay::shutdownImGui() {
 
     if (mImguiContext) {
         ImGui::SetCurrentContext(mImguiContext);
-        if (onBoundGlCtx) {
-            if (mImguiInitialized && ImGui::GetIO().BackendRendererUserData != nullptr) {
-                ImGui_ImplOpenGL3_Shutdown();
-            }
-            ImGui::DestroyContext(mImguiContext);
-        } else {
-            // Off-thread teardown (e.g. during disable()): skip raw GL delete calls on the wrong thread.
-            auto& io                   = ImGui::GetIO();
-            io.BackendRendererUserData = nullptr;
-            io.BackendRendererName     = nullptr;
-            ImGui::DestroyContext(mImguiContext);
+        if (mImguiInitialized) {
+            ImGui_ImplOpenGL3_Shutdown();
         }
+        ImGui::DestroyContext(mImguiContext);
         mImguiContext = nullptr;
     }
 
     mImguiInitialized = false;
+    mBackendThread    = {};
 #if defined(__ANDROID__)
     mBoundEglContext = EGL_NO_CONTEXT;
 #else
@@ -845,6 +876,7 @@ int AndroidEglOverlay::softKeyboardHeightPx() const noexcept {
 }
 
 bool AndroidEglOverlay::readFramebufferForExport(uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba) {
+    if (mBoundEglContext && !onOwningContext()) return false;
     unsigned int fbo    = 0;
     int          width  = mSurfaceWidth.load(std::memory_order_relaxed);
     int          height = mSurfaceHeight.load(std::memory_order_relaxed);
@@ -868,14 +900,8 @@ int AndroidEglOverlay::surfaceWidth() const noexcept { return mSurfaceWidth.load
 int AndroidEglOverlay::surfaceHeight() const noexcept { return mSurfaceHeight.load(std::memory_order_relaxed); }
 
 bool AndroidEglOverlay::waitForActiveDetours(int timeoutMs) const noexcept {
-    auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-    while (mActiveDetourDepth.load(std::memory_order_acquire) > 0) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            return false;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return true;
+    std::unique_lock lock(mSwapMutex);
+    return mSwapCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [this] { return mActiveDetourDepth == 0; });
 }
 
 void AndroidEglOverlay::onActivityPause() {
@@ -1179,8 +1205,17 @@ void AndroidEglOverlay::clearExportOffscreenFbo(bool deleteGlObjects) {
 uint32_t AndroidEglOverlay::acquireExportOffscreenFbo(int width, int height) {
 #if defined(__ANDROID__)
     if (width <= 0 || height <= 0) return 0;
+    EGLContext const currentCtx = ::eglGetCurrentContext();
+    if (currentCtx == EGL_NO_CONTEXT) return 0;
     int const maxSize = mMaxRenderTargetSize.load(std::memory_order_relaxed);
     if (maxSize > 0 && (width > maxSize || height > maxSize)) return 0;
+    {
+        // Export can allocate before the first ImGui frame. Claim ownership before creating GL names.
+        std::lock_guard lock(mSwapMutex);
+        if (!isHooked() || (mBoundEglContext && !onOwningContext())) return 0;
+        mBoundEglContext = currentCtx;
+        mBackendThread   = std::this_thread::get_id();
+    }
     if (mExportOffscreenFbo != 0 && mExportOffscreenW == width && mExportOffscreenH == height) {
         return mExportOffscreenFbo;
     }
@@ -1249,7 +1284,7 @@ uint32_t AndroidEglOverlay::acquireExportOffscreenFbo(int width, int height) {
 
 void AndroidEglOverlay::presentExportOffscreenFboToDefault() {
 #if defined(__ANDROID__)
-    if (mExportOffscreenFbo == 0) return;
+    if (mExportOffscreenFbo == 0 || !onOwningContext()) return;
     int const surfaceW = mSurfaceWidth.load(std::memory_order_relaxed);
     int const surfaceH = mSurfaceHeight.load(std::memory_order_relaxed);
     if (surfaceW <= 0 || surfaceH <= 0 || mExportOffscreenW <= 0 || mExportOffscreenH <= 0) return;
@@ -1284,7 +1319,9 @@ void AndroidEglOverlay::presentExportOffscreenFboToDefault() {
 #endif
 }
 
-void AndroidEglOverlay::releaseExportOffscreenFbo() { clearExportOffscreenFbo(true); }
+void AndroidEglOverlay::releaseExportOffscreenFbo() {
+    if (onOwningContext()) clearExportOffscreenFbo(true);
+}
 
 void AndroidEglOverlay::clearFrozenGameFrame(bool deleteGlObject) {
 #if defined(__ANDROID__)
@@ -1422,22 +1459,13 @@ void AndroidEglOverlay::ensureImGuiInitialized() {
 
 #if defined(__ANDROID__)
     EGLContext const currentCtx = ::eglGetCurrentContext();
-    if (currentCtx == EGL_NO_CONTEXT) {
+    if (currentCtx == EGL_NO_CONTEXT || (mBoundEglContext && !onOwningContext())) {
         return;
     }
-    if (!mImguiInitialized || mBoundEglContext != currentCtx) {
-        clearThumbnailTextures(false);
-        mThumbnailLoader.reset();
-        if (mImguiInitialized && ImGui::GetIO().BackendRendererUserData != nullptr) {
-            ImGui_ImplOpenGL3_Shutdown();
-        }
-        mImguiInitialized = false;
-        if (ImGui_ImplOpenGL3_Init("#version 300 es")) {
-            mImguiInitialized = true;
-            mBoundEglContext  = currentCtx;
-        } else {
-            mBoundEglContext = EGL_NO_CONTEXT;
-        }
+    if (!mImguiInitialized && ImGui_ImplOpenGL3_Init("#version 300 es")) {
+        mImguiInitialized = true;
+        mBoundEglContext  = currentCtx;
+        mBackendThread    = std::this_thread::get_id();
     }
 #endif
 }
@@ -1530,7 +1558,7 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height, bool seekFrozen)
     }
 
     ensureImGuiInitialized();
-    if (!mImguiInitialized) {
+    if (!mImguiInitialized || !onOwningContext()) {
         return;
     }
 
@@ -1697,15 +1725,20 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height, bool seekFrozen)
 }
 
 unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
-    DetourDepthGuard depthGuard(mActiveDetourDepth);
-
+    std::unique_lock lock(mSwapMutex);
+    ++mActiveDetourDepth;
+    DetourDepthGuard depthGuard{lock, mSwapCv, mActiveDetourDepth};
+    serviceBackendTeardown(lock);
 #if defined(__ANDROID__)
     auto const generation = mEglGeneration.load(std::memory_order_acquire);
 #endif
     auto orig = reinterpret_cast<EglSwapBuffersFn>(loadOrigPtr(mOrigEglSwapBuffers));
-    if (!mHooked.load(std::memory_order_acquire) || mPaused.load(std::memory_order_acquire)) {
+    if (mBackendBusy || !mHooked.load(std::memory_order_acquire) || mPaused.load(std::memory_order_acquire)) {
+        lock.unlock();
         return orig ? orig(dpy, surface) : 0u;
     }
+    mBackendBusy = true;
+    lock.unlock();
 
 #if defined(__ANDROID__)
     EGLint           w          = 0;
@@ -1713,7 +1746,9 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
     EGLDisplay const eglDpy     = static_cast<EGLDisplay>(dpy);
     EGLSurface const eglSurf    = static_cast<EGLSurface>(surface);
     EGLContext const currentCtx = ::eglGetCurrentContext();
-    bool const validSurface     = currentCtx != EGL_NO_CONTEXT && eglDpy != EGL_NO_DISPLAY && eglSurf != EGL_NO_SURFACE
+    // A different swap context may be temporary. Keep the old backend intact until its owner returns.
+    bool const validSurface = currentCtx != EGL_NO_CONTEXT && (!mBoundEglContext || onOwningContext())
+                           && eglDpy != EGL_NO_DISPLAY && eglSurf != EGL_NO_SURFACE
                            && ::eglGetCurrentDisplay() == eglDpy && ::eglGetCurrentSurface(EGL_DRAW) == eglSurf
                            && ::eglQuerySurface(eglDpy, eglSurf, EGL_WIDTH, &w) == EGL_TRUE && w > 0
                            && ::eglQuerySurface(eglDpy, eglSurf, EGL_HEIGHT, &h) == EGL_TRUE && h > 0;
@@ -1723,30 +1758,6 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
         mSurfaceWidth.store(w, std::memory_order_relaxed);
         mSurfaceHeight.store(h, std::memory_order_relaxed);
         refreshAndroidWindowMetrics(w, h);
-        if (mImguiInitialized && currentCtx != mBoundEglContext) {
-            ports::logInfo("AndroidEglOverlay: EGLContext changed; reinitializing ImGui OpenGL3 backend");
-            clearFrozenGameFrame(false);
-            clearExportOffscreenFbo(false);
-            clearThumbnailTextures(false);
-            mThumbnailLoader.reset();
-            if (mImguiContext) {
-                ImGui::SetCurrentContext(mImguiContext);
-                if (ImGui::GetIO().BackendRendererUserData != nullptr) {
-                    ImGui_ImplOpenGL3_Shutdown();
-                }
-                if (ImGui_ImplOpenGL3_Init("#version 300 es")) {
-                    mBoundEglContext  = currentCtx;
-                    mImguiInitialized = true;
-                } else {
-                    mBoundEglContext  = EGL_NO_CONTEXT;
-                    mImguiInitialized = false;
-                }
-            } else {
-                mBoundEglContext  = EGL_NO_CONTEXT;
-                mImguiInitialized = false;
-            }
-        }
-
         bool const contextRebound = (currentCtx != mBoundEglContext);
         if (contextRebound || mMaxRenderTargetSize.load(std::memory_order_relaxed) <= 0) {
             GLint maxTex = 0;
@@ -1774,6 +1785,10 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
 #endif
 
     mFrameCount.fetch_add(1, std::memory_order_relaxed);
+    lock.lock();
+    mBackendBusy = false;
+    serviceBackendTeardown(lock);
+    lock.unlock();
     auto const result = orig ? orig(dpy, surface) : 0u;
 #if defined(__ANDROID__)
     if (validSurface) {

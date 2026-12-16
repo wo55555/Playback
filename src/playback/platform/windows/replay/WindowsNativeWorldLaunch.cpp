@@ -141,7 +141,6 @@ void WindowsNativeWorldLaunch::leaveReplayWorld() {
 
     auto const level          = game::clientLevel();
     bool const unrelatedWorld = level && !mContext.isReplayWorldLevelId(level->getLevelId());
-    mCleanupWaitTicks         = 0;
     setCleanupState(unrelatedWorld ? CleanupState::ReadyToDelete : CleanupState::WaitingForExit);
     resetForSessionEnd();
     if (unrelatedWorld) {
@@ -155,7 +154,13 @@ void WindowsNativeWorldLaunch::leaveReplayWorld() {
         return;
     }
     ports::logDebug("Leaving replay world {}", levelId);
-    client->requestLeaveGameAsync();
+    try {
+        client->requestLeaveGameAsync();
+    } catch (std::exception const& e) {
+        deferWorldCleanup(e.what());
+    } catch (...) {
+        deferWorldCleanup("leave request failed");
+    }
 }
 
 ports::NativeWorldLaunchState WindowsNativeWorldLaunch::observeWorldLaunchState() const noexcept {
@@ -191,7 +196,6 @@ void WindowsNativeWorldLaunch::onLevelJoinCancelled() {
     auto const state = mCleanupState.load(std::memory_order_acquire);
     if (state != CleanupState::WaitingForExit && (state != CleanupState::None || !mContext.sessionActive)) return;
 
-    mCleanupWaitTicks = 0;
     setCleanupState(CleanupState::ReadyToDelete);
     resetForSessionEnd();
     if (state == CleanupState::None) mReplayFailed = true;
@@ -241,7 +245,6 @@ void WindowsNativeWorldLaunch::onLevelExit() {
         return;
     }
 
-    mCleanupWaitTicks = 0;
     setCleanupState(CleanupState::ReadyToDelete);
     resetForSessionEnd();
     if (state == CleanupState::None) mReplayFailed = true;

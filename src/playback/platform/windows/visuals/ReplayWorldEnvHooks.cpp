@@ -834,9 +834,10 @@ bool hookReplayWorldEnv(bool enable) {
         return true;
     }
 
-    solidSkyHooks.uninstall();
+    bool const skyRemoved   = solidSkyHooks.uninstall();
+    bool const worldRemoved = hooks.uninstall();
+    if (!skyRemoved || !worldRemoved) return false;
     setReplaySolidSkyHooksReady(false);
-    hooks.uninstall();
     setReplayWorldEnvActive(false);
     return true;
 }

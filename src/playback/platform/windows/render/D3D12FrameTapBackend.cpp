@@ -1,4 +1,4 @@
-﻿#include "playback/platform/windows/render/D3D12FrameTapBackend.h"
+#include "playback/platform/windows/render/D3D12FrameTapBackend.h"
 
 #include "playback/platform/windows/render/D3D12Compat.h"
 
@@ -19,6 +19,7 @@
 #include <exception>
 #include <format>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <ranges>
@@ -51,14 +52,21 @@ FramePixelFormat pixelFormat(DXGI_FORMAT format) {
 struct D3D12FrameTapBackend::Impl {
     enum class SlotState : uint8_t { Free, AwaitingFence, Submitted, Processing, Retired };
 
+    struct CloseEvent {
+        void operator()(HANDLE event) const noexcept { CloseHandle(event); }
+    };
+
     struct Slot {
-        ComPtr<ID3D12Device>                  device;
-        ComPtr<ID3D12CommandAllocator>        commandAllocator;
-        ComPtr<ID3D12GraphicsCommandList>     commandList;
-        ComPtr<ID3D12Resource>                readback;
-        ComPtr<ID3D12Resource>                exportTexture;
-        ComPtr<ID3D12Resource>                downsampleTexture;
-        ComPtr<ID3D12Fence>                   fence;
+        ComPtr<ID3D12Device>              device;
+        ComPtr<ID3D12CommandAllocator>    commandAllocator;
+        ComPtr<ID3D12GraphicsCommandList> commandList;
+        ComPtr<ID3D12Resource>            readback;
+        ComPtr<ID3D12Resource>            exportTexture;
+        ComPtr<ID3D12Resource>            downsampleTexture;
+        ComPtr<ID3D12Fence>               fence;
+        std::unique_ptr<void, CloseEvent> fenceEvent;
+        // The shader-visible descriptor heap must follow the slot, including into quarantine.
+        std::unique_ptr<D3D12Downsampler>     downsampler;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT    footprint{};
         uint64_t                              byteCount{};
         uint64_t                              fenceValue{};
@@ -66,28 +74,48 @@ struct D3D12FrameTapBackend::Impl {
         uint32_t                              height{};
         DXGI_FORMAT                           format{DXGI_FORMAT_UNKNOWN};
         bool                                  commandListClosed{};
+        bool                                  signalFailed{};
         bool                                  alphaKeyed{};
         SlotState                             state{SlotState::Free};
         std::optional<FrameTapBackendCapture> capture;
+
+        bool downsamplerReady(ID3D12Device* target) {
+            if (!downsampler) downsampler = std::make_unique<D3D12Downsampler>();
+            return downsampler->ready(target);
+        }
+
+        bool canRelease() const {
+            // Later signals on a shared fence cannot prove completion of a failed signal.
+            if (!signalFailed && fence && fenceValue && fence->GetCompletedValue() >= fenceValue) return true;
+            return device && device->GetDeviceRemovedReason() != S_OK;
+        }
     };
 
     explicit Impl(visuals::FrameTap& tap) : frameTap(tap) {}
 
-    ~Impl() { reset(FrameTapError::Cancelled, "D3D12 frame capture stopped"); }
+    ~Impl() {
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+        reset(FrameTapError::Cancelled, "D3D12 frame capture stopped", deadline);
+        for (auto const& slot : quarantinedSlots) waitForCompletion(slot, deadline);
+        reclaimQuarantinedSlots();
+        if (!quarantinedSlots.empty()) {
+            // Deliberately outlive static destruction: the GPU may still reference these objects and events.
+            (void)new std::vector<Slot>(std::move(quarantinedSlots));
+        }
+    }
 
     visuals::FrameTap&      frameTap;
     std::mutex              mutex;
     std::condition_variable changed;
     std::vector<Slot>       slots;
+    std::vector<Slot>       quarantinedSlots;
     std::optional<size_t>   pendingSubmission;
     ComPtr<ID3D12Device>    submissionDevice;
     ComPtr<ID3D12Fence>     submissionFence;
     uint64_t                nextSubmissionFenceValue{};
     std::thread             worker;
-    HANDLE                  fenceEvent{};
     HANDLE                  stopEvent{};
     bool                    stopping{};
-    D3D12Downsampler        downsampler;
     std::atomic_uint32_t    downsampleFactorUsed{1};
     std::atomic_uint32_t    downsampleFallbacks{};
     // Readback cost is invisible to the writer stage profile because it happens before submission.
@@ -96,23 +124,38 @@ struct D3D12FrameTapBackend::Impl {
     std::atomic_uint64_t copiedBytes{};
     std::atomic_uint32_t copiedFrames{};
 
-    bool startWorker() {
-        if (worker.joinable()) return true;
-        fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        stopEvent  = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!fenceEvent || !stopEvent) {
-            if (fenceEvent) CloseHandle(fenceEvent);
-            if (stopEvent) CloseHandle(stopEvent);
-            fenceEvent = nullptr;
-            stopEvent  = nullptr;
-            return false;
+    void quarantine(Slot& slot, bool signalFailed = false) {
+        slot.signalFailed = signalFailed;
+        quarantinedSlots.push_back(std::move(slot));
+        slot = Slot{};
+    }
+
+    void reclaimQuarantinedSlots() {
+        std::erase_if(quarantinedSlots, [](Slot const& slot) { return slot.canRelease(); });
+    }
+
+    static bool waitForCompletion(Slot const& slot, std::chrono::steady_clock::time_point deadline) {
+        if (slot.signalFailed || !slot.fence || !slot.fenceValue) return slot.canRelease();
+        // The stopped worker may already have registered this slot's event. Don't register it twice.
+        while (!slot.canRelease()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        stopping = false;
-        worker   = std::thread([this] { workerLoop(); });
+        return true;
+    }
+
+    bool startWorker() {
+        reclaimQuarantinedSlots();
+        if (worker.joinable()) return true;
+        stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!stopEvent) return false;
+        worker = std::thread([this] { workerLoop(); });
         return true;
     }
 
     bool prepareSlot(Slot& slot, ID3D12Device* device, D3D12_RESOURCE_DESC const& sourceDesc) {
+        if (!slot.fenceEvent) slot.fenceEvent.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        if (!slot.fenceEvent) return false;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
         uint64_t                           totalBytes{};
         device->GetCopyableFootprints(&sourceDesc, 0, 1, 0, &footprint, nullptr, nullptr, &totalBytes);
@@ -339,6 +382,7 @@ struct D3D12FrameTapBackend::Impl {
             size_t                             slotIndex{};
             ComPtr<ID3D12Resource>             readback;
             ComPtr<ID3D12Fence>                fence;
+            HANDLE                             fenceEvent{};
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
             FrameTapBackendCapture             capture;
             uint64_t                           byteCount{};
@@ -368,6 +412,7 @@ struct D3D12FrameTapBackend::Impl {
                 readback        = selected->readback;
                 device          = selected->device;
                 fence           = selected->fence;
+                fenceEvent      = selected->fenceEvent.get();
                 footprint       = selected->footprint;
                 capture         = *selected->capture;
                 byteCount       = selected->byteCount;
@@ -397,13 +442,14 @@ struct D3D12FrameTapBackend::Impl {
                                                   .count())
                     );
                     if (wait == WAIT_OBJECT_0 + 1) return;
-                    if (wait != WAIT_OBJECT_0) {
+                    if (wait != WAIT_OBJECT_0 || fence->GetCompletedValue() < fenceValue) {
                         frameTap.fail(capture, FrameTapError::FenceFailed, "Timed out waiting for a D3D12 frame fence");
                         reusable = false;
                     }
                 }
             }
 
+            bool const completionVerified = reusable;
             if (reusable) {
                 uint64_t const packedRowBytes = static_cast<uint64_t>(width) * 4ull;
                 uint64_t       lastByte       = footprint.Offset;
@@ -501,6 +547,10 @@ struct D3D12FrameTapBackend::Impl {
                 if (slotIndex < slots.size() && slots[slotIndex].capture
                     && slots[slotIndex].capture->captureId == capture.captureId) {
                     auto& slot = slots[slotIndex];
+                    if (!completionVerified) {
+                        quarantine(slot);
+                        continue;
+                    }
                     slot.capture.reset();
                     slot.fence.Reset();
                     slot.fenceValue = 0;
@@ -531,26 +581,12 @@ struct D3D12FrameTapBackend::Impl {
         );
     }
 
-    void reset(FrameTapError error, std::string message) {
-        reportReadbackProfile();
-        std::vector<std::pair<ComPtr<ID3D12Fence>, uint64_t>> outstanding;
-        {
-            std::scoped_lock lock(mutex);
-            for (auto const& slot : slots) {
-                if (slot.fence && slot.fenceValue != 0) outstanding.emplace_back(slot.fence, slot.fenceValue);
-            }
-        }
-        for (auto const& [fence, value] : outstanding) {
-            if (fence->GetCompletedValue() >= value) continue;
-            HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (!event) continue;
-            if (SUCCEEDED(fence->SetEventOnCompletion(value, event))) {
-                (void)WaitForSingleObject(event, ReadbackWaitTimeoutMs);
-            }
-            CloseHandle(event);
-        }
-
-        frameTap.failActive(error, std::move(message));
+    void reset(
+        FrameTapError                         error,
+        std::string                           message,
+        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now()
+                                                       + std::chrono::milliseconds(ReadbackWaitTimeoutMs)
+    ) {
         {
             std::scoped_lock lock(mutex);
             stopping = true;
@@ -558,19 +594,26 @@ struct D3D12FrameTapBackend::Impl {
         }
         changed.notify_all();
         if (worker.joinable()) worker.join();
+        reportReadbackProfile();
+        frameTap.failActive(error, std::move(message));
+        std::vector<Slot> draining;
         {
             std::scoped_lock lock(mutex);
-            slots.clear();
+            draining.swap(slots);
             pendingSubmission.reset();
             submissionDevice.Reset();
             submissionFence.Reset();
             nextSubmissionFenceValue = 0;
-            stopping                 = false;
-            if (fenceEvent) CloseHandle(fenceEvent);
             if (stopEvent) CloseHandle(stopEvent);
-            fenceEvent = nullptr;
-            stopEvent  = nullptr;
+            stopEvent = nullptr;
         }
+        for (auto& slot : draining) {
+            if (slot.state == SlotState::Free || slot.state == SlotState::Retired) continue;
+            if (!waitForCompletion(slot, deadline)) quarantine(slot);
+        }
+        std::scoped_lock lock(mutex);
+        reclaimQuarantinedSlots();
+        stopping = false;
     }
 };
 
@@ -612,6 +655,7 @@ bool D3D12FrameTapBackend::capture(
     }
 
     std::scoped_lock lock(mImpl->mutex);
+    if (mImpl->stopping) return false;
     if (!mImpl->startWorker() || mImpl->pendingSubmission) {
         if (!mImpl->worker.joinable()) {
             mImpl->frameTap.failActive(FrameTapError::BackendUnavailable, "Unable to start the D3D12 frame worker");
@@ -643,7 +687,7 @@ bool D3D12FrameTapBackend::capture(
     auto           readbackDesc = sourceDesc;
     uint32_t       factor       = 1;
     if (requested >= 2 && sourceDesc.Width % requested == 0 && sourceDesc.Height % requested == 0
-        && mImpl->downsampler.ready(device)) {
+        && slot->downsamplerReady(device)) {
         readbackDesc.Width  = sourceDesc.Width / requested;
         readbackDesc.Height = sourceDesc.Height / requested;
         if (mImpl->prepareDownsampleTexture(*slot, device, readbackDesc)) {
@@ -694,7 +738,7 @@ bool D3D12FrameTapBackend::capture(
     if (factor >= 2) {
         auto const incoming = static_cast<D3D12_RESOURCE_STATES>(sourceState);
         transition(source, incoming, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        bool const dispatched = mImpl->downsampler.dispatch(
+        bool const dispatched = slot->downsampler->dispatch(
             commandList,
             source,
             slot->downsampleTexture.Get(),
@@ -769,6 +813,7 @@ bool D3D12FrameTapBackend::captureSubmitted(
         return false;
     }
     std::scoped_lock lock(mImpl->mutex);
+    if (mImpl->stopping) return false;
     if (!mImpl->startWorker() || mImpl->pendingSubmission || !mImpl->ensureSubmissionFence(device)) {
         if (!mImpl->worker.joinable()) {
             mImpl->frameTap.failActive(FrameTapError::BackendUnavailable, "Unable to start the D3D12 frame worker");
@@ -935,7 +980,8 @@ bool D3D12FrameTapBackend::captureSubmitted(
     ID3D12CommandList* commandLists[]{slot->commandList.Get()};
     queue->ExecuteCommandLists(1, commandLists);
     if (FAILED(queue->Signal(mImpl->submissionFence.Get(), slot->fenceValue))) {
-        failSubmission(FrameTapError::FenceFailed, "Unable to signal the D3D12 submitted frame fence");
+        mImpl->quarantine(*slot, true);
+        mImpl->frameTap.fail(*capture, FrameTapError::FenceFailed, "Unable to signal the D3D12 submitted frame fence");
         return false;
     }
     mImpl->changed.notify_one();
@@ -970,8 +1016,12 @@ void D3D12FrameTapBackend::submissionFailed(FrameTapError error, std::string mes
         if (!mImpl->pendingSubmission || *mImpl->pendingSubmission >= mImpl->slots.size()) return;
         auto& slot = mImpl->slots[*mImpl->pendingSubmission];
         capture    = slot.capture;
-        slot.capture.reset();
-        slot.state = Impl::SlotState::Retired;
+        if (error == FrameTapError::FenceFailed) {
+            mImpl->quarantine(slot, true);
+        } else {
+            slot.capture.reset();
+            slot.state = Impl::SlotState::Retired;
+        }
         mImpl->pendingSubmission.reset();
     }
     if (capture) {

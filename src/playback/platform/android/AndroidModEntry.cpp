@@ -97,6 +97,7 @@ extern "C" {
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -302,10 +303,21 @@ public:
     }
 
     bool enable(pl::mod::ModContext& ctx) {
+        std::lock_guard lifecycleLock(mEnableLifecycleMutex);
         if (mDisablePending.load(std::memory_order_acquire)) {
             ports::logError("Playback cannot re-enable until Android disable succeeds");
             return false;
         }
+        if (mEnabled.load(std::memory_order_acquire)) return true;
+        try {
+            return beginEnable(ctx);
+        } catch (...) {
+            return failEnable("initial setup");
+        }
+    }
+
+private:
+    bool beginEnable(pl::mod::ModContext& ctx) {
         auto const start = std::chrono::steady_clock::now();
         if (!mHost) {
             if (!load(ctx)) {
@@ -358,15 +370,21 @@ public:
         }
         ports::setGameAudioGainStage(mGameAudioGainStage.get());
         audio::external::startupAudioCache();
+        mOwned.cache = true;
         audio::external::startupPreview();
+        mOwned.preview = true;
 
         mEnabled.store(true, std::memory_order_release);
         mAlive = std::make_shared<std::atomic<bool>>(true);
         registerAvJniJavaVm(ctx.javaVm());
 
         AndroidInputBridge::instance().install();
-        AndroidEglOverlay::instance().installHook();
+        mOwned.input = AndroidInputBridge::instance().isInstalled();
+        if (!mOwned.input) return failEnable("input bridge");
+        mOwned.egl = AndroidEglOverlay::instance().installHook();
+        if (!mOwned.egl) return failEnable("EGL overlay");
         installLifecycleCallbacks();
+        if (!mLifecycleHooked) return failEnable("activity lifecycle");
         if (!scheduleDeferredEnable()) {
             return finishDeferredEnable();
         }
@@ -377,7 +395,6 @@ public:
         return true;
     }
 
-private:
     static bool armDeferredTimer(int fd, long delayMs) {
         itimerspec timer{};
         timer.it_value.tv_nsec = delayMs * 1000000L;
@@ -413,6 +430,7 @@ private:
 
     static int onDeferredEnableTimer(int fd, int events, void* data) {
         auto&            self = *static_cast<PlaybackAndroidMod*>(data);
+        std::lock_guard  lifecycleLock(self.mEnableLifecycleMutex);
         std::unique_lock lock(self.mDeferredMutex);
         if (fd != self.mDeferredFd) {
             return 0;
@@ -443,25 +461,41 @@ private:
     }
 
     bool finishDeferredEnable() {
-        std::lock_guard lifecycleLock(mEnableLifecycleMutex);
         if (!mEnabled.load(std::memory_order_acquire)) {
             return false;
         }
-        auto const start       = std::chrono::steady_clock::now();
-        bool const runtimeOk   = AndroidGameRuntime::instance().initialize();
-        bool const fmodHooksOk = audio::hooks::install();
-        if (fmodHooksOk && !audio::exportcap::install()) {
-            ports::logWarn("Android: failed to install game audio capture");
+        try {
+            return installDeferredFeatures();
+        } catch (...) {
+            return failEnable("deferred feature setup");
         }
-        if (runtimeOk) {
-            visuals::setReplaySolidSkySupportProbe([]() noexcept {
-                return visuals::areReplaySolidSkyHooksReady() && AndroidGameRuntime::instance().isSolidSkyHooked();
-            });
-            visuals::hookReplayWorldEnv(true);
-            if (!visuals::tryHookReplayEntityVisibility(true)) {
-                ports::logWarn("Android: replay subject hiding unavailable");
-            }
+    }
+
+    bool failEnable(char const* stage) {
+        ports::logError("Playback Android enable failed at {}; rolling back", stage);
+        if (!teardownLocked()) {
+            ports::logError("Playback Android rollback incomplete; retry disable before enabling");
         }
+        return false;
+    }
+
+    bool installDeferredFeatures() {
+        auto const start = std::chrono::steady_clock::now();
+        // initialize() takes lifecycle ownership even if a later detour fails to install.
+        mOwned.runtime = true;
+        if (!AndroidGameRuntime::instance().initialize()) return failEnable("game runtime");
+        mOwned.audio = audio::hooks::install();
+        if (!mOwned.audio) return failEnable("FMOD hooks");
+        mOwned.capture = audio::exportcap::install();
+        if (!mOwned.capture) return failEnable("game audio capture");
+        visuals::setReplaySolidSkySupportProbe([]() noexcept {
+            return visuals::areReplaySolidSkyHooksReady() && AndroidGameRuntime::instance().isSolidSkyHooked();
+        });
+        // World environment setup publishes solid-sky state before reporting readiness.
+        mOwned.worldEnv = true;
+        if (!visuals::hookReplayWorldEnv(true)) return failEnable("world environment");
+        mOwned.visibility = visuals::tryHookReplayEntityVisibility(true);
+        if (!mOwned.visibility) return failEnable("entity visibility");
         {
             auto gameVersion = AndroidGameRuntime::instance().currentMajorLine();
             if (gameVersion.empty() || gameVersion == "unknown") {
@@ -481,6 +515,7 @@ private:
         mRecordingEngine->attachPacketObserver();
         mCompatRecorderSource = std::make_unique<AndroidCompatRecorderSource>(*mRecordingEngine);
         integration::setCompatRecorderSource(mCompatRecorderSource.get());
+        mOwned.recorderSource = true;
 
         mReplayBackend = std::make_unique<core::replay::GameRuntimeReplayBackend>(*mRuntimePort);
         mReplaySession = std::make_shared<core::replay::ReplayEngine>(*mReplayBackend);
@@ -581,14 +616,14 @@ private:
         sources.configureRenderSize = [](uint32_t width, uint32_t height) {
             return AndroidGameRuntime::instance().configureExportRenderSize(width, height);
         };
-        sources.restoreRenderSize      = [] { AndroidGameRuntime::instance().restoreExportRenderSize(); };
-        auto driverPlatform            = playback::exporting::makeSoftwareExportDriverPlatformPort(std::move(sources));
+        sources.restoreRenderSize = [] { AndroidGameRuntime::instance().restoreExportRenderSize(); };
+        auto driverPlatform       = playback::exporting::makeSoftwareExportDriverPlatformPort(std::move(sources));
         driverPlatform.isGameAudioCaptureAvailable = playback::audio::exportcap::isAvailable;
-        driverPlatform.exportBegin     = playback::audio::exportcap::exportBegin;
+        driverPlatform.exportBegin                 = playback::audio::exportcap::exportBegin;
         driverPlatform.captureOutcome              = playback::audio::exportcap::captureOutcome;
-        driverPlatform.finalizeSidecar = playback::audio::exportcap::finalizeSidecar;
-        driverPlatform.sidecarPath     = playback::audio::exportcap::sidecarPath;
-        driverPlatform.exportEnd       = playback::audio::exportcap::exportEnd;
+        driverPlatform.finalizeSidecar             = playback::audio::exportcap::finalizeSidecar;
+        driverPlatform.sidecarPath                 = playback::audio::exportcap::sidecarPath;
+        driverPlatform.exportEnd                   = playback::audio::exportcap::exportEnd;
         // Same preset store the Windows port records into. makeSoftwareExportDriverPlatformPort leaves both unbound.
         driverPlatform.recordExportThroughput = [](uint64_t workPixels, double wallSeconds) {
             playback::exporting::recordExportThroughput(workPixels, wallSeconds);
@@ -825,7 +860,9 @@ private:
                 }
             }
         );
-        (void)editor::graphics::hookSeekFreeze(true);
+        mOwned.seekFreeze = editor::graphics::hookSeekFreeze(true);
+        if (!mOwned.seekFreeze) return failEnable("seek freeze");
+        if (!overlay.isHooked()) return failEnable("EGL readiness");
         mStudioPill = {};
         mHadCameraActive.store(false, std::memory_order_release);
 
@@ -833,8 +870,8 @@ private:
             onRenderFrame(surfaceW, surfaceH, dpiScale);
         });
 
-        logReady(packPresent, fmodHooksOk, start);
-        return runtimeOk || overlay.isHooked();
+        logReady(packPresent, mOwned.audio, start);
+        return true;
     }
 
     void installLifecycleCallbacks() {
@@ -866,7 +903,8 @@ private:
                 }
             }
         );
-        mLifecycleHooked = mActivityLifecycleHook.install(
+        mOwned.lifecycleCallbacks = true;
+        mLifecycleHooked          = mActivityLifecycleHook.install(
             [host = mHost.get()] {
                 if (host) {
                     host->onActivityPause();
@@ -923,110 +961,114 @@ private:
         );
     }
 
-public:
-    bool disable(pl::mod::ModContext& ctx) {
-        (void)ctx;
+    // Called with mEnableLifecycleMutex held by enable, the looper, or disable. Callback
+    // admission closes immediately; ownership survives until all teardown barriers pass.
+    bool teardownLocked() {
         mDisablePending.store(true, std::memory_order_release);
         {
             std::lock_guard lock(mReplayTickMutex);
             mEnabled.store(false, std::memory_order_release);
         }
         cancelDeferredEnable();
-        std::lock_guard lifecycleLock(mEnableLifecycleMutex);
-        mActivityLifecycleHook.uninstall();
-        if (mHost) {
+        bool ok      = true;
+        auto release = [&ok](bool& owned, char const* name, auto remove, bool (*released)() = nullptr) {
+            if (!owned) return;
+            try {
+                if constexpr (std::is_void_v<decltype(remove())>) {
+                    remove();
+                    owned = released && !released();
+                } else {
+                    owned = !remove();
+                }
+            } catch (...) {
+                // Keep the failed stage for retry, but still attempt independent removals.
+            }
+            if (owned) {
+                ports::logError("Playback Android {} teardown failed; retaining owners for retry", name);
+                ok = false;
+            }
+        };
+        if (mAlive) mAlive->store(false, std::memory_order_release);
+        if (mOwned.lifecycleCallbacks) {
             mHost->setLifecycleCallbacks({}, {});
             mHost->cancelActiveFilePick();
+            mOwned.lifecycleCallbacks = false;
         }
         mAutoPausedRecording.store(false, std::memory_order_release);
-        AndroidGameRuntime::instance().setSeekFreezeCallbacks({}, {});
-        AndroidEglOverlay::instance().setSeekFreezeCaptureArmed(false);
-        if (mAlive) {
-            mAlive->store(false, std::memory_order_release);
-            mAlive.reset();
-        }
         mNativeUiPackPresent.store(false, std::memory_order_release);
         mExportingActive.store(false, std::memory_order_release);
 
-        AndroidEglOverlay::instance().setExportRenderSizeActive(false);
-        AndroidGameRuntime::instance().restoreExportRenderSize();
-        AndroidEglOverlay::instance().setFrameRenderCallback({});
-        AndroidGameRuntime::instance().setTickCallback({});
-        {
+        auto& overlay = AndroidEglOverlay::instance();
+        auto& runtime = AndroidGameRuntime::instance();
+        if (mOwned.egl) {
+            overlay.setFrameRenderCallback({});
+            overlay.setSeekFreezeCaptureArmed(false);
+            overlay.setExportRenderSizeActive(false);
+            overlay.setExportFrameCapture(nullptr);
+        }
+        if (mOwned.runtime && mRuntimePort) {
+            runtime.setSeekFreezeCallbacks({}, {});
+            runtime.restoreExportRenderSize();
+            runtime.setTickCallback({});
+            runtime.setPacketRecordCallback({});
+            runtime.setMemorySoundRecordCallback({});
+            runtime.setWorldExitCallback({});
+            runtime.setWorldEntitiesProvider({});
+            runtime.setExportSubjectProvider({});
+            runtime.setAppliedReplayTickProvider({});
+            runtime.setNativeUiCallbacks({});
+            runtime.setRecordingPacketsActive(false);
+            runtime.setReplayIsolation(false, false, false);
             // A tick may already have copied the callback before it was cleared.
             std::lock_guard lock(mRecordingTickMutex);
         }
-        AndroidGameRuntime::instance().setPacketRecordCallback({});
-        AndroidGameRuntime::instance().setMemorySoundRecordCallback({});
-        AndroidGameRuntime::instance().setWorldExitCallback({});
-        AndroidGameRuntime::instance().setWorldEntitiesProvider({});
-        AndroidGameRuntime::instance().setExportSubjectProvider({});
-        AndroidGameRuntime::instance().setAppliedReplayTickProvider({});
-        AndroidGameRuntime::instance().setNativeUiCallbacks({});
-        AndroidGameRuntime::instance().setRecordingPacketsActive(false);
-        AndroidGameRuntime::instance().setReplayIsolation(false, false, false);
-        AndroidEglOverlay::instance().setExportFrameCapture(nullptr);
-        AndroidEglOverlay::instance().uninstallHook();
-        AndroidInputBridge::instance().uninstall();
-        if (!AndroidEglOverlay::instance().waitForActiveDetours(1000)) {
-            ports::logError("Playback cannot disable while an Android render callback is still active");
-            return false;
-        }
-        auto& runtime = AndroidGameRuntime::instance();
-        if (!runtime.waitForActiveDetours(1000)) {
-            ports::logError("Playback Android runtime detour drain timed out; retaining callback owners for retry");
-            return false;
-        }
-        (void)editor::graphics::hookSeekFreeze(false);
-        mEncoderDetectionStarted.store(false, std::memory_order_release);
-        exporting::stopEncoderDetection();
-        mTouchMovementHidden.store(false, std::memory_order_release);
-        mPrevHideNativeMovement = false;
-        AndroidEglOverlay::instance().setNumericSoftKeyboardRequested(false);
-        AndroidInputBridge::instance().setOverlayPassthroughExclusions({});
-        {
-            std::lock_guard lock(mEditorTickMutex);
-            if (auto* editorVm = mEditorRuntime.editorViewModel()) {
-                editorVm->setWorldPicker(nullptr);
-            }
-        }
-        integration::setCompatRecorderSource(nullptr);
-        if (mExportService) mExportService->resetExport();
-        if (mReplaySession) {
-            mReplaySession->setExportRendererAvailable(false);
-            mReplaySession->requestStop();
-        }
-        if (mRecordingEngine) {
-            mRecordingEngine->onWorldExited();
-            mRecordingEngine->detachPacketObserver();
-            mRecordingEngine->waitForExport();
-        }
-        AndroidGameRuntime::instance().clearCameraOverride();
-        AndroidGameRuntime::instance().setForceHideHud(false);
-
-        if (!visuals::tryHookReplayEntityVisibility(false)) {
-            ports::logError("Playback Android entity hook removal failed; retaining callback owners for retry");
-            return false;
-        }
-        visuals::setReplaySolidSkySupportProbe(nullptr);
-        visuals::hookReplayWorldEnv(false);
-        if (!runtime.shutdown()) {
-            ports::logError("Playback Android runtime shutdown failed; retaining callback owners for retry");
-            return false;
-        }
-        if (!runtime.waitForActiveDetours(1000)) {
+        release(mLifecycleHooked, "activity lifecycle", [this] { return mActivityLifecycleHook.uninstall(); });
+        bool const renderIdle  = !mOwned.egl || overlay.waitForActiveDetours(1000);
+        bool const runtimeIdle = !mOwned.runtime || runtime.waitForActiveDetours(1000);
+        if (!renderIdle || !runtimeIdle) {
             ports::logError(
-                "Playback Android detours still active after shutdown; retaining callback owners for retry"
+                "Playback Android callback drain timed out (render_idle={}, runtime_idle={}); retry disable",
+                renderIdle,
+                runtimeIdle
             );
-            return false;
+            ok = false;
         }
+        release(mOwned.seekFreeze, "seek freeze", [] { return editor::graphics::hookSeekFreeze(false); });
+        if (renderIdle && runtimeIdle && !mLifecycleHooked && mRuntimePort && !mOwned.sessionsStopped) {
+            stopSessions();
+            mOwned.sessionsStopped = true;
+        }
+        release(mOwned.recorderSource, "recorder source", [] { integration::setCompatRecorderSource(nullptr); });
+        release(mOwned.visibility, "entity visibility", [] { return visuals::tryHookReplayEntityVisibility(false); });
+        release(mOwned.worldEnv, "world environment", [] {
+            bool const removed = visuals::hookReplayWorldEnv(false);
+            if (removed) visuals::setReplaySolidSkySupportProbe(nullptr);
+            return removed;
+        });
+        if (mGameAudioGainStage && mOwned.audio) mGameAudioGainStage->reset();
+        // The legacy void audio APIs expose only session and original-function postconditions.
+        release(mOwned.capture, "game audio capture", audio::exportcap::uninstall, [] {
+            return !audio::exportcap::sessionActive() && !audio::exportcap::capturing();
+        });
+        release(mOwned.audio, "FMOD hooks", audio::hooks::uninstall, [] {
+            return !audio::hooks::origUpdateFn() && !audio::hooks::origUpdateFloatFn() && !audio::hooks::origEnableFn()
+                && !audio::hooks::origSetOutputDeviceFn();
+        });
+        release(mOwned.runtime, "game runtime", [&runtime] {
+            bool const stopped = runtime.shutdown();
+            bool const drained = runtime.waitForActiveDetours(1000);
+            return stopped && drained;
+        });
+        release(mOwned.egl, "EGL overlay", [&overlay] { return overlay.uninstallHook(); });
+        release(mOwned.input, "input bridge", [] { return AndroidInputBridge::instance().uninstall(); });
+        if (!ok) return false;
 
-        mUiHost.bind({});
-        mUiHost.reset();
-        // No tick, render or export producer may queue more work while the decoder joins.
-        audio::external::shutdownPreview();
-        audio::external::shutdownAudioCache();
-        mEditorRuntime.detach(/*resetState=*/true);
+        mAlive.reset();
+        if (mRecordingSession) {
+            mUiHost.bind({});
+            mUiHost.reset();
+            mEditorRuntime.detach(/*resetState=*/true);
+        }
         mRecordingSession.reset();
         mCompatRecorderSource.reset();
         if (mReplaySession) {
@@ -1040,9 +1082,11 @@ public:
         mRecordingEngine.reset();
         mRecordingBackend.reset();
         mRuntimePort.reset();
-        if (mGameAudioGainStage) mGameAudioGainStage->reset();
-        audio::exportcap::uninstall();
-        audio::hooks::uninstall();
+        // No tick, render or export producer may queue more work while the decoder joins.
+        release(mOwned.preview, "audio preview", audio::external::shutdownPreview);
+        release(mOwned.cache, "audio cache", audio::external::shutdownAudioCache);
+        if (!ok) return false;
+        mOwned = {};
         ports::unregisterPortIfOwner(
             mGameAudioGainStage.get(),
             &ports::tryGameAudioGainStage,
@@ -1058,6 +1102,37 @@ public:
         }
         mDisablePending.store(false, std::memory_order_release);
         return true;
+    }
+
+    void stopSessions() {
+        if (mEncoderDetectionStarted.exchange(false, std::memory_order_acq_rel)) exporting::stopEncoderDetection();
+        mTouchMovementHidden.store(false, std::memory_order_release);
+        mPrevHideNativeMovement = false;
+        AndroidEglOverlay::instance().setNumericSoftKeyboardRequested(false);
+        AndroidInputBridge::instance().setOverlayPassthroughExclusions({});
+        {
+            std::lock_guard lock(mEditorTickMutex);
+            if (auto* editorVm = mEditorRuntime.editorViewModel()) editorVm->setWorldPicker(nullptr);
+        }
+        if (mExportService) mExportService->resetExport();
+        if (mReplaySession) {
+            mReplaySession->setExportRendererAvailable(false);
+            mReplaySession->requestStop();
+        }
+        if (mRecordingEngine) {
+            mRecordingEngine->onWorldExited();
+            mRecordingEngine->detachPacketObserver();
+            mRecordingEngine->waitForExport();
+        }
+        AndroidGameRuntime::instance().clearCameraOverride();
+        AndroidGameRuntime::instance().setForceHideHud(false);
+    }
+
+public:
+    bool disable(pl::mod::ModContext& ctx) {
+        (void)ctx;
+        std::lock_guard lifecycleLock(mEnableLifecycleMutex);
+        return teardownLocked();
     }
 
     bool unload(pl::mod::ModContext& ctx) {
@@ -1261,11 +1336,16 @@ private:
     app::EditorRuntimeHost                                        mEditorRuntime;
     app::PlaybackUiHost                                           mUiHost;
     std::mutex                                                    mEnableLifecycleMutex;
-    std::mutex                                                    mDeferredMutex;
-    ALooper*                                                      mDeferredLooper{nullptr};
-    int                                                           mDeferredFd{-1};
-    int                                                           mDeferredYields{0};
-    bool                                                          mLifecycleHooked{false};
+    struct EnableOwnership {
+        bool cache{}, preview{}, input{}, egl{}, lifecycleCallbacks{};
+        bool runtime{}, audio{}, capture{}, worldEnv{}, visibility{};
+        bool recorderSource{}, seekFreeze{}, sessionsStopped{};
+    } mOwned;
+    std::mutex mDeferredMutex;
+    ALooper*   mDeferredLooper{nullptr};
+    int        mDeferredFd{-1};
+    int        mDeferredYields{0};
+    bool       mLifecycleHooked{false};
 
     std::atomic<bool>                     mEnabled{false};
     std::atomic<bool>                     mDisablePending{false};

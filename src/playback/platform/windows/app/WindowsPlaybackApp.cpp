@@ -1,3 +1,6 @@
+// D3D12Compat must set its guards before WindowsPlaybackApp.h pulls in LeviLamina.
+#include "playback/platform/windows/render/D3D12Hooks.h"
+
 #include "playback/platform/windows/app/WindowsPlaybackApp.h"
 
 #include "playback/app/PlaybackUiHost.h"
@@ -13,7 +16,6 @@
 #include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
-#include "playback/exporting/OfflineRenderTimeHooks.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/windows/audio/MemorySoundHooks.h"
@@ -21,6 +23,8 @@
 #include "playback/platform/windows/game/Services.h"
 #include "playback/platform/windows/hooks/GuiScaleHooks.h"
 #include "playback/platform/windows/hooks/IdleDetectionHooks.h"
+#include "playback/platform/windows/hooks/WindowsHookTeardown.h"
+#include "playback/platform/windows/render/WindowsReplayMouseHook.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/platform/windows/runtime/ClientTickHooks.h"
 #include "playback/platform/windows/runtime/command/Command.h"
@@ -44,7 +48,6 @@
 #include "playback/state/recording/RecordingViewModel.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
-#include "playback/visuals/ReplayHudHooks.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvState.h"
 
@@ -74,6 +77,16 @@ namespace replay  = ::playback::replay;
 namespace runtime = ::playback::runtime;
 
 namespace {
+
+struct HookTeardown {
+    bool ok{true};
+
+    void check(bool removed, std::string_view name) {
+        if (removed) return;
+        ok = false;
+        ports::logError("Unable to remove {}; teardown must be retried", name);
+    }
+};
 
 [[nodiscard]] std::string_view inputModeName(ports::InputMode mode) noexcept {
     switch (mode) {
@@ -201,29 +214,35 @@ void WindowsPlaybackApp::setupCommands() {
 
 bool WindowsPlaybackApp::hook() {
     if (mRuntimeInstalled) return true;
-
-    if (!screen::hookMainMenu(true)) {
-        ports::logError("Unable to install required main menu hooks");
+    if (mActiveRuntime) {
+        ports::logError("Cannot install runtime hooks while teardown is pending");
         return false;
     }
-    auto rollbackMenuAndIdle = [] {
-        if (!exporting::hookIdleDetection(false)) ports::logError("Unable to roll back the idle detection guard");
-        if (!screen::hookMainMenu(false)) ports::logError("Unable to roll back main menu hooks");
+
+    auto* recordingHost = mPlatformBundle.recordingHost.get();
+    auto  rollback      = [&](bool networkAttempted, bool tickAttempted) {
+        HookTeardown cleanup;
+        if (tickAttempted) cleanup.check(runtime::hookClientTick(false), "client tick hooks");
+        if (networkAttempted && recordingHost) cleanup.check(recordingHost->hookNetwork(false), "network hooks");
+        cleanup.check(exporting::hookIdleDetection(false), "idle detection guard");
+        cleanup.check(screen::hookMainMenu(false), "main menu hooks");
+        mActiveRuntime = !cleanup.ok;
     };
+    if (!screen::hookMainMenu(true)) {
+        ports::logError("Unable to install required main menu hooks");
+        rollback(false, false);
+        return false;
+    }
     if (!exporting::hookIdleDetection(true)) {
         ports::logWarn("Unable to install the idle detection guard; video export is disabled");
     }
     ports::logDebug("Offline render hooks deferred until video export starts");
-    auto* recordingHost = mPlatformBundle.recordingHost.get();
     if (recordingHost && !recordingHost->hookNetwork(true)) {
-        rollbackMenuAndIdle();
+        rollback(true, false);
         return false;
     }
     if (!runtime::hookClientTick(true)) {
-        if (recordingHost && !recordingHost->hookNetwork(false)) {
-            ports::logError("Unable to roll back replay network hooks after client tick hook failure");
-        }
-        rollbackMenuAndIdle();
+        rollback(true, true);
         return false;
     }
     mCameraRenderInstalled = editor::graphics::hookCameraRender(true);
@@ -304,111 +323,44 @@ bool WindowsPlaybackApp::hook() {
 }
 
 bool WindowsPlaybackApp::unhook() {
-    if (!mRuntimeInstalled) return true;
+    if (!mActiveRuntime) return true;
 
-    if (mGuiScaleInstalled && !exporting::hookGuiScale(false)) return false;
-    if (mCameraRenderInstalled && !editor::graphics::hookCameraRender(false)) {
-        bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
-        ports::logError("Unable to remove camera render hooks (GUI scale restoration={})", guiScaleRestored);
-        return false;
-    }
-    if (!runtime::hookClientTick(false)) {
-        bool cameraRestored   = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
-        bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
-        ports::logError(
-            "Unable to remove client tick hooks (camera hook restoration={}, GUI scale restoration={})",
-            cameraRestored,
-            guiScaleRestored
-        );
-        return false;
-    }
+    // A partial teardown is neither installed nor safe to unload. Keep the runtime and ports alive for retry.
+    mRuntimeInstalled = false;
+    HookTeardown cleanup;
+    cleanup.check(exporting::hookGuiScale(false), "GUI scale hook");
+    cleanup.check(editor::graphics::hookCameraRender(false), "camera render hooks");
+    cleanup.check(runtime::hookClientTick(false), "client tick hooks");
     auto* recordingHost = mPlatformBundle.recordingHost.get();
-    if (recordingHost && !recordingHost->hookNetwork(false)) {
-        bool tickRestored     = runtime::hookClientTick(true);
-        bool cameraRestored   = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
-        bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
-        ports::logError(
-            "Unable to remove replay network hooks; client tick hook restoration={}, camera hook restoration={}, "
-            "GUI scale restoration={}",
-            tickRestored,
-            cameraRestored,
-            guiScaleRestored
-        );
-        return false;
+    if (recordingHost) cleanup.check(recordingHost->hookNetwork(false), "network hooks");
+    if (editor::isReplayUiHooked()) {
+        cleanup.check(editor::hookReplayUI(false), "replay UI hooks");
+    } else {
+        // Early load, partial UI installation, or retry: hookReplayUI drops its binding before removing hooks.
+        cleanup.check(editor::graphics::hookRendererInit(false), "renderer initialization hooks");
+        cleanup.check(editor::graphics::hookD3D12(false), "replay overlay hooks");
+        cleanup.check(editor::graphics::hookReplayMouse(false), "replay input hooks");
     }
-    if (!editor::hookReplayUI(false)) {
-        bool uiRestored       = editor::hookReplayUI(true);
-        bool networkRestored  = !recordingHost || recordingHost->hookNetwork(true);
-        bool tickRestored     = runtime::hookClientTick(true);
-        bool cameraRestored   = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
-        bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
-        ports::logError(
-            "Unable to remove replay UI hooks (ui restoration={}, network restoration={}, "
-            "client tick restoration={}, camera hook restoration={}, GUI scale restoration={})",
-            uiRestored,
-            networkRestored,
-            tickRestored,
-            cameraRestored,
-            guiScaleRestored
-        );
-        return false;
-    }
-    if (!exporting::hookOfflineRenderClock(false)) {
-        bool uiRestored       = editor::hookReplayUI(true);
-        bool networkRestored  = !recordingHost || recordingHost->hookNetwork(true);
-        bool tickRestored     = runtime::hookClientTick(true);
-        bool cameraRestored   = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
-        bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
-        ports::logError(
-            "Unable to remove export-scoped offline render hooks during shutdown "
-            "(ui restoration={}, network restoration={}, client tick restoration={}, "
-            "camera hook restoration={}, GUI scale restoration={})",
-            uiRestored,
-            networkRestored,
-            tickRestored,
-            cameraRestored,
-            guiScaleRestored
-        );
-        return false;
-    }
-    exporting::releaseOfflineRenderTimeHooks();
+    cleanup.check(exporting::hookOfflineRenderClock(false), "offline render clock hooks");
+    cleanup.check(tryUnhookOfflineRenderTime(), "offline render time hooks");
     // The replay session installs these for its whole lifetime; release them with the mod.
-    visuals::hookReplayFirstPersonHands(false, visuals::SubjectHideReason::Session);
-    visuals::hookReplayAttachables(false, visuals::SubjectHideReason::Session);
-    visuals::hookReplaySubjectHide(false, visuals::SubjectHideReason::Session);
-    visuals::releaseReplayContainerKeepOpen();
-    visuals::releaseReplayHudHooks();
-    bool const idleRemoved = exporting::hookIdleDetection(false);
-    if (!idleRemoved || !screen::hookMainMenu(false)) {
-        if (idleRemoved) {
-            if (!screen::hookMainMenu(true)) ports::logError("Unable to restore main menu hooks");
-            if (!exporting::hookIdleDetection(true)) ports::logError("Unable to restore the idle detection guard");
-        }
-        bool uiRestored       = editor::hookReplayUI(true);
-        bool networkRestored  = !recordingHost || recordingHost->hookNetwork(true);
-        bool tickRestored     = runtime::hookClientTick(true);
-        bool cameraRestored   = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
-        bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
-        ports::logError(
-            "Unable to remove {} (UI restoration={}, network restoration={}, client tick "
-            "restoration={}, camera hook restoration={}, GUI scale restoration={})",
-            idleRemoved ? "main menu hooks" : "the idle detection guard",
-            uiRestored,
-            networkRestored,
-            tickRestored,
-            cameraRestored,
-            guiScaleRestored
-        );
-        return false;
-    }
-
-    if (!editor::graphics::hookSeekFreeze(false)) {
-        ports::logWarn("Unable to remove the seek freeze hook during shutdown");
-    }
+    cleanup.check(tryUnhookReplayFirstPersonHands(), "first-person hand hooks");
+    cleanup.check(tryUnhookReplayAttachables(), "attachable hooks");
+    cleanup.check(visuals::hookReplaySubjectHide(false, visuals::SubjectHideReason::Session), "subject hide hooks");
+    cleanup.check(visuals::setReplayContainerKeepOpen(false), "container keep-open hook");
+    cleanup.check(tryUnhookReplayHud(), "replay HUD hooks");
+    cleanup.check(exporting::hookIdleDetection(false), "idle detection guard");
+    cleanup.check(screen::hookMainMenu(false), "main menu hooks");
+    cleanup.check(editor::graphics::hookSeekFreeze(false), "seek freeze hook");
     visuals::setReplaySolidSkySupportProbe(nullptr);
-    visuals::hookReplayWorldEnv(false);
-    visuals::hookReplayHudVisibility(false);
-    screen::hookRecordControls(false);
+    cleanup.check(visuals::hookReplayWorldEnv(false), "world environment hooks");
+    cleanup.check(tryUnhookReplayHudVisibility(), "HUD visibility hooks");
+    cleanup.check(tryUnhookRecordControls(), "record controls hooks");
+    cleanup.check(audio::hookMemorySounds(false), "memory sound hooks");
+    audio::exportcap::uninstall();
+    cleanup.check(tryUnhookWindowsAudioHooks(), "Windows audio hooks");
+    if (!cleanup.ok) return false;
+
     mEventListeners.clear();
     unbindEditorCallbacks();
     platform::windows::editor::resetWindowsReplayUIBindings();
@@ -416,14 +368,10 @@ bool WindowsPlaybackApp::unhook() {
     if (recordingHost) recordingHost->prepareForDisable();
     detachEditorRuntime();
     if (mPlatformBundle.gameAudioGainStage) mPlatformBundle.gameAudioGainStage->reset();
-    (void)audio::hookMemorySounds(false);
-    audio::exportcap::uninstall();
-    audio::hooks::uninstall();
     mLevelId.clear();
     mMode.store(PlaybackMode::Unknown);
     mCameraRenderInstalled = false;
     mGuiScaleInstalled     = false;
-    mRuntimeInstalled      = false;
     mActiveRuntime         = false;
     return true;
 }
@@ -549,11 +497,12 @@ bool WindowsPlaybackApp::load() {
     }
     if (!hook()) {
         if (!editor::hookReplayUIRendererInit(false)) {
+            mActiveRuntime = true;
             ports::logError("Unable to roll back the early D3D12 renderer hook after runtime hook failure");
         } else {
             platform::windows::editor::resetWindowsReplayUIBindings();
         }
-        ports::logError("Playback cannot load because its required network hooks are unavailable");
+        ports::logError("Playback cannot load because its required runtime hooks are unavailable");
         return false;
     }
     return true;
@@ -570,13 +519,14 @@ bool WindowsPlaybackApp::enable() {
         mPlatformBundle.recordingHost->attachForEnable([this] { return isReplayMode(); });
     }
     if (!hook()) {
+        ports::logError("Playback cannot enable because its required runtime hooks are unavailable");
+        if (mActiveRuntime) return false;
         if (auto* vm = mEditorRuntime.recordingViewModel()) {
             vm->setSession(nullptr);
         }
         if (mPlatformBundle.recordingHost) mPlatformBundle.recordingHost->prepareForDisable();
         unbindEditorCallbacks();
         detachEditorRuntime();
-        ports::logError("Playback cannot enable because its required runtime hooks are unavailable");
         return false;
     }
     platform::windows::editor::installWindowsReplayUIBindings();

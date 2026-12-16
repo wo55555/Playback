@@ -26,7 +26,7 @@ namespace playback::screen {
 
 namespace {
 
-std::unordered_set<MinecraftScreenController*> gEventControllers;
+std::unordered_set<MinecraftScreenController*>   gEventControllers;
 std::atomic<bool>                                gHooksInstalled{false};
 std::atomic<std::weak_ptr<MinecraftScreenModel>> gMenuModel;
 std::atomic<replay::IWindowsReplayHookBridge*>   gMenuBridge{nullptr};
@@ -124,8 +124,9 @@ LL_TYPE_INSTANCE_HOOK(
     &StartMenuScreenController::$tick,
     ::ui::DirtyFlag
 ) {
+    if (!gHooksInstalled.load()) return origin();
     auto* bridge = replay::tryActiveReplayHookBridge();
-    if (bridge && gHooksInstalled.load() && gEventControllers.contains(this)) {
+    if (bridge && gEventControllers.contains(this)) {
         std::shared_ptr<MinecraftScreenModel> const& model = mMinecraftScreenModel;
         bridge->setMinecraftScreenModel(model);
         gMenuModel.store(model);
@@ -199,9 +200,8 @@ bool hookMainMenu(bool enable) {
         return true;
     }
 
+    // Disable readiness during partial teardown, but keep the bridge for a retry or rollback.
     gHooksInstalled.store(false);
-    gMenuBridge.store(nullptr);
-    gMenuModel.store({});
     bool ok = true;
     for (std::size_t i = sizeof(slots) / sizeof(slots[0]); i-- > 0;) {
         if (slots[i].installed) {
@@ -214,6 +214,8 @@ bool hookMainMenu(bool enable) {
         }
     }
     if (!ok) return false;
+    gMenuBridge.store(nullptr);
+    gMenuModel.store({});
     gEventControllers.clear();
     return true;
 }

@@ -101,19 +101,16 @@ bool setReplayContainerKeepOpen(bool enable) {
     std::lock_guard lock(gHookMutex);
     if (enable && !containerKeepOpen::isInstalled() && !install()) return false;
     gKeepOpen.store(enable, std::memory_order_release);
+    if (enable || !containerKeepOpen::isInstalled()) return true;
+    if (!ContainerHook::unhook()) {
+        ports::logError("Unable to remove the container keep-open hook");
+        return false;
+    }
+    gInstalled.store(false, std::memory_order_release);
     return true;
 }
 
-void releaseReplayContainerKeepOpen() {
-    std::lock_guard lock(gHookMutex);
-    gKeepOpen.store(false, std::memory_order_release);
-    if (!containerKeepOpen::isInstalled()) return;
-    if (!ContainerHook::unhook()) {
-        ports::logError("Unable to remove the container keep-open hook");
-        return;
-    }
-    gInstalled.store(false, std::memory_order_release);
-}
+void releaseReplayContainerKeepOpen() { (void)setReplayContainerKeepOpen(false); }
 
 uint64_t replayContainerKeepOpenOverrides() { return gOverrides.load(std::memory_order_relaxed); }
 
