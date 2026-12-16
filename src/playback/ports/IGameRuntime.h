@@ -120,12 +120,15 @@ struct DimensionTeleportResult {
 };
 
 struct DimensionTransitionSnapshot {
-    int32_t localDimensionId{-1};
-    bool    playerAvailable{false};
-    bool    clientAvailable{false};
-    bool    waitingForAck{false};
-    bool    loadingScreenVisible{false};
-    bool    readyToRender{false};
+    int32_t                localDimensionId{-1};
+    bool                   playerAvailable{false};
+    bool                   clientAvailable{false};
+    bool                   waitingForAck{false};
+    bool                   loadingScreenVisible{false};
+    bool                   readyToRender{false};
+    std::optional<int32_t> dimensionMinHeight;
+    std::optional<int32_t> dimensionMaxHeight;
+    std::string            dimensionName;
 };
 
 class IDimensionRuntime {

@@ -136,6 +136,11 @@ void RecordingEngine::setChunkDurationTicks(int ticks) noexcept {
     mChunkDurationTicks.store(std::max(1, ticks), std::memory_order_release);
 }
 
+void RecordingEngine::setDimensionTransitionTimeoutTicks(int ticks) noexcept {
+    std::lock_guard lock(mMutex);
+    mDimensionTransitionStaging.setTimeoutTicks(ticks);
+}
+
 void RecordingEngine::attachPacketObserver() {
     auto alive = mAlive;
     mBackend.setInboundPacketObserver([this, alive = std::move(alive)](ports::ObservedInboundPacket packet) {
@@ -243,6 +248,7 @@ bool RecordingEngine::startRecording(std::string* error) {
         mMetadata.storageVersion  = caps.supportsPersistentCrossVersion ? 1 : 0;
 
         resetActiveRecordingStateLocked();
+        mDimensionTransitionStaging.reset();
         mCurrentDisplayName = displayName;
         clearMemorySounds();
         clearModData();
@@ -254,7 +260,7 @@ bool RecordingEngine::startRecording(std::string* error) {
         mBackend.onRecordingStarted(mArchiveWriter->recordPath(), mActiveSessionIdentity);
         mState.store(State::Recording, std::memory_order_release);
 
-        if (caps.passivePacketCache && !writeInitialSnapshotIfNeededLocked()) {
+        if (caps.passivePacketCache && tryWriteInitialSnapshotLocked() == ports::RecordingSnapshotStatus::Failed) {
             std::string const errText = mLastError.empty() ? "Failed to seed initial replay snapshot" : mLastError;
             setOptionalError(error, errText);
             return false;
@@ -527,8 +533,12 @@ void RecordingEngine::waitForExport() {
 void RecordingEngine::releaseWorkerPool() { mBackend.releaseWorkerPool(); }
 
 void RecordingEngine::notifyDimensionTransitionPending(int32_t targetDimensionId) {
-    mDimensionTransitionTargetId.store(targetDimensionId, std::memory_order_release);
-    mDimensionTransitionPending.store(true, std::memory_order_release);
+    std::lock_guard lock(mMutex);
+    auto const      state = mState.load(std::memory_order_acquire);
+    if (state != State::Recording && state != State::Closing) {
+        return;
+    }
+    beginDimensionTransitionStagingLocked(targetDimensionId);
 }
 
 void RecordingEngine::onObservedPacket(
@@ -562,18 +572,26 @@ void RecordingEngine::onObservedPacket(
         return;
     }
 
-    if (packetId == core::protocol::PacketIds::ChangeDimension) {
-        if (auto const targetDim = mBackend.extractPacketDimension(packetId, payload)) {
-            notifyDimensionTransitionPending(*targetDim);
-        }
-    }
-
     std::lock_guard lock(mMutex);
     auto const      cur = mState.load(std::memory_order_acquire);
     if (cur != State::Recording && cur != State::Closing) {
         return;
     }
+    if (packetId == core::protocol::PacketIds::ChangeDimension) {
+        if (auto const targetDim = mBackend.extractPacketDimension(packetId, payload)) {
+            beginDimensionTransitionStagingLocked(*targetDim);
+        }
+    }
     if (!mBackend.filterObservedPacket(packetId, payload, serializationMode)) {
+        return;
+    }
+    if (mDimensionTransitionStaging.active()) {
+        auto const pktDim = mBackend.extractPacketDimension(packetId, payload);
+        if (pktDim.has_value() && *pktDim != mDimensionTransitionStaging.targetDimensionId()) {
+            mPendingObservedPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
+        } else {
+            (void)mDimensionTransitionStaging.stagePacket(core::format::SerializedPacket{packetId, std::move(payload)});
+        }
         return;
     }
     mPendingObservedPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
@@ -742,6 +760,16 @@ ports::RecordingSessionIdentity RecordingEngine::activeSessionIdentity() const {
 ports::RecordingExportStatus RecordingEngine::exportStatus() const {
     std::lock_guard lock(mMutex);
     return mExportStatus;
+}
+
+DimensionTransitionStagingStats RecordingEngine::dimensionTransitionStats() const {
+    std::lock_guard lock(mMutex);
+    return mDimensionTransitionStaging.stats();
+}
+
+int RecordingEngine::pendingCatchupTicks() const noexcept {
+    std::lock_guard lock(mMutex);
+    return mPendingCatchupTicks;
 }
 
 bool RecordingEngine::closeRecording(std::string* error) {
@@ -982,6 +1010,65 @@ bool RecordingEngine::savePendingRecordingImpl(
     return exportRecording(pendingPath, baseName, trimmed, outSavedPath, error, true);
 }
 
+void RecordingEngine::beginDimensionTransitionStagingLocked(int32_t targetDimensionId) {
+    std::optional<int32_t> activeDim = mRecordingDimension;
+    if (!activeDim.has_value()) {
+        auto const currentDim = mBackend.currentDimension();
+        if (currentDim.valid) {
+            activeDim = currentDim.dimensionId;
+        }
+    }
+
+    if (activeDim.has_value() && *activeDim == targetDimensionId) {
+        if (mDimensionTransitionStaging.active()) {
+            mDimensionTransitionStaging.cancelReturnToOrigin();
+            mDimensionTransitionPending.store(false, std::memory_order_release);
+            mDimensionTransitionTargetId.store(0, std::memory_order_release);
+            mBackend.abortDimensionTransitionStaging();
+        }
+        return;
+    }
+
+    if (mDimensionTransitionStaging.beginOrSupersede(targetDimensionId)) {
+        mDimensionTransitionTargetId.store(targetDimensionId, std::memory_order_release);
+        mDimensionTransitionPending.store(true, std::memory_order_release);
+        mBackend.beginDimensionTransitionStaging(targetDimensionId);
+    }
+}
+
+void RecordingEngine::abortDimensionTransitionStagingLocked(bool isClose) {
+    bool const hadPending =
+        mDimensionTransitionStaging.active() || mDimensionTransitionPending.load(std::memory_order_acquire);
+    if (mDimensionTransitionStaging.active()) {
+        if (isClose) {
+            mDimensionTransitionStaging.discardOnClose();
+        } else {
+            mDimensionTransitionStaging.cancelReturnToOrigin();
+        }
+    }
+    mDimensionTransitionPending.store(false, std::memory_order_release);
+    mDimensionTransitionTargetId.store(0, std::memory_order_release);
+    if (hadPending) {
+        mBackend.abortDimensionTransitionStaging();
+    }
+}
+
+void RecordingEngine::advanceDimensionTransitionTimeoutLocked(int tickDelta) {
+    if (!mDimensionTransitionStaging.active()) {
+        return;
+    }
+    int32_t const targetDim = mDimensionTransitionStaging.targetDimensionId();
+    if (mDimensionTransitionStaging.advanceTickAndCheckTimeout(std::clamp(tickDelta, 1, 20))) {
+        ports::logWarn(
+            "RecordingEngine: dimension transition staging to dimension {} timed out; discarding staged packets",
+            targetDim
+        );
+        mDimensionTransitionPending.store(false, std::memory_order_release);
+        mDimensionTransitionTargetId.store(0, std::memory_order_release);
+        mBackend.abortDimensionTransitionStaging();
+    }
+}
+
 void RecordingEngine::endTickLocked(bool close, int tickDelta) {
     if (mArchiveWriter) {
         if (auto const writerErr = mArchiveWriter->error()) {
@@ -992,6 +1079,9 @@ void RecordingEngine::endTickLocked(bool close, int tickDelta) {
 
     if (close && !mHasOpenChunk.load(std::memory_order_acquire) && mPendingDimensionSnapshot
         && !mMetadata.chunks.empty()) {
+        if (mDimensionTransitionStaging.active()) {
+            abortDimensionTransitionStagingLocked(true);
+        }
         return;
     }
 
@@ -1001,7 +1091,24 @@ void RecordingEngine::endTickLocked(bool close, int tickDelta) {
         currentDim = mBackend.currentDimension();
         if (!currentDim.valid) {
             discardLocalViewFrames();
-            if (!close && mDimensionTransitionPending.load(std::memory_order_acquire)) {
+            if (close) {
+                if (mDimensionTransitionStaging.active()) {
+                    abortDimensionTransitionStagingLocked(true);
+                }
+                if (mHasOpenChunk.load(std::memory_order_acquire)) {
+                    if (!flushBackendDeltaLocked(true) || !flushMemorySoundsLocked() || !flushModDataLocked()
+                        || !writeTickBoundaryLocked() || !finishCurrentChunkLocked(true)) {
+                        return;
+                    }
+                    return;
+                }
+                failRecordingLocked("The local player is unavailable while recording");
+                return;
+            }
+            if (mDimensionTransitionStaging.active()) {
+                advanceDimensionTransitionTimeoutLocked(tickDelta);
+            }
+            if (mDimensionTransitionPending.load(std::memory_order_acquire)) {
                 if (mHasOpenChunk.load(std::memory_order_acquire)
                     && (!flushBackendDeltaLocked(true) || !flushMemorySoundsLocked() || !flushModDataLocked()
                         || !writeTickBoundaryLocked())) {
@@ -1009,14 +1116,7 @@ void RecordingEngine::endTickLocked(bool close, int tickDelta) {
                 }
                 return;
             }
-            if (close && mHasOpenChunk.load(std::memory_order_acquire)) {
-                if (!flushBackendDeltaLocked(true) || !flushMemorySoundsLocked() || !flushModDataLocked()
-                    || !writeTickBoundaryLocked() || !finishCurrentChunkLocked(true)) {
-                    return;
-                }
-                return;
-            }
-            if (!close && mPendingDimensionSnapshot) {
+            if (mPendingDimensionSnapshot) {
                 return;
             }
             failRecordingLocked("The local player is unavailable while recording");
@@ -1086,100 +1186,153 @@ void RecordingEngine::endTickLocked(bool close, int tickDelta) {
         }
 
         if (close) {
+            abortDimensionTransitionStagingLocked(true);
             return;
         }
 
+        auto staged = mDimensionTransitionStaging.commit(currentDimensionId);
         mBackend.commitDimensionTransition(currentDimensionId);
         mBackend.onDimensionChanged(previousDimension, currentDimensionId);
 
-        if (!newObservedPackets.empty()) {
-            newObservedPackets.insert(
-                newObservedPackets.end(),
+        if (!staged.empty() || !newObservedPackets.empty()) {
+            std::vector<core::format::SerializedPacket> combined;
+            combined.reserve(staged.size() + newObservedPackets.size() + mPendingObservedPackets.size());
+            combined
+                .insert(combined.end(), std::make_move_iterator(staged.begin()), std::make_move_iterator(staged.end()));
+            combined.insert(
+                combined.end(),
+                std::make_move_iterator(newObservedPackets.begin()),
+                std::make_move_iterator(newObservedPackets.end())
+            );
+            combined.insert(
+                combined.end(),
                 std::make_move_iterator(mPendingObservedPackets.begin()),
                 std::make_move_iterator(mPendingObservedPackets.end())
             );
-            mPendingObservedPackets = std::move(newObservedPackets);
+            mPendingObservedPackets = std::move(combined);
         }
 
-        mRecordingDimension = currentDimensionId;
+        mPendingCatchupTicks = 0;
+        mRecordingDimension  = currentDimensionId;
         mNeedsInitialSnapshot.store(true, std::memory_order_release);
         mPendingDimensionSnapshot = true;
 
-        bool const reachedRequestedDimension =
-            !mDimensionTransitionPending.load(std::memory_order_acquire)
+        bool const shouldClearPending =
+            !mDimensionTransitionStaging.active() || !mDimensionTransitionPending.load(std::memory_order_acquire)
             || currentDimensionId == mDimensionTransitionTargetId.load(std::memory_order_acquire);
-        if (reachedRequestedDimension) {
+        if (shouldClearPending) {
             mDimensionTransitionPending.store(false, std::memory_order_release);
             mDimensionTransitionTargetId.store(0, std::memory_order_release);
         }
         return;
     }
 
-    bool const rotationDue = !close && !mNeedsInitialSnapshot.load(std::memory_order_acquire)
-                          && mHasOpenChunk.load(std::memory_order_acquire)
-                          && (mTicksInCurrentChunk + 1 >= mChunkDurationTicks.load(std::memory_order_acquire));
-
-    if (rotationDue && !mRotationInProgress) {
-        std::string launchErr;
-        if (mBackend.beginRotationSnapshot(&launchErr)) {
-            mRotationInProgress = true;
-        } else if (!launchErr.empty()) {
-            ports::logError("RecordingEngine: replay snapshot launch failed: {}", launchErr);
-            failRecordingLocked(launchErr);
-            return;
-        }
-    } else if (rotationDue && mRotationInProgress) {
-        ports::RecordingSnapshotBundle rotationBundle;
-        std::string                    stepErr;
-        auto const                     status = mBackend.stepRotationSnapshot(rotationBundle, false, &stepErr);
-        if (status == ports::RecordingSnapshotStatus::Failed) {
-            mRotationInProgress = false;
-            std::string const reason =
-                stepErr.empty() ? "Unable to prepare the replay chunk snapshot" : std::move(stepErr);
-            ports::logError("RecordingEngine: replay snapshot capture failed: {}", reason);
-            failRecordingLocked(reason);
-            return;
-        }
-        if (status == ports::RecordingSnapshotStatus::Ready) {
-            mRotationInProgress = false;
-            if (!flushBackendDeltaLocked(false) || !flushMemorySoundsLocked() || !flushModDataLocked()
-                || !writeLocalViewSamplesLocked() || !writeTickBoundaryLocked() || !finishCurrentChunkLocked(false)
-                || !writeSnapshotBundleLocked(rotationBundle)) {
-                return;
-            }
-            commitChunkSnapshotLocked(rotationBundle.dimensionId);
-            return;
-        }
+    if (close && mDimensionTransitionStaging.active()) {
+        abortDimensionTransitionStagingLocked(true);
+    } else if (!close && mDimensionTransitionStaging.active()) {
+        advanceDimensionTransitionTimeoutLocked(tickDelta);
     }
 
-    if (!writeInitialSnapshotIfNeededLocked() || !flushBackendDeltaLocked(false) || !flushMemorySoundsLocked()
-        || !flushModDataLocked() || !writeLocalViewSamplesLocked() || !writeTickBoundaryLocked()) {
-        return;
-    }
+    advanceLogicalTicksLocked(close, tickDelta);
+}
 
+void RecordingEngine::advanceLogicalTicksLocked(bool close, int tickDelta) {
     if (close) {
-        if (!finishCurrentChunkLocked(true)) {
+        mPendingCatchupTicks = 0;
+        if (!writeInitialSnapshotIfNeededLocked() || !flushBackendDeltaLocked(false) || !flushMemorySoundsLocked()
+            || !flushModDataLocked() || !writeLocalViewSamplesLocked() || !writeTickBoundaryLocked()
+            || !finishCurrentChunkLocked(true)) {
             return;
         }
         return;
     }
 
-    if (tickDelta <= 1) {
-        return;
-    }
+    int const totalTicks = std::min(kMaxPendingCatchupTicks, mPendingCatchupTicks + std::clamp(tickDelta, 1, 20));
+    mPendingCatchupTicks = 0;
 
-    int const extraTicks = std::clamp(tickDelta, 1, 20) - 1;
-    for (int i = 0; i < extraTicks; ++i) {
-        if (mTicksInCurrentChunk >= mChunkDurationTicks.load(std::memory_order_acquire)
-            && mBackend.beginRotationSnapshot(nullptr)) {
-            ports::RecordingSnapshotBundle rotationBundle;
-            std::string                    stepErr;
-            auto const                     status = mBackend.stepRotationSnapshot(rotationBundle, true, &stepErr);
-            if (status == ports::RecordingSnapshotStatus::Ready) {
-                if (!finishCurrentChunkLocked(false) || !writeSnapshotBundleLocked(rotationBundle)) {
+    for (int idx = 0; idx < totalTicks; ++idx) {
+        auto const initStatus = tryWriteInitialSnapshotLocked();
+        if (initStatus == ports::RecordingSnapshotStatus::Failed) {
+            return;
+        }
+        if (initStatus != ports::RecordingSnapshotStatus::Ready) {
+            break;
+        }
+
+        bool const isFirst     = (idx == 0);
+        bool const rotationDue = mHasOpenChunk.load(std::memory_order_acquire)
+                              && (mTicksInCurrentChunk + 1 >= mChunkDurationTicks.load(std::memory_order_acquire));
+
+        if (rotationDue) {
+            if (!mRotationInProgress) {
+                std::string launchErr;
+                if (mBackend.beginRotationSnapshot(&launchErr)) {
+                    mRotationInProgress = true;
+                } else if (!launchErr.empty()) {
+                    ports::logError("RecordingEngine: replay snapshot launch failed: {}", launchErr);
+                    failRecordingLocked(launchErr);
                     return;
                 }
-                commitChunkSnapshotLocked(rotationBundle.dimensionId);
+            }
+
+            auto handleRotationNotReady = [&]() -> bool {
+                if (isFirst) {
+                    if (!flushBackendDeltaLocked(false) || !flushMemorySoundsLocked() || !flushModDataLocked()
+                        || !writeLocalViewSamplesLocked() || !writeTickBoundaryLocked()) {
+                        return false;
+                    }
+                    mPendingCatchupTicks = totalTicks - 1;
+                } else {
+                    mPendingCatchupTicks = totalTicks - idx;
+                }
+                return true;
+            };
+
+            if (mRotationInProgress) {
+                ports::RecordingSnapshotBundle rotationBundle;
+                std::string                    stepErr;
+                auto const                     status = mBackend.stepRotationSnapshot(rotationBundle, false, &stepErr);
+                if (status == ports::RecordingSnapshotStatus::Failed) {
+                    mRotationInProgress = false;
+                    std::string const reason =
+                        stepErr.empty() ? "Unable to prepare the replay chunk snapshot" : std::move(stepErr);
+                    ports::logError("RecordingEngine: replay snapshot capture failed: {}", reason);
+                    failRecordingLocked(reason);
+                    return;
+                }
+                if (status == ports::RecordingSnapshotStatus::Ready) {
+                    mRotationInProgress = false;
+                    if (isFirst) {
+                        ports::LivePose const* const pinnedPose =
+                            rotationBundle.sampledPose ? &*rotationBundle.sampledPose : nullptr;
+                        if (!flushBackendDeltaLocked(false, pinnedPose) || !flushMemorySoundsLocked()
+                            || !flushModDataLocked() || !writeLocalViewSamplesLocked()) {
+                            return;
+                        }
+                    }
+                    if (!writeTickBoundaryLocked() || !finishCurrentChunkLocked(false)
+                        || !writeSnapshotBundleLocked(rotationBundle)) {
+                        return;
+                    }
+                    commitChunkSnapshotLocked(rotationBundle);
+                    continue;
+                }
+                if (!handleRotationNotReady()) {
+                    return;
+                }
+                break;
+            }
+
+            if (!handleRotationNotReady()) {
+                return;
+            }
+            break;
+        }
+
+        if (isFirst) {
+            if (!flushBackendDeltaLocked(false) || !flushMemorySoundsLocked() || !flushModDataLocked()
+                || !writeLocalViewSamplesLocked()) {
+                return;
             }
         }
         if (!writeTickBoundaryLocked()) {
@@ -1188,9 +1341,9 @@ void RecordingEngine::endTickLocked(bool close, int tickDelta) {
     }
 }
 
-bool RecordingEngine::writeInitialSnapshotIfNeededLocked() {
+ports::RecordingSnapshotStatus RecordingEngine::tryWriteInitialSnapshotLocked() {
     if (!mNeedsInitialSnapshot.load(std::memory_order_acquire)) {
-        return true;
+        return ports::RecordingSnapshotStatus::Ready;
     }
 
     bool const                     finishNow = (mState.load(std::memory_order_acquire) == State::Closing);
@@ -1202,7 +1355,7 @@ bool RecordingEngine::writeInitialSnapshotIfNeededLocked() {
         if (!stepErr.empty()) {
             mSnapshotFailure = std::move(stepErr);
         }
-        return false;
+        return status;
     }
 
     if (status == ports::RecordingSnapshotStatus::Failed) {
@@ -1211,7 +1364,7 @@ bool RecordingEngine::writeInitialSnapshotIfNeededLocked() {
             mSnapshotFailure.empty() ? "Unable to prepare the initial replay chunk snapshot" : mSnapshotFailure;
         ports::logError("RecordingEngine: initial snapshot capture failed: {}", reason);
         failRecordingLocked(reason);
-        return false;
+        return ports::RecordingSnapshotStatus::Failed;
     }
 
     if (mPendingDimensionSnapshot) {
@@ -1220,10 +1373,14 @@ bool RecordingEngine::writeInitialSnapshotIfNeededLocked() {
     }
 
     if (!writeSnapshotBundleLocked(bundle)) {
-        return false;
+        return ports::RecordingSnapshotStatus::Failed;
     }
-    commitChunkSnapshotLocked(bundle.dimensionId);
-    return true;
+    commitChunkSnapshotLocked(bundle);
+    return ports::RecordingSnapshotStatus::Ready;
+}
+
+bool RecordingEngine::writeInitialSnapshotIfNeededLocked() {
+    return tryWriteInitialSnapshotLocked() == ports::RecordingSnapshotStatus::Ready;
 }
 
 bool RecordingEngine::writeSnapshotBundleLocked(ports::RecordingSnapshotBundle& bundle) {
@@ -1233,15 +1390,16 @@ bool RecordingEngine::writeSnapshotBundleLocked(ports::RecordingSnapshotBundle& 
     }
 
     core::format::PlaybackSnapshotContext context = bundle.context;
-    context.cameraOffsetX                         = finiteOrZero(context.cameraOffsetX);
-    context.cameraOffsetY                         = finiteOrZero(context.cameraOffsetY);
-    context.cameraOffsetZ                         = finiteOrZero(context.cameraOffsetZ);
-    context.fov                                   = finiteOrZero(context.fov);
-    context.viewX                                 = finiteOrZero(context.viewX);
-    context.viewY                                 = finiteOrZero(context.viewY);
-    context.viewZ                                 = finiteOrZero(context.viewZ);
-    context.viewYaw                               = finiteOrZero(context.viewYaw);
-    context.viewPitch                             = finiteOrZero(context.viewPitch);
+    context.degradedDimensionRange = bundle.context.degradedDimensionRange || bundle.degradedDimensionRange;
+    context.cameraOffsetX          = finiteOrZero(context.cameraOffsetX);
+    context.cameraOffsetY          = finiteOrZero(context.cameraOffsetY);
+    context.cameraOffsetZ          = finiteOrZero(context.cameraOffsetZ);
+    context.fov                    = finiteOrZero(context.fov);
+    context.viewX                  = finiteOrZero(context.viewX);
+    context.viewY                  = finiteOrZero(context.viewY);
+    context.viewZ                  = finiteOrZero(context.viewZ);
+    context.viewYaw                = finiteOrZero(context.viewYaw);
+    context.viewPitch              = finiteOrZero(context.viewPitch);
 
     if (!mArchiveWriter->submit([context](core::format::PlaybackChunkWriter& writer) {
             writer.startSnapshot();
@@ -1332,17 +1490,18 @@ bool RecordingEngine::writeSnapshotBundleLocked(ports::RecordingSnapshotBundle& 
     return true;
 }
 
-void RecordingEngine::commitChunkSnapshotLocked(int32_t dimensionId) {
+void RecordingEngine::commitChunkSnapshotLocked(ports::RecordingSnapshotBundle const& bundle) {
     mNeedsInitialSnapshot.store(false, std::memory_order_release);
     mHasOpenChunk.store(true, std::memory_order_release);
     mOpenChunkHasData = true;
     mSnapshotFailure.clear();
     if (!mRecordingDimension.has_value() && mBackend.currentDimension().valid) {
-        mRecordingDimension = dimensionId;
+        mRecordingDimension = bundle.dimensionId;
     }
+    mBackend.onChunkSnapshotCommitted(bundle);
 }
 
-bool RecordingEngine::flushBackendDeltaLocked(bool packetsOnly) {
+bool RecordingEngine::flushBackendDeltaLocked(bool packetsOnly, ports::LivePose const* pinnedPose) {
     if (!mArchiveWriter) {
         failRecordingLocked("Replay saver is not initialized while writing tick delta");
         return false;
@@ -1357,7 +1516,7 @@ bool RecordingEngine::flushBackendDeltaLocked(bool packetsOnly) {
         mBackend.collectPendingPacketsDelta(delta);
     } else {
         mBackend.flushDeferredTerrainBeforeTick(delta.packets, delta.persistentChunks);
-        mBackend.collectTickStateDelta(delta);
+        mBackend.collectTickStateDelta(delta, pinnedPose);
     }
 
     if (!delta.failure.empty()) {
@@ -1593,6 +1752,7 @@ void RecordingEngine::failRecordingLocked(std::string_view reason) {
 }
 
 void RecordingEngine::abortRecordingLocked() {
+    abortDimensionTransitionStagingLocked(true);
     mBackend.cancelThumbnailCapture(mActiveSessionIdentity.sessionId);
     mBackend.onRecordingAborted();
     if (mArchiveWriter) {
@@ -1628,6 +1788,7 @@ void RecordingEngine::resetActiveRecordingStateLocked() {
     mSnapshotFailure.clear();
     mChunkIndex                    = 0;
     mTicksInCurrentChunk           = 0;
+    mPendingCatchupTicks           = 0;
     mOpenChunkHasData              = false;
     mCurrentChunkForcePlaySnapshot = false;
     mPendingDimensionSnapshot      = false;

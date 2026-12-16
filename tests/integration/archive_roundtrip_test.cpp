@@ -219,6 +219,18 @@ void recordSampleSessionArchive(
     std::filesystem::path const& replaysDir,
     std::filesystem::path&       outSavedPath
 ) {
+    if (!runtime.localIdentity.isValid()) {
+        runtime.localIdentity = ports::LocalIdentitySnapshot{
+            .worldSessionId = runtime.sessionId,
+            .uniqueId       = -1001,
+            .runtimeId      = 1001ULL,
+            .uuid           = std::array<
+                          uint8_t,
+                          16>{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x47, 0x08, 0x89, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10},
+            .name            = "Recorder",
+            .playerAvailable = true,
+        };
+    }
     GameRuntimeRecordingBackend recBackend(runtime);
     RecordingEngine             recorder(recBackend, replaysDir);
     recorder.attachPacketObserver();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/recording/DeferredSensitivePacketQueue.h"
 #include "playback/core/recording/EntityMovementTracker.h"
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/core/recording/TerrainPacketFilter.h"
@@ -11,6 +12,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -62,9 +64,10 @@ public:
         std::string&            payload,
         std::optional<uint32_t> serializationMode = std::nullopt
     ) override;
-    [[nodiscard]] TerrainFilterStats terrainStats() const noexcept;
-    void                             clearPassiveCache() override;
-    [[nodiscard]] bool               hasPassiveCacheData() const noexcept override;
+    [[nodiscard]] TerrainFilterStats   terrainStats() const noexcept;
+    [[nodiscard]] SensitivePacketStats sensitivePacketStats() const noexcept;
+    void                               clearPassiveCache() override;
+    [[nodiscard]] bool                 hasPassiveCacheData() const noexcept override;
 
     [[nodiscard]] bool hasThumbnailProvider() const noexcept override;
     void               requestThumbnailCapture() override;
@@ -92,15 +95,33 @@ public:
     [[nodiscard]] ports::RecordingSnapshotStatus
     stepRotationSnapshot(ports::RecordingSnapshotBundle& out, bool finalPass, std::string* error) override;
 
+    [[nodiscard]] bool isDimensionLoading() const override;
     [[nodiscard]] std::optional<int32_t>
          extractPacketDimension(uint16_t packetId, std::string_view payload) const override;
+    void beginDimensionTransitionStaging(int32_t targetDimensionId) override;
+    void abortDimensionTransitionStaging() override;
     void commitDimensionTransition(int32_t newDimensionId) override;
     void onDimensionChanged(int32_t oldDimensionId, int32_t newDimensionId) override;
 
+    void flushDeferredTerrainBeforeTick(
+        std::vector<core::format::SerializedPacket>& packets,
+        std::vector<std::string>&                    persistentChunks
+    ) override;
     void collectTickStateDelta(ports::RecordingTickDelta& out) override;
+    void collectTickStateDelta(ports::RecordingTickDelta& out, ports::LivePose const* pinnedPose) override;
     void clearTickStateCaches() override;
+    void onChunkSnapshotCommitted(ports::RecordingSnapshotBundle const& bundle) override;
 
 private:
+    static constexpr std::size_t kMaxStagedPassiveChunks = 4096u;
+
+    struct BuiltSnapshotSeed {
+        core::format::PlaybackSnapshotContext context{};
+        ports::MinimalAddPlayerSpec           localPlayerSpec{};
+        std::string                           localPlayerPayload;
+        bool                                  pendingLocalPlayerPoseRefresh{false};
+    };
+
     struct EmittedCameraState {
         float offsetX{};
         float offsetY{};
@@ -119,14 +140,26 @@ private:
         return mActiveSessionIdentity.localPlayerTargetUuid;
     }
 
-    [[nodiscard]] std::optional<int32_t>      readLiveDimensionId() const noexcept;
     void                                      refreshPassiveCacheNonEmptyLocked();
     void                                      syncWorldSessionLocked(uint64_t sessionId);
     void                                      resetLocalSourceLocked();
     [[nodiscard]] ports::LocalPlayerRemapSpec buildLocalPlayerRemapSpecLocked();
     void                                      refreshLocalSourceLocked();
-    void                                      seedLocalPlayerLocked(ports::LivePose const& livePose);
-    void                                      fillSnapshotBundleLocked(ports::RecordingSnapshotBundle& out);
+    [[nodiscard]] BuiltSnapshotSeed           buildSnapshotSeedLocked(
+                  int32_t                                   dimensionId,
+                  ports::DimensionTransitionSnapshot const* runtimeDim,
+                  ports::LivePose const&                    pose
+              );
+    void seedLocalPlayerLocked(
+        ports::LivePose const&                    livePose,
+        ports::DimensionTransitionSnapshot const* runtimeDim = nullptr
+    );
+    void fillSnapshotBundleLocked(
+        ports::RecordingSnapshotBundle&              out,
+        core::format::PlaybackSnapshotContext const& context,
+        std::string const&                           localPlayerPayload,
+        std::optional<ports::LivePose> const&        sampledPose
+    );
 
     ports::IGameRuntime&                     mRuntime;
     mutable std::mutex                       mMutex;
@@ -137,9 +170,15 @@ private:
     ThumbnailRequestFn                       mThumbnailRequestFn;
     std::function<bool()>                    mReplayModeFn;
 
-    PassiveWorldCache  mPassiveCache;
-    TerrainFilterStats mTerrainStats{};
-    std::atomic<bool>  mPassiveCacheNonEmpty{false};
+    PassiveWorldCache            mPassiveCache;
+    TerrainFilterStats           mTerrainStats{};
+    DeferredSensitivePacketQueue mDeferredSensitivePackets;
+    uint64_t                     mSnapshotDroppedUnresolved{0};
+    uint64_t                     mSnapshotDroppedFailed{0};
+    std::atomic<bool>            mPassiveCacheNonEmpty{false};
+
+    std::optional<int32_t>                      mStagedDimensionId;
+    std::vector<core::format::SerializedPacket> mStagedPassiveChunks;
 
     EntityMovementTracker                  mEntityMovements;
     uint64_t                               mLocalSourceWorldSessionId{0};

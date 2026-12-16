@@ -4,6 +4,7 @@
 #include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
+#include "playback/core/recording/DimensionTransitionStaging.h"
 #include "playback/core/recording/LocalViewTracker.h"
 #include "playback/core/recording/MemorySoundRecorder.h"
 #include "playback/core/recording/ModDataRecorder.h"
@@ -37,6 +38,7 @@ public:
     static constexpr int RECORD_CHUNK_TICKS      = 20 * 60 * 5;
     static constexpr int THUMBNAIL_CAPTURE_TICKS = 20;
     static constexpr int THUMBNAIL_SETTLE_TICKS  = 10;
+    static constexpr int kMaxPendingCatchupTicks = 200;
 
     explicit RecordingEngine(ports::IRecordingBackend& backend, std::filesystem::path replaysDirOverride = {});
     explicit RecordingEngine(
@@ -53,6 +55,7 @@ public:
     void setTargetUuidGenerator(TargetUuidGeneratorFn fn);
     void setReplaysDirectory(std::filesystem::path dir);
     void setChunkDurationTicks(int ticks) noexcept;
+    void setDimensionTransitionTimeoutTicks(int ticks) noexcept;
 
     void attachPacketObserver();
     void detachPacketObserver();
@@ -118,6 +121,8 @@ public:
     [[nodiscard]] std::filesystem::path           lastSavedPath() const;
     [[nodiscard]] ports::RecordingSessionIdentity activeSessionIdentity() const;
     [[nodiscard]] ports::RecordingExportStatus    exportStatus() const;
+    [[nodiscard]] DimensionTransitionStagingStats dimensionTransitionStats() const;
+    [[nodiscard]] int                             pendingCatchupTicks() const noexcept;
 
 private:
     enum class State : uint8_t { Idle, Recording, Paused, Closing };
@@ -134,11 +139,16 @@ private:
                      );
     bool savePendingRecordingImpl(std::string_view customName, std::filesystem::path* outSavedPath, std::string* error);
 
-    void endTickLocked(bool close, int tickDelta = 1);
-    bool writeInitialSnapshotIfNeededLocked();
-    bool writeSnapshotBundleLocked(ports::RecordingSnapshotBundle& bundle);
-    void commitChunkSnapshotLocked(int32_t dimensionId);
-    bool flushBackendDeltaLocked(bool packetsOnly);
+    void                           endTickLocked(bool close, int tickDelta = 1);
+    void                           advanceLogicalTicksLocked(bool close, int tickDelta);
+    void                           beginDimensionTransitionStagingLocked(int32_t targetDimensionId);
+    void                           abortDimensionTransitionStagingLocked(bool isClose);
+    void                           advanceDimensionTransitionTimeoutLocked(int tickDelta);
+    ports::RecordingSnapshotStatus tryWriteInitialSnapshotLocked();
+    bool                           writeInitialSnapshotIfNeededLocked();
+    bool                           writeSnapshotBundleLocked(ports::RecordingSnapshotBundle& bundle);
+    void                           commitChunkSnapshotLocked(ports::RecordingSnapshotBundle const& bundle);
+    bool flushBackendDeltaLocked(bool packetsOnly, ports::LivePose const* pinnedPose = nullptr);
     bool flushMemorySoundsLocked();
     void clearMemorySounds();
     bool flushModDataLocked();
@@ -200,12 +210,14 @@ private:
     std::atomic<int>       mChunkDurationTicks{RECORD_CHUNK_TICKS};
     int                    mChunkIndex{0};
     int                    mTicksInCurrentChunk{0};
+    int                    mPendingCatchupTicks{0};
     bool                   mOpenChunkHasData{false};
     bool                   mCurrentChunkForcePlaySnapshot{false};
     bool                   mPendingDimensionSnapshot{false};
     bool                   mRotationInProgress{false};
     std::optional<int32_t> mRecordingDimension;
 
+    DimensionTransitionStaging                  mDimensionTransitionStaging;
     std::vector<core::format::SerializedPacket> mPendingObservedPackets;
     std::unordered_map<int32_t, uint64_t>       mRecordedGamePacketCounts;
 

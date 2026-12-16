@@ -468,6 +468,42 @@ TEST(PlaybackChunkCodecTest, RoundTripsBackfilledSnapshotAndActionLengths) {
     EXPECT_EQ(events.localPlayers.front(), "abc");
 }
 
+TEST(PlaybackChunkCodecTest, DegradedDimensionRangeExtendsLegacyContextOnlyWhenTrue) {
+    PlaybackSnapshotContext context{};
+    context.dimensionId        = 7;
+    context.dimensionMinHeight = -64;
+    context.dimensionMaxHeight = 320;
+    context.dimensionName      = "custom";
+
+    // Version 1, dimension 7, bounds [-64, 320], 14 zero floats, hasView=false, then the name.
+    std::string const legacy = std::string("\x02\x0e\x7f\x80\x05", 5) + std::string(57, '\0') + '\x06' + "custom";
+    for (bool degraded : {false, true}) {
+        context.degradedDimensionRange = degraded;
+        ByteBuffer encoded;
+        writeSnapshotContext(encoded, context);
+        auto const expected = degraded ? legacy + '\x01' : legacy;
+        EXPECT_EQ(encoded.view(), expected);
+
+        ByteBuffer              input(encoded.view());
+        PlaybackSnapshotContext decoded;
+        decoded.degradedDimensionRange = !degraded;
+        ASSERT_TRUE(readSnapshotContext(input, decoded));
+        EXPECT_TRUE(decoded == context);
+
+        auto const          bytes = buildSampleChunkBytes(context);
+        PlaybackChunkReader reader;
+        ASSERT_TRUE(reader.open(bytes));
+        PlaybackSnapshotContext snapshot;
+        ASSERT_TRUE(reader.readSnapshotContextOnly(snapshot));
+        EXPECT_TRUE(snapshot == context);
+        RecordedChunkEvents events;
+        RecordingActionSink sink(events);
+        ASSERT_TRUE(reader.readSnapshot(sink));
+        ASSERT_EQ(events.contexts.size(), 1u);
+        EXPECT_TRUE(events.contexts.front() == context);
+    }
+}
+
 TEST(PlaybackChunkCodecTest, RoundTripsSnapshotContextAndPackets) {
     PlaybackSnapshotContext const expectedCtx = makeSampleChunkContext();
     std::string const             chunkBytes  = buildSampleChunkBytes(expectedCtx);

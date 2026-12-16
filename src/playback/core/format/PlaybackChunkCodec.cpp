@@ -55,8 +55,8 @@ bool scanRegionFrames(std::string_view regionBytes, core::action::ChunkActionTab
 }
 
 void backfillPayloadLength(ByteBuffer& buffer, uint64_t pos) {
-    uint32_t const value = detail::checkedChunkPayloadLength(pos + sizeof(uint32_t), buffer.getWritePointer());
-    uint8_t const bytes[4] = {
+    uint32_t const value    = detail::checkedChunkPayloadLength(pos + sizeof(uint32_t), buffer.getWritePointer());
+    uint8_t const  bytes[4] = {
         static_cast<uint8_t>(value & 0xFFu),
         static_cast<uint8_t>((value >> 8) & 0xFFu),
         static_cast<uint8_t>((value >> 16) & 0xFFu),
@@ -799,10 +799,14 @@ void writeSnapshotContext(ByteBuffer& out, PlaybackSnapshotContext const& contex
     out.writeFloat(context.viewYaw);
     out.writeFloat(context.viewPitch);
     out.writeString(context.dimensionName);
+    if (context.degradedDimensionRange) {
+        out.writeBool(true);
+    }
 }
 
 bool readSnapshotContext(ByteBuffer& in, PlaybackSnapshotContext& out, std::string* error) {
-    auto const versionRes = in.getVarInt();
+    out.degradedDimensionRange = false;
+    auto const versionRes      = in.getVarInt();
     if (!versionRes) {
         setError(error, versionRes.error());
         return false;
@@ -858,6 +862,14 @@ bool readSnapshotContext(ByteBuffer& in, PlaybackSnapshotContext& out, std::stri
     out.viewYaw            = viewYawRes.value();
     out.viewPitch          = viewPitRes.value();
     out.dimensionName      = std::move(dimNameRes.value());
+    if (in.mReadPointer != in.view().size()) {
+        auto const degradedRes = in.getBool();
+        if (!degradedRes) {
+            setError(error, degradedRes.error());
+            return false;
+        }
+        out.degradedDimensionRange = degradedRes.value();
+    }
     return true;
 }
 

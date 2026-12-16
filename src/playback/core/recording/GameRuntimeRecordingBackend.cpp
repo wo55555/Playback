@@ -3,12 +3,13 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
-#include "playback/core/recording/LocalPlayerRemap.h"
+#include "playback/core/recording/RecordingSnapshotReadiness.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
 
 #include <cmath>
+#include <cstddef>
 #include <fstream>
 #include <span>
 #include <system_error>
@@ -58,35 +59,6 @@ bool conflicts(ports::LocalPlayerRemapSpec const& spec, ports::LocalIdentitySnap
 isPoseInsideDimensionHeight(float x, float y, float z, int32_t minHeight, int32_t maxHeight) noexcept {
     return std::isfinite(x) && std::isfinite(y) && std::isfinite(z) && y >= static_cast<float>(minHeight)
         && y <= static_cast<float>(maxHeight);
-}
-
-[[nodiscard]] ports::RecordingDimensionInfo dimensionInfoForId(int32_t dimensionId) {
-    switch (dimensionId) {
-    case 1:
-        return ports::RecordingDimensionInfo{
-            .dimensionId = 1,
-            .minHeight   = 0,
-            .maxHeight   = 128,
-            .name        = "Nether",
-            .valid       = true,
-        };
-    case 2:
-        return ports::RecordingDimensionInfo{
-            .dimensionId = 2,
-            .minHeight   = 0,
-            .maxHeight   = 256,
-            .name        = "TheEnd",
-            .valid       = true,
-        };
-    default:
-        return ports::RecordingDimensionInfo{
-            .dimensionId = dimensionId,
-            .minHeight   = -64,
-            .maxHeight   = 320,
-            .name        = "Overworld",
-            .valid       = true,
-        };
-    }
 }
 
 void logRejectedSeedPose(bool& logged, char const* source, float y) {
@@ -155,24 +127,17 @@ bool GameRuntimeRecordingBackend::isReplayMode() const noexcept {
 
 bool GameRuntimeRecordingBackend::isInWorld() const noexcept { return mRuntime.isInWorld() || mRuntime.isInServer(); }
 
-std::optional<int32_t> GameRuntimeRecordingBackend::readLiveDimensionId() const noexcept {
-    int32_t const dimId = mRuntime.dimensionRuntime().readDimensionTransitionSnapshot().localDimensionId;
-    if (dimId < 0) {
-        return std::nullopt;
-    }
-    return dimId;
-}
-
 ports::RecordingDimensionInfo GameRuntimeRecordingBackend::currentDimension() const {
-    if (auto const liveDimensionId = readLiveDimensionId(); liveDimensionId.has_value()) {
-        return dimensionInfoForId(*liveDimensionId);
+    auto const dimSnap = mRuntime.dimensionRuntime().readDimensionTransitionSnapshot();
+    if (dimSnap.localDimensionId >= 0) {
+        return resolveRecordingDimensionInfo(dimSnap.localDimensionId, &dimSnap);
     }
     int32_t trackedDimensionId = 0;
     {
         std::lock_guard lock(mMutex);
         trackedDimensionId = mCurrentDimensionId;
     }
-    return dimensionInfoForId(trackedDimensionId);
+    return resolveRecordingDimensionInfo(trackedDimensionId, nullptr);
 }
 
 int64_t GameRuntimeRecordingBackend::currentLocalPlayerRuntimeId() const {
@@ -214,6 +179,9 @@ void GameRuntimeRecordingBackend::syncWorldSessionLocked(uint64_t sessionId) {
     mPassiveCache.onWorldSessionChanged(sessionId);
     if (mLocalSourceWorldSessionId && mLocalSourceWorldSessionId != sessionId) {
         resetLocalSourceLocked();
+        mDeferredSensitivePackets.dropAllUnresolved();
+        mStagedDimensionId.reset();
+        mStagedPassiveChunks.clear();
         mLastValidPose   = {};
         mLocalPlayerSpec = {};
         mLocalPlayerPayload.clear();
@@ -260,6 +228,14 @@ void GameRuntimeRecordingBackend::onIdleObservedPacket(
 TerrainFilterStats GameRuntimeRecordingBackend::terrainStats() const noexcept {
     std::lock_guard lock(mMutex);
     return mTerrainStats;
+}
+
+SensitivePacketStats GameRuntimeRecordingBackend::sensitivePacketStats() const noexcept {
+    std::lock_guard lock(mMutex);
+    auto            stats         = mDeferredSensitivePackets.stats();
+    stats.droppedUnresolvedCount += mSnapshotDroppedUnresolved;
+    stats.droppedFailedCount     += mSnapshotDroppedFailed;
+    return stats;
 }
 
 bool GameRuntimeRecordingBackend::filterObservedPacket(
@@ -317,7 +293,15 @@ bool GameRuntimeRecordingBackend::filterObservedPacket(
     }
     if (semantics.startsConfigurationEpoch || packetId == core::protocol::PacketIds::StartGame)
         resetLocalSourceLocked();
-    if (isConfig || isChunk || isSnapshotGame) {
+    bool const isStagedTargetChunk = isChunk && mStagedDimensionId.has_value() && ([&]() {
+                                         auto const pktDim = extractPacketDimension(packetId, payload);
+                                         return !pktDim.has_value() || *pktDim == *mStagedDimensionId;
+                                     })();
+    if (isStagedTargetChunk) {
+        if (mStagedPassiveChunks.size() < kMaxStagedPassiveChunks) {
+            mStagedPassiveChunks.push_back({packetId, payload});
+        }
+    } else if (isConfig || isChunk || isSnapshotGame) {
         mPassiveCache.observePacket(packetId, payload, serializationMode);
         refreshPassiveCacheNonEmptyLocked();
     }
@@ -329,26 +313,34 @@ bool GameRuntimeRecordingBackend::filterObservedPacket(
         return false;
     }
 
-    auto const spec = buildLocalPlayerRemapSpecLocked();
-    if (canRemapLocalPlayerPacket(packetId, spec)) {
-        auto remap = ports::packetCodec().remapLocalPlayerPacket(packetId, payload, spec, serializationMode);
-        if (remap.remapped()) {
-            payload = std::move(remap.payload);
-        } else if (remap.failed()) {
-            // Reject packets that failed remapping instead of recording unredacted data.
-            ports::platformHost().log(
-                ports::LogLevel::Warn,
-                "Dropping packet during recording because local player remap failed"
-            );
-            return false;
+    auto const             spec      = buildLocalPlayerRemapSpecLocked();
+    std::optional<int32_t> stagedDim = mStagedDimensionId;
+    if (stagedDim) {
+        if (auto const packetDim = extractPacketDimension(packetId, payload); packetDim && *packetDim != *stagedDim) {
+            stagedDim.reset();
         }
     }
-    return true;
+    switch (mDeferredSensitivePackets
+                .processIncoming(packetId, payload, serializationMode, spec, ports::packetCodec(), stagedDim)) {
+    case SensitivePacketDecision::PassThrough:
+    case SensitivePacketDecision::Remapped:
+        return true;
+    case SensitivePacketDecision::Deferred:
+        return false;
+    case SensitivePacketDecision::Drop:
+        ports::platformHost().log(
+            ports::LogLevel::Warn,
+            "Dropping packet during recording because local player remap failed or deferred queue overflowed"
+        );
+        return false;
+    }
+    return false;
 }
 
 void GameRuntimeRecordingBackend::clearPassiveCache() {
     std::lock_guard lock(mMutex);
     mPassiveCache.clear();
+    mStagedPassiveChunks.clear();
     resetLocalSourceLocked();
     mLocalSourceWorldSessionId = 0;
     mLastValidPose             = {};
@@ -516,7 +508,11 @@ ports::LocalPlayerRemapSpec GameRuntimeRecordingBackend::buildLocalPlayerRemapSp
     return spec;
 }
 
-void GameRuntimeRecordingBackend::seedLocalPlayerLocked(ports::LivePose const& livePose) {
+GameRuntimeRecordingBackend::BuiltSnapshotSeed GameRuntimeRecordingBackend::buildSnapshotSeedLocked(
+    int32_t                                   dimensionId,
+    ports::DimensionTransitionSnapshot const* runtimeDim,
+    ports::LivePose const&                    pose
+) {
     refreshLocalSourceLocked();
     auto const& startGame = mPassiveCache.startGameIdentity();
 
@@ -528,13 +524,11 @@ void GameRuntimeRecordingBackend::seedLocalPlayerLocked(ports::LivePose const& l
     float posePitch      = 0.0f;
     float poseFov        = 70.0f;
 
-    auto const    dimInfo            = dimensionInfoForId(mCurrentDimensionId);
+    auto const    dimInfo            = resolveRecordingDimensionInfo(dimensionId, runtimeDim);
     int32_t const dimensionMinHeight = dimInfo.minHeight;
     int32_t const dimensionMaxHeight = dimInfo.maxHeight;
 
-    mergePose(mLastValidPose, livePose);
-    auto const& pose = mLastValidPose;
-    bool const  usablePosition =
+    bool const usablePosition =
         pose.positionValid()
         && isPoseInsideDimensionHeight(pose.x, pose.y, pose.z, dimensionMinHeight, dimensionMaxHeight);
     if (usablePosition) {
@@ -567,39 +561,53 @@ void GameRuntimeRecordingBackend::seedLocalPlayerLocked(ports::LivePose const& l
     if (pose.fovValid()) poseFov = pose.fov;
     hasInitialPose = usablePosition && pose.rotationValid();
 
-    mLatestSnapshotContext                    = core::format::PlaybackSnapshotContext{};
-    mLatestSnapshotContext.dimensionId        = dimInfo.dimensionId;
-    mLatestSnapshotContext.dimensionMinHeight = dimInfo.minHeight;
-    mLatestSnapshotContext.dimensionMaxHeight = dimInfo.maxHeight;
-    mLatestSnapshotContext.dimensionName      = dimInfo.name;
-    mLatestSnapshotContext.x                  = poseX;
-    mLatestSnapshotContext.y                  = poseY;
-    mLatestSnapshotContext.z                  = poseZ;
-    mLatestSnapshotContext.yaw                = poseYaw;
-    mLatestSnapshotContext.pitch              = posePitch;
-    mLatestSnapshotContext.fov                = poseFov;
-    mLatestSnapshotContext.hasView            = hasInitialPose;
-    mLatestSnapshotContext.viewX              = poseX;
-    mLatestSnapshotContext.viewY              = poseY;
-    mLatestSnapshotContext.viewZ              = poseZ;
-    mLatestSnapshotContext.viewYaw            = poseYaw;
-    mLatestSnapshotContext.viewPitch          = posePitch;
+    BuiltSnapshotSeed result;
+    result.context.dimensionId            = dimInfo.dimensionId;
+    result.context.dimensionMinHeight     = dimInfo.minHeight;
+    result.context.dimensionMaxHeight     = dimInfo.maxHeight;
+    result.context.dimensionName          = dimInfo.name;
+    result.context.degradedDimensionRange = dimInfo.degradedDimensionRange;
+    result.context.x                      = poseX;
+    result.context.y                      = poseY;
+    result.context.z                      = poseZ;
+    result.context.yaw                    = poseYaw;
+    result.context.pitch                  = posePitch;
+    result.context.fov                    = poseFov;
+    result.context.hasView                = hasInitialPose;
+    result.context.viewX                  = poseX;
+    result.context.viewY                  = poseY;
+    result.context.viewZ                  = poseZ;
+    result.context.viewYaw                = poseYaw;
+    result.context.viewPitch              = posePitch;
 
     ports::MinimalAddPlayerSpec spec;
-    spec.uuid                      = activeTargetUuidLocked();
-    spec.name                      = mLocalSourceName.empty() ? "Player" : mLocalSourceName;
-    spec.runtimeId                 = core::protocol::kRecordedPlayerRuntimeId;
-    spec.uniqueId                  = core::protocol::kRecordedPlayerUniqueId;
-    spec.x                         = poseX;
-    spec.y                         = poseY - core::camera::kPlayerEyeHeight;
-    spec.z                         = poseZ;
-    spec.pitch                     = posePitch;
-    spec.yaw                       = poseYaw;
-    spec.headYaw                   = poseYaw;
-    spec.gameType                  = !mHandshakeRejected && startGame ? startGame->gameType : 0;
-    mLocalPlayerSpec               = spec;
-    mPendingLocalPlayerPoseRefresh = !hasInitialPose;
-    mLocalPlayerPayload            = ports::packetCodec().encodeMinimalAddPlayer(spec);
+    spec.uuid                            = activeTargetUuidLocked();
+    spec.name                            = mLocalSourceName.empty() ? "Player" : mLocalSourceName;
+    spec.runtimeId                       = core::protocol::kRecordedPlayerRuntimeId;
+    spec.uniqueId                        = core::protocol::kRecordedPlayerUniqueId;
+    spec.x                               = poseX;
+    spec.y                               = poseY - core::camera::kPlayerEyeHeight;
+    spec.z                               = poseZ;
+    spec.pitch                           = posePitch;
+    spec.yaw                             = poseYaw;
+    spec.headYaw                         = poseYaw;
+    spec.gameType                        = !mHandshakeRejected && startGame ? startGame->gameType : 0;
+    result.localPlayerSpec               = spec;
+    result.pendingLocalPlayerPoseRefresh = !hasInitialPose;
+    result.localPlayerPayload            = ports::packetCodec().encodeMinimalAddPlayer(spec);
+    return result;
+}
+
+void GameRuntimeRecordingBackend::seedLocalPlayerLocked(
+    ports::LivePose const&                    livePose,
+    ports::DimensionTransitionSnapshot const* runtimeDim
+) {
+    mergePose(mLastValidPose, livePose);
+    auto seed                      = buildSnapshotSeedLocked(mCurrentDimensionId, runtimeDim, mLastValidPose);
+    mLatestSnapshotContext         = std::move(seed.context);
+    mLocalPlayerSpec               = seed.localPlayerSpec;
+    mPendingLocalPlayerPoseRefresh = seed.pendingLocalPlayerPoseRefresh;
+    mLocalPlayerPayload            = std::move(seed.localPlayerPayload);
 }
 
 void GameRuntimeRecordingBackend::onRecordingStarted(std::filesystem::path const& stagingDir) {
@@ -611,8 +619,8 @@ void GameRuntimeRecordingBackend::onRecordingStarted(
     ports::RecordingSessionIdentity const& session
 ) {
     (void)stagingDir;
-    auto const            liveDimensionId = readLiveDimensionId();
-    ports::LivePose const livePose        = mRuntime.readLivePose();
+    auto const            dimSnap  = mRuntime.dimensionRuntime().readDimensionTransitionSnapshot();
+    ports::LivePose const livePose = mRuntime.readLivePose();
     std::lock_guard       lock(mMutex);
     mActiveSessionIdentity = session;
     if (activeTargetUuidLocked() == std::array<uint8_t, 16>{}) {
@@ -620,11 +628,16 @@ void GameRuntimeRecordingBackend::onRecordingStarted(
     }
     syncWorldSessionLocked(mRuntime.worldSessionId());
     mTerrainStats = {};
-    if (liveDimensionId.has_value()) {
-        mCurrentDimensionId = *liveDimensionId;
+    mDeferredSensitivePackets.clearAndResetStats();
+    mSnapshotDroppedUnresolved = 0;
+    mSnapshotDroppedFailed     = 0;
+    mStagedDimensionId.reset();
+    mStagedPassiveChunks.clear();
+    if (dimSnap.localDimensionId >= 0) {
+        mCurrentDimensionId = dimSnap.localDimensionId;
     }
     mPassiveCache.setCurrentDimension(mCurrentDimensionId);
-    seedLocalPlayerLocked(livePose);
+    seedLocalPlayerLocked(livePose, dimSnap.localDimensionId == mCurrentDimensionId ? &dimSnap : nullptr);
     mEntityMovements.clear();
     mTicksSinceLastRecordedMove = 0;
     mHasEmittedCameraInChunk    = false;
@@ -632,26 +645,40 @@ void GameRuntimeRecordingBackend::onRecordingStarted(
 }
 
 void GameRuntimeRecordingBackend::onRecordingStopped() {
-    std::lock_guard lock(mMutex);
-    mActiveSessionIdentity = {0, core::protocol::kSyntheticRecordedPlayerUuid};
+    std::size_t dropped = 0;
+    {
+        std::lock_guard lock(mMutex);
+        dropped = mDeferredSensitivePackets.dropAllUnresolved();
+        mStagedDimensionId.reset();
+        mStagedPassiveChunks.clear();
+        mActiveSessionIdentity = {0, core::protocol::kSyntheticRecordedPlayerUuid};
+    }
+    if (dropped > 0) {
+        ports::logWarn("Dropped {} unresolved sensitive packet(s) when recording stopped", dropped);
+    }
 }
 
 void GameRuntimeRecordingBackend::onRecordingAborted() { onRecordingStopped(); }
 
-void GameRuntimeRecordingBackend::fillSnapshotBundleLocked(ports::RecordingSnapshotBundle& out) {
-    PassiveWorldSnapshot passiveSnap = mPassiveCache.collectSnapshot(
-        buildLocalPlayerRemapSpecLocked(),
-        mLatestSnapshotContext.dimensionId,
-        activeTargetUuidLocked()
-    );
-    out                      = ports::RecordingSnapshotBundle{};
-    out.context              = mLatestSnapshotContext;
-    out.configurationPackets = std::move(passiveSnap.configurationPackets);
-    out.levelChunkPackets    = std::move(passiveSnap.chunkPackets);
-    out.entityPackets        = std::move(passiveSnap.snapshotGamePackets);
-    out.localPlayerPayload   = mLocalPlayerPayload;
-    out.dimensionId          = mLatestSnapshotContext.dimensionId;
-    mHasEmittedCameraInChunk = false;
+void GameRuntimeRecordingBackend::fillSnapshotBundleLocked(
+    ports::RecordingSnapshotBundle&              out,
+    core::format::PlaybackSnapshotContext const& context,
+    std::string const&                           localPlayerPayload,
+    std::optional<ports::LivePose> const&        sampledPose
+) {
+    PassiveWorldSnapshot passiveSnap =
+        mPassiveCache.collectSnapshot(buildLocalPlayerRemapSpecLocked(), context.dimensionId, activeTargetUuidLocked());
+    mSnapshotDroppedUnresolved += passiveSnap.droppedUnresolvedSnapshotPackets;
+    mSnapshotDroppedFailed     += passiveSnap.droppedFailedSnapshotPackets;
+    out                         = ports::RecordingSnapshotBundle{};
+    out.context                 = context;
+    out.configurationPackets    = std::move(passiveSnap.configurationPackets);
+    out.levelChunkPackets       = std::move(passiveSnap.chunkPackets);
+    out.entityPackets           = std::move(passiveSnap.snapshotGamePackets);
+    out.localPlayerPayload      = localPlayerPayload;
+    out.dimensionId             = context.dimensionId;
+    out.degradedDimensionRange  = context.degradedDimensionRange;
+    out.sampledPose             = sampledPose;
 }
 
 ports::RecordingSnapshotStatus GameRuntimeRecordingBackend::stepInitialSnapshot(
@@ -661,25 +688,27 @@ ports::RecordingSnapshotStatus GameRuntimeRecordingBackend::stepInitialSnapshot(
     std::string*                    error
 ) {
     (void)finishNow;
-    (void)error;
-    if (pendingDimensionSnapshot) {
-        auto const            liveDimensionId = readLiveDimensionId();
-        ports::LivePose const livePose        = mRuntime.readLivePose();
-        std::lock_guard       lock(mMutex);
-        if (liveDimensionId.has_value()) {
-            mCurrentDimensionId = *liveDimensionId;
+    bool const inWorld   = isInWorld();
+    auto const dimSnap   = mRuntime.dimensionRuntime().readDimensionTransitionSnapshot();
+    auto const readiness = evaluateSnapshotReadiness(inWorld, dimSnap, pendingDimensionSnapshot);
+    if (readiness.status != ports::RecordingSnapshotStatus::Ready) {
+        if (error) {
+            *error = readiness.reason;
         }
-        mPassiveCache.setCurrentDimension(mCurrentDimensionId);
-        seedLocalPlayerLocked(livePose);
-        mEntityMovements.clear();
-        mTicksSinceLastRecordedMove = 0;
-        mHasEmittedCameraInChunk    = false;
-        mLastEmittedCamera          = {};
-        fillSnapshotBundleLocked(out);
-        return ports::RecordingSnapshotStatus::Ready;
+        return readiness.status;
     }
-    std::lock_guard lock(mMutex);
-    fillSnapshotBundleLocked(out);
+
+    ports::LivePose const livePose = mRuntime.readLivePose();
+    std::lock_guard       lock(mMutex);
+    syncWorldSessionLocked(mRuntime.worldSessionId());
+    mCurrentDimensionId = dimSnap.localDimensionId;
+    mPassiveCache.setCurrentDimension(mCurrentDimensionId);
+    seedLocalPlayerLocked(livePose, &dimSnap);
+    mEntityMovements.clear();
+    mTicksSinceLastRecordedMove = 0;
+    mHasEmittedCameraInChunk    = false;
+    mLastEmittedCamera          = {};
+    fillSnapshotBundleLocked(out, mLatestSnapshotContext, mLocalPlayerPayload, mLastValidPose);
     return ports::RecordingSnapshotStatus::Ready;
 }
 
@@ -694,12 +723,29 @@ ports::RecordingSnapshotStatus GameRuntimeRecordingBackend::stepRotationSnapshot
     std::string*                    error
 ) {
     (void)finalPass;
-    (void)error;
-    auto const      livePose = mRuntime.readLivePose();
-    std::lock_guard lock(mMutex);
-    seedLocalPlayerLocked(livePose);
-    fillSnapshotBundleLocked(out);
+    bool const inWorld   = isInWorld();
+    auto const dimSnap   = mRuntime.dimensionRuntime().readDimensionTransitionSnapshot();
+    auto const readiness = evaluateSnapshotReadiness(inWorld, dimSnap, false);
+    if (readiness.status != ports::RecordingSnapshotStatus::Ready) {
+        if (error) {
+            *error = readiness.reason;
+        }
+        return readiness.status;
+    }
+
+    ports::LivePose const livePose = mRuntime.readLivePose();
+    std::lock_guard       lock(mMutex);
+    syncWorldSessionLocked(mRuntime.worldSessionId());
+    ports::LivePose effectivePose = mLastValidPose;
+    mergePose(effectivePose, livePose);
+    auto const seed = buildSnapshotSeedLocked(dimSnap.localDimensionId, &dimSnap, effectivePose);
+    fillSnapshotBundleLocked(out, seed.context, seed.localPlayerPayload, effectivePose);
     return ports::RecordingSnapshotStatus::Ready;
+}
+
+bool GameRuntimeRecordingBackend::isDimensionLoading() const {
+    auto const dimSnap = mRuntime.dimensionRuntime().readDimensionTransitionSnapshot();
+    return dimSnap.loadingScreenVisible || dimSnap.waitingForAck;
 }
 
 std::optional<int32_t>
@@ -711,35 +757,84 @@ GameRuntimeRecordingBackend::extractPacketDimension(uint16_t packetId, std::stri
     return std::nullopt;
 }
 
-void GameRuntimeRecordingBackend::commitDimensionTransition(int32_t newDimensionId) {
-    auto const      dimInfo = dimensionInfoForId(newDimensionId);
+void GameRuntimeRecordingBackend::beginDimensionTransitionStaging(int32_t targetDimensionId) {
     std::lock_guard lock(mMutex);
+    if (mStagedDimensionId && *mStagedDimensionId != targetDimensionId) {
+        mDeferredSensitivePackets.discardStagedDimension(*mStagedDimensionId);
+        mStagedPassiveChunks.clear();
+    }
+    mStagedDimensionId = targetDimensionId;
+}
+
+void GameRuntimeRecordingBackend::abortDimensionTransitionStaging() {
+    std::lock_guard lock(mMutex);
+    mDeferredSensitivePackets.discardStagedDimension();
+    mStagedDimensionId.reset();
+    mStagedPassiveChunks.clear();
+}
+
+void GameRuntimeRecordingBackend::commitDimensionTransition(int32_t newDimensionId) {
+    auto const dimSnap = mRuntime.dimensionRuntime().readDimensionTransitionSnapshot();
+    auto const dimInfo =
+        resolveRecordingDimensionInfo(newDimensionId, dimSnap.localDimensionId == newDimensionId ? &dimSnap : nullptr);
+    std::lock_guard lock(mMutex);
+    mDeferredSensitivePackets.promoteStagedDimension(newDimensionId);
     mCurrentDimensionId = newDimensionId;
     mPassiveCache.setCurrentDimension(newDimensionId);
-    mLatestSnapshotContext.dimensionId        = dimInfo.dimensionId;
-    mLatestSnapshotContext.dimensionMinHeight = dimInfo.minHeight;
-    mLatestSnapshotContext.dimensionMaxHeight = dimInfo.maxHeight;
-    mLatestSnapshotContext.dimensionName      = dimInfo.name;
+    if (mStagedDimensionId && *mStagedDimensionId == newDimensionId) {
+        for (auto& pkt : mStagedPassiveChunks) {
+            mPassiveCache.observePacket(pkt.packetId, std::move(pkt.payload));
+        }
+        refreshPassiveCacheNonEmptyLocked();
+    }
+    mStagedPassiveChunks.clear();
+    mStagedDimensionId.reset();
+    mLatestSnapshotContext.dimensionId            = dimInfo.dimensionId;
+    mLatestSnapshotContext.dimensionMinHeight     = dimInfo.minHeight;
+    mLatestSnapshotContext.dimensionMaxHeight     = dimInfo.maxHeight;
+    mLatestSnapshotContext.dimensionName          = dimInfo.name;
+    mLatestSnapshotContext.degradedDimensionRange = dimInfo.degradedDimensionRange;
 }
 
 void GameRuntimeRecordingBackend::onDimensionChanged(int32_t oldDimensionId, int32_t newDimensionId) {
-    auto const      dimInfo = dimensionInfoForId(newDimensionId);
+    auto const dimSnap = mRuntime.dimensionRuntime().readDimensionTransitionSnapshot();
+    auto const dimInfo =
+        resolveRecordingDimensionInfo(newDimensionId, dimSnap.localDimensionId == newDimensionId ? &dimSnap : nullptr);
     std::lock_guard lock(mMutex);
     mCurrentDimensionId = newDimensionId;
     mPassiveCache.setCurrentDimension(newDimensionId);
-    mLatestSnapshotContext.dimensionId        = dimInfo.dimensionId;
-    mLatestSnapshotContext.dimensionMinHeight = dimInfo.minHeight;
-    mLatestSnapshotContext.dimensionMaxHeight = dimInfo.maxHeight;
-    mLatestSnapshotContext.dimensionName      = dimInfo.name;
+    mLatestSnapshotContext.dimensionId            = dimInfo.dimensionId;
+    mLatestSnapshotContext.dimensionMinHeight     = dimInfo.minHeight;
+    mLatestSnapshotContext.dimensionMaxHeight     = dimInfo.maxHeight;
+    mLatestSnapshotContext.dimensionName          = dimInfo.name;
+    mLatestSnapshotContext.degradedDimensionRange = dimInfo.degradedDimensionRange;
     if (oldDimensionId != newDimensionId) {
         mLastValidPose          = {};
         mRejectedSeedPoseLogged = false;
     }
 }
 
-void GameRuntimeRecordingBackend::collectTickStateDelta(ports::RecordingTickDelta& out) {
-    auto const      livePose = mRuntime.readLivePose();
+void GameRuntimeRecordingBackend::flushDeferredTerrainBeforeTick(
+    std::vector<core::format::SerializedPacket>& packets,
+    std::vector<std::string>&                    persistentChunks
+) {
+    (void)persistentChunks;
     std::lock_guard lock(mMutex);
+    syncWorldSessionLocked(mRuntime.worldSessionId());
+    auto const spec = buildLocalPlayerRemapSpecLocked();
+    mDeferredSensitivePackets.drainResolved(spec, ports::packetCodec(), packets);
+}
+
+void GameRuntimeRecordingBackend::collectTickStateDelta(ports::RecordingTickDelta& out) {
+    collectTickStateDelta(out, nullptr);
+}
+
+void GameRuntimeRecordingBackend::collectTickStateDelta(
+    ports::RecordingTickDelta& out,
+    ports::LivePose const*     pinnedPose
+) {
+    ports::LivePose const livePose = pinnedPose != nullptr ? *pinnedPose : mRuntime.readLivePose();
+    std::lock_guard       lock(mMutex);
     syncWorldSessionLocked(mRuntime.worldSessionId());
     mergePose(mLastValidPose, livePose);
     auto const& pose = mLastValidPose;
@@ -831,6 +926,48 @@ void GameRuntimeRecordingBackend::clearTickStateCaches() {
     mTicksSinceLastRecordedMove = 0;
     mHasEmittedCameraInChunk    = false;
     mLastEmittedCamera          = {};
+}
+
+void GameRuntimeRecordingBackend::onChunkSnapshotCommitted(ports::RecordingSnapshotBundle const& bundle) {
+    std::lock_guard lock(mMutex);
+    mLatestSnapshotContext         = bundle.context;
+    mPendingLocalPlayerPoseRefresh = !bundle.context.hasView;
+    mEntityMovements.clear();
+    mTicksSinceLastRecordedMove = 0;
+    mHasEmittedCameraInChunk    = false;
+    mLastEmittedCamera          = {};
+    if (bundle.sampledPose && bundle.sampledPose->positionValid() && bundle.sampledPose->rotationValid()) {
+        auto const& pose = *bundle.sampledPose;
+        mLastValidPose   = pose;
+
+        core::format::EntityMoveSample const sample{
+            .actorUniqueId = core::protocol::kRecordedPlayerUniqueId,
+            .x             = pose.x,
+            .y             = pose.y,
+            .z             = pose.z,
+            .pitch         = pose.pitch,
+            .yaw           = pose.yaw,
+            .headYaw       = pose.yaw,
+            .bodyYaw       = pose.yaw,
+            .onGround      = pose.groundedValid() ? pose.onGround : true,
+            .isPlayer      = true,
+        };
+        (void)mEntityMovements.filterChanged(std::span{&sample, 1});
+
+        float const fov    = bundle.context.fov > 1.0f ? bundle.context.fov : (pose.fovValid() ? pose.fov : 70.0f);
+        mLastEmittedCamera = EmittedCameraState{
+            .offsetX   = bundle.context.cameraOffsetX,
+            .offsetY   = bundle.context.cameraOffsetY,
+            .offsetZ   = bundle.context.cameraOffsetZ,
+            .fov       = fov,
+            .viewX     = bundle.context.hasView ? bundle.context.viewX : pose.x,
+            .viewY     = bundle.context.hasView ? bundle.context.viewY : pose.y,
+            .viewZ     = bundle.context.hasView ? bundle.context.viewZ : pose.z,
+            .viewYaw   = bundle.context.hasView ? bundle.context.viewYaw : pose.yaw,
+            .viewPitch = bundle.context.hasView ? bundle.context.viewPitch : pose.pitch,
+        };
+        mHasEmittedCameraInChunk = true;
+    }
 }
 
 } // namespace playback::core::recording

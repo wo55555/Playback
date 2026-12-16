@@ -48,6 +48,7 @@ struct RecordingDimensionInfo {
     int32_t     maxHeight{320};
     std::string name{"minecraft:overworld"};
     bool        valid{false};
+    bool        degradedDimensionRange{false};
 };
 
 struct RecordingCameraSample {
@@ -84,6 +85,8 @@ struct RecordingSnapshotBundle {
     std::vector<core::format::SerializedPacket> entityPackets;
     std::optional<std::string>                  localPlayerPayload;
     int32_t                                     dimensionId{0};
+    bool                                        degradedDimensionRange{false};
+    std::optional<LivePose>                     sampledPose;
 };
 
 enum class RecordingSnapshotStatus : uint8_t {
@@ -235,6 +238,9 @@ public:
         return std::nullopt;
     }
 
+    virtual void beginDimensionTransitionStaging(int32_t targetDimensionId) { (void)targetDimensionId; }
+    virtual void abortDimensionTransitionStaging() {}
+
     virtual void partitionDimensionTransition(int32_t oldDimensionId, int32_t newDimensionId, bool keepOldPackets) {
         (void)oldDimensionId;
         (void)newDimensionId;
@@ -261,7 +267,15 @@ public:
     }
 
     virtual void collectTickStateDelta(RecordingTickDelta& out) { (void)out; }
+    virtual void collectTickStateDelta(RecordingTickDelta& out, LivePose const* pinnedPose) {
+        (void)pinnedPose;
+        collectTickStateDelta(out);
+    }
     virtual void clearTickStateCaches() {}
+    virtual void onChunkSnapshotCommitted(RecordingSnapshotBundle const& bundle) {
+        (void)bundle;
+        clearTickStateCaches();
+    }
 
     [[nodiscard]] virtual RecordingPackExportJob takePackExportJob() { return {}; }
     virtual void                                 releaseWorkerPool() {}

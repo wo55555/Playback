@@ -2,7 +2,6 @@
 
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
-#include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/packet/PacketLifecycle.h"
 
 #include <utility>
@@ -264,19 +263,25 @@ PassiveWorldSnapshot PassiveWorldCache::collectSnapshot(
     if (targetUuid || spec.targetUuid == std::array<uint8_t, 16>{}) spec.targetUuid = defaults.targetUuid;
     auto const appendPackets = [&](auto const& packets) {
         for (auto const& pkt : packets) {
-            if (canRemapLocalPlayerPacket(pkt.packetId, spec)) {
-                auto remap =
-                    ports::packetCodec().remapLocalPlayerPacket(pkt.packetId, pkt.payload, spec, pkt.serializationMode);
-                if (remap.remapped()) {
-                    snapshot.snapshotGamePackets.push_back({pkt.packetId, std::move(remap.payload)});
-                    continue;
-                }
-                if (remap.failed()) {
-                    // Skip packets that failed remapping so unredacted identity data is not written.
-                    continue;
-                }
+            using Status = ports::LocalPlayerRemapStatus;
+            auto remap =
+                ports::packetCodec().remapLocalPlayerPacket(pkt.packetId, pkt.payload, spec, pkt.serializationMode);
+            switch (remap.status) {
+            case Status::Remapped:
+                snapshot.snapshotGamePackets.push_back({pkt.packetId, std::move(remap.payload)});
+                break;
+            case Status::NotApplicable:
+            case Status::NotMatched:
+                snapshot.snapshotGamePackets.push_back({pkt.packetId, pkt.payload});
+                break;
+            case Status::SourceUnresolved:
+                ++snapshot.droppedUnresolvedSnapshotPackets;
+                break;
+            case Status::Failed:
+            case Status::Unsupported:
+                ++snapshot.droppedFailedSnapshotPackets;
+                break;
             }
-            snapshot.snapshotGamePackets.push_back({pkt.packetId, pkt.payload});
         }
     };
     appendPackets(mPlayerListPackets);

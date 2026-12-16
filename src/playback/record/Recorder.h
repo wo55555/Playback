@@ -7,6 +7,7 @@
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/ConfigurationPacketStore.h"
+#include "playback/core/recording/DeferredSensitivePacketQueue.h"
 #include "playback/core/recording/EntityMovementTracker.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/integration/CompatClock.h"
@@ -40,6 +41,7 @@
 #include <vector>
 
 class Block;
+class LocalPlayer;
 class Player;
 class Level;
 class LevelChunk;
@@ -220,9 +222,14 @@ private:
     std::vector<PlaybackSerializedGamePacket> mPendingGamePackets;
     // One entry per DeferredChunkPacketId slot in mPendingGamePackets, in the same order.
     std::vector<DeferredCompletedChunk>                       mDeferredCompletedChunks;
+    std::optional<int32_t>                                    mStagingDimensionId;
     std::vector<PlaybackSerializedGamePacket>                 mDimensionTransitionPackets;
     std::vector<DeferredCompletedChunk>                       mDimensionTransitionDeferred;
-    std::mutex                                                mDimensionTransitionStashMutex;
+    std::vector<std::string>                                  mDimensionTransitionPersistentChunks;
+    std::vector<core::format::PersistentBlockUpdateEntry>     mDimensionTransitionPersistentBlockUpdates;
+    std::optional<int32_t>                                    mDimensionTransitionPersistentBlockDimension;
+    std::vector<core::format::PersistentItemUpdateEntry>      mDimensionTransitionPersistentItemUpdates;
+    core::recording::DeferredSensitivePacketQueue             mDeferredSensitivePackets;
     std::vector<std::string>                                  mPendingPersistentChunks;
     std::vector<core::format::PersistentBlockUpdateEntry>     mPendingPersistentBlockUpdates;
     std::optional<int32_t>                                    mPendingPersistentBlockDimension;
@@ -363,6 +370,10 @@ private:
         SubChunkPacket const&   subChunkPacket
     );
 
+    [[nodiscard]] ports::LocalPlayerRemapSpec buildLiveLocalRemapSpec(LocalPlayer const* localPlayer) const noexcept;
+
+    void clearDimensionTransitionStagingLocked();
+
     void drainPendingPersistentUpdates(ports::RecordingTickDelta& out);
 
     void
@@ -465,6 +476,8 @@ public:
     [[nodiscard]] bool isDimensionLoading() const override;
 
     // ports::IRecordingBackend overrides for Wave 2 (RecorderPackets.cpp).
+    void beginDimensionTransitionStaging(int32_t targetDimensionId) override;
+    void abortDimensionTransitionStaging() override;
     void partitionDimensionTransition(int32_t oldDimensionId, int32_t newDimensionId, bool keepOldPackets) override;
     void commitDimensionTransition(int32_t newDimensionId) override;
     void onDimensionChanged(int32_t oldDimensionId, int32_t newDimensionId) override;

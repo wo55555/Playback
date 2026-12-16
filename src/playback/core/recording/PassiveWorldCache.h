@@ -25,6 +25,8 @@ struct PassiveWorldSnapshot {
     std::vector<core::format::SerializedPacket> snapshotGamePackets;
     std::size_t                                 fullChunkCount{0};
     std::size_t                                 subChunkCount{0};
+    std::size_t                                 droppedUnresolvedSnapshotPackets{0};
+    std::size_t                                 droppedFailedSnapshotPackets{0};
 };
 
 // Bounded passive cache of configuration, time, and chunk packets observed while in a live world.

@@ -2,6 +2,8 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/recording/ClientTickDeduplicator.h"
+#include "playback/core/recording/DeferredSensitivePacketQueue.h"
+#include "playback/core/recording/DimensionTransitionStaging.h"
 #include "playback/core/recording/EntityMovementTracker.h"
 #include "playback/core/recording/GameRuntimeRecordingBackend.h"
 #include "playback/core/recording/LocalViewTracker.h"
@@ -9,6 +11,7 @@
 #include "playback/core/recording/ModDataRecorder.h"
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/core/recording/RecordingNaming.h"
+#include "playback/core/recording/RecordingSnapshotReadiness.h"
 #include "playback/packet/CustomPacketFilter.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/PacketCodec.h"
@@ -631,7 +634,8 @@ TEST(GameRuntimeRecordingBackendTest, RejectsUnresolvedStartGameSpawnPose) {
     testing::fakes::FakePlatformHost             host;
     testing::fakes::ScopedFakePlatformHost const scopedHost(host);
     testing::fakes::FakeGameRuntime              runtime;
-    GameRuntimeRecordingBackend                  backend(runtime);
+    runtime.inWorld = true;
+    GameRuntimeRecordingBackend backend(runtime);
     observeStartGame(backend, 12.0f, kUnresolvedSpawnY, -4.0f);
 
     expectDefaultSeed(seedAndRead(backend));
@@ -640,7 +644,8 @@ TEST(GameRuntimeRecordingBackendTest, RejectsUnresolvedStartGameSpawnPose) {
 
 TEST(GameRuntimeRecordingBackendTest, AcceptsStartGamePoseInsideDimensionHeight) {
     testing::fakes::FakeGameRuntime runtime;
-    GameRuntimeRecordingBackend     backend(runtime);
+    runtime.inWorld = true;
+    GameRuntimeRecordingBackend backend(runtime);
     observeStartGame(backend, 8.0f, 64.62f, -3.0f);
 
     auto const seeded = seedAndRead(backend);
@@ -655,6 +660,7 @@ TEST(GameRuntimeRecordingBackendTest, AcceptsStartGamePoseInsideDimensionHeight)
 
 TEST(GameRuntimeRecordingBackendTest, ValidLivePoseWinsOverStartGame) {
     testing::fakes::FakeGameRuntime runtime;
+    runtime.inWorld  = true;
     runtime.livePose = ports::LivePose{3.0f, 80.0f, 4.0f, 15.0f, -8.0f, 70.0f, true};
     GameRuntimeRecordingBackend backend(runtime);
     observeStartGame(backend, 8.0f, 64.62f, -3.0f);
@@ -671,7 +677,8 @@ TEST(GameRuntimeRecordingBackendTest, ValidLivePoseWinsOverStartGame) {
 
 TEST(GameRuntimeRecordingBackendTest, SkipsOutOfRangeRememberedPose) {
     testing::fakes::FakeGameRuntime runtime;
-    GameRuntimeRecordingBackend     backend(runtime);
+    runtime.inWorld = true;
+    GameRuntimeRecordingBackend backend(runtime);
     seedRememberedPose(runtime, backend, kUnresolvedSpawnY);
     observeStartGame(backend, 8.0f, 64.62f, -3.0f);
 
@@ -685,7 +692,8 @@ TEST(GameRuntimeRecordingBackendTest, SkipsOutOfRangeRememberedPose) {
 
 TEST(GameRuntimeRecordingBackendTest, SkipsNonFiniteRememberedPose) {
     testing::fakes::FakeGameRuntime runtime;
-    GameRuntimeRecordingBackend     backend(runtime);
+    runtime.inWorld = true;
+    GameRuntimeRecordingBackend backend(runtime);
     seedRememberedPose(runtime, backend, std::numeric_limits<float>::quiet_NaN());
 
     expectDefaultSeed(seedAndRead(backend));
@@ -756,6 +764,7 @@ TEST(GameRuntimeRecordingBackendTest, NonOverworldSnapshotBoundsAndRejectsOutOfR
     // Nether rejects StartGame pose above 128.
     {
         testing::fakes::FakeGameRuntime runtime;
+        runtime.inWorld                            = true;
         runtime.dimensionSnapshot.localDimensionId = 1;
         GameRuntimeRecordingBackend backend(runtime);
         observeStartGame(backend, 10.0f, 200.0f, -5.0f);
@@ -772,6 +781,7 @@ TEST(GameRuntimeRecordingBackendTest, NonOverworldSnapshotBoundsAndRejectsOutOfR
     // Nether rejects StartGame pose below 0.
     {
         testing::fakes::FakeGameRuntime runtime;
+        runtime.inWorld                            = true;
         runtime.dimensionSnapshot.localDimensionId = 1;
         GameRuntimeRecordingBackend backend(runtime);
         observeStartGame(backend, 10.0f, -10.0f, -5.0f);
@@ -787,6 +797,7 @@ TEST(GameRuntimeRecordingBackendTest, NonOverworldSnapshotBoundsAndRejectsOutOfR
     // Nether rejects out-of-range remembered pose and falls back to in-range StartGame pose.
     {
         testing::fakes::FakeGameRuntime runtime;
+        runtime.inWorld                            = true;
         runtime.dimensionSnapshot.localDimensionId = 1;
         GameRuntimeRecordingBackend backend(runtime);
         seedRememberedPose(runtime, backend, 200.0f);
@@ -806,6 +817,7 @@ TEST(GameRuntimeRecordingBackendTest, NonOverworldSnapshotBoundsAndRejectsOutOfR
     // TheEnd uses 0..256 bounds and name "TheEnd".
     {
         testing::fakes::FakeGameRuntime runtime;
+        runtime.inWorld                            = true;
         runtime.dimensionSnapshot.localDimensionId = 2;
         GameRuntimeRecordingBackend backend(runtime);
         observeStartGame(backend, 4.0f, 180.0f, 9.0f);
@@ -866,6 +878,7 @@ TEST(GameRuntimeRecordingBackendTest, ExtractPacketDimensionParsesChangeDimensio
 
 TEST(GameRuntimeRecordingBackendTest, DimensionTransitionRefreshesSnapshotBoundsAndClearsStalePose) {
     testing::fakes::FakeGameRuntime runtime;
+    runtime.inWorld                            = true;
     runtime.dimensionSnapshot.localDimensionId = 0;
     GameRuntimeRecordingBackend backend(runtime);
 
@@ -883,6 +896,8 @@ TEST(GameRuntimeRecordingBackendTest, DimensionTransitionRefreshesSnapshotBounds
     backend.onDimensionChanged(0, 1);
 
     ports::RecordingSnapshotBundle netherBundle;
+    EXPECT_EQ(backend.stepInitialSnapshot(netherBundle, false, true, nullptr), ports::RecordingSnapshotStatus::Pending);
+    runtime.dimensionSnapshot.localDimensionId = 1;
     EXPECT_EQ(backend.stepInitialSnapshot(netherBundle, false, true, nullptr), ports::RecordingSnapshotStatus::Ready);
     EXPECT_EQ(netherBundle.dimensionId, 1);
     EXPECT_EQ(netherBundle.context.dimensionId, 1);
@@ -939,6 +954,242 @@ buildPlayerListAddPayload(std::array<uint8_t, 16> const& uuid, int64_t uniqueId,
     }
     payload.append(body);
     return payload;
+}
+
+TEST(DeferredSensitivePacketQueueTest, PassesUnrelatedAndRemotePacketsAndDropsFailedOrUnsupportedPackets) {
+    using Decision = SensitivePacketDecision;
+    testing::FakePacketCodec     codec;
+    DeferredSensitivePacketQueue queue;
+    ports::LocalPlayerRemapSpec  spec;
+    spec.sourceUniqueId   = 42;
+    spec.targetUniqueId   = 7;
+    auto const  id        = protocol::PacketIds::RemoveActor;
+    std::string unrelated = "block";
+    EXPECT_EQ(
+        codec.remapLocalPlayerPacket(protocol::PacketIds::UpdateBlock, unrelated, {}, {}).status,
+        ports::LocalPlayerRemapStatus::NotApplicable
+    );
+    EXPECT_EQ(queue.processIncoming(protocol::PacketIds::UpdateBlock, unrelated, {}, {}, codec), Decision::PassThrough);
+    EXPECT_EQ(unrelated, "block");
+    auto remote = codec.encodeRemoveActor(99);
+    EXPECT_EQ(queue.processIncoming(id, remote, {}, spec, codec), Decision::PassThrough);
+    EXPECT_EQ(remote, codec.encodeRemoveActor(99));
+    std::string malformed;
+    EXPECT_EQ(queue.processIncoming(id, malformed, {}, spec, codec), Decision::Drop);
+    EXPECT_EQ(queue.stats().droppedFailedCount, 1u);
+    auto local = codec.encodeRemoveActor(42);
+    EXPECT_EQ(queue.processIncoming(id, local, 1u, spec, codec), Decision::Drop);
+    EXPECT_EQ(queue.stats().droppedFailedCount, 2u);
+    EXPECT_EQ(queue.pendingCount(), 0u);
+}
+
+TEST(DeferredSensitivePacketQueueTest, PacketLimitEvictsOldestAndDrainsResolvedInOrder) {
+    testing::FakePacketCodec     codec;
+    DeferredSensitivePacketQueue queue(2);
+    auto const                   id = protocol::PacketIds::RemoveActor;
+    for (auto actor : {11, 42, 99}) {
+        auto payload = codec.encodeRemoveActor(actor);
+        ASSERT_EQ(queue.processIncoming(id, payload, {}, {}, codec), SensitivePacketDecision::Deferred);
+    }
+    EXPECT_EQ(queue.stats().deferredCount, 3u);
+    EXPECT_EQ(queue.stats().droppedOverflowCount, 1u);
+    std::vector<format::SerializedPacket> ready;
+    queue.drainResolved({}, codec, ready);
+    EXPECT_TRUE(ready.empty());
+    EXPECT_EQ(queue.pendingCount(), 2u);
+    ports::LocalPlayerRemapSpec spec;
+    spec.sourceUniqueId = 42;
+    spec.targetUniqueId = 7;
+    queue.drainResolved(spec, codec, ready);
+    ASSERT_EQ(ready.size(), 2u);
+    EXPECT_EQ(ready[0].payload, codec.encodeRemoveActor(7));
+    EXPECT_EQ(ready[1].payload, codec.encodeRemoveActor(99));
+    EXPECT_EQ(queue.stats().flushedRemappedCount, 1u);
+    EXPECT_EQ(queue.stats().flushedRemoteCount, 1u);
+    EXPECT_EQ(queue.pendingCount(), 0u);
+    EXPECT_EQ(queue.pendingBytes(), 0u);
+}
+
+TEST(DeferredSensitivePacketQueueTest, ByteLimitEvictsOldestAndRejectsOversizedPackets) {
+    testing::FakePacketCodec     codec;
+    DeferredSensitivePacketQueue queue(8, 4);
+    auto const                   enqueue = [&](std::string payload) {
+        return queue.processIncoming(protocol::PacketIds::RemoveActor, payload, {}, {}, codec);
+    };
+    EXPECT_EQ(enqueue("ab"), SensitivePacketDecision::Deferred);
+    EXPECT_EQ(enqueue("cd"), SensitivePacketDecision::Deferred);
+    EXPECT_EQ(queue.pendingBytes(), 4u);
+    EXPECT_EQ(enqueue("xyz"), SensitivePacketDecision::Deferred);
+    EXPECT_EQ(queue.stats().droppedOverflowCount, 2u);
+    EXPECT_EQ(enqueue("large"), SensitivePacketDecision::Drop);
+    EXPECT_EQ(queue.stats().droppedOverflowCount, 3u);
+    EXPECT_EQ(queue.pendingBytes(), 3u);
+    EXPECT_EQ(queue.dropAllUnresolved(), 1u);
+    EXPECT_EQ(queue.stats().droppedUnresolvedCount, 1u);
+    EXPECT_EQ(queue.pendingCount(), 0u);
+    EXPECT_EQ(queue.pendingBytes(), 0u);
+}
+
+TEST(DeferredSensitivePacketQueueTest, HoldsResolvedPacketsUntilDimensionPromotionOrDiscard) {
+    testing::FakePacketCodec     codec;
+    DeferredSensitivePacketQueue queue;
+    for (int dim : {1, 2, 3}) {
+        auto payload = codec.encodeRemoveActor(dim);
+        ASSERT_EQ(
+            queue.processIncoming(protocol::PacketIds::RemoveActor, payload, {}, {}, codec, dim),
+            SensitivePacketDecision::Deferred
+        );
+    }
+    ports::LocalPlayerRemapSpec spec;
+    spec.sourceUniqueId = 1;
+    spec.targetUniqueId = 7;
+    std::vector<format::SerializedPacket> ready;
+    queue.drainResolved(spec, codec, ready);
+    EXPECT_TRUE(ready.empty());
+    EXPECT_EQ(queue.pendingCount(), 3u);
+    EXPECT_EQ(queue.discardStagedDimension(2), 1u);
+    queue.promoteStagedDimension(1);
+    EXPECT_EQ(queue.stats().droppedUnresolvedCount, 2u);
+    queue.drainResolved(spec, codec, ready);
+    ASSERT_EQ(ready.size(), 1u);
+    EXPECT_EQ(ready.front().payload, codec.encodeRemoveActor(7));
+    EXPECT_EQ(queue.pendingBytes(), 0u);
+}
+
+TEST(RecordingSnapshotReadinessTest, DistinguishesInitialAndPendingDimensionSnapshots) {
+    using Status   = ports::RecordingSnapshotStatus;
+    using Snapshot = ports::DimensionTransitionSnapshot;
+    Snapshot ready{};
+    ready.localDimensionId = 0;
+    ready.playerAvailable = ready.clientAvailable = ready.readyToRender = true;
+    ready.loadingScreenVisible = ready.waitingForAck = false;
+    for (bool pending : {false, true}) {
+        EXPECT_EQ(evaluateSnapshotReadiness(false, ready, pending).status, Status::NotReady);
+        EXPECT_EQ(evaluateSnapshotReadiness(true, ready, pending).status, Status::Ready);
+        for (auto flag : {&Snapshot::loadingScreenVisible, &Snapshot::waitingForAck}) {
+            auto snapshot  = ready;
+            snapshot.*flag = true;
+            EXPECT_EQ(evaluateSnapshotReadiness(true, snapshot, pending).status, Status::Pending);
+        }
+        auto const waiting = pending ? Status::Pending : Status::NotReady;
+        for (auto flag : {&Snapshot::playerAvailable, &Snapshot::clientAvailable, &Snapshot::readyToRender}) {
+            auto snapshot  = ready;
+            snapshot.*flag = false;
+            EXPECT_EQ(evaluateSnapshotReadiness(true, snapshot, pending).status, waiting);
+        }
+        auto unknown             = ready;
+        unknown.localDimensionId = -1;
+        EXPECT_EQ(evaluateSnapshotReadiness(true, unknown, pending).status, waiting);
+    }
+}
+
+TEST(RecordingSnapshotReadinessTest, ResolvesDefaultRuntimeAndDegradedDimensionBounds) {
+    auto const check = [](int id, int low, int high, std::string_view name) {
+        auto const info = resolveRecordingDimensionInfo(id);
+        EXPECT_TRUE(info.valid);
+        EXPECT_FALSE(info.degradedDimensionRange);
+        EXPECT_EQ(info.dimensionId, id);
+        EXPECT_EQ(info.minHeight, low);
+        EXPECT_EQ(info.maxHeight, high);
+        EXPECT_EQ(info.name, name);
+    };
+    check(0, -64, 320, "Overworld");
+    check(1, 0, 128, "Nether");
+    check(2, 0, 256, "TheEnd");
+    ports::DimensionTransitionSnapshot runtime{};
+    runtime.dimensionMinHeight = -16;
+    runtime.dimensionMaxHeight = 512;
+    runtime.dimensionName      = "Extended";
+    for (int id : {1, 42}) {
+        runtime.localDimensionId = id;
+        auto const info          = resolveRecordingDimensionInfo(id, &runtime);
+        EXPECT_TRUE(info.valid);
+        EXPECT_FALSE(info.degradedDimensionRange);
+        EXPECT_EQ(info.minHeight, -16);
+        EXPECT_EQ(info.maxHeight, 512);
+        EXPECT_EQ(info.name, "Extended");
+    }
+    runtime.dimensionMaxHeight = -16;
+    auto const fallback        = resolveRecordingDimensionInfo(42, &runtime);
+    EXPECT_TRUE(fallback.valid);
+    EXPECT_TRUE(fallback.degradedDimensionRange);
+    EXPECT_EQ(fallback.minHeight, -64);
+    EXPECT_EQ(fallback.maxHeight, 320);
+    EXPECT_EQ(fallback.name, "unknown:42");
+    EXPECT_TRUE(resolveRecordingDimensionInfo(42).degradedDimensionRange);
+    EXPECT_FALSE(resolveRecordingDimensionInfo(-1).valid);
+}
+
+TEST(DimensionTransitionStagingTest, SupersedingTargetCommitsOnlyLatestPackets) {
+    DimensionTransitionStaging staging;
+    EXPECT_FALSE(staging.stagePacket({1, "idle"}));
+    ASSERT_TRUE(staging.beginOrSupersede(1));
+    ASSERT_TRUE(staging.stagePacket({1, "B"}));
+    EXPECT_FALSE(staging.advanceTickAndCheckTimeout());
+    EXPECT_FALSE(staging.beginOrSupersede(1));
+    EXPECT_EQ(staging.stagedPacketCount(), 1u);
+    ASSERT_TRUE(staging.beginOrSupersede(2));
+    EXPECT_EQ(staging.targetDimensionId(), 2);
+    EXPECT_EQ(staging.elapsedTicks(), 0);
+    EXPECT_EQ(staging.stagedPacketCount(), 0u);
+    EXPECT_EQ(staging.stats().supersededTransitions, 1u);
+    ASSERT_TRUE(staging.stagePacket({2, "C"}));
+    auto const packets = staging.commit(2);
+    ASSERT_EQ(packets.size(), 1u);
+    EXPECT_EQ(packets.front().payload, "C");
+    EXPECT_EQ(staging.stats().committedTransitions, 1u);
+    EXPECT_FALSE(staging.active());
+}
+
+TEST(DimensionTransitionStagingTest, ReturnToOriginAndMismatchedCommitDiscardPackets) {
+    DimensionTransitionStaging staging;
+    ASSERT_TRUE(staging.beginOrSupersede(1));
+    ASSERT_TRUE(staging.stagePacket({1, "B"}));
+    staging.cancelReturnToOrigin();
+    EXPECT_FALSE(staging.active());
+    EXPECT_EQ(staging.stagedPacketCount(), 0u);
+    EXPECT_TRUE(staging.commit(0).empty());
+    ASSERT_TRUE(staging.beginOrSupersede(1));
+    ASSERT_TRUE(staging.stagePacket({1, "B"}));
+    EXPECT_TRUE(staging.commit(2).empty());
+    EXPECT_FALSE(staging.active());
+    EXPECT_EQ(staging.stats().supersededTransitions, 2u);
+    EXPECT_EQ(staging.stats().committedTransitions, 0u);
+}
+
+TEST(DimensionTransitionStagingTest, TimeoutAndCloseDiscardActiveBucketOnce) {
+    DimensionTransitionStaging staging;
+    staging.setTimeoutTicks(3);
+    ASSERT_TRUE(staging.beginOrSupersede(1));
+    ASSERT_TRUE(staging.stagePacket({1, "timeout"}));
+    EXPECT_FALSE(staging.advanceTickAndCheckTimeout(2));
+    EXPECT_TRUE(staging.advanceTickAndCheckTimeout());
+    EXPECT_FALSE(staging.advanceTickAndCheckTimeout(3));
+    EXPECT_EQ(staging.stats().discardedOnTimeout, 1u);
+    EXPECT_EQ(staging.stagedPacketCount(), 0u);
+    ASSERT_TRUE(staging.beginOrSupersede(2));
+    ASSERT_TRUE(staging.stagePacket({2, "close"}));
+    staging.discardOnClose();
+    staging.discardOnClose();
+    EXPECT_EQ(staging.stats().discardedOnClose, 1u);
+    EXPECT_FALSE(staging.active());
+    EXPECT_EQ(staging.stagedPacketCount(), 0u);
+}
+
+TEST(DimensionTransitionStagingTest, CountsPacketAndByteOverflowWithoutEvictingAcceptedPackets) {
+    DimensionTransitionStaging staging;
+    ASSERT_TRUE(staging.beginOrSupersede(1));
+    for (std::size_t i = 0; i < DimensionTransitionStaging::kDefaultMaxPackets; ++i) {
+        ASSERT_TRUE(staging.stagePacket({1, "x"}));
+    }
+    EXPECT_FALSE(staging.stagePacket({1, "overflow"}));
+    EXPECT_EQ(staging.stats().droppedOverflowPackets, 1u);
+    EXPECT_EQ(staging.stagedPacketCount(), DimensionTransitionStaging::kDefaultMaxPackets);
+    ASSERT_TRUE(staging.beginOrSupersede(2));
+    ASSERT_TRUE(staging.stagePacket({2, std::string(DimensionTransitionStaging::kDefaultMaxBytes, 'x')}));
+    EXPECT_FALSE(staging.stagePacket({2, "y"}));
+    EXPECT_EQ(staging.stats().droppedOverflowPackets, 2u);
+    EXPECT_EQ(staging.stagedPacketCount(), 1u);
 }
 
 TEST(ClientTickDeduplicatorTest, AcceptsOnlyClientTicksOnceUntilReset) {
@@ -1172,7 +1423,8 @@ TEST(PassiveWorldCacheTest, DefersLocalIdentityUntilStartGameMatchesObservedPlay
 TEST(GameRuntimeRecordingBackendTest, VerifiedLiveIdentityCompletesMissingHandshakeAndResolvesConflicts) {
     ScopedFakePacketCodec const     codec;
     testing::fakes::FakeGameRuntime runtime;
-    GameRuntimeRecordingBackend     backend(runtime);
+    runtime.inWorld = true;
+    GameRuntimeRecordingBackend backend(runtime);
     using Uuid = std::array<uint8_t, 16>;
     Uuid const first{0x11}, second{0x22};
     auto const expectName = [&](std::string_view expected) {
@@ -1227,8 +1479,11 @@ TEST(GameRuntimeRecordingBackendTest, VerifiedLiveIdentityCompletesMissingHandsh
     backend.onWorldSessionChanged(runtime.sessionId);
     EXPECT_EQ(backend.currentLocalPlayerRuntimeId(), 0);
     expectName("Player");
-    expectUnique(83, 83);
-    expectUuid(second, second);
+    auto staleRemove = ports::packetCodec().encodeRemoveActor(83);
+    auto staleSkin   = std::string(reinterpret_cast<char const*>(second.data()), second.size()) + "skin";
+    EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::RemoveActor, staleRemove));
+    EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::PlayerSkin, staleSkin));
+    EXPECT_EQ(backend.sensitivePacketStats().deferredCount, 2u);
 }
 
 TEST(GameRuntimeRecordingBackendTest, ComponentWiseFiniteLivePosePreservesValidComponentsAndSkipsIncomplete) {
@@ -1236,8 +1491,9 @@ TEST(GameRuntimeRecordingBackendTest, ComponentWiseFiniteLivePosePreservesValidC
     testing::fakes::FakePlatformHost             host;
     testing::fakes::ScopedFakePlatformHost const scopedHost(host);
     testing::fakes::FakeGameRuntime              runtime;
-    GameRuntimeRecordingBackend                  backend(runtime);
-    float const                                  nan = std::numeric_limits<float>::quiet_NaN();
+    runtime.inWorld = true;
+    GameRuntimeRecordingBackend backend(runtime);
+    float const                 nan = std::numeric_limits<float>::quiet_NaN();
     backend.onIdleObservedPacket(protocol::PacketIds::StartGame, startGamePayload(nan, 64, 2, 12, nan));
     auto const seeded = seedAndRead(backend);
     expectDefaultSeed(seeded);
@@ -1308,7 +1564,8 @@ TEST(GameRuntimeRecordingBackendTest, FiltersMovementCustomConfigAndRefreshesRot
     } const resetIgnored;
 
     testing::fakes::FakeGameRuntime runtime;
-    GameRuntimeRecordingBackend     backend(runtime);
+    runtime.inWorld = true;
+    GameRuntimeRecordingBackend backend(runtime);
 
     EXPECT_EQ(backend.currentLocalPlayerRuntimeId(), 0);
     observeStartGame(backend, 2.0f, 70.0f, -4.0f);

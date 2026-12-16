@@ -496,6 +496,60 @@ struct RemapWire {
         return false;
     }
 };
+
+std::optional<ports::LocalPlayerRemapResult>
+tryRemapMinimalAddPlayer(std::string_view payload, ports::LocalPlayerRemapSpec const& spec) {
+    using ports::LocalPlayerRemapStatus;
+    RemapWire rewrite{ByteBuffer(payload), spec};
+    auto&     buf = rewrite.in;
+    Uuid      uuid{};
+    if (!readBytes(buf, uuid.data(), uuid.size())) return std::nullopt;
+    auto const name    = buf.getString(256);
+    auto const runtime = buf.getUnsignedVarInt64();
+    if (!name || !runtime || !buf.getString(256)) return std::nullopt;
+
+    auto const poseStart = buf.mReadPointer;
+    float      ignored{};
+    for (int i = 0; i < 9; ++i) {
+        if (!readFloat(buf, ignored)) return std::nullopt;
+    }
+    if (!buf.getUnsignedInt64() || !buf.getVarInt()) return std::nullopt;
+    for (int i = 0; i < 3; ++i) {
+        auto const count = buf.getUnsignedVarInt();
+        if (!count || count.value() != 0) return std::nullopt;
+    }
+    auto const uniqueStart = buf.mReadPointer;
+    auto const unique      = buf.getUnsignedInt64();
+    if (!unique) return std::nullopt;
+    bool const local = matchesLocalPlayerIdentity(static_cast<int64_t>(unique.value()), runtime.value(), uuid, spec);
+    if (local) {
+        rewrite.out.write(spec.targetUuid.data(), spec.targetUuid.size());
+        rewrite.out.writeString(name.value());
+        rewrite.out.writeUnsignedVarInt64(spec.targetRuntimeId);
+        rewrite.out.writeString("");
+        rewrite.copied = poseStart;
+        rewrite.replace(uniqueStart);
+        rewrite.out.writeUnsignedInt64(static_cast<uint64_t>(spec.targetUniqueId));
+    }
+
+    if (!buf.getByte() || !buf.getByte()) return std::nullopt;
+    bool const layers = rewrite.repeated([&] {
+        return buf.getByte() && buf.getByte() && buf.getUnsignedInt() && buf.getUnsignedInt() && readFloat(buf, ignored)
+            && readFloat(buf, ignored) && readFloat(buf, ignored);
+    });
+    bool       passenger{};
+    if (!layers || !rewrite.links() || !readFlag(buf, passenger)) return std::nullopt;
+    auto const deviceStart = buf.mReadPointer;
+    if (!buf.getString(256)) return std::nullopt;
+    auto const platform = buf.getUnsignedInt();
+    if (!platform || buf.mReadPointer != payload.size()) return std::nullopt;
+    if (!local) return ports::LocalPlayerRemapResult{LocalPlayerRemapStatus::NotMatched, {}};
+
+    rewrite.replace(deviceStart);
+    rewrite.out.writeString("");
+    rewrite.out.writeUnsignedInt(platform.value());
+    return ports::LocalPlayerRemapResult{LocalPlayerRemapStatus::Remapped, std::move(rewrite.out.mBuffer)};
+}
 } // namespace
 
 ports::LocalPlayerRemapResult FakePacketCodec::remapLocalPlayerPacket(
@@ -530,6 +584,10 @@ ports::LocalPlayerRemapResult FakePacketCodec::remapLocalPlayerPacket(
 
     RemapWire  rewrite{ByteBuffer(payload), spec};
     bool const decoded = rewrite.decode(wire);
+    if (wire == Wire::Player && (!decoded || rewrite.in.mReadPointer != payload.size())) {
+        if (auto result = tryRemapMinimalAddPlayer(payload, spec)) return std::move(*result);
+        return {LocalPlayerRemapStatus::Failed, {}};
+    }
     if (wire == Wire::List) {
         // decode() treats byte 0 as count, so a legacy flat Add ([0][1][uuid]...) looks like
         // count == 0 with unread trailing bytes. Require a complete read before the Cereal path.

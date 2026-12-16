@@ -1,8 +1,10 @@
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PlaybackArchiveReader.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/GameRuntimeRecordingBackend.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/recording/ReplayArchiveExporter.h"
@@ -148,7 +150,7 @@ private:
     return ctx;
 }
 
-class FakeRecordingBackend final : public IRecordingBackend {
+class FakeRecordingBackend : public IRecordingBackend {
 public:
     [[nodiscard]] RecordingBackendCapabilities capabilities() const noexcept override { return caps; }
 
@@ -1046,6 +1048,449 @@ private:
     ports::IPacketCodec*     mPrevious;
 };
 
+struct RecordingTestWorld {
+    ScopedTempDir          temp{"recording_world"};
+    FakePlatformHost       host{temp.path()};
+    ScopedFakePlatformHost scopedHost{host};
+    ScopedLibzipPort       zip;
+    ScopedFakePacketCodec  codec;
+    FakeGameRuntime        runtime;
+
+    RecordingTestWorld() {
+        runtime.caps     = kRecordingCapabilities;
+        runtime.inWorld  = true;
+        runtime.livePose = LivePose{1.0f, 64.0f, 2.0f, 90.0f, 0.0f, 75.0f, true};
+    }
+};
+
+struct RecordedChunk {
+    core::format::ReplaySnapshotBatch snapshot;
+    std::vector<ReplayTickBatch>      ticks;
+    bool                              forced{};
+
+    std::vector<std::string> payloads(uint16_t id) const {
+        std::vector<std::string> result;
+        auto                     append = [&](auto const& packets) {
+            for (auto const& p : packets) {
+                if (p.packetId == id) result.push_back(p.payload);
+            }
+        };
+        append(snapshot.packets);
+        for (auto const& tick : ticks) append(tick.packets);
+        return result;
+    }
+};
+
+bool saveAndReadChunks(
+    RecordingEngine&            engine,
+    IZipArchive&                zip,
+    std::vector<RecordedChunk>& chunks,
+    std::string&                err
+) {
+    std::filesystem::path path;
+    PlaybackArchiveReader reader;
+    if (!engine.stopAndSave(&path, &err) || !reader.open(zip, path, &err)) return false;
+    int index = 0;
+    for (auto const& [name, meta] : reader.meta().chunks) {
+        (void)name;
+        auto& chunk  = chunks.emplace_back();
+        chunk.forced = meta.forcePlaySnapshot;
+        if (!reader.loadChunkSnapshot(index, chunk.snapshot, &err)) return false;
+        for (int i = 0; i < meta.duration; ++i) {
+            bool end = false;
+            if (!reader.readNextTick(chunk.ticks.emplace_back(), end, &err)) return false;
+            if (end || reader.currentChunkIndex() != index) {
+                err = "Unexpected chunk boundary in chunk " + std::to_string(index);
+                return false;
+            }
+        }
+        ++index;
+    }
+    return true;
+}
+
+using PlayerUuid = std::array<uint8_t, 16>;
+
+void emitLocalIdentity(FakeGameRuntime& runtime, PlayerUuid const& source) {
+    ByteBuffer start;
+    start.writeVarInt64(42);
+    start.writeUnsignedVarInt64(7);
+    start.writeVarInt(1);
+    for (float value : {1.0f, 64.0f, 2.0f, 0.0f, 90.0f}) start.writeFloat(value);
+    runtime.emitInboundPacket(PacketIds::StartGame, std::string(start.view()));
+    ByteBuffer list;
+    list.writeUnsignedVarInt(1);
+    list.writeByte(1);
+    list.writeByte(0);
+    list.write(source.data(), source.size());
+    list.writeVarInt64(42);
+    list.writeString("Local");
+    runtime.emitInboundPacket(PacketIds::PlayerList, std::string(list.view()));
+}
+
+// A1-P1-01
+TEST(RecordingEngineTest, UnresolvedIdentityDefersSensitivePacketsAndDropsUnresolvedOnClose) {
+    PlayerUuid const source{0x11};
+    PlayerUuid const target{0xaa};
+    auto             skin = [](PlayerUuid const& uuid, std::string const& label) {
+        return std::string(reinterpret_cast<char const*>(uuid.data()), uuid.size()) + label;
+    };
+    for (bool resolve : {true, false}) {
+        RecordingTestWorld          world;
+        auto&                       runtime = world.runtime;
+        GameRuntimeRecordingBackend backend(runtime);
+        RecordingEngine             engine(backend, world.temp.child("replays"));
+        engine.setTargetUuidGenerator([&] { return target; });
+        engine.attachPacketObserver();
+        std::string err;
+        ASSERT_TRUE(engine.startRecording(&err)) << err;
+        EXPECT_EQ(engine.activeSessionIdentity().localPlayerTargetUuid, target);
+        auto const local  = ports::packetCodec().encodeRemoveActor(42);
+        auto const remote = ports::packetCodec().encodeRemoveActor(99);
+        runtime.emitInboundPacket(PacketIds::PlayerSkin, skin(source, "before"));
+        runtime.emitInboundPacket(PacketIds::RemoveActor, local);
+        runtime.emitInboundPacket(PacketIds::RemoveActor, remote);
+        engine.onGameTick(1, 3);
+        EXPECT_EQ(backend.sensitivePacketStats().deferredCount, 3u);
+        if (resolve) {
+            emitLocalIdentity(runtime, source);
+            runtime.emitInboundPacket(PacketIds::PlayerSkin, skin(source, "after"));
+            engine.onGameTick(1, 3);
+            auto const stats = backend.sensitivePacketStats();
+            EXPECT_GE(stats.flushedRemappedCount, 2u);
+            EXPECT_GE(stats.flushedRemoteCount, 1u);
+        }
+
+        std::vector<RecordedChunk> chunks;
+        ASSERT_TRUE(saveAndReadChunks(engine, world.zip.get(), chunks, err)) << err;
+        ASSERT_EQ(chunks.size(), 1u);
+        auto const& chunk = chunks.front();
+        ASSERT_FALSE(chunk.ticks.empty());
+        for (auto const& p : chunk.ticks.front().packets) {
+            EXPECT_NE(p.packetId, PacketIds::PlayerSkin);
+            EXPECT_NE(p.packetId, PacketIds::RemoveActor);
+        }
+        if (!resolve) {
+            EXPECT_GT(backend.sensitivePacketStats().droppedUnresolvedCount, 0u);
+            EXPECT_TRUE(chunk.payloads(PacketIds::PlayerSkin).empty());
+            EXPECT_TRUE(chunk.payloads(PacketIds::RemoveActor).empty());
+            continue;
+        }
+        ASSERT_GE(chunk.ticks.size(), 2u);
+        auto const  remapped = ports::packetCodec().encodeRemoveActor(core::protocol::kRecordedPlayerUniqueId);
+        auto const& packets  = chunk.ticks[1].packets;
+        auto        count    = [&](uint16_t id, std::string const& payload) {
+            return std::count_if(packets.begin(), packets.end(), [&](auto const& p) {
+                return p.packetId == id && p.payload == payload;
+            });
+        };
+        EXPECT_EQ(count(PacketIds::PlayerSkin, skin(target, "before")), 1);
+        EXPECT_EQ(count(PacketIds::PlayerSkin, skin(target, "after")), 1);
+        EXPECT_EQ(count(PacketIds::RemoveActor, remapped), 1);
+        EXPECT_EQ(count(PacketIds::RemoveActor, remote), 1);
+        EXPECT_EQ(chunk.payloads(PacketIds::PlayerSkin).size(), 2u);
+        EXPECT_EQ(chunk.payloads(PacketIds::RemoveActor).size(), 2u);
+    }
+}
+
+// A1-P1-03
+TEST(RecordingEngineTest, MultiTickDimensionTransitionStagingCommitCloseTimeoutAndConsecutive) {
+    enum class Case { Commit, Close, Timeout, Consecutive };
+    for (auto scenario : {Case::Commit, Case::Close, Case::Timeout, Case::Consecutive}) {
+        RecordingTestWorld          world;
+        auto&                       runtime = world.runtime;
+        GameRuntimeRecordingBackend backend(runtime);
+        RecordingEngine             engine(backend, world.temp.child("replays"));
+        engine.attachPacketObserver();
+        std::string err;
+        ASSERT_TRUE(engine.startRecording(&err)) << err;
+        engine.onGameTick(1, 0);
+        if (scenario == Case::Timeout) engine.setDimensionTransitionTimeoutTicks(3);
+        auto change = [&](int id) {
+            ByteBuffer buf;
+            buf.writeVarInt(id);
+            runtime.emitInboundPacket(PacketIds::ChangeDimension, std::string(buf.view()));
+            runtime.emitInboundPacket(PacketIds::UpdateBlock, "marker_" + std::to_string(id));
+        };
+        change(1);
+        auto const late = buildSingleEntrySubChunkPacket(0, 0, 4, 0, std::string_view("\x09\x00\x01\x02", 4));
+        if (scenario == Case::Commit) {
+            engine.onGameTick(1, 2);
+            runtime.emitInboundPacket(PacketIds::SubChunkPacket, late);
+            engine.onGameTick(1, 1);
+        } else if (scenario == Case::Timeout) {
+            for (int i = 0; i < 4; ++i) engine.onGameTick(1, 0);
+            EXPECT_EQ(engine.dimensionTransitionStats().discardedOnTimeout, 1u);
+        } else if (scenario == Case::Consecutive) {
+            change(2);
+            EXPECT_GE(engine.dimensionTransitionStats().supersededTransitions, 1u);
+        }
+        bool const commit = scenario == Case::Commit || scenario == Case::Consecutive;
+        int const  target = scenario == Case::Consecutive ? 2 : 1;
+        if (commit) {
+            runtime.dimensionSnapshot.localDimensionId = target;
+            engine.onGameTick(1, 0); // Close the old dimension.
+            engine.onGameTick(1, 0); // Commit the new snapshot and flush staged packets.
+        }
+        std::vector<RecordedChunk> chunks;
+        ASSERT_TRUE(saveAndReadChunks(engine, world.zip.get(), chunks, err)) << err;
+        if (scenario == Case::Close) EXPECT_EQ(engine.dimensionTransitionStats().discardedOnClose, 1u);
+        ASSERT_EQ(chunks.size(), commit ? 2u : 1u);
+        EXPECT_EQ(chunks[0].snapshot.context.dimensionId, 0);
+        EXPECT_TRUE(chunks[0].payloads(PacketIds::UpdateBlock).empty());
+        EXPECT_TRUE(chunks[0].payloads(PacketIds::ChangeDimension).empty());
+        if (!commit) continue;
+        EXPECT_TRUE(chunks[1].forced);
+        EXPECT_EQ(chunks[1].snapshot.context.dimensionId, target);
+        auto const markers = chunks[1].payloads(PacketIds::UpdateBlock);
+        ASSERT_EQ(markers.size(), 1u);
+        EXPECT_EQ(markers.front(), "marker_" + std::to_string(target));
+        if (scenario == Case::Commit) {
+            auto const oldTerrain = chunks[0].payloads(PacketIds::SubChunkPacket);
+            ASSERT_EQ(oldTerrain.size(), 1u);
+            EXPECT_EQ(oldTerrain.front(), late);
+            EXPECT_TRUE(chunks[1].payloads(PacketIds::SubChunkPacket).empty());
+        }
+    }
+}
+
+// A1-P1-04
+TEST(RecordingEngineTest, InitialSnapshotNotReadyAndPendingDoNotAbortStartupAndUnknownDimensionFlag) {
+    for (bool bounds : {false, true}) {
+        RecordingTestWorld world;
+        auto&              dim   = world.runtime.dimensionSnapshot;
+        dim.localDimensionId     = 7;
+        dim.readyToRender        = false;
+        dim.loadingScreenVisible = bounds; // Exercise both startup statuses.
+        if (bounds) {
+            dim.dimensionMinHeight = -128;
+            dim.dimensionMaxHeight = 512;
+            dim.dimensionName      = "custom:sky";
+        }
+        GameRuntimeRecordingBackend backend(world.runtime);
+        RecordingEngine             engine(backend, world.temp.child("replays"));
+        std::string                 err;
+        ASSERT_TRUE(engine.startRecording(&err)) << err;
+        engine.onGameTick(1, 0);
+        EXPECT_TRUE(engine.isRecording());
+        EXPECT_EQ(engine.recordedTicks(), 0);
+        dim.loadingScreenVisible = true;
+        dim.readyToRender        = true;
+        engine.onGameTick(1, 0);
+        EXPECT_TRUE(engine.isRecording());
+        EXPECT_EQ(engine.recordedTicks(), 0);
+        dim.loadingScreenVisible = false;
+        engine.onGameTick(1, 0);
+        EXPECT_EQ(engine.recordedTicks(), 1);
+        std::vector<RecordedChunk> chunks;
+        ASSERT_TRUE(saveAndReadChunks(engine, world.zip.get(), chunks, err)) << err;
+        ASSERT_EQ(chunks.size(), 1u);
+        EXPECT_FALSE(chunks[0].ticks.empty());
+        auto const& ctx = chunks[0].snapshot.context;
+        EXPECT_EQ(ctx.dimensionId, 7);
+        EXPECT_EQ(ctx.degradedDimensionRange, !bounds);
+        if (bounds) {
+            EXPECT_EQ(ctx.dimensionMinHeight, -128);
+            EXPECT_EQ(ctx.dimensionMaxHeight, 512);
+            EXPECT_EQ(ctx.dimensionName, "custom:sky");
+        }
+    }
+}
+
+class PoseChangingBackend final : public IRecordingBackend {
+public:
+    explicit PoseChangingBackend(FakeGameRuntime& runtime) : mRuntime(runtime), mBackend(runtime) {}
+
+    RecordingBackendCapabilities capabilities() const noexcept override { return mBackend.capabilities(); }
+    bool                         isInWorld() const noexcept override { return mBackend.isInWorld(); }
+    RecordingDimensionInfo       currentDimension() const override { return mBackend.currentDimension(); }
+    LivePose                     readLivePose() const override { return mBackend.readLivePose(); }
+    void setPacketCaptureEnabled(bool enabled) override { mBackend.setPacketCaptureEnabled(enabled); }
+    void
+    onRecordingStarted(std::filesystem::path const& path, ports::RecordingSessionIdentity const& session) override {
+        mBackend.onRecordingStarted(path, session);
+    }
+    void onRecordingStopped() override { mBackend.onRecordingStopped(); }
+    void onRecordingAborted() override { mBackend.onRecordingAborted(); }
+    RecordingSnapshotStatus
+    stepInitialSnapshot(RecordingSnapshotBundle& out, bool finishNow, bool pending, std::string* error) override {
+        return mBackend.stepInitialSnapshot(out, finishNow, pending, error);
+    }
+    bool beginRotationSnapshot(std::string* error) override { return mBackend.beginRotationSnapshot(error); }
+    RecordingSnapshotStatus
+    stepRotationSnapshot(RecordingSnapshotBundle& out, bool finalPass, std::string* error) override {
+        auto const status = mBackend.stepRotationSnapshot(out, finalPass, error);
+        if (status == RecordingSnapshotStatus::Ready) {
+            mRuntime.livePose = LivePose{99.0f, 101.0f, 103.0f, -60.0f, 30.0f, 80.0f, true};
+        }
+        return status;
+    }
+    void collectTickStateDelta(RecordingTickDelta& out) override { mBackend.collectTickStateDelta(out); }
+    void collectTickStateDelta(RecordingTickDelta& out, LivePose const* pinned) override {
+        mBackend.collectTickStateDelta(out, pinned);
+    }
+    void onChunkSnapshotCommitted(RecordingSnapshotBundle const& bundle) override {
+        mBackend.onChunkSnapshotCommitted(bundle);
+    }
+
+private:
+    FakeGameRuntime&            mRuntime;
+    GameRuntimeRecordingBackend mBackend;
+};
+
+void expectLocalPose(ReplayTickBatch const& tick, LivePose const& pose) {
+    ASSERT_EQ(tick.entityMoves.size(), 1u);
+    auto const& move = tick.entityMoves.front();
+    EXPECT_EQ(move.actorUniqueId, core::protocol::kRecordedPlayerUniqueId);
+    EXPECT_FLOAT_EQ(move.x, pose.x);
+    EXPECT_FLOAT_EQ(move.y, pose.y);
+    EXPECT_FLOAT_EQ(move.z, pose.z);
+    EXPECT_FLOAT_EQ(move.yaw, pose.yaw);
+    EXPECT_FLOAT_EQ(move.pitch, pose.pitch);
+    ASSERT_TRUE(tick.localCamera.has_value());
+    EXPECT_TRUE(tick.localCamera->hasView);
+    EXPECT_FLOAT_EQ(tick.localCamera->viewX, pose.x);
+    EXPECT_FLOAT_EQ(tick.localCamera->viewY, pose.y);
+    EXPECT_FLOAT_EQ(tick.localCamera->viewZ, pose.z);
+    EXPECT_FLOAT_EQ(tick.localCamera->viewYaw, pose.yaw);
+    EXPECT_FLOAT_EQ(tick.localCamera->viewPitch, pose.pitch);
+    EXPECT_FLOAT_EQ(tick.localCamera->fov, pose.fov);
+}
+
+// A1-P1-05
+TEST(RecordingEngineTest, RotationBoundarySharesSingleSampledPoseAndResetsTrackersAfterCommit) {
+    RecordingTestWorld  world;
+    PoseChangingBackend backend(world.runtime);
+    RecordingEngine     engine(backend, world.temp.child("replays"));
+    engine.setChunkDurationTicks(3);
+    std::string err;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    engine.onGameTick(1, 0);
+    engine.onGameTick(1, 0);
+    LivePose const boundary{12.0f, 72.0f, -8.0f, 45.0f, 15.0f, 75.0f, true};
+    world.runtime.livePose = boundary;
+    engine.onGameTick(1, 0);
+    ASSERT_NE(world.runtime.livePose.x, boundary.x);
+    world.runtime.livePose = boundary;
+    engine.onGameTick(1, 0);
+    LivePose const next{15.0f, 74.0f, -9.0f, 70.0f, -10.0f, 78.0f, true};
+    world.runtime.livePose = next;
+    engine.onGameTick(1, 0);
+
+    std::vector<RecordedChunk> chunks;
+    ASSERT_TRUE(saveAndReadChunks(engine, world.zip.get(), chunks, err)) << err;
+    ASSERT_EQ(chunks.size(), 2u);
+    ASSERT_EQ(chunks[0].ticks.size(), 3u);
+    expectLocalPose(chunks[0].ticks.back(), boundary);
+    auto const& snapshot = chunks[1].snapshot;
+    auto const& ctx      = snapshot.context;
+    EXPECT_FLOAT_EQ(ctx.x, boundary.x);
+    EXPECT_FLOAT_EQ(ctx.y, boundary.y);
+    EXPECT_FLOAT_EQ(ctx.z, boundary.z);
+    EXPECT_FLOAT_EQ(ctx.yaw, boundary.yaw);
+    EXPECT_FLOAT_EQ(ctx.pitch, boundary.pitch);
+    EXPECT_TRUE(ctx.hasView);
+    EXPECT_FLOAT_EQ(ctx.viewX, ctx.x);
+    EXPECT_FLOAT_EQ(ctx.viewY, ctx.y);
+    EXPECT_FLOAT_EQ(ctx.viewZ, ctx.z);
+    EXPECT_FLOAT_EQ(ctx.viewYaw, ctx.yaw);
+    EXPECT_FLOAT_EQ(ctx.viewPitch, ctx.pitch);
+    auto const local =
+        std::find_if(snapshot.packets.begin(), snapshot.packets.end(), [](auto const& p) { return p.isLocalPlayer; });
+    ASSERT_TRUE(local != snapshot.packets.end());
+    auto const player = ports::packetCodec().parseAddPlayerHeader(local->payload);
+    ASSERT_TRUE(player.has_value());
+    EXPECT_EQ(player->runtimeId, core::protocol::kRecordedPlayerRuntimeId);
+    EXPECT_FLOAT_EQ(player->x, ctx.x);
+    // AddPlayer encodes feet, while the snapshot and timeline use eye coordinates.
+    EXPECT_FLOAT_EQ(player->y, ctx.y - core::camera::kPlayerEyeHeight);
+    EXPECT_FLOAT_EQ(player->z, ctx.z);
+    EXPECT_FLOAT_EQ(player->yaw, ctx.yaw);
+    EXPECT_FLOAT_EQ(player->pitch, ctx.pitch);
+    ASSERT_GE(chunks[1].ticks.size(), 2u);
+    EXPECT_TRUE(chunks[1].ticks[0].entityMoves.empty());
+    EXPECT_FALSE(chunks[1].ticks[0].localCamera.has_value());
+    expectLocalPose(chunks[1].ticks[1], next);
+}
+
+class CatchupBackend final : public FakeRecordingBackend {
+public:
+    int  pendingSteps{};
+    bool fail{};
+
+    RecordingSnapshotStatus
+    stepRotationSnapshot(RecordingSnapshotBundle& out, bool finalPass, std::string* error) override {
+        if (fail) {
+            if (error) *error = "catch-up rotation failed";
+            return RecordingSnapshotStatus::Failed;
+        }
+        if (pendingSteps > 0) {
+            --pendingSteps;
+            return RecordingSnapshotStatus::Pending;
+        }
+        return FakeRecordingBackend::stepRotationSnapshot(out, finalPass, error);
+    }
+};
+
+// A1-P2-18
+TEST(RecordingEngineTest, MultiTickCatchupFollowsUnifiedRotationStateMachineAndPreservesDuration) {
+    enum class Case { Immediate, Pending, Failed };
+    for (auto scenario : {Case::Immediate, Case::Pending, Case::Failed}) {
+        RecordingTestWorld world;
+        CatchupBackend     backend;
+        backend.pendingSteps = scenario == Case::Pending ? 2 : 0;
+        backend.fail         = scenario == Case::Failed;
+        RecordingEngine engine(backend, world.temp.child("replays"));
+        engine.setChunkDurationTicks(3);
+        std::string err;
+        ASSERT_TRUE(engine.startRecording(&err)) << err;
+        int totalInputTicks = scenario == Case::Immediate ? 7 : 5;
+        engine.onGameTick(totalInputTicks, 0);
+        if (scenario == Case::Failed) {
+            EXPECT_FALSE(engine.isRecording());
+            EXPECT_FALSE(engine.hasPendingRecording());
+            EXPECT_EQ(engine.pendingCatchupTicks(), 0);
+            EXPECT_EQ(backend.lastFailure, "catch-up rotation failed");
+            EXPECT_EQ(backend.recordingAbortedCalls, 1);
+            continue;
+        }
+        if (scenario == Case::Pending) {
+            EXPECT_EQ(engine.pendingCatchupTicks(), 3);
+            EXPECT_EQ(engine.recordedTicks() + engine.pendingCatchupTicks(), totalInputTicks);
+            engine.onGameTick(1, 0);
+            ++totalInputTicks;
+            EXPECT_GT(engine.pendingCatchupTicks(), 0);
+            EXPECT_EQ(engine.recordedTicks() + engine.pendingCatchupTicks(), totalInputTicks);
+            EXPECT_EQ(backend.beginRotationCalls, 1);
+            EXPECT_EQ(backend.rotationSnapshotCalls, 0);
+            engine.onGameTick(1, 0);
+            ++totalInputTicks;
+        }
+        ASSERT_TRUE(engine.isRecording());
+        EXPECT_EQ(engine.pendingCatchupTicks(), 0);
+        EXPECT_EQ(engine.recordedTicks(), totalInputTicks);
+        EXPECT_GE(backend.rotationSnapshotCalls, 1);
+        std::filesystem::path path;
+        ASSERT_TRUE(engine.stopAndSave(&path, &err)) << err;
+        int const             expectedArchiveTicks = totalInputTicks + 1;
+        PlaybackArchiveReader reader;
+        ASSERT_TRUE(reader.open(world.zip.get(), path, &err)) << err;
+        EXPECT_EQ(reader.totalTicks(), expectedArchiveTicks);
+        int              sum = 0;
+        std::vector<int> durations;
+        for (auto const& [name, meta] : reader.meta().chunks) {
+            (void)name;
+            sum += meta.duration;
+            durations.push_back(meta.duration);
+        }
+        EXPECT_EQ(sum, expectedArchiveTicks);
+        if (scenario == Case::Immediate) {
+            EXPECT_EQ(backend.rotationSnapshotCalls, 2);
+            EXPECT_EQ(durations, (std::vector<int>{3, 3, 2}));
+        }
+    }
+}
+
 TEST(RecordingEngineTest, SessionTargetUuidIsConsistentAcrossSnapshotsAndTimelineAndChangesPerSession) {
     ScopedTempDir          temp("recording_session_uuid");
     FakePlatformHost       host(temp.path());
@@ -1069,20 +1514,7 @@ TEST(RecordingEngineTest, SessionTargetUuidIsConsistentAcrossSnapshotsAndTimelin
     engine.setChunkDurationTicks(10);
     engine.attachPacketObserver();
 
-    ByteBuffer start;
-    start.writeVarInt64(42);
-    start.writeUnsignedVarInt64(7);
-    start.writeVarInt(1);
-    for (float value : {1.0f, 64.0f, 2.0f, 0.0f, 90.0f}) start.writeFloat(value);
-    runtime.emitInboundPacket(PacketIds::StartGame, std::string(start.view()));
-    ByteBuffer list;
-    list.writeUnsignedVarInt(1);
-    list.writeByte(1);
-    list.writeByte(0);
-    list.write(source.data(), source.size());
-    list.writeVarInt64(42);
-    list.writeString("Local");
-    runtime.emitInboundPacket(PacketIds::PlayerList, std::string(list.view()));
+    emitLocalIdentity(runtime, source);
 
     std::string err;
     ASSERT_TRUE(engine.startRecording(&err)) << err;

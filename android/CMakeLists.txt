@@ -365,6 +365,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/keyframe/RecordedPlayerView.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/protocol/BedrockWireCodec.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/recording/ConfigurationPacketStore.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/recording/DeferredSensitivePacketQueue.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/recording/EntityMovementTracker.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/recording/GameRuntimeRecordingBackend.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/recording/LocalViewTracker.cpp"

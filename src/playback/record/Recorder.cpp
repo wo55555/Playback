@@ -339,10 +339,21 @@ void Recorder::resetBackendCaches(bool startingNewRecording) {
     mLastLocalGameTypeValue        = -1;
     mLastLocalGameTypePacket.reset();
     mLastLocalHeldMapIds.fill(std::nullopt);
+    std::size_t droppedDeferredSensitive = 0;
     {
         std::scoped_lock lock(mPendingGamePacketsMutex);
         mPendingGamePackets.clear();
         mDeferredCompletedChunks.clear();
+        mPendingPersistentChunks.clear();
+        mPendingPersistentBlockUpdates.clear();
+        mPendingPersistentBlockDimension.reset();
+        mPendingPersistentItemUpdates.clear();
+        clearDimensionTransitionStagingLocked();
+        mStagingDimensionId.reset();
+        droppedDeferredSensitive = mDeferredSensitivePackets.dropAllUnresolved();
+        if (startingNewRecording) {
+            mDeferredSensitivePackets.clearAndResetStats();
+        }
         // A registry built from the previous session's level must not be reused after a server change.
         if (startingNewRecording && mItemRegistrySource == ItemRegistrySource::Synthetic) {
             auto const itemRegistryId = static_cast<uint16_t>(MinecraftPacketIds::ItemRegistryPacket);
@@ -353,10 +364,11 @@ void Recorder::resetBackendCaches(bool startingNewRecording) {
             mItemRegistryComponentBased = 0;
         }
     }
-    {
-        std::scoped_lock stashLock(mDimensionTransitionStashMutex);
-        mDimensionTransitionPackets.clear();
-        mDimensionTransitionDeferred.clear();
+    if (droppedDeferredSensitive > 0) {
+        detail::getRecorderLogger().warn(
+            "Dropped {} unresolved sensitive packet(s) while resetting recording state",
+            droppedDeferredSensitive
+        );
     }
     {
         std::scoped_lock lock(mPendingPortableChunksMutex);

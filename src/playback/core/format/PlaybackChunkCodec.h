@@ -59,6 +59,7 @@ struct PlaybackSnapshotContext {
     float       viewYaw{};
     float       viewPitch{};
     std::string dimensionName;
+    bool        degradedDimensionRange{false};
 
     bool operator==(PlaybackSnapshotContext const&) const = default;
 };
@@ -255,13 +256,13 @@ public:
     [[nodiscard]] bool readUntilNextTick(IPlaybackActionSink& sink, bool& reachedEnd, std::string* error = nullptr);
     void               rewindTimeline();
 
-    [[nodiscard]] bool     readSnapshotContextOnly(PlaybackSnapshotContext& outCtx) const;
+    [[nodiscard]] bool readSnapshotContextOnly(PlaybackSnapshotContext& outCtx) const;
     [[nodiscard]] std::vector<SerializedPacket>
     readConfigurationPackets(std::optional<uint16_t> filterPacketId = std::nullopt) const;
     [[nodiscard]] std::vector<ModChannelDictEntry> readSnapshotModChannelDict() const;
     [[nodiscard]] std::vector<int>                 readDimensionTransitionTickOffsets() const;
-    [[nodiscard]] bool     isOpen() const noexcept { return mIsOpen; }
-    [[nodiscard]] uint32_t snapshotSize() const noexcept { return mSnapshotSize; }
+    [[nodiscard]] bool                             isOpen() const noexcept { return mIsOpen; }
+    [[nodiscard]] uint32_t                         snapshotSize() const noexcept { return mSnapshotSize; }
 
 private:
     bool dispatchFrame(

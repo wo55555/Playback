@@ -388,6 +388,7 @@ local playback_core_files = {
     "src/playback/core/keyframe/RecordedPlayerView.cpp",
     "src/playback/core/protocol/BedrockWireCodec.cpp",
     "src/playback/core/recording/ConfigurationPacketStore.cpp",
+    "src/playback/core/recording/DeferredSensitivePacketQueue.cpp",
     "src/playback/core/recording/EntityMovementTracker.cpp",
     "src/playback/core/recording/GameRuntimeRecordingBackend.cpp",
     "src/playback/core/recording/LocalViewTracker.cpp",

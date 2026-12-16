@@ -505,7 +505,9 @@ recordTwoChunkFullArchive(std::filesystem::path const& replaysDir, bool includeA
     recBackend.viewSampleRate                 = includeAllV1Actions ? 60 : 20;
 
     RecordingEngine recorder(recBackend, replaysDir);
-    recorder.setChunkDurationTicks(2);
+    // Unified rotation uses N rather than N + 1. Five live ticks plus one closing tick
+    // produce chunks [0..2] and [3..5], placing the tick-4 seek in the second chunk.
+    recorder.setChunkDurationTicks(3);
     recorder.attachPacketObserver();
 
     std::string err;

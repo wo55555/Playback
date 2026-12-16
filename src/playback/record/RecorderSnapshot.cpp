@@ -989,31 +989,35 @@ Recorder::SnapshotCaptureResult Recorder::finishSnapshotColumns(SnapshotColumnsJ
         auto appendRemappedEntityPacket = [this, &entityPackets, &snapshotRemapSpec](Packet const& packet) -> bool {
             BinaryStream stream;
             packet.write(stream);
-            auto const packetId = static_cast<uint16_t>(packet.getId());
-            if (core::recording::canRemapLocalPlayerPacket(packetId, snapshotRemapSpec)) {
-                std::optional<uint32_t> mode;
-                if constexpr (requires { packet.getSerializationMode(); }) {
-                    mode = static_cast<uint32_t>(packet.getSerializationMode());
-                }
-                auto remap =
-                    ports::packetCodec().remapLocalPlayerPacket(packetId, stream.mBuffer, snapshotRemapSpec, mode);
-                if (remap.remapped()) {
-                    entityPackets.push_back({static_cast<int32_t>(packetId), std::move(remap.payload)});
-                    return true;
-                }
-                if (remap.failed()) {
-                    detail::getRecorderLogger()
-                        .warn("Unable to remap snapshot entity packet {} (id={})", packet.getName(), packetId);
-                    auto const* descriptor = core::recording::findLocalPlayerRemapDescriptor(packetId);
-                    if (descriptor && descriptor->scrubsPrivacyStrings) {
-                        mSnapshotFailure = "Unable to remap privacy-sensitive snapshot packet";
-                        return false;
-                    }
-                    return true;
-                }
+            auto const              packetId = static_cast<uint16_t>(packet.getId());
+            std::optional<uint32_t> mode;
+            if constexpr (requires { packet.getSerializationMode(); }) {
+                mode = static_cast<uint32_t>(packet.getSerializationMode());
             }
-            entityPackets.push_back({static_cast<int32_t>(packetId), std::move(stream.mBuffer)});
-            return true;
+            auto remap = ports::packetCodec().remapLocalPlayerPacket(packetId, stream.mBuffer, snapshotRemapSpec, mode);
+            switch (remap.status) {
+            case ports::LocalPlayerRemapStatus::Remapped:
+                entityPackets.push_back({static_cast<int32_t>(packetId), std::move(remap.payload)});
+                return true;
+            case ports::LocalPlayerRemapStatus::NotApplicable:
+            case ports::LocalPlayerRemapStatus::NotMatched:
+                entityPackets.push_back({static_cast<int32_t>(packetId), std::move(stream.mBuffer)});
+                return true;
+            case ports::LocalPlayerRemapStatus::SourceUnresolved:
+            case ports::LocalPlayerRemapStatus::Failed:
+            case ports::LocalPlayerRemapStatus::Unsupported: {
+                detail::getRecorderLogger()
+                    .warn("Unable to remap snapshot entity packet {} (id={})", packet.getName(), packetId);
+                auto const* descriptor = core::recording::findLocalPlayerRemapDescriptor(packetId);
+                if (descriptor && descriptor->scrubsPrivacyStrings) {
+                    mSnapshotFailure = "Unable to remap privacy-sensitive snapshot packet";
+                    return false;
+                }
+                return true;
+            }
+            }
+            mSnapshotFailure = "Unexpected local player remap status for snapshot packet";
+            return false;
         };
 
         if (!identity.empty()) {
