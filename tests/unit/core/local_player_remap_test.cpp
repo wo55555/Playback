@@ -7,7 +7,7 @@
 #include "playback/core/replay/GameRuntimeReplayBackend.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/ports/PacketCodec.h"
-#include "testing/FakePacketCodec.h"
+#include "testing/fake_packet_codec.h"
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
 #include "testing/test_framework.h"

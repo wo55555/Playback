@@ -1,5 +1,5 @@
-#include "OfflineRenderTimeHooks.h"
-#include "OfflineRenderTimeState.h"
+#include "playback/exporting/OfflineRenderTimeHooks.h"
+#include "playback/exporting/OfflineRenderTimeState.h"
 
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/ports/PlatformHost.h"
@@ -92,9 +92,9 @@ struct ScopedDetourInFlight {
 
 long long __cdecl queryCounterDetour() {
     ScopedDetourInFlight const inFlightGuard;
-    auto const original = gOriginal.load(std::memory_order_acquire);
-    auto const retAddr  = reinterpret_cast<uintptr_t>(_ReturnAddress());
-    bool const active   = gActive.load(std::memory_order_acquire);
+    auto const                 original = gOriginal.load(std::memory_order_acquire);
+    auto const                 retAddr  = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    bool const                 active   = gActive.load(std::memory_order_acquire);
 
     if (retAddr == gVibrantSite.qpcRet) {
         bool matched = true;

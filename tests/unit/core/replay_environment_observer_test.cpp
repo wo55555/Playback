@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-#include "testing/FakePacketCodec.h"
+#include "testing/fake_packet_codec.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::replay {

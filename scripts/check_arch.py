@@ -60,7 +60,7 @@ FORBIDDEN_STATE_UI_INCLUDES = re.compile(
 )
 FORBIDDEN_UI_SESSION_INCLUDES = re.compile(r'^\s*#\s*include\s*[<"]playback/(replay|record)/')
 FORBIDDEN_UI_ENGINE_PLATFORM_INCLUDES = re.compile(
-    r'^\s*#\s*include\s*[<"](mc/|ll/|Windows\.h|windows\.h|d3d|dxgi|wrl/|jni\.h|android/|playback/platform/(windows|android)/)',
+    r'^\s*#\s*include\s*[<"](mc/|ll/|(?:windows|intrin|jni)\.h[>"]|d3d|dxgi|wrl/|android/|playback/platform/(windows|android)/)',
     re.IGNORECASE,
 )
 FORBIDDEN_EXPORTING_RENDER_INCLUDES = re.compile(
@@ -435,16 +435,19 @@ def check_platform_isolation() -> list[str]:
 def check_editor_d3d_isolation() -> list[str]:
     errors: list[str] = []
     for rel_dir in ("src/playback/editor", "src/playback/exporting", "src/playback/platform/android"):
+        shared = rel_dir != "src/playback/platform/android"
         base_dir = ROOT / rel_dir
         if not base_dir.exists():
             continue
         for file_path in sorted(base_dir.rglob("*")):
-            if file_path.suffix not in (".h", ".hpp", ".cpp"):
+            if file_path.suffix.lower() not in (".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".inc", ".c", ".cc", ".cpp", ".cxx"):
                 continue
             rel = file_path.relative_to(ROOT).as_posix()
             cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
             for lineno, line in enumerate(cleaned.splitlines(), 1):
-                if FORBIDDEN_EDITOR_D3D_INCLUDES.search(line):
+                if shared and FORBIDDEN_UI_ENGINE_PLATFORM_INCLUDES.search(line):
+                    errors.append(f"[editor-exporting-purity] {rel}:{lineno}: forbidden platform or engine include: {line.strip()}")
+                elif FORBIDDEN_EDITOR_D3D_INCLUDES.search(line):
                     errors.append(
                         f"[editor-d3d-isolation] {rel}:{lineno}: DirectX/WRL headers belong in "
                         f"src/playback/platform/windows/render/: {line.strip()}"
@@ -668,7 +671,7 @@ def check_no_raw_signatures() -> list[str]:
     return errors
 
 
-def _check_xmake_cmake_list_sync(lua_var: str, cmake_var: str) -> list[str]:
+def _check_xmake_cmake_list_sync(lua_var: str, cmake_var: str, ignored_cmake_token: str = "") -> list[str]:
     errors: list[str] = []
     xmake_files, xmake_errs = parse_lua_file_list(lua_var, "android-cmake-sync")
     cmake_files, cmake_errs = parse_cmake_source_list(cmake_var, "android-cmake-sync")
@@ -683,6 +686,7 @@ def _check_xmake_cmake_list_sync(lua_var: str, cmake_var: str) -> list[str]:
 
         xmake_set = set(xmake_files)
         cmake_set = set(cmake_files)
+        cmake_set.discard(ignored_cmake_token)
         for missing in sorted(xmake_set - cmake_set):
             errors.append(
                 f"[android-cmake-sync] xmake.lua {lua_var} entry missing from "
@@ -700,6 +704,17 @@ def check_android_cmake_sync() -> list[str]:
     errors: list[str] = []
     errors.extend(_check_xmake_cmake_list_sync("playback_core_files", "PLAYBACK_CORE_SOURCES"))
     errors.extend(_check_xmake_cmake_list_sync("playback_ui_files", "PLAYBACK_UI_SOURCES"))
+    errors.extend(_check_xmake_cmake_list_sync(
+        "playback_android_mod_files", "PLAYBACK_ANDROID_MOD_SOURCES", "${PLAYBACK_EDITOR_UI_SOURCES}"
+    ))
+
+    cmake_path = ROOT / "android" / "CMakeLists.txt"
+    if cmake_path.is_file():
+        cmake = strip_cmake_comments(cmake_path.read_text(encoding="utf-8"))
+        if not re.search(r'\bfile\s*\(\s*READ\s+"\$\{PLAYBACK_ROOT\}/targets/matrix\.json"', cmake, re.I):
+            errors.append("[android-cmake-sync] android/CMakeLists.txt must read targets/matrix.json")
+        if re.search(r'\bPLAYBACK_MC_VERSION\s*=\s*"?\d|\bandroid_arm64_\d+\.h\b', cmake):
+            errors.append("[android-cmake-sync] Android MC version and profile must come from targets/matrix.json")
 
     manifest_path = ROOT / "android" / "manifest.json"
     matrix_path = ROOT / "targets" / "matrix.json"

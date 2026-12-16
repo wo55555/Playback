@@ -1,10 +1,10 @@
-﻿#include "OfflineRenderClockHooks.h"
+#include "playback/exporting/OfflineRenderClockHooks.h"
 
-#include "ExportActivity.h"
-#include "OfflineRenderClockState.h"
-#include "OfflineRenderTimeHooks.h"
 #include "playback/editor/ReplayUI.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
+#include "playback/exporting/ExportActivity.h"
+#include "playback/exporting/OfflineRenderClockState.h"
+#include "playback/exporting/OfflineRenderTimeHooks.h"
 #include "playback/game/AdaptiveHook.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/ports/PlatformHost.h"
@@ -224,9 +224,9 @@ LL_TYPE_INSTANCE_HOOK(
             keyframe::ScopedCameraTimelineRenderContext cameraContext(sample->cameraContext);
             // A first-person keyframe renders from inside the subject, so its model hides for exactly these frames.
             // A third-person keyframe keeps the model, like vanilla F5.
-            auto const mode = sample->cameraContext && sample->cameraContext->sample
-                                ? sample->cameraContext->sample->mode
-                                : state::editing::model::CameraKeyframeMode::Interpolated;
+            auto const mode        = sample->cameraContext && sample->cameraContext->sample
+                                       ? sample->cameraContext->sample->mode
+                                       : state::editing::model::CameraKeyframeMode::Interpolated;
             bool const firstPerson = mode == state::editing::model::CameraKeyframeMode::FirstPerson;
             visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Export, firstPerson);
             visuals::setReplaySubjectThirdPerson(mode == state::editing::model::CameraKeyframeMode::ThirdPerson);
@@ -412,7 +412,7 @@ publishOfflineRenderClockSample(OfflineRenderClockSample sample, OfflineRenderCl
     }
     if (!gHookInstalled.load(std::memory_order_acquire)) return OfflineRenderClockPublishResult::Unavailable;
 
-    auto cameraSample = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Export, sample.replayTime);
+    auto  cameraSample = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Export, sample.replayTime);
     auto* session      = replay::tryActiveReplaySession();
     if (!cameraSample && session) {
         if (auto const viewpoint = session->exportCameraViewpoint()) {

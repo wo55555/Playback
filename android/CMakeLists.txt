@@ -275,10 +275,29 @@ if(PLAYBACK_ANDROID_ENABLE_FREETYPE AND NOT PLAYBACK_FREETYPE_DIR)
     set(PLAYBACK_FREETYPE_DIR "${freetype_SOURCE_DIR}")
 endif()
 
+set(PLAYBACK_ANDROID_TARGET_ID "android-arm64-26.60" CACHE STRING "Target ID from targets/matrix.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PLAYBACK_ROOT}/targets/matrix.json")
+file(READ "${PLAYBACK_ROOT}/targets/matrix.json" playback_matrix)
+string(JSON target_count LENGTH "${playback_matrix}" targets)
+set(target_index 0)
+while(target_index LESS target_count)
+    string(JSON matrix_id GET "${playback_matrix}" targets ${target_index} id)
+    if(matrix_id STREQUAL PLAYBACK_ANDROID_TARGET_ID)
+        string(JSON mc_version GET "${playback_matrix}" targets ${target_index} mc_version)
+        string(JSON profile GET "${playback_matrix}" targets ${target_index} profile)
+        string(REGEX REPLACE "^src/" "" profile_header "${profile}")
+        break()
+    endif()
+    math(EXPR target_index "${target_index} + 1")
+endwhile()
+if(target_index EQUAL target_count)
+    message(FATAL_ERROR "Target '${PLAYBACK_ANDROID_TARGET_ID}' was not found in targets/matrix.json")
+endif()
+
 set(PLAYBACK_ANDROID_COMMON_DEFINES
-    PLAYBACK_TARGET_ID="android-arm64-26.60"
-    PLAYBACK_MC_VERSION="26.60"
-    PLAYBACK_ACTIVE_PROFILE_HEADER="playback/profiles/targets/android_arm64_2660.h"
+    PLAYBACK_TARGET_ID="${PLAYBACK_ANDROID_TARGET_ID}"
+    PLAYBACK_MC_VERSION="${mc_version}"
+    PLAYBACK_ACTIVE_PROFILE_HEADER="${profile_header}"
     PLAYBACK_PLATFORM_ANDROID=1
     PLAYBACK_ANDROID_PRELOADER=1
 )
@@ -652,6 +671,7 @@ add_custom_command(
 add_custom_target(playback_android_levipack ALL DEPENDS "${PLAYBACK_LEVIPACK_OUTPUT}")
 
 set(PLAYBACK_UNIT_TEST_SOURCES
+    "${PLAYBACK_ROOT}/tests/platform/android/android_native_packet_remap_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/audio/av_audio_decoder_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/audio/preview_audio_test.cpp"
     "${PLAYBACK_ROOT}/tests/unit/audio/wav_decode_test.cpp"
@@ -747,11 +767,10 @@ set(PLAYBACK_INTEGRATION_TEST_SOURCES
 if(PLAYBACK_BUILD_TESTS)
     add_executable(playback_android_unit_tests
         "${PLAYBACK_ROOT}/tests/testing/test_main.cpp"
-        "${PLAYBACK_ROOT}/tests/testing/FakePacketCodec.cpp"
+        "${PLAYBACK_ROOT}/tests/testing/fake_packet_codec.cpp"
         "${PLAYBACK_ROOT}/tests/testing/playback_archive_writer.cpp"
         ${PLAYBACK_UNIT_TEST_SOURCES}
         "${PLAYBACK_ROOT}/src/playback/platform/android/runtime/AndroidNativePacketRemap.cpp"
-        "${PLAYBACK_ROOT}/tests/platform/android/android_native_packet_remap_test.cpp"
         "${PLAYBACK_ROOT}/tests/platform/android/entity_component_probe_test.cpp"
         "${PLAYBACK_ROOT}/tests/platform/android/local_dimension_read_latch_test.cpp"
         "${PLAYBACK_ROOT}/tests/platform/android/android_game_anchors_weather_test.cpp"
@@ -771,7 +790,7 @@ if(PLAYBACK_BUILD_TESTS)
 
     add_executable(playback_android_integration_tests
         "${PLAYBACK_ROOT}/tests/testing/test_main.cpp"
-        "${PLAYBACK_ROOT}/tests/testing/FakePacketCodec.cpp"
+        "${PLAYBACK_ROOT}/tests/testing/fake_packet_codec.cpp"
         "${PLAYBACK_ROOT}/tests/testing/playback_archive_writer.cpp"
         ${PLAYBACK_INTEGRATION_TEST_SOURCES}
     )

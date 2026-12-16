@@ -1,4 +1,4 @@
-#include "GuiScaleHooks.h"
+#include "playback/exporting/GuiScaleHooks.h"
 
 #include "playback/game/AdaptiveHook.h"
 #include "playback/profiles/ActiveProfile.h"

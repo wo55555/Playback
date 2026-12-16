@@ -40,7 +40,6 @@
 #include "testing/fakes/fake_platform_host.h"
 #include "testing/fakes/fake_zip_archive.h"
 #include "testing/playback_archive_writer.h"
-#include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::replay {
@@ -860,53 +859,6 @@ TEST(ReplayWorldSpecTest, GeneratesReplayWorldIds) {
     EXPECT_TRUE(isReplayWorldId(id2));
     EXPECT_NE(id1, id2);
     EXPECT_FALSE(isReplayWorldId("MyWorld"));
-}
-
-TEST(ReplayWorldLifecycleTest, ForwardsNativeSpecWithoutWritingLevelDat) {
-    ReplayWorldSpec spec{};
-    spec.levelName        = "Native Launch";
-    spec.useVoidGenerator = true;
-    spec.spawnX           = 11;
-    spec.spawnY           = 64;
-    spec.spawnZ           = -3;
-    spec.randomSeed       = 0x5EEDC0DELL;
-    spec.platformId       = 7;
-
-    playback::testing::ScopedTempDir temp("replay_native_launch");
-
-    FakeGameRuntime runtime;
-    runtime.caps.worldLaunch = true;
-    runtime.worldsRoot       = temp.path();
-    runtime.inWorld          = false;
-    runtime.inServer         = false;
-
-    ReplayWorldLifecycle lifecycle;
-    auto const           outcome = lifecycle.beginReplayWorld(runtime, spec);
-    EXPECT_TRUE(outcome.ok);
-    EXPECT_FALSE(lifecycle.hasJoinedReplayWorld());
-    ASSERT_EQ(runtime.launchedWorlds.size(), 1u);
-    EXPECT_TRUE(isReplayWorldId(runtime.launchedWorlds.front().first));
-    EXPECT_EQ(runtime.lastLaunchedLevelName, spec.levelName);
-    ASSERT_TRUE(runtime.lastLaunchedSpec.has_value());
-    EXPECT_EQ(runtime.lastLaunchedSpec->levelName, spec.levelName);
-    EXPECT_EQ(runtime.lastLaunchedSpec->useVoidGenerator, true);
-    EXPECT_EQ(runtime.lastLaunchedSpec->spawnX, 11);
-    EXPECT_EQ(runtime.lastLaunchedSpec->spawnY, 64);
-    EXPECT_EQ(runtime.lastLaunchedSpec->spawnZ, -3);
-    EXPECT_EQ(runtime.lastLaunchedSpec->randomSeed, spec.randomSeed);
-
-    std::error_code ec;
-    bool            wroteLevelDat = false;
-    if (std::filesystem::exists(temp.path(), ec)) {
-        for (std::filesystem::recursive_directory_iterator it(temp.path(), ec), end; !ec && it != end;
-             it.increment(ec)) {
-            if (it->path().filename() == "level.dat") {
-                wroteLevelDat = true;
-                break;
-            }
-        }
-    }
-    EXPECT_FALSE(wroteLevelDat);
 }
 
 TEST(ReplayWorldLifecycleTest, RejectsExistingWorldWhenLaunchOrWorldsRootUnavailable) {

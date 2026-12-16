@@ -1,4 +1,4 @@
-#include "testing/FakePacketCodec.h"
+#include "testing/fake_packet_codec.h"
 #include "testing/test_framework.h"
 
 int main(int argc, char** argv) {

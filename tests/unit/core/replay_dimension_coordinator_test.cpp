@@ -9,7 +9,8 @@
 namespace playback::core::replay {
 namespace {
 
-using namespace std::chrono_literals;
+using std::chrono_literals::operator""ms;
+using std::chrono_literals::operator""s;
 using Ensure = DimensionEnsureOutcome;
 using Poll   = DimensionPollOutcome;
 using Status = ports::DimensionTeleportStatus;

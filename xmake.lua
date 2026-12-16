@@ -347,7 +347,7 @@ local function apply_common_target_flags()
             set_toolchains("msvc")
         end
     elseif is_plat("android") then
-        add_defines("PLAYBACK_PLATFORM_ANDROID=1")
+        add_defines("PLAYBACK_PLATFORM_ANDROID=1", "PLAYBACK_ANDROID_PRELOADER=1")
         add_cxflags("-Wall", "-Wextra", "-Wno-unused-parameter", "-fPIC")
     end
 end
@@ -635,23 +635,47 @@ target("playback")
         add_defines("DEBUG")
     end
     add_headerfiles("include/**.h", "src/**.h")
-    add_files("src/**.cpp")
-    remove_files(table.unpack(playback_core_files))
-    remove_files(table.unpack(playback_ui_files))
-    remove_files("src/playback/ui/gallery/**.cpp")
     if pb_os == "android" then
-        remove_files("src/playback/platform/windows/**.cpp")
-        -- Windows-only D3D/Win32 hook and desktop FFmpeg/media TUs; replaced by
-        -- src/playback/platform/android/ + cross-platform abstractions in Phase 4 implementation.
+        local playback_android_mod_files = {
+            "src/playback/audio/ExportAudioCapture.cpp",
+            "src/playback/platform/android/AndroidModEntry.cpp",
+            "src/playback/platform/android/audio/AndroidAudioHooks.cpp",
+            "src/playback/platform/android/audio/AndroidFmodGainStage.cpp",
+            "src/playback/platform/android/AndroidPlatformHost.cpp",
+            "src/playback/platform/android/AndroidFeatureStubs.cpp",
+            "src/playback/platform/android/AndroidJniBridge.cpp",
+            "src/playback/platform/android/audio/AndroidAAudioOutput.cpp",
+            "src/playback/platform/android/input/AndroidInputBridge.cpp",
+            "src/playback/platform/android/renderer/AndroidEglOverlay.cpp",
+            "src/playback/platform/android/renderer/AndroidExportFrameCapture.cpp",
+            "src/playback/platform/android/renderer/AndroidFilePickerOverlay.cpp",
+            "src/playback/platform/android/renderer/AndroidHudOverlay.cpp",
+            "src/playback/platform/android/runtime/AndroidActivityLifecycleHook.cpp",
+            "src/playback/platform/android/runtime/AndroidGameAnchors.cpp",
+            "src/playback/platform/android/runtime/AndroidGameRuntime.cpp",
+            "src/playback/platform/android/runtime/AndroidGameRuntimePort.cpp",
+            "src/playback/platform/android/runtime/AndroidNativePacketCodec.cpp",
+            "src/playback/platform/android/runtime/AndroidNativePacketRemap.cpp",
+            "src/playback/utils/ShellUtils.cpp",
+            "src/playback/state/EditorController.cpp",
+            "src/playback/state/EditorLayoutStore.cpp",
+            "src/playback/app/EditorRuntimeHost.cpp",
+            "src/playback/app/PlaybackUiHost.cpp",
+            "src/playback/screen/select_replay/SelectReplayScreen.cpp",
+            "src/playback/screen/RecordDialogs.cpp",
+        }
+        add_files(table.unpack(playback_android_mod_files))
+        add_files("src/playback/editor/ui/**.cpp")
+        remove_files("src/playback/editor/ui/panels/StatusBarText.cpp")
         local windows_only_files = {
-            "src/playback/exporting/OfflineRenderTimeHooks.cpp",
-            "src/playback/exporting/OfflineRenderPlatformPort.cpp",
-            "src/playback/exporting/ExportDriverPlatformPort.cpp",
             "src/playback/visuals/ReplayContainerKeepOpenHook.cpp",
-            "src/playback/editor/input/EditorInput.cpp",
         }
         remove_files(table.unpack(windows_only_files))
     else
+        add_files("src/**.cpp")
+        remove_files(table.unpack(playback_core_files))
+        remove_files(table.unpack(playback_ui_files))
+        remove_files("src/playback/ui/gallery/**.cpp")
         remove_files("src/playback/platform/android/**.cpp")
     end
     add_includedirs("include", "src")
@@ -852,7 +876,7 @@ target("playback_unit_tests")
     add_includedirs("include", "src", "tests")
     add_files(
         "tests/testing/test_main.cpp",
-        "tests/testing/FakePacketCodec.cpp",
+        "tests/testing/fake_packet_codec.cpp",
         "tests/testing/playback_archive_writer.cpp",
         "src/playback/platform/android/runtime/AndroidNativePacketRemap.cpp"
     )
@@ -875,7 +899,7 @@ target("playback_integration_tests")
     add_deps("playback_core")
     add_packages("snappy", "libzip", "stduuid", "xxhash")
     add_includedirs("include", "src", "tests")
-    add_files("tests/testing/test_main.cpp", "tests/testing/FakePacketCodec.cpp", "tests/testing/playback_archive_writer.cpp")
+    add_files("tests/testing/test_main.cpp", "tests/testing/fake_packet_codec.cpp", "tests/testing/playback_archive_writer.cpp")
     add_files(table.unpack(playback_integration_test_files))
     if is_plat("windows") then
         add_files("tests/platform/windows/downsample_shader_test.cpp")

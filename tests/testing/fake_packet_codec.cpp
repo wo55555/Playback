@@ -1,4 +1,4 @@
-#include "testing/FakePacketCodec.h"
+#include "testing/fake_packet_codec.h"
 
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PersistentChunkCodec.h"
@@ -259,7 +259,11 @@ FakePacketCodec::parsePlayerListEntries(std::string_view payload) const noexcept
 
 namespace {
 namespace Packets = core::protocol::PacketIds;
-using namespace core::recording;
+using core::recording::kLocalPlayerRemapPackets;
+using core::recording::matchesLocalPlayerIdentity;
+using core::recording::remapRuntimeIdIfMatches;
+using core::recording::remapUniqueIdIfMatches;
+using core::recording::remapUuidIfMatches;
 
 enum class Wire { Unique, Runtime, Skin, Player, Links, Pair, List, Score, Identity, Emote, Items, Animation };
 struct Dispatch {

@@ -1,4 +1,4 @@
-﻿#include "IdleDetectionHooks.h"
+#include "playback/exporting/IdleDetectionHooks.h"
 
 #include "playback/editor/input/EditorInput.h"
 #include "playback/exporting/ExportActivity.h"

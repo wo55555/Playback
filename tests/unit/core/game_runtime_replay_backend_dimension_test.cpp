@@ -19,7 +19,8 @@ using playback::testing::fakes::FakePlatformHost;
 using playback::testing::fakes::ScopedFakePlatformHost;
 
 using ports::SnapshotPrepareResult;
-using namespace std::chrono_literals;
+using std::chrono_literals::operator""ms;
+using std::chrono_literals::operator""s;
 
 constexpr auto kStart = std::chrono::steady_clock::time_point{100s};
 

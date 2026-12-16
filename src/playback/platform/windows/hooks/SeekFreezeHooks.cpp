@@ -1,4 +1,4 @@
-﻿#include "SeekFreezeHooks.h"
+#include "playback/editor/graphics/SeekFreezeHooks.h"
 
 #include "playback/core/replay/SeekFreezeController.h"
 #include "playback/editor/input/EditorInput.h"

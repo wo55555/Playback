@@ -814,5 +814,39 @@ TEST(RecordingEngineTest, SkipsEmptyObservedPacketWithoutShiftingCacheOrCounts) 
     EXPECT_EQ(keptFullChunks, 1);
 }
 
+TEST(RecordingEngineTest, AppliesReplayModeProviderAndThumbnailRequestCallback) {
+    testing::ScopedTempDir                       temp("recording_engine_callbacks");
+    testing::fakes::FakePlatformHost             host(temp.path());
+    testing::fakes::ScopedFakePlatformHost const scopedHost(host);
+
+    testing::fakes::FakeGameRuntime runtime;
+    runtime.inWorld = true;
+    runtime.caps    = ports::RuntimeCapabilities{true, true, true, true};
+
+    RecordingEngine engine(runtime, temp.child("replays"));
+
+    bool inReplayMode = true;
+    engine.setReplayModeProvider([&]() { return inReplayMode; });
+    EXPECT_TRUE(engine.isReplayMode());
+    std::string err;
+    EXPECT_FALSE(engine.startRecording(&err));
+    EXPECT_FALSE(err.empty());
+
+    inReplayMode = false;
+    EXPECT_FALSE(engine.isReplayMode());
+
+    int thumbnailRequests = 0;
+    engine.setThumbnailCaptureCallback([]() { return std::vector<uint8_t>{1u, 2u, 3u}; });
+    engine.setThumbnailRequestCallback([&]() { ++thumbnailRequests; });
+
+    err.clear();
+    ASSERT_TRUE(engine.startRecording(&err));
+    for (int tick = 0; tick < RecordingEngine::THUMBNAIL_CAPTURE_TICKS; ++tick) {
+        engine.onGameTick(1, 0);
+    }
+    EXPECT_EQ(thumbnailRequests, 1);
+    engine.discard();
+}
+
 } // namespace
 } // namespace playback

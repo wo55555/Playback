@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
+#include <iterator>
 #include <span>
 #include <string>
 #include <string_view>
@@ -29,6 +30,10 @@ namespace PacketIds = playback::core::protocol::PacketIds;
 using playback::core::recording::ReplayArchiveExporter;
 using playback::platform::io::LibzipArchive;
 using playback::testing::ScopedTempDir;
+
+[[nodiscard]] std::span<uint8_t const> asBytes(std::string_view sv) noexcept {
+    return {reinterpret_cast<uint8_t const*>(sv.data()), sv.size()};
+}
 
 [[nodiscard]] std::string readBinaryFile(std::filesystem::path const& path) {
     std::ifstream in(path, std::ios::binary | std::ios::ate);
@@ -513,6 +518,40 @@ TEST(AsyncArchiveWriterTest, ExportsStagedDirectoryAndReadsBackViaArchiveReader)
     EXPECT_EQ(batch.packets[3].payload, "sub_chunk_0_bytes");
     EXPECT_EQ(batch.packets[4].packetId, PacketIds::SetTime);
     EXPECT_EQ(batch.packets[4].payload, "normal_set_time");
+}
+
+TEST(ChunkCacheCodecTest, WriterSplitsAtRawByteLimitIncludingLengthPrefixes) {
+    static_assert(kMaxCacheShardRawBytes == 256u * 1024u * 1024u);
+    constexpr size_t       byteLimit = 12;
+    testing::ScopedTempDir dir;
+    AsyncArchiveWriter     writer(dir.path(), byteLimit);
+    ASSERT_TRUE(writer.writePersistentChunks({"abc", "x", "abc", "12345678", "z"}));
+    ASSERT_EQ(writer.finish(), dir.path());
+
+    auto const                                  cacheDir = dir.child("level_chunk_caches");
+    std::vector<std::vector<std::string>> const expected{
+        {"abc", "x"},
+        {"12345678"},
+        {"z"}
+    };
+    for (size_t i = 0; i < expected.size(); ++i) {
+        std::ifstream file(cacheDir / (std::to_string(i) + ".bin"), std::ios::binary);
+        ASSERT_TRUE(file.is_open());
+        std::string              compressed{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        std::vector<std::string> decoded;
+        ASSERT_TRUE(decodeChunkCache(asBytes(compressed), decoded, byteLimit));
+        EXPECT_EQ(decoded, expected[i]);
+    }
+    EXPECT_FALSE(std::filesystem::exists(cacheDir / "3.bin"));
+}
+
+TEST(ChunkCacheCodecTest, WriterRejectsSingleEntryExceedingRawByteLimit) {
+    testing::ScopedTempDir dir;
+    AsyncArchiveWriter     writer(dir.path(), 8);
+    ASSERT_TRUE(writer.writePersistentChunks({"12345"}));
+    EXPECT_TRUE(writer.finish().empty());
+    EXPECT_TRUE(writer.hasError());
+    EXPECT_FALSE(std::filesystem::exists(dir.child("level_chunk_caches/0.bin")));
 }
 
 } // namespace

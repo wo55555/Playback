@@ -1,4 +1,4 @@
-﻿#include "OfflineRenderFrameExecutor.h"
+#include "playback/exporting/OfflineRenderFrameExecutor.h"
 
 #include "playback/game/Services.h"
 #include "playback/game/compat/EntityCompat.h"
@@ -89,8 +89,8 @@ bool OfflineRenderFrameExecutor::open(
         restoreClientThrottling();
         return false;
     }
-    mExtraRenders      = settings.extraRenders;
-    mOpen              = true;
+    mExtraRenders = settings.extraRenders;
+    mOpen         = true;
     return true;
 }
 

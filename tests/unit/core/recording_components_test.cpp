@@ -7,7 +7,6 @@
 #include "playback/core/recording/MemorySoundRecorder.h"
 #include "playback/core/recording/ModDataRecorder.h"
 #include "playback/core/recording/PassiveWorldCache.h"
-#include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/recording/RecordingNaming.h"
 #include "playback/packet/CustomPacketFilter.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -25,7 +24,6 @@
 
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
-#include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::recording {
@@ -894,7 +892,7 @@ TEST(GameRuntimeRecordingBackendTest, DimensionTransitionRefreshesSnapshotBounds
 
     // Transition to TheEnd with a fresh live pose.
     runtime.dimensionSnapshot.localDimensionId = 2;
-    runtime.livePose         = ports::LivePose{12.0f, 90.0f, -8.0f, 45.0f, 5.0f, 75.0f, true};
+    runtime.livePose                           = ports::LivePose{12.0f, 90.0f, -8.0f, 45.0f, 5.0f, 75.0f, true};
     backend.commitDimensionTransition(2);
     backend.onDimensionChanged(1, 2);
 
@@ -1094,40 +1092,6 @@ TEST(GameRuntimeRecordingBackendTest, FiltersMovementCustomConfigAndRefreshesRot
     EXPECT_NEAR(parsed->z, -24.25f, 1e-3f);
     EXPECT_NEAR(parsed->yaw, 135.0f, 1e-3f);
     EXPECT_NEAR(parsed->pitch, -12.0f, 1e-3f);
-}
-
-TEST(RecordingEngineTest, AppliesReplayModeProviderAndThumbnailRequestCallback) {
-    testing::ScopedTempDir                       temp("recording_engine_callbacks");
-    testing::fakes::FakePlatformHost             host(temp.path());
-    testing::fakes::ScopedFakePlatformHost const scopedHost(host);
-
-    testing::fakes::FakeGameRuntime runtime;
-    runtime.inWorld = true;
-    runtime.caps    = ports::RuntimeCapabilities{true, true, true, true};
-
-    RecordingEngine engine(runtime, temp.child("replays"));
-
-    bool inReplayMode = true;
-    engine.setReplayModeProvider([&]() { return inReplayMode; });
-    EXPECT_TRUE(engine.isReplayMode());
-    std::string err;
-    EXPECT_FALSE(engine.startRecording(&err));
-    EXPECT_FALSE(err.empty());
-
-    inReplayMode = false;
-    EXPECT_FALSE(engine.isReplayMode());
-
-    int thumbnailRequests = 0;
-    engine.setThumbnailCaptureCallback([]() { return std::vector<uint8_t>{1u, 2u, 3u}; });
-    engine.setThumbnailRequestCallback([&]() { ++thumbnailRequests; });
-
-    err.clear();
-    ASSERT_TRUE(engine.startRecording(&err));
-    for (int tick = 0; tick < RecordingEngine::THUMBNAIL_CAPTURE_TICKS; ++tick) {
-        engine.onGameTick(1, 0);
-    }
-    EXPECT_EQ(thumbnailRequests, 1);
-    engine.discard();
 }
 
 } // namespace

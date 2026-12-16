@@ -1,4 +1,4 @@
-#include "CameraRenderHooks.h"
+#include "playback/editor/graphics/CameraRenderHooks.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/camera/CameraProjectionQueue.h"
@@ -677,7 +677,7 @@ void publishRendererCameraState(LevelRendererPlayer const& level, mce::Camera& c
         || core::camera::dotVec3(direction, direction) <= 0.5f) {
         return;
     }
-    auto const  projectedFov = perspective ? keyframe::fovYFromProjection(projection) : std::nullopt;
+    auto const                  projectedFov = perspective ? keyframe::fovYFromProjection(projection) : std::nullopt;
     float const                 fov = projectedFov ? *projectedFov : core::camera::sanitizeCameraFov(camera.mFov);
     keyframe::CameraRenderState state{
         position.x,
