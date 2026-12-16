@@ -52,12 +52,13 @@ bool ReplayEngine::beginClientTickSeek(
     auto const world          = mBackend.worldState();
     bool const injectionHolds = mBackend.chunkInjectionHoldsReplay();
 
-    bool noOpLanding        = false;
-    bool resumeAfterNoOp    = false;
-    bool hadBulkCatchUp     = false;
-    bool needSnapshotReload = false;
-    int  targetChunkIndex   = 0;
-    int  clampedTarget      = 0;
+    std::optional<bool> pauseNotify;
+    bool                noOpLanding        = false;
+    bool                resumeAfterNoOp    = false;
+    bool                hadBulkCatchUp     = false;
+    bool                needSnapshotReload = false;
+    int                 targetChunkIndex   = 0;
+    int                 clampedTarget      = 0;
 
     {
         std::lock_guard lock(mMutex);
@@ -71,7 +72,7 @@ bool ReplayEngine::beginClientTickSeek(
             && mActiveSeekTarget < 0 && !world.dimensionTransitionPending && !injectionHolds
             && !mDispatch->hasDeferredSnapshot() && !mDispatch->hasPendingChunkBoundary()
             && clampedTarget == mDispatch->currentTick()) {
-            resumeAfterNoOp = std::exchange(mResumeAfterFreezeSeek, false);
+            resumeAfterNoOp = !mActivePauseOnLanding;
             mClock.setPaused(!resumeAfterNoOp);
             mClientTickClock.resetAccumulator();
             if (mClock.isPaused()) {
@@ -80,7 +81,7 @@ bool ReplayEngine::beginClientTickSeek(
             if (mExport.phase() != ReplayExportTimelinePhase::Inactive) {
                 mPreviewPlayheadTick = clampedTarget;
             }
-            mSeekPending.store(false, std::memory_order_release);
+            mSeekPending.store(mPendingSeekTick.has_value(), std::memory_order_release);
             syncAtomicsLocked();
             noOpLanding = true;
         } else {
@@ -102,8 +103,10 @@ bool ReplayEngine::beginClientTickSeek(
                 targetChunkIndex   = static_cast<int>(plan.targetChunkIndex);
             }
         }
+        pauseNotify = takePauseNotificationLocked();
     }
 
+    if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
     if (noOpLanding) {
         mBackend.onSeekFinished(clampedTarget, resumeAfterNoOp);
         return true;
@@ -120,10 +123,6 @@ bool ReplayEngine::beginClientTickSeek(
         if (!mutateDispatch([&](auto& dispatch) {
                 return dispatch.beginChunkSnapshot(targetChunkIndex, mBackend, error);
             })) {
-            std::lock_guard lock(mMutex);
-            mActiveSeekTarget = -1;
-            mSeekPending.store(false, std::memory_order_release);
-            syncAtomicsLocked();
             return false;
         }
         outStartedSnapshot = true;
@@ -155,28 +154,30 @@ void ReplayEngine::finishClientTickSeek() {
         mBackend.setBulkSeekMode(false);
     }
 
-    int  landedTick      = 0;
-    bool resumeAfterSeek = false;
+    std::optional<bool> pauseNotify;
+    int                 landedTick      = 0;
+    bool                resumeAfterSeek = false;
     {
         std::lock_guard lock(mMutex);
         mActiveSeekTarget = -1;
         mExport.clearSeekRequested();
-        mSeekPending.store(false, std::memory_order_release);
+        mSeekPending.store(mPendingSeekTick.has_value(), std::memory_order_release);
         landedTick = mDispatch->appliedTick();
         mClock.setCurrentAndAppliedTick(landedTick);
         if (mExport.phase() != ReplayExportTimelinePhase::Inactive) {
             mPreviewPlayheadTick = landedTick;
         }
         mClientTickClock.markTickAdvanced(std::chrono::steady_clock::now());
-        resumeAfterSeek = std::exchange(mResumeAfterFreezeSeek, false);
-        if (resumeAfterSeek && mExport.phase() == ReplayExportTimelinePhase::Inactive) {
-            mClock.setPaused(false);
-        } else if (mClock.isPaused()) {
+        resumeAfterSeek = !mActivePauseOnLanding && mExport.phase() == ReplayExportTimelinePhase::Inactive;
+        mClock.setPaused(!resumeAfterSeek);
+        pauseNotify = takePauseNotificationLocked();
+        if (mClock.isPaused()) {
             mClientTickClock.freezePartial(0.0f);
         }
         syncAtomicsLocked();
     }
 
+    if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
     mBackend.onSeekFinished(landedTick, resumeAfterSeek);
     mBackend.syncPreviewAfterSeek();
 }
@@ -244,10 +245,10 @@ bool ReplayEngine::tryRedirectClientTickSeek(bool duringChunkInjection) {
         newTargetTick             = previewWorldTargetTickLocked(clampedPlayhead);
         mPendingSeekTick.reset();
         mTickBeforePendingSeek.reset();
-        mExportForceSnapshot   = false;
-        mResumeAfterFreezeSeek = false;
-        mPreviewPlayheadTick   = clampedPlayhead;
-        mActiveSeekTarget      = newTargetTick;
+        mExportForceSnapshot  = false;
+        mActivePauseOnLanding = mPendingPauseOnLanding;
+        mPreviewPlayheadTick  = clampedPlayhead;
+        mActiveSeekTarget     = newTargetTick;
         if (mDispatch->currentTick() < mActiveSeekTarget - kSeekParticleWindowTicks) {
             mClientTickSeekWindowEntered = false;
         }
@@ -273,19 +274,23 @@ void ReplayEngine::tickClientTick() {
         ~ClientTickGuard() { backend.endClientTick(freezeLevel); }
     } guard{mBackend, false};
 
-    auto failSession = [&](std::string_view reason) {
+    auto pauseAtEnd = [&] {
+        std::optional<bool> pauseNotify;
         {
             std::lock_guard lock(mMutex);
-            mExportFailed = true;
+            mClock.setPaused(true);
+            mClientTickClock.resetAccumulator();
+            mClientTickClock.freezePartial(0.0f);
             syncAtomicsLocked();
+            pauseNotify = takePauseNotificationLocked();
         }
-        mBackend.onSessionFailure(reason);
+        if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
     };
 
     try {
         auto world = mBackend.worldState();
         if (world.failed) {
-            failSession("Replay world failed");
+            failReplaySession("Replay world failed");
             return;
         }
 
@@ -300,7 +305,7 @@ void ReplayEngine::tickClientTick() {
             }
             auto const gate = mBackend.prepareMutationForSnapshot();
             if (gate == ports::MutationGateStatus::Failed) {
-                failSession("Backend failed to prepare mutation for snapshot");
+                failReplaySession("Backend failed to prepare mutation for snapshot");
                 return;
             }
             if (gate == ports::MutationGateStatus::Wait) {
@@ -308,7 +313,7 @@ void ReplayEngine::tickClientTick() {
             }
             std::string snapErr;
             if (!mutateDispatch([&](auto& dispatch) { return dispatch.flushDeferredSnapshot(mBackend, &snapErr); })) {
-                failSession(snapErr.empty() ? "Failed to flush deferred snapshot" : snapErr);
+                failReplaySession(snapErr.empty() ? "Failed to flush deferred snapshot" : snapErr);
                 return;
             }
             {
@@ -335,8 +340,7 @@ void ReplayEngine::tickClientTick() {
                 needWorldReady                = true;
             }
             if (mDispatch->isOpen() && !mSnapshotPrimed) {
-                mSnapshotPrimed = true;
-                needPrime       = true;
+                needPrime = true;
             }
         }
         if (needWorldReady) {
@@ -345,11 +349,12 @@ void ReplayEngine::tickClientTick() {
         if (needPrime) {
             std::string snapErr;
             if (!mutateDispatch([&](auto& dispatch) { return dispatch.primeInitialSnapshot(mBackend, &snapErr); })) {
-                failSession(snapErr.empty() ? "Failed to prime initial snapshot" : snapErr);
+                failReplaySession(snapErr.empty() ? "Failed to prime initial snapshot" : snapErr);
                 return;
             }
             {
                 std::lock_guard lock(mMutex);
+                mSnapshotPrimed = true;
                 mClock.setCurrentAndAppliedTick(mDispatch->appliedTick());
                 mPreviewPlayheadTick = mClock.currentTick();
                 mClientTickClock.markTickAdvanced(std::chrono::steady_clock::now());
@@ -393,7 +398,7 @@ void ReplayEngine::tickClientTick() {
         {
             auto const drainStatus = mBackend.drainPendingInjection(injectionDeadline(), isExportSeek);
             if (drainStatus == ports::InjectionDrainStatus::Failed) {
-                failSession("Chunk injection failed");
+                failReplaySession("Chunk injection failed");
                 return;
             }
             if (drainStatus == ports::InjectionDrainStatus::HoldsReplay
@@ -426,7 +431,7 @@ void ReplayEngine::tickClientTick() {
             if (needBoundarySnapshotGate) {
                 auto const snapGate = mBackend.prepareMutationForSnapshot();
                 if (snapGate == ports::MutationGateStatus::Failed) {
-                    failSession("Backend failed to prepare mutation for chunk boundary snapshot");
+                    failReplaySession("Backend failed to prepare mutation for chunk boundary snapshot");
                     return;
                 }
                 if (snapGate == ports::MutationGateStatus::Wait) {
@@ -456,7 +461,7 @@ void ReplayEngine::tickClientTick() {
             if (needDequeueSeek) {
                 auto const seekGate = mBackend.prepareMutationForSeek(gateTargetTick, gateFastForward);
                 if (seekGate == ports::MutationGateStatus::Failed) {
-                    failSession("Backend failed to prepare mutation for seek");
+                    failReplaySession("Backend failed to prepare mutation for seek");
                     return;
                 }
                 if (seekGate == ports::MutationGateStatus::Wait) {
@@ -473,10 +478,10 @@ void ReplayEngine::tickClientTick() {
                         int const totalTicks = std::max(0, mClock.totalTicks());
                         mPendingSeekTick.reset();
                         mTickBeforePendingSeek.reset();
-                        pendingForceSnap       = std::exchange(mExportForceSnapshot, false);
-                        pendingExportSeek      = mExport.seekRequested();
-                        bool const exportAct   = mExport.phase() != ReplayExportTimelinePhase::Inactive;
-                        mResumeAfterFreezeSeek = false;
+                        pendingForceSnap      = std::exchange(mExportForceSnapshot, false);
+                        pendingExportSeek     = mExport.seekRequested();
+                        bool const exportAct  = mExport.phase() != ReplayExportTimelinePhase::Inactive;
+                        mActivePauseOnLanding = pendingExportSeek || exportAct || mPendingPauseOnLanding;
                         if (!pendingExportSeek && !exportAct) {
                             mPreviewPlayheadTick = std::clamp(rawSeek, 0, totalTicks);
                             targetTick           = previewWorldTargetTickLocked(mPreviewPlayheadTick);
@@ -496,7 +501,7 @@ void ReplayEngine::tickClientTick() {
                             startedSnapshot,
                             &seekErr
                         )) {
-                        failSession(seekErr.empty() ? "Failed to begin seek" : seekErr);
+                        failReplaySession(seekErr.empty() ? "Failed to begin seek" : seekErr);
                         return;
                     }
                     if (startedSnapshot) {
@@ -522,7 +527,7 @@ void ReplayEngine::tickClientTick() {
             }
             auto const status = mBackend.drainPendingInjection(injectionDeadline(), isExportSeek);
             if (status == ports::InjectionDrainStatus::Failed) {
-                failSession("Chunk injection failed");
+                failReplaySession("Chunk injection failed");
                 return;
             }
             if (status == ports::InjectionDrainStatus::HoldsReplay
@@ -579,7 +584,7 @@ void ReplayEngine::tickClientTick() {
                             : std::min(deadline, std::chrono::steady_clock::now() + kOuterChunkInjectionBudget * 4);
                     auto const status = mBackend.drainPendingInjection(injectDeadline, isExportSeek);
                     if (status == ports::InjectionDrainStatus::Failed) {
-                        failSession("Chunk injection failed during seek");
+                        failReplaySession("Chunk injection failed during seek");
                         return;
                     }
                     if (status == ports::InjectionDrainStatus::HoldsReplay
@@ -630,12 +635,12 @@ void ReplayEngine::tickClientTick() {
                 if (!mutateDispatch([&](auto& dispatch) {
                         return dispatch.stepOneTick(mBackend, wantBulkCatchUp, reachedEnd, &stepErr);
                     })) {
-                    failSession(stepErr.empty() ? "Failed to step tick during seek" : stepErr);
+                    failReplaySession(stepErr.empty() ? "Failed to step tick during seek" : stepErr);
                     return;
                 }
                 if (reachedEnd) {
                     if (!mBackend.flushSeekLandingChunks()) {
-                        failSession("Failed to flush seek landing chunks at end of replay");
+                        failReplaySession("Failed to flush seek landing chunks at end of replay");
                         return;
                     }
                     if (mBackend.chunkInjectionHoldsReplay()) {
@@ -676,7 +681,7 @@ void ReplayEngine::tickClientTick() {
             }
             if (activeSeekTarget >= 0 && finalTick >= activeSeekTarget) {
                 if (!mBackend.flushSeekLandingChunks()) {
-                    failSession("Failed to flush seek landing chunks");
+                    failReplaySession("Failed to flush seek landing chunks");
                     return;
                 }
                 if (mBackend.chunkInjectionHoldsReplay()) {
@@ -701,7 +706,7 @@ void ReplayEngine::tickClientTick() {
             }
             if (isContinuous) {
                 if (currentTick > exportPhaseTarget) {
-                    failSession("Continuous export replay tick moved past its frame target");
+                    failReplaySession("Continuous export replay tick moved past its frame target");
                     return;
                 }
                 if (currentTick < exportPhaseTarget) {
@@ -710,11 +715,11 @@ void ReplayEngine::tickClientTick() {
                     if (!mutateDispatch([&](auto& dispatch) {
                             return dispatch.stepOneTick(mBackend, false, reachedEnd, &stepErr);
                         })) {
-                        failSession(stepErr.empty() ? "Failed to step continuous export tick" : stepErr);
+                        failReplaySession(stepErr.empty() ? "Failed to step continuous export tick" : stepErr);
                         return;
                     }
                     if (reachedEnd) {
-                        failSession("Replay ended before the continuous export frame target");
+                        failReplaySession("Replay ended before the continuous export frame target");
                         return;
                     }
                     bool interrupted = false;
@@ -752,12 +757,12 @@ void ReplayEngine::tickClientTick() {
                 && !mBackend.worldState().dimensionTransitionPending && !hasDef) {
                 {
                     std::lock_guard lock(mMutex);
-                    mResumeAfterFreezeSeek = !paused;
+                    mActivePauseOnLanding = mClock.isPaused();
                 }
                 bool        startedSnapshot = false;
                 std::string seekErr;
                 if (!beginClientTickSeek(desiredWorldTick, false, false, startedSnapshot, &seekErr)) {
-                    failSession(seekErr.empty() ? "Failed to begin freeze-track seek" : seekErr);
+                    failReplaySession(seekErr.empty() ? "Failed to begin freeze-track seek" : seekErr);
                 }
                 return;
             }
@@ -800,15 +805,11 @@ void ReplayEngine::tickClientTick() {
                 if (!mutateDispatch([&](auto& dispatch) {
                         return dispatch.stepOneTick(mBackend, false, reachedEnd, &stepErr);
                     })) {
-                    failSession(stepErr.empty() ? "Failed to advance preview tick" : stepErr);
+                    failReplaySession(stepErr.empty() ? "Failed to advance preview tick" : stepErr);
                     return;
                 }
                 if (reachedEnd) {
-                    std::lock_guard lock(mMutex);
-                    mClock.setPaused(true);
-                    mClientTickClock.resetAccumulator();
-                    mClientTickClock.freezePartial(0.0f);
-                    syncAtomicsLocked();
+                    pauseAtEnd();
                     break;
                 }
                 bool interrupted = false;
@@ -864,10 +865,6 @@ void ReplayEngine::tickClientTick() {
                         totalTicks  = std::max(0, mClock.totalTicks());
                         currentTick = mDispatch->currentTick();
                         if (playheadNow >= totalTicks && previewWorldTargetTickLocked(playheadNow) == currentTick) {
-                            mClock.setPaused(true);
-                            mClientTickClock.resetAccumulator();
-                            mClientTickClock.freezePartial(0.0f);
-                            syncAtomicsLocked();
                             hitEnd = true;
                         } else {
                             nextPlayhead  = playheadNow + 1;
@@ -875,6 +872,7 @@ void ReplayEngine::tickClientTick() {
                         }
                     }
                 }
+                if (hitEnd) pauseAtEnd();
                 if (hasDef || hitEnd) {
                     break;
                 }
@@ -892,15 +890,11 @@ void ReplayEngine::tickClientTick() {
                     if (!mutateDispatch([&](auto& dispatch) {
                             return dispatch.stepOneTick(mBackend, false, reachedEnd, &stepErr);
                         })) {
-                        failSession(stepErr.empty() ? "Failed to advance freeze-track preview tick" : stepErr);
+                        failReplaySession(stepErr.empty() ? "Failed to advance freeze-track preview tick" : stepErr);
                         return;
                     }
                     if (reachedEnd) {
-                        std::lock_guard lock(mMutex);
-                        mClock.setPaused(true);
-                        mClientTickClock.resetAccumulator();
-                        mClientTickClock.freezePartial(0.0f);
-                        syncAtomicsLocked();
+                        pauseAtEnd();
                         break;
                     }
                     bool interrupted = false;
@@ -929,14 +923,14 @@ void ReplayEngine::tickClientTick() {
                 }
                 {
                     std::lock_guard lock(mMutex);
-                    mPreviewPlayheadTick   = nextPlayhead;
-                    mResumeAfterFreezeSeek = true;
+                    mPreviewPlayheadTick  = nextPlayhead;
+                    mActivePauseOnLanding = mClock.isPaused();
                     syncAtomicsLocked();
                 }
                 bool        startedSnapshot = false;
                 std::string seekErr;
                 if (!beginClientTickSeek(nextWorldTick, false, false, startedSnapshot, &seekErr)) {
-                    failSession(seekErr.empty() ? "Failed to begin freeze-track jump seek" : seekErr);
+                    failReplaySession(seekErr.empty() ? "Failed to begin freeze-track jump seek" : seekErr);
                     return;
                 }
                 if (mBackend.worldState().dimensionTransitionPending) {
@@ -965,9 +959,9 @@ void ReplayEngine::tickClientTick() {
                 settled && (isPausedNow || freezeNow.worldFrozen || (!worldAdvanced && !nextWillAdvance));
         }
     } catch (std::exception const& e) {
-        failSession(e.what());
+        failReplaySession(e.what());
     } catch (...) {
-        failSession("Unknown exception in ReplayEngine::tickClientTick");
+        failReplaySession("Unknown exception in ReplayEngine::tickClientTick");
     }
 }
 

@@ -1196,6 +1196,8 @@ TEST(ReplayEngineTest, SeekAcrossChunksDispatchesModBaselineAndRecordWithExactTi
     replayBackend.modEvents.clear();
     replay.requestSeek(5);
     replay.tickFrame(0.0f);
+    EXPECT_TRUE(replay.isPaused());
+    ASSERT_TRUE(replay.setPaused(false));
     replay.tickFrame(0.05f);
 
     bool sawBaseline = false;

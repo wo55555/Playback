@@ -44,26 +44,25 @@ float ReplayClock::stepPlaybackSpeed(float currentSpeed, int direction) noexcept
 }
 
 void ReplayClock::reset(int totalTicks, bool paused) noexcept {
-    mTotalTicks          = std::max(0, totalTicks);
-    mCurrentTick         = 0;
-    mAppliedTick         = 0;
-    mTickAccumulator     = 0.0f;
-    mPreviewPartialTick  = 0.0f;
-    mPlaybackSpeed       = 1.0f;
-    mClipSpeedScale      = 1.0f;
+    mTotalTicks           = std::max(0, totalTicks);
+    mCurrentTick          = 0;
+    mAppliedTick          = 0;
+    mTickAccumulator      = 0.0f;
+    mPreviewPartialTick   = 0.0f;
+    mPlaybackSpeed        = 1.0f;
+    mClipSpeedScale       = 1.0f;
     mPaused               = paused;
     mExportTimelineActive = false;
     mFreezeTrack.present  = false;
-    mFreezeTrack.enabled = true;
-    mFreezeTrack.locked  = false;
+    mFreezeTrack.enabled  = true;
+    mFreezeTrack.locked   = false;
     mFreezeTrack.keysByTick.clear();
 }
 
 void ReplayClock::setTotalTicks(int totalTicks) noexcept {
-    mTotalTicks       = std::max(0, totalTicks);
-    int const maxTick = std::max(0, mTotalTicks - 1);
-    mCurrentTick      = std::clamp(mCurrentTick, 0, maxTick);
-    mAppliedTick      = std::clamp(mAppliedTick, 0, maxTick);
+    mTotalTicks  = std::max(0, totalTicks);
+    mCurrentTick = std::clamp(mCurrentTick, 0, mTotalTicks);
+    mAppliedTick = std::clamp(mAppliedTick, 0, mTotalTicks);
 }
 
 void ReplayClock::setPaused(bool paused) noexcept { mPaused = paused; }
@@ -71,25 +70,17 @@ void ReplayClock::setPaused(bool paused) noexcept { mPaused = paused; }
 bool ReplayClock::isPaused() const noexcept { return mPaused; }
 
 void ReplayClock::seek(int tick) noexcept {
-    int const maxTick   = std::max(0, mTotalTicks - 1);
-    mCurrentTick        = std::clamp(tick, 0, maxTick);
+    mCurrentTick        = std::clamp(tick, 0, mTotalTicks);
     mTickAccumulator    = 0.0f;
     mPreviewPartialTick = 0.0f;
 }
 
 void ReplayClock::setCurrentAndAppliedTick(int tick) noexcept {
-    int const maxTick   = std::max(0, mTotalTicks - 1);
-    int const clamped   = std::clamp(tick, 0, maxTick);
-    mCurrentTick        = clamped;
-    mAppliedTick        = clamped;
-    mTickAccumulator    = 0.0f;
-    mPreviewPartialTick = 0.0f;
+    seek(tick);
+    mAppliedTick = mCurrentTick;
 }
 
-void ReplayClock::setAppliedTick(int tick) noexcept {
-    int const maxTick = std::max(0, mTotalTicks - 1);
-    mAppliedTick      = std::clamp(tick, 0, maxTick);
-}
+void ReplayClock::setAppliedTick(int tick) noexcept { mAppliedTick = std::clamp(tick, 0, mTotalTicks); }
 
 int ReplayClock::currentTick() const noexcept { return mCurrentTick; }
 
@@ -125,8 +116,7 @@ void ReplayClock::setFreezeTrack(state::editing::model::FreezeTrack const& track
 state::editing::model::FreezeTrack const& ReplayClock::freezeTrack() const noexcept { return mFreezeTrack; }
 
 int ReplayClock::worldTargetTickForPlayhead(int playheadTick) const noexcept {
-    int const maxTick = std::max(0, mTotalTicks - 1);
-    int const clamped = std::clamp(playheadTick, 0, maxTick);
+    int const clamped = std::clamp(playheadTick, 0, mTotalTicks);
     if (mExportTimelineActive || !keyframe::hasActiveFreezeTrack(mFreezeTrack)) {
         return clamped;
     }
@@ -134,73 +124,87 @@ int ReplayClock::worldTargetTickForPlayhead(int playheadTick) const noexcept {
     if (!eval.frozen) {
         return clamped;
     }
-    return static_cast<int>(std::clamp<int64_t>(static_cast<int64_t>(std::floor(eval.clientTick)), 0, maxTick));
+    return static_cast<int>(std::clamp<int64_t>(static_cast<int64_t>(std::floor(eval.clientTick)), 0, mTotalTicks));
 }
 
 void ReplayClock::setExportTimelineActive(bool active) noexcept { mExportTimelineActive = active; }
 
-ReplayClock::FrameAdvance ReplayClock::advanceFrame(float dtSeconds, int maxStepsPerFrame) noexcept {
-    FrameAdvance result{};
-    if (mPaused || mTotalTicks <= 1 || maxStepsPerFrame <= 0) {
-        result.partialTick = mPreviewPartialTick;
-        return result;
+ReplayClock::FrameSimulation
+ReplayClock::simulateFrameAdvance(float dtSeconds, int maxStepsPerFrame, int worldBudget) const noexcept {
+    FrameSimulation frame{{}, mCurrentTick, mAppliedTick, mTickAccumulator};
+    auto&           plan      = frame.plan;
+    float const     clampedDt = std::isfinite(dtSeconds) ? std::clamp(dtSeconds, 0.0f, 0.25f) : 0.0f;
+    if (mPaused || mTotalTicks <= 0 || maxStepsPerFrame <= 0 || clampedDt <= 0.0f) {
+        plan.partialTick = mPreviewPartialTick;
+        return frame;
     }
 
-    float const clampedDt = std::isfinite(dtSeconds) ? std::clamp(dtSeconds, 0.0f, 0.25f) : 0.0f;
-    if (clampedDt <= 0.0f) {
-        result.partialTick = mPreviewPartialTick;
-        return result;
-    }
+    float const effSpeed   = std::clamp(mPlaybackSpeed * mClipSpeedScale, 0.01f, 32.0f);
+    bool const  hasFreeze  = !mExportTimelineActive && keyframe::hasActiveFreezeTrack(mFreezeTrack);
+    frame.accumulator     += clampedDt * 20.0f * effSpeed;
 
-    float const effSpeed  = std::clamp(mPlaybackSpeed * mClipSpeedScale, 0.01f, 32.0f);
-    mTickAccumulator     += clampedDt * 20.0f * effSpeed;
-
-    bool const hasFreeze     = keyframe::hasActiveFreezeTrack(mFreezeTrack);
-    int        playheadSteps = 0;
-
-    while (mTickAccumulator >= 1.0f && playheadSteps < maxStepsPerFrame) {
-        mTickAccumulator -= 1.0f;
-        ++playheadSteps;
-
-        int const nextTick = mCurrentTick + 1;
-        if (nextTick >= mTotalTicks) {
-            mCurrentTick        = std::max(0, mTotalTicks - 1);
-            mPaused             = true;
-            mTickAccumulator    = 0.0f;
-            mPreviewPartialTick = 0.0f;
-            result.reachedEnd   = true;
-            result.partialTick  = 0.0f;
-            return result;
+    while (frame.accumulator >= 1.0f && plan.playheadSteps < maxStepsPerFrame) {
+        if (frame.currentTick >= mTotalTicks) {
+            frame.currentTick = mTotalTicks;
+            plan.reachedEnd   = true;
+            break;
         }
 
-        mCurrentTick = nextTick;
-        if (hasFreeze) {
-            int const targetWorldTick = worldTargetTickForPlayhead(mCurrentTick);
-            if (targetWorldTick == mAppliedTick) {
-                // World stays frozen (no step).
-            } else if (targetWorldTick == mAppliedTick + 1) {
-                ++result.steps;
-                mAppliedTick = targetWorldTick;
-            } else {
-                result.worldSeekTarget = targetWorldTick;
-                mAppliedTick           = targetWorldTick;
-                mPreviewPartialTick    = std::clamp(mTickAccumulator, 0.0f, 0.999f);
-                result.partialTick     = mPreviewPartialTick;
-                return result;
+        int const nextTick   = frame.currentTick + 1;
+        int const worldDelta = hasFreeze ? worldTargetTickForPlayhead(nextTick) - frame.appliedTick : 1;
+        if (worldDelta == 1) {
+            if (plan.worldSteps >= worldBudget) {
+                // Discard deferred time before moving either cursor past an uncommitted step.
+                frame.accumulator = 0.0f;
+                break;
             }
-        } else {
-            ++result.steps;
-            mAppliedTick = mCurrentTick;
+            ++plan.worldSteps;
+            if (frame.appliedTick < mTotalTicks) ++frame.appliedTick;
+        } else if (worldDelta != 0) {
+            // A seek only changes the applied cursor once the caller lands it.
+            plan.worldSeekTarget = frame.appliedTick + worldDelta;
         }
+
+        ++plan.playheadSteps;
+        frame.currentTick  = nextTick;
+        frame.accumulator -= 1.0f;
+        plan.reachedEnd    = nextTick == mTotalTicks;
+        if (plan.reachedEnd || plan.worldSeekTarget) break;
     }
 
-    if (playheadSteps >= maxStepsPerFrame && mTickAccumulator > 1.0f) {
-        mTickAccumulator = std::fmod(mTickAccumulator, 1.0f);
+    if (plan.reachedEnd) {
+        frame.accumulator = 0.0f;
+    } else if (!plan.worldSeekTarget && plan.playheadSteps >= maxStepsPerFrame && frame.accumulator > 1.0f) {
+        frame.accumulator = std::fmod(frame.accumulator, 1.0f);
     }
+    plan.partialTick = std::clamp(frame.accumulator, 0.0f, 0.999f);
+    return frame;
+}
 
-    mPreviewPartialTick = std::clamp(mTickAccumulator, 0.0f, 0.999f);
-    result.partialTick  = mPreviewPartialTick;
-    return result;
+ReplayClock::FrameStepPlan ReplayClock::planFrameAdvance(float dtSeconds, int maxStepsPerFrame) const noexcept {
+    return simulateFrameAdvance(dtSeconds, maxStepsPerFrame, maxStepsPerFrame).plan;
+}
+
+ReplayClock::FrameAdvance ReplayClock::commitFrameAdvance(
+    float dtSeconds,
+    int   maxStepsPerFrame,
+    int   committedWorldSteps,
+    bool  dispatchReachedEnd
+) noexcept {
+    auto const  frame      = simulateFrameAdvance(dtSeconds, maxStepsPerFrame, committedWorldSteps);
+    auto const& plan       = frame.plan;
+    bool const  reachedEnd = plan.reachedEnd || dispatchReachedEnd;
+    mCurrentTick           = frame.currentTick;
+    mAppliedTick           = frame.appliedTick;
+    mTickAccumulator       = reachedEnd ? 0.0f : frame.accumulator;
+    mPreviewPartialTick    = reachedEnd ? 0.0f : plan.partialTick;
+    if (reachedEnd) mPaused = true;
+    return {plan.worldSteps, reachedEnd, plan.worldSeekTarget, mPreviewPartialTick};
+}
+
+ReplayClock::FrameAdvance ReplayClock::advanceFrame(float dtSeconds, int maxStepsPerFrame) noexcept {
+    auto const plan = planFrameAdvance(dtSeconds, maxStepsPerFrame);
+    return commitFrameAdvance(dtSeconds, maxStepsPerFrame, plan.worldSteps);
 }
 
 std::optional<ReplaySampleTime> ReplayClock::entityRenderSampleTime(bool sessionActive) const noexcept {

@@ -226,8 +226,10 @@ private:
         publishDispatch();
         return result;
     }
-    void clearSessionStateLocked() noexcept;
-    void syncAtomicsLocked() noexcept;
+    void                              clearSessionStateLocked() noexcept;
+    void                              syncAtomicsLocked() noexcept;
+    void                              failReplaySession(std::string_view reason);
+    [[nodiscard]] std::optional<bool> takePauseNotificationLocked() noexcept;
     // Caller holds mMutex. Reads only engine state; world and injection facts come from the caller.
     [[nodiscard]] ReplayExportTimelineSettle
     exportTimelineSettleLocked(ports::ReplayWorldState const& world, bool injectionPending) const;
@@ -235,8 +237,8 @@ private:
     void queueExportSeekLocked(int tick, bool forceSnapshot);
     // The tick a pending archive seek left behind. requestSeek moves the clock optimistically; export settle must not.
     // Consumes a queued archive seek. Caller must not hold mMutex. A failed export seek latches mExportFailed.
-    void consumePendingSeek(bool exportActive);
-    void executeFrameSeek(int worldTarget, bool exportActive, bool forceSnapshot);
+    bool consumePendingSeek(bool exportActive);
+    bool executeFrameSeek(int worldTarget, bool exportActive, bool forceSnapshot);
     void finishFrameSeek(bool exportActive);
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
                        sampleEntityAnchorLocked(ReplaySampleTime const& time, std::string_view choice) const;
@@ -277,7 +279,9 @@ private:
     std::optional<int>                      mTickBeforePendingSeek;
     int                                     mPreviewPlayheadTick{0};
     int                                     mActiveSeekTarget{-1};
-    bool                                    mResumeAfterFreezeSeek{false};
+    bool                                    mPendingPauseOnLanding{true};
+    bool                                    mActivePauseOnLanding{true};
+    bool                                    mLastNotifiedPaused{false};
     bool                                    mClientTickSeekWindowEntered{false};
     bool                                    mClientTickBulkCatchUpActive{false};
     bool                                    mClientTickWorldReadyNotified{false};

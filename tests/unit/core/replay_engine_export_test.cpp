@@ -55,7 +55,10 @@ public:
     [[nodiscard]] ports::ReplayWorldState worldState() const override { return world; }
 
     void applyConfigurationPacket(uint16_t, std::string_view) override {}
-    void applyGamePacket(uint16_t, std::string_view) override {}
+    void applyGamePacket(uint16_t, std::string_view) override {
+        ++gamePacketCount;
+        if (unsettleOnGamePacket) settled = false;
+    }
 
     void beginSnapshot(int32_t chunkIndex, format::PlaybackSnapshotContext const&) override {
         ++snapshotCount;
@@ -92,6 +95,8 @@ public:
 
     ports::ReplayWorldState                    world{};
     bool                                       settled{true};
+    bool                                       unsettleOnGamePacket{false};
+    int                                        gamePacketCount{0};
     int                                        snapshotCount{0};
     int32_t                                    lastSnapshotChunk{-1};
     int                                        tickAdvanceCount{0};
@@ -106,8 +111,13 @@ public:
     std::optional<state::editing::model::Vec3> clipHit;
 };
 
-[[nodiscard]] bool
-writeExportArchive(FakeZipArchive& zip, std::filesystem::path const& path, int ticksPerChunk, std::string* error) {
+[[nodiscard]] bool writeExportArchive(
+    FakeZipArchive&              zip,
+    std::filesystem::path const& path,
+    int                          ticksPerChunk,
+    std::string*                 error,
+    bool                         packetPerTick = false
+) {
     PlaybackArchiveWriter writer;
     writer.begin(
         PlaybackArchiveWriteOptions{
@@ -118,8 +128,11 @@ writeExportArchive(FakeZipArchive& zip, std::filesystem::path const& path, int t
         },
         PlaybackSnapshotContext{}
     );
-    writer.recordPacket(PacketIds::SetTime, "tick-marker");
-    for (int i = 0; i < 8; ++i) writer.recordTick();
+    if (!packetPerTick) writer.recordPacket(PacketIds::SetTime, "tick-marker");
+    for (int i = 0; i < 8; ++i) {
+        if (packetPerTick) writer.recordPacket(PacketIds::SetTime, "tick-marker");
+        writer.recordTick();
+    }
     return writer.finishAndSave(zip, path, error);
 }
 
@@ -137,8 +150,8 @@ struct ExportSession {
         host.protocolVersion = 944;
     }
 
-    [[nodiscard]] bool start(int ticksPerChunk = 20) {
-        return writeExportArchive(zip, "memory/export_timeline.playback", ticksPerChunk, &error)
+    [[nodiscard]] bool start(int ticksPerChunk = 20, bool packetPerTick = false) {
+        return writeExportArchive(zip, "memory/export_timeline.playback", ticksPerChunk, &error, packetPerTick)
             && engine.start("memory/export_timeline.playback");
     }
 };
@@ -222,9 +235,9 @@ TEST(ReplayEngineExportTest, ContinuousPrepareAdvancesExactlyOneTick) {
     EXPECT_EQ(session.engine.prepareExportTick(2), ports::ReplayExportTickState::Ready);
     EXPECT_EQ(session.backend.tickAdvanceCount, advancesBefore + 1);
 
-    // Skipping ahead is not a one-tick step; it stays waiting instead of jumping the playhead.
+    // Multi-tick gap advances one committed tick per call and stays waiting instead of jumping the playhead.
     EXPECT_EQ(session.engine.prepareExportTick(4), ports::ReplayExportTickState::Waiting);
-    EXPECT_EQ(session.engine.getCurrentTick(), 2);
+    EXPECT_EQ(session.engine.getCurrentTick(), 3);
 
     // prepare(4) moved the continuous target to 4. A later preview seek still moves the clock, but the settle reports
     // the tick it left behind. Asking for that same target passes the backward check and fails on the pending seek.
@@ -581,6 +594,60 @@ TEST(ReplayEngineExportTest, NonExportTickFrameStillAdvancesAndIgnoresSeekFailur
     EXPECT_FALSE(session.engine.isSeekPending());
     EXPECT_EQ(session.engine.prepareExportTick(3), ports::ReplayExportTickState::Unavailable);
     EXPECT_TRUE(session.engine.isReadyForExport());
+}
+
+TEST(ReplayEngineExportTest, PrepareExportTickResamplesSettlementAfterStepping) {
+    ExportSession session;
+    ASSERT_TRUE(session.start(20, true)) << session.error;
+    ASSERT_FALSE(session.backend.capabilities().usesClientTickLoop);
+    ASSERT_TRUE(session.engine.beginExportTimeline(1));
+    session.engine.tickFrame(1.0f);
+    ASSERT_EQ(session.engine.prepareExportTick(1), ports::ReplayExportTickState::Ready);
+    ASSERT_TRUE(session.engine.finishExportTimelineInitialization());
+    ASSERT_TRUE(session.backend.isReplaySettled());
+
+    int const packetsBefore              = session.backend.gamePacketCount;
+    session.backend.unsettleOnGamePacket = true;
+
+    // Stepping tick 2 dispatches applyGamePacket, which unsettles the backend. prepareExportTick must resample
+    // settlement after stepping and return Waiting until the post-step injection settles.
+    EXPECT_EQ(session.engine.prepareExportTick(2), ports::ReplayExportTickState::Waiting);
+    EXPECT_EQ(session.engine.getCurrentTick(), 2);
+    EXPECT_GT(session.backend.gamePacketCount, packetsBefore);
+    EXPECT_FALSE(session.backend.isReplaySettled());
+
+    EXPECT_EQ(session.engine.prepareExportTick(2), ports::ReplayExportTickState::Waiting);
+    EXPECT_EQ(session.engine.getCurrentTick(), 2);
+
+    session.backend.settled = true;
+    EXPECT_EQ(session.engine.prepareExportTick(2), ports::ReplayExportTickState::Ready);
+    EXPECT_TRUE(session.engine.isReadyForExport());
+}
+
+TEST(ReplayEngineExportTest, PrepareExportTickAdvancesAcrossMultiTickGapInContinuousMode) {
+    ExportSession session;
+    ASSERT_TRUE(session.start()) << session.error;
+    ASSERT_FALSE(session.backend.capabilities().usesClientTickLoop);
+    ASSERT_TRUE(session.engine.beginExportTimeline(1));
+    session.engine.tickFrame(1.0f);
+    ASSERT_EQ(session.engine.prepareExportTick(1), ports::ReplayExportTickState::Ready);
+    ASSERT_TRUE(session.engine.finishExportTimelineInitialization());
+
+    int const startTick      = session.engine.getCurrentTick();
+    int const advancesBefore = session.backend.tickAdvanceCount;
+
+    EXPECT_EQ(session.engine.prepareExportTick(startTick + 3), ports::ReplayExportTickState::Waiting);
+    EXPECT_EQ(session.engine.getCurrentTick(), startTick + 1);
+    EXPECT_EQ(session.backend.tickAdvanceCount, advancesBefore + 1);
+
+    EXPECT_EQ(session.engine.prepareExportTick(startTick + 3), ports::ReplayExportTickState::Waiting);
+    EXPECT_EQ(session.engine.getCurrentTick(), startTick + 2);
+    EXPECT_EQ(session.backend.tickAdvanceCount, advancesBefore + 2);
+
+    EXPECT_EQ(session.engine.prepareExportTick(startTick + 3), ports::ReplayExportTickState::Ready);
+    EXPECT_EQ(session.engine.getCurrentTick(), startTick + 3);
+    EXPECT_EQ(session.engine.getAppliedReplayTick(), startTick + 3);
+    EXPECT_EQ(session.backend.tickAdvanceCount, advancesBefore + 3);
 }
 
 } // namespace

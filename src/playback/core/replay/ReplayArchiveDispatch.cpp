@@ -398,7 +398,20 @@ bool ReplayArchiveDispatch::stepOneTick(
     return true;
 }
 
-bool ReplayArchiveDispatch::stepTicks(int count, ports::IReplayBackend& backend, bool bulkSeek, std::string* error) {
+bool ReplayArchiveDispatch::stepTicks(
+    int                    count,
+    ports::IReplayBackend& backend,
+    bool                   bulkSeek,
+    std::string*           error,
+    int*                   outCommittedSteps,
+    bool*                  outReachedEnd
+) {
+    if (outCommittedSteps) {
+        *outCommittedSteps = 0;
+    }
+    if (outReachedEnd) {
+        *outReachedEnd = false;
+    }
     if (!isOpen()) {
         setOptionalError(error, "ReplayArchiveDispatch: archive is not open");
         return false;
@@ -407,17 +420,30 @@ bool ReplayArchiveDispatch::stepTicks(int count, ports::IReplayBackend& backend,
         return true;
     }
 
-    int const clampedCount = std::max(0, count);
-    for (int i = 0; i < clampedCount; ++i) {
+    int committed = 0;
+    while (committed < count) {
         bool reachedEnd = false;
         if (!stepOneTick(backend, bulkSeek, reachedEnd, error)) {
+            if (outCommittedSteps) {
+                *outCommittedSteps = committed;
+            }
             return false;
         }
-        if (reachedEnd || hasInterruptedTick() || hasDeferredSnapshot()) {
+        if (hasInterruptedTick() || hasDeferredSnapshot()) {
             break;
         }
+        if (reachedEnd) {
+            if (outReachedEnd) {
+                *outReachedEnd = true;
+            }
+            break;
+        }
+        ++committed;
     }
 
+    if (outCommittedSteps) {
+        *outCommittedSteps = committed;
+    }
     return true;
 }
 
@@ -505,7 +531,7 @@ bool ReplayArchiveDispatch::resumeSeekToTick(
     if (hasDeferredSnapshot()) {
         return true;
     }
-    int const maxTick       = std::max(0, mSchedule.totalTicks() - 1);
+    int const maxTick       = std::max(0, mSchedule.totalTicks());
     int const clampedTarget = std::clamp(targetTick, 0, maxTick);
     if (!mHasInFlightTick && clampedTarget <= mCurrentTick) {
         return true;

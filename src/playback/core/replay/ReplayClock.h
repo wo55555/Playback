@@ -18,6 +18,14 @@ public:
         float              partialTick{0.0f};
     };
 
+    struct FrameStepPlan {
+        int                playheadSteps{0};
+        int                worldSteps{0};
+        std::optional<int> worldSeekTarget;
+        bool               reachedEnd{false};
+        float              partialTick{0.0f};
+    };
+
     /// Snaps an arbitrary finite speed to the nearest entry on the PlaybackSpeeds ladder (clamped to [0.05, 20.0]).
     [[nodiscard]] static float snapPlaybackSpeed(float speed) noexcept;
 
@@ -51,12 +59,31 @@ public:
     // Export timelines sample the landed playhead and skip freeze tracks, matching ReplaySession.
     void setExportTimelineActive(bool active) noexcept;
 
+    [[nodiscard]] FrameStepPlan planFrameAdvance(float dtSeconds, int maxStepsPerFrame) const noexcept;
+
+    /// Replay the plan from the same clock state, accepting only dispatched world steps.
+    FrameAdvance commitFrameAdvance(
+        float dtSeconds,
+        int   maxStepsPerFrame,
+        int   committedWorldSteps,
+        bool  dispatchReachedEnd = false
+    ) noexcept;
     [[nodiscard]] FrameAdvance advanceFrame(float dtSeconds, int maxStepsPerFrame = 16) noexcept;
 
     [[nodiscard]] std::optional<ReplaySampleTime> entityRenderSampleTime(bool sessionActive) const noexcept;
     [[nodiscard]] std::optional<ReplaySampleTime> cameraRenderSampleTime(bool sessionActive) const noexcept;
 
 private:
+    struct FrameSimulation {
+        FrameStepPlan plan;
+        int           currentTick;
+        int           appliedTick;
+        float         accumulator;
+    };
+
+    [[nodiscard]] FrameSimulation
+    simulateFrameAdvance(float dtSeconds, int maxStepsPerFrame, int worldBudget) const noexcept;
+
     int                                mTotalTicks{0};
     int                                mCurrentTick{0};
     int                                mAppliedTick{0};

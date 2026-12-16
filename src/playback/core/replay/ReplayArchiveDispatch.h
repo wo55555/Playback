@@ -76,8 +76,14 @@ public:
     [[nodiscard]] bool flushDeferredSnapshot(ports::IReplayBackend& backend, std::string* error = nullptr);
     [[nodiscard]] bool
     stepOneTick(ports::IReplayBackend& backend, bool bulkSeek, bool& outReachedEnd, std::string* error = nullptr);
-    [[nodiscard]] bool
-         stepTicks(int count, ports::IReplayBackend& backend, bool bulkSeek = false, std::string* error = nullptr);
+    [[nodiscard]] bool stepTicks(
+        int                    count,
+        ports::IReplayBackend& backend,
+        bool                   bulkSeek          = false,
+        std::string*           error             = nullptr,
+        int*                   outCommittedSteps = nullptr,
+        bool*                  outReachedEnd     = nullptr
+    );
     void flushCoalescedSeekMoves(ports::IReplayBackend& backend);
     void clearCoalescedSeekMoves() noexcept;
     void clearRecordedPosesForSeek() noexcept;

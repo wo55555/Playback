@@ -227,10 +227,11 @@ TEST(ReplayClockTest, AdvancesPausesAtEndAndSamplesRenderTimes) {
     auto const advEnd = clock.advanceFrame(0.25f);
     EXPECT_EQ(advMid.steps, 5);
     EXPECT_FALSE(advMid.reachedEnd);
+    EXPECT_EQ(advEnd.steps, 2);
     EXPECT_TRUE(advEnd.reachedEnd);
     EXPECT_FALSE(advEnd.worldSeekTarget.has_value());
     EXPECT_TRUE(clock.isPaused());
-    EXPECT_EQ(clock.currentTick(), 9);
+    EXPECT_EQ(clock.currentTick(), 10);
 
     auto const inactiveSample = clock.entityRenderSampleTime(false);
     EXPECT_FALSE(inactiveSample.has_value());
@@ -268,9 +269,12 @@ TEST(ReplayClockTest, HoldsWorldDuringFreezeAndSeeksOnRelease) {
     auto const release = clock.advanceFrame(0.05f);
     EXPECT_EQ(release.worldSeekTarget, std::optional<int>{5});
     EXPECT_EQ(release.steps, 0);
+    EXPECT_FALSE(release.reachedEnd);
+    EXPECT_FALSE(clock.isPaused());
+    EXPECT_EQ(clock.currentTick(), 5);
     EXPECT_TRUE(clock.advanceFrame(0.05f).reachedEnd);
     EXPECT_TRUE(clock.isPaused());
-    EXPECT_EQ(clock.currentTick(), 5);
+    EXPECT_EQ(clock.currentTick(), 6);
 }
 
 // ReplaySession.cpp:916-938 and ReplayPlaybackClock.cpp:111-118. Entity pose trails the camera by one tick;
@@ -425,6 +429,34 @@ TEST(ReplayClockTest, ExportTimelineSkipsFreezeAndTrailsAppliedTick) {
     auto const restored = clock.entityRenderSampleTime(true);
     ASSERT_TRUE(restored.has_value());
     EXPECT_EQ(restored->floorTick(), 1);
+}
+
+// A3-P1-11: ReplayClock cursor range is [0, totalTicks].
+TEST(ReplayClockTest, CursorRangeIncludesTotalTicksEndpoint) {
+    ReplayClock clock;
+    clock.reset(5, false);
+    clock.seek(5);
+    EXPECT_EQ(clock.currentTick(), 5);
+    clock.seek(99);
+    EXPECT_EQ(clock.currentTick(), 5);
+    clock.setCurrentAndAppliedTick(5);
+    EXPECT_EQ(clock.currentTick(), 5);
+    EXPECT_EQ(clock.appliedTick(), 5);
+
+    clock.reset(5, false);
+    auto const adv = clock.advanceFrame(0.25f);
+    EXPECT_EQ(adv.steps, 5);
+    EXPECT_TRUE(adv.reachedEnd);
+    EXPECT_TRUE(clock.isPaused());
+    EXPECT_EQ(clock.currentTick(), 5);
+    EXPECT_EQ(clock.appliedTick(), 5);
+
+    clock.setPaused(false);
+    auto const advAtEnd = clock.advanceFrame(0.05f);
+    EXPECT_EQ(advAtEnd.steps, 0);
+    EXPECT_TRUE(advAtEnd.reachedEnd);
+    EXPECT_TRUE(clock.isPaused());
+    EXPECT_EQ(clock.currentTick(), 5);
 }
 
 // --- ReplayCameraController tests ---
@@ -3182,6 +3214,10 @@ public:
     void               setNativeFollowRecordedPlayer(bool follow) override { nativeFollowRecordedPlayer = follow; }
     [[nodiscard]] bool isNativeFollowThirdPerson() const noexcept override { return nativeFollowThirdPerson; }
     void               setNativeFollowThirdPerson(bool thirdPerson) override { nativeFollowThirdPerson = thirdPerson; }
+    void               setObserverPose(keyframe::CameraRenderState const& pose) override {
+        ++observerPoseCalls;
+        lastObserverPose = pose;
+    }
     [[nodiscard]] std::optional<keyframe::CameraRenderState> nativeCurrentCameraViewpoint() const noexcept override {
         return nativeViewpoint;
     }
@@ -3237,6 +3273,8 @@ public:
     bool                                       nativeFollowRecordedPlayer{false};
     bool                                       nativeFollowThirdPerson{false};
     std::optional<keyframe::CameraRenderState> nativeViewpoint;
+    int                                        observerPoseCalls{0};
+    std::optional<keyframe::CameraRenderState> lastObserverPose;
 };
 
 [[nodiscard]] bool writeMultiChunkR2Archive(
@@ -3245,7 +3283,8 @@ public:
     int                          ticksPerChunk,
     int                          chunkCount,
     bool                         includeConfigPacket,
-    std::string*                 error
+    std::string*                 error,
+    bool                         forceChunkSnapshots = false
 ) {
     std::vector<ports::ZipWriteEntry> entries;
     format::PlaybackMeta              meta;
@@ -3279,7 +3318,7 @@ public:
             writer.writeNextTick();
         }
         std::string const chunkName = "chunk_" + std::to_string(chunk) + ".bin";
-        meta.chunks.insert(chunkName, format::PlaybackChunkMeta{ticksPerChunk, false});
+        meta.chunks.insert(chunkName, format::PlaybackChunkMeta{ticksPerChunk, forceChunkSnapshots && chunk > 0});
         entries.push_back(ports::ZipWriteEntry{chunkName, toByteVector(writer.popBuffer())});
     }
     entries.push_back(ports::ZipWriteEntry{"metadata.json", toByteVector(meta.toJson())});
@@ -3415,8 +3454,8 @@ TEST(ReplayEngineTest, FramePausesAtFinalTickAndNotifiesBackendOnce) {
     session.engine.tickFrame(0.25f);
     EXPECT_TRUE(session.engine.isPaused());
     session.engine.tickFrame(0.25f);
-    EXPECT_EQ(session.engine.getCurrentTick(), 3);
-    EXPECT_EQ(session.engine.getAppliedReplayTick(), 3);
+    EXPECT_EQ(session.engine.getCurrentTick(), 4);
+    EXPECT_EQ(session.engine.getAppliedReplayTick(), 4);
     EXPECT_EQ(session.backend.pausedChanges, std::vector<bool>{true});
 }
 
@@ -3576,7 +3615,7 @@ TEST(ReplayEngineTest, R2ArchiveOpenCompatStatsAndPassThroughHooks) {
     ASSERT_TRUE(engine.requestReloadCurrentReplay(999));
     EXPECT_TRUE(engine.hasPendingReload());
     EXPECT_EQ(backend.lastReloadPath, std::filesystem::path("memory/r2_hooks.playback"));
-    EXPECT_EQ(backend.lastReloadTick, 4);
+    EXPECT_EQ(backend.lastReloadTick, 5);
     ASSERT_GE(backend.callOrder.size(), 2u);
     EXPECT_EQ(backend.callOrder[0], "leaveReplayWorld");
     EXPECT_EQ(backend.callOrder[1], "schedulePendingReload");
@@ -4330,6 +4369,436 @@ TEST(ReplayEngineTest, SnapshotQueriesRemainConsistentUnderConcurrentReads) {
 
     EXPECT_TRUE(engine.isActive());
     engine.requestStop();
+}
+
+// A3-P1-07: Failed initial snapshot prime notifies failure, leaves mSnapshotPrimed false, and does not advance.
+TEST(ReplayEngineTest, FailedInitialSnapshotPrimeNotifiesAndRetriesWithoutAdvancing) {
+    FrameReplayTestSession session;
+    session.backend.world.ready          = false;
+    session.backend.failingSnapshotChunk = 0;
+    session.start(4, 1);
+    ASSERT_TRUE(session.engine.setPaused(false));
+
+    session.backend.world.ready = true;
+    session.engine.tickFrame(0.10f);
+    EXPECT_EQ(session.backend.failures.size(), 1u);
+    EXPECT_EQ(session.backend.endSnapshotCount, 0);
+    EXPECT_EQ(session.backend.observerPoseCalls, 0);
+    EXPECT_TRUE(session.backend.tickAdvancedCalls.empty());
+    EXPECT_EQ(session.engine.getCurrentTick(), 0);
+    EXPECT_EQ(session.engine.getAppliedReplayTick(), 0);
+
+    // Retry once snapshot preparation recovers: initial snapshot primes and playback advances from tick 0.
+    session.backend.failingSnapshotChunk = -1;
+    session.engine.tickFrame(0.05f);
+    EXPECT_EQ(session.backend.failures.size(), 1u);
+    EXPECT_EQ(session.backend.endSnapshotCount, 1);
+    EXPECT_EQ(session.backend.observerPoseCalls, 1);
+    EXPECT_EQ(session.engine.getCurrentTick(), 1);
+    EXPECT_EQ(session.engine.getAppliedReplayTick(), 1);
+    session.engine.requestStop();
+}
+
+// A3-P1-07: Failed seek and failed frame step notify failure and keep the last committed tick.
+TEST(ReplayEngineTest, FailedSeekAndFailedStepKeepLastCommittedTickAndNotifyFailure) {
+    {
+        FrameReplayTestSession session;
+        session.start(4, 2);
+        ASSERT_TRUE(session.engine.setPaused(false));
+        session.engine.tickFrame(0.10f);
+        ASSERT_EQ(session.engine.getCurrentTick(), 2);
+        ASSERT_EQ(session.engine.getAppliedReplayTick(), 2);
+
+        session.backend.failingSnapshotChunk = 1;
+        session.engine.requestSeek(6);
+        session.engine.tickFrame(0.05f);
+        EXPECT_EQ(session.backend.failures.size(), 1u);
+        EXPECT_FALSE(session.engine.isSeekPending());
+        EXPECT_EQ(session.engine.getCurrentTick(), 2);
+        EXPECT_EQ(session.engine.getAppliedReplayTick(), 2);
+        session.engine.requestStop();
+    }
+
+    {
+        FakePlatformHost host;
+        host.gameVersion     = "1.26.60";
+        host.protocolVersion = 944;
+        ScopedFakePlatformHost scopedHost(host);
+        FakeZipArchive         zip;
+        ScopedFakeZipArchive   scopedZip(zip);
+
+        std::string err;
+        ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/fail_step.playback", 3, 2, false, &err, true)) << err;
+
+        R2EngineHooksReplayBackend backend;
+        backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = true};
+        ReplayEngine engine(backend);
+        ASSERT_TRUE(engine.start("memory/fail_step.playback"));
+        ASSERT_TRUE(engine.setPaused(false));
+        engine.tickFrame(0.10f);
+        ASSERT_EQ(engine.getCurrentTick(), 2);
+        ASSERT_EQ(engine.getAppliedReplayTick(), 2);
+
+        // Tick 3 commits cleanly; tick 4 enters chunk 1's forced snapshot and fails.
+        backend.failingSnapshotChunk = 1;
+        engine.tickFrame(0.10f);
+        EXPECT_EQ(backend.failures.size(), 1u);
+        EXPECT_EQ(engine.getCurrentTick(), 3);
+        EXPECT_EQ(engine.getAppliedReplayTick(), 3);
+        engine.requestStop();
+    }
+}
+
+// A3-P1-08: Multi-tick frame advance commits only dispatched ticks when mid-tick interrupt triggers.
+TEST(ReplayEngineTest, FrameMidTickInterruptAdvancesPlayheadOnlyByCommittedTicks) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    FakeZipArchive         zip;
+    ScopedFakeZipArchive   scopedZip(zip);
+
+    std::string err;
+    {
+        PlaybackArchiveWriter writer;
+        writer.begin(
+            PlaybackArchiveWriteOptions{
+                .displayName     = "FrameMidTickInterrupt",
+                .gameVersion     = "1.26.60",
+                .protocolVersion = 944,
+                .ticksPerChunk   = 20,
+            },
+            PlaybackSnapshotContext{}
+        );
+        for (int t = 0; t < 4; ++t) {
+            writer.recordPacket(PacketIds::SetTime, "p1");
+            writer.recordPacket(PacketIds::SetTime, "p2");
+            writer.recordTick();
+        }
+        ASSERT_TRUE(writer.finishAndSave(zip, "memory/frame_mid_tick_interrupt.playback", &err)) << err;
+    }
+
+    R2EngineHooksReplayBackend backend;
+    backend.caps.usesClientTickLoop = false;
+    backend.world                   = ports::ReplayWorldState{.active = true, .joined = true, .ready = true};
+    ReplayEngine engine(backend);
+    ASSERT_TRUE(engine.start("memory/frame_mid_tick_interrupt.playback"));
+    ASSERT_TRUE(engine.setPaused(false));
+
+    // Tick 1 consumes packets 1-2; tick 2 interrupts on packet 3 out of a 3-tick frame plan.
+    backend.interruptAfterGamePacketCount = 3;
+    engine.tickFrame(0.15f);
+    EXPECT_EQ(backend.gamePackets.size(), 3u);
+    EXPECT_EQ(engine.getCurrentTick(), 1);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 1);
+    EXPECT_FALSE(engine.isPaused());
+
+    backend.interruptAfterGamePacketCount = 0;
+    engine.tickFrame(0.05f);
+    EXPECT_EQ(backend.gamePackets.size(), 4u);
+    EXPECT_EQ(engine.getCurrentTick(), 2);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 2);
+    engine.requestStop();
+}
+
+// A3-P1-11: Seeking and advancing to totalTicks works cleanly on ReplayEngine in both loops.
+TEST(ReplayEngineTest, SeekAndAdvanceToTotalTicksWorkCleanly) {
+    {
+        FrameReplayTestSession session;
+        session.start(4, 1);
+        auto& engine = session.engine;
+
+        engine.requestSeek(4);
+        engine.tickFrame(0.0f);
+        EXPECT_FALSE(engine.isSeekPending());
+        EXPECT_TRUE(engine.isPaused());
+        EXPECT_EQ(engine.getCurrentTick(), 4);
+        EXPECT_EQ(engine.getAppliedReplayTick(), 4);
+
+        engine.requestSeek(99);
+        engine.tickFrame(0.0f);
+        EXPECT_EQ(engine.getCurrentTick(), 4);
+        EXPECT_EQ(engine.getAppliedReplayTick(), 4);
+
+        engine.requestSeek(0);
+        engine.tickFrame(0.0f);
+        ASSERT_EQ(engine.getCurrentTick(), 0);
+        ASSERT_TRUE(engine.setPaused(false));
+        engine.tickFrame(0.20f);
+        EXPECT_TRUE(engine.isPaused());
+        EXPECT_EQ(engine.getCurrentTick(), 4);
+        EXPECT_EQ(engine.getAppliedReplayTick(), 4);
+        EXPECT_TRUE(session.backend.failures.empty());
+        engine.requestStop();
+    }
+
+    {
+        FakePlatformHost host;
+        host.gameVersion     = "1.26.60";
+        host.protocolVersion = 944;
+        ScopedFakePlatformHost scopedHost(host);
+        FakeZipArchive         zip;
+        ScopedFakeZipArchive   scopedZip(zip);
+
+        std::string err;
+        ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/client_tick_total.playback", 4, 1, false, &err)) << err;
+
+        R2EngineHooksReplayBackend backend;
+        backend.caps.usesClientTickLoop = true;
+        backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = true, .networkReady = true};
+        ReplayEngine engine(backend);
+        ASSERT_TRUE(engine.start("memory/client_tick_total.playback"));
+
+        engine.requestSeek(4);
+        engine.tickClientTick();
+        EXPECT_EQ(engine.activeSeekTarget(), -1);
+        EXPECT_EQ(engine.getCurrentTick(), 4);
+        EXPECT_EQ(engine.getAppliedReplayTick(), 4);
+
+        engine.requestSeek(99);
+        engine.tickClientTick();
+        EXPECT_EQ(engine.getCurrentTick(), 4);
+        EXPECT_EQ(engine.getAppliedReplayTick(), 4);
+
+        engine.requestSeek(0);
+        engine.tickClientTick();
+        ASSERT_EQ(engine.getCurrentTick(), 0);
+        ASSERT_TRUE(engine.setPaused(false));
+        for (int i = 0; i < 5; ++i) {
+            engine.tickClientTick();
+        }
+        EXPECT_TRUE(engine.isPaused());
+        EXPECT_EQ(engine.getCurrentTick(), 4);
+        EXPECT_EQ(engine.getAppliedReplayTick(), 4);
+        EXPECT_TRUE(backend.failures.empty());
+        engine.requestStop();
+    }
+}
+
+// A3-P2-15: Ordinary requestSeek (including no-op while playing) lands paused; freeze jump resumes.
+TEST(ReplayEngineTest, OrdinarySeekLandsPausedWhileFreezeJumpResumesPlayback) {
+    {
+        FrameReplayTestSession session;
+        session.start(8, 1);
+        auto& engine  = session.engine;
+        auto& backend = session.backend;
+
+        ASSERT_TRUE(engine.setPaused(false));
+        engine.tickFrame(0.10f);
+        ASSERT_EQ(engine.getCurrentTick(), 2);
+        ASSERT_FALSE(engine.isPaused());
+
+        backend.pausedChanges.clear();
+        backend.seekFinishedCalls.clear();
+        engine.requestSeek(2);
+        engine.tickFrame(0.0f);
+        EXPECT_TRUE(engine.isPaused());
+        EXPECT_EQ(backend.pausedChanges, std::vector<bool>{true});
+        EXPECT_EQ(
+            backend.seekFinishedCalls,
+            (std::vector<std::pair<int, bool>>{
+                {2, false}
+        })
+        );
+
+        ASSERT_TRUE(engine.setPaused(false));
+        backend.pausedChanges.clear();
+        backend.seekFinishedCalls.clear();
+        engine.requestSeek(4);
+        engine.tickFrame(0.0f);
+        EXPECT_TRUE(engine.isPaused());
+        EXPECT_EQ(engine.getCurrentTick(), 4);
+        EXPECT_EQ(engine.getAppliedReplayTick(), 4);
+        EXPECT_EQ(backend.pausedChanges, std::vector<bool>{true});
+        EXPECT_EQ(
+            backend.seekFinishedCalls,
+            (std::vector<std::pair<int, bool>>{
+                {4, false}
+        })
+        );
+
+        engine.requestSeek(0);
+        engine.tickFrame(0.0f);
+        engine.setPreviewFreezeTrack(freezeFromTickTwoUntilFive());
+        ASSERT_TRUE(engine.setPaused(false));
+        engine.tickFrame(0.10f);
+        engine.tickFrame(0.10f);
+        ASSERT_EQ(engine.getCurrentTick(), 4);
+        ASSERT_EQ(engine.getAppliedReplayTick(), 2);
+
+        backend.pausedChanges.clear();
+        backend.seekFinishedCalls.clear();
+        engine.tickFrame(0.05f);
+        EXPECT_FALSE(engine.isPaused());
+        EXPECT_EQ(engine.getCurrentTick(), 5);
+        EXPECT_EQ(engine.getAppliedReplayTick(), 5);
+        EXPECT_EQ(backend.pausedChanges, (std::vector<bool>{true, false}));
+        EXPECT_EQ(
+            backend.seekFinishedCalls,
+            (std::vector<std::pair<int, bool>>{
+                {5, true}
+        })
+        );
+        engine.requestStop();
+    }
+
+    {
+        FakePlatformHost host;
+        host.gameVersion     = "1.26.60";
+        host.protocolVersion = 944;
+        ScopedFakePlatformHost scopedHost(host);
+        FakeZipArchive         zip;
+        ScopedFakeZipArchive   scopedZip(zip);
+
+        std::string err;
+        ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/seek_pause_client_tick.playback", 8, 1, false, &err)) << err;
+
+        R2EngineHooksReplayBackend backend;
+        backend.caps.usesClientTickLoop = true;
+        backend.caps.supportsSeekFreeze = true;
+        backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = true, .networkReady = true};
+
+        ReplayEngine engine(backend);
+        ASSERT_TRUE(engine.start("memory/seek_pause_client_tick.playback"));
+        ASSERT_TRUE(engine.setPaused(false));
+        engine.tickClientTick();
+        engine.tickClientTick();
+        ASSERT_EQ(engine.getCurrentTick(), 2);
+        ASSERT_FALSE(engine.isPaused());
+
+        backend.pausedChanges.clear();
+        backend.seekFinishedCalls.clear();
+        engine.requestSeek(2);
+        engine.tickClientTick();
+        EXPECT_TRUE(engine.isPaused());
+        EXPECT_EQ(backend.pausedChanges, std::vector<bool>{true});
+        EXPECT_EQ(
+            backend.seekFinishedCalls,
+            (std::vector<std::pair<int, bool>>{
+                {2, false}
+        })
+        );
+
+        ASSERT_TRUE(engine.setPaused(false));
+        backend.pausedChanges.clear();
+        backend.seekFinishedCalls.clear();
+        engine.requestSeek(4);
+        engine.tickClientTick();
+        EXPECT_TRUE(engine.isPaused());
+        EXPECT_EQ(engine.getCurrentTick(), 4);
+        EXPECT_EQ(backend.pausedChanges, std::vector<bool>{true});
+        EXPECT_EQ(
+            backend.seekFinishedCalls,
+            (std::vector<std::pair<int, bool>>{
+                {4, false}
+        })
+        );
+
+        engine.setPreviewFreezeTrack(freezeFromTickTwoUntilFive());
+        engine.requestSeek(2);
+        engine.tickClientTick();
+        ASSERT_TRUE(engine.setPaused(false));
+        engine.tickClientTick();
+        engine.tickClientTick();
+        ASSERT_EQ(engine.getCurrentTick(), 4);
+        ASSERT_EQ(engine.getAppliedReplayTick(), 2);
+
+        backend.pausedChanges.clear();
+        backend.seekFinishedCalls.clear();
+        engine.tickClientTick();
+        engine.tickClientTick();
+        EXPECT_FALSE(engine.isPaused());
+        EXPECT_EQ(engine.getCurrentTick(), 5);
+        EXPECT_EQ(engine.getAppliedReplayTick(), 5);
+        EXPECT_EQ(backend.pausedChanges, (std::vector<bool>{true, false}));
+        EXPECT_EQ(
+            backend.seekFinishedCalls,
+            (std::vector<std::pair<int, bool>>{
+                {5, true}
+        })
+        );
+        engine.requestStop();
+    }
+}
+
+// A3-P2-16: Client-tick auto-pause at reachedEnd and freeze-track hitEnd notifies onPausedChanged(true) once.
+TEST(ReplayEngineTest, ClientTickAutoPauseAtEndNotifiesBackendOnce) {
+    {
+        FakePlatformHost host;
+        host.gameVersion     = "1.26.60";
+        host.protocolVersion = 944;
+        ScopedFakePlatformHost scopedHost(host);
+        FakeZipArchive         zip;
+        ScopedFakeZipArchive   scopedZip(zip);
+
+        std::string err;
+        ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/client_tick_reached_end.playback", 2, 1, false, &err)) << err;
+
+        R2EngineHooksReplayBackend backend;
+        backend.caps.usesClientTickLoop = true;
+        backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = true, .networkReady = true};
+
+        ReplayEngine engine(backend);
+        ASSERT_TRUE(engine.start("memory/client_tick_reached_end.playback"));
+        ASSERT_TRUE(engine.setPaused(false));
+        backend.pausedChanges.clear();
+
+        engine.tickClientTick();
+        engine.tickClientTick();
+        EXPECT_FALSE(engine.isPaused());
+        EXPECT_TRUE(backend.pausedChanges.empty());
+
+        engine.tickClientTick();
+        engine.tickClientTick();
+        EXPECT_TRUE(engine.isPaused());
+        EXPECT_EQ(engine.getCurrentTick(), 2);
+        EXPECT_EQ(engine.getAppliedReplayTick(), 2);
+        EXPECT_EQ(backend.pausedChanges, std::vector<bool>{true});
+        engine.requestStop();
+    }
+
+    {
+        FakePlatformHost host;
+        host.gameVersion     = "1.26.60";
+        host.protocolVersion = 944;
+        ScopedFakePlatformHost scopedHost(host);
+        FakeZipArchive         zip;
+        ScopedFakeZipArchive   scopedZip(zip);
+
+        std::string err;
+        ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/client_tick_freeze_end.playback", 4, 1, false, &err)) << err;
+
+        R2EngineHooksReplayBackend backend;
+        backend.caps.usesClientTickLoop = true;
+        backend.caps.supportsSeekFreeze = true;
+        backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = true, .networkReady = true};
+
+        ReplayEngine engine(backend);
+        ASSERT_TRUE(engine.start("memory/client_tick_freeze_end.playback"));
+        state::editing::model::FreezeTrack freeze;
+        freeze.present       = true;
+        freeze.enabled       = true;
+        freeze.keysByTick[2] = {.frozen = true, .frozenDelay = 0};
+        engine.setPreviewFreezeTrack(freeze);
+        ASSERT_TRUE(engine.setPaused(false));
+        backend.pausedChanges.clear();
+
+        for (int i = 0; i < 4; ++i) {
+            engine.tickClientTick();
+        }
+        EXPECT_FALSE(engine.isPaused());
+        EXPECT_EQ(engine.getCurrentTick(), 4);
+        EXPECT_EQ(engine.getAppliedReplayTick(), 2);
+        EXPECT_TRUE(backend.pausedChanges.empty());
+
+        engine.tickClientTick();
+        engine.tickClientTick();
+        EXPECT_TRUE(engine.isPaused());
+        EXPECT_EQ(engine.getCurrentTick(), 4);
+        EXPECT_EQ(engine.getAppliedReplayTick(), 2);
+        EXPECT_EQ(backend.pausedChanges, std::vector<bool>{true});
+        engine.requestStop();
+    }
 }
 
 } // namespace
