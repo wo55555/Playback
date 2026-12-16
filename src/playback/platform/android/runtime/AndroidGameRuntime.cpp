@@ -146,11 +146,12 @@ using McSetSimTimeScaleFn = void (*)(void* mc, float scale);
 using LevelSetTimeFn      = void (*)(void* level, int ticks);
 // int(Actor*). Missing the DimensionTypeComponent aborts, so the call is gated by a
 // fault-safe probe of the same entt layout (final load is `ldr w0, [x8, x9, lsl #2]`).
-using DimensionTypeGetterFn = int32_t (*)(void* actor);
-using DeleteVoidFn          = void (*)(void* ptr);
-using CreatePacketFn        = AndroidGameRuntime::RawSharedPtr (*)(int packetId);
-using PacketGetIdFn         = int (*)(void const* pkt);
-using PacketWriteFn         = void (*)(void const* pkt, void* binaryStream);
+using DimensionTypeGetterFn        = int32_t (*)(void* actor);
+using DeleteVoidFn                 = void (*)(void* ptr);
+using CreatePacketFn               = AndroidGameRuntime::RawSharedPtr (*)(int packetId);
+using PacketGetIdFn                = int (*)(void const* pkt);
+using PacketGetSerializationModeFn = uint32_t (*)(void const* pkt);
+using PacketWriteFn                = void (*)(void const* pkt, void* binaryStream);
 using DispatcherHandleFn =
     void (*)(void const* dispatcher, void const* netId, void* callback, AndroidGameRuntime::RawSharedPtr* pktSp);
 
@@ -728,6 +729,23 @@ struct ScopedMcSharedPtr {
         return -1;
     }
     return reinterpret_cast<PacketGetIdFn>(stripTag(getIdFnVa))(pkt);
+}
+
+[[nodiscard]] std::optional<uint32_t>
+getPacketSerializationMode(void const* pkt, AndroidGameAnchors const& a) noexcept {
+    if (!isSanePtr(pkt) || a.packetGetSerializationModeSlot < 0) {
+        return std::nullopt;
+    }
+    uintptr_t const pktVt = readField<uintptr_t>(pkt, 0);
+    if (!isSaneAddr(pktVt)) {
+        return std::nullopt;
+    }
+    uintptr_t const getModeFnVa =
+        readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(pktVt)), a.packetGetSerializationModeSlot * 8);
+    if (!isCodePtrInImage(getModeFnVa, a)) {
+        return std::nullopt;
+    }
+    return reinterpret_cast<PacketGetSerializationModeFn>(stripTag(getModeFnVa))(pkt);
 }
 
 [[nodiscard]] std::string
@@ -5148,7 +5166,11 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
                         if (read.oversized) {
                             warnOversizedPacket(packetId);
                         } else {
-                            cb(ports::ObservedInboundPacket{packetId, std::move(read.bytes), std::nullopt});
+                            cb(ports::ObservedInboundPacket{
+                                packetId,
+                                std::move(read.bytes),
+                                getPacketSerializationMode(pkt, a),
+                            });
                         }
                     }
                 }

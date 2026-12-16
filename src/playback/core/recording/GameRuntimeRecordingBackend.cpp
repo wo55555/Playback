@@ -1,6 +1,7 @@
 #include "playback/core/recording/GameRuntimeRecordingBackend.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/RecordingSnapshotReadiness.h"
@@ -20,6 +21,16 @@
 namespace playback::core::recording {
 
 namespace {
+
+std::optional<int32_t>
+reconstructedTerrainDimension(int32_t current, std::optional<int32_t> staged, std::optional<int32_t> parsed) {
+    if (!staged) return current;
+    if (parsed == staged) return staged;
+    if (!parsed || *parsed == current) return current;
+    // Only a distinct vanilla dimension reliably identifies stale terrain in a potentially synthetic payload.
+    if (*parsed >= 0 && *parsed <= 2) return std::nullopt;
+    return current;
+}
 
 template <typename T>
 void appendMoved(std::vector<T>& dst, std::vector<T>& src) {
@@ -199,7 +210,9 @@ std::string GameRuntimeRecordingBackend::currentWorldName() const {
 
 ports::RecordingViewRotation GameRuntimeRecordingBackend::readLocalViewRotation() const {
     auto* view = nativePortsSnapshot().viewSampler;
-    return view ? view->readLocalViewRotation() : ports::IRecordingBackend::readLocalViewRotation();
+    if (view) return view->readLocalViewRotation();
+    auto const pose = readLivePose();
+    return ports::RecordingViewRotation{pose.pitch, pose.yaw, pose.valid};
 }
 
 int GameRuntimeRecordingBackend::localViewSampleRate() const noexcept {
@@ -284,8 +297,8 @@ void GameRuntimeRecordingBackend::syncWorldSessionLocked(uint64_t sessionId) {
     if (mLocalSourceWorldSessionId && mLocalSourceWorldSessionId != sessionId) {
         resetLocalSourceLocked();
         mDeferredSensitivePackets.dropAllUnresolved();
-        mImmediateReconstructedPackets.clear();
-        mImmediateReconstructedPersistentChunks.clear();
+        mStagedSensitivePackets.dropAllUnresolved();
+        mReconstructedTerrain.clear();
         mStagedDimensionId.reset();
         mStagedPassiveChunks.clear();
         mLastValidPose   = {};
@@ -321,17 +334,33 @@ void GameRuntimeRecordingBackend::onIdleObservedPacket(
     }
 
     auto const semantics = packet::describePacketLifecycle(packetId);
-    if (mNativePorts.worldSnapshot
-        && (packetId == core::protocol::PacketIds::FullChunkData
-            || packetId == core::protocol::PacketIds::SubChunkPacket))
-        return;
+    bool const isChunk =
+        packetId == core::protocol::PacketIds::FullChunkData || packetId == core::protocol::PacketIds::SubChunkPacket;
+    if (mNativePorts.worldSnapshot && isChunk) return;
     if (!isPassiveCachePacket(packetId, semantics)) {
         return;
     }
 
     if (semantics.startsConfigurationEpoch || packetId == core::protocol::PacketIds::StartGame)
         resetLocalSourceLocked();
+    auto const before = mPassiveCache.terrainStats();
     mPassiveCache.observePacket(packetId, std::move(payload), serializationMode);
+    // Only count this observation: active packets share the cache and configuration epochs can reset it.
+    if (isChunk) {
+        auto const after                       = mPassiveCache.terrainStats();
+        mTerrainStats.filteredSubChunkPackets += after.filteredSubChunkPackets - before.filteredSubChunkPackets;
+        mTerrainStats.droppedSubChunkEntries  += after.droppedSubChunkEntries - before.droppedSubChunkEntries;
+        mTerrainStats.degradedBlobTerrainPackets +=
+            after.degradedBlobTerrainPackets - before.degradedBlobTerrainPackets;
+        mTerrainStats.degradedInvalidTerrainPackets +=
+            after.degradedInvalidTerrainPackets - before.degradedInvalidTerrainPackets;
+        mTerrainStats.degradedUnparsedTerrainPackets +=
+            after.degradedUnparsedTerrainPackets - before.degradedUnparsedTerrainPackets;
+        mTerrainStats.deferredTerrainReconstructions +=
+            after.deferredTerrainReconstructions - before.deferredTerrainReconstructions;
+        mTerrainStats.reconstructedTerrainPackets +=
+            after.reconstructedTerrainPackets - before.reconstructedTerrainPackets;
+    }
     refreshPassiveCacheNonEmptyLocked();
 }
 
@@ -343,6 +372,13 @@ TerrainFilterStats GameRuntimeRecordingBackend::terrainStats() const noexcept {
 SensitivePacketStats GameRuntimeRecordingBackend::sensitivePacketStats() const noexcept {
     std::lock_guard lock(mMutex);
     auto            stats         = mDeferredSensitivePackets.stats();
+    auto const      staged        = mStagedSensitivePackets.stats();
+    stats.deferredCount          += staged.deferredCount;
+    stats.flushedRemappedCount   += staged.flushedRemappedCount;
+    stats.flushedRemoteCount     += staged.flushedRemoteCount;
+    stats.droppedOverflowCount   += staged.droppedOverflowCount;
+    stats.droppedUnresolvedCount += staged.droppedUnresolvedCount;
+    stats.droppedFailedCount     += staged.droppedFailedCount;
     stats.droppedUnresolvedCount += mSnapshotDroppedUnresolved;
     stats.droppedFailedCount     += mSnapshotDroppedFailed;
     return stats;
@@ -393,11 +429,13 @@ bool GameRuntimeRecordingBackend::filterObservedPacket(
         auto filter = filterTerrainPacket(packetId, payload, ports::packetCodec());
         if (filter.status == TerrainFilterStatus::DegradedBlobDependent) {
             if (native.terrainCapture) {
-                auto stagedDim = mStagedDimensionId;
-                if (stagedDim) {
-                    auto const dim = extractPacketDimension(packetId, payload);
-                    if (dim && dim != stagedDim) stagedDim.reset();
-                }
+                // An observed wire packet can identify the destination before staging begins.
+                auto const parsed = extractPacketDimension(packetId, payload);
+                auto const dim    = !mStagedDimensionId && parsed && *parsed >= 0 && *parsed <= 2
+                                      ? parsed
+                                      : reconstructedTerrainDimension(mCurrentDimensionId, mStagedDimensionId, parsed);
+                if (!dim) return false;
+                auto const stagedDim = mStagedDimensionId == dim ? mStagedDimensionId : std::nullopt;
                 lock.unlock();
                 auto res = native.terrainCapture->handleBlobDependentTerrainPacket(packetId, payload, stagedDim);
                 lock.lock();
@@ -407,8 +445,9 @@ bool GameRuntimeRecordingBackend::filterObservedPacket(
                 }
                 if (res.disposition == ports::TerrainCaptureDisposition::ReconstructedImmediate) {
                     mTerrainStats.reconstructedTerrainPackets += std::max<std::size_t>(1u, res.packets.size());
-                    appendMoved(mImmediateReconstructedPackets, res.packets);
-                    appendMoved(mImmediateReconstructedPersistentChunks, res.persistentChunks);
+                    auto& terrain                              = mReconstructedTerrain[*dim];
+                    appendMoved(terrain.packets, res.packets);
+                    appendMoved(terrain.persistentChunks, res.persistentChunks);
                     return false;
                 }
             }
@@ -457,8 +496,8 @@ bool GameRuntimeRecordingBackend::filterObservedPacket(
             stagedDim.reset();
         }
     }
-    switch (mDeferredSensitivePackets
-                .processIncoming(packetId, payload, serializationMode, spec, ports::packetCodec(), stagedDim)) {
+    auto& queue = stagedDim ? mStagedSensitivePackets : mDeferredSensitivePackets;
+    switch (queue.processIncoming(packetId, payload, serializationMode, spec, ports::packetCodec(), stagedDim)) {
     case SensitivePacketDecision::PassThrough:
     case SensitivePacketDecision::Remapped:
         if (native.entitySampler) {
@@ -526,8 +565,9 @@ void GameRuntimeRecordingBackend::cancelThumbnailCapture(uint64_t sessionId) {
     visuals::ReplayThumbnailCaptureProvider* provider;
     {
         std::lock_guard lock(mMutex);
-        if (sessionId == 0 || sessionId == mThumbnailSessionId) mThumbnailSessionId = 0;
-        provider = mThumbnailProvider;
+        if (sessionId != 0 && sessionId != mThumbnailSessionId) return;
+        mThumbnailSessionId = 0;
+        provider            = mThumbnailProvider;
     }
     if (provider) provider->cancelReplayThumbnailCapture(sessionId);
 }
@@ -765,8 +805,8 @@ void GameRuntimeRecordingBackend::onRecordingStarted(
     std::unique_lock      lock(mMutex);
     auto const            native = mNativePorts;
     mPassiveCache.clearSyntheticConfigurationPackets();
-    mImmediateReconstructedPackets.clear();
-    mImmediateReconstructedPersistentChunks.clear();
+    mReconstructedTerrain.clear();
+    mRecordingFinished     = false;
     mActiveSessionIdentity = session;
     if (activeTargetUuidLocked() == std::array<uint8_t, 16>{}) {
         mActiveSessionIdentity.localPlayerTargetUuid = core::protocol::kSyntheticRecordedPlayerUuid;
@@ -774,6 +814,7 @@ void GameRuntimeRecordingBackend::onRecordingStarted(
     syncWorldSessionLocked(mRuntime.worldSessionId());
     mTerrainStats = {};
     mDeferredSensitivePackets.clearAndResetStats();
+    mStagedSensitivePackets.clearAndResetStats();
     mSnapshotDroppedUnresolved = 0;
     mSnapshotDroppedFailed     = 0;
     mStagedDimensionId.reset();
@@ -800,15 +841,29 @@ void GameRuntimeRecordingBackend::onRecordingStopped() { finishRecording(false);
 
 void GameRuntimeRecordingBackend::onRecordingAborted() { finishRecording(true); }
 
+void GameRuntimeRecordingBackend::onRecordingFailed(std::string_view /*reason*/) {
+    // RecordingEngine already logged the reason and will follow up with onRecordingAborted().
+    uint64_t sessionId;
+    {
+        std::lock_guard lock(mMutex);
+        if (mRecordingFinished) return;
+        sessionId = mActiveSessionIdentity.sessionId ? mActiveSessionIdentity.sessionId : mThumbnailSessionId;
+    }
+    if (sessionId) cancelThumbnailCapture(sessionId);
+    discardRotationSnapshot();
+    finishRecording(true);
+}
+
 void GameRuntimeRecordingBackend::finishRecording(bool aborted) {
     ports::NativeRecordingPorts native;
     std::size_t                 dropped = 0;
     {
         std::lock_guard lock(mMutex);
-        native = mNativePorts;
-        mImmediateReconstructedPackets.clear();
-        mImmediateReconstructedPersistentChunks.clear();
-        dropped = mDeferredSensitivePackets.dropAllUnresolved();
+        if (mRecordingFinished) return;
+        mRecordingFinished = true;
+        native             = mNativePorts;
+        mReconstructedTerrain.clear();
+        dropped = mDeferredSensitivePackets.dropAllUnresolved() + mStagedSensitivePackets.dropAllUnresolved();
         mStagedDimensionId.reset();
         mStagedPassiveChunks.clear();
         mActiveSessionIdentity = {0, core::protocol::kSyntheticRecordedPlayerUuid};
@@ -1022,11 +1077,13 @@ GameRuntimeRecordingBackend::extractPacketDimension(uint16_t packetId, std::stri
 
 void GameRuntimeRecordingBackend::beginDimensionTransitionStaging(int32_t targetDimensionId) {
     std::unique_lock lock(mMutex);
-    auto const       native     = mNativePorts;
-    auto const       previous   = mStagedDimensionId;
-    bool const       superseded = previous && *previous != targetDimensionId;
+    auto const       native   = mNativePorts;
+    auto const       previous = mStagedDimensionId;
+    if (previous == targetDimensionId) return;
+    bool const superseded = previous && *previous != targetDimensionId;
     if (superseded) {
-        mDeferredSensitivePackets.discardStagedDimension(*previous);
+        mStagedSensitivePackets.dropAllUnresolved();
+        mReconstructedTerrain.erase(*previous);
         mStagedPassiveChunks.clear();
     }
     mStagedDimensionId = targetDimensionId;
@@ -1038,12 +1095,39 @@ void GameRuntimeRecordingBackend::beginDimensionTransitionStaging(int32_t target
 void GameRuntimeRecordingBackend::abortDimensionTransitionStaging() {
     std::unique_lock lock(mMutex);
     auto const       native = mNativePorts;
-    mDeferredSensitivePackets.discardStagedDimension();
+    mStagedSensitivePackets.dropAllUnresolved();
+    if (mStagedDimensionId) mReconstructedTerrain.erase(*mStagedDimensionId);
     mStagedDimensionId.reset();
     mStagedPassiveChunks.clear();
     lock.unlock();
     if (native.terrainCapture) native.terrainCapture->abortDimensionTransitionStaging();
     if (native.entitySampler) native.entitySampler->discardStagedPersistentUpdates(std::nullopt);
+}
+
+void GameRuntimeRecordingBackend::partitionDimensionTransition(
+    int32_t oldDimensionId,
+    int32_t newDimensionId,
+    bool    keepOldPackets
+) {
+    {
+        std::lock_guard lock(mMutex);
+        mCurrentDimensionId = oldDimensionId;
+    }
+    beginDimensionTransitionStaging(newDimensionId);
+    // Completed columns can predate the transition signal. Drain them before the old segment closes.
+    drainNativeTerrain();
+    std::unique_lock lock(mMutex);
+    std::erase_if(mReconstructedTerrain, [&](auto const& entry) {
+        return entry.first != newDimensionId && (!keepOldPackets || entry.first != oldDimensionId);
+    });
+    if (keepOldPackets) return;
+    mDeferredSensitivePackets.dropAllUnresolved();
+    auto* entities = mNativePorts.entitySampler;
+    lock.unlock();
+    if (entities) {
+        ports::RecordingTickDelta discarded;
+        entities->drainPersistentUpdates(discarded);
+    }
 }
 
 void GameRuntimeRecordingBackend::commitDimensionTransition(int32_t newDimensionId) {
@@ -1052,7 +1136,11 @@ void GameRuntimeRecordingBackend::commitDimensionTransition(int32_t newDimension
         resolveRecordingDimensionInfo(newDimensionId, dimSnap.localDimensionId == newDimensionId ? &dimSnap : nullptr);
     std::unique_lock lock(mMutex);
     auto const       native = mNativePorts;
+    // Unresolved origin packets must never be remapped against the destination snapshot.
+    mDeferredSensitivePackets.dropAllUnresolved();
+    std::swap(mDeferredSensitivePackets, mStagedSensitivePackets);
     mDeferredSensitivePackets.promoteStagedDimension(newDimensionId);
+    std::erase_if(mReconstructedTerrain, [=](auto const& entry) { return entry.first != newDimensionId; });
     mCurrentDimensionId = newDimensionId;
     mPassiveCache.setCurrentDimension(newDimensionId);
     if (mStagedDimensionId && *mStagedDimensionId == newDimensionId) {
@@ -1094,21 +1182,46 @@ void GameRuntimeRecordingBackend::onDimensionChanged(int32_t oldDimensionId, int
     if (native.snapshotState) native.snapshotState->onDimensionChanged(oldDimensionId, newDimensionId);
 }
 
+void GameRuntimeRecordingBackend::drainNativeTerrain() {
+    auto* terrain = nativePortsSnapshot().terrainCapture;
+    if (!terrain) return;
+    ports::TerrainCaptureResult ready{};
+    terrain->drainReconstructedTerrain(ready.packets, ready.persistentChunks);
+    if (ready.packets.empty() && ready.persistentChunks.empty()) return;
+    std::lock_guard lock(mMutex);
+    mTerrainStats.reconstructedTerrainPackets += ready.packets.size();
+    for (auto& packet : ready.packets) {
+        auto const parsed = mStagedDimensionId ? extractPacketDimension(packet.packetId, packet.payload) : std::nullopt;
+        auto const dim    = reconstructedTerrainDimension(mCurrentDimensionId, mStagedDimensionId, parsed);
+        if (dim) mReconstructedTerrain[*dim].packets.push_back(std::move(packet));
+    }
+    for (auto& chunk : ready.persistentChunks) {
+        auto dim = mCurrentDimensionId;
+        // Read only the column header; decoding all subchunks would copy the entire terrain payload.
+        format::ByteBuffer header(chunk);
+        auto const         version = header.getVarInt();
+        if (version && version.value() == format::PersistentChunkColumn::FormatVersion && header.getVarInt()
+            && header.getVarInt()) {
+            if (auto id = header.getVarInt()) dim = id.value();
+        }
+        if (dim == mCurrentDimensionId || dim == mStagedDimensionId)
+            mReconstructedTerrain[dim].persistentChunks.push_back(std::move(chunk));
+    }
+}
+
 void GameRuntimeRecordingBackend::flushDeferredTerrainBeforeTick(
     std::vector<core::format::SerializedPacket>& packets,
     std::vector<std::string>&                    persistentChunks
 ) {
-    std::unique_lock lock(mMutex);
+    drainNativeTerrain();
+    std::lock_guard lock(mMutex);
     syncWorldSessionLocked(mRuntime.worldSessionId());
-    appendMoved(packets, mImmediateReconstructedPackets);
-    appendMoved(persistentChunks, mImmediateReconstructedPersistentChunks);
-    if (auto* terrain = mNativePorts.terrainCapture) {
-        lock.unlock();
-        auto const before = packets.size();
-        terrain->drainReconstructedTerrain(packets, persistentChunks);
-        lock.lock();
-        if (packets.size() > before) mTerrainStats.reconstructedTerrainPackets += packets.size() - before;
+    if (auto it = mReconstructedTerrain.find(mCurrentDimensionId); it != mReconstructedTerrain.end()) {
+        appendMoved(packets, it->second.packets);
+        appendMoved(persistentChunks, it->second.persistentChunks);
+        mReconstructedTerrain.erase(it);
     }
+    std::erase_if(mReconstructedTerrain, [this](auto const& entry) { return entry.first != mStagedDimensionId; });
     auto const spec = buildLocalPlayerRemapSpecLocked();
     mDeferredSensitivePackets.drainResolved(spec, ports::packetCodec(), packets);
 }

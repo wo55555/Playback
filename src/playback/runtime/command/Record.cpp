@@ -2,8 +2,8 @@
 
 #include "playback/Playback.h"
 #include "playback/configuration/Config.h"
+#include "playback/platform/windows/recording/WindowsRecordingHost.h"
 #include "playback/ports/IPreferencesStore.h"
-#include "playback/record/Recorder.h"
 #include "playback/screen/RecordControlsHooks.h"
 
 #include "ll/api/command/CommandHandle.h"
@@ -33,22 +33,25 @@ void registerRecordCommand(configuration::CommandConfigStruct& config) {
     );
 
     recordCommand.overload().text("start").execute([](CommandOrigin const&, CommandOutput& output) {
-        auto& recorder = record::Recorder::getInstance();
-        recorder.start();
+        if (auto* host = platform::windows::recording::tryActiveRecordingHost()) {
+            host->startOrResume();
+        }
 
         output.success("playback.command.record.started"_tr());
     });
 
     recordCommand.overload().text("pause").execute([](CommandOrigin const&, CommandOutput& output) {
-        auto& recorder = record::Recorder::getInstance();
-        recorder.pause();
+        if (auto* host = platform::windows::recording::tryActiveRecordingHost()) {
+            host->pause();
+        }
 
         output.success("playback.command.record.paused"_tr());
     });
 
     recordCommand.overload().text("stop").execute([](CommandOrigin const&, CommandOutput& output) {
-        auto& recorder = record::Recorder::getInstance();
-        recorder.stop();
+        if (auto* host = platform::windows::recording::tryActiveRecordingHost()) {
+            host->stopAndSave();
+        }
 
         output.success("playback.command.record.stopped"_tr());
     });

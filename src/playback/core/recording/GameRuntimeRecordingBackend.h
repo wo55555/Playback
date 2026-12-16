@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -90,6 +91,7 @@ public:
     ) override;
     void onRecordingStopped() override;
     void onRecordingAborted() override;
+    void onRecordingFailed(std::string_view reason) override;
     void onPendingRecordingDiscarded() override;
     void onSnapshotConfigurationPackets(std::vector<core::format::SerializedPacket> const& packets) override;
     [[nodiscard]] ports::RecordingPackExportJob takePackExportJob() override;
@@ -112,6 +114,7 @@ public:
          extractPacketDimension(uint16_t packetId, std::string_view payload) const override;
     void beginDimensionTransitionStaging(int32_t targetDimensionId) override;
     void abortDimensionTransitionStaging() override;
+    void partitionDimensionTransition(int32_t oldDimensionId, int32_t newDimensionId, bool keepOldPackets) override;
     void commitDimensionTransition(int32_t newDimensionId) override;
     void onDimensionChanged(int32_t oldDimensionId, int32_t newDimensionId) override;
 
@@ -128,6 +131,7 @@ public:
 private:
     [[nodiscard]] ports::NativeRecordingPorts nativePortsSnapshot() const noexcept;
     void                                      finishRecording(bool aborted);
+    void                                      drainNativeTerrain();
     ports::NativeSnapshotRequest              makeNativeSnapshotRequest(
                      ports::INativeWorldSnapshotSource& source,
                      int32_t                            dimensionId,
@@ -189,6 +193,7 @@ private:
     ports::NativeRecordingPorts                mNativePorts;
     ports::IGameRuntime::InboundPacketObserver mInboundObserver;
     ports::RecordingCaptureCallbacks           mCaptureCallbacks;
+    bool                                       mRecordingFinished{false};
     ports::RecordingSessionIdentity            mActiveSessionIdentity{0, core::protocol::kSyntheticRecordedPlayerUuid};
     visuals::ReplayThumbnailCaptureProvider*   mThumbnailProvider{nullptr};
     uint64_t                                   mThumbnailSessionId{0};
@@ -199,14 +204,14 @@ private:
     PassiveWorldCache            mPassiveCache;
     TerrainFilterStats           mTerrainStats{};
     DeferredSensitivePacketQueue mDeferredSensitivePackets;
+    DeferredSensitivePacketQueue mStagedSensitivePackets;
     uint64_t                     mSnapshotDroppedUnresolved{0};
     uint64_t                     mSnapshotDroppedFailed{0};
     std::atomic<bool>            mPassiveCacheNonEmpty{false};
 
-    std::optional<int32_t>                      mStagedDimensionId;
-    std::vector<core::format::SerializedPacket> mStagedPassiveChunks;
-    std::vector<core::format::SerializedPacket> mImmediateReconstructedPackets;
-    std::vector<std::string>                    mImmediateReconstructedPersistentChunks;
+    std::optional<int32_t>                         mStagedDimensionId;
+    std::vector<core::format::SerializedPacket>    mStagedPassiveChunks;
+    std::map<int32_t, ports::TerrainCaptureResult> mReconstructedTerrain;
 
     EntityMovementTracker                  mEntityMovements;
     uint64_t                               mLocalSourceWorldSessionId{0};

@@ -153,6 +153,43 @@ private:
 
 class FakeRecordingBackend : public IRecordingBackend {
 public:
+    bool isReplayMode() const noexcept override { return false; }
+    bool isInWorldForThumbnail() const noexcept override { return isInWorld(); }
+    void setCaptureCallbacks(ports::RecordingCaptureCallbacks) override {}
+    void onRecordingPaused(bool) override {}
+    void onWorldSessionChanged(uint64_t) override {}
+    void onIdleObservedPacket(uint16_t, std::string, std::optional<uint32_t>) override {}
+    void onPausedObservedPacket(uint16_t, std::string, std::optional<uint32_t>) override {}
+    bool filterObservedPacket(uint16_t, std::string&, std::optional<uint32_t>) override { return true; }
+    void clearPassiveCache() override {}
+    bool hasPassiveCacheData() const noexcept override { return false; }
+
+    bool hasThumbnailProvider() const noexcept override { return false; }
+    void requestThumbnailCapture() override {}
+    void requestThumbnailCapture(uint64_t) override {}
+    void cancelThumbnailCapture(uint64_t) override {}
+    bool saveCapturedThumbnailPng(std::filesystem::path const&) override { return false; }
+    bool saveCapturedThumbnailPng(uint64_t, std::filesystem::path const&) override { return false; }
+    void onSnapshotConfigurationPackets(std::vector<SerializedPacket> const&) override {}
+    ports::RecordingPackExportJob takePackExportJob() override { return {}; }
+    void                          releaseWorkerPool() override {}
+    void                          discardRotationSnapshot() override { rotationPending = false; }
+
+    bool                   isDimensionLoading() const override { return false; }
+    std::optional<int32_t> extractPacketDimension(uint16_t, std::string_view) const override { return std::nullopt; }
+    void                   beginDimensionTransitionStaging(int32_t) override {}
+    void                   abortDimensionTransitionStaging() override {}
+    void                   partitionDimensionTransition(int32_t, int32_t, bool) override {}
+    void                   commitDimensionTransition(int32_t) override {}
+    void                   onDimensionChanged(int32_t, int32_t) override {}
+    void flushDeferredTerrainBeforeTick(std::vector<SerializedPacket>&, std::vector<std::string>&) override {}
+    void collectPendingPacketsDelta(RecordingTickDelta& out) override {
+        flushDeferredTerrainBeforeTick(out.packets, out.persistentChunks);
+    }
+    void collectTickStateDelta(RecordingTickDelta& out, LivePose const*) override { collectTickStateDelta(out); }
+    void clearTickStateCaches() override {}
+    void onChunkSnapshotCommitted(RecordingSnapshotBundle const&) override { clearTickStateCaches(); }
+
     [[nodiscard]] RecordingBackendCapabilities capabilities() const noexcept override { return caps; }
 
     [[nodiscard]] bool isInWorld() const noexcept override { return inWorld; }
@@ -180,6 +217,10 @@ public:
     void onRecordingStarted(std::filesystem::path const& stagingDir) override {
         lastStagingDir = stagingDir;
         ++recordingStartedCalls;
+    }
+
+    void onRecordingStarted(std::filesystem::path const& stagingDir, ports::RecordingSessionIdentity const&) override {
+        onRecordingStarted(stagingDir);
     }
 
     void onRecordingStopped() override { ++recordingStoppedCalls; }
@@ -1303,6 +1344,50 @@ TEST(RecordingEngineTest, InitialSnapshotNotReadyAndPendingDoNotAbortStartupAndU
 class PoseChangingBackend final : public IRecordingBackend {
 public:
     explicit PoseChangingBackend(FakeGameRuntime& runtime) : mRuntime(runtime), mBackend(runtime) {}
+
+    bool                  isReplayMode() const noexcept override { return false; }
+    bool                  isInWorldForThumbnail() const noexcept override { return isInWorld(); }
+    std::string           currentWorldName() const override { return {}; }
+    int64_t               currentLocalPlayerRuntimeId() const override { return 0; }
+    RecordingViewRotation readLocalViewRotation() const override {
+        auto const pose = readLivePose();
+        return {pose.pitch, pose.yaw, pose.valid};
+    }
+    int  localViewSampleRate() const noexcept override { return 20; }
+    void setInboundPacketObserver(IGameRuntime::InboundPacketObserver) override {}
+    void setCaptureCallbacks(ports::RecordingCaptureCallbacks) override {}
+    void onRecordingPaused(bool) override {}
+    void onWorldSessionChanged(uint64_t) override {}
+    void onIdleObservedPacket(uint16_t, std::string, std::optional<uint32_t>) override {}
+    void onPausedObservedPacket(uint16_t, std::string, std::optional<uint32_t>) override {}
+    bool filterObservedPacket(uint16_t, std::string&, std::optional<uint32_t>) override { return true; }
+    void clearPassiveCache() override {}
+    bool hasPassiveCacheData() const noexcept override { return false; }
+
+    bool hasThumbnailProvider() const noexcept override { return false; }
+    void requestThumbnailCapture() override {}
+    void requestThumbnailCapture(uint64_t) override {}
+    void cancelThumbnailCapture(uint64_t) override {}
+    bool saveCapturedThumbnailPng(std::filesystem::path const&) override { return false; }
+    bool saveCapturedThumbnailPng(uint64_t, std::filesystem::path const&) override { return false; }
+    void onRecordingStarted(std::filesystem::path const& path) override { mBackend.onRecordingStarted(path); }
+    void onRecordingFailed(std::string_view) override {}
+    void onPendingRecordingDiscarded() override { onRecordingAborted(); }
+    void onSnapshotConfigurationPackets(std::vector<SerializedPacket> const&) override {}
+    ports::RecordingPackExportJob takePackExportJob() override { return {}; }
+    void                          releaseWorkerPool() override {}
+    void                          discardRotationSnapshot() override { mBackend.discardRotationSnapshot(); }
+
+    bool                   isDimensionLoading() const override { return false; }
+    std::optional<int32_t> extractPacketDimension(uint16_t, std::string_view) const override { return std::nullopt; }
+    void                   beginDimensionTransitionStaging(int32_t) override {}
+    void                   abortDimensionTransitionStaging() override {}
+    void                   partitionDimensionTransition(int32_t, int32_t, bool) override {}
+    void                   commitDimensionTransition(int32_t) override {}
+    void                   onDimensionChanged(int32_t, int32_t) override {}
+    void flushDeferredTerrainBeforeTick(std::vector<SerializedPacket>&, std::vector<std::string>&) override {}
+    void collectPendingPacketsDelta(RecordingTickDelta&) override {}
+    void clearTickStateCaches() override { mBackend.clearTickStateCaches(); }
 
     RecordingBackendCapabilities capabilities() const noexcept override { return mBackend.capabilities(); }
     bool                         isInWorld() const noexcept override { return mBackend.isInWorld(); }

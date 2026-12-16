@@ -1,4 +1,4 @@
-﻿#include "ClientTickHooks.h"
+#include "ClientTickHooks.h"
 #include "WindowCloseGuard.h"
 
 #include "playback/Playback.h"
@@ -10,9 +10,9 @@
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/game/AdaptiveHook.h"
 #include "playback/game/compat/ClientLevelCompat.h"
+#include "playback/platform/windows/recording/WindowsChunkMutationBarrier.h"
+#include "playback/platform/windows/recording/WindowsRecordingHost.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/record/ChunkMutationBarrier.h"
-#include "playback/record/Recorder.h"
 #include "playback/replay/WindowsReplayHookBridge.h"
 
 #include "ll/api/memory/Hook.h"
@@ -33,7 +33,6 @@
 #include <utility>
 
 namespace playback::runtime {
-using namespace playback::record;
 using namespace playback::replay;
 
 namespace {
@@ -62,7 +61,9 @@ struct NativeLevelTickScope {
 void tickPlayback() {
     switch (playback::Playback::getInstance().getMode()) {
     case playback::PlaybackMode::Record:
-        Recorder::getInstance().endTick(false);
+        if (auto* host = platform::windows::recording::tryActiveRecordingHost()) {
+            host->onClientTick();
+        }
         break;
     case playback::PlaybackMode::Replay:
         if (auto* bridge = tryActiveReplayHookBridge()) {
@@ -136,6 +137,9 @@ void finishClientUpdate(ClientInstance& self, bool isInitFinished) {
     auto* session = tryActiveReplaySession();
     if (bridge) {
         bridge->updateControlPlane();
+    }
+    if (auto* host = platform::windows::recording::tryActiveRecordingHost()) {
+        host->onClientUpdate();
     }
     audio::preview::update(
         session && session->isActive(),
@@ -217,7 +221,7 @@ LL_TYPE_INSTANCE_HOOK(
     &game::compat::ClientLevelT::$_subTick,
     void
 ) {
-    ChunkMutationBarrier::setActiveLevel(this);
+    platform::windows::recording::ChunkMutationBarrier::setActiveLevel(this);
 
     auto const offlineTick = claimOfflineTick();
     if (offlineTick.controlled) {
@@ -227,14 +231,15 @@ LL_TYPE_INSTANCE_HOOK(
         int const beforeReplayTick = session ? session->getAppliedReplayTick() : -1;
         tickPlayback();
         origin();
-        [[maybe_unused]] auto tickBoundary    = ChunkMutationBarrier::enterTickBoundary(*this);
-        int const             afterReplayTick = session ? session->getAppliedReplayTick() : -1;
+        [[maybe_unused]] auto tickBoundary =
+            platform::windows::recording::ChunkMutationBarrier::enterTickBoundary(*this);
+        int const afterReplayTick = session ? session->getAppliedReplayTick() : -1;
         completeOfflineTick(*offlineTick.token, beforeReplayTick, afterReplayTick);
         return;
     }
 
     origin();
-    [[maybe_unused]] auto tickBoundary = ChunkMutationBarrier::enterTickBoundary(*this);
+    [[maybe_unused]] auto tickBoundary = platform::windows::recording::ChunkMutationBarrier::enterTickBoundary(*this);
     // Level::tick bumps the tick counter after _subTick; actors such as lingering clouds time their particles by it.
     NativeLevelTickScope nativeTick([this] {
         origin();

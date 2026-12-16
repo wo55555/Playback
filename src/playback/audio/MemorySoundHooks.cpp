@@ -2,9 +2,9 @@
 
 #include "playback/game/AdaptiveHook.h"
 #include "playback/game/sym/GameSymbols.h"
+#include "playback/platform/windows/recording/WindowsNativeCaptureEvents.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
-#include "playback/record/Recorder.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -42,20 +42,21 @@ void recordMemorySoundIfActive(
     bool                isTTS
 ) {
     if (gReplayingMemorySound || data == nullptr || dataSize == 0 || dataSize > MaxMemorySoundBytes) return;
-    auto& recorder = record::Recorder::getInstance();
-    if (!recorder.isActive() || recorder.isPaused()) return;
-    recorder.recordMemorySound(
-        soundName.getUtf8StringView(),
-        data,
-        static_cast<size_t>(dataSize),
-        is3D,
-        minDistance,
-        maxDistance,
-        volume,
-        pitch,
-        useLegacyMaxDistance,
-        isTTS
-    );
+    auto& events = platform::windows::recording::WindowsNativeCaptureEvents::instance();
+    if (events.isCaptureActive() && !events.isCapturePaused()) {
+        events.emitMemorySound(
+            soundName.getUtf8StringView(),
+            data,
+            static_cast<std::size_t>(dataSize),
+            is3D,
+            minDistance,
+            maxDistance,
+            volume,
+            pitch,
+            useLegacyMaxDistance,
+            isTTS
+        );
+    }
 }
 
 template <typename T>

@@ -996,6 +996,7 @@ def check_no_retired_legacy_modules() -> list[str]:
         "src/playback/replay/EntityVisibilitySync.h",
         "src/playback/replay/EntityVisibilitySync.cpp",
         "src/playback/replay/handlers",
+        "src/playback/record",
     )
     for rel in retired_paths:
         if (ROOT / rel).exists():

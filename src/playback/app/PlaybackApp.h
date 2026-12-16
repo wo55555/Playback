@@ -15,7 +15,6 @@
 class Level;
 
 namespace playback::ports {
-class IRecordingSession;
 class IReplaySession;
 } // namespace playback::ports
 
@@ -55,21 +54,20 @@ public:
     void logStartupDiagnostics();
 
 private:
-    Playback&                                 mOwner;
-    configuration::Config                     mConfig;
-    platform::PlatformBundle                  mPlatformBundle;
-    std::unique_ptr<ports::IReplaySession>    mReplaySessionAdapter;
-    std::unique_ptr<ports::IRecordingSession> mRecordingSession;
-    EditorRuntimeHost                         mEditorRuntime;
-    std::set<ll::event::ListenerPtr>         mEventListeners;
-    std::atomic<PlaybackMode>                mMode{PlaybackMode::Unknown};
-    std::string                              mLevelId;
-    bool                                     mCameraRenderInstalled{};
-    bool                                     mGuiScaleInstalled{};
-    bool                                     mRuntimeInstalled{};
-    bool                                     mActiveRuntime{};
-    bool                                     mShutDown{};
-    bool                                     mDiagnosticsLogged{};
+    Playback&                              mOwner;
+    configuration::Config                  mConfig;
+    platform::PlatformBundle               mPlatformBundle;
+    std::unique_ptr<ports::IReplaySession> mReplaySessionAdapter;
+    EditorRuntimeHost                      mEditorRuntime;
+    std::set<ll::event::ListenerPtr>       mEventListeners;
+    std::atomic<PlaybackMode>              mMode{PlaybackMode::Unknown};
+    std::string                            mLevelId;
+    bool                                   mCameraRenderInstalled{};
+    bool                                   mGuiScaleInstalled{};
+    bool                                   mRuntimeInstalled{};
+    bool                                   mActiveRuntime{};
+    bool                                   mShutDown{};
+    bool                                   mDiagnosticsLogged{};
 };
 
 } // namespace playback::app

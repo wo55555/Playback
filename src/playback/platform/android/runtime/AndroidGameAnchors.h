@@ -58,10 +58,10 @@ struct AndroidGameAnchors {
     uintptr_t   vtableNetEventCallback     = 0;
     uintptr_t   vtableClientNetworkHandler = 0;
     std::string clientNetworkHandlerRttiClass;
-    uintptr_t   vtableSoundSystemFMOD = 0;
+    uintptr_t   vtableSoundSystemFMOD       = 0;
     uintptr_t   vtableBgfxRendererContextGL = 0;
-    uintptr_t   vtablePacket          = 0;
-    uintptr_t   vtableGuiData         = 0;
+    uintptr_t   vtablePacket                = 0;
+    uintptr_t   vtableGuiData               = 0;
 
     // Primary vtable slot counts
     int ciSlotCount              = 0;
@@ -398,8 +398,10 @@ struct AndroidGameAnchors {
     int       loopbackSendToClientSlot  = -1;
     uintptr_t loopbackSendToClientVa    = 0;
 
-    int     packetGetIdSlot           = -1;
-    int     packetGetNameSlot         = -1;
+    int     packetGetIdSlot   = -1;
+    int     packetGetNameSlot = -1;
+    int     packetGetSerializationModeSlot{-1};
+    int     packetSetSerializationModeSlot{-1};
     int     packetWriteWithModeSlot   = -1;
     int     packetWriteWithCtxSlot    = -1;
     int     packetWriteSlot           = -1;
@@ -573,17 +575,17 @@ struct AndroidGameAnchors {
     std::vector<std::string> errors;
     std::vector<std::string> notes;
 
-    [[nodiscard]] bool        hasCoreCameraHooks() const noexcept;
-    [[nodiscard]] bool        hasPacketHooks() const noexcept;
-    [[nodiscard]] bool        hasPacketReplayHooks() const noexcept;
-    [[nodiscard]] bool        hasPhase1PacketLayouts() const noexcept;
-    [[nodiscard]] bool        hasPhase2PacketLayouts() const noexcept;
-    [[nodiscard]] bool        hasWorldLaunchHooks() const noexcept;
-    [[nodiscard]] bool        hasWorldTimeHooks() const noexcept;
-    [[nodiscard]] bool        hasLevelSimPauseHooks() const noexcept;
-    [[nodiscard]] bool        hasLocalDimensionHooks() const noexcept;
-    [[nodiscard]] bool        hasDimensionTeleportHooks() const noexcept;
-    [[nodiscard]] bool        hasDimensionAckHooks() const noexcept;
+    [[nodiscard]] bool hasCoreCameraHooks() const noexcept;
+    [[nodiscard]] bool hasPacketHooks() const noexcept;
+    [[nodiscard]] bool hasPacketReplayHooks() const noexcept;
+    [[nodiscard]] bool hasPhase1PacketLayouts() const noexcept;
+    [[nodiscard]] bool hasPhase2PacketLayouts() const noexcept;
+    [[nodiscard]] bool hasWorldLaunchHooks() const noexcept;
+    [[nodiscard]] bool hasWorldTimeHooks() const noexcept;
+    [[nodiscard]] bool hasLevelSimPauseHooks() const noexcept;
+    [[nodiscard]] bool hasLocalDimensionHooks() const noexcept;
+    [[nodiscard]] bool hasDimensionTeleportHooks() const noexcept;
+    [[nodiscard]] bool hasDimensionAckHooks() const noexcept;
     // Call on the server thread with a live level and player. Returns whether the request was dispatched.
     [[nodiscard]] bool requestPlayerChangeDimension(
         void*                level,
@@ -895,13 +897,11 @@ particleEngineTimeOffsets(uint32_t const* words, size_t count, size_t steadyCloc
 
 } // namespace arm64decode
 
-[[nodiscard]] AndroidGameAnchors        resolveAndroidGameAnchors();
-void                                    prefetchAndroidGameAnchorsAsync();
-void                                    cancelAndroidGameAnchorsPrefetch();
-[[nodiscard]] AndroidGameAnchors        takeOrResolveAndroidGameAnchors(
-    double* outMainWaitMs = nullptr,
-    bool*   outPrefetched = nullptr
-);
+[[nodiscard]] AndroidGameAnchors resolveAndroidGameAnchors();
+void                             prefetchAndroidGameAnchorsAsync();
+void                             cancelAndroidGameAnchorsPrefetch();
+[[nodiscard]] AndroidGameAnchors
+takeOrResolveAndroidGameAnchors(double* outMainWaitMs = nullptr, bool* outPrefetched = nullptr);
 [[nodiscard]] AndroidGameAnchors const& cachedAndroidGameAnchors();
 
 #ifdef PLAYBACK_OFFLINE_ELF_LOADER

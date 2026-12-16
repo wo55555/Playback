@@ -4,9 +4,9 @@
 #include "playback/editor/ReplayUI.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/game/AdaptiveHook.h"
+#include "playback/platform/windows/recording/WindowsRecordingHost.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
-#include "playback/record/Recorder.h"
 #include "playback/replay/WindowsReplayHookBridge.h"
 #include "playback/state/recording/RecordingViewModel.h"
 
@@ -66,29 +66,36 @@ toCoreIndicatorPosition(configuration::RecordingIndicatorPosition pos) noexcept 
         || exporting::isOfflineRenderActivityActive();
 }
 
+[[nodiscard]] bool isThumbnailPending() noexcept {
+    auto const* host = platform::windows::recording::tryActiveRecordingHost();
+    return host && host->isThumbnailPending();
+}
+
 RecordUiState recordUiState() {
-    auto const& recorder = record::Recorder::getInstance();
-    return core::ui::computeRecordUiState(replayContextActive(), recorder.isActive(), recorder.isPaused());
+    auto const* host = platform::windows::recording::tryActiveRecordingHost();
+    return core::ui::computeRecordUiState(replayContextActive(), host && host->isActive(), host && host->isPaused());
 }
 
 bool indicatorVisible() {
     return core::ui::isRecordingIndicatorVisible(
         recordUiState(),
         toCoreIndicatorPosition(recordingIndicatorPosition()),
-        record::Recorder::getInstance().isThumbnailPending()
+        isThumbnailPending()
     );
 }
 
 std::string formatRecordedTime() {
-    return core::ui::formatRecordedDuration(record::Recorder::getInstance().recordedTicks());
+    auto const* host = platform::windows::recording::tryActiveRecordingHost();
+    return core::ui::formatRecordedDuration(host ? static_cast<int>(host->recordedTicks()) : 0);
 }
 
 int64_t hudSignature() {
+    auto const* host = platform::windows::recording::tryActiveRecordingHost();
     return core::ui::computeRecordingHudSignature(
         recordUiState(),
         toCoreIndicatorPosition(recordingIndicatorPosition()),
-        record::Recorder::getInstance().recordedTicks(),
-        record::Recorder::getInstance().isThumbnailPending()
+        host ? static_cast<int>(host->recordedTicks()) : 0,
+        host && host->isThumbnailPending()
     );
 }
 
@@ -131,36 +138,37 @@ void registerPauseControls(PauseScreenController& ctrl) {
 
     auto* const controller = &ctrl;
     ctrl.registerButtonPressedHandler(ctrl._getNameId(std::string(kButtonToggle)), [controller](UIPropertyBag*) {
-        auto& recorder = record::Recorder::getInstance();
+        auto* host = platform::windows::recording::tryActiveRecordingHost();
+        if (!host) return ::ui::ViewRequest::ConsumeEvent;
         switch (recordUiState()) {
         case RecordUiState::Hidden:
             return ::ui::ViewRequest::ConsumeEvent;
         case RecordUiState::Recording:
-            recorder.pause();
+            host->pause();
             break;
         default:
-            recorder.start();
+            host->startOrResume();
             break;
         }
         return closePauseScreen(*controller);
     });
     ctrl.registerButtonPressedHandler(ctrl._getNameId(std::string(kButtonFinish)), [controller](UIPropertyBag*) {
-        auto& recorder = record::Recorder::getInstance();
-        if (!recorder.isActive()) return ::ui::ViewRequest::ConsumeEvent;
+        auto* host = platform::windows::recording::tryActiveRecordingHost();
+        if (!host || !host->isActive()) return ::ui::ViewRequest::ConsumeEvent;
         if (!recordDialogsAvailable()) {
-            recorder.stop();
+            host->stopAndSave();
             return closePauseScreen(*controller);
         }
-        if (recorder.finishToPending()) editor::openRecordingDialog(state::recording::RecordDialogKind::SaveName);
+        if (host->finishToPending()) editor::openRecordingDialog(state::recording::RecordDialogKind::SaveName);
         return closePauseScreen(*controller);
     });
     ctrl.registerButtonPressedHandler(ctrl._getNameId(std::string(kButtonCancel)), [controller](UIPropertyBag*) {
-        auto& recorder = record::Recorder::getInstance();
-        if (!recorder.isActive()) return ::ui::ViewRequest::ConsumeEvent;
+        auto* host = platform::windows::recording::tryActiveRecordingHost();
+        if (!host || !host->isActive()) return ::ui::ViewRequest::ConsumeEvent;
         if (recordDialogsAvailable()) {
             editor::openRecordingDialog(state::recording::RecordDialogKind::ConfirmCancel);
         } else {
-            recorder.discard();
+            host->discard();
         }
         return closePauseScreen(*controller);
     });
@@ -179,7 +187,7 @@ void registerHudIndicator(HudScreenController& ctrl) {
                 recordUiState(),
                 toCoreIndicatorPosition(recordingIndicatorPosition()),
                 core::ui::RecordingIndicatorPosition::TopRight,
-                record::Recorder::getInstance().isThumbnailPending()
+                isThumbnailPending()
             );
         },
         [] { return true; }
@@ -191,7 +199,7 @@ void registerHudIndicator(HudScreenController& ctrl) {
                 recordUiState(),
                 toCoreIndicatorPosition(recordingIndicatorPosition()),
                 core::ui::RecordingIndicatorPosition::TopLeft,
-                record::Recorder::getInstance().isThumbnailPending()
+                isThumbnailPending()
             );
         },
         [] { return true; }

@@ -13,7 +13,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 namespace playback::ports {
@@ -127,168 +126,97 @@ class IRecordingBackend {
 public:
     virtual ~IRecordingBackend() = default;
 
-    [[nodiscard]] virtual RecordingBackendCapabilities capabilities() const noexcept = 0;
-    [[nodiscard]] virtual bool                         isReplayMode() const noexcept { return false; }
-    [[nodiscard]] virtual bool                         isInWorld() const noexcept = 0;
-    [[nodiscard]] virtual bool                         isInWorldForThumbnail() const noexcept { return isInWorld(); }
-    [[nodiscard]] virtual std::string                  currentWorldName() const { return {}; }
-    [[nodiscard]] virtual RecordingDimensionInfo       currentDimension() const { return {}; }
-    [[nodiscard]] virtual int64_t                      currentLocalPlayerRuntimeId() const { return 0; }
-    [[nodiscard]] virtual LivePose                     readLivePose() const { return {}; }
-    [[nodiscard]] virtual RecordingViewRotation        readLocalViewRotation() const {
-        auto const pose = readLivePose();
-        return RecordingViewRotation{pose.pitch, pose.yaw, pose.valid};
-    }
-    [[nodiscard]] virtual int localViewSampleRate() const noexcept { return 20; }
+    [[nodiscard]] virtual RecordingBackendCapabilities capabilities() const noexcept          = 0;
+    [[nodiscard]] virtual bool                         isReplayMode() const noexcept          = 0;
+    [[nodiscard]] virtual bool                         isInWorld() const noexcept             = 0;
+    [[nodiscard]] virtual bool                         isInWorldForThumbnail() const noexcept = 0;
+    [[nodiscard]] virtual std::string                  currentWorldName() const               = 0;
+    [[nodiscard]] virtual RecordingDimensionInfo       currentDimension() const               = 0;
+    [[nodiscard]] virtual int64_t                      currentLocalPlayerRuntimeId() const    = 0;
+    [[nodiscard]] virtual LivePose                     readLivePose() const                   = 0;
+    [[nodiscard]] virtual RecordingViewRotation        readLocalViewRotation() const          = 0;
+    [[nodiscard]] virtual int                          localViewSampleRate() const noexcept   = 0;
 
-    virtual void setInboundPacketObserver(IGameRuntime::InboundPacketObserver observer) { (void)observer; }
-    virtual void setCaptureCallbacks(RecordingCaptureCallbacks callbacks) { (void)callbacks; }
-    virtual void onRecordingPaused(bool paused) { (void)paused; }
-    virtual void setPacketCaptureEnabled(bool enabled) = 0;
+    virtual void setInboundPacketObserver(IGameRuntime::InboundPacketObserver observer) = 0;
+    virtual void setCaptureCallbacks(RecordingCaptureCallbacks callbacks)               = 0;
+    virtual void onRecordingPaused(bool paused)                                         = 0;
+    virtual void setPacketCaptureEnabled(bool enabled)                                  = 0;
 
-    // Optional packet-observation hooks. Defaults are safe no-ops so backends without a
-    // passive cache ignore idle packets and pass every observed payload through unchanged.
+    // Packet observation and passive cache
     virtual void onIdleObservedPacket(
         uint16_t                packetId,
         std::string             payload,
         std::optional<uint32_t> serializationMode = std::nullopt
-    ) {
-        (void)packetId;
-        (void)payload;
-        (void)serializationMode;
-    }
+    ) = 0;
     virtual void onPausedObservedPacket(
         uint16_t                packetId,
         std::string             payload,
         std::optional<uint32_t> serializationMode = std::nullopt
-    ) {
-        onIdleObservedPacket(packetId, std::move(payload), serializationMode);
-    }
+    ) = 0;
     [[nodiscard]] virtual bool filterObservedPacket(
         uint16_t                packetId,
         std::string&            payload,
         std::optional<uint32_t> serializationMode = std::nullopt
-    ) {
-        (void)packetId;
-        (void)payload;
-        (void)serializationMode;
-        return true;
-    }
-    virtual void               clearPassiveCache() {}
-    [[nodiscard]] virtual bool hasPassiveCacheData() const noexcept { return false; }
+    )                                                               = 0;
+    virtual void               clearPassiveCache()                  = 0;
+    [[nodiscard]] virtual bool hasPassiveCacheData() const noexcept = 0;
 
     // Thumbnail hooks
-    [[nodiscard]] virtual bool hasThumbnailProvider() const noexcept { return false; }
-    virtual void               requestThumbnailCapture() {}
-    [[nodiscard]] virtual bool saveCapturedThumbnailPng(std::filesystem::path const& outPath) {
-        (void)outPath;
-        return false;
-    }
-
-    virtual void               requestThumbnailCapture(uint64_t /*sessionId*/) { requestThumbnailCapture(); }
-    virtual void               cancelThumbnailCapture(uint64_t /*sessionId*/) {}
-    [[nodiscard]] virtual bool saveCapturedThumbnailPng(uint64_t /*sessionId*/, std::filesystem::path const& outPath) {
-        return saveCapturedThumbnailPng(outPath);
-    }
+    [[nodiscard]] virtual bool hasThumbnailProvider() const noexcept                                              = 0;
+    virtual void               requestThumbnailCapture()                                                          = 0;
+    virtual void               requestThumbnailCapture(uint64_t sessionId)                                        = 0;
+    virtual void               cancelThumbnailCapture(uint64_t sessionId)                                         = 0;
+    [[nodiscard]] virtual bool saveCapturedThumbnailPng(std::filesystem::path const& outPath)                     = 0;
+    [[nodiscard]] virtual bool saveCapturedThumbnailPng(uint64_t sessionId, std::filesystem::path const& outPath) = 0;
 
     // Lifecycle & snapshot/tick hooks
-    virtual void onWorldSessionChanged(uint64_t worldSessionId) { (void)worldSessionId; }
-    virtual void onRecordingStarted(std::filesystem::path const& stagingDir) { (void)stagingDir; }
+    virtual void onWorldSessionChanged(uint64_t worldSessionId)              = 0;
+    virtual void onRecordingStarted(std::filesystem::path const& stagingDir) = 0;
     virtual void
-    onRecordingStarted(std::filesystem::path const& stagingDir, RecordingSessionIdentity const& /*session*/) {
-        onRecordingStarted(stagingDir);
-    }
-    virtual void onRecordingStopped() {}
-    virtual void onRecordingAborted() {}
-    virtual void onRecordingFailed(std::string_view reason) { (void)reason; }
-    virtual void onPendingRecordingDiscarded() { onRecordingAborted(); }
-    virtual void onSnapshotConfigurationPackets(std::vector<core::format::SerializedPacket> const& packets) {
-        (void)packets;
-    }
-
-    [[nodiscard]] virtual RecordingSnapshotStatus
-    captureInitialSnapshot(RecordingSnapshotBundle& out, std::string* error) {
-        (void)out;
-        (void)error;
-        return RecordingSnapshotStatus::NotReady;
-    }
+    onRecordingStarted(std::filesystem::path const& stagingDir, RecordingSessionIdentity const& session)    = 0;
+    virtual void onRecordingStopped()                                                                       = 0;
+    virtual void onRecordingAborted()                                                                       = 0;
+    virtual void onRecordingFailed(std::string_view reason)                                                 = 0;
+    virtual void onPendingRecordingDiscarded()                                                              = 0;
+    virtual void onSnapshotConfigurationPackets(std::vector<core::format::SerializedPacket> const& packets) = 0;
 
     [[nodiscard]] virtual RecordingSnapshotStatus stepInitialSnapshot(
         RecordingSnapshotBundle& out,
         bool                     finishNow,
         bool                     pendingDimensionSnapshot,
         std::string*             error
-    ) {
-        (void)finishNow;
-        (void)pendingDimensionSnapshot;
-        return captureInitialSnapshot(out, error);
-    }
+    ) = 0;
 
-    [[nodiscard]] virtual bool beginRotationSnapshot(std::string* error) {
-        (void)error;
-        return false;
-    }
+    [[nodiscard]] virtual bool beginRotationSnapshot(std::string* error) = 0;
 
     [[nodiscard]] virtual RecordingSnapshotStatus
-    stepRotationSnapshot(RecordingSnapshotBundle& out, bool finalPass, std::string* error) {
-        (void)out;
-        (void)finalPass;
-        (void)error;
-        return RecordingSnapshotStatus::NotReady;
-    }
+    stepRotationSnapshot(RecordingSnapshotBundle& out, bool finalPass, std::string* error) = 0;
 
-    virtual void discardRotationSnapshot() {}
+    virtual void discardRotationSnapshot() = 0;
 
-    [[nodiscard]] virtual bool isDimensionLoading() const { return false; }
+    [[nodiscard]] virtual bool isDimensionLoading() const = 0;
 
     [[nodiscard]] virtual std::optional<int32_t>
-    extractPacketDimension(uint16_t packetId, std::string_view payload) const {
-        (void)packetId;
-        (void)payload;
-        return std::nullopt;
-    }
+    extractPacketDimension(uint16_t packetId, std::string_view payload) const = 0;
 
-    virtual void beginDimensionTransitionStaging(int32_t targetDimensionId) { (void)targetDimensionId; }
-    virtual void abortDimensionTransitionStaging() {}
-
-    virtual void partitionDimensionTransition(int32_t oldDimensionId, int32_t newDimensionId, bool keepOldPackets) {
-        (void)oldDimensionId;
-        (void)newDimensionId;
-        (void)keepOldPackets;
-    }
-
-    virtual void commitDimensionTransition(int32_t newDimensionId) { (void)newDimensionId; }
-
-    virtual void onDimensionChanged(int32_t oldDimensionId, int32_t newDimensionId) {
-        (void)oldDimensionId;
-        (void)newDimensionId;
-    }
+    virtual void beginDimensionTransitionStaging(int32_t targetDimensionId)                                        = 0;
+    virtual void abortDimensionTransitionStaging()                                                                 = 0;
+    virtual void partitionDimensionTransition(int32_t oldDimensionId, int32_t newDimensionId, bool keepOldPackets) = 0;
+    virtual void commitDimensionTransition(int32_t newDimensionId)                                                 = 0;
+    virtual void onDimensionChanged(int32_t oldDimensionId, int32_t newDimensionId)                                = 0;
 
     virtual void flushDeferredTerrainBeforeTick(
         std::vector<core::format::SerializedPacket>& packets,
         std::vector<std::string>&                    persistentChunks
-    ) {
-        (void)packets;
-        (void)persistentChunks;
-    }
+    )                                                                                       = 0;
+    virtual void collectPendingPacketsDelta(RecordingTickDelta& out)                        = 0;
+    virtual void collectTickStateDelta(RecordingTickDelta& out)                             = 0;
+    virtual void collectTickStateDelta(RecordingTickDelta& out, LivePose const* pinnedPose) = 0;
+    virtual void clearTickStateCaches()                                                     = 0;
+    virtual void onChunkSnapshotCommitted(RecordingSnapshotBundle const& bundle)            = 0;
 
-    virtual void collectPendingPacketsDelta(RecordingTickDelta& out) {
-        flushDeferredTerrainBeforeTick(out.packets, out.persistentChunks);
-    }
-
-    virtual void collectTickStateDelta(RecordingTickDelta& out) { (void)out; }
-    virtual void collectTickStateDelta(RecordingTickDelta& out, LivePose const* pinnedPose) {
-        (void)pinnedPose;
-        collectTickStateDelta(out);
-    }
-    virtual void clearTickStateCaches() {}
-    virtual void onChunkSnapshotCommitted(RecordingSnapshotBundle const& bundle) {
-        (void)bundle;
-        clearTickStateCaches();
-    }
-
-    [[nodiscard]] virtual RecordingPackExportJob takePackExportJob() { return {}; }
-    virtual void                                 releaseWorkerPool() {}
+    [[nodiscard]] virtual RecordingPackExportJob takePackExportJob() = 0;
+    virtual void                                 releaseWorkerPool() = 0;
 };
 
 } // namespace playback::ports

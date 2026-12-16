@@ -1,9 +1,12 @@
 #include "playback/platform/android/runtime/AndroidNativePacketRemap.h"
 
+#include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/platform/android/runtime/AndroidPacketAnchors.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/ports/PacketModels.h"
+#include "testing/fake_packet_codec.h"
 #include "testing/test_framework.h"
 
 #include <algorithm>
@@ -1646,6 +1649,68 @@ TEST(AndroidNativePacketRemapTest, UnknownPlayerListTagAndSkinTrustStatus) {
             ports::PacketTransformStatus::Unchanged
         );
         EXPECT_EQ(setPlayerListSkinsTrustedInPlaceStatus(nullptr, a, true), ports::PacketTransformStatus::Invalid);
+    }
+}
+
+TEST(AndroidNativePacketRemapTest, NonZeroSerializationModeReturnsUnsupportedWithoutDowngrade) {
+    testing::FakePacketCodec   fakeCodec;
+    ports::IPacketCodec const& codec = fakeCodec;
+    core::format::ByteBuffer   removeBuf;
+    removeBuf.writeVarInt64(kSourceUniqueId);
+
+    core::format::ByteBuffer skinBuf;
+    skinBuf.write(kSourceUuid.data(), kSourceUuid.size());
+    skinBuf.writeByte(0u);
+    skinBuf.writeString("skin_tail");
+
+    core::format::ByteBuffer listBuf;
+    listBuf.writeByte(0u);
+    listBuf.writeUnsignedVarInt(1u);
+    listBuf.write(kSourceUuid.data(), kSourceUuid.size());
+    listBuf.writeVarInt64(kSourceUniqueId);
+    listBuf.writeString("SourcePlayer");
+    listBuf.writeByte(0u);
+
+    // Baseline default/zero mode performs the expected remap and skin trust transforms.
+    for (std::optional<uint32_t> const zeroMode : {std::optional<uint32_t>{}, std::optional<uint32_t>{0u}}) {
+        EXPECT_EQ(
+            codec.remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), kDefaultSpec, zeroMode).status,
+            ports::LocalPlayerRemapStatus::Remapped
+        );
+        EXPECT_EQ(
+            codec.setPlayerSkinTrusted(skinBuf.view(), true, zeroMode).status,
+            ports::PacketTransformStatus::Changed
+        );
+        EXPECT_EQ(
+            codec.setPlayerListSkinsTrusted(listBuf.view(), true, zeroMode).status,
+            ports::PacketTransformStatus::Changed
+        );
+    }
+
+    // Explicit non-zero serializationMode (1u, 2u) must fail closed as Unsupported without silent downgrade.
+    for (uint32_t const nonZeroMode : {1u, 2u}) {
+        auto const remapRemove =
+            codec.remapLocalPlayerPacket(PacketIds::RemoveActor, removeBuf.view(), kDefaultSpec, nonZeroMode);
+        EXPECT_EQ(remapRemove.status, ports::LocalPlayerRemapStatus::Unsupported);
+        EXPECT_TRUE(remapRemove.payload.empty());
+
+        auto const remapSkin =
+            codec.remapLocalPlayerPacket(PacketIds::PlayerSkin, skinBuf.view(), kDefaultSpec, nonZeroMode);
+        EXPECT_EQ(remapSkin.status, ports::LocalPlayerRemapStatus::Unsupported);
+        EXPECT_TRUE(remapSkin.payload.empty());
+
+        auto const remapList =
+            codec.remapLocalPlayerPacket(PacketIds::PlayerList, listBuf.view(), kDefaultSpec, nonZeroMode);
+        EXPECT_EQ(remapList.status, ports::LocalPlayerRemapStatus::Unsupported);
+        EXPECT_TRUE(remapList.payload.empty());
+
+        auto const skinTrust = codec.setPlayerSkinTrusted(skinBuf.view(), true, nonZeroMode);
+        EXPECT_EQ(skinTrust.status, ports::PacketTransformStatus::Unsupported);
+        EXPECT_TRUE(skinTrust.payload.empty());
+
+        auto const listSkinTrust = codec.setPlayerListSkinsTrusted(listBuf.view(), true, nonZeroMode);
+        EXPECT_EQ(listSkinTrust.status, ports::PacketTransformStatus::Unsupported);
+        EXPECT_TRUE(listSkinTrust.payload.empty());
     }
 }
 

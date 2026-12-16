@@ -1411,7 +1411,7 @@ struct RuntimeImage {
             size_t const len  = static_cast<size_t>(r.end - r.start);
             if (len < minLen + 1u) continue;
 
-            size_t const numThreads = (len >= (256u * 1024u)) ? workerCount() : 1u;
+            size_t const                                     numThreads = (len >= (256u * 1024u)) ? workerCount() : 1u;
             std::vector<std::vector<std::vector<uintptr_t>>> chunks(
                 numThreads,
                 std::vector<std::vector<uintptr_t>>(uniqueQueries.size())
@@ -2131,12 +2131,12 @@ int phdrCallback(struct dl_phdr_info* info, size_t, void* data) {
         }
         return 0;
     };
-    img->cxaPureVirtual        = resolveExtSym("__cxa_pure_virtual");
-    img->cxaDeletedVirtual     = resolveExtSym("__cxa_deleted_virtual");
+    img->cxaPureVirtual          = resolveExtSym("__cxa_pure_virtual");
+    img->cxaDeletedVirtual       = resolveExtSym("__cxa_deleted_virtual");
     constexpr uintptr_t kTagMask = 0x00FFFFFFFFFFFFFFULL;
-    img->jsonIsBoolVa          = resolveExtSym("_ZNK4Json5Value6isBoolEv") & kTagMask;
-    img->jsonCtorBoolVa        = resolveExtSym("_ZN4Json5ValueC1Eb") & kTagMask;
-    img->jsonIsStringVa        = resolveExtSym("_ZNK4Json5Value8isStringEv") & kTagMask;
+    img->jsonIsBoolVa            = resolveExtSym("_ZNK4Json5Value6isBoolEv") & kTagMask;
+    img->jsonCtorBoolVa          = resolveExtSym("_ZN4Json5ValueC1Eb") & kTagMask;
+    img->jsonIsStringVa          = resolveExtSym("_ZNK4Json5Value8isStringEv") & kTagMask;
     img->jsonAsStringVa =
         resolveExtSym("_ZNK4Json5Value8asStringERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE")
         & kTagMask;
@@ -4134,8 +4134,7 @@ void extractTimerAdvanceTimeOffsets(RuntimeImage const& img, AndroidGameAnchors&
         if (!prevEnded) continue;
         auto const stpPre = decStpXPreIndex(ins[i]);
         auto const subSp  = decSubXUimm(ins[i]);
-        if ((stpPre && stpPre->rn == 31u) || (subSp && subSp->rd == 31u && subSp->rn == 31u)
-            || ins[i] == 0xD503237Fu) {
+        if ((stpPre && stpPre->rn == 31u) || (subSp && subSp->rd == 31u && subSp->rn == 31u) || ins[i] == 0xD503237Fu) {
             scanCnt = i;
             break;
         }
@@ -4179,10 +4178,8 @@ void extractTimerAdvanceTimeOffsets(RuntimeImage const& img, AndroidGameAnchors&
     }
 
     constexpr int32_t kMaxTimerFieldOff = 0x60;
-    auto const        isValidOff        = [](int32_t off) noexcept {
-        return off >= 0 && off <= kMaxTimerFieldOff && (off % 4) == 0;
-    };
-    auto const isBaseAt = [&](size_t idx, uint8_t reg) noexcept {
+    auto const isValidOff = [](int32_t off) noexcept { return off >= 0 && off <= kMaxTimerFieldOff && (off % 4) == 0; };
+    auto const isBaseAt   = [&](size_t idx, uint8_t reg) noexcept {
         return reg < 31u && (baseMaskAt[idx] & (1u << reg)) != 0u;
     };
 
@@ -4195,8 +4192,7 @@ void extractTimerAdvanceTimeOffsets(RuntimeImage const& img, AndroidGameAnchors&
             for (size_t j = i + 1u; j < end; ++j) {
                 uint32_t const wj = ins[j];
                 if (isTimerControlFlowInsn(wj)) break;
-                if (auto const st = decStrWUimm(wj);
-                    st && st->rt == wN && isBaseAt(j, st->rn) && isValidOff(st->off)) {
+                if (auto const st = decStrWUimm(wj); st && st->rt == wN && isBaseAt(j, st->rn) && isValidOff(st->off)) {
                     earlyTicksCands.insert(st->off);
                     break;
                 }
@@ -4223,9 +4219,8 @@ void extractTimerAdvanceTimeOffsets(RuntimeImage const& img, AndroidGameAnchors&
                     if (wk == kInsnRet) break;
                     if (auto const br = decBBl(wk, 0); br && br->isBl) break;
                     if (auto const rbr = decBrBlr(wk); rbr && rbr->isBlr) break;
-                    if (auto const st = decStrWUimm(wk);
-                        st && st->rt < 31u && (tickRegs & (1u << st->rt)) != 0u && isBaseAt(k, st->rn)
-                        && isValidOff(st->off)) {
+                    if (auto const st = decStrWUimm(wk); st && st->rt < 31u && (tickRegs & (1u << st->rt)) != 0u
+                                                         && isBaseAt(k, st->rn) && isValidOff(st->off)) {
                         fcvtTicksCands.insert(st->off);
                         break;
                     }
@@ -4284,9 +4279,9 @@ void extractTimerAdvanceTimeOffsets(RuntimeImage const& img, AndroidGameAnchors&
             uint32_t const wj = ins[j];
             if (isTimerControlFlowInsn(wj)) break;
             if (auto const stW = decStrWUimm(wj); stW && isBaseAt(j, stW->rn) && stW->off == ticksOff) break;
-            if (auto const stS = decStrSUimm(wj);
-                stS && isBaseAt(j, stS->rn) && isValidOff(stS->off) && stS->off != ticksOff
-                && stS->off != out.timerTimeScaleOff && stS->off != out.timerTicksPerSecondOff) {
+            if (auto const stS = decStrSUimm(wj); stS && isBaseAt(j, stS->rn) && isValidOff(stS->off)
+                                                  && stS->off != ticksOff && stS->off != out.timerTimeScaleOff
+                                                  && stS->off != out.timerTicksPerSecondOff) {
                 if (std::find(floatOffs.begin(), floatOffs.end(), stS->off) == floatOffs.end()) {
                     floatOffs.push_back(stS->off);
                     if (floatOffs.size() == 2u) break;
@@ -4327,7 +4322,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
 [[nodiscard]] bool isScopedItemRegistryCtor(RuntimeImage const& img, uintptr_t fn, uintptr_t set = 0) {
     auto const [size, ins, count] = img.getFuncInsns(fn, 128);
     bool activeZero = false, weakZero = false;
-    int temporary = -1;
+    int  temporary = -1;
     for (size_t i = 0; i < count; ++i) {
         // STRB WZR, [X0], #8 followed by an outlined weak pointer initializer.
         if (ins[i] == 0x3800841fu && i + 1 < count) {
@@ -4335,7 +4330,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors);
             if (!b || !b->isBl) return false;
             auto [body, n] = img.getInsns(b->target, 1);
             if (!n) return false;
-            auto s = decStpXSigned(body[0]);
+            auto s     = decStpXSigned(body[0]);
             activeZero = weakZero = s && !s->rn && !s->off && s->rt1 == 31 && s->rt2 == 31;
         }
         if (auto s = decStrbUimm(ins[i]); s && s->rn == 0 && s->off == 0 && s->rt == 31) activeZero = true;
@@ -4364,10 +4359,10 @@ struct RegistryCleanup {
 [[nodiscard]] RegistryCleanup registryCleanup(RuntimeImage const& img, uintptr_t fn) {
     auto const [size, ins, count] = img.getFuncInsns(fn, 32);
     if (size > 32 * sizeof(uint32_t)) return {};
-    int       saved = -1;
-    uintptr_t reset = 0;
-    uintptr_t skip  = 0;
-    bool outlined = false;
+    int       saved    = -1;
+    uintptr_t reset    = 0;
+    uintptr_t skip     = 0;
+    bool      outlined = false;
     for (size_t i = 0; i < count; ++i) {
         uintptr_t const pc = fn + i * 4;
         if (skip && pc >= skip) break;
@@ -4385,8 +4380,8 @@ struct RegistryCleanup {
             if (outlined) {
                 auto [body, n] = img.getInsns(b->target, 3);
                 if (n < 3) return {};
-                auto l = decLdrXUimm(body[0]);
-                auto z = decCbzX(body[1], b->target + 4);
+                auto l    = decLdrXUimm(body[0]);
+                auto z    = decCbzX(body[1], b->target + 4);
                 auto tail = decBBl(body[2], b->target + 8);
                 if (l && !l->rt && !l->rn && l->off == 8 && z && !z->reg && tail && img.isText(tail->target))
                     return {reset, tail->target};
@@ -4446,7 +4441,7 @@ struct RegistryTls {
     auto const tls = registryTls(img, reset);
     if (tls.descriptors.size() != 2) return 0;
     constexpr uintptr_t radius = 0x4000;
-    auto it = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), reset - std::min(reset, radius));
+    auto      it    = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), reset - std::min(reset, radius));
     uintptr_t match = 0;
     for (; it != img.ehStarts.end() && *it <= reset + radius; ++it) {
         if (*it == reset) continue;
@@ -4498,11 +4493,11 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
             auto get = findItemRegistryGet(img, reset->fn);
             if (!get) continue;
             uintptr_t ctor = 0, dtor = 0, release = 0;
-            auto it = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), reset->fn - 0x4000u);
+            auto      it = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), reset->fn - 0x4000u);
             for (; it != img.ehStarts.end() && *it <= reset->fn + 0x4000u; ++it) {
                 if (isScopedItemRegistryCtor(img, *it, set->fn)) ctor = *it;
                 if (auto c = registryCleanup(img, *it); c.reset == reset->fn) {
-                    dtor = *it;
+                    dtor    = *it;
                     release = c.release;
                 }
             }
@@ -4872,30 +4867,30 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
         return (it != vtables.end()) ? it->second.slots : kEmptySlots;
     };
 
-    auto const& ciSlots   = getSlots("ClientInstance");
-    auto const& mgSlots   = getSlots("MinecraftGame");
-    auto const& mcSlots   = getSlots("Minecraft");
-    auto const& lvSlots   = getSlots("Level");
-    auto const& slvSlots  = getSlots("ServerLevel");
-    auto const& clvSlots  = getSlots("ClientLevel");
-    auto const& acSlots   = getSlots("Actor");
-    auto const& plSlots   = getSlots("Player");
-    auto const& lpSlots   = getSlots("LocalPlayer");
-    auto const& optSlots  = getSlots("Options");
-    auto const& lrpSlots  = getSlots("LevelRendererPlayer");
-    auto const& lrcSlots  = getSlots("LevelRendererCamera");
-    auto const& lpsSlots  = getSlots("LoopbackPacketSender");
-    auto const& cnhSlots  = getSlots("ClientNetworkHandler");
+    auto const& ciSlots  = getSlots("ClientInstance");
+    auto const& mgSlots  = getSlots("MinecraftGame");
+    auto const& mcSlots  = getSlots("Minecraft");
+    auto const& lvSlots  = getSlots("Level");
+    auto const& slvSlots = getSlots("ServerLevel");
+    auto const& clvSlots = getSlots("ClientLevel");
+    auto const& acSlots  = getSlots("Actor");
+    auto const& plSlots  = getSlots("Player");
+    auto const& lpSlots  = getSlots("LocalPlayer");
+    auto const& optSlots = getSlots("Options");
+    auto const& lrpSlots = getSlots("LevelRendererPlayer");
+    auto const& lrcSlots = getSlots("LevelRendererCamera");
+    auto const& lpsSlots = getSlots("LoopbackPacketSender");
+    auto const& cnhSlots = getSlots("ClientNetworkHandler");
     if (auto const& tag = getSlots("CompoundTag"); tag.size() > 1 && img.isText(tag[1])) {
         out.compoundTagDeletingDtorVa = tag[1]; // Itanium D0.
     }
     if (auto const& stack = getSlots("ItemStack"); !stack.empty() && img.isText(stack.front())) {
         out.itemStackDtorVa = stack.front(); // Itanium D1.
     }
-    auto const& scSlots   = getSlots("ScreenController");
-    auto const& mscSlots  = getSlots("MinecraftScreenController");
-    auto const& smscSlots = getSlots("StartMenuScreenController");
-    auto const& pscSlots  = getSlots("PauseScreenController");
+    auto const& scSlots      = getSlots("ScreenController");
+    auto const& mscSlots     = getSlots("MinecraftScreenController");
+    auto const& smscSlots    = getSlots("StartMenuScreenController");
+    auto const& pscSlots     = getSlots("PauseScreenController");
     auto const& hscSlots     = getSlots("HudScreenController");
     auto const& uiSceneSlots = getSlots("UIScene");
     auto const& peSlots      = getSlots("ParticleEngine");
@@ -5030,16 +5025,16 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     auto const hitsLvTick                     = lookupExact(kStrLvTick);
     auto const hitsHideHud                    = lookupExact(kStrHideHud);
 
-    auto const             hitsMcFrameUpdateUpper   = lookupExact(kStrMcFrameUpdate);
-    auto const             hitsMcFrameUpdateLower   = lookupExact(kStrMcFrameUpdateLower);
-    auto const& hitsMcFrameUpdate = hitsMcFrameUpdateUpper.empty() ? hitsMcFrameUpdateLower : hitsMcFrameUpdateUpper;
-    auto const             hitsMcOuterUpdate        = lookupExact(kStrMcOuterUpdate);
-    auto const             hitsUpdateGraphics       = lookupExact(kStrUpdateGraphics);
-    auto const             hitsClearColorDepthScene = lookupExact(kStrClearColorDepthScene);
-    auto const             hitsLrcRenderSky         = lookupExact(kStrLrcRenderSky);
-    auto const             hitsLrcRenderClouds      = lookupExact(kStrLrcRenderClouds);
-    auto const             hitsRenderChunkBuild     = lookupExact(kStrRenderChunkBuild);
-    auto const             hitsNoRendererFound      = lookupExact(kStrNoRendererFound);
+    auto const  hitsMcFrameUpdateUpper = lookupExact(kStrMcFrameUpdate);
+    auto const  hitsMcFrameUpdateLower = lookupExact(kStrMcFrameUpdateLower);
+    auto const& hitsMcFrameUpdate  = hitsMcFrameUpdateUpper.empty() ? hitsMcFrameUpdateLower : hitsMcFrameUpdateUpper;
+    auto const  hitsMcOuterUpdate  = lookupExact(kStrMcOuterUpdate);
+    auto const  hitsUpdateGraphics = lookupExact(kStrUpdateGraphics);
+    auto const  hitsClearColorDepthScene = lookupExact(kStrClearColorDepthScene);
+    auto const  hitsLrcRenderSky         = lookupExact(kStrLrcRenderSky);
+    auto const  hitsLrcRenderClouds      = lookupExact(kStrLrcRenderClouds);
+    auto const  hitsRenderChunkBuild     = lookupExact(kStrRenderChunkBuild);
+    auto const  hitsNoRendererFound      = lookupExact(kStrNoRendererFound);
 
     std::vector<uintptr_t> hitsPreRenderUpdate;
     for (auto const& [va, txt] : subHitsPreRender) {
@@ -5212,7 +5207,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
              std::initializer_list<std::string_view>{"Damage", "Name", "Count", "tag", "_spawn_egg"},
              std::initializer_list<std::string_view>{"Damage", "Name", "Count", "tag", "ItemIdentifier"},
              std::initializer_list<std::string_view>{"Damage", "Name", "Count", "tag"},
-         }) {
+    }) {
         if (auto const cands = nbtKeyCandidates(keys); cands.size() == 1u) {
             out.itemStackBaseLoadVa = cands[0];
             break;
@@ -5657,8 +5652,10 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
         }
         if (matches == 1) {
             if (tailSlot >= 0 && !tailMatched) {
-                out.notes.push_back("Level::setSimPaused: pair slot " + std::to_string(slot)
-                                    + " differs from Minecraft tail slot " + std::to_string(tailSlot));
+                out.notes.push_back(
+                    "Level::setSimPaused: pair slot " + std::to_string(slot) + " differs from Minecraft tail slot "
+                    + std::to_string(tailSlot)
+                );
             }
         } else if (matches > 1) {
             slot = tailMatched ? tailSlot : -1;
@@ -6858,11 +6855,11 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     };
     struct FusedTextScanResults {
         std::vector<std::pair<uint32_t, uintptr_t>> componentHashes;
-        std::vector<std::pair<uintptr_t, size_t>> weatherCtorCalls; // (target, wordIdx)
-        std::vector<WeatherApplySiteHit>          weatherApplyHits;
-        std::vector<uintptr_t>                    dimTypePatHits;
-        std::vector<uintptr_t>                    particleTickHits;
-        std::vector<uintptr_t>                    subChunkStateHits;
+        std::vector<std::pair<uintptr_t, size_t>>   weatherCtorCalls; // (target, wordIdx)
+        std::vector<WeatherApplySiteHit>            weatherApplyHits;
+        std::vector<uintptr_t>                      dimTypePatHits;
+        std::vector<uintptr_t>                      particleTickHits;
+        std::vector<uintptr_t>                      subChunkStateHits;
     };
 
     // The Weather constructor is the one short function that zeroes two of its own fields and
@@ -7966,6 +7963,93 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
             }
             if (out.packetWriteSlot < 0 || out.packetWriteWithModeSlot < 0 || out.packetWriteWithCtxSlot < 0) {
                 addErr("Packet::write / writeWithSerializationMode / writeWithCtx slot not found");
+            }
+
+            auto decodeGetterOff = [&](uintptr_t fn) -> std::optional<uint32_t> {
+                if (!img.isText(fn)) return std::nullopt;
+                auto const [ins, cnt] = img.getInsns(fn, 2u);
+                if (!ins || cnt != 2u || ins[1] != kInsnRet) return std::nullopt;
+                auto op = decLdrWUimm(ins[0]);
+                if (!op) op = decLdrbUimm(ins[0]);
+                if (!op || op->rt != 0u || op->rn != 0u || op->off < 0) return std::nullopt;
+                return static_cast<uint32_t>(op->off);
+            };
+            auto decodeSetterOff = [&](uintptr_t fn) -> std::optional<uint32_t> {
+                if (!img.isText(fn)) return std::nullopt;
+                auto const [ins, cnt] = img.getInsns(fn, 2u);
+                if (!ins || cnt != 2u || ins[1] != kInsnRet) return std::nullopt;
+                auto op = decStrWUimm(ins[0]);
+                if (!op) op = decStrbUimm(ins[0]);
+                if (!op || op->rt != 1u || op->rn != 0u || op->off < 0) return std::nullopt;
+                return static_cast<uint32_t>(op->off);
+            };
+            auto isZeroGetterStub = [&](uintptr_t fn) -> bool {
+                if (!img.isText(fn)) return false;
+                auto const [ins, cnt] = img.getInsns(fn, 2u);
+                if (!ins || cnt != 2u || ins[1] != kInsnRet) return false;
+                return ins[0] == 0x2A1F03E0u || ins[0] == 0x52800000u;
+            };
+            auto isNoopSetterStub = [&](uintptr_t fn) -> bool {
+                if (!img.isText(fn)) return false;
+                auto const [ins, cnt] = img.getInsns(fn, 1u);
+                return ins && cnt == 1u && ins[0] == kInsnRet;
+            };
+            auto matchesSerializationPair = [&](size_t slot, bool requireDistinctOffsets) -> bool {
+                if (slot + 1u >= stSlots.size() || slot + 1u >= mpSlots.size()) return false;
+                auto const stGet = decodeGetterOff(stSlots[slot]);
+                auto const stSet = decodeSetterOff(stSlots[slot + 1u]);
+                if (!stGet || !stSet || *stGet != *stSet) return false;
+                auto const mpGet = decodeGetterOff(mpSlots[slot]);
+                auto const mpSet = decodeSetterOff(mpSlots[slot + 1u]);
+                if (mpGet && mpSet && *mpGet == *mpSet) {
+                    return !requireDistinctOffsets || (*stGet != *mpGet);
+                }
+                return isZeroGetterStub(mpSlots[slot]) && isNoopSetterStub(mpSlots[slot + 1u]);
+            };
+
+            int serModeSlot = -1;
+            if (out.packetWriteWithModeSlot >= 0 && static_cast<size_t>(out.packetWriteWithModeSlot) < stSlots.size()) {
+                uintptr_t const writeModeFn = stSlots[static_cast<size_t>(out.packetWriteWithModeSlot)];
+                if (img.isText(writeModeFn)) {
+                    auto const [sz, fins, cnt] = img.getFuncInsns(writeModeFn, 40u);
+                    (void)sz;
+                    size_t const scanN = fins ? std::min<size_t>(40u, cnt) : 0u;
+                    for (size_t j = 0; j + 1u < scanN && serModeSlot < 0; ++j) {
+                        auto const dl = decLdrXUimm(fins[j]);
+                        if (!dl || dl->off < 32 || (dl->off % 8) != 0) continue;
+                        size_t const kEnd = std::min(scanN, j + 5u);
+                        for (size_t k = j + 1u; k < kEnd; ++k) {
+                            if (fins[k] == kInsnRet) break;
+                            if (auto const br = decBrBlr(fins[k])) {
+                                if (br->isBlr && br->rn == dl->rt) {
+                                    size_t const cand = static_cast<size_t>(dl->off / 8);
+                                    if (matchesSerializationPair(cand, false)) {
+                                        serModeSlot = static_cast<int>(cand);
+                                    }
+                                }
+                                break;
+                            }
+                            if (auto const clob = decLdrXUimm(fins[k]); clob && clob->rt == dl->rt) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (serModeSlot < 0) {
+                size_t const commonLimit = std::min(stSlots.size(), mpSlots.size());
+                for (size_t idx = 4u; idx + 1u < commonLimit; ++idx) {
+                    if (matchesSerializationPair(idx, true)) {
+                        serModeSlot = static_cast<int>(idx);
+                        break;
+                    }
+                }
+            }
+            if (serModeSlot >= 0) {
+                out.packetGetSerializationModeSlot = serModeSlot;
+                out.packetSetSerializationModeSlot = serModeSlot + 1;
+            } else {
+                out.notes.push_back("Packet::getSerializationMode / setSerializationMode slot not found");
             }
 
             auto decodeReadWrapperImplSlot = [&](uintptr_t fn) -> int {
@@ -11398,6 +11482,8 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     X(loopbackSendToClientSlot)                                                                                        \
     X(packetGetIdSlot)                                                                                                 \
     X(packetGetNameSlot)                                                                                               \
+    X(packetGetSerializationModeSlot)                                                                                  \
+    X(packetSetSerializationModeSlot)                                                                                  \
     X(packetWriteWithModeSlot)                                                                                         \
     X(packetWriteWithCtxSlot)                                                                                          \
     X(packetWriteSlot)                                                                                                 \
@@ -11768,7 +11854,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"levelSettingsMultiplayerIntentOff\": " << packets.levelSettingsMultiplayerIntentOff << ",\n";
     os << "  \"levelSettingsLanBroadcastIntentOff\": " << packets.levelSettingsLanBroadcastIntentOff << ",\n";
     os << "  \"levelSettingsDaylightCycleOff\": " << packets.levelSettingsDaylightCycleOff << ",\n";
-    os << "  \"levelSettingsDisablePlayerInteractionsOff\": " << packets.levelSettingsDisablePlayerInteractionsOff << ",\n";
+    os << "  \"levelSettingsDisablePlayerInteractionsOff\": " << packets.levelSettingsDisablePlayerInteractionsOff
+       << ",\n";
     os << "  \"levelSettingsDefaultSpawnOff\": " << packets.levelSettingsDefaultSpawnOff << ",\n";
     os << "  \"hasWorldTimeHooks\": " << (hasWorldTimeHooks() ? "true" : "false") << ",\n";
     os << "  \"hasLevelSimPauseHooks\": " << (hasLevelSimPauseHooks() ? "true" : "false") << ",\n";
@@ -11905,6 +11992,8 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"loopbackSendToClient\": " << loopbackSendToClientSlot << ",\n";
     os << "    \"packetGetId\": " << packetGetIdSlot << ",\n";
     os << "    \"packetGetName\": " << packetGetNameSlot << ",\n";
+    os << "    \"packetGetSerializationMode\": " << packetGetSerializationModeSlot << ",\n";
+    os << "    \"packetSetSerializationMode\": " << packetSetSerializationModeSlot << ",\n";
     os << "    \"packetWriteWithMode\": " << packetWriteWithModeSlot << ",\n";
     os << "    \"packetWriteWithCtx\": " << packetWriteWithCtxSlot << ",\n";
     os << "    \"packetWrite\": " << packetWriteSlot << ",\n";

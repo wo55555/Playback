@@ -17,8 +17,8 @@ public:
     [[nodiscard]] ports::RecordingPackExportJob takePackExportJob() override;
 
 private:
-    std::mutex                                  mMutex;
-    std::unique_ptr<io::packs::PackEmbedWorker> mPackWorker;
+    std::mutex                                            mMutex;
+    std::unique_ptr<playback::io::packs::PackEmbedWorker> mPackWorker;
 };
 
 } // namespace playback::platform::windows::recording

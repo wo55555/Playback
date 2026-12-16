@@ -1626,6 +1626,7 @@ TEST(GameRuntimeRecordingBackendTest, FiltersMovementCustomConfigAndRefreshesRot
 }
 
 struct FakeNativeWorldSnapshotSource final : ports::INativeWorldSnapshotSource {
+    int                      aborts{};
     bool                     advanced = true, released = false, discarded = false;
     std::string              registry = "synthetic-1";
     std::vector<std::string> registries;
@@ -1639,7 +1640,7 @@ struct FakeNativeWorldSnapshotSource final : ports::INativeWorldSnapshotSource {
     }
     void                           onRecordingStarted(ports::RecordingSessionIdentity const&) override {}
     void                           onRecordingStopped() override {}
-    void                           onRecordingAborted() override {}
+    void                           onRecordingAborted() override { ++aborts; }
     ports::RecordingSnapshotStatus stepInitialSnapshot(
         ports::NativeSnapshotRequest const& request,
         ports::RecordingSnapshotBundle&     out,
@@ -1712,14 +1713,16 @@ struct FakeNativeViewSampler final : ports::INativeViewSampler {
 };
 
 struct FakeNativeCaptureEvents final : ports::INativeCaptureEvents {
+    bool active{};
     void setLocalViewFrameSink(LocalViewFrameSink) override {}
     void setSynthesizedPacketSink(SynthesizedPacketSink) override {}
     void setDimensionTransitionSink(DimensionTransitionSink) override {}
     void setMemorySoundSink(MemorySoundSink) override {}
-    void setCaptureActive(bool, bool) override {}
+    void setCaptureActive(bool enabled, bool) override { active = enabled; }
 };
 
 struct FakeNativeTerrainCapture final : ports::INativeTerrainCapture {
+    std::vector<format::SerializedPacket> completed;
     using Disposition       = ports::TerrainCaptureDisposition;
     Disposition disposition = Disposition::Failed;
     bool        pending{};
@@ -1735,15 +1738,20 @@ struct FakeNativeTerrainCapture final : ports::INativeTerrainCapture {
         std::vector<format::SerializedPacket>& packets,
         std::vector<std::string>&              chunks
     ) override {
+        packets.insert(packets.end(), completed.begin(), completed.end());
+        completed.clear();
         if (!pending) return;
-        packets.push_back({protocol::PacketIds::FullChunkData, "deferred"});
+        packets.push_back({protocol::PacketIds::FullChunkData, fullChunkAt(0, "deferred")});
         chunks.push_back("persistent-deferred");
         pending = false;
     }
     void beginDimensionTransitionStaging(int32_t) override {}
     void abortDimensionTransitionStaging() override {}
     void commitDimensionTransition(int32_t) override {}
-    void clear() override { pending = false; }
+    void clear() override {
+        pending = false;
+        completed.clear();
+    }
 };
 
 struct FakeResourcePackSource final : ports::IResourcePackSource {
@@ -1769,6 +1777,66 @@ struct NativePortFixture {
     ports::NativeRecordingPorts            native{&world, &state, &entities, &view, &events, &terrain, &packs};
     NativePortFixture() { runtime.inWorld = true; }
 };
+
+TEST(GameRuntimeRecordingBackendTest, FailureCancelsActiveCaptureAndAbortsOnlyOnce) {
+    struct Thumbnail final : visuals::ReplayThumbnailCaptureProvider {
+        uint64_t cancelled{};
+        void     requestReplayThumbnailCapture() override {}
+        void     cancelReplayThumbnailCapture(uint64_t session) override { cancelled = session; }
+        bool     saveReplayThumbnail(std::filesystem::path const&) override { return true; }
+    } thumbnail;
+    NativePortFixture           f;
+    GameRuntimeRecordingBackend backend(f.runtime, f.native);
+    backend.setThumbnailProvider(&thumbnail);
+    backend.onRecordingStarted({}, {.sessionId = 42});
+    backend.requestThumbnailCapture(42);
+    backend.beginDimensionTransitionStaging(1);
+    f.terrain.pending = true;
+    ASSERT_TRUE(f.events.active);
+    backend.onRecordingFailed("write failed");
+    EXPECT_FALSE(f.events.active);
+    EXPECT_FALSE(f.terrain.pending);
+    EXPECT_TRUE(f.world.discarded);
+    EXPECT_EQ(thumbnail.cancelled, 42u);
+    EXPECT_FALSE(backend.saveCapturedThumbnailPng(42, "unused.png"));
+    backend.onRecordingAborted();
+    EXPECT_EQ(f.world.aborts, 1);
+}
+
+TEST(GameRuntimeRecordingBackendTest, PartitionRetainsDestinationTerrainUntilCommitWithOrWithoutOpenChunk) {
+    constexpr auto id = protocol::PacketIds::FullChunkData;
+    for (bool keepOld : {false, true}) {
+        NativePortFixture           f;
+        GameRuntimeRecordingBackend backend(f.runtime, f.native);
+        backend.onRecordingStarted({});
+        f.terrain.disposition = ports::TerrainCaptureDisposition::ReconstructedImmediate;
+        auto target           = fullChunkAt(1, "blob", true);
+        EXPECT_FALSE(backend.filterObservedPacket(id, target));
+        auto const old         = fullChunkAt(0, "old");
+        auto const destination = fullChunkAt(1, "new");
+        f.terrain.completed    = {
+            {id, old        },
+            {id, destination}
+        };
+        backend.partitionDimensionTransition(0, 1, keepOld);
+        ports::RecordingTickDelta before;
+        backend.collectPendingPacketsDelta(before);
+        ASSERT_EQ(before.packets.size(), keepOld ? 1u : 0u);
+        if (keepOld) EXPECT_EQ(before.packets.front().payload, old);
+        EXPECT_TRUE(before.persistentChunks.empty());
+        backend.commitDimensionTransition(1);
+        ports::RecordingTickDelta after;
+        backend.collectPendingPacketsDelta(after);
+        EXPECT_EQ(
+            after.packets,
+            (std::vector<format::SerializedPacket>{
+                {id, "immediate"},
+                {id, destination}
+        })
+        );
+        EXPECT_EQ(after.persistentChunks, std::vector<std::string>{"persistent-immediate"});
+    }
+}
 
 TEST(GameRuntimeRecordingBackendTest, NativeRecordingPortsWiringAndCapabilities) {
     NativePortFixture           f;
@@ -1827,6 +1895,44 @@ TEST(GameRuntimeRecordingBackendTest, NativeRecordingPortsWiringAndCapabilities)
 }
 
 // A1-P2-14
+TEST(GameRuntimeRecordingBackendTest, IdlePausedAndActiveTerrainObservationsCountOnceEach) {
+    ScopedFakePacketCodec const                  codec;
+    testing::fakes::FakePlatformHost             host;
+    testing::fakes::ScopedFakePlatformHost const scopedHost(host);
+    testing::fakes::FakeGameRuntime              runtime;
+    GameRuntimeRecordingBackend                  backend(runtime);
+    constexpr auto                               full         = protocol::PacketIds::FullChunkData;
+    constexpr auto                               sub          = protocol::PacketIds::SubChunkPacket;
+    auto                                         blob         = fullChunkAt(0, "blob", true);
+    auto                                         failed       = subChunkAt(0, "", true);
+    auto                                         partial      = subChunkAt(0, "valid", true);
+    auto                                         expectCounts = [&](uint64_t count) {
+        auto const stats = backend.terrainStats();
+        EXPECT_EQ(stats.degradedBlobTerrainPackets, count);
+        EXPECT_EQ(stats.degradedInvalidTerrainPackets, count);
+        EXPECT_EQ(stats.filteredSubChunkPackets, count);
+        EXPECT_EQ(stats.droppedSubChunkEntries, count);
+        EXPECT_EQ(stats.degradedUnparsedTerrainPackets, 0u);
+    };
+
+    backend.onIdleObservedPacket(full, blob);
+    backend.onIdleObservedPacket(sub, failed);
+    backend.onIdleObservedPacket(sub, partial);
+    expectCounts(1u);
+
+    backend.onPausedObservedPacket(full, blob);
+    backend.onPausedObservedPacket(sub, failed);
+    backend.onPausedObservedPacket(sub, partial);
+    expectCounts(2u);
+
+    EXPECT_FALSE(backend.filterObservedPacket(full, blob));
+    EXPECT_FALSE(backend.filterObservedPacket(sub, failed));
+    ASSERT_TRUE(backend.filterObservedPacket(sub, partial));
+    expectCounts(3u);
+    backend.onPausedObservedPacket(sub, partial);
+    expectCounts(3u);
+}
+
 TEST(GameRuntimeRecordingBackendTest, TerrainCaptureReconstructionAndDegradedFallback) {
     using Disposition = ports::TerrainCaptureDisposition;
     NativePortFixture f;
@@ -1856,7 +1962,7 @@ TEST(GameRuntimeRecordingBackendTest, TerrainCaptureReconstructionAndDegradedFal
             EXPECT_EQ(
                 packets,
                 (std::vector<format::SerializedPacket>{
-                    {id, kind}
+                    {id, deferred ? fullChunkAt(0, kind) : kind}
             })
             );
             EXPECT_EQ(chunks, std::vector<std::string>{"persistent-" + kind});

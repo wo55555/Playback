@@ -1,8 +1,13 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/state/EditorAction.h"
 
 #include <cstdint>
+#include <functional>
+
+namespace playback::visuals {
+class ReplayThumbnailCaptureProvider;
+} // namespace playback::visuals
 
 namespace playback::state {
 class EditorContext;
@@ -20,6 +25,10 @@ enum class RecordDialogKind : std::uint8_t;
 } // namespace playback::state
 
 namespace playback::editor {
+
+using ThumbnailCaptureProviderSink = std::function<void(visuals::ReplayThumbnailCaptureProvider*)>;
+
+void setThumbnailCaptureProviderSink(ThumbnailCaptureProviderSink sink);
 
 void bindEditorApp(
     state::EditorContext*                   context,

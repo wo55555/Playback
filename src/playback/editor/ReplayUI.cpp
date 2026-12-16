@@ -1,4 +1,4 @@
-﻿#include "ReplayUI.h"
+#include "ReplayUI.h"
 
 #include "playback/editor/graphics/OverlayRenderer.h"
 #include "playback/editor/graphics/RendererLifecycle.h"
@@ -6,7 +6,6 @@
 
 #include "playback/ports/IWorldPicker.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/record/Recorder.h"
 #include "playback/replay/WindowsReplayHookBridge.h"
 #include "playback/state/EditorContext.h"
 #include "playback/state/EditorController.h"
@@ -15,6 +14,7 @@
 #include "playback/state/recording/RecordingViewModel.h"
 
 #include <atomic>
+#include <mutex>
 #include <utility>
 
 namespace playback::editor {
@@ -55,7 +55,10 @@ public:
 
     [[nodiscard]] ports::BlockPickResult pollBlockPick(std::uint64_t token) const override {
         if (token == 0) {
-            return {ports::BlockPickState::Idle, {0, 0, 0}};
+            return {
+                ports::BlockPickState::Idle,
+                {0, 0, 0}
+            };
         }
         auto* bridge = replay::tryActiveReplayHookBridge();
         if (!bridge) {
@@ -75,7 +78,25 @@ recording::RecordingViewModel*   gRecordingVm = nullptr;
 state::editor::EditorViewModel*  gEditorVm    = nullptr;
 WindowsWorldPicker               gWorldPicker;
 std::atomic_bool                 gUiHooked{false};
+std::mutex                       gThumbnailSinkMutex;
+ThumbnailCaptureProviderSink     gThumbnailSink;
+
+void notifyThumbnailCaptureProvider(visuals::ReplayThumbnailCaptureProvider* provider) {
+    ThumbnailCaptureProviderSink sink;
+    {
+        std::lock_guard lock(gThumbnailSinkMutex);
+        sink = gThumbnailSink;
+    }
+    if (sink) {
+        sink(provider);
+    }
+}
 } // namespace
+
+void setThumbnailCaptureProviderSink(ThumbnailCaptureProviderSink sink) {
+    std::lock_guard lock(gThumbnailSinkMutex);
+    gThumbnailSink = std::move(sink);
+}
 
 void bindEditorApp(
     EditorContext*                   context,
@@ -99,7 +120,7 @@ bool hookReplayUI(bool enable) {
     auto cleanupUiState = [] {
         graphics::setReplayUIActive(false);
         graphics::setReplayMouseInputActive(false);
-        record::Recorder::getInstance().setThumbnailCaptureProvider(nullptr);
+        notifyThumbnailCaptureProvider(nullptr);
         if (gController) gController->setRendererAvailable(false);
         if (gEditorVm) {
             gEditorVm->setWorldPicker(nullptr);
@@ -122,7 +143,7 @@ bool hookReplayUI(bool enable) {
         graphics::overlayRenderer().setContext(gContext);
         graphics::overlayRenderer().setViewModels(gBrowserVm, gRecordingVm, gEditorVm);
         gController->setRendererAvailable(true);
-        record::Recorder::getInstance().setThumbnailCaptureProvider(&graphics::overlayRenderer());
+        notifyThumbnailCaptureProvider(&graphics::overlayRenderer());
         graphics::setReplayUIActive(true);
 
         if (gEditorVm) {
@@ -158,7 +179,7 @@ bool hookReplayUI(bool enable) {
     gUiHooked.store(false, std::memory_order_release);
     graphics::setReplayUIActive(false);
     graphics::setReplayMouseInputActive(false);
-    record::Recorder::getInstance().setThumbnailCaptureProvider(nullptr);
+    notifyThumbnailCaptureProvider(nullptr);
     if (gController) gController->setRendererAvailable(false);
 
     bool ok = true;

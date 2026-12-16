@@ -7,6 +7,7 @@
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/MemorySoundHooks.h"
 #include "playback/configuration/ConfigStore.h"
+#include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/editor/ReplayUI.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
@@ -17,13 +18,11 @@
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
 #include "playback/game/Services.h"
-#include "playback/game/compat/ClientLevelCompat.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/AudioFileDecoder.h"
 #include "playback/ports/GameAudioGainStage.h"
 #include "playback/ports/IPreferencesStore.h"
-#include "playback/ports/IRecordingSession.h"
 #include "playback/ports/IReplaySession.h"
 #include "playback/ports/ImageCodec.h"
 #include "playback/ports/PacketCodec.h"
@@ -33,8 +32,6 @@
 #include "playback/ports/ScopedPortRegistration.h"
 #include "playback/ports/ZipArchive.h"
 #include "playback/profiles/TargetProfile.h"
-#include "playback/record/ChunkMutationBarrier.h"
-#include "playback/record/Recorder.h"
 #include "playback/replay/WindowsReplayHookBridge.h"
 #include "playback/runtime/ClientTickHooks.h"
 #include "playback/runtime/command/Command.h"
@@ -147,29 +144,6 @@ void unregisterPlatformPorts(platform::PlatformBundle const& bundle) {
     ports::unregisterPortIfOwner(bundle.host.get(), &ports::tryPlatformHost, &ports::setPlatformHost);
 }
 
-class WindowsRecordingSession final : public ports::IRecordingSession {
-public:
-    [[nodiscard]] bool isReplayMode() const override { return Playback::getInstance().isReplayMode(); }
-
-    [[nodiscard]] bool isActive() const override { return record::Recorder::getInstance().isActive(); }
-
-    [[nodiscard]] bool hasPendingRecording() const override {
-        return record::Recorder::getInstance().hasPendingRecording();
-    }
-
-    [[nodiscard]] std::string pendingRecordingName() const override {
-        return record::Recorder::getInstance().pendingRecordingName();
-    }
-
-    bool savePendingRecording(std::string_view name) override {
-        return record::Recorder::getInstance().savePendingRecording(name);
-    }
-
-    void discard() override { record::Recorder::getInstance().discard(); }
-
-    void discardPendingRecording() override { record::Recorder::getInstance().discardPendingRecording(); }
-};
-
 } // namespace
 
 PlaybackApp::PlaybackApp(Playback& owner, platform::PlatformBundle platformBundle)
@@ -181,6 +155,7 @@ PlaybackApp::PlaybackApp(Playback& owner, platform::PlatformBundle platformBundl
 PlaybackApp::~PlaybackApp() {
     if (mShutDown) return;
 
+    editor::setThumbnailCaptureProviderSink({});
     visuals::setReplaySolidSkySupportProbe(nullptr);
 
     editor::bindEditorApp(nullptr, nullptr, nullptr, nullptr, nullptr);
@@ -194,11 +169,11 @@ PlaybackApp::~PlaybackApp() {
     // true.
     if (mActiveRuntime) {
         mEditorRuntime.releaseForAbruptExit();
-        (void)mRecordingSession.release();
+        (void)mPlatformBundle.recordingHost.release();
         (void)mReplaySessionAdapter.release();
     } else {
         mEditorRuntime.detach(false);
-        mRecordingSession.reset();
+        mPlatformBundle.recordingHost.reset();
         mReplaySessionAdapter.reset();
         audio::external::shutdownPreview();
         audio::external::shutdownAudioCache();
@@ -226,13 +201,14 @@ bool PlaybackApp::hook() {
         ports::logWarn("Unable to install the idle detection guard; video export is disabled");
     }
     ports::logDebug("Offline render hooks deferred until video export starts");
-    if (!record::hookNetwork(true)) {
+    auto* recordingHost = mPlatformBundle.recordingHost.get();
+    if (recordingHost && !recordingHost->hookNetwork(true)) {
         (void)exporting::hookIdleDetection(false);
         screen::hookMainMenu(false);
         return false;
     }
     if (!runtime::hookClientTick(true)) {
-        if (!record::hookNetwork(false)) {
+        if (recordingHost && !recordingHost->hookNetwork(false)) {
             ports::logError("Unable to roll back replay network hooks after client tick hook failure");
         }
         (void)exporting::hookIdleDetection(false);
@@ -277,7 +253,7 @@ bool PlaybackApp::hook() {
             if (auto* bridge = replay::tryActiveReplayHookBridge()) {
                 bridge->onLevelStartJoin();
             }
-            record::ChunkMutationBarrier::setActiveLevel(nullptr);
+            if (mPlatformBundle.recordingHost) mPlatformBundle.recordingHost->onLevelStartJoin();
             mLevelId.clear();
             mMode.store(PlaybackMode::Unknown);
         })
@@ -292,11 +268,12 @@ bool PlaybackApp::hook() {
     mEventListeners.emplace(
         ll::event::EventBus::getInstance().emplaceListener<ll::event::ClientJoinLevelEvent>(
             [this](ll::event::ClientJoinLevelEvent& event) {
-                record::ChunkMutationBarrier::setActiveLevel(game::compat::asClientLevel(event.player().getLevel()));
                 if (auto* bridge = replay::tryActiveReplayHookBridge()) {
                     bridge->onLevelJoined(event.player());
                 }
                 refreshMode(event.player().getLevel());
+                if (mPlatformBundle.recordingHost)
+                    mPlatformBundle.recordingHost->onLevelJoined(event.player().getLevel());
             }
         )
     );
@@ -305,9 +282,7 @@ bool PlaybackApp::hook() {
             if (auto* bridge = replay::tryActiveReplayHookBridge()) {
                 bridge->onLevelExit();
             }
-            auto& recorder = record::Recorder::getInstance();
-            if (recorder.isActive() || recorder.hasPendingRecording()) recorder.stop();
-            record::ChunkMutationBarrier::setActiveLevel(nullptr);
+            if (mPlatformBundle.recordingHost) mPlatformBundle.recordingHost->onLevelExit();
             mLevelId.clear();
             mMode.store(PlaybackMode::Unknown);
         })
@@ -336,7 +311,8 @@ bool PlaybackApp::unhook() {
         );
         return false;
     }
-    if (!record::hookNetwork(false)) {
+    auto* recordingHost = mPlatformBundle.recordingHost.get();
+    if (recordingHost && !recordingHost->hookNetwork(false)) {
         bool tickRestored     = runtime::hookClientTick(true);
         bool cameraRestored   = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
         bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
@@ -351,7 +327,7 @@ bool PlaybackApp::unhook() {
     }
     if (!editor::hookReplayUI(false)) {
         bool uiRestored       = editor::hookReplayUI(true);
-        bool networkRestored  = record::hookNetwork(true);
+        bool networkRestored  = !recordingHost || recordingHost->hookNetwork(true);
         bool tickRestored     = runtime::hookClientTick(true);
         bool cameraRestored   = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
         bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
@@ -368,7 +344,7 @@ bool PlaybackApp::unhook() {
     }
     if (!exporting::hookOfflineRenderClock(false)) {
         bool uiRestored       = editor::hookReplayUI(true);
-        bool networkRestored  = record::hookNetwork(true);
+        bool networkRestored  = !recordingHost || recordingHost->hookNetwork(true);
         bool tickRestored     = runtime::hookClientTick(true);
         bool cameraRestored   = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
         bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
@@ -393,7 +369,7 @@ bool PlaybackApp::unhook() {
     visuals::releaseReplayHudHooks();
     if (!exporting::hookIdleDetection(false)) {
         bool uiRestored       = editor::hookReplayUI(true);
-        bool networkRestored  = record::hookNetwork(true);
+        bool networkRestored  = !recordingHost || recordingHost->hookNetwork(true);
         bool tickRestored     = runtime::hookClientTick(true);
         bool cameraRestored   = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
         bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
@@ -468,13 +444,16 @@ void PlaybackApp::attachEditorRuntime() {
     if (!mReplaySessionAdapter && mPlatformBundle.createReplaySession) {
         mReplaySessionAdapter = mPlatformBundle.createReplaySession();
     }
-    if (!mRecordingSession) {
-        mRecordingSession = std::make_unique<WindowsRecordingSession>();
+    auto* recordingHost = mPlatformBundle.recordingHost.get();
+    if (recordingHost) {
+        editor::setThumbnailCaptureProviderSink([recordingHost](visuals::ReplayThumbnailCaptureProvider* provider) {
+            recordingHost->setThumbnailCaptureProvider(provider);
+        });
     }
     if (mReplaySessionAdapter) {
         mEditorRuntime.attach(
             *mReplaySessionAdapter,
-            mRecordingSession.get(),
+            recordingHost ? recordingHost->recordingSession() : nullptr,
             PlaybackUiHost::makeDefaultRuntimeCallbacks(),
             /*initializeEditorVm=*/false,
             mPlatformBundle.preferencesStore.get()
@@ -491,9 +470,9 @@ void PlaybackApp::attachEditorRuntime() {
 }
 
 void PlaybackApp::detachEditorRuntime() {
+    editor::setThumbnailCaptureProviderSink({});
     editor::bindEditorApp(nullptr, nullptr, nullptr, nullptr, nullptr);
     mEditorRuntime.detach(false);
-    mRecordingSession.reset();
     // Destroy session adapter after mEditorRuntime.detach() because EditorController holds a reference to it.
     mReplaySessionAdapter.reset();
 }
@@ -560,8 +539,11 @@ bool PlaybackApp::load() {
 bool PlaybackApp::enable() {
     mShutDown = false;
     registerPlatformPorts(mPlatformBundle);
-    ports::logDebug("Recording replays for Minecraft {}", record::PlaybackMeta::currentGameVersion());
+    ports::logDebug("Recording replays for Minecraft {}", core::format::PlaybackMeta::currentGameVersion());
     logStartupDiagnostics();
+    if (mPlatformBundle.recordingHost) {
+        mPlatformBundle.recordingHost->attachForEnable([this] { return isReplayMode(); });
+    }
     if (!hook()) {
         if (auto* vm = mEditorRuntime.recordingViewModel()) {
             vm->setSession(nullptr);
@@ -588,9 +570,7 @@ bool PlaybackApp::disable() {
     }
 
     exporting::applyExportEcoMode(false);
-    record::Recorder::getInstance().stop();
-    record::Recorder::getInstance().waitForExport();
-    record::Recorder::getInstance().releaseWorkerPool();
+    if (mPlatformBundle.recordingHost) mPlatformBundle.recordingHost->prepareForDisable();
     if (!unhook()) {
         ports::logError("Playback cannot disable because its runtime hooks could not be removed safely");
         return false;

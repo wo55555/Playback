@@ -57,6 +57,7 @@ void WindowsGameRuntime::setInboundPacketObserver(InboundPacketObserver observer
 
 void WindowsGameRuntime::emitObservedInboundPacket(ports::ObservedInboundPacket packet) {
     bool const preWorldPassive = packet::describePacketLifecycle(packet.packetId).isConfiguration()
+                              || packet.packetId == core::protocol::PacketIds::ChangeDimension
                               || packet.packetId == core::protocol::PacketIds::SetTime
                               || packet.packetId == core::protocol::PacketIds::PlayerList
                               || packet.packetId == core::protocol::PacketIds::PlayerSkin;
