@@ -121,7 +121,7 @@ bool ReplayArchiveDispatch::open(
                           && (archiveMeta.storageVersion > 0);
 
     std::string      scanErr;
-    std::vector<int> transitions = mReader.scanDimensionTransitionTicks(&scanErr);
+    std::vector<int> transitions        = mReader.scanDimensionTransitionTicks(&scanErr);
     mCompatibilityReport.droppedFrames += mReader.takeDroppedUnknownFrames();
     if (!scanErr.empty()) {
         setOptionalError(error, std::move(scanErr));
@@ -149,8 +149,8 @@ bool ReplayArchiveDispatch::open(
     mAppliedTick       = 0;
     clearDeferredSnapshot();
     clearInFlightTick();
-    mHasLatestPose     = false;
-    mLatestPose        = {};
+    mHasLatestPose = false;
+    mLatestPose    = {};
     clearRecordedPoses();
     mEntityPoses.clear();
     mPlayerUuidChoices.clear();
@@ -468,7 +468,7 @@ bool ReplayArchiveDispatch::seekToTick(
 
     if (plan.strategy == SeekStrategy::InPlaceForward) {
         int const stepsNeeded = std::max(0, plan.clampedGlobalTick - mCurrentTick);
-        return stepAndFlushBulkSeek(stepsNeeded, backend, error);
+        return stepAndFlushBulkSeek(stepsNeeded, plan.clampedGlobalTick, options.exportSeek, backend, error);
     }
 
     // ReloadChunkSnapshot
@@ -485,10 +485,19 @@ bool ReplayArchiveDispatch::seekToTick(
     if (catchUpTicks == 0) {
         return true;
     }
-    return stepAndFlushBulkSeek(catchUpTicks, backend, error);
+    return stepAndFlushBulkSeek(catchUpTicks, plan.clampedGlobalTick, options.exportSeek, backend, error);
 }
 
 bool ReplayArchiveDispatch::resumeSeekToTick(int targetTick, ports::IReplayBackend& backend, std::string* error) {
+    return resumeSeekToTick(targetTick, backend, SeekOptions{}, error);
+}
+
+bool ReplayArchiveDispatch::resumeSeekToTick(
+    int                    targetTick,
+    ports::IReplayBackend& backend,
+    SeekOptions            options,
+    std::string*           error
+) {
     if (!isOpen()) {
         setOptionalError(error, "ReplayArchiveDispatch: archive is not open");
         return false;
@@ -503,7 +512,7 @@ bool ReplayArchiveDispatch::resumeSeekToTick(int targetTick, ports::IReplayBacke
     }
     int const steps = mHasInFlightTick ? (1 + std::max(0, clampedTarget - mInFlightPostTick))
                                        : std::max(0, clampedTarget - mCurrentTick);
-    return stepAndFlushBulkSeek(steps, backend, error);
+    return stepAndFlushBulkSeek(steps, clampedTarget, options.exportSeek, backend, error);
 }
 
 bool ReplayArchiveDispatch::readersExhausted() const noexcept { return isOpen() && mReader.readersExhausted(); }
@@ -803,12 +812,29 @@ void ReplayArchiveDispatch::dispatchModDataBatch(
     }
 }
 
-bool ReplayArchiveDispatch::stepAndFlushBulkSeek(int steps, ports::IReplayBackend& backend, std::string* error) {
+bool ReplayArchiveDispatch::stepAndFlushBulkSeek(
+    int                    steps,
+    int                    targetTick,
+    bool                   exportSeek,
+    ports::IReplayBackend& backend,
+    std::string*           error
+) {
     if (steps <= 0) {
         return true;
     }
     backend.setBulkSeekMode(true);
-    bool const ok = stepTicks(steps, backend, true, error);
+    bool ok = true;
+    for (int i = 0; i < steps; ++i) {
+        backend.beforeSeekCatchUpTick(mCurrentTick, targetTick, exportSeek, true);
+        bool reachedEnd = false;
+        if (!stepOneTick(backend, true, reachedEnd, error)) {
+            ok = false;
+            break;
+        }
+        if (reachedEnd || hasInterruptedTick() || hasDeferredSnapshot()) {
+            break;
+        }
+    }
     if (ok) {
         flushCoalescedSeekMoves(backend);
     }

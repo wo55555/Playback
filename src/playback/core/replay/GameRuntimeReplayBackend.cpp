@@ -1,6 +1,7 @@
 #include "playback/core/replay/GameRuntimeReplayBackend.h"
 
 #include "playback/CompatApi.h"
+#include "playback/audio/PreviewAudio.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <string>
 #include <utility>
@@ -68,7 +70,7 @@ GameRuntimeReplayBackend::GameRuntimeReplayBackend(ports::IGameRuntime& runtime)
 : mRuntime(runtime),
   mDimensionCoordinator(mRuntime.dimensionRuntime()) {
     mLifecycle.setPhaseChangeCallback([this]() { publishReplayIsolation(); });
-    setTargetGameVersion(ports::platformHost().currentGameVersion());
+    mIncludeClientBiomeUpdate = protocol::isGameVersionAtLeast(ports::platformHost().currentGameVersion(), 60);
 }
 
 GameRuntimeReplayBackend::~GameRuntimeReplayBackend() {
@@ -92,9 +94,7 @@ void GameRuntimeReplayBackend::setWorldPlatformId(int32_t platformId) noexcept {
     mHasWorldPlatformId.store(true, std::memory_order_release);
 }
 
-void GameRuntimeReplayBackend::setTargetGameVersion(std::string version) {
-    mIncludeClientBiomeUpdate = protocol::isGameVersionAtLeast(version, 60);
-}
+void GameRuntimeReplayBackend::setTargetGameVersion(std::string /*version*/) {}
 
 ports::IGameRuntime& GameRuntimeReplayBackend::runtime() noexcept { return mRuntime; }
 
@@ -136,6 +136,7 @@ ports::ReplayBackendCapabilities GameRuntimeReplayBackend::capabilities() const 
 }
 
 void GameRuntimeReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const& context) {
+    mStreamer.resetInjectCounts();
     clearPendingPersistentOps();
     mCrossVersionMode      = context.compatibilityReport.mode != format::ReplayCompatibilityMode::SameProtocol;
     mUsingPersistentChunks = context.usingPersistentChunks;
@@ -152,6 +153,8 @@ void GameRuntimeReplayBackend::reloadReplayResourcePacks(std::filesystem::path c
 }
 
 void GameRuntimeReplayBackend::mergeCompatibilityStats(format::ReplayCompatibilityReport& report) const {
+    report.droppedPackets +=
+        static_cast<uint32_t>(std::min<uint64_t>(mStreamer.injectedFailCount(), std::numeric_limits<uint32_t>::max()));
     report.droppedFrames += mPersistentDrops->mDroppedFrames.load(std::memory_order_relaxed);
     report.droppedBlocks += mPersistentDrops->mDroppedBlocks.load(std::memory_order_relaxed);
     report.droppedItems  += mPersistentDrops->mDroppedItems.load(std::memory_order_relaxed);
@@ -386,16 +389,16 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
         && shouldDropCrossVersionBlockEdit(packetId, mCrossVersionMode, mStorageVersion)) {
         return;
     }
-    if (mRuntime.capabilities().screenPreview) {
-        if (isScreenPreviewPacket(packetId)) {
+    if (isScreenPreviewPacket(packetId)) {
+        if (mRuntime.capabilities().screenPreview) {
             trackScreenPacket(packetId, payload);
-            return;
         }
-        if (packetId == protocol::PacketIds::RemoveActor) {
-            if (auto const id = ports::packetCodec().parseRemoveActorUniqueId(payload)) {
-                if (mScreenPreviewState.shouldCloseForRemovedActor(*id)) closeScreenPreview();
-                if (mPendingScreenProbe && mPendingScreenProbe->preview.entityRaw == *id) cancelScreenProbe();
-            }
+        return;
+    }
+    if (mRuntime.capabilities().screenPreview && packetId == protocol::PacketIds::RemoveActor) {
+        if (auto const id = ports::packetCodec().parseRemoveActorUniqueId(payload)) {
+            if (mScreenPreviewState.shouldCloseForRemovedActor(*id)) closeScreenPreview();
+            if (mPendingScreenProbe && mPendingScreenProbe->preview.entityRaw == *id) cancelScreenProbe();
         }
     }
     // Android has no chunk-injection flag, so only the snapshot window swallows Always-Day rules.
@@ -441,12 +444,15 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
     } else if (packetId == protocol::PacketIds::PlayerList) {
         adapted = ports::packetCodec().setPlayerListSkinsTrusted(forwarded, true);
     }
+    bool const allowSeekParticles =
+        mBulkSeekMode && isInSeekParticleWindow(mCurrentTick, mSeekTargetTick, mSeekIsExport);
     mStreamer.pushExternalPacket(
         packetId,
         adapted ? std::string_view{*adapted} : forwarded,
         /*isConfiguration=*/false,
         /*isLocalPlayer=*/false,
-        mBulkSeekMode
+        mBulkSeekMode,
+        allowSeekParticles
     );
 }
 
@@ -573,13 +579,26 @@ void GameRuntimeReplayBackend::applyEntityMoves(std::span<core::format::EntityMo
     mStreamer.pushExternalEntityMoves(moves, mCurrentTick, mBulkSeekMode);
 }
 
+bool GameRuntimeReplayBackend::shouldDispatchMemorySounds() const noexcept {
+    return shouldDispatchReplayMemorySounds(
+        MemorySoundDispatchState{
+            .seekPending          = mBulkSeekMode || mSeekTargetTick >= 0,
+            .processingSnapshot   = mInSnapshot,
+            .paused               = mIsPaused,
+            .continuousExport     = mExportTimelineActive && !mExportInitializing,
+            .dropNewPreviewSounds = audio::preview::shouldDropNewSounds(),
+        }
+    );
+}
+
 void GameRuntimeReplayBackend::onMemorySound(ports::ReplayMemorySoundEvent const& event) {
-    if (mBulkSeekMode || !event.blob || event.blob->empty() || !mRuntime.capabilities().memoryAudio) {
+    if (!shouldDispatchMemorySounds() || !event.blob || event.blob->empty() || !mRuntime.capabilities().memoryAudio) {
         return;
     }
 
-    float distance = -1.0f;
-    if (!event.is3D) {
+    bool const isFirstPersonRecorderFollow = mFollowingRecorderFirstPerson;
+    float      distance                    = -1.0f;
+    if (!isFirstPersonRecorderFollow && !event.is3D) {
         auto const camera = mRuntime.readLivePose();
         if (camera.valid) {
             for (auto const& entity : mRuntime.queryWorldEntities()) {
@@ -591,9 +610,15 @@ void GameRuntimeReplayBackend::onMemorySound(ports::ReplayMemorySoundEvent const
         }
     }
 
-    float const effectiveVolume =
-        computeMemorySoundVolume(event.volume, false, event.is3D, event.minDistance, event.maxDistance, distance);
-    if (effectiveVolume < 0.005f) {
+    auto const effectiveVolume = resolveMemorySoundEffectiveVolume(
+        event.volume,
+        isFirstPersonRecorderFollow,
+        event.is3D,
+        event.minDistance,
+        event.maxDistance,
+        distance
+    );
+    if (!effectiveVolume) {
         return;
     }
     mRuntime.playMemorySound(
@@ -605,7 +630,7 @@ void GameRuntimeReplayBackend::onMemorySound(ports::ReplayMemorySoundEvent const
             .is3D                 = event.is3D,
             .minDistance          = event.minDistance,
             .maxDistance          = event.maxDistance,
-            .volume               = effectiveVolume,
+            .volume               = *effectiveVolume,
             .pitch                = event.pitch,
             .useLegacyMaxDistance = event.useLegacyMaxDistance,
             .isTTS                = event.isTTS,
@@ -651,6 +676,9 @@ void GameRuntimeReplayBackend::setWeatherOverride(ReplayWeatherMode mode) {
 void GameRuntimeReplayBackend::setSolidSky(bool enabled, uint32_t color) { mRuntime.setSolidSky(enabled, color); }
 
 void GameRuntimeReplayBackend::resetPauseState() {
+    mSeekIsExport         = false;
+    mSeekParticlesCleared = false;
+    mSeekParticlesStale   = false;
     mIsPaused             = false;
     mSeekTargetTick       = -1;
     mExportTimelineActive = false;
@@ -680,9 +708,30 @@ void GameRuntimeReplayBackend::onPausedChanged(bool paused) {
     enforceReplayWorldTime();
 }
 
-void GameRuntimeReplayBackend::onSeekRequested(int targetTick, bool /*exportSeek*/, bool /*forceSnapshot*/) {
-    mSeekTargetTick = targetTick;
+void GameRuntimeReplayBackend::onSeekRequested(int targetTick, bool exportSeek, bool forceSnapshot) {
+    mSeekTargetTick       = targetTick;
+    mSeekIsExport         = exportSeek;
+    mSeekParticlesCleared = false;
+    if (forceSnapshot) mSeekParticlesStale = true;
     syncLevelSimPause(false);
+}
+
+void GameRuntimeReplayBackend::
+    beforeSeekCatchUpTick(int currentTick, int targetTick, bool exportSeek, bool /*bulkCatchUp*/) {
+    mCurrentTick    = currentTick;
+    mSeekTargetTick = targetTick;
+    mSeekIsExport   = exportSeek;
+    if (isInSeekParticleWindow(currentTick, targetTick, exportSeek)) {
+        if (!mSeekParticlesCleared) {
+            mSeekParticlesCleared = true;
+            if (mSeekParticlesStale) {
+                mRuntime.clearReplayParticles();
+                mSeekParticlesStale = false;
+            }
+        }
+    } else {
+        mSeekParticlesStale = true;
+    }
 }
 
 void GameRuntimeReplayBackend::onSeekRedirectedInPlace(int newTargetTick, bool /*duringChunkInjection*/) {
@@ -690,9 +739,12 @@ void GameRuntimeReplayBackend::onSeekRedirectedInPlace(int newTargetTick, bool /
 }
 
 void GameRuntimeReplayBackend::onSeekFinished(int landedTick, bool resumeAfterSeek) {
-    mCurrentTick    = landedTick;
-    mSeekTargetTick = -1;
-    mIsPaused       = !resumeAfterSeek;
+    mSeekIsExport         = false;
+    mSeekParticlesCleared = false;
+    mSeekParticlesStale   = false;
+    mCurrentTick          = landedTick;
+    mSeekTargetTick       = -1;
+    mIsPaused             = !resumeAfterSeek;
     syncLevelSimPause(shouldFreezeLevel());
     enforceReplayWorldTime();
 }
@@ -704,7 +756,10 @@ void GameRuntimeReplayBackend::setBulkSeekMode(bool active) {
         mSeekDrainActive = true;
         if (mPendingScreenProbe) cancelScreenProbe();
     } else {
-        mSeekTargetTick = -1;
+        mSeekTargetTick       = -1;
+        mSeekIsExport         = false;
+        mSeekParticlesCleared = false;
+        mSeekParticlesStale   = false;
         syncLevelSimPause(shouldFreezeLevel());
         if (!mInSnapshot && isReplaySettled()) mSeekDrainActive = false;
     }
@@ -762,9 +817,10 @@ void GameRuntimeReplayBackend::onExportInitFinished() {
 void GameRuntimeReplayBackend::resetScreenPreview() {
     cancelScreenProbe();
     mScreenPreviewState.reset();
-    mWaitingForScreenClose = false;
-    mFollowingRecorder     = false;
-    mExportInitializing    = false;
+    mWaitingForScreenClose        = false;
+    mFollowingRecorder            = false;
+    mFollowingRecorderFirstPerson = false;
+    mExportInitializing           = false;
     if (mRuntime.capabilities().screenPreview) mRuntime.setContainerKeepOpen(false);
 }
 
@@ -793,7 +849,8 @@ ports::MutationGateStatus GameRuntimeReplayBackend::prepareMutationForSeek(int t
     return ports::MutationGateStatus::Ready;
 }
 
-void GameRuntimeReplayBackend::setFollowingRecorder(bool following) {
+void GameRuntimeReplayBackend::setFollowingRecorder(bool following, bool firstPerson) {
+    mFollowingRecorderFirstPerson = following && firstPerson;
     if (mFollowingRecorder == following) return;
     mFollowingRecorder = following;
     if (!following) {
@@ -804,7 +861,10 @@ void GameRuntimeReplayBackend::setFollowingRecorder(bool following) {
 }
 
 void GameRuntimeReplayBackend::syncPreviewAfterSeek() {
-    mSeekTargetTick = -1;
+    mSeekIsExport         = false;
+    mSeekParticlesCleared = false;
+    mSeekParticlesStale   = false;
+    mSeekTargetTick       = -1;
     syncLevelSimPause(shouldFreezeLevel());
     enforceReplayWorldTime();
     if (!mScreenGeneration || mScreenPreviewState.activeMatchesLanding(mCurrentTick)) return;

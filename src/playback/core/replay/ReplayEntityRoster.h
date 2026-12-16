@@ -28,6 +28,7 @@ public:
     [[nodiscard]] std::optional<uint64_t>                 resolveRuntimeId(int64_t uniqueId) const noexcept;
     [[nodiscard]] bool                                    isKnownPlayer(int64_t uniqueId) const noexcept;
     [[nodiscard]] std::vector<ports::WorldEntitySnapshot> toWorldEntities() const;
+    [[nodiscard]] std::vector<int64_t>                    spawnedEntityUniqueIds() const;
     [[nodiscard]] std::size_t                             size() const noexcept;
 
 private:
@@ -48,6 +49,7 @@ private:
         bool                    isRecordedLocalPlayer{false};
         bool                    hasResolvedUniqueId{false};
         bool                    hasPosition{false};
+        bool                    spawned{false};
     };
 
     struct UuidHash {
@@ -60,8 +62,8 @@ private:
     void handleAddActor(std::string_view payload);
     void handleRemoveActor(std::string_view payload);
 
-    std::unordered_map<int64_t, TrackedEntity>                                              mEntities;
-    std::unordered_map<std::array<uint8_t, 16>, int64_t, UuidHash>                          mUuidToUniqueId;
+    std::unordered_map<int64_t, TrackedEntity>                                           mEntities;
+    std::unordered_map<std::array<uint8_t, 16>, int64_t, UuidHash>                       mUuidToUniqueId;
     std::unordered_map<std::array<uint8_t, 16>, ports::PlayerListEntrySummary, UuidHash> mPlayerListByUuid;
 };
 

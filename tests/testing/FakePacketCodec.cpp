@@ -952,6 +952,12 @@ std::optional<ports::AddActorHeader> FakePacketCodec::parseAddActorHeader(std::s
     return out;
 }
 
+std::string FakePacketCodec::encodeRemoveActor(int64_t uniqueId) const {
+    ByteBuffer buf;
+    buf.writeVarInt64(uniqueId);
+    return std::move(buf.mBuffer);
+}
+
 std::optional<int64_t> FakePacketCodec::parseRemoveActorUniqueId(std::string_view payload) const noexcept {
     ByteBuffer buf(payload);
     auto const unique = buf.getVarInt64();

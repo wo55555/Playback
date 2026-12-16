@@ -188,8 +188,8 @@ struct SpawnAndCameraSeed {
     auto const& p            = *pose;
     bool const  finiteCoords = std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
     bool const  nonZero = finiteCoords && (std::abs(p.x) > 1e-3f || std::abs(p.y) > 1e-3f || std::abs(p.z) > 1e-3f);
-    float const baseX        = nonZero ? p.x : 0.0f;
-    float const baseZ        = nonZero ? p.z : 0.0f;
+    float const baseX   = nonZero ? p.x : 0.0f;
+    float const baseZ   = nonZero ? p.z : 0.0f;
     // The snapshot's own range wins. Without one, keep the historical [-58, 300] fallback.
     bool const  hasHeightRange = isValidRecordedHeightRange(dimensionMinHeight, dimensionMaxHeight);
     float const minY           = hasHeightRange ? static_cast<float>(dimensionMinHeight) : -58.0f;
@@ -610,7 +610,7 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
         bool doPrime        = false;
         {
             std::lock_guard lock(mMutex);
-            auto const caps = mBackend.capabilities();
+            auto const      caps = mBackend.capabilities();
             if (caps.usesClientTickLoop && !mClientTickWorldReadyNotified) {
                 mClientTickWorldReadyNotified = true;
                 callWorldReady                = true;
@@ -686,9 +686,9 @@ bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
         if (!mActive.load(std::memory_order_acquire) || mReplayFilePath.empty()) {
             return false;
         }
-        targetPath      = mReplayFilePath;
-        wasPacketReplay = mDispatch.isOpen();
-        legacyLoader    = mLegacyLoader;
+        targetPath        = mReplayFilePath;
+        wasPacketReplay   = mDispatch.isOpen();
+        legacyLoader      = mLegacyLoader;
         currentTotalTicks = mClock.totalTicks();
     }
 
@@ -844,10 +844,10 @@ void ReplayEngine::queueExportSeekLocked(int tick, bool forceSnapshot) {
 }
 
 void ReplayEngine::consumePendingSeek(bool exportActive) {
-    auto const  caps          = mBackend.capabilities();
-    bool const  screenPreview = !caps.usesClientTickLoop && caps.supportsScreenPreview;
-    int         worldTarget   = 0;
-    bool        forceSnapshot = false;
+    auto const caps          = mBackend.capabilities();
+    bool const screenPreview = !caps.usesClientTickLoop && caps.supportsScreenPreview;
+    int        worldTarget   = 0;
+    bool       forceSnapshot = false;
     {
         std::unique_lock lock(mMutex);
         if (!mPendingSeekTick.has_value() || !mDispatch.isOpen()) return;
@@ -879,8 +879,12 @@ void ReplayEngine::consumePendingSeek(bool exportActive) {
 
 void ReplayEngine::executeFrameSeek(int worldTarget, bool exportActive, bool forceSnapshot) {
     std::string seekErr;
-    bool const  ok =
-        mDispatch.seekToTick(worldTarget, mBackend, ReplayArchiveDispatch::SeekOptions{forceSnapshot}, &seekErr);
+    bool const  ok = mDispatch.seekToTick(
+        worldTarget,
+        mBackend,
+        ReplayArchiveDispatch::SeekOptions{.forceSnapshot = forceSnapshot, .exportSeek = exportActive},
+        &seekErr
+    );
     {
         std::lock_guard lock(mMutex);
         if (ok && (mDispatch.hasDeferredSnapshot() || mDispatch.hasInterruptedTick())) {
@@ -1002,11 +1006,12 @@ void ReplayEngine::tickFrame(float dtSeconds) {
     ports::LivePose const livePose = readBackendLivePose(mRuntime, mBackend);
 
     // Seek and step run outside the lock. An export timeline never lets wall time move the playhead.
-    auto const caps              = mBackend.capabilities();
-    bool const screenPreview     = !caps.usesClientTickLoop && caps.supportsScreenPreview;
-    bool       exportActive      = false;
-    bool       followingRecorder = false;
-    bool       gateSnapshot      = false;
+    auto const caps                         = mBackend.capabilities();
+    bool const screenPreview                = !caps.usesClientTickLoop && caps.supportsScreenPreview;
+    bool       exportActive                 = false;
+    bool       followingRecorder            = false;
+    bool       followingRecorderFirstPerson = false;
+    bool       gateSnapshot                 = false;
     {
         std::lock_guard lock(mMutex);
         exportActive =
@@ -1015,10 +1020,11 @@ void ReplayEngine::tickFrame(float dtSeconds) {
             auto const choice = mCamera.userSubjectChoice();
             followingRecorder =
                 choice.empty() || mDispatch.resolveSubjectRawId(choice) == protocol::kRecordedPlayerUniqueId;
+            followingRecorderFirstPerson = followingRecorder && !mCamera.isFollowThirdPerson();
         }
         gateSnapshot = screenPreview && !mLiveSession && mDispatch.isOpen() && !mSnapshotPrimed;
     }
-    if (!caps.usesClientTickLoop) mBackend.setFollowingRecorder(followingRecorder);
+    if (!caps.usesClientTickLoop) mBackend.setFollowingRecorder(followingRecorder, followingRecorderFirstPerson);
     if (gateSnapshot) {
         auto const gate = mBackend.prepareMutationForSnapshot();
         if (gate == ports::MutationGateStatus::Wait) return;
@@ -1031,8 +1037,8 @@ void ReplayEngine::tickFrame(float dtSeconds) {
             return;
         }
     }
-    bool                                      pauseSimulation   = false;
-    bool                                      pausedAtEnd       = false;
+    bool                                      pauseSimulation = false;
+    bool                                      pausedAtEnd     = false;
     ReplayCameraController::FrameCameraOutput camOut{};
     {
         std::unique_lock lock(mMutex);
@@ -1084,7 +1090,12 @@ void ReplayEngine::tickFrame(float dtSeconds) {
                     int const activeTarget = mActiveSeekTarget;
                     lock.unlock();
                     if (ok && activeTarget >= 0) {
-                        ok = mDispatch.resumeSeekToTick(activeTarget, mBackend, &error);
+                        ok = mDispatch.resumeSeekToTick(
+                            activeTarget,
+                            mBackend,
+                            ReplayArchiveDispatch::SeekOptions{.exportSeek = exportActive},
+                            &error
+                        );
                     } else if (ok && !deferred) {
                         ok = mDispatch.stepTicks(1, mBackend, false, &error);
                     }
@@ -1534,8 +1545,7 @@ ReplayEngine::sampleEntityAnchor(ReplaySampleTime const& time, std::string const
     return sampleEntityAnchorLocked(time, choice);
 }
 
-std::optional<keyframe::CameraRenderState>
-ReplayEngine::sampleRecordedPlayerView(ReplaySampleTime const& time) const {
+std::optional<keyframe::CameraRenderState> ReplayEngine::sampleRecordedPlayerView(ReplaySampleTime const& time) const {
     // FirstPersonView.cpp:20 rejects an invalid time before sampling. The pose is already the eye position
     // (RecordedPlayerView.h:11); FOV is the recorded value or 70 (RecordedPlayerView.cpp:23).
     if (!time.isValid()) {

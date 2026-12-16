@@ -1,9 +1,6 @@
 #pragma once
 
-#include "playback/core/format/PlaybackArchiveReader.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
-#include "playback/core/format/PlaybackMeta.h"
-#include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/ports/IGameRuntime.h"
@@ -14,7 +11,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -27,8 +23,7 @@
 
 namespace playback::core::replay {
 
-// Shared packet replay streamer decoupling .playback archive decoding, two-phase Void terrain
-// wave pacing, and game-thread packet injection from platform replay session adapters.
+// Streams externally supplied replay packets and paces two-phase Void terrain injection.
 class ReplayPacketStreamer {
 public:
     static constexpr std::size_t kDefaultMaxNormalBatch   = 96u;
@@ -69,16 +64,6 @@ public:
     [[nodiscard]] static SpawnAndCameraSeed
     computeSafeSpawnAndInitialCamera(std::optional<format::PlaybackSnapshotContext> const& pose) noexcept;
 
-    // Archive lifecycle
-    // Kept for existing callers. The active packet codec owns the target wire format.
-    void               setTargetGameVersion(std::string_view) noexcept {}
-    [[nodiscard]] bool openArchive(std::filesystem::path const& filePath, std::string* outError = nullptr);
-    void               close() noexcept;
-    [[nodiscard]] bool isOpen() const noexcept;
-    [[nodiscard]] format::PlaybackMeta const&                    meta() const noexcept;
-    [[nodiscard]] format::ReplayCompatibilityReport              compatibilityReport(int currentProtocolVersion) const;
-    [[nodiscard]] std::optional<format::PlaybackSnapshotContext> initialCameraPose() const noexcept;
-
     // External push-mode lifecycle (used when an external dispatcher feeds snapshots, packets, and entity moves)
     void               beginExternalStream() noexcept;
     void               endExternalStream() noexcept;
@@ -89,21 +74,18 @@ public:
         std::string_view payload,
         bool             isConfiguration,
         bool             isLocalPlayer,
-        bool             bulkSeek
+        bool             bulkSeek,
+        bool             allowSeekParticles = false
     );
     void endExternalSnapshot();
     void pushExternalEntityMoves(std::span<format::EntityMoveSample const> moves, int tick, bool snapTeleport);
     void setExternalAppliedTick(int tick) noexcept;
 
-    // Snapshot, seek, tick stepping, and two-phase Void terrain streaming
-    [[nodiscard]] bool primeInitialSnapshot(uint64_t currentSubChunkReqCount, std::string* outError = nullptr);
-    [[nodiscard]] bool seekToTick(int targetTick, uint64_t currentSubChunkReqCount, std::string* outError = nullptr);
-    [[nodiscard]] int  stepTicks(int steps, bool wrappedToStart, uint64_t currentSubChunkReqCount);
-    void               tickSubChunkWaves(
-                      float                        dtSeconds,
-                      uint64_t                     currentSubChunkReqCount,
-                      std::span<std::string const> pendingSubChunkRequests = {}
-                  );
+    void tickSubChunkWaves(
+        float                        dtSeconds,
+        uint64_t                     currentSubChunkReqCount,
+        std::span<std::string const> pendingSubChunkRequests = {}
+    );
     void                                    clearPendingQueues() noexcept;
     void                                    resetDimensionScopedState(uint64_t currentSubChunkReqCount) noexcept;
     [[nodiscard]] std::vector<QueuedPacket> popNextInjectBatch(
@@ -121,9 +103,9 @@ public:
     [[nodiscard]] int                                        subChunkWaveCount() const noexcept;
     [[nodiscard]] bool                                       isInitialSnapshotDrained() const noexcept;
     [[nodiscard]] int                                        appliedTick() const noexcept;
-    [[nodiscard]] int                                        totalTicks() const noexcept;
     [[nodiscard]] uint64_t                                   injectedOkCount() const noexcept;
     [[nodiscard]] uint64_t                                   injectedFailCount() const noexcept;
+    void                                                     resetInjectCounts() noexcept;
     [[nodiscard]] std::optional<keyframe::CameraRenderState> sampleEntityAnchor(std::string_view subject) const;
     [[nodiscard]] std::optional<int64_t>                     resolveSubjectRawId(std::string_view choice) const;
     [[nodiscard]] std::vector<ports::ReplayPlayerInfo>       replayPlayers() const;
@@ -132,6 +114,14 @@ public:
     [[nodiscard]] std::vector<ports::WorldEntitySnapshot>    snapshotWorldEntities() const;
 
 private:
+    struct PacketEvent {
+        uint16_t    packetId{};
+        std::string payload;
+        bool        isSnapshot{};
+        bool        isLocalPlayer{};
+        bool        isConfiguration{};
+    };
+
     struct InternalQueuedPacket {
         uint16_t    packetId{0};
         std::string payload;
@@ -154,13 +144,7 @@ private:
         std::vector<ports::SubChunkRequestOffset> const& offsets
     );
     void applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept;
-    void applyTickPose(format::ReplayTickBatch const& batch);
-    void enqueueFilteredPackets(
-        std::vector<format::ReplayPacketEvent> const& events,
-        bool                                          isInitialSnapshot,
-        bool                                          deferSubChunks,
-        bool                                          dropSeekCatchUp = false
-    );
+    void enqueueFilteredPackets(std::vector<PacketEvent> const& events, bool isInitialSnapshot, bool deferSubChunks);
     void enqueueEntityMoves(
         std::span<format::EntityMoveSample const> moves,
         int                                       tick,
@@ -168,21 +152,21 @@ private:
         bool                                      snapTeleport
     );
 
-    std::shared_ptr<std::atomic<bool>> mAlive;
-    std::shared_ptr<std::atomic<bool>> mStreamActive;
-    std::shared_ptr<std::atomic<int>>  mInjectInFlight;
-    std::atomic<uint64_t>              mInjectedOkCount{0};
-    std::atomic<uint64_t>              mInjectedFailCount{0};
+    std::shared_ptr<std::atomic<bool>>     mAlive;
+    std::shared_ptr<std::atomic<bool>>     mStreamActive;
+    std::shared_ptr<std::atomic<uint64_t>> mStreamGeneration;
+    std::shared_ptr<std::atomic<int>>      mInjectInFlight;
+    std::atomic<uint64_t>                  mInjectedOkCount{0};
+    std::atomic<uint64_t>                  mInjectedFailCount{0};
 
-    format::PlaybackArchiveReader                                                         mArchiveReader;
-    std::deque<InternalQueuedPacket>                                                      mPendingInjectQueue;
-    std::vector<std::string>                                                              mSnapshotSubChunks;
+    std::deque<InternalQueuedPacket>                                                             mPendingInjectQueue;
+    std::vector<std::string>                                                                     mSnapshotSubChunks;
     std::unordered_map<ports::SubChunkCoord, ports::SubChunkEntryData, ports::SubChunkCoordHash> mSubChunkIndex;
-    std::unordered_set<ports::SubChunkCoord, ports::SubChunkCoordHash>                     mAnsweredSubChunks;
-    std::deque<std::string>                                                               mQueuedSubChunkRequests;
-    std::deque<std::string>                                                               mPendingSubChunkQueue;
-    uint64_t                                                                              mSubChunkLastReqCount{0};
-    int                                                                                   mSubChunkWaveCount{0};
+    std::unordered_set<ports::SubChunkCoord, ports::SubChunkCoordHash>                           mAnsweredSubChunks;
+    std::deque<std::string>                        mQueuedSubChunkRequests;
+    std::deque<std::string>                        mPendingSubChunkQueue;
+    uint64_t                                       mSubChunkLastReqCount{0};
+    int                                            mSubChunkWaveCount{0};
     float                                          mFallbackSubChunkTimerSec{0.0f};
     bool                                           mFallbackSubChunkDispatched{false};
     bool                                           mSnapshotLevelChunksDone{false};
@@ -204,7 +188,7 @@ private:
     // Seek and movement encoding need the speculative roster before injection completes.
     struct RosterChange {
         uint64_t                              ticket{};
-        format::ReplayPacketEvent             event{};
+        PacketEvent                           event{};
         std::vector<format::EntityMoveSample> moves;
     };
     struct RosterCheckpoint {
@@ -215,16 +199,15 @@ private:
     };
     std::optional<RosterCheckpoint> mRosterCheckpoint;
     uint64_t                        mNextRosterTicket{};
-    void observeRosterPacket(format::ReplayPacketEvent const& evt);
+    void                            observeRosterPacket(PacketEvent const& evt);
     void observeRosterMoves(std::span<format::EntityMoveSample const> moves, uint64_t ticket = 0);
     void finishRosterTicket(uint64_t ticket, bool accepted);
-    std::vector<QueuedPacket> takeInjectBatch(
-        std::size_t maxNormal, std::size_t maxSubChunk, std::vector<uint64_t>* tickets
-    );
-    bool                                     mExternalStreamActive{false};
-    bool                                     mInExternalSnapshot{false};
-    bool                                     mFirstExternalSnapshotDone{false};
-    std::vector<format::ReplayPacketEvent>   mExternalSnapshotBuffer;
+    std::vector<QueuedPacket>
+         takeInjectBatch(std::size_t maxNormal, std::size_t maxSubChunk, std::vector<uint64_t>* tickets);
+    bool mExternalStreamActive{false};
+    bool mInExternalSnapshot{false};
+    bool mFirstExternalSnapshotDone{false};
+    std::vector<PacketEvent> mExternalSnapshotBuffer;
 };
 
 } // namespace playback::core::replay

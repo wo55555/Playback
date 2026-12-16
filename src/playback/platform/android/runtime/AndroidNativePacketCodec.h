@@ -55,6 +55,7 @@ public:
     [[nodiscard]] std::string encodeGameRulesChanged(std::span<ports::GameRuleEntry const>) const override;
     [[nodiscard]] std::optional<ports::AddActorHeader> parseAddActorHeader(std::string_view) const noexcept override;
     [[nodiscard]] std::optional<int64_t> parseRemoveActorUniqueId(std::string_view) const noexcept override;
+    [[nodiscard]] std::string            encodeRemoveActor(int64_t uniqueId) const override;
     [[nodiscard]] std::optional<ports::SetDisplayObjectiveHeader>
                                              parseSetDisplayObjectiveHeader(std::string_view) const noexcept override;
     [[nodiscard]] std::optional<std::string> parseRemoveObjectiveName(std::string_view) const noexcept override;

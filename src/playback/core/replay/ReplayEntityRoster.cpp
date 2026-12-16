@@ -122,6 +122,7 @@ void ReplayEntityRoster::handlePlayerList(std::string_view payload) {
                 if (!insertRes.inserted) {
                     // Target uniqueId already existed; keep existing entry updated with resolved metadata.
                     auto& it                       = insertRes.position;
+                    it->second.spawned             = it->second.spawned || insertRes.node.mapped().spawned;
                     it->second.uuid                = uuid;
                     it->second.isPlayer            = true;
                     it->second.hasResolvedUniqueId = true;
@@ -192,6 +193,7 @@ void ReplayEntityRoster::handleAddPlayer(std::string_view payload, bool isLocalP
     entry.isRecordedLocalPlayer = local;
     entry.hasResolvedUniqueId   = resolved;
     entry.hasPosition           = true;
+    entry.spawned               = true;
 
     if (local && protocol::isNonZeroUuid(entry.uuid)) {
         mUuidToUniqueId.insert_or_assign(entry.uuid, uniqueId);
@@ -219,6 +221,7 @@ void ReplayEntityRoster::handleAddActor(std::string_view payload) {
     entry.isRecordedLocalPlayer = false;
     entry.hasResolvedUniqueId   = true;
     entry.hasPosition           = true;
+    entry.spawned               = true;
 }
 
 void ReplayEntityRoster::handleRemoveActor(std::string_view payload) {
@@ -328,6 +331,16 @@ std::vector<ports::WorldEntitySnapshot> ReplayEntityRoster::toWorldEntities() co
         out.push_back(std::move(snap));
     }
     return out;
+}
+
+std::vector<int64_t> ReplayEntityRoster::spawnedEntityUniqueIds() const {
+    std::vector<int64_t> ids;
+    ids.reserve(mEntities.size());
+    for (auto const& [uniqueId, entry] : mEntities) {
+        if (entry.spawned) ids.push_back(uniqueId);
+    }
+    std::sort(ids.begin(), ids.end());
+    return ids;
 }
 
 std::size_t ReplayEntityRoster::size() const noexcept { return mEntities.size(); }

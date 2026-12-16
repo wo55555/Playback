@@ -5,9 +5,19 @@
 
 namespace playback::core::replay {
 
+inline constexpr int kSeekParticleWindowTicks = 40;
+
+[[nodiscard]] constexpr bool isInSeekParticleWindow(int currentTick, int targetTick, bool exportSeek) noexcept {
+    return !exportSeek && targetTick >= 0 && currentTick >= targetTick - kSeekParticleWindowTicks;
+}
+
 [[nodiscard]] bool isTransientLevelEventId(int32_t eventId) noexcept;
 
-[[nodiscard]] bool shouldDropPacketDuringSeekCatchUp(uint16_t packetId, std::string_view payload) noexcept;
+[[nodiscard]] bool isTransientParticleLevelEventId(int32_t eventId) noexcept;
+[[nodiscard]] bool isSeekParticlePacket(uint16_t packetId, std::string_view payload) noexcept;
+
+[[nodiscard]] bool
+shouldDropPacketDuringSeekCatchUp(uint16_t packetId, std::string_view payload, bool allowParticles = false) noexcept;
 
 [[nodiscard]] bool
 shouldDropCrossVersionBlockEdit(uint16_t packetId, bool crossVersionMode, uint8_t storageVersion) noexcept;

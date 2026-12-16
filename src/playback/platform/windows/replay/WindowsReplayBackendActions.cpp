@@ -634,11 +634,11 @@ void WindowsReplayBackend::onLocalViewSamples(std::span<ports::ReplayLocalViewSa
 void WindowsReplayBackend::onMemorySound(ports::ReplayMemorySoundEvent const& event) {
     if (!shouldDispatchMemorySounds()) return;
 
-    float      effectiveVolume = event.volume;
-    auto const compatCamera    = resolveEffectiveCompatCamera();
+    auto const compatCamera = resolveEffectiveCompatCamera();
     bool const isFirstPersonRecorderFollow =
         compatCamera.firstPersonFollow && compatCamera.followedSubject.has_value() && mRecordedLocalPlayerId.has_value()
         && resolveReplaySubjectId(*compatCamera.followedSubject) == mRecordedLocalPlayerId;
+    float distanceToRecorder = -1.0f;
     if (!isFirstPersonRecorderFollow && !event.is3D) {
         std::optional<Vec3> recorderPos;
         auto const          sampleTime = mEngine ? mEngine->getCameraRenderSampleTime()
@@ -659,23 +659,22 @@ void WindowsReplayBackend::onMemorySound(ports::ReplayMemorySoundEvent const& ev
         } else if (mReplayPlayer) {
             cameraPos = mReplayPlayer->getPosition();
         }
-        float distanceToRecorder = -1.0f;
         if (recorderPos && cameraPos) {
             float const dx     = cameraPos->x - recorderPos->x;
             float const dy     = cameraPos->y - recorderPos->y;
             float const dz     = cameraPos->z - recorderPos->z;
             distanceToRecorder = std::sqrt(dx * dx + dy * dy + dz * dz);
         }
-        effectiveVolume = core::replay::computeMemorySoundVolume(
-            event.volume,
-            isFirstPersonRecorderFollow,
-            event.is3D,
-            event.minDistance,
-            event.maxDistance,
-            distanceToRecorder
-        );
-        if (effectiveVolume < 0.005f) return;
     }
+    auto const effectiveVolume = core::replay::resolveMemorySoundEffectiveVolume(
+        event.volume,
+        isFirstPersonRecorderFollow,
+        event.is3D,
+        event.minDistance,
+        event.maxDistance,
+        distanceToRecorder
+    );
+    if (!effectiveVolume) return;
 
     if (!event.blob || event.blob->empty()) return;
 
@@ -697,7 +696,7 @@ void WindowsReplayBackend::onMemorySound(ports::ReplayMemorySoundEvent const& ev
         event.is3D,
         event.minDistance,
         event.maxDistance,
-        effectiveVolume,
+        *effectiveVolume,
         event.pitch,
         event.useLegacyMaxDistance,
         event.isTTS
@@ -729,8 +728,15 @@ bool WindowsReplayBackend::shouldDispatchMemorySounds() const noexcept {
     bool const isSeekPending = mBulkSeekActive || mSeekTargetTick >= 0 || (mEngine && mEngine->isSeekPending());
     bool const isContinuousExport =
         mEngine && mEngine->exportPhase() == core::replay::ReplayExportTimelinePhase::Continuous;
-    bool const pausedNonExport = mIsPaused && !isContinuousExport;
-    return !isSeekPending && !mIsProcessingSnapshot && !pausedNonExport && !audio::preview::shouldDropNewSounds();
+    return core::replay::shouldDispatchReplayMemorySounds(
+        core::replay::MemorySoundDispatchState{
+            .seekPending          = isSeekPending,
+            .processingSnapshot   = mIsProcessingSnapshot,
+            .paused               = mIsPaused,
+            .continuousExport     = isContinuousExport,
+            .dropNewPreviewSounds = audio::preview::shouldDropNewSounds()
+        }
+    );
 }
 
 void WindowsReplayBackend::setBulkSeekMode(bool active) {

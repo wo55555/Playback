@@ -8,6 +8,11 @@
 
 namespace playback::core::replay {
 
+bool shouldDispatchReplayMemorySounds(MemorySoundDispatchState const& state) noexcept {
+    bool const pausedNonExport = state.paused && !state.continuousExport;
+    return !state.seekPending && !state.processingSnapshot && !pausedNonExport && !state.dropNewPreviewSounds;
+}
+
 float computeMemorySoundVolume(
     float baseVolume,
     bool  isFirstPersonRecorderFollow,
@@ -32,6 +37,26 @@ float computeMemorySoundVolume(
     float const t    = (cameraDistanceToRecorder - nearDist) / (farDist - nearDist);
     float const gain = (1.0f - t) * (1.0f - t);
     return baseVolume * gain;
+}
+
+std::optional<float> resolveMemorySoundEffectiveVolume(
+    float baseVolume,
+    bool  isFirstPersonRecorderFollow,
+    bool  is3D,
+    float minDistance,
+    float maxDistance,
+    float cameraDistanceToRecorder
+) noexcept {
+    float const effective = computeMemorySoundVolume(
+        baseVolume,
+        isFirstPersonRecorderFollow,
+        is3D,
+        minDistance,
+        maxDistance,
+        cameraDistanceToRecorder
+    );
+    if (effective < kMinAudibleMemorySoundVolume) return std::nullopt;
+    return effective;
 }
 
 std::string formatMemorySoundArchivePath(uint64_t contentHash) {

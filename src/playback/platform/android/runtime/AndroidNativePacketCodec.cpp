@@ -689,6 +689,14 @@ AndroidNativePacketCodec::parseAddActorHeader(std::string_view payload) const no
     return {};
 }
 
+std::string AndroidNativePacketCodec::encodeRemoveActor(int64_t uniqueId) const try {
+    ScopedNativePacket p(14);
+    p.put<int64_t>(p.a.removeActorEntityIdOff, uniqueId);
+    return p.write();
+} catch (...) {
+    return {};
+}
+
 std::optional<int64_t> AndroidNativePacketCodec::parseRemoveActorUniqueId(std::string_view payload) const noexcept try {
     ScopedNativePacket p(14, payload);
     return p.get<int64_t>(p.a.removeActorEntityIdOff);

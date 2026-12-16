@@ -6,14 +6,36 @@
 #include <cstdint>
 #include <filesystem>
 #include <list>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace playback::core::replay {
 
+inline constexpr float kMinAudibleMemorySoundVolume = 0.005f;
+
+struct MemorySoundDispatchState {
+    bool seekPending{false};
+    bool processingSnapshot{false};
+    bool paused{false};
+    bool continuousExport{false};
+    bool dropNewPreviewSounds{false};
+};
+
+[[nodiscard]] bool shouldDispatchReplayMemorySounds(MemorySoundDispatchState const& state) noexcept;
+
 // Computes effective playback volume for a recorded memory sound using distance attenuation.
 [[nodiscard]] float computeMemorySoundVolume(
+    float baseVolume,
+    bool  isFirstPersonRecorderFollow,
+    bool  is3D,
+    float minDistance,
+    float maxDistance,
+    float cameraDistanceToRecorder
+) noexcept;
+
+[[nodiscard]] std::optional<float> resolveMemorySoundEffectiveVolume(
     float baseVolume,
     bool  isFirstPersonRecorderFollow,
     bool  is3D,

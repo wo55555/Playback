@@ -6,6 +6,7 @@
 #include "playback/core/replay/ReplayClock.h"
 #include "playback/core/replay/ReplayEngine.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
+#include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayPacketStreamer.h"
 #include "playback/core/replay/ReplayReloadState.h"
 #include "playback/core/replay/ReplaySampleTime.h"
@@ -30,10 +31,10 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
-#include "playback/ports/PacketCodec.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/ports/IReplayBackend.h"
+#include "playback/ports/PacketCodec.h"
 #include "playback/state/editing/models/Track.h"
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
@@ -55,16 +56,16 @@ using playback::core::protocol::formatUuidString;
 using playback::core::protocol::kRecordedPlayerRuntimeId;
 using playback::core::protocol::kRecordedPlayerUniqueId;
 using playback::core::protocol::kSyntheticRecordedPlayerUuid;
-using ports::SubChunkRequestOffset;
-using ports::MinimalAddPlayerSpec;
-using ports::SubChunkCoord;
-using ports::SubChunkEntryData;
 using playback::core::recording::PassiveWorldCache;
 using playback::testing::fakes::FakeGameRuntime;
 using playback::testing::fakes::FakePlatformHost;
 using playback::testing::fakes::FakeZipArchive;
 using playback::testing::fakes::ScopedFakePlatformHost;
 using playback::testing::fakes::ScopedFakeZipArchive;
+using ports::MinimalAddPlayerSpec;
+using ports::SubChunkCoord;
+using ports::SubChunkEntryData;
+using ports::SubChunkRequestOffset;
 
 constexpr std::array<uint8_t, 16> kAliceUuid{
     0x10,
@@ -221,8 +222,8 @@ TEST(ReplayClockTest, AdvancesPausesAtEndAndSamplesRenderTimes) {
 
     clock.setPaused(false);
     // advanceFrame clamps dtSeconds to 0.25s (5 ticks at 1x) to guard against frame hitches.
-    auto const advMid  = clock.advanceFrame(0.25f);
-    auto const advEnd  = clock.advanceFrame(0.25f);
+    auto const advMid = clock.advanceFrame(0.25f);
+    auto const advEnd = clock.advanceFrame(0.25f);
     EXPECT_EQ(advMid.steps, 5);
     EXPECT_FALSE(advMid.reachedEnd);
     EXPECT_TRUE(advEnd.reachedEnd);
@@ -554,9 +555,9 @@ TEST(ReplayCameraControllerTest, UsesPreSampledPreviewAndReportsTimelineWant) {
     auto const timeline = makeSingleKeyframeTimeline();
     playback::keyframe::publishCameraTimeline(playback::keyframe::CameraTimelineSource::Preview, timeline);
 
-    ReplaySampleTime const                               sampleTick{20, 1};
-    playback::ports::LivePose const                      live{1.0f, 70.0f, 2.0f, 20.0f, 5.0f, 70.0f, true};
-    ReplayCameraController::PreSampledPreview const      preSampled{
+    ReplaySampleTime const                          sampleTick{20, 1};
+    playback::ports::LivePose const                 live{1.0f, 70.0f, 2.0f, 20.0f, 5.0f, 70.0f, true};
+    ReplayCameraController::PreSampledPreview const preSampled{
         true,
         playback::keyframe::CameraRenderState{12.0f, 88.0f, -34.0f, 45.0f, 10.0f, 0.0f, 65.0f},
     };
@@ -590,7 +591,7 @@ TEST(ReplayEntityRosterTest, TracksPlayersAndActorsFromSpawnPackets) {
 }
 
 TEST(ReplayEntityRosterTest, RemoteAddPlayerWithSameUuidCannotReplaceRecorder) {
-    ReplayEntityRoster roster;
+    ReplayEntityRoster   roster;
     MinimalAddPlayerSpec player{};
     player.uuid      = kAliceUuid;
     player.runtimeId = 5001;
@@ -621,7 +622,7 @@ TEST(ReplayPacketStreamerTest, FailedAddPlayerPreservesRegisteredUuidAndRejectsN
     player.runtimeId = 5001;
     player.uniqueId  = 5001;
     player.name      = "Alice";
-    auto inject = [&](bool local) {
+    auto inject      = [&](bool local) {
         auto const payload = ports::packetCodec().encodeMinimalAddPlayer(player);
         streamer.pushExternalPacket(PacketIds::AddPlayer, payload, false, local, false);
         streamer.dispatchInjectBatch(runtime, true);
@@ -642,9 +643,9 @@ TEST(ReplayPacketStreamerTest, FailedAddPlayerPreservesRegisteredUuidAndRejectsN
     EXPECT_EQ(streamer.resolveSubjectRawId(alice), std::optional<int64_t>{5001});
     EXPECT_EQ(streamer.snapshotWorldEntities().size(), 1u);
 
-    player.uuid[0] ^= 1;
-    player.runtimeId = 5002;
-    player.uniqueId  = 5002;
+    player.uuid[0]   ^= 1;
+    player.runtimeId  = 5002;
+    player.uniqueId   = 5002;
     inject(false);
     EXPECT_EQ(streamer.injectedFailCount(), 2u);
     EXPECT_FALSE(streamer.resolveSubjectRawId(formatUuidString(player.uuid)).has_value());
@@ -949,7 +950,10 @@ TEST(PassiveWorldCacheTest, ResetsOnNewHandshakeEpochAndDeduplicatesChunks) {
     cache.observePacket(PacketIds::SetTime, "time_100");
     cache.observePacket(PacketIds::FullChunkData, "chunk_A");
     cache.observePacket(PacketIds::FullChunkData, "chunk_A");
-    cache.observePacket(PacketIds::SubChunkPacket, makeSingleEntrySubChunkPacket(0, 4, 0, std::string_view("\x09\x00\x01\x02", 4)));
+    cache.observePacket(
+        PacketIds::SubChunkPacket,
+        makeSingleEntrySubChunkPacket(0, 4, 0, std::string_view("\x09\x00\x01\x02", 4))
+    );
     EXPECT_EQ(cache.configCount(), 2u);
     EXPECT_TRUE(cache.hasSetTime());
     EXPECT_EQ(cache.fullChunkCount(), 1u);
@@ -985,7 +989,10 @@ TEST(ReplayPacketStreamerTest, StreamsSeededArchiveAndDeduplicatesSubChunkWaves)
     cache.observePacket(PacketIds::ResourcePacksInfo, "rp_info_v2");
     cache.observePacket(PacketIds::StartGame, "start_game_v2");
     cache.observePacket(PacketIds::FullChunkData, "chunk_B");
-    cache.observePacket(PacketIds::SubChunkPacket, makeSingleEntrySubChunkPacket(0, 4, 0, std::string_view("\x09\x00\x01\x02", 4)));
+    cache.observePacket(
+        PacketIds::SubChunkPacket,
+        makeSingleEntrySubChunkPacket(0, 4, 0, std::string_view("\x09\x00\x01\x02", 4))
+    );
 
     PlaybackSnapshotContext ctx{};
     ctx.dimensionId   = 0;
@@ -1035,13 +1042,15 @@ TEST(ReplayPacketStreamerTest, StreamsSeededArchiveAndDeduplicatesSubChunkWaves)
     std::string                 err;
     ASSERT_TRUE(writer.finishAndSave(fakeZip, archivePath, &err));
 
-    FakeGameRuntime      runtime;
-    ReplayPacketStreamer streamer;
-    streamer.setTargetGameVersion("1.26.60");
-    ASSERT_TRUE(streamer.openArchive(archivePath, &err));
-    EXPECT_TRUE(streamer.isOpen());
-    EXPECT_EQ(streamer.totalTicks(), 2);
-    ASSERT_TRUE(streamer.primeInitialSnapshot(0, &err));
+    FakeGameRuntime          runtime;
+    GameRuntimeReplayBackend backend(runtime);
+    ReplayArchiveDispatch    dispatch;
+    auto&                    streamer = backend.streamer();
+    streamer.beginExternalStream();
+    ASSERT_TRUE(dispatch.open(fakeZip, archivePath, host.gameVersion, host.protocolVersion, &err)) << err;
+    EXPECT_TRUE(dispatch.isOpen());
+    EXPECT_EQ(dispatch.schedule().totalTicks(), 2);
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
     EXPECT_EQ(streamer.indexedSubChunkCount(), 1u);
 
     streamer.dispatchInjectBatch(runtime, true);
@@ -1090,14 +1099,16 @@ TEST(ReplayPacketStreamerTest, StreamsSeededArchiveAndDeduplicatesSubChunkWaves)
     EXPECT_EQ(replyEntries[1].result, 6u);
     EXPECT_FALSE(replyEntries[1].serializedSubChunk.has_value());
 
-    EXPECT_EQ(streamer.stepTicks(1, false, 2), 1);
+    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
     EXPECT_EQ(streamer.appliedTick(), 1);
-    ASSERT_TRUE(streamer.seekToTick(2, 2, &err));
+    ASSERT_TRUE(dispatch.seekToTick(2, backend, &err)) << err;
     EXPECT_EQ(streamer.appliedTick(), 2);
     EXPECT_FALSE(streamer.replayPlayers().empty());
     EXPECT_FALSE(streamer.snapshotWorldEntities().empty());
-    streamer.close();
-    EXPECT_FALSE(streamer.isOpen());
+    streamer.endExternalStream();
+    dispatch.close();
+    EXPECT_FALSE(streamer.hasActiveStream());
+    EXPECT_FALSE(dispatch.isOpen());
 }
 
 TEST(ReplayPacketStreamerTest, TeleportsLegacyOriginAddPlayerAndDeliversUnparseableSubChunkOnce) {
@@ -1132,36 +1143,114 @@ TEST(ReplayPacketStreamerTest, TeleportsLegacyOriginAddPlayerAndDeliversUnparsea
     std::string                 err;
     ASSERT_TRUE(legacyWriter.finishAndSave(fakeZip, legacyPath, &err));
 
-    ReplayPacketStreamer legacyStreamer;
-    ASSERT_TRUE(legacyStreamer.openArchive(legacyPath, &err));
-    ASSERT_TRUE(legacyStreamer.primeInitialSnapshot(0, &err));
+    FakeGameRuntime          runtime;
+    GameRuntimeReplayBackend backend(runtime);
+    ReplayArchiveDispatch    dispatch;
+    auto&                    legacyStreamer = backend.streamer();
+    legacyStreamer.beginExternalStream();
+    ASSERT_TRUE(dispatch.open(fakeZip, legacyPath, host.gameVersion, host.protocolVersion, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
     EXPECT_EQ(legacyStreamer.indexedSubChunkCount(), 0u);
 
-    auto const legacyBatch        = legacyStreamer.popNextInjectBatch();
-    bool       sawOriginAddPlayer = false;
-    bool       sawTeleportMove    = false;
-    for (auto const& pkt : legacyBatch) {
-        if (pkt.packetId == PacketIds::AddPlayer) {
-            sawOriginAddPlayer = true;
-        }
-        if (pkt.packetId == PacketIds::MovePlayer) {
-            sawTeleportMove = true;
-        }
-    }
-    EXPECT_TRUE(sawOriginAddPlayer);
-    EXPECT_TRUE(sawTeleportMove);
+    legacyStreamer.dispatchInjectBatch(runtime, true);
+    ASSERT_EQ(runtime.injectedPackets.size(), 2u);
+    EXPECT_EQ(runtime.injectedPackets[0].first, PacketIds::AddPlayer);
+    EXPECT_EQ(runtime.injectedPackets[1].first, PacketIds::MovePlayer);
 
     // Unparseable SubChunk fallback waits >= 1.5s and dispatches once.
-    legacyStreamer.tickSubChunkWaves(0.5f, 1);
+    legacyStreamer.tickSubChunkWaves(1.25f, 0);
     EXPECT_EQ(legacyStreamer.pendingSubChunkCount(), 0u);
-    legacyStreamer.tickSubChunkWaves(1.0f, 1);
-    EXPECT_EQ(legacyStreamer.pendingSubChunkCount(), 0u);
-    legacyStreamer.tickSubChunkWaves(0.6f, 1);
+    EXPECT_FALSE(legacyStreamer.isSettled());
+    legacyStreamer.tickSubChunkWaves(0.25f, 0);
     EXPECT_EQ(legacyStreamer.pendingSubChunkCount(), 1u);
-    (void)legacyStreamer.popNextInjectBatch();
+    legacyStreamer.dispatchInjectBatch(runtime, true);
+    ASSERT_EQ(runtime.injectedPackets.size(), 3u);
+    EXPECT_EQ(runtime.injectedPackets.back().first, PacketIds::SubChunkPacket);
+    EXPECT_EQ(runtime.injectedPackets.back().second, "unparseable_legacy_subchunk");
+    EXPECT_TRUE(legacyStreamer.isSettled());
+    legacyStreamer.tickSubChunkWaves(2.0f, 5);
     legacyStreamer.tickSubChunkWaves(2.0f, 5);
     EXPECT_EQ(legacyStreamer.pendingSubChunkCount(), 0u);
-    legacyStreamer.close();
+    EXPECT_EQ(legacyStreamer.subChunkWaveCount(), 1);
+    legacyStreamer.endExternalStream();
+    dispatch.close();
+}
+
+TEST(ReplayPacketStreamerTest, ClearPendingQueuesInvalidatesInFlightGameThreadBatch) {
+    FakeGameRuntime runtime;
+    runtime.autoRunGameThreadTasks = false;
+    ReplayPacketStreamer streamer;
+    streamer.beginExternalStream();
+    streamer.pushExternalPacket(PacketIds::UpdateBlock, "block", false, false, false);
+    streamer.dispatchInjectBatch(runtime, true);
+    ASSERT_EQ(runtime.pendingGameThreadTasks.size(), 1u);
+    EXPECT_FALSE(streamer.isSettled());
+    streamer.clearPendingQueues();
+    runtime.drainGameThreadTasks();
+    EXPECT_TRUE(runtime.injectedPackets.empty());
+    EXPECT_EQ(streamer.injectedOkCount(), 0u);
+    EXPECT_TRUE(streamer.isSettled());
+}
+
+TEST(ReplayPacketStreamerTest, BeginExternalSnapshotEmitsRemoveActorForSpawnedEntitiesBeforeClear) {
+    FakeGameRuntime runtime;
+    runtime.autoRunGameThreadTasks = false;
+    ReplayPacketStreamer streamer;
+    streamer.beginExternalStream();
+    auto const player = ports::packetCodec().encodeMinimalAddPlayer(MinimalAddPlayerSpec{});
+    streamer.pushExternalPacket(PacketIds::AddPlayer, player, false, true, false);
+    streamer.dispatchInjectBatch(runtime, true);
+    runtime.drainGameThreadTasks();
+    ASSERT_FALSE(runtime.injectedPackets.empty());
+    EXPECT_EQ(runtime.injectedPackets.front().first, PacketIds::AddPlayer);
+    ASSERT_EQ(streamer.entityRoster().spawnedEntityUniqueIds(), std::vector<int64_t>{kRecordedPlayerUniqueId});
+
+    streamer.beginExternalSnapshot(0, {});
+    EXPECT_FALSE(streamer.entityRoster().resolveRuntimeId(kRecordedPlayerUniqueId).has_value());
+    streamer.pushExternalPacket(PacketIds::FullChunkData, "new_chunk", false, false, false);
+    streamer.endExternalSnapshot();
+    auto const batch = streamer.popNextInjectBatch();
+    ASSERT_EQ(batch.size(), 2u);
+    EXPECT_EQ(batch[0].packetId, PacketIds::RemoveActor);
+    EXPECT_EQ(ports::packetCodec().parseRemoveActorUniqueId(batch[0].payload), kRecordedPlayerUniqueId);
+    EXPECT_EQ(batch[1].packetId, PacketIds::FullChunkData);
+    EXPECT_EQ(batch[1].payload, "new_chunk");
+}
+
+TEST(ReplayPacketStreamerTest, PushExternalPacketBulkSeekRespectsAllowSeekParticlesFlag) {
+    ReplayPacketStreamer streamer;
+    streamer.beginExternalStream();
+    for (bool const allowSeekParticles : {false, true}) {
+        streamer.pushExternalPacket(PacketIds::SpawnParticleEffect, "particle", false, false, true, allowSeekParticles);
+        streamer.pushExternalPacket(PacketIds::PlaySound, "sound", false, false, true, allowSeekParticles);
+        auto const batch = streamer.popNextInjectBatch();
+        ASSERT_EQ(batch.size(), allowSeekParticles ? 1u : 0u);
+        if (allowSeekParticles) EXPECT_EQ(batch.front().packetId, PacketIds::SpawnParticleEffect);
+    }
+}
+
+TEST(ReplayMemorySoundPolicyTest, DispatchRequiresAllBlockingFlagsClear) {
+    EXPECT_TRUE(shouldDispatchReplayMemorySounds({}));
+    EXPECT_FALSE(shouldDispatchReplayMemorySounds({.seekPending = true}));
+    EXPECT_FALSE(shouldDispatchReplayMemorySounds({.processingSnapshot = true}));
+    EXPECT_FALSE(shouldDispatchReplayMemorySounds({.paused = true}));
+    EXPECT_TRUE(shouldDispatchReplayMemorySounds({.paused = true, .continuousExport = true}));
+    EXPECT_FALSE(
+        shouldDispatchReplayMemorySounds({.paused = true, .continuousExport = true, .dropNewPreviewSounds = true})
+    );
+    EXPECT_FALSE(shouldDispatchReplayMemorySounds({.dropNewPreviewSounds = true}));
+}
+
+TEST(ReplayMemorySoundPolicyTest, EffectiveVolumeAttenuatesNon3DSoundsOutsideFirstPersonFollow) {
+    constexpr float baseVolume = 0.8f;
+    EXPECT_EQ(resolveMemorySoundEffectiveVolume(baseVolume, true, false, 2, 16, 17), baseVolume);
+    EXPECT_EQ(resolveMemorySoundEffectiveVolume(baseVolume, false, true, 2, 16, 17), baseVolume);
+    EXPECT_EQ(resolveMemorySoundEffectiveVolume(baseVolume, false, false, 2, 16, 17), baseVolume * 0.25f);
+    EXPECT_EQ(
+        resolveMemorySoundEffectiveVolume(kMinAudibleMemorySoundVolume, false, false, 2, 16, 2),
+        kMinAudibleMemorySoundVolume
+    );
+    EXPECT_EQ(resolveMemorySoundEffectiveVolume(kMinAudibleMemorySoundVolume, false, false, 2, 16, 17), std::nullopt);
 }
 
 // Manual ResourcePacksInfo: mode 0, four flags, empty template PackIdVersion, then the pack count.
@@ -1560,7 +1649,10 @@ TEST(GameRuntimeReplayBackendTest, StreamsSnapshotsEntityMovesAndSubChunkWaves) 
 
     backend.beginSnapshot(0, ctx);
     backend.applyLocalPlayerPayload(ports::packetCodec().encodeMinimalAddPlayer(localSpec));
-    backend.applyGamePacket(PacketIds::SubChunkPacket, makeSingleEntrySubChunkPacket(0, 4, 0, std::string_view("\x09\x00\x01\x02", 4)));
+    backend.applyGamePacket(
+        PacketIds::SubChunkPacket,
+        makeSingleEntrySubChunkPacket(0, 4, 0, std::string_view("\x09\x00\x01\x02", 4))
+    );
     backend.endSnapshot(0);
 
     EXPECT_GT(backend.streamer().pendingNormalCount(), 0u);
@@ -1672,8 +1764,7 @@ TEST(GameRuntimeReplayBackendTest, ClearsTrackedObjectivesBeforeNextSnapshot) {
         std::optional<std::string>{"objBeta"}
     );
     EXPECT_EQ(runtime.injectedPackets[1].first, PacketIds::SetDisplayObjective);
-    auto const secondHeader =
-        ports::packetCodec().parseSetDisplayObjectiveHeader(runtime.injectedPackets[1].second);
+    auto const secondHeader = ports::packetCodec().parseSetDisplayObjectiveHeader(runtime.injectedPackets[1].second);
     ASSERT_TRUE(secondHeader.has_value());
     EXPECT_EQ(secondHeader->objectiveName, "objGamma");
 
@@ -1700,8 +1791,7 @@ TEST(GameRuntimeReplayBackendTest, ClearsTrackedObjectivesBeforeNextSnapshot) {
 
     ASSERT_EQ(runtime.injectedPackets.size(), 1u);
     EXPECT_EQ(runtime.injectedPackets[0].first, PacketIds::SetDisplayObjective);
-    auto const freshHeader =
-        ports::packetCodec().parseSetDisplayObjectiveHeader(runtime.injectedPackets[0].second);
+    auto const freshHeader = ports::packetCodec().parseSetDisplayObjectiveHeader(runtime.injectedPackets[0].second);
     ASSERT_TRUE(freshHeader.has_value());
     EXPECT_EQ(freshHeader->objectiveName, "objDelta");
 
@@ -2346,7 +2436,7 @@ TEST(ReplayArchiveDispatchTest, CrossChunkRewindReplacesEntitiesAndRestoresSnaps
     namespace ActionNames = core::action::ActionNames;
     struct TraceBackend final : R2ContractReplayBackend {
         std::vector<std::string> events;
-        void beginSnapshot(int32_t index, PlaybackSnapshotContext const&) override {
+        void                     beginSnapshot(int32_t index, PlaybackSnapshotContext const&) override {
             events.push_back("begin" + std::to_string(index));
         }
         void applyGamePacket(uint16_t id, std::string_view payload) override {
@@ -2384,17 +2474,27 @@ TEST(ReplayArchiveDispatchTest, CrossChunkRewindReplacesEntitiesAndRestoresSnaps
         writer.stream().writeVarInt(index);
         writer.finishAction(ActionNames::PersistentChunkCached);
         writer.startAction(ActionNames::PersistentBlockUpdate);
-        format::writePersistentBlockUpdates(writer.stream(), format::PersistentBlockUpdates{
-            .dimensionId = 0,
-            .entries     = {format::PersistentBlockUpdateEntry{1, 64, 2, 0u, "block"}},
-        });
+        format::writePersistentBlockUpdates(
+            writer.stream(),
+            format::PersistentBlockUpdates{
+                .dimensionId = 0,
+                .entries     = {format::PersistentBlockUpdateEntry{1, 64, 2, 0u, "block"}},
+            }
+        );
         writer.finishAction(ActionNames::PersistentBlockUpdate);
         writer.startAction(ActionNames::PersistentItemUpdate);
-        format::writePersistentItemUpdates(writer.stream(), format::PersistentItemUpdates{
-            .entries = {format::PersistentItemUpdateEntry{
-                101, 101ULL, format::PersistentItemSlotKind::MainHand, true, index == 0 ? "earlyItem" : "lateItem"
-            }},
-        });
+        format::writePersistentItemUpdates(
+            writer.stream(),
+            format::PersistentItemUpdates{
+                .entries = {format::PersistentItemUpdateEntry{
+                    101,
+                    101ULL,
+                    format::PersistentItemSlotKind::MainHand,
+                    true,
+                    index == 0 ? "earlyItem" : "lateItem"
+                }},
+            }
+        );
         writer.finishAction(ActionNames::PersistentItemUpdate);
         writer.endSnapshot();
         writer.writeNextTick();
@@ -2414,12 +2514,16 @@ TEST(ReplayArchiveDispatchTest, CrossChunkRewindReplacesEntitiesAndRestoresSnaps
     FakeZipArchive zip;
     std::string    cache, err;
     ASSERT_TRUE(format::encodeChunkCache({"earlyChunk", "lateChunk"}, cache));
-    ASSERT_TRUE(zip.writeArchive("memory/rewind.playback", {
-        ports::ZipWriteEntry{"metadata.json", toByteVector(meta.toJson())},
-        ports::ZipWriteEntry{"chunk_0.bin", toByteVector(segment(0))},
-        ports::ZipWriteEntry{"chunk_1.bin", toByteVector(segment(1))},
-        ports::ZipWriteEntry{"level_chunk_caches/0.bin", toByteVector(cache)},
-    }, err)) << err;
+    ASSERT_TRUE(zip.writeArchive(
+        "memory/rewind.playback",
+        {
+            ports::ZipWriteEntry{"metadata.json",            toByteVector(meta.toJson())},
+            ports::ZipWriteEntry{"chunk_0.bin",              toByteVector(segment(0))   },
+            ports::ZipWriteEntry{"chunk_1.bin",              toByteVector(segment(1))   },
+            ports::ZipWriteEntry{"level_chunk_caches/0.bin", toByteVector(cache)        },
+    },
+        err
+    )) << err;
 
     ReplayArchiveDispatch dispatch;
     ASSERT_TRUE(dispatch.open(zip, "memory/rewind.playback", "1.26.60", 944, &err)) << err;
@@ -3034,7 +3138,7 @@ public:
         return drainResult == ports::InjectionDrainStatus::HoldsReplay;
     }
     [[nodiscard]] bool isSeekDrainPending() const noexcept override { return seekDrainPending; }
-    void beforePreviewTickAdvance(int nextTick) override { beforePreviewTickCalls.push_back(nextTick); }
+    void               beforePreviewTickAdvance(int nextTick) override { beforePreviewTickCalls.push_back(nextTick); }
     void afterReplayTickAdvanced(bool bulkCatchUp) override { afterReplayTickAdvancedCalls.push_back(bulkCatchUp); }
 
     void onSeekRequested(int targetTick, bool exportSeek, bool forceSnapshot) override {
@@ -3082,27 +3186,27 @@ public:
     std::vector<bool>                             pausedChanges;
     std::vector<std::string>                      failures;
     std::vector<std::filesystem::path>            packReloads;
-    std::vector<std::string>                 callOrder;
-    int                                      archiveOpenedCount{0};
-    ports::ReplayArchiveContext              lastArchiveContext{};
-    bool                                     pendingReload{false};
-    std::filesystem::path                    lastReloadPath;
-    int                                      lastReloadTick{-1};
-    uint32_t                                 mergeDroppedPackets{0};
-    uint32_t                                 mergeDroppedEntities{0};
-    int                                      enforceWorldTimeCount{0};
-    std::optional<float>                     lastPartialTickOverride;
-    mutable int                              publishCompatSnapshotCount{0};
-    bool                                     deferNextSnapshot{false};
-    int                                      beginSnapshotCount{0};
-    int                                      endSnapshotCount{0};
-    int32_t                                  lastSnapshotChunk{-1};
-    std::vector<std::pair<int32_t, bool>>    tickAdvancedCalls;
-    bool                                     beginClientTickResult{true};
-    int                                      endClientTickCount{0};
-    bool                                     lastFreezeLevel{false};
-    int                                      onWorldReadyCount{0};
-    ports::InjectionDrainStatus              drainResult{ports::InjectionDrainStatus::Idle};
+    std::vector<std::string>                      callOrder;
+    int                                           archiveOpenedCount{0};
+    ports::ReplayArchiveContext                   lastArchiveContext{};
+    bool                                          pendingReload{false};
+    std::filesystem::path                         lastReloadPath;
+    int                                           lastReloadTick{-1};
+    uint32_t                                      mergeDroppedPackets{0};
+    uint32_t                                      mergeDroppedEntities{0};
+    int                                           enforceWorldTimeCount{0};
+    std::optional<float>                          lastPartialTickOverride;
+    mutable int                                   publishCompatSnapshotCount{0};
+    bool                                          deferNextSnapshot{false};
+    int                                           beginSnapshotCount{0};
+    int                                           endSnapshotCount{0};
+    int32_t                                       lastSnapshotChunk{-1};
+    std::vector<std::pair<int32_t, bool>>         tickAdvancedCalls;
+    bool                                          beginClientTickResult{true};
+    int                                           endClientTickCount{0};
+    bool                                          lastFreezeLevel{false};
+    int                                           onWorldReadyCount{0};
+    ports::InjectionDrainStatus                   drainResult{ports::InjectionDrainStatus::Idle};
     bool                                          seekDrainPending{false};
     std::vector<int>                              beforePreviewTickCalls;
     std::vector<bool>                             afterReplayTickAdvancedCalls;
@@ -3907,11 +4011,8 @@ writeMultiTickRecordedMotionArchive(FakeZipArchive& zip, std::filesystem::path c
     return writer.finishAndSave(zip, path, error);
 }
 
-[[nodiscard]] std::shared_ptr<playback::keyframe::CameraTimelineEvaluator> makeCustomThirdPersonAndLookAtTimeline(
-    ReplayEngine const& engine,
-    int&                entitySamplerCalls,
-    int&                validAnchorCalls
-) {
+[[nodiscard]] std::shared_ptr<playback::keyframe::CameraTimelineEvaluator>
+makeCustomThirdPersonAndLookAtTimeline(ReplayEngine const& engine, int& entitySamplerCalls, int& validAnchorCalls) {
     state::editing::model::EditorStateExt project;
     project.totalTicks = 200;
 
@@ -3946,14 +4047,14 @@ writeMultiTickRecordedMotionArchive(FakeZipArchive& zip, std::filesystem::path c
         }
     );
     state::editing::model::CameraKeyframe customTpKf;
-    customTpKf.mode                   = state::editing::model::CameraKeyframeMode::ThirdPerson;
-    customTpKf.thirdPersonCustom      = true;
-    customTpKf.thirdPersonDistance    = 6.0f;
-    customTpKf.thirdPersonYaw         = 0.0f;
-    customTpKf.thirdPersonPitch       = 15.0f;
-    customTpKf.thirdPersonFov         = 70.0f;
+    customTpKf.mode                     = state::editing::model::CameraKeyframeMode::ThirdPerson;
+    customTpKf.thirdPersonCustom        = true;
+    customTpKf.thirdPersonDistance      = 6.0f;
+    customTpKf.thirdPersonYaw           = 0.0f;
+    customTpKf.thirdPersonPitch         = 15.0f;
+    customTpKf.thirdPersonFov           = 70.0f;
     customTpKf.thirdPersonCollideBlocks = false;
-    customTpKf.subject                = "";
+    customTpKf.subject                  = "";
     customTpTrack.keysByTick.emplace(0, customTpKf);
 
     project.cameras.push_back(std::move(lookAtTrack));
@@ -3965,10 +4066,8 @@ writeMultiTickRecordedMotionArchive(FakeZipArchive& zip, std::filesystem::path c
         false,
         std::vector<int>{},
         keyframe::SubjectViewSampler{},
-        [&engine, &entitySamplerCalls, &validAnchorCalls](
-            ReplaySampleTime const& sampleTime,
-            std::string const&      choice
-        ) -> std::optional<keyframe::CameraRenderState> {
+        [&engine, &entitySamplerCalls, &validAnchorCalls](ReplaySampleTime const& sampleTime, std::string const& choice)
+            -> std::optional<keyframe::CameraRenderState> {
             ++entitySamplerCalls;
             auto const renderTime = engine.getEntityRenderSampleTime();
             auto const anchor     = engine.sampleEntityAnchor(renderTime.value_or(sampleTime), choice);
@@ -4001,7 +4100,7 @@ TEST(ReplayEngineTest, TickFramePreviewSamplesCustomThirdPersonAndLookAtWithoutD
 
     int        entitySamplerCalls = 0;
     int        validAnchorCalls   = 0;
-    auto const timeline           = makeCustomThirdPersonAndLookAtTimeline(engine, entitySamplerCalls, validAnchorCalls);
+    auto const timeline = makeCustomThirdPersonAndLookAtTimeline(engine, entitySamplerCalls, validAnchorCalls);
     keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
 
     // Tick 1: CustomThirdPerson samples getEntityRenderSampleTime() + sampleEntityAnchor() outside mMutex.
@@ -4052,7 +4151,7 @@ TEST(ReplayEngineTest, TickFrameSkipsPreviewCameraAndSamplingDuringActiveExport)
 
     int        entitySamplerCalls = 0;
     int        validAnchorCalls   = 0;
-    auto const timeline           = makeCustomThirdPersonAndLookAtTimeline(engine, entitySamplerCalls, validAnchorCalls);
+    auto const timeline = makeCustomThirdPersonAndLookAtTimeline(engine, entitySamplerCalls, validAnchorCalls);
     keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
 
     engine.tickFrame(0.075f);

@@ -1,7 +1,10 @@
+#include "playback/core/replay/GameRuntimeReplayBackend.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayPacketStreamer.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <optional>
@@ -10,10 +13,11 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
-#include "playback/ports/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/ports/IReplayBackend.h"
+#include "playback/ports/PacketCodec.h"
+#include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_zip_archive.h"
 #include "testing/playback_archive_writer.h"
 #include "testing/test_framework.h"
@@ -27,8 +31,8 @@ using playback::core::format::PlaybackArchiveWriter;
 using playback::core::format::PlaybackSnapshotContext;
 using playback::core::protocol::kRecordedPlayerRuntimeId;
 using playback::core::protocol::kRecordedPlayerUniqueId;
-using ports::MinimalAddPlayerSpec;
 using playback::testing::fakes::FakeZipArchive;
+using ports::MinimalAddPlayerSpec;
 
 class CountingReplayBackend final : public ports::IReplayBackend {
 public:
@@ -378,7 +382,7 @@ TEST(ReplaySnapshotPoseTest, ExternalSnapshotEmitsDimensionDataBeforeChunksOnce)
     EXPECT_LT(dimDataIndex, fullChunkIndex);
 }
 
-TEST(ReplaySnapshotPoseTest, SeekToTickDropsTransientCatchUpPacketsAndKeepsPersistent) {
+TEST(ReplaySnapshotPoseTest, SeekCatchUpDropsTransientEffectsAndOrdersDimensionDataBeforeChunks) {
     FakeZipArchive                       zip;
     testing::fakes::ScopedFakeZipArchive scopedZip(zip);
     std::string                          err;
@@ -400,7 +404,7 @@ TEST(ReplaySnapshotPoseTest, SeekToTickDropsTransientCatchUpPacketsAndKeepsPersi
     writer.recordCreateLocalPlayer(placeholderLocalPlayer(10.5f, 64.62f, -4.5f));
     writer.recordTick();
 
-    // Tick 1 catch-up packets: transient sound/particle should be dropped, persistent UpdateBlock kept.
+    // Tick 1 is inside the particle window when seeking from tick 0 to tick 2.
     writer.recordPacket(protocol::PacketIds::PlaySound, "transient_sound");
     writer.recordPacket(protocol::PacketIds::SpawnParticleEffect, "transient_particle");
     writer.recordPacket(protocol::PacketIds::UpdateBlock, "persistent_block_edit");
@@ -408,43 +412,37 @@ TEST(ReplaySnapshotPoseTest, SeekToTickDropsTransientCatchUpPacketsAndKeepsPersi
     writer.recordTick();
     ASSERT_TRUE(writer.finishAndSave(zip, archivePath, &err)) << err;
 
-    ReplayPacketStreamer streamer;
-    streamer.setTargetGameVersion("1.26.60");
-    ASSERT_TRUE(streamer.openArchive(archivePath, &err)) << err;
-    ASSERT_TRUE(streamer.seekToTick(2, 0, &err)) << err;
+    for (bool const exportSeek : {true, false}) {
+        SCOPED_TRACE(exportSeek ? "export seek" : "preview seek");
+        testing::fakes::FakeGameRuntime runtime;
+        GameRuntimeReplayBackend        backend(runtime);
+        ReplayArchiveDispatch           dispatch;
+        backend.streamer().beginExternalStream();
+        ASSERT_TRUE(dispatch.open(zip, archivePath, "1.26.60", 944, &err)) << err;
+        ASSERT_TRUE(dispatch.seekToTick(2, backend, {.exportSeek = exportSeek}, &err)) << err;
+        EXPECT_EQ(dispatch.currentTick(), 2);
+        backend.streamer().dispatchInjectBatch(runtime, true);
 
-    auto const batch                  = streamer.popNextInjectBatch();
-    bool       sawTransientSound      = false;
-    bool       sawTransientParticle   = false;
-    bool       sawPersistentBlockEdit = false;
-    bool       sawSnapTime            = false;
-    int        dimDataIndex           = -1;
-    int        fullChunkIndex         = -1;
-
-    for (int i = 0; i < static_cast<int>(batch.size()); ++i) {
-        auto const& pkt = batch[static_cast<std::size_t>(i)];
-        if (pkt.packetId == protocol::PacketIds::PlaySound) {
-            sawTransientSound = true;
-        } else if (pkt.packetId == protocol::PacketIds::SpawnParticleEffect) {
-            sawTransientParticle = true;
-        } else if (pkt.packetId == protocol::PacketIds::UpdateBlock && pkt.payload == "persistent_block_edit") {
-            sawPersistentBlockEdit = true;
-        } else if (pkt.packetId == protocol::PacketIds::SetTime && pkt.payload == "snap_time") {
-            sawSnapTime = true;
-        } else if (pkt.packetId == protocol::PacketIds::DimensionDataPacket && dimDataIndex < 0) {
-            dimDataIndex = i;
-        } else if (pkt.packetId == protocol::PacketIds::FullChunkData && fullChunkIndex < 0) {
-            fullChunkIndex = i;
-        }
+        auto const& packets    = runtime.injectedPackets;
+        auto const  findPacket = [&](uint16_t packetId) {
+            return std::find_if(packets.begin(), packets.end(), [packetId](auto const& packet) {
+                return packet.first == packetId;
+            });
+        };
+        EXPECT_TRUE(findPacket(protocol::PacketIds::PlaySound) == packets.end());
+        EXPECT_EQ(findPacket(protocol::PacketIds::SpawnParticleEffect) != packets.end(), !exportSeek);
+        auto const block = findPacket(protocol::PacketIds::UpdateBlock);
+        ASSERT_TRUE(block != packets.end());
+        EXPECT_EQ(block->second, "persistent_block_edit");
+        auto const time = findPacket(protocol::PacketIds::SetTime);
+        ASSERT_TRUE(time != packets.end());
+        EXPECT_EQ(time->second, "snap_time");
+        auto const dimension = findPacket(protocol::PacketIds::DimensionDataPacket);
+        auto const chunk     = findPacket(protocol::PacketIds::FullChunkData);
+        ASSERT_TRUE(dimension != packets.end());
+        ASSERT_TRUE(chunk != packets.end());
+        EXPECT_TRUE(dimension < chunk);
     }
-
-    EXPECT_FALSE(sawTransientSound);
-    EXPECT_FALSE(sawTransientParticle);
-    EXPECT_TRUE(sawPersistentBlockEdit);
-    EXPECT_TRUE(sawSnapTime);
-    ASSERT_GE(dimDataIndex, 0);
-    ASSERT_GE(fullChunkIndex, 0);
-    EXPECT_LT(dimDataIndex, fullChunkIndex);
 }
 
 } // namespace

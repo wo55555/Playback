@@ -1,6 +1,7 @@
 #include "playback/platform/windows/replay/WindowsReplayBackendInternal.h"
 
 #include "playback/core/replay/ReplayEngine.h"
+#include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/game/Services.h"
 #include "playback/game/compat/DimensionCompat.h"
@@ -71,8 +72,6 @@ constexpr auto kSnapshotGamePacketBudget = std::chrono::milliseconds(2);
 
 // Snapshot entities a seek waits on drain in one pass of up to this long instead of a few per client tick.
 constexpr auto kSeekEntityPacketBudget = std::chrono::milliseconds(50);
-
-constexpr int kSeekParticleWindowTicks = 40;
 
 bool isSuccessfulSubChunkResult(SubChunkPacket::SubChunkRequestResult result) {
     return result == SubChunkPacket::SubChunkRequestResult::Success
@@ -238,7 +237,7 @@ void WindowsReplayBackend::onSeekRedirectedInPlace(int newTargetTick, bool durin
         mWaitingForScreenClose.store(false, std::memory_order_release);
     }
     mSeekTargetTick = newTargetTick;
-    if (mCurrentTick < mSeekTargetTick - kSeekParticleWindowTicks) {
+    if (mCurrentTick < mSeekTargetTick - core::replay::kSeekParticleWindowTicks) {
         mSeekDeferral.reopenSeekWindow();
         if (mSeekParticlesCleared) {
             mSeekParticlesCleared = false;

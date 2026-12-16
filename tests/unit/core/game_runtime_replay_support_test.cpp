@@ -1,3 +1,4 @@
+#include "playback/audio/PreviewAudio.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
@@ -54,12 +55,12 @@ public:
     void requestLeaveWorldAsync() override {}
     void deleteWorldAsync(std::string, std::filesystem::path) override {}
 
-    void               setInboundPacketObserver(InboundPacketObserver) override {}
-    void               setPacketCaptureEnabled(bool) override {}
-    void               setReplayIsolation(bool, bool, bool) override {}
-    void               enqueueGameThread(GameThreadTask) override {}
-    [[nodiscard]] bool injectPacketOnGameThread(uint16_t, std::string_view) override { return false; }
-    [[nodiscard]] uint64_t                  subChunkRequestCount() const noexcept override { return 0; }
+    void                   setInboundPacketObserver(InboundPacketObserver) override {}
+    void                   setPacketCaptureEnabled(bool) override {}
+    void                   setReplayIsolation(bool, bool, bool) override {}
+    void                   enqueueGameThread(GameThreadTask) override {}
+    [[nodiscard]] bool     injectPacketOnGameThread(uint16_t, std::string_view) override { return false; }
+    [[nodiscard]] uint64_t subChunkRequestCount() const noexcept override { return 0; }
     [[nodiscard]] std::vector<std::string>  takePendingSubChunkRequests() override { return {}; }
     void                                    applyWorldTime(int32_t) override {}
     void                                    pinWeather(float, float, float) override {}
@@ -129,7 +130,8 @@ public:
     void setSimulationTimeScale(float speed) override { base.setSimulationTimeScale(speed); }
     void setHudHidden(bool hidden) override { base.setHudHidden(hidden); }
 
-    void launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) override {
+    void
+    launchWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult) override {
         base.launchWorldAsync(std::move(levelId), std::move(spec), std::move(onResult));
     }
     void requestLeaveWorldAsync() override { base.requestLeaveWorldAsync(); }
@@ -183,11 +185,11 @@ public:
 
     std::vector<ports::RuntimeMemorySoundRequest> memorySounds;
     int                                           memoryCacheClears{0};
-    fakes::FakeGameRuntime                       base;
-    std::vector<bool>                            worldEnvActiveCalls;
-    std::vector<PublishedTimeState>              publishedTimeStates;
-    std::vector<std::optional<double>>           publishedTimeOverrides;
-    std::vector<core::replay::ReplayWeatherMode> publishedWeatherOverrides;
+    fakes::FakeGameRuntime                        base;
+    std::vector<bool>                             worldEnvActiveCalls;
+    std::vector<PublishedTimeState>               publishedTimeStates;
+    std::vector<std::optional<double>>            publishedTimeOverrides;
+    std::vector<core::replay::ReplayWeatherMode>  publishedWeatherOverrides;
 };
 
 std::string encodeSetTimePayload(int32_t ticks) {
@@ -304,11 +306,11 @@ struct RuntimeReplay {
         runtime.worldsRoot                         = "memory/worlds";
         runtime.inWorld                            = false;
         runtime.dimensionSnapshot.localDimensionId = 0;
-        runtime.onGameThread       = true;
-        runtime.caps.worldLaunch   = true;
-        runtime.caps.screenPreview = true;
-        runtime.caps.seekFreeze    = true;
-        runtime.caps.blockRaycast  = true;
+        runtime.onGameThread                       = true;
+        runtime.caps.worldLaunch                   = true;
+        runtime.caps.screenPreview                 = true;
+        runtime.caps.seekFreeze                    = true;
+        runtime.caps.blockRaycast                  = true;
     }
 
     void join() {
@@ -1031,6 +1033,125 @@ TEST(GameRuntimeReplaySupportTest, EnforceReplayWorldTimeForwardsPartialTick) {
     EXPECT_EQ(runtime.publishedTimeStates.back().recordedTicks, 1000);
     EXPECT_TRUE(runtime.publishedTimeStates.back().daylightRunning);
     EXPECT_FLOAT_EQ(runtime.publishedTimeStates.back().partialTick, 0.35f);
+}
+
+TEST(GameRuntimeReplaySupportTest, MergeCompatibilityStatsIncludesOrdinaryPacketInjectFailuresAndResetsOnOpen) {
+    RuntimeReplay h;
+    h.runtime.caps.packetReplay = true;
+    h.join();
+    h.runtime.injectPacketResult = false;
+    h.backend.applyGamePacket(Packets::SetTime, encodeSetTimePayload(1000));
+    h.backend.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(h.backend.streamer().injectedFailCount(), 1u);
+
+    core::format::ReplayCompatibilityReport report;
+    report.droppedPackets = 3;
+    h.backend.mergeCompatibilityStats(report);
+    EXPECT_EQ(report.droppedPackets, 4u);
+
+    ports::ReplayArchiveContext context;
+    context.snapshotContexts.emplace_back();
+    h.backend.onArchiveOpened(context);
+    EXPECT_EQ(h.backend.streamer().injectedFailCount(), 0u);
+    core::format::ReplayCompatibilityReport fresh;
+    h.backend.mergeCompatibilityStats(fresh);
+    EXPECT_EQ(fresh.droppedPackets, 0u);
+}
+
+TEST(GameRuntimeReplaySupportTest, ScreenPreviewPacketsInterceptedEvenWhenCapabilityDisabled) {
+    RuntimeReplay h;
+    h.runtime.caps.screenPreview = false;
+    h.runtime.caps.packetReplay  = true;
+    h.join();
+    h.runtime.knownBlockEntities.emplace(-2, 64, 7);
+    h.backend.applyGamePacket(Packets::ContainerOpen, containerOpen());
+    h.backend.applyGamePacket(Packets::ShowModalForm, "form");
+    h.backend.applyGamePacket(Packets::SetTime, encodeSetTimePayload(1000));
+    h.backend.tickWorldLifecycle(0.05f);
+    ASSERT_EQ(h.runtime.injectedPackets.size(), 1u);
+    EXPECT_EQ(h.runtime.injectedPackets.front().first, Packets::SetTime);
+}
+
+struct PreviewAudioStateGuard {
+    PreviewAudioStateGuard() { audio::preview::resetState(); }
+    ~PreviewAudioStateGuard() { audio::preview::resetState(); }
+};
+
+TEST(GameRuntimeReplaySupportTest, MemorySoundDispatchRespectsPausePreviewDropAndFirstPersonFollow) {
+    PreviewAudioStateGuard                 guard;
+    RecordingWorldEnvRuntime               runtime;
+    core::replay::GameRuntimeReplayBackend backend(runtime);
+    runtime.base.caps.memoryAudio = true;
+    joinWorldEnvReplay(runtime, backend, "memory-sound-follow");
+    runtime.base.livePose.valid = true;
+    runtime.base.worldEntities.push_back({.x = 128.0f, .y = runtime.base.livePose.y, .recorder = true});
+
+    EXPECT_TRUE(backend.shouldDispatchMemorySounds());
+    backend.onPausedChanged(true);
+    EXPECT_FALSE(backend.shouldDispatchMemorySounds());
+    backend.onPausedChanged(false);
+    EXPECT_TRUE(backend.shouldDispatchMemorySounds());
+    backend.beginSnapshot(0, {});
+    EXPECT_FALSE(backend.shouldDispatchMemorySounds());
+    backend.endSnapshot(0);
+    EXPECT_TRUE(backend.shouldDispatchMemorySounds());
+    backend.setBulkSeekMode(true);
+    EXPECT_FALSE(backend.shouldDispatchMemorySounds());
+    backend.setBulkSeekMode(false);
+    EXPECT_TRUE(backend.shouldDispatchMemorySounds());
+    audio::preview::setShouldDropNewSounds(true);
+    ASSERT_TRUE(audio::preview::shouldDropNewSounds());
+    EXPECT_FALSE(backend.shouldDispatchMemorySounds());
+    audio::preview::setShouldDropNewSounds(false);
+    EXPECT_TRUE(backend.shouldDispatchMemorySounds());
+
+    std::vector<uint8_t> const    blob{1};
+    ports::ReplayMemorySoundEvent event{.soundName = "voice", .maxDistance = 16.0f, .volume = 0.8f, .blob = &blob};
+    backend.setFollowingRecorder(true, true);
+    backend.onMemorySound(event);
+    ASSERT_EQ(runtime.memorySounds.size(), 1u);
+    EXPECT_FLOAT_EQ(runtime.memorySounds.back().volume, event.volume);
+    backend.setFollowingRecorder(true, false);
+    backend.onMemorySound(event);
+    EXPECT_EQ(runtime.memorySounds.size(), 1u);
+    backend.setFollowingRecorder(false, false);
+    backend.onMemorySound(event);
+    EXPECT_EQ(runtime.memorySounds.size(), 1u);
+    event.is3D = true;
+    backend.onMemorySound(event);
+    ASSERT_EQ(runtime.memorySounds.size(), 2u);
+    EXPECT_TRUE(runtime.memorySounds.back().is3D);
+    EXPECT_FLOAT_EQ(runtime.memorySounds.back().volume, event.volume);
+}
+
+TEST(GameRuntimeReplaySupportTest, SeekParticleWindowClearsStaleParticlesOnceAndAllowsParticlesInFinal40Ticks) {
+    for (bool exportSeek : {false, true}) {
+        RuntimeReplay h;
+        h.runtime.caps.packetReplay = true;
+        h.join();
+        h.backend.onSeekRequested(60, exportSeek, false);
+        h.backend.setBulkSeekMode(true);
+        h.backend.beforeSeekCatchUpTick(10, 60, exportSeek, true);
+        h.backend.applyGamePacket(Packets::SpawnParticleEffect, "p_early");
+        h.backend.tickWorldLifecycle(0.05f);
+        EXPECT_TRUE(h.runtime.injectedPackets.empty());
+        EXPECT_EQ(h.runtime.clearReplayParticlesCalls, 0);
+
+        h.backend.beforeSeekCatchUpTick(exportSeek ? 55 : 25, 60, exportSeek, true);
+        h.backend.applyGamePacket(Packets::SpawnParticleEffect, "p_late");
+        h.backend.tickWorldLifecycle(0.05f);
+        if (exportSeek) {
+            EXPECT_TRUE(h.runtime.injectedPackets.empty());
+            EXPECT_EQ(h.runtime.clearReplayParticlesCalls, 0);
+        } else {
+            EXPECT_EQ(h.runtime.clearReplayParticlesCalls, 1);
+            ASSERT_EQ(h.runtime.injectedPackets.size(), 1u);
+            EXPECT_EQ(h.runtime.injectedPackets.front().first, Packets::SpawnParticleEffect);
+            EXPECT_EQ(h.runtime.injectedPackets.front().second, "p_late");
+            h.backend.beforeSeekCatchUpTick(30, 60, false, true);
+            EXPECT_EQ(h.runtime.clearReplayParticlesCalls, 1);
+        }
+    }
 }
 
 } // namespace

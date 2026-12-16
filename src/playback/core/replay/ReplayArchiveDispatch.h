@@ -49,14 +49,14 @@ public:
     );
     void close() noexcept;
 
-    [[nodiscard]] bool                                       isOpen() const noexcept;
+    [[nodiscard]] bool                                                isOpen() const noexcept;
     [[nodiscard]] std::filesystem::path const&                        filePath() const noexcept;
-    [[nodiscard]] format::PlaybackMeta const&                meta() const noexcept;
+    [[nodiscard]] format::PlaybackMeta const&                         meta() const noexcept;
     [[nodiscard]] format::PlaybackSnapshotContext const&              initialContext() const noexcept;
     [[nodiscard]] std::vector<format::PlaybackSnapshotContext> const& snapshotContexts() const noexcept;
-    [[nodiscard]] format::ReplayCompatibilityReport const&   compatibilityReport() const noexcept;
-    [[nodiscard]] ReplayChunkSchedule const&                 schedule() const noexcept;
-    [[nodiscard]] ReplayEntityRoster const&                  roster() const noexcept;
+    [[nodiscard]] format::ReplayCompatibilityReport const&            compatibilityReport() const noexcept;
+    [[nodiscard]] ReplayChunkSchedule const&                          schedule() const noexcept;
+    [[nodiscard]] ReplayEntityRoster const&                           roster() const noexcept;
     [[nodiscard]] bool                                                usingPersistentChunks() const noexcept;
     [[nodiscard]] bool                                                hasPendingChunkBoundary() const noexcept;
     [[nodiscard]] int                                                 currentChunkIndex() const noexcept;
@@ -64,9 +64,9 @@ public:
     [[nodiscard]] bool                                                hasDeferredSnapshot() const noexcept;
     [[nodiscard]] bool                                                hasInterruptedTick() const noexcept;
     [[nodiscard]] bool                                                nextChunkForcesSnapshot() const noexcept;
-    [[nodiscard]] int                                        currentTick() const noexcept;
-    [[nodiscard]] int                                        appliedTick() const noexcept;
-    [[nodiscard]] std::optional<keyframe::CameraRenderState> initialCameraPose() const noexcept;
+    [[nodiscard]] int                                                 currentTick() const noexcept;
+    [[nodiscard]] int                                                 appliedTick() const noexcept;
+    [[nodiscard]] std::optional<keyframe::CameraRenderState>          initialCameraPose() const noexcept;
 
     [[nodiscard]] bool
     loadInitialSnapshotPackets(std::vector<format::ReplayPacketEvent>& outPackets, std::string* error = nullptr);
@@ -85,12 +85,15 @@ public:
     // Mirrors the PC export-initialization seek (forceExportSnapshot).
     struct SeekOptions {
         bool forceSnapshot{false};
+        bool exportSeek{false};
     };
 
     [[nodiscard]] bool seekToTick(int targetTick, ports::IReplayBackend& backend, std::string* error = nullptr);
     [[nodiscard]] bool
     seekToTick(int targetTick, ports::IReplayBackend& backend, SeekOptions options, std::string* error = nullptr);
     [[nodiscard]] bool resumeSeekToTick(int targetTick, ports::IReplayBackend& backend, std::string* error = nullptr);
+    [[nodiscard]] bool
+    resumeSeekToTick(int targetTick, ports::IReplayBackend& backend, SeekOptions options, std::string* error = nullptr);
 
     // True once the open chunk's timeline is consumed and no later chunk remains.
     [[nodiscard]] bool readersExhausted() const noexcept;
@@ -129,41 +132,47 @@ private:
         bool                                         catchUp,
         ports::IReplayBackend&                       backend
     );
-    [[nodiscard]] bool stepAndFlushBulkSeek(int steps, ports::IReplayBackend& backend, std::string* error);
-    void               clearInFlightTick() noexcept;
-    void               clearDeferredSnapshot() noexcept;
-    void               applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept;
-    void               applyTickPose(format::ReplayTickBatch const& batch);
-    void               commitRecordedPoses(int64_t tick);
-    void               clearRecordedPoses() noexcept;
-    void               queueRecordedPose(int64_t actorUniqueId, EntityRenderPose previous, EntityRenderPose current);
-    void               queueRecordedCamera(format::ReplayLocalCameraSample const& camera, bool hasViewPose);
+    [[nodiscard]] bool stepAndFlushBulkSeek(
+        int                    steps,
+        int                    targetTick,
+        bool                   exportSeek,
+        ports::IReplayBackend& backend,
+        std::string*           error
+    );
+    void clearInFlightTick() noexcept;
+    void clearDeferredSnapshot() noexcept;
+    void applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept;
+    void applyTickPose(format::ReplayTickBatch const& batch);
+    void commitRecordedPoses(int64_t tick);
+    void clearRecordedPoses() noexcept;
+    void queueRecordedPose(int64_t actorUniqueId, EntityRenderPose previous, EntityRenderPose current);
+    void queueRecordedCamera(format::ReplayLocalCameraSample const& camera, bool hasViewPose);
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleRecordedPose(int64_t actorUniqueId, ReplaySampleTime const& time, bool recorder) const;
 
-    ports::IZipArchive*                            mZip{nullptr};
-    format::PlaybackArchiveReader                  mReader;
-    format::ReplayCompatibilityReport              mCompatibilityReport{};
-    bool                                           mUsingPersistentChunks{false};
-    ReplayChunkSchedule                            mSchedule;
-    ReplayConfigPacketFilter                       mConfigFilter;
-    ReplayModDataRouter                            mModRouter;
-    ReplayMemorySoundCache                         mSoundCache;
-    DeferredSeekMoveCoalescer                      mSeekMoveCoalescer;
-    ReplayEntityRoster                             mRoster;
-    std::size_t                                    mCurrentChunkIndex{0};
-    bool                                           mChunkLoaded{false};
-    int                                            mCurrentTick{0};
-    int                                            mAppliedTick{0};
-    bool                                           mHasDeferredSnapshot{false};
-    int                                            mDeferredSnapshotChunk{0};
-    format::ReplaySnapshotBatch                    mDeferredSnapshot{};
-    bool                                           mHasInFlightTick{false};
-    format::ReplayTickBatch                        mInFlightBatch{};
-    std::size_t                                    mInFlightNextPacketIndex{0};
-    int                                            mInFlightPostTick{0};
-    bool                                           mHasLatestPose{false};
-    keyframe::CameraRenderState                    mLatestPose{};
+    ports::IZipArchive*               mZip{nullptr};
+    format::PlaybackArchiveReader     mReader;
+    format::ReplayCompatibilityReport mCompatibilityReport{};
+    bool                              mUsingPersistentChunks{false};
+    ReplayChunkSchedule               mSchedule;
+    ReplayConfigPacketFilter          mConfigFilter;
+    ReplayModDataRouter               mModRouter;
+    ReplayMemorySoundCache            mSoundCache;
+    DeferredSeekMoveCoalescer         mSeekMoveCoalescer;
+    ReplayEntityRoster                mRoster;
+    std::size_t                       mCurrentChunkIndex{0};
+    bool                              mChunkLoaded{false};
+    int                               mCurrentTick{0};
+    int                               mAppliedTick{0};
+    bool                              mHasDeferredSnapshot{false};
+    int                               mDeferredSnapshotChunk{0};
+    format::ReplaySnapshotBatch       mDeferredSnapshot{};
+    bool                              mHasInFlightTick{false};
+    format::ReplayTickBatch           mInFlightBatch{};
+    std::size_t                       mInFlightNextPacketIndex{0};
+    int                               mInFlightPostTick{0};
+    bool                              mHasLatestPose{false};
+    keyframe::CameraRenderState       mLatestPose{};
     // Owned pose history for the recorded player and every other moved entity. PC keeps this in a process
     // singleton; core owns one per dispatch so two replays cannot share a camera.
     EntityPoseHistory                              mPoseHistory;

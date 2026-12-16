@@ -1,5 +1,6 @@
 #include "playback/core/replay/ReplayEngine.h"
 
+#include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
 
 #include <algorithm>
@@ -21,7 +22,6 @@ using namespace std::chrono_literals;
 constexpr auto kSeekFrameBudget           = 100ms;
 constexpr auto kSeekCatchUpBudget         = 2000ms;
 constexpr auto kOuterChunkInjectionBudget = 4ms;
-constexpr int  kSeekParticleWindowTicks   = 40;
 
 } // namespace
 

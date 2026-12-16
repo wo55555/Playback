@@ -43,8 +43,32 @@ bool isTransientLevelEventId(int32_t eventId) noexcept {
         || (eventId >= 9810 && eventId <= 9816) || eventId >= 16384;
 }
 
-bool shouldDropPacketDuringSeekCatchUp(uint16_t packetId, std::string_view payload) noexcept {
+bool isTransientParticleLevelEventId(int32_t eventId) noexcept {
+    return (eventId >= 2000 && eventId <= 2040) || (eventId >= 3500 && eventId <= 3515) || eventId >= 16384;
+}
+
+bool isSeekParticlePacket(uint16_t packetId, std::string_view payload) noexcept {
     namespace PacketIds = protocol::PacketIds;
+    switch (packetId) {
+    case PacketIds::SpawnParticleEffect:
+        return true;
+    case PacketIds::LevelEvent: {
+        auto const event = ports::packetCodec().parseLevelEvent(payload);
+        return event && isTransientParticleLevelEventId(event->eventId);
+    }
+    case PacketIds::LevelEventGeneric: {
+        auto const eventId = peekZigZagVarInt32(payload);
+        return eventId && isTransientParticleLevelEventId(*eventId);
+    }
+    default:
+        return false;
+    }
+}
+
+bool shouldDropPacketDuringSeekCatchUp(uint16_t packetId, std::string_view payload, bool allowParticles) noexcept {
+    namespace PacketIds = protocol::PacketIds;
+
+    if (allowParticles && isSeekParticlePacket(packetId, payload)) return false;
 
     switch (packetId) {
     case PacketIds::LevelSoundEvent:

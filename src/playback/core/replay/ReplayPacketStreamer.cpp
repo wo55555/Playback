@@ -8,7 +8,6 @@
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/ports/ZipArchive.h"
 
 #include <algorithm>
 #include <array>
@@ -22,12 +21,6 @@
 namespace playback::core::replay {
 
 namespace {
-
-void setOptionalError(std::string* outError, std::string message) {
-    if (outError != nullptr) {
-        *outError = std::move(message);
-    }
-}
 
 [[nodiscard]] float sanitizeAngle(float value) noexcept { return std::isfinite(value) ? value : 0.0f; }
 
@@ -55,9 +48,11 @@ void setOptionalError(std::string* outError, std::string message) {
 ReplayPacketStreamer::ReplayPacketStreamer()
 : mAlive(std::make_shared<std::atomic<bool>>(true)),
   mStreamActive(std::make_shared<std::atomic<bool>>(false)),
+  mStreamGeneration(std::make_shared<std::atomic<uint64_t>>(0)),
   mInjectInFlight(std::make_shared<std::atomic<int>>(0)) {}
 
 ReplayPacketStreamer::~ReplayPacketStreamer() {
+    mStreamGeneration->fetch_add(1, std::memory_order_acq_rel);
     mAlive->store(false, std::memory_order_release);
     mStreamActive->store(false, std::memory_order_release);
 }
@@ -150,45 +145,6 @@ ReplayPacketStreamer::SpawnAndCameraSeed ReplayPacketStreamer::computeSafeSpawnA
     return seed;
 }
 
-bool ReplayPacketStreamer::openArchive(std::filesystem::path const& filePath, std::string* outError) {
-    close();
-    if (filePath.empty()) {
-        setOptionalError(outError, "ReplayPacketStreamer: archive file path is empty");
-        return false;
-    }
-
-    if (!mArchiveReader.open(ports::zipArchive(), filePath, outError) || !mArchiveReader.isOpen()) {
-        close();
-        return false;
-    }
-
-    mStreamActive->store(true, std::memory_order_release);
-    mAppliedTick = 0;
-
-    auto const seed = computeSafeSpawnAndInitialCamera(mArchiveReader.initialContext());
-    mLatestPose     = keyframe::CameraRenderState{
-        seed.camX,
-        seed.camY,
-        seed.camZ,
-        seed.camYaw,
-        seed.camPitch,
-        0.0f,
-        seed.camFov,
-    };
-    // The default seed is not a recorded pose. applySnapshotContext promotes a real snapshot position.
-    mHasLatestPose = false;
-    applySnapshotContext(mArchiveReader.initialContext());
-    return true;
-}
-
-void ReplayPacketStreamer::close() noexcept {
-    mExternalStreamActive = false;
-    mArchiveReader.close();
-    resetStreamState(false);
-}
-
-bool ReplayPacketStreamer::isOpen() const noexcept { return mArchiveReader.isOpen(); }
-
 void ReplayPacketStreamer::beginExternalStream() noexcept {
     mExternalStreamActive = true;
     resetStreamState(true);
@@ -196,26 +152,25 @@ void ReplayPacketStreamer::beginExternalStream() noexcept {
 
 void ReplayPacketStreamer::endExternalStream() noexcept {
     mExternalStreamActive = false;
-    resetStreamState(mArchiveReader.isOpen());
+    resetStreamState(false);
 }
 
 void ReplayPacketStreamer::resetStreamState(bool streamActive) noexcept {
     mInExternalSnapshot        = false;
     mFirstExternalSnapshotDone = false;
     mExternalSnapshotBuffer.clear();
-    mStreamActive->store(streamActive, std::memory_order_release);
     resetDimensionScopedState(0);
+    mStreamActive->store(streamActive, std::memory_order_release);
     mInitialSnapshotQueued = false;
     mSnapshotOrSeekPrimed  = false;
     mPhase1DoneLogged      = false;
     mAppliedTick           = 0;
     mHasLatestPose         = false;
     mLatestPose            = {};
-    mInjectedOkCount.store(0, std::memory_order_release);
-    mInjectedFailCount.store(0, std::memory_order_release);
+    resetInjectCounts();
 }
 
-bool ReplayPacketStreamer::hasActiveStream() const noexcept { return isOpen() || mExternalStreamActive; }
+bool ReplayPacketStreamer::hasActiveStream() const noexcept { return mExternalStreamActive; }
 
 void ReplayPacketStreamer::beginExternalSnapshot(
     uint64_t                               currentSubChunkReqCount,
@@ -223,13 +178,29 @@ void ReplayPacketStreamer::beginExternalSnapshot(
 ) {
     mInExternalSnapshot = true;
     mExternalSnapshotBuffer.clear();
+    auto const staleActorIds = [this] {
+        std::lock_guard rosterLock(mRosterMutex);
+        return mEntityRoster.spawnedEntityUniqueIds();
+    }();
     resetDimensionScopedState(currentSubChunkReqCount);
+    for (int64_t uid : staleActorIds) {
+        auto payload = ports::packetCodec().encodeRemoveActor(uid);
+        if (!payload.empty()) {
+            mPendingInjectQueue.push_back(
+                InternalQueuedPacket{
+                    .packetId          = protocol::PacketIds::RemoveActor,
+                    .payload           = std::move(payload),
+                    .isInitialSnapshot = false,
+                    .rosterTicket      = 0,
+                }
+            );
+        }
+    }
     mSnapshotOrSeekPrimed = true;
     mPhase1DoneLogged     = false;
     if (!mFirstExternalSnapshotDone) {
         mInitialSnapshotQueued = false;
-        mInjectedOkCount.store(0, std::memory_order_release);
-        mInjectedFailCount.store(0, std::memory_order_release);
+        resetInjectCounts();
     }
     applySnapshotContext(ctx);
 }
@@ -239,11 +210,12 @@ void ReplayPacketStreamer::pushExternalPacket(
     std::string_view payload,
     bool             isConfiguration,
     bool             isLocalPlayer,
-    bool             bulkSeek
+    bool             bulkSeek,
+    bool             allowSeekParticles
 ) {
     if (mInExternalSnapshot) {
         mExternalSnapshotBuffer.push_back(
-            format::ReplayPacketEvent{
+            PacketEvent{
                 .packetId        = packetId,
                 .payload         = std::string(payload),
                 .isSnapshot      = true,
@@ -254,13 +226,13 @@ void ReplayPacketStreamer::pushExternalPacket(
         return;
     }
 
-    if (bulkSeek && shouldDropPacketDuringSeekCatchUp(packetId, payload)) {
+    if (bulkSeek && shouldDropPacketDuringSeekCatchUp(packetId, payload, allowSeekParticles)) {
         return;
     }
 
-    std::vector<format::ReplayPacketEvent> singleEvent;
+    std::vector<PacketEvent> singleEvent;
     singleEvent.push_back(
-        format::ReplayPacketEvent{
+        PacketEvent{
             .packetId        = packetId,
             .payload         = std::string(payload),
             .isSnapshot      = false,
@@ -307,185 +279,6 @@ void ReplayPacketStreamer::pushExternalEntityMoves(
 }
 
 void ReplayPacketStreamer::setExternalAppliedTick(int tick) noexcept { mAppliedTick = tick; }
-
-format::PlaybackMeta const& ReplayPacketStreamer::meta() const noexcept { return mArchiveReader.meta(); }
-
-format::ReplayCompatibilityReport ReplayPacketStreamer::compatibilityReport(int currentProtocolVersion) const {
-    format::ReplayCompatibilityReport report{};
-    if (!mArchiveReader.isOpen()) {
-        report.mode = format::ReplayCompatibilityMode::Incompatible;
-        return report;
-    }
-    auto const& archiveMeta = mArchiveReader.meta();
-    if (currentProtocolVersion > 0 && archiveMeta.protocolVersion > 0) {
-        report.mode = format::classifyReplayCompatibility(
-            archiveMeta.schemaVersion,
-            format::PlaybackMeta::SchemaVersion,
-            archiveMeta.protocolVersion,
-            currentProtocolVersion
-        );
-    } else {
-        report.mode = format::ReplayCompatibilityMode::SameProtocol;
-    }
-    return report;
-}
-
-std::optional<format::PlaybackSnapshotContext> ReplayPacketStreamer::initialCameraPose() const noexcept {
-    if (!mArchiveReader.isOpen()) {
-        return std::nullopt;
-    }
-    return mArchiveReader.initialContext();
-}
-
-bool ReplayPacketStreamer::primeInitialSnapshot(uint64_t currentSubChunkReqCount, std::string* outError) {
-    if (!mArchiveReader.isOpen()) {
-        setOptionalError(outError, "ReplayPacketStreamer: archive is not open");
-        return false;
-    }
-
-    resetDimensionScopedState(currentSubChunkReqCount);
-    mInitialSnapshotQueued = false;
-    mSnapshotOrSeekPrimed  = true;
-    mPhase1DoneLogged      = false;
-    mInjectedOkCount.store(0, std::memory_order_release);
-    mInjectedFailCount.store(0, std::memory_order_release);
-
-    std::vector<format::ReplayPacketEvent> snapshotPkts;
-    format::PlaybackSnapshotContext        snapCtx{};
-    if (!mArchiveReader.loadChunkSnapshot(0, snapshotPkts, &snapCtx, outError)) {
-        mInitialSnapshotQueued   = true;
-        mSnapshotLevelChunksDone = true;
-        mPhase1DoneLogged        = true;
-        return false;
-    }
-
-    applySnapshotContext(snapCtx);
-    enqueueFilteredPackets(snapshotPkts, /*isInitialSnapshot=*/true, /*deferSubChunks=*/true);
-    mInitialSnapshotQueued = true;
-    mAppliedTick           = mArchiveReader.currentTick();
-    ports::logInfo(
-        "ReplayPacketStreamer: queued phase1 snapshot packets count={} deferred_subchunks={} indexed_subchunks={} "
-        "(from {} packets, filtered from {})",
-        mPendingInjectQueue.size(),
-        mSnapshotSubChunks.size(),
-        mSubChunkIndex.size(),
-        mSnapshotSubChunks.size(),
-        snapshotPkts.size()
-    );
-    return true;
-}
-
-bool ReplayPacketStreamer::seekToTick(int targetTick, uint64_t currentSubChunkReqCount, std::string* outError) {
-    if (!mArchiveReader.isOpen()) {
-        setOptionalError(outError, "ReplayPacketStreamer: archive is not open");
-        return false;
-    }
-
-    int const maxTick     = std::max(0, mArchiveReader.totalTicks());
-    int const clampedTick = std::clamp(targetTick, 0, maxTick);
-
-    resetDimensionScopedState(currentSubChunkReqCount);
-    mSnapshotOrSeekPrimed = true;
-
-    std::vector<format::ReplayPacketEvent> catchupPkts;
-    format::PlaybackSnapshotContext        ctx{};
-    if (!mArchiveReader.seekToTick(clampedTick, catchupPkts, &ctx, outError)) {
-        return false;
-    }
-
-    applySnapshotContext(ctx);
-    enqueueFilteredPackets(catchupPkts, /*isInitialSnapshot=*/false, /*deferSubChunks=*/true, /*dropSeekCatchUp=*/true);
-    mAppliedTick = mArchiveReader.currentTick();
-
-    if (clampedTick > 0 && mHasLatestPose) {
-        format::EntityMoveSample recMove{};
-        recMove.actorUniqueId = protocol::kRecordedPlayerUniqueId;
-        recMove.x             = mLatestPose.x;
-        recMove.y             = mLatestPose.y;
-        recMove.z             = mLatestPose.z;
-        recMove.pitch         = mLatestPose.pitch;
-        recMove.yaw           = mLatestPose.yaw;
-        recMove.headYaw       = mLatestPose.yaw;
-        recMove.bodyYaw       = mLatestPose.yaw;
-        recMove.onGround      = true;
-        recMove.isPlayer      = true;
-        std::vector<format::EntityMoveSample> singleMove{recMove};
-        {
-            std::lock_guard rosterLock(mRosterMutex);
-            observeRosterMoves(singleMove);
-        }
-        enqueueEntityMoves(singleMove, mAppliedTick, /*isInitialSnapshot=*/false, /*snapTeleport=*/true);
-    }
-    return true;
-}
-
-int ReplayPacketStreamer::stepTicks(int steps, bool wrappedToStart, uint64_t currentSubChunkReqCount) {
-    if (!mArchiveReader.isOpen()) {
-        return mAppliedTick;
-    }
-
-    if (wrappedToStart) {
-        std::string seekErr;
-        if (!seekToTick(0, currentSubChunkReqCount, &seekErr)) {
-            ports::logWarn(
-                "ReplayPacketStreamer: wrap seekToTick(0) failed: {}",
-                seekErr.empty() ? "unknown error" : seekErr
-            );
-            return mAppliedTick;
-        }
-    }
-
-    int const                                clampedSteps = std::max(0, steps);
-    std::vector<format::EntityMoveSample>    latestMoves;
-    std::unordered_map<int64_t, std::size_t> latestMoveIndexByActor;
-    int                                      lastMoveTick = mAppliedTick;
-
-    for (int i = 0; i < clampedSteps; ++i) {
-        format::ReplayTickBatch tickBatch;
-        bool                    reachedEnd = false;
-        std::string             readErr;
-        if (!mArchiveReader.readNextTick(tickBatch, reachedEnd, &readErr)) {
-            ports::logWarn(
-                "ReplayPacketStreamer: readNextTick failed at tick {}: {}",
-                mAppliedTick,
-                readErr.empty() ? "unknown error" : readErr
-            );
-            break;
-        }
-        if (reachedEnd) {
-            break;
-        }
-        applyTickPose(tickBatch);
-        enqueueFilteredPackets(tickBatch.packets, /*isInitialSnapshot=*/false, /*deferSubChunks=*/false);
-        mAppliedTick = mArchiveReader.currentTick();
-        lastMoveTick = tickBatch.tickIndex;
-
-        if (clampedSteps == 1) {
-            enqueueEntityMoves(
-                tickBatch.entityMoves,
-                tickBatch.tickIndex,
-                /*isInitialSnapshot=*/false,
-                /*snapTeleport=*/false
-            );
-        } else {
-            for (auto const& move : tickBatch.entityMoves) {
-                if (auto const it = latestMoveIndexByActor.find(move.actorUniqueId);
-                    it != latestMoveIndexByActor.end()) {
-                    latestMoves[it->second] = move;
-                } else {
-                    latestMoveIndexByActor.emplace(move.actorUniqueId, latestMoves.size());
-                    latestMoves.push_back(move);
-                }
-            }
-        }
-    }
-
-    if (clampedSteps > 1 && !latestMoves.empty()) {
-        enqueueEntityMoves(latestMoves, lastMoveTick, /*isInitialSnapshot=*/false, /*snapTeleport=*/true);
-    }
-
-    return mAppliedTick;
-}
 
 void ReplayPacketStreamer::tickSubChunkWaves(
     float                        dtSeconds,
@@ -631,6 +424,7 @@ void ReplayPacketStreamer::tickSubChunkWaves(
 }
 
 void ReplayPacketStreamer::clearPendingQueues() noexcept {
+    mStreamGeneration->fetch_add(1, std::memory_order_acq_rel);
     std::lock_guard rosterLock(mRosterMutex);
     mRosterCheckpoint.reset();
     mPendingInjectQueue.clear();
@@ -655,9 +449,8 @@ ReplayPacketStreamer::popNextInjectBatch(std::size_t maxNormal, std::size_t maxS
     return takeInjectBatch(maxNormal, maxSubChunk, nullptr);
 }
 
-std::vector<ReplayPacketStreamer::QueuedPacket> ReplayPacketStreamer::takeInjectBatch(
-    std::size_t maxNormal, std::size_t maxSubChunk, std::vector<uint64_t>* tickets
-) {
+std::vector<ReplayPacketStreamer::QueuedPacket>
+ReplayPacketStreamer::takeInjectBatch(std::size_t maxNormal, std::size_t maxSubChunk, std::vector<uint64_t>* tickets) {
     std::vector<QueuedPacket> batch;
     if (!mPendingInjectQueue.empty()) {
         std::size_t const count = std::min(maxNormal, mPendingInjectQueue.size());
@@ -703,23 +496,27 @@ void ReplayPacketStreamer::dispatchInjectBatch(ports::IGameRuntime& runtime, boo
     }
 
     std::vector<uint64_t> tickets;
-    auto batch = takeInjectBatch(kDefaultMaxNormalBatch, kDefaultMaxSubChunkBatch, &tickets);
+    auto                  batch = takeInjectBatch(kDefaultMaxNormalBatch, kDefaultMaxSubChunkBatch, &tickets);
     if (batch.empty()) {
         return;
     }
 
-    auto alive        = mAlive;
-    auto streamActive = mStreamActive;
-    auto inFlight     = mInjectInFlight;
+    auto           alive            = mAlive;
+    auto           streamActive     = mStreamActive;
+    auto           streamGeneration = mStreamGeneration;
+    uint64_t const generation       = streamGeneration->load(std::memory_order_acquire);
+    auto           inFlight         = mInjectInFlight;
     inFlight->fetch_add(1, std::memory_order_acq_rel);
 
     runtime.enqueueGameThread([this,
                                &runtime,
-                               alive        = std::move(alive),
-                               streamActive = std::move(streamActive),
-                               inFlight     = std::move(inFlight),
-                               tickets      = std::move(tickets),
-                               batch        = std::move(batch)]() mutable {
+                               alive            = std::move(alive),
+                               streamActive     = std::move(streamActive),
+                               streamGeneration = std::move(streamGeneration),
+                               generation,
+                               inFlight = std::move(inFlight),
+                               tickets  = std::move(tickets),
+                               batch    = std::move(batch)]() mutable {
         struct InFlightGuard {
             std::shared_ptr<std::atomic<int>> counter;
             ~InFlightGuard() {
@@ -732,12 +529,19 @@ void ReplayPacketStreamer::dispatchInjectBatch(ports::IGameRuntime& runtime, boo
         if (!alive->load(std::memory_order_acquire)) {
             return;
         }
+        auto const streamIsStale = [&] {
+            return !streamActive->load(std::memory_order_acquire)
+                || streamGeneration->load(std::memory_order_acquire) != generation;
+        };
         for (std::size_t i = 0; i < batch.size(); ++i) {
             auto const& pkt = batch[i];
-            if (!streamActive->load(std::memory_order_acquire)) {
+            if (streamIsStale()) {
                 break;
             }
             bool const accepted = runtime.injectPacketOnGameThread(pkt.packetId, pkt.payload);
+            if (streamIsStale()) {
+                break;
+            }
             if (!tickets.empty() && tickets[i]) {
                 finishRosterTicket(tickets[i], accepted);
             }
@@ -755,8 +559,10 @@ std::size_t ReplayPacketStreamer::pendingNormalCount() const noexcept { return m
 std::size_t ReplayPacketStreamer::pendingSubChunkCount() const noexcept { return mPendingSubChunkQueue.size(); }
 
 bool ReplayPacketStreamer::isSettled() const noexcept {
-    return mPendingInjectQueue.empty() && mPendingSubChunkQueue.empty()
-        && mInjectInFlight->load(std::memory_order_acquire) == 0;
+    bool const fallbackSubChunksPending =
+        mSubChunkIndex.empty() && !mSnapshotSubChunks.empty() && !mFallbackSubChunkDispatched;
+    return !mInExternalSnapshot && mPendingInjectQueue.empty() && mPendingSubChunkQueue.empty()
+        && !fallbackSubChunksPending && mInjectInFlight->load(std::memory_order_acquire) == 0;
 }
 
 std::size_t ReplayPacketStreamer::deferredSnapshotSubChunkCount() const noexcept { return mSnapshotSubChunks.size(); }
@@ -771,14 +577,17 @@ bool ReplayPacketStreamer::isInitialSnapshotDrained() const noexcept {
 
 int ReplayPacketStreamer::appliedTick() const noexcept { return mAppliedTick; }
 
-int ReplayPacketStreamer::totalTicks() const noexcept { return mArchiveReader.totalTicks(); }
-
 uint64_t ReplayPacketStreamer::injectedOkCount() const noexcept {
     return mInjectedOkCount.load(std::memory_order_acquire);
 }
 
 uint64_t ReplayPacketStreamer::injectedFailCount() const noexcept {
     return mInjectedFailCount.load(std::memory_order_acquire);
+}
+
+void ReplayPacketStreamer::resetInjectCounts() noexcept {
+    mInjectedOkCount.store(0, std::memory_order_release);
+    mInjectedFailCount.store(0, std::memory_order_release);
 }
 
 std::optional<keyframe::CameraRenderState> ReplayPacketStreamer::sampleEntityAnchor(std::string_view subject) const {
@@ -1020,7 +829,7 @@ void ReplayPacketStreamer::logUnmatchedSubChunkRequest(
         return;
     }
 
-    auto const&                   off = offsets.front();
+    auto const&                off = offsets.front();
     ports::SubChunkCoord const key{
         .dimension = decoded.dimension,
         .x         = static_cast<int32_t>(static_cast<int64_t>(decoded.centerX) + off.dx),
@@ -1135,69 +944,12 @@ void ReplayPacketStreamer::applySnapshotContext(format::PlaybackSnapshotContext 
     mHasLatestPose = true;
 }
 
-void ReplayPacketStreamer::applyTickPose(format::ReplayTickBatch const& batch) {
-    bool const hasViewPose = batch.localCamera.has_value() && batch.localCamera->hasView
-                          && std::isfinite(batch.localCamera->viewX) && std::isfinite(batch.localCamera->viewY)
-                          && std::isfinite(batch.localCamera->viewZ);
-    if (hasViewPose) {
-        auto const& cam = *batch.localCamera;
-        mLatestPose     = keyframe::CameraRenderState{
-            cam.viewX,
-            cam.viewY,
-            cam.viewZ,
-            sanitizeAngle(cam.viewYaw),
-            sanitizePitch(cam.viewPitch),
-            0.0f,
-            sanitizeFov(cam.fov),
-        };
-        mHasLatestPose = true;
-    }
-
-    std::lock_guard rosterLock(mRosterMutex);
-    observeRosterMoves(batch.entityMoves);
-    for (auto const& move : batch.entityMoves) {
-        if (!std::isfinite(move.x) || !std::isfinite(move.y) || !std::isfinite(move.z)) {
-            continue;
-        }
-        bool const                        isPlayer  = move.isPlayer || mEntityRoster.isKnownPlayer(move.actorUniqueId);
-        float const                       eyeOffset = isPlayer ? 0.0f : core::camera::kDefaultMobEyeHeight;
-        keyframe::CameraRenderState const anchorPose{
-            move.x,
-            move.y + eyeOffset,
-            move.z,
-            sanitizeAngle(move.yaw),
-            sanitizePitch(move.pitch),
-            0.0f,
-            70.0f,
-        };
-        if (!hasViewPose && move.actorUniqueId == protocol::kRecordedPlayerUniqueId) {
-            mLatestPose = keyframe::CameraRenderState{
-                anchorPose.x,
-                anchorPose.y,
-                anchorPose.z,
-                anchorPose.yaw,
-                anchorPose.pitch,
-                0.0f,
-                mHasLatestPose ? mLatestPose.fov : 70.0f,
-            };
-            mHasLatestPose = true;
-        }
-        mEntityPoses.insert_or_assign(
-            move.actorUniqueId,
-            TrackedEntityPose{
-                .anchorPose = anchorPose,
-                .x          = move.x,
-                .y          = move.y,
-                .z          = move.z,
-                .isPlayer   = isPlayer,
-            }
-        );
-    }
-}
-
 void ReplayPacketStreamer::observeRosterMoves(std::span<format::EntityMoveSample const> moves, uint64_t ticket) {
     if (mRosterCheckpoint && !moves.empty()) {
-        mRosterCheckpoint->changes.push_back({.ticket = ticket, .moves = {moves.begin(), moves.end()}});
+        mRosterCheckpoint->changes.push_back({
+            .ticket = ticket,
+            .moves  = {moves.begin(), moves.end()}
+        });
     }
     mEntityRoster.observeEntityMoves(moves);
 }
@@ -1225,7 +977,7 @@ void ReplayPacketStreamer::finishRosterTicket(uint64_t ticket, bool accepted) {
     }
 }
 
-void ReplayPacketStreamer::observeRosterPacket(format::ReplayPacketEvent const& evt) {
+void ReplayPacketStreamer::observeRosterPacket(PacketEvent const& evt) {
     mEntityRoster.observePacket(evt.packetId, evt.payload, evt.isLocalPlayer);
     if (evt.packetId == protocol::PacketIds::PlayerList) {
         for (auto const& entry : ports::packetCodec().parsePlayerListEntries(evt.payload)) {
@@ -1253,15 +1005,11 @@ void ReplayPacketStreamer::observeRosterPacket(format::ReplayPacketEvent const& 
 }
 
 void ReplayPacketStreamer::enqueueFilteredPackets(
-    std::vector<format::ReplayPacketEvent> const& events,
-    bool                                          isInitialSnapshot,
-    bool                                          deferSubChunks,
-    bool                                          dropSeekCatchUp
+    std::vector<PacketEvent> const& events,
+    bool                            isInitialSnapshot,
+    bool                            deferSubChunks
 ) {
-    auto enqueueOne = [&](format::ReplayPacketEvent const& evt) {
-        if (dropSeekCatchUp && !evt.isSnapshot && shouldDropPacketDuringSeekCatchUp(evt.packetId, evt.payload)) {
-            return;
-        }
+    auto enqueueOne = [&](PacketEvent const& evt) {
         uint64_t ticket = 0;
         using namespace protocol::PacketIds;
         if (evt.packetId == AddPlayer || evt.packetId == AddActor || evt.packetId == RemoveActor
@@ -1337,18 +1085,20 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
                 std::lock_guard rosterLock(mRosterMutex);
                 observeRosterMoves(std::span<format::EntityMoveSample const>{&recMove, 1}, ticket);
             }
-            auto payload = ports::packetCodec().encodeMovePlayer(ports::MovePlayerSpec{
-                .runtimeId = *teleportLocalRuntimeId,
-                .x         = recMove.x,
-                .y         = recMove.y,
-                .z         = recMove.z,
-                .pitch     = recMove.pitch,
-                .yaw       = recMove.yaw,
-                .headYaw   = recMove.headYaw,
-                .onGround  = recMove.onGround,
-                .tick      = static_cast<uint64_t>(std::max(0, mAppliedTick)),
-                .teleport  = true,
-            });
+            auto payload = ports::packetCodec().encodeMovePlayer(
+                ports::MovePlayerSpec{
+                    .runtimeId = *teleportLocalRuntimeId,
+                    .x         = recMove.x,
+                    .y         = recMove.y,
+                    .z         = recMove.z,
+                    .pitch     = recMove.pitch,
+                    .yaw       = recMove.yaw,
+                    .headYaw   = recMove.headYaw,
+                    .onGround  = recMove.onGround,
+                    .tick      = static_cast<uint64_t>(std::max(0, mAppliedTick)),
+                    .teleport  = true,
+                }
+            );
             if (payload.empty()) {
                 return;
             }
@@ -1365,9 +1115,8 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
         }
     };
 
-    bool const hasSnapshot = isInitialSnapshot || std::ranges::any_of(events, [](format::ReplayPacketEvent const& evt) {
-                                 return evt.isSnapshot;
-                             });
+    bool const hasSnapshot =
+        isInitialSnapshot || std::ranges::any_of(events, [](PacketEvent const& evt) { return evt.isSnapshot; });
 
     if (!hasSnapshot && !deferSubChunks) {
         for (auto const& evt : events) {
@@ -1376,7 +1125,7 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
         return;
     }
 
-    auto const isSnapshotDimensionData = [isInitialSnapshot](format::ReplayPacketEvent const& evt) {
+    auto const isSnapshotDimensionData = [isInitialSnapshot](PacketEvent const& evt) {
         return (isInitialSnapshot || evt.isSnapshot) && evt.packetId == protocol::PacketIds::DimensionDataPacket;
     };
 
@@ -1394,7 +1143,7 @@ void ReplayPacketStreamer::enqueueFilteredPackets(
         }
     }
 
-    auto const isDeferredChunk = [deferSubChunks](format::ReplayPacketEvent const& evt) {
+    auto const isDeferredChunk = [deferSubChunks](PacketEvent const& evt) {
         return deferSubChunks && isChunkPacketId(evt.packetId);
     };
 
@@ -1439,30 +1188,34 @@ void ReplayPacketStreamer::enqueueEntityMoves(
         bool const  isPlayer = move.isPlayer || mEntityRoster.isKnownPlayer(move.actorUniqueId);
         std::string payload;
         if (isPlayer) {
-            payload = ports::packetCodec().encodeMovePlayer(ports::MovePlayerSpec{
-                .runtimeId = *runtimeId,
-                .x         = move.x,
-                .y         = move.y,
-                .z         = move.z,
-                .pitch     = sanitizePitch(move.pitch),
-                .yaw       = sanitizeAngle(move.yaw),
-                .headYaw   = sanitizeAngle(move.headYaw),
-                .onGround  = move.onGround,
-                .tick      = tickU64,
-                .teleport  = teleport,
-            });
+            payload = ports::packetCodec().encodeMovePlayer(
+                ports::MovePlayerSpec{
+                    .runtimeId = *runtimeId,
+                    .x         = move.x,
+                    .y         = move.y,
+                    .z         = move.z,
+                    .pitch     = sanitizePitch(move.pitch),
+                    .yaw       = sanitizeAngle(move.yaw),
+                    .headYaw   = sanitizeAngle(move.headYaw),
+                    .onGround  = move.onGround,
+                    .tick      = tickU64,
+                    .teleport  = teleport,
+                }
+            );
         } else {
-            payload = ports::packetCodec().encodeMoveAbsoluteActor(ports::MoveAbsoluteActorSpec{
-                .runtimeId = *runtimeId,
-                .x         = move.x,
-                .y         = move.y,
-                .z         = move.z,
-                .pitch     = sanitizePitch(move.pitch),
-                .yaw       = sanitizeAngle(move.yaw),
-                .headYaw   = sanitizeAngle(move.headYaw),
-                .onGround  = move.onGround,
-                .teleport  = teleport,
-            });
+            payload = ports::packetCodec().encodeMoveAbsoluteActor(
+                ports::MoveAbsoluteActorSpec{
+                    .runtimeId = *runtimeId,
+                    .x         = move.x,
+                    .y         = move.y,
+                    .z         = move.z,
+                    .pitch     = sanitizePitch(move.pitch),
+                    .yaw       = sanitizeAngle(move.yaw),
+                    .headYaw   = sanitizeAngle(move.headYaw),
+                    .onGround  = move.onGround,
+                    .teleport  = teleport,
+                }
+            );
         }
         if (payload.empty()) {
             continue;

@@ -68,23 +68,25 @@ public:
 
     // Packet & camera dispatch
     [[nodiscard]] ports::SnapshotPrepareResult
-    prepareSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) override;
-    void beginSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) override;
-    void endSnapshot(int32_t chunkIndex) override;
-    void applyConfigurationPacket(uint16_t packetId, std::string_view payload) override;
-    void applyGamePacket(uint16_t packetId, std::string_view payload) override;
+                       prepareSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) override;
+    void               beginSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) override;
+    void               endSnapshot(int32_t chunkIndex) override;
+    void               applyConfigurationPacket(uint16_t packetId, std::string_view payload) override;
+    void               applyGamePacket(uint16_t packetId, std::string_view payload) override;
     void               applyPersistentChunk(std::string_view payload) override;
     void               applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch) override;
     void               applyPersistentBlockUpdate(format::PersistentBlockUpdateEntry const& entry) override;
     void               applyPersistentItemUpdate(format::PersistentItemUpdateEntry const& entry) override;
-    void beginDimensionChange(int32_t dimensionId) override;
-    void applyLocalPlayerPayload(std::string_view payload) override;
-    void applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) override;
-    void onMemorySound(ports::ReplayMemorySoundEvent const& event) override;
-    void onModData(ports::ReplayModRecordEvent const& event) override;
-    void onTickAdvanced(int32_t currentTick, bool bulkSeek) override;
-    void onPausedChanged(bool paused) override;
-    void onSeekRequested(int targetTick, bool exportSeek, bool forceSnapshot) override;
+    void               beginDimensionChange(int32_t dimensionId) override;
+    void               applyLocalPlayerPayload(std::string_view payload) override;
+    void               applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) override;
+    [[nodiscard]] bool shouldDispatchMemorySounds() const noexcept override;
+    void               onMemorySound(ports::ReplayMemorySoundEvent const& event) override;
+    void               onModData(ports::ReplayModRecordEvent const& event) override;
+    void               onTickAdvanced(int32_t currentTick, bool bulkSeek) override;
+    void               onPausedChanged(bool paused) override;
+    void               onSeekRequested(int targetTick, bool exportSeek, bool forceSnapshot) override;
+    void beforeSeekCatchUpTick(int currentTick, int targetTick, bool exportSeek, bool bulkCatchUp) override;
     void onSeekFinished(int landedTick, bool resumeAfterSeek) override;
     void onSeekRedirectedInPlace(int newTargetTick, bool duringChunkInjection) override;
     void enforceReplayWorldTime(std::optional<float> partialTickOverride = std::nullopt) override;
@@ -101,7 +103,7 @@ public:
     [[nodiscard]] bool                      isWaitingForScreenClose() const noexcept override;
     [[nodiscard]] ports::MutationGateStatus prepareMutationForSnapshot() override;
     [[nodiscard]] ports::MutationGateStatus prepareMutationForSeek(int targetTick, bool fastForward) override;
-    void                                    setFollowingRecorder(bool following) override;
+    void                                    setFollowingRecorder(bool following, bool firstPerson = true) override;
     void                                    syncPreviewAfterSeek() override;
     void                                    afterReplayTickAdvanced(bool bulkCatchUp) override;
 
@@ -158,10 +160,8 @@ private:
     void               resetPauseState();
     [[nodiscard]] bool shouldFreezeLevel() const noexcept;
     void               syncLevelSimPause(bool freeze);
-    [[nodiscard]] EnvironmentSample androidEnvironmentSample(
-        bool                 inWorld,
-        std::optional<float> partialTickOverride = std::nullopt
-    ) const noexcept;
+    [[nodiscard]] EnvironmentSample
+    androidEnvironmentSample(bool inWorld, std::optional<float> partialTickOverride = std::nullopt) const noexcept;
 
     // Forwards world writes and visual environment state/overrides to the runtime.
     // readLevelTime stays absent, so the applier dedups against its own last-applied cache.
@@ -182,23 +182,26 @@ private:
         ports::IGameRuntime& mRuntime;
     };
 
-    ports::IGameRuntime&             mRuntime;
-    GameRuntimeWorldEnvironment      mWorldEnvironment{mRuntime};
-    WorldEnvironmentApplier          mEnvironment{mWorldEnvironment};
-    ReplayWorldLifecycle             mLifecycle;
-    ReplayPacketStreamer             mStreamer;
-    ReplayDimensionCoordinator       mDimensionCoordinator;
-    ReplayScoreboardTracker          mScoreboardTracker;
-    EntityVisibilityDiff             mEntityVisibility;
-    std::atomic<bool>                mHasWorldPlatformId{false};
-    std::atomic<int32_t>             mWorldPlatformId{2};
-    bool                             mBulkSeekMode{false};
-    bool                             mIsPaused{false};
-    int                              mSeekTargetTick{-1};
-    bool                             mExportTimelineActive{false};
-    bool                             mLevelSimFrozen{false};
-    std::atomic<bool>                mSeekDrainActive{false};
-    int32_t                          mCurrentTick{0};
+    ports::IGameRuntime&        mRuntime;
+    GameRuntimeWorldEnvironment mWorldEnvironment{mRuntime};
+    WorldEnvironmentApplier     mEnvironment{mWorldEnvironment};
+    ReplayWorldLifecycle        mLifecycle;
+    ReplayPacketStreamer        mStreamer;
+    ReplayDimensionCoordinator  mDimensionCoordinator;
+    ReplayScoreboardTracker     mScoreboardTracker;
+    EntityVisibilityDiff        mEntityVisibility;
+    std::atomic<bool>           mHasWorldPlatformId{false};
+    std::atomic<int32_t>        mWorldPlatformId{2};
+    bool                        mBulkSeekMode{false};
+    bool                        mIsPaused{false};
+    int                         mSeekTargetTick{-1};
+    bool                        mSeekIsExport{false};
+    bool                        mSeekParticlesCleared{false};
+    bool                        mSeekParticlesStale{false};
+    bool                        mExportTimelineActive{false};
+    bool                        mLevelSimFrozen{false};
+    std::atomic<bool>           mSeekDrainActive{false};
+    int32_t                     mCurrentTick{0};
 
     bool    mIncludeClientBiomeUpdate{false};
     bool    mCrossVersionMode{false};
@@ -216,6 +219,7 @@ private:
     std::shared_ptr<std::atomic<uint64_t>> mScreenGeneration;
     std::atomic<bool>                      mWaitingForScreenClose{false};
     bool                                   mFollowingRecorder{false};
+    bool                                   mFollowingRecorderFirstPerson{false};
     bool                                   mExportInitializing{false};
 
     // Last dimension this backend has accepted. -1 until a snapshot or ChangeDimension names one.

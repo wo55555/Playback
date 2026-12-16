@@ -92,6 +92,7 @@ public:
     parseAddActorHeader(std::string_view payload) const noexcept = 0;
 
     [[nodiscard]] virtual std::optional<int64_t> parseRemoveActorUniqueId(std::string_view payload) const noexcept = 0;
+    [[nodiscard]] virtual std::string            encodeRemoveActor(int64_t uniqueId) const                         = 0;
 
     [[nodiscard]] virtual std::optional<SetDisplayObjectiveHeader>
     parseSetDisplayObjectiveHeader(std::string_view payload) const noexcept = 0;

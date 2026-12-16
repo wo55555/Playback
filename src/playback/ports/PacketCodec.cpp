@@ -113,6 +113,8 @@ public:
         return std::nullopt;
     }
 
+    [[nodiscard]] std::string encodeRemoveActor(int64_t) const override { return {}; }
+
     [[nodiscard]] std::optional<SetDisplayObjectiveHeader>
     parseSetDisplayObjectiveHeader(std::string_view) const noexcept override {
         return std::nullopt;

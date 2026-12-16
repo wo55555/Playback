@@ -917,6 +917,15 @@ WindowsNativePacketCodec::parseAddActorHeader(std::string_view payload) const no
     }
 }
 
+std::string WindowsNativePacketCodec::encodeRemoveActor(int64_t uniqueId) const try {
+    auto packet = makePacket<RemoveActorPacket>(MinecraftPacketIds::RemoveActor);
+    if (!packet) return {};
+    packet->mEntityId->rawID = uniqueId;
+    return writePacket(*packet);
+} catch (...) {
+    return {};
+}
+
 std::optional<int64_t> WindowsNativePacketCodec::parseRemoveActorUniqueId(std::string_view payload) const noexcept {
     try {
         auto packet = readPacket<RemoveActorPacket>(MinecraftPacketIds::RemoveActor, payload);

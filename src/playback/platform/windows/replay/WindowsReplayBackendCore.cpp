@@ -1,6 +1,7 @@
 #include "playback/platform/windows/replay/WindowsReplayBackendInternal.h"
 
 #include "playback/core/replay/ReplayEngine.h"
+#include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/game/Services.h"
 #include "playback/integration/CompatClock.h"
@@ -40,10 +41,6 @@
 namespace playback::platform::windows::replay {
 
 namespace {
-
-// A seek keeps only the particle events from this many ticks before its landing, and ticks the level once per replay
-// tick across them. Emitters such as lingering clouds are spawned by actor ticks and live about 27 ticks.
-constexpr int kSeekParticleWindowTicks = 40;
 
 // Items flagged to tick during movement (trident) are skipped by the normal use-duration system, and a replayed
 // player has no move request to drive the movement one.
@@ -548,7 +545,7 @@ void WindowsReplayBackend::beforeSeekCatchUpTick(int currentTick, int targetTick
     // A tick resumed after its entity's chunks landed already ticked the level the first time through.
     bool const resumingTick = mSeekDeferral.consumeTickResuming();
     // Export seeks keep the clear at the landing frame so their first frames stay unchanged.
-    bool const inParticleWindow = !exportSeek && currentTick >= targetTick - kSeekParticleWindowTicks;
+    bool const inParticleWindow = core::replay::isInSeekParticleWindow(currentTick, targetTick, exportSeek);
     if (inParticleWindow) {
         if (!mSeekParticlesCleared) {
             mSeekParticlesCleared = true;
@@ -800,7 +797,7 @@ bool WindowsReplayBackend::isInSeekBulkCatchUp() const noexcept {
     bool const exportSeek  = mSeekIsExport || (mEngine && mEngine->isExportSeekRequested());
     int const  currentTick = mEngine ? mEngine->getCurrentTick() : mCurrentTick;
     return targetTick >= 0 && !exportSeek && !mIsProcessingSnapshot && !mApplyingChunkSnapshot
-        && !mChunkInjectionPending && currentTick < targetTick - kSeekParticleWindowTicks;
+        && !mChunkInjectionPending && currentTick < targetTick - core::replay::kSeekParticleWindowTicks;
 }
 
 void WindowsReplayBackend::restoreAfterSeekBulkCatchUp(bool syncRosterAndObserver) {

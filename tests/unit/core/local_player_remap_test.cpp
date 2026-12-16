@@ -758,6 +758,9 @@ public:
     [[nodiscard]] std::optional<int64_t> parseRemoveActorUniqueId(std::string_view payload) const noexcept override {
         return mInner.parseRemoveActorUniqueId(payload);
     }
+    [[nodiscard]] std::string encodeRemoveActor(int64_t uniqueId) const override {
+        return mInner.encodeRemoveActor(uniqueId);
+    }
     [[nodiscard]] std::optional<ports::SetDisplayObjectiveHeader>
     parseSetDisplayObjectiveHeader(std::string_view payload) const noexcept override {
         return mInner.parseSetDisplayObjectiveHeader(payload);
