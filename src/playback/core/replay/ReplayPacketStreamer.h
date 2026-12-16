@@ -74,12 +74,13 @@ public:
     };
 
     struct QueuedPacket {
-        uint16_t      packetId{0};
-        std::string   payload;
-        uint64_t      postOrderSeq{0};
-        PacketOutcome outcome{};
-        uint64_t      rosterTicket{0};
-        bool          isLocalPlayer{false};
+        uint16_t                          packetId{0};
+        std::string                       payload;
+        uint64_t                          postOrderSeq{0};
+        PacketOutcome                     outcome{};
+        uint64_t                          rosterTicket{0};
+        bool                              isLocalPlayer{false};
+        std::vector<ports::SubChunkCoord> subChunkCoords{};
     };
 
     ReplayPacketStreamer();
@@ -187,6 +188,7 @@ private:
     void resetStreamState(bool streamActive) noexcept;
     void resetSubChunkWaveState(uint64_t currentSubChunkReqCount) noexcept;
     void queueSubChunkRequest(std::string const& rawReq);
+    void finishSubChunkResponse(QueuedPacket const& packet, bool accepted);
     bool discardUnserviceableRequest(ports::DecodedSubChunkRequest const& request);
     void logUnmatchedSubChunkRequest(
         ports::DecodedSubChunkRequest const&             decoded,
@@ -213,7 +215,9 @@ private:
     std::deque<InternalQueuedPacket>                                                             mPendingInjectQueue;
     std::vector<QueuedPacket>                                                                    mFallbackSubChunks;
     std::unordered_map<ports::SubChunkCoord, ports::SubChunkEntryData, ports::SubChunkCoordHash> mSubChunkIndex;
-    std::unordered_set<ports::SubChunkCoord, ports::SubChunkCoordHash>                           mAnsweredSubChunks;
+    // Guard both sets with streamerLifetimeMutex across game-thread completion and stream resets.
+    std::unordered_set<ports::SubChunkCoord, ports::SubChunkCoordHash> mAnsweredSubChunks;
+    decltype(mAnsweredSubChunks)                                       mPendingSubChunks;
     std::deque<ports::DecodedSubChunkRequest>      mQueuedSubChunkRequests;
     uint64_t                                       mDiscardedSubChunkRequests{0};
     std::deque<QueuedPacket>                       mPendingSubChunkQueue;

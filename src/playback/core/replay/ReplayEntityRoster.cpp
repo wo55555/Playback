@@ -48,16 +48,21 @@ void ReplayEntityRoster::clear() noexcept {
     bumpBindingRevision();
 }
 
-void ReplayEntityRoster::observePacket(uint16_t packetId, std::string_view payload, bool isLocalPlayer) {
+void ReplayEntityRoster::observePacket(
+    uint16_t         packetId,
+    std::string_view payload,
+    bool             isLocalPlayer,
+    PlayerChoices*   choices
+) {
     switch (packetId) {
     case protocol::PacketIds::StartGame:
         handleStartGame(payload, isLocalPlayer);
         break;
     case protocol::PacketIds::PlayerList:
-        handlePlayerList(payload);
+        handlePlayerList(payload, choices);
         break;
     case protocol::PacketIds::AddPlayer:
-        handleAddPlayer(payload, isLocalPlayer);
+        handleAddPlayer(payload, isLocalPlayer, choices);
         break;
     case protocol::PacketIds::AddActor:
         handleAddActor(payload);
@@ -70,7 +75,7 @@ void ReplayEntityRoster::observePacket(uint16_t packetId, std::string_view paylo
         break;
     }
     case protocol::PacketIds::RemoveActor:
-        handleRemoveActor(payload);
+        handleRemoveActor(payload, choices);
         break;
     default:
         break;
@@ -107,7 +112,7 @@ void ReplayEntityRoster::handleStartGame(std::string_view payload, bool isLocalP
     entry.hasPosition           = true;
 }
 
-void ReplayEntityRoster::handlePlayerList(std::string_view payload) {
+void ReplayEntityRoster::handlePlayerList(std::string_view payload, PlayerChoices* choices) {
     std::vector<ports::PlayerListEntrySummary> entries;
     if (!ports::packetCodec().parsePlayerListEntries(payload, entries)) {
         return;
@@ -117,8 +122,9 @@ void ReplayEntityRoster::handlePlayerList(std::string_view payload) {
             continue;
         }
         if (summary.isRemove) {
-            auto const erased = mUuidToUniqueId.erase(summary.uuid);
-            if (mPlayerListByUuid.erase(summary.uuid) || erased) bumpBindingRevision();
+            auto const erased        = mUuidToUniqueId.erase(summary.uuid);
+            auto const removedChoice = choices && choices->erase(protocol::formatUuidString(summary.uuid));
+            if (mPlayerListByUuid.erase(summary.uuid) || erased || removedChoice) bumpBindingRevision();
             continue;
         }
 
@@ -127,7 +133,17 @@ void ReplayEntityRoster::handlePlayerList(std::string_view payload) {
         auto const name     = summary.name;
 
         auto const previous = mUuidToUniqueId.find(uuid);
-        bool       changed  = previous == mUuidToUniqueId.end() || previous->second != uniqueId;
+        // A list refresh can replace a runtime fallback, but never the recorded-local binding.
+        if (previous != mUuidToUniqueId.end() && previous->second == protocol::kRecordedPlayerUniqueId
+            && uniqueId != protocol::kRecordedPlayerUniqueId) {
+            continue;
+        }
+        bool changed = previous == mUuidToUniqueId.end() || previous->second != uniqueId;
+        if (choices) {
+            auto [it, inserted] = choices->try_emplace(protocol::formatUuidString(uuid), uniqueId);
+            changed             = changed || inserted || it->second != uniqueId;
+            it->second          = uniqueId;
+        }
         mUuidToUniqueId.insert_or_assign(uuid, uniqueId);
         mPlayerListByUuid.insert_or_assign(uuid, std::move(summary));
 
@@ -179,7 +195,7 @@ void ReplayEntityRoster::handlePlayerList(std::string_view payload) {
     }
 }
 
-void ReplayEntityRoster::handleAddPlayer(std::string_view payload, bool isLocalPlayer) {
+void ReplayEntityRoster::handleAddPlayer(std::string_view payload, bool isLocalPlayer, PlayerChoices* choices) {
     auto header = ports::packetCodec().parseAddPlayerHeader(payload);
     if (!header) {
         return;
@@ -209,10 +225,23 @@ void ReplayEntityRoster::handleAddPlayer(std::string_view payload, bool isLocalP
         uniqueId = static_cast<int64_t>(header->runtimeId);
     }
 
-    auto& entry   = mEntities[uniqueId];
-    bool  changed = entry.spawnPacketId != protocol::PacketIds::AddPlayer || entry.runtimeId != runtimeId
-                || entry.uuid != header->uuid || entry.isRecordedLocalPlayer != local
-                || entry.hasResolvedUniqueId != resolved;
+    bool changed = false;
+    if (choices && protocol::isNonZeroUuid(header->uuid)) {
+        // Use the same resolved ID for the UI and actor table, even when the list arrived before the spawn.
+        auto [it, inserted] = choices->try_emplace(protocol::formatUuidString(header->uuid), uniqueId);
+        changed             = inserted || it->second != uniqueId;
+        if (!inserted && it->second != uniqueId) {
+            auto const old = mEntities.find(it->second);
+            if (old != mEntities.end() && !old->second.hasResolvedUniqueId && old->second.uuid == header->uuid) {
+                mEntities.erase(old);
+            }
+            it->second = uniqueId;
+        }
+    }
+    auto& entry = mEntities[uniqueId];
+    changed     = changed || entry.spawnPacketId != protocol::PacketIds::AddPlayer || entry.runtimeId != runtimeId
+           || entry.uuid != header->uuid || entry.isRecordedLocalPlayer != local
+           || entry.hasResolvedUniqueId != resolved;
     entry.uniqueId  = uniqueId;
     entry.runtimeId = runtimeId;
     entry.uuid      = header->uuid;
@@ -276,10 +305,18 @@ void ReplayEntityRoster::observeSimpleActorSpawn(int64_t uniqueId, uint64_t runt
     bumpBindingRevision();
 }
 
-void ReplayEntityRoster::handleRemoveActor(std::string_view payload) {
+void ReplayEntityRoster::handleRemoveActor(std::string_view payload, PlayerChoices* choices) {
     auto const uid = ports::packetCodec().parseRemoveActorUniqueId(payload);
     if (!uid) {
         return;
+    }
+    if (choices) {
+        auto const actor = mEntities.find(*uid);
+        if (actor != mEntities.end() && !actor->second.hasResolvedUniqueId
+            && protocol::isNonZeroUuid(actor->second.uuid)) {
+            auto const choice = choices->find(protocol::formatUuidString(actor->second.uuid));
+            if (choice != choices->end() && choice->second == *uid) choices->erase(choice);
+        }
     }
     observeActorRemoval(*uid);
 }

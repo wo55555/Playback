@@ -8,6 +8,9 @@
 
 namespace playback::core::replay {
 
+// Automatic fallback requires a legacy marker and no evidence of packet chunks.
+[[nodiscard]] bool isLegacyReplayArchive(std::filesystem::path const& archivePath);
+
 // Minimal loader for legacy replays storing camera tracks in android_track.json.
 [[nodiscard]] bool loadLegacyReplay(
     std::filesystem::path const& archivePath,

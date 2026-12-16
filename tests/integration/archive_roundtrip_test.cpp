@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -29,6 +30,7 @@
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 
+#include "testing/builders/test_data_builders.h"
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
 #include "testing/scoped_temp_dir.h"
@@ -701,6 +703,95 @@ TEST(ArchiveRoundtripTest, AsyncWriterExportAndReaderRoundtripMixedPacketsAndPro
     EXPECT_EQ(batch.packets[6].payload, subChunkB);
     EXPECT_EQ(batch.packets[7].packetId, PacketIds::UpdateBlock);
     EXPECT_EQ(batch.packets[7].payload, gamePayloadB);
+}
+
+[[nodiscard]] ports::ZipWriteEntry archiveEntry(std::string const& name, std::string_view bytes) {
+    return {name, std::vector<uint8_t>(bytes.begin(), bytes.end())};
+}
+
+TEST(ArchiveRoundtripTest, ReaderFallsBackToLegacyCacheAndExporterNormalizesIt) {
+    ScopedTempDir          temp("legacy_single_cache");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+    auto&                  zip  = zipPort.get();
+    auto                   meta = testing::builders::makeSampleMeta();
+    meta.totalTicks             = 1;
+    meta.storageVersion         = 0;
+    meta.chunks.insert("chunk_0.bin", PlaybackChunkMeta{1, false});
+    PlaybackChunkWriter writer;
+    writer.writeHeader();
+    writer.startSnapshot();
+    writer.writeSnapshotContext(makeInitialSnapshotContext());
+    writer.endSnapshot();
+    writer.writeLevelChunkCached(0);
+    writer.writeNextTick();
+    auto const  chunk = writer.popBuffer();
+    std::string cache;
+    ASSERT_TRUE(core::format::encodeChunkCache({"legacy_payload"}, cache));
+    auto const                              legacy = temp.child("legacy.mcpr");
+    std::vector<ports::ZipWriteEntry> const entries{
+        archiveEntry("metadata.json", meta.toJson()),
+        archiveEntry("chunk_0.bin", chunk),
+        archiveEntry("level_chunk_cache", cache),
+    };
+    std::string err;
+    ASSERT_TRUE(zip.writeArchive(legacy, entries, err)) << err;
+    PlaybackArchiveReader reader;
+    ASSERT_TRUE(reader.open(zip, legacy, &err)) << err;
+    ReplayTickBatch batch;
+    bool            reachedEnd = false;
+    ASSERT_TRUE(reader.readNextTick(batch, reachedEnd, &err)) << err;
+    ASSERT_FALSE(reachedEnd);
+    ASSERT_EQ(batch.packets.size(), 1u);
+    EXPECT_EQ(batch.packets.front().packetId, PacketIds::FullChunkData);
+    EXPECT_EQ(batch.packets.front().payload, "legacy_payload");
+
+    auto const staging = temp.child("staging");
+    auto const output  = temp.child("normalized.mcpr");
+    writeFileBytes(staging / "metadata.json", meta.toJson());
+    writeFileBytes(staging / "chunk_0.bin", chunk);
+    writeFileBytes(staging / "level_chunk_cache", cache);
+    ASSERT_TRUE(ReplayArchiveExporter::exportReplay(staging, output, "Normalized"));
+    EXPECT_FALSE(zip.hasEntry(output, "level_chunk_cache"));
+    auto const shard = zip.readEntry(output, "level_chunk_caches/0.bin", cache.size(), &err);
+    ASSERT_TRUE(shard.has_value()) << err;
+    EXPECT_EQ(*shard, cache);
+}
+
+TEST(ArchiveRoundtripTest, RejectsTickAdvanceInZeroDurationChunkAtMaxTick) {
+    ScopedTempDir    temp("archive_tick_overflow");
+    ScopedLibzipPort zipPort;
+    constexpr int    maxTick = (std::numeric_limits<int>::max)();
+    auto             meta    = testing::builders::makeSampleMeta();
+    meta.totalTicks          = maxTick;
+    meta.chunks.insert("chunk_0.bin", PlaybackChunkMeta{maxTick, false});
+    meta.chunks.insert("chunk_1.bin", PlaybackChunkMeta{0, false});
+    PlaybackChunkWriter writer;
+    writer.writeHeader();
+    writer.startSnapshot();
+    writer.writeSnapshotContext(makeInitialSnapshotContext());
+    writer.endSnapshot();
+    writer.writeNextTick();
+    auto const                              chunk = writer.popBuffer();
+    auto const                              path  = temp.child("overflow.mcpr");
+    std::vector<ports::ZipWriteEntry> const entries{
+        archiveEntry("metadata.json", meta.toJson()),
+        archiveEntry("chunk_0.bin", chunk),
+        archiveEntry("chunk_1.bin", chunk),
+    };
+    std::string err;
+    ASSERT_TRUE(zipPort.get().writeArchive(path, entries, err)) << err;
+    PlaybackArchiveReader          reader;
+    std::vector<ReplayPacketEvent> snapshot;
+    ASSERT_TRUE(reader.open(zipPort.get(), path, &err)) << err;
+    ASSERT_TRUE(reader.loadChunkSnapshot(1, snapshot, nullptr, &err)) << err;
+    ASSERT_EQ(reader.currentTick(), maxTick);
+    ReplayTickBatch batch;
+    bool            reachedEnd = false;
+    EXPECT_FALSE(reader.readNextTick(batch, reachedEnd, &err));
+    EXPECT_FALSE(err.empty());
+    EXPECT_EQ(reader.currentTick(), maxTick);
 }
 
 TEST(ArchiveRoundtripTest, ReaderResolvesLegacySplitLevelAndSubChunkCaches) {

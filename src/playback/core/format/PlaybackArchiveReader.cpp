@@ -581,16 +581,14 @@ bool PlaybackArchiveReader::readNextTick(ReplayTickBatch& outBatch, bool& reache
         }
 
         if (!chunkEnded) {
-            outBatch.tickIndex = mCurrentTick++;
-            return true;
+            break;
         }
 
         if (mCurrentChunkIndex + 1 < static_cast<int>(mChunks.size())) {
             int const  nextIndex          = mCurrentChunkIndex + 1;
             bool const nextForcesSnapshot = mChunks[static_cast<std::size_t>(nextIndex)].forcePlaySnapshot;
             if (!isBatchEmpty() && (nextForcesSnapshot || !outBatch.modData.empty())) {
-                outBatch.tickIndex = mCurrentTick++;
-                return true;
+                break;
             }
             if (!openChunk(nextIndex, error)) {
                 return false;
@@ -606,9 +604,19 @@ bool PlaybackArchiveReader::readNextTick(ReplayTickBatch& outBatch, bool& reache
             return true;
         }
 
-        outBatch.tickIndex = mCurrentTick++;
-        return true;
+        break;
     }
+
+    // Actual timeline data can outlast the duration declared in metadata.
+    int64_t const nextTick = static_cast<int64_t>(mCurrentTick) + 1;
+    if (nextTick > std::numeric_limits<int>::max()) {
+        outBatch = ReplayTickBatch{};
+        setReaderError(error, "PlaybackArchiveReader: timeline tick overflow");
+        return false;
+    }
+    outBatch.tickIndex = mCurrentTick;
+    mCurrentTick       = static_cast<int>(nextTick);
+    return true;
 }
 
 std::vector<int> PlaybackArchiveReader::scanDimensionTransitionTicks(std::string* error) {
@@ -665,7 +673,7 @@ std::vector<int> PlaybackArchiveReader::scanDimensionTransitionTicks(std::string
 
         chunkReader.rewindTimeline();
         DimensionTransitionSink sink;
-        int                     localTick = 0;
+        int64_t                 tick = chunk.startTick;
         while (true) {
             bool        reachedEnd = false;
             std::string chunkErr;
@@ -675,12 +683,16 @@ std::vector<int> PlaybackArchiveReader::scanDimensionTransitionTicks(std::string
                 return {};
             }
             if (sink.takeSawTransition()) {
-                recordTransition(chunk.startTick + static_cast<int64_t>(localTick));
+                recordTransition(tick);
             }
             if (reachedEnd) {
                 break;
             }
-            ++localTick;
+            if (++tick > std::numeric_limits<int>::max()) {
+                mDroppedUnknownFrames += chunkReader.takeDroppedUnknownFrames();
+                setReaderError(error, "PlaybackArchiveReader: timeline tick overflow");
+                return {};
+            }
         }
         mDroppedUnknownFrames += chunkReader.takeDroppedUnknownFrames();
     }
@@ -835,8 +847,13 @@ bool PlaybackArchiveReader::loadNextCacheSlice(
         return false;
     }
 
-    std::string const entryName = std::string(directoryName) + "/" + std::to_string(state.nextSliceIndex) + ".bin";
-    auto              result    = mZip->readEntryDetailed(mFilePath, entryName, kMaxArchiveChunkOrCacheBytes);
+    std::string entryName = std::string(directoryName) + "/" + std::to_string(state.nextSliceIndex) + ".bin";
+    auto        result    = mZip->readEntryDetailed(mFilePath, entryName, kMaxArchiveChunkOrCacheBytes);
+    bool const legacy = result.status == ports::ZipEntryReadStatus::NotFound && entryName == "level_chunk_caches/0.bin";
+    if (legacy) {
+        entryName = "level_chunk_cache";
+        result    = mZip->readEntryDetailed(mFilePath, entryName, kMaxArchiveChunkOrCacheBytes);
+    }
     if (result.status != ports::ZipEntryReadStatus::Ok) {
         outNotFound = result.status == ports::ZipEntryReadStatus::NotFound;
         setReaderError(
@@ -858,6 +875,7 @@ bool PlaybackArchiveReader::loadNextCacheSlice(
     for (auto& entry : decoded) {
         state.entries.push_back(std::move(entry));
     }
+    state.exhausted = legacy;
     ++state.nextSliceIndex;
     return true;
 }

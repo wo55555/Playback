@@ -130,6 +130,20 @@ private:
 
     enum class State : uint8_t { Idle, Recording, Paused, Closing };
 
+    [[nodiscard]] uint64_t sessionGeneration() const noexcept;
+    [[nodiscard]] bool     isRecordingSession(uint64_t generation) const noexcept;
+    void                   transitionSessionLocked(State state);
+    void                   observePacketForSession(
+                          uint64_t                generation,
+                          uint16_t                packetId,
+                          std::string             payload,
+                          std::optional<uint32_t> serializationMode
+                      );
+    void notifyDimensionForSession(uint64_t generation, int32_t targetDimensionId);
+    void recordLocalViewForSession(uint64_t generation, float alpha);
+    template <typename... Args>
+    void recordSoundForSession(uint64_t generation, Args... args);
+
     bool                  closeRecording(std::string* error);
     std::filesystem::path finishSaver(std::string* error);
     bool                  exportRecording(
@@ -177,6 +191,10 @@ private:
     mutable std::mutex mOpMutex;
     mutable std::mutex mMutex;
     mutable std::mutex mCaptureStateMutex;
+
+    // Serialize local-view/mod commits with session changes without taking mMutex in backend callbacks.
+    std::mutex            mSessionCommitMutex;
+    std::atomic<uint64_t> mSessionGeneration{0};
 
     std::filesystem::path mReplaysDirOverride;
     TargetUuidGeneratorFn mTargetUuidGenerator;

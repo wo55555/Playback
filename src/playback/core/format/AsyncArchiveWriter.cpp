@@ -105,7 +105,7 @@ AsyncArchiveWriter::AsyncArchiveWriter(std::filesystem::path stagingDirOverride,
     }
 }
 
-AsyncArchiveWriter::~AsyncArchiveWriter() { cancel(); }
+AsyncArchiveWriter::~AsyncArchiveWriter() { stopWorker(false); }
 
 void AsyncArchiveWriter::workerLoop() {
     try {
@@ -185,24 +185,29 @@ bool AsyncArchiveWriter::submit(WriteTask task) {
     return true;
 }
 
-std::filesystem::path AsyncArchiveWriter::finish() {
+void AsyncArchiveWriter::stopWorker(bool drainQueue) {
     {
         std::lock_guard<std::mutex> lock(mQueueMutex);
         mRunning = false;
+        if (!drainQueue) {
+            mCancelled = true;
+            mQueue.clear();
+        }
     }
     mCondition.notify_all();
 
     if (mWorkerThread.joinable()) {
         mWorkerThread.join();
     }
+}
 
-    {
-        std::lock_guard<std::mutex> lock(mQueueMutex);
-        if (mCancelled || mError.has_value() || mRecordPath.empty()) {
-            return {};
-        }
-        return mRecordPath;
+std::filesystem::path AsyncArchiveWriter::finish() {
+    stopWorker(true);
+    std::lock_guard<std::mutex> lock(mQueueMutex);
+    if (mCancelled || mError.has_value() || mRecordPath.empty()) {
+        return {};
     }
+    return mRecordPath;
 }
 
 void AsyncArchiveWriter::cancel() {
@@ -213,16 +218,9 @@ void AsyncArchiveWriter::cancel() {
             return;
         }
 
-        mCancelled = true;
-        mRunning   = false;
-        mQueue.clear();
         recordPath = mRecordPath;
     }
-    mCondition.notify_all();
-
-    if (mWorkerThread.joinable()) {
-        mWorkerThread.join();
-    }
+    stopWorker(false);
 
     if (!recordPath.empty()) {
         std::error_code ec;

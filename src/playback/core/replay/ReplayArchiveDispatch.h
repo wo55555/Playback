@@ -21,14 +21,27 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
 namespace playback::core::replay {
+
+using TerrainCoverage = std::map<std::tuple<int32_t, int32_t, int32_t>, bool>;
+
+// applyPersistentChunk is a synchronous void port. Acknowledge only packets accepted by the streamer.
+void acknowledgePersistentColumn(
+    ports::IReplayBackend& backend,
+    int32_t                dimension,
+    int32_t                x,
+    int32_t                z,
+    bool                   suppliedSubChunks
+);
 
 // Pure archive-to-backend replay coordinator driving any ports::IReplayBackend from PlaybackArchiveReader.
 class ReplayArchiveDispatch {
@@ -167,6 +180,7 @@ private:
         std::size_t                    startPacketIndex,
         int                            postTick
     );
+    void supplyTerrain(std::span<std::string const> chunks, ports::IReplayBackend& backend);
     void dispatchPacket(format::ReplayPacketEvent const& pkt, ports::IReplayBackend& backend);
     void dispatchModDataBatch(
         std::span<format::ModChannelDictEntry const> dict,
@@ -198,6 +212,8 @@ private:
     format::PlaybackArchiveReader     mReader;
     format::ReplayCompatibilityReport mCompatibilityReport{};
     bool                              mUsingPersistentChunks{false};
+    // (dimension, x, z) -> also supplied SubChunk data. Retained across an interrupted tick only.
+    std::optional<TerrainCoverage>    mTerrainCoverage;
     ReplayChunkSchedule               mSchedule;
     ReplayConfigPacketFilter          mConfigFilter;
     ReplayModDataRouter               mModRouter;

@@ -3,6 +3,7 @@
 #include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/format/PlaybackArchiveLimits.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/io/ReplayPackArchive.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/ports/PlatformHost.h"
 
@@ -93,6 +94,10 @@ private:
 struct StagedFile {
     std::string name;
     uintmax_t   size;
+
+    [[nodiscard]] std::string archiveName() const {
+        return name == "level_chunk_cache" ? "level_chunk_caches/0.bin" : name;
+    }
 };
 
 std::string readStagedFile(fs::path const& root, std::string const& name, std::vector<StagedFile>& staged) {
@@ -149,15 +154,15 @@ size_t stageCaches(fs::path const& root, std::vector<StagedFile>& staged, CacheC
         }
     };
     auto const directory = root / "level_chunk_caches";
-    if (!fs::exists(directory)) {
-        if (fs::exists(root / "level_chunk_cache")) stage("level_chunk_cache");
-        return total;
-    }
+    bool const legacy    = fs::exists(root / "level_chunk_cache");
+    if (legacy) stage("level_chunk_cache");
+    if (!fs::exists(directory)) return total;
 
     std::map<size_t, std::string> shards;
     for (auto const& entry : fs::directory_iterator(directory)) {
         auto const file = core::util::pathToUtf8(entry.path().filename());
         if (!file.ends_with(".bin")) continue;
+        if (legacy) throw std::runtime_error("Ambiguous replay cache: both legacy and numbered shards are present");
         size_t     index{};
         auto const end       = file.data() + file.size() - 4;
         auto const [ptr, ec] = std::from_chars(file.data(), end, index);
@@ -247,37 +252,80 @@ void checkTimeline(format::PlaybackMeta const& meta) {
     }
 }
 
+std::string readArchivedJson(zip_t* zip, std::string const& name, size_t size) {
+    std::unique_ptr<zip_file_t, decltype(&zip_fclose)> file(zip_fopen(zip, name.c_str(), 0), &zip_fclose);
+    if (!file) throw std::runtime_error("Missing archived " + name);
+    std::string json(size, '\0');
+    size_t      offset = 0;
+    while (offset < json.size()) {
+        auto const n = zip_fread(file.get(), json.data() + offset, json.size() - offset);
+        if (n <= 0) throw std::runtime_error("Cannot read archived " + name);
+        offset += static_cast<size_t>(n);
+    }
+    char extra{};
+    if (zip_fread(file.get(), &extra, 1) != 0 || zip_fclose(file.release()) != 0) {
+        throw std::runtime_error("Invalid archived " + name);
+    }
+    return json;
+}
+
+void verifyPackCoverage(zip_t* zip, fs::path const& recordDir) {
+    constexpr char indexName[] = "resource_packs/index.json";
+    auto const     staged      = recordDir / indexName;
+    bool const     hasIndex    = fs::exists(staged);
+    if (!hasIndex && zip_name_locate(zip, indexName, 0) < 0) return;
+
+    zip_stat_t stat{};
+    zip_stat_init(&stat);
+    if (zip_stat(zip, indexName, 0, &stat) != 0 || !(stat.valid & ZIP_STAT_SIZE) || stat.size > 4ULL * 1024 * 1024) {
+        throw std::runtime_error("Missing or invalid archived resource pack index");
+    }
+    auto const json = readArchivedJson(zip, indexName, static_cast<size_t>(stat.size));
+    if (hasIndex) {
+        std::ifstream input(staged, std::ios::binary);
+        std::string   expected(json.size(), '\0');
+        if (!input.read(expected.data(), static_cast<std::streamsize>(expected.size())) || expected != json
+            || input.peek() != std::char_traits<char>::eof()) {
+            throw std::runtime_error("Archived resource pack index differs from staging");
+        }
+    }
+    auto index = io::packs::parseEmbeddedPackIndex(json);
+    if (!index) throw std::runtime_error("Malformed archived resource pack index");
+    constexpr std::string_view prefix = "resource_packs/";
+    auto const                 count  = zip_get_num_entries(zip, 0);
+    for (zip_int64_t i = 0; i < count && !index->folders.empty(); ++i) {
+        auto const* raw = zip_get_name(zip, static_cast<zip_uint64_t>(i), 0);
+        if (!raw) throw std::runtime_error("Unreadable archive entry name");
+        std::string_view name(raw);
+        if (!name.starts_with(prefix) || name.ends_with('/')) continue;
+        auto const parts = io::packs::splitSafePath(name.substr(prefix.size()));
+        if (parts && parts->size() > 1) index->folders.erase(std::string(parts->front()));
+    }
+    if (!index->folders.empty()) throw std::runtime_error("Missing archived resource pack: " + *index->folders.begin());
+}
+
 void verifyArchive(
     std::string const&             path,
     std::string const&             metadata,
     size_t                         chunks,
-    std::vector<StagedFile> const& files
+    std::vector<StagedFile> const& files,
+    fs::path const&                recordDir
 ) {
     int       verifyErr{};
     ZipHandle zip(zip_open(path.c_str(), ZIP_RDONLY, &verifyErr), &zip_discard);
     if (!zip) throw std::runtime_error("Cannot reopen exported replay: " + std::to_string(verifyErr));
-
-    std::unique_ptr<zip_file_t, decltype(&zip_fclose)> file(zip_fopen(zip.get(), "metadata.json", 0), &zip_fclose);
-    if (!file) throw std::runtime_error("Missing archived metadata.json");
-    std::string json(metadata.size(), '\0');
-    size_t      offset = 0;
-    while (offset < json.size()) {
-        auto const n = zip_fread(file.get(), json.data() + offset, json.size() - offset);
-        if (n <= 0) throw std::runtime_error("Cannot read archived metadata.json");
-        offset += static_cast<size_t>(n);
-    }
-    char extra{};
-    if (zip_fread(file.get(), &extra, 1) != 0 || zip_fclose(file.release()) != 0 || json != metadata) {
-        throw std::runtime_error("Invalid archived metadata.json");
-    }
+    auto const json = readArchivedJson(zip.get(), "metadata.json", metadata.size());
+    if (json != metadata) throw std::runtime_error("Invalid archived metadata.json");
     auto const parsed = format::PlaybackMeta::fromJson(json);
     if (parsed.chunks.size() != chunks) throw std::runtime_error("Invalid archived chunk count");
     checkTimeline(parsed);
-    for (auto const& [name, size] : files) {
+    verifyPackCoverage(zip.get(), recordDir);
+    for (auto const& file : files) {
+        auto const name = file.archiveName();
         zip_stat_t stat{};
         zip_stat_init(&stat);
         if (zip_stat(zip.get(), name.c_str(), 0, &stat) != 0 || !(stat.valid & ZIP_STAT_SIZE) || !stat.size
-            || stat.size > format::kMaxArchiveChunkOrCacheBytes || stat.size != size) {
+            || stat.size > format::kMaxArchiveChunkOrCacheBytes || stat.size != file.size) {
             throw std::runtime_error("Missing or incorrectly sized archive entry: " + name);
         }
     }
@@ -345,7 +393,7 @@ bool ReplayArchiveExporter::exportReplay(
         bool                        closeZip = writer.writeBuffer("metadata.json", asBytes(metadata));
         for (auto const& file : staged) {
             if (!closeZip) break;
-            closeZip = writer.writeFile(file.name, recordDir / file.name);
+            closeZip = writer.writeFile(file.archiveName(), recordDir / file.name);
         }
         auto const sounds = recordDir / "sounds";
         if (closeZip && fs::exists(sounds)) {
@@ -372,7 +420,7 @@ bool ReplayArchiveExporter::exportReplay(
         if (!closeZip) throw std::runtime_error("Cannot write replay archive entries");
         if (zip_close(archive.get()) < 0) throw std::runtime_error(zip_strerror(archive.get()));
         (void)archive.release();
-        verifyArchive(outputPath, metadata, meta->chunks.size(), staged);
+        verifyArchive(outputPath, metadata, meta->chunks.size(), staged, recordDir);
         // A failed metadata publication can also leave a readable but stale primary.
         checkStagingCoverage(recordDir, staged, coverage);
         fs::rename(temporary, outputFile);

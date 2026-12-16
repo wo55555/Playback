@@ -1048,6 +1048,69 @@ void writeSyntheticTwoChunkArchive(
     )) << zipErr;
 }
 
+TEST(ReplayEngineTest, DetectsEmbeddedPackWithoutPacketDeclarations) {
+    ScopedTempDir    temp("replay_embedded_pack");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zip;
+    auto const             path = temp.child("embedded.playback");
+    writeSyntheticTwoChunkArchive(path, zip.get(), false);
+    std::string err;
+    ASSERT_TRUE(zip.get().replaceEntry(
+        path,
+        "resource_packs/index.json",
+        R"({"formatVersion":1,"packs":[{"uuid":"11111111-1111-1111-1111-111111111111","version":"1.0.0","folder":"abcdef012345"}]})",
+        err
+    )) << err;
+    FakeReplayBackend backend;
+    ReplayEngine      replay(backend);
+    ASSERT_TRUE(replay.start(path));
+    EXPECT_TRUE(replay.replayHasServerResourcePacks());
+}
+
+TEST(ReplayEngineTest, RejectsMalformedAndOverLimitPackIndexes) {
+    ScopedTempDir    temp("replay_bad_index");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zip;
+    auto const             path = temp.child("bad_index.playback");
+    writeSyntheticTwoChunkArchive(path, zip.get(), false);
+    // Valid JSON beyond the read limit must not be mistaken for an absent index.
+    for (auto const& index : {std::string("{"), std::string(4u * 1024u * 1024u, ' ') + R"({"packs":[]})"}) {
+        std::string err;
+        ASSERT_TRUE(zip.get().replaceEntry(path, "resource_packs/index.json", index, err)) << err;
+        FakeReplayBackend backend;
+        ReplayEngine      replay(backend);
+        EXPECT_FALSE(replay.start(path)) << index.size();
+    }
+}
+
+TEST(ReplayEngineTest, BrokenModernChunkNeverInvokesLegacyLoader) {
+    ScopedTempDir    temp("replay_broken_modern");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zip;
+    auto const             path = temp.child("broken.playback");
+    writeSyntheticTwoChunkArchive(path, zip.get(), false);
+    std::string err;
+    ASSERT_TRUE(zip.get().replaceEntry(path, "chunk_0.bin", "bad", err)) << err;
+    bool              legacyCalled = false;
+    FakeReplayBackend backend;
+    ReplayEngine      replay(backend);
+    replay.setLegacyReplayLoader([&](auto&&...) {
+        legacyCalled = true;
+        return false;
+    });
+    EXPECT_FALSE(replay.start(path));
+    EXPECT_FALSE(legacyCalled);
+}
+
 TEST(ReplayEngineTest, SequentialPlaybackReloadsSnapshotModChannelDictAcrossChunks) {
     ScopedTempDir    temp("replay_seq_mod_dict");
     FakePlatformHost host(temp.path());

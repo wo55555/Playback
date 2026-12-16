@@ -284,7 +284,12 @@ void EditorController::loadProjectForReplay(std::string_view replayPath) {
     if (replayPath.empty()) return;
 
     mProjectFile = state::editing::ProjectStore::defaultProjectPath(replayPath);
-    if (!state::editing::ProjectStore::exists(mProjectFile)) return;
+    // Only a confirmed absence of both files is a new project. Let the store report access errors.
+    auto const missing = [](std::filesystem::path const& path) {
+        std::error_code ec;
+        return !std::filesystem::exists(path, ec) && !ec;
+    };
+    if (missing(mProjectFile) && missing(state::editing::ProjectStore::backupPathFor(mProjectFile))) return;
 
     state::editing::model::EditorStateExt loaded;
     std::string                           error;

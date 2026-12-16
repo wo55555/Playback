@@ -12,7 +12,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -29,14 +31,53 @@ using namespace playback::i18n::literals;
 constexpr size_t kMaxMetadataBytes  = 2u * 1024u * 1024u;
 constexpr size_t kMaxTrackJsonBytes = 32u * 1024u * 1024u;
 
+constexpr std::int64_t kSampleStepTicks       = 20;
+constexpr std::int64_t kMaxSynthesizedSamples = 100'000;
+constexpr std::int64_t kMaxLegacyTicks        = (kMaxSynthesizedSamples - 1) * kSampleStepTicks;
+
+[[nodiscard]] std::optional<format::PlaybackMeta>
+readLegacyMetadata(std::filesystem::path const& archivePath, bool requireMarker, std::string& error) {
+    auto const& zip     = ports::zipArchive();
+    auto        entry   = zip.readEntryDetailed(archivePath, "metadata.json", kMaxMetadataBytes);
+    bool const  oldName = entry.status == ports::ZipEntryReadStatus::NotFound;
+    if (oldName) {
+        entry = zip.readEntryDetailed(archivePath, "meta.json", kMaxMetadataBytes);
+    }
+    if (entry.status != ports::ZipEntryReadStatus::Ok) {
+        error = entry.error.empty() ? "playback.replayBrowser.problem.missingMetadata"_tr() : entry.error;
+        return std::nullopt;
+    }
+    // Explicit imports historically support a metadata-only baseline. Automatic
+    // fallback must also have a positive discriminator for the camera format.
+    if (requireMarker && !oldName && !zip.hasEntry(archivePath, "android_track.json")) return std::nullopt;
+    try {
+        auto meta = format::PlaybackMeta::fromJson(entry.data);
+        // The packet reader also discovers unindexed chunks starting at chunk_0.bin.
+        if (!meta.chunks.empty() || zip.hasEntry(archivePath, "chunk_0.bin")) {
+            error = "Packet replay cannot be loaded as a legacy camera track";
+            return std::nullopt;
+        }
+        if (meta.totalTicks < 0 || meta.totalTicks > kMaxLegacyTicks) {
+            error = "Legacy replay totalTicks exceeds the supported range";
+            return std::nullopt;
+        }
+        return meta;
+    } catch (std::exception const& e) {
+        error = "playback.replayBrowser.problem.invalidMetadata"_tr(e.what());
+        return std::nullopt;
+    }
+}
+
 void synthesizeFallbackBaseline(LegacyReplayData& data) {
-    int const totalTicks = std::max(200, data.totalTicks);
-    data.totalTicks      = totalTicks;
+    std::int64_t const totalTicks = std::max<std::int64_t>(200, data.totalTicks);
+    data.totalTicks               = static_cast<int>(totalTicks);
 
     if (data.samples.empty()) {
-        int const stepTicks = 20;
-        for (int tick = 0; tick <= totalTicks; tick += stepTicks) {
-            float const        t     = static_cast<float>(tick) / static_cast<float>(std::max(1, totalTicks));
+        // kMaxLegacyTicks bounds this count including both endpoints before allocation.
+        auto const count = 1 + (totalTicks + kSampleStepTicks - 1) / kSampleStepTicks;
+        data.samples.reserve(static_cast<size_t>(count));
+        for (std::int64_t tick = 0; tick <= totalTicks; tick += kSampleStepTicks) {
+            float const        t     = static_cast<float>(tick) / static_cast<float>(totalTicks);
             float const        angle = t * 6.2831853f * 0.25f;
             LegacyReplaySample sample;
             sample.tick  = static_cast<float>(tick);
@@ -48,7 +89,7 @@ void synthesizeFallbackBaseline(LegacyReplayData& data) {
             sample.fov   = core::camera::kDefaultCameraFov;
             data.samples.push_back(sample);
         }
-        if (static_cast<int>(data.samples.back().tick) != totalTicks) {
+        if (totalTicks % kSampleStepTicks != 0) {
             auto last = data.samples.back();
             last.tick = static_cast<float>(totalTicks);
             data.samples.push_back(last);
@@ -86,6 +127,11 @@ void synthesizeFallbackBaseline(LegacyReplayData& data) {
 
 } // namespace
 
+bool isLegacyReplayArchive(std::filesystem::path const& archivePath) {
+    std::string error;
+    return readLegacyMetadata(archivePath, true, error).has_value();
+}
+
 bool loadLegacyReplay(
     std::filesystem::path const& archivePath,
     LegacyReplayData&            outData,
@@ -102,19 +148,12 @@ bool loadLegacyReplay(
         return false;
     }
 
-    std::string metaErr;
-    auto        metaText = ports::zipArchive().readEntry(archivePath, "metadata.json", kMaxMetadataBytes, &metaErr);
-    if (!metaText) {
-        metaText = ports::zipArchive().readEntry(archivePath, "meta.json", kMaxMetadataBytes, &metaErr);
-    }
-    if (!metaText) {
-        outError = metaErr.empty() ? "playback.replayBrowser.problem.missingMetadata"_tr() : metaErr;
-        return false;
-    }
+    auto const metadata = readLegacyMetadata(archivePath, false, outError);
+    if (!metadata) return false;
 
     std::string const stem = core::util::pathToUtf8(archivePath.stem());
     try {
-        auto const        meta  = core::format::PlaybackMeta::fromJson(*metaText);
+        auto const&       meta  = *metadata;
         std::string const name  = (meta.name.empty() || meta.name == "Unnamed") ? stem : meta.name;
         outData.displayName     = meta.worldName.empty() ? name : meta.worldName;
         outData.gameVersion     = meta.gameVersion;
@@ -143,9 +182,13 @@ bool loadLegacyReplay(
 
     if (auto trackText = ports::zipArchive().readEntry(archivePath, "android_track.json", kMaxTrackJsonBytes)) {
         try {
-            auto const root    = json::parse(*trackText);
-            auto const samples = root.is_object() && root.contains("samples") ? root["samples"] : root;
+            auto const  root    = json::parse(*trackText);
+            auto const& samples = root.is_object() && root.contains("samples") ? root["samples"] : root;
             if (samples.is_array()) {
+                if (samples.size() > 1'000'000) {
+                    outError = "Legacy replay contains too many camera samples";
+                    return false;
+                }
                 outData.samples.reserve(samples.size());
                 for (auto const& item : samples) {
                     if (!item.is_object()) continue;
@@ -173,6 +216,10 @@ bool loadLegacyReplay(
         try {
             auto const arr = json::parse(*entText);
             if (arr.is_array()) {
+                if (arr.size() > 100'000) {
+                    outError = "Legacy replay contains too many entities";
+                    return false;
+                }
                 outData.entities.reserve(arr.size());
                 for (auto const& item : arr) {
                     if (!item.is_object()) continue;

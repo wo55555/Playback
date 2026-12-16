@@ -36,7 +36,7 @@ void MemorySoundRecorder::record(
     float                        pitch,
     bool                         useLegacyMaxDistance,
     bool                         isTTS,
-    std::function<bool()> const& stillRecording
+    std::function<bool()> const& sessionStillRecording
 ) {
     if (data == nullptr || dataSize == 0) {
         return;
@@ -48,7 +48,7 @@ void MemorySoundRecorder::record(
     }
 
     std::scoped_lock lock(mMutex);
-    if (!stillRecording()) {
+    if (!sessionStillRecording()) {
         return;
     }
     if (mPending.size() >= kMaxPendingSoundsPerTick) {

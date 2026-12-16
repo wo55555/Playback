@@ -197,6 +197,26 @@ TEST(ProjectPersistenceTest, ProjectStoreRecoversFromBackupAndFailsCleanlyWhenCo
     EXPECT_EQ(recovered.totalTicks, 111);
 }
 
+TEST(ProjectPersistenceTest, LoadsOnlyValidBackupWhenPrimaryIsAbsent) {
+    ScopedTempDir  temp("project_backup_only");
+    auto const     path    = temp.child("missing.pbproj");
+    auto const     backup  = ProjectStore::backupPathFor(path);
+    auto const     project = makeSampleProject();
+    std::string    err;
+    EditorStateExt loaded;
+    ASSERT_TRUE(ProjectStore::save(project, path, err)) << err;
+    std::filesystem::rename(path, backup);
+    ASSERT_TRUE(ProjectStore::load(path, loaded, err)) << err;
+    EXPECT_TRUE(err.empty());
+    EXPECT_EQ(loaded.projectName, project.projectName);
+    EXPECT_EQ(loaded.totalTicks, project.totalTicks);
+
+    auto const corrupt = temp.child("corrupt.pbproj");
+    writeRawFile(ProjectStore::backupPathFor(corrupt), "{broken");
+    EXPECT_FALSE(ProjectStore::load(corrupt, loaded, err));
+    EXPECT_FALSE(err.empty());
+}
+
 TEST(ProjectPersistenceTest, SavePreservesValidBackupWhenPrimaryIsCorrupt) {
     ScopedTempDir  temp("project_save_after_corruption");
     auto const     path   = temp.child("project.pbproj");

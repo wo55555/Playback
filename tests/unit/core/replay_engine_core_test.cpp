@@ -31,6 +31,7 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/ChunkCacheCodec.h"
+#include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
@@ -1774,7 +1775,12 @@ TEST(ReplayEngineTest, DetectsEmbeddedPacksWhenCerealOnlyInfoOmitsPackList) {
     writer.recordTick();
     std::string err;
     ASSERT_TRUE(writer.finishAndSave(zip, path, &err)) << err;
-    ASSERT_TRUE(zip.replaceEntry(path, "resource_packs/index.json", R"({"folders":["pack0"]})", err)) << err;
+    ASSERT_TRUE(zip.replaceEntry(
+        path,
+        "resource_packs/index.json",
+        R"({"formatVersion":1,"packs":[{"uuid":"11111111-1111-1111-1111-111111111111","version":"1.0.0","folder":"abcdef012345"}]})",
+        err
+    )) << err;
     ASSERT_TRUE(engine.start(path));
     EXPECT_TRUE(engine.replayHasServerResourcePacks());
     EXPECT_EQ(backend.spec.replayFile, path);
@@ -2667,7 +2673,18 @@ public:
         entityMoveBatchCount  += 1;
         entityMoveSampleCount += static_cast<int>(moves.size());
     }
-    void applyPersistentChunk(std::string_view payload) override { persistentChunks.emplace_back(payload); }
+    void applyPersistentChunk(std::string_view payload) override {
+        persistentChunks.emplace_back(payload);
+        auto const column = format::decodePersistentChunkColumn(payload);
+        ASSERT_TRUE(column.has_value());
+        acknowledgePersistentColumn(
+            *this,
+            column->dimensionId,
+            column->chunkX,
+            column->chunkZ,
+            !column->subChunks.empty()
+        );
+    }
     void applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch) override {
         persistentBlockUpdateBatches.push_back(batch);
     }
@@ -3026,8 +3043,26 @@ TEST(PlaybackArchiveReaderTest, ReadsPersistentSnapshotAndTickUpdatesAndChunkMet
     EXPECT_FALSE(reader.hasPendingChunkBoundary());
 }
 
+format::PersistentChunkColumn makeTerrainColumn(int32_t x) {
+    return format::PersistentChunkColumn{
+        .chunkX           = x,
+        .chunkZ           = -7,
+        .dimensionId      = 0,
+        .biomesAndBorders = "bio",
+        .subChunks        = {{.serializedSubChunk = "data"}},
+    };
+}
+
 TEST(ReplayArchiveDispatchTest, SuppressesNativeChunksCrossVersionOnlyWhenBackendSupportsPersistentChunks) {
     namespace ActionNames = core::action::ActionNames;
+    FakePlatformHost       host;
+    ScopedFakePlatformHost scopedHost(host);
+    auto const             snapColumn     = makeTerrainColumn(4);
+    auto const             tickColumn     = makeTerrainColumn(5);
+    auto const             nativeSnap     = ports::packetCodec().encodePersistentChunkPackets(snapColumn);
+    auto const             nativeTick     = ports::packetCodec().encodePersistentChunkPackets(tickColumn);
+    auto const             persistentSnap = format::encodePersistentChunkColumn(snapColumn);
+    auto const             persistentTick = format::encodePersistentChunkColumn(tickColumn);
 
     format::PersistentBlockUpdates snapBlockBatch{
         .dimensionId = -1,
@@ -3054,8 +3089,8 @@ TEST(ReplayArchiveDispatchTest, SuppressesNativeChunksCrossVersionOnlyWhenBacken
         writer.writeHeader();
         writer.startSnapshot();
         writer.writeSnapshotContext(PlaybackSnapshotContext{.dimensionId = 0, .dimensionName = "overworld"});
-        writer.writeGamePacket(PacketIds::FullChunkData, "native_full_snap");
-        writer.writeGamePacket(PacketIds::SubChunkPacket, "native_sub_snap");
+        writer.writeGamePacket(PacketIds::FullChunkData, nativeSnap.levelChunkPayload);
+        writer.writeGamePacket(PacketIds::SubChunkPacket, nativeSnap.subChunkPayload);
 
         writer.startAction(ActionNames::PersistentChunkCached);
         writer.stream().writeVarInt(0);
@@ -3070,8 +3105,8 @@ TEST(ReplayArchiveDispatchTest, SuppressesNativeChunksCrossVersionOnlyWhenBacken
         writer.finishAction(ActionNames::PersistentItemUpdate);
         writer.endSnapshot();
 
-        writer.writeGamePacket(PacketIds::FullChunkData, "native_full_tick");
-        writer.writeGamePacket(PacketIds::SubChunkPacket, "native_sub_tick");
+        writer.writeGamePacket(PacketIds::FullChunkData, nativeTick.levelChunkPayload);
+        writer.writeGamePacket(PacketIds::SubChunkPacket, nativeTick.subChunkPayload);
         writer.writeGamePacket(PacketIds::SetTime, "non_chunk_pkt");
 
         writer.startAction(ActionNames::PersistentChunkCached);
@@ -3090,7 +3125,7 @@ TEST(ReplayArchiveDispatchTest, SuppressesNativeChunksCrossVersionOnlyWhenBacken
     }
 
     std::string levelCacheCompressed;
-    ASSERT_TRUE(format::encodeChunkCache({"persistent_snap", "persistent_tick"}, levelCacheCompressed));
+    ASSERT_TRUE(format::encodeChunkCache({persistentSnap, persistentTick}, levelCacheCompressed));
 
     format::PlaybackMeta meta;
     meta.schemaVersion   = format::PlaybackMeta::SchemaVersion;
@@ -3129,8 +3164,8 @@ TEST(ReplayArchiveDispatchTest, SuppressesNativeChunksCrossVersionOnlyWhenBacken
         EXPECT_EQ(backend.gamePackets[0].second, "non_chunk_pkt");
 
         ASSERT_EQ(backend.persistentChunks.size(), 2u);
-        EXPECT_EQ(backend.persistentChunks[0], "persistent_snap");
-        EXPECT_EQ(backend.persistentChunks[1], "persistent_tick");
+        EXPECT_EQ(backend.persistentChunks[0], persistentSnap);
+        EXPECT_EQ(backend.persistentChunks[1], persistentTick);
 
         ASSERT_EQ(backend.persistentBlockUpdateBatches.size(), 2u);
         EXPECT_EQ(backend.persistentBlockUpdateBatches[0].dimensionId, -1);
@@ -3150,6 +3185,7 @@ TEST(ReplayArchiveDispatchTest, SuppressesNativeChunksCrossVersionOnlyWhenBacken
         ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
         ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
 
+        EXPECT_TRUE(backend.persistentChunks.empty());
         ASSERT_EQ(backend.gamePackets.size(), 5u);
         EXPECT_EQ(backend.gamePackets[0].first, PacketIds::FullChunkData);
         EXPECT_EQ(backend.gamePackets[1].first, PacketIds::SubChunkPacket);
@@ -3163,13 +3199,16 @@ TEST(ReplayArchiveDispatchTest, FallsBackToNativeChunksWhenCrossVersionSnapshotL
     namespace ActionNames = core::action::ActionNames;
     FakePlatformHost            host;
     ScopedFakePlatformHost      scopedHost(host);
+    auto const                  native = ports::packetCodec().encodePersistentChunkPackets(makeTerrainColumn(4));
+    auto const                  persistentSnap = format::encodePersistentChunkColumn(makeTerrainColumn(4));
+    auto const                  persistentTick = format::encodePersistentChunkColumn(makeTerrainColumn(5));
     format::PlaybackChunkWriter writer;
     writer.writeHeader();
     writer.startSnapshot();
     writer.writeSnapshotContext(PlaybackSnapshotContext{.dimensionId = 0, .dimensionName = "overworld"});
-    writer.writeGamePacket(PacketIds::FullChunkData, "native_full_snap");
+    writer.writeGamePacket(PacketIds::FullChunkData, native.levelChunkPayload);
     writer.endSnapshot();
-    writer.writeGamePacket(PacketIds::SubChunkPacket, "native_sub_tick");
+    writer.writeGamePacket(PacketIds::SubChunkPacket, native.subChunkPayload);
     writer.writeNextTick();
 
     format::PlaybackChunkWriter later;
@@ -3208,7 +3247,7 @@ TEST(ReplayArchiveDispatchTest, FallsBackToNativeChunksWhenCrossVersionSnapshotL
     later.finishAction(ActionNames::PersistentItemUpdate);
     later.writeNextTick();
     std::string cache;
-    ASSERT_TRUE(format::encodeChunkCache({"persistent_snap", "persistent_tick"}, cache));
+    ASSERT_TRUE(format::encodeChunkCache({persistentSnap, persistentTick}, cache));
 
     format::PlaybackMeta meta;
     meta.schemaVersion   = format::PlaybackMeta::SchemaVersion;
@@ -3241,20 +3280,21 @@ TEST(ReplayArchiveDispatchTest, FallsBackToNativeChunksWhenCrossVersionSnapshotL
     ASSERT_TRUE(dispatch.open(zip, "memory/native_chunk_fallback.playback", "1.26.60", 944, &err)) << err;
     ASSERT_TRUE(dispatch.usingPersistentChunks());
     ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
-    EXPECT_FALSE(dispatch.usingPersistentChunks());
+    EXPECT_TRUE(dispatch.usingPersistentChunks());
     ASSERT_EQ(backend.gamePackets.size(), 1u);
     EXPECT_EQ(backend.gamePackets[0].first, PacketIds::FullChunkData);
-    EXPECT_EQ(backend.gamePackets[0].second, "native_full_snap");
+    EXPECT_EQ(backend.gamePackets[0].second, native.levelChunkPayload);
 
     ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
     ASSERT_EQ(backend.gamePackets.size(), 2u);
     EXPECT_EQ(backend.gamePackets[1].first, PacketIds::SubChunkPacket);
-    EXPECT_EQ(backend.gamePackets[1].second, "native_sub_tick");
+    EXPECT_EQ(backend.gamePackets[1].second, native.subChunkPayload);
+    EXPECT_TRUE(backend.persistentChunks.empty());
     ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
     EXPECT_EQ(backend.beginSnapshotCount, 2);
     EXPECT_EQ(dispatch.appliedTick(), 2);
-    EXPECT_FALSE(dispatch.usingPersistentChunks());
-    EXPECT_TRUE(backend.persistentChunks.empty());
+    EXPECT_TRUE(dispatch.usingPersistentChunks());
+    EXPECT_EQ(backend.persistentChunks, (std::vector<std::string>{persistentSnap, persistentTick}));
     ASSERT_EQ(backend.persistentBlockUpdateBatches.size(), 1u);
     ASSERT_EQ(backend.persistentBlockUpdateBatches.front().entries.size(), 1u);
     EXPECT_EQ(backend.persistentBlockUpdateBatches.front().entries.front().blockNbt, "snap_block");

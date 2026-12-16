@@ -1,8 +1,10 @@
 #include "playback/audio/PreviewAudio.h"
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/GameRuntimeReplayBackend.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayEngine.h"
@@ -698,6 +700,56 @@ TEST(GameRuntimeReplaySupportTest, SameProtocolIgnoresPersistentDataAndForwardsR
     EXPECT_EQ(h.runtime.injectedPackets.front().first, Packets::UpdateBlock);
     EXPECT_EQ(h.runtime.injectedPackets.front().second, "raw");
     EXPECT_TRUE(h.runtime.persistentCallOrder.empty());
+}
+
+TEST(GameRuntimeReplaySupportTest, RespawnRefreshesFallbackUuidWithoutOverridingPlayerListOrRecorder) {
+    RuntimeReplay                      h;
+    core::replay::ReplayPacketStreamer streamer;
+    streamer.beginExternalStream();
+    ports::MinimalAddPlayerSpec player{};
+    player.uuid       = {1, 2, 3, 4};
+    player.name       = "Alice";
+    auto const choice = core::protocol::formatUuidString(player.uuid);
+    auto       inject = [&](uint16_t id, std::string_view payload, bool local = false) {
+        streamer.pushExternalPacket(id, payload, false, local, false);
+        streamer.dispatchInjectBatch(h.runtime, true);
+        h.runtime.drainGameThreadTasks();
+    };
+    auto spawn = [&](uint64_t runtimeId, bool local = false) {
+        player.runtimeId = runtimeId;
+        player.uniqueId  = static_cast<int64_t>(runtimeId);
+        inject(Packets::AddPlayer, ports::packetCodec().encodeMinimalAddPlayer(player), local);
+    };
+    spawn(5001);
+    ASSERT_EQ(streamer.resolveSubjectRawId(choice), std::optional<int64_t>{5001});
+    inject(Packets::RemoveActor, ports::packetCodec().encodeRemoveActor(5001));
+    EXPECT_FALSE(streamer.resolveSubjectRawId(choice).has_value());
+    EXPECT_FALSE(streamer.entityRoster().resolveRuntimeId(5001).has_value());
+    spawn(5002);
+    EXPECT_EQ(streamer.resolveSubjectRawId(choice), std::optional<int64_t>{5002});
+    EXPECT_EQ(streamer.entityRoster().resolveRuntimeId(5002), std::optional<uint64_t>{5002});
+
+    core::format::ByteBuffer list;
+    list.writeUnsignedVarInt(1);
+    list.writeByte(1);
+    list.writeByte(0);
+    list.write(player.uuid.data(), player.uuid.size());
+    list.writeVarInt64(2001);
+    list.writeString(player.name);
+    inject(Packets::PlayerList, list.view());
+    ASSERT_EQ(streamer.resolveSubjectRawId(choice), std::optional<int64_t>{2001});
+    inject(Packets::RemoveActor, ports::packetCodec().encodeRemoveActor(2001));
+    EXPECT_EQ(streamer.resolveSubjectRawId(choice), std::optional<int64_t>{2001});
+    spawn(5003);
+    EXPECT_EQ(streamer.entityRoster().resolveRuntimeId(2001), std::optional<uint64_t>{5003});
+    spawn(core::protocol::kRecordedPlayerRuntimeId, true);
+    inject(Packets::PlayerList, list.view());
+    spawn(5004);
+    EXPECT_EQ(streamer.resolveSubjectRawId(choice), std::optional<int64_t>{core::protocol::kRecordedPlayerUniqueId});
+    EXPECT_EQ(
+        streamer.entityRoster().resolveRuntimeId(core::protocol::kRecordedPlayerUniqueId),
+        std::optional<uint64_t>{core::protocol::kRecordedPlayerRuntimeId}
+    );
 }
 
 TEST(GameRuntimeReplaySupportTest, CreateLocalPlayerRejectsInvalidPayloadsAndDeduplicatesPerSnapshot) {
@@ -1732,7 +1784,7 @@ TEST(GameRuntimeReplaySupportTest, SeekDrainPendingStaysIndependentOfSeekFreezeC
     EXPECT_EQ(h.runtime.injectedPackets.back().first, Packets::SubChunkPacket);
 }
 
-TEST(GameRuntimeReplaySupportTest, ReplayArchiveDispatchPersistentChunkFallbackPropagatesToBackend) {
+TEST(GameRuntimeReplaySupportTest, NativeOnlySnapshotKeepsPersistentChunksEnabled) {
     class FallbackSpyBackend final : public playback::testing::StubReplayBackend {
     public:
         [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override {
@@ -1750,8 +1802,11 @@ TEST(GameRuntimeReplaySupportTest, ReplayArchiveDispatchPersistentChunkFallbackP
         void                                  leaveReplayWorld() override {}
         [[nodiscard]] ports::ReplayWorldState worldState() const override { return {}; }
         void                                  applyConfigurationPacket(uint16_t, std::string_view) override {}
-        void                                  applyGamePacket(uint16_t, std::string_view) override {}
+        void                                  applyGamePacket(uint16_t id, std::string_view payload) override {
+            if (id == Packets::FullChunkData) nativeChunks.emplace_back(payload);
+        }
 
+        std::vector<std::string> nativeChunks;
         std::vector<bool> usingPersistentChunksCalls;
     };
 
@@ -1781,8 +1836,114 @@ TEST(GameRuntimeReplaySupportTest, ReplayArchiveDispatchPersistentChunkFallbackP
 
     FallbackSpyBackend backend;
     ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &error)) << error;
-    EXPECT_FALSE(dispatch.usingPersistentChunks());
-    EXPECT_EQ(backend.usingPersistentChunksCalls, std::vector<bool>{false});
+    EXPECT_TRUE(dispatch.usingPersistentChunks());
+    EXPECT_TRUE(backend.usingPersistentChunksCalls.empty());
+    EXPECT_EQ(backend.nativeChunks, std::vector<std::string>{"native_chunk"});
+}
+
+TEST(GameRuntimeReplaySupportTest, PersistentCoverageSuppressesOnlyAcceptedColumnsInCurrentBatch) {
+    class ColumnBackend final : public playback::testing::StubReplayBackend {
+    public:
+        ports::ReplayBackendCapabilities capabilities() const noexcept override {
+            ports::ReplayBackendCapabilities caps;
+            caps.supportsPersistentChunks = true;
+            return caps;
+        }
+        void applyPersistentChunk(std::string_view payload) override {
+            auto const column = core::format::decodePersistentChunkColumn(payload);
+            ASSERT_TRUE(column.has_value());
+            attempted.push_back(column->chunkX);
+            if (column->chunkX == 5) return; // Conversion failed: no acknowledgement.
+            core::replay::acknowledgePersistentColumn(*this, column->dimensionId, column->chunkX, column->chunkZ, true);
+        }
+        void applyGamePacket(uint16_t id, std::string_view payload) override {
+            if (id == Packets::FullChunkData || id == Packets::SubChunkPacket) native.emplace_back(payload);
+        }
+        std::vector<int32_t>     attempted;
+        std::vector<std::string> native;
+    } backend;
+
+    fakes::FakePlatformHost       host;
+    fakes::ScopedFakePlatformHost scopedHost(host);
+    fakes::FakeZipArchive         zip;
+    fakes::ScopedFakeZipArchive   scopedZip(zip);
+    auto                          column = [](int x, int z, int dimension) {
+        return core::format::PersistentChunkColumn{
+                                     .chunkX           = x,
+                                     .chunkZ           = z,
+                                     .dimensionId      = dimension,
+                                     .biomesAndBorders = "bio",
+                                     .subChunks        = {{.serializedSubChunk = "data"}}
+        };
+    };
+    auto const&                       codec     = ports::packetCodec();
+    auto const                        accepted  = codec.encodePersistentChunkPackets(column(4, -7, 0));
+    auto const                        failed    = codec.encodePersistentChunkPackets(column(5, -7, 0));
+    auto const                        uncovered = codec.encodePersistentChunkPackets(column(4, -8, 0));
+    auto const                        otherDim  = codec.encodePersistentChunkPackets(column(4, -7, 1));
+    core::format::PlaybackChunkWriter writer;
+    writer.writeHeader();
+    writer.startSnapshot();
+    writer.writeSnapshotContext({.dimensionId = 0, .dimensionName = "overworld"});
+    writer.writeGamePacket(Packets::FullChunkData, accepted.levelChunkPayload);
+    writer.writeGamePacket(Packets::SubChunkPacket, accepted.subChunkPayload);
+    writer.writeGamePacket(Packets::FullChunkData, failed.levelChunkPayload);
+    writer.writeGamePacket(Packets::SubChunkPacket, failed.subChunkPayload);
+    writer.writeGamePacket(Packets::FullChunkData, uncovered.levelChunkPayload);
+    writer.writeGamePacket(Packets::FullChunkData, otherDim.levelChunkPayload);
+    for (int index : {0, 1}) {
+        writer.startAction(core::action::ActionNames::PersistentChunkCached);
+        writer.stream().writeVarInt(index);
+        writer.finishAction(core::action::ActionNames::PersistentChunkCached);
+    }
+    writer.endSnapshot();
+    writer.writeGamePacket(Packets::FullChunkData, accepted.levelChunkPayload);
+    writer.writeNextTick();
+    std::string cache;
+    ASSERT_TRUE(
+        core::format::encodeChunkCache(
+            {core::format::encodePersistentChunkColumn(column(4, -7, 0)),
+             core::format::encodePersistentChunkColumn(column(5, -7, 0))},
+            cache
+        )
+    );
+    core::format::PlaybackMeta meta;
+    meta.schemaVersion   = core::format::PlaybackMeta::SchemaVersion;
+    meta.replayUuid      = "terrain-coverage";
+    meta.name            = "Coverage";
+    meta.worldName       = "TestWorld";
+    meta.totalTicks      = 1;
+    meta.gameVersion     = "1.26.20";
+    meta.protocolVersion = 924;
+    meta.storageVersion  = 1;
+    meta.chunks.insert("chunk_0.bin", core::format::PlaybackChunkMeta{1, false});
+    auto        bytes = [](std::string_view s) { return std::vector<uint8_t>(s.begin(), s.end()); };
+    std::string error;
+    ASSERT_TRUE(zip.writeArchive(
+        "memory/coverage.playback",
+        {
+            {"metadata.json",            bytes(meta.toJson())     },
+            {"chunk_0.bin",              bytes(writer.popBuffer())},
+            {"level_chunk_caches/0.bin", bytes(cache)             }
+    },
+        error
+    )) << error;
+    core::replay::ReplayArchiveDispatch dispatch;
+    ASSERT_TRUE(dispatch.open(zip, "memory/coverage.playback", "1.26.60", 944, &error)) << error;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &error)) << error;
+    EXPECT_EQ(backend.attempted, (std::vector<int32_t>{4, 5}));
+    EXPECT_EQ(
+        backend.native,
+        (std::vector<std::string>{
+            failed.levelChunkPayload,
+            failed.subChunkPayload,
+            uncovered.levelChunkPayload,
+            otherDim.levelChunkPayload
+        })
+    );
+    backend.native.clear();
+    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &error)) << error;
+    EXPECT_EQ(backend.native, std::vector<std::string>{accepted.levelChunkPayload});
 }
 
 TEST(GameRuntimeReplaySupportTest, MountReplayResourcePacksFailureReportsFailedStatus) {

@@ -79,6 +79,7 @@ struct PackCopyResult {
 [[nodiscard]] bool                                         isFolderName(std::string_view folder);
 [[nodiscard]] std::optional<std::vector<std::string_view>> splitSafePath(std::string_view relative);
 [[nodiscard]] std::optional<std::string>                   manifestKey(std::filesystem::path const& packDir);
+[[nodiscard]] std::optional<EmbeddedPackIndex>             parseEmbeddedPackIndex(std::string_view indexJson);
 [[nodiscard]] std::optional<PackCopyResult>
 copyPackDirectory(std::filesystem::path const& source, std::filesystem::path const& destination);
 
@@ -94,6 +95,7 @@ EmbedJobResult embedServerPacks(
 size_t completeServerPacks(std::filesystem::path const& recordDir);
 
 // Export thread: clones each pack zip (or leftover pack directory) into resource_packs/<folder>/... of dest.
+// Throws on an invalid index or incomplete pack so the caller can discard the archive and retain staging.
 [[nodiscard]] PackExportStats
 writeReplayResourcePacks(ports::IArchiveEntryWriter& writer, std::filesystem::path const& recordDir);
 

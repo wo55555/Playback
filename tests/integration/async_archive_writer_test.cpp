@@ -442,6 +442,40 @@ TEST(AsyncArchiveWriterTest, WritesMemorySoundsModDataAndPersistentUpdates) {
     EXPECT_TRUE(reachedEnd);
 }
 
+TEST(AsyncArchiveWriterTest, FailedFinishPreservesCommittedFilesUnlessExplicitlyCancelled) {
+    ScopedTempDir temp("async_writer_failed_finish");
+    auto const    metadata = makeSingleChunkMeta("Committed", 1).toJson();
+    for (bool cancel : {false, true}) {
+        auto const  staging = temp.child(cancel ? "discard" : "recover");
+        std::string committed;
+        {
+            AsyncArchiveWriter writer(staging);
+            // Block the final cache flush without interfering with the earlier chunk commit.
+            ASSERT_TRUE(std::filesystem::create_directories(staging / "level_chunk_caches" / "0.bin"));
+            ASSERT_TRUE(writer.submit([](PlaybackChunkWriter& chunk) {
+                chunk.startSnapshot();
+                chunk.endSnapshot();
+                chunk.writeNextTick();
+            }));
+            ASSERT_TRUE(writer.writeReplayChunk("chunk_0.bin", metadata));
+            ASSERT_TRUE(writer.writePersistentChunks({"pending"}));
+            ASSERT_TRUE(writer.finish().empty());
+            ASSERT_TRUE(writer.hasError());
+            committed = readBinaryFile(staging / "chunk_0.bin");
+            ASSERT_FALSE(committed.empty());
+            ASSERT_EQ(readBinaryFile(staging / "metadata.json"), metadata);
+            if (cancel) {
+                writer.cancel();
+                EXPECT_FALSE(std::filesystem::exists(staging));
+            }
+        }
+        if (!cancel) {
+            EXPECT_EQ(readBinaryFile(staging / "chunk_0.bin"), committed);
+            EXPECT_EQ(readBinaryFile(staging / "metadata.json"), metadata);
+        }
+    }
+}
+
 TEST(AsyncArchiveWriterTest, CancelStopsWorkerAndDeletesStagingDirectory) {
     ScopedTempDir               temp("async_writer_cancel");
     std::filesystem::path const stagingDir = temp.child("staging_to_cancel");

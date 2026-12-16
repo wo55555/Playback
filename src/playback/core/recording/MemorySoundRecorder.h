@@ -26,6 +26,8 @@ public:
     MemorySoundRecorder(MemorySoundRecorder&&)                 = delete;
     MemorySoundRecorder& operator=(MemorySoundRecorder&&)      = delete;
 
+    // Checked under the collector lock after hashing, before touching either pending events or dedup history.
+    // The guard must validate the session captured at entry without taking the engine lock.
     void record(
         std::string_view             soundName,
         char const*                  data,
@@ -37,7 +39,7 @@ public:
         float                        pitch,
         bool                         useLegacyMaxDistance,
         bool                         isTTS,
-        std::function<bool()> const& stillRecording = []() { return true; }
+        std::function<bool()> const& sessionStillRecording = []() { return true; }
     );
 
     [[nodiscard]] std::vector<core::format::AsyncArchiveWriter::MemorySoundEvent> takePending();

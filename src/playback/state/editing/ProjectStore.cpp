@@ -184,27 +184,30 @@ bool ProjectStore::load(std::filesystem::path const& path, model::EditorStateExt
         return true;
     }
 
-    if (exists(path)) {
-        auto const backup = backupPathFor(path);
-        if (exists(backup)) {
-            model::EditorStateExt recovered;
-            std::string           backupError;
-            if (loadValidatedFile(backup, recovered, payload, backupError) == LoadResult::Valid) {
-                project = std::move(recovered);
-                error.clear();
-                ports::logWarn(
-                    "Primary project {} failed to load ({}); recovered from backup {}",
-                    core::util::pathToUtf8(path),
-                    primaryError,
-                    core::util::pathToUtf8(backup)
-                );
-                return true;
-            }
-        }
+    auto const      backup = backupPathFor(path);
+    std::error_code ec;
+    if (!std::filesystem::exists(backup, ec)) {
+        error = std::move(primaryError);
+        if (ec) error += "; unable to inspect backup " + core::util::pathToUtf8(backup) + ": " + ec.message();
+        return false;
     }
 
-    error = std::move(primaryError);
-    return false;
+    model::EditorStateExt recovered;
+    std::string           backupError;
+    if (loadValidatedFile(backup, recovered, payload, backupError) != LoadResult::Valid) {
+        error = primaryError + "; backup " + core::util::pathToUtf8(backup) + ": " + backupError;
+        return false;
+    }
+
+    project = std::move(recovered);
+    error.clear();
+    ports::logWarn(
+        "Primary project {} failed to load ({}); recovered from backup {}",
+        core::util::pathToUtf8(path),
+        primaryError,
+        core::util::pathToUtf8(backup)
+    );
+    return true;
 }
 
 bool ProjectStore::exists(std::filesystem::path const& path) {

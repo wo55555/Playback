@@ -56,6 +56,7 @@ public:
 
     bool                  submit(WriteTask task);
     std::filesystem::path finish();
+    // Only explicit cancellation discards staging, including after a failed finish().
     void                  cancel();
 
     [[nodiscard]] bool                         isRunning() const { return mRunning.load(); }
@@ -83,6 +84,7 @@ private:
     struct ChunkHasher;
 
     void    workerLoop();
+    void    stopWorker(bool drainQueue);
     void    recordError(std::string errorMessage);
     int32_t cacheChunkPayload(int32_t cacheKeyId, std::string_view payload);
     void    flushCurrentChunkCacheFile();

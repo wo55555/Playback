@@ -30,7 +30,13 @@ public:
     void                   restoreRevisionAtLeast(uint64_t minRevision) noexcept;
     void                   clear() noexcept;
 
-    void observePacket(uint16_t packetId, std::string_view payload, bool isLocalPlayer = false);
+    using PlayerChoices = std::unordered_map<std::string, int64_t>;
+    void observePacket(
+        uint16_t         packetId,
+        std::string_view payload,
+        bool             isLocalPlayer = false,
+        PlayerChoices*   choices       = nullptr
+    );
     void observeSimpleActorSpawn(int64_t uniqueId, uint64_t runtimeId, uint16_t packetId);
     void observeActorRemoval(int64_t uniqueId);
     void observeEntityMoves(std::span<format::EntityMoveSample const> samples);
@@ -67,10 +73,10 @@ private:
     };
 
     void handleStartGame(std::string_view payload, bool isLocalPlayer);
-    void handlePlayerList(std::string_view payload);
-    void handleAddPlayer(std::string_view payload, bool isLocalPlayer);
+    void handlePlayerList(std::string_view payload, PlayerChoices* choices);
+    void handleAddPlayer(std::string_view payload, bool isLocalPlayer, PlayerChoices* choices);
     void handleAddActor(std::string_view payload);
-    void handleRemoveActor(std::string_view payload);
+    void handleRemoveActor(std::string_view payload, PlayerChoices* choices);
 
     uint64_t mBindingRevision{1};
 

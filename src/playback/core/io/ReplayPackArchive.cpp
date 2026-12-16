@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -223,26 +224,33 @@ std::optional<std::string> readEntry(zip_t* archive, zip_uint64_t index, uint64_
         offset += static_cast<size_t>(read);
     }
     char extra{};
-    if (zip_fread(file.get(), &extra, 1) != 0) return std::nullopt;
+    if (zip_fread(file.get(), &extra, 1) != 0 || zip_fclose(file.release()) != 0) return std::nullopt;
     return data;
 }
 
-EmbeddedPackIndex parseIndex(std::string const& text) {
+std::optional<EmbeddedPackIndex> parseIndex(nlohmann::json const& json) {
     EmbeddedPackIndex index;
-    auto              json = nlohmann::json::parse(text, nullptr, false);
-    if (json.is_discarded() || !json.is_object() || !json.contains("packs") || !json["packs"].is_array()) {
-        throw std::runtime_error("resource_packs/index.json is malformed");
-    }
+    if (!json.is_object() || !json.contains("packs") || !json["packs"].is_array()) return std::nullopt;
+    if (json.contains("formatVersion") && json["formatVersion"] != IndexFormat) return std::nullopt;
     for (auto const& pack : json["packs"]) {
-        if (!pack.is_object()) continue;
-        auto folder  = pack.value("folder", std::string{});
-        auto uuid    = pack.value("uuid", std::string{});
-        auto version = pack.value("version", std::string{});
-        if (!isFolderName(folder) || uuid.empty() || version.empty()) continue;
-        index.folders.insert(folder);
-        index.keys.insert(packKey(uuid, version));
-        auto const files = pack.value("files", nlohmann::json(0));
-        if (files.is_number_unsigned()) index.files += files.get<size_t>();
+        for (auto field : {"folder", "uuid", "version"}) {
+            if (!pack.contains(field) || !pack[field].is_string()
+                || pack[field].get_ref<std::string const&>().empty()) {
+                return std::nullopt;
+            }
+        }
+        auto const& folder = pack["folder"].get_ref<std::string const&>();
+        if (!isFolderName(folder) || !index.folders.insert(folder).second) return std::nullopt;
+        index.keys.insert(packKey(pack["uuid"].get<std::string>(), pack["version"].get<std::string>()));
+        if (pack.contains("bytes") && !pack["bytes"].is_number_unsigned()) return std::nullopt;
+        if (pack.contains("files")) {
+            auto const& files = pack["files"];
+            if (!files.is_number_unsigned()
+                || files.get<uint64_t>() > std::numeric_limits<size_t>::max() - index.files) {
+                return std::nullopt;
+            }
+            index.files += files.get<size_t>();
+        }
     }
     return index;
 }
@@ -473,39 +481,42 @@ bool clonePackZip(
 ) {
     auto                                         path     = toUtf8(packZip);
     int                                          zipError = 0;
-    std::unique_ptr<zip_t, decltype(&zip_close)> source(zip_open(path.c_str(), ZIP_RDONLY, &zipError), &zip_close);
+    std::unique_ptr<zip_t, decltype(&zip_discard)> source(
+        zip_open(path.c_str(), ZIP_RDONLY | ZIP_CHECKCONS, &zipError),
+        &zip_discard
+    );
     if (!source) {
         ports::logWarn("Unable to open pack zip {}: {}", toUtf8(packZip), zipError);
         return false;
     }
 
     auto const count = zip_get_num_entries(source.get(), 0);
+    if (count < 0) return false;
     for (zip_int64_t i = 0; i < count; ++i) {
         auto const* rawName = zip_get_name(source.get(), static_cast<zip_uint64_t>(i), 0);
-        if (!rawName) continue;
+        if (!rawName) return false;
         std::string_view name(rawName);
         if (name.ends_with('/')) continue;
+        if (!splitSafePath(name)) return false;
 
         zip_stat_t stat{};
         zip_stat_init(&stat);
         if (zip_stat_index(source.get(), static_cast<zip_uint64_t>(i), 0, &stat) != 0
             || !(stat.valid & ZIP_STAT_SIZE)) {
             ports::logWarn("Unable to stat {} in {}", name, toUtf8(packZip));
-            continue;
+            return false;
         }
         auto data = readEntry(source.get(), static_cast<zip_uint64_t>(i), stat.size);
         if (!data) {
             ports::logWarn("Unable to read {} from {}", name, toUtf8(packZip));
-            continue;
+            return false;
         }
         auto entryName = std::string(ArchiveRoot) + folder + "/" + std::string(name);
         auto bytes     = std::span<uint8_t const>(reinterpret_cast<uint8_t const*>(data->data()), data->size());
-        if (writer.writeBuffer(entryName, bytes, ports::ArchiveCompression::Store)) {
-            stats.bytes += data->size();
-            ++stats.entries;
-        }
+        if (!writer.writeBuffer(entryName, bytes, ports::ArchiveCompression::Store)) return false;
+        stats.bytes += data->size();
+        ++stats.entries;
     }
-    ++stats.packs;
     return true;
 }
 
@@ -515,29 +526,26 @@ bool clonePackDirectory(
     std::string const&           folder,
     PackExportStats&             stats
 ) {
-    std::error_code ec;
-    for (auto it = std::filesystem::recursive_directory_iterator(directory, ec);
-         !ec && it != std::filesystem::recursive_directory_iterator();
-         it.increment(ec)) {
-        if (!it->is_regular_file(ec) || it->path().extension() == ".tmp") continue;
-        auto relative = std::filesystem::relative(it->path(), directory, ec);
-        if (ec) break;
-        auto relativeName = toUtf8(relative);
+    for (auto const& entry : std::filesystem::recursive_directory_iterator(directory)) {
+        if (entry.is_directory() || entry.path().extension() == ".tmp") continue;
+        if (!entry.is_regular_file()) return false;
+        auto relativeName = toUtf8(entry.path().lexically_relative(directory));
         std::replace(relativeName.begin(), relativeName.end(), '\\', '/');
-        auto size = it->file_size(ec);
-        if (ec) break;
+        if (!splitSafePath(relativeName)) return false;
+        auto size      = entry.file_size();
         auto entryName = std::string(ArchiveRoot) + folder + "/" + relativeName;
-        if (storePackFile(writer, entryName, it->path(), static_cast<size_t>(size))) {
-            stats.bytes += size;
-            ++stats.entries;
-        }
+        if (!storePackFile(writer, entryName, entry.path(), static_cast<size_t>(size))) return false;
+        stats.bytes += size;
+        ++stats.entries;
     }
-    if (ec) ports::logWarn("Unable to read leftover pack directory {}: {}", toUtf8(directory), ec.message());
-    ++stats.packs;
     return true;
 }
 
 } // namespace
+
+std::optional<EmbeddedPackIndex> parseEmbeddedPackIndex(std::string_view indexJson) {
+    return parseIndex(nlohmann::json::parse(indexJson, nullptr, false));
+}
 
 std::filesystem::path fromUtf8(std::string_view text) {
     if (text.empty()) return {};
@@ -793,35 +801,27 @@ size_t completeServerPacks(std::filesystem::path const& recordDir) {
 
 PackExportStats writeReplayResourcePacks(ports::IArchiveEntryWriter& writer, std::filesystem::path const& recordDir) {
     PackExportStats stats;
-    auto            root = recordDir / "resource_packs";
-    std::error_code ec;
-    if (!std::filesystem::is_directory(root, ec)) return stats;
-
-    auto                            index = readIndexFile(root);
-    std::unordered_set<std::string> folders;
-    for (auto const& pack : index["packs"]) {
-        auto folder = pack.value("folder", std::string{});
-        if (isFolderName(folder)) folders.insert(folder);
+    auto const      root      = recordDir / "resource_packs";
+    auto const      indexPath = root / "index.json";
+    if (!std::filesystem::exists(indexPath)) return stats;
+    auto const index = readJsonFile(indexPath);
+    if (!index || !parseIndex(*index)) throw std::runtime_error("resource_packs/index.json is malformed or unreadable");
+    if (!storePackFile(writer, IndexEntry, indexPath, static_cast<size_t>(std::filesystem::file_size(indexPath)))) {
+        throw std::runtime_error("Unable to export resource pack index");
     }
 
-    auto indexPath = root / "index.json";
-    if (std::filesystem::is_regular_file(indexPath, ec)) {
-        auto size = std::filesystem::file_size(indexPath, ec);
-        if (ec || !storePackFile(writer, IndexEntry, indexPath, static_cast<size_t>(size))) {
-            ports::logWarn("Unable to export resource pack index");
+    for (auto const& pack : (*index)["packs"]) {
+        auto const& folder  = pack["folder"].get_ref<std::string const&>();
+        auto const  zipPath = root / (folder + ".zip");
+        auto const  before  = stats;
+        bool const  copied  = std::filesystem::exists(zipPath) ? clonePackZip(writer, zipPath, folder, stats)
+                                                               : clonePackDirectory(writer, root / folder, folder, stats);
+        if (!copied || stats.entries == before.entries
+            || (pack.contains("files") && pack["files"] != stats.entries - before.entries)
+            || (pack.contains("bytes") && pack["bytes"] != stats.bytes - before.bytes)) {
+            throw std::runtime_error("Incomplete resource pack export: " + folder);
         }
-    }
-
-    for (auto const& folder : folders) {
-        auto zipPath = root / (folder + ".zip");
-        auto dirPath = root / folder;
-        if (std::filesystem::is_regular_file(zipPath, ec)) {
-            clonePackZip(writer, zipPath, folder, stats);
-            continue;
-        }
-        if (std::filesystem::is_directory(dirPath, ec)) {
-            clonePackDirectory(writer, dirPath, folder, stats);
-        }
+        ++stats.packs;
     }
     return stats;
 }
@@ -919,9 +919,10 @@ std::optional<InspectedEmbeddedPacks> inspectReplayEmbeddedPacks(std::filesystem
     }
     auto indexText = readEntry(archive.get(), static_cast<zip_uint64_t>(indexPosition), indexStat.size);
     if (!indexText) throw std::runtime_error("resource_packs/index.json is unreadable");
-    auto index = parseIndex(*indexText);
-    if (index.folders.empty()) return skip("emptyIndex");
-    return InspectedEmbeddedPacks{std::move(*indexText), std::move(index)};
+    auto index = parseEmbeddedPackIndex(*indexText);
+    if (!index) throw std::runtime_error("resource_packs/index.json is malformed");
+    if (index->folders.empty()) return skip("emptyIndex");
+    return InspectedEmbeddedPacks{std::move(*indexText), std::move(*index)};
 }
 
 std::optional<PreparedPackMount> materializeReplayPackMount(

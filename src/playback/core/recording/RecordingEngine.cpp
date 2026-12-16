@@ -90,13 +90,15 @@ struct RecordingEngine::CallbackGate {
 
 class RecordingEngine::InFlightLease {
 public:
-    [[nodiscard]] static InFlightLease tryAcquire(std::shared_ptr<CallbackGate> const& gate) {
+    [[nodiscard]] static InFlightLease tryAcquire(std::shared_ptr<CallbackGate> const& gate, RecordingEngine* engine) {
         std::lock_guard lock(gate->mutex);
         if (!gate->accepting) {
-            return InFlightLease(nullptr);
+            return InFlightLease(nullptr, 0);
         }
+        // A detached backend may retain a callback past destruction. Only read the engine after admission.
+        auto const generation = engine->sessionGeneration();
         ++gate->inFlight;
-        return InFlightLease(gate);
+        return InFlightLease(gate, generation);
     }
 
     InFlightLease(InFlightLease const&)            = delete;
@@ -113,11 +115,15 @@ public:
     }
 
     explicit operator bool() const noexcept { return static_cast<bool>(mGate); }
+    [[nodiscard]] uint64_t generation() const noexcept { return mGeneration; }
 
 private:
-    explicit InFlightLease(std::shared_ptr<CallbackGate> gate) noexcept : mGate(std::move(gate)) {}
+    InFlightLease(std::shared_ptr<CallbackGate> gate, uint64_t generation) noexcept
+    : mGate(std::move(gate)),
+      mGeneration(generation) {}
 
     std::shared_ptr<CallbackGate> mGate;
+    uint64_t                      mGeneration;
 };
 
 RecordingEngine::RecordingEngine(ports::IRecordingBackend& backend, std::filesystem::path replaysDirOverride)
@@ -146,7 +152,7 @@ RecordingEngine::~RecordingEngine() {
         auto const      state = mState.load(std::memory_order_acquire);
         if (state != State::Idle || mArchiveWriter) {
             writerToCancel = std::move(mArchiveWriter);
-            mState.store(State::Idle, std::memory_order_release);
+            transitionSessionLocked(State::Idle);
             aborted = true;
         }
     }
@@ -186,22 +192,30 @@ void RecordingEngine::attachPacketObserver() {
     auto const gate = std::make_shared<CallbackGate>();
     mCallbackGate   = gate;
     mBackend.setInboundPacketObserver([this, gate](ports::ObservedInboundPacket packet) {
-        if (auto lease = InFlightLease::tryAcquire(gate)) {
-            onObservedPacket(packet.packetId, std::move(packet.payload), packet.serializationMode);
+        if (auto lease = InFlightLease::tryAcquire(gate, this)) {
+            observePacketForSession(
+                lease.generation(),
+                packet.packetId,
+                std::move(packet.payload),
+                packet.serializationMode
+            );
         }
     });
     mBackend.setCaptureCallbacks({
         .onLocalViewFrame =
             [this, gate](float alpha) {
-                if (auto lease = InFlightLease::tryAcquire(gate)) recordLocalViewFrame(alpha);
+                if (auto lease = InFlightLease::tryAcquire(gate, this))
+                    recordLocalViewForSession(lease.generation(), alpha);
             },
         .onDimensionTransitionPending =
             [this, gate](int32_t target) {
-                if (auto lease = InFlightLease::tryAcquire(gate)) notifyDimensionTransitionPending(target);
+                if (auto lease = InFlightLease::tryAcquire(gate, this))
+                    notifyDimensionForSession(lease.generation(), target);
             },
         .onMemorySound =
             [this, gate](auto... args) {
-                if (auto lease = InFlightLease::tryAcquire(gate)) recordMemorySound(args...);
+                if (auto lease = InFlightLease::tryAcquire(gate, this))
+                    recordSoundForSession(lease.generation(), args...);
             },
     });
 
@@ -232,6 +246,21 @@ void RecordingEngine::detachPacketObserver() {
     std::unique_lock lock(gate->mutex);
     gate->cv.wait(lock, [&] { return gate->inFlight == 0; });
     mCallbackGate.reset();
+}
+
+uint64_t RecordingEngine::sessionGeneration() const noexcept {
+    return mSessionGeneration.load(std::memory_order_acquire);
+}
+
+bool RecordingEngine::isRecordingSession(uint64_t generation) const noexcept {
+    return mState.load(std::memory_order_acquire) == State::Recording && sessionGeneration() == generation;
+}
+
+void RecordingEngine::transitionSessionLocked(State state) {
+    // Never drain leases here: stop may run inside a callback, or another lease may be waiting for mMutex.
+    std::lock_guard lock(mSessionCommitMutex);
+    mSessionGeneration.fetch_add(1, std::memory_order_acq_rel);
+    mState.store(state, std::memory_order_release);
 }
 
 bool RecordingEngine::startRecording(std::string* error) {
@@ -327,7 +356,7 @@ bool RecordingEngine::startRecording(std::string* error) {
         mActiveSessionIdentity.sessionId             = mNextSessionId.fetch_add(1, std::memory_order_relaxed) + 1;
         mActiveSessionIdentity.localPlayerTargetUuid = generateTargetUuid(mTargetUuidGenerator);
         mBackend.onRecordingStarted(mArchiveWriter->recordPath(), mActiveSessionIdentity);
-        mState.store(State::Recording, std::memory_order_release);
+        transitionSessionLocked(State::Recording);
 
         if (caps.passivePacketCache && tryWriteInitialSnapshotLocked() == ports::RecordingSnapshotStatus::Failed) {
             std::string const errText = mLastError.empty() ? "Failed to seed initial replay snapshot" : mLastError;
@@ -603,15 +632,27 @@ void RecordingEngine::waitForExport() {
 void RecordingEngine::releaseWorkerPool() { mBackend.releaseWorkerPool(); }
 
 void RecordingEngine::notifyDimensionTransitionPending(int32_t targetDimensionId) {
+    notifyDimensionForSession(sessionGeneration(), targetDimensionId);
+}
+
+void RecordingEngine::notifyDimensionForSession(uint64_t generation, int32_t targetDimensionId) {
     std::lock_guard lock(mMutex);
-    auto const      state = mState.load(std::memory_order_acquire);
-    if (state != State::Recording && state != State::Closing) {
+    if (!isRecordingSession(generation)) {
         return;
     }
     beginDimensionTransitionStagingLocked(targetDimensionId);
 }
 
 void RecordingEngine::onObservedPacket(
+    uint16_t                packetId,
+    std::string             payload,
+    std::optional<uint32_t> serializationMode
+) {
+    observePacketForSession(sessionGeneration(), packetId, std::move(payload), serializationMode);
+}
+
+void RecordingEngine::observePacketForSession(
+    uint64_t                generation,
     uint16_t                packetId,
     std::string             payload,
     std::optional<uint32_t> serializationMode
@@ -623,7 +664,7 @@ void RecordingEngine::onObservedPacket(
         }
 
         std::lock_guard lock(mMutex);
-        if (mState.load(std::memory_order_acquire) != state
+        if (sessionGeneration() != generation || mState.load(std::memory_order_acquire) != state
             || (state == State::Idle && mSaving.load(std::memory_order_acquire))
             || mSuppressPassiveCapture.load(std::memory_order_acquire)) {
             return;
@@ -643,8 +684,7 @@ void RecordingEngine::onObservedPacket(
     }
 
     std::lock_guard lock(mMutex);
-    auto const      cur = mState.load(std::memory_order_acquire);
-    if (cur != State::Recording && cur != State::Closing) {
+    if (!isRecordingSession(generation)) {
         return;
     }
     if (packetId == core::protocol::PacketIds::ChangeDimension) {
@@ -668,27 +708,27 @@ void RecordingEngine::onObservedPacket(
 }
 
 void RecordingEngine::onGameTick(int tickDelta, uint32_t packetsThisTick) {
+    auto const generation = sessionGeneration();
     (void)packetsThisTick;
     if (mState.load(std::memory_order_acquire) != State::Recording) {
         return;
     }
 
     std::lock_guard lock(mMutex);
-    if (mState.load(std::memory_order_acquire) != State::Recording || !mArchiveWriter) {
+    if (!isRecordingSession(generation) || !mArchiveWriter) {
         return;
     }
     endTickLocked(false, tickDelta);
 }
 
 void RecordingEngine::endTick(bool close) {
-    auto const state = mState.load(std::memory_order_acquire);
-    if (state != State::Recording && state != State::Closing) {
+    auto const generation = sessionGeneration();
+    if (mState.load(std::memory_order_acquire) != State::Recording) {
         return;
     }
 
     std::lock_guard lock(mMutex);
-    auto const      lockedState = mState.load(std::memory_order_acquire);
-    if (lockedState != State::Recording && lockedState != State::Closing) {
+    if (!isRecordingSession(generation)) {
         return;
     }
     endTickLocked(close, 1);
@@ -729,10 +769,8 @@ void RecordingEngine::recordMemorySound(
     bool             useLegacyMaxDistance,
     bool             isTTS
 ) {
-    if (mState.load(std::memory_order_acquire) != State::Recording) {
-        return;
-    }
-    mMemorySounds.record(
+    recordSoundForSession(
+        sessionGeneration(),
         soundName,
         data,
         dataSize,
@@ -742,9 +780,16 @@ void RecordingEngine::recordMemorySound(
         volume,
         pitch,
         useLegacyMaxDistance,
-        isTTS,
-        [this]() { return mState.load(std::memory_order_acquire) == State::Recording; }
+        isTTS
     );
+}
+
+template <typename... Args>
+void RecordingEngine::recordSoundForSession(uint64_t generation, Args... args) {
+    if (!isRecordingSession(generation)) {
+        return;
+    }
+    mMemorySounds.record(args..., [this, generation] { return isRecordingSession(generation); });
 }
 
 bool RecordingEngine::recordModData(
@@ -754,20 +799,30 @@ bool RecordingEngine::recordModData(
     int64_t                  actorRuntimeId,
     std::span<uint8_t const> payload
 ) {
-    if (mState.load(std::memory_order_acquire) != State::Recording) {
+    auto const generation = sessionGeneration();
+    if (!isRecordingSession(generation)) {
         return false;
     }
     int64_t const localRuntimeId = (actorRuntimeId != 0) ? mBackend.currentLocalPlayerRuntimeId() : 0;
-    return mModData.record(name, kind, version, actorRuntimeId, localRuntimeId, payload);
+    std::lock_guard lock(mSessionCommitMutex);
+    return isRecordingSession(generation)
+        && mModData.record(name, kind, version, actorRuntimeId, localRuntimeId, payload);
 }
 
-void RecordingEngine::recordLocalViewFrame(float alpha) {
+void RecordingEngine::recordLocalViewFrame(float alpha) { recordLocalViewForSession(sessionGeneration(), alpha); }
+
+void RecordingEngine::recordLocalViewForSession(uint64_t generation, float alpha) {
     if (mLocalView.sampleRate() <= 20 || mState.load(std::memory_order_acquire) != State::Recording) {
-        mLocalView.discardFrames();
+        std::lock_guard lock(mSessionCommitMutex);
+        if (sessionGeneration() == generation) mLocalView.discardFrames();
         return;
     }
 
     auto const rotation = mBackend.readLocalViewRotation();
+    std::lock_guard lock(mSessionCommitMutex);
+    if (!isRecordingSession(generation)) {
+        return;
+    }
     if (!rotation.valid) {
         mLocalView.noteMissingPlayerFrame();
         return;
@@ -851,7 +906,7 @@ bool RecordingEngine::closeRecording(std::string* error) {
             setOptionalError(error, "No active recording");
             return false;
         }
-        mState.store(State::Closing, std::memory_order_release);
+        transitionSessionLocked(State::Closing);
 
         endTickLocked(true, 1);
         if (mRotationInProgress) {
@@ -1822,6 +1877,7 @@ void RecordingEngine::failRecordingLocked(std::string_view reason) {
 }
 
 void RecordingEngine::abortRecordingLocked() {
+    transitionSessionLocked(State::Idle);
     abortDimensionTransitionStagingLocked(true);
     mBackend.cancelThumbnailCapture(mActiveSessionIdentity.sessionId);
     mBackend.onRecordingAborted();

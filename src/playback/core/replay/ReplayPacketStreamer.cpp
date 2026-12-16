@@ -192,12 +192,12 @@ void ReplayPacketStreamer::beginExternalSnapshot(
         std::lock_guard lifetimeLock(streamerLifetimeMutex);
         std::lock_guard rosterLock(mRosterMutex);
         clearPendingQueuesLocked();
+        resetSubChunkWaveState(currentSubChunkReqCount);
         staleActorIds = mAcceptedRoster.spawnedEntityUniqueIds();
         mEntityRoster.clear();
         mPlayerUuidChoices.clear();
         mEntityPoses.clear();
     }
-    resetSubChunkWaveState(currentSubChunkReqCount);
     for (int64_t uid : staleActorIds) {
         auto payload = ports::packetCodec().encodeRemoveActor(uid);
         if (!payload.empty()) {
@@ -307,14 +307,24 @@ void ReplayPacketStreamer::pushExternalEntityMoves(
 
 void ReplayPacketStreamer::setExternalAppliedTick(int tick) noexcept { mAppliedTick = tick; }
 
+void ReplayPacketStreamer::finishSubChunkResponse(QueuedPacket const& packet, bool accepted) {
+    for (auto const& coord : packet.subChunkCoords) {
+        auto node = mPendingSubChunks.extract(coord);
+        if (accepted && !node.empty()) mAnsweredSubChunks.insert(std::move(node));
+    }
+}
+
 bool ReplayPacketStreamer::discardUnserviceableRequest(ports::DecodedSubChunkRequest const& request) {
     if (!mSubChunkIndex.empty() && !request.offsets.empty()) {
         bool indexed = false;
-        for (auto const& off : request.offsets) {
-            auto const coord = requestCoord(request, off);
-            if (!mSubChunkIndex.contains(coord)) continue;
-            if (!mAnsweredSubChunks.contains(coord)) return false;
-            indexed = true;
+        {
+            std::lock_guard lifetimeLock(streamerLifetimeMutex);
+            for (auto const& off : request.offsets) {
+                auto const coord = requestCoord(request, off);
+                if (!mSubChunkIndex.contains(coord)) continue;
+                if (!mAnsweredSubChunks.contains(coord) && !mPendingSubChunks.contains(coord)) return false;
+                indexed = true;
+            }
         }
         if (!indexed) logUnmatchedSubChunkRequest(request, request.offsets);
     }
@@ -389,9 +399,15 @@ void ReplayPacketStreamer::tickSubChunkWaves(
             // Preserve all-air companions in a mixed request, but never emit an entirely unmatched wave.
             std::vector<ports::SubChunkRequestOffset> filteredOffsets;
             filteredOffsets.reserve(decoded.offsets.size());
-            for (auto const& off : decoded.offsets) {
-                if (mAnsweredSubChunks.insert(requestCoord(decoded, off)).second) {
+            QueuedPacket packet{.packetId = protocol::PacketIds::SubChunkPacket};
+            packet.subChunkCoords.reserve(decoded.offsets.size());
+            {
+                std::lock_guard lifetimeLock(streamerLifetimeMutex);
+                for (auto const& off : decoded.offsets) {
+                    auto const coord = requestCoord(decoded, off);
+                    if (mAnsweredSubChunks.contains(coord) || !mPendingSubChunks.insert(coord).second) continue;
                     filteredOffsets.push_back(off);
+                    packet.subChunkCoords.push_back(coord);
                 }
             }
             if (filteredOffsets.empty()) {
@@ -401,7 +417,7 @@ void ReplayPacketStreamer::tickSubChunkWaves(
 
             std::size_t matchedCount = 0;
             std::size_t allAirCount  = 0;
-            std::string response     = ports::packetCodec().encodeSubChunkResponsePacket(
+            packet.payload           = ports::packetCodec().encodeSubChunkResponsePacket(
                 decoded.dimension,
                 decoded.centerX,
                 decoded.centerY,
@@ -411,24 +427,21 @@ void ReplayPacketStreamer::tickSubChunkWaves(
                 &matchedCount,
                 &allAirCount
             );
-            if (response.empty() || matchedCount == 0) {
+            if (packet.payload.empty() || matchedCount == 0) {
                 ++mDiscardedSubChunkRequests;
-                for (auto const& off : filteredOffsets) {
-                    mAnsweredSubChunks.erase(requestCoord(decoded, off));
-                }
+                std::lock_guard lifetimeLock(streamerLifetimeMutex);
+                finishSubChunkResponse(packet, false);
                 continue;
             }
-            mPendingSubChunkQueue.push_back(QueuedPacket{protocol::PacketIds::SubChunkPacket, std::move(response)});
+            mPendingSubChunkQueue.push_back(std::move(packet));
             ++mSubChunkWaveCount;
             if (mSubChunkWaveCount <= 8 || (mSubChunkWaveCount % 20) == 0) {
                 ports::logInfo(
-                    "ReplayPacketStreamer: answered SubChunkRequest wave={} reqOffsets={} matched={} emptyAir={} "
-                    "(totalAnswered={})",
+                    "ReplayPacketStreamer: queued SubChunkRequest wave={} reqOffsets={} matched={} emptyAir={}",
                     mSubChunkWaveCount,
                     filteredOffsets.size(),
                     matchedCount,
-                    allAirCount,
-                    mAnsweredSubChunks.size()
+                    allAirCount
                 );
             }
         }
@@ -479,6 +492,7 @@ void ReplayPacketStreamer::clearPendingQueuesLocked() noexcept {
     mPendingInjectQueue.clear();
     mQueuedSubChunkRequests.clear();
     mPendingSubChunkQueue.clear();
+    mPendingSubChunks.clear();
     mFallbackSubChunks.clear();
     mDeferredSnapshotSubChunkCount = 0;
     mInitialSnapshotRemaining      = 0;
@@ -498,11 +512,11 @@ void ReplayPacketStreamer::clearAcceptedNativeEntities() noexcept {
 }
 
 void ReplayPacketStreamer::resetDimensionScopedState(uint64_t currentSubChunkReqCount) noexcept {
-    resetSubChunkWaveState(currentSubChunkReqCount);
     {
         std::lock_guard lifetimeLock(streamerLifetimeMutex);
         std::lock_guard rosterLock(mRosterMutex);
         clearPendingQueuesLocked();
+        resetSubChunkWaveState(currentSubChunkReqCount);
         mEntityPoses.clear();
         mEntityRoster.clear();
         mPlayerUuidChoices.clear();
@@ -513,8 +527,10 @@ std::vector<ReplayPacketStreamer::QueuedPacket>
 ReplayPacketStreamer::popNextInjectBatch(std::size_t maxNormal, std::size_t maxSubChunk) {
     auto batch = takeInjectBatch(maxNormal, maxSubChunk);
     // A raw dequeue has no native acknowledgement path.
+    std::lock_guard lifetimeLock(streamerLifetimeMutex);
     std::lock_guard rosterLock(mRosterMutex);
     for (auto const& packet : batch) {
+        finishSubChunkResponse(packet, false);
         if (packet.rosterTicket) finishRosterTicket(packet.rosterTicket, false);
         if (packet.outcome) packet.outcome->store(PacketTicketState::Rejected, std::memory_order_release);
     }
@@ -591,6 +607,7 @@ void ReplayPacketStreamer::dispatchInjectBatch(ports::IGameRuntime& runtime, boo
                 std::lock_guard rosterLock(mRosterMutex);
                 for (; pending->next < pending->packets.size(); ++pending->next) {
                     auto const& pkt = pending->packets[pending->next];
+                    finishSubChunkResponse(pkt, false);
                     if (pkt.rosterTicket) finishRosterTicket(pkt.rosterTicket, false);
                     if (pkt.outcome) pkt.outcome->store(PacketTicketState::Rejected, std::memory_order_release);
                 }
@@ -640,6 +657,7 @@ void ReplayPacketStreamer::dispatchInjectBatch(ports::IGameRuntime& runtime, boo
                 if (!streamIsStale()) finishRosterTicket(pkt.rosterTicket, accepted);
             }
             if (streamIsStale()) break;
+            finishSubChunkResponse(pkt, accepted);
             if (pkt.outcome) {
                 pkt.outcome->store(
                     accepted ? PacketTicketState::Completed : PacketTicketState::Rejected,
@@ -1104,43 +1122,7 @@ void observeReplayRosterPacket(
     std::string_view                          payload,
     bool                                      isLocalPlayer
 ) {
-    // ReplayEntityRoster also decodes simple item/painting spawns and actor removals.
-    roster.observePacket(packetId, payload, isLocalPlayer);
-    if (packetId == protocol::PacketIds::PlayerList) {
-        std::vector<ports::PlayerListEntrySummary> entries;
-        if (ports::packetCodec().parsePlayerListEntries(payload, entries)) {
-            for (auto const& entry : entries) {
-                if (!protocol::isNonZeroUuid(entry.uuid)) {
-                    continue;
-                }
-                auto uuidStr = protocol::formatUuidString(entry.uuid);
-                if (entry.isRemove) {
-                    if (choices.erase(uuidStr)) roster.bumpBindingRevision();
-                } else {
-                    auto [it, inserted] = choices.try_emplace(std::move(uuidStr), entry.uniqueId);
-                    // A list refresh supersedes runtime fallbacks but never the recorded-local binding.
-                    if (!inserted
-                        && (it->second == protocol::kRecordedPlayerUniqueId || it->second == entry.uniqueId)) {
-                        continue;
-                    }
-                    it->second = entry.uniqueId;
-                    roster.bumpBindingRevision();
-                }
-            }
-        }
-    } else if (packetId == protocol::PacketIds::AddPlayer) {
-        auto const header = ports::packetCodec().parseAddPlayerHeader(payload);
-        if (header && protocol::isNonZeroUuid(header->uuid)) {
-            auto       uuidStr  = protocol::formatUuidString(header->uuid);
-            bool const local    = isLocalPlayer || header->runtimeId == protocol::kRecordedPlayerRuntimeId;
-            auto const uid      = local ? protocol::kRecordedPlayerUniqueId : static_cast<int64_t>(header->runtimeId);
-            auto [it, inserted] = choices.try_emplace(std::move(uuidStr), uid);
-            if (inserted || (local && it->second != uid)) {
-                it->second = uid;
-                roster.bumpBindingRevision();
-            }
-        }
-    }
+    roster.observePacket(packetId, payload, isLocalPlayer, &choices);
 }
 
 void ReplayPacketStreamer::enqueueFilteredPackets(

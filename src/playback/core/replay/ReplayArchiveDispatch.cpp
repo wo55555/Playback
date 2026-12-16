@@ -22,6 +22,49 @@ namespace playback::core::replay {
 
 namespace {
 
+// Limit acknowledgement to the calling backend and restore the outer batch on nested dispatch.
+struct TerrainReceipt {
+    ports::IReplayBackend&                     backend;
+    TerrainCoverage&                           coverage;
+    static inline thread_local TerrainReceipt* active{};
+    TerrainReceipt*                            previous = std::exchange(active, this);
+
+    ~TerrainReceipt() { active = previous; }
+};
+
+bool dispatchCoveredTerrain(
+    format::ReplayPacketEvent const& pkt,
+    TerrainCoverage const&           coverage,
+    ports::IReplayBackend&           backend
+) {
+    auto const& codec = ports::packetCodec();
+    if (pkt.packetId == protocol::PacketIds::FullChunkData) {
+        auto const header = codec.parseLevelChunkHeader(pkt.payload);
+        return header && coverage.contains({header->dimension, header->chunkX, header->chunkZ});
+    }
+
+    ports::DecodedSubChunkPacket decoded;
+    if (!codec.parseSubChunkPacket(pkt.payload, decoded) || decoded.entries.empty()) return false;
+    auto const removed = std::erase_if(decoded.entries, [&](auto const& entry) {
+        auto const& c  = entry.coord;
+        auto const  it = coverage.find({c.dimension, c.x, c.z});
+        return it != coverage.end() && it->second;
+    });
+    if (decoded.entries.empty()) return true;
+    // The encoder cannot preserve cache references. Keep the original if splitting would lose data.
+    if (!removed || decoded.cacheEnabled) return false;
+    auto const remaining = codec.encodeSubChunkPacket(
+        decoded.dimension,
+        decoded.centerX,
+        decoded.centerY,
+        decoded.centerZ,
+        decoded.entries
+    );
+    if (remaining.empty()) return false;
+    backend.applyGamePacket(pkt.packetId, remaining);
+    return true;
+}
+
 [[nodiscard]] bool isNativeChunkPacket(format::ReplayPacketEvent const& pkt) noexcept {
     return !pkt.isConfiguration
         && (pkt.packetId == protocol::PacketIds::FullChunkData || pkt.packetId == protocol::PacketIds::SubChunkPacket);
@@ -90,14 +133,8 @@ toBackendModEvent(RoutedModRecord routed, int64_t tick, bool isBaseline, bool ca
 void dispatchPersistentUpdates(
     auto const&            batch,
     ports::IReplayBackend& backend,
-    bool                   allowPersistentChunks,
     bool                   allowCrossVersionEdits
 ) {
-    if (allowPersistentChunks && !batch.persistentChunks.empty() && backend.capabilities().supportsPersistentChunks) {
-        for (auto const& chunkPayload : batch.persistentChunks) {
-            backend.applyPersistentChunk(chunkPayload);
-        }
-    }
     // Falling back to native terrain does not disable cross-version block and item edits.
     if (!allowCrossVersionEdits) {
         return;
@@ -117,6 +154,27 @@ void dispatchPersistentUpdates(
 }
 
 } // namespace
+
+void acknowledgePersistentColumn(
+    ports::IReplayBackend& backend,
+    int32_t                dimension,
+    int32_t                x,
+    int32_t                z,
+    bool                   suppliedSubChunks
+) {
+    auto* receipt = TerrainReceipt::active;
+    if (receipt && &receipt->backend == &backend) {
+        receipt->coverage[{dimension, x, z}] |= suppliedSubChunks;
+    }
+}
+
+void ReplayArchiveDispatch::supplyTerrain(std::span<std::string const> chunks, ports::IReplayBackend& backend) {
+    if (mTerrainCoverage || !mUsingPersistentChunks || chunks.empty()
+        || !backend.capabilities().supportsPersistentChunks)
+        return;
+    TerrainReceipt receipt{backend, mTerrainCoverage.emplace()};
+    for (auto const& payload : chunks) backend.applyPersistentChunk(payload);
+}
 
 bool ReplayArchiveDispatch::open(
     ports::IZipArchive&          zip,
@@ -194,6 +252,7 @@ void ReplayArchiveDispatch::close() noexcept {
     mZip                   = nullptr;
     mCompatibilityReport   = {};
     mUsingPersistentChunks = false;
+    mTerrainCoverage.reset();
     mSchedule.clear();
     mConfigFilter.reset();
     mModRouter.resetChunkDictionary();
@@ -622,15 +681,6 @@ bool ReplayArchiveDispatch::dispatchSnapshot(int chunkIndex, ports::IReplayBacke
         );
         return false;
     }
-    if (mUsingPersistentChunks && snap.persistentChunks.empty()
-        && std::any_of(snap.packets.begin(), snap.packets.end(), isNativeChunkPacket)) {
-        ports::logWarn(
-            "ReplayArchiveDispatch: snapshot {} has no persistent chunks, falling back to native chunk packets",
-            chunkIndex
-        );
-        mUsingPersistentChunks = false;
-        backend.setUsingPersistentChunks(false);
-    }
     if (prep == ports::SnapshotPrepareResult::Deferred) {
         mDeferredSnapshotChunk = chunkIndex;
         mDeferredSnapshot      = std::move(snap);
@@ -661,6 +711,7 @@ void ReplayArchiveDispatch::applyLoadedSnapshot(
     applySnapshotContext(snap.context);
 
     backend.beginSnapshot(chunkIndex, snap.context);
+    mTerrainCoverage.reset();
 
     bool localPlayerApplied = false;
     for (auto const& pkt : snap.packets) {
@@ -668,6 +719,7 @@ void ReplayArchiveDispatch::applyLoadedSnapshot(
             ++mCompatibilityReport.droppedFrames;
             continue;
         }
+        if (isNativeChunkPacket(pkt)) supplyTerrain(snap.persistentChunks, backend);
         dispatchPacket(pkt, backend);
     }
 
@@ -680,10 +732,11 @@ void ReplayArchiveDispatch::applyLoadedSnapshot(
         backend
     );
 
+    supplyTerrain(snap.persistentChunks, backend);
+    mTerrainCoverage.reset();
     dispatchPersistentUpdates(
         snap,
         backend,
-        mUsingPersistentChunks,
         mCompatibilityReport.mode != format::ReplayCompatibilityMode::SameProtocol
     );
 
@@ -697,7 +750,9 @@ void ReplayArchiveDispatch::dispatchTickBatch(
     std::size_t                    startPacketIndex,
     int                            postTick
 ) {
+    if (startPacketIndex == 0) mTerrainCoverage.reset();
     for (std::size_t i = startPacketIndex; i < batch.packets.size(); ++i) {
+        if (isNativeChunkPacket(batch.packets[i])) supplyTerrain(batch.persistentChunks, backend);
         dispatchPacket(batch.packets[i], backend);
         if (backend.shouldInterruptCurrentTick()) {
             mInFlightBatch           = batch;
@@ -799,10 +854,11 @@ void ReplayArchiveDispatch::dispatchTickBatch(
         backend
     );
 
+    supplyTerrain(batch.persistentChunks, backend);
+    mTerrainCoverage.reset();
     dispatchPersistentUpdates(
         batch,
         backend,
-        mUsingPersistentChunks,
         mCompatibilityReport.mode != format::ReplayCompatibilityMode::SameProtocol
     );
 
@@ -810,7 +866,8 @@ void ReplayArchiveDispatch::dispatchTickBatch(
 }
 
 void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt, ports::IReplayBackend& backend) {
-    if (mUsingPersistentChunks && backend.capabilities().supportsPersistentChunks && isNativeChunkPacket(pkt)) {
+    if (mTerrainCoverage && !mTerrainCoverage->empty() && isNativeChunkPacket(pkt)
+        && dispatchCoveredTerrain(pkt, *mTerrainCoverage, backend)) {
         return;
     }
 

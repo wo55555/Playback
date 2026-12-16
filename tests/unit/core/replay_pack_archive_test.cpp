@@ -272,6 +272,31 @@ TEST(ReplayPackArchiveTest, ManifestKeyParsesArrayAndStringVersions) {
     EXPECT_FALSE(packs::manifestKey(badVersionDir).has_value());
 }
 
+constexpr std::string_view kSinglePackIndex =
+    R"({"formatVersion":1,"packs":[{"uuid":"11111111-1111-1111-1111-111111111111","version":"1.0.0","folder":"abcdef012345"}]})";
+
+TEST(ReplayPackArchiveTest, ParsesIndexedFolderAndRejectsMalformedIndex) {
+    auto const index = packs::parseEmbeddedPackIndex(kSinglePackIndex);
+    ASSERT_TRUE(index.has_value());
+    EXPECT_EQ(index->folders.size(), 1u);
+    EXPECT_TRUE(index->folders.contains("abcdef012345"));
+    EXPECT_FALSE(packs::parseEmbeddedPackIndex(R"({"packs":[)").has_value());
+    EXPECT_FALSE(packs::parseEmbeddedPackIndex(R"({"packs":{}})").has_value());
+}
+
+TEST(ReplayPackArchiveTest, ExportThrowsForMissingOrUnreadableIndexedZip) {
+    ScopedTempDir temp("broken_pack");
+    auto const    root = temp.path() / "resource_packs";
+    writeBytes(root / "index.json", kSinglePackIndex);
+    auto* archive = zip_open(packs::toUtf8(temp.path() / "out.zip").c_str(), ZIP_CREATE, nullptr);
+    ASSERT_NE(archive, nullptr);
+    ZipArchiveEntryWriter writer(archive);
+    EXPECT_THROW((void)packs::writeReplayResourcePacks(writer, temp.path()), std::runtime_error);
+    writeBytes(root / "abcdef012345.zip", "not a zip");
+    EXPECT_THROW((void)packs::writeReplayResourcePacks(writer, temp.path()), std::runtime_error);
+    zip_discard(archive);
+}
+
 TEST(ReplayPackArchiveTest, EmbedCompleteWriteMountAndCacheRoundTrip) {
     ScopedTempDir temp("round_trip");
 

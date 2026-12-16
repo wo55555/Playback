@@ -6,6 +6,7 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/recording/GameRuntimeRecordingBackend.h"
+#include "playback/core/recording/MemorySoundRecorder.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/recording/ReplayArchiveExporter.h"
 #include "playback/platform/io/LibzipArchive.h"
@@ -1231,6 +1232,63 @@ TEST(RecordingEngineTest, InFlightInboundObserverBlocksDetachAndDestruction) {
 TEST(RecordingEngineTest, InFlightLocalViewObserverBlocksDetachAndDestruction) {
     checkObserverDrain(ObserverSource::LocalView, false);
     checkObserverDrain(ObserverSource::LocalView, true);
+}
+
+TEST(RecordingEngineTest, RestartRejectsInFlightViewAndStaleSoundCommit) {
+    RecordingTestWorld  world;
+    ObserverTestBackend backend;
+    RecordingEngine     engine(backend, world.temp.child("replays"));
+    engine.attachPacketObserver();
+    std::string err;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    engine.onGameTick(1, 0);
+    auto const first = engine.activeSessionIdentity().sessionId;
+    auto const sound = backend.callbacks.onMemorySound;
+    ASSERT_TRUE(sound && backend.callbacks.onLocalViewFrame);
+    sound("first", "RIFF", 4, true, 1.f, 16.f, 1.f, 1.f, false, false);
+
+    // Restart between callback admission and commit. Prime the new tick before returning the old rotation.
+    bool restarted = false;
+    backend.onView = [&] {
+        if (std::exchange(restarted, true)) return;
+        ASSERT_TRUE(engine.stopAndSave(nullptr, &err)) << err;
+        ASSERT_TRUE(engine.startRecording(&err)) << err;
+        backend.livePose.yaw = 0.f;
+        engine.onGameTick(1, 0);
+        backend.livePose.yaw = 90.f;
+    };
+    backend.callbacks.onLocalViewFrame(0.5f);
+    backend.onView = {};
+    ASSERT_TRUE(restarted);
+    auto const second = engine.activeSessionIdentity().sessionId;
+    ASSERT_NE(first, second);
+    backend.livePose.yaw = 0.f;
+
+    // Exercise the post-hash guard directly, including dedup history for identical audio bytes.
+    core::recording::MemorySoundRecorder recorder;
+    auto                                 commit = [&](uint64_t session, std::string_view name) {
+        recorder.record(name, "RIFF", 4, true, 1.f, 16.f, 1.f, 1.f, false, false, [&] {
+            return engine.activeSessionIdentity().sessionId == session;
+        });
+    };
+    commit(first, "stale");
+    EXPECT_TRUE(recorder.takePending().empty());
+    commit(second, "fresh");
+    auto const pending = recorder.takePending();
+    ASSERT_EQ(pending.size(), 1u);
+    EXPECT_EQ(pending.front().soundName, "fresh");
+    EXPECT_EQ(pending.front().blob, "RIFF");
+
+    engine.onGameTick(1, 1);
+    std::vector<RecordedChunk> chunks;
+    ASSERT_TRUE(saveAndReadChunks(engine, world.zip.get(), chunks, err)) << err;
+    ASSERT_FALSE(chunks.empty());
+    for (auto const& chunk : chunks) {
+        for (auto const& tick : chunk.ticks) {
+            EXPECT_TRUE(tick.memorySounds.empty());
+            EXPECT_TRUE(tick.localViewSamples.empty());
+        }
+    }
 }
 
 TEST(RecordingEngineTest, StaleObserversStayClosedAcrossReattachAndDestruction) {

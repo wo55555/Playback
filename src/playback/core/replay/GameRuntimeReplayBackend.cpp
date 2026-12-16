@@ -7,6 +7,7 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
+#include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayStartGameEnvironment.h"
@@ -881,26 +882,35 @@ void GameRuntimeReplayBackend::applyPersistentChunk(std::string_view payload) {
     }
     col->dimensionId   = *dimension;
     auto const packets = ports::packetCodec().encodePersistentChunkPackets(*col);
-    if (packets.levelChunkPayload.empty()) {
+    if (packets.levelChunkPayload.empty() || (!col->subChunks.empty() && packets.subChunkPayload.empty())) {
         mPersistentDrops->mDroppedFrames.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    mStreamer.pushExternalPacket(
+    auto const levelTicket = mStreamer.pushExternalPacket(
         protocol::PacketIds::FullChunkData,
         packets.levelChunkPayload,
         /*isConfiguration=*/false,
         /*isLocalPlayer=*/false,
         mBulkSeekMode
     );
+    if (!levelTicket) {
+        mPersistentDrops->mDroppedFrames.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     if (!packets.subChunkPayload.empty()) {
-        mStreamer.pushExternalPacket(
+        auto const subTicket = mStreamer.pushExternalPacket(
             protocol::PacketIds::SubChunkPacket,
             packets.subChunkPayload,
             /*isConfiguration=*/false,
             /*isLocalPlayer=*/false,
             mBulkSeekMode
         );
+        if (!subTicket) {
+            mPersistentDrops->mDroppedFrames.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
     }
+    acknowledgePersistentColumn(*this, *dimension, col->chunkX, col->chunkZ, !packets.subChunkPayload.empty());
 }
 
 void GameRuntimeReplayBackend::applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch) {

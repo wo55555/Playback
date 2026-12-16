@@ -1,13 +1,14 @@
 #include "playback/core/replay/ReplayEngine.h"
 
-#include "nlohmann/json.hpp"
 #include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PlaybackArchiveReader.h"
+#include "playback/core/io/ReplayPackArchive.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
+#include "playback/core/replay/LegacyReplayLoader.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/util/PathUtf8.h"
@@ -123,28 +124,31 @@ struct SpawnAndCameraSeed {
         || (sawStack && recordedPacketDeclaresServerPacks(protocol::PacketIds::ResourcePackStack, latestStack));
 }
 
-// CerealOnly snapshots may omit the manual pack list even when the archive contains packs.
-[[nodiscard]] bool archiveHasEmbeddedResourcePacks(std::filesystem::path const& filePath) {
-    auto const entry =
-        ports::zipArchive().readEntry(filePath, "resource_packs/index.json", 4ULL * 1024ULL * 1024ULL, nullptr);
-    if (!entry) {
-        return false;
-    }
-    try {
-        auto const index   = nlohmann::json::parse(*entry);
-        auto const folders = index.find("folders");
-        return folders != index.end() && folders->is_array() && !folders->empty();
-    } catch (nlohmann::json::exception const&) {
-        return false;
-    }
-}
-
-[[nodiscard]] ports::ReplayArchiveContext readArchiveContext(
+[[nodiscard]] std::optional<ports::ReplayArchiveContext> readArchiveContext(
     ReplayArchiveDispatch&       dispatch,
     std::filesystem::path const& filePath,
-    bool&                        hasServerPacks,
     ReplayWorldSpec*             spec = nullptr
 ) {
+    // CerealOnly snapshots may omit the manual list. Always validate a present index,
+    // even if the snapshot already declares packs.
+    auto const entry = ports::zipArchive().readEntryDetailed(filePath, "resource_packs/index.json", 4u * 1024u * 1024u);
+    bool       hasEmbeddedPacks = false;
+    if (entry.status == ports::ZipEntryReadStatus::Ok) {
+        auto const index = io::packs::parseEmbeddedPackIndex(entry.data);
+        if (!index) {
+            ports::logWarn("ReplayEngine: malformed resource_packs/index.json in {}", util::pathToUtf8(filePath));
+            return std::nullopt;
+        }
+        hasEmbeddedPacks = !index->folders.empty();
+    } else if (entry.status != ports::ZipEntryReadStatus::NotFound) {
+        ports::logWarn(
+            "ReplayEngine: cannot read resource_packs/index.json in {}: {}",
+            util::pathToUtf8(filePath),
+            entry.status == ports::ZipEntryReadStatus::TooLarge ? "index too large" : entry.error
+        );
+        return std::nullopt;
+    }
+
     ports::ReplayArchiveContext context{};
     context.filePath              = filePath;
     context.meta                  = dispatch.meta();
@@ -163,8 +167,7 @@ struct SpawnAndCameraSeed {
             if (packet.isConfiguration) context.initialConfigPackets.push_back({packet.packetId, packet.payload});
         }
     }
-    hasServerPacks = snapshotDeclaresServerResourcePacks(packets) || archiveHasEmbeddedResourcePacks(filePath);
-    context.hasServerResourcePacks = hasServerPacks;
+    context.hasServerResourcePacks = hasEmbeddedPacks || snapshotDeclaresServerResourcePacks(packets);
     context.compatibilityReport    = dispatch.compatibilityReport();
     return context;
 }
@@ -526,12 +529,13 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
 
     bool hasServerPacks = false;
     if (archiveOpened) {
-        auto const archiveCtx = readArchiveContext(*staged, filePath, hasServerPacks, &spec);
-        if (!mBackend.onArchiveOpened(archiveCtx, &archiveErr)) return false;
+        auto const archiveCtx = readArchiveContext(*staged, filePath, &spec);
+        if (!archiveCtx || !mBackend.onArchiveOpened(*archiveCtx, &archiveErr)) return false;
+        hasServerPacks = archiveCtx->hasServerResourcePacks;
     }
 
     if (!archiveOpened) {
-        if (!legacyLoader) {
+        if (!legacyLoader || !isLegacyReplayArchive(filePath)) {
             ports::logWarn(
                 "ReplayEngine: failed to open archive {}: {}",
                 util::pathToUtf8(filePath),
@@ -756,13 +760,14 @@ bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
             return false;
         }
 
-        int const  totalTicks     = std::max(1, staged->schedule().totalTicks());
-        int const  clampedTick    = std::clamp(restoreTick, 0, std::max(0, totalTicks));
-        bool       hasServerPacks = false;
-        auto const archiveCtx     = readArchiveContext(*staged, targetPath, hasServerPacks);
+        int const  totalTicks  = std::max(1, staged->schedule().totalTicks());
+        int const  clampedTick = std::clamp(restoreTick, 0, std::max(0, totalTicks));
+        auto const archiveCtx  = readArchiveContext(*staged, targetPath);
+        if (!archiveCtx) return false;
+        bool const hasServerPacks = archiveCtx->hasServerResourcePacks;
         bool const disablePacks   = ports::platformHost().config().replay.disableServerResourcePacks;
         auto const packPath       = hasServerPacks && !disablePacks ? targetPath : std::filesystem::path{};
-        if (!mBackend.onArchiveOpened(archiveCtx, &openErr)
+        if (!mBackend.onArchiveOpened(*archiveCtx, &openErr)
             || !mBackend.reloadReplayResourcePacks(packPath, &openErr)) {
             return false;
         }
@@ -831,7 +836,7 @@ bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
         return true;
     }
 
-    if (!legacyLoader) {
+    if (!legacyLoader || !isLegacyReplayArchive(targetPath)) {
         return false;
     }
 
