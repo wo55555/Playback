@@ -286,22 +286,96 @@ TEST(ExportCoordinatorTest, PauseAndResumeOnlyFlipState) {
     EXPECT_EQ(harness.calls.size(), callsBeforePause);
 }
 
+bool finishAllFrames(ExportCoordinator& coordinator) {
+    if (!coordinator.start(makeSettings(), makeProject())) return false;
+    auto const plan = coordinator.plan();
+    if (!plan) return false;
+    for (uint64_t index = 0; index < plan->frameCount; ++index) {
+        auto frame = frameForPlan(*plan, index);
+        if (coordinator.trySubmit(frame) != FrameWriterSubmitResult::Accepted) return false;
+    }
+    return coordinator.finish();
+}
+
 TEST(ExportCoordinatorTest, FinishRequestsWriterFinalization) {
     CoordinatorHarness harness;
     ExportCoordinator  coordinator(harness.ports());
-    auto const         settings = makeSettings();
-    auto const         project  = makeProject();
-    EXPECT_TRUE(coordinator.start(settings, project));
-
-    auto const plan = coordinator.plan();
-    for (uint64_t index = 0; index < plan->frameCount; ++index) {
-        auto frame = frameForPlan(*plan, index);
-        EXPECT_EQ(coordinator.trySubmit(frame), FrameWriterSubmitResult::Accepted);
-    }
-
-    EXPECT_TRUE(coordinator.finish());
+    ASSERT_TRUE(finishAllFrames(coordinator));
     EXPECT_EQ(countCalls(harness.calls, WriterCall::Kind::RequestFinish), 1);
     EXPECT_EQ(coordinator.status().state, ExportState::Completed);
+}
+
+TEST(ExportCoordinatorTest, StandaloneCompletionNeedsNoAcknowledgement) {
+    CoordinatorHarness harness;
+    ExportCoordinator  coordinator(harness.ports());
+    ASSERT_TRUE(finishAllFrames(coordinator));
+    EXPECT_FALSE(coordinator.isWriterReadyForCompletionAck());
+    auto const receipt = coordinator.status();
+    EXPECT_EQ(receipt.state, ExportState::Completed);
+    EXPECT_FALSE(coordinator.acknowledgeCompletion(1234u));
+    EXPECT_EQ(coordinator.status().outputBytes, receipt.outputBytes);
+}
+
+TEST(ExportCoordinatorTest, DeferredCompletionCommitsFinalBytesExactlyOnce) {
+    CoordinatorHarness harness;
+    ExportCoordinator  coordinator(harness.ports());
+    coordinator.setDeferCompletionAck(true);
+    ASSERT_TRUE(finishAllFrames(coordinator));
+    EXPECT_EQ(harness.writerStatus.state, FrameWriterState::Completed);
+    EXPECT_EQ(coordinator.status().state, ExportState::Finalizing);
+    EXPECT_TRUE(coordinator.isWriterReadyForCompletionAck());
+    auto const pending = coordinator.status();
+    EXPECT_EQ(pending.state, ExportState::Finalizing);
+
+    auto const finalBytes = pending.outputBytes + 4096u;
+    ASSERT_TRUE(coordinator.acknowledgeCompletion(finalBytes));
+    auto const receipt = coordinator.status();
+    EXPECT_EQ(receipt.state, ExportState::Completed);
+    EXPECT_EQ(receipt.outputBytes, finalBytes);
+    EXPECT_EQ(receipt.outputPath, pending.outputPath);
+    EXPECT_FALSE(coordinator.isWriterReadyForCompletionAck());
+    EXPECT_FALSE(coordinator.acknowledgeCompletion(finalBytes + 1));
+    EXPECT_EQ(coordinator.status().outputBytes, finalBytes);
+    EXPECT_EQ(coordinator.status().state, ExportState::Completed);
+}
+
+TEST(ExportCoordinatorTest, FailureWhileAwaitingAckFaultsImmediately) {
+    CoordinatorHarness harness;
+    ExportCoordinator  coordinator(harness.ports());
+    coordinator.setDeferCompletionAck(true);
+    ASSERT_TRUE(finishAllFrames(coordinator));
+    ASSERT_TRUE(coordinator.isWriterReadyForCompletionAck());
+    EXPECT_EQ(coordinator.status().state, ExportState::Finalizing);
+
+    coordinator.fail(ExportError::CaptureFailed, "audio capture failed");
+    auto const failed = coordinator.status();
+    EXPECT_EQ(failed.state, ExportState::Faulted);
+    EXPECT_EQ(failed.error, ExportError::CaptureFailed);
+    EXPECT_EQ(failed.message, "audio capture failed");
+    EXPECT_FALSE(coordinator.isWriterReadyForCompletionAck());
+    EXPECT_FALSE(coordinator.acknowledgeCompletion(1234u));
+    EXPECT_EQ(coordinator.status().state, ExportState::Faulted);
+}
+
+TEST(ExportCoordinatorTest, CancellationOverridesWriterCompletionBeforeAndAfterPolling) {
+    for (bool pollFirst : {false, true}) {
+        CoordinatorHarness harness;
+        ExportCoordinator  coordinator(harness.ports());
+        coordinator.setDeferCompletionAck(true);
+        ASSERT_TRUE(finishAllFrames(coordinator));
+        EXPECT_EQ(harness.writerStatus.state, FrameWriterState::Completed);
+        if (pollFirst) {
+            EXPECT_EQ(coordinator.status().state, ExportState::Finalizing);
+            ASSERT_TRUE(coordinator.isWriterReadyForCompletionAck());
+        }
+
+        coordinator.cancel();
+        EXPECT_EQ(coordinator.status().state, ExportState::Cancelled);
+        EXPECT_EQ(coordinator.status().error, ExportError::Cancelled);
+        EXPECT_FALSE(coordinator.isWriterReadyForCompletionAck());
+        EXPECT_FALSE(coordinator.acknowledgeCompletion(1234u));
+        EXPECT_EQ(coordinator.status().state, ExportState::Cancelled);
+    }
 }
 
 TEST(ExportCoordinatorTest, CancelCancelsWriterAndResets) {

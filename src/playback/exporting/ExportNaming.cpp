@@ -3,6 +3,9 @@
 #include "playback/exporting/EncoderCatalog.h"
 
 #include <array>
+#include <atomic>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <system_error>
 
@@ -145,6 +148,56 @@ std::string uniqueOutputName(std::filesystem::path const& dir, std::string_view 
         if (!taken(candidate, ec)) return ec ? base : candidate;
     }
     return withSuffix(base, 10'000);
+}
+
+std::optional<std::filesystem::path> reserveUniqueScratchPath(
+    std::filesystem::path const& targetPath,
+    std::string_view             suffixTag,
+    std::string_view             extension,
+    std::string*                 error
+) {
+    if (error) error->clear();
+    auto fail = [&](int code) -> std::optional<std::filesystem::path> {
+        if (error) *error = "Cannot reserve scratch file: " + std::error_code(code, std::generic_category()).message();
+        return std::nullopt;
+    };
+    for (auto part : {suffixTag, extension}) {
+        for (char c : part) {
+            if (isForbidden(static_cast<unsigned char>(c))) return fail(EINVAL);
+        }
+    }
+    if (targetPath.native().find(std::filesystem::path::value_type{}) != std::filesystem::path::string_type::npos) {
+        return fail(EINVAL);
+    }
+
+    static std::atomic<std::uint64_t> sequence{0};
+    auto const                        token  = std::chrono::steady_clock::now().time_since_epoch().count();
+    auto const                        prefix = "." + std::string(suffixTag) + "." + std::to_string(token) + "-";
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        auto const id         = sequence.fetch_add(1, std::memory_order_relaxed);
+        auto       candidate  = targetPath.parent_path() / targetPath.stem();
+        candidate            += utf8Path(prefix + std::to_string(id) + std::string(extension));
+        // Use the native path so a Unicode directory never goes through a lossy narrow conversion.
+#if defined(_MSC_VER)
+        std::FILE* file = nullptr;
+        int const  code = _wfopen_s(&file, candidate.c_str(), L"wbx");
+#else
+        std::FILE* file = std::fopen(candidate.c_str(), "wbx");
+        int const  code = errno;
+#endif
+        if (!file) {
+            if (code == EEXIST) continue;
+            return fail(code);
+        }
+        if (std::fclose(file) != 0) {
+            int const       closeError = errno;
+            std::error_code ignored;
+            std::filesystem::remove(candidate, ignored);
+            return fail(closeError);
+        }
+        return candidate;
+    }
+    return fail(EEXIST);
 }
 
 std::string audioCaptureFileName(ExportSettings const& settings) {

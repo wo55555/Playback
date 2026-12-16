@@ -1,5 +1,6 @@
 #include "playback/exporting/OfflineRenderClockHooks.h"
 
+#include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/editor/ReplayUI.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/exporting/ExportActivity.h"
@@ -224,18 +225,18 @@ LL_TYPE_INSTANCE_HOOK(
             keyframe::ScopedCameraTimelineRenderContext cameraContext(sample->cameraContext);
             // A first-person keyframe renders from inside the subject, so its model hides for exactly these frames.
             // A third-person keyframe keeps the model, like vanilla F5.
-            auto const mode        = sample->cameraContext && sample->cameraContext->sample
-                                       ? sample->cameraContext->sample->mode
-                                       : state::editing::model::CameraKeyframeMode::Interpolated;
-            bool const firstPerson = mode == state::editing::model::CameraKeyframeMode::FirstPerson;
-            visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Export, firstPerson);
-            visuals::setReplaySubjectThirdPerson(mode == state::editing::model::CameraKeyframeMode::ThirdPerson);
+            auto const mode   = sample->cameraContext && sample->cameraContext->sample
+                                  ? sample->cameraContext->sample->mode
+                                  : state::editing::model::CameraKeyframeMode::Interpolated;
+            auto const policy = core::replay::evaluateCameraModeSubjectPolicy(mode);
+            visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Export, policy.hideSubject);
+            visuals::setReplaySubjectThirdPerson(policy.thirdPerson);
             auto* bridge  = replay::tryActiveReplayHookBridge();
             auto* session = replay::tryActiveReplaySession();
             if (bridge) bridge->syncFollowedPlayerHud();
             if (session) session->publishCompatSnapshot();
             // The hand and sleep-vignette hooks read the view weight sampled for the frame being drawn.
-            if (firstPerson) (void)visuals::sampleReplaySubjectViewWeight(sample->sample.clientTime);
+            if (policy.hideSubject) (void)visuals::sampleReplaySubjectViewWeight(sample->sample.clientTime);
             auto pose   = bridge ? bridge->createReplayEntityRenderScope(sample->sample.clientTime) : nullptr;
             poseApplied = pose != nullptr;
 
@@ -291,9 +292,21 @@ struct OfflineReplayTickGrantHook
     }
 };
 
+template <typename T>
+constexpr bool kUsesTickGrantHook =
+    profiles::kActiveProfile.quirks.useRenderClockAdvanceTimeHook && Has2ArgTimerAdvanceTime<T>;
+
+template <typename T = ::Timer>
+bool canResolveTimerAdvanceTime() {
+    if constexpr (kUsesTickGrantHook<T>) {
+        return ll::memory::resolveIdentifier(OfflineReplayTickGrantHook<T>::identifier()) != nullptr;
+    }
+    return true;
+}
+
 template <typename T = ::Timer>
 bool hookTimerAdvanceTime(bool enable) {
-    if constexpr (profiles::kActiveProfile.quirks.useRenderClockAdvanceTimeHook && Has2ArgTimerAdvanceTime<T>) {
+    if constexpr (kUsesTickGrantHook<T>) {
         return enable ? OfflineReplayTickGrantHook<T>::hook() == 0 : OfflineReplayTickGrantHook<T>::unhook();
     } else {
         (void)enable;
@@ -330,9 +343,6 @@ bool hookOfflineRenderClock(bool enable) {
     };
     static HookState state;
 
-    constexpr bool kUsesTickGrantHook =
-        profiles::kActiveProfile.quirks.useRenderClockAdvanceTimeHook && Has2ArgTimerAdvanceTime<::Timer>;
-
     auto removeAll = [&] {
         gHookInstalled.store(false, std::memory_order_release);
         endOfflineRenderTime();
@@ -352,10 +362,10 @@ bool hookOfflineRenderClock(bool enable) {
         if (gHookInstalled.load(std::memory_order_acquire)) return true;
         if (!state.clock) state.clock = OfflineRenderClockUpdateGraphicsHook::hook() == 0;
         if (!state.gameFrame) state.gameFrame = OfflineRenderGameFrameHook::hook() == 0;
-        if constexpr (kUsesTickGrantHook) {
+        if constexpr (kUsesTickGrantHook<::Timer>) {
             if (!state.tickGrant) state.tickGrant = hookTimerAdvanceTime(true);
         }
-        bool const tickGrantReady = !kUsesTickGrantHook || state.tickGrant;
+        bool const tickGrantReady = !kUsesTickGrantHook<::Timer> || state.tickGrant;
         bool const ready          = state.clock && state.gameFrame && tickGrantReady;
         gHookInstalled.store(ready, std::memory_order_release);
         if (ready) {
@@ -387,6 +397,12 @@ bool hookOfflineRenderClock(bool enable) {
 }
 
 bool isOfflineRenderClockInstalled() { return gHookInstalled.load(std::memory_order_acquire); }
+
+bool isOfflineRenderClockAvailable() {
+    if (isOfflineRenderClockInstalled()) return true;
+    return ll::memory::resolveIdentifier(&MinecraftGame::updateGraphics)
+        && ll::memory::resolveIdentifier(&GameRenderer::renderCurrentFrame) && canResolveTimerAdvanceTime();
+}
 
 void grantPendingOfflineReplayTick() {
     if constexpr (profiles::kActiveProfile.quirks.useRenderClockAdvanceTimeHook) {

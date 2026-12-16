@@ -1,7 +1,8 @@
-﻿#pragma once
+#pragma once
 
 #include "IFrameWriter.h"
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -33,6 +34,12 @@ public:
     [[nodiscard]] bool                    finish(); // Requests asynchronous finalization.
     void                                  fail(ExportError error, std::string message);
     void                                  cancel();
+
+    // Defer publication until post-processing has produced the final output. Persists across jobs.
+    void               setDeferCompletionAck(bool defer) noexcept;
+    [[nodiscard]] bool isWriterReadyForCompletionAck() const noexcept;
+    bool               acknowledgeCompletion(std::optional<std::uint64_t> finalBytesWritten = std::nullopt);
+
     // Only flips the state; the driver stops starting frames and the writer simply waits for more input.
     [[nodiscard]] bool pause();
     [[nodiscard]] bool resume();

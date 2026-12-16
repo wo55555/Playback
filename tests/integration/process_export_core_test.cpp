@@ -345,20 +345,26 @@ TEST(ProcessExportCoreTest, ExportAudioMuxerInvokesRunnerAndReplacesVideo) {
     ScopedFakePlatformHost hostGuard(host);
     ScopedCoreTeardown     teardown;
 
-    auto const corruptVideo   = tempDir.child("corrupt.mp4");
-    auto const corruptMuxTemp = tempDir.child("corrupt.mux.mp4");
-    auto const corruptWav     = tempDir.child("corrupt.wav");
+    auto const directoryEntries = [&] {
+        std::set<std::filesystem::path> entries;
+        for (auto const& entry : std::filesystem::directory_iterator(tempDir.path())) {
+            entries.insert(entry.path());
+        }
+        return entries;
+    };
+    auto const corruptVideo = tempDir.child("corrupt.mp4");
+    auto const corruptWav   = tempDir.child("corrupt.wav");
     writeTextFile(corruptVideo, "silent-video-content");
     writeTextFile(corruptWav, "sidecar-wav-content");
+    auto const beforeFailure = directoryEntries();
 
     EXPECT_FALSE(muxAudioIntoVideo(corruptVideo, corruptWav, ExportContainer::Mp4, AudioCodec::Aac, 192u));
     EXPECT_EQ(readTextFile(corruptVideo), "silent-video-content");
     EXPECT_TRUE(std::filesystem::is_regular_file(corruptWav));
     EXPECT_EQ(readTextFile(corruptWav), "sidecar-wav-content");
-    EXPECT_FALSE(std::filesystem::exists(corruptMuxTemp));
+    EXPECT_EQ(directoryEntries(), beforeFailure);
 
     auto const videoPath  = tempDir.child("clip.mp4");
-    auto const muxTemp    = tempDir.child("clip.mux.mp4");
     auto const sidecarWav = tempDir.child("clip.wav");
     writeSilentMp4Frames(tempDir.path(), videoPath, 64u, 64u, 4u);
 
@@ -370,10 +376,11 @@ TEST(ProcessExportCoreTest, ExportAudioMuxerInvokesRunnerAndReplacesVideo) {
         wav.finalize();
     }
 
+    auto const beforeSuccess = directoryEntries();
     ASSERT_TRUE(muxAudioIntoVideo(videoPath, sidecarWav, ExportContainer::Mp4, AudioCodec::Aac, 192u));
     EXPECT_TRUE(std::filesystem::is_regular_file(videoPath));
-    EXPECT_FALSE(std::filesystem::exists(sidecarWav));
-    EXPECT_FALSE(std::filesystem::exists(muxTemp));
+    EXPECT_TRUE(std::filesystem::is_regular_file(sidecarWav));
+    EXPECT_EQ(directoryEntries(), beforeSuccess);
 
     auto const summary = inspectDemuxFile(videoPath);
     EXPECT_EQ(summary.videoStreams, 1);

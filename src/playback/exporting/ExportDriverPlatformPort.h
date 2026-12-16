@@ -40,6 +40,7 @@ struct ExportDriverPlatformPort {
 
     std::function<bool(bool)> hookOfflineRenderClock;
     std::function<bool()>     isOfflineRenderClockInstalled;
+    std::function<bool()>     isOfflineRenderClockAvailable; // Installed or installable, without changing state.
     std::function<void(bool)> setExportThrottlingDisabled;
 
     std::function<runtime::OfflineReplayTickPacing()> takeOfflineReplayTickPacing;

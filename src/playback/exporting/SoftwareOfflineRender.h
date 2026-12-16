@@ -48,6 +48,7 @@ struct SoftwareOfflineRenderSources {
     // NativeRequired needs an installed clock and delegates clock changes to the native hook.
     std::function<bool(bool)>                                hookOfflineRenderClock;
     std::function<bool()>                                    isOfflineRenderClockInstalled;
+    std::function<bool()>                                    isOfflineRenderClockAvailable;
     std::function<void()>                                    beginRenderTime;
     std::function<void(OfflineRenderClockKind, float, bool)> advanceRenderTime;
     std::function<void()>                                    finishRenderTime;

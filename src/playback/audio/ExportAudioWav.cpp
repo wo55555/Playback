@@ -25,18 +25,27 @@ struct WavHeader {
 #pragma pack(pop)
 
 static_assert(sizeof(WavHeader) == 44, "WAV header must be 44 bytes");
+constexpr uint64_t MaxDataBytes = uint64_t{UINT32_MAX} - 36;
 
 } // namespace
 
-WavWriter::~WavWriter() { finalize(); }
+WavWriter::~WavWriter() { (void)finalize(); }
 
 bool WavWriter::open(std::filesystem::path const& path, uint16_t channels) {
-    finalize();
-    mChannels = channels <= 1 ? uint16_t{1} : MaxChannels;
+    if (mFile.is_open() && !finalize()) return false;
+    mFile.clear();
+    mFailed            = false;
+    mFinalized         = false;
+    mSamplesPerChannel = 0;
+    mDataBytes         = 0;
+    mChannels          = channels <= 1 ? uint16_t{1} : MaxChannels;
     std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    mFile.open(path, std::ios::binary | std::ios::trunc);
-    if (!mFile.is_open()) return false;
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
+    if (!ec) mFile.open(path, std::ios::binary | std::ios::trunc);
+    if (!mFile.is_open() || !mFile.good()) {
+        mFailed = true;
+        return false;
+    }
 
     WavHeader header{};
     std::memcpy(header.riff, "RIFF", 4);
@@ -51,44 +60,62 @@ bool WavWriter::open(std::filesystem::path const& path, uint16_t channels) {
     header.bitsPerSample = BitsPerSample;
     std::memcpy(header.data, "data", 4);
     // riffSize/dataSize are backfilled in finalize().
-    mFile.write(reinterpret_cast<char const*>(&header), sizeof(header));
-
-    mSamplesPerChannel = 0;
-    mDataBytes         = 0;
-    mFinalized         = false;
-    return mFile.good();
+    if (!mFile.write(reinterpret_cast<char const*>(&header), sizeof(header))) mFailed = true;
+    return !mFailed;
 }
 
-void WavWriter::append(float const* data, size_t count) {
-    if (!mFile.is_open() || mFinalized || !data || count == 0) return;
-    size_t const bytes = count * sizeof(float);
-    mFile.write(reinterpret_cast<char const*>(data), static_cast<std::streamsize>(bytes));
+bool WavWriter::append(float const* data, size_t count) {
+    if (mFinalized || mFailed) return false;
+    if (!mFile.is_open() || (!data && count) || count % mChannels != 0
+        || count > (MaxDataBytes - mDataBytes) / sizeof(float)) {
+        mFailed = true;
+        return false;
+    }
+    if (!count) return true;
+    uint64_t const bytes = static_cast<uint64_t>(count) * sizeof(float);
+    if (!mFile.write(reinterpret_cast<char const*>(data), static_cast<std::streamsize>(bytes))) {
+        mFailed = true;
+        return false;
+    }
     mDataBytes         += static_cast<uint32_t>(bytes);
     mSamplesPerChannel += count / mChannels;
+    return true;
 }
 
-void WavWriter::padTo(uint64_t totalSamplesPerChannel) {
-    if (!mFile.is_open() || mFinalized) return;
-    if (totalSamplesPerChannel <= mSamplesPerChannel) return;
-    uint64_t const         missing                   = totalSamplesPerChannel - mSamplesPerChannel;
-    static constexpr float zeros[1024 * MaxChannels] = {};
-    uint64_t               remaining                 = missing;
-    while (remaining > 0) {
-        uint64_t const chunkFrames = remaining > 1024 ? 1024 : remaining;
-        append(zeros, static_cast<size_t>(chunkFrames * mChannels));
-        remaining -= chunkFrames;
+bool WavWriter::padTo(uint64_t totalSamplesPerChannel) {
+    if (mFinalized || mFailed) return false;
+    if (!mFile.is_open() || totalSamplesPerChannel > MaxDataBytes / sizeof(float) / mChannels) {
+        mFailed = true;
+        return false;
     }
+    static constexpr float zeros[1024 * MaxChannels] = {};
+    while (totalSamplesPerChannel > mSamplesPerChannel) {
+        uint64_t const remaining   = totalSamplesPerChannel - mSamplesPerChannel;
+        uint64_t const chunkFrames = remaining > 1024 ? 1024 : remaining;
+        if (!append(zeros, static_cast<size_t>(chunkFrames * mChannels))) return false;
+    }
+    return true;
 }
 
-void WavWriter::finalize() {
-    if (!mFile.is_open() || mFinalized) return;
-    mFinalized              = true;
-    uint32_t const riffSize = 36 + mDataBytes;
-    mFile.seekp(4, std::ios::beg);
-    mFile.write(reinterpret_cast<char const*>(&riffSize), sizeof(riffSize));
-    mFile.seekp(40, std::ios::beg);
-    mFile.write(reinterpret_cast<char const*>(&mDataBytes), sizeof(mDataBytes));
+bool WavWriter::finalize() {
+    if (mFinalized) return !mFailed;
+    mFinalized = true;
+    if (!mFile.is_open()) {
+        mFailed = true;
+        return false;
+    }
+    if (!mFailed) {
+        uint32_t const riffSize = 36u + mDataBytes; // append enforces MaxDataBytes before each write.
+        if (!mFile.seekp(4, std::ios::beg) || !mFile.write(reinterpret_cast<char const*>(&riffSize), sizeof(riffSize))
+            || !mFile.seekp(40, std::ios::beg)
+            || !mFile.write(reinterpret_cast<char const*>(&mDataBytes), sizeof(mDataBytes))) {
+            mFailed = true;
+        }
+    }
+    if (!mFile.flush()) mFailed = true;
     mFile.close();
+    if (mFile.fail() || mFile.bad()) mFailed = true;
+    return !mFailed;
 }
 
 } // namespace playback::audio::exportcap

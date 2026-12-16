@@ -158,9 +158,6 @@ void ExportPage::selectPreset(ex::ExportPreset const& preset) {
         copy.encoder    = ex::ExportEncoderBackend::Software;
         copy.quality    = ex::ExportQuality::Lossless;
     }
-    if (!traits.supportsGameAudioCapture) {
-        copy.audio = false;
-    }
     auto changes = ex::selectExportPreset(
         mState,
         copy,

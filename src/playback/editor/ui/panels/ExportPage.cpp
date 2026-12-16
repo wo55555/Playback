@@ -2,6 +2,7 @@
 
 #include "ExportPageLayout.h"
 #include "InspectorCards.h"
+#include "playback/audio/ExternalAudioMixer.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/PropertyControls.h"
@@ -226,7 +227,21 @@ std::string trKey(char const* key) {
     if (!key || *key == '\0') return {};
     std::string full = key;
     if (!full.starts_with("playback.")) full = kExportLangPrefix + full;
-    return playback::i18n::lookup(full);
+    auto text = playback::i18n::lookup(full);
+    if (text != full) return text;
+    // Older language packs may lack the capture-specific readiness messages.
+    bool const zh = playback::i18n::Catalog::instance().activeLocale().starts_with("zh");
+    if (full == "playback.refactorEditor.export.captureUnavailable") {
+        return zh ? "导出时钟或画面采集尚未就绪。" : "The export clock or frame capture is not ready.";
+    }
+    if (full == "playback.refactorEditor.export.gameAudioUnavailable") {
+        return zh ? "无法采集游戏音频。请关闭游戏音频开关后再导出。"
+                  : "Game audio capture is unavailable. Turn off game audio to export.";
+    }
+    if (full == "playback.refactorEditor.export.gameAudioUnavailableShort") {
+        return zh ? "游戏音频不可用" : "Game audio unavailable";
+    }
+    return text;
 }
 
 std::string pathUtf8(std::filesystem::path const& path) {
@@ -513,9 +528,6 @@ void ExportPage::updateReadiness(EditorFrameContext const& ctx) {
     if (!traits.supportsExternalAudio && s.externalAudio) {
         s.externalAudio = false;
     }
-    if (!traits.supportsGameAudioCapture && s.audio) {
-        s.audio = false;
-    }
 
     // Keep the choices in line with the project as it is now.
     auto const  orderedClips = state::editing::ClipOps::collectAllClipsWithCamera(project);
@@ -548,7 +560,7 @@ void ExportPage::updateReadiness(EditorFrameContext const& ctx) {
 
     bool const timelapseTrackActive = keyframe::hasActiveTimelapseTrack(project);
     bool const fixedTimelapseActive = s.timelapse && !timelapseTrackActive;
-    bool const hasExternalTracks    = !project.audioTracks.empty();
+    bool const hasExternalTracks    = audio::external::hasPlayableExternalAudio(project.audioTracks);
 
     // Default file name: world, date and the scene being exported.
     {
@@ -715,7 +727,9 @@ void ExportPage::updateReadiness(EditorFrameContext const& ctx) {
         mCaps,
         hasExternalTracks && traits.supportsExternalAudio,
         softwareSummaryLabel,
-        ex::queryTransparentBackground(base, state.capabilities.supportsSolidSky)
+        ex::queryTransparentBackground(base, state.capabilities.supportsSolidSky),
+        {.exportAvailable           = state.capabilities.videoExport,
+                                     .gameAudioCaptureAvailable = traits.supportsGameAudioCapture}
     );
     if (mReadiness.ready) {
         bool const formatAvailable = s.container == ex::ExportContainer::PngSequence || supportsVideo;
@@ -728,7 +742,7 @@ void ExportPage::updateReadiness(EditorFrameContext const& ctx) {
                                    && s.warmupFrames <= static_cast<uint32_t>(export_page_detail::kMaxWarmupFrames)
                                    && s.extraRenders <= ex::MaxExportExtraRenders);
         char const* problem = nullptr;
-        if (!state.capabilities.videoExport || !formatAvailable) {
+        if (!formatAvailable) {
             problem = "playback.refactorEditor.export.ffmpegUnavailable";
         } else if (!mTimelineValid) {
             problem = "playback.refactorEditor.export.invalidTimeline";

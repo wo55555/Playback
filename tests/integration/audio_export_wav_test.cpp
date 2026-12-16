@@ -1,6 +1,8 @@
 #include "playback/audio/ExportAudioWav.h"
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioMixer.h"
+#include "playback/audio/WavDecode.h"
+#include "playback/exporting/ExportNaming.h"
 #include "playback/exporting/ExportPlanCompiler.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/state/editing/models/Track.h"
@@ -10,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -85,9 +88,10 @@ TEST(AudioExportWavTest, WritesValidFloat32StereoAndMonoWavHeaders) {
         WavWriter writer;
         ASSERT_TRUE(writer.open(stereoPath, 2));
         std::vector<float> const samples = {0.25f, -0.25f, 0.5f, -0.5f};
-        writer.append(samples.data(), samples.size());
-        writer.padTo(5);
-        writer.finalize();
+        ASSERT_TRUE(writer.append(samples.data(), samples.size()));
+        ASSERT_TRUE(writer.padTo(5));
+        ASSERT_TRUE(writer.finalize());
+        EXPECT_TRUE(writer.finalize());
         EXPECT_EQ(writer.channels(), uint16_t{2});
         EXPECT_EQ(writer.samplesPerChannel(), uint64_t{5});
     }
@@ -121,9 +125,9 @@ TEST(AudioExportWavTest, WritesValidFloat32StereoAndMonoWavHeaders) {
         WavWriter writer;
         ASSERT_TRUE(writer.open(monoPath, 1));
         std::vector<float> const samples = {-0.75f, 0.125f};
-        writer.append(samples.data(), samples.size());
-        writer.padTo(4);
-        writer.finalize();
+        ASSERT_TRUE(writer.append(samples.data(), samples.size()));
+        ASSERT_TRUE(writer.padTo(4));
+        ASSERT_TRUE(writer.finalize());
         EXPECT_EQ(writer.channels(), uint16_t{1});
         EXPECT_EQ(writer.samplesPerChannel(), uint64_t{4});
     }
@@ -149,20 +153,31 @@ TEST(AudioExportWavTest, WritesValidFloat32StereoAndMonoWavHeaders) {
     EXPECT_NEAR(readF32Le(monoBytes, 56), 0.0f, 1e-6f);
 }
 
-TEST(AudioExportWavTest, MixesGameAndExternalTracksWithGainAndFades) {
-    ScopedTempDir const tempDir("audio_mix");
-    auto const          gameSidecarPath = tempDir.child("game_sidecar.wav");
-    auto const          outputWavPath   = tempDir.child("mixed_out.wav");
-
-    {
-        WavWriter sidecarWriter;
-        ASSERT_TRUE(sidecarWriter.open(gameSidecarPath, 2));
-        sidecarWriter.padTo(16);
-        sidecarWriter.finalize();
+TEST(AudioExportWavTest, InvalidAppendAndPaddingOverflowKeepFailureAndFrameCount) {
+    ScopedTempDir const tempDir("audio_write_failure");
+    float const         frame[] = {0.25f, -0.25f};
+    for (bool overflow : {false, true}) {
+        WavWriter writer;
+        ASSERT_TRUE(writer.open(tempDir.child(overflow ? "overflow.wav" : "partial_frame.wav"), 2));
+        ASSERT_TRUE(writer.append(frame, 2));
+        if (overflow) {
+            EXPECT_FALSE(writer.padTo(UINT64_MAX));
+        } else {
+            EXPECT_FALSE(writer.append(frame, 1));
+        }
+        EXPECT_TRUE(writer.failed());
+        EXPECT_FALSE(writer.append(frame, 2));
+        EXPECT_FALSE(writer.padTo(2));
+        EXPECT_FALSE(writer.finalize());
+        EXPECT_FALSE(writer.finalize());
+        EXPECT_EQ(writer.samplesPerChannel(), uint64_t{1});
     }
+}
 
+[[nodiscard]] CompiledExportPlan oneSecondPlan() {
     CompiledExportPlan plan;
     plan.settings.frameRate   = {60, 1};
+    plan.settings.audio       = true;
     plan.settings.audioStereo = true;
     plan.frameCount           = 60;
     CompiledExportSegment seg;
@@ -174,6 +189,20 @@ TEST(AudioExportWavTest, MixesGameAndExternalTracksWithGainAndFades) {
     seg.replayStepNumerator  = 1;
     seg.replayDenominator    = 3;
     plan.segments.push_back(seg);
+    return plan;
+}
+
+TEST(AudioExportWavTest, MixesGameAndExternalTracksWithGainAndFades) {
+    ScopedTempDir const tempDir("audio_mix");
+    auto const          gameSidecarPath = tempDir.child("game_sidecar.wav");
+    auto const          outputWavPath   = tempDir.child("mixed_out.wav");
+    auto const          plan            = oneSecondPlan();
+
+    WavWriter sidecarWriter;
+    ASSERT_TRUE(sidecarWriter.open(gameSidecarPath, 2));
+    std::vector<float> const samples(48000 * 2, 0.1f);
+    ASSERT_TRUE(sidecarWriter.append(samples.data(), samples.size()));
+    ASSERT_TRUE(sidecarWriter.finalize());
 
     AudioTrack activeTrack;
     activeTrack.id      = "track-1";
@@ -205,14 +234,12 @@ TEST(AudioExportWavTest, MixesGameAndExternalTracksWithGainAndFades) {
 
     std::vector<AudioTrack> const tracks = {activeTrack, mutedTrack};
 
-    auto const gameAsset  = makeConstantAsset("game", 48000, 0.1f, 0.1f);
     auto const bgmAsset   = makeConstantAsset("virtual://bgm.wav", 48000, 0.4f, -0.4f);
     auto const mutedAsset = makeConstantAsset("virtual://muted.wav", 48000, 0.5f, 0.5f);
 
     auto const loader = [&](std::string const& path) -> std::shared_ptr<DecodedAudioAsset const> {
         if (path == "virtual://bgm.wav") return bgmAsset;
         if (path == "virtual://muted.wav") return mutedAsset;
-        if (path.find("game_sidecar.wav") != std::string::npos) return gameAsset;
         return nullptr;
     };
 
@@ -237,6 +264,119 @@ TEST(AudioExportWavTest, MixesGameAndExternalTracksWithGainAndFades) {
     size_t const tailOffset = 44 + size_t{36000} * 2 * sizeof(float);
     EXPECT_NEAR(readF32Le(mixedBytes, tailOffset), 0.1f, 1e-5f);
     EXPECT_NEAR(readF32Le(mixedBytes, tailOffset + sizeof(float)), 0.1f, 1e-5f);
+}
+
+TEST(AudioExportWavTest, MissingOrTruncatedGameWavFailsWithoutOutput) {
+    ScopedTempDir const tempDir("audio_bad_game");
+    auto const          game   = tempDir.child("game.wav");
+    auto const          output = tempDir.child("mixed.wav");
+    auto const          plan   = oneSecondPlan();
+    std::string         error;
+    EXPECT_FALSE(mixExternalAudioForExportWithLoader(plan, {}, game, output, {}, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_FALSE(std::filesystem::exists(output));
+
+    WavWriter writer;
+    ASSERT_TRUE(writer.open(game, 2));
+    ASSERT_TRUE(writer.padTo(48000));
+    ASSERT_TRUE(writer.finalize());
+    std::filesystem::resize_file(game, 44 + 16 * 2 * sizeof(float));
+    error.clear();
+    EXPECT_FALSE(mixExternalAudioForExportWithLoader(plan, {}, game, output, {}, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_FALSE(std::filesystem::exists(output));
+}
+
+TEST(AudioExportWavTest, CorruptExternalClipFailsOnlyInRangeAndRemovesPartialMix) {
+    ScopedTempDir const tempDir("audio_bad_clip");
+    auto const          output = tempDir.child("mixed.wav");
+    auto                plan   = oneSecondPlan();
+    plan.settings.audio        = false;
+    AudioTrack track;
+    auto&      clip   = track.clips.emplace_back();
+    clip.filePath     = "corrupt.wav";
+    clip.startTick    = 15; // The first blocks have already been written when this clip starts.
+    int        loads  = 0;
+    auto const loader = [&](std::string const&) {
+        ++loads;
+        auto       asset     = std::make_shared<DecodedAudioAsset>();
+        char const corrupt[] = "RIFFxxxxWAVE";
+        auto const result    = audio::external::decodeWavBytes(std::as_bytes(std::span{corrupt}), *asset);
+        EXPECT_EQ(result.status, audio::external::WavDecodeStatus::Failed);
+        asset->state        = AudioLoadState::Failed;
+        asset->errorMessage = result.errorMessage;
+        return asset;
+    };
+    std::string error;
+    EXPECT_FALSE(mixExternalAudioForExportWithLoader(plan, {track}, {}, output, loader, error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_EQ(loads, 1);
+    EXPECT_FALSE(std::filesystem::exists(output));
+
+    clip.startTick = 20; // Exclusive segment end.
+    ASSERT_TRUE(mixExternalAudioForExportWithLoader(plan, {track}, {}, output, loader, error));
+    EXPECT_TRUE(error.empty());
+    EXPECT_EQ(loads, 1);
+    EXPECT_EQ(std::filesystem::file_size(output), uint64_t{44 + 48000 * 2 * sizeof(float)});
+}
+
+TEST(AudioExportWavTest, StreamsNativeFloatGameWavAndKeepsExternalDecodeLimit) {
+    ScopedTempDir const tempDir("audio_stream");
+    auto const          game   = tempDir.child("game.wav");
+    auto const          output = tempDir.child("mixed.wav");
+    auto const          plan   = oneSecondPlan();
+    WavWriter           writer;
+    ASSERT_TRUE(writer.open(game, 2));
+    ASSERT_TRUE(writer.padTo(47999));
+    float const tail[] = {0.75f, -0.5f};
+    ASSERT_TRUE(writer.append(tail, 2));
+    ASSERT_TRUE(writer.finalize());
+
+    // A 1 Hz clip exceeds the decoded frame limit with only a small input buffer.
+    std::vector<float> const longClip(1801, 0.25f);
+    int                      loads  = 0;
+    auto const               loader = [&](std::string const&) {
+        ++loads;
+        auto asset = std::make_shared<DecodedAudioAsset>();
+        auto err   = audio::external::normalizePcmToDecodedAsset(longClip, 1, 1, *asset);
+        EXPECT_TRUE(err.has_value());
+        EXPECT_TRUE(asset->pcmInterleaved.empty());
+        if (err) {
+            asset->state        = AudioLoadState::Failed;
+            asset->errorMessage = *err;
+        }
+        return asset;
+    };
+    std::string error;
+    ASSERT_TRUE(mixExternalAudioForExportWithLoader(plan, {}, game, output, loader, error));
+    EXPECT_EQ(loads, 0);
+    EXPECT_TRUE(readAllBytes(output) == readAllBytes(game));
+
+    AudioTrack track;
+    track.clips.emplace_back().filePath = "over_limit.wav";
+    EXPECT_FALSE(mixExternalAudioForExportWithLoader(plan, {track}, game, tempDir.child("bad.wav"), loader, error));
+    EXPECT_EQ(loads, 1);
+    EXPECT_FALSE(error.empty());
+}
+
+TEST(AudioExportWavTest, ReservesDistinctScratchFilesWithoutReplacingExistingFiles) {
+    ScopedTempDir const tempDir("audio_scratch");
+    auto const          target = tempDir.child("export.mp4");
+    auto const          legacy = tempDir.child("export.mux.mp4");
+    std::ofstream(target, std::ios::binary) << "main";
+    std::ofstream(legacy, std::ios::binary) << "keep";
+    std::string error;
+    auto const  first = exporting::reserveUniqueScratchPath(target, "mux", ".mp4", &error);
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(std::filesystem::is_regular_file(*first));
+    std::ofstream(*first, std::ios::binary) << "busy";
+    auto const second = exporting::reserveUniqueScratchPath(target, "mux", ".mp4", &error);
+    ASSERT_TRUE(second.has_value());
+    EXPECT_NE(*first, *second);
+    EXPECT_TRUE(std::filesystem::is_regular_file(*second));
+    EXPECT_TRUE(hasTag(readAllBytes(*first), 0, "busy"));
+    EXPECT_TRUE(hasTag(readAllBytes(target), 0, "main"));
+    EXPECT_TRUE(hasTag(readAllBytes(legacy), 0, "keep"));
 }
 
 TEST(AudioExportWavTest, FindsNextAvailableExportPathOnCollision) {

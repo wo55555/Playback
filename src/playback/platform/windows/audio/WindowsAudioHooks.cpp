@@ -25,6 +25,7 @@ class SoundSystemFMOD;
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <utility>
 
@@ -59,8 +60,9 @@ Hook gSetOutputDeviceHook;
 Hook gStreamPauseHook;
 Hook gPlaySoundHook;
 
+std::atomic<std::shared_ptr<Policy const>> gPolicy;
+
 fmod::CApi         gApi;
-Policy             gPolicy;
 std::mutex         gSystemMutex;
 FmodSystemSnapshot gSystem;
 void*              gSoundSystem{nullptr};
@@ -81,7 +83,9 @@ int updateDetour(void* system) {
         std::lock_guard lock(gSystemMutex);
         if (gCapturing && system != gSystem.system) gSystem = {system, gSystem.generation + 1};
     }
-    if (gPolicy.shouldGateUpdate && gPolicy.shouldGateUpdate()) return 0; // FMOD_OK; the export ledger drives mixing.
+    auto const policy = gPolicy.load(std::memory_order_acquire);
+    // FMOD_OK; the export ledger drives mixing.
+    if (policy && policy->shouldGateUpdate && policy->shouldGateUpdate()) return 0;
     return reinterpret_cast<OrigUpdateFn>(gUpdateHook.original)(system);
 }
 
@@ -99,7 +103,8 @@ int initDetour(void* system, int maxChannels, unsigned flags, void* extra) {
         // A successful re-init invalidates DSP handles even when FMOD reuses the address.
         gSystem = {system, gSystem.generation + 1};
     }
-    if (gPolicy.onSystemReady) gPolicy.onSystemReady(system);
+    auto const policy = gPolicy.load(std::memory_order_acquire);
+    if (policy && policy->onSystemReady) policy->onSystemReady(system);
     return result;
 }
 
@@ -127,16 +132,21 @@ void updateFloatDetour(void* soundSystem, float dt) {
 }
 
 void enableDetour(void* soundSystem, bool enable) {
-    if (gPolicy.deferEnable && gPolicy.deferEnable(enable)) return;
+    auto const policy = gPolicy.load(std::memory_order_acquire);
+    if (policy && policy->deferEnable && policy->deferEnable(enable)) return;
     reinterpret_cast<OrigEnableFn>(gEnableHook.original)(soundSystem, enable);
 }
 
 void setOutputDeviceDetour(void* soundSystem, void const* deviceId) {
-    if (gPolicy.deferSetOutputDevice && gPolicy.deferSetOutputDevice(deviceId)) return;
+    auto const policy = gPolicy.load(std::memory_order_acquire);
+    if (policy && policy->deferSetOutputDevice && policy->deferSetOutputDevice(deviceId)) return;
     reinterpret_cast<OrigSetOutputDeviceFn>(gSetOutputDeviceHook.original)(soundSystem, deviceId);
 }
 
-bool shouldSkipStreamPauseWait() { return gPolicy.skipStreamPauseWait && gPolicy.skipStreamPauseWait(); }
+bool shouldSkipStreamPauseWait() {
+    auto const policy = gPolicy.load(std::memory_order_acquire);
+    return policy && policy->skipStreamPauseWait && policy->skipStreamPauseWait();
+}
 
 [[maybe_unused]] void streamPauseDirectDetour(void* soundSystem, uint64_t key) {
     if (shouldSkipStreamPauseWait()) return;
@@ -386,7 +396,7 @@ void uninstall() {
         gSystem      = {nullptr, gSystem.generation + 1};
         gSoundSystem = nullptr;
     }
-    gPolicy = {};
+    setPolicy({});
     gGateUpdateFloat.store(false, std::memory_order_relaxed);
     removeHook(gPlaySoundHook, &playSoundDetour);
     uninstallStreamPauseHook();
@@ -397,7 +407,14 @@ void uninstall() {
     removeHook(gUpdateHook, &updateDetour);
 }
 
-void setPolicy(Policy policy) { gPolicy = std::move(policy); }
+void setPolicy(Policy policy) {
+    std::shared_ptr<Policy const> snapshot;
+    if (policy.shouldGateUpdate || policy.onSystemReady || policy.deferEnable || policy.deferSetOutputDevice
+        || policy.skipStreamPauseWait) {
+        snapshot = std::make_shared<Policy const>(std::move(policy));
+    }
+    gPolicy.store(std::move(snapshot), std::memory_order_release);
+}
 
 OrigUpdateFn origUpdateFn() { return reinterpret_cast<OrigUpdateFn>(gUpdateHook.original); }
 

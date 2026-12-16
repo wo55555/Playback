@@ -6,6 +6,7 @@
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayStartGameEnvironment.h"
@@ -211,7 +212,8 @@ void GameRuntimeReplayBackend::syncNativeFollowPresentation(
                 view->syncFollowedPlayerHud(*newId);
                 view->syncFollowedPlayerHotbar(*newId);
             }
-            view->setSubjectHidden(*newId, !thirdPerson);
+            auto const policy = playback::core::replay::evaluateFollowSubjectPolicy(followActive, thirdPerson);
+            view->setSubjectHidden(*newId, policy.hideSubject);
         }
     }
     if (camera) {

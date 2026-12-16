@@ -2,6 +2,7 @@
 
 #include "playback/core/util/PathUtf8.h"
 #include "playback/exporting/EncoderCatalog.h"
+#include "playback/exporting/ExportNaming.h"
 #include "playback/media/AvRaii.h"
 #include "playback/media/AvSupport.h"
 #include "playback/ports/PlatformHost.h"
@@ -76,8 +77,13 @@ pickAudioSampleFormat(AVCodecContext const* encCtx, AVCodec const* encoder, expo
     }
 }
 
-[[nodiscard]] int
-drainAudioPackets(AVCodecContext* encCtx, AVFormatContext* outCtx, AVStream* outAudioStream, AVPacket* outPkt) {
+[[nodiscard]] int drainAudioPackets(
+    AVCodecContext*  encCtx,
+    AVFormatContext* outCtx,
+    AVStream*        outAudioStream,
+    AVPacket*        outPkt,
+    bool&            wroteAudio
+) {
     for (;;) {
         int const recvErr = avcodec_receive_packet(encCtx, outPkt);
         if (recvErr == AVERROR(EAGAIN) || recvErr == AVERROR_EOF) {
@@ -89,11 +95,13 @@ drainAudioPackets(AVCodecContext* encCtx, AVFormatContext* outCtx, AVStream* out
         av_packet_rescale_ts(outPkt, encCtx->time_base, outAudioStream->time_base);
         outPkt->stream_index = outAudioStream->index;
         outPkt->pos          = -1;
+        bool const hasData    = outPkt->size > 0;
         int const writeErr   = av_interleaved_write_frame(outCtx, outPkt);
         av_packet_unref(outPkt);
         if (writeErr < 0) {
             return writeErr;
         }
+        if (hasData) wroteAudio = true;
     }
 }
 
@@ -158,9 +166,9 @@ drainAudioPackets(AVCodecContext* encCtx, AVFormatContext* outCtx, AVStream* out
             }
         }
         int const written = av_audio_fifo_write(fifo, reinterpret_cast<void**>(resampledFrame->data), toWrite);
-        if (written < 0) {
+        if (written != toWrite) {
             av_frame_unref(resampledFrame);
-            return written;
+            return written < 0 ? written : AVERROR_BUG;
         }
         samplesPushedToFifo += written;
     }
@@ -177,7 +185,8 @@ drainAudioPackets(AVCodecContext* encCtx, AVFormatContext* outCtx, AVStream* out
     AVPacket*        outPkt,
     int              readSamples,
     int              frameSamples,
-    int64_t&         nextAudioPts
+    int64_t&         nextAudioPts,
+    bool&            wroteAudio
 ) {
     av_frame_unref(encFrame);
     encFrame->format      = encCtx->sample_fmt;
@@ -218,7 +227,7 @@ drainAudioPackets(AVCodecContext* encCtx, AVFormatContext* outCtx, AVStream* out
     if (err < 0) {
         return err;
     }
-    return drainAudioPackets(encCtx, outCtx, outAudioStream, outPkt);
+    return drainAudioPackets(encCtx, outCtx, outAudioStream, outPkt, wroteAudio);
 }
 
 } // namespace
@@ -250,11 +259,23 @@ bool muxAudioIntoVideo(
         return false;
     }
 
-    auto const stem      = core::util::pathToUtf8(videoPath.stem());
-    auto const extension = core::util::pathToUtf8(videoPath.extension());
-    auto const muxed     = videoPath.parent_path() / core::util::utf8ToPath(stem + ".mux" + extension);
-    auto const muxedUtf8 = core::util::pathToUtf8(muxed);
-    std::filesystem::remove(muxed, ec);
+    std::string error;
+    auto const  muxed = exporting::reserveUniqueScratchPath(videoPath, "mux", videoPath.extension().string(), &error);
+    if (!muxed) {
+        ports::logWarn("Export audio mux: {} (video={})", error, videoPathUtf8);
+        return false;
+    }
+    struct ScratchCleanup {
+        std::filesystem::path const& path;
+        bool                         published = false;
+
+        ~ScratchCleanup() {
+            if (published) return;
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+    } scratch{*muxed};
+    auto const muxedUtf8 = core::util::pathToUtf8(*muxed);
 
     media::AvFormatInputPtr  inVideoCtx;
     media::AvFormatInputPtr  inAudioCtx;
@@ -276,8 +297,6 @@ bool muxAudioIntoVideo(
 
     auto failMsg = [&](std::string_view reason, std::optional<int> errCode = std::nullopt) -> bool {
         closeAll();
-        std::error_code removeEc;
-        std::filesystem::remove(muxed, removeEc);
         std::string detail;
         if (errCode.has_value()) {
             detail = media::avErrorString(*errCode);
@@ -444,11 +463,12 @@ bool muxAudioIntoVideo(
     }
     outAudioStream->time_base = encCtx->time_base;
 
-    if ((outCtx->oformat->flags & AVFMT_NOFILE) == 0) {
-        err = avio_open(&outCtx->pb, muxedUtf8.c_str(), AVIO_FLAG_WRITE);
-        if (err < 0) {
-            return failMsg("failed to open mux output file", err);
-        }
+    if ((outCtx->oformat->flags & AVFMT_NOFILE) != 0) {
+        return failMsg("muxer requires a file-backed output");
+    }
+    err = avio_open(&outCtx->pb, muxedUtf8.c_str(), AVIO_FLAG_WRITE);
+    if (err < 0) {
+        return failMsg("failed to open mux output file", err);
     }
 
     AVDictionary* rawMuxOpts = nullptr;
@@ -466,10 +486,11 @@ bool muxAudioIntoVideo(
     }
 
     media::AvPacketPtr pkt(av_packet_alloc());
+    media::AvPacketPtr encodedPkt(av_packet_alloc());
     media::AvFramePtr  decFrame(av_frame_alloc());
     media::AvFramePtr  resampledFrame(av_frame_alloc());
     media::AvFramePtr  encFrame(av_frame_alloc());
-    if (!pkt || !decFrame || !resampledFrame || !encFrame) {
+    if (!pkt || !encodedPkt || !decFrame || !resampledFrame || !encFrame) {
         return failMsg("failed to allocate packet or frames");
     }
 
@@ -489,7 +510,7 @@ bool muxAudioIntoVideo(
             av_packet_unref(pkt.get());
             continue;
         }
-        ++videoPacketCount;
+        bool const    hasData = pkt->size > 0;
         int64_t const ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
         if (ts != AV_NOPTS_VALUE) {
             if (minVideoTs == AV_NOPTS_VALUE || ts < minVideoTs) {
@@ -509,6 +530,10 @@ bool muxAudioIntoVideo(
         if (err < 0) {
             return failMsg("failed to write video packet", err);
         }
+        if (hasData) ++videoPacketCount;
+    }
+    if (videoPacketCount == 0) {
+        return failMsg("no video packets written");
     }
 
     double videoDurationSec = 0.0;
@@ -563,6 +588,7 @@ bool muxAudioIntoVideo(
 
     int64_t samplesPushedToFifo = 0;
     int64_t nextAudioPts        = 0;
+    bool    wroteAudio          = false;
 
     auto drainReadyFifoChunks = [&]() -> int {
         while (av_audio_fifo_size(fifo.get()) >= encFrameSize) {
@@ -572,10 +598,11 @@ bool muxAudioIntoVideo(
                 outCtx.get(),
                 outAudioStream,
                 encFrame.get(),
-                pkt.get(),
+                encodedPkt.get(),
                 encFrameSize,
                 encFrameSize,
-                nextAudioPts
+                nextAudioPts,
+                wroteAudio
             );
             if (stepErr < 0) {
                 return stepErr;
@@ -584,7 +611,7 @@ bool muxAudioIntoVideo(
         return 0;
     };
 
-    auto drainDecodedAudio = [&]() -> std::optional<std::string> {
+    auto drainDecodedAudio = [&](bool& receivedFrame) -> std::optional<std::string> {
         for (;;) {
             int const recvErr = avcodec_receive_frame(decCtx.get(), decFrame.get());
             if (recvErr == AVERROR(EAGAIN) || recvErr == AVERROR_EOF) {
@@ -594,6 +621,7 @@ bool muxAudioIntoVideo(
                 err = recvErr;
                 return "failed to receive decoded audio frame";
             }
+            receivedFrame = true;
             int const res = pushResampledToFifo(
                 swrCtx.get(),
                 fifo.get(),
@@ -621,34 +649,29 @@ bool muxAudioIntoVideo(
 
     while (!maxAudioSamples.has_value() || samplesPushedToFifo < *maxAudioSamples) {
         err = av_read_frame(inAudioCtx.get(), pkt.get());
-        if (err == AVERROR_EOF) {
-            break;
-        }
-        if (err < 0) {
+        bool const flushing = err == AVERROR_EOF;
+        if (err < 0 && !flushing) {
             return failMsg("failed to read sidecar WAV packet", err);
         }
-        if (pkt->stream_index != inAudioStreamIdx) {
+        if (!flushing && pkt->stream_index != inAudioStreamIdx) {
             av_packet_unref(pkt.get());
             continue;
         }
-        int const sendErr = avcodec_send_packet(decCtx.get(), pkt.get());
+        // EAGAIN leaves this packet unconsumed. Draining uses encodedPkt so pkt survives the retry.
+        for (;;) {
+            int const sendErr = avcodec_send_packet(decCtx.get(), flushing ? nullptr : pkt.get());
+            if (sendErr < 0 && sendErr != AVERROR(EAGAIN) && !(flushing && sendErr == AVERROR_EOF)) {
+                return failMsg(flushing ? "failed to flush audio decoder" : "failed to send WAV packet", sendErr);
+            }
+            bool receivedFrame = false;
+            if (auto const failure = drainDecodedAudio(receivedFrame); failure.has_value()) {
+                return failMsg(*failure, err);
+            }
+            if (sendErr != AVERROR(EAGAIN) || (maxAudioSamples && samplesPushedToFifo >= *maxAudioSamples)) break;
+            if (!receivedFrame) return failMsg("audio decoder made no progress", sendErr);
+        }
         av_packet_unref(pkt.get());
-        if (sendErr < 0 && sendErr != AVERROR(EAGAIN)) {
-            return failMsg("failed to send WAV packet to decoder", sendErr);
-        }
-        if (auto const failure = drainDecodedAudio(); failure.has_value()) {
-            return failMsg(*failure, err);
-        }
-    }
-
-    if (!maxAudioSamples.has_value() || samplesPushedToFifo < *maxAudioSamples) {
-        err = avcodec_send_packet(decCtx.get(), nullptr);
-        if (err < 0 && err != AVERROR_EOF) {
-            return failMsg("failed to flush audio decoder", err);
-        }
-        if (auto const failure = drainDecodedAudio(); failure.has_value()) {
-            return failMsg(*failure, err);
-        }
+        if (flushing) break;
     }
 
     while (!maxAudioSamples.has_value() || samplesPushedToFifo < *maxAudioSamples) {
@@ -688,10 +711,11 @@ bool muxAudioIntoVideo(
             outCtx.get(),
             outAudioStream,
             encFrame.get(),
-            pkt.get(),
+            encodedPkt.get(),
             remaining,
             targetSamples,
-            nextAudioPts
+            nextAudioPts,
+            wroteAudio
         );
         if (err < 0) {
             return failMsg("failed to encode trailing audio frame", err);
@@ -702,9 +726,12 @@ bool muxAudioIntoVideo(
     if (err < 0 && err != AVERROR_EOF) {
         return failMsg("failed to flush audio encoder", err);
     }
-    err = drainAudioPackets(encCtx.get(), outCtx.get(), outAudioStream, pkt.get());
+    err = drainAudioPackets(encCtx.get(), outCtx.get(), outAudioStream, encodedPkt.get(), wroteAudio);
     if (err < 0) {
         return failMsg("failed to drain flushed audio packets", err);
+    }
+    if (!wroteAudio) {
+        return failMsg("no audio packets written");
     }
 
     err = av_write_trailer(outCtx.get());
@@ -712,26 +739,24 @@ bool muxAudioIntoVideo(
         return failMsg("failed to write output trailer", err);
     }
 
-    if ((outCtx->oformat->flags & AVFMT_NOFILE) == 0 && outCtx->pb != nullptr) {
-        err = avio_closep(&outCtx->pb);
-        if (err < 0) {
-            return failMsg("failed to close output file", err);
-        }
+    if (!outCtx->pb) {
+        return failMsg("missing mux output file handle");
+    }
+    err = avio_closep(&outCtx->pb);
+    if (err < 0) {
+        return failMsg("failed to close output file", err);
     }
 
     // Release all format/file handles before replacing videoPath (required on Windows).
     closeAll();
 
     ec.clear();
-    std::filesystem::rename(muxed, videoPath, ec);
+    std::filesystem::rename(*muxed, videoPath, ec);
     if (ec) {
-        std::error_code removeEc;
-        std::filesystem::remove(muxed, removeEc);
         ports::logWarn("Export audio mux: unable to replace {} ({}); keeping both files", videoPathUtf8, ec.message());
         return false;
     }
-
-    std::filesystem::remove(sidecarWav, ec);
+    scratch.published = true;
     ports::logInfo("Export audio muxed into {}", videoPathUtf8);
     return true;
 }

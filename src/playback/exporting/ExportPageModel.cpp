@@ -192,20 +192,25 @@ ExportReadiness exportReadiness(
     std::optional<EncoderCapabilities> const& caps,
     bool                                      hasExternalAudioTracks,
     std::string_view                          softwareLabel,
-    TransparentBackgroundBlock                transparentBlock
+    TransparentBackgroundBlock                transparentBlock,
+    ExportAvailability                        availability
 ) {
     auto const issues =
         caps ? validate(settings, *caps, hasExternalAudioTracks) : validate(settings, hasExternalAudioTracks);
     ExportReadiness readiness;
-    readiness.ready   = issues.empty();
     readiness.summary = exportSummary(settings, resolvedEncoderName(settings, caps), softwareLabel);
-    if (!issues.empty()) {
+    if (!availability.exportAvailable) {
+        readiness.issueLangKey = "playback.refactorEditor.export.captureUnavailable";
+    } else if (settings.audio && !settings.timelapse && !availability.gameAudioCaptureAvailable) {
+        readiness.issueLangKey = "playback.refactorEditor.export.gameAudioUnavailable";
+    } else if (!issues.empty()) {
         readiness.issueLangKey = encoderIssueLangKey(issues.front());
     } else if (settings.transparentBackground
                && (transparentBlock == TransparentBackgroundBlock::Renderer
                    || transparentBlock == TransparentBackgroundBlock::SkyInactive)) {
-        readiness.ready        = false;
         readiness.issueLangKey = transparentDisabledReason(transparentBlock);
+    } else {
+        readiness.ready = true;
     }
     return readiness;
 }

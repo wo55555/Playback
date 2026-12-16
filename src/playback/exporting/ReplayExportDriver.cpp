@@ -15,9 +15,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <functional>
+#include <string_view>
 #include <system_error>
 #include <utility>
 
@@ -27,6 +30,33 @@ namespace {
 
 // Deeper than the in-flight capture count so a full writer queue does not stall the next arm.
 constexpr uint32_t ExportCaptureCapacity = 6;
+
+// Both the capture and mixer write a fixed 44-byte PCM/float WAV header. Check the closed file, not just the receipt.
+bool readableAudioWav(std::filesystem::path const& path) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec))) return false;
+    auto const size = std::filesystem::file_size(path, ec);
+    if (ec || size <= 44) return false;
+    std::ifstream        file(path, std::ios::binary);
+    std::array<char, 44> header{};
+    if (!file.read(header.data(), header.size()) || file.peek() == std::ifstream::traits_type::eof()) return false;
+    auto const word = [&](size_t offset) {
+        uint32_t value{};
+        std::memcpy(&value, header.data() + offset, sizeof(value));
+        return value;
+    };
+    auto const format   = word(20) & 0xffff;
+    auto const channels = word(20) >> 16;
+    auto const stride   = word(32) & 0xffff;
+    auto const bits     = word(32) >> 16;
+    if (channels < 1 || channels > 2 || !word(24) || !bits || bits > 32 || bits % 8
+        || (format != 1 && !(format == 3 && bits == 32)) || stride != channels * (bits / 8) || word(40) % stride) {
+        return false;
+    }
+    std::string_view const bytes(header.data(), header.size());
+    return bytes.substr(0, 4) == "RIFF" && word(4) == size - 8 && bytes.substr(8, 8) == "WAVEfmt " && word(16) == 16
+        && bytes.substr(36, 4) == "data" && word(40) == size - 44;
+}
 
 // The encoder the video writer picks for these settings, with the same software fallback.
 std::string resolvedEncoder(ExportSettings const& settings) {
@@ -87,7 +117,9 @@ ReplayExportDriver::ReplayExportDriver(
 : mCoordinator(coordinator),
   mReplay(replay),
   mPlatform(std::move(platform)),
-  mKeyframePorts(std::move(keyframePorts)) {}
+  mKeyframePorts(std::move(keyframePorts)) {
+    mCoordinator.setDeferCompletionAck(true);
+}
 
 ReplayExportDriver::~ReplayExportDriver() { reset(); }
 
@@ -133,7 +165,51 @@ void ReplayExportDriver::releaseExportTimingLease() {
 }
 
 bool ReplayExportDriver::isGameAudioCaptureAvailable() const {
-    return mPlatform.exportBegin && (!mPlatform.isGameAudioCaptureAvailable || mPlatform.isGameAudioCaptureAvailable());
+    return mPlatform.exportBegin && mPlatform.exportEnd && mPlatform.finalizeSidecar && mPlatform.captureOutcome
+        && mPlatform.isGameAudioCaptureAvailable && mPlatform.isGameAudioCaptureAvailable();
+}
+
+bool ReplayExportDriver::beginAudioCapture() {
+    if (!isGameAudioCaptureAvailable()) {
+        fail(ExportError::CaptureUnavailable, "Game audio capture is unavailable for this export");
+        return false;
+    }
+
+    // Request a standalone WAV even for a video. The driver owns the reservation and does the mux after validation.
+    auto captureSettings      = mPlan->settings;
+    captureSettings.format    = ExportFormat::PngSequence;
+    captureSettings.container = ExportContainer::PngSequence;
+    std::error_code ec;
+    std::filesystem::create_directories(captureSettings.outputDirectory, ec);
+    if (ec) {
+        fail(ExportError::CaptureUnavailable, "Cannot create the audio capture directory: " + ec.message());
+        return false;
+    }
+    // Use a short stem so audioCaptureFileName never truncates the unique part of the reserved name.
+    constexpr std::string_view suffix = ".audio.wav";
+    std::string                error;
+    auto scratch = reserveUniqueScratchPath(captureSettings.outputDirectory / "playback", "capture", suffix, &error);
+    if (!scratch) {
+        fail(ExportError::CaptureUnavailable, std::move(error));
+        return false;
+    }
+    mTemporaryAudioCapture     = std::move(*scratch);
+    captureSettings.outputName = core::util::pathToUtf8(mTemporaryAudioCapture.filename());
+    captureSettings.outputName.resize(captureSettings.outputName.size() - suffix.size());
+    if (captureSettings.outputDirectory / utf8Path(audioCaptureFileName(captureSettings)) != mTemporaryAudioCapture) {
+        fail(ExportError::CaptureUnavailable, "The audio capture path does not match its reservation");
+        return false;
+    }
+    auto result = mPlatform.exportBegin(captureSettings);
+    if (!result.ok) {
+        fail(
+            ExportError::CaptureUnavailable,
+            result.errorMessage.empty() ? "Unable to start game audio capture" : std::move(result.errorMessage)
+        );
+        return false;
+    }
+    mGameAudioCaptureArmed = true;
+    return true;
 }
 
 bool ReplayExportDriver::start(
@@ -143,7 +219,7 @@ bool ReplayExportDriver::start(
 ) {
     if (isActive()) return false;
     mGameAudioCaptureRequested = false;
-    mTemporaryAudioCapture.clear();
+    discardAudioScratch();
     if (!mPlatform.isIdleDetectionGuardInstalled || !mPlatform.isIdleDetectionGuardInstalled()) {
         mCoordinator.fail(
             ExportError::CaptureUnavailable,
@@ -152,7 +228,8 @@ bool ReplayExportDriver::start(
         mPhase = Phase::Faulted;
         return false;
     }
-    if (!acquireExportTimingLease()) {
+    if ((mPlatform.isOfflineRenderClockAvailable && !mPlatform.isOfflineRenderClockAvailable())
+        || !acquireExportTimingLease()) {
         mCoordinator.fail(
             ExportError::CaptureUnavailable,
             "The offline render clock could not be installed for this export"
@@ -198,21 +275,7 @@ bool ReplayExportDriver::start(
         return false;
     }
     mGameAudioCaptureRequested = mPlan->settings.audio;
-    if (mGameAudioCaptureRequested) {
-        if (!isGameAudioCaptureAvailable()) {
-            fail(ExportError::CaptureUnavailable, "Game audio capture is unavailable for this export");
-            return false;
-        }
-        auto beginRes = mPlatform.exportBegin(mPlan->settings);
-        if (!beginRes.ok) {
-            fail(
-                ExportError::CaptureUnavailable,
-                beginRes.errorMessage.empty() ? "Unable to start game audio capture" : std::move(beginRes.errorMessage)
-            );
-            return false;
-        }
-        mGameAudioCaptureArmed = true;
-    }
+    if (mGameAudioCaptureRequested && !beginAudioCapture()) return false;
     mExportAudioTracks = project.audioTracks;
 
     bool const previousPaused = mReplay.isPaused();
@@ -292,22 +355,10 @@ bool ReplayExportDriver::finalizeAudio() {
     }
 
     // finish() has already disarmed capture. Validate this job's result before mixing any external tracks.
-    std::filesystem::path sidecar;
-    bool const            hasGameAudio = mGameAudioCaptureRequested;
-    if (hasGameAudio) {
-        if (mPlatform.finalizeSidecar) mPlatform.finalizeSidecar();
-        AudioExportCaptureOutcome outcome;
-        if (mPlatform.captureOutcome) {
-            outcome = mPlatform.captureOutcome();
-        } else if (mPlatform.sidecarPath) {
-            outcome.sidecarPath = mPlatform.sidecarPath();
-            outcome.ok          = true;
-        }
-        sidecar = std::move(outcome.sidecarPath);
-        if (!sidecar.empty()) mTemporaryAudioCapture = sidecar;
-        std::error_code ec;
-        // An empty PCM WAV still has its 44-byte header.
-        if (!outcome.ok || sidecar.empty() || std::filesystem::file_size(sidecar, ec) <= 44 || ec) {
+    if (mGameAudioCaptureRequested) {
+        mPlatform.finalizeSidecar();
+        auto outcome = mPlatform.captureOutcome();
+        if (!outcome.ok || outcome.sidecarPath != mTemporaryAudioCapture || !readableAudioWav(mTemporaryAudioCapture)) {
             fail(
                 ExportError::CaptureUnavailable,
                 outcome.errorMessage.empty() ? "Game audio capture failed or produced no audio"
@@ -319,59 +370,52 @@ bool ReplayExportDriver::finalizeAudio() {
     bool const hasExternalAudio =
         mPlan->settings.externalAudio && playback::audio::external::hasPlayableExternalAudio(mExportAudioTracks);
 
-    // GIF has no audio stream, so like a PNG sequence it keeps the WAV next to the output.
-    bool const muxesAudio =
-        mPlan->settings.format == ExportFormat::Mp4Video && containerMuxesAudio(mPlan->settings.container);
-    std::filesystem::path finalAudioWav;
-    bool                  muxFailed = false;
+    if (!mGameAudioCaptureRequested && !hasExternalAudio) return true;
     if (hasExternalAudio) {
-        auto mixPath                           = mPlan->outputPath;
-        mixPath                               += ".mix.wav";
-        auto wavPath                           = mPlan->outputPath;
-        wavPath                               += ".wav";
-        std::filesystem::path const mixedPath  = muxesAudio ? mixPath : (hasGameAudio ? sidecar : wavPath);
-        if (mPlatform.mixExternalAudioForExport
-            && mPlatform.mixExternalAudioForExport(
-                *mPlan,
-                mExportAudioTracks,
-                hasGameAudio ? sidecar : std::filesystem::path{},
-                mixedPath
-            )) {
-            finalAudioWav = mixedPath;
-            if (hasGameAudio && mixedPath != sidecar) {
-                std::error_code removeEc;
-                std::filesystem::remove(sidecar, removeEc);
-            }
-        } else if (hasGameAudio) {
-            finalAudioWav = sidecar;
+        std::string error;
+        auto        scratch = reserveUniqueScratchPath(mPlan->outputPath, "mix", ".wav", &error);
+        if (!scratch) {
+            fail(ExportError::CaptureUnavailable, std::move(error));
+            return false;
         }
-    } else if (hasGameAudio) {
-        finalAudioWav = sidecar;
+        mTemporaryAudioMix = std::move(*scratch);
+        if (!mPlatform.mixExternalAudioForExport
+            || !mPlatform
+                    .mixExternalAudioForExport(*mPlan, mExportAudioTracks, mTemporaryAudioCapture, mTemporaryAudioMix)
+            || !readableAudioWav(mTemporaryAudioMix)) {
+            fail(ExportError::CaptureUnavailable, "Unable to mix external audio for this export");
+            return false;
+        }
     }
 
-    if (!finalAudioWav.empty()) {
-        if (muxesAudio) {
-            bool const muxed = mPlatform.muxAudioIntoVideo
-                            && mPlatform.muxAudioIntoVideo(
-                                mPlan->outputPath,
-                                finalAudioWav,
-                                mPlan->settings.container,
-                                mPlan->settings.audioCodec,
-                                mPlan->settings.audioBitrateKbps
-                            );
-            muxFailed = !muxed;
-        } else {
-            ports::logInfo("Export audio written to {}", core::util::pathToUtf8(finalAudioWav));
+    auto const& wav      = hasExternalAudio ? mTemporaryAudioMix : mTemporaryAudioCapture;
+    auto const& settings = mPlan->settings;
+    if (settings.format == ExportFormat::Mp4Video && containerMuxesAudio(settings.container)) {
+        if (!mPlatform.muxAudioIntoVideo
+            || !mPlatform.muxAudioIntoVideo(
+                mPlan->outputPath,
+                wav,
+                settings.container,
+                settings.audioCodec,
+                settings.audioBitrateKbps
+            )) {
+            fail(ExportError::CaptureUnavailable, "Unable to mux export audio into the video");
+            return false;
         }
+    } else {
+        // Publish only validated audio. Never replace an existing sidecar (it may itself be an input clip).
+        auto sidecar = mPlan->outputPath;
+        if (mGameAudioCaptureRequested && settings.format == ExportFormat::Mp4Video) sidecar.replace_extension();
+        sidecar += mGameAudioCaptureRequested ? ".audio.wav" : ".wav";
+        std::error_code ec;
+        std::filesystem::create_hard_link(wav, sidecar, ec);
+        if (ec && !std::filesystem::copy_file(wav, sidecar, std::filesystem::copy_options::none, ec)) {
+            fail(ExportError::WriteFailed, "Unable to publish the export audio WAV: " + ec.message());
+            return false;
+        }
+        ports::logInfo("Export audio written to {}", core::util::pathToUtf8(sidecar));
     }
-    // The capture of a muxed export is temporary; it only stays when muxing it failed, and the mux has
-    // logged its path then.
-    if (muxFailed && finalAudioWav == sidecar) mTemporaryAudioCapture.clear();
-    else discardMuxedAudioCapture();
-    if (muxFailed && hasGameAudio) {
-        fail(ExportError::CaptureUnavailable, "Unable to mux the captured game audio into the video");
-        return false;
-    }
+    discardAudioScratch();
     return true;
 }
 
@@ -380,7 +424,7 @@ void ReplayExportDriver::tick() try {
     ++mDriverTicks;
     auto const coordinatorStatus = mCoordinator.status();
     if (mPhase == Phase::Finalizing || mPhase == Phase::Cancelling) {
-        if (coordinatorStatus.state == ExportState::Completed) {
+        if (mPhase == Phase::Finalizing && mCoordinator.isWriterReadyForCompletionAck()) {
             // Measured before the audio mux, which does not scale with the rendered pixels.
             if (mPlan) {
                 // Parked time is left out so pauses do not skew the throughput the estimate learns from.
@@ -405,6 +449,7 @@ void ReplayExportDriver::tick() try {
             // The video file is final at this point; close the sidecar WAV and mux audio into the MP4 if applicable.
             if (!finalizeAudio()) return;
             auto const finalBytes = mPlan ? measureExportedVideoBytes(mPlan->outputPath, mPlan->settings.format) : 0;
+            if (!mCoordinator.acknowledgeCompletion(finalBytes)) return;
             auto const finalElapsed =
                 std::chrono::duration<double>(mPauseClock.activeElapsed(std::chrono::steady_clock::now())).count();
             mExportAudioTracks.clear();
@@ -421,13 +466,13 @@ void ReplayExportDriver::tick() try {
         } else if (coordinatorStatus.state == ExportState::Cancelled) {
             mExportAudioTracks.clear();
             restoreReplayState();
-            discardMuxedAudioCapture();
+            discardAudioScratch();
             updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
             mPhase = Phase::Cancelled;
         } else if (coordinatorStatus.state == ExportState::Faulted) {
             mExportAudioTracks.clear();
             restoreReplayState();
-            discardMuxedAudioCapture();
+            discardAudioScratch();
             updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
             mPhase = Phase::Faulted;
         }
@@ -440,7 +485,7 @@ void ReplayExportDriver::tick() try {
     if (coordinatorStatus.state == ExportState::Faulted) {
         closeCapture(true);
         restoreReplayState();
-        discardMuxedAudioCapture();
+        discardAudioScratch();
         updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
         mPhase = Phase::Faulted;
         return;
@@ -448,7 +493,7 @@ void ReplayExportDriver::tick() try {
     if (coordinatorStatus.state == ExportState::Cancelled) {
         closeCapture(true);
         restoreReplayState();
-        discardMuxedAudioCapture();
+        discardAudioScratch();
         updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
         mPhase = Phase::Cancelled;
         return;
@@ -535,7 +580,7 @@ void ReplayExportDriver::cancel() try {
     closeCapture(true);
     mCoordinator.cancel();
     restoreReplayState();
-    discardMuxedAudioCapture();
+    discardAudioScratch();
     mStartedEncoderName.clear();
     if (!preserveFailure) {
         mPhase = Phase::Cancelling;
@@ -564,7 +609,7 @@ void ReplayExportDriver::reset() {
     updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
     mPlan.reset();
     mGameAudioCaptureRequested = false;
-    mTemporaryAudioCapture.clear();
+    discardAudioScratch();
     mExportAudioTracks.clear();
     mStartedEncoderName.clear();
     mReadyFrames.clear();
@@ -597,8 +642,12 @@ bool ReplayExportDriver::parkIfPaused(ExportState state) {
 }
 
 bool ReplayExportDriver::isAvailable() const {
-    return mRenderBoundary != nullptr && mPlatform.isIdleDetectionGuardInstalled
-        && mPlatform.isIdleDetectionGuardInstalled();
+    if (!mRenderBoundary || !mPlatform.isIdleDetectionGuardInstalled || !mPlatform.isIdleDetectionGuardInstalled()) {
+        return false;
+    }
+    if (mPlatform.isOfflineRenderClockAvailable) return mPlatform.isOfflineRenderClockAvailable();
+    return !mPlatform.hookOfflineRenderClock
+        || (mPlatform.isOfflineRenderClockInstalled && mPlatform.isOfflineRenderClockInstalled());
 }
 
 bool ReplayExportDriver::isActive() const {
@@ -718,11 +767,11 @@ void ReplayExportDriver::finish() {
     closeCapture(false);
     if (!mCoordinator.finish()) {
         auto const status = mCoordinator.status();
+        restoreReplayState();
+        discardAudioScratch();
         if (status.state == ExportState::Cancelling) {
-            restoreReplayState();
             mPhase = Phase::Cancelling;
         } else {
-            restoreReplayState();
             updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
             mPhase = Phase::Faulted;
         }
@@ -739,10 +788,10 @@ void ReplayExportDriver::fail(ExportError error, std::string message) {
     else releaseExportTimingLease();
     mCoordinator.fail(error, std::move(message));
     restoreReplayState();
+    discardAudioScratch();
     // The writer has already completed when audio finalization fails; there is no cancellation left to poll.
     if (mPhase == Phase::Finalizing) {
         mExportAudioTracks.clear();
-        discardMuxedAudioCapture();
         updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
         mPhase = Phase::Faulted;
         return;
@@ -750,30 +799,26 @@ void ReplayExportDriver::fail(ExportError error, std::string message) {
     mPhase = Phase::Cancelling;
 }
 
-void ReplayExportDriver::discardMuxedAudioCapture() {
-    // Runs after restoreReplayState(), whose exportEnd() has closed the capture file.
-    if (!mPlan || !mGameAudioCaptureRequested || mPlan->settings.format != ExportFormat::Mp4Video
-        || !containerMuxesAudio(mPlan->settings.container)) {
-        return;
-    }
-    auto const sidecar = std::exchange(mTemporaryAudioCapture, std::filesystem::path{});
-    if (sidecar.empty()
-        || sidecar != mPlan->settings.outputDirectory / utf8Path(audioCaptureFileName(mPlan->settings))) {
-        return;
-    }
-    std::error_code ec;
-    if (std::filesystem::remove(sidecar, ec)) {
-        ports::logDebug("Removed the export audio capture {}", core::util::pathToUtf8(sidecar));
+void ReplayExportDriver::discardAudioScratch() {
+    // Only reservations made by this job are ours. A failed capture can report an unrelated or stale path.
+    for (auto* scratch : {&mTemporaryAudioCapture, &mTemporaryAudioMix}) {
+        if (scratch->empty()) continue;
+        std::error_code ec;
+        std::filesystem::remove(*scratch, ec);
+        if (ec) {
+            ports::logWarn(
+                "Unable to remove export audio scratch {}: {}",
+                core::util::pathToUtf8(*scratch),
+                ec.message()
+            );
+        }
+        scratch->clear();
     }
 }
 
 void ReplayExportDriver::restoreReplayState() {
     // exportEnd is idempotent and must run on every exit path (success, cancel, fault); this is the common funnel.
-    if (std::exchange(mGameAudioCaptureArmed, false)) {
-        if (mPlatform.exportEnd) mPlatform.exportEnd();
-        // Only a successfully armed job owns a sidecar. A rejected begin may still expose the previous job's path.
-        if (mPlatform.sidecarPath) mTemporaryAudioCapture = mPlatform.sidecarPath();
-    }
+    if (std::exchange(mGameAudioCaptureArmed, false)) mPlatform.exportEnd();
     if (!mPreviousPaused) return;
     visuals::setHudHiddenForExport(false);
     bool const previousPaused = *mPreviousPaused;

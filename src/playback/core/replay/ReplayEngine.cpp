@@ -7,6 +7,7 @@
 #include "playback/core/format/PlaybackArchiveReader.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/util/PathUtf8.h"
@@ -284,7 +285,8 @@ void publishCameraFeedback(
     ports::AudioListenerSample listener
 ) {
     listener.followingRecorder = followingRecorder;
-    backend.setFollowingRecorder(followingRecorder, followingRecorder && mode == CameraMode::FirstPerson);
+    auto const policy          = playback::core::replay::evaluateCameraModeSubjectPolicy(mode);
+    backend.setFollowingRecorder(followingRecorder, followingRecorder && policy.hideSubject);
     backend.setAudioListenerSample(listener);
 }
 
@@ -1346,7 +1348,9 @@ ReplayCameraController::FrameCameraOutput ReplayEngine::evaluateCameraPresentati
             bool const manualFollow    = mCamera.isFollowingRecordedPlayer();
             auto const effectiveChoice = manualFollow ? mCamera.effectiveSubjectChoice() : std::move(previewSubject);
             if (manualFollow) {
-                effectiveMode = mCamera.isFollowThirdPerson() ? CameraMode::ThirdPerson : CameraMode::FirstPerson;
+                auto const policy =
+                    playback::core::replay::evaluateFollowSubjectPolicy(manualFollow, mCamera.isFollowThirdPerson());
+                effectiveMode = policy.thirdPerson ? CameraMode::ThirdPerson : CameraMode::FirstPerson;
             } else if (!mCamera.wantsPreviewTimelineSample()) {
                 effectiveMode = CameraMode::Interpolated;
             }
@@ -1392,7 +1396,7 @@ ReplayCameraController::FrameCameraOutput ReplayEngine::evaluateCameraPresentati
             }
         }
         render.followViewActive = effectiveMode != CameraMode::Interpolated;
-        render.thirdPerson      = effectiveMode == CameraMode::ThirdPerson;
+        render.thirdPerson      = playback::core::replay::evaluateCameraModeSubjectPolicy(effectiveMode).thirdPerson;
         mObserverRenderSnapshot = render;
     }
     publishCameraFeedback(mBackend, effectiveMode, render.followingRecorder, listener);

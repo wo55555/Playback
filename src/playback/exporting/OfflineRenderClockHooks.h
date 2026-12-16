@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/visuals/ReplaySampleTime.h"
 
@@ -33,6 +33,7 @@ enum class OfflineRenderClockPublishResult : uint8_t { Published, Unavailable, B
 
 [[nodiscard]] bool hookOfflineRenderClock(bool enable);
 [[nodiscard]] bool isOfflineRenderClockInstalled();
+[[nodiscard]] bool isOfflineRenderClockAvailable();
 
 // Call right before the client update. A client tick the export is waiting for then runs in that update instead of
 // whenever the game's 20 Hz timer next comes due, so the frame that needs it can render in the same pass of the loop.

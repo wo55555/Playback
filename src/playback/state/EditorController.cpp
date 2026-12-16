@@ -110,6 +110,13 @@ std::optional<state::editing::model::EditorStateExt> prepareExportJob(
         );
         return std::nullopt;
     }
+    if (!session.isExportAvailable()) {
+        session.failExport(
+            exporting::ExportError::CaptureUnavailable,
+            "The offline renderer or render clock is unavailable"
+        );
+        return std::nullopt;
+    }
     return jobProject;
 }
 

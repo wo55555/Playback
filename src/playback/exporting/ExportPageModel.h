@@ -155,12 +155,20 @@ struct ExportReadiness {
     char const* issueLangKey{};
 };
 
+// Runtime capabilities are independent of encoder support and do not change the requested settings.
+struct ExportAvailability {
+    bool exportAvailable{true}; // Both the export clock and frame capture are ready.
+    bool gameAudioCaptureAvailable{true};
+};
+
+// Pass job settings: timelapse denotes a fixed interval after applying any keyframed override.
 [[nodiscard]] ExportReadiness exportReadiness(
     ExportSettings const&                     settings,
     std::optional<EncoderCapabilities> const& caps,
     bool                                      hasExternalAudioTracks,
     std::string_view                          softwareLabel    = {},
-    TransparentBackgroundBlock                transparentBlock = TransparentBackgroundBlock::None
+    TransparentBackgroundBlock                transparentBlock = TransparentBackgroundBlock::None,
+    ExportAvailability                        availability     = {}
 );
 
 } // namespace playback::exporting

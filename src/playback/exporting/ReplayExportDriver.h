@@ -75,7 +75,8 @@ private:
     void                      finish();
     void                      fail(ExportError error, std::string message);
     void                      restoreReplayState();
-    void                      discardMuxedAudioCapture();
+    void                      discardAudioScratch();
+    [[nodiscard]] bool        beginAudioCapture();
     [[nodiscard]] bool        acquireExportTimingLease();
     void                      releaseExportTimingLease();
     void                      closeCapture(bool cancelled);
@@ -111,6 +112,7 @@ private:
     bool                                           mGameAudioCaptureRequested{false};
     bool                                           mGameAudioCaptureArmed{false};
     std::filesystem::path                          mTemporaryAudioCapture;
+    std::filesystem::path                          mTemporaryAudioMix;
     // No frame has been handed to the boundary since the last one was submitted.
     bool  mAtFrameBoundary{true};
     bool  mParked{};

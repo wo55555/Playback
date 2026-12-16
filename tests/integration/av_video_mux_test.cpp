@@ -464,11 +464,13 @@ TEST(AvVideoMuxTest, MuxesAudioIntoMp4WebmAndMkvAndPreservesOnCorruptInput) {
             makeVideoPlan(tempDir.path(), "mux_test", videoPath, tc.container, tc.videoCodec, 64u, 64u, 6u);
         encodeVideoFrames(plan, 64u, 64u, 6u, false, false);
         writeStereoToneWav(wavPath, 9600u);
+        auto const originalWav = readBytes(wavPath);
+        writeBytes(muxTempPath, "another-job");
 
         ASSERT_TRUE(muxAudioIntoVideo(videoPath, wavPath, tc.container, tc.audioCodec, tc.bitrateKbps));
         EXPECT_TRUE(std::filesystem::is_regular_file(videoPath));
-        EXPECT_FALSE(std::filesystem::exists(wavPath));
-        EXPECT_FALSE(std::filesystem::exists(muxTempPath));
+        EXPECT_EQ(readBytes(wavPath), originalWav);
+        EXPECT_EQ(readBytes(muxTempPath), "another-job");
 
         auto const summary = inspectMediaFile(videoPath);
         EXPECT_EQ(summary.videoStreamCount, 1);
@@ -483,12 +485,13 @@ TEST(AvVideoMuxTest, MuxesAudioIntoMp4WebmAndMkvAndPreservesOnCorruptInput) {
     auto const badMuxTemp = tempDir.child("corrupt.mux.mp4");
     auto const keptWav    = tempDir.child("kept.wav");
     writeBytes(badVideo, "corrupt-video-bytes");
+    writeBytes(badMuxTemp, "another-job");
     writeStereoToneWav(keptWav, 4800u);
 
     EXPECT_FALSE(muxAudioIntoVideo(badVideo, keptWav, ExportContainer::Mp4, AudioCodec::Aac, 192u));
     EXPECT_TRUE(std::filesystem::is_regular_file(badVideo));
     EXPECT_TRUE(std::filesystem::is_regular_file(keptWav));
-    EXPECT_FALSE(std::filesystem::exists(badMuxTemp));
+    EXPECT_EQ(readBytes(badMuxTemp), "another-job");
     EXPECT_EQ(readBytes(badVideo), "corrupt-video-bytes");
 }
 

@@ -291,6 +291,7 @@ public:
     void               setSeekFreezeCallbacks(SeekFreezeInputProvider provider, SeekFreezePumpCallback onSkipPump);
 
     bool               setExportClockHooksEnabled(bool enable);
+    [[nodiscard]] bool isOfflineRenderClockAvailable() const noexcept;
     [[nodiscard]] bool isExportClockHooksInstalled() const noexcept;
     bool               beginOfflineTickGate();
     void               endOfflineTickGate();

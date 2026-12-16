@@ -550,6 +550,9 @@ private:
         sources.hookOfflineRenderClock = [](bool enable) {
             return AndroidGameRuntime::instance().setExportClockHooksEnabled(enable);
         };
+        sources.isOfflineRenderClockAvailable = [] {
+            return AndroidGameRuntime::instance().isOfflineRenderClockAvailable();
+        };
         sources.isOfflineRenderClockInstalled = [] {
             return AndroidGameRuntime::instance().isExportClockHooksInstalled();
         };

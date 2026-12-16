@@ -1,4 +1,4 @@
-﻿#include "ExportCoordinator.h"
+#include "ExportCoordinator.h"
 
 #include "ExportPlanCompiler.h"
 
@@ -57,11 +57,14 @@ struct ExportCoordinator::Impl {
     ExportStatus                          currentStatus;
     ExportError                           pendingError{ExportError::None};
     std::string                           pendingMessage;
+    bool                                  mDeferCompletionAck{};
+    bool                                  mWriterReadyForCompletionAck{};
+    bool                                  receiptAcknowledged{};
     std::chrono::steady_clock::time_point startedAt{};
     std::chrono::steady_clock::time_point pausedAt{};
     std::chrono::steady_clock::duration   pausedDuration{std::chrono::steady_clock::duration::zero()};
 
-    void finalizeReceiptLocked() {
+    void completeLocked(std::optional<std::uint64_t> finalBytesWritten = std::nullopt) {
         auto const now = std::chrono::steady_clock::now();
         if (pausedAt != std::chrono::steady_clock::time_point{}) {
             pausedDuration += now - pausedAt;
@@ -71,14 +74,29 @@ struct ExportCoordinator::Impl {
             currentStatus.elapsedSeconds =
                 std::max(0.0, std::chrono::duration<double>(now - startedAt - pausedDuration).count());
         }
-        currentStatus.outputBytes = measureExportedOutputBytes(currentStatus.outputPath, currentStatus.format);
+        currentStatus.outputBytes = finalBytesWritten
+                                      ? *finalBytesWritten
+                                      : measureExportedOutputBytes(currentStatus.outputPath, currentStatus.format);
+
+        receiptAcknowledged          = mWriterReadyForCompletionAck;
+        mWriterReadyForCompletionAck = false;
+        currentStatus.state          = ExportState::Completed;
+        currentStatus.error          = ExportError::None;
+    }
+
+    void setCancelledLocked() {
+        mWriterReadyForCompletionAck = false;
+        currentStatus.state          = ExportState::Cancelled;
+        currentStatus.error          = ExportError::Cancelled;
+        currentStatus.message        = "Export cancelled";
     }
 
     void setFailureLocked(ExportError error, std::string message) {
-        currentStatus.state   = ExportState::Faulted;
-        currentStatus.error   = error;
-        currentStatus.message = std::move(message);
-        pendingError          = ExportError::None;
+        mWriterReadyForCompletionAck = false;
+        currentStatus.state          = ExportState::Faulted;
+        currentStatus.error          = error;
+        currentStatus.message        = std::move(message);
+        pendingError                 = ExportError::None;
         pendingMessage.clear();
     }
 
@@ -92,7 +110,7 @@ struct ExportCoordinator::Impl {
     }
 
     void refreshWriterStatusLocked() {
-        if (!writer) return;
+        if (!writer || mWriterReadyForCompletionAck || receiptAcknowledged) return;
         auto const writerStatus       = writer->status();
         currentStatus.format          = compiledPlan ? compiledPlan->settings.format : currentStatus.format;
         currentStatus.submittedFrames = writerStatus.submittedFrames;
@@ -111,24 +129,20 @@ struct ExportCoordinator::Impl {
             return;
         }
         if (currentStatus.state == ExportState::Finalizing && writerStatus.state == FrameWriterState::Completed) {
-            currentStatus.state = ExportState::Completed;
-            currentStatus.error = ExportError::None;
-            finalizeReceiptLocked();
+            if (mDeferCompletionAck) {
+                mWriterReadyForCompletionAck = true;
+            } else {
+                completeLocked();
+            }
             return;
         }
         if (currentStatus.state != ExportState::Cancelling) return;
 
-        if (writerStatus.state == FrameWriterState::Completed) {
-            currentStatus.state = ExportState::Completed;
-            currentStatus.error = ExportError::None;
-            finalizeReceiptLocked();
-        } else if (writerStatus.state == FrameWriterState::Cancelled) {
+        if (writerStatus.state == FrameWriterState::Completed || writerStatus.state == FrameWriterState::Cancelled) {
             if (pendingError != ExportError::None) {
                 setFailureLocked(pendingError, pendingMessage);
             } else {
-                currentStatus.state   = ExportState::Cancelled;
-                currentStatus.error   = ExportError::Cancelled;
-                currentStatus.message = "Export cancelled";
+                setCancelledLocked();
             }
         } else if (writerStatus.state == FrameWriterState::Faulted) {
             setFailureLocked(
@@ -154,7 +168,9 @@ bool ExportCoordinator::start(ExportSettings settings, state::editing::model::Ed
         if (isExportActive(mImpl->currentStatus.state)) return false;
         previousWriter = std::move(mImpl->writer);
         mImpl->compiledPlan.reset();
-        mImpl->pendingError = ExportError::None;
+        mImpl->mWriterReadyForCompletionAck = false;
+        mImpl->receiptAcknowledged          = false;
+        mImpl->pendingError                 = ExportError::None;
         mImpl->pendingMessage.clear();
         mImpl->startedAt            = {};
         mImpl->pausedAt             = {};
@@ -298,12 +314,33 @@ bool ExportCoordinator::finish() {
     return writer->requestFinish();
 }
 
+void ExportCoordinator::setDeferCompletionAck(bool defer) noexcept {
+    std::scoped_lock lock(mImpl->mutex);
+    mImpl->mDeferCompletionAck = defer;
+}
+
+bool ExportCoordinator::isWriterReadyForCompletionAck() const noexcept {
+    std::scoped_lock lock(mImpl->mutex);
+    mImpl->refreshWriterStatusLocked();
+    return mImpl->mWriterReadyForCompletionAck;
+}
+
+bool ExportCoordinator::acknowledgeCompletion(std::optional<std::uint64_t> finalBytesWritten) {
+    std::scoped_lock operationLock(mImpl->operationMutex);
+    std::scoped_lock lock(mImpl->mutex);
+    if (mImpl->currentStatus.state != ExportState::Finalizing || !mImpl->mWriterReadyForCompletionAck
+        || mImpl->pendingError != ExportError::None)
+        return false;
+    mImpl->completeLocked(finalBytesWritten);
+    return true;
+}
+
 void ExportCoordinator::fail(ExportError error, std::string message) {
     std::scoped_lock operationLock(mImpl->operationMutex);
     IFrameWriter*    writer = nullptr;
     {
         std::scoped_lock lock(mImpl->mutex);
-        if (!isExportActive(mImpl->currentStatus.state)) {
+        if (mImpl->mWriterReadyForCompletionAck || !isExportActive(mImpl->currentStatus.state)) {
             mImpl->setFailureLocked(error, std::move(message));
             return;
         }
@@ -318,10 +355,12 @@ void ExportCoordinator::cancel() {
     IFrameWriter*    writer = nullptr;
     {
         std::scoped_lock lock(mImpl->mutex);
-        mImpl->refreshWriterStatusLocked();
         if (!isExportActive(mImpl->currentStatus.state) || !mImpl->writer) return;
-        mImpl->pendingError = ExportError::None;
-        mImpl->pendingMessage.clear();
+        if (mImpl->mWriterReadyForCompletionAck) {
+            mImpl->setCancelledLocked();
+            return;
+        }
+        if (mImpl->currentStatus.state == ExportState::Cancelling) return;
         mImpl->currentStatus.state   = ExportState::Cancelling;
         mImpl->currentStatus.error   = ExportError::None;
         mImpl->currentStatus.message = "Cancelling export";
@@ -360,7 +399,9 @@ void ExportCoordinator::reset() {
         std::scoped_lock lock(mImpl->mutex);
         writer = std::move(mImpl->writer);
         mImpl->compiledPlan.reset();
-        mImpl->pendingError = ExportError::None;
+        mImpl->mWriterReadyForCompletionAck = false;
+        mImpl->receiptAcknowledged          = false;
+        mImpl->pendingError                 = ExportError::None;
         mImpl->pendingMessage.clear();
         mImpl->startedAt      = {};
         mImpl->pausedAt       = {};

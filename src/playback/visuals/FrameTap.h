@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "FrameCaptureTypes.h"
 
@@ -58,6 +58,7 @@ struct FrameTapBackendCapture {
     FrameTicket     ticket;
     uint64_t        captureId{};
     FrameSubmission submission;
+    FrameTapConfig  config{};
 };
 
 class FrameTap {

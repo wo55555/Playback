@@ -118,27 +118,25 @@ void PixelSourceExportCapture::pollFrameCapture() {}
 
 void PixelSourceExportCapture::onFrameReady() {
     if (!mReadPixels) return;
-    if (!mFrameTap.hasArmedCapture()) return;
-
-    auto const alphaKey   = mFrameTap.captureAlphaKey();
-    auto const downsample = mFrameTap.captureDownsample();
+    auto capture = mFrameTap.beginCapture();
+    if (!capture) return;
 
     uint32_t             width{};
     uint32_t             height{};
     std::vector<uint8_t> rgba;
     if (!mReadPixels(width, height, rgba)) {
-        mFrameTap.failActive(FrameTapError::MapFailed, "The export pixel source failed to read the framebuffer");
+        mFrameTap.fail(*capture, FrameTapError::MapFailed, "The export pixel source failed to read the framebuffer");
         return;
     }
     uint64_t bytes{};
     if (!fitsCapture(width, height, bytes) || rgba.size() < bytes) {
-        mFrameTap.failActive(FrameTapError::UnsupportedFormat, "The export pixel source returned an unsupported image");
+        mFrameTap
+            .fail(*capture, FrameTapError::UnsupportedFormat, "The export pixel source returned an unsupported image");
         return;
     }
 
-    auto capture = mFrameTap.beginCapture();
-    if (!capture) return;
-
+    auto const alphaKey      = capture->config.alphaKey;
+    auto const downsample    = capture->config.downsample;
     bool const canDownsample = downsample >= 2 && width >= downsample && height >= downsample
                             && (width % downsample) == 0 && (height % downsample) == 0;
     uint32_t const outWidth    = canDownsample ? (width / downsample) : width;

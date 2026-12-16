@@ -6453,6 +6453,26 @@ bool AndroidGameRuntime::setExportClockHooksEnabled(bool enable) {
 #endif
 }
 
+bool AndroidGameRuntime::isOfflineRenderClockAvailable() const noexcept {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    std::lock_guard lifecycleLock(mLifecycleMutex);
+    if (!mInitialized || mStopping.load(std::memory_order_acquire) || !mHookOwner) {
+        return false;
+    }
+    if (isExportClockHooksInstalled()) {
+        return true;
+    }
+
+    auto const& anchors = mDetourAnchors;
+    return isCodePtrInImage(anchors.timerAdvanceTimeVa, anchors)
+        && isCodePtrInImage(anchors.clientInstanceOnTickVa, anchors)
+        && isCodePtrInImage(anchors.gameRendererRenderCurrentFrameVa, anchors)
+        && isCodePtrInImage(anchors.mcUpdateGraphicsVa, anchors);
+#else
+    return false;
+#endif
+}
+
 bool AndroidGameRuntime::isExportClockHooksInstalled() const noexcept {
     return mExportClockHooked.load(std::memory_order_acquire)
         && mMcUpdateGraphicsHooked.load(std::memory_order_acquire);

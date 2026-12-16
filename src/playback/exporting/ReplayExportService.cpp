@@ -52,7 +52,10 @@ bool ReplayExportService::startExport(
         mCoordinator.fail(ExportError::CaptureUnavailable, "Game audio capture is unavailable for this export");
         return false;
     }
-    if (!mOptions.exportAvailable || !mDriver) return false;
+    if (!isExportAvailable()) {
+        mCoordinator.fail(ExportError::CaptureUnavailable, "The offline renderer or render clock is unavailable");
+        return false;
+    }
     // The coordinator treats a PNG sequence as always available, so a platform that cannot write one (or any other
     // format its probe rejects) is stopped here, before the driver installs its clock or pauses the replay.
     if (!isExportFormatAvailable(exportFormatForContainer(settings.container))) {

@@ -1,6 +1,7 @@
 #include "ExportPage.h"
 
 #include "InspectorCards.h"
+#include "playback/audio/ExternalAudioMixer.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/PropertyControls.h"
@@ -841,18 +842,24 @@ void ExportPage::drawAudioCard(EditorFrameContext const& ctx) {
     bool const supportsVideo         = ctx.state.capabilities.ffmpegVideoExport && traits.supportsVideoEncoding;
     bool const supportsGameAudio     = traits.supportsGameAudioCapture;
     bool const supportsExternalAudio = traits.supportsExternalAudio;
-    if (!supportsVideo && !supportsGameAudio && !supportsExternalAudio) return;
-
     auto&      s                    = mState.settings;
     bool const timelapseTrackActive = keyframe::hasActiveTimelapseTrack(*ctx.state.project);
     bool const fixedTimelapse       = s.timelapse && !timelapseTrackActive;
+    bool       gameAudio             = s.audio && !fixedTimelapse;
+    if (!supportsVideo && !supportsGameAudio && !supportsExternalAudio && !gameAudio) return;
+
+    bool const unavailable   = gameAudio && !supportsGameAudio;
+    bool const externalAudio = supportsExternalAudio && s.externalAudio
+                            && audio::external::hasPlayableExternalAudio(ctx.state.project->audioTracks);
     bool const muxes                = supportsVideo && ex::containerMuxesAudio(s.container);
     auto const codecIndex           = static_cast<std::size_t>(s.audioCodec);
 
     std::string const channels = s.audioStereo ? "playback.refactorEditor.export.audioStereo"_tr()
                                                : "playback.refactorEditor.export.audioMono"_tr();
     std::string       badge;
-    if (!s.audio && !s.externalAudio) {
+    if (unavailable) {
+        badge = trKey("playback.refactorEditor.export.gameAudioUnavailableShort");
+    } else if (!gameAudio && !externalAudio) {
         badge = "playback.refactorEditor.export.audioSummaryOff"_tr();
     } else if (!muxes) {
         badge = "WAV · " + channels;
@@ -864,25 +871,14 @@ void ExportPage::drawAudioCard(EditorFrameContext const& ctx) {
     std::string const   title = "playback.refactorEditor.export.tabAudio"_tr();
     CollapsibleCardSpec spec{"##export-audio", title.c_str(), badge};
     spec.badgeCompact = badge.substr(0, badge.rfind(" · "));
-    bool gameAudio    = s.audio && !fixedTimelapse;
-    bool extAudio     = s.externalAudio;
-    if (supportsGameAudio) {
-        spec.switchValue   = &gameAudio;
-        spec.switchEnabled = !fixedTimelapse;
-    } else {
-        spec.switchValue   = &extAudio;
-        spec.switchEnabled = true;
-    }
+    spec.switchValue   = &gameAudio;
+    spec.switchEnabled = !fixedTimelapse && (supportsGameAudio || gameAudio);
     bool const open = beginCollapsibleCard(spec, mState.audioOpen);
-    if (supportsGameAudio) {
-        if (!fixedTimelapse && gameAudio != s.audio) s.audio = gameAudio;
-    } else {
-        if (extAudio != s.externalAudio) s.externalAudio = extAudio;
-    }
+    if (!fixedTimelapse && gameAudio != s.audio) s.audio = gameAudio;
     if (!open) return;
 
-    if (supportsGameAudio && fixedTimelapse)
-        drawWrappedHint("playback.refactorEditor.export.gameAudioDisabledTimelapseHint"_tr());
+    if (unavailable) drawWrappedHint(trKey("playback.refactorEditor.export.gameAudioUnavailable"));
+    else if (fixedTimelapse) drawWrappedHint("playback.refactorEditor.export.gameAudioDisabledTimelapseHint"_tr());
     if (!muxes) {
         drawWrappedHint(trKey("playback.refactorEditor.export.disabledAudioSidecar"));
     } else {

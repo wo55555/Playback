@@ -57,6 +57,48 @@ playback::visuals::PixelSourceExportCapture captureOf(FakePixels& source) {
     );
 }
 
+void verifyReopenDuringReadback(bool failOldRead) {
+    FakePixels source;
+    source.fail = failOldRead;
+    playback::visuals::PixelSourceExportCapture capture(
+        [&](uint32_t& width, uint32_t& height, std::vector<uint8_t>& rgba) {
+            if (source.reads == 0) {
+                auto const claimed = capture.exportCaptureStatus();
+                EXPECT_FALSE(claimed.armed);
+                EXPECT_EQ(claimed.inFlightFrames, 1u);
+                capture.closeExportCapture();
+                EXPECT_TRUE(capture.openExportCapture(1, 1, std::nullopt));
+                EXPECT_TRUE(capture.armExportCapture(ticket(2)));
+            }
+            return source.read(width, height, rgba);
+        }
+    );
+    ASSERT_TRUE(capture.openExportCapture(1, 1, std::nullopt));
+    ASSERT_TRUE(capture.armExportCapture(ticket(1)));
+    capture.onFrameReady();
+
+    ASSERT_EQ(source.reads, 1);
+    auto const status = capture.exportCaptureStatus();
+    EXPECT_EQ(status.state, playback::visuals::FrameTapState::Active);
+    EXPECT_EQ(status.error, playback::visuals::FrameTapError::None);
+    EXPECT_TRUE(status.armed);
+    EXPECT_EQ(status.inFlightFrames, 0u);
+    EXPECT_EQ(status.bufferedFrames, 0u);
+    EXPECT_FALSE(capture.collectExportFrame({}).has_value());
+
+    source.fail = false;
+    source.rgba = solidRgba(42, 0, 0, 255);
+    capture.onFrameReady();
+    EXPECT_EQ(source.reads, 2);
+    auto frame = capture.collectExportFrame({});
+    ASSERT_TRUE(frame.has_value());
+    EXPECT_EQ(frame->ticket.frameIndex, 2u);
+    ASSERT_EQ(frame->pixels.size(), source.rgba.size());
+    EXPECT_EQ(static_cast<uint8_t>(frame->pixels[0]), 42);
+    playback::visuals::framePixelBufferPool().release(std::move(frame->pixels));
+    EXPECT_TRUE(capture.armExportCapture(ticket(3)));
+}
+
 } // namespace
 
 TEST(PixelSourceExportCaptureTest, OpenReportsActiveStatus) {
@@ -176,6 +218,12 @@ TEST(PixelSourceExportCaptureTest, ReadFailureReportsFault) {
     EXPECT_FALSE(capture.collectExportFrame({}).has_value());
     EXPECT_FALSE(capture.armExportCapture(ticket(5)));
 }
+
+TEST(PixelSourceExportCaptureTest, SuccessfulReadbackDoesNotDeliverToReopenedSession) {
+    verifyReopenDuringReadback(false);
+}
+
+TEST(PixelSourceExportCaptureTest, FailedReadbackDoesNotFaultReopenedSession) { verifyReopenDuringReadback(true); }
 
 TEST(PixelSourceExportCaptureTest, AlphaKeyFlagCarriedToFrame) {
     FakePixels source;

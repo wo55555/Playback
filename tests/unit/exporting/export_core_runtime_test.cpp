@@ -223,6 +223,36 @@ TEST(FrameTapTest, ArmsSubmitsCollectsAndTracksDrops) {
     EXPECT_EQ(tap.tryArm(session, ticket), visuals::FrameTapArmResult::Inactive);
 }
 
+TEST(FrameTapTest, UndrainedStartsKeepOnlyLatestCapacityWithoutBlockingCapture) {
+    constexpr uint32_t       capacity = 4;
+    constexpr uint32_t       count    = 50;
+    visuals::FrameTap        tap;
+    visuals::FrameTapSession session;
+    ASSERT_EQ(tap.open(visuals::FrameTapConfig{.capacity = capacity}, session), visuals::FrameTapOpenResult::Opened);
+
+    for (uint32_t i = 0; i < count; ++i) {
+        visuals::FrameTicket const ticket{.frameIndex = i, .ptsNumerator = i, .ptsDenominator = 60};
+        ASSERT_EQ(tap.tryArm(session, ticket), visuals::FrameTapArmResult::Armed);
+        auto const capture = tap.beginCapture();
+        ASSERT_TRUE(capture.has_value());
+        tap.complete(*capture, {});
+        auto const frame = tap.tryPop(session);
+        ASSERT_TRUE(frame.has_value());
+        EXPECT_EQ(frame->ticket.frameIndex, i);
+    }
+
+    for (uint32_t i = count - capacity; i < count; ++i) {
+        auto const started = tap.tryPopStarted(session);
+        ASSERT_TRUE(started.has_value());
+        EXPECT_EQ(started->ticket.frameIndex, i);
+    }
+    EXPECT_FALSE(tap.tryPopStarted(session).has_value());
+    EXPECT_EQ(tap.status(session).inFlightFrames, 0u);
+    EXPECT_EQ(tap.status(session).bufferedFrames, 0u);
+    tap.close(session);
+    EXPECT_EQ(tap.status(session).state, visuals::FrameTapState::Idle);
+}
+
 TEST(FrameWorkerPoolTest, ExecutesConcurrentJobsAndDrainsCleanly) {
     std::atomic<uint32_t> completedJobs{0};
     std::atomic<uint32_t> completedRows{0};

@@ -129,6 +129,8 @@ struct ServiceLog {
     int  exportBegins{};
     int  exportEnds{};
     int  clockHooks{};
+    int  throttleCalls{};
+    bool clockAvailable{true};
     bool clockInstalled{false};
     bool idleGuardInstalled{true};
     bool gameAudioAvailable{true};
@@ -348,6 +350,8 @@ struct ServiceHarness {
     [[nodiscard]] ExportDriverPlatformPort makePlatform() {
         ExportDriverPlatformPort port;
         port.isIdleDetectionGuardInstalled = [this] { return log.idleGuardInstalled; };
+        port.isOfflineRenderClockAvailable = [this] { return log.clockAvailable; };
+        port.setExportThrottlingDisabled   = [this](bool) { ++log.throttleCalls; };
         port.isOfflineRenderClockInstalled = [this] { return log.clockInstalled; };
         port.hookOfflineRenderClock        = [this](bool enable) {
             ++log.clockHooks;
@@ -359,6 +363,7 @@ struct ServiceHarness {
             ++log.exportBegins;
             return AudioExportBeginResult{true, {}};
         };
+        port.finalizeSidecar             = [] {};
         port.captureOutcome = [] { return AudioExportCaptureOutcome{false, {}, "No game audio captured"}; };
         port.exportEnd                   = [this] { ++log.exportEnds; };
         port.takeOfflineReplayTickPacing = [] { return runtime::OfflineReplayTickPacing{}; };
@@ -426,6 +431,25 @@ ExportSettings makeSettings(ExportContainer container = ExportContainer::PngSequ
     settings.audio         = false;
     settings.externalAudio = false;
     return settings;
+}
+
+TEST(ReplayExportServiceTest, PureAvailabilityRejectsUnavailableClockBeforeDriverStart) {
+    ServiceHarness harness;
+    harness.attachRenderer();
+    for (bool available : {true, true, false, false}) {
+        harness.log.clockAvailable = available;
+        EXPECT_EQ(harness.service->isExportAvailable(), available);
+        EXPECT_EQ(harness.log.clockHooks, 0);
+        EXPECT_EQ(harness.log.throttleCalls, 0);
+    }
+    EXPECT_FALSE(harness.service->startExport(makeSettings(), makeProject()));
+    EXPECT_EQ(harness.service->exportStatus().state, ExportState::Faulted);
+    EXPECT_EQ(harness.service->exportStatus().error, ExportError::CaptureUnavailable);
+    EXPECT_EQ(harness.log.clockHooks, 0);
+    EXPECT_EQ(harness.log.throttleCalls, 0);
+    EXPECT_EQ(harness.log.writerBuilds, 0);
+    EXPECT_EQ(harness.log.exportBegins, 0);
+    EXPECT_EQ(harness.session.setPausedCalls, 0);
 }
 
 // A2-R3-08: the service rejects unavailable game audio before the driver starts work.
@@ -506,7 +530,8 @@ TEST(ReplayExportServiceTest, StartRejectedWhenExportUnavailable) {
     EXPECT_FALSE(harness.service->isExportAvailable());
     EXPECT_FALSE(harness.service->startExport(makeSettings(), makeProject()));
 
-    EXPECT_EQ(harness.service->exportStatus().state, ExportState::Idle);
+    EXPECT_EQ(harness.service->exportStatus().state, ExportState::Faulted);
+    EXPECT_EQ(harness.service->exportStatus().error, ExportError::CaptureUnavailable);
     EXPECT_EQ(harness.log.writerBuilds, 0);
     EXPECT_EQ(harness.log.clockHooks, 0);
 }

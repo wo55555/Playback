@@ -472,6 +472,64 @@ TEST(ExportPageModelTest, ReportsExportReadinessFromClipsAndEncoderAvailability)
     EXPECT_NE(broken.issueLangKey, nullptr);
 }
 
+TEST(ExportPageModelTest, UnavailableCaptureOrClockBlocksExport) {
+    ExportSettings settings;
+    settings.resolutionX = 1920;
+    settings.resolutionY = 1080;
+    settings.endTick     = 200;
+    settings.audio       = false;
+    auto const caps      = makeSoftwareOnlyCaps();
+    ASSERT_TRUE(exportReadiness(settings, caps, false).ready);
+
+    auto const blocked = exportReadiness(
+        settings,
+        caps,
+        false,
+        "Software",
+        TransparentBackgroundBlock::None,
+        {.exportAvailable = false}
+    );
+    EXPECT_FALSE(blocked.ready);
+    EXPECT_STREQ(blocked.issueLangKey, "playback.refactorEditor.export.captureUnavailable");
+}
+
+TEST(ExportPageModelTest, UnavailableGameAudioBlocksOnlyRequestedRealtimeCapture) {
+    ExportSettings settings;
+    settings.resolutionX = 1920;
+    settings.resolutionY = 1080;
+    settings.endTick     = 200;
+    settings.audio       = true;
+    auto const caps      = makeSoftwareOnlyCaps();
+    auto const readiness = [&] {
+        return exportReadiness(
+            settings,
+            caps,
+            false,
+            "Software",
+            TransparentBackgroundBlock::None,
+            {.gameAudioCaptureAvailable = false}
+        );
+    };
+
+    auto const blocked = readiness();
+    EXPECT_FALSE(blocked.ready);
+    EXPECT_STREQ(blocked.issueLangKey, "playback.refactorEditor.export.gameAudioUnavailable");
+    EXPECT_TRUE(settings.audio);
+    EXPECT_TRUE(exportReadiness(settings, caps, false).ready);
+
+    settings.timelapse   = true;
+    auto const timelapse = readiness();
+    EXPECT_TRUE(timelapse.ready);
+    EXPECT_STREQ(timelapse.issueLangKey, nullptr);
+    EXPECT_TRUE(settings.audio);
+
+    settings.timelapse = false;
+    settings.audio     = false;
+    auto const silent  = readiness();
+    EXPECT_TRUE(silent.ready);
+    EXPECT_STREQ(silent.issueLangKey, nullptr);
+}
+
 TEST(ExportPageModelTest, BlocksReadinessWhenTransparentBackgroundIsUnavailable) {
     ExportSettings settings;
     settings.resolutionX           = 1920;

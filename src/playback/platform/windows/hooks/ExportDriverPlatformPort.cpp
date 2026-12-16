@@ -18,6 +18,7 @@ ExportDriverPlatformPort makeWindowsExportDriverPlatformPort() {
 
     port.hookOfflineRenderClock        = [](bool enable) { return hookOfflineRenderClock(enable); };
     port.isOfflineRenderClockInstalled = [] { return isOfflineRenderClockInstalled(); };
+    port.isOfflineRenderClockAvailable = [] { return isOfflineRenderClockAvailable(); };
 
     port.takeOfflineReplayTickPacing = [] { return runtime::takeOfflineReplayTickPacing(); };
 

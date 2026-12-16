@@ -4,6 +4,7 @@
 
 #include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExternalAudioMixer.h"
+#include "playback/core/replay/CameraSubjectPolicy.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 
 #include <algorithm>
@@ -15,6 +16,13 @@
 namespace playback::exporting {
 
 namespace {
+
+[[nodiscard]] bool clockAvailable(SoftwareOfflineRenderSources const& sources) {
+    if (!sources.presentedFrameCount) return false;
+    if (!sources.hookOfflineRenderClock) return true;
+    if (sources.isOfflineRenderClockAvailable) return sources.isOfflineRenderClockAvailable();
+    return sources.isOfflineRenderClockInstalled && sources.isOfflineRenderClockInstalled();
+}
 
 [[nodiscard]] bool clockReady(SoftwareOfflineRenderSources const& sources) {
     return sources.presentedFrameCount
@@ -94,12 +102,10 @@ public:
             return OfflineRenderClockPublishResult::Published;
         }
 
-        bool const firstPerson =
-            cameraSample && cameraSample->mode == state::editing::model::CameraKeyframeMode::FirstPerson;
-        bool const thirdPerson =
-            cameraSample && cameraSample->mode == state::editing::model::CameraKeyframeMode::ThirdPerson;
-        if (mSources.setSubjectHidden) mSources.setSubjectHidden(firstPerson);
-        if (mSources.setSubjectThirdPerson) mSources.setSubjectThirdPerson(thirdPerson);
+        auto const policy = cameraSample ? core::replay::evaluateCameraModeSubjectPolicy(cameraSample->mode)
+                                         : core::replay::CameraSubjectPolicy{};
+        if (mSources.setSubjectHidden) mSources.setSubjectHidden(policy.hideSubject);
+        if (mSources.setSubjectThirdPerson) mSources.setSubjectThirdPerson(policy.thirdPerson);
         if (mSources.advanceRenderTime) mSources.advanceRenderTime(sample.kind, sample.deltaTicks, true);
         return OfflineRenderClockPublishResult::Published;
     }
@@ -438,6 +444,7 @@ ExportDriverPlatformPort makeSoftwareExportDriverPlatformPort(SoftwareOfflineRen
         return hook ? hook(enable) : mode == SoftwareOfflineRenderTimingMode::SoftwareCounters;
     };
     port.isOfflineRenderClockInstalled = [sources] { return clockReady(sources); };
+    port.isOfflineRenderClockAvailable = [sources] { return clockAvailable(sources); };
     port.setExportThrottlingDisabled   = sources.setExportThrottlingDisabled;
     if (sources.takeTickPacing) port.takeOfflineReplayTickPacing = sources.takeTickPacing;
     port.mixExternalAudioForExport = [](CompiledExportPlan const&                             plan,
