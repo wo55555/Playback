@@ -219,8 +219,6 @@ TEST(GameRuntimeReplayNativePortsTest, CapabilitiesReflectNativePortsWithoutEnab
     EXPECT_TRUE(native.supportsHideParticles);
     EXPECT_TRUE(native.supportsSolidSky);
     EXPECT_TRUE(native.supportsBlockRaycast);
-    EXPECT_FALSE(native.ownsNativeObserverCamera);
-    EXPECT_FALSE(native.ownsNativeEntityRoster);
     EXPECT_EQ(h.backend.worldPicker(), &h.camera);
 
     h.backend.setNativePorts({});
@@ -232,8 +230,6 @@ TEST(GameRuntimeReplayNativePortsTest, CapabilitiesReflectNativePortsWithoutEnab
     EXPECT_FALSE(plain.supportsHideParticles);
     EXPECT_FALSE(plain.supportsSolidSky);
     EXPECT_FALSE(plain.supportsBlockRaycast);
-    EXPECT_FALSE(plain.ownsNativeObserverCamera);
-    EXPECT_FALSE(plain.ownsNativeEntityRoster);
     EXPECT_EQ(h.backend.worldPicker(), nullptr);
 }
 

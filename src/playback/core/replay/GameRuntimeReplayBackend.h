@@ -111,7 +111,7 @@ public:
     void applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch) override;
     void applyPersistentBlockUpdate(format::PersistentBlockUpdateEntry const& entry) override;
     void applyPersistentItemUpdate(format::PersistentItemUpdateEntry const& entry) override;
-    void beginDimensionChange(int32_t dimensionId) override;
+    void beginDimensionChange(int32_t dimensionId);
     void applyLocalPlayerPayload(std::string_view payload) override;
     void applyEntityMoves(std::span<core::format::EntityMoveSample const> moves) override;
     void onLocalViewSamples(std::span<ports::ReplayLocalViewSample const> samples) override;

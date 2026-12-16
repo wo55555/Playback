@@ -3,10 +3,10 @@
 #include "playback/exporting/IOfflineRenderFrameExecutor.h"
 #include "playback/exporting/OfflineRenderBoundary.h"
 #include "playback/exporting/ReplayExportService.h"
-#include "playback/ports/IReplayBackend.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 #include "playback/visuals/ExportFrameCapture.h"
 
+#include "testing/fakes/fake_replay_backend.h"
 #include "testing/test_framework.h"
 
 #include <chrono>
@@ -506,7 +506,7 @@ namespace playback::core::replay {
 namespace {
 
 // Only the pure-virtual backend methods. The export front end never reaches the world, so the rest stay defaulted.
-class FrontEndBackend final : public ports::IReplayBackend {
+class FrontEndBackend final : public playback::testing::StubReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
     void                                           setUsingPersistentChunks(bool) override {}

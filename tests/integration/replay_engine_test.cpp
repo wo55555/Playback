@@ -14,13 +14,13 @@
 #include "playback/platform/io/LibzipArchive.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IRecordingBackend.h"
-#include "playback/ports/IReplayBackend.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
+#include "testing/fakes/fake_replay_backend.h"
 #include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
 
@@ -57,7 +57,6 @@ using core::replay::ReplayWorldSpec;
 using platform::io::LibzipArchive;
 using ports::IGameRuntime;
 using ports::IRecordingBackend;
-using ports::IReplayBackend;
 using ports::IZipArchive;
 using ports::LivePose;
 using ports::RecordingBackendCapabilities;
@@ -354,7 +353,7 @@ private:
     }
 };
 
-class FakeReplayBackend final : public IReplayBackend {
+class FakeReplayBackend final : public playback::testing::StubReplayBackend {
 public:
     struct RecordedMemorySound {
         std::string          soundName;

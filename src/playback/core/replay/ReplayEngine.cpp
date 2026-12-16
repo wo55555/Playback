@@ -1290,9 +1290,6 @@ ReplayCameraController::FrameCameraOutput ReplayEngine::evaluateCameraPresentati
     CameraMode                                effectiveMode = CameraMode::Interpolated;
     ports::AudioListenerSample                listener{livePose.x, livePose.y, livePose.z, livePose.valid};
     auto const                                partial = caps.usesClientTickLoop ? previewPartialTick() : 0.0f;
-    bool const nativeFollow = caps.ownsNativeObserverCamera && mBackend.isNativeFollowingRecordedPlayer();
-    bool const nativeThird  = nativeFollow && mBackend.isNativeFollowThirdPerson();
-    auto const nativeChoice = nativeFollow ? mBackend.nativeUserSubjectChoice() : std::string{};
     {
         std::unique_lock lock(mMutex);
         auto const       camSampleTime = caps.usesClientTickLoop
@@ -1301,30 +1298,12 @@ ReplayCameraController::FrameCameraOutput ReplayEngine::evaluateCameraPresentati
         auto const       entityTime    = caps.usesClientTickLoop
                                            ? ReplayPlaybackClock::entitySample(mClock.appliedTick(), partial)
                                            : mClock.entityRenderSampleTime(true);
-        auto             sampleEye     = [&](ReplaySampleTime const& time, std::string const& choice) {
-            if (!caps.ownsNativeEntityRoster) return sampleEntityAnchorLocked(time, choice);
-            lock.unlock();
-            auto eye = mBackend.sampleNativeEntityAnchor(time, choice);
-            lock.lock();
-            return eye;
-        };
-        auto resolveFollow = [&](std::string const& choice) {
-            if (caps.ownsNativeEntityRoster) {
-                lock.unlock();
-                render.effectiveSubjectId = mBackend.resolveNativeSubjectRawId(choice);
-                lock.lock();
-            } else {
-                // Only the owned dispatch knows whether the empty recorder choice is bound.
-                render.effectiveSubjectId = mDispatch->resolveSubjectRawId(choice);
-            }
+        auto             resolveFollow = [&](std::string const& choice) {
+            // Only the owned dispatch knows whether the empty recorder choice is bound.
+            render.effectiveSubjectId = mDispatch->resolveSubjectRawId(choice);
             render.followingRecorder = choice.empty() || render.effectiveSubjectId == protocol::kRecordedPlayerUniqueId;
-            if (entityTime) render.eyeAnchor = sampleEye(*entityTime, choice);
+            if (entityTime) render.eyeAnchor = sampleEntityAnchorLocked(*entityTime, choice);
         };
-        if (caps.ownsNativeObserverCamera) {
-            if (nativeFollow) mCamera.setSubjectChoice(nativeChoice);
-            mCamera.setFollowRecordedPlayer(nativeFollow);
-            mCamera.setFollowThirdPerson(nativeThird);
-        }
         bool const exportActive = mExport.phase() != ReplayExportTimelinePhase::Inactive;
         if (exportActive) {
             effectiveMode          = mExport.shotMode();
@@ -1371,8 +1350,8 @@ ReplayCameraController::FrameCameraOutput ReplayEngine::evaluateCameraPresentati
                 mLiveSession,
                 camSampleTime,
                 render.eyeAnchor,
-                [&sampleEye, &render](ReplaySampleTime const& time, std::string const& choice) {
-                    render.eyeAnchor = sampleEye(time, choice);
+                [this, &render](ReplaySampleTime const& time, std::string const& choice) {
+                    render.eyeAnchor = sampleEntityAnchorLocked(time, choice);
                     return render.eyeAnchor;
                 },
                 livePose,
@@ -1722,9 +1701,6 @@ std::optional<ReplaySampleTime> ReplayEngine::getCameraRenderSampleTime() const 
 
 std::optional<keyframe::CameraRenderState>
 ReplayEngine::sampleEntityAnchor(ReplaySampleTime const& time, std::string const& choice) const {
-    if (mBackend.capabilities().ownsNativeEntityRoster) {
-        return mBackend.sampleNativeEntityAnchor(time, choice);
-    }
     std::lock_guard lock(mMutex);
     return sampleEntityAnchorLocked(time, choice);
 }
@@ -1751,7 +1727,7 @@ std::optional<ports::CapturedCameraPose> ReplayEngine::captureClientCamera() con
         if (auto backendPose = mBackend.captureClientCamera()) {
             return backendPose;
         }
-        if (mBackend.capabilities().ownsNativeObserverCamera || !isActive()) {
+        if (!isActive()) {
             return std::nullopt;
         }
     }
@@ -1774,34 +1750,21 @@ std::optional<ports::CapturedCameraPose> ReplayEngine::captureClientCamera() con
 }
 
 ports::OrbitCameraSnapshot ReplayEngine::thirdPersonOrbitSnapshot() const {
-    if (mBackend.capabilities().ownsNativeObserverCamera) {
-        return mBackend.nativeThirdPersonOrbitSnapshot();
-    }
     std::lock_guard lock(mMutex);
     return mCamera.thirdPersonOrbitSnapshot();
 }
 
 std::string ReplayEngine::userReplaySubjectChoice() const {
-    if (mBackend.capabilities().ownsNativeObserverCamera) {
-        return mBackend.nativeUserSubjectChoice();
-    }
     std::lock_guard lock(mMutex);
     return mCamera.userSubjectChoice();
 }
 
 void ReplayEngine::setReplaySubjectChoice(std::string choice) {
-    if (mBackend.capabilities().ownsNativeObserverCamera) {
-        mBackend.setNativeSubjectChoice(std::move(choice));
-        return;
-    }
     std::lock_guard lock(mMutex);
     mCamera.setSubjectChoice(std::move(choice));
 }
 
 std::optional<int64_t> ReplayEngine::resolveReplaySubjectRawId(std::string const& choice) const {
-    if (mBackend.capabilities().ownsNativeEntityRoster) {
-        return mBackend.resolveNativeSubjectRawId(choice);
-    }
     std::lock_guard lock(mMutex);
     if (choice.empty() && mPublishedSnapshot->isOpen) return protocol::kRecordedPlayerUniqueId;
     return mPublishedSnapshot->poses->resolveSubjectRawId(choice);
@@ -1818,46 +1781,26 @@ uint64_t ReplayEngine::entityBindingRevision() const {
 }
 
 bool ReplayEngine::isFollowingRecordedPlayer() const noexcept {
-    if (mBackend.capabilities().ownsNativeObserverCamera) {
-        return mBackend.isNativeFollowingRecordedPlayer();
-    }
     return mFollowingRecordedPlayerAtomic.load(std::memory_order_acquire);
 }
 
 void ReplayEngine::setFollowRecordedPlayer(bool follow) {
-    if (mBackend.capabilities().ownsNativeObserverCamera) {
-        mBackend.setNativeFollowRecordedPlayer(follow);
-        mFollowingRecordedPlayerAtomic.store(follow, std::memory_order_release);
-        return;
-    }
     std::lock_guard lock(mMutex);
     mCamera.setFollowRecordedPlayer(follow);
     mFollowingRecordedPlayerAtomic.store(follow, std::memory_order_release);
 }
 
 bool ReplayEngine::isFollowThirdPerson() const noexcept {
-    if (mBackend.capabilities().ownsNativeObserverCamera) {
-        return mBackend.isNativeFollowThirdPerson();
-    }
     return mFollowThirdPersonAtomic.load(std::memory_order_acquire);
 }
 
 void ReplayEngine::setFollowThirdPerson(bool thirdPerson) {
-    if (mBackend.capabilities().ownsNativeObserverCamera) {
-        mBackend.setNativeFollowThirdPerson(thirdPerson);
-        mFollowThirdPersonAtomic.store(thirdPerson, std::memory_order_release);
-        return;
-    }
     std::lock_guard lock(mMutex);
     mCamera.setFollowThirdPerson(thirdPerson);
     mFollowThirdPersonAtomic.store(thirdPerson, std::memory_order_release);
 }
 
 void ReplayEngine::adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, float deltaDistance) {
-    if (mBackend.capabilities().ownsNativeObserverCamera) {
-        mBackend.adjustNativeThirdPersonOrbit(deltaYaw, deltaPitch, deltaDistance);
-        return;
-    }
     bool const                                 joined = hasJoinedReplayWorld();
     std::lock_guard                            lock(mMutex);
     std::optional<keyframe::CameraRenderState> followedAnchor;
@@ -1870,36 +1813,22 @@ void ReplayEngine::adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, floa
 }
 
 void ReplayEngine::adjustFreeCamera(float forward, float right, float up, float deltaYaw, float deltaPitch) {
-    if (mBackend.capabilities().ownsNativeObserverCamera) {
-        mBackend.adjustNativeFreeCamera(forward, right, up, deltaYaw, deltaPitch);
-        return;
-    }
     std::lock_guard lock(mMutex);
     mCamera.adjustFreeCamera(forward, right, up, deltaYaw, deltaPitch);
 }
 
 void ReplayEngine::resetThirdPersonOrbit() {
-    if (mBackend.capabilities().ownsNativeObserverCamera) {
-        mBackend.resetNativeThirdPersonOrbit();
-        return;
-    }
     std::lock_guard lock(mMutex);
     mCamera.resetThirdPersonOrbit();
 }
 
 void ReplayEngine::requestParkObserver(keyframe::CameraRenderState const& pose) {
-    bool const native = mBackend.capabilities().ownsNativeObserverCamera;
-    if (native) mBackend.requestNativeParkObserver(pose);
     std::lock_guard lock(mMutex);
-    if (!native) mCamera.parkObserver(pose);
+    mCamera.parkObserver(pose);
     mPendingObserverPark = pose;
 }
 
 void ReplayEngine::requestTeleportToRecordedPlayer() {
-    if (mBackend.capabilities().ownsNativeObserverCamera) {
-        mBackend.requestNativeTeleportToRecordedPlayer();
-        return;
-    }
     bool const      joined = hasJoinedReplayWorld();
     std::lock_guard lock(mMutex);
     auto const      sampleTime = mClock.entityRenderSampleTime(joined || mActive.load(std::memory_order_acquire));
@@ -1913,9 +1842,6 @@ void ReplayEngine::requestTeleportToRecordedPlayer() {
 }
 
 std::vector<ports::ReplayPlayerInfo> ReplayEngine::replayPlayers() const {
-    if (mBackend.capabilities().ownsNativeEntityRoster) {
-        return mBackend.nativeReplayPlayers();
-    }
     std::lock_guard                      lock(mMutex);
     std::vector<ports::ReplayPlayerInfo> out;
     if (mPublishedSnapshot->isOpen) {
@@ -1964,9 +1890,6 @@ std::vector<ports::ReplayPlayerInfo> ReplayEngine::replayPlayers() const {
 }
 
 std::vector<ports::ReplayEntityInfo> ReplayEngine::replayEntities() const {
-    if (mBackend.capabilities().ownsNativeEntityRoster) {
-        return mBackend.nativeReplayEntities();
-    }
     std::lock_guard                      lock(mMutex);
     auto const                           cam = mCamera.freeCamera();
     std::vector<ports::ReplayEntityInfo> out;
@@ -2167,9 +2090,6 @@ ReplayEngine::exportTimelineSettleLocked(ports::ReplayWorldState const& world, b
 }
 
 std::optional<keyframe::CameraRenderState> ReplayEngine::currentCameraViewpoint() const noexcept {
-    if (mBackend.capabilities().ownsNativeObserverCamera) {
-        return mBackend.nativeCurrentCameraViewpoint();
-    }
     // The live actor can be parked on a keyframe while the editor displays the controller's free camera.
     if (!mBackend.capabilities().usesFreeCameraViewpoint) {
         if (!isReadyForExport()) return std::nullopt;
@@ -2416,13 +2336,9 @@ bool ReplayEngine::isReadyForExport() const {
 }
 
 void ReplayEngine::setShotSubject(std::optional<std::string> subject) {
-    bool const nativeObserver = mBackend.capabilities().ownsNativeObserverCamera;
-    if (nativeObserver) {
-        mBackend.setNativeShotSubject(subject);
-    }
     {
         std::lock_guard lock(mMutex);
-        if (!nativeObserver && mCamera.shotSubjectOverride() == subject) return;
+        if (mCamera.shotSubjectOverride() == subject) return;
         if (subject) {
             mCamera.setShotSubjectOverride(std::move(subject));
         } else {

@@ -15,9 +15,9 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
-#include "playback/ports/IReplayBackend.h"
 #include "playback/ports/PacketCodec.h"
 #include "testing/fakes/fake_game_runtime.h"
+#include "testing/fakes/fake_replay_backend.h"
 #include "testing/fakes/fake_zip_archive.h"
 #include "testing/playback_archive_writer.h"
 #include "testing/test_framework.h"
@@ -34,22 +34,9 @@ using playback::core::protocol::kRecordedPlayerUniqueId;
 using playback::testing::fakes::FakeZipArchive;
 using ports::MinimalAddPlayerSpec;
 
-class CountingReplayBackend final : public ports::IReplayBackend {
+class CountingReplayBackend final : public playback::testing::StubReplayBackend {
 public:
-    [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
-    void                                           setUsingPersistentChunks(bool) override {}
-    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
-        return ports::ServerResourcePackStatus::None;
-    }
-
     [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override { return true; }
-    void               leaveReplayWorld() override {}
-    [[nodiscard]] ports::ReplayWorldState worldState() const override { return {}; }
-
-    void applyConfigurationPacket(uint16_t, std::string_view) override {}
-    void applyGamePacket(uint16_t, std::string_view) override {}
-    void beginSnapshot(int32_t, format::PlaybackSnapshotContext const&) override {}
-    void onTickAdvanced(int32_t, bool) override {}
 };
 
 [[nodiscard]] PlaybackSnapshotContext poseContext(float x, float y, float z, bool hasView) {

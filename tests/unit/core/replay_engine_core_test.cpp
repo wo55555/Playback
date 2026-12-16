@@ -40,6 +40,7 @@
 #include "playback/state/editing/models/Track.h"
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
+#include "testing/fakes/fake_replay_backend.h"
 #include "testing/fakes/fake_zip_archive.h"
 #include "testing/playback_archive_writer.h"
 #include "testing/test_framework.h"
@@ -1544,7 +1545,7 @@ TEST(ReplayMemorySoundPolicyTest, EffectiveVolumeAttenuatesNon3DSoundsOutsideFir
     return std::move(buf.mBuffer);
 }
 
-class PackStatusReplayBackend final : public ports::IReplayBackend {
+class PackStatusReplayBackend final : public playback::testing::StubReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
     void                                           setUsingPersistentChunks(bool) override {}
@@ -1569,7 +1570,7 @@ public:
     ports::ReplayWorldState world{};
 };
 
-class SpecCapturingReplayBackend final : public ports::IReplayBackend {
+class SpecCapturingReplayBackend final : public playback::testing::StubReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
     void                                           setUsingPersistentChunks(bool) override {}
@@ -2075,7 +2076,7 @@ TEST(GameRuntimeReplayBackendTest, ClearsTrackedObjectivesBeforeNextSnapshot) {
 
 // --- Export dispatch contract ---
 
-class CountingReplayBackend final : public ports::IReplayBackend {
+class CountingReplayBackend final : public playback::testing::StubReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
     void                                           setUsingPersistentChunks(bool) override {}
@@ -2445,7 +2446,7 @@ TEST(ReplayBackendExportContractTest, ReportsSettledOnlyWhenBothQueuesDrain) {
     EXPECT_EQ(runtime.cameraOverrideCalls, 1);
 }
 
-class SpawnCaptureReplayBackend final : public ports::IReplayBackend {
+class SpawnCaptureReplayBackend final : public playback::testing::StubReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
     void                                           setUsingPersistentChunks(bool) override {}
@@ -2638,7 +2639,7 @@ TEST(ReplayEngineTest, FreeCameraStaysAtInitialSeedWhenAnchorAppearsLater) {
     );
 }
 
-class R2ContractReplayBackend : public ports::IReplayBackend {
+class R2ContractReplayBackend : public playback::testing::StubReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override {
         ports::ReplayBackendCapabilities caps;
@@ -3452,7 +3453,7 @@ TEST(ReplayArchiveDispatchTest, InterruptsAndResumesMidTickWithoutReplayingPacke
 
 // --- R2 ReplayEngine hooks & tickClientTick contract tests ---
 
-class R2EngineHooksReplayBackend final : public ports::IReplayBackend {
+class R2EngineHooksReplayBackend final : public playback::testing::StubReplayBackend {
 public:
     ports::ReplayBackendCapabilities caps{};
     ports::ReplayWorldState          world{};
@@ -3589,31 +3590,8 @@ public:
         return true;
     }
 
-    // Native observer & roster overrides
-    [[nodiscard]] std::optional<keyframe::CameraRenderState>
-    sampleNativeEntityAnchor(ReplaySampleTime const&, std::string_view) const override {
-        return nativeAnchor;
-    }
-    [[nodiscard]] std::optional<int64_t> resolveNativeSubjectRawId(std::string_view choice) const override {
-        lastResolvedChoice = std::string(choice);
-        return nativeSubjectRawId;
-    }
-    [[nodiscard]] std::vector<ports::ReplayPlayerInfo> nativeReplayPlayers() const override { return nativePlayers; }
-    [[nodiscard]] std::vector<ports::ReplayEntityInfo> nativeReplayEntities() const override { return nativeEntities; }
-    [[nodiscard]] ports::OrbitCameraSnapshot nativeThirdPersonOrbitSnapshot() const override { return nativeOrbit; }
-    void setNativeShotSubject(std::optional<std::string> subject) override { nativeShotSubject = std::move(subject); }
     void invalidateEntityVisibility() noexcept override { ++invalidateEntityVisibilityCount; }
-    [[nodiscard]] bool isNativeFollowingRecordedPlayer() const noexcept override { return nativeFollowRecordedPlayer; }
-    void               setNativeFollowRecordedPlayer(bool follow) override { nativeFollowRecordedPlayer = follow; }
-    [[nodiscard]] bool isNativeFollowThirdPerson() const noexcept override { return nativeFollowThirdPerson; }
-    void               setNativeFollowThirdPerson(bool thirdPerson) override { nativeFollowThirdPerson = thirdPerson; }
-    void               setObserverPose(keyframe::CameraRenderState const& pose) override {
-        ++observerPoseCalls;
-        lastObserverPose = pose;
-    }
-    [[nodiscard]] std::optional<keyframe::CameraRenderState> nativeCurrentCameraViewpoint() const noexcept override {
-        return nativeViewpoint;
-    }
+    void setObserverPose(keyframe::CameraRenderState const&) override { ++observerPoseCalls; }
 
     // Recorded state
     ports::MutationGateStatus                     snapshotGate{ports::MutationGateStatus::Ready};
@@ -3657,19 +3635,8 @@ public:
     std::size_t                                   interruptAfterGamePacketCount{0};
     std::vector<std::pair<uint16_t, std::string>> gamePackets;
 
-    std::vector<ports::ReplayPlayerInfo>       nativePlayers;
-    std::vector<ports::ReplayEntityInfo>       nativeEntities;
-    std::optional<keyframe::CameraRenderState> nativeAnchor;
-    std::optional<int64_t>                     nativeSubjectRawId;
-    mutable std::string                        lastResolvedChoice;
-    ports::OrbitCameraSnapshot                 nativeOrbit{};
-    std::optional<std::string>                 nativeShotSubject;
-    int                                        invalidateEntityVisibilityCount{0};
-    bool                                       nativeFollowRecordedPlayer{false};
-    bool                                       nativeFollowThirdPerson{false};
-    std::optional<keyframe::CameraRenderState> nativeViewpoint;
-    int                                        observerPoseCalls{0};
-    std::optional<keyframe::CameraRenderState> lastObserverPose;
+    int invalidateEntityVisibilityCount{0};
+    int observerPoseCalls{0};
 };
 
 [[nodiscard]] bool writeMultiChunkR2Archive(
@@ -3679,7 +3646,8 @@ public:
     int                          chunkCount,
     bool                         includeConfigPacket,
     std::string*                 error,
-    bool                         forceChunkSnapshots = false
+    bool                         forceChunkSnapshots = false,
+    bool                         includePlayer       = false
 ) {
     std::vector<ports::ZipWriteEntry> entries;
     format::PlaybackMeta              meta;
@@ -3706,6 +3674,14 @@ public:
         );
         if (chunk == 0 && includeConfigPacket) {
             writer.writeConfigurationPacket(PacketIds::SetTime, "cfg_pkt");
+        }
+        if (includePlayer) {
+            MinimalAddPlayerSpec player{};
+            player.uuid      = kAliceUuid;
+            player.name      = "Alice";
+            player.uniqueId  = 2001;
+            player.runtimeId = 5001;
+            writer.writeGamePacket(PacketIds::AddPlayer, ports::packetCodec().encodeMinimalAddPlayer(player));
         }
         writer.endSnapshot();
         for (int t = 0; t < ticksPerChunk; ++t) {
@@ -4049,21 +4025,10 @@ TEST(ReplayEngineTest, R2ArchiveOpenCompatStatsAndPassThroughHooks) {
 
     R2EngineHooksReplayBackend backend;
     backend.caps.supportsAsyncWorldReload = true;
-    backend.caps.ownsNativeObserverCamera = true;
-    backend.caps.ownsNativeEntityRoster   = true;
+    backend.caps.usesFreeCameraViewpoint  = true;
     backend.world                         = ports::ReplayWorldState{.active = true, .joined = true, .ready = true};
     backend.mergeDroppedPackets           = 3;
     backend.mergeDroppedEntities          = 2;
-    backend.nativePlayers                 = {
-        ports::ReplayPlayerInfo{.uuid = "u-1", .name = "Steve", .recorder = true, .present = true},
-    };
-    backend.nativeEntities = {
-        ports::ReplayEntityInfo{.choice = "ent-1", .label = "Zombie", .x = 1.0f, .y = 64.0f, .z = 2.0f},
-    };
-    backend.nativeAnchor       = keyframe::CameraRenderState{3.0f, 68.0f, 5.0f, 45.0f, -10.0f, 0.0f, 70.0f};
-    backend.nativeSubjectRawId = 987654LL;
-    backend.nativeOrbit        = ports::OrbitCameraSnapshot{.yaw = 120.0f, .pitch = 15.0f, .distance = 6.5f};
-    backend.nativeViewpoint    = keyframe::CameraRenderState{9.0f, 72.0f, -3.0f, 90.0f, 0.0f, 0.0f, 80.0f};
 
     ReplayEngine engine(backend);
     ASSERT_TRUE(engine.start("memory/r2_hooks.playback"));
@@ -4095,41 +4060,23 @@ TEST(ReplayEngineTest, R2ArchiveOpenCompatStatsAndPassThroughHooks) {
     engine.publishCompatSnapshot();
     EXPECT_EQ(backend.publishCompatSnapshotCount, 1);
 
-    // Native observer / roster delegation
-    auto const players = engine.replayPlayers();
-    ASSERT_EQ(players.size(), 1u);
-    EXPECT_EQ(players[0].name, "Steve");
-
-    auto const entities = engine.replayEntities();
-    ASSERT_EQ(entities.size(), 1u);
-    EXPECT_EQ(entities[0].choice, "ent-1");
-
-    auto const anchor = engine.sampleEntityAnchor(ReplaySampleTime{0, 1}, "ent-1");
-    ASSERT_TRUE(anchor.has_value());
-    EXPECT_FLOAT_EQ(anchor->x, 3.0f);
-
-    auto const rawId = engine.resolveReplaySubjectRawId("ent-1");
-    ASSERT_TRUE(rawId.has_value());
-    EXPECT_EQ(*rawId, 987654LL);
-    EXPECT_EQ(backend.lastResolvedChoice, "ent-1");
-
+    // Core camera state and visibility invalidation
     engine.setFollowRecordedPlayer(true);
     EXPECT_TRUE(engine.isFollowingRecordedPlayer());
-    EXPECT_TRUE(backend.nativeFollowRecordedPlayer);
 
     engine.setFollowThirdPerson(true);
     EXPECT_TRUE(engine.isFollowThirdPerson());
-    EXPECT_TRUE(backend.nativeFollowThirdPerson);
-
-    EXPECT_FLOAT_EQ(engine.thirdPersonOrbitSnapshot().distance, 6.5f);
+    auto const initialDistance = engine.thirdPersonOrbitSnapshot().distance;
+    engine.adjustThirdPersonOrbit(0.0f, 0.0f, 2.5f);
+    EXPECT_GT(engine.thirdPersonOrbitSnapshot().distance, initialDistance);
 
     auto const viewpoint = engine.currentCameraViewpoint();
     ASSERT_TRUE(viewpoint.has_value());
-    EXPECT_FLOAT_EQ(viewpoint->fov, 80.0f);
+    EXPECT_TRUE(std::isfinite(viewpoint->fov));
 
+    int const previousInvalidations = backend.invalidateEntityVisibilityCount;
     engine.setShotSubject(std::string("ent-1"));
-    EXPECT_EQ(backend.nativeShotSubject, std::optional<std::string>("ent-1"));
-    EXPECT_GE(backend.invalidateEntityVisibilityCount, 1);
+    EXPECT_GT(backend.invalidateEntityVisibilityCount, previousInvalidations);
 
     // Async reload: leaveReplayWorld must run before schedulePendingReload, and tick is clamped
     backend.callOrder.clear();
@@ -4495,12 +4442,11 @@ TEST(ReplayEngineTest, R3PrepClientTickMidTickInterruptSkipsAfterAdvanceUntilRes
     engine.requestStop();
 }
 
-class PreviewAndExportCameraReplayBackend final : public ports::IReplayBackend {
+class PreviewAndExportCameraReplayBackend final : public playback::testing::StubReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override {
         ports::ReplayBackendCapabilities caps;
-        caps.usesClientTickLoop     = false;
-        caps.ownsNativeEntityRoster = false;
+        caps.usesClientTickLoop = false;
         return caps;
     }
     void                                          setUsingPersistentChunks(bool) override {}
@@ -4665,7 +4611,6 @@ TEST(ReplayEngineTest, TickFramePreviewSamplesCustomThirdPersonAndLookAtWithoutD
 
     PreviewAndExportCameraReplayBackend backend;
     ASSERT_FALSE(backend.capabilities().usesClientTickLoop);
-    ASSERT_FALSE(backend.capabilities().ownsNativeEntityRoster);
 
     ReplayEngine engine(backend);
     ASSERT_TRUE(engine.start("memory/android_preview_deadlock.playback"));
@@ -4716,7 +4661,6 @@ TEST(ReplayEngineTest, TickFrameSkipsPreviewCameraAndSamplingDuringActiveExport)
 
     PreviewAndExportCameraReplayBackend backend;
     ASSERT_FALSE(backend.capabilities().usesClientTickLoop);
-    ASSERT_FALSE(backend.capabilities().ownsNativeEntityRoster);
 
     ReplayEngine engine(backend);
     ASSERT_TRUE(engine.start("memory/android_export_camera_guard.playback"));
@@ -4821,21 +4765,21 @@ TEST(ReplayEngineTest, SnapshotQueriesRemainConsistentUnderConcurrentReads) {
     ScopedFakeZipArchive   scopedZip(zip);
 
     std::string err;
-    ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/concurrent_snapshot_reads.playback", 6, 3, false, &err)) << err;
+    auto const  path = "memory/concurrent_snapshot_reads.playback";
+    ASSERT_TRUE(writeMultiChunkR2Archive(zip, path, 6, 3, false, &err, false, true)) << err;
 
     R2EngineHooksReplayBackend backend;
-    backend.caps.usesClientTickLoop     = false;
-    backend.caps.ownsNativeEntityRoster = true;
+    backend.caps.usesClientTickLoop = false;
     backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = true, .networkReady = true};
-    backend.nativePlayers = {
-        ports::ReplayPlayerInfo{.uuid = "u-1", .name = "Steve", .recorder = true, .present = true},
-    };
-    backend.nativeEntities = {
-        ports::ReplayEntityInfo{.choice = "ent-1", .label = "Zombie", .x = 1.0f, .y = 64.0f, .z = 2.0f},
-    };
 
     ReplayEngine engine(backend);
-    ASSERT_TRUE(engine.start("memory/concurrent_snapshot_reads.playback"));
+    ASSERT_TRUE(engine.start(path));
+    engine.tickFrame(0.05f);
+    auto const playerCount = engine.replayPlayers().size();
+    auto const entityCount = engine.replayEntities().size();
+    ASSERT_GE(playerCount, 1u);
+    ASSERT_GE(entityCount, 1u);
+    ASSERT_TRUE(engine.resolveReplaySubjectRawId(formatUuidString(kAliceUuid)).has_value());
     ASSERT_TRUE(engine.setPaused(false));
 
     std::atomic<bool> writerDone{false};
@@ -4869,9 +4813,9 @@ TEST(ReplayEngineTest, SnapshotQueriesRemainConsistentUnderConcurrentReads) {
             }
 
             auto const players = engine.replayPlayers();
-            EXPECT_EQ(players.size(), 1u);
+            EXPECT_EQ(players.size(), playerCount);
             auto const entities = engine.replayEntities();
-            EXPECT_EQ(entities.size(), 1u);
+            EXPECT_EQ(entities.size(), entityCount);
 
             auto const report = engine.compatibilityReport();
             EXPECT_EQ(report.mode, format::ReplayCompatibilityMode::SameProtocol);

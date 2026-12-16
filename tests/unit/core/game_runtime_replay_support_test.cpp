@@ -13,6 +13,7 @@
 #include "playback/ports/PacketCodec.h"
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
+#include "testing/fakes/fake_replay_backend.h"
 #include "testing/fakes/fake_zip_archive.h"
 #include "testing/playback_archive_writer.h"
 
@@ -1673,7 +1674,7 @@ TEST(GameRuntimeReplaySupportTest, SeekDrainPendingStaysIndependentOfSeekFreezeC
 }
 
 TEST(GameRuntimeReplaySupportTest, ReplayArchiveDispatchPersistentChunkFallbackPropagatesToBackend) {
-    class FallbackSpyBackend final : public ports::IReplayBackend {
+    class FallbackSpyBackend final : public playback::testing::StubReplayBackend {
     public:
         [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override {
             ports::ReplayBackendCapabilities caps;
