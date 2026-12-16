@@ -29,6 +29,7 @@
 #endif
 
 #include <format>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 
@@ -43,7 +44,22 @@ lastPacket(WindowsNativeWorldLaunch::ConfigurationPackets packets, MinecraftPack
     return nullptr;
 }
 
+IResourcePackRepository* replayPackRepository() noexcept {
+    try {
+        auto client = game::clientInstance();
+        return client ? std::addressof(client->getResourcePackRepository()) : nullptr;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 } // namespace
+
+bool WindowsNativeWorldLaunch::areResourcePacksReady() const noexcept { return replayPackRepository() != nullptr; }
+
+ports::ServerResourcePackStatus WindowsNativeWorldLaunch::replayResourcePackStatus() const noexcept {
+    return serverResourcePackStatus();
+}
 
 bool WindowsNativeWorldLaunch::mountReplayResourcePacks(
     std::filesystem::path const& replayFile,
@@ -70,9 +86,6 @@ bool WindowsNativeWorldLaunch::mountReplayResourcePacks(
     };
 
     try {
-        auto client = game::clientInstance();
-        if (!client) throw std::runtime_error("Unable to mount replay resource packs without a client");
-
         std::shared_ptr<ResourcePacksInfoPacket> info;
         if (auto const* serialized = lastPacket(packets, MinecraftPacketIds::ResourcePacksInfo)) {
             info = std::static_pointer_cast<ResourcePacksInfoPacket>(decodePacket(*serialized));
@@ -88,37 +101,37 @@ bool WindowsNativeWorldLaunch::mountReplayResourcePacks(
             return disableReplayResourcePacks(error);
         }
 
-        bool  mountFailed = false;
-        auto& repository  = client->getResourcePackRepository();
-        if (info) {
+        auto* repository = replayPackRepository();
+        if (!repository) {
+            if (error) *error = "Replay resource-pack repository is unavailable";
+            mServerResourcePackStatus.store(ports::ServerResourcePackStatus::Unavailable, std::memory_order_release);
+            return false;
+        }
+        if (!mReplayHasServerResourcePacks && core::io::packs::inspectReplayEmbeddedPacks(replayFile)) {
+            throw std::runtime_error("Embedded replay resource packs have no recorded pack identities");
+        }
+        // A recording without packs may omit the entire handshake, but never just one half.
+        if (!info && !stack) return true;
+        if (!info || !stack) throw std::runtime_error("Incomplete recorded resource-pack handshake");
+
+        if (mReplayHasServerResourcePacks) {
             auto keys                        = game::compat::collectPacksInfoKeys(*info);
             mReplayCachedResourcePacksLoaded = true;
-            repository.addCachedResourcePacks(&keys);
-            // Embedded packs take precedence over the local download cache.
+            repository->addCachedResourcePacks(&keys);
             try {
-                mMountedReplayPacks = io::packs::mountReplayPacks(repository, *info, mReplayFilePath);
+                mMountedReplayPacks = io::packs::mountReplayPacks(*repository, *info, mReplayFilePath);
             } catch (std::exception const& exception) {
-                mountFailed = true;
-                ports::portLogger().warn(
-                    "Unable to mount embedded resource packs, using the local cache: {}",
-                    exception.what()
-                );
+                ports::logWarn("Unable to mount embedded resource packs; checking local cache: {}", exception.what());
             }
-        }
-
-        if (!stack || !info) {
-            if (mReplayHasServerResourcePacks) {
-                mServerResourcePackStatus.store(ports::ServerResourcePackStatus::Failed, std::memory_order_release);
+            // A mount path only tracks extraction ownership. Both sources must satisfy the full stack.
+            if (!io::packs::areReplayPacksReady(*repository, *info, stack.get())) {
+                throw std::runtime_error("Required replay resource packs are missing from the repository");
             }
-            return true;
         }
         mReplayResourcePacksInfo.store(std::move(info), std::memory_order_release);
         mReplayResourcePackStack.store(std::move(stack), std::memory_order_release);
         if (mReplayHasServerResourcePacks) {
-            mServerResourcePackStatus.store(
-                mountFailed ? ports::ServerResourcePackStatus::Failed : ports::ServerResourcePackStatus::Loaded,
-                std::memory_order_release
-            );
+            mServerResourcePackStatus.store(ports::ServerResourcePackStatus::Loaded, std::memory_order_release);
         }
         return true;
     } catch (std::exception const& exception) {
@@ -132,11 +145,26 @@ bool WindowsNativeWorldLaunch::mountReplayResourcePacks(
 }
 
 bool WindowsNativeWorldLaunch::disableReplayResourcePacks(std::string* error) {
+    using ports::ServerResourcePackStatus;
     if (error) error->clear();
+    auto const previous = serverResourcePackStatus();
+    bool const disabled = ports::platformHost().config().replay.disableServerResourcePacks;
     releaseReplayResourcePacks();
     mLoadedWithServerResourcePacksDisabled = true;
-    if (mReplayHasServerResourcePacks) {
-        mServerResourcePackStatus.store(ports::ServerResourcePackStatus::Skipped, std::memory_order_release);
+    // The backend also takes this path when the repository probe fails, and on rollback after a failed mount.
+    if (!disabled) {
+        if (!areResourcePacksReady()) {
+            mServerResourcePackStatus.store(ServerResourcePackStatus::Unavailable, std::memory_order_release);
+            if (error) *error = "Replay resource-pack repository is unavailable";
+            return false;
+        }
+        if (previous == ServerResourcePackStatus::Failed || previous == ServerResourcePackStatus::Unavailable) {
+            mServerResourcePackStatus.store(previous, std::memory_order_release);
+            return true;
+        }
+    }
+    if (mReplayHasServerResourcePacks || disabled) {
+        mServerResourcePackStatus.store(ServerResourcePackStatus::Skipped, std::memory_order_release);
     }
     return true;
 }

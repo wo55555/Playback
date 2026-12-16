@@ -1,8 +1,13 @@
 #include "playback/platform/windows/WindowsPlatformHost.h"
 
 #include "playback/audio/ExportAudioCapture.h"
+#include "playback/editor/graphics/CameraRenderHooks.h"
+#include "playback/exporting/FfmpegVideoWriter.h"
+#include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/platform/windows/Playback.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
+#include "playback/ports/AudioFileDecoder.h"
+#include "playback/visuals/ReplayEntityVisibility.h"
 
 #include "ll/api/Versions.h"
 
@@ -224,20 +229,27 @@ void WindowsPlatformHost::log(ports::LogLevel level, std::string_view message) c
 }
 
 ports::PlatformTraits WindowsPlatformHost::traits() const noexcept {
+    bool const                              desktop = GetDesktopWindow() != nullptr;
+    PROCESS_MITIGATION_CHILD_PROCESS_POLICY policy{};
+    bool const                              canSpawn =
+        GetProcessMitigationPolicy(GetCurrentProcess(), ProcessChildProcessPolicy, &policy, sizeof(policy))
+        && !policy.NoChildProcessCreation;
+    bool const canPick   = desktop && mPickerGuard && !mPickerGuard->shutdown.load(std::memory_order_acquire);
+    bool const canEncode = exporting::FfmpegVideoWriter::isAvailable() && exporting::isOfflineRenderClockAvailable();
     return ports::PlatformTraits{
         .defaultInputMode           = ports::InputMode::MouseKeyboard,
-        .hasDesktopWindow           = true,
-        .supportsExternalProcess    = true,
+        .hasDesktopWindow           = desktop,
+        .supportsExternalProcess    = canSpawn,
         .caseSensitiveFs            = false,
-        .supportsFilePicker         = true,
-        .supportsRevealPath         = true,
-        .supportsVideoEncoding      = true,
+        .supportsFilePicker         = canPick,
+        .supportsRevealPath         = desktop && GetShellWindow() != nullptr,
+        .supportsVideoEncoding      = canEncode,
         .supportsGameAudioCapture   = audio::exportcap::isAvailable(),
-        .supportsExternalAudio      = true,
+        .supportsExternalAudio      = ports::hasAudioFileDecoder(),
         .usesOverlayViewport        = false,
         .exportsAtNativeSurfaceSize = false,
-        .supportsCameraRoll         = true,
-        .supportsHideParticles      = true,
+        .supportsCameraRoll         = playback::editor::graphics::isCameraRenderHooked(),
+        .supportsHideParticles      = visuals::isReplayParticleHideHooked(),
     };
 }
 

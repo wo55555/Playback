@@ -12,6 +12,7 @@ using EntityVisibilitySnapshot = core::replay::EntityVisibilityState;
 
 // Installs the render, effects, name tag and particle hooks. Installed with the mod; every hook is a no-op outside
 // a replay.
+[[nodiscard]] bool tryHookReplayEntityVisibility(bool enable);
 void               hookReplayEntityVisibility(bool enable);
 [[nodiscard]] bool isReplayParticleHideHooked() noexcept;
 

@@ -8,6 +8,7 @@
 #include <vector>
 
 class IResourcePackRepository;
+class ResourcePackStackPacket;
 class ResourcePacksInfoPacket;
 
 namespace playback::io::packs {
@@ -25,8 +26,14 @@ using core::io::packs::writeReplayResourcePacks;
 [[nodiscard]] ServerPackSnapshot
 collectServerPacks(std::vector<core::format::SerializedPacket> const& configurationPackets);
 
+[[nodiscard]] bool areReplayPacksReady(
+    IResourcePackRepository&       repository,
+    ResourcePacksInfoPacket const& info,
+    ResourcePackStackPacket const* stack = nullptr
+) noexcept;
+
 // Client thread, after addCachedResourcePacks: mounts the embedded packs, plus local cache copies of announced packs
-// the replay lacks, as the only cache pack source. Returns nullopt when the replay embeds no packs.
+// the replay lacks, as the only cache pack source. Returns nullopt when using the local repository alone.
 [[nodiscard]] std::optional<std::filesystem::path> mountReplayPacks(
     IResourcePackRepository&       repository,
     ResourcePacksInfoPacket const& info,

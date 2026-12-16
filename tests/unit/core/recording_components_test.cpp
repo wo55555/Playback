@@ -1841,17 +1841,21 @@ TEST(GameRuntimeRecordingBackendTest, PartitionRetainsDestinationTerrainUntilCom
 TEST(GameRuntimeRecordingBackendTest, NativeRecordingPortsWiringAndCapabilities) {
     NativePortFixture           f;
     GameRuntimeRecordingBackend backend(f.runtime);
-    auto                        caps = backend.capabilities();
+    f.runtime.caps.packEmbedding = true;
+    auto caps                    = backend.capabilities();
     EXPECT_FALSE(caps.requireInWorldToStart);
     EXPECT_FALSE(caps.supportsPersistentCrossVersion);
     EXPECT_FALSE(caps.supportsResourcePackEmbed);
     EXPECT_FALSE(caps.supportsAsyncExport);
+    f.runtime.caps.packEmbedding = false;
     backend.setNativePorts(f.native);
     caps = backend.capabilities();
     EXPECT_TRUE(caps.requireInWorldToStart);
     EXPECT_TRUE(caps.supportsPersistentCrossVersion);
-    EXPECT_TRUE(caps.supportsResourcePackEmbed);
+    EXPECT_FALSE(caps.supportsResourcePackEmbed);
     EXPECT_TRUE(caps.supportsAsyncExport);
+    f.runtime.caps.packEmbedding = true;
+    EXPECT_TRUE(backend.capabilities().supportsResourcePackEmbed);
     f.world.advanced = false;
     EXPECT_FALSE(backend.capabilities().supportsPersistentCrossVersion);
     EXPECT_FALSE(backend.capabilities().supportsAsyncExport);

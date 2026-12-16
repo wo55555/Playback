@@ -45,7 +45,7 @@ public:
     [[nodiscard]] bool                                    isOnGameThread() const noexcept override { return false; }
     std::string                                           topScreenName() const override { return {}; }
     bool     popTopScreenIfExpected(std::string_view) override { return false; }
-    void     setContainerKeepOpen(bool) override {}
+    bool                                                  setContainerKeepOpen(bool) override { return true; }
     uint64_t containerKeepOpenOverrides() const noexcept override { return 0; }
     bool     hasEntity(int64_t) const override { return false; }
     bool     hasBlockEntity(int32_t, int32_t, int32_t) const override { return false; }
@@ -154,7 +154,7 @@ public:
     [[nodiscard]] bool isOnGameThread() const noexcept override { return base.isOnGameThread(); }
     std::string        topScreenName() const override { return base.topScreenName(); }
     bool popTopScreenIfExpected(std::string_view expected) override { return base.popTopScreenIfExpected(expected); }
-    void setContainerKeepOpen(bool enabled) override { base.setContainerKeepOpen(enabled); }
+    bool     setContainerKeepOpen(bool enabled) override { return base.setContainerKeepOpen(enabled); }
     uint64_t containerKeepOpenOverrides() const noexcept override { return base.containerKeepOpenOverrides(); }
     bool     hasEntity(int64_t id) const override { return base.hasEntity(id); }
     bool     hasBlockEntity(int32_t x, int32_t y, int32_t z) const override { return base.hasBlockEntity(x, y, z); }
@@ -802,6 +802,24 @@ TEST(GameRuntimeReplaySupportTest, RaycastRequiresJoinedStableWorldAndNondegener
     EXPECT_EQ(calls, 1);
 }
 
+TEST(GameRuntimeReplaySupportTest, KeepOpenFailureRollsBackInjectedContainerWithoutActivatingPreview) {
+    RuntimeReplay h;
+    h.join();
+    h.runtime.containerKeepOpenResult = false;
+    h.runtime.knownBlockEntities.emplace(-2, 64, 7);
+    h.backend.applyGamePacket(Packets::ContainerOpen, containerOpen());
+    ASSERT_EQ(h.runtime.injectedPackets.size(), 2u);
+    EXPECT_EQ(h.runtime.injectedPackets.front().first, Packets::ContainerOpen);
+    EXPECT_EQ(h.runtime.injectedPackets.back().first, Packets::ContainerClose);
+    EXPECT_EQ(h.runtime.injectedPackets.back().second, ports::packetCodec().encodeContainerClose(5, 0, true));
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory, (std::vector<bool>{true, false}));
+
+    h.backend.setFollowingRecorder(false);
+    EXPECT_EQ(h.runtime.injectedPackets.size(), 2u);
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory.size(), 2u);
+    EXPECT_FALSE(h.backend.isWaitingForScreenClose());
+}
+
 TEST(GameRuntimeReplaySupportTest, ContainerChecksInventoryEntityAndBlockBeforeOpening) {
     for (bool entity : {false, true}) {
         RuntimeReplay h;
@@ -1051,10 +1069,11 @@ TEST(GameRuntimeReplaySupportTest, ExportInitializationDefersRecordedPreviewUnti
     h.backend.onTickAdvanced(1, false);
     h.backend.afterReplayTickAdvanced(false);
     EXPECT_TRUE(h.runtime.injectedPackets.empty());
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory, std::vector<bool>{false});
     h.backend.onExportInitFinished();
     ASSERT_EQ(h.runtime.injectedPackets.size(), 1u);
     EXPECT_EQ(h.runtime.injectedPackets.front().first, Packets::ContainerOpen);
-    EXPECT_EQ(h.runtime.containerKeepOpenHistory, std::vector<bool>{true});
+    EXPECT_EQ(h.runtime.containerKeepOpenHistory, (std::vector<bool>{false, true}));
 }
 
 TEST(GameRuntimeReplaySupportTest, NativeCloseReleasesPreviewWithoutReopeningOrSendingClose) {

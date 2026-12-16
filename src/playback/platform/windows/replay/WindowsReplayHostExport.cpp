@@ -4,6 +4,7 @@
 #include "playback/core/replay/ReplayEngine.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
 #include "playback/exporting/OfflineRenderBoundary.h"
+#include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/exporting/PngSequenceWriter.h"
 #include "playback/exporting/ReplayExportService.h"
 #include "playback/platform/windows/hooks/OfflineRenderFrameExecutor.h"
@@ -84,7 +85,8 @@ void WindowsReplayHost::initExportService() {
                     return format == exporting::ExportFormat::PngSequence
                         || exporting::FfmpegVideoWriter::isAvailable();
                 },
-            .exportAvailable = true,
+            // The clock is installed lazily; the driver checks live renderer and audio readiness at use time.
+            .exportAvailable = exporting::isOfflineRenderClockAvailable(),
         }
     );
     mEngine->setSaveLayoutPreferencesCallback([] {

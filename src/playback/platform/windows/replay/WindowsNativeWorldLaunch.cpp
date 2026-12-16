@@ -4,6 +4,7 @@
 #include "playback/platform/windows/game/Services.h"
 #include "playback/platform/windows/game/compat/ClientLevelCompat.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
+#include "playback/platform/windows/screen/MainMenuHooks.h"
 #include "playback/platform/windows/visuals/ReplayAttachableHooks.h"
 #include "playback/platform/windows/visuals/ReplayFirstPersonHandHooks.h"
 #include "playback/platform/windows/visuals/ReplaySubjectHideHooks.h"
@@ -40,6 +41,12 @@ void WindowsNativeWorldLaunch::setOnRestoreSeekRequested(std::function<void(uint
     mOnRestoreSeekRequested = std::move(callback);
 }
 
+bool WindowsNativeWorldLaunch::isWorldLaunchReady() const noexcept {
+    if (!screen::isMainMenuHooksReady() || !game::clientInstance()) return false;
+    std::scoped_lock lock(mContext.stateMutex);
+    return !mContext.screenModel.expired();
+}
+
 bool WindowsNativeWorldLaunch::enterReplayWorld(core::replay::ReplayWorldSpec const& spec, std::string* error) {
     auto reject = [error](std::string_view message) {
         if (error) *error = message;
@@ -64,10 +71,16 @@ bool WindowsNativeWorldLaunch::enterReplayWorld(core::replay::ReplayWorldSpec co
         std::scoped_lock lock(mContext.stateMutex);
         screenModel = mContext.screenModel.lock();
     }
-    if (!screenModel) return reject("Unable to start replay because the main menu is not ready");
+    if (!screen::isMainMenuHooksReady() || !screenModel) {
+        return reject("Unable to start replay because the main menu is not ready");
+    }
 
     try {
-        visuals::hookReplaySubjectHide(true, visuals::SubjectHideReason::Session);
+        // Session hooks are installed on demand, after the menu readiness check.
+        if (!visuals::hookReplaySubjectHide(true, visuals::SubjectHideReason::Session)
+            || !visuals::isSubjectHideHooksInstalled()) {
+            return reject("Unable to install replay subject hide hooks");
+        }
         visuals::hookReplayAttachables(true, visuals::SubjectHideReason::Session);
         visuals::hookReplayFirstPersonHands(true, visuals::SubjectHideReason::Session);
         visuals::installReplayHudHooks();
@@ -108,7 +121,8 @@ bool WindowsNativeWorldLaunch::enterReplayWorld(core::replay::ReplayWorldSpec co
 
         std::string const levelName = spec.levelName.empty() ? "Playback Replay" : spec.levelName;
         screenModel->startLocalServerAsync(levelId, levelName, settings);
-        ports::logDebug("Starting replay in {}", levelId);
+        // Only onLevelJoined can confirm that the requested level was actually entered.
+        ports::logDebug("Submitted replay world launch for {}", levelId);
         return true;
     } catch (std::exception const& e) {
         leaveReplayWorld();

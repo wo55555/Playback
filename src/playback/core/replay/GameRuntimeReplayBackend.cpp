@@ -274,24 +274,26 @@ void GameRuntimeReplayBackend::setDimensionPollTime(std::optional<std::chrono::s
 }
 
 ports::ReplayBackendCapabilities GameRuntimeReplayBackend::capabilities() const noexcept {
-    auto const caps   = mRuntime.capabilities();
-    auto       result = ports::ReplayBackendCapabilities{
-              .supportsLiveWorld       = caps.worldLaunch || mNativePorts.worldLaunch != nullptr,
-              .supportsSeekFreeze      = caps.seekFreeze,
-              .supportsDimensionChange = caps.dimensionChange,
-              .supportsPersistentChunks =
+    auto const  caps        = mRuntime.capabilities();
+    auto* const launch      = mNativePorts.worldLaunch;
+    bool const  launchReady = launch && launch->isWorldLaunchReady();
+    auto        result      = ports::ReplayBackendCapabilities{
+                    .supportsLiveWorld       = launch ? launchReady : caps.worldLaunch,
+                    .supportsSeekFreeze      = caps.seekFreeze,
+                    .supportsDimensionChange = caps.dimensionChange,
+                    .supportsPersistentChunks =
             caps.packetReplay && caps.packetCodec && caps.persistentBlocks && caps.persistentItems,
-              .supportsResourcePacks    = caps.resourcePacks || mNativePorts.worldLaunch != nullptr,
-              .supportsMemoryAudio      = caps.memoryAudio,
-              .supportsModData          = true,
-              .supportsScreenPreview    = caps.screenPreview,
-              .supportsBlockRaycast     = caps.blockRaycast || mNativePorts.observerCamera != nullptr,
-              .supportsAsyncWorldReload = mNativePorts.worldLaunch != nullptr,
-              .usesClientTickLoop       = caps.clientTick && mNativePorts.worldLaunch != nullptr,
+                    .supportsResourcePacks    = launch ? launch->areResourcePacksReady() : caps.resourcePacks,
+                    .supportsMemoryAudio      = caps.memoryAudio,
+                    .supportsModData          = true,
+                    .supportsScreenPreview    = caps.screenPreview,
+                    .supportsBlockRaycast     = caps.blockRaycast,
+                    .supportsAsyncWorldReload = launchReady,
+                    .usesClientTickLoop       = caps.clientTick && mNativePorts.worldLaunch != nullptr,
     };
-    result.supportsCameraRoll      = caps.cameraRoll || mNativePorts.observerCamera != nullptr;
-    result.supportsHideParticles   = caps.hideParticles || mNativePorts.observerCamera != nullptr;
-    result.supportsSolidSky        = caps.solidSky || mNativePorts.observerCamera != nullptr;
+    result.supportsCameraRoll      = caps.cameraRoll;
+    result.supportsHideParticles   = caps.hideParticles;
+    result.supportsSolidSky        = caps.solidSky;
     result.usesFreeCameraViewpoint = (mNativePorts.observerCamera == nullptr);
     return result;
 }
@@ -320,8 +322,7 @@ bool GameRuntimeReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const
         }
         if (!launch->prepareStartGame(packets, error) || !launch->prepareRecordedBlockRegistry(packets, error)
             || !launch->prepareRecordedItemRegistry(packets, error)) {
-            (void)launch->disableReplayResourcePacks(nullptr);
-            mServerResourcePackStatus = ports::ServerResourcePackStatus::None;
+            (void)reloadReplayResourcePacks({}, nullptr);
             return false;
         }
         launch->prepareCustomDimensions(packets, context.snapshotContexts);
@@ -339,8 +340,7 @@ bool GameRuntimeReplayBackend::reloadReplayResourcePacks(std::filesystem::path c
         bool const mount = !replayFile.empty() && status == ServerResourcePackStatus::None;
         bool const ok    = mount ? launch->mountReplayResourcePacks(replayFile, mNativeConfigPackets, error)
                                  : launch->disableReplayResourcePacks(error);
-        if (mount && mArchiveHasServerResourcePacks) status = ServerResourcePackStatus::Loaded;
-        mServerResourcePackStatus = ok ? status : ServerResourcePackStatus::Failed;
+        mServerResourcePackStatus = ok ? launch->replayResourcePackStatus() : ServerResourcePackStatus::Failed;
         return ok;
     }
     if (!replayFile.empty() && status == ServerResourcePackStatus::None) {
@@ -397,7 +397,7 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     mSessionFailed     = false;
     auto const  caps   = mRuntime.capabilities();
     auto* const launch = mNativePorts.worldLaunch;
-    if (!launch && !caps.worldLaunch) {
+    if (!(launch ? launch->isWorldLaunchReady() : caps.worldLaunch)) {
         if (error != nullptr) {
             *error = "replay world launcher not ready";
         }
@@ -414,8 +414,7 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     if (launch) {
         if (!launch->enterReplayWorld(spec, error)) {
             mStreamer.endExternalStream();
-            (void)launch->disableReplayResourcePacks(nullptr);
-            mServerResourcePackStatus = ports::ServerResourcePackStatus::None;
+            (void)reloadReplayResourcePacks({}, nullptr);
             return false;
         }
         publishReplayIsolation();
@@ -1458,7 +1457,7 @@ void GameRuntimeReplayBackend::resetScreenPreview() {
     mFollowingRecorder            = false;
     mFollowingRecorderFirstPerson = false;
     mExportInitializing           = false;
-    if (mRuntime.capabilities().screenPreview) mRuntime.setContainerKeepOpen(false);
+    (void)mRuntime.setContainerKeepOpen(false);
 }
 
 void GameRuntimeReplayBackend::cancelScreenProbe() {
@@ -1534,7 +1533,7 @@ void GameRuntimeReplayBackend::afterReplayTickAdvanced(bool bulkCatchUp) {
     } else if (mScreenPreviewState.incrementPreviewTicks() >= ReplayScreenPreviewState::kNativeCloseCheckMinTicks
                && mRuntime.topScreenName() == "hud_screen") {
         cancelScreenProbe();
-        mRuntime.setContainerKeepOpen(false);
+        (void)mRuntime.setContainerKeepOpen(false);
         mScreenPreviewState.clearActive();
     }
 }
@@ -1665,10 +1664,16 @@ void GameRuntimeReplayBackend::consumeScreenOpen() {
     auto const state = mPendingScreenOpen->state.load();
     if (state == State::Pending) return;
     auto const preview = mPendingScreenOpen->preview;
+    if (state == State::Completed && isContainerScreenOpener(preview.packetId)
+        && !mRuntime.setContainerKeepOpen(true)) {
+        // The opener was already injected. Cancel while the completed slot still owns its matching close.
+        cancelScreenProbe();
+        (void)mRuntime.setContainerKeepOpen(false);
+        return;
+    }
     mPendingScreenOpen.reset();
     if (state != State::Completed) return;
     mScreenPreviewState.setActive(preview);
-    if (isContainerScreenOpener(preview.packetId)) mRuntime.setContainerKeepOpen(true);
 }
 
 void GameRuntimeReplayBackend::dispatchScreenPacket(uint16_t packetId, std::string payload, bool closing) {
@@ -1688,8 +1693,8 @@ void GameRuntimeReplayBackend::dispatchScreenPacket(uint16_t packetId, std::stri
 
 bool GameRuntimeReplayBackend::closeScreenPreview() {
     cancelScreenProbe();
+    (void)mRuntime.setContainerKeepOpen(false);
     if (auto const& active = mScreenPreviewState.active()) {
-        mRuntime.setContainerKeepOpen(false);
         auto [id, payload] = screenClosePacket(*active);
         dispatchScreenPacket(id, std::move(payload), true);
         mScreenPreviewState.clearActive();

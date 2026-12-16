@@ -2,6 +2,7 @@
 
 namespace playback::screen {
 
-void hookMainMenu(bool enable);
+[[nodiscard]] bool hookMainMenu(bool enable);
+[[nodiscard]] bool isMainMenuHooksReady() noexcept;
 
 } // namespace playback::screen

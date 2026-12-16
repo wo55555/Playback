@@ -15,5 +15,6 @@ void removeHookFlag(bool& installed) {
 
 [[nodiscard]] bool hookClientWorld(bool enable);
 [[nodiscard]] bool hookClientView(bool enable);
+[[nodiscard]] bool isNetworkHooksInstalled() noexcept;
 
 } // namespace playback::platform::windows::recording::detail

@@ -3,6 +3,7 @@
 #include "playback/core/replay/EntityVisibilityDiff.h"
 #include "playback/core/replay/TerrainChunkInjectionPlan.h"
 #include "playback/ports/IReplayBackend.h"
+#include "playback/ports/IReplaySession.h"
 #include "playback/ports/IWorldPicker.h"
 
 #include <chrono>
@@ -34,6 +35,10 @@ public:
     using SnapshotContexts     = std::span<core::format::PlaybackSnapshotContext const>;
 
     virtual ~INativeWorldLaunch() = default;
+    [[nodiscard]] virtual bool                            isWorldLaunchReady() const noexcept       = 0;
+    [[nodiscard]] virtual bool                            areResourcePacksReady() const noexcept    = 0;
+    [[nodiscard]] virtual ports::ServerResourcePackStatus replayResourcePackStatus() const noexcept = 0;
+
     [[nodiscard]] virtual bool enterReplayWorld(core::replay::ReplayWorldSpec const& spec, std::string* error) = 0;
     virtual void               leaveReplayWorld()                                                              = 0;
     virtual void               sweepOrphanWorldsIfIdle()                                                       = 0;

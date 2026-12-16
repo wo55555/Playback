@@ -1013,18 +1013,12 @@ template <typename T>
 }
 
 [[nodiscard]] uintptr_t
-resolveRprVtableFn(void* rpr, int slot, uintptr_t fallbackVa, AndroidGameAnchors const& a) noexcept {
-    uintptr_t fn = fallbackVa;
-    if (isSanePtr(rpr) && slot >= 0 && isSaneAddr(a.vtableResourcePackRepository)) {
-        uintptr_t const vt = stripTag(readField<uintptr_t>(rpr, 0));
-        if (vt == stripTag(a.vtableResourcePackRepository)) {
-            uintptr_t const slotFn = readField<uintptr_t>(reinterpret_cast<void const*>(vt), slot * 8);
-            if (isCodePtrInImage(slotFn, a)) {
-                fn = slotFn;
-            }
-        }
-    }
-    return isCodePtrInImage(fn, a) ? stripTag(fn) : 0;
+resolveRprVtableFn(void* rpr, int slot, uintptr_t expectedVa, AndroidGameAnchors const& a) noexcept {
+    if (!isSanePtr(rpr) || slot < 0 || !isSaneAddr(a.vtableResourcePackRepository)) return 0;
+    uintptr_t const vt = stripTag(readField<uintptr_t>(rpr, 0));
+    if (vt != stripTag(a.vtableResourcePackRepository)) return 0;
+    uintptr_t const fn = readField<uintptr_t>(reinterpret_cast<void const*>(vt), slot * 8);
+    return isCodePtrInImage(fn, a) && stripTag(fn) == stripTag(expectedVa) ? stripTag(fn) : 0;
 }
 
 [[nodiscard]] bool
@@ -1791,6 +1785,11 @@ bool AndroidGameRuntime::initialize() {
 
     bool const updateHookedResult = mUpdateHooked.load(std::memory_order_acquire);
     lock.unlock();
+    // Preview support is queried before the first enable request. Install dormant hooks now.
+    if (updateHookedResult && hasScreenPreviewHooks()) {
+        std::lock_guard keepOpenLock(mContainerKeepOpenMutex);
+        installContainerKeepOpenLocked();
+    }
     if (mHudVisibilityEnabled.load(std::memory_order_acquire)) {
         setHudVisibilityEnabled(true);
     }
@@ -1821,6 +1820,8 @@ bool AndroidGameRuntime::shutdown() {
         }
     }
     mStopping.store(true, std::memory_order_release);
+    mResourcePackRepoReady.store(false, std::memory_order_release);
+    setExportSubjectHidden(false);
     mRecordingPacketsActive.store(false, std::memory_order_release);
     mReplayIsolationActive.store(false, std::memory_order_release);
     mReplayWorldJoined.store(false, std::memory_order_release);
@@ -2158,8 +2159,8 @@ AndroidRuntimeStatus AndroidGameRuntime::status() const {
     out.bgfxExportResizeHooked      = mBgfxResizeHooked.load(std::memory_order_acquire);
     out.renderChunkHooked           = mRenderChunkHooked.load(std::memory_order_acquire);
     out.fmodNrtHooked               = mFmodNrtHooked.load(std::memory_order_acquire);
-    out.entityRenderHooked          = mEntityRenderHooked.load(std::memory_order_acquire);
-    out.resourcePackRepoReady       = hasResourcePackRepoHooks();
+    out.entityRenderHooked          = isEntityRenderHooksInstalled();
+    out.resourcePackRepoReady       = areResourcePacksReady();
     out.nativeUiHooked              = mNativeUiHooked.load(std::memory_order_acquire);
     out.hasClient                   = isSanePtr(mClientInstance.load(std::memory_order_acquire));
     out.hasScreenModel              = isSanePtr(mScreenModel.load(std::memory_order_acquire));
@@ -4320,6 +4321,9 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         ~ClientInstanceUpdateScope() { flag.store(prev, std::memory_order_release); }
     } const gameUpdateScope(mInGameUpdate);
 
+    if (!isSanePtr(ci) || ci != mClientInstance.load(std::memory_order_acquire)) {
+        mResourcePackRepoReady.store(false, std::memory_order_release);
+    }
     if (isSanePtr(ci)) {
         mClientInstance.store(ci, std::memory_order_release);
     }
@@ -4348,6 +4352,8 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     ClientInstanceUpdateScope const ciUpdateScope(mInClientInstanceUpdate);
 
     uint64_t const tick = mUpdateTicks.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    // Capability queries also run on EGL and packet threads. Only the game thread may probe the repository.
+    mResourcePackRepoReady.store(getResourcePackRepositoryOnGameThread() != nullptr, std::memory_order_release);
     refreshGameGuiScale(ci);
     drainGameTasks(ci);
 
@@ -5471,96 +5477,68 @@ void AndroidGameRuntime::onTheEndDimensionTick(void* dim) {
     orig(dim);
 }
 
-void AndroidGameRuntime::setContainerKeepOpen(bool enable) {
-    if (!enable) {
-        mContainerKeepOpenEnabled.store(false, std::memory_order_release);
-        return;
-    }
-    if (mStopping.load(std::memory_order_acquire)) {
-        mContainerKeepOpenEnabled.store(false, std::memory_order_release);
-        return;
-    }
+bool AndroidGameRuntime::isContainerKeepOpenInstalled() const noexcept {
+    return !mStopping.load(std::memory_order_acquire) && mContainerKeepOpenHooked.load(std::memory_order_acquire);
+}
 
+bool AndroidGameRuntime::isContainerKeepOpenAvailable() const noexcept {
+    return isContainerKeepOpenInstalled() && mUpdateHooked.load(std::memory_order_acquire)
+        && isSanePtr(mClientInstance.load(std::memory_order_acquire));
+}
+
+bool AndroidGameRuntime::setContainerKeepOpen(bool enable) {
     std::lock_guard lock(mContainerKeepOpenMutex);
-    if (mStopping.load(std::memory_order_acquire)) {
-        mContainerKeepOpenEnabled.store(false, std::memory_order_release);
-        return;
-    }
+    bool const      enabled = enable && installContainerKeepOpenLocked() && isContainerKeepOpenAvailable();
+    mContainerKeepOpenEnabled.store(enabled, std::memory_order_release);
+    return enabled == enable;
+}
 
-    if (!mContainerKeepOpenHooked.load(std::memory_order_acquire)) {
+bool AndroidGameRuntime::installContainerKeepOpenLocked() {
+    if (isContainerKeepOpenInstalled()) return true;
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-        AndroidGameAnchors anchorsCopy;
-        {
-            std::lock_guard lifecycleLock(mLifecycleMutex);
-            if (!mInitialized) {
-                mContainerKeepOpenEnabled.store(false, std::memory_order_release);
-                return;
-            }
-            anchorsCopy = mDetourAnchors;
-        }
-
-        auto const& vas = anchorsCopy.containerIsStillValidVas;
-        if (vas.empty()) {
-            ports::logWarn("AndroidGameRuntime: containerIsStillValidVas empty; container keep-open hook unavailable");
-            mContainerKeepOpenEnabled.store(false, std::memory_order_release);
-            return;
-        }
-
-        size_t const totalTargets = vas.size();
-        size_t const targetCount  = std::min(totalTargets, kMaxContainerKeepOpenHooks);
-        if (totalTargets > kMaxContainerKeepOpenHooks) {
-            ports::logWarn(
-                "AndroidGameRuntime: containerIsStillValidVas count ({}) exceeds max ({}); truncating",
-                totalTargets,
-                kMaxContainerKeepOpenHooks
-            );
-        }
-
-        size_t installed = 0;
-        if (mHookOwner) {
-            for (size_t i = 0; i < targetCount; ++i) {
-                uintptr_t const   va = vas[i];
-                std::atomic<bool> slotHooked{false};
-                if (installDetour(
-                        va,
-                        anchorsCopy,
-                        reinterpret_cast<pl::memory::FuncPtr>(kContainerIsStillValidTrampolines[installed]),
-                        mOrigContainerIsStillValid[installed],
-                        mHookOwner->containerIsStillValidHooks[installed],
-                        slotHooked,
-                        "ContainerScreenController::_isStillValid"
-                    )) {
-                    mHookedContainerIsStillValidVa[installed] = va;
-                    ++installed;
-                }
-            }
-        }
-        mContainerKeepOpenHookCount = installed;
-        mContainerKeepOpenHooked.store(installed > 0, std::memory_order_release);
-        if (installed > 0) {
-            ports::logInfo(
-                "AndroidGameRuntime: containerKeepOpen hooked {}/{} _isStillValid targets",
-                installed,
-                targetCount
-            );
-        } else {
-            ports::logWarn("AndroidGameRuntime: failed to hook any ContainerScreenController::_isStillValid target");
-        }
-#else
-        ports::logWarn("AndroidGameRuntime: containerKeepOpen unavailable without preloader hook backend");
-#endif
+    if (mStopping.load(std::memory_order_acquire) || !mUpdateHooked.load(std::memory_order_acquire) || !mHookOwner)
+        return false;
+    auto const& vas = mDetourAnchors.containerIsStillValidVas;
+    if (vas.empty() || vas.size() > kMaxContainerKeepOpenHooks) {
+        ports::logWarn("AndroidGameRuntime: unsupported container keep-open target count {}", vas.size());
+        return false;
     }
-
-    mContainerKeepOpenEnabled.store(
-        enable && mContainerKeepOpenHooked.load(std::memory_order_acquire),
-        std::memory_order_release
-    );
+    for (size_t i = 0; i < vas.size(); ++i) {
+        std::atomic<bool> slotHooked{false};
+        if (!installDetour(
+                vas[i],
+                mDetourAnchors,
+                reinterpret_cast<pl::memory::FuncPtr>(kContainerIsStillValidTrampolines[i]),
+                mOrigContainerIsStillValid[i],
+                mHookOwner->containerIsStillValidHooks[i],
+                slotHooked,
+                "ContainerScreenController::_isStillValid"
+            )) {
+            releaseContainerKeepOpenLocked();
+            return false;
+        }
+        mHookedContainerIsStillValidVa[i] = vas[i];
+        ++mContainerKeepOpenHookCount;
+    }
+    if (mStopping.load(std::memory_order_acquire)) {
+        releaseContainerKeepOpenLocked();
+        return false;
+    }
+    mContainerKeepOpenHooked.store(true, std::memory_order_release);
+    return true;
+#else
+    return false;
+#endif
 }
 
 void AndroidGameRuntime::releaseContainerKeepOpen() {
-    mContainerKeepOpenEnabled.store(false, std::memory_order_release);
-
     std::lock_guard lock(mContainerKeepOpenMutex);
+    releaseContainerKeepOpenLocked();
+}
+
+void AndroidGameRuntime::releaseContainerKeepOpenLocked() {
+    mContainerKeepOpenEnabled.store(false, std::memory_order_release);
+    mContainerKeepOpenHooked.store(false, std::memory_order_release);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     if (mHookOwner) {
         for (size_t i = 0; i < mContainerKeepOpenHookCount; ++i) {
@@ -5573,7 +5551,6 @@ void AndroidGameRuntime::releaseContainerKeepOpen() {
     }
     mHookedContainerIsStillValidVa.fill(0);
     mContainerKeepOpenHookCount = 0;
-    mContainerKeepOpenHooked.store(false, std::memory_order_release);
 }
 
 uint64_t AndroidGameRuntime::containerKeepOpenOverrides() const noexcept {
@@ -7151,8 +7128,12 @@ uintptr_t AndroidGameRuntime::onSsfStreamPause(void* ssf, uintptr_t a1, uintptr_
 }
 
 bool AndroidGameRuntime::setEntityRenderHooksEnabled(bool enable) {
+    std::lock_guard lock(mEntityRenderMutex);
+    if (enable && isSubjectHidingInstalled()) return true;
+    // Revoke publication before removing any hook, including on a failed re-install.
+    mEntityRenderHooked.store(false, std::memory_order_release);
+    setExportSubjectHidden(false);
     if (!enable) {
-        std::lock_guard lock(mEntityRenderMutex);
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
         if (mHookOwner) {
             mHookOwner->actorRenderDispatcherRender3Hook.reset();
@@ -7166,17 +7147,11 @@ bool AndroidGameRuntime::setEntityRenderHooksEnabled(bool enable) {
         mEntityRender3Hooked.store(false, std::memory_order_release);
         mEntityRender5Hooked.store(false, std::memory_order_release);
         mEntityRender6Hooked.store(false, std::memory_order_release);
-        mEntityRenderHooked.store(false, std::memory_order_release);
         return true;
     }
 
     if (mStopping.load(std::memory_order_acquire)) {
         return false;
-    }
-
-    std::lock_guard lock(mEntityRenderMutex);
-    if (mEntityRenderHooked.load(std::memory_order_acquire)) {
-        return true;
     }
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -7235,7 +7210,7 @@ bool AndroidGameRuntime::setEntityRenderHooksEnabled(bool enable) {
                                "ActorRenderDispatcher::render3"
                         );
 
-    if (render6Ok && render5Ok && render3Ok) {
+    if (render6Ok && render5Ok && render3Ok && !mStopping.load(std::memory_order_acquire)) {
         mEntityRenderHooked.store(true, std::memory_order_release);
         ports::logInfo("AndroidGameRuntime: installed ActorRenderDispatcher entity visibility hooks");
         return true;
@@ -7256,8 +7231,12 @@ bool AndroidGameRuntime::setEntityRenderHooksEnabled(bool enable) {
 }
 
 bool AndroidGameRuntime::isEntityRenderHooksInstalled() const noexcept {
-    return mEntityRenderHooked.load(std::memory_order_acquire);
+    return !mStopping.load(std::memory_order_acquire) && mEntityRenderHooked.load(std::memory_order_acquire)
+        && mEntityRender3Hooked.load(std::memory_order_acquire) && mEntityRender5Hooked.load(std::memory_order_acquire)
+        && mEntityRender6Hooked.load(std::memory_order_acquire);
 }
+
+bool AndroidGameRuntime::isSubjectHidingInstalled() const noexcept { return isEntityRenderHooksInstalled(); }
 
 void AndroidGameRuntime::setExportSubjectProvider(std::function<std::optional<int64_t>()> provider) {
     std::unique_lock lock(mEntityVisibilityMutex);
@@ -7268,7 +7247,7 @@ void AndroidGameRuntime::setExportSubjectProvider(std::function<std::optional<in
 
 void AndroidGameRuntime::setExportSubjectHidden(bool hidden) {
     std::function<std::optional<int64_t>()> provider;
-    if (hidden) {
+    if (hidden && isSubjectHidingInstalled()) {
         std::shared_lock lock(mEntityVisibilityMutex);
         provider = mExportSubjectProvider;
     }
@@ -7277,19 +7256,23 @@ void AndroidGameRuntime::setExportSubjectHidden(bool hidden) {
     bool const recorded = id == core::protocol::kRecordedPlayerUniqueId;
     {
         std::unique_lock lock(mEntityVisibilityMutex);
-        if (hidden && (!mExportSubjectProvider || mStopping.load())) return;
+        if (!hidden || !id || !mExportSubjectProvider || !isSubjectHidingInstalled()) {
+            mExportHiddenRuntimeId.store(0, std::memory_order_release);
+            mExportHiddenUniqueId.store(0, std::memory_order_release);
+            return;
+        }
         mExportHiddenRuntimeId.store(
             recorded ? core::protocol::kRecordedPlayerRuntimeId : 0,
             std::memory_order_release
         );
         mExportHiddenUniqueId.store(id, std::memory_order_release);
     }
-    if (!id || recorded) return;
+    if (recorded) return;
 
     // Session IDs are unique IDs, not runtime IDs. Keep the unique ID usable for the very first
     // render while a request from the EGL thread is waiting for the next client update.
     auto resolve = [this, id](void*) {
-        if (mStopping.load() || mExportHiddenUniqueId.load() != id) return;
+        if (!isSubjectHidingInstalled() || mExportHiddenUniqueId.load() != id) return;
         auto* const level = mClientLevel.load(std::memory_order_acquire);
         if (!isSanePtr(level)) return;
         auto const& a  = mDetourAnchors;
@@ -7301,7 +7284,8 @@ void AndroidGameRuntime::setExportSubjectHidden(bool hidden) {
         auto const runtimeId =
             probeEnttActorComponent<uint64_t>(stripTag(reinterpret_cast<uintptr_t>(actor)), kRuntimeIdComponentId);
         std::unique_lock lock(mEntityVisibilityMutex);
-        if (mExportHiddenUniqueId.load() == id) mExportHiddenRuntimeId.store(runtimeId.value_or(0));
+        if (isSubjectHidingInstalled() && mExportHiddenUniqueId.load() == id)
+            mExportHiddenRuntimeId.store(runtimeId.value_or(0));
     };
     if (isOnGameThread()) resolve(nullptr);
     else enqueueGameTask(std::move(resolve));
@@ -7378,7 +7362,7 @@ bool AndroidGameRuntime::isActorFilteredOut(void const* actor) const noexcept {
 
     std::shared_lock       lock(mEntityVisibilityMutex);
     std::optional<int64_t> uniqueId;
-    if (auto const id = mExportHiddenUniqueId.load(); id != 0) {
+    if (auto const id = mExportHiddenUniqueId.load(); id != 0 && isSubjectHidingInstalled()) {
         auto const runtimeId = mExportHiddenRuntimeId.load();
         if (runtimeId && probeEnttActorComponent<uint64_t>(actorAddr, kRuntimeIdComponentId) == runtimeId) return true;
         uniqueId = probeEnttActorComponent<int64_t>(actorAddr, kActorUniqueIdComponentId);
@@ -7573,8 +7557,17 @@ bool AndroidGameRuntime::hasResourcePackRepoHooks() const noexcept {
     return !mStopping.load(std::memory_order_acquire) && mDetourAnchors.hasResourcePackRepoHooks();
 }
 
+bool AndroidGameRuntime::areResourcePacksReady() const noexcept {
+    return !mStopping.load(std::memory_order_acquire) && mUpdateHooked.load(std::memory_order_acquire)
+        && mResourcePackRepoReady.load(std::memory_order_acquire);
+}
+
+bool AndroidGameRuntime::isPackEmbeddingReady() const noexcept {
+    return areResourcePacksReady() && isPacketCaptureReady();
+}
+
 void* AndroidGameRuntime::getResourcePackRepositoryOnGameThread() const noexcept {
-    if (mStopping.load(std::memory_order_acquire)) {
+    if (!isOnGameThread() || !hasResourcePackRepoHooks()) {
         return nullptr;
     }
     void* const ci = mClientInstance.load(std::memory_order_acquire);
@@ -7582,9 +7575,15 @@ void* AndroidGameRuntime::getResourcePackRepositoryOnGameThread() const noexcept
         return nullptr;
     }
     AndroidGameAnchors const& a = mDetourAnchors;
+    auto const                ready = [&a](void* rpr) {
+        return resolveRprVtableFn(rpr, a.rprRefreshPacksSlot, a.rprRefreshPacksVa, a)
+            && resolveRprVtableFn(rpr, a.rprAddWorldPackSourceSlot, a.rprAddWorldPackSourceVa, a)
+            && resolveRprVtableFn(rpr, a.rprAddWorldResourcePacksSlot, a.rprAddWorldResourcePacksVa, a)
+            && resolveRprVtableFn(rpr, a.rprRemovePacksLoadedFromWorldSlot, a.rprRemovePacksLoadedFromWorldVa, a);
+    };
     if (isCodePtrInImage(a.ciGetResourcePackRepoVa, a)) {
         void* const rpr = reinterpret_cast<CiPtrFn>(stripTag(a.ciGetResourcePackRepoVa))(ci);
-        if (isSanePtr(rpr)) {
+        if (ready(rpr)) {
             return rpr;
         }
     }
@@ -7592,13 +7591,13 @@ void* AndroidGameRuntime::getResourcePackRepositoryOnGameThread() const noexcept
     if (isSanePtr(mg)) {
         if (a.mgResourcePackRepoOff >= 0) {
             void* const rpr = readField<void*>(mg, a.mgResourcePackRepoOff);
-            if (isSanePtr(rpr)) {
+            if (ready(rpr)) {
                 return rpr;
             }
         }
         if (isCodePtrInImage(a.mgGetResourcePackRepoVa, a)) {
             void* const rpr = reinterpret_cast<MgPtrFn>(stripTag(a.mgGetResourcePackRepoVa))(mg);
-            if (isSanePtr(rpr)) {
+            if (ready(rpr)) {
                 return rpr;
             }
         }
@@ -7642,24 +7641,25 @@ bool AndroidGameRuntime::applyWorldResourcePacksOnGameThread(
         return false;
     }
 
+    // Both add calls return void. Require a transition to our exact source on the same live repository.
+    auto const* currentPath = static_cast<char const*>(rpr) + a.rprCurrentWorldPathOff;
+    if (viewMcLibcxxString(currentPath) == worldPath) return false;
     McLibcxxString rawPath{};
+    std::string    ownedPath;
     if (worldPath.size() <= 22u) {
         auto* bytes = reinterpret_cast<uint8_t*>(&rawPath);
         bytes[0]    = static_cast<uint8_t>(worldPath.size() << 1u);
         std::memcpy(bytes + 1, worldPath.data(), worldPath.size());
         bytes[1u + worldPath.size()] = '\0';
-        reinterpret_cast<RprPathFn>(fn)(rpr, &rawPath);
-        return true;
+    } else {
+        // Read-only long-mode libc++ string view: addWorldPackSource copies the path.
+        ownedPath.assign(worldPath);
+        rawPath.words[0] = static_cast<uint64_t>((ownedPath.size() + 1u) | 1ULL);
+        rawPath.words[1] = static_cast<uint64_t>(ownedPath.size());
+        rawPath.words[2] = reinterpret_cast<uint64_t>(ownedPath.c_str());
     }
-
-    // Read-only long-mode libc++ string view: addWorldPackSource copies via std::string::assign
-    // and never mutates or frees the argument.
-    std::string ownedPath(worldPath);
-    rawPath.words[0] = static_cast<uint64_t>((ownedPath.size() + 1u) | 1ULL);
-    rawPath.words[1] = static_cast<uint64_t>(ownedPath.size());
-    rawPath.words[2] = reinterpret_cast<uint64_t>(ownedPath.c_str());
     reinterpret_cast<RprPathFn>(fn)(rpr, &rawPath);
-    return true;
+    return getResourcePackRepositoryOnGameThread() == rpr && viewMcLibcxxString(currentPath) == worldPath;
 }
 
 bool AndroidGameRuntime::addWorldPackSourceOnGameThread(std::string_view worldPath) const noexcept {
@@ -7735,7 +7735,7 @@ bool AndroidGameRuntime::runOnGameThreadSync(std::function<bool()> fn) {
 }
 
 bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& replayFile) {
-    if (mStopping.load(std::memory_order_acquire) || !hasResourcePackRepoHooks()) {
+    if (!areResourcePacksReady()) {
         return false;
     }
     auto* const host = ports::tryPlatformHost();

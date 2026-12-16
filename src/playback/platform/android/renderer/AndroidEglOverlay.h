@@ -60,6 +60,7 @@ public:
     void shutdownImGui();
 
     [[nodiscard]] bool     isHooked() const noexcept;
+    [[nodiscard]] bool     isEglReady() const noexcept;
     [[nodiscard]] uint64_t frameCount() const noexcept;
     [[nodiscard]] int      surfaceWidth() const noexcept;
     [[nodiscard]] int      surfaceHeight() const noexcept;
@@ -108,6 +109,7 @@ private:
     };
 
     void                ensureImGuiInitialized();
+    void                invalidateEglReadiness() noexcept;
     void                renderImGuiFrame(int width, int height, bool seekFrozen);
     void                captureFrozenGameFrame(int width, int height);
     void                clearFrozenGameFrame(bool deleteGlObject);
@@ -121,6 +123,9 @@ private:
 
     std::atomic<bool>                       mHooked{false};
     std::atomic<bool>                       mPaused{false};
+    // A swap already in flight at pause/teardown cannot publish readiness for the next generation.
+    std::atomic<uint64_t>                   mEglGeneration{1};
+    std::atomic<uint64_t>                   mReadyEglGeneration{0};
     std::atomic<uint64_t>                   mFrameCount{0};
     std::atomic<AndroidExportFrameCapture*> mExportCapture{nullptr};
     std::atomic<bool>                       mExportRenderSizeActive{false};

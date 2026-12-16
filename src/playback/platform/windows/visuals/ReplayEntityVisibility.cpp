@@ -1,6 +1,5 @@
 #include "playback/visuals/ReplayEntityVisibility.h"
 
-#include "playback/game/HookGroup.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/sym/SignatureResolve.h"
@@ -398,90 +397,126 @@ concept HasParticleSystemRender = requires {
     requires kIsVoidFnPtr<decltype(&SystemEngineT::render)>;
 };
 
+// HookGroup discards unhook results. Keep failed removals marked installed so teardown can retry them.
+struct VisibilityHookSlot {
+    char const* name;
+    bool (*setEnabled)(bool);
+    bool installed{};
+};
+
+template <typename Hook>
+VisibilityHookSlot makeVisibilitySlot(char const* name) {
+    return {name, [](bool enable) { return enable ? Hook::hook() == 0 : Hook::unhook(); }};
+}
+
+bool setVisibilityHooks(std::vector<VisibilityHookSlot>& slots, bool enable) {
+    bool success = !enable || !slots.empty();
+    auto apply   = [&](VisibilityHookSlot& slot) {
+        if (slot.installed == enable) return;
+        if (slot.setEnabled(enable)) {
+            slot.installed = enable;
+        } else {
+            ports::logWarn("Replay visibility: failed to {} {}", enable ? "hook" : "unhook", slot.name);
+            success = false;
+        }
+    };
+    if (enable) {
+        std::ranges::for_each(slots, apply);
+    } else {
+        std::ranges::for_each(slots | std::views::reverse, apply);
+    }
+    return success;
+}
+
 template <typename DispatcherT = ::ActorRenderDispatcher>
-game::HookGroup buildEntityVisibilityHooks() {
-    std::vector<game::HookSlot> slots;
+std::vector<VisibilityHookSlot> buildEntityVisibilityHooks() {
+    std::vector<VisibilityHookSlot> slots;
     if constexpr (kHasRenderBasic<DispatcherT>) {
         slots.push_back(
-            game::makeHookSlot<EntityVisibilityRenderBasicHook<DispatcherT>>("ActorRenderDispatcher::render(basic)")
+            makeVisibilitySlot<EntityVisibilityRenderBasicHook<DispatcherT>>("ActorRenderDispatcher::render(basic)")
         );
     }
     if constexpr (kHasRenderPosRot<DispatcherT>) {
         slots.push_back(
-            game::makeHookSlot<EntityVisibilityRenderPosRotHook<DispatcherT>>("ActorRenderDispatcher::render(posRot)")
+            makeVisibilitySlot<EntityVisibilityRenderPosRotHook<DispatcherT>>("ActorRenderDispatcher::render(posRot)")
         );
     }
     if constexpr (kHasRenderCamera<DispatcherT>) {
         slots.push_back(
-            game::makeHookSlot<EntityVisibilityRenderCameraHook<DispatcherT>>("ActorRenderDispatcher::render(camera)")
+            makeVisibilitySlot<EntityVisibilityRenderCameraHook<DispatcherT>>("ActorRenderDispatcher::render(camera)")
         );
     }
     if constexpr (profiles::kActiveProfile.hasSignature(game::sig::keys::ActorBatchAdd)) {
-        slots.push_back(game::makeHookSlot<EntityVisibilityBatchAddHook<>>("actor render batch add"));
+        slots.push_back(makeVisibilitySlot<EntityVisibilityBatchAddHook<>>("actor render batch add"));
     }
     if constexpr (HasSdkEntityShadowExtract<::LevelRendererPlayer>) {
         slots.push_back(
-            game::makeHookSlot<EntityShadowExtractHook<::LevelRendererPlayer>>(
+            makeVisibilitySlot<EntityShadowExtractHook<::LevelRendererPlayer>>(
                 "LevelRendererPlayer::_extractEntityShadows"
             )
         );
     }
     if constexpr (profiles::kActiveProfile.quirks.actorRenderEffectsExported && kHasRenderEffects<DispatcherT>) {
         slots.push_back(
-            game::makeHookSlot<EntityVisibilityEffectsHook<DispatcherT>>("ActorRenderDispatcher::renderEffects")
+            makeVisibilitySlot<EntityVisibilityEffectsHook<DispatcherT>>("ActorRenderDispatcher::renderEffects")
         );
     } else if constexpr (profiles::kActiveProfile.hasSignature(game::sig::keys::ActorRenderEffects)) {
         slots.push_back(
-            game::makeHookSlot<EntityVisibilityEffectsSigHook<>>("ActorRenderDispatcher::renderEffects (sig)")
+            makeVisibilitySlot<EntityVisibilityEffectsSigHook<>>("ActorRenderDispatcher::renderEffects (sig)")
         );
     }
     if constexpr (kHasExtractRenderTextObjects<DispatcherT>) {
         slots.push_back(
-            game::makeHookSlot<EntityVisibilityNameTagHook<DispatcherT>>(
+            makeVisibilitySlot<EntityVisibilityNameTagHook<DispatcherT>>(
                 "ActorRenderDispatcher::extractRenderTextObjects"
             )
         );
     }
-    return game::HookGroup{std::move(slots)};
+    return slots;
 }
 
 template <typename EngineT = ::ParticleEngine, typename SystemEngineT = ::ParticleSystemEngine>
-game::HookGroup buildParticleHooks() {
-    std::vector<game::HookSlot> slots;
+std::vector<VisibilityHookSlot> buildParticleHooks() {
+    std::vector<VisibilityHookSlot> slots;
     if constexpr (HasParticleLayerRender<EngineT>) {
         using Hook = ParticleSkipHook<EngineT, decltype(&EngineT::render), ParticleLayerRenderTag<EngineT>>;
-        slots.push_back(game::makeHookSlot<Hook>("ParticleEngine::render"));
+        slots.push_back(makeVisibilitySlot<Hook>("ParticleEngine::render"));
     }
     if constexpr (HasCustomParticleRender<EngineT>) {
         using Hook =
             ParticleSkipHook<EngineT, decltype(&EngineT::renderCustomParticles), CustomParticleRenderTag<EngineT>>;
-        slots.push_back(game::makeHookSlot<Hook>("ParticleEngine::renderCustomParticles"));
+        slots.push_back(makeVisibilitySlot<Hook>("ParticleEngine::renderCustomParticles"));
     }
     if constexpr (HasParticleSystemRender<SystemEngineT>) {
         using Hook =
             ParticleSkipHook<SystemEngineT, decltype(&SystemEngineT::render), ParticleSystemRenderTag<SystemEngineT>>;
-        slots.push_back(game::makeHookSlot<Hook>("ParticleSystemEngine::render"));
+        slots.push_back(makeVisibilitySlot<Hook>("ParticleSystemEngine::render"));
     }
-    return game::HookGroup{std::move(slots)};
+    return slots;
 }
 
 } // namespace
 
-void hookReplayEntityVisibility(bool enable) {
-    static game::HookGroup hooks     = buildEntityVisibilityHooks();
-    static game::HookGroup particles = buildParticleHooks();
+bool tryHookReplayEntityVisibility(bool enable) {
+    static auto hooks     = buildEntityVisibilityHooks();
+    static auto particles = buildParticleHooks();
     if (enable) {
-        if (!hooks.installAll("Replay entity visibility")) {
-            ports::logWarn("Replay entity visibility hooks incomplete");
-        }
-        particles.installAll("Replay particle visibility");
-        gParticleHooksInstalled.store(particles.allInstalled(), std::memory_order_release);
-        return;
+        bool const entitiesOk  = setVisibilityHooks(hooks, true);
+        bool const particlesOk = setVisibilityHooks(particles, true);
+        gParticleHooksInstalled.store(particlesOk, std::memory_order_release);
+        return entitiesOk && particlesOk;
     }
     clearEntityVisibility();
     gParticleHooksInstalled.store(false, std::memory_order_release);
-    particles.uninstall();
-    hooks.uninstall();
+    bool const particlesOk = setVisibilityHooks(particles, false);
+    bool const entitiesOk  = setVisibilityHooks(hooks, false);
+    return particlesOk && entitiesOk;
+}
+
+void hookReplayEntityVisibility(bool enable) {
+    if (!tryHookReplayEntityVisibility(enable)) {
+        ports::logWarn("Replay entity visibility hooks incomplete (enable={})", enable);
+    }
 }
 
 bool isReplayParticleHideHooked() noexcept { return gParticleHooksInstalled.load(std::memory_order_acquire); }

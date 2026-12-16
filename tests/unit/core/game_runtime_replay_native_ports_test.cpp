@@ -32,7 +32,12 @@ struct FakeNativeWorldLaunch final : ports::INativeWorldLaunch {
     std::vector<std::string>      preparation;
     SnapshotContexts              snapshots;
     bool                          dimensionConfigValid{};
+    bool                            launchReady{true}, packsReady{true};
+    ports::ServerResourcePackStatus packStatus{ports::ServerResourcePackStatus::Loaded};
 
+    bool                            isWorldLaunchReady() const noexcept override { return launchReady; }
+    bool                            areResourcePacksReady() const noexcept override { return packsReady; }
+    ports::ServerResourcePackStatus replayResourcePackStatus() const noexcept override { return packStatus; }
     bool enterReplayWorld(core::replay::ReplayWorldSpec const& spec, std::string*) override {
         level = spec.levelName;
         return true;
@@ -203,10 +208,16 @@ TEST(GameRuntimeReplayNativePortsTest, CapabilitiesReflectNativePortsWithoutEnab
     NativeReplay h;
     h.runtime.caps = {};
     EXPECT_FALSE(h.backend.capabilities().usesClientTickLoop);
-    h.runtime.caps.clientTick = true;
-    auto const native         = h.backend.capabilities();
+    h.runtime.caps.clientTick    = true;
+    h.runtime.caps.cameraRoll    = true;
+    h.runtime.caps.hideParticles = true;
+    h.runtime.caps.solidSky      = true;
+    h.runtime.caps.blockRaycast  = true;
+    auto const native            = h.backend.capabilities();
     EXPECT_TRUE(native.usesClientTickLoop);
     EXPECT_TRUE(native.supportsAsyncWorldReload);
+    EXPECT_TRUE(native.supportsLiveWorld);
+    EXPECT_TRUE(native.supportsResourcePacks);
     EXPECT_FALSE(native.usesFreeCameraViewpoint);
     EXPECT_TRUE(native.supportsCameraRoll);
     EXPECT_TRUE(native.supportsHideParticles);
@@ -215,6 +226,8 @@ TEST(GameRuntimeReplayNativePortsTest, CapabilitiesReflectNativePortsWithoutEnab
     EXPECT_EQ(h.backend.worldPicker(), &h.camera);
 
     h.backend.setNativePorts({});
+    h.runtime.caps            = {};
+    h.runtime.caps.clientTick = true;
     auto const plain = h.backend.capabilities();
     EXPECT_FALSE(plain.usesClientTickLoop);
     EXPECT_FALSE(plain.supportsAsyncWorldReload);
@@ -224,6 +237,39 @@ TEST(GameRuntimeReplayNativePortsTest, CapabilitiesReflectNativePortsWithoutEnab
     EXPECT_FALSE(plain.supportsSolidSky);
     EXPECT_FALSE(plain.supportsBlockRaycast);
     EXPECT_EQ(h.backend.worldPicker(), nullptr);
+}
+
+TEST(GameRuntimeReplayNativePortsTest, NativePortsDoNotPromoteUnavailableCapabilities) {
+    NativeReplay h;
+    h.runtime.caps               = {};
+    h.runtime.caps.worldLaunch   = true;
+    h.runtime.caps.resourcePacks = true;
+    h.world.launchReady          = false;
+    h.world.packsReady           = false;
+    auto const caps              = h.backend.capabilities();
+    EXPECT_FALSE(caps.supportsBlockRaycast);
+    EXPECT_FALSE(caps.supportsCameraRoll);
+    EXPECT_FALSE(caps.supportsHideParticles);
+    EXPECT_FALSE(caps.supportsSolidSky);
+    EXPECT_FALSE(caps.supportsLiveWorld);
+    EXPECT_FALSE(caps.supportsAsyncWorldReload);
+    EXPECT_FALSE(caps.supportsResourcePacks);
+}
+
+TEST(GameRuntimeReplayNativePortsTest, ReloadUsesNativePackStatusAfterSuccessfulMount) {
+    NativeReplay h;
+    h.host.config().replay.disableServerResourcePacks = false;
+    ports::ReplayArchiveContext archive;
+    archive.filePath               = "native.zip";
+    archive.hasServerResourcePacks = true;
+    archive.initialConfigPackets.push_back({packets::StartGame, "cfg"});
+    ASSERT_TRUE(h.backend.onArchiveOpened(archive));
+    ASSERT_EQ(h.backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::Loaded);
+
+    h.world.packStatus = ports::ServerResourcePackStatus::Skipped;
+    ASSERT_TRUE(h.backend.reloadReplayResourcePacks("next.zip"));
+    EXPECT_EQ(h.world.mounted, Path("next.zip"));
+    EXPECT_EQ(h.backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::Skipped);
 }
 
 TEST(GameRuntimeReplayNativePortsTest, WorldLaunchPortDelegationAndLifecycleObservation) {

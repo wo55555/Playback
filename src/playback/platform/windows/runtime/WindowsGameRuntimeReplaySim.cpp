@@ -92,7 +92,7 @@ bool WindowsGameRuntime::popTopScreenIfExpected(std::string_view expected) {
     return true;
 }
 
-void WindowsGameRuntime::setContainerKeepOpen(bool enabled) { visuals::setReplayContainerKeepOpen(enabled); }
+bool WindowsGameRuntime::setContainerKeepOpen(bool enabled) { return visuals::setReplayContainerKeepOpen(enabled); }
 
 uint64_t WindowsGameRuntime::containerKeepOpenOverrides() const noexcept {
     return visuals::replayContainerKeepOpenOverrides();

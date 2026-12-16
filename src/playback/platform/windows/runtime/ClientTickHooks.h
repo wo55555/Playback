@@ -12,6 +12,7 @@ using core::runtime::OfflineReplayTickRequestResult;
 using core::runtime::OfflineReplayTickToken;
 
 [[nodiscard]] bool hookClientTick(bool enable);
+[[nodiscard]] bool isClientTickHookInstalled() noexcept;
 
 // Runs one native level tick from inside a replay tick; false when no client level tick is in progress.
 bool runNativeLevelTick();

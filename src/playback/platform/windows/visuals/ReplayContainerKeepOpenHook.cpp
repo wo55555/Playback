@@ -12,6 +12,8 @@
 #endif
 #include <atomic>
 #include <cstdint>
+#include <mutex>
+#include <type_traits>
 
 namespace playback::visuals {
 
@@ -19,8 +21,8 @@ namespace {
 
 std::atomic<bool>     gKeepOpen{false};
 std::atomic<uint64_t> gOverrides{0};
-bool                  gInstalled = false;
-bool                  gHooked    = false;
+std::atomic<bool>     gInstalled{false};
+std::mutex            gHookMutex;
 
 // The replay observer is a spectator, so the validity check of every container screen controller (chest, barrel,
 // furnace, dispenser, ...) fails on its first tick and the controller requests to leave. While enabled, a failed
@@ -61,31 +63,22 @@ struct ContainerStillValidDirectHook
     }
 };
 
-void install() {
+using ContainerHook = std::conditional_t<
+    profiles::kActiveProfile.hasSymbol(game::sym::keys::ContainerScreenIsStillValid),
+    ContainerStillValidSymbolHook<>,
+    ContainerStillValidDirectHook<>>;
+
+bool install() {
     if constexpr (profiles::kActiveProfile.osName != "windows") {
-        gInstalled = true;
-        gHooked    = true;
-        return;
+        return false;
     } else {
-        int       result = 0;
-        uintptr_t target = 0;
-        if constexpr (profiles::kActiveProfile.hasSymbol(game::sym::keys::ContainerScreenIsStillValid)) {
-            result = ContainerStillValidSymbolHook<>::hook();
-            if (result == 0) {
-                target = reinterpret_cast<uintptr_t>(ContainerStillValidSymbolHook<>::target);
-            }
-        } else {
-            result = ContainerStillValidDirectHook<>::hook();
-            if (result == 0) {
-                target = reinterpret_cast<uintptr_t>(ContainerStillValidDirectHook<>::target);
-            }
-        }
+        int const result = ContainerHook::hook();
         if (result != 0) {
             ports::logError("Unable to install the container keep-open hook (code {})", result);
-            return;
+            return false;
         }
-        gInstalled = true;
-        gHooked    = true;
+        gInstalled.store(true, std::memory_order_release);
+        auto const target = reinterpret_cast<uintptr_t>(ContainerHook::target);
 #if defined(_WIN32)
         ports::logInfo(
             "containerKeepOpen hook installed rva=0x{:X}",
@@ -94,33 +87,32 @@ void install() {
 #else
         ports::logInfo("containerKeepOpen hook installed addr=0x{:X}", target);
 #endif
+        return true;
     }
 }
 
 } // namespace
 
-void setReplayContainerKeepOpen(bool enable) {
-    if (enable && !gInstalled) install();
-    gKeepOpen.store(enable && gHooked, std::memory_order_release);
+bool containerKeepOpen::isInstalled() noexcept { return gInstalled.load(std::memory_order_acquire); }
+
+bool containerKeepOpen::isAvailable() noexcept { return isInstalled(); }
+
+bool setReplayContainerKeepOpen(bool enable) {
+    std::lock_guard lock(gHookMutex);
+    if (enable && !containerKeepOpen::isInstalled() && !install()) return false;
+    gKeepOpen.store(enable, std::memory_order_release);
+    return true;
 }
 
 void releaseReplayContainerKeepOpen() {
+    std::lock_guard lock(gHookMutex);
     gKeepOpen.store(false, std::memory_order_release);
-    if (!gHooked) return;
-    bool unhooked = true;
-    if constexpr (profiles::kActiveProfile.osName != "windows") {
-        unhooked = true;
-    } else if constexpr (profiles::kActiveProfile.hasSymbol(game::sym::keys::ContainerScreenIsStillValid)) {
-        unhooked = ContainerStillValidSymbolHook<>::unhook();
-    } else {
-        unhooked = ContainerStillValidDirectHook<>::unhook();
-    }
-    if (!unhooked) {
+    if (!containerKeepOpen::isInstalled()) return;
+    if (!ContainerHook::unhook()) {
         ports::logError("Unable to remove the container keep-open hook");
         return;
     }
-    gHooked    = false;
-    gInstalled = false;
+    gInstalled.store(false, std::memory_order_release);
 }
 
 uint64_t replayContainerKeepOpenOverrides() { return gOverrides.load(std::memory_order_relaxed); }

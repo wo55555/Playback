@@ -125,7 +125,7 @@ public:
     bool                                    isOnGameThread() const noexcept override { return true; }
     std::string                             topScreenName() const override { return {}; }
     bool                                    popTopScreenIfExpected(std::string_view) override { return false; }
-    void                                    setContainerKeepOpen(bool) override {}
+    bool                                    setContainerKeepOpen(bool) override { return true; }
     uint64_t                                containerKeepOpenOverrides() const noexcept override { return 0; }
     bool                                    hasEntity(int64_t) const override { return false; }
     bool                                    hasBlockEntity(int32_t, int32_t, int32_t) const override { return false; }

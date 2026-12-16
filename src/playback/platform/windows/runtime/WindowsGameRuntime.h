@@ -54,7 +54,7 @@ public:
         return {};
     }
     bool                   popTopScreenIfExpected(std::string_view) override;
-    void                   setContainerKeepOpen(bool) override;
+    [[nodiscard]] bool     setContainerKeepOpen(bool enabled) override;
     [[nodiscard]] uint64_t containerKeepOpenOverrides() const noexcept override;
     [[nodiscard]] bool     hasEntity(int64_t) const override;
     [[nodiscard]] bool     hasBlockEntity(int32_t, int32_t, int32_t) const override;

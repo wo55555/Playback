@@ -332,6 +332,7 @@ public:
 
     bool                setEntityRenderHooksEnabled(bool enable);
     [[nodiscard]] bool  isEntityRenderHooksInstalled() const noexcept;
+    [[nodiscard]] bool  isSubjectHidingInstalled() const noexcept;
     void                setEntityVisibility(core::replay::EntityVisibilityState state);
     void                clearEntityVisibility();
     void                setExportSubjectProvider(std::function<std::optional<int64_t>()> provider);
@@ -355,6 +356,8 @@ public:
     [[nodiscard]] uintptr_t levelChunkDeserializeBorderBlocksFn() const noexcept;
 
     [[nodiscard]] bool  hasResourcePackRepoHooks() const noexcept;
+    [[nodiscard]] bool  areResourcePacksReady() const noexcept;
+    [[nodiscard]] bool  isPackEmbeddingReady() const noexcept;
     [[nodiscard]] void* getResourcePackRepositoryOnGameThread() const noexcept;
     bool                refreshResourcePacksOnGameThread() const noexcept;
     bool                addWorldPackSourceOnGameThread(std::string_view worldPath) const noexcept;
@@ -363,7 +366,9 @@ public:
     [[nodiscard]] bool  mountReplayResourcePacks(std::filesystem::path const& replayFile);
     void                unmountReplayResourcePacks();
 
-    void                   setContainerKeepOpen(bool enable);
+    [[nodiscard]] bool     isContainerKeepOpenAvailable() const noexcept;
+    [[nodiscard]] bool     isContainerKeepOpenInstalled() const noexcept;
+    [[nodiscard]] bool     setContainerKeepOpen(bool enable);
     void                   releaseContainerKeepOpen();
     [[nodiscard]] uint64_t containerKeepOpenOverrides() const noexcept;
 
@@ -566,6 +571,8 @@ private:
     void               captureScreenModelFromController(void* ctrl, char const* source) noexcept;
     void               leavePauseScreen(void* ctrl) noexcept;
     void               captureSoundSystemFmod(void* ssf) noexcept;
+    bool               installContainerKeepOpenLocked();
+    void               releaseContainerKeepOpenLocked();
     [[nodiscard]] bool isActorFilteredOut(void const* actor) const noexcept;
     [[nodiscard]] bool isSpectatorPlayer(uintptr_t actorAddr) const noexcept;
     [[nodiscard]] bool
@@ -902,6 +909,7 @@ private:
     std::atomic<bool>                       mEntityVisibilityFiltersActors{false};
     std::atomic<bool>                       mEntityVisibilityHideParticles{false};
 
+    std::atomic<bool>     mResourcePackRepoReady{false};
     mutable std::mutex    mResourcePackMutex;
     std::filesystem::path mActivePackMountDir;
     std::filesystem::path mActivePackSharedTempDir;

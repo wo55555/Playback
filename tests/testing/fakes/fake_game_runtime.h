@@ -48,7 +48,10 @@ public:
         if (!delayScreenPop) topScreen = "hud_screen";
         return true;
     }
-    void                   setContainerKeepOpen(bool enabled) override { containerKeepOpenHistory.push_back(enabled); }
+    [[nodiscard]] bool setContainerKeepOpen(bool enabled) override {
+        containerKeepOpenHistory.push_back(enabled);
+        return !enabled || containerKeepOpenResult;
+    }
     [[nodiscard]] uint64_t containerKeepOpenOverrides() const noexcept override { return 0; }
     [[nodiscard]] bool     hasEntity(int64_t id) const override { return knownEntities.contains(id); }
     [[nodiscard]] bool     hasBlockEntity(int32_t x, int32_t y, int32_t z) const override {
@@ -307,6 +310,7 @@ public:
     std::string                                     topScreen;
     bool                                            delayScreenPop{false};
     std::vector<std::string>                        poppedScreens;
+    bool                                            containerKeepOpenResult{true};
     std::vector<bool>                               containerKeepOpenHistory;
     std::set<int64_t>                               knownEntities;
     std::set<std::tuple<int32_t, int32_t, int32_t>> knownBlockEntities;

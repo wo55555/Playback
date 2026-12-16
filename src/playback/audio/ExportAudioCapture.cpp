@@ -423,7 +423,17 @@ bool hasRequiredApi(CApi const& api) noexcept {
 } // namespace
 
 bool isAvailable() noexcept {
-    return gInstalled.load() && hasRequiredApi(hooks::fmodApi()) && hooks::origUpdateFn() && hooks::origUpdateFloatFn();
+    if (!gInstalled.load()) return false;
+    auto const& api = hooks::fmodApi();
+    if (!hasRequiredApi(api) || !hooks::origUpdateFn() || !hooks::origUpdateFloatFn()) return false;
+
+    // Hooks can outlive the mixer. Check the master group without retaining a handle across reinitialization.
+    auto const snapshot = hooks::currentSystemSnapshot();
+    if (!snapshot.system || !hooks::currentSoundSystem()) return false;
+    void* master = nullptr;
+    if (api.getMasterChannelGroup(snapshot.system, &master) != fmod::FMOD_OK || !master) return false;
+    auto const current = hooks::currentSystemSnapshot();
+    return current.system == snapshot.system && current.generation == snapshot.generation;
 }
 
 bool install() {
@@ -503,7 +513,7 @@ exporting::AudioExportBeginResult exportBegin(exporting::ExportSettings const& s
     gOrigUpdateFloat = hooks::origUpdateFloatFn();
     if (!gOrigUpdate) return fail("FMOD System::update hook unavailable");
     if (!gOrigUpdateFloat) return fail("SoundSystemFMOD::update(float) hook unavailable");
-    if (!isAvailable()) return fail("FMOD audio capture is not installed or required API symbols are missing");
+    if (!isAvailable()) return fail("FMOD capture hooks or live mixer unavailable");
     auto const snapshot    = hooks::currentSystemSnapshot();
     gSystem                = snapshot.system;
     gJob.mSystemGeneration = snapshot.generation;

@@ -365,7 +365,7 @@ public:
         registerAvJniJavaVm(ctx.javaVm());
 
         AndroidInputBridge::instance().install();
-        mEglHooked = AndroidEglOverlay::instance().installHook();
+        AndroidEglOverlay::instance().installHook();
         installLifecycleCallbacks();
         if (!scheduleDeferredEnable()) {
             return finishDeferredEnable();
@@ -447,17 +447,20 @@ private:
         if (!mEnabled.load(std::memory_order_acquire)) {
             return false;
         }
-        auto const start         = std::chrono::steady_clock::now();
-        bool const runtimeOk     = AndroidGameRuntime::instance().initialize();
-        bool const fmodHooksOk   = audio::hooks::install();
-        bool const exportAudioOk = fmodHooksOk && audio::exportcap::install();
-        mHost->setGameAudioCaptureSupported(exportAudioOk);
+        auto const start       = std::chrono::steady_clock::now();
+        bool const runtimeOk   = AndroidGameRuntime::instance().initialize();
+        bool const fmodHooksOk = audio::hooks::install();
+        if (fmodHooksOk && !audio::exportcap::install()) {
+            ports::logWarn("Android: failed to install game audio capture");
+        }
         if (runtimeOk) {
             visuals::setReplaySolidSkySupportProbe([]() noexcept {
                 return visuals::areReplaySolidSkyHooksReady() && AndroidGameRuntime::instance().isSolidSkyHooked();
             });
             visuals::hookReplayWorldEnv(true);
-            visuals::hookReplayEntityVisibility(true);
+            if (!visuals::tryHookReplayEntityVisibility(true)) {
+                ports::logWarn("Android: replay subject hiding unavailable");
+            }
         }
         {
             auto gameVersion = AndroidGameRuntime::instance().currentMajorLine();
@@ -550,8 +553,8 @@ private:
         sources.hookOfflineRenderClock = [](bool enable) {
             return AndroidGameRuntime::instance().setExportClockHooksEnabled(enable);
         };
-        sources.isOfflineRenderClockAvailable = [] {
-            return AndroidGameRuntime::instance().isOfflineRenderClockAvailable();
+        sources.isOfflineRenderClockAvailable = [&overlay] {
+            return overlay.isEglReady() && AndroidGameRuntime::instance().isOfflineRenderClockAvailable();
         };
         sources.isOfflineRenderClockInstalled = [] {
             return AndroidGameRuntime::instance().isExportClockHooksInstalled();
@@ -566,7 +569,11 @@ private:
         sources.setExportThrottlingDisabled = [](bool disable) {
             AndroidGameRuntime::instance().setExportThrottlingDisabled(disable);
         };
-        sources.setSubjectHidden = [](bool hidden) { AndroidGameRuntime::instance().setExportSubjectHidden(hidden); };
+        auto const setSubjectHidden = [](bool hidden) {
+            auto& runtime = AndroidGameRuntime::instance();
+            if (runtime.isSubjectHidingInstalled()) runtime.setExportSubjectHidden(hidden);
+        };
+        sources.setSubjectHidden      = setSubjectHidden;
         sources.setSubjectThirdPerson = [](bool thirdPerson) {
             AndroidGameRuntime::instance().setThirdPerson(thirdPerson);
         };
@@ -597,16 +604,13 @@ private:
                                                       mReplaySession.get()](visuals::ReplaySampleTime const& time) {
             return session->sampleRecordedPlayerView(time);
         };
-        keyframePorts.setSubjectHidden = [](bool hidden) {
-            AndroidGameRuntime::instance().setExportSubjectHidden(hidden);
-        };
+        keyframePorts.setSubjectHidden      = setSubjectHidden;
         keyframePorts.setSubjectThirdPerson = [](bool thirdPerson) {
             AndroidGameRuntime::instance().setThirdPerson(thirdPerson);
         };
 
         playback::exporting::ReplayExportServiceOptions serviceOptions;
         serviceOptions.isFormatAvailable = coordinatorPorts.isFormatAvailable;
-        serviceOptions.exportAvailable   = mEglHooked;
         mExportService                   = std::make_unique<playback::exporting::ReplayExportService>(
             *mReplaySession,
             std::move(coordinatorPorts),
@@ -830,7 +834,7 @@ private:
         });
 
         logReady(packPresent, fmodHooksOk, start);
-        return runtimeOk || mEglHooked;
+        return runtimeOk || overlay.isHooked();
     }
 
     void installLifecycleCallbacks() {
@@ -902,7 +906,7 @@ private:
             st.serverSubTickHooked ? "true" : "false",
             st.createPacketHooked ? "true" : "false",
             st.worldLaunchReady ? "true" : "false",
-            mEglHooked ? "true" : "false",
+            AndroidEglOverlay::instance().isHooked() ? "true" : "false",
             AndroidInputBridge::instance().isInstalled() ? "true" : "false",
             st.nativeUiHooked ? "true" : "false",
             packPresent ? "true" : "false",
@@ -1000,7 +1004,10 @@ public:
         AndroidGameRuntime::instance().clearCameraOverride();
         AndroidGameRuntime::instance().setForceHideHud(false);
 
-        visuals::hookReplayEntityVisibility(false);
+        if (!visuals::tryHookReplayEntityVisibility(false)) {
+            ports::logError("Playback Android entity hook removal failed; retaining callback owners for retry");
+            return false;
+        }
         visuals::setReplaySolidSkySupportProbe(nullptr);
         visuals::hookReplayWorldEnv(false);
         if (!runtime.shutdown()) {
@@ -1034,7 +1041,6 @@ public:
         mRecordingBackend.reset();
         mRuntimePort.reset();
         if (mGameAudioGainStage) mGameAudioGainStage->reset();
-        if (mHost) mHost->setGameAudioCaptureSupported(false);
         audio::exportcap::uninstall();
         audio::hooks::uninstall();
         ports::unregisterPortIfOwner(
@@ -1259,7 +1265,6 @@ private:
     ALooper*                                                      mDeferredLooper{nullptr};
     int                                                           mDeferredFd{-1};
     int                                                           mDeferredYields{0};
-    bool                                                          mEglHooked{false};
     bool                                                          mLifecycleHooked{false};
 
     std::atomic<bool>                     mEnabled{false};

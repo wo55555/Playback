@@ -2,6 +2,7 @@
 
 #include "playback/audio/AudioHooks.h"
 #include "playback/audio/FmodMinimal.h"
+#include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
@@ -23,18 +24,21 @@ AndroidGameRuntimePort::~AndroidGameRuntimePort() { clearMemorySoundCache(); }
 ports::RuntimeCapabilities AndroidGameRuntimePort::capabilities() const noexcept {
     ports::RuntimeCapabilities caps{};
     auto const&                rt = AndroidGameRuntime::instance();
+    bool const                 eglReady = AndroidEglOverlay::instance().isEglReady();
     caps.packetCapture            = rt.isPacketCaptureReady();
     caps.clientTick               = rt.isClientTickReady();
     caps.packetReplay             = rt.isPacketReplayReady();
     caps.worldLaunch              = rt.canLaunchReplayWorld();
-    caps.nativeUi                 = rt.isNativeUiHooked();
-    caps.resourcePacks            = rt.hasResourcePackRepoHooks();
-    caps.memoryAudio              = hasFmodMemoryPlaybackApi();
-    caps.seekFreeze               = rt.isSeekFreezeHooked();
+    caps.nativeUi                       = eglReady && rt.isNativeUiHooked();
+    caps.resourcePacks                  = rt.areResourcePacksReady();
+    caps.packEmbedding                  = rt.isPackEmbeddingReady();
+    caps.memoryAudio                    = audio::hooks::currentSystem() != nullptr && hasFmodMemoryPlaybackApi();
+    caps.seekFreeze                     = eglReady && rt.isSeekFreezeHooked();
     caps.packetCodec              = rt.isPacketCodecReady();
     caps.dimensionChange          = rt.canChangeDimension();
     caps.solidSky                 = rt.isSolidSkyHooked();
-    caps.screenPreview            = rt.hasScreenPreviewHooks();
+    caps.screenPreview                  = eglReady && rt.hasScreenPreviewHooks() && rt.isContainerKeepOpenAvailable();
+    caps.subjectHiding                  = eglReady && rt.isSubjectHidingInstalled();
     caps.blockRaycast             = rt.hasBlockRaycastHooks();
     caps.persistentBlocks         = rt.hasPersistentBlockHooks();
     caps.persistentItems          = rt.hasPersistentItemHooks();
@@ -111,8 +115,8 @@ bool AndroidGameRuntimePort::popTopScreenIfExpected(std::string_view expected) {
     return AndroidGameRuntime::instance().popTopScreenIfExpected(expected);
 }
 
-void AndroidGameRuntimePort::setContainerKeepOpen(bool enabled) {
-    AndroidGameRuntime::instance().setContainerKeepOpen(enabled);
+bool AndroidGameRuntimePort::setContainerKeepOpen(bool enabled) {
+    return AndroidGameRuntime::instance().setContainerKeepOpen(enabled);
 }
 
 uint64_t AndroidGameRuntimePort::containerKeepOpenOverrides() const noexcept {

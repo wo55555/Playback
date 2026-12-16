@@ -18,6 +18,7 @@
 #include "mc/network/MinecraftPackets.h"
 #include "mc/network/packet/PackInfoData.h"
 #include "mc/network/packet/PacksInfoData.h"
+#include "mc/network/packet/ResourcePackStackPacket.h"
 #include "mc/network/packet/ResourcePacksInfoPacket.h"
 #include "mc/platform/UUID.h"
 #include "mc/resources/CompositePackSource.h"
@@ -26,6 +27,7 @@
 #include "mc/resources/RepositorySources.h"
 #include "mc/resources/ResourcePack.h"
 #include "mc/resources/ResourcePackRepository.h"
+#include "mc/world/level/PackInstanceId.h"
 
 #include <chrono>
 #include <cstdint>
@@ -118,14 +120,42 @@ ServerPackSnapshot collectServerPacks(std::vector<core::format::SerializedPacket
     return result;
 }
 
+[[nodiscard]] bool areReplayPacksReady(
+    IResourcePackRepository&       repository,
+    ResourcePacksInfoPacket const& info,
+    ResourcePackStackPacket const* stack
+) noexcept {
+    try {
+        std::unordered_set<std::string> missing;
+        for (auto const& pack : game::compat::resourcePacksOf(info)) missing.insert(packKey(*pack.mPackIdVersion));
+        if (stack) {
+            for (auto const& pack : *stack->mTexturePackIdsAndVersions) missing.insert(packKey(*pack.mPackId));
+        }
+        if (missing.empty()) return true;
+        repository.forEachPack([&](ResourcePack const& pack) {
+            auto const& manifest = game::compat::manifestOf(pack);
+            if (manifest.mPackType == PackType::Resources) missing.erase(packKey(*manifest.mIdentity));
+        });
+        return missing.empty();
+    } catch (...) {
+        return false;
+    }
+}
+
 std::optional<std::filesystem::path> mountReplayPacks(
     IResourcePackRepository&       repository,
     ResourcePacksInfoPacket const& info,
     std::filesystem::path const&   replayFile
 ) {
+    auto verifiedLocalCache = [&]() -> std::optional<std::filesystem::path> {
+        if (!areReplayPacksReady(repository, info, nullptr)) {
+            throw std::runtime_error("Required replay resource packs are missing from the local repository");
+        }
+        return std::nullopt;
+    };
     auto startedAt = std::chrono::steady_clock::now();
     auto inspected = core::io::packs::inspectReplayEmbeddedPacks(replayFile);
-    if (!inspected) return std::nullopt;
+    if (!inspected) return verifiedLocalCache();
 
     auto& repo        = static_cast<ResourcePackRepository&>(repository);
     auto& cacheSource = repo.mSources->mCachePackSource;
@@ -138,7 +168,7 @@ std::optional<std::filesystem::path> mountReplayPacks(
 
     auto mounted =
         core::io::packs::materializeReplayPackMount(replayFile, *inspected, utils::PathUtils::getSharedTempDir());
-    if (!mounted) return std::nullopt;
+    if (!mounted) return verifiedLocalCache();
 
     std::unordered_set<std::string> announced;
     for (auto const& pack : game::compat::resourcePacksOf(info)) announced.insert(packKey(*pack.mPackIdVersion));
@@ -188,7 +218,21 @@ std::optional<std::filesystem::path> mountReplayPacks(
         ));
     }
     sources = std::move(kept);
-    repo.refreshPacks();
+    try {
+        repo.refreshPacks();
+        if (!areReplayPacksReady(repository, info, nullptr)) {
+            throw std::runtime_error("Required replay resource packs are missing after repository refresh");
+        }
+    } catch (...) {
+        // Drop the sources before releasing their files, then check the original download cache independently.
+        repository.removePacksLoadedFromCache();
+        removeMountedPacks(mounted->mountDir);
+        auto keys = game::compat::collectPacksInfoKeys(info);
+        repository.addCachedResourcePacks(&keys);
+        if (!areReplayPacksReady(repository, info, nullptr)) throw;
+        ports::logWarn("Replay pack mount failed; verified all required packs in the local repository");
+        return std::nullopt;
+    }
 
     ports::logInfo(
         "Mounted {} embedded resource packs ({} files{}, {} cached packs replaced, {} packs from the local cache) in "

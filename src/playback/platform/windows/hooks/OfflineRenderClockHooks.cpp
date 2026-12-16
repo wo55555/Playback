@@ -229,14 +229,19 @@ LL_TYPE_INSTANCE_HOOK(
                                   ? sample->cameraContext->sample->mode
                                   : state::editing::model::CameraKeyframeMode::Interpolated;
             auto const policy = core::replay::evaluateCameraModeSubjectPolicy(mode);
-            visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Export, policy.hideSubject);
+            visuals::setReplaySubjectHidden(
+                visuals::SubjectHideReason::Export,
+                policy.hideSubject && isOfflineRenderClockInstalled()
+            );
             visuals::setReplaySubjectThirdPerson(policy.thirdPerson);
             auto* bridge  = replay::tryActiveReplayHookBridge();
             auto* session = replay::tryActiveReplaySession();
             if (bridge) bridge->syncFollowedPlayerHud();
             if (session) session->publishCompatSnapshot();
             // The hand and sleep-vignette hooks read the view weight sampled for the frame being drawn.
-            if (policy.hideSubject) (void)visuals::sampleReplaySubjectViewWeight(sample->sample.clientTime);
+            if (visuals::isReplaySubjectHiddenFor(visuals::SubjectHideReason::Export)) {
+                (void)visuals::sampleReplaySubjectViewWeight(sample->sample.clientTime);
+            }
             auto pose   = bridge ? bridge->createReplayEntityRenderScope(sample->sample.clientTime) : nullptr;
             poseApplied = pose != nullptr;
 
@@ -345,36 +350,38 @@ bool hookOfflineRenderClock(bool enable) {
 
     auto removeAll = [&] {
         gHookInstalled.store(false, std::memory_order_release);
+        visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Export, false);
         endOfflineRenderTime();
         visuals::hookReplayFirstPersonHands(false, visuals::SubjectHideReason::Export);
         visuals::hookReplayAttachables(false, visuals::SubjectHideReason::Export);
-        visuals::hookReplaySubjectHide(false, visuals::SubjectHideReason::Export);
+        bool const subjectRemoved = visuals::hookReplaySubjectHide(false, visuals::SubjectHideReason::Export);
         resetOfflineRenderClock();
         reportSceneRetries();
         if (state.gameFrame && OfflineRenderGameFrameHook::unhook()) state.gameFrame = false;
         if (state.tickGrant && hookTimerAdvanceTime(false)) state.tickGrant = false;
         if (state.clock && OfflineRenderClockUpdateGraphicsHook::unhook()) state.clock = false;
         gSimTimer.store(nullptr, std::memory_order_release);
-        return !state.clock && !state.gameFrame && !state.tickGrant;
+        return !state.clock && !state.gameFrame && !state.tickGrant && subjectRemoved;
     };
 
     if (enable) {
-        if (gHookInstalled.load(std::memory_order_acquire)) return true;
+        if (isOfflineRenderClockInstalled()) return true;
         if (!state.clock) state.clock = OfflineRenderClockUpdateGraphicsHook::hook() == 0;
         if (!state.gameFrame) state.gameFrame = OfflineRenderGameFrameHook::hook() == 0;
         if constexpr (kUsesTickGrantHook<::Timer>) {
             if (!state.tickGrant) state.tickGrant = hookTimerAdvanceTime(true);
         }
         bool const tickGrantReady = !kUsesTickGrantHook<::Timer> || state.tickGrant;
-        bool const ready          = state.clock && state.gameFrame && tickGrantReady;
-        gHookInstalled.store(ready, std::memory_order_release);
-        if (ready) {
-            visuals::hookReplaySubjectHide(true, visuals::SubjectHideReason::Export);
+        bool const subjectReady   = state.clock && state.gameFrame && tickGrantReady
+                               && visuals::hookReplaySubjectHide(true, visuals::SubjectHideReason::Export)
+                               && visuals::isSubjectHideHooksInstalled();
+        if (subjectReady) {
             visuals::hookReplayAttachables(true, visuals::SubjectHideReason::Export);
             visuals::hookReplayFirstPersonHands(true, visuals::SubjectHideReason::Export);
             gInitialCameraSampleLogged.store(false, std::memory_order_release);
             gMissingCameraSampleLogged.store(false, std::memory_order_release);
             beginOfflineRenderTime();
+            gHookInstalled.store(true, std::memory_order_release);
             return true;
         }
 
@@ -384,10 +391,11 @@ bool hookOfflineRenderClock(bool enable) {
         bool const rolledBack         = removeAll();
         ports::logError(
             "Unable to install export-scoped render hooks (updateGraphics={}, gameFrame={}, advanceTime={}, "
-            "rollback={})",
+            "subjectHide={}, rollback={})",
             clockInstalled,
             gameFrameInstalled,
             tickGrantInstalled,
+            subjectReady,
             rolledBack
         );
         return false;
@@ -396,7 +404,9 @@ bool hookOfflineRenderClock(bool enable) {
     return removeAll();
 }
 
-bool isOfflineRenderClockInstalled() { return gHookInstalled.load(std::memory_order_acquire); }
+bool isOfflineRenderClockInstalled() {
+    return gHookInstalled.load(std::memory_order_acquire) && visuals::isSubjectHideHooksInstalled();
+}
 
 bool isOfflineRenderClockAvailable() {
     if (isOfflineRenderClockInstalled()) return true;

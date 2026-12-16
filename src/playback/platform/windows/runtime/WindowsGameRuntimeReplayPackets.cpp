@@ -7,8 +7,13 @@
 #include "playback/platform/windows/game/Services.h"
 #include "playback/platform/windows/game/compat/DimensionCompat.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
+#include "playback/platform/windows/recording/WindowsRecordingHooksInternal.h"
 #include "playback/platform/windows/replay/WindowsReplayContext.h"
+#include "playback/platform/windows/runtime/ClientTickHooks.h"
+#include "playback/platform/windows/screen/MainMenuHooks.h"
+#include "playback/platform/windows/visuals/ReplaySubjectHideHooks.h"
 #include "playback/ports/PacketCodec.h"
+#include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayWorldEnvState.h"
 
@@ -16,7 +21,9 @@
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/network/LegacyClientNetworkHandler.h"
+#include "mc/client/particlesystem/particle/ParticleSystemEngine.h"
 #include "mc/client/player/LocalPlayer.h"
+#include "mc/client/renderer/game/LevelRenderer.h"
 #include "mc/deps/core/math/Vec2.h"
 #include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
 #include "mc/deps/nbt/CompoundTag.h"
@@ -35,6 +42,9 @@
 #endif
 #include "mc/network/packet/PlayerListPacketType.h"
 #include "mc/network/packet/PlayerSkinPacket.h"
+#include "mc/resources/CompositePackSource.h"
+#include "mc/resources/RepositorySources.h"
+#include "mc/resources/ResourcePackRepository.h"
 #include "mc/server/NetworkChunkPublisher.h"
 #include "mc/world/actor/player/PlayerListEntry.h"
 #include "mc/world/actor/player/SerializedSkinImpl.h"
@@ -50,6 +60,7 @@
 #include "mc/world/level/block/block_serialization_utils/NBTState.h"
 #include "mc/world/level/dimension/Dimension.h"
 
+#include <memory>
 #include <variant>
 
 namespace playback::platform::windows {
@@ -111,23 +122,50 @@ struct TeleportCompletion {
 
 ports::RuntimeCapabilities WindowsGameRuntime::capabilities() const noexcept {
     ports::RuntimeCapabilities caps{};
-    caps.packetCapture      = true;
-    caps.packetCodec        = true;
-    caps.clientTick         = true;
-    caps.nativeSpatialAudio = true;
-    if (mReplayContext) {
-        caps.packetReplay     = true;
-        caps.persistentBlocks = true;
-        caps.persistentItems  = true;
-        caps.screenPreview    = true;
-        caps.dimensionChange  = true;
-        caps.particleAging    = true;
-        caps.memoryAudio      = audio::isMemorySoundHooked();
-        caps.seekFreeze       = editor::graphics::isSeekFreezeHooked();
-        caps.cameraRoll       = editor::graphics::isCameraRenderHooked();
-        caps.hideParticles    = visuals::isReplayParticleHideHooked();
-        caps.solidSky         = visuals::isPcSolidSkyRendererSupported();
+    caps.packetCapture      = recording::detail::isNetworkHooksInstalled();
+    caps.packetCodec        = ports::tryPacketCodec() != nullptr;
+    caps.clientTick         = runtime::isClientTickHookInstalled();
+    caps.memoryAudio        = audio::isMemorySoundHooked();
+    caps.nativeSpatialAudio = caps.memoryAudio;
+    caps.seekFreeze         = editor::graphics::isSeekFreezeHooked();
+    caps.cameraRoll         = editor::graphics::isCameraRenderHooked();
+    caps.hideParticles      = visuals::isReplayParticleHideHooked();
+    caps.solidSky           = visuals::isPcSolidSkyRendererSupported();
+    caps.screenPreview      = visuals::containerKeepOpen::isAvailable();
+    caps.subjectHiding      = visuals::isSubjectHideHooksInstalled();
+
+    auto const client = game::clientInstance();
+    if (!client) return caps;
+    caps.nativeUi = screen::isMainMenuHooksReady();
+    try {
+        auto* repository   = std::addressof(client->getResourcePackRepository());
+        caps.resourcePacks = repository != nullptr;
+        caps.packEmbedding = repository && static_cast<ResourcePackRepository*>(repository)->mSources->mCachePackSource;
+    } catch (...) {
+        // The repository may not be published yet during client startup.
     }
+
+    auto* const context = mReplayContext;
+    if (!context || context->cleanupPending.load(std::memory_order_acquire)) return caps;
+    bool const  joined = context->joined.load(std::memory_order_acquire);
+    auto* const local  = joined ? client->getLocalPlayer() : nullptr;
+    bool        hasReplayPlayer;
+    bool        hasReplayDimension;
+    {
+        // Snapshot borrowed handles without calling the SDK under stateMutex.
+        std::scoped_lock lock(context->stateMutex);
+        caps.worldLaunch   = caps.nativeUi && !context->screenModel.expired();
+        caps.packetReplay  = caps.packetCapture && (!joined || context->networkHandler != nullptr);
+        hasReplayPlayer    = local && context->replayPlayer == local;
+        hasReplayDimension = context->replayDimension.load(std::memory_order_acquire) != nullptr;
+    }
+    caps.persistentItems  = hasReplayPlayer;
+    caps.persistentBlocks = joined && hasReplayDimension;
+    caps.blockRaycast =
+        hasReplayPlayer && hasReplayDimension && !context->dimensionTransitionPending.load(std::memory_order_acquire);
+    caps.dimensionChange = caps.packetReplay && hasReplayPlayer && game::serverLevel();
+    auto* renderer       = joined ? client->getLevelRenderer() : nullptr;
+    caps.particleAging   = renderer && renderer->mParticleSystemEngine.get();
     return caps;
 }
 

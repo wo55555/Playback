@@ -2,6 +2,7 @@
 #include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/screen/RecordControlsHooks.h"
 #include "playback/visuals/ClientCameraCapture.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
@@ -89,8 +90,16 @@ namespace playback::visuals {
 
 // --- ReplayContainerKeepOpenHook.h ---
 
-void setReplayContainerKeepOpen(bool enable) {
-    platform::android::AndroidGameRuntime::instance().setContainerKeepOpen(enable);
+bool containerKeepOpen::isInstalled() noexcept {
+    return platform::android::AndroidGameRuntime::instance().isContainerKeepOpenInstalled();
+}
+
+bool containerKeepOpen::isAvailable() noexcept {
+    return platform::android::AndroidGameRuntime::instance().isContainerKeepOpenAvailable();
+}
+
+bool setReplayContainerKeepOpen(bool enable) {
+    return platform::android::AndroidGameRuntime::instance().setContainerKeepOpen(enable);
 }
 
 void releaseReplayContainerKeepOpen() { platform::android::AndroidGameRuntime::instance().releaseContainerKeepOpen(); }
@@ -119,11 +128,18 @@ std::optional<keyframe::CameraRenderState> captureClientCamera() noexcept {
 
 // --- ReplayEntityVisibility.h ---
 
-void hookReplayEntityVisibility(bool enable) {
+[[nodiscard]] bool tryHookReplayEntityVisibility(bool enable) {
     if (!enable) {
         clearEntityVisibility();
     }
-    platform::android::AndroidGameRuntime::instance().setEntityRenderHooksEnabled(enable);
+    auto& runtime = platform::android::AndroidGameRuntime::instance();
+    return runtime.setEntityRenderHooksEnabled(enable) && (!enable || runtime.isSubjectHidingInstalled());
+}
+
+void hookReplayEntityVisibility(bool enable) {
+    if (!tryHookReplayEntityVisibility(enable)) {
+        ports::logWarn("Android: failed to set entity visibility hooks (enable={})", enable);
+    }
 }
 
 void setEntityVisibility(EntityVisibilitySnapshot snapshot) {

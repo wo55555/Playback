@@ -36,6 +36,10 @@ public:
     explicit WindowsNativeWorldLaunch(WindowsReplayContext& context);
     void setOnRestoreSeekRequested(std::function<void(uint64_t)> callback);
 
+    [[nodiscard]] bool                            isWorldLaunchReady() const noexcept override;
+    [[nodiscard]] bool                            areResourcePacksReady() const noexcept override;
+    [[nodiscard]] ports::ServerResourcePackStatus replayResourcePackStatus() const noexcept override;
+
     [[nodiscard]] bool enterReplayWorld(core::replay::ReplayWorldSpec const& spec, std::string* error) override;
     void               leaveReplayWorld() override;
     void               sweepOrphanWorldsIfIdle() override;

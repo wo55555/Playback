@@ -267,7 +267,12 @@ bool runNativeLevelTick() {
     return true;
 }
 
+bool isClientTickHookInstalled() noexcept { return gClientTickHooksInstalled.load(std::memory_order_acquire); }
+
 bool hookClientTick(bool enable) {
+    static std::mutex lifecycleMutex;
+    std::scoped_lock  lock(lifecycleMutex);
+
     struct HookState {
         bool update{};
         bool levelTick{};
@@ -293,11 +298,7 @@ bool hookClientTick(bool enable) {
     };
 
     if (enable) {
-        if (allInstalled()) {
-            gClientTickHooksInstalled.store(true, std::memory_order_release);
-            return true;
-        }
-        if (installAll()) {
+        if (allInstalled() || installAll()) {
             gClientTickHooksInstalled.store(true, std::memory_order_release);
             return true;
         }
@@ -314,17 +315,12 @@ bool hookClientTick(bool enable) {
         return false;
     }
 
+    bool const wasInstalled = gClientTickHooksInstalled.exchange(false, std::memory_order_acq_rel);
     endOfflineReplayTickGate();
-    if (noneInstalled()) {
-        gClientTickHooksInstalled.store(false, std::memory_order_release);
-        return true;
-    }
-    if (removeAll()) {
-        gClientTickHooksInstalled.store(false, std::memory_order_release);
-        return true;
-    }
+    if (noneInstalled() || removeAll()) return true;
 
-    bool restored = installAll();
+    bool const restored = wasInstalled && installAll();
+    if (wasInstalled && !restored) removeAll();
     gClientTickHooksInstalled.store(restored, std::memory_order_release);
     ports::logError(
         "Unable to remove client tick hooks (update={}, levelTick={}, serverSubTick={}, restoration={})",
@@ -337,7 +333,7 @@ bool hookClientTick(bool enable) {
 }
 
 bool beginOfflineReplayTickGate() {
-    if (!gClientTickHooksInstalled.load(std::memory_order_acquire)) return false;
+    if (!isClientTickHookInstalled()) return false;
 
     if (!gOfflineRealTickHooked) {
         gOfflineRealTickHooked = PlaybackClientRealTickHook::hook() == 0;
@@ -369,7 +365,7 @@ void endOfflineReplayTickGate() {
 
 OfflineReplayTickRequestResult requestOfflineReplayTick(OfflineReplayTickToken& token) {
     token = {};
-    if (!gClientTickHooksInstalled.load(std::memory_order_acquire)) {
+    if (!isClientTickHookInstalled()) {
         return OfflineReplayTickRequestResult::Unavailable;
     }
 

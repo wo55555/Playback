@@ -12,7 +12,9 @@
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/world/actor/Actor.h"
 
+#include <atomic>
 #include <chrono>
+#include <mutex>
 
 namespace playback::visuals {
 
@@ -23,7 +25,7 @@ using RenderCamera =
     void (ActorRenderDispatcher::*)(BaseActorRenderContext&, Actor&, Vec3 const&, Vec3 const&, Vec2 const&, bool);
 
 bool shouldHideReplaySubject(Actor& entity) {
-    return isReplayEntityHiddenInScope(entity) && !isReplayFirstPersonHandPass();
+    return isSubjectHideHooksInstalled() && isReplayEntityHiddenInScope(entity) && !isReplayFirstPersonHandPass();
 }
 
 template <typename T>
@@ -77,50 +79,60 @@ LL_TYPE_INSTANCE_HOOK(
     origin(context, entity, cameraTargetPos, pos, rot, ignoreLighting);
 }
 
+std::atomic<bool> gSubjectHideInstalled{false};
+std::mutex        gSubjectHideMutex;
+uint8_t           gOwners{};
+bool              gBasic{}, gPosRot{}, gCamera{};
+
+// Keep failed removals tracked but inert so a retry never double-hooks a target.
+bool removeSubjectHideHooks() {
+    gSubjectHideInstalled.store(false, std::memory_order_release);
+    if (gCamera) gCamera = !SubjectHideRenderCameraHook::unhook();
+    if constexpr (kHasRenderPosRot<ActorRenderDispatcher>) {
+        if (gPosRot) gPosRot = !SubjectHideRenderPosRotHook<>::unhook();
+    }
+    if (gBasic) gBasic = !SubjectHideRenderBasicHook::unhook();
+    if (gBasic || gPosRot || gCamera) {
+        ports::logError("Unable to remove all replay subject hide hooks");
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
-void hookReplaySubjectHide(bool enable, SubjectHideReason owner) {
-    static bool    installed = false;
-    static bool    basic{}, posRot{}, camera{};
-    static uint8_t owners = 0;
+bool isSubjectHideHooksInstalled() noexcept { return gSubjectHideInstalled.load(std::memory_order_acquire); }
 
+bool hookReplaySubjectHide(bool enable, SubjectHideReason owner) {
+    std::lock_guard lock(gSubjectHideMutex);
     auto const bit = static_cast<uint8_t>(owner);
-    if (enable) owners |= bit;
-    else owners &= static_cast<uint8_t>(~bit);
+    if (!enable) {
+        gOwners &= static_cast<uint8_t>(~bit);
+        return gOwners != 0 || removeSubjectHideHooks();
+    }
 
-    if (enable) {
-        if (installed) return;
+    if (!isSubjectHideHooksInstalled()) {
+        if ((gBasic || gPosRot || gCamera) && !removeSubjectHideHooks()) return false;
         auto const begin = std::chrono::steady_clock::now();
-        basic            = SubjectHideRenderBasicHook::hook() == 0;
+        gBasic           = SubjectHideRenderBasicHook::hook() == 0;
         if constexpr (kHasRenderPosRot<ActorRenderDispatcher>) {
-            posRot = SubjectHideRenderPosRotHook<>::hook() == 0;
-        } else {
-            posRot = true;
+            gPosRot = gBasic && SubjectHideRenderPosRotHook<>::hook() == 0;
         }
-        camera    = SubjectHideRenderCameraHook::hook() == 0;
-        installed = true;
+        gCamera =
+            gBasic && (!kHasRenderPosRot<ActorRenderDispatcher> || gPosRot) && SubjectHideRenderCameraHook::hook() == 0;
+        if (!gCamera) {
+            removeSubjectHideHooks();
+            ports::logWarn("Unable to install all replay subject hide hooks");
+            return false;
+        }
         ports::logDebug(
             "Replay subject hide hooks installed in {} ms",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count()
         );
-        if (!basic || !posRot || !camera) {
-            ports::logWarn(
-                "Replay subject hide hooks incomplete (basic={}, posRot={}, camera={})",
-                basic,
-                posRot,
-                camera
-            );
-        }
-        return;
     }
-
-    if (!installed || owners != 0) return;
-    if (basic) SubjectHideRenderBasicHook::unhook();
-    if constexpr (kHasRenderPosRot<ActorRenderDispatcher>) {
-        if (posRot) SubjectHideRenderPosRotHook<>::unhook();
-    }
-    if (camera) SubjectHideRenderCameraHook::unhook();
-    installed = false;
+    gOwners |= bit;
+    gSubjectHideInstalled.store(true, std::memory_order_release);
+    return true;
 }
 
 } // namespace playback::visuals

@@ -178,7 +178,7 @@ ports::RecordingBackendCapabilities GameRuntimeRecordingBackend::capabilities() 
         .requireInWorldToStart = native.worldSnapshot != nullptr,
         .supportsPersistentCrossVersion =
             native.worldSnapshot && native.worldSnapshot->supportsPersistentCrossVersion(),
-        .supportsResourcePackEmbed = native.resourcePackSource != nullptr,
+        .supportsResourcePackEmbed = rtCaps.packEmbedding && native.resourcePackSource != nullptr,
         .supportsAsyncExport       = native.worldSnapshot && native.worldSnapshot->supportsAsyncExport(),
     };
 }

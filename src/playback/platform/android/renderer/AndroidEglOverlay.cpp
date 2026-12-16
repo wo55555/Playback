@@ -685,6 +685,8 @@ bool AndroidEglOverlay::installHook() {
     if (mHooked.load(std::memory_order_acquire) && mHookOwner->eglHook.installed()) {
         return true;
     }
+    mHooked.store(false, std::memory_order_release);
+    invalidateEglReadiness();
 
     void* sym = resolveSymbol("eglSwapBuffers", {"libEGL.so"});
     if (!sym) {
@@ -718,6 +720,7 @@ bool AndroidEglOverlay::installHook() {
 
 void AndroidEglOverlay::uninstallHook() {
     mHooked.store(false, std::memory_order_release);
+    invalidateEglReadiness();
     {
         std::lock_guard lock(mCaptureMutex);
         mCapture.pending = false;
@@ -742,6 +745,7 @@ void AndroidEglOverlay::uninstallHook() {
 }
 
 void AndroidEglOverlay::shutdownImGui() {
+    invalidateEglReadiness();
 #if defined(__ANDROID__)
     EGLContext const currentCtx   = ::eglGetCurrentContext();
     bool const       onBoundGlCtx = (mBoundEglContext != EGL_NO_CONTEXT && currentCtx == mBoundEglContext);
@@ -797,6 +801,13 @@ void AndroidEglOverlay::shutdownImGui() {
 }
 
 bool AndroidEglOverlay::isHooked() const noexcept { return mHooked.load(std::memory_order_acquire); }
+
+void AndroidEglOverlay::invalidateEglReadiness() noexcept { mEglGeneration.fetch_add(1, std::memory_order_acq_rel); }
+
+bool AndroidEglOverlay::isEglReady() const noexcept {
+    return isHooked() && !mPaused.load(std::memory_order_acquire)
+        && mReadyEglGeneration.load(std::memory_order_acquire) == mEglGeneration.load(std::memory_order_acquire);
+}
 
 uint64_t AndroidEglOverlay::frameCount() const noexcept { return mFrameCount.load(std::memory_order_relaxed); }
 
@@ -869,6 +880,7 @@ bool AndroidEglOverlay::waitForActiveDetours(int timeoutMs) const noexcept {
 
 void AndroidEglOverlay::onActivityPause() {
     mPaused.store(true, std::memory_order_release);
+    invalidateEglReadiness();
     cancelReplayThumbnailCapture(0);
     AndroidInputBridge::instance().releaseAllForPause();
     AndroidInputBridge::instance().setSoftKeyboardActive(false);
@@ -1687,27 +1699,29 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height, bool seekFrozen)
 unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
     DetourDepthGuard depthGuard(mActiveDetourDepth);
 
+#if defined(__ANDROID__)
+    auto const generation = mEglGeneration.load(std::memory_order_acquire);
+#endif
     auto orig = reinterpret_cast<EglSwapBuffersFn>(loadOrigPtr(mOrigEglSwapBuffers));
     if (!mHooked.load(std::memory_order_acquire) || mPaused.load(std::memory_order_acquire)) {
         return orig ? orig(dpy, surface) : 0u;
     }
 
 #if defined(__ANDROID__)
-    int w = 0;
-    int h = 0;
-    if (dpy != nullptr && surface != nullptr) {
-        EGLDisplay eglDpy  = static_cast<EGLDisplay>(dpy);
-        EGLSurface eglSurf = static_cast<EGLSurface>(surface);
-        if (::eglQuerySurface(eglDpy, eglSurf, EGL_WIDTH, &w) == EGL_TRUE && w > 0) {
-            mSurfaceWidth.store(w, std::memory_order_relaxed);
-        }
-        if (::eglQuerySurface(eglDpy, eglSurf, EGL_HEIGHT, &h) == EGL_TRUE && h > 0) {
-            mSurfaceHeight.store(h, std::memory_order_relaxed);
-        }
-    }
-
-    EGLContext currentCtx = ::eglGetCurrentContext();
-    if (currentCtx != EGL_NO_CONTEXT && w > 0 && h > 0) {
+    EGLint           w          = 0;
+    EGLint           h          = 0;
+    EGLDisplay const eglDpy     = static_cast<EGLDisplay>(dpy);
+    EGLSurface const eglSurf    = static_cast<EGLSurface>(surface);
+    EGLContext const currentCtx = ::eglGetCurrentContext();
+    bool const validSurface     = currentCtx != EGL_NO_CONTEXT && eglDpy != EGL_NO_DISPLAY && eglSurf != EGL_NO_SURFACE
+                           && ::eglGetCurrentDisplay() == eglDpy && ::eglGetCurrentSurface(EGL_DRAW) == eglSurf
+                           && ::eglQuerySurface(eglDpy, eglSurf, EGL_WIDTH, &w) == EGL_TRUE && w > 0
+                           && ::eglQuerySurface(eglDpy, eglSurf, EGL_HEIGHT, &h) == EGL_TRUE && h > 0;
+    if (!validSurface) {
+        invalidateEglReadiness();
+    } else {
+        mSurfaceWidth.store(w, std::memory_order_relaxed);
+        mSurfaceHeight.store(h, std::memory_order_relaxed);
         refreshAndroidWindowMetrics(w, h);
         if (mImguiInitialized && currentCtx != mBoundEglContext) {
             ports::logInfo("AndroidEglOverlay: EGLContext changed; reinitializing ImGui OpenGL3 backend");
@@ -1760,7 +1774,17 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
 #endif
 
     mFrameCount.fetch_add(1, std::memory_order_relaxed);
-    return orig ? orig(dpy, surface) : 0u;
+    auto const result = orig ? orig(dpy, surface) : 0u;
+#if defined(__ANDROID__)
+    if (validSurface) {
+        if (result == EGL_TRUE) {
+            mReadyEglGeneration.store(generation, std::memory_order_release);
+        } else {
+            invalidateEglReadiness();
+        }
+    }
+#endif
+    return result;
 }
 
 } // namespace playback::platform::android

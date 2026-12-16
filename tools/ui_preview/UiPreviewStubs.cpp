@@ -444,13 +444,19 @@ ReplaySkyStatus getReplaySkyStatus() noexcept {
 
 ReplaySkyInactiveReason getReplaySolidSkyBlocker() noexcept { return ReplaySkyInactiveReason::None; }
 
-void setReplayContainerKeepOpen(bool enable) { (void)enable; }
+bool setReplayContainerKeepOpen(bool) { return true; }
+
+bool containerKeepOpen::isInstalled() noexcept { return false; }
+
+bool containerKeepOpen::isAvailable() noexcept { return false; }
 
 void releaseReplayContainerKeepOpen() {}
 
 uint64_t replayContainerKeepOpenOverrides() { return 0; }
 
-void hookReplayEntityVisibility(bool enable) { (void)enable; }
+bool tryHookReplayEntityVisibility(bool enable) { return !enable; }
+
+void hookReplayEntityVisibility(bool enable) { (void)tryHookReplayEntityVisibility(enable); }
 
 void setEntityVisibility(EntityVisibilitySnapshot snapshot) { (void)snapshot; }
 

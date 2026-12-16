@@ -1,6 +1,8 @@
 #include "playback/platform/android/AndroidPlatformHost.h"
 
+#include "playback/audio/ExportAudioCapture.h"
 #include "playback/configuration/ConfigStore.h"
+#include "playback/exporting/FfmpegVideoWriter.h"
 #include "playback/platform/android/AndroidJniBridge.h"
 #include "playback/platform/android/renderer/AndroidFilePickerOverlay.h"
 #include "playback/profiles/TargetProfile.h"
@@ -166,8 +168,8 @@ ports::PlatformTraits AndroidPlatformHost::traits() const noexcept {
         .caseSensitiveFs            = true,
         .supportsFilePicker         = true,
         .supportsRevealPath         = true,
-        .supportsVideoEncoding      = true,
-        .supportsGameAudioCapture   = mGameAudioCaptureSupported.load(std::memory_order_acquire),
+        .supportsVideoEncoding      = exporting::FfmpegVideoWriter::isAvailable(),
+        .supportsGameAudioCapture   = audio::exportcap::isAvailable(),
         .supportsExternalAudio      = true,
         .usesOverlayViewport        = true,
         .exportsAtNativeSurfaceSize = false,

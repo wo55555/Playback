@@ -202,23 +202,28 @@ void WindowsPlaybackApp::setupCommands() {
 bool WindowsPlaybackApp::hook() {
     if (mRuntimeInstalled) return true;
 
-    screen::hookMainMenu(true);
+    if (!screen::hookMainMenu(true)) {
+        ports::logError("Unable to install required main menu hooks");
+        return false;
+    }
+    auto rollbackMenuAndIdle = [] {
+        if (!exporting::hookIdleDetection(false)) ports::logError("Unable to roll back the idle detection guard");
+        if (!screen::hookMainMenu(false)) ports::logError("Unable to roll back main menu hooks");
+    };
     if (!exporting::hookIdleDetection(true)) {
         ports::logWarn("Unable to install the idle detection guard; video export is disabled");
     }
     ports::logDebug("Offline render hooks deferred until video export starts");
     auto* recordingHost = mPlatformBundle.recordingHost.get();
     if (recordingHost && !recordingHost->hookNetwork(true)) {
-        (void)exporting::hookIdleDetection(false);
-        screen::hookMainMenu(false);
+        rollbackMenuAndIdle();
         return false;
     }
     if (!runtime::hookClientTick(true)) {
         if (recordingHost && !recordingHost->hookNetwork(false)) {
             ports::logError("Unable to roll back replay network hooks after client tick hook failure");
         }
-        (void)exporting::hookIdleDetection(false);
-        screen::hookMainMenu(false);
+        rollbackMenuAndIdle();
         return false;
     }
     mCameraRenderInstalled = editor::graphics::hookCameraRender(true);
@@ -373,15 +378,21 @@ bool WindowsPlaybackApp::unhook() {
     visuals::hookReplaySubjectHide(false, visuals::SubjectHideReason::Session);
     visuals::releaseReplayContainerKeepOpen();
     visuals::releaseReplayHudHooks();
-    if (!exporting::hookIdleDetection(false)) {
+    bool const idleRemoved = exporting::hookIdleDetection(false);
+    if (!idleRemoved || !screen::hookMainMenu(false)) {
+        if (idleRemoved) {
+            if (!screen::hookMainMenu(true)) ports::logError("Unable to restore main menu hooks");
+            if (!exporting::hookIdleDetection(true)) ports::logError("Unable to restore the idle detection guard");
+        }
         bool uiRestored       = editor::hookReplayUI(true);
         bool networkRestored  = !recordingHost || recordingHost->hookNetwork(true);
         bool tickRestored     = runtime::hookClientTick(true);
         bool cameraRestored   = !mCameraRenderInstalled || editor::graphics::hookCameraRender(true);
         bool guiScaleRestored = !mGuiScaleInstalled || exporting::hookGuiScale(true);
         ports::logError(
-            "Unable to remove the idle detection guard (UI restoration={}, network restoration={}, client tick "
+            "Unable to remove {} (UI restoration={}, network restoration={}, client tick "
             "restoration={}, camera hook restoration={}, GUI scale restoration={})",
+            idleRemoved ? "main menu hooks" : "the idle detection guard",
             uiRestored,
             networkRestored,
             tickRestored,
@@ -398,7 +409,6 @@ bool WindowsPlaybackApp::unhook() {
     visuals::hookReplayWorldEnv(false);
     visuals::hookReplayHudVisibility(false);
     screen::hookRecordControls(false);
-    screen::hookMainMenu(false);
     mEventListeners.clear();
     unbindEditorCallbacks();
     platform::windows::editor::resetWindowsReplayUIBindings();

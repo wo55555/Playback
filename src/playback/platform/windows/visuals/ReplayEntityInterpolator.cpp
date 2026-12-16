@@ -1,6 +1,7 @@
 #include "playback/visuals/ReplayEntityInterpolator.h"
 
 #include "playback/platform/windows/game/compat/EntityCompat.h"
+#include "playback/platform/windows/visuals/ReplaySubjectHideHooks.h"
 
 #include "mc/deps/core/math/Vec3.h"
 #include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
@@ -56,6 +57,10 @@ std::atomic_uint8_t  gSubjectHidden{0};
 std::atomic_bool   gSubjectThirdPerson{false};
 std::atomic<float> gSubjectViewWeight{0.0f}; // blend of the recorded sleeping view at the last followed sample
 std::atomic<float> gSubjectSleepTicks{0.0f}; // consecutive sleeping ticks at the last followed sample
+
+uint8_t activeSubjectHiddenMask() noexcept {
+    return isSubjectHideHooksInstalled() ? gSubjectHidden.load(std::memory_order_acquire) : 0;
+}
 
 std::optional<EntityRenderKey> subjectKey() noexcept {
     auto const packed = gSubject.load(std::memory_order_acquire);
@@ -316,8 +321,7 @@ float replaySubjectSleepTicks() { return gSubjectSleepTicks.load(std::memory_ord
 std::optional<SubjectNauseaSample> sampleReplaySubjectNausea() {
     auto const stamp = gNauseaStamp.load(std::memory_order_acquire);
     // An export pass can take longer than the freshness window, and it only ends by clearing the hide reason.
-    bool const exporting =
-        (gSubjectHidden.load(std::memory_order_acquire) & static_cast<uint8_t>(SubjectHideReason::Export)) != 0;
+    bool const exporting = isReplaySubjectHiddenFor(SubjectHideReason::Export);
     if (stamp == 0 || (!exporting && steadyNs() - stamp > kNauseaFreshNs)) return std::nullopt;
     return SubjectNauseaSample{
         gNauseaPresent.load(std::memory_order_relaxed),
@@ -340,7 +344,7 @@ createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, Re
         state->walkAnimations.reserve(targets.size());
 
         // Frames right after a dimension switch have no committed poses yet; the hidden subject must still be hidden.
-        uint8_t hiddenMask = gSubjectHidden.load(std::memory_order_acquire);
+        uint8_t hiddenMask = activeSubjectHiddenMask();
         if (isReplaySubjectThirdPerson()) {
             hiddenMask &= static_cast<uint8_t>(
                 ~(static_cast<uint8_t>(SubjectHideReason::Follow) | static_cast<uint8_t>(SubjectHideReason::Session))
@@ -725,6 +729,12 @@ bool isReplaySubject(EntityRenderKey const& key) noexcept {
 }
 
 void setReplaySubjectHidden(SubjectHideReason reason, bool hidden) {
+    if (hidden) {
+        // Follow and preview share the replay session's hook lifetime; only the visibility bits are per view.
+        auto const owner = reason == SubjectHideReason::Export ? SubjectHideReason::Export : SubjectHideReason::Session;
+        hidden =
+            reason != SubjectHideReason::Session && hookReplaySubjectHide(true, owner) && isSubjectHideHooksInstalled();
+    }
     auto const     bit      = static_cast<uint8_t>(reason);
     constexpr auto viewMask = static_cast<uint8_t>(SubjectHideReason::Follow)
                             | static_cast<uint8_t>(SubjectHideReason::Export)
@@ -740,7 +750,7 @@ void setReplaySubjectHidden(SubjectHideReason reason, bool hidden) {
 }
 
 bool isReplaySubjectHiddenFor(SubjectHideReason reason) {
-    return (gSubjectHidden.load(std::memory_order_acquire) & static_cast<uint8_t>(reason)) != 0;
+    return (activeSubjectHiddenMask() & static_cast<uint8_t>(reason)) != 0;
 }
 
 bool isReplaySubjectFollowed() { return isReplaySubjectHiddenFor(SubjectHideReason::Follow); }
@@ -759,7 +769,7 @@ bool isReplaySubjectViewDriven() {
     constexpr auto mask = static_cast<uint8_t>(SubjectHideReason::Follow)
                         | static_cast<uint8_t>(SubjectHideReason::Export)
                         | static_cast<uint8_t>(SubjectHideReason::Preview);
-    return (gSubjectHidden.load(std::memory_order_acquire) & mask) != 0;
+    return (activeSubjectHiddenMask() & mask) != 0;
 }
 
 std::optional<EntityRenderPose> sampleReplayEntityPose(

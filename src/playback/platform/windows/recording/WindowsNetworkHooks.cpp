@@ -34,8 +34,10 @@
 #include "mc/world/level/block/BlockType.h"
 #include "mc/world/level/block/registry/BlockTypeRegistry.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -44,6 +46,8 @@ namespace playback::platform::windows::recording {
 using namespace playback::replay;
 
 namespace {
+
+std::atomic<bool> gNetworkHooksInstalled{false};
 
 struct NetworkHookState {
     bool resourcePacksInfo{};
@@ -295,13 +299,14 @@ constexpr game::compat::PacketReadHooksCallbacks kPacketReadCallbacks{
 
 } // namespace
 
+bool detail::isNetworkHooksInstalled() noexcept { return gNetworkHooksInstalled.load(std::memory_order_acquire); }
+
 bool hookNetwork(bool enable) {
+    static std::mutex lifecycleMutex;
+    std::scoped_lock  lock(lifecycleMutex);
+
     auto& state = networkHookState();
 
-    auto allInstalled = [&] {
-        return state.resourceHandlersInstalled() && state.renderFinalizer && state.packetRead && state.clientWorld
-            && state.clientView;
-    };
     auto noneInstalled = [&] {
         return state.resourceHandlersRemoved() && !state.renderFinalizer && !state.packetRead && !state.clientWorld
             && !state.clientView;
@@ -336,15 +341,22 @@ bool hookNetwork(bool enable) {
         return noneInstalled();
     };
 
+    auto rollback = [&] {
+        bool const networkRemoved = removeAll();
+        bool const barrierRemoved = hookChunkMutationBarrier(false);
+        return networkRemoved && barrierRemoved;
+    };
+
     if (enable) {
+        if (detail::isNetworkHooksInstalled()) return true;
         if (!hookChunkMutationBarrier(true)) {
-            ports::logError("Unable to install the chunk mutation barrier hooks");
+            bool const removed = rollback();
+            ports::logError("Unable to install the chunk mutation barrier hooks (rollback={})", removed);
             return false;
         }
-        if (allInstalled()) return true;
 
         if (!installAll()) {
-            bool const removed = removeAll() && hookChunkMutationBarrier(false);
+            bool const removed = rollback();
             ports::logError(
                 "Unable to install replay network hooks (resourceHandlers={}, renderFinalizer={}, packetRead={}, "
                 "clientWorld={}, clientView={}, rollback={})",
@@ -357,11 +369,16 @@ bool hookNetwork(bool enable) {
             );
             return false;
         }
+        gNetworkHooksInstalled.store(true, std::memory_order_release);
         return true;
     }
 
+    bool const wasInstalled = gNetworkHooksInstalled.exchange(false, std::memory_order_acq_rel);
+    if (!wasInstalled) return rollback();
     if (!removeAll()) {
-        bool restored = installAll();
+        bool const restored = installAll();
+        if (!restored) rollback();
+        gNetworkHooksInstalled.store(restored, std::memory_order_release);
         ports::logError(
             "Unable to remove all replay network hooks; runtime restoration={} (resourceHandlers={}, "
             "renderFinalizer={}, packetRead={}, clientWorld={}, clientView={})",
@@ -378,6 +395,8 @@ bool hookNetwork(bool enable) {
     if (!hookChunkMutationBarrier(false)) {
         bool barrierRestored = hookChunkMutationBarrier(true);
         bool networkRestored = barrierRestored && installAll();
+        if (!networkRestored) rollback();
+        gNetworkHooksInstalled.store(networkRestored, std::memory_order_release);
         ports::logError(
             "Unable to remove all chunk mutation barrier hooks; runtime restoration={} (barrier={}, network={})",
             barrierRestored && networkRestored,

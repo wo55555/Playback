@@ -191,6 +191,8 @@ struct RuntimeCapabilities {
     bool clientTick{false};
     bool nativeSpatialAudio{false};
     bool particleAging{false};
+    bool packEmbedding{false};
+    bool subjectHiding{false};
 };
 
 struct RuntimeMemorySoundRequest {
@@ -241,7 +243,7 @@ public:
     // Optional screen preview controls and world queries.
     [[nodiscard]] virtual std::string topScreenName() const                                 = 0;
     virtual bool                      popTopScreenIfExpected(std::string_view expected)     = 0;
-    virtual void                      setContainerKeepOpen(bool enabled)                    = 0;
+    [[nodiscard]] virtual bool        setContainerKeepOpen(bool enabled)                    = 0;
     [[nodiscard]] virtual uint64_t    containerKeepOpenOverrides() const noexcept           = 0;
     [[nodiscard]] virtual bool        hasEntity(int64_t uniqueId) const                     = 0;
     [[nodiscard]] virtual bool        hasBlockEntity(int32_t x, int32_t y, int32_t z) const = 0;

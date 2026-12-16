@@ -15,7 +15,9 @@
 #include "mc/client/gui/screens/controllers/MinecraftScreenController.h"
 #include "mc/client/gui/screens/controllers/StartMenuScreenController.h"
 
+#include <atomic>
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -25,6 +27,9 @@ namespace playback::screen {
 namespace {
 
 std::unordered_set<MinecraftScreenController*> gEventControllers;
+std::atomic<bool>                                gHooksInstalled{false};
+std::atomic<std::weak_ptr<MinecraftScreenModel>> gMenuModel;
+std::atomic<replay::IWindowsReplayHookBridge*>   gMenuBridge{nullptr};
 
 constexpr std::string_view kButtonOpenReplays      = "button.playback_open_replays";
 constexpr auto             kConsumeAndRefreshFocus = static_cast<::ui::ViewRequest>(
@@ -32,11 +37,12 @@ constexpr auto             kConsumeAndRefreshFocus = static_cast<::ui::ViewReque
 );
 
 void ensureEvents(MinecraftScreenController& ctrl) {
-    if (!gEventControllers.insert(&ctrl).second) return;
+    if (gEventControllers.contains(&ctrl)) return;
     ctrl.registerButtonPressedHandler(ctrl._getNameId(std::string(kButtonOpenReplays)), [](UIPropertyBag*) {
         editor::submitEditorAction({state::EditorActionType::OpenReplayBrowser});
         return kConsumeAndRefreshFocus;
     });
+    gEventControllers.insert(&ctrl);
 }
 
 template <typename T>
@@ -75,26 +81,26 @@ struct StartMenuOnCreationHook
 template <typename T = ::StartMenuScreenController>
 bool installStartMenuEventsHook() {
     if constexpr (profiles::kActiveProfile.osName != "windows") {
-        return true;
+        return false;
     } else if constexpr (HasStartMenuRegisterEventHandlers<T>) {
         return StartMenuRegisterEventsHook<T>::hook() == 0;
     } else if constexpr (HasStartMenuOnCreation<T>) {
         return StartMenuOnCreationHook<T>::hook() == 0;
     } else {
-        return true;
+        return false;
     }
 }
 
 template <typename T = ::StartMenuScreenController>
 bool uninstallStartMenuEventsHook() {
     if constexpr (profiles::kActiveProfile.osName != "windows") {
-        return true;
+        return false;
     } else if constexpr (HasStartMenuRegisterEventHandlers<T>) {
         return StartMenuRegisterEventsHook<T>::unhook();
     } else if constexpr (HasStartMenuOnCreation<T>) {
         return StartMenuOnCreationHook<T>::unhook();
     } else {
-        return true;
+        return false;
     }
 }
 
@@ -118,8 +124,14 @@ LL_TYPE_INSTANCE_HOOK(
     &StartMenuScreenController::$tick,
     ::ui::DirtyFlag
 ) {
-    if (auto* bridge = replay::tryActiveReplayHookBridge()) {
-        bridge->setMinecraftScreenModel(mMinecraftScreenModel);
+    auto* bridge = replay::tryActiveReplayHookBridge();
+    if (bridge && gHooksInstalled.load() && gEventControllers.contains(this)) {
+        std::shared_ptr<MinecraftScreenModel> const& model = mMinecraftScreenModel;
+        bridge->setMinecraftScreenModel(model);
+        gMenuModel.store(model);
+        gMenuBridge.store(bridge);
+    } else {
+        gMenuBridge.store(nullptr);
     }
     setSuspendInput(editor::isReplayBrowserVisible());
     return origin();
@@ -154,8 +166,14 @@ MenuHookSlot makeMenuSlot(char const* name) {
     return MenuHookSlot{name, [] { return H::hook() == 0; }, [] { return H::unhook(); }, false};
 }
 
-[[nodiscard]] bool setMainMenuHooks(bool enable) {
-    static bool         hooked  = false;
+} // namespace
+
+bool isMainMenuHooksReady() noexcept {
+    auto* bridge = replay::tryActiveReplayHookBridge();
+    return gHooksInstalled.load() && bridge && bridge == gMenuBridge.load() && !gMenuModel.load().expired();
+}
+
+bool hookMainMenu(bool enable) {
     static MenuHookSlot slots[] = {
         makeMenuSlot<MainMenuOpenHook>("MainMenuScreenController::$onOpen"),
         MenuHookSlot{
@@ -167,41 +185,23 @@ MenuHookSlot makeMenuSlot(char const* name) {
     };
 
     if (enable) {
-        bool allInstalled = true;
-        for (auto const& slot : slots) {
-            allInstalled &= slot.installed;
-        }
-        if (hooked && allInstalled) return true;
-
-        std::size_t const count = sizeof(slots) / sizeof(slots[0]);
-        for (std::size_t i = 0; i < count; ++i) {
-            if (slots[i].installed) continue;
-            if (!slots[i].hook()) {
-                ports::logError("Unable to install main menu hook {}", slots[i].name);
-                for (std::size_t j = i; j-- > 0;) {
-                    if (slots[j].installed && slots[j].unhook()) {
-                        slots[j].installed = false;
-                    }
-                }
-                hooked = false;
+        if (gHooksInstalled.load()) return true;
+        for (auto& slot : slots) {
+            if (slot.installed) continue;
+            if (!slot.hook()) {
+                ports::logError("Unable to install main menu hook {}", slot.name);
+                if (!hookMainMenu(false)) ports::logError("Incomplete main menu hook rollback");
                 return false;
             }
-            slots[i].installed = true;
+            slot.installed = true;
         }
-        hooked = true;
+        gHooksInstalled.store(true);
         return true;
     }
 
-    bool anyInstalled = false;
-    for (auto const& slot : slots) {
-        anyInstalled |= slot.installed;
-    }
-    if (!anyInstalled) {
-        gEventControllers.clear();
-        hooked = false;
-        return true;
-    }
-
+    gHooksInstalled.store(false);
+    gMenuBridge.store(nullptr);
+    gMenuModel.store({});
     bool ok = true;
     for (std::size_t i = sizeof(slots) / sizeof(slots[0]); i-- > 0;) {
         if (slots[i].installed) {
@@ -215,12 +215,7 @@ MenuHookSlot makeMenuSlot(char const* name) {
     }
     if (!ok) return false;
     gEventControllers.clear();
-    hooked = false;
     return true;
 }
-
-} // namespace
-
-void hookMainMenu(bool enable) { (void)setMainMenuHooks(enable); }
 
 } // namespace playback::screen
