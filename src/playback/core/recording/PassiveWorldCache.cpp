@@ -12,6 +12,7 @@ namespace playback::core::recording {
 void PassiveWorldCache::clear() noexcept {
     ++mEpoch;
     mConfigStore.clear();
+    mSyntheticConfigPacketIds.clear();
     mSetTimePacket.reset();
     mTerrainStats = {};
     mChunks.clear();
@@ -38,6 +39,21 @@ void PassiveWorldCache::onWorldSessionChanged(uint64_t worldSessionId) noexcept 
 void PassiveWorldCache::setCurrentDimension(int32_t dimensionId) noexcept {
     if (dimensionId >= 0) mTrackedDimensionId = dimensionId;
     else mTrackedDimensionId.reset();
+}
+
+bool PassiveWorldCache::hasConfigurationPacket(uint16_t packetId) const noexcept {
+    return mConfigStore.contains(packetId);
+}
+
+void PassiveWorldCache::observeSyntheticConfigurationPacket(uint16_t packetId, std::string payload) {
+    if (mConfigStore.contains(packetId)) return;
+    mConfigStore.observe(packetId, std::move(payload), packet::describePacketLifecycle(packetId), kConfigPolicy);
+    if (mConfigStore.contains(packetId)) mSyntheticConfigPacketIds.insert(packetId);
+}
+
+void PassiveWorldCache::clearSyntheticConfigurationPackets() noexcept {
+    for (auto packetId : mSyntheticConfigPacketIds) mConfigStore.erase(packetId);
+    mSyntheticConfigPacketIds.clear();
 }
 
 void PassiveWorldCache::observePacket(
@@ -73,6 +89,7 @@ void PassiveWorldCache::observePacket(
 
     if (isConfig) {
         if (semantics.startsConfigurationEpoch) clear();
+        if (mSyntheticConfigPacketIds.erase(packetId)) mConfigStore.erase(packetId);
         bool const isStartGame = (packetId == core::protocol::PacketIds::StartGame);
         auto       parsedStart = isStartGame ? ports::packetCodec().parseStartGameIdentity(payload) : std::nullopt;
         mConfigStore.observe(packetId, std::move(payload), semantics, kConfigPolicy);

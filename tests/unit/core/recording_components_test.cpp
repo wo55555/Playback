@@ -14,6 +14,7 @@
 #include "playback/core/recording/RecordingSnapshotReadiness.h"
 #include "playback/packet/CustomPacketFilter.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/ports/NativeRecordingPorts.h"
 #include "playback/ports/PacketCodec.h"
 
 #include <array>
@@ -1622,6 +1623,269 @@ TEST(GameRuntimeRecordingBackendTest, FiltersMovementCustomConfigAndRefreshesRot
     EXPECT_NEAR(parsed->z, -24.25f, 1e-3f);
     EXPECT_NEAR(parsed->yaw, 135.0f, 1e-3f);
     EXPECT_NEAR(parsed->pitch, -12.0f, 1e-3f);
+}
+
+struct FakeNativeWorldSnapshotSource final : ports::INativeWorldSnapshotSource {
+    bool                     advanced = true, released = false, discarded = false;
+    std::string              registry = "synthetic-1";
+    std::vector<std::string> registries;
+
+    std::string currentWorldName() const override { return "Native world"; }
+    bool        isInWorldForThumbnail() const noexcept override { return false; }
+    bool        supportsPersistentCrossVersion() const noexcept override { return advanced; }
+    bool        supportsAsyncExport() const noexcept override { return advanced; }
+    std::optional<format::SerializedPacket> synthesizeItemRegistryPacket() const override {
+        return format::SerializedPacket{protocol::PacketIds::ItemRegistryPacket, registry};
+    }
+    void                           onRecordingStarted(ports::RecordingSessionIdentity const&) override {}
+    void                           onRecordingStopped() override {}
+    void                           onRecordingAborted() override {}
+    ports::RecordingSnapshotStatus stepInitialSnapshot(
+        ports::NativeSnapshotRequest const& request,
+        ports::RecordingSnapshotBundle&     out,
+        std::string*
+    ) override {
+        registries.clear();
+        for (auto const& packet : request.configurationPackets) {
+            if (packet.packetId == protocol::PacketIds::ItemRegistryPacket) registries.push_back(packet.payload);
+        }
+        out.configurationPackets = request.configurationPackets;
+        return ports::RecordingSnapshotStatus::Ready;
+    }
+    bool beginRotationSnapshot(ports::NativeSnapshotRequest const&, std::string*) override { return true; }
+    ports::RecordingSnapshotStatus stepRotationSnapshot(
+        ports::NativeSnapshotRequest const&,
+        ports::RecordingSnapshotBundle&,
+        bool,
+        std::string*
+    ) override {
+        return ports::RecordingSnapshotStatus::Ready;
+    }
+    void discardRotationSnapshot() override { discarded = true; }
+    void releaseWorkerPool() override { released = true; }
+};
+
+struct FakeNativeSnapshotState final : ports::INativeSnapshotState {
+    uint64_t session{};
+    int32_t  from{}, to{};
+    void     markColumnsDirtyFromPacket(uint16_t, std::string_view) override {}
+    void     invalidateSnapshotCache() override {}
+    void     onDimensionChanged(int32_t oldId, int32_t newId) override {
+        from = oldId;
+        to   = newId;
+    }
+    void onWorldSessionChanged(uint64_t id) override { session = id; }
+};
+
+struct FakeNativeEntitySampler final : ports::INativeEntitySampler {
+    std::vector<uint16_t> observed;
+    void                  onRecordingStarted(ports::RecordingSessionIdentity const&) override {}
+    void                  onRecordingStopped() override {}
+    void                  clearTickStateCaches() override {}
+    void                  onChunkSnapshotCommitted(ports::RecordingSnapshotBundle const&) override {}
+    void                  observePacketForPersistentUpdates(
+                         uint16_t id,
+                         std::string_view,
+                         int32_t,
+                         ports::LocalPlayerRemapSpec const&,
+                         std::optional<int32_t>
+                     ) override {
+        observed.push_back(id);
+    }
+    void promoteStagedPersistentUpdates(int32_t) override {}
+    void discardStagedPersistentUpdates(std::optional<int32_t>) override {}
+    void drainPersistentUpdates(ports::RecordingTickDelta&) override {}
+    void collectLiveEntityDelta(
+        ports::RecordingTickDelta&,
+        ports::LivePose const*,
+        ports::LocalPlayerRemapSpec const&
+    ) override {}
+};
+
+struct FakeNativeViewSampler final : ports::INativeViewSampler {
+    ports::RecordingViewRotation                readLocalViewRotation() const override { return {17, 93, true}; }
+    int                                         localViewSampleRate() const noexcept override { return 80; }
+    std::optional<ports::RecordingCameraSample> captureCameraSample(ports::LivePose const*) const override {
+        return {};
+    }
+    void resetCameraSampleCache() override {}
+};
+
+struct FakeNativeCaptureEvents final : ports::INativeCaptureEvents {
+    void setLocalViewFrameSink(LocalViewFrameSink) override {}
+    void setSynthesizedPacketSink(SynthesizedPacketSink) override {}
+    void setDimensionTransitionSink(DimensionTransitionSink) override {}
+    void setMemorySoundSink(MemorySoundSink) override {}
+    void setCaptureActive(bool, bool) override {}
+};
+
+struct FakeNativeTerrainCapture final : ports::INativeTerrainCapture {
+    using Disposition       = ports::TerrainCaptureDisposition;
+    Disposition disposition = Disposition::Failed;
+    bool        pending{};
+    ports::TerrainCaptureResult
+    handleBlobDependentTerrainPacket(uint16_t id, std::string_view, std::optional<int32_t>) override {
+        pending = disposition == Disposition::DeferredForReconstruction;
+        if (disposition == Disposition::ReconstructedImmediate) {
+            return {disposition, {{id, "immediate"}}, {"persistent-immediate"}};
+        }
+        return {disposition, {}, {}};
+    }
+    void drainReconstructedTerrain(
+        std::vector<format::SerializedPacket>& packets,
+        std::vector<std::string>&              chunks
+    ) override {
+        if (!pending) return;
+        packets.push_back({protocol::PacketIds::FullChunkData, "deferred"});
+        chunks.push_back("persistent-deferred");
+        pending = false;
+    }
+    void beginDimensionTransitionStaging(int32_t) override {}
+    void abortDimensionTransitionStaging() override {}
+    void commitDimensionTransition(int32_t) override {}
+    void clear() override { pending = false; }
+};
+
+struct FakeResourcePackSource final : ports::IResourcePackSource {
+    void onRecordingStarted(std::filesystem::path const&) override {}
+    void onSnapshotConfigurationPackets(std::vector<format::SerializedPacket> const&) override {}
+    void onRecordingAborted() override {}
+    void onPendingRecordingDiscarded() override {}
+    ports::RecordingPackExportJob takePackExportJob() override { return {}; }
+};
+
+struct NativePortFixture {
+    ScopedFakePacketCodec                  codec;
+    testing::fakes::FakePlatformHost       host;
+    testing::fakes::ScopedFakePlatformHost scopedHost{host};
+    testing::fakes::FakeGameRuntime        runtime;
+    FakeNativeWorldSnapshotSource          world;
+    FakeNativeSnapshotState                state;
+    FakeNativeEntitySampler                entities;
+    FakeNativeViewSampler                  view;
+    FakeNativeCaptureEvents                events;
+    FakeNativeTerrainCapture               terrain;
+    FakeResourcePackSource                 packs;
+    ports::NativeRecordingPorts            native{&world, &state, &entities, &view, &events, &terrain, &packs};
+    NativePortFixture() { runtime.inWorld = true; }
+};
+
+TEST(GameRuntimeRecordingBackendTest, NativeRecordingPortsWiringAndCapabilities) {
+    NativePortFixture           f;
+    GameRuntimeRecordingBackend backend(f.runtime);
+    auto                        caps = backend.capabilities();
+    EXPECT_FALSE(caps.requireInWorldToStart);
+    EXPECT_FALSE(caps.supportsPersistentCrossVersion);
+    EXPECT_FALSE(caps.supportsResourcePackEmbed);
+    EXPECT_FALSE(caps.supportsAsyncExport);
+    backend.setNativePorts(f.native);
+    caps = backend.capabilities();
+    EXPECT_TRUE(caps.requireInWorldToStart);
+    EXPECT_TRUE(caps.supportsPersistentCrossVersion);
+    EXPECT_TRUE(caps.supportsResourcePackEmbed);
+    EXPECT_TRUE(caps.supportsAsyncExport);
+    f.world.advanced = false;
+    EXPECT_FALSE(backend.capabilities().supportsPersistentCrossVersion);
+    EXPECT_FALSE(backend.capabilities().supportsAsyncExport);
+    EXPECT_EQ(backend.currentWorldName(), "Native world");
+    EXPECT_FALSE(backend.isInWorldForThumbnail());
+    auto const rotation = backend.readLocalViewRotation();
+    EXPECT_TRUE(rotation.valid);
+    EXPECT_EQ(rotation.pitch, 17.f);
+    EXPECT_EQ(rotation.yaw, 93.f);
+    EXPECT_EQ(backend.localViewSampleRate(), 80);
+    backend.releaseWorkerPool();
+    backend.onWorldSessionChanged(77);
+    backend.onDimensionChanged(2, 0);
+    backend.discardRotationSnapshot();
+    EXPECT_TRUE(f.world.released);
+    EXPECT_TRUE(f.world.discarded);
+    EXPECT_EQ(f.state.session, 77u);
+    EXPECT_EQ(f.state.from, 2);
+    EXPECT_EQ(f.state.to, 0);
+
+    observeStartGame(backend, 1, 64, 2);
+    auto checkRegistry = [&](std::string expected) {
+        ports::RecordingSnapshotBundle snapshot;
+        ASSERT_EQ(backend.stepInitialSnapshot(snapshot, false, false, nullptr), ports::RecordingSnapshotStatus::Ready);
+        EXPECT_EQ(f.world.registries, std::vector<std::string>{expected});
+    };
+    backend.onRecordingStarted({});
+    checkRegistry("synthetic-1");
+    f.world.registry = "synthetic-2";
+    checkRegistry("synthetic-1");
+    backend.onRecordingStopped();
+    backend.onRecordingStarted({});
+    checkRegistry("synthetic-2");
+    std::string real = "real";
+    (void)backend.filterObservedPacket(protocol::PacketIds::ItemRegistryPacket, real);
+    checkRegistry("real");
+    backend.onRecordingStopped();
+    backend.onRecordingStarted({});
+    checkRegistry("real");
+    backend.onRecordingStopped();
+}
+
+// A1-P2-14
+TEST(GameRuntimeRecordingBackendTest, TerrainCaptureReconstructionAndDegradedFallback) {
+    using Disposition = ports::TerrainCaptureDisposition;
+    NativePortFixture f;
+    constexpr auto    id = protocol::PacketIds::FullChunkData;
+    for (auto mode :
+         {Disposition::NotHandled,
+          Disposition::DeferredForReconstruction,
+          Disposition::Failed,
+          Disposition::ReconstructedImmediate}) {
+        auto native = f.native;
+        if (mode == Disposition::NotHandled) native.terrainCapture = nullptr;
+        f.terrain.disposition = mode;
+        GameRuntimeRecordingBackend backend(f.runtime, native);
+        backend.onRecordingStarted({});
+        auto blob = fullChunkAt(0, "blob", true);
+        EXPECT_FALSE(backend.filterObservedPacket(id, blob));
+        bool const deferred  = mode == Disposition::DeferredForReconstruction;
+        bool const immediate = mode == Disposition::ReconstructedImmediate;
+        EXPECT_EQ(backend.terrainStats().deferredTerrainReconstructions, deferred ? 1u : 0u);
+        EXPECT_EQ(backend.terrainStats().degradedBlobTerrainPackets, deferred || immediate ? 0u : 1u);
+        EXPECT_EQ(backend.terrainStats().reconstructedTerrainPackets, immediate ? 1u : 0u);
+        std::vector<format::SerializedPacket> packets;
+        std::vector<std::string>              chunks;
+        backend.flushDeferredTerrainBeforeTick(packets, chunks);
+        if (deferred || immediate) {
+            std::string const kind = deferred ? "deferred" : "immediate";
+            EXPECT_EQ(
+                packets,
+                (std::vector<format::SerializedPacket>{
+                    {id, kind}
+            })
+            );
+            EXPECT_EQ(chunks, std::vector<std::string>{"persistent-" + kind});
+            EXPECT_EQ(backend.terrainStats().reconstructedTerrainPackets, 1u);
+            packets.clear();
+            chunks.clear();
+            backend.flushDeferredTerrainBeforeTick(packets, chunks);
+        }
+        EXPECT_TRUE(packets.empty());
+        EXPECT_TRUE(chunks.empty());
+        backend.onRecordingStopped();
+    }
+}
+
+// A1-P2-15
+TEST(GameRuntimeRecordingBackendTest, NonDefaultSerializationModeRejectedAcrossNativePorts) {
+    NativePortFixture           f;
+    GameRuntimeRecordingBackend backend(f.runtime, f.native);
+    observeStartGame(backend, 1, 64, 2);
+    backend.onRecordingStarted({});
+    f.entities.observed.clear();
+    auto payload = ports::packetCodec().encodeRemoveActor(42);
+    EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::RemoveActor, payload, 1u));
+    EXPECT_EQ(backend.sensitivePacketStats().droppedFailedCount, 1u);
+    EXPECT_TRUE(f.entities.observed.empty());
+    std::string update = "mutation";
+    EXPECT_TRUE(backend.filterObservedPacket(protocol::PacketIds::UpdateBlock, update));
+    EXPECT_EQ(f.entities.observed, std::vector<uint16_t>{protocol::PacketIds::UpdateBlock});
+    backend.onRecordingStopped();
 }
 
 } // namespace

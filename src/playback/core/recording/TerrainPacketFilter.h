@@ -40,6 +40,8 @@ struct TerrainFilterStats {
     uint64_t degradedBlobTerrainPackets{0};
     uint64_t degradedInvalidTerrainPackets{0};
     uint64_t degradedUnparsedTerrainPackets{0};
+    uint64_t deferredTerrainReconstructions{0};
+    uint64_t reconstructedTerrainPackets{0};
 };
 
 [[nodiscard]] TerrainFilterResult

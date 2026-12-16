@@ -6,6 +6,7 @@
 #include "playback/ports/IGameRuntime.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -29,6 +30,13 @@ struct RecordingExportStatus {
     std::filesystem::path outputPath;
     std::filesystem::path stagingDir;
     std::string           error;
+};
+
+struct RecordingCaptureCallbacks {
+    std::function<void(float alpha)>               onLocalViewFrame;
+    std::function<void(int32_t targetDimensionId)> onDimensionTransitionPending;
+    std::function<void(std::string_view, char const*, std::size_t, bool, float, float, float, float, bool, bool)>
+        onMemorySound;
 };
 
 struct RecordingBackendCapabilities {
@@ -134,6 +142,8 @@ public:
     [[nodiscard]] virtual int localViewSampleRate() const noexcept { return 20; }
 
     virtual void setInboundPacketObserver(IGameRuntime::InboundPacketObserver observer) { (void)observer; }
+    virtual void setCaptureCallbacks(RecordingCaptureCallbacks callbacks) { (void)callbacks; }
+    virtual void onRecordingPaused(bool paused) { (void)paused; }
     virtual void setPacketCaptureEnabled(bool enabled) = 0;
 
     // Optional packet-observation hooks. Defaults are safe no-ops so backends without a

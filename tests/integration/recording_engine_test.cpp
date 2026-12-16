@@ -12,6 +12,7 @@
 #include "playback/ports/IArchiveEntryWriter.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IRecordingBackend.h"
+#include "playback/ports/NativeRecordingPorts.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
@@ -1085,11 +1086,13 @@ bool saveAndReadChunks(
     RecordingEngine&            engine,
     IZipArchive&                zip,
     std::vector<RecordedChunk>& chunks,
-    std::string&                err
+    std::string&                err,
+    std::filesystem::path*      savedPath = nullptr
 ) {
     std::filesystem::path path;
     PlaybackArchiveReader reader;
     if (!engine.stopAndSave(&path, &err) || !reader.open(zip, path, &err)) return false;
+    if (savedPath) *savedPath = path;
     int index = 0;
     for (auto const& [name, meta] : reader.meta().chunks) {
         (void)name;
@@ -1679,6 +1682,301 @@ TEST(RecordingEngineTest, AppliesReplayModeProviderAndThumbnailRequestCallback) 
     }
     EXPECT_EQ(thumbnailRequests, 1);
     engine.discard();
+}
+
+struct NativeRecordingHarness final : ports::INativeWorldSnapshotSource,
+                                      ports::INativeSnapshotState,
+                                      ports::INativeEntitySampler,
+                                      ports::INativeViewSampler,
+                                      ports::INativeCaptureEvents,
+                                      ports::INativeTerrainCapture,
+                                      ports::IResourcePackSource {
+    ports::NativeRecordingPorts portsForBackend() { return {this, this, this, this, this, this, this}; }
+
+    LocalViewFrameSink      localViewFrameSink;
+    SynthesizedPacketSink   synthesizedPacketSink;
+    DimensionTransitionSink dimensionTransitionSink;
+    MemorySoundSink         memorySoundSink;
+    bool                    active{}, paused{};
+    void setLocalViewFrameSink(LocalViewFrameSink sink) override { localViewFrameSink = std::move(sink); }
+    void setSynthesizedPacketSink(SynthesizedPacketSink sink) override { synthesizedPacketSink = std::move(sink); }
+    void setDimensionTransitionSink(DimensionTransitionSink sink) override {
+        dimensionTransitionSink = std::move(sink);
+    }
+    void setMemorySoundSink(MemorySoundSink sink) override { memorySoundSink = std::move(sink); }
+    void setCaptureActive(bool enabled, bool suspended) override {
+        active = enabled;
+        paused = suspended;
+    }
+
+    int                             initialSteps{}, rotationStarts{}, rotationSteps{}, commits{};
+    LivePose const                  rotationPose{81.f, 70.f, 3.f, 52.f, 14.f, 76.f, true};
+    std::vector<float>              committedX, entityX;
+    mutable std::vector<float>      cameraX;
+    std::string                     currentWorldName() const override { return "Native capture"; }
+    bool                            isInWorldForThumbnail() const noexcept override { return true; }
+    bool                            supportsPersistentCrossVersion() const noexcept override { return true; }
+    bool                            supportsAsyncExport() const noexcept override { return false; }
+    std::optional<SerializedPacket> synthesizeItemRegistryPacket() const override {
+        return SerializedPacket{PacketIds::ItemRegistryPacket, "native-registry"};
+    }
+    void onRecordingStarted(ports::RecordingSessionIdentity const&) override {}
+    void onRecordingStopped() override {}
+    void onRecordingAborted() override {}
+    void releaseWorkerPool() override {}
+    void discardRotationSnapshot() override {}
+    void snapshot(ports::NativeSnapshotRequest const& request, RecordingSnapshotBundle& out) {
+        out.dimensionId = request.dimensionId;
+        out.context     = makeSnapshotContext(
+            request.dimensionId,
+            request.dimensionId == 1 ? "minecraft:nether" : "minecraft:overworld"
+        );
+        out.configurationPackets = request.configurationPackets;
+        out.levelChunkPackets.push_back({PacketIds::FullChunkData, "native-snapshot"});
+        out.localPlayerPayload = "native-player";
+    }
+    RecordingSnapshotStatus stepInitialSnapshot(
+        ports::NativeSnapshotRequest const& request,
+        RecordingSnapshotBundle&            out,
+        std::string*
+    ) override {
+        if (++initialSteps == 1) return RecordingSnapshotStatus::Pending;
+        snapshot(request, out);
+        return RecordingSnapshotStatus::Ready;
+    }
+    bool beginRotationSnapshot(ports::NativeSnapshotRequest const&, std::string*) override {
+        ++rotationStarts;
+        return true;
+    }
+    RecordingSnapshotStatus stepRotationSnapshot(
+        ports::NativeSnapshotRequest const& request,
+        RecordingSnapshotBundle&            out,
+        bool,
+        std::string*
+    ) override {
+        ++rotationSteps;
+        snapshot(request, out);
+        out.sampledPose = rotationPose;
+        out.context.x   = rotationPose.x;
+        return RecordingSnapshotStatus::Ready;
+    }
+    void onChunkSnapshotCommitted(RecordingSnapshotBundle const& bundle) override {
+        ++commits;
+        if (bundle.sampledPose) committedX.push_back(bundle.sampledPose->x);
+    }
+
+    std::vector<std::string> dirty;
+    void                     markColumnsDirtyFromPacket(uint16_t id, std::string_view payload) override {
+        if (id == PacketIds::UpdateBlock) dirty.emplace_back(payload);
+    }
+    void invalidateSnapshotCache() override {}
+    void onDimensionChanged(int32_t, int32_t) override {}
+    void onWorldSessionChanged(uint64_t) override {}
+
+    struct Update {
+        int32_t     dimension;
+        std::string marker;
+    };
+    std::optional<Update>  pending, staged;
+    std::optional<int32_t> promoted;
+    void                   observePacketForPersistentUpdates(
+                          uint16_t         id,
+                          std::string_view payload,
+                          int32_t          dimension,
+                          ports::LocalPlayerRemapSpec const&,
+                          std::optional<int32_t> target
+                      ) override {
+        if (id != PacketIds::UpdateBlock) return;
+        (target ? staged : pending) = Update{target.value_or(dimension), std::string(payload)};
+    }
+    void promoteStagedPersistentUpdates(int32_t dimension) override {
+        if (!staged || staged->dimension != dimension) return;
+        promoted = dimension;
+        pending  = std::exchange(staged, std::nullopt);
+    }
+    void discardStagedPersistentUpdates(std::optional<int32_t> dimension) override {
+        if (staged && (!dimension || staged->dimension == *dimension)) staged.reset();
+    }
+    void drainPersistentUpdates(RecordingTickDelta& out) override {
+        if (!pending) return;
+        out.persistentBlockDimension = pending->dimension;
+        out.persistentBlockUpdates.push_back({.x = 2, .y = 64, .z = 3, .blockNbt = "block-" + pending->marker});
+        out.persistentItemUpdates.push_back(
+            {.actorUniqueId  = 501,
+             .actorRuntimeId = 502u,
+             .slot           = PersistentItemSlotKind::MainHand,
+             .wasNonEmpty    = true,
+             .itemNbt        = "item-" + pending->marker}
+        );
+        pending.reset();
+    }
+    void
+    collectLiveEntityDelta(RecordingTickDelta& out, LivePose const* pose, ports::LocalPlayerRemapSpec const&) override {
+        if (pose) entityX.push_back(pose->x);
+        out.entityMoves.push_back({.actorUniqueId = 501, .x = 22.f, .y = 64.f});
+    }
+    void clearTickStateCaches() override {}
+
+    float                                       yaw = 10.f;
+    RecordingViewRotation                       readLocalViewRotation() const override { return {12.f, yaw, true}; }
+    int                                         localViewSampleRate() const noexcept override { return 40; }
+    std::optional<ports::RecordingCameraSample> captureCameraSample(LivePose const* pose) const override {
+        if (pose) cameraX.push_back(pose->x);
+        return ports::RecordingCameraSample{.offsetX = 3.f, .fov = 91.f};
+    }
+    void resetCameraSampleCache() override {}
+
+    bool reconstruct{};
+    ports::TerrainCaptureResult
+    handleBlobDependentTerrainPacket(uint16_t id, std::string_view, std::optional<int32_t>) override {
+        EXPECT_EQ(id, PacketIds::FullChunkData);
+        reconstruct = true;
+        return {ports::TerrainCaptureDisposition::DeferredForReconstruction, {}, {}};
+    }
+    void drainReconstructedTerrain(std::vector<SerializedPacket>& packets, std::vector<std::string>& chunks) override {
+        if (!std::exchange(reconstruct, false)) return;
+        packets.push_back({PacketIds::FullChunkData, "rebuilt-chunk"});
+        chunks.push_back("persistent-chunk");
+    }
+    void beginDimensionTransitionStaging(int32_t) override {}
+    void abortDimensionTransitionStaging() override {}
+    void commitDimensionTransition(int32_t) override {}
+    void clear() override { reconstruct = false; }
+
+    std::filesystem::path stagingDir;
+    bool                  receivedRegistry{};
+    void                  onRecordingStarted(std::filesystem::path const& dir) override { stagingDir = dir; }
+    void                  onSnapshotConfigurationPackets(std::vector<SerializedPacket> const& packets) override {
+        for (auto const& p : packets) {
+            if (p.packetId == PacketIds::ItemRegistryPacket && p.payload == "native-registry") receivedRegistry = true;
+        }
+    }
+    void                          onPendingRecordingDiscarded() override {}
+    ports::RecordingPackExportJob takePackExportJob() override {
+        ports::RecordingPackExportJob job;
+        job.writeResourcePacks =
+            [expected = stagingDir](ports::IArchiveEntryWriter& writer, std::filesystem::path const& dir) {
+                EXPECT_EQ(dir, expected);
+                std::array<uint8_t, 4> const data{'p', 'a', 'c', 'k'};
+                EXPECT_TRUE(writer.writeBuffer("resource_packs/native.txt", data, ports::ArchiveCompression::Store));
+                return core::recording::ReplayResourcePackStats{1, 1, data.size()};
+            };
+        return job;
+    }
+};
+
+TEST(RecordingEngineTest, RecordingEngineDrivesAllSevenNativeRecordingPortsEndToEnd) {
+    RecordingTestWorld          world;
+    NativeRecordingHarness      native;
+    GameRuntimeRecordingBackend backend(world.runtime, native.portsForBackend());
+    RecordingEngine             engine(backend, world.temp.child("replays"));
+    engine.setChunkDurationTicks(3);
+    engine.attachPacketObserver();
+    ASSERT_TRUE(
+        native.localViewFrameSink && native.synthesizedPacketSink && native.dimensionTransitionSink
+        && native.memorySoundSink
+    );
+    std::string err;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    EXPECT_TRUE(native.active && !native.paused);
+    EXPECT_FALSE(native.stagingDir.empty());
+    EXPECT_EQ(native.initialSteps, 1);
+    EXPECT_EQ(native.commits, 0);
+    ASSERT_TRUE(engine.pause());
+    EXPECT_TRUE(native.active && native.paused);
+    ASSERT_TRUE(engine.resume());
+    EXPECT_TRUE(native.active && !native.paused);
+    engine.onGameTick(1, 0); // Commit the pending snapshot and prime the local view tracker.
+    ASSERT_EQ(native.initialSteps, 2);
+    ASSERT_EQ(native.commits, 1);
+    EXPECT_TRUE(native.receivedRegistry);
+
+    native.yaw = 75.f;
+    native.localViewFrameSink(0.5f);
+    native.yaw = 10.f;
+    native.synthesizedPacketSink(PacketIds::PlaySound, "native-event", 0u);
+    native.memorySoundSink("native.hit", "RIFF", 4, true, 1.f, 16.f, 1.f, 1.f, false, false);
+    world.runtime.emitInboundPacket(PacketIds::UpdateBlock, "live");
+    ByteBuffer blob;
+    blob.writeVarInt(2);
+    blob.writeVarInt(3);
+    blob.writeVarInt(0);
+    blob.writeUnsignedVarInt(1);
+    blob.writeBool(false);
+    blob.writeBool(true);
+    blob.writeString("blob");
+    world.runtime.emitInboundPacket(PacketIds::FullChunkData, std::string(blob.view()));
+    engine.onGameTick(1, 2);
+    EXPECT_EQ(native.dirty, std::vector<std::string>{"live"});
+    EXPECT_EQ(backend.terrainStats().reconstructedTerrainPackets, 1u);
+    engine.onGameTick(1, 0);
+    ASSERT_EQ(native.rotationStarts, 1);
+    ASSERT_EQ(native.rotationSteps, 1);
+    ASSERT_EQ(native.commits, 2);
+    for (auto const* samples : {&native.committedX, &native.entityX, &native.cameraX}) {
+        ASSERT_FALSE(samples->empty());
+        EXPECT_EQ(samples->back(), native.rotationPose.x);
+        EXPECT_EQ(std::count(samples->begin(), samples->end(), native.rotationPose.x), 1);
+    }
+
+    engine.onGameTick(1, 0);
+    native.dimensionTransitionSink(1);
+    world.runtime.emitInboundPacket(PacketIds::UpdateBlock, "staged");
+    ASSERT_TRUE(native.staged.has_value());
+    EXPECT_EQ(native.staged->dimension, 1);
+    EXPECT_FALSE(native.promoted.has_value());
+    world.runtime.dimensionSnapshot.localDimensionId = 1;
+    engine.onGameTick(1, 0);
+    engine.onGameTick(1, 0);
+    EXPECT_EQ(native.promoted, 1);
+    EXPECT_FALSE(native.staged.has_value());
+    EXPECT_EQ(native.commits, 3);
+
+    std::filesystem::path      path;
+    std::vector<RecordedChunk> chunks;
+    ASSERT_TRUE(saveAndReadChunks(engine, world.zip.get(), chunks, err, &path)) << err;
+    engine.detachPacketObserver();
+    EXPECT_FALSE(native.active);
+    auto const entry = world.zip.get().readEntry(path, "resource_packs/native.txt", 4096, &err);
+    ASSERT_TRUE(entry.has_value()) << err;
+    EXPECT_EQ(*entry, "pack");
+    ASSERT_EQ(chunks.size(), 3u);
+    EXPECT_EQ(chunks[1].snapshot.context.x, native.rotationPose.x);
+    EXPECT_TRUE(chunks[2].forced);
+    EXPECT_EQ(chunks[2].snapshot.context.dimensionId, 1);
+    EXPECT_EQ(chunks[2].payloads(PacketIds::UpdateBlock), std::vector<std::string>{"staged"});
+    EXPECT_EQ(chunks[0].payloads(PacketIds::PlaySound), std::vector<std::string>{"native-event"});
+    ASSERT_GE(chunks[0].ticks.size(), 2u);
+    auto const& tick = chunks[0].ticks[1];
+    ASSERT_EQ(tick.localViewSamples.size(), 1u);
+    EXPECT_EQ(tick.localViewSamples.front().yaw, 75.f);
+    ASSERT_EQ(tick.memorySounds.size(), 1u);
+    EXPECT_EQ(tick.memorySounds.front().soundName, "native.hit");
+    ASSERT_TRUE(tick.localCamera.has_value());
+    EXPECT_EQ(tick.localCamera->fov, 91.f);
+    EXPECT_TRUE(std::any_of(tick.entityMoves.begin(), tick.entityMoves.end(), [](auto const& move) {
+        return move.actorUniqueId == 501 && move.x == 22.f;
+    }));
+    EXPECT_EQ(tick.persistentChunks, std::vector<std::string>{"persistent-chunk"});
+    EXPECT_EQ(
+        chunks[0].payloads(PacketIds::FullChunkData),
+        (std::vector<std::string>{"native-snapshot", "rebuilt-chunk"})
+    );
+    for (auto const& chunk : chunks) {
+        std::vector<std::string> blocks, items;
+        for (auto const& batch : chunk.ticks) {
+            for (auto const& block : batch.persistentBlockUpdates) blocks.push_back(block.blockNbt);
+            for (auto const& item : batch.persistentItemUpdates) items.push_back(item.itemNbt);
+        }
+        if (&chunk == &chunks[1]) {
+            EXPECT_TRUE(blocks.empty());
+            EXPECT_TRUE(items.empty());
+        } else {
+            std::string const marker = chunk.forced ? "staged" : "live";
+            EXPECT_EQ(blocks, std::vector<std::string>{"block-" + marker});
+            EXPECT_EQ(items, std::vector<std::string>{"item-" + marker});
+        }
+    }
 }
 
 } // namespace

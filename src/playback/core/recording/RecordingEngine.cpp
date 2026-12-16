@@ -143,11 +143,25 @@ void RecordingEngine::setDimensionTransitionTimeoutTicks(int ticks) noexcept {
 
 void RecordingEngine::attachPacketObserver() {
     auto alive = mAlive;
-    mBackend.setInboundPacketObserver([this, alive = std::move(alive)](ports::ObservedInboundPacket packet) {
+    mBackend.setInboundPacketObserver([this, alive](ports::ObservedInboundPacket packet) {
         if (!alive->load(std::memory_order_acquire)) {
             return;
         }
         onObservedPacket(packet.packetId, std::move(packet.payload), packet.serializationMode);
+    });
+    mBackend.setCaptureCallbacks({
+        .onLocalViewFrame =
+            [this, alive](float alpha) {
+                if (alive->load(std::memory_order_acquire)) recordLocalViewFrame(alpha);
+            },
+        .onDimensionTransitionPending =
+            [this, alive](int32_t target) {
+                if (alive->load(std::memory_order_acquire)) notifyDimensionTransitionPending(target);
+            },
+        .onMemorySound =
+            [this, alive](auto... args) {
+                if (alive->load(std::memory_order_acquire)) recordMemorySound(args...);
+            },
     });
     mObserverAttached.store(true, std::memory_order_release);
 
@@ -162,6 +176,7 @@ void RecordingEngine::attachPacketObserver() {
 void RecordingEngine::detachPacketObserver() {
     mObserverAttached.store(false, std::memory_order_release);
     mBackend.setInboundPacketObserver({});
+    mBackend.setCaptureCallbacks({});
     applyPacketCaptureEnabled(false);
 }
 
@@ -280,6 +295,7 @@ bool RecordingEngine::startRecording(std::string* error) {
 }
 
 void RecordingEngine::updateCaptureForPause(bool paused) {
+    mBackend.onRecordingPaused(paused);
     auto const caps = mBackend.capabilities();
     if (caps.packetCapture) {
         bool const suppressed = mSuppressPassiveCapture.load(std::memory_order_acquire) || mBackend.isReplayMode();

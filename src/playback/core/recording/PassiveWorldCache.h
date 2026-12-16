@@ -45,6 +45,10 @@ public:
     void onWorldSessionChanged(uint64_t worldSessionId) noexcept;
     void setCurrentDimension(int32_t dimensionId) noexcept;
 
+    [[nodiscard]] bool hasConfigurationPacket(uint16_t packetId) const noexcept;
+    void               observeSyntheticConfigurationPacket(uint16_t packetId, std::string payload);
+    void               clearSyntheticConfigurationPackets() noexcept;
+
     void
     observePacket(uint16_t packetId, std::string payload, std::optional<uint32_t> serializationMode = std::nullopt);
 
@@ -100,6 +104,7 @@ private:
     uint64_t                                                   mEpoch{0};
     uint64_t                                                   mWorldSessionId{0};
     ConfigurationPacketStore                                   mConfigStore;
+    std::set<uint16_t>                                         mSyntheticConfigPacketIds;
     std::optional<core::format::SerializedPacket>              mSetTimePacket;
     TerrainFilterStats                                         mTerrainStats;
     uint64_t                                                   mNextSeqId{0};

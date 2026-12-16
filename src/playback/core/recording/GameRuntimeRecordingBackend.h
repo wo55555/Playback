@@ -7,6 +7,7 @@
 #include "playback/core/recording/TerrainPacketFilter.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IRecordingBackend.h"
+#include "playback/ports/NativeRecordingPorts.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/visuals/ReplayThumbnail.h"
 
@@ -24,14 +25,14 @@
 
 namespace playback::core::recording {
 
-// Passive-capture recording backend adapter backed by ports::IGameRuntime.
-// Owns the idle packet cache and synthesizes snapshot/tick deltas without touching the game SDK.
+// Runtime recording adapter with passive fallbacks for optional native capture ports.
 class GameRuntimeRecordingBackend final : public ports::IRecordingBackend {
 public:
     using ThumbnailPngCaptureFn = std::function<std::vector<uint8_t>()>;
     using ThumbnailRequestFn    = std::function<void()>;
 
-    explicit GameRuntimeRecordingBackend(ports::IGameRuntime& runtime);
+    explicit GameRuntimeRecordingBackend(ports::IGameRuntime& runtime, ports::NativeRecordingPorts nativePorts = {});
+    void setNativePorts(ports::NativeRecordingPorts nativePorts);
 
     void setThumbnailProvider(visuals::ReplayThumbnailCaptureProvider* provider);
     void setThumbnailCaptureCallback(ThumbnailPngCaptureFn fn);
@@ -41,11 +42,17 @@ public:
     [[nodiscard]] ports::RecordingBackendCapabilities capabilities() const noexcept override;
     [[nodiscard]] bool                                isReplayMode() const noexcept override;
     [[nodiscard]] bool                                isInWorld() const noexcept override;
+    [[nodiscard]] bool                                isInWorldForThumbnail() const noexcept override;
+    [[nodiscard]] std::string                         currentWorldName() const override;
+    [[nodiscard]] ports::RecordingViewRotation        readLocalViewRotation() const override;
+    [[nodiscard]] int                                 localViewSampleRate() const noexcept override;
     [[nodiscard]] ports::RecordingDimensionInfo       currentDimension() const override;
     [[nodiscard]] int64_t                             currentLocalPlayerRuntimeId() const override;
     [[nodiscard]] ports::LivePose                     readLivePose() const override;
 
     void setInboundPacketObserver(ports::IGameRuntime::InboundPacketObserver observer) override;
+    void setCaptureCallbacks(ports::RecordingCaptureCallbacks callbacks) override;
+    void onRecordingPaused(bool paused) override;
     void setPacketCaptureEnabled(bool enabled) override;
 
     void onWorldSessionChanged(uint64_t worldSessionId) override;
@@ -83,6 +90,11 @@ public:
     ) override;
     void onRecordingStopped() override;
     void onRecordingAborted() override;
+    void onPendingRecordingDiscarded() override;
+    void onSnapshotConfigurationPackets(std::vector<core::format::SerializedPacket> const& packets) override;
+    [[nodiscard]] ports::RecordingPackExportJob takePackExportJob() override;
+    void                                        releaseWorkerPool() override;
+    void                                        discardRotationSnapshot() override;
 
     [[nodiscard]] ports::RecordingSnapshotStatus stepInitialSnapshot(
         ports::RecordingSnapshotBundle& out,
@@ -107,12 +119,23 @@ public:
         std::vector<core::format::SerializedPacket>& packets,
         std::vector<std::string>&                    persistentChunks
     ) override;
+    void collectPendingPacketsDelta(ports::RecordingTickDelta& out) override;
     void collectTickStateDelta(ports::RecordingTickDelta& out) override;
     void collectTickStateDelta(ports::RecordingTickDelta& out, ports::LivePose const* pinnedPose) override;
     void clearTickStateCaches() override;
     void onChunkSnapshotCommitted(ports::RecordingSnapshotBundle const& bundle) override;
 
 private:
+    [[nodiscard]] ports::NativeRecordingPorts nativePortsSnapshot() const noexcept;
+    void                                      finishRecording(bool aborted);
+    ports::NativeSnapshotRequest              makeNativeSnapshotRequest(
+                     ports::INativeWorldSnapshotSource& source,
+                     int32_t                            dimensionId,
+                     bool                               finishNow,
+                     bool                               pendingDimensionSnapshot
+                 );
+    void acceptNativeSnapshot(ports::NativeSnapshotRequest& request, ports::RecordingSnapshotBundle& out);
+    void collectPassiveMovementLocked(ports::RecordingTickDelta& out, ports::LivePose const& pose);
     static constexpr std::size_t kMaxStagedPassiveChunks = 4096u;
 
     struct BuiltSnapshotSeed {
@@ -161,14 +184,17 @@ private:
         std::optional<ports::LivePose> const&        sampledPose
     );
 
-    ports::IGameRuntime&                     mRuntime;
-    mutable std::mutex                       mMutex;
-    ports::RecordingSessionIdentity          mActiveSessionIdentity{0, core::protocol::kSyntheticRecordedPlayerUuid};
-    visuals::ReplayThumbnailCaptureProvider* mThumbnailProvider{nullptr};
-    uint64_t                                 mThumbnailSessionId{0};
-    ThumbnailPngCaptureFn                    mThumbnailCaptureFn;
-    ThumbnailRequestFn                       mThumbnailRequestFn;
-    std::function<bool()>                    mReplayModeFn;
+    ports::IGameRuntime&                       mRuntime;
+    mutable std::mutex                         mMutex;
+    ports::NativeRecordingPorts                mNativePorts;
+    ports::IGameRuntime::InboundPacketObserver mInboundObserver;
+    ports::RecordingCaptureCallbacks           mCaptureCallbacks;
+    ports::RecordingSessionIdentity            mActiveSessionIdentity{0, core::protocol::kSyntheticRecordedPlayerUuid};
+    visuals::ReplayThumbnailCaptureProvider*   mThumbnailProvider{nullptr};
+    uint64_t                                   mThumbnailSessionId{0};
+    ThumbnailPngCaptureFn                      mThumbnailCaptureFn;
+    ThumbnailRequestFn                         mThumbnailRequestFn;
+    std::function<bool()>                      mReplayModeFn;
 
     PassiveWorldCache            mPassiveCache;
     TerrainFilterStats           mTerrainStats{};
@@ -179,6 +205,8 @@ private:
 
     std::optional<int32_t>                      mStagedDimensionId;
     std::vector<core::format::SerializedPacket> mStagedPassiveChunks;
+    std::vector<core::format::SerializedPacket> mImmediateReconstructedPackets;
+    std::vector<std::string>                    mImmediateReconstructedPersistentChunks;
 
     EntityMovementTracker                  mEntityMovements;
     uint64_t                               mLocalSourceWorldSessionId{0};
