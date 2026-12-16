@@ -136,6 +136,8 @@ public:
 
     void setDaylightCycleStopped(bool stopped) override { daylightStoppedCalls.push_back(stopped); }
 
+    [[nodiscard]] ports::IDimensionRuntime& dimensionRuntime() noexcept override { return *this; }
+
     [[nodiscard]] bool supportsDimensionReads() const noexcept override { return dimensionReadsSupported; }
 
     [[nodiscard]] int32_t readLocalDimensionId() const noexcept override { return localDimensionId; }
@@ -250,7 +252,14 @@ public:
     std::vector<Completion>                      teleportCompletions;
     bool                                         autoCompleteTeleport{true};
     ports::DimensionTeleportStatus               teleportResult{ports::DimensionTeleportStatus::Succeeded};
-    ports::DimensionTransitionSnapshot           dimensionSnapshot;
+    ports::DimensionTransitionSnapshot dimensionSnapshot{
+        .localDimensionId     = 0,
+        .playerAvailable      = true,
+        .clientAvailable      = true,
+        .waitingForAck        = false,
+        .loadingScreenVisible = false,
+        .readyToRender        = true,
+    };
     bool                                         ackResult{true};
     int                                          ackCalls{0};
 };

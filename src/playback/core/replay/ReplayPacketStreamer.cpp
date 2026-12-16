@@ -204,20 +204,13 @@ void ReplayPacketStreamer::resetStreamState(bool streamActive) noexcept {
     mFirstExternalSnapshotDone = false;
     mExternalSnapshotBuffer.clear();
     mStreamActive->store(streamActive, std::memory_order_release);
-    clearPendingQueues();
-    resetSubChunkWaveState(0);
+    resetDimensionScopedState(0);
     mInitialSnapshotQueued = false;
     mSnapshotOrSeekPrimed  = false;
     mPhase1DoneLogged      = false;
     mAppliedTick           = 0;
     mHasLatestPose         = false;
     mLatestPose            = {};
-    mEntityPoses.clear();
-    {
-        std::lock_guard rosterLock(mRosterMutex);
-        mEntityRoster.clear();
-        mPlayerUuidChoices.clear();
-    }
     mInjectedOkCount.store(0, std::memory_order_release);
     mInjectedFailCount.store(0, std::memory_order_release);
 }
@@ -230,8 +223,7 @@ void ReplayPacketStreamer::beginExternalSnapshot(
 ) {
     mInExternalSnapshot = true;
     mExternalSnapshotBuffer.clear();
-    clearPendingQueues();
-    resetSubChunkWaveState(currentSubChunkReqCount);
+    resetDimensionScopedState(currentSubChunkReqCount);
     mSnapshotOrSeekPrimed = true;
     mPhase1DoneLogged     = false;
     if (!mFirstExternalSnapshotDone) {
@@ -240,12 +232,6 @@ void ReplayPacketStreamer::beginExternalSnapshot(
         mInjectedFailCount.store(0, std::memory_order_release);
     }
     applySnapshotContext(ctx);
-    mEntityPoses.clear();
-    {
-        std::lock_guard rosterLock(mRosterMutex);
-        mEntityRoster.clear();
-        mPlayerUuidChoices.clear();
-    }
 }
 
 void ReplayPacketStreamer::pushExternalPacket(
@@ -357,17 +343,10 @@ bool ReplayPacketStreamer::primeInitialSnapshot(uint64_t currentSubChunkReqCount
         return false;
     }
 
-    clearPendingQueues();
-    resetSubChunkWaveState(currentSubChunkReqCount);
+    resetDimensionScopedState(currentSubChunkReqCount);
     mInitialSnapshotQueued = false;
     mSnapshotOrSeekPrimed  = true;
     mPhase1DoneLogged      = false;
-    mEntityPoses.clear();
-    {
-        std::lock_guard rosterLock(mRosterMutex);
-        mEntityRoster.clear();
-        mPlayerUuidChoices.clear();
-    }
     mInjectedOkCount.store(0, std::memory_order_release);
     mInjectedFailCount.store(0, std::memory_order_release);
 
@@ -405,15 +384,8 @@ bool ReplayPacketStreamer::seekToTick(int targetTick, uint64_t currentSubChunkRe
     int const maxTick     = std::max(0, mArchiveReader.totalTicks());
     int const clampedTick = std::clamp(targetTick, 0, maxTick);
 
-    clearPendingQueues();
-    resetSubChunkWaveState(currentSubChunkReqCount);
+    resetDimensionScopedState(currentSubChunkReqCount);
     mSnapshotOrSeekPrimed = true;
-    mEntityPoses.clear();
-    {
-        std::lock_guard rosterLock(mRosterMutex);
-        mEntityRoster.clear();
-        mPlayerUuidChoices.clear();
-    }
 
     std::vector<format::ReplayPacketEvent> catchupPkts;
     format::PlaybackSnapshotContext        ctx{};
@@ -665,6 +637,17 @@ void ReplayPacketStreamer::clearPendingQueues() noexcept {
     mPendingSubChunkQueue.clear();
     mSnapshotSubChunks.clear();
     mInitialSnapshotRemaining = 0;
+}
+
+void ReplayPacketStreamer::resetDimensionScopedState(uint64_t currentSubChunkReqCount) noexcept {
+    clearPendingQueues();
+    resetSubChunkWaveState(currentSubChunkReqCount);
+    mEntityPoses.clear();
+    {
+        std::lock_guard rosterLock(mRosterMutex);
+        mEntityRoster.clear();
+        mPlayerUuidChoices.clear();
+    }
 }
 
 std::vector<ReplayPacketStreamer::QueuedPacket>

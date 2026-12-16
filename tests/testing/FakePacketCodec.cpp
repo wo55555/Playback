@@ -815,4 +815,24 @@ FakePacketCodec::parseUpdateEquipHeader(std::string_view payload) const noexcept
     };
 }
 
+std::optional<ports::ChangeDimensionTarget>
+FakePacketCodec::parseChangeDimension(std::string_view payload) const noexcept {
+    ByteBuffer buf(payload);
+    auto const dimensionId = buf.getVarInt();
+    if (!dimensionId) return std::nullopt;
+    ports::ChangeDimensionTarget target{.dimensionId = dimensionId.value()};
+    if (buf.view().size() - buf.mReadPointer >= 12) {
+        float x{};
+        float y{};
+        float z{};
+        if (readFloat(buf, x) && readFloat(buf, y) && readFloat(buf, z)) {
+            target.x           = x;
+            target.y           = y;
+            target.z           = z;
+            target.hasPosition = true;
+        }
+    }
+    return target;
+}
+
 } // namespace playback::testing

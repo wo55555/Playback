@@ -57,6 +57,13 @@ DimensionEnsureOutcome ReplayDimensionCoordinator::ensure(
             request->status.compare_exchange_strong(expected, status);
         }
     );
+    auto const status = request->status.load(std::memory_order_acquire);
+    if (status == DimensionTransitionStatus::Failed || status == DimensionTransitionStatus::Cancelled) {
+        cancel();
+        mLastFailureReason =
+            status == DimensionTransitionStatus::Failed ? "Dimension teleport failed" : "Dimension teleport cancelled";
+        return DimensionEnsureOutcome::Failed;
+    }
     return DimensionEnsureOutcome::Pending;
 }
 

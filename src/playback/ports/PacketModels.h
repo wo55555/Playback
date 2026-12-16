@@ -229,4 +229,12 @@ struct UpdateEquipHeader {
     int64_t entityUniqueId{-1};
 };
 
+struct ChangeDimensionTarget {
+    int32_t dimensionId{0};
+    float   x{0.0f};
+    float   y{0.0f};
+    float   z{0.0f};
+    bool    hasPosition{false};
+};
+
 } // namespace playback::ports

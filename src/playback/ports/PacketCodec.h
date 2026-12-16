@@ -106,6 +106,9 @@ public:
 
     [[nodiscard]] virtual std::optional<UpdateEquipHeader>
     parseUpdateEquipHeader(std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual std::optional<ChangeDimensionTarget>
+    parseChangeDimension(std::string_view payload) const noexcept = 0;
 };
 
 void setPacketCodec(IPacketCodec* codec) noexcept;

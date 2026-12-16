@@ -1,7 +1,7 @@
 #pragma once
 
 #include "playback/core/replay/EntityVisibilityDiff.h"
-#include "playback/core/replay/ReplayDimensionState.h"
+#include "playback/core/replay/ReplayDimensionCoordinator.h"
 #include "playback/core/replay/ReplayPacketStreamer.h"
 #include "playback/core/replay/ReplayScoreboardTracker.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
@@ -51,8 +51,7 @@ public:
     // Test seam. Production leaves this empty and polls with steady_clock::now, matching PC.
     void setDimensionPollTime(std::optional<std::chrono::steady_clock::time_point> now) noexcept;
 
-    // True after a tracked transition was lost, failed, or timed out. Accepting a recorded id
-    // without the tracker does not set it.
+    // Latched until dimension tracking is reset.
     [[nodiscard]] bool dimensionTransitionFailed() const noexcept { return mDimensionTransitionFailed; }
 
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override;
@@ -67,6 +66,8 @@ public:
     void                                  sweepOrphanWorldsIfIdle() override;
 
     // Packet & camera dispatch
+    [[nodiscard]] ports::SnapshotPrepareResult
+    prepareSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) override;
     void beginSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) override;
     void endSnapshot(int32_t chunkIndex) override;
     void applyConfigurationPacket(uint16_t packetId, std::string_view payload) override;
@@ -120,12 +121,11 @@ public:
     void invalidateEntityVisibility() noexcept override;
 
 private:
-    // PC settle count (ReplaySession::DIMENSION_TRANSITION_SETTLE_UPDATES).
-    static constexpr int kDimensionTransitionSettleUpdates = 2;
-    // PC timeout (ReplaySession::DIMENSION_TRANSITION_TIMEOUT). Unknown ids must not hang past this.
-    static constexpr auto kDimensionTransitionTimeout = std::chrono::seconds{30};
-
-    void noteRecordedDimension(int32_t dimensionId, std::chrono::steady_clock::time_point now);
+    DimensionEnsureOutcome ensureDimension(
+        int32_t                               dimensionId,
+        std::optional<ports::LivePose>        pose,
+        std::chrono::steady_clock::time_point now
+    );
     void pollDimensionTransition(std::chrono::steady_clock::time_point now);
     void resetDimensionTracking() noexcept;
 
@@ -183,7 +183,7 @@ private:
     WorldEnvironmentApplier          mEnvironment{mWorldEnvironment};
     ReplayWorldLifecycle             mLifecycle;
     ReplayPacketStreamer             mStreamer;
-    ReplayDimensionTransitionTracker mDimensionTracker;
+    ReplayDimensionCoordinator       mDimensionCoordinator;
     ReplayScoreboardTracker          mScoreboardTracker;
     EntityVisibilityDiff             mEntityVisibility;
     std::atomic<bool>                mHasWorldPlatformId{false};

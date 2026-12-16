@@ -64,7 +64,9 @@ struct GameRuntimeReplayBackend::PendingScreenProbe {
     std::atomic<bool>   done{false};
 };
 
-GameRuntimeReplayBackend::GameRuntimeReplayBackend(ports::IGameRuntime& runtime) : mRuntime(runtime) {
+GameRuntimeReplayBackend::GameRuntimeReplayBackend(ports::IGameRuntime& runtime)
+: mRuntime(runtime),
+  mDimensionCoordinator(mRuntime.dimensionRuntime()) {
     setTargetGameVersion(ports::platformHost().currentGameVersion());
 }
 
@@ -105,10 +107,12 @@ ReplayPacketStreamer& GameRuntimeReplayBackend::streamer() noexcept { return mSt
 
 ReplayPacketStreamer const& GameRuntimeReplayBackend::streamer() const noexcept { return mStreamer; }
 
-ReplayDimensionTransitionTracker& GameRuntimeReplayBackend::dimensionTracker() noexcept { return mDimensionTracker; }
+ReplayDimensionTransitionTracker& GameRuntimeReplayBackend::dimensionTracker() noexcept {
+    return mDimensionCoordinator.tracker();
+}
 
 ReplayDimensionTransitionTracker const& GameRuntimeReplayBackend::dimensionTracker() const noexcept {
-    return mDimensionTracker;
+    return mDimensionCoordinator.tracker();
 }
 
 void GameRuntimeReplayBackend::setDimensionPollTime(std::optional<std::chrono::steady_clock::time_point> now) noexcept {
@@ -258,7 +262,6 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
         return;
     }
 
-    // PC polls from the client control plane once a replay world is joined (ReplaySession::updateControlPlane).
     pollDimensionTransition(mDimensionPollTime.value_or(std::chrono::steady_clock::now()));
     consumeScreenProbe();
 
@@ -269,8 +272,8 @@ void GameRuntimeReplayBackend::tickWorldLifecycle(float dtSeconds) {
     uint64_t const                 subChunkReqCount = mRuntime.subChunkRequestCount();
     std::vector<std::string> const subChunkRequests = mRuntime.takePendingSubChunkRequests();
     mStreamer.tickSubChunkWaves(dtSeconds, subChunkReqCount, subChunkRequests);
-    mStreamer.dispatchInjectBatch(mRuntime, true);
-    flushPendingPersistentOps();
+    mStreamer.dispatchInjectBatch(mRuntime, !mDimensionCoordinator.isPending());
+    if (!mDimensionCoordinator.isPending()) flushPendingPersistentOps();
     if (!mBulkSeekMode && !mInSnapshot && isReplaySettled()) mSeekDrainActive = false;
 }
 
@@ -284,21 +287,30 @@ ports::ReplayWorldState GameRuntimeReplayBackend::worldState() const {
         .joined                     = joined,
         .ready                      = joined && inWorld,
         .transitioning              = transitioning,
-        .dimensionTransitionPending = mDimensionTracker.isPending(),
+        .dimensionTransitionPending = mDimensionCoordinator.isPending(),
         .statusBanner               = mLifecycle.statusBanner(),
     };
 }
 
 void GameRuntimeReplayBackend::sweepOrphanWorldsIfIdle() { mLifecycle.sweepOrphanWorldsIfIdle(mRuntime); }
 
+ports::SnapshotPrepareResult GameRuntimeReplayBackend::prepareSnapshot(
+    int32_t,
+    core::format::PlaybackSnapshotContext const& ctx
+) {
+    ports::LivePose const pose{ctx.x, ctx.y, ctx.z, ctx.yaw, ctx.pitch, 70.0f, true};
+    auto const now = mDimensionPollTime.value_or(std::chrono::steady_clock::now());
+    auto const outcome = ensureDimension(ctx.dimensionId, pose, now);
+    if (outcome == DimensionEnsureOutcome::Ready) return ports::SnapshotPrepareResult::Ready;
+    if (outcome == DimensionEnsureOutcome::Pending) return ports::SnapshotPrepareResult::Deferred;
+    return ports::SnapshotPrepareResult::Failed;
+}
+
 void GameRuntimeReplayBackend::beginSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) {
-    (void)chunkIndex;
+    (void)prepareSnapshot(chunkIndex, ctx);
     clearPendingPersistentOps();
     mSeekDrainActive = true;
     cancelScreenProbe();
-    // PC chooses the dimension from snapshotContext.dimensionId before applying the snapshot
-    // (ReplaySession::applySnapshot -> ensureReplayDimension). A matching id is not a change.
-    noteRecordedDimension(ctx.dimensionId, mDimensionPollTime.value_or(std::chrono::steady_clock::now()));
     mInSnapshot = true;
     mRuntime.clearReplayParticles();
     if (mModSessionActive) {
@@ -376,11 +388,24 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
     std::string_view const forwarded = observed.rewritten ? std::string_view{*observed.rewritten} : payload;
     mScoreboardTracker.observePacket(packetId, forwarded);
     if (packetId == protocol::PacketIds::ChangeDimension) {
-        // The streamer already refuses to inject this packet. Mark the recorded target and wait;
-        // the runtime follows the injected packet and must not be teleported from here.
-        auto const target = ports::packetCodec().extractPacketDimension(protocol::PacketIds::ChangeDimension, forwarded);
-        if (target) {
-            noteRecordedDimension(*target, mDimensionPollTime.value_or(std::chrono::steady_clock::now()));
+        if (auto const target = ports::packetCodec().parseChangeDimension(forwarded)) {
+            auto const                     live = mRuntime.readLivePose();
+            std::optional<ports::LivePose> pose;
+            if (target->hasPosition) {
+                pose = ports::LivePose{
+                    target->x,
+                    target->y,
+                    target->z,
+                    live.valid ? live.yaw : 0.0f,
+                    live.valid ? live.pitch : 0.0f,
+                    live.valid ? live.fov : 70.0f,
+                    true,
+                };
+            } else if (live.valid) {
+                pose = live;
+            }
+            auto const now = mDimensionPollTime.value_or(std::chrono::steady_clock::now());
+            ensureDimension(target->dimensionId, pose, now);
         }
     }
     std::optional<std::string> adapted;
@@ -440,7 +465,7 @@ void GameRuntimeReplayBackend::applyPersistentBlockUpdates(format::PersistentBlo
 void GameRuntimeReplayBackend::applyPersistentBlockUpdate(format::PersistentBlockUpdateEntry const& entry) {
     if (!mCrossVersionMode) return;
     auto const fallback  = mAcceptedDimensionId >= 0 ? mAcceptedDimensionId : 0;
-    auto const dimension = mDimensionTracker.pendingDimensionId().value_or(fallback);
+    auto const dimension = mDimensionCoordinator.pendingDimensionId().value_or(fallback);
     applyPersistentBlockUpdates({.dimensionId = dimension, .entries = {entry}});
 }
 
@@ -461,7 +486,7 @@ void GameRuntimeReplayBackend::clearPendingPersistentOps() {
 
 void GameRuntimeReplayBackend::flushPendingPersistentOps() {
     if (mPendingPersistentOps.empty() || !mLifecycle.hasJoinedReplayWorld() || !mRuntime.isInWorld()
-        || !mStreamer.isSettled()) {
+        || mDimensionCoordinator.isPending() || !mStreamer.isSettled()) {
         return;
     }
 
@@ -499,7 +524,7 @@ void GameRuntimeReplayBackend::flushPendingPersistentOps() {
 }
 
 void GameRuntimeReplayBackend::beginDimensionChange(int32_t dimensionId) {
-    noteRecordedDimension(dimensionId, mDimensionPollTime.value_or(std::chrono::steady_clock::now()));
+    ensureDimension(dimensionId, std::nullopt, mDimensionPollTime.value_or(std::chrono::steady_clock::now()));
 }
 
 void GameRuntimeReplayBackend::applyLocalPlayerPayload(std::string_view payload) {
@@ -676,7 +701,7 @@ state::editing::model::Vec3 GameRuntimeReplayBackend::clipCameraRay(
     state::editing::model::Vec3 const& target
 ) const {
     if (!mRuntime.capabilities().blockRaycast || !mLifecycle.hasJoinedReplayWorld() || !mRuntime.isInWorld()
-        || mDimensionTracker.isPending())
+        || mDimensionCoordinator.isPending())
         return target;
     float const distance = std::hypot(target.x - anchor.x, target.y - anchor.y, target.z - anchor.z);
     if (!std::isfinite(distance) || distance <= 1e-4f) return target;
@@ -769,7 +794,7 @@ void GameRuntimeReplayBackend::afterReplayTickAdvanced(bool bulkCatchUp) {
         if (wanted && wanted->openTick != mScreenPreviewState.triedOpenTick()) openScreenPreview(*wanted);
         return;
     }
-    if (!mFollowingRecorder || mDimensionTracker.isPending()) {
+    if (!mFollowingRecorder || mDimensionCoordinator.isPending()) {
         closeScreenPreview();
     } else if (mScreenPreviewState.incrementPreviewTicks() >= ReplayScreenPreviewState::kNativeCloseCheckMinTicks
                && mRuntime.topScreenName() == "hud_screen") {
@@ -808,7 +833,7 @@ void GameRuntimeReplayBackend::trackScreenPacket(uint16_t packetId, std::string_
 
 bool GameRuntimeReplayBackend::canOpenScreenPreview() const {
     return mScreenGeneration && mFollowingRecorder && !mBulkSeekMode && !mInSnapshot && !mExportInitializing
-        && !isWaitingForScreenClose() && !mScreenPreviewState.active() && !mDimensionTracker.isPending()
+        && !isWaitingForScreenClose() && !mScreenPreviewState.active() && !mDimensionCoordinator.isPending()
         && mLifecycle.hasJoinedReplayWorld() && mRuntime.isInWorld();
 }
 
@@ -916,131 +941,41 @@ void GameRuntimeReplayBackend::clearEntityVisibility() {
 
 void GameRuntimeReplayBackend::invalidateEntityVisibility() noexcept { mEntityVisibility.invalidate(); }
 
-void GameRuntimeReplayBackend::noteRecordedDimension(int32_t dimensionId, std::chrono::steady_clock::time_point now) {
-    if (dimensionId < 0) {
-        // -1 is "unknown", not a destination. It must not start or complete a transition.
-        return;
-    }
-    if (!mRuntime.supportsDimensionReads()) {
-        // Cannot observe the local dimension, so a transition would pend until timeout on every snapshot
-        // (readLocalDimensionId stays -1). Trust the recording: accept the id and do not engage the tracker.
+DimensionEnsureOutcome GameRuntimeReplayBackend::ensureDimension(
+    int32_t                               dimensionId,
+    std::optional<ports::LivePose>        pose,
+    std::chrono::steady_clock::time_point now
+) {
+    auto const outcome = mDimensionCoordinator.ensure(dimensionId, pose, false, now, [this] {
+        if (mRuntime.capabilities().screenPreview) (void)closeScreenPreview();
+        clearPendingDispatches();
+        mStreamer.resetDimensionScopedState(mRuntime.subChunkRequestCount());
+        mEntityVisibility.invalidate();
+        if (mLifecycle.hasJoinedReplayWorld()) mRuntime.setReplayIsolation(true, true, false);
+        return true;
+    });
+    if (outcome == DimensionEnsureOutcome::Ready) {
         mAcceptedDimensionId = dimensionId;
-        return;
+    } else if (outcome == DimensionEnsureOutcome::Failed) {
+        mDimensionTransitionFailed = true;
+        if (mLifecycle.hasJoinedReplayWorld()) mRuntime.setReplayIsolation(true, true, true);
     }
-    if (auto const pending = mDimensionTracker.pendingDimensionId()) {
-        if (*pending == dimensionId) {
-            // PC returns without dispatching when the in-flight target is already this dimension.
-            return;
-        }
-        // A different target while one is in flight cancels it, then the next begin skips a generation.
-        ports::logInfo(
-            "Superseding pending replay dimension transition to {} with new target {}",
-            *pending,
-            dimensionId
-        );
-        mDimensionTracker.supersede();
-    }
-    if (mAcceptedDimensionId == dimensionId && !mDimensionTracker.isPending()) {
-        return;
-    }
-
-    // A pending query belongs to the old dimension, and an open screen can block the loading screen.
-    if (mScreenPreviewState.active()) closeScreenPreview();
-    else if (mPendingScreenProbe) cancelScreenProbe();
-
-    // Record and wait. PC would teleport the server player here; this backend injects nothing new.
-    // The recorded ChangeDimension packet, which the streamer does not inject, is the runtime's cue.
-    auto const generation = mDimensionTracker.beginTransition(dimensionId, {}, now);
-    if (auto const request = mDimensionTracker.request()) {
-        request->status.store(DimensionTransitionStatus::Succeeded, std::memory_order_release);
-    }
-    ports::logDebug(
-        "Replay dimension transition generation {} started at tick {} toward dimension {}",
-        generation,
-        mCurrentTick,
-        dimensionId
-    );
+    return outcome;
 }
 
 void GameRuntimeReplayBackend::pollDimensionTransition(std::chrono::steady_clock::time_point now) {
-    if (!mDimensionTracker.isPending()) {
-        return;
-    }
-    auto const request = mDimensionTracker.request();
-    auto const pending = mDimensionTracker.pendingDimensionId();
-    if (!request || !pending) {
+    auto const outcome = mDimensionCoordinator.poll(now);
+    if (outcome == DimensionPollOutcome::Completed) {
+        mAcceptedDimensionId = mDimensionCoordinator.lastCompletedDimensionId();
+        clearPendingDispatches();
+        mStreamer.resetDimensionScopedState(mRuntime.subChunkRequestCount());
+        mEntityVisibility.invalidate();
+    } else if (outcome == DimensionPollOutcome::Failed) {
         mDimensionTransitionFailed = true;
-        mDimensionTracker.cancelActive();
-        ports::logError("Replay dimension transition lost its request");
+    } else {
         return;
     }
-
-    auto const status = request->status.load(std::memory_order_acquire);
-    if (status == DimensionTransitionStatus::Failed || status == DimensionTransitionStatus::Cancelled) {
-        mDimensionTransitionFailed = true;
-        mDimensionTracker.cancelActive();
-        ports::logError("Replay dimension transition failed");
-        return;
-    }
-
-    auto const    elapsed        = now - mDimensionTracker.startedAt();
-    int32_t const localDimension = mRuntime.readLocalDimensionId();
-    // -1 means the runtime does not know the dimension yet, so it cannot match the target.
-    bool const dimensionMatches = localDimension >= 0 && localDimension == *pending;
-    bool const screenVisible    = mRuntime.isDimensionTransitionScreenVisible();
-
-    if (elapsed >= kDimensionTransitionTimeout) {
-        // PC throws and stops the session (ReplaySessionWorld.cpp processPendingDimensionTransition), so a
-        // timed-out transition never restarts. This backend has no session stop: drop pending so export can
-        // proceed, and accept the target so the next same-dimension snapshot does not pend again.
-        ports::logError(
-            "Replay dimension transition generation {} to {} timed out after {} ms; localDimension={}, "
-            "dimensionMatches={}, screenVisible={}",
-            request->generation,
-            *pending,
-            mDimensionTracker.elapsedMs(now),
-            localDimension,
-            dimensionMatches,
-            screenVisible
-        );
-        mDimensionTransitionFailed = true;
-        mAcceptedDimensionId       = *pending;
-        // cancelActive drops the request, so a later poll finds nothing pending and does not log again.
-        // Accepting the target above is what stops the next same-dimension snapshot from re-pending.
-        mDimensionTracker.cancelActive();
-        return;
-    }
-
-    // PC also requires the server request to have reached Succeeded and the local player to exist.
-    // Succeeded is recorded at begin (no server teleport). A missing player is approximated by id -1.
-    // The loading/progress screen is the port stand-in for that client-side wait: while it is visible
-    // the counter stays at zero, matching a transition that has not yet been acknowledged as settled.
-    if (status != DimensionTransitionStatus::Succeeded || !dimensionMatches || screenVisible) {
-        if (dimensionMatches && screenVisible && mDimensionTracker.settledUpdates() == 0) {
-            ports::logDebug(
-                "Replay dimension transition generation {} reached dimension {} behind the loading screen",
-                request->generation,
-                *pending
-            );
-        }
-        mDimensionTracker.setSettledUpdates(0);
-        return;
-    }
-
-    int const settledUpdates = mDimensionTracker.settledUpdates() + 1;
-    mDimensionTracker.setSettledUpdates(settledUpdates);
-    if (settledUpdates >= kDimensionTransitionSettleUpdates) {
-        auto const completedGeneration = request->generation;
-        ports::logDebug(
-            "Replay dimension transition generation {} completed at tick {} in dimension {} after {} ms",
-            completedGeneration,
-            mCurrentTick,
-            localDimension,
-            mDimensionTracker.elapsedMs(now)
-        );
-        mAcceptedDimensionId = *pending;
-        mDimensionTracker.noteCompleted(completedGeneration);
-    }
+    if (mLifecycle.hasJoinedReplayWorld()) mRuntime.setReplayIsolation(true, true, true);
 }
 
 EnvironmentSample GameRuntimeReplayBackend::androidEnvironmentSample(
@@ -1096,7 +1031,7 @@ void GameRuntimeReplayBackend::GameRuntimeWorldEnvironment::publishWeatherOverri
 }
 
 void GameRuntimeReplayBackend::resetDimensionTracking() noexcept {
-    mDimensionTracker.reset();
+    mDimensionCoordinator.reset();
     mAcceptedDimensionId       = -1;
     mDimensionTransitionFailed = false;
 }

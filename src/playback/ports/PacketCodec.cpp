@@ -129,6 +129,11 @@ public:
     [[nodiscard]] std::optional<UpdateEquipHeader> parseUpdateEquipHeader(std::string_view) const noexcept override {
         return std::nullopt;
     }
+
+    [[nodiscard]] std::optional<ChangeDimensionTarget>
+    parseChangeDimension(std::string_view) const noexcept override {
+        return std::nullopt;
+    }
 };
 
 std::atomic<IPacketCodec*> gPacketCodec{nullptr};

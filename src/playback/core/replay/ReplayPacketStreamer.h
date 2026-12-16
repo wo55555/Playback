@@ -105,6 +105,7 @@ public:
                       std::span<std::string const> pendingSubChunkRequests = {}
                   );
     void                                    clearPendingQueues() noexcept;
+    void                                    resetDimensionScopedState(uint64_t currentSubChunkReqCount) noexcept;
     [[nodiscard]] std::vector<QueuedPacket> popNextInjectBatch(
         std::size_t maxNormal   = kDefaultMaxNormalBatch,
         std::size_t maxSubChunk = kDefaultMaxSubChunkBatch

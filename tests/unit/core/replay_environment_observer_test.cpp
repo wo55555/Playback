@@ -155,6 +155,10 @@ public:
     parseUpdateEquipHeader(std::string_view payload) const noexcept override {
         return inner.parseUpdateEquipHeader(payload);
     }
+    [[nodiscard]] std::optional<ports::ChangeDimensionTarget>
+    parseChangeDimension(std::string_view payload) const noexcept override {
+        return inner.parseChangeDimension(payload);
+    }
 
 private:
     playback::testing::FakePacketCodec inner;

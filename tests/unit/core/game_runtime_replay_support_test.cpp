@@ -53,6 +53,18 @@ public:
     void               setReplayIsolation(bool, bool, bool) override {}
     void               enqueueGameThread(GameThreadTask) override {}
     [[nodiscard]] bool injectPacketOnGameThread(uint16_t, std::string_view) override { return false; }
+    [[nodiscard]] ports::IDimensionRuntime& dimensionRuntime() noexcept override { return mDimensionRuntime; }
+
+private:
+    struct MinimalDimensionRuntime final : ports::IDimensionRuntime {
+        void requestDimensionTeleport(ports::DimensionTeleportRequest request, Completion completion) override {
+            completion({request.generation, ports::DimensionTeleportStatus::Failed});
+        }
+        [[nodiscard]] ports::DimensionTransitionSnapshot readDimensionTransitionSnapshot() const noexcept override {
+            return {};
+        }
+        [[nodiscard]] bool sendDimensionChangeAck() override { return false; }
+    } mDimensionRuntime;
 };
 
 struct PublishedTimeState {
@@ -120,6 +132,7 @@ public:
         publishedWeatherOverrides.push_back(mode);
     }
 
+    [[nodiscard]] ports::IDimensionRuntime& dimensionRuntime() noexcept override { return base.dimensionRuntime(); }
     [[nodiscard]] bool    supportsDimensionReads() const noexcept override { return base.supportsDimensionReads(); }
     [[nodiscard]] int32_t readLocalDimensionId() const noexcept override { return base.readLocalDimensionId(); }
     [[nodiscard]] bool    isDimensionTransitionScreenVisible() const noexcept override {

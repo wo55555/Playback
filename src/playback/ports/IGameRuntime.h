@@ -127,6 +127,8 @@ public:
 
     virtual ~IGameRuntime() = default;
 
+    [[nodiscard]] virtual IDimensionRuntime& dimensionRuntime() noexcept = 0;
+
     // Runtime capabilities
     [[nodiscard]] virtual RuntimeCapabilities capabilities() const noexcept = 0;
 

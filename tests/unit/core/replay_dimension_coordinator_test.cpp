@@ -166,6 +166,21 @@ TEST(ReplayDimensionCoordinatorTest, PreparationFailurePreventsDispatch) {
     EXPECT_EQ(t.coordinator.poll(start), Poll::Idle);
 }
 
+TEST(ReplayDimensionCoordinatorTest, SynchronousFailureAndCancellationFailDuringEnsure) {
+    for (auto status : {Status::Failed, Status::Cancelled}) {
+        Transition t;
+        t.runtime.autoCompleteTeleport = true;
+        t.runtime.teleportResult       = status;
+        EXPECT_EQ(t.coordinator.ensure(1, {}, false, start), Ensure::Failed);
+        EXPECT_TRUE(t.runtime.teleportRequests.at(0).cancellation.isCancelled());
+        EXPECT_EQ(
+            t.coordinator.lastFailureReason(),
+            status == Status::Failed ? "Dimension teleport failed" : "Dimension teleport cancelled"
+        );
+        EXPECT_EQ(t.coordinator.poll(start), Poll::Idle);
+    }
+}
+
 TEST(ReplayDimensionCoordinatorTest, ServerFailureAndCancellationImmediatelyFail) {
     for (auto status : {Status::Failed, Status::Cancelled}) {
         Transition t;

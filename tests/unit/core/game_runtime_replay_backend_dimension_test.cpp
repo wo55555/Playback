@@ -5,7 +5,7 @@
 
 #include <chrono>
 #include <string>
-#include <string_view>
+#include <utility>
 
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
@@ -18,8 +18,10 @@ using playback::testing::fakes::FakeGameRuntime;
 using playback::testing::fakes::FakePlatformHost;
 using playback::testing::fakes::ScopedFakePlatformHost;
 
-// ReplaySession::DIMENSION_TRANSITION_SETTLE_UPDATES. Completion needs this many matching polls.
-constexpr int kSettleUpdates = 2;
+using ports::SnapshotPrepareResult;
+using namespace std::chrono_literals;
+
+constexpr auto kStart = std::chrono::steady_clock::time_point{100s};
 
 std::string encodeChangeDimension(int32_t dimensionId) {
     format::ByteBuffer buf;
@@ -32,7 +34,9 @@ format::PlaybackSnapshotContext snapshotInDimension(int32_t dimensionId) {
     ctx.dimensionId = dimensionId;
     ctx.x           = 1.0f;
     ctx.y           = 64.0f;
-    ctx.z           = 1.0f;
+    ctx.z           = -7.5f;
+    ctx.yaw         = 90.0f;
+    ctx.pitch       = -15.0f;
     return ctx;
 }
 
@@ -43,14 +47,18 @@ struct JoinedBackend {
     GameRuntimeReplayBackend backend;
 
     JoinedBackend() : host(), scopedHost(host), runtime(), backend(runtime) {
-        host.gameVersion         = "1.26.60";
-        runtime.caps.worldLaunch = true;
-        runtime.inWorld          = true;
-        runtime.localDimensionId = 0;
+        host.gameVersion          = "1.26.60";
+        runtime.caps.worldLaunch  = true;
+        runtime.caps.packetReplay = true;
+        runtime.inWorld           = true;
         ReplayWorldSpec spec;
         spec.levelName = "dimension";
         std::string err;
         EXPECT_TRUE(backend.enterReplayWorld(spec, &err));
+        EXPECT_TRUE(backend.worldState().joined);
+        // Joining an existing world skips the launcher's isolation setup.
+        runtime.setReplayIsolation(true, true, true);
+        backend.setDimensionPollTime(kStart);
     }
 
     void poll() { backend.tickWorldLifecycle(0.05f); }
@@ -74,7 +82,9 @@ TEST(GameRuntimeReplayBackendDimensionTest, DimensionChangeMarksPending) {
     EXPECT_EQ(*harness.backend.dimensionTracker().pendingDimensionId(), 1);
     EXPECT_EQ(harness.backend.dimensionTracker().generation(), 1u);
     EXPECT_EQ(harness.backend.dimensionTracker().settledUpdates(), 0);
-    // beginDimensionChange records the target and injects nothing of its own.
+    ASSERT_EQ(harness.runtime.teleportRequests.size(), 1u);
+    EXPECT_EQ(harness.runtime.teleportRequests.front().targetDimensionId, 1);
+    EXPECT_FALSE(harness.runtime.suppressServerSubTick);
     EXPECT_TRUE(harness.runtime.injectedPackets.empty());
 }
 
@@ -85,39 +95,67 @@ TEST(GameRuntimeReplayBackendDimensionTest, ChangeDimensionPacketMarksPendingWit
     EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
     ASSERT_TRUE(harness.backend.dimensionTracker().pendingDimensionId().has_value());
     EXPECT_EQ(*harness.backend.dimensionTracker().pendingDimensionId(), 2);
-    // The streamer refuses ChangeDimension, so the runtime is not teleported by an injected copy.
+    ASSERT_EQ(harness.runtime.teleportRequests.size(), 1u);
+    EXPECT_EQ(harness.runtime.teleportRequests.front().targetDimensionId, 2);
+    harness.poll();
     EXPECT_TRUE(harness.runtime.injectedPackets.empty());
 }
 
-TEST(GameRuntimeReplayBackendDimensionTest, StaysPendingWhileScreenVisibleOrIdDiffers) {
+TEST(GameRuntimeReplayBackendDimensionTest, ChangeDimensionUsesPacketPositionAndGatesOrdinaryPackets) {
     JoinedBackend harness;
-    harness.runtime.localDimensionId                 = 0;
-    harness.runtime.dimensionTransitionScreenVisible = true;
+    format::ByteBuffer packet;
+    packet.writeVarInt(2);
+    packet.writeFloat(-12.5f);
+    packet.writeFloat(72.0f);
+    packet.writeFloat(8.25f);
+    harness.backend.applyGamePacket(protocol::PacketIds::ChangeDimension, packet.view());
+    ASSERT_EQ(harness.runtime.teleportRequests.size(), 1u);
+    auto const& request = harness.runtime.teleportRequests.front();
+    EXPECT_EQ(request.targetDimensionId, 2);
+    ASSERT_TRUE(request.targetPose.has_value());
+    EXPECT_EQ(request.targetPose->x, -12.5f);
+    EXPECT_EQ(request.targetPose->y, 72.0f);
+    EXPECT_EQ(request.targetPose->z, 8.25f);
+
+    harness.backend.applyGamePacket(protocol::PacketIds::UpdateBlock, "pending");
+    harness.poll();
+    EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
+    EXPECT_TRUE(harness.runtime.injectedPackets.empty());
+    harness.runtime.dimensionSnapshot.localDimensionId = 2;
+    harness.poll();
+    EXPECT_TRUE(harness.runtime.injectedPackets.empty());
+    harness.poll();
+    EXPECT_FALSE(harness.backend.worldState().dimensionTransitionPending);
+    EXPECT_TRUE(harness.runtime.injectedPackets.empty());
+    harness.backend.applyGamePacket(protocol::PacketIds::UpdateBlock, "resumed");
+    harness.poll();
+    ASSERT_EQ(harness.runtime.injectedPackets.size(), 1u);
+    EXPECT_EQ(harness.runtime.injectedPackets.front().second, "resumed");
+}
+
+TEST(GameRuntimeReplayBackendDimensionTest, MismatchOrUnavailableClientInterruptsSettling) {
+    JoinedBackend harness;
+    auto& snapshot = harness.runtime.dimensionSnapshot;
     harness.backend.beginDimensionChange(1);
-
-    harness.poll();
-    EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
-    EXPECT_EQ(harness.backend.dimensionTracker().settledUpdates(), 0);
-
-    harness.runtime.dimensionTransitionScreenVisible = false;
-    harness.runtime.localDimensionId                 = 0;
     harness.poll();
     harness.poll();
     EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
     EXPECT_EQ(harness.backend.dimensionTracker().settledUpdates(), 0);
 
-    harness.runtime.localDimensionId                 = 1;
-    harness.runtime.dimensionTransitionScreenVisible = true;
+    snapshot.localDimensionId = 1;
+    harness.poll();
+    EXPECT_EQ(harness.backend.dimensionTracker().settledUpdates(), 1);
+    snapshot.clientAvailable = false;
     harness.poll();
     EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
     EXPECT_EQ(harness.backend.dimensionTracker().settledUpdates(), 0);
 }
 
-TEST(GameRuntimeReplayBackendDimensionTest, CompletesAfterSettleCountWhenIdMatchesAndScreenHidden) {
+TEST(GameRuntimeReplayBackendDimensionTest, CompletesAfterTwoMatchingPollsEvenWithLoadingScreen) {
     JoinedBackend harness;
-    harness.runtime.localDimensionId                 = 1;
-    harness.runtime.dimensionTransitionScreenVisible = false;
     harness.backend.beginDimensionChange(1);
+    harness.runtime.dimensionSnapshot.localDimensionId     = 1;
+    harness.runtime.dimensionSnapshot.loadingScreenVisible = true;
 
     harness.poll();
     EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
@@ -128,15 +166,15 @@ TEST(GameRuntimeReplayBackendDimensionTest, CompletesAfterSettleCountWhenIdMatch
     EXPECT_EQ(harness.backend.dimensionTracker().settledUpdates(), 0);
     EXPECT_EQ(harness.backend.dimensionTracker().completedGeneration(), 1u);
     EXPECT_FALSE(harness.backend.dimensionTracker().pendingDimensionId().has_value());
-    EXPECT_GE(kSettleUpdates, 2);
+    EXPECT_TRUE(harness.runtime.suppressServerSubTick);
 }
 
 TEST(GameRuntimeReplayBackendDimensionTest, UnknownDimensionDoesNotComplete) {
     JoinedBackend harness;
-    harness.runtime.localDimensionId = -1;
+    harness.runtime.dimensionSnapshot.localDimensionId = -1;
     harness.backend.beginDimensionChange(1);
 
-    for (int i = 0; i < kSettleUpdates + 2; ++i) {
+    for (int i = 0; i < 4; ++i) {
         harness.poll();
     }
     EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
@@ -153,32 +191,41 @@ TEST(GameRuntimeReplayBackendDimensionTest, UnknownDimensionDoesNotComplete) {
 
 TEST(GameRuntimeReplayBackendDimensionTest, UnknownDimensionTimesOutInsteadOfHanging) {
     JoinedBackend harness;
-    harness.runtime.localDimensionId = -1;
-    auto const started               = std::chrono::steady_clock::time_point{std::chrono::seconds{100}};
-    harness.backend.setDimensionPollTime(started);
+    harness.runtime.dimensionSnapshot.localDimensionId = -1;
     harness.backend.beginDimensionChange(1);
+    harness.backend.setDimensionPollTime(kStart + 30s - 1ms);
+    harness.poll();
     EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
+    EXPECT_FALSE(harness.backend.dimensionTransitionFailed());
+    EXPECT_FALSE(harness.runtime.suppressServerSubTick);
 
-    // ReplaySession::DIMENSION_TRANSITION_TIMEOUT is 30s. One millisecond past it must drop pending.
-    harness.backend.setDimensionPollTime(started + std::chrono::seconds{30} + std::chrono::milliseconds{1});
+    harness.backend.setDimensionPollTime(kStart + 30s);
     harness.poll();
     EXPECT_FALSE(harness.backend.worldState().dimensionTransitionPending);
     EXPECT_FALSE(harness.backend.dimensionTracker().isPending());
     EXPECT_EQ(harness.backend.dimensionTracker().completedGeneration(), 0u);
+    EXPECT_TRUE(harness.backend.dimensionTransitionFailed());
+    EXPECT_TRUE(harness.runtime.suppressServerSubTick);
 }
 
 TEST(GameRuntimeReplayBackendDimensionTest, NewChangeWhilePendingRestartsGeneration) {
     JoinedBackend harness;
-    harness.runtime.localDimensionId = 0;
     harness.backend.beginDimensionChange(1);
     EXPECT_EQ(harness.backend.dimensionTracker().generation(), 1u);
+    ASSERT_EQ(harness.runtime.teleportRequests.size(), 1u);
+    auto const previous = harness.runtime.teleportRequests.front().cancellation;
+    EXPECT_FALSE(previous.isCancelled());
 
-    harness.runtime.localDimensionId = 1;
+    harness.runtime.dimensionSnapshot.localDimensionId = 1;
     harness.poll();
     EXPECT_EQ(harness.backend.dimensionTracker().settledUpdates(), 1);
 
     // supersede() burns one generation, then beginTransition allocates the next (1 -> 3).
     harness.backend.beginDimensionChange(2);
+    EXPECT_TRUE(previous.isCancelled());
+    ASSERT_EQ(harness.runtime.teleportRequests.size(), 2u);
+    EXPECT_FALSE(harness.runtime.teleportRequests.back().cancellation.isCancelled());
+    EXPECT_EQ(harness.runtime.teleportRequests.back().targetDimensionId, 2);
     EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
     EXPECT_EQ(harness.backend.dimensionTracker().generation(), 3u);
     EXPECT_EQ(harness.backend.dimensionTracker().settledUpdates(), 0);
@@ -189,93 +236,83 @@ TEST(GameRuntimeReplayBackendDimensionTest, NewChangeWhilePendingRestartsGenerat
     EXPECT_EQ(request->generation, 3u);
 }
 
-TEST(GameRuntimeReplayBackendDimensionTest, SnapshotDimensionChoosesRecordedTarget) {
+TEST(GameRuntimeReplayBackendDimensionTest, SameDimensionSnapshotIsReadyWithoutTeleport) {
     JoinedBackend harness;
-    harness.runtime.localDimensionId = 0;
-    harness.backend.beginSnapshot(0, snapshotInDimension(0));
-    // ReplaySessionWorld.cpp:540 compares the snapshot with the live player dimension. The backend starts at
-    // -1, so the first snapshot is a change; the matching second snapshot is not.
-    EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
-    harness.poll();
-    harness.poll();
+    EXPECT_EQ(harness.backend.prepareSnapshot(0, snapshotInDimension(0)), SnapshotPrepareResult::Ready);
     EXPECT_FALSE(harness.backend.worldState().dimensionTransitionPending);
-
-    harness.backend.beginSnapshot(1, snapshotInDimension(1));
-    EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
-    ASSERT_TRUE(harness.backend.dimensionTracker().pendingDimensionId().has_value());
-    EXPECT_EQ(*harness.backend.dimensionTracker().pendingDimensionId(), 1);
+    EXPECT_TRUE(harness.runtime.teleportRequests.empty());
+    EXPECT_TRUE(harness.runtime.suppressServerSubTick);
 }
 
-TEST(GameRuntimeReplayBackendDimensionTest, UnreadableDimensionAcceptsRecordedIdPastTimeout) {
+TEST(GameRuntimeReplayBackendDimensionTest, CrossDimensionSnapshotDefersWithRecordedPose) {
     JoinedBackend harness;
-    harness.runtime.dimensionReadsSupported = false;
-    harness.runtime.localDimensionId        = -1;
-
-    auto const started = std::chrono::steady_clock::time_point{std::chrono::seconds{100}};
-    harness.backend.setDimensionPollTime(started);
-    harness.backend.beginDimensionChange(1);
-
-    EXPECT_FALSE(harness.backend.worldState().dimensionTransitionPending);
-    EXPECT_FALSE(harness.backend.dimensionTracker().isPending());
-    EXPECT_FALSE(harness.backend.dimensionTransitionFailed());
-
-    harness.backend.setDimensionPollTime(started + std::chrono::seconds{31});
+    auto const ctx = snapshotInDimension(1);
+    EXPECT_EQ(harness.backend.prepareSnapshot(1, ctx), SnapshotPrepareResult::Deferred);
+    EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
+    EXPECT_FALSE(harness.runtime.suppressServerSubTick);
+    ASSERT_EQ(harness.runtime.teleportRequests.size(), 1u);
+    auto const& request = harness.runtime.teleportRequests.front();
+    EXPECT_EQ(request.targetDimensionId, ctx.dimensionId);
+    ASSERT_TRUE(request.targetPose.has_value());
+    EXPECT_TRUE(request.targetPose->valid);
+    EXPECT_EQ(request.targetPose->x, ctx.x);
+    EXPECT_EQ(request.targetPose->y, ctx.y);
+    EXPECT_EQ(request.targetPose->z, ctx.z);
+    EXPECT_EQ(request.targetPose->yaw, ctx.yaw);
+    EXPECT_EQ(request.targetPose->pitch, ctx.pitch);
+    harness.runtime.dimensionSnapshot.localDimensionId = 1;
     harness.poll();
-
-    EXPECT_FALSE(harness.backend.dimensionTracker().isPending());
-    EXPECT_FALSE(harness.backend.worldState().dimensionTransitionPending);
-    EXPECT_FALSE(harness.backend.dimensionTransitionFailed());
-    EXPECT_EQ(harness.backend.dimensionTracker().generation(), 0u);
-
-    // The recorded id was accepted, so the same dimension still does not engage the tracker.
-    harness.backend.beginDimensionChange(1);
-    EXPECT_FALSE(harness.backend.dimensionTracker().isPending());
-    EXPECT_FALSE(harness.backend.dimensionTransitionFailed());
+    harness.poll();
+    EXPECT_EQ(harness.backend.prepareSnapshot(1, ctx), SnapshotPrepareResult::Ready);
+    EXPECT_EQ(harness.runtime.teleportRequests.size(), 1u);
+    EXPECT_TRUE(harness.runtime.suppressServerSubTick);
 }
 
-TEST(GameRuntimeReplayBackendDimensionTest, UnsupportedRuntimeNeverPendsAndKeepsCapability) {
+TEST(GameRuntimeReplayBackendDimensionTest, ImmediateTeleportFailureFailsSnapshotAndRestoresIsolation) {
     JoinedBackend harness;
-    harness.runtime.dimensionReadsSupported = false;
-    harness.runtime.localDimensionId        = -1;
-
-    EXPECT_TRUE(harness.backend.capabilities().supportsDimensionChange);
-
-    harness.backend.beginDimensionChange(1);
-    harness.backend.applyGamePacket(protocol::PacketIds::ChangeDimension, encodeChangeDimension(2));
-    harness.backend.beginSnapshot(0, snapshotInDimension(3));
-    harness.poll();
-
+    harness.runtime.teleportResult = ports::DimensionTeleportStatus::Failed;
+    EXPECT_EQ(harness.backend.prepareSnapshot(0, snapshotInDimension(1)), SnapshotPrepareResult::Failed);
+    EXPECT_EQ(harness.runtime.teleportRequests.size(), 1u);
     EXPECT_FALSE(harness.backend.worldState().dimensionTransitionPending);
-    EXPECT_FALSE(harness.backend.dimensionTracker().isPending());
-    EXPECT_EQ(harness.backend.dimensionTracker().generation(), 0u);
-    EXPECT_TRUE(harness.runtime.injectedPackets.empty());
+    EXPECT_TRUE(harness.backend.dimensionTransitionFailed());
+    EXPECT_TRUE(harness.runtime.suppressServerSubTick);
 }
 
-TEST(GameRuntimeReplayBackendDimensionTest, TimeoutThenSameDimensionDoesNotRePend) {
+TEST(GameRuntimeReplayBackendDimensionTest, DelayedTeleportFailureRestoresIsolationOnPoll) {
     JoinedBackend harness;
-    harness.runtime.localDimensionId = -1;
-    auto const started               = std::chrono::steady_clock::time_point{std::chrono::seconds{100}};
-    harness.backend.setDimensionPollTime(started);
-    harness.backend.beginSnapshot(0, snapshotInDimension(1));
-    EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
-    auto const generation = harness.backend.dimensionTracker().generation();
-
-    harness.backend.setDimensionPollTime(started + std::chrono::seconds{30} + std::chrono::milliseconds{1});
+    harness.runtime.autoCompleteTeleport = false;
+    harness.backend.beginDimensionChange(1);
+    ASSERT_EQ(harness.runtime.teleportRequests.size(), 1u);
+    EXPECT_FALSE(harness.runtime.suppressServerSubTick);
+    harness.runtime.completeTeleport(0, ports::DimensionTeleportStatus::Failed);
     harness.poll();
     EXPECT_FALSE(harness.backend.worldState().dimensionTransitionPending);
-    EXPECT_EQ(harness.backend.dimensionTracker().completedGeneration(), 0u);
+    EXPECT_TRUE(harness.backend.dimensionTransitionFailed());
+    EXPECT_TRUE(harness.runtime.suppressServerSubTick);
+}
 
-    // The timeout accepted the target, so the next same-dimension snapshot is not a new transition.
-    harness.backend.beginSnapshot(1, snapshotInDimension(1));
+TEST(GameRuntimeReplayBackendDimensionTest, AckFallbackAtOneSecondAllowsTwoStablePolls) {
+    JoinedBackend harness;
     harness.backend.beginDimensionChange(1);
-    EXPECT_FALSE(harness.backend.worldState().dimensionTransitionPending);
-    EXPECT_EQ(harness.backend.dimensionTracker().generation(), generation);
+    harness.runtime.dimensionSnapshot.localDimensionId = 1;
+    harness.runtime.dimensionSnapshot.waitingForAck    = true;
+    harness.backend.setDimensionPollTime(kStart + 999ms);
+    harness.poll();
+    EXPECT_EQ(harness.runtime.ackCalls, 0);
+    EXPECT_EQ(harness.backend.dimensionTracker().settledUpdates(), 0);
 
-    // A different dimension still starts a transition.
-    harness.backend.beginSnapshot(2, snapshotInDimension(2));
+    harness.backend.setDimensionPollTime(kStart + 1s);
+    harness.poll();
+    EXPECT_EQ(harness.runtime.ackCalls, 1);
+    EXPECT_EQ(harness.backend.dimensionTracker().settledUpdates(), 1);
     EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
-    ASSERT_TRUE(harness.backend.dimensionTracker().pendingDimensionId().has_value());
-    EXPECT_EQ(*harness.backend.dimensionTracker().pendingDimensionId(), 2);
+    EXPECT_FALSE(harness.runtime.suppressServerSubTick);
+
+    harness.poll();
+    EXPECT_EQ(harness.runtime.ackCalls, 1);
+    EXPECT_FALSE(harness.backend.worldState().dimensionTransitionPending);
+    EXPECT_FALSE(harness.backend.dimensionTransitionFailed());
+    EXPECT_TRUE(harness.runtime.suppressServerSubTick);
 }
 
 TEST(GameRuntimeReplayBackendDimensionTest, SameTargetWhilePendingDoesNotRestart) {
@@ -284,6 +321,9 @@ TEST(GameRuntimeReplayBackendDimensionTest, SameTargetWhilePendingDoesNotRestart
     auto const generation = harness.backend.dimensionTracker().generation();
 
     harness.backend.beginDimensionChange(1);
+    EXPECT_EQ(harness.backend.prepareSnapshot(0, snapshotInDimension(1)), SnapshotPrepareResult::Deferred);
+    ASSERT_EQ(harness.runtime.teleportRequests.size(), 1u);
+    EXPECT_FALSE(harness.runtime.teleportRequests.front().cancellation.isCancelled());
     EXPECT_TRUE(harness.backend.worldState().dimensionTransitionPending);
     EXPECT_EQ(harness.backend.dimensionTracker().generation(), generation);
 }

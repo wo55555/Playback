@@ -713,6 +713,25 @@ WindowsNativePacketCodec::parseUpdateEquipHeader(std::string_view payload) const
     }
 }
 
+std::optional<ports::ChangeDimensionTarget>
+WindowsNativePacketCodec::parseChangeDimension(std::string_view payload) const noexcept {
+    try {
+        auto packet = readPacket<ChangeDimensionPacket>(MinecraftPacketIds::ChangeDimension, payload);
+        if (!packet) return std::nullopt;
+        auto const& pos    = *packet->mPos;
+        bool const  finite = std::isfinite(pos.x) && std::isfinite(pos.y) && std::isfinite(pos.z);
+        return ports::ChangeDimensionTarget{
+            game::compat::dimensionIdValue(*packet->mDimensionId),
+            finite ? pos.x : 0.0f,
+            finite ? pos.y : 0.0f,
+            finite ? pos.z : 0.0f,
+            finite
+        };
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 } // namespace playback::platform::windows
 
 #endif

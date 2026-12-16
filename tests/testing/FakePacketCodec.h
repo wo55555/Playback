@@ -68,6 +68,8 @@ public:
     parseUpdateTradeHeader(std::string_view payload) const noexcept override;
     [[nodiscard]] std::optional<ports::UpdateEquipHeader>
     parseUpdateEquipHeader(std::string_view payload) const noexcept override;
+    [[nodiscard]] std::optional<ports::ChangeDimensionTarget>
+    parseChangeDimension(std::string_view payload) const noexcept override;
 };
 
 } // namespace playback::testing
