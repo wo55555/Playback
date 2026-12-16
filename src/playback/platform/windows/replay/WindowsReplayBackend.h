@@ -4,7 +4,7 @@
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
-#include "playback/core/replay/ReplayDimensionState.h"
+#include "playback/core/replay/ReplayDimensionCoordinator.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayScoreboardTracker.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
@@ -341,6 +341,17 @@ public:
     }
 
 private:
+    class DimensionRuntimeAdapter final : public ports::IDimensionRuntime {
+    public:
+        explicit DimensionRuntimeAdapter(WindowsReplayBackend& owner);
+        void requestDimensionTeleport(ports::DimensionTeleportRequest request, Completion completion) override;
+        [[nodiscard]] ports::DimensionTransitionSnapshot readDimensionTransitionSnapshot() const noexcept override;
+        [[nodiscard]] bool                               sendDimensionChangeAck() override;
+
+    private:
+        WindowsReplayBackend& mOwner;
+    };
+
     // =========================================================================
     // Constants & internal data types
     // =========================================================================
@@ -350,10 +361,7 @@ private:
     static constexpr size_t MAX_SUB_CHUNK_ENTRIES_PER_PACKET    = 1536;
     static constexpr size_t SNAPSHOT_GAME_PACKETS_PER_TICK      = 16;
     static constexpr int    CHUNK_INJECTION_STALL_TIMEOUT_TICKS = 20 * 30;
-    static constexpr int    DIMENSION_TRANSITION_SETTLE_UPDATES = 2;
     static constexpr int    REPLAY_WORLD_DELETE_TIMEOUT_TICKS   = 20 * 30;
-    static constexpr auto   DIMENSION_ACK_FALLBACK_DELAY        = std::chrono::seconds{1};
-    static constexpr auto   DIMENSION_TRANSITION_TIMEOUT        = std::chrono::seconds{30};
     static constexpr size_t MaxSkippedCustomPacketWarnings      = 8;
 
     enum class CleanupState : uint8_t { None, WaitingForExit, ReadyToDelete, DeleteIssued };
@@ -736,7 +744,9 @@ private:
     LegacyClientNetworkHandler*                                mNetworkHandler{nullptr};
     std::string                                                mReplayLevelId;
     std::atomic<std::shared_ptr<ReplayDimensionProfile const>> mReplayDimensionProfile;
-    core::replay::ReplayDimensionTransitionTracker             mDimensionTransition;
+    DimensionRuntimeAdapter                                    mDimensionRuntime{*this};
+    core::replay::ReplayDimensionCoordinator                   mDimensionCoordinator{mDimensionRuntime};
+    core::replay::ReplayDimensionTransitionTracker&            mDimensionTransition{mDimensionCoordinator.tracker()};
     std::atomic<CleanupState>                                  mCleanupState{CleanupState::None};
     int                                                        mCleanupWaitTicks{0};
     bool                                                       mOrphanReplayWorldsScanned{false};

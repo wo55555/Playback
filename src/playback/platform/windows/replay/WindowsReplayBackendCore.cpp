@@ -650,7 +650,7 @@ void WindowsReplayBackend::clearReplayData() {
     mWaitingForScreenClose.store(false, std::memory_order_release);
     visuals::setReplayWorldEnvActive(false);
     clearEntityVisibility();
-    mDimensionTransition.reset();
+    mDimensionCoordinator.reset();
     mChunkInjectionTicks     = 0;
     mChunkInjectionIdleTicks = 0;
     mPendingLevelChunkCursor = 0;
