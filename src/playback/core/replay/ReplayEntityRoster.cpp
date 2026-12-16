@@ -82,7 +82,10 @@ void ReplayEntityRoster::handleStartGame(std::string_view payload, bool isLocalP
 }
 
 void ReplayEntityRoster::handlePlayerList(std::string_view payload) {
-    auto entries = ports::packetCodec().parsePlayerListEntries(payload);
+    std::vector<ports::PlayerListEntrySummary> entries;
+    if (!ports::packetCodec().parsePlayerListEntries(payload, entries)) {
+        return;
+    }
     for (auto& summary : entries) {
         if (!protocol::isNonZeroUuid(summary.uuid)) {
             continue;

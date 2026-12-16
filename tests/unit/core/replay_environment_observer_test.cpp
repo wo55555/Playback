@@ -62,9 +62,11 @@ public:
     [[nodiscard]] std::string encodeMinimalAddPlayer(ports::MinimalAddPlayerSpec const& spec) const override {
         return inner.encodeMinimalAddPlayer(spec);
     }
-    [[nodiscard]] std::vector<ports::PlayerListEntrySummary>
-    parsePlayerListEntries(std::string_view payload) const noexcept override {
-        return inner.parsePlayerListEntries(payload);
+    [[nodiscard]] bool parsePlayerListEntries(
+        std::string_view                            payload,
+        std::vector<ports::PlayerListEntrySummary>& out
+    ) const noexcept override {
+        return inner.parsePlayerListEntries(payload, out);
     }
     [[nodiscard]] ports::LocalPlayerRemapResult remapLocalPlayerPacket(
         uint16_t                           packetId,
@@ -74,14 +76,14 @@ public:
     ) const override {
         return inner.remapLocalPlayerPacket(packetId, payload, spec, serializationMode);
     }
-    [[nodiscard]] std::optional<std::string> setPlayerSkinTrusted(
+    [[nodiscard]] ports::PacketTransformResult setPlayerSkinTrusted(
         std::string_view        payload,
         bool                    trusted,
         std::optional<uint32_t> serializationMode = std::nullopt
     ) const override {
         return inner.setPlayerSkinTrusted(payload, trusted, serializationMode);
     }
-    [[nodiscard]] std::optional<std::string> setPlayerListSkinsTrusted(
+    [[nodiscard]] ports::PacketTransformResult setPlayerListSkinsTrusted(
         std::string_view        payload,
         bool                    trusted,
         std::optional<uint32_t> serializationMode = std::nullopt
@@ -93,6 +95,22 @@ public:
     }
     [[nodiscard]] std::string encodeMoveAbsoluteActor(ports::MoveAbsoluteActorSpec const& spec) const override {
         return inner.encodeMoveAbsoluteActor(spec);
+    }
+    [[nodiscard]] std::optional<ports::LevelChunkHeader>
+    parseLevelChunkHeader(std::string_view payload) const noexcept override {
+        return inner.parseLevelChunkHeader(payload);
+    }
+    [[nodiscard]] bool parseSubChunkPacket(std::string_view payload, ports::DecodedSubChunkPacket& out) const override {
+        return inner.parseSubChunkPacket(payload, out);
+    }
+    [[nodiscard]] std::string encodeSubChunkPacket(
+        int32_t                                   dimension,
+        int32_t                                   centerX,
+        int32_t                                   centerY,
+        int32_t                                   centerZ,
+        std::span<ports::SubChunkEntryData const> entries
+    ) const override {
+        return inner.encodeSubChunkPacket(dimension, centerX, centerY, centerZ, entries);
     }
     [[nodiscard]] bool
     parseSubChunkPacketEntries(std::string_view payload, std::vector<ports::SubChunkEntryData>& out) const override {

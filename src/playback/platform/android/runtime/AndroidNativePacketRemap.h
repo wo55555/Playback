@@ -25,6 +25,10 @@ using McFreeFn = void (*)(void*) noexcept;
     ports::LocalPlayerRemapSpec const& spec,
     McFreeFn                           freeFn
 ) noexcept;
+[[nodiscard]] ports::PacketTransformStatus
+setPlayerSkinTrustedInPlaceStatus(uint8_t* packetBase, AndroidPacketAnchors const& anchors, bool trusted) noexcept;
+[[nodiscard]] ports::PacketTransformStatus
+setPlayerListSkinsTrustedInPlaceStatus(uint8_t* packetBase, AndroidPacketAnchors const& anchors, bool trusted) noexcept;
 [[nodiscard]] bool
 setPlayerSkinTrustedInPlace(uint8_t* packetBase, AndroidPacketAnchors const& anchors, bool trusted) noexcept;
 [[nodiscard]] bool

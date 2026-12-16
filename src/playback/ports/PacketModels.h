@@ -82,8 +82,11 @@ struct LocalPlayerRemapSpec {
 };
 
 enum class LocalPlayerRemapStatus : uint8_t {
+    NotApplicable,
+    SourceUnresolved,
     NotMatched,
     Remapped,
+    Unsupported,
     Failed,
 };
 
@@ -92,7 +95,31 @@ struct LocalPlayerRemapResult {
     std::string            payload;
 
     [[nodiscard]] bool remapped() const noexcept { return status == LocalPlayerRemapStatus::Remapped; }
-    [[nodiscard]] bool failed() const noexcept { return status == LocalPlayerRemapStatus::Failed; }
+    [[nodiscard]] bool notApplicable() const noexcept { return status == LocalPlayerRemapStatus::NotApplicable; }
+    [[nodiscard]] bool sourceUnresolved() const noexcept { return status == LocalPlayerRemapStatus::SourceUnresolved; }
+    [[nodiscard]] bool unsupported() const noexcept { return status == LocalPlayerRemapStatus::Unsupported; }
+    [[nodiscard]] bool failed() const noexcept {
+        return status == LocalPlayerRemapStatus::Failed || status == LocalPlayerRemapStatus::Unsupported;
+    }
+};
+
+enum class PacketTransformStatus : uint8_t {
+    Unchanged,
+    Changed,
+    Invalid,
+    Unsupported,
+};
+
+struct PacketTransformResult {
+    PacketTransformStatus status{PacketTransformStatus::Unchanged};
+    std::string           payload;
+
+    [[nodiscard]] bool changed() const noexcept { return status == PacketTransformStatus::Changed; }
+    [[nodiscard]] bool unchanged() const noexcept { return status == PacketTransformStatus::Unchanged; }
+    [[nodiscard]] bool unsupported() const noexcept { return status == PacketTransformStatus::Unsupported; }
+    [[nodiscard]] bool failed() const noexcept {
+        return status == PacketTransformStatus::Invalid || status == PacketTransformStatus::Unsupported;
+    }
 };
 
 struct MovePlayerSpec {
@@ -118,6 +145,17 @@ struct MoveAbsoluteActorSpec {
     float    headYaw{0.0f};
     bool     onGround{false};
     bool     teleport{true};
+};
+
+inline constexpr uint8_t kSubChunkResultSuccess       = 1;
+inline constexpr uint8_t kSubChunkResultSuccessAllAir = 6;
+
+struct LevelChunkHeader {
+    int32_t dimension{0};
+    int32_t chunkX{0};
+    int32_t chunkZ{0};
+    bool    cacheEnabled{false};
+    bool    requestMode{false};
 };
 
 struct SubChunkCoord {
@@ -165,6 +203,15 @@ struct SubChunkEntryData {
     uint8_t                                renderHeightMapType{0};
     std::optional<std::array<int8_t, 256>> renderHeightMapData;
     std::optional<uint64_t>                blobId;
+};
+
+struct DecodedSubChunkPacket {
+    int32_t                        dimension{0};
+    int32_t                        centerX{0};
+    int32_t                        centerY{0};
+    int32_t                        centerZ{0};
+    bool                           cacheEnabled{false};
+    std::vector<SubChunkEntryData> entries;
 };
 
 struct EncodedPersistentChunkPackets {

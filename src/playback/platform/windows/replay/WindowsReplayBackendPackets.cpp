@@ -797,7 +797,9 @@ bool WindowsReplayBackend::applyGamePacketInternal(
     std::string_view const     packetPayload = observed.rewritten ? std::string_view{*observed.rewritten} : payload;
     std::optional<std::string> trustedSkin;
     if (packetId == MinecraftPacketIds::PlayerSkin) {
-        trustedSkin = ports::packetCodec().setPlayerSkinTrusted(packetPayload, true);
+        if (auto adapted = ports::packetCodec().setPlayerSkinTrusted(packetPayload, true); adapted.changed()) {
+            trustedSkin = std::move(adapted.payload);
+        }
     }
     ReadOnlyBinaryStream stream(trustedSkin ? std::string_view{*trustedSkin} : packetPayload, false);
     if (isCrossVersionMode()) {

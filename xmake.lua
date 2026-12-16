@@ -395,6 +395,7 @@ local playback_core_files = {
     "src/playback/core/recording/ModDataRecorder.cpp",
     "src/playback/core/recording/PassiveWorldCache.cpp",
     "src/playback/core/recording/LocalPlayerRemap.cpp",
+    "src/playback/core/recording/TerrainPacketFilter.cpp",
     "src/playback/core/recording/RecordingEngine.cpp",
     "src/playback/core/recording/RecordingNaming.cpp",
     "src/playback/core/recording/ReplayArchiveExporter.cpp",

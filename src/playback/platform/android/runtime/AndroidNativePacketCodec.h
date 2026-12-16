@@ -15,20 +15,30 @@ public:
     parseStartGameEnvironment(std::string_view, ports::StartGameEnvironmentValues&) const noexcept override;
     [[nodiscard]] std::optional<ports::AddPlayerHeader> parseAddPlayerHeader(std::string_view) const noexcept override;
     [[nodiscard]] std::string encodeMinimalAddPlayer(ports::MinimalAddPlayerSpec const&) const override;
-    [[nodiscard]] std::vector<ports::PlayerListEntrySummary>
-                                                parsePlayerListEntries(std::string_view) const noexcept override;
+    [[nodiscard]] bool
+    parsePlayerListEntries(std::string_view, std::vector<ports::PlayerListEntrySummary>&) const noexcept override;
     [[nodiscard]] ports::LocalPlayerRemapResult remapLocalPlayerPacket(
         uint16_t,
         std::string_view,
         ports::LocalPlayerRemapSpec const&,
         std::optional<uint32_t> = std::nullopt
     ) const override;
-    [[nodiscard]] std::optional<std::string>
+    [[nodiscard]] ports::PacketTransformResult
     setPlayerSkinTrusted(std::string_view, bool, std::optional<uint32_t> = std::nullopt) const override;
-    [[nodiscard]] std::optional<std::string>
+    [[nodiscard]] ports::PacketTransformResult
     setPlayerListSkinsTrusted(std::string_view, bool, std::optional<uint32_t> = std::nullopt) const override;
     [[nodiscard]] std::string encodeMovePlayer(ports::MovePlayerSpec const&) const override;
     [[nodiscard]] std::string encodeMoveAbsoluteActor(ports::MoveAbsoluteActorSpec const&) const override;
+    [[nodiscard]] std::optional<ports::LevelChunkHeader>
+                              parseLevelChunkHeader(std::string_view) const noexcept override;
+    [[nodiscard]] bool        parseSubChunkPacket(std::string_view, ports::DecodedSubChunkPacket&) const override;
+    [[nodiscard]] std::string encodeSubChunkPacket(
+        int32_t                                   dimension,
+        int32_t                                   centerX,
+        int32_t                                   centerY,
+        int32_t                                   centerZ,
+        std::span<ports::SubChunkEntryData const> entries
+    ) const override;
     [[nodiscard]] bool
     parseSubChunkPacketEntries(std::string_view, std::vector<ports::SubChunkEntryData>&) const override;
     [[nodiscard]] std::optional<ports::DecodedSubChunkRequest>

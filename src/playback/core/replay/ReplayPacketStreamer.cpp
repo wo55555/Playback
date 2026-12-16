@@ -990,15 +990,18 @@ void ReplayPacketStreamer::finishRosterTicket(uint64_t ticket, bool accepted) {
 void ReplayPacketStreamer::observeRosterPacket(PacketEvent const& evt) {
     mEntityRoster.observePacket(evt.packetId, evt.payload, evt.isLocalPlayer);
     if (evt.packetId == protocol::PacketIds::PlayerList) {
-        for (auto const& entry : ports::packetCodec().parsePlayerListEntries(evt.payload)) {
-            if (!protocol::isNonZeroUuid(entry.uuid)) {
-                continue;
-            }
-            auto uuidStr = protocol::formatUuidString(entry.uuid);
-            if (entry.isRemove) {
-                mPlayerUuidChoices.erase(uuidStr);
-            } else {
-                mPlayerUuidChoices.insert_or_assign(std::move(uuidStr), entry.uniqueId);
+        std::vector<ports::PlayerListEntrySummary> entries;
+        if (ports::packetCodec().parsePlayerListEntries(evt.payload, entries)) {
+            for (auto const& entry : entries) {
+                if (!protocol::isNonZeroUuid(entry.uuid)) {
+                    continue;
+                }
+                auto uuidStr = protocol::formatUuidString(entry.uuid);
+                if (entry.isRemove) {
+                    mPlayerUuidChoices.erase(uuidStr);
+                } else {
+                    mPlayerUuidChoices.insert_or_assign(std::move(uuidStr), entry.uniqueId);
+                }
             }
         }
     } else if (evt.packetId == protocol::PacketIds::AddPlayer) {

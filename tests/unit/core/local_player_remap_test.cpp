@@ -189,10 +189,20 @@ std::string fixture(uint16_t id, bool mapped) {
     auto const& uuid = mapped ? kTargetG : kLocalUuid;
     ByteBuffer  buf;
     switch (id) {
+    case P::StartGame:
+        return buildStartGamePayload(uid, rid);
     case P::AddPlayer:
         return addPlayer(uid, rid, uuid, uid, mapped);
     case P::PlayerList:
         return mixedList(uid, uuid, mapped);
+    case P::UpdateTrade:
+        buf.writeByte(3u);
+        buf.writeByte(15u);
+        buf.writeVarInt(-1);
+        buf.writeVarInt(2);
+        buf.writeVarInt64(99);
+        buf.writeVarInt64(uid);
+        break;
     case P::PlayerSkin:
         return buildPlayerSkinPayload(uuid, false, "skin");
     case P::AddActor:
@@ -267,8 +277,20 @@ TEST(LocalPlayerRemapParityTest, EveryPacketMatchesOrReturnsNullWithoutReencodin
         auto const input = fixture(id, false);
         expectRemap(id, input, fixture(id, true));
         EXPECT_EQ(codec.remapLocalPlayerPacket(id, input, miss).status, ports::LocalPlayerRemapStatus::NotMatched);
-        EXPECT_EQ(codec.remapLocalPlayerPacket(id, input, {}).status, ports::LocalPlayerRemapStatus::NotMatched);
+        EXPECT_EQ(codec.remapLocalPlayerPacket(id, input, {}).status, ports::LocalPlayerRemapStatus::SourceUnresolved);
+        EXPECT_EQ(
+            codec.remapLocalPlayerPacket(id, input, kSpec, 1u).status,
+            ports::LocalPlayerRemapStatus::Unsupported
+        );
     }
+    EXPECT_EQ(
+        codec.remapLocalPlayerPacket(P::SetTime, "payload", kSpec).status,
+        ports::LocalPlayerRemapStatus::NotApplicable
+    );
+    EXPECT_EQ(
+        codec.remapLocalPlayerPacket(P::MovePlayer, "payload", kSpec).status,
+        ports::LocalPlayerRemapStatus::NotApplicable
+    );
 }
 
 TEST(LocalPlayerRemapParityTest, AddPlayerCouplesAnyBodyMatchButIsolatesLinks) {
@@ -325,6 +347,9 @@ TEST(LocalPlayerRemapIntegrationTest, RecordingFiltersAll31Packets) {
     EXPECT_FALSE(backend.filterObservedPacket(P::StartGame, start));
     ASSERT_TRUE(backend.filterObservedPacket(P::PlayerList, list));
     for (auto const& entry : kLocalPlayerRemapPackets) {
+        if (entry.packetId == P::StartGame) {
+            continue;
+        }
         auto input = fixture(entry.packetId, false);
         EXPECT_TRUE(backend.filterObservedPacket(entry.packetId, input));
         EXPECT_EQ(input, fixture(entry.packetId, true));
@@ -356,12 +381,15 @@ TEST(LocalPlayerRemapIntegrationTest, ReplayTrustsSkinBeforeInjectionAndPreserve
     EXPECT_EQ(runtime.injectedPackets[1].second, buildPlayerSkinPayload(kOtherUuid, true, "other"));
 }
 
-TEST(LocalPlayerRemapTableTest, ConstexprTableHas31StrictlyAscendingUniqueEntries) {
-    static_assert(kLocalPlayerRemapPackets.size() == 31);
+TEST(LocalPlayerRemapTableTest, ConstexprTableHas33StrictlyAscendingUniqueEntries) {
+    static_assert(kLocalPlayerRemapPackets.size() == 33);
+    static_assert(findLocalPlayerRemapDescriptor(protocol::PacketIds::StartGame) != nullptr);
     static_assert(findLocalPlayerRemapDescriptor(protocol::PacketIds::AddPlayer) != nullptr);
     static_assert(findLocalPlayerRemapDescriptor(protocol::PacketIds::PlayerList) != nullptr);
+    static_assert(findLocalPlayerRemapDescriptor(protocol::PacketIds::UpdateTrade) != nullptr);
     static_assert(findLocalPlayerRemapDescriptor(protocol::PacketIds::Emote) != nullptr);
-    static_assert(findLocalPlayerRemapDescriptor(protocol::PacketIds::StartGame) == nullptr);
+    static_assert(isLocalPlayerRemapPacket(protocol::PacketIds::StartGame));
+    static_assert(isLocalPlayerRemapPacket(protocol::PacketIds::UpdateTrade));
     static_assert(isLocalPlayerRemapPacket(protocol::PacketIds::PlayerSkin));
     static_assert(!isLocalPlayerRemapPacket(protocol::PacketIds::MovePlayer));
 
@@ -389,11 +417,10 @@ TEST(LocalPlayerRemapTableTest, ConstexprTableHas31StrictlyAscendingUniqueEntrie
     }
     EXPECT_EQ(privacyScrubCount, 3u);
 
-    constexpr std::array<uint16_t, 7> kNonTargetPackets{
+    constexpr std::array<uint16_t, 6> kNonTargetPackets{
         0u,
         protocol::PacketIds::Disconnect,
         protocol::PacketIds::SetTime,
-        protocol::PacketIds::StartGame,
         protocol::PacketIds::MovePlayer,
         protocol::PacketIds::FullChunkData,
         0xffffu,
@@ -438,9 +465,22 @@ TEST(LocalPlayerRemapHelpersTest, CanRemapRespectsMissingSourceAndIdentityMask) 
     fullSpec.sourceUuid      = kLocalUuid;
     for (auto const& entry : kLocalPlayerRemapPackets) {
         EXPECT_TRUE(canRemapLocalPlayerPacket(entry.packetId, fullSpec));
+        EXPECT_EQ(
+            classifyLocalPlayerRemapPrecondition(entry.packetId, emptySpec),
+            ports::LocalPlayerRemapStatus::SourceUnresolved
+        );
+        EXPECT_EQ(
+            classifyLocalPlayerRemapPrecondition(entry.packetId, fullSpec),
+            ports::LocalPlayerRemapStatus::NotMatched
+        );
     }
-    EXPECT_FALSE(canRemapLocalPlayerPacket(protocol::PacketIds::StartGame, fullSpec));
+    EXPECT_TRUE(canRemapLocalPlayerPacket(protocol::PacketIds::StartGame, fullSpec));
+    EXPECT_TRUE(canRemapLocalPlayerPacket(protocol::PacketIds::UpdateTrade, fullSpec));
     EXPECT_FALSE(canRemapLocalPlayerPacket(protocol::PacketIds::MovePlayer, fullSpec));
+    EXPECT_EQ(
+        classifyLocalPlayerRemapPrecondition(protocol::PacketIds::MovePlayer, fullSpec),
+        ports::LocalPlayerRemapStatus::NotApplicable
+    );
 }
 
 TEST(LocalPlayerRemapHelpersTest, RemapIdentityHelpersAndPrivacyScrubbing) {
@@ -561,7 +601,8 @@ TEST(LocalPlayerRemapIntegrationTest, LatePlayerListCompletesUuidAndEnablesLiveR
     // Late PlayerList completes G and is itself remapped.
     std::string plPayload = buildPlayerListAddPayload(kLocalUuid, 42, "Local", "pl_tail");
     EXPECT_TRUE(backend.filterObservedPacket(protocol::PacketIds::PlayerList, plPayload));
-    auto const plEntries = ports::packetCodec().parsePlayerListEntries(plPayload);
+    std::vector<ports::PlayerListEntrySummary> plEntries;
+    ASSERT_TRUE(ports::packetCodec().parsePlayerListEntries(plPayload, plEntries));
     ASSERT_EQ(plEntries.size(), 1u);
     EXPECT_TRUE(plEntries[0].uuid == protocol::kSyntheticRecordedPlayerUuid);
     EXPECT_EQ(plEntries[0].uniqueId, protocol::kRecordedPlayerUniqueId);
@@ -635,10 +676,13 @@ TEST(LocalPlayerRemapIntegrationTest, SetPlayerSkinTrustedRoundTrip) {
 
     std::string const untrusted = buildPlayerSkinPayload(kLocalUuid, false, "skin_tail");
     auto const        trusted   = codec.setPlayerSkinTrusted(untrusted, true);
-    ASSERT_TRUE(trusted.has_value());
-    EXPECT_EQ(*trusted, buildPlayerSkinPayload(kLocalUuid, true, "skin_tail"));
+    ASSERT_EQ(trusted.status, ports::PacketTransformStatus::Changed);
+    ASSERT_TRUE(trusted.changed());
+    EXPECT_EQ(trusted.payload, buildPlayerSkinPayload(kLocalUuid, true, "skin_tail"));
 
-    EXPECT_FALSE(codec.setPlayerSkinTrusted(*trusted, true).has_value());
+    auto const unchanged = codec.setPlayerSkinTrusted(trusted.payload, true);
+    EXPECT_EQ(unchanged.status, ports::PacketTransformStatus::Unchanged);
+    EXPECT_TRUE(unchanged.unchanged());
 }
 
 class PlayerListSkinTrustCodec final : public ports::IPacketCodec {
@@ -660,9 +704,11 @@ public:
     [[nodiscard]] std::string encodeMinimalAddPlayer(ports::MinimalAddPlayerSpec const& spec) const override {
         return mInner.encodeMinimalAddPlayer(spec);
     }
-    [[nodiscard]] std::vector<ports::PlayerListEntrySummary>
-    parsePlayerListEntries(std::string_view payload) const noexcept override {
-        return mInner.parsePlayerListEntries(payload);
+    [[nodiscard]] bool parsePlayerListEntries(
+        std::string_view                            payload,
+        std::vector<ports::PlayerListEntrySummary>& out
+    ) const noexcept override {
+        return mInner.parsePlayerListEntries(payload, out);
     }
     [[nodiscard]] ports::LocalPlayerRemapResult remapLocalPlayerPacket(
         uint16_t                           packetId,
@@ -672,32 +718,52 @@ public:
     ) const override {
         return mInner.remapLocalPlayerPacket(packetId, payload, spec, serializationMode);
     }
-    [[nodiscard]] std::optional<std::string> setPlayerSkinTrusted(
+    [[nodiscard]] ports::PacketTransformResult setPlayerSkinTrusted(
         std::string_view        payload,
         bool                    trusted,
         std::optional<uint32_t> serializationMode = std::nullopt
     ) const override {
         return mInner.setPlayerSkinTrusted(payload, trusted, serializationMode);
     }
-    [[nodiscard]] std::optional<std::string> setPlayerListSkinsTrusted(
+    [[nodiscard]] ports::PacketTransformResult setPlayerListSkinsTrusted(
         std::string_view        payload,
         bool                    trusted,
         std::optional<uint32_t> serializationMode = std::nullopt
     ) const override {
-        (void)serializationMode;
-        if (payload.empty()) return std::nullopt;
+        if (serializationMode.has_value() && *serializationMode != 0u) {
+            return {ports::PacketTransformStatus::Unsupported, {}};
+        }
+        if (payload.empty()) return {ports::PacketTransformStatus::Invalid, {}};
         char const desired = trusted ? '\x01' : '\x00';
-        if (payload.back() == desired) return std::nullopt;
-        if (payload.back() != '\x00' && payload.back() != '\x01') return std::nullopt;
+        if (payload.back() == desired) return {ports::PacketTransformStatus::Unchanged, {}};
+        if (payload.back() != '\x00' && payload.back() != '\x01') {
+            return {ports::PacketTransformStatus::Invalid, {}};
+        }
         std::string out(payload);
         out.back() = desired;
-        return out;
+        return {ports::PacketTransformStatus::Changed, std::move(out)};
     }
     [[nodiscard]] std::string encodeMovePlayer(ports::MovePlayerSpec const& spec) const override {
         return mInner.encodeMovePlayer(spec);
     }
     [[nodiscard]] std::string encodeMoveAbsoluteActor(ports::MoveAbsoluteActorSpec const& spec) const override {
         return mInner.encodeMoveAbsoluteActor(spec);
+    }
+    [[nodiscard]] std::optional<ports::LevelChunkHeader>
+    parseLevelChunkHeader(std::string_view payload) const noexcept override {
+        return mInner.parseLevelChunkHeader(payload);
+    }
+    [[nodiscard]] bool parseSubChunkPacket(std::string_view payload, ports::DecodedSubChunkPacket& out) const override {
+        return mInner.parseSubChunkPacket(payload, out);
+    }
+    [[nodiscard]] std::string encodeSubChunkPacket(
+        int32_t                                   dimension,
+        int32_t                                   centerX,
+        int32_t                                   centerY,
+        int32_t                                   centerZ,
+        std::span<ports::SubChunkEntryData const> entries
+    ) const override {
+        return mInner.encodeSubChunkPacket(dimension, centerX, centerY, centerZ, entries);
     }
     [[nodiscard]] bool
     parseSubChunkPacketEntries(std::string_view payload, std::vector<ports::SubChunkEntryData>& out) const override {
@@ -873,15 +939,16 @@ TEST(LocalPlayerRemapIntegrationTest, SetPlayerListSkinsTrustedRoundTrip) {
 
     std::string const untrusted = buildPlayerListAddPayload(kLocalUuid, 42, "Local", std::string_view("\x00", 1));
     auto const        trusted   = codec.setPlayerListSkinsTrusted(untrusted, true);
-    ASSERT_TRUE(trusted.has_value());
-    EXPECT_EQ(*trusted, buildPlayerListAddPayload(kLocalUuid, 42, "Local", std::string_view("\x01", 1)));
+    ASSERT_EQ(trusted.status, ports::PacketTransformStatus::Changed);
+    ASSERT_TRUE(trusted.changed());
+    EXPECT_EQ(trusted.payload, buildPlayerListAddPayload(kLocalUuid, 42, "Local", std::string_view("\x01", 1)));
 
-    EXPECT_FALSE(codec.setPlayerListSkinsTrusted(*trusted, true).has_value());
+    EXPECT_EQ(codec.setPlayerListSkinsTrusted(trusted.payload, true).status, ports::PacketTransformStatus::Unchanged);
 
-    auto const reverted = codec.setPlayerListSkinsTrusted(*trusted, false);
-    ASSERT_TRUE(reverted.has_value());
-    EXPECT_EQ(*reverted, untrusted);
-    EXPECT_FALSE(codec.setPlayerListSkinsTrusted(*reverted, false).has_value());
+    auto const reverted = codec.setPlayerListSkinsTrusted(trusted.payload, false);
+    ASSERT_EQ(reverted.status, ports::PacketTransformStatus::Changed);
+    EXPECT_EQ(reverted.payload, untrusted);
+    EXPECT_EQ(codec.setPlayerListSkinsTrusted(reverted.payload, false).status, ports::PacketTransformStatus::Unchanged);
 }
 
 TEST(LocalPlayerRemapIntegrationTest, ReplayTrustsPlayerListSkinsBeforeInjectionAndPreservesFallback) {
@@ -913,6 +980,117 @@ TEST(LocalPlayerRemapIntegrationTest, ReplayTrustsPlayerListSkinsBeforeInjection
         buildPlayerListAddPayload(kLocalUuid, 42, "Local", std::string_view("\x01", 1))
     );
     EXPECT_EQ(runtime.injectedPackets[1].second, trusted);
+}
+
+TEST(LocalPlayerRemapParityTest, StartGameAndUpdateTradeRemapAndStatusClassification) {
+    ScopedFakePacketCodec scopedCodec;
+    auto const&           codec = ports::packetCodec();
+
+    // StartGame remaps uniqueId and runtimeId independently or together.
+    expectRemap(P::StartGame, buildStartGamePayload(42, 7), buildStartGamePayload(kTargetU, kTargetR));
+    expectRemap(P::StartGame, buildStartGamePayload(42, 99), buildStartGamePayload(kTargetU, 99));
+    expectRemap(P::StartGame, buildStartGamePayload(99, 7), buildStartGamePayload(99, kTargetR));
+    EXPECT_EQ(
+        codec.remapLocalPlayerPacket(P::StartGame, buildStartGamePayload(99, 88), kSpec).status,
+        ports::LocalPlayerRemapStatus::NotMatched
+    );
+
+    // UpdateTrade remaps entityUniqueId and lastTradingPlayer independently.
+    auto makeTrade = [](int64_t entityId, int64_t lastPlayer) {
+        ByteBuffer buf;
+        buf.writeByte(3u);
+        buf.writeByte(15u);
+        buf.writeVarInt(-1);
+        buf.writeVarInt(2);
+        buf.writeVarInt64(entityId);
+        buf.writeVarInt64(lastPlayer);
+        buf.writeString("nbt_tail");
+        return std::move(buf.mBuffer);
+    };
+    expectRemap(P::UpdateTrade, makeTrade(42, 99), makeTrade(kTargetU, 99));
+    expectRemap(P::UpdateTrade, makeTrade(99, 42), makeTrade(99, kTargetU));
+    expectRemap(P::UpdateTrade, makeTrade(42, 42), makeTrade(kTargetU, kTargetU));
+    EXPECT_EQ(
+        codec.remapLocalPlayerPacket(P::UpdateTrade, makeTrade(99, 88), kSpec).status,
+        ports::LocalPlayerRemapStatus::NotMatched
+    );
+
+    // Status classification: NotApplicable, SourceUnresolved, Unsupported.
+    ports::LocalPlayerRemapSpec const uuidOnly{.sourceUuid = kLocalUuid, .targetUuid = kTargetG};
+    EXPECT_EQ(
+        codec.remapLocalPlayerPacket(P::StartGame, buildStartGamePayload(42, 7), uuidOnly).status,
+        ports::LocalPlayerRemapStatus::SourceUnresolved
+    );
+    EXPECT_EQ(
+        codec.remapLocalPlayerPacket(P::UpdateTrade, makeTrade(42, 99), uuidOnly).status,
+        ports::LocalPlayerRemapStatus::SourceUnresolved
+    );
+    EXPECT_EQ(
+        codec.remapLocalPlayerPacket(P::StartGame, buildStartGamePayload(42, 7), kSpec, 1u).status,
+        ports::LocalPlayerRemapStatus::Unsupported
+    );
+    EXPECT_EQ(
+        codec.remapLocalPlayerPacket(P::UpdateTrade, makeTrade(42, 99), kSpec, 1u).status,
+        ports::LocalPlayerRemapStatus::Unsupported
+    );
+    EXPECT_EQ(
+        codec.remapLocalPlayerPacket(P::SetTime, "x", kSpec).status,
+        ports::LocalPlayerRemapStatus::NotApplicable
+    );
+}
+
+TEST(LocalPlayerRemapParityTest, PlayerListUnknownActionFailsAndRemoveWithoutUuidIsSourceUnresolved) {
+    ScopedFakePacketCodec scopedCodec;
+    auto const&           codec = ports::packetCodec();
+
+    // Unknown action/variant tag fails remap, fails skin trust with Invalid, and preserves caller out on parse.
+    ByteBuffer unknownCereal;
+    unknownCereal.writeUnsignedVarInt(1u);
+    unknownCereal.writeByte(2u);
+    unknownCereal.writeByte(2u);
+    unknownCereal.write(kLocalUuid.data(), kLocalUuid.size());
+
+    ByteBuffer unknownFlat;
+    unknownFlat.writeByte(2u);
+    unknownFlat.writeUnsignedVarInt(1u);
+    unknownFlat.write(kLocalUuid.data(), kLocalUuid.size());
+
+    for (std::string_view const badPayload : {unknownCereal.view(), unknownFlat.view()}) {
+        EXPECT_EQ(
+            codec.remapLocalPlayerPacket(P::PlayerList, badPayload, kSpec).status,
+            ports::LocalPlayerRemapStatus::Failed
+        );
+        EXPECT_EQ(codec.setPlayerListSkinsTrusted(badPayload, true).status, ports::PacketTransformStatus::Invalid);
+
+        std::vector<ports::PlayerListEntrySummary> out{
+            ports::PlayerListEntrySummary{.uuid = kOtherUuid, .uniqueId = 777, .name = "Keep", .isRemove = false}
+        };
+        EXPECT_FALSE(codec.parsePlayerListEntries(badPayload, out));
+        ASSERT_EQ(out.size(), 1u);
+        EXPECT_EQ(out[0].uniqueId, 777);
+        EXPECT_EQ(out[0].name, "Keep");
+    }
+
+    // Remove entry without sourceUuid reports SourceUnresolved.
+    ports::LocalPlayerRemapSpec const uniqueOnly{.sourceUniqueId = int64_t{42}, .targetUniqueId = kTargetU};
+    ByteBuffer                        cerealRemove;
+    cerealRemove.writeUnsignedVarInt(1u);
+    cerealRemove.writeByte(0u);
+    cerealRemove.writeByte(1u);
+    cerealRemove.write(kLocalUuid.data(), kLocalUuid.size());
+    EXPECT_EQ(
+        codec.remapLocalPlayerPacket(P::PlayerList, cerealRemove.view(), uniqueOnly).status,
+        ports::LocalPlayerRemapStatus::SourceUnresolved
+    );
+
+    ByteBuffer flatRemove;
+    flatRemove.writeByte(1u);
+    flatRemove.writeUnsignedVarInt(1u);
+    flatRemove.write(kLocalUuid.data(), kLocalUuid.size());
+    EXPECT_EQ(
+        codec.remapLocalPlayerPacket(P::PlayerList, flatRemove.view(), uniqueOnly).status,
+        ports::LocalPlayerRemapStatus::SourceUnresolved
+    );
 }
 
 } // namespace

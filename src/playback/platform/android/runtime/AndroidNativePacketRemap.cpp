@@ -51,12 +51,15 @@ struct Entries {
     template <class Visit>
     RemapStatus remapStatus(int32_t stride, Visit visit) const noexcept {
         if (!valid(stride)) return RemapStatus::Failed;
-        bool matched = false;
+        bool matched    = false;
+        bool unresolved = false;
         for (auto pos = begin; pos != end; pos += stride) {
             auto const st = visit(reinterpret_cast<uint8_t*>(pos));
             if (st == RemapStatus::Failed) return RemapStatus::Failed;
-            if (st == RemapStatus::Remapped) matched = true;
+            if (st == RemapStatus::SourceUnresolved) unresolved = true;
+            else if (st == RemapStatus::Remapped) matched = true;
         }
+        if (unresolved) return RemapStatus::SourceUnresolved;
         return statusFromMatched(matched);
     }
 };
@@ -111,14 +114,16 @@ RemapStatus remapList(
         || (variant
             && (a.playerListVariantTagOff > stride - 4 || a.playerListVariantAddTag == a.playerListVariantRemoveTag)))
         return RemapStatus::Failed;
+    if (!variant && p[a.playerListActionOff] != 0 && p[a.playerListActionOff] != 1) return RemapStatus::Failed;
     return load<Entries>(p, a.playerListEntriesVecOff).remapStatus(stride, [&](uint8_t* e) {
         int tag = variant ? load<int32_t>(e, a.playerListVariantTagOff) : p[a.playerListActionOff];
         if (tag == (variant ? a.playerListVariantRemoveTag : 1)) {
+            if (!spec.sourceUuid.has_value()) return RemapStatus::SourceUnresolved;
             return statusFromMatched(
                 remapField<UuidBytes>(e, a.playerListRemoveUuidOff, spec, recording::remapUuidIfMatches)
             );
         }
-        if (tag != (variant ? a.playerListVariantAddTag : 0)) return RemapStatus::NotMatched;
+        if (tag != (variant ? a.playerListVariantAddTag : 0)) return RemapStatus::Failed;
         auto id   = load<int64_t>(e, a.playerListAddUniqueIdOff);
         auto uuid = load<UuidBytes>(e, a.playerListAddUuidOff);
         if (!recording::matchesLocalPlayerIdentity(id, std::nullopt, uuid, spec)) return RemapStatus::NotMatched;
@@ -153,6 +158,11 @@ struct Remap {
         matched      |= uniqueBool(e, a.actorLinkBOff);
         return statusFromMatched(matched);
     }
+    RemapStatus startGame() const noexcept {
+        bool matched  = uniqueBool(p, a.startGameEntityIdOff);
+        matched      |= runtimeBool(p, a.startGameRuntimeIdOff);
+        return statusFromMatched(matched);
+    }
     RemapStatus addPlayer() const noexcept {
         auto links       = load<Entries>(p, a.addPlayerLinksVecOff);
         auto linksStatus = links.remapStatus(a.actorLinkStride, [this](uint8_t* e) { return link(e); });
@@ -176,6 +186,11 @@ struct Remap {
     RemapStatus playerAction() const noexcept { return runtime(p, a.playerActionRuntimeIdOff); }
     RemapStatus setActorLink() const noexcept { return link(p + a.setActorLinkOff); }
     RemapStatus playerList() const noexcept { return remapList(p, a, spec, freeFn); }
+    RemapStatus updateTrade() const noexcept {
+        bool matched  = uniqueBool(p, a.updateTradeEntityIdOff);
+        matched      |= uniqueBool(p, a.updateTradeLastPlayerOff);
+        return statusFromMatched(matched);
+    }
     RemapStatus playerSkin() const noexcept {
         return statusFromMatched(remapField<UuidBytes>(p, a.playerSkinUuidOff, spec, recording::remapUuidIfMatches));
     }
@@ -252,6 +267,7 @@ constexpr RemapEntry field(uint16_t id) noexcept {
 }
 
 constexpr RemapEntry kRemapEntries[] = {
+    packet<&Anchors::hasStartGameRemapLayout, &Remap::startGame>(ids::StartGame),
     packet<&Anchors::hasAddPlayerRemapLayout, &Remap::addPlayer>(ids::AddPlayer),
     packet<&Anchors::hasAddActorRemapLayout, &Remap::addActor>(ids::AddActor),
     packet<&Anchors::hasRemoveActorPacketLayout, &Remap::removeActor>(ids::RemoveActor),
@@ -269,6 +285,7 @@ constexpr RemapEntry kRemapEntries[] = {
     field<&Anchors::respawnRuntimeIdOff, &Remap::runtime>(ids::Respawn),
     packet<&Anchors::hasPlayerListRemapLayout, &Remap::playerList>(ids::PlayerList),
     field<&Anchors::bossEventBossIdOff, &Remap::unique>(ids::BossEvent),
+    packet<&Anchors::hasUpdateTradeRemapLayout, &Remap::updateTrade>(ids::UpdateTrade),
     packet<&Anchors::hasPlayerSkinPacketLayout, &Remap::playerSkin>(ids::PlayerSkin),
     packet<&Anchors::hasSetScorePacketLayout, &Remap::setScore>(ids::SetScore),
     packet<&Anchors::hasSetScoreboardIdentityPacketLayout, &Remap::setScoreboardIdentity>(ids::SetScoreboardIdentity),
@@ -327,8 +344,11 @@ ports::LocalPlayerRemapStatus remapNativePacketInPlaceStatus(
     ports::LocalPlayerRemapSpec const& spec,
     McFreeFn                           freeFn
 ) noexcept {
+    auto const pre = recording::classifyLocalPlayerRemapPrecondition(packetId, spec);
+    if (pre == RemapStatus::NotApplicable) return RemapStatus::NotApplicable;
     auto entry = findEntry(packetId);
     if (!packetBase || !entry || !entry->hasLayout(anchors)) return RemapStatus::Failed;
+    if (pre == RemapStatus::SourceUnresolved) return RemapStatus::SourceUnresolved;
     return entry->remap({packetBase, anchors, spec, freeFn});
 }
 
@@ -343,43 +363,63 @@ bool remapNativePacketInPlace(
 }
 
 namespace {
-bool trustSkinRefInPlace(uint8_t* holder, int32_t refOff, AndroidPacketAnchors const& a, bool trusted) noexcept {
-    if (!holder || refOff < 0 || a.serializedSkinTrustedOff < 0 || a.serializedSkinPrimaryUserOff < 0) return false;
+ports::PacketTransformStatus
+trustSkinRefInPlaceStatus(uint8_t* holder, int32_t refOff, AndroidPacketAnchors const& a, bool trusted) noexcept {
+    if (!holder || refOff < 0 || a.serializedSkinTrustedOff < 0 || a.serializedSkinPrimaryUserOff < 0) {
+        return ports::PacketTransformStatus::Invalid;
+    }
     auto skin = reinterpret_cast<uint8_t*>(load<uintptr_t>(holder, refOff));
-    if (!skin) return false;
+    if (!skin) return ports::PacketTransformStatus::Invalid;
     uint8_t const target  = trusted ? 2u : 1u;
     auto&         flag    = skin[a.serializedSkinTrustedOff];
     auto&         primary = skin[a.serializedSkinPrimaryUserOff];
-    if (flag == target && !(trusted && primary != 0)) return false;
+    if (flag == target && !(trusted && primary != 0)) return ports::PacketTransformStatus::Unchanged;
     flag = target;
     if (trusted) primary = 0;
-    return true;
+    return ports::PacketTransformStatus::Changed;
 }
 } // namespace
 
-bool setPlayerSkinTrustedInPlace(uint8_t* p, AndroidPacketAnchors const& a, bool trusted) noexcept {
-    if (!p || !a.hasPlayerSkinPacketLayout()) return false;
-    return trustSkinRefInPlace(p, a.playerSkinRefOff, a, trusted);
+ports::PacketTransformStatus
+setPlayerSkinTrustedInPlaceStatus(uint8_t* p, AndroidPacketAnchors const& a, bool trusted) noexcept {
+    if (!p || !a.hasPlayerSkinPacketLayout()) return ports::PacketTransformStatus::Invalid;
+    return trustSkinRefInPlaceStatus(p, a.playerSkinRefOff, a, trusted);
 }
 
-bool setPlayerListSkinsTrustedInPlace(uint8_t* p, AndroidPacketAnchors const& a, bool trusted) noexcept {
-    if (!p || !a.hasPlayerListSkinLayout()) return false;
+ports::PacketTransformStatus
+setPlayerListSkinsTrustedInPlaceStatus(uint8_t* p, AndroidPacketAnchors const& a, bool trusted) noexcept {
+    if (!p || !a.hasPlayerListSkinLayout()) return ports::PacketTransformStatus::Invalid;
     auto const stride  = a.playerListEntryStride;
     bool const variant = a.playerListIsVariantLayout;
     if (variant
         && (a.playerListVariantTagOff > stride - 4 || a.playerListVariantAddTag == a.playerListVariantRemoveTag)) {
-        return false;
+        return ports::PacketTransformStatus::Invalid;
+    }
+    if (!variant && p[a.playerListActionOff] != 0 && p[a.playerListActionOff] != 1) {
+        return ports::PacketTransformStatus::Invalid;
     }
     auto entries = load<Entries>(p, a.playerListEntriesVecOff);
-    if (!entries.valid(stride)) return false;
+    if (!entries.valid(stride)) return ports::PacketTransformStatus::Invalid;
     bool changed = false;
     for (auto pos = entries.begin; pos != entries.end; pos += stride) {
         auto* e   = reinterpret_cast<uint8_t*>(pos);
         int   tag = variant ? load<int32_t>(e, a.playerListVariantTagOff) : p[a.playerListActionOff];
-        if (tag != (variant ? a.playerListVariantAddTag : 0)) continue;
-        changed |= trustSkinRefInPlace(e, a.playerListAddSkinRefOff, a, trusted);
+        if (tag == (variant ? a.playerListVariantRemoveTag : 1)) continue;
+        if (tag != (variant ? a.playerListVariantAddTag : 0)) return ports::PacketTransformStatus::Invalid;
+        if (load<uintptr_t>(e, a.playerListAddSkinRefOff) == 0) continue;
+        auto const st = trustSkinRefInPlaceStatus(e, a.playerListAddSkinRefOff, a, trusted);
+        if (st == ports::PacketTransformStatus::Invalid) return ports::PacketTransformStatus::Invalid;
+        if (st == ports::PacketTransformStatus::Changed) changed = true;
     }
-    return changed;
+    return changed ? ports::PacketTransformStatus::Changed : ports::PacketTransformStatus::Unchanged;
+}
+
+bool setPlayerSkinTrustedInPlace(uint8_t* p, AndroidPacketAnchors const& a, bool trusted) noexcept {
+    return setPlayerSkinTrustedInPlaceStatus(p, a, trusted) == ports::PacketTransformStatus::Changed;
+}
+
+bool setPlayerListSkinsTrustedInPlace(uint8_t* p, AndroidPacketAnchors const& a, bool trusted) noexcept {
+    return setPlayerListSkinsTrustedInPlaceStatus(p, a, trusted) == ports::PacketTransformStatus::Changed;
 }
 
 } // namespace playback::platform::android

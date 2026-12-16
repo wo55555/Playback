@@ -372,6 +372,7 @@ set(PLAYBACK_CORE_SOURCES
     "${PLAYBACK_ROOT}/src/playback/core/recording/ModDataRecorder.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/recording/PassiveWorldCache.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/recording/LocalPlayerRemap.cpp"
+    "${PLAYBACK_ROOT}/src/playback/core/recording/TerrainPacketFilter.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/recording/RecordingEngine.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/recording/RecordingNaming.cpp"
     "${PLAYBACK_ROOT}/src/playback/core/recording/ReplayArchiveExporter.cpp"

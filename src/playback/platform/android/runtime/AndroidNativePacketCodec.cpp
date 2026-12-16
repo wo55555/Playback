@@ -5,12 +5,9 @@
 #include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/platform/android/runtime/AndroidNativePacketRemap.h"
-#include "playback/ports/PlatformHost.h"
 
-#include <atomic>
 #include <cmath>
 #include <cstring>
-#include <format>
 #include <iterator>
 #include <limits>
 #include <type_traits>
@@ -26,14 +23,8 @@ static_assert(sizeof(Offset) == 3 && sizeof(void*) == 8);
 constexpr size_t maxString = 16 * 1024 * 1024;
 struct InvalidPacket {};
 
-void warnUnsupportedSerializationModeOnce(std::optional<uint32_t> mode) {
-    if (!mode.has_value() || *mode == 0) return;
-    static std::atomic_flag warned{};
-    if (warned.test_and_set(std::memory_order_relaxed)) return;
-    ports::platformHost().log(
-        ports::LogLevel::Warn,
-        std::format("AndroidNativePacketCodec: unsupported serializationMode={}, assuming legacy format", *mode)
-    );
+constexpr bool isUnsupportedSerializationMode(std::optional<uint32_t> mode) noexcept {
+    return mode.has_value() && *mode != 0;
 }
 
 // Top-level fields rely on the resolved packet layout. Vector elements additionally have a known extent.
@@ -284,27 +275,34 @@ std::string AndroidNativePacketCodec::encodeMinimalAddPlayer(ports::MinimalAddPl
     return {};
 }
 
-std::vector<ports::PlayerListEntrySummary>
-AndroidNativePacketCodec::parsePlayerListEntries(std::string_view payload) const noexcept try {
+bool AndroidNativePacketCodec::parsePlayerListEntries(
+    std::string_view                            payload,
+    std::vector<ports::PlayerListEntrySummary>& out
+) const noexcept try {
     ScopedNativePacket p(63, payload);
-    auto&              a    = p.a;
-    auto               list = readVecBounds(p, a.playerListEntriesVecOff, a.playerListEntryStride);
-    std::vector<ports::PlayerListEntrySummary> out;
-    out.reserve(list.count);
+    auto&              a = p.a;
+    if (!a.playerListIsVariantLayout) {
+        auto const action = p.get<uint8_t>(a.playerListActionOff);
+        if (action != 0 && action != 1) throw InvalidPacket{};
+    }
+    auto list = readVecBounds(p, a.playerListEntriesVecOff, a.playerListEntryStride);
+    std::vector<ports::PlayerListEntrySummary> parsed;
+    parsed.reserve(list.count);
     for (size_t i = 0; i < list.count; ++i) {
         auto e = list[i];
-        if (isRemove(p, e)) out.push_back({e.get<Uuid>(a.playerListRemoveUuidOff), 0, {}, true});
+        if (isRemove(p, e)) parsed.push_back({e.get<Uuid>(a.playerListRemoveUuidOff), 0, {}, true});
         else
-            out.push_back(
+            parsed.push_back(
                 {e.get<Uuid>(a.playerListAddUuidOff),
                  e.get<int64_t>(a.playerListAddUniqueIdOff),
                  std::string(readMcString(e, a.playerListAddNameOff)),
                  false}
             );
     }
-    return out;
+    out = std::move(parsed);
+    return true;
 } catch (...) {
-    return {};
+    return false;
 }
 
 ports::LocalPlayerRemapResult AndroidNativePacketCodec::remapLocalPlayerPacket(
@@ -313,9 +311,12 @@ ports::LocalPlayerRemapResult AndroidNativePacketCodec::remapLocalPlayerPacket(
     ports::LocalPlayerRemapSpec const& spec,
     std::optional<uint32_t>            serializationMode
 ) const try {
-    warnUnsupportedSerializationModeOnce(serializationMode);
-    if (!core::recording::canRemapLocalPlayerPacket(packetId, spec)) {
-        return {ports::LocalPlayerRemapStatus::NotMatched, {}};
+    auto const precondition = core::recording::classifyLocalPlayerRemapPrecondition(packetId, spec);
+    if (precondition != ports::LocalPlayerRemapStatus::NotMatched) {
+        return {precondition, {}};
+    }
+    if (isUnsupportedSerializationMode(serializationMode)) {
+        return {ports::LocalPlayerRemapStatus::Unsupported, {}};
     }
     if (!hasRemapLayout(packetId, Runtime::instance().anchors().packets)) {
         return {ports::LocalPlayerRemapStatus::Failed, {}};
@@ -323,8 +324,10 @@ ports::LocalPlayerRemapResult AndroidNativePacketCodec::remapLocalPlayerPacket(
     ScopedNativePacket p(packetId, payload);
     auto               freeFn = reinterpret_cast<McFreeFn>(p.rt.mcDeleteFn());
     switch (remapNativePacketInPlaceStatus(packetId, p.base, p.a, spec, freeFn)) {
-    case ports::LocalPlayerRemapStatus::Failed:
-        return {ports::LocalPlayerRemapStatus::Failed, {}};
+    case ports::LocalPlayerRemapStatus::NotApplicable:
+        return {ports::LocalPlayerRemapStatus::NotApplicable, {}};
+    case ports::LocalPlayerRemapStatus::SourceUnresolved:
+        return {ports::LocalPlayerRemapStatus::SourceUnresolved, {}};
     case ports::LocalPlayerRemapStatus::NotMatched:
         return {ports::LocalPlayerRemapStatus::NotMatched, {}};
     case ports::LocalPlayerRemapStatus::Remapped: {
@@ -332,42 +335,74 @@ ports::LocalPlayerRemapResult AndroidNativePacketCodec::remapLocalPlayerPacket(
         if (result.empty()) return {ports::LocalPlayerRemapStatus::Failed, {}};
         return {ports::LocalPlayerRemapStatus::Remapped, std::move(result)};
     }
+    case ports::LocalPlayerRemapStatus::Unsupported:
+        return {ports::LocalPlayerRemapStatus::Unsupported, {}};
+    case ports::LocalPlayerRemapStatus::Failed:
+        return {ports::LocalPlayerRemapStatus::Failed, {}};
     }
     return {ports::LocalPlayerRemapStatus::Failed, {}};
 } catch (...) {
     return {ports::LocalPlayerRemapStatus::Failed, {}};
 }
 
-std::optional<std::string> AndroidNativePacketCodec::setPlayerSkinTrusted(
+ports::PacketTransformResult AndroidNativePacketCodec::setPlayerSkinTrusted(
     std::string_view        payload,
     bool                    trusted,
     std::optional<uint32_t> serializationMode
 ) const try {
-    warnUnsupportedSerializationModeOnce(serializationMode);
-    if (!Runtime::instance().anchors().packets.hasPlayerSkinPacketLayout()) return {};
+    if (isUnsupportedSerializationMode(serializationMode)) {
+        return {ports::PacketTransformStatus::Unsupported, {}};
+    }
+    if (!Runtime::instance().anchors().packets.hasPlayerSkinPacketLayout()) {
+        return {ports::PacketTransformStatus::Invalid, {}};
+    }
     ScopedNativePacket p(core::protocol::PacketIds::PlayerSkin, payload);
-    if (!setPlayerSkinTrustedInPlace(p.base, p.a, trusted)) return {};
-    auto result = p.write();
-    if (result.empty()) return {};
-    return result;
+    switch (setPlayerSkinTrustedInPlaceStatus(p.base, p.a, trusted)) {
+    case ports::PacketTransformStatus::Unchanged:
+        return {ports::PacketTransformStatus::Unchanged, {}};
+    case ports::PacketTransformStatus::Changed: {
+        auto result = p.write();
+        if (result.empty()) return {ports::PacketTransformStatus::Invalid, {}};
+        return {ports::PacketTransformStatus::Changed, std::move(result)};
+    }
+    case ports::PacketTransformStatus::Unsupported:
+        return {ports::PacketTransformStatus::Unsupported, {}};
+    case ports::PacketTransformStatus::Invalid:
+        return {ports::PacketTransformStatus::Invalid, {}};
+    }
+    return {ports::PacketTransformStatus::Invalid, {}};
 } catch (...) {
-    return {};
+    return {ports::PacketTransformStatus::Invalid, {}};
 }
 
-std::optional<std::string> AndroidNativePacketCodec::setPlayerListSkinsTrusted(
+ports::PacketTransformResult AndroidNativePacketCodec::setPlayerListSkinsTrusted(
     std::string_view        payload,
     bool                    trusted,
     std::optional<uint32_t> serializationMode
 ) const try {
-    warnUnsupportedSerializationModeOnce(serializationMode);
-    if (!Runtime::instance().anchors().packets.hasPlayerListSkinLayout()) return {};
+    if (isUnsupportedSerializationMode(serializationMode)) {
+        return {ports::PacketTransformStatus::Unsupported, {}};
+    }
+    if (!Runtime::instance().anchors().packets.hasPlayerListSkinLayout()) {
+        return {ports::PacketTransformStatus::Invalid, {}};
+    }
     ScopedNativePacket p(core::protocol::PacketIds::PlayerList, payload);
-    if (!setPlayerListSkinsTrustedInPlace(p.base, p.a, trusted)) return {};
-    auto result = p.write();
-    if (result.empty()) return {};
-    return result;
+    switch (setPlayerListSkinsTrustedInPlaceStatus(p.base, p.a, trusted)) {
+    case ports::PacketTransformStatus::Unchanged:
+        return {ports::PacketTransformStatus::Unchanged, {}};
+    case ports::PacketTransformStatus::Changed: {
+        auto result = p.write();
+        if (result.empty()) return {ports::PacketTransformStatus::Invalid, {}};
+        return {ports::PacketTransformStatus::Changed, std::move(result)};
+    }
+    case ports::PacketTransformStatus::Unsupported:
+        return {ports::PacketTransformStatus::Unsupported, {}};
+    case ports::PacketTransformStatus::Invalid:
+        return {ports::PacketTransformStatus::Invalid, {}};
+    }
+    return {ports::PacketTransformStatus::Invalid, {}};
 } catch (...) {
-    return std::nullopt;
+    return {ports::PacketTransformStatus::Invalid, {}};
 }
 
 std::string AndroidNativePacketCodec::encodeMovePlayer(ports::MovePlayerSpec const& s) const try {
@@ -405,21 +440,38 @@ std::string AndroidNativePacketCodec::encodeMoveAbsoluteActor(ports::MoveAbsolut
     return {};
 }
 
-bool AndroidNativePacketCodec::parseSubChunkPacketEntries(
-    std::string_view                       payload,
-    std::vector<ports::SubChunkEntryData>& out
-) const try {
-    ScopedNativePacket                    p(174, payload);
-    auto&                                 a       = p.a;
-    auto                                  entries = readVecBounds(p, a.subChunkDataVecOff, a.subChunkEntryStride);
-    auto                                  dim     = p.get<int32_t>(a.subChunkDimOff);
-    auto                                  center  = p.get<Pos>(a.subChunkCenterPosOff);
-    bool                                  cached  = p.get<uint8_t>(a.subChunkCacheEnabledOff) != 0;
-    std::vector<ports::SubChunkEntryData> parsed;
-    parsed.reserve(entries.count);
+std::optional<ports::LevelChunkHeader>
+AndroidNativePacketCodec::parseLevelChunkHeader(std::string_view payload) const noexcept try {
+    ScopedNativePacket p(58, payload);
+    auto&              a   = p.a;
+    auto [chunkX, chunkZ]  = p.get<std::array<int32_t, 2>>(a.levelChunkPosXOff);
+    bool const requestMode = a.levelChunkClientNeedsSubchunksOff >= 0
+                               ? (p.get<uint8_t>(a.levelChunkClientNeedsSubchunksOff) != 0)
+                               : (p.get<uint8_t>(a.levelChunkClientReqLimitHasValOff) != 0);
+    return ports::LevelChunkHeader{
+        p.get<int32_t>(a.levelChunkDimOff),
+        chunkX,
+        chunkZ,
+        p.get<uint8_t>(a.levelChunkCacheEnabledOff) != 0,
+        requestMode
+    };
+} catch (...) {
+    return {};
+}
+
+bool AndroidNativePacketCodec::parseSubChunkPacket(std::string_view payload, ports::DecodedSubChunkPacket& out) const
+    try {
+    ScopedNativePacket           p(174, payload);
+    auto&                        a       = p.a;
+    auto                         entries = readVecBounds(p, a.subChunkDataVecOff, a.subChunkEntryStride);
+    auto                         dim     = p.get<int32_t>(a.subChunkDimOff);
+    auto                         center  = p.get<Pos>(a.subChunkCenterPosOff);
+    bool                         cached  = p.get<uint8_t>(a.subChunkCacheEnabledOff) != 0;
+    ports::DecodedSubChunkPacket parsed{dim, center[0], center[1], center[2], cached, {}};
+    parsed.entries.reserve(entries.count);
     for (size_t i = 0; i < entries.count; ++i) {
         auto  e       = entries[i];
-        auto& d       = parsed.emplace_back();
+        auto& d       = parsed.entries.emplace_back();
         auto  present = [&](int off, bool legacy) {
             return a.subChunkIsCerealLayout ? e.get<uint8_t>(off) != 0 : legacy;
         };
@@ -435,10 +487,58 @@ bool AndroidNativePacketCodec::parseSubChunkPacketEntries(
             d.renderHeightMapData = e.get<Map>(a.subChunkEntryRhmDataOff);
         if (present(a.subChunkEntryBlobEngagedOff, cached)) d.blobId = e.get<uint64_t>(a.subChunkEntryBlobIdOff);
     }
-    out.insert(out.end(), std::make_move_iterator(parsed.begin()), std::make_move_iterator(parsed.end()));
+    out = std::move(parsed);
     return true;
 } catch (...) {
     return false;
+}
+
+std::string AndroidNativePacketCodec::encodeSubChunkPacket(
+    int32_t                                   dim,
+    int32_t                                   centerX,
+    int32_t                                   centerY,
+    int32_t                                   centerZ,
+    std::span<ports::SubChunkEntryData const> entries
+) const try {
+    ScopedNativePacket p(174);
+    Pos                center{centerX, centerY, centerZ};
+    auto               nativeEntries = initSubChunks(p, dim, center, entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        auto const&   d  = entries[i];
+        int64_t const dx = int64_t(d.coord.x) - int64_t(centerX);
+        int64_t const dy = int64_t(d.coord.y) - int64_t(centerY);
+        int64_t const dz = int64_t(d.coord.z) - int64_t(centerZ);
+        if (dx < std::numeric_limits<int8_t>::min() || dx > std::numeric_limits<int8_t>::max()
+            || dy < std::numeric_limits<int8_t>::min() || dy > std::numeric_limits<int8_t>::max()
+            || dz < std::numeric_limits<int8_t>::min() || dz > std::numeric_limits<int8_t>::max()) {
+            return {};
+        }
+        writeEntry(
+            p.a,
+            nativeEntries[i],
+            Offset{static_cast<int8_t>(dx), static_cast<int8_t>(dy), static_cast<int8_t>(dz)},
+            d
+        );
+    }
+    auto result = p.write();
+    if (result.empty()) return {};
+    return result;
+} catch (...) {
+    return {};
+}
+
+bool AndroidNativePacketCodec::parseSubChunkPacketEntries(
+    std::string_view                       payload,
+    std::vector<ports::SubChunkEntryData>& out
+) const {
+    ports::DecodedSubChunkPacket packet;
+    if (!parseSubChunkPacket(payload, packet)) return false;
+    out.insert(
+        out.end(),
+        std::make_move_iterator(packet.entries.begin()),
+        std::make_move_iterator(packet.entries.end())
+    );
+    return true;
 }
 
 std::optional<ports::DecodedSubChunkRequest>

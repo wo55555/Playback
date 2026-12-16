@@ -142,6 +142,10 @@ std::string_view readMcStringView(uint8_t const* base, int32_t off) {
 
 // Shared extended remap offsets across 1.26.21.1 and 1.26.66.1 in m43_matrix.txt.
 void fillSharedExtendedAnchors(AndroidPacketAnchors& a) {
+    a.startGameEntityIdOff              = 0x30;
+    a.startGameRuntimeIdOff             = 0x38;
+    a.updateTradeEntityIdOff            = 0x38;
+    a.updateTradeLastPlayerOff          = 0x40;
     a.takeItemActorItemIdOff            = 0x30;
     a.takeItemActorActorIdOff           = 0x38;
     a.actorEventRuntimeIdOff            = 0x30;
@@ -1000,7 +1004,7 @@ TEST(AndroidNativePacketRemapTest, MissingAnchorsNullPacketUnsupportedIdAndEmpty
         );
     }
 
-    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::StartGame, pkt.data(), validAnchors, kDefaultSpec, nullptr));
+    EXPECT_FALSE(remapNativePacketInPlace(PacketIds::SetTime, pkt.data(), validAnchors, kDefaultSpec, nullptr));
     EXPECT_FALSE(remapNativePacketInPlace(PacketIds::MovePlayer, pkt.data(), validAnchors, kDefaultSpec, nullptr));
     EXPECT_FALSE(remapNativePacketInPlace(PacketIds::SubChunkPacket, pkt.data(), validAnchors, kDefaultSpec, nullptr));
     EXPECT_FALSE(remapNativePacketInPlace(uint16_t{9}, pkt.data(), validAnchors, kDefaultSpec, nullptr));
@@ -1090,12 +1094,12 @@ void verifySingleIdExtendedPackets(
     }
 }
 
-TEST(AndroidNativePacketRemapTest, Parity31Packets) {
+TEST(AndroidNativePacketRemapTest, Parity33Packets) {
     auto const                 legacy  = makeLegacyAnchors();
     auto const                 variant = makeVariantAnchors();
     AndroidPacketAnchors const empty{};
 
-    EXPECT_EQ(core::recording::kLocalPlayerRemapPackets.size(), 31u);
+    EXPECT_EQ(core::recording::kLocalPlayerRemapPackets.size(), 33u);
     for (auto const& entry : core::recording::kLocalPlayerRemapPackets) {
         SCOPED_TRACE(entry.packetId);
         EXPECT_TRUE(hasRemapLayout(entry.packetId, legacy));
@@ -1103,8 +1107,7 @@ TEST(AndroidNativePacketRemapTest, Parity31Packets) {
         EXPECT_FALSE(hasRemapLayout(entry.packetId, empty));
     }
 
-    constexpr std::array<uint16_t, 6> kNonRemapIds{
-        PacketIds::StartGame,
+    constexpr std::array<uint16_t, 5> kNonRemapIds{
         PacketIds::MovePlayer,
         uint16_t{9}, // TextPacket
         PacketIds::SubChunkPacket,
@@ -1517,6 +1520,132 @@ TEST(AndroidNativePacketRemapTest, SetPlayerListSkinsTrustedInPlaceCoversLegacyA
         auto const begin = reinterpret_cast<uintptr_t>(entries.data());
         writeAt(pkt.data(), a.playerListEntriesVecOff, std::array<uintptr_t, 3>{begin + 8, begin, begin + 8});
         EXPECT_FALSE(setPlayerListSkinsTrustedInPlace(pkt.data(), a, true));
+    }
+}
+
+TEST(AndroidNativePacketRemapTest, StartGameAndUpdateTradeInPlaceRemapAndStatus) {
+    for (auto const& a : {makeLegacyAnchors(), makeVariantAnchors()}) {
+        // StartGame: uniqueId, runtimeId, both, neither, SourceUnresolved, missing layout
+        alignas(16) std::array<uint8_t, 0x80> sgPkt{};
+        writeAt<int64_t>(sgPkt.data(), a.startGameEntityIdOff, kSourceUniqueId);
+        writeAt<uint64_t>(sgPkt.data(), a.startGameRuntimeIdOff, kSourceRuntimeId);
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(PacketIds::StartGame, sgPkt.data(), a, kDefaultSpec, nullptr),
+            ports::LocalPlayerRemapStatus::Remapped
+        );
+        EXPECT_EQ(readAt<int64_t>(sgPkt.data(), a.startGameEntityIdOff), kTargetUniqueId);
+        EXPECT_EQ(readAt<uint64_t>(sgPkt.data(), a.startGameRuntimeIdOff), kTargetRuntimeId);
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(PacketIds::StartGame, sgPkt.data(), a, kDefaultSpec, nullptr),
+            ports::LocalPlayerRemapStatus::NotMatched
+        );
+
+        ports::LocalPlayerRemapSpec const uuidOnly{.sourceUuid = kSourceUuid, .targetUuid = kTargetUuid};
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(PacketIds::StartGame, sgPkt.data(), a, uuidOnly, nullptr),
+            ports::LocalPlayerRemapStatus::SourceUnresolved
+        );
+
+        auto brokenSg                 = a;
+        brokenSg.startGameEntityIdOff = -1;
+        EXPECT_FALSE(hasRemapLayout(PacketIds::StartGame, brokenSg));
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(PacketIds::StartGame, sgPkt.data(), brokenSg, kDefaultSpec, nullptr),
+            ports::LocalPlayerRemapStatus::Failed
+        );
+
+        // UpdateTrade: entityUniqueId, lastTradingPlayer, both, neither, SourceUnresolved, missing layout
+        alignas(16) std::array<uint8_t, 0x80> tradePkt{};
+        writeAt<int64_t>(tradePkt.data(), a.updateTradeEntityIdOff, kOtherUniqueId);
+        writeAt<int64_t>(tradePkt.data(), a.updateTradeLastPlayerOff, kSourceUniqueId);
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(PacketIds::UpdateTrade, tradePkt.data(), a, kDefaultSpec, nullptr),
+            ports::LocalPlayerRemapStatus::Remapped
+        );
+        EXPECT_EQ(readAt<int64_t>(tradePkt.data(), a.updateTradeEntityIdOff), kOtherUniqueId);
+        EXPECT_EQ(readAt<int64_t>(tradePkt.data(), a.updateTradeLastPlayerOff), kTargetUniqueId);
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(PacketIds::UpdateTrade, tradePkt.data(), a, kDefaultSpec, nullptr),
+            ports::LocalPlayerRemapStatus::NotMatched
+        );
+
+        writeAt<int64_t>(tradePkt.data(), a.updateTradeEntityIdOff, kSourceUniqueId);
+        writeAt<int64_t>(tradePkt.data(), a.updateTradeLastPlayerOff, kOtherUniqueId);
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(PacketIds::UpdateTrade, tradePkt.data(), a, kDefaultSpec, nullptr),
+            ports::LocalPlayerRemapStatus::Remapped
+        );
+        EXPECT_EQ(readAt<int64_t>(tradePkt.data(), a.updateTradeEntityIdOff), kTargetUniqueId);
+        EXPECT_EQ(readAt<int64_t>(tradePkt.data(), a.updateTradeLastPlayerOff), kOtherUniqueId);
+
+        ports::LocalPlayerRemapSpec const runtimeOnly{
+            .sourceRuntimeId = kSourceRuntimeId,
+            .targetRuntimeId = kTargetRuntimeId,
+        };
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(PacketIds::UpdateTrade, tradePkt.data(), a, runtimeOnly, nullptr),
+            ports::LocalPlayerRemapStatus::SourceUnresolved
+        );
+
+        auto brokenTrade                     = a;
+        brokenTrade.updateTradeLastPlayerOff = -1;
+        EXPECT_FALSE(hasRemapLayout(PacketIds::UpdateTrade, brokenTrade));
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(PacketIds::UpdateTrade, tradePkt.data(), brokenTrade, kDefaultSpec, nullptr),
+            ports::LocalPlayerRemapStatus::Failed
+        );
+
+        // Non-remap packet ID returns NotApplicable
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(PacketIds::SetTime, sgPkt.data(), a, kDefaultSpec, nullptr),
+            ports::LocalPlayerRemapStatus::NotApplicable
+        );
+    }
+}
+
+TEST(AndroidNativePacketRemapTest, UnknownPlayerListTagAndSkinTrustStatus) {
+    for (auto const& a : {makeLegacyAnchors(), makeVariantAnchors()}) {
+        // PlayerSkin trust status: Changed -> Unchanged -> Invalid
+        alignas(16) std::array<uint8_t, 0x80>  skinPkt{};
+        alignas(16) std::array<uint8_t, 0x200> skin{};
+        writeAt<uint8_t>(skin.data(), a.serializedSkinTrustedOff, 1);
+        writeAt<uint8_t>(skin.data(), a.serializedSkinPrimaryUserOff, 1);
+        writeAt<uintptr_t>(skinPkt.data(), a.playerSkinRefOff, reinterpret_cast<uintptr_t>(skin.data()));
+
+        EXPECT_EQ(setPlayerSkinTrustedInPlaceStatus(skinPkt.data(), a, true), ports::PacketTransformStatus::Changed);
+        EXPECT_EQ(setPlayerSkinTrustedInPlaceStatus(skinPkt.data(), a, true), ports::PacketTransformStatus::Unchanged);
+        EXPECT_EQ(setPlayerSkinTrustedInPlaceStatus(nullptr, a, true), ports::PacketTransformStatus::Invalid);
+
+        // PlayerList unknown action / variant tag -> Failed (remap) and Invalid (skin trust)
+        alignas(16) std::array<uint8_t, 0x80> plPkt{};
+        alignas(16) std::array<uint8_t, 0x90> entry{};
+        setVectorBounds(plPkt.data(), a.playerListEntriesVecOff, entry.data(), 1, a.playerListEntryStride);
+        if (a.playerListIsVariantLayout) {
+            writeAt<int32_t>(entry.data(), a.playerListVariantTagOff, 99);
+        } else {
+            writeAt<uint8_t>(plPkt.data(), a.playerListActionOff, 2);
+        }
+        EXPECT_EQ(
+            remapNativePacketInPlaceStatus(PacketIds::PlayerList, plPkt.data(), a, kDefaultSpec, &FreeTracker::freeFn),
+            ports::LocalPlayerRemapStatus::Failed
+        );
+        EXPECT_EQ(setPlayerListSkinsTrustedInPlaceStatus(plPkt.data(), a, true), ports::PacketTransformStatus::Invalid);
+
+        // Valid PlayerList skin trust status: Changed -> Unchanged -> Invalid (null)
+        writeAt<uint8_t>(skin.data(), a.serializedSkinTrustedOff, 1);
+        writeAt<uint8_t>(skin.data(), a.serializedSkinPrimaryUserOff, 1);
+        writeAt<uintptr_t>(entry.data(), a.playerListAddSkinRefOff, reinterpret_cast<uintptr_t>(skin.data()));
+        if (a.playerListIsVariantLayout) {
+            writeAt<int32_t>(entry.data(), a.playerListVariantTagOff, a.playerListVariantAddTag);
+        } else {
+            writeAt<uint8_t>(plPkt.data(), a.playerListActionOff, 0);
+        }
+        EXPECT_EQ(setPlayerListSkinsTrustedInPlaceStatus(plPkt.data(), a, true), ports::PacketTransformStatus::Changed);
+        EXPECT_EQ(
+            setPlayerListSkinsTrustedInPlaceStatus(plPkt.data(), a, true),
+            ports::PacketTransformStatus::Unchanged
+        );
+        EXPECT_EQ(setPlayerListSkinsTrustedInPlaceStatus(nullptr, a, true), ports::PacketTransformStatus::Invalid);
     }
 }
 

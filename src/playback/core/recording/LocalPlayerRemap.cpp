@@ -5,7 +5,7 @@ namespace playback::core::recording {
 namespace {
 
 constexpr bool validateLocalPlayerRemapTable() noexcept {
-    if (kLocalPlayerRemapPackets.size() != 31) {
+    if (kLocalPlayerRemapPackets.size() != 33) {
         return false;
     }
     for (std::size_t i = 0; i < kLocalPlayerRemapPackets.size(); ++i) {
@@ -23,7 +23,7 @@ constexpr bool validateLocalPlayerRemapTable() noexcept {
     return true;
 }
 
-static_assert(kLocalPlayerRemapPackets.size() == 31, "LocalPlayerRemap policy table must contain 31 packets");
+static_assert(kLocalPlayerRemapPackets.size() == 33, "LocalPlayerRemap policy table must contain 33 packets");
 static_assert(
     validateLocalPlayerRemapTable(),
     "LocalPlayerRemap policy table must have strictly ascending packetId and non-zero identityMask"
@@ -46,6 +46,17 @@ bool canRemapLocalPlayerPacket(uint16_t packetId, ports::LocalPlayerRemapSpec co
         return true;
     }
     return false;
+}
+
+ports::LocalPlayerRemapStatus
+classifyLocalPlayerRemapPrecondition(uint16_t packetId, ports::LocalPlayerRemapSpec const& spec) noexcept {
+    if (findLocalPlayerRemapDescriptor(packetId) == nullptr) {
+        return ports::LocalPlayerRemapStatus::NotApplicable;
+    }
+    if (!canRemapLocalPlayerPacket(packetId, spec)) {
+        return ports::LocalPlayerRemapStatus::SourceUnresolved;
+    }
+    return ports::LocalPlayerRemapStatus::NotMatched;
 }
 
 bool remapUniqueIdIfMatches(int64_t& value, ports::LocalPlayerRemapSpec const& spec) noexcept {

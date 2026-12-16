@@ -29,8 +29,8 @@ public:
 
     [[nodiscard]] virtual std::string encodeMinimalAddPlayer(MinimalAddPlayerSpec const& spec) const = 0;
 
-    [[nodiscard]] virtual std::vector<PlayerListEntrySummary>
-    parsePlayerListEntries(std::string_view payload) const noexcept = 0;
+    [[nodiscard]] virtual bool
+    parsePlayerListEntries(std::string_view payload, std::vector<PlayerListEntrySummary>& out) const noexcept = 0;
 
     [[nodiscard]] virtual LocalPlayerRemapResult remapLocalPlayerPacket(
         uint16_t                    packetId,
@@ -39,13 +39,13 @@ public:
         std::optional<uint32_t>     serializationMode = std::nullopt
     ) const = 0;
 
-    [[nodiscard]] virtual std::optional<std::string> setPlayerSkinTrusted(
+    [[nodiscard]] virtual PacketTransformResult setPlayerSkinTrusted(
         std::string_view        payload,
         bool                    trusted,
         std::optional<uint32_t> serializationMode = std::nullopt
     ) const = 0;
 
-    [[nodiscard]] virtual std::optional<std::string> setPlayerListSkinsTrusted(
+    [[nodiscard]] virtual PacketTransformResult setPlayerListSkinsTrusted(
         std::string_view        payload,
         bool                    trusted,
         std::optional<uint32_t> serializationMode = std::nullopt
@@ -54,6 +54,19 @@ public:
     [[nodiscard]] virtual std::string encodeMovePlayer(MovePlayerSpec const& spec) const = 0;
 
     [[nodiscard]] virtual std::string encodeMoveAbsoluteActor(MoveAbsoluteActorSpec const& spec) const = 0;
+
+    [[nodiscard]] virtual std::optional<LevelChunkHeader>
+    parseLevelChunkHeader(std::string_view payload) const noexcept = 0;
+
+    [[nodiscard]] virtual bool parseSubChunkPacket(std::string_view payload, DecodedSubChunkPacket& out) const = 0;
+
+    [[nodiscard]] virtual std::string encodeSubChunkPacket(
+        int32_t                            dimension,
+        int32_t                            centerX,
+        int32_t                            centerY,
+        int32_t                            centerZ,
+        std::span<SubChunkEntryData const> entries
+    ) const = 0;
 
     [[nodiscard]] virtual bool
     parseSubChunkPacketEntries(std::string_view payload, std::vector<SubChunkEntryData>& out) const = 0;

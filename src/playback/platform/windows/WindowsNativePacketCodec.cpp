@@ -100,6 +100,13 @@ using MapType        = SubChunkPacket::HeightMapDataType;
 using NativeMap      = std::array<std::array<schar, 16>, 16>;
 using FlatMap        = std::array<int8_t, 256>;
 
+static_assert(static_cast<uint8_t>(SubChunkResult::Success) == 1u);
+static_assert(static_cast<uint8_t>(SubChunkResult::SuccessAllAir) == 6u);
+static_assert(static_cast<uint8_t>(SubChunkResult::Success) == ports::kSubChunkResultSuccess);
+static_assert(static_cast<uint8_t>(SubChunkResult::SuccessAllAir) == ports::kSubChunkResultSuccessAllAir);
+
+bool isValidSerializationMode(std::optional<uint32_t> mode) noexcept { return !mode.has_value() || *mode <= 2u; }
+
 template <class T = Packet>
 std::shared_ptr<T> makePacket(MinecraftPacketIds id) {
     auto packet = MinecraftPackets::createPacket(id);
@@ -130,12 +137,19 @@ std::string writePacket(Packet const& packet) {
 
 // Before 26.40 the action applies to the whole list. Later SDKs store it per entry.
 template <class List, class Add, class Remove>
-void visitPlayerList(List& list, Add add, Remove remove) {
-    for (auto& entry : *list.mEntries) {
-        if constexpr (requires { list.mAction; }) {
+bool visitPlayerList(List& list, Add add, Remove remove) {
+    if constexpr (requires { list.mAction; }) {
+        if (list.mAction != PlayerListPacketType::Add && list.mAction != PlayerListPacketType::Remove) {
+            return false;
+        }
+        for (auto& entry : *list.mEntries) {
             if (list.mAction == PlayerListPacketType::Add) add(entry);
-            else if (list.mAction == PlayerListPacketType::Remove) remove(entry);
-        } else {
+            else remove(entry);
+        }
+        return true;
+    } else {
+        for (auto& entry : *list.mEntries) {
+            if (entry.valueless_by_exception()) return false;
             std::visit(
                 [&](auto& item) {
                     if constexpr (requires { item.mId; }) add(item);
@@ -144,6 +158,7 @@ void visitPlayerList(List& list, Add add, Remove remove) {
                 entry
             );
         }
+        return true;
     }
 }
 
@@ -197,9 +212,16 @@ bool remapAddPlayer(T& pkt, RemapSpec const& spec) {
     return true;
 }
 
-bool remapPlayerList(PlayerListPacket& pkt, RemapSpec const& spec) {
-    bool matched = false;
-    visitPlayerList(
+bool remapStartGame(StartGamePacket& pkt, RemapSpec const& spec) {
+    bool matched  = remapUnique(pkt.mEntityId, spec);
+    matched      |= remapRuntime(pkt.mRuntimeId, spec);
+    return matched;
+}
+
+ports::LocalPlayerRemapStatus remapPlayerList(PlayerListPacket& pkt, RemapSpec const& spec) {
+    bool       matched        = false;
+    bool       sawRemoveEntry = false;
+    bool const visited        = visitPlayerList(
         pkt,
         [&](auto& item) {
             auto const uuid = std::bit_cast<UuidBytes>(*item.mUUID);
@@ -210,8 +232,21 @@ bool remapPlayerList(PlayerListPacket& pkt, RemapSpec const& spec) {
             core::recording::scrubPrivacyString(*item.mPlatformOnlineId);
             matched = true;
         },
-        [&](auto& item) { matched |= remapUuid(*item.mUUID, spec); }
+        [&](auto& item) {
+            sawRemoveEntry  = true;
+            matched        |= remapUuid(*item.mUUID, spec);
+        }
     );
+    if (!visited) return ports::LocalPlayerRemapStatus::Failed;
+    if (sawRemoveEntry && !spec.sourceUuid.has_value()) {
+        return ports::LocalPlayerRemapStatus::SourceUnresolved;
+    }
+    return matched ? ports::LocalPlayerRemapStatus::Remapped : ports::LocalPlayerRemapStatus::NotMatched;
+}
+
+bool remapUpdateTrade(UpdateTradePacket& pkt, RemapSpec const& spec) {
+    bool matched  = remapUnique(pkt.mEntityUniqueID, spec);
+    matched      |= remapUnique(pkt.mLastTradingPlayer, spec);
     return matched;
 }
 
@@ -292,7 +327,7 @@ bool remapAbilities(UpdateAbilitiesPacket& pkt, RemapSpec const& spec) {
 using RemapHandler =
     ports::LocalPlayerRemapResult (*)(MinecraftPacketIds, std::string_view, RemapSpec const&, std::optional<uint32_t>);
 
-template <class T, bool (*Remap)(T&, RemapSpec const&) = remapRuntimeField<T>>
+template <class T, auto Remap = remapRuntimeField<T>>
 ports::LocalPlayerRemapResult remapPacket(
     MinecraftPacketIds      id,
     std::string_view        payload,
@@ -301,7 +336,12 @@ ports::LocalPlayerRemapResult remapPacket(
 ) {
     auto packet = readPacket<T>(id, payload, serializationMode);
     if (!packet) return {ports::LocalPlayerRemapStatus::Failed, {}};
-    if (!Remap(*packet, spec)) return {ports::LocalPlayerRemapStatus::NotMatched, {}};
+    if constexpr (std::is_same_v<decltype(Remap(*packet, spec)), ports::LocalPlayerRemapStatus>) {
+        auto const status = Remap(*packet, spec);
+        if (status != ports::LocalPlayerRemapStatus::Remapped) return {status, {}};
+    } else {
+        if (!Remap(*packet, spec)) return {ports::LocalPlayerRemapStatus::NotMatched, {}};
+    }
     auto written = writePacket(*packet);
     if (written.empty()) return {ports::LocalPlayerRemapStatus::Failed, {}};
     return {ports::LocalPlayerRemapStatus::Remapped, std::move(written)};
@@ -316,6 +356,7 @@ struct RemapEntry {
 };
 
 constexpr RemapEntry kRemapHandlers[] = {
+    {ids::StartGame, remapPacket<StartGamePacket, remapStartGame>},
     {ids::AddPlayer, remapPacket<AddPlayerPacket, remapAddPlayer<AddPlayerPacket>>},
     {ids::AddActor, remapPacket<AddActorPacket, remapLinks<AddActorPacket>>},
     {ids::RemoveActor, uniquePacket<RemoveActorPacket, &RemoveActorPacket::mEntityId>},
@@ -333,6 +374,7 @@ constexpr RemapEntry kRemapHandlers[] = {
     {ids::Respawn, remapPacket<RespawnPacket>},
     {ids::PlayerList, remapPacket<PlayerListPacket, remapPlayerList>},
     {ids::BossEvent, uniquePacket<BossEventPacket, &BossEventPacket::mBossID>},
+    {ids::UpdateTrade, remapPacket<UpdateTradePacket, remapUpdateTrade>},
     {ids::PlayerSkin, remapPacket<PlayerSkinPacket, remapSkin>},
     {ids::SetScore, remapPacket<SetScorePacket, remapScores>},
     {ids::SetScoreboardIdentity,
@@ -569,23 +611,27 @@ std::string WindowsNativePacketCodec::encodeMinimalAddPlayer(ports::MinimalAddPl
     return {};
 }
 
-std::vector<ports::PlayerListEntrySummary>
-WindowsNativePacketCodec::parsePlayerListEntries(std::string_view payload) const noexcept {
+bool WindowsNativePacketCodec::parsePlayerListEntries(
+    std::string_view                            payload,
+    std::vector<ports::PlayerListEntrySummary>& out
+) const noexcept {
     try {
         auto packet = readPacket<PlayerListPacket>(MinecraftPacketIds::PlayerList, payload);
-        if (!packet) return {};
+        if (!packet) return false;
         std::vector<ports::PlayerListEntrySummary> entries;
         entries.reserve(packet->mEntries->size());
-        visitPlayerList(
+        bool const visited = visitPlayerList(
             *packet,
             [&](auto const& item) {
                 entries.push_back({std::bit_cast<UuidBytes>(*item.mUUID), item.mId->rawID, *item.mName, false});
             },
             [&](auto const& item) { entries.push_back({std::bit_cast<UuidBytes>(*item.mUUID), 0, {}, true}); }
         );
-        return entries;
+        if (!visited) return false;
+        out = std::move(entries);
+        return true;
     } catch (...) {
-        return {};
+        return false;
     }
 }
 
@@ -595,8 +641,12 @@ ports::LocalPlayerRemapResult WindowsNativePacketCodec::remapLocalPlayerPacket(
     ports::LocalPlayerRemapSpec const& spec,
     std::optional<uint32_t>            serializationMode
 ) const try {
-    if (!core::recording::canRemapLocalPlayerPacket(packetId, spec)) {
-        return {ports::LocalPlayerRemapStatus::NotMatched, {}};
+    auto const precondition = core::recording::classifyLocalPlayerRemapPrecondition(packetId, spec);
+    if (precondition != ports::LocalPlayerRemapStatus::NotMatched) {
+        return {precondition, {}};
+    }
+    if (!isValidSerializationMode(serializationMode)) {
+        return {ports::LocalPlayerRemapStatus::Unsupported, {}};
     }
     for (auto const& entry : kRemapHandlers) {
         if (entry.packetId == packetId) {
@@ -608,31 +658,44 @@ ports::LocalPlayerRemapResult WindowsNativePacketCodec::remapLocalPlayerPacket(
     return {ports::LocalPlayerRemapStatus::Failed, {}};
 }
 
-std::optional<std::string> WindowsNativePacketCodec::setPlayerSkinTrusted(
+ports::PacketTransformResult WindowsNativePacketCodec::setPlayerSkinTrusted(
     std::string_view        payload,
     bool                    trusted,
     std::optional<uint32_t> serializationMode
 ) const try {
+    if (!isValidSerializationMode(serializationMode)) {
+        return {ports::PacketTransformStatus::Unsupported, {}};
+    }
     auto packet = readPacket<PlayerSkinPacket>(MinecraftPacketIds::PlayerSkin, payload, serializationMode);
-    if (!packet || !trustNativeSkin(*packet->mSkin, trusted)) return std::nullopt;
-    return writePacket(*packet);
+    if (!packet) return {ports::PacketTransformStatus::Invalid, {}};
+    if (!trustNativeSkin(*packet->mSkin, trusted)) return {ports::PacketTransformStatus::Unchanged, {}};
+    auto written = writePacket(*packet);
+    if (written.empty()) return {ports::PacketTransformStatus::Invalid, {}};
+    return {ports::PacketTransformStatus::Changed, std::move(written)};
 } catch (...) {
-    return std::nullopt;
+    return {ports::PacketTransformStatus::Invalid, {}};
 }
 
-std::optional<std::string> WindowsNativePacketCodec::setPlayerListSkinsTrusted(
+ports::PacketTransformResult WindowsNativePacketCodec::setPlayerListSkinsTrusted(
     std::string_view        payload,
     bool                    trusted,
     std::optional<uint32_t> serializationMode
 ) const try {
+    if (!isValidSerializationMode(serializationMode)) {
+        return {ports::PacketTransformStatus::Unsupported, {}};
+    }
     auto packet = readPacket<PlayerListPacket>(MinecraftPacketIds::PlayerList, payload, serializationMode);
-    if (!packet) return std::nullopt;
-    bool changed = false;
-    visitPlayerList(*packet, [&](auto& item) { changed |= trustNativeSkin(*item.mSkin, trusted); }, [](auto&) {});
-    if (!changed) return std::nullopt;
-    return writePacket(*packet);
+    if (!packet) return {ports::PacketTransformStatus::Invalid, {}};
+    bool       changed = false;
+    bool const visited =
+        visitPlayerList(*packet, [&](auto& item) { changed |= trustNativeSkin(*item.mSkin, trusted); }, [](auto&) {});
+    if (!visited) return {ports::PacketTransformStatus::Invalid, {}};
+    if (!changed) return {ports::PacketTransformStatus::Unchanged, {}};
+    auto written = writePacket(*packet);
+    if (written.empty()) return {ports::PacketTransformStatus::Invalid, {}};
+    return {ports::PacketTransformStatus::Changed, std::move(written)};
 } catch (...) {
-    return std::nullopt;
+    return {ports::PacketTransformStatus::Invalid, {}};
 }
 
 std::string WindowsNativePacketCodec::encodeMovePlayer(ports::MovePlayerSpec const& spec) const try {
@@ -666,23 +729,91 @@ std::string WindowsNativePacketCodec::encodeMoveAbsoluteActor(ports::MoveAbsolut
     return {};
 }
 
+std::optional<ports::LevelChunkHeader>
+WindowsNativePacketCodec::parseLevelChunkHeader(std::string_view payload) const noexcept {
+    try {
+        auto packet = readPacket<LevelChunkPacket>(MinecraftPacketIds::FullChunkData, payload);
+        if (!packet) return std::nullopt;
+        auto const& pos         = *packet->mPos;
+        bool const  requestMode = [](auto const& pkt) {
+            if constexpr (requires { pkt.mClientNeedsToRequestSubchunks; }) {
+                return static_cast<bool>(pkt.mClientNeedsToRequestSubchunks);
+            } else {
+                return pkt.mClientRequestSubChunkLimit->has_value();
+            }
+        }(*packet);
+        return ports::LevelChunkHeader{
+            game::compat::dimensionIdValue(*packet->mDimensionId),
+            pos.x,
+            pos.z,
+            static_cast<bool>(packet->mCacheEnabled),
+            requestMode
+        };
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+bool WindowsNativePacketCodec::parseSubChunkPacket(std::string_view payload, ports::DecodedSubChunkPacket& out) const
+    try {
+    auto packet = readPacket<SubChunkPacket>(MinecraftPacketIds::SubChunkPacket, payload);
+    if (!packet) return false;
+    ports::DecodedSubChunkPacket decoded;
+    decoded.dimension    = game::compat::dimensionIdValue(*packet->mDimensionType);
+    decoded.centerX      = packet->mCenterPos->x;
+    decoded.centerY      = packet->mCenterPos->y;
+    decoded.centerZ      = packet->mCenterPos->z;
+    decoded.cacheEnabled = static_cast<bool>(packet->mCacheEnabled);
+    decoded.entries.reserve(packet->mSubChunkData->size());
+    for (auto const& entry : *packet->mSubChunkData) {
+        auto const& offset = *entry.mSubChunkPosOffset;
+        auto        data   = readEntry(entry, decoded.cacheEnabled);
+        data.coord         = absoluteCoord(decoded.dimension, *packet->mCenterPos, {offset.mX, offset.mY, offset.mZ});
+        decoded.entries.push_back(std::move(data));
+    }
+    out = std::move(decoded);
+    return true;
+} catch (...) {
+    return false;
+}
+
+std::string WindowsNativePacketCodec::encodeSubChunkPacket(
+    int32_t                                   dimension,
+    int32_t                                   centerX,
+    int32_t                                   centerY,
+    int32_t                                   centerZ,
+    std::span<ports::SubChunkEntryData const> entries
+) const try {
+    SubChunkPos const center{centerX, centerY, centerZ};
+    auto              packet = makeSubChunks(dimension, center, entries.size());
+    if (!packet) return {};
+    for (auto const& entry : entries) {
+        int64_t const dx = int64_t{entry.coord.x} - int64_t{centerX};
+        int64_t const dy = int64_t{entry.coord.y} - int64_t{centerY};
+        int64_t const dz = int64_t{entry.coord.z} - int64_t{centerZ};
+        if (dx < -128 || dx > 127 || dy < -128 || dy > 127 || dz < -128 || dz > 127) return {};
+        appendEntry(*packet, {static_cast<int8_t>(dx), static_cast<int8_t>(dy), static_cast<int8_t>(dz)}, entry);
+    }
+    auto written = writePacket(*packet);
+    if (written.empty()) return {};
+    return written;
+} catch (...) {
+    return {};
+}
+
 bool WindowsNativePacketCodec::parseSubChunkPacketEntries(
     std::string_view                       payload,
     std::vector<ports::SubChunkEntryData>& out
 ) const try {
-    auto packet = readPacket<SubChunkPacket>(MinecraftPacketIds::SubChunkPacket, payload);
-    if (!packet) return false;
-    auto const dimension = game::compat::dimensionIdValue(*packet->mDimensionType);
-    out.reserve(out.size() + packet->mSubChunkData->size());
-    for (auto const& entry : *packet->mSubChunkData) {
-        auto const& offset = *entry.mSubChunkPosOffset;
-        auto        data   = readEntry(entry, packet->mCacheEnabled);
-        data.coord         = absoluteCoord(dimension, *packet->mCenterPos, {offset.mX, offset.mY, offset.mZ});
-        out.push_back(std::move(data));
-    }
+    ports::DecodedSubChunkPacket decoded;
+    if (!parseSubChunkPacket(payload, decoded)) return false;
+    out.insert(
+        out.end(),
+        std::make_move_iterator(decoded.entries.begin()),
+        std::make_move_iterator(decoded.entries.end())
+    );
     return true;
 } catch (...) {
-    out.clear();
     return false;
 }
 

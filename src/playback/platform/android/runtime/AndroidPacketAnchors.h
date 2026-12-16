@@ -236,6 +236,9 @@ struct AndroidPacketAnchors {
         return actorLinkAOff >= 0 && actorLinkBOff > actorLinkAOff && actorLinkStride >= 8
             && actorLinkStride - 8 >= actorLinkBOff;
     }
+    [[nodiscard]] bool hasStartGameRemapLayout() const noexcept {
+        return allResolved(startGameEntityIdOff, startGameRuntimeIdOff);
+    }
     [[nodiscard]] bool hasAddPlayerRemapLayout() const noexcept {
         return hasAddPlayerPacketLayout() && hasActorLinkLayout()
             && allResolved(addPlayerLinksVecOff, addPlayerPlatformOnlineIdOff, addPlayerDeviceIdOff);
@@ -253,6 +256,9 @@ struct AndroidPacketAnchors {
         return hasPlayerListPacketLayout() && playerListEntryStride >= 8 && playerListAddSkinRefOff >= 0
             && playerListAddSkinRefOff <= playerListEntryStride - 8
             && allResolved(serializedSkinTrustedOff, serializedSkinPrimaryUserOff);
+    }
+    [[nodiscard]] bool hasUpdateTradeRemapLayout() const noexcept {
+        return allResolved(updateTradeEntityIdOff, updateTradeLastPlayerOff);
     }
     [[nodiscard]] bool hasPlayerSkinPacketLayout() const noexcept {
         return allResolved(playerSkinUuidOff, playerSkinRefOff, serializedSkinTrustedOff, serializedSkinPrimaryUserOff);

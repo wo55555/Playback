@@ -33,11 +33,17 @@ struct LocalPlayerRemapDescriptor {
     bool                 scrubsPrivacyStrings{false};
 };
 
-// Authoritative policy table for all 31 clientbound packets that carry local-player identity.
+// Authoritative policy table for all 33 clientbound packets that carry local-player identity.
 // Entries are kept in strictly ascending packetId order for constexpr binary search.
-inline constexpr std::array<LocalPlayerRemapDescriptor, 31> kLocalPlayerRemapPackets{
+inline constexpr std::array<LocalPlayerRemapDescriptor, 33> kLocalPlayerRemapPackets{
     {
      {
+            core::protocol::PacketIds::StartGame,
+            "StartGame",
+            LocalPlayerRemapKind::Composite,
+            kIdentityUniqueId | kIdentityRuntimeId,
+            false,
+        }, {
             core::protocol::PacketIds::AddPlayer,
             "AddPlayer",
             LocalPlayerRemapKind::Composite,
@@ -137,6 +143,12 @@ inline constexpr std::array<LocalPlayerRemapDescriptor, 31> kLocalPlayerRemapPac
             core::protocol::PacketIds::BossEvent,
             "BossEvent",
             LocalPlayerRemapKind::UniqueId,
+            kIdentityUniqueId,
+            false,
+        }, {
+            core::protocol::PacketIds::UpdateTrade,
+            "UpdateTrade",
+            LocalPlayerRemapKind::Composite,
             kIdentityUniqueId,
             false,
         }, {
@@ -249,6 +261,9 @@ inline constexpr std::array<LocalPlayerRemapDescriptor, 31> kLocalPlayerRemapPac
 }
 
 [[nodiscard]] bool canRemapLocalPlayerPacket(uint16_t packetId, ports::LocalPlayerRemapSpec const& spec) noexcept;
+
+[[nodiscard]] ports::LocalPlayerRemapStatus
+classifyLocalPlayerRemapPrecondition(uint16_t packetId, ports::LocalPlayerRemapSpec const& spec) noexcept;
 
 bool remapUniqueIdIfMatches(int64_t& value, ports::LocalPlayerRemapSpec const& spec) noexcept;
 

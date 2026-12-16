@@ -232,29 +232,47 @@ std::string FakePacketCodec::encodeMinimalAddPlayer(ports::MinimalAddPlayerSpec 
     return std::move(buf.mBuffer);
 }
 
-std::vector<ports::PlayerListEntrySummary>
-FakePacketCodec::parsePlayerListEntries(std::string_view payload) const noexcept {
-    if (auto add = firstAdd(payload)) return {std::move(add->entry)};
-    if (payload.empty()) return {};
+namespace {
+
+bool parsePlayerListRemoveEntries(std::string_view payload, std::vector<ports::PlayerListEntrySummary>& entries) {
+    if (payload.empty()) return false;
     ByteBuffer buf(payload);
     // Flat Remove starts with action 1. Cereal's single Remove starts with 1,0,1.
     bool const flat = payload.front() == 1 && payload.size() > 1 && payload[1] != 0;
     if (flat) ++buf.mReadPointer;
     auto const count = buf.getUnsignedVarInt();
     if (!count || !count.value() || payload.size() - buf.mReadPointer != count.value() * (flat ? 16ull : 18ull)) {
-        return {};
+        return false;
     }
-    std::vector<ports::PlayerListEntrySummary> entries(count.value());
-    for (auto& entry : entries) {
+    std::vector<ports::PlayerListEntrySummary> parsed(count.value());
+    for (auto& entry : parsed) {
         if (!flat) {
             auto const variant = buf.getByte();
             auto const action  = buf.getByte();
-            if (!variant || !action || variant.value() != 0 || action.value() != 1) return {};
+            if (!variant || !action || variant.value() != 0 || action.value() != 1) return false;
         }
         entry.isRemove = true;
-        if (!readBytes(buf, entry.uuid.data(), entry.uuid.size())) return {};
+        if (!readBytes(buf, entry.uuid.data(), entry.uuid.size())) return false;
     }
-    return entries;
+    entries = std::move(parsed);
+    return true;
+}
+
+} // namespace
+
+bool FakePacketCodec::parsePlayerListEntries(
+    std::string_view                            payload,
+    std::vector<ports::PlayerListEntrySummary>& out
+) const noexcept {
+    if (auto add = firstAdd(payload)) {
+        out.clear();
+        out.push_back(std::move(add->entry));
+        return true;
+    }
+    std::vector<ports::PlayerListEntrySummary> entries;
+    if (!parsePlayerListRemoveEntries(payload, entries)) return false;
+    out = std::move(entries);
+    return true;
 }
 
 namespace {
@@ -265,12 +283,28 @@ using core::recording::remapRuntimeIdIfMatches;
 using core::recording::remapUniqueIdIfMatches;
 using core::recording::remapUuidIfMatches;
 
-enum class Wire { Unique, Runtime, Skin, Player, Links, Pair, List, Score, Identity, Emote, Items, Animation };
+enum class Wire {
+    StartGame,
+    Unique,
+    Runtime,
+    Skin,
+    Player,
+    Links,
+    Pair,
+    List,
+    Trade,
+    Score,
+    Identity,
+    Emote,
+    Items,
+    Animation
+};
 struct Dispatch {
     uint16_t id;
     Wire     wire;
 };
 constexpr Dispatch kDispatch[]{
+    {Packets::StartGame,                         Wire::StartGame},
     {Packets::AddPlayer,                         Wire::Player   },
     {Packets::AddActor,                          Wire::Links    },
     {Packets::RemoveActor,                       Wire::Unique   },
@@ -288,6 +322,7 @@ constexpr Dispatch kDispatch[]{
     {Packets::Respawn,                           Wire::Runtime  },
     {Packets::PlayerList,                        Wire::List     },
     {Packets::BossEvent,                         Wire::Unique   },
+    {Packets::UpdateTrade,                       Wire::Trade    },
     {Packets::PlayerSkin,                        Wire::Skin     },
     {Packets::SetScore,                          Wire::Score    },
     {Packets::SetScoreboardIdentity,             Wire::Identity },
@@ -303,7 +338,7 @@ constexpr Dispatch kDispatch[]{
     {Packets::PlayerUpdateEntityOverridesPacket, Wire::Unique   },
     {Packets::PlayerLocation,                    Wire::Unique   },
 };
-static_assert(std::size(kDispatch) == 31 && std::size(kDispatch) == kLocalPlayerRemapPackets.size());
+static_assert(std::size(kDispatch) == 33 && std::size(kDispatch) == kLocalPlayerRemapPackets.size());
 static_assert([] {
     for (std::size_t i = 0; i < std::size(kDispatch); ++i) {
         if (kDispatch[i].id != kLocalPlayerRemapPackets[i].packetId) return false;
@@ -317,6 +352,7 @@ struct RemapWire {
     ports::LocalPlayerRemapSpec const& spec;
     ByteBuffer                         out{};
     std::size_t                        copied{};
+    bool                               hasRemoveWithoutUuid{false};
 
     void replace(std::size_t start) {
         out.write(in.view().data() + copied, start - copied);
@@ -385,6 +421,11 @@ struct RemapWire {
         return links() && privacy(local);
     }
 
+    bool trade() {
+        if (!in.getByte() || !in.getByte() || !in.getVarInt() || !in.getVarInt()) return false;
+        return unique() && unique();
+    }
+
     bool listEntry() {
         auto const variant = in.getByte();
         auto const action  = in.getByte();
@@ -393,7 +434,9 @@ struct RemapWire {
         Uuid       uuid{};
         if (!readBytes(in, uuid.data(), uuid.size())) return false;
         if (action.value() == 1) {
-            if (remapUuidIfMatches(uuid, spec)) {
+            if (!spec.sourceUuid.has_value()) {
+                hasRemoveWithoutUuid = true;
+            } else if (remapUuidIfMatches(uuid, spec)) {
                 replace(start);
                 out.write(uuid.data(), uuid.size());
             }
@@ -412,6 +455,8 @@ struct RemapWire {
 
     bool decode(Wire wire) {
         switch (wire) {
+        case Wire::StartGame:
+            return unique() && runtime();
         case Wire::Unique:
             return unique();
         case Wire::Runtime:
@@ -424,6 +469,8 @@ struct RemapWire {
             return unique() && unique();
         case Wire::List:
             return repeated([&] { return listEntry(); });
+        case Wire::Trade:
+            return trade();
         case Wire::Score:
             return repeated([&] {
                 auto const type = in.getByte();
@@ -457,10 +504,13 @@ ports::LocalPlayerRemapResult FakePacketCodec::remapLocalPlayerPacket(
     ports::LocalPlayerRemapSpec const& spec,
     std::optional<uint32_t>            serializationMode
 ) const {
-    (void)serializationMode;
     using ports::LocalPlayerRemapStatus;
-    if (!core::recording::canRemapLocalPlayerPacket(packetId, spec)) {
-        return {LocalPlayerRemapStatus::NotMatched, {}};
+    auto const precondition = core::recording::classifyLocalPlayerRemapPrecondition(packetId, spec);
+    if (precondition != LocalPlayerRemapStatus::NotMatched) {
+        return {precondition, {}};
+    }
+    if (serializationMode.has_value() && *serializationMode != 0u) {
+        return {LocalPlayerRemapStatus::Unsupported, {}};
     }
     if (payload.empty()) {
         return {LocalPlayerRemapStatus::Failed, {}};
@@ -480,21 +530,61 @@ ports::LocalPlayerRemapResult FakePacketCodec::remapLocalPlayerPacket(
 
     RemapWire  rewrite{ByteBuffer(payload), spec};
     bool const decoded = rewrite.decode(wire);
-    // Older fixtures expose only the first Add header, even when the count exceeds one.
-    if (wire == Wire::List && (!decoded || payload.front() == 0 || payload.starts_with("\x01\x01"))) {
-        auto const add = firstAdd(payload);
-        if (!add) {
-            return {decoded ? LocalPlayerRemapStatus::NotMatched : LocalPlayerRemapStatus::Failed, {}};
-        }
-        if (!core::recording::matchesLocalPlayerIdentity(add->entry.uniqueId, std::nullopt, add->entry.uuid, spec)) {
+    if (wire == Wire::List) {
+        // decode() treats byte 0 as count, so a legacy flat Add ([0][1][uuid]...) looks like
+        // count == 0 with unread trailing bytes. Require a complete read before the Cereal path.
+        if (decoded && rewrite.in.mReadPointer == payload.size()) {
+            if (rewrite.copied) {
+                rewrite.out.write(payload.data() + rewrite.copied, payload.size() - rewrite.copied);
+                return {LocalPlayerRemapStatus::Remapped, std::move(rewrite.out.mBuffer)};
+            }
+            if (rewrite.hasRemoveWithoutUuid) {
+                return {LocalPlayerRemapStatus::SourceUnresolved, {}};
+            }
             return {LocalPlayerRemapStatus::NotMatched, {}};
         }
-        ByteBuffer buf;
-        buf.write(payload.data(), add->uuidStart);
-        buf.write(spec.targetUuid.data(), spec.targetUuid.size());
-        buf.writeVarInt64(spec.targetUniqueId);
-        buf.write(payload.data() + add->idEnd, payload.size() - add->idEnd);
-        return {LocalPlayerRemapStatus::Remapped, std::move(buf.mBuffer)};
+        // Older fixtures expose only the first Add header, even when the count exceeds one.
+        if (auto const add = firstAdd(payload)) {
+            if (!core::recording::matchesLocalPlayerIdentity(
+                    add->entry.uniqueId,
+                    std::nullopt,
+                    add->entry.uuid,
+                    spec
+                )) {
+                return {LocalPlayerRemapStatus::NotMatched, {}};
+            }
+            ByteBuffer buf;
+            buf.write(payload.data(), add->uuidStart);
+            buf.write(spec.targetUuid.data(), spec.targetUuid.size());
+            buf.writeVarInt64(spec.targetUniqueId);
+            buf.write(payload.data() + add->idEnd, payload.size() - add->idEnd);
+            return {LocalPlayerRemapStatus::Remapped, std::move(buf.mBuffer)};
+        }
+        // Flat Remove: [1][count][16B uuid * count]
+        if (payload.front() == 1 && payload.size() > 1 && payload[1] != 0) {
+            ByteBuffer buf(payload);
+            ++buf.mReadPointer;
+            auto const count = buf.getUnsignedVarInt();
+            if (count && count.value() && payload.size() - buf.mReadPointer == count.value() * 16ull) {
+                if (!spec.sourceUuid.has_value()) {
+                    return {LocalPlayerRemapStatus::SourceUnresolved, {}};
+                }
+                std::string out(payload);
+                bool        matched = false;
+                for (uint32_t i = 0; i < count.value(); ++i) {
+                    std::size_t const off = buf.mReadPointer + static_cast<std::size_t>(i) * 16u;
+                    Uuid              uuid{};
+                    std::memcpy(uuid.data(), out.data() + off, uuid.size());
+                    if (core::recording::remapUuidIfMatches(uuid, spec)) {
+                        std::memcpy(out.data() + off, uuid.data(), uuid.size());
+                        matched = true;
+                    }
+                }
+                if (matched) return {LocalPlayerRemapStatus::Remapped, std::move(out)};
+                return {LocalPlayerRemapStatus::NotMatched, {}};
+            }
+        }
+        return {LocalPlayerRemapStatus::Failed, {}};
     }
 
     if (!decoded) return {LocalPlayerRemapStatus::Failed, {}};
@@ -503,35 +593,50 @@ ports::LocalPlayerRemapResult FakePacketCodec::remapLocalPlayerPacket(
     return {LocalPlayerRemapStatus::Remapped, std::move(rewrite.out.mBuffer)};
 }
 
-std::optional<std::string> FakePacketCodec::setPlayerSkinTrusted(
+ports::PacketTransformResult FakePacketCodec::setPlayerSkinTrusted(
     std::string_view        payload,
     bool                    trusted,
     std::optional<uint32_t> serializationMode
 ) const {
-    (void)serializationMode;
-    if (payload.size() < 17) return std::nullopt;
-    bool const current = payload[16] != 0;
-    if (current == trusted) return std::nullopt;
+    using ports::PacketTransformStatus;
+    if (serializationMode.has_value() && *serializationMode != 0u) {
+        return {PacketTransformStatus::Unsupported, {}};
+    }
+    if (payload.size() < 17) return {PacketTransformStatus::Invalid, {}};
+    auto const raw = static_cast<uint8_t>(payload[16]);
+    if (raw > 1u) return {PacketTransformStatus::Invalid, {}};
+    bool const current = raw != 0u;
+    if (current == trusted) return {PacketTransformStatus::Unchanged, {}};
     std::string out(payload);
     out[16] = static_cast<char>(trusted ? 1 : 0);
-    return out;
+    return {PacketTransformStatus::Changed, std::move(out)};
 }
 
-std::optional<std::string> FakePacketCodec::setPlayerListSkinsTrusted(
+ports::PacketTransformResult FakePacketCodec::setPlayerListSkinsTrusted(
     std::string_view        payload,
     bool                    trusted,
     std::optional<uint32_t> serializationMode
 ) const {
-    (void)serializationMode;
+    using ports::PacketTransformStatus;
+    if (serializationMode.has_value() && *serializationMode != 0u) {
+        return {PacketTransformStatus::Unsupported, {}};
+    }
     auto const add = firstAdd(payload);
-    if (!add || add->nameEnd >= payload.size()) return std::nullopt;
+    if (!add) {
+        std::vector<ports::PlayerListEntrySummary> removeEntries;
+        if (parsePlayerListRemoveEntries(payload, removeEntries)) {
+            return {PacketTransformStatus::Unchanged, {}};
+        }
+        return {PacketTransformStatus::Invalid, {}};
+    }
+    if (add->nameEnd >= payload.size()) return {PacketTransformStatus::Invalid, {}};
     auto const raw = static_cast<uint8_t>(payload[add->nameEnd]);
-    if (raw > 1u) return std::nullopt;
+    if (raw > 1u) return {PacketTransformStatus::Invalid, {}};
     bool const current = raw != 0u;
-    if (current == trusted) return std::nullopt;
+    if (current == trusted) return {PacketTransformStatus::Unchanged, {}};
     std::string out(payload);
     out[add->nameEnd] = static_cast<char>(trusted ? 1 : 0);
-    return out;
+    return {PacketTransformStatus::Changed, std::move(out)};
 }
 
 std::string FakePacketCodec::encodeMovePlayer(ports::MovePlayerSpec const& s) const {
@@ -676,10 +781,30 @@ bool writeEntry(ByteBuffer& buf, ports::SubChunkRequestOffset offset, ports::Sub
 
 } // namespace
 
-bool FakePacketCodec::parseSubChunkPacketEntries(
-    std::string_view                       payload,
-    std::vector<ports::SubChunkEntryData>& out
-) const {
+std::optional<ports::LevelChunkHeader> FakePacketCodec::parseLevelChunkHeader(std::string_view payload) const noexcept {
+    ByteBuffer buf(payload);
+    auto const chunkX    = buf.getVarInt();
+    auto const chunkZ    = buf.getVarInt();
+    auto const dimension = buf.getVarInt();
+    auto const count     = buf.getUnsignedVarInt();
+    if (!chunkX || !chunkZ || !dimension || !count) return std::nullopt;
+    bool requestMode{};
+    if (!readFlag(buf, requestMode)) return std::nullopt;
+    if (requestMode) {
+        if (!buf.getVarInt()) return std::nullopt;
+    }
+    bool cacheEnabled{};
+    if (!readFlag(buf, cacheEnabled)) return std::nullopt;
+    return ports::LevelChunkHeader{
+        .dimension    = dimension.value(),
+        .chunkX       = chunkX.value(),
+        .chunkZ       = chunkZ.value(),
+        .cacheEnabled = cacheEnabled,
+        .requestMode  = requestMode,
+    };
+}
+
+bool FakePacketCodec::parseSubChunkPacket(std::string_view payload, ports::DecodedSubChunkPacket& out) const {
     ByteBuffer buf(payload);
     bool       cache{};
     if (!readFlag(buf, cache)) return false;
@@ -689,8 +814,14 @@ bool FakePacketCodec::parseSubChunkPacketEntries(
     center.dimension = dimension.value();
     auto const count = buf.getUnsignedVarInt();
     if (!count || count.value() > kMaxEntries || count.value() > (payload.size() - buf.mReadPointer) / 10) return false;
-    std::vector<ports::SubChunkEntryData> parsed(count.value());
-    for (auto& entry : parsed) {
+    ports::DecodedSubChunkPacket decoded;
+    decoded.dimension    = center.dimension;
+    decoded.centerX      = center.x;
+    decoded.centerY      = center.y;
+    decoded.centerZ      = center.z;
+    decoded.cacheEnabled = cache;
+    decoded.entries.resize(count.value());
+    for (auto& entry : decoded.entries) {
         ports::SubChunkRequestOffset offset;
         if (!readOffset(buf, offset)) return false;
         auto const coord = absoluteCoord(center, offset);
@@ -698,7 +829,48 @@ bool FakePacketCodec::parseSubChunkPacketEntries(
         entry.coord = *coord;
     }
     if (buf.mReadPointer != payload.size()) return false;
-    out.insert(out.end(), std::make_move_iterator(parsed.begin()), std::make_move_iterator(parsed.end()));
+    out = std::move(decoded);
+    return true;
+}
+
+std::string FakePacketCodec::encodeSubChunkPacket(
+    int32_t                                   dimension,
+    int32_t                                   centerX,
+    int32_t                                   centerY,
+    int32_t                                   centerZ,
+    std::span<ports::SubChunkEntryData const> entries
+) const {
+    if (entries.size() > kMaxEntries) return {};
+    ByteBuffer                 buf;
+    ports::SubChunkCoord const center{dimension, centerX, centerY, centerZ};
+    writeHeader(buf, center, entries.size());
+    for (auto const& entry : entries) {
+        if (entry.coord.dimension != dimension) return {};
+        int64_t const dx = static_cast<int64_t>(entry.coord.x) - centerX;
+        int64_t const dy = static_cast<int64_t>(entry.coord.y) - centerY;
+        int64_t const dz = static_cast<int64_t>(entry.coord.z) - centerZ;
+        if (!std::in_range<int8_t>(dx) || !std::in_range<int8_t>(dy) || !std::in_range<int8_t>(dz)) return {};
+        ports::SubChunkRequestOffset const offset{
+            static_cast<int8_t>(dx),
+            static_cast<int8_t>(dy),
+            static_cast<int8_t>(dz),
+        };
+        if (!writeEntry(buf, offset, entry)) return {};
+    }
+    return std::move(buf.mBuffer);
+}
+
+bool FakePacketCodec::parseSubChunkPacketEntries(
+    std::string_view                       payload,
+    std::vector<ports::SubChunkEntryData>& out
+) const {
+    ports::DecodedSubChunkPacket decoded;
+    if (!parseSubChunkPacket(payload, decoded)) return false;
+    out.insert(
+        out.end(),
+        std::make_move_iterator(decoded.entries.begin()),
+        std::make_move_iterator(decoded.entries.end())
+    );
     return true;
 }
 

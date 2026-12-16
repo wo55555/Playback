@@ -25,39 +25,60 @@ public:
 
     [[nodiscard]] std::string encodeMinimalAddPlayer(MinimalAddPlayerSpec const&) const override { return {}; }
 
-    [[nodiscard]] std::vector<PlayerListEntrySummary> parsePlayerListEntries(std::string_view) const noexcept override {
-        return {};
+    [[nodiscard]] bool
+    parsePlayerListEntries(std::string_view, std::vector<PlayerListEntrySummary>&) const noexcept override {
+        return false;
     }
 
     [[nodiscard]] LocalPlayerRemapResult remapLocalPlayerPacket(
         uint16_t packetId,
         std::string_view,
         LocalPlayerRemapSpec const& spec,
-        std::optional<uint32_t>
+        std::optional<uint32_t>     serializationMode
     ) const override {
-        if (core::recording::canRemapLocalPlayerPacket(packetId, spec)) {
-            return {LocalPlayerRemapStatus::Failed, {}};
+        auto const precondition = core::recording::classifyLocalPlayerRemapPrecondition(packetId, spec);
+        if (precondition == LocalPlayerRemapStatus::NotApplicable
+            || precondition == LocalPlayerRemapStatus::SourceUnresolved) {
+            return {precondition, {}};
         }
-        return {LocalPlayerRemapStatus::NotMatched, {}};
+        if (serializationMode && *serializationMode != 0) {
+            return {LocalPlayerRemapStatus::Unsupported, {}};
+        }
+        return {LocalPlayerRemapStatus::Failed, {}};
     }
 
-    [[nodiscard]] std::optional<std::string>
-    setPlayerSkinTrusted(std::string_view, bool, std::optional<uint32_t>) const override {
-        return std::nullopt;
+    [[nodiscard]] PacketTransformResult
+    setPlayerSkinTrusted(std::string_view, bool, std::optional<uint32_t> serializationMode) const override {
+        if (serializationMode && *serializationMode != 0) {
+            return {PacketTransformStatus::Unsupported, {}};
+        }
+        return {PacketTransformStatus::Invalid, {}};
     }
 
-    [[nodiscard]] std::optional<std::string>
-    setPlayerListSkinsTrusted(std::string_view, bool, std::optional<uint32_t>) const override {
-        return std::nullopt;
+    [[nodiscard]] PacketTransformResult
+    setPlayerListSkinsTrusted(std::string_view, bool, std::optional<uint32_t> serializationMode) const override {
+        if (serializationMode && *serializationMode != 0) {
+            return {PacketTransformStatus::Unsupported, {}};
+        }
+        return {PacketTransformStatus::Invalid, {}};
     }
 
     [[nodiscard]] std::string encodeMovePlayer(MovePlayerSpec const&) const override { return {}; }
 
     [[nodiscard]] std::string encodeMoveAbsoluteActor(MoveAbsoluteActorSpec const&) const override { return {}; }
 
-    [[nodiscard]] bool
-    parseSubChunkPacketEntries(std::string_view, std::vector<SubChunkEntryData>& out) const override {
-        out.clear();
+    [[nodiscard]] std::optional<LevelChunkHeader> parseLevelChunkHeader(std::string_view) const noexcept override {
+        return std::nullopt;
+    }
+
+    [[nodiscard]] bool parseSubChunkPacket(std::string_view, DecodedSubChunkPacket&) const override { return false; }
+
+    [[nodiscard]] std::string
+    encodeSubChunkPacket(int32_t, int32_t, int32_t, int32_t, std::span<SubChunkEntryData const>) const override {
+        return {};
+    }
+
+    [[nodiscard]] bool parseSubChunkPacketEntries(std::string_view, std::vector<SubChunkEntryData>&) const override {
         return false;
     }
 

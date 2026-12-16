@@ -744,16 +744,18 @@ void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt,
     mRoster.observePacket(pkt.packetId, pkt.payload, pkt.isLocalPlayer);
 
     if (pkt.packetId == protocol::PacketIds::PlayerList) {
-        auto const entries = ports::packetCodec().parsePlayerListEntries(pkt.payload);
-        for (auto const& entry : entries) {
-            if (!protocol::isNonZeroUuid(entry.uuid)) {
-                continue;
-            }
-            auto uuidStr = protocol::formatUuidString(entry.uuid);
-            if (entry.isRemove) {
-                mPlayerUuidChoices.erase(uuidStr);
-            } else {
-                mPlayerUuidChoices.insert_or_assign(std::move(uuidStr), entry.uniqueId);
+        std::vector<ports::PlayerListEntrySummary> entries;
+        if (ports::packetCodec().parsePlayerListEntries(pkt.payload, entries)) {
+            for (auto const& entry : entries) {
+                if (!protocol::isNonZeroUuid(entry.uuid)) {
+                    continue;
+                }
+                auto uuidStr = protocol::formatUuidString(entry.uuid);
+                if (entry.isRemove) {
+                    mPlayerUuidChoices.erase(uuidStr);
+                } else {
+                    mPlayerUuidChoices.insert_or_assign(std::move(uuidStr), entry.uniqueId);
+                }
             }
         }
     } else if (pkt.packetId == protocol::PacketIds::AddPlayer) {

@@ -459,9 +459,13 @@ void GameRuntimeReplayBackend::applyGamePacket(uint16_t packetId, std::string_vi
     if (mCrossVersionMode && packetId == protocol::PacketIds::FullChunkData) {
         adapted = protocol::adaptLevelChunkClientBiomeUpdate(forwarded, mIncludeClientBiomeUpdate);
     } else if (packetId == protocol::PacketIds::PlayerSkin) {
-        adapted = ports::packetCodec().setPlayerSkinTrusted(forwarded, true);
+        if (auto transformed = ports::packetCodec().setPlayerSkinTrusted(forwarded, true); transformed.changed()) {
+            adapted = std::move(transformed.payload);
+        }
     } else if (packetId == protocol::PacketIds::PlayerList) {
-        adapted = ports::packetCodec().setPlayerListSkinsTrusted(forwarded, true);
+        if (auto transformed = ports::packetCodec().setPlayerListSkinsTrusted(forwarded, true); transformed.changed()) {
+            adapted = std::move(transformed.payload);
+        }
     }
     bool const allowSeekParticles =
         mBulkSeekMode && isInSeekParticleWindow(mCurrentTick, mSeekTargetTick, mSeekIsExport);
