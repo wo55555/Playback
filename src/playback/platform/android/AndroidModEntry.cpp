@@ -1061,7 +1061,9 @@ private:
             return removed;
         });
         if (!ok) return false;
-        if (mGameAudioGainStage && mOwned.audio) mGameAudioGainStage->reset();
+        if (mGameAudioGainStage && mOwned.audio && !mGameAudioGainStage->reset()) {
+            ports::logMessage(ports::LogLevel::Warn, "Unable to reset game audio gain");
+        }
         release(mOwned.capture, "game audio capture", audio::exportcap::uninstall, [] {
             return !audio::exportcap::sessionActive() && !audio::exportcap::capturing();
         });

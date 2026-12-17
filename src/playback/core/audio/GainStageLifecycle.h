@@ -47,6 +47,8 @@ public:
     [[nodiscard]] GainStageState state() const noexcept { return mState; }
     [[nodiscard]] std::uint64_t  ownerGeneration() const noexcept { return mOwnerGeneration; }
 
+    // None means no graph change. An idle stage satisfies an inactive unity-gain request;
+    // active or non-unity requests require a live attachment and the required DSP APIs.
     [[nodiscard]] GainStageDecision
     planApply(bool hasLiveSystem, std::uint64_t liveGeneration, bool allowStageChange, bool hasRequiredApis) noexcept {
         bool const live = hasLiveSystem && liveGeneration != 0;
@@ -67,6 +69,7 @@ public:
         return {GainStageAction::Attach, liveGeneration};
     }
 
+    // None is a successful reset: there is no attachment to release.
     [[nodiscard]] GainStageDecision planReset(bool hasLiveSystem, std::uint64_t liveGeneration) noexcept {
         mTargetGain = 1.0f;
         if (mState == GainStageState::Attached) {

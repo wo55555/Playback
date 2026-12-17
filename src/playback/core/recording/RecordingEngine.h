@@ -176,7 +176,7 @@ private:
     bool finishCurrentChunkLocked(bool close);
 
     void failRecordingLocked(std::string_view reason);
-    void abortRecordingLocked();
+    void abortRecordingLocked(bool discardStaging);
     void clearPendingStateLocked();
     void resetActiveRecordingStateLocked();
     void logRecordedGamePacketSummaryLocked() const;

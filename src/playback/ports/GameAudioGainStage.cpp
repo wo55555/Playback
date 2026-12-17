@@ -19,19 +19,13 @@ bool hasGameAudioGainStage() noexcept { return gGameAudioGainStage.load(std::mem
 IGameAudioGainStage* tryGameAudioGainStage() noexcept { return gGameAudioGainStage.load(std::memory_order_acquire); }
 
 bool applyGameAudioGain(float gain, bool active) noexcept {
-    if (auto* stage = tryGameAudioGainStage()) {
-        stage->applyGain(gain, active);
-        return true;
-    }
-    return false;
+    auto* stage = tryGameAudioGainStage();
+    return stage != nullptr && stage->apply(gain, active);
 }
 
 bool resetGameAudioGain() noexcept {
-    if (auto* stage = tryGameAudioGainStage()) {
-        stage->reset();
-        return true;
-    }
-    return false;
+    auto* stage = tryGameAudioGainStage();
+    return stage != nullptr && stage->reset();
 }
 
 } // namespace playback::ports

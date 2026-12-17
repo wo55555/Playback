@@ -7,9 +7,10 @@ class IGameAudioGainStage {
 public:
     virtual ~IGameAudioGainStage() = default;
 
-    virtual void applyGain(float targetGain, bool allowStageChange) = 0;
+    // Return true when the requested state is reached, including an already satisfied request.
+    [[nodiscard]] virtual bool apply(float gain, bool active) noexcept = 0;
 
-    virtual void reset() = 0;
+    [[nodiscard]] virtual bool reset() noexcept = 0;
 };
 
 void setGameAudioGainStage(IGameAudioGainStage* stage) noexcept;
@@ -18,7 +19,7 @@ void setGameAudioGainStage(IGameAudioGainStage* stage) noexcept;
 
 [[nodiscard]] IGameAudioGainStage* tryGameAudioGainStage() noexcept;
 
-// Both operations return false when no gain stage is registered.
+// Both operations return false if the stage is absent or reports failure.
 [[nodiscard]] bool applyGameAudioGain(float gain, bool active) noexcept;
 
 [[nodiscard]] bool resetGameAudioGain() noexcept;

@@ -823,7 +823,8 @@ bool PlaybackArchiveReader::resolveCacheEntry(
         return true;
     }
 
-    if (fallbackDir != nullptr && fallback != nullptr && primary.entries.empty()) {
+    // Even an empty split shard owns its index space. Only absent sub-chunk caches are unified.
+    if (fallbackDir != nullptr && fallback != nullptr && primary.nextSliceIndex == 0) {
         return resolveCacheEntry(fallbackDir, nullptr, *fallback, nullptr, cacheIndex, outPayload, error);
     }
 
@@ -849,9 +850,9 @@ bool PlaybackArchiveReader::loadNextCacheSlice(
 
     std::string entryName = std::string(directoryName) + "/" + std::to_string(state.nextSliceIndex) + ".bin";
     auto        result    = mZip->readEntryDetailed(mFilePath, entryName, kMaxArchiveChunkOrCacheBytes);
-    bool const legacy = result.status == ports::ZipEntryReadStatus::NotFound && entryName == "level_chunk_caches/0.bin";
+    bool const  legacy    = result.status == ports::ZipEntryReadStatus::NotFound && state.nextSliceIndex == 0;
     if (legacy) {
-        entryName = "level_chunk_cache";
+        entryName = entryName == "sub_chunk_caches/0.bin" ? "sub_chunk_cache" : "level_chunk_cache";
         result    = mZip->readEntryDetailed(mFilePath, entryName, kMaxArchiveChunkOrCacheBytes);
     }
     if (result.status != ports::ZipEntryReadStatus::Ok) {

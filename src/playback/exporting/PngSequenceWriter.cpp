@@ -8,10 +8,12 @@
 #include "playback/visuals/ReplayThumbnail.h"
 
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <mutex>
 #include <sstream>
@@ -29,7 +31,38 @@ namespace {
     return directory / name.str();
 }
 
+// The codec writes to disk. Fingerprint the scratch file before publishing it.
+bool fingerprintFrame(auto& frame, uint64_t expectedSize = 0) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(frame.path, ec)) || ec) return false;
+    auto const size = std::filesystem::file_size(frame.path, ec);
+    if (ec || !size || (expectedSize && size != expectedSize)) return false;
+
+    std::ifstream input(frame.path, std::ios::binary);
+    if (!input) return false;
+    std::array<char, 64 * 1024> buffer;
+    while (input) {
+        input.read(buffer.data(), buffer.size());
+        frame.append(buffer.data(), static_cast<size_t>(input.gcount()));
+        if (frame.sizeBytes > size) return false;
+    }
+    return input.eof() && !input.bad() && frame.sizeBytes == size;
+}
+
 } // namespace
+
+void PngSequenceWriter::OwnedFrame::append(void const* data, size_t count) noexcept {
+    auto const* bytes = static_cast<unsigned char const*>(data);
+    for (size_t i = 0; i < count; ++i) {
+        fnv1a64 = (fnv1a64 ^ bytes[i]) * 1099511628211ull;
+    }
+    sizeBytes += count;
+}
+
+bool PngSequenceWriter::OwnedFrame::matchesFile() const {
+    OwnedFrame actual{path};
+    return sizeBytes && fingerprintFrame(actual, sizeBytes) && actual.fnv1a64 == fnv1a64;
+}
 
 struct PngSequenceWriter::Impl {
     explicit Impl(uint32_t queueCapacity) : capacity(std::max<uint32_t>(1, queueCapacity)) {}
@@ -50,8 +83,8 @@ struct PngSequenceWriter::Impl {
     std::deque<QueuedFrame> queue;
     std::filesystem::path   directory;
     FrameWriterState        state{FrameWriterState::Idle};
-    bool                               mCreatedDirectory{false};
-    std::vector<std::filesystem::path> mOwnedFrames;
+    bool                    mCreatedDirectory{false};
+    std::vector<OwnedFrame> mOwnedFrames;
     uint64_t                submitted{};
     uint64_t                written{};
     uint64_t                nextFrameIndex{};
@@ -137,25 +170,26 @@ struct PngSequenceWriter::Impl {
             detail::copyPackedRgba(item.frame, rgba);
             auto const output  = framePath(directory, item.index);
             auto const partial = reserveUniqueScratchPath(output, "part", ".png");
-            bool const encoded = partial
-                              && visuals::writeRgbaPng(
-                                     *partial,
-                                     item.frame.width,
-                                     item.frame.height,
-                                     rgba.data(),
-                                     item.frame.width * 4,
-                                     requireAlpha
-                              );
-
-            bool        ownsFrame{};
             ExportError result = ExportError::WriteFailed;
-            if (encoded) result = detail::publishWriterFile(*partial, output, ownsFrame);
-            if (ownsFrame) mOwnedFrames.push_back(output);
             if (partial) {
+                OwnedFrame frame{*partial};
+                bool const encoded = visuals::writeRgbaPng(
+                    *partial,
+                    item.frame.width,
+                    item.frame.height,
+                    rgba.data(),
+                    item.frame.width * 4,
+                    requireAlpha
+                );
+                if (encoded && fingerprintFrame(frame)) {
+                    bool ownsFrame{};
+                    result = detail::publishWriterFile(*partial, output, ownsFrame);
+                    if (ownsFrame) mOwnedFrames.push_back({output, frame.sizeBytes, frame.fnv1a64});
+                }
                 std::error_code ec;
                 std::filesystem::remove(*partial, ec);
                 if (ec) {
-                    mOwnedFrames.push_back(*partial);
+                    mOwnedFrames.push_back(std::move(frame));
                     result = ExportError::WriteFailed;
                 }
             }
@@ -176,7 +210,13 @@ struct PngSequenceWriter::Impl {
         }
 
         std::error_code ec;
-        for (auto const& path : mOwnedFrames) std::filesystem::remove(path, ec);
+        for (auto const& frame : mOwnedFrames) {
+            if (!frame.matchesFile()) {
+                ports::logWarn("PNG cleanup skipped changed or unreadable frame: {}", frame.path.filename().string());
+                continue;
+            }
+            std::filesystem::remove(frame.path, ec);
+        }
         mOwnedFrames.clear();
         if (mCreatedDirectory) std::filesystem::remove(directory, ec);
 

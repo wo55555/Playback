@@ -96,7 +96,8 @@ struct StagedFile {
     uintmax_t   size;
 
     [[nodiscard]] std::string archiveName() const {
-        return name == "level_chunk_cache" ? "level_chunk_caches/0.bin" : name;
+        if (name == "level_chunk_cache" || name == "sub_chunk_cache") return name + "s/0.bin";
+        return name;
     }
 };
 
@@ -140,23 +141,30 @@ size_t countCacheEntries(std::string const& compressed, std::string const& name)
     return count;
 }
 
-// Cache indices are global. Track each shard by its exclusive upper bound during backup recovery.
-using CacheCoverage = std::map<size_t, bool>;
+// Indices are global within each cache family. Recovery tracks shards by their exclusive upper bound.
+struct CacheCoverage {
+    size_t                 total{};
+    std::map<size_t, bool> shards;
+    bool                   present{};
+};
 
-size_t stageCaches(fs::path const& root, std::vector<StagedFile>& staged, CacheCoverage* coverage) {
-    size_t     total = 0;
-    auto const stage = [&](std::string const& name) {
+CacheCoverage
+stageCaches(fs::path const& root, std::vector<StagedFile>& staged, std::string const& legacyName, bool recovering) {
+    CacheCoverage coverage;
+    auto const    stage = [&](std::string const& name) {
         auto const count  = countCacheEntries(readStagedFile(root, name, staged), name);
-        total            += count;
-        if (coverage) {
+        coverage.total   += count;
+        if (recovering) {
             if (!count) throw std::runtime_error("Empty cache shard during backup recovery: " + name);
-            coverage->emplace(total, false);
+            coverage.shards.emplace(coverage.total, false);
         }
     };
-    auto const directory = root / "level_chunk_caches";
-    bool const legacy    = fs::exists(root / "level_chunk_cache");
-    if (legacy) stage("level_chunk_cache");
-    if (!fs::exists(directory)) return total;
+    auto const directory = root / (legacyName + "s");
+    bool const legacy    = fs::exists(root / legacyName);
+    coverage.present     = legacy;
+    if (legacy) stage(legacyName);
+    if (!fs::exists(directory)) return coverage;
+    coverage.present = true;
 
     std::map<size_t, std::string> shards;
     for (auto const& entry : fs::directory_iterator(directory)) {
@@ -169,7 +177,7 @@ size_t stageCaches(fs::path const& root, std::vector<StagedFile>& staged, CacheC
         if (ec != std::errc{} || ptr != end || file != std::to_string(index) + ".bin") {
             throw std::runtime_error("Unexpected cache shard name: " + file);
         }
-        shards.emplace(index, "level_chunk_caches/" + file);
+        shards.emplace(index, legacyName + "s/" + file);
     }
     size_t next = 0;
     for (auto const& [index, name] : shards) {
@@ -177,32 +185,34 @@ size_t stageCaches(fs::path const& root, std::vector<StagedFile>& staged, CacheC
         stage(name);
         ++next;
     }
-    return total;
+    return coverage;
 }
 
 struct CacheReferenceSink final : format::IPlaybackActionSink {
-    CacheReferenceSink(size_t count, CacheCoverage* shards) : total(count), coverage(shards) {}
+    CacheReferenceSink(CacheCoverage& levelCache, CacheCoverage& subCache)
+    : level(levelCache),
+      sub(subCache.present ? subCache : levelCache) {}
 
-    void onLevelChunkCached(int32_t idx) override { check(idx); }
-    void onSubChunkCached(int32_t idx) override { check(idx); }
-    void onPersistentChunkCached(int32_t idx) override { check(idx); }
+    void onLevelChunkCached(int32_t idx) override { check(level, idx); }
+    void onSubChunkCached(int32_t idx) override { check(sub, idx); }
+    void onPersistentChunkCached(int32_t idx) override { check(level, idx); }
 
-    void check(int32_t idx) {
-        if (idx < 0 || static_cast<size_t>(idx) >= total) {
+    void check(CacheCoverage& cache, int32_t idx) {
+        if (idx < 0 || static_cast<size_t>(idx) >= cache.total) {
             invalid = idx;
-        } else if (coverage) {
-            coverage->upper_bound(static_cast<size_t>(idx))->second = true;
+        } else if (!cache.shards.empty()) {
+            cache.shards.upper_bound(static_cast<size_t>(idx))->second = true;
         }
     }
 
-    size_t                 total;
-    CacheCoverage*         coverage;
+    CacheCoverage&         level;
+    CacheCoverage&         sub;
     std::optional<int32_t> invalid;
 };
 
-void validateChunk(std::string const& name, std::string_view bytes, size_t totalCacheEntries, CacheCoverage* coverage) {
+void validateChunk(std::string const& name, std::string_view bytes, CacheCoverage& level, CacheCoverage& sub) {
     format::PlaybackChunkReader reader;
-    CacheReferenceSink          sink(totalCacheEntries, coverage);
+    CacheReferenceSink          sink(level, sub);
     std::string                 chunkErr;
     if (!reader.open(bytes, &chunkErr) || (reader.snapshotSize() > 0 && !reader.readSnapshot(sink, &chunkErr))) {
         throw std::runtime_error("Invalid replay chunk " + name + ": " + chunkErr);
@@ -217,10 +227,13 @@ void validateChunk(std::string const& name, std::string_view bytes, size_t total
         throw std::runtime_error(name + " references missing cache index " + std::to_string(*sink.invalid));
 }
 
-void checkStagingCoverage(fs::path const& root, std::vector<StagedFile> const& staged, CacheCoverage const& coverage) {
-    for (auto const& [end, referenced] : coverage) {
+void checkCacheCoverage(CacheCoverage const& coverage) {
+    for (auto const& [end, referenced] : coverage.shards) {
         if (!referenced) throw std::runtime_error("Backup metadata leaves a staged cache shard unreferenced");
     }
+}
+
+void checkStagingCoverage(fs::path const& root, std::vector<StagedFile> const& staged) {
     std::unordered_set<std::string> included;
     for (auto const& file : staged) {
         if (fs::file_size(root / file.name) != file.size) {
@@ -233,11 +246,12 @@ void checkStagingCoverage(fs::path const& root, std::vector<StagedFile> const& s
     };
     for (auto const& entry : fs::directory_iterator(root)) {
         auto const name = core::util::pathToUtf8(entry.path().filename());
-        if (name == "level_chunk_caches") {
+        if (name == "level_chunk_caches" || name == "sub_chunk_caches") {
             for (auto const& shard : fs::directory_iterator(entry.path())) {
                 check(name + "/" + core::util::pathToUtf8(shard.path().filename()));
             }
-        } else if (name == "level_chunk_cache" || name.starts_with("chunk_") || name.ends_with(".bin")) {
+        } else if (name == "level_chunk_cache" || name == "sub_chunk_cache" || name.starts_with("chunk_")
+                   || name.ends_with(".bin")) {
             check(name);
         }
     }
@@ -273,6 +287,19 @@ void verifyPackCoverage(zip_t* zip, fs::path const& recordDir) {
     constexpr char indexName[] = "resource_packs/index.json";
     auto const     staged      = recordDir / indexName;
     bool const     hasIndex    = fs::exists(staged);
+    std::unordered_set<std::string> stagedPacks;
+    if (fs::exists(staged.parent_path())) {
+        for (auto const& entry : fs::directory_iterator(staged.parent_path())) {
+            auto folder = core::util::pathToUtf8(entry.path().filename());
+            if (!entry.is_directory()) {
+                auto const extension = io::packs::lowercase(core::util::pathToUtf8(entry.path().extension()));
+                if (extension != ".zip" && extension != ".mcpack") continue;
+                folder = core::util::pathToUtf8(entry.path().stem());
+            }
+            if (!hasIndex) throw std::runtime_error("Missing resource pack index for staged pack: " + folder);
+            if (!stagedPacks.insert(folder).second) throw std::runtime_error("Ambiguous staged pack: " + folder);
+        }
+    }
     if (!hasIndex && zip_name_locate(zip, indexName, 0) < 0) return;
 
     zip_stat_t stat{};
@@ -291,17 +318,15 @@ void verifyPackCoverage(zip_t* zip, fs::path const& recordDir) {
     }
     auto index = io::packs::parseEmbeddedPackIndex(json);
     if (!index) throw std::runtime_error("Malformed archived resource pack index");
-    constexpr std::string_view prefix = "resource_packs/";
-    auto const                 count  = zip_get_num_entries(zip, 0);
-    for (zip_int64_t i = 0; i < count && !index->folders.empty(); ++i) {
-        auto const* raw = zip_get_name(zip, static_cast<zip_uint64_t>(i), 0);
-        if (!raw) throw std::runtime_error("Unreadable archive entry name");
-        std::string_view name(raw);
-        if (!name.starts_with(prefix) || name.ends_with('/')) continue;
-        auto const parts = io::packs::splitSafePath(name.substr(prefix.size()));
-        if (parts && parts->size() > 1) index->folders.erase(std::string(parts->front()));
+    for (auto const& folder : stagedPacks) {
+        if (!index->folders.contains(folder)) throw std::runtime_error("Unindexed staged resource pack: " + folder);
     }
-    if (!index->folders.empty()) throw std::runtime_error("Missing archived resource pack: " + *index->folders.begin());
+    for (auto const& folder : index->folders) {
+        auto const manifest = "resource_packs/" + folder + "/manifest.json";
+        if (zip_name_locate(zip, manifest.c_str(), 0) < 0) {
+            throw std::runtime_error("Missing archived resource pack manifest: " + folder);
+        }
+    }
 }
 
 void verifyArchive(
@@ -366,13 +391,16 @@ bool ReplayArchiveExporter::exportReplay(
         }
 
         std::vector<StagedFile> staged;
-        CacheCoverage           coverage;
-        auto* const             tracking          = recovering ? &coverage : nullptr;
-        auto const              totalCacheEntries = stageCaches(recordDir, staged, tracking);
+        auto                    level = stageCaches(recordDir, staged, "level_chunk_cache", recovering);
+        auto                    sub   = stageCaches(recordDir, staged, "sub_chunk_cache", recovering);
         for (auto const& [chunkName, _] : meta->chunks) {
-            validateChunk(chunkName, readStagedFile(recordDir, chunkName, staged), totalCacheEntries, tracking);
+            validateChunk(chunkName, readStagedFile(recordDir, chunkName, staged), level, sub);
         }
-        if (recovering) checkStagingCoverage(recordDir, staged, coverage);
+        if (recovering) {
+            checkCacheCoverage(level);
+            checkCacheCoverage(sub);
+            checkStagingCoverage(recordDir, staged);
+        }
 
         // The verified archive must survive cleanup of the staging directory.
         auto const parent   = fs::absolute(outputFile).parent_path();
@@ -422,7 +450,7 @@ bool ReplayArchiveExporter::exportReplay(
         (void)archive.release();
         verifyArchive(outputPath, metadata, meta->chunks.size(), staged, recordDir);
         // A failed metadata publication can also leave a readable but stale primary.
-        checkStagingCoverage(recordDir, staged, coverage);
+        checkStagingCoverage(recordDir, staged);
         fs::rename(temporary, outputFile);
     } catch (std::exception const& e) {
         return fail(e.what());

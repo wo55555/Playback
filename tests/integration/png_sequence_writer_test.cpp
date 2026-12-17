@@ -195,6 +195,42 @@ TEST(PngSequenceWriterTest, CancelPreservesUnsubmittedFramesInExistingDirectory)
     EXPECT_TRUE(readAllBytes(next) == std::vector<uint8_t>{'y'});
 }
 
+TEST(PngSequenceWriterTest, CancelPreservesExternallyReplacedFrameAndRemovesOwnedFrames) {
+    ScopedStbImageCodec const codec;
+    ScopedTempDir const       temp("png_cancel_replaced");
+    auto const                output = temp.child("frames");
+    PngSequenceWriter         writer(4);
+    ASSERT_TRUE(writer.open(makePngPlan(output)));
+    for (uint64_t index = 0; index < 3; ++index) {
+        auto frame = makeTinyFrame(index, 9);
+        ASSERT_EQ(writer.trySubmit(frame), FrameWriterSubmitResult::Accepted);
+    }
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (writer.status().writtenFrames < 3) {
+        ASSERT_TRUE(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    auto const replaced = output / "frame_000001.png";
+    auto const owned    = output / "frame_000002.png";
+    ASSERT_TRUE(hasPngSignature(replaced));
+    ASSERT_TRUE(hasPngSignature(owned));
+    auto const                 staged = temp.child("replacement.png");
+    std::vector<uint8_t> const replacement{'n', 0, 'w', 0xff};
+    std::ofstream(staged, std::ios::binary)
+        .write(reinterpret_cast<char const*>(replacement.data()), static_cast<std::streamsize>(replacement.size()));
+    std::filesystem::rename(staged, replaced);
+    ASSERT_TRUE(readAllBytes(replaced) == replacement);
+
+    writer.requestCancel();
+    writer.wait();
+    EXPECT_EQ(writer.status().state, FrameWriterState::Cancelled);
+    EXPECT_TRUE(std::filesystem::is_directory(output));
+    EXPECT_TRUE(readAllBytes(replaced) == replacement);
+    EXPECT_FALSE(std::filesystem::exists(owned));
+    EXPECT_FALSE(std::filesystem::exists(output / "frame_000000.png"));
+}
+
 TEST(PngSequenceWriterTest, CancelRemovesEmptyNewDirectory) {
     ScopedStbImageCodec const codec;
     ScopedTempDir const       temp("png_cancel_empty");

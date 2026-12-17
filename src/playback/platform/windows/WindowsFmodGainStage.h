@@ -11,12 +11,11 @@ class WindowsFmodGainStage final : public ports::IGameAudioGainStage {
 public:
     ~WindowsFmodGainStage() override = default;
 
-    void applyGain(float targetGain, bool allowStageChange) override;
-
-    void reset() override;
+    [[nodiscard]] bool apply(float gain, bool active) noexcept override;
+    [[nodiscard]] bool reset() noexcept override;
 
 private:
-    void clearStage(core::audio::GainStageDecision decision);
+    void forgetStage() noexcept;
 
     core::audio::GainStageLifecycle             mLifecycle;
     std::shared_ptr<core::audio::GainRampState> mRamp;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 
 namespace playback::core::ui {
 
@@ -23,8 +24,14 @@ public:
     };
 
     struct RulerIntervals {
-        int majorTicks{10};
-        int minorTicks{10};
+        int64_t majorTicks{10};
+        int64_t minorTicks{10};
+    };
+
+    struct RulerBounds {
+        int64_t firstMinor{};
+        int64_t lastTick{-1};
+        int64_t step{};
     };
 
     [[nodiscard]] float zoom() const noexcept { return mZoom; }
@@ -150,22 +157,39 @@ public:
         return ScrollbarThumb{startNorm, endNorm};
     }
 
+    [[nodiscard]] static RulerBounds rulerBounds(ViewRange view, int totalTicks, RulerIntervals intervals) noexcept {
+        if (totalTicks < 0 || intervals.minorTicks <= 0 || intervals.majorTicks <= 0 || !std::isfinite(view.startTick)
+            || !std::isfinite(view.endTick) || view.endTick < view.startTick) {
+            return {};
+        }
+        // INT_MAX rounds up in float. Clamp against the exact recording length before narrowing.
+        auto const bounded = [totalTicks](double tick) {
+            return static_cast<int64_t>(std::clamp(tick, 0.0, static_cast<double>(totalTicks)));
+        };
+        int64_t const start = bounded(std::floor(view.startTick));
+        int64_t const end   = bounded(std::ceil(view.endTick));
+        int64_t       step  = intervals.minorTicks;
+        // Bound draw calls while retaining every fifth mark as a major tick on long recordings.
+        while ((end - start) / step > 4096) step *= 8;
+        return {(start / step) * step, end, step};
+    }
+
     [[nodiscard]] static RulerIntervals
     chooseRulerIntervals(float visibleTicks, float trackWidthPx, float minMajorPx = 76.0f) noexcept {
-        static constexpr std::array<int, 8> kMajorCandidates = {10, 20, 40, 100, 200, 400, 600, 1200};
+        static constexpr std::array<int64_t, 8> kMajorCandidates = {10, 20, 40, 100, 200, 400, 600, 1200};
         if (visibleTicks <= 0.0f || trackWidthPx <= 0.0f || minMajorPx <= 0.0f) {
             return RulerIntervals{10, 10};
         }
         float const pxPerTick = trackWidthPx / visibleTicks;
-        int         major     = kMajorCandidates.back();
-        for (int const candidate : kMajorCandidates) {
+        int64_t     major     = kMajorCandidates.back();
+        for (int64_t const candidate : kMajorCandidates) {
             if (static_cast<float>(candidate) * pxPerTick >= minMajorPx) {
                 major = candidate;
                 break;
             }
         }
 
-        int minor = std::max(10, major);
+        int64_t minor = major;
         if ((major % 5) == 0 && (major / 5) >= 10) {
             minor = major / 5;
         } else if ((major % 4) == 0 && (major / 4) >= 10) {

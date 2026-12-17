@@ -297,6 +297,23 @@ TEST(ReplayPackArchiveTest, ExportThrowsForMissingOrUnreadableIndexedZip) {
     zip_discard(archive);
 }
 
+TEST(ReplayPackArchiveTest, ExportRejectsIndexedZipWithoutManifest) {
+    ScopedTempDir temp("missing_manifest");
+    auto const    root = temp.path() / "resource_packs";
+    writeBytes(root / "index.json", kSinglePackIndex);
+    auto* pack = zip_open(packs::toUtf8(root / "abcdef012345.zip").c_str(), ZIP_CREATE, nullptr);
+    ASSERT_NE(pack, nullptr);
+    std::string const payload = "texture";
+    addZipEntry(pack, "textures/example.png", payload);
+    ASSERT_EQ(zip_close(pack), 0);
+
+    auto* archive = zip_open(packs::toUtf8(temp.path() / "out.zip").c_str(), ZIP_CREATE, nullptr);
+    ASSERT_NE(archive, nullptr);
+    ZipArchiveEntryWriter writer(archive);
+    EXPECT_THROW((void)packs::writeReplayResourcePacks(writer, temp.path()), std::runtime_error);
+    zip_discard(archive);
+}
+
 TEST(ReplayPackArchiveTest, EmbedCompleteWriteMountAndCacheRoundTrip) {
     ScopedTempDir temp("round_trip");
 

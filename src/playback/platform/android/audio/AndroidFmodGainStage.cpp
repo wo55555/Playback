@@ -93,7 +93,7 @@ bool AndroidFmodGainStage::attach(void* system, uint64_t generation, float targe
     if (!isLive(generation)) return false;
     // HEAD runs downstream of the export tap at TAIL.
     if (plugin || api.groupAddDSP(master, FMOD_CHANNELCONTROL_DSP_HEAD, dsp) != FMOD_OK) {
-        if (isLive(generation)) api.dspRelease(dsp);
+        if (isLive(generation) && api.dspRelease(dsp) != FMOD_OK) mDsp = dsp;
         return false;
     }
     mRamp   = std::move(ramp);
@@ -102,48 +102,71 @@ bool AndroidFmodGainStage::attach(void* system, uint64_t generation, float targe
     return true;
 }
 
-void AndroidFmodGainStage::clear(core::audio::GainStageDecision decision) {
-    if (mRamp) mRamp->setTarget(1.0f);
-    if (decision.action == GainStageAction::Detach && mDsp && isLive(decision.expectedGeneration)) {
-        auto const& api = audio::hooks::fmodApi();
-        if (api.groupRemoveDSP && api.dspRelease) {
-            api.groupRemoveDSP(mMaster, mDsp);
-            if (isLive(decision.expectedGeneration)) api.dspRelease(mDsp);
-        }
-    }
+void AndroidFmodGainStage::forgetStage() noexcept {
     mRamp.reset();
     mMaster = mDsp = nullptr;
     mLifecycle.onDetachedOrForgotten();
 }
 
-void AndroidFmodGainStage::applyGain(float targetGain, bool allowStageChange) {
-    mLifecycle.setTargetGain(targetGain);
-    if (mRamp) mRamp->setTarget(targetGain);
-    if (!allowStageChange) return;
-    auto const live     = audio::hooks::currentSystemSnapshot();
-    auto const decision = mLifecycle.planApply(
-        live.system != nullptr,
-        live.generation,
-        allowStageChange,
-        hasRequiredApis(audio::hooks::fmodApi())
-    );
-    if (decision.action == GainStageAction::None) return;
-    if (decision.action != GainStageAction::Attach) {
-        clear(decision);
-        return;
+bool AndroidFmodGainStage::apply(float gain, bool active) noexcept try {
+    if (!active) return reset();
+    if (!std::isfinite(gain) || gain < 0.0f) return false;
+    if (mDsp && !mMaster && !reset()) return false;
+    mLifecycle.setTargetGain(gain);
+    auto const& api   = audio::hooks::fmodApi();
+    bool const  ready = hasRequiredApis(api);
+    for (;;) {
+        auto const live     = audio::hooks::currentSystemSnapshot();
+        auto const decision = mLifecycle.planApply(live.system != nullptr, live.generation, active, ready);
+        switch (decision.action) {
+        case GainStageAction::None: {
+            if (!ready || !live.system || !mDsp || !mMaster || !mRamp) return false;
+            void* master = nullptr;
+            if (api.getMasterChannelGroup(live.system, &master) != FMOD_OK || master != mMaster
+                || !isLive(live.generation))
+                return false;
+            mRamp->setTarget(gain);
+            return true;
+        }
+        case GainStageAction::Forget:
+            forgetStage();
+            continue;
+        case GainStageAction::Detach:
+            return false;
+        case GainStageAction::Attach:
+            break;
+        }
+        if (attach(live.system, live.generation, gain)) {
+            mLifecycle.onAttached(live.generation);
+            return isLive(live.generation);
+        }
+        mLifecycle.onAttachFailed(live.generation);
+        if (isLive(live.generation))
+            ports::logWarn("Preview audio: unable to add the gain stage; preview volume and mute are unavailable");
+        return false;
     }
-    if (attach(live.system, decision.expectedGeneration, targetGain)) {
-        mLifecycle.onAttached(decision.expectedGeneration);
-    } else if (isLive(decision.expectedGeneration)) {
-        mLifecycle.onAttachFailed(decision.expectedGeneration);
-        ports::logWarn("Preview audio: unable to add the gain stage; preview volume and mute are unavailable");
-    }
+} catch (...) {
+    return false;
 }
 
-void AndroidFmodGainStage::reset() {
+bool AndroidFmodGainStage::reset() noexcept {
     mLifecycle.setTargetGain(1.0f);
-    auto const live = audio::hooks::currentSystemSnapshot();
-    clear(mLifecycle.planReset(live.system != nullptr, live.generation));
+    if (mRamp) mRamp->setTarget(1.0f);
+    if (mDsp) {
+        auto const generation = mLifecycle.ownerGeneration();
+        if (!isLive(generation)) {
+            forgetStage();
+            return false;
+        }
+        auto const& api = audio::hooks::fmodApi();
+        if (mMaster) {
+            if (!api.groupRemoveDSP || api.groupRemoveDSP(mMaster, mDsp) != FMOD_OK) return false;
+            mMaster = nullptr; // Retry only release if it fails after removal.
+        }
+        if (!api.dspRelease || !isLive(generation) || api.dspRelease(mDsp) != FMOD_OK) return false;
+    }
+    forgetStage();
+    return true;
 }
 
 } // namespace playback::platform::android

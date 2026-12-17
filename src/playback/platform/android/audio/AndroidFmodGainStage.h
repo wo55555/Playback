@@ -9,12 +9,12 @@ namespace playback::platform::android {
 
 class AndroidFmodGainStage final : public ports::IGameAudioGainStage {
 public:
-    void applyGain(float targetGain, bool allowStageChange) override;
-    void reset() override;
+    [[nodiscard]] bool apply(float gain, bool active) noexcept override;
+    [[nodiscard]] bool reset() noexcept override;
 
 private:
     bool attach(void* system, uint64_t generation, float targetGain);
-    void clear(core::audio::GainStageDecision decision);
+    void forgetStage() noexcept;
 
     core::audio::GainStageLifecycle             mLifecycle;
     std::shared_ptr<core::audio::GainRampState> mRamp;

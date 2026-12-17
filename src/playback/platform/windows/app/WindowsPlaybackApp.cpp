@@ -198,7 +198,9 @@ WindowsPlaybackApp::~WindowsPlaybackApp() {
     } else {
         detachEditorRuntime();
         mPlatformBundle.recordingHost.reset();
-        if (mPlatformBundle.gameAudioGainStage) mPlatformBundle.gameAudioGainStage->reset();
+        if (mPlatformBundle.gameAudioGainStage && !mPlatformBundle.gameAudioGainStage->reset()) {
+            ports::logWarn("Unable to reset game audio gain");
+        }
     }
 
     unregisterPlatformPorts(mPlatformBundle);
@@ -372,7 +374,9 @@ bool WindowsPlaybackApp::unhook() {
     if (mReplaySessionAdapter) mReplaySessionAdapter->resetExport();
     if (recordingHost) recordingHost->prepareForDisable();
     detachEditorRuntime();
-    if (mPlatformBundle.gameAudioGainStage) mPlatformBundle.gameAudioGainStage->reset();
+    if (mPlatformBundle.gameAudioGainStage && !mPlatformBundle.gameAudioGainStage->reset()) {
+        ports::logWarn("Unable to reset game audio gain");
+    }
     mLevelId.clear();
     mMode.store(PlaybackMode::Unknown);
     mCameraRenderInstalled = false;

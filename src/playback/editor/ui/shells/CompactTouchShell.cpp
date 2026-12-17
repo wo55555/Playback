@@ -23,6 +23,7 @@
 #include <array>
 #include <cfloat>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <optional>
 #include <string>
@@ -283,7 +284,7 @@ void applyStepTick(EditorShellPanels& panels, EditorFrameContext const& ctx, int
         ctx.submitAction({playback::state::EditorActionType::TogglePause});
     }
     int const cur    = panels.timeline.displayTick(ctx);
-    int const target = std::clamp(cur + delta, 0, std::max(0, totalTicks));
+    int const target = static_cast<int>(std::clamp<int64_t>(int64_t{cur} + delta, 0, std::max(0, totalTicks)));
     if (target != cur) {
         panels.timeline.seekTo(ctx, target);
     }
@@ -702,8 +703,8 @@ void drawPreviewTimelineWell(
                     }
                 }
                 float const norm = std::clamp((io.MousePos.x - trackMinX) / trackW, 0.0f, 1.0f);
-                int const   seek =
-                    std::clamp(static_cast<int>(std::lround(zoomModel.normToTick(norm, totalTicksF))), 0, totalTicks);
+                auto const  tick = std::llround(zoomModel.normToTick(norm, totalTicksF));
+                int const   seek = static_cast<int>(std::clamp<int64_t>(tick, 0, totalTicks));
                 panels.timeline.seekTo(ctx, seek);
                 lastObservedTick = seek;
             } else {
@@ -724,18 +725,16 @@ void drawPreviewTimelineWell(
     auto const  intervals = core::ui::CompactTimelineZoomModel::chooseRulerIntervals(visibleTicks, trackW, 76.0f * s);
     ImFont*     font      = ImGui::GetFont();
     float const rulerFontSize = std::max(10.0f, ImGui::GetFontSize() * 0.76f);
-    int const   firstMinor =
-        std::max(0, (static_cast<int>(std::floor(view.startTick)) / intervals.minorTicks) * intervals.minorTicks);
-    int const lastTick      = std::min(totalTicks, static_cast<int>(std::ceil(view.endTick)));
-    float     nextLabelMinX = wellMin.x - 100.0f;
+    auto const [firstMinor, lastTick, step] = zoomModel.rulerBounds(view, totalTicks, intervals);
+    float nextLabelMinX                     = wellMin.x - 100.0f;
 
-    for (int tick = firstMinor; tick <= lastTick; tick += intervals.minorTicks) {
+    for (int64_t tick = firstMinor; step > 0 && tick <= lastTick; tick += step) {
         float const tx = tickToX(static_cast<float>(tick));
         if (tx < wellMin.x - 1.0f || tx > wellMax.x + 1.0f) continue;
         bool const isMajor = (tick % intervals.majorTicks) == 0;
         if (isMajor) {
             dl->AddLine({tx, wellMin.y + 1.0f}, {tx, wellMin.y + 6.5f * s}, IM_COL32(255, 255, 255, 76), 1.0f);
-            std::string const label = widgets::formatTickCompact(tick);
+            std::string const label = widgets::formatTickCompact(static_cast<int>(tick));
             ImVec2 const      lSz   = font->CalcTextSizeA(rulerFontSize, FLT_MAX, 0.0f, label.c_str());
             if (tx >= nextLabelMinX && (tx + 3.0f * s + lSz.x) <= (wellMax.x - 4.0f * s)) {
                 dl->AddText(
@@ -1049,10 +1048,12 @@ void drawReadOnlyPreviewTrack(
 
     // Ruler ticks without duplicate center tick text.
     float const rulerH = 20.0f * s;
-    int const   minVis = std::max(0, centerTick - 400);
-    int const   maxVis = std::min(totalTicks, centerTick + 400);
-    int const   firstT = (minVis / 20) * 20;
-    for (int t = firstT; t <= maxVis; t += 20) {
+    constexpr int64_t step   = 20;
+    static_assert(step > 0);
+    int64_t const minVis = std::max<int64_t>(0, int64_t{centerTick} - 400);
+    int64_t const maxVis = std::min<int64_t>(totalTicks, int64_t{centerTick} + 400);
+    int64_t const firstT = (minVis / step) * step;
+    for (int64_t t = firstT; t <= maxVis; t += step) {
         float const tx    = centerX + static_cast<float>(t - centerTick) * pxPerTick;
         bool const  major = (t % 100) == 0;
         dl->AddLine(
@@ -1797,8 +1798,8 @@ void CompactTouchShell::draw(EditorShellPanels& panels, EditorFrameContext const
                 }
                 if (mOverviewDragged) {
                     float const norm = std::clamp((io.MousePos.x - ovMin.x) / std::max(1.0f, ovW), 0.0f, 1.0f);
-                    int const   seek =
-                        std::clamp(static_cast<int>(std::lround(norm * static_cast<float>(totalTicks))), 0, totalTicks);
+                    auto const  tick = std::llround(norm * static_cast<double>(totalTicks));
+                    int const   seek = static_cast<int>(std::clamp<int64_t>(tick, 0, totalTicks));
                     panels.timeline.seekTo(ctx, seek);
                 }
             } else {

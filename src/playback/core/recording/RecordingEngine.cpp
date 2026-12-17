@@ -531,7 +531,7 @@ void RecordingEngine::discard() {
             return;
         }
         ticks = mRecordedTicks.load(std::memory_order_acquire);
-        abortRecordingLocked();
+        abortRecordingLocked(/*discardStaging=*/true);
     }
     restorePassiveCaptureState();
     ports::logInfo("RecordingEngine: discarded recording (ticks={})", ticks);
@@ -814,7 +814,10 @@ void RecordingEngine::recordLocalViewFrame(float alpha) { recordLocalViewForSess
 void RecordingEngine::recordLocalViewForSession(uint64_t generation, float alpha) {
     if (mLocalView.sampleRate() <= 20 || mState.load(std::memory_order_acquire) != State::Recording) {
         std::lock_guard lock(mSessionCommitMutex);
-        if (sessionGeneration() == generation) mLocalView.discardFrames();
+        // Closing owns the queued frames until the final tick consumes them.
+        if (sessionGeneration() == generation && mState.load(std::memory_order_acquire) != State::Closing) {
+            mLocalView.discardFrames();
+        }
         return;
     }
 
@@ -1871,20 +1874,21 @@ bool RecordingEngine::finishCurrentChunkLocked(bool close) {
 
 void RecordingEngine::failRecordingLocked(std::string_view reason) {
     mLastError.assign(reason);
-    ports::logError("RecordingEngine: recording cancelled: {}", reason);
+    ports::logError("RecordingEngine: recording failed: {}", reason);
     mBackend.onRecordingFailed(reason);
-    abortRecordingLocked();
+    abortRecordingLocked(/*discardStaging=*/false);
 }
 
-void RecordingEngine::abortRecordingLocked() {
+void RecordingEngine::abortRecordingLocked(bool discardStaging) {
     transitionSessionLocked(State::Idle);
     abortDimensionTransitionStagingLocked(true);
     mBackend.cancelThumbnailCapture(mActiveSessionIdentity.sessionId);
     mBackend.onRecordingAborted();
-    if (mArchiveWriter) {
+    if (discardStaging && mArchiveWriter) {
         mArchiveWriter->cancel();
-        mArchiveWriter.reset();
     }
+    // Destruction joins the worker without deleting previously committed chunks on failure.
+    mArchiveWriter.reset();
     resetActiveRecordingStateLocked();
     clearMemorySounds();
     clearModData();

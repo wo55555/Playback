@@ -709,6 +709,75 @@ TEST(ArchiveRoundtripTest, AsyncWriterExportAndReaderRoundtripMixedPacketsAndPro
     return {name, std::vector<uint8_t>(bytes.begin(), bytes.end())};
 }
 
+void stageLegacyTick(std::filesystem::path const& staging, bool splitCaches) {
+    auto meta           = testing::builders::makeSampleMeta();
+    meta.totalTicks     = 1;
+    meta.storageVersion = 0;
+    meta.chunks.insert("chunk_0.bin", PlaybackChunkMeta{1, false});
+    PlaybackChunkWriter writer;
+    writer.writeHeader();
+    writer.startSnapshot();
+    writer.writeSnapshotContext(makeInitialSnapshotContext());
+    if (splitCaches) {
+        writer.writeLevelChunkCached(0);
+        writer.writeSubChunkCached(0);
+    }
+    writer.endSnapshot();
+    writer.writeNextTick();
+    writeFileBytes(staging / "metadata.json", meta.toJson());
+    writeFileBytes(staging / "chunk_0.bin", writer.popBuffer());
+}
+
+TEST(ArchiveRoundtripTest, ExporterRejectsUnindexedPackAndPreservesStaging) {
+    ScopedTempDir          temp("unindexed_pack");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+    auto const             staging = temp.child("staging");
+    auto const             output  = temp.child("export.mcpr");
+    auto const             pack    = staging / "resource_packs/abcdef012345.zip";
+    stageLegacyTick(staging, false);
+    std::filesystem::create_directories(pack.parent_path());
+    std::vector<ports::ZipWriteEntry> const entries{archiveEntry("manifest.json", "{}")};
+    std::string                             err;
+    ASSERT_TRUE(zipPort.get().writeArchive(pack, entries, err)) << err;
+    EXPECT_FALSE(ReplayArchiveExporter::exportReplay(staging, output, "Unindexed"));
+    EXPECT_FALSE(std::filesystem::exists(output));
+    EXPECT_TRUE(zipPort.get().hasEntry(pack, "manifest.json"));
+    ASSERT_TRUE(std::filesystem::remove(pack));
+    EXPECT_TRUE(ReplayArchiveExporter::exportReplay(staging, output, "Recovered"));
+}
+
+TEST(ArchiveRoundtripTest, ExporterPreservesDistinctLegacySplitCachesAtIndexZero) {
+    ScopedTempDir          temp("export_split_cache");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+    auto const             staging = temp.child("staging");
+    auto const             output  = temp.child("split.mcpr");
+    stageLegacyTick(staging, true);
+    std::string level, sub;
+    ASSERT_TRUE(core::format::encodeChunkCache({"level_zero"}, level));
+    ASSERT_TRUE(core::format::encodeChunkCache({"sub_zero"}, sub));
+    writeFileBytes(staging / "level_chunk_caches/0.bin", level);
+    writeFileBytes(staging / "sub_chunk_caches/0.bin", sub);
+    ASSERT_TRUE(ReplayArchiveExporter::exportReplay(staging, output, "Split"));
+    auto& zip = zipPort.get();
+    EXPECT_TRUE(zip.hasEntry(output, "level_chunk_caches/0.bin"));
+    EXPECT_TRUE(zip.hasEntry(output, "sub_chunk_caches/0.bin"));
+    PlaybackArchiveReader          reader;
+    std::string                    err;
+    std::vector<ReplayPacketEvent> packets;
+    PlaybackSnapshotContext        context{};
+    ASSERT_TRUE(reader.open(zip, output, &err)) << err;
+    ASSERT_TRUE(reader.loadChunkSnapshot(0, packets, &context, &err)) << err;
+    ASSERT_EQ(packets.size(), 2u);
+    EXPECT_EQ(packets[0].packetId, PacketIds::FullChunkData);
+    EXPECT_EQ(packets[0].payload, "level_zero");
+    EXPECT_EQ(packets[1].packetId, PacketIds::SubChunkPacket);
+    EXPECT_EQ(packets[1].payload, "sub_zero");
+}
+
 TEST(ArchiveRoundtripTest, ReaderFallsBackToLegacyCacheAndExporterNormalizesIt) {
     ScopedTempDir          temp("legacy_single_cache");
     FakePlatformHost       host(temp.path());

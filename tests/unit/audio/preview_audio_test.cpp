@@ -16,14 +16,20 @@ namespace {
 
 class RecordingGainStage final : public ports::IGameAudioGainStage {
 public:
-    void applyGain(float targetGain, bool allowStageChange) override {
-        lastTargetGain       = targetGain;
-        lastAllowStageChange = allowStageChange;
+    [[nodiscard]] bool apply(float gain, bool active) noexcept override {
+        lastTargetGain       = gain;
+        lastAllowStageChange = active;
         ++applyCount;
+        return applyResult;
     }
 
-    void reset() override { ++resetCount; }
+    [[nodiscard]] bool reset() noexcept override {
+        ++resetCount;
+        return resetResult;
+    }
 
+    bool  applyResult{true};
+    bool  resetResult{true};
     float lastTargetGain{0.0f};
     bool  lastAllowStageChange{false};
     int   applyCount{0};
@@ -147,6 +153,39 @@ TEST(PreviewAudioTest, GainOperationsReturnFalseWithoutRegisteredStage) {
     ScopedPreviewAudioGuard guard(nullptr);
     EXPECT_FALSE(ports::applyGameAudioGain(0.4f, true));
     EXPECT_FALSE(ports::resetGameAudioGain());
+}
+
+TEST(PreviewAudioTest, PreviewRetriesFailedGainUntilRegisteredStageRecovers) {
+    testing::fakes::FakePlatformHost       host;
+    testing::fakes::ScopedFakePlatformHost scopedHost(host);
+    RecordingGainStage                     stage;
+    ScopedPreviewAudioGuard                guard(&stage);
+    preview::reset();
+    preview::setVolume(0.4f);
+    stage.applyResult = false;
+    EXPECT_FALSE(ports::applyGameAudioGain(0.4f, true));
+    EXPECT_EQ(stage.applyCount, 1);
+
+    preview::update(true, false, false, false);
+    EXPECT_EQ(stage.applyCount, 2);
+    ASSERT_EQ(host.logs.size(), 1u);
+    EXPECT_EQ(host.logs.front().first, ports::LogLevel::Warn);
+    preview::update(true, false, false, false);
+    EXPECT_EQ(stage.applyCount, 3);
+    EXPECT_EQ(host.logs.size(), 1u);
+
+    stage.applyResult = true;
+    preview::update(true, false, false, false);
+    EXPECT_EQ(stage.applyCount, 4);
+    EXPECT_FLOAT_EQ(stage.lastTargetGain, 0.4f);
+    EXPECT_TRUE(stage.lastAllowStageChange);
+    EXPECT_EQ(host.logs.size(), 1u);
+
+    // A successful update clears the warning latch for the next failure.
+    stage.applyResult = false;
+    preview::update(true, false, false, false);
+    EXPECT_EQ(host.logs.size(), 2u);
+    preview::reset();
 }
 
 TEST(PreviewAudioTest, PreviewRecoversWhenGainStageRegistersLate) {

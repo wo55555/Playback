@@ -1087,6 +1087,30 @@ TEST(TouchAndInputCoreTest, CompactTimelineZoomPanRulerAndScrollbar) {
     EXPECT_EQ(r3.minorTicks, 10);
 }
 
+TEST(TouchAndInputCoreTest, UnzoomedCompactRulerTerminatesNearIntMax) {
+    CompactTimelineZoomModel const model;
+    for (int const durationTicks : {2147483520, std::numeric_limits<int>::max()}) {
+        auto const view                         = model.viewRange(static_cast<float>(durationTicks));
+        auto const intervals                    = model.chooseRulerIntervals(view.endTick - view.startTick, 760.0f);
+        auto const [firstMinor, lastTick, step] = model.rulerBounds(view, durationTicks, intervals);
+        ASSERT_EQ(firstMinor, 0);
+        ASSERT_EQ(lastTick, durationTicks);
+        ASSERT_TRUE(step > 0 && step <= durationTicks);
+
+        int     count    = 0;
+        int64_t previous = -1;
+        auto    tick     = firstMinor;
+        for (; tick <= lastTick; tick += step) {
+            ASSERT_TRUE(++count <= 4097);
+            ASSERT_TRUE(tick >= 0 && tick > previous);
+            previous = tick;
+        }
+        EXPECT_TRUE(count > 1);
+        // The terminating increment must pass INT_MAX without wrapping.
+        EXPECT_TRUE(tick > std::numeric_limits<int>::max());
+    }
+}
+
 TEST(TouchAndInputCoreTest, CompactMovementAutoHideAndFreeCameraMotionDetector) {
     CompactMovementAutoHide autoHide;
     EXPECT_FALSE(autoHide.isHidden());

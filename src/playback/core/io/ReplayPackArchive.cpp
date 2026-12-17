@@ -91,7 +91,6 @@ ZipPackResult zipPackDirectory(
     auto part  = destination;
     part      += ".part";
     std::filesystem::remove(part, ec);
-    std::filesystem::remove(destination, ec);
 
     auto discardPart = [&] {
         std::error_code removeError;
@@ -206,6 +205,7 @@ bool writeJsonFile(std::filesystem::path const& file, nlohmann::json const& json
         std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
         if (!output) return false;
         output << json.dump(2);
+        output.close();
         if (!output) return false;
     }
     std::error_code ec;
@@ -421,17 +421,25 @@ void pruneCache(std::filesystem::path const& sharedTempDir, std::filesystem::pat
 
 nlohmann::json readIndexFile(std::filesystem::path const& root) {
     auto index = readJsonFile(root / "index.json");
-    if (index && index->contains("packs") && (*index)["packs"].is_array()) return *index;
+    if (index && parseIndex(*index)) return *index;
     return {
         {"formatVersion", IndexFormat            },
         {"packs",         nlohmann::json::array()}
     };
 }
 
-bool packAlreadyPresent(std::filesystem::path const& root, std::string const& folder) {
+bool packOnDisk(std::filesystem::path const& root, std::string const& folder) {
     std::error_code ec;
     if (std::filesystem::is_regular_file(root / (folder + ".zip"), ec)) return true;
     return std::filesystem::is_directory(root / folder, ec);
+}
+
+bool writeIndexFile(std::filesystem::path const& root, nlohmann::json const& index) {
+    if (!parseIndex(index) || !writeJsonFile(root / "index.json", index)) {
+        ports::logWarn("Unable to write the embedded resource pack index");
+        return false;
+    }
+    return true;
 }
 
 bool embedPack(
@@ -443,21 +451,22 @@ bool embedPack(
 ) {
     auto zipped = zipPackDirectory(source, root / (pack.folder + ".zip"), stopRequested);
     if (zipped.status != ZipPackStatus::Ok) return false;
-    index["packs"].push_back({
+    // Only publish the new in-memory index after the corresponding disk update succeeds.
+    auto  next  = index;
+    auto& packs = next["packs"];
+    auto  existing =
+        std::find_if(packs.begin(), packs.end(), [&](auto const& item) { return item["folder"] == pack.folder; });
+    nlohmann::json entry{
         {"uuid",    pack.uuid   },
         {"version", pack.version},
         {"folder",  pack.folder },
         {"files",   zipped.files},
         {"bytes",   zipped.bytes},
-    });
-    return true;
-}
-
-bool writeIndexFile(std::filesystem::path const& root, nlohmann::json const& index) {
-    if (!writeJsonFile(root / "index.json", index)) {
-        ports::logWarn("Unable to write the embedded resource pack index");
-        return false;
-    }
+    };
+    if (existing == packs.end()) packs.push_back(std::move(entry));
+    else *existing = std::move(entry);
+    if (!writeIndexFile(root, next)) return false;
+    index = std::move(next);
     return true;
 }
 
@@ -490,6 +499,7 @@ bool clonePackZip(
         return false;
     }
 
+    if (zip_name_locate(source.get(), "manifest.json", 0) < 0) return false;
     auto const count = zip_get_num_entries(source.get(), 0);
     if (count < 0) return false;
     for (zip_int64_t i = 0; i < count; ++i) {
@@ -526,6 +536,7 @@ bool clonePackDirectory(
     std::string const&           folder,
     PackExportStats&             stats
 ) {
+    bool hasManifest = false;
     for (auto const& entry : std::filesystem::recursive_directory_iterator(directory)) {
         if (entry.is_directory() || entry.path().extension() == ".tmp") continue;
         if (!entry.is_regular_file()) return false;
@@ -535,10 +546,11 @@ bool clonePackDirectory(
         auto size      = entry.file_size();
         auto entryName = std::string(ArchiveRoot) + folder + "/" + relativeName;
         if (!storePackFile(writer, entryName, entry.path(), static_cast<size_t>(size))) return false;
+        if (relativeName == "manifest.json") hasManifest = true;
         stats.bytes += size;
         ++stats.entries;
     }
-    return true;
+    return hasManifest;
 }
 
 } // namespace
@@ -685,13 +697,21 @@ EmbedJobResult embedServerPacks(
         for (auto const& pack : snapshot.announced) {
             if (isStopRequested(stopRequested)) break;
             if (pack.directory.empty()) continue;
-            if (packAlreadyPresent(root, pack.folder)) {
+            auto const& packs = index["packs"];
+            if (std::any_of(
+                    packs.begin(),
+                    packs.end(),
+                    [&](auto const& item) {
+                        return item["folder"] == pack.folder && item["uuid"] == pack.uuid
+                            && item["version"] == pack.version;
+                    }
+                )
+                && packOnDisk(root, pack.folder)) {
                 ++result.present;
                 continue;
             }
             if (embedPack(root, index, pack, pack.directory, stopRequested)) {
                 ++result.zipped;
-                writeIndexFile(root, index);
             } else {
                 ++result.failed;
             }
@@ -746,6 +766,7 @@ size_t completeServerPacks(std::filesystem::path const& recordDir) {
         auto                            index = readIndexFile(root);
         std::unordered_set<std::string> present;
         for (auto const& pack : index["packs"]) {
+            if (!packOnDisk(root, pack.at("folder").get<std::string>())) continue;
             present.insert(packKey(pack.value("uuid", std::string{}), pack.value("version", std::string{})));
         }
 
@@ -781,9 +802,8 @@ size_t completeServerPacks(std::filesystem::path const& recordDir) {
                     if (found == missing.end()) continue;
                     if (embedPack(root, index, found->second, it->path(), nullptr)) {
                         ++copied;
-                        writeIndexFile(root, index);
+                        missing.erase(found);
                     }
-                    missing.erase(found);
                 }
                 ec.clear();
             }
@@ -803,7 +823,12 @@ PackExportStats writeReplayResourcePacks(ports::IArchiveEntryWriter& writer, std
     PackExportStats stats;
     auto const      root      = recordDir / "resource_packs";
     auto const      indexPath = root / "index.json";
-    if (!std::filesystem::exists(indexPath)) return stats;
+    if (!std::filesystem::exists(indexPath)) {
+        if (std::filesystem::exists(root) && !std::filesystem::is_empty(root)) {
+            throw std::runtime_error("Missing resource_packs/index.json for staged packs");
+        }
+        return stats;
+    }
     auto const index = readJsonFile(indexPath);
     if (!index || !parseIndex(*index)) throw std::runtime_error("resource_packs/index.json is malformed or unreadable");
     if (!storePackFile(writer, IndexEntry, indexPath, static_cast<size_t>(std::filesystem::file_size(indexPath)))) {

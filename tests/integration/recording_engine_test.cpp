@@ -38,6 +38,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -374,6 +375,38 @@ void stageOneTick(RecordingEngine& engine) {
     engine.onGameTick(1, 0);
     ASSERT_TRUE(engine.finishToPending(&err)) << err;
     ASSERT_TRUE(engine.hasPendingRecording());
+}
+
+TEST(RecordingEngineTest, WriterFailurePreservesCommittedStagingButDiscardDeletesIt) {
+    ScopedTempDir          temp("recording_writer_failure");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    FakeRecordingBackend   backend;
+    RecordingEngine        engine(backend, temp.child("replays"));
+    engine.setChunkDurationTicks(1);
+    std::string err;
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    auto const cancelled = backend.lastStagingDir;
+    ASSERT_TRUE(std::filesystem::is_directory(cancelled));
+    engine.discard();
+    EXPECT_FALSE(std::filesystem::exists(cancelled));
+
+    ASSERT_TRUE(engine.startRecording(&err)) << err;
+    auto const staging = backend.lastStagingDir;
+    // The FIFO writer must publish chunk 0 and its metadata before this open fails.
+    ASSERT_TRUE(std::filesystem::create_directory(staging / "chunk_1.bin"));
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (engine.isRecording() && std::chrono::steady_clock::now() < deadline) {
+        engine.onGameTick(1, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_FALSE(engine.isRecording());
+    auto const meta = ReplayArchiveExporter::tryReadMeta(staging / "metadata.json");
+    ASSERT_TRUE(meta.has_value());
+    EXPECT_EQ(meta->chunks.size(), 1u);
+    EXPECT_TRUE(meta->chunks.contains("chunk_0.bin"));
+    ASSERT_TRUE(std::filesystem::is_regular_file(staging / "chunk_0.bin"));
+    EXPECT_GT(std::filesystem::file_size(staging / "chunk_0.bin"), 0u);
 }
 
 TEST(RecordingEngineTest, ExportReplayRejectsMissingChunkAndMissingCachePreservingStaging) {
