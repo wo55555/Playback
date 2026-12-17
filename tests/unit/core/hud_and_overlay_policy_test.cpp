@@ -182,7 +182,7 @@ TEST(HudAndOverlayPolicyTest, OverlayPolicyComputesWindowsSurfaceAndForcedExport
     EXPECT_TRUE(disallowed.cameraOverrideActive);
     EXPECT_FALSE(disallowed.nativeEditControl);
     EXPECT_FALSE(disallowed.suppressPreview);
-    EXPECT_TRUE(disallowed.consumeAllInput);
+    EXPECT_FALSE(disallowed.consumeAllInput);
 
     OverlayFrameInputs unforcedExportInputs{};
     unforcedExportInputs.allowUi            = true;
@@ -267,17 +267,20 @@ TEST(HudAndOverlayPolicyTest, OverlayPolicyComputesAndroidTransitionNativeEditAn
     popupConsumeInputs.popupOpen          = true;
     EXPECT_TRUE(evaluateOverlayFramePolicy(popupConsumeInputs).consumeAllInput);
 
-    OverlayFrameInputs orbitConsumeInputs     = freeCamEditorInputs;
+    OverlayFrameInputs orbitConsumeInputs{};
     orbitConsumeInputs.followThirdPersonOrbit = true;
     EXPECT_TRUE(evaluateOverlayFramePolicy(orbitConsumeInputs).consumeAllInput);
 
     OverlayFrameInputs hideMovementConsumeInputs{};
     hideMovementConsumeInputs.hideNativeMovementControls = true;
-    EXPECT_TRUE(evaluateOverlayFramePolicy(hideMovementConsumeInputs).consumeAllInput);
+    EXPECT_FALSE(evaluateOverlayFramePolicy(hideMovementConsumeInputs).consumeAllInput);
 
     OverlayFrameInputs hideMovementEditorInputs         = freeCamEditorInputs;
     hideMovementEditorInputs.hideNativeMovementControls = true;
-    EXPECT_TRUE(evaluateOverlayFramePolicy(hideMovementEditorInputs).consumeAllInput);
+    auto const hidden = evaluateOverlayFramePolicy(hideMovementEditorInputs);
+    EXPECT_FALSE(hidden.consumeAllInput);
+    EXPECT_TRUE(hidden.nativeEditControl);
+    EXPECT_TRUE(hidden.suppressPreview);
 }
 
 } // namespace

@@ -39,9 +39,8 @@ struct OverlayFrameDecision {
     d.cameraOverrideActive = d.editorOpen || in.exportActive;
     d.nativeEditControl    = d.editorOpen && !in.exportActive && !d.browserOpen && !d.recordDialog;
     d.suppressPreview      = d.nativeEditControl && !in.autoPreviewEnabled;
-    d.consumeAllInput      = d.browserOpen || d.recordDialog || in.exportActive || in.popupOpen
-                     || in.hideNativeMovementControls
-                     || (d.editorOpen && !in.exportActive && in.followThirdPersonOrbit);
+    d.consumeAllInput =
+        d.browserOpen || d.recordDialog || d.exportOverlay || in.popupOpen || in.followThirdPersonOrbit;
     return d;
 }
 

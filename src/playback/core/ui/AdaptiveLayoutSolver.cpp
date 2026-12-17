@@ -328,8 +328,7 @@ EditorLayoutSolution solveEditorLayout(EditorLayoutInput const& input) noexcept 
         out.contextStripRect       = RectF{};
         out.jogWheelRect           = RectF{};
         out.useFixedCenterPlayhead = false;
-        out.hideNativeMovementControls =
-            input.multiTrackOpen || input.inspectorOpen || input.modalOpen || input.tickInputOpen;
+        out.hideNativeMovementControls = input.modalOpen || input.tickInputOpen;
         out.showVirtualCameraRig =
             input.uiMetrics.showVirtualJoystick && !input.focusCleanMode && !out.hideNativeMovementControls;
 

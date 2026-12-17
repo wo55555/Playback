@@ -754,8 +754,9 @@ bool AndroidInputBridge::handleTouchFromUiThread(int action, int pointerId, floa
     x *= mCoordScaleX.load(std::memory_order_relaxed);
     y *= mCoordScaleY.load(std::memory_order_relaxed);
 
-    uint64_t const nowMs = monotonicNowMs();
-    if (mHasMousePos.load(std::memory_order_acquire)) {
+    uint64_t const nowMs        = monotonicNowMs();
+    int const      maskedAction = action & 0xFF;
+    if (maskedAction != kActionCancel && mHasMousePos.load(std::memory_order_acquire)) {
         uint64_t const lastMouseMs = mLastJavaMouseEventMs.load(std::memory_order_acquire);
         if (nowMs >= lastMouseMs && (nowMs - lastMouseMs) <= kMouseDedupeWindowMs) {
             float const dx = x - mLastMouseX.load(std::memory_order_relaxed);
@@ -771,26 +772,28 @@ bool AndroidInputBridge::handleTouchFromUiThread(int action, int pointerId, floa
 
     mTouchEventCount.fetch_add(1, std::memory_order_relaxed);
 
-    int const maskedAction = action & 0xFF;
-    bool      consume      = false;
+    bool consume = false;
     {
         std::lock_guard lock(mPointerMutex);
         consume = mPointerTracker.routeTouch(androidActionToTouchPointerAction(maskedAction), pointerId, x, y);
     }
 
-    if (!consume) {
-        std::lock_guard lock(mQueueMutex);
-        if (mPassthroughTouchQueue.size() < kMaxQueuedTouchEvents) {
-            mPassthroughTouchQueue.push_back(QueuedTouch{action, pointerId, x, y, nowMs});
-        }
-        return false;
-    }
-
     std::lock_guard lock(mQueueMutex);
-    if (mTouchQueue.size() < kMaxQueuedTouchEvents) {
-        mTouchQueue.push_back(QueuedTouch{action, pointerId, x, y, nowMs});
+    auto const      enqueue = [&](std::vector<QueuedTouch>& queue) {
+        if (queue.size() >= kMaxQueuedTouchEvents) {
+            if (maskedAction != kActionCancel) return;
+            queue.pop_back();
+        }
+        queue.push_back(QueuedTouch{action, pointerId, x, y, nowMs});
+    };
+    if (maskedAction == kActionCancel) {
+        // routeTouch cleared all captures; both recognizers must see the end of the stream.
+        enqueue(mTouchQueue);
+        enqueue(mPassthroughTouchQueue);
+    } else {
+        enqueue(consume ? mTouchQueue : mPassthroughTouchQueue);
     }
-    return true;
+    return consume;
 }
 
 bool AndroidInputBridge::handleKeyFromUiThread(int keyCode, uint32_t unicodeChar, bool down) {
@@ -961,7 +964,9 @@ void AndroidInputBridge::releaseAllForPause() {
             mMouseQueue.push_back(rel);
         }
     }
-    mTouchQueue.push_back(QueuedTouch{kActionCancel, 0, 0.0f, 0.0f, nowMs});
+    QueuedTouch const cancel{kActionCancel, 0, 0.0f, 0.0f, nowMs};
+    mTouchQueue.push_back(cancel);
+    mPassthroughTouchQueue.push_back(cancel);
 }
 
 void AndroidInputBridge::drainFrameToImGui(
@@ -1069,7 +1074,6 @@ void AndroidInputBridge::drainFrameToImGui(
             }
             mActivePointers.clear();
             mGesture.onTouchCancel();
-            mPassthroughGesture.onTouchCancel();
             addOrUpdatePointer(ev.pointerId);
             mGesture.onTouchDown(ev.pointerId, ev.x, ev.y, ev.timeMs);
             mPrimaryPointerId    = ev.pointerId;
@@ -1079,7 +1083,6 @@ void AndroidInputBridge::drainFrameToImGui(
             io.AddMouseButtonEvent(0, true);
             break;
         case kActionPointerDown:
-            mPassthroughGesture.onTouchCancel();
             addOrUpdatePointer(ev.pointerId);
             if (!mPrimaryPointerId.has_value()) {
                 mGesture.onTouchDown(ev.pointerId, ev.x, ev.y, ev.timeMs);
@@ -1137,9 +1140,10 @@ void AndroidInputBridge::drainFrameToImGui(
             int const masked = ev.action & 0xFF;
             switch (masked) {
             case kActionDown:
-                mPassthroughGesture.onTouchCancel();
-                mPassthroughGesture.onTouchDown(ev.pointerId, ev.x, ev.y, ev.timeMs);
-                break;
+                if (mPassthroughGesture.activeTouchCount() == 0) {
+                    mPassthroughGesture.onTouchCancel();
+                }
+                [[fallthrough]];
             case kActionPointerDown:
                 mPassthroughGesture.onTouchDown(ev.pointerId, ev.x, ev.y, ev.timeMs);
                 break;

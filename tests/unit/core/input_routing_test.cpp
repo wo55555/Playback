@@ -306,5 +306,57 @@ TEST(InputRoutingTest, TouchPointerTrackerTracksPerPointerCaptureAndCancel) {
     EXPECT_TRUE(tracker.isCaptured(8));
 }
 
+TEST(InputRoutingTest, MovementSurvivesInspectorTapAndMultiTrackDragAcrossPanelBounds) {
+    using Action = TouchPointerAction;
+    TouchPointerTracker        tracker;
+    std::array<RectF, 2> const panels = {
+        RectF{800.0f, 0.0f,   200.0f,  400.0f},
+        RectF{0.0f,   400.0f, 1000.0f, 100.0f}
+    };
+    tracker.setOverlayHitRects(panels, false);
+
+    EXPECT_FALSE(tracker.routeTouch(Action::Down, 0, 80.0f, 320.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::PointerDown, 1, 900.0f, 120.0f));
+    EXPECT_FALSE(tracker.routeTouch(Action::Move, 0, 90.0f, 300.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::PointerUp, 1, 900.0f, 120.0f));
+    EXPECT_EQ(tracker.capturedCount(), 0u);
+
+    EXPECT_TRUE(tracker.routeTouch(Action::PointerDown, 1, 500.0f, 450.0f));
+    EXPECT_FALSE(tracker.routeTouch(Action::Move, 0, 100.0f, 450.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::Move, 1, 500.0f, 200.0f));
+    EXPECT_FALSE(tracker.routeTouch(Action::PointerUp, 0, 900.0f, 120.0f));
+    EXPECT_TRUE(tracker.isCaptured(1));
+    EXPECT_TRUE(tracker.routeTouch(Action::Up, 1, 500.0f, 200.0f));
+    EXPECT_EQ(tracker.capturedCount(), 0u);
+}
+
+TEST(InputRoutingTest, MovingInspectorMidDragOnlyChangesOwnershipForNewDowns) {
+    using Action = TouchPointerAction;
+    TouchPointerTracker  tracker;
+    std::array<RectF, 1> panel{
+        RectF{800.0f, 0.0f, 200.0f, 500.0f}
+    };
+    tracker.setOverlayHitRects(panel, false);
+    EXPECT_FALSE(tracker.routeTouch(Action::Down, 0, 100.0f, 300.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::PointerDown, 1, 900.0f, 200.0f));
+
+    panel[0].x = 0.0f;
+    tracker.setOverlayHitRects(panel, false);
+    EXPECT_FALSE(tracker.routeTouch(Action::Move, 0, 100.0f, 300.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::Move, 1, 900.0f, 200.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::PointerDown, 2, 100.0f, 300.0f));
+    EXPECT_EQ(tracker.capturedCount(), 2u);
+
+    // Android CANCEL terminates the entire stream, even when reported on a game pointer.
+    EXPECT_TRUE(tracker.routeTouch(Action::Cancel, 0, 100.0f, 300.0f));
+    EXPECT_EQ(tracker.capturedCount(), 0u);
+    EXPECT_FALSE(tracker.routeTouch(Action::Move, 1, 100.0f, 300.0f));
+    EXPECT_FALSE(tracker.routeTouch(Action::Move, 2, 100.0f, 300.0f));
+    EXPECT_FALSE(tracker.routeTouch(Action::Down, 1, 900.0f, 200.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::PointerDown, 0, 100.0f, 300.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::PointerUp, 0, 100.0f, 300.0f));
+    EXPECT_FALSE(tracker.routeTouch(Action::Up, 1, 900.0f, 200.0f));
+}
+
 } // namespace
 } // namespace playback::core::ui

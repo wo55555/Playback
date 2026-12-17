@@ -4797,7 +4797,8 @@ class PreviewAndExportCameraReplayBackend final : public playback::testing::Stub
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override {
         ports::ReplayBackendCapabilities caps;
-        caps.usesClientTickLoop = false;
+        caps.usesClientTickLoop      = false;
+        caps.usesFreeCameraViewpoint = usesFreeCameraViewpoint;
         return caps;
     }
     void                                          setUsingPersistentChunks(bool) override {}
@@ -4819,6 +4820,12 @@ public:
     void applyConfigurationPacket(uint16_t, std::string_view) override {}
     void applyGamePacket(uint16_t, std::string_view) override {}
 
+    [[nodiscard]] ports::LivePose readLivePose() const noexcept override { return livePose; }
+    void                          clearCameraOverride() noexcept override {
+        observer.reset();
+        ++clearOverrideCalls;
+    }
+
     void setObserverPose(keyframe::CameraRenderState const& pose) override {
         observer = pose;
         ++observerPoseCalls;
@@ -4831,6 +4838,9 @@ public:
 
     void onExportTimeline(bool active) override { exportTimelineActive = active; }
 
+    bool                                       usesFreeCameraViewpoint{false};
+    ports::LivePose                            livePose{};
+    int                                        clearOverrideCalls{0};
     ports::ReplayWorldState                    world{};
     std::optional<keyframe::CameraRenderState> observer;
     int                                        observerPoseCalls{0};
@@ -4879,6 +4889,132 @@ writeMultiTickRecordedMotionArchive(FakeZipArchive& zip, std::filesystem::path c
         writer.recordTick();
     }
     return writer.finishAndSave(zip, path, error);
+}
+
+TEST(ReplayEngineTest, NativeEditReleasesCameraAfterSyncWhilePausedAndPlaying) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    FakeZipArchive         zip;
+    ScopedFakeZipArchive   scopedZip(zip);
+    std::string            err;
+    auto const             path = "memory/native_edit_motion.playback";
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(zip, path, &err)) << err;
+
+    for (bool const freeViewpoint : {false, true}) {
+        PreviewAndExportCameraReplayBackend backend;
+        backend.usesFreeCameraViewpoint = freeViewpoint;
+        ReplayEngine engine(backend);
+        ASSERT_TRUE(engine.start(path));
+        ASSERT_TRUE(engine.isPaused());
+        engine.setFullscreenNativeControl(true, true);
+
+        // Acknowledge the initial observer placement with the same pose on the next frame.
+        engine.tickFrame(0.05f);
+        ASSERT_TRUE(backend.observer.has_value());
+        auto const seed  = *backend.observer;
+        backend.livePose = {seed.x, seed.y, seed.z, seed.yaw, seed.pitch, seed.fov, true};
+        engine.tickFrame(0.05f);
+        EXPECT_EQ(backend.clearOverrideCalls, 1);
+        EXPECT_FALSE(backend.observer.has_value());
+
+        for (bool const paused : {true, false}) {
+            if (!paused) {
+                ASSERT_TRUE(engine.setPaused(false));
+            }
+            for (int frame = 0; frame < 3; ++frame) {
+                backend.livePose.x += 4.0f;
+                backend.livePose.yaw += 10.0f;
+                engine.tickFrame(0.05f);
+                EXPECT_EQ(engine.isPaused(), paused);
+                EXPECT_EQ(engine.getCurrentTick(), paused ? 0 : frame + 1);
+                EXPECT_EQ(engine.getAppliedReplayTick(), paused ? 0 : frame + 1);
+                EXPECT_EQ(backend.observerPoseCalls, 1) << freeViewpoint << ": paused=" << paused;
+                EXPECT_EQ(backend.clearOverrideCalls, 1);
+                EXPECT_FALSE(engine.observerRenderSnapshot().evaluatedCamera.has_value());
+                auto const pose = engine.captureClientCamera();
+                ASSERT_TRUE(pose.has_value());
+                EXPECT_FLOAT_EQ(pose->x, backend.livePose.x);
+                EXPECT_FLOAT_EQ(pose->yaw, backend.livePose.yaw);
+                if (freeViewpoint) {
+                    auto const viewpoint = engine.currentCameraViewpoint();
+                    ASSERT_TRUE(viewpoint.has_value());
+                    EXPECT_FLOAT_EQ(viewpoint->x, backend.livePose.x);
+                }
+            }
+        }
+        engine.requestStop();
+    }
+}
+
+TEST(ReplayEngineTest, PreviewFollowAndExportRetainCameraOwnershipDuringNativeEdit) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    FakeZipArchive         zip;
+    ScopedFakeZipArchive   scopedZip(zip);
+    std::string            err;
+    auto const             path = "memory/native_edit_owners.playback";
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(zip, path, &err)) << err;
+
+    for (bool const freeViewpoint : {false, true}) {
+        PreviewAndExportCameraReplayBackend backend;
+        backend.usesFreeCameraViewpoint = freeViewpoint;
+        backend.livePose                = {500.0f, 70.0f, 10.0f, 0.0f, 0.0f, 70.0f, true};
+        ReplayEngine engine(backend);
+        ASSERT_TRUE(engine.start(path));
+        ASSERT_TRUE(engine.setPaused(false));
+        engine.setFullscreenNativeControl(true, false);
+        auto const timeline = makeSingleKeyframeTimeline();
+        keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+        for (int frame = 0; frame < 2; ++frame) {
+            engine.tickFrame(0.05f);
+            EXPECT_EQ(backend.observerPoseCalls, frame + 1);
+            EXPECT_TRUE(keyframe::wasPreviewCameraApplied());
+            EXPECT_TRUE(backend.observer.has_value());
+            if (backend.observer) {
+                EXPECT_FLOAT_EQ(backend.observer->x, 100.0f);
+            }
+        }
+        engine.setFullscreenNativeControl(true, true);
+        engine.tickFrame(0.0f);
+        EXPECT_FALSE(keyframe::wasPreviewCameraApplied());
+        EXPECT_FALSE(backend.observer.has_value());
+        EXPECT_EQ(backend.clearOverrideCalls, 1);
+        keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+        keyframe::setPreviewCameraApplied(false);
+
+        engine.setFollowRecordedPlayer(true);
+        for (int frame = 0; frame < 2; ++frame) {
+            engine.tickFrame(0.05f);
+            auto const render = engine.observerRenderSnapshot();
+            EXPECT_TRUE(render.followViewActive);
+            ASSERT_TRUE(render.eyeAnchor.has_value());
+            ASSERT_TRUE(backend.observer.has_value());
+            EXPECT_FLOAT_EQ(backend.observer->x, render.eyeAnchor->x);
+            EXPECT_EQ(backend.observerPoseCalls, frame + 3);
+            EXPECT_EQ(backend.clearOverrideCalls, 1);
+        }
+
+        ASSERT_TRUE(engine.beginExportTimeline(2));
+        engine.tickFrame(0.0f);
+        ASSERT_TRUE(engine.finishExportTimelineInitialization());
+        keyframe::CameraRenderState const exportPose{123.0f, 120.0f, -300.0f, 33.0f, -12.0f, 0.0f, 50.0f};
+        engine.setExportCameraViewpoint(exportPose);
+        engine.updateExportObserver(exportPose);
+        engine.tickFrame(0.05f);
+        auto const render = engine.observerRenderSnapshot();
+        ASSERT_TRUE(render.evaluatedCamera.has_value());
+        EXPECT_FLOAT_EQ(render.evaluatedCamera->x, exportPose.x);
+        ASSERT_TRUE(backend.exportObserver.has_value());
+        EXPECT_FLOAT_EQ(backend.exportObserver->x, exportPose.x);
+        EXPECT_EQ(backend.observerPoseCalls, 4);
+        EXPECT_EQ(backend.clearOverrideCalls, 1);
+        engine.endExportTimeline();
+        engine.requestStop();
+    }
 }
 
 [[nodiscard]] std::shared_ptr<playback::keyframe::CameraTimelineEvaluator>

@@ -330,8 +330,8 @@ TEST(AdaptiveUiCoreTest, SolvesEditorLayoutAcrossExtraLargeMediumAndCompactTiers
         EXPECT_EQ(sol.layoutClass, LayoutClass::Compact);
         EXPECT_FALSE(sol.useFixedCenterPlayhead);
         EXPECT_EQ(sol.inspectorPresentation, SurfacePresentation::SideSheet);
-        EXPECT_TRUE(sol.hideNativeMovementControls);
-        EXPECT_FALSE(sol.showVirtualCameraRig);
+        EXPECT_FALSE(sol.hideNativeMovementControls);
+        EXPECT_EQ(sol.showVirtualCameraRig, in.uiMetrics.showVirtualJoystick);
         EXPECT_TRUE(sol.jogWheelRect.empty());
         EXPECT_TRUE(sol.contextStripRect.empty());
         EXPECT_NEAR(sol.nativeTopExclusionRect.x, 528.0f, 1e-2f);
@@ -349,15 +349,30 @@ TEST(AdaptiveUiCoreTest, SolvesEditorLayoutAcrossExtraLargeMediumAndCompactTiers
         EXPECT_EQ(solMulti.timelinePresentation, SurfacePresentation::BottomSheet);
         EXPECT_EQ(solMulti.timelineTrackLimit, 3);
         EXPECT_TRUE(solMulti.showOverviewMinimap);
-        EXPECT_TRUE(solMulti.hideNativeMovementControls);
+        EXPECT_FALSE(solMulti.hideNativeMovementControls);
+        EXPECT_EQ(solMulti.showVirtualCameraRig, in.uiMetrics.showVirtualJoystick);
         EXPECT_TRUE(isRectInsideSafe(solMulti.timelineRect, solMulti.safeRect));
 
+        in.uiMetrics.showVirtualJoystick = true;
+        in.inspectorOpen                 = true;
+        auto const combined              = solveEditorLayout(in);
+        EXPECT_FALSE(combined.hideNativeMovementControls);
+        EXPECT_TRUE(combined.showVirtualCameraRig);
+
+        in.inspectorOpen    = false;
         in.multiTrackOpen   = false;
         in.modalOpen        = true;
         auto const solModal = solveEditorLayout(in);
         EXPECT_TRUE(solModal.hideNativeMovementControls);
+        EXPECT_FALSE(solModal.showVirtualCameraRig);
 
-        in.modalOpen        = false;
+        in.modalOpen         = false;
+        in.tickInputOpen     = true;
+        auto const tickInput = solveEditorLayout(in);
+        EXPECT_TRUE(tickInput.hideNativeMovementControls);
+        EXPECT_FALSE(tickInput.showVirtualCameraRig);
+
+        in.tickInputOpen    = false;
         in.focusCleanMode   = true;
         auto const cleanSol = solveEditorLayout(in);
         EXPECT_EQ(cleanSol.timelinePresentation, SurfacePresentation::Hidden);
@@ -375,7 +390,7 @@ TEST(AdaptiveUiCoreTest, SolvesEditorLayoutAcrossExtraLargeMediumAndCompactTiers
         EXPECT_EQ(sol.layoutClass, LayoutClass::Compact);
         EXPECT_EQ(sol.timelinePresentation, SurfacePresentation::BottomSheet);
         EXPECT_TRUE(sol.showOverviewMinimap);
-        EXPECT_TRUE(sol.hideNativeMovementControls);
+        EXPECT_FALSE(sol.hideNativeMovementControls);
         EXPECT_NEAR(sol.timelineRect.y, 336.0f, 1e-2f);
         EXPECT_NEAR(sol.timelineRect.h, 360.0f, 1e-2f);
     }

@@ -6,6 +6,7 @@
 #include "playback/core/ui/TouchDisambiguator.h"
 #include "playback/core/ui/UiMetrics.h"
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -978,6 +979,58 @@ TEST(TouchAndInputCoreTest, RoutesTouchWithPassthroughExclusionRectsOverConsumeA
     EXPECT_TRUE(tracker.routeTouch(TouchPointerAction::Move, 2, 120.0f, 60.0f));
     EXPECT_TRUE(tracker.routeTouch(TouchPointerAction::Up, 2, 120.0f, 60.0f));
     EXPECT_FALSE(tracker.isCaptured(2));
+    EXPECT_EQ(tracker.capturedCount(), 0u);
+}
+
+TEST(TouchAndInputCoreTest, CompactInspectorKeepsMovementAndViewportLookIndependent) {
+    using Action = TouchPointerAction;
+    TouchPointerTracker        tracker;
+    std::array<RectF, 1> const inspector{
+        RectF{800.0f, 0.0f, 200.0f, 500.0f}
+    };
+    tracker.setOverlayHitRects(inspector, false);
+
+    EXPECT_FALSE(tracker.routeTouch(Action::Down, 0, 100.0f, 300.0f));
+    EXPECT_FALSE(tracker.routeTouch(Action::PointerDown, 2, 600.0f, 200.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::PointerDown, 1, 900.0f, 100.0f));
+    EXPECT_EQ(tracker.capturedCount(), 1u);
+    EXPECT_FALSE(tracker.routeTouch(Action::Move, 0, 110.0f, 320.0f));
+    EXPECT_FALSE(tracker.routeTouch(Action::Move, 2, 850.0f, 200.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::Move, 1, 650.0f, 100.0f));
+
+    EXPECT_TRUE(tracker.routeTouch(Action::PointerUp, 1, 650.0f, 100.0f));
+    EXPECT_FALSE(tracker.routeTouch(Action::Move, 0, 120.0f, 325.0f));
+    EXPECT_FALSE(tracker.routeTouch(Action::Move, 2, 860.0f, 200.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::PointerDown, 1, 900.0f, 100.0f));
+    EXPECT_FALSE(tracker.routeTouch(Action::PointerUp, 2, 860.0f, 200.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::Move, 1, 600.0f, 100.0f));
+    EXPECT_FALSE(tracker.routeTouch(Action::Move, 0, 130.0f, 330.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::PointerUp, 1, 600.0f, 100.0f));
+    EXPECT_FALSE(tracker.routeTouch(Action::Up, 0, 130.0f, 330.0f));
+    EXPECT_EQ(tracker.capturedCount(), 0u);
+}
+
+TEST(TouchAndInputCoreTest, ModalCapturesNewTouchesAndRespectsExplicitExclusionsUntilRemoved) {
+    using Action = TouchPointerAction;
+    TouchPointerTracker tracker;
+    EXPECT_FALSE(tracker.routeTouch(Action::Down, 0, 100.0f, 300.0f));
+    tracker.setOverlayHitRects({}, true);
+    tracker.setPassthroughExclusionRects({
+        RectF{400.0f, 0.0f, 200.0f, 60.0f}
+    });
+    EXPECT_FALSE(tracker.routeTouch(Action::Move, 0, 110.0f, 300.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::PointerDown, 1, 110.0f, 300.0f));
+    EXPECT_FALSE(tracker.routeTouch(Action::PointerDown, 2, 500.0f, 30.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::Move, 1, 500.0f, 30.0f));
+    EXPECT_FALSE(tracker.routeTouch(Action::Move, 2, 500.0f, 300.0f));
+
+    tracker.setPassthroughExclusionRects({});
+    EXPECT_FALSE(tracker.routeTouch(Action::PointerUp, 2, 500.0f, 30.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::PointerDown, 2, 500.0f, 30.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::PointerUp, 1, 500.0f, 30.0f));
+    EXPECT_TRUE(tracker.isCaptured(2));
+    EXPECT_FALSE(tracker.routeTouch(Action::Move, 0, 110.0f, 300.0f));
+    EXPECT_TRUE(tracker.routeTouch(Action::Cancel, 2, 500.0f, 30.0f));
     EXPECT_EQ(tracker.capturedCount(), 0u);
 }
 

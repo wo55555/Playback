@@ -1169,7 +1169,6 @@ private:
     void stopSessions() {
         if (mEncoderDetectionStarted.exchange(false, std::memory_order_acq_rel)) exporting::stopEncoderDetection();
         mTouchMovementHidden.store(false, std::memory_order_release);
-        mPrevHideNativeMovement = false;
         AndroidEglOverlay::instance().setNumericSoftKeyboardRequested(false);
         AndroidInputBridge::instance().setOverlayPassthroughExclusions({});
         {
@@ -1297,8 +1296,7 @@ private:
         mReplaySession->setFullscreenNativeControl(preFrame.nativeEditControl, preFrame.suppressPreview);
 
         bool const thumbnailPending = mRecordingEngine && mRecordingEngine->isThumbnailPending();
-        bool const hideNativeHud =
-            exportingNow || thumbnailPending || mTouchMovementHidden.load(std::memory_order_acquire);
+        bool const hideNativeHud    = exportingNow || thumbnailPending;
         AndroidGameRuntime::instance().setForceHideHud(hideNativeHud);
 
         if (transitioning) {
@@ -1353,22 +1351,17 @@ private:
         bool const            modalOpen     = editorSurfaceActive && mUiHost.isEditorModalOpen();
 
         mTouchMovementHidden.store(hideMovement, std::memory_order_release);
-        AndroidGameRuntime::instance().setForceHideHud(exportingNow || hideMovement || thumbnailPending);
+        AndroidGameRuntime::instance().setForceHideHud(hideNativeHud);
         AndroidEglOverlay::instance().setNumericSoftKeyboardRequested(tickInputOpen);
-        if (hideMovement && !mPrevHideNativeMovement) {
-            AndroidInputBridge::instance().releaseAllForPause();
-        }
-        mPrevHideNativeMovement = hideMovement;
 
         frameInputs.popupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) || preFrame.recordDialog
                              || (mHost && mHost->isFilePickerOpen()) || modalOpen || tickInputOpen;
-        frameInputs.hideNativeMovementControls = hideMovement;
         frameInputs.followThirdPersonOrbit = mReplaySession->isActive() && mReplaySession->isFollowingRecordedPlayer()
                                           && mReplaySession->isFollowThirdPerson();
         auto const postFrame  = core::ui::evaluateOverlayFramePolicy(frameInputs);
         bool const consumeAll = postFrame.consumeAllInput;
         editor::input::setUiVisible(consumeAll);
-        if (!topExclusion.empty() && !hideMovement) {
+        if (!topExclusion.empty() && !consumeAll) {
             std::array<core::ui::RectF, 1> const exclusions{topExclusion};
             AndroidInputBridge::instance().setOverlayPassthroughExclusions(exclusions);
         } else {
@@ -1422,7 +1415,6 @@ private:
     std::atomic<bool>                     mHadCameraActive{false};
     std::atomic<bool>                     mAutoPausedRecording{false};
     std::atomic<bool>                     mTouchMovementHidden{false};
-    bool                                  mPrevHideNativeMovement{false};
     AndroidActivityLifecycleHook          mActivityLifecycleHook;
     std::mutex                            mRecordingTickMutex;
     std::mutex                            mReplayTickMutex;
