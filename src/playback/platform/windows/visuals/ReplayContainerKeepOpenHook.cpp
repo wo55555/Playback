@@ -22,6 +22,7 @@ namespace {
 std::atomic<bool>     gKeepOpen{false};
 std::atomic<uint64_t> gOverrides{0};
 std::atomic<bool>     gInstalled{false};
+std::atomic<bool>     gHookFailed{false};
 std::mutex            gHookMutex;
 
 // The replay observer is a spectator, so the validity check of every container screen controller (chest, barrel,
@@ -91,22 +92,46 @@ bool install() {
     }
 }
 
+// Capability checks run frequently. Retry a failed installation only after a disable/reset.
+bool ensureInstalledLocked() {
+    if (gHookFailed.load(std::memory_order_acquire)) return false;
+    if (gInstalled.load(std::memory_order_acquire)) return true;
+    try {
+        if (install()) return true;
+    } catch (...) {
+        ports::logError("Exception installing the container keep-open hook");
+    }
+    gHookFailed.store(true, std::memory_order_release);
+    return false;
+}
+
 } // namespace
 
 bool containerKeepOpen::isInstalled() noexcept { return gInstalled.load(std::memory_order_acquire); }
 
-bool containerKeepOpen::isAvailable() noexcept { return isInstalled(); }
+bool containerKeepOpen::isAvailable() noexcept { return isInstalled() && !gHookFailed.load(std::memory_order_acquire); }
+
+namespace containerKeepOpen {
+bool prepareForPreview() noexcept {
+    if (isAvailable()) return true;
+    if (gHookFailed.load(std::memory_order_acquire)) return false;
+    std::lock_guard lock(gHookMutex);
+    return ensureInstalledLocked();
+}
+} // namespace containerKeepOpen
 
 bool setReplayContainerKeepOpen(bool enable) {
     std::lock_guard lock(gHookMutex);
-    if (enable && !containerKeepOpen::isInstalled() && !install()) return false;
+    if (enable && !ensureInstalledLocked()) return false;
     gKeepOpen.store(enable, std::memory_order_release);
-    if (enable || !containerKeepOpen::isInstalled()) return true;
-    if (!ContainerHook::unhook()) {
+    if (enable) return true;
+    if (containerKeepOpen::isInstalled() && !ContainerHook::unhook()) {
+        gHookFailed.store(true, std::memory_order_release);
         ports::logError("Unable to remove the container keep-open hook");
         return false;
     }
     gInstalled.store(false, std::memory_order_release);
+    gHookFailed.store(false, std::memory_order_release);
     return true;
 }
 

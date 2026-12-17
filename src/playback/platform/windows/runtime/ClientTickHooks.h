@@ -11,6 +11,7 @@ using core::runtime::OfflineReplayTickPacing;
 using core::runtime::OfflineReplayTickRequestResult;
 using core::runtime::OfflineReplayTickToken;
 
+// Disable also removes the optional real-time tick hook; retry on failure before unloading.
 [[nodiscard]] bool hookClientTick(bool enable);
 [[nodiscard]] bool isClientTickHookInstalled() noexcept;
 

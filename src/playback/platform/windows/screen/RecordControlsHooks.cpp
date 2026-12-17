@@ -7,6 +7,7 @@
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
 #include "playback/platform/windows/recording/WindowsRecordingHost.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
+#include "playback/platform/windows/screen/MainMenuHooks.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
 #include "playback/state/recording/RecordingViewModel.h"
@@ -41,7 +42,8 @@ constexpr std::string_view kButtonToggle = "button.playback_record_toggle";
 constexpr std::string_view kButtonFinish = "button.playback_record_finish";
 constexpr std::string_view kButtonCancel = "button.playback_record_cancel";
 
-int64_t gLastHudSignature = -1;
+detail::ScreenCallbackGate gRecordCallbacks;
+std::atomic<int64_t>       gLastHudSignature{-1};
 
 using core::ui::RecordUiState;
 
@@ -110,35 +112,36 @@ int64_t hudSignature() {
 // The save/cancel flows need the ImGui dialog layer; without it the recorder falls back to a direct save.
 [[nodiscard]] bool recordDialogsAvailable() { return editor::isReplayUiHooked(); }
 
+// Bedrock stores the dirty predicate independently from the value getter.
+auto alwaysDirty() {
+    return gRecordCallbacks.wrap([] { return true; });
+}
+
+template <class Controller, class Getter>
+void bindRecordBool(Controller& ctrl, StringHash const& name, Getter getter) {
+    ctrl.bindBool(name, gRecordCallbacks.wrap(getter), alwaysDirty());
+}
+
 void registerPauseControls(PauseScreenController& ctrl) {
-    ctrl.bindBool(
-        StringHash("#playback_record_controls_visible"),
-        [] { return recordUiState() != RecordUiState::Hidden; },
-        [] { return true; }
-    );
-    ctrl.bindBool(
-        StringHash("#playback_record_active"),
-        [] { return core::ui::isRecordingActiveState(recordUiState()); },
-        [] { return true; }
-    );
-    ctrl.bindBool(
-        StringHash("#playback_record_paused"),
-        [] { return recordUiState() == RecordUiState::Paused; },
-        [] { return true; }
-    );
-    ctrl.bindBool(
-        StringHash("#playback_record_idle"),
-        [] { return recordUiState() == RecordUiState::Idle; },
-        [] { return true; }
-    );
-    ctrl.bindBool(
-        StringHash("#playback_record_recording"),
-        [] { return recordUiState() == RecordUiState::Recording; },
-        [] { return true; }
-    );
+    bindRecordBool(ctrl, StringHash("#playback_record_controls_visible"), [] {
+        return recordUiState() != RecordUiState::Hidden;
+    });
+    bindRecordBool(ctrl, StringHash("#playback_record_active"), [] {
+        return core::ui::isRecordingActiveState(recordUiState());
+    });
+    bindRecordBool(ctrl, StringHash("#playback_record_paused"), [] {
+        return recordUiState() == RecordUiState::Paused;
+    });
+    bindRecordBool(ctrl, StringHash("#playback_record_idle"), [] { return recordUiState() == RecordUiState::Idle; });
+    bindRecordBool(ctrl, StringHash("#playback_record_recording"), [] {
+        return recordUiState() == RecordUiState::Recording;
+    });
 
     auto* const controller = &ctrl;
-    ctrl.registerButtonPressedHandler(ctrl._getNameId(std::string(kButtonToggle)), [controller](UIPropertyBag*) {
+    auto const  bindButton = [&ctrl](std::string_view name, auto handler) {
+        ctrl.registerButtonPressedHandler(ctrl._getNameId(std::string(name)), gRecordCallbacks.wrap(handler));
+    };
+    bindButton(kButtonToggle, [controller](UIPropertyBag*) {
         auto* host = platform::windows::recording::tryActiveRecordingHost();
         if (!host) return ::ui::ViewRequest::ConsumeEvent;
         switch (recordUiState()) {
@@ -153,7 +156,7 @@ void registerPauseControls(PauseScreenController& ctrl) {
         }
         return closePauseScreen(*controller);
     });
-    ctrl.registerButtonPressedHandler(ctrl._getNameId(std::string(kButtonFinish)), [controller](UIPropertyBag*) {
+    bindButton(kButtonFinish, [controller](UIPropertyBag*) {
         auto* host = platform::windows::recording::tryActiveRecordingHost();
         if (!host || !host->isActive()) return ::ui::ViewRequest::ConsumeEvent;
         if (!recordDialogsAvailable()) {
@@ -163,7 +166,7 @@ void registerPauseControls(PauseScreenController& ctrl) {
         if (host->finishToPending()) editor::openRecordingDialog(state::recording::RecordDialogKind::SaveName);
         return closePauseScreen(*controller);
     });
-    ctrl.registerButtonPressedHandler(ctrl._getNameId(std::string(kButtonCancel)), [controller](UIPropertyBag*) {
+    bindButton(kButtonCancel, [controller](UIPropertyBag*) {
         auto* host = platform::windows::recording::tryActiveRecordingHost();
         if (!host || !host->isActive()) return ::ui::ViewRequest::ConsumeEvent;
         if (recordDialogsAvailable()) {
@@ -176,60 +179,46 @@ void registerPauseControls(PauseScreenController& ctrl) {
 }
 
 void registerHudIndicator(HudScreenController& ctrl) {
-    ctrl.bindBool(
-        StringHash("#playback_record_indicator_visible"),
-        [] { return indicatorVisible(); },
-        [] { return true; }
-    );
-    ctrl.bindBool(
-        StringHash("#playback_record_indicator_top_right_visible"),
-        [] {
-            return core::ui::isRecordingIndicatorVisibleAt(
-                recordUiState(),
-                toCoreIndicatorPosition(recordingIndicatorPosition()),
-                core::ui::RecordingIndicatorPosition::TopRight,
-                isThumbnailPending()
-            );
-        },
-        [] { return true; }
-    );
-    ctrl.bindBool(
-        StringHash("#playback_record_indicator_top_left_visible"),
-        [] {
-            return core::ui::isRecordingIndicatorVisibleAt(
-                recordUiState(),
-                toCoreIndicatorPosition(recordingIndicatorPosition()),
-                core::ui::RecordingIndicatorPosition::TopLeft,
-                isThumbnailPending()
-            );
-        },
-        [] { return true; }
-    );
-    ctrl.bindBool(
-        StringHash("#playback_record_is_recording"),
-        [] { return recordUiState() == RecordUiState::Recording; },
-        [] { return true; }
-    );
-    ctrl.bindBool(
-        StringHash("#playback_record_is_paused"),
-        [] { return recordUiState() == RecordUiState::Paused; },
-        [] { return true; }
-    );
+    bindRecordBool(ctrl, StringHash("#playback_record_indicator_visible"), [] { return indicatorVisible(); });
+    bindRecordBool(ctrl, StringHash("#playback_record_indicator_top_right_visible"), [] {
+        return core::ui::isRecordingIndicatorVisibleAt(
+            recordUiState(),
+            toCoreIndicatorPosition(recordingIndicatorPosition()),
+            core::ui::RecordingIndicatorPosition::TopRight,
+            isThumbnailPending()
+        );
+    });
+    bindRecordBool(ctrl, StringHash("#playback_record_indicator_top_left_visible"), [] {
+        return core::ui::isRecordingIndicatorVisibleAt(
+            recordUiState(),
+            toCoreIndicatorPosition(recordingIndicatorPosition()),
+            core::ui::RecordingIndicatorPosition::TopLeft,
+            isThumbnailPending()
+        );
+    });
+    bindRecordBool(ctrl, StringHash("#playback_record_is_recording"), [] {
+        return recordUiState() == RecordUiState::Recording;
+    });
+    bindRecordBool(ctrl, StringHash("#playback_record_is_paused"), [] {
+        return recordUiState() == RecordUiState::Paused;
+    });
     ctrl.bindString(
         StringHash("#playback_record_status_text"),
-        []() -> std::string {
+        gRecordCallbacks.wrap([]() -> std::string {
             return core::ui::recordingStatusLabel(
                 recordUiState(),
                 "playback.recordControls.paused"_tr(),
                 "playback.recordControls.recording"_tr()
             );
-        },
-        [] { return true; }
+        }),
+        alwaysDirty()
     );
-    ctrl.bindString(StringHash("#playback_record_time_text"), [] { return formatRecordedTime(); }, [] { return true; });
+    ctrl.bindString(
+        StringHash("#playback_record_time_text"),
+        gRecordCallbacks.wrap([] { return formatRecordedTime(); }),
+        alwaysDirty()
+    );
 }
-
-[[maybe_unused]] void onPauseRegisterEvents(PauseScreenController& ctrl) { registerPauseControls(ctrl); }
 
 [[maybe_unused]] void onHudRegisterEvents(HudScreenController& ctrl) {
     registerHudIndicator(ctrl);
@@ -258,8 +247,9 @@ struct PauseRegisterEventsHook
     static constexpr typename Base::OriginFn identifier() noexcept { return &T::_registerEventHandlers; }
 
     void detour() {
+        detail::ScreenCallbackGate::Lease registration(gRecordCallbacks);
         this->origin();
-        onPauseRegisterEvents(*this);
+        if (registration) registerPauseControls(*this);
     }
 };
 
@@ -278,8 +268,9 @@ struct PauseCtorHook : game::MemberHookBase<
     static constexpr typename Base::OriginFn identifier() noexcept { return &T::$ctor; }
 
     void* detour(std::shared_ptr<PauseScreenModel> model, bool overlaySocialDrawerOnce) {
+        detail::ScreenCallbackGate::Lease registration(gRecordCallbacks);
         auto* result = this->origin(std::move(model), overlaySocialDrawerOnce);
-        onPauseRegisterEvents(*this);
+        if (registration) registerPauseControls(*this);
         return result;
     }
 };
@@ -292,8 +283,9 @@ struct HudRegisterEventsHook
     static constexpr typename Base::OriginFn identifier() noexcept { return &T::_registerEventHandlers; }
 
     void detour() {
+        detail::ScreenCallbackGate::Lease registration(gRecordCallbacks);
         this->origin();
-        onHudRegisterEvents(*this);
+        if (registration) onHudRegisterEvents(*this);
     }
 };
 
@@ -312,8 +304,9 @@ struct HudCtorHook : game::MemberHookBase<
     static constexpr typename Base::OriginFn identifier() noexcept { return &T::$ctor; }
 
     void* detour(std::shared_ptr<ClientInstanceScreenModel> model) {
+        detail::ScreenCallbackGate::Lease registration(gRecordCallbacks);
         auto* result = this->origin(std::move(model));
-        onHudRegisterEvents(*this);
+        if (registration) onHudRegisterEvents(*this);
         return result;
     }
 };
@@ -379,11 +372,12 @@ LL_TYPE_INSTANCE_HOOK(
     &HudScreenController::$tick,
     ::ui::DirtyFlag
 ) {
+    detail::ScreenCallbackGate::Lease call(gRecordCallbacks);
     auto result = origin();
+    if (!call) return result;
     // HUD bindings only re-evaluate on a dirty tick; refresh once per displayed second or state change.
     auto const signature = hudSignature();
-    if (signature != gLastHudSignature) {
-        gLastHudSignature = signature;
+    if (signature != gLastHudSignature.exchange(signature)) {
         result =
             static_cast<::ui::DirtyFlag>(static_cast<uint>(result) | static_cast<uint>(::ui::DirtyFlag::UpdateBinds));
     }
@@ -404,9 +398,14 @@ void hookRecordControls(bool enable) {
             ports::logError("Unable to remove all record controls hooks");
         return;
     }
+    if (!gRecordCallbacks.active() && !gRecordCallbacks.idle()) {
+        ports::logError("Cannot reactivate recording controls while previous callbacks are outstanding");
+        return;
+    }
     if (!gPauseHooked) gPauseHooked = installPauseRegisterEventsHook();
     if (!gHudHooked) gHudHooked = installHudRegisterEventsHook();
     if (!gTickHooked) gTickHooked = HudRecordIndicatorTickHook::hook() == 0;
+    gRecordCallbacks.open();
     if (!gPauseHooked) ports::logWarn("Pause-menu recording controls are unavailable");
     if (!gHudHooked || !gTickHooked) ports::logWarn("Recording indicator is unavailable");
 }
@@ -417,10 +416,11 @@ namespace playback::platform::windows {
 
 bool tryUnhookRecordControls() {
     using namespace playback::screen;
+    gRecordCallbacks.close();
     if (gTickHooked) gTickHooked = !HudRecordIndicatorTickHook::unhook();
     if (gHudHooked) gHudHooked = !uninstallHudRegisterEventsHook();
     if (gPauseHooked) gPauseHooked = !uninstallPauseRegisterEventsHook();
-    if (gTickHooked || gHudHooked || gPauseHooked) return false;
+    if (gTickHooked || gHudHooked || gPauseHooked || !gRecordCallbacks.idle()) return false;
     gLastHudSignature = -1;
     return true;
 }

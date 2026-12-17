@@ -179,10 +179,24 @@ void applyReplayUIScale(float displayHeight) {
 constexpr auto SwapChainReplacementDelay = std::chrono::milliseconds(500);
 
 bool waitForFence(UINT64 val, ComPtr<ID3D12Fence> const& fence, HANDLE event) {
-    if (val == 0 || !fence || !event) return true;
-    if (fence->GetCompletedValue() >= val) return true;
-    if (FAILED(fence->SetEventOnCompletion(val, event))) return false;
-    return WaitForSingleObject(event, GpuWaitTimeoutMs) == WAIT_OBJECT_0;
+    if (!fence) return val == 0;
+    auto completed = fence->GetCompletedValue();
+    if (completed == UINT64_MAX) return false; // Device removed.
+    if (completed >= val) return true;
+
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(GpuWaitTimeoutMs);
+    if (!event || FAILED(fence->SetEventOnCompletion(val, event))) return false;
+    // A timed-out registration can still wake this auto-reset event. Our registration stays
+    // armed across stale wakes; only the fence value proves completion.
+    while (completed < val) {
+        auto const remaining =
+            std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        if (remaining.count() <= 0) return false;
+        if (WaitForSingleObject(event, static_cast<DWORD>(remaining.count())) != WAIT_OBJECT_0) return false;
+        completed = fence->GetCompletedValue();
+        if (completed == UINT64_MAX) return false;
+    }
+    return true;
 }
 
 struct FrameResources {

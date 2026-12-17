@@ -48,6 +48,11 @@ using namespace playback::replay;
 namespace {
 
 std::atomic<bool> gNetworkHooksInstalled{false};
+std::atomic_bool  gDispatcherPatchFailed{false};
+
+[[nodiscard]] bool packetPatchesHealthy() noexcept {
+    return !gDispatcherPatchFailed.load() && game::compat::packetReadPatchesHealthy();
+}
 
 struct NetworkHookState {
     bool resourcePacksInfo{};
@@ -269,17 +274,18 @@ void dispatchPacket(
 // Mods load before the game can create packets, so each dispatcher is wrapped when its first packet is read/created,
 // which precedes that packet's dispatch on the same thread.
 void wrapDispatcher(IPacketHandlerDispatcher const* dispatcher) {
-    if (!dispatcher) return;
+    if (!dispatcher || gDispatcherPatchFailed.load()) return;
     auto const slotIndex = packetDispatchSlot();
-    if (!slotIndex) return;
-    (void)packetDispatchers().wrap(dispatcherVtable(dispatcher), *slotIndex, &dispatchPacket);
+    if (slotIndex && packetDispatchers().wrap(dispatcherVtable(dispatcher), *slotIndex, &dispatchPacket)) return;
+    if (!gDispatcherPatchFailed.exchange(true)) {
+        ports::logError("Unable to patch packet dispatcher; network capture is unhealthy");
+    }
 }
 
-void unwrapDispatchers() {
-    if (packetDispatchers().empty()) return;
+[[nodiscard]] bool unwrapDispatchers() {
+    if (packetDispatchers().empty()) return true;
     auto const slotIndex = packetDispatchSlot();
-    if (!slotIndex) return;
-    packetDispatchers().unwrapAll(*slotIndex, &dispatchPacket);
+    return slotIndex && packetDispatchers().unwrapAll(*slotIndex, &dispatchPacket);
 }
 
 void onCapturedPacketRead(Packet const* packet, char const* data, size_t size, bool ok) {
@@ -299,7 +305,9 @@ constexpr game::compat::PacketReadHooksCallbacks kPacketReadCallbacks{
 
 } // namespace
 
-bool detail::isNetworkHooksInstalled() noexcept { return gNetworkHooksInstalled.load(std::memory_order_acquire); }
+bool detail::isNetworkHooksInstalled() noexcept {
+    return gNetworkHooksInstalled.load(std::memory_order_acquire) && packetPatchesHealthy();
+}
 
 bool hookNetwork(bool enable) {
     static std::mutex lifecycleMutex;
@@ -316,6 +324,7 @@ bool hookNetwork(bool enable) {
         return state.packetRead;
     };
     auto installAll = [&] {
+        if (!packetDispatchSlot() || !packetPatchesHealthy()) return false;
         bool const coreInstalled = detail::installHookFlag<PlaybackResourcePacksInfoHook>(state.resourcePacksInfo)
                                 && detail::installHookFlag<PlaybackResourcePackStackHook>(state.resourcePackStack)
                                 && detail::installHookFlag<PlaybackStartGameHook>(state.startGame)
@@ -325,20 +334,23 @@ bool hookNetwork(bool enable) {
         state.clientWorld = detail::hookClientWorld(true);
         if (!state.clientWorld) return false;
         state.clientView = detail::hookClientView(true);
-        return state.clientView;
+        return state.clientView && packetPatchesHealthy();
     };
     auto removeAll = [&] {
         state.clientView  = !detail::hookClientView(false);
         state.clientWorld = !detail::hookClientWorld(false);
         detail::removeHookFlag<PlaybackRenderFinalizerHook>(state.renderFinalizer);
-        if (state.packetRead && game::compat::hookPacketReadCapture(false, kPacketReadCallbacks)) {
-            state.packetRead = false;
+        // An eager failure can leave a source hook or reader slots even if enable returned false.
+        state.packetRead              = !game::compat::hookPacketReadCapture(false, kPacketReadCallbacks);
+        bool const dispatchersRemoved = !state.packetRead && unwrapDispatchers();
+        if (!state.packetRead) {
+            gDispatcherPatchFailed.store(!dispatchersRemoved);
+            if (!dispatchersRemoved) ports::logError("Unable to restore all packet dispatcher vtable slots");
         }
-        if (!state.packetRead) unwrapDispatchers();
         detail::removeHookFlag<PlaybackStartGameHook>(state.startGame);
         detail::removeHookFlag<PlaybackResourcePackStackHook>(state.resourcePackStack);
         detail::removeHookFlag<PlaybackResourcePacksInfoHook>(state.resourcePacksInfo);
-        return noneInstalled();
+        return dispatchersRemoved && noneInstalled();
     };
 
     auto rollback = [&] {
@@ -349,6 +361,10 @@ bool hookNetwork(bool enable) {
 
     if (enable) {
         if (detail::isNetworkHooksInstalled()) return true;
+        if (!packetPatchesHealthy()) {
+            ports::logError("Network capture requires teardown before retrying a failed vtable patch");
+            return false;
+        }
         if (!hookChunkMutationBarrier(true)) {
             bool const removed = rollback();
             ports::logError("Unable to install the chunk mutation barrier hooks (rollback={})", removed);
@@ -376,8 +392,8 @@ bool hookNetwork(bool enable) {
     bool const wasInstalled = gNetworkHooksInstalled.exchange(false, std::memory_order_acq_rel);
     if (!wasInstalled) return rollback();
     if (!removeAll()) {
-        bool const restored = installAll();
-        if (!restored) rollback();
+        bool const restored = packetPatchesHealthy() && installAll();
+        if (!restored && packetPatchesHealthy()) rollback();
         gNetworkHooksInstalled.store(restored, std::memory_order_release);
         ports::logError(
             "Unable to remove all replay network hooks; runtime restoration={} (resourceHandlers={}, "

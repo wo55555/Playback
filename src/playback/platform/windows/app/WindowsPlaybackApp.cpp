@@ -1,7 +1,9 @@
+// clang-format off
 // D3D12Compat must set its guards before WindowsPlaybackApp.h pulls in LeviLamina.
 #include "playback/platform/windows/render/D3D12Hooks.h"
 
 #include "playback/platform/windows/app/WindowsPlaybackApp.h"
+// clang-format on
 
 #include "playback/app/PlaybackUiHost.h"
 #include "playback/audio/AudioHooks.h"
@@ -18,6 +20,7 @@
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/platform/windows/WindowsPlatformHost.h"
 #include "playback/platform/windows/audio/MemorySoundHooks.h"
 #include "playback/platform/windows/editor/WindowsReplayUI.h"
 #include "playback/platform/windows/game/Services.h"
@@ -323,6 +326,8 @@ bool WindowsPlaybackApp::hook() {
 }
 
 bool WindowsPlaybackApp::unhook() {
+    // Picker callbacks can still touch the editor and registered ports until the worker drains.
+    if (auto* host = dynamic_cast<WindowsPlatformHost*>(mPlatformBundle.host.get())) host->shutdown();
     if (!mActiveRuntime) return true;
 
     // A partial teardown is neither installed nor safe to unload. Keep the runtime and ports alive for retry.
@@ -529,6 +534,7 @@ bool WindowsPlaybackApp::enable() {
         detachEditorRuntime();
         return false;
     }
+    if (auto* host = dynamic_cast<WindowsPlatformHost*>(mPlatformBundle.host.get())) host->startup();
     platform::windows::editor::installWindowsReplayUIBindings();
     attachEditorRuntime();
     // Creating a probe DXGI factory is invalid while load() holds the loader lock.

@@ -38,11 +38,12 @@ using namespace playback::replay;
 namespace {
 
 std::atomic_bool               gClientTickHooksInstalled{false};
+std::mutex                     gClientTickLifecycleMutex;
 std::mutex                     gOfflineTickGateMutex;
 core::runtime::OfflineTickGate gOfflineTickGate;
 // Replay ticks an export has run that still owe the tick the game pairs with each tick of its real-time timer.
 std::atomic<int>  gOfflineRealTicksOwed{0};
-bool              gOfflineRealTickHooked{false};
+std::atomic_bool  gOfflineRealTickHooked{false};
 thread_local bool tOfflineRealTick{false};
 // The game makes that call on the client's GameCallbacks base, not on the client itself, so the export makes its own
 // calls on the pointer the game last used.
@@ -269,9 +270,26 @@ bool runNativeLevelTick() {
 
 bool isClientTickHookInstalled() noexcept { return gClientTickHooksInstalled.load(std::memory_order_acquire); }
 
+namespace {
+
+// Called with the lifecycle lock held. Never hold the gate lock across a native unhook.
+[[nodiscard]] bool endOfflineReplayTickGateLocked() {
+    {
+        std::scoped_lock lock(gOfflineTickGateMutex);
+        gOfflineTickGate.end();
+    }
+    gOfflineRealTicksOwed.store(0, std::memory_order_release);
+    bool const removed = !gOfflineRealTickHooked || PlaybackClientRealTickHook::unhook();
+    gOfflineRealTickHooked.store(!removed, std::memory_order_release);
+    gOfflineRealTickTarget.store(nullptr, std::memory_order_release);
+    if (!removed) ports::logError("Unable to remove PlaybackClientRealTickHook; real-time tick hook remains installed");
+    return removed;
+}
+
+} // namespace
+
 bool hookClientTick(bool enable) {
-    static std::mutex lifecycleMutex;
-    std::scoped_lock  lock(lifecycleMutex);
+    std::scoped_lock lock(gClientTickLifecycleMutex);
 
     struct HookState {
         bool update{};
@@ -316,7 +334,10 @@ bool hookClientTick(bool enable) {
     }
 
     bool const wasInstalled = gClientTickHooksInstalled.exchange(false, std::memory_order_acq_rel);
-    endOfflineReplayTickGate();
+    if (!endOfflineReplayTickGateLocked()) {
+        gClientTickHooksInstalled.store(wasInstalled, std::memory_order_release);
+        return false;
+    }
     if (noneInstalled() || removeAll()) return true;
 
     bool const restored = wasInstalled && installAll();
@@ -333,6 +354,7 @@ bool hookClientTick(bool enable) {
 }
 
 bool beginOfflineReplayTickGate() {
+    std::scoped_lock lifecycleLock(gClientTickLifecycleMutex);
     if (!isClientTickHookInstalled()) return false;
 
     if (!gOfflineRealTickHooked) {
@@ -354,13 +376,8 @@ bool beginOfflineReplayTickGate() {
 }
 
 void endOfflineReplayTickGate() {
-    {
-        std::scoped_lock lock(gOfflineTickGateMutex);
-        gOfflineTickGate.end();
-    }
-    gOfflineRealTicksOwed.store(0, std::memory_order_release);
-    if (gOfflineRealTickHooked && PlaybackClientRealTickHook::unhook()) gOfflineRealTickHooked = false;
-    gOfflineRealTickTarget.store(nullptr, std::memory_order_release);
+    std::scoped_lock lock(gClientTickLifecycleMutex);
+    (void)endOfflineReplayTickGateLocked();
 }
 
 OfflineReplayTickRequestResult requestOfflineReplayTick(OfflineReplayTickToken& token) {

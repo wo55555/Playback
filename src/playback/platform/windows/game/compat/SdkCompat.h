@@ -42,6 +42,7 @@ struct PacketReadHooksCallbacks {
 // Installs or removes the packet read capture hook (Packet::readNoHeader on 26.10-26.50,
 // MinecraftPackets::createPacket + Packet::read vtable wrapping on 26.60+).
 [[nodiscard]] bool hookPacketReadCapture(bool enable, PacketReadHooksCallbacks const& callbacks);
+[[nodiscard]] bool packetReadPatchesHealthy() noexcept;
 
 // Cache resource pack removal helpers (ResourcePackRepository::_removePacksIf on 26.20-26.50,
 // forEachPack + removePacksLoadedFromCache on 26.10 and 26.60+).

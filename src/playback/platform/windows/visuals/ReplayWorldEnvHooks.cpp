@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <concepts>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -774,6 +775,7 @@ LL_TYPE_INSTANCE_HOOK(
 } // namespace
 
 bool hookReplayWorldEnv(bool enable) {
+    static std::mutex      mutex;
     static game::HookGroup hooks = [] {
         std::vector<game::HookSlot> slots;
         slots.push_back(game::makeHookSlot<DimensionGetTimeOfDayHook>("Dimension::$getTimeOfDay"));
@@ -821,25 +823,24 @@ bool hookReplayWorldEnv(bool enable) {
         return game::HookGroup{std::move(slots)};
     }();
 
+    std::lock_guard lock(mutex);
     if (enable) {
-        if (!hooks.allInstalled() && !hooks.install("Replay world env")) {
+        if (!hooks.install("Replay world env") || !hooks.allInstalled()) {
+            setReplaySolidSkyHooksReady(false);
             return false;
         }
-        if (solidSkySlotsAvailable) {
-            bool const solidSkyOk = solidSkyHooks.allInstalled() || solidSkyHooks.install("Replay solid sky");
-            setReplaySolidSkyHooksReady(solidSkyOk);
-        } else {
-            setReplaySolidSkyHooksReady(false);
-        }
+        bool const skyReady =
+            solidSkySlotsAvailable && solidSkyHooks.install("Replay solid sky") && solidSkyHooks.allInstalled();
+        setReplaySolidSkyHooksReady(skyReady);
         return true;
     }
 
-    bool const skyRemoved   = solidSkyHooks.uninstall();
-    bool const worldRemoved = hooks.uninstall();
-    if (!skyRemoved || !worldRemoved) return false;
+    // Invalidate before the first removal. Each group retains only slots whose unhook failed for a later retry.
     setReplaySolidSkyHooksReady(false);
     setReplayWorldEnvActive(false);
-    return true;
+    bool const skyRemoved   = solidSkyHooks.uninstall();
+    bool const worldRemoved = hooks.uninstall();
+    return skyRemoved && worldRemoved;
 }
 
 } // namespace playback::visuals

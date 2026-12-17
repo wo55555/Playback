@@ -4,6 +4,7 @@ class ClientInstance;
 
 namespace playback::editor::graphics {
 
+// A failed disable may leave a forwarding WndProc in the subclass chain. Retry before unloading.
 [[nodiscard]] bool hookReplayMouse(bool enable);
 
 // `window` is the game HWND; the ImGui cursor shape is applied on its thread.

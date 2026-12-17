@@ -62,6 +62,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -73,8 +74,10 @@ namespace {
 constexpr int64_t MaxCatchUpTicks = 8;
 
 thread_local int gPassDepth = 0;
+std::atomic_bool gHandsInstalled{false};
 
 Player* subjectPlayer() {
+    if (!isReplayFirstPersonHandsInstalled()) return nullptr;
     auto* actor = replayHiddenActorInScope();
     return actor && actor->isPlayer() ? static_cast<Player*>(actor) : nullptr;
 }
@@ -82,6 +85,7 @@ Player* subjectPlayer() {
 // The vanilla sleeping camera draws no hand. The synthetic subject's own sleeping flags are not proven, so the
 // recorded sleep view counts as well.
 bool subjectSleepSuppressesHand() {
+    if (!isReplayFirstPersonHandsInstalled()) return false;
     auto const signals = replaySubjectSleepInScope();
     return signals && signals->sleeping();
 }
@@ -901,7 +905,8 @@ LL_TYPE_INSTANCE_HOOK(
     float const w                 = size.x;
     float const h                 = size.y;
     bool const  thirdPersonFollow = isReplaySubjectThirdPerson() && isReplaySubjectFollowed();
-    if (isReplaySubjectViewDriven() && !thirdPersonFollow && replaySubjectViewWeight() > 0.0f) {
+    if (isReplayFirstPersonHandsInstalled() && isReplaySubjectViewDriven() && !thirdPersonFollow
+        && replaySubjectViewWeight() > 0.0f) {
         float const progress =
             std::clamp(replaySubjectSleepTicks() / (SleepFadeSeconds * SleepFadeTickRate), 0.0f, 1.0f);
         float const alpha = SleepFadeTargetA * progress;
@@ -933,7 +938,7 @@ LL_TYPE_STATIC_HOOK(
     void,
     IClientInstance& client
 ) {
-    if (isReplaySubjectFollowed()) return;
+    if (isReplayFirstPersonHandsInstalled() && isReplaySubjectFollowed()) return;
     origin(client);
 }
 
@@ -1003,6 +1008,7 @@ LL_TYPE_INSTANCE_HOOK(
     &VanillaCameraAPI::$tryGetPortalData,
     std::optional<IVanillaCameraAPI::PortalData>
 ) {
+    if (!isReplayFirstPersonHandsInstalled()) return origin();
     auto       data   = origin();
     auto const sample = sampleReplaySubjectNausea();
     if (!sample) {
@@ -1116,7 +1122,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     bool const firstPerson = (isReplaySubjectFollowed() || isReplaySubjectHiddenFor(SubjectHideReason::Export))
                           && !isReplaySubjectThirdPerson();
-    auto* subject = firstPerson ? replayHiddenActorInScope() : nullptr;
+    auto* subject = firstPerson && isReplayFirstPersonHandsInstalled() ? replayHiddenActorInScope() : nullptr;
     if (!subject) {
         origin(screenContext, levelRenderer);
         return;
@@ -1143,21 +1149,18 @@ LL_TYPE_INSTANCE_HOOK(
 
 bool isReplayFirstPersonHandPass() { return gPassDepth > 0; }
 
-bool isReplayNauseaDistortionActive() { return gNauseaDistorting.load(std::memory_order_acquire); }
+bool isReplayFirstPersonHandsInstalled() noexcept { return gHandsInstalled.load(std::memory_order_acquire); }
+
+bool isReplayNauseaDistortionActive() {
+    return isReplayFirstPersonHandsInstalled() && gNauseaDistorting.load(std::memory_order_acquire);
+}
 
 namespace {
 
 bool updateReplayFirstPersonHands(bool enable, uint8_t ownerMask) {
-    static bool            installed = false;
-    static game::HookGroup hooks;
+    static std::mutex      mutex;
     static uint8_t         owners = 0;
-
-    if (enable) owners |= ownerMask;
-    else owners &= static_cast<uint8_t>(~ownerMask);
-
-    if (enable) {
-        if (installed) return true;
-        gHeights.reset();
+    static game::HookGroup hooks  = [] {
         std::vector<game::HookSlot> slots{
             game::makeHookSlot<HandGameTypeHook>("gameType"),
             game::makeHookSlot<HandItemInHandHook>("itemInHand"),
@@ -1191,32 +1194,46 @@ bool updateReplayFirstPersonHands(bool enable, uint8_t ownerMask) {
         if (profiles::activeTargetProfile().quirks.inBlockOverlayInlined) {
             slots.push_back(game::makeHookSlot<OverlayEyeSampleHook>("eyeSample"));
         }
-        hooks               = game::HookGroup{std::move(slots)};
+        return game::HookGroup{std::move(slots)};
+    }();
+
+    std::lock_guard lock(mutex);
+    if (!enable) {
+        owners &= static_cast<uint8_t>(~ownerMask);
+        if (owners != 0) return true;
+        gHandsInstalled.store(false, std::memory_order_release);
+        if (!hooks.uninstall()) return false;
+        resetWarp();
+        gHeights.reset();
+        return true;
+    }
+
+    if (!isReplayFirstPersonHandsInstalled()) {
+        // Finish any failed rollback before attempting a fresh installation.
+        if (!hooks.uninstall()) return false;
+        resetWarp();
+        gHeights.reset();
         auto const begin    = std::chrono::steady_clock::now();
-        bool const complete = hooks.installAll("Replay first-person hand hooks");
-        installed           = hooks.anyInstalled();
+        bool const complete = hooks.install("Replay first-person hand hooks");
         ports::logDebug(
             "Replay first-person hand hook installation took {} ms",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count()
         );
-        if (!complete) {
-            ports::logWarn("Replay first-person hand hooks incomplete");
+        if (!complete) return false;
+        if (!hooks.allInstalled()) {
+            ports::logError("Replay first-person hand hooks incomplete; rollback={}", hooks.uninstall());
+            return false;
         }
-        return installed;
     }
-
-    if (!installed || owners != 0) return true;
-    if (!hooks.uninstall()) return false;
-    hooks = game::HookGroup{};
-    gHeights.reset();
-    installed = false;
+    owners |= ownerMask;
+    gHandsInstalled.store(true, std::memory_order_release);
     return true;
 }
 
 } // namespace
 
-void hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
-    updateReplayFirstPersonHands(enable, static_cast<uint8_t>(owner));
+bool hookReplayFirstPersonHands(bool enable, SubjectHideReason owner) {
+    return updateReplayFirstPersonHands(enable, static_cast<uint8_t>(owner));
 }
 
 } // namespace playback::visuals

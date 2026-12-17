@@ -219,27 +219,28 @@ struct WindowsPlatformHost::PickerGuard {
         ports::FilePickCallback callback;
     };
 
+    std::mutex                   lifecycle;
     std::mutex                   mutex;
     std::condition_variable      cv;
-    std::uint64_t                generation{0};
-    std::optional<std::uint64_t> activeGeneration;
     std::optional<Job>           pending;
-    bool                         acceptingCallbacks{true};
+    bool                         busy{false};
+    bool                         acceptingRequests{true};
+    std::atomic<bool>            abandoned{false};
     std::size_t                  inFlightCallbacks{0};
     std::jthread                 worker;
 
     bool accepting() {
         std::lock_guard lock(mutex);
-        return acceptingCallbacks;
+        return acceptingRequests;
     }
 
-    // Busy and startup-failure callbacks share the worker's admission and drain protocol.
+    // Closing admission must not discard a result already obtained by the STA.
     void deliver(
         std::unique_lock<std::mutex>         lock,
         ports::FilePickCallback&             callback,
         std::optional<std::filesystem::path> picked
     ) {
-        if (!acceptingCallbacks || !callback) return;
+        if (!callback || abandoned.load()) return;
         ++inFlightCallbacks;
         lock.unlock();
         try {
@@ -255,10 +256,10 @@ struct WindowsPlatformHost::PickerGuard {
     void run(std::stop_token const& stop) {
         for (;;) {
             std::unique_lock lock(mutex);
-            cv.wait(lock, [&] { return pending || !acceptingCallbacks; });
+            cv.wait(lock, [&] { return pending || stop.stop_requested(); });
             if (!pending) return;
-            auto const owner = *activeGeneration;
-            auto       job   = std::move(*pending);
+            // Even on stop, take the queued job and complete it with cancellation below.
+            auto job = std::move(*pending);
             pending.reset();
             lock.unlock();
 
@@ -270,12 +271,8 @@ struct WindowsPlatformHost::PickerGuard {
             }
 
             lock.lock();
-            if (activeGeneration != owner) {
-                lock.unlock();
-                continue;
-            }
-            // Release once before admission. A reentrant request queues the next generation.
-            activeGeneration.reset();
+            // Release the slot before invoking the callback so it can queue another request.
+            busy = false;
             deliver(std::move(lock), job.callback, std::move(picked));
         }
     }
@@ -286,14 +283,38 @@ WindowsPlatformHost::WindowsPlatformHost(Playback& owner) noexcept
   mPickerGuard(std::make_shared<PickerGuard>()) {}
 
 WindowsPlatformHost::~WindowsPlatformHost() {
-    auto const       guard = mPickerGuard;
-    std::unique_lock lock(guard->mutex);
-    guard->acceptingCallbacks = false;
+    // Abrupt process exit can skip disable(). The loader lock may be held and a dead
+    // thread may own the mutex. The worker captures its guard, never the host.
+    auto const& guard = mPickerGuard;
+    if (!guard->worker.joinable()) return;
+    guard->abandoned.store(true);
     guard->worker.request_stop();
+    guard->worker.detach();
     guard->cv.notify_all();
-    guard->cv.wait(lock, [&] { return guard->inFlightCallbacks == 0; });
-    lock.unlock();
+}
+
+void WindowsPlatformHost::startup() {
+    auto const      guard = mPickerGuard;
+    std::lock_guard lifecycle(guard->lifecycle);
+    std::lock_guard lock(guard->mutex);
+    guard->acceptingRequests = true;
+}
+
+void WindowsPlatformHost::shutdown() {
+    auto const      guard = mPickerGuard;
+    std::lock_guard lifecycle(guard->lifecycle);
+    {
+        std::lock_guard lock(guard->mutex);
+        guard->acceptingRequests = false;
+        // The modal timer closes Show on its own STA; the worker drains any queued job.
+        guard->worker.request_stop();
+    }
+    guard->cv.notify_all();
     if (guard->worker.joinable()) guard->worker.join();
+
+    // Busy and failed-start completions can also be running on requesting threads.
+    std::unique_lock lock(guard->mutex);
+    guard->cv.wait(lock, [&] { return guard->inFlightCallbacks == 0; });
 }
 
 std::filesystem::path WindowsPlatformHost::modDir() const { return mOwner.getSelf().getModDir(); }
@@ -373,8 +394,7 @@ bool WindowsPlatformHost::patchVtableSlot(void** slot, void* newFn, void** oldFn
 void WindowsPlatformHost::requestFilePick(ports::FilePickRequest request, ports::FilePickCallback callback) {
     auto const       guard = mPickerGuard;
     std::unique_lock lock(guard->mutex);
-    if (!guard->acceptingCallbacks) return;
-    if (guard->activeGeneration) {
+    if (!guard->acceptingRequests || guard->busy) {
         guard->deliver(std::move(lock), callback, std::nullopt);
         return;
     }
@@ -389,7 +409,7 @@ void WindowsPlatformHost::requestFilePick(ports::FilePickRequest request, ports:
         }
     }
     guard->pending.emplace(PickerGuard::Job{std::move(request), std::move(callback)});
-    guard->activeGeneration = ++guard->generation;
+    guard->busy = true;
     guard->cv.notify_one();
 }
 

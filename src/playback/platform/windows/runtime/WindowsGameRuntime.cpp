@@ -18,7 +18,15 @@
 
 namespace playback::platform::windows {
 
-void WindowsGameRuntime::setReplayContext(replay::WindowsReplayContext* context) noexcept { mReplayContext = context; }
+void WindowsGameRuntime::setReplayContext(replay::WindowsReplayContext* context) noexcept {
+    std::vector<GameThreadTask> cancelled;
+    {
+        std::lock_guard lock(mTaskMutex);
+        mReplayContext = context;
+        if (!context) cancelled.swap(mTasks);
+    }
+    // Destroy cancelled tasks after unlocking: their completions can post more work.
+}
 
 replay::WindowsReplayContext* WindowsGameRuntime::replayContext() const noexcept { return mReplayContext; }
 
@@ -43,7 +51,14 @@ void WindowsGameRuntime::drainGameThreadTasks() {
         std::lock_guard lock(mTaskMutex);
         tasks.swap(mTasks);
     }
-    for (auto& task : tasks) task();
+    for (auto& task : tasks) {
+        try {
+            task();
+        } catch (...) {
+            // Release failed work before continuing with the rest of the batch.
+            task = nullptr;
+        }
+    }
 }
 
 uint64_t WindowsGameRuntime::worldSessionId() const noexcept { return mWorldSessionId.load(); }

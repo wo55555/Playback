@@ -145,6 +145,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -231,19 +232,21 @@ struct HideHudVtableHook {
         return fn ? fn() : false;
     }
 
-    static void wrap(OptionsT const& options, bool (*shouldForceHideHud)()) {
-        predicate().store(shouldForceHideHud, std::memory_order_release);
+    [[nodiscard]] static bool wrap(OptionsT const& options, bool (*shouldForceHideHud)()) {
         auto const slotIndex = slot();
-        if (!slotIndex) return;
-        (void)patcher().wrap(*reinterpret_cast<void** const*>(&options), *slotIndex, &detour);
+        if (!slotIndex || !patcher().wrap(*reinterpret_cast<void** const*>(&options), *slotIndex, &detour)) {
+            predicate().store(nullptr, std::memory_order_release);
+            return false;
+        }
+        predicate().store(shouldForceHideHud, std::memory_order_release);
+        return true;
     }
 
-    static void unwrap() {
+    [[nodiscard]] static bool unwrap() {
         predicate().store(nullptr, std::memory_order_release);
-        if (patcher().empty()) return;
+        if (patcher().empty()) return true;
         auto const slotIndex = slot();
-        if (!slotIndex) return;
-        patcher().unwrapAll(*slotIndex, &detour);
+        return slotIndex && patcher().unwrapAll(*slotIndex, &detour);
     }
 };
 
@@ -354,6 +357,8 @@ void fireBlockSourceAreaChangedViaListeners(RegionT& region, ::BlockPos const& m
 // --- Packet read & client move-isolation hooks ---
 
 PacketReadHooksCallbacks gPacketReadCallbacks{};
+std::shared_mutex        gPacketReadMutex;
+std::atomic_bool         gPacketReadPatchFailed{false};
 
 template <class PacketT>
 struct PacketReadVtableCapture {
@@ -405,18 +410,20 @@ struct PacketReadVtableCapture {
 
     static void setCallback(OnPacketReadFn fn) { callback().store(fn, std::memory_order_release); }
 
-    static void wrap(PacketT const& packet) {
+    [[nodiscard]] static bool wrap(PacketT const& packet) {
         auto const slotIndex = slot();
-        if (!slotIndex) return;
-        (void)readers()
-            .wrap(*reinterpret_cast<void** const*>(&packet), *slotIndex, &PacketReadSret::template detour<&readPacket>);
+        return slotIndex
+            && readers().wrap(
+                *reinterpret_cast<void** const*>(&packet),
+                *slotIndex,
+                &PacketReadSret::template detour<&readPacket>
+            );
     }
 
-    static void unwrap() {
-        if (readers().empty()) return;
+    [[nodiscard]] static bool unwrap() {
+        if (readers().empty()) return true;
         auto const slotIndex = slot();
-        if (!slotIndex) return;
-        readers().unwrapAll(*slotIndex, &PacketReadSret::template detour<&readPacket>);
+        return slotIndex && readers().unwrapAll(*slotIndex, &PacketReadSret::template detour<&readPacket>);
     }
 };
 
@@ -434,8 +441,12 @@ struct PlaybackCreatePacketHook : game::StaticHookBase<
     static std::shared_ptr<Packet> detour(MinecraftPacketIds id) {
         auto packet = PlaybackCreatePacketHook::origin(id);
         if (packet) {
-            if (gPacketReadCallbacks.wrapDispatcher) gPacketReadCallbacks.wrapDispatcher(packet->mHandler);
-            PacketReadVtableCapture<Packet>::wrap(*packet);
+            std::shared_lock lock(gPacketReadMutex);
+            if (!gPacketReadCallbacks.wrapDispatcher || gPacketReadPatchFailed.load()) return packet;
+            gPacketReadCallbacks.wrapDispatcher(packet->mHandler);
+            if (!PacketReadVtableCapture<Packet>::wrap(*packet) && !gPacketReadPatchFailed.exchange(true)) {
+                ports::logError("Unable to patch Packet::read; network capture is unhealthy");
+            }
         }
         return packet;
     }
@@ -458,9 +469,13 @@ struct PlaybackPacketReadHook
 
     Bedrock::Result<void>
     detour(ReadOnlyBinaryStream& stream, cereal::ReflectionCtx const& reflectionCtx, SubClientId const& subId) {
-        if (gPacketReadCallbacks.wrapDispatcher) gPacketReadCallbacks.wrapDispatcher(this->mHandler);
+        {
+            std::shared_lock lock(gPacketReadMutex);
+            if (gPacketReadCallbacks.wrapDispatcher) gPacketReadCallbacks.wrapDispatcher(this->mHandler);
+        }
         auto const begin  = stream.mReadPointer;
         auto       result = this->origin(stream, reflectionCtx, subId);
+        std::shared_lock lock(gPacketReadMutex);
         if (gPacketReadCallbacks.onPacketRead) {
             gPacketReadCallbacks.onPacketRead(
                 this,
@@ -841,11 +856,19 @@ void forceFirstPersonViewPerspective(ClientInstance& client) {
     if (options.getPlayerViewPerspective() != 0) options.setPlayerViewPerspective(0);
 }
 
-void wrapOptionsHideHud(ClientInstance& client, bool (*shouldForceHideHud)()) {
-    HideHudVtableHook<OptionsInterface>::wrap(client.getOptions(), shouldForceHideHud);
+[[nodiscard]] bool tryWrapOptionsHideHud(ClientInstance& client, bool (*shouldForceHideHud)()) {
+    return HideHudVtableHook<OptionsInterface>::wrap(client.getOptions(), shouldForceHideHud);
 }
 
-void unwrapOptionsHideHud() { HideHudVtableHook<OptionsInterface>::unwrap(); }
+[[nodiscard]] bool tryUnwrapOptionsHideHud() { return HideHudVtableHook<OptionsInterface>::unwrap(); }
+
+void wrapOptionsHideHud(ClientInstance& client, bool (*shouldForceHideHud)()) {
+    if (!tryWrapOptionsHideHud(client, shouldForceHideHud)) ports::logError("Unable to patch getHideHud");
+}
+
+void unwrapOptionsHideHud() {
+    if (!tryUnwrapOptionsHideHud()) ports::logError("Unable to restore getHideHud");
+}
 
 EcoModeOptionState queryEcoModeOption(ClientInstance& client) {
     EcoModeOption<OptionsInterface> option{client.getOptions()};
@@ -1011,28 +1034,47 @@ bool shouldFilterMovePacketsInDispatcher() noexcept {
     return profiles::kActiveProfile.quirks.useVtablePacketReadCapture;
 }
 
+[[nodiscard]] bool packetReadPatchesHealthy() noexcept { return !gPacketReadPatchFailed.load(); }
+
 bool hookPacketReadCapture(bool enable, PacketReadHooksCallbacks const& callbacks) {
-    static bool installed = false;
-    if constexpr (profiles::kActiveProfile.quirks.useVtablePacketReadCapture) {
-        if (enable) {
-            gPacketReadCallbacks = callbacks;
-            PacketReadVtableCapture<Packet>::setCallback(callbacks.onPacketRead);
-            if (!installed) installed = PlaybackCreatePacketHook::hook() == 0;
-            return installed;
+    static bool    sourceInstalled = false;
+    constexpr bool useVtable       = profiles::kActiveProfile.quirks.useVtablePacketReadCapture;
+    using Capture                  = PacketReadVtableCapture<Packet>;
+    using PacketReadHook           = PlaybackPacketReadHook<::Packet>;
+    if (enable) {
+        if (!callbacks.wrapDispatcher || !callbacks.onPacketRead || !packetReadPatchesHealthy()) return false;
+        if constexpr (useVtable) {
+            if (!Capture::slot()) return false;
         }
-        if (installed && PlaybackCreatePacketHook::unhook()) installed = false;
-        if (!installed) PacketReadVtableCapture<Packet>::unwrap();
-        return !installed;
-    } else {
-        using PacketReadHook = PlaybackPacketReadHook<::Packet>;
-        if (enable) {
+        {
+            std::unique_lock lock(gPacketReadMutex);
             gPacketReadCallbacks = callbacks;
-            if (!installed) installed = PacketReadHook::hook() == 0;
-            return installed;
+            if constexpr (useVtable) Capture::setCallback(callbacks.onPacketRead);
         }
-        if (installed && PacketReadHook::unhook()) installed = false;
-        return !installed;
+        if (!sourceInstalled) {
+            if constexpr (useVtable) sourceInstalled = PlaybackCreatePacketHook::hook() == 0;
+            else sourceInstalled = PacketReadHook::hook() == 0;
+        }
+        if (sourceInstalled) return packetReadPatchesHealthy();
     }
+    if (sourceInstalled) {
+        if constexpr (useVtable) sourceInstalled = !PlaybackCreatePacketHook::unhook();
+        else sourceInstalled = !PacketReadHook::unhook();
+        if (sourceInstalled) return false;
+    }
+    // Drain any in-flight lazy wraps before the network owner restores dispatcher slots.
+    std::unique_lock lock(gPacketReadMutex);
+    gPacketReadCallbacks = {};
+    if constexpr (useVtable) {
+        Capture::setCallback(nullptr);
+        if (!Capture::unwrap()) {
+            gPacketReadPatchFailed.store(true);
+            ports::logError("Unable to restore all Packet::read vtable slots");
+            return false;
+        }
+    }
+    gPacketReadPatchFailed.store(false);
+    return !enable;
 }
 
 void inspectAndRemoveCachePacks(

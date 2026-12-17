@@ -6,6 +6,7 @@
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/OfflineRenderClockState.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
+#include "playback/game/HookGroup.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
@@ -31,6 +32,7 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <utility>
 
@@ -44,7 +46,8 @@ struct ActiveRenderSample {
     uint32_t                gameRenderCalls{};
 };
 
-std::atomic_bool                               gHookInstalled{false};
+enum class ClockHookStatus { Idle, Incomplete, Installed };
+std::atomic<ClockHookStatus>                   gHookStatus{ClockHookStatus::Idle};
 std::atomic_bool                               gOfflineFlagMismatchLogged{false};
 std::atomic_bool                               gInitialCameraSampleLogged{false};
 std::atomic_bool                               gMissingCameraSampleLogged{false};
@@ -208,6 +211,7 @@ LL_TYPE_INSTANCE_HOOK(
     Bedrock::NotNullNonOwnerPtr<IClientInstance> const& client,
     Timer const&                                        timer
 ) {
+    if (!isOfflineRenderClockInstalled()) return origin(client, timer);
     gSimTimer.store(&timer, std::memory_order_release);
     // Export steps resolve on this path, so advance before rendering instead of waiting for the 20Hz client tick.
     if (isOfflineRenderActivityActive()) editor::tickReplayExportDuringGraphics();
@@ -274,7 +278,7 @@ LL_TYPE_INSTANCE_HOOK(
 }
 
 [[maybe_unused]] void onTimerAfterAdvanceTime(Timer& timer) {
-    if (!std::exchange(tTickGrantPending, false)) return;
+    if (!std::exchange(tTickGrantPending, false) || !isOfflineRenderClockInstalled()) return;
     if (timer.mTicks < 1) timer.mTicks = 1;
 }
 
@@ -306,16 +310,13 @@ bool canResolveTimerAdvanceTime() {
     if constexpr (kUsesTickGrantHook<T>) {
         return ll::memory::resolveIdentifier(OfflineReplayTickGrantHook<T>::identifier()) != nullptr;
     }
-    return true;
+    return !profiles::kActiveProfile.quirks.useRenderClockAdvanceTimeHook;
 }
 
 template <typename T = ::Timer>
-bool hookTimerAdvanceTime(bool enable) {
+void addTimerAdvanceTimeHook(game::HookGroup& hooks) {
     if constexpr (kUsesTickGrantHook<T>) {
-        return enable ? OfflineReplayTickGrantHook<T>::hook() == 0 : OfflineReplayTickGrantHook<T>::unhook();
-    } else {
-        (void)enable;
-        return true;
+        hooks.add<OfflineReplayTickGrantHook<T>>("Timer::advanceTime");
     }
 }
 
@@ -328,7 +329,7 @@ LL_TYPE_INSTANCE_HOOK(
     float partialTick
 ) {
     auto* const sample = gRenderSample ? &*gRenderSample : nullptr;
-    if (!sample || !sample->token) {
+    if (!sample || !sample->token || !isOfflineRenderClockInstalled()) {
         origin(partialTick);
         return;
     }
@@ -341,82 +342,82 @@ LL_TYPE_INSTANCE_HOOK(
 } // namespace
 
 bool hookOfflineRenderClock(bool enable) {
-    struct HookState {
-        bool clock{};
-        bool gameFrame{};
-        bool tickGrant{};
-    };
-    static HookState state;
+    static std::mutex      mutex;
+    static game::HookGroup hooks = [] {
+        game::HookGroup group;
+        group.add<OfflineRenderClockUpdateGraphicsHook>("MinecraftGame::updateGraphics");
+        group.add<OfflineRenderGameFrameHook>("GameRenderer::renderCurrentFrame");
+        addTimerAdvanceTimeHook(group);
+        return group;
+    }();
+    std::lock_guard lock(mutex);
 
     auto removeAll = [&] {
-        gHookInstalled.store(false, std::memory_order_release);
+        gHookStatus.store(ClockHookStatus::Incomplete, std::memory_order_release);
         visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Export, false);
         endOfflineRenderTime();
-        visuals::hookReplayFirstPersonHands(false, visuals::SubjectHideReason::Export);
         visuals::hookReplayAttachables(false, visuals::SubjectHideReason::Export);
+        bool const handsRemoved   = visuals::hookReplayFirstPersonHands(false, visuals::SubjectHideReason::Export);
         bool const subjectRemoved = visuals::hookReplaySubjectHide(false, visuals::SubjectHideReason::Export);
         resetOfflineRenderClock();
         reportSceneRetries();
-        if (state.gameFrame && OfflineRenderGameFrameHook::unhook()) state.gameFrame = false;
-        if (state.tickGrant && hookTimerAdvanceTime(false)) state.tickGrant = false;
-        if (state.clock && OfflineRenderClockUpdateGraphicsHook::unhook()) state.clock = false;
+        bool const clockRemoved = hooks.uninstall();
         gSimTimer.store(nullptr, std::memory_order_release);
-        return !state.clock && !state.gameFrame && !state.tickGrant && subjectRemoved;
+        if (!clockRemoved || !handsRemoved || !subjectRemoved) return false;
+        gHookStatus.store(ClockHookStatus::Idle, std::memory_order_release);
+        return true;
     };
 
-    if (enable) {
-        if (isOfflineRenderClockInstalled()) return true;
-        if (!state.clock) state.clock = OfflineRenderClockUpdateGraphicsHook::hook() == 0;
-        if (!state.gameFrame) state.gameFrame = OfflineRenderGameFrameHook::hook() == 0;
-        if constexpr (kUsesTickGrantHook<::Timer>) {
-            if (!state.tickGrant) state.tickGrant = hookTimerAdvanceTime(true);
-        }
-        bool const tickGrantReady = !kUsesTickGrantHook<::Timer> || state.tickGrant;
-        bool const subjectReady   = state.clock && state.gameFrame && tickGrantReady
-                               && visuals::hookReplaySubjectHide(true, visuals::SubjectHideReason::Export)
-                               && visuals::isSubjectHideHooksInstalled();
-        if (subjectReady) {
-            visuals::hookReplayAttachables(true, visuals::SubjectHideReason::Export);
-            visuals::hookReplayFirstPersonHands(true, visuals::SubjectHideReason::Export);
-            gInitialCameraSampleLogged.store(false, std::memory_order_release);
-            gMissingCameraSampleLogged.store(false, std::memory_order_release);
-            beginOfflineRenderTime();
-            gHookInstalled.store(true, std::memory_order_release);
-            return true;
-        }
-
-        bool const clockInstalled     = state.clock;
-        bool const gameFrameInstalled = state.gameFrame;
-        bool const tickGrantInstalled = state.tickGrant;
-        bool const rolledBack         = removeAll();
-        ports::logError(
-            "Unable to install export-scoped render hooks (updateGraphics={}, gameFrame={}, advanceTime={}, "
-            "subjectHide={}, rollback={})",
-            clockInstalled,
-            gameFrameInstalled,
-            tickGrantInstalled,
-            subjectReady,
-            rolledBack
-        );
+    if (!enable) return removeAll();
+    if (isOfflineRenderClockInstalled()) return true;
+    if (gHookStatus.load(std::memory_order_acquire) != ClockHookStatus::Idle && !removeAll()) return false;
+    if constexpr (profiles::kActiveProfile.quirks.useRenderClockAdvanceTimeHook && !kUsesTickGrantHook<::Timer>) {
+        ports::logError("Offline render clock requires an unavailable Timer::advanceTime overload");
         return false;
     }
 
-    return removeAll();
+    gHookStatus.store(ClockHookStatus::Incomplete, std::memory_order_release);
+    if (!hooks.install("Offline render clock")) {
+        // HookGroup has already rolled back in reverse order and logged any retained slots.
+        if (!hooks.anyInstalled()) gHookStatus.store(ClockHookStatus::Idle, std::memory_order_release);
+        return false;
+    }
+    bool const clockReady   = hooks.allInstalled();
+    bool const subjectReady = clockReady && visuals::hookReplaySubjectHide(true, visuals::SubjectHideReason::Export)
+                           && visuals::isSubjectHideHooksInstalled();
+    bool const handsReady = subjectReady
+                         && visuals::hookReplayFirstPersonHands(true, visuals::SubjectHideReason::Export)
+                         && visuals::isReplayFirstPersonHandsInstalled();
+    if (!handsReady) {
+        auto const* failed     = !clockReady ? "clock" : !subjectReady ? "subject hide" : "first-person hands";
+        bool const  rolledBack = removeAll();
+        ports::logError("Unable to install export-scoped {} hooks; rollback={}", failed, rolledBack);
+        return false;
+    }
+
+    visuals::hookReplayAttachables(true, visuals::SubjectHideReason::Export);
+    gInitialCameraSampleLogged.store(false, std::memory_order_release);
+    gMissingCameraSampleLogged.store(false, std::memory_order_release);
+    beginOfflineRenderTime();
+    gHookStatus.store(ClockHookStatus::Installed, std::memory_order_release);
+    return true;
 }
 
 bool isOfflineRenderClockInstalled() {
-    return gHookInstalled.load(std::memory_order_acquire) && visuals::isSubjectHideHooksInstalled();
+    return gHookStatus.load(std::memory_order_acquire) == ClockHookStatus::Installed
+        && visuals::isSubjectHideHooksInstalled() && visuals::isReplayFirstPersonHandsInstalled();
 }
 
 bool isOfflineRenderClockAvailable() {
-    if (isOfflineRenderClockInstalled()) return true;
+    // Export preflights before acquiring its lease. Only a fully idle clock can use symbol resolution.
+    if (gHookStatus.load(std::memory_order_acquire) != ClockHookStatus::Idle) return isOfflineRenderClockInstalled();
     return ll::memory::resolveIdentifier(&MinecraftGame::updateGraphics)
         && ll::memory::resolveIdentifier(&GameRenderer::renderCurrentFrame) && canResolveTimerAdvanceTime();
 }
 
 void grantPendingOfflineReplayTick() {
     if constexpr (profiles::kActiveProfile.quirks.useRenderClockAdvanceTimeHook) {
-        tTickGrantPending = gHookInstalled.load(std::memory_order_acquire) && runtime::hasPendingOfflineReplayTick();
+        tTickGrantPending = isOfflineRenderClockInstalled() && runtime::hasPendingOfflineReplayTick();
         return;
     } else {
         auto* const timer = const_cast<Timer*>(gSimTimer.load(std::memory_order_acquire));
@@ -436,7 +437,7 @@ publishOfflineRenderClockSample(OfflineRenderClockSample sample, OfflineRenderCl
         || sample.deltaTicks < 0.0f || sample.wholeTicks < 0) {
         return OfflineRenderClockPublishResult::InvalidSample;
     }
-    if (!gHookInstalled.load(std::memory_order_acquire)) return OfflineRenderClockPublishResult::Unavailable;
+    if (!isOfflineRenderClockInstalled()) return OfflineRenderClockPublishResult::Unavailable;
 
     auto  cameraSample = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Export, sample.replayTime);
     auto* session      = replay::tryActiveReplaySession();
@@ -472,7 +473,7 @@ publishOfflineRenderClockSample(OfflineRenderClockSample sample, OfflineRenderCl
         cameraSample.has_value(),
         std::chrono::steady_clock::now(),
         token,
-        [] { return gHookInstalled.load(std::memory_order_relaxed); },
+        [] { return isOfflineRenderClockInstalled(); },
         [&](OfflineRenderClockToken allocatedToken) {
             auto const cameraContext = keyframe::publishCameraTimelineRenderContext(
                 keyframe::CameraTimelineRenderContext{

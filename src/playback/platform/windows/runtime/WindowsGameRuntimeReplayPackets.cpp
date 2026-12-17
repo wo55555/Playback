@@ -63,6 +63,10 @@
 #include <memory>
 #include <variant>
 
+namespace playback::visuals::containerKeepOpen {
+[[nodiscard]] bool prepareForPreview() noexcept;
+}
+
 namespace playback::platform::windows {
 namespace {
 
@@ -131,7 +135,6 @@ ports::RuntimeCapabilities WindowsGameRuntime::capabilities() const noexcept {
     caps.cameraRoll         = editor::graphics::isCameraRenderHooked();
     caps.hideParticles      = visuals::isReplayParticleHideHooked();
     caps.solidSky           = visuals::isPcSolidSkyRendererSupported();
-    caps.screenPreview      = visuals::containerKeepOpen::isAvailable();
     caps.subjectHiding      = visuals::isSubjectHideHooksInstalled();
 
     auto const client = game::clientInstance();
@@ -147,6 +150,9 @@ ports::RuntimeCapabilities WindowsGameRuntime::capabilities() const noexcept {
 
     auto* const context = mReplayContext;
     if (!context || context->cleanupPending.load(std::memory_order_acquire)) return caps;
+    // The backend snapshots this capability before it can track the first opener. Install the
+    // passive hook now; only a completed container open may enable the validity override.
+    caps.screenPreview = caps.clientTick && caps.packetCapture && visuals::containerKeepOpen::prepareForPreview();
     bool const  joined = context->joined.load(std::memory_order_acquire);
     auto* const local  = joined ? client->getLocalPlayer() : nullptr;
     bool        hasReplayPlayer;

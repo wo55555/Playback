@@ -31,6 +31,7 @@
 #include <format>
 #include <memory>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 namespace playback::platform::windows::replay {
@@ -53,6 +54,33 @@ IResourcePackRepository* replayPackRepository() noexcept {
     }
 }
 
+[[nodiscard]] bool unmountReplayResourcePacks(bool& cached, std::optional<std::filesystem::path>& mounted) {
+    if (!cached && !mounted) return true;
+
+    auto* repository = replayPackRepository();
+    if (!repository) {
+        ports::portLogger().error("Cannot release replay resource packs: client or repository unavailable");
+        return false;
+    }
+    try {
+        // The SDK returns void. Only a normal return confirms the cache sources were detached.
+        repository->removePacksLoadedFromCache();
+    } catch (std::exception const& exception) {
+        ports::portLogger().error("Unable to remove replay resource packs from the repository: {}", exception.what());
+        return false;
+    } catch (...) {
+        ports::portLogger().error("Unable to remove replay resource packs from the repository");
+        return false;
+    }
+
+    cached = false;
+    if (mounted) {
+        io::packs::removeMountedPacks(*mounted);
+        mounted.reset();
+    }
+    return true;
+}
+
 } // namespace
 
 bool WindowsNativeWorldLaunch::areResourcePacksReady() const noexcept { return replayPackRepository() != nullptr; }
@@ -68,6 +96,10 @@ bool WindowsNativeWorldLaunch::mountReplayResourcePacks(
 ) {
     if (error) error->clear();
     releaseReplayResourcePacks();
+    if (mReplayCachedResourcePacksLoaded || mMountedReplayPacks) {
+        if (error) *error = "Unable to release the previous replay resource packs";
+        return false;
+    }
     mReplayFilePath                        = replayFile;
     mReplayHasServerResourcePacks          = false;
     mLoadedWithServerResourcePacksDisabled = false;
@@ -150,6 +182,10 @@ bool WindowsNativeWorldLaunch::disableReplayResourcePacks(std::string* error) {
     auto const previous = serverResourcePackStatus();
     bool const disabled = ports::platformHost().config().replay.disableServerResourcePacks;
     releaseReplayResourcePacks();
+    if (mReplayCachedResourcePacksLoaded || mMountedReplayPacks) {
+        if (error) *error = "Unable to disable replay resource packs while they are still mounted";
+        return false;
+    }
     mLoadedWithServerResourcePacksDisabled = true;
     // The backend also takes this path when the repository probe fails, and on rollback after a failed mount.
     if (!disabled) {
@@ -182,29 +218,13 @@ ports::ServerResourcePackStatus WindowsNativeWorldLaunch::serverResourcePackStat
 }
 
 void WindowsNativeWorldLaunch::releaseReplayResourcePacks() {
+    if (!unmountReplayResourcePacks(mReplayCachedResourcePacksLoaded, mMountedReplayPacks)) {
+        mServerResourcePackStatus.store(ports::ServerResourcePackStatus::Failed, std::memory_order_release);
+        return;
+    }
     mReplayResourcePacksInfo.store(nullptr, std::memory_order_release);
     mReplayResourcePackStack.store(nullptr, std::memory_order_release);
     mServerResourcePackStatus.store(ports::ServerResourcePackStatus::None, std::memory_order_release);
-    if (!mReplayCachedResourcePacksLoaded) return;
-    mReplayCachedResourcePacksLoaded = false;
-
-    if (auto client = game::clientInstance()) {
-        try {
-            client->getResourcePackRepository().removePacksLoadedFromCache();
-        } catch (std::exception const& exception) {
-            ports::portLogger().error(
-                "Unable to release replay resource packs loaded from cache: {}",
-                exception.what()
-            );
-        } catch (...) {
-            ports::portLogger().error("Unable to release replay resource packs loaded from cache");
-        }
-    }
-    // Remove files only after dropping the repository's cache sources pointing at the mount.
-    if (mMountedReplayPacks) {
-        io::packs::removeMountedPacks(*mMountedReplayPacks);
-        mMountedReplayPacks.reset();
-    }
 }
 
 bool WindowsNativeWorldLaunch::prepareStartGame(ConfigurationPackets packets, std::string* error) {
@@ -220,6 +240,7 @@ bool WindowsNativeWorldLaunch::prepareStartGame(ConfigurationPackets packets, st
     }
 
     try {
+        if (serialized->payload.empty()) throw std::runtime_error("Recorded StartGame packet is empty");
         auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::StartGame);
         if (!packet) throw std::runtime_error("Unable to create a recorded StartGame packet");
 
@@ -229,14 +250,28 @@ bool WindowsNativeWorldLaunch::prepareStartGame(ConfigurationPackets packets, st
         }
 
         auto startGame = std::static_pointer_cast<StartGamePacket>(std::move(packet));
+        std::unordered_set<std::string_view> names;
+        for (auto const& property : *startGame->mBlockProperties) {
+#if __has_include("mc/world/level/block/definition/ServerBlockProperty.h")
+            auto const& name = *property.mName;
+#else
+            auto const& name = property.first;
+#endif
+            if (name.empty() || name.find('\0') != std::string::npos || !names.emplace(name).second) {
+                throw std::runtime_error("Recorded StartGame packet contains an invalid or duplicate block name");
+            }
+        }
         ports::portLogger().debug("Replay carries {} recorded block properties", startGame->mBlockProperties->size());
         mReplayStartGame = std::move(startGame);
+        return true;
     } catch (std::exception const& exception) {
-        ports::portLogger().error("Unable to prepare the recorded block registry: {}", exception.what());
+        if (error) *error = exception.what();
+        ports::portLogger().error("Unable to prepare the recorded StartGame packet: {}", exception.what());
     } catch (...) {
-        ports::portLogger().error("Unable to prepare the recorded block registry");
+        if (error) *error = "Unable to prepare the recorded StartGame packet";
+        ports::portLogger().error("Unable to prepare the recorded StartGame packet");
     }
-    return true;
+    return false;
 }
 
 bool WindowsNativeWorldLaunch::prepareRecordedItemRegistry(ConfigurationPackets packets, std::string* error) {

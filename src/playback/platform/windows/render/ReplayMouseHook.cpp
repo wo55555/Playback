@@ -93,6 +93,7 @@ std::atomic<float>          gWindowDpiScale{1.0f};
 std::atomic_bool            gLastCursorVisible{true};
 
 // ImGui picks the cursor on the render thread, but SetCursor only takes effect on the window's own thread.
+std::mutex           gCursorProcMutex;
 std::atomic<HWND>    gCursorWindow{};
 std::atomic<WNDPROC> gCursorOriginalProc{};
 std::atomic<int>     gUiCursor{ImGuiMouseCursor_Arrow};
@@ -378,8 +379,11 @@ bool isCursorInClient(HWND window) {
 }
 
 LRESULT CALLBACK cursorWndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
-    if (message == WM_CLOSE && gInstalled.load(std::memory_order_acquire) && runtime::deferWindowClose(window))
-        return 0;
+    auto const original = gCursorOriginalProc.load(std::memory_order_acquire);
+    if (!gInstalled.load(std::memory_order_acquire)) {
+        return CallWindowProcW(original, window, message, wParam, lParam);
+    }
+    if (message == WM_CLOSE && runtime::deferWindowClose(window)) return 0;
     if (message == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT && applyUiCursor(window)) return TRUE;
     // WM_SETCURSOR only follows mouse movement, and not at all while the mouse is captured.
     if (message == applyCursorMessage()) {
@@ -452,39 +456,53 @@ LRESULT CALLBACK cursorWndProc(HWND window, UINT message, WPARAM wParam, LPARAM 
         break;
     }
 
-    return CallWindowProcW(gCursorOriginalProc.load(std::memory_order_acquire), window, message, wParam, lParam);
+    return CallWindowProcW(original, window, message, wParam, lParam);
 }
 
 void installCursorProc(HWND window) {
+    std::scoped_lock lock(gCursorProcMutex);
+    if (!gInstalled.load(std::memory_order_acquire)) return;
     // A still-live window may have been subclassed over us, so it keeps the proc rather than moving it.
     HWND const current = gCursorWindow.load(std::memory_order_acquire);
     if (!window || current == window || (current && IsWindow(current))) return;
 
     auto const original = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window, GWLP_WNDPROC));
-    if (!original) return;
+    if (!original || original == &cursorWndProc) return;
     // Published before the swap: the window thread can call the new proc immediately.
     gCursorOriginalProc.store(original, std::memory_order_release);
     SetLastError(0);
     auto const previous = SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&cursorWndProc));
     if (!previous && GetLastError() != 0) return;
-    gCursorOriginalProc.store(reinterpret_cast<WNDPROC>(previous), std::memory_order_release);
+    if (previous) gCursorOriginalProc.store(reinterpret_cast<WNDPROC>(previous), std::memory_order_release);
     gCursorWindow.store(window, std::memory_order_release);
 }
 
-void removeCursorProc() {
+[[nodiscard]] bool removeCursorProc() {
+    std::scoped_lock lock(gCursorProcMutex);
     HWND const window = gCursorWindow.load(std::memory_order_acquire);
     if (!window || !IsWindow(window)) {
         gCursorWindow.store(nullptr, std::memory_order_release);
-        return;
+        return true;
     }
     // Another subclass on top still calls us; we stay in its chain as a pass-through.
-    if (GetWindowLongPtrW(window, GWLP_WNDPROC) != reinterpret_cast<LONG_PTR>(&cursorWndProc)) return;
-    SetWindowLongPtrW(
+    if (GetWindowLongPtrW(window, GWLP_WNDPROC) != reinterpret_cast<LONG_PTR>(&cursorWndProc)) {
+        ports::logError("Cannot detach replay mouse WndProc: it is not the top subclass; retaining pass-through");
+        return false;
+    }
+    SetLastError(0);
+    auto const previous = SetWindowLongPtrW(
         window,
         GWLP_WNDPROC,
         reinterpret_cast<LONG_PTR>(gCursorOriginalProc.load(std::memory_order_acquire))
     );
+    if (!previous) {
+        if (auto const error = GetLastError(); error != 0) {
+            ports::logError("Cannot restore replay mouse WndProc (Win32 error {}); retaining pass-through", error);
+            return false;
+        }
+    }
     gCursorWindow.store(nullptr, std::memory_order_release);
+    return true;
 }
 
 void publishUiCursor(int cursor) {
@@ -714,7 +732,7 @@ bool hookReplayMouse(bool enable) {
     gInstalled.store(false, std::memory_order_release);
     gInputActive.store(false, std::memory_order_release);
     publishUiCursor(ImGuiMouseCursor_Arrow);
-    removeCursorProc();
+    bool const cursorRemoved = removeCursorProc();
     setMouseOwner(MouseOwner::Inactive);
     resetOwnershipRequests();
     clearQueuedEvents();
@@ -724,7 +742,7 @@ bool hookReplayMouse(bool enable) {
     bool const drained = waitForCallbacks();
     if (grabHookInstalled && ReplayMouseGrabHook::unhook()) grabHookInstalled = false;
     input::resetInputState();
-    return drained && !grabHookInstalled;
+    return cursorRemoved && drained && !grabHookInstalled;
 }
 
 void setReplayMouseInputActive(bool active) {

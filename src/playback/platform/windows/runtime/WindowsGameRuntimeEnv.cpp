@@ -13,7 +13,9 @@
 #include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/storage/LevelData.h"
 
+#include <atomic>
 #include <cmath>
+#include <memory>
 #include <utility>
 
 namespace playback::platform::windows {
@@ -53,31 +55,73 @@ bool lockDaylight(Player& player, bool stopped) {
     return true;
 }
 
+struct EnvSettlement {
+    WindowsGameRuntime::EnvApplyCallback callback;
+    std::atomic_flag                     settled{};
+
+    explicit EnvSettlement(WindowsGameRuntime::EnvApplyCallback& source) noexcept { callback.swap(source); }
+    ~EnvSettlement() { settle(false); }
+
+    void settle(bool applied) noexcept {
+        if (settled.test_and_set() || !callback) return;
+        try {
+            callback(applied);
+        } catch (...) {
+            // Completion may also run from a discarded task's destructor.
+        }
+    }
+};
+
+struct EnvQueue {
+    WindowsGameRuntime&                              runtime;
+    std::mutex&                                      mutex;
+    std::vector<WindowsGameRuntime::GameThreadTask>& tasks;
+
+    void post(WindowsGameRuntime::GameThreadTask task) const {
+        // Unlike generic recording tasks, env writes require an attached replay.
+        // Serialize admission with setReplayContext(nullptr), including reentrant posts.
+        std::lock_guard lock(mutex);
+        if (runtime.replayContext()) tasks.push_back(std::move(task));
+    }
+};
+
 template <typename Write>
 void postToGameThread(
-    WindowsGameRuntime&                  runtime,
-    ports::WorldWriteGuard               guard,
+    EnvQueue                             queue,
+    ports::WorldWriteGuard const&        requestedGuard,
     WindowsGameRuntime::EnvApplyCallback onComplete,
     Write                                write
-) {
-    if (!guard.expectedWorldSessionId) guard.expectedWorldSessionId = runtime.worldSessionId();
-    auto task = [&runtime, guard = std::move(guard), onComplete = std::move(onComplete), write] {
-        auto const apply = [&]() -> bool {
-            if (guard.expectedWorldSessionId != runtime.worldSessionId()) return false;
-            auto* player = environmentPlayer(runtime.replayContext());
-            if (!player) return false;
-            auto& level = player->getLevel();
-            if (!guard.expectedLevelId.empty() && level.getLevelId() != guard.expectedLevelId) return false;
-            if (!guard.expectedWorldName.empty() && level.getLevelData().mLevelName.get() != guard.expectedWorldName) {
-                return false;
+) noexcept {
+    try {
+        auto  completion = std::make_shared<EnvSettlement>(onComplete);
+        auto& runtime    = queue.runtime;
+        auto  guard      = requestedGuard;
+        if (!guard.expectedWorldSessionId) guard.expectedWorldSessionId = runtime.worldSessionId();
+        auto task = [&runtime, guard = std::move(guard), completion, write] {
+            auto const apply = [&]() -> bool {
+                if (guard.expectedWorldSessionId != runtime.worldSessionId()) return false;
+                auto* player = environmentPlayer(runtime.replayContext());
+                if (!player) return false;
+                auto& level = player->getLevel();
+                if (!guard.expectedLevelId.empty() && level.getLevelId() != guard.expectedLevelId) return false;
+                if (!guard.expectedWorldName.empty()
+                    && level.getLevelData().mLevelName.get() != guard.expectedWorldName) {
+                    return false;
+                }
+                return write(*player);
+            };
+            try {
+                completion->settle(apply());
+            } catch (...) {
+                completion->settle(false);
             }
-            return write(*player);
         };
-        bool const applied = apply();
-        if (onComplete) onComplete(applied);
-    };
-    if (runtime.isOnGameThread()) task();
-    else runtime.enqueueGameThread(std::move(task));
+        if (runtime.isOnGameThread()) task();
+        else queue.post(std::move(task));
+    } catch (...) {
+        // Only allocation failure leaves the original callback here; otherwise RAII settled it.
+        EnvSettlement fallback(onComplete);
+    }
 }
 
 } // namespace
@@ -114,7 +158,7 @@ void WindowsGameRuntime::applyWorldTimeAsync(
     EnvApplyCallback              onComplete,
     ports::WorldWriteGuard const& guard
 ) {
-    postToGameThread(*this, guard, std::move(onComplete), [timeTicks](Player& player) {
+    postToGameThread({*this, mTaskMutex, mTasks}, guard, std::move(onComplete), [timeTicks](Player& player) {
         return writeTime(player, timeTicks);
     });
 }
@@ -127,9 +171,14 @@ void WindowsGameRuntime::pinWeatherAsync(
     EnvApplyCallback              onComplete,
     ports::WorldWriteGuard const& guard
 ) {
-    postToGameThread(*this, guard, std::move(onComplete), [rain, lightning, fog, writeFog](Player& player) {
-        return writeWeather(player, rain, lightning, fog, writeFog);
-    });
+    postToGameThread(
+        {*this, mTaskMutex, mTasks},
+        guard,
+        std::move(onComplete),
+        [rain, lightning, fog, writeFog](Player& player) {
+            return writeWeather(player, rain, lightning, fog, writeFog);
+        }
+    );
 }
 
 void WindowsGameRuntime::setDaylightCycleStoppedAsync(
@@ -137,7 +186,7 @@ void WindowsGameRuntime::setDaylightCycleStoppedAsync(
     EnvApplyCallback              onComplete,
     ports::WorldWriteGuard const& guard
 ) {
-    postToGameThread(*this, guard, std::move(onComplete), [stopped](Player& player) {
+    postToGameThread({*this, mTaskMutex, mTasks}, guard, std::move(onComplete), [stopped](Player& player) {
         return lockDaylight(player, stopped);
     });
 }

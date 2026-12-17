@@ -13,6 +13,9 @@ struct EcoModeOptionState {
 
 void forceFirstPersonViewPerspective(ClientInstance& client);
 
+[[nodiscard]] bool tryWrapOptionsHideHud(ClientInstance& client, bool (*shouldForceHideHud)());
+[[nodiscard]] bool tryUnwrapOptionsHideHud();
+
 void wrapOptionsHideHud(ClientInstance& client, bool (*shouldForceHideHud)());
 void unwrapOptionsHideHud();
 

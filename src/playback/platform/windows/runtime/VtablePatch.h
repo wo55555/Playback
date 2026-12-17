@@ -1,9 +1,8 @@
 #pragma once
 
-#include "playback/ports/PlatformHost.h"
-
 #include "ll/api/memory/Memory.h"
 
+#include <Windows.h>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -13,7 +12,6 @@
 #include <shared_mutex>
 #include <type_traits>
 #include <unordered_map>
-#include <unordered_set>
 
 namespace playback::runtime {
 
@@ -90,71 +88,103 @@ template <class T>
     return std::nullopt;
 }
 
-// Pausing every thread can catch one holding the heap lock, so the slot is swapped in place.
-[[nodiscard]] inline bool setVtableSlot(void** vtable, size_t index, void* function) {
-    return playback::ports::platformHost().patchVtableSlot(&vtable[index], function, nullptr);
-}
+// Different hook types can share a protection page. Never pause game threads or exchange a slot unconditionally.
+inline std::mutex vtableProtectionMutex;
 
 template <typename FnPtr>
 class VtableSlotPatcher {
+    struct Entry {
+        FnPtr original{};
+        bool  wrapped{};
+        bool  verifyRestored{};
+        DWORD pendingProtection{};
+
+        [[nodiscard]] bool active() const { return wrapped || verifyRestored || pendingProtection != 0; }
+
+        [[nodiscard]] bool restoreProtection(void** slot) {
+            if (!pendingProtection) return true;
+            DWORD ignored{};
+            if (!VirtualProtect(slot, sizeof(void*), pendingProtection, &ignored)) return false;
+            pendingProtection = 0;
+            return true;
+        }
+
+        [[nodiscard]] bool swap(void** slot, void* detour, bool installing) {
+            std::lock_guard lock(vtableProtectionMutex);
+            // A prior CAS may have succeeded even though the final VirtualProtect failed.
+            if (!restoreProtection(slot)) return false;
+            auto const originalPtr = reinterpret_cast<void*>(original);
+            auto       value       = std::atomic_ref<void*>(*slot);
+            if (!installing && !wrapped) {
+                if (verifyRestored && value.load(std::memory_order_acquire) != originalPtr) return false;
+                verifyRestored = false;
+                return true;
+            }
+            void* expected = installing ? originalPtr : detour;
+            if (value.load(std::memory_order_acquire) != expected) return false;
+            DWORD previous{};
+            if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &previous)) return false;
+            pendingProtection   = previous;
+            void* const desired = installing ? detour : originalPtr;
+            bool const  changed = value.compare_exchange_strong(expected, desired, std::memory_order_acq_rel);
+            if (changed) {
+                wrapped        = installing;
+                verifyRestored = !installing;
+            }
+            if (!restoreProtection(slot) || !changed || value.load(std::memory_order_acquire) != desired) return false;
+            verifyRestored = false;
+            return true;
+        }
+    };
+
 public:
     [[nodiscard]] bool empty() const {
         std::shared_lock lock(mMutex);
-        return mActiveWrapped.empty();
+        for (auto const& [_, entry] : mEntries) {
+            if (entry.active()) return false;
+        }
+        return true;
     }
 
     [[nodiscard]] FnPtr findOriginal(void** vtable) const {
         if (!vtable) return nullptr;
         std::shared_lock lock(mMutex);
-        auto const       it = mOriginals.find(vtable);
-        return it != mOriginals.end() ? it->second : nullptr;
+        auto const       it = mEntries.find(vtable);
+        return it != mEntries.end() ? it->second.original : nullptr;
     }
 
-    bool wrap(void** vtable, size_t slotIndex, FnPtr detour) {
+    [[nodiscard]] bool wrap(void** vtable, size_t slotIndex, FnPtr detour) {
         if (!vtable || !detour) return false;
         auto* const detourPtr = reinterpret_cast<void*>(detour);
         if (std::atomic_ref<void*>(vtable[slotIndex]).load(std::memory_order_acquire) == detourPtr) {
-            return true;
+            std::shared_lock lock(mMutex);
+            auto const       it = mEntries.find(vtable);
+            return it != mEntries.end() && it->second.wrapped && !it->second.pendingProtection
+                && std::atomic_ref<void*>(vtable[slotIndex]).load(std::memory_order_acquire) == detourPtr;
         }
         std::unique_lock lock(mMutex);
         void* const      current = std::atomic_ref<void*>(vtable[slotIndex]).load(std::memory_order_acquire);
-        if (current == detourPtr) {
-            mActiveWrapped.insert(vtable);
-            return true;
-        }
-        auto const [it, inserted] = mOriginals.try_emplace(vtable, reinterpret_cast<FnPtr>(current));
-        if (!setVtableSlot(vtable, slotIndex, detourPtr)) {
-            if (inserted) mOriginals.erase(it);
-            return false;
-        }
-        mActiveWrapped.insert(vtable);
-        return true;
+        auto&            entry   = mEntries[vtable];
+        if (entry.active()) return entry.wrapped && !entry.pendingProtection && current == detourPtr;
+        if (!current || current == detourPtr) return false;
+        entry.original = reinterpret_cast<FnPtr>(current);
+        return entry.swap(&vtable[slotIndex], detourPtr, true);
     }
 
-    void unwrapAll(size_t slotIndex, FnPtr detour) {
+    [[nodiscard]] bool unwrapAll(size_t slotIndex, FnPtr detour) {
         std::unique_lock lock(mMutex);
-        if (mActiveWrapped.empty()) return;
         auto* const detourPtr = reinterpret_cast<void*>(detour);
-        for (auto it = mActiveWrapped.begin(); it != mActiveWrapped.end();) {
-            void** const vtable = *it;
-            auto const   origIt = mOriginals.find(vtable);
-            if (origIt == mOriginals.end()) {
-                it = mActiveWrapped.erase(it);
-                continue;
-            }
-            void* const current = std::atomic_ref<void*>(vtable[slotIndex]).load(std::memory_order_acquire);
-            if (current != detourPtr || setVtableSlot(vtable, slotIndex, reinterpret_cast<void*>(origIt->second))) {
-                it = mActiveWrapped.erase(it);
-            } else {
-                ++it;
-            }
+        bool             restored  = true;
+        for (auto& [vtable, entry] : mEntries) {
+            if (!entry.active()) continue;
+            if (!detour || !entry.original || !entry.swap(&vtable[slotIndex], detourPtr, false)) restored = false;
         }
+        return restored;
     }
 
 private:
     mutable std::shared_mutex         mMutex;
-    std::unordered_map<void**, FnPtr> mOriginals;
-    std::unordered_set<void**>        mActiveWrapped;
+    std::unordered_map<void**, Entry> mEntries;
 };
 
 } // namespace playback::runtime

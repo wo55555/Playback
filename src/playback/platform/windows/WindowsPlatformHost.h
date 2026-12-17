@@ -15,6 +15,10 @@ public:
     explicit WindowsPlatformHost(Playback& owner) noexcept;
     ~WindowsPlatformHost() override;
 
+    // Called by the mod lifecycle thread, outside the loader lock and picker callbacks.
+    void startup();
+    void shutdown();
+
     [[nodiscard]] std::filesystem::path modDir() const override;
     [[nodiscard]] std::filesystem::path dataDir() const override;
     [[nodiscard]] std::filesystem::path configDir() const override;

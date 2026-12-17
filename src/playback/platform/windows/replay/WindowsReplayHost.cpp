@@ -65,6 +65,8 @@ void WindowsReplayHost::teardown() {
     mExportService.reset();
     mWorldLaunch->setOnRestoreSeekRequested({});
     mEngine->requestStop();
+    // Cancel queued writes while the engine and backend can still receive completions.
+    mRuntime->setReplayContext(nullptr);
     mEngine.reset();
     mBackend.reset();
     mObserverCamera->resetForSessionEnd();
@@ -76,7 +78,6 @@ void WindowsReplayHost::teardown() {
     mChunkInjection.reset();
     mWorldLaunch->resetForSessionEnd();
     mWorldLaunch.reset();
-    mRuntime->setReplayContext(nullptr);
     mRuntime.reset();
     mContext.reset();
 }

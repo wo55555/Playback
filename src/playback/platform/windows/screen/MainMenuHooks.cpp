@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -26,10 +27,38 @@ namespace playback::screen {
 
 namespace {
 
-std::unordered_set<MinecraftScreenController*>   gEventControllers;
-std::atomic<bool>                                gHooksInstalled{false};
+detail::ScreenCallbackGate                       gMenuCallbacks;
 std::atomic<std::weak_ptr<MinecraftScreenModel>> gMenuModel;
 std::atomic<replay::IWindowsReplayHookBridge*>   gMenuBridge{nullptr};
+
+struct MenuBindings {
+    std::mutex                                     mutex;
+    std::unordered_set<MinecraftScreenController*> controllers;
+};
+
+// Handler destruction can run during process shutdown, after other DLL statics.
+MenuBindings& menuBindings() {
+    static auto& bindings = *new MenuBindings;
+    return bindings;
+}
+
+struct MenuBinding {
+    detail::ScreenCallbackGate::Lease retained{gMenuCallbacks};
+    MinecraftScreenController*        controller{};
+
+    ~MenuBinding() {
+        if (!controller) return;
+        auto&           bindings = menuBindings();
+        std::lock_guard lock(bindings.mutex);
+        bindings.controllers.erase(controller);
+    }
+};
+
+bool hasEvents(MinecraftScreenController& ctrl) {
+    auto&           bindings = menuBindings();
+    std::lock_guard lock(bindings.mutex);
+    return bindings.controllers.contains(&ctrl);
+}
 
 constexpr std::string_view kButtonOpenReplays      = "button.playback_open_replays";
 constexpr auto             kConsumeAndRefreshFocus = static_cast<::ui::ViewRequest>(
@@ -37,12 +66,21 @@ constexpr auto             kConsumeAndRefreshFocus = static_cast<::ui::ViewReque
 );
 
 void ensureEvents(MinecraftScreenController& ctrl) {
-    if (gEventControllers.contains(&ctrl)) return;
-    ctrl.registerButtonPressedHandler(ctrl._getNameId(std::string(kButtonOpenReplays)), [](UIPropertyBag*) {
+    // The controller owns the move-only handler. Its last capture releases the
+    // address on destruction/replacement, even if registration throws or fails.
+    auto binding = std::make_shared<MenuBinding>();
+    {
+        auto&           bindings = menuBindings();
+        std::lock_guard lock(bindings.mutex);
+        if (!bindings.controllers.insert(&ctrl).second) return;
+        binding->controller = &ctrl;
+    }
+    ctrl.registerButtonPressedHandler(ctrl._getNameId(std::string(kButtonOpenReplays)), [binding](UIPropertyBag*) {
+        detail::ScreenCallbackGate::Lease call(binding->retained);
+        if (!call) return ::ui::ViewRequest::None;
         editor::submitEditorAction({state::EditorActionType::OpenReplayBrowser});
         return kConsumeAndRefreshFocus;
     });
-    gEventControllers.insert(&ctrl);
 }
 
 template <typename T>
@@ -59,8 +97,9 @@ struct StartMenuRegisterEventsHook
     static constexpr typename Base::OriginFn identifier() noexcept { return &T::_registerEventHandlers; }
 
     void detour() {
+        detail::ScreenCallbackGate::Lease registration(gMenuCallbacks);
         this->origin();
-        ensureEvents(*this);
+        if (registration) ensureEvents(*this);
     }
 };
 
@@ -73,8 +112,9 @@ struct StartMenuOnCreationHook
     static constexpr typename Base::OriginFn identifier() noexcept { return &T::$onCreation; }
 
     void detour() {
+        detail::ScreenCallbackGate::Lease registration(gMenuCallbacks);
         this->origin();
-        ensureEvents(*this);
+        if (registration) ensureEvents(*this);
     }
 };
 
@@ -113,8 +153,9 @@ LL_TYPE_INSTANCE_HOOK(
     &MainMenuScreenController::$onOpen,
     void
 ) {
+    detail::ScreenCallbackGate::Lease registration(gMenuCallbacks);
     origin();
-    ensureEvents(*this);
+    if (registration) ensureEvents(*this);
 }
 
 LL_TYPE_INSTANCE_HOOK(
@@ -124,9 +165,10 @@ LL_TYPE_INSTANCE_HOOK(
     &StartMenuScreenController::$tick,
     ::ui::DirtyFlag
 ) {
-    if (!gHooksInstalled.load()) return origin();
+    detail::ScreenCallbackGate::Lease call(gMenuCallbacks);
+    if (!call) return origin();
     auto* bridge = replay::tryActiveReplayHookBridge();
-    if (bridge && gEventControllers.contains(this)) {
+    if (bridge && hasEvents(*this)) {
         std::shared_ptr<MinecraftScreenModel> const& model = mMinecraftScreenModel;
         bridge->setMinecraftScreenModel(model);
         gMenuModel.store(model);
@@ -149,7 +191,8 @@ LL_TYPE_INSTANCE_HOOK(
     bool               forceHandleWhenMotionless,
     bool               isRightStickScrolling
 ) {
-    if (editor::isReplayBrowserVisible()) return;
+    detail::ScreenCallbackGate::Lease call(gMenuCallbacks);
+    if (call && editor::isReplayBrowserVisible()) return;
     origin(position, focusImpact, forceHandleWhenMotionless, isRightStickScrolling);
 }
 
@@ -170,8 +213,10 @@ MenuHookSlot makeMenuSlot(char const* name) {
 } // namespace
 
 bool isMainMenuHooksReady() noexcept {
+    detail::ScreenCallbackGate::Lease call(gMenuCallbacks);
+    if (!call) return false;
     auto* bridge = replay::tryActiveReplayHookBridge();
-    return gHooksInstalled.load() && bridge && bridge == gMenuBridge.load() && !gMenuModel.load().expired();
+    return bridge && bridge == gMenuBridge.load() && !gMenuModel.load().expired();
 }
 
 bool hookMainMenu(bool enable) {
@@ -186,7 +231,8 @@ bool hookMainMenu(bool enable) {
     };
 
     if (enable) {
-        if (gHooksInstalled.load()) return true;
+        if (gMenuCallbacks.active()) return true;
+        if (!gMenuCallbacks.idle()) return false;
         for (auto& slot : slots) {
             if (slot.installed) continue;
             if (!slot.hook()) {
@@ -196,12 +242,12 @@ bool hookMainMenu(bool enable) {
             }
             slot.installed = true;
         }
-        gHooksInstalled.store(true);
+        gMenuCallbacks.open();
         return true;
     }
 
     // Disable readiness during partial teardown, but keep the bridge for a retry or rollback.
-    gHooksInstalled.store(false);
+    gMenuCallbacks.close();
     bool ok = true;
     for (std::size_t i = sizeof(slots) / sizeof(slots[0]); i-- > 0;) {
         if (slots[i].installed) {
@@ -213,10 +259,9 @@ bool hookMainMenu(bool enable) {
             }
         }
     }
-    if (!ok) return false;
+    if (!ok || !gMenuCallbacks.idle()) return false;
     gMenuBridge.store(nullptr);
     gMenuModel.store({});
-    gEventControllers.clear();
     return true;
 }
 

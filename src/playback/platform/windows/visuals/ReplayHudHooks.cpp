@@ -34,6 +34,8 @@ constexpr int UnknownGameType = -1;
 
 std::atomic<int>       gGameType{UnknownGameType};
 std::atomic_bool       gInstalled{false};
+bool                   gCleanupPending{};
+std::mutex             gOptionsMutex;
 bool                   gSurvivalUiOk{};
 bool                   gSpectatorOk{};
 ll::event::ListenerPtr gAfterUiHighest;
@@ -92,7 +94,8 @@ LL_TYPE_INSTANCE_HOOK(ActorIsSpectatorHook, ll::memory::HookPriority::Normal, Ac
 
 void installReplayHudHooks() {
     std::lock_guard lock(lifecycleMutex());
-    if (gInstalled.load(std::memory_order_acquire)) return;
+    if (gCleanupPending) return;
+    gCleanupPending = true;
     gSurvivalUiOk = HudShowSurvivalUiHook::hook() == 0;
     gSpectatorOk  = ActorIsSpectatorHook::hook() == 0;
 
@@ -100,13 +103,19 @@ void installReplayHudHooks() {
     gAfterUiHighest = bus.emplaceListener<ll::event::AfterUIRenderEvent>(
         [](ll::event::AfterUIRenderEvent& event) {
             gInModHudRender = false;
-            if (!isReplayHudContextActive()) return;
+            if (!gInstalled.load(std::memory_order_acquire) || !isReplayHudContextActive()) return;
             auto const& tree = event.screenView().mVisualTree;
             if (!tree || !tree->mRootControlName->ends_with(".hud_screen")) return;
-            gInModHudRender = true;
+            std::lock_guard optionsLock(gOptionsMutex);
+            if (!gInstalled.load(std::memory_order_acquire)) return;
             if (auto client = playback::game::clientInstance()) {
-                playback::game::compat::wrapOptionsHideHud(*client, &shouldForceHideHudForModRender);
+                if (!playback::game::compat::tryWrapOptionsHideHud(*client, &shouldForceHideHudForModRender)) {
+                    gInstalled.store(false, std::memory_order_release);
+                    ports::logError("Unable to patch getHideHud; replay HUD hooks are unhealthy");
+                    return;
+                }
             }
+            gInModHudRender = true;
         },
         ll::event::EventPriority::Highest
     );
@@ -114,9 +123,8 @@ void installReplayHudHooks() {
         [](ll::event::AfterUIRenderEvent&) { gInModHudRender = false; },
         ll::event::EventPriority::Lowest
     );
-    gInstalled.store(true, std::memory_order_release);
-
     if (gSurvivalUiOk && gSpectatorOk && gAfterUiHighest && gAfterUiLowest) {
+        gInstalled.store(true, std::memory_order_release);
         ports::logDebug("Replay HUD hooks installed");
     } else {
         ports::logWarn(
@@ -132,7 +140,8 @@ void installReplayHudHooks() {
 static bool tryReleaseReplayHudHooks() {
     std::lock_guard lock(lifecycleMutex());
     gGameType.store(UnknownGameType, std::memory_order_release);
-    if (!gInstalled.load(std::memory_order_acquire)) return true;
+    if (!gCleanupPending) return true;
+    gInstalled.store(false, std::memory_order_release);
     auto&      bus            = ll::event::EventBus::getInstance();
     auto const removeListener = [&bus](auto& listener) {
         if (!listener) return;
@@ -146,12 +155,15 @@ static bool tryReleaseReplayHudHooks() {
     removeListener(gAfterUiHighest);
     removeListener(gAfterUiLowest);
     gInModHudRender = false;
-    playback::game::compat::unwrapOptionsHideHud();
+    bool optionsRestored;
+    {
+        std::lock_guard optionsLock(gOptionsMutex);
+        optionsRestored = playback::game::compat::tryUnwrapOptionsHideHud();
+    }
     if (gSpectatorOk && ActorIsSpectatorHook::unhook()) gSpectatorOk = false;
     if (gSurvivalUiOk && HudShowSurvivalUiHook::unhook()) gSurvivalUiOk = false;
-    if (gAfterUiHighest || gAfterUiLowest || gSpectatorOk || gSurvivalUiOk) return false;
-    gInstalled.store(false, std::memory_order_release);
-    return true;
+    gCleanupPending = !optionsRestored || gAfterUiHighest || gAfterUiLowest || gSpectatorOk || gSurvivalUiOk;
+    return !gCleanupPending;
 }
 
 void releaseReplayHudHooks() {

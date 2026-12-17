@@ -9,6 +9,8 @@
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/level/Level.h"
 
+#include <memory>
+
 namespace playback::platform::windows::replay {
 
 void WindowsNativeObserverCamera::syncObserverServerPosition(keyframe::CameraRenderState const& pose) {
@@ -31,16 +33,22 @@ void WindowsNativeObserverCamera::syncObserverServerPosition(keyframe::CameraRen
     auto const                            capturedGen = state->generation.fetch_add(1, std::memory_order_acq_rel) + 1;
     state->invalidated.store(false, std::memory_order_release);
     mContext.allowServerSubTicks(2);
-    state->pendingCount.fetch_add(1, std::memory_order_acq_rel);
-    try {
-        ll::thread::ServerThreadExecutor::getDefault().execute([state, playerUuid, replayLevelId, capturedGen, pose] {
-            struct PendingGuard {
-                AsyncServerSyncState& sync;
-                ~PendingGuard() { sync.pendingCount.fetch_sub(1, std::memory_order_acq_rel); }
-            } guard{*state};
-            auto const stale = [&] {
-                return state->invalidated.load(std::memory_order_acquire)
-                    || state->generation.load(std::memory_order_acquire) != capturedGen;
+    // The executor may discard the closure without ever invoking it.
+    struct PendingGuard {
+        std::shared_ptr<AsyncServerSyncState> sync;
+
+        explicit PendingGuard(std::shared_ptr<AsyncServerSyncState> const& state) : sync(state) {
+            sync->pendingCount.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~PendingGuard() { sync->pendingCount.fetch_sub(1, std::memory_order_acq_rel); }
+    };
+    auto pending = std::make_shared<PendingGuard>(state);
+    ll::thread::ServerThreadExecutor::getDefault().execute(
+        [pending, playerUuid, replayLevelId, capturedGen, pose] {
+            auto const& sync  = *pending->sync;
+            auto const  stale = [&] {
+                return sync.invalidated.load(std::memory_order_acquire)
+                    || sync.generation.load(std::memory_order_acquire) != capturedGen;
             };
             if (stale()) return;
             auto level = playback::game::serverLevel();
@@ -54,12 +62,8 @@ void WindowsNativeObserverCamera::syncObserverServerPosition(keyframe::CameraRen
                 serverPlayer->getDimensionId(),
                 ::Vec2{pose.pitch, pose.yaw}
             );
-        });
-    } catch (...) {
-        // An enqueue failure never reaches the task's guard.
-        state->pendingCount.fetch_sub(1, std::memory_order_acq_rel);
-        throw;
-    }
+        }
+    );
     mLastObserverServerSyncChunk = ChunkPos{pose.x, pose.z};
     mObserverServerPositionDirty = false;
 }
