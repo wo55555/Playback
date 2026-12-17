@@ -58,18 +58,21 @@ ports::RuntimeCapabilities AndroidGameRuntimePort::capabilities() const noexcept
 
 bool AndroidGameRuntimePort::playMemorySound(ports::RuntimeMemorySoundRequest const& request) {
     using namespace audio::fmod;
-    audio::hooks::FmodCallScope call;
-    if (!call || !request.data || request.size == 0 || request.size > 16u * 1024u * 1024u) return false;
+    audio::hooks::FmodCallScope playbackCall;
+    if (!playbackCall || !request.data || request.size == 0 || request.size > 16u * 1024u * 1024u) return false;
     auto const api = audio::hooks::fmodApi();
     if (!hasFmodMemoryPlaybackApi(api)) return false;
 
-    audio::hooks::FmodSystemSnapshot live;
-    uint64_t                         epoch;
-    MemorySounds                     stale;
-    std::shared_ptr<void>            sound;
+    auto lease = audio::hooks::acquireCurrentSystemLease();
+    if (!lease) return false;
+    audio::hooks::FmodSystemSnapshot const live{lease.system(), lease.generation()};
+    auto                  current = [live] { return sameSystem(live, audio::hooks::currentSystemSnapshot()); };
+    uint64_t              epoch;
+    MemorySounds          stale;
+    std::shared_ptr<void> sound;
     {
         std::lock_guard lock(mMemorySoundMutex);
-        live = audio::hooks::currentSystemSnapshot();
+        if (!current()) return false;
         if (!sameSystem(live, mMemorySoundSystem)) {
             stale.swap(mMemorySounds);
             mMemorySoundOrder.clear();
@@ -79,8 +82,6 @@ bool AndroidGameRuntimePort::playMemorySound(ports::RuntimeMemorySoundRequest co
         epoch = mMemorySoundEpoch;
         if (auto it = mMemorySounds.find(request.contentHash); it != mMemorySounds.end()) sound = it->second;
     }
-    if (!live.system) return false;
-    auto current = [live] { return sameSystem(live, audio::hooks::currentSystemSnapshot()); };
     if (!sound) {
         void*                  raw{};
         FMOD_CREATESOUNDEXINFO exinfo{};
@@ -92,9 +93,11 @@ bool AndroidGameRuntimePort::playMemorySound(ports::RuntimeMemorySoundRequest co
             || !raw) {
             return false;
         }
-        // Never release a handle after FMOD invalidates its generation, even if it reused the address.
-        sound = std::shared_ptr<void>(raw, [current, release = api.soundRelease](void* handle) {
-            if (current()) release(handle);
+        // A different system can be current while this sound's owner is still live.
+        sound = std::shared_ptr<void>(raw, [live, release = api.soundRelease](void* handle) {
+            audio::hooks::FmodCallScope call;
+            auto                        ownerLease = audio::hooks::acquireSystemLease(live.system, live.generation);
+            if (call && ownerLease) release(handle);
         });
         std::shared_ptr<void> retired;
         {

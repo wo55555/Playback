@@ -1,4 +1,6 @@
+#define PLAYBACK_AUDIO_HOOKS_IMPLEMENTATION
 #include "playback/audio/AudioHooks.h"
+#undef PLAYBACK_AUDIO_HOOKS_IMPLEMENTATION
 
 #include "playback/audio/ExportAudioCapture.h"
 #include "playback/audio/FmodMinimal.h"
@@ -30,7 +32,6 @@ class SoundSystemFMOD;
 #include <memory>
 #include <mutex>
 #include <utility>
-#include <vector>
 
 namespace playback::audio::hooks {
 
@@ -56,113 +57,6 @@ struct SoundSystemFmodTargets {
     void* streamPause{};
 };
 
-struct SystemRegistry {
-    static constexpr size_t kReleaseHistoryCapacity = 128;
-
-    FmodSystemSnapshot                                      active{};
-    uint64_t                                                nextGeneration{0};
-    std::vector<FmodSystemSnapshot>                         live;
-    std::vector<void*>                                      releasing;
-    std::array<FmodSystemSnapshot, kReleaseHistoryCapacity> released{};
-    size_t                                                  releasedHead{0};
-    size_t                                                  releasedCount{0};
-
-    [[nodiscard]] bool isReleasing(void* system) const noexcept {
-        return std::find(releasing.begin(), releasing.end(), system) != releasing.end();
-    }
-
-    void recordReleased(void* system, uint64_t generation) noexcept {
-        if (!system || generation == 0) return;
-        released[releasedHead] = {system, generation};
-        releasedHead           = (releasedHead + 1) % kReleaseHistoryCapacity;
-        if (releasedCount < kReleaseHistoryCapacity) ++releasedCount;
-    }
-
-    void observe(void* system) {
-        if (!system || isReleasing(system)) return;
-        if (!live.empty() && live.back().system == system) {
-            active = live.back();
-            return;
-        }
-        for (auto it = live.begin(); it != live.end(); ++it) {
-            if (it->system == system) {
-                auto const entry = *it;
-                live.erase(it);
-                live.push_back(entry);
-                active = entry;
-                return;
-            }
-        }
-        auto const entry = FmodSystemSnapshot{system, ++nextGeneration};
-        live.push_back(entry);
-        active = entry;
-    }
-
-    void onInitialized(void* system) {
-        if (!system) return;
-        for (auto it = live.begin(); it != live.end(); ++it) {
-            if (it->system == system) {
-                recordReleased(it->system, it->generation);
-                live.erase(it);
-                break;
-            }
-        }
-        auto const entry = FmodSystemSnapshot{system, ++nextGeneration};
-        live.push_back(entry);
-        active = entry;
-    }
-
-    uint64_t beginRelease(void* system) {
-        if (!system) return 0;
-        releasing.push_back(system);
-        uint64_t releasedGeneration = 0;
-        for (auto it = live.begin(); it != live.end(); ++it) {
-            if (it->system == system) {
-                releasedGeneration = it->generation;
-                recordReleased(it->system, it->generation);
-                live.erase(it);
-                break;
-            }
-        }
-        if (active.system == system) {
-            active = live.empty() ? FmodSystemSnapshot{nullptr, ++nextGeneration} : live.back();
-        }
-        return releasedGeneration;
-    }
-
-    void endRelease(void* system) noexcept {
-        if (!system) return;
-        for (auto it = releasing.rbegin(); it != releasing.rend(); ++it) {
-            if (*it == system) {
-                releasing.erase((it + 1).base());
-                break;
-            }
-        }
-    }
-
-    void clearOnUninstall() noexcept {
-        live.clear();
-        active = {nullptr, ++nextGeneration};
-    }
-
-    [[nodiscard]] bool isLive(void* system, uint64_t generation) const noexcept {
-        if (!system || generation == 0) return false;
-        for (auto const& entry : live) {
-            if (entry.system == system) return entry.generation == generation;
-        }
-        return false;
-    }
-
-    [[nodiscard]] bool hasConfirmedRelease(void* system, uint64_t generation) const noexcept {
-        if (!system || generation == 0) return false;
-        for (size_t i = 0; i < releasedCount; ++i) {
-            auto const& entry = released[i];
-            if (entry.system == system && entry.generation == generation) return true;
-        }
-        return false;
-    }
-};
-
 Hook gUpdateHook;
 Hook gInitHook;
 Hook gReleaseHook;
@@ -174,23 +68,10 @@ Hook gPlaySoundHook;
 
 std::atomic<std::shared_ptr<Policy const>> gPolicy;
 
-fmod::CApi        gApi;
-std::mutex        gSystemMutex;
-SystemRegistry    gSystems;
-void*             gSoundSystem{nullptr};
-bool              gCapturing{false};
-uint64_t          gInstallEpoch{0};
-std::atomic<bool> gGateUpdateFloat{false};
-thread_local bool gDrivingUpdateFloat = false;
-
-struct ReleaseGuard {
-    void* system{};
-    ~ReleaseGuard() {
-        if (!system) return;
-        std::lock_guard lock(gSystemMutex);
-        gSystems.endRelease(system);
-    }
-};
+fmod::CApi gApi;
+auto&      gSystems     = detail::systems();
+auto&      gSystemMutex = gSystems.mutex;
+uint64_t   gInstallEpoch{0};
 
 #if defined(_WIN32)
 template <class Fn>
@@ -200,13 +81,15 @@ void resolve(HMODULE module, char const* name, Fn& out) {
 #endif
 
 int updateDetour(void* system) {
+    uint64_t generation{};
     if (system) {
         std::lock_guard lock(gSystemMutex);
-        if (gCapturing) gSystems.observe(system);
+        generation = gSystems.observe(system, detail::tlsUpdatingSoundSystem);
     }
     auto const policy = gPolicy.load(std::memory_order_acquire);
     // FMOD_OK; the export ledger drives mixing.
-    if (policy && policy->shouldGateUpdate && policy->shouldGateUpdate()) return 0;
+    if (generation && policy && policy->shouldGateUpdate && policy->shouldGateUpdate(system, generation))
+        return fmod::FMOD_OK;
     return reinterpret_cast<OrigUpdateFn>(gUpdateHook.original)(system);
 }
 
@@ -220,9 +103,8 @@ int initDetour(void* system, int maxChannels, unsigned flags, void* extra) {
     if (result != 0 || !system) return result;
     {
         std::lock_guard lock(gSystemMutex);
-        if (!gCapturing || epoch != gInstallEpoch) return result;
         // A successful re-init invalidates DSP handles even when FMOD reuses the address.
-        gSystems.onInitialized(system);
+        if (epoch != gInstallEpoch || !gSystems.onInitialized(system)) return result;
     }
     auto const policy = gPolicy.load(std::memory_order_acquire);
     if (policy && policy->onSystemReady) policy->onSystemReady(system);
@@ -230,20 +112,9 @@ int initDetour(void* system, int maxChannels, unsigned flags, void* extra) {
 }
 
 int releaseDetour(void* system) {
-    uint64_t     releasedGeneration = 0;
-    ReleaseGuard releaseGuard;
-    if (system) {
-        std::lock_guard lock(gSystemMutex);
-        if (gCapturing) {
-            releasedGeneration  = gSystems.beginRelease(system);
-            releaseGuard.system = system;
-        }
-    }
-    if (releasedGeneration != 0) {
-        auto const policy = gPolicy.load(std::memory_order_acquire);
-        if (policy && policy->onSystemRelease) policy->onSystemRelease(system, releasedGeneration);
-    }
-    return reinterpret_cast<ReleaseFn>(gReleaseHook.original)(system);
+    return gSystems.release(system, reinterpret_cast<ReleaseFn>(gReleaseHook.original), [] {
+        return gPolicy.load(std::memory_order_acquire);
+    });
 }
 
 int playSoundDetour(void* system, void* sound, void* group, bool paused, void** channel) {
@@ -258,14 +129,12 @@ int playSoundDetour(void* system, void* sound, void* group, bool paused, void** 
     return result;
 }
 
-// Capture the live instance, then either swallow the game's own drive (while the export owns the mixer) or run the
-// game-layer tick (unpause + listeners + cleanup + one System::update).
 void updateFloatDetour(void* soundSystem, float dt) {
     {
         std::lock_guard lock(gSystemMutex);
-        if (gCapturing) gSoundSystem = soundSystem;
+        if (gSystems.shouldGateFloat(soundSystem)) return;
     }
-    if (gGateUpdateFloat.load(std::memory_order_relaxed) && !gDrivingUpdateFloat) return;
+    detail::UpdatingSoundSystem scope(soundSystem);
     reinterpret_cast<OrigUpdateFloatFn>(gUpdateFloatHook.original)(soundSystem, dt);
 }
 
@@ -511,10 +380,6 @@ bool install() {
     if (!installHook(gPlaySoundHook, &playSoundDetour, "System::playSound") || !gApi.channelStop || !gApi.groupGetName)
         ports::logWarn("Preview audio: silent while paused is unavailable");
 
-    {
-        std::lock_guard lock(gSystemMutex);
-        gCapturing = true;
-    }
     std::array const installed{
         installHook(gUpdateHook, &updateDetour, "System::update"),
         installHook(gInitHook, &initDetour, "System::init"),
@@ -525,7 +390,10 @@ bool install() {
         installStreamPauseHook(),
     };
     bool const complete = std::ranges::all_of(installed, std::identity{});
-    if (!complete) {
+    if (complete) {
+        std::lock_guard lock(gSystemMutex);
+        gSystems.hooksActive = true;
+    } else {
         ports::logWarn("Export audio hooks: incomplete; audio export disabled");
         if (!platform::windows::tryUnhookWindowsAudioHooks()) {
             ports::logError("Export audio hooks: rollback incomplete");
@@ -542,7 +410,13 @@ static bool tryUninstall() {
         return false;
     }
 
-    // Attempt every removal before retiring state shared by the remaining detours.
+    // Stop granting leases before any trampoline (especially release) can disappear.
+    {
+        std::lock_guard lock(gSystemMutex);
+        ++gInstallEpoch;
+        gSystems.clearOnUninstall();
+    }
+    setPolicy({});
     std::array const removed{
         removeHook(gPlaySoundHook, &playSoundDetour),
         uninstallStreamPauseHook(),
@@ -553,18 +427,7 @@ static bool tryUninstall() {
         removeHook(gInitHook, &initDetour),
         removeHook(gUpdateHook, &updateDetour),
     };
-    if (!std::ranges::all_of(removed, std::identity{})) return false;
-
-    {
-        std::lock_guard lock(gSystemMutex);
-        gCapturing = false;
-        ++gInstallEpoch;
-        gSystems.clearOnUninstall();
-        gSoundSystem = nullptr;
-    }
-    setPolicy({});
-    gGateUpdateFloat.store(false, std::memory_order_relaxed);
-    return true;
+    return std::ranges::all_of(removed, std::identity{});
 }
 
 void uninstall() {
@@ -574,7 +437,7 @@ void uninstall() {
 void setPolicy(Policy policy) {
     std::shared_ptr<Policy const> snapshot;
     if (policy.shouldGateUpdate || policy.onSystemReady || policy.deferEnable || policy.deferSetOutputDevice
-        || policy.skipStreamPauseWait || policy.onSystemRelease) {
+        || policy.skipStreamPauseWait || policy.onSystemReleaseBegin || policy.onSystemReleaseComplete) {
         snapshot = std::make_shared<Policy const>(std::move(policy));
     }
     gPolicy.store(std::move(snapshot), std::memory_order_release);
@@ -582,35 +445,7 @@ void setPolicy(Policy policy) {
 
 OrigUpdateFn origUpdateFn() { return reinterpret_cast<OrigUpdateFn>(gUpdateHook.original); }
 
-FmodSystemSnapshot currentSystemSnapshot() noexcept {
-    std::lock_guard lock(gSystemMutex);
-    return gSystems.active;
-}
-
-bool isSystemLive(void* system, uint64_t generation) noexcept {
-    std::lock_guard lock(gSystemMutex);
-    return gCapturing && gSystems.isLive(system, generation);
-}
-
-bool hasConfirmedSystemRelease(void* system, uint64_t generation) noexcept {
-    std::lock_guard lock(gSystemMutex);
-    return gSystems.hasConfirmedRelease(system, generation);
-}
-
-void* currentSystem() { return currentSystemSnapshot().system; }
-
 OrigUpdateFloatFn origUpdateFloatFn() { return reinterpret_cast<OrigUpdateFloatFn>(gUpdateFloatHook.original); }
-
-void* currentSoundSystem() {
-    std::lock_guard lock(gSystemMutex);
-    return gSoundSystem;
-}
-
-void setGateUpdateFloat(bool gate) { gGateUpdateFloat.store(gate, std::memory_order_relaxed); }
-
-UpdateFloatDriveScope::UpdateFloatDriveScope() { gDrivingUpdateFloat = true; }
-
-UpdateFloatDriveScope::~UpdateFloatDriveScope() { gDrivingUpdateFloat = false; }
 
 OrigEnableFn origEnableFn() {
     return gEnableHook.installed ? reinterpret_cast<OrigEnableFn>(gEnableHook.original) : nullptr;

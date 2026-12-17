@@ -41,6 +41,8 @@ struct GainRampState {
 
 class GainStageLifecycle {
 public:
+    enum class OwnerSystemStatus : std::uint8_t { Live, Releasing, ConfirmedReleased, Unhooked };
+
     void setTargetGain(float targetGain) noexcept { mTargetGain = targetGain; }
 
     [[nodiscard]] float          targetGain() const noexcept { return mTargetGain; }
@@ -58,15 +60,26 @@ public:
         bool          ownerStillLive         = false,
         bool          ownerConfirmedReleased = true
     ) noexcept {
+        bool const sameOwner = hasLiveSystem && liveGeneration != 0 && liveGeneration == mOwnerGeneration;
+        auto const status    = sameOwner || ownerStillLive ? OwnerSystemStatus::Live
+                             : ownerConfirmedReleased      ? OwnerSystemStatus::ConfirmedReleased
+                                                           : OwnerSystemStatus::Unhooked;
+        return planApply(hasLiveSystem, liveGeneration, allowStageChange, hasRequiredApis, status);
+    }
+
+    [[nodiscard]] GainStageDecision planApply(
+        bool              hasLiveSystem,
+        std::uint64_t     liveGeneration,
+        bool              allowStageChange,
+        bool              hasRequiredApis,
+        OwnerSystemStatus ownerStatus
+    ) noexcept {
         bool const live = hasLiveSystem && liveGeneration != 0;
         if (mState == GainStageState::Attached) {
+            if (ownerStatus == OwnerSystemStatus::ConfirmedReleased) return {GainStageAction::Forget, mOwnerGeneration};
+            if (ownerStatus != OwnerSystemStatus::Live || !allowStageChange) return {};
             if (live && liveGeneration == mOwnerGeneration) return {};
-            if (ownerStillLive) {
-                if (allowStageChange) return {GainStageAction::Detach, mOwnerGeneration};
-                return {};
-            }
-            if (ownerConfirmedReleased) return {GainStageAction::Forget, mOwnerGeneration};
-            return {};
+            return {GainStageAction::Detach, mOwnerGeneration};
         }
 
         if (!allowStageChange || !live || !hasRequiredApis) {
@@ -78,22 +91,31 @@ public:
         return {GainStageAction::Attach, liveGeneration};
     }
 
-    // None is a successful reset: there is no attachment to release.
+    // None normally means detached; while releasing, the attachment must survive a possible rollback.
     [[nodiscard]] GainStageDecision planReset(bool hasLiveSystem, std::uint64_t liveGeneration) noexcept {
         bool const ownsLiveSystem = hasLiveSystem && liveGeneration != 0 && liveGeneration == mOwnerGeneration;
         return planReset(hasLiveSystem, liveGeneration, ownsLiveSystem, !ownsLiveSystem);
     }
 
     [[nodiscard]] GainStageDecision planReset(
-        bool /*hasLiveSystem*/,
-        std::uint64_t /*liveGeneration*/,
-        bool ownerStillLive,
-        bool /*ownerConfirmedReleased*/
+        bool          hasLiveSystem,
+        std::uint64_t liveGeneration,
+        bool          ownerStillLive,
+        bool          ownerConfirmedReleased
     ) noexcept {
+        auto const status = ownerStillLive         ? OwnerSystemStatus::Live
+                          : ownerConfirmedReleased ? OwnerSystemStatus::ConfirmedReleased
+                                                   : OwnerSystemStatus::Unhooked;
+        return planReset(hasLiveSystem, liveGeneration, status);
+    }
+
+    [[nodiscard]] GainStageDecision
+    planReset(bool /*hasLiveSystem*/, std::uint64_t /*liveGeneration*/, OwnerSystemStatus ownerStatus) noexcept {
         mTargetGain = 1.0f;
         if (mState == GainStageState::Attached) {
-            // Explicit reset also forgets unconfirmed owners when hooks no longer permit safe graph calls.
-            return {ownerStillLive ? GainStageAction::Detach : GainStageAction::Forget, mOwnerGeneration};
+            if (ownerStatus == OwnerSystemStatus::Releasing) return {};
+            if (ownerStatus == OwnerSystemStatus::Live) return {GainStageAction::Detach, mOwnerGeneration};
+            return {GainStageAction::Forget, mOwnerGeneration};
         }
         if (mState == GainStageState::Failed) {
             onDetachedOrForgotten();

@@ -9,6 +9,8 @@
 namespace playback::core::audio {
 namespace {
 
+using OwnerSystemStatus = GainStageLifecycle::OwnerSystemStatus;
+
 void expectDecision(GainStageDecision decision, GainStageAction action, std::uint64_t generation) {
     EXPECT_EQ(decision.action, action);
     EXPECT_EQ(decision.expectedGeneration, generation);
@@ -99,6 +101,49 @@ TEST(GainStageLifecycleTest, UnknownOwnerLivenessBlocksReattachmentUntilReset) {
     EXPECT_EQ(stage.state(), GainStageState::Attached);
     EXPECT_EQ(stage.ownerGeneration(), 1u);
     expectDecision(stage.planReset(true, 2, false, false), GainStageAction::Forget, 1);
+}
+
+TEST(GainStageLifecycleTest, ReleasingOwnerKeepsAttachmentAcrossApplyAndReset) {
+    GainStageLifecycle stage;
+    stage.onAttached(1);
+    expectDecision(stage.planApply(true, 2, true, true, OwnerSystemStatus::Releasing), GainStageAction::None, 0);
+    expectDecision(stage.planApply(true, 2, false, true, OwnerSystemStatus::Releasing), GainStageAction::None, 0);
+    expectDecision(stage.planReset(true, 2, OwnerSystemStatus::Releasing), GainStageAction::None, 0);
+    EXPECT_EQ(stage.state(), GainStageState::Attached);
+    EXPECT_EQ(stage.ownerGeneration(), 1u);
+}
+
+TEST(GainStageLifecycleTest, ReleaseRollbackAllowsInPlaceUpdateAndDetachOnOriginalGeneration) {
+    GainStageLifecycle stage;
+    stage.onAttached(1);
+    expectDecision(stage.planReset(false, 0, OwnerSystemStatus::Releasing), GainStageAction::None, 0);
+
+    stage.setTargetGain(0.75f);
+    expectDecision(stage.planApply(true, 1, true, true, OwnerSystemStatus::Live), GainStageAction::None, 0);
+    EXPECT_EQ(stage.state(), GainStageState::Attached);
+    EXPECT_EQ(stage.ownerGeneration(), 1u);
+    EXPECT_FLOAT_EQ(stage.targetGain(), 0.75f);
+    expectDecision(stage.planReset(true, 1, OwnerSystemStatus::Live), GainStageAction::Detach, 1);
+}
+
+TEST(GainStageLifecycleTest, ConfirmedReleaseAfterPendingResetForgetsOriginalAttachment) {
+    GainStageLifecycle stage;
+    stage.onAttached(1);
+    expectDecision(stage.planReset(false, 0, OwnerSystemStatus::Releasing), GainStageAction::None, 0);
+
+    constexpr auto released = OwnerSystemStatus::ConfirmedReleased;
+    expectDecision(stage.planApply(false, 0, true, true, released), GainStageAction::Forget, 1);
+    expectDecision(stage.planApply(false, 0, false, true, released), GainStageAction::Forget, 1);
+    expectDecision(stage.planReset(false, 0, released), GainStageAction::Forget, 1);
+}
+
+TEST(GainStageLifecycleTest, UnhookedOwnerKeepsAttachmentUntilReset) {
+    GainStageLifecycle stage;
+    stage.onAttached(1);
+    expectDecision(stage.planApply(true, 2, true, true, OwnerSystemStatus::Unhooked), GainStageAction::None, 0);
+    EXPECT_EQ(stage.state(), GainStageState::Attached);
+    EXPECT_EQ(stage.ownerGeneration(), 1u);
+    expectDecision(stage.planReset(true, 2, OwnerSystemStatus::Unhooked), GainStageAction::Forget, 1);
 }
 
 TEST(GainStageLifecycleTest, FailedAttachRetriesOnlyOnNewGenerationOrReset) {

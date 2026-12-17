@@ -499,22 +499,19 @@ bool hookMemorySounds(bool enable) {
 
 bool isMemorySoundHooked() noexcept {
     if (!gMemorySoundHooked.load(std::memory_order_acquire)) return false;
-    auto const  snapshot = hooks::currentSystemSnapshot();
-    auto* const system   = hooks::currentSoundSystem();
-    if (!snapshot.system || !system) return false;
+    auto lease = hooks::acquireCurrentSystemLease();
+    if (!lease || !lease.soundSystem()) return false;
     auto client = game::clientInstance();
     if (!client) return false;
     auto const engine = client->getSoundEngine().get();
     if (!engine) return false;
     if constexpr (profiles::kActiveProfile.audioHooks.memorySound.memorySoundLookup
                   == profiles::MemorySoundLookup::PlayFromMemory4Arg) {
-        if (liveMemorySoundSlots(*engine).soundSystem != system) return false;
+        if (liveMemorySoundSlots(*engine).soundSystem != lease.soundSystem()) return false;
     }
     auto const getMaster = hooks::fmodApi().getMasterChannelGroup;
     void*      master    = nullptr;
-    if (!getMaster || getMaster(snapshot.system, &master) != fmod::FMOD_OK || !master) return false;
-    auto const current = hooks::currentSystemSnapshot();
-    return current.system == snapshot.system && current.generation == snapshot.generation;
+    return getMaster && getMaster(lease.system(), &master) == fmod::FMOD_OK && master;
 }
 
 uint64_t playMemorySound(
