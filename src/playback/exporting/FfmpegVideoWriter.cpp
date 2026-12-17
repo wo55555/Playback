@@ -1,8 +1,9 @@
-﻿#include "FfmpegVideoWriter.h"
+#include "FfmpegVideoWriter.h"
 
 #include "AvVideoSession.h"
 #include "EncoderCatalog.h"
 #include "EncoderDetection.h"
+#include "ExportNaming.h"
 #include "FrameWriterUtils.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/media/AvSupport.h"
@@ -24,16 +25,6 @@
 
 namespace playback::exporting {
 
-namespace {
-
-[[nodiscard]] std::filesystem::path temporaryVideoPath(std::filesystem::path const& output) {
-    auto const stem      = core::util::pathToUtf8(output.stem());
-    auto const extension = core::util::pathToUtf8(output.extension());
-    return output.parent_path() / core::util::utf8ToPath(stem + ".part" + extension);
-}
-
-} // namespace
-
 struct FfmpegVideoWriter::Impl {
     explicit Impl(uint32_t queueCapacity) : capacity(std::max<uint32_t>(1, queueCapacity)) {}
 
@@ -54,8 +45,10 @@ struct FfmpegVideoWriter::Impl {
     std::deque<QueuedFrame> queue;
     std::deque<QueuedFrame> encodeQueue;
     bool                    normalizeFinished{};
-    std::filesystem::path   output;
-    std::filesystem::path   temporary;
+    std::filesystem::path   mFinalPath;
+    std::filesystem::path   mScratchPath;
+    bool                    mOwnsScratch{};
+    bool                    mOwnsFinalOutput{};
     FrameWriterState        state{FrameWriterState::Idle};
     uint64_t                submitted{};
     uint64_t                written{};
@@ -129,10 +122,10 @@ struct FfmpegVideoWriter::Impl {
         if (worker.joinable()) worker.join();
     }
 
-    void cleanupFiles(bool removeOutput) {
+    void cleanupFiles() {
         std::error_code ec;
-        std::filesystem::remove(temporary, ec);
-        if (removeOutput) std::filesystem::remove(output, ec);
+        if (std::exchange(mOwnsScratch, false)) std::filesystem::remove(mScratchPath, ec);
+        if (std::exchange(mOwnsFinalOutput, false)) std::filesystem::remove(mFinalPath, ec);
     }
 
     // Downsampling a supersampled frame costs more than the encode write, so it runs ahead of the encoder.
@@ -245,7 +238,7 @@ struct FfmpegVideoWriter::Impl {
 
             if (!session.isOpen()) {
                 AvVideoSessionConfig sessionConfig;
-                sessionConfig.outputPath = temporary;
+                sessionConfig.outputPath = mScratchPath;
                 sessionConfig.width      = item.width;
                 sessionConfig.height     = item.height;
                 sessionConfig.frameRate  = frameRate;
@@ -320,25 +313,27 @@ struct FfmpegVideoWriter::Impl {
                     failureError = error;
                 }
             } else {
-                std::scoped_lock lock(mutex);
-                if (state == FrameWriterState::Cancelling) {
-                    cancelled = true;
-                } else {
-                    std::error_code ec;
-                    std::filesystem::rename(temporary, output, ec);
-                    if (ec) {
-                        error        = ExportError::WriteFailed;
-                        message      = "Unable to commit the encoded video file";
+                std::unique_lock lock(mutex);
+                if (state != FrameWriterState::Cancelling) {
+                    // A fallback copy can be large. Keep status and cancellation responsive during publication.
+                    lock.unlock();
+                    auto const result = detail::publishWriterFile(mScratchPath, mFinalPath, mOwnsFinalOutput);
+                    lock.lock();
+                    if (result == ExportError::None && state != FrameWriterState::Cancelling) {
+                        mOwnsFinalOutput = false;
+                        completed        = true;
+                    } else if (state != FrameWriterState::Cancelling) {
+                        error        = result;
+                        message      = result == ExportError::OutputExists ? "The video export output already exists"
+                                                                           : "Unable to commit the encoded video file";
                         failureError = error;
-                    } else {
-                        completed = true;
                     }
                 }
             }
         } else {
             session.abort();
         }
-        cleanupFiles(!completed);
+        cleanupFiles();
 
         {
             std::scoped_lock lock(mutex);
@@ -371,8 +366,8 @@ struct FfmpegVideoWriter::Impl {
 
     void resetForOpen(CompiledExportPlan const& plan) {
         std::scoped_lock lock(mutex);
-        output       = plan.outputPath;
-        temporary    = temporaryVideoPath(output);
+        mFinalPath = plan.outputPath;
+        mScratchPath.clear();
         frameRate    = plan.settings.frameRate;
         encoderPlan  = {};
         targetWidth  = plan.settings.resolutionX;
@@ -420,7 +415,7 @@ bool FfmpegVideoWriter::open(CompiledExportPlan const& plan) {
     }
     mImpl->encoderPlan = buildVideoEncoderPlan(plan.settings, encoderName);
 
-    auto const      parent = mImpl->output.parent_path();
+    auto const      parent = mImpl->mFinalPath.parent_path();
     std::error_code ec;
     if (!parent.empty() && !std::filesystem::create_directories(parent, ec) && ec) {
         std::scoped_lock lock(mImpl->mutex);
@@ -429,22 +424,38 @@ bool FfmpegVideoWriter::open(CompiledExportPlan const& plan) {
         mImpl->state   = FrameWriterState::Faulted;
         return false;
     }
-    if (std::filesystem::exists(mImpl->output, ec) || std::filesystem::exists(mImpl->temporary, ec)) {
+    if (std::filesystem::exists(mImpl->mFinalPath, ec) || ec) {
         std::scoped_lock lock(mImpl->mutex);
-        mImpl->error   = ExportError::OutputExists;
-        mImpl->message = "The video export output already exists";
+        mImpl->error   = ec ? ExportError::InvalidOutputPath : ExportError::OutputExists;
+        mImpl->message = ec ? "Unable to inspect the video output path" : "The video export output already exists";
+        mImpl->state   = FrameWriterState::Faulted;
+        return false;
+    }
+    std::string scratchError;
+    auto        scratch = reserveUniqueScratchPath(
+        mImpl->mFinalPath,
+        "part",
+        core::util::pathToUtf8(mImpl->mFinalPath.extension()),
+        &scratchError
+    );
+    if (!scratch) {
+        std::scoped_lock lock(mImpl->mutex);
+        mImpl->error   = ExportError::WriteFailed;
+        mImpl->message = std::move(scratchError);
         mImpl->state   = FrameWriterState::Faulted;
         return false;
     }
     {
         std::scoped_lock lock(mImpl->mutex);
-        mImpl->state = FrameWriterState::Running;
+        mImpl->mScratchPath = std::move(*scratch);
+        mImpl->mOwnsScratch = true;
+        mImpl->state        = FrameWriterState::Running;
     }
     ports::logDebug(
         "In-process FFmpeg video writer opened: encoder={}, muxer={}, output={}",
         mImpl->encoderPlan.encoderName,
         mImpl->encoderPlan.muxerName,
-        core::util::pathToUtf8(mImpl->output)
+        core::util::pathToUtf8(mImpl->mFinalPath)
     );
     mImpl->worker     = std::thread([impl = mImpl.get()] { impl->workerLoop(); });
     mImpl->normalizer = std::thread([impl = mImpl.get()] { impl->normalizeLoop(); });

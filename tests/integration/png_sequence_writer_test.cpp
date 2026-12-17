@@ -140,6 +140,74 @@ TEST(PngSequenceWriterTest, CancelStopsAndReportsStatus) {
     EXPECT_EQ(writer.trySubmit(frame), FrameWriterSubmitResult::Closed);
 }
 
+bool writeFirstFrame(PngSequenceWriter& writer, std::filesystem::path const& output) {
+    auto frame = makeTinyFrame(0, 9);
+    if (writer.trySubmit(frame) != FrameWriterSubmitResult::Accepted) return false;
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (writer.status().writtenFrames == 0) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return hasPngSignature(output / "frame_000000.png");
+}
+
+TEST(PngSequenceWriterTest, CancelPreservesUnrelatedFileInNewDirectory) {
+    ScopedStbImageCodec const codec;
+    ScopedTempDir const       temp("png_cancel_new");
+    auto const                output = temp.child("frames");
+    PngSequenceWriter         writer(4);
+    ASSERT_TRUE(writer.open(makePngPlan(output)));
+    ASSERT_TRUE(writeFirstFrame(writer, output));
+    auto const note = output / "notes.txt";
+    std::ofstream(note, std::ios::binary) << 'x';
+
+    writer.requestCancel();
+    writer.wait();
+    EXPECT_EQ(writer.status().state, FrameWriterState::Cancelled);
+    EXPECT_FALSE(std::filesystem::exists(output / "frame_000000.png"));
+    EXPECT_TRUE(std::filesystem::is_directory(output));
+    EXPECT_TRUE(readAllBytes(note) == std::vector<uint8_t>{'x'});
+}
+
+TEST(PngSequenceWriterTest, CancelPreservesUnsubmittedFramesInExistingDirectory) {
+    ScopedStbImageCodec const codec;
+    ScopedTempDir const       temp("png_cancel_existing");
+    auto const                occupied = temp.child("occupied");
+    ASSERT_TRUE(std::filesystem::create_directory(occupied));
+    auto const existing = occupied / "frame_000001.png";
+    std::ofstream(existing, std::ios::binary) << 'y';
+    PngSequenceWriter writer(4);
+    ASSERT_FALSE(writer.open(makePngPlan(occupied)));
+    EXPECT_EQ(writer.status().error, ExportError::OutputExists);
+    ASSERT_TRUE(readAllBytes(existing) == std::vector<uint8_t>{'y'});
+
+    auto const output = temp.child("frames");
+    ASSERT_TRUE(std::filesystem::create_directory(output));
+    ASSERT_TRUE(writer.open(makePngPlan(output)));
+    ASSERT_TRUE(writeFirstFrame(writer, output));
+    auto const next = output / existing.filename();
+    std::filesystem::rename(existing, next);
+
+    writer.requestCancel();
+    writer.wait();
+    EXPECT_EQ(writer.status().state, FrameWriterState::Cancelled);
+    EXPECT_FALSE(std::filesystem::exists(output / "frame_000000.png"));
+    EXPECT_TRUE(readAllBytes(next) == std::vector<uint8_t>{'y'});
+}
+
+TEST(PngSequenceWriterTest, CancelRemovesEmptyNewDirectory) {
+    ScopedStbImageCodec const codec;
+    ScopedTempDir const       temp("png_cancel_empty");
+    auto const                output = temp.child("frames");
+    PngSequenceWriter         writer(4);
+    ASSERT_TRUE(writer.open(makePngPlan(output)));
+    ASSERT_TRUE(std::filesystem::is_directory(output));
+    writer.requestCancel();
+    writer.wait();
+    EXPECT_EQ(writer.status().state, FrameWriterState::Cancelled);
+    EXPECT_FALSE(std::filesystem::exists(output));
+}
+
 TEST(PngSequenceWriterTest, FinishFlushesQueuedFrames) {
     ScopedStbImageCodec const codec;
     ScopedTempDir const       temp("png_sequence_finish");

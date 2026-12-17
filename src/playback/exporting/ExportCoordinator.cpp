@@ -2,6 +2,9 @@
 
 #include "ExportPlanCompiler.h"
 
+#include "playback/audio/ExternalAudioMixer.h"
+#include "playback/state/editing/models/EditorStateExt.h"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -58,6 +61,7 @@ struct ExportCoordinator::Impl {
     ExportError                           pendingError{ExportError::None};
     std::string                           pendingMessage;
     bool                                  mDeferCompletionAck{};
+    bool                                  requiresAudioPostProcess{};
     bool                                  mWriterReadyForCompletionAck{};
     bool                                  receiptAcknowledged{};
     std::chrono::steady_clock::time_point startedAt{};
@@ -129,7 +133,7 @@ struct ExportCoordinator::Impl {
             return;
         }
         if (currentStatus.state == ExportState::Finalizing && writerStatus.state == FrameWriterState::Completed) {
-            if (mDeferCompletionAck) {
+            if (mDeferCompletionAck || requiresAudioPostProcess) {
                 mWriterReadyForCompletionAck = true;
             } else {
                 completeLocked();
@@ -168,6 +172,7 @@ bool ExportCoordinator::start(ExportSettings settings, state::editing::model::Ed
         if (isExportActive(mImpl->currentStatus.state)) return false;
         previousWriter = std::move(mImpl->writer);
         mImpl->compiledPlan.reset();
+        mImpl->requiresAudioPostProcess     = false;
         mImpl->mWriterReadyForCompletionAck = false;
         mImpl->receiptAcknowledged          = false;
         mImpl->pendingError                 = ExportError::None;
@@ -191,6 +196,9 @@ bool ExportCoordinator::start(ExportSettings settings, state::editing::model::Ed
         return false;
     }
     compiled.plan->outputPath = findAvailableExportPath(compiled.plan->outputPath);
+    auto const& planned       = compiled.plan->settings;
+    bool const  requiresAudio =
+        planned.audio || (planned.externalAudio && audio::external::hasPlayableExternalAudio(project.audioTracks));
 
     auto writer = mImpl->ports.makeWriter ? mImpl->ports.makeWriter(compiled.plan->settings.format) : nullptr;
     if (!writer) {
@@ -211,6 +219,7 @@ bool ExportCoordinator::start(ExportSettings settings, state::editing::model::Ed
     {
         std::scoped_lock lock(mImpl->mutex);
         mImpl->compiledPlan                     = std::move(compiled.plan);
+        mImpl->requiresAudioPostProcess         = requiresAudio;
         mImpl->writer                           = std::move(writer);
         mImpl->startedAt                        = std::chrono::steady_clock::now();
         mImpl->pausedAt                         = {};
@@ -335,6 +344,16 @@ bool ExportCoordinator::acknowledgeCompletion(std::optional<std::uint64_t> final
     return true;
 }
 
+bool ExportCoordinator::failCompletion(ExportError error, std::string message) {
+    std::scoped_lock operationLock(mImpl->operationMutex);
+    std::scoped_lock lock(mImpl->mutex);
+    if (mImpl->currentStatus.state != ExportState::Finalizing || !mImpl->mWriterReadyForCompletionAck
+        || mImpl->pendingError != ExportError::None || error == ExportError::None)
+        return false;
+    mImpl->setFailureLocked(error, std::move(message));
+    return true;
+}
+
 void ExportCoordinator::fail(ExportError error, std::string message) {
     std::scoped_lock operationLock(mImpl->operationMutex);
     IFrameWriter*    writer = nullptr;
@@ -399,6 +418,7 @@ void ExportCoordinator::reset() {
         std::scoped_lock lock(mImpl->mutex);
         writer = std::move(mImpl->writer);
         mImpl->compiledPlan.reset();
+        mImpl->requiresAudioPostProcess     = false;
         mImpl->mWriterReadyForCompletionAck = false;
         mImpl->receiptAcknowledged          = false;
         mImpl->pendingError                 = ExportError::None;

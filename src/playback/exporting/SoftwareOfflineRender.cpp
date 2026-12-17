@@ -19,9 +19,14 @@ namespace {
 
 [[nodiscard]] bool clockAvailable(SoftwareOfflineRenderSources const& sources) {
     if (!sources.presentedFrameCount) return false;
-    if (!sources.hookOfflineRenderClock) return true;
-    if (sources.isOfflineRenderClockAvailable) return sources.isOfflineRenderClockAvailable();
-    return sources.isOfflineRenderClockInstalled && sources.isOfflineRenderClockInstalled();
+    if (sources.timingMode == SoftwareOfflineRenderTimingMode::SoftwareCounters) return true;
+    // Acquisition checks installation even after a successful hook request.
+    if (!sources.isOfflineRenderClockInstalled) return false;
+    if (sources.isOfflineRenderClockAvailable) {
+        if (!sources.isOfflineRenderClockAvailable()) return false;
+        if (sources.hookOfflineRenderClock) return true;
+    }
+    return sources.isOfflineRenderClockInstalled();
 }
 
 [[nodiscard]] bool clockReady(SoftwareOfflineRenderSources const& sources) {

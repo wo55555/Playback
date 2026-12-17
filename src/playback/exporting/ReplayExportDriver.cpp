@@ -3,6 +3,7 @@
 #include "ExportActivity.h"
 
 #include "playback/audio/ExternalAudioMixer.h"
+#include "playback/core/exporting/ExportAudioLedger.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/EncoderDetection.h"
@@ -32,14 +33,16 @@ namespace {
 constexpr uint32_t ExportCaptureCapacity = 6;
 
 // Both the capture and mixer write a fixed 44-byte PCM/float WAV header. Check the closed file, not just the receipt.
-bool readableAudioWav(std::filesystem::path const& path) {
+std::string audioWavError(std::filesystem::path const& path, CompiledExportPlan const& plan) {
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec))) return false;
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec))) return "missing WAV file";
     auto const size = std::filesystem::file_size(path, ec);
-    if (ec || size <= 44) return false;
+    if (ec || size <= 44) return "empty or truncated WAV file";
     std::ifstream        file(path, std::ios::binary);
     std::array<char, 44> header{};
-    if (!file.read(header.data(), header.size()) || file.peek() == std::ifstream::traits_type::eof()) return false;
+    if (!file.read(header.data(), header.size()) || file.peek() == std::ifstream::traits_type::eof()) {
+        return "unreadable WAV file";
+    }
     auto const word = [&](size_t offset) {
         uint32_t value{};
         std::memcpy(&value, header.data() + offset, sizeof(value));
@@ -49,13 +52,33 @@ bool readableAudioWav(std::filesystem::path const& path) {
     auto const channels = word(20) >> 16;
     auto const stride   = word(32) & 0xffff;
     auto const bits     = word(32) >> 16;
-    if (channels < 1 || channels > 2 || !word(24) || !bits || bits > 32 || bits % 8
-        || (format != 1 && !(format == 3 && bits == 32)) || stride != channels * (bits / 8) || word(40) % stride) {
-        return false;
-    }
     std::string_view const bytes(header.data(), header.size());
-    return bytes.substr(0, 4) == "RIFF" && word(4) == size - 8 && bytes.substr(8, 8) == "WAVEfmt " && word(16) == 16
-        && bytes.substr(36, 4) == "data" && word(40) == size - 44;
+    if (bytes.substr(0, 4) != "RIFF" || word(4) != size - 8 || bytes.substr(8, 8) != "WAVEfmt " || word(16) != 16
+        || bytes.substr(36, 4) != "data" || word(40) != size - 44) {
+        return "invalid WAV header or data size";
+    }
+    constexpr auto sampleRate       = core::exporting::kDefaultAudioSampleRate;
+    auto const     expectedChannels = plan.settings.audioStereo ? 2u : 1u;
+    if (word(24) != sampleRate || channels != expectedChannels) {
+        return std::format(
+            "expected {} Hz and {} channel(s), got {} Hz and {} channel(s)",
+            sampleRate,
+            expectedChannels,
+            word(24),
+            channels
+        );
+    }
+    if (!bits || bits > 32 || bits % 8 || (format != 1 && !(format == 3 && bits == 32))
+        || stride != channels * (bits / 8) || word(28) != sampleRate * stride || word(40) % stride) {
+        return "invalid WAV encoding, byte rate or sample alignment";
+    }
+    auto const&                        fps = plan.settings.frameRate;
+    core::exporting::ExportAudioLedger ledger;
+    ledger.reset(fps.numerator, fps.denominator, plan.settings.audioStereo);
+    auto const expected = ledger.idealSamples(static_cast<int64_t>(plan.frameCount));
+    auto const actual   = word(40) / stride;
+    if (actual != expected) return std::format("expected {} sample frames, got {}", expected, actual);
+    return {};
 }
 
 // The encoder the video writer picks for these settings, with the same software fallback.
@@ -358,12 +381,16 @@ bool ReplayExportDriver::finalizeAudio() {
     if (mGameAudioCaptureRequested) {
         mPlatform.finalizeSidecar();
         auto outcome = mPlatform.captureOutcome();
-        if (!outcome.ok || outcome.sidecarPath != mTemporaryAudioCapture || !readableAudioWav(mTemporaryAudioCapture)) {
+        if (!outcome.ok || outcome.sidecarPath != mTemporaryAudioCapture) {
             fail(
                 ExportError::CaptureUnavailable,
                 outcome.errorMessage.empty() ? "Game audio capture failed or produced no audio"
                                              : std::move(outcome.errorMessage)
             );
+            return false;
+        }
+        if (auto error = audioWavError(mTemporaryAudioCapture, *mPlan); !error.empty()) {
+            fail(ExportError::CaptureUnavailable, "Invalid game audio WAV: " + error);
             return false;
         }
     }
@@ -380,10 +407,17 @@ bool ReplayExportDriver::finalizeAudio() {
         }
         mTemporaryAudioMix = std::move(*scratch);
         if (!mPlatform.mixExternalAudioForExport
-            || !mPlatform
-                    .mixExternalAudioForExport(*mPlan, mExportAudioTracks, mTemporaryAudioCapture, mTemporaryAudioMix)
-            || !readableAudioWav(mTemporaryAudioMix)) {
+            || !mPlatform.mixExternalAudioForExport(
+                *mPlan,
+                mExportAudioTracks,
+                mTemporaryAudioCapture,
+                mTemporaryAudioMix
+            )) {
             fail(ExportError::CaptureUnavailable, "Unable to mix external audio for this export");
+            return false;
+        }
+        if (auto mixError = audioWavError(mTemporaryAudioMix, *mPlan); !mixError.empty()) {
+            fail(ExportError::CaptureUnavailable, "Invalid mixed audio WAV: " + mixError);
             return false;
         }
     }
@@ -786,7 +820,8 @@ void ReplayExportDriver::fail(ExportError error, std::string message) {
     // Audio can reject a job before the replay or renderer has been touched, or after both were restored.
     if (mPreviousPaused) closeCapture(true);
     else releaseExportTimingLease();
-    mCoordinator.fail(error, std::move(message));
+    if (mPhase == Phase::Finalizing) mCoordinator.failCompletion(error, std::move(message));
+    else mCoordinator.fail(error, std::move(message));
     restoreReplayState();
     discardAudioScratch();
     // The writer has already completed when audio finalization fails; there is no cancellation left to poll.

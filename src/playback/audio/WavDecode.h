@@ -40,6 +40,7 @@ void decodeRawPcmToStereo(uint8_t const* rawBytes, size_t frameCount, WavFormat 
 void finalizeDecodedAsset(DecodedAudioAsset& asset);
 
 // Parse a complete WAV container already in memory. Does not read files.
+// Truncated data and partial PCM frames return Failed for both preview and export.
 // On Ok, asset PCM / duration / peak envelope are filled and state is Ready.
 // On any other status, asset PCM is left empty (or cleared) and state is unchanged.
 [[nodiscard]] WavDecodeOutcome decodeWavBytes(std::span<std::byte const> bytes, DecodedAudioAsset& asset);

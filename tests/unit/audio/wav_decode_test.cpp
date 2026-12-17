@@ -201,36 +201,17 @@ TEST(WavDecodeTest, AcceptsZeroFramesAsEmptyReadyAsset) {
     EXPECT_NEAR(asset.durationSeconds, 0.0, 1e-12);
 }
 
-TEST(WavDecodeTest, ClampsDeclaredDataSizeToBytesPresent) {
-    // dataBytes = min(declared chunk size, bytes actually present). A header that claims
-    // more than the payload does not reject; frames come from the bytes on hand.
-    // 1 Hz mono 8-bit, two payload bytes, declared size far above the 30 minute cap.
-    std::vector<std::byte> fmt;
-    appendU16(fmt, 1);
-    appendU16(fmt, 1);
-    appendU32(fmt, 1);
-    appendU32(fmt, 1);
-    appendU16(fmt, 1);
-    appendU16(fmt, 8);
-
-    std::vector<std::byte> wav;
-    appendAscii(wav, "RIFF");
-    appendU32(wav, 0);
-    appendAscii(wav, "WAVE");
-    appendAscii(wav, "fmt ");
-    appendU32(wav, static_cast<uint32_t>(fmt.size()));
-    wav.insert(wav.end(), fmt.begin(), fmt.end());
-    appendAscii(wav, "data");
-    appendU32(wav, static_cast<uint32_t>(MaxDecodedFrames + 1));
-    wav.push_back(std::byte{255});
-    wav.push_back(std::byte{0});
-
+TEST(WavDecodeTest, RejectsTruncatedDataChunkEvenWithWholeFramesRemaining) {
+    auto wav = makeWav(1, 1, 48000, 16, {1, 0, 2, 0});
+    wav.resize(wav.size() - 2);
     DecodedAudioAsset asset;
-    auto const        result = decode(wav, asset);
-    EXPECT_EQ(result.status, WavDecodeStatus::Ok);
-    // 2 present bytes / blockAlign 1 = 2 input frames, resampled 1 Hz -> 48000 Hz.
-    EXPECT_EQ(asset.frameCount(), static_cast<uint64_t>(std::llround(2.0 * (48000.0 / 1.0))));
-    EXPECT_GT(asset.pcmInterleaved[0], 0.9f);
+    EXPECT_EQ(decode(wav, asset).status, WavDecodeStatus::Failed);
+}
+
+TEST(WavDecodeTest, RejectsPartialStereoSampleFrame) {
+    auto const        wav = makeWav(1, 2, 48000, 16, {1, 0, 2, 0, 3, 0});
+    DecodedAudioAsset asset;
+    EXPECT_EQ(decode(wav, asset).status, WavDecodeStatus::Failed);
 }
 
 TEST(WavDecodeTest, Resamples44100To48000ByLinearLength) {

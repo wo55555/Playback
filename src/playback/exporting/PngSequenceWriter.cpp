@@ -1,6 +1,8 @@
-﻿#include "PngSequenceWriter.h"
+#include "PngSequenceWriter.h"
 
 #include "EncoderCatalog.h"
+#include "ExportNaming.h"
+#include "FfmpegVideoWriter.h"
 #include "FrameWriterUtils.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/visuals/ReplayThumbnail.h"
@@ -27,24 +29,6 @@ namespace {
     return directory / name.str();
 }
 
-[[nodiscard]] std::filesystem::path temporaryFramePath(std::filesystem::path const& directory, uint64_t frameIndex) {
-    auto path  = framePath(directory, frameIndex);
-    path      += ".part";
-    return path;
-}
-
-void removeIncompleteOutput(std::filesystem::path const& directory, bool ownsDirectory, uint64_t frameCount) {
-    std::error_code ec;
-    if (ownsDirectory) {
-        std::filesystem::remove_all(directory, ec);
-        return;
-    }
-    for (uint64_t index = 0; index <= frameCount; ++index) {
-        std::filesystem::remove(framePath(directory, index), ec);
-        std::filesystem::remove(temporaryFramePath(directory, index), ec);
-    }
-}
-
 } // namespace
 
 struct PngSequenceWriter::Impl {
@@ -66,7 +50,8 @@ struct PngSequenceWriter::Impl {
     std::deque<QueuedFrame> queue;
     std::filesystem::path   directory;
     FrameWriterState        state{FrameWriterState::Idle};
-    bool                    ownsDirectory{};
+    bool                               mCreatedDirectory{false};
+    std::vector<std::filesystem::path> mOwnedFrames;
     uint64_t                submitted{};
     uint64_t                written{};
     uint64_t                nextFrameIndex{};
@@ -117,6 +102,8 @@ struct PngSequenceWriter::Impl {
                     break;
                 }
                 if (queue.empty()) {
+                    mOwnedFrames.clear();
+                    mCreatedDirectory = false;
                     state = FrameWriterState::Completed;
                     changed.notify_all();
                     return;
@@ -149,56 +136,53 @@ struct PngSequenceWriter::Impl {
             }
             detail::copyPackedRgba(item.frame, rgba);
             auto const output  = framePath(directory, item.index);
-            auto const partial = temporaryFramePath(directory, item.index);
-            bool const encoded = visuals::writeRgbaPng(
-                partial,
-                item.frame.width,
-                item.frame.height,
-                rgba.data(),
-                item.frame.width * 4,
-                requireAlpha
-            );
+            auto const partial = reserveUniqueScratchPath(output, "part", ".png");
+            bool const encoded = partial
+                              && visuals::writeRgbaPng(
+                                     *partial,
+                                     item.frame.width,
+                                     item.frame.height,
+                                     rgba.data(),
+                                     item.frame.width * 4,
+                                     requireAlpha
+                              );
 
-            bool committed = false;
-            {
-                std::scoped_lock lock(mutex);
-                if (encoded && state != FrameWriterState::Cancelling) {
-                    std::error_code ec;
-                    std::filesystem::rename(partial, output, ec);
-                    if (ec) {
-                        setFailureLocked(ExportError::WriteFailed, "Unable to commit a PNG export frame");
-                    } else {
-                        ++written;
-                        latestFramePath = output;
-                        committed       = true;
-                    }
-                } else if (!encoded && state != FrameWriterState::Cancelling) {
-                    setFailureLocked(ExportError::WriteFailed, "Unable to write a PNG export frame");
-                }
-                changed.notify_all();
-                if (state == FrameWriterState::Cancelling || error != ExportError::None) break;
-            }
-            if (!committed) {
+            bool        ownsFrame{};
+            ExportError result = ExportError::WriteFailed;
+            if (encoded) result = detail::publishWriterFile(*partial, output, ownsFrame);
+            if (ownsFrame) mOwnedFrames.push_back(output);
+            if (partial) {
                 std::error_code ec;
-                std::filesystem::remove(partial, ec);
+                std::filesystem::remove(*partial, ec);
+                if (ec) {
+                    mOwnedFrames.push_back(*partial);
+                    result = ExportError::WriteFailed;
+                }
             }
+
+            std::scoped_lock lock(mutex);
+            if (state == FrameWriterState::Cancelling) break;
+            if (result != ExportError::None) {
+                setFailureLocked(
+                    result,
+                    result == ExportError::OutputExists ? "The PNG export frame already exists"
+                                                        : "Unable to write a PNG export frame"
+                );
+                break;
+            }
+            ++written;
+            latestFramePath = output;
+            changed.notify_all();
         }
 
-        std::filesystem::path cleanupDirectory;
-        bool                  ownsDirectoryCopy{};
-        uint64_t              cleanupFrameCount{};
-        {
-            std::scoped_lock lock(mutex);
-            cleanupDirectory  = directory;
-            ownsDirectoryCopy = ownsDirectory;
-            cleanupFrameCount = nextFrameIndex;
-            queue.clear();
-        }
-        removeIncompleteOutput(cleanupDirectory, ownsDirectoryCopy, cleanupFrameCount);
+        std::error_code ec;
+        for (auto const& path : mOwnedFrames) std::filesystem::remove(path, ec);
+        mOwnedFrames.clear();
+        if (mCreatedDirectory) std::filesystem::remove(directory, ec);
 
         {
             std::scoped_lock lock(mutex);
-            ownsDirectory = false;
+            mCreatedDirectory = false;
             latestFramePath.clear();
             state = error == ExportError::None ? FrameWriterState::Cancelled : FrameWriterState::Faulted;
             changed.notify_all();
@@ -208,8 +192,9 @@ struct PngSequenceWriter::Impl {
     void resetForOpen() {
         std::scoped_lock lock(mutex);
         directory.clear();
-        state         = FrameWriterState::Idle;
-        ownsDirectory = false;
+        state             = FrameWriterState::Idle;
+        mCreatedDirectory = false;
+        mOwnedFrames.clear();
         submitted = written = nextFrameIndex = 0;
         frameWidth = frameHeight = 0;
         error                    = ExportError::None;
@@ -262,7 +247,7 @@ bool PngSequenceWriter::open(CompiledExportPlan const& plan) {
         return false;
     } else {
         std::scoped_lock lock(mImpl->mutex);
-        mImpl->ownsDirectory = true;
+        mImpl->mCreatedDirectory = true;
     }
 
     {

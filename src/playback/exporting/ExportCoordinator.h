@@ -35,10 +35,11 @@ public:
     void                                  fail(ExportError error, std::string message);
     void                                  cancel();
 
-    // Defer publication until post-processing has produced the final output. Persists across jobs.
+    // Audio jobs always need acknowledgement. This option extends the barrier to silent jobs across starts.
     void               setDeferCompletionAck(bool defer) noexcept;
     [[nodiscard]] bool isWriterReadyForCompletionAck() const noexcept;
     bool               acknowledgeCompletion(std::optional<std::uint64_t> finalBytesWritten = std::nullopt);
+    bool               failCompletion(ExportError error, std::string message);
 
     // Only flips the state; the driver stops starting frames and the writer simply waits for more input.
     [[nodiscard]] bool pause();

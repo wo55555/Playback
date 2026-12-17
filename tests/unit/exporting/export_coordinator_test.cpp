@@ -147,6 +147,8 @@ ExportSettings makeSettings() {
     settings.frameRate       = {30, 1};
     settings.resolutionX     = 1280;
     settings.resolutionY     = 720;
+    settings.audio           = false;
+    settings.externalAudio   = false;
     return settings;
 }
 
@@ -286,8 +288,10 @@ TEST(ExportCoordinatorTest, PauseAndResumeOnlyFlipState) {
     EXPECT_EQ(harness.calls.size(), callsBeforePause);
 }
 
-bool finishAllFrames(ExportCoordinator& coordinator) {
-    if (!coordinator.start(makeSettings(), makeProject())) return false;
+bool finishAllFrames(ExportCoordinator& coordinator, bool audio = false) {
+    auto settings  = makeSettings();
+    settings.audio = audio;
+    if (!coordinator.start(settings, makeProject())) return false;
     auto const plan = coordinator.plan();
     if (!plan) return false;
     for (uint64_t index = 0; index < plan->frameCount; ++index) {
@@ -300,12 +304,16 @@ bool finishAllFrames(ExportCoordinator& coordinator) {
 TEST(ExportCoordinatorTest, FinishRequestsWriterFinalization) {
     CoordinatorHarness harness;
     ExportCoordinator  coordinator(harness.ports());
-    ASSERT_TRUE(finishAllFrames(coordinator));
+    ASSERT_TRUE(finishAllFrames(coordinator, true));
     EXPECT_EQ(countCalls(harness.calls, WriterCall::Kind::RequestFinish), 1);
+    EXPECT_EQ(coordinator.status().state, ExportState::Finalizing);
+    ASSERT_TRUE(coordinator.isWriterReadyForCompletionAck());
+    EXPECT_EQ(coordinator.status().state, ExportState::Finalizing);
+    ASSERT_TRUE(coordinator.acknowledgeCompletion());
     EXPECT_EQ(coordinator.status().state, ExportState::Completed);
 }
 
-TEST(ExportCoordinatorTest, StandaloneCompletionNeedsNoAcknowledgement) {
+TEST(ExportCoordinatorTest, SilentStandaloneCompletionNeedsNoAcknowledgement) {
     CoordinatorHarness harness;
     ExportCoordinator  coordinator(harness.ports());
     ASSERT_TRUE(finishAllFrames(coordinator));
@@ -339,15 +347,14 @@ TEST(ExportCoordinatorTest, DeferredCompletionCommitsFinalBytesExactlyOnce) {
     EXPECT_EQ(coordinator.status().state, ExportState::Completed);
 }
 
-TEST(ExportCoordinatorTest, FailureWhileAwaitingAckFaultsImmediately) {
+TEST(ExportCoordinatorTest, AudioCompletionFailureFaultsImmediately) {
     CoordinatorHarness harness;
     ExportCoordinator  coordinator(harness.ports());
-    coordinator.setDeferCompletionAck(true);
-    ASSERT_TRUE(finishAllFrames(coordinator));
+    ASSERT_TRUE(finishAllFrames(coordinator, true));
     ASSERT_TRUE(coordinator.isWriterReadyForCompletionAck());
     EXPECT_EQ(coordinator.status().state, ExportState::Finalizing);
 
-    coordinator.fail(ExportError::CaptureFailed, "audio capture failed");
+    ASSERT_TRUE(coordinator.failCompletion(ExportError::CaptureFailed, "audio capture failed"));
     auto const failed = coordinator.status();
     EXPECT_EQ(failed.state, ExportState::Faulted);
     EXPECT_EQ(failed.error, ExportError::CaptureFailed);

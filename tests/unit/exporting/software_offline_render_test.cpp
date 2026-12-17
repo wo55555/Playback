@@ -102,6 +102,18 @@ ExportFramePlan frameAt(uint64_t index, int64_t tick) {
     return frame;
 }
 
+TEST(SoftwareOfflineRenderTest, PresentedCounterAloneOnlyMakesSoftwareClockAvailable) {
+    SoftwareOfflineRenderSources sources;
+    sources.presentedFrameCount = [] { return uint64_t{1}; };
+    sources.timingMode          = SoftwareOfflineRenderTimingMode::NativeRequired;
+    EXPECT_FALSE(makeSoftwareExportDriverPlatformPort(sources).isOfflineRenderClockAvailable());
+    sources.isOfflineRenderClockInstalled = [] { return false; };
+    sources.hookOfflineRenderClock        = [](bool) { return true; };
+    EXPECT_FALSE(makeSoftwareExportDriverPlatformPort(sources).isOfflineRenderClockAvailable());
+    sources.timingMode = SoftwareOfflineRenderTimingMode::SoftwareCounters;
+    EXPECT_TRUE(makeSoftwareExportDriverPlatformPort(sources).isOfflineRenderClockAvailable());
+}
+
 TEST(SoftwareOfflineRenderTest, NativeRequiredRejectsMissingOrUnreadyClockDespiteCounters) {
     Counters counters;
     EXPECT_EQ(SoftwareOfflineRenderSources{}.timingMode, SoftwareOfflineRenderTimingMode::NativeRequired);

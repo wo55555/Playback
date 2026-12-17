@@ -287,6 +287,41 @@ TEST(AudioExportWavTest, MissingOrTruncatedGameWavFailsWithoutOutput) {
     EXPECT_FALSE(std::filesystem::exists(output));
 }
 
+TEST(AudioExportWavTest, TruncatedExternalPcmWavFailsWithoutPaddedMix) {
+    ScopedTempDir const tempDir("audio_truncated_pcm");
+    auto const          output = tempDir.child("mixed.wav");
+    auto                plan   = oneSecondPlan();
+    plan.settings.audio        = false;
+    AudioTrack track;
+    auto&      clip = track.clips.emplace_back();
+    clip.filePath   = "external.wav";
+    clip.startTick  = 15;
+
+    // Two stereo PCM16 frames at 48 kHz. Keep the declared sizes when dropping the last frame.
+    uint8_t const     pcm[] = {'R', 'I', 'F', 'F', 44, 0, 0,    0,    'W', 'A', 'V', 'E',  'f', 'm', 't', ' ', 16, 0,
+                               0,   0,   1,   0,   2,  0, 0x80, 0xbb, 0,   0,   0,   0xee, 2,   0,   4,   0,   16, 0,
+                               'd', 'a', 't', 'a', 8,  0, 0,    0,    0,   32,  0,   32,   0,   16,  0,   16};
+    auto const        bytes = std::as_bytes(std::span{pcm});
+    DecodedAudioAsset valid;
+    ASSERT_EQ(audio::external::decodeWavBytes(bytes, valid).status, audio::external::WavDecodeStatus::Ok);
+    int        loads  = 0;
+    auto const loader = [&](std::string const&) {
+        ++loads;
+        auto       asset  = std::make_shared<DecodedAudioAsset>();
+        auto const result = audio::external::decodeWavBytes(bytes.first(bytes.size() - 4), *asset);
+        EXPECT_EQ(result.status, audio::external::WavDecodeStatus::Failed);
+        asset->state =
+            result.status == audio::external::WavDecodeStatus::Ok ? AudioLoadState::Ready : AudioLoadState::Failed;
+        asset->errorMessage = result.errorMessage;
+        return asset;
+    };
+    std::string error;
+    EXPECT_FALSE(mixExternalAudioForExportWithLoader(plan, {track}, {}, output, loader, error));
+    EXPECT_EQ(loads, 1);
+    EXPECT_FALSE(error.empty());
+    EXPECT_FALSE(std::filesystem::exists(output));
+}
+
 TEST(AudioExportWavTest, CorruptExternalClipFailsOnlyInRangeAndRemovesPartialMix) {
     ScopedTempDir const tempDir("audio_bad_clip");
     auto const          output = tempDir.child("mixed.wav");

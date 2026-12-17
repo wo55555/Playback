@@ -1,3 +1,4 @@
+#include "playback/core/exporting/ExportAudioLedger.h"
 #include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportActivity.h"
@@ -171,13 +172,35 @@ private:
     std::filesystem::path dir;
 };
 
-bool writeTestWav(std::filesystem::path const& path) {
-    // One mono 16-bit PCM sample at 8 kHz, little-endian.
-    constexpr char wav[] = "RIFF\x26\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0"
-                           "\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\x01\0";
-    static_assert(sizeof(wav) - 1 == 46);
+enum class WavMismatch { None, Rate, Channels, Frames };
+
+bool writeTestWav(std::filesystem::path const& path, CompiledExportPlan const& plan, WavMismatch mismatch) {
+    auto const&                        fps = plan.settings.frameRate;
+    core::exporting::ExportAudioLedger ledger;
+    ledger.reset(fps.numerator, fps.denominator, plan.settings.audioStereo);
+    auto const    expected = ledger.idealSamples(static_cast<int64_t>(plan.frameCount));
+    auto const    frames   = static_cast<uint32_t>(expected) + (mismatch == WavMismatch::Frames ? 1u : 0u);
+    auto const    rate     = mismatch == WavMismatch::Rate ? 8000u : 48000u;
+    auto const    channels = plan.settings.audioStereo != (mismatch == WavMismatch::Channels) ? 2u : 1u;
+    auto const    stride   = channels * 2u;
+    auto const    bytes    = frames * stride;
     std::ofstream file(path, std::ios::binary);
-    file.write(wav, sizeof(wav) - 1);
+    auto const    littleEndian = [&](uint32_t value, unsigned count) {
+        for (unsigned i = 0; i < count; ++i) file.put(static_cast<char>((value >> (8 * i)) & 0xff));
+    };
+    file << "RIFF";
+    littleEndian(36 + bytes, 4);
+    file << "WAVEfmt ";
+    littleEndian(16, 4);
+    littleEndian(1, 2); // PCM
+    littleEndian(channels, 2);
+    littleEndian(rate, 4);
+    littleEndian(rate * stride, 4);
+    littleEndian(stride, 2);
+    littleEndian(16, 2);
+    file << "data";
+    littleEndian(bytes, 4);
+    file << std::string(bytes, '\0');
     file.close();
     return file.good();
 }
@@ -198,6 +221,8 @@ struct PlatformLog {
     int                   mixCalls{};
     bool                  muxResult{true};
     bool                  mixResult{true};
+    WavMismatch                              captureMismatch{};
+    WavMismatch                              mixMismatch{};
     bool                      gameAudioAvailable{true};
     std::string               beginError;
     AudioExportCaptureOutcome                outcome{};
@@ -283,7 +308,10 @@ struct DriverHarness {
             ++platform.exportBegins;
             if (!platform.beginError.empty()) return AudioExportBeginResult{false, platform.beginError};
             auto const path = settings.outputDirectory / utf8Path(audioCaptureFileName(settings));
-            if (!writeTestWav(path)) return AudioExportBeginResult{false, "Cannot write test WAV"};
+            auto const plan = coordinator.plan();
+            if (!plan || !writeTestWav(path, *plan, platform.captureMismatch)) {
+                return AudioExportBeginResult{false, "Cannot write test WAV"};
+            }
             platform.outcome = {true, path, {}};
             return AudioExportBeginResult{true, {}};
         };
@@ -305,7 +333,7 @@ struct DriverHarness {
                 return platform.muxResult;
             };
         port.mixExternalAudioForExport = [this](
-                                             CompiledExportPlan const&,
+                                             CompiledExportPlan const& plan,
                                              std::vector<state::editing::model::AudioTrack> const&,
                                              std::filesystem::path const& gameAudio,
                                              std::filesystem::path const& output
@@ -313,7 +341,7 @@ struct DriverHarness {
             platform.audioStates.push_back(coordinator.status().state);
             ++platform.mixCalls;
             platform.mixedGameAudio = gameAudio;
-            return platform.mixResult && writeTestWav(output);
+            return platform.mixResult && writeTestWav(output, plan, platform.mixMismatch);
         };
         if (bindStatsPorts) {
             port.recordExportThroughput = [this](uint64_t workPixels, double wallSeconds) {
@@ -702,7 +730,6 @@ TEST(ReplayExportDriverTest, MissingGameAudioPortsRejectCaptureBeforeBegin) {
 TEST(ReplayExportDriverTest, InvalidGameAudioFailsBeforeExternalMixCanConcealIt) {
     DriverTempDir dir;
     auto const    unrelated = dir.path() / "unrelated.wav";
-    ASSERT_TRUE(writeTestWav(unrelated));
     AudioExportCaptureOutcome const outcomes[] = {
         {true,  unrelated,                      {}                        },
         {false, {},                             "capture interrupted"     },
@@ -721,6 +748,15 @@ TEST(ReplayExportDriverTest, InvalidGameAudioFailsBeforeExternalMixCanConcealIt)
             settings.audio           = true;
             settings.externalAudio   = external;
             ASSERT_TRUE(harness.driver->start(settings, makeProjectWithExternalAudio()));
+            if (outcome.sidecarPath == unrelated) {
+                ASSERT_TRUE(
+                    std::filesystem::copy_file(
+                        harness.platform.outcome.sidecarPath,
+                        unrelated,
+                        std::filesystem::copy_options::overwrite_existing
+                    )
+                );
+            }
             pumpUntil(harness, ExportState::Faulted);
 
             auto const status = harness.coordinator.status();
@@ -758,6 +794,31 @@ TEST(ReplayExportDriverTest, MatchingReceiptWithoutReadableWavFaultsBeforeMix) {
     EXPECT_EQ(harness.coordinator.status().error, ExportError::CaptureUnavailable);
 }
 
+TEST(ReplayExportDriverTest, CapturedAndMixedWavMustMatchRateChannelsAndSampleFrames) {
+    for (auto mismatch : {WavMismatch::Rate, WavMismatch::Channels, WavMismatch::Frames}) {
+        for (bool mixed : {false, true}) {
+            DriverTempDir dir;
+            DriverHarness harness;
+            harness.attachRenderer();
+            if (mixed) harness.platform.mixMismatch = mismatch;
+            else harness.platform.captureMismatch = mismatch;
+            auto settings            = makeSettings();
+            settings.outputDirectory = dir.path();
+            settings.audio           = true;
+            settings.audioStereo     = mixed;
+            settings.externalAudio   = true;
+            ASSERT_TRUE(harness.driver->start(settings, makeProjectWithExternalAudio()));
+            pumpUntil(harness, ExportState::Faulted);
+            auto const status = harness.coordinator.status();
+            EXPECT_EQ(status.state, ExportState::Faulted);
+            EXPECT_EQ(status.error, ExportError::CaptureUnavailable);
+            EXPECT_TRUE(status.message.starts_with(mixed ? "Invalid mixed audio WAV:" : "Invalid game audio WAV:"));
+            EXPECT_EQ(harness.platform.mixCalls, mixed ? 1 : 0);
+            EXPECT_EQ(harness.platform.muxCalls, 0);
+        }
+    }
+}
+
 TEST(ReplayExportDriverTest, AudioStaysFinalizingUntilRequiredMixAndMuxSucceed) {
     static constexpr auto software = [] {
         EncoderCapabilities caps;
@@ -785,6 +846,7 @@ TEST(ReplayExportDriverTest, AudioStaysFinalizingUntilRequiredMixAndMuxSucceed) 
                 settings.container         = ExportContainer::Mp4;
                 settings.videoCodec        = ExportVideoCodec::H264;
                 settings.audio             = game;
+                settings.audioStereo       = external;
                 settings.externalAudio     = external;
                 ASSERT_TRUE(harness.driver->start(settings, makeProjectWithExternalAudio()));
                 auto const expected = failure == Failure::None ? ExportState::Completed : ExportState::Faulted;

@@ -211,8 +211,11 @@ WavDecodeOutcome decodeWavBytes(std::span<std::byte const> bytes, DecodedAudioAs
             }
             hasFmt = true;
         } else if (std::memcmp(chunkHeader.data(), "data", 4) == 0) {
+            if (chunkSize > remaining) {
+                return {WavDecodeStatus::Failed, "Truncated WAV data chunk"};
+            }
             dataOffset = payloadOffset;
-            dataBytes  = std::min<uint64_t>(chunkSize, remaining);
+            dataBytes  = chunkSize;
             hasData    = true;
         }
 
@@ -243,6 +246,9 @@ WavDecodeOutcome decodeWavBytes(std::span<std::byte const> bytes, DecodedAudioAs
     uint32_t const minBlockAlign = uint32_t{fmt.numChannels} * (uint32_t{fmt.bitsPerSample} / 8U);
     if (fmt.blockAlign < minBlockAlign) {
         return {WavDecodeStatus::Failed, "Invalid WAV block alignment"};
+    }
+    if (dataBytes % fmt.blockAlign != 0) {
+        return {WavDecodeStatus::Failed, "Incomplete sample frame in WAV data chunk"};
     }
 
     uint64_t const inFrames = dataBytes / fmt.blockAlign;

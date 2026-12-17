@@ -47,7 +47,7 @@ std::atomic<bool> gInstalled{false};
 std::atomic<bool> gArmed{false};
 std::atomic<bool> gOwnsOutput{false}; // output switched to NRT; game update/enable/device calls are held back
 std::atomic<int>  gPhase{int(Phase::Discarding)};
-thread_local bool tDriving = false; // this thread is mixing for the export; let System::update through
+thread_local bool tDriving = false; // prevent re-entry while the export thread holds gMutex
 
 class ScopedDrivingGuard {
     bool const mPrevious;
@@ -113,7 +113,7 @@ std::atomic<int64_t> gBlocks{0};
 struct Window {
     int64_t firstFrame    = 1;
     int64_t updates       = 0; // update(float) drives
-    int64_t mixUpdates    = 0; // extra bare System::update calls
+    int64_t mixUpdates    = 0; // demand-driven System::update calls
     double  updMsMax      = 0;
     double  updMsSum      = 0;
     int64_t stalledFrames = 0;
@@ -348,9 +348,14 @@ void closeWavLocked() {
 }
 
 // Move exactly `need` samples into the WAV: drop owed samples first, then copy, pad any shortfall.
-void writeSamplesLocked(int64_t need) {
+void writeSamplesLocked(int64_t need, bool muteAudio) {
     thread_local std::vector<float> buffer;
     auto const                      slice = gLedger.consumeCapturedFrame(need, buffer);
+    if (muteAudio) {
+        // Silence only this frame. Keep the rest of the DSP block on the same sample clock across mute boundaries.
+        padWavLocked(static_cast<uint64_t>(gLedger.writtenSamples()));
+        return;
+    }
     if (slice.peak > gWin.peak) gWin.peak = slice.peak;
     gWin.sumSq   += slice.sumSq;
     gWin.sqCount += slice.sqCount;
@@ -447,8 +452,9 @@ bool install() {
         return false;
     }
     hooks::Policy policy;
-    // The game's own System::update calls (Ore UI stream helpers) would mix blocks outside the ledger.
-    policy.shouldGateUpdate = [] { return gOwnsOutput.load() && !tDriving; };
+    // Gate even the inner System::update from our game-layer tick. Only mixOneBlockLocked calls the original
+    // directly, bypassing the hook, so a tick cannot force an extra block when the ledger already has enough PCM.
+    policy.shouldGateUpdate = [] { return gOwnsOutput.load(); };
     policy.onSystemReady    = [](void* system) {
         // The driving thread already holds gMutex and checks the generation when its update returns.
         if (tDriving || !gArmed.load()) return;
@@ -651,10 +657,7 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
     }
     gLedger.commitFrameAccepted(frameIndex);
 
-    gPhase = muteAudio ? int(Phase::Discarding) : int(Phase::Capturing);
-
-    // One game-layer audio tick per frame: unpause new channels, submit listeners, clean up finished sounds. Its inner
-    // System::update mixes the frame's first block.
+    // Tick channels and listeners once per frame, independently of how many DSP blocks we need below.
     auto const t0 = std::chrono::steady_clock::now();
     {
         hooks::UpdateFloatDriveScope drive;
@@ -674,18 +677,10 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
         }
     }
 
-    int64_t const need = gLedger.samplesNeededForCurrentFrame();
-    if (muteAudio) {
-        padWavLocked(gLedger.consumeMutedFrame(need));
-        checkFrameWriteLocked();
-        gPhase = int(Phase::Capturing);
-        if (gLedger.acceptedFrames() % SummaryEvery == 0) logWindowLocked("frames");
-        return;
-    }
-
     // Mix until the queue covers this frame (plus any samples owed for earlier padding), then take exactly that.
-    int const maxMixes = core::exporting::ExportAudioLedger::maxExtraMixesFor(need);
-    int       mixes    = 0;
+    int64_t const need     = gLedger.samplesNeededForCurrentFrame();
+    int const     maxMixes = core::exporting::ExportAudioLedger::maxExtraMixesFor(need);
+    int           mixes    = 0;
     while (gLedger.needsMoreSamples(need) && mixes < maxMixes) {
         int64_t const before = gBlocks.load();
         mixOneBlockLocked();
@@ -704,7 +699,7 @@ void onFrameAccepted(uint64_t frameIndex, bool hardCut, bool muteAudio) {
                 gLedger.acceptedFrames()
             );
     }
-    writeSamplesLocked(need);
+    writeSamplesLocked(need, muteAudio);
     checkFrameWriteLocked();
     gTotalPeak = std::max(gTotalPeak, gWin.peak);
     if (gLedger.acceptedFrames() % SummaryEvery == 0) logWindowLocked("frames");

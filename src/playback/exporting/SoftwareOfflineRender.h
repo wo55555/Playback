@@ -45,7 +45,8 @@ struct SoftwareOfflineRenderSources {
     std::function<std::optional<runtime::OfflineReplayTickCompletion>(runtime::OfflineReplayTickToken)> tickCompletion;
     std::function<runtime::OfflineReplayTickPacing()>                                                   takeTickPacing;
 
-    // NativeRequired needs an installed clock and delegates clock changes to the native hook.
+    // NativeRequired needs an installation check. An uninstalled clock also needs a hook and a positive
+    // availability probe. Both probes must be read-only; only the hook changes clock state.
     std::function<bool(bool)>                                hookOfflineRenderClock;
     std::function<bool()>                                    isOfflineRenderClockInstalled;
     std::function<bool()>                                    isOfflineRenderClockAvailable;

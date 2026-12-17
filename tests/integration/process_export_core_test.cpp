@@ -241,15 +241,13 @@ struct DemuxCheckSummary {
     return summary;
 }
 
-void writeSilentMp4Frames(
+CompiledExportPlan makeSilentMp4Plan(
     std::filesystem::path const& outputDir,
     std::filesystem::path const& outputPath,
     uint32_t                     width,
     uint32_t                     height,
     uint64_t                     frameCount
 ) {
-    ASSERT_TRUE(FfmpegVideoWriter::isAvailable());
-
     CompiledExportPlan plan;
     plan.settings.outputDirectory       = outputDir;
     plan.settings.outputName            = core::util::pathToUtf8(outputPath.stem());
@@ -263,7 +261,18 @@ void writeSilentMp4Frames(
     plan.settings.transparentBackground = false;
     plan.outputPath                     = outputPath;
     plan.frameCount                     = frameCount;
+    return plan;
+}
 
+void writeSilentMp4Frames(
+    std::filesystem::path const& outputDir,
+    std::filesystem::path const& outputPath,
+    uint32_t                     width,
+    uint32_t                     height,
+    uint64_t                     frameCount
+) {
+    ASSERT_TRUE(FfmpegVideoWriter::isAvailable());
+    auto const        plan = makeSilentMp4Plan(outputDir, outputPath, width, height, frameCount);
     FfmpegVideoWriter writer(2u);
     ASSERT_TRUE(writer.open(plan));
 
@@ -430,11 +439,16 @@ TEST(ProcessExportCoreTest, FfmpegVideoWriterPipesRgbaAndCommitsOutput) {
     constexpr uint32_t width      = 64u;
     constexpr uint32_t height     = 64u;
     constexpr uint64_t frameCount = 4u;
-    auto const         outputPath = tempDir.child("export.mp4");
-    auto const         tempPath   = tempDir.child("export.part.mp4");
+    auto const         outputDir  = tempDir.child("video");
+    auto const         outputPath = outputDir / "export.mp4";
+    auto const         legacyPart = outputDir / "export.part.mp4";
+    writeTextFile(legacyPart, "unrelated");
 
-    writeSilentMp4Frames(tempDir.path(), outputPath, width, height, frameCount);
-    EXPECT_FALSE(std::filesystem::exists(tempPath));
+    writeSilentMp4Frames(outputDir, outputPath, width, height, frameCount);
+    EXPECT_EQ(readTextFile(legacyPart), "unrelated");
+    for (auto const& entry : std::filesystem::directory_iterator(outputDir)) {
+        EXPECT_TRUE(entry.path() == outputPath || entry.path() == legacyPart);
+    }
 
     auto const summary = inspectDemuxFile(outputPath);
     EXPECT_EQ(summary.videoStreams, 1);
@@ -445,6 +459,39 @@ TEST(ProcessExportCoreTest, FfmpegVideoWriterPipesRgbaAndCommitsOutput) {
     EXPECT_GE(summary.videoPackets, 4);
 
     // Wait for the background encoder detection triggered by open() to finish before destroying the test host.
+    (void)waitForEncoderCapabilities(std::chrono::milliseconds(2000));
+}
+
+TEST(ProcessExportCoreTest, FfmpegVideoWriterPreservesLateOutputOnCancelAndPublishFailure) {
+    ScopedTempDir const    tempDir("ffmpeg_late_output");
+    FakePlatformHost       host(tempDir.path());
+    ScopedFakePlatformHost hostGuard(host);
+    ScopedCoreTeardown     teardown;
+    for (bool cancel : {true, false}) {
+        auto const dir    = tempDir.child(cancel ? "cancel" : "finish");
+        auto const output = dir / "export.mp4";
+        ASSERT_TRUE(std::filesystem::create_directory(dir));
+        FfmpegVideoWriter writer(2u);
+        ASSERT_TRUE(writer.open(makeSilentMp4Plan(dir, output, 64, 64, 1)));
+        ASSERT_FALSE(std::filesystem::exists(output));
+        writeTextFile(output, "unrelated");
+        ASSERT_EQ(readTextFile(output), "unrelated");
+        auto frame = makeRgbaFrame(0, 64, 64, 0x11);
+        ASSERT_EQ(writer.trySubmit(frame), FrameWriterSubmitResult::Accepted);
+        if (cancel) {
+            writer.requestCancel();
+        } else {
+            ASSERT_TRUE(writer.requestFinish());
+        }
+        writer.wait();
+        auto const done = writer.status();
+        EXPECT_EQ(done.state, cancel ? FrameWriterState::Cancelled : FrameWriterState::Faulted);
+        EXPECT_EQ(done.error, cancel ? ExportError::None : ExportError::OutputExists);
+        EXPECT_EQ(readTextFile(output), "unrelated");
+        for (auto const& entry : std::filesystem::directory_iterator(dir)) {
+            EXPECT_EQ(entry.path(), output);
+        }
+    }
     (void)waitForEncoderCapabilities(std::chrono::milliseconds(2000));
 }
 
