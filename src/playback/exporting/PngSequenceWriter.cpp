@@ -1,19 +1,16 @@
 #include "PngSequenceWriter.h"
 
 #include "EncoderCatalog.h"
-#include "ExportNaming.h"
-#include "FfmpegVideoWriter.h"
 #include "FrameWriterUtils.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/visuals/ReplayThumbnail.h"
 
 #include <algorithm>
-#include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <iomanip>
 #include <mutex>
 #include <sstream>
@@ -31,38 +28,22 @@ namespace {
     return directory / name.str();
 }
 
-// The codec writes to disk. Fingerprint the scratch file before publishing it.
-bool fingerprintFrame(auto& frame, uint64_t expectedSize = 0) {
+std::filesystem::path createStageDirectory(std::filesystem::path const& output) {
+    auto const      parent = output.parent_path();
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(frame.path, ec)) || ec) return false;
-    auto const size = std::filesystem::file_size(frame.path, ec);
-    if (ec || !size || (expectedSize && size != expectedSize)) return false;
-
-    std::ifstream input(frame.path, std::ios::binary);
-    if (!input) return false;
-    std::array<char, 64 * 1024> buffer;
-    while (input) {
-        input.read(buffer.data(), buffer.size());
-        frame.append(buffer.data(), static_cast<size_t>(input.gcount()));
-        if (frame.sizeBytes > size) return false;
+    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+    if (ec) return {};
+    auto const token = std::chrono::steady_clock::now().time_since_epoch().count();
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        auto candidate = parent / (".playback_png_stage_" + std::to_string(token) + "-" + std::to_string(attempt));
+        if (candidate == output) continue;
+        if (std::filesystem::create_directory(candidate, ec)) return candidate;
+        if (ec && ec != std::errc::file_exists) break;
     }
-    return input.eof() && !input.bad() && frame.sizeBytes == size;
+    return {};
 }
 
 } // namespace
-
-void PngSequenceWriter::OwnedFrame::append(void const* data, size_t count) noexcept {
-    auto const* bytes = static_cast<unsigned char const*>(data);
-    for (size_t i = 0; i < count; ++i) {
-        fnv1a64 = (fnv1a64 ^ bytes[i]) * 1099511628211ull;
-    }
-    sizeBytes += count;
-}
-
-bool PngSequenceWriter::OwnedFrame::matchesFile() const {
-    OwnedFrame actual{path};
-    return sizeBytes && fingerprintFrame(actual, sizeBytes) && actual.fnv1a64 == fnv1a64;
-}
 
 struct PngSequenceWriter::Impl {
     explicit Impl(uint32_t queueCapacity) : capacity(std::max<uint32_t>(1, queueCapacity)) {}
@@ -83,8 +64,8 @@ struct PngSequenceWriter::Impl {
     std::deque<QueuedFrame> queue;
     std::filesystem::path   directory;
     FrameWriterState        state{FrameWriterState::Idle};
-    bool                    mCreatedDirectory{false};
-    std::vector<OwnedFrame> mOwnedFrames;
+    bool                    outputExisted{};
+    std::filesystem::path   mStageDir;
     uint64_t                submitted{};
     uint64_t                written{};
     uint64_t                nextFrameIndex{};
@@ -120,6 +101,45 @@ struct PngSequenceWriter::Impl {
         state = FrameWriterState::Cancelling;
     }
 
+    ExportError publishLocked() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        if (!fs::is_directory(fs::symlink_status(mStageDir, ec))) return ExportError::WriteFailed;
+        auto const type = fs::symlink_status(directory, ec).type();
+        if (!outputExisted) {
+            if (type != fs::file_type::not_found) return ec ? ExportError::WriteFailed : ExportError::OutputExists;
+            fs::rename(mStageDir, directory, ec);
+            if (ec) return ExportError::WriteFailed;
+        } else {
+            if (type != fs::file_type::directory) return ExportError::InvalidOutputPath;
+            if (!fs::is_empty(directory, ec)) return ec ? ExportError::WriteFailed : ExportError::OutputExists;
+            // Preserve the caller's directory. Never roll back a frame once its name is public.
+            for (uint64_t i = 0; i < written; ++i) {
+                auto const src = framePath(mStageDir, i);
+                auto const dst = framePath(directory, i);
+                if (!fs::is_directory(fs::symlink_status(directory, ec))) return ExportError::InvalidOutputPath;
+                if (fs::symlink_status(dst, ec).type() != fs::file_type::not_found) {
+                    return ec ? ExportError::WriteFailed : ExportError::OutputExists;
+                }
+                fs::create_hard_link(src, dst, ec);
+                if (!ec) {
+                    fs::remove(src, ec);
+                } else {
+                    if (ec == std::errc::file_exists) return ExportError::OutputExists;
+                    if (fs::symlink_status(dst, ec).type() != fs::file_type::not_found)
+                        return ExportError::OutputExists;
+                    fs::rename(src, dst, ec);
+                }
+                if (ec) return ExportError::WriteFailed;
+            }
+            fs::remove(mStageDir, ec);
+            if (ec) return ExportError::WriteFailed;
+        }
+        mStageDir.clear();
+        if (written) latestFramePath = framePath(directory, written - 1);
+        return ExportError::None;
+    }
+
     void workerLoop() {
         std::vector<uint8_t> rgba;
         while (true) {
@@ -135,8 +155,11 @@ struct PngSequenceWriter::Impl {
                     break;
                 }
                 if (queue.empty()) {
-                    mOwnedFrames.clear();
-                    mCreatedDirectory = false;
+                    auto const result = publishLocked();
+                    if (result != ExportError::None) {
+                        setFailureLocked(result, "Unable to publish the PNG export sequence");
+                        break;
+                    }
                     state = FrameWriterState::Completed;
                     changed.notify_all();
                     return;
@@ -168,61 +191,37 @@ struct PngSequenceWriter::Impl {
                 break;
             }
             detail::copyPackedRgba(item.frame, rgba);
-            auto const output  = framePath(directory, item.index);
-            auto const partial = reserveUniqueScratchPath(output, "part", ".png");
-            ExportError result = ExportError::WriteFailed;
-            if (partial) {
-                OwnedFrame frame{*partial};
-                bool const encoded = visuals::writeRgbaPng(
-                    *partial,
+            auto const      output = framePath(mStageDir, item.index);
+            std::error_code ec;
+            bool const      encoded =
+                std::filesystem::is_directory(std::filesystem::symlink_status(mStageDir, ec))
+                && std::filesystem::symlink_status(output, ec).type() == std::filesystem::file_type::not_found
+                && visuals::writeRgbaPng(
+                    output,
                     item.frame.width,
                     item.frame.height,
                     rgba.data(),
                     item.frame.width * 4,
                     requireAlpha
-                );
-                if (encoded && fingerprintFrame(frame)) {
-                    bool ownsFrame{};
-                    result = detail::publishWriterFile(*partial, output, ownsFrame);
-                    if (ownsFrame) mOwnedFrames.push_back({output, frame.sizeBytes, frame.fnv1a64});
-                }
-                std::error_code ec;
-                std::filesystem::remove(*partial, ec);
-                if (ec) {
-                    mOwnedFrames.push_back(std::move(frame));
-                    result = ExportError::WriteFailed;
-                }
-            }
+                )
+                && std::filesystem::file_size(output, ec) > 0 && !ec;
 
             std::scoped_lock lock(mutex);
             if (state == FrameWriterState::Cancelling) break;
-            if (result != ExportError::None) {
-                setFailureLocked(
-                    result,
-                    result == ExportError::OutputExists ? "The PNG export frame already exists"
-                                                        : "Unable to write a PNG export frame"
-                );
+            if (!encoded) {
+                setFailureLocked(ExportError::WriteFailed, "Unable to write a PNG export frame");
                 break;
             }
             ++written;
-            latestFramePath = output;
             changed.notify_all();
         }
 
         std::error_code ec;
-        for (auto const& frame : mOwnedFrames) {
-            if (!frame.matchesFile()) {
-                ports::logWarn("PNG cleanup skipped changed or unreadable frame: {}", frame.path.filename().string());
-                continue;
-            }
-            std::filesystem::remove(frame.path, ec);
-        }
-        mOwnedFrames.clear();
-        if (mCreatedDirectory) std::filesystem::remove(directory, ec);
+        std::filesystem::remove_all(mStageDir, ec);
+        mStageDir.clear();
 
         {
             std::scoped_lock lock(mutex);
-            mCreatedDirectory = false;
             latestFramePath.clear();
             state = error == ExportError::None ? FrameWriterState::Cancelled : FrameWriterState::Faulted;
             changed.notify_all();
@@ -232,9 +231,8 @@ struct PngSequenceWriter::Impl {
     void resetForOpen() {
         std::scoped_lock lock(mutex);
         directory.clear();
-        state             = FrameWriterState::Idle;
-        mCreatedDirectory = false;
-        mOwnedFrames.clear();
+        state         = FrameWriterState::Idle;
+        outputExisted = false;
         submitted = written = nextFrameIndex = 0;
         frameWidth = frameHeight = 0;
         error                    = ExportError::None;
@@ -255,7 +253,8 @@ bool PngSequenceWriter::open(CompiledExportPlan const& plan) {
 
     {
         std::scoped_lock lock(mImpl->mutex);
-        mImpl->directory    = plan.outputPath;
+        mImpl->directory = plan.outputPath;
+        if (!mImpl->directory.has_filename()) mImpl->directory = mImpl->directory.parent_path();
         mImpl->targetWidth  = plan.settings.resolutionX;
         mImpl->targetHeight = plan.settings.resolutionY;
         mImpl->requireAlpha =
@@ -263,14 +262,14 @@ bool PngSequenceWriter::open(CompiledExportPlan const& plan) {
     }
 
     std::error_code ec;
-    bool const      outputExists = std::filesystem::exists(mImpl->directory, ec);
-    if (ec) {
+    auto const      type = std::filesystem::symlink_status(mImpl->directory, ec).type();
+    if (mImpl->directory.empty() || (ec && type != std::filesystem::file_type::not_found)) {
         std::scoped_lock lock(mImpl->mutex);
         mImpl->setFailureLocked(ExportError::InvalidOutputPath, "Unable to inspect the export output path");
         return false;
     }
-    if (outputExists) {
-        if (!std::filesystem::is_directory(mImpl->directory, ec) || ec) {
+    if (type != std::filesystem::file_type::not_found) {
+        if (type != std::filesystem::file_type::directory) {
             std::scoped_lock lock(mImpl->mutex);
             mImpl->setFailureLocked(ExportError::InvalidOutputPath, "The export output path is not a directory");
             return false;
@@ -281,18 +280,19 @@ bool PngSequenceWriter::open(CompiledExportPlan const& plan) {
             mImpl->setFailureLocked(ExportError::OutputExists, "The export output directory is not empty");
             return false;
         }
-    } else if (!std::filesystem::create_directories(mImpl->directory, ec) || ec) {
+    }
+    auto stage = createStageDirectory(mImpl->directory);
+    if (stage.empty()) {
         std::scoped_lock lock(mImpl->mutex);
-        mImpl->setFailureLocked(ExportError::DirectoryCreateFailed, "Unable to create the export output directory");
+        mImpl->setFailureLocked(ExportError::DirectoryCreateFailed, "Unable to create the PNG staging directory");
         return false;
-    } else {
-        std::scoped_lock lock(mImpl->mutex);
-        mImpl->mCreatedDirectory = true;
     }
 
     {
         std::scoped_lock lock(mImpl->mutex);
-        mImpl->state = FrameWriterState::Running;
+        mImpl->outputExisted = type == std::filesystem::file_type::directory;
+        mImpl->mStageDir     = std::move(stage);
+        mImpl->state         = FrameWriterState::Running;
     }
     mImpl->worker = std::thread([impl = mImpl.get()] { impl->workerLoop(); });
     return true;

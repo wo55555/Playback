@@ -160,7 +160,8 @@ RecordingEngine::~RecordingEngine() {
         mBackend.cancelThumbnailCapture(activeSessionIdentity().sessionId);
         mBackend.onRecordingAborted();
     }
-    if (writerToCancel) {
+    // The worker may have failed since the last tick. Its destructor joins without deleting staging.
+    if (writerToCancel && !writerToCancel->hasError()) {
         writerToCancel->cancel();
     }
 }
@@ -328,10 +329,8 @@ bool RecordingEngine::startRecording(std::string* error) {
 
         mArchiveWriter = std::make_unique<core::format::AsyncArchiveWriter>();
         if (auto const writerErr = mArchiveWriter->error()) {
-            std::string const errText = *writerErr;
-            mArchiveWriter->cancel();
             mArchiveWriter.reset();
-            setOptionalError(error, errText);
+            setOptionalError(error, *writerErr);
             return false;
         }
 

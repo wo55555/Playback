@@ -10,12 +10,14 @@
 #include "playback/ports/PlatformHost.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -24,6 +26,31 @@
 #include <vector>
 
 namespace playback::exporting {
+
+namespace {
+
+bool copyToReservedPart(std::filesystem::path const& scratch, std::filesystem::path const& part) {
+    std::error_code ec;
+    auto const      expected = std::filesystem::file_size(scratch, ec);
+    if (ec || !expected) return false;
+    std::ifstream input(scratch, std::ios::binary);
+    std::ofstream output(part, std::ios::binary | std::ios::app);
+    if (!input || !output) return false;
+    std::array<char, 64 * 1024> buffer;
+    std::uintmax_t              copied{};
+    while (input) {
+        input.read(buffer.data(), buffer.size());
+        auto const count = input.gcount();
+        if (!output.write(buffer.data(), count)) return false;
+        copied += static_cast<std::uintmax_t>(count);
+    }
+    output.flush();
+    output.close();
+    return input.eof() && !input.bad() && output && copied == expected
+        && std::filesystem::file_size(part, ec) == expected && !ec;
+}
+
+} // namespace
 
 struct FfmpegVideoWriter::Impl {
     explicit Impl(uint32_t queueCapacity) : capacity(std::max<uint32_t>(1, queueCapacity)) {}
@@ -48,7 +75,6 @@ struct FfmpegVideoWriter::Impl {
     std::filesystem::path   mFinalPath;
     std::filesystem::path   mScratchPath;
     bool                    mOwnsScratch{};
-    bool                    mOwnsFinalOutput{};
     FrameWriterState        state{FrameWriterState::Idle};
     uint64_t                submitted{};
     uint64_t                written{};
@@ -122,10 +148,58 @@ struct FfmpegVideoWriter::Impl {
         if (worker.joinable()) worker.join();
     }
 
-    void cleanupFiles() {
+    void cleanupScratch() {
         std::error_code ec;
         if (std::exchange(mOwnsScratch, false)) std::filesystem::remove(mScratchPath, ec);
-        if (std::exchange(mOwnsFinalOutput, false)) std::filesystem::remove(mFinalPath, ec);
+    }
+
+    void publishVideo() {
+        namespace fs = std::filesystem;
+        std::unique_lock lock(mutex);
+        if (state != FrameWriterState::Finishing) return;
+
+        std::error_code ec;
+        fs::create_hard_link(mScratchPath, mFinalPath, ec);
+        if (!ec) {
+            state = FrameWriterState::Completed;
+            return;
+        }
+        if (ec == std::errc::file_exists || fs::exists(fs::symlink_status(mFinalPath, ec))) {
+            setFailureLocked(ExportError::OutputExists, "The video export output already exists");
+            return;
+        }
+
+        // Only the private copy can be slow. Cancellation can win until the final link/rename.
+        lock.unlock();
+        auto const part   = reserveUniqueScratchPath(mFinalPath.parent_path() / ".playback_part_", "copy", ".tmp");
+        bool const copied = part && copyToReservedPart(mScratchPath, *part);
+        lock.lock();
+        bool renamed{};
+        if (state == FrameWriterState::Finishing) {
+            if (!copied) {
+                setFailureLocked(ExportError::WriteFailed, "Unable to stage the encoded video file");
+            } else {
+                fs::create_hard_link(*part, mFinalPath, ec);
+                if (ec && ec != std::errc::file_exists) {
+                    auto const type = fs::symlink_status(mFinalPath, ec).type();
+                    if (type == fs::file_type::not_found) {
+                        fs::rename(*part, mFinalPath, ec);
+                        renamed = !ec;
+                    } else if (!ec) {
+                        ec = std::make_error_code(std::errc::file_exists);
+                    }
+                }
+                if (!ec) {
+                    state = FrameWriterState::Completed;
+                } else if (ec == std::errc::file_exists) {
+                    setFailureLocked(ExportError::OutputExists, "The video export output already exists");
+                } else {
+                    setFailureLocked(ExportError::WriteFailed, "Unable to commit the encoded video file");
+                }
+            }
+        }
+        lock.unlock();
+        if (part && !renamed) fs::remove(*part, ec);
     }
 
     // Downsampling a supersampled frame costs more than the encode write, so it runs ahead of the encoder.
@@ -291,58 +365,34 @@ struct FfmpegVideoWriter::Impl {
             }
         }
 
-        bool        cancelled{};
-        ExportError failureError{ExportError::None};
+        bool finishing{};
         {
             std::scoped_lock lock(mutex);
-            cancelled    = state == FrameWriterState::Cancelling;
-            failureError = error;
+            finishing = state == FrameWriterState::Finishing;
         }
 
-        bool const hadFrames = session.isOpen();
-        bool       completed = false;
-        if (!cancelled && failureError == ExportError::None && hadFrames) {
+        if (finishing && session.isOpen()) {
             std::string finishError;
             if (!session.finish(finishError)) {
                 std::scoped_lock lock(mutex);
-                if (state == FrameWriterState::Cancelling) {
-                    cancelled = true;
-                } else {
-                    error        = ExportError::WriteFailed;
-                    message      = finishError.empty() ? "FFmpeg failed to finalize the video" : std::move(finishError);
-                    failureError = error;
+                if (state != FrameWriterState::Cancelling) {
+                    setFailureLocked(
+                        ExportError::WriteFailed,
+                        finishError.empty() ? "FFmpeg failed to finalize the video" : std::move(finishError)
+                    );
                 }
             } else {
-                std::unique_lock lock(mutex);
-                if (state != FrameWriterState::Cancelling) {
-                    // A fallback copy can be large. Keep status and cancellation responsive during publication.
-                    lock.unlock();
-                    auto const result = detail::publishWriterFile(mScratchPath, mFinalPath, mOwnsFinalOutput);
-                    lock.lock();
-                    if (result == ExportError::None && state != FrameWriterState::Cancelling) {
-                        mOwnsFinalOutput = false;
-                        completed        = true;
-                    } else if (state != FrameWriterState::Cancelling) {
-                        error        = result;
-                        message      = result == ExportError::OutputExists ? "The video export output already exists"
-                                                                           : "Unable to commit the encoded video file";
-                        failureError = error;
-                    }
-                }
+                publishVideo();
             }
         } else {
             session.abort();
         }
-        cleanupFiles();
+        cleanupScratch();
 
         {
             std::scoped_lock lock(mutex);
-            if (completed) {
-                state = FrameWriterState::Completed;
-            } else if (failureError != ExportError::None || error != ExportError::None) {
-                state = FrameWriterState::Faulted;
-            } else {
-                state = FrameWriterState::Cancelled;
+            if (state != FrameWriterState::Completed) {
+                state = error == ExportError::None ? FrameWriterState::Cancelled : FrameWriterState::Faulted;
             }
             auto const samples = std::max<uint64_t>(1, depthSamples);
             ports::logDebug(
@@ -424,7 +474,7 @@ bool FfmpegVideoWriter::open(CompiledExportPlan const& plan) {
         mImpl->state   = FrameWriterState::Faulted;
         return false;
     }
-    if (std::filesystem::exists(mImpl->mFinalPath, ec) || ec) {
+    if (std::filesystem::symlink_status(mImpl->mFinalPath, ec).type() != std::filesystem::file_type::not_found) {
         std::scoped_lock lock(mImpl->mutex);
         mImpl->error   = ec ? ExportError::InvalidOutputPath : ExportError::OutputExists;
         mImpl->message = ec ? "Unable to inspect the video output path" : "The video export output already exists";

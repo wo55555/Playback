@@ -28,6 +28,22 @@ struct DecodedAudioAsset {
 
 [[nodiscard]] std::shared_ptr<DecodedAudioAsset const> loadAudioFileSync(std::string const& utf8Path);
 
+class ExternalAudioCache {
+public:
+    ExternalAudioCache();
+    ~ExternalAudioCache();
+
+    static ExternalAudioCache&                             instance();
+    void                                                   startup();
+    void                                                   shutdown();
+    void                                                   clear();
+    [[nodiscard]] std::shared_ptr<DecodedAudioAsset const> getOrRequest(std::string const& utf8Path);
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> mImpl;
+};
+
 [[nodiscard]] std::shared_ptr<DecodedAudioAsset const> getOrRequestAudioAsset(std::string const& utf8Path);
 
 void clearAudioCache();

@@ -18,7 +18,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <semaphore>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -273,6 +275,27 @@ TEST(FrameWorkerPoolTest, ExecutesConcurrentJobsAndDrainsCleanly) {
 
     EXPECT_EQ(completedJobs.load(std::memory_order_acquire), 16u);
     EXPECT_EQ(completedRows.load(std::memory_order_acquire), 16u * 64u);
+}
+
+TEST(FrameWorkerPoolTest, RepeatedShutdownAllowsLazyWorkerRestart) {
+    FrameWorkerPool pool(2);
+    auto const      caller = std::this_thread::get_id();
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        std::atomic<uint32_t>      rows{};
+        std::counting_semaphore<2> workerRan(0);
+        // Give the second chunk to a worker even if the caller wins the first one.
+        pool.runRows(64, [&](uint32_t begin, uint32_t end) {
+            if (std::this_thread::get_id() != caller) {
+                workerRan.release();
+            } else if (begin == 0) {
+                EXPECT_TRUE(workerRan.try_acquire_for(std::chrono::seconds(2)));
+            }
+            rows.fetch_add(end - begin);
+        });
+        EXPECT_EQ(rows.load(), 64u);
+        pool.shutdown();
+        pool.shutdown();
+    }
 }
 
 TEST(ExportPlanCompilerTest, CompilesPngAndVideoPlansWithCapabilityProbes) {

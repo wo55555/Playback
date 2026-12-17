@@ -146,18 +146,20 @@ ZipPackResult zipPackDirectory(
 
         auto* sourceBuffer = zip_source_buffer(archive, buffer, size, 1);
         if (!sourceBuffer) {
+            std::string const err = zip_strerror(archive);
             std::free(buffer);
             zip_discard(archive);
             discardPart();
-            ports::logWarn("Unable to create zip source for {}: {}", entryName, zip_strerror(archive));
+            ports::logWarn("Unable to create zip source for {}: {}", entryName, err);
             return result;
         }
         auto index = zip_file_add(archive, entryName.c_str(), sourceBuffer, ZIP_FL_ENC_UTF_8);
         if (index < 0) {
+            std::string const err = zip_strerror(archive);
             zip_source_free(sourceBuffer);
             zip_discard(archive);
             discardPart();
-            ports::logWarn("Unable to add {} to {}: {}", entryName, toUtf8(part), zip_strerror(archive));
+            ports::logWarn("Unable to add {} to {}: {}", entryName, toUtf8(part), err);
             return result;
         }
         if (zip_set_file_compression(archive, static_cast<zip_uint64_t>(index), ZIP_CM_STORE, 0) != 0) {

@@ -1,11 +1,14 @@
 #include "playback/audio/AvAudioDecoder.h"
 #include "playback/audio/ExternalAudioCache.h"
+#include "playback/audio/ExternalAudioPreview.h"
 #include "playback/audio/WavDecode.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/media/AvRaii.h"
 #include "playback/media/AvSupport.h"
 #include "playback/ports/AudioFileDecoder.h"
+#include "playback/ports/PcmAudioOutput.h"
 #include "playback/ports/ScopedPortRegistration.h"
+#include "playback/state/editing/models/EditorStateExt.h"
 
 extern "C" {
 #include <libavutil/channel_layout.h>
@@ -21,6 +24,7 @@ extern "C" {
 #include <numbers>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include "testing/test_framework.h"
@@ -247,6 +251,106 @@ void verifyEncodedAndDecoded(
     EXPECT_GE(asset->frameCount(), minFrames);
     EXPECT_LE(asset->frameCount(), maxFrames);
     EXPECT_GT(computeRms(asset->pcmInterleaved), 0.1);
+}
+
+TEST(ExternalAudioCacheTest, RepeatedShutdownClearsAssetsAndAllowsFreshDecodeAfterStartup) {
+    ScopedTempDir const dir("audio_cache_restart");
+    auto const          file = dir.path / "tone.mka";
+    writeSineAudioFile(file, AV_CODEC_ID_FLAC, 44100, 1, 0.25, "matroska");
+    auto const                                                    path = core::util::pathToUtf8(file);
+    AvAudioFileDecoder                                            decoder;
+    ports::ScopedPortRegistration<ports::IAudioFileDecoder> const guard(
+        &decoder,
+        &ports::tryAudioFileDecoder,
+        &ports::setAudioFileDecoder
+    );
+    ExternalAudioCache cache;
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        cache.startup();
+        auto asset = cache.getOrRequest(path);
+        ASSERT_TRUE(asset && asset->state == AudioLoadState::Pending);
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (asset->state == AudioLoadState::Pending && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            asset = cache.getOrRequest(path);
+            ASSERT_NE(asset, nullptr);
+        }
+        ASSERT_EQ(asset->state, AudioLoadState::Ready);
+        EXPECT_GT(asset->frameCount(), 0u);
+        cache.shutdown();
+        cache.shutdown();
+        auto const rejected = cache.getOrRequest(path);
+        ASSERT_TRUE(rejected && rejected->state == AudioLoadState::Failed);
+        EXPECT_EQ(asset->state, AudioLoadState::Ready);
+    }
+}
+
+TEST(ExternalAudioCacheTest, RejectsNonRegularInputBeforeDecode) {
+    ScopedTempDir const dir("audio_non_regular");
+    auto const          asset = loadAudioFileSync(core::util::pathToUtf8(dir.path));
+    ASSERT_TRUE(asset && asset->state == AudioLoadState::Failed);
+    EXPECT_NE(asset->errorMessage.find("regular file"), std::string::npos);
+    EXPECT_TRUE(asset->pcmInterleaved.empty());
+}
+
+#if defined(__linux__)
+TEST(ExternalAudioCacheTest, RejectsOversizedSparseFileBeforeDecode) {
+    ScopedTempDir const dir("audio_oversize");
+    auto const          file = dir.path / "large.wav";
+    std::ofstream(file, std::ios::binary).close();
+    // Extending an empty file on Linux leaves a hole instead of writing 512 MiB.
+    std::filesystem::resize_file(file, 512ULL * 1024 * 1024 + 1);
+    auto const asset = loadAudioFileSync(core::util::pathToUtf8(file));
+    ASSERT_TRUE(asset && asset->state == AudioLoadState::Failed);
+    EXPECT_NE(asset->errorMessage.find("512 MiB"), std::string::npos);
+    EXPECT_TRUE(asset->pcmInterleaved.empty());
+}
+#endif
+
+TEST(ExternalAudioPreviewTest, RepeatedShutdownClosesOnceAndStartupReopensDevice) {
+    struct Output final : ports::IPcmAudioOutput {
+        bool opened{};
+        int  closes{};
+        bool isOpen() const noexcept override { return opened; }
+        bool open(ports::PcmAudioSpec const&) override {
+            opened = true;
+            return true;
+        }
+        void close() override {
+            ++closes;
+            opened = false;
+        }
+        void        reset() override {}
+        void        reclaimCompleted() override {}
+        std::size_t inFlightCount() const noexcept override { return 0; }
+        std::size_t availableSlotCount() const noexcept override { return 0; }
+        bool        submitBuffer(int16_t const*, std::size_t) override { return false; }
+    } output;
+    ports::ScopedPortRegistration<ports::IPcmAudioOutput> const guard(
+        &output,
+        &ports::tryPcmAudioOutput,
+        &ports::setPcmAudioOutput
+    );
+    state::editing::model::EditorStateExt project;
+    project.totalTicks = 200;
+    auto& track        = project.audioTracks.emplace_back();
+    track.enabled      = true;
+    track.volume       = 1.0f;
+    auto& clip         = track.clips.emplace_back();
+    clip.filePath      = "preview.wav";
+    clip.volume        = 1.0f;
+    ExternalAudioPreview preview;
+    auto const           update = [&] { preview.update(project, 0.0L, true, false, false, 1.0f, false); };
+    for (int cycle = 1; cycle <= 2; ++cycle) {
+        preview.startup();
+        update();
+        ASSERT_TRUE(output.isOpen());
+        preview.shutdown();
+        preview.shutdown();
+        update();
+        EXPECT_FALSE(output.isOpen());
+        EXPECT_EQ(output.closes, cycle);
+    }
 }
 
 TEST(AvAudioDecoderTest, DecodesFlac44100MonoTo48kStereo) {

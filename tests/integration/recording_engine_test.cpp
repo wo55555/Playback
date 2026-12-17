@@ -409,6 +409,32 @@ TEST(RecordingEngineTest, WriterFailurePreservesCommittedStagingButDiscardDelete
     EXPECT_GT(std::filesystem::file_size(staging / "chunk_0.bin"), 0u);
 }
 
+TEST(RecordingEngineTest, DestructionAfterFailedCacheFlushPreservesCommittedStaging) {
+    ScopedTempDir          temp("recording_cache_flush_failure");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    FakeRecordingBackend   backend;
+    {
+        RecordingEngine engine(backend, temp.child("replays"));
+        std::string     err;
+        ASSERT_TRUE(engine.startRecording(&err)) << err;
+        // The worker flushes the final cache shard after committing the chunk and metadata.
+        auto const blocked = backend.lastStagingDir / "level_chunk_caches" / "0.bin";
+        ASSERT_TRUE(std::filesystem::create_directories(blocked));
+        engine.onGameTick(1, 0);
+        ASSERT_FALSE(engine.finishToPending(&err)); // Joins the worker before inspecting staging.
+        EXPECT_NE(err.find("Failed to open chunk cache file"), std::string::npos) << err;
+        EXPECT_FALSE(engine.hasPendingRecording());
+    }
+
+    auto const& staging = backend.lastStagingDir;
+    auto const  meta    = ReplayArchiveExporter::tryReadMeta(staging / "metadata.json");
+    ASSERT_TRUE(meta.has_value());
+    EXPECT_TRUE(meta->chunks.contains("chunk_0.bin"));
+    ASSERT_TRUE(std::filesystem::is_regular_file(staging / "chunk_0.bin"));
+    EXPECT_GT(std::filesystem::file_size(staging / "chunk_0.bin"), 0u);
+}
+
 TEST(RecordingEngineTest, ExportReplayRejectsMissingChunkAndMissingCachePreservingStaging) {
     ScopedTempDir          temp("recording_missing_entries");
     FakePlatformHost       host(temp.path());

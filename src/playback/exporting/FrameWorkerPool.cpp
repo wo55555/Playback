@@ -16,15 +16,13 @@ uint32_t resolveWorkerCount() {
 
 } // namespace
 
-FrameWorkerPool::FrameWorkerPool(uint32_t workers) {
-    if (workers <= 1) return;
-    mThreads.reserve(workers - 1);
-    for (uint32_t worker = 1; worker < workers; ++worker) {
-        mThreads.emplace_back([this] { workerLoop(); });
-    }
-}
+FrameWorkerPool::FrameWorkerPool(uint32_t workers) : mWorkerCount(std::max(1u, workers)) {}
 
-FrameWorkerPool::~FrameWorkerPool() {
+FrameWorkerPool::~FrameWorkerPool() { shutdown(); }
+
+void FrameWorkerPool::shutdown() {
+    std::scoped_lock runLock(mRunMutex);
+    if (mThreads.empty()) return;
     {
         std::scoped_lock lock(mMutex);
         mStopping = true;
@@ -33,6 +31,8 @@ FrameWorkerPool::~FrameWorkerPool() {
     for (auto& thread : mThreads) {
         if (thread.joinable()) thread.join();
     }
+    mThreads.clear();
+    mStopping = false;
 }
 
 void FrameWorkerPool::workerLoop() {
@@ -71,7 +71,7 @@ void FrameWorkerPool::workerLoop() {
 
 void FrameWorkerPool::runRows(uint32_t rows, std::function<void(uint32_t, uint32_t)> const& body) {
     if (rows == 0) return;
-    if (mThreads.empty()) {
+    if (workerCount() == 1) {
         body(0, rows);
         return;
     }
@@ -87,6 +87,13 @@ void FrameWorkerPool::runRows(uint32_t rows, std::function<void(uint32_t, uint32
     if (!runLock.owns_lock()) {
         body(0, rows);
         return;
+    }
+
+    if (mThreads.empty()) {
+        mThreads.reserve(workerCount() - 1);
+        for (uint32_t worker = 1; worker < workerCount(); ++worker) {
+            mThreads.emplace_back([this] { workerLoop(); });
+        }
     }
 
     {
@@ -119,8 +126,11 @@ void FrameWorkerPool::runRows(uint32_t rows, std::function<void(uint32_t, uint32
 }
 
 FrameWorkerPool& frameWorkerPool() {
-    static FrameWorkerPool pool(resolveWorkerCount());
-    return pool;
+    // DLL detach runs under the loader lock, where joining workers can deadlock.
+    static auto* const pool = new FrameWorkerPool(resolveWorkerCount());
+    return *pool;
 }
+
+void shutdownSharedFrameWorkerPool() { frameWorkerPool().shutdown(); }
 
 } // namespace playback::exporting

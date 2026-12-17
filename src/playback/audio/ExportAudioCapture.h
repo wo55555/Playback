@@ -12,7 +12,9 @@ namespace playback::audio::exportcap {
 // Wire the policy callbacks into the audio hooks. Call only after hooks::install() succeeded. Safe to call when FMOD
 // symbols are missing (returns false and the whole audio path stays inert).
 bool install();
-void uninstall();
+// Keep the hooks installed while cleanup is pending; retry uninstall before unloading the module.
+[[nodiscard]] bool uninstall() noexcept;
+[[nodiscard]] bool hasRetainedState() noexcept;
 [[nodiscard]] bool isAvailable() noexcept;
 
 // Arm the session at export start (before the timeline seek). Gates the game mixer and switches the FMOD output

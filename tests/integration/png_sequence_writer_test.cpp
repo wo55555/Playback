@@ -148,7 +148,16 @@ bool writeFirstFrame(PngSequenceWriter& writer, std::filesystem::path const& out
         if (std::chrono::steady_clock::now() >= deadline) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return hasPngSignature(output / "frame_000000.png");
+    EXPECT_FALSE(std::filesystem::exists(output / "frame_000000.png"));
+    return true;
+}
+
+void expectOnlyEntry(std::filesystem::path const& expected) {
+    auto it = std::filesystem::directory_iterator(expected.parent_path());
+    ASSERT_NE(it, std::filesystem::directory_iterator{});
+    EXPECT_EQ(it->path(), expected);
+    ++it;
+    EXPECT_EQ(it, std::filesystem::directory_iterator{});
 }
 
 TEST(PngSequenceWriterTest, CancelPreservesUnrelatedFileInNewDirectory) {
@@ -158,14 +167,16 @@ TEST(PngSequenceWriterTest, CancelPreservesUnrelatedFileInNewDirectory) {
     PngSequenceWriter         writer(4);
     ASSERT_TRUE(writer.open(makePngPlan(output)));
     ASSERT_TRUE(writeFirstFrame(writer, output));
+    ASSERT_FALSE(std::filesystem::exists(output));
+    ASSERT_TRUE(std::filesystem::create_directory(output));
     auto const note = output / "notes.txt";
     std::ofstream(note, std::ios::binary) << 'x';
 
     writer.requestCancel();
     writer.wait();
     EXPECT_EQ(writer.status().state, FrameWriterState::Cancelled);
-    EXPECT_FALSE(std::filesystem::exists(output / "frame_000000.png"));
-    EXPECT_TRUE(std::filesystem::is_directory(output));
+    expectOnlyEntry(output);
+    expectOnlyEntry(note);
     EXPECT_TRUE(readAllBytes(note) == std::vector<uint8_t>{'x'});
 }
 
@@ -185,13 +196,16 @@ TEST(PngSequenceWriterTest, CancelPreservesUnsubmittedFramesInExistingDirectory)
     ASSERT_TRUE(std::filesystem::create_directory(output));
     ASSERT_TRUE(writer.open(makePngPlan(output)));
     ASSERT_TRUE(writeFirstFrame(writer, output));
+    ASSERT_TRUE(std::filesystem::is_empty(output));
     auto const next = output / existing.filename();
     std::filesystem::rename(existing, next);
+    ASSERT_TRUE(std::filesystem::remove(occupied));
 
     writer.requestCancel();
     writer.wait();
     EXPECT_EQ(writer.status().state, FrameWriterState::Cancelled);
-    EXPECT_FALSE(std::filesystem::exists(output / "frame_000000.png"));
+    expectOnlyEntry(output);
+    expectOnlyEntry(next);
     EXPECT_TRUE(readAllBytes(next) == std::vector<uint8_t>{'y'});
 }
 
@@ -211,24 +225,38 @@ TEST(PngSequenceWriterTest, CancelPreservesExternallyReplacedFrameAndRemovesOwne
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
-    auto const replaced = output / "frame_000001.png";
-    auto const owned    = output / "frame_000002.png";
-    ASSERT_TRUE(hasPngSignature(replaced));
-    ASSERT_TRUE(hasPngSignature(owned));
-    auto const                 staged = temp.child("replacement.png");
+    ASSERT_FALSE(std::filesystem::exists(output));
+    ASSERT_TRUE(std::filesystem::create_directory(output));
+    auto const                 replaced = output / "frame_000001.png";
     std::vector<uint8_t> const replacement{'n', 0, 'w', 0xff};
-    std::ofstream(staged, std::ios::binary)
+    std::ofstream(replaced, std::ios::binary)
         .write(reinterpret_cast<char const*>(replacement.data()), static_cast<std::streamsize>(replacement.size()));
-    std::filesystem::rename(staged, replaced);
     ASSERT_TRUE(readAllBytes(replaced) == replacement);
 
     writer.requestCancel();
     writer.wait();
     EXPECT_EQ(writer.status().state, FrameWriterState::Cancelled);
-    EXPECT_TRUE(std::filesystem::is_directory(output));
+    expectOnlyEntry(output);
+    expectOnlyEntry(replaced);
     EXPECT_TRUE(readAllBytes(replaced) == replacement);
-    EXPECT_FALSE(std::filesystem::exists(owned));
-    EXPECT_FALSE(std::filesystem::exists(output / "frame_000000.png"));
+}
+
+TEST(PngSequenceWriterTest, CancelPreservesFileReplacingOutputDirectory) {
+    ScopedStbImageCodec const codec;
+    ScopedTempDir const       temp("png_cancel_output_file");
+    auto const                output = temp.child("frames");
+    PngSequenceWriter         writer(4);
+    ASSERT_TRUE(std::filesystem::create_directory(output));
+    ASSERT_TRUE(writer.open(makePngPlan(output)));
+    ASSERT_TRUE(writeFirstFrame(writer, output));
+    ASSERT_TRUE(std::filesystem::remove(output));
+    std::ofstream(output, std::ios::binary) << 'z';
+
+    writer.requestCancel();
+    writer.wait();
+    EXPECT_EQ(writer.status().state, FrameWriterState::Cancelled);
+    expectOnlyEntry(output);
+    EXPECT_TRUE(readAllBytes(output) == std::vector<uint8_t>{'z'});
 }
 
 TEST(PngSequenceWriterTest, CancelRemovesEmptyNewDirectory) {
@@ -237,11 +265,30 @@ TEST(PngSequenceWriterTest, CancelRemovesEmptyNewDirectory) {
     auto const                output = temp.child("frames");
     PngSequenceWriter         writer(4);
     ASSERT_TRUE(writer.open(makePngPlan(output)));
-    ASSERT_TRUE(std::filesystem::is_directory(output));
+    ASSERT_FALSE(std::filesystem::exists(output));
     writer.requestCancel();
     writer.wait();
     EXPECT_EQ(writer.status().state, FrameWriterState::Cancelled);
-    EXPECT_FALSE(std::filesystem::exists(output));
+    EXPECT_TRUE(std::filesystem::is_empty(temp.path()));
+}
+
+TEST(PngSequenceWriterTest, FinishPreservesLateOutputFileAndCleansStaging) {
+    ScopedStbImageCodec const codec;
+    ScopedTempDir const       temp("png_finish_output_file");
+    auto const                output = temp.child("frames");
+    PngSequenceWriter         writer(4);
+    ASSERT_TRUE(writer.open(makePngPlan(output)));
+    ASSERT_TRUE(writeFirstFrame(writer, output));
+    ASSERT_FALSE(std::filesystem::exists(output));
+    std::ofstream(output, std::ios::binary) << 'x';
+
+    ASSERT_TRUE(writer.requestFinish());
+    writer.wait();
+    auto const done = writer.status();
+    EXPECT_EQ(done.state, FrameWriterState::Faulted);
+    EXPECT_TRUE(done.error == ExportError::OutputExists || done.error == ExportError::WriteFailed);
+    expectOnlyEntry(output);
+    EXPECT_TRUE(readAllBytes(output) == std::vector<uint8_t>{'x'});
 }
 
 TEST(PngSequenceWriterTest, FinishFlushesQueuedFrames) {
@@ -528,11 +575,40 @@ void pumpDriverToCompletion(ExportDriverHarness& harness, uint32_t width, uint32
     }
 }
 
+class PngWriterWithSidecars final : public IFrameWriter {
+public:
+    bool open(CompiledExportPlan const& plan) override {
+        mOutput = plan.outputPath;
+        return mWriter.open(plan);
+    }
+    FrameWriterSubmitResult trySubmit(visuals::CapturedFrame& frame) override { return mWriter.trySubmit(frame); }
+    bool                    requestFinish() override { return mWriter.requestFinish(); }
+    void                    requestCancel() override { mWriter.requestCancel(); }
+    void                    wait() override { mWriter.wait(); }
+
+    FrameWriterStatus status() const override {
+        auto const result = mWriter.status();
+        // Install the extra files after publication but before the driver measures the sequence.
+        if (result.state == FrameWriterState::Completed && !mAddedSidecars) {
+            writeTextFile(mOutput / "sidecar.wav", std::string(123, 'W'));
+            writeTextFile(mOutput / "frame_000000.png.part", std::string(45, 'P'));
+            writeTextFile(mOutput / "nested" / "ignored.png", std::string(77, 'N'));
+            mAddedSidecars = true;
+        }
+        return result;
+    }
+
+private:
+    PngSequenceWriter     mWriter{4};
+    std::filesystem::path mOutput;
+    mutable bool          mAddedSidecars{};
+};
+
 TEST(PngSequenceWriterTest, DriverRecordsSummedPngSequenceBytesOnly) {
     ScopedStbImageCodec const codec;
     ScopedTempDir const       temp("png_sequence_driver_size");
     ExportDriverHarness       harness([](ExportFormat) -> std::unique_ptr<IFrameWriter> {
-        return std::make_unique<PngSequenceWriter>(4);
+        return std::make_unique<PngWriterWithSidecars>();
     });
 
     ExportSettings settings;
@@ -554,18 +630,16 @@ TEST(PngSequenceWriterTest, DriverRecordsSummedPngSequenceBytesOnly) {
     ASSERT_TRUE(harness.driver->start(settings, makeSingleClipProject(20)));
     auto const plan = harness.coordinator.plan();
     ASSERT_TRUE(plan.has_value());
-    ASSERT_TRUE(std::filesystem::is_directory(plan->outputPath));
-
-    // Drop non-PNG files and a nested subdirectory with a PNG to verify only top-level .png files are summed.
-    writeTextFile(plan->outputPath / "sidecar.wav", std::string(123, 'W'));
-    writeTextFile(plan->outputPath / "frame_000000.png.part", std::string(45, 'P'));
-    writeTextFile(plan->outputPath / "nested" / "ignored.png", std::string(77, 'N'));
+    ASSERT_FALSE(std::filesystem::exists(plan->outputPath));
 
     pumpDriverToCompletion(harness, settings.resolutionX, settings.resolutionY);
 
     EXPECT_FALSE(harness.driver->isActive());
     EXPECT_EQ(harness.coordinator.status().state, ExportState::Completed);
     ASSERT_GT(plan->frameCount, 1u);
+    EXPECT_EQ(std::filesystem::file_size(plan->outputPath / "sidecar.wav"), 123u);
+    EXPECT_EQ(std::filesystem::file_size(plan->outputPath / "frame_000000.png.part"), 45u);
+    EXPECT_EQ(std::filesystem::file_size(plan->outputPath / "nested" / "ignored.png"), 77u);
 
     uint64_t expectedPngBytes = 0;
     for (uint64_t index = 0; index < plan->frameCount; ++index) {

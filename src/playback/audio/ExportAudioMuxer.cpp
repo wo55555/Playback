@@ -230,11 +230,27 @@ pickAudioSampleFormat(AVCodecContext const* encCtx, AVCodec const* encoder, expo
     return drainAudioPackets(encCtx, outCtx, outAudioStream, outPkt, wroteAudio);
 }
 
-} // namespace
+struct VideoStamp {
+    std::uintmax_t                  size;
+    std::filesystem::file_time_type modified;
 
-bool muxAudioIntoVideo(
+    bool operator==(VideoStamp const&) const = default;
+};
+
+std::optional<VideoStamp> videoStamp(std::filesystem::path const& path) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, ec))) return std::nullopt;
+    auto const size = std::filesystem::file_size(path, ec);
+    if (ec || !size) return std::nullopt;
+    auto const modified = std::filesystem::last_write_time(path, ec);
+    if (ec) return std::nullopt;
+    return VideoStamp{size, modified};
+}
+
+bool mux(
     std::filesystem::path const& videoPath,
     std::filesystem::path const& sidecarWav,
+    std::filesystem::path const* newOutput,
     exporting::ExportContainer   container,
     exporting::AudioCodec        codec,
     uint32_t                     bitrateKbps
@@ -245,7 +261,8 @@ bool muxAudioIntoVideo(
     std::error_code ec;
     auto const      videoPathUtf8  = core::util::pathToUtf8(videoPath);
     auto const      sidecarWavUtf8 = core::util::pathToUtf8(sidecarWav);
-    if (!std::filesystem::is_regular_file(videoPath, ec) || !std::filesystem::is_regular_file(sidecarWav, ec)) {
+    auto const      original       = videoStamp(videoPath);
+    if (!original || !std::filesystem::is_regular_file(std::filesystem::symlink_status(sidecarWav, ec))) {
         ports::logWarn("Export audio mux: video or sidecar missing (video={}, wav={})", videoPathUtf8, sidecarWavUtf8);
         return false;
     }
@@ -260,7 +277,9 @@ bool muxAudioIntoVideo(
     }
 
     std::string error;
-    auto const  muxed = exporting::reserveUniqueScratchPath(videoPath, "mux", videoPath.extension().string(), &error);
+    auto const& target = newOutput ? *newOutput : videoPath;
+    auto const  muxed =
+        exporting::reserveUniqueScratchPath(target, "mux", core::util::pathToUtf8(target.extension()), &error);
     if (!muxed) {
         ports::logWarn("Export audio mux: {} (video={})", error, videoPathUtf8);
         return false;
@@ -750,15 +769,65 @@ bool muxAudioIntoVideo(
     // Release all format/file handles before replacing videoPath (required on Windows).
     closeAll();
 
-    ec.clear();
+    if (!videoStamp(*muxed)) return false;
+    if (newOutput) {
+        if (!publishNewOutput(*muxed, target, ec)) {
+            ports::logWarn("Export audio mux: unable to publish {} ({})", core::util::pathToUtf8(target), ec.message());
+            return false;
+        }
+        return true; // ScratchCleanup unlinks only the private name.
+    }
+    if (videoStamp(videoPath) != original) {
+        ports::logWarn("Export audio mux: video changed during mux, refusing to replace {}", videoPathUtf8);
+        return false;
+    }
     std::filesystem::rename(*muxed, videoPath, ec);
     if (ec) {
-        ports::logWarn("Export audio mux: unable to replace {} ({}); keeping both files", videoPathUtf8, ec.message());
+        ports::logWarn("Export audio mux: unable to replace {} ({})", videoPathUtf8, ec.message());
         return false;
     }
     scratch.published = true;
     ports::logInfo("Export audio muxed into {}", videoPathUtf8);
     return true;
+}
+
+} // namespace
+
+bool publishNewOutput(std::filesystem::path const& source, std::filesystem::path const& output, std::error_code& ec) {
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(source, ec))) {
+        if (!ec) ec = std::make_error_code(std::errc::invalid_argument);
+        return false;
+    }
+    std::filesystem::create_hard_link(source, output, ec);
+    if (!ec) return true;
+    if (ec == std::errc::file_exists) return false;
+    // A dangling symlink is also an occupied name. Never fall back to a replacing rename.
+    if (std::filesystem::symlink_status(output, ec).type() != std::filesystem::file_type::not_found) {
+        if (!ec) ec = std::make_error_code(std::errc::file_exists);
+        return false;
+    }
+    return std::filesystem::copy_file(source, output, std::filesystem::copy_options::none, ec);
+}
+
+bool muxToNewOutput(
+    std::filesystem::path const& videoPath,
+    std::filesystem::path const& sidecarWav,
+    std::filesystem::path const& outputPath,
+    exporting::ExportContainer   container,
+    exporting::AudioCodec        codec,
+    uint32_t                     bitrateKbps
+) {
+    return mux(videoPath, sidecarWav, &outputPath, container, codec, bitrateKbps);
+}
+
+bool muxAudioIntoVideo(
+    std::filesystem::path const& videoPath,
+    std::filesystem::path const& sidecarWav,
+    exporting::ExportContainer   container,
+    exporting::AudioCodec        codec,
+    uint32_t                     bitrateKbps
+) {
+    return mux(videoPath, sidecarWav, nullptr, container, codec, bitrateKbps);
 }
 
 } // namespace playback::audio::exportmux

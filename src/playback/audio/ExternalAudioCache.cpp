@@ -6,13 +6,11 @@
 #include "playback/ports/AudioFileDecoder.h"
 
 #include <algorithm>
-#include <array>
 #include <condition_variable>
 #include <cstddef>
-#include <cstring>
 #include <deque>
+#include <exception>
 #include <fstream>
-#include <limits>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -24,6 +22,8 @@
 namespace playback::audio::external {
 
 namespace {
+
+constexpr uint64_t kMaxExternalAudioFileBytes = 512ULL * 1024ULL * 1024ULL;
 
 bool isValidNonEmptyUtf8(std::string_view utf8) noexcept {
     if (utf8.empty()) return false;
@@ -78,24 +78,29 @@ std::shared_ptr<DecodedAudioAsset> makeFailedAsset(std::string const& utf8Path, 
 
 // File IO stays here. Container parse, PCM decode, resample, and peak envelope live in WavDecode.
 WavDecodeOutcome tryDecodeWav(std::filesystem::path const& filePath, DecodedAudioAsset& asset) {
-    std::ifstream file(filePath, std::ios::binary | std::ios::ate);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(filePath, ec)) {
+        return {WavDecodeStatus::Failed, "Audio file does not exist or is not a regular file"};
+    }
+    auto const fileSize = std::filesystem::file_size(filePath, ec);
+    if (ec) {
+        return {WavDecodeStatus::Failed, "Unable to query audio file size"};
+    }
+    if (fileSize > kMaxExternalAudioFileBytes) {
+        return {WavDecodeStatus::Failed, "Audio file exceeds the 512 MiB size limit"};
+    }
+
+    std::ifstream file(filePath, std::ios::binary);
     if (!file.is_open()) {
         return {WavDecodeStatus::Failed, "Unable to open audio file"};
     }
-
-    std::streamoff const endPos = file.tellg();
-    if (endPos < 0) {
-        return {WavDecodeStatus::Failed, "Unable to query audio file size"};
-    }
-    auto const fileSize = static_cast<uint64_t>(endPos);
-    if (fileSize > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-        return {WavDecodeStatus::Failed, "Unable to query audio file size"};
-    }
-
-    file.seekg(0, std::ios::beg);
+    // Read only the checked snapshot size, even if the file grows during the read.
     std::vector<std::byte> bytes(static_cast<size_t>(fileSize));
     if (fileSize > 0 && !file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
-        return {WavDecodeStatus::Failed, "Failed to read file header"};
+        return {WavDecodeStatus::Failed, "Failed to read audio file"};
+    }
+    if (file.peek() != std::ifstream::traits_type::eof()) {
+        return {WavDecodeStatus::Failed, "Audio file grew while reading"};
     }
     return decodeWavBytes(bytes, asset);
 }
@@ -144,15 +149,15 @@ CacheKey buildCacheKey(std::string const& utf8Path) {
 }
 
 struct DecodeTask {
-    CacheKey    key;
-    std::string utf8Path;
-    uint64_t    generation{0};
+    CacheKey                           key;
+    std::shared_ptr<DecodedAudioAsset> failure;
+    uint64_t                           generation{0};
 };
 
-class AudioCacheManager {
-public:
-    ~AudioCacheManager() { shutdown(); }
+} // namespace
 
+class ExternalAudioCache::Impl {
+public:
     void startup() {
         std::unique_lock lock(mMutex);
         mShutdownCv.wait(lock, [this] { return !mShuttingDown; });
@@ -182,13 +187,20 @@ public:
         auto pending      = std::make_shared<DecodedAudioAsset>();
         pending->state    = AudioLoadState::Pending;
         pending->filePath = utf8Path;
-        mCache.emplace(key, pending);
+        // Reserve a failure result before dispatch: even bad_alloc must be publishable.
+        auto failure = makeFailedAsset(utf8Path, "Unexpected audio decode failure");
 
         if (!mWorker.joinable()) {
-            mWorker = std::thread(&AudioCacheManager::workerLoop, this);
+            mWorker = std::thread(&Impl::workerLoop, this);
         }
 
-        mQueue.push_back(DecodeTask{key, utf8Path, mGeneration});
+        mQueue.push_back(DecodeTask{key, std::move(failure), mGeneration});
+        try {
+            mCache.emplace(key, pending);
+        } catch (...) {
+            mQueue.pop_back();
+            throw;
+        }
         mCv.notify_one();
         return pending;
     }
@@ -228,16 +240,29 @@ public:
 private:
     void workerLoop() {
         for (;;) {
-            DecodeTask task;
-            {
+            DecodeTask                               task;
+            std::shared_ptr<DecodedAudioAsset const> decoded;
+            try {
                 std::unique_lock lock(mMutex);
                 mCv.wait(lock, [this]() { return mStopRequested || !mQueue.empty(); });
                 if (mStopRequested) return;
                 task = std::move(mQueue.front());
                 mQueue.pop_front();
-            }
+                lock.unlock();
 
-            auto decoded = loadAudioFileSync(task.utf8Path);
+                decoded = loadAudioFileSync(task.failure->filePath);
+            } catch (std::exception const& e) {
+                if (!task.failure) return;
+                try {
+                    task.failure->errorMessage = e.what();
+                } catch (...) {
+                    // Keep the preallocated message if reporting the error also fails.
+                }
+                decoded = std::move(task.failure);
+            } catch (...) {
+                if (!task.failure) return;
+                decoded = std::move(task.failure);
+            }
 
             std::lock_guard lock(mMutex);
             if (mStopRequested || task.generation != mGeneration) {
@@ -261,22 +286,30 @@ private:
     bool                                                                                 mLifecycleOpen{true};
 };
 
-AudioCacheManager& cacheManager() {
-    static AudioCacheManager instance;
-    return instance;
+ExternalAudioCache::ExternalAudioCache() : mImpl(std::make_unique<Impl>()) {}
+
+ExternalAudioCache::~ExternalAudioCache() { shutdown(); }
+
+ExternalAudioCache& ExternalAudioCache::instance() {
+    // Explicit shutdown on disable; never join the worker during static destruction.
+    static auto* sInstance = new ExternalAudioCache();
+    return *sInstance;
 }
 
-} // namespace
+void ExternalAudioCache::startup() { mImpl->startup(); }
+
+void ExternalAudioCache::shutdown() { mImpl->shutdown(); }
+
+void ExternalAudioCache::clear() { mImpl->clear(); }
+
+std::shared_ptr<DecodedAudioAsset const> ExternalAudioCache::getOrRequest(std::string const& utf8Path) {
+    return mImpl->getOrRequest(utf8Path);
+}
 
 std::shared_ptr<DecodedAudioAsset const> loadAudioFileSync(std::string const& utf8Path) {
     auto const maybePath = utf8ToPath(utf8Path);
     if (!maybePath) {
         return makeFailedAsset(utf8Path, "Invalid UTF-8 audio file path");
-    }
-
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(*maybePath, ec)) {
-        return makeFailedAsset(utf8Path, "Audio file does not exist");
     }
 
     auto asset      = std::make_shared<DecodedAudioAsset>();
@@ -306,14 +339,14 @@ std::shared_ptr<DecodedAudioAsset const> loadAudioFileSync(std::string const& ut
 }
 
 std::shared_ptr<DecodedAudioAsset const> getOrRequestAudioAsset(std::string const& utf8Path) {
-    return cacheManager().getOrRequest(utf8Path);
+    return ExternalAudioCache::instance().getOrRequest(utf8Path);
 }
 
-void clearAudioCache() { cacheManager().clear(); }
+void clearAudioCache() { ExternalAudioCache::instance().clear(); }
 
-void startupAudioCache() { cacheManager().startup(); }
+void startupAudioCache() { ExternalAudioCache::instance().startup(); }
 
-void shutdownAudioCache() { cacheManager().shutdown(); }
+void shutdownAudioCache() { ExternalAudioCache::instance().shutdown(); }
 
 bool mixExternalAudioForExport(
     exporting::CompiledExportPlan const&                  plan,

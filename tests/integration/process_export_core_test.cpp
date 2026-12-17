@@ -7,6 +7,8 @@
 #include "playback/core/util/PathUtf8.h"
 #include "playback/exporting/EcoModeJournal.h"
 #include "playback/exporting/EncoderDetection.h"
+#include "playback/exporting/ExportNaming.h"
+#include "playback/exporting/ExportPlanCompiler.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
 #include "playback/media/AvRaii.h"
@@ -300,6 +302,26 @@ void writeSilentMp4Frames(
     EXPECT_TRUE(std::filesystem::is_regular_file(outputPath));
 }
 
+TEST(ExportNamingTest, GifExternalOnlyPreflightReservesWavAtVideoStem) {
+    testing::ScopedTempDir const dir("gif_sidecar");
+    exporting::ExportSettings    settings;
+    settings.outputDirectory = dir.path();
+    settings.outputName      = "scene.v2";
+    settings.container       = ExportContainer::Gif;
+    settings.videoCodec      = ExportVideoCodec::Gif;
+    settings.audio           = false;
+    settings.externalAudio   = true;
+    auto const preflight     = [&] {
+        return exporting::uniqueOutputName(settings.outputDirectory, settings.outputName, settings.container);
+    };
+    auto const video = exporting::buildExportOutputPath(settings);
+    ASSERT_EQ(video, dir.path() / "scene.v2.gif");
+    std::ofstream(dir.path() / "scene.v2.gif.wav") << "unrelated";
+    EXPECT_EQ(preflight(), "scene.v2");
+    std::ofstream(dir.path() / "scene.v2.wav") << "existing mix";
+    EXPECT_EQ(preflight(), "scene.v2 (2)");
+}
+
 TEST(ProcessExportCoreTest, EcoModeJournalDetectsOnlyDeadSameHostMarkers) {
     ScopedTempDir const    tempDir("eco_mode_journal");
     FakePlatformHost       host(tempDir.path());
@@ -346,6 +368,29 @@ TEST(ProcessExportCoreTest, EcoModeJournalDetectsOnlyDeadSameHostMarkers) {
 
     clearEcoModeJournal();
     EXPECT_FALSE(std::filesystem::exists(ownMarker));
+}
+
+TEST(ProcessExportCoreTest, PublishNewOutputPreservesExistingAndReplacedDestination) {
+    ScopedTempDir const temp("publish_new_output");
+    auto const          source = temp.child("staged.mp4");
+    auto const          output = temp.child("clip.mp4");
+    writeTextFile(source, "new export");
+    writeTextFile(output, "original");
+
+    std::error_code ec;
+    EXPECT_FALSE(audio::exportmux::publishNewOutput(source, output, ec));
+    EXPECT_TRUE(ec == std::errc::file_exists);
+    EXPECT_EQ(readTextFile(output), "original");
+    EXPECT_EQ(readTextFile(source), "new export");
+
+    auto const replacement = temp.child("replacement.mp4");
+    writeTextFile(replacement, "external replacement");
+    std::filesystem::rename(replacement, output);
+    ec.clear();
+    EXPECT_FALSE(audio::exportmux::publishNewOutput(source, output, ec));
+    EXPECT_TRUE(ec == std::errc::file_exists);
+    EXPECT_EQ(readTextFile(output), "external replacement");
+    EXPECT_EQ(readTextFile(source), "new export");
 }
 
 TEST(ProcessExportCoreTest, ExportAudioMuxerInvokesRunnerAndReplacesVideo) {

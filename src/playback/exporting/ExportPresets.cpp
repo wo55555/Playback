@@ -340,8 +340,15 @@ bool ExportPresetStore::save() const {
     temp      += ".tmp";
     {
         std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+        if (!output.is_open()) {
+            warn("Export presets could not be opened for writing at " + temp.string());
+            return false;
+        }
         output << root.dump(4);
-        if (!output) {
+        output.flush();
+        output.close();
+        if (!output.good()) {
+            std::filesystem::remove(temp, ec);
             warn("Export presets could not be written to " + temp.string());
             return false;
         }

@@ -47,11 +47,11 @@ bool sameSpeedTrack(state::editing::model::SpeedTrack const& a, state::editing::
     return true;
 }
 
-class ExternalPreviewEngine {
-public:
-    ExternalPreviewEngine() : mScratchPcm(kSamplesPerBuffer, 0) {}
+} // namespace
 
-    ~ExternalPreviewEngine() { shutdown(); }
+class ExternalAudioPreview::Impl {
+public:
+    Impl() : mScratchPcm(kSamplesPerBuffer, 0) {}
 
     void startup() {
         std::lock_guard lock(mMutex);
@@ -245,12 +245,33 @@ private:
     int                                       mCachedTotalTicks{-1};
 };
 
-ExternalPreviewEngine& previewEngine() {
-    static ExternalPreviewEngine instance;
-    return instance;
+ExternalAudioPreview::ExternalAudioPreview() : mImpl(std::make_unique<Impl>()) {}
+
+ExternalAudioPreview::~ExternalAudioPreview() { shutdown(); }
+
+ExternalAudioPreview& ExternalAudioPreview::instance() {
+    // Explicit shutdown on disable; never lock or close audio ports during static destruction.
+    static auto* sInstance = new ExternalAudioPreview();
+    return *sInstance;
 }
 
-} // namespace
+void ExternalAudioPreview::startup() { mImpl->startup(); }
+
+void ExternalAudioPreview::shutdown() { mImpl->shutdown(); }
+
+void ExternalAudioPreview::stop() { mImpl->stop(); }
+
+void ExternalAudioPreview::update(
+    state::editing::model::EditorStateExt const& project,
+    long double                                  replayTick,
+    bool                                         playing,
+    bool                                         seeking,
+    bool                                         exporting,
+    float                                        masterVolume,
+    bool                                         masterMuted
+) {
+    mImpl->update(project, replayTick, playing, seeking, exporting, masterVolume, masterMuted);
+}
 
 void updatePreview(
     state::editing::model::EditorStateExt const& project,
@@ -261,13 +282,14 @@ void updatePreview(
     float                                        masterVolume,
     bool                                         masterMuted
 ) {
-    previewEngine().update(project, replayTick, playing, seeking, exporting, masterVolume, masterMuted);
+    ExternalAudioPreview::instance()
+        .update(project, replayTick, playing, seeking, exporting, masterVolume, masterMuted);
 }
 
-void stopPreview() { previewEngine().stop(); }
+void stopPreview() { ExternalAudioPreview::instance().stop(); }
 
-void startupPreview() { previewEngine().startup(); }
+void startupPreview() { ExternalAudioPreview::instance().startup(); }
 
-void shutdownPreview() { previewEngine().shutdown(); }
+void shutdownPreview() { ExternalAudioPreview::instance().shutdown(); }
 
 } // namespace playback::audio::external

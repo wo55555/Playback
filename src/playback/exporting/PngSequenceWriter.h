@@ -2,7 +2,6 @@
 
 #include "IFrameWriter.h"
 
-#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -25,15 +24,6 @@ public:
     [[nodiscard]] FrameWriterStatus       status() const override;
 
 private:
-    struct OwnedFrame {
-        std::filesystem::path path;
-        uint64_t              sizeBytes{};
-        uint64_t              fnv1a64{14695981039346656037ull};
-
-        void               append(void const* data, std::size_t count) noexcept;
-        [[nodiscard]] bool matchesFile() const;
-    };
-
     struct Impl;
     std::unique_ptr<Impl> mImpl;
 };

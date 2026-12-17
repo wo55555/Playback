@@ -163,7 +163,11 @@ ExportCoordinator::ExportCoordinator(ExportCoordinatorPorts ports) : mImpl(std::
 
 ExportCoordinator::~ExportCoordinator() { reset(); }
 
-bool ExportCoordinator::start(ExportSettings settings, state::editing::model::EditorStateExt const& project) {
+bool ExportCoordinator::start(
+    ExportSettings                               settings,
+    state::editing::model::EditorStateExt const& project,
+    std::optional<std::filesystem::path>         stagedVideoPath
+) {
     std::scoped_lock              operationLock(mImpl->operationMutex);
     std::unique_ptr<IFrameWriter> previousWriter;
     {
@@ -195,7 +199,8 @@ bool ExportCoordinator::start(ExportSettings settings, state::editing::model::Ed
         mImpl->setFailureLocked(compiled.error, std::move(compiled.message));
         return false;
     }
-    compiled.plan->outputPath = findAvailableExportPath(compiled.plan->outputPath);
+    auto const finalPath      = findAvailableExportPath(compiled.plan->outputPath);
+    compiled.plan->outputPath = stagedVideoPath.value_or(finalPath);
     auto const& planned       = compiled.plan->settings;
     bool const  requiresAudio =
         planned.audio || (planned.externalAudio && audio::external::hasPlayableExternalAudio(project.audioTracks));
@@ -206,6 +211,7 @@ bool ExportCoordinator::start(ExportSettings settings, state::editing::model::Ed
         mImpl->setFailureLocked(ExportError::WriterUnavailable, "No export frame writer is available");
         return false;
     }
+    if (stagedVideoPath) compiled.plan->settings.outputDirectory = stagedVideoPath->parent_path();
     if (!writer->open(*compiled.plan)) {
         auto const       writerStatus = writer->status();
         std::scoped_lock lock(mImpl->mutex);
@@ -216,6 +222,7 @@ bool ExportCoordinator::start(ExportSettings settings, state::editing::model::Ed
         return false;
     }
 
+    if (stagedVideoPath) compiled.plan->settings.outputDirectory = settings.outputDirectory;
     {
         std::scoped_lock lock(mImpl->mutex);
         mImpl->compiledPlan                     = std::move(compiled.plan);
@@ -226,7 +233,7 @@ bool ExportCoordinator::start(ExportSettings settings, state::editing::model::Ed
         mImpl->pausedDuration                   = std::chrono::steady_clock::duration::zero();
         mImpl->currentStatus.state              = ExportState::Running;
         mImpl->currentStatus.format             = mImpl->compiledPlan->settings.format;
-        mImpl->currentStatus.outputPath         = mImpl->compiledPlan->outputPath;
+        mImpl->currentStatus.outputPath         = finalPath;
         mImpl->currentStatus.totalFrames        = mImpl->compiledPlan->frameCount;
         mImpl->currentStatus.requestedStartTick = mImpl->compiledPlan->requestedStartTick;
         mImpl->currentStatus.requestedEndTick   = mImpl->compiledPlan->requestedEndTick;
@@ -334,12 +341,19 @@ bool ExportCoordinator::isWriterReadyForCompletionAck() const noexcept {
     return mImpl->mWriterReadyForCompletionAck;
 }
 
-bool ExportCoordinator::acknowledgeCompletion(std::optional<std::uint64_t> finalBytesWritten) {
+bool ExportCoordinator::acknowledgeCompletion(
+    std::optional<std::uint64_t>         finalBytesWritten,
+    std::optional<std::filesystem::path> finalOutputPath
+) {
     std::scoped_lock operationLock(mImpl->operationMutex);
     std::scoped_lock lock(mImpl->mutex);
     if (mImpl->currentStatus.state != ExportState::Finalizing || !mImpl->mWriterReadyForCompletionAck
         || mImpl->pendingError != ExportError::None)
         return false;
+    if (finalOutputPath) {
+        mImpl->currentStatus.outputPath = *finalOutputPath;
+        if (mImpl->compiledPlan) mImpl->compiledPlan->outputPath = std::move(*finalOutputPath);
+    }
     mImpl->completeLocked(finalBytesWritten);
     return true;
 }

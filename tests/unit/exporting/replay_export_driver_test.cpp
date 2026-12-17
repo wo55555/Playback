@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -116,9 +117,13 @@ public:
 
 class RecordingWriter final : public IFrameWriter {
 public:
-    [[nodiscard]] bool open(CompiledExportPlan const&) override {
+    enum class Output { Normal, Missing, Empty };
+
+    [[nodiscard]] bool open(CompiledExportPlan const& plan) override {
         ++openCalls;
         if (!openResult) return false;
+        outputPath    = plan.outputPath;
+        sequence      = plan.settings.format == ExportFormat::PngSequence;
         status_.state = FrameWriterState::Running;
         return true;
     }
@@ -129,6 +134,22 @@ public:
     }
     [[nodiscard]] bool requestFinish() override {
         ++finishCalls;
+        if (output != Output::Missing) {
+            auto const write = [this](std::filesystem::path const& path) {
+                std::ofstream file(path, std::ios::binary);
+                if (output == Output::Normal) file << "video";
+                file.close();
+                return file.good();
+            };
+            if (sequence) {
+                std::filesystem::create_directories(outputPath);
+                for (auto index : submitted) {
+                    if (!write(outputPath / std::format("frame_{:06}.png", index))) return false;
+                }
+            } else if (!write(outputPath)) {
+                return false;
+            }
+        }
         // The coordinator only reports Completed once the writer says so, which the next status() observes.
         status_.state = FrameWriterState::Completed;
         return true;
@@ -140,6 +161,9 @@ public:
     void                            wait() override { ++waitCalls; }
     [[nodiscard]] FrameWriterStatus status() const override { return status_; }
 
+    std::filesystem::path outputPath;
+    Output                output{Output::Normal};
+    bool                  sequence{};
     bool                  openResult{true};
     int                   openCalls{};
     int                   finishCalls{};
@@ -230,6 +254,9 @@ struct PlatformLog {
     std::vector<ExportState>                 audioStates;
     int                       outcomeCalls{};
     std::filesystem::path     mixedGameAudio;
+    std::filesystem::path                    muxVideo;
+    std::filesystem::path                    publicPathAtMux;
+    bool                                     publishedBeforeMux{};
     bool                  clockInstalled{false};
     int                   throughputRecords{};
     uint64_t              lastWorkPixels{};
@@ -241,6 +268,7 @@ struct PlatformLog {
 };
 
 struct DriverHarness {
+    DriverTempDir                         outputDir;
     FakeReplaySession                     session;
     PlatformLog                           platform;
     RecordingWriter*                      writer{};
@@ -273,6 +301,8 @@ struct DriverHarness {
     ~DriverHarness() { (void)setExportActivityActive(false); }
 
     void attachRenderer() { driver->setRendererAvailable(true); }
+
+    [[nodiscard]] ExportSettings makeSettings() const;
 
     [[nodiscard]] ExportCoordinatorPorts makeCoordinatorPorts() {
         ExportCoordinatorPorts ports;
@@ -326,12 +356,24 @@ struct DriverHarness {
             ++platform.outcomeCalls;
             return platform.receiptOverride.value_or(platform.outcome);
         };
-        port.muxAudioIntoVideo =
-            [this](std::filesystem::path const&, std::filesystem::path const&, ExportContainer, AudioCodec, uint32_t) {
-                platform.audioStates.push_back(coordinator.status().state);
-                ++platform.muxCalls;
-                return platform.muxResult;
-            };
+        port.muxAudioIntoVideo = [this](
+                                     std::filesystem::path const& video,
+                                     std::filesystem::path const&,
+                                     ExportContainer,
+                                     AudioCodec,
+                                     uint32_t
+                                 ) {
+            platform.audioStates.push_back(coordinator.status().state);
+            ++platform.muxCalls;
+            platform.muxVideo           = video;
+            platform.publicPathAtMux    = coordinator.status().outputPath;
+            platform.publishedBeforeMux = std::filesystem::exists(platform.publicPathAtMux);
+            if (!platform.muxResult) return false;
+            std::ofstream file(video, std::ios::binary | std::ios::app);
+            file << "+audio";
+            file.close();
+            return file.good();
+        };
         port.mixExternalAudioForExport = [this](
                                              CompiledExportPlan const& plan,
                                              std::vector<state::editing::model::AudioTrack> const&,
@@ -416,9 +458,9 @@ state::editing::model::EditorStateExt makeProject(int outTick = 40) {
     return project;
 }
 
-ExportSettings makeSettings() {
+ExportSettings DriverHarness::makeSettings() const {
     ExportSettings settings;
-    settings.outputDirectory = "exports";
+    settings.outputDirectory = outputDir.path();
     settings.outputName      = "driver";
     settings.container       = ExportContainer::PngSequence;
     settings.videoCodec      = ExportVideoCodec::Png;
@@ -436,6 +478,7 @@ ExportSettings makeSettings() {
 
 // The adapter drives the export from tickExport(), which only calls tick().
 void pumpUntil(DriverHarness& harness, ExportState expected, int limit = 24) {
+    auto const publicPath = harness.coordinator.status().outputPath;
     for (int step = 0; step < limit && harness.driver->isActive(); ++step) {
         if (harness.capture.captureStatus.armed && harness.capture.readyFrames.empty()) {
             visuals::CapturedFrame captured;
@@ -447,6 +490,7 @@ void pumpUntil(DriverHarness& harness, ExportState expected, int limit = 24) {
             harness.capture.captureStatus.armed          = false;
         }
         harness.driver->tick();
+        EXPECT_EQ(harness.coordinator.status().outputPath, publicPath);
         if (expected == ExportState::Faulted) EXPECT_NE(harness.coordinator.status().state, ExportState::Completed);
     }
 }
@@ -468,7 +512,7 @@ TEST(ReplayExportDriverTest, FailedInstallOrReadinessRollsBackBeforeThrottling) 
         harness.attachRenderer();
         harness.platform.hookResult = installSucceeded;
         harness.platform.clockReady = !installSucceeded;
-        EXPECT_FALSE(harness.driver->start(makeSettings(), makeProject()));
+        EXPECT_FALSE(harness.driver->start(harness.makeSettings(), makeProject()));
         EXPECT_EQ(harness.coordinator.status().error, ExportError::CaptureUnavailable);
         EXPECT_FALSE(harness.platform.clockInstalled);
         EXPECT_EQ(harness.executor->openCalls, 0);
@@ -482,7 +526,7 @@ TEST(ReplayExportDriverTest, WriterOpenFailureRestoresThrottlingBeforeRemovingCl
     DriverHarness harness;
     harness.attachRenderer();
     harness.platform.writerOpenResult = false;
-    EXPECT_FALSE(harness.driver->start(makeSettings(), makeProject()));
+    EXPECT_FALSE(harness.driver->start(harness.makeSettings(), makeProject()));
     EXPECT_EQ(harness.coordinator.status().error, ExportError::WriterUnavailable);
     EXPECT_EQ(harness.executor->openCalls, 0);
     EXPECT_EQ(
@@ -509,7 +553,7 @@ TEST(ReplayExportDriverTest, BoundaryOpenFailureClosesExecutorThenReleasesTiming
     DriverHarness harness;
     harness.attachRenderer();
     harness.capture.openResult = false;
-    EXPECT_FALSE(harness.driver->start(makeSettings(), makeProject()));
+    EXPECT_FALSE(harness.driver->start(harness.makeSettings(), makeProject()));
     EXPECT_EQ(harness.coordinator.status().error, ExportError::CaptureUnavailable);
     EXPECT_EQ(harness.capture.openCalls, 1);
     expectReleasedOnce(harness);
@@ -519,7 +563,7 @@ TEST(ReplayExportDriverTest, ActiveResetAndDestructionCloseBoundaryBeforeReleasi
     for (bool destroy : {false, true}) {
         DriverHarness harness;
         harness.attachRenderer();
-        ASSERT_TRUE(harness.driver->start(makeSettings(), makeProject()));
+        ASSERT_TRUE(harness.driver->start(harness.makeSettings(), makeProject()));
         EXPECT_EQ(harness.platform.events, (std::vector<std::string>{"install", "disable throttling"}));
         if (destroy) harness.driver.reset();
         else harness.driver->reset();
@@ -531,7 +575,7 @@ TEST(ReplayExportDriverTest, PreinstalledClockSurvivesCancellationResetAndDestru
     DriverHarness harness;
     harness.platform.clockInstalled = true;
     harness.attachRenderer();
-    ASSERT_TRUE(harness.driver->start(makeSettings(), makeProject()));
+    ASSERT_TRUE(harness.driver->start(harness.makeSettings(), makeProject()));
     harness.driver->cancel();
     harness.driver->reset();
     harness.driver.reset();
@@ -548,7 +592,7 @@ TEST(ReplayExportDriverTest, StartFailsWhenSessionNotActive) {
     harness.session.active = false;
     harness.attachRenderer();
 
-    EXPECT_FALSE(harness.driver->start(makeSettings(), makeProject()));
+    EXPECT_FALSE(harness.driver->start(harness.makeSettings(), makeProject()));
 
     EXPECT_FALSE(harness.driver->isActive());
     EXPECT_EQ(harness.coordinator.status().state, ExportState::Faulted);
@@ -564,7 +608,7 @@ TEST(ReplayExportDriverTest, StartFailsWhenRendererUnavailable) {
     harness.session.readyForExport = true;
 
     EXPECT_FALSE(harness.driver->isAvailable());
-    EXPECT_FALSE(harness.driver->start(makeSettings(), makeProject()));
+    EXPECT_FALSE(harness.driver->start(harness.makeSettings(), makeProject()));
 
     EXPECT_EQ(harness.coordinator.status().error, ExportError::CaptureUnavailable);
     EXPECT_EQ(harness.boundaryBuilds, 0);
@@ -577,7 +621,7 @@ TEST(ReplayExportDriverTest, StartHooksClockAndEnablesEcoMode) {
     harness.attachRenderer();
     EXPECT_TRUE(harness.driver->isAvailable());
 
-    EXPECT_TRUE(harness.driver->start(makeSettings(), makeProject()));
+    EXPECT_TRUE(harness.driver->start(harness.makeSettings(), makeProject()));
 
     EXPECT_TRUE(harness.driver->isActive());
     EXPECT_TRUE(isExportActivityActive());
@@ -600,7 +644,7 @@ TEST(ReplayExportDriverTest, GameAudioStartupFailureCancelsWriterAndReleasesTimi
         harness.platform.gameAudioAvailable = available;
         if (available) harness.platform.beginError = "audio device lost";
         harness.session.paused = false;
-        auto settings          = makeSettings();
+        auto settings          = harness.makeSettings();
         settings.audio         = true;
         settings.hideHud       = true;
 
@@ -639,7 +683,7 @@ TEST(ReplayExportDriverTest, CancelRestoresEcoModeAndClock) {
     DriverHarness harness;
     harness.attachRenderer();
     harness.session.paused = true;
-    EXPECT_TRUE(harness.driver->start(makeSettings(), makeProject()));
+    EXPECT_TRUE(harness.driver->start(harness.makeSettings(), makeProject()));
     EXPECT_TRUE(isExportActivityActive());
 
     harness.driver->cancel();
@@ -660,7 +704,7 @@ TEST(ReplayExportDriverTest, CancelRestoresEcoModeAndClock) {
 TEST(ReplayExportDriverTest, CancelEndsArmedGameAudioOnceWithoutFinalizing) {
     DriverHarness harness;
     harness.attachRenderer();
-    auto settings  = makeSettings();
+    auto settings  = harness.makeSettings();
     settings.audio = true;
     ASSERT_TRUE(harness.driver->start(settings, makeProject()));
     harness.driver->cancel();
@@ -676,7 +720,7 @@ TEST(ReplayExportDriverTest, CancelEndsArmedGameAudioOnceWithoutFinalizing) {
 TEST(ReplayExportDriverTest, FinishWithoutAudioSkipsMux) {
     DriverHarness harness;
     harness.attachRenderer();
-    auto settings          = makeSettings();
+    auto settings          = harness.makeSettings();
     settings.audio         = false;
     settings.externalAudio = false;
     EXPECT_TRUE(harness.driver->start(settings, makeProject()));
@@ -717,7 +761,7 @@ TEST(ReplayExportDriverTest, MissingGameAudioPortsRejectCaptureBeforeBegin) {
     for (auto missing : {Missing::Probe, Missing::Finalize, Missing::Outcome}) {
         DriverHarness harness(missing);
         harness.attachRenderer();
-        auto settings  = makeSettings();
+        auto settings  = harness.makeSettings();
         settings.audio = true;
         EXPECT_FALSE(harness.driver->isGameAudioCaptureAvailable());
         EXPECT_FALSE(harness.driver->start(settings, makeProject()));
@@ -743,8 +787,7 @@ TEST(ReplayExportDriverTest, InvalidGameAudioFailsBeforeExternalMixCanConcealIt)
             harness.attachRenderer();
             harness.session.paused   = false;
             harness.platform.receiptOverride = outcome;
-            auto settings            = makeSettings();
-            settings.outputDirectory         = dir.path();
+            auto settings                    = harness.makeSettings();
             settings.audio           = true;
             settings.externalAudio   = external;
             ASSERT_TRUE(harness.driver->start(settings, makeProjectWithExternalAudio()));
@@ -778,11 +821,9 @@ TEST(ReplayExportDriverTest, InvalidGameAudioFailsBeforeExternalMixCanConcealIt)
 }
 
 TEST(ReplayExportDriverTest, MatchingReceiptWithoutReadableWavFaultsBeforeMix) {
-    DriverTempDir dir;
     DriverHarness harness;
     harness.attachRenderer();
-    auto settings            = makeSettings();
-    settings.outputDirectory = dir.path();
+    auto settings            = harness.makeSettings();
     settings.audio           = true;
     settings.externalAudio   = true;
     ASSERT_TRUE(harness.driver->start(settings, makeProjectWithExternalAudio()));
@@ -797,13 +838,11 @@ TEST(ReplayExportDriverTest, MatchingReceiptWithoutReadableWavFaultsBeforeMix) {
 TEST(ReplayExportDriverTest, CapturedAndMixedWavMustMatchRateChannelsAndSampleFrames) {
     for (auto mismatch : {WavMismatch::Rate, WavMismatch::Channels, WavMismatch::Frames}) {
         for (bool mixed : {false, true}) {
-            DriverTempDir dir;
             DriverHarness harness;
             harness.attachRenderer();
             if (mixed) harness.platform.mixMismatch = mismatch;
             else harness.platform.captureMismatch = mismatch;
-            auto settings            = makeSettings();
-            settings.outputDirectory = dir.path();
+            auto settings            = harness.makeSettings();
             settings.audio           = true;
             settings.audioStereo     = mixed;
             settings.externalAudio   = true;
@@ -819,16 +858,75 @@ TEST(ReplayExportDriverTest, CapturedAndMixedWavMustMatchRateChannelsAndSampleFr
     }
 }
 
-TEST(ReplayExportDriverTest, AudioStaysFinalizingUntilRequiredMixAndMuxSucceed) {
-    static constexpr auto software = [] {
+struct SoftwareH264Probe {
+    static EncoderCapabilities software() {
         EncoderCapabilities caps;
         caps.encoders.insert("libx264");
         return caps;
-    };
-    setEncoderDetectionProbes([]() -> std::optional<EncoderCapabilities> { return software(); }, software);
-    struct ProbeReset {
-        ~ProbeReset() { setEncoderDetectionProbes(nullptr, nullptr); }
-    } const probeReset;
+    }
+    SoftwareH264Probe() {
+        setEncoderDetectionProbes([]() -> std::optional<EncoderCapabilities> { return software(); }, software);
+    }
+    ~SoftwareH264Probe() { setEncoderDetectionProbes(nullptr, nullptr); }
+};
+
+TEST(ReplayExportDriverTest, MissingOrEmptyWriterOutputFailsBeforeMux) {
+    SoftwareH264Probe const probe;
+    for (auto output : {RecordingWriter::Output::Missing, RecordingWriter::Output::Empty}) {
+        DriverHarness harness;
+        harness.attachRenderer();
+        auto settings          = harness.makeSettings();
+        settings.container     = ExportContainer::Mp4;
+        settings.videoCodec    = ExportVideoCodec::H264;
+        settings.externalAudio = true;
+        ASSERT_TRUE(harness.driver->start(settings, makeProjectWithExternalAudio()));
+        ASSERT_NE(harness.writer, nullptr);
+        harness.writer->output = output;
+        auto const stage       = harness.writer->outputPath.parent_path();
+        pumpUntil(harness, ExportState::Faulted);
+        EXPECT_EQ(harness.writer->finishCalls, 1);
+        EXPECT_EQ(harness.coordinator.status().state, ExportState::Faulted);
+        EXPECT_EQ(harness.coordinator.status().error, ExportError::WriteFailed);
+        EXPECT_EQ(harness.platform.mixCalls, 0);
+        EXPECT_EQ(harness.platform.muxCalls, 0);
+        EXPECT_FALSE(std::filesystem::exists(harness.coordinator.status().outputPath));
+        EXPECT_FALSE(std::filesystem::exists(stage));
+    }
+}
+
+TEST(ReplayExportDriverTest, AudioPublicationPreservesFileCreatedDuringExport) {
+    SoftwareH264Probe const probe;
+    DriverHarness           harness;
+    harness.attachRenderer();
+    auto settings       = harness.makeSettings();
+    settings.container  = ExportContainer::Mp4;
+    settings.videoCodec = ExportVideoCodec::H264;
+    settings.audio      = true;
+    ASSERT_TRUE(harness.driver->start(settings, makeProject()));
+    auto const finalPath = settings.outputDirectory / "driver.mp4";
+    ASSERT_EQ(harness.coordinator.status().outputPath, finalPath);
+    ASSERT_NE(harness.writer, nullptr);
+    auto const staged = harness.writer->outputPath;
+    ASSERT_NE(staged.parent_path(), settings.outputDirectory);
+    ASSERT_FALSE(std::filesystem::exists(finalPath));
+    std::ofstream(finalPath, std::ios::binary) << "external";
+    ASSERT_EQ(std::filesystem::file_size(finalPath), 8u);
+    pumpUntil(harness, ExportState::Faulted);
+    EXPECT_EQ(harness.coordinator.status().state, ExportState::Faulted);
+    EXPECT_EQ(harness.coordinator.status().error, ExportError::WriteFailed);
+    EXPECT_EQ(harness.coordinator.status().outputPath, finalPath);
+    EXPECT_EQ(harness.platform.muxVideo, staged);
+    EXPECT_EQ(harness.platform.publicPathAtMux, finalPath);
+    EXPECT_FALSE(std::filesystem::exists(staged.parent_path()));
+    std::ifstream file(finalPath, std::ios::binary);
+    std::string   contents;
+    std::getline(file, contents, '\0');
+    EXPECT_EQ(contents, "external");
+    EXPECT_EQ(std::filesystem::file_size(finalPath), 8u);
+}
+
+TEST(ReplayExportDriverTest, AudioStaysFinalizingUntilRequiredMixAndMuxSucceed) {
+    SoftwareH264Probe const probe;
 
     enum class Failure { None, Mix, Mux };
     for (bool game : {false, true}) {
@@ -836,28 +934,46 @@ TEST(ReplayExportDriverTest, AudioStaysFinalizingUntilRequiredMixAndMuxSucceed) 
             if (!game && !external) continue;
             for (auto failure : {Failure::None, Failure::Mix, Failure::Mux}) {
                 if (!external && failure == Failure::Mix) continue;
-                DriverTempDir dir;
                 DriverHarness harness;
                 harness.attachRenderer();
                 harness.platform.mixResult = failure != Failure::Mix;
                 harness.platform.muxResult = failure != Failure::Mux;
-                auto settings              = makeSettings();
-                settings.outputDirectory   = dir.path();
+                auto settings              = harness.makeSettings();
                 settings.container         = ExportContainer::Mp4;
                 settings.videoCodec        = ExportVideoCodec::H264;
                 settings.audio             = game;
                 settings.audioStereo       = external;
                 settings.externalAudio     = external;
                 ASSERT_TRUE(harness.driver->start(settings, makeProjectWithExternalAudio()));
+                auto const finalPath = settings.outputDirectory / "driver.mp4";
+                ASSERT_EQ(harness.coordinator.status().outputPath, finalPath);
+                ASSERT_NE(harness.writer, nullptr);
+                auto const staged = harness.writer->outputPath;
+                ASSERT_EQ(staged.parent_path().parent_path(), settings.outputDirectory);
+                ASSERT_TRUE(std::filesystem::is_directory(staged.parent_path()));
+                EXPECT_FALSE(std::filesystem::exists(finalPath));
                 auto const expected = failure == Failure::None ? ExportState::Completed : ExportState::Faulted;
                 pumpUntil(harness, expected);
                 EXPECT_EQ(harness.platform.outcomeCalls, game ? 1 : 0);
                 EXPECT_EQ(harness.platform.mixCalls, external ? 1 : 0);
                 EXPECT_EQ(harness.platform.muxCalls, failure == Failure::Mix ? 0 : 1);
+                if (failure != Failure::Mix) {
+                    EXPECT_EQ(harness.platform.muxVideo, staged);
+                    EXPECT_EQ(harness.platform.publicPathAtMux, finalPath);
+                    EXPECT_FALSE(harness.platform.publishedBeforeMux);
+                }
+                EXPECT_EQ(harness.coordinator.status().outputPath, finalPath);
+                EXPECT_FALSE(std::filesystem::exists(staged.parent_path()));
                 for (auto state : harness.platform.audioStates) EXPECT_EQ(state, ExportState::Finalizing);
                 EXPECT_EQ(harness.coordinator.status().state, expected);
                 if (failure != Failure::None) {
                     EXPECT_EQ(harness.coordinator.status().error, ExportError::CaptureUnavailable);
+                    EXPECT_FALSE(std::filesystem::exists(finalPath));
+                } else {
+                    std::ifstream file(finalPath, std::ios::binary);
+                    std::string   contents;
+                    std::getline(file, contents, '\0');
+                    EXPECT_EQ(contents, "video+audio");
                 }
             }
         }
@@ -866,12 +982,10 @@ TEST(ReplayExportDriverTest, AudioStaysFinalizingUntilRequiredMixAndMuxSucceed) 
 
 TEST(ReplayExportDriverTest, ExternalAudioMixesWithoutCaptureWhenGameAudioDisabledOrStrippedByTimelapse) {
     for (bool fixedTimelapse : {false, true}) {
-        DriverTempDir dir;
         DriverHarness harness;
         harness.attachRenderer();
         harness.platform.gameAudioAvailable = false;
-        auto settings                       = makeSettings();
-        settings.outputDirectory            = dir.path();
+        auto settings                       = harness.makeSettings();
         settings.audio                      = fixedTimelapse;
         settings.timelapse                  = fixedTimelapse;
         // Cover the 40-tick clip in one timelapse frame: the fake replay only completes seeks at tick zero.
@@ -900,7 +1014,7 @@ TEST(ReplayExportDriverTest, DriverRestoresPausedStateAfterExport) {
     DriverHarness harness;
     harness.attachRenderer();
     harness.session.paused = false;
-    EXPECT_TRUE(harness.driver->start(makeSettings(), makeProject()));
+    EXPECT_TRUE(harness.driver->start(harness.makeSettings(), makeProject()));
     EXPECT_TRUE(harness.session.paused);
     EXPECT_EQ(harness.session.setPausedCalls, 1);
 
@@ -933,7 +1047,7 @@ TEST(ReplayExportDriverTest, DriverReportsThroughputThroughPortOnCompletion) {
         ~ProbeReset() { setEncoderDetectionProbes(nullptr, nullptr); }
     } const probeReset;
     // GIF is one file and muxes no audio, so completion records the size before any sidecar is written.
-    auto settings       = makeSettings();
+    auto settings       = harness.makeSettings();
     settings.container  = ExportContainer::Gif;
     settings.videoCodec = ExportVideoCodec::Gif;
     settings.audio      = false;
@@ -945,8 +1059,8 @@ TEST(ReplayExportDriverTest, DriverReportsThroughputThroughPortOnCompletion) {
     EXPECT_EQ(harness.platform.throughputRecords, 1);
     EXPECT_GT(harness.platform.lastWorkPixels, 0u);
     EXPECT_GE(harness.platform.lastWallSeconds, 0.0);
-    // The output path is not a regular file in the in-memory fake, so the size record is skipped.
-    EXPECT_EQ(harness.platform.sizeRecords, 0);
+    EXPECT_EQ(harness.platform.sizeRecords, 1);
+    EXPECT_EQ(harness.platform.lastActualVideoBytes, 5u);
 }
 
 TEST(ReplayExportDriverTest, DriverSkipsStatsWhenPortsAreNull) {
@@ -961,7 +1075,7 @@ TEST(ReplayExportDriverTest, DriverSkipsStatsWhenPortsAreNull) {
         std::move(keyframes)
     );
     harness.attachRenderer();
-    EXPECT_TRUE(harness.driver->start(makeSettings(), makeProject()));
+    EXPECT_TRUE(harness.driver->start(harness.makeSettings(), makeProject()));
 
     pumpUntil(harness, ExportState::Completed);
 

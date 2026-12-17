@@ -8,12 +8,27 @@
 #include <cstdint>
 #include <cstdio>
 #include <system_error>
+#include <type_traits>
 
 namespace playback::exporting {
 
 namespace {
 
 constexpr std::string_view FallbackName = "replay-export";
+
+// Use the native path width; narrowing a Unicode path can reserve an entirely different file.
+template <typename Char>
+std::FILE* openExclusive(Char const* path, int& code) {
+    if constexpr (std::is_same_v<Char, wchar_t>) {
+        std::FILE* file = nullptr;
+        code            = _wfopen_s(&file, path, L"wbx");
+        return file;
+    } else {
+        auto* file = std::fopen(path, "wbx");
+        code       = errno;
+        return file;
+    }
+}
 
 [[nodiscard]] bool isForbidden(unsigned char c) {
     if (c < 0x20 || c == 0x7f) return true;
@@ -134,9 +149,13 @@ std::string uniqueOutputName(std::filesystem::path const& dir, std::string_view 
     std::string const extension = containerExtension(container);
     auto              taken     = [&](std::string const& candidate, std::error_code& ec) {
         for (std::string const& file : {candidate + extension, candidate + ".audio.wav", candidate + ".wav"}) {
-            bool const exists = std::filesystem::exists(dir / utf8Path(file), ec);
+            auto const status = std::filesystem::symlink_status(dir / utf8Path(file), ec);
+            if (status.type() == std::filesystem::file_type::not_found) {
+                ec.clear();
+                continue;
+            }
             if (ec) return false;
-            if (exists) return true;
+            return true;
         }
         return false;
     };
@@ -177,14 +196,8 @@ std::optional<std::filesystem::path> reserveUniqueScratchPath(
         auto const id         = sequence.fetch_add(1, std::memory_order_relaxed);
         auto       candidate  = targetPath.parent_path() / targetPath.stem();
         candidate            += utf8Path(prefix + std::to_string(id) + std::string(extension));
-        // Use the native path so a Unicode directory never goes through a lossy narrow conversion.
-#if defined(_MSC_VER)
-        std::FILE* file = nullptr;
-        int const  code = _wfopen_s(&file, candidate.c_str(), L"wbx");
-#else
-        std::FILE* file = std::fopen(candidate.c_str(), "wbx");
-        int const  code = errno;
-#endif
+        int        code        = 0;
+        std::FILE* file        = openExclusive(candidate.c_str(), code);
         if (!file) {
             if (code == EEXIST) continue;
             return fail(code);
