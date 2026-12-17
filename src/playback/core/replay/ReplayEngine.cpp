@@ -679,6 +679,7 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
         }
         if (callWorldReady) {
             mBackend.onWorldReady();
+            ports::logInfo("Replay ready at tick {} ({})", getCurrentTick(), isPaused() ? "paused" : "playing");
         }
         if (doPrime) {
             std::string snapErr;

@@ -2,6 +2,7 @@
 
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
+#include "playback/ports/PlatformHost.h"
 
 #include <algorithm>
 #include <chrono>
@@ -349,6 +350,7 @@ void ReplayEngine::tickClientTickOwned() {
         }
         if (needWorldReady) {
             mBackend.onWorldReady();
+            ports::logInfo("Replay ready at tick {} ({})", getCurrentTick(), isPaused() ? "paused" : "playing");
         }
         if (needPrime) {
             std::string snapErr;

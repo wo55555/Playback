@@ -4102,13 +4102,27 @@ std::vector<state::ViewportEntityView> AndroidGameRuntime::queryWorldEntities() 
 }
 
 bool AndroidGameRuntime::flushGameThreadTasks(uint32_t timeoutMs) {
-    bool const        inlineDrain = isOnGameThread();
-    auto* const       ci          = mClientInstance.load(std::memory_order_acquire);
+    void*             ci;
+    bool              inlineDrain;
     std::future<bool> result;
     {
-        std::lock_guard lock(mTaskMutex);
+        std::unique_lock lock(mTaskMutex);
+        auto const       gameThread = mGameThreadId.load(std::memory_order_acquire);
+        inlineDrain                 = gameThread == std::this_thread::get_id();
+        ci                          = mClientInstance.load(std::memory_order_acquire);
         if (mGameTasks.empty() && (inlineDrain || !mRunningGameTasks)) return !hasPendingExportViewportRestore();
-        if (mStopping.load() || !mUpdateHooked.load() || !isSanePtr(ci) || mGameThreadId.load() == std::thread::id{}) {
+        // Both markers persist until shutdown. Before the first update there is no game state to restore.
+        if (!ci && gameThread == std::thread::id{} && !mRunningGameTasks && !hasPendingExportViewportRestore()) {
+            std::queue<GameTask> discarded;
+            discarded.swap(mGameTasks);
+            lock.unlock();
+            while (!discarded.empty()) {
+                discarded.front().discard();
+                discarded.pop();
+            }
+            return !hasPendingExportViewportRestore();
+        }
+        if (mStopping.load() || !mUpdateHooked.load() || !isSanePtr(ci) || gameThread == std::thread::id{}) {
             return false;
         }
         if (!inlineDrain) {

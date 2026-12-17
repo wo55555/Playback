@@ -68,6 +68,7 @@ struct CApi {
     int (*channelSetVolume)(void*, float){};
     int (*channelSetPitch)(void*, float){};
     int (*channelSetPaused)(void*, FMOD_BOOL){};
+    int (*systemUpdate)(void*){};
 };
 
 using FMOD_DSP_CREATE_CALLBACK  = FMOD_RESULT(PB_F_CALLBACK*)(FMOD_DSP_STATE*);

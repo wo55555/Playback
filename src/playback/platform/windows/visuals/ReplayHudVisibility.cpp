@@ -89,8 +89,8 @@ LL_TYPE_INSTANCE_HOOK(
     void*,
     std::shared_ptr<ClientInstanceScreenModel> model
 ) {
-    screen::detail::ScreenCallbackGate::Lease registration(gHudVisibilityCallbacks);
-    auto* result = origin(std::move(model));
+    auto  registration = gHudVisibilityCallbacks.enterCall();
+    auto* result       = origin(std::move(model));
     if (registration) {
         registerBindings(*this);
         gLastHiddenMask.store(UnknownMask, std::memory_order_relaxed);
@@ -106,11 +106,11 @@ LL_TYPE_INSTANCE_HOOK(
     &HudScreenController::$tick,
     ::ui::DirtyFlag
 ) {
-    screen::detail::ScreenCallbackGate::Lease call(gHudVisibilityCallbacks);
+    auto call = gHudVisibilityCallbacks.enterCall();
     if (!call) return origin();
     auto result = origin();
     if (!call) return result;
-    bool dirty  = syncReplayHudGameType(*this);
+    bool dirty = syncReplayHudGameType(*this);
     // HUD bindings only re-evaluate on a dirty tick; ignore 3D name tag bits here.
     auto const mask = hudScreenHiddenMaskNow();
     if (gLastHiddenMask.exchange(mask, std::memory_order_relaxed) != mask) dirty = true;
@@ -135,7 +135,7 @@ LL_TYPE_INSTANCE_HOOK(
     float                a,
     ::mce::Color         color
 ) {
-    screen::detail::ScreenCallbackGate::Lease call(gHudVisibilityCallbacks);
+    auto call = gHudVisibilityCallbacks.enterCall();
     if (call && isNameTagHiddenNow(actor.isPlayer())) return {};
     return origin(font, tessellator, actor, str, camTargetPos, a, color);
 }
@@ -149,7 +149,7 @@ bool removeHudVisibilityHooks() {
     if (nameTagHooked) nameTagHooked = !NameTagVisibilityHook::unhook();
     if (tickHooked) tickHooked = !HudVisibilityTickHook::unhook();
     if (bindHooked) bindHooked = !HudVisibilityBindHook::unhook();
-    if (nameTagHooked || tickHooked || bindHooked || !gHudVisibilityCallbacks.idle()) return false;
+    if (!gHudVisibilityCallbacks.waitCallsIdle() || nameTagHooked || tickHooked || bindHooked) return false;
     setHudHiddenForExport(false);
     gLastHiddenMask.store(UnknownMask, std::memory_order_relaxed);
     return true;

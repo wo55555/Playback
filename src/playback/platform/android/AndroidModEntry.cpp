@@ -1179,7 +1179,9 @@ private:
         if (mExportService) mExportService->resetExport();
         if (mReplaySession) {
             mReplaySession->setExportRendererAvailable(false);
-            mReplaySession->requestStop();
+            if (mReplaySession->isActive() || mReplaySession->isReplayWorldTransitioning()) {
+                mReplaySession->requestStop();
+            }
         }
         if (mRecordingEngine) {
             mRecordingEngine->onWorldExited();

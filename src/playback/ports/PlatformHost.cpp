@@ -57,6 +57,11 @@ bool allowsFileFallback(std::error_code const& ec) noexcept {
         || ec == std::errc::operation_not_supported || ec == std::errc::not_supported;
 }
 
+bool allowsHardLinkFallback(std::error_code const& ec) noexcept {
+    // A filesystem policy can deny hard links while allowing exclusive file creation.
+    return allowsFileFallback(ec) || ec == std::errc::permission_denied;
+}
+
 bool copyToFile(std::ifstream& input, std::FILE* output) noexcept {
     try {
         char buffer[64 * 1024];
@@ -158,7 +163,7 @@ bool publishFileNoReplace(
     if (!allowsFileFallback(ec)) return false;
 
     std::filesystem::create_hard_link(src, dst, ec);
-    if (ec && (!allowsFileFallback(ec) || !copyFileExclusive(src, dst, ec, false))) return false;
+    if (ec && (!allowsHardLinkFallback(ec) || !copyFileExclusive(src, dst, ec, false))) return false;
 
     std::error_code ignored;
     std::filesystem::remove(src, ignored);
@@ -185,7 +190,7 @@ bool moveFileNoReplace(
     if (!crossDevice) {
         std::filesystem::create_hard_link(src, dst, ec);
         if (!ec) return removeSourceOrRollback(src);
-        if (!allowsFileFallback(ec)) return false;
+        if (!allowsHardLinkFallback(ec)) return false;
     }
 
     // Claim the original entry before copying: another writer can reuse src during the copy.

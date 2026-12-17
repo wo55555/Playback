@@ -14,6 +14,7 @@
 #include "playback/exporting/TransparentBackground.h"
 #include "playback/keyframe/SpeedTimelineEvaluator.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
+#include "playback/ports/GameAudioGainStage.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 #include "playback/visuals/ReplayHudVisibility.h"
@@ -289,6 +290,8 @@ bool ReplayExportDriver::beginAudioCapture() {
         fail(ExportError::CaptureUnavailable, "The audio capture path does not match its reservation");
         return false;
     }
+    // Detach preview gain while FMOD still runs in real time, before capture gates updates.
+    if (auto* stage = ports::tryGameAudioGainStage()) (void)stage->reset();
     auto result = mPlatform.exportBegin(captureSettings);
     if (!result.ok) {
         fail(

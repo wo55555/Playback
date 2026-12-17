@@ -7,9 +7,6 @@
 
 #include "mc/client/gui/screens/controllers/ContainerScreenController.h"
 
-#if defined(_WIN32)
-#include <Windows.h>
-#endif
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -80,19 +77,17 @@ bool install() {
         }
         gInstalled.store(true, std::memory_order_release);
         auto const target = reinterpret_cast<uintptr_t>(ContainerHook::target);
-#if defined(_WIN32)
-        ports::logInfo(
-            "containerKeepOpen hook installed rva=0x{:X}",
-            target - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))
-        );
-#else
-        ports::logInfo("containerKeepOpen hook installed addr=0x{:X}", target);
-#endif
+        auto const image  = game::sym::verifiedGameImage();
+        if (image.base != 0 && target >= image.base && target - image.base < image.size) {
+            ports::logInfo("containerKeepOpen hook installed rva=0x{:X}", target - image.base);
+        } else {
+            ports::logInfo("containerKeepOpen hook installed addr=0x{:X}", target);
+        }
         return true;
     }
 }
 
-// Capability checks run frequently. Retry a failed installation only after a disable/reset.
+// Capability checks run frequently. Retry a failed installation only after teardown.
 bool ensureInstalledLocked() {
     if (gHookFailed.load(std::memory_order_acquire)) return false;
     if (gInstalled.load(std::memory_order_acquire)) return true;
@@ -124,7 +119,12 @@ bool setReplayContainerKeepOpen(bool enable) {
     std::lock_guard lock(gHookMutex);
     if (enable && !ensureInstalledLocked()) return false;
     gKeepOpen.store(enable, std::memory_order_release);
-    if (enable) return true;
+    return true;
+}
+
+bool tryUnhookReplayContainerKeepOpen() {
+    std::lock_guard lock(gHookMutex);
+    gKeepOpen.store(false, std::memory_order_release);
     if (containerKeepOpen::isInstalled() && !ContainerHook::unhook()) {
         gHookFailed.store(true, std::memory_order_release);
         ports::logError("Unable to remove the container keep-open hook");
@@ -135,7 +135,7 @@ bool setReplayContainerKeepOpen(bool enable) {
     return true;
 }
 
-void releaseReplayContainerKeepOpen() { (void)setReplayContainerKeepOpen(false); }
+void releaseReplayContainerKeepOpen() { (void)tryUnhookReplayContainerKeepOpen(); }
 
 uint64_t replayContainerKeepOpenOverrides() { return gOverrides.load(std::memory_order_relaxed); }
 

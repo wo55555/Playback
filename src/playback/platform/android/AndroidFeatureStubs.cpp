@@ -102,6 +102,8 @@ bool setReplayContainerKeepOpen(bool enable) {
     return platform::android::AndroidGameRuntime::instance().setContainerKeepOpen(enable);
 }
 
+bool tryUnhookReplayContainerKeepOpen() { return true; }
+
 void releaseReplayContainerKeepOpen() { platform::android::AndroidGameRuntime::instance().releaseContainerKeepOpen(); }
 
 uint64_t replayContainerKeepOpenOverrides() {

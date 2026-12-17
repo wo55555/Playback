@@ -203,6 +203,7 @@ void* resolve(char const* first, char const* second) {
 
 void resolveApi() {
     auto bind = []<class Fn>(Fn& fn, char const* c, char const* cpp) { fn = reinterpret_cast<Fn>(resolve(c, cpp)); };
+    bind(gApi.systemUpdate, "FMOD_System_Update", "_ZN4FMOD6System6updateEv");
     bind(gApi.getOutput, "FMOD_System_GetOutput", "_ZN4FMOD6System9getOutputEP15FMOD_OUTPUTTYPE");
     bind(gRawSetOutput, "FMOD_System_SetOutput", "_ZN4FMOD6System9setOutputE15FMOD_OUTPUTTYPE");
     if (gRawSetOutput) {

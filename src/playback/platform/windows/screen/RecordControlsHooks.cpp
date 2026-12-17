@@ -247,7 +247,7 @@ struct PauseRegisterEventsHook
     static constexpr typename Base::OriginFn identifier() noexcept { return &T::_registerEventHandlers; }
 
     void detour() {
-        detail::ScreenCallbackGate::Lease registration(gRecordCallbacks);
+        auto registration = gRecordCallbacks.enterCall();
         this->origin();
         if (registration) registerPauseControls(*this);
     }
@@ -268,8 +268,8 @@ struct PauseCtorHook : game::MemberHookBase<
     static constexpr typename Base::OriginFn identifier() noexcept { return &T::$ctor; }
 
     void* detour(std::shared_ptr<PauseScreenModel> model, bool overlaySocialDrawerOnce) {
-        detail::ScreenCallbackGate::Lease registration(gRecordCallbacks);
-        auto* result = this->origin(std::move(model), overlaySocialDrawerOnce);
+        auto  registration = gRecordCallbacks.enterCall();
+        auto* result       = this->origin(std::move(model), overlaySocialDrawerOnce);
         if (registration) registerPauseControls(*this);
         return result;
     }
@@ -283,7 +283,7 @@ struct HudRegisterEventsHook
     static constexpr typename Base::OriginFn identifier() noexcept { return &T::_registerEventHandlers; }
 
     void detour() {
-        detail::ScreenCallbackGate::Lease registration(gRecordCallbacks);
+        auto registration = gRecordCallbacks.enterCall();
         this->origin();
         if (registration) onHudRegisterEvents(*this);
     }
@@ -304,8 +304,8 @@ struct HudCtorHook : game::MemberHookBase<
     static constexpr typename Base::OriginFn identifier() noexcept { return &T::$ctor; }
 
     void* detour(std::shared_ptr<ClientInstanceScreenModel> model) {
-        detail::ScreenCallbackGate::Lease registration(gRecordCallbacks);
-        auto* result = this->origin(std::move(model));
+        auto  registration = gRecordCallbacks.enterCall();
+        auto* result       = this->origin(std::move(model));
         if (registration) onHudRegisterEvents(*this);
         return result;
     }
@@ -372,7 +372,7 @@ LL_TYPE_INSTANCE_HOOK(
     &HudScreenController::$tick,
     ::ui::DirtyFlag
 ) {
-    detail::ScreenCallbackGate::Lease call(gRecordCallbacks);
+    auto call   = gRecordCallbacks.enterCall();
     auto result = origin();
     if (!call) return result;
     // HUD bindings only re-evaluate on a dirty tick; refresh once per displayed second or state change.
@@ -420,7 +420,7 @@ bool tryUnhookRecordControls() {
     if (gTickHooked) gTickHooked = !HudRecordIndicatorTickHook::unhook();
     if (gHudHooked) gHudHooked = !uninstallHudRegisterEventsHook();
     if (gPauseHooked) gPauseHooked = !uninstallPauseRegisterEventsHook();
-    if (gTickHooked || gHudHooked || gPauseHooked || !gRecordCallbacks.idle()) return false;
+    if (!gRecordCallbacks.waitCallsIdle() || gTickHooked || gHudHooked || gPauseHooked) return false;
     gLastHudSignature = -1;
     return true;
 }

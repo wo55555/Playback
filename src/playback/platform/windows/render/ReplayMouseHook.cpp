@@ -33,6 +33,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace playback::editor::graphics {
@@ -94,6 +95,7 @@ std::atomic_bool            gLastCursorVisible{true};
 
 // ImGui picks the cursor on the render thread, but SetCursor only takes effect on the window's own thread.
 std::mutex           gCursorProcMutex;
+HWND                 gDestroyingCursorWindow{}; // Protected by gCursorProcMutex.
 std::atomic<HWND>    gCursorWindow{};
 std::atomic<WNDPROC> gCursorOriginalProc{};
 std::atomic<int>     gUiCursor{ImGuiMouseCursor_Arrow};
@@ -380,13 +382,7 @@ bool isCursorInClient(HWND window) {
         && PtInRect(&client, point);
 }
 
-LRESULT CALLBACK cursorWndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
-    // Forwarding can re-enter this proc. Count each frame without holding a lock across CallWindowProcW.
-    ActiveCallback callback;
-    auto const     original = gCursorOriginalProc.load(std::memory_order_acquire);
-    if (!gInstalled.load(std::memory_order_acquire)) {
-        return CallWindowProcW(original, window, message, wParam, lParam);
-    }
+std::optional<LRESULT> handleCursorMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_CLOSE && runtime::deferWindowClose(window)) return 0;
     if (message == WM_SETCURSOR && LOWORD(lParam) == HTCLIENT && applyUiCursor(window)) return TRUE;
     // WM_SETCURSOR only follows mouse movement, and not at all while the mouse is captured.
@@ -460,6 +456,23 @@ LRESULT CALLBACK cursorWndProc(HWND window, UINT message, WPARAM wParam, LPARAM 
         break;
     }
 
+    return std::nullopt;
+}
+
+[[nodiscard]] bool removeCursorProc(HWND destroyingWindow = nullptr);
+
+LRESULT CALLBACK cursorWndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    std::optional<ActiveCallback> callback{std::in_place};
+    WNDPROC const                 original = gCursorOriginalProc.load(std::memory_order_acquire);
+    if (message == WM_DESTROY || message == WM_NCDESTROY) {
+        (void)removeCursorProc(window);
+    } else if (gInstalled.load(std::memory_order_acquire)) {
+        if (auto const result = handleCursorMessage(window, message, wParam, lParam)) return *result;
+    }
+
+    // The original proc can synchronously disable Playback, including through a nested WM_DESTROY.
+    // Only count our own work so teardown never waits for the forwarding frame that invoked it.
+    callback.reset();
     return CallWindowProcW(original, window, message, wParam, lParam);
 }
 
@@ -468,7 +481,7 @@ void installCursorProc(HWND window) {
     if (!gInstalled.load(std::memory_order_acquire)) return;
     // A still-live window may have been subclassed over us, so it keeps the proc rather than moving it.
     HWND const current = gCursorWindow.load(std::memory_order_acquire);
-    if (!window || current == window || (current && IsWindow(current))) return;
+    if (!window || window == gDestroyingCursorWindow || current == window || (current && IsWindow(current))) return;
     // A detached proc may still be draining after a timeout. Preserve its forwarding target until then.
     if (gCursorOriginalProc.load(std::memory_order_acquire) && gActiveCallbacks.load(std::memory_order_acquire)) return;
 
@@ -483,9 +496,14 @@ void installCursorProc(HWND window) {
     gCursorWindow.store(window, std::memory_order_release);
 }
 
-[[nodiscard]] bool removeCursorProc() {
+[[nodiscard]] bool removeCursorProc(HWND destroyingWindow) {
     std::scoped_lock lock(gCursorProcMutex);
-    HWND const window = gCursorWindow.load(std::memory_order_acquire);
+    HWND const       window = gCursorWindow.load(std::memory_order_acquire);
+    if (destroyingWindow) {
+        if (window != destroyingWindow) return true;
+        // A render frame can race the original WM_DESTROY handler before it disables input.
+        gDestroyingCursorWindow = destroyingWindow;
+    }
     if (!window || !IsWindow(window)) {
         gCursorWindow.store(nullptr, std::memory_order_release);
         return true;
@@ -743,10 +761,21 @@ bool hookReplayMouse(bool enable) {
     resetOwnershipRequests();
     clearQueuedEvents();
     resetTouchAndKeyboardState();
-    if (gCallbackDepth != 0) return false;
+    if (gCallbackDepth != 0) {
+        ports::logError("Cannot drain replay input callbacks from inside a callback (depth={})", gCallbackDepth);
+        return false;
+    }
     removeListeners();
     bool const drained = waitForCallbacks();
+    if (!drained) {
+        ports::logError(
+            "Timed out draining replay input callbacks after {}s (active={})",
+            CallbackDrainTimeout.count(),
+            gActiveCallbacks.load(std::memory_order_acquire)
+        );
+    }
     if (grabHookInstalled && ReplayMouseGrabHook::unhook()) grabHookInstalled = false;
+    if (grabHookInstalled) ports::logError("Failed to remove ReplayMouseGrabHook (ClientInstance::grabMouse)");
     input::resetInputState();
     return cursorRemoved && drained && !grabHookInstalled;
 }

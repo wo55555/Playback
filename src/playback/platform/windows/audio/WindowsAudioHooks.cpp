@@ -415,6 +415,7 @@ bool install() {
         ports::logWarn("Export audio hooks: fmod.dll is not loaded; audio export disabled");
         return false;
     }
+    resolve(fmod, "FMOD_System_Update", gApi.systemUpdate);
     resolve(fmod, "FMOD_System_GetOutput", gApi.getOutput);
     resolve(fmod, "FMOD_System_SetOutput", gApi.setOutput);
     resolve(fmod, "FMOD_System_GetDriver", gApi.getDriver);

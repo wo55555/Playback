@@ -368,7 +368,7 @@ bool WindowsPlaybackApp::unhook() {
     cleanup.check(tryUnhookReplayFirstPersonHands(), "first-person hand hooks");
     cleanup.check(tryUnhookReplayAttachables(), "attachable hooks");
     cleanup.check(visuals::hookReplaySubjectHide(false, visuals::SubjectHideReason::Session), "subject hide hooks");
-    cleanup.check(visuals::setReplayContainerKeepOpen(false), "container keep-open hook");
+    cleanup.check(visuals::tryUnhookReplayContainerKeepOpen(), "container keep-open hook");
     cleanup.check(tryUnhookReplayHud(), "replay HUD hooks");
     cleanup.check(exporting::hookIdleDetection(false), "idle detection guard");
     cleanup.check(screen::hookMainMenu(false), "main menu hooks");

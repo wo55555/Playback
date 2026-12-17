@@ -4,6 +4,7 @@
 
 #include "playback/audio/AudioHooks.h"
 #include "playback/audio/FmodMinimal.h"
+#include "playback/exporting/ExportActivity.h"
 #include "playback/ports/PlatformHost.h"
 
 #include <atomic>
@@ -20,7 +21,7 @@ using namespace playback::audio::fmod;
 using core::audio::GainStageAction;
 using OwnerStatus = core::audio::GainStageLifecycle::OwnerSystemStatus;
 
-// The mixer only publishes release. The owning thread tracks the next cleanup step.
+// The release callback only publishes completion. The owning thread tracks the next cleanup step.
 enum class DspPhase { Attached, RemovePending, ReleasePending };
 struct StageRamp : core::audio::GainRampState {
     std::atomic_bool released{false};
@@ -82,10 +83,15 @@ OwnerStatus ownerStatus(audio::hooks::FmodSystemSnapshot owner) noexcept {
     return OwnerStatus::Releasing;
 }
 
-// An accepted release is still pending until the mixer acknowledges it. Never submit it twice.
-bool releaseDsp(CApi const& api, StageRamp& ramp, void* dsp) {
+// An accepted release is still pending until gainRelease runs. Never submit it twice.
+bool releaseDsp(CApi const& api, audio::hooks::FmodSystemSnapshot owner, StageRamp& ramp, void* dsp) {
     if (ramp.released.load(std::memory_order_acquire)) return true;
     if (!ramp.releaseSubmitted && api.dspRelease) ramp.releaseSubmitted = api.dspRelease(dsp) == FMOD_OK;
+    // FMOD 2.02 can defer gainRelease until the next update, even after the game loop stops.
+    if (ramp.releaseSubmitted && !ramp.released.load(std::memory_order_acquire) && api.systemUpdate
+        && ownerStatus(owner) == OwnerStatus::Live && !exporting::isExportActivityActive()) {
+        (void)api.systemUpdate(owner.system);
+    }
     return ramp.released.load(std::memory_order_acquire);
 }
 
@@ -100,7 +106,7 @@ bool detachDsp(audio::hooks::FmodSystemSnapshot owner, StageRamp& ramp, void* ma
         if (!master || !api.groupRemoveDSP || api.groupRemoveDSP(master, dsp) != FMOD_OK) return false;
         ramp.phase = DspPhase::ReleasePending;
     }
-    return ownerStatus(owner) == OwnerStatus::Live && releaseDsp(api, ramp, dsp);
+    return ownerStatus(owner) == OwnerStatus::Live && releaseDsp(api, owner, ramp, dsp);
 }
 
 bool attachDsp(CApi const& api, audio::hooks::FmodSystemSnapshot snap, Ramp& ramp, void*& master, void*& dsp) {
@@ -125,7 +131,7 @@ bool attachDsp(CApi const& api, audio::hooks::FmodSystemSnapshot snap, Ramp& ram
     if (api.groupAddDSP(master, FMOD_CHANNELCONTROL_DSP_HEAD, created) != FMOD_OK) {
         // Our lease still protects a retiring generation while another thread waits for us to drain.
         auto const status = ownerStatus(snap);
-        if ((status == OwnerStatus::Live || status == OwnerStatus::Releasing) && releaseDsp(api, *ramp, created))
+        if ((status == OwnerStatus::Live || status == OwnerStatus::Releasing) && releaseDsp(api, snap, *ramp, created))
             dsp = nullptr;
         return false;
     }

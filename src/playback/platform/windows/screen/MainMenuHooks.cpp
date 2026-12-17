@@ -43,7 +43,7 @@ MenuBindings& menuBindings() {
 }
 
 struct MenuBinding {
-    detail::ScreenCallbackGate::Lease retained{gMenuCallbacks};
+    detail::ScreenCallbackGate::Lease retained = gMenuCallbacks.acquireRetained();
     MinecraftScreenController*        controller{};
 
     ~MenuBinding() {
@@ -76,7 +76,7 @@ void ensureEvents(MinecraftScreenController& ctrl) {
         binding->controller = &ctrl;
     }
     ctrl.registerButtonPressedHandler(ctrl._getNameId(std::string(kButtonOpenReplays)), [binding](UIPropertyBag*) {
-        detail::ScreenCallbackGate::Lease call(binding->retained);
+        auto call = binding->retained.enterCall();
         if (!call) return ::ui::ViewRequest::None;
         editor::submitEditorAction({state::EditorActionType::OpenReplayBrowser});
         return kConsumeAndRefreshFocus;
@@ -97,7 +97,7 @@ struct StartMenuRegisterEventsHook
     static constexpr typename Base::OriginFn identifier() noexcept { return &T::_registerEventHandlers; }
 
     void detour() {
-        detail::ScreenCallbackGate::Lease registration(gMenuCallbacks);
+        auto registration = gMenuCallbacks.enterCall();
         this->origin();
         if (registration) ensureEvents(*this);
     }
@@ -112,7 +112,7 @@ struct StartMenuOnCreationHook
     static constexpr typename Base::OriginFn identifier() noexcept { return &T::$onCreation; }
 
     void detour() {
-        detail::ScreenCallbackGate::Lease registration(gMenuCallbacks);
+        auto registration = gMenuCallbacks.enterCall();
         this->origin();
         if (registration) ensureEvents(*this);
     }
@@ -153,7 +153,7 @@ LL_TYPE_INSTANCE_HOOK(
     &MainMenuScreenController::$onOpen,
     void
 ) {
-    detail::ScreenCallbackGate::Lease registration(gMenuCallbacks);
+    auto registration = gMenuCallbacks.enterCall();
     origin();
     if (registration) ensureEvents(*this);
 }
@@ -165,7 +165,7 @@ LL_TYPE_INSTANCE_HOOK(
     &StartMenuScreenController::$tick,
     ::ui::DirtyFlag
 ) {
-    detail::ScreenCallbackGate::Lease call(gMenuCallbacks);
+    auto call = gMenuCallbacks.enterCall();
     if (!call) return origin();
     auto* bridge = replay::tryActiveReplayHookBridge();
     if (bridge && hasEvents(*this)) {
@@ -191,7 +191,7 @@ LL_TYPE_INSTANCE_HOOK(
     bool               forceHandleWhenMotionless,
     bool               isRightStickScrolling
 ) {
-    detail::ScreenCallbackGate::Lease call(gMenuCallbacks);
+    auto call = gMenuCallbacks.enterCall();
     if (call && editor::isReplayBrowserVisible()) return;
     origin(position, focusImpact, forceHandleWhenMotionless, isRightStickScrolling);
 }
@@ -213,7 +213,7 @@ MenuHookSlot makeMenuSlot(char const* name) {
 } // namespace
 
 bool isMainMenuHooksReady() noexcept {
-    detail::ScreenCallbackGate::Lease call(gMenuCallbacks);
+    auto call = gMenuCallbacks.enterCall();
     if (!call) return false;
     auto* bridge = replay::tryActiveReplayHookBridge();
     return bridge && bridge == gMenuBridge.load() && !gMenuModel.load().expired();
@@ -259,7 +259,7 @@ bool hookMainMenu(bool enable) {
             }
         }
     }
-    if (!ok || !gMenuCallbacks.idle()) return false;
+    if (!gMenuCallbacks.waitCallsIdle() || !ok) return false;
     gMenuBridge.store(nullptr);
     gMenuModel.store({});
     return true;

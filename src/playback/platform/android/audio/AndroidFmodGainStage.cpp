@@ -4,6 +4,7 @@
 
 #include "playback/audio/AudioHooks.h"
 #include "playback/audio/FmodMinimal.h"
+#include "playback/exporting/ExportActivity.h"
 #include "playback/ports/PlatformHost.h"
 
 #include <atomic>
@@ -26,7 +27,7 @@ struct DspFunctions {
     FMOD_RESULT(PB_F_CALLBACK* getUserData)(FMOD_DSP_STATE*, void**);
 };
 
-// The mixer only publishes release. The owning thread tracks the next cleanup step.
+// The release callback only publishes completion. The owning thread tracks the next cleanup step.
 enum class DspPhase { Attached, RemovePending, ReleasePending };
 struct StageRamp : GainRampState {
     std::atomic_bool released{false};
@@ -89,10 +90,15 @@ OwnerStatus ownerStatus(void* system, uint64_t generation) noexcept {
     return OwnerStatus::Releasing;
 }
 
-// An accepted release is still pending until the mixer acknowledges it. Never submit it twice.
+// An accepted release is still pending until gainRelease runs. Never submit it twice.
 bool releaseDsp(CApi const& api, StageRamp& ramp, void* dsp) {
     if (ramp.released.load(std::memory_order_acquire)) return true;
     if (!ramp.releaseSubmitted && api.dspRelease) ramp.releaseSubmitted = api.dspRelease(dsp) == FMOD_OK;
+    // FMOD 2.02 can defer gainRelease until the next update, even after the game loop stops.
+    if (ramp.releaseSubmitted && !ramp.released.load(std::memory_order_acquire) && api.systemUpdate
+        && ownerStatus(ramp.system, ramp.generation) == OwnerStatus::Live && !exporting::isExportActivityActive()) {
+        (void)api.systemUpdate(ramp.system);
+    }
     return ramp.released.load(std::memory_order_acquire);
 }
 
