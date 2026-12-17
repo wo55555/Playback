@@ -183,7 +183,7 @@ public:
     AndroidGameRuntime(AndroidGameRuntime&&)                 = delete;
     AndroidGameRuntime& operator=(AndroidGameRuntime&&)      = delete;
 
-    bool initialize();
+    bool               initialize();
     [[nodiscard]] bool flushGameThreadTasks(uint32_t timeoutMs = 1000);
     // On timeout the runtime stays stopped; retain callback owners and retry shutdown.
     [[nodiscard]] bool shutdown();
@@ -622,7 +622,7 @@ private:
     std::atomic<bool>                       mHasWorldLaunchHooks{false};
     std::atomic<bool>                       mHasPacketReplayHooks{false};
     std::atomic<bool>                       mInWorld{false};
-    std::atomic<bool>                       mInServer{false};
+    std::atomic<bool>                       mInServer{false}; // Remote connection only; local worlds use mInWorld.
     std::atomic<bool>                       mIsLeaveGameDone{true};
     std::atomic<bool>                       mWorldsPathCaptured{false};
     std::atomic<bool>                       mRecordingPacketsActive{false};
@@ -925,11 +925,11 @@ private:
     std::atomic<bool>                       mEntityVisibilityFiltersActors{false};
     std::atomic<bool>                       mEntityVisibilityHideParticles{false};
 
-    std::atomic<bool>     mResourcePackRepoReady{false};
-    mutable std::mutex    mResourcePackMutex;
+    std::atomic<bool>              mResourcePackRepoReady{false};
+    mutable std::mutex             mResourcePackMutex;
     std::unique_ptr<PackOwnership> mPackOwnership;
-    std::filesystem::path mActivePackMountDir;
-    std::filesystem::path mActivePackSharedTempDir;
+    std::filesystem::path          mActivePackMountDir;
+    std::filesystem::path          mActivePackSharedTempDir;
 };
 
 } // namespace playback::platform::android

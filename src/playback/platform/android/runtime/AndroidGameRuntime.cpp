@@ -848,28 +848,32 @@ struct FmodDriveScopeGuard {
     return isSanePtr(llc) ? llc : nullptr;
 }
 
-[[nodiscard]] bool isAnyServerActive(void* mg, AndroidGameAnchors const& a) noexcept {
-    if (!isSanePtr(mg)) {
-        return false;
-    }
+[[nodiscard]] bool hasLocalServerInstance(void* mg, AndroidGameAnchors const& a) noexcept {
+    return isCodePtrInImage(a.mgGetServerInstanceVa, a)
+        && isSanePtr(reinterpret_cast<MgPtrFn>(stripTag(a.mgGetServerInstanceVa))(mg));
+}
+
+[[nodiscard]] bool reportsInServer(void* mg, AndroidGameAnchors const& a) noexcept {
     if (isCodePtrInImage(a.mgIsInServerVa, a) && reinterpret_cast<MgBoolFn>(stripTag(a.mgIsInServerVa))(mg)) {
         return true;
     }
-    if (isCodePtrInImage(a.mgGetServerInstanceVa, a)
-        && isSanePtr(reinterpret_cast<MgPtrFn>(stripTag(a.mgGetServerInstanceVa))(mg))) {
-        return true;
-    }
-    if (a.mgGameServerStartupOff >= 0) {
-        void* igss = reinterpret_cast<uint8_t*>(mg) + a.mgGameServerStartupOff;
-        if (isCodePtrInImage(a.igssIsInServerVa, a) && reinterpret_cast<MgBoolFn>(stripTag(a.igssIsInServerVa))(igss)) {
-            return true;
-        }
-        if (isCodePtrInImage(a.igssCanStartLocalServerVa, a)
-            && !reinterpret_cast<MgBoolFn>(stripTag(a.igssCanStartLocalServerVa))(igss)) {
-            return true;
-        }
-    }
-    return false;
+    if (a.mgGameServerStartupOff < 0 || !isCodePtrInImage(a.igssIsInServerVa, a)) return false;
+    void* igss = reinterpret_cast<uint8_t*>(mg) + a.mgGameServerStartupOff;
+    return reinterpret_cast<MgBoolFn>(stripTag(a.igssIsInServerVa))(igss);
+}
+
+[[nodiscard]] bool isRemoteServerActive(void* mg, AndroidGameAnchors const& a) noexcept {
+    // A hosted world is local even if an Android isInServer anchor also reports it as connected.
+    return isSanePtr(mg) && !hasLocalServerInstance(mg, a) && reportsInServer(mg, a);
+}
+
+[[nodiscard]] bool isAnyServerActive(void* mg, AndroidGameAnchors const& a) noexcept {
+    if (!isSanePtr(mg)) return false;
+    if (hasLocalServerInstance(mg, a) || reportsInServer(mg, a)) return true;
+    // Launch and deletion must also wait for integrated server startup/teardown.
+    if (a.mgGameServerStartupOff < 0 || !isCodePtrInImage(a.igssCanStartLocalServerVa, a)) return false;
+    void* igss = reinterpret_cast<uint8_t*>(mg) + a.mgGameServerStartupOff;
+    return !reinterpret_cast<MgBoolFn>(stripTag(a.igssCanStartLocalServerVa))(igss);
 }
 
 template <typename T>
@@ -4622,7 +4626,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     }
 
     void*      mg       = getMinecraftGamePtr(ci, anchors);
-    bool const inServer = isAnyServerActive(mg, anchors);
+    bool const inServer = isRemoteServerActive(mg, anchors);
     mInServer.store(inServer, std::memory_order_release);
 
     bool const prevLeaveDone = mIsLeaveGameDone.load(std::memory_order_relaxed);
@@ -4632,9 +4636,12 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         mIsLeaveGameDone.store(leaveDoneNow, std::memory_order_release);
     }
 
-    bool const exitedWorldOrServer = (prevInWorld || prevInServer) && !inGame && !inServer;
-    bool const leaveFinishedEdge   = !prevLeaveDone && leaveDoneNow && !inGame && !inServer;
-    void*      clientLevel         = nullptr;
+    bool const wasActive           = prevInWorld || prevInServer;
+    bool const active              = inGame || inServer;
+    bool const exitedWorldOrServer = wasActive && !active;
+    // Leave completion can lag the client exit that already cleared this session.
+    bool const leaveFinishedEdge = !prevLeaveDone && leaveDoneNow && !active && worldSessionId() != 0;
+    void*      clientLevel       = nullptr;
     if (inGame && isCodePtrInImage(anchors.ciGetLevelVa, anchors) && anchors.ciGetLevelSlot >= 0) {
         uintptr_t       getLevel = anchors.ciGetLevelVa;
         uintptr_t const ciVt     = readField<uintptr_t>(ci, 0);
@@ -4648,7 +4655,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     {
         std::lock_guard lock(mTickDedupMutex);
         if (mStopping.load(std::memory_order_acquire)) return ret;
-        if ((inGame || inServer) && ((!prevInWorld && !prevInServer) || worldSessionId() == 0)) {
+        if (active && (!wasActive || worldSessionId() == 0)) {
             auto const session = mWorldSessionCounter.fetch_add(1, std::memory_order_relaxed) + 1;
             mWorldSessionId.store(session, std::memory_order_release);
         }

@@ -8,7 +8,9 @@
 #include "playback/ports/PlatformHost.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
+#include <thread>
 #include <utility>
 
 namespace playback::platform::android {
@@ -102,7 +104,7 @@ bool releaseDsp(CApi const& api, StageRamp& ramp, void* dsp) {
     return ramp.released.load(std::memory_order_acquire);
 }
 
-bool detachDsp(StageRamp& ramp, uint64_t generation, void* master, void* dsp) {
+bool detachDsp(StageRamp& ramp, uint64_t generation, void* master, void* dsp, bool waitForRelease) {
     ramp.setTarget(1.0f);
     if (ramp.released.load(std::memory_order_acquire)) return true;
     auto lease = audio::hooks::acquireSystemLease(ramp.system, generation);
@@ -113,7 +115,50 @@ bool detachDsp(StageRamp& ramp, uint64_t generation, void* master, void* dsp) {
         if (!master || !api.groupRemoveDSP || api.groupRemoveDSP(master, dsp) != FMOD_OK) return false;
         ramp.phase = DspPhase::ReleasePending;
     }
-    return ownerStatus(ramp.system, generation) == OwnerStatus::Live && releaseDsp(api, ramp, dsp);
+    if (ownerStatus(ramp.system, generation) != OwnerStatus::Live) return false;
+    if (releaseDsp(api, ramp, dsp)) return true;
+    if (!waitForRelease || !ramp.releaseSubmitted || !api.systemUpdate) return false;
+
+    // The mixer may still own this block. Let System::release drain our lease between updates.
+    lease.reset();
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (ramp.released.load(std::memory_order_acquire)) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (ramp.released.load(std::memory_order_acquire)) return true;
+        if (exporting::isExportActivityActive() || ownerStatus(ramp.system, generation) != OwnerStatus::Live)
+            return false;
+        auto pollLease = audio::hooks::acquireSystemLease(ramp.system, generation);
+        if (!pollLease || ownerStatus(ramp.system, generation) != OwnerStatus::Live) return false;
+        (void)api.systemUpdate(ramp.system);
+        if (ramp.released.load(std::memory_order_acquire)) return true;
+    }
+    return false;
+}
+
+bool resetDsp(
+    core::audio::GainStageLifecycle& lifecycle,
+    StageRamp*                       ramp,
+    void*                            master,
+    void*                            dsp,
+    bool                             waitForRelease
+) {
+    lifecycle.setTargetGain(1.0f);
+    if (ramp) ramp->setTarget(1.0f);
+    if (!dsp) return true;
+    auto const generation = ramp->generation;
+    auto const status     = ownerStatus(ramp->system, generation);
+    // A failed attachment can still have an unreleased DSP; preserve its generation across retries.
+    if (lifecycle.state() == core::audio::GainStageState::Attached) {
+        auto const live     = audio::hooks::currentSystemSnapshot();
+        auto const decision = lifecycle.planReset(live.system != nullptr, live.generation, status);
+        if (decision.action == GainStageAction::None) return false;
+    } else if (status == OwnerStatus::Releasing) return false;
+    if (status == OwnerStatus::Live && !detachDsp(*ramp, generation, master, dsp, waitForRelease)) {
+        auto const after = ownerStatus(ramp->system, generation);
+        return after == OwnerStatus::ConfirmedReleased || after == OwnerStatus::Unhooked;
+    }
+    return true;
 }
 
 } // namespace
@@ -171,7 +216,11 @@ void AndroidFmodGainStage::forgetStage() noexcept {
 }
 
 bool AndroidFmodGainStage::apply(float gain, bool active) noexcept try {
-    if (!active) return reset();
+    if (!active) {
+        if (!resetDsp(mLifecycle, static_cast<StageRamp*>(mRamp.get()), mMaster, mDsp, false)) return false;
+        forgetStage();
+        return true;
+    }
     if (!std::isfinite(gain) || gain < 0.0f) return false;
     mLifecycle.setTargetGain(gain);
     auto const& api   = audio::hooks::fmodApi();
@@ -183,7 +232,7 @@ bool AndroidFmodGainStage::apply(float gain, bool active) noexcept try {
         auto const status     = ramp ? ownerStatus(ramp->system, generation) : OwnerStatus::Unhooked;
         if (ramp && ramp->phase != DspPhase::Attached) {
             if (status == OwnerStatus::Releasing || status == OwnerStatus::Unhooked) return false;
-            if (status == OwnerStatus::Live && !detachDsp(*ramp, generation, mMaster, mDsp)) return false;
+            if (status == OwnerStatus::Live && !detachDsp(*ramp, generation, mMaster, mDsp, false)) return false;
             // Finishing an asynchronous release must not retry a failed attachment on this generation.
             bool const preserveFailed =
                 mLifecycle.state() == core::audio::GainStageState::Failed && mLifecycle.ownerGeneration() == generation;
@@ -211,7 +260,7 @@ bool AndroidFmodGainStage::apply(float gain, bool active) noexcept try {
             forgetStage();
             continue;
         case GainStageAction::Detach:
-            if (!detachDsp(*ramp, generation, mMaster, mDsp)) return false;
+            if (!detachDsp(*ramp, generation, mMaster, mDsp, false)) return false;
             forgetStage();
             continue;
         case GainStageAction::Attach:
@@ -235,20 +284,7 @@ bool AndroidFmodGainStage::apply(float gain, bool active) noexcept try {
 }
 
 bool AndroidFmodGainStage::reset() noexcept {
-    mLifecycle.setTargetGain(1.0f);
-    if (mRamp) mRamp->setTarget(1.0f);
-    if (mDsp) {
-        auto&      ramp       = static_cast<StageRamp&>(*mRamp);
-        auto const generation = ramp.generation;
-        auto const status     = ownerStatus(ramp.system, generation);
-        // A failed attachment can still have an unreleased DSP; preserve its generation across retries.
-        if (mLifecycle.state() == core::audio::GainStageState::Attached) {
-            auto const live     = audio::hooks::currentSystemSnapshot();
-            auto const decision = mLifecycle.planReset(live.system != nullptr, live.generation, status);
-            if (decision.action == GainStageAction::None) return false;
-        } else if (status == OwnerStatus::Releasing) return false;
-        if (status == OwnerStatus::Live && !detachDsp(ramp, generation, mMaster, mDsp)) return false;
-    }
+    if (!resetDsp(mLifecycle, static_cast<StageRamp*>(mRamp.get()), mMaster, mDsp, true)) return false;
     forgetStage();
     return true;
 }
