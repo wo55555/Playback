@@ -2,6 +2,7 @@
 
 #include "playback/core/util/PathUtf8.h"
 #include "playback/exporting/EncoderCatalog.h"
+#include "playback/media/AvCustomIo.h"
 #include "playback/media/AvRaii.h"
 #include "playback/media/AvSupport.h"
 #include "playback/ports/PlatformHost.h"
@@ -9,7 +10,6 @@
 extern "C" {
 #include <libavutil/channel_layout.h>
 #include <libavutil/mathematics.h>
-#include <libavutil/mem.h>
 }
 
 #include <algorithm>
@@ -21,8 +21,6 @@ extern "C" {
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
-#include <limits>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -237,24 +235,11 @@ pickAudioSampleFormat(AVCodecContext const* encCtx, AVCodec const* encoder, expo
     return drainAudioPackets(encCtx, outCtx, outAudioStream, outPkt, wroteAudio);
 }
 
-// As in AvVideoSession, MOV faststart needs a second cursor for reading during the trailer.
-// Both cursors must use the exclusively created file, including when FFmpeg calls io_open.
 struct MuxScratch {
-    struct Cursor {
-        MuxScratch& io;
-        int64_t     position{};
-    };
-
-    std::filesystem::path                              path;
-    std::unique_ptr<std::FILE, decltype(&std::fclose)> file{nullptr, &std::fclose};
-    media::AvFormatOutputPtr                           format;
-    Cursor                                             writer{*this};
-    Cursor                                             reader{*this};
-    int64_t                                            physical{};
-    int64_t                                            size{};
-    bool                                               reading{};
-    bool                                               failed{};
-    bool                                               published{};
+    std::filesystem::path    path;
+    media::AvFormatOutputPtr format;
+    media::AvCustomIo        io;
+    bool                     published{};
 
     ~MuxScratch() {
         close();
@@ -281,8 +266,8 @@ struct MuxScratch {
             auto       candidate  = base;
             candidate            += ".mux." + std::to_string(token) + "-" + std::to_string(id);
             candidate            += extension;
-            file.reset(ports::openExclusiveBinaryFile(candidate, ec));
-            if (file) {
+            if (auto* file = ports::openExclusiveBinaryFile(candidate, ec)) {
+                io.reserve({file, &std::fclose});
                 path = std::move(candidate);
                 return true;
             }
@@ -291,132 +276,12 @@ struct MuxScratch {
         return false;
     }
 
-    int fail() noexcept {
-        failed = true;
-        return AVERROR(EIO);
-    }
-
-    bool positionFile(int64_t target, bool forRead) noexcept {
-        if (failed) return false;
-        if (physical == target && reading == forRead) return true;
-        // Split relative seeks for 32-bit long. A zero step synchronizes changes of direction.
-        do {
-            auto const step = std::clamp<int64_t>(
-                target - physical,
-                -std::numeric_limits<long>::max(),
-                std::numeric_limits<long>::max()
-            );
-            if (std::fseek(file.get(), static_cast<long>(step), SEEK_CUR) != 0) return false;
-            physical += step;
-        } while (physical != target);
-        reading = forRead;
-        return true;
-    }
-
-    static int readPacket(void* opaque, uint8_t* buffer, int count) noexcept {
-        auto& cursor = *static_cast<Cursor*>(opaque);
-        auto& io     = cursor.io;
-        if (!io.positionFile(cursor.position, true)) return io.fail();
-        auto const got = std::fread(buffer, 1, static_cast<size_t>(count), io.file.get());
-        if (std::ferror(io.file.get())) return io.fail();
-        io.physical = cursor.position += static_cast<int64_t>(got);
-        return got ? static_cast<int>(got) : AVERROR_EOF;
-    }
-
-    static int writePacket(void* opaque, uint8_t const* buffer, int count) noexcept {
-        auto& cursor = *static_cast<Cursor*>(opaque);
-        auto& io     = cursor.io;
-        if (cursor.position > std::numeric_limits<int64_t>::max() - count || !io.positionFile(cursor.position, false)) {
-            return io.fail();
-        }
-        auto const bytes = static_cast<size_t>(count);
-        if (std::fwrite(buffer, 1, bytes, io.file.get()) != bytes) return io.fail();
-        io.physical = cursor.position += count;
-        io.size                        = std::max(io.size, io.physical);
-        return count;
-    }
-
-    static int64_t seek(void* opaque, int64_t offset, int whence) noexcept {
-        auto&   cursor = *static_cast<Cursor*>(opaque);
-        int64_t base{};
-        switch (whence & ~AVSEEK_FORCE) {
-        case AVSEEK_SIZE:
-            return cursor.io.size;
-        case SEEK_SET:
-            break;
-        case SEEK_CUR:
-            base = cursor.position;
-            break;
-        case SEEK_END:
-            base = cursor.io.size;
-            break;
-        default:
-            return AVERROR(EINVAL);
-        }
-        if (offset < -base || offset > std::numeric_limits<int64_t>::max() - base) return AVERROR(EINVAL);
-        cursor.position = base + offset;
-        return cursor.position;
-    }
-
-    static AVIOContext* makeContext(Cursor& cursor, bool write) noexcept {
-        constexpr int capacity = 64 * 1024;
-        auto*         buffer   = static_cast<uint8_t*>(av_malloc(capacity));
-        if (!buffer) return nullptr;
-        auto* ctx = avio_alloc_context(
-            buffer,
-            capacity,
-            write ? 1 : 0,
-            &cursor,
-            readPacket,
-            write ? writePacket : nullptr,
-            seek
-        );
-        if (!ctx) av_free(buffer);
-        return ctx;
-    }
-
-    static void freeContext(AVIOContext*& ctx) noexcept {
-        av_freep(&ctx->buffer);
-        avio_context_free(&ctx);
-    }
-
-    static int openReader(AVFormatContext* fmt, AVIOContext** pb, char const*, int flags, AVDictionary**) noexcept {
-        if ((flags & AVIO_FLAG_READ_WRITE) != AVIO_FLAG_READ) return AVERROR(EINVAL);
-        auto& io           = *static_cast<MuxScratch*>(fmt->opaque);
-        io.reader.position = 0;
-        *pb                = makeContext(io.reader, false);
-        return *pb ? 0 : AVERROR(ENOMEM);
-    }
-
-    static int closeReader(AVFormatContext*, AVIOContext* pb) noexcept {
-        freeContext(pb);
-        return 0;
-    }
-
-    bool attach() noexcept {
-        format->pb = makeContext(writer, true);
-        if (!format->pb) return false;
-        format->flags     |= AVFMT_FLAG_CUSTOM_IO;
-        format->opaque     = this;
-        format->io_open    = openReader;
-        format->io_close2  = closeReader;
-        return true;
-    }
+    bool attach() noexcept { return io.attach(format.get()); }
 
     int close() noexcept {
-        int error{};
-        if (format && format->pb) {
-            avio_flush(format->pb);
-            error = format->pb->error;
-            freeContext(format->pb); // Detach before the shared format deleter can call avio_closep.
-        }
+        int const error = io.close(format.get());
         format.reset();
-        if (file) {
-            if (std::fflush(file.get()) != 0) failed = true;
-            if (std::ferror(file.get())) failed = true;
-            if (std::fclose(file.release()) != 0) failed = true;
-        }
-        return error < 0 ? error : (failed ? AVERROR(EIO) : 0);
+        return error;
     }
 };
 

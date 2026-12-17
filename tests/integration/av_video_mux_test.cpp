@@ -4,19 +4,25 @@
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
+#include "playback/media/AvCustomIo.h"
 #include "playback/media/AvRaii.h"
 #include "playback/media/AvSupport.h"
 
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <numbers>
 #include <optional>
 #include <string>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "testing/fakes/fake_platform_host.h"
@@ -28,9 +34,105 @@ namespace {
 
 using audio::exportcap::WavWriter;
 using audio::exportmux::muxAudioIntoVideo;
+using media::AvCustomIo;
 using testing::ScopedTempDir;
 using testing::fakes::FakePlatformHost;
 using testing::fakes::ScopedFakePlatformHost;
+
+static_assert(!std::is_copy_constructible_v<AvCustomIo> && !std::is_move_constructible_v<AvCustomIo>);
+
+AvCustomIo::File openTestFile(ScopedTempDir const& dir) {
+    auto const path = (dir.path() / "output.bin").string();
+    return {std::fopen(path.c_str(), "w+b"), &std::fclose};
+}
+
+TEST(AvCustomIoTest, FaststartReaderSharesBytesAndHasIndependentPosition) {
+    ScopedTempDir const dir("av_custom_io_reader");
+    AVFormatContext     fmt{};
+    AvCustomIo          io;
+    io.reserve(openTestFile(dir));
+    ASSERT_TRUE(io.attach(&fmt));
+    EXPECT_TRUE((fmt.flags & AVFMT_FLAG_CUSTOM_IO) != 0);
+    auto*         writer = fmt.pb;
+    uint8_t const data[]{1, 2, 3, 4};
+    avio_write(writer, data, 4);
+    avio_flush(writer);
+
+    AVIOContext* reader{};
+    EXPECT_EQ(fmt.io_open(&fmt, &reader, nullptr, AVIO_FLAG_READ_WRITE, nullptr), AVERROR(EINVAL));
+    ASSERT_EQ(fmt.io_open(&fmt, &reader, nullptr, AVIO_FLAG_READ, nullptr), 0);
+    EXPECT_TRUE(reader->write_packet == nullptr);
+    EXPECT_EQ(reader->seek(reader->opaque, 0, AVSEEK_SIZE | AVSEEK_FORCE), 4);
+    uint8_t buffer[8]{};
+    EXPECT_EQ(reader->read_packet(reader->opaque, buffer, 8), 4);
+    EXPECT_EQ(buffer[0], 1);
+    EXPECT_EQ(buffer[3], 4);
+    EXPECT_EQ(reader->read_packet(reader->opaque, buffer, 8), AVERROR_EOF);
+
+    // Switch direction twice without moving the physical offset.
+    EXPECT_EQ(reader->seek(reader->opaque, 0, SEEK_SET), 0);
+    EXPECT_EQ(reader->read_packet(reader->opaque, buffer, 1), 1);
+    EXPECT_EQ(writer->seek(writer->opaque, -3, SEEK_END), 1);
+    EXPECT_EQ(writer->write_packet(writer->opaque, data + 3, 1), 1);
+    EXPECT_EQ(reader->seek(reader->opaque, 1, SEEK_CUR), 2);
+    EXPECT_EQ(reader->read_packet(reader->opaque, buffer, 1), 1);
+    EXPECT_EQ(buffer[0], 3);
+    EXPECT_EQ(writer->seek(writer->opaque, 0, AVSEEK_SIZE), 4);
+    EXPECT_EQ(writer->seek(writer->opaque, 0, SEEK_CUR), 2);
+    EXPECT_EQ(fmt.io_close2(&fmt, reader), 0);
+
+    ASSERT_EQ(fmt.io_open(&fmt, &reader, nullptr, AVIO_FLAG_READ, nullptr), 0);
+    EXPECT_EQ(reader->read_packet(reader->opaque, buffer, 2), 2);
+    EXPECT_EQ(buffer[0], 1);
+    EXPECT_EQ(buffer[1], 4);
+    EXPECT_EQ(fmt.io_close2(&fmt, reader), 0);
+    EXPECT_EQ(io.close(&fmt), 0);
+    EXPECT_TRUE(fmt.pb == nullptr);
+    EXPECT_EQ(io.close(&fmt), 0);
+}
+
+TEST(AvCustomIoTest, InvalidSeeksPreservePositionAndWriteOverflowIsSticky) {
+    ScopedTempDir const dir("av_custom_io_seek");
+    AVFormatContext     fmt{};
+    AvCustomIo          io;
+    ASSERT_TRUE(io.attach(&fmt, openTestFile(dir)));
+    auto*      pb  = fmt.pb;
+    auto const max = std::numeric_limits<int64_t>::max();
+    EXPECT_EQ(pb->seek(pb->opaque, -1, SEEK_SET), AVERROR(EINVAL));
+    EXPECT_EQ(pb->seek(pb->opaque, 0, 99), AVERROR(EINVAL));
+    EXPECT_EQ(pb->seek(pb->opaque, max, SEEK_SET | AVSEEK_FORCE), max);
+    EXPECT_EQ(pb->seek(pb->opaque, 1, SEEK_CUR), AVERROR(EINVAL));
+    EXPECT_EQ(pb->seek(pb->opaque, 0, SEEK_CUR), max);
+    uint8_t byte{};
+    EXPECT_EQ(pb->write_packet(pb->opaque, &byte, 1), AVERROR(EIO));
+    EXPECT_EQ(pb->seek(pb->opaque, 0, SEEK_SET), 0);
+    EXPECT_EQ(pb->write_packet(pb->opaque, &byte, 1), AVERROR(EIO));
+    pb->error = AVERROR(ENOSPC);
+    EXPECT_EQ(io.close(&fmt), AVERROR(ENOSPC));
+    EXPECT_TRUE(fmt.pb == nullptr);
+    EXPECT_EQ(io.close(nullptr), AVERROR(EIO));
+}
+
+TEST(AvCustomIoTest, CloseBeforeAttachAndFailedOwnershipTransferAreSafe) {
+    ScopedTempDir const dir("av_custom_io_close");
+    AVFormatContext     fmt{};
+    AvCustomIo          io;
+    EXPECT_EQ(io.close(nullptr), 0);
+    io.reserve(openTestFile(dir));
+    ASSERT_TRUE(io.isOpen());
+    EXPECT_FALSE(io.attach(nullptr));
+    EXPECT_EQ(io.close(&fmt), 0);
+    EXPECT_FALSE(io.isOpen());
+    EXPECT_EQ(io.close(nullptr), 0);
+
+    auto file = openTestFile(dir);
+    EXPECT_FALSE(io.attach(nullptr, std::move(file)));
+    ASSERT_TRUE(file != nullptr);
+    ASSERT_TRUE(io.attach(&fmt, std::move(file)));
+    EXPECT_TRUE(file == nullptr);
+    EXPECT_EQ(io.close(nullptr), 0);
+    EXPECT_TRUE(fmt.pb == nullptr);
+}
 
 struct ScopedVideoTestGuard {
     ScopedVideoTestGuard() {

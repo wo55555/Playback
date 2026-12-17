@@ -116,6 +116,7 @@
     "src/playback/keyframe/TimeOfDayTimelineEvaluator.cpp",
     "src/playback/keyframe/TimelapseTimelineEvaluator.cpp",
     "src/playback/keyframe/WeatherTimelineEvaluator.cpp",
+    "src/playback/media/AvCustomIo.cpp",
     "src/playback/media/AvSupport.cpp",
     "src/playback/packet/PacketLifecycle.cpp",
     "src/playback/platform/io/LibzipArchive.cpp",
