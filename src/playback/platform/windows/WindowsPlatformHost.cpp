@@ -475,23 +475,6 @@ ports::PlatformTraits WindowsPlatformHost::traits() const noexcept {
     };
 }
 
-bool WindowsPlatformHost::patchVtableSlot(void** slot, void* newFn, void** oldFnOut) {
-    if (!slot || !newFn) return false;
-    static std::mutex mutex;
-    std::lock_guard   lock(mutex);
-    DWORD             oldProtect = 0;
-    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProtect)) {
-        return false;
-    }
-    void* previous = std::atomic_ref<void*>(*slot).exchange(newFn, std::memory_order_acq_rel);
-    if (oldFnOut) {
-        *oldFnOut = previous;
-    }
-    DWORD ignoredProtect = 0;
-    (void)VirtualProtect(slot, sizeof(void*), oldProtect, &ignoredProtect);
-    return true;
-}
-
 void WindowsPlatformHost::requestFilePick(ports::FilePickRequest request, ports::FilePickCallback callback) {
     auto const       guard = mPickerGuard;
     std::unique_lock lock(guard->mutex);

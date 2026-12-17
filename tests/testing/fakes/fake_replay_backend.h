@@ -17,7 +17,6 @@ namespace playback::testing {
 class StubReplayBackend : public playback::ports::IReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
-    void                                           setUsingPersistentChunks(bool) override {}
     [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override { return {}; }
 
     void                                                  resetWorldLifecycle() override {}

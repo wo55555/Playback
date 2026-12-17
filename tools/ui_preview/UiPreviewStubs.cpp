@@ -107,13 +107,6 @@ public:
         };
     }
 
-    bool patchVtableSlot(void** slot, void* newFn, void** oldFnOut) override {
-        (void)slot;
-        (void)newFn;
-        (void)oldFnOut;
-        return false;
-    }
-
     void
     requestFilePick(playback::ports::FilePickRequest request, playback::ports::FilePickCallback callback) override {
         (void)request;

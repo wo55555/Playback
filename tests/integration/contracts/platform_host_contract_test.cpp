@@ -34,9 +34,6 @@ private:
     IPlatformHost* mPrevious{nullptr};
 };
 
-int sampleSlotTargetA(int v) { return v + 1; }
-int sampleSlotTargetB(int v) { return v + 2; }
-
 std::string readContents(std::filesystem::path const& path) {
     std::ifstream input(path, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(input), {});
@@ -386,7 +383,6 @@ TEST(PlatformHostContractTest, GlobalPortRegistrationScopedRestoreAndFallbackStu
     EXPECT_EQ(tryPlatformHost(), nullptr);
 
     auto& fallback = platformHost();
-    EXPECT_FALSE(fallback.patchVtableSlot(nullptr, nullptr, nullptr));
     EXPECT_FALSE(fallback.revealPath(temp.path()));
     EXPECT_FALSE(fallback.requestDeferredWindowClose(nullptr));
     EXPECT_EQ(fallback.currentProtocolVersion(), 0);
@@ -473,7 +469,7 @@ TEST(PlatformHostContractTest, FakeHostDirectoriesConfigLoggingAndTraits) {
     EXPECT_EQ(host.logs[3].second, "err 99");
 }
 
-TEST(PlatformHostContractTest, FilePickerRevealDeferredCloseAndVtablePatch) {
+TEST(PlatformHostContractTest, FilePickerRevealAndDeferredClose) {
     ScopedPlatformHostRestore restoreGuard;
     ScopedTempDir             temp("platform_host_ops");
     FakePlatformHost          host(temp.path());
@@ -507,19 +503,6 @@ TEST(PlatformHostContractTest, FilePickerRevealDeferredCloseAndVtablePatch) {
     EXPECT_EQ(host.revealedPaths[0], temp.child("data/replays"));
     ASSERT_EQ(host.deferredCloseWindows.size(), 1u);
     EXPECT_EQ(host.deferredCloseWindows[0], nativeWindow);
-
-    // Vtable slot patching rejects nullptr and swaps non-null slots.
-    EXPECT_FALSE(platformHost().patchVtableSlot(nullptr, nullptr, nullptr));
-
-    void* slot   = reinterpret_cast<void*>(&sampleSlotTargetA);
-    void* oldOut = nullptr;
-    ASSERT_TRUE(platformHost().patchVtableSlot(&slot, reinterpret_cast<void*>(&sampleSlotTargetB), &oldOut));
-    EXPECT_EQ(oldOut, reinterpret_cast<void*>(&sampleSlotTargetA));
-    EXPECT_EQ(slot, reinterpret_cast<void*>(&sampleSlotTargetB));
-    ASSERT_EQ(host.vtablePatches.size(), 1u);
-    EXPECT_EQ(host.vtablePatches[0].slot, &slot);
-    EXPECT_EQ(host.vtablePatches[0].oldFn, reinterpret_cast<void*>(&sampleSlotTargetA));
-    EXPECT_EQ(host.vtablePatches[0].newFn, reinterpret_cast<void*>(&sampleSlotTargetB));
 }
 
 TEST(ConfigStoreIntegrationTest, SavesLoadsConfigFileAndScaffoldsWorkspaceDirectories) {

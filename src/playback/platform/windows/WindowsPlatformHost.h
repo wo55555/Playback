@@ -34,8 +34,6 @@ public:
 
     [[nodiscard]] ports::PlatformTraits traits() const noexcept override;
 
-    bool patchVtableSlot(void** slot, void* newFn, void** oldFnOut) override;
-
     void requestFilePick(ports::FilePickRequest request, ports::FilePickCallback callback) override;
     bool revealPath(std::filesystem::path const& path) override;
     [[nodiscard]] ports::UiFontPaths uiFontPaths() const override;

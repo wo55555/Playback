@@ -1560,7 +1560,6 @@ TEST(ReplayMemorySoundPolicyTest, EffectiveVolumeAttenuatesNon3DSoundsOutsideFir
 class PackStatusReplayBackend final : public playback::testing::StubReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
-    void                                           setUsingPersistentChunks(bool) override {}
     [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
         return ports::ServerResourcePackStatus::None;
     }
@@ -1585,7 +1584,6 @@ public:
 class SpecCapturingReplayBackend final : public playback::testing::StubReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
-    void                                           setUsingPersistentChunks(bool) override {}
     [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
         return ports::ServerResourcePackStatus::None;
     }
@@ -2096,7 +2094,6 @@ TEST(GameRuntimeReplayBackendTest, ClearsTrackedObjectivesBeforeNextSnapshot) {
 class CountingReplayBackend final : public playback::testing::StubReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
-    void                                           setUsingPersistentChunks(bool) override {}
     [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
         return ports::ServerResourcePackStatus::None;
     }
@@ -2466,7 +2463,6 @@ TEST(ReplayBackendExportContractTest, ReportsSettledOnlyWhenBothQueuesDrain) {
 class SpawnCaptureReplayBackend final : public playback::testing::StubReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
-    void                                           setUsingPersistentChunks(bool) override {}
     [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
         return ports::ServerResourcePackStatus::None;
     }
@@ -2663,7 +2659,6 @@ public:
         caps.supportsPersistentChunks = supportsPersistentChunks;
         return caps;
     }
-    void setUsingPersistentChunks(bool enabled) override { usingPersistentChunksCalls.push_back(enabled); }
     [[nodiscard]] ports::ServerResourcePackStatus serverResourcePackStatus() const noexcept override {
         return ports::ServerResourcePackStatus::None;
     }
@@ -2726,11 +2721,10 @@ public:
         lastAdvancedTick = currentTick;
     }
 
-    bool              supportsPersistentChunks{false};
-    bool              deferNextSnapshot{false};
-    bool              interruptAfterFirstGamePacket{false};
-    bool              dispatchMemorySounds{true};
-    std::vector<bool> usingPersistentChunksCalls;
+    bool supportsPersistentChunks{false};
+    bool deferNextSnapshot{false};
+    bool interruptAfterFirstGamePacket{false};
+    bool dispatchMemorySounds{true};
 
     int                                            beginSnapshotCount{0};
     int                                            endSnapshotCount{0};
@@ -3620,7 +3614,6 @@ public:
     ports::ReplayWorldState          world{};
 
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return caps; }
-    void                                           setUsingPersistentChunks(bool) override {}
     [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
         return ports::ServerResourcePackStatus::None;
     }
@@ -4801,7 +4794,6 @@ public:
         caps.usesFreeCameraViewpoint = usesFreeCameraViewpoint;
         return caps;
     }
-    void                                          setUsingPersistentChunks(bool) override {}
     [[nodiscard]] ports::ServerResourcePackStatus serverResourcePackStatus() const noexcept override {
         return ports::ServerResourcePackStatus::None;
     }

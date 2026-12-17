@@ -643,7 +643,6 @@ namespace {
 class FrontEndBackend final : public playback::testing::StubReplayBackend {
 public:
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
-    void                                           setUsingPersistentChunks(bool) override {}
     [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
         return ports::ServerResourcePackStatus::None;
     }

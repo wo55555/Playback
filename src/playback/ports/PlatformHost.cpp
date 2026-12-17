@@ -32,8 +32,6 @@ public:
 
     [[nodiscard]] std::filesystem::path exportRootDir() const override { return {}; }
 
-    bool patchVtableSlot(void**, void*, void**) override { return false; }
-
     void requestFilePick(FilePickRequest, FilePickCallback callback) override {
         if (callback) callback(std::nullopt);
     }

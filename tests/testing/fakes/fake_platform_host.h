@@ -11,12 +11,6 @@
 
 namespace playback::testing::fakes {
 
-struct VtablePatchRecord {
-    void** slot{nullptr};
-    void*  newFn{nullptr};
-    void*  oldFn{nullptr};
-};
-
 class FakePlatformHost final : public ports::IPlatformHost {
 public:
     FakePlatformHost() = default;
@@ -38,19 +32,6 @@ public:
     }
 
     [[nodiscard]] ports::PlatformTraits traits() const noexcept override { return hostTraits; }
-
-    bool patchVtableSlot(void** slot, void* newFn, void** oldFnOut) override {
-        if (slot == nullptr) {
-            return false;
-        }
-        void* const previous = *slot;
-        if (oldFnOut != nullptr) {
-            *oldFnOut = previous;
-        }
-        *slot = newFn;
-        vtablePatches.push_back(VtablePatchRecord{slot, newFn, previous});
-        return true;
-    }
 
     void requestFilePick(ports::FilePickRequest request, ports::FilePickCallback callback) override {
         filePickRequests.push_back(std::move(request));
@@ -103,7 +84,6 @@ public:
     std::vector<std::filesystem::path>                           revealedPaths;
     std::vector<ports::FilePickRequest>                          filePickRequests;
     std::vector<void*>                                           deferredCloseWindows;
-    std::vector<VtablePatchRecord>                               vtablePatches;
 
     std::optional<std::filesystem::path> nextFilePickResult;
     bool                                 revealResult{true};

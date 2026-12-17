@@ -401,8 +401,6 @@ ports::ServerResourcePackStatus GameRuntimeReplayBackend::serverResourcePackStat
     return mServerResourcePackStatus.load();
 }
 
-void GameRuntimeReplayBackend::setUsingPersistentChunks(bool enabled) { mUsingPersistentChunks = enabled; }
-
 void GameRuntimeReplayBackend::mergeCompatibilityStats(format::ReplayCompatibilityReport& report) const {
     report.droppedPackets +=
         static_cast<uint32_t>(std::min<uint64_t>(mStreamer.injectedFailCount(), std::numeric_limits<uint32_t>::max()));

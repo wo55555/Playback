@@ -13,11 +13,8 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
-#include <charconv>
 #include <cstddef>
-#include <cstdint>
 #include <cstdio>
-#include <fstream>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -31,7 +28,6 @@
 
 #if defined(__ANDROID__) || defined(__unix__)
 #include <fcntl.h>
-#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -41,41 +37,6 @@ namespace playback::platform::android {
 namespace {
 
 #if defined(__ANDROID__) || defined(__unix__)
-[[nodiscard]] int queryPageProtection(uintptr_t targetAddress) noexcept {
-    std::ifstream maps("/proc/self/maps");
-    if (!maps.is_open()) {
-        return PROT_READ;
-    }
-
-    std::string line;
-    while (std::getline(maps, line)) {
-        auto const dashPos = line.find('-');
-        if (dashPos == std::string::npos) continue;
-        auto const spacePos = line.find(' ', dashPos + 1);
-        if (spacePos == std::string::npos || spacePos + 4 > line.size()) continue;
-
-        uintptr_t startAddr  = 0;
-        uintptr_t endAddr    = 0;
-        auto const [p1, ec1] = std::from_chars(line.data(), line.data() + dashPos, startAddr, 16);
-        auto const [p2, ec2] = std::from_chars(line.data() + dashPos + 1, line.data() + spacePos, endAddr, 16);
-        if (ec1 != std::errc{} || p1 != line.data() + dashPos || ec2 != std::errc{} || p2 != line.data() + spacePos) {
-            continue;
-        }
-        if (targetAddress < startAddr || targetAddress >= endAddr) {
-            continue;
-        }
-
-        std::string_view const perms(line.data() + spacePos + 1, 4);
-        int                    prot = 0;
-        if (perms[0] == 'r') prot |= PROT_READ;
-        if (perms[1] == 'w') prot |= PROT_WRITE;
-        if (perms[2] == 'x') prot |= PROT_EXEC;
-        return prot;
-    }
-
-    return PROT_READ;
-}
-
 #ifndef RENAME_NOREPLACE
 #define RENAME_NOREPLACE (1U << 0)
 #endif
@@ -265,44 +226,6 @@ ports::PlatformTraits AndroidPlatformHost::traits() const noexcept {
         .supportsCameraRoll         = false,
         .supportsHideParticles      = false,
     };
-}
-
-bool AndroidPlatformHost::patchVtableSlot(void** slot, void* newFn, void** oldFnOut) {
-#if defined(__ANDROID__) || defined(__unix__)
-    if (!slot || !newFn) return false;
-    auto const addr = reinterpret_cast<uintptr_t>(slot);
-    if (addr % alignof(void*) != 0) return false;
-
-    long const rawPageSize = ::sysconf(_SC_PAGESIZE);
-    if (rawPageSize <= 0) return false;
-
-    auto const pageSize  = static_cast<uintptr_t>(rawPageSize);
-    auto const pageStart = addr & ~(pageSize - 1);
-    auto const pageEnd   = (addr + sizeof(void*) + pageSize - 1) & ~(pageSize - 1);
-    auto const length    = static_cast<size_t>(pageEnd - pageStart);
-
-    static std::mutex mutex;
-    std::lock_guard   lock(mutex);
-    int const         previousProt = queryPageProtection(addr);
-    if (::mprotect(reinterpret_cast<void*>(pageStart), length, PROT_READ | PROT_WRITE) != 0) {
-        return false;
-    }
-
-    void* previous = __atomic_exchange_n(slot, newFn, __ATOMIC_ACQ_REL);
-    if (oldFnOut) {
-        *oldFnOut = previous;
-    }
-
-    if (previousProt != (PROT_READ | PROT_WRITE)) {
-        (void)::mprotect(reinterpret_cast<void*>(pageStart), length, previousProt);
-    }
-    return true;
-#else
-    (void)slot;
-    (void)newFn;
-    (void)oldFnOut;
-    return false;
-#endif
 }
 
 void AndroidPlatformHost::drawPlatformOverlays(int surfaceW, int surfaceH, float dpiScale) {

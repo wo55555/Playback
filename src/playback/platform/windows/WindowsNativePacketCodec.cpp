@@ -1019,11 +1019,6 @@ std::string WindowsNativePacketCodec::encodeGameRulesChanged(std::span<ports::Ga
     return {};
 }
 
-std::optional<ports::ActorSpawnIds>
-WindowsNativePacketCodec::parseActorSpawnIds(std::string_view payload) const noexcept {
-    return ports::IPacketCodec::parseActorSpawnIds(payload);
-}
-
 std::optional<ports::AddActorHeader>
 WindowsNativePacketCodec::parseAddActorHeader(std::string_view payload) const noexcept {
     try {

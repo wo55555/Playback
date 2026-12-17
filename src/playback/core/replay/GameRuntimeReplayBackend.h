@@ -78,7 +78,6 @@ public:
     [[nodiscard]] bool dimensionTransitionFailed() const noexcept { return mDimensionTransitionFailed; }
 
     [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override;
-    void                                           setUsingPersistentChunks(bool enabled) override;
     [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override;
     [[nodiscard]] bool
     onArchiveOpened(ports::ReplayArchiveContext const& context, std::string* error = nullptr) override;

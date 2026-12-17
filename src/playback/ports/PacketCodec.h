@@ -110,7 +110,7 @@ public:
     parseAddActorHeader(std::string_view payload) const noexcept = 0;
 
     // AddItemActor and AddPainting share a ZigZag unique ID and an unsigned runtime ID prefix.
-    [[nodiscard]] virtual std::optional<ActorSpawnIds> parseActorSpawnIds(std::string_view payload) const noexcept = 0;
+    [[nodiscard]] virtual std::optional<ActorSpawnIds> parseActorSpawnIds(std::string_view payload) const noexcept;
 
     [[nodiscard]] std::optional<ActorSpawnIds> parseAddItemActor(std::string_view payload) const noexcept {
         return parseActorSpawnIds(payload);

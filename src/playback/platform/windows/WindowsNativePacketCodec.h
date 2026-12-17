@@ -97,9 +97,6 @@ public:
     [[nodiscard]] std::optional<ports::AddActorHeader>
     parseAddActorHeader(std::string_view payload) const noexcept override;
 
-    [[nodiscard]] std::optional<ports::ActorSpawnIds>
-    parseActorSpawnIds(std::string_view payload) const noexcept override;
-
     [[nodiscard]] std::optional<int64_t> parseRemoveActorUniqueId(std::string_view payload) const noexcept override;
     [[nodiscard]] std::string            encodeRemoveActor(int64_t uniqueId) const override;
 

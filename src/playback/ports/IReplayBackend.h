@@ -136,7 +136,6 @@ public:
     virtual ~IReplayBackend() = default;
 
     [[nodiscard]] virtual ReplayBackendCapabilities capabilities() const noexcept             = 0;
-    virtual void                                    setUsingPersistentChunks(bool enabled)    = 0;
     [[nodiscard]] virtual ServerResourcePackStatus  serverResourcePackStatus() const noexcept = 0;
 
     // Runtime controls

@@ -6,7 +6,7 @@
 
 namespace playback::ports {
 
-// Codecs sharing this wire prefix can explicitly opt into the pure virtual's implementation.
+// Codecs with a different wire prefix can override this default parser.
 std::optional<ActorSpawnIds> IPacketCodec::parseActorSpawnIds(std::string_view payload) const noexcept {
     auto const readVarUInt64 = [&payload]() noexcept -> std::optional<uint64_t> {
         uint64_t value = 0;
@@ -149,10 +149,6 @@ public:
 
     [[nodiscard]] std::optional<AddActorHeader> parseAddActorHeader(std::string_view) const noexcept override {
         return std::nullopt;
-    }
-
-    [[nodiscard]] std::optional<ActorSpawnIds> parseActorSpawnIds(std::string_view payload) const noexcept override {
-        return IPacketCodec::parseActorSpawnIds(payload);
     }
 
     [[nodiscard]] std::optional<int64_t> parseRemoveActorUniqueId(std::string_view) const noexcept override {

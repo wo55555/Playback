@@ -404,14 +404,17 @@ struct RuntimeReplay {
         runtime.containerKeepOpenHistory.clear();
     }
 
-    void joinPersistent(core::format::ReplayCompatibilityMode mode = core::format::ReplayCompatibilityMode::Upgrade) {
+    void joinPersistent(
+        core::format::ReplayCompatibilityMode mode                  = core::format::ReplayCompatibilityMode::Upgrade,
+        bool                                  usingPersistentChunks = true
+    ) {
         runtime.caps.packetReplay     = true;
         runtime.caps.persistentBlocks = true;
         runtime.caps.persistentItems  = true;
         ports::ReplayArchiveContext context;
         context.meta.storageVersion      = 1;
         context.compatibilityReport.mode = mode;
-        context.usingPersistentChunks    = true;
+        context.usingPersistentChunks    = usingPersistentChunks;
         EXPECT_TRUE(backend.onArchiveOpened(context));
         join();
     }
@@ -461,8 +464,7 @@ TEST(GameRuntimeReplaySupportTest, PersistentChunksRequirePacketsBlocksAndItems)
 TEST(GameRuntimeReplaySupportTest, CrossVersionSuppressesRawBlockEdits) {
     for (bool useColumns : {true, false}) {
         RuntimeReplay h;
-        h.joinPersistent(core::format::ReplayCompatibilityMode::Downgrade);
-        h.backend.setUsingPersistentChunks(useColumns);
+        h.joinPersistent(core::format::ReplayCompatibilityMode::Downgrade, useColumns);
         for (auto id : {Packets::UpdateBlock, Packets::UpdateBlockSynced, Packets::UpdateSubChunkBlocks}) {
             h.backend.applyGamePacket(id, "raw");
         }
@@ -474,8 +476,7 @@ TEST(GameRuntimeReplaySupportTest, CrossVersionSuppressesRawBlockEdits) {
 
 TEST(GameRuntimeReplaySupportTest, DisabledPersistentColumnsStillAllowCrossVersionBlockUpdates) {
     RuntimeReplay h;
-    h.joinPersistent();
-    h.backend.setUsingPersistentChunks(false);
+    h.joinPersistent(core::format::ReplayCompatibilityMode::Upgrade, false);
     h.backend.applyPersistentChunk(core::format::encodePersistentChunkColumn({.biomesAndBorders = "bio"}));
     h.backend.applyPersistentChunk("invalid");
     h.backend.applyPersistentBlockUpdate({.x = 7});
@@ -1792,7 +1793,6 @@ TEST(GameRuntimeReplaySupportTest, NativeOnlySnapshotKeepsPersistentChunksEnable
             caps.supportsPersistentChunks = true;
             return caps;
         }
-        void setUsingPersistentChunks(bool enabled) override { usingPersistentChunksCalls.push_back(enabled); }
         [[nodiscard]] ports::ServerResourcePackStatus serverResourcePackStatus() const noexcept override {
             return ports::ServerResourcePackStatus::None;
         }
@@ -1807,7 +1807,6 @@ TEST(GameRuntimeReplaySupportTest, NativeOnlySnapshotKeepsPersistentChunksEnable
         }
 
         std::vector<std::string> nativeChunks;
-        std::vector<bool> usingPersistentChunksCalls;
     };
 
     fakes::FakePlatformHost             host;
@@ -1837,7 +1836,6 @@ TEST(GameRuntimeReplaySupportTest, NativeOnlySnapshotKeepsPersistentChunksEnable
     FallbackSpyBackend backend;
     ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &error)) << error;
     EXPECT_TRUE(dispatch.usingPersistentChunks());
-    EXPECT_TRUE(backend.usingPersistentChunksCalls.empty());
     EXPECT_EQ(backend.nativeChunks, std::vector<std::string>{"native_chunk"});
 }
 
