@@ -6,14 +6,15 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 namespace playback::exporting {
 
@@ -38,22 +39,20 @@ constexpr std::array AllBackends{
     ExportEncoderBackend::MediaCodec,
 };
 
-// Heap-allocated coordinator; each worker owns a shared_ptr<DetectionState> so shutdown never causes UAF.
+// Only explicit shutdown joins the worker. Never destroy a joinable thread under the loader lock.
 struct DetectionState {
     std::atomic<bool>                  stopRequested{false};
     std::mutex                         mutex;
+    std::condition_variable            stopped;
+    std::thread                        worker;
+    std::thread::id                    joiningWorker;
+    bool                               finished{false};
     std::optional<EncoderCapabilities> result;
 };
 
-struct DetectionCoordinator {
-    std::mutex                      mutex;
-    std::shared_ptr<DetectionState> state;
-    bool                            started{false};
-};
-
-DetectionCoordinator& detectionCoordinator() {
-    static auto* coordinator = new DetectionCoordinator();
-    return *coordinator;
+DetectionState& detectionState() {
+    static auto* sState = new DetectionState();
+    return *sState;
 }
 
 [[nodiscard]] bool probeHardwareEncoder(AVCodec const* codec, std::string_view name) {
@@ -163,59 +162,75 @@ DetectionCoordinator& detectionCoordinator() {
 } // namespace
 
 void startEncoderDetection() {
-    std::shared_ptr<DetectionState> state;
-    {
-        auto&           coord = detectionCoordinator();
-        std::lock_guard lock(coord.mutex);
-        if (coord.started) return;
-        coord.started = true;
-        coord.state   = std::make_shared<DetectionState>();
-        state         = coord.state;
+    auto&           state = detectionState();
+    std::lock_guard lock(state.mutex);
+    if (state.joiningWorker != std::thread::id{}) return;
+    if (state.worker.joinable()) {
+        // Keep the one-shot result until cancellation. A stopped worker releases the mutex before exiting.
+        if (!state.finished || !state.stopRequested.load(std::memory_order_acquire)) return;
+        if (state.worker.get_id() == std::this_thread::get_id()) return;
+        state.worker.join();
     }
-    std::thread([state = std::move(state)] {
+    state.stopRequested.store(false, std::memory_order_release);
+    state.finished = false;
+    state.result.reset();
+    state.worker = std::thread([&state] {
         std::optional<EncoderCapabilities> detected;
         try {
-            detected = runDetection(*state);
+            detected = runDetection(state);
+            if (!state.stopRequested.load(std::memory_order_acquire)) {
+                if (detected) {
+                    std::string summary;
+                    for (auto const& name : detected->encoders) summary += (summary.empty() ? "" : ", ") + name;
+                    ports::logInfo("Export encoders available: {}", summary.empty() ? "none" : summary);
+                } else {
+                    ports::logWarn("Export encoder detection failed; assuming the bundled software encoders");
+                }
+            }
         } catch (...) {
             detected.reset();
         }
-        if (state->stopRequested.load(std::memory_order_acquire)) return;
-        // Nothing is cached on failure, so validation stays permissive and the writer assumes software.
-        if (!detected) {
-            ports::logWarn("Export encoder detection failed; assuming the bundled software encoders");
-            return;
-        }
-        std::string summary;
-        for (auto const& name : detected->encoders) summary += (summary.empty() ? "" : ", ") + name;
-        if (state->stopRequested.load(std::memory_order_acquire)) return;
-        ports::logInfo("Export encoders available: {}", summary.empty() ? "none" : summary);
-        std::lock_guard lock(state->mutex);
-        state->result = std::move(detected);
-    }).detach();
+        std::lock_guard resultLock(state.mutex);
+        if (!state.stopRequested.load(std::memory_order_acquire)) state.result = std::move(detected);
+        state.finished = true;
+    });
 }
 
 void stopEncoderDetection() {
-    std::shared_ptr<DetectionState> state;
-    {
-        auto&           coord = detectionCoordinator();
-        std::lock_guard lock(coord.mutex);
-        state         = std::move(coord.state);
-        coord.started = false;
+    auto&           state = detectionState();
+    std::lock_guard lock(state.mutex);
+    state.stopRequested.store(true, std::memory_order_release);
+    state.result.reset();
+}
+
+void shutdownEncoderDetection() noexcept {
+    auto&            state = detectionState();
+    std::unique_lock lock(state.mutex);
+    state.stopRequested.store(true, std::memory_order_release);
+    state.result.reset();
+    auto const self = std::this_thread::get_id();
+    if (state.joiningWorker == self || state.worker.get_id() == self) return;
+    if (state.joiningWorker != std::thread::id{}) {
+        state.stopped.wait(lock, [&state] { return state.joiningWorker == std::thread::id{}; });
+        return;
     }
-    if (state) state->stopRequested.store(true, std::memory_order_release);
+    if (!state.worker.joinable()) return;
+    state.joiningWorker = state.worker.get_id();
+    auto worker         = std::move(state.worker);
+    lock.unlock();
+    worker.join();
+    lock.lock();
+    state.finished      = false;
+    state.joiningWorker = {};
+    lock.unlock();
+    state.stopped.notify_all();
 }
 
 static std::optional<EncoderCapabilities> coreDetectedEncoderCapabilities() {
     startEncoderDetection();
-    std::shared_ptr<DetectionState> state;
-    {
-        auto&           coord = detectionCoordinator();
-        std::lock_guard lock(coord.mutex);
-        state = coord.state;
-    }
-    if (!state) return std::nullopt;
-    std::lock_guard lock(state->mutex);
-    return state->result;
+    auto&           state = detectionState();
+    std::lock_guard lock(state.mutex);
+    return state.result;
 }
 
 static EncoderCapabilities coreEncoderCapabilitiesOrSoftware() {

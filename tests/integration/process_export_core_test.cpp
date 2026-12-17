@@ -9,6 +9,7 @@
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportNaming.h"
 #include "playback/exporting/ExportPlanCompiler.h"
+#include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
 #include "playback/media/AvRaii.h"
@@ -368,6 +369,22 @@ TEST(ProcessExportCoreTest, EcoModeJournalDetectsOnlyDeadSameHostMarkers) {
 
     clearEcoModeJournal();
     EXPECT_FALSE(std::filesystem::exists(ownMarker));
+}
+
+TEST(ProcessExportCoreTest, SavingPresetsPreservesExistingTemporarySibling) {
+    ScopedTempDir const temp("preset_temp_collision");
+    auto const          file    = temp.child("export-presets.json");
+    auto const          sibling = temp.child("export-presets.json.tmp");
+    writeTextFile(sibling, "unrelated work");
+    exporting::ExportPresetStore store(file);
+    exporting::ExportPreset      preset;
+    preset.name   = "Draft";
+    auto const id = store.add(preset).id;
+    ASSERT_TRUE(store.save());
+    EXPECT_EQ(readTextFile(sibling), "unrelated work");
+    exporting::ExportPresetStore reloaded(file);
+    ASSERT_TRUE(reloaded.load());
+    EXPECT_TRUE(reloaded.find(id) != nullptr);
 }
 
 TEST(ProcessExportCoreTest, PublishNewOutputPreservesExistingAndReplacedDestination) {

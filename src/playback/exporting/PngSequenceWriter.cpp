@@ -79,6 +79,9 @@ struct PngSequenceWriter::Impl {
     std::filesystem::path   latestFramePath;
     std::thread             worker;
 
+    // Worker-owned names, including a frame completed while cancellation was pending.
+    std::deque<std::filesystem::path> stagedNames;
+
     void requestCancel() {
         std::scoped_lock lock(mutex);
         if (state == FrameWriterState::Running || state == FrameWriterState::Finishing) {
@@ -101,37 +104,46 @@ struct PngSequenceWriter::Impl {
         state = FrameWriterState::Cancelling;
     }
 
+    void cleanupStage() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        for (auto const& name : stagedNames) {
+            if (fs::symlink_status(mStageDir, ec).type() != fs::file_type::directory) break;
+            auto const file = mStageDir / name;
+            if (fs::symlink_status(file, ec).type() == fs::file_type::regular) fs::remove(file, ec);
+        }
+        if (fs::symlink_status(mStageDir, ec).type() == fs::file_type::directory) fs::remove(mStageDir, ec);
+        stagedNames.clear();
+        mStageDir.clear();
+    }
+
     ExportError publishLocked() {
         namespace fs = std::filesystem;
         std::error_code ec;
         if (!fs::is_directory(fs::symlink_status(mStageDir, ec))) return ExportError::WriteFailed;
-        auto const type = fs::symlink_status(directory, ec).type();
         if (!outputExisted) {
-            if (type != fs::file_type::not_found) return ec ? ExportError::WriteFailed : ExportError::OutputExists;
-            fs::rename(mStageDir, directory, ec);
-            if (ec) return ExportError::WriteFailed;
+            if (!ports::publishDirectoryNoReplace(mStageDir, directory, ec)) {
+                return ec == std::errc::file_exists ? ExportError::OutputExists : ExportError::WriteFailed;
+            }
+            stagedNames.clear();
         } else {
-            if (type != fs::file_type::directory) return ExportError::InvalidOutputPath;
+            if (!fs::is_directory(fs::symlink_status(directory, ec))) return ExportError::InvalidOutputPath;
             if (!fs::is_empty(directory, ec)) return ec ? ExportError::WriteFailed : ExportError::OutputExists;
             // Preserve the caller's directory. Never roll back a frame once its name is public.
-            for (uint64_t i = 0; i < written; ++i) {
-                auto const src = framePath(mStageDir, i);
-                auto const dst = framePath(directory, i);
+            while (!stagedNames.empty()) {
+                auto const src = mStageDir / stagedNames.front();
+                auto const dst = directory / stagedNames.front();
                 if (!fs::is_directory(fs::symlink_status(directory, ec))) return ExportError::InvalidOutputPath;
-                if (fs::symlink_status(dst, ec).type() != fs::file_type::not_found) {
-                    return ec ? ExportError::WriteFailed : ExportError::OutputExists;
+                if (!fs::is_directory(fs::symlink_status(mStageDir, ec))
+                    || !fs::is_regular_file(fs::symlink_status(src, ec))) {
+                    return ExportError::WriteFailed;
                 }
-                fs::create_hard_link(src, dst, ec);
-                if (!ec) {
-                    fs::remove(src, ec);
-                } else {
-                    if (ec == std::errc::file_exists) return ExportError::OutputExists;
-                    if (fs::symlink_status(dst, ec).type() != fs::file_type::not_found)
-                        return ExportError::OutputExists;
-                    fs::rename(src, dst, ec);
+                if (!ports::publishFileNoReplace(src, dst, ec)) {
+                    return ec == std::errc::file_exists ? ExportError::OutputExists : ExportError::WriteFailed;
                 }
-                if (ec) return ExportError::WriteFailed;
+                stagedNames.pop_front();
             }
+            if (!fs::is_directory(fs::symlink_status(mStageDir, ec))) return ExportError::WriteFailed;
             fs::remove(mStageDir, ec);
             if (ec) return ExportError::WriteFailed;
         }
@@ -193,7 +205,7 @@ struct PngSequenceWriter::Impl {
             detail::copyPackedRgba(item.frame, rgba);
             auto const      output = framePath(mStageDir, item.index);
             std::error_code ec;
-            bool const      encoded =
+            bool const      wroteFrame =
                 std::filesystem::is_directory(std::filesystem::symlink_status(mStageDir, ec))
                 && std::filesystem::symlink_status(output, ec).type() == std::filesystem::file_type::not_found
                 && visuals::writeRgbaPng(
@@ -203,8 +215,11 @@ struct PngSequenceWriter::Impl {
                     rgba.data(),
                     item.frame.width * 4,
                     requireAlpha
-                )
-                && std::filesystem::file_size(output, ec) > 0 && !ec;
+                );
+            if (wroteFrame) stagedNames.push_back(output.filename());
+            bool const encoded = wroteFrame
+                              && std::filesystem::is_regular_file(std::filesystem::symlink_status(output, ec))
+                              && std::filesystem::file_size(output, ec) > 0 && !ec;
 
             std::scoped_lock lock(mutex);
             if (state == FrameWriterState::Cancelling) break;
@@ -216,9 +231,7 @@ struct PngSequenceWriter::Impl {
             changed.notify_all();
         }
 
-        std::error_code ec;
-        std::filesystem::remove_all(mStageDir, ec);
-        mStageDir.clear();
+        cleanupStage();
 
         {
             std::scoped_lock lock(mutex);

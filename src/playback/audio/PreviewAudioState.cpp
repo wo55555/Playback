@@ -80,11 +80,11 @@ void update(bool replayActive, bool replayPaused, bool replaySeeking, bool expor
 }
 
 [[nodiscard]] bool reset() {
+    resetPlaybackState();
     if (auto* stage = ports::tryGameAudioGainStage(); stage && !stage->reset()) {
         ports::logWarn("Preview audio: gain stage reset incomplete; retry before teardown");
         return false;
     }
-    resetPlaybackState();
     checkGainResult(true);
     return true;
 }

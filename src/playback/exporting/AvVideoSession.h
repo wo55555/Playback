@@ -4,6 +4,7 @@
 #include "playback/exporting/ExportTypes.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -16,6 +17,8 @@ struct AvVideoSessionConfig {
     uint32_t              height{0};
     FrameRate             frameRate{60, 1};
     VideoEncoderPlan      plan;
+    // open() takes ownership of this empty binary update stream even on failure. Null selects path-based I/O.
+    std::FILE* exclusiveOutputFile = nullptr;
 };
 
 class AvVideoSession {

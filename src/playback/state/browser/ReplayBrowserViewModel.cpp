@@ -50,17 +50,24 @@ findByPath(std::vector<state::ReplayBrowserEntry> const& items, std::filesystem:
 }
 
 [[nodiscard]] std::string computeRenameInlineError(ReplayBrowserUiState const& s) {
-    std::string const normalized = ReplayBrowserViewModel::normalizeReplayBaseName(s.renameBuffer);
+    auto normalized = ReplayBrowserViewModel::normalizeReplayBaseName(s.renameBuffer);
+    // Match the filename sanitization used by ReplayLibrary::renameReplay.
+    std::erase_if(normalized, [](char ch) {
+        return std::string_view("/\\:*?\"<>|").find(ch) != std::string_view::npos;
+    });
+    while (!normalized.empty() && (normalized.back() == '.' || normalized.back() == ' ')) normalized.pop_back();
     if (normalized.empty()) {
         return "playback.replayBrowser.renameEmptyError";
     }
     auto const selected = s.selectedReplay();
+    auto const filename = normalized + ".playback";
     for (auto const& entry : s.replays()) {
-        if (selected && entry.replayId == (*selected)->replayId) {
+        if (selected && &entry == *selected) {
             continue;
         }
         std::string const otherBase = ReplayBrowserViewModel::normalizeReplayBaseName(entry.displayName());
-        if (compareText(otherBase, normalized) == 0) {
+        if (compareText(otherBase, normalized) == 0 || compareText(pathToUtf8String(entry.path.stem()), normalized) == 0
+            || compareText(entry.replayId, filename) == 0) {
             return "playback.replayBrowser.renameDuplicateError";
         }
     }

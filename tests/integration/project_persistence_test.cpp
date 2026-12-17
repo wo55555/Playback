@@ -2,12 +2,19 @@
 #include "playback/state/editing/ProjectStore.h"
 #include "playback/utils/PathUtils.h"
 
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <vector>
+
+#ifdef _WIN32
+#include <share.h>
+#endif
 
 #include "playback/core/util/PathUtf8.h"
 #include "playback/ports/PlatformHost.h"
@@ -139,6 +146,54 @@ TEST(ProjectPersistenceTest, ProjectStoreSaveAndLoadRoundtripsFullProjectState) 
     EXPECT_EQ(loaded.weatherTrack.keysByTick.at(60).weather, WeatherOverride::Thunder);
 }
 
+TEST(ProjectPersistenceTest, SameStemArchivesResolveToIndependentProjects) {
+    ScopedTempDir          temp("same_stem_projects");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    auto const             playback = core::util::pathToUtf8(temp.child("take.playback"));
+    auto const             zip      = core::util::pathToUtf8(temp.child("take.zip"));
+    writeRawFile(utf8ToPath(playback), "playback");
+    writeRawFile(utf8ToPath(zip), "zip");
+    auto const playbackProject = ProjectStore::defaultProjectPath(playback);
+    auto const zipProject      = ProjectStore::defaultProjectPath(zip);
+    ASSERT_NE(playbackProject, zipProject);
+    std::string err;
+    ASSERT_TRUE(ProjectStore::save(makeSampleProject(), playbackProject, err)) << err;
+    EXPECT_TRUE(ProjectStore::projectPathForLoad(zip).empty());
+    ASSERT_TRUE(ProjectStore::save(makeSampleProject(), zipProject, err)) << err;
+    EXPECT_EQ(ProjectStore::projectPathForLoad(zip), zipProject);
+    EXPECT_EQ(ProjectStore::projectPathForLoad(playback), playbackProject);
+}
+
+TEST(ProjectPersistenceTest, SaveRefusesToReplaceUnreadableAutosaveTarget) {
+    ScopedTempDir          temp("unreadable_project");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    auto const             target = ProjectStore::defaultProjectPath("take.playback");
+    writeRawFile(target, "original contents");
+#ifdef _WIN32
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> lock(_wfsopen(target.c_str(), L"rb", _SH_DENYRD), &std::fclose);
+    ASSERT_TRUE(lock != nullptr);
+#else
+    std::filesystem::permissions(target, std::filesystem::perms::none);
+#endif
+    auto const source = ProjectStore::projectPathForLoad("take.playback");
+    ASSERT_EQ(source, target);
+    EditorStateExt project;
+    std::string    err;
+    ASSERT_FALSE(ProjectStore::load(source, project, err));
+    EXPECT_FALSE(err.empty());
+    EXPECT_FALSE(ProjectStore::save(makeSampleProject(), target, err));
+    EXPECT_FALSE(err.empty());
+#ifdef _WIN32
+    lock.reset();
+#else
+    std::filesystem::permissions(target, std::filesystem::perms::owner_read);
+#endif
+    std::ifstream original(target, std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(original), {}), "original contents");
+}
+
 TEST(ProjectPersistenceTest, ProjectStoreHandlesUtf8PathsAndCreatesOldBackup) {
     ScopedTempDir               temp("project_store_utf8_backup");
     EditorStateExt              project = makeSampleProject();
@@ -232,6 +287,8 @@ TEST(ProjectPersistenceTest, SavePreservesValidBackupWhenPrimaryIsCorrupt) {
 
     state.projectName = "Replacement";
     ASSERT_TRUE(ProjectStore::save(state, path, err)) << err;
+    std::ifstream preserved(temp.child("project.pbproj.unreadable.bak"), std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(preserved), {}), "{broken");
     EditorStateExt loaded;
     ASSERT_TRUE(ProjectStore::load(path, loaded, err)) << err;
     EXPECT_EQ(loaded.projectName, "Replacement");

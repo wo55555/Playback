@@ -775,7 +775,8 @@ bool mux(
             ports::logWarn("Export audio mux: unable to publish {} ({})", core::util::pathToUtf8(target), ec.message());
             return false;
         }
-        return true; // ScratchCleanup unlinks only the private name.
+        scratch.published = true;
+        return true;
     }
     if (videoStamp(videoPath) != original) {
         ports::logWarn("Export audio mux: video changed during mux, refusing to replace {}", videoPathUtf8);
@@ -794,19 +795,7 @@ bool mux(
 } // namespace
 
 bool publishNewOutput(std::filesystem::path const& source, std::filesystem::path const& output, std::error_code& ec) {
-    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(source, ec))) {
-        if (!ec) ec = std::make_error_code(std::errc::invalid_argument);
-        return false;
-    }
-    std::filesystem::create_hard_link(source, output, ec);
-    if (!ec) return true;
-    if (ec == std::errc::file_exists) return false;
-    // A dangling symlink is also an occupied name. Never fall back to a replacing rename.
-    if (std::filesystem::symlink_status(output, ec).type() != std::filesystem::file_type::not_found) {
-        if (!ec) ec = std::make_error_code(std::errc::file_exists);
-        return false;
-    }
-    return std::filesystem::copy_file(source, output, std::filesystem::copy_options::none, ec);
+    return ports::publishFileNoReplace(source, output, ec);
 }
 
 bool muxToNewOutput(

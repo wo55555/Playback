@@ -3,12 +3,14 @@
 #include "playback/configuration/Config.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <format>
 #include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace playback::ports {
@@ -107,6 +109,28 @@ void setPlatformHost(IPlatformHost* host) noexcept;
 
 // Returns the active platform host, or a process-local fallback stub in standalone tests.
 [[nodiscard]] IPlatformHost& platformHost();
+
+using RenameNoReplaceFn =
+    bool (*)(std::filesystem::path const& src, std::filesystem::path const& dst, std::error_code& ec) noexcept;
+using OpenExclusiveFileFn = std::FILE* (*)(std::filesystem::path const& path, std::error_code& ec) noexcept;
+
+void setRenameNoReplaceHook(RenameNoReplaceFn fn) noexcept;
+void setOpenExclusiveFileHook(OpenExclusiveFileFn fn) noexcept;
+
+[[nodiscard]] bool
+renameNoReplace(std::filesystem::path const& src, std::filesystem::path const& dst, std::error_code& ec) noexcept;
+
+// Fallbacks claim the destination exclusively, but partial output may be visible if copying fails.
+[[nodiscard]] bool
+publishFileNoReplace(std::filesystem::path const& src, std::filesystem::path const& dst, std::error_code& ec) noexcept;
+
+[[nodiscard]] bool publishDirectoryNoReplace(
+    std::filesystem::path const& src,
+    std::filesystem::path const& dst,
+    std::error_code&             ec
+) noexcept;
+
+[[nodiscard]] std::FILE* openExclusiveBinaryFile(std::filesystem::path const& path, std::error_code& ec) noexcept;
 
 inline void logMessage(LogLevel level, std::string_view message) { platformHost().log(level, message); }
 

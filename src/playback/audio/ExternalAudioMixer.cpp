@@ -156,12 +156,10 @@ bool resolveClipStartInSegment(
     return true;
 }
 
-double computePreStartElapsedSeconds(
-    exporting::ExportSettings const& settings,
-    int64_t                          firstSegInTick,
-    int                              clipStartTick
-) noexcept {
-    int64_t const deltaTicks = firstSegInTick - static_cast<int64_t>(clipStartTick);
+double computePreStartElapsedSeconds(exporting::CompiledExportPlan const& plan, int clipStartTick) {
+    auto const&   settings   = plan.settings;
+    auto const&   first      = plan.segments.front();
+    int64_t const deltaTicks = first.inTick - static_cast<int64_t>(clipStartTick);
     if (deltaTicks <= 0) return 0.0;
     if (settings.timelapse && settings.timelapseIntervalMs > 0 && settings.frameRate.denominator > 0) {
         double const ticksPerOutputSec =
@@ -169,6 +167,15 @@ double computePreStartElapsedSeconds(
             * (static_cast<double>(settings.frameRate.numerator) / static_cast<double>(settings.frameRate.denominator));
         if (ticksPerOutputSec > 0.0) {
             return static_cast<double>(deltaTicks) / ticksPerOutputSec;
+        }
+    }
+    // The driver has already integrated pre-roll against the original keyframes. Standalone callers
+    // only have the exported frames, so extend their initial rate backwards for constant-speed plans.
+    if (!plan.precomputedFrames.empty() && first.frameCount > 1) {
+        double const step = replayTickAtFrame(plan, first.firstFrame + 1) - replayTickAtFrame(plan, first.firstFrame);
+        if (step > 0.0) {
+            return static_cast<double>(deltaTicks) * settings.frameRate.denominator
+                 / (step * settings.frameRate.numerator);
         }
     }
     return static_cast<double>(deltaTicks) / 20.0;
@@ -255,7 +262,7 @@ bool mixExternalAudioForExportWithLoader(
 
                 double elapsed = 0.0, startSec = 0.0;
                 if (clip.startTick < firstSeg.inTick) {
-                    elapsed = computePreStartElapsedSeconds(plan.settings, firstSeg.inTick, clip.startTick);
+                    elapsed = computePreStartElapsedSeconds(plan, clip.startTick);
                     // Zero duration means play to EOF, so only an explicit end can rule out overlap here.
                     if (clip.durationSeconds > 0 && clip.durationSeconds <= elapsed) continue;
                 } else if (std::none_of(plan.segments.begin(), plan.segments.end(), [&](auto const& seg) {

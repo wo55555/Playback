@@ -18,8 +18,16 @@ namespace {
 
 constexpr char kProjectExtension[] = ".pbproj";
 
-std::string sanitizeStem(std::string_view replayPath) {
-    auto stem = core::util::pathToUtf8(core::util::utf8ToPath(replayPath).stem());
+bool isPlayback(std::filesystem::path const& path) {
+    auto extension = core::util::pathToUtf8(path.extension());
+    for (auto& ch : extension) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+    }
+    return extension == ".playback";
+}
+
+std::filesystem::path projectPath(std::filesystem::path const& name) {
+    auto stem = core::util::pathToUtf8(name);
     if (stem.empty()) stem = "project";
     for (auto& ch : stem) {
         if (ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>'
@@ -27,7 +35,30 @@ std::string sanitizeStem(std::string_view replayPath) {
             ch = '_';
         }
     }
-    return stem;
+    return (utils::PathUtils::getProjectsDir() / core::util::utf8ToPath(stem + kProjectExtension)).lexically_normal();
+}
+
+bool missing(std::filesystem::path const& path) {
+    std::error_code ec;
+    return !std::filesystem::exists(path, ec) && !ec;
+}
+
+bool projectMissing(std::filesystem::path const& path) {
+    return missing(path) && missing(ProjectStore::backupPathFor(path))
+        && missing(std::filesystem::path(path) += ".bak");
+}
+
+bool preserveUnreadable(std::filesystem::path const& path, std::string& error) {
+    std::error_code ec;
+    for (int i = 0; i < 100; ++i) {
+        auto copy = path;
+        if (i) copy += "." + std::to_string(i);
+        copy += ".unreadable.bak";
+        if (std::filesystem::copy_file(path, copy, std::filesystem::copy_options::none, ec)) return true;
+        if (ec != std::errc::file_exists) break;
+    }
+    error = "unable to preserve unreadable project " + core::util::pathToUtf8(path) + ": " + ec.message();
+    return false;
 }
 
 enum class LoadResult { Valid, Invalid, ReadError };
@@ -45,7 +76,12 @@ LoadResult loadValidatedFile(
         error = "unable to open " + core::util::pathToUtf8(path);
         return LoadResult::ReadError;
     }
-    payload.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    try {
+        payload.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    } catch (std::exception const& e) {
+        error = "unable to read " + core::util::pathToUtf8(path) + ": " + e.what();
+        return LoadResult::ReadError;
+    }
     if (input.bad() || payload.size() != size) {
         error = "incomplete read of " + core::util::pathToUtf8(path);
         return LoadResult::ReadError;
@@ -111,9 +147,26 @@ bool writeCheckedFile(std::filesystem::path const& path, std::string const& payl
 
 std::filesystem::path ProjectStore::defaultProjectPath(std::string_view replayPath) {
     if (replayPath.empty()) return {};
-    auto const path =
-        utils::PathUtils::getProjectsDir() / core::util::utf8ToPath(sanitizeStem(replayPath) + kProjectExtension);
-    return path.lexically_normal();
+    auto const replay = core::util::utf8ToPath(replayPath);
+    return projectPath(isPlayback(replay) ? replay.stem() : replay.filename());
+}
+
+std::filesystem::path ProjectStore::projectPathForLoad(std::string_view replayPath) {
+    auto const path = defaultProjectPath(replayPath);
+    if (path.empty() || !projectMissing(path)) return path;
+
+    auto const replay = core::util::utf8ToPath(replayPath);
+    if (isPlayback(replay)) return {};
+    auto const legacy = projectPath(replay.stem());
+    if (projectMissing(legacy) || !missing(std::filesystem::path(replay).replace_extension(".playback"))) return {};
+
+    // A mixed-case .PLAYBACK sibling also owns the legacy project on case-sensitive filesystems.
+    std::error_code ec;
+    auto const      parent = replay.has_parent_path() ? replay.parent_path() : std::filesystem::path(".");
+    for (std::filesystem::directory_iterator it(parent, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().stem() == replay.stem() && isPlayback(it->path())) return {};
+    }
+    return ec ? std::filesystem::path{} : legacy;
 }
 
 std::filesystem::path ProjectStore::backupPathFor(std::filesystem::path const& path) {
@@ -138,7 +191,11 @@ bool ProjectStore::save(model::EditorStateExt const& project, std::filesystem::p
     }
 
     SaveStaging staging;
-    if (!staging.create(parent, error) || !writeCheckedFile(staging.primary, serializeProject(project), error)) {
+    if (!staging.create(parent, error)) return false;
+    try {
+        if (!writeCheckedFile(staging.primary, serializeProject(project), error)) return false;
+    } catch (std::exception const& e) {
+        error = e.what();
         return false;
     }
 
@@ -152,10 +209,14 @@ bool ProjectStore::save(model::EditorStateExt const& project, std::filesystem::p
         std::string           payload;
         auto const            result = loadValidatedFile(path, previous, payload, error);
         if (result == LoadResult::ReadError) return false;
+        if (result == LoadResult::Invalid && !preserveUnreadable(path, error)) return false;
         if (result == LoadResult::Valid) {
             // Rotate exactly the bytes we validated. A corrupt primary must leave .old intact.
             if (!writeCheckedFile(staging.backup, payload, error)) return false;
             auto const backup = backupPathFor(path);
+            if (!missing(backup) && loadValidatedFile(backup, previous, payload, error) != LoadResult::Valid
+                && !preserveUnreadable(backup, error))
+                return false;
             std::filesystem::rename(staging.backup, backup, ec);
             if (ec) {
                 error = "unable to replace project backup " + core::util::pathToUtf8(backup) + ": " + ec.message();
@@ -174,6 +235,21 @@ bool ProjectStore::save(model::EditorStateExt const& project, std::filesystem::p
     return true;
 }
 
+std::filesystem::path ProjectStore::saveRecovery(model::EditorStateExt const& project, std::string& error) {
+    std::error_code ec;
+    auto const      temp = std::filesystem::temp_directory_path(ec);
+    if (ec) {
+        error = ec.message();
+        return {};
+    }
+    SaveStaging recovery;
+    if (!recovery.create(temp, error)) return {};
+    auto const path = recovery.directory / "recovery.pbproj";
+    if (!save(project, path, error)) return {};
+    recovery.directory.clear(); // Keep the exclusively reserved directory and its recovery file.
+    return path;
+}
+
 bool ProjectStore::load(std::filesystem::path const& path, model::EditorStateExt& project, std::string& error) {
     model::EditorStateExt loaded;
     std::string           payload;
@@ -184,7 +260,8 @@ bool ProjectStore::load(std::filesystem::path const& path, model::EditorStateExt
         return true;
     }
 
-    auto const      backup = backupPathFor(path);
+    auto backup = backupPathFor(path);
+    if (missing(backup)) backup = std::filesystem::path(path).concat(".bak");
     std::error_code ec;
     if (!std::filesystem::exists(backup, ec)) {
         error = std::move(primaryError);

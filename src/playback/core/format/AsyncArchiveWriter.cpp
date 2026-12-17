@@ -130,19 +130,26 @@ void AsyncArchiveWriter::workerLoop() {
                 task(mWriter);
             }
         }
+    } catch (std::exception const& exception) {
+        recordError("Async archive worker failed: " + std::string(exception.what()));
+    } catch (...) {
+        recordError("Async archive worker failed: unknown error");
+    }
 
+    // A failed task can leave complete entries in the current shard. Preserve the first error.
+    try {
         bool shouldFlush = false;
         {
             std::lock_guard<std::mutex> lock(mQueueMutex);
-            shouldFlush = !mCancelled && !mError.has_value();
+            shouldFlush = !mCancelled;
         }
         if (shouldFlush) {
             flushCurrentChunkCacheFile();
         }
     } catch (std::exception const& exception) {
-        recordError("Async archive worker failed: " + std::string(exception.what()));
+        recordError("Failed to flush chunk cache: " + std::string(exception.what()));
     } catch (...) {
-        recordError("Async archive worker failed: unknown error");
+        recordError("Failed to flush chunk cache: unknown error");
     }
 
     mFinished = true;
@@ -272,10 +279,18 @@ int32_t AsyncArchiveWriter::cacheChunkPayload(int32_t cacheKeyId, std::string_vi
     if (mTotalWrittenChunkPackets == std::numeric_limits<int32_t>::max()) {
         throw std::runtime_error("Chunk cache index limit exceeded");
     }
+    auto const previousSize = mChunkCacheOutput.mBuffer.size();
+    try {
+        mChunkCacheOutput.writeUnsignedInt(payloadSize);
+        mChunkCacheOutput.write(payload.data(), payload.size());
+    } catch (...) {
+        // Never flush a partial length-prefixed entry during error cleanup.
+        mChunkCacheOutput.mBuffer.resize(previousSize);
+        mChunkCacheOutput.mView = mChunkCacheOutput.mBuffer;
+        throw;
+    }
     int32_t const index = mTotalWrittenChunkPackets++;
     ++mCurrentShardEntries;
-    mChunkCacheOutput.writeUnsignedInt(payloadSize);
-    mChunkCacheOutput.write(payload.data(), payload.size());
 
     bucket.push_back(
         CachedChunkKey{
@@ -543,6 +558,9 @@ bool AsyncArchiveWriter::writeReplayChunk(std::string chunkName, std::string met
                 throw std::runtime_error("Invalid replay chunk size: " + chunkName);
             }
 
+            // Level, sub-chunk and persistent terrain references share one cache index space.
+            // Seal the shard before either the chunk or its metadata becomes visible on disk.
+            flushCurrentChunkCacheFile();
             std::filesystem::path const chunkFile = mRecordPath / chunkName;
 
             std::ofstream chunk(chunkFile, std::ios::binary | std::ios::trunc);

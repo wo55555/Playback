@@ -33,6 +33,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -381,35 +382,54 @@ TEST(RecordingEngineTest, WriterFailurePreservesCommittedStagingButDiscardDelete
     ScopedTempDir          temp("recording_writer_failure");
     FakePlatformHost       host(temp.path());
     ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
     FakeRecordingBackend   backend;
-    RecordingEngine        engine(backend, temp.child("replays"));
-    engine.setChunkDurationTicks(1);
-    std::string err;
-    ASSERT_TRUE(engine.startRecording(&err)) << err;
-    auto const cancelled = backend.lastStagingDir;
-    ASSERT_TRUE(std::filesystem::is_directory(cancelled));
-    engine.discard();
-    EXPECT_FALSE(std::filesystem::exists(cancelled));
+    std::string            err;
+    {
+        RecordingEngine engine(backend, temp.child("replays"));
+        engine.setChunkDurationTicks(1);
+        ASSERT_TRUE(engine.startRecording(&err)) << err;
+        auto const cancelled = backend.lastStagingDir;
+        ASSERT_TRUE(std::filesystem::is_directory(cancelled));
+        engine.discard();
+        EXPECT_FALSE(std::filesystem::exists(cancelled));
 
-    ASSERT_TRUE(engine.startRecording(&err)) << err;
-    auto const staging = backend.lastStagingDir;
-    // The FIFO writer must publish chunk 0 and its metadata before this open fails.
-    ASSERT_TRUE(std::filesystem::create_directory(staging / "chunk_1.bin"));
-    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (engine.isRecording() && std::chrono::steady_clock::now() < deadline) {
-        engine.onGameTick(1, 0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        ASSERT_TRUE(engine.startRecording(&err)) << err;
+        ASSERT_TRUE(std::filesystem::create_directory(backend.lastStagingDir / "chunk_1.bin"));
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (engine.isRecording() && std::chrono::steady_clock::now() < deadline) {
+            engine.onGameTick(1, 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_FALSE(engine.isRecording());
+        EXPECT_NE(backend.lastFailure.find("Failed to open chunk file"), std::string::npos) << backend.lastFailure;
     }
-    ASSERT_FALSE(engine.isRecording());
-    auto const meta = ReplayArchiveExporter::tryReadMeta(staging / "metadata.json");
+    auto const& staging = backend.lastStagingDir;
+    auto const  meta    = ReplayArchiveExporter::tryReadMeta(staging / "metadata.json");
     ASSERT_TRUE(meta.has_value());
     EXPECT_EQ(meta->chunks.size(), 1u);
     EXPECT_TRUE(meta->chunks.contains("chunk_0.bin"));
     ASSERT_TRUE(std::filesystem::is_regular_file(staging / "chunk_0.bin"));
     EXPECT_GT(std::filesystem::file_size(staging / "chunk_0.bin"), 0u);
+    auto const shard = staging / "level_chunk_caches" / "0.bin";
+    ASSERT_TRUE(std::filesystem::is_regular_file(shard));
+    EXPECT_GT(std::filesystem::file_size(shard), 0u);
+
+    // Remove only the injected obstruction; the exporter rejects unlisted chunk entries.
+    ASSERT_TRUE(std::filesystem::remove(staging / "chunk_1.bin"));
+    auto const output = temp.child("recovered.playback");
+    ASSERT_TRUE(ReplayArchiveExporter::exportReplay(staging, output, "recovered", {}, &err)) << err;
+    PlaybackArchiveReader reader;
+    ASSERT_TRUE(reader.open(zipPort.get(), output, &err)) << err;
+    ASSERT_EQ(reader.meta().chunks.size(), 1u);
+    std::vector<ReplayPacketEvent> snapshot;
+    ASSERT_TRUE(reader.loadChunkSnapshot(0, snapshot, nullptr, &err)) << err;
+    EXPECT_TRUE(std::any_of(snapshot.begin(), snapshot.end(), [](auto const& packet) {
+        return packet.packetId == PacketIds::FullChunkData && packet.payload == "level_chunk_dim_0";
+    }));
 }
 
-TEST(RecordingEngineTest, DestructionAfterFailedCacheFlushPreservesCommittedStaging) {
+TEST(RecordingEngineTest, FirstCacheFlushFailurePreservesStagingWithoutPublishingChunk) {
     ScopedTempDir          temp("recording_cache_flush_failure");
     FakePlatformHost       host(temp.path());
     ScopedFakePlatformHost scopedHost(host);
@@ -418,7 +438,6 @@ TEST(RecordingEngineTest, DestructionAfterFailedCacheFlushPreservesCommittedStag
         RecordingEngine engine(backend, temp.child("replays"));
         std::string     err;
         ASSERT_TRUE(engine.startRecording(&err)) << err;
-        // The worker flushes the final cache shard after committing the chunk and metadata.
         auto const blocked = backend.lastStagingDir / "level_chunk_caches" / "0.bin";
         ASSERT_TRUE(std::filesystem::create_directories(blocked));
         engine.onGameTick(1, 0);
@@ -428,11 +447,29 @@ TEST(RecordingEngineTest, DestructionAfterFailedCacheFlushPreservesCommittedStag
     }
 
     auto const& staging = backend.lastStagingDir;
-    auto const  meta    = ReplayArchiveExporter::tryReadMeta(staging / "metadata.json");
-    ASSERT_TRUE(meta.has_value());
-    EXPECT_TRUE(meta->chunks.contains("chunk_0.bin"));
-    ASSERT_TRUE(std::filesystem::is_regular_file(staging / "chunk_0.bin"));
-    EXPECT_GT(std::filesystem::file_size(staging / "chunk_0.bin"), 0u);
+    ASSERT_TRUE(std::filesystem::is_directory(staging));
+    EXPECT_FALSE(std::filesystem::exists(staging / "metadata.json"));
+    EXPECT_FALSE(std::filesystem::exists(staging / "chunk_0.bin"));
+}
+
+TEST(RecordingEngineTest, ExportReplayPreservesExistingArchiveAndRetryableStaging) {
+    ScopedTempDir          temp("recording_export_collision");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+    FakeRecordingBackend   backend;
+    RecordingEngine        engine(backend, temp.child("replays"));
+    stageOneTick(engine);
+    auto const& staging = backend.lastStagingDir;
+    auto const  output  = temp.child("existing.playback");
+    std::ofstream(output, std::ios::binary) << "existing archive";
+    std::string err;
+    ASSERT_FALSE(ReplayArchiveExporter::exportReplay(staging, output, "new", {}, &err));
+    EXPECT_NE(err.find("already exists"), std::string::npos) << err;
+    std::ifstream original(output, std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(original), {}), "existing archive");
+    ASSERT_TRUE(std::filesystem::is_directory(staging));
+    ASSERT_TRUE(ReplayArchiveExporter::exportReplay(staging, temp.child("retry.playback"), "new", {}, &err)) << err;
 }
 
 TEST(RecordingEngineTest, ExportReplayRejectsMissingChunkAndMissingCachePreservingStaging) {

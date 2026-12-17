@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -94,9 +96,154 @@ buildAvDictionary(std::vector<AvKeyValueOption> const& options, AVDictionary*& r
     return true;
 }
 
+// MOV faststart asks io_open for a second, read-only view while shifting the encoded data.
+// Both cursors use the original empty file; neither may resolve its pathname again.
+struct ExclusiveVideoIo {
+    using File = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
+    struct Cursor {
+        ExclusiveVideoIo& io;
+        int64_t           position{};
+    };
+
+    File    file{nullptr, &std::fclose};
+    Cursor  writer{*this};
+    Cursor  reader{*this};
+    int64_t physical{};
+    int64_t size{};
+    bool    reading{};
+    bool    failed{};
+
+    int fail() noexcept {
+        failed = true;
+        return AVERROR(EIO);
+    }
+
+    bool positionFile(int64_t target, bool forRead) noexcept {
+        if (failed) return false;
+        if (physical == target && reading == forRead) return true;
+        // fseek also synchronizes direction changes on an update stream. Split offsets on
+        // platforms with 32-bit long, and track the 64-bit position without relying on ftell.
+        do {
+            auto const step = std::clamp<int64_t>(
+                target - physical,
+                -std::numeric_limits<long>::max(),
+                std::numeric_limits<long>::max()
+            );
+            if (std::fseek(file.get(), static_cast<long>(step), SEEK_CUR) != 0) return false;
+            physical += step;
+        } while (physical != target);
+        reading = forRead;
+        return true;
+    }
+
+    static int readPacket(void* opaque, uint8_t* buffer, int count) noexcept {
+        auto& cursor = *static_cast<Cursor*>(opaque);
+        auto& io     = cursor.io;
+        if (!io.positionFile(cursor.position, true)) return io.fail();
+        auto const got = std::fread(buffer, 1, static_cast<size_t>(count), io.file.get());
+        if (std::ferror(io.file.get())) return io.fail();
+        io.physical = cursor.position += static_cast<int64_t>(got);
+        return got ? static_cast<int>(got) : AVERROR_EOF;
+    }
+
+    static int writePacket(void* opaque, uint8_t const* buffer, int count) noexcept {
+        auto& cursor = *static_cast<Cursor*>(opaque);
+        auto& io     = cursor.io;
+        if (cursor.position > std::numeric_limits<int64_t>::max() - count || !io.positionFile(cursor.position, false)) {
+            return io.fail();
+        }
+        auto const bytes = static_cast<size_t>(count);
+        if (std::fwrite(buffer, 1, bytes, io.file.get()) != bytes) return io.fail();
+        io.physical = cursor.position += count;
+        io.size                        = std::max(io.size, io.physical);
+        return count;
+    }
+
+    static int64_t seek(void* opaque, int64_t offset, int whence) noexcept {
+        auto&   cursor = *static_cast<Cursor*>(opaque);
+        int64_t base{};
+        switch (whence & ~AVSEEK_FORCE) {
+        case AVSEEK_SIZE:
+            return cursor.io.size;
+        case SEEK_SET:
+            break;
+        case SEEK_CUR:
+            base = cursor.position;
+            break;
+        case SEEK_END:
+            base = cursor.io.size;
+            break;
+        default:
+            return AVERROR(EINVAL);
+        }
+        if (offset < -base || offset > std::numeric_limits<int64_t>::max() - base) return AVERROR(EINVAL);
+        cursor.position = base + offset;
+        return cursor.position;
+    }
+
+    static AVIOContext* makeContext(Cursor& cursor, bool write) noexcept {
+        constexpr int capacity = 64 * 1024;
+        auto*         buffer   = static_cast<uint8_t*>(av_malloc(capacity));
+        if (!buffer) return nullptr;
+        auto* ctx = avio_alloc_context(
+            buffer,
+            capacity,
+            write ? 1 : 0,
+            &cursor,
+            readPacket,
+            write ? writePacket : nullptr,
+            seek
+        );
+        if (!ctx) av_free(buffer);
+        return ctx;
+    }
+
+    static void freeContext(AVIOContext*& ctx) noexcept {
+        av_freep(&ctx->buffer);
+        avio_context_free(&ctx);
+    }
+
+    static int openReader(AVFormatContext* fmt, AVIOContext** pb, char const*, int flags, AVDictionary**) noexcept {
+        if ((flags & AVIO_FLAG_READ_WRITE) != AVIO_FLAG_READ) return AVERROR(EINVAL);
+        auto& io           = *static_cast<ExclusiveVideoIo*>(fmt->opaque);
+        io.reader.position = 0;
+        *pb                = makeContext(io.reader, false);
+        return *pb ? 0 : AVERROR(ENOMEM);
+    }
+
+    static int closeReader(AVFormatContext*, AVIOContext* pb) noexcept {
+        freeContext(pb);
+        return 0;
+    }
+
+    bool attach(AVFormatContext* fmt, File output) noexcept {
+        writer.position = physical = size = 0;
+        reading = failed = false;
+        fmt->pb          = makeContext(writer, true);
+        if (!fmt->pb) return false;
+        file            = std::move(output);
+        fmt->flags     |= AVFMT_FLAG_CUSTOM_IO;
+        fmt->opaque     = this;
+        fmt->io_open    = openReader;
+        fmt->io_close2  = closeReader;
+        return true;
+    }
+
+    int close(AVFormatContext* fmt) noexcept {
+        avio_flush(fmt->pb);
+        int const error = fmt->pb->error;
+        freeContext(fmt->pb); // Detach before the shared format deleter can call avio_closep.
+        if (std::fflush(file.get()) != 0) failed = true;
+        if (std::ferror(file.get())) failed = true;
+        if (std::fclose(file.release()) != 0) failed = true;
+        return error < 0 ? error : (failed ? AVERROR(EIO) : 0);
+    }
+};
+
 } // namespace
 
 struct AvVideoSession::Impl {
+    ExclusiveVideoIo              output;
     media::AvFormatOutputPtr  fmtCtx;
     media::AvCodecContextPtr  codecCtx;
     media::AvFramePtr         frame;
@@ -117,7 +264,13 @@ struct AvVideoSession::Impl {
 
     ~Impl() { closeResources(); }
 
-    void closeResources() noexcept {
+    int closeResources() noexcept {
+        int closeErr{};
+        if (output.file) {
+            closeErr = output.close(fmtCtx.get());
+        } else if (fmtCtx && fmtCtx->pb && fmtCtx->oformat && (fmtCtx->oformat->flags & AVFMT_NOFILE) == 0) {
+            closeErr = avio_closep(&fmtCtx->pb);
+        }
         open          = false;
         headerWritten = false;
         stream        = nullptr;
@@ -133,6 +286,7 @@ struct AvVideoSession::Impl {
         height        = 0;
         encodedWidth  = 0;
         encodedHeight = 0;
+        return closeErr;
     }
 
     [[nodiscard]] bool writeContainerHeader(std::string& errorOut, media::ScopedAvLogCapture const& logCapture) {
@@ -233,6 +387,7 @@ AvVideoSession::AvVideoSession() : mImpl(std::make_unique<Impl>()) {}
 AvVideoSession::~AvVideoSession() = default;
 
 bool AvVideoSession::open(AvVideoSessionConfig const& config, std::string& errorOut) {
+    ExclusiveVideoIo::File output(config.exclusiveOutputFile, &std::fclose);
     errorOut.clear();
     mImpl->closeResources();
     mImpl->framesWritten = 0;
@@ -349,14 +504,6 @@ bool AvVideoSession::open(AvVideoSessionConfig const& config, std::string& error
     stream->avg_frame_rate = codecCtx->framerate;
     stream->r_frame_rate   = codecCtx->framerate;
 
-    if (fmtCtx->oformat != nullptr && (fmtCtx->oformat->flags & AVFMT_NOFILE) == 0) {
-        int const ioErr = avio_open(&fmtCtx->pb, utf8Output.c_str(), AVIO_FLAG_WRITE);
-        if (ioErr < 0) {
-            errorOut = formatAvError("Unable to open video output file", ioErr, logCapture);
-            return false;
-        }
-    }
-
     media::AvFramePtr frame(av_frame_alloc());
     if (!frame) {
         errorOut = "Unable to allocate video frame";
@@ -406,7 +553,24 @@ bool AvVideoSession::open(AvVideoSessionConfig const& config, std::string& error
     }
 
     bool const deferHeader = (codecCtx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) != 0 && stream->codecpar->extradata_size == 0;
-    mImpl->muxerOptions  = config.plan.muxerOptions;
+    mImpl->muxerOptions    = config.plan.muxerOptions;
+    if (fmtCtx->oformat && (fmtCtx->oformat->flags & AVFMT_NOFILE) == 0) {
+        if (output) {
+            if (!mImpl->output.attach(fmtCtx.get(), std::move(output))) {
+                errorOut = "Unable to allocate video output I/O context";
+                return false;
+            }
+        } else {
+            int const ioErr = avio_open(&fmtCtx->pb, utf8Output.c_str(), AVIO_FLAG_WRITE);
+            if (ioErr < 0) {
+                errorOut = formatAvError("Unable to open video output file", ioErr, logCapture);
+                return false;
+            }
+        }
+    } else if (output) {
+        errorOut = "Video muxer does not accept an exclusive output file";
+        return false;
+    }
     mImpl->fmtCtx        = std::move(fmtCtx);
     mImpl->codecCtx      = std::move(codecCtx);
     mImpl->frame         = std::move(frame);
@@ -536,17 +700,11 @@ bool AvVideoSession::finish(std::string& errorOut) {
         return false;
     }
 
-    if (mImpl->fmtCtx->oformat != nullptr && (mImpl->fmtCtx->oformat->flags & AVFMT_NOFILE) == 0
-        && mImpl->fmtCtx->pb != nullptr) {
-        int const closeErr = avio_closep(&mImpl->fmtCtx->pb);
-        if (closeErr < 0) {
-            errorOut = formatAvError("Failed to close video output file", closeErr, logCapture);
-            mImpl->closeResources();
-            return false;
-        }
+    int const closeErr = mImpl->closeResources();
+    if (closeErr < 0) {
+        errorOut = formatAvError("Failed to close video output file", closeErr, logCapture);
+        return false;
     }
-
-    mImpl->closeResources();
     return true;
 }
 

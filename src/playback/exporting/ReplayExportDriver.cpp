@@ -12,6 +12,7 @@
 #include "playback/exporting/ExportNaming.h"
 #include "playback/exporting/ExportPlanCompiler.h"
 #include "playback/exporting/TransparentBackground.h"
+#include "playback/keyframe/SpeedTimelineEvaluator.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/models/EditorStateExt.h"
@@ -19,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -123,14 +125,61 @@ bool isVideoStage(std::filesystem::path const& video, std::filesystem::path cons
         && stage.filename().u8string().starts_with(u8".playback_video_stage_");
 }
 
-void discardVideoStage(std::filesystem::path const& video, std::filesystem::path const& outputDirectory) {
-    if (!isVideoStage(video, outputDirectory)) return;
+bool discardVideoStage(std::filesystem::path const& video, std::filesystem::path const& outputDirectory) {
+    if (!isVideoStage(video, outputDirectory)) return true;
     auto const      stage = video.parent_path();
     std::error_code ec;
-    if (!std::filesystem::is_directory(std::filesystem::symlink_status(stage, ec))) return;
+    if (!std::filesystem::is_directory(std::filesystem::symlink_status(stage, ec))) return true;
     std::filesystem::remove(video, ec);
     if (!ec) std::filesystem::remove(stage, ec);
+    // Completed can precede the writer's last scratch unlink. Retry on the next tick, but never
+    // block cancellation on unrelated files or recursively delete them.
+    if (ec == std::errc::directory_not_empty) {
+        std::error_code scanError;
+        for (std::filesystem::directory_iterator it(stage, scanError), end; !scanError && it != end;
+             it.increment(scanError)) {
+            auto const name = it->path().filename().u8string();
+            if (!name.starts_with(u8"video.part.") && !name.starts_with(u8".playback_part_.copy.")) {
+                ports::logWarn("Leaving non-empty private video stage with unexpected files");
+                return true;
+            }
+        }
+        if (!scanError) return false;
+    }
     if (ec) ports::logWarn("Unable to remove private video stage: {}", ec.message());
+    return true;
+}
+
+// The compiled frames omit the part before the first segment. Bake its exact wall time into the
+// export-only clip copy while the project's speed and timelapse keyframes are still available.
+void trimExternalAudioToPlan(
+    std::vector<state::editing::model::AudioTrack>& tracks,
+    CompiledExportPlan const&                       plan,
+    state::editing::model::EditorStateExt const&    project
+) {
+    if (tracks.empty() || plan.segments.empty() || plan.settings.timelapse
+        || (!keyframe::hasActiveSpeedCurve(project) && !keyframe::hasActiveTimelapseTrack(project))) {
+        return;
+    }
+    auto const                                firstTick = static_cast<int>(plan.segments.front().inTick);
+    std::optional<keyframe::SpeedTimeMapping> mapping;
+    for (auto& track : tracks) {
+        for (auto& clip : track.clips) {
+            if (clip.startTick >= firstTick) continue;
+            if (!mapping) mapping.emplace(project, firstTick);
+            double const elapsed = mapping->outputSecondsBetween(clip.startTick, firstTick);
+            if (clip.durationSeconds > 0.0) {
+                if (clip.durationSeconds <= elapsed) {
+                    clip.muted = true;
+                    continue;
+                }
+                clip.durationSeconds -= elapsed;
+            }
+            double const trim     = std::isfinite(clip.trimStartSeconds) ? std::max(0.0, clip.trimStartSeconds) : 0.0;
+            clip.trimStartSeconds = trim + elapsed;
+            clip.startTick        = firstTick;
+        }
+    }
 }
 
 uint64_t regularFileBytes(std::filesystem::path const& path) {
@@ -339,7 +388,11 @@ bool ReplayExportDriver::start(
     }
     mGameAudioCaptureRequested = mPlan->settings.audio;
     if (mGameAudioCaptureRequested && !beginAudioCapture()) return false;
-    mExportAudioTracks = project.audioTracks;
+    mExportAudioTracks.clear();
+    if (externalAudio) {
+        mExportAudioTracks = project.audioTracks;
+        trimExternalAudioToPlan(mExportAudioTracks, *mPlan, project);
+    }
 
     bool const previousPaused = mReplay.isPaused();
     if (!mReplay.setPaused(true)) {
@@ -434,8 +487,8 @@ bool ReplayExportDriver::finalizeAudio() {
             return false;
         }
     }
-    bool const hasExternalAudio =
-        mPlan->settings.externalAudio && playback::audio::external::hasPlayableExternalAudio(mExportAudioTracks);
+    // An entirely trimmed track still needs the silent mix promised when the stage was reserved.
+    bool const hasExternalAudio = !mExportAudioTracks.empty();
 
     if (!mGameAudioCaptureRequested && !hasExternalAudio) {
         if (!isVideoStage(mPlan->outputPath, mPlan->settings.outputDirectory)) return true;
@@ -567,6 +620,7 @@ void ReplayExportDriver::tick() try {
             mExportAudioTracks.clear();
             restoreReplayState();
             discardAudioScratch();
+            if (mPlan && isVideoStage(mPlan->outputPath, mPlan->settings.outputDirectory)) return;
             updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
             mPhase = Phase::Cancelled;
         } else if (coordinatorStatus.state == ExportState::Faulted) {
@@ -594,6 +648,10 @@ void ReplayExportDriver::tick() try {
         closeCapture(true);
         restoreReplayState();
         discardAudioScratch();
+        if (mPlan && isVideoStage(mPlan->outputPath, mPlan->settings.outputDirectory)) {
+            mPhase = Phase::Cancelling;
+            return;
+        }
         updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
         mPhase = Phase::Cancelled;
         return;
@@ -918,8 +976,7 @@ void ReplayExportDriver::discardAudioScratch() {
     // During cancellation the writer may still hold the video. The terminal tick or reset retries after it closes.
     if (mPlan && isVideoStage(mPlan->outputPath, mPlan->settings.outputDirectory)
         && mCoordinator.status().state != ExportState::Cancelling) {
-        discardVideoStage(mPlan->outputPath, mPlan->settings.outputDirectory);
-        mPlan->outputPath.clear();
+        if (discardVideoStage(mPlan->outputPath, mPlan->settings.outputDirectory)) mPlan->outputPath.clear();
     }
 }
 

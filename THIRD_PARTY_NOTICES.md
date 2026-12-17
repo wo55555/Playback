@@ -7,8 +7,9 @@ Playback uses the following third-party projects. Their licenses remain with the
 | [LeviLamina](https://github.com/LiteLDev/LeviLamina)         | Windows: `26.10.*`, `26.20.*`, `>=26.40.5 <26.41.0`, `26.51.*`, `>=26.60.12 <26.61.0` | LGPL-3.0 for non-closed-source portions                                 |
 | [SymbolProvider](https://github.com/LiteLDev/SymbolProvider) | `1.3.0` (via LeviLamina)  | Public Domain statement in source; no standalone license file           |
 | [Dear ImGui](https://github.com/ocornut/imgui)               | `1.92.7`                  | MIT                                                                     |
+| [Lucide Icons](https://github.com/lucide-icons/lucide)       | Bundled UI icon font (`assets/fonts/lucide.ttf`) | [ISC](https://github.com/lucide-icons/lucide/blob/main/LICENSE) |
 | [FreeType](https://freetype.org/)                            | Android: `2.13.3` (optional) | FreeType License (FTL) or GPL-2.0                                   |
-| [Snappy](https://github.com/google/snappy)                   | Android: `1.2.2`          | BSD-3-Clause                                                            |
+| [Snappy](https://github.com/google/snappy)                   | Bundled on Windows and Android (Android: `1.2.2`) | BSD-3-Clause                                      |
 | [libzip](https://github.com/nih-at/libzip)                   | `1.11.4`                  | BSD-3-Clause                                                            |
 | [OpenSSL](https://www.openssl.org/)                          | `1.1.1w`                  | OpenSSL and SSLeay licenses                                             |
 | [stduuid](https://github.com/mariusbancila/stduuid)          | `1.2.3`                   | MIT                                                                     |

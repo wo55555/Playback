@@ -1,10 +1,11 @@
-﻿#include "ReplayLibrary.h"
+#include "ReplayLibrary.h"
 
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
+#include "playback/state/editing/ProjectStore.h"
 #include "playback/utils/PathUtils.h"
 
 #include <algorithm>
@@ -148,6 +149,55 @@ std::string sanitizeReplayName(std::string_view input) {
         result.pop_back();
     }
     return result;
+}
+
+struct RenameStep {
+    std::filesystem::path from;
+    std::filesystem::path to;
+};
+
+bool planRename(
+    std::vector<RenameStep>&     steps,
+    std::filesystem::path const& from,
+    std::filesystem::path const& to,
+    bool                         optional,
+    std::string&                 error
+) {
+    namespace fs = std::filesystem;
+    if (from == to) return true;
+
+    std::error_code ec;
+    auto const      source = fs::symlink_status(from, ec);
+    if (ec && source.type() != fs::file_type::not_found) {
+        error = "playback.replayBrowser.error.renameFile"_tr(ec.message());
+        return false;
+    }
+    auto const target = fs::symlink_status(to, ec);
+    if (ec && target.type() != fs::file_type::not_found) {
+        error = "playback.replayBrowser.error.renameFile"_tr(ec.message());
+        return false;
+    }
+    if (fs::exists(target)) {
+        // A symlink or another hard link is a distinct directory entry, even if it resolves to the same file.
+        if (!fs::is_regular_file(source) || !fs::is_regular_file(target) || !fs::equivalent(from, to, ec)
+            || fs::hard_link_count(from, ec) != 1 || ec) {
+            error = "playback.replayBrowser.renameDuplicateError"_tr();
+            return false;
+        }
+        // A case-only rename on a folding filesystem needs two no-replace moves.
+        auto temporary  = from;
+        temporary      += ".rename.tmp";
+        steps.push_back({from, temporary});
+        steps.push_back({temporary, to});
+        return true;
+    }
+    if (optional && !fs::exists(source)) return true;
+    if (!fs::is_regular_file(source)) {
+        error = "playback.replayBrowser.error.fileNotFound"_tr();
+        return false;
+    }
+    steps.push_back({from, to});
+    return true;
 }
 
 } // namespace
@@ -382,23 +432,46 @@ bool ReplayLibrary::renameReplay(ReplaySummary const& replay, std::string_view n
         return false;
     }
 
-    if (updatedJson != *metadata
-        && !ports::zipArchive().replaceEntry(replay.path, "metadata.json", updatedJson, error)) {
-        return false;
-    }
-
-    auto const newPath = replay.path.parent_path() / core::util::utf8ToPath(name + ".playback");
+    auto const              newPath = replay.path.parent_path() / core::util::utf8ToPath(name + ".playback");
+    std::vector<RenameStep> steps;
     if (newPath != replay.path) {
-        std::error_code ec;
-        std::filesystem::rename(replay.path, newPath, ec);
-        if (ec) {
-            if (updatedJson != *metadata) {
-                std::string rollbackError;
-                (void)ports::zipArchive().replaceEntry(replay.path, "metadata.json", *metadata, rollbackError);
-            }
-            error = "playback.replayBrowser.error.renameFile"_tr(ec.message());
+        using state::editing::ProjectStore;
+        if (!planRename(steps, replay.path, newPath, false, error)) return false;
+        auto const project = ProjectStore::defaultProjectPath(core::util::pathToUtf8(replay.path));
+        auto const target  = ProjectStore::defaultProjectPath(core::util::pathToUtf8(newPath));
+        auto const backup  = ProjectStore::backupPathFor(project);
+        if (!planRename(steps, project, target, true, error)
+            || !planRename(steps, backup, ProjectStore::backupPathFor(target), true, error)) {
             return false;
         }
+    }
+
+    // Claim every destination before editing the archive, so a lost race leaves metadata intact.
+    std::size_t moved    = 0;
+    auto const  rollback = [&] {
+        while (moved > 0) {
+            auto const&     step = steps[--moved];
+            std::error_code ec;
+            if (!ports::publishFileNoReplace(step.to, step.from, ec)) {
+                ports::logError("Cannot restore {}: {}", core::util::pathToUtf8(step.from), ec.message());
+                // A failed case-only rollback did not claim its intermediate name.
+                if (moved > 0 && steps[moved - 1].to == step.from) --moved;
+            }
+        }
+    };
+    for (auto const& step : steps) {
+        std::error_code ec;
+        if (!ports::publishFileNoReplace(step.from, step.to, ec)) {
+            rollback();
+            error = ec == std::errc::file_exists ? "playback.replayBrowser.renameDuplicateError"_tr()
+                                                 : "playback.replayBrowser.error.renameFile"_tr(ec.message());
+            return false;
+        }
+        ++moved;
+    }
+    if (updatedJson != *metadata && !ports::zipArchive().replaceEntry(newPath, "metadata.json", updatedJson, error)) {
+        rollback();
+        return false;
     }
 
     return true;

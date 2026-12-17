@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/state/EditorContext.h"
 #include "playback/state/editing/commands/CommandStack.h"
@@ -44,12 +44,14 @@ private:
     void               applyEditorAction(EditorAction const& action);
     void               loadProjectForReplay(std::string_view replayPath);
     bool               saveProject(std::filesystem::path const& path);
+    bool               retryPendingProject(std::filesystem::path const& path);
+    void               discardPendingProject(std::string_view replayPath);
     void               autosaveIfDue();
-    void               flushProjectOnClose();
+    bool               flushProjectOnClose();
     void               clearExportBatch();
     void               startExportBatch(std::vector<QueuedExportJob> jobs, bool hudVisible);
     void               advanceExportBatchIfNeeded();
-    [[nodiscard]] bool isProjectDirty() const { return !mCommandStack.isAtSavedState(); }
+    [[nodiscard]] bool isProjectDirty() const { return mRestoredUnsaved || !mCommandStack.isAtSavedState(); }
     [[nodiscard]] std::optional<state::editing::model::CameraKeyframe> captureCameraKeyframe() const;
     void                                                               refreshBrowser();
     void runBrowserOperation(ReplayBrowserOperation operation, bool hudVisible, auto&& callback) {
@@ -78,6 +80,18 @@ private:
     bool mExportTickedBeforeClientUpdate{};
     bool mExportTickReentered{};
 
+    struct PendingUnsavedProject {
+        std::string                           projectPath;
+        std::filesystem::path                 projectFile;
+        state::editing::model::EditorStateExt state;
+        std::string                           error;
+        bool                                  autosaveBlocked;
+    };
+
+    std::optional<PendingUnsavedProject>  mPendingUnsavedProject;
+    std::deque<PendingUnsavedProject>     mEarlierUnsavedProjects;
+    bool                                  mRestoredUnsaved{false};
+    bool                                  mAutosaveBlocked{false};
     std::filesystem::path                 mProjectFile;
     std::string                           mProjectError;
     EditorHistoryEvent                    mLastHistoryEvent;

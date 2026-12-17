@@ -1,8 +1,13 @@
 #include "playback/exporting/ExportPresets.h"
 
+#include "playback/ports/PlatformHost.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 #include <system_error>
@@ -336,27 +341,39 @@ bool ExportPresetStore::save() const {
 
     std::error_code ec;
     if (mFile.has_parent_path()) std::filesystem::create_directories(mFile.parent_path(), ec);
-    auto temp  = mFile;
-    temp      += ".tmp";
-    {
-        std::ofstream output(temp, std::ios::binary | std::ios::trunc);
-        if (!output.is_open()) {
-            warn("Export presets could not be opened for writing at " + temp.string());
-            return false;
-        }
-        output << root.dump(4);
-        output.flush();
-        output.close();
-        if (!output.good()) {
-            std::filesystem::remove(temp, ec);
-            warn("Export presets could not be written to " + temp.string());
-            return false;
-        }
+    if (ec) {
+        warn("Export preset directory could not be created: " + ec.message());
+        return false;
+    }
+    auto const                   bytes = root.dump(4);
+    static std::atomic<uint64_t> counter{};
+    auto const                   token = std::chrono::steady_clock::now().time_since_epoch().count();
+    std::filesystem::path        temp;
+    std::FILE*                   output = nullptr;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        auto const id  = counter.fetch_add(1, std::memory_order_relaxed);
+        temp           = mFile;
+        temp          += ".tmp-" + std::to_string(token) + "-" + std::to_string(id);
+        output         = ports::openExclusiveBinaryFile(temp, ec);
+        if (output || ec != std::errc::file_exists) break;
+    }
+    if (!output) {
+        warn("Export presets could not be opened for writing at " + temp.string() + ": " + ec.message());
+        return false;
+    }
+    bool const written = std::fwrite(bytes.data(), 1, bytes.size(), output) == bytes.size();
+    bool const flushed = std::fflush(output) == 0 && !std::ferror(output);
+    bool const closed  = std::fclose(output) == 0;
+    if (!written || !flushed || !closed) {
+        std::filesystem::remove(temp, ec);
+        warn("Export presets could not be written to " + temp.string());
+        return false;
     }
     std::filesystem::rename(temp, mFile, ec);
     if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(temp, ignored);
         warn("Export presets could not be saved to " + mFile.string() + ": " + ec.message());
-        std::filesystem::remove(temp, ec);
         return false;
     }
     return true;

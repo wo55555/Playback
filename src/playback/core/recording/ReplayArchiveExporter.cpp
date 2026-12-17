@@ -451,7 +451,14 @@ bool ReplayArchiveExporter::exportReplay(
         verifyArchive(outputPath, metadata, meta->chunks.size(), staged, recordDir);
         // A failed metadata publication can also leave a readable but stale primary.
         checkStagingCoverage(recordDir, staged);
-        fs::rename(temporary, outputFile);
+        // The caller reports this exact path on success. If an import won the race, keep
+        // staging for a retry with a fresh name rather than claiming the imported archive.
+        std::error_code publishError;
+        if (!ports::publishFileNoReplace(temporary, outputFile, publishError)) {
+            if (publishError == std::errc::file_exists) return fail("Replay destination already exists");
+            throw fs::filesystem_error("Cannot publish replay archive", temporary, outputFile, publishError);
+        }
+        ownsTemporary = false;
     } catch (std::exception const& e) {
         return fail(e.what());
     } catch (...) {

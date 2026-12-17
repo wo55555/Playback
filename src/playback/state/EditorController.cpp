@@ -220,7 +220,9 @@ void EditorController::reset() {
     mCommandStack.markSaved();
     mActiveReplayPath.clear();
     mProjectFile.clear();
-    mProjectError.clear();
+    mProjectError       = mPendingUnsavedProject ? mPendingUnsavedProject->error : std::string{};
+    mRestoredUnsaved    = false;
+    mAutosaveBlocked    = false;
     mLastHistoryEvent   = {};
     mEditorReadyLatched = false;
     mCachedSubjectChoice.clear();
@@ -263,6 +265,8 @@ void EditorController::ensureProject(int totalTicks, std::string_view replayPath
         return;
     }
 
+    // A direct replay switch can bypass the inactive session frame.
+    flushProjectOnClose();
     mProject             = {};
     mProject.projectPath = std::string(replayPath);
     mProject.totalTicks  = totalTicks;
@@ -281,23 +285,48 @@ void EditorController::ensureProject(int totalTicks, std::string_view replayPath
 void EditorController::loadProjectForReplay(std::string_view replayPath) {
     mProjectFile.clear();
     mProjectError.clear();
-    if (replayPath.empty()) return;
-
-    mProjectFile = state::editing::ProjectStore::defaultProjectPath(replayPath);
-    // Only a confirmed absence of both files is a new project. Let the store report access errors.
-    auto const missing = [](std::filesystem::path const& path) {
-        std::error_code ec;
-        return !std::filesystem::exists(path, ec) && !ec;
-    };
-    if (missing(mProjectFile) && missing(state::editing::ProjectStore::backupPathFor(mProjectFile))) return;
-
-    state::editing::model::EditorStateExt loaded;
-    std::string                           error;
-    if (!state::editing::ProjectStore::load(mProjectFile, loaded, error)) {
-        mProjectError = error;
-        ports::logWarn("Unable to load editor project {}: {}", pathToUtf8(mProjectFile), error);
+    mAutosaveBlocked = false;
+    mRestoredUnsaved = false;
+    if (replayPath.empty()) {
+        if (mPendingUnsavedProject) mProjectError = mPendingUnsavedProject->error;
         return;
     }
+
+    // Several replays may have been closed while the projects directory was unavailable.
+    if (mPendingUnsavedProject && mPendingUnsavedProject->projectPath != replayPath) {
+        for (auto& earlier : mEarlierUnsavedProjects) {
+            if (earlier.projectPath != replayPath) continue;
+            std::swap(earlier, *mPendingUnsavedProject);
+            break;
+        }
+    }
+    if (mPendingUnsavedProject && mPendingUnsavedProject->projectPath == replayPath) {
+        auto& pending    = *mPendingUnsavedProject;
+        mProject         = std::move(pending.state);
+        mProjectFile     = std::move(pending.projectFile);
+        mProjectError    = std::move(pending.error);
+        mAutosaveBlocked = pending.autosaveBlocked;
+        mRestoredUnsaved = true;
+        discardPendingProject(replayPath);
+        // Metadata can still be zero on the first frame. Never clamp a recovered timeline to zero.
+        if (mProjectTotalTicks > 0 && mProjectTotalTicks != mProject.totalTicks) {
+            int const previousTotalTicks = mProject.totalTicks;
+            mProject.totalTicks          = mProjectTotalTicks;
+            state::editing::ClipOps::syncTotalTicks(mProject, previousTotalTicks);
+        }
+        return;
+    }
+
+    mProjectFile      = state::editing::ProjectStore::defaultProjectPath(replayPath);
+    auto const source = state::editing::ProjectStore::projectPathForLoad(replayPath);
+    if (source.empty()) return;
+    state::editing::model::EditorStateExt loaded;
+    if (!state::editing::ProjectStore::load(source, loaded, mProjectError)) {
+        mAutosaveBlocked = true;
+        ports::logWarn("Unable to load editor project {}: {}", pathToUtf8(source), mProjectError);
+        return;
+    }
+    ports::logDebug("Loaded editor project {}", pathToUtf8(source));
 
     // The replay on disk is authoritative for length; a stale project must not shrink the timeline.
     int const loadedTotalTicks = loaded.totalTicks;
@@ -306,11 +335,10 @@ void EditorController::loadProjectForReplay(std::string_view replayPath) {
     state::editing::ClipOps::ensureDefaultScene(loaded);
     state::editing::ClipOps::syncTotalTicks(loaded, loadedTotalTicks);
     mProject = std::move(loaded);
-    ports::logDebug("Loaded editor project {}", pathToUtf8(mProjectFile));
 }
 
 bool EditorController::saveProject(std::filesystem::path const& path) {
-    if (path.empty()) return false;
+    if (mProject.projectPath.empty() && mPendingUnsavedProject) return retryPendingProject(path);
 
     state::editing::ClipOps::syncActiveSceneFromWorking(mProject);
     std::string error;
@@ -319,7 +347,10 @@ bool EditorController::saveProject(std::filesystem::path const& path) {
         ports::logError("Unable to save editor project {}: {}", pathToUtf8(path), error);
         return false;
     }
-    mProjectFile = path;
+    mProjectFile     = path;
+    mAutosaveBlocked = false;
+    mRestoredUnsaved = false;
+    discardPendingProject(mProject.projectPath);
     mProjectError.clear();
     mCommandStack.markSaved();
     mLastAutosave = std::chrono::steady_clock::now();
@@ -329,7 +360,7 @@ bool EditorController::saveProject(std::filesystem::path const& path) {
 }
 
 void EditorController::autosaveIfDue() {
-    if (mProjectFile.empty() || !isProjectDirty()) return;
+    if (mAutosaveBlocked || mProjectFile.empty() || !isProjectDirty()) return;
     if (mSession.isExportActive()) return;
 
     auto const now = std::chrono::steady_clock::now();
@@ -338,11 +369,55 @@ void EditorController::autosaveIfDue() {
     (void)saveProject(mProjectFile);
 }
 
-void EditorController::flushProject() { flushProjectOnClose(); }
+void EditorController::discardPendingProject(std::string_view replayPath) {
+    if (!mPendingUnsavedProject || mPendingUnsavedProject->projectPath != replayPath) return;
+    mPendingUnsavedProject.reset();
+    if (!mEarlierUnsavedProjects.empty()) {
+        mPendingUnsavedProject = std::move(mEarlierUnsavedProjects.back());
+        mEarlierUnsavedProjects.pop_back();
+    }
+}
 
-void EditorController::flushProjectOnClose() {
-    if (mProjectFile.empty() || !isProjectDirty()) return;
-    (void)saveProject(mProjectFile);
+bool EditorController::retryPendingProject(std::filesystem::path const& path) {
+    // Retry after the session has already detached; never save the empty editor state.
+    auto const& pending = *mPendingUnsavedProject;
+    auto const& target  = path.empty() ? pending.projectFile : path;
+    std::string error;
+    if (!state::editing::ProjectStore::save(pending.state, target, error)) {
+        mProjectError = pending.error + "; retry failed: " + error;
+        return false;
+    }
+    discardPendingProject(pending.projectPath);
+    mProjectError = mPendingUnsavedProject ? mPendingUnsavedProject->error : std::string{};
+    return true;
+}
+
+void EditorController::flushProject() {
+    if (mProject.projectPath.empty() && mPendingUnsavedProject) {
+        retryPendingProject({});
+    } else {
+        flushProjectOnClose();
+    }
+}
+
+bool EditorController::flushProjectOnClose() {
+    if (!isProjectDirty()) {
+        // Undo after a failed standalone flush may have returned to the saved state.
+        discardPendingProject(mProject.projectPath);
+        return true;
+    }
+    if (saveProject(mProjectFile)) return true;
+
+    std::string error;
+    auto const  recovery = state::editing::ProjectStore::saveRecovery(mProject, error);
+    mProjectError += recovery.empty() ? "; recovery failed: " + error : "; recovery saved to " + pathToUtf8(recovery);
+    ports::logError("Editor project close failed: {}", mProjectError);
+    if (mPendingUnsavedProject && mPendingUnsavedProject->projectPath != mProject.projectPath) {
+        mEarlierUnsavedProjects.push_back(std::move(*mPendingUnsavedProject));
+    }
+    mPendingUnsavedProject =
+        PendingUnsavedProject{mProject.projectPath, mProjectFile, mProject, mProjectError, mAutosaveBlocked};
+    return false;
 }
 
 void EditorController::applyEditorAction(EditorAction const& action) {
@@ -1399,7 +1474,6 @@ void EditorController::publishState(bool hudVisible) {
         );
     }
     if (!sessionActive && !mSession.hasPendingReload()) {
-        flushProjectOnClose();
         mActiveReplayPath.clear();
         mSession.clearEntityVisibility();
     } else if (sessionActive && mActiveReplayPath.empty()) {
@@ -1471,11 +1545,11 @@ void EditorController::publishState(bool hudVisible) {
     state.redoHistory                   = mCommandStack.recentRedoLabels(20);
     state.historyEvent                  = mLastHistoryEvent;
     state.persistence.dirty             = state.editorVisible && isProjectDirty();
-    state.persistence.projectFile       = mProjectFile.empty() ? std::string{} : mProjectFile.filename().string();
+    state.persistence.projectFile       = pathToUtf8(mProjectFile.filename());
     state.persistence.error             = mProjectError;
     state.persistence.savedAt           = mLastSavedAt;
     state.persistence.autosaveInSeconds = -1;
-    if (state.persistence.dirty && !mProjectFile.empty()) {
+    if (state.persistence.dirty && !mAutosaveBlocked && !mProjectFile.empty()) {
         auto const left = kAutosaveInterval - (std::chrono::steady_clock::now() - mLastAutosave);
         state.persistence.autosaveInSeconds =
             std::max(0, static_cast<int>(std::chrono::ceil<std::chrono::seconds>(left).count()));
@@ -1754,7 +1828,7 @@ void EditorController::tick(bool hudVisible) {
         case EditorActionType::RenameReplay:
             runBrowserOperation(ReplayBrowserOperation::RenamingReplay, hudVisible, [&] {
                 auto const* entry  = findBrowserEntry(action.replayId);
-                auto        replay = entry ? io::ReplayLibrary::findReplay(entry->path.string()) : std::nullopt;
+                auto        replay = entry ? io::ReplayLibrary::findReplay(pathToUtf8(entry->path)) : std::nullopt;
                 if (!replay) {
                     mBrowserError = "playback.replayBrowser.error.fileNotFound"_tr();
                 } else if (io::ReplayLibrary::renameReplay(*replay, action.name, mBrowserError)) {
@@ -1779,6 +1853,10 @@ void EditorController::tick(bool hudVisible) {
             mBrowserError.clear();
             break;
         case EditorActionType::SaveProject: {
+            if (mProject.projectPath.empty() && mPendingUnsavedProject) {
+                retryPendingProject(action.path);
+                break;
+            }
             auto target = action.path.empty() ? mProjectFile : action.path;
             if (target.empty()) target = state::editing::ProjectStore::defaultProjectPath(mProject.projectPath);
             if (!target.empty()) (void)saveProject(target);
@@ -1874,6 +1952,7 @@ void EditorController::tick(bool hudVisible) {
             std::string                           error;
             if (!state::editing::ProjectStore::load(target, loaded, error)) {
                 mProjectError = error;
+                if (target == mProjectFile) mAutosaveBlocked = true;
                 break;
             }
             int const loadedTotalTicks = loaded.totalTicks;
@@ -1881,8 +1960,11 @@ void EditorController::tick(bool hudVisible) {
             loaded.totalTicks          = mProject.totalTicks;
             state::editing::ClipOps::ensureDefaultScene(loaded);
             state::editing::ClipOps::syncTotalTicks(loaded, loadedTotalTicks);
-            mProject     = std::move(loaded);
-            mProjectFile = target;
+            mProject         = std::move(loaded);
+            mProjectFile     = target;
+            mAutosaveBlocked = false;
+            mRestoredUnsaved = false;
+            discardPendingProject(mProject.projectPath);
             mProjectError.clear();
             mCommandStack.clear();
             mCommandStack.markSaved();
