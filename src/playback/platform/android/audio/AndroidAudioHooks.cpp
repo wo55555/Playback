@@ -356,7 +356,7 @@ void enableDetour(void* soundSystem, bool enable) {
     TrampolineLease<OrigEnableFn> lease(gEnable);
     if (FmodCallScope call; call && lease.callbacksEnabled()) {
         auto policy = std::atomic_load(&gPolicy);
-        if (policy && policy->deferEnable && policy->deferEnable(enable)) return;
+        if (policy && policy->deferEnable && policy->deferEnable(soundSystem, enable)) return;
     }
     if (lease.fn) lease.fn(soundSystem, enable);
 }
@@ -365,7 +365,7 @@ void setOutputDeviceDetour(void* soundSystem, void const* deviceId) {
     TrampolineLease<OrigSetOutputDeviceFn> lease(gSetOutputDevice);
     if (FmodCallScope call; call && lease.callbacksEnabled()) {
         auto policy = std::atomic_load(&gPolicy);
-        if (policy && policy->deferSetOutputDevice && policy->deferSetOutputDevice(deviceId)) return;
+        if (policy && policy->deferSetOutputDevice && policy->deferSetOutputDevice(soundSystem, deviceId)) return;
     }
     if (lease.fn) lease.fn(soundSystem, deviceId);
 }
@@ -480,12 +480,11 @@ bool detachAndDrain() {
     if (!preview::reset() || exportcap::hasRetainedState()) return false;
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     {
-        std::lock_guard lock(gSystemMutex);
+        std::unique_lock lock(gSystemMutex);
         gCallbacksEnabled.store(false);
         gAcceptCalls = false;
         ++gInstallEpoch;
-        // Stop publishing live handles as soon as the hooks stop tracking FMOD generations.
-        gSystems.clearOnUninstall();
+        if (!gSystems.tryClearOnUninstall(lock, deadline)) return false;
     }
     std::atomic_store(&gPolicy, std::shared_ptr<Policy const>{});
     {

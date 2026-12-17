@@ -48,6 +48,7 @@ std::atomic<bool>     gArmed{false};
 std::atomic<bool>     gOwnsOutput{false}; // output switched to NRT; game update/enable/device calls are held back
 std::atomic<bool>     gGateUpdate{false};
 std::atomic<void*>    gOwnedSystemAtomic{nullptr};
+std::atomic<void*>    gOwnedSoundSystemAtomic{nullptr};
 std::atomic<uint64_t> gOwnedGenerationAtomic{0};
 std::atomic<int>      gPhase{int(Phase::Discarding)};
 thread_local bool     tDriving = false; // prevent re-entry while the export thread holds gMutex
@@ -243,10 +244,16 @@ void mixOneBlockLocked() {
     if (gOrigUpdate(gSystem) != FMOD_OK) gJob.interrupt("FMOD System::update failed during audio capture");
 }
 
+bool shouldDefer(void* soundSystem) {
+    return soundSystem && gOwnsOutput.load() && soundSystem == gOwnedSoundSystemAtomic.load();
+}
+
 void clearUpdateGateLocked() {
-    gGateUpdate            = false;
-    gOwnedGenerationAtomic = 0;
-    gOwnedSystemAtomic     = nullptr;
+    gGateUpdate             = false;
+    gOwnedGenerationAtomic  = 0;
+    gOwnedSystemAtomic      = nullptr;
+    gOwnedSoundSystemAtomic = nullptr;
+    hooks::setGateUpdateFloat(false, nullptr);
 }
 
 void forgetReplacedSystemLocked() {
@@ -265,7 +272,7 @@ void forgetReplacedSystemLocked() {
     gDsp = gMaster = gSystem = gSoundSystem = nullptr;
     gSystemGeneration                       = 0;
     gDspAttached                            = false;
-    hooks::setGateUpdateFloat(false, nullptr);
+    gSavedDriver                            = -1;
     if (gJob.mJobArmed) gJob.interrupt("FMOD system released or replaced during audio capture");
 }
 
@@ -311,61 +318,52 @@ bool wrapperMatchesLocked() {
     return gSoundSystem && hooks::soundSystemFor(gSystem, gSystemGeneration) == gSoundSystem;
 }
 
-bool verifyDriverLocked(int setDriverResult, int& finalDriver) {
-    int const result = gApi->getDriver(gSystem, &finalDriver);
-    if (gSavedDriver < 0 || (setDriverResult == FMOD_OK && result == FMOD_OK && finalDriver == gSavedDriver))
-        return true;
-    ports::logWarn(
-        "Export audio capture: driver restore pending (saved={}, actual={}, setDriver={}, getDriver={})",
-        gSavedDriver,
-        finalDriver,
-        setDriverResult,
-        result
-    );
-    return false;
+// setOutput can restart on driver 0. A removed device must not retain capture or override a later game selection.
+void restoreDriverLocked() {
+    int const savedDriver = std::exchange(gSavedDriver, -1);
+    if (savedDriver < 0 || !canCleanLocked()) return;
+    int driver = -1;
+    if (gApi->getDriver(gSystem, &driver) == FMOD_OK && driver == savedDriver) return;
+    if (!canCleanLocked()) return;
+    int const setResult = gApi->setDriver(gSystem, savedDriver);
+    if (!canCleanLocked()) return;
+    int       finalDriver = -1;
+    int const getResult   = gApi->getDriver(gSystem, &finalDriver);
+    if (setResult != FMOD_OK || getResult != FMOD_OK || finalDriver != savedDriver) {
+        ports::logWarn(
+            "Export audio capture: driver restore failed (saved={}, actual={}, setDriver={}, getDriver={})",
+            savedDriver,
+            finalDriver,
+            setResult,
+            getResult
+        );
+    }
 }
 
-// Put the game's output and driver back (setOutput restarts on driver 0, so the driver is set after), then replay
-// the enable/device calls the game made in the meantime.
+// Only the output mode requires a retry. Once verified, let gameplay recover even if the saved driver is gone.
 bool restoreOutputLocked() {
     static bool restoring = false; // guarded by gMutex
     if (!gOwnsOutput.load()) return true;
     if (restoring || !canCleanLocked()) return false;
     CleanupScope scope(restoring);
     if (!gApi || !gSystem || gSavedOutput < 0 || gSavedOutput == FMOD_OUTPUTTYPE_NOSOUND_NRT) return false;
-    int output = -1, driver = -1;
+    int output = -1;
     if (gApi->getOutput(gSystem, &output) != FMOD_OK || output != gSavedOutput) {
         if (!canCleanLocked() || gApi->setOutput(gSystem, gSavedOutput) != FMOD_OK) return false;
+        if (!canCleanLocked() || gApi->getOutput(gSystem, &output) != FMOD_OK || output != gSavedOutput) return false;
     }
-    if (!canCleanLocked()) return !gOwnsOutput.load();
-    int setDriverResult = FMOD_OK;
-    if (gSavedDriver >= 0 && (gApi->getDriver(gSystem, &driver) != FMOD_OK || driver != gSavedDriver)) {
-        if (!canCleanLocked()) return !gOwnsOutput.load();
-        setDriverResult = gApi->setDriver(gSystem, gSavedDriver);
-    }
-    if (!canCleanLocked()) return !gOwnsOutput.load();
-    int finalOutput = -1, finalDriver = -1;
-    if (!verifyDriverLocked(setDriverResult, finalDriver)) return false;
-    if (!canCleanLocked() || gApi->getOutput(gSystem, &finalOutput) != FMOD_OK || finalOutput != gSavedOutput)
-        return false;
-    ports::logInfo(
-        "Export audio capture: output restored to {} driver {} (saved {}/{}, setDriver={})",
-        finalOutput,
-        finalDriver,
-        gSavedOutput,
-        gSavedDriver,
-        setDriverResult
-    );
 
     std::optional<bool>                    enable;
     std::optional<std::array<uint8_t, 16>> device;
     {
         std::lock_guard plock(gPendingMutex);
         gOwnsOutput = false;
-        clearUpdateGateLocked();
-        enable = std::exchange(gPendingEnable, std::nullopt);
-        device = std::exchange(gPendingDevice, std::nullopt);
+        enable      = std::exchange(gPendingEnable, std::nullopt);
+        device      = std::exchange(gPendingDevice, std::nullopt);
     }
+    clearUpdateGateLocked();
+    restoreDriverLocked();
+    ports::logInfo("Export audio capture: output restored to {}", output);
     if (device && canCleanLocked() && wrapperMatchesLocked()) {
         if (auto const fn = hooks::origSetOutputDeviceFn()) fn(gSoundSystem, device->data());
         ports::logInfo("Export audio capture: replayed deferred setOutputDevice");
@@ -384,7 +382,6 @@ bool retainedLocked() {
 char const* teardownLocked(bool stopMaster) {
     ScopedDrivingGuard guard;
     gPhase = int(Phase::Discarding);
-    hooks::setGateUpdateFloat(false, nullptr);
     gLedger.clearQueuedPcm();
     if (!gSystem) return nullptr;
     auto lease = hooks::acquireSystemLease(gSystem, gSystemGeneration);
@@ -596,8 +593,7 @@ bool install() {
         gArmed           = false;
         gPhase           = int(Phase::Discarding);
         gJob.interrupt("FMOD system release began during audio capture");
-        hooks::setGateUpdateFloat(false, nullptr);
-        // The hook has exclusive access before native release; keep every failed step retryable on rollback.
+        // The hook has exclusive access before native release; retain failed DSP/output cleanup on rollback.
         removeDspLocked();
         restoreOutputLocked();
     };
@@ -608,19 +604,19 @@ bool install() {
         gSystemReleasing = false;
         if (released) forgetReplacedSystemLocked();
     };
-    policy.deferEnable = [](bool enable) {
-        if (!gOwnsOutput.load()) return false;
+    policy.deferEnable = [](void* soundSystem, bool enable) {
+        if (!shouldDefer(soundSystem)) return false;
         std::lock_guard plock(gPendingMutex);
-        if (!gOwnsOutput.load()) return false;
+        if (!shouldDefer(soundSystem)) return false;
         gPendingEnable = enable;
         return true;
     };
-    policy.deferSetOutputDevice = [](void const* deviceId) {
-        if (!gOwnsOutput.load() || !deviceId) return false;
+    policy.deferSetOutputDevice = [](void* soundSystem, void const* deviceId) {
+        if (!deviceId || !shouldDefer(soundSystem)) return false;
+        std::lock_guard plock(gPendingMutex);
+        if (!shouldDefer(soundSystem)) return false;
         std::array<uint8_t, 16> id{};
         std::memcpy(id.data(), deviceId, id.size());
-        std::lock_guard plock(gPendingMutex);
-        if (!gOwnsOutput.load()) return false;
         gPendingDevice = id;
         return true;
     };
@@ -716,9 +712,6 @@ exporting::AudioExportBeginResult exportBegin(exporting::ExportSettings const& s
     }
     if (!systemStillLiveLocked() || !wrapperMatchesLocked())
         return fail("FMOD system replaced while opening the audio sidecar WAV");
-    // Swallow the game's own SoundSystemFMOD::update(float) so replayed sounds stay paused during the seek; the export
-    // calls it once per accepted frame instead.
-    hooks::setGateUpdateFloat(true, gSoundSystem);
     if (gApi->getOutput(gSystem, &gSavedOutput) != FMOD_OK || gSavedOutput < 0)
         return fail("Unable to save the current FMOD output");
     if (gSavedOutput == FMOD_OUTPUTTYPE_NOSOUND_NRT) return fail("FMOD output is already non-real-time");
@@ -726,11 +719,14 @@ exporting::AudioExportBeginResult exportBegin(exporting::ExportSettings const& s
         return fail("Unable to save the current FMOD driver");
     if (!systemStillLiveLocked() || !wrapperMatchesLocked() || gJob.mJobInterrupted)
         return fail("FMOD system lost before switching output");
-    gOwnedSystemAtomic     = gSystem;
-    gOwnedGenerationAtomic = gSystemGeneration;
-    gGateUpdate            = true;
-    gOwnsOutput            = true; // defer enable/device changes from here on
-    int const result       = gApi->setOutput(gSystem, FMOD_OUTPUTTYPE_NOSOUND_NRT);
+    // Gate both update paths together; the export drives the wrapper once per accepted frame instead.
+    hooks::setGateUpdateFloat(true, gSoundSystem);
+    gOwnedSystemAtomic      = gSystem;
+    gOwnedSoundSystemAtomic = gSoundSystem;
+    gOwnedGenerationAtomic  = gSystemGeneration;
+    gGateUpdate             = true;
+    gOwnsOutput             = true; // defer enable/device changes from here on
+    int const result        = gApi->setOutput(gSystem, FMOD_OUTPUTTYPE_NOSOUND_NRT);
     if (!systemStillLiveLocked() || !gOwnsOutput.load() || gJob.mJobInterrupted)
         return fail("FMOD system replaced while switching output");
     int output = -1;

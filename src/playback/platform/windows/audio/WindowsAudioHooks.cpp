@@ -26,6 +26,8 @@ class SoundSystemFMOD;
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -73,6 +75,63 @@ auto&      gSystems     = detail::systems();
 auto&      gSystemMutex = gSystems.mutex;
 uint64_t   gInstallEpoch{0};
 
+thread_local uint32_t   tlsDetourDepth{};
+std::mutex              gHookDrainMutex;
+std::condition_variable gHookDrainCv;
+std::atomic<uint32_t>   gActiveDetours{};
+uint32_t                gActiveTrampolines{}; // guarded by gHookDrainMutex, as are gUnhooking and hook slots
+bool                    gUnhooking{};
+
+struct DetourCallScope {
+    DetourCallScope() {
+        ++gActiveDetours; // Include entrants waiting for the unhook decision.
+        ++tlsDetourDepth;
+    }
+    DetourCallScope(DetourCallScope const&)            = delete;
+    DetourCallScope& operator=(DetourCallScope const&) = delete;
+    ~DetourCallScope() {
+        --tlsDetourDepth;
+        std::lock_guard lock(gHookDrainMutex);
+        if (--gActiveDetours == 0) gHookDrainCv.notify_all();
+    }
+};
+
+template <class Fn, class... Args>
+decltype(auto) invokeOriginal(Hook const& hook, Args... args) {
+    std::unique_lock lock(gHookDrainMutex);
+    // A nested FMOD call may be needed to finish the outer trampoline we're draining.
+    if (tlsDetourDepth <= 1) gHookDrainCv.wait(lock, [] { return !gUnhooking; });
+    if (!hook.installed) {
+        auto const target = reinterpret_cast<Fn>(hook.target);
+        lock.unlock();
+        return target(args...);
+    }
+    auto const original = reinterpret_cast<Fn>(hook.original);
+    ++gActiveTrampolines;
+    lock.unlock();
+    struct TrampolineExit {
+        ~TrampolineExit() {
+            std::lock_guard guard(gHookDrainMutex);
+            if (--gActiveTrampolines == 0) gHookDrainCv.notify_all();
+        }
+    } exit;
+    return original(args...);
+}
+
+// Export caches these pointers. Pin the current trampoline only for the duration of each call.
+template <Hook& Slot, class Result, class... Args>
+Result callOriginal(Args... args) {
+    DetourCallScope call;
+    return invokeOriginal<Result (*)(Args...)>(Slot, args...);
+}
+
+template <Hook& Slot, class Fn>
+Fn leasedOriginal() {
+    std::lock_guard lock(gHookDrainMutex);
+    if (!Slot.installed || !Slot.original) return nullptr;
+    return &callOriginal<Slot>;
+}
+
 #if defined(_WIN32)
 template <class Fn>
 void resolve(HMODULE module, char const* name, Fn& out) {
@@ -81,7 +140,8 @@ void resolve(HMODULE module, char const* name, Fn& out) {
 #endif
 
 int updateDetour(void* system) {
-    uint64_t generation{};
+    DetourCallScope call;
+    uint64_t        generation{};
     if (system) {
         std::lock_guard lock(gSystemMutex);
         generation = gSystems.observe(system, detail::tlsUpdatingSoundSystem);
@@ -90,16 +150,17 @@ int updateDetour(void* system) {
     // FMOD_OK; the export ledger drives mixing.
     if (generation && policy && policy->shouldGateUpdate && policy->shouldGateUpdate(system, generation))
         return fmod::FMOD_OK;
-    return reinterpret_cast<OrigUpdateFn>(gUpdateHook.original)(system);
+    return invokeOriginal<OrigUpdateFn>(gUpdateHook, system);
 }
 
 int initDetour(void* system, int maxChannels, unsigned flags, void* extra) {
-    uint64_t epoch;
+    DetourCallScope call;
+    uint64_t        epoch;
     {
         std::lock_guard lock(gSystemMutex);
         epoch = gInstallEpoch;
     }
-    int const result = reinterpret_cast<InitFn>(gInitHook.original)(system, maxChannels, flags, extra);
+    int const result = invokeOriginal<InitFn>(gInitHook, system, maxChannels, flags, extra);
     if (result != 0 || !system) return result;
     {
         std::lock_guard lock(gSystemMutex);
@@ -112,13 +173,17 @@ int initDetour(void* system, int maxChannels, unsigned flags, void* extra) {
 }
 
 int releaseDetour(void* system) {
-    return gSystems.release(system, reinterpret_cast<ReleaseFn>(gReleaseHook.original), [] {
-        return gPolicy.load(std::memory_order_acquire);
-    });
+    DetourCallScope call;
+    return gSystems.release(
+        system,
+        [](void* handle) { return invokeOriginal<ReleaseFn>(gReleaseHook, handle); },
+        [] { return gPolicy.load(std::memory_order_acquire); }
+    );
 }
 
 int playSoundDetour(void* system, void* sound, void* group, bool paused, void** channel) {
-    int const result = reinterpret_cast<PlaySoundFn>(gPlaySoundHook.original)(system, sound, group, paused, channel);
+    DetourCallScope call;
+    int const       result = invokeOriginal<PlaySoundFn>(gPlaySoundHook, system, sound, group, paused, channel);
     if (result == 0 && channel && *channel && group && preview::shouldDropNewSounds() && gApi.channelStop
         && gApi.groupGetName) {
         // Stop only world sounds; music and accessibility speech have separate groups.
@@ -130,24 +195,27 @@ int playSoundDetour(void* system, void* sound, void* group, bool paused, void** 
 }
 
 void updateFloatDetour(void* soundSystem, float dt) {
+    DetourCallScope call;
     {
         std::lock_guard lock(gSystemMutex);
         if (gSystems.shouldGateFloat(soundSystem)) return;
     }
     detail::UpdatingSoundSystem scope(soundSystem);
-    reinterpret_cast<OrigUpdateFloatFn>(gUpdateFloatHook.original)(soundSystem, dt);
+    invokeOriginal<OrigUpdateFloatFn>(gUpdateFloatHook, soundSystem, dt);
 }
 
 void enableDetour(void* soundSystem, bool enable) {
-    auto const policy = gPolicy.load(std::memory_order_acquire);
-    if (policy && policy->deferEnable && policy->deferEnable(enable)) return;
-    reinterpret_cast<OrigEnableFn>(gEnableHook.original)(soundSystem, enable);
+    DetourCallScope call;
+    auto const      policy = gPolicy.load(std::memory_order_acquire);
+    if (policy && policy->deferEnable && policy->deferEnable(soundSystem, enable)) return;
+    invokeOriginal<OrigEnableFn>(gEnableHook, soundSystem, enable);
 }
 
 void setOutputDeviceDetour(void* soundSystem, void const* deviceId) {
-    auto const policy = gPolicy.load(std::memory_order_acquire);
-    if (policy && policy->deferSetOutputDevice && policy->deferSetOutputDevice(deviceId)) return;
-    reinterpret_cast<OrigSetOutputDeviceFn>(gSetOutputDeviceHook.original)(soundSystem, deviceId);
+    DetourCallScope call;
+    auto const      policy = gPolicy.load(std::memory_order_acquire);
+    if (policy && policy->deferSetOutputDevice && policy->deferSetOutputDevice(soundSystem, deviceId)) return;
+    invokeOriginal<OrigSetOutputDeviceFn>(gSetOutputDeviceHook, soundSystem, deviceId);
 }
 
 bool shouldSkipStreamPauseWait() {
@@ -156,13 +224,15 @@ bool shouldSkipStreamPauseWait() {
 }
 
 [[maybe_unused]] void streamPauseDirectDetour(void* soundSystem, uint64_t key) {
+    DetourCallScope call;
     if (shouldSkipStreamPauseWait()) return;
-    reinterpret_cast<StreamPauseDirectFn>(gStreamPauseHook.original)(soundSystem, key);
+    invokeOriginal<StreamPauseDirectFn>(gStreamPauseHook, soundSystem, key);
 }
 
 [[maybe_unused]] uint64_t streamPauseFallbackDetour(void* soundSystem, uint64_t key) {
+    DetourCallScope call;
     if (shouldSkipStreamPauseWait()) return 0;
-    return reinterpret_cast<StreamPauseFallbackFn>(gStreamPauseHook.original)(soundSystem, key);
+    return invokeOriginal<StreamPauseFallbackFn>(gStreamPauseHook, soundSystem, key);
 }
 
 #if defined(_WIN32)
@@ -321,6 +391,7 @@ bool removeHook(Hook& hook, Detour detour) {
     if (!hook.installed) return true;
     if (!ll::memory::unhook(hook.target, ll::memory::toFuncPtr(detour))) return false;
     hook.installed = false;
+    hook.original  = nullptr; // Keep the restored target for detours already in flight.
     return true;
 }
 
@@ -360,6 +431,8 @@ bool install() {
     resolve(fmod, "FMOD_Channel_Stop", gApi.channelStop);
     resolve(fmod, "FMOD_ChannelGroup_GetName", gApi.groupGetName);
 
+    auto const       targets = resolveSoundSystemFmodTargets();
+    std::unique_lock hookLock(gHookDrainMutex);
     gUpdateHook.target = reinterpret_cast<void*>(GetProcAddress(fmod, "?update@System@FMOD@@QEAA?AW4FMOD_RESULT@@XZ"));
     gInitHook.target =
         reinterpret_cast<void*>(GetProcAddress(fmod, "?init@System@FMOD@@QEAA?AW4FMOD_RESULT@@HIPEAX@Z"));
@@ -367,7 +440,6 @@ bool install() {
         reinterpret_cast<void*>(GetProcAddress(fmod, "?release@System@FMOD@@QEAA?AW4FMOD_RESULT@@XZ"));
     if (!gReleaseHook.target)
         gReleaseHook.target = reinterpret_cast<void*>(GetProcAddress(fmod, "FMOD_System_Release"));
-    auto const targets          = resolveSoundSystemFmodTargets();
     gUpdateFloatHook.target     = targets.updateFloat;
     gEnableHook.target          = targets.enable;
     gSetOutputDeviceHook.target = targets.setOutputDevice;
@@ -389,6 +461,7 @@ bool install() {
         installHook(gSetOutputDeviceHook, &setOutputDeviceDetour, "setOutputDevice"),
         installStreamPauseHook(),
     };
+    hookLock.unlock();
     bool const complete = std::ranges::all_of(installed, std::identity{});
     if (complete) {
         std::lock_guard lock(gSystemMutex);
@@ -404,6 +477,7 @@ bool install() {
 }
 
 static bool tryUninstall() {
+    if (tlsDetourDepth > 0) return false;
     // Keep tracking the FMOD system and its generation until every DSP can be detached.
     if (!preview::reset() || exportcap::hasRetainedState()) {
         ports::logError("Windows audio hooks: audio cleanup pending; retaining FMOD system for retry");
@@ -411,23 +485,35 @@ static bool tryUninstall() {
     }
 
     // Stop granting leases before any trampoline (especially release) can disappear.
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     {
-        std::lock_guard lock(gSystemMutex);
+        std::unique_lock sysLock(gSystemMutex);
         ++gInstallEpoch;
-        gSystems.clearOnUninstall();
+        if (!gSystems.tryClearOnUninstall(sysLock, deadline)) return false;
     }
     setPolicy({});
-    std::array const removed{
-        removeHook(gPlaySoundHook, &playSoundDetour),
-        uninstallStreamPauseHook(),
-        removeHook(gSetOutputDeviceHook, &setOutputDeviceDetour),
-        removeHook(gEnableHook, &enableDetour),
-        removeHook(gUpdateFloatHook, &updateFloatDetour),
-        removeHook(gReleaseHook, &releaseDetour),
-        removeHook(gInitHook, &initDetour),
-        removeHook(gUpdateHook, &updateDetour),
-    };
-    return std::ranges::all_of(removed, std::identity{});
+
+    std::unique_lock lock(gHookDrainMutex);
+    if (gUnhooking) return false;
+    gUnhooking    = true;
+    bool detached = gHookDrainCv.wait_until(lock, deadline, [] { return gActiveTrampolines == 0; });
+    if (detached) {
+        std::array const removed{
+            removeHook(gPlaySoundHook, &playSoundDetour),
+            uninstallStreamPauseHook(),
+            removeHook(gSetOutputDeviceHook, &setOutputDeviceDetour),
+            removeHook(gEnableHook, &enableDetour),
+            removeHook(gUpdateFloatHook, &updateFloatDetour),
+            removeHook(gReleaseHook, &releaseDetour),
+            removeHook(gInitHook, &initDetour),
+            removeHook(gUpdateHook, &updateDetour),
+        };
+        detached = std::ranges::all_of(removed, std::identity{});
+    }
+    gUnhooking = false;
+    gHookDrainCv.notify_all();
+    if (!detached) return false;
+    return gHookDrainCv.wait_until(lock, deadline, [] { return gActiveDetours.load() == 0; });
 }
 
 void uninstall() {
@@ -443,18 +529,10 @@ void setPolicy(Policy policy) {
     gPolicy.store(std::move(snapshot), std::memory_order_release);
 }
 
-OrigUpdateFn origUpdateFn() { return reinterpret_cast<OrigUpdateFn>(gUpdateHook.original); }
-
-OrigUpdateFloatFn origUpdateFloatFn() { return reinterpret_cast<OrigUpdateFloatFn>(gUpdateFloatHook.original); }
-
-OrigEnableFn origEnableFn() {
-    return gEnableHook.installed ? reinterpret_cast<OrigEnableFn>(gEnableHook.original) : nullptr;
-}
-
-OrigSetOutputDeviceFn origSetOutputDeviceFn() {
-    return gSetOutputDeviceHook.installed ? reinterpret_cast<OrigSetOutputDeviceFn>(gSetOutputDeviceHook.original)
-                                          : nullptr;
-}
+OrigUpdateFn          origUpdateFn() { return leasedOriginal<gUpdateHook, OrigUpdateFn>(); }
+OrigUpdateFloatFn     origUpdateFloatFn() { return leasedOriginal<gUpdateFloatHook, OrigUpdateFloatFn>(); }
+OrigEnableFn          origEnableFn() { return leasedOriginal<gEnableHook, OrigEnableFn>(); }
+OrigSetOutputDeviceFn origSetOutputDeviceFn() { return leasedOriginal<gSetOutputDeviceHook, OrigSetOutputDeviceFn>(); }
 
 fmod::CApi const& fmodApi() { return gApi; }
 

@@ -26,6 +26,7 @@ struct StageRamp : core::audio::GainRampState {
     std::atomic_bool released{false};
     DspPhase         phase{DspPhase::ReleasePending};
     bool             releaseSubmitted{};
+    uint64_t         generation{}; // ReleasePending can outlive an interrupted attach.
 };
 using Ramp = std::shared_ptr<StageRamp>;
 
@@ -143,10 +144,10 @@ bool WindowsFmodGainStage::apply(float gain, bool active) noexcept try {
     bool const  ready =
         api.getMasterChannelGroup && api.createDSP && api.groupAddDSP && api.groupRemoveDSP && api.dspRelease;
     for (;;) {
-        auto const                             snap = audio::hooks::currentSystemSnapshot();
-        audio::hooks::FmodSystemSnapshot const owner{mDspSystem, mLifecycle.ownerGeneration()};
+        auto const                             snap      = audio::hooks::currentSystemSnapshot();
         auto*                                  ownerRamp = static_cast<StageRamp*>(mRamp.get());
-        auto const                             status    = ownerRamp ? ownerStatus(owner) : OwnerStatus::Unhooked;
+        audio::hooks::FmodSystemSnapshot const owner{mDspSystem, ownerRamp ? ownerRamp->generation : 0};
+        auto const                             status = ownerRamp ? ownerStatus(owner) : OwnerStatus::Unhooked;
         if (ownerRamp && ownerRamp->phase != DspPhase::Attached) {
             if (status == OwnerStatus::Releasing || status == OwnerStatus::Unhooked) return false;
             if (status == OwnerStatus::Live && !detachDsp(owner, *ownerRamp, mMaster, mDsp)) return false;
@@ -176,12 +177,14 @@ bool WindowsFmodGainStage::apply(float gain, bool active) noexcept try {
             forgetStage();
             continue;
         case GainStageAction::Attach:
+            mLifecycle.onDetachedOrForgotten();
             break;
         }
 
         auto lease = audio::hooks::acquireSystemLease(snap.system, snap.generation);
         if (!lease) return false;
-        auto ramp = std::make_shared<StageRamp>();
+        auto ramp        = std::make_shared<StageRamp>();
+        ramp->generation = snap.generation;
         ramp->setTarget(gain);
         void*      master   = nullptr;
         bool const attached = attachDsp(api, snap, ramp, master, mDsp);
@@ -195,9 +198,10 @@ bool WindowsFmodGainStage::apply(float gain, bool active) noexcept try {
             mLifecycle.onAttached(snap.generation);
             return ownerStatus(snap) == OwnerStatus::Live;
         }
+        // A release can roll back to this generation once our lease drains. Keep it retryable.
+        if (ownerStatus(snap) != OwnerStatus::Live) return false;
         mLifecycle.onAttachFailed(snap.generation);
-        if (ownerStatus(snap) == OwnerStatus::Live)
-            ports::logWarn("Preview audio: unable to add the gain stage; preview volume and mute are unavailable");
+        ports::logWarn("Preview audio: unable to add the gain stage; preview volume and mute are unavailable");
         return false;
     }
 } catch (...) {
@@ -216,7 +220,8 @@ bool WindowsFmodGainStage::reset() noexcept {
     mLifecycle.setTargetGain(1.0f);
     if (mRamp) mRamp->setTarget(1.0f);
     if (mDsp) {
-        audio::hooks::FmodSystemSnapshot const owner{mDspSystem, mLifecycle.ownerGeneration()};
+        auto&                                  ramp = static_cast<StageRamp&>(*mRamp);
+        audio::hooks::FmodSystemSnapshot const owner{mDspSystem, ramp.generation};
         auto const                             status = ownerStatus(owner);
         // A failed attachment can still have an unreleased DSP; preserve its generation across retries.
         if (mLifecycle.state() == core::audio::GainStageState::Attached) {
@@ -224,8 +229,7 @@ bool WindowsFmodGainStage::reset() noexcept {
             auto const decision = mLifecycle.planReset(snap.system != nullptr, snap.generation, status);
             if (decision.action == GainStageAction::None) return false;
         } else if (status == OwnerStatus::Releasing) return false;
-        if (status == OwnerStatus::Live && !detachDsp(owner, static_cast<StageRamp&>(*mRamp), mMaster, mDsp))
-            return false;
+        if (status == OwnerStatus::Live && !detachDsp(owner, ramp, mMaster, mDsp)) return false;
     }
     forgetStage();
     return true;

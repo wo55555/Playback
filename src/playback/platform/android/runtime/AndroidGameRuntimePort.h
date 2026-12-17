@@ -20,7 +20,7 @@ namespace playback::platform::android {
 // Adapts AndroidGameRuntime to the platform-independent ports::IGameRuntime interface.
 class AndroidGameRuntimePort final : public ports::IGameRuntime, public ports::IWorldPicker {
 public:
-    AndroidGameRuntimePort() = default;
+    AndroidGameRuntimePort();
     ~AndroidGameRuntimePort() override;
 
     [[nodiscard]] ports::RuntimeCapabilities capabilities() const noexcept override;
@@ -120,6 +120,10 @@ private:
         [[nodiscard]] bool                               sendDimensionChangeAck() override;
     };
     DimensionRuntimeAdapter mDimensionRuntime;
+
+    struct DeferredSoundReleases;
+    void                                   drainDeferredSoundReleases();
+    std::shared_ptr<DeferredSoundReleases> mDeferredSoundReleases;
 
     // A playback holds its own reference while clear/eviction retires the cache entry.
     using MemorySounds = std::unordered_map<uint64_t, std::shared_ptr<void>>;

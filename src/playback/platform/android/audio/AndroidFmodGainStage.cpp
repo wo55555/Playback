@@ -33,6 +33,7 @@ struct StageRamp : GainRampState {
     DspPhase         phase{DspPhase::ReleasePending};
     bool             releaseSubmitted{};
     void*            system{};
+    uint64_t         generation{}; // ReleasePending can outlive an interrupted attach.
 };
 
 struct GainPlugin {
@@ -118,8 +119,9 @@ bool AndroidFmodGainStage::attach(void* system, uint64_t generation, float targe
     void* master = nullptr;
     if (api.getMasterChannelGroup(system, &master) != FMOD_OK || !master) return false;
 
-    auto ramp    = std::make_shared<StageRamp>();
-    ramp->system = system;
+    auto ramp        = std::make_shared<StageRamp>();
+    ramp->system     = system;
+    ramp->generation = generation;
     ramp->setTarget(targetGain);
     auto plugin     = std::make_unique<GainPlugin>();
     plugin->ramp    = ramp;
@@ -170,8 +172,8 @@ bool AndroidFmodGainStage::apply(float gain, bool active) noexcept try {
     bool const  ready = hasRequiredApis(api);
     for (;;) {
         auto const live       = audio::hooks::currentSystemSnapshot();
-        auto const generation = mLifecycle.ownerGeneration();
         auto*      ramp       = static_cast<StageRamp*>(mRamp.get());
+        auto const generation = ramp ? ramp->generation : 0;
         auto const status     = ramp ? ownerStatus(ramp->system, generation) : OwnerStatus::Unhooked;
         if (ramp && ramp->phase != DspPhase::Attached) {
             if (status == OwnerStatus::Releasing || status == OwnerStatus::Unhooked) return false;
@@ -202,6 +204,7 @@ bool AndroidFmodGainStage::apply(float gain, bool active) noexcept try {
             forgetStage();
             continue;
         case GainStageAction::Attach:
+            mLifecycle.onDetachedOrForgotten();
             break;
         }
         auto lease = audio::hooks::acquireSystemLease(live.system, live.generation);
@@ -210,9 +213,10 @@ bool AndroidFmodGainStage::apply(float gain, bool active) noexcept try {
             mLifecycle.onAttached(live.generation);
             return ownerStatus(live.system, live.generation) == OwnerStatus::Live;
         }
+        // A release can roll back to this generation once our lease drains. Keep it retryable.
+        if (ownerStatus(live.system, live.generation) != OwnerStatus::Live) return false;
         mLifecycle.onAttachFailed(live.generation);
-        if (ownerStatus(live.system, live.generation) == OwnerStatus::Live)
-            ports::logWarn("Preview audio: unable to add the gain stage; preview volume and mute are unavailable");
+        ports::logWarn("Preview audio: unable to add the gain stage; preview volume and mute are unavailable");
         return false;
     }
 } catch (...) {
@@ -224,7 +228,7 @@ bool AndroidFmodGainStage::reset() noexcept {
     if (mRamp) mRamp->setTarget(1.0f);
     if (mDsp) {
         auto&      ramp       = static_cast<StageRamp&>(*mRamp);
-        auto const generation = mLifecycle.ownerGeneration();
+        auto const generation = ramp.generation;
         auto const status     = ownerStatus(ramp.system, generation);
         // A failed attachment can still have an unreleased DSP; preserve its generation across retries.
         if (mLifecycle.state() == core::audio::GainStageState::Attached) {

@@ -75,9 +75,9 @@ struct Policy {
     // Called after System::init succeeds; a new system during an export means the export lost its output.
     std::function<void(void* system)> onSystemReady;
     // SoundSystemFMOD::enable (slot 6, mixerSuspend/Resume). Return true to swallow the call; the export replays it.
-    std::function<bool(bool enable)> deferEnable;
+    std::function<bool(void* soundSystem, bool enabled)> deferEnable;
     // SoundSystemFMOD::setOutputDevice (slot 4, setDriver + setOutput). Return true to swallow; deviceId is 16 bytes.
-    std::function<bool(void const* deviceId)> deferSetOutputDevice;
+    std::function<bool(void* soundSystem, void const* deviceId)> deferSetOutputDevice;
     // Ore UI stream pause helper busy-waits on Channel::getPosition, which never advances without a mixer thread.
     // Return true to skip it.
     std::function<bool()> skipStreamPauseWait;
@@ -124,6 +124,7 @@ fmod::CApi const& fmodApi();
 #include "playback/audio/FmodMinimal.h"
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <unordered_map>
@@ -234,7 +235,7 @@ struct SystemRegistry {
             auto const* entry = find(system, generation);
             return !entry || entry->activeLeases <= localLeasesFor(system, generation);
         });
-        // Teardown can wake us before the other threads drain. Never call a retired trampoline in that case.
+        // Only the generation that reserved this release may call the original.
         if (!find(system, generation)) return -1;
         lock.unlock();
 
@@ -263,13 +264,21 @@ struct SystemRegistry {
         return gateFloat && !driveDepth && (!gateTarget || gateTarget == wrapper);
     }
 
-    void clearOnUninstall() noexcept {
+    bool
+    tryClearOnUninstall(std::unique_lock<std::mutex>& lock, std::chrono::steady_clock::time_point deadline) noexcept {
         hooksActive = false;
-        gateFloat   = false;
-        gateTarget  = nullptr;
-        active      = {};
+        // Keep admitted releases and their lease counts intact across a timed-out teardown.
+        if (!cv.wait_until(lock, deadline, [&] {
+                return std::ranges::none_of(live, [](auto const& kv) {
+                    return kv.second.activeLeases > 0 || kv.second.releasing;
+                });
+            }))
+            return false;
+        gateFloat  = false;
+        gateTarget = nullptr;
+        active     = {};
         live.clear();
-        cv.notify_all();
+        return true;
     }
 };
 
@@ -318,7 +327,7 @@ void SystemLease::reset() noexcept {
         if (it != held.end()) held.erase(it);
         if (auto* entry = registry.find(mSystem, mGeneration)) {
             --entry->activeLeases;
-            if (entry->releasing) registry.cv.notify_all();
+            if (entry->releasing || (!registry.hooksActive && !entry->activeLeases)) registry.cv.notify_all();
         }
     }
     mOwner.reset();

@@ -28,7 +28,54 @@ bool memoryAudioAvailable() noexcept {
 }
 } // namespace
 
+struct AndroidGameRuntimePort::DeferredSoundReleases {
+    using SoundReleaseFn = decltype(audio::fmod::CApi::soundRelease);
+    struct Item {
+        void*          system;
+        uint64_t       generation;
+        void*          sound;
+        SoundReleaseFn release;
+    };
+
+    std::mutex        mutex;
+    std::vector<Item> pending;
+
+    void defer(Item item) {
+        std::lock_guard lock(mutex);
+        pending.push_back(item);
+    }
+
+    void releaseOrDefer(Item item) {
+        using audio::hooks::SystemStatus;
+        audio::hooks::FmodCallScope call;
+        auto                        ownerLease = audio::hooks::acquireSystemLease(item.system, item.generation);
+        if (call && ownerLease) {
+            (void)item.release(item.sound);
+            return;
+        }
+        // A failed System::release may already have rolled back between the lease attempt and this check.
+        auto const status = audio::hooks::systemStatus(item.system, item.generation);
+        if (status == SystemStatus::Releasing || status == SystemStatus::Live) defer(item);
+    }
+};
+
+AndroidGameRuntimePort::AndroidGameRuntimePort() : mDeferredSoundReleases(std::make_shared<DeferredSoundReleases>()) {}
+
 AndroidGameRuntimePort::~AndroidGameRuntimePort() { clearMemorySoundCache(); }
+
+void AndroidGameRuntimePort::drainDeferredSoundReleases() {
+    using audio::hooks::SystemStatus;
+    std::vector<DeferredSoundReleases::Item> pending;
+    {
+        std::lock_guard lock(mDeferredSoundReleases->mutex);
+        pending.swap(mDeferredSoundReleases->pending);
+    }
+    for (auto const& item : pending) {
+        auto const status = audio::hooks::systemStatus(item.system, item.generation);
+        if (status == SystemStatus::Live) mDeferredSoundReleases->releaseOrDefer(item);
+        else if (status == SystemStatus::Releasing) mDeferredSoundReleases->defer(item);
+    }
+}
 
 ports::RuntimeCapabilities AndroidGameRuntimePort::capabilities() const noexcept {
     ports::RuntimeCapabilities caps{};
@@ -58,6 +105,7 @@ ports::RuntimeCapabilities AndroidGameRuntimePort::capabilities() const noexcept
 
 bool AndroidGameRuntimePort::playMemorySound(ports::RuntimeMemorySoundRequest const& request) {
     using namespace audio::fmod;
+    drainDeferredSoundReleases();
     audio::hooks::FmodCallScope playbackCall;
     if (!playbackCall || !request.data || request.size == 0 || request.size > 16u * 1024u * 1024u) return false;
     auto const api = audio::hooks::fmodApi();
@@ -93,12 +141,13 @@ bool AndroidGameRuntimePort::playMemorySound(ports::RuntimeMemorySoundRequest co
             || !raw) {
             return false;
         }
-        // A different system can be current while this sound's owner is still live.
-        sound = std::shared_ptr<void>(raw, [live, release = api.soundRelease](void* handle) {
-            audio::hooks::FmodCallScope call;
-            auto                        ownerLease = audio::hooks::acquireSystemLease(live.system, live.generation);
-            if (call && ownerLease) release(handle);
-        });
+        // The sound can outlive the port or remain owned by a system that is no longer current.
+        sound = std::shared_ptr<void>(
+            raw,
+            [live, release = api.soundRelease, deferred = mDeferredSoundReleases](void* handle) {
+                deferred->releaseOrDefer({live.system, live.generation, handle, release});
+            }
+        );
         std::shared_ptr<void> retired;
         {
             std::lock_guard lock(mMemorySoundMutex);
@@ -122,12 +171,12 @@ bool AndroidGameRuntimePort::playMemorySound(ports::RuntimeMemorySoundRequest co
     void* channel = nullptr;
     if (!current() || api.playSound(live.system, sound.get(), nullptr, 1, &channel) != FMOD_OK || !channel)
         return false;
-    if (!current()) return false;
-    api.channelSetVolume(channel, std::clamp(request.volume, 0.0f, 1.0f));
-    if (!current()) return false;
-    api.channelSetPitch(channel, std::clamp(request.pitch, 0.25f, 4.0f));
-    if (!current()) return false;
-    api.channelSetPaused(channel, 0);
+    if (!current() || api.channelSetVolume(channel, std::clamp(request.volume, 0.0f, 1.0f)) != FMOD_OK || !current()
+        || api.channelSetPitch(channel, std::clamp(request.pitch, 0.25f, 4.0f)) != FMOD_OK || !current()
+        || api.channelSetPaused(channel, 0) != FMOD_OK) {
+        if (api.channelStop) (void)api.channelStop(channel);
+        return false;
+    }
     return true;
 }
 
@@ -141,6 +190,8 @@ void AndroidGameRuntimePort::clearMemorySoundCache() {
         mMemorySoundSystem = {};
         ++mMemorySoundEpoch;
     }
+    retired.clear();
+    drainDeferredSoundReleases();
 }
 
 bool AndroidGameRuntimePort::isInWorld() const noexcept { return AndroidGameRuntime::instance().isInWorld(); }
