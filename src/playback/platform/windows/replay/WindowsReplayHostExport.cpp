@@ -12,8 +12,6 @@
 #include "playback/platform/windows/keyframe/FirstPersonView.h"
 #include "playback/platform/windows/render/ImGuiRenderer.h"
 #include "playback/platform/windows/replay/WindowsNativeObserverCamera.h"
-#include "playback/ports/IPreferencesStore.h"
-#include "playback/ports/PlatformHost.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 
@@ -89,13 +87,6 @@ void WindowsReplayHost::initExportService() {
             .exportAvailable = exporting::isOfflineRenderClockAvailable(),
         }
     );
-    mEngine->setSaveLayoutPreferencesCallback([] {
-        if (auto* store = ports::tryPreferencesStore()) {
-            auto const& rc = ports::platformHost().config().replay;
-            store->saveReplayPreferences({rc.disableServerResourcePacks, rc.ignoredCustomPackets});
-        }
-    });
-    mEngine->attachExportService(mExportService.get());
 }
 
 } // namespace playback::platform::windows::replay

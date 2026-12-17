@@ -151,7 +151,12 @@ bool WindowsFmodGainStage::apply(float gain, bool active) noexcept try {
         if (ownerRamp && ownerRamp->phase != DspPhase::Attached) {
             if (status == OwnerStatus::Releasing || status == OwnerStatus::Unhooked) return false;
             if (status == OwnerStatus::Live && !detachDsp(owner, *ownerRamp, mMaster, mDsp)) return false;
-            forgetStage();
+            // Finishing an asynchronous release must not retry a failed attachment on this generation.
+            bool const preserveFailed = mLifecycle.state() == core::audio::GainStageState::Failed
+                                     && mLifecycle.ownerGeneration() == owner.generation;
+            mDsp = mMaster = mDspSystem = nullptr;
+            mRamp.reset();
+            if (!preserveFailed) mLifecycle.onDetachedOrForgotten();
             continue;
         }
         auto const decision = mLifecycle.planApply(snap.system != nullptr, snap.generation, active, ready, status);

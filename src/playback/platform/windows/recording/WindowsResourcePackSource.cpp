@@ -1,14 +1,22 @@
 #include "WindowsResourcePackSource.h"
 
-#include "playback/platform/windows/Playback.h"
+#include "playback/ports/PlatformHost.h"
 
 #include <utility>
 
 namespace playback::platform::windows::recording {
+namespace {
+
+bool embedServerPacks() {
+    return ports::platformHost().withConfigLock([](auto const& cfg) { return cfg.record.embedServerPacks; });
+}
+
+} // namespace
 
 void WindowsResourcePackSource::onRecordingStarted(std::filesystem::path const& stagingDir) {
+    bool const      embed = embedServerPacks();
     std::lock_guard lock(mMutex);
-    if (Playback::getInstance().getConfig().record.embedServerPacks) {
+    if (embed) {
         mPackWorker = std::make_unique<io::packs::PackEmbedWorker>(stagingDir);
     } else {
         mPackWorker.reset();
@@ -18,8 +26,9 @@ void WindowsResourcePackSource::onRecordingStarted(std::filesystem::path const& 
 void WindowsResourcePackSource::onSnapshotConfigurationPackets(
     std::vector<core::format::SerializedPacket> const& packets
 ) {
+    if (packets.empty() || !embedServerPacks()) return;
     std::lock_guard lock(mMutex);
-    if (!mPackWorker || packets.empty() || !Playback::getInstance().getConfig().record.embedServerPacks) return;
+    if (!mPackWorker) return;
     auto snapshot = io::packs::collectServerPacks(packets);
     if (!snapshot.announced.empty()) mPackWorker->submit(std::move(snapshot));
 }
@@ -35,9 +44,9 @@ void WindowsResourcePackSource::onRecordingAborted() {
 void WindowsResourcePackSource::onPendingRecordingDiscarded() { onRecordingAborted(); }
 
 ports::RecordingPackExportJob WindowsResourcePackSource::takePackExportJob() {
+    bool const      completePacks = embedServerPacks();
     std::lock_guard lock(mMutex);
-    bool const      completePacks = Playback::getInstance().getConfig().record.embedServerPacks;
-    auto            worker        = std::shared_ptr<io::packs::PackEmbedWorker>(std::move(mPackWorker));
+    auto            worker = std::shared_ptr<io::packs::PackEmbedWorker>(std::move(mPackWorker));
     return ports::RecordingPackExportJob{
         .finalizeStagedPacks =
             [worker, completePacks](std::filesystem::path const& stagingDir) mutable {

@@ -843,9 +843,12 @@ private:
                 }
             }
         );
-        AndroidGameRuntime::instance().setWorldExitCallback([this]() {
+        AndroidGameRuntime::instance().setWorldExitCallback([this, weakSession]() {
             if (mRecordingEngine) {
                 mRecordingEngine->onWorldExited();
+            }
+            if (auto const session = weakSession.lock()) {
+                session->notifyLiveWorldExited();
             }
         });
 

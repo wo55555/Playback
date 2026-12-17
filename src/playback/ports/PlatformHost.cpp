@@ -173,13 +173,52 @@ bool moveFileNoReplace(
     if (renameNoReplace(src, dst, ec)) return true;
     if (!allowsFileFallback(ec)) return false;
 
+    std::error_code ignored;
+    auto const      removeSourceOrRollback = [&](std::filesystem::path const& source) {
+        if (std::filesystem::remove(source, ec)) return true;
+        if (!ec) ec = std::make_error_code(std::errc::no_such_file_or_directory);
+        std::filesystem::remove(dst, ignored);
+        return false;
+    };
+
+    bool const crossDevice = ec == std::errc::cross_device_link;
+    if (!crossDevice) {
+        std::filesystem::create_hard_link(src, dst, ec);
+        if (!ec) return removeSourceOrRollback(src);
+        if (!allowsFileFallback(ec)) return false;
+    }
+
     // Claim the original entry before copying: another writer can reuse src during the copy.
-    std::filesystem::path privateStage;
+    std::filesystem::path stageDir;
+    std::filesystem::path stageFile;
     try {
         static std::atomic<std::uint64_t> counter{0};
-        auto const                        stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        auto const                        id    = counter.fetch_add(1, std::memory_order_relaxed);
-        privateStage                            = src.parent_path() / std::format(".pbmove.{}.{}", stamp, id);
+        auto const                        stamp     = std::chrono::steady_clock::now().time_since_epoch().count();
+        auto const                        nextStage = [&] {
+            auto const id = counter.fetch_add(1, std::memory_order_relaxed);
+            return src.parent_path() / std::format(".pbmove.{}.{}", stamp, id);
+        };
+        if (crossDevice) {
+            stageFile = nextStage();
+            if (!renameNoReplace(src, stageFile, ec)) return false;
+        } else {
+            // Plain rename is safe only inside an exclusively created directory.
+            for (int attempt = 1;; ++attempt) {
+                stageDir  = nextStage();
+                stageFile = stageDir / "f";
+                if (std::filesystem::create_directory(stageDir, ec)) break;
+                if (ec && ec != std::errc::file_exists) return false;
+                if (attempt == 16) {
+                    ec = std::make_error_code(std::errc::file_exists);
+                    return false;
+                }
+            }
+            std::filesystem::rename(src, stageFile, ec);
+            if (ec) {
+                std::filesystem::remove(stageDir, ignored);
+                return false;
+            }
+        }
     } catch (std::system_error const& error) {
         ec = error.code();
         return false;
@@ -187,17 +226,12 @@ bool moveFileNoReplace(
         ec = std::make_error_code(std::errc::io_error);
         return false;
     }
-    if (!renameNoReplace(src, privateStage, ec)) return false;
-
-    if (copyFileExclusive(privateStage, dst, ec, true)) {
-        if (std::filesystem::remove(privateStage, ec)) return true;
-        if (!ec) ec = std::make_error_code(std::errc::no_such_file_or_directory);
-        std::error_code ignored;
-        std::filesystem::remove(dst, ignored);
+    bool const moved = copyFileExclusive(stageFile, dst, ec, true) && removeSourceOrRollback(stageFile);
+    if (!moved) {
+        (void)publishFileNoReplace(stageFile, src, ignored);
     }
-    std::error_code restoreEc;
-    (void)renameNoReplace(privateStage, src, restoreEc);
-    return false;
+    if (!crossDevice) std::filesystem::remove(stageDir, ignored);
+    return moved;
 }
 
 bool publishDirectoryNoReplace(

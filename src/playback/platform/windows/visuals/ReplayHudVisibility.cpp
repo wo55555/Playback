@@ -4,6 +4,7 @@
 #include "playback/platform/windows/Playback.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
+#include "playback/platform/windows/screen/MainMenuHooks.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/visuals/ReplayHudHooks.h"
 
@@ -42,7 +43,8 @@ constexpr HudElement kHudScreenElements[] = {
     HudElement::Hotbar,
 };
 
-std::atomic<uint32_t> gLastHiddenMask{UnknownMask};
+screen::detail::ScreenCallbackGate gHudVisibilityCallbacks;
+std::atomic<uint32_t>              gLastHiddenMask{UnknownMask};
 
 [[nodiscard]] uint32_t hudScreenHiddenMaskNow() {
     uint32_t mask = 0;
@@ -68,32 +70,15 @@ ReplayHudContextProbeRegistrar const gReplayHudContextProbeRegistrar{};
 
 // The pack negates these, so a binding that never got registered leaves the vanilla HUD untouched.
 void registerBindings(HudScreenController& ctrl) {
-    ctrl.bindBool(StringHash("#playback_hud_hidden"), [] { return isWholeHudHiddenNow(); }, [] { return true; });
-    ctrl.bindBool(
-        StringHash("#playback_hud_chat_hidden"),
-        [] { return isHudElementHiddenNow(HudElement::Chat); },
-        [] { return true; }
-    );
-    ctrl.bindBool(
-        StringHash("#playback_hud_boss_bar_hidden"),
-        [] { return isHudElementHiddenNow(HudElement::BossBar); },
-        [] { return true; }
-    );
-    ctrl.bindBool(
-        StringHash("#playback_hud_title_hidden"),
-        [] { return isHudElementHiddenNow(HudElement::Title); },
-        [] { return true; }
-    );
-    ctrl.bindBool(
-        StringHash("#playback_hud_scoreboard_hidden"),
-        [] { return isHudElementHiddenNow(HudElement::Scoreboard); },
-        [] { return true; }
-    );
-    ctrl.bindBool(
-        StringHash("#playback_hud_action_bar_hidden"),
-        [] { return isHudElementHiddenNow(HudElement::ActionBar); },
-        [] { return true; }
-    );
+    auto const bind = [&ctrl](StringHash const& name, auto getter) {
+        ctrl.bindBool(name, gHudVisibilityCallbacks.wrap(getter), gHudVisibilityCallbacks.wrap([] { return true; }));
+    };
+    bind(StringHash("#playback_hud_hidden"), [] { return isWholeHudHiddenNow(); });
+    bind(StringHash("#playback_hud_chat_hidden"), [] { return isHudElementHiddenNow(HudElement::Chat); });
+    bind(StringHash("#playback_hud_boss_bar_hidden"), [] { return isHudElementHiddenNow(HudElement::BossBar); });
+    bind(StringHash("#playback_hud_title_hidden"), [] { return isHudElementHiddenNow(HudElement::Title); });
+    bind(StringHash("#playback_hud_scoreboard_hidden"), [] { return isHudElementHiddenNow(HudElement::Scoreboard); });
+    bind(StringHash("#playback_hud_action_bar_hidden"), [] { return isHudElementHiddenNow(HudElement::ActionBar); });
 }
 
 LL_TYPE_INSTANCE_HOOK(
@@ -104,9 +89,12 @@ LL_TYPE_INSTANCE_HOOK(
     void*,
     std::shared_ptr<ClientInstanceScreenModel> model
 ) {
+    screen::detail::ScreenCallbackGate::Lease registration(gHudVisibilityCallbacks);
     auto* result = origin(std::move(model));
-    registerBindings(*this);
-    gLastHiddenMask.store(UnknownMask, std::memory_order_relaxed);
+    if (registration) {
+        registerBindings(*this);
+        gLastHiddenMask.store(UnknownMask, std::memory_order_relaxed);
+    }
     return result;
 }
 
@@ -118,7 +106,10 @@ LL_TYPE_INSTANCE_HOOK(
     &HudScreenController::$tick,
     ::ui::DirtyFlag
 ) {
+    screen::detail::ScreenCallbackGate::Lease call(gHudVisibilityCallbacks);
+    if (!call) return origin();
     auto result = origin();
+    if (!call) return result;
     bool dirty  = syncReplayHudGameType(*this);
     // HUD bindings only re-evaluate on a dirty tick; ignore 3D name tag bits here.
     auto const mask = hudScreenHiddenMaskNow();
@@ -144,7 +135,8 @@ LL_TYPE_INSTANCE_HOOK(
     float                a,
     ::mce::Color         color
 ) {
-    if (isNameTagHiddenNow(actor.isPlayer())) return {};
+    screen::detail::ScreenCallbackGate::Lease call(gHudVisibilityCallbacks);
+    if (call && isNameTagHiddenNow(actor.isPlayer())) return {};
     return origin(font, tessellator, actor, str, camTargetPos, a, color);
 }
 
@@ -153,10 +145,11 @@ bool tickHooked    = false;
 bool nameTagHooked = false;
 
 bool removeHudVisibilityHooks() {
+    gHudVisibilityCallbacks.close();
     if (nameTagHooked) nameTagHooked = !NameTagVisibilityHook::unhook();
     if (tickHooked) tickHooked = !HudVisibilityTickHook::unhook();
     if (bindHooked) bindHooked = !HudVisibilityBindHook::unhook();
-    if (nameTagHooked || tickHooked || bindHooked) return false;
+    if (nameTagHooked || tickHooked || bindHooked || !gHudVisibilityCallbacks.idle()) return false;
     setHudHiddenForExport(false);
     gLastHiddenMask.store(UnknownMask, std::memory_order_relaxed);
     return true;
@@ -166,9 +159,14 @@ bool removeHudVisibilityHooks() {
 
 void hookReplayHudVisibility(bool enable) {
     if (enable) {
+        if (!gHudVisibilityCallbacks.active() && !gHudVisibilityCallbacks.idle()) {
+            ports::logError("Cannot reactivate replay HUD visibility while previous callbacks are outstanding");
+            return;
+        }
         if (!bindHooked) bindHooked = HudVisibilityBindHook::hook() == 0;
         if (!tickHooked) tickHooked = HudVisibilityTickHook::hook() == 0;
         if (!nameTagHooked) nameTagHooked = NameTagVisibilityHook::hook() == 0;
+        gHudVisibilityCallbacks.open();
         if (!bindHooked || !tickHooked) {
             ports::logWarn("Replay HUD element toggles are unavailable");
         }

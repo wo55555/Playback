@@ -1,7 +1,8 @@
 #include "WindowsNativeViewSampler.h"
 
-#include "playback/platform/windows/Playback.h"
+#include "playback/configuration/Config.h"
 #include "playback/platform/windows/game/Services.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/visuals/ClientCameraCapture.h"
 
 #include "mc/client/game/ClientInstance.h"
@@ -36,9 +37,9 @@ ports::RecordingViewRotation WindowsNativeViewSampler::readLocalViewRotation() c
 }
 
 int WindowsNativeViewSampler::localViewSampleRate() const noexcept {
-    return configuration::clampLocalPlayerUpdatesPerSecond(
-        Playback::getInstance().getConfig().record.localPlayerUpdatesPerSecond
-    );
+    int const rate =
+        ports::platformHost().withConfigLock([](auto const& cfg) { return cfg.record.localPlayerUpdatesPerSecond; });
+    return configuration::clampLocalPlayerUpdatesPerSecond(rate);
 }
 
 std::optional<ports::RecordingCameraSample>

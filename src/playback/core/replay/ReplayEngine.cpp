@@ -373,6 +373,9 @@ void ReplayEngine::enterLiveSession() {
         return;
     }
 
+    if (!mActive.load(std::memory_order_acquire)) {
+        mLiveWorldExitPending.store(false, std::memory_order_release);
+    }
     ports::LivePose const                   livePose     = readBackendLivePose(mBackend);
     std::vector<ports::WorldEntitySnapshot> liveEntities = mBackend.queryWorldEntities();
     std::string const                       gameVer      = ports::platformHost().currentGameVersion();
@@ -463,6 +466,8 @@ void ReplayEngine::enterLiveSession() {
 }
 
 void ReplayEngine::exitLiveSession() { requestStop(); }
+
+void ReplayEngine::notifyLiveWorldExited() noexcept { mLiveWorldExitPending.store(true, std::memory_order_release); }
 
 bool ReplayEngine::start(std::filesystem::path const& filePath) {
     std::lock_guard owner(mArchiveOwnerMutex);
@@ -613,6 +618,7 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
         mReplayFilePath = filePath;
         mLiveSession    = false;
         mLiveSessionAtomic.store(false, std::memory_order_release);
+        mLiveWorldExitPending.store(false, std::memory_order_release);
         mRecordedGameVersion                   = std::move(recordedVer);
         mCompatibilityReport                   = compatReport;
         mReplayHasServerResourcePacks          = hasServerPacks;
@@ -795,6 +801,8 @@ bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
                     clampedTick,
                     seekErr.empty() ? "unknown error" : seekErr
                 );
+                // Priming already replaced the world underneath the old playhead.
+                stopOwned();
                 return false;
             }
         }
@@ -1019,6 +1027,10 @@ bool ReplayEngine::checkWorldLifecycleOwned(ports::ReplayWorldState const& ws) {
     bool const activeBeforeCheck = mActive.load(std::memory_order_acquire);
     bool const liveSession       = mLiveSessionAtomic.load(std::memory_order_acquire);
 
+    if (mLiveWorldExitPending.exchange(false, std::memory_order_acq_rel) && activeBeforeCheck && liveSession) {
+        stopOwned();
+        return false;
+    }
     if (activeBeforeCheck && !liveSession) {
         bool worldDroppedToIdle = false;
         bool firstFailure       = false;
@@ -2454,6 +2466,7 @@ void ReplayEngine::clearSessionStateLocked() noexcept {
     mActive.store(false, std::memory_order_release);
     mLiveSession = false;
     mLiveSessionAtomic.store(false, std::memory_order_release);
+    mLiveWorldExitPending.store(false, std::memory_order_release);
     mSeekPending.store(false, std::memory_order_release);
     mPendingSeekTick.reset();
     mTickBeforePendingSeek.reset();

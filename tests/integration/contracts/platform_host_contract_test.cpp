@@ -113,6 +113,31 @@ TEST(PlatformHostContractTest, MoveTriesNoReplaceRenameFirstAndPreservesCollidin
     EXPECT_EQ(readContents(target), "original");
 }
 
+TEST(PlatformHostContractTest, MoveWithoutNoReplaceRenamePreservesExistingDestination) {
+    ScopedTempDir         temp("move_unsupported_rename");
+    auto const            source = temp.child("pending");
+    auto const            target = temp.child("published");
+    ScopedFilesystemHooks hooks(
+        [](std::filesystem::path const&, std::filesystem::path const&, std::error_code& error) noexcept {
+            error = std::make_error_code(std::errc::function_not_supported);
+            return false;
+        },
+        nullptr
+    );
+    std::error_code ec;
+    std::ofstream(source, std::ios::binary) << "original";
+    ASSERT_TRUE(moveFileNoReplace(source, target, ec)) << ec.message();
+    EXPECT_FALSE(ec);
+    ASSERT_FALSE(std::filesystem::exists(source));
+    EXPECT_EQ(readContents(target), "original");
+
+    std::ofstream(source, std::ios::binary) << "incoming";
+    EXPECT_FALSE(moveFileNoReplace(source, target, ec));
+    EXPECT_EQ(ec, std::errc::file_exists);
+    EXPECT_EQ(readContents(source), "incoming");
+    EXPECT_EQ(readContents(target), "original");
+}
+
 // Only the published name is on the simulated second device. Local staging and restoration must still work.
 bool crossDeviceRename(
     std::filesystem::path const& from,

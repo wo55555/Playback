@@ -69,14 +69,16 @@ struct JoinedBackend {
     void poll() { backend.tickWorldLifecycle(0.05f); }
 };
 
-TEST(GameRuntimeReplayBackendDimensionTest, ThrowingDimensionPreparationRollsBackPacksBeforeWorldEntry) {
+struct NativePackBackend {
     struct Launch final : ports::INativeWorldLaunch {
+        bool ready{true};
+        bool throwOnPreparation{};
         bool mounted{};
         bool mountedAtPreparation{};
         int  disables{};
         int  entries{};
 
-        bool                            isWorldLaunchReady() const noexcept override { return true; }
+        bool                            isWorldLaunchReady() const noexcept override { return ready; }
         bool                            areResourcePacksReady() const noexcept override { return true; }
         ports::ServerResourcePackStatus replayResourcePackStatus() const noexcept override {
             return mounted ? ports::ServerResourcePackStatus::Loaded : ports::ServerResourcePackStatus::None;
@@ -95,7 +97,7 @@ TEST(GameRuntimeReplayBackendDimensionTest, ThrowingDimensionPreparationRollsBac
         bool prepareRecordedItemRegistry(ConfigurationPackets, std::string*) override { return true; }
         void prepareCustomDimensions(ConfigurationPackets, SnapshotContexts) override {
             mountedAtPreparation = mounted;
-            throw std::runtime_error("dimension preparation failed");
+            if (throwOnPreparation) throw std::runtime_error("dimension preparation failed");
         }
         bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override {
             ++entries;
@@ -109,24 +111,48 @@ TEST(GameRuntimeReplayBackendDimensionTest, ThrowingDimensionPreparationRollsBac
         void                          cancelPendingWorldLaunch() override {}
         void                          tickWorldLaunch() override {}
     } launch;
-    FakePlatformHost         host;
-    ScopedFakePlatformHost   scopedHost(host);
-    FakeGameRuntime          runtime;
-    GameRuntimeReplayBackend backend(runtime, {.worldLaunch = &launch});
-    host.config().replay.disableServerResourcePacks = false;
+    FakePlatformHost            host;
+    ScopedFakePlatformHost      scopedHost{host};
+    FakeGameRuntime             runtime;
+    GameRuntimeReplayBackend    backend{runtime, {.worldLaunch = &launch}};
     ports::ReplayArchiveContext archive;
-    archive.filePath               = "dimensions.zip";
-    archive.hasServerResourcePacks = true;
-    archive.snapshotContexts.push_back(snapshotInDimension(42));
+
+    NativePackBackend() {
+        host.config().replay.disableServerResourcePacks = false;
+        archive.filePath                                = "dimensions.zip";
+        archive.hasServerResourcePacks                  = true;
+        archive.snapshotContexts.push_back(snapshotInDimension(42));
+    }
+};
+
+TEST(GameRuntimeReplayBackendDimensionTest, ThrowingDimensionPreparationRollsBackPacksBeforeWorldEntry) {
+    NativePackBackend h;
+    h.launch.throwOnPreparation = true;
     std::string error;
     // Native dimensions are prepared when opening the archive, before enterReplayWorld.
-    EXPECT_FALSE(backend.onArchiveOpened(archive, &error));
+    EXPECT_FALSE(h.backend.onArchiveOpened(h.archive, &error));
     EXPECT_EQ(error, "dimension preparation failed");
-    EXPECT_TRUE(launch.mountedAtPreparation);
-    EXPECT_EQ(launch.disables, 1);
-    EXPECT_FALSE(launch.mounted);
-    EXPECT_EQ(backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::None);
-    EXPECT_EQ(launch.entries, 0);
+    EXPECT_TRUE(h.launch.mountedAtPreparation);
+    EXPECT_EQ(h.launch.disables, 1);
+    EXPECT_FALSE(h.launch.mounted);
+    EXPECT_EQ(h.backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::None);
+    EXPECT_EQ(h.launch.entries, 0);
+}
+
+TEST(GameRuntimeReplayBackendDimensionTest, LauncherLosingReadinessBeforeEntryRollsBackMountedPacks) {
+    NativePackBackend h;
+    std::string       error;
+    ASSERT_TRUE(h.backend.onArchiveOpened(h.archive, &error)) << error;
+    ASSERT_TRUE(h.launch.mounted);
+    ASSERT_EQ(h.backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::Loaded);
+
+    h.launch.ready = false;
+    EXPECT_FALSE(h.backend.enterReplayWorld({}, &error));
+    EXPECT_EQ(error, "replay world launcher not ready");
+    EXPECT_EQ(h.launch.entries, 0);
+    EXPECT_EQ(h.launch.disables, 1);
+    EXPECT_FALSE(h.launch.mounted);
+    EXPECT_EQ(h.backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::None);
 }
 
 TEST(GameRuntimeReplayBackendDimensionTest, NoPendingByDefault) {
@@ -414,6 +440,18 @@ TEST(GameRuntimeReplayBackendDimensionTest, SessionFailureAndDimensionFailureSet
     h.backend.onSessionFailure("boom");
     EXPECT_TRUE(h.backend.worldState().failed);
     EXPECT_FALSE(h.backend.worldState().joined);
+}
+
+TEST(GameRuntimeReplayBackendDimensionTest, LifecycleResetClearsSessionFailureBeforeLivePlayback) {
+    JoinedBackend h;
+    h.backend.onSessionFailure("failed replay");
+    ASSERT_TRUE(h.backend.worldState().failed);
+    ASSERT_TRUE(h.backend.shouldInterruptCurrentTick());
+
+    // Live sessions reset the lifecycle without entering a new replay world.
+    h.backend.resetWorldLifecycle();
+    EXPECT_FALSE(h.backend.worldState().failed);
+    EXPECT_FALSE(h.backend.shouldInterruptCurrentTick());
 }
 
 TEST(GameRuntimeReplayBackendDimensionTest, SinglePointReplayIsolationTracksLifecycleAndDimensionTransitions) {

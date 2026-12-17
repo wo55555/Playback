@@ -37,6 +37,10 @@
 namespace playback::platform::windows::replay {
 namespace {
 
+bool serverResourcePacksDisabled() {
+    return ports::platformHost().withConfigLock([](auto const& cfg) { return cfg.replay.disableServerResourcePacks; });
+}
+
 core::format::SerializedPacket const*
 lastPacket(WindowsNativeWorldLaunch::ConfigurationPackets packets, MinecraftPacketIds id) {
     for (auto it = packets.rbegin(); it != packets.rend(); ++it) {
@@ -129,7 +133,7 @@ bool WindowsNativeWorldLaunch::mountReplayResourcePacks(
             if (!stack->mTexturePackIdsAndVersions->empty()) mReplayHasServerResourcePacks = true;
         }
 
-        if (ports::platformHost().config().replay.disableServerResourcePacks) {
+        if (serverResourcePacksDisabled()) {
             return disableReplayResourcePacks(error);
         }
 
@@ -180,7 +184,7 @@ bool WindowsNativeWorldLaunch::disableReplayResourcePacks(std::string* error) {
     using ports::ServerResourcePackStatus;
     if (error) error->clear();
     auto const previous = serverResourcePackStatus();
-    bool const disabled = ports::platformHost().config().replay.disableServerResourcePacks;
+    bool const disabled = serverResourcePacksDisabled();
     releaseReplayResourcePacks();
     if (mReplayCachedResourcePacksLoaded || mMountedReplayPacks) {
         if (error) *error = "Unable to disable replay resource packs while they are still mounted";

@@ -313,8 +313,10 @@ int releaseDetour(void* system) {
     TrampolineLease<int (*)(void*)> lease(gRelease);
     if (!lease.fn) return -1;
     FmodCallScope call;
-    if (!call || !lease.callbacksEnabled()) return lease.fn(system);
-    return gSystems.release(system, lease.fn, [] { return std::atomic_load(&gPolicy); });
+    bool const    allowPolicy = static_cast<bool>(call) && lease.callbacksEnabled();
+    return gSystems.release(system, lease.fn, [allowPolicy] {
+        return allowPolicy ? std::atomic_load(&gPolicy) : nullptr;
+    });
 }
 
 template <class Flag>

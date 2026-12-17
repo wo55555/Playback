@@ -178,7 +178,12 @@ bool AndroidFmodGainStage::apply(float gain, bool active) noexcept try {
         if (ramp && ramp->phase != DspPhase::Attached) {
             if (status == OwnerStatus::Releasing || status == OwnerStatus::Unhooked) return false;
             if (status == OwnerStatus::Live && !detachDsp(*ramp, generation, mMaster, mDsp)) return false;
-            forgetStage();
+            // Finishing an asynchronous release must not retry a failed attachment on this generation.
+            bool const preserveFailed =
+                mLifecycle.state() == core::audio::GainStageState::Failed && mLifecycle.ownerGeneration() == generation;
+            mMaster = mDsp = nullptr;
+            mRamp.reset();
+            if (!preserveFailed) mLifecycle.onDetachedOrForgotten();
             continue;
         }
         auto const decision = mLifecycle.planApply(live.system != nullptr, live.generation, active, ready, status);

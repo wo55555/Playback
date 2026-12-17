@@ -1,9 +1,9 @@
 #include "playback/platform/windows/runtime/command/Command.h"
 
 #include "playback/configuration/Config.h"
-#include "playback/platform/windows/Playback.h"
 #include "playback/platform/windows/recording/WindowsRecordingHost.h"
 #include "playback/ports/IPreferencesStore.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/screen/RecordControlsHooks.h"
 
 #include "ll/api/command/CommandHandle.h"
@@ -20,9 +20,10 @@ struct RecordRateParam {
     int rate;
 };
 
-void registerRecordCommand(configuration::CommandConfigStruct& config) {
+void registerRecordCommand(configuration::CommandConfigStruct&) {
     using namespace playback::i18n::literals;
 
+    auto const config = ports::platformHost().configSnapshot().command.record;
     if (!config.enabled) {
         return;
     }
@@ -57,14 +58,16 @@ void registerRecordCommand(configuration::CommandConfigStruct& config) {
     });
 
     recordCommand.overload().text("rate").execute([](CommandOrigin const&, CommandOutput& output) {
-        int const rate = Playback::getInstance().getConfig().record.localPlayerUpdatesPerSecond;
+        int const rate = ports::platformHost().withConfigLock([](auto const& cfg) {
+            return cfg.record.localPlayerUpdatesPerSecond;
+        });
         output.success("playback.command.record.rate"_tr(rate));
     });
 
     recordCommand.overload<RecordRateParam>().text("rate").required("rate").execute(
         [](CommandOrigin const&, CommandOutput& output, RecordRateParam const& param) {
             int const rate = configuration::clampLocalPlayerUpdatesPerSecond(param.rate);
-            Playback::getInstance().getConfig().record.localPlayerUpdatesPerSecond = rate;
+            ports::platformHost().withConfigLock([rate](auto& cfg) { cfg.record.localPlayerUpdatesPerSecond = rate; });
             output.success("playback.command.record.rateSet"_tr(rate));
         }
     );

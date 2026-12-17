@@ -66,6 +66,7 @@ public:
     void                                 sweepOrphanWorldsIfIdle();
     void                                 enterLiveSession();
     void                                 exitLiveSession();
+    void                                 notifyLiveWorldExited() noexcept;
     void                                 tickFrame(float dtSeconds);
     void                                 tickClientTick();
     void                                 updateControlPlane();
@@ -337,6 +338,7 @@ private:
     std::atomic<uint64_t> mSeekFinishCount{0};
     std::atomic<bool>     mActive{false};
     std::atomic<bool>     mLiveSessionAtomic{false};
+    std::atomic<bool>     mLiveWorldExitPending{false};
     std::atomic<bool>     mSeekPending{false};
     std::atomic<int>      mCurrentTickAtomic{0};
     std::atomic<int>      mPreviewPlayheadTickAtomic{0};

@@ -47,7 +47,7 @@ WindowsReplayHost::WindowsReplayHost()
     mEngine->attachExportService(mExportService.get());
     mEngine->setSaveLayoutPreferencesCallback([] {
         if (auto* store = ports::tryPreferencesStore()) {
-            auto const& rc = ports::platformHost().config().replay;
+            auto const rc = ports::platformHost().configSnapshot().replay;
             store->saveReplayPreferences({rc.disableServerResourcePacks, rc.ignoredCustomPackets});
         }
     });

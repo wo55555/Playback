@@ -257,6 +257,10 @@ bool ReplayArchiveDispatch::open(
         (void)chunkName;
         chunkMetas.push_back(chunkMeta);
     }
+    // A single chunk discovered by the reader spans the entire unindexed archive.
+    if (chunkMetas.empty() && mReader.chunkCount() == 1 && mReader.totalTicks() > 0) {
+        chunkMetas.push_back(format::PlaybackChunkMeta{.duration = mReader.totalTicks()});
+    }
     mSchedule.load(std::move(chunkMetas), mReader.totalTicks(), std::move(transitions));
 
     mConfigFilter.reset();

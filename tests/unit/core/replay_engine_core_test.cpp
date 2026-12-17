@@ -2747,6 +2747,51 @@ public:
     std::vector<ports::ReplayModRecordEvent>       modRecords;
 };
 
+TEST(ReplayArchiveDispatchTest, EmptyChunkMapFallsBackToSingleChunkForBackwardSeek) {
+    format::PlaybackMeta meta;
+    meta.schemaVersion   = format::PlaybackMeta::SchemaVersion;
+    meta.replayUuid      = "fallback-seek";
+    meta.name            = "FallbackSeek";
+    meta.worldName       = "TestWorld";
+    meta.totalTicks      = 4;
+    meta.gameVersion     = "1.26.60";
+    meta.protocolVersion = 944;
+
+    format::PlaybackChunkWriter writer;
+    writer.writeHeader();
+    writer.startSnapshot();
+    writer.writeSnapshotContext(PlaybackSnapshotContext{.dimensionId = 0, .dimensionName = "overworld"});
+    writer.endSnapshot();
+    for (int tick = 0; tick < meta.totalTicks; ++tick) writer.writeNextTick();
+
+    FakeZipArchive zip;
+    std::string    err;
+    auto const     path = "memory/fallback_seek.playback";
+    ASSERT_TRUE(zip.writeArchive(
+        path,
+        {
+            ports::ZipWriteEntry{"metadata.json", toByteVector(meta.toJson())     },
+            ports::ZipWriteEntry{"chunk_0.bin",   toByteVector(writer.popBuffer())},
+    },
+        err
+    )) << err;
+    ReplayArchiveDispatch dispatch;
+    CountingReplayBackend backend;
+    ASSERT_TRUE(dispatch.open(zip, path, "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.stepTicks(3, backend, false, &err)) << err;
+    ASSERT_EQ(dispatch.currentTick(), 3);
+    ASSERT_EQ(backend.snapshotCount, 1);
+
+    ASSERT_TRUE(dispatch.seekToTick(1, backend, &err)) << err;
+    EXPECT_EQ(dispatch.currentTick(), 1);
+    EXPECT_EQ(backend.snapshotCount, 2);
+    EXPECT_EQ(backend.lastSnapshotChunk, 0);
+    EXPECT_EQ(backend.lastTick, 1);
+    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
+    EXPECT_EQ(dispatch.currentTick(), 2);
+}
+
 TEST(ReplayArchiveDispatchTest, DropsDuplicateLocalPlayerAndRejectsCorruptSnapshotWithoutReplacingRoster) {
     struct Backend final : R2ContractReplayBackend {
         std::vector<std::string> localPlayers;
@@ -3976,6 +4021,32 @@ TEST(ReplayEngineTest, ControlPlaneAllowsSynchronousStartFromPendingReload) {
     }
     worker.join();
     EXPECT_TRUE(finished.get());
+}
+
+TEST(ReplayEngineTest, LiveWorldExitStopsActiveSessionOnNextControlPlaneTick) {
+    FakePlatformHost                     host;
+    ScopedFakePlatformHost               scopedHost(host);
+    playback::testing::StubReplayBackend backend;
+    ReplayEngine                         engine(backend);
+    engine.enterLiveSession();
+    ASSERT_TRUE(engine.isActive());
+    engine.notifyLiveWorldExited();
+    EXPECT_TRUE(engine.isActive());
+    engine.updateControlPlane();
+    EXPECT_FALSE(engine.isActive());
+}
+
+TEST(ReplayEngineTest, NewLiveSessionIgnoresStaleWorldExit) {
+    FakePlatformHost                     host;
+    ScopedFakePlatformHost               scopedHost(host);
+    playback::testing::StubReplayBackend backend;
+    ReplayEngine                         engine(backend);
+    engine.notifyLiveWorldExited();
+    engine.enterLiveSession();
+    ASSERT_TRUE(engine.isActive());
+    engine.updateControlPlane();
+    EXPECT_TRUE(engine.isActive());
+    engine.exitLiveSession();
 }
 
 TEST(ReplayEngineTest, SynchronousLiveSeekAndExportCutNeverArmBackendDrain) {

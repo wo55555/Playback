@@ -632,6 +632,12 @@ void flipRowsVerticalInPlace(uint8_t* rgba, int width, int height) {
 }
 
 #if defined(__ANDROID__)
+[[nodiscard]] int currentGlesMajorVersion() {
+    auto const* version = reinterpret_cast<char const*>(glGetString(GL_VERSION));
+    int         major   = 0;
+    return version && std::sscanf(version, "OpenGL ES %d", &major) == 1 ? major : 0;
+}
+
 struct ReadbackStateGuard {
     GLenum const target;
     GLint        prevReadFbo    = 0;
@@ -677,9 +683,8 @@ struct ReadbackStateGuard {
 [[nodiscard]] bool readFramebufferRgba(GLuint fbo, int width, int height, std::vector<uint8_t>& outRgba) {
 #if defined(__ANDROID__)
     if (width <= 0 || height <= 0) return false;
-    auto const* version = reinterpret_cast<char const*>(glGetString(GL_VERSION));
-    int         major   = 0;
-    if (!version || std::sscanf(version, "OpenGL ES %d", &major) != 1) return false;
+    int const major = currentGlesMajorVersion();
+    if (!major) return false;
 
     size_t const bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
     outRgba.resize(bytes);
@@ -1214,10 +1219,25 @@ void* AndroidEglOverlay::acquireReplayThumbnailTexture(std::filesystem::path con
         return nullptr;
     }
 
-    GLint prevTex    = 0;
-    GLint prevUnpack = 4;
+    bool const es3              = currentGlesMajorVersion() >= 3;
+    GLint      prevTex          = 0;
+    GLint      prevUnpack       = 4;
+    GLint      prevRowLength    = 0;
+    GLint      prevSkipRows     = 0;
+    GLint      prevSkipPixels   = 0;
+    GLint      prevUnpackBuffer = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
     glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevUnpack);
+    if (es3) {
+        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevRowLength);
+        glGetIntegerv(GL_UNPACK_SKIP_ROWS, &prevSkipRows);
+        glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &prevSkipPixels);
+        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &prevUnpackBuffer);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    }
 
     glBindTexture(GL_TEXTURE_2D, texId);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -1241,6 +1261,12 @@ void* AndroidEglOverlay::acquireReplayThumbnailTexture(std::filesystem::path con
 
     if (prevUnpack != 4) {
         glPixelStorei(GL_UNPACK_ALIGNMENT, prevUnpack);
+    }
+    if (es3) {
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, static_cast<GLuint>(prevUnpackBuffer));
+        glPixelStorei(GL_UNPACK_SKIP_PIXELS, prevSkipPixels);
+        glPixelStorei(GL_UNPACK_SKIP_ROWS, prevSkipRows);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, prevRowLength);
     }
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex));
 

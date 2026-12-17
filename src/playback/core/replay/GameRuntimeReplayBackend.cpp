@@ -149,6 +149,8 @@ void GameRuntimeReplayBackend::resetWorldLifecycle() {
     if (mNativePorts.worldLaunch) mNativePorts.worldLaunch->cancelPendingWorldLaunch();
     else mRuntime.cancelPendingWorldLaunch();
     mLifecycle.reset();
+    mSessionFailed = false;
+    resetDimensionTracking();
     mExpectedWorldName.clear();
 }
 
@@ -418,10 +420,15 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     mSessionFailed     = false;
     auto const  caps   = mRuntime.capabilities();
     auto* const launch = mNativePorts.worldLaunch;
+    auto const  rollbackNativeLaunch = [this] {
+        mNativeConfigPackets.clear();
+        (void)reloadReplayResourcePacks({}, nullptr);
+    };
     if (!(launch ? launch->isWorldLaunchReady() : caps.worldLaunch)) {
         if (error != nullptr) {
             *error = "replay world launcher not ready";
         }
+        if (launch) rollbackNativeLaunch();
         return false;
     }
     if (!launch && mRuntime.worldsRootPath().empty()) {
@@ -435,7 +442,7 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     if (launch) {
         if (!launch->enterReplayWorld(spec, error)) {
             mStreamer.endExternalStream();
-            (void)reloadReplayResourcePacks({}, nullptr);
+            rollbackNativeLaunch();
             return false;
         }
         publishReplayIsolation();

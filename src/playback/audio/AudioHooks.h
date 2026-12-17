@@ -221,13 +221,19 @@ struct SystemRegistry {
     template <class LoadPolicy>
     int release(void* system, int (*original)(void*), LoadPolicy loadPolicy) {
         std::unique_lock lock(mutex);
-        if (!hooksActive || !system) {
+        if (!system) {
+            lock.unlock();
+            return original(system);
+        }
+        auto       it     = live.find(system);
+        bool const unseen = it == live.end();
+        // Uninstall stops new leases, but tracked systems still need the release barrier while leases drain.
+        if (!hooksActive && unseen) {
             lock.unlock();
             return original(system);
         }
         // Also reserve unseen addresses during release so a nested update cannot publish a dying handle.
-        auto const [it, unseen] = live.try_emplace(system);
-        if (unseen) it->second = {system, ++nextGeneration};
+        if (unseen) it = live.emplace(system, Entry{system, ++nextGeneration}).first;
         if (it->second.releasing) return -1; // A second native release could destroy the object twice.
         it->second.releasing  = true;
         auto const generation = it->second.generation;
@@ -237,9 +243,10 @@ struct SystemRegistry {
         });
         // Only the generation that reserved this release may call the original.
         if (!find(system, generation)) return -1;
+        bool const notify = !unseen && hooksActive;
         lock.unlock();
 
-        auto const policy = unseen ? nullptr : loadPolicy();
+        auto const policy = notify ? loadPolicy() : nullptr;
         if (policy && policy->onSystemReleaseBegin) policy->onSystemReleaseBegin(system, generation);
         int const  result = original(system);
         bool const ok     = result == fmod::FMOD_OK;
