@@ -410,7 +410,7 @@ struct AndroidGameAnchors {
     int     packetReadSlot            = -1;
     int     packetReadImplSlot        = -1;
     int32_t packetHandlerOff          = -1;
-    int     dispatcherHandleSlot      = 2;
+    int     dispatcherHandleSlot      = -1;
 
     uintptr_t mcPacketsCreatePacketVa = 0;
 
@@ -619,8 +619,8 @@ struct AndroidGameAnchors {
 };
 
 // How many real anchors (slots, offsets, function pointers, vtables, slot counts, sizes) are
-// resolved for the current game version. Image metadata, flags, RTTI class names, diagnostics
-// and the hardcoded dispatcherHandleSlot are not counted.
+// resolved for the current game version. Image metadata, flags, RTTI class names and
+// diagnostics are not counted.
 struct AnchorSummary {
     size_t                        total    = 0;
     size_t                        resolved = 0;

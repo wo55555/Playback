@@ -1,6 +1,8 @@
 #include "playback/platform/android/runtime/AndroidActivityLifecycleHook.h"
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+#include "playback/ports/PlatformHost.h"
+
 #include <dlfcn.h>
 #include <jni.h>
 #include <link.h>
@@ -18,7 +20,12 @@
 
 namespace playback::platform::android {
 
-AndroidActivityLifecycleHook::~AndroidActivityLifecycleHook() { uninstall(); }
+AndroidActivityLifecycleHook::~AndroidActivityLifecycleHook() {
+    if (!uninstall()) {
+        // A surviving JNI detour can still acquire this installation after the wrapper dies.
+        (void)new std::shared_ptr<State>(mState);
+    }
+}
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
 namespace {
@@ -138,8 +145,8 @@ Methods discoverMethods() {
     return search.methods;
 }
 
-std::mutex                    gDispatchMutex;
-AndroidActivityLifecycleHook* gActive{};
+std::mutex            gDispatchMutex;
+std::atomic<unsigned> gActiveDepth{0};
 
 } // namespace
 
@@ -147,39 +154,45 @@ struct AndroidActivityLifecycleHook::State {
     using Native = void (*)(JNIEnv*, jobject, jlong);
 
     struct Endpoint {
-        void*                  target{};
-        void*                  original{};
-        pl::memory::HookHandle hook;
-        std::function<void()>  callback;
+        void*                 target{};
+        void*                 original{};
+        void*                 detour{};
+        std::function<void()> callback;
 
-        bool attach(void* address, Native detour, std::function<void()> handler) {
+        bool attach(void* address, Native entry, std::function<void()> handler) {
             target   = address;
             callback = std::move(handler);
-            hook     = pl::memory::HookHandle(
-                target,
-                reinterpret_cast<pl::memory::FuncPtr>(detour),
-                &original,
-                pl::memory::HookPriority::Normal
-            );
-            return hook.installed() && __atomic_load_n(&original, __ATOMIC_ACQUIRE);
+            auto* fn = reinterpret_cast<pl::memory::FuncPtr>(entry);
+            if (pl::memory::hook(target, fn, &original, pl::memory::HookPriority::Normal) != 0) {
+                return false;
+            }
+            detour = fn;
+            return __atomic_load_n(&original, __ATOMIC_ACQUIRE) != nullptr;
+        }
+
+        bool detach() {
+            if (detour && !pl::memory::unhook(target, detour)) {
+                return false;
+            }
+            detour = nullptr;
+            return true;
         }
     } pause, resume;
 
-    std::atomic<unsigned> mActiveDepth{0};
-    bool                  stopping{false};
+    static inline std::weak_ptr<State> active;
+    bool                               stopping{false};
 
     static void dispatch(bool pausing, JNIEnv* env, jobject thiz, jlong handle) {
+        // Include detours already waiting on the dispatch lock in the drain.
+        struct Guard {
+            Guard() { gActiveDepth.fetch_add(1, std::memory_order_acq_rel); }
+            ~Guard() { gActiveDepth.fetch_sub(1, std::memory_order_release); }
+        } guard;
         std::unique_lock lock(gDispatchMutex);
-        if (!gActive) {
+        auto             state = active.lock();
+        if (!state) {
             return;
         }
-        // Keep this installation alive even if a native call outlasts the bounded drain.
-        auto state = gActive->mState;
-        state->mActiveDepth.fetch_add(1, std::memory_order_acq_rel);
-        struct Guard {
-            State& state;
-            ~Guard() { state.mActiveDepth.fetch_sub(1, std::memory_order_release); }
-        } guard{*state};
         auto& endpoint = pausing ? state->pause : state->resume;
         auto  notify   = [&] {
             if (state->stopping || !endpoint.callback) {
@@ -197,10 +210,12 @@ struct AndroidActivityLifecycleHook::State {
         if (pausing) {
             notify();
         }
-        // A pause callback can overlap uninstall, which restores the target entry point.
-        auto* original = state->stopping ? endpoint.target : __atomic_load_n(&endpoint.original, __ATOMIC_ACQUIRE);
+        // Calling the target while its detour is still attached would recurse on failed unhook.
+        auto* original = endpoint.detour ? __atomic_load_n(&endpoint.original, __ATOMIC_ACQUIRE) : endpoint.target;
         lock.unlock();
-        reinterpret_cast<Native>(original)(env, thiz, handle);
+        if (original) {
+            reinterpret_cast<Native>(original)(env, thiz, handle);
+        }
         if (!pausing) {
             lock.lock();
             notify();
@@ -216,41 +231,59 @@ bool AndroidActivityLifecycleHook::install(std::function<void()> onPause, std::f
     if (!methods.pause || !methods.resume) {
         return false;
     }
-    std::lock_guard lock(gDispatchMutex);
-    if (gActive) {
-        return gActive == this && !mState->stopping;
+    std::unique_lock lock(gDispatchMutex);
+    if (auto active = State::active.lock()) {
+        return active == mState && !active->stopping;
     }
-    auto state = std::make_shared<State>();
-    if (!state->pause.attach(methods.pause, &State::onPauseDetour, std::move(onPause))
-        || !state->resume.attach(methods.resume, &State::onResumeDetour, std::move(onResume))) {
+    mState        = std::make_shared<State>();
+    State::active = mState;
+    if (!mState->pause.attach(methods.pause, &State::onPauseDetour, std::move(onPause))
+        || !mState->resume.attach(methods.resume, &State::onResumeDetour, std::move(onResume))) {
+        mState->stopping = true;
+        lock.unlock();
+        (void)uninstall(); // Roll back a partially attached pair through the checked drain.
         return false;
     }
-    mState  = std::move(state);
-    gActive = this;
     return true;
 }
 
-void AndroidActivityLifecycleHook::uninstall() {
+bool AndroidActivityLifecycleHook::uninstall() {
     std::unique_lock lock(gDispatchMutex);
-    if (!mState || mState->stopping) {
-        return;
+    if (!mState) {
+        return true;
     }
     auto state      = mState;
     state->stopping = true;
-    state->pause.hook.reset();
-    state->resume.hook.reset();
+    // Release callback captures outside the dispatch lock.
+    auto       pauseCallback  = std::move(state->pause.callback);
+    auto       resumeCallback = std::move(state->resume.callback);
+    bool const pauseRemoved   = state->pause.detach();
+    bool const resumeRemoved  = state->resume.detach();
     lock.unlock();
 
     using namespace std::chrono_literals;
     auto const deadline = std::chrono::steady_clock::now() + 1000ms;
-    while (state->mActiveDepth.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+    while (gActiveDepth.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(1ms);
     }
     lock.lock();
-    gActive                = nullptr;
-    state->pause.callback  = {};
-    state->resume.callback = {};
-    mState.reset();
+    auto const active = gActiveDepth.load(std::memory_order_acquire);
+    if (!pauseRemoved || !resumeRemoved || active != 0) {
+        lock.unlock();
+        ports::logError(
+            "AndroidActivityLifecycleHook: retaining state (pauseRemoved={}, resumeRemoved={}, active={})",
+            pauseRemoved,
+            resumeRemoved,
+            active
+        );
+        return false;
+    }
+    if (mState == state) {
+        State::active.reset();
+        mState.reset();
+    }
+    lock.unlock();
+    return true;
 }
 
 bool AndroidActivityLifecycleHook::isInstalled() const noexcept {
@@ -261,7 +294,7 @@ bool AndroidActivityLifecycleHook::isInstalled() const noexcept {
 #else
 
 bool AndroidActivityLifecycleHook::install(std::function<void()>, std::function<void()>) { return false; }
-void AndroidActivityLifecycleHook::uninstall() {}
+bool AndroidActivityLifecycleHook::uninstall() { return true; }
 bool AndroidActivityLifecycleHook::isInstalled() const noexcept { return false; }
 
 #endif

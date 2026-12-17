@@ -113,7 +113,9 @@ private:
     void                serviceBackendTeardown(std::unique_lock<std::mutex>& lock);
     void                shutdownImGui();
     void                invalidateEglReadiness() noexcept;
-    void                renderImGuiFrame(int width, int height, bool seekFrozen);
+    void                renderImGuiFrame(int width, int height, bool seekFrozen, uint64_t generation);
+    void                resetSoftKeyboard();
+    void                updateSoftKeyboard(bool wantText, bool autoShow, int height, uint64_t generation);
     void                captureFrozenGameFrame(int width, int height);
     void                clearFrozenGameFrame(bool deleteGlObject);
     void                clearExportOffscreenFbo(bool deleteGlObjects);
@@ -133,9 +135,7 @@ private:
     std::atomic<AndroidExportFrameCapture*> mExportCapture{nullptr};
     std::atomic<bool>                       mExportRenderSizeActive{false};
     std::atomic<bool>                       mSeekFreezeCaptureArmed{false};
-    std::atomic<bool>                       mNumericSoftKeyboardRequested{false};
     std::atomic<void*>                      mJavaVm{nullptr};
-    std::atomic<int>                        mSoftKeyboardHeightPx{0};
     std::atomic<int>                        mNativeWindowWidth{0};
     std::atomic<int>                        mNativeWindowHeight{0};
     std::atomic<int>                        mSurfaceWidth{0};
@@ -158,6 +158,14 @@ private:
     FrameRenderCallback   mFrameRenderCallback;
     state::EditorContext* mEditorContext{nullptr};
 
+    // Leaf lock: never hold across JNI, platform keyboard calls or swap admission.
+    mutable std::mutex                    mKeyboardMutex;
+    bool                                  mNumericSoftKeyboardRequested{false};
+    int                                   mSoftKeyboardHeightPx{0};
+    bool                                  mSoftKeyboardShown{false};
+    bool                                  mSoftKeyboardNumericMode{false};
+    std::chrono::steady_clock::time_point mLastImeHeightPollTime{};
+
     // EGL render-thread ImGui & GL state.
     std::thread::id mBackendThread{};
     ImGuiContext*   mImguiContext{nullptr};
@@ -176,9 +184,6 @@ private:
     unsigned int                          mExportOffscreenDepthRbo{0};
     int                                   mExportOffscreenW{0};
     int                                   mExportOffscreenH{0};
-    bool                                  mSoftKeyboardShown{false};
-    bool                                  mSoftKeyboardNumericMode{false};
-    std::chrono::steady_clock::time_point mLastImeHeightPollTime{};
     std::chrono::steady_clock::time_point mLastFrameTime{};
     ImGuiStyle                            mBaseStyle{};
     bool                                  mHasBaseStyle{false};

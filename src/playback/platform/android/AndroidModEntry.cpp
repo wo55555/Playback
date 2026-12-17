@@ -1006,9 +1006,8 @@ private:
             overlay.setExportRenderSizeActive(false);
             overlay.setExportFrameCapture(nullptr);
         }
-        if (mOwned.runtime && mRuntimePort) {
+        if (mOwned.runtime && mRuntimePort && !mOwned.sessionsStopped) {
             runtime.setSeekFreezeCallbacks({}, {});
-            runtime.restoreExportRenderSize();
             runtime.setTickCallback({});
             runtime.setPacketRecordCallback({});
             runtime.setMemorySoundRecordCallback({});
@@ -1023,6 +1022,7 @@ private:
             std::lock_guard lock(mRecordingTickMutex);
         }
         release(mLifecycleHooked, "activity lifecycle", [this] { return mActivityLifecycleHook.uninstall(); });
+        if (mLifecycleHooked) return false;
         bool const renderIdle  = !mOwned.egl || overlay.waitForActiveDetours(1000);
         bool const runtimeIdle = !mOwned.runtime || runtime.waitForActiveDetours(1000);
         if (!renderIdle || !runtimeIdle) {
@@ -1031,13 +1031,28 @@ private:
                 renderIdle,
                 runtimeIdle
             );
-            ok = false;
+            return false;
         }
+        if (mOwned.runtime && mRuntimePort && !mOwned.sessionTasksDrained) {
+            if (!mOwned.sessionsStopped) {
+                runtime.restoreExportRenderSize();
+                stopSessions();
+                mOwned.sessionsStopped = true;
+            }
+            // No tick locks here. Retry the drain without repeating session shutdown, and
+            // never dispatch again once runtime.shutdown() may have removed the update hook.
+            mOwned.sessionTasksDrained = runtime.flushGameThreadTasks(1000);
+            if (!mOwned.sessionTasksDrained) {
+                ports::logError(
+                    "Playback Android game-thread drain failed or timed out (viewport restore, world exit, pack "
+                    "unmount); retaining runtime for retry"
+                );
+                ok = false;
+            }
+        }
+        if (!ok) return false;
         release(mOwned.seekFreeze, "seek freeze", [] { return editor::graphics::hookSeekFreeze(false); });
-        if (renderIdle && runtimeIdle && !mLifecycleHooked && mRuntimePort && !mOwned.sessionsStopped) {
-            stopSessions();
-            mOwned.sessionsStopped = true;
-        }
+        if (!ok) return false;
         release(mOwned.recorderSource, "recorder source", [] { integration::setCompatRecorderSource(nullptr); });
         release(mOwned.visibility, "entity visibility", [] { return visuals::tryHookReplayEntityVisibility(false); });
         release(mOwned.worldEnv, "world environment", [] {
@@ -1045,21 +1060,22 @@ private:
             if (removed) visuals::setReplaySolidSkySupportProbe(nullptr);
             return removed;
         });
+        if (!ok) return false;
         if (mGameAudioGainStage && mOwned.audio) mGameAudioGainStage->reset();
-        // The legacy void audio APIs expose only session and original-function postconditions.
         release(mOwned.capture, "game audio capture", audio::exportcap::uninstall, [] {
             return !audio::exportcap::sessionActive() && !audio::exportcap::capturing();
         });
-        release(mOwned.audio, "FMOD hooks", audio::hooks::uninstall, [] {
-            return !audio::hooks::origUpdateFn() && !audio::hooks::origUpdateFloatFn() && !audio::hooks::origEnableFn()
-                && !audio::hooks::origSetOutputDeviceFn();
-        });
+        if (!ok) return false;
+        release(mOwned.audio, "FMOD hooks", audio::hooks::tryUninstall);
+        if (!ok) return false;
         release(mOwned.runtime, "game runtime", [&runtime] {
             bool const stopped = runtime.shutdown();
             bool const drained = runtime.waitForActiveDetours(1000);
             return stopped && drained;
         });
+        if (!ok) return false;
         release(mOwned.egl, "EGL overlay", [&overlay] { return overlay.uninstallHook(); });
+        if (!ok) return false;
         release(mOwned.input, "input bridge", [] { return AndroidInputBridge::instance().uninstall(); });
         if (!ok) return false;
 
@@ -1339,7 +1355,7 @@ private:
     struct EnableOwnership {
         bool cache{}, preview{}, input{}, egl{}, lifecycleCallbacks{};
         bool runtime{}, audio{}, capture{}, worldEnv{}, visibility{};
-        bool recorderSource{}, seekFreeze{}, sessionsStopped{};
+        bool recorderSource{}, seekFreeze{}, sessionsStopped{}, sessionTasksDrained{};
     } mOwned;
     std::mutex mDeferredMutex;
     ALooper*   mDeferredLooper{nullptr};

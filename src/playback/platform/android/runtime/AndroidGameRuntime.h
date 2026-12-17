@@ -184,6 +184,7 @@ public:
     AndroidGameRuntime& operator=(AndroidGameRuntime&&)      = delete;
 
     bool initialize();
+    [[nodiscard]] bool flushGameThreadTasks(uint32_t timeoutMs = 1000);
     // On timeout the runtime stays stopped; retain callback owners and retry shutdown.
     [[nodiscard]] bool shutdown();
     [[nodiscard]] bool waitForActiveDetours(int timeoutMs = 500) const noexcept;
@@ -511,13 +512,18 @@ private:
     struct GameTask {
         std::function<void(void* ci)> run;
         bool                          notifyOnDiscard{false};
+        uint64_t                      serial{};
 
         // World launches and environment writes complete with failure on a null client.
-        void discard() {
-            if (notifyOnDiscard && run) run(nullptr);
+        void discard() noexcept {
+            try {
+                if (notifyOnDiscard && run) run(nullptr);
+            } catch (...) {
+                // A failing completion must not prevent settlement of the remaining queue.
+            }
         }
     };
-    void enqueueGameTask(std::function<void(void* ci)> fn, bool notifyOnDiscard = false);
+    void enqueueGameTask(std::function<void(void* ci)> fn, bool notifyOnDiscard = false, bool protect = false);
     struct RawWeakPtr {
         void* ptr{nullptr};
         void* ctrl{nullptr};
@@ -754,6 +760,9 @@ private:
 
     std::mutex           mTaskMutex;
     std::queue<GameTask> mGameTasks;
+    uint64_t             mLastTaskSerial{};
+    uint64_t             mProtectedThrough{};
+    size_t               mRunningGameTasks{};
 
     std::mutex   mTickCallbackMutex;
     TickCallback mTickCallback;

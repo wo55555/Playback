@@ -73,6 +73,37 @@ inline void clearOrigPtr(void*& slot) noexcept {
 }
 
 #if defined(__ANDROID__)
+// The GLES backend has no context-loss API. Invalidate only its GL names, then let
+// normal Shutdown destroy the backend (including its private ImVector scratch buffer).
+void abandonImGuiGlObjects() {
+    static_assert(IMGUI_VERSION_NUM == 19270, "Recheck imgui_impl_opengl3.cpp before updating ImGui");
+    // Prefix of ImGui_ImplOpenGL3_Data in the pinned backend. Use byte offsets, not an aliased object.
+    struct GlBackendPrefix {
+        GLuint glVersion;
+        char   glslVersionString[32];
+        bool   es2, es3, compat;
+        GLint  profileMask, maxTextureSize;
+        GLuint shader;
+        GLint  textureLocation, projectionLocation;
+        GLuint positionLocation, uvLocation, colorLocation;
+        GLuint vbo, elements;
+    };
+    auto* data = static_cast<unsigned char*>(ImGui::GetIO().BackendRendererUserData);
+    std::memset(data + offsetof(GlBackendPrefix, shader), 0, sizeof(GLuint));
+    std::memset(data + offsetof(GlBackendPrefix, vbo), 0, sizeof(GLuint));
+    std::memset(data + offsetof(GlBackendPrefix, elements), 0, sizeof(GLuint));
+
+    // Shutdown calls glDeleteTextures even for invalid IDs. Empty its non-owning list;
+    // the atlas still owns the descriptors and will release them with the context.
+    auto& textures = ImGui::GetPlatformIO().Textures;
+    for (auto* texture : textures) {
+        if (texture->RefCount != 1) continue;
+        texture->SetTexID(ImTextureID_Invalid);
+        texture->SetStatus(ImTextureStatus_Destroyed);
+    }
+    textures.clear();
+}
+
 void* resolveSymbol(char const* name, std::initializer_list<char const*> fallbackLibs) {
     if (void* sym = ::dlsym(RTLD_DEFAULT, name)) {
         return sym;
@@ -744,10 +775,10 @@ bool AndroidEglOverlay::uninstallHook() {
 
     std::unique_lock lock(mSwapMutex);
     serviceBackendTeardown(lock);
-    if (!mSwapCv.wait_for(lock, std::chrono::seconds(2), [this] { return !mTeardownPending; })) {
-        lock.unlock();
-        ports::logError("AndroidEglOverlay: owning EGL context teardown timed out; retaining swap hook for retry");
-        return false;
+    // Give a live renderer a chance to delete its GL objects. Paused/destroyed
+    // surfaces may never swap again; only draining active detours is mandatory.
+    if (mTeardownPending && !mPaused.load(std::memory_order_acquire)) {
+        mSwapCv.wait_for(lock, std::chrono::milliseconds(100), [this] { return !mTeardownPending; });
     }
     if (!mSwapCv.wait_for(lock, std::chrono::seconds(2), [this] { return mActiveDetourDepth == 0; })) {
         lock.unlock();
@@ -759,7 +790,9 @@ bool AndroidEglOverlay::uninstallHook() {
     mHookOwner->eglHook.reset();
 #endif
     clearOrigPtr(mOrigEglSwapBuffers);
+    bool const abandonBackend = std::exchange(mTeardownPending, false);
     lock.unlock();
+    if (abandonBackend) shutdownImGui();
     setSeekFreezeCaptureArmed(false);
     mThumbnailLoader.stop();
     return true;
@@ -794,11 +827,15 @@ void AndroidEglOverlay::shutdownImGui() {
     clearFrozenGameFrame(onBoundGlCtx);
     clearExportOffscreenFbo(onBoundGlCtx);
     clearThumbnailTextures(onBoundGlCtx);
+    mThumbnailBudget = {};
     mThumbnailLoader.reset();
 
     if (mImguiContext) {
         ImGui::SetCurrentContext(mImguiContext);
         if (mImguiInitialized) {
+#if defined(__ANDROID__)
+            if (!onBoundGlCtx) abandonImGuiGlObjects();
+#endif
             ImGui_ImplOpenGL3_Shutdown();
         }
         ImGui::DestroyContext(mImguiContext);
@@ -812,13 +849,7 @@ void AndroidEglOverlay::shutdownImGui() {
 #else
     mBoundEglContext = nullptr;
 #endif
-    mSoftKeyboardShown       = false;
-    mSoftKeyboardNumericMode = false;
-    mLastImeHeightPollTime   = {};
-    mSoftKeyboardHeightPx.store(0, std::memory_order_release);
-    mNumericSoftKeyboardRequested.store(false, std::memory_order_release);
-    AndroidInputBridge::instance().setSoftKeyboardActive(false);
-    playback::editor::input::setUiKeyboardCaptured(false);
+    resetSoftKeyboard();
     mHasBaseStyle          = false;
     mHasAppliedStyleScale  = false;
     mLastStyledDpiScale    = 0.0f;
@@ -866,13 +897,15 @@ void AndroidEglOverlay::setSeekFreezeCaptureArmed(bool armed) noexcept {
 }
 
 void AndroidEglOverlay::setNumericSoftKeyboardRequested(bool numeric) noexcept {
-    mNumericSoftKeyboardRequested.store(numeric, std::memory_order_release);
+    std::lock_guard lock(mKeyboardMutex);
+    mNumericSoftKeyboardRequested = numeric && !mPaused.load(std::memory_order_acquire);
 }
 
 void AndroidEglOverlay::setJavaVm(void* javaVm) noexcept { mJavaVm.store(javaVm, std::memory_order_release); }
 
 int AndroidEglOverlay::softKeyboardHeightPx() const noexcept {
-    return mSoftKeyboardHeightPx.load(std::memory_order_acquire);
+    std::lock_guard lock(mKeyboardMutex);
+    return mSoftKeyboardHeightPx;
 }
 
 bool AndroidEglOverlay::readFramebufferForExport(uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba) {
@@ -909,19 +942,7 @@ void AndroidEglOverlay::onActivityPause() {
     invalidateEglReadiness();
     cancelReplayThumbnailCapture(0);
     AndroidInputBridge::instance().releaseAllForPause();
-    AndroidInputBridge::instance().setSoftKeyboardActive(false);
-
-#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-    if (mSoftKeyboardShown) {
-        pl::input::hideKeyboard();
-        mSoftKeyboardShown = false;
-    }
-#endif
-    mSoftKeyboardNumericMode = false;
-    mLastImeHeightPollTime   = {};
-    mSoftKeyboardHeightPx.store(0, std::memory_order_release);
-    mNumericSoftKeyboardRequested.store(false, std::memory_order_release);
-    playback::editor::input::setUiKeyboardCaptured(false);
+    resetSoftKeyboard();
 
     {
         std::lock_guard lock(mCaptureMutex);
@@ -1546,7 +1567,72 @@ void AndroidEglOverlay::refreshAndroidWindowMetrics(int width, int height) noexc
 #endif
 }
 
-void AndroidEglOverlay::renderImGuiFrame(int width, int height, bool seekFrozen) {
+void AndroidEglOverlay::resetSoftKeyboard() {
+    std::unique_lock            lock(mKeyboardMutex);
+    [[maybe_unused]] bool const wasShown = std::exchange(mSoftKeyboardShown, false);
+    mSoftKeyboardNumericMode             = false;
+    mNumericSoftKeyboardRequested        = false;
+    mLastImeHeightPollTime               = {};
+    mSoftKeyboardHeightPx                = 0;
+    AndroidInputBridge::instance().setSoftKeyboardActive(false);
+    playback::editor::input::setUiKeyboardCaptured(false);
+    lock.unlock();
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    if (wasShown) pl::input::hideKeyboard();
+#endif
+}
+
+void AndroidEglOverlay::updateSoftKeyboard(bool wantText, bool autoShow, int height, uint64_t generation) {
+    auto const stale = [this, generation] {
+        return mPaused.load(std::memory_order_acquire) || !isHooked()
+            || mEglGeneration.load(std::memory_order_acquire) != generation;
+    };
+    std::unique_lock lock(mKeyboardMutex);
+    if (stale()) return;
+    bool const numeric = mNumericSoftKeyboardRequested;
+    playback::editor::input::setUiKeyboardCaptured(wantText || numeric);
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    bool const show   = (autoShow && wantText) || numeric;
+    bool const change = show != mSoftKeyboardShown || (show && numeric != mSoftKeyboardNumericMode);
+    if (change) {
+        mSoftKeyboardShown       = show;
+        mSoftKeyboardNumericMode = numeric;
+        mLastImeHeightPollTime   = {};
+        mSoftKeyboardHeightPx    = 0;
+        AndroidInputBridge::instance().setSoftKeyboardActive(show);
+    }
+    auto const now  = std::chrono::steady_clock::now();
+    bool const poll = show && (change || now - mLastImeHeightPollTime >= std::chrono::milliseconds(100));
+    if (poll) mLastImeHeightPollTime = now;
+    lock.unlock();
+
+    AndroidJniBridge bridge(mJavaVm.load(std::memory_order_acquire));
+    if (change) {
+        (void)bridge.configureSoftKeyboardInputType(numeric);
+        if (!show) {
+            pl::input::hideKeyboard();
+            return;
+        }
+        if (stale()) return;
+        pl::input::showKeyboard();
+        // Pause may have hidden the IME while the unlocked show was in flight.
+        if (stale()) {
+            pl::input::hideKeyboard();
+            return;
+        }
+    }
+    if (poll) {
+        int const imeHeight = bridge.querySoftKeyboardHeightPx(height);
+        lock.lock();
+        if (!stale() && mSoftKeyboardShown) mSoftKeyboardHeightPx = std::max(0, imeHeight);
+    }
+#else
+    (void)autoShow;
+    (void)height;
+#endif
+}
+
+void AndroidEglOverlay::renderImGuiFrame(int width, int height, bool seekFrozen, uint64_t generation) {
 #if defined(__ANDROID__)
     FrameRenderCallback cb;
     {
@@ -1667,38 +1753,7 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height, bool seekFrozen)
         cb(width, height, dpiScale);
     }
 
-    bool const numericReq = mNumericSoftKeyboardRequested.load(std::memory_order_acquire);
-    playback::editor::input::setUiKeyboardCaptured(io.WantTextInput || numericReq);
-
-#if defined(PLAYBACK_ANDROID_PRELOADER)
-    bool const wantSoftKeyboard = (uiMetrics.autoSoftKeyboard && io.WantTextInput) || numericReq;
-    if (wantSoftKeyboard != mSoftKeyboardShown || (wantSoftKeyboard && numericReq != mSoftKeyboardNumericMode)) {
-        if (wantSoftKeyboard) {
-            (void)AndroidJniBridge(mJavaVm.load(std::memory_order_acquire)).configureSoftKeyboardInputType(numericReq);
-            pl::input::showKeyboard();
-            mSoftKeyboardNumericMode = numericReq;
-            mLastImeHeightPollTime   = {};
-        } else {
-            (void)AndroidJniBridge(mJavaVm.load(std::memory_order_acquire)).configureSoftKeyboardInputType(false);
-            pl::input::hideKeyboard();
-            mSoftKeyboardNumericMode = false;
-            mLastImeHeightPollTime   = {};
-            mSoftKeyboardHeightPx.store(0, std::memory_order_release);
-        }
-        mSoftKeyboardShown = wantSoftKeyboard;
-        AndroidInputBridge::instance().setSoftKeyboardActive(wantSoftKeyboard);
-    }
-    if (mSoftKeyboardShown) {
-        auto const pollNow = std::chrono::steady_clock::now();
-        if (mLastImeHeightPollTime == std::chrono::steady_clock::time_point{}
-            || (pollNow - mLastImeHeightPollTime) >= std::chrono::milliseconds(100)) {
-            mLastImeHeightPollTime = pollNow;
-            int const imeHeightPx =
-                AndroidJniBridge(mJavaVm.load(std::memory_order_acquire)).querySoftKeyboardHeightPx(height);
-            mSoftKeyboardHeightPx.store(std::max(0, imeHeightPx), std::memory_order_release);
-        }
-    }
-#endif
+    updateSoftKeyboard(io.WantTextInput, uiMetrics.autoSoftKeyboard, height, generation);
 
     ImGui::Render();
     mThumbnailLoader.endFrame();
@@ -1721,6 +1776,7 @@ void AndroidEglOverlay::renderImGuiFrame(int width, int height, bool seekFrozen)
     (void)width;
     (void)height;
     (void)seekFrozen;
+    (void)generation;
 #endif
 }
 
@@ -1730,7 +1786,7 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
     DetourDepthGuard depthGuard{lock, mSwapCv, mActiveDetourDepth};
     serviceBackendTeardown(lock);
 #if defined(__ANDROID__)
-    auto const generation = mEglGeneration.load(std::memory_order_acquire);
+    auto generation = mEglGeneration.load(std::memory_order_acquire);
 #endif
     auto orig = reinterpret_cast<EglSwapBuffersFn>(loadOrigPtr(mOrigEglSwapBuffers));
     if (mBackendBusy || !mHooked.load(std::memory_order_acquire) || mPaused.load(std::memory_order_acquire)) {
@@ -1746,15 +1802,22 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
     EGLDisplay const eglDpy     = static_cast<EGLDisplay>(dpy);
     EGLSurface const eglSurf    = static_cast<EGLSurface>(surface);
     EGLContext const currentCtx = ::eglGetCurrentContext();
-    // A different swap context may be temporary. Keep the old backend intact until its owner returns.
-    bool const validSurface = currentCtx != EGL_NO_CONTEXT && (!mBoundEglContext || onOwningContext())
-                           && eglDpy != EGL_NO_DISPLAY && eglSurf != EGL_NO_SURFACE
+    bool const validSurface     = currentCtx != EGL_NO_CONTEXT && eglDpy != EGL_NO_DISPLAY && eglSurf != EGL_NO_SURFACE
                            && ::eglGetCurrentDisplay() == eglDpy && ::eglGetCurrentSurface(EGL_DRAW) == eglSurf
                            && ::eglQuerySurface(eglDpy, eglSurf, EGL_WIDTH, &w) == EGL_TRUE && w > 0
                            && ::eglQuerySurface(eglDpy, eglSurf, EGL_HEIGHT, &h) == EGL_TRUE && h > 0;
     if (!validSurface) {
         invalidateEglReadiness();
     } else {
+        // Only a validated draw surface can take over the serialized backend.
+        if (mBoundEglContext != EGL_NO_CONTEXT && currentCtx != mBoundEglContext) {
+            shutdownImGui();
+            // Account only for our own invalidation, never a concurrent pause/uninstall.
+            ++generation;
+        } else if (currentCtx == mBoundEglContext) {
+            // EGL permits the same context to migrate between render threads.
+            mBackendThread = std::this_thread::get_id();
+        }
         mSurfaceWidth.store(w, std::memory_order_relaxed);
         mSurfaceHeight.store(h, std::memory_order_relaxed);
         refreshAndroidWindowMetrics(w, h);
@@ -1779,7 +1842,7 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
         } else if (!seekFrozen && currentCtx == mBoundEglContext) {
             captureFrozenGameFrame(w, h);
         }
-        renderImGuiFrame(w, h, seekFrozen);
+        renderImGuiFrame(w, h, seekFrozen, generation);
         serviceCaptureRequest(w, h, false);
     }
 #endif
@@ -1791,7 +1854,7 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
     lock.unlock();
     auto const result = orig ? orig(dpy, surface) : 0u;
 #if defined(__ANDROID__)
-    if (validSurface) {
+    if (validSurface && generation == mEglGeneration.load(std::memory_order_acquire)) {
         if (result == EGL_TRUE) {
             mReadyEglGeneration.store(generation, std::memory_order_release);
         } else {

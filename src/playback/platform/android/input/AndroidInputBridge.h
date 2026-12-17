@@ -41,8 +41,8 @@ class AndroidInputBridge {
 public:
     static AndroidInputBridge& instance();
 
-    void install();
-    void uninstall();
+    void               install();
+    [[nodiscard]] bool uninstall();
 
     [[nodiscard]] bool isInstalled() const noexcept;
 
@@ -74,6 +74,7 @@ public:
 private:
     AndroidInputBridge();
     ~AndroidInputBridge();
+    [[nodiscard]] bool uninstallLocked();
 
     bool handleTouchFromUiThread(int action, int pointerId, float x, float y);
     bool handleKeyFromUiThread(int keyCode, uint32_t unicodeChar, bool down);
@@ -87,6 +88,8 @@ private:
     bool               clearCapturedPointers() noexcept;
     void               clearQueuesAndPointers();
 
+    std::mutex            mInstallMutex;
+    bool                  mUninstallPending{false};
     std::atomic<bool>     mInstalled{false};
     std::atomic<bool>     mCallbacksRegistered{false};
     std::atomic<bool>     mOverlayConsumeAll{false};

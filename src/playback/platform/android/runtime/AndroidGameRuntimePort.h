@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -120,12 +121,13 @@ private:
     };
     DimensionRuntimeAdapter mDimensionRuntime;
 
-    bool syncMemorySoundSystemLocked();
-
-    std::mutex                          mMemorySoundMutex;
-    audio::hooks::FmodSystemSnapshot    mMemorySoundSystem{};
-    std::unordered_map<uint64_t, void*> mMemorySounds;
-    std::deque<uint64_t>                mMemorySoundOrder;
+    // A playback holds its own reference while clear/eviction retires the cache entry.
+    using MemorySounds = std::unordered_map<uint64_t, std::shared_ptr<void>>;
+    std::mutex                       mMemorySoundMutex;
+    audio::hooks::FmodSystemSnapshot mMemorySoundSystem{};
+    uint64_t                         mMemorySoundEpoch{};
+    MemorySounds                     mMemorySounds;
+    std::deque<uint64_t>             mMemorySoundOrder;
 };
 
 } // namespace playback::platform::android

@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -35,10 +36,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <limits>
 #include <memory>
 #include <new>
 #include <shared_mutex>
+#include <stdexcept>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
@@ -156,6 +159,7 @@ using DispatcherHandleFn =
     void (*)(void const* dispatcher, void const* netId, void* callback, AndroidGameRuntime::RawSharedPtr* pktSp);
 
 constexpr size_t   kMaxQueuedGameTasks       = 2048;
+constexpr size_t   kMaxCleanupGameTasks      = kMaxQueuedGameTasks + 8;
 constexpr size_t   kMaxSerializedPacketBytes = 32u * 1024u * 1024u;
 constexpr float    kMinSimTimeScale          = 0.05f;
 constexpr float    kMaxSimTimeScale          = 8.0f;
@@ -1021,6 +1025,75 @@ resolveRprVtableFn(void* rpr, int slot, uintptr_t expectedVa, AndroidGameAnchors
     return isCodePtrInImage(fn, a) && stripTag(fn) == stripTag(expectedVa) ? stripTag(fn) : 0;
 }
 
+// ARM64 PackIdVersion: mce::UUID, SemVersion with two non-owning StaticOptimizedStrings, PackType.
+// Only represent exact numeric versions; never substitute an any-version lookup.
+alignas(8) constexpr char kEmptyPackLabel[] = "";
+struct ReplayPackIdentity {
+    uint64_t    uuid[2]{};
+    uint16_t    version[3]{};
+    bool        valid{true};
+    bool        anyVersion{false};
+    char const* preRelease{kEmptyPackLabel};
+    char const* buildMeta{kEmptyPackLabel};
+    int8_t      type{6}; // PackType::Resources
+};
+static_assert(offsetof(ReplayPackIdentity, type) == 40 && sizeof(ReplayPackIdentity) == 48);
+
+[[nodiscard]] bool parseReplayPackKey(std::string_view key, ReplayPackIdentity& id) {
+    if (key.size() < 42 || key[36] != '_') return false;
+    size_t digit = 0;
+    for (size_t i = 0; i < 36; ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (key[i] != '-') return false;
+            continue;
+        }
+        auto const nibble = std::string_view("0123456789abcdef").find(key[i]);
+        if (nibble == std::string_view::npos) return false;
+        auto& word = id.uuid[digit++ / 16];
+        word       = (word << 4) | nibble;
+    }
+    auto const* cursor = key.data() + 37;
+    auto const* end    = key.data() + key.size();
+    for (size_t i = 0; i < 3; ++i) {
+        if (i && (cursor == end || *cursor++ != '.')) return false;
+        auto const [next, ec] = std::from_chars(cursor, end, id.version[i]);
+        if (ec != std::errc{}) return false;
+        cursor = next;
+    }
+    return cursor == end;
+}
+
+[[nodiscard]] bool collectReplayPackIdentities(
+    core::io::packs::PreparedPackMount const& mount,
+    std::vector<ReplayPackIdentity>&          expected
+) {
+    auto missing = mount.index.keys;
+    if (missing.empty() || missing.size() != mount.index.folders.size()) return false;
+    for (auto const& folder : mount.index.folders) {
+        auto const key = core::io::packs::manifestKey(mount.embeddedDir / folder);
+        if (!key || !missing.erase(*key) || !parseReplayPackKey(*key, expected.emplace_back())) return false;
+    }
+    return missing.empty();
+}
+
+[[nodiscard]] bool repositoryAcceptedReplayPacks(
+    void*                                  repository,
+    AndroidGameAnchors const&              a,
+    std::vector<ReplayPackIdentity> const& expected
+) {
+    // IResourcePackRepository's Itanium vtable has two destructor entries. Require the full
+    // known layout fingerprint from the independently resolved world/refresh methods.
+    if (!repository || a.rprAddWorldResourcePacksSlot != 19 || a.rprAddWorldPackSourceSlot != 21
+        || a.rprRemovePacksLoadedFromWorldSlot != 25 || a.rprRefreshPacksSlot != 36)
+        return false;
+    using IsResourcePackLoaded = bool (*)(void*, ReplayPackIdentity const*, uint8_t const*);
+    auto const        loaded   = reinterpret_cast<IsResourcePackLoaded>(resolveInstanceVtableFn(repository, 11, 0, a));
+    constexpr uint8_t worldOrigin = 5; // PackOrigin::World, excluding installed/cache duplicates.
+    return loaded && !expected.empty() && std::all_of(expected.begin(), expected.end(), [&](auto const& id) {
+               return loaded(repository, &id, &worldOrigin);
+           });
+}
+
 [[nodiscard]] bool
 prepareWorldPackDir(std::filesystem::path const& mountDir, std::filesystem::path const& embeddedDir) noexcept {
     std::error_code             ec;
@@ -1823,7 +1896,18 @@ bool AndroidGameRuntime::shutdown() {
     if (!unmountReplayResourcePacks()) {
         ports::logWarn("AndroidGameRuntime: replay pack removal unconfirmed during shutdown; retaining mount");
     }
-    mStopping.store(true, std::memory_order_release);
+    {
+        std::queue<GameTask> discarded;
+        {
+            std::lock_guard lock(mTaskMutex);
+            mStopping.store(true, std::memory_order_release);
+            discarded.swap(mGameTasks);
+        }
+        while (!discarded.empty()) {
+            discarded.front().discard();
+            discarded.pop();
+        }
+    }
     mResourcePackRepoReady.store(false, std::memory_order_release);
     setExportSubjectHidden(false);
     mRecordingPacketsActive.store(false, std::memory_order_release);
@@ -1919,18 +2003,6 @@ bool AndroidGameRuntime::shutdown() {
     }
     mExportViewportSaved = false;
     setMemorySoundRecordCallback({});
-
-    {
-        std::queue<GameTask> discarded;
-        {
-            std::lock_guard tlock(mTaskMutex);
-            discarded.swap(mGameTasks);
-        }
-        while (!discarded.empty()) {
-            discarded.front().discard();
-            discarded.pop();
-        }
-    }
 
     {
         std::lock_guard clock(mTickCallbackMutex);
@@ -2704,12 +2776,14 @@ void AndroidGameRuntime::requestLeaveGameAsync() {
     if (isCodePtrInImage(mDetourAnchors.ciRequestLeaveGameAsyncVa, mDetourAnchors)) {
         mIsLeaveGameDone.store(false, std::memory_order_release);
     }
-    enqueueGameTask([this](void* ci) {
+    auto leave = [this](void* ci) {
         if (!isSanePtr(ci)) return;
         AndroidGameAnchors const& a = mDetourAnchors;
         if (!isCodePtrInImage(a.ciRequestLeaveGameAsyncVa, a)) return;
         reinterpret_cast<CiVoidFn>(stripTag(a.ciRequestLeaveGameAsyncVa))(ci);
-    });
+    };
+    if (isOnGameThread()) leave(mClientInstance.load(std::memory_order_acquire));
+    else enqueueGameTask(std::move(leave), false, true);
 }
 
 void AndroidGameRuntime::deleteWorldAsync(
@@ -2717,6 +2791,21 @@ void AndroidGameRuntime::deleteWorldAsync(
     std::filesystem::path        worldsRoot,
     std::function<void(bool ok)> onDone
 ) {
+    struct DeleteCompletion {
+        std::function<void(bool)> callback;
+        void                      settle(bool ok) noexcept {
+            auto cb = std::exchange(callback, {});
+            try {
+                if (cb) cb(ok);
+            } catch (...) {
+                // Completion ownership has already been consumed.
+            }
+        }
+        ~DeleteCompletion() { settle(false); }
+    };
+    DeleteCompletion fallback{std::move(onDone)};
+    auto             completion = std::make_shared<DeleteCompletion>();
+    completion->callback        = std::exchange(fallback.callback, {});
     auto removeDirSafe = [](std::string const& id, std::filesystem::path const& root) -> bool {
         if (id.empty() || id == "." || id == ".." || id.find('/') != std::string::npos
             || id.find('\\') != std::string::npos || root.empty()) {
@@ -2727,22 +2816,15 @@ void AndroidGameRuntime::deleteWorldAsync(
         return !ec;
     };
 
-    if (mStopping.load(std::memory_order_acquire) || !mUpdateHooked.load(std::memory_order_acquire)) {
-        bool const ok = removeDirSafe(levelId, worldsRoot);
-        if (onDone) {
-            onDone(ok);
-        }
-        return;
-    }
-
     enqueueGameTask([this,
                      levelId    = std::move(levelId),
                      worldsRoot = std::move(worldsRoot),
-                     onDone     = std::move(onDone),
+                     completion = std::move(completion),
                      removeDirSafe](void* ci) {
         AndroidGameAnchors const& a                  = mDetourAnchors;
         bool                      nativeDeleteCalled = false;
-        if (isSanePtr(ci)) {
+        if (!isSanePtr(ci)) return;
+        {
             void* mg = getMinecraftGamePtr(ci, a);
             if (isSanePtr(mg) && isAnyServerActive(mg, a)) {
                 if (auto* host = ports::tryPlatformHost()) {
@@ -2751,9 +2833,7 @@ void AndroidGameRuntime::deleteWorldAsync(
                         "AndroidGameRuntime: skipped deleting replay world while server active id=" + levelId
                     );
                 }
-                if (onDone) {
-                    onDone(false);
-                }
+                completion->settle(false);
                 return;
             }
             void* llc = getLevelListCachePtr(mg, a);
@@ -2784,9 +2864,7 @@ void AndroidGameRuntime::deleteWorldAsync(
                 "AndroidGameRuntime: deleted replay world id=" + levelId + (ok ? " ok=true" : " ok=false")
             );
         }
-        if (onDone) {
-            onDone(ok);
-        }
+        completion->settle(ok);
     });
 }
 
@@ -3928,20 +4006,51 @@ std::vector<state::ViewportEntityView> AndroidGameRuntime::queryWorldEntities() 
     return {std::move(localPlayer)};
 }
 
-void AndroidGameRuntime::enqueueGameTask(std::function<void(void* ci)> fn, bool notifyOnDiscard) {
+bool AndroidGameRuntime::flushGameThreadTasks(uint32_t timeoutMs) {
+    bool const        inlineDrain = isOnGameThread();
+    auto* const       ci          = mClientInstance.load(std::memory_order_acquire);
+    std::future<bool> result;
+    {
+        std::lock_guard lock(mTaskMutex);
+        if (mGameTasks.empty() && (inlineDrain || !mRunningGameTasks)) return true;
+        if (mStopping.load() || !mUpdateHooked.load() || !isSanePtr(ci) || mGameThreadId.load() == std::thread::id{}) {
+            return false;
+        }
+        if (!inlineDrain) {
+            // A fence must never evict the very work it is waiting for.
+            if (mGameTasks.size() >= kMaxCleanupGameTasks) return false;
+            auto fence = std::make_shared<std::promise<bool>>();
+            result     = fence->get_future();
+            mGameTasks.push({[fence](void* client) { fence->set_value(client != nullptr); }, true, ++mLastTaskSerial});
+        }
+        mProtectedThrough = mLastTaskSerial;
+    }
+    if (inlineDrain) {
+        drainGameTasks(ci);
+        return true;
+    }
+    return result.wait_for(std::chrono::milliseconds(timeoutMs)) == std::future_status::ready && result.get();
+}
+
+void AndroidGameRuntime::enqueueGameTask(std::function<void(void* ci)> fn, bool notifyOnDiscard, bool protect) {
     if (!fn) return;
     GameTask task{std::move(fn), notifyOnDiscard};
     GameTask discarded;
     {
         std::lock_guard lock(mTaskMutex);
-        if (mStopping.load(std::memory_order_acquire) || !mUpdateHooked.load(std::memory_order_acquire)) {
+        bool const      full = mGameTasks.size() >= kMaxQueuedGameTasks;
+        if (mStopping.load(std::memory_order_acquire) || !mUpdateHooked.load(std::memory_order_acquire)
+            || mGameTasks.size() >= kMaxCleanupGameTasks
+            || (full && !protect && mGameTasks.front().serial <= mProtectedThrough)) {
             discarded = std::move(task);
         } else {
-            if (mGameTasks.size() >= kMaxQueuedGameTasks) {
+            task.serial = ++mLastTaskSerial;
+            mGameTasks.push(std::move(task));
+            if (protect) mProtectedThrough = mLastTaskSerial;
+            if (full && mGameTasks.front().serial > mProtectedThrough) {
                 discarded = std::move(mGameTasks.front());
                 mGameTasks.pop();
             }
-            mGameTasks.push(std::move(task));
         }
     }
     discarded.discard();
@@ -3950,20 +4059,34 @@ void AndroidGameRuntime::enqueueGameTask(std::function<void(void* ci)> fn, bool 
 void AndroidGameRuntime::drainGameTasks(void* ci) {
     // Coalesce cross-thread requests outside the bounded task queue so a restore cannot be evicted.
     applyExportThrottling(ci);
-    std::queue<GameTask> local;
+    uint64_t through;
     {
         std::lock_guard lock(mTaskMutex);
-        if (mGameTasks.empty()) return;
-        local.swap(mGameTasks);
+        through = mLastTaskSerial;
     }
-    while (!local.empty()) {
-        auto task = std::move(local.front());
-        local.pop();
-        if (mStopping.load(std::memory_order_acquire)) {
-            task.discard();
-        } else {
-            task.run(ci);
+    // Leave the tail visible to a reentrant inline flush, but defer new work to the next update.
+    for (;;) {
+        {
+            GameTask task;
+            {
+                std::lock_guard lock(mTaskMutex);
+                if (mGameTasks.empty() || mGameTasks.front().serial > through) return;
+                task = std::move(mGameTasks.front());
+                mGameTasks.pop();
+                ++mRunningGameTasks;
+            }
+            if (mStopping.load(std::memory_order_acquire)) {
+                task.discard();
+            } else {
+                try {
+                    task.run(ci);
+                } catch (...) {
+                    ports::logWarn("AndroidGameRuntime: game-thread task threw");
+                }
+            }
         }
+        std::lock_guard lock(mTaskMutex);
+        --mRunningGameTasks;
     }
 }
 
@@ -6063,7 +6186,7 @@ bool AndroidGameRuntime::configureExportRenderSize(uint32_t width, uint32_t heig
 }
 
 void AndroidGameRuntime::restoreExportRenderSize() {
-    std::lock_guard lock(mBgfxResizeMutex);
+    std::unique_lock lock(mBgfxResizeMutex);
     if (!isExportRenderSizeActive()) return;
     mExportRenderWidth.store(0u, std::memory_order_release);
     mExportRenderHeight.store(0u, std::memory_order_release);
@@ -6071,7 +6194,12 @@ void AndroidGameRuntime::restoreExportRenderSize() {
     mLastExportSubmitFrameW.store(0, std::memory_order_relaxed);
     mLastExportSubmitFrameH.store(0, std::memory_order_relaxed);
     mExportRestoreSuppressFrames.store(8, std::memory_order_release);
-    enqueueGameTask([this](void* ci) { applyExportViewport(ci, 0, 0); });
+    if (isOnGameThread()) {
+        lock.unlock();
+        applyExportViewport(mClientInstance.load(std::memory_order_acquire), 0, 0);
+    } else {
+        enqueueGameTask([this](void* ci) { applyExportViewport(ci, 0, 0); }, false, true);
+    }
 }
 
 void AndroidGameRuntime::applyExportViewport(void* ci, uint32_t width, uint32_t height) {
@@ -7716,18 +7844,26 @@ bool AndroidGameRuntime::runOnGameThreadSync(std::function<bool()> fn) {
     };
 
     auto gate = std::make_shared<SyncGate>();
-    enqueueGameTask([fn = std::move(fn), gate](void*) mutable {
-        if (gate->claimed.exchange(true, std::memory_order_acq_rel)) {
-            return;
-        }
-        bool const ok = fn();
-        {
-            std::lock_guard lk(gate->mutex);
-            gate->ok   = ok;
-            gate->done = true;
-        }
-        gate->cv.notify_all();
-    });
+    enqueueGameTask(
+        [fn = std::move(fn), gate](void* ci) mutable {
+            if (gate->claimed.exchange(true, std::memory_order_acq_rel)) {
+                return;
+            }
+            bool ok = false;
+            try {
+                ok = ci && fn();
+            } catch (...) {
+                // Always notify once claimed, even when a native operation fails.
+            }
+            {
+                std::lock_guard lk(gate->mutex);
+                gate->ok   = ok;
+                gate->done = true;
+            }
+            gate->cv.notify_all();
+        },
+        /*notifyOnDiscard=*/true
+    );
 
     std::unique_lock lk(gate->mutex);
     if (!gate->cv.wait_for(lk, std::chrono::seconds(2), [&] {
@@ -7764,10 +7900,18 @@ bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& r
     if (!lock || !unmountReplayResourcePacksLocked()) return false;
 
     std::optional<core::io::packs::PreparedPackMount> mounted;
+    std::vector<ReplayPackIdentity>                   expected;
     try {
         mounted = core::io::packs::prepareReplayPackMount(replayFile, sharedTempDir);
+        if (mounted && !collectReplayPackIdentities(*mounted, expected)) {
+            throw std::runtime_error("embedded pack identities do not match the staged manifests");
+        }
     } catch (std::exception const& ex) {
         ports::logWarn("AndroidGameRuntime: failed to prepare replay resource packs: {}", ex.what());
+        if (mounted) {
+            std::error_code ec;
+            std::filesystem::remove_all(mounted->mountDir, ec);
+        }
         return false;
     }
     if (!mounted) {
@@ -7781,10 +7925,14 @@ bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& r
     }
 
     std::string const worldPath = core::util::pathToUtf8(mounted->mountDir);
-    bool const        added =
-        runOnGameThreadSync([this, worldPath]() { return addWorldResourcePacksOnGameThread(worldPath); });
+    bool              sourceAdded = false;
+    bool const        added       = runOnGameThreadSync([this, &sourceAdded, &expected, worldPath]() {
+        sourceAdded = addWorldResourcePacksOnGameThread(worldPath); // Includes the native refresh.
+        return sourceAdded
+            && repositoryAcceptedReplayPacks(getResourcePackRepositoryOnGameThread(), mDetourAnchors, expected);
+    });
 
-    if (!added) {
+    if (!sourceAdded) {
         restoreWorldPackDir(mounted->mountDir);
         core::io::packs::releaseReplayPackMount(mounted->mountDir, sharedTempDir);
         return false;
@@ -7792,6 +7940,13 @@ bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& r
 
     mActivePackMountDir      = mounted->mountDir;
     mActivePackSharedTempDir = sharedTempDir;
+    if (!added) {
+        ports::logWarn("AndroidGameRuntime: repository did not accept all embedded replay resource packs");
+        if (!unmountReplayResourcePacksLocked()) {
+            ports::logWarn("AndroidGameRuntime: pack rollback unconfirmed; retaining mount for retry");
+        }
+        return false;
+    }
     ports::logInfo(
         "AndroidGameRuntime: mounted {} replay resource packs ({} files{})",
         mounted->mountedFolders,

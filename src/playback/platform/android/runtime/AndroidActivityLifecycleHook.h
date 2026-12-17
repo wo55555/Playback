@@ -14,7 +14,7 @@ public:
     AndroidActivityLifecycleHook& operator=(AndroidActivityLifecycleHook const&) = delete;
 
     bool               install(std::function<void()> onPause, std::function<void()> onResume);
-    void               uninstall();
+    [[nodiscard]] bool uninstall();
     [[nodiscard]] bool isInstalled() const noexcept;
 
 private:

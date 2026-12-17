@@ -1,6 +1,7 @@
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
 
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/ports/PlatformHost.h"
 
 #ifndef PLAYBACK_OFFLINE_ELF_LOADER
@@ -7877,6 +7878,12 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     // 6. Network & Packet Anchors
     // -------------------------------------------------------------------------
 
+    // RTTI slot vectors end at the first non-code sentinel. Exclude pure virtuals,
+    // import stubs and interior addresses when accepting concrete overrides.
+    auto concreteEntry = [&](uintptr_t fn) {
+        return img.isText(fn) && !img.isPltStub(fn) && img.funcBounds(fn).first == fn;
+    };
+
     // C1) LoopbackPacketSender::send & sendToServer
     if (lpsSlots.size() >= 10u) {
         std::vector<std::pair<int, uintptr_t>> stsCands;
@@ -7908,8 +7915,9 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
             }
         }
         out.loopbackIsInitializedSlot = initSlot;
-        int const sendSlot            = (initSlot >= 0) ? (initSlot + 1) : 3;
-        if (static_cast<size_t>(sendSlot) < lpsSlots.size()) {
+        int const sendSlot            = initSlot + 1;
+        if (initSlot >= 0 && static_cast<size_t>(sendSlot) < lpsSlots.size()
+            && concreteEntry(lpsSlots[static_cast<size_t>(sendSlot)])) {
             out.loopbackSendSlot = sendSlot;
             out.loopbackSendVa   = lpsSlots[static_cast<size_t>(sendSlot)];
         }
@@ -7918,7 +7926,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
             out.loopbackSendToServerVa   = stsCands[0].second;
             int const stcSlot            = out.loopbackSendToServerSlot + 2;
             if (stcSlot >= 0 && static_cast<size_t>(stcSlot) < lpsSlots.size()
-                && img.isText(lpsSlots[static_cast<size_t>(stcSlot)])) {
+                && concreteEntry(lpsSlots[static_cast<size_t>(stcSlot)])) {
                 out.loopbackSendToClientSlot = stcSlot;
                 out.loopbackSendToClientVa   = lpsSlots[static_cast<size_t>(stcSlot)];
             } else {
@@ -7936,8 +7944,51 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
         auto const& stSlots = getSlots("SetTimePacket");
         auto const& mpSlots = getSlots("MovePlayerPacket");
         if (stSlots.size() >= 12u && mpSlots.size() >= 12u) {
-            out.packetGetIdSlot   = 2;
-            out.packetGetNameSlot = 3;
+            auto returnsId = [&](uintptr_t fn, uint16_t id) {
+                auto const [ins, n] = img.getInsns(fn, 2u);
+                if (n != 2u || ins[1] != kInsnRet) return false;
+                auto const mov = decMovzW(ins[0]);
+                return mov && mov->rd == 0 && mov->imm16 == id;
+            };
+            // getName returns a string/view, either through the indirect result
+            // register x8 or as a reference/pointer to static storage.
+            auto returnsName = [&](uintptr_t fn) {
+                if (!concreteEntry(fn)) return false;
+                auto const [sz, ins, n] = img.getFuncInsns(fn, 128u);
+                (void)sz;
+                bool result = false;
+                for (size_t j = 0; j < n; ++j) {
+                    if (ins[j] == kInsnRet) return result;
+                    if (auto st = decStrXUimm(ins[j]); st && st->rn == 8) result = true;
+                    if (auto st = decStrbUimm(ins[j]); st && st->rn == 8) result = true;
+                    if (auto st = decStpXSigned(ins[j]); st && st->rn == 8) result = true;
+                    if (auto ad = decAdrp(ins[j], fn + j * 4u)) {
+                        for (size_t k = j + 1; k < n && k <= j + 4 && ins[k] != kInsnRet; ++k) {
+                            auto add = decAddXUimm(ins[k]);
+                            if (add && add->rn == ad->rd && (add->rd == 0 || add->rd == 1)) result = true;
+                        }
+                    }
+                }
+                return false;
+            };
+            auto const commonSlots = std::min(stSlots.size(), mpSlots.size());
+            for (size_t idx = 0; idx < commonSlots; ++idx) {
+                if (!returnsId(stSlots[idx], core::protocol::PacketIds::SetTime)
+                    || !returnsId(mpSlots[idx], core::protocol::PacketIds::MovePlayer))
+                    continue;
+                if (out.packetGetIdSlot >= 0) {
+                    out.packetGetIdSlot = -1;
+                    break;
+                }
+                out.packetGetIdSlot = static_cast<int>(idx);
+            }
+            if (out.packetGetIdSlot >= 0) {
+                auto const name = static_cast<size_t>(out.packetGetIdSlot) + 1u;
+                if (name < commonSlots && stSlots[name] != mpSlots[name] && returnsName(stSlots[name])
+                    && returnsName(mpSlots[name]))
+                    out.packetGetNameSlot = static_cast<int>(name);
+            }
+            if (out.packetGetNameSlot < 0) addErr("Packet::getId / getName: reference packets disagree");
 
             size_t const maxWriteIdx = std::min<size_t>(12u, stSlots.size());
             for (size_t idx = 4u; idx < maxWriteIdx; ++idx) {
@@ -7947,8 +7998,10 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
                 auto const d0 = decLdrXUimm(ins4[0]);
                 auto const d2 = decLdrXUimm(ins4[2]);
                 auto const b3 = decBrBlr(ins4[3]);
-                if (d0 && d0->rn == 0 && d0->off == 0 && d2 && (d2->off % 8) == 0 && b3 && !b3->isBlr
-                    && b3->rn == d2->rt) {
+                if (!d2 || d2->off <= 0 || d2->off % 8 != 0) continue;
+                auto const mode = static_cast<size_t>(d2->off / 8);
+                if (d0 && d0->rn == 0 && d0->off == 0 && d2->rn == d0->rt && b3 && !b3->isBlr && b3->rn == d2->rt
+                    && mode < commonSlots && img.isText(stSlots[mode]) && img.isText(mpSlots[mode])) {
                     out.packetWriteWithCtxSlot  = static_cast<int>(idx);
                     out.packetWriteWithModeSlot = d2->off / 8;
                     break;
@@ -7957,7 +8010,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
             if (out.packetWriteWithCtxSlot >= 0) {
                 size_t const w1Idx = static_cast<size_t>(out.packetWriteWithCtxSlot + 1);
                 if (w1Idx < stSlots.size() && w1Idx < mpSlots.size() && stSlots[w1Idx] != mpSlots[w1Idx]
-                    && img.isText(stSlots[w1Idx])) {
+                    && concreteEntry(stSlots[w1Idx]) && concreteEntry(mpSlots[w1Idx])) {
                     out.packetWriteSlot = static_cast<int>(w1Idx);
                 }
             }
@@ -8116,7 +8169,9 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
                 bool const matched = (stImpl == mpImpl)
                                   || (stImpl >= 0 && mpImpl < 0 && isVtableTailCallToSlot(mpSlots[idx], iIdx + 1))
                                   || (mpImpl >= 0 && stImpl < 0 && isVtableTailCallToSlot(stSlots[idx], iIdx + 1));
-                if (matched && stSlots[static_cast<size_t>(implSlot)] != mpSlots[static_cast<size_t>(implSlot)]) {
+                if (matched && stSlots[static_cast<size_t>(implSlot)] != mpSlots[static_cast<size_t>(implSlot)]
+                    && img.isText(stSlots[static_cast<size_t>(implSlot)])
+                    && img.isText(mpSlots[static_cast<size_t>(implSlot)])) {
                     readPairs.emplace_back(iIdx, implSlot);
                 }
             }
@@ -8237,33 +8292,48 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     // C4) PacketHandlerDispatcherInstance<T>::handle -> NetEventCallback::handle slots + CNH RVAs
     uintptr_t cnhHandleAddItemActorVa = 0;
     {
-        auto resolveDispatcherNecSlot = [&](char const* dispKey, int& outSlot, uintptr_t* outCnhVa, bool required) {
-            auto const& dsl = getSlots(dispKey);
-            if (dsl.size() < 3u || !img.isText(dsl[2])) {
-                if (required) addErr(std::string(dispKey) + ": missing dispatcher slot 2");
-                return;
-            }
-            uintptr_t const fnH        = dsl[2];
+        auto decodeDispatcher = [&](uintptr_t fnH) -> int {
+            if (!img.isText(fnH) || img.isPltStub(fnH)) return -1;
             auto const [sz, fins, cnt] = img.getFuncInsns(fnH, 32u);
             (void)sz;
-            if (!fins) return;
-            int necSlot = -1;
+            if (!fins) return -1;
             for (size_t j = 0; j < cnt; ++j) {
+                if (fins[j] == kInsnRet) break;
                 auto const dl = decLdrXUimm(fins[j]);
                 if (!dl || dl->off <= 0 || (dl->off % 8) != 0) continue;
                 int const    slot = dl->off / 8;
+                if (static_cast<size_t>(slot) >= cnhSlots.size() || slot >= out.necSlotCount
+                    || !img.isText(cnhSlots[static_cast<size_t>(slot)]))
+                    continue;
                 size_t const kEnd = std::min(cnt, j + 5u);
                 for (size_t k = j + 1u; k < kEnd; ++k) {
+                    if (fins[k] == kInsnRet) break;
                     auto const br = decBrBlr(fins[k]);
-                    if (br && br->rn == dl->rt) {
-                        if (!br->isBlr || slot >= 20) {
-                            necSlot = slot;
-                            break;
-                        }
+                    if (br) {
+                        if (br->rn == dl->rt && (!br->isBlr || slot >= 20)) return slot;
+                        break;
                     }
                 }
-                if (necSlot >= 0) break;
             }
+            return -1;
+        };
+        // A common dispatcher entry must forward to distinct packet-specific callbacks.
+        auto const& moveDispatcher = getSlots("Dispatcher_MovePlayerPacket");
+        auto const& timeDispatcher = getSlots("Dispatcher_SetTimePacket");
+        for (size_t i = 0; i < std::min(moveDispatcher.size(), timeDispatcher.size()); ++i) {
+            int const m = decodeDispatcher(moveDispatcher[i]);
+            int const t = decodeDispatcher(timeDispatcher[i]);
+            if (m < 0 || t < 0 || m == t) continue;
+            if (out.dispatcherHandleSlot >= 0) {
+                out.dispatcherHandleSlot = -1;
+                break;
+            }
+            out.dispatcherHandleSlot = static_cast<int>(i);
+        }
+        auto resolveDispatcherNecSlot = [&](char const* dispKey, int& outSlot, uintptr_t* outCnhVa, bool required) {
+            auto const& dsl     = getSlots(dispKey);
+            auto const  idx     = static_cast<size_t>(out.dispatcherHandleSlot);
+            int const   necSlot = idx < dsl.size() ? decodeDispatcher(dsl[idx]) : -1;
             if (necSlot >= 0) {
                 outSlot = necSlot;
                 if (outCnhVa && static_cast<size_t>(necSlot) < cnhSlots.size()) {
@@ -8708,21 +8778,8 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     // 7. World-Launch, Main-Menu & LevelListCache Anchors
     // -------------------------------------------------------------------------
 
-    // W1) MinecraftScreenController, StartMenuScreenController, mscScreenModelOff
+    // W1) mscScreenModelOff. Resolve derived ticks with ScreenController below.
     {
-        if (mscSlots.size() > 3u && img.isText(mscSlots[3]) && img.funcSize(mscSlots[3]) >= 0x80u) {
-            out.mscTickSlot = 3;
-            out.mscTickVa   = mscSlots[3];
-        } else {
-            addErr("MinecraftScreenController::tick (slot 3) invalid");
-        }
-        if (smscSlots.size() > 3u && img.isText(smscSlots[3]) && img.funcSize(smscSlots[3]) >= 0x80u) {
-            out.smscTickSlot = 3;
-            out.smscTickVa   = smscSlots[3];
-        } else {
-            addErr("StartMenuScreenController::tick (slot 3) invalid");
-        }
-
         auto const allMsc     = img.resolveAllVtables("25MinecraftScreenController", &exactCache);
         int64_t    bestNegOff = 0;
         for (auto const& c : allMsc) {
@@ -9036,8 +9093,13 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
 
     // W5) LevelListCache vtable & slots
     if (!llcSlots.empty()) {
-        if (llcSlots.size() > 4u && img.isText(llcSlots[3]) && img.funcSize(llcSlots[3]) <= 0xa0u) {
-            auto const voffs     = img.extractBlrVoffs(llcSlots[3], 64u);
+        // Find the unique short wrapper dispatching consecutive storage operations.
+        // Its refresh companion must be a separate concrete forwarding implementation.
+        for (size_t idx = 0; idx + 1u < llcSlots.size(); ++idx) {
+            auto const del     = llcSlots[idx];
+            auto const refresh = llcSlots[idx + 1u];
+            if (!concreteEntry(del) || img.funcSize(del) > 0xa0u || del == refresh || !concreteEntry(refresh)) continue;
+            auto const voffs     = img.extractBlrVoffs(del, 64u);
             bool       hasConsec = false;
             for (size_t i = 0; i + 1u < voffs.size(); ++i) {
                 if (voffs[i + 1u] == voffs[i] + 8) {
@@ -9045,10 +9107,30 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
                     break;
                 }
             }
-            if (hasConsec) {
-                out.llcDeleteLevelSlot  = 3;
-                out.llcRefreshLevelSlot = 4;
+            if (!hasConsec) continue;
+            auto const [size, words, count] = img.getFuncInsns(refresh);
+            bool forwards                   = !img.extractBlrVoffs(refresh).empty();
+            for (size_t j = 0; !forwards && j < count; ++j) {
+                auto const call = decBBl(words[j], refresh + j * 4u);
+                if (call && img.isText(call->target) && (call->target < refresh || call->target >= refresh + size)) {
+                    forwards = true;
+                    break;
+                }
+                if (auto br = decBrBlr(words[j]); br && j > 0) {
+                    auto const load = decLdrXUimm(words[j - 1u]);
+                    if (load && load->rt == br->rn) {
+                        forwards = true;
+                        break;
+                    }
+                }
             }
+            if (!forwards) continue;
+            if (out.llcDeleteLevelSlot >= 0) {
+                out.llcDeleteLevelSlot = out.llcRefreshLevelSlot = -1;
+                break;
+            }
+            out.llcDeleteLevelSlot  = static_cast<int>(idx);
+            out.llcRefreshLevelSlot = static_cast<int>(idx + 1u);
         }
         if (out.llcDeleteLevelSlot < 0) {
             addErr("LevelListCache::deleteLevel / refreshLevel slot validation failed");
@@ -9096,22 +9178,25 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     // -------------------------------------------------------------------------
     if (!scSlots.empty() && !mscSlots.empty() && !hscSlots.empty()) {
         auto hasSelfVirtualCallAt =
-            [&](uintptr_t fn, int32_t expectedVoff, bool& hasBlr, bool& hasAnd0x30, bool& hasBl, bool& hasOrr) {
-                hasBlr                      = false;
+            [&](uintptr_t fn, int32_t expectedVoff, bool& hasAnd0x30, bool& hasBl, bool& hasOrr) {
                 hasAnd0x30                  = false;
                 hasBl                       = false;
                 hasOrr                      = false;
-                bool hasSlotLoad            = false;
+                bool hasSlotCall            = false;
                 auto const [sz, insns, cnt] = img.getFuncInsns(fn, 512u);
                 (void)sz;
                 if (!insns) return false;
                 for (size_t j = 0; j < cnt; ++j) {
                     uint32_t const w = insns[j];
-                    if (auto const dl = decLdrXUimm(w); dl && dl->off == expectedVoff) {
-                        hasSlotLoad = true;
-                    }
                     if (auto const br = decBrBlr(w); br && br->isBlr) {
-                        hasBlr = true;
+                        for (size_t k = j; k > 0 && j - k < 6u;) {
+                            auto const prev = insns[--k];
+                            if (prev == kInsnRet || decBrBlr(prev)) break;
+                            if (auto dl = decLdrXUimm(prev); dl && dl->rt == br->rn) {
+                                if (dl->off == expectedVoff) hasSlotCall = true;
+                                break;
+                            }
+                        }
                     }
                     if (auto const br = decBBl(w, fn + j * 4u); br && br->isBl) {
                         hasBl = true;
@@ -9119,7 +9204,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
                     if (isAndW0x30(w)) hasAnd0x30 = true;
                     if (isOrrWReg(w)) hasOrr = true;
                 }
-                return hasSlotLoad && hasBlr;
+                return hasSlotCall;
             };
 
         auto hasTailCallTo = [&](uintptr_t fn, uintptr_t baseFn) -> bool {
@@ -9147,11 +9232,10 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
             size_t const  sz   = img.funcSize(fn);
             int32_t const voff = static_cast<int32_t>(i * 8u);
 
-            bool       hasBlr     = false;
             bool       hasAnd0x30 = false;
             bool       hasBl      = false;
             bool       hasOrr     = false;
-            bool const selfCall   = hasSelfVirtualCallAt(fn, voff, hasBlr, hasAnd0x30, hasBl, hasOrr);
+            bool const selfCall   = hasSelfVirtualCallAt(fn, voff, hasAnd0x30, hasBl, hasOrr);
 
             if (out.scHandleEventSlot < 0 && selfCall && hasAnd0x30 && hasBl && i < mscSlots.size()
                 && mscSlots[i] == fn) {
@@ -9192,6 +9276,21 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
             out.scBind4Va   = scSlots[static_cast<size_t>(bind4NoUaddlvSlot)];
         }
     }
+
+    // All primary overrides inherit the slot proven by ScreenController's
+    // same-slot child dispatch, OR of tick results and independent HUD override.
+    auto resolveScreenTick = [&](auto const& slots, int& slot, uintptr_t& va, char const* name) {
+        auto const idx = static_cast<size_t>(out.scTickSlot);
+        if (idx >= scSlots.size() || idx >= slots.size() || !concreteEntry(slots[idx])
+            || img.funcSize(slots[idx]) < 0x80u || slots[idx] == scSlots[idx]) {
+            addErr(std::string(name) + "::tick: no verified override");
+            return;
+        }
+        slot = out.scTickSlot;
+        va   = slots[idx];
+    };
+    resolveScreenTick(mscSlots, out.mscTickSlot, out.mscTickVa, "MinecraftScreenController");
+    resolveScreenTick(smscSlots, out.smscTickSlot, out.smscTickVa, "StartMenuScreenController");
 
     if (out.scBind4Slot >= 0 && static_cast<size_t>(out.scBind4Slot) < mscSlots.size()
         && static_cast<size_t>(out.scBind4Slot) < hscSlots.size()) {
@@ -11112,7 +11211,6 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
 
 // One row per counted anchor. Unresolved means the field still holds its default:
 // int / int32_t slots and offsets are -1; uintptr_t / size_t pointers, vtables and int slot counts are 0.
-// dispatcherHandleSlot defaults to 2 and is never written by the resolver, so it is not a row.
 // The two lists exist so each predicate compares against the field's own default.
 #define PLAYBACK_ANCHOR_PTR_FIELDS(X)                                                                                  \
     X(vtableClientInstance)                                                                                            \
@@ -11492,6 +11590,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     X(packetReadSlot)                                                                                                  \
     X(packetReadImplSlot)                                                                                              \
     X(packetHandlerOff)                                                                                                \
+    X(dispatcherHandleSlot)                                                                                            \
     X(necMovePlayerSlot)                                                                                               \
     X(necLevelChunkSlot)                                                                                               \
     X(necSetTimeSlot)                                                                                                  \
@@ -11646,8 +11745,9 @@ bool AndroidGameAnchors::hasPacketHooks() const noexcept {
         && vtableReadOnlyBinaryStream != 0 && vtableBinaryStream != 0 && loopbackSendSlot >= 0
         && loopbackSendToServerSlot >= 0 && packetGetIdSlot >= 0 && packetGetNameSlot >= 0
         && packetWriteWithModeSlot >= 0 && packetWriteSlot >= 0 && packetReadSlot >= 0 && packetReadImplSlot >= 0
-        && packetHandlerOff >= 0 && necMovePlayerSlot >= 0 && necLevelChunkSlot >= 0 && necSetTimeSlot >= 0
-        && necStartGameSlot >= 0 && necAddActorSlot >= 0 && necAddPlayerSlot >= 0 && mcPacketsCreatePacketVa != 0;
+        && packetHandlerOff >= 0 && dispatcherHandleSlot >= 0 && necMovePlayerSlot >= 0 && necLevelChunkSlot >= 0
+        && necSetTimeSlot >= 0 && necStartGameSlot >= 0 && necAddActorSlot >= 0 && necAddPlayerSlot >= 0
+        && mcPacketsCreatePacketVa != 0;
 }
 
 bool AndroidGameAnchors::hasPhase1PacketLayouts() const noexcept {
@@ -11661,7 +11761,7 @@ bool AndroidGameAnchors::hasPhase2PacketLayouts() const noexcept {
 bool AndroidGameAnchors::hasPacketReplayHooks() const noexcept {
     return mcpeFound && mcPacketsCreatePacketVa != 0 && vtableClientNetworkHandler != 0 && vtableBinaryStream != 0
         && vtableReadOnlyBinaryStream != 0 && packetGetIdSlot >= 0 && packetWriteSlot >= 0 && packetReadSlot >= 0
-        && packetHandlerOff >= 0 && serverLevelSubTickVa != 0;
+        && packetHandlerOff >= 0 && dispatcherHandleSlot >= 0 && serverLevelSubTickVa != 0;
 }
 
 bool AndroidGameAnchors::hasWorldLaunchHooks() const noexcept {

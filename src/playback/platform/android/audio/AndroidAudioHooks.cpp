@@ -8,6 +8,8 @@
 #include "playback/ports/PlatformHost.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
@@ -28,35 +30,39 @@ std::shared_ptr<Policy const> gPolicy;
 std::mutex                    gSystemMutex;
 FmodSystemSnapshot            gSystem{};
 void*                         gSoundSystem{};
-uint64_t                      gHookEpoch{};
+std::condition_variable       gDrained;
+std::atomic<unsigned>         gActiveCalls{};
+bool                          gAcceptCalls{}; // guarded by gSystemMutex
+std::atomic<bool>             gCallbacksEnabled{};
+std::atomic_flag              gChangingHooks = ATOMIC_FLAG_INIT;
 std::atomic<bool>             gGateUpdateFloat{};
 thread_local unsigned         gDriveDepth{};
 
 struct Hook {
     void* original{};
 #if defined(PLAYBACK_ANDROID_PRELOADER)
-    pl::memory::HookHandle handle;
+    pl::memory::FuncPtr target{};
+    pl::memory::FuncPtr detour{};
 
     template <class Target, class Fn>
-    bool attach(Target target, Fn detour) {
-        if (!target) return false;
-        handle = pl::memory::HookHandle(
-            reinterpret_cast<pl::memory::FuncPtr>(target),
-            reinterpret_cast<pl::memory::FuncPtr>(detour),
-            &original,
-            pl::memory::HookPriority::Normal
-        );
-        if (handle.installed() && original) return true;
-        reset();
-        return false;
+    bool attach(Target address, Fn replacement) {
+        if (!address) return false;
+        auto entry = reinterpret_cast<pl::memory::FuncPtr>(address);
+        auto hook  = reinterpret_cast<pl::memory::FuncPtr>(replacement);
+        if (pl::memory::hook(entry, hook, &original, pl::memory::HookPriority::Normal) != 0) return false;
+        target = entry;
+        detour = hook;
+        return original != nullptr;
     }
 #endif
 
-    void reset() {
+    bool detach() {
 #if defined(PLAYBACK_ANDROID_PRELOADER)
-        handle.reset();
+        // HookHandle::reset discards the result. Retain failed registrations for the next drain attempt.
+        if (target && !pl::memory::unhook(target, detour)) return false;
+        target = detour = nullptr;
 #endif
-        original = nullptr;
+        return true;
     }
 };
 
@@ -132,16 +138,22 @@ void resolveApi() {
     bind(gRawSetOutput, "FMOD_System_SetOutput", "_ZN4FMOD6System9setOutputE15FMOD_OUTPUTTYPE");
     if (gRawSetOutput) {
         gApi.setOutput = [](void* system, int output) {
+            FmodCallScope call;
+            if (!call) return -1;
+            auto const      setOutput = gRawSetOutput;
             ScopedJniAttach jni;
-            return gRawSetOutput(system, output);
+            return setOutput(system, output);
         };
     }
     bind(gApi.getDriver, "FMOD_System_GetDriver", "_ZN4FMOD6System9getDriverEPi");
     bind(gRawSetDriver, "FMOD_System_SetDriver", "_ZN4FMOD6System9setDriverEi");
     if (gRawSetDriver) {
         gApi.setDriver = [](void* system, int driver) {
+            FmodCallScope call;
+            if (!call) return -1;
+            auto const      setDriver = gRawSetDriver;
             ScopedJniAttach jni;
-            return gRawSetDriver(system, driver);
+            return setDriver(system, driver);
         };
     }
     bind(gApi.getChannelsPlaying, "FMOD_System_GetChannelsPlaying", "_ZN4FMOD6System18getChannelsPlayingEPiS1_");
@@ -175,59 +187,71 @@ void resolveApi() {
     );
     if (!gApi.playSound && gCppPlaySound) {
         gApi.playSound = [](void* system, void* sound, void* group, int paused, void** channel) {
-            return gCppPlaySound(system, sound, group, paused != 0, channel);
+            FmodCallScope call;
+            return call ? gCppPlaySound(system, sound, group, paused != 0, channel) : -1;
         };
     }
     gApi.channelSetPaused = reinterpret_cast<decltype(gApi.channelSetPaused)>(symbol("FMOD_Channel_SetPaused"));
     if (!gApi.channelSetPaused) {
         gCppSetPaused = reinterpret_cast<SetPausedFn>(symbol("_ZN4FMOD14ChannelControl9setPausedEb"));
-        if (gCppSetPaused)
-            gApi.channelSetPaused = [](void* channel, int paused) { return gCppSetPaused(channel, paused != 0); };
+        if (gCppSetPaused) {
+            gApi.channelSetPaused = [](void* channel, int paused) {
+                FmodCallScope call;
+                return call ? gCppSetPaused(channel, paused != 0) : -1;
+            };
+        }
     }
 }
 
 // Caller holds gSystemMutex. A successful init can reuse the same address.
 void captureSystem(void* system, bool initialized = false) {
-    if (initialized || (system && gSystem.system != system)) {
+    if (initialized || gSystem.system != system) {
         gSystem.system = system;
         ++gSystem.generation;
     }
 }
 
 int updateDetour(void* system) {
+    FmodCallScope call;
+    if (!call) return fmod::FMOD_OK;
     {
         std::lock_guard lock(gSystemMutex);
-        if (gHookEpoch & 1) captureSystem(system);
+        if (gCallbacksEnabled.load()) captureSystem(system);
     }
     auto policy = std::atomic_load(&gPolicy);
-    if (policy && policy->shouldGateUpdate && policy->shouldGateUpdate()) return fmod::FMOD_OK;
-    return origUpdateFn()(system);
+    if (gCallbacksEnabled.load() && policy && policy->shouldGateUpdate && policy->shouldGateUpdate())
+        return fmod::FMOD_OK;
+    auto const original = origUpdateFn();
+    return original ? original(system) : -1;
 }
 
 int initDetour(void* system, int channels, unsigned flags, void* extra) {
-    uint64_t epoch;
-    {
-        std::lock_guard lock(gSystemMutex);
-        epoch = gHookEpoch;
-    }
-    int const result = reinterpret_cast<decltype(&initDetour)>(gInit.original)(system, channels, flags, extra);
+    FmodCallScope call;
+    if (!call) return -1;
+    auto const original = reinterpret_cast<decltype(&initDetour)>(gInit.original);
+    if (!original) return -1;
+    int const result = original(system, channels, flags, extra);
     if (result == fmod::FMOD_OK) {
         {
             std::lock_guard lock(gSystemMutex);
-            if (!(epoch & 1) || epoch != gHookEpoch) return result;
+            if (!gCallbacksEnabled.load()) return result;
             captureSystem(system, true);
         }
         auto policy = std::atomic_load(&gPolicy);
-        if (policy && policy->onSystemReady) policy->onSystemReady(system);
+        if (gCallbacksEnabled.load() && policy && policy->onSystemReady) policy->onSystemReady(system);
     }
     return result;
 }
 
 template <class Flag>
 int playSoundDetour(void* system, void* sound, void* group, Flag paused, void** channel) {
-    auto      original = reinterpret_cast<decltype(&playSoundDetour<Flag>)>(gPlaySound.original);
-    int const result   = original(system, sound, group, paused, channel);
-    if (result == fmod::FMOD_OK && channel && *channel && group && preview::shouldDropNewSounds()) {
+    FmodCallScope call;
+    if (!call) return -1;
+    auto const original = reinterpret_cast<decltype(&playSoundDetour<Flag>)>(gPlaySound.original);
+    if (!original) return -1;
+    int const result = original(system, sound, group, paused, channel);
+    if (gCallbacksEnabled.load() && result == fmod::FMOD_OK && channel && *channel && group
+        && preview::shouldDropNewSounds()) {
         char name[128]{};
         if (gApi.groupGetName(group, name, sizeof(name)) == fmod::FMOD_OK && std::strncmp(name, "Sound", 5) == 0)
             gApi.channelStop(*channel);
@@ -236,56 +260,90 @@ int playSoundDetour(void* system, void* sound, void* group, Flag paused, void** 
 }
 
 void updateFloatDetour(void* soundSystem, float dt) {
+    FmodCallScope call;
+    if (!call) return;
     {
         std::lock_guard lock(gSystemMutex);
-        if (gHookEpoch & 1) {
+        if (gCallbacksEnabled.load()) {
             gSoundSystem = soundSystem;
-            if (soundSystem && gFmodSystemOff >= 0) {
+            if (!soundSystem) {
+                captureSystem(nullptr);
+            } else if (gFmodSystemOff >= 0) {
                 auto const* field = static_cast<uint8_t const*>(soundSystem) + gFmodSystemOff;
                 captureSystem(*reinterpret_cast<void* const*>(field));
             }
         }
     }
-    if (gGateUpdateFloat.load() && !gDriveDepth) return;
-    origUpdateFloatFn()(soundSystem, dt);
+    if (gCallbacksEnabled.load() && gGateUpdateFloat.load() && !gDriveDepth) return;
+    if (auto original = origUpdateFloatFn()) original(soundSystem, dt);
 }
 
 void enableDetour(void* soundSystem, bool enable) {
+    FmodCallScope call;
+    if (!call) return;
     auto policy = std::atomic_load(&gPolicy);
-    if (policy && policy->deferEnable && policy->deferEnable(enable)) return;
-    origEnableFn()(soundSystem, enable);
+    if (gCallbacksEnabled.load() && policy && policy->deferEnable && policy->deferEnable(enable)) return;
+    if (auto original = origEnableFn()) original(soundSystem, enable);
 }
 
 void setOutputDeviceDetour(void* soundSystem, void const* deviceId) {
+    FmodCallScope call;
+    if (!call) return;
     auto policy = std::atomic_load(&gPolicy);
-    if (policy && policy->deferSetOutputDevice && policy->deferSetOutputDevice(deviceId)) return;
-    origSetOutputDeviceFn()(soundSystem, deviceId);
+    if (gCallbacksEnabled.load() && policy && policy->deferSetOutputDevice && policy->deferSetOutputDevice(deviceId))
+        return;
+    if (auto original = origSetOutputDeviceFn()) original(soundSystem, deviceId);
 }
 
 void streamPauseDetour(void* soundSystem, uint64_t key) {
+    FmodCallScope call;
+    if (!call) return;
     auto policy = std::atomic_load(&gPolicy);
-    if (policy && policy->skipStreamPauseWait && policy->skipStreamPauseWait()) return;
-    reinterpret_cast<decltype(&streamPauseDetour)>(gStreamPause.original)(soundSystem, key);
+    if (gCallbacksEnabled.load() && policy && policy->skipStreamPauseWait && policy->skipStreamPauseWait()) return;
+    if (auto original = reinterpret_cast<decltype(&streamPauseDetour)>(gStreamPause.original))
+        original(soundSystem, key);
 }
 #endif
 
+struct HookChange {
+    ~HookChange() { gChangingHooks.clear(); }
+};
+
+bool detachAndDrain();
 } // namespace
+
+FmodCallScope::FmodCallScope() noexcept {
+    std::lock_guard lock(gSystemMutex);
+    mActive = gAcceptCalls;
+    if (mActive) ++gActiveCalls;
+}
+
+FmodCallScope::~FmodCallScope() {
+    if (!mActive) return;
+    std::lock_guard lock(gSystemMutex);
+    if (--gActiveCalls == 0 && !gCallbacksEnabled.load()) gDrained.notify_all();
+}
 
 void setJavaVm(void* javaVm) noexcept { gJavaVm.store(javaVm, std::memory_order_release); }
 
 bool install() {
 #if defined(PLAYBACK_ANDROID_PRELOADER)
-    if (gStreamPause.handle.installed()) return true;
-    auto const targets = platform::android::AndroidGameRuntime::instance().soundSystemFmodTargets();
+    if (gChangingHooks.test_and_set()) return false;
+    HookChange change;
     {
         std::lock_guard lock(gSystemMutex);
-        // Odd epochs accept captures; invalidate in-flight init calls across uninstall/reinstall.
-        ++gHookEpoch;
-        gFmodSystemOff = targets.fmodSystemOff;
+        if (gAcceptCalls) return gCallbacksEnabled.load(); // Do not overwrite a pending drain.
     }
+    auto const targets = platform::android::AndroidGameRuntime::instance().soundSystemFmodTargets();
     gLibrary = dlopen("libfmod.so", RTLD_NOLOAD | RTLD_NOW);
     if (!gLibrary) gLibrary = dlopen("libfmod.so", RTLD_LAZY);
     resolveApi();
+    {
+        std::lock_guard lock(gSystemMutex);
+        gFmodSystemOff = targets.fmodSystemOff;
+        gAcceptCalls   = true;
+        gCallbacksEnabled.store(true);
+    }
     if (!gUpdate.attach(resolve("_ZN4FMOD6System6updateEv", "FMOD_System_Update"), &updateDetour)
         || !gInit.attach(resolve("_ZN4FMOD6System4initEijPv", "FMOD_System_Init"), &initDetour)
         || !gUpdateFloat.attach(targets.updateFloat, &updateFloatDetour)
@@ -293,7 +351,7 @@ bool install() {
         || !gSetOutputDevice.attach(targets.setOutputDevice, &setOutputDeviceDetour)
         || !gStreamPause.attach(targets.streamPause, &streamPauseDetour)) {
         ports::logWarn("Export audio hooks: incomplete; audio export disabled");
-        uninstall();
+        (void)detachAndDrain();
         return false;
     }
     if (!gApi.channelStop || !gApi.groupGetName
@@ -309,25 +367,33 @@ bool install() {
 #endif
 }
 
-void uninstall() {
-    preview::reset();
-    std::atomic_store(&gPolicy, std::shared_ptr<Policy const>{});
-    setGateUpdateFloat(false);
-    gPlaySound.reset();
-    gStreamPause.reset();
-    gSetOutputDevice.reset();
-    gEnable.reset();
-    gUpdateFloat.reset();
-    gInit.reset();
-    gUpdate.reset();
+namespace {
+bool detachAndDrain() {
     {
         std::lock_guard lock(gSystemMutex);
-        if (gHookEpoch & 1) ++gHookEpoch;
+        gCallbacksEnabled.store(false);
+        // Stop publishing live handles as soon as the hooks stop tracking FMOD generations.
         gSystem.system = nullptr;
         ++gSystem.generation;
-        gSoundSystem   = nullptr;
+        gSoundSystem = nullptr;
+    }
+    std::atomic_store(&gPolicy, std::shared_ptr<Policy const>{});
+    setGateUpdateFloat(false);
+    Hook* const hooks[]{&gPlaySound, &gStreamPause, &gSetOutputDevice, &gEnable, &gUpdateFloat, &gInit, &gUpdate};
+    bool        detached = true;
+    for (auto* hook : hooks) {
+        if (!hook->detach()) detached = false;
+    }
+    {
+        std::unique_lock lock(gSystemMutex);
+        bool const drained = gDrained.wait_for(lock, std::chrono::seconds(1), [] { return gActiveCalls.load() == 0; });
+        if (!detached || !drained) return false;
+        // Close admission under the same lock as the zero check, including for late detour entries.
+        gAcceptCalls   = false;
         gFmodSystemOff = -1;
     }
+    preview::reset();
+    for (auto* hook : hooks) hook->original = nullptr;
     gApi = {};
 #if defined(PLAYBACK_ANDROID_PRELOADER)
     gCppPlaySound = nullptr;
@@ -336,7 +402,17 @@ void uninstall() {
     gRawSetDriver = nullptr;
 #endif
     if (gLibrary) dlclose(std::exchange(gLibrary, nullptr));
+    return true;
 }
+} // namespace
+
+bool tryUninstall() {
+    if (gChangingHooks.test_and_set()) return false;
+    HookChange change;
+    return detachAndDrain();
+}
+
+void uninstall() { (void)tryUninstall(); }
 
 void setPolicy(Policy policy) { std::atomic_store(&gPolicy, std::make_shared<Policy const>(std::move(policy))); }
 OrigUpdateFn       origUpdateFn() { return reinterpret_cast<OrigUpdateFn>(gUpdate.original); }
