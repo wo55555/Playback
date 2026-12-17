@@ -3078,6 +3078,172 @@ struct RprSlotInfo {
     return 0u;
 }
 
+// Check sources before destinations: even `ldr x8, [x8]` consumes the incoming x8.
+[[nodiscard]] bool rprMayReadX8(uint32_t w) noexcept {
+    uint32_t const rt = w & 31u;
+    uint32_t const rn = (w >> 5) & 31u;
+    uint32_t const rm = (w >> 16) & 31u;
+    if ((w & 0x0A000000u) == 0x08000000u) { // Load/store
+        bool const pair = (w & 0x38000000u) == 0x28000000u;
+        if (rn == 8u || ((w & 0x3B200C00u) == 0x38200800u && rm == 8u)) return true;
+        return !(w & 0x04400000u) && (rt == 8u || (pair && ((w >> 10) & 31u) == 8u));
+    }
+    if ((w & 0x0E000000u) == 0x0A000000u) { // Register arithmetic, including MOV
+        return rn == 8u || rm == 8u || ((w & 0x1F000000u) == 0x1B000000u && ((w >> 10) & 31u) == 8u);
+    }
+    if ((w & 0x1C000000u) == 0x10000000u) { // Immediate arithmetic, ADR(P), wide moves
+        if ((w & 0x1F800000u) == 0x12800000u) return (w & 0x60000000u) == 0x60000000u && rt == 8u; // MOVK
+        return (w & 0x1F000000u) != 0x10000000u && rn == 8u;
+    }
+    if (auto const br = decBrBlr(w)) return br->rn == 8u;
+    return (w & 0xFFFFF01Fu) != 0xD503201Fu && (w & 0xFFF00000u) != 0xD5300000u; // Hints / MRS
+}
+
+[[nodiscard]] bool matchesRprPackLookup(RuntimeImage const& img, uintptr_t target, bool inlined) {
+    if (!img.isText(target) || img.isPltStub(target)) return false;
+    auto const [size, ins, count] = img.getFuncInsns(target, 256u);
+    if (!ins || !count) return false;
+
+    // Merge possible register values at branch targets. The empty-vector exit can
+    // reach the shared epilogue with x8 still live, unlike the comparison loop.
+    struct State {
+        uint32_t               unknown = 0, zero = 0, one = 0, origin = 0;
+        bool                   liveX8 = false;
+        std::optional<int64_t> x1Off;
+    };
+    std::vector<State>  states(count);
+    std::vector<size_t> pending{0};
+    states[0]  = {0x7FFFFFFFu, 0x80000000u, 0, inlined ? 0u : 1u << 3, true, 0}; // WZR is always zero.
+    auto merge = [&](size_t i, State const& s) {
+        if (i >= count) return false;
+        auto& d = states[i];
+        // Every reachable state contains WZR. Keep an offset only if all incoming paths agree.
+        if (!d.zero) d.x1Off = s.x1Off;
+        bool const lostX1 = d.x1Off && d.x1Off != s.x1Off;
+        if ((s.unknown & ~d.unknown) || (s.zero & ~d.zero) || (s.one & ~d.one) || (s.origin & ~d.origin)
+            || (s.liveX8 && !d.liveX8) || lostX1) {
+            if (lostX1) d.x1Off.reset();
+            d.unknown |= s.unknown;
+            d.zero    |= s.zero;
+            d.one     |= s.one;
+            d.origin  |= s.origin;
+            d.liveX8  |= s.liveX8;
+            pending.push_back(i);
+        }
+        return true;
+    };
+    bool uuid = false, origin = false, returnsZero = false, returnsOne = false;
+    while (!pending.empty()) {
+        size_t const i = pending.back();
+        pending.pop_back();
+        State          s = states[i];
+        uint32_t const w = ins[i];
+        if (w == kInsnRet) {
+            if (s.unknown & 1u) return false;
+            returnsZero |= (s.zero & 1u) != 0;
+            returnsOne  |= (s.one & 1u) != 0;
+            continue;
+        }
+        auto const direct = decBBl(w, i * 4u);
+        if (direct && !direct->isBl) {
+            if (!merge(direct->target / 4u, s)) return false;
+            continue;
+        }
+        bool const cb = (w & 0x7E000000u) == 0x34000000u, tb = (w & 0x7E000000u) == 0x36000000u;
+        if (cb || tb || (w & 0xFF000010u) == 0x54000000u) {
+            if (s.liveX8 && (cb || tb) && (w & 31u) == 8u) return false;
+            auto const delta = tb ? signExt((w >> 5) & 0x3FFFu, 14) : signExt((w >> 5) & 0x7FFFFu, 19);
+            if (!merge(i + delta, s) || !merge(i + 1u, s)) return false;
+            continue;
+        }
+        if (auto const br = decBrBlr(w); br && !br->isBlr) return false;
+        if (s.liveX8 && !direct && rprMayReadX8(w)) return false;
+        if (auto ld = decLdpXSigned(w); ld && ld->rn == 1u && ld->off == 0) uuid = true;
+        auto const byte = decLdrbUimm(w);
+        auto const rn   = (w >> 5) & 31u;
+        auto const cmp  = w & 0xFFE0FC1Fu; // CMP Wn, Wm [UXTB], with origin on either side.
+        if ((cmp == 0x6B00001Fu || cmp == 0x6B20001Fu) && (s.origin & ((1u << rn) | (1u << ((w >> 16) & 31u))))) {
+            origin = true;
+        }
+
+        uint32_t const writes = overwrittenGpRegMask(w);
+        if (s.x1Off && (writes & (1u << 1))) {
+            if (rn == 1u && (w & 0x3FA00400u) == 0x38000400u && (w & 31u) != 1u) { // Pre/post-index LDR/STR
+                *s.x1Off += signExt((w >> 12) & 0x1FFu, 9);
+            } else if (rn == 1u && (w & 0xBF800000u) == 0x91000000u) { // ADD/SUB X1, X1, #imm
+                int64_t const imm  = ((w >> 10) & 0xFFFu) << ((w & 0x00400000u) ? 12 : 0);
+                *s.x1Off          += (w & 0x40000000u) ? -imm : imm;
+            } else {
+                s.x1Off.reset(); // Includes BL/BLR.
+            }
+        }
+        if (writes & (1u << 8)) s.liveX8 = false; // Includes caller-saved clobbers on BL/BLR.
+        auto const mv       = decMovWReg(w);
+        auto       transfer = [&](uint32_t mask) {
+            return (mask & ~writes) | (mv && (mask & (1u << mv->src)) ? writes : 0u);
+        };
+        s.zero   = transfer(s.zero);
+        s.one    = transfer(s.one);
+        s.origin = transfer(s.origin);
+        if (inlined && byte && byte->rn == 2u && !byte->off) s.origin |= writes;
+        if (mv) {
+            s.unknown = transfer(s.unknown);
+        } else if ((w & 0xFFFF0FE0u) == 0x1A9F07E0u) { // CSET Wd, cond
+            s.unknown &= ~writes;
+            s.zero    |= writes;
+            s.one     |= writes;
+        } else if (auto const mz = decMovzW(w); mz && mz->imm16 <= 1u) {
+            s.unknown                    &= ~writes;
+            (mz->imm16 ? s.one : s.zero) |= writes;
+        } else {
+            s.unknown |= writes;
+        }
+        if (!merge(i + 1u, s)) return false;
+    }
+    if (!(uuid && origin && returnsZero && returnsOne)) return false;
+    // Check mAnyVersion after convergence: a later predecessor can invalidate an earlier x1 offset.
+    // Inline bodies may advance PackIdVersion by 0x18 before LDURB [x1, #-1]. Outlined ones take SemVersion in x2.
+    for (size_t i = 0; i < count; ++i) {
+        auto const& s = states[i];
+        if (!s.zero) continue;
+        uint32_t const w    = ins[i];
+        auto const     byte = decLdrbUimm(w);
+        if (!inlined) {
+            if (byte && byte->rn == 2u && byte->off == 7) return true;
+        } else if (s.x1Off) {
+            if (byte && byte->rn == 1u && *s.x1Off + byte->off == 0x17) return true;
+            if ((w & 0xFFE00C00u) == 0x38400000u && ((w >> 5) & 31u) == 1u
+                && *s.x1Off + signExt((w >> 12) & 0x1FFu, 9) == 0x17)
+                return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] bool matchesRprIsResourcePackLoaded(RuntimeImage const& img, uintptr_t fn) {
+    if (!img.isText(fn) || img.isPltStub(fn)) return false;
+    auto const [size, ins, count] = img.getFuncInsns(fn, 6u);
+    bool packs = false, origin = false, version = false;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t const w = ins[i];
+        if (w == 0xD503245Fu || w == 0xD503201Fu) continue; // BTI c / NOP
+        if (auto ld = decLdrXUimm(w); ld && !packs && ld->rn == 0u && ld->rt == 0u && ld->off > 0) {
+            packs = true;
+        } else if (auto byte = decLdrbUimm(w); byte && !origin && byte->rn == 2u && byte->rt == 3u && !byte->off) {
+            origin = true;
+        } else if (auto add = decAddXUimm(w);
+                   add && origin && !version && add->rn == 1u && add->rd == 2u && add->imm == 0x10) {
+            version = true; // x2 now points past the UUID, to PackIdVersion::mVersion.
+        } else {
+            auto const tail = decBBl(w, fn + i * 4u);
+            if (packs && origin && version && tail && !tail->isBl)
+                return matchesRprPackLookup(img, tail->target, false);
+            return matchesRprPackLookup(img, fn, true);
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] uint32_t updateTrackedRegMask(uint32_t mask, uint32_t w) noexcept {
     if (auto const mv = decMovXReg(w); mv && mv->dst < 31u) {
         if (mv->src < 31u && ((mask >> mv->src) & 1u) != 0u) {
@@ -11106,12 +11272,24 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
             std::vector<RprSlotInfo> slotInfos;
             slotInfos.reserve(rprSlots.size());
             std::unordered_map<int, std::vector<int>> tailCallers;
+            std::vector<int>                          loadedCands;
             for (size_t s = 0u; s < rprSlots.size(); ++s) {
+                if (matchesRprIsResourcePackLoaded(img, rprSlots[s])) loadedCands.push_back(static_cast<int>(s));
                 slotInfos.push_back(analyzeRprSlot(img, rprSlots[s], rprSlots.size()));
                 std::set<int> uniqBr(slotInfos.back().brSlots.begin(), slotInfos.back().brSlots.end());
                 for (int tgt : uniqBr) {
                     tailCallers[tgt].push_back(static_cast<int>(s));
                 }
+            }
+
+            if (loadedCands.size() == 1u) {
+                out.rprIsResourcePackLoadedSlot = loadedCands[0];
+                out.rprIsResourcePackLoadedVa   = rprSlots[static_cast<size_t>(loadedCands[0])];
+            } else {
+                out.notes.push_back(
+                    "ResourcePackRepository::isResourcePackLoaded: expected 1 slot, got "
+                    + std::to_string(loadedCands.size())
+                );
             }
 
             std::vector<int> refreshCands;
@@ -11456,6 +11634,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     X(ciGetResourcePackRepoVa)                                                                                         \
     X(vtableResourcePackRepository)                                                                                    \
     X(rprRefreshPacksVa)                                                                                               \
+    X(rprIsResourcePackLoadedVa)                                                                                       \
     X(rprAddWorldPackSourceVa)                                                                                         \
     X(rprAddWorldResourcePacksVa)                                                                                      \
     X(rprRemovePacksLoadedFromWorldVa)                                                                                 \
@@ -11639,6 +11818,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
     X(mgResourcePackRepoOff)                                                                                           \
     X(ciGetResourcePackRepoSlot)                                                                                       \
     X(rprRefreshPacksSlot)                                                                                             \
+    X(rprIsResourcePackLoadedSlot)                                                                                     \
     X(rprAddWorldPackSourceSlot)                                                                                       \
     X(rprCurrentWorldPathOff)                                                                                          \
     X(rprAddWorldResourcePacksSlot)                                                                                    \
@@ -11908,10 +12088,10 @@ bool AndroidGameAnchors::hasSubChunkDirectHooks() const noexcept {
 bool AndroidGameAnchors::hasResourcePackRepoHooks() const noexcept {
     return mcpeFound && mgGetResourcePackRepoSlot >= 0 && mgGetResourcePackRepoVa != 0 && mgResourcePackRepoOff >= 0
         && ciGetResourcePackRepoSlot >= 0 && ciGetResourcePackRepoVa != 0 && vtableResourcePackRepository != 0
-        && rprRefreshPacksSlot >= 0 && rprRefreshPacksVa != 0 && rprAddWorldPackSourceSlot >= 0
-        && rprAddWorldPackSourceVa != 0 && rprCurrentWorldPathOff >= 0 && rprAddWorldResourcePacksSlot >= 0
-        && rprAddWorldResourcePacksVa != 0 && rprRemovePacksLoadedFromWorldSlot >= 0
-        && rprRemovePacksLoadedFromWorldVa != 0;
+        && rprRefreshPacksSlot >= 0 && rprRefreshPacksVa != 0 && rprIsResourcePackLoadedSlot >= 0
+        && rprIsResourcePackLoadedVa != 0 && rprAddWorldPackSourceSlot >= 0 && rprAddWorldPackSourceVa != 0
+        && rprCurrentWorldPathOff >= 0 && rprAddWorldResourcePacksSlot >= 0 && rprAddWorldResourcePacksVa != 0
+        && rprRemovePacksLoadedFromWorldSlot >= 0 && rprRemovePacksLoadedFromWorldVa != 0;
 }
 
 bool AndroidGameAnchors::exportViewportReady() const noexcept {
@@ -12133,6 +12313,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"mgGetResourcePackRepo\": " << mgGetResourcePackRepoSlot << ",\n";
     os << "    \"ciGetResourcePackRepo\": " << ciGetResourcePackRepoSlot << ",\n";
     os << "    \"rprRefreshPacks\": " << rprRefreshPacksSlot << ",\n";
+    os << "    \"rprIsResourcePackLoaded\": " << rprIsResourcePackLoadedSlot << ",\n";
     os << "    \"rprAddWorldPackSource\": " << rprAddWorldPackSourceSlot << ",\n";
     os << "    \"rprAddWorldResourcePacks\": " << rprAddWorldResourcePacksSlot << ",\n";
     os << "    \"rprRemovePacksLoadedFromWorld\": " << rprRemovePacksLoadedFromWorldSlot << ",\n";
@@ -12319,6 +12500,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"mgGetResourcePackRepo\": " << formatRvaHex(mgGetResourcePackRepoVa, loadBias) << ",\n";
     os << "    \"ciGetResourcePackRepo\": " << formatRvaHex(ciGetResourcePackRepoVa, loadBias) << ",\n";
     os << "    \"rprRefreshPacks\": " << formatRvaHex(rprRefreshPacksVa, loadBias) << ",\n";
+    os << "    \"rprIsResourcePackLoaded\": " << formatRvaHex(rprIsResourcePackLoadedVa, loadBias) << ",\n";
     os << "    \"rprAddWorldPackSource\": " << formatRvaHex(rprAddWorldPackSourceVa, loadBias) << ",\n";
     os << "    \"rprAddWorldResourcePacks\": " << formatRvaHex(rprAddWorldResourcePacksVa, loadBias) << ",\n";
     os << "    \"rprRemovePacksLoadedFromWorld\": " << formatRvaHex(rprRemovePacksLoadedFromWorldVa, loadBias) << ",\n";

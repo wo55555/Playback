@@ -3,6 +3,7 @@
 #include "playback/editor/graphics/OverlayRenderer.h"
 #include "playback/visuals/ExportFrameCapture.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -77,6 +78,7 @@ private:
 
     struct Impl;
     std::unique_ptr<Impl> mImpl;
+    std::atomic_bool      mShutdownComplete{};
 };
 
 extern ImGuiRenderer gImGuiRenderer;

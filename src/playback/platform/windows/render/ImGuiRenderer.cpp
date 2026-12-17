@@ -312,6 +312,7 @@ struct ImGuiRenderer::Impl {
         UINT                                                              height{};
         bool                                                              d3d11{};
         bool                                                              committed{};
+        bool                                                              retiring{};
     };
     ExportSurface                         exportSurface;
     std::chrono::steady_clock::time_point exportSurfaceRetryAt{};
@@ -681,13 +682,24 @@ struct ImGuiRenderer::Impl {
 
     // Recorded D3D12 frames may still draw into the surface buffers.
     bool exportSurfaceIdle() const {
-        return exportSurface.d3d11 || !fence || (!unfenced && waitForFence(lastFenceValue, fence, fenceEvent));
+        if (exportSurface.d3d11) return true;
+        if (unfenced) return false;
+        if (exportSurface.retiring && fence) {
+            // After a timeout poll on subsequent Presents instead of blocking the render thread again.
+            auto const completed = fence->GetCompletedValue();
+            return completed != UINT64_MAX && completed >= lastFenceValue;
+        }
+        return waitForFence(lastFenceValue, fence, fenceEvent);
     }
 
-    void destroyExportSurface() {
+    bool destroyExportSurface() {
         auto& s = exportSurface;
-        if (!s.swapChain && !s.composition) return;
-        (void)exportSurfaceIdle();
+        if (!s.swapChain && !s.composition) return true;
+        if (!exportSurfaceIdle() && (!device || device->GetDeviceRemovedReason() == S_OK)) {
+            // Quarantine in place: keep the surface, frame allocators, queue and fence together.
+            s.retiring = true;
+            return false;
+        }
         releaseExportSurfaceViews();
         if (s.target && s.composition) {
             s.target->SetRoot(nullptr);
@@ -695,12 +707,14 @@ struct ImGuiRenderer::Impl {
         }
         gExportSurfaceSwapChain.store(nullptr, std::memory_order_release);
         s = {};
+        return true;
     }
 
-    void resetExportSurface() {
-        destroyExportSurface();
+    bool resetExportSurface() {
+        if (!destroyExportSurface()) return false;
         exportSurfaceRetryAt     = {};
         exportSurfaceErrorLogged = false;
+        return true;
     }
 
     void failExportSurface(char const* step, HRESULT hr) {
@@ -724,14 +738,19 @@ struct ImGuiRenderer::Impl {
         auto const height = static_cast<UINT>(client.bottom - client.top);
 
         auto& s = exportSurface;
-        if (s.swapChain && (s.window != gameDesc.OutputWindow || s.d3d11 != d3d11)) destroyExportSurface();
+        if (s.swapChain && (s.window != gameDesc.OutputWindow || s.d3d11 != d3d11) && !destroyExportSurface()) {
+            return false;
+        }
         if (!s.swapChain) {
             auto const hr = createExportSurface(gameSwapChain, gameDesc.OutputWindow, width, height, d3d11, format);
             if (FAILED(hr)) failExportSurface("create", hr);
             return SUCCEEDED(hr);
         }
         if (s.width == width && s.height == height) return true;
-        if (!exportSurfaceIdle()) return false;
+        if (!exportSurfaceIdle()) {
+            s.retiring = true;
+            return false;
+        }
         releaseExportSurfaceViews();
         if (auto hr = s.swapChain->ResizeBuffers(ExportSurfaceBufferCount, width, height, DXGI_FORMAT_UNKNOWN, 0);
             FAILED(hr)) {
@@ -1120,7 +1139,7 @@ struct ImGuiRenderer::Impl {
             if (!waitForFence(lastFenceValue, fence, fenceEvent)) return false;
             unfenced = false;
         }
-        destroyExportSurface();
+        if (!destroyExportSurface()) return false;
         thumbnailLoader.reset();
         bool const hadRenderer = initialized || d3d11Initialized;
         {
@@ -1320,10 +1339,15 @@ ImGuiRenderer::ImGuiRenderer() : mImpl(std::make_unique<Impl>()) {
         [] { return playback::editor::graphics::currentRendererCameraState(); },
     });
 }
-ImGuiRenderer::~ImGuiRenderer() = default;
+ImGuiRenderer::~ImGuiRenderer() {
+    // At process detach the OS may have killed a worker while it owned a mutex. Only explicit
+    // shutdown, outside the loader lock, can safely join workers and drain GPU resources.
+    if (!mShutdownComplete.load(std::memory_order_acquire)) (void)mImpl.release();
+}
 
 void ImGuiRenderer::setContext(EditorContext* context) {
     std::scoped_lock lock(mImpl->mutex);
+    if (context) mShutdownComplete.store(false, std::memory_order_release);
     mImpl->editorContext = context;
     if (!context) {
         setReplayMouseInputActive(false);
@@ -1562,6 +1586,8 @@ bool ImGuiRenderer::renderInternal(
     // A pass without UI is not at a Present, so it may only use the backend the last Present left running; building
     // one is left to the next Present, which is handed a swap chain that is known to exist.
     if (!allowUi && (!p.initialized || swapChain != p.swapChain)) return false;
+    mShutdownComplete.store(false, std::memory_order_release);
+    if (p.exportSurface.retiring && !p.destroyExportSurface()) return false;
 
     auto const                   state = p.editorContext ? p.editorContext->snapshot() : EditorState{};
     core::ui::OverlayFrameInputs frameInputs{};
@@ -1581,7 +1607,7 @@ bool ImGuiRenderer::renderInternal(
     if (allowUi) {
         p.recordDialogActive = recordDialog;
         input::setUiVisible(uiActive);
-        if (!forceExportOverlay || !exportOverlay) p.resetExportSurface();
+        if ((!forceExportOverlay || !exportOverlay) && !p.resetExportSurface()) return false;
     }
 
     auto const browserRevision = allowUi && state.browser.snapshot ? state.browser.snapshot->revision : 0;
@@ -1708,6 +1734,7 @@ bool ImGuiRenderer::renderInternal(
     // Export UI goes to its own window-sized layer, so the export resolution cannot blur it.
     bool const exportUi         = uiActive && forceExportOverlay && exportOverlay;
     bool const surfaceUi        = exportUi && p.ensureExportSurface(swapChain, false, p.rtvFormat);
+    if (p.exportSurface.retiring) return false;
     bool const drawUi           = exportUi ? surfaceUi : uiActive;
     bool const drawOnBackBuffer = drawUi && !surfaceUi;
 
@@ -1966,11 +1993,17 @@ void ImGuiRenderer::onDeviceLost(IDXGISwapChain* sc, long result) {
 
 bool ImGuiRenderer::shutdown() {
     std::scoped_lock lk(mImpl->mutex);
+    mShutdownComplete.store(false, std::memory_order_release);
     mImpl->uiHost.reset();
-    if (!mImpl->shutdown()) return false;
+    bool const drained = mImpl->shutdown();
+    mImpl->d3d12FrameTap.shutdown();
+    if (!drained) return false;
     mImpl->thumbnailLoader.stop();
-    mImpl->initFailed      = false;
-    mImpl->lastInitAttempt = {};
+    mImpl->nativeRendererResetting  = false;
+    mImpl->nativeRendererResetReady = true;
+    mImpl->initFailed               = false;
+    mImpl->lastInitAttempt          = {};
+    mShutdownComplete.store(true, std::memory_order_release);
     return true;
 }
 

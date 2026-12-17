@@ -1076,18 +1076,20 @@ static_assert(offsetof(ReplayPackIdentity, type) == 40 && sizeof(ReplayPackIdent
     return missing.empty();
 }
 
+[[nodiscard]] bool canVerifyReplayPacks(AndroidGameAnchors const& a) noexcept {
+    return a.rprIsResourcePackLoadedSlot >= 0 && a.rprIsResourcePackLoadedVa != 0;
+}
+
 [[nodiscard]] bool repositoryAcceptedReplayPacks(
     void*                                  repository,
     AndroidGameAnchors const&              a,
     std::vector<ReplayPackIdentity> const& expected
 ) {
-    // IResourcePackRepository's Itanium vtable has two destructor entries. Require the full
-    // known layout fingerprint from the independently resolved world/refresh methods.
-    if (!repository || a.rprAddWorldResourcePacksSlot != 19 || a.rprAddWorldPackSourceSlot != 21
-        || a.rprRemovePacksLoadedFromWorldSlot != 25 || a.rprRefreshPacksSlot != 36)
-        return false;
+    if (!repository || !canVerifyReplayPacks(a)) return false;
     using IsResourcePackLoaded = bool (*)(void*, ReplayPackIdentity const*, uint8_t const*);
-    auto const        loaded   = reinterpret_cast<IsResourcePackLoaded>(resolveInstanceVtableFn(repository, 11, 0, a));
+    auto const loaded          = reinterpret_cast<IsResourcePackLoaded>(
+        resolveRprVtableFn(repository, a.rprIsResourcePackLoadedSlot, a.rprIsResourcePackLoadedVa, a)
+    );
     constexpr uint8_t worldOrigin = 5; // PackOrigin::World, excluding installed/cache duplicates.
     return loaded && !expected.empty() && std::all_of(expected.begin(), expected.end(), [&](auto const& id) {
                return loaded(repository, &id, &worldOrigin);
@@ -1892,14 +1894,20 @@ bool AndroidGameRuntime::shutdown() {
             if (!restore()) ports::logWarn("AndroidGameRuntime: export throttling restore lost its live client");
         }
     }
-    // Removal still needs the update hook and the live repository.
-    if (!unmountReplayResourcePacks()) {
-        ports::logWarn("AndroidGameRuntime: replay pack removal unconfirmed during shutdown; retaining mount");
-    }
     {
         std::queue<GameTask> discarded;
         {
-            std::lock_guard lock(mTaskMutex);
+            // Keep the sync gate live for retries, and exclude replacement mounts until stopping is published.
+            std::unique_lock packs(mResourcePackMutex, std::try_to_lock);
+            if (!packs || !unmountReplayResourcePacksLocked()) {
+                ports::logWarn("AndroidGameRuntime: replay pack removal unconfirmed; retaining runtime for retry");
+                return false;
+            }
+            std::scoped_lock lock(mBgfxResizeMutex, mTaskMutex);
+            if (hasPendingExportViewportRestore()) {
+                ports::logWarn("AndroidGameRuntime: viewport restore pending; retaining runtime for retry");
+                return false;
+            }
             mStopping.store(true, std::memory_order_release);
             discarded.swap(mGameTasks);
         }
@@ -1995,13 +2003,12 @@ bool AndroidGameRuntime::shutdown() {
         std::lock_guard lock(mBgfxResizeMutex);
         mExportRenderWidth.store(0u, std::memory_order_release);
         mExportRenderHeight.store(0u, std::memory_order_release);
-        mExportRenderRestorePending.store(false, std::memory_order_release);
+        mExportFboReleasePending.store(false, std::memory_order_release);
         mExportRestoreSuppressFrames.store(0, std::memory_order_release);
         mSuppressGlContextResize.store(false, std::memory_order_release);
         clearOrigPtr(mOrigBgfxGlSubmit);
         clearOrigPtr(mOrigBgfxGlContextResize);
     }
-    mExportViewportSaved = false;
     setMemorySoundRecordCallback({});
 
     {
@@ -4012,7 +4019,7 @@ bool AndroidGameRuntime::flushGameThreadTasks(uint32_t timeoutMs) {
     std::future<bool> result;
     {
         std::lock_guard lock(mTaskMutex);
-        if (mGameTasks.empty() && (inlineDrain || !mRunningGameTasks)) return true;
+        if (mGameTasks.empty() && (inlineDrain || !mRunningGameTasks)) return !hasPendingExportViewportRestore();
         if (mStopping.load() || !mUpdateHooked.load() || !isSanePtr(ci) || mGameThreadId.load() == std::thread::id{}) {
             return false;
         }
@@ -4027,9 +4034,10 @@ bool AndroidGameRuntime::flushGameThreadTasks(uint32_t timeoutMs) {
     }
     if (inlineDrain) {
         drainGameTasks(ci);
-        return true;
+        return !hasPendingExportViewportRestore();
     }
-    return result.wait_for(std::chrono::milliseconds(timeoutMs)) == std::future_status::ready && result.get();
+    return result.wait_for(std::chrono::milliseconds(timeoutMs)) == std::future_status::ready && result.get()
+        && !hasPendingExportViewportRestore();
 }
 
 void AndroidGameRuntime::enqueueGameTask(std::function<void(void* ci)> fn, bool notifyOnDiscard, bool protect) {
@@ -4464,7 +4472,11 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     if (!mStopping.load(std::memory_order_acquire) && isSanePtr(ci)) {
         captureItemRegistryOnGameThread();
         applyCameraOverrideOnGameThread(ci, anchors, true);
-        reapplyExportViewportOnGameThread(ci);
+        if (mExportRenderRestorePending.load(std::memory_order_acquire) && hasPendingExportViewportRestore()) {
+            applyExportViewport(ci, 0, 0);
+        } else {
+            reapplyExportViewportOnGameThread(ci);
+        }
     }
 
     if (isExportClockHooksInstalled()) {
@@ -6122,7 +6134,7 @@ bool AndroidGameRuntime::configureExportRenderSize(uint32_t width, uint32_t heig
     }
 
     std::lock_guard lock(mBgfxResizeMutex);
-    if (mStopping.load(std::memory_order_acquire)) {
+    if (mStopping.load(std::memory_order_acquire) || mExportRenderRestorePending.load(std::memory_order_acquire)) {
         return false;
     }
     if (!mUpdateHooked.load(std::memory_order_acquire)) return false;
@@ -6174,7 +6186,7 @@ bool AndroidGameRuntime::configureExportRenderSize(uint32_t width, uint32_t heig
     }
 
     mSuppressGlContextResize.store(true, std::memory_order_release);
-    mExportRenderRestorePending.store(false, std::memory_order_release);
+    mExportFboReleasePending.store(false, std::memory_order_release);
     mExportRestoreSuppressFrames.store(0, std::memory_order_release);
     mLastExportSubmitFrameW.store(0, std::memory_order_relaxed);
     mLastExportSubmitFrameH.store(0, std::memory_order_relaxed);
@@ -6187,13 +6199,18 @@ bool AndroidGameRuntime::configureExportRenderSize(uint32_t width, uint32_t heig
 
 void AndroidGameRuntime::restoreExportRenderSize() {
     std::unique_lock lock(mBgfxResizeMutex);
-    if (!isExportRenderSizeActive()) return;
+    if (!isExportRenderSizeActive() && !hasPendingExportViewportRestore()
+        && !mExportRenderRestorePending.load(std::memory_order_acquire))
+        return;
+    if (isExportRenderSizeActive()) mExportFboReleasePending.store(true, std::memory_order_release);
     mExportRenderWidth.store(0u, std::memory_order_release);
     mExportRenderHeight.store(0u, std::memory_order_release);
-    mExportRenderRestorePending.store(true, std::memory_order_release);
     mLastExportSubmitFrameW.store(0, std::memory_order_relaxed);
     mLastExportSubmitFrameH.store(0, std::memory_order_relaxed);
     mExportRestoreSuppressFrames.store(8, std::memory_order_release);
+    // A cancelled export may never have reached the game thread to save a viewport.
+    if (!hasPendingExportViewportRestore()) return;
+    mExportRenderRestorePending.store(true, std::memory_order_release);
     if (isOnGameThread()) {
         lock.unlock();
         applyExportViewport(mClientInstance.load(std::memory_order_acquire), 0, 0);
@@ -6204,7 +6221,11 @@ void AndroidGameRuntime::restoreExportRenderSize() {
 
 void AndroidGameRuntime::applyExportViewport(void* ci, uint32_t width, uint32_t height) {
     bool const restore = width == 0 || height == 0;
-    if (!mExportViewportSaved && (restore || !isExportRenderSizeActive())) return;
+    if (restore) {
+        if (!hasPendingExportViewportRestore() || !mExportRenderRestorePending.load(std::memory_order_acquire)) return;
+    } else if (!isExportRenderSizeActive()) {
+        return;
+    }
     auto const& a  = mDetourAnchors;
     void* const mg = getMinecraftGamePtr(ci, a);
     if (!mg) return;
@@ -6229,10 +6250,12 @@ void AndroidGameRuntime::applyExportViewport(void* ci, uint32_t width, uint32_t 
     };
     if (restore) {
         applySize(mExportRestoreWidth, mExportRestoreHeight, mSavedExportViewport);
-        mExportViewportSaved = false;
+        std::lock_guard lock(mBgfxResizeMutex);
+        mExportRenderRestorePending.store(false, std::memory_order_release);
+        mExportViewportSaved.store(false, std::memory_order_release);
         return;
     }
-    if (!mExportViewportSaved) {
+    if (!hasPendingExportViewportRestore()) {
         auto const getViewport = reinterpret_cast<GetViewport>(
             resolveInstanceVtableFn(ci, a.ciGetViewportInfoSlot, a.ciGetViewportInfoVa, a)
         );
@@ -6250,8 +6273,13 @@ void AndroidGameRuntime::applyExportViewport(void* ci, uint32_t width, uint32_t 
         mExportRestoreWidth  = surfaceW > 0 ? surfaceW : restoreSize(saved.sizeX, 0);
         mExportRestoreHeight = surfaceH > 0 ? surfaceH : restoreSize(saved.sizeY, 0);
         if (mExportRestoreWidth < 1 || mExportRestoreHeight < 1) return;
-        mSavedExportViewport = saved;
-        mExportViewportSaved = true;
+        {
+            // Serialize publication with cancellation and shutdown, without locking across native calls.
+            std::lock_guard lock(mBgfxResizeMutex);
+            if (mStopping.load(std::memory_order_acquire) || !isExportRenderSizeActive()) return;
+            mSavedExportViewport = saved;
+            mExportViewportSaved.store(true, std::memory_order_release);
+        }
         ports::logInfo(
             "AndroidGameRuntime: saved viewport size=({}, {}) offset=({}, {}) depth=({}, {}) surface={}x{} "
             "target={}x{}",
@@ -6279,7 +6307,7 @@ void AndroidGameRuntime::applyExportViewport(void* ci, uint32_t width, uint32_t 
 }
 
 void AndroidGameRuntime::reapplyExportViewportOnGameThread(void* ci) {
-    if (!isExportRenderSizeActive() || !mExportViewportSaved || !isSanePtr(ci)) return;
+    if (!isExportRenderSizeActive() || !hasPendingExportViewportRestore() || !isSanePtr(ci)) return;
     uint32_t const targetW = mExportRenderWidth.load(std::memory_order_acquire);
     uint32_t const targetH = mExportRenderHeight.load(std::memory_order_acquire);
     if (!targetW || !targetH) return;
@@ -6315,6 +6343,10 @@ bool AndroidGameRuntime::isExportRenderSizeActive() const noexcept {
         && mExportRenderHeight.load(std::memory_order_acquire) > 0u;
 }
 
+bool AndroidGameRuntime::hasPendingExportViewportRestore() const noexcept {
+    return mExportViewportSaved.load(std::memory_order_acquire);
+}
+
 void AndroidGameRuntime::bgfxGlSubmitDetour(void* self, void* renderFrame, void* clearQuad, void* textBlitter) {
     AndroidGameRuntime::instance().onBgfxGlSubmit(self, renderFrame, clearQuad, textBlitter);
 }
@@ -6330,7 +6362,7 @@ void AndroidGameRuntime::onBgfxGlSubmit(void* self, void* renderFrame, void* cle
     uint32_t const targetW = mExportRenderWidth.load(std::memory_order_acquire);
     uint32_t const targetH = mExportRenderHeight.load(std::memory_order_acquire);
     if (targetW == 0 || targetH == 0) {
-        if (mExportRenderRestorePending.exchange(false, std::memory_order_acq_rel)) {
+        if (mExportFboReleasePending.exchange(false, std::memory_order_acq_rel)) {
             AndroidEglOverlay::instance().releaseExportOffscreenFbo();
         }
         orig(self, renderFrame, clearQuad, textBlitter);
@@ -6351,9 +6383,9 @@ void AndroidGameRuntime::onBgfxGlSubmit(void* self, void* renderFrame, void* cle
         return;
     }
 
-    auto&          overlay = AndroidEglOverlay::instance();
-    uint32_t const fbo     = overlay.acquireExportOffscreenFbo(static_cast<int>(targetW), static_cast<int>(targetH));
-    if (!fbo) {
+    auto& overlay    = AndroidEglOverlay::instance();
+    auto  exportPass = overlay.beginExportOffscreenPass(static_cast<int>(targetW), static_cast<int>(targetH));
+    if (!exportPass) {
         if (!mExportFboWarned.exchange(true, std::memory_order_relaxed)) {
             ports::logWarn("AndroidGameRuntime: offscreen target unavailable for {}x{}", targetW, targetH);
         }
@@ -6361,6 +6393,7 @@ void AndroidGameRuntime::onBgfxGlSubmit(void* self, void* renderFrame, void* cle
         return;
     }
 
+    uint32_t const fbo        = exportPass.fbo();
     int32_t const  resBase    = a.bgfxRenderFrameResolutionOff;
     int32_t const  widthOff   = resBase + a.bgfxRenderFrameWidthOff;
     int32_t const  heightOff  = resBase + a.bgfxRenderFrameHeightOff;
@@ -6395,7 +6428,7 @@ void AndroidGameRuntime::onBgfxGlSubmit(void* self, void* renderFrame, void* cle
     writeField(renderFrame, flagsOff, savedFlags);
     writeField(self, a.bgfxGlBackBufferFboOff, savedBack);
     writeField(self, a.bgfxGlMsaaBackBufferFboOff, savedMsaa);
-    overlay.presentExportOffscreenFboToDefault();
+    exportPass.presentToDefault();
 }
 
 bool AndroidGameRuntime::hasSeekFreezeHooks() const noexcept {
@@ -7690,7 +7723,8 @@ uintptr_t AndroidGameRuntime::levelChunkDeserializeBorderBlocksFn() const noexce
 }
 
 bool AndroidGameRuntime::hasResourcePackRepoHooks() const noexcept {
-    return !mStopping.load(std::memory_order_acquire) && mDetourAnchors.hasResourcePackRepoHooks();
+    return !mStopping.load(std::memory_order_acquire) && mDetourAnchors.hasResourcePackRepoHooks()
+        && canVerifyReplayPacks(mDetourAnchors);
 }
 
 bool AndroidGameRuntime::areResourcePacksReady() const noexcept {
@@ -7715,7 +7749,8 @@ void* AndroidGameRuntime::getResourcePackRepositoryOnGameThread() const noexcept
         return resolveRprVtableFn(rpr, a.rprRefreshPacksSlot, a.rprRefreshPacksVa, a)
             && resolveRprVtableFn(rpr, a.rprAddWorldPackSourceSlot, a.rprAddWorldPackSourceVa, a)
             && resolveRprVtableFn(rpr, a.rprAddWorldResourcePacksSlot, a.rprAddWorldResourcePacksVa, a)
-            && resolveRprVtableFn(rpr, a.rprRemovePacksLoadedFromWorldSlot, a.rprRemovePacksLoadedFromWorldVa, a);
+            && resolveRprVtableFn(rpr, a.rprRemovePacksLoadedFromWorldSlot, a.rprRemovePacksLoadedFromWorldVa, a)
+            && resolveRprVtableFn(rpr, a.rprIsResourcePackLoadedSlot, a.rprIsResourcePackLoadedVa, a);
     };
     if (isCodePtrInImage(a.ciGetResourcePackRepoVa, a)) {
         void* const rpr = reinterpret_cast<CiPtrFn>(stripTag(a.ciGetResourcePackRepoVa))(ci);
@@ -7897,7 +7932,7 @@ bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& r
 
     // Serialize the entire replacement, but never block the game thread behind a pending game task.
     std::unique_lock lock(mResourcePackMutex, std::try_to_lock);
-    if (!lock || !unmountReplayResourcePacksLocked()) return false;
+    if (!lock || !areResourcePacksReady() || !unmountReplayResourcePacksLocked()) return false;
 
     std::optional<core::io::packs::PreparedPackMount> mounted;
     std::vector<ReplayPackIdentity>                   expected;
@@ -7963,7 +7998,6 @@ bool AndroidGameRuntime::unmountReplayResourcePacks() {
 
 bool AndroidGameRuntime::unmountReplayResourcePacksLocked() {
     if (mActivePackMountDir.empty()) return true;
-    if (mStopping.load(std::memory_order_acquire)) return false;
 
     auto const worldPath = core::util::pathToUtf8(mActivePackMountDir);
     if (!runOnGameThreadSync([this, worldPath]() { return removePacksLoadedFromWorldOnGameThread(worldPath); })) {

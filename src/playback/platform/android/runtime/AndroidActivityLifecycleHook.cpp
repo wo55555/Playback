@@ -11,21 +11,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
-#include <thread>
 #include <utility>
 #endif
 
 namespace playback::platform::android {
-
-AndroidActivityLifecycleHook::~AndroidActivityLifecycleHook() {
-    if (!uninstall()) {
-        // A surviving JNI detour can still acquire this installation after the wrapper dies.
-        (void)new std::shared_ptr<State>(mState);
-    }
-}
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
 namespace {
@@ -145,8 +138,12 @@ Methods discoverMethods() {
     return search.methods;
 }
 
-std::mutex            gDispatchMutex;
-std::atomic<unsigned> gActiveDepth{0};
+std::mutex              gDispatchMutex;
+std::condition_variable gDispatchChanged;
+std::atomic<unsigned>   gActiveDetourCalls{0};
+unsigned                gActiveTrampolineCalls{};
+bool                    gUnhooking{};
+thread_local int        gLifecycleDepth{};
 
 } // namespace
 
@@ -175,49 +172,66 @@ struct AndroidActivityLifecycleHook::State {
                 return false;
             }
             detour = nullptr;
+            __atomic_store_n(&original, nullptr, __ATOMIC_RELEASE);
             return true;
         }
     } pause, resume;
 
     static inline std::weak_ptr<State> active;
     bool                               stopping{false};
+    bool                               draining{false};
 
     static void dispatch(bool pausing, JNIEnv* env, jobject thiz, jlong handle) {
         // Include detours already waiting on the dispatch lock in the drain.
         struct Guard {
-            Guard() { gActiveDepth.fetch_add(1, std::memory_order_acq_rel); }
-            ~Guard() { gActiveDepth.fetch_sub(1, std::memory_order_release); }
+            bool usedTrampoline{};
+            Guard() { ++gActiveDetourCalls; }
+            ~Guard() {
+                --gLifecycleDepth;
+                std::lock_guard lock(gDispatchMutex);
+                bool const      lastLease = usedTrampoline && --gActiveTrampolineCalls == 0;
+                if (--gActiveDetourCalls == 0 || lastLease) {
+                    gDispatchChanged.notify_all();
+                }
+            }
         } guard;
         std::unique_lock lock(gDispatchMutex);
-        auto             state = active.lock();
+        // A nested call must be able to complete its parent's trampoline lease.
+        gDispatchChanged.wait(lock, [] { return !gUnhooking || gLifecycleDepth > 0; });
+        auto state = active.lock();
         if (!state) {
+            lock.unlock();
+            ++gLifecycleDepth;
             return;
         }
-        auto& endpoint = pausing ? state->pause : state->resume;
-        auto  notify   = [&] {
-            if (state->stopping || !endpoint.callback) {
-                return;
-            }
-            auto callback = endpoint.callback;
-            lock.unlock();
+        auto& endpoint       = pausing ? state->pause : state->resume;
+        guard.usedTrampoline = endpoint.detour != nullptr;
+        if (guard.usedTrampoline) {
+            ++gActiveTrampolineCalls;
+        }
+        auto* original = guard.usedTrampoline ? __atomic_load_n(&endpoint.original, __ATOMIC_ACQUIRE) : endpoint.target;
+        lock.unlock();
+        ++gLifecycleDepth;
+        auto notify = [&] {
             try {
+                std::unique_lock callbackLock(gDispatchMutex);
+                if (!guard.usedTrampoline || state->stopping || !endpoint.callback) {
+                    return;
+                }
+                auto callback = endpoint.callback;
+                callbackLock.unlock();
                 callback();
             } catch (...) {
                 // A mod callback must never interrupt the Java activity lifecycle.
             }
-            lock.lock();
         };
         if (pausing) {
             notify();
         }
-        // Calling the target while its detour is still attached would recurse on failed unhook.
-        auto* original = endpoint.detour ? __atomic_load_n(&endpoint.original, __ATOMIC_ACQUIRE) : endpoint.target;
-        lock.unlock();
         if (original) {
             reinterpret_cast<Native>(original)(env, thiz, handle);
         }
         if (!pausing) {
-            lock.lock();
             notify();
         }
     }
@@ -226,7 +240,19 @@ struct AndroidActivityLifecycleHook::State {
     static void onResumeDetour(JNIEnv* env, jobject thiz, jlong handle) { dispatch(false, env, thiz, handle); }
 };
 
+AndroidActivityLifecycleHook::~AndroidActivityLifecycleHook() {
+    if (!uninstall() && mState) {
+        // Even destruction inside a callback must prevent future admission before pinning.
+        std::lock_guard lock(gDispatchMutex);
+        mState->stopping = true;
+        (void)new std::shared_ptr<State>(std::move(mState));
+    }
+}
+
 bool AndroidActivityLifecycleHook::install(std::function<void()> onPause, std::function<void()> onResume) {
+    if (gLifecycleDepth > 0) {
+        return false;
+    }
     auto const methods = discoverMethods();
     if (!methods.pause || !methods.resume) {
         return false;
@@ -248,27 +274,35 @@ bool AndroidActivityLifecycleHook::install(std::function<void()> onPause, std::f
 }
 
 bool AndroidActivityLifecycleHook::uninstall() {
+    if (gLifecycleDepth > 0) {
+        return false;
+    }
     std::unique_lock lock(gDispatchMutex);
     if (!mState) {
         return true;
     }
+    if (mState->draining) {
+        return false;
+    }
     auto state      = mState;
+    state->draining = true;
     state->stopping = true;
     // Release callback captures outside the dispatch lock.
     auto       pauseCallback  = std::move(state->pause.callback);
     auto       resumeCallback = std::move(state->resume.callback);
-    bool const pauseRemoved   = state->pause.detach();
-    bool const resumeRemoved  = state->resume.detach();
-    lock.unlock();
-
     using namespace std::chrono_literals;
     auto const deadline = std::chrono::steady_clock::now() + 1000ms;
-    while (gActiveDepth.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(1ms);
-    }
-    lock.lock();
-    auto const active = gActiveDepth.load(std::memory_order_acquire);
-    if (!pauseRemoved || !resumeRemoved || active != 0) {
+    // PreLoader frees the last trampoline inside unhook, before it returns.
+    gUnhooking               = true;
+    bool const idle          = gDispatchChanged.wait_until(lock, deadline, [] { return gActiveTrampolineCalls == 0; });
+    bool const pauseRemoved  = idle && state->pause.detach();
+    bool const resumeRemoved = idle && state->resume.detach();
+    gUnhooking               = false;
+    gDispatchChanged.notify_all();
+    if (!pauseRemoved || !resumeRemoved
+        || !gDispatchChanged.wait_until(lock, deadline, [] { return gActiveDetourCalls.load() == 0; })) {
+        state->draining   = false;
+        auto const active = gActiveDetourCalls.load();
         lock.unlock();
         ports::logError(
             "AndroidActivityLifecycleHook: retaining state (pauseRemoved={}, resumeRemoved={}, active={})",
@@ -291,11 +325,18 @@ bool AndroidActivityLifecycleHook::isInstalled() const noexcept {
     return mState && !mState->stopping;
 }
 
+bool AndroidActivityLifecycleHook::hasRetainedState() const noexcept {
+    std::lock_guard lock(gDispatchMutex);
+    return mState != nullptr;
+}
+
 #else
 
+AndroidActivityLifecycleHook::~AndroidActivityLifecycleHook() = default;
 bool AndroidActivityLifecycleHook::install(std::function<void()>, std::function<void()>) { return false; }
 bool AndroidActivityLifecycleHook::uninstall() { return true; }
 bool AndroidActivityLifecycleHook::isInstalled() const noexcept { return false; }
+bool AndroidActivityLifecycleHook::hasRetainedState() const noexcept { return false; }
 
 #endif
 

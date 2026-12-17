@@ -21,9 +21,9 @@
 #include <cfloat>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <initializer_list>
 #include <string_view>
-#include <thread>
 #include <utility>
 
 namespace playback::platform::android {
@@ -231,11 +231,7 @@ bool gameActivityMotionEventFromJavaDetour(
 }
 #endif
 
-struct DetourDepthGuard {
-    std::atomic<int>& depth;
-    explicit DetourDepthGuard(std::atomic<int>& d) noexcept : depth(d) { depth.fetch_add(1); }
-    ~DetourDepthGuard() { depth.fetch_sub(1, std::memory_order_acq_rel); }
-};
+thread_local int gInputDepth{};
 
 #if defined(PLAYBACK_ANDROID_PRELOADER)
 std::atomic<bool> gReplayUiActive{false};
@@ -246,10 +242,48 @@ std::atomic<bool> gThirdPersonOrbitMode{false};
 } // namespace
 
 struct AndroidInputBridge::HookOwner {
+    std::mutex              dispatchMutex;
+    std::condition_variable dispatchChanged;
+    std::atomic<unsigned>   activeDetourCalls{0};
+    unsigned                activeTrampolineCalls{};
+    bool                    unhooking{};
+    bool                    hooked{};
+    void*                   motionEventTarget{};
+    void*                   original{};
+
+    struct Dispatch {
+        HookOwner& owner;
+        bool       usedTrampoline{};
+        void*      fn{};
+
+        explicit Dispatch(HookOwner& hooks, bool motion = false) : owner(hooks) {
+            ++owner.activeDetourCalls;
+            if (motion) {
+                std::unique_lock lock(owner.dispatchMutex);
+                // Re-entry must not block an outer call that owns a trampoline lease.
+                owner.dispatchChanged.wait(lock, [&] { return !owner.unhooking || gInputDepth > 0; });
+                usedTrampoline = owner.hooked;
+                if (usedTrampoline) {
+                    ++owner.activeTrampolineCalls;
+                    fn = loadOrigPtr(owner.original);
+                } else {
+                    fn = owner.motionEventTarget;
+                }
+            }
+            ++gInputDepth;
+        }
+
+        ~Dispatch() {
+            --gInputDepth;
+            std::lock_guard lock(owner.dispatchMutex);
+            bool const      lastLease = usedTrampoline && --owner.activeTrampolineCalls == 0;
+            if (--owner.activeDetourCalls == 0 || lastLease) {
+                owner.dispatchChanged.notify_all();
+            }
+        }
+    };
+
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-    std::mutex             dispatchMutex;
-    void*                  motionEventTarget{};
-    void*                  restoredTarget{};
     std::mutex             jniMutex;
     std::atomic<bool>      jniReady{false};
     std::atomic<bool>      jniFailed{false};
@@ -275,6 +309,9 @@ AndroidInputBridge& AndroidInputBridge::instance() {
 }
 
 void AndroidInputBridge::install() {
+    if (gInputDepth > 0) {
+        return;
+    }
     std::lock_guard lock(mInstallMutex);
     if (mUninstallPending) {
         ports::logError("AndroidInputBridge: refusing install while shutdown is pending");
@@ -295,24 +332,32 @@ void AndroidInputBridge::install() {
         });
     }
 
-    if (mHookOwner && !mHookOwner->motionEventTarget) {
+    if (!mHookOwner->hooked) {
         if (void* sym = resolveSymbol("GameActivityMotionEvent_fromJava", {"libminecraftpe.so"})) {
-            clearOrigPtr(mOrigMotionEventFromJava);
+            std::unique_lock dispatchLock(mHookOwner->dispatchMutex);
+            clearOrigPtr(mHookOwner->original);
             auto const result = pl::memory::hook(
                 sym,
                 reinterpret_cast<pl::memory::FuncPtr>(&gameActivityMotionEventFromJavaDetour),
-                &mOrigMotionEventFromJava,
+                &mHookOwner->original,
                 pl::memory::HookPriority::Normal
             );
             if (result == 0) {
                 mHookOwner->motionEventTarget = sym;
-                if (!loadOrigPtr(mOrigMotionEventFromJava)) {
+                mHookOwner->hooked            = true;
+                if (!loadOrigPtr(mHookOwner->original)) {
+                    mUninstallPending = true;
+                    mInstalled.store(false);
+                    dispatchLock.unlock();
                     ports::logError("AndroidInputBridge: motion hook installed without an original");
                     (void)uninstallLocked();
                     return;
                 }
+                dispatchLock.unlock();
                 ports::logInfo("AndroidInputBridge: hooked GameActivityMotionEvent_fromJava at {}", sym);
             } else {
+                clearOrigPtr(mHookOwner->original);
+                dispatchLock.unlock();
                 ports::logWarn("AndroidInputBridge: failed to hook GameActivityMotionEvent_fromJava");
             }
         } else {
@@ -325,6 +370,9 @@ void AndroidInputBridge::install() {
 }
 
 bool AndroidInputBridge::uninstall() {
+    if (gInputDepth > 0) {
+        return false;
+    }
     std::lock_guard lock(mInstallMutex);
     return uninstallLocked();
 }
@@ -334,32 +382,35 @@ bool AndroidInputBridge::uninstallLocked() {
     mInstalled.store(false);
     mOverlayConsumeAll.store(false, std::memory_order_release);
 
-    bool removed = true;
+    auto&            hooks    = *mHookOwner;
+    auto const       deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    std::unique_lock dispatchLock(hooks.dispatchMutex);
+    hooks.unhooking = true;
+    // PreLoader can retire the trampoline synchronously in unhook.
+    bool const idle =
+        hooks.dispatchChanged.wait_until(dispatchLock, deadline, [&] { return hooks.activeTrampolineCalls == 0; });
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-    if (mHookOwner && mHookOwner->motionEventTarget) {
-        std::lock_guard lock(mHookOwner->dispatchMutex);
-        removed = pl::memory::unhook(
-            mHookOwner->motionEventTarget,
-            reinterpret_cast<pl::memory::FuncPtr>(&gameActivityMotionEventFromJavaDetour)
-        );
-        if (removed) {
-            mHookOwner->restoredTarget    = mHookOwner->motionEventTarget;
-            mHookOwner->motionEventTarget = nullptr;
+    if (idle && hooks.hooked) {
+        if (pl::memory::unhook(
+                hooks.motionEventTarget,
+                reinterpret_cast<pl::memory::FuncPtr>(&gameActivityMotionEventFromJavaDetour)
+            )) {
+            hooks.hooked = false;
+            clearOrigPtr(hooks.original);
         }
     }
 #endif
-    bool const drained = waitForActiveDetours(2000);
-    if (!removed || !drained) {
-        ports::logError("AndroidInputBridge: retaining passthrough state (removed={}, drained={})", removed, drained);
+    hooks.unhooking = false;
+    hooks.dispatchChanged.notify_all();
+    if (!idle || hooks.hooked || !hooks.dispatchChanged.wait_until(dispatchLock, deadline, [&] {
+            return hooks.activeDetourCalls.load() == 0;
+        })) {
+        dispatchLock.unlock();
+        ports::logError("AndroidInputBridge: retaining passthrough state (idle={}, hooked={})", idle, hooks.hooked);
         return false;
     }
-#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-    {
-        std::lock_guard lock(mHookOwner->dispatchMutex);
-        clearOrigPtr(mOrigMotionEventFromJava);
-        mHookOwner->restoredTarget = nullptr;
-    }
-#endif
+    hooks.motionEventTarget = nullptr;
+    dispatchLock.unlock();
 
     {
         std::lock_guard lock(mPointerMutex);
@@ -383,18 +434,11 @@ bool AndroidInputBridge::uninstallLocked() {
     return true;
 }
 
-bool AndroidInputBridge::waitForActiveDetours(int timeoutMs) const noexcept {
-    auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-    while (mActiveDetourDepth.load() > 0) {
-        if (std::chrono::steady_clock::now() >= deadline) {
-            return false;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return true;
-}
-
 bool AndroidInputBridge::isInstalled() const noexcept { return mInstalled.load(std::memory_order_acquire); }
+
+bool AndroidInputBridge::hasRetainedState() const noexcept {
+    return isInstalled() || mUninstallPending.load(std::memory_order_acquire);
+}
 
 void AndroidInputBridge::setOverlayHitRects(std::span<core::ui::RectF const> rects, bool consumeAll) {
     {
@@ -683,17 +727,11 @@ bool AndroidInputBridge::onGameActivityMotionEventFromJava(
     int32_t historySize
 ) {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-    DetourDepthGuard depthGuard(mActiveDetourDepth);
-    if (mInstalled.load() && env != nullptr && motionEvent != nullptr) {
+    HookOwner::Dispatch dispatch(*mHookOwner, true);
+    if (dispatch.usedTrampoline && mInstalled.load() && env != nullptr && motionEvent != nullptr) {
         inspectJavaMouseMotionEvent(env, motionEvent);
     }
-    // JNI inspection can outlast unhook. Only use the target after confirmed removal.
-    std::unique_lock lock(mHookOwner->dispatchMutex);
-    auto*            restored = mHookOwner->restoredTarget;
-    auto             orig     = reinterpret_cast<GameActivityMotionEventFromJavaFn>(
-        restored ? restored : loadOrigPtr(mOrigMotionEventFromJava)
-    );
-    lock.unlock();
+    auto orig = reinterpret_cast<GameActivityMotionEventFromJavaFn>(dispatch.fn);
     return orig
              ? orig(static_cast<JNIEnv*>(env), static_cast<jobject>(motionEvent), outEvent, pointerCount, historySize)
              : false;
@@ -708,7 +746,7 @@ bool AndroidInputBridge::onGameActivityMotionEventFromJava(
 }
 
 bool AndroidInputBridge::handleTouchFromUiThread(int action, int pointerId, float x, float y) {
-    DetourDepthGuard depthGuard(mActiveDetourDepth);
+    HookOwner::Dispatch dispatch(*mHookOwner);
     if (!mInstalled.load()) {
         return false;
     }
@@ -756,7 +794,7 @@ bool AndroidInputBridge::handleTouchFromUiThread(int action, int pointerId, floa
 }
 
 bool AndroidInputBridge::handleKeyFromUiThread(int keyCode, uint32_t unicodeChar, bool down) {
-    DetourDepthGuard depthGuard(mActiveDetourDepth);
+    HookOwner::Dispatch dispatch(*mHookOwner);
     if (!mInstalled.load()) {
         return false;
     }
@@ -785,7 +823,7 @@ bool AndroidInputBridge::handleKeyFromUiThread(int keyCode, uint32_t unicodeChar
 }
 
 bool AndroidInputBridge::handleMouseFromUiThread(int button, bool down) {
-    DetourDepthGuard depthGuard(mActiveDetourDepth);
+    HookOwner::Dispatch dispatch(*mHookOwner);
     if (!mInstalled.load()) {
         return false;
     }

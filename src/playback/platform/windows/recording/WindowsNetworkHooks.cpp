@@ -35,11 +35,13 @@
 #include "mc/world/level/block/registry/BlockTypeRegistry.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace playback::platform::windows::recording {
@@ -49,6 +51,16 @@ namespace {
 
 std::atomic<bool> gNetworkHooksInstalled{false};
 std::atomic_bool  gDispatcherPatchFailed{false};
+std::atomic_bool  gDispatcherCallbacksEnabled{false};
+std::atomic_uint  gActiveDispatcherCalls{0};
+
+struct ActiveDispatcherCall {
+    ActiveDispatcherCall() noexcept { gActiveDispatcherCalls.fetch_add(1); }
+    ~ActiveDispatcherCall() { gActiveDispatcherCalls.fetch_sub(1); }
+
+    ActiveDispatcherCall(ActiveDispatcherCall const&)            = delete;
+    ActiveDispatcherCall& operator=(ActiveDispatcherCall const&) = delete;
+};
 
 [[nodiscard]] bool packetPatchesHealthy() noexcept {
     return !gDispatcherPatchFailed.load() && game::compat::packetReadPatchesHealthy();
@@ -201,8 +213,13 @@ void dispatchPacket(
     NetEventCallback&               callback,
     std::shared_ptr<Packet>&        packet
 ) {
+    ActiveDispatcherCall   activeCall;
     PacketDispatchFn const original = packetDispatchers().findOriginal(dispatcherVtable(dispatcher));
     if (!original) return;
+    if (!gDispatcherCallbacksEnabled.load()) {
+        original(dispatcher, source, callback, packet);
+        return;
+    }
     std::string payload;
     if (packet && gReadPacket.packet == packet.get()) payload = std::move(gReadPacket.bytes);
     gReadPacket.packet = nullptr;
@@ -237,6 +254,10 @@ void dispatchPacket(
             packet->getId() == MinecraftPacketIds::ItemRegistryPacket && replayBridge->hasRecordedItemRegistry();
         context.filterMovementPackets       = game::compat::shouldFilterMovePacketsInDispatcher();
         context.dropLocalServerWorldPackets = false;
+        if (!gDispatcherCallbacksEnabled.load()) {
+            original(dispatcher, source, callback, packet);
+            return;
+        }
         switch (core::protocol::decideReplayPacketIsolation(context, static_cast<uint16_t>(packet->getId()))) {
         case core::protocol::ReplayPacketIsolation::Drop:
             return;
@@ -247,14 +268,15 @@ void dispatchPacket(
             if (auto recorded = replayBridge->takeRecordedItemRegistry()) {
                 std::shared_ptr<Packet> swapped = std::const_pointer_cast<ItemRegistryPacket>(recorded);
                 original(dispatcher, source, callback, swapped);
-                replayBridge->logRecordedItemRegistryApplied(*recorded);
+                if (gDispatcherCallbacksEnabled.load()) replayBridge->logRecordedItemRegistryApplied(*recorded);
                 return;
             }
             break;
         case core::protocol::ReplayPacketIsolation::Forward:
             break;
         }
-        if (packet->getId() == MinecraftPacketIds::ChunkRadiusUpdated && !injected) {
+        if (packet->getId() == MinecraftPacketIds::ChunkRadiusUpdated && !injected
+            && gDispatcherCallbacksEnabled.load()) {
             replayBridge->allowServerSubTicks(2);
         }
         original(dispatcher, source, callback, packet);
@@ -265,16 +287,18 @@ void dispatchPacket(
     if (received->getId() != MinecraftPacketIds::LeviLaminaRuntimePacket
         || (!playback::packet::isLeviLaminaRegisterPacket(payload)
             && !playback::packet::isIgnoredCustomPacket(payload))) {
-        WindowsNativeCaptureEvents::instance().onReceivedPacket(*received, payload);
+        if (gDispatcherCallbacksEnabled.load()) {
+            WindowsNativeCaptureEvents::instance().onReceivedPacket(*received, payload);
+        }
     }
     original(dispatcher, source, callback, packet);
-    WindowsNativeCaptureEvents::instance().onHandledPacket(*received);
+    if (gDispatcherCallbacksEnabled.load()) WindowsNativeCaptureEvents::instance().onHandledPacket(*received);
 }
 
 // Mods load before the game can create packets, so each dispatcher is wrapped when its first packet is read/created,
 // which precedes that packet's dispatch on the same thread.
 void wrapDispatcher(IPacketHandlerDispatcher const* dispatcher) {
-    if (!dispatcher || gDispatcherPatchFailed.load()) return;
+    if (!dispatcher || !gDispatcherCallbacksEnabled.load() || gDispatcherPatchFailed.load()) return;
     auto const slotIndex = packetDispatchSlot();
     if (slotIndex && packetDispatchers().wrap(dispatcherVtable(dispatcher), *slotIndex, &dispatchPacket)) return;
     if (!gDispatcherPatchFailed.exchange(true)) {
@@ -283,12 +307,28 @@ void wrapDispatcher(IPacketHandlerDispatcher const* dispatcher) {
 }
 
 [[nodiscard]] bool unwrapDispatchers() {
-    if (packetDispatchers().empty()) return true;
-    auto const slotIndex = packetDispatchSlot();
-    return slotIndex && packetDispatchers().unwrapAll(*slotIndex, &dispatchPacket);
+    // Packet-read hooks have stopped publishing new wraps. Keep originals available even on a failed restore.
+    bool restored = true;
+    if (!packetDispatchers().empty()) {
+        auto const slotIndex = packetDispatchSlot();
+        restored             = slotIndex && packetDispatchers().unwrapAll(*slotIndex, &dispatchPacket);
+        if (!restored) ports::logError("Unable to restore all packet dispatcher vtable slots");
+    }
+
+    // The patcher's lock is released. A retry can have no wrapped slots but still have calls inside original().
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (gActiveDispatcherCalls.load() != 0) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            ports::logError("Timed out waiting for active packet dispatcher calls to drain");
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return restored;
 }
 
 void onCapturedPacketRead(Packet const* packet, char const* data, size_t size, bool ok) {
+    if (!gDispatcherCallbacksEnabled.load()) return;
     if (ok) {
         gReadPacket.packet = packet;
         gReadPacket.bytes.assign(data, size);
@@ -320,6 +360,7 @@ bool hookNetwork(bool enable) {
             && !state.clientView;
     };
     auto installPacketRead = [&] {
+        gDispatcherCallbacksEnabled.store(true);
         if (!state.packetRead) state.packetRead = game::compat::hookPacketReadCapture(true, kPacketReadCallbacks);
         return state.packetRead;
     };
@@ -337,16 +378,14 @@ bool hookNetwork(bool enable) {
         return state.clientView && packetPatchesHealthy();
     };
     auto removeAll = [&] {
+        gDispatcherCallbacksEnabled.store(false);
         state.clientView  = !detail::hookClientView(false);
         state.clientWorld = !detail::hookClientWorld(false);
         detail::removeHookFlag<PlaybackRenderFinalizerHook>(state.renderFinalizer);
         // An eager failure can leave a source hook or reader slots even if enable returned false.
         state.packetRead              = !game::compat::hookPacketReadCapture(false, kPacketReadCallbacks);
         bool const dispatchersRemoved = !state.packetRead && unwrapDispatchers();
-        if (!state.packetRead) {
-            gDispatcherPatchFailed.store(!dispatchersRemoved);
-            if (!dispatchersRemoved) ports::logError("Unable to restore all packet dispatcher vtable slots");
-        }
+        if (!state.packetRead) gDispatcherPatchFailed.store(!dispatchersRemoved);
         detail::removeHookFlag<PlaybackStartGameHook>(state.startGame);
         detail::removeHookFlag<PlaybackResourcePackStackHook>(state.resourcePackStack);
         detail::removeHookFlag<PlaybackResourcePacksInfoHook>(state.resourcePacksInfo);

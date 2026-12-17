@@ -310,6 +310,7 @@ public:
     [[nodiscard]] bool configureExportRenderSize(uint32_t width, uint32_t height);
     void               restoreExportRenderSize();
     [[nodiscard]] bool isExportRenderSizeActive() const noexcept;
+    [[nodiscard]] bool hasPendingExportViewportRestore() const noexcept;
 
     void                   clearReplayParticlesOnGameThread() noexcept;
     void                   requestClearReplayParticles();
@@ -829,13 +830,14 @@ private:
     AndroidViewportInfo mSavedExportViewport{};
     int                 mExportRestoreWidth{0};
     int                 mExportRestoreHeight{0};
-    bool                mExportViewportSaved{false};
+    std::atomic<bool>   mExportViewportSaved{false};
 
     std::mutex            mBgfxResizeMutex;
     std::atomic<bool>     mBgfxResizeHooked{false};
     std::atomic<bool>     mBgfxGlContextResizeHooked{false};
     std::atomic<bool>     mSuppressGlContextResize{false};
     std::atomic<bool>     mExportRenderRestorePending{false};
+    std::atomic<bool>     mExportFboReleasePending{false};
     std::atomic<uint32_t> mExportRestoreSuppressFrames{0};
     std::atomic<uint32_t> mLastExportSubmitFrameW{0};
     std::atomic<uint32_t> mLastExportSubmitFrameH{0};

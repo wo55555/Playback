@@ -60,6 +60,7 @@ public:
     [[nodiscard]] bool uninstallHook();
 
     [[nodiscard]] bool     isHooked() const noexcept;
+    [[nodiscard]] bool     hasRetainedState() const noexcept;
     [[nodiscard]] bool     isEglReady() const noexcept;
     [[nodiscard]] uint64_t frameCount() const noexcept;
     [[nodiscard]] int      surfaceWidth() const noexcept;
@@ -75,11 +76,32 @@ public:
     // Swap-detour only: the EGL context must already be current. Reads the default framebuffer before overlay UI.
     bool readFramebufferForExport(uint32_t& w, uint32_t& h, std::vector<uint8_t>& rgba);
 
-    // Render-thread helpers for offscreen export rendering.
-    [[nodiscard]] uint32_t acquireExportOffscreenFbo(int width, int height);
-    void                   presentExportOffscreenFboToDefault();
-    void                   releaseExportOffscreenFbo();
-    [[nodiscard]] int      maxRenderTargetSize() const noexcept;
+    // Keep the backend claimed on the render thread through submission and presentation.
+    class ExportOffscreenPass {
+    public:
+        ExportOffscreenPass() noexcept                             = default;
+        ExportOffscreenPass(ExportOffscreenPass const&)            = delete;
+        ExportOffscreenPass& operator=(ExportOffscreenPass const&) = delete;
+        ExportOffscreenPass(ExportOffscreenPass&& other) noexcept;
+        ExportOffscreenPass& operator=(ExportOffscreenPass&& other) noexcept;
+        ~ExportOffscreenPass();
+
+        [[nodiscard]] explicit operator bool() const noexcept { return mOverlay != nullptr && mFbo != 0; }
+        [[nodiscard]] uint32_t fbo() const noexcept { return mFbo; }
+        void                   presentToDefault();
+
+    private:
+        friend class AndroidEglOverlay;
+        ExportOffscreenPass(AndroidEglOverlay* overlay, uint32_t fbo) noexcept : mOverlay(overlay), mFbo(fbo) {}
+        void reset() noexcept;
+
+        AndroidEglOverlay* mOverlay{};
+        uint32_t           mFbo{};
+    };
+
+    [[nodiscard]] ExportOffscreenPass beginExportOffscreenPass(int width, int height);
+    void                              releaseExportOffscreenFbo();
+    [[nodiscard]] int                 maxRenderTargetSize() const noexcept;
 
     void onActivityPause();
     void onActivityResume();
@@ -118,6 +140,8 @@ private:
     void                updateSoftKeyboard(bool wantText, bool autoShow, int height, uint64_t generation);
     void                captureFrozenGameFrame(int width, int height);
     void                clearFrozenGameFrame(bool deleteGlObject);
+    [[nodiscard]] uint32_t acquireExportOffscreenFbo(int width, int height);
+    void                   presentExportOffscreenFboToDefault();
     void                clearExportOffscreenFbo(bool deleteGlObjects);
     [[nodiscard]] float resolveDisplayDensity(int width, int height) noexcept;
     void                refreshAndroidWindowMetrics(int width, int height) noexcept;
@@ -147,12 +171,13 @@ private:
     std::mutex                      mLifecycleMutex;
     mutable std::mutex              mSwapMutex;
     mutable std::condition_variable mSwapCv;
-    int                             mActiveDetourDepth{0};
+    std::atomic<int>                mActiveDetourDepth{0};
+    int                             mTrampolineLeases{0};
+    void*                           mSwapTarget{nullptr};
+    bool                            mSwapAttached{false};
+    bool                            mDrainPending{false};
     bool                            mBackendBusy{false};
     bool                            mTeardownPending{false};
-
-    struct HookOwner;
-    std::unique_ptr<HookOwner> mHookOwner;
 
     std::mutex            mCallbackMutex;
     FrameRenderCallback   mFrameRenderCallback;

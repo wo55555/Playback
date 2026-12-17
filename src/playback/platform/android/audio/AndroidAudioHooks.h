@@ -8,6 +8,8 @@ void setJavaVm(void* javaVm) noexcept;
 
 // A failed drain leaves the hooks in pass-through mode; the host must retain the module and retry.
 [[nodiscard]] bool tryUninstall();
+// Includes partial installs and detached hooks whose last calls have not drained yet.
+[[nodiscard]] bool hasRetainedState() noexcept;
 
 // Pin the FMOD entry points for a detour or a runtime operation, without holding a lock across native calls.
 class FmodCallScope {

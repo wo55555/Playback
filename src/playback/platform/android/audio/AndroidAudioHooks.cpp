@@ -16,6 +16,7 @@
 #include <jni.h>
 #include <memory>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 
 #if defined(PLAYBACK_ANDROID_PRELOADER)
@@ -38,8 +39,17 @@ std::atomic_flag              gChangingHooks = ATOMIC_FLAG_INIT;
 std::atomic<bool>             gGateUpdateFloat{};
 thread_local unsigned         gDriveDepth{};
 
+std::mutex              gHookMutex;
+std::condition_variable gHookCv;
+std::atomic<unsigned>   gActiveDetourCalls{};
+unsigned                gActiveTrampolineCalls{}; // guarded by gHookMutex, as are the slots and flags below
+bool                    gUnhooking{};
+bool                    gDrainPending{};
+thread_local int        tlsDetourDepth{};
+
 struct Hook {
     void* original{};
+    bool  hooked{};
 #if defined(PLAYBACK_ANDROID_PRELOADER)
     pl::memory::FuncPtr target{};
     pl::memory::FuncPtr detour{};
@@ -47,28 +57,84 @@ struct Hook {
     template <class Target, class Fn>
     bool attach(Target address, Fn replacement) {
         if (!address) return false;
-        auto entry = reinterpret_cast<pl::memory::FuncPtr>(address);
-        auto hook  = reinterpret_cast<pl::memory::FuncPtr>(replacement);
+        auto            entry = reinterpret_cast<pl::memory::FuncPtr>(address);
+        auto            hook  = reinterpret_cast<pl::memory::FuncPtr>(replacement);
+        std::lock_guard lock(gHookMutex);
         if (pl::memory::hook(entry, hook, &original, pl::memory::HookPriority::Normal) != 0) return false;
         target = entry;
         detour = hook;
+        hooked = true;
         return original != nullptr;
     }
+#else
+    void* target{};
 #endif
 
+    // Caller holds gHookMutex and has drained all trampoline leases.
     bool detach() {
+        if (!hooked) return true;
 #if defined(PLAYBACK_ANDROID_PRELOADER)
         // HookHandle::reset discards the result. Retain failed registrations for the next drain attempt.
-        if (target && !pl::memory::unhook(target, detour)) return false;
-        target = detour = nullptr;
+        if (!pl::memory::unhook(target, detour)) return false;
 #endif
+        hooked   = false;
+        original = nullptr; // The trampoline is gone. Keep target for already-entered detours.
         return true;
     }
 };
 
-Hook    gUpdate, gInit, gPlaySound, gUpdateFloat, gEnable, gSetOutputDevice, gStreamPause;
-void*   gLibrary{};
-int32_t gFmodSystemOff{-1};
+Hook        gUpdate, gInit, gPlaySound, gUpdateFloat, gEnable, gSetOutputDevice, gStreamPause;
+Hook* const gHooks[]{&gPlaySound, &gStreamPause, &gSetOutputDevice, &gEnable, &gUpdateFloat, &gInit, &gUpdate};
+void*       gLibrary{};
+int32_t     gFmodSystemOff{-1};
+
+template <class Fn>
+struct TrampolineLease {
+    Fn   fn{};
+    bool usedTrampoline{};
+
+    explicit TrampolineLease(Hook const& slot) {
+        ++gActiveDetourCalls; // Count entries even while they wait for an unhook decision.
+        {
+            std::unique_lock lock(gHookMutex);
+            // Nested calls must be able to complete the outer lease that teardown is waiting for.
+            if (!tlsDetourDepth) gHookCv.wait(lock, [] { return !gUnhooking; });
+            usedTrampoline = slot.hooked;
+            if (usedTrampoline) {
+                ++gActiveTrampolineCalls;
+                fn = reinterpret_cast<Fn>(slot.original);
+            } else {
+                fn = reinterpret_cast<Fn>(slot.target);
+            }
+        }
+        ++tlsDetourDepth;
+    }
+    TrampolineLease(TrampolineLease const&)            = delete;
+    TrampolineLease& operator=(TrampolineLease const&) = delete;
+    ~TrampolineLease() {
+        --tlsDetourDepth;
+        std::lock_guard lock(gHookMutex);
+        bool const      lastTrampoline = usedTrampoline && --gActiveTrampolineCalls == 0;
+        if (--gActiveDetourCalls == 0 || lastTrampoline) gHookCv.notify_all();
+    }
+
+    bool callbacksEnabled() const { return usedTrampoline && gCallbacksEnabled.load(); }
+};
+
+// Export may cache the returned pointer. Resolve and pin the actual original at invocation time.
+template <Hook& Slot, class Result, class... Args>
+Result callOriginal(Args... args) {
+    TrampolineLease<Result (*)(Args...)> lease(Slot);
+    if (lease.fn) return lease.fn(args...);
+    if constexpr (!std::is_void_v<Result>) return -1;
+}
+
+template <Hook& Slot, class Fn>
+Fn leasedOriginal() {
+    std::lock_guard lock(gHookMutex);
+    if (!Slot.hooked || !Slot.original) return nullptr;
+    return &callOriginal<Slot>;
+}
 
 // Survives uninstall(); the host may inject it before hooks are installed.
 std::atomic<void*> gJavaVm{};
@@ -212,26 +278,24 @@ void captureSystem(void* system, bool initialized = false) {
 }
 
 int updateDetour(void* system) {
-    FmodCallScope call;
-    if (!call) return fmod::FMOD_OK;
-    {
-        std::lock_guard lock(gSystemMutex);
-        if (gCallbacksEnabled.load()) captureSystem(system);
+    TrampolineLease<OrigUpdateFn> lease(gUpdate);
+    if (FmodCallScope call; call && lease.callbacksEnabled()) {
+        {
+            std::lock_guard lock(gSystemMutex);
+            if (gCallbacksEnabled.load()) captureSystem(system);
+        }
+        auto policy = std::atomic_load(&gPolicy);
+        if (gCallbacksEnabled.load() && policy && policy->shouldGateUpdate && policy->shouldGateUpdate())
+            return fmod::FMOD_OK;
     }
-    auto policy = std::atomic_load(&gPolicy);
-    if (gCallbacksEnabled.load() && policy && policy->shouldGateUpdate && policy->shouldGateUpdate())
-        return fmod::FMOD_OK;
-    auto const original = origUpdateFn();
-    return original ? original(system) : -1;
+    return lease.fn ? lease.fn(system) : -1;
 }
 
 int initDetour(void* system, int channels, unsigned flags, void* extra) {
-    FmodCallScope call;
-    if (!call) return -1;
-    auto const original = reinterpret_cast<decltype(&initDetour)>(gInit.original);
-    if (!original) return -1;
-    int const result = original(system, channels, flags, extra);
-    if (result == fmod::FMOD_OK) {
+    TrampolineLease<decltype(&initDetour)> lease(gInit);
+    if (!lease.fn) return -1;
+    int const result = lease.fn(system, channels, flags, extra);
+    if (FmodCallScope call; call && lease.callbacksEnabled() && result == fmod::FMOD_OK) {
         {
             std::lock_guard lock(gSystemMutex);
             if (!gCallbacksEnabled.load()) return result;
@@ -245,12 +309,11 @@ int initDetour(void* system, int channels, unsigned flags, void* extra) {
 
 template <class Flag>
 int playSoundDetour(void* system, void* sound, void* group, Flag paused, void** channel) {
+    TrampolineLease<decltype(&playSoundDetour<Flag>)> lease(gPlaySound);
+    if (!lease.fn) return -1;
+    int const     result = lease.fn(system, sound, group, paused, channel);
     FmodCallScope call;
-    if (!call) return -1;
-    auto const original = reinterpret_cast<decltype(&playSoundDetour<Flag>)>(gPlaySound.original);
-    if (!original) return -1;
-    int const result = original(system, sound, group, paused, channel);
-    if (gCallbacksEnabled.load() && result == fmod::FMOD_OK && channel && *channel && group
+    if (call && lease.callbacksEnabled() && result == fmod::FMOD_OK && channel && *channel && group
         && preview::shouldDropNewSounds()) {
         char name[128]{};
         if (gApi.groupGetName(group, name, sizeof(name)) == fmod::FMOD_OK && std::strncmp(name, "Sound", 5) == 0)
@@ -260,9 +323,8 @@ int playSoundDetour(void* system, void* sound, void* group, Flag paused, void** 
 }
 
 void updateFloatDetour(void* soundSystem, float dt) {
-    FmodCallScope call;
-    if (!call) return;
-    {
+    TrampolineLease<OrigUpdateFloatFn> lease(gUpdateFloat);
+    if (FmodCallScope call; call && lease.callbacksEnabled()) {
         std::lock_guard lock(gSystemMutex);
         if (gCallbacksEnabled.load()) {
             gSoundSystem = soundSystem;
@@ -272,36 +334,37 @@ void updateFloatDetour(void* soundSystem, float dt) {
                 auto const* field = static_cast<uint8_t const*>(soundSystem) + gFmodSystemOff;
                 captureSystem(*reinterpret_cast<void* const*>(field));
             }
+            if (gGateUpdateFloat.load() && !gDriveDepth) return;
         }
     }
-    if (gCallbacksEnabled.load() && gGateUpdateFloat.load() && !gDriveDepth) return;
-    if (auto original = origUpdateFloatFn()) original(soundSystem, dt);
+    if (lease.fn) lease.fn(soundSystem, dt);
 }
 
 void enableDetour(void* soundSystem, bool enable) {
-    FmodCallScope call;
-    if (!call) return;
-    auto policy = std::atomic_load(&gPolicy);
-    if (gCallbacksEnabled.load() && policy && policy->deferEnable && policy->deferEnable(enable)) return;
-    if (auto original = origEnableFn()) original(soundSystem, enable);
+    TrampolineLease<OrigEnableFn> lease(gEnable);
+    if (FmodCallScope call; call && lease.callbacksEnabled()) {
+        auto policy = std::atomic_load(&gPolicy);
+        if (policy && policy->deferEnable && policy->deferEnable(enable)) return;
+    }
+    if (lease.fn) lease.fn(soundSystem, enable);
 }
 
 void setOutputDeviceDetour(void* soundSystem, void const* deviceId) {
-    FmodCallScope call;
-    if (!call) return;
-    auto policy = std::atomic_load(&gPolicy);
-    if (gCallbacksEnabled.load() && policy && policy->deferSetOutputDevice && policy->deferSetOutputDevice(deviceId))
-        return;
-    if (auto original = origSetOutputDeviceFn()) original(soundSystem, deviceId);
+    TrampolineLease<OrigSetOutputDeviceFn> lease(gSetOutputDevice);
+    if (FmodCallScope call; call && lease.callbacksEnabled()) {
+        auto policy = std::atomic_load(&gPolicy);
+        if (policy && policy->deferSetOutputDevice && policy->deferSetOutputDevice(deviceId)) return;
+    }
+    if (lease.fn) lease.fn(soundSystem, deviceId);
 }
 
 void streamPauseDetour(void* soundSystem, uint64_t key) {
-    FmodCallScope call;
-    if (!call) return;
-    auto policy = std::atomic_load(&gPolicy);
-    if (gCallbacksEnabled.load() && policy && policy->skipStreamPauseWait && policy->skipStreamPauseWait()) return;
-    if (auto original = reinterpret_cast<decltype(&streamPauseDetour)>(gStreamPause.original))
-        original(soundSystem, key);
+    TrampolineLease<decltype(&streamPauseDetour)> lease(gStreamPause);
+    if (FmodCallScope call; call && lease.callbacksEnabled()) {
+        auto policy = std::atomic_load(&gPolicy);
+        if (policy && policy->skipStreamPauseWait && policy->skipStreamPauseWait()) return;
+    }
+    if (lease.fn) lease.fn(soundSystem, key);
 }
 #endif
 
@@ -310,6 +373,15 @@ struct HookChange {
 };
 
 bool detachAndDrain();
+
+bool needsDrain() noexcept {
+    std::lock_guard lock(gHookMutex);
+    if (gDrainPending || gUnhooking || gActiveTrampolineCalls || gActiveDetourCalls.load()) return true;
+    for (auto const* hook : gHooks) {
+        if (hook->hooked) return true;
+    }
+    return false;
+}
 } // namespace
 
 FmodCallScope::FmodCallScope() noexcept {
@@ -326,24 +398,18 @@ FmodCallScope::~FmodCallScope() {
 
 void setJavaVm(void* javaVm) noexcept { gJavaVm.store(javaVm, std::memory_order_release); }
 
+bool hasRetainedState() noexcept { return gChangingHooks.test() || needsDrain(); }
+
 bool install() {
 #if defined(PLAYBACK_ANDROID_PRELOADER)
-    if (gChangingHooks.test_and_set()) return false;
+    if (tlsDetourDepth || gChangingHooks.test_and_set()) return false;
     HookChange change;
-    {
-        std::lock_guard lock(gSystemMutex);
-        if (gAcceptCalls) return gCallbacksEnabled.load(); // Do not overwrite a pending drain.
-    }
+    if (gCallbacksEnabled.load()) return true;
+    if (needsDrain() && !detachAndDrain()) return false;
     auto const targets = platform::android::AndroidGameRuntime::instance().soundSystemFmodTargets();
     gLibrary = dlopen("libfmod.so", RTLD_NOLOAD | RTLD_NOW);
     if (!gLibrary) gLibrary = dlopen("libfmod.so", RTLD_LAZY);
     resolveApi();
-    {
-        std::lock_guard lock(gSystemMutex);
-        gFmodSystemOff = targets.fmodSystemOff;
-        gAcceptCalls   = true;
-        gCallbacksEnabled.store(true);
-    }
     if (!gUpdate.attach(resolve("_ZN4FMOD6System6updateEv", "FMOD_System_Update"), &updateDetour)
         || !gInit.attach(resolve("_ZN4FMOD6System4initEijPv", "FMOD_System_Init"), &initDetour)
         || !gUpdateFloat.attach(targets.updateFloat, &updateFloatDetour)
@@ -360,6 +426,22 @@ bool install() {
                           : gPlaySound.attach(gApi.playSound, &playSoundDetour<int>)
         )) {
         ports::logWarn("Preview audio: silent while paused is unavailable");
+        // A registered detour without an original cannot safely pass through even when optional.
+        bool registered;
+        {
+            std::lock_guard lock(gHookMutex);
+            registered = gPlaySound.hooked;
+        }
+        if (registered) {
+            (void)detachAndDrain();
+            return false;
+        }
+    }
+    {
+        std::lock_guard lock(gSystemMutex);
+        gFmodSystemOff = targets.fmodSystemOff;
+        gAcceptCalls   = true;
+        gCallbacksEnabled.store(true);
     }
     return true;
 #else
@@ -369,9 +451,15 @@ bool install() {
 
 namespace {
 bool detachAndDrain() {
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    {
+        std::lock_guard lock(gHookMutex);
+        gDrainPending = true;
+    }
     {
         std::lock_guard lock(gSystemMutex);
         gCallbacksEnabled.store(false);
+        gAcceptCalls = false;
         // Stop publishing live handles as soon as the hooks stop tracking FMOD generations.
         gSystem.system = nullptr;
         ++gSystem.generation;
@@ -379,21 +467,33 @@ bool detachAndDrain() {
     }
     std::atomic_store(&gPolicy, std::shared_ptr<Policy const>{});
     setGateUpdateFloat(false);
-    Hook* const hooks[]{&gPlaySound, &gStreamPause, &gSetOutputDevice, &gEnable, &gUpdateFloat, &gInit, &gUpdate};
-    bool        detached = true;
-    for (auto* hook : hooks) {
-        if (!hook->detach()) detached = false;
-    }
     {
         std::unique_lock lock(gSystemMutex);
-        bool const drained = gDrained.wait_for(lock, std::chrono::seconds(1), [] { return gActiveCalls.load() == 0; });
-        if (!detached || !drained) return false;
-        // Close admission under the same lock as the zero check, including for late detour entries.
-        gAcceptCalls   = false;
+        if (!gDrained.wait_until(lock, deadline, [] { return gActiveCalls.load() == 0; })) return false;
+    }
+    {
+        std::unique_lock lock(gHookMutex);
+        gUnhooking = true;
+        // PreLoader can free executable memory during unhook itself, so drain before removing any slot.
+        bool detached = gHookCv.wait_until(lock, deadline, [] { return gActiveTrampolineCalls == 0; });
+        if (detached) {
+            for (auto* hook : gHooks) {
+                if (!hook->detach()) detached = false;
+            }
+        }
+        gUnhooking = false;
+        gHookCv.notify_all();
+        if (!detached) return false;
+
+        // Entrants blocked above now use the restored native targets, still pinned by gLibrary.
+        if (!gHookCv.wait_until(lock, deadline, [] { return gActiveDetourCalls.load() == 0; })) return false;
+        for (auto* hook : gHooks) *hook = {};
+    }
+    {
+        std::lock_guard lock(gSystemMutex);
         gFmodSystemOff = -1;
     }
     preview::reset();
-    for (auto* hook : hooks) hook->original = nullptr;
     gApi = {};
 #if defined(PLAYBACK_ANDROID_PRELOADER)
     gCppPlaySound = nullptr;
@@ -402,12 +502,14 @@ bool detachAndDrain() {
     gRawSetDriver = nullptr;
 #endif
     if (gLibrary) dlclose(std::exchange(gLibrary, nullptr));
+    std::lock_guard lock(gHookMutex);
+    gDrainPending = false;
     return true;
 }
 } // namespace
 
 bool tryUninstall() {
-    if (gChangingHooks.test_and_set()) return false;
+    if (tlsDetourDepth || gChangingHooks.test_and_set()) return false;
     HookChange change;
     return detachAndDrain();
 }
@@ -415,13 +517,13 @@ bool tryUninstall() {
 void uninstall() { (void)tryUninstall(); }
 
 void setPolicy(Policy policy) { std::atomic_store(&gPolicy, std::make_shared<Policy const>(std::move(policy))); }
-OrigUpdateFn       origUpdateFn() { return reinterpret_cast<OrigUpdateFn>(gUpdate.original); }
+OrigUpdateFn origUpdateFn() { return leasedOriginal<gUpdate, OrigUpdateFn>(); }
 FmodSystemSnapshot currentSystemSnapshot() noexcept {
     std::lock_guard lock(gSystemMutex);
     return gSystem;
 }
 void*             currentSystem() { return currentSystemSnapshot().system; }
-OrigUpdateFloatFn origUpdateFloatFn() { return reinterpret_cast<OrigUpdateFloatFn>(gUpdateFloat.original); }
+OrigUpdateFloatFn origUpdateFloatFn() { return leasedOriginal<gUpdateFloat, OrigUpdateFloatFn>(); }
 void*             currentSoundSystem() {
     std::lock_guard lock(gSystemMutex);
     return gSoundSystem;
@@ -429,10 +531,8 @@ void*             currentSoundSystem() {
 void setGateUpdateFloat(bool gate) { gGateUpdateFloat.store(gate); }
 UpdateFloatDriveScope::UpdateFloatDriveScope() { ++gDriveDepth; }
 UpdateFloatDriveScope::~UpdateFloatDriveScope() { --gDriveDepth; }
-OrigEnableFn          origEnableFn() { return reinterpret_cast<OrigEnableFn>(gEnable.original); }
-OrigSetOutputDeviceFn origSetOutputDeviceFn() {
-    return reinterpret_cast<OrigSetOutputDeviceFn>(gSetOutputDevice.original);
-}
+OrigEnableFn          origEnableFn() { return leasedOriginal<gEnable, OrigEnableFn>(); }
+OrigSetOutputDeviceFn origSetOutputDeviceFn() { return leasedOriginal<gSetOutputDevice, OrigSetOutputDeviceFn>(); }
 fmod::CApi const& fmodApi() { return gApi; }
 
 } // namespace playback::audio::hooks

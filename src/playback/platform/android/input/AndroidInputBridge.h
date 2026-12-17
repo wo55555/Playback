@@ -45,6 +45,7 @@ public:
     [[nodiscard]] bool uninstall();
 
     [[nodiscard]] bool isInstalled() const noexcept;
+    [[nodiscard]] bool hasRetainedState() const noexcept;
 
     void setOverlayHitRects(std::span<core::ui::RectF const> rects, bool consumeAll);
     void setOverlayPassthroughExclusions(std::span<core::ui::RectF const> rects);
@@ -82,14 +83,13 @@ private:
 
     void               inspectJavaMouseMotionEvent(void* env, void* motionEvent);
     [[nodiscard]] bool ensureMotionEventJni(void* env);
-    [[nodiscard]] bool waitForActiveDetours(int timeoutMs = 2000) const noexcept;
     [[nodiscard]] bool hitTestOverlay(float x, float y) const noexcept;
     [[nodiscard]] bool isInPassthroughExclusion(float x, float y) const noexcept;
     bool               clearCapturedPointers() noexcept;
     void               clearQueuesAndPointers();
 
     std::mutex            mInstallMutex;
-    bool                  mUninstallPending{false};
+    std::atomic<bool>     mUninstallPending{false};
     std::atomic<bool>     mInstalled{false};
     std::atomic<bool>     mCallbacksRegistered{false};
     std::atomic<bool>     mOverlayConsumeAll{false};
@@ -97,8 +97,6 @@ private:
     std::atomic<float>    mCoordScaleY{1.0f};
     std::atomic<uint64_t> mTouchEventCount{0};
     std::atomic<uint64_t> mKeyEventCount{0};
-    std::atomic<int>      mActiveDetourDepth{0};
-    void*                 mOrigMotionEventFromJava{nullptr};
 
     struct HookOwner;
     std::unique_ptr<HookOwner> mHookOwner;

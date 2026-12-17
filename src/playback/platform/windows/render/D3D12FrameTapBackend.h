@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/visuals/FrameTap.h"
 
@@ -34,6 +34,8 @@ public:
     void submitted(ID3D12Fence* fence, uint64_t fenceValue);
     void submissionFailed(visuals::FrameTapError error, std::string message);
     void reset(visuals::FrameTapError error, std::string message);
+    // Stop and join outside DLL detach. The next capture starts a fresh worker.
+    void shutdown();
 
 private:
     struct Impl;

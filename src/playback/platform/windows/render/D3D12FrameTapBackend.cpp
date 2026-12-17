@@ -86,16 +86,19 @@ struct D3D12FrameTapBackend::Impl {
 
         bool canRelease() const {
             // Later signals on a shared fence cannot prove completion of a failed signal.
-            if (!signalFailed && fence && fenceValue && fence->GetCompletedValue() >= fenceValue) return true;
+            if (!signalFailed && fence && fenceValue) {
+                auto const completed = fence->GetCompletedValue();
+                if (completed != UINT64_MAX && completed >= fenceValue) return true;
+            }
             return device && device->GetDeviceRemovedReason() != S_OK;
         }
     };
 
     explicit Impl(visuals::FrameTap& tap) : frameTap(tap) {}
 
-    ~Impl() {
+    void shutdown() {
         auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-        reset(FrameTapError::Cancelled, "D3D12 frame capture stopped", deadline);
+        if (worker.joinable()) reset(FrameTapError::Cancelled, "D3D12 frame capture stopped", deadline);
         for (auto const& slot : quarantinedSlots) waitForCompletion(slot, deadline);
         reclaimQuarantinedSlots();
         if (!quarantinedSlots.empty()) {
@@ -424,10 +427,16 @@ struct D3D12FrameTapBackend::Impl {
             }
 
             bool reusable = true;
+            auto const failDeviceLost = [&] {
+                frameTap.fail(capture, FrameTapError::DeviceLost, "D3D12 device removed during frame readback");
+                reusable = false;
+            };
             if (!fence || fenceValue == 0 || !readback) {
                 frameTap.fail(capture, FrameTapError::FenceFailed, "D3D12 frame submission has no fence");
                 reusable = false;
-            } else if (fence->GetCompletedValue() < fenceValue) {
+            } else if (auto const completed = fence->GetCompletedValue(); completed == UINT64_MAX) {
+                failDeviceLost();
+            } else if (completed < fenceValue) {
                 if (FAILED(fence->SetEventOnCompletion(fenceValue, fenceEvent))) {
                     frameTap.fail(capture, FrameTapError::FenceFailed, "Unable to wait for a D3D12 frame fence");
                     reusable = false;
@@ -442,7 +451,10 @@ struct D3D12FrameTapBackend::Impl {
                                                   .count())
                     );
                     if (wait == WAIT_OBJECT_0 + 1) return;
-                    if (wait != WAIT_OBJECT_0 || fence->GetCompletedValue() < fenceValue) {
+                    auto const afterWait = fence->GetCompletedValue();
+                    if (afterWait == UINT64_MAX) {
+                        failDeviceLost();
+                    } else if (wait != WAIT_OBJECT_0 || afterWait < fenceValue) {
                         frameTap.fail(capture, FrameTapError::FenceFailed, "Timed out waiting for a D3D12 frame fence");
                         reusable = false;
                     }
@@ -533,9 +545,13 @@ struct D3D12FrameTapBackend::Impl {
                             )
                                                       .count())
                         );
-                        copiedBytes.fetch_add(static_cast<uint64_t>(packedBytes));
-                        copiedFrames.fetch_add(1);
-                        frameTap.complete(capture, std::move(frame));
+                        if (fence->GetCompletedValue() == UINT64_MAX) {
+                            failDeviceLost();
+                        } else {
+                            copiedBytes.fetch_add(static_cast<uint64_t>(packedBytes));
+                            copiedFrames.fetch_add(1);
+                            frameTap.complete(capture, std::move(frame));
+                        }
                     }
                     D3D12_RANGE const writtenRange{0, 0};
                     readback->Unmap(0, &writtenRange);
@@ -619,7 +635,11 @@ struct D3D12FrameTapBackend::Impl {
 
 D3D12FrameTapBackend::D3D12FrameTapBackend(visuals::FrameTap& frameTap) : mImpl(std::make_unique<Impl>(frameTap)) {}
 
-D3D12FrameTapBackend::~D3D12FrameTapBackend() = default;
+D3D12FrameTapBackend::~D3D12FrameTapBackend() {
+    if (mImpl->worker.joinable() || !mImpl->quarantinedSlots.empty()) shutdown();
+}
+
+void D3D12FrameTapBackend::shutdown() { mImpl->shutdown(); }
 
 bool D3D12FrameTapBackend::capture(
     ID3D12Device*              device,

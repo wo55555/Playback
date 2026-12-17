@@ -16,6 +16,7 @@ public:
     bool               install(std::function<void()> onPause, std::function<void()> onResume);
     [[nodiscard]] bool uninstall();
     [[nodiscard]] bool isInstalled() const noexcept;
+    [[nodiscard]] bool hasRetainedState() const noexcept;
 
 private:
     struct State;

@@ -538,6 +538,8 @@ struct AndroidGameAnchors {
     uintptr_t vtableResourcePackRepository      = 0;
     int       rprRefreshPacksSlot               = -1;
     uintptr_t rprRefreshPacksVa                 = 0;
+    int       rprIsResourcePackLoadedSlot       = -1;
+    uintptr_t rprIsResourcePackLoadedVa         = 0;
     int       rprAddWorldPackSourceSlot         = -1;
     uintptr_t rprAddWorldPackSourceVa           = 0;
     int32_t   rprCurrentWorldPathOff            = -1;

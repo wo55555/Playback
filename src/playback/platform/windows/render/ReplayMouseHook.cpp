@@ -129,12 +129,14 @@ void resetTouchAndKeyboardState() {
 class ActiveCallback {
 public:
     ActiveCallback() {
-        ++gCallbackDepth;
         gActiveCallbacks.fetch_add(1, std::memory_order_acq_rel);
+        ++gCallbackDepth;
     }
 
     ~ActiveCallback() {
         --gCallbackDepth;
+        // Publish zero and notify under the waiter's mutex so teardown cannot miss the last exit.
+        std::scoped_lock lock(gActiveCallbacksMutex);
         if (gActiveCallbacks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             gActiveCallbacksChanged.notify_all();
         }
@@ -379,7 +381,9 @@ bool isCursorInClient(HWND window) {
 }
 
 LRESULT CALLBACK cursorWndProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
-    auto const original = gCursorOriginalProc.load(std::memory_order_acquire);
+    // Forwarding can re-enter this proc. Count each frame without holding a lock across CallWindowProcW.
+    ActiveCallback callback;
+    auto const     original = gCursorOriginalProc.load(std::memory_order_acquire);
     if (!gInstalled.load(std::memory_order_acquire)) {
         return CallWindowProcW(original, window, message, wParam, lParam);
     }
@@ -465,6 +469,8 @@ void installCursorProc(HWND window) {
     // A still-live window may have been subclassed over us, so it keeps the proc rather than moving it.
     HWND const current = gCursorWindow.load(std::memory_order_acquire);
     if (!window || current == window || (current && IsWindow(current))) return;
+    // A detached proc may still be draining after a timeout. Preserve its forwarding target until then.
+    if (gCursorOriginalProc.load(std::memory_order_acquire) && gActiveCallbacks.load(std::memory_order_acquire)) return;
 
     auto const original = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(window, GWLP_WNDPROC));
     if (!original || original == &cursorWndProc) return;

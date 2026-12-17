@@ -304,11 +304,15 @@ public:
 
     bool enable(pl::mod::ModContext& ctx) {
         std::lock_guard lifecycleLock(mEnableLifecycleMutex);
-        if (mDisablePending.load(std::memory_order_acquire)) {
+        bool const      pending = mDisablePending.load(std::memory_order_acquire);
+        // Live hooks also report retained state. Only recover them before a fresh enable.
+        if (!pending && mEnabled.load(std::memory_order_acquire)) return true;
+        if ((pending || mActivityLifecycleHook.hasRetainedState() || audio::hooks::hasRetainedState()
+             || AndroidInputBridge::instance().hasRetainedState() || AndroidEglOverlay::instance().hasRetainedState())
+            && !teardownLocked()) {
             ports::logError("Playback cannot re-enable until Android disable succeeds");
             return false;
         }
-        if (mEnabled.load(std::memory_order_acquire)) return true;
         try {
             return beginEnable(ctx);
         } catch (...) {
@@ -369,22 +373,33 @@ private:
             mGameAudioGainStage = std::make_unique<AndroidFmodGainStage>();
         }
         ports::setGameAudioGainStage(mGameAudioGainStage.get());
-        audio::external::startupAudioCache();
         mOwned.cache = true;
-        audio::external::startupPreview();
+        audio::external::startupAudioCache();
         mOwned.preview = true;
+        audio::external::startupPreview();
 
         mEnabled.store(true, std::memory_order_release);
         mAlive = std::make_shared<std::atomic<bool>>(true);
         registerAvJniJavaVm(ctx.javaVm());
 
-        AndroidInputBridge::instance().install();
-        mOwned.input = AndroidInputBridge::instance().isInstalled();
-        if (!mOwned.input) return failEnable("input bridge");
-        mOwned.egl = AndroidEglOverlay::instance().installHook();
-        if (!mOwned.egl) return failEnable("EGL overlay");
+        auto& input  = AndroidInputBridge::instance();
+        mOwned.input = true;
+        input.install();
+        if (!input.isInstalled()) {
+            mOwned.input = input.hasRetainedState();
+            return failEnable("input bridge");
+        }
+        auto& overlay = AndroidEglOverlay::instance();
+        mOwned.egl    = true;
+        if (!overlay.installHook()) {
+            mOwned.egl = overlay.hasRetainedState();
+            return failEnable("EGL overlay");
+        }
         installLifecycleCallbacks();
-        if (!mLifecycleHooked) return failEnable("activity lifecycle");
+        if (!mLifecycleHooked) {
+            mOwned.lifecycle = mActivityLifecycleHook.hasRetainedState();
+            return failEnable("activity lifecycle");
+        }
         if (!scheduleDeferredEnable()) {
             return finishDeferredEnable();
         }
@@ -484,18 +499,21 @@ private:
         // initialize() takes lifecycle ownership even if a later detour fails to install.
         mOwned.runtime = true;
         if (!AndroidGameRuntime::instance().initialize()) return failEnable("game runtime");
-        mOwned.audio = audio::hooks::install();
-        if (!mOwned.audio) return failEnable("FMOD hooks");
-        mOwned.capture = audio::exportcap::install();
-        if (!mOwned.capture) return failEnable("game audio capture");
+        mOwned.audio = true;
+        if (!audio::hooks::install()) {
+            mOwned.audio = audio::hooks::hasRetainedState();
+            return failEnable("FMOD hooks");
+        }
+        mOwned.capture = true;
+        if (!audio::exportcap::install()) return failEnable("game audio capture");
+        // World environment setup publishes solid-sky state before reporting readiness.
+        mOwned.worldEnv = true;
         visuals::setReplaySolidSkySupportProbe([]() noexcept {
             return visuals::areReplaySolidSkyHooksReady() && AndroidGameRuntime::instance().isSolidSkyHooked();
         });
-        // World environment setup publishes solid-sky state before reporting readiness.
-        mOwned.worldEnv = true;
         if (!visuals::hookReplayWorldEnv(true)) return failEnable("world environment");
-        mOwned.visibility = visuals::tryHookReplayEntityVisibility(true);
-        if (!mOwned.visibility) return failEnable("entity visibility");
+        mOwned.visibility = true;
+        if (!visuals::tryHookReplayEntityVisibility(true)) return failEnable("entity visibility");
         {
             auto gameVersion = AndroidGameRuntime::instance().currentMajorLine();
             if (gameVersion.empty() || gameVersion == "unknown") {
@@ -514,8 +532,8 @@ private:
         mRecordingEngine = std::make_unique<core::recording::RecordingEngine>(*mRecordingBackend);
         mRecordingEngine->attachPacketObserver();
         mCompatRecorderSource = std::make_unique<AndroidCompatRecorderSource>(*mRecordingEngine);
-        integration::setCompatRecorderSource(mCompatRecorderSource.get());
         mOwned.recorderSource = true;
+        integration::setCompatRecorderSource(mCompatRecorderSource.get());
 
         mReplayBackend = std::make_unique<core::replay::GameRuntimeReplayBackend>(*mRuntimePort);
         mReplaySession = std::make_shared<core::replay::ReplayEngine>(*mReplayBackend);
@@ -860,8 +878,8 @@ private:
                 }
             }
         );
-        mOwned.seekFreeze = editor::graphics::hookSeekFreeze(true);
-        if (!mOwned.seekFreeze) return failEnable("seek freeze");
+        mOwned.seekFreeze = true;
+        if (!editor::graphics::hookSeekFreeze(true)) return failEnable("seek freeze");
         if (!overlay.isHooked()) return failEnable("EGL readiness");
         mStudioPill = {};
         mHadCameraActive.store(false, std::memory_order_release);
@@ -875,6 +893,7 @@ private:
     }
 
     void installLifecycleCallbacks() {
+        mOwned.lifecycleCallbacks = true;
         mHost->setLifecycleCallbacks(
             [this] {
                 {
@@ -903,8 +922,8 @@ private:
                 }
             }
         );
-        mOwned.lifecycleCallbacks = true;
-        mLifecycleHooked          = mActivityLifecycleHook.install(
+        mOwned.lifecycle = true;
+        mLifecycleHooked = mActivityLifecycleHook.install(
             [host = mHost.get()] {
                 if (host) {
                     host->onActivityPause();
@@ -965,6 +984,12 @@ private:
     // admission closes immediately; ownership survives until all teardown barriers pass.
     bool teardownLocked() {
         mDisablePending.store(true, std::memory_order_release);
+        auto& overlay    = AndroidEglOverlay::instance();
+        auto& input      = AndroidInputBridge::instance();
+        mOwned.lifecycle = mOwned.lifecycle || mLifecycleHooked || mActivityLifecycleHook.hasRetainedState();
+        mOwned.audio     = mOwned.audio || audio::hooks::hasRetainedState();
+        mOwned.input     = mOwned.input || input.hasRetainedState();
+        mOwned.egl       = mOwned.egl || overlay.hasRetainedState();
         {
             std::lock_guard lock(mReplayTickMutex);
             mEnabled.store(false, std::memory_order_release);
@@ -994,11 +1019,11 @@ private:
             mHost->cancelActiveFilePick();
             mOwned.lifecycleCallbacks = false;
         }
+        mLifecycleHooked = false;
         mAutoPausedRecording.store(false, std::memory_order_release);
         mNativeUiPackPresent.store(false, std::memory_order_release);
         mExportingActive.store(false, std::memory_order_release);
 
-        auto& overlay = AndroidEglOverlay::instance();
         auto& runtime = AndroidGameRuntime::instance();
         if (mOwned.egl) {
             overlay.setFrameRenderCallback({});
@@ -1021,8 +1046,10 @@ private:
             // A tick may already have copied the callback before it was cleared.
             std::lock_guard lock(mRecordingTickMutex);
         }
-        release(mLifecycleHooked, "activity lifecycle", [this] { return mActivityLifecycleHook.uninstall(); });
-        if (mLifecycleHooked) return false;
+        release(mOwned.lifecycle, "activity lifecycle", [this] {
+            return mActivityLifecycleHook.uninstall() && !mActivityLifecycleHook.hasRetainedState();
+        });
+        if (!ok) return false;
         bool const renderIdle  = !mOwned.egl || overlay.waitForActiveDetours(1000);
         bool const runtimeIdle = !mOwned.runtime || runtime.waitForActiveDetours(1000);
         if (!renderIdle || !runtimeIdle) {
@@ -1038,10 +1065,13 @@ private:
                 runtime.restoreExportRenderSize();
                 stopSessions();
                 mOwned.sessionsStopped = true;
+            } else if (runtime.hasPendingExportViewportRestore()) {
+                runtime.restoreExportRenderSize();
             }
             // No tick locks here. Retry the drain without repeating session shutdown, and
             // never dispatch again once runtime.shutdown() may have removed the update hook.
-            mOwned.sessionTasksDrained = runtime.flushGameThreadTasks(1000);
+            mOwned.sessionTasksDrained =
+                runtime.flushGameThreadTasks(1000) && !runtime.hasPendingExportViewportRestore();
             if (!mOwned.sessionTasksDrained) {
                 ports::logError(
                     "Playback Android game-thread drain failed or timed out (viewport restore, world exit, pack "
@@ -1068,7 +1098,9 @@ private:
             return !audio::exportcap::sessionActive() && !audio::exportcap::capturing();
         });
         if (!ok) return false;
-        release(mOwned.audio, "FMOD hooks", audio::hooks::tryUninstall);
+        release(mOwned.audio, "FMOD hooks", [] {
+            return audio::hooks::tryUninstall() && !audio::hooks::hasRetainedState();
+        });
         if (!ok) return false;
         release(mOwned.runtime, "game runtime", [&runtime] {
             bool const stopped = runtime.shutdown();
@@ -1076,9 +1108,11 @@ private:
             return stopped && drained;
         });
         if (!ok) return false;
-        release(mOwned.egl, "EGL overlay", [&overlay] { return overlay.uninstallHook(); });
+        release(mOwned.egl, "EGL overlay", [&overlay] {
+            return overlay.uninstallHook() && !overlay.hasRetainedState();
+        });
         if (!ok) return false;
-        release(mOwned.input, "input bridge", [] { return AndroidInputBridge::instance().uninstall(); });
+        release(mOwned.input, "input bridge", [&input] { return input.uninstall() && !input.hasRetainedState(); });
         if (!ok) return false;
 
         mAlive.reset();
@@ -1355,7 +1389,7 @@ private:
     app::PlaybackUiHost                                           mUiHost;
     std::mutex                                                    mEnableLifecycleMutex;
     struct EnableOwnership {
-        bool cache{}, preview{}, input{}, egl{}, lifecycleCallbacks{};
+        bool cache{}, preview{}, input{}, egl{}, lifecycleCallbacks{}, lifecycle{};
         bool runtime{}, audio{}, capture{}, worldEnv{}, visibility{};
         bool recorderSource{}, seekFreeze{}, sessionsStopped{}, sessionTasksDrained{};
     } mOwned;
