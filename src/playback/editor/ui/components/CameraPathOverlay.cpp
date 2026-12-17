@@ -1,7 +1,7 @@
 #include "CameraPathOverlay.h"
 
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/editor/ui/EditorTheme.h"
-#include "playback/visuals/ReplaySampleTime.h"
 
 #include <glm/geometric.hpp>
 #include <glm/mat4x4.hpp>
@@ -486,7 +486,7 @@ void CameraPathOverlay::draw(EditorFrameContext const& ctx, Rect const& videoRec
         std::optional<keyframe::CameraRenderState> pose = ctx.state.sampledCameraState;
         if (!pose) {
             auto const time =
-                ctx.cameraProjection->sampleTime.value_or(visuals::ReplaySampleTime{ctx.state.currentTick, 1});
+                ctx.cameraProjection->sampleTime.value_or(core::replay::ReplaySampleTime{ctx.state.currentTick, 1});
             if (auto const fallback = timeline->sampleKeyframePath(time)) pose = fallback->state;
         }
         if (pose) {

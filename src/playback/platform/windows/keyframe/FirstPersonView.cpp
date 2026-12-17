@@ -1,11 +1,12 @@
 #include "playback/platform/windows/keyframe/FirstPersonView.h"
 
 #include "playback/core/keyframe/RecordedPlayerView.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/visuals/ReplayEntityInterpolator.h"
 
 namespace playback::keyframe {
 
-std::optional<core::replay::EntityRenderPose> coreSubjectPose(visuals::ReplaySampleTime const& time) {
+std::optional<core::replay::EntityRenderPose> coreSubjectPose(core::replay::ReplaySampleTime const& time) {
     auto const pose = visuals::sampleReplaySubjectPose(time);
     if (!pose) return std::nullopt;
     return core::replay::EntityRenderPose{
@@ -17,7 +18,7 @@ std::optional<core::replay::EntityRenderPose> coreSubjectPose(visuals::ReplaySam
     };
 }
 
-std::optional<CameraRenderState> sampleRecordedPlayerView(visuals::ReplaySampleTime const& time) {
+std::optional<CameraRenderState> sampleRecordedPlayerView(core::replay::ReplaySampleTime const& time) {
     if (!time.isValid()) return std::nullopt;
     return core::keyframe::recordedPlayerViewFromSubject(coreSubjectPose(time), visuals::sampleReplaySubjectFov(time));
 }

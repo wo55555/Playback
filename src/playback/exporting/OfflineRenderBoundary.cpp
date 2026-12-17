@@ -3,6 +3,7 @@
 #include "EncoderCatalog.h"
 #include "ExportActivity.h"
 #include "TransparentBackground.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
@@ -111,7 +112,7 @@ bool OfflineRenderBoundary::open(
     mMaximumReplayTick        = std::max<int64_t>(0, settings.endTick);
     auto const maximumIntTick = std::min<int64_t>(mMaximumReplayTick, std::numeric_limits<int>::max());
     auto const startTick      = std::clamp<int64_t>(settings.startTick, 0, maximumIntTick);
-    visuals::ReplaySampleTime const startTime{startTick, 1};
+    core::replay::ReplaySampleTime const startTime{startTick, 1};
     auto const cameraSample = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Export, startTime);
     std::optional<keyframe::CameraRenderState> cameraViewpoint;
     if (mPort.rendererCamera) {
@@ -131,7 +132,7 @@ bool OfflineRenderBoundary::open(
                 if (freezeEval.frozen) {
                     auto const cNum = static_cast<int64_t>(std::llround(freezeEval.clientTick * 1'000'000.0L));
                     if (auto const cTime =
-                            visuals::ReplaySampleTime::fromRational(std::max<int64_t>(0, cNum), 1'000'000)) {
+                            core::replay::ReplaySampleTime::fromRational(std::max<int64_t>(0, cNum), 1'000'000)) {
                         return std::clamp<int64_t>(cTime->requiredAppliedTick(), 0, maximumIntTick);
                     }
                 }
@@ -837,7 +838,8 @@ OfflineRenderBoundaryStatus OfflineRenderBoundary::status() {
 }
 
 int OfflineRenderBoundary::targetTick(ExportFramePlan const& frame) const {
-    auto const sample = visuals::ReplaySampleTime::fromRational(frame.clientTickNumerator, frame.clientTickDenominator);
+    auto const sample =
+        core::replay::ReplaySampleTime::fromRational(frame.clientTickNumerator, frame.clientTickDenominator);
     if (!sample) return 0;
     auto const clamped = std::clamp<int64_t>(sample->requiredAppliedTick(), 0, mMaximumReplayTick);
     return clamped > std::numeric_limits<int>::max() ? std::numeric_limits<int>::max() : static_cast<int>(clamped);
@@ -845,9 +847,9 @@ int OfflineRenderBoundary::targetTick(ExportFramePlan const& frame) const {
 
 std::optional<OfflineRenderClockSample> OfflineRenderBoundary::clockSample(ExportFramePlan const& frame) const {
     auto const replayTime =
-        visuals::ReplaySampleTime::fromRational(frame.replayTickNumerator, frame.replayTickDenominator);
+        core::replay::ReplaySampleTime::fromRational(frame.replayTickNumerator, frame.replayTickDenominator);
     auto const clientTime =
-        visuals::ReplaySampleTime::fromRational(frame.clientTickNumerator, frame.clientTickDenominator);
+        core::replay::ReplaySampleTime::fromRational(frame.clientTickNumerator, frame.clientTickDenominator);
     if (!replayTime || !clientTime) return std::nullopt;
 
     long double const current = clientTime->value();
@@ -855,7 +857,7 @@ std::optional<OfflineRenderClockSample> OfflineRenderBoundary::clockSample(Expor
 
     bool unfreezeJump = false;
     if (mLastSubmittedFrame && isClientTimeLagged(*mLastSubmittedFrame) && !isClientTimeLagged(frame)) {
-        if (auto const lastClientTime = visuals::ReplaySampleTime::fromRational(
+        if (auto const lastClientTime = core::replay::ReplaySampleTime::fromRational(
                 mLastSubmittedFrame->clientTickNumerator,
                 mLastSubmittedFrame->clientTickDenominator
             )) {
@@ -905,7 +907,10 @@ void OfflineRenderBoundary::updateExportCamera(ExportFramePlan const& frame) {
     updateExportCameraAt(sample->replayTime, !mTickGateSuspendedForDimension);
 }
 
-void OfflineRenderBoundary::updateExportCameraAt(visuals::ReplaySampleTime const& time, bool allowObserverFallback) {
+void OfflineRenderBoundary::updateExportCameraAt(
+    core::replay::ReplaySampleTime const& time,
+    bool                                  allowObserverFallback
+) {
     auto const cameraSample = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Export, time);
     if (cameraSample) {
         mReplay.setExportCompatCamera(cameraSample->mode, cameraSample->subject);

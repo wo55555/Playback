@@ -1,6 +1,6 @@
 #include "playback/visuals/ReplayWorldEnvState.h"
 
-#include "playback/game/compat/OptionsCompat.h"
+#include "playback/platform/windows/game/compat/OptionsCompat.h"
 #include "playback/platform/windows/game/Services.h"
 
 #include "mc/client/game/ClientInstance.h"

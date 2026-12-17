@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/game/HookGroup.h"
+#include "playback/platform/windows/game/HookGroup.h"
 
 #include <vector>
 

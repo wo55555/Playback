@@ -1,3 +1,4 @@
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/exporting/OfflineRenderBoundary.h"
 #include "playback/exporting/OfflineRenderClockState.h"
 #include "playback/exporting/OfflineRenderRetryPolicy.h"
@@ -477,7 +478,9 @@ struct SubjectHarness {
         ports.session                  = &harness.session;
         ports.setSubjectHidden         = sources.setSubjectHidden;
         ports.setSubjectThirdPerson    = sources.setSubjectThirdPerson;
-        ports.sampleRecordedPlayerView = [](visuals::ReplaySampleTime const&) { return keyframe::CameraRenderState{}; };
+        ports.sampleRecordedPlayerView = [](core::replay::ReplaySampleTime const&) {
+            return keyframe::CameraRenderState{};
+        };
         harness.boundary->setKeyframePorts(std::move(ports));
     }
 
@@ -989,8 +992,8 @@ TEST(OfflineRenderClockStateTest, PublishBusyRejectionAndCaptureArmGating) {
     auto const              t0 = std::chrono::steady_clock::time_point{};
 
     OfflineRenderClockSample sample{};
-    sample.replayTime = visuals::ReplaySampleTime{10, 1};
-    sample.clientTime = visuals::ReplaySampleTime{10, 1};
+    sample.replayTime = core::replay::ReplaySampleTime{10, 1};
+    sample.clientTime = core::replay::ReplaySampleTime{10, 1};
     sample.deltaTicks = 1.0f;
     sample.wholeTicks = 1;
     sample.frameIndex = 7;
@@ -1033,8 +1036,8 @@ TEST(OfflineRenderClockStateTest, AcquireSubsequentRendersKeepAliveAndForgetLast
     auto const              t0 = std::chrono::steady_clock::time_point{};
 
     OfflineRenderClockSample warmup{};
-    warmup.replayTime = visuals::ReplaySampleTime{5, 1};
-    warmup.clientTime = visuals::ReplaySampleTime{5, 1};
+    warmup.replayTime = core::replay::ReplaySampleTime{5, 1};
+    warmup.clientTime = core::replay::ReplaySampleTime{5, 1};
     warmup.deltaTicks = 1.5f;
     warmup.wholeTicks = 2;
     warmup.frameIndex = 3;
@@ -1082,7 +1085,7 @@ TEST(OfflineRenderClockStateTest, RenderProgressAndCheckAppliedCameraFailureLatc
 
     auto appliedFlag   = std::make_shared<std::atomic_bool>(false);
     auto cameraContext = std::make_shared<keyframe::CameraTimelineRenderContext>(keyframe::CameraTimelineRenderContext{
-        visuals::ReplaySampleTime{12, 1},
+        core::replay::ReplaySampleTime{12, 1},
         keyframe::CameraTimelineSource::Export,
         0u,
         std::nullopt,
@@ -1091,8 +1094,8 @@ TEST(OfflineRenderClockStateTest, RenderProgressAndCheckAppliedCameraFailureLatc
     });
 
     OfflineRenderClockSample sample{};
-    sample.replayTime = visuals::ReplaySampleTime{12, 1};
-    sample.clientTime = visuals::ReplaySampleTime{12, 1};
+    sample.replayTime = core::replay::ReplaySampleTime{12, 1};
+    sample.clientTime = core::replay::ReplaySampleTime{12, 1};
     sample.frameIndex = 42u;
     sample.kind       = OfflineRenderClockKind::Capture;
 
@@ -1142,7 +1145,7 @@ TEST(OfflineRenderClockStateTest, RetryRotationClearAndResetCleanup) {
 
     auto appliedFlag   = std::make_shared<std::atomic_bool>(true);
     auto cameraContext = std::make_shared<keyframe::CameraTimelineRenderContext>(keyframe::CameraTimelineRenderContext{
-        visuals::ReplaySampleTime{20, 1},
+        core::replay::ReplaySampleTime{20, 1},
         keyframe::CameraTimelineSource::Export,
         0u,
         std::nullopt,
@@ -1151,8 +1154,8 @@ TEST(OfflineRenderClockStateTest, RetryRotationClearAndResetCleanup) {
     });
 
     OfflineRenderClockSample sample{};
-    sample.replayTime = visuals::ReplaySampleTime{20, 1};
-    sample.clientTime = visuals::ReplaySampleTime{20, 1};
+    sample.replayTime = core::replay::ReplaySampleTime{20, 1};
+    sample.clientTime = core::replay::ReplaySampleTime{20, 1};
     sample.deltaTicks = 1.0f;
     sample.wholeTicks = 1;
     sample.frameIndex = 99u;

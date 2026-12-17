@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include "CameraTimelineEvaluator.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 
 #include <atomic>
 #include <cstdint>
@@ -26,7 +27,7 @@ struct CameraTimelineSample {
 using CameraTimelineAppliedFlag = std::shared_ptr<std::atomic_bool>;
 
 struct CameraTimelineRenderContext {
-    visuals::ReplaySampleTime           time;
+    core::replay::ReplaySampleTime      time;
     CameraTimelineSource                source{CameraTimelineSource::Preview};
     uint64_t                            renderToken{};
     std::optional<CameraTimelineSample> sample;
@@ -54,9 +55,9 @@ void clearCameraTimeline(CameraTimelineSource source, CameraTimelineHandle const
 [[nodiscard]] CameraTimelineHandle currentCameraTimeline(CameraTimelineSource source) noexcept;
 
 [[nodiscard]] std::optional<CameraTimelineSample> sampleCameraTimeline(
-    CameraTimelineSource             source,
-    visuals::ReplaySampleTime const& time,
-    std::string_view                 cameraId = {}
+    CameraTimelineSource                  source,
+    core::replay::ReplaySampleTime const& time,
+    std::string_view                      cameraId = {}
 ) noexcept;
 
 [[nodiscard]] bool hasCameraTimeline(CameraTimelineSource source) noexcept;

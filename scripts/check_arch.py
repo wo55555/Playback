@@ -35,7 +35,7 @@ FORBIDDEN_LEGACY_COMPAT_PATTERNS = (
     ),
     (
         re.compile(r'playback/generated/SdkExports\.h'),
-        "playback/generated/SdkExports.h is removed; use src/playback/game/compat/ and TargetProfile",
+        "playback/generated/SdkExports.h is removed; use src/playback/platform/windows/game/compat/ and TargetProfile",
     ),
     (
         re.compile(r'\bPLAYBACK_MC_CODE\b'),
@@ -849,7 +849,7 @@ def _scan_shared_purity(
 
 def check_shared_layer_purity() -> list[str]:
     errors: list[str] = []
-    portability_headers = {'src/playback/game/compat/AbiCompat.h', 'src/playback/utils/TimeUtils.h'}
+    portability_headers = {'src/playback/compat/AbiCompat.h', 'src/playback/utils/TimeUtils.h'}
     for directory in ('src/playback', 'include/playback'):
         for path in sorted((ROOT / directory).rglob('*')):
             if path.suffix.lower() not in CPP_FILES or not path.is_file():

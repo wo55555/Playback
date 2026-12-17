@@ -3,7 +3,7 @@
 // Minimal FMOD 2.02 ABI declarations for the export-capture DSP. The project does not ship fmod headers; only the
 // subset of the plug-in ABI we touch is declared here, matched against the 2.02 docs. Kept private to the audio module.
 
-#include "playback/game/compat/AbiCompat.h"
+#include "playback/compat/AbiCompat.h"
 
 #include <cstdint>
 #include <cstring>

@@ -1,4 +1,5 @@
 ﻿#include "CameraTimelineRegistry.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 
 #include <algorithm>
 #include <atomic>
@@ -140,9 +141,9 @@ CameraTimelineHandle currentCameraTimeline(CameraTimelineSource source) noexcept
 }
 
 std::optional<CameraTimelineSample> sampleCameraTimeline(
-    CameraTimelineSource             source,
-    visuals::ReplaySampleTime const& time,
-    std::string_view                 cameraId
+    CameraTimelineSource                  source,
+    core::replay::ReplaySampleTime const& time,
+    std::string_view                      cameraId
 ) noexcept {
     try {
         auto const current = bindingFor(source).load(std::memory_order_acquire);

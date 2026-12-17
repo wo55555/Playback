@@ -7,6 +7,7 @@
 #include "OfflineRenderWaitReason.h"
 
 #include "playback/core/replay/EntityVisibilityDiff.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/ports/IReplaySession.h"
 #include "playback/state/editing/models/Track.h"
 #include "playback/visuals/FrameTap.h"
@@ -96,7 +97,7 @@ private:
     [[nodiscard]] std::optional<OfflineRenderClockSample> clockSample(ExportFramePlan const& frame) const;
     void                                                  prepareExportObserver(ExportFramePlan const& frame);
     void                                                  updateExportCamera(ExportFramePlan const& frame);
-    void updateExportCameraAt(visuals::ReplaySampleTime const& time, bool allowObserverFallback);
+    void updateExportCameraAt(core::replay::ReplaySampleTime const& time, bool allowObserverFallback);
     [[nodiscard]] OfflineRenderStepResult                 advanceWarmup(ExportFramePlan const& frame);
     [[nodiscard]] bool                                    warmupComplete() const;
     [[nodiscard]] bool                                    hasStep(OfflineRenderClockKind kind) const;

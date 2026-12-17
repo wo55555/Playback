@@ -7,6 +7,7 @@
 #include "playback/core/io/ReplayPackArchive.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
@@ -5595,8 +5596,8 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
         fallbackFov,
     };
 
-    std::optional<visuals::ReplaySampleTime>   sampleTime;
-    std::optional<keyframe::CameraRenderState> sampledState;
+    std::optional<core::replay::ReplaySampleTime> sampleTime;
+    std::optional<keyframe::CameraRenderState>    sampledState;
 
     if (auto const ctx = keyframe::currentCameraTimelineRenderContext();
         ctx && ctx->sample && core::camera::isFiniteCameraState(ctx->sample->state)) {

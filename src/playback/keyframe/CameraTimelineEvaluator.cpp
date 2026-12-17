@@ -6,6 +6,7 @@
 #include "KeyframeTrack.h"
 #include "SpeedTimelineEvaluator.h"
 #include "TimelapseTimelineEvaluator.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/state/editing/ClipOps.h"
 
 #include <algorithm>
@@ -310,11 +311,11 @@ size_t CameraTimelineEvaluator::dimensionSegmentForTick(long double tick) const 
 }
 
 std::optional<CameraRenderState> CameraTimelineEvaluator::sampleKeyframes(
-    CameraEntity const&              camera,
-    long double                      tick,
-    bool                             clamp,
-    bool                             allowBeforeFirst,
-    visuals::ReplaySampleTime const* sampleTimeForLookAt
+    CameraEntity const&                   camera,
+    long double                           tick,
+    bool                                  clamp,
+    bool                                  allowBeforeFirst,
+    core::replay::ReplaySampleTime const* sampleTimeForLookAt
 ) const {
     auto const tracks = mKeyframeTracks.find(camera.id);
     if (tracks == mKeyframeTracks.end() || tracks->second.empty()) return std::nullopt;
@@ -443,12 +444,12 @@ std::optional<CameraRenderState> CameraTimelineEvaluator::sampleKeyframes(
 }
 
 std::optional<CameraRenderState> CameraTimelineEvaluator::sampleCustomThirdPerson(
-    CameraEntity const&              camera,
-    visuals::ReplaySampleTime const& time,
-    bool                             clamp,
-    bool                             allowBeforeFirst,
-    CameraKeyframe const*            activeKey,
-    std::string*                     outSubject
+    CameraEntity const&                   camera,
+    core::replay::ReplaySampleTime const& time,
+    bool                                  clamp,
+    bool                                  allowBeforeFirst,
+    CameraKeyframe const*                 activeKey,
+    std::string*                          outSubject
 ) const {
     if (!mEntityPoseSampler) return std::nullopt;
     auto const tracks = mCustomThirdPersonTracks.find(camera.id);
@@ -512,7 +513,7 @@ std::optional<CameraRenderState> CameraTimelineEvaluator::sampleCustomThirdPerso
 }
 
 std::optional<CameraTimelineEvaluation>
-CameraTimelineEvaluator::sampleTrack(CameraEntity const& camera, visuals::ReplaySampleTime const& time) const {
+CameraTimelineEvaluator::sampleTrack(CameraEntity const& camera, core::replay::ReplaySampleTime const& time) const {
     auto const [keyTick, key] = keyEntryAtOrBefore(camera, time.floorTick());
     if (!key) return std::nullopt;
     if (key->mode == CameraKeyframeMode::Interpolated) {
@@ -559,7 +560,8 @@ CameraShot CameraTimelineEvaluator::shotAt(int64_t tick) const {
     return {};
 }
 
-std::optional<CameraTimelineEvaluation> CameraTimelineEvaluator::sample(visuals::ReplaySampleTime const& time) const {
+std::optional<CameraTimelineEvaluation>
+CameraTimelineEvaluator::sample(core::replay::ReplaySampleTime const& time) const {
     if (mFreeView || !time.isValid()) return std::nullopt;
     auto const tick       = time.floorTick();
     auto const curSegment = dimensionSegmentForTick(time.value());
@@ -619,7 +621,7 @@ std::optional<CameraTimelineEvaluation> CameraTimelineEvaluator::sample(visuals:
 }
 
 std::optional<CameraTimelineEvaluation>
-CameraTimelineEvaluator::sampleKeyframePath(visuals::ReplaySampleTime const& time) const {
+CameraTimelineEvaluator::sampleKeyframePath(core::replay::ReplaySampleTime const& time) const {
     if (!time.isValid()) return std::nullopt;
     auto const tick       = time.floorTick();
     auto const curSegment = dimensionSegmentForTick(time.value());
@@ -636,7 +638,7 @@ CameraTimelineEvaluator::sampleKeyframePath(visuals::ReplaySampleTime const& tim
 }
 
 std::optional<CameraTimelineEvaluation>
-CameraTimelineEvaluator::sampleCameraById(std::string_view cameraId, visuals::ReplaySampleTime const& time) const {
+CameraTimelineEvaluator::sampleCameraById(std::string_view cameraId, core::replay::ReplaySampleTime const& time) const {
     if (cameraId.empty() || !time.isValid()) return std::nullopt;
     auto const camera = std::ranges::find(mProject.cameras, cameraId, &CameraEntity::id);
     if (camera == mProject.cameras.end() || !isUsableCamera(*camera)) return std::nullopt;

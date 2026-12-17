@@ -1,7 +1,8 @@
 #include "playback/platform/windows/visuals/ReplayFirstPersonHandHooks.h"
 
-#include "playback/game/HookGroup.h"
-#include "playback/game/compat/OptionsCompat.h"
+#include "playback/core/replay/ReplaySampleTime.h"
+#include "playback/platform/windows/game/HookGroup.h"
+#include "playback/platform/windows/game/compat/OptionsCompat.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/Services.h"
@@ -112,7 +113,7 @@ void syncRenderer(ItemInHandRenderer& renderer, Player& subject) {
     if (!gHeights) gHeights = std::make_unique<HeightTracker>();
     auto&      state   = *gHeights;
     auto const context = keyframe::currentCameraTimelineRenderContext();
-    auto const time    = context ? context->time : ReplaySampleTime{-1, 1};
+    auto const time    = context ? context->time : core::replay::ReplaySampleTime{-1, 1};
 
     float mainHeight = 1.0f;
     float offHeight  = 1.0f;

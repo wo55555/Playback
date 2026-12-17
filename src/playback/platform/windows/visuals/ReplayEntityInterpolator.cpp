@@ -1,5 +1,6 @@
 #include "playback/visuals/ReplayEntityInterpolator.h"
 
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/platform/windows/visuals/ReplaySubjectHideHooks.h"
 
@@ -169,8 +170,9 @@ Vec3 computeSampledDelta(
     EntityRenderKey                        key,
     Vec3 const&                            fallbackDelta
 ) {
-    auto const previous = poseHistory.sampleCommittedPose(key, ReplaySampleTime{0, 1});
-    auto const current = poseHistory.sampleCommittedPose(key, ReplaySampleTime{std::numeric_limits<int64_t>::max(), 1});
+    auto const previous = poseHistory.sampleCommittedPose(key, core::replay::ReplaySampleTime{0, 1});
+    auto const current =
+        poseHistory.sampleCommittedPose(key, core::replay::ReplaySampleTime{std::numeric_limits<int64_t>::max(), 1});
     if (previous && current) {
         Vec3 const sampledDelta{
             current->position.x - previous->position.x,
@@ -332,8 +334,10 @@ std::optional<SubjectNauseaSample> sampleReplaySubjectNausea() {
     };
 }
 
-std::unique_ptr<ScopedReplayEntityPose>
-createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, ReplaySampleTime const& sample) {
+std::unique_ptr<ScopedReplayEntityPose> createReplayEntityRenderScope(
+    std::vector<EntityRenderTarget> const& targets,
+    core::replay::ReplaySampleTime const&  sample
+) {
     if (!sample.isValid() || ScopedReplayEntityPose::State::gActiveState) return {};
 
     try {
@@ -773,17 +777,17 @@ bool isReplaySubjectViewDriven() {
 }
 
 std::optional<EntityRenderPose> sampleReplayEntityPose(
-    EntityRenderKey         key,
-    ReplaySampleTime const& sample,
-    bool                    isRecorder,
-    bool                    isPlayer,
-    float                   eyeHeight,
-    float                   postureOffsetY
+    EntityRenderKey                       key,
+    core::replay::ReplaySampleTime const& sample,
+    bool                                  isRecorder,
+    bool                                  isPlayer,
+    float                                 eyeHeight,
+    float                                 postureOffsetY
 ) {
     return history().sample(key, sample, isRecorder, isPlayer, eyeHeight, postureOffsetY);
 }
 
-std::optional<EntityRenderPose> sampleReplaySubjectPose(ReplaySampleTime const& sample) {
+std::optional<EntityRenderPose> sampleReplaySubjectPose(core::replay::ReplaySampleTime const& sample) {
     auto const subject = subjectKey();
     if (!subject) return std::nullopt;
     return sampleReplayEntityPose(
@@ -796,7 +800,7 @@ std::optional<EntityRenderPose> sampleReplaySubjectPose(ReplaySampleTime const& 
     );
 }
 
-float sampleReplaySubjectViewWeight(ReplaySampleTime const& sample) {
+float sampleReplaySubjectViewWeight(core::replay::ReplaySampleTime const& sample) {
     if (!isReplaySubjectRecorder()) {
         // No recorded bed camera. Sleeping only publishes the fade the vignette and the hand already read.
         float const weight = replaySubjectPostureViewWeight();
@@ -811,7 +815,7 @@ float sampleReplaySubjectViewWeight(ReplaySampleTime const& sample) {
     return weight;
 }
 
-std::optional<float> sampleReplaySubjectFov(ReplaySampleTime const& sample) {
+std::optional<float> sampleReplaySubjectFov(core::replay::ReplaySampleTime const& sample) {
     if (!isReplaySubjectRecorder()) return 70.0f;
     auto const camera = history().sampleCameraOffset(sample);
     if (camera && camera->fov > 0.0f) return camera->fov;

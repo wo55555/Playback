@@ -13,8 +13,8 @@
 #endif
 
 #include "playback/core/protocol/PacketIds.h"
-#include "playback/game/compat/AbiCompat.h"
-#include "playback/game/compat/OptionsCompat.h"
+#include "playback/compat/AbiCompat.h"
+#include "playback/platform/windows/game/compat/OptionsCompat.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/packet/CustomPacketFilter.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"

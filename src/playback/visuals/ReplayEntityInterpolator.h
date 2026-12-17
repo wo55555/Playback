@@ -1,7 +1,7 @@
 ﻿#pragma once
 
 #include "playback/core/replay/EntityPoseInterpolation.h"
-#include "playback/visuals/ReplaySampleTime.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 
 #include <cstdint>
 #include <memory>
@@ -27,8 +27,10 @@ struct EntityRenderTarget {
 
 class ScopedReplayEntityPose;
 
-[[nodiscard]] std::unique_ptr<ScopedReplayEntityPose>
-createReplayEntityRenderScope(std::vector<EntityRenderTarget> const& targets, ReplaySampleTime const& sample);
+[[nodiscard]] std::unique_ptr<ScopedReplayEntityPose> createReplayEntityRenderScope(
+    std::vector<EntityRenderTarget> const& targets,
+    core::replay::ReplaySampleTime const&  sample
+);
 
 // Rebuilds an entity's bounding box around position from its current dimensions and height offset.
 void syncReplayEntityBoundingBox(Actor& actor, EntityRenderPosition const& position);
@@ -163,23 +165,23 @@ void queueReplaySubjectCameraOffset(
 );
 
 // The subject's entity pose with the recorded camera offset added to its position, i.e. the first-person view.
-[[nodiscard]] std::optional<EntityRenderPose> sampleReplaySubjectPose(ReplaySampleTime const& sample);
+[[nodiscard]] std::optional<EntityRenderPose> sampleReplaySubjectPose(core::replay::ReplaySampleTime const& sample);
 
 // Thread-safe pose sample for an arbitrary replay entity without reading or modifying global subject state.
 [[nodiscard]] std::optional<EntityRenderPose> sampleReplayEntityPose(
-    EntityRenderKey         key,
-    ReplaySampleTime const& sample,
-    bool                    isRecorder,
-    bool                    isPlayer,
-    float                   eyeHeight,
-    float                   postureOffsetY
+    EntityRenderKey                       key,
+    core::replay::ReplaySampleTime const& sample,
+    bool                                  isRecorder,
+    bool                                  isPlayer,
+    float                                 eyeHeight,
+    float                                 postureOffsetY
 );
 
 // How much of the recorded game camera view (sleeping) replaces the entity pose, 0 to 1.
-[[nodiscard]] float sampleReplaySubjectViewWeight(ReplaySampleTime const& sample);
+[[nodiscard]] float sampleReplaySubjectViewWeight(core::replay::ReplaySampleTime const& sample);
 
 // The subject's recorded rendered FOV in degrees; empty until the snapshot or a tick supplies a valid one.
-[[nodiscard]] std::optional<float> sampleReplaySubjectFov(ReplaySampleTime const& sample);
+[[nodiscard]] std::optional<float> sampleReplaySubjectFov(core::replay::ReplaySampleTime const& sample);
 
 class ScopedReplayEntityPose {
 public:
@@ -198,7 +200,7 @@ private:
     std::unique_ptr<State> mState;
 
     friend std::unique_ptr<ScopedReplayEntityPose>
-                  createReplayEntityRenderScope(std::vector<EntityRenderTarget> const&, ReplaySampleTime const&);
+    createReplayEntityRenderScope(std::vector<EntityRenderTarget> const&, core::replay::ReplaySampleTime const&);
     friend bool   isReplayEntityHiddenInScope(Actor const&);
     friend Actor* replayHiddenActorInScope();
 };

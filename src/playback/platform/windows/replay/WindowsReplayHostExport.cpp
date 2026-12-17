@@ -2,6 +2,7 @@
 
 #include "playback/audio/ExportAudioCapture.h"
 #include "playback/core/replay/ReplayEngine.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
 #include "playback/exporting/OfflineRenderBoundary.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
@@ -32,7 +33,7 @@ void WindowsReplayHost::initExportService() {
 
     exporting::ExportKeyframePorts keyframes;
     keyframes.session                  = mEngine.get();
-    keyframes.sampleRecordedPlayerView = [](visuals::ReplaySampleTime const& time) {
+    keyframes.sampleRecordedPlayerView = [](core::replay::ReplaySampleTime const& time) {
         return keyframe::sampleRecordedPlayerView(time);
     };
     // Export visibility is independent of the native entity view's Follow hide reason.

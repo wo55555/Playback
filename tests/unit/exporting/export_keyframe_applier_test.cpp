@@ -1,3 +1,4 @@
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/exporting/ExportKeyframeApplier.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/state/editing/ClipOps.h"
@@ -47,7 +48,7 @@ state::editing::model::EditorStateExt makeCameraProject(state::editing::model::C
 ExportKeyframePorts makePorts(FakeReplaySession& session, VisualCalls& visuals, int& sampleCalls) {
     ExportKeyframePorts ports;
     ports.session                  = &session;
-    ports.sampleRecordedPlayerView = [&sampleCalls](visuals::ReplaySampleTime const&) {
+    ports.sampleRecordedPlayerView = [&sampleCalls](core::replay::ReplaySampleTime const&) {
         ++sampleCalls;
         return keyframe::CameraRenderState{1.0f, 2.0f, 3.0f, 10.0f, -5.0f, 0.0f, 70.0f};
     };

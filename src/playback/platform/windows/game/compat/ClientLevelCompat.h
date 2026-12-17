@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/game/compat/ClientLevelFwd.h"
+#include "playback/platform/windows/game/compat/ClientLevelFwd.h"
 
 #if __has_include("mc/client/multiplayer/ClientLevel.h")
 #include "mc/client/multiplayer/ClientLevel.h"

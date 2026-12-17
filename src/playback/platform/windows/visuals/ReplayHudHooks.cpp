@@ -1,6 +1,6 @@
 #include "playback/visuals/ReplayHudHooks.h"
 
-#include "playback/game/compat/OptionsCompat.h"
+#include "playback/platform/windows/game/compat/OptionsCompat.h"
 #include "playback/platform/windows/game/Services.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"

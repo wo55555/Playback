@@ -1,10 +1,10 @@
 #pragma once
 
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/ports/IReplaySession.h"
 #include "playback/state/editing/models/EditorStateExt.h"
-#include "playback/visuals/ReplaySampleTime.h"
 
 #include <functional>
 #include <memory>
@@ -16,7 +16,7 @@ namespace playback::exporting {
 struct ExportKeyframePorts {
     ports::IReplaySession* session{nullptr};
     // Recorded-player eye view. Empty skips person-track sampling.
-    std::function<std::optional<keyframe::CameraRenderState>(visuals::ReplaySampleTime const&)>
+    std::function<std::optional<keyframe::CameraRenderState>(core::replay::ReplaySampleTime const&)>
         sampleRecordedPlayerView;
     // Export-reason subject hide and third-person follow. Empty callbacks are skipped.
     std::function<void(bool)> setSubjectHidden;

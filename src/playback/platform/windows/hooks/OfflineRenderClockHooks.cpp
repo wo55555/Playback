@@ -6,7 +6,7 @@
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/OfflineRenderClockState.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
-#include "playback/game/HookGroup.h"
+#include "playback/platform/windows/game/HookGroup.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"

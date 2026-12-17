@@ -2,8 +2,8 @@
 
 #include "CameraRenderState.h"
 #include "KeyframeTrack.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/state/editing/models/EditorStateExt.h"
-#include "playback/visuals/ReplaySampleTime.h"
 
 #include <functional>
 #include <optional>
@@ -41,12 +41,12 @@ struct CameraShot {
 
 // The view of replay player `subject` (empty is the recorder) at `time`; `thirdPerson` pulls the camera behind it
 // like vanilla F5. Without a sampler, person tracks yield no sample and the preview follows the subject natively.
-using SubjectViewSampler = std::function<
-    std::optional<CameraRenderState>(visuals::ReplaySampleTime const&, std::string const& subject, bool thirdPerson)>;
+using SubjectViewSampler = std::function<std::optional<
+    CameraRenderState>(core::replay::ReplaySampleTime const&, std::string const& subject, bool thirdPerson)>;
 
 // Thread-safe eye/anchor pose sampler for any replay player or entity (`subject` empty = recorder).
-using EntityPoseSampler = std::function<
-    std::optional<CameraRenderState>(visuals::ReplaySampleTime const&, std::string const& subject)>;
+using EntityPoseSampler =
+    std::function<std::optional<CameraRenderState>(core::replay::ReplaySampleTime const&, std::string const& subject)>;
 
 // Clips a camera ray from `anchor` to `target` against camera-colliding blocks.
 using CameraRayClipper = std::function<
@@ -112,12 +112,12 @@ private:
         long double                                tick,
         bool                                       clamp,
         bool                                       allowBeforeFirst    = false,
-        visuals::ReplaySampleTime const*           sampleTimeForLookAt = nullptr
+        core::replay::ReplaySampleTime const*      sampleTimeForLookAt = nullptr
     ) const;
 
     [[nodiscard]] std::optional<CameraRenderState> sampleCustomThirdPerson(
         state::editing::model::CameraEntity const&   camera,
-        visuals::ReplaySampleTime const&             time,
+        core::replay::ReplaySampleTime const&        time,
         bool                                         clamp,
         bool                                         allowBeforeFirst = false,
         state::editing::model::CameraKeyframe const* activeKey        = nullptr,
@@ -125,7 +125,7 @@ private:
     ) const;
 
     [[nodiscard]] std::optional<CameraTimelineEvaluation>
-    sampleTrack(state::editing::model::CameraEntity const& camera, visuals::ReplaySampleTime const& time) const;
+    sampleTrack(state::editing::model::CameraEntity const& camera, core::replay::ReplaySampleTime const& time) const;
 
 public:
     [[nodiscard]] size_t                  dimensionSegmentForTick(long double tick) const noexcept;
@@ -155,15 +155,15 @@ public:
 
     [[nodiscard]] CameraShot shotAt(int64_t tick) const;
 
-    [[nodiscard]] std::optional<CameraTimelineEvaluation> sample(visuals::ReplaySampleTime const& time) const;
+    [[nodiscard]] std::optional<CameraTimelineEvaluation> sample(core::replay::ReplaySampleTime const& time) const;
 
     // Keyframe tracks only, ignoring person tracks and the manual camera: the path the overlay draws. Never calls
     // the subject sampler, so the UI may use it.
-    [[nodiscard]] std::optional<CameraTimelineEvaluation> sampleKeyframePath(visuals::ReplaySampleTime const& time
-    ) const;
+    [[nodiscard]] std::optional<CameraTimelineEvaluation>
+    sampleKeyframePath(core::replay::ReplaySampleTime const& time) const;
 
     [[nodiscard]] std::optional<CameraTimelineEvaluation>
-    sampleCameraById(std::string_view cameraId, visuals::ReplaySampleTime const& time) const;
+    sampleCameraById(std::string_view cameraId, core::replay::ReplaySampleTime const& time) const;
 };
 
 // Resolves the viewport's active camera track ID. Follow mode owns the viewport when active (matching

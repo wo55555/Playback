@@ -2,6 +2,7 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/camera/CameraProjectionQueue.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraProjectionMath.h"
@@ -303,10 +304,10 @@ bool applyFollowCameraEcs(keyframe::CameraRenderState const& state) noexcept {
 }
 
 void publishRenderCameraProjection(
-    mce::Camera&                                      worldCamera,
-    mce::Camera*                                      clientCamera,
-    std::optional<visuals::ReplaySampleTime> const&   sampleTime,
-    std::optional<keyframe::CameraRenderState> const& sampledState = std::nullopt
+    mce::Camera&                                         worldCamera,
+    mce::Camera*                                         clientCamera,
+    std::optional<core::replay::ReplaySampleTime> const& sampleTime,
+    std::optional<keyframe::CameraRenderState> const&    sampledState = std::nullopt
 ) noexcept;
 
 bool applyTimelineCamera(
@@ -408,10 +409,10 @@ float nearPlaneOf(mce::Camera const& camera) noexcept {
 
 // World camera owns the view; projection falls back to the client camera, then a synthesized perspective.
 void publishRenderCameraProjection(
-    mce::Camera&                                      worldCamera,
-    mce::Camera*                                      clientCamera,
-    std::optional<visuals::ReplaySampleTime> const&   sampleTime,
-    std::optional<keyframe::CameraRenderState> const& sampledState
+    mce::Camera&                                         worldCamera,
+    mce::Camera*                                         clientCamera,
+    std::optional<core::replay::ReplaySampleTime> const& sampleTime,
+    std::optional<keyframe::CameraRenderState> const&    sampledState
 ) noexcept {
     auto const view = game::compat::cameraViewMatrix(worldCamera);
 

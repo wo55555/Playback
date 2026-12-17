@@ -14,6 +14,7 @@
 #include "playback/core/replay/GameRuntimeReplayBackend.h"
 #include "playback/core/replay/LegacyReplayLoader.h"
 #include "playback/core/replay/ReplayEngine.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/SeekFreezeController.h"
 #include "playback/core/ui/FloatingPillModel.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
@@ -656,10 +657,9 @@ private:
 
         playback::exporting::ExportKeyframePorts keyframePorts;
         keyframePorts.session                  = mReplaySession.get();
-        keyframePorts.sampleRecordedPlayerView = [session =
-                                                      mReplaySession.get()](visuals::ReplaySampleTime const& time) {
-            return session->sampleRecordedPlayerView(time);
-        };
+        keyframePorts.sampleRecordedPlayerView = [session = mReplaySession.get()](
+                                                     core::replay::ReplaySampleTime const& time
+                                                 ) { return session->sampleRecordedPlayerView(time); };
         keyframePorts.setSubjectHidden      = setSubjectHidden;
         keyframePorts.setSubjectThirdPerson = [](bool thirdPerson) {
             AndroidGameRuntime::instance().setThirdPerson(thirdPerson);

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/visuals/ReplaySampleTime.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 
 #include <cstdint>
 #include <optional>
@@ -13,8 +13,8 @@ namespace playback::exporting {
 enum class OfflineRenderClockKind : uint8_t { KeepAlive, Capture, Warmup, ExtraRender };
 
 struct OfflineRenderClockSample {
-    visuals::ReplaySampleTime replayTime;
-    visuals::ReplaySampleTime clientTime;
+    core::replay::ReplaySampleTime replayTime;
+    core::replay::ReplaySampleTime clientTime;
     // Time the step adds for the game timer and the renderers' clock. It passes with the step's first render; any
     // further render of the step draws the same instant again and adds none.
     float                     deltaTicks{};

@@ -1,6 +1,6 @@
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 
-#include "playback/game/HookGroup.h"
+#include "playback/platform/windows/game/HookGroup.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/compat/DimensionCompat.h"

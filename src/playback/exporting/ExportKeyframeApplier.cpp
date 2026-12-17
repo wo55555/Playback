@@ -1,5 +1,6 @@
 #include "ExportKeyframeApplier.h"
 
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/ports/PlatformHost.h"
 
@@ -38,15 +39,17 @@ void ExportKeyframeApplier::configure(
         std::move(dimensionTransitionTicks),
         // Binds the keyframe's subject, then samples it. The render hook refreshes the sleep weight for the frame it
         // actually draws.
-        [session,
-         sampleRecordedPlayerView](visuals::ReplaySampleTime const& time, std::string const& subject, bool thirdPerson)
-            -> std::optional<keyframe::CameraRenderState> {
+        [session, sampleRecordedPlayerView](
+            core::replay::ReplaySampleTime const& time,
+            std::string const&                    subject,
+            bool                                  thirdPerson
+        ) -> std::optional<keyframe::CameraRenderState> {
             if (session) session->setShotSubject(subject);
             auto state = sampleRecordedPlayerView ? sampleRecordedPlayerView(time) : std::nullopt;
             if (state && thirdPerson && session) state = session->thirdPersonView(*state);
             return state;
         },
-        [session](visuals::ReplaySampleTime const& time, std::string const& subject)
+        [session](core::replay::ReplaySampleTime const& time, std::string const& subject)
             -> std::optional<keyframe::CameraRenderState> {
             return session ? session->sampleEntityAnchor(time, subject) : std::nullopt;
         },

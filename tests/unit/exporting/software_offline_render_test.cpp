@@ -1,3 +1,4 @@
+#include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/exporting/OfflineRenderBoundary.h"
 #include "playback/exporting/SoftwareOfflineRender.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -84,8 +85,8 @@ struct Counters {
 
 OfflineRenderClockSample sampleAt(int64_t tick) {
     OfflineRenderClockSample sample;
-    sample.replayTime = visuals::ReplaySampleTime{tick, 1};
-    sample.clientTime = visuals::ReplaySampleTime{tick, 1};
+    sample.replayTime = core::replay::ReplaySampleTime{tick, 1};
+    sample.clientTime = core::replay::ReplaySampleTime{tick, 1};
     sample.kind       = OfflineRenderClockKind::Capture;
     return sample;
 }
@@ -734,9 +735,9 @@ TEST(SoftwareOfflineRenderTest, PublishTransitionsFromFirstPersonToThirdPersonTo
         std::nullopt,
         false,
         std::vector<int>{},
-        [](visuals::ReplaySampleTime const&, std::string const&, bool) -> std::optional<keyframe::CameraRenderState> {
-            return keyframe::CameraRenderState{};
-        }
+        [](core::replay::ReplaySampleTime const&,
+           std::string const&,
+           bool) -> std::optional<keyframe::CameraRenderState> { return keyframe::CameraRenderState{}; }
     );
     keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Export, timeline);
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/game/compat/AbiCompat.h"
+#include "playback/compat/AbiCompat.h"
 
 #include <array>
 #include <cstddef>
