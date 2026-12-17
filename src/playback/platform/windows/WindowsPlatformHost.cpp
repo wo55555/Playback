@@ -12,6 +12,8 @@
 #include "ll/api/Versions.h"
 
 #include <Windows.h>
+#include <fcntl.h>
+#include <io.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -19,9 +21,11 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -211,6 +215,76 @@ std::optional<std::filesystem::path> runOpenDialog(ports::FilePickRequest const&
     return picked;
 }
 
+bool renameNoReplaceImpl(
+    std::filesystem::path const& src,
+    std::filesystem::path const& dst,
+    std::error_code&             ec
+) noexcept {
+    if (MoveFileExW(src.c_str(), dst.c_str(), 0) != 0) {
+        ec.clear();
+        return true;
+    }
+    DWORD const err = GetLastError();
+    if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
+        ec = std::make_error_code(std::errc::file_exists);
+    } else {
+        ec = std::error_code(static_cast<int>(err), std::system_category());
+    }
+    return false;
+}
+
+std::FILE* openExclusiveBinaryFileImpl(std::filesystem::path const& path, std::error_code& ec) noexcept {
+    HANDLE const handle = CreateFileW(
+        path.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ,
+        nullptr,
+        CREATE_NEW,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr
+    );
+    if (handle == INVALID_HANDLE_VALUE) {
+        DWORD const err = GetLastError();
+        if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
+            ec = std::make_error_code(std::errc::file_exists);
+        } else {
+            ec = std::error_code(static_cast<int>(err), std::system_category());
+        }
+        return nullptr;
+    }
+
+    int const fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_RDWR | _O_BINARY);
+    if (fd == -1) {
+        int const crtErr = errno;
+        CloseHandle(handle);
+        ec = crtErr != 0 ? std::error_code(crtErr, std::generic_category()) : std::make_error_code(std::errc::io_error);
+        return nullptr;
+    }
+
+    std::FILE* const file = _fdopen(fd, "w+b");
+    if (!file) {
+        int const crtErr = errno;
+        _close(fd);
+        ec = crtErr != 0 ? std::error_code(crtErr, std::generic_category()) : std::make_error_code(std::errc::io_error);
+        return nullptr;
+    }
+
+    ec.clear();
+    return file;
+}
+
+std::atomic<std::size_t> gActiveWindowsHosts{0};
+
+void registerFilesystemHooks() noexcept {
+    ports::setRenameNoReplaceHook(&renameNoReplaceImpl);
+    ports::setOpenExclusiveFileHook(&openExclusiveBinaryFileImpl);
+}
+
+void unregisterFilesystemHooks() noexcept {
+    ports::setRenameNoReplaceHook(nullptr);
+    ports::setOpenExclusiveFileHook(nullptr);
+}
+
 } // namespace
 
 struct WindowsPlatformHost::PickerGuard {
@@ -219,15 +293,15 @@ struct WindowsPlatformHost::PickerGuard {
         ports::FilePickCallback callback;
     };
 
-    std::mutex                   lifecycle;
-    std::mutex                   mutex;
-    std::condition_variable      cv;
-    std::optional<Job>           pending;
-    bool                         busy{false};
-    bool                         acceptingRequests{true};
-    std::atomic<bool>            abandoned{false};
-    std::size_t                  inFlightCallbacks{0};
-    std::jthread                 worker;
+    std::mutex              lifecycle;
+    std::mutex              mutex;
+    std::condition_variable cv;
+    std::optional<Job>      pending;
+    bool                    busy{false};
+    bool                    acceptingRequests{true};
+    std::atomic<bool>       abandoned{false};
+    std::size_t             inFlightCallbacks{0};
+    std::jthread            worker;
 
     bool accepting() {
         std::lock_guard lock(mutex);
@@ -280,9 +354,15 @@ struct WindowsPlatformHost::PickerGuard {
 
 WindowsPlatformHost::WindowsPlatformHost(Playback& owner) noexcept
 : mOwner(owner),
-  mPickerGuard(std::make_shared<PickerGuard>()) {}
+  mPickerGuard(std::make_shared<PickerGuard>()) {
+    gActiveWindowsHosts.fetch_add(1, std::memory_order_acq_rel);
+    registerFilesystemHooks();
+}
 
 WindowsPlatformHost::~WindowsPlatformHost() {
+    if (gActiveWindowsHosts.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        unregisterFilesystemHooks();
+    }
     // Abrupt process exit can skip disable(). The loader lock may be held and a dead
     // thread may own the mutex. The worker captures its guard, never the host.
     auto const& guard = mPickerGuard;
@@ -294,6 +374,7 @@ WindowsPlatformHost::~WindowsPlatformHost() {
 }
 
 void WindowsPlatformHost::startup() {
+    registerFilesystemHooks();
     auto const      guard = mPickerGuard;
     std::lock_guard lifecycle(guard->lifecycle);
     std::lock_guard lock(guard->mutex);

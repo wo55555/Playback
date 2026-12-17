@@ -1,9 +1,14 @@
 #include "playback/configuration/ConfigStore.h"
 #include "playback/ports/PlatformHost.h"
 
+#include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <utility>
 
 #include "testing/fakes/fake_platform_host.h"
@@ -31,6 +36,109 @@ private:
 
 int sampleSlotTargetA(int v) { return v + 1; }
 int sampleSlotTargetB(int v) { return v + 2; }
+
+std::string readContents(std::filesystem::path const& path) {
+    std::ifstream input(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(input), {});
+}
+
+using FileHandle = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
+
+class ScopedFilesystemHooks {
+public:
+    ScopedFilesystemHooks(RenameNoReplaceFn renameHook, OpenExclusiveFileFn openHook) noexcept {
+        setRenameNoReplaceHook(renameHook);
+        setOpenExclusiveFileHook(openHook);
+    }
+    ~ScopedFilesystemHooks() {
+        setOpenExclusiveFileHook(nullptr);
+        setRenameNoReplaceHook(nullptr);
+    }
+
+    ScopedFilesystemHooks(ScopedFilesystemHooks const&)            = delete;
+    ScopedFilesystemHooks& operator=(ScopedFilesystemHooks const&) = delete;
+};
+
+TEST(PlatformHostContractTest, PublishFileNoReplacePreservesBothFilesOnCollision) {
+    ScopedTempDir   temp("publish_file");
+    auto const      source = temp.child("pending");
+    auto const      target = temp.child("published");
+    std::error_code ec;
+    std::ofstream(source, std::ios::binary) << "incoming";
+    std::ofstream(target, std::ios::binary) << "original";
+
+    EXPECT_FALSE(publishFileNoReplace(source, target, ec));
+    EXPECT_EQ(ec, std::errc::file_exists);
+    EXPECT_EQ(readContents(target), "original");
+    EXPECT_EQ(readContents(source), "incoming");
+}
+
+TEST(PlatformHostContractTest, PublishDirectoryNoReplaceDoesNotMergeIntoExistingDirectory) {
+    ScopedTempDir   temp("publish_directory");
+    auto const      source = temp.child("pending");
+    auto const      target = temp.child("published");
+    std::error_code ec;
+    ASSERT_TRUE(std::filesystem::create_directory(source));
+    ASSERT_TRUE(std::filesystem::create_directory(target));
+    std::ofstream(source / "new", std::ios::binary) << "incoming";
+    std::ofstream(target / "keep", std::ios::binary) << "original";
+
+    EXPECT_FALSE(publishDirectoryNoReplace(source, target, ec));
+    EXPECT_EQ(ec, std::errc::file_exists);
+    EXPECT_EQ(readContents(target / "keep"), "original");
+    EXPECT_FALSE(std::filesystem::exists(target / "new"));
+    EXPECT_EQ(readContents(source / "new"), "incoming");
+}
+
+TEST(PlatformHostContractTest, ExclusiveBinaryCreateDoesNotTruncateExistingFile) {
+    ScopedTempDir     temp("exclusive_create");
+    auto const        path = temp.child("output.bin");
+    std::error_code   ec   = std::make_error_code(std::errc::io_error);
+    std::string const bytes("a\0\nb", 4);
+    {
+        FileHandle file(openExclusiveBinaryFile(path, ec), &std::fclose);
+        ASSERT_TRUE(file);
+        EXPECT_FALSE(ec);
+        ASSERT_EQ(std::fwrite(bytes.data(), 1, bytes.size(), file.get()), bytes.size());
+    }
+    FileHandle duplicate(openExclusiveBinaryFile(path, ec), &std::fclose);
+    EXPECT_FALSE(duplicate);
+    EXPECT_EQ(ec, std::errc::file_exists);
+    EXPECT_EQ(readContents(path), bytes);
+}
+
+TEST(PlatformHostContractTest, FilesystemHooksOverrideFreshPathsOnlyWithinScope) {
+    ScopedTempDir   temp("filesystem_hooks");
+    auto const      source = temp.child("pending");
+    auto const      target = temp.child("published");
+    auto const      path   = temp.child("output.bin");
+    std::error_code ec;
+    ASSERT_TRUE(std::filesystem::create_directory(source));
+    {
+        ScopedFilesystemHooks hooks(
+            [](std::filesystem::path const&, std::filesystem::path const&, std::error_code& error) noexcept {
+                error = std::make_error_code(std::errc::file_exists);
+                return false;
+            },
+            [](std::filesystem::path const&, std::error_code& error) noexcept -> std::FILE* {
+                error = std::make_error_code(std::errc::permission_denied);
+                return nullptr;
+            }
+        );
+        EXPECT_FALSE(publishDirectoryNoReplace(source, target, ec));
+        EXPECT_EQ(ec, std::errc::file_exists);
+        EXPECT_FALSE(std::filesystem::exists(target));
+        FileHandle denied(openExclusiveBinaryFile(path, ec), &std::fclose);
+        EXPECT_FALSE(denied);
+        EXPECT_EQ(ec, std::errc::permission_denied);
+        EXPECT_FALSE(std::filesystem::exists(path));
+    }
+    EXPECT_TRUE(publishDirectoryNoReplace(source, target, ec));
+    EXPECT_TRUE(std::filesystem::is_directory(target));
+    FileHandle created(openExclusiveBinaryFile(path, ec), &std::fclose);
+    EXPECT_TRUE(created);
+    EXPECT_FALSE(ec);
+}
 
 TEST(PlatformHostContractTest, DefaultAndFallbackTraitsReportNoCapabilities) {
     ScopedPlatformHostRestore restoreGuard;

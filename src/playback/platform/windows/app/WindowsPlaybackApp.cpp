@@ -16,12 +16,14 @@
 #include "playback/editor/ReplayUI.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
+#include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/FrameWorkerPool.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/windows/WindowsPlatformHost.h"
+#include "playback/platform/windows/WindowsWaveOutAudioOutput.h"
 #include "playback/platform/windows/audio/MemorySoundHooks.h"
 #include "playback/platform/windows/editor/WindowsReplayUI.h"
 #include "playback/platform/windows/game/Services.h"
@@ -97,6 +99,7 @@ void shutdownWorkers() {
     audio::external::shutdownPreview();
     audio::external::shutdownAudioCache();
     exporting::shutdownSharedFrameWorkerPool();
+    exporting::shutdownEncoderDetection();
 }
 
 [[nodiscard]] std::string_view inputModeName(ports::InputMode mode) noexcept {
@@ -200,6 +203,9 @@ WindowsPlaybackApp::~WindowsPlaybackApp() {
     // statics, so releaseForAbruptExit() intentionally preserves the exit-safety guarantee when mActiveRuntime is still
     // true.
     if (mActiveRuntime) {
+        if (auto* waveOut = dynamic_cast<WindowsWaveOutAudioOutput*>(mPlatformBundle.pcmAudioOutput.get())) {
+            waveOut->abandonForAbruptExit();
+        }
         mEditorRuntime.releaseForAbruptExit();
         (void)mPlatformBundle.recordingHost.release();
         (void)mReplaySessionAdapter.release();
@@ -386,6 +392,9 @@ bool WindowsPlaybackApp::unhook() {
     if (recordingHost) recordingHost->prepareForDisable();
     detachEditorRuntime();
     shutdownWorkers();
+    if (mPlatformBundle.pcmAudioOutput) {
+        mPlatformBundle.pcmAudioOutput->close();
+    }
     mLevelId.clear();
     mMode.store(PlaybackMode::Unknown);
     mCameraRenderInstalled = false;
@@ -575,6 +584,10 @@ bool WindowsPlaybackApp::disable() {
     // Reverse-order teardown: UI hooks and editor runtime were detached in unhook().
     // Keep mPlatformBundle owned until ~WindowsPlaybackApp() so a subsequent disable() -> enable() cycle
     // can cleanly re-register the ports without recreating them.
+    shutdownWorkers();
+    if (mPlatformBundle.pcmAudioOutput) {
+        mPlatformBundle.pcmAudioOutput->close();
+    }
     unregisterPlatformPorts(mPlatformBundle);
     mActiveRuntime = false;
     mShutDown      = true;

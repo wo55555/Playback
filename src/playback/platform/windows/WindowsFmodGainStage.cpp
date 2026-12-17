@@ -20,7 +20,7 @@ using namespace playback::audio::fmod;
 using core::audio::GainStageAction;
 
 // The mixer only publishes release. The owning thread tracks the next cleanup step.
-enum class DspPhase { Attached, RemovePending, ReleasePending };
+enum class DspPhase { Attached, RemovePending, ReleasePending, AwaitingRelease };
 struct StageRamp : core::audio::GainRampState {
     std::atomic_bool released{false};
     DspPhase         phase{DspPhase::ReleasePending};
@@ -65,8 +65,25 @@ gainRead(FMOD_DSP_STATE* state, float* in, float* out, unsigned int length, int 
 }
 
 bool isLive(audio::hooks::FmodSystemSnapshot expected) {
-    auto const live = audio::hooks::currentSystemSnapshot();
-    return live.system == expected.system && live.generation == expected.generation;
+    return audio::hooks::isSystemLive(expected.system, expected.generation);
+}
+
+bool detachDsp(audio::hooks::FmodSystemSnapshot owner, StageRamp& ramp, void* master, void* dsp) {
+    ramp.setTarget(1.0f);
+    if (ramp.released.load(std::memory_order_acquire)) return true;
+    if (ramp.phase == DspPhase::AwaitingRelease) return false;
+    auto const& api = audio::hooks::fmodApi();
+    if (ramp.phase == DspPhase::Attached) ramp.phase = DspPhase::RemovePending;
+    if (ramp.phase == DspPhase::RemovePending) {
+        if (!master || !api.groupRemoveDSP || !isLive(owner) || api.groupRemoveDSP(master, dsp) != FMOD_OK)
+            return false;
+        ramp.phase = DspPhase::ReleasePending;
+        if (ramp.released.load(std::memory_order_acquire)) return true;
+    }
+    if (!api.dspRelease || !isLive(owner) || api.dspRelease(dsp) != FMOD_OK) return false;
+    // FMOD accepted the release. Never submit it twice while waiting for the mixer callback.
+    ramp.phase = DspPhase::AwaitingRelease;
+    return ramp.released.load(std::memory_order_acquire);
 }
 
 bool attachDsp(CApi const& api, audio::hooks::FmodSystemSnapshot snap, Ramp& ramp, void*& master, void*& dsp) {
@@ -100,18 +117,29 @@ bool attachDsp(CApi const& api, audio::hooks::FmodSystemSnapshot snap, Ramp& ram
 bool WindowsFmodGainStage::apply(float gain, bool active) noexcept try {
     if (!active) return reset();
     if (!std::isfinite(gain) || gain < 0.0f) return false;
-    if (mDsp && static_cast<StageRamp&>(*mRamp).phase != DspPhase::Attached && !reset()) return false;
     mLifecycle.setTargetGain(gain);
 
     auto const& api = audio::hooks::fmodApi();
     bool const  ready =
         api.getMasterChannelGroup && api.createDSP && api.groupAddDSP && api.groupRemoveDSP && api.dspRelease;
     for (;;) {
-        auto const snap     = audio::hooks::currentSystemSnapshot();
-        auto const decision = mLifecycle.planApply(snap.system != nullptr, snap.generation, active, ready);
+        auto const                             snap = audio::hooks::currentSystemSnapshot();
+        audio::hooks::FmodSystemSnapshot const owner{mDspSystem, mLifecycle.ownerGeneration()};
+        auto*                                  ownerRamp = static_cast<StageRamp*>(mRamp.get());
+        bool const                             ownerLive = ownerRamp && isLive(owner);
+        bool const                             released =
+            ownerRamp && !ownerLive && audio::hooks::hasConfirmedSystemRelease(owner.system, owner.generation);
+        if (ownerRamp && ownerRamp->phase != DspPhase::Attached) {
+            if (!released && (!ownerLive || !detachDsp(owner, *ownerRamp, mMaster, mDsp))) return false;
+            forgetStage();
+            continue;
+        }
+        auto const decision = mLifecycle.planApply(isLive(snap), snap.generation, active, ready, ownerLive, released);
         switch (decision.action) {
         case GainStageAction::None: {
-            if (!ready || !snap.system || snap.system != mDspSystem || !mDsp || !mMaster || !mRamp) return false;
+            if (!ready || !ownerLive || snap.system != owner.system || snap.generation != owner.generation || !mMaster
+                || !mDsp)
+                return false;
             void* master = nullptr;
             if (api.getMasterChannelGroup(snap.system, &master) != FMOD_OK || master != mMaster || !isLive(snap))
                 return false;
@@ -119,18 +147,19 @@ bool WindowsFmodGainStage::apply(float gain, bool active) noexcept try {
             return true;
         }
         case GainStageAction::Forget:
-            if (!reset()) return false;
-            mLifecycle.setTargetGain(gain);
+            forgetStage();
             continue;
         case GainStageAction::Detach:
-            return false;
+            if (!detachDsp(owner, *ownerRamp, mMaster, mDsp)) return false;
+            forgetStage();
+            continue;
         case GainStageAction::Attach:
             break;
         }
 
         auto ramp = std::make_shared<StageRamp>();
         ramp->setTarget(gain);
-        void* master = nullptr;
+        void*      master   = nullptr;
         bool const attached = attachDsp(api, snap, ramp, master, mDsp);
         if (mDsp) {
             if (!attached) ramp->setTarget(1.0f);
@@ -163,24 +192,19 @@ bool WindowsFmodGainStage::reset() noexcept {
     mLifecycle.setTargetGain(1.0f);
     if (mRamp) mRamp->setTarget(1.0f);
     if (mDsp) {
-        auto& ramp = static_cast<StageRamp&>(*mRamp);
-        if (ramp.phase == DspPhase::Attached) ramp.phase = DspPhase::RemovePending;
-        audio::hooks::FmodSystemSnapshot const expected{mDspSystem, mLifecycle.ownerGeneration()};
-        auto const                             live = audio::hooks::currentSystemSnapshot();
-        if (!live.system || !live.generation) return false;
-        // A different observed system alone does not prove the previous DSP was destroyed.
-        if (live.generation != expected.generation) {
-            if (!ramp.released.load(std::memory_order_acquire)) return false;
-            forgetStage();
-            return true;
+        audio::hooks::FmodSystemSnapshot const owner{mDspSystem, mLifecycle.ownerGeneration()};
+        bool const                             ownerLive = isLive(owner);
+        // A failed attachment can still have an unreleased DSP; preserve its generation across retries.
+        if (mLifecycle.state() == core::audio::GainStageState::Attached) {
+            auto const snap     = audio::hooks::currentSystemSnapshot();
+            bool const released = !ownerLive && audio::hooks::hasConfirmedSystemRelease(owner.system, owner.generation);
+            if (mLifecycle.planReset(snap.system != nullptr, snap.generation, ownerLive, released).action
+                == GainStageAction::Forget) {
+                forgetStage();
+                return true;
+            }
         }
-        if (live.system != expected.system || ramp.released.load(std::memory_order_acquire)) return false;
-        auto const& api = audio::hooks::fmodApi();
-        if (ramp.phase == DspPhase::RemovePending) {
-            if (!mMaster || !api.groupRemoveDSP || api.groupRemoveDSP(mMaster, mDsp) != FMOD_OK) return false;
-            ramp.phase = DspPhase::ReleasePending;
-        }
-        if (!api.dspRelease || !isLive(expected) || api.dspRelease(mDsp) != FMOD_OK) return false;
+        if (ownerLive && !detachDsp(owner, static_cast<StageRamp&>(*mRamp), mMaster, mDsp)) return false;
     }
     forgetStage();
     return true;

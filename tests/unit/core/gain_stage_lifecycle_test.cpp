@@ -53,6 +53,54 @@ TEST(GainStageLifecycleTest, ReusedSystemAddressRequiresForgetBeforeReattach) {
     expectDecision(stage.planApply(true, 12, true, true), GainStageAction::Attach, 12);
 }
 
+TEST(GainStageLifecycleTest, SwitchingSystemsDetachesLiveOwnerBeforeAttachingCurrentSystem) {
+    GainStageLifecycle stage;
+    stage.onAttached(1);
+    expectDecision(stage.planApply(true, 2, true, true, true, false), GainStageAction::Detach, 1);
+    EXPECT_EQ(stage.ownerGeneration(), 1u);
+    stage.onDetachedOrForgotten();
+    expectDecision(stage.planApply(true, 2, true, true), GainStageAction::Attach, 2);
+}
+
+TEST(GainStageLifecycleTest, GainOnlySwitchPreservesAttachmentWhenOriginalSystemReturns) {
+    GainStageLifecycle stage;
+    stage.onAttached(1);
+    stage.setTargetGain(0.25f);
+    expectDecision(stage.planApply(true, 2, false, true, true, false), GainStageAction::None, 0);
+    EXPECT_EQ(stage.state(), GainStageState::Attached);
+    EXPECT_EQ(stage.ownerGeneration(), 1u);
+
+    stage.setTargetGain(0.75f);
+    expectDecision(stage.planApply(true, 1, true, true, true, false), GainStageAction::None, 0);
+    EXPECT_EQ(stage.state(), GainStageState::Attached);
+    EXPECT_EQ(stage.ownerGeneration(), 1u);
+    EXPECT_FLOAT_EQ(stage.targetGain(), 0.75f);
+}
+
+TEST(GainStageLifecycleTest, ResetDetachesLiveOwnerEvenWhenAnotherSystemIsCurrent) {
+    GainStageLifecycle stage;
+    stage.onAttached(1);
+    expectDecision(stage.planReset(true, 2, true, false), GainStageAction::Detach, 1);
+}
+
+TEST(GainStageLifecycleTest, ApplyAndResetForgetConfirmedReleasedOwner) {
+    GainStageLifecycle stage;
+    stage.onAttached(1);
+    expectDecision(stage.planApply(true, 2, true, true, false, true), GainStageAction::Forget, 1);
+    expectDecision(stage.planApply(true, 2, false, true, false, true), GainStageAction::Forget, 1);
+    expectDecision(stage.planReset(true, 2, false, true), GainStageAction::Forget, 1);
+}
+
+TEST(GainStageLifecycleTest, UnknownOwnerLivenessBlocksReattachmentUntilReset) {
+    GainStageLifecycle stage;
+    stage.onAttached(1);
+    expectDecision(stage.planApply(true, 2, true, true, false, false), GainStageAction::None, 0);
+    expectDecision(stage.planApply(true, 2, false, true, false, false), GainStageAction::None, 0);
+    EXPECT_EQ(stage.state(), GainStageState::Attached);
+    EXPECT_EQ(stage.ownerGeneration(), 1u);
+    expectDecision(stage.planReset(true, 2, false, false), GainStageAction::Forget, 1);
+}
+
 TEST(GainStageLifecycleTest, FailedAttachRetriesOnlyOnNewGenerationOrReset) {
     GainStageLifecycle stage;
     stage.onAttachFailed(8);

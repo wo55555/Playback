@@ -727,7 +727,7 @@ target("playback_integration_tests")
     add_packages("snappy", "libzip", "stduuid", "xxhash")
     add_includedirs("include", "src", "tests")
     if is_plat("windows") then
-        add_syslinks("d3d11", "d3dcompiler")
+        add_syslinks("d3d11", "d3dcompiler", "winmm")
     end
     on_load(function (target)
         import("core.base.json")
@@ -738,6 +738,7 @@ target("playback_integration_tests")
         add_source_list(target, sources.tests.integration)
         if active_target.os == "windows" then
             add_source_list(target, sources.tests.windows_integration)
+            target:add("files", "src/playback/platform/windows/WindowsWaveOutAudioOutput.cpp")
         end
         apply_matrix_defines(target, active_target)
     end)

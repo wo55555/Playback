@@ -49,14 +49,23 @@ public:
 
     // None means no graph change. An idle stage satisfies an inactive unity-gain request;
     // active or non-unity requests require a live attachment and the required DSP APIs.
-    [[nodiscard]] GainStageDecision
-    planApply(bool hasLiveSystem, std::uint64_t liveGeneration, bool allowStageChange, bool hasRequiredApis) noexcept {
+    // Legacy single-system callers treat a changed generation as confirmed destruction.
+    [[nodiscard]] GainStageDecision planApply(
+        bool          hasLiveSystem,
+        std::uint64_t liveGeneration,
+        bool          allowStageChange,
+        bool          hasRequiredApis,
+        bool          ownerStillLive         = false,
+        bool          ownerConfirmedReleased = true
+    ) noexcept {
         bool const live = hasLiveSystem && liveGeneration != 0;
         if (mState == GainStageState::Attached) {
-            // Forgetting stale ownership never touches the graph, even during gain-only updates.
-            if (!live || liveGeneration != mOwnerGeneration) {
-                return {GainStageAction::Forget, mOwnerGeneration};
+            if (live && liveGeneration == mOwnerGeneration) return {};
+            if (ownerStillLive) {
+                if (allowStageChange) return {GainStageAction::Detach, mOwnerGeneration};
+                return {};
             }
+            if (ownerConfirmedReleased) return {GainStageAction::Forget, mOwnerGeneration};
             return {};
         }
 
@@ -71,10 +80,20 @@ public:
 
     // None is a successful reset: there is no attachment to release.
     [[nodiscard]] GainStageDecision planReset(bool hasLiveSystem, std::uint64_t liveGeneration) noexcept {
+        bool const ownsLiveSystem = hasLiveSystem && liveGeneration != 0 && liveGeneration == mOwnerGeneration;
+        return planReset(hasLiveSystem, liveGeneration, ownsLiveSystem, !ownsLiveSystem);
+    }
+
+    [[nodiscard]] GainStageDecision planReset(
+        bool /*hasLiveSystem*/,
+        std::uint64_t /*liveGeneration*/,
+        bool ownerStillLive,
+        bool /*ownerConfirmedReleased*/
+    ) noexcept {
         mTargetGain = 1.0f;
         if (mState == GainStageState::Attached) {
-            bool const ownsLiveSystem = hasLiveSystem && liveGeneration != 0 && liveGeneration == mOwnerGeneration;
-            return {ownsLiveSystem ? GainStageAction::Detach : GainStageAction::Forget, mOwnerGeneration};
+            // Explicit reset also forgets unconfirmed owners when hooks no longer permit safe graph calls.
+            return {ownerStillLive ? GainStageAction::Detach : GainStageAction::Forget, mOwnerGeneration};
         }
         if (mState == GainStageState::Failed) {
             onDetachedOrForgotten();

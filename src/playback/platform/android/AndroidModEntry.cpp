@@ -1141,6 +1141,8 @@ private:
         release(mOwned.cache, "audio cache", audio::external::shutdownAudioCache);
         if (!ok) return false;
         exporting::shutdownSharedFrameWorkerPool();
+        exporting::shutdownEncoderDetection();
+        mEncoderDetectionStarted.store(false, std::memory_order_release);
         mOwned = {};
         ports::unregisterPortIfOwner(
             mGameAudioGainStage.get(),

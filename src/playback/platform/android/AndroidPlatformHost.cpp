@@ -12,8 +12,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <limits>
 #include <mutex>
@@ -27,7 +30,9 @@
 #endif
 
 #if defined(__ANDROID__) || defined(__unix__)
+#include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #endif
 
@@ -70,6 +75,66 @@ namespace {
 
     return PROT_READ;
 }
+
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1U << 0)
+#endif
+
+bool renameNoReplaceImpl(
+    std::filesystem::path const& src,
+    std::filesystem::path const& dst,
+    std::error_code&             ec
+) noexcept {
+#ifdef SYS_renameat2
+    if (::syscall(SYS_renameat2, AT_FDCWD, src.c_str(), AT_FDCWD, dst.c_str(), RENAME_NOREPLACE) == 0) {
+        ec.clear();
+        return true;
+    }
+    int const err = errno;
+    if (err == EEXIST) {
+        ec = std::make_error_code(std::errc::file_exists);
+    } else if (err == ENOSYS || err == EINVAL || err == EOPNOTSUPP) {
+        ec = std::make_error_code(std::errc::function_not_supported);
+    } else {
+        ec = std::error_code(err, std::generic_category());
+    }
+    return false;
+#else
+    (void)src;
+    (void)dst;
+    ec = std::make_error_code(std::errc::function_not_supported);
+    return false;
+#endif
+}
+
+std::FILE* openExclusiveBinaryFileImpl(std::filesystem::path const& path, std::error_code& ec) noexcept {
+    int const fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        ec = std::error_code(errno, std::generic_category());
+        return nullptr;
+    }
+    std::FILE* const file = ::fdopen(fd, "w+b");
+    if (!file) {
+        int const err = errno;
+        ::close(fd);
+        ec = err != 0 ? std::error_code(err, std::generic_category()) : std::make_error_code(std::errc::io_error);
+        return nullptr;
+    }
+    ec.clear();
+    return file;
+}
+
+std::atomic<std::size_t> gActiveAndroidHosts{0};
+
+void registerFilesystemHooks() noexcept {
+    ports::setRenameNoReplaceHook(&renameNoReplaceImpl);
+    ports::setOpenExclusiveFileHook(&openExclusiveBinaryFileImpl);
+}
+
+void unregisterFilesystemHooks() noexcept {
+    ports::setRenameNoReplaceHook(nullptr);
+    ports::setOpenExclusiveFileHook(nullptr);
+}
 #endif
 
 } // namespace
@@ -85,9 +150,19 @@ AndroidPlatformHost::AndroidPlatformHost(std::filesystem::path modDir, pl::log::
     if (!loadConfig()) {
         (void)saveConfig();
     }
+#if defined(__ANDROID__) || defined(__unix__)
+    gActiveAndroidHosts.fetch_add(1, std::memory_order_acq_rel);
+    registerFilesystemHooks();
+#endif
 }
 
-AndroidPlatformHost::~AndroidPlatformHost() = default;
+AndroidPlatformHost::~AndroidPlatformHost() {
+#if defined(__ANDROID__) || defined(__unix__)
+    if (gActiveAndroidHosts.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        unregisterFilesystemHooks();
+    }
+#endif
+}
 
 void AndroidPlatformHost::setJavaVm(void* javaVm) noexcept { mJniBridge->setJavaVm(javaVm); }
 

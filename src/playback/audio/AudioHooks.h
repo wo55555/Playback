@@ -15,6 +15,11 @@ struct FmodSystemSnapshot {
     uint64_t generation{0};
 };
 [[nodiscard]] FmodSystemSnapshot currentSystemSnapshot() noexcept;
+// True iff `system` is currently registered with that exact `generation` (not yet released and hooks still active).
+[[nodiscard]] bool isSystemLive(void* system, uint64_t generation) noexcept;
+// True iff `(system, generation)` was confirmed released (via System::release or same-address re-init), distinguishing
+// confirmed destruction from multi-system switches or hook uninstall().
+[[nodiscard]] bool hasConfirmedSystemRelease(void* system, uint64_t generation) noexcept;
 
 // Returns true only when every hook the audio export needs is installed.
 bool install();
@@ -33,6 +38,8 @@ struct Policy {
     // Ore UI stream pause helper busy-waits on Channel::getPosition, which never advances without a mixer thread.
     // Return true to skip it.
     std::function<bool()> skipStreamPauseWait;
+    // Called before System::release destroys a tracked system, with the exact system and generation being released.
+    std::function<void(void* system, uint64_t generation)> onSystemRelease;
 };
 
 void setPolicy(Policy policy);
