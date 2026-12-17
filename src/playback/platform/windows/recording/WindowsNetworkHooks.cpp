@@ -307,6 +307,8 @@ void wrapDispatcher(IPacketHandlerDispatcher const* dispatcher) {
 }
 
 [[nodiscard]] bool unwrapDispatchers() {
+    // A failed reader drain leaves teardown pending even if no dispatcher slots are wrapped.
+    if (networkHookState().packetRead) return false;
     // Packet-read hooks have stopped publishing new wraps. Keep originals available even on a failed restore.
     bool restored = true;
     if (!packetDispatchers().empty()) {
@@ -384,8 +386,8 @@ bool hookNetwork(bool enable) {
         detail::removeHookFlag<PlaybackRenderFinalizerHook>(state.renderFinalizer);
         // An eager failure can leave a source hook or reader slots even if enable returned false.
         state.packetRead              = !game::compat::hookPacketReadCapture(false, kPacketReadCallbacks);
-        bool const dispatchersRemoved = !state.packetRead && unwrapDispatchers();
-        if (!state.packetRead) gDispatcherPatchFailed.store(!dispatchersRemoved);
+        bool const dispatchersRemoved = unwrapDispatchers();
+        gDispatcherPatchFailed.store(!dispatchersRemoved);
         detail::removeHookFlag<PlaybackStartGameHook>(state.startGame);
         detail::removeHookFlag<PlaybackResourcePackStackHook>(state.resourcePackStack);
         detail::removeHookFlag<PlaybackResourcePacksInfoHook>(state.resourcePacksInfo);

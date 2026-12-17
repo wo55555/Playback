@@ -26,6 +26,7 @@
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/FfmpegVideoWriter.h"
+#include "playback/exporting/FrameWorkerPool.h"
 #include "playback/exporting/PngSequenceWriter.h"
 #include "playback/exporting/ReplayExportService.h"
 #include "playback/exporting/SoftwareOfflineRender.h"
@@ -988,6 +989,7 @@ private:
         auto& input      = AndroidInputBridge::instance();
         mOwned.lifecycle = mOwned.lifecycle || mLifecycleHooked || mActivityLifecycleHook.hasRetainedState();
         mOwned.audio     = mOwned.audio || audio::hooks::hasRetainedState();
+        mOwned.capture   = mOwned.capture || audio::exportcap::hasRetainedState();
         mOwned.input     = mOwned.input || input.hasRetainedState();
         mOwned.egl       = mOwned.egl || overlay.hasRetainedState();
         {
@@ -996,12 +998,12 @@ private:
         }
         cancelDeferredEnable();
         bool ok      = true;
-        auto release = [&ok](bool& owned, char const* name, auto remove, bool (*released)() = nullptr) {
+        auto release = [&ok](bool& owned, char const* name, auto remove) {
             if (!owned) return;
             try {
                 if constexpr (std::is_void_v<decltype(remove())>) {
                     remove();
-                    owned = released && !released();
+                    owned = false;
                 } else {
                     owned = !remove();
                 }
@@ -1092,10 +1094,12 @@ private:
         });
         if (!ok) return false;
         if (mGameAudioGainStage && mOwned.audio && !mGameAudioGainStage->reset()) {
-            ports::logMessage(ports::LogLevel::Warn, "Unable to reset game audio gain");
+            ports::logError("Playback Android game audio gain reset failed; retaining FMOD hooks for retry");
+            ok = false;
         }
-        release(mOwned.capture, "game audio capture", audio::exportcap::uninstall, [] {
-            return !audio::exportcap::sessionActive() && !audio::exportcap::capturing();
+        if (!ok) return false;
+        release(mOwned.capture, "game audio capture", [] {
+            return audio::exportcap::uninstall() && !audio::exportcap::hasRetainedState();
         });
         if (!ok) return false;
         release(mOwned.audio, "FMOD hooks", [] {
@@ -1103,9 +1107,7 @@ private:
         });
         if (!ok) return false;
         release(mOwned.runtime, "game runtime", [&runtime] {
-            bool const stopped = runtime.shutdown();
-            bool const drained = runtime.waitForActiveDetours(1000);
-            return stopped && drained;
+            return runtime.shutdown() && !runtime.hasRetainedState() && runtime.waitForActiveDetours(1000);
         });
         if (!ok) return false;
         release(mOwned.egl, "EGL overlay", [&overlay] {
@@ -1138,6 +1140,7 @@ private:
         release(mOwned.preview, "audio preview", audio::external::shutdownPreview);
         release(mOwned.cache, "audio cache", audio::external::shutdownAudioCache);
         if (!ok) return false;
+        exporting::shutdownSharedFrameWorkerPool();
         mOwned = {};
         ports::unregisterPortIfOwner(
             mGameAudioGainStage.get(),

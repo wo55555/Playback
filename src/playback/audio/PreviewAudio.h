@@ -19,8 +19,8 @@ void update(bool replayActive, bool replayPaused, bool replaySeeking, bool expor
 [[nodiscard]] bool shouldDropNewSounds();
 void               setShouldDropNewSounds(bool drop);
 
-// Takes the gain off the mixer again and returns to the pass-through state.
-void reset();
+// A failed detach preserves playback state; retry before unbinding the stage.
+[[nodiscard]] bool reset();
 // Clears transient clip-mute and drop-new-sounds flags while preserving user mute/volume/silent-while-paused
 // preferences.
 void resetPlaybackState();

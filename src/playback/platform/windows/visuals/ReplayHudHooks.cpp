@@ -155,11 +155,12 @@ static bool tryReleaseReplayHudHooks() {
     removeListener(gAfterUiHighest);
     removeListener(gAfterUiLowest);
     gInModHudRender = false;
-    bool optionsRestored;
     {
+        // Finish any lazy wrap that passed the installed check. New wraps are disabled until reinstall.
         std::lock_guard optionsLock(gOptionsMutex);
-        optionsRestored = playback::game::compat::tryUnwrapOptionsHideHud();
     }
+    // Let render callbacks finish while the detour drains. Keep cleanup pending on timeout.
+    bool const optionsRestored = playback::game::compat::tryUnwrapOptionsHideHud();
     if (gSpectatorOk && ActorIsSpectatorHook::unhook()) gSpectatorOk = false;
     if (gSurvivalUiOk && HudShowSurvivalUiHook::unhook()) gSurvivalUiOk = false;
     gCleanupPending = !optionsRestored || gAfterUiHighest || gAfterUiLowest || gSpectatorOk || gSurvivalUiOk;

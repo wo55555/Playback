@@ -79,9 +79,14 @@ void update(bool replayActive, bool replayPaused, bool replaySeeking, bool expor
     checkGainResult(ports::applyGameAudioGain(gain, !exporting));
 }
 
-void reset() {
+[[nodiscard]] bool reset() {
+    if (auto* stage = ports::tryGameAudioGainStage(); stage && !stage->reset()) {
+        ports::logWarn("Preview audio: gain stage reset incomplete; retry before teardown");
+        return false;
+    }
     resetPlaybackState();
-    checkGainResult(ports::resetGameAudioGain());
+    checkGainResult(true);
+    return true;
 }
 
 } // namespace playback::audio::preview

@@ -187,6 +187,7 @@ public:
     [[nodiscard]] bool flushGameThreadTasks(uint32_t timeoutMs = 1000);
     // On timeout the runtime stays stopped; retain callback owners and retry shutdown.
     [[nodiscard]] bool shutdown();
+    [[nodiscard]] bool hasRetainedState() const noexcept;
     [[nodiscard]] bool waitForActiveDetours(int timeoutMs = 500) const noexcept;
 
     void setTickCallback(TickCallback cb);
@@ -496,6 +497,7 @@ private:
     ~AndroidGameRuntime();
 
     struct HookOwner;
+    struct PackOwnership;
     struct ProxyRegistry;
 
     static constexpr size_t kNetworkIdentifierBytes = 0xb0;
@@ -925,6 +927,7 @@ private:
 
     std::atomic<bool>     mResourcePackRepoReady{false};
     mutable std::mutex    mResourcePackMutex;
+    std::unique_ptr<PackOwnership> mPackOwnership;
     std::filesystem::path mActivePackMountDir;
     std::filesystem::path mActivePackSharedTempDir;
 };

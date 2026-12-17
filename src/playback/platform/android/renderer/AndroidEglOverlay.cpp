@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -49,12 +50,43 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace playback::platform::android {
 
 namespace {
 
 using EglSwapBuffersFn = unsigned int (*)(void*, void*);
+
+// The runtime hands the singleton a one-shot request, possibly from a non-GL thread.
+std::atomic<bool> gExportFboReleasePending{false};
+
+#if defined(__ANDROID__)
+struct RetiredExportFbo {
+    EGLContext owner;
+    GLuint     fbo, color, depth;
+
+    void destroy() const {
+        if (fbo) glDeleteFramebuffers(1, &fbo);
+        if (color) glDeleteTextures(1, &color);
+        if (depth) glDeleteRenderbuffers(1, &depth);
+    }
+};
+
+// Access only under the backend claim. A different draw context may take over before the owner swaps again.
+auto& retiredExportFbos() {
+    static auto* const retired = new std::vector<RetiredExportFbo>;
+    return *retired;
+}
+
+void releaseRetiredExportFbos(EGLContext current) {
+    std::erase_if(retiredExportFbos(), [current](RetiredExportFbo const& target) {
+        if (target.owner != current) return false;
+        target.destroy();
+        return true;
+    });
+}
+#endif
 
 inline void* loadOrigPtr(void* const& slot) noexcept {
 #if defined(__clang__) || defined(__GNUC__)
@@ -806,6 +838,10 @@ bool AndroidEglOverlay::uninstallHook() {
     bool const abandonBackend = std::exchange(mTeardownPending, false);
     lock.unlock();
     if (abandonBackend) shutdownImGui();
+#if defined(__ANDROID__)
+    retiredExportFbos().clear();
+#endif
+    gExportFboReleasePending.store(false, std::memory_order_release);
     setSeekFreezeCaptureArmed(false);
     mThumbnailLoader.stop();
     lock.lock();
@@ -1228,16 +1264,15 @@ void AndroidEglOverlay::clearThumbnailTextures(bool deleteGlObjects) {
 
 void AndroidEglOverlay::clearExportOffscreenFbo(bool deleteGlObjects) {
 #if defined(__ANDROID__)
+    RetiredExportFbo const
+        target{mBoundEglContext, mExportOffscreenFbo, mExportOffscreenColorTex, mExportOffscreenDepthRbo};
     if (deleteGlObjects) {
-        if (mExportOffscreenFbo != 0) {
-            glDeleteFramebuffers(1, &mExportOffscreenFbo);
-        }
-        if (mExportOffscreenColorTex != 0) {
-            glDeleteTextures(1, &mExportOffscreenColorTex);
-        }
-        if (mExportOffscreenDepthRbo != 0) {
-            glDeleteRenderbuffers(1, &mExportOffscreenDepthRbo);
-        }
+        target.destroy();
+        gExportFboReleasePending.store(false, std::memory_order_release);
+    } else if (isHooked() && target.owner != EGL_NO_CONTEXT && target.fbo) {
+        // Transfer the pending release to the old context before reusing the active slot.
+        retiredExportFbos().push_back(target);
+        gExportFboReleasePending.store(false, std::memory_order_release);
     }
 #else
     (void)deleteGlObjects;
@@ -1303,6 +1338,8 @@ AndroidEglOverlay::ExportOffscreenPass AndroidEglOverlay::beginExportOffscreenPa
     }
     // Even a failed allocation must release the claim and wake a pending uninstall.
     ExportOffscreenPass pass(this, 0);
+    releaseRetiredExportFbos(currentCtx);
+    if (gExportFboReleasePending.load(std::memory_order_acquire)) clearExportOffscreenFbo(true);
     pass.mFbo = acquireExportOffscreenFbo(width, height);
     if (!pass) return {};
     return pass;
@@ -1420,6 +1457,7 @@ void AndroidEglOverlay::presentExportOffscreenFboToDefault() {
 
 void AndroidEglOverlay::releaseExportOffscreenFbo() {
     std::unique_lock lock(mSwapMutex);
+    gExportFboReleasePending.store(true, std::memory_order_release);
     if (!isHooked() || mBackendBusy || !onOwningContext()) return;
     mBackendBusy = true;
     ExportOffscreenPass pass(this, mExportOffscreenFbo);
@@ -1901,14 +1939,18 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
         invalidateEglReadiness();
     } else {
         // Only a validated draw surface can take over the serialized backend.
+        releaseRetiredExportFbos(currentCtx);
         if (mBoundEglContext != EGL_NO_CONTEXT && currentCtx != mBoundEglContext) {
             shutdownImGui();
             // Account only for our own invalidation, never a concurrent pause/uninstall.
             ++generation;
         } else if (currentCtx == mBoundEglContext) {
             // EGL permits the same context to migrate between render threads.
-            std::lock_guard ownerLock(mSwapMutex);
-            mBackendThread = std::this_thread::get_id();
+            {
+                std::lock_guard ownerLock(mSwapMutex);
+                mBackendThread = std::this_thread::get_id();
+            }
+            if (gExportFboReleasePending.load(std::memory_order_acquire)) clearExportOffscreenFbo(true);
         }
         mSurfaceWidth.store(w, std::memory_order_relaxed);
         mSurfaceHeight.store(h, std::memory_order_relaxed);

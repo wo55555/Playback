@@ -757,7 +757,7 @@ bool D3D12FrameTapBackend::capture(
     ID3D12Resource* copySource = source;
     if (factor >= 2) {
         auto const incoming = static_cast<D3D12_RESOURCE_STATES>(sourceState);
-        transition(source, incoming, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        transition(source, incoming, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         bool const dispatched = slot->downsampler->dispatch(
             commandList,
             source,
@@ -767,7 +767,7 @@ bool D3D12FrameTapBackend::capture(
             factor,
             alphaKey
         );
-        transition(source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, incoming);
+        transition(source, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, incoming);
         if (!dispatched) {
             mImpl->frameTap.fail(*capture, FrameTapError::BackendUnavailable, "D3D12 downsample dispatch failed");
             slot->state = Impl::SlotState::Retired;

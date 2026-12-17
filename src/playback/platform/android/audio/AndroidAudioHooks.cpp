@@ -2,6 +2,7 @@
 
 #include "playback/platform/android/audio/AndroidAudioHooks.h"
 #include "playback/audio/AudioHooks.h"
+#include "playback/audio/ExportAudioCapture.h"
 #include "playback/audio/FmodMinimal.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
@@ -398,7 +399,9 @@ FmodCallScope::~FmodCallScope() {
 
 void setJavaVm(void* javaVm) noexcept { gJavaVm.store(javaVm, std::memory_order_release); }
 
-bool hasRetainedState() noexcept { return gChangingHooks.test() || needsDrain(); }
+bool hasRetainedState() noexcept {
+    return gChangingHooks.test() || needsDrain() || currentSystemSnapshot().system || exportcap::hasRetainedState();
+}
 
 bool install() {
 #if defined(PLAYBACK_ANDROID_PRELOADER)
@@ -451,11 +454,13 @@ bool install() {
 
 namespace {
 bool detachAndDrain() {
-    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     {
         std::lock_guard lock(gHookMutex);
         gDrainPending = true;
     }
+    // DSP detach retries need the live generation, FMOD API and original entry points.
+    if (!preview::reset() || exportcap::hasRetainedState()) return false;
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     {
         std::lock_guard lock(gSystemMutex);
         gCallbacksEnabled.store(false);
@@ -493,7 +498,6 @@ bool detachAndDrain() {
         std::lock_guard lock(gSystemMutex);
         gFmodSystemOff = -1;
     }
-    preview::reset();
     gApi = {};
 #if defined(PLAYBACK_ANDROID_PRELOADER)
     gCppPlaySound = nullptr;

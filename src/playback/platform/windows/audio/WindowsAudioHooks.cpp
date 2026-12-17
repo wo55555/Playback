@@ -1,5 +1,6 @@
 #include "playback/audio/AudioHooks.h"
 
+#include "playback/audio/ExportAudioCapture.h"
 #include "playback/audio/FmodMinimal.h"
 #include "playback/audio/PreviewAudio.h"
 
@@ -394,6 +395,12 @@ bool install() {
 }
 
 static bool tryUninstall() {
+    // Keep tracking the FMOD system and its generation until every DSP can be detached.
+    if (!preview::reset() || exportcap::hasRetainedState()) {
+        ports::logError("Windows audio hooks: audio cleanup pending; retaining FMOD system for retry");
+        return false;
+    }
+
     // Attempt every removal before retiring state shared by the remaining detours.
     std::array const removed{
         removeHook(gPlaySoundHook, &playSoundDetour),
@@ -406,7 +413,6 @@ static bool tryUninstall() {
     };
     if (!std::ranges::all_of(removed, std::identity{})) return false;
 
-    preview::reset();
     {
         std::lock_guard lock(gSystemMutex);
         gCapturing = false;

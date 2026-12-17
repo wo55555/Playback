@@ -1080,10 +1080,11 @@ static_assert(offsetof(ReplayPackIdentity, type) == 40 && sizeof(ReplayPackIdent
     return a.rprIsResourcePackLoadedSlot >= 0 && a.rprIsResourcePackLoadedVa != 0;
 }
 
-[[nodiscard]] bool repositoryAcceptedReplayPacks(
+[[nodiscard]] bool repositoryMatchesReplayPacks(
     void*                                  repository,
     AndroidGameAnchors const&              a,
-    std::vector<ReplayPackIdentity> const& expected
+    std::vector<ReplayPackIdentity> const& expected,
+    bool                                   shouldBeLoaded
 ) {
     if (!repository || !canVerifyReplayPacks(a)) return false;
     using IsResourcePackLoaded = bool (*)(void*, ReplayPackIdentity const*, uint8_t const*);
@@ -1092,7 +1093,7 @@ static_assert(offsetof(ReplayPackIdentity, type) == 40 && sizeof(ReplayPackIdent
     );
     constexpr uint8_t worldOrigin = 5; // PackOrigin::World, excluding installed/cache duplicates.
     return loaded && !expected.empty() && std::all_of(expected.begin(), expected.end(), [&](auto const& id) {
-               return loaded(repository, &id, &worldOrigin);
+               return loaded(repository, &id, &worldOrigin) == shouldBeLoaded;
            });
 }
 
@@ -1309,19 +1310,90 @@ void actorRenderDispatcherRender3Detour(void* self, void* ctx, void* actor, bool
 }
 #endif
 
+// PreLoader can free a trampoline inside unhook. Count waiters separately from
+// leases so they can resume at the restored entry point after the patch is gone.
+struct HookHandle;
+struct RuntimeDispatch {
+    std::mutex              mutex;
+    std::condition_variable changed;
+    std::atomic<unsigned>   active{0};
+    std::atomic<bool>       admitting{true};
+    unsigned                leases{};
+    HookHandle*             installed{};
+};
+auto&                 gDispatch = *new RuntimeDispatch;
+thread_local unsigned gLeaseDepth{};
+
+struct DispatchRoute {
+    void*  restored{};
+    void** dormantOriginal{};
+};
+
+struct TrampolineLease {
+    bool  leased{};
+    void* bypass{};
+
+    explicit TrampolineLease(DispatchRoute const* route = nullptr) {
+        ++gDispatch.active;
+        std::unique_lock lock(gDispatch.mutex);
+        // A nested detour must be allowed to finish its parent's lease.
+        gDispatch.changed.wait(lock, [] { return gDispatch.admitting.load() || gLeaseDepth; });
+        if (route && route->restored) {
+            bypass = route->restored;
+            return;
+        }
+        ++gLeaseDepth;
+        ++gDispatch.leases;
+        leased = true;
+        if (route && route->dormantOriginal) bypass = loadOrigPtr(*route->dormantOriginal);
+    }
+    ~TrampolineLease() {
+        std::lock_guard lock(gDispatch.mutex);
+        if (leased) {
+            --gLeaseDepth;
+            if (--gDispatch.leases == 0) gDispatch.changed.notify_all();
+        }
+        --gDispatch.active;
+    }
+    TrampolineLease(TrampolineLease const&)            = delete;
+    TrampolineLease& operator=(TrampolineLease const&) = delete;
+};
+
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+struct HookEntry {
+    pl::memory::FuncPtr detour;
+    DispatchRoute*      route;
+};
+
+template <auto Fn>
+struct RuntimeEntry;
+template <class R, class... Args, R (*Fn)(Args...)>
+struct RuntimeEntry<Fn> {
+    static inline DispatchRoute route{};
+    static R                    dispatch(Args... args) {
+        TrampolineLease lease(&route);
+        if (lease.bypass) return reinterpret_cast<decltype(Fn)>(lease.bypass)(args...);
+        return Fn(args...);
+    }
+};
+
+template <auto Fn>
+HookEntry hookEntry() {
+    return {reinterpret_cast<pl::memory::FuncPtr>(&RuntimeEntry<Fn>::dispatch), &RuntimeEntry<Fn>::route};
+}
+
 template <size_t Index>
 bool containerIsStillValidDetour(void* ctrl) {
     return AndroidGameRuntime::instance().onContainerIsStillValid(Index, ctrl);
 }
 
 template <size_t... Indices>
-constexpr std::array<ContainerIsStillValidFn, sizeof...(Indices)>
+std::array<HookEntry, sizeof...(Indices)>
 makeContainerIsStillValidTrampolines(std::index_sequence<Indices...>) noexcept {
-    return {&containerIsStillValidDetour<Indices>...};
+    return {hookEntry<&containerIsStillValidDetour<Indices>>()...};
 }
 
-constexpr auto kContainerIsStillValidTrampolines =
+auto const kContainerIsStillValidTrampolines =
     makeContainerIsStillValidTrampolines(std::make_index_sequence<AndroidGameRuntime::kMaxContainerKeepOpenHooks>{});
 #endif
 
@@ -1344,12 +1416,73 @@ alignas(8) void const* const kProxyDispatcherVtable[4] = {
 };
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+// Slots have singleton lifetime. Never transfer an installed registration into
+// a temporary whose destructor cannot report an unhook failure.
+struct HookHandle {
+    pl::memory::FuncPtr target{};
+    HookEntry           entry{};
+    void**              original{};
+    HookHandle*         next{};
+
+    [[nodiscard]] bool tryUnhook() {
+        // Caller owns the dispatch lock and has drained all trampoline users.
+        if (!target) return true;
+        if (!pl::memory::unhook(target, entry.detour)) return false;
+        *entry.route = {target, nullptr};
+        clearOrigPtr(*original);
+        auto** link = &gDispatch.installed;
+        while (*link != this) link = &(*link)->next;
+        *link  = next;
+        target = nullptr;
+        return true;
+    }
+
+    void reset() {
+        std::unique_lock lock(gDispatch.mutex);
+        if (!target) return;
+        entry.route->dormantOriginal = original;
+        if (!gDispatch.admitting.exchange(false)) return;
+        // Optional disables can run inside an update, or with a feature lock
+        // held. Never wait for our own lease; retain the registration for retry.
+        bool const idle     = !gLeaseDepth && gDispatch.changed.wait_for(lock, std::chrono::milliseconds(20), [] {
+            return gDispatch.leases == 0;
+        });
+        bool const removed  = idle && tryUnhook();
+        gDispatch.admitting = true;
+        gDispatch.changed.notify_all();
+        lock.unlock();
+        if (!removed) ports::logWarn("AndroidGameRuntime: optional hook retained for retry");
+    }
+
+    bool install(pl::memory::FuncPtr address, HookEntry replacement, void** slot, pl::memory::HookPriority priority) {
+        std::unique_lock lock(gDispatch.mutex);
+        if (!gDispatch.admitting) return false;
+        if (target) {
+            if (target != address || entry.detour != replacement.detour || !loadOrigPtr(*original)) return false;
+            entry.route->dormantOriginal = nullptr;
+            return true;
+        }
+        clearOrigPtr(*slot);
+        if (pl::memory::hook(address, replacement.detour, slot, priority) != 0) return false;
+        target              = address;
+        entry               = replacement;
+        original            = slot;
+        *entry.route        = {};
+        next                = gDispatch.installed;
+        gDispatch.installed = this;
+        if (loadOrigPtr(*slot)) return true;
+        lock.unlock();
+        reset();
+        return false;
+    }
+};
+
 bool installDetour(
     uintptr_t                 targetVa,
     AndroidGameAnchors const& anchors,
-    pl::memory::FuncPtr       detourFn,
+    HookEntry                 detourFn,
     void*&                    origSlot,
-    pl::memory::HookHandle&   hookSlot,
+    HookHandle&               hookSlot,
     std::atomic<bool>&        hookedFlag,
     std::string_view          name
 ) {
@@ -1357,20 +1490,15 @@ bool installDetour(
         ports::logWarn("AndroidGameRuntime: {} anchor unresolved; hook skipped", name);
         return false;
     }
-    clearOrigPtr(origSlot);
-    pl::memory::HookHandle handle(
-        reinterpret_cast<pl::memory::FuncPtr>(stripTag(targetVa)),
-        detourFn,
-        &origSlot,
-        pl::memory::HookPriority::Normal
-    );
-    if (handle.installed() && loadOrigPtr(origSlot) != nullptr) {
-        hookSlot = std::move(handle);
+    if (hookSlot.install(
+            reinterpret_cast<pl::memory::FuncPtr>(stripTag(targetVa)),
+            detourFn,
+            &origSlot,
+            pl::memory::HookPriority::Normal
+        )) {
         hookedFlag.store(true, std::memory_order_release);
         return true;
     }
-    handle.reset();
-    clearOrigPtr(origSlot);
     ports::logWarn("AndroidGameRuntime: failed to hook {}", name);
     return false;
 }
@@ -1378,46 +1506,43 @@ bool installDetour(
 
 } // namespace
 
+struct AndroidGameRuntime::PackOwnership {
+    std::vector<ReplayPackIdentity> identities;
+};
+
 struct AndroidGameRuntime::HookOwner {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-    pl::memory::HookHandle updateHook;
-    pl::memory::HookHandle levelTickHook;
-    pl::memory::HookHandle packetHook;
-    pl::memory::HookHandle mscTickHook;
-    pl::memory::HookHandle smscTickHook;
-    pl::memory::HookHandle serverSubTickHook;
-    pl::memory::HookHandle createPacketHook;
-    pl::memory::HookHandle optionsGetHideHudHook;
-    pl::memory::HookHandle scHandleEventHook;
-    pl::memory::HookHandle scBind4Hook;
-    pl::memory::HookHandle hscTickHook;
-    pl::memory::HookHandle lrcCameraPosUpdaterHook;
-    pl::memory::HookHandle lrpGetFovHook;
-    pl::memory::HookHandle dimensionGetTimeOfDayHook;
-    pl::memory::HookHandle lrpTickRainHook;
-    pl::memory::HookHandle theEndDimensionTickHook;
-    pl::memory::HookHandle extractRenderTextObjectsHook{};
-    pl::memory::HookHandle screenViewRenderHook{};
-    pl::memory::HookHandle particleEngineTickHook{};
-    pl::memory::HookHandle sceneClearPassCreateHook{};
-    pl::memory::HookHandle lrcRenderSkyHook{};
-    pl::memory::HookHandle lrcRenderCloudsHook{};
-    pl::memory::HookHandle bgfxGlSubmitHook{};
-    pl::memory::HookHandle bgfxGlContextResizeHook{};
-    pl::memory::HookHandle mcUpdateGraphicsHook{};
-    pl::memory::HookHandle timerAdvanceTimeHook{};
-    pl::memory::HookHandle clientInstanceOnTickHook{};
-    pl::memory::HookHandle gameRendererRenderCurrentFrameHook{};
-    pl::memory::HookHandle renderChunkEndRebuildHook{};
-    pl::memory::HookHandle ssfUpdateHook{};
-    pl::memory::HookHandle ssfLoadFromMemoryHook{};
-    pl::memory::HookHandle ssfUpdateThunkHook{};
-    pl::memory::HookHandle ssfStreamPauseHook{};
-    pl::memory::HookHandle actorRenderDispatcherRender6Hook{};
-    pl::memory::HookHandle actorRenderDispatcherRender5Hook{};
-    pl::memory::HookHandle actorRenderDispatcherRender3Hook{};
-    std::array<pl::memory::HookHandle, AndroidGameRuntime::kMaxContainerKeepOpenHooks> containerIsStillValidHooks;
+    HookHandle updateHook, levelTickHook, packetHook, mscTickHook, smscTickHook, serverSubTickHook;
+    HookHandle createPacketHook, optionsGetHideHudHook, scHandleEventHook, scBind4Hook, hscTickHook;
+    HookHandle lrcCameraPosUpdaterHook, lrpGetFovHook, dimensionGetTimeOfDayHook, lrpTickRainHook;
+    HookHandle theEndDimensionTickHook, extractRenderTextObjectsHook, screenViewRenderHook, particleEngineTickHook;
+    HookHandle sceneClearPassCreateHook, lrcRenderSkyHook, lrcRenderCloudsHook;
+    HookHandle bgfxGlSubmitHook, bgfxGlContextResizeHook, mcUpdateGraphicsHook, timerAdvanceTimeHook;
+    HookHandle clientInstanceOnTickHook, gameRendererRenderCurrentFrameHook, renderChunkEndRebuildHook;
+    HookHandle ssfUpdateHook, ssfLoadFromMemoryHook, ssfUpdateThunkHook, ssfStreamPauseHook;
+    HookHandle actorRenderDispatcherRender6Hook, actorRenderDispatcherRender5Hook, actorRenderDispatcherRender3Hook;
+    std::array<HookHandle, AndroidGameRuntime::kMaxContainerKeepOpenHooks> containerIsStillValidHooks;
 #endif
+
+    [[nodiscard]] bool tryUnhook() {
+        std::unique_lock lock(gDispatch.mutex);
+        if (!gDispatch.admitting.exchange(false)) return false;
+        bool ok = !gLeaseDepth && gDispatch.changed.wait_for(lock, std::chrono::milliseconds(1000), [] {
+            return gDispatch.leases == 0;
+        });
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+        bool const drained = ok;
+        for (auto* hook = gDispatch.installed; hook;) {
+            auto* next                         = hook->next;
+            hook->entry.route->dormantOriginal = hook->original;
+            if (drained && !hook->tryUnhook()) ok = false;
+            hook = next;
+        }
+#endif
+        gDispatch.admitting = true;
+        gDispatch.changed.notify_all();
+        return ok;
+    }
 };
 
 // Permanent storage for per-dispatcher proxy wrappers.
@@ -1489,7 +1614,7 @@ AndroidGameRuntime::~AndroidGameRuntime() = default;
 bool AndroidGameRuntime::initialize() {
     std::unique_lock lock(mLifecycleMutex);
     if (mInitialized) {
-        return mAnchors.mcpeFound && mUpdateHooked.load(std::memory_order_acquire);
+        return !mStopping.load() && mAnchors.mcpeFound && mUpdateHooked.load(std::memory_order_acquire);
     }
 
     mStopping.store(false, std::memory_order_release);
@@ -1523,19 +1648,14 @@ bool AndroidGameRuntime::initialize() {
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     if (isCodePtrInImage(mDetourAnchors.ciUpdateVa, mDetourAnchors)) {
-        clearOrigPtr(mOrigUpdate);
-        pl::memory::HookHandle handle(
-            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.ciUpdateVa)),
-            reinterpret_cast<pl::memory::FuncPtr>(&clientInstanceUpdateDetour),
-            &mOrigUpdate,
-            pl::memory::HookPriority::High
-        );
-        if (handle.installed() && loadOrigPtr(mOrigUpdate) != nullptr) {
-            mHookOwner->updateHook = std::move(handle);
+        if (mHookOwner->updateHook.install(
+                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.ciUpdateVa)),
+                hookEntry<&clientInstanceUpdateDetour>(),
+                &mOrigUpdate,
+                pl::memory::HookPriority::High
+            )) {
             mUpdateHooked.store(true, std::memory_order_release);
         } else {
-            handle.reset();
-            clearOrigPtr(mOrigUpdate);
             ports::logWarn("AndroidGameRuntime: failed to hook ClientInstance::update");
         }
     } else {
@@ -1543,19 +1663,14 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.levelTickVa, mDetourAnchors)) {
-        clearOrigPtr(mOrigLevelTick);
-        pl::memory::HookHandle handle(
-            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.levelTickVa)),
-            reinterpret_cast<pl::memory::FuncPtr>(&levelTickDetour),
-            &mOrigLevelTick,
-            pl::memory::HookPriority::Normal
-        );
-        if (handle.installed() && loadOrigPtr(mOrigLevelTick) != nullptr) {
-            mHookOwner->levelTickHook = std::move(handle);
+        if (mHookOwner->levelTickHook.install(
+                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.levelTickVa)),
+                hookEntry<&levelTickDetour>(),
+                &mOrigLevelTick,
+                pl::memory::HookPriority::Normal
+            )) {
             mLevelTickHooked.store(true, std::memory_order_release);
         } else {
-            handle.reset();
-            clearOrigPtr(mOrigLevelTick);
             ports::logWarn("AndroidGameRuntime: failed to hook Level::tick");
         }
     } else {
@@ -1563,20 +1678,16 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.loopbackSendVa, mDetourAnchors)) {
-        clearOrigPtr(mOrigLoopbackSend);
-        pl::memory::HookHandle handle(
-            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.loopbackSendVa)),
-            reinterpret_cast<pl::memory::FuncPtr>(&loopbackSendDetour),
-            &mOrigLoopbackSend,
-            // Match ClientInstance::update so replay packet isolation runs before Normal-priority observers and taps.
-            pl::memory::HookPriority::High
-        );
-        if (handle.installed() && loadOrigPtr(mOrigLoopbackSend) != nullptr) {
-            mHookOwner->packetHook = std::move(handle);
+        if (mHookOwner->packetHook.install(
+                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.loopbackSendVa)),
+                hookEntry<&loopbackSendDetour>(),
+                &mOrigLoopbackSend,
+                // Match ClientInstance::update so replay packet isolation runs before Normal-priority observers and
+                // taps.
+                pl::memory::HookPriority::High
+            )) {
             mLoopbackSendHooked.store(true, std::memory_order_release);
         } else {
-            handle.reset();
-            clearOrigPtr(mOrigLoopbackSend);
             ports::logWarn("AndroidGameRuntime: failed to hook LoopbackPacketSender::send");
         }
     } else {
@@ -1584,19 +1695,14 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.mscTickVa, mDetourAnchors) && mDetourAnchors.mscScreenModelOff >= 0) {
-        clearOrigPtr(mOrigMscTick);
-        pl::memory::HookHandle handle(
-            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.mscTickVa)),
-            reinterpret_cast<pl::memory::FuncPtr>(&minecraftScreenControllerTickDetour),
-            &mOrigMscTick,
-            pl::memory::HookPriority::Normal
-        );
-        if (handle.installed() && loadOrigPtr(mOrigMscTick) != nullptr) {
-            mHookOwner->mscTickHook = std::move(handle);
+        if (mHookOwner->mscTickHook.install(
+                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.mscTickVa)),
+                hookEntry<&minecraftScreenControllerTickDetour>(),
+                &mOrigMscTick,
+                pl::memory::HookPriority::Normal
+            )) {
             mMscTickHooked.store(true, std::memory_order_release);
         } else {
-            handle.reset();
-            clearOrigPtr(mOrigMscTick);
             ports::logWarn("AndroidGameRuntime: failed to hook MinecraftScreenController::tick");
         }
     } else {
@@ -1606,19 +1712,14 @@ bool AndroidGameRuntime::initialize() {
     if (isCodePtrInImage(mDetourAnchors.smscTickVa, mDetourAnchors)
         && stripTag(mDetourAnchors.smscTickVa) != stripTag(mDetourAnchors.mscTickVa)
         && mDetourAnchors.mscScreenModelOff >= 0) {
-        clearOrigPtr(mOrigSmscTick);
-        pl::memory::HookHandle handle(
-            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.smscTickVa)),
-            reinterpret_cast<pl::memory::FuncPtr>(&startMenuScreenControllerTickDetour),
-            &mOrigSmscTick,
-            pl::memory::HookPriority::Normal
-        );
-        if (handle.installed() && loadOrigPtr(mOrigSmscTick) != nullptr) {
-            mHookOwner->smscTickHook = std::move(handle);
+        if (mHookOwner->smscTickHook.install(
+                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.smscTickVa)),
+                hookEntry<&startMenuScreenControllerTickDetour>(),
+                &mOrigSmscTick,
+                pl::memory::HookPriority::Normal
+            )) {
             mSmscTickHooked.store(true, std::memory_order_release);
         } else {
-            handle.reset();
-            clearOrigPtr(mOrigSmscTick);
             ports::logWarn("AndroidGameRuntime: failed to hook StartMenuScreenController::tick");
         }
     } else {
@@ -1626,19 +1727,14 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.serverLevelSubTickVa, mDetourAnchors)) {
-        clearOrigPtr(mOrigServerLevelSubTick);
-        pl::memory::HookHandle handle(
-            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.serverLevelSubTickVa)),
-            reinterpret_cast<pl::memory::FuncPtr>(&serverLevelSubTickDetour),
-            &mOrigServerLevelSubTick,
-            pl::memory::HookPriority::Normal
-        );
-        if (handle.installed() && loadOrigPtr(mOrigServerLevelSubTick) != nullptr) {
-            mHookOwner->serverSubTickHook = std::move(handle);
+        if (mHookOwner->serverSubTickHook.install(
+                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.serverLevelSubTickVa)),
+                hookEntry<&serverLevelSubTickDetour>(),
+                &mOrigServerLevelSubTick,
+                pl::memory::HookPriority::Normal
+            )) {
             mServerSubTickHooked.store(true, std::memory_order_release);
         } else {
-            handle.reset();
-            clearOrigPtr(mOrigServerLevelSubTick);
             ports::logWarn("AndroidGameRuntime: failed to hook ServerLevel::_subTick");
         }
     } else {
@@ -1647,20 +1743,15 @@ bool AndroidGameRuntime::initialize() {
 
     if (isCodePtrInImage(mDetourAnchors.mcPacketsCreatePacketVa, mDetourAnchors) && mDetourAnchors.packetHandlerOff >= 0
         && mDetourAnchors.dispatcherHandleSlot == 2) {
-        clearOrigPtr(mOrigCreatePacket);
-        pl::memory::HookHandle handle(
-            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.mcPacketsCreatePacketVa)),
-            reinterpret_cast<pl::memory::FuncPtr>(&createPacketDetour),
-            &mOrigCreatePacket,
-            // Match the desktop createPacket hook so replay wrapping runs before other packet observers.
-            pl::memory::HookPriority::Highest
-        );
-        if (handle.installed() && loadOrigPtr(mOrigCreatePacket) != nullptr) {
-            mHookOwner->createPacketHook = std::move(handle);
+        if (mHookOwner->createPacketHook.install(
+                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.mcPacketsCreatePacketVa)),
+                hookEntry<&createPacketDetour>(),
+                &mOrigCreatePacket,
+                // Match the desktop createPacket hook so replay wrapping runs before other packet observers.
+                pl::memory::HookPriority::Highest
+            )) {
             mCreatePacketHooked.store(true, std::memory_order_release);
         } else {
-            handle.reset();
-            clearOrigPtr(mOrigCreatePacket);
             ports::logWarn("AndroidGameRuntime: failed to hook MinecraftPackets::createPacket");
         }
     } else {
@@ -1670,19 +1761,14 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.optionsGetHideHudVa, mDetourAnchors)) {
-        clearOrigPtr(mOrigOptionsGetHideHud);
-        pl::memory::HookHandle handle(
-            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.optionsGetHideHudVa)),
-            reinterpret_cast<pl::memory::FuncPtr>(&optionsGetHideHudDetour),
-            &mOrigOptionsGetHideHud,
-            pl::memory::HookPriority::Normal
-        );
-        if (handle.installed() && loadOrigPtr(mOrigOptionsGetHideHud) != nullptr) {
-            mHookOwner->optionsGetHideHudHook = std::move(handle);
+        if (mHookOwner->optionsGetHideHudHook.install(
+                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.optionsGetHideHudVa)),
+                hookEntry<&optionsGetHideHudDetour>(),
+                &mOrigOptionsGetHideHud,
+                pl::memory::HookPriority::Normal
+            )) {
             mOptionsGetHideHudHooked.store(true, std::memory_order_release);
         } else {
-            handle.reset();
-            clearOrigPtr(mOrigOptionsGetHideHud);
             ports::logWarn("AndroidGameRuntime: failed to hook OptionRegistry::getHideHud");
         }
     } else {
@@ -1690,19 +1776,14 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.scHandleEventVa, mDetourAnchors)) {
-        clearOrigPtr(mOrigScHandleEvent);
-        pl::memory::HookHandle handle(
-            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.scHandleEventVa)),
-            reinterpret_cast<pl::memory::FuncPtr>(&screenControllerHandleEventDetour),
-            &mOrigScHandleEvent,
-            pl::memory::HookPriority::Normal
-        );
-        if (handle.installed() && loadOrigPtr(mOrigScHandleEvent) != nullptr) {
-            mHookOwner->scHandleEventHook = std::move(handle);
+        if (mHookOwner->scHandleEventHook.install(
+                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.scHandleEventVa)),
+                hookEntry<&screenControllerHandleEventDetour>(),
+                &mOrigScHandleEvent,
+                pl::memory::HookPriority::Normal
+            )) {
             mScHandleEventHooked.store(true, std::memory_order_release);
         } else {
-            handle.reset();
-            clearOrigPtr(mOrigScHandleEvent);
             ports::logWarn("AndroidGameRuntime: failed to hook ScreenController::handleEvent");
         }
     } else {
@@ -1712,19 +1793,14 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.scBind4Va, mDetourAnchors)) {
-        clearOrigPtr(mOrigScBind4);
-        pl::memory::HookHandle handle(
-            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.scBind4Va)),
-            reinterpret_cast<pl::memory::FuncPtr>(&screenControllerBind4Detour),
-            &mOrigScBind4,
-            pl::memory::HookPriority::Normal
-        );
-        if (handle.installed() && loadOrigPtr(mOrigScBind4) != nullptr) {
-            mHookOwner->scBind4Hook = std::move(handle);
+        if (mHookOwner->scBind4Hook.install(
+                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.scBind4Va)),
+                hookEntry<&screenControllerBind4Detour>(),
+                &mOrigScBind4,
+                pl::memory::HookPriority::Normal
+            )) {
             mScBindHooked.store(true, std::memory_order_release);
         } else {
-            handle.reset();
-            clearOrigPtr(mOrigScBind4);
             ports::logWarn("AndroidGameRuntime: failed to hook ScreenController::bind");
         }
     } else {
@@ -1732,19 +1808,14 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.hscTickVa, mDetourAnchors)) {
-        clearOrigPtr(mOrigHscTick);
-        pl::memory::HookHandle handle(
-            reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.hscTickVa)),
-            reinterpret_cast<pl::memory::FuncPtr>(&hudScreenControllerTickDetour),
-            &mOrigHscTick,
-            pl::memory::HookPriority::Normal
-        );
-        if (handle.installed() && loadOrigPtr(mOrigHscTick) != nullptr) {
-            mHookOwner->hscTickHook = std::move(handle);
+        if (mHookOwner->hscTickHook.install(
+                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.hscTickVa)),
+                hookEntry<&hudScreenControllerTickDetour>(),
+                &mOrigHscTick,
+                pl::memory::HookPriority::Normal
+            )) {
             mHscTickHooked.store(true, std::memory_order_release);
         } else {
-            handle.reset();
-            clearOrigPtr(mOrigHscTick);
             ports::logWarn("AndroidGameRuntime: failed to hook HudScreenController::tick");
         }
     } else {
@@ -1777,7 +1848,7 @@ bool AndroidGameRuntime::initialize() {
     if (installDetour(
             mDetourAnchors.lrcCameraPosUpdaterVa,
             mDetourAnchors,
-            reinterpret_cast<pl::memory::FuncPtr>(&lrcCameraPosUpdaterDetour),
+            hookEntry<&lrcCameraPosUpdaterDetour>(),
             mOrigLrcCameraPosUpdater,
             mHookOwner->lrcCameraPosUpdaterHook,
             mLrcCameraPosUpdaterHooked,
@@ -1793,7 +1864,7 @@ bool AndroidGameRuntime::initialize() {
     if (installDetour(
             mDetourAnchors.lrpGetFovVa,
             mDetourAnchors,
-            reinterpret_cast<pl::memory::FuncPtr>(&lrpGetFovDetour),
+            hookEntry<&lrpGetFovDetour>(),
             mOrigLrpGetFov,
             mHookOwner->lrpGetFovHook,
             mLrpGetFovHooked,
@@ -1805,7 +1876,7 @@ bool AndroidGameRuntime::initialize() {
     if (installDetour(
             mDetourAnchors.dimensionGetTimeOfDayVa,
             mDetourAnchors,
-            reinterpret_cast<pl::memory::FuncPtr>(&dimensionGetTimeOfDayDetour),
+            hookEntry<&dimensionGetTimeOfDayDetour>(),
             mOrigDimensionGetTimeOfDay,
             mHookOwner->dimensionGetTimeOfDayHook,
             mDimensionGetTimeOfDayHooked,
@@ -1817,7 +1888,7 @@ bool AndroidGameRuntime::initialize() {
     if (installDetour(
             mDetourAnchors.lrpTickRainVa,
             mDetourAnchors,
-            reinterpret_cast<pl::memory::FuncPtr>(&lrpTickRainDetour),
+            hookEntry<&lrpTickRainDetour>(),
             mOrigLrpTickRain,
             mHookOwner->lrpTickRainHook,
             mLrpTickRainHooked,
@@ -1829,7 +1900,7 @@ bool AndroidGameRuntime::initialize() {
     if (installDetour(
             mDetourAnchors.theEndDimensionTickVa,
             mDetourAnchors,
-            reinterpret_cast<pl::memory::FuncPtr>(&theEndDimensionTickDetour),
+            hookEntry<&theEndDimensionTickDetour>(),
             mOrigTheEndDimensionTick,
             mHookOwner->theEndDimensionTickHook,
             mTheEndDimensionTickHooked,
@@ -1845,7 +1916,7 @@ bool AndroidGameRuntime::initialize() {
         installDetour(
             mDetourAnchors.ssfLoadFromMemoryVa,
             mDetourAnchors,
-            reinterpret_cast<pl::memory::FuncPtr>(&ssfLoadFromMemoryDetour),
+            hookEntry<&ssfLoadFromMemoryDetour>(),
             mOrigSsfLoadFromMemory,
             mHookOwner->ssfLoadFromMemoryHook,
             mSsfLoadFromMemoryHooked,
@@ -1924,9 +1995,8 @@ bool AndroidGameRuntime::shutdown() {
     mSuppressServerSubTick.store(false, std::memory_order_release);
     mForceHideHud.store(false, std::memory_order_release);
     {
-        // Detach all registrations together, including optional hooks. Their normal
-        // disable helpers also clear original pointers and must wait for the drain.
-        HookOwner        retired;
+        // Fence installers that observed !mStopping, then release feature locks
+        // before waiting for any in-flight detour that might need them.
         std::scoped_lock lock(
             mLifecycleMutex,
             mHudVisibilityMutex,
@@ -1939,7 +2009,6 @@ bool AndroidGameRuntime::shutdown() {
             mFmodNrtMutex,
             mEntityRenderMutex
         );
-        if (mHookOwner) retired = std::move(*mHookOwner);
         mUpdateHooked.store(false, std::memory_order_release);
         mLevelTickHooked.store(false, std::memory_order_release);
         mLoopbackSendHooked.store(false, std::memory_order_release);
@@ -1963,7 +2032,11 @@ bool AndroidGameRuntime::shutdown() {
         mNameTagHooked.store(false, std::memory_order_release);
         mBgfxGlContextResizeHooked.store(false, std::memory_order_release);
         mBgfxResizeHooked.store(false, std::memory_order_release);
-    } // Release the locks before retired unhooks, then drain without holding any locks.
+    }
+    if (!mHookOwner->tryUnhook()) {
+        ports::logError("AndroidGameRuntime: trampoline drain or unhook failed; retaining hooks for retry");
+        return false;
+    }
     if (!waitForActiveDetours()) {
         ports::logError("AndroidGameRuntime: detour drain timed out; retaining runtime state for shutdown retry");
         return false;
@@ -2133,12 +2206,21 @@ bool AndroidGameRuntime::shutdown() {
     return true;
 }
 
+bool AndroidGameRuntime::hasRetainedState() const noexcept {
+    if (hasPendingExportViewportRestore() || mActiveDetours.load() || gDispatch.active.load()) return true;
+    std::unique_lock packs(mResourcePackMutex, std::try_to_lock);
+    if (!packs || mPackOwnership || !mActivePackMountDir.empty()) return true;
+    std::lock_guard lock(gDispatch.mutex);
+    return gDispatch.installed || gDispatch.leases || gDispatch.active.load() || mActiveDetours.load();
+}
+
 bool AndroidGameRuntime::waitForActiveDetours(int timeoutMs) const noexcept {
-    if (mActiveDetours.load(std::memory_order_acquire) == 0) return true;
+    auto idle = [this] { return !mActiveDetours.load() && !gDispatch.active.load(); };
+    if (idle()) return true;
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
     while (std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        if (mActiveDetours.load(std::memory_order_acquire) == 0) {
+        if (idle()) {
             return std::chrono::steady_clock::now() < deadline;
         }
     }
@@ -2305,6 +2387,7 @@ bool AndroidGameRuntime::isPacketCodecReady() const noexcept {
 }
 
 AndroidGameRuntime::RawSharedPtr AndroidGameRuntime::createNativePacket(uint16_t packetId) const noexcept {
+    TrampolineLease lease;
     if (mStopping.load(std::memory_order_acquire)) return {};
     auto const& a      = mDetourAnchors;
     auto        create = reinterpret_cast<CreatePacketFn>(loadOrigPtr(mOrigCreatePacket));
@@ -2418,6 +2501,7 @@ void* AndroidGameRuntime::mcNewFn() const noexcept { return mMcNewFn.load(std::m
 void* AndroidGameRuntime::mcDeleteFn() const noexcept { return mMcDeleteFn.load(std::memory_order_acquire); }
 
 bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string_view payload) {
+    TrampolineLease lease;
     if (mStopping.load(std::memory_order_acquire) || !isPacketReplayReady()) {
         return false;
     }
@@ -3931,6 +4015,7 @@ bool AndroidGameRuntime::sendDimensionChangeAck() {
         runtimeId = mLocalPlayerRuntimeId;
     }
     return runOnGameThreadSync([this, sender, runtimeId] {
+        TrampolineLease lease;
         {
             std::lock_guard lock(mDimensionMutex);
             if (mStopping.load() || mLoopbackSender != sender || mLocalPlayerRuntimeId != runtimeId) return false;
@@ -5651,7 +5736,7 @@ bool AndroidGameRuntime::installContainerKeepOpenLocked() {
         if (!installDetour(
                 vas[i],
                 mDetourAnchors,
-                reinterpret_cast<pl::memory::FuncPtr>(kContainerIsStillValidTrampolines[i]),
+                kContainerIsStillValidTrampolines[i],
                 mOrigContainerIsStillValid[i],
                 mHookOwner->containerIsStillValidHooks[i],
                 slotHooked,
@@ -5689,9 +5774,6 @@ void AndroidGameRuntime::releaseContainerKeepOpenLocked() {
         }
     }
 #endif
-    for (size_t i = 0; i < kMaxContainerKeepOpenHooks; ++i) {
-        clearOrigPtr(mOrigContainerIsStillValid[i]);
-    }
     mHookedContainerIsStillValidVa.fill(0);
     mContainerKeepOpenHookCount = 0;
 }
@@ -5737,7 +5819,7 @@ void AndroidGameRuntime::setHudVisibilityEnabled(bool enable) {
                 if (installDetour(
                         anchorsCopy.ardExtractRenderTextObjectsVa,
                         anchorsCopy,
-                        reinterpret_cast<pl::memory::FuncPtr>(&extractRenderTextObjectsDetour),
+                        hookEntry<&extractRenderTextObjectsDetour>(),
                         mOrigExtractRenderTextObjects,
                         mHookOwner->extractRenderTextObjectsHook,
                         mNameTagHooked,
@@ -5768,7 +5850,6 @@ void AndroidGameRuntime::setHudVisibilityEnabled(bool enable) {
             mHookOwner->extractRenderTextObjectsHook.reset();
         }
 #endif
-        clearOrigPtr(mOrigExtractRenderTextObjects);
         mNameTagHooked.store(false, std::memory_order_release);
     }
 }
@@ -5840,7 +5921,7 @@ void AndroidGameRuntime::beginOfflineRenderTime() {
             if (!installDetour(
                     anchorsCopy.particleEngineTickVa,
                     anchorsCopy,
-                    reinterpret_cast<pl::memory::FuncPtr>(&particleEngineTickDetour),
+                    hookEntry<&particleEngineTickDetour>(),
                     mOrigParticleEngineTick,
                     mHookOwner->particleEngineTickHook,
                     mParticleEngineTickHooked,
@@ -5854,7 +5935,7 @@ void AndroidGameRuntime::beginOfflineRenderTime() {
             if (!installDetour(
                     anchorsCopy.screenViewRenderVa,
                     anchorsCopy,
-                    reinterpret_cast<pl::memory::FuncPtr>(&screenViewRenderDetour),
+                    hookEntry<&screenViewRenderDetour>(),
                     mOrigScreenViewRender,
                     mHookOwner->screenViewRenderHook,
                     mScreenViewRenderHooked,
@@ -5891,8 +5972,6 @@ void AndroidGameRuntime::endOfflineRenderTime() {
         mHookOwner->particleEngineTickHook.reset();
     }
 #endif
-    clearOrigPtr(mOrigScreenViewRender);
-    clearOrigPtr(mOrigParticleEngineTick);
     mScreenViewRenderHooked.store(false, std::memory_order_release);
     mParticleEngineTickHooked.store(false, std::memory_order_release);
 }
@@ -5925,8 +6004,6 @@ void AndroidGameRuntime::releaseOfflineRenderTimeHooks() {
         mHookOwner->particleEngineTickHook.reset();
     }
 #endif
-    clearOrigPtr(mOrigScreenViewRender);
-    clearOrigPtr(mOrigParticleEngineTick);
     mScreenViewRenderHooked.store(false, std::memory_order_release);
     mParticleEngineTickHooked.store(false, std::memory_order_release);
 }
@@ -5996,9 +6073,6 @@ bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
             mHookOwner->sceneClearPassCreateHook.reset();
         }
 #endif
-        clearOrigPtr(mOrigLrcRenderClouds);
-        clearOrigPtr(mOrigLrcRenderSky);
-        clearOrigPtr(mOrigSceneClearPassCreate);
         mLrcRenderCloudsHooked.store(false, std::memory_order_release);
         mLrcRenderSkyHooked.store(false, std::memory_order_release);
         mSceneClearPassCreateHooked.store(false, std::memory_order_release);
@@ -6030,7 +6104,7 @@ bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
     if (installDetour(
             anchorsCopy.sceneClearPassCreateVa,
             anchorsCopy,
-            reinterpret_cast<pl::memory::FuncPtr>(&sceneClearPassCreateDetour),
+            hookEntry<&sceneClearPassCreateDetour>(),
             mOrigSceneClearPassCreate,
             mHookOwner->sceneClearPassCreateHook,
             mSceneClearPassCreateHooked,
@@ -6039,7 +6113,7 @@ bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
         && installDetour(
             anchorsCopy.lrcRenderSkyVa,
             anchorsCopy,
-            reinterpret_cast<pl::memory::FuncPtr>(&lrcRenderSkyDetour),
+            hookEntry<&lrcRenderSkyDetour>(),
             mOrigLrcRenderSky,
             mHookOwner->lrcRenderSkyHook,
             mLrcRenderSkyHooked,
@@ -6048,7 +6122,7 @@ bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
         && installDetour(
             anchorsCopy.lrcRenderCloudsVa,
             anchorsCopy,
-            reinterpret_cast<pl::memory::FuncPtr>(&lrcRenderCloudsDetour),
+            hookEntry<&lrcRenderCloudsDetour>(),
             mOrigLrcRenderClouds,
             mHookOwner->lrcRenderCloudsHook,
             mLrcRenderCloudsHooked,
@@ -6157,7 +6231,7 @@ bool AndroidGameRuntime::configureExportRenderSize(uint32_t width, uint32_t heig
             && !installDetour(
                 anchorsCopy.bgfxGlSubmitVa,
                 anchorsCopy,
-                reinterpret_cast<pl::memory::FuncPtr>(&AndroidGameRuntime::bgfxGlSubmitDetour),
+                hookEntry<&AndroidGameRuntime::bgfxGlSubmitDetour>(),
                 mOrigBgfxGlSubmit,
                 mHookOwner->bgfxGlSubmitHook,
                 mBgfxResizeHooked,
@@ -6170,7 +6244,7 @@ bool AndroidGameRuntime::configureExportRenderSize(uint32_t width, uint32_t heig
             && !installDetour(
                 anchorsCopy.bgfxGlContextResizeVa,
                 anchorsCopy,
-                reinterpret_cast<pl::memory::FuncPtr>(&AndroidGameRuntime::bgfxGlContextResizeDetour),
+                hookEntry<&AndroidGameRuntime::bgfxGlContextResizeDetour>(),
                 mOrigBgfxGlContextResize,
                 mHookOwner->bgfxGlContextResizeHook,
                 mBgfxGlContextResizeHooked,
@@ -6468,7 +6542,6 @@ bool AndroidGameRuntime::syncMcUpdateGraphicsHookLocked() {
         if (mHookOwner) mHookOwner->mcUpdateGraphicsHook.reset();
 #endif
         mMcUpdateGraphicsHooked.store(false);
-        clearOrigPtr(mOrigMcUpdateGraphics);
         return true;
     }
     if (mMcUpdateGraphicsHooked.load()) return true;
@@ -6478,7 +6551,7 @@ bool AndroidGameRuntime::syncMcUpdateGraphicsHookLocked() {
         && installDetour(
                mDetourAnchors.mcUpdateGraphicsVa,
                mDetourAnchors,
-               reinterpret_cast<pl::memory::FuncPtr>(&mcUpdateGraphicsDetour),
+               hookEntry<&mcUpdateGraphicsDetour>(),
                mOrigMcUpdateGraphics,
                mHookOwner->mcUpdateGraphicsHook,
                mMcUpdateGraphicsHooked,
@@ -6500,9 +6573,6 @@ bool AndroidGameRuntime::setExportClockHooksEnabled(bool enable) {
             mHookOwner->timerAdvanceTimeHook.reset();
         }
 #endif
-        clearOrigPtr(mOrigGameRendererRenderCurrentFrame);
-        clearOrigPtr(mOrigClientInstanceOnTick);
-        clearOrigPtr(mOrigTimerAdvanceTime);
         mGameRendererRenderCurrentFrameHooked.store(false, std::memory_order_release);
         mClientInstanceOnTickHooked.store(false, std::memory_order_release);
         mTimerAdvanceTimeHooked.store(false, std::memory_order_release);
@@ -6535,9 +6605,6 @@ bool AndroidGameRuntime::setExportClockHooksEnabled(bool enable) {
         mHookOwner->gameRendererRenderCurrentFrameHook.reset();
         mHookOwner->clientInstanceOnTickHook.reset();
         mHookOwner->timerAdvanceTimeHook.reset();
-        clearOrigPtr(mOrigGameRendererRenderCurrentFrame);
-        clearOrigPtr(mOrigClientInstanceOnTick);
-        clearOrigPtr(mOrigTimerAdvanceTime);
         mGameRendererRenderCurrentFrameHooked.store(false, std::memory_order_release);
         mClientInstanceOnTickHooked.store(false, std::memory_order_release);
         mTimerAdvanceTimeHooked.store(false, std::memory_order_release);
@@ -6549,7 +6616,7 @@ bool AndroidGameRuntime::setExportClockHooksEnabled(bool enable) {
                       || installDetour(
                              anchorsCopy.timerAdvanceTimeVa,
                              anchorsCopy,
-                             reinterpret_cast<pl::memory::FuncPtr>(&timerAdvanceTimeDetour),
+                             hookEntry<&timerAdvanceTimeDetour>(),
                              mOrigTimerAdvanceTime,
                              mHookOwner->timerAdvanceTimeHook,
                              mTimerAdvanceTimeHooked,
@@ -6559,7 +6626,7 @@ bool AndroidGameRuntime::setExportClockHooksEnabled(bool enable) {
                        || installDetour(
                               anchorsCopy.clientInstanceOnTickVa,
                               anchorsCopy,
-                              reinterpret_cast<pl::memory::FuncPtr>(&clientInstanceOnTickDetour),
+                              hookEntry<&clientInstanceOnTickDetour>(),
                               mOrigClientInstanceOnTick,
                               mHookOwner->clientInstanceOnTickHook,
                               mClientInstanceOnTickHooked,
@@ -6569,7 +6636,7 @@ bool AndroidGameRuntime::setExportClockHooksEnabled(bool enable) {
                             || installDetour(
                                    anchorsCopy.gameRendererRenderCurrentFrameVa,
                                    anchorsCopy,
-                                   reinterpret_cast<pl::memory::FuncPtr>(&gameRendererRenderCurrentFrameDetour),
+                                   hookEntry<&gameRendererRenderCurrentFrameDetour>(),
                                    mOrigGameRendererRenderCurrentFrame,
                                    mHookOwner->gameRendererRenderCurrentFrameHook,
                                    mGameRendererRenderCurrentFrameHooked,
@@ -6941,7 +7008,6 @@ bool AndroidGameRuntime::setRenderChunkHooksEnabled(bool enable) {
             mHookOwner->renderChunkEndRebuildHook.reset();
         }
 #endif
-        clearOrigPtr(mOrigRenderChunkEndRebuild);
         mRenderChunkHooked.store(false, std::memory_order_release);
         return true;
     }
@@ -6968,7 +7034,7 @@ bool AndroidGameRuntime::setRenderChunkHooksEnabled(bool enable) {
     if (installDetour(
             anchorsCopy.renderChunkEndRebuildVa,
             anchorsCopy,
-            reinterpret_cast<pl::memory::FuncPtr>(&renderChunkEndRebuildDetour),
+            hookEntry<&renderChunkEndRebuildDetour>(),
             mOrigRenderChunkEndRebuild,
             mHookOwner->renderChunkEndRebuildHook,
             mRenderChunkHooked,
@@ -7087,9 +7153,6 @@ bool AndroidGameRuntime::setFmodNrtHooksEnabled(bool enable) {
             mHookOwner->ssfUpdateHook.reset();
         }
 #endif
-        clearOrigPtr(mOrigSsfStreamPause);
-        clearOrigPtr(mOrigSsfUpdateThunk);
-        clearOrigPtr(mOrigSsfUpdate);
         mSsfStreamPauseHooked.store(false, std::memory_order_release);
         mSsfUpdateThunkHooked.store(false, std::memory_order_release);
         mSsfUpdateHooked.store(false, std::memory_order_release);
@@ -7122,9 +7185,6 @@ bool AndroidGameRuntime::setFmodNrtHooksEnabled(bool enable) {
         mHookOwner->ssfStreamPauseHook.reset();
         mHookOwner->ssfUpdateThunkHook.reset();
         mHookOwner->ssfUpdateHook.reset();
-        clearOrigPtr(mOrigSsfStreamPause);
-        clearOrigPtr(mOrigSsfUpdateThunk);
-        clearOrigPtr(mOrigSsfUpdate);
         mSsfStreamPauseHooked.store(false, std::memory_order_release);
         mSsfUpdateThunkHooked.store(false, std::memory_order_release);
         mSsfUpdateHooked.store(false, std::memory_order_release);
@@ -7135,7 +7195,7 @@ bool AndroidGameRuntime::setFmodNrtHooksEnabled(bool enable) {
                        || installDetour(
                               anchorsCopy.ssfUpdateVa,
                               anchorsCopy,
-                              reinterpret_cast<pl::memory::FuncPtr>(&ssfUpdateDetour),
+                              hookEntry<&ssfUpdateDetour>(),
                               mOrigSsfUpdate,
                               mHookOwner->ssfUpdateHook,
                               mSsfUpdateHooked,
@@ -7145,7 +7205,7 @@ bool AndroidGameRuntime::setFmodNrtHooksEnabled(bool enable) {
                       || installDetour(
                              anchorsCopy.ssfUpdateThunkVa,
                              anchorsCopy,
-                             reinterpret_cast<pl::memory::FuncPtr>(&ssfUpdateThunkDetour),
+                             hookEntry<&ssfUpdateThunkDetour>(),
                              mOrigSsfUpdateThunk,
                              mHookOwner->ssfUpdateThunkHook,
                              mSsfUpdateThunkHooked,
@@ -7155,7 +7215,7 @@ bool AndroidGameRuntime::setFmodNrtHooksEnabled(bool enable) {
                             || installDetour(
                                    anchorsCopy.ssfStreamPauseVa,
                                    anchorsCopy,
-                                   reinterpret_cast<pl::memory::FuncPtr>(&ssfStreamPauseDetour),
+                                   hookEntry<&ssfStreamPauseDetour>(),
                                    mOrigSsfStreamPause,
                                    mHookOwner->ssfStreamPauseHook,
                                    mSsfStreamPauseHooked,
@@ -7217,6 +7277,7 @@ bool AndroidGameRuntime::isSoundSystemFmodEnabled() const noexcept {
 }
 
 bool AndroidGameRuntime::driveSoundSystemFmodUpdate(float dt) noexcept {
+    TrampolineLease lease;
     if (mStopping.load(std::memory_order_acquire)) {
         return false;
     }
@@ -7231,6 +7292,7 @@ bool AndroidGameRuntime::driveSoundSystemFmodUpdate(float dt) noexcept {
 }
 
 int AndroidGameRuntime::driveFmodSystemUpdate() noexcept {
+    TrampolineLease lease;
     if (mStopping.load(std::memory_order_acquire)) {
         return -1;
     }
@@ -7310,9 +7372,6 @@ bool AndroidGameRuntime::setEntityRenderHooksEnabled(bool enable) {
             mHookOwner->actorRenderDispatcherRender6Hook.reset();
         }
 #endif
-        clearOrigPtr(mOrigActorRenderDispatcherRender3);
-        clearOrigPtr(mOrigActorRenderDispatcherRender5);
-        clearOrigPtr(mOrigActorRenderDispatcherRender6);
         mEntityRender3Hooked.store(false, std::memory_order_release);
         mEntityRender5Hooked.store(false, std::memory_order_release);
         mEntityRender6Hooked.store(false, std::memory_order_release);
@@ -7339,9 +7398,6 @@ bool AndroidGameRuntime::setEntityRenderHooksEnabled(bool enable) {
         mHookOwner->actorRenderDispatcherRender3Hook.reset();
         mHookOwner->actorRenderDispatcherRender5Hook.reset();
         mHookOwner->actorRenderDispatcherRender6Hook.reset();
-        clearOrigPtr(mOrigActorRenderDispatcherRender3);
-        clearOrigPtr(mOrigActorRenderDispatcherRender5);
-        clearOrigPtr(mOrigActorRenderDispatcherRender6);
         mEntityRender3Hooked.store(false, std::memory_order_release);
         mEntityRender5Hooked.store(false, std::memory_order_release);
         mEntityRender6Hooked.store(false, std::memory_order_release);
@@ -7352,7 +7408,7 @@ bool AndroidGameRuntime::setEntityRenderHooksEnabled(bool enable) {
                         || installDetour(
                                anchorsCopy.actorRenderDispatcherRender6Va,
                                anchorsCopy,
-                               reinterpret_cast<pl::memory::FuncPtr>(&actorRenderDispatcherRender6Detour),
+                               hookEntry<&actorRenderDispatcherRender6Detour>(),
                                mOrigActorRenderDispatcherRender6,
                                mHookOwner->actorRenderDispatcherRender6Hook,
                                mEntityRender6Hooked,
@@ -7362,7 +7418,7 @@ bool AndroidGameRuntime::setEntityRenderHooksEnabled(bool enable) {
                         || installDetour(
                                anchorsCopy.actorRenderDispatcherRender5Va,
                                anchorsCopy,
-                               reinterpret_cast<pl::memory::FuncPtr>(&actorRenderDispatcherRender5Detour),
+                               hookEntry<&actorRenderDispatcherRender5Detour>(),
                                mOrigActorRenderDispatcherRender5,
                                mHookOwner->actorRenderDispatcherRender5Hook,
                                mEntityRender5Hooked,
@@ -7372,7 +7428,7 @@ bool AndroidGameRuntime::setEntityRenderHooksEnabled(bool enable) {
                         || installDetour(
                                anchorsCopy.actorRenderDispatcherRender3Va,
                                anchorsCopy,
-                               reinterpret_cast<pl::memory::FuncPtr>(&actorRenderDispatcherRender3Detour),
+                               hookEntry<&actorRenderDispatcherRender3Detour>(),
                                mOrigActorRenderDispatcherRender3,
                                mHookOwner->actorRenderDispatcherRender3Hook,
                                mEntityRender3Hooked,
@@ -7752,26 +7808,23 @@ void* AndroidGameRuntime::getResourcePackRepositoryOnGameThread() const noexcept
             && resolveRprVtableFn(rpr, a.rprRemovePacksLoadedFromWorldSlot, a.rprRemovePacksLoadedFromWorldVa, a)
             && resolveRprVtableFn(rpr, a.rprIsResourcePackLoadedSlot, a.rprIsResourcePackLoadedVa, a);
     };
+    // The CI repository getter dereferences MinecraftGame without checking it during transitions.
+    auto const  getGame = resolveInstanceVtableFn(ci, a.ciGetMinecraftGameSlot, a.ciGetMinecraftGameVa, a);
+    void* const mg      = getGame ? reinterpret_cast<CiPtrFn>(getGame)(ci) : getMinecraftGamePtr(ci, a);
+    if (!isSanePtr(mg)) return nullptr;
     if (isCodePtrInImage(a.ciGetResourcePackRepoVa, a)) {
         void* const rpr = reinterpret_cast<CiPtrFn>(stripTag(a.ciGetResourcePackRepoVa))(ci);
         if (ready(rpr)) {
             return rpr;
         }
     }
-    void* const mg = getMinecraftGamePtr(ci, a);
-    if (isSanePtr(mg)) {
-        if (a.mgResourcePackRepoOff >= 0) {
-            void* const rpr = readField<void*>(mg, a.mgResourcePackRepoOff);
-            if (ready(rpr)) {
-                return rpr;
-            }
-        }
-        if (isCodePtrInImage(a.mgGetResourcePackRepoVa, a)) {
-            void* const rpr = reinterpret_cast<MgPtrFn>(stripTag(a.mgGetResourcePackRepoVa))(mg);
-            if (ready(rpr)) {
-                return rpr;
-            }
-        }
+    if (a.mgResourcePackRepoOff >= 0) {
+        void* const rpr = readField<void*>(mg, a.mgResourcePackRepoOff);
+        if (ready(rpr)) return rpr;
+    }
+    if (isCodePtrInImage(a.mgGetResourcePackRepoVa, a)) {
+        void* const rpr = reinterpret_cast<MgPtrFn>(stripTag(a.mgGetResourcePackRepoVa))(mg);
+        if (ready(rpr)) return rpr;
     }
     return nullptr;
 }
@@ -7849,14 +7902,21 @@ bool AndroidGameRuntime::removePacksLoadedFromWorldOnGameThread(std::string_view
     AndroidGameAnchors const& a = mDetourAnchors;
     uintptr_t const           fn =
         resolveRprVtableFn(rpr, a.rprRemovePacksLoadedFromWorldSlot, a.rprRemovePacksLoadedFromWorldVa, a);
-    if (fn == 0 || a.rprCurrentWorldPathOff < 0 || worldPath.empty()) {
+    if (fn == 0 || a.rprCurrentWorldPathOff < 0) {
         return false;
     }
     // The native call returns void. Only remove our source and confirm that the same repository dropped it.
     auto const* currentPath = static_cast<char const*>(rpr) + a.rprCurrentWorldPathOff;
-    if (viewMcLibcxxString(currentPath) != worldPath) return false;
+    auto const  current     = viewMcLibcxxString(currentPath);
+    if (!current.empty() && current != worldPath) return false;
+    // An earlier remove may have cleared the native path before verification became available.
+    if (current.empty()) {
+        if (!mPackOwnership) return false;
+        if (repositoryMatchesReplayPacks(rpr, a, mPackOwnership->identities, false)) return true;
+    }
     reinterpret_cast<RprVoidFn>(fn)(rpr);
-    return getResourcePackRepositoryOnGameThread() == rpr && viewMcLibcxxString(currentPath).empty();
+    return getResourcePackRepositoryOnGameThread() == rpr && viewMcLibcxxString(currentPath).empty()
+        && (!mPackOwnership || repositoryMatchesReplayPacks(rpr, a, mPackOwnership->identities, false));
 }
 
 bool AndroidGameRuntime::runOnGameThreadSync(std::function<bool()> fn) {
@@ -7935,7 +7995,8 @@ bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& r
     if (!lock || !areResourcePacksReady() || !unmountReplayResourcePacksLocked()) return false;
 
     std::optional<core::io::packs::PreparedPackMount> mounted;
-    std::vector<ReplayPackIdentity>                   expected;
+    auto                                              ownership = std::make_unique<PackOwnership>();
+    auto&                                             expected  = ownership->identities;
     try {
         mounted = core::io::packs::prepareReplayPackMount(replayFile, sharedTempDir);
         if (mounted && !collectReplayPackIdentities(*mounted, expected)) {
@@ -7964,7 +8025,7 @@ bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& r
     bool const        added       = runOnGameThreadSync([this, &sourceAdded, &expected, worldPath]() {
         sourceAdded = addWorldResourcePacksOnGameThread(worldPath); // Includes the native refresh.
         return sourceAdded
-            && repositoryAcceptedReplayPacks(getResourcePackRepositoryOnGameThread(), mDetourAnchors, expected);
+            && repositoryMatchesReplayPacks(getResourcePackRepositoryOnGameThread(), mDetourAnchors, expected, true);
     });
 
     if (!sourceAdded) {
@@ -7973,6 +8034,7 @@ bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& r
         return false;
     }
 
+    mPackOwnership           = std::move(ownership);
     mActivePackMountDir      = mounted->mountDir;
     mActivePackSharedTempDir = sharedTempDir;
     if (!added) {
@@ -7997,17 +8059,19 @@ bool AndroidGameRuntime::unmountReplayResourcePacks() {
 }
 
 bool AndroidGameRuntime::unmountReplayResourcePacksLocked() {
-    if (mActivePackMountDir.empty()) return true;
+    if (mActivePackMountDir.empty() && !mPackOwnership) return true;
 
     auto const worldPath = core::util::pathToUtf8(mActivePackMountDir);
     if (!runOnGameThreadSync([this, worldPath]() { return removePacksLoadedFromWorldOnGameThread(worldPath); })) {
         return false;
     }
 
+    mPackOwnership.reset();
     auto mountDir      = std::move(mActivePackMountDir);
     auto sharedTempDir = std::move(mActivePackSharedTempDir);
     mActivePackMountDir.clear();
     mActivePackSharedTempDir.clear();
+    if (mountDir.empty()) return true;
     restoreWorldPackDir(mountDir);
     if (!sharedTempDir.empty()) {
         try {

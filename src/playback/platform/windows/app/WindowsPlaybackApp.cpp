@@ -17,6 +17,7 @@
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/exporting/ExportEcoMode.h"
+#include "playback/exporting/FrameWorkerPool.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/game/sym/GameSymbols.h"
 #include "playback/packet/PacketLifecycle.h"
@@ -90,6 +91,13 @@ struct HookTeardown {
         ports::logError("Unable to remove {}; teardown must be retried", name);
     }
 };
+
+// Join workers after editor teardown while platform ports are still registered, outside DLL detach.
+void shutdownWorkers() {
+    audio::external::shutdownPreview();
+    audio::external::shutdownAudioCache();
+    exporting::shutdownSharedFrameWorkerPool();
+}
 
 [[nodiscard]] std::string_view inputModeName(ports::InputMode mode) noexcept {
     switch (mode) {
@@ -364,8 +372,11 @@ bool WindowsPlaybackApp::unhook() {
     cleanup.check(tryUnhookReplayHudVisibility(), "HUD visibility hooks");
     cleanup.check(tryUnhookRecordControls(), "record controls hooks");
     cleanup.check(audio::hookMemorySounds(false), "memory sound hooks");
-    audio::exportcap::uninstall();
-    cleanup.check(tryUnhookWindowsAudioHooks(), "Windows audio hooks");
+    if (mPlatformBundle.gameAudioGainStage) {
+        cleanup.check(mPlatformBundle.gameAudioGainStage->reset(), "game audio gain stage");
+    }
+    cleanup.check(audio::exportcap::uninstall() && !audio::exportcap::hasRetainedState(), "export audio capture");
+    if (cleanup.ok) cleanup.check(tryUnhookWindowsAudioHooks(), "Windows audio hooks");
     if (!cleanup.ok) return false;
 
     mEventListeners.clear();
@@ -374,9 +385,7 @@ bool WindowsPlaybackApp::unhook() {
     if (mReplaySessionAdapter) mReplaySessionAdapter->resetExport();
     if (recordingHost) recordingHost->prepareForDisable();
     detachEditorRuntime();
-    if (mPlatformBundle.gameAudioGainStage && !mPlatformBundle.gameAudioGainStage->reset()) {
-        ports::logWarn("Unable to reset game audio gain");
-    }
+    shutdownWorkers();
     mLevelId.clear();
     mMode.store(PlaybackMode::Unknown);
     mCameraRenderInstalled = false;
@@ -446,9 +455,6 @@ void WindowsPlaybackApp::attachEditorRuntime() {
 }
 
 void WindowsPlaybackApp::detachEditorRuntime() {
-    // Join decoder work while the registered platform ports and session are still alive.
-    audio::external::shutdownPreview();
-    audio::external::shutdownAudioCache();
     mEditorRuntime.detach(false);
     // Destroy session adapter after mEditorRuntime.detach() because EditorController holds a reference to it.
     mReplaySessionAdapter.reset();
@@ -536,6 +542,7 @@ bool WindowsPlaybackApp::enable() {
         if (mPlatformBundle.recordingHost) mPlatformBundle.recordingHost->prepareForDisable();
         unbindEditorCallbacks();
         detachEditorRuntime();
+        shutdownWorkers();
         return false;
     }
     if (auto* host = dynamic_cast<WindowsPlatformHost*>(mPlatformBundle.host.get())) host->startup();

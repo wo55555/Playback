@@ -137,6 +137,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -147,6 +148,7 @@
 #include <set>
 #include <shared_mutex>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -194,6 +196,28 @@ template <class LevelDataT>
     return daylightCycle != DaylightCycle::Normal;
 }
 
+struct ActiveVtableCall {
+    explicit ActiveVtableCall(std::atomic_uint& calls) noexcept : count(calls) { count.fetch_add(1); }
+    ~ActiveVtableCall() { count.fetch_sub(1); }
+
+    ActiveVtableCall(ActiveVtableCall const&)            = delete;
+    ActiveVtableCall& operator=(ActiveVtableCall const&) = delete;
+
+private:
+    std::atomic_uint& count;
+};
+
+// unwrapAll keeps originals available and releases the patcher lock. Even with no slots left to
+// restore, a retry must wait for detours still executing the original or their callback.
+[[nodiscard]] bool waitForVtableCalls(std::atomic_uint const& calls) {
+    auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (calls.load() != 0) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
 // --- Options ---
 
 using OptionsInterface = std::remove_cvref_t<decltype(std::declval<ClientInstance&>().getOptions())>;
@@ -201,6 +225,8 @@ using OptionsInterface = std::remove_cvref_t<decltype(std::declval<ClientInstanc
 template <class OptionsT>
 struct HideHudVtableHook {
     using GetHideHudFn = bool (*)(OptionsT const*);
+
+    inline static std::atomic_uint activeCalls{0};
 
     static runtime::VtableSlotPatcher<GetHideHudFn>& patcher() {
         static runtime::VtableSlotPatcher<GetHideHudFn> instance;
@@ -225,6 +251,7 @@ struct HideHudVtableHook {
     }
 
     static bool detour(OptionsT const* self) {
+        ActiveVtableCall   activeCall(activeCalls);
         GetHideHudFn const original = patcher().findOriginal(*reinterpret_cast<void** const*>(self));
         bool const         hidden   = original ? original(self) : false;
         if (hidden) return true;
@@ -243,10 +270,16 @@ struct HideHudVtableHook {
     }
 
     [[nodiscard]] static bool unwrap() {
+        if (!patcher().empty()) {
+            auto const slotIndex = slot();
+            if (!slotIndex || !patcher().unwrapAll(*slotIndex, &detour)) return false;
+        }
+        if (!waitForVtableCalls(activeCalls)) {
+            ports::logError("Timed out waiting for active getHideHud calls to drain");
+            return false;
+        }
         predicate().store(nullptr, std::memory_order_release);
-        if (patcher().empty()) return true;
-        auto const slotIndex = slot();
-        return slotIndex && patcher().unwrapAll(*slotIndex, &detour);
+        return true;
     }
 };
 
@@ -367,6 +400,8 @@ struct PacketReadVtableCapture {
         compat::MemberSret<Bedrock::Result<void>, PacketT, ReadOnlyBinaryStream&, cereal::ReflectionCtx const&>;
     using PacketReadFn = typename PacketReadSret::FnPtr;
 
+    inline static std::atomic_uint activeCalls{0};
+
     static std::atomic<OnPacketReadFn>& callback() {
         static std::atomic<OnPacketReadFn> fn{nullptr};
         return fn;
@@ -408,22 +443,31 @@ struct PacketReadVtableCapture {
         return result;
     }
 
+    // Deduce the exact ABI from PacketReadFn so the guard also spans the outer sret thunk.
+    template <class Result, class... Args>
+    static Result detour(Args... args) {
+        ActiveVtableCall activeCall(activeCalls);
+        return PacketReadSret::template detour<&readPacket>(std::forward<Args>(args)...);
+    }
+
     static void setCallback(OnPacketReadFn fn) { callback().store(fn, std::memory_order_release); }
 
     [[nodiscard]] static bool wrap(PacketT const& packet) {
         auto const slotIndex = slot();
-        return slotIndex
-            && readers().wrap(
-                *reinterpret_cast<void** const*>(&packet),
-                *slotIndex,
-                &PacketReadSret::template detour<&readPacket>
-            );
+        return slotIndex && readers().wrap(*reinterpret_cast<void** const*>(&packet), *slotIndex, &detour);
     }
 
     [[nodiscard]] static bool unwrap() {
-        if (readers().empty()) return true;
-        auto const slotIndex = slot();
-        return slotIndex && readers().unwrapAll(*slotIndex, &PacketReadSret::template detour<&readPacket>);
+        if (!readers().empty()) {
+            auto const slotIndex = slot();
+            if (!slotIndex || !readers().unwrapAll(*slotIndex, &detour)) return false;
+        }
+        if (!waitForVtableCalls(activeCalls)) {
+            ports::logError("Timed out waiting for active Packet::read calls to drain");
+            return false;
+        }
+        setCallback(nullptr);
+        return true;
     }
 };
 
@@ -1063,13 +1107,14 @@ bool hookPacketReadCapture(bool enable, PacketReadHooksCallbacks const& callback
         if (sourceInstalled) return false;
     }
     // Drain any in-flight lazy wraps before the network owner restores dispatcher slots.
-    std::unique_lock lock(gPacketReadMutex);
-    gPacketReadCallbacks = {};
+    {
+        std::unique_lock lock(gPacketReadMutex);
+        gPacketReadCallbacks = {};
+    }
     if constexpr (useVtable) {
-        Capture::setCallback(nullptr);
         if (!Capture::unwrap()) {
             gPacketReadPatchFailed.store(true);
-            ports::logError("Unable to restore all Packet::read vtable slots");
+            ports::logError("Unable to restore and drain all Packet::read vtable hooks");
             return false;
         }
     }
