@@ -174,10 +174,18 @@ void AndroidPlatformHost::setJavaVm(void* javaVm) noexcept { mJniBridge->setJava
 
 void AndroidPlatformHost::ensureDirectories() const { configuration::ensureWorkspaceDirectories(mDataDir, mConfigDir); }
 
-bool AndroidPlatformHost::loadConfig() { return configuration::loadConfigFile(mConfigDir / "config.json", mConfig); }
+bool AndroidPlatformHost::loadConfig() {
+    std::lock_guard lock(mConfigFileMutex);
+    auto            loaded = configSnapshot();
+    if (!configuration::loadConfigFile(mConfigDir / "config.json", loaded)) return false;
+    withConfigLock([&loaded](configuration::Config& config) { config = std::move(loaded); });
+    return true;
+}
 
 bool AndroidPlatformHost::saveConfig() const {
-    return configuration::saveConfigFile(mConfigDir / "config.json", mConfig);
+    auto const      snapshot = configSnapshot();
+    std::lock_guard lock(mConfigFileMutex);
+    return configuration::saveConfigFile(mConfigDir / "config.json", snapshot);
 }
 
 std::filesystem::path AndroidPlatformHost::modDir() const { return mModDir; }
@@ -404,28 +412,31 @@ void AndroidPlatformHost::setLifecycleCallbacks(std::function<void()> onPause, s
     std::lock_guard lock(mLifecycleMutex);
     mOnPauseCallback  = std::move(onPause);
     mOnResumeCallback = std::move(onResume);
+    mActivityPaused   = false;
 }
 
 void AndroidPlatformHost::onActivityPause() {
-    if (mActivityPaused.exchange(true)) return;
-    log(ports::LogLevel::Debug, "Android activity paused");
-    (void)saveConfig();
     std::function<void()> callback;
     {
         std::lock_guard lock(mLifecycleMutex);
-        callback = mOnPauseCallback;
+        if (mActivityPaused) return;
+        mActivityPaused = true;
+        callback        = mOnPauseCallback;
     }
+    log(ports::LogLevel::Debug, "Android activity paused");
+    (void)saveConfig();
     if (callback) callback();
 }
 
 void AndroidPlatformHost::onActivityResume() {
-    if (!mActivityPaused.exchange(false)) return;
-    log(ports::LogLevel::Debug, "Android activity resumed");
     std::function<void()> callback;
     {
         std::lock_guard lock(mLifecycleMutex);
-        callback = mOnResumeCallback;
+        if (!mActivityPaused) return;
+        mActivityPaused = false;
+        callback        = mOnResumeCallback;
     }
+    log(ports::LogLevel::Debug, "Android activity resumed");
     if (callback) callback();
 }
 

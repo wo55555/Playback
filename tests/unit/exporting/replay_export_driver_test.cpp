@@ -5,6 +5,7 @@
 #include "playback/exporting/ExportCoordinator.h"
 #include "playback/exporting/ExportNaming.h"
 #include "playback/exporting/ReplayExportDriver.h"
+#include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 #include "playback/visuals/ExportFrameCapture.h"
 #include "playback/visuals/ReplayHudVisibility.h"
@@ -497,6 +498,7 @@ void pumpUntil(DriverHarness& harness, ExportState expected, int limit = 24) {
         }
         harness.driver->tick();
         EXPECT_EQ(harness.coordinator.status().outputPath, publicPath);
+        if (expected == ExportState::Finalizing && harness.coordinator.status().state == expected) return;
         if (expected == ExportState::Faulted) EXPECT_NE(harness.coordinator.status().state, ExportState::Completed);
     }
 }
@@ -723,6 +725,45 @@ TEST(ReplayExportDriverTest, CancelEndsArmedGameAudioOnceWithoutFinalizing) {
     EXPECT_EQ(harness.platform.outcomeCalls, 0);
 }
 
+TEST(ReplayExportDriverTest, PublishedSidecarReleasesScratchNameBeforeCleanup) {
+    DriverHarness harness;
+    harness.attachRenderer();
+    auto settings  = harness.makeSettings();
+    settings.audio = true;
+    ASSERT_TRUE(harness.driver->start(settings, makeProject()));
+    auto const scratch  = harness.platform.outcome.sidecarPath;
+    auto       sidecar  = harness.coordinator.status().outputPath;
+    sidecar            += ".audio.wav";
+    ASSERT_NE(scratch, sidecar);
+    auto const wavBytes = std::filesystem::file_size(scratch);
+
+    // Reuse the name synchronously between publication and the driver's first scratch cleanup.
+    struct ReuseScratchName {
+        ReuseScratchName() {
+            ports::setRenameNoReplaceHook(
+                [](std::filesystem::path const& src, std::filesystem::path const& dst, std::error_code& ec) noexcept {
+                    std::filesystem::rename(src, dst, ec);
+                    if (ec) return false;
+                    std::ofstream(src, std::ios::binary) << "foreign";
+                    return true;
+                }
+            );
+        }
+        ~ReuseScratchName() { ports::setRenameNoReplaceHook(nullptr); }
+    };
+    {
+        ReuseScratchName reuse;
+        pumpUntil(harness, ExportState::Completed);
+    }
+    ASSERT_EQ(harness.coordinator.status().state, ExportState::Completed);
+    EXPECT_EQ(std::filesystem::file_size(sidecar), wavBytes);
+    harness.driver->reset();
+    std::ifstream file(scratch, std::ios::binary);
+    std::string   contents;
+    std::getline(file, contents, '\0');
+    EXPECT_EQ(contents, "foreign");
+}
+
 TEST(ReplayExportDriverTest, FinishWithoutAudioSkipsMux) {
     DriverHarness harness;
     harness.attachRenderer();
@@ -900,6 +941,35 @@ TEST(ReplayExportDriverTest, MissingOrEmptyWriterOutputFailsBeforeMux) {
     }
 }
 
+TEST(ReplayExportDriverTest, CancelAfterWriterPublicationRetainsReceiptAndRemovesStagedVideo) {
+    SoftwareH264Probe const probe;
+    DriverHarness           harness;
+    harness.attachRenderer();
+    auto settings       = harness.makeSettings();
+    settings.container  = ExportContainer::Mp4;
+    settings.videoCodec = ExportVideoCodec::H264;
+    settings.audio      = true;
+    ASSERT_TRUE(harness.driver->start(settings, makeProject()));
+    ASSERT_NE(harness.writer, nullptr);
+    auto const staged = harness.writer->outputPath;
+    ASSERT_EQ(staged.parent_path().parent_path(), settings.outputDirectory);
+    pumpUntil(harness, ExportState::Finalizing);
+    ASSERT_EQ(harness.coordinator.status().state, ExportState::Finalizing);
+    ASSERT_TRUE(harness.coordinator.isWriterReadyForCompletionAck());
+    ASSERT_TRUE(harness.coordinator.hasWriterPublishedOutput());
+    ASSERT_TRUE(std::filesystem::is_regular_file(staged));
+
+    harness.driver->cancel();
+    pumpUntil(harness, ExportState::Cancelled);
+    EXPECT_EQ(harness.coordinator.status().state, ExportState::Cancelled);
+    EXPECT_FALSE(harness.coordinator.isWriterReadyForCompletionAck());
+    EXPECT_TRUE(harness.coordinator.hasWriterPublishedOutput());
+    EXPECT_FALSE(harness.driver->isActive());
+    EXPECT_EQ(harness.platform.muxCalls, 0);
+    EXPECT_FALSE(std::filesystem::exists(harness.coordinator.status().outputPath));
+    EXPECT_FALSE(std::filesystem::exists(staged.parent_path()));
+}
+
 TEST(ReplayExportDriverTest, WriterPublicationCollisionPreservesForeignStagedVideo) {
     SoftwareH264Probe const probe;
     DriverHarness           harness;
@@ -921,6 +991,7 @@ TEST(ReplayExportDriverTest, WriterPublicationCollisionPreservesForeignStagedVid
     EXPECT_EQ(harness.writer->finishCalls, 1);
     EXPECT_EQ(harness.coordinator.status().state, ExportState::Faulted);
     EXPECT_EQ(harness.coordinator.status().error, ExportError::OutputExists);
+    EXPECT_FALSE(harness.coordinator.hasWriterPublishedOutput());
     EXPECT_EQ(harness.platform.muxCalls, 0);
     EXPECT_FALSE(std::filesystem::exists(harness.coordinator.status().outputPath));
     harness.driver->reset();

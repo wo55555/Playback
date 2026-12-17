@@ -7,10 +7,12 @@
 #include <filesystem>
 #include <format>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace playback::ports {
@@ -79,6 +81,24 @@ public:
 
     [[nodiscard]] virtual configuration::Config& config() = 0;
 
+    // Keep references to the shared config inside the callback. Use a snapshot for I/O.
+    template <class Fn>
+    decltype(auto) withConfigLock(Fn&& fn) {
+        std::scoped_lock lock(mConfigMutex);
+        return std::forward<Fn>(fn)(config());
+    }
+
+    template <class Fn>
+    decltype(auto) withConfigLock(Fn&& fn) const {
+        std::scoped_lock lock(mConfigMutex);
+        return std::forward<Fn>(fn)(const_cast<IPlatformHost*>(this)->config());
+    }
+
+    [[nodiscard]] configuration::Config configSnapshot() const {
+        std::scoped_lock lock(mConfigMutex);
+        return const_cast<IPlatformHost*>(this)->config();
+    }
+
     virtual void log(LogLevel level, std::string_view message) const = 0;
 
     [[nodiscard]] virtual PlatformTraits traits() const noexcept = 0;
@@ -101,6 +121,9 @@ public:
     // Empty on PC, so the export page keeps its default relative output directory. Android returns the
     // workspace exports folder created with the data directory.
     [[nodiscard]] virtual std::filesystem::path exportRootDir() const = 0;
+
+private:
+    mutable std::mutex mConfigMutex;
 };
 
 void setPlatformHost(IPlatformHost* host) noexcept;

@@ -995,6 +995,13 @@ TEST(ReplayWorldSpecTest, GeneratesReplayWorldIds) {
     EXPECT_FALSE(isReplayWorldId("MyWorld"));
 }
 
+TEST(ReplayWorldSpecTest, RequiresCanonicalUuidAfterReplayWorldPrefix) {
+    EXPECT_TRUE(isReplayWorldId(createReplayWorldId()));
+    EXPECT_FALSE(isReplayWorldId("__playback_replay_world__backup"));
+    EXPECT_FALSE(isReplayWorldId("__playback_replay_world__12345678-1234-1234-1234-123456789abz"));
+    EXPECT_FALSE(isReplayWorldId("__playback_replay_world__12345678_1234-1234-1234-123456789abc"));
+}
+
 TEST(ReplayWorldLifecycleTest, RejectsExistingWorldWhenLaunchOrWorldsRootUnavailable) {
     ReplayWorldSpec spec{};
     spec.levelName        = "Unit Test Void";
@@ -3672,7 +3679,11 @@ public:
         return drainResult == ports::InjectionDrainStatus::HoldsReplay;
     }
     [[nodiscard]] bool isSeekDrainPending() const noexcept override { return seekDrainPending; }
-    void               beforePreviewTickAdvance(int nextTick) override { beforePreviewTickCalls.push_back(nextTick); }
+    void               cancelSeekDrain() noexcept override {
+        ++cancelSeekDrainCalls;
+        seekDrainPending = false;
+    }
+    void beforePreviewTickAdvance(int nextTick) override { beforePreviewTickCalls.push_back(nextTick); }
     void afterReplayTickAdvanced(bool bulkCatchUp) override { afterReplayTickAdvancedCalls.push_back(bulkCatchUp); }
 
     void onSeekRequested(int targetTick, bool exportSeek, bool forceSnapshot) override {
@@ -3740,6 +3751,7 @@ public:
     int                                           onWorldReadyCount{0};
     ports::InjectionDrainStatus                   drainResult{ports::InjectionDrainStatus::Idle};
     bool                                          seekDrainPending{false};
+    int                                           cancelSeekDrainCalls{};
     std::vector<int>                              beforePreviewTickCalls;
     std::vector<bool>                             afterReplayTickAdvancedCalls;
     std::vector<std::tuple<int, bool, bool>>      seekRequestedCalls;
@@ -3993,6 +4005,24 @@ TEST(ReplayEngineTest, SynchronousLiveSeekAndExportCutNeverArmBackendDrain) {
     engine.exitLiveSession();
 }
 
+TEST(ReplayEngineTest, ContinuousLiveExportAdvancesPausedClockSynchronously) {
+    FakePlatformHost                     host;
+    ScopedFakePlatformHost               scopedHost(host);
+    playback::testing::StubReplayBackend backend;
+    ReplayEngine                         engine(backend);
+    engine.enterLiveSession();
+    ASSERT_TRUE(engine.beginExportTimeline(17));
+    ASSERT_TRUE(engine.finishExportTimelineInitialization());
+    ASSERT_EQ(engine.getAppliedReplayTick(), 17);
+    EXPECT_EQ(engine.prepareExportTick(18), ports::ReplayExportTickState::Ready);
+    EXPECT_EQ(engine.getCurrentTick(), 18);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 18);
+    EXPECT_FALSE(engine.isSeekPending());
+    EXPECT_TRUE(engine.isPaused());
+    engine.endExportTimeline();
+    engine.exitLiveSession();
+}
+
 TEST(ReplayEngineTest, ControlPlaneMeasuresElapsedTimeAndRefreshesBaselineOnFrame) {
     struct Backend final : playback::testing::StubReplayBackend {
         std::vector<float> deltas;
@@ -4040,6 +4070,31 @@ struct FrameReplayTestSession {
         ASSERT_TRUE(engine.start(path));
     }
 };
+
+TEST(ReplayEngineTest, CancellingPendingArchiveCutClearsBackendDrainWithoutRestoreSeek) {
+    FrameReplayTestSession session;
+    auto&                  engine  = session.engine;
+    auto&                  backend = session.backend;
+    backend.world.networkReady     = true;
+    session.start(8, 1);
+    ASSERT_TRUE(engine.beginExportTimeline(0));
+    engine.tickFrame(0.0f);
+    ASSERT_TRUE(engine.finishExportTimelineInitialization());
+    backend.seekRequestedCalls.clear();
+    ASSERT_TRUE(engine.beginExportCutSeek(5, true));
+    ASSERT_EQ(backend.seekRequestedCalls.size(), 1u);
+    ASSERT_EQ(backend.seekRequestedCalls.front(), std::make_tuple(5, true, true));
+    backend.seekDrainPending = true;
+    ASSERT_TRUE(engine.isSeekPending());
+    auto const cancellations = backend.cancelSeekDrainCalls;
+
+    engine.endExportTimeline();
+    EXPECT_EQ(backend.cancelSeekDrainCalls, cancellations + 1);
+    EXPECT_FALSE(backend.isSeekDrainPending());
+    EXPECT_FALSE(engine.isSeekPending());
+    EXPECT_EQ(backend.seekRequestedCalls.size(), 1u);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 0);
+}
 
 TEST(ReplayEngineTest, ExportCapturesCommittedBoundaryBeforeNextChunkSnapshotIsReady) {
     using TickState = ports::ReplayExportTickState;

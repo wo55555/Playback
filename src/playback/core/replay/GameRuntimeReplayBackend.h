@@ -147,6 +147,7 @@ public:
     void               setSolidSky(bool enabled, uint32_t color) override;
     void               setBulkSeekMode(bool active) override;
     void               clearPendingDispatches() override;
+    void               cancelSeekDrain() noexcept override;
     [[nodiscard]] bool isSeekDrainPending() const noexcept override;
     [[nodiscard]] bool shouldInterruptCurrentTick() const noexcept override;
     void               onSessionFailure(std::string_view reason) override;

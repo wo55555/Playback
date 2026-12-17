@@ -26,6 +26,23 @@ public:
         bool                         keepAlpha = true
     ) const = 0;
 
+    [[nodiscard]] virtual bool encodeRgbaPngToBytes(
+        uint32_t              width,
+        uint32_t              height,
+        uint8_t const*        rgba,
+        uint32_t              rowPitch,
+        std::vector<uint8_t>& outPng,
+        bool                  keepAlpha = true
+    ) const {
+        (void)width;
+        (void)height;
+        (void)rgba;
+        (void)rowPitch;
+        outPng.clear();
+        (void)keepAlpha;
+        return false;
+    }
+
     [[nodiscard]] virtual bool decodePngToRgba(
         std::span<uint8_t const> png,
         DecodedRgbaImage&        output,

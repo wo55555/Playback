@@ -24,6 +24,15 @@ struct DecodedRgbaImage {
     bool                         keepAlpha = true
 );
 
+[[nodiscard]] bool encodeRgbaPngToBytes(
+    uint32_t              width,
+    uint32_t              height,
+    uint8_t const*        rgba,
+    uint32_t              rowPitch,
+    std::vector<uint8_t>& outPng,
+    bool                  keepAlpha = true
+);
+
 [[nodiscard]] bool decodePngToRgba(
     std::span<uint8_t const> png,
     DecodedRgbaImage&        output,
@@ -41,6 +50,15 @@ public:
         uint8_t const*               rgba,
         uint32_t                     rowPitch,
         bool                         keepAlpha = true
+    ) const override;
+
+    [[nodiscard]] bool encodeRgbaPngToBytes(
+        uint32_t              width,
+        uint32_t              height,
+        uint8_t const*        rgba,
+        uint32_t              rowPitch,
+        std::vector<uint8_t>& outPng,
+        bool                  keepAlpha = true
     ) const override;
 
     [[nodiscard]] bool decodePngToRgba(

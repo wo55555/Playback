@@ -19,6 +19,13 @@ class IReplaySession;
 
 namespace playback::state {
 
+struct ReplayFileIdentity {
+    std::uintmax_t                  fileSize;
+    std::filesystem::file_time_type lastModified;
+
+    bool operator==(ReplayFileIdentity const&) const = default;
+};
+
 class EditorController {
 public:
     explicit EditorController(EditorContext& context, ports::IReplaySession& session);
@@ -38,14 +45,14 @@ public:
     [[nodiscard]] std::string activeReplayWorldName() const;
 
 private:
-    void               publishState(bool hudVisible);
-    void               publishCameraTimeline();
-    void               ensureProject(int totalTicks, std::string_view replayPath);
-    void               applyEditorAction(EditorAction const& action);
-    void               loadProjectForReplay(std::string_view replayPath);
-    bool               saveProject(std::filesystem::path const& path);
-    bool               retryPendingProject(std::filesystem::path const& path);
-    void               discardPendingProject(std::string_view replayPath);
+    void publishState(bool hudVisible);
+    void publishCameraTimeline();
+    void ensureProject(int totalTicks, std::string_view replayPath);
+    void applyEditorAction(EditorAction const& action);
+    void loadProjectForReplay(std::string_view replayPath);
+    bool saveProject(std::filesystem::path const& path);
+    bool retryPendingProject(std::filesystem::path const& path);
+    void discardPendingProject(std::string_view replayPath, std::optional<ReplayFileIdentity> const& identity);
     [[nodiscard]] bool hasUnsavedProjectFor(std::filesystem::path const& replayPath) const;
     void               autosaveIfDue();
     bool               flushProjectOnClose();
@@ -83,12 +90,18 @@ private:
 
     struct PendingUnsavedProject {
         std::string                           projectPath;
+        std::optional<ReplayFileIdentity>     identity;
         std::filesystem::path                 projectFile;
         state::editing::model::EditorStateExt state;
         std::string                           error;
         bool                                  autosaveBlocked;
+
+        [[nodiscard]] bool matches(std::string_view path, std::optional<ReplayFileIdentity> const& expected) const {
+            return projectPath == path && identity == expected;
+        }
     };
 
+    std::optional<ReplayFileIdentity>     mProjectReplayIdentity;
     std::optional<PendingUnsavedProject>  mPendingUnsavedProject;
     std::deque<PendingUnsavedProject>     mEarlierUnsavedProjects;
     bool                                  mRestoredUnsaved{false};

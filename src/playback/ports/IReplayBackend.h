@@ -156,14 +156,14 @@ public:
     [[nodiscard]] virtual bool enterReplayWorld(core::replay::ReplayWorldSpec const& spec, std::string* error) = 0;
     virtual void               leaveReplayWorld()                                                              = 0;
     virtual void               tickWorldLifecycle(float dtSeconds)                                             = 0;
-    [[nodiscard]] virtual ReplayWorldState worldState() const = 0;
+    [[nodiscard]] virtual ReplayWorldState worldState() const                                                  = 0;
     virtual void                           sweepOrphanWorldsIfIdle()                                           = 0;
 
     // Snapshot, packet, chunk & persistent dispatch
     virtual void beginSnapshot(int32_t chunkIndex, core::format::PlaybackSnapshotContext const& ctx) = 0;
     virtual void endSnapshot(int32_t chunkIndex)                                                     = 0;
-    virtual void applyConfigurationPacket(uint16_t packetId, std::string_view payload) = 0;
-    virtual void applyGamePacket(uint16_t packetId, std::string_view payload)          = 0;
+    virtual void applyConfigurationPacket(uint16_t packetId, std::string_view payload)               = 0;
+    virtual void applyGamePacket(uint16_t packetId, std::string_view payload)                        = 0;
     virtual void applyLocalPlayerPayload(std::string_view payload)                                   = 0;
     virtual void applyEntityMoves(std::span<core::format::EntityMoveSample const> moves)             = 0;
     virtual void applyPersistentChunk(std::string_view payload)                                      = 0;
@@ -237,8 +237,10 @@ public:
     virtual void               afterReplayTickAdvanced(bool bulkCatchUp)                                    = 0;
 
     // Mutation gate, seek window & failure
-    [[nodiscard]] virtual bool               isWaitingForScreenClose() const noexcept                      = 0;
-    [[nodiscard]] virtual bool               isSeekDrainPending() const noexcept                           = 0;
+    [[nodiscard]] virtual bool isWaitingForScreenClose() const noexcept = 0;
+    [[nodiscard]] virtual bool isSeekDrainPending() const noexcept      = 0;
+    // Abandon the seek target without discarding outstanding world writes.
+    virtual void                             cancelSeekDrain() noexcept {}
     [[nodiscard]] virtual MutationGateStatus prepareMutationForSnapshot()                                  = 0;
     [[nodiscard]] virtual MutationGateStatus prepareMutationForSeek(int targetTick, bool fastForward)      = 0;
     [[nodiscard]] virtual bool canRedirectSeekInPlace(int newTargetTick, bool duringChunkInjection) const  = 0;

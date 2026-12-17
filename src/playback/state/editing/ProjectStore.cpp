@@ -26,7 +26,7 @@ std::string replayExtension(std::filesystem::path const& path) {
     return extension;
 }
 
-std::filesystem::path projectPath(std::filesystem::path const& name, bool zip = false) {
+std::filesystem::path flatProjectPath(std::filesystem::path const& name) {
     auto stem = core::util::pathToUtf8(name);
     if (stem.empty()) stem = "project";
     for (auto& ch : stem) {
@@ -35,9 +35,13 @@ std::filesystem::path projectPath(std::filesystem::path const& name, bool zip = 
             ch = '_';
         }
     }
-    auto directory = utils::PathUtils::getProjectsDir();
-    if (zip) directory /= "zip-projects";
-    return (directory / core::util::utf8ToPath(stem + kProjectExtension)).lexically_normal();
+    return (utils::PathUtils::getProjectsDir() / core::util::utf8ToPath(stem + kProjectExtension)).lexically_normal();
+}
+
+std::filesystem::path namedProjectPath(char const* directory, std::filesystem::path const& replay) {
+    auto file  = replay.filename();
+    file      += kProjectExtension;
+    return (utils::PathUtils::getProjectsDir() / directory / file).lexically_normal();
 }
 
 bool missing(std::filesystem::path const& path) {
@@ -159,8 +163,11 @@ std::filesystem::path ProjectStore::defaultProjectPath(std::string_view replayPa
     if (replayPath.empty()) return {};
     auto const replay    = core::util::utf8ToPath(replayPath);
     auto const extension = replayExtension(replay);
-    if (extension == ".zip") return projectPath(replay.stem(), true);
-    return projectPath(extension == ".playback" ? replay.stem() : replay.filename());
+    if (extension == ".zip") return namedProjectPath("zip-projects", replay);
+    if (extension == ".playback" && replay.extension() != ".playback") {
+        return namedProjectPath("case-projects", replay);
+    }
+    return flatProjectPath(extension == ".playback" ? replay.stem() : replay.filename());
 }
 
 std::filesystem::path ProjectStore::projectPathForLoad(std::string_view replayPath) {
@@ -168,17 +175,43 @@ std::filesystem::path ProjectStore::projectPathForLoad(std::string_view replayPa
     if (path.empty() || !projectMissing(path)) return path;
 
     auto const replay = core::util::utf8ToPath(replayPath);
-    if (replayExtension(replay) != ".zip") return {};
-    auto const legacy = projectPath(replay.stem());
-    if (!exists(legacy) || !missing(std::filesystem::path(replay).replace_extension(".playback"))) return {};
+    bool const zip    = replayExtension(replay) == ".zip";
+    if (!zip && (replayExtension(replay) != ".playback" || replay.extension() == ".playback")) return {};
 
-    // A mixed-case .PLAYBACK sibling also owns the legacy project on case-sensitive filesystems.
+    auto const flat     = flatProjectPath(replay.stem());
+    auto const zipStem  = flat.parent_path() / "zip-projects" / flat.filename();
+    auto const zipNamed = flatProjectPath(replay.filename());
+    bool       useStem  = zip && !projectMissing(zipStem);
+    bool       useNamed = zip && !projectMissing(zipNamed);
+    bool       useFlat  = !projectMissing(flat);
+    // Direct probes also catch differently cased stems on case-folding filesystems.
+    if (zip && useNamed && !missing(std::filesystem::path(replay).concat(".playback"))) useNamed = false;
+    if (zip && useFlat && !missing(std::filesystem::path(replay).replace_extension(".playback"))) useFlat = false;
+    if (!useStem && !useNamed && !useFlat) return {};
+
+    // Inspect every extension spelling, including siblings that own a backup-only or nested (take.zip.zip) key.
     std::error_code ec;
     auto const      parent = replay.has_parent_path() ? replay.parent_path() : std::filesystem::path(".");
     for (std::filesystem::directory_iterator it(parent, ec), end; !ec && it != end; it.increment(ec)) {
-        if (it->path().stem() == replay.stem() && replayExtension(it->path()) == ".playback") return {};
+        auto const& sibling = it->path();
+        if (sibling.filename() == replay.filename()) continue;
+        auto const extension = replayExtension(sibling);
+        if (extension != ".playback" && extension != ".zip") continue;
+        auto const siblingFlat = flatProjectPath(sibling.stem());
+        if (extension == ".playback") {
+            if (siblingFlat == flat) useFlat = false;
+            if (siblingFlat == zipNamed) useNamed = false;
+        } else if (zip) {
+            auto const siblingNamed = flatProjectPath(sibling.filename());
+            if (siblingFlat == flat || namedProjectPath("zip-projects", sibling) == zipStem) useStem = false;
+            if (siblingFlat == flat || siblingNamed == flat) useFlat = false;
+            if (siblingFlat == zipNamed || siblingNamed == zipNamed) useNamed = false;
+        }
     }
-    return ec ? std::filesystem::path{} : legacy;
+    if (ec) return {};
+    if (useStem) return zipStem;
+    if (useNamed) return zipNamed;
+    return useFlat ? flat : std::filesystem::path{};
 }
 
 std::filesystem::path ProjectStore::backupPathFor(std::filesystem::path const& path) {

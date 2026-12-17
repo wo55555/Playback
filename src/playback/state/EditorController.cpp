@@ -29,6 +29,7 @@
 #include <cmath>
 #include <filesystem>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 
 namespace playback::state {
@@ -60,15 +61,48 @@ std::string replayPreferenceKey(std::filesystem::path const& path) {
 
 using core::util::pathToUtf8;
 
-// Browser actions must never resolve a stale filename to a different archive by stem or extension.
-std::optional<io::ReplaySummary> browserReplay(ReplayBrowserEntry const* entry) {
-    if (!entry) return std::nullopt;
+std::optional<ReplayFileIdentity> replayFileIdentity(std::filesystem::path const& path) {
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(entry->path, ec)) return std::nullopt;
-    io::ReplaySummary replay;
-    replay.path     = entry->path;
-    replay.replayId = entry->replayId;
-    return replay;
+    if (!std::filesystem::is_regular_file(path, ec)) return std::nullopt;
+    auto const size = std::filesystem::file_size(path, ec);
+    if (ec) return std::nullopt;
+    auto const modified = std::filesystem::last_write_time(path, ec);
+    if (ec) return std::nullopt;
+    return ReplayFileIdentity{size, modified};
+}
+
+// Browser actions must never resolve a stale filename to a different archive by stem or extension.
+std::optional<io::ReplaySummary> browserReplay(ReplayBrowserEntry const* entry, std::string& error) {
+    if (!entry || replayFileIdentity(entry->path) != ReplayFileIdentity{entry->fileSize, entry->lastModified}) {
+        error = "The selected replay changed or is unavailable. Refresh the replay list and select it again.";
+        return std::nullopt;
+    }
+    return io::ReplaySummary{
+        .path              = entry->path,
+        .replayId          = pathToUtf8(entry->path.filename()),
+        .replayName        = entry->replayName,
+        .worldName         = entry->worldName,
+        .gameVersion       = entry->gameVersion,
+        .protocolVersion   = entry->protocolVersion,
+        .compatibilityMode = entry->compatibilityMode,
+        .durationTicks     = entry->durationTicks,
+        .totalTicks        = entry->totalTicks,
+        .fileSize          = entry->fileSize,
+        .lastModified      = entry->lastModified,
+        .canOpen           = entry->canOpen,
+        .problem           = entry->problem,
+    };
+}
+
+// Mirror ReplayLibrary::renameReplay's filename policy before checking detached project reservations.
+std::filesystem::path renameDestination(std::filesystem::path const& source, std::string_view input) {
+    auto const first = input.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) return {};
+    std::string name(input.substr(first, input.find_last_not_of(" \t\r\n") - first + 1));
+    std::erase_if(name, [](char c) { return std::string_view("/\\:*?\"<>|").find(c) != std::string_view::npos; });
+    name.erase(name.find_last_not_of(". ") + 1);
+    if (name.empty()) return {};
+    return source.parent_path() / core::util::utf8ToPath(name + ".playback");
 }
 
 constexpr auto kAutosaveInterval = std::chrono::seconds(30);
@@ -228,6 +262,7 @@ void EditorController::reset() {
     mCommandStack.clear();
     mCommandStack.markSaved();
     mActiveReplayPath.clear();
+    mProjectReplayIdentity.reset();
     mProjectFile.clear();
     mProjectError       = mPendingUnsavedProject ? mPendingUnsavedProject->error : std::string{};
     mRestoredUnsaved    = false;
@@ -295,6 +330,7 @@ void EditorController::ensureProject(int totalTicks, std::string_view replayPath
 
 void EditorController::loadProjectForReplay(std::string_view replayPath) {
     mProjectFile.clear();
+    mProjectReplayIdentity.reset();
     mProjectError.clear();
     mAutosaveBlocked = false;
     mRestoredUnsaved = false;
@@ -303,22 +339,27 @@ void EditorController::loadProjectForReplay(std::string_view replayPath) {
         return;
     }
 
+    // Capture at attach time, before a failed save or an external replacement can change the pathname's owner.
+    mProjectReplayIdentity = replayFileIdentity(core::util::utf8ToPath(replayPath));
+    auto const canRestore  = [&](PendingUnsavedProject const& pending) {
+        return mProjectReplayIdentity && pending.matches(replayPath, mProjectReplayIdentity);
+    };
     // Several replays may have been closed while the projects directory was unavailable.
-    if (mPendingUnsavedProject && mPendingUnsavedProject->projectPath != replayPath) {
+    if (mPendingUnsavedProject && !canRestore(*mPendingUnsavedProject)) {
         for (auto& earlier : mEarlierUnsavedProjects) {
-            if (earlier.projectPath != replayPath) continue;
+            if (!canRestore(earlier)) continue;
             std::swap(earlier, *mPendingUnsavedProject);
             break;
         }
     }
-    if (mPendingUnsavedProject && mPendingUnsavedProject->projectPath == replayPath) {
+    if (mPendingUnsavedProject && canRestore(*mPendingUnsavedProject)) {
         auto& pending    = *mPendingUnsavedProject;
         mProject         = std::move(pending.state);
         mProjectFile     = std::move(pending.projectFile);
         mProjectError    = std::move(pending.error);
         mAutosaveBlocked = pending.autosaveBlocked;
         mRestoredUnsaved = true;
-        discardPendingProject(replayPath);
+        discardPendingProject(replayPath, mProjectReplayIdentity);
         // Metadata can still be zero on the first frame. Never clamp a recovered timeline to zero.
         if (mProjectTotalTicks > 0 && mProjectTotalTicks != mProject.totalTicks) {
             int const previousTotalTicks = mProject.totalTicks;
@@ -352,6 +393,12 @@ bool EditorController::saveProject(std::filesystem::path const& path) {
     if (mProject.projectPath.empty() && mPendingUnsavedProject) return retryPendingProject(path);
 
     state::editing::ClipOps::syncActiveSceneFromWorking(mProject);
+    if (!mProject.projectPath.empty()
+        && (!mProjectReplayIdentity
+            || replayFileIdentity(core::util::utf8ToPath(mProject.projectPath)) != mProjectReplayIdentity)) {
+        mProjectError = "The replay changed or is unavailable. Restore the original replay before saving its edits.";
+        return false;
+    }
     std::string error;
     if (!state::editing::ProjectStore::save(mProject, path, error)) {
         mProjectError = error;
@@ -361,7 +408,7 @@ bool EditorController::saveProject(std::filesystem::path const& path) {
     mProjectFile     = path;
     mAutosaveBlocked = false;
     mRestoredUnsaved = false;
-    discardPendingProject(mProject.projectPath);
+    discardPendingProject(mProject.projectPath, mProjectReplayIdentity);
     mProjectError.clear();
     mCommandStack.markSaved();
     mLastAutosave = std::chrono::steady_clock::now();
@@ -380,8 +427,11 @@ void EditorController::autosaveIfDue() {
     (void)saveProject(mProjectFile);
 }
 
-void EditorController::discardPendingProject(std::string_view replayPath) {
-    if (!mPendingUnsavedProject || mPendingUnsavedProject->projectPath != replayPath) return;
+void EditorController::discardPendingProject(
+    std::string_view                         replayPath,
+    std::optional<ReplayFileIdentity> const& identity
+) {
+    if (!mPendingUnsavedProject || !mPendingUnsavedProject->matches(replayPath, identity)) return;
     mPendingUnsavedProject.reset();
     if (!mEarlierUnsavedProjects.empty()) {
         mPendingUnsavedProject = std::move(mEarlierUnsavedProjects.back());
@@ -390,12 +440,17 @@ void EditorController::discardPendingProject(std::string_view replayPath) {
 }
 
 bool EditorController::hasUnsavedProjectFor(std::filesystem::path const& replayPath) const {
+    if (replayPath.empty() || (!isProjectDirty() && !mPendingUnsavedProject)) return false;
     auto const key     = replayPreferenceKey(replayPath);
     auto const project = state::editing::ProjectStore::defaultProjectPath(key);
+    auto const source  = state::editing::ProjectStore::projectPathForLoad(key);
     auto const matches = [&](std::string const& path, std::filesystem::path const& file) {
-        if (path == key || file == project) return true;
+        auto const reserved = state::editing::ProjectStore::defaultProjectPath(path);
+        if (path == key || file.lexically_normal() == project || reserved == project) return true;
+        if (!source.empty() && (file.lexically_normal() == source || reserved == source)) return true;
         std::error_code ec;
-        return std::filesystem::equivalent(core::util::utf8ToPath(path), replayPath, ec);
+        return std::filesystem::equivalent(core::util::utf8ToPath(path), replayPath, ec)
+            || std::filesystem::equivalent(file, project, ec);
     };
     if (isProjectDirty() && matches(mProject.projectPath, mProjectFile)) return true;
     auto const pendingMatches = [&](PendingUnsavedProject const& pending) {
@@ -408,6 +463,10 @@ bool EditorController::hasUnsavedProjectFor(std::filesystem::path const& replayP
 bool EditorController::retryPendingProject(std::filesystem::path const& path) {
     // Retry after the session has already detached; never save the empty editor state.
     auto const& pending = *mPendingUnsavedProject;
+    if (!pending.identity || replayFileIdentity(core::util::utf8ToPath(pending.projectPath)) != pending.identity) {
+        mProjectError = pending.error + "; the replay changed or is unavailable. Restore the original before retrying.";
+        return false;
+    }
     if (pending.autosaveBlocked) {
         mProjectError = pending.error + "; reopen the replay and save explicitly to replace the project";
         return false;
@@ -418,7 +477,7 @@ bool EditorController::retryPendingProject(std::filesystem::path const& path) {
         mProjectError = pending.error + "; retry failed: " + error;
         return false;
     }
-    discardPendingProject(pending.projectPath);
+    discardPendingProject(pending.projectPath, pending.identity);
     mProjectError = mPendingUnsavedProject ? mPendingUnsavedProject->error : std::string{};
     return true;
 }
@@ -434,7 +493,7 @@ void EditorController::flushProject() {
 bool EditorController::flushProjectOnClose() {
     if (!isProjectDirty()) {
         // Undo after a failed standalone flush may have returned to the saved state.
-        discardPendingProject(mProject.projectPath);
+        discardPendingProject(mProject.projectPath, mProjectReplayIdentity);
         return true;
     }
     if (mAutosaveBlocked) {
@@ -448,11 +507,17 @@ bool EditorController::flushProjectOnClose() {
     auto const  recovery = state::editing::ProjectStore::saveRecovery(mProject, error);
     mProjectError += recovery.empty() ? "; recovery failed: " + error : "; recovery saved to " + pathToUtf8(recovery);
     ports::logError("Editor project close failed: {}", mProjectError);
-    if (mPendingUnsavedProject && mPendingUnsavedProject->projectPath != mProject.projectPath) {
+    if (mPendingUnsavedProject && !mPendingUnsavedProject->matches(mProject.projectPath, mProjectReplayIdentity)) {
         mEarlierUnsavedProjects.push_back(std::move(*mPendingUnsavedProject));
     }
-    mPendingUnsavedProject =
-        PendingUnsavedProject{mProject.projectPath, mProjectFile, mProject, mProjectError, mAutosaveBlocked};
+    mPendingUnsavedProject = PendingUnsavedProject{
+        mProject.projectPath,
+        mProjectReplayIdentity,
+        mProjectFile,
+        mProject,
+        mProjectError,
+        mAutosaveBlocked
+    };
     return false;
 }
 
@@ -1526,7 +1591,9 @@ void EditorController::publishState(bool hudVisible) {
     state.replayHasServerResourcePacks          = mSession.replayHasServerResourcePacks();
     state.loadedWithServerResourcePacksDisabled = mSession.loadedWithServerResourcePacksDisabled();
     state.serverResourcePackStatus              = mSession.serverResourcePackStatus();
-    state.disableServerResourcePacks            = ports::platformHost().config().replay.disableServerResourcePacks;
+    state.disableServerResourcePacks            = ports::platformHost().withConfigLock([](auto const& config) {
+        return config.replay.disableServerResourcePacks;
+    });
     if (sessionActive) {
         state.recordedGameVersion = mSession.recordedGameVersion();
         state.compatibilityReport = mSession.compatibilityReport();
@@ -1626,8 +1693,22 @@ void EditorController::refreshBrowser() {
     auto snapshot      = std::make_shared<ReplayBrowserSnapshot>();
     snapshot->revision = ++mBrowserRevision;
     auto replays       = io::ReplayLibrary::loadReplays();
+    // The view model retains selection by ID across refreshes. A replacement must lose the old selection,
+    // including an open confirmation dialog. '/' cannot occur in an archive filename.
+    std::unordered_map<std::filesystem::path, ReplayBrowserEntry const*> previous;
+    for (auto const& entry : mBrowserSnapshot->replays) previous.emplace(entry.path, &entry);
     snapshot->replays.reserve(replays.size());
-    for (auto& replay : replays) snapshot->replays.emplace_back(makeBrowserEntry(std::move(replay)));
+    for (auto& replay : replays) {
+        if (auto const it = previous.find(replay.path); it != previous.end()) {
+            auto const& old = *it->second;
+            if (old.fileSize == replay.fileSize && old.lastModified == replay.lastModified) {
+                replay.replayId = old.replayId;
+            } else {
+                replay.replayId += "/" + std::to_string(snapshot->revision);
+            }
+        }
+        snapshot->replays.emplace_back(makeBrowserEntry(std::move(replay)));
+    }
     mBrowserSnapshot = std::move(snapshot);
 }
 
@@ -1720,6 +1801,8 @@ void EditorController::tick(bool hudVisible) {
 
     auto& session = mSession;
 
+    // A refresh earlier in the same action batch cannot retarget a queued delete or rename.
+    auto const selectionRevision = mBrowserRevision;
     for (auto const& action : mContext.takeActions()) {
         if (session.isExportActive() && action.type != EditorActionType::CancelExport
             && action.type != EditorActionType::PauseExport && action.type != EditorActionType::ResumeExport
@@ -1727,7 +1810,9 @@ void EditorController::tick(bool hudVisible) {
             continue;
         }
         if (action.type == EditorActionType::SetDisableServerResourcePacks) {
-            ports::platformHost().config().replay.disableServerResourcePacks = action.value;
+            ports::platformHost().withConfigLock([disabled = action.value](auto& config) {
+                config.replay.disableServerResourcePacks = disabled;
+            });
             session.saveLayoutPreferences();
             continue;
         }
@@ -1852,12 +1937,13 @@ void EditorController::tick(bool hudVisible) {
                 mBrowserError.clear();
                 bool changed = false;
                 for (auto const& replayId : action.replayIds) {
-                    auto const replay = browserReplay(findBrowserEntry(replayId));
-                    if (!replay) {
-                        mBrowserError = "playback.replayBrowser.error.fileNotFound"_tr();
+                    auto const* entry = selectionRevision == mBrowserRevision ? findBrowserEntry(replayId) : nullptr;
+                    if (entry && hasUnsavedProjectFor(entry->path)) {
+                        mBrowserError = "Recover and save the unsaved project before deleting this replay.";
                         break;
                     }
-                    if (!io::ReplayLibrary::deleteReplay(*replay, mBrowserError)) break;
+                    auto const replay = browserReplay(entry, mBrowserError);
+                    if (!replay || !io::ReplayLibrary::deleteReplay(*replay, mBrowserError)) break;
                     changed = true;
                 }
                 if (changed) refreshBrowser();
@@ -1865,11 +1951,13 @@ void EditorController::tick(bool hudVisible) {
             break;
         case EditorActionType::RenameReplay:
             runBrowserOperation(ReplayBrowserOperation::RenamingReplay, hudVisible, [&] {
-                auto const replay = browserReplay(findBrowserEntry(action.replayId));
-                if (!replay) {
-                    mBrowserError = "playback.replayBrowser.error.fileNotFound"_tr();
-                } else if (hasUnsavedProjectFor(replay->path)) {
-                    mBrowserError = "Reopen this replay and save its unsaved project before renaming it.";
+                auto const* entry = selectionRevision == mBrowserRevision ? findBrowserEntry(action.replayId) : nullptr;
+                auto const  replay = browserReplay(entry, mBrowserError);
+                if (!replay) return;
+                if (hasUnsavedProjectFor(replay->path)
+                    || hasUnsavedProjectFor(renameDestination(replay->path, action.name))) {
+                    mBrowserError =
+                        "Recover and save the unsaved project at the source or destination before renaming.";
                 } else if (io::ReplayLibrary::renameReplay(*replay, action.name, mBrowserError)) {
                     refreshBrowser();
                 }
@@ -1877,10 +1965,9 @@ void EditorController::tick(bool hudVisible) {
             break;
         case EditorActionType::ShowReplayInFolder:
             runBrowserOperation(ReplayBrowserOperation::ShowingInFolder, hudVisible, [&] {
-                auto const replay = browserReplay(findBrowserEntry(action.replayId));
-                if (!replay) {
-                    mBrowserError = "playback.replayBrowser.error.fileNotFound"_tr();
-                } else if (!io::ReplayLibrary::showInFolder(*replay)) {
+                auto const replay = browserReplay(findBrowserEntry(action.replayId), mBrowserError);
+                if (!replay) return;
+                if (!io::ReplayLibrary::showInFolder(*replay)) {
                     mBrowserError = "playback.replayBrowser.error.showInFolderFailed"_tr();
                 } else {
                     mBrowserError.clear();
@@ -2002,7 +2089,7 @@ void EditorController::tick(bool hudVisible) {
             mProjectFile     = target;
             mAutosaveBlocked = false;
             mRestoredUnsaved = false;
-            discardPendingProject(mProject.projectPath);
+            discardPendingProject(mProject.projectPath, mProjectReplayIdentity);
             mProjectError.clear();
             mCommandStack.clear();
             mCommandStack.markSaved();

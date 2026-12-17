@@ -4,6 +4,7 @@
 #include "playback/core/replay/ReplayWorldSpec.h"
 
 #include <chrono>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -68,6 +69,66 @@ struct JoinedBackend {
     void poll() { backend.tickWorldLifecycle(0.05f); }
 };
 
+TEST(GameRuntimeReplayBackendDimensionTest, ThrowingDimensionPreparationRollsBackPacksBeforeWorldEntry) {
+    struct Launch final : ports::INativeWorldLaunch {
+        bool mounted{};
+        bool mountedAtPreparation{};
+        int  disables{};
+        int  entries{};
+
+        bool                            isWorldLaunchReady() const noexcept override { return true; }
+        bool                            areResourcePacksReady() const noexcept override { return true; }
+        ports::ServerResourcePackStatus replayResourcePackStatus() const noexcept override {
+            return mounted ? ports::ServerResourcePackStatus::Loaded : ports::ServerResourcePackStatus::None;
+        }
+        bool mountReplayResourcePacks(std::filesystem::path const&, ConfigurationPackets, std::string*) override {
+            mounted = true;
+            return true;
+        }
+        bool disableReplayResourcePacks(std::string*) override {
+            ++disables;
+            mounted = false;
+            return true;
+        }
+        bool prepareStartGame(ConfigurationPackets, std::string*) override { return true; }
+        bool prepareRecordedBlockRegistry(ConfigurationPackets, std::string*) override { return true; }
+        bool prepareRecordedItemRegistry(ConfigurationPackets, std::string*) override { return true; }
+        void prepareCustomDimensions(ConfigurationPackets, SnapshotContexts) override {
+            mountedAtPreparation = mounted;
+            throw std::runtime_error("dimension preparation failed");
+        }
+        bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override {
+            ++entries;
+            return true;
+        }
+        void leaveReplayWorld() override {}
+        void sweepOrphanWorldsIfIdle() override {}
+        bool schedulePendingReload(std::filesystem::path const&, int, std::string*) override { return false; }
+        bool hasPendingReload() const noexcept override { return false; }
+        ports::NativeWorldLaunchState observeWorldLaunchState() const noexcept override { return {}; }
+        void                          cancelPendingWorldLaunch() override {}
+        void                          tickWorldLaunch() override {}
+    } launch;
+    FakePlatformHost         host;
+    ScopedFakePlatformHost   scopedHost(host);
+    FakeGameRuntime          runtime;
+    GameRuntimeReplayBackend backend(runtime, {.worldLaunch = &launch});
+    host.config().replay.disableServerResourcePacks = false;
+    ports::ReplayArchiveContext archive;
+    archive.filePath               = "dimensions.zip";
+    archive.hasServerResourcePacks = true;
+    archive.snapshotContexts.push_back(snapshotInDimension(42));
+    std::string error;
+    // Native dimensions are prepared when opening the archive, before enterReplayWorld.
+    EXPECT_FALSE(backend.onArchiveOpened(archive, &error));
+    EXPECT_EQ(error, "dimension preparation failed");
+    EXPECT_TRUE(launch.mountedAtPreparation);
+    EXPECT_EQ(launch.disables, 1);
+    EXPECT_FALSE(launch.mounted);
+    EXPECT_EQ(backend.serverResourcePackStatus(), ports::ServerResourcePackStatus::None);
+    EXPECT_EQ(launch.entries, 0);
+}
+
 TEST(GameRuntimeReplayBackendDimensionTest, NoPendingByDefault) {
     JoinedBackend harness;
     EXPECT_FALSE(harness.backend.worldState().dimensionTransitionPending);
@@ -104,16 +165,16 @@ public:
         complete(attempts.size() > 1);
     }
 
-    ports::IDimensionRuntime&               dimensionRuntime() noexcept override { return dimension; }
-    ports::RuntimeCapabilities              capabilities() const noexcept override { return {}; }
-    uint64_t                                worldSessionId() const noexcept override { return 1; }
-    ports::ActiveWorldIdentity activeWorldIdentity() const override { return {worldSessionId(), {}, {}, false}; }
-    ports::LocalIdentitySnapshot            readLocalIdentity() const override { return {}; }
-    bool                                    isInWorld() const noexcept override { return true; }
-    bool                                    isInServer() const noexcept override { return false; }
-    bool                                    isLeaveWorldDone() const noexcept override { return true; }
-    std::filesystem::path                   worldsRootPath() const override { return {}; }
-    ports::LivePose                         readLivePose() const override { return {}; }
+    ports::IDimensionRuntime&    dimensionRuntime() noexcept override { return dimension; }
+    ports::RuntimeCapabilities   capabilities() const noexcept override { return {}; }
+    uint64_t                     worldSessionId() const noexcept override { return 1; }
+    ports::ActiveWorldIdentity   activeWorldIdentity() const override { return {worldSessionId(), {}, {}, false}; }
+    ports::LocalIdentitySnapshot readLocalIdentity() const override { return {}; }
+    bool                         isInWorld() const noexcept override { return true; }
+    bool                         isInServer() const noexcept override { return false; }
+    bool                         isLeaveWorldDone() const noexcept override { return true; }
+    std::filesystem::path        worldsRootPath() const override { return {}; }
+    ports::LivePose              readLivePose() const override { return {}; }
     std::vector<ports::WorldEntitySnapshot> queryWorldEntities() const override { return {}; }
     bool                                    isOnGameThread() const noexcept override { return true; }
     std::string                             topScreenName() const override { return {}; }

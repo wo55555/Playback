@@ -44,6 +44,8 @@ public:
     // Audio jobs always need acknowledgement. This option extends the barrier to silent jobs across starts.
     void               setDeferCompletionAck(bool defer) noexcept;
     [[nodiscard]] bool isWriterReadyForCompletionAck() const noexcept;
+    // Publication survives cancellation or failure of the export's completion barrier.
+    [[nodiscard]] bool hasWriterPublishedOutput() const noexcept;
     bool               acknowledgeCompletion(
                       std::optional<std::uint64_t>         finalBytesWritten = std::nullopt,
                       std::optional<std::filesystem::path> finalOutputPath   = std::nullopt
@@ -53,7 +55,8 @@ public:
     // Only flips the state; the driver stops starting frames and the writer simply waits for more input.
     [[nodiscard]] bool pause();
     [[nodiscard]] bool resume();
-    void               reset();
+    // Returns the publication receipt, including a writer that completed while reset waited.
+    bool reset();
 
     [[nodiscard]] ExportStatus                      status() const;
     [[nodiscard]] std::optional<CompiledExportPlan> plan() const;

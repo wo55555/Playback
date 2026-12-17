@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <iterator>
 #include <limits>
 #include <optional>
@@ -80,7 +81,9 @@ std::pair<uint16_t, std::string> screenClosePacket(ActiveScreenPreview const& pr
 ports::ServerResourcePackStatus unmountedPackStatus(bool hasPacks, bool supported) {
     using ports::ServerResourcePackStatus;
     if (!hasPacks) return ServerResourcePackStatus::None;
-    if (ports::platformHost().config().replay.disableServerResourcePacks) return ServerResourcePackStatus::Skipped;
+    if (ports::platformHost().withConfigLock([](auto const& cfg) { return cfg.replay.disableServerResourcePacks; })) {
+        return ServerResourcePackStatus::Skipped;
+    }
     return supported ? ServerResourcePackStatus::None : ServerResourcePackStatus::Unavailable;
 }
 
@@ -289,7 +292,7 @@ ports::ReplayBackendCapabilities GameRuntimeReplayBackend::capabilities() const 
                     .supportsModData          = true,
                     .supportsScreenPreview    = caps.screenPreview,
                     .supportsBlockRaycast     = caps.blockRaycast,
-                    .supportsAsyncWorldReload = launchReady,
+                    .supportsAsyncWorldReload = launchReady || (launch && hasJoinedReplayWorld()),
                     .usesClientTickLoop       = caps.clientTick && mNativePorts.worldLaunch != nullptr,
     };
     result.supportsCameraRoll      = caps.cameraRoll;
@@ -315,18 +318,33 @@ bool GameRuntimeReplayBackend::onArchiveOpened(ports::ReplayArchiveContext const
     mTotalTicks            = context.meta.totalTicks;
     if (error) error->clear();
     if (auto* launch = mNativePorts.worldLaunch) {
-        mNativeConfigPackets = context.initialConfigPackets;
-        auto const& packets  = mNativeConfigPackets;
-        if (!reloadReplayResourcePacks(context.filePath, error)) {
-            (void)launch->disableReplayResourcePacks(nullptr);
-            return false;
+        try {
+            mNativeConfigPackets = context.initialConfigPackets;
+            auto const& packets  = mNativeConfigPackets;
+            if (reloadReplayResourcePacks(context.filePath, error) && launch->prepareStartGame(packets, error)
+                && launch->prepareRecordedBlockRegistry(packets, error)
+                && launch->prepareRecordedItemRegistry(packets, error)) {
+                launch->prepareCustomDimensions(packets, context.snapshotContexts);
+                return true;
+            }
+        } catch (std::exception const& ex) {
+            if (error) *error = ex.what();
+        } catch (...) {
+            if (error) *error = "Unable to prepare replay world";
         }
-        if (!launch->prepareStartGame(packets, error) || !launch->prepareRecordedBlockRegistry(packets, error)
-            || !launch->prepareRecordedItemRegistry(packets, error)) {
-            (void)reloadReplayResourcePacks({}, nullptr);
-            return false;
+
+        // Keep the original preparation error and any failed mount status during rollback.
+        try {
+            if (serverResourcePackStatus() == ports::ServerResourcePackStatus::Failed) {
+                (void)launch->disableReplayResourcePacks(nullptr);
+            } else {
+                (void)reloadReplayResourcePacks({}, nullptr);
+            }
+        } catch (...) {
+            mServerResourcePackStatus = ports::ServerResourcePackStatus::Failed;
         }
-        launch->prepareCustomDimensions(packets, context.snapshotContexts);
+        mNativeConfigPackets.clear();
+        return false;
     }
     return true;
 }
@@ -1149,13 +1167,13 @@ void GameRuntimeReplayBackend::setSolidSky(bool enabled, uint32_t color) {
 }
 
 void GameRuntimeReplayBackend::resetSeekState() {
-    if (mBulkSeekMode && mNativePorts.chunkInjection) mNativePorts.chunkInjection->setNativeChunkSuppression(false);
-    mBulkSeekMode         = false;
+    bool const wasBulk    = std::exchange(mBulkSeekMode, false);
     mSeekTargetTick       = -1;
     mSeekIsExport         = false;
     mSeekParticlesCleared = false;
     mSeekParticlesStale   = false;
     mLastAgedSeekTick.reset();
+    if (wasBulk && mNativePorts.chunkInjection) mNativePorts.chunkInjection->setNativeChunkSuppression(false);
 }
 
 void GameRuntimeReplayBackend::resetPauseState() {
@@ -1348,8 +1366,19 @@ void GameRuntimeReplayBackend::clearPendingDispatches() {
     mSeekDrainActive = false;
 }
 
+void GameRuntimeReplayBackend::cancelSeekDrain() noexcept {
+    // Cancellation ends the seek, but already submitted world writes must still drain.
+    try {
+        resetSeekState();
+        finishSeekDrainIfSettled();
+        syncLevelSimPause(shouldFreezeLevel());
+    } catch (...) {
+        mSessionFailed = true;
+    }
+}
+
 void GameRuntimeReplayBackend::finishSeekDrainIfSettled() {
-    // A preview seek leaves bulk mode before its final particle ticks. Only landing closes that window.
+    // A preview seek leaves bulk mode before its final particle ticks. Landing or cancellation closes that window.
     if (isSeekDrainPending() && mSeekTargetTick < 0 && !mBulkSeekMode && !mInSnapshot && isReplaySettled()) {
         mSeekDrainActive = false;
     }

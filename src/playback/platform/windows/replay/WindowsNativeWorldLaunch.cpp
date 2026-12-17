@@ -42,6 +42,7 @@ void WindowsNativeWorldLaunch::setOnRestoreSeekRequested(std::function<void(uint
 }
 
 bool WindowsNativeWorldLaunch::isWorldLaunchReady() const noexcept {
+    // This gate is for starting a world. A joined replay can queue a reload without a menu model.
     if (!screen::isMainMenuHooksReady() || !game::clientInstance()) return false;
     std::scoped_lock lock(mContext.stateMutex);
     return !mContext.screenModel.expired();
@@ -166,7 +167,8 @@ void WindowsNativeWorldLaunch::leaveReplayWorld() {
 ports::NativeWorldLaunchState WindowsNativeWorldLaunch::observeWorldLaunchState() const noexcept {
     std::scoped_lock lock(mContext.stateMutex);
     return {
-        .joined         = mContext.joined.load(std::memory_order_acquire),
+        .joined =
+            mContext.sessionActive.load(std::memory_order_acquire) && mContext.joined.load(std::memory_order_acquire),
         .networkReady   = mContext.networkHandler != nullptr,
         .failed         = mReplayFailed.load(std::memory_order_acquire),
         .cleanupPending = mContext.cleanupPending.load(std::memory_order_acquire),

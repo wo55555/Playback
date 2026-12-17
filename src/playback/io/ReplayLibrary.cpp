@@ -398,10 +398,19 @@ bool ReplayLibrary::importReplay(std::filesystem::path const& source, std::strin
 }
 
 bool ReplayLibrary::deleteReplay(ReplaySummary const& replay, std::string& error) {
+    namespace fs = std::filesystem;
     error.clear();
     std::error_code ec;
-    if (!hasReplayExtension(replay.path) || !std::filesystem::is_regular_file(replay.path, ec)
-        || !std::filesystem::remove(replay.path, ec)) {
+    bool const      checkSize = replay.fileSize > 0;
+    bool const      checkTime = replay.lastModified != fs::file_time_type{};
+    bool const regular = hasReplayExtension(replay.path) && fs::is_regular_file(fs::symlink_status(replay.path, ec));
+    if (((checkSize || checkTime) && !regular)
+        || (checkSize && (fs::file_size(replay.path, ec) != replay.fileSize || ec))
+        || (checkTime && (fs::last_write_time(replay.path, ec) != replay.lastModified || ec))) {
+        error = "Replay changed on disk; refresh and retry";
+        return false;
+    }
+    if (!regular || !fs::remove(replay.path, ec)) {
         error = ec ? ec.message() : "playback.replayBrowser.error.fileNotFound"_tr();
         return false;
     }
@@ -437,6 +446,11 @@ bool ReplayLibrary::renameReplay(ReplaySummary const& replay, std::string_view n
         updatedJson = meta.toJson();
     } catch (std::exception const& e) {
         error = "playback.replayBrowser.error.parseMetadata"_tr(e.what());
+        return false;
+    }
+
+    if (updatedJson.size() > core::format::kMaxArchiveMetaBytes) {
+        error = "playback.replayBrowser.error.renameFile"_tr("Updated metadata.json exceeds the archive size limit");
         return false;
     }
 

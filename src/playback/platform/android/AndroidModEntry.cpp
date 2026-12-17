@@ -281,15 +281,17 @@ public:
         prefetchAndroidGameAnchorsAsync();
 
         if (mPreferencesStore && mHost) {
-            auto const replayPrefs                            = mPreferencesStore->loadReplayPreferences();
-            mHost->config().replay.disableServerResourcePacks = replayPrefs.disableServerResourcePacks;
-            mHost->config().replay.ignoredCustomPackets       = replayPrefs.ignoredCustomPackets;
-            packet::setIgnoredCustomPackets(mHost->config().replay.ignoredCustomPackets);
+            auto const replayPrefs = mPreferencesStore->loadReplayPreferences();
+            mHost->withConfigLock([&replayPrefs](configuration::Config& config) {
+                config.replay.disableServerResourcePacks = replayPrefs.disableServerResourcePacks;
+                config.replay.ignoredCustomPackets       = replayPrefs.ignoredCustomPackets;
+            });
+            packet::setIgnoredCustomPackets(replayPrefs.ignoredCustomPackets);
             screen::setRecordingIndicatorPosition(mPreferencesStore->loadRecordingIndicator());
         }
 
         auto const langDir = mModDir / "lang";
-        if (auto res = i18n::loadDirectory(langDir, mHost->config().locale); !res.ok) {
+        if (auto res = i18n::loadDirectory(langDir, mHost->configSnapshot().locale); !res.ok) {
             mHost->log(ports::LogLevel::Warn, "Android i18n load warning: " + res.error);
         } else {
             ports::logInfo(
@@ -541,7 +543,7 @@ private:
         mReplaySession->setLegacyReplayLoader(&core::replay::loadLegacyReplay);
         mReplaySession->setSaveLayoutPreferencesCallback([this]() {
             if (mPreferencesStore && mHost) {
-                auto const& rc = mHost->config().replay;
+                auto const rc = mHost->configSnapshot().replay;
                 mPreferencesStore->saveReplayPreferences({rc.disableServerResourcePacks, rc.ignoredCustomPackets});
             }
         });

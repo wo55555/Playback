@@ -134,8 +134,27 @@ bool encodeRgbaPngToFile(
     uint32_t                     rowPitch,
     bool                         keepAlpha
 ) {
+    std::vector<uint8_t> png;
+    if (output.empty() || !encodeRgbaPngToBytes(width, height, rgba, rowPitch, png, keepAlpha)) return false;
+
+    std::ofstream file(output, std::ios::binary | std::ios::trunc);
+    if (!file.is_open()) return false;
+    file.write(reinterpret_cast<char const*>(png.data()), static_cast<std::streamsize>(png.size()));
+    file.flush();
+    return static_cast<bool>(file);
+}
+
+bool encodeRgbaPngToBytes(
+    uint32_t              width,
+    uint32_t              height,
+    uint8_t const*        rgba,
+    uint32_t              rowPitch,
+    std::vector<uint8_t>& outPng,
+    bool                  keepAlpha
+) {
+    outPng.clear();
     int strideBytes = 0;
-    if (output.empty() || !validateRgbaEncodeArgs(width, height, rgba, rowPitch, strideBytes)) return false;
+    if (!validateRgbaEncodeArgs(width, height, rgba, rowPitch, strideBytes)) return false;
 
     std::vector<uint8_t> rgbBuffer;
     void const*          pixelData   = rgba;
@@ -148,24 +167,22 @@ bool encodeRgbaPngToFile(
         pixelStride = static_cast<int>(width * 3);
     }
 
-    std::ofstream file(output, std::ios::binary | std::ios::trunc);
-    if (!file.is_open()) return false;
-
-    struct FileWriteContext {
-        std::ofstream* stream{};
-        bool           ok{true};
-    };
-
-    FileWriteContext ctx{&file, true};
-    auto const       writeCallback = [](void* context, void* data, int size) {
-        auto* state = static_cast<FileWriteContext*>(context);
-        if (!state || !state->stream || !state->ok || !data || size < 0) {
-            if (state) state->ok = false;
+    struct WriteContext {
+        std::vector<uint8_t>& bytes;
+        bool                  ok{true};
+    } ctx{outPng};
+    auto const writeCallback = [](void* context, void* data, int size) {
+        auto& state = *static_cast<WriteContext*>(context);
+        if (!state.ok || !data || size < 0) {
+            state.ok = false;
             return;
         }
-        if (size == 0) return;
-        state->stream->write(static_cast<char const*>(data), static_cast<std::streamsize>(size));
-        if (!*state->stream) state->ok = false;
+        auto const* bytes = static_cast<uint8_t const*>(data);
+        try {
+            state.bytes.insert(state.bytes.end(), bytes, bytes + size);
+        } catch (...) {
+            state.ok = false;
+        }
     };
 
     int const encoded = stbi_write_png_to_func(
@@ -177,10 +194,8 @@ bool encodeRgbaPngToFile(
         pixelData,
         pixelStride
     );
-    if (encoded == 0 || !ctx.ok) return false;
-
-    file.flush();
-    return static_cast<bool>(file);
+    if (encoded == 0 || !ctx.ok) outPng.clear();
+    return !outPng.empty();
 }
 
 bool decodePngToRgba(
@@ -260,6 +275,17 @@ bool StbImageCodec::encodeRgbaPngToFile(
     bool                         keepAlpha
 ) const {
     return platform::io::encodeRgbaPngToFile(output, width, height, rgba, rowPitch, keepAlpha);
+}
+
+bool StbImageCodec::encodeRgbaPngToBytes(
+    uint32_t              width,
+    uint32_t              height,
+    uint8_t const*        rgba,
+    uint32_t              rowPitch,
+    std::vector<uint8_t>& outPng,
+    bool                  keepAlpha
+) const {
+    return platform::io::encodeRgbaPngToBytes(width, height, rgba, rowPitch, outPng, keepAlpha);
 }
 
 bool StbImageCodec::decodePngToRgba(

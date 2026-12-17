@@ -113,6 +113,87 @@ TEST(PlatformHostContractTest, MoveTriesNoReplaceRenameFirstAndPreservesCollidin
     EXPECT_EQ(readContents(target), "original");
 }
 
+// Only the published name is on the simulated second device. Local staging and restoration must still work.
+bool crossDeviceRename(
+    std::filesystem::path const& from,
+    std::filesystem::path const& to,
+    std::error_code&             ec
+) noexcept {
+    if (to.filename() == "published") {
+        ec = std::make_error_code(std::errc::cross_device_link);
+        return false;
+    }
+    if (std::filesystem::exists(to, ec)) {
+        ec = std::make_error_code(std::errc::file_exists);
+        return false;
+    }
+    std::filesystem::rename(from, to, ec);
+    return !ec;
+}
+
+TEST(PlatformHostContractTest, CrossDeviceMovePreservesSourceReusedDuringCopy) {
+    ScopedTempDir temp("move_reused_source");
+    auto const    source = temp.child("pending");
+    auto const    target = temp.child("published");
+    std::ofstream(source, std::ios::binary) << "incoming";
+    ScopedFilesystemHooks hooks(
+        crossDeviceRename,
+        [](std::filesystem::path const& path, std::error_code& ec) noexcept -> std::FILE* {
+            // The copier has opened its input. Claim the vacated source name before it opens the destination.
+            setOpenExclusiveFileHook(nullptr);
+            FileHandle replacement(openExclusiveBinaryFile(path.parent_path() / "pending", ec), &std::fclose);
+            if (!replacement || std::fputs("replacement", replacement.get()) < 0) return nullptr;
+            return openExclusiveBinaryFile(path, ec);
+        }
+    );
+    std::error_code ec;
+    ASSERT_TRUE(moveFileNoReplace(source, target, ec)) << ec.message();
+    EXPECT_FALSE(ec);
+    EXPECT_EQ(readContents(source), "replacement");
+    EXPECT_EQ(readContents(target), "incoming");
+    EXPECT_EQ(
+        std::distance(std::filesystem::directory_iterator(temp.path()), std::filesystem::directory_iterator{}),
+        2
+    );
+}
+
+TEST(PlatformHostContractTest, FailedCrossDeviceCopyRestoresOnlyAnUnclaimedSource) {
+    for (bool const replace : {false, true}) {
+        ScopedTempDir temp("move_failed_copy");
+        auto const    source = temp.child("pending");
+        auto const    target = temp.child("published");
+        std::ofstream(source, std::ios::binary) << "incoming";
+        static bool reuseSource;
+        reuseSource = replace;
+        ScopedFilesystemHooks hooks(
+            crossDeviceRename,
+            [](std::filesystem::path const& path, std::error_code& ec) noexcept -> std::FILE* {
+                auto const source = path.parent_path() / "pending";
+                if (std::filesystem::exists(source, ec)) {
+                    ec = std::make_error_code(std::errc::file_exists);
+                    return nullptr;
+                }
+                if (reuseSource) std::ofstream(source, std::ios::binary) << "replacement";
+                ec = std::make_error_code(std::errc::permission_denied);
+                return nullptr;
+            }
+        );
+        std::error_code ec;
+        EXPECT_FALSE(moveFileNoReplace(source, target, ec));
+        EXPECT_EQ(ec, std::errc::permission_denied);
+        EXPECT_FALSE(std::filesystem::exists(target));
+        EXPECT_EQ(readContents(source), replace ? "replacement" : "incoming");
+        // A blocked restore must leave the original bytes recoverable under the private name.
+        int staged = 0;
+        for (auto const& entry : std::filesystem::directory_iterator(temp.path())) {
+            if (entry.path() == source) continue;
+            ++staged;
+            EXPECT_EQ(readContents(entry.path()), "incoming");
+        }
+        EXPECT_EQ(staged, replace ? 1 : 0);
+    }
+}
+
 TEST(PlatformHostContractTest, CrossDeviceMoveReportsFailureWhenSourceCannotBeRemoved) {
     ScopedTempDir temp("move_remove_failure");
     auto const    directory = temp.child("locked");
@@ -120,16 +201,10 @@ TEST(PlatformHostContractTest, CrossDeviceMoveReportsFailureWhenSourceCannotBeRe
     auto const    target    = temp.child("published");
     ASSERT_TRUE(std::filesystem::create_directory(directory));
     std::ofstream(source, std::ios::binary) << "incoming";
-    ScopedFilesystemHooks hooks(
-        [](std::filesystem::path const&, std::filesystem::path const&, std::error_code& error) noexcept {
-            error = std::make_error_code(std::errc::cross_device_link);
-            return false;
-        },
-        nullptr
-    );
-    std::error_code ec;
+    ScopedFilesystemHooks hooks(crossDeviceRename, nullptr);
+    std::error_code       ec;
 #if defined(_WIN32)
-    // The open handle denies deletion through either name of a hard-linked file.
+    // The open handle denies renaming the source into private staging.
     std::ifstream lock(source, std::ios::binary);
     ASSERT_TRUE(lock);
 #else
@@ -151,6 +226,43 @@ TEST(PlatformHostContractTest, CrossDeviceMoveReportsFailureWhenSourceCannotBeRe
     EXPECT_TRUE(ec);
     EXPECT_NE(ec, std::errc::cross_device_link);
     EXPECT_EQ(readContents(source), "incoming");
+}
+
+TEST(PlatformHostContractTest, DirectoryPublicationDoesNotFallBackAfterDeniedRename) {
+    ScopedTempDir temp("publish_directory_denied");
+    auto const    source = temp.child("pending");
+    auto const    target = temp.child("published");
+    ASSERT_TRUE(std::filesystem::create_directory(source));
+    std::ofstream(source / "frame", std::ios::binary) << "incoming";
+    ScopedFilesystemHooks hooks(
+        [](std::filesystem::path const&, std::filesystem::path const&, std::error_code& ec) noexcept {
+            ec = std::make_error_code(std::errc::permission_denied);
+            return false;
+        },
+        nullptr
+    );
+    std::error_code ec;
+    EXPECT_FALSE(publishDirectoryNoReplace(source, target, ec));
+    EXPECT_EQ(ec, std::errc::permission_denied);
+    EXPECT_FALSE(std::filesystem::exists(target));
+    EXPECT_EQ(readContents(source / "frame"), "incoming");
+}
+
+TEST(PlatformHostContractTest, CrossDeviceDirectoryPublicationValidatesSourceBeforeCreatingDestination) {
+    ScopedTempDir         temp("publish_directory_invalid");
+    auto const            source = temp.child("pending");
+    auto const            target = temp.child("published");
+    ScopedFilesystemHooks hooks(crossDeviceRename, nullptr);
+    std::error_code       ec;
+    EXPECT_FALSE(publishDirectoryNoReplace(source, target, ec));
+    EXPECT_TRUE(ec);
+    EXPECT_FALSE(std::filesystem::exists(target));
+
+    std::ofstream(source, std::ios::binary) << "regular file";
+    EXPECT_FALSE(publishDirectoryNoReplace(source, target, ec));
+    EXPECT_EQ(ec, std::errc::not_a_directory);
+    EXPECT_FALSE(std::filesystem::exists(target));
+    EXPECT_EQ(readContents(source), "regular file");
 }
 
 TEST(PlatformHostContractTest, PublishDirectoryNoReplaceDoesNotMergeIntoExistingDirectory) {

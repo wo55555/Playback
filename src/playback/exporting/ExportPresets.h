@@ -65,6 +65,8 @@ MachineAdaptation adaptToMachine(ExportSettings& settings, EncoderCapabilities c
 [[nodiscard]] char const* backendAdaptationLangKey(BackendAdaptation adaptation);
 [[nodiscard]] char const* alphaDroppedLangKey();
 
+enum class PresetLoadStatus : uint8_t { NotLoaded, NotFound, Loaded, LoadFailed };
+
 // User presets and the measured export throughput, kept in one JSON file.
 class ExportPresetStore {
 public:
@@ -77,8 +79,9 @@ public:
     // mods/playback/export-presets.json
     [[nodiscard]] static std::filesystem::path defaultPath();
 
-    // A missing file is an empty store. A corrupt one is copied to <file>.bad, reported and treated as empty.
-    bool load();
+    // A missing file starts an empty store. After a failure, only a successful read re-enables saving.
+    bool                           load();
+    [[nodiscard]] PresetLoadStatus loadStatus() const { return mLoadStatus; }
     // Writes <file>.tmp and renames it over the file.
     bool save() const;
 
@@ -111,6 +114,7 @@ private:
     std::vector<ExportPreset> mPresets;
     ExportStats               mStats;
     uint64_t                  mNextId{1};
+    PresetLoadStatus          mLoadStatus{PresetLoadStatus::NotLoaded};
 };
 
 class LockedUserExportPresets {

@@ -63,6 +63,7 @@ struct ExportCoordinator::Impl {
     bool                                  mDeferCompletionAck{};
     bool                                  requiresAudioPostProcess{};
     bool                                  mWriterReadyForCompletionAck{};
+    bool                                  mWriterPublishedOutput{};
     bool                                  receiptAcknowledged{};
     std::chrono::steady_clock::time_point startedAt{};
     std::chrono::steady_clock::time_point pausedAt{};
@@ -120,6 +121,7 @@ struct ExportCoordinator::Impl {
         currentStatus.submittedFrames = writerStatus.submittedFrames;
         currentStatus.writtenFrames   = writerStatus.writtenFrames;
         currentStatus.latestFramePath = writerStatus.latestFramePath;
+        if (writerStatus.state == FrameWriterState::Completed) mWriterPublishedOutput = true;
 
         if ((currentStatus.state == ExportState::Running || currentStatus.state == ExportState::Paused
              || currentStatus.state == ExportState::Finalizing)
@@ -178,6 +180,7 @@ bool ExportCoordinator::start(
         mImpl->compiledPlan.reset();
         mImpl->requiresAudioPostProcess     = false;
         mImpl->mWriterReadyForCompletionAck = false;
+        mImpl->mWriterPublishedOutput       = false;
         mImpl->receiptAcknowledged          = false;
         mImpl->pendingError                 = ExportError::None;
         mImpl->pendingMessage.clear();
@@ -341,6 +344,12 @@ bool ExportCoordinator::isWriterReadyForCompletionAck() const noexcept {
     return mImpl->mWriterReadyForCompletionAck;
 }
 
+bool ExportCoordinator::hasWriterPublishedOutput() const noexcept {
+    std::scoped_lock lock(mImpl->mutex);
+    mImpl->refreshWriterStatusLocked();
+    return mImpl->mWriterPublishedOutput;
+}
+
 bool ExportCoordinator::acknowledgeCompletion(
     std::optional<std::uint64_t>         finalBytesWritten,
     std::optional<std::filesystem::path> finalOutputPath
@@ -425,12 +434,14 @@ bool ExportCoordinator::resume() {
     return true;
 }
 
-void ExportCoordinator::reset() {
+bool ExportCoordinator::reset() {
     std::scoped_lock              operationLock(mImpl->operationMutex);
     std::unique_ptr<IFrameWriter> writer;
+    bool                          published;
     {
         std::scoped_lock lock(mImpl->mutex);
-        writer = std::move(mImpl->writer);
+        writer    = std::move(mImpl->writer);
+        published = std::exchange(mImpl->mWriterPublishedOutput, false);
         mImpl->compiledPlan.reset();
         mImpl->requiresAudioPostProcess     = false;
         mImpl->mWriterReadyForCompletionAck = false;
@@ -445,7 +456,9 @@ void ExportCoordinator::reset() {
     if (writer) {
         writer->requestCancel();
         writer->wait();
+        published = published || writer->status().state == FrameWriterState::Completed;
     }
+    return published;
 }
 
 ExportStatus ExportCoordinator::status() const {

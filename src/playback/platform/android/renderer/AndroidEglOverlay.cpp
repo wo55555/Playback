@@ -44,6 +44,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <initializer_list>
@@ -630,31 +631,62 @@ void flipRowsVerticalInPlace(uint8_t* rgba, int width, int height) {
     }
 }
 
+#if defined(__ANDROID__)
+struct ReadbackStateGuard {
+    GLenum const target;
+    GLint        prevReadFbo    = 0;
+    GLint        prevAlign      = 4;
+    GLint        prevRowLength  = 0;
+    GLint        prevSkipRows   = 0;
+    GLint        prevSkipPixels = 0;
+    GLint        prevPackBuffer = 0;
+    bool         changedFbo     = false;
+
+    ReadbackStateGuard(GLuint fbo, bool es3) : target(es3 ? GL_READ_FRAMEBUFFER : GL_FRAMEBUFFER) {
+        glGetIntegerv(es3 ? GL_READ_FRAMEBUFFER_BINDING : GL_FRAMEBUFFER_BINDING, &prevReadFbo);
+        changedFbo = static_cast<GLint>(fbo) != prevReadFbo;
+        if (changedFbo) glBindFramebuffer(target, fbo);
+
+        glGetIntegerv(GL_PACK_ALIGNMENT, &prevAlign);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        if (es3) {
+            glGetIntegerv(GL_PACK_ROW_LENGTH, &prevRowLength);
+            glGetIntegerv(GL_PACK_SKIP_ROWS, &prevSkipRows);
+            glGetIntegerv(GL_PACK_SKIP_PIXELS, &prevSkipPixels);
+            glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPackBuffer);
+            glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+            glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+            glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        }
+    }
+
+    ~ReadbackStateGuard() {
+        if (target == GL_READ_FRAMEBUFFER) {
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(prevPackBuffer));
+            glPixelStorei(GL_PACK_SKIP_PIXELS, prevSkipPixels);
+            glPixelStorei(GL_PACK_SKIP_ROWS, prevSkipRows);
+            glPixelStorei(GL_PACK_ROW_LENGTH, prevRowLength);
+        }
+        glPixelStorei(GL_PACK_ALIGNMENT, prevAlign);
+        if (changedFbo) glBindFramebuffer(target, static_cast<GLuint>(prevReadFbo));
+    }
+};
+#endif
+
 [[nodiscard]] bool readFramebufferRgba(GLuint fbo, int width, int height, std::vector<uint8_t>& outRgba) {
 #if defined(__ANDROID__)
     if (width <= 0 || height <= 0) return false;
+    auto const* version = reinterpret_cast<char const*>(glGetString(GL_VERSION));
+    int         major   = 0;
+    if (!version || std::sscanf(version, "OpenGL ES %d", &major) != 1) return false;
+
     size_t const bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
     outRgba.resize(bytes);
 
-    GLint prevReadFbo = 0;
-    GLint prevAlign   = 4;
-    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prevReadFbo);
-    glGetIntegerv(GL_PACK_ALIGNMENT, &prevAlign);
-
-    if (static_cast<GLint>(fbo) != prevReadFbo) {
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-    }
-    if (prevAlign > 4) {
-        glPixelStorei(GL_PACK_ALIGNMENT, 4);
-    }
-
-    glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, outRgba.data());
-
-    if (prevAlign > 4) {
-        glPixelStorei(GL_PACK_ALIGNMENT, prevAlign);
-    }
-    if (static_cast<GLint>(fbo) != prevReadFbo) {
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prevReadFbo));
+    {
+        ReadbackStateGuard guard(fbo, major >= 3);
+        glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, outRgba.data());
     }
 
     flipRowsVerticalInPlace(outRgba.data(), width, height);

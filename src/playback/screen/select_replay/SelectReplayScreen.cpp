@@ -1594,9 +1594,11 @@ void SelectReplayScreen::drawTopBar(
             vm.dispatch(browser::actions::Refresh{});
         }
         ImGui::Separator();
-        bool disabled = ports::platformHost().config().replay.disableServerResourcePacks;
+        auto& host = ports::platformHost();
+        bool  disabled =
+            host.withConfigLock([](auto const& config) { return config.replay.disableServerResourcePacks; });
         if (ImGui::Checkbox(disablePacksLabel.c_str(), &disabled)) {
-            ports::platformHost().config().replay.disableServerResourcePacks = disabled;
+            host.withConfigLock([disabled](auto& config) { config.replay.disableServerResourcePacks = disabled; });
             vm.dispatch(browser::actions::SetDisableServerResourcePacks{disabled});
         }
         tooltip("playback.replayBrowser.navigation.disableServerResourcePacksHint"_tr().c_str());

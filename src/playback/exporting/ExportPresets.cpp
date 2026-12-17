@@ -9,7 +9,6 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
-#include <sstream>
 #include <system_error>
 
 namespace playback::exporting {
@@ -271,24 +270,50 @@ void ExportPresetStore::warn(std::string const& message) const {
 }
 
 bool ExportPresetStore::load() {
-    mPresets.clear();
-    mStats  = {};
-    mNextId = 1;
+    bool const retry = mLoadStatus == PresetLoadStatus::LoadFailed;
+    mLoadStatus      = PresetLoadStatus::LoadFailed;
     std::error_code ec;
-    if (!std::filesystem::exists(mFile, ec)) return true;
+    if (!std::filesystem::exists(mFile, ec)) {
+        if (ec || retry) {
+            warn("Export presets are unavailable; saving is blocked until reload succeeds");
+            return false;
+        }
+        mPresets.clear();
+        mStats      = {};
+        mNextId     = 1;
+        mLoadStatus = PresetLoadStatus::NotFound;
+        return true;
+    }
 
-    std::ifstream     input(mFile, std::ios::binary);
-    std::stringstream buffer;
-    buffer << input.rdbuf();
-    json root = json::parse(buffer.str(), nullptr, false);
-    if (!input || root.is_discarded() || !root.is_object() || !field(root, "version").is_number_integer()) {
+    // Check the entire read before treating any bytes as corrupt or making a .bad copy.
+    auto const size = std::filesystem::file_size(mFile, ec);
+    if (ec || !std::in_range<std::streamsize>(size) || !std::in_range<std::size_t>(size)) {
+        warn("Export preset file size is unavailable or invalid; saving is blocked until reload succeeds");
+        return false;
+    }
+    std::ifstream input(mFile, std::ios::binary);
+    if (!input) {
+        warn("Export presets could not be opened; saving is blocked until reload succeeds");
+        return false;
+    }
+    std::string bytes(static_cast<std::size_t>(size), '\0');
+    if (!input.read(bytes.data(), static_cast<std::streamsize>(size)) || input.peek() != EOF || input.bad()) {
+        warn("Export presets could not be read; saving is blocked until reload succeeds");
+        return false;
+    }
+    json root = json::parse(bytes, nullptr, false);
+    if (root.is_discarded() || !root.is_object() || !field(root, "version").is_number_integer()) {
         auto bad  = mFile;
         bad      += ".bad";
         std::filesystem::copy_file(mFile, bad, std::filesystem::copy_options::overwrite_existing, ec);
-        warn("Export presets file is unreadable and was ignored; a copy was kept as " + bad.string());
+        if (ec) warn("Export presets are invalid and could not be backed up: " + ec.message());
+        else warn("Export presets are invalid; a copy was kept as " + bad.string());
         return false;
     }
 
+    mPresets.clear();
+    mStats              = {};
+    mNextId             = 1;
     auto const& presets = field(root, "presets");
     if (presets.is_array()) {
         for (auto const& entry : presets) {
@@ -302,7 +327,7 @@ bool ExportPresetStore::load() {
     if (stats.is_object()) {
         auto const& pps = field(stats, "pixelsPerSecond");
         if (pps.is_number() && pps.get<double>() > 0.0) mStats.pixelsPerSecond = pps.get<double>();
-        mStats.samples = readNumber<uint32_t>(stats, "samples", 0, 0, 1'000'000);
+        mStats.samples          = readNumber<uint32_t>(stats, "samples", 0, 0, 1'000'000);
         auto const& corrections = field(stats, "sizeCorrection");
         auto const& model       = field(stats, "estimateModel");
         bool const  sameModel   = model.is_number_integer() && model.get<int>() == ExportStats::EstimateModel;
@@ -314,10 +339,12 @@ bool ExportPresetStore::load() {
             }
         }
     }
+    mLoadStatus = PresetLoadStatus::Loaded;
     return true;
 }
 
 bool ExportPresetStore::save() const {
+    if (mLoadStatus == PresetLoadStatus::LoadFailed) return false;
     json presets = json::array();
     for (auto const& preset : mPresets) presets.push_back(toJson(preset));
     json root{

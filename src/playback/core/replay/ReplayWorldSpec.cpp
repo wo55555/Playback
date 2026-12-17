@@ -18,10 +18,6 @@ namespace {
 
 constexpr std::string_view kReplayWorldIdPrefix = "__playback_replay_world__";
 
-[[nodiscard]] bool isSafeIdChar(char ch) noexcept {
-    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '-' || ch == '_';
-}
-
 [[nodiscard]] std::string pathFilenameUtf8(std::filesystem::path const& path) {
     auto const u8 = path.filename().u8string();
     return std::string(reinterpret_cast<char const*>(u8.data()), u8.size());
@@ -34,8 +30,17 @@ std::string_view replayWorldIdPrefix() noexcept { return kReplayWorldIdPrefix; }
 bool isReplayWorldId(std::string_view levelId) noexcept {
     if (!levelId.starts_with(kReplayWorldIdPrefix)) return false;
     auto const suffix = levelId.substr(kReplayWorldIdPrefix.size());
-    if (suffix.empty()) return false;
-    return std::all_of(suffix.begin(), suffix.end(), isSafeIdChar);
+    // Match the canonical lowercase spelling emitted by uuids::to_string, without allocating.
+    if (suffix.size() != 36) return false;
+    for (std::size_t i = 0; i < suffix.size(); ++i) {
+        char const ch = suffix[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (ch != '-') return false;
+        } else if (!(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f')) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::string createReplayWorldId() {
@@ -64,7 +69,7 @@ findStaleReplayWorldIds(std::filesystem::path const& worldsRoot, std::string_vie
 
     for (auto const& entry : it) {
         std::error_code entryEc;
-        if (!entry.is_directory(entryEc) || entryEc) continue;
+        if (!std::filesystem::is_directory(entry.symlink_status(entryEc)) || entryEc) continue;
 
         std::string name = pathFilenameUtf8(entry.path());
         if (isReplayWorldId(name) && (activeLevelId.empty() || name != activeLevelId)) {

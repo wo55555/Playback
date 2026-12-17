@@ -29,10 +29,13 @@ namespace playback {
 namespace {
 
 using core::util::utf8ToPath;
+using exporting::capturePreset;
 using exporting::ExportContainer;
 using exporting::ExportPreset;
 using exporting::ExportPresetStore;
+using exporting::ExportSettings;
 using exporting::ExportVideoCodec;
+using exporting::PresetLoadStatus;
 using state::editing::ProjectStore;
 using state::editing::model::CameraEntity;
 using state::editing::model::CameraInterpolationType;
@@ -192,7 +195,7 @@ TEST(ProjectPersistenceTest, ZipAndPlaybackWithZipInItsStemKeepDistinctEdits) {
     writeRawFile(utf8ToPath(playback), "playback");
     auto const zipProject      = ProjectStore::defaultProjectPath(zip);
     auto const playbackProject = ProjectStore::defaultProjectPath(playback);
-    ASSERT_EQ(zipProject, PathUtils::getProjectsDir() / "zip-projects" / "take.pbproj");
+    ASSERT_EQ(zipProject, PathUtils::getProjectsDir() / "zip-projects" / "take.zip.pbproj");
     ASSERT_EQ(playbackProject, PathUtils::getProjectsDir() / "take.zip.pbproj");
 
     std::string err;
@@ -207,6 +210,70 @@ TEST(ProjectPersistenceTest, ZipAndPlaybackWithZipInItsStemKeepDistinctEdits) {
     EXPECT_EQ(loaded.projectName, "Zip edit");
     ASSERT_TRUE(ProjectStore::load(ProjectStore::projectPathForLoad(playback), loaded, err)) << err;
     EXPECT_EQ(loaded.projectName, "Playback edit");
+}
+
+TEST(ProjectPersistenceTest, ProjectKeysPreserveArchiveExtensionCase) {
+    ScopedTempDir          temp("project_extension_case");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    auto const             projects = PathUtils::getProjectsDir();
+
+    // Compare keys lexically: a case-folding filesystem cannot hold both ZIP spellings.
+    EXPECT_EQ(ProjectStore::defaultProjectPath("take.zip"), projects / "zip-projects" / "take.zip.pbproj");
+    EXPECT_EQ(ProjectStore::defaultProjectPath("take.ZIP"), projects / "zip-projects" / "take.ZIP.pbproj");
+    EXPECT_EQ(ProjectStore::defaultProjectPath("take.playback"), projects / "take.pbproj");
+    EXPECT_EQ(ProjectStore::defaultProjectPath("take.PLAYBACK"), projects / "case-projects" / "take.PLAYBACK.pbproj");
+}
+
+TEST(ProjectPersistenceTest, LegacyZipLookupLoadsAndPlansMigrationOfPrimaryOrBackupAlone) {
+    ScopedTempDir          temp("zip_migration");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    auto const             archive  = temp.child("take.zip");
+    auto const             zip      = core::util::pathToUtf8(archive);
+    auto const             projects = PathUtils::getProjectsDir();
+    auto const             project  = makeSampleProject();
+    writeRawFile(archive, "zip");
+    for (auto const* name : {"take.zip.pbproj", "zip-projects/take.pbproj", "take.pbproj"}) {
+        auto const legacy = projects / name;
+        for (auto const* suffix : {"", ".old", ".bak"}) {
+            auto const  file = std::filesystem::path(legacy).concat(suffix);
+            std::string err;
+            ASSERT_TRUE(ProjectStore::save(project, file, err)) << err;
+            auto const source = ProjectStore::projectPathForLoad(zip);
+            ASSERT_EQ(source, legacy);
+            EditorStateExt loaded;
+            ASSERT_TRUE(ProjectStore::load(source, loaded, err)) << err;
+            EXPECT_EQ(loaded.projectName, project.projectName);
+
+            auto const moves = ProjectStore::plannedRenameProjectMoves(archive, temp.child("edited.playback"));
+            ASSERT_EQ(moves.size(), 1u);
+            EXPECT_EQ(moves.front().first, file);
+            EXPECT_EQ(moves.front().second, projects / (std::string("edited.pbproj") + suffix));
+            ASSERT_TRUE(std::filesystem::remove(file));
+        }
+    }
+}
+
+TEST(ProjectPersistenceTest, LegacyZipLookupSkipsOnlyKeysOwnedByPlaybackSiblings) {
+    ScopedTempDir          temp("zip_sibling_keys");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    auto const             archive  = temp.child("take.zip");
+    auto const             zip      = core::util::pathToUtf8(archive);
+    auto const             projects = PathUtils::getProjectsDir();
+    writeRawFile(archive, "zip");
+    writeRawFile(projects / "take.zip.pbproj.old", "named backup");
+    writeRawFile(projects / "take.pbproj.bak", "flat backup");
+    writeRawFile(temp.child("take.zip.playback"), "named owner");
+    EXPECT_EQ(ProjectStore::projectPathForLoad(zip), projects / "take.pbproj");
+    writeRawFile(temp.child("take.playback"), "flat owner");
+    EXPECT_TRUE(ProjectStore::projectPathForLoad(zip).empty());
+    EXPECT_TRUE(ProjectStore::plannedRenameProjectMoves(archive, temp.child("edited.playback")).empty());
+
+    auto const zipOnly = projects / "zip-projects" / "take.pbproj";
+    writeRawFile(zipOnly, "zip edit");
+    EXPECT_EQ(ProjectStore::projectPathForLoad(zip), zipOnly);
 }
 
 TEST(ProjectPersistenceTest, LegacyZipLookupRequiresNoPlaybackSibling) {
@@ -467,6 +534,37 @@ TEST(ProjectPersistenceTest, ExportPresetStoreSaveLoadDeleteAndCorruptFile) {
     EXPECT_TRUE(corruptStore.presets().empty());
     EXPECT_TRUE(std::filesystem::is_regular_file(std::filesystem::path(presetFile).concat(".bad")));
     EXPECT_FALSE(warnings.empty());
+}
+
+TEST(ExportPresetsTest, FailedReadBlocksStatsSavesUntilSuccessfulReload) {
+    testing::ScopedTempDir temp;
+    auto const             path = temp.child("export-presets.json");
+    ExportPresetStore      store(path);
+    ASSERT_TRUE(std::filesystem::create_directory(path));
+    ASSERT_FALSE(store.load());
+    EXPECT_EQ(store.loadStatus(), PresetLoadStatus::LoadFailed);
+    ASSERT_TRUE(std::filesystem::remove(path));
+    EXPECT_FALSE(store.load()); // A missing file on retry must not clear the failure.
+
+    // Restore a readable, writable file while this store still has an empty collection.
+    ExportPresetStore original(path);
+    auto const        id = original.add(capturePreset(ExportSettings{}, "Saved clip")).id;
+    ASSERT_TRUE(original.save());
+    store.recordThroughput(1000.0);
+    store.recordSize("h264", 500, 1000);
+    EXPECT_FALSE(store.save());
+
+    ASSERT_TRUE(store.load());
+    EXPECT_EQ(store.loadStatus(), PresetLoadStatus::Loaded);
+    ASSERT_NE(store.find(id), nullptr);
+    EXPECT_EQ(store.find(id)->name, "Saved clip");
+    EXPECT_EQ(store.stats().samples, 0u);
+    EXPECT_TRUE(store.stats().sizeCorrection.empty());
+    store.recordThroughput(2000.0);
+    ASSERT_TRUE(store.save());
+    ASSERT_TRUE(original.load());
+    EXPECT_NE(original.find(id), nullptr);
+    EXPECT_EQ(original.stats().samples, 1u);
 }
 
 TEST(ProjectPersistenceTest, PathUtilsResolvesDirectoriesWithFakePlatformHost) {

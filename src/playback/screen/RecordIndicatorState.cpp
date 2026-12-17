@@ -23,7 +23,7 @@ void setRecordingIndicatorPosition(configuration::RecordingIndicatorPosition pos
         gLastVisibleIndicatorPosition.store(raw, std::memory_order_relaxed);
     }
     if (auto* host = ports::tryPlatformHost()) {
-        host->config().record.indicatorPosition = position;
+        host->withConfigLock([position](auto& config) { config.record.indicatorPosition = position; });
     }
 }
 

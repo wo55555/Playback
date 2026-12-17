@@ -2,8 +2,8 @@
 
 #include "EncoderCatalog.h"
 #include "FrameWriterUtils.h"
+#include "playback/ports/ImageCodec.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/visuals/ReplayThumbnail.h"
 
 #include <algorithm>
 #include <chrono>
@@ -13,6 +13,7 @@
 #include <deque>
 #include <filesystem>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -155,6 +156,7 @@ struct PngSequenceWriter::Impl {
 
     void workerLoop() {
         std::vector<uint8_t> rgba;
+        std::vector<uint8_t> pngBytes;
         while (true) {
             QueuedFrame item;
             {
@@ -209,23 +211,30 @@ struct PngSequenceWriter::Impl {
             bool            wroteFrame{};
             if (std::filesystem::is_directory(std::filesystem::symlink_status(mStageDir, ec))) {
                 if (auto* file = ports::openExclusiveBinaryFile(output, ec)) {
-                    // The codec reopens by path. Track the claim even if close, encode or flush fails.
-                    bool const closed = std::fclose(file) == 0;
+                    std::unique_ptr<std::FILE, decltype(&std::fclose)> guard(file, &std::fclose);
                     stagedNames.push_back(output.filename());
-                    wroteFrame = closed
-                              && visuals::writeRgbaPng(
-                                     output,
-                                     item.frame.width,
-                                     item.frame.height,
-                                     rgba.data(),
-                                     item.frame.width * 4,
-                                     requireAlpha
-                              );
+                    pngBytes.clear();
+                    auto* codec = ports::tryImageCodec();
+                    try {
+                        wroteFrame = codec
+                                  && codec->encodeRgbaPngToBytes(
+                                      item.frame.width,
+                                      item.frame.height,
+                                      rgba.data(),
+                                      item.frame.width * 4,
+                                      pngBytes,
+                                      requireAlpha
+                                  );
+                    } catch (...) {
+                        wroteFrame = false;
+                    }
+                    wroteFrame = wroteFrame && !pngBytes.empty()
+                              && std::fwrite(pngBytes.data(), 1, pngBytes.size(), file) == pngBytes.size()
+                              && std::fflush(file) == 0 && !std::ferror(file);
+                    if (std::fclose(guard.release()) != 0) wroteFrame = false;
                 }
             }
-            bool const encoded = wroteFrame
-                              && std::filesystem::is_regular_file(std::filesystem::symlink_status(output, ec))
-                              && std::filesystem::file_size(output, ec) > 0 && !ec;
+            bool const encoded = wroteFrame;
 
             std::scoped_lock lock(mutex);
             if (state == FrameWriterState::Cancelling) break;

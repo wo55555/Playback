@@ -68,8 +68,8 @@ private:
     std::string        mRuntimeGameVersion;
     int                mRuntimeProtocolVersion{0};
 
-    std::atomic<bool>     mActivityPaused{false};
     std::mutex            mLifecycleMutex;
+    bool                  mActivityPaused{false};
     std::function<void()> mOnPauseCallback;
     std::function<void()> mOnResumeCallback;
 
@@ -78,6 +78,7 @@ private:
     std::filesystem::path mModDir;
     std::filesystem::path mDataDir;
     std::filesystem::path mConfigDir;
+    mutable std::mutex    mConfigFileMutex;
     configuration::Config mConfig;
     pl::log::Logger*      mLogger{nullptr};
 

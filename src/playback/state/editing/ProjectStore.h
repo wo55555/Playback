@@ -12,10 +12,10 @@ namespace playback::state::editing {
 
 class ProjectStore {
 public:
-    // Default project file for a replay, used for autosave and implicit load.
+    // Lowercase .playback keeps its flat key. Other archives retain the exact filename in a separate namespace.
     [[nodiscard]] static std::filesystem::path defaultProjectPath(std::string_view replayPath);
 
-    // May select a legacy path for reading only. Empty means confirmed absent.
+    // Includes backup-only projects. Empty means no unambiguous source for loading or migration.
     [[nodiscard]] static std::filesystem::path projectPathForLoad(std::string_view replayPath);
 
     [[nodiscard]] static std::filesystem::path backupPathFor(std::filesystem::path const& path);

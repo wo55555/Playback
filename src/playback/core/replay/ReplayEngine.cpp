@@ -584,7 +584,10 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
         mBackend.setPacketCaptureEnabled(false);
     }
 
-    if (archiveOpened && hasServerPacks && !ports::platformHost().config().replay.disableServerResourcePacks) {
+    bool const disablePacks = hasServerPacks && ports::platformHost().withConfigLock([](auto const& config) {
+        return config.replay.disableServerResourcePacks;
+    });
+    if (archiveOpened && hasServerPacks && !disablePacks) {
         spec.replayFile = filePath;
     }
 
@@ -597,6 +600,7 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
         );
         mDispatch->close();
         publishDispatch();
+        if (exportPhase() != ReplayExportTimelinePhase::Inactive) mBackend.cancelSeekDrain();
         std::lock_guard lock(mMutex);
         clearSessionStateLocked();
         return false;
@@ -609,11 +613,10 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
         mReplayFilePath = filePath;
         mLiveSession    = false;
         mLiveSessionAtomic.store(false, std::memory_order_release);
-        mRecordedGameVersion          = std::move(recordedVer);
-        mCompatibilityReport          = compatReport;
-        mReplayHasServerResourcePacks = hasServerPacks;
-        mLoadedWithServerResourcePacksDisabled =
-            hasServerPacks && ports::platformHost().config().replay.disableServerResourcePacks;
+        mRecordedGameVersion                   = std::move(recordedVer);
+        mCompatibilityReport                   = compatReport;
+        mReplayHasServerResourcePacks          = hasServerPacks;
+        mLoadedWithServerResourcePacksDisabled = disablePacks;
         mCachedLiveEntities.clear();
 
         if (archiveOpened) {
@@ -705,6 +708,7 @@ void ReplayEngine::requestStop() {
 }
 
 void ReplayEngine::stopOwned() {
+    if (exportPhase() != ReplayExportTimelinePhase::Inactive) mBackend.cancelSeekDrain();
     mDispatch->close();
     publishDispatch();
     {
@@ -765,7 +769,9 @@ bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
         auto const archiveCtx  = readArchiveContext(*staged, targetPath);
         if (!archiveCtx) return false;
         bool const hasServerPacks = archiveCtx->hasServerResourcePacks;
-        bool const disablePacks   = ports::platformHost().config().replay.disableServerResourcePacks;
+        bool const disablePacks   = ports::platformHost().withConfigLock([](auto const& config) {
+            return config.replay.disableServerResourcePacks;
+        });
         auto const packPath       = hasServerPacks && !disablePacks ? targetPath : std::filesystem::path{};
         if (!mBackend.onArchiveOpened(*archiveCtx, &openErr)
             || !mBackend.reloadReplayResourcePacks(packPath, &openErr)) {
@@ -1016,13 +1022,15 @@ bool ReplayEngine::checkWorldLifecycleOwned(ports::ReplayWorldState const& ws) {
     if (activeBeforeCheck && !liveSession) {
         bool worldDroppedToIdle = false;
         bool firstFailure       = false;
+        bool cancelExportSeek   = false;
         {
             std::lock_guard lock(mMutex);
             if (ws.failed) {
                 mObserverRenderSnapshot   = {};
                 bool const alreadyHandled = mFrameFailureHandled;
                 if (mExport.phase() != ReplayExportTimelinePhase::Inactive) {
-                    mExportFailed = true;
+                    cancelExportSeek = !alreadyHandled;
+                    mExportFailed    = true;
                     mPendingSeekTick.reset();
                     mTickBeforePendingSeek.reset();
                     mActiveSeekTarget = -1;
@@ -1037,10 +1045,12 @@ bool ReplayEngine::checkWorldLifecycleOwned(ports::ReplayWorldState const& ws) {
             } else if (ws.active || ws.transitioning || ws.joined || ws.ready) {
                 mSawWorldActive = true;
             } else if (mSawWorldActive) {
+                cancelExportSeek = mExport.phase() != ReplayExportTimelinePhase::Inactive;
                 clearSessionStateLocked();
                 worldDroppedToIdle = true;
             }
         }
+        if (cancelExportSeek) mBackend.cancelSeekDrain();
         if (worldDroppedToIdle) {
             mDispatch->close();
             publishDispatch();
@@ -1257,7 +1267,7 @@ void ReplayEngine::tickFrame(float dtSeconds) {
                 mClock.setCurrentAndAppliedTick(target);
                 mClock.setPaused(mPendingPauseOnLanding);
                 mSeekPending.store(false, std::memory_order_release);
-            } else {
+            } else if (!exportActive) {
                 pausedAtEnd = mClock.advanceFrame(dtSeconds, 20).reachedEnd;
             }
         }
@@ -2265,13 +2275,20 @@ ports::ReplayExportTickState ReplayEngine::prepareExportTick(int targetTick) {
         if (result.seekRequest) {
             seekRequest = result.seekRequest;
             queueExportSeekLocked(*seekRequest, mExport.forceSnapshot());
-        } else if (!mBackend.capabilities().usesClientTickLoop
-                   && mExport.phase() == ReplayExportTimelinePhase::Continuous && mPublishedSnapshot->isOpen
-                   && settle.currentTick < mExport.targetTick() && settle.worldReady && settle.networkReady
-                   && !settle.dimensionPending && !settle.injectionPending && !settle.readerBoundaryPending
-                   && settle.seekTargetTick < 0) {
-            // Catch up one committed world tick per call, including multi-tick frame gaps.
-            stepOne = true;
+        } else if (mExport.phase() == ReplayExportTimelinePhase::Continuous && settle.currentTick < mExport.targetTick()
+                   && settle.worldReady && settle.networkReady && !settle.dimensionPending && !settle.injectionPending
+                   && !settle.readerBoundaryPending && settle.seekTargetTick < 0) {
+            if (!mPublishedSnapshot->isOpen) {
+                // Live and legacy timelines have no packet dispatch to advance the paused clock.
+                mClock.setCurrentAndAppliedTick(mExport.targetTick());
+                mPreviewPlayheadTick = mClock.currentTick();
+                syncAtomicsLocked();
+                auto const landed = exportTimelineSettleLocked(world, injectionPending);
+                state             = mExport.prepare(mExport.targetTick(), landed).state;
+            } else if (!mBackend.capabilities().usesClientTickLoop) {
+                // Catch up one committed world tick per call, including multi-tick frame gaps.
+                stepOne = true;
+            }
         }
     }
     if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
@@ -2336,7 +2353,11 @@ void ReplayEngine::endExportTimeline() {
             syncAtomicsLocked();
         }
     }
-    if (notify) mBackend.onExportTimeline(false);
+    if (notify) {
+        // A cancelled cut never lands. Close its drain before the driver can arm a restore seek.
+        mBackend.cancelSeekDrain();
+        mBackend.onExportTimeline(false);
+    }
 }
 
 bool ReplayEngine::isDimensionTransitionPending() const noexcept {
@@ -2470,14 +2491,15 @@ void ReplayEngine::clearSessionStateLocked() noexcept {
 }
 
 void ReplayEngine::failReplaySession(std::string_view reason) {
+    bool exportActive;
     {
         std::lock_guard lock(mMutex);
-        bool const      exportActive = mExport.phase() != ReplayExportTimelinePhase::Inactive;
-        mExportFailed                = true;
-        mActiveSeekTarget            = -1;
-        mPendingPauseOnLanding       = true;
-        mActivePauseOnLanding        = true;
-        mExportForceSnapshot         = false;
+        exportActive           = mExport.phase() != ReplayExportTimelinePhase::Inactive;
+        mExportFailed          = true;
+        mActiveSeekTarget      = -1;
+        mPendingPauseOnLanding = true;
+        mActivePauseOnLanding  = true;
+        mExportForceSnapshot   = false;
         mExport.clearSeekRequested();
         mPendingSeekTick.reset();
         mTickBeforePendingSeek.reset();
@@ -2490,6 +2512,7 @@ void ReplayEngine::failReplaySession(std::string_view reason) {
         }
         syncAtomicsLocked();
     }
+    if (exportActive) mBackend.cancelSeekDrain();
     mBackend.onSessionFailure(reason);
 }
 

@@ -512,7 +512,7 @@ bool ReplayExportDriver::finalizeAudio() {
         }
     }
 
-    auto const& wav      = hasExternalAudio ? mTemporaryAudioMix : mTemporaryAudioCapture;
+    auto&       wav      = hasExternalAudio ? mTemporaryAudioMix : mTemporaryAudioCapture;
     auto const& settings = mPlan->settings;
     if (settings.format == ExportFormat::Mp4Video && containerMuxesAudio(settings.container)) {
         auto const finalPath = mCoordinator.status().outputPath;
@@ -553,6 +553,7 @@ bool ReplayExportDriver::finalizeAudio() {
             fail(ExportError::WriteFailed, "Unable to publish the export audio WAV: " + ec.message());
             return false;
         }
+        wav.clear(); // Publication consumed this reservation; the scratch name can already be reused.
         ports::logInfo("Export audio written to {}", core::util::pathToUtf8(sidecar));
     }
     discardAudioScratch();
@@ -732,8 +733,6 @@ void ReplayExportDriver::cancel() try {
     bool const preserveFailure = mPhase == Phase::Faulted || mCoordinator.status().state == ExportState::Faulted;
     ports::logInfo("Video export cancelled after {} frames", mNextFrameIndex);
     closeCapture(true);
-    // Cancellation clears the receipt, including when the writer completed between driver ticks.
-    if (mPhase == Phase::Finalizing) captureWriterCompletion();
     mCoordinator.cancel();
     restoreReplayState();
     discardAudioScratch();
@@ -761,7 +760,7 @@ bool ReplayExportDriver::resume() {
 void ReplayExportDriver::reset() {
     if (isActive() || mPhase == Phase::Faulted) cancel();
     closeCapture(true);
-    mCoordinator.reset();
+    mStagedVideoOwned = mCoordinator.reset() || mStagedVideoOwned;
     updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
     discardAudioScratch();
     mPlan.reset();
@@ -975,7 +974,9 @@ void ReplayExportDriver::discardAudioScratch() {
     // During cancellation the writer may still hold the video. The terminal tick or reset retries after it closes.
     if (mPlan && isVideoStage(mPlan->outputPath, mPlan->settings.outputDirectory)
         && mCoordinator.status().state != ExportState::Cancelling) {
-        discardVideoStage(mPlan->outputPath, mPlan->settings.outputDirectory, std::exchange(mStagedVideoOwned, false));
+        // The writer can publish after cancellation starts, without ever becoming ready for acknowledgement.
+        bool const owned = std::exchange(mStagedVideoOwned, false) || mCoordinator.hasWriterPublishedOutput();
+        discardVideoStage(mPlan->outputPath, mPlan->settings.outputDirectory, owned);
         mPlan->outputPath.clear();
     }
 }

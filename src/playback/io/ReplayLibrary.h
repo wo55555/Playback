@@ -57,6 +57,7 @@ public:
     [[nodiscard]] static std::optional<ReplaySummary> findReplay(std::string_view replayIdOrPath);
 
     [[nodiscard]] static bool importReplay(std::filesystem::path const& source, std::string& error);
+    // Non-default fileSize and lastModified values are checked against the archive before deletion.
     [[nodiscard]] static bool deleteReplay(ReplaySummary const& replay, std::string& error);
     [[nodiscard]] static bool showInFolder(ReplaySummary const& replay);
 

@@ -1,5 +1,6 @@
 #include "playback/io/ReplayLibrary.h"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -9,6 +10,7 @@
 #include <system_error>
 #include <vector>
 
+#include "playback/core/format/PlaybackArchiveLimits.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/platform/io/LibzipArchive.h"
@@ -93,6 +95,56 @@ std::string readRawBytes(std::filesystem::path const& path) {
     return std::string(std::istreambuf_iterator<char>(input), {});
 }
 
+struct ScopedRenameHook {
+    // Standalone integration tests have no native host to supply the local no-replace rename.
+    static bool
+    renameLocal(std::filesystem::path const& from, std::filesystem::path const& to, std::error_code& ec) noexcept {
+        if (std::filesystem::exists(to, ec)) {
+            ec = std::make_error_code(std::errc::file_exists);
+            return false;
+        }
+        std::filesystem::rename(from, to, ec);
+        return !ec;
+    }
+
+    explicit ScopedRenameHook(ports::RenameNoReplaceFn hook = renameLocal) { ports::setRenameNoReplaceHook(hook); }
+    ~ScopedRenameHook() { ports::setRenameNoReplaceHook(nullptr); }
+};
+
+TEST(ReplayLibraryTest, DeleteRejectsStaleSizeOrModificationTimeAndPreservesReplacement) {
+    ScopedTempDir          temp("delete_stale_archive");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+    auto const             archive = PathUtils::getReplaysDir() / "take.playback";
+    writePlaybackArchive(zipPort.get(), archive, makeSampleMeta("Original"));
+    auto const stale = ReplayLibrary::findReplay("take.playback");
+    ASSERT_TRUE(stale.has_value());
+
+    // Hold the timestamp constant so size alone must invalidate the selection.
+    ASSERT_TRUE(std::filesystem::remove(archive));
+    writePlaybackArchive(zipPort.get(), archive, makeSampleMeta("Replacement"), toBytes("new thumbnail"));
+    std::filesystem::last_write_time(archive, stale->lastModified);
+    ASSERT_EQ(std::filesystem::last_write_time(archive), stale->lastModified);
+    ASSERT_NE(std::filesystem::file_size(archive), stale->fileSize);
+    auto const  replacement = readRawBytes(archive);
+    std::string err;
+    EXPECT_FALSE(ReplayLibrary::deleteReplay(*stale, err));
+    EXPECT_FALSE(err.empty());
+    ASSERT_EQ(readRawBytes(archive), replacement);
+
+    auto const refreshed = ReplayLibrary::findReplay("take.playback");
+    ASSERT_TRUE(refreshed.has_value());
+    ASSERT_EQ(refreshed->replayName, "Replacement");
+    std::filesystem::last_write_time(archive, refreshed->lastModified - std::chrono::hours(1));
+    ASSERT_NE(std::filesystem::last_write_time(archive), refreshed->lastModified);
+    ASSERT_EQ(std::filesystem::file_size(archive), refreshed->fileSize);
+    err.clear();
+    EXPECT_FALSE(ReplayLibrary::deleteReplay(*refreshed, err));
+    EXPECT_FALSE(err.empty());
+    EXPECT_EQ(readRawBytes(archive), replacement);
+}
+
 TEST(ReplayLibraryTest, MissingExactPathOrFilenameDoesNotMatchDoubleExtensionSibling) {
     ScopedTempDir          temp("replay_exact_path");
     FakePlatformHost       host(temp.path());
@@ -121,12 +173,52 @@ TEST(ReplayLibraryTest, ListsAndRenamesReplayWithMetadataLargerThanOneMiB) {
     ASSERT_EQ(replays.size(), 1u);
     ASSERT_TRUE(replays.front().canOpen) << replays.front().problem;
     EXPECT_EQ(replays.front().worldName.size(), meta.worldName.size());
-    std::string err;
+    ScopedRenameHook hook;
+    std::string      err;
     ASSERT_TRUE(ReplayLibrary::renameReplay(replays.front(), "Renamed", err)) << err;
     auto const renamed = ReplayLibrary::findReplay("Renamed.playback");
     ASSERT_TRUE(renamed.has_value());
     EXPECT_EQ(renamed->replayName, "Renamed");
     EXPECT_EQ(renamed->worldName.size(), meta.worldName.size());
+}
+
+TEST(ReplayLibraryTest, RenameRejectsMetadataGrowthPastLimitBeforeAnyMove) {
+    ScopedTempDir          temp("rename_metadata_limit");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+    auto const             archive  = PathUtils::getReplaysDir() / "A.playback";
+    auto const             projects = PathUtils::getProjectsDir();
+    auto                   meta     = makeSampleMeta("A");
+    auto const             limit    = core::format::kMaxArchiveMetaBytes;
+    auto const             size     = meta.toJson().size();
+    ASSERT_LT(size, limit);
+    meta.worldName.append(limit - size, 'x');
+    ASSERT_EQ(meta.toJson().size(), limit);
+    writePlaybackArchive(zipPort.get(), archive, meta);
+    writeRawBytes(projects / "A.pbproj", "original project");
+    auto const original = readRawBytes(archive);
+    auto const replay   = ReplayLibrary::findReplay("A.playback");
+    ASSERT_TRUE(replay.has_value());
+    ASSERT_EQ(replay->worldName.size(), meta.worldName.size());
+    meta.name = "Edited";
+    ASSERT_GT(meta.toJson().size(), limit);
+
+    static int moveAttempts;
+    moveAttempts = 0;
+    ScopedRenameHook hook([](std::filesystem::path const&, std::filesystem::path const&, std::error_code& ec) noexcept {
+        ++moveAttempts;
+        ec = std::make_error_code(std::errc::io_error);
+        return false;
+    });
+    std::string      err;
+    EXPECT_FALSE(ReplayLibrary::renameReplay(*replay, meta.name, err));
+    EXPECT_FALSE(err.empty());
+    EXPECT_EQ(moveAttempts, 0);
+    EXPECT_EQ(readRawBytes(archive), original);
+    EXPECT_EQ(readRawBytes(projects / "A.pbproj"), "original project");
+    EXPECT_FALSE(std::filesystem::exists(archive.parent_path() / "Edited.playback"));
+    EXPECT_FALSE(std::filesystem::exists(projects / "Edited.pbproj"));
 }
 
 TEST(ReplayLibraryTest, RenameLegacyZipMovesProjectAndBothBackups) {
@@ -143,7 +235,8 @@ TEST(ReplayLibraryTest, RenameLegacyZipMovesProjectAndBothBackups) {
 
     auto const replay = ReplayLibrary::findReplay("take.zip");
     ASSERT_TRUE(replay.has_value());
-    std::string err;
+    ScopedRenameHook hook;
+    std::string      err;
     ASSERT_TRUE(ReplayLibrary::renameReplay(*replay, "Edited", err)) << err;
     EXPECT_FALSE(std::filesystem::exists(archive));
     auto const renamed = ReplayLibrary::findReplay("Edited.playback");
@@ -171,18 +264,12 @@ TEST(ReplayLibraryTest, LateBackupCollisionRollsBackLegacyZipAndProjectMoves) {
     ASSERT_TRUE(replay.has_value());
 
     // Claim the final destination after preflight, forcing rollback of already completed moves.
-    struct LateCollision {
-        LateCollision() {
-            ports::setRenameNoReplaceHook(
-                [](std::filesystem::path const&, std::filesystem::path const& to, std::error_code& ec) noexcept {
-                    if (to.filename() == "Edited.pbproj.bak") writeRawBytes(to, "other project");
-                    ec = std::make_error_code(std::errc::function_not_supported);
-                    return false;
-                }
-            );
+    ScopedRenameHook collision(
+        [](std::filesystem::path const& from, std::filesystem::path const& to, std::error_code& ec) noexcept {
+            if (to.filename() == "Edited.pbproj.bak") writeRawBytes(to, "other project");
+            return ScopedRenameHook::renameLocal(from, to, ec);
         }
-        ~LateCollision() { ports::setRenameNoReplaceHook(nullptr); }
-    } collision;
+    );
     std::string err;
     EXPECT_FALSE(ReplayLibrary::renameReplay(*replay, "Edited", err));
     EXPECT_FALSE(err.empty());
@@ -331,7 +418,8 @@ TEST(ReplayLibraryTest, RenameImportAndDeleteThroughPublicApi) {
     EXPECT_EQ(found->replayName, "Original Clip");
 
     // Rename updates metadata.json and renames file on disk.
-    std::string err;
+    ScopedRenameHook hook;
+    std::string      err;
     ASSERT_TRUE(ReplayLibrary::renameReplay(*found, "Renamed_\xE5\x9B\x9E\xE6\x94\xBE", err)) << err;
     EXPECT_FALSE(std::filesystem::exists(originalPath));
     std::filesystem::path const renamedPath = replaysDir / utf8ToPath("Renamed_\xE5\x9B\x9E\xE6\x94\xBE.playback");

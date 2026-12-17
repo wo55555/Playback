@@ -2,6 +2,8 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <format>
 #include <fstream>
 
 namespace playback::ports {
@@ -171,13 +173,30 @@ bool moveFileNoReplace(
     if (renameNoReplace(src, dst, ec)) return true;
     if (!allowsFileFallback(ec)) return false;
 
-    std::filesystem::create_hard_link(src, dst, ec);
-    if (ec && (!allowsFileFallback(ec) || !copyFileExclusive(src, dst, ec, true))) return false;
+    // Claim the original entry before copying: another writer can reuse src during the copy.
+    std::filesystem::path privateStage;
+    try {
+        static std::atomic<std::uint64_t> counter{0};
+        auto const                        stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        auto const                        id    = counter.fetch_add(1, std::memory_order_relaxed);
+        privateStage                            = src.parent_path() / std::format(".pbmove.{}.{}", stamp, id);
+    } catch (std::system_error const& error) {
+        ec = error.code();
+        return false;
+    } catch (...) {
+        ec = std::make_error_code(std::errc::io_error);
+        return false;
+    }
+    if (!renameNoReplace(src, privateStage, ec)) return false;
 
-    if (std::filesystem::remove(src, ec)) return true;
-    if (!ec) ec = std::make_error_code(std::errc::no_such_file_or_directory);
-    std::error_code ignored;
-    std::filesystem::remove(dst, ignored);
+    if (copyFileExclusive(privateStage, dst, ec, true)) {
+        if (std::filesystem::remove(privateStage, ec)) return true;
+        if (!ec) ec = std::make_error_code(std::errc::no_such_file_or_directory);
+        std::error_code ignored;
+        std::filesystem::remove(dst, ignored);
+    }
+    std::error_code restoreEc;
+    (void)renameNoReplace(privateStage, src, restoreEc);
     return false;
 }
 
@@ -187,14 +206,18 @@ bool publishDirectoryNoReplace(
     std::error_code&             ec
 ) noexcept {
     if (renameNoReplace(src, dst, ec)) return true;
-    if (ec == std::errc::file_exists) return false;
+    if (!allowsFileFallback(ec)) return false;
     try {
-        if (!std::filesystem::create_directory(dst, ec) || ec) {
-            if (!ec) ec = std::make_error_code(std::errc::file_exists);
+        if (!std::filesystem::is_directory(std::filesystem::symlink_status(src, ec))) {
+            if (!ec) ec = std::make_error_code(std::errc::not_a_directory);
             return false;
         }
         std::filesystem::directory_iterator it(src, ec);
         if (ec) return false;
+        if (!std::filesystem::create_directory(dst, ec) || ec) {
+            if (!ec) ec = std::make_error_code(std::errc::file_exists);
+            return false;
+        }
         while (it != std::filesystem::directory_iterator{}) {
             if (!std::filesystem::is_regular_file(it->symlink_status(ec))) {
                 if (!ec) ec = std::make_error_code(std::errc::invalid_argument);
