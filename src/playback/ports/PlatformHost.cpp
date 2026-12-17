@@ -50,10 +50,14 @@ std::atomic<IPlatformHost*>      gPlatformHost{nullptr};
 std::atomic<RenameNoReplaceFn>   gRenameNoReplaceHook{nullptr};
 std::atomic<OpenExclusiveFileFn> gOpenExclusiveFileHook{nullptr};
 
-bool copyToFile(std::filesystem::path const& src, std::FILE* output) noexcept {
+bool allowsFileFallback(std::error_code const& ec) noexcept {
+    return ec == std::errc::cross_device_link || ec == std::errc::function_not_supported
+        || ec == std::errc::operation_not_supported || ec == std::errc::not_supported;
+}
+
+bool copyToFile(std::ifstream& input, std::FILE* output) noexcept {
     try {
-        std::ifstream input(src, std::ios::binary);
-        char          buffer[64 * 1024];
+        char buffer[64 * 1024];
         while (input) {
             input.read(buffer, sizeof(buffer));
             auto const count = static_cast<std::size_t>(input.gcount());
@@ -63,6 +67,38 @@ bool copyToFile(std::filesystem::path const& src, std::FILE* output) noexcept {
     } catch (...) {
         return false;
     }
+}
+
+bool copyFileExclusive(
+    std::filesystem::path const& src,
+    std::filesystem::path const& dst,
+    std::error_code&             ec,
+    bool                         rollbackOnFailure
+) noexcept {
+    try {
+        errno = 0;
+        std::ifstream input(src, std::ios::binary);
+        if (!input) {
+            ec = errno ? std::error_code(errno, std::generic_category()) : std::make_error_code(std::errc::io_error);
+            return false;
+        }
+        auto* output = openExclusiveBinaryFile(dst, ec);
+        if (!output) return false;
+        bool const copied  = copyToFile(input, output);
+        bool const flushed = std::fflush(output) == 0 && !std::ferror(output);
+        bool const closed  = std::fclose(output) == 0;
+        if (copied && flushed && closed) return true;
+        if (rollbackOnFailure) {
+            std::error_code ignored;
+            std::filesystem::remove(dst, ignored);
+        }
+        ec = std::make_error_code(std::errc::io_error);
+    } catch (std::system_error const& error) {
+        ec = error.code();
+    } catch (...) {
+        ec = std::make_error_code(std::errc::io_error);
+    }
+    return false;
 }
 
 } // namespace
@@ -116,26 +152,33 @@ bool publishFileNoReplace(
     std::filesystem::path const& dst,
     std::error_code&             ec
 ) noexcept {
-    std::filesystem::create_hard_link(src, dst, ec);
-    if (ec) {
-        if (ec == std::errc::file_exists) return false;
-        if (renameNoReplace(src, dst, ec)) return true;
-        if (ec == std::errc::file_exists) return false;
+    if (renameNoReplace(src, dst, ec)) return true;
+    if (!allowsFileFallback(ec)) return false;
 
-        auto* output = openExclusiveBinaryFile(dst, ec);
-        if (!output) return false;
-        bool const copied  = copyToFile(src, output);
-        bool const flushed = std::fflush(output) == 0 && !std::ferror(output);
-        bool const closed  = std::fclose(output) == 0;
-        if (!copied || !flushed || !closed) {
-            // The path may already belong to someone else. Never unlink it on failure.
-            ec = std::make_error_code(std::errc::io_error);
-            return false;
-        }
-    }
+    std::filesystem::create_hard_link(src, dst, ec);
+    if (ec && (!allowsFileFallback(ec) || !copyFileExclusive(src, dst, ec, false))) return false;
+
     std::error_code ignored;
     std::filesystem::remove(src, ignored);
     return true;
+}
+
+bool moveFileNoReplace(
+    std::filesystem::path const& src,
+    std::filesystem::path const& dst,
+    std::error_code&             ec
+) noexcept {
+    if (renameNoReplace(src, dst, ec)) return true;
+    if (!allowsFileFallback(ec)) return false;
+
+    std::filesystem::create_hard_link(src, dst, ec);
+    if (ec && (!allowsFileFallback(ec) || !copyFileExclusive(src, dst, ec, true))) return false;
+
+    if (std::filesystem::remove(src, ec)) return true;
+    if (!ec) ec = std::make_error_code(std::errc::no_such_file_or_directory);
+    std::error_code ignored;
+    std::filesystem::remove(dst, ignored);
+    return false;
 }
 
 bool publishDirectoryNoReplace(

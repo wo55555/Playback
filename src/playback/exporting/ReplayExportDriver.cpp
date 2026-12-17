@@ -53,10 +53,10 @@ std::string audioWavError(std::filesystem::path const& path, CompiledExportPlan 
         std::memcpy(&value, header.data() + offset, sizeof(value));
         return value;
     };
-    auto const format   = word(20) & 0xffff;
-    auto const channels = word(20) >> 16;
-    auto const stride   = word(32) & 0xffff;
-    auto const bits     = word(32) >> 16;
+    auto const             format   = word(20) & 0xffff;
+    auto const             channels = word(20) >> 16;
+    auto const             stride   = word(32) & 0xffff;
+    auto const             bits     = word(32) >> 16;
     std::string_view const bytes(header.data(), header.size());
     if (bytes.substr(0, 4) != "RIFF" || word(4) != size - 8 || bytes.substr(8, 8) != "WAVEfmt " || word(16) != 16
         || bytes.substr(36, 4) != "data" || word(40) != size - 44) {
@@ -125,29 +125,21 @@ bool isVideoStage(std::filesystem::path const& video, std::filesystem::path cons
         && stage.filename().u8string().starts_with(u8".playback_video_stage_");
 }
 
-bool discardVideoStage(std::filesystem::path const& video, std::filesystem::path const& outputDirectory) {
-    if (!isVideoStage(video, outputDirectory)) return true;
+void discardVideoStage(
+    std::filesystem::path const& video,
+    std::filesystem::path const& outputDirectory,
+    bool                         videoOwned
+) {
+    if (!isVideoStage(video, outputDirectory)) return;
     auto const      stage = video.parent_path();
     std::error_code ec;
-    if (!std::filesystem::is_directory(std::filesystem::symlink_status(stage, ec))) return true;
-    std::filesystem::remove(video, ec);
-    if (!ec) std::filesystem::remove(stage, ec);
-    // Completed can precede the writer's last scratch unlink. Retry on the next tick, but never
-    // block cancellation on unrelated files or recursively delete them.
-    if (ec == std::errc::directory_not_empty) {
-        std::error_code scanError;
-        for (std::filesystem::directory_iterator it(stage, scanError), end; !scanError && it != end;
-             it.increment(scanError)) {
-            auto const name = it->path().filename().u8string();
-            if (!name.starts_with(u8"video.part.") && !name.starts_with(u8".playback_part_.copy.")) {
-                ports::logWarn("Leaving non-empty private video stage with unexpected files");
-                return true;
-            }
-        }
-        if (!scanError) return false;
+    if (!std::filesystem::is_directory(std::filesystem::symlink_status(stage, ec))) return;
+    if (videoOwned && std::filesystem::is_regular_file(std::filesystem::symlink_status(video, ec))) {
+        std::filesystem::remove(video, ec);
     }
+    // The writer cleans its own scratch. A leftover name, even video.part.*, is not proof of ownership.
+    std::filesystem::remove(stage, ec);
     if (ec) ports::logWarn("Unable to remove private video stage: {}", ec.message());
-    return true;
 }
 
 // The compiled frames omit the part before the first segment. Bake its exact wall time into the
@@ -272,10 +264,10 @@ bool ReplayExportDriver::beginAudioCapture() {
     }
 
     // Request a standalone WAV even for a video. The driver owns the reservation and does the mux after validation.
-    auto captureSettings      = mPlan->settings;
+    auto captureSettings            = mPlan->settings;
     captureSettings.outputDirectory = mPlan->outputPath.parent_path();
-    captureSettings.format    = ExportFormat::PngSequence;
-    captureSettings.container = ExportContainer::PngSequence;
+    captureSettings.format          = ExportFormat::PngSequence;
+    captureSettings.container       = ExportContainer::PngSequence;
     std::error_code ec;
     std::filesystem::create_directories(captureSettings.outputDirectory, ec);
     if (ec) {
@@ -374,15 +366,16 @@ bool ReplayExportDriver::start(
         stagedVideoPath = stageDirectory / std::format("video{}", containerExtension(settings.container));
     }
     if (!mCoordinator.start(std::move(settings), project, stagedVideoPath)) {
-        if (stagedVideoPath) discardVideoStage(*stagedVideoPath, outputDirectory);
+        if (stagedVideoPath) discardVideoStage(*stagedVideoPath, outputDirectory, false);
         releaseExportTimingLease();
         mPhase = Phase::Faulted;
         return false;
     }
 
-    mPlan = mCoordinator.plan();
+    mStagedVideoOwned = false;
+    mPlan             = mCoordinator.plan();
     if (!mPlan) {
-        if (stagedVideoPath) discardVideoStage(*stagedVideoPath, outputDirectory);
+        if (stagedVideoPath) discardVideoStage(*stagedVideoPath, outputDirectory, false);
         fail(ExportError::InvalidSettings, "The export plan was not retained by the coordinator");
         return false;
     }
@@ -524,7 +517,7 @@ bool ReplayExportDriver::finalizeAudio() {
     if (settings.format == ExportFormat::Mp4Video && containerMuxesAudio(settings.container)) {
         auto const finalPath = mCoordinator.status().outputPath;
         // The injected mux port operates in place, exclusively on the private stage.
-        if (!isVideoStage(mPlan->outputPath, settings.outputDirectory) || !mPlatform.muxAudioIntoVideo
+        if (!mStagedVideoOwned || !mPlatform.muxAudioIntoVideo
             || !mPlatform.muxAudioIntoVideo(
                 mPlan->outputPath,
                 wav,
@@ -544,9 +537,11 @@ bool ReplayExportDriver::finalizeAudio() {
             fail(ExportError::WriteFailed, "Unable to publish the muxed video: " + ec.message());
             return false;
         }
+        // Publication consumed the stage file; a new occupant of that path is not ours.
+        mStagedVideoOwned          = false;
         auto const stagedVideoPath = std::exchange(mPlan->outputPath, finalPath);
         discardAudioScratch();
-        discardVideoStage(stagedVideoPath, settings.outputDirectory);
+        discardVideoStage(stagedVideoPath, settings.outputDirectory, false);
         return true;
     } else {
         // Publish only validated audio. Never replace an existing sidecar (it may itself be an input clip).
@@ -564,12 +559,18 @@ bool ReplayExportDriver::finalizeAudio() {
     return true;
 }
 
+bool ReplayExportDriver::captureWriterCompletion() {
+    if (!mCoordinator.isWriterReadyForCompletionAck()) return false;
+    mStagedVideoOwned = mPlan && isVideoStage(mPlan->outputPath, mPlan->settings.outputDirectory);
+    return true;
+}
+
 void ReplayExportDriver::tick() try {
     if (!isActive()) return;
     ++mDriverTicks;
     auto const coordinatorStatus = mCoordinator.status();
     if (mPhase == Phase::Finalizing || mPhase == Phase::Cancelling) {
-        if (mPhase == Phase::Finalizing && mCoordinator.isWriterReadyForCompletionAck()) {
+        if (mPhase == Phase::Finalizing && captureWriterCompletion()) {
             // Measured before the audio mux, which does not scale with the rendered pixels.
             if (mPlan) {
                 // Parked time is left out so pauses do not skew the throughput the estimate learns from.
@@ -620,7 +621,6 @@ void ReplayExportDriver::tick() try {
             mExportAudioTracks.clear();
             restoreReplayState();
             discardAudioScratch();
-            if (mPlan && isVideoStage(mPlan->outputPath, mPlan->settings.outputDirectory)) return;
             updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
             mPhase = Phase::Cancelled;
         } else if (coordinatorStatus.state == ExportState::Faulted) {
@@ -648,10 +648,6 @@ void ReplayExportDriver::tick() try {
         closeCapture(true);
         restoreReplayState();
         discardAudioScratch();
-        if (mPlan && isVideoStage(mPlan->outputPath, mPlan->settings.outputDirectory)) {
-            mPhase = Phase::Cancelling;
-            return;
-        }
         updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
         mPhase = Phase::Cancelled;
         return;
@@ -736,6 +732,8 @@ void ReplayExportDriver::cancel() try {
     bool const preserveFailure = mPhase == Phase::Faulted || mCoordinator.status().state == ExportState::Faulted;
     ports::logInfo("Video export cancelled after {} frames", mNextFrameIndex);
     closeCapture(true);
+    // Cancellation clears the receipt, including when the writer completed between driver ticks.
+    if (mPhase == Phase::Finalizing) captureWriterCompletion();
     mCoordinator.cancel();
     restoreReplayState();
     discardAudioScratch();
@@ -767,6 +765,7 @@ void ReplayExportDriver::reset() {
     updateExportActivity(false, mReplay, mPlatform.applyExportEcoMode);
     discardAudioScratch();
     mPlan.reset();
+    mStagedVideoOwned          = false;
     mGameAudioCaptureRequested = false;
     mExportAudioTracks.clear();
     mStartedEncoderName.clear();
@@ -976,7 +975,8 @@ void ReplayExportDriver::discardAudioScratch() {
     // During cancellation the writer may still hold the video. The terminal tick or reset retries after it closes.
     if (mPlan && isVideoStage(mPlan->outputPath, mPlan->settings.outputDirectory)
         && mCoordinator.status().state != ExportState::Cancelling) {
-        if (discardVideoStage(mPlan->outputPath, mPlan->settings.outputDirectory)) mPlan->outputPath.clear();
+        discardVideoStage(mPlan->outputPath, mPlan->settings.outputDirectory, std::exchange(mStagedVideoOwned, false));
+        mPlan->outputPath.clear();
     }
 }
 

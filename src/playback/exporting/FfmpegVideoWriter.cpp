@@ -44,29 +44,29 @@ struct FfmpegVideoWriter::Impl {
     struct QueuedFrame {
         visuals::CapturedFrame frame;
     };
-    std::deque<QueuedFrame> queue;
-    std::deque<QueuedFrame> encodeQueue;
-    bool                    normalizeFinished{};
-    std::filesystem::path   mFinalPath;
-    std::filesystem::path   mScratchPath;
+    std::deque<QueuedFrame>                            queue;
+    std::deque<QueuedFrame>                            encodeQueue;
+    bool                                               normalizeFinished{};
+    std::filesystem::path                              mFinalPath;
+    std::filesystem::path                              mScratchPath;
     std::unique_ptr<std::FILE, decltype(&std::fclose)> mScratchFile{nullptr, &std::fclose};
-    FrameWriterState        state{FrameWriterState::Idle};
-    uint64_t                submitted{};
-    uint64_t                written{};
-    uint64_t                nextFrameIndex{};
-    uint32_t                frameWidth{};
-    uint32_t                frameHeight{};
-    uint32_t                targetWidth{};
-    uint32_t                targetHeight{};
-    bool                    requireAlpha{};
-    uint32_t                sourceWidth{};
-    uint32_t                sourceHeight{};
-    FrameRate               frameRate{60, 1};
-    VideoEncoderPlan        encoderPlan;
-    ExportError             error{ExportError::None};
-    std::string             message;
-    std::thread             worker;
-    std::thread             normalizer;
+    FrameWriterState                                   state{FrameWriterState::Idle};
+    uint64_t                                           submitted{};
+    uint64_t                                           written{};
+    uint64_t                                           nextFrameIndex{};
+    uint32_t                                           frameWidth{};
+    uint32_t                                           frameHeight{};
+    uint32_t                                           targetWidth{};
+    uint32_t                                           targetHeight{};
+    bool                                               requireAlpha{};
+    uint32_t                                           sourceWidth{};
+    uint32_t                                           sourceHeight{};
+    FrameRate                                          frameRate{60, 1};
+    VideoEncoderPlan                                   encoderPlan;
+    ExportError                                        error{ExportError::None};
+    std::string                                        message;
+    std::thread                                        worker;
+    std::thread                                        normalizer;
     // Starved microseconds tell which stage is the bottleneck; instantaneous depth alone cannot.
     uint64_t normalizeStarvedMicros{};
     uint64_t normalizeBlockedMicros{};
@@ -85,6 +85,7 @@ struct FfmpegVideoWriter::Impl {
     }
 
     void setFailureLocked(ExportError failure, std::string text) {
+        if (state != FrameWriterState::Running && state != FrameWriterState::Finishing) return;
         if (error == ExportError::None) {
             error   = failure;
             message = std::move(text);
@@ -204,40 +205,31 @@ struct FfmpegVideoWriter::Impl {
                 changed.notify_all();
             }
 
-            bool const normalized = detail::normalizeFrame(item.frame, targetWidth, targetHeight);
-            if (!normalized) {
-                std::scoped_lock lock(mutex);
+            bool const       normalized = detail::normalizeFrame(item.frame, targetWidth, targetHeight);
+            std::scoped_lock lock(mutex);
+            // Cancellation can finish on the encoder thread while normalization runs outside the lock.
+            if (state != FrameWriterState::Running && state != FrameWriterState::Finishing) {
                 visuals::framePixelBufferPool().release(std::move(item.frame.pixels));
-                if (state != FrameWriterState::Cancelling) {
-                    setFailureLocked(
-                        ExportError::InvalidFrame,
-                        "The captured frame could not be normalized to the export resolution"
-                    );
-                }
+                break;
+            }
+            if (!normalized) {
+                visuals::framePixelBufferPool().release(std::move(item.frame.pixels));
+                setFailureLocked(
+                    ExportError::InvalidFrame,
+                    "The captured frame could not be normalized to the export resolution"
+                );
                 break;
             }
             if (requireAlpha && !item.frame.alphaKeyed) {
-                std::scoped_lock lock(mutex);
                 visuals::framePixelBufferPool().release(std::move(item.frame.pixels));
-                if (state != FrameWriterState::Cancelling) {
-                    setFailureLocked(
-                        ExportError::InvalidFrame,
-                        "Transparent background was requested but the captured frame has no alpha; the export was "
-                        "stopped"
-                    );
-                }
+                setFailureLocked(
+                    ExportError::InvalidFrame,
+                    "Transparent background was requested but the captured frame has no alpha; the export was stopped"
+                );
                 break;
             }
-
-            {
-                std::scoped_lock lock(mutex);
-                if (state == FrameWriterState::Cancelling) {
-                    visuals::framePixelBufferPool().release(std::move(item.frame.pixels));
-                    break;
-                }
-                encodeQueue.emplace_back(std::move(item));
-                changed.notify_all();
-            }
+            encodeQueue.emplace_back(std::move(item));
+            changed.notify_all();
         }
 
         std::scoped_lock lock(mutex);

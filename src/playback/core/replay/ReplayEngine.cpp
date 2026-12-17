@@ -1062,13 +1062,16 @@ bool ReplayEngine::checkWorldLifecycleOwned(ports::ReplayWorldState const& ws) {
 }
 
 void ReplayEngine::updateControlPlane() {
-    std::lock_guard owner(mArchiveOwnerMutex);
+    std::unique_lock owner(mArchiveOwnerMutex);
     // Launch, dimension polling and teardown must run even when there is no client tick.
     auto const now     = std::chrono::steady_clock::now();
     auto const elapsed = std::chrono::duration<float>(now - std::exchange(mLastLifecycleTick, now)).count();
     // A seek starts a new settlement window. Discard excess stall time rather than carrying it forward.
     bool const reset = mLifecycleResetRequested.exchange(false, std::memory_order_relaxed);
+    // Cleanup can synchronously restart the session via start(), which takes archive ownership.
+    owner.unlock();
     mBackend.tickWorldLifecycle(reset ? 0.0f : std::clamp(elapsed, 0.0f, 0.25f));
+    owner.lock();
     auto const ws = mBackend.worldState();
     if (!checkWorldLifecycleOwned(ws) || !mActive.load(std::memory_order_acquire)) return;
     bool const waiting = mBackend.isWaitingForScreenClose();
@@ -1598,7 +1601,8 @@ bool ReplayEngine::isSeekPending() const noexcept { return mSeekPending.load(std
 
 void ReplayEngine::requestSeek(int tick) {
     std::optional<bool> pauseNotify;
-    int                 clamped = 0;
+    int                 clamped     = 0;
+    bool                archiveSeek = false;
     {
         std::lock_guard lock(mMutex);
         int const       maxTick = std::max(0, mClock.totalTicks());
@@ -1607,7 +1611,8 @@ void ReplayEngine::requestSeek(int tick) {
         int const landedTick = mTickBeforePendingSeek.value_or(mClock.currentTick());
         mLifecycleResetRequested.store(true, std::memory_order_relaxed);
         mClock.seek(clamped);
-        if (mPublishedSnapshot->isOpen) {
+        archiveSeek = mPublishedSnapshot->isOpen;
+        if (archiveSeek) {
             // Remember the landed tick so an export timeline can tell this optimistic move from a consumed seek.
             if (!mTickBeforePendingSeek.has_value()) mTickBeforePendingSeek = landedTick;
             mPendingSeekTick       = clamped;
@@ -1624,7 +1629,8 @@ void ReplayEngine::requestSeek(int tick) {
         syncAtomicsLocked();
     }
     if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
-    mBackend.onSeekRequested(clamped, false, false);
+    // Only queued archive seeks will later call onSeekFinished to close the backend drain.
+    if (archiveSeek) mBackend.onSeekRequested(clamped, false, false);
 }
 
 float ReplayEngine::getPlaybackSpeed() const {
@@ -2101,10 +2107,10 @@ ReplayEngine::exportTimelineSettleLocked(ports::ReplayWorldState const& world, b
         .networkReady     = live || (world.ready && world.networkReady),
         .dimensionPending = world.dimensionTransitionPending,
         .injectionPending = injectionPending || !dispatchSettled,
-        .readerBoundaryPending =
-            mReaderBoundaryPending || world.readerBoundaryPending || mPublishedSnapshot->hasPendingChunkBoundary,
-        .readersExhausted = mPublishedSnapshot->readersExhausted,
-        .seekTargetTick   = mActiveSeekTarget >= 0 ? mActiveSeekTarget : mPendingSeekTick.value_or(-1),
+        // An exhausted chunk only gates the next step. Its last committed tick is already capturable.
+        .readerBoundaryPending = mReaderBoundaryPending || world.readerBoundaryPending,
+        .readersExhausted      = mPublishedSnapshot->readersExhausted,
+        .seekTargetTick        = mActiveSeekTarget >= 0 ? mActiveSeekTarget : mPendingSeekTick.value_or(-1),
     };
 }
 
@@ -2217,6 +2223,7 @@ bool ReplayEngine::beginExportTimeline(int startTick) {
 
 bool ReplayEngine::beginExportCutSeek(int targetTick, bool forceSnapshot) {
     std::optional<bool> pauseNotify;
+    bool                archiveSeek      = false;
     auto const          world            = mBackend.worldState();
     bool const          injectionPending = mActive.load(std::memory_order_acquire) && !mBackend.isReplaySettled();
     {
@@ -2227,11 +2234,12 @@ bool ReplayEngine::beginExportCutSeek(int targetTick, bool forceSnapshot) {
         targetTick = mExport.targetTick();
         mClock.setPaused(true);
         pauseNotify = takePauseNotificationLocked();
-        // A cut seek lands when tickFrame consumes it. Moving the clock now would make the next tick look invalid.
+        // Archive cuts land on dispatch; live and legacy cuts land synchronously.
         queueExportSeekLocked(targetTick, forceSnapshot);
+        archiveSeek = mPendingSeekTick.has_value();
     }
     if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
-    mBackend.onSeekRequested(targetTick, true, forceSnapshot);
+    if (archiveSeek) mBackend.onSeekRequested(targetTick, true, forceSnapshot);
     return true;
 }
 
@@ -2245,7 +2253,8 @@ ports::ReplayExportTickState ReplayEngine::prepareExportTick(int targetTick) {
     bool                         stepOne = false;
     {
         std::lock_guard lock(mMutex);
-        auto const      result = mExport.prepare(targetTick, exportTimelineSettleLocked(world, injectionPending));
+        auto const      settle = exportTimelineSettleLocked(world, injectionPending);
+        auto const      result = mExport.prepare(targetTick, settle);
         state                  = result.state;
         if (state == ports::ReplayExportTickState::Unavailable || state == ports::ReplayExportTickState::Failed
             || state == ports::ReplayExportTickState::Invalid) {
@@ -2258,9 +2267,9 @@ ports::ReplayExportTickState ReplayEngine::prepareExportTick(int targetTick) {
             queueExportSeekLocked(*seekRequest, mExport.forceSnapshot());
         } else if (!mBackend.capabilities().usesClientTickLoop
                    && mExport.phase() == ReplayExportTimelinePhase::Continuous && mPublishedSnapshot->isOpen
-                   && mClock.currentTick() < mExport.targetTick() && world.ready && !world.dimensionTransitionPending
-                   && !injectionPending && !mPendingSeekTick && mActiveSeekTarget < 0
-                   && !mDispatch->hasDeferredSnapshot() && !mDispatch->hasInterruptedTick()) {
+                   && settle.currentTick < mExport.targetTick() && settle.worldReady && settle.networkReady
+                   && !settle.dimensionPending && !settle.injectionPending && !settle.readerBoundaryPending
+                   && settle.seekTargetTick < 0) {
             // Catch up one committed world tick per call, including multi-tick frame gaps.
             stepOne = true;
         }
@@ -2346,8 +2355,8 @@ bool ReplayEngine::isReadyForExport() const {
     }
     {
         std::lock_guard lock(mMutex);
-        if (mExportFailed || mActiveSeekTarget >= 0 || mPublishedSnapshot->hasPendingChunkBoundary
-            || mPublishedSnapshot->hasDeferredSnapshot) {
+        if (mExportFailed || mActiveSeekTarget >= 0 || mReaderBoundaryPending || mPublishedSnapshot->hasDeferredSnapshot
+            || mPublishedSnapshot->hasInterruptedTick) {
             return false;
         }
     }

@@ -21,6 +21,7 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -158,6 +159,63 @@ void expectOnlyEntry(std::filesystem::path const& expected) {
     EXPECT_EQ(it->path(), expected);
     ++it;
     EXPECT_EQ(it, std::filesystem::directory_iterator{});
+}
+
+TEST(PngSequenceWriterTest, FailedWriteRemovesPartialFrameButPreservesForeignStageFile) {
+    struct FailingCodec final : ports::IImageCodec {
+        mutable std::filesystem::path partial;
+        mutable bool                  wroteBytes{};
+
+        bool encodeRgbaPngToFile(
+            std::filesystem::path const& path,
+            uint32_t,
+            uint32_t,
+            uint8_t const*,
+            uint32_t,
+            bool
+        ) const override {
+            partial = path;
+            std::ofstream file(path, std::ios::binary);
+            file << "partial";
+            file.close();
+            wroteBytes = file.good();
+            return false; // Simulate an encoder reporting a late flush failure.
+        }
+
+        bool decodePngToRgba(
+            std::span<uint8_t const>,
+            ports::DecodedRgbaImage&,
+            uint32_t,
+            uint32_t,
+            uint32_t
+        ) const override {
+            return false;
+        }
+    } codec;
+    ports::ScopedPortRegistration<ports::IImageCodec> guard{&codec, &ports::tryImageCodec, &ports::setImageCodec};
+    ScopedTempDir const                               temp("png_partial_write");
+    auto const                                        output = temp.child("frames");
+    PngSequenceWriter                                 writer(1);
+    ASSERT_TRUE(writer.open(makePngPlan(output)));
+    auto const entry = std::filesystem::directory_iterator(output.parent_path());
+    ASSERT_NE(entry, std::filesystem::directory_iterator{});
+    auto const foreign = entry->path() / "frame_000001.png";
+    std::ofstream(foreign, std::ios::binary) << 'x';
+    ASSERT_TRUE(readAllBytes(foreign) == std::vector<uint8_t>{'x'});
+
+    auto frame = makeTinyFrame(0, 9);
+    ASSERT_EQ(writer.trySubmit(frame), FrameWriterSubmitResult::Accepted);
+    (void)writer.requestFinish(); // The worker may already have reported the failure.
+    writer.wait();
+    ASSERT_TRUE(codec.wroteBytes);
+    ASSERT_EQ(codec.partial, foreign.parent_path() / "frame_000000.png");
+    EXPECT_EQ(writer.status().state, FrameWriterState::Faulted);
+    EXPECT_EQ(writer.status().error, ExportError::WriteFailed);
+    EXPECT_EQ(writer.status().writtenFrames, 0u);
+    EXPECT_FALSE(std::filesystem::exists(output));
+    EXPECT_FALSE(std::filesystem::exists(codec.partial));
+    expectOnlyEntry(foreign);
+    EXPECT_TRUE(readAllBytes(foreign) == std::vector<uint8_t>{'x'});
 }
 
 TEST(PngSequenceWriterTest, CancelPreservesUnrelatedFileInNewDirectory) {

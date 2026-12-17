@@ -124,6 +124,10 @@ renameNoReplace(std::filesystem::path const& src, std::filesystem::path const& d
 [[nodiscard]] bool
 publishFileNoReplace(std::filesystem::path const& src, std::filesystem::path const& dst, std::error_code& ec) noexcept;
 
+// Unlike publication, a move must remove the source or roll back the newly claimed destination.
+[[nodiscard]] bool
+moveFileNoReplace(std::filesystem::path const& src, std::filesystem::path const& dst, std::error_code& ec) noexcept;
+
 [[nodiscard]] bool publishDirectoryNoReplace(
     std::filesystem::path const& src,
     std::filesystem::path const& dst,

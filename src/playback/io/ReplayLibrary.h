@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "playback/core/format/ReplayCompatibility.h"
 
@@ -53,6 +53,7 @@ public:
     [[nodiscard]] static std::vector<ReplaySummary>
     filterReplays(std::vector<ReplaySummary> const& replays, std::string_view filter);
 
+    // Paths and archive filenames are exact. Only a bare stem may match either archive extension.
     [[nodiscard]] static std::optional<ReplaySummary> findReplay(std::string_view replayIdOrPath);
 
     [[nodiscard]] static bool importReplay(std::filesystem::path const& source, std::string& error);

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <filesystem>
 #include <iomanip>
@@ -79,7 +80,7 @@ struct PngSequenceWriter::Impl {
     std::filesystem::path   latestFramePath;
     std::thread             worker;
 
-    // Worker-owned names, including a frame completed while cancellation was pending.
+    // Exclusively claimed names, including partial writes and frames finished during cancellation.
     std::deque<std::filesystem::path> stagedNames;
 
     void requestCancel() {
@@ -205,18 +206,23 @@ struct PngSequenceWriter::Impl {
             detail::copyPackedRgba(item.frame, rgba);
             auto const      output = framePath(mStageDir, item.index);
             std::error_code ec;
-            bool const      wroteFrame =
-                std::filesystem::is_directory(std::filesystem::symlink_status(mStageDir, ec))
-                && std::filesystem::symlink_status(output, ec).type() == std::filesystem::file_type::not_found
-                && visuals::writeRgbaPng(
-                    output,
-                    item.frame.width,
-                    item.frame.height,
-                    rgba.data(),
-                    item.frame.width * 4,
-                    requireAlpha
-                );
-            if (wroteFrame) stagedNames.push_back(output.filename());
+            bool            wroteFrame{};
+            if (std::filesystem::is_directory(std::filesystem::symlink_status(mStageDir, ec))) {
+                if (auto* file = ports::openExclusiveBinaryFile(output, ec)) {
+                    // The codec reopens by path. Track the claim even if close, encode or flush fails.
+                    bool const closed = std::fclose(file) == 0;
+                    stagedNames.push_back(output.filename());
+                    wroteFrame = closed
+                              && visuals::writeRgbaPng(
+                                     output,
+                                     item.frame.width,
+                                     item.frame.height,
+                                     rgba.data(),
+                                     item.frame.width * 4,
+                                     requireAlpha
+                              );
+                }
+            }
             bool const encoded = wroteFrame
                               && std::filesystem::is_regular_file(std::filesystem::symlink_status(output, ec))
                               && std::filesystem::file_size(output, ec) > 0 && !ec;

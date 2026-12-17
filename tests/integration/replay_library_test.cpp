@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -85,6 +86,114 @@ void writeRawBytes(std::filesystem::path const& path, std::string_view content) 
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out.write(content.data(), static_cast<std::streamsize>(content.size()));
     out.flush();
+}
+
+std::string readRawBytes(std::filesystem::path const& path) {
+    std::ifstream input(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(input), {});
+}
+
+TEST(ReplayLibraryTest, MissingExactPathOrFilenameDoesNotMatchDoubleExtensionSibling) {
+    ScopedTempDir          temp("replay_exact_path");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+    auto const             dir = PathUtils::getReplaysDir();
+    writePlaybackArchive(zipPort.get(), dir / "A.playback.playback", makeSampleMeta("Sibling", "1.26.60", 944));
+
+    ASSERT_TRUE(ReplayLibrary::findReplay("A.playback.playback").has_value());
+    EXPECT_FALSE(ReplayLibrary::findReplay(core::util::pathToUtf8(dir / "A.playback")).has_value());
+    EXPECT_FALSE(ReplayLibrary::findReplay("A.playback").has_value());
+}
+
+TEST(ReplayLibraryTest, ListsAndRenamesReplayWithMetadataLargerThanOneMiB) {
+    ScopedTempDir    temp("replay_large_metadata");
+    FakePlatformHost host(temp.path());
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+    auto                   meta = makeSampleMeta("Large", "1.26.60", 944);
+    meta.worldName.assign(1536 * 1024, 'x');
+    writePlaybackArchive(zipPort.get(), PathUtils::getReplaysDir() / "large.playback", meta);
+
+    auto const replays = ReplayLibrary::loadReplays();
+    ASSERT_EQ(replays.size(), 1u);
+    ASSERT_TRUE(replays.front().canOpen) << replays.front().problem;
+    EXPECT_EQ(replays.front().worldName.size(), meta.worldName.size());
+    std::string err;
+    ASSERT_TRUE(ReplayLibrary::renameReplay(replays.front(), "Renamed", err)) << err;
+    auto const renamed = ReplayLibrary::findReplay("Renamed.playback");
+    ASSERT_TRUE(renamed.has_value());
+    EXPECT_EQ(renamed->replayName, "Renamed");
+    EXPECT_EQ(renamed->worldName.size(), meta.worldName.size());
+}
+
+TEST(ReplayLibraryTest, RenameLegacyZipMovesProjectAndBothBackups) {
+    ScopedTempDir          temp("rename_legacy_zip");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+    auto const             archive  = PathUtils::getReplaysDir() / "take.zip";
+    auto const             projects = PathUtils::getProjectsDir();
+    writePlaybackArchive(zipPort.get(), archive, makeSampleMeta("Take", "1.26.60", 944));
+    for (std::string const suffix : {".pbproj", ".pbproj.old", ".pbproj.bak"}) {
+        writeRawBytes(projects / ("take" + suffix), suffix);
+    }
+
+    auto const replay = ReplayLibrary::findReplay("take.zip");
+    ASSERT_TRUE(replay.has_value());
+    std::string err;
+    ASSERT_TRUE(ReplayLibrary::renameReplay(*replay, "Edited", err)) << err;
+    EXPECT_FALSE(std::filesystem::exists(archive));
+    auto const renamed = ReplayLibrary::findReplay("Edited.playback");
+    ASSERT_TRUE(renamed.has_value());
+    EXPECT_EQ(renamed->replayName, "Edited");
+    for (std::string const suffix : {".pbproj", ".pbproj.old", ".pbproj.bak"}) {
+        EXPECT_FALSE(std::filesystem::exists(projects / ("take" + suffix)));
+        EXPECT_EQ(readRawBytes(projects / ("Edited" + suffix)), suffix);
+    }
+}
+
+TEST(ReplayLibraryTest, LateBackupCollisionRollsBackLegacyZipAndProjectMoves) {
+    ScopedTempDir          temp("rename_zip_rollback");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    ScopedLibzipPort       zipPort;
+    auto const             archive  = PathUtils::getReplaysDir() / "take.zip";
+    auto const             projects = PathUtils::getProjectsDir();
+    writePlaybackArchive(zipPort.get(), archive, makeSampleMeta("Take", "1.26.60", 944));
+    auto const original = readRawBytes(archive);
+    for (std::string const suffix : {".pbproj", ".pbproj.old", ".pbproj.bak"}) {
+        writeRawBytes(projects / ("take" + suffix), suffix);
+    }
+    auto const replay = ReplayLibrary::findReplay("take.zip");
+    ASSERT_TRUE(replay.has_value());
+
+    // Claim the final destination after preflight, forcing rollback of already completed moves.
+    struct LateCollision {
+        LateCollision() {
+            ports::setRenameNoReplaceHook(
+                [](std::filesystem::path const&, std::filesystem::path const& to, std::error_code& ec) noexcept {
+                    if (to.filename() == "Edited.pbproj.bak") writeRawBytes(to, "other project");
+                    ec = std::make_error_code(std::errc::function_not_supported);
+                    return false;
+                }
+            );
+        }
+        ~LateCollision() { ports::setRenameNoReplaceHook(nullptr); }
+    } collision;
+    std::string err;
+    EXPECT_FALSE(ReplayLibrary::renameReplay(*replay, "Edited", err));
+    EXPECT_FALSE(err.empty());
+    EXPECT_EQ(readRawBytes(archive), original);
+    EXPECT_FALSE(std::filesystem::exists(PathUtils::getReplaysDir() / "Edited.playback"));
+    for (std::string const suffix : {".pbproj", ".pbproj.old", ".pbproj.bak"}) {
+        EXPECT_EQ(readRawBytes(projects / ("take" + suffix)), suffix);
+    }
+    EXPECT_FALSE(std::filesystem::exists(projects / "Edited.pbproj"));
+    EXPECT_FALSE(std::filesystem::exists(projects / "Edited.pbproj.old"));
+    EXPECT_EQ(readRawBytes(projects / "Edited.pbproj.bak"), "other project");
 }
 
 TEST(ReplayLibraryTest, LoadReplaysListsMultipleValidArchivesWithMetadataAndThumbnail) {

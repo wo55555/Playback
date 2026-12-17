@@ -1,6 +1,7 @@
 #include "playback/core/replay/ReplayArchiveDispatch.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayDimensionState.h"
@@ -26,6 +27,7 @@ namespace {
 struct TerrainReceipt {
     ports::IReplayBackend&                     backend;
     TerrainCoverage&                           coverage;
+    std::string_view                           payload{};
     static inline thread_local TerrainReceipt* active{};
     TerrainReceipt*                            previous = std::exchange(active, this);
 
@@ -33,23 +35,32 @@ struct TerrainReceipt {
 };
 
 bool dispatchCoveredTerrain(
-    format::ReplayPacketEvent const& pkt,
-    TerrainCoverage const&           coverage,
-    ports::IReplayBackend&           backend
+    format::ReplayPacketEvent const&       pkt,
+    TerrainCoverage const&                 coverage,
+    format::PlaybackSnapshotContext const* context,
+    ports::IReplayBackend&                 backend
 ) {
     auto const& codec = ports::packetCodec();
     if (pkt.packetId == protocol::PacketIds::FullChunkData) {
         auto const header = codec.parseLevelChunkHeader(pkt.payload);
-        return header && coverage.contains({header->dimension, header->chunkX, header->chunkZ});
+        if (!header || !coverage.levelChunks.contains({header->dimension, header->chunkX, header->chunkZ}))
+            return false;
+        // Request-mode LevelChunk carries the column metadata; inline terrain needs every Y covered.
+        if (header->requestMode) return true;
+        if (!context || context->dimensionId != header->dimension
+            || !isValidRecordedHeightRange(context->dimensionMinHeight, context->dimensionMaxHeight))
+            return false;
+        for (int32_t y = context->dimensionMinHeight / 16; y < context->dimensionMaxHeight / 16; ++y) {
+            if (!coverage.subChunks.contains({header->dimension, header->chunkX, y, header->chunkZ})) return false;
+        }
+        return true;
     }
 
+    if (coverage.subChunks.empty()) return false;
     ports::DecodedSubChunkPacket decoded;
     if (!codec.parseSubChunkPacket(pkt.payload, decoded) || decoded.entries.empty()) return false;
-    auto const removed = std::erase_if(decoded.entries, [&](auto const& entry) {
-        auto const& c  = entry.coord;
-        auto const  it = coverage.find({c.dimension, c.x, c.z});
-        return it != coverage.end() && it->second;
-    });
+    auto const removed =
+        std::erase_if(decoded.entries, [&](auto const& entry) { return coverage.subChunks.contains(entry.coord); });
     if (decoded.entries.empty()) return true;
     // The encoder cannot preserve cache references. Keep the original if splitting would lose data.
     if (!removed || decoded.cacheEnabled) return false;
@@ -130,11 +141,7 @@ toBackendModEvent(RoutedModRecord routed, int64_t tick, bool isBaseline, bool ca
     };
 }
 
-void dispatchPersistentUpdates(
-    auto const&            batch,
-    ports::IReplayBackend& backend,
-    bool                   allowCrossVersionEdits
-) {
+void dispatchPersistentUpdates(auto const& batch, ports::IReplayBackend& backend, bool allowCrossVersionEdits) {
     // Falling back to native terrain does not disable cross-version block and item edits.
     if (!allowCrossVersionEdits) {
         return;
@@ -155,6 +162,22 @@ void dispatchPersistentUpdates(
 
 } // namespace
 
+void acknowledgePersistentColumn(ports::IReplayBackend& backend, format::PersistentChunkColumn const& column) {
+    auto* receipt = TerrainReceipt::active;
+    if (!receipt || &receipt->backend != &backend) return;
+    auto& coverage = receipt->coverage;
+    coverage.levelChunks.emplace(column.dimensionId, column.chunkX, column.chunkZ);
+    for (auto const& sub : column.subChunks) {
+        auto const x = int64_t{column.chunkX} + sub.offsetX;
+        auto const y = int64_t{column.minimumSubChunkY} + sub.offsetY;
+        auto const z = int64_t{column.chunkZ} + sub.offsetZ;
+        if (!std::in_range<int32_t>(x) || !std::in_range<int32_t>(y) || !std::in_range<int32_t>(z)) continue;
+        coverage.subChunks.insert(
+            {column.dimensionId, static_cast<int32_t>(x), static_cast<int32_t>(y), static_cast<int32_t>(z)}
+        );
+    }
+}
+
 void acknowledgePersistentColumn(
     ports::IReplayBackend& backend,
     int32_t                dimension,
@@ -163,9 +186,16 @@ void acknowledgePersistentColumn(
     bool                   suppliedSubChunks
 ) {
     auto* receipt = TerrainReceipt::active;
-    if (receipt && &receipt->backend == &backend) {
-        receipt->coverage[{dimension, x, z}] |= suppliedSubChunks;
+    if (!receipt || &receipt->backend != &backend) return;
+    if (!suppliedSubChunks) {
+        receipt->coverage.levelChunks.emplace(dimension, x, z);
+        return;
     }
+    // Older backends acknowledge the current payload without passing its offsets.
+    auto column = format::decodePersistentChunkColumn(receipt->payload);
+    if (!column || column->chunkX != x || column->chunkZ != z) return;
+    column->dimensionId = dimension;
+    acknowledgePersistentColumn(backend, *column);
 }
 
 void ReplayArchiveDispatch::supplyTerrain(std::span<std::string const> chunks, ports::IReplayBackend& backend) {
@@ -173,7 +203,10 @@ void ReplayArchiveDispatch::supplyTerrain(std::span<std::string const> chunks, p
         || !backend.capabilities().supportsPersistentChunks)
         return;
     TerrainReceipt receipt{backend, mTerrainCoverage.emplace()};
-    for (auto const& payload : chunks) backend.applyPersistentChunk(payload);
+    for (auto const& payload : chunks) {
+        receipt.payload = payload;
+        backend.applyPersistentChunk(payload);
+    }
 }
 
 bool ReplayArchiveDispatch::open(
@@ -595,6 +628,7 @@ bool ReplayArchiveDispatch::seekToTick(
 
     mSeekMoveCoalescer.clear();
     clearInFlightTick();
+    mTerrainCoverage.reset();
     // PC beginSeek drops the interpolator before either an in-place catch-up or a snapshot reload, so a sample
     // taken during the seek cannot blend toward the pose the playhead just left.
     clearRecordedPoses();
@@ -652,6 +686,7 @@ bool ReplayArchiveDispatch::readersExhausted() const noexcept { return isOpen() 
 
 bool ReplayArchiveDispatch::dispatchSnapshot(int chunkIndex, ports::IReplayBackend& backend, std::string* error) {
     clearInFlightTick();
+    mTerrainCoverage.reset();
     clearDeferredSnapshot();
 
     format::ReplaySnapshotBatch snap;
@@ -866,9 +901,14 @@ void ReplayArchiveDispatch::dispatchTickBatch(
 }
 
 void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt, ports::IReplayBackend& backend) {
-    if (mTerrainCoverage && !mTerrainCoverage->empty() && isNativeChunkPacket(pkt)
-        && dispatchCoveredTerrain(pkt, *mTerrainCoverage, backend)) {
-        return;
+    if (mTerrainCoverage && !mTerrainCoverage->levelChunks.empty() && isNativeChunkPacket(pkt)) {
+        auto const& contexts = mReader.snapshotContexts();
+        auto const* context  = mCurrentChunkIndex < contexts.size() ? &contexts[mCurrentChunkIndex] : nullptr;
+        if (dispatchCoveredTerrain(pkt, *mTerrainCoverage, context, backend)) return;
+    }
+    if (mTerrainCoverage && !pkt.isConfiguration && pkt.packetId == protocol::PacketIds::ChangeDimension) {
+        // The streamer resets its dimension-scoped queues. Keep the batch marked as already supplied.
+        mTerrainCoverage.emplace();
     }
 
     observeReplayRosterPacket(mRoster, mPlayerUuidChoices, pkt.packetId, pkt.payload, pkt.isLocalPlayer);

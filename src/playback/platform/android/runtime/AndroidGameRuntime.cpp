@@ -1617,7 +1617,7 @@ bool AndroidGameRuntime::initialize() {
         return !mStopping.load() && mAnchors.mcpeFound && mUpdateHooked.load(std::memory_order_acquire);
     }
 
-    mStopping.store(false, std::memory_order_release);
+    mStopping.store(true, std::memory_order_release);
     {
         std::lock_guard throttleLock(mExportThrottleMutex);
         mExportThrottleClosing = false;
@@ -1930,6 +1930,9 @@ bool AndroidGameRuntime::initialize() {
 #endif
 
     bool const updateHookedResult = mUpdateHooked.load(std::memory_order_acquire);
+    // Outstanding proxy packets acquire this flag without taking mLifecycleMutex.
+    // Publish anchors and hook state together, before the preview and HUD helpers check it.
+    mStopping.store(false, std::memory_order_release);
     lock.unlock();
     // Preview support is queried before the first enable request. Install dormant hooks now.
     if (updateHookedResult && hasScreenPreviewHooks()) {
@@ -2897,7 +2900,7 @@ void AndroidGameRuntime::deleteWorldAsync(
     DeleteCompletion fallback{std::move(onDone)};
     auto             completion = std::make_shared<DeleteCompletion>();
     completion->callback        = std::exchange(fallback.callback, {});
-    auto removeDirSafe = [](std::string const& id, std::filesystem::path const& root) -> bool {
+    auto removeDirSafe          = [](std::string const& id, std::filesystem::path const& root) -> bool {
         if (id.empty() || id == "." || id == ".." || id.find('/') != std::string::npos
             || id.find('\\') != std::string::npos || root.empty()) {
             return false;
@@ -8020,7 +8023,7 @@ bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& r
         return false;
     }
 
-    std::string const worldPath = core::util::pathToUtf8(mounted->mountDir);
+    std::string const worldPath   = core::util::pathToUtf8(mounted->mountDir);
     bool              sourceAdded = false;
     bool const        added       = runOnGameThreadSync([this, &sourceAdded, &expected, worldPath]() {
         sourceAdded = addWorldResourcePacksOnGameThread(worldPath); // Includes the native refresh.

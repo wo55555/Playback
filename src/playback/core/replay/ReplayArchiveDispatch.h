@@ -15,26 +15,32 @@
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/IReplayBackend.h"
 #include "playback/ports/IReplaySession.h"
+#include "playback/ports/PacketModels.h"
 #include "playback/ports/ZipArchive.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
-#include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace playback::core::replay {
 
-using TerrainCoverage = std::map<std::tuple<int32_t, int32_t, int32_t>, bool>;
+struct TerrainCoverage {
+    std::set<std::tuple<int32_t, int32_t, int32_t>>                    levelChunks;
+    std::unordered_set<ports::SubChunkCoord, ports::SubChunkCoordHash> subChunks;
+};
 
 // applyPersistentChunk is a synchronous void port. Acknowledge only packets accepted by the streamer.
+void acknowledgePersistentColumn(ports::IReplayBackend& backend, format::PersistentChunkColumn const& column);
 void acknowledgePersistentColumn(
     ports::IReplayBackend& backend,
     int32_t                dimension,
@@ -212,28 +218,28 @@ private:
     format::PlaybackArchiveReader     mReader;
     format::ReplayCompatibilityReport mCompatibilityReport{};
     bool                              mUsingPersistentChunks{false};
-    // (dimension, x, z) -> also supplied SubChunk data. Retained across an interrupted tick only.
-    std::optional<TerrainCoverage>    mTerrainCoverage;
-    ReplayChunkSchedule               mSchedule;
-    ReplayConfigPacketFilter          mConfigFilter;
-    ReplayModDataRouter               mModRouter;
-    ReplayMemorySoundCache            mSoundCache;
-    DeferredSeekMoveCoalescer         mSeekMoveCoalescer;
-    ReplayEntityRoster                mRoster;
-    std::size_t                       mCurrentChunkIndex{0};
-    bool                              mChunkLoaded{false};
-    int                               mCurrentTick{0};
-    int                               mAppliedTick{0};
-    bool                              mHasDeferredSnapshot{false};
-    int                               mDeferredSnapshotChunk{0};
-    format::ReplaySnapshotBatch       mDeferredSnapshot{};
-    bool                              mWaitingForBoundary{false};
-    bool                              mHasInFlightTick{false};
-    format::ReplayTickBatch           mInFlightBatch{};
-    std::size_t                       mInFlightNextPacketIndex{0};
-    int                               mInFlightPostTick{0};
-    bool                              mHasLatestPose{false};
-    keyframe::CameraRenderState       mLatestPose{};
+    // Batch-local receipts survive interruption until the same tick resumes.
+    std::optional<TerrainCoverage> mTerrainCoverage;
+    ReplayChunkSchedule            mSchedule;
+    ReplayConfigPacketFilter       mConfigFilter;
+    ReplayModDataRouter            mModRouter;
+    ReplayMemorySoundCache         mSoundCache;
+    DeferredSeekMoveCoalescer      mSeekMoveCoalescer;
+    ReplayEntityRoster             mRoster;
+    std::size_t                    mCurrentChunkIndex{0};
+    bool                           mChunkLoaded{false};
+    int                            mCurrentTick{0};
+    int                            mAppliedTick{0};
+    bool                           mHasDeferredSnapshot{false};
+    int                            mDeferredSnapshotChunk{0};
+    format::ReplaySnapshotBatch    mDeferredSnapshot{};
+    bool                           mWaitingForBoundary{false};
+    bool                           mHasInFlightTick{false};
+    format::ReplayTickBatch        mInFlightBatch{};
+    std::size_t                    mInFlightNextPacketIndex{0};
+    int                            mInFlightPostTick{0};
+    bool                           mHasLatestPose{false};
+    keyframe::CameraRenderState    mLatestPose{};
     // Owned pose history for the recorded player and every other moved entity. PC keeps this in a process
     // singleton; core owns one per dispatch so two replays cannot share a camera.
     BufferedPoseHistory                            mPoseHistory;

@@ -15,6 +15,11 @@ public:
     explicit WindowsPlatformHost(Playback& owner) noexcept;
     ~WindowsPlatformHost() override;
 
+    WindowsPlatformHost(WindowsPlatformHost const&)            = delete;
+    WindowsPlatformHost& operator=(WindowsPlatformHost const&) = delete;
+    WindowsPlatformHost(WindowsPlatformHost&&)                 = delete;
+    WindowsPlatformHost& operator=(WindowsPlatformHost&&)      = delete;
+
     // Called by the mod lifecycle thread, outside the loader lock and picker callbacks.
     void startup();
     void shutdown();
@@ -43,8 +48,11 @@ public:
 private:
     struct PickerGuard;
 
+    void registerFilesystemHooks() noexcept;
+
     Playback&                    mOwner;
     std::shared_ptr<PickerGuard> mPickerGuard;
+    bool                         mRegisteredHooks{false};
 };
 
 } // namespace playback::platform::windows

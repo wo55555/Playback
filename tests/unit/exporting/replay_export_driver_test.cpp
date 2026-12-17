@@ -134,6 +134,12 @@ public:
     }
     [[nodiscard]] bool requestFinish() override {
         ++finishCalls;
+        if (!sequence && std::filesystem::exists(outputPath)) {
+            // Finish was accepted, but publication lost the race to another file.
+            status_.state = FrameWriterState::Faulted;
+            status_.error = ExportError::OutputExists;
+            return true;
+        }
         if (output != Output::Missing) {
             auto const write = [this](std::filesystem::path const& path) {
                 std::ofstream file(path, std::ios::binary);
@@ -230,41 +236,41 @@ bool writeTestWav(std::filesystem::path const& path, CompiledExportPlan const& p
 }
 
 struct PlatformLog {
-    std::vector<std::string> events;
-    bool                     hookResult{true};
-    bool                     clockReady{true};
+    std::vector<std::string>                 events;
+    bool                                     hookResult{true};
+    bool                                     clockReady{true};
     bool                                     clockAvailable{true};
     int                                      throttleCalls{};
-    bool                     writerOpenResult{true};
-    std::vector<bool>     clockHooks;
-    std::vector<bool>     ecoMode;
-    int                   exportBegins{};
-    int                   exportEnds{};
-    int                   finalizeSidecars{};
-    int                   muxCalls{};
-    int                   mixCalls{};
-    bool                  muxResult{true};
-    bool                  mixResult{true};
+    bool                                     writerOpenResult{true};
+    std::vector<bool>                        clockHooks;
+    std::vector<bool>                        ecoMode;
+    int                                      exportBegins{};
+    int                                      exportEnds{};
+    int                                      finalizeSidecars{};
+    int                                      muxCalls{};
+    int                                      mixCalls{};
+    bool                                     muxResult{true};
+    bool                                     mixResult{true};
     WavMismatch                              captureMismatch{};
     WavMismatch                              mixMismatch{};
-    bool                      gameAudioAvailable{true};
-    std::string               beginError;
+    bool                                     gameAudioAvailable{true};
+    std::string                              beginError;
     AudioExportCaptureOutcome                outcome{};
     std::optional<AudioExportCaptureOutcome> receiptOverride;
     std::vector<ExportState>                 audioStates;
-    int                       outcomeCalls{};
-    std::filesystem::path     mixedGameAudio;
+    int                                      outcomeCalls{};
+    std::filesystem::path                    mixedGameAudio;
     std::filesystem::path                    muxVideo;
     std::filesystem::path                    publicPathAtMux;
     bool                                     publishedBeforeMux{};
-    bool                  clockInstalled{false};
-    int                   throughputRecords{};
-    uint64_t              lastWorkPixels{};
-    double                lastWallSeconds{};
-    int                   sizeRecords{};
-    std::string           lastSizeKey;
-    uint64_t              lastActualVideoBytes{};
-    uint64_t              lastEstimatedMidpointBytes{};
+    bool                                     clockInstalled{false};
+    int                                      throughputRecords{};
+    uint64_t                                 lastWorkPixels{};
+    double                                   lastWallSeconds{};
+    int                                      sizeRecords{};
+    std::string                              lastSizeKey;
+    uint64_t                                 lastActualVideoBytes{};
+    uint64_t                                 lastEstimatedMidpointBytes{};
 };
 
 struct DriverHarness {
@@ -307,9 +313,9 @@ struct DriverHarness {
     [[nodiscard]] ExportCoordinatorPorts makeCoordinatorPorts() {
         ExportCoordinatorPorts ports;
         ports.makeWriter = [this](ExportFormat) -> std::unique_ptr<IFrameWriter> {
-            auto created = std::make_unique<RecordingWriter>();
+            auto created        = std::make_unique<RecordingWriter>();
             created->openResult = platform.writerOpenResult;
-            writer       = created.get();
+            writer              = created.get();
             return created;
         };
         ports.isFormatAvailable = [](ExportFormat) { return true; };
@@ -350,8 +356,8 @@ struct DriverHarness {
             platform.audioStates.push_back(coordinator.status().state);
             ++platform.finalizeSidecars;
         };
-        port.sidecarPath     = [this] { return platform.outcome.sidecarPath; };
-        port.captureOutcome  = [this] {
+        port.sidecarPath    = [this] { return platform.outcome.sidecarPath; };
+        port.captureOutcome = [this] {
             platform.audioStates.push_back(coordinator.status().state);
             ++platform.outcomeCalls;
             return platform.receiptOverride.value_or(platform.outcome);
@@ -772,8 +778,8 @@ TEST(ReplayExportDriverTest, MissingGameAudioPortsRejectCaptureBeforeBegin) {
 }
 
 TEST(ReplayExportDriverTest, InvalidGameAudioFailsBeforeExternalMixCanConcealIt) {
-    DriverTempDir dir;
-    auto const    unrelated = dir.path() / "unrelated.wav";
+    DriverTempDir                   dir;
+    auto const                      unrelated  = dir.path() / "unrelated.wav";
     AudioExportCaptureOutcome const outcomes[] = {
         {true,  unrelated,                      {}                        },
         {false, {},                             "capture interrupted"     },
@@ -785,11 +791,11 @@ TEST(ReplayExportDriverTest, InvalidGameAudioFailsBeforeExternalMixCanConcealIt)
         for (bool external : {false, true}) {
             DriverHarness harness;
             harness.attachRenderer();
-            harness.session.paused   = false;
+            harness.session.paused           = false;
             harness.platform.receiptOverride = outcome;
             auto settings                    = harness.makeSettings();
-            settings.audio           = true;
-            settings.externalAudio   = external;
+            settings.audio                   = true;
+            settings.externalAudio           = external;
             ASSERT_TRUE(harness.driver->start(settings, makeProjectWithExternalAudio()));
             if (outcome.sidecarPath == unrelated) {
                 ASSERT_TRUE(
@@ -823,9 +829,9 @@ TEST(ReplayExportDriverTest, InvalidGameAudioFailsBeforeExternalMixCanConcealIt)
 TEST(ReplayExportDriverTest, MatchingReceiptWithoutReadableWavFaultsBeforeMix) {
     DriverHarness harness;
     harness.attachRenderer();
-    auto settings            = harness.makeSettings();
-    settings.audio           = true;
-    settings.externalAudio   = true;
+    auto settings          = harness.makeSettings();
+    settings.audio         = true;
+    settings.externalAudio = true;
     ASSERT_TRUE(harness.driver->start(settings, makeProjectWithExternalAudio()));
     std::ofstream(harness.platform.outcome.sidecarPath, std::ios::binary) << "not a WAV";
     pumpUntil(harness, ExportState::Faulted);
@@ -842,10 +848,10 @@ TEST(ReplayExportDriverTest, CapturedAndMixedWavMustMatchRateChannelsAndSampleFr
             harness.attachRenderer();
             if (mixed) harness.platform.mixMismatch = mismatch;
             else harness.platform.captureMismatch = mismatch;
-            auto settings            = harness.makeSettings();
-            settings.audio           = true;
-            settings.audioStereo     = mixed;
-            settings.externalAudio   = true;
+            auto settings          = harness.makeSettings();
+            settings.audio         = true;
+            settings.audioStereo   = mixed;
+            settings.externalAudio = true;
             ASSERT_TRUE(harness.driver->start(settings, makeProjectWithExternalAudio()));
             pumpUntil(harness, ExportState::Faulted);
             auto const status = harness.coordinator.status();
@@ -892,6 +898,64 @@ TEST(ReplayExportDriverTest, MissingOrEmptyWriterOutputFailsBeforeMux) {
         EXPECT_FALSE(std::filesystem::exists(harness.coordinator.status().outputPath));
         EXPECT_FALSE(std::filesystem::exists(stage));
     }
+}
+
+TEST(ReplayExportDriverTest, WriterPublicationCollisionPreservesForeignStagedVideo) {
+    SoftwareH264Probe const probe;
+    DriverHarness           harness;
+    harness.attachRenderer();
+    auto settings       = harness.makeSettings();
+    settings.container  = ExportContainer::Mp4;
+    settings.videoCodec = ExportVideoCodec::H264;
+    settings.audio      = true;
+    ASSERT_TRUE(harness.driver->start(settings, makeProject()));
+    ASSERT_NE(harness.writer, nullptr);
+    auto const staged = harness.writer->outputPath;
+    ASSERT_EQ(staged.filename(), std::filesystem::path("video.mp4"));
+    ASSERT_EQ(staged.parent_path().parent_path(), settings.outputDirectory);
+    std::ofstream(staged, std::ios::binary) << "foreign";
+    ASSERT_EQ(std::filesystem::file_size(staged), 7u);
+
+    pumpUntil(harness, ExportState::Faulted);
+    EXPECT_FALSE(harness.driver->isActive());
+    EXPECT_EQ(harness.writer->finishCalls, 1);
+    EXPECT_EQ(harness.coordinator.status().state, ExportState::Faulted);
+    EXPECT_EQ(harness.coordinator.status().error, ExportError::OutputExists);
+    EXPECT_EQ(harness.platform.muxCalls, 0);
+    EXPECT_FALSE(std::filesystem::exists(harness.coordinator.status().outputPath));
+    harness.driver->reset();
+    std::ifstream file(staged, std::ios::binary);
+    std::string   contents;
+    std::getline(file, contents, '\0');
+    EXPECT_EQ(contents, "foreign");
+}
+
+TEST(ReplayExportDriverTest, CancelFinishesWithForeignVideoPartStillInStage) {
+    SoftwareH264Probe const probe;
+    DriverHarness           harness;
+    harness.attachRenderer();
+    auto settings       = harness.makeSettings();
+    settings.container  = ExportContainer::Mp4;
+    settings.videoCodec = ExportVideoCodec::H264;
+    settings.audio      = true;
+    ASSERT_TRUE(harness.driver->start(settings, makeProject()));
+    ASSERT_NE(harness.writer, nullptr);
+    auto const stage = harness.writer->outputPath.parent_path();
+    ASSERT_EQ(stage.parent_path(), settings.outputDirectory);
+    auto const part = stage / "video.part.foreign.mp4";
+    std::ofstream(part, std::ios::binary) << "unrelated";
+    ASSERT_EQ(std::filesystem::file_size(part), 9u);
+
+    harness.driver->cancel();
+    pumpUntil(harness, ExportState::Cancelled, 4);
+    EXPECT_FALSE(harness.driver->isActive());
+    EXPECT_FALSE(isExportActivityActive());
+    EXPECT_EQ(harness.coordinator.status().state, ExportState::Cancelled);
+    EXPECT_FALSE(std::filesystem::exists(harness.coordinator.status().outputPath));
+    std::ifstream file(part, std::ios::binary);
+    std::string   contents;
+    std::getline(file, contents, '\0');
+    EXPECT_EQ(contents, "unrelated");
 }
 
 TEST(ReplayExportDriverTest, AudioPublicationPreservesFileCreatedDuringExport) {

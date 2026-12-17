@@ -1,5 +1,6 @@
 #include "ReplayLibrary.h"
 
+#include "playback/core/format/PlaybackArchiveLimits.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/util/PathUtf8.h"
@@ -26,7 +27,6 @@ using namespace playback::i18n::literals;
 
 namespace {
 
-constexpr std::size_t MaxReplayMetadataBytes  = 1024 * 1024;
 constexpr std::size_t MaxReplayThumbnailBytes = 16 * 1024 * 1024;
 
 std::string lowerCopy(std::string_view value) {
@@ -64,7 +64,8 @@ ReplaySummary readReplaySummary(std::filesystem::directory_entry const& entry) {
     }
 
     std::string readError;
-    auto metadata = ports::zipArchive().readEntry(summary.path, "metadata.json", MaxReplayMetadataBytes, &readError);
+    auto        metadata =
+        ports::zipArchive().readEntry(summary.path, "metadata.json", core::format::kMaxArchiveMetaBytes, &readError);
     if (!metadata.has_value()) {
         if (!readError.empty()) {
             ports::logWarn("Unable to read metadata.json from {}: {}", core::util::pathToUtf8(summary.path), readError);
@@ -96,6 +97,14 @@ ReplaySummary readReplaySummary(std::filesystem::directory_entry const& entry) {
     }
 
     return summary;
+}
+
+std::optional<ReplaySummary> findExactReplay(std::filesystem::path const& path) {
+    if (!hasReplayExtension(path)) return std::nullopt;
+    std::error_code                        ec;
+    std::filesystem::directory_entry const entry(path, ec);
+    if (ec || !entry.is_regular_file(ec)) return std::nullopt;
+    return readReplaySummary(entry);
 }
 
 int compareText(std::string const& left, std::string const& right) {
@@ -168,12 +177,12 @@ bool planRename(
 
     std::error_code ec;
     auto const      source = fs::symlink_status(from, ec);
-    if (ec && source.type() != fs::file_type::not_found) {
+    if (ec && ec != std::errc::no_such_file_or_directory) {
         error = "playback.replayBrowser.error.renameFile"_tr(ec.message());
         return false;
     }
     auto const target = fs::symlink_status(to, ec);
-    if (ec && target.type() != fs::file_type::not_found) {
+    if (ec && ec != std::errc::no_such_file_or_directory) {
         error = "playback.replayBrowser.error.renameFile"_tr(ec.message());
         return false;
     }
@@ -323,28 +332,26 @@ ReplayLibrary::filterReplays(std::vector<ReplaySummary> const& replays, std::str
 }
 
 std::optional<ReplaySummary> ReplayLibrary::findReplay(std::string_view replayIdOrPath) {
-    auto requestedPath = core::util::utf8ToPath(replayIdOrPath);
-
-    std::error_code ec;
-    if (std::filesystem::exists(requestedPath, ec) && std::filesystem::is_regular_file(requestedPath, ec)
-        && hasReplayExtension(requestedPath)) {
-        return readReplaySummary(std::filesystem::directory_entry(requestedPath));
+    if (replayIdOrPath.empty() || replayIdOrPath.find('\0') != std::string_view::npos) return std::nullopt;
+    auto const requestedPath = core::util::utf8ToPath(replayIdOrPath);
+    if (requestedPath.is_absolute() || requestedPath.has_root_name()
+        || replayIdOrPath.find_first_of("/\\") != std::string_view::npos) {
+        return findExactReplay(requestedPath);
+    }
+    auto const replayDir = utils::PathUtils::getReplaysDir();
+    if (hasReplayExtension(requestedPath)) {
+        return findExactReplay(replayDir / requestedPath);
     }
 
-    auto replays = loadReplays();
+    auto replays = loadReplays(replayDir);
     auto query   = lowerCopy(replayIdOrPath);
     for (auto const& replay : replays) {
-        if (lowerCopy(replay.replayId) == query || lowerCopy(core::util::pathToUtf8(replay.path.stem())) == query) {
-            return replay;
-        }
+        if (lowerCopy(core::util::pathToUtf8(replay.path.stem())) == query) return replay;
     }
 
-    auto replayDir = utils::PathUtils::getReplaysDir();
     for (auto const* ext : {".playback", ".zip"}) {
         auto candidate = replayDir / core::util::utf8ToPath(std::string(replayIdOrPath) + ext);
-        if (std::filesystem::exists(candidate, ec) && std::filesystem::is_regular_file(candidate, ec)) {
-            return readReplaySummary(std::filesystem::directory_entry(candidate));
-        }
+        if (auto replay = findExactReplay(candidate)) return replay;
     }
 
     return std::nullopt;
@@ -381,7 +388,7 @@ bool ReplayLibrary::importReplay(std::filesystem::path const& source, std::strin
         error = ec.message();
         return false;
     }
-    auto imported = findReplay(core::util::pathToUtf8(destination));
+    auto imported = findExactReplay(destination);
     if (!imported || !imported->canOpen) {
         std::filesystem::remove(destination, ec);
         error = "playback.replayBrowser.error.invalidArchive"_tr();
@@ -393,7 +400,8 @@ bool ReplayLibrary::importReplay(std::filesystem::path const& source, std::strin
 bool ReplayLibrary::deleteReplay(ReplaySummary const& replay, std::string& error) {
     error.clear();
     std::error_code ec;
-    if (!std::filesystem::remove(replay.path, ec)) {
+    if (!hasReplayExtension(replay.path) || !std::filesystem::is_regular_file(replay.path, ec)
+        || !std::filesystem::remove(replay.path, ec)) {
         error = ec ? ec.message() : "playback.replayBrowser.error.fileNotFound"_tr();
         return false;
     }
@@ -413,7 +421,7 @@ bool ReplayLibrary::renameReplay(ReplaySummary const& replay, std::string_view n
 
     std::string readError;
     auto const  metadata =
-        ports::zipArchive().readEntry(replay.path, "metadata.json", MaxReplayMetadataBytes, &readError);
+        ports::zipArchive().readEntry(replay.path, "metadata.json", core::format::kMaxArchiveMetaBytes, &readError);
     if (!metadata.has_value()) {
         if (!readError.empty()) {
             ports::logWarn("Unable to read metadata.json from {}: {}", core::util::pathToUtf8(replay.path), readError);
@@ -437,12 +445,18 @@ bool ReplayLibrary::renameReplay(ReplaySummary const& replay, std::string_view n
     if (newPath != replay.path) {
         using state::editing::ProjectStore;
         if (!planRename(steps, replay.path, newPath, false, error)) return false;
-        auto const project = ProjectStore::defaultProjectPath(core::util::pathToUtf8(replay.path));
-        auto const target  = ProjectStore::defaultProjectPath(core::util::pathToUtf8(newPath));
-        auto const backup  = ProjectStore::backupPathFor(project);
-        if (!planRename(steps, project, target, true, error)
-            || !planRename(steps, backup, ProjectStore::backupPathFor(target), true, error)) {
-            return false;
+        for (auto const& [from, to] : ProjectStore::plannedRenameProjectMoves(replay.path, newPath)) {
+            if (!planRename(steps, from, to, true, error)) return false;
+            auto const parent = to.parent_path();
+            if (!parent.empty() && from.parent_path() != parent) {
+                std::error_code ec;
+                std::filesystem::create_directories(parent, ec);
+                if (ec || !std::filesystem::is_directory(std::filesystem::symlink_status(parent, ec))) {
+                    if (!ec) ec = std::make_error_code(std::errc::not_a_directory);
+                    error = "playback.replayBrowser.error.renameFile"_tr(ec.message());
+                    return false;
+                }
+            }
         }
     }
 
@@ -452,7 +466,7 @@ bool ReplayLibrary::renameReplay(ReplaySummary const& replay, std::string_view n
         while (moved > 0) {
             auto const&     step = steps[--moved];
             std::error_code ec;
-            if (!ports::publishFileNoReplace(step.to, step.from, ec)) {
+            if (!ports::moveFileNoReplace(step.to, step.from, ec)) {
                 ports::logError("Cannot restore {}: {}", core::util::pathToUtf8(step.from), ec.message());
                 // A failed case-only rollback did not claim its intermediate name.
                 if (moved > 0 && steps[moved - 1].to == step.from) --moved;
@@ -461,7 +475,7 @@ bool ReplayLibrary::renameReplay(ReplaySummary const& replay, std::string_view n
     };
     for (auto const& step : steps) {
         std::error_code ec;
-        if (!ports::publishFileNoReplace(step.from, step.to, ec)) {
+        if (!ports::moveFileNoReplace(step.from, step.to, ec)) {
             rollback();
             error = ec == std::errc::file_exists ? "playback.replayBrowser.renameDuplicateError"_tr()
                                                  : "playback.replayBrowser.error.renameFile"_tr(ec.message());
@@ -469,12 +483,19 @@ bool ReplayLibrary::renameReplay(ReplaySummary const& replay, std::string_view n
         }
         ++moved;
     }
-    if (updatedJson != *metadata && !ports::zipArchive().replaceEntry(newPath, "metadata.json", updatedJson, error)) {
+    if (updatedJson == *metadata) return true;
+    try {
+        if (ports::zipArchive().replaceEntry(newPath, "metadata.json", updatedJson, error)) return true;
+    } catch (std::exception const& e) {
         rollback();
+        error = "playback.replayBrowser.error.renameFile"_tr(e.what());
         return false;
+    } catch (...) {
+        rollback();
+        throw;
     }
-
-    return true;
+    rollback();
+    return false;
 }
 
 } // namespace playback::io

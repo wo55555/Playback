@@ -46,6 +46,7 @@ private:
     bool               saveProject(std::filesystem::path const& path);
     bool               retryPendingProject(std::filesystem::path const& path);
     void               discardPendingProject(std::string_view replayPath);
+    [[nodiscard]] bool hasUnsavedProjectFor(std::filesystem::path const& replayPath) const;
     void               autosaveIfDue();
     bool               flushProjectOnClose();
     void               clearExportBatch();
@@ -100,9 +101,9 @@ private:
     bool                                  mEditorVisibleLogged{};
     bool                                  mEditorReadyLatched{};
     // Survives a frame where the followed entity is not in the live list.
-    std::string                           mCachedSubjectChoice;
-    std::string                           mCachedSubjectLabel;
-    bool                                  mResumePlaybackAfterSeek{};
+    std::string mCachedSubjectChoice;
+    std::string mCachedSubjectLabel;
+    bool        mResumePlaybackAfterSeek{};
 
     std::deque<QueuedExportJob> mPendingExportBatch;
     std::uint32_t               mExportBatchIndex{0};

@@ -124,14 +124,23 @@ std::FILE* openExclusiveBinaryFileImpl(std::filesystem::path const& path, std::e
     return file;
 }
 
-std::atomic<std::size_t> gActiveAndroidHosts{0};
+std::size_t gActiveAndroidHosts{0};
+
+std::mutex& filesystemHookMutex() {
+    static auto& hookMutex = *new std::mutex();
+    return hookMutex;
+}
 
 void registerFilesystemHooks() noexcept {
+    std::lock_guard lock(filesystemHookMutex());
+    ++gActiveAndroidHosts;
     ports::setRenameNoReplaceHook(&renameNoReplaceImpl);
     ports::setOpenExclusiveFileHook(&openExclusiveBinaryFileImpl);
 }
 
 void unregisterFilesystemHooks() noexcept {
+    std::lock_guard lock(filesystemHookMutex());
+    if (--gActiveAndroidHosts != 0) return;
     ports::setRenameNoReplaceHook(nullptr);
     ports::setOpenExclusiveFileHook(nullptr);
 }
@@ -151,16 +160,13 @@ AndroidPlatformHost::AndroidPlatformHost(std::filesystem::path modDir, pl::log::
         (void)saveConfig();
     }
 #if defined(__ANDROID__) || defined(__unix__)
-    gActiveAndroidHosts.fetch_add(1, std::memory_order_acq_rel);
     registerFilesystemHooks();
 #endif
 }
 
 AndroidPlatformHost::~AndroidPlatformHost() {
 #if defined(__ANDROID__) || defined(__unix__)
-    if (gActiveAndroidHosts.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        unregisterFilesystemHooks();
-    }
+    unregisterFilesystemHooks();
 #endif
 }
 

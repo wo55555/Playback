@@ -273,16 +273,19 @@ std::FILE* openExclusiveBinaryFileImpl(std::filesystem::path const& path, std::e
     return file;
 }
 
-std::atomic<std::size_t> gActiveWindowsHosts{0};
+std::size_t gActiveWindowsHosts{0};
 
-void registerFilesystemHooks() noexcept {
-    ports::setRenameNoReplaceHook(&renameNoReplaceImpl);
-    ports::setOpenExclusiveFileHook(&openExclusiveBinaryFileImpl);
+std::mutex& filesystemHookMutex() {
+    static auto& hookMutex = *new std::mutex();
+    return hookMutex;
 }
 
-void unregisterFilesystemHooks() noexcept {
-    ports::setRenameNoReplaceHook(nullptr);
-    ports::setOpenExclusiveFileHook(nullptr);
+bool isProcessShuttingDown() noexcept {
+    HMODULE const ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll == nullptr) return false;
+    using RtlDllShutdownInProgressFn = BOOLEAN(WINAPI*)();
+    auto const fn = reinterpret_cast<RtlDllShutdownInProgressFn>(GetProcAddress(ntdll, "RtlDllShutdownInProgress"));
+    return fn != nullptr && fn() != 0;
 }
 
 } // namespace
@@ -354,17 +357,34 @@ struct WindowsPlatformHost::PickerGuard {
 
 WindowsPlatformHost::WindowsPlatformHost(Playback& owner) noexcept
 : mOwner(owner),
-  mPickerGuard(std::make_shared<PickerGuard>()) {
-    gActiveWindowsHosts.fetch_add(1, std::memory_order_acq_rel);
+  mPickerGuard(new PickerGuard(), [](PickerGuard* guard) noexcept {
+      // Even the last shared_ptr must not implicitly join a worker under the loader lock.
+      if (!isProcessShuttingDown()) delete guard;
+  }) {
     registerFilesystemHooks();
 }
 
-WindowsPlatformHost::~WindowsPlatformHost() {
-    if (gActiveWindowsHosts.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        unregisterFilesystemHooks();
+void WindowsPlatformHost::registerFilesystemHooks() noexcept {
+    std::lock_guard lock(filesystemHookMutex());
+    if (!mRegisteredHooks) {
+        ++gActiveWindowsHosts;
+        mRegisteredHooks = true;
     }
-    // Abrupt process exit can skip disable(). The loader lock may be held and a dead
-    // thread may own the mutex. The worker captures its guard, never the host.
+    ports::setRenameNoReplaceHook(&renameNoReplaceImpl);
+    ports::setOpenExclusiveFileHook(&openExclusiveBinaryFileImpl);
+}
+
+WindowsPlatformHost::~WindowsPlatformHost() {
+    // Process termination may have killed a thread holding either mutex.
+    if (isProcessShuttingDown()) return;
+    {
+        std::lock_guard lock(filesystemHookMutex());
+        if (mRegisteredHooks && --gActiveWindowsHosts == 0) {
+            ports::setRenameNoReplaceHook(nullptr);
+            ports::setOpenExclusiveFileHook(nullptr);
+        }
+    }
+    // The worker captures its guard, never the host.
     auto const& guard = mPickerGuard;
     if (!guard->worker.joinable()) return;
     guard->abandoned.store(true);

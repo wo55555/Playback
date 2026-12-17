@@ -191,6 +191,20 @@ TEST(ReplayExportTimelineStateTest, ReaderBoundaryWaitsAndReadyReportsNoSeek) {
     EXPECT_FALSE(ready.keepExportSeek);
 }
 
+TEST(ReplayExportTimelineStateTest, ExhaustedReaderStillAllowsCaptureOfLastCommittedTick) {
+    ReplayExportTimelineState state;
+    ASSERT_TRUE(state.begin(3, settled()));
+    ASSERT_TRUE(state.finishInitialization(settled(3)));
+
+    auto boundary             = settled(4);
+    boundary.readersExhausted = true;
+    auto const frame          = state.prepare(4, boundary);
+    EXPECT_EQ(frame.state, TickState::Ready);
+    EXPECT_FALSE(frame.seekRequest.has_value());
+    EXPECT_EQ(state.prepare(4, boundary).state, TickState::Ready);
+    EXPECT_EQ(state.prepare(5, boundary).state, TickState::Failed);
+}
+
 TEST(ReplayExportTimelineStateTest, ExhaustedReadersFailAndShortfallRequestsSeek) {
     ReplayExportTimelineState state;
     EXPECT_TRUE(state.begin(6, settled()));

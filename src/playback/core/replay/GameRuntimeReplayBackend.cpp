@@ -338,9 +338,9 @@ bool GameRuntimeReplayBackend::reloadReplayResourcePacks(std::filesystem::path c
         capabilities().supportsResourcePacks
     );
     if (auto* launch = mNativePorts.worldLaunch) {
-        bool const mount = !replayFile.empty() && status == ServerResourcePackStatus::None;
-        bool const ok    = mount ? launch->mountReplayResourcePacks(replayFile, mNativeConfigPackets, error)
-                                 : launch->disableReplayResourcePacks(error);
+        bool const mount          = !replayFile.empty() && status == ServerResourcePackStatus::None;
+        bool const ok             = mount ? launch->mountReplayResourcePacks(replayFile, mNativeConfigPackets, error)
+                                          : launch->disableReplayResourcePacks(error);
         mServerResourcePackStatus = ok ? launch->replayResourcePackStatus() : ServerResourcePackStatus::Failed;
         return ok;
     }
@@ -910,7 +910,7 @@ void GameRuntimeReplayBackend::applyPersistentChunk(std::string_view payload) {
             return;
         }
     }
-    acknowledgePersistentColumn(*this, *dimension, col->chunkX, col->chunkZ, !packets.subChunkPayload.empty());
+    acknowledgePersistentColumn(*this, *col);
 }
 
 void GameRuntimeReplayBackend::applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch) {

@@ -56,6 +56,23 @@ void writeRawFile(std::filesystem::path const& path, std::string_view content) {
     out.flush();
 }
 
+void withUnreadableProject(std::filesystem::path const& target, auto&& check) {
+#if defined(_WIN32)
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> lock(_wfsopen(target.c_str(), L"rb", _SH_DENYRD), &std::fclose);
+    ASSERT_TRUE(lock != nullptr);
+    check();
+#else
+    auto const permissions = std::filesystem::status(target).permissions();
+    std::filesystem::permissions(target, std::filesystem::perms::none);
+    if (std::ifstream(target, std::ios::binary)) {
+        std::filesystem::permissions(target, permissions);
+        SKIP_TEST() << "Process can bypass file read permissions";
+    }
+    check();
+    std::filesystem::permissions(target, permissions);
+#endif
+}
+
 [[nodiscard]] EditorStateExt makeSampleProject() {
     EditorStateExt project;
     project.projectName            = "Cinematic_\xE6\xB5\x8B\xE8\xAF\x95";
@@ -165,31 +182,126 @@ TEST(ProjectPersistenceTest, SameStemArchivesResolveToIndependentProjects) {
     EXPECT_EQ(ProjectStore::projectPathForLoad(playback), playbackProject);
 }
 
+TEST(ProjectPersistenceTest, ZipAndPlaybackWithZipInItsStemKeepDistinctEdits) {
+    ScopedTempDir          temp("zip_project_namespace");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    auto const             zip      = core::util::pathToUtf8(temp.child("take.zip"));
+    auto const             playback = core::util::pathToUtf8(temp.child("take.zip.playback"));
+    writeRawFile(utf8ToPath(zip), "zip");
+    writeRawFile(utf8ToPath(playback), "playback");
+    auto const zipProject      = ProjectStore::defaultProjectPath(zip);
+    auto const playbackProject = ProjectStore::defaultProjectPath(playback);
+    ASSERT_EQ(zipProject, PathUtils::getProjectsDir() / "zip-projects" / "take.pbproj");
+    ASSERT_EQ(playbackProject, PathUtils::getProjectsDir() / "take.zip.pbproj");
+
+    std::string err;
+    auto        project = makeSampleProject();
+    project.projectName = "Zip edit";
+    ASSERT_TRUE(ProjectStore::save(project, zipProject, err)) << err;
+    project.projectName = "Playback edit";
+    ASSERT_TRUE(ProjectStore::save(project, playbackProject, err)) << err;
+
+    EditorStateExt loaded;
+    ASSERT_TRUE(ProjectStore::load(ProjectStore::projectPathForLoad(zip), loaded, err)) << err;
+    EXPECT_EQ(loaded.projectName, "Zip edit");
+    ASSERT_TRUE(ProjectStore::load(ProjectStore::projectPathForLoad(playback), loaded, err)) << err;
+    EXPECT_EQ(loaded.projectName, "Playback edit");
+}
+
+TEST(ProjectPersistenceTest, LegacyZipLookupRequiresNoPlaybackSibling) {
+    ScopedTempDir          temp("zip_legacy_lookup");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    auto const             zip    = core::util::pathToUtf8(temp.child("take.zip"));
+    auto const             legacy = PathUtils::getProjectsDir() / "take.pbproj";
+    writeRawFile(utf8ToPath(zip), "zip");
+    std::string    err;
+    auto const     project = makeSampleProject();
+    EditorStateExt loaded;
+    ASSERT_TRUE(ProjectStore::save(project, legacy, err)) << err;
+    EXPECT_NE(ProjectStore::defaultProjectPath(zip), legacy);
+    ASSERT_EQ(ProjectStore::projectPathForLoad(zip), legacy);
+    ASSERT_TRUE(ProjectStore::load(ProjectStore::projectPathForLoad(zip), loaded, err)) << err;
+    EXPECT_EQ(loaded.projectName, project.projectName);
+
+    for (auto const* name : {"take.playback", "take.PlAyBaCk"}) {
+        auto const sibling = temp.child(name);
+        writeRawFile(sibling, "playback");
+        EXPECT_TRUE(ProjectStore::projectPathForLoad(zip).empty());
+        EXPECT_EQ(ProjectStore::projectPathForLoad(core::util::pathToUtf8(sibling)), legacy);
+        ASSERT_TRUE(std::filesystem::remove(sibling));
+    }
+    EXPECT_EQ(ProjectStore::projectPathForLoad(zip), legacy);
+}
+
+TEST(ProjectPersistenceTest, PrimaryReadErrorDoesNotPromoteValidOldProject) {
+    ScopedTempDir          temp("project_read_error");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    auto const             target = ProjectStore::defaultProjectPath("take.playback");
+    auto const             backup = ProjectStore::backupPathFor(target);
+    std::string            err;
+    auto                   project = makeSampleProject();
+    project.projectName            = "Older";
+    ASSERT_TRUE(ProjectStore::save(project, target, err)) << err;
+    project.projectName = "Current";
+    ASSERT_TRUE(ProjectStore::save(project, target, err)) << err;
+    EditorStateExt loaded;
+    ASSERT_TRUE(ProjectStore::load(backup, loaded, err)) << err;
+    ASSERT_EQ(loaded.projectName, "Older");
+    loaded.projectName = "Unchanged";
+    withUnreadableProject(target, [&] {
+        EXPECT_FALSE(ProjectStore::load(target, loaded, err));
+        EXPECT_FALSE(err.empty());
+        EXPECT_EQ(loaded.projectName, "Unchanged");
+    });
+    ASSERT_TRUE(ProjectStore::load(target, loaded, err)) << err;
+    EXPECT_EQ(loaded.projectName, "Current");
+}
+
+TEST(ProjectPersistenceTest, RecoveryOfUnsavedEditsLeavesFailedLoadTargetAndBackupIntact) {
+    ScopedTempDir          temp("project_close_recovery");
+    FakePlatformHost       host(temp.path());
+    ScopedFakePlatformHost scopedHost(host);
+    auto const             target = ProjectStore::defaultProjectPath("take.playback");
+    auto const             backup = ProjectStore::backupPathFor(target);
+    writeRawFile(target, "{unreadable primary");
+    writeRawFile(backup, "{unreadable backup");
+    EditorStateExt loaded;
+    std::string    err;
+    ASSERT_FALSE(ProjectStore::load(target, loaded, err));
+
+    auto edits          = makeSampleProject();
+    edits.projectPath   = "take.playback";
+    auto const recovery = ProjectStore::saveRecovery(edits, err);
+    ASSERT_FALSE(recovery.empty()) << err;
+    EXPECT_TRUE(ProjectStore::load(recovery, loaded, err)) << err;
+    EXPECT_EQ(loaded.projectName, edits.projectName);
+    std::ifstream primaryBytes(target, std::ios::binary);
+    std::ifstream backupBytes(backup, std::ios::binary);
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(primaryBytes), {}), "{unreadable primary");
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(backupBytes), {}), "{unreadable backup");
+    EXPECT_TRUE(std::filesystem::remove(recovery));
+    EXPECT_TRUE(std::filesystem::remove(recovery.parent_path()));
+}
+
 TEST(ProjectPersistenceTest, SaveRefusesToReplaceUnreadableAutosaveTarget) {
     ScopedTempDir          temp("unreadable_project");
     FakePlatformHost       host(temp.path());
     ScopedFakePlatformHost scopedHost(host);
     auto const             target = ProjectStore::defaultProjectPath("take.playback");
     writeRawFile(target, "original contents");
-#ifdef _WIN32
-    std::unique_ptr<std::FILE, decltype(&std::fclose)> lock(_wfsopen(target.c_str(), L"rb", _SH_DENYRD), &std::fclose);
-    ASSERT_TRUE(lock != nullptr);
-#else
-    std::filesystem::permissions(target, std::filesystem::perms::none);
-#endif
-    auto const source = ProjectStore::projectPathForLoad("take.playback");
-    ASSERT_EQ(source, target);
-    EditorStateExt project;
-    std::string    err;
-    ASSERT_FALSE(ProjectStore::load(source, project, err));
-    EXPECT_FALSE(err.empty());
-    EXPECT_FALSE(ProjectStore::save(makeSampleProject(), target, err));
-    EXPECT_FALSE(err.empty());
-#ifdef _WIN32
-    lock.reset();
-#else
-    std::filesystem::permissions(target, std::filesystem::perms::owner_read);
-#endif
+    withUnreadableProject(target, [&] {
+        auto const source = ProjectStore::projectPathForLoad("take.playback");
+        ASSERT_EQ(source, target);
+        EditorStateExt project;
+        std::string    err;
+        ASSERT_FALSE(ProjectStore::load(source, project, err));
+        EXPECT_FALSE(err.empty());
+        EXPECT_FALSE(ProjectStore::save(makeSampleProject(), target, err));
+        EXPECT_FALSE(err.empty());
+    });
     std::ifstream original(target, std::ios::binary);
     EXPECT_EQ(std::string(std::istreambuf_iterator<char>(original), {}), "original contents");
 }

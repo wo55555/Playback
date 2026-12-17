@@ -73,6 +73,86 @@ TEST(PlatformHostContractTest, PublishFileNoReplacePreservesBothFilesOnCollision
     EXPECT_EQ(readContents(source), "incoming");
 }
 
+TEST(PlatformHostContractTest, MissingSourceNeverLeavesAnEmptyPublishedOrMovedFile) {
+    ScopedTempDir   temp("missing_source");
+    auto const      source = temp.child("missing");
+    auto const      target = temp.child("destination");
+    std::error_code ec;
+    EXPECT_FALSE(publishFileNoReplace(source, target, ec));
+    EXPECT_TRUE(ec);
+    EXPECT_FALSE(std::filesystem::exists(target));
+
+    ec.clear();
+    EXPECT_FALSE(moveFileNoReplace(source, target, ec));
+    EXPECT_TRUE(ec);
+    EXPECT_FALSE(std::filesystem::exists(target));
+}
+
+TEST(PlatformHostContractTest, MoveTriesNoReplaceRenameFirstAndPreservesCollidingTarget) {
+    ScopedTempDir temp("move_collision");
+    auto const    source = temp.child("pending");
+    auto const    target = temp.child("published");
+    std::ofstream(source, std::ios::binary) << "incoming";
+    std::ofstream(target, std::ios::binary) << "original";
+
+    static int renameCalls;
+    renameCalls = 0;
+    ScopedFilesystemHooks hooks(
+        [](std::filesystem::path const&, std::filesystem::path const&, std::error_code& error) noexcept {
+            ++renameCalls;
+            error = std::make_error_code(std::errc::file_exists);
+            return false;
+        },
+        nullptr
+    );
+    std::error_code ec;
+    EXPECT_FALSE(moveFileNoReplace(source, target, ec));
+    EXPECT_EQ(renameCalls, 1);
+    EXPECT_EQ(ec, std::errc::file_exists);
+    EXPECT_EQ(readContents(source), "incoming");
+    EXPECT_EQ(readContents(target), "original");
+}
+
+TEST(PlatformHostContractTest, CrossDeviceMoveReportsFailureWhenSourceCannotBeRemoved) {
+    ScopedTempDir temp("move_remove_failure");
+    auto const    directory = temp.child("locked");
+    auto const    source    = directory / "pending";
+    auto const    target    = temp.child("published");
+    ASSERT_TRUE(std::filesystem::create_directory(directory));
+    std::ofstream(source, std::ios::binary) << "incoming";
+    ScopedFilesystemHooks hooks(
+        [](std::filesystem::path const&, std::filesystem::path const&, std::error_code& error) noexcept {
+            error = std::make_error_code(std::errc::cross_device_link);
+            return false;
+        },
+        nullptr
+    );
+    std::error_code ec;
+#if defined(_WIN32)
+    // The open handle denies deletion through either name of a hard-linked file.
+    std::ifstream lock(source, std::ios::binary);
+    ASSERT_TRUE(lock);
+#else
+    using Perms = std::filesystem::perms;
+    std::filesystem::permissions(directory, Perms::owner_read | Perms::owner_exec);
+    if (std::ofstream(directory / "probe")) {
+        std::filesystem::permissions(directory, Perms::owner_all);
+        SKIP_TEST() << "Process can bypass directory write permissions";
+    }
+#endif
+    bool const moved = moveFileNoReplace(source, target, ec);
+#if defined(_WIN32)
+    lock.close();
+#else
+    std::filesystem::permissions(directory, Perms::owner_all);
+    EXPECT_FALSE(std::filesystem::exists(target));
+#endif
+    EXPECT_FALSE(moved);
+    EXPECT_TRUE(ec);
+    EXPECT_NE(ec, std::errc::cross_device_link);
+    EXPECT_EQ(readContents(source), "incoming");
+}
+
 TEST(PlatformHostContractTest, PublishDirectoryNoReplaceDoesNotMergeIntoExistingDirectory) {
     ScopedTempDir   temp("publish_directory");
     auto const      source = temp.child("pending");

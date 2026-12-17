@@ -28,6 +28,7 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <system_error>
 #include <utility>
 
 namespace playback::state {
@@ -57,9 +58,17 @@ std::string replayPreferenceKey(std::filesystem::path const& path) {
     return {reinterpret_cast<char const*>(utf8Path.data()), utf8Path.size()};
 }
 
-std::string pathToUtf8(std::filesystem::path const& path) {
-    auto const u8 = path.u8string();
-    return {reinterpret_cast<char const*>(u8.data()), u8.size()};
+using core::util::pathToUtf8;
+
+// Browser actions must never resolve a stale filename to a different archive by stem or extension.
+std::optional<io::ReplaySummary> browserReplay(ReplayBrowserEntry const* entry) {
+    if (!entry) return std::nullopt;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(entry->path, ec)) return std::nullopt;
+    io::ReplaySummary replay;
+    replay.path     = entry->path;
+    replay.replayId = entry->replayId;
+    return replay;
 }
 
 constexpr auto kAutosaveInterval = std::chrono::seconds(30);
@@ -256,6 +265,8 @@ void EditorController::ensureProject(int totalTicks, std::string_view replayPath
 
     // Metadata settles a few frames in; growing the timeline must not discard the loaded project.
     if (mProject.projectPath == replayPath && !replayPath.empty()) {
+        // Reload temporarily loses metadata. A false zero-to-positive transition would recreate deleted clips.
+        if (totalTicks == 0 && mProject.totalTicks > 0) return;
         int const previousTotalTicks = mProject.totalTicks;
         mProject.totalTicks          = totalTicks;
         mProjectTotalTicks           = totalTicks;
@@ -331,7 +342,7 @@ void EditorController::loadProjectForReplay(std::string_view replayPath) {
     // The replay on disk is authoritative for length; a stale project must not shrink the timeline.
     int const loadedTotalTicks = loaded.totalTicks;
     loaded.projectPath         = mProject.projectPath;
-    loaded.totalTicks          = mProject.totalTicks;
+    if (mProject.totalTicks > 0) loaded.totalTicks = mProject.totalTicks;
     state::editing::ClipOps::ensureDefaultScene(loaded);
     state::editing::ClipOps::syncTotalTicks(loaded, loadedTotalTicks);
     mProject = std::move(loaded);
@@ -378,10 +389,30 @@ void EditorController::discardPendingProject(std::string_view replayPath) {
     }
 }
 
+bool EditorController::hasUnsavedProjectFor(std::filesystem::path const& replayPath) const {
+    auto const key     = replayPreferenceKey(replayPath);
+    auto const project = state::editing::ProjectStore::defaultProjectPath(key);
+    auto const matches = [&](std::string const& path, std::filesystem::path const& file) {
+        if (path == key || file == project) return true;
+        std::error_code ec;
+        return std::filesystem::equivalent(core::util::utf8ToPath(path), replayPath, ec);
+    };
+    if (isProjectDirty() && matches(mProject.projectPath, mProjectFile)) return true;
+    auto const pendingMatches = [&](PendingUnsavedProject const& pending) {
+        return matches(pending.projectPath, pending.projectFile);
+    };
+    return (mPendingUnsavedProject && pendingMatches(*mPendingUnsavedProject))
+        || std::ranges::any_of(mEarlierUnsavedProjects, pendingMatches);
+}
+
 bool EditorController::retryPendingProject(std::filesystem::path const& path) {
     // Retry after the session has already detached; never save the empty editor state.
     auto const& pending = *mPendingUnsavedProject;
-    auto const& target  = path.empty() ? pending.projectFile : path;
+    if (pending.autosaveBlocked) {
+        mProjectError = pending.error + "; reopen the replay and save explicitly to replace the project";
+        return false;
+    }
+    auto const& target = path.empty() ? pending.projectFile : path;
     std::string error;
     if (!state::editing::ProjectStore::save(pending.state, target, error)) {
         mProjectError = pending.error + "; retry failed: " + error;
@@ -406,7 +437,12 @@ bool EditorController::flushProjectOnClose() {
         discardPendingProject(mProject.projectPath);
         return true;
     }
-    if (saveProject(mProjectFile)) return true;
+    if (mAutosaveBlocked) {
+        // Keep the unreadable primary intact and serialize the latest edits only into recovery.
+        state::editing::ClipOps::syncActiveSceneFromWorking(mProject);
+    } else if (saveProject(mProjectFile)) {
+        return true;
+    }
 
     std::string error;
     auto const  recovery = state::editing::ProjectStore::saveRecovery(mProject, error);
@@ -1483,6 +1519,7 @@ void EditorController::publishState(bool hudVisible) {
         }
     }
     ensureProject(state.totalTicks, mActiveReplayPath);
+    if (!mActiveReplayPath.empty() && state.totalTicks == 0) state.totalTicks = mProject.totalTicks;
     mProject.currentTick                        = state.currentTick;
     mProject.playing                            = !state.paused;
     mProject.playbackSpeed                      = state.playbackSpeed;
@@ -1784,9 +1821,11 @@ void EditorController::tick(bool hudVisible) {
             break;
         case EditorActionType::OpenReplay:
             runBrowserOperation(ReplayBrowserOperation::OpeningReplay, hudVisible, [&] {
-                auto replay = action.path.empty() ? io::ReplayLibrary::findReplay(action.replayId)
-                                                  : io::ReplayLibrary::findReplay(action.path.string());
-                if (!replay) {
+                auto const* entry = action.path.empty() ? findBrowserEntry(action.replayId) : nullptr;
+                auto const& path  = entry ? entry->path : action.path;
+                auto const  replay =
+                    io::ReplayLibrary::findReplay(path.empty() ? action.replayId : core::util::pathToUtf8(path));
+                if (!replay || (path.empty() ? replay->replayId != action.replayId : replay->path != path)) {
                     mBrowserError = "playback.replayBrowser.error.fileNotFound"_tr();
                 } else if (!replay->canOpen) {
                     mBrowserError =
@@ -1813,13 +1852,12 @@ void EditorController::tick(bool hudVisible) {
                 mBrowserError.clear();
                 bool changed = false;
                 for (auto const& replayId : action.replayIds) {
-                    auto const* entry = findBrowserEntry(replayId);
-                    if (!entry) {
+                    auto const replay = browserReplay(findBrowserEntry(replayId));
+                    if (!replay) {
                         mBrowserError = "playback.replayBrowser.error.fileNotFound"_tr();
                         break;
                     }
-                    auto replay = io::ReplayLibrary::findReplay(entry->path.string());
-                    if (!replay || !io::ReplayLibrary::deleteReplay(*replay, mBrowserError)) break;
+                    if (!io::ReplayLibrary::deleteReplay(*replay, mBrowserError)) break;
                     changed = true;
                 }
                 if (changed) refreshBrowser();
@@ -1827,10 +1865,11 @@ void EditorController::tick(bool hudVisible) {
             break;
         case EditorActionType::RenameReplay:
             runBrowserOperation(ReplayBrowserOperation::RenamingReplay, hudVisible, [&] {
-                auto const* entry  = findBrowserEntry(action.replayId);
-                auto        replay = entry ? io::ReplayLibrary::findReplay(pathToUtf8(entry->path)) : std::nullopt;
+                auto const replay = browserReplay(findBrowserEntry(action.replayId));
                 if (!replay) {
                     mBrowserError = "playback.replayBrowser.error.fileNotFound"_tr();
+                } else if (hasUnsavedProjectFor(replay->path)) {
+                    mBrowserError = "Reopen this replay and save its unsaved project before renaming it.";
                 } else if (io::ReplayLibrary::renameReplay(*replay, action.name, mBrowserError)) {
                     refreshBrowser();
                 }
@@ -1838,8 +1877,7 @@ void EditorController::tick(bool hudVisible) {
             break;
         case EditorActionType::ShowReplayInFolder:
             runBrowserOperation(ReplayBrowserOperation::ShowingInFolder, hudVisible, [&] {
-                auto const* entry = findBrowserEntry(action.replayId);
-                auto replay = entry ? io::ReplayLibrary::findReplay(core::util::pathToUtf8(entry->path)) : std::nullopt;
+                auto const replay = browserReplay(findBrowserEntry(action.replayId));
                 if (!replay) {
                     mBrowserError = "playback.replayBrowser.error.fileNotFound"_tr();
                 } else if (!io::ReplayLibrary::showInFolder(*replay)) {
@@ -1957,7 +1995,7 @@ void EditorController::tick(bool hudVisible) {
             }
             int const loadedTotalTicks = loaded.totalTicks;
             loaded.projectPath         = mProject.projectPath;
-            loaded.totalTicks          = mProject.totalTicks;
+            if (mProject.totalTicks > 0) loaded.totalTicks = mProject.totalTicks;
             state::editing::ClipOps::ensureDefaultScene(loaded);
             state::editing::ClipOps::syncTotalTicks(loaded, loadedTotalTicks);
             mProject         = std::move(loaded);

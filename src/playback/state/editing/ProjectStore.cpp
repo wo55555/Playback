@@ -18,15 +18,15 @@ namespace {
 
 constexpr char kProjectExtension[] = ".pbproj";
 
-bool isPlayback(std::filesystem::path const& path) {
+std::string replayExtension(std::filesystem::path const& path) {
     auto extension = core::util::pathToUtf8(path.extension());
     for (auto& ch : extension) {
         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
     }
-    return extension == ".playback";
+    return extension;
 }
 
-std::filesystem::path projectPath(std::filesystem::path const& name) {
+std::filesystem::path projectPath(std::filesystem::path const& name, bool zip = false) {
     auto stem = core::util::pathToUtf8(name);
     if (stem.empty()) stem = "project";
     for (auto& ch : stem) {
@@ -35,12 +35,17 @@ std::filesystem::path projectPath(std::filesystem::path const& name) {
             ch = '_';
         }
     }
-    return (utils::PathUtils::getProjectsDir() / core::util::utf8ToPath(stem + kProjectExtension)).lexically_normal();
+    auto directory = utils::PathUtils::getProjectsDir();
+    if (zip) directory /= "zip-projects";
+    return (directory / core::util::utf8ToPath(stem + kProjectExtension)).lexically_normal();
 }
 
 bool missing(std::filesystem::path const& path) {
     std::error_code ec;
-    return !std::filesystem::exists(path, ec) && !ec;
+    // A dangling link is still an occupied name, both for loading and rename collision checks.
+    auto const status = std::filesystem::symlink_status(path, ec);
+    return status.type() == std::filesystem::file_type::not_found
+        && (!ec || ec == std::errc::no_such_file_or_directory);
 }
 
 bool projectMissing(std::filesystem::path const& path) {
@@ -61,7 +66,7 @@ bool preserveUnreadable(std::filesystem::path const& path, std::string& error) {
     return false;
 }
 
-enum class LoadResult { Valid, Invalid, ReadError };
+enum class LoadResult { Valid, Invalid, NotFound, ReadError };
 
 LoadResult loadValidatedFile(
     std::filesystem::path const& path,
@@ -71,8 +76,13 @@ LoadResult loadValidatedFile(
 ) {
     std::error_code ec;
     auto const      size = std::filesystem::file_size(path, ec);
-    std::ifstream   input(path, std::ios::binary);
-    if (ec || !input) {
+    if (ec) {
+        error = "unable to inspect " + core::util::pathToUtf8(path) + ": " + ec.message();
+        if (ec == std::errc::no_such_file_or_directory && missing(path)) return LoadResult::NotFound;
+        return LoadResult::ReadError;
+    }
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
         error = "unable to open " + core::util::pathToUtf8(path);
         return LoadResult::ReadError;
     }
@@ -147,8 +157,10 @@ bool writeCheckedFile(std::filesystem::path const& path, std::string const& payl
 
 std::filesystem::path ProjectStore::defaultProjectPath(std::string_view replayPath) {
     if (replayPath.empty()) return {};
-    auto const replay = core::util::utf8ToPath(replayPath);
-    return projectPath(isPlayback(replay) ? replay.stem() : replay.filename());
+    auto const replay    = core::util::utf8ToPath(replayPath);
+    auto const extension = replayExtension(replay);
+    if (extension == ".zip") return projectPath(replay.stem(), true);
+    return projectPath(extension == ".playback" ? replay.stem() : replay.filename());
 }
 
 std::filesystem::path ProjectStore::projectPathForLoad(std::string_view replayPath) {
@@ -156,15 +168,15 @@ std::filesystem::path ProjectStore::projectPathForLoad(std::string_view replayPa
     if (path.empty() || !projectMissing(path)) return path;
 
     auto const replay = core::util::utf8ToPath(replayPath);
-    if (isPlayback(replay)) return {};
+    if (replayExtension(replay) != ".zip") return {};
     auto const legacy = projectPath(replay.stem());
-    if (projectMissing(legacy) || !missing(std::filesystem::path(replay).replace_extension(".playback"))) return {};
+    if (!exists(legacy) || !missing(std::filesystem::path(replay).replace_extension(".playback"))) return {};
 
     // A mixed-case .PLAYBACK sibling also owns the legacy project on case-sensitive filesystems.
     std::error_code ec;
     auto const      parent = replay.has_parent_path() ? replay.parent_path() : std::filesystem::path(".");
     for (std::filesystem::directory_iterator it(parent, ec), end; !ec && it != end; it.increment(ec)) {
-        if (it->path().stem() == replay.stem() && isPlayback(it->path())) return {};
+        if (it->path().stem() == replay.stem() && replayExtension(it->path()) == ".playback") return {};
     }
     return ec ? std::filesystem::path{} : legacy;
 }
@@ -172,6 +184,41 @@ std::filesystem::path ProjectStore::projectPathForLoad(std::string_view replayPa
 std::filesystem::path ProjectStore::backupPathFor(std::filesystem::path const& path) {
     if (path.empty()) return {};
     return std::filesystem::path(path).concat(".old");
+}
+
+std::vector<std::pair<std::filesystem::path, std::filesystem::path>> ProjectStore::plannedRenameProjectMoves(
+    std::filesystem::path const& oldReplayPath,
+    std::filesystem::path const& newReplayPath
+) {
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>> moves;
+    if (oldReplayPath.empty() || newReplayPath.empty() || oldReplayPath == newReplayPath) return moves;
+
+    auto const oldName = core::util::pathToUtf8(oldReplayPath);
+    auto       source  = projectPathForLoad(oldName);
+    if (source.empty()) source = defaultProjectPath(oldName);
+    auto const target = defaultProjectPath(core::util::pathToUtf8(newReplayPath));
+    if (source == target) return moves;
+
+    auto const add = [&](std::filesystem::path const& from, std::filesystem::path const& to) {
+        // An orphan at the destination must still veto the archive rename.
+        if (!missing(from) || !missing(to)) moves.emplace_back(from, to);
+    };
+    add(source, target);
+    add(backupPathFor(source), backupPathFor(target));
+    add(std::filesystem::path(source).concat(".bak"), std::filesystem::path(target).concat(".bak"));
+    if (!moves.empty() && source.parent_path() != target.parent_path()) {
+        std::error_code ec;
+        std::filesystem::create_directories(target.parent_path(), ec);
+        // Keep the moves on failure: the transactional publisher must fail rather than skip a project.
+        if (ec) {
+            ports::logWarn(
+                "Cannot prepare project directory {}: {}",
+                core::util::pathToUtf8(target.parent_path()),
+                ec.message()
+            );
+        }
+    }
+    return moves;
 }
 
 bool ProjectStore::save(model::EditorStateExt const& project, std::filesystem::path const& path, std::string& error) {
@@ -208,7 +255,7 @@ bool ProjectStore::save(model::EditorStateExt const& project, std::filesystem::p
         model::EditorStateExt previous;
         std::string           payload;
         auto const            result = loadValidatedFile(path, previous, payload, error);
-        if (result == LoadResult::ReadError) return false;
+        if (result == LoadResult::ReadError || result == LoadResult::NotFound) return false;
         if (result == LoadResult::Invalid && !preserveUnreadable(path, error)) return false;
         if (result == LoadResult::Valid) {
             // Rotate exactly the bytes we validated. A corrupt primary must leave .old intact.
@@ -254,10 +301,16 @@ bool ProjectStore::load(std::filesystem::path const& path, model::EditorStateExt
     model::EditorStateExt loaded;
     std::string           payload;
     std::string           primaryError;
-    if (loadValidatedFile(path, loaded, payload, primaryError) == LoadResult::Valid) {
+    auto const            result = loadValidatedFile(path, loaded, payload, primaryError);
+    if (result == LoadResult::Valid) {
         project = std::move(loaded);
         error.clear();
         return true;
+    }
+    // A temporary read failure tells us nothing about the primary's validity or age.
+    if (result == LoadResult::ReadError) {
+        error = std::move(primaryError);
+        return false;
     }
 
     auto backup = backupPathFor(path);

@@ -19,6 +19,8 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <span>
@@ -3195,6 +3197,71 @@ TEST(ReplayArchiveDispatchTest, SuppressesNativeChunksCrossVersionOnlyWhenBacken
     }
 }
 
+TEST(ReplayArchiveDispatchTest, PersistentSubChunkLeavesUncoveredNativeHeightInSameColumn) {
+    namespace ActionNames = core::action::ActionNames;
+    FakePlatformHost       host;
+    ScopedFakePlatformHost scopedHost(host);
+    auto const             column     = makeTerrainColumn(4);
+    auto const             persistent = format::encodePersistentChunkColumn(column);
+    auto                   native     = column;
+    native.subChunks.push_back({.offsetY = 1, .serializedSubChunk = "upper"});
+    auto const packet = ports::packetCodec().encodePersistentChunkPackets(native);
+    ASSERT_FALSE(packet.subChunkPayload.empty());
+
+    format::PlaybackChunkWriter writer;
+    writer.writeHeader();
+    writer.startSnapshot();
+    writer.writeSnapshotContext(PlaybackSnapshotContext{.dimensionId = 0, .dimensionName = "overworld"});
+    writer.writeGamePacket(PacketIds::SubChunkPacket, packet.subChunkPayload);
+    writer.startAction(ActionNames::PersistentChunkCached);
+    writer.stream().writeVarInt(0);
+    writer.finishAction(ActionNames::PersistentChunkCached);
+    writer.endSnapshot();
+    writer.writeNextTick();
+
+    std::string cache;
+    ASSERT_TRUE(format::encodeChunkCache({persistent}, cache));
+    format::PlaybackMeta meta;
+    meta.schemaVersion   = format::PlaybackMeta::SchemaVersion;
+    meta.replayUuid      = "partial-terrain-uuid";
+    meta.name            = "PartialTerrain";
+    meta.worldName       = "TestWorld";
+    meta.totalTicks      = 1;
+    meta.gameVersion     = "1.26.10";
+    meta.protocolVersion = 900;
+    meta.storageVersion  = 1;
+    meta.chunks.insert("chunk_0.bin", format::PlaybackChunkMeta{1, false});
+
+    FakeZipArchive              zip;
+    std::filesystem::path const path{"memory/partial_terrain.playback"};
+    std::string                 err;
+    ASSERT_TRUE(zip.writeArchive(
+        path,
+        {
+            ports::ZipWriteEntry{"metadata.json",            toByteVector(meta.toJson())     },
+            ports::ZipWriteEntry{"chunk_0.bin",              toByteVector(writer.popBuffer())},
+            ports::ZipWriteEntry{"level_chunk_caches/0.bin", toByteVector(cache)             },
+    },
+        err
+    )) << err;
+
+    ReplayArchiveDispatch   dispatch;
+    R2ContractReplayBackend backend;
+    backend.supportsPersistentChunks = true;
+    ASSERT_TRUE(dispatch.open(zip, path, "1.26.60", 944, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_EQ(backend.persistentChunks, std::vector<std::string>{persistent});
+    ASSERT_EQ(backend.gamePackets.size(), 1u);
+    ASSERT_EQ(backend.gamePackets.front().first, PacketIds::SubChunkPacket);
+    ports::DecodedSubChunkPacket remaining;
+    ASSERT_TRUE(ports::packetCodec().parseSubChunkPacket(backend.gamePackets.front().second, remaining));
+    ASSERT_EQ(remaining.entries.size(), 1u);
+    auto const& upper = remaining.entries.front();
+    EXPECT_EQ(upper.coord, (SubChunkCoord{column.dimensionId, column.chunkX, 1, column.chunkZ}));
+    ASSERT_TRUE(upper.serializedSubChunk.has_value());
+    EXPECT_EQ(*upper.serializedSubChunk, "upper");
+}
+
 TEST(ReplayArchiveDispatchTest, FallsBackToNativeChunksWhenCrossVersionSnapshotLacksPersistentChunks) {
     namespace ActionNames = core::action::ActionNames;
     FakePlatformHost            host;
@@ -3510,7 +3577,10 @@ public:
         callOrder.emplace_back("enterReplayWorld");
         return true;
     }
-    void                                  leaveReplayWorld() override { callOrder.emplace_back("leaveReplayWorld"); }
+    void leaveReplayWorld() override { callOrder.emplace_back("leaveReplayWorld"); }
+    void tickWorldLifecycle(float) override {
+        if (onLifecycle) onLifecycle();
+    }
     [[nodiscard]] ports::ReplayWorldState worldState() const override { return world; }
 
     void applyConfigurationPacket(uint16_t, std::string_view) override {}
@@ -3636,6 +3706,7 @@ public:
     void setObserverPose(keyframe::CameraRenderState const&) override { ++observerPoseCalls; }
 
     // Recorded state
+    std::function<void()>                         onLifecycle;
     ports::MutationGateStatus                     snapshotGate{ports::MutationGateStatus::Ready};
     int                                           snapshotGateCalls{0};
     int                                           failingSnapshotChunk{-1};
@@ -3861,6 +3932,67 @@ TEST(ReplayArchiveDispatchTest, PreviewSeekFlushesBulkMovesBeforeFinalFortyTicks
 
 TEST(ReplayArchiveDispatchTest, LongExportSeekNeverEntersBulkMode) { checkLongSeekCatchUp(true); }
 
+TEST(ReplayEngineTest, ControlPlaneAllowsSynchronousStartFromPendingReload) {
+    FakePlatformHost host;
+    host.gameVersion     = "1.26.60";
+    host.protocolVersion = 944;
+    ScopedFakePlatformHost      scopedHost(host);
+    FakeZipArchive              zip;
+    ScopedFakeZipArchive        scopedZip(zip);
+    std::filesystem::path const path{"memory/control_plane_reload.playback"};
+    std::string                 err;
+    ASSERT_TRUE(writeMultiChunkR2Archive(zip, path, 3, 1, false, &err)) << err;
+
+    // Keep the engine and backend on the worker so a recursive lock cannot hang test teardown.
+    std::packaged_task<bool()> reload([path] {
+        R2EngineHooksReplayBackend backend;
+        backend.caps.supportsAsyncWorldReload = true;
+        ReplayEngine engine(backend);
+        if (!engine.start(path) || !engine.requestReloadCurrentReplay(0) || !engine.hasPendingReload()) return false;
+        bool restarted      = false;
+        backend.onLifecycle = [&] {
+            if (std::exchange(backend.pendingReload, false)) restarted = engine.start(backend.lastReloadPath);
+        };
+        engine.updateControlPlane();
+        return restarted && engine.isActive() && !engine.hasPendingReload() && backend.archiveOpenedCount == 2;
+    });
+    auto                       finished = reload.get_future();
+    std::thread                worker(std::move(reload));
+    if (finished.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        worker.detach();
+        FAIL() << "Control plane stalled during synchronous replay restart";
+    }
+    worker.join();
+    EXPECT_TRUE(finished.get());
+}
+
+TEST(ReplayEngineTest, SynchronousLiveSeekAndExportCutNeverArmBackendDrain) {
+    struct Backend final : playback::testing::StubReplayBackend {
+        bool drain{};
+        void onSeekRequested(int, bool, bool) override { drain = true; }
+        bool isSeekDrainPending() const noexcept override { return drain; }
+        bool isReplaySettled() const override { return !drain; }
+    } backend;
+    FakePlatformHost       host;
+    ScopedFakePlatformHost scopedHost(host);
+    ReplayEngine           engine(backend);
+    engine.enterLiveSession();
+    ASSERT_TRUE(engine.isActive());
+    engine.requestSeek(17);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 17);
+    EXPECT_FALSE(engine.isSeekPending());
+    EXPECT_FALSE(engine.isSeekDrainPending());
+    ASSERT_TRUE(engine.beginExportTimeline(17));
+    ASSERT_TRUE(engine.finishExportTimelineInitialization());
+    ASSERT_TRUE(engine.beginExportCutSeek(31, true));
+    EXPECT_EQ(engine.getAppliedReplayTick(), 31);
+    EXPECT_FALSE(engine.isSeekPending());
+    EXPECT_FALSE(engine.isSeekDrainPending());
+    EXPECT_EQ(engine.prepareExportTick(31), ports::ReplayExportTickState::Ready);
+    engine.endExportTimeline();
+    engine.exitLiveSession();
+}
+
 TEST(ReplayEngineTest, ControlPlaneMeasuresElapsedTimeAndRefreshesBaselineOnFrame) {
     struct Backend final : playback::testing::StubReplayBackend {
         std::vector<float> deltas;
@@ -3908,6 +4040,32 @@ struct FrameReplayTestSession {
         ASSERT_TRUE(engine.start(path));
     }
 };
+
+TEST(ReplayEngineTest, ExportCapturesCommittedBoundaryBeforeNextChunkSnapshotIsReady) {
+    using TickState = ports::ReplayExportTickState;
+    FrameReplayTestSession session;
+    auto&                  engine      = session.engine;
+    session.backend.world.networkReady = true;
+    session.start(2, 2, true);
+    ASSERT_TRUE(engine.beginExportTimeline(0));
+    engine.tickFrame(0.0f);
+    ASSERT_TRUE(engine.finishExportTimelineInitialization());
+    ASSERT_EQ(engine.prepareExportTick(1), TickState::Ready);
+    session.backend.snapshotGate = ports::MutationGateStatus::Wait;
+    EXPECT_EQ(engine.prepareExportTick(2), TickState::Ready);
+    ASSERT_EQ(engine.getAppliedReplayTick(), 2);
+    ASSERT_TRUE(engine.hasPendingChunkBoundary());
+    EXPECT_TRUE(engine.isReadyForExport());
+    EXPECT_EQ(engine.prepareExportTick(2), TickState::Ready);
+
+    EXPECT_EQ(engine.prepareExportTick(3), TickState::Waiting);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 2);
+    session.backend.snapshotGate = ports::MutationGateStatus::Ready;
+    EXPECT_EQ(engine.prepareExportTick(3), TickState::Ready);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 3);
+    EXPECT_FALSE(engine.hasPendingChunkBoundary());
+    engine.endExportTimeline();
+}
 
 TEST(ReplayEngineTest, FrameWaitsAtForcedSnapshotBoundaryUntilMutationReady) {
     FrameReplayTestSession session;

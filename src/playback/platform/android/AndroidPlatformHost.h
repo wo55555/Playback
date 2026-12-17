@@ -22,6 +22,11 @@ public:
     explicit AndroidPlatformHost(std::filesystem::path modDir, pl::log::Logger* logger = nullptr);
     ~AndroidPlatformHost() override;
 
+    AndroidPlatformHost(AndroidPlatformHost const&)            = delete;
+    AndroidPlatformHost& operator=(AndroidPlatformHost const&) = delete;
+    AndroidPlatformHost(AndroidPlatformHost&&)                 = delete;
+    AndroidPlatformHost& operator=(AndroidPlatformHost&&)      = delete;
+
     [[nodiscard]] std::filesystem::path modDir() const override;
     [[nodiscard]] std::filesystem::path dataDir() const override;
     [[nodiscard]] std::filesystem::path configDir() const override;

@@ -2,6 +2,15 @@
 
 namespace playback::core::replay {
 
+namespace {
+
+bool hasPendingMutation(ReplayExportTimelineSettle const& settle) noexcept {
+    return settle.seekTargetTick >= 0 || settle.pendingSeek >= 0 || settle.dimensionPending || settle.injectionPending
+        || settle.readerBoundaryPending;
+}
+
+} // namespace
+
 bool ReplayExportTimelineState::begin(int startTick, Settle const& guard) {
     if (!guard.active || guard.failed || mPhase != Phase::Inactive) return false;
 
@@ -66,24 +75,15 @@ ReplayExportTimelinePrepareResult ReplayExportTimelineState::prepare(int request
         return result;
     }
 
-    if (mPhase == Phase::Initializing) {
-        if (settle.pendingSeek >= 0) {
-            result.keepExportSeek = true;
-            mSeekRequested        = true;
-            if (settle.pendingSeek != requestedTick) result.seekRequest = requestedTick;
-            result.state = TickState::Waiting;
-            return result;
-        }
-        if (settle.seekTargetTick >= 0 || settle.dimensionPending || settle.injectionPending) {
-            result.state = TickState::Waiting;
-            return result;
-        }
-    } else if (settle.dimensionPending || settle.injectionPending) {
+    if (mPhase == Phase::Initializing && settle.pendingSeek >= 0) {
+        result.keepExportSeek = true;
+        mSeekRequested        = true;
+        if (settle.pendingSeek != requestedTick) result.seekRequest = requestedTick;
         result.state = TickState::Waiting;
         return result;
     }
 
-    if (settle.readerBoundaryPending) {
+    if (hasPendingMutation(settle)) {
         result.state = TickState::Waiting;
         return result;
     }
@@ -106,10 +106,7 @@ ReplayExportTimelinePrepareResult ReplayExportTimelineState::prepare(int request
 
 bool ReplayExportTimelineState::finishInitialization(Settle const& settle) {
     if (mPhase != Phase::Initializing || !settle.active || settle.failed) return false;
-    if (settle.currentTick != mTargetTick || settle.seekTargetTick >= 0 || settle.pendingSeek >= 0
-        || settle.dimensionPending || settle.injectionPending || settle.readerBoundaryPending) {
-        return false;
-    }
+    if (settle.currentTick != mTargetTick || hasPendingMutation(settle)) return false;
 
     mSeekRequested = false;
     mForceSnapshot = false;
