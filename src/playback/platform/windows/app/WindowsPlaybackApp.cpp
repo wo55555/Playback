@@ -19,7 +19,6 @@
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/FrameWorkerPool.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
-#include "playback/platform/windows/game/sym/GameSymbols.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/platform/windows/WindowsPlatformHost.h"
 #include "playback/platform/windows/WindowsWaveOutAudioOutput.h"
@@ -27,15 +26,19 @@
 #include "playback/platform/windows/editor/ReplayUI.h"
 #include "playback/platform/windows/editor/WindowsReplayUI.h"
 #include "playback/platform/windows/game/Services.h"
+#include "playback/platform/windows/game/sym/GameSymbols.h"
 #include "playback/platform/windows/hooks/GuiScaleHooks.h"
 #include "playback/platform/windows/hooks/IdleDetectionHooks.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
+#include "playback/platform/windows/mc/WindowsProviderBindings.h"
+#include "playback/platform/windows/recording/WindowsRecordingHost.h"
 #include "playback/platform/windows/render/WindowsReplayMouseHook.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/platform/windows/runtime/ClientTickHooks.h"
 #include "playback/platform/windows/runtime/command/Command.h"
 #include "playback/platform/windows/screen/MainMenuHooks.h"
 #include "playback/platform/windows/visuals/ReplayAttachableHooks.h"
+#include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 #include "playback/platform/windows/visuals/ReplayFirstPersonHandHooks.h"
 #include "playback/platform/windows/visuals/ReplaySubjectHideHooks.h"
 #include "playback/ports/AudioFileDecoder.h"
@@ -53,7 +56,6 @@
 #include "playback/screen/RecordControlsHooks.h"
 #include "playback/state/recording/RecordingViewModel.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
-#include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvState.h"
 
@@ -349,6 +351,15 @@ bool WindowsPlaybackApp::unhook() {
 
     // A partial teardown is neither installed nor safe to unload. Keep the runtime and ports alive for retry.
     mRuntimeInstalled = false;
+    auto stopStatus   = mUnifiedHost.stop();
+    if (auto const* error = game::errorOf(stopStatus)) {
+        ports::logError(
+            "Unified host stop failed at {}: {}; teardown must be retried",
+            error->primitive,
+            error->reason
+        );
+        return false;
+    }
     HookTeardown cleanup;
     cleanup.check(exporting::hookGuiScale(false), "GUI scale hook");
     cleanup.check(editor::graphics::hookCameraRender(false), "camera render hooks");
@@ -385,11 +396,6 @@ bool WindowsPlaybackApp::unhook() {
     cleanup.check(audio::exportcap::uninstall() && !audio::exportcap::hasRetainedState(), "export audio capture");
     if (cleanup.ok) cleanup.check(tryUnhookWindowsAudioHooks(), "Windows audio hooks");
     if (!cleanup.ok) return false;
-
-    auto stopStatus = mUnifiedHost.stop();
-    if (auto const* error = ::playback::game::errorOf(stopStatus)) {
-        ports::logWarn("Unified host stop failed at {}: {}", error->primitive, error->reason);
-    }
 
     mEventListeners.clear();
     unbindEditorCallbacks();
@@ -538,26 +544,69 @@ bool WindowsPlaybackApp::load() {
     return true;
 }
 
+bool WindowsPlaybackApp::startUnifiedHost() {
+    auto* host = dynamic_cast<recording::WindowsRecordingHost*>(mPlatformBundle.recordingHost.get());
+    if (!host) {
+        ports::logError("Windows recording host is unavailable");
+        return false;
+    }
+    host->attachForEnable([this] { return isReplayMode(); });
+    auto& engine = host->engine();
+    engine.openIngress();
+    ::playback::app::LifecycleCallbacks callbacks{};
+    callbacks.ingress                = engine.makeIngressCallbacks();
+    callbacks.ingress.onClientUpdate = [host](game::ClientUpdateSample const&) { host->drainRuntimeTasks(); };
+    callbacks.ingress.onSessionChanged =
+        [&engine, changed = std::move(callbacks.ingress.onSessionChanged)](game::SessionState const& session) {
+            changed(session);
+            if (session.inWorld) engine.syncPassiveCapture(true, engine.isReplayMode());
+        };
+    callbacks.onStopRecording = [&engine] {
+        engine.onWorldExited();
+        engine.syncPassiveCapture(false, false);
+        engine.closeIngress();
+        engine.waitForExport();
+    };
+    callbacks.onJoinWorkers = [host] {
+        host->drainRuntimeTasks();
+        host->engine().releaseWorkerPool();
+    };
+    auto startStatus = mUnifiedHost.start(std::move(callbacks));
+    if (auto const* error = game::errorOf(startStatus)) {
+        ports::logError("Unified host start failed at {}: {}", error->primitive, error->reason);
+        engine.closeIngress();
+        return false;
+    }
+    // Re-enabling inside a world does not produce a second join event.
+    auto const session = mUnifiedHost.sessionState();
+    if (session.inWorld) {
+        refreshMode();
+        mc::dispatchSessionChanged(game::activeContext(), session);
+    }
+    return true;
+}
+
 bool WindowsPlaybackApp::enable() {
+    if (mUnifiedHost.isRunning()) return mRuntimeInstalled;
     mShutDown = false;
     registerPlatformPorts(mPlatformBundle);
     audio::external::startupAudioCache();
     audio::external::startupPreview();
     ports::logDebug("Recording replays for Minecraft {}", core::format::PlaybackMeta::currentGameVersion());
     logStartupDiagnostics();
-    if (mPlatformBundle.recordingHost) {
-        mPlatformBundle.recordingHost->attachForEnable([this] { return isReplayMode(); });
-    }
     if (!hook()) {
         ports::logError("Playback cannot enable because its required runtime hooks are unavailable");
         if (mActiveRuntime) return false;
         if (auto* vm = mEditorRuntime.recordingViewModel()) {
             vm->setSession(nullptr);
         }
-        if (mPlatformBundle.recordingHost) mPlatformBundle.recordingHost->prepareForDisable();
         unbindEditorCallbacks();
         detachEditorRuntime();
         shutdownWorkers();
+        return false;
+    }
+    if (!startUnifiedHost()) {
+        if (!unhook()) ports::logError("Unified host startup rollback requires another teardown attempt");
         return false;
     }
     if (auto* host = dynamic_cast<WindowsPlatformHost*>(mPlatformBundle.host.get())) host->startup();
@@ -569,12 +618,6 @@ bool WindowsPlaybackApp::enable() {
         mEditorRuntime.detach(false);
         mReplaySessionAdapter.reset();
         ports::logError("Replay UI hooks are unavailable; replay support will continue without them");
-    }
-    if (!mUnifiedHost.isRunning()) {
-        auto startStatus = mUnifiedHost.start();
-        if (auto const* error = ::playback::game::errorOf(startStatus)) {
-            ports::logWarn("Unified host start failed at {}: {}", error->primitive, error->reason);
-        }
     }
     return true;
 }

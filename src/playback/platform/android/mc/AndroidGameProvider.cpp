@@ -965,6 +965,12 @@ Status unregisterOverlayRenderer(Context& ctx, IOverlayRenderer& renderer) {
     return okStatus();
 }
 
+bool canCaptureFrame(Context& ctx, bool forExport) {
+    std::lock_guard lock(ctx.mutex);
+    const auto&     bindings = ctx.bindings;
+    return !ctx.released && !forExport && bindings && bindings->requestThumbnailCapture;
+}
+
 Result<Ticket>
 requestFrameCapture(Context& ctx, FrameCaptureRequest request, std::function<void(FrameCaptureReceipt)> completion) {
     if (!completion) return failure(ErrorCode::InvalidArgument, "requestFrameCapture", "Missing completion");

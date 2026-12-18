@@ -2,6 +2,7 @@
 
 #include "playback/core/ui/DisplayMetrics.h"
 #include "playback/editor/graphics/OverlayRenderer.h"
+#include "playback/game/Render.h"
 #include "playback/visuals/CaptureArbitrator.h"
 #include "playback/visuals/ThumbnailCacheIndex.h"
 
@@ -38,6 +39,7 @@ public:
     void                requestReplayThumbnailCapture() override;
     void                requestReplayThumbnailCapture(uint64_t sessionId) override;
     void                cancelReplayThumbnailCapture(uint64_t sessionId) override;
+    [[nodiscard]] bool  requestThumbnailRgba(uint64_t frameIndex, std::function<void(game::FrameCaptureReceipt)> done);
     [[nodiscard]] bool  saveReplayThumbnail(std::filesystem::path const& output) override;
     [[nodiscard]] bool  saveReplayThumbnail(uint64_t sessionId, std::filesystem::path const& output) override;
     [[nodiscard]] void* acquireReplayThumbnailTexture(std::filesystem::path const& path) override;
@@ -130,25 +132,26 @@ private:
         std::vector<uint8_t> rgba;
     };
 
-    void                ensureImGuiInitialized();
-    [[nodiscard]] bool  onOwningContext() const noexcept;
-    void                serviceBackendTeardown(std::unique_lock<std::mutex>& lock);
-    void                shutdownImGui();
-    void                invalidateEglReadiness() noexcept;
-    void                renderImGuiFrame(int width, int height, bool seekFrozen, uint64_t generation);
-    void                resetSoftKeyboard();
-    void                updateSoftKeyboard(bool wantText, bool autoShow, int height, uint64_t generation);
-    void                captureFrozenGameFrame(int width, int height);
-    void                clearFrozenGameFrame(bool deleteGlObject);
+    void                   ensureImGuiInitialized();
+    [[nodiscard]] bool     onOwningContext() const noexcept;
+    void                   serviceBackendTeardown(std::unique_lock<std::mutex>& lock);
+    void                   shutdownImGui();
+    void                   invalidateEglReadiness() noexcept;
+    void                   renderImGuiFrame(int width, int height, bool seekFrozen, uint64_t generation);
+    void                   resetSoftKeyboard();
+    void                   updateSoftKeyboard(bool wantText, bool autoShow, int height, uint64_t generation);
+    void                   captureFrozenGameFrame(int width, int height);
+    void                   clearFrozenGameFrame(bool deleteGlObject);
     [[nodiscard]] uint32_t acquireExportOffscreenFbo(int width, int height);
     void                   presentExportOffscreenFboToDefault();
-    void                clearExportOffscreenFbo(bool deleteGlObjects);
-    [[nodiscard]] float resolveDisplayDensity(int width, int height) noexcept;
-    void                refreshAndroidWindowMetrics(int width, int height) noexcept;
-    void                serviceCaptureRequest(int width, int height, bool beforeUiStage);
-    void                servicePendingThumbnail(int width, int height);
-    [[nodiscard]] bool  makeThumbnailCacheRoom(uint64_t bytesNeeded);
-    void                clearThumbnailTextures(bool deleteGlObjects);
+    void                   clearExportOffscreenFbo(bool deleteGlObjects);
+    [[nodiscard]] float    resolveDisplayDensity(int width, int height) noexcept;
+    void                   refreshAndroidWindowMetrics(int width, int height) noexcept;
+    void                   serviceCaptureRequest(int width, int height, bool beforeUiStage);
+    void                   servicePendingThumbnail(int width, int height);
+    void                   serviceThumbnailRgba(int width, int height);
+    [[nodiscard]] bool     makeThumbnailCacheRoom(uint64_t bytesNeeded);
+    void                   clearThumbnailTextures(bool deleteGlObjects);
 
     std::atomic<bool> mHooked{false};
     std::atomic<bool> mPaused{false};
@@ -237,15 +240,18 @@ private:
     CaptureRequest          mCapture;
 
     // One-shot world thumbnail capture for Recorder.
-    std::mutex              mThumbnailCaptureMutex;
-    uint64_t                mThumbnailRequestedSessionId{0};
-    uint64_t                mThumbnailCapturedSessionId{0};
-    std::condition_variable mThumbnailCaptureCv;
-    bool                    mThumbnailCapturePending{false};
-    bool                    mThumbnailCaptureReady{false};
-    int                     mThumbnailCaptureW{};
-    int                     mThumbnailCaptureH{};
-    std::vector<uint8_t>    mThumbnailCaptureRgba;
+    std::mutex                                     mThumbnailCaptureMutex;
+    std::function<void(game::FrameCaptureReceipt)> mThumbnailCompletion;
+    uint64_t                                       mThumbnailFrameIndex{};
+    uint64_t                                       mThumbnailGeneration{};
+    uint64_t                                       mThumbnailRequestedSessionId{0};
+    uint64_t                                       mThumbnailCapturedSessionId{0};
+    std::condition_variable                        mThumbnailCaptureCv;
+    bool                                           mThumbnailCapturePending{false};
+    bool                                           mThumbnailCaptureReady{false};
+    int                                            mThumbnailCaptureW{};
+    int                                            mThumbnailCaptureH{};
+    std::vector<uint8_t>                           mThumbnailCaptureRgba;
 
     // Decoded replay browser thumbnails & GL texture cache.
     visuals::ReplayThumbnailLoader                      mThumbnailLoader;

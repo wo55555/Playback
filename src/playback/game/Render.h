@@ -36,11 +36,13 @@ public:
 
 namespace render {
 
-// Render thread only except capture submission and pending counts, which are thread-safe.
+// Render thread only except capture availability, submission and pending counts, which are thread-safe.
 // Registration borrows the renderer until successful unregister outside its draw callback.
 [[nodiscard]] Result<SurfaceMetrics> surfaceMetrics(Context&);
 [[nodiscard]] Status                 registerOverlayRenderer(Context&, IOverlayRenderer& renderer);
 [[nodiscard]] Status                 unregisterOverlayRenderer(Context&, IOverlayRenderer& renderer);
+
+[[nodiscard]] bool canCaptureFrame(Context&, bool forExport = false);
 
 // Each accepted capture delivers one render-thread receipt, including on eviction or shutdown.
 // Drain before releasing resources and keep callback targets alive until the pending count is zero.

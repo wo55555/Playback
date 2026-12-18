@@ -17,6 +17,7 @@ struct WindowsRecordingBindings {
     std::function<bool(std::uint64_t, std::function<void(game::FrameCaptureReceipt)>)> requestThumbnailCapture{};
     std::function<std::int32_t()>                                                      protocolVersion{};
     std::function<bool()>                                                              networkReady{};
+    std::function<bool()>                                                              hasThumbnailCapture{};
 };
 
 void attachWindowsBindings(game::Context&, WindowsRecordingBindings);

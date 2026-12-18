@@ -14,11 +14,11 @@
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/platform/io/LibzipArchive.h"
 #include "playback/ports/IGameRuntime.h"
-#include "playback/ports/IRecordingBackend.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 
+#include "fakes/FakeGame.h"
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
 #include "testing/fakes/fake_replay_backend.h"
@@ -44,7 +44,6 @@ namespace {
 using core::format::ByteBuffer;
 using core::format::EntityMoveSample;
 using core::format::PersistentBlockUpdateEntry;
-using core::format::PersistentItemSlotKind;
 using core::format::PersistentItemUpdateEntry;
 using core::format::PlaybackSnapshotContext;
 using core::format::SerializedPacket;
@@ -57,17 +56,7 @@ using core::replay::ReplayWeatherMode;
 using core::replay::ReplayWorldLifecycle;
 using core::replay::ReplayWorldSpec;
 using platform::io::LibzipArchive;
-using ports::IGameRuntime;
-using ports::IRecordingBackend;
 using ports::IZipArchive;
-using ports::LivePose;
-using ports::RecordingBackendCapabilities;
-using ports::RecordingCameraSample;
-using ports::RecordingDimensionInfo;
-using ports::RecordingSnapshotBundle;
-using ports::RecordingSnapshotStatus;
-using ports::RecordingTickDelta;
-using ports::RecordingViewRotation;
 using ports::ReplayBackendCapabilities;
 using ports::ReplayCameraOffsetEvent;
 using ports::ReplayLocalViewSample;
@@ -128,8 +117,8 @@ private:
     return std::string(buf.view());
 }
 
-[[nodiscard]] PlaybackSnapshotContext makeSnapshotContext(int32_t dimensionId, std::string dimensionName) {
-    PlaybackSnapshotContext ctx{};
+[[nodiscard]] game::SnapshotContextData makeSnapshotContext(int32_t dimensionId, std::string dimensionName) {
+    game::SnapshotContextData ctx{};
     ctx.dimensionId        = dimensionId;
     ctx.dimensionMinHeight = (dimensionId == 1) ? 0 : -64;
     ctx.dimensionMaxHeight = (dimensionId == 1) ? 128 : 320;
@@ -150,201 +139,65 @@ private:
     return ctx;
 }
 
-class FakeRecordingBackend final : public IRecordingBackend {
-public:
-    bool isReplayMode() const noexcept override { return false; }
-    bool isInWorldForThumbnail() const noexcept override { return isInWorld(); }
-    void setCaptureCallbacks(ports::RecordingCaptureCallbacks) override {}
-    void onRecordingPaused(bool) override {}
-    void onWorldSessionChanged(uint64_t) override {}
-    void onIdleObservedPacket(uint16_t, std::string, std::optional<uint32_t>) override {}
-    void onPausedObservedPacket(uint16_t, std::string, std::optional<uint32_t>) override {}
-    bool filterObservedPacket(uint16_t, std::string&, std::optional<uint32_t>) override { return true; }
-    void clearPassiveCache() override {}
-    bool hasPassiveCacheData() const noexcept override { return false; }
+game::fake::RecordingInputs makeRecordingInputs(game::SessionState const& session, bool includeAllV1Actions) {
+    game::WorldSnapshotStepResult snapshot;
+    snapshot.status      = game::WorldSnapshotStatus::Ready;
+    snapshot.dimensionId = session.dimensionId;
+    snapshot.context     = makeSnapshotContext(session.dimensionId, session.dimensionName);
+    snapshot.configurationPackets.push_back({PacketIds::StartGame, "config_start_game"});
+    snapshot.levelChunkPackets.push_back(
+        {PacketIds::FullChunkData, "level_chunk_dim_" + std::to_string(session.dimensionId)}
+    );
+    snapshot.subChunkPackets.push_back(
+        {PacketIds::SubChunkPacket,
+         buildSingleEntrySubChunkPacket(session.dimensionId, 0, 4, 0, std::string_view("\x09\x00\x01\x02", 4))}
+    );
+    if (includeAllV1Actions) snapshot.persistentChunks.push_back("persistent_chunk_snap_payload");
+    ports::MinimalAddPlayerSpec player;
+    player.runtimeId            = core::protocol::kRecordedPlayerRuntimeId;
+    player.uniqueId             = core::protocol::kRecordedPlayerUniqueId;
+    player.x                    = snapshot.context.x;
+    player.y                    = snapshot.context.y - core::camera::kPlayerEyeHeight;
+    player.z                    = snapshot.context.z;
+    snapshot.localPlayerPayload = ports::packetCodec().encodeMinimalAddPlayer(player);
 
-    bool hasThumbnailProvider() const noexcept override { return false; }
-    void requestThumbnailCapture(uint64_t) override {}
-    void cancelThumbnailCapture(uint64_t) override {}
-    bool saveCapturedThumbnailPng(uint64_t, std::filesystem::path const&) override { return false; }
-    void onRecordingStarted(std::filesystem::path const&, ports::RecordingSessionIdentity const&) override {}
-    void                          onRecordingStopped() override {}
-    void                          onRecordingAborted() override {}
-    void                          onRecordingFailed(std::string_view) override {}
-    void                          onPendingRecordingDiscarded() override { onRecordingAborted(); }
-    void                          onSnapshotConfigurationPackets(std::vector<SerializedPacket> const&) override {}
-    ports::RecordingPackExportJob takePackExportJob() override { return {}; }
-    void                          releaseWorkerPool() override {}
-    void                          discardRotationSnapshot() override { rotationPending = false; }
+    game::fake::RecordingInputs inputs;
+    inputs.protocolVersion     = 944;
+    inputs.localViewSampleRate = includeAllV1Actions ? 60 : 20;
+    inputs.initialSnapshot     = snapshot;
+    inputs.rotationSnapshot    = std::move(snapshot);
+    return inputs;
+}
 
-    std::optional<int32_t> extractPacketDimension(uint16_t, std::string_view) const override { return std::nullopt; }
-    void                   beginDimensionTransitionStaging(int32_t) override {}
-    void                   abortDimensionTransitionStaging() override {}
-    void                   partitionDimensionTransition(int32_t, int32_t, bool) override {}
-    void                   commitDimensionTransition(int32_t) override {}
-    void                   onDimensionChanged(int32_t, int32_t) override {}
-    void flushDeferredTerrainBeforeTick(std::vector<SerializedPacket>&, std::vector<std::string>&) override {}
-    void collectPendingPacketsDelta(RecordingTickDelta& out) override {
-        flushDeferredTerrainBeforeTick(out.packets, out.persistentChunks);
+game::SessionState prepareRecordingSession(game::Context& ctx) {
+    game::fake::setGameVersion(ctx, "1.26.60");
+    game::fake::setAllCapabilitiesAvailable(ctx, true);
+    auto caps                  = game::client::capabilitySnapshot(ctx);
+    caps.asyncExport.available = caps.packEmbedding.available = false;
+    game::fake::setCapabilities(ctx, std::move(caps));
+    game::fake::setPersistentCodecReady(ctx, true);
+    game::SessionState session;
+    session.guard   = game::fake::advanceWorldGuard(ctx, 0);
+    session.inWorld = session.worldReady = session.networkReady = true;
+    session.playerAvailable = session.clientAvailable = session.readyToRender = true;
+    session.localIdentityTrusted = session.hasDimensionHeightRange = true;
+    session.localActorId                                           = -101;
+    session.localRuntimeId                                         = 101;
+    session.worldName                                              = "FakeReplayWorld";
+    game::fake::setSessionState(ctx, session);
+    game::fake::setLiveCameraPose(
+        ctx,
+        {
+            {10.0f, 70.0f, -20.0f},
+            45.0f,
+            10.0f,
+            0.0f,
+            75.0f,
+            true
     }
-    void onChunkSnapshotCommitted(RecordingSnapshotBundle const&) override {}
-
-    [[nodiscard]] RecordingBackendCapabilities capabilities() const noexcept override { return caps; }
-
-    [[nodiscard]] bool isInWorld() const noexcept override { return inWorld; }
-
-    [[nodiscard]] std::string currentWorldName() const override { return worldName; }
-
-    [[nodiscard]] RecordingDimensionInfo currentDimension() const override { return dimensionInfo; }
-
-    [[nodiscard]] int64_t currentLocalPlayerRuntimeId() const override { return localPlayerRuntimeId; }
-
-    [[nodiscard]] LivePose readLivePose() const override { return livePose; }
-
-    [[nodiscard]] RecordingViewRotation readLocalViewRotation() const override {
-        return RecordingViewRotation{livePose.pitch, livePose.yaw, livePose.valid};
-    }
-
-    [[nodiscard]] int localViewSampleRate() const noexcept override { return viewSampleRate; }
-
-    void setInboundPacketObserver(IGameRuntime::InboundPacketObserver observer) override {
-        inboundObserver = std::move(observer);
-    }
-
-    void setPacketCaptureEnabled(bool enabled) override { packetCaptureEnabled = enabled; }
-
-    [[nodiscard]] RecordingSnapshotStatus stepInitialSnapshot(
-        RecordingSnapshotBundle& out,
-        bool                     finishNow,
-        bool                     pendingDimensionSnapshot,
-        std::string*             error
-    ) override {
-        (void)finishNow;
-        (void)pendingDimensionSnapshot;
-        (void)error;
-        out = buildBundleForCurrentDimension();
-        return RecordingSnapshotStatus::Ready;
-    }
-
-    [[nodiscard]] bool beginRotationSnapshot(std::string* error) override {
-        (void)error;
-        rotationPending = true;
-        return true;
-    }
-
-    [[nodiscard]] RecordingSnapshotStatus
-    stepRotationSnapshot(RecordingSnapshotBundle& out, bool finalPass, std::string* error) override {
-        (void)finalPass;
-        (void)error;
-        if (!rotationPending) {
-            return RecordingSnapshotStatus::NotReady;
-        }
-        rotationPending = false;
-        out             = buildBundleForCurrentDimension();
-        return RecordingSnapshotStatus::Ready;
-    }
-
-    void collectTickStateDelta(RecordingTickDelta& out, LivePose const*) override {
-        for (auto& pkt : queuedPackets) {
-            out.packets.push_back(std::move(pkt));
-        }
-        queuedPackets.clear();
-
-        for (auto const& move : queuedEntityMoves) {
-            out.entityMoves.push_back(move);
-        }
-        queuedEntityMoves.clear();
-
-        if (queuedCameraSample.has_value()) {
-            out.cameraSample = queuedCameraSample;
-            queuedCameraSample.reset();
-        }
-
-        for (auto& chunk : queuedPersistentChunks) {
-            out.persistentChunks.push_back(std::move(chunk));
-        }
-        queuedPersistentChunks.clear();
-
-        if (!queuedPersistentBlockUpdates.empty()) {
-            out.persistentBlockDimension = dimensionInfo.dimensionId;
-            for (auto& blk : queuedPersistentBlockUpdates) {
-                out.persistentBlockUpdates.push_back(std::move(blk));
-            }
-            queuedPersistentBlockUpdates.clear();
-        }
-
-        for (auto& item : queuedPersistentItemUpdates) {
-            out.persistentItemUpdates.push_back(std::move(item));
-        }
-        queuedPersistentItemUpdates.clear();
-    }
-
-    RecordingBackendCapabilities caps{
-        .packetCapture                  = true,
-        .packetCodec                    = true,
-        .clientTick                     = true,
-        .passivePacketCache             = false,
-        .requireInWorldToStart          = true,
-        .supportsPersistentCrossVersion = true,
-        .supportsResourcePackEmbed      = false,
-        .supportsAsyncExport            = false,
-    };
-    bool                   inWorld{true};
-    std::string            worldName{"FakeReplayWorld"};
-    RecordingDimensionInfo dimensionInfo{0, -64, 320, "minecraft:overworld", true};
-    int64_t                localPlayerRuntimeId{101};
-    LivePose               livePose{10.0f, 70.0f, -20.0f, 45.0f, 10.0f, 75.0f, true};
-    int                    viewSampleRate{20};
-
-    IGameRuntime::InboundPacketObserver inboundObserver;
-    bool                                packetCaptureEnabled{false};
-    bool                                rotationPending{false};
-    bool                                includePersistentSnapshotChunk{false};
-
-    std::vector<SerializedPacket>           queuedPackets;
-    std::vector<EntityMoveSample>           queuedEntityMoves;
-    std::optional<RecordingCameraSample>    queuedCameraSample;
-    std::vector<std::string>                queuedPersistentChunks;
-    std::vector<PersistentBlockUpdateEntry> queuedPersistentBlockUpdates;
-    std::vector<PersistentItemUpdateEntry>  queuedPersistentItemUpdates;
-
-private:
-    [[nodiscard]] RecordingSnapshotBundle buildBundleForCurrentDimension() const {
-        RecordingSnapshotBundle bundle;
-        bundle.dimensionId = dimensionInfo.dimensionId;
-        bundle.context     = makeSnapshotContext(dimensionInfo.dimensionId, dimensionInfo.name);
-        bundle.configurationPackets.push_back(SerializedPacket{PacketIds::StartGame, "config_start_game"});
-        bundle.levelChunkPackets.push_back(
-            SerializedPacket{
-                PacketIds::FullChunkData,
-                "level_chunk_dim_" + std::to_string(dimensionInfo.dimensionId),
-            }
-        );
-        bundle.subChunkPackets.push_back(
-            SerializedPacket{
-                PacketIds::SubChunkPacket,
-                buildSingleEntrySubChunkPacket(
-                    dimensionInfo.dimensionId,
-                    0,
-                    4,
-                    0,
-                    std::string_view("\x09\x00\x01\x02", 4)
-                ),
-            }
-        );
-        if (includePersistentSnapshotChunk) {
-            bundle.persistentChunks.push_back("persistent_chunk_snap_payload");
-        }
-        ports::MinimalAddPlayerSpec player;
-        player.runtimeId          = core::protocol::kRecordedPlayerRuntimeId;
-        player.uniqueId           = core::protocol::kRecordedPlayerUniqueId;
-        player.x                  = bundle.context.x;
-        player.y                  = bundle.context.y - core::camera::kPlayerEyeHeight;
-        player.z                  = bundle.context.z;
-        bundle.localPlayerPayload = ports::packetCodec().encodeMinimalAddPlayer(player);
-        return bundle;
-    }
-};
+    );
+    return session;
+}
 
 class FakeReplayBackend final : public playback::testing::StubReplayBackend {
 public:
@@ -369,7 +222,7 @@ public:
         SyncPreview,
     };
 
-    [[nodiscard]] ReplayBackendCapabilities capabilities() const noexcept override { return caps; }
+    [[nodiscard]] ReplayBackendCapabilities       capabilities() const noexcept override { return caps; }
     [[nodiscard]] ports::ServerResourcePackStatus serverResourcePackStatus() const noexcept override {
         return ports::ServerResourcePackStatus::None;
     }
@@ -544,35 +397,47 @@ public:
 
 [[nodiscard]] std::filesystem::path
 recordTwoChunkFullArchive(std::filesystem::path const& replaysDir, bool includeAllV1Actions, int ticksPerChunk = 3) {
-    FakeRecordingBackend recBackend;
-    recBackend.includePersistentSnapshotChunk = includeAllV1Actions;
-    recBackend.viewSampleRate                 = includeAllV1Actions ? 60 : 20;
-
-    RecordingEngine recorder(recBackend, replaysDir);
+    game::fake::ScopedFakeContext context;
+    auto&                         ctx = context.get();
+    if (!game::isOk(game::client::probeStartup(ctx))) return {};
+    auto const session = prepareRecordingSession(ctx);
+    auto       inputs  = makeRecordingInputs(session, includeAllV1Actions);
+    game::fake::setRecordingInputs(ctx, inputs);
+    auto const&      initial = inputs.initialSnapshot->context;
+    game::CameraPose pose{
+        {initial.x, initial.y, initial.z},
+        initial.yaw,
+        initial.pitch,
+        0.0f,
+        initial.fov,
+        true
+    };
+    RecordingEngine recorder(ctx, replaysDir);
     // Reserve the last tick of the second chunk for the closing tick.
     recorder.setChunkDurationTicks(ticksPerChunk);
-    recorder.attachPacketObserver();
+    recorder.openIngress();
+    if (!game::isOk(game::client::installIngress(ctx, recorder.makeIngressCallbacks()))) return {};
 
     std::string err;
-    if (!recorder.startRecording(&err)) {
-        recorder.detachPacketObserver();
-        return {};
-    }
+    if (!recorder.startRecording(&err)) return {};
 
     std::array<uint8_t, 4> const soundBytes{0x52, 0x49, 0x46, 0x46};
     std::array<uint8_t, 3> const statePayload{0x10, 0x20, 0x30};
     std::array<uint8_t, 2> const eventPayload{0xAA, 0xBB};
 
     for (int tick = 0; tick < 2 * ticksPerChunk - 1; ++tick) {
-        recBackend.livePose.x     += 1.5f;
-        recBackend.livePose.yaw   += 5.0f;
-        recBackend.livePose.pitch += 1.0f;
+        pose.position.x += 1.5f;
+        pose.yaw        += 5.0f;
+        pose.pitch      += 1.0f;
 
-        recBackend.queuedPackets.push_back(
-            SerializedPacket{PacketIds::UpdateBlock, "live_block_tick_" + std::to_string(tick)}
+        game::fake::setLiveCameraPose(ctx, pose);
+        auto& delta = inputs.liveDelta;
+        delta       = {};
+        delta.packets.push_back(
+            game::SerializedPacketData{PacketIds::UpdateBlock, "live_block_tick_" + std::to_string(tick)}
         );
-        recBackend.queuedEntityMoves.push_back(
-            EntityMoveSample{
+        delta.entityMoves.push_back(
+            game::EntityMoveSampleData{
                 .actorUniqueId = 5001,
                 .x             = 20.0f + static_cast<float>(tick),
                 .y             = 64.0f,
@@ -587,23 +452,24 @@ recordTwoChunkFullArchive(std::filesystem::path const& replaysDir, bool includeA
         );
 
         if (includeAllV1Actions) {
-            recBackend.queuedCameraSample = RecordingCameraSample{
+            delta.cameraSample = game::RecordingTickDeltaData::CameraSample{
                 .offsetX   = 0.1f * static_cast<float>(tick + 1),
                 .offsetY   = 1.62f,
                 .offsetZ   = -0.2f * static_cast<float>(tick + 1),
                 .fov       = 75.0f + static_cast<float>(tick),
                 .hasView   = true,
-                .viewX     = recBackend.livePose.x,
-                .viewY     = recBackend.livePose.y,
-                .viewZ     = recBackend.livePose.z,
-                .viewYaw   = recBackend.livePose.yaw,
-                .viewPitch = recBackend.livePose.pitch,
+                .viewX     = pose.position.x,
+                .viewY     = pose.position.y,
+                .viewZ     = pose.position.z,
+                .viewYaw   = pose.yaw,
+                .viewPitch = pose.pitch,
             };
 
             if (tick == 0 || tick == 1) {
-                recBackend.queuedPersistentChunks.push_back("persistent_chunk_tick_" + std::to_string(tick));
-                recBackend.queuedPersistentBlockUpdates.push_back(
-                    PersistentBlockUpdateEntry{
+                delta.persistentChunks.push_back("persistent_chunk_tick_" + std::to_string(tick));
+                delta.persistentBlockDimension = session.dimensionId;
+                delta.persistentBlockUpdates.push_back(
+                    game::PersistentBlockUpdateData{
                         .x        = 1 + tick,
                         .y        = 65,
                         .z        = -2,
@@ -611,11 +477,11 @@ recordTwoChunkFullArchive(std::filesystem::path const& replaysDir, bool includeA
                         .blockNbt = "block_nbt_" + std::to_string(tick),
                     }
                 );
-                recBackend.queuedPersistentItemUpdates.push_back(
-                    PersistentItemUpdateEntry{
+                delta.persistentItemUpdates.push_back(
+                    game::PersistentItemUpdateData{
                         .actorUniqueId  = 5001,
                         .actorRuntimeId = 5001u,
-                        .slot           = PersistentItemSlotKind::MainHand,
+                        .slot           = game::PersistentItemSlotKind::MainHand,
                         .wasNonEmpty    = true,
                         .itemNbt        = "item_nbt_" + std::to_string(tick),
                     }
@@ -636,15 +502,20 @@ recordTwoChunkFullArchive(std::filesystem::path const& replaysDir, bool includeA
             );
             (void)recorder.recordModData("test_mod:state", 0u, 1u, 5001, statePayload);
             (void)recorder.recordModData("test_mod:event", 1u, 1u, 5001, eventPayload);
-            recorder.recordLocalViewFrame(0.5f);
+            game::fake::emitLocalViewFrame(ctx, 0.5f);
         }
 
-        recorder.onGameTick(1, 1);
+        game::fake::setRecordingInputs(ctx, inputs);
+        game::fake::emitClientTick(ctx, {.tickIndex = static_cast<uint64_t>(tick + 1), .guard = session.guard});
     }
+    inputs.liveDelta = {};
+    game::fake::setRecordingInputs(ctx, std::move(inputs));
 
     std::filesystem::path savedPath;
     bool const            saved = recorder.stopAndSave(&savedPath, &err);
-    recorder.detachPacketObserver();
+    EXPECT_TRUE(game::isOk(game::client::detachIngress(ctx)));
+    EXPECT_TRUE(game::isOk(game::client::quiesceCallbacks(ctx)));
+    recorder.closeIngress();
     return saved ? savedPath : std::filesystem::path{};
 }
 
@@ -834,23 +705,34 @@ TEST(ReplayEngineTest, DimensionTransitionTicksReportedFromRecordedArchive) {
     std::filesystem::path const replaysDir = temp.child("replays");
     std::filesystem::create_directories(replaysDir);
 
-    FakeRecordingBackend recBackend;
-    RecordingEngine      recorder(recBackend, replaysDir);
-    recorder.attachPacketObserver();
+    game::fake::ScopedFakeContext context;
+    auto&                         ctx = context.get();
+    ASSERT_TRUE(game::isOk(game::client::probeStartup(ctx)));
+    auto session = prepareRecordingSession(ctx);
+    game::fake::setRecordingInputs(ctx, makeRecordingInputs(session, false));
+    RecordingEngine recorder(ctx, replaysDir);
+    recorder.openIngress();
+    ASSERT_TRUE(game::isOk(game::client::installIngress(ctx, recorder.makeIngressCallbacks())));
 
     std::string err;
     ASSERT_TRUE(recorder.startRecording(&err)) << err;
+    game::fake::emitClientTick(ctx, {.tickIndex = 1, .guard = session.guard});
+    game::fake::emitClientTick(ctx, {.tickIndex = 2, .guard = session.guard});
 
-    recorder.onGameTick(1, 0);
-    recorder.onGameTick(1, 0);
-
-    recBackend.dimensionInfo = RecordingDimensionInfo{1, 0, 128, "minecraft:nether", true};
-    recorder.onGameTick(1, 0);
-    recorder.onGameTick(1, 0);
+    session.dimensionId = session.guard.dimensionId = 1;
+    session.dimensionMinHeight                      = 0;
+    session.dimensionMaxHeight                      = 128;
+    session.dimensionName                           = "minecraft:nether";
+    game::fake::setRecordingInputs(ctx, makeRecordingInputs(session, false));
+    game::fake::emitSessionChanged(ctx, session);
+    game::fake::emitClientTick(ctx, {.tickIndex = 3, .guard = session.guard});
+    game::fake::emitClientTick(ctx, {.tickIndex = 4, .guard = session.guard});
 
     std::filesystem::path savedPath;
     ASSERT_TRUE(recorder.stopAndSave(&savedPath, &err)) << err;
-    recorder.detachPacketObserver();
+    ASSERT_TRUE(game::isOk(game::client::detachIngress(ctx)));
+    ASSERT_TRUE(game::isOk(game::client::quiesceCallbacks(ctx)));
+    recorder.closeIngress();
 
     FakeReplayBackend replayBackend;
     ReplayEngine      replay(replayBackend);

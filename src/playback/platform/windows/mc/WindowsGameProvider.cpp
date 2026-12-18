@@ -1169,6 +1169,16 @@ Status unregisterOverlayRenderer(Context& c, IOverlayRenderer& renderer) {
     std::erase(c.overlays, &renderer);
     return okStatus();
 }
+bool canCaptureFrame(Context& c, bool forExport) {
+    std::shared_ptr<const Bindings> b;
+    {
+        std::lock_guard lock(c.mutex);
+        if (c.released || forExport) return false;
+        b = c.bindings;
+    }
+    if (!b || !b->requestThumbnailCapture) return false;
+    return b->hasThumbnailCapture ? b->hasThumbnailCapture() : true;
+}
 Result<Ticket>
 requestFrameCapture(Context& c, FrameCaptureRequest request, std::function<void(FrameCaptureReceipt)> completion) {
     constexpr auto name = "render.requestFrameCapture";

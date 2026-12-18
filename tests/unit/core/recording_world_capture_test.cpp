@@ -393,8 +393,23 @@ struct ScopedThumbnailCodec final : ports::IImageCodec {
     }
 };
 
+TEST_F(RecordingWorldCaptureTest, ThumbnailProviderIsIndependentOfScreenPreview) {
+    ScopedThumbnailCodec     codec;
+    game::CapabilitySnapshot caps;
+    caps.screenPreview.available = true;
+    game::fake::setCapabilities(ctx, caps);
+    game::fake::setFrameCaptureAvailable(ctx, false);
+    EXPECT_FALSE(capture.hasThumbnailProvider());
+
+    caps.screenPreview.available = false;
+    game::fake::setCapabilities(ctx, caps);
+    game::fake::setFrameCaptureAvailable(ctx, true);
+    EXPECT_TRUE(capture.hasThumbnailProvider());
+}
+
 TEST_F(RecordingWorldCaptureTest, RejectsLateThumbnailReceiptAndEncodesOnlyFreshFrame) {
     enterWorld();
+    game::fake::setFrameCaptureAvailable(ctx, true);
     ScopedThumbnailCodec        codec;
     std::filesystem::path const path{"thumbnail.png"};
     ASSERT_TRUE(capture.hasThumbnailProvider());

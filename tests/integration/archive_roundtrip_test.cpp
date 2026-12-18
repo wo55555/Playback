@@ -1,5 +1,4 @@
 #include "playback/core/format/PlaybackArchiveReader.h"
-#include "playback/core/recording/GameRuntimeRecordingBackend.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/recording/ReplayArchiveExporter.h"
 #include "playback/core/replay/GameRuntimeReplayBackend.h"
@@ -7,7 +6,6 @@
 #include "testing/playback_archive_writer.h"
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -30,6 +28,7 @@
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"
 
+#include "fakes/FakeGame.h"
 #include "testing/builders/test_data_builders.h"
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
@@ -51,7 +50,6 @@ using core::format::ReplayPacketEvent;
 using core::format::ReplayTickBatch;
 using ports::MinimalAddPlayerSpec;
 namespace PacketIds = core::protocol::PacketIds;
-using core::recording::GameRuntimeRecordingBackend;
 using core::recording::RecordingEngine;
 using core::recording::ReplayArchiveExporter;
 using core::replay::ReplayEngine;
@@ -218,32 +216,56 @@ void writeSampleArchiveWithWriter(
     EXPECT_FALSE(writer.isActive());
 }
 
-void recordSampleSessionArchive(
-    FakeGameRuntime&             runtime,
-    std::filesystem::path const& replaysDir,
-    std::filesystem::path&       outSavedPath
-) {
-    if (!runtime.localIdentity.isValid()) {
-        runtime.localIdentity = ports::LocalIdentitySnapshot{
-            .worldSessionId = runtime.sessionId,
-            .uniqueId       = -1001,
-            .runtimeId      = 1001ULL,
-            .uuid           = std::array<
-                          uint8_t,
-                          16>{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x47, 0x08, 0x89, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10},
-            .name            = "Recorder",
-            .playerAvailable = true,
-        };
-    }
-    GameRuntimeRecordingBackend recBackend(runtime);
-    RecordingEngine             recorder(recBackend, replaysDir);
-    recorder.attachPacketObserver();
-    EXPECT_TRUE(runtime.packetCaptureEnabled);
+void recordSampleSessionArchive(std::filesystem::path const& replaysDir, std::filesystem::path& outSavedPath) {
+    game::fake::ScopedFakeContext context;
+    auto&                         ctx = context.get();
+    game::fake::setGameVersion(ctx, "1.26.60");
+    // Keep world snapshots disabled so the baseline comes from the passive packet cache.
+    game::CapabilitySnapshot caps{};
+    caps.packetCapture.available = caps.packetCodec.available = caps.clientTick.available = true;
+    caps.observerPose.available                                                           = true;
+    game::fake::setCapabilities(ctx, caps);
+    ASSERT_TRUE(game::isOk(game::client::probeStartup(ctx)));
+    game::SessionState session;
+    session.guard   = game::fake::advanceWorldGuard(ctx, 0);
+    session.inWorld = session.worldReady = session.networkReady = true;
+    session.playerAvailable = session.clientAvailable = session.readyToRender = true;
+    session.localIdentityTrusted = session.hasDimensionHeightRange = true;
+    session.localActorId                                           = -1001;
+    session.localRuntimeId                                         = 1001;
+    session.localPlayerUuid                                        = game::UuidBytes{
+                                               {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x47, 0x08, 0x89, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10}
+    };
+    session.worldName = "ArchiveWorld";
+    game::fake::setSessionState(ctx, session);
+    game::CameraPose pose{
+        {12.5f, 70.0f, -8.25f},
+        45.0f,
+        -10.0f,
+        0.0f,
+        70.0f,
+        true
+    };
+    game::fake::setLiveCameraPose(ctx, pose);
+    game::fake::RecordingInputs inputs;
+    inputs.protocolVersion = 944;
+    game::fake::setRecordingInputs(ctx, inputs);
+    RecordingEngine recorder(ctx, replaysDir);
+    recorder.openIngress();
+    ASSERT_TRUE(game::isOk(game::client::installIngress(ctx, recorder.makeIngressCallbacks())));
+    recorder.syncPassiveCapture(session.inWorld, false);
+    EXPECT_TRUE(game::fake::recordingState(ctx).packetCaptureEnabled);
+    auto const emit = [&ctx](uint16_t id, std::string_view bytes) {
+        game::fake::emitPacket(
+            ctx,
+            {.packetId = id, .data = reinterpret_cast<uint8_t const*>(bytes.data()), .size = bytes.size()}
+        );
+    };
 
     // Passive baseline capture before recording begins.
-    runtime.emitInboundPacket(PacketIds::StartGame, "sg_payload");
-    runtime.emitInboundPacket(PacketIds::FullChunkData, "chunk_0_payload");
-    runtime.emitInboundPacket(
+    emit(PacketIds::StartGame, "sg_payload");
+    emit(PacketIds::FullChunkData, "chunk_0_payload");
+    emit(
         PacketIds::SubChunkPacket,
         buildSingleEntrySubChunkPacket(0, 0, 4, 0, std::string_view("\x09\x00\x01\x02", 4))
     );
@@ -260,16 +282,22 @@ void recordSampleSessionArchive(
     aliceSpec.x         = 18.0f;
     aliceSpec.y         = 64.0f;
     aliceSpec.z         = -4.0f;
-    runtime.emitInboundPacket(PacketIds::AddPlayer, ports::packetCodec().encodeMinimalAddPlayer(aliceSpec));
-    runtime.emitInboundPacket(PacketIds::SetTime, "set_time_active");
-    runtime.emitInboundPacket(PacketIds::UpdateBlock, "block_update_tick_0");
+    emit(PacketIds::AddPlayer, ports::packetCodec().encodeMinimalAddPlayer(aliceSpec));
+    emit(PacketIds::SetTime, "set_time_active");
+    emit(PacketIds::UpdateBlock, "block_update_tick_0");
 
-    recorder.onGameTick(20, 3);
-    runtime.livePose.x = 16.0f;
-    recorder.onGameTick(20, 0);
+    for (uint64_t tick = 1; tick <= 40; ++tick) {
+        if (tick == 21) {
+            pose.position.x = 16.0f;
+            game::fake::setLiveCameraPose(ctx, pose);
+        }
+        game::fake::emitClientTick(ctx, {.tickIndex = tick, .guard = session.guard});
+    }
 
     ASSERT_TRUE(recorder.stopAndSave(&outSavedPath, &err)) << err;
-    recorder.detachPacketObserver();
+    ASSERT_TRUE(game::isOk(game::client::detachIngress(ctx)));
+    ASSERT_TRUE(game::isOk(game::client::quiesceCallbacks(ctx)));
+    recorder.closeIngress();
     ASSERT_TRUE(std::filesystem::is_regular_file(outSavedPath));
 }
 
@@ -492,25 +520,11 @@ TEST(ArchiveRoundtripTest, RecordingEngineCapturesBaselineAndActivePacketsToArch
     ScopedFakePlatformHost scopedHost(host);
     ScopedLibzipPort       zipPort;
 
-    FakeGameRuntime runtime;
-    runtime.caps = RuntimeCapabilities{
-        .packetCapture = true,
-        .packetReplay  = true,
-        .worldLaunch   = true,
-        .nativeUi      = true,
-        .packetCodec   = true,
-        .clientTick    = true,
-    };
-    runtime.worldsRoot = temp.child("worlds");
-    runtime.inWorld    = true;
-    runtime.livePose   = LivePose{12.5f, 70.0f, -8.25f, 45.0f, -10.0f, 70.0f, true};
-
     std::filesystem::path const replaysDir = temp.child("replays");
     std::filesystem::create_directories(replaysDir);
-    std::filesystem::create_directories(runtime.worldsRoot);
 
     std::filesystem::path savedPath;
-    recordSampleSessionArchive(runtime, replaysDir, savedPath);
+    recordSampleSessionArchive(replaysDir, savedPath);
 
     std::string           err;
     PlaybackArchiveReader reader;
@@ -544,10 +558,10 @@ TEST(ArchiveRoundtripTest, ReplayEnginePlaysBackRecordedEntitiesAndChunks) {
     std::filesystem::create_directories(runtime.worldsRoot);
 
     std::filesystem::path savedPath;
-    recordSampleSessionArchive(runtime, replaysDir, savedPath);
+    recordSampleSessionArchive(replaysDir, savedPath);
 
     core::replay::GameRuntimeReplayBackend replayBackend(runtime);
-    ReplayEngine session(replayBackend);
+    ReplayEngine                           session(replayBackend);
     ASSERT_TRUE(session.start(savedPath));
     EXPECT_TRUE(session.isActive());
     EXPECT_TRUE(session.isReplayWorldTransitioning());

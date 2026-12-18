@@ -2,15 +2,15 @@
 #include "playback/platform/windows/runtime/WindowCloseGuard.h"
 
 #include "playback/audio/PreviewAudio.h"
-#include "playback/platform/windows/editor/ReplayUI.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/platform/windows/Playback.h"
+#include "playback/platform/windows/editor/ReplayUI.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/compat/ClientLevelCompat.h"
+#include "playback/platform/windows/mc/WindowsProviderBindings.h"
 #include "playback/platform/windows/recording/WindowsChunkMutationBarrier.h"
-#include "playback/platform/windows/recording/WindowsRecordingHost.h"
 #include "playback/platform/windows/render/WindowsReplayMouseHook.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/PlatformHost.h"
@@ -37,6 +37,13 @@ using namespace playback::replay;
 
 namespace {
 
+namespace mc = platform::windows::mc;
+
+int64_t steadyTimeNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 std::atomic_bool               gClientTickHooksInstalled{false};
 std::mutex                     gClientTickLifecycleMutex;
 std::mutex                     gOfflineTickGateMutex;
@@ -61,11 +68,13 @@ struct NativeLevelTickScope {
 
 void tickPlayback() {
     switch (playback::Playback::getInstance().getMode()) {
-    case playback::PlaybackMode::Record:
-        if (auto* host = platform::windows::recording::tryActiveRecordingHost()) {
-            host->onClientTick();
-        }
+    case playback::PlaybackMode::Record: {
+        static thread_local uint64_t tickIndex{};
+        auto&                        context = game::activeContext();
+        game::TickSample const tickSample{++tickIndex, 0.05, steadyTimeNs(), game::client::sessionState(context).guard};
+        mc::dispatchClientTick(context, tickSample);
         break;
+    }
     case playback::PlaybackMode::Replay:
         if (auto* bridge = tryActiveReplayHookBridge()) {
             bridge->tick();
@@ -139,9 +148,10 @@ void finishClientUpdate(ClientInstance& self, bool isInitFinished) {
     if (bridge) {
         bridge->updateControlPlane();
     }
-    if (auto* host = platform::windows::recording::tryActiveRecordingHost()) {
-        host->onClientUpdate();
-    }
+    auto& context = game::activeContext();
+    mc::pumpPendingGameTasks(context);
+    game::ClientUpdateSample const updateSample{steadyTimeNs(), game::client::sessionState(context).guard};
+    mc::dispatchClientUpdate(context, updateSample);
     audio::preview::update(
         session && session->isActive(),
         session && session->isPaused(),

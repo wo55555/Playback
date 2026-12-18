@@ -79,6 +79,8 @@ struct State {
     std::deque<Capture>                              captures;
     std::size_t                                      maxCaptures{8};
     std::size_t                                      captureCount{};
+    bool                                             thumbnailFrameCaptureAvailable{false};
+    bool                                             exportFrameCaptureAvailable{false};
     std::optional<double>                            clock;
     bool                                             eco{};
     std::optional<float>                             gain;
@@ -109,6 +111,9 @@ struct State {
     State() {
         session.guard.generation = generation;
         caps.gameVersion         = version;
+    }
+    bool canCaptureFrame(bool forExport) const {
+        return !released && (forExport ? exportFrameCaptureAvailable : thumbnailFrameCaptureAvailable);
     }
     Ticket issue() { return {generation, ++sequence}; }
     Error  error(ErrorCode code, std::string primitive, std::string reason) const {
@@ -440,7 +445,9 @@ Status probeStartup(Context& c) {
         c.sequence                 = 0;
         c.results.clear();
         c.nextPick.reset();
-        c.released = false;
+        c.thumbnailFrameCaptureAvailable = false;
+        c.exportFrameCaptureAvailable    = false;
+        c.released                       = false;
     }
     return c.probe;
 }
@@ -1056,12 +1063,16 @@ Status unregisterOverlayRenderer(Context& c, IOverlayRenderer& renderer) {
     c.renderer = nullptr;
     return okStatus();
 }
+bool canCaptureFrame(Context& ctx, bool forExport) {
+    Lock lock(ctx.mutex);
+    return ctx.canCaptureFrame(forExport);
+}
 Result<Ticket>
 requestFrameCapture(Context& c, FrameCaptureRequest request, std::function<void(FrameCaptureReceipt)> completion) {
     Lock lock(c.mutex);
     if (!completion) return c.error(ErrorCode::InvalidArgument, __func__, "missing callback");
     if (c.resetting || c.released) return c.error(ErrorCode::Rejected, __func__, "context closed");
-    if (!c.caps.screenPreview.available) return c.unavailable(c.caps.screenPreview, __func__);
+    if (!c.canCaptureFrame(request.forExport)) return c.error(ErrorCode::Unavailable, __func__, "capture unavailable");
     if (!request.targetWidth) request.targetWidth = c.surface.width;
     if (!request.targetHeight) request.targetHeight = c.surface.height;
     if (!request.targetWidth || !request.targetHeight
@@ -1254,10 +1265,17 @@ void setAllCapabilitiesAvailable(Context& c, bool enabled, std::string reason) {
     set(caps.packetCodec, "packetCodec");
     set(caps.packEmbedding, "packEmbedding");
     set(caps.asyncExport, "asyncExport");
+    c.thumbnailFrameCaptureAvailable = enabled;
+    c.exportFrameCaptureAvailable    = enabled;
 }
 void setMaxPendingTasks(Context& c, std::size_t n) {
     Lock lock(c.mutex);
     c.maxTasks = n;
+}
+void setFrameCaptureAvailable(Context& ctx, bool available, bool forExport) {
+    Lock lock(ctx.mutex);
+    if (forExport) ctx.exportFrameCaptureAvailable = available;
+    else ctx.thumbnailFrameCaptureAvailable = available;
 }
 void setMaxPendingCaptures(Context& c, std::size_t n) {
     Lock lock(c.mutex);

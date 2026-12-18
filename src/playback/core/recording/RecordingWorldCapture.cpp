@@ -4,6 +4,7 @@
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/recording/RecordingSnapshotReadiness.h"
 #include "playback/game/Render.h"
 #include "playback/game/System.h"
 #include "playback/game/View.h"
@@ -90,56 +91,6 @@ LocalIdentity localIdentity(game::SessionState const& state) {
     if (state.localRuntimeId) result.runtimeId = state.localRuntimeId;
     if (state.localPlayerUuid) result.uuid = std::to_array(state.localPlayerUuid->bytes);
     return result;
-}
-
-struct SnapshotReadinessResult {
-    RecordingSnapshotStatus status{RecordingSnapshotStatus::Ready};
-    std::string             reason;
-};
-
-[[nodiscard]] inline RecordingDimensionInfo
-resolveRecordingDimensionInfo(int32_t dimensionId, game::SessionState const* runtimeDim = nullptr) {
-    if (dimensionId < 0) return {dimensionId, -64, 320, {}, false, true};
-
-    bool const hasRange = runtimeDim && runtimeDim->hasDimensionHeightRange
-                       && runtimeDim->dimensionMinHeight < runtimeDim->dimensionMaxHeight;
-    RecordingDimensionInfo info;
-    switch (dimensionId) {
-    case 0:
-        info = {0, -64, 320, "Overworld", true};
-        break;
-    case 1:
-        info = {1, 0, 128, "Nether", true};
-        break;
-    case 2:
-        info = {2, 0, 256, "TheEnd", true};
-        break;
-    default:
-        if (!hasRange) return {dimensionId, -64, 320, "unknown:" + std::to_string(dimensionId), true, true};
-        info = {dimensionId, 0, 0, "dimension:" + std::to_string(dimensionId), true};
-        break;
-    }
-    if (hasRange) {
-        info.minHeight = runtimeDim->dimensionMinHeight;
-        info.maxHeight = runtimeDim->dimensionMaxHeight;
-    }
-    if (runtimeDim && !runtimeDim->dimensionName.empty()) info.name = runtimeDim->dimensionName;
-    return info;
-}
-
-[[nodiscard]] inline SnapshotReadinessResult
-evaluateSnapshotReadiness(game::SessionState const& session, bool pendingDimensionSnapshot) {
-    using Status = RecordingSnapshotStatus;
-    if (!session.inWorld) return {Status::NotReady, "World is not ready for replay snapshot"};
-    if (session.loadingScreenVisible || session.waitingForDimensionAck) {
-        return {Status::Pending, "Waiting for dimension transition to complete"};
-    }
-    auto const waiting = pendingDimensionSnapshot ? Status::Pending : Status::NotReady;
-    if (!session.playerAvailable || !session.clientAvailable || !session.readyToRender) {
-        return {waiting, "Waiting for local player and renderer readiness"};
-    }
-    if (session.dimensionId < 0) return {waiting, "Waiting for valid local dimension"};
-    return {};
 }
 
 template <class To, class From>
@@ -295,7 +246,10 @@ void RecordingWorldCapture::setReplayModeProvider(std::function<bool()> fn) {
 }
 
 RecordingCapabilities RecordingWorldCapture::capabilities() const noexcept {
-    auto const caps = game::client::capabilitySnapshot(mContext);
+    return capabilitiesFrom(game::client::capabilitySnapshot(mContext));
+}
+
+RecordingCapabilities RecordingWorldCapture::capabilitiesFrom(game::CapabilitySnapshot const& caps) noexcept {
     return {
         .packetCapture                  = caps.packetCapture.available,
         .packetCodec                    = caps.packetCodec.available,
@@ -351,7 +305,7 @@ RecordingDimensionInfo RecordingWorldCapture::currentDimension() const {
         std::lock_guard lock(mMutex);
         trackedDimensionId = mCurrentDimensionId;
     }
-    return resolveRecordingDimensionInfo(trackedDimensionId, nullptr);
+    return resolveRecordingDimensionInfo(trackedDimensionId, static_cast<game::SessionState const*>(nullptr));
 }
 
 int64_t RecordingWorldCapture::currentLocalPlayerRuntimeId() const {
@@ -653,7 +607,7 @@ struct RecordingWorldCapture::ThumbnailCapture {
 };
 
 bool RecordingWorldCapture::hasThumbnailProvider() const noexcept {
-    return ports::hasImageCodec() && game::client::capabilitySnapshot(mContext).screenPreview.available;
+    return ports::hasImageCodec() && game::render::canCaptureFrame(mContext, false);
 }
 
 void RecordingWorldCapture::requestThumbnailCapture(uint64_t sessionId) {

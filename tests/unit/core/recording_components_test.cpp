@@ -12,6 +12,7 @@
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/core/recording/RecordingNaming.h"
 #include "playback/core/recording/RecordingSnapshotReadiness.h"
+#include "playback/game/Client.h"
 #include "playback/packet/CustomPacketFilter.h"
 #include "playback/packet/PacketLifecycle.h"
 #include "playback/ports/NativeRecordingPorts.h"
@@ -1055,6 +1056,71 @@ TEST(DeferredSensitivePacketQueueTest, HoldsResolvedPacketsUntilDimensionPromoti
     ASSERT_EQ(ready.size(), 1u);
     EXPECT_EQ(ready.front().payload, codec.encodeRemoveActor(7));
     EXPECT_EQ(queue.pendingBytes(), 0u);
+}
+
+TEST(RecordingSnapshotReadinessTest, SessionStateDistinguishesTransitionAndMissingPrerequisites) {
+    using Session = game::SessionState;
+    using Status  = RecordingSnapshotStatus;
+    Session ready;
+    ready.inWorld = ready.playerAvailable = ready.clientAvailable = ready.readyToRender = true;
+    for (bool pending : {false, true}) {
+        auto const result = evaluateSnapshotReadiness(ready, pending);
+        EXPECT_EQ(result.status, Status::Ready);
+        EXPECT_TRUE(result.reason.empty());
+        auto outside                 = ready;
+        outside.inWorld              = false;
+        outside.loadingScreenVisible = true;
+        EXPECT_EQ(evaluateSnapshotReadiness(outside, pending).status, Status::NotReady);
+        for (auto flag : {&Session::loadingScreenVisible, &Session::waitingForDimensionAck}) {
+            auto transitioning            = ready;
+            transitioning.*flag           = true;
+            transitioning.playerAvailable = false;
+            EXPECT_EQ(evaluateSnapshotReadiness(transitioning, pending).status, Status::Pending);
+        }
+        auto const waiting = pending ? Status::Pending : Status::NotReady;
+        for (auto flag : {&Session::playerAvailable, &Session::clientAvailable, &Session::readyToRender}) {
+            auto missing  = ready;
+            missing.*flag = false;
+            EXPECT_EQ(evaluateSnapshotReadiness(missing, pending).status, waiting);
+        }
+        auto invalid        = ready;
+        invalid.dimensionId = -1;
+        EXPECT_EQ(evaluateSnapshotReadiness(invalid, pending).status, waiting);
+    }
+}
+
+TEST(RecordingSnapshotReadinessTest, SessionStateHonorsHeightRangeAndDegradationFlags) {
+    game::SessionState session;
+    session.dimensionId        = 42;
+    session.dimensionName      = "Extended";
+    session.dimensionMinHeight = -16;
+    session.dimensionMaxHeight = 512;
+    auto const fallback        = resolveRecordingDimensionInfo(session.dimensionId, &session);
+    EXPECT_TRUE(fallback.valid);
+    EXPECT_TRUE(fallback.degradedDimensionRange);
+    EXPECT_EQ(fallback.name, "unknown:42");
+    EXPECT_EQ(fallback.minHeight, -64);
+    EXPECT_EQ(fallback.maxHeight, 320);
+    session.hasDimensionHeightRange = true;
+    for (bool degraded : {false, true}) {
+        session.degradedDimensionRange = degraded;
+        auto const info                = resolveRecordingDimensionInfo(session.dimensionId, &session);
+        EXPECT_TRUE(info.valid);
+        EXPECT_EQ(info.dimensionId, session.dimensionId);
+        EXPECT_EQ(info.degradedDimensionRange, degraded);
+        EXPECT_EQ(info.name, session.dimensionName);
+        EXPECT_EQ(info.minHeight, -16);
+        EXPECT_EQ(info.maxHeight, 512);
+    }
+    session.degradedDimensionRange = false;
+    session.dimensionMaxHeight     = session.dimensionMinHeight;
+    EXPECT_TRUE(resolveRecordingDimensionInfo(42, &session).degradedDimensionRange);
+    session.dimensionName.clear();
+    auto const nether = resolveRecordingDimensionInfo(1, &session);
+    EXPECT_EQ(nether.name, "Nether");
+    EXPECT_EQ(nether.minHeight, 0);
+    EXPECT_EQ(nether.maxHeight, 128);
+    EXPECT_FALSE(resolveRecordingDimensionInfo(-1, &session).valid);
 }
 
 TEST(RecordingSnapshotReadinessTest, DistinguishesInitialAndPendingDimensionSnapshots) {

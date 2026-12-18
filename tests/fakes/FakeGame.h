@@ -39,6 +39,7 @@ void       setCapabilities(Context&, CapabilitySnapshot);
 void       setAllCapabilitiesAvailable(Context&, bool, std::string reason = {});
 void       setMaxPendingTasks(Context&, std::size_t);
 void       setMaxPendingCaptures(Context&, std::size_t);
+void       setFrameCaptureAvailable(Context& ctx, bool available, bool forExport = false);
 void       setMaxPendingPicks(Context&, std::size_t);
 void       setSessionState(Context&, SessionState);
 WorldGuard advanceWorldGuard(Context&, std::int32_t dimensionId);

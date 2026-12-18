@@ -31,16 +31,17 @@ public:
     explicit RecordingWorldCapture(game::Context& context);
     void setReplayModeProvider(std::function<bool()> fn);
 
-    [[nodiscard]] RecordingCapabilities  capabilities() const noexcept;
-    [[nodiscard]] bool                   isReplayMode() const noexcept;
-    [[nodiscard]] bool                   isInWorld() const noexcept;
-    [[nodiscard]] bool                   isInWorldForThumbnail() const noexcept;
-    [[nodiscard]] std::string            currentWorldName() const;
-    [[nodiscard]] RecordingViewRotation  readLocalViewRotation() const;
-    [[nodiscard]] int                    localViewSampleRate() const noexcept;
-    [[nodiscard]] RecordingDimensionInfo currentDimension() const;
-    [[nodiscard]] int64_t                currentLocalPlayerRuntimeId() const;
-    [[nodiscard]] LivePoseSample         readLivePose() const;
+    [[nodiscard]] RecordingCapabilities        capabilities() const noexcept;
+    [[nodiscard]] static RecordingCapabilities capabilitiesFrom(game::CapabilitySnapshot const& snapshot) noexcept;
+    [[nodiscard]] bool                         isReplayMode() const noexcept;
+    [[nodiscard]] bool                         isInWorld() const noexcept;
+    [[nodiscard]] bool                         isInWorldForThumbnail() const noexcept;
+    [[nodiscard]] std::string                  currentWorldName() const;
+    [[nodiscard]] RecordingViewRotation        readLocalViewRotation() const;
+    [[nodiscard]] int                          localViewSampleRate() const noexcept;
+    [[nodiscard]] RecordingDimensionInfo       currentDimension() const;
+    [[nodiscard]] int64_t                      currentLocalPlayerRuntimeId() const;
+    [[nodiscard]] LivePoseSample               readLivePose() const;
 
     void onRecordingPaused(bool paused);
     void setPacketCaptureEnabled(bool enabled);

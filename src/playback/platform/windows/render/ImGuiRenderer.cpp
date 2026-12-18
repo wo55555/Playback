@@ -245,6 +245,57 @@ void freeSrv(
     if (idx < used.size()) used[idx] = false;
 }
 
+using ThumbnailCompletion = std::function<void(game::FrameCaptureReceipt)>;
+
+// Declare before the capture lock so cancellation never calls the receiver under that lock.
+struct ThumbnailCancellation {
+    ThumbnailCompletion completion;
+
+    ~ThumbnailCancellation() {
+        if (!completion) return;
+        try {
+            game::FrameCaptureReceipt receipt;
+            receipt.error = game::makeError(
+                game::ErrorCode::Cancelled,
+                game::system::gameVersion(game::activeContext()),
+                "render.requestFrameCapture",
+                "Thumbnail capture cancelled"
+            );
+            completion(std::move(receipt));
+        } catch (...) {
+            ports::logWarn("Thumbnail cancellation callback failed");
+        }
+    }
+};
+
+game::FrameCaptureReceipt thumbnailReceipt(visuals::CapturedFrame const& frame) {
+    game::FrameCaptureReceipt receipt;
+    if (!frame.width || !frame.height || uint64_t{frame.width} * 4 > frame.rowPitch
+        || uint64_t{frame.rowPitch} * frame.height > frame.pixels.size()) {
+        receipt.error = game::makeError(
+            game::ErrorCode::Failed,
+            game::system::gameVersion(game::activeContext()),
+            "render.requestFrameCapture",
+            "Invalid thumbnail readback"
+        );
+        return receipt;
+    }
+    receipt.width  = visuals::kReplayThumbnailWidth;
+    receipt.height = visuals::kReplayThumbnailHeight;
+    receipt.rgbaBytes.resize(size_t{receipt.width} * receipt.height * 4);
+    auto const* pixels = reinterpret_cast<uint8_t const*>(frame.pixels.data());
+    for (uint32_t y = 0; y < receipt.height; ++y) {
+        auto const* row = pixels + (uint64_t{y} * frame.height / receipt.height) * frame.rowPitch;
+        for (uint32_t x = 0; x < receipt.width; ++x) {
+            auto const* source = row + (uint64_t{x} * frame.width / receipt.width) * 4;
+            auto*       target = receipt.rgbaBytes.data() + (size_t{y} * receipt.width + x) * 4;
+            std::memcpy(target, source, 4);
+            if (frame.pixelFormat == visuals::FramePixelFormat::Bgra8) std::swap(target[0], target[2]);
+        }
+    }
+    return receipt;
+}
+
 } // namespace
 
 struct ImGuiRenderer::Impl {
@@ -256,19 +307,38 @@ struct ImGuiRenderer::Impl {
     std::mutex                              captureMutex;
     std::optional<visuals::FrameTapSession> captureSession;
     uint64_t                                thumbnailSessionId{0};
+    ThumbnailCompletion                     thumbnailCompletion;
     visuals::CaptureArbitrator              captureArbitrator;
     uint32_t                                exportCaptureCapacity{};
     uint32_t                                exportCaptureDownsample{1};
     std::optional<uint32_t>                 exportCaptureAlphaKey;
     uint32_t                                exportCaptureReopenCapacity{};
 
-    void cancelCaptureLocked() {
+    void cancelCaptureLocked(ThumbnailCancellation& cancelled) {
+        cancelled.completion.swap(thumbnailCompletion);
         if (captureSession) {
             frameTap.cancel(*captureSession);
             frameTap.close(*captureSession);
             captureSession.reset();
         }
         thumbnailSessionId = 0;
+    }
+
+    void collectThumbnail() {
+        ThumbnailCancellation                 pending;
+        std::optional<visuals::CapturedFrame> frame;
+        {
+            std::scoped_lock lock(captureMutex);
+            if (!thumbnailCompletion || !captureSession) return;
+            auto const status = frameTap.status(*captureSession);
+            if (status.state == visuals::FrameTapState::Active && !status.bufferedFrames) return;
+            frame = frameTap.tryPop(*captureSession);
+            cancelCaptureLocked(pending);
+        }
+        if (!frame) return;
+        auto receipt  = thumbnailReceipt(*frame);
+        auto complete = std::exchange(pending.completion, {});
+        complete(std::move(receipt));
     }
 
     void syncCaptureArbitratorLocked() noexcept {
@@ -1141,14 +1211,15 @@ struct ImGuiRenderer::Impl {
         }
         if (!destroyExportSurface()) return false;
         thumbnailLoader.reset();
-        bool const hadRenderer = initialized || d3d11Initialized;
+        bool const            hadRenderer = initialized || d3d11Initialized;
+        ThumbnailCancellation cancelled;
         {
             std::scoped_lock lock(captureMutex);
             // Export capture must survive the renderer rebuild that export setup triggers; thumbnails need not.
             if (captureSession && exportCaptureCapacity != 0) {
                 exportCaptureReopenCapacity = exportCaptureCapacity;
             }
-            cancelCaptureLocked();
+            cancelCaptureLocked(cancelled);
             syncCaptureArbitratorLocked();
         }
         shutdownD3D11(frameTapError, frameTapMessage);
@@ -1366,29 +1437,35 @@ void ImGuiRenderer::setViewModels(
 
 void ImGuiRenderer::requestReplayThumbnailCapture() { requestReplayThumbnailCapture(0); }
 
-void ImGuiRenderer::requestReplayThumbnailCapture(uint64_t sessionId) {
-    if (sessionId == 0) return;
-    std::scoped_lock lock(mImpl->captureMutex);
+void ImGuiRenderer::requestReplayThumbnailCapture(uint64_t sessionId) { (void)requestThumbnailReceipt(sessionId, {}); }
+
+bool ImGuiRenderer::requestThumbnailReceipt(uint64_t sessionId, ThumbnailCompletion completion) {
+    if (sessionId == 0) return false;
+    ThumbnailCancellation cancelled;
+    std::scoped_lock      lock(mImpl->captureMutex);
     // Thumbnails and export share one frame tap session, so a thumbnail must never displace a running export.
-    if (!mImpl->captureArbitrator.canStartThumbnail()) return;
-    mImpl->cancelCaptureLocked();
+    if (!mImpl->captureArbitrator.canStartThumbnail()) return false;
+    mImpl->cancelCaptureLocked(cancelled);
     visuals::FrameTapSession session;
     auto const               opened = mImpl->frameTap.open({1, 1, true}, session);
-    if (opened != visuals::FrameTapOpenResult::Opened) return;
+    if (opened != visuals::FrameTapOpenResult::Opened) return false;
     visuals::FrameTicket const ticket{0, 0, 1};
     if (mImpl->frameTap.tryArm(session, ticket) != visuals::FrameTapArmResult::Armed) {
         mImpl->frameTap.close(session);
-        return;
+        return false;
     }
-    mImpl->captureSession     = session;
-    mImpl->thumbnailSessionId = sessionId;
+    mImpl->captureSession      = session;
+    mImpl->thumbnailSessionId  = sessionId;
+    mImpl->thumbnailCompletion = std::move(completion);
+    return true;
 }
 
 void ImGuiRenderer::cancelReplayThumbnailCapture(uint64_t sessionId) {
-    std::scoped_lock lock(mImpl->captureMutex);
+    ThumbnailCancellation cancelled;
+    std::scoped_lock      lock(mImpl->captureMutex);
     if (!mImpl->captureArbitrator.canSaveThumbnail()) return;
     if (mImpl->thumbnailSessionId != 0 && (sessionId == 0 || sessionId == mImpl->thumbnailSessionId)) {
-        mImpl->cancelCaptureLocked();
+        mImpl->cancelCaptureLocked(cancelled);
     }
 }
 
@@ -1407,7 +1484,7 @@ bool ImGuiRenderer::saveReplayThumbnail(uint64_t sessionId, std::filesystem::pat
         std::scoped_lock lock(mImpl->captureMutex);
         // The session would belong to a running export, whose frames must not be consumed or closed here.
         if (!mImpl->captureArbitrator.canSaveThumbnail() || sessionId == 0 || mImpl->thumbnailSessionId != sessionId
-            || !mImpl->captureSession)
+            || !mImpl->captureSession || mImpl->thumbnailCompletion)
             return false;
         session = mImpl->captureSession;
     }
@@ -1432,13 +1509,14 @@ bool ImGuiRenderer::saveReplayThumbnail(uint64_t sessionId, std::filesystem::pat
 
 bool ImGuiRenderer::openExportCapture(uint32_t capacity, uint32_t downsample, std::optional<uint32_t> alphaKey) {
     if (capacity == 0 || downsample == 0) return false;
-    std::scoped_lock lock(mImpl->captureMutex);
+    ThumbnailCancellation cancelled;
+    std::scoped_lock      lock(mImpl->captureMutex);
     mImpl->exportCaptureReopenCapacity = 0;
     mImpl->exportCaptureCapacity       = 0;
     mImpl->exportCaptureDownsample     = 1;
     mImpl->exportCaptureAlphaKey.reset();
     mImpl->syncCaptureArbitratorLocked();
-    mImpl->cancelCaptureLocked();
+    mImpl->cancelCaptureLocked(cancelled);
     visuals::FrameTapSession session;
     if (mImpl->frameTap.open({capacity, downsample, false, alphaKey}, session) != visuals::FrameTapOpenResult::Opened)
         return false;
@@ -1451,13 +1529,14 @@ bool ImGuiRenderer::openExportCapture(uint32_t capacity, uint32_t downsample, st
 }
 
 void ImGuiRenderer::closeExportCapture() {
-    std::scoped_lock lock(mImpl->captureMutex);
+    ThumbnailCancellation cancelled;
+    std::scoped_lock      lock(mImpl->captureMutex);
     mImpl->exportCaptureReopenCapacity = 0;
     mImpl->exportCaptureCapacity       = 0;
     mImpl->exportCaptureDownsample     = 1;
     mImpl->exportCaptureAlphaKey.reset();
     mImpl->syncCaptureArbitratorLocked();
-    mImpl->cancelCaptureLocked();
+    mImpl->cancelCaptureLocked(cancelled);
 }
 
 bool ImGuiRenderer::armExportCapture(visuals::FrameTicket const& ticket) {
@@ -1541,7 +1620,9 @@ void* ImGuiRenderer::acquireReplayThumbnailTexture(std::filesystem::path const& 
 }
 
 bool ImGuiRenderer::render(IDXGISwapChain* swapChain, bool allowFrameCapture) {
-    return renderInternal(swapChain, true, allowFrameCapture, false);
+    bool const rendered = renderInternal(swapChain, true, allowFrameCapture, false);
+    mImpl->collectThumbnail();
+    return rendered;
 }
 
 bool ImGuiRenderer::renderExportOverlay(IDXGISwapChain* swapChain) {
@@ -1732,8 +1813,8 @@ bool ImGuiRenderer::renderInternal(
     bool const copyGameTexture = (!exportOverlay && !seekFrozen) || captureActive;
 
     // Export UI goes to its own window-sized layer, so the export resolution cannot blur it.
-    bool const exportUi         = uiActive && forceExportOverlay && exportOverlay;
-    bool const surfaceUi        = exportUi && p.ensureExportSurface(swapChain, false, p.rtvFormat);
+    bool const exportUi  = uiActive && forceExportOverlay && exportOverlay;
+    bool const surfaceUi = exportUi && p.ensureExportSurface(swapChain, false, p.rtvFormat);
     if (p.exportSurface.retiring) return false;
     bool const drawUi           = exportUi ? surfaceUi : uiActive;
     bool const drawOnBackBuffer = drawUi && !surfaceUi;

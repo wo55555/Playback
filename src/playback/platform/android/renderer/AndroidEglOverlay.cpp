@@ -842,6 +842,7 @@ bool AndroidEglOverlay::uninstallHook() {
     }
     mCaptureCv.notify_all();
     cancelReplayThumbnailCapture(0);
+    serviceThumbnailRgba(0, 0);
 
     std::unique_lock lock(mSwapMutex);
     serviceBackendTeardown(lock);
@@ -911,6 +912,7 @@ void AndroidEglOverlay::serviceBackendTeardown(std::unique_lock<std::mutex>& loc
 
 void AndroidEglOverlay::shutdownImGui() {
     invalidateEglReadiness();
+    serviceThumbnailRgba(0, 0);
     bool const onBoundGlCtx = onOwningContext();
     clearFrozenGameFrame(onBoundGlCtx);
     clearExportOffscreenFbo(onBoundGlCtx);
@@ -1040,6 +1042,7 @@ void AndroidEglOverlay::onActivityPause() {
     mSwapCv.notify_all();
     invalidateEglReadiness();
     cancelReplayThumbnailCapture(0);
+    serviceThumbnailRgba(0, 0);
     AndroidInputBridge::instance().releaseAllForPause();
     resetSoftKeyboard();
 
@@ -1092,6 +1095,48 @@ bool AndroidEglOverlay::captureNextFrameRgba(
     outW    = mCapture.width;
     outH    = mCapture.height;
     return true;
+}
+
+bool AndroidEglOverlay::requestThumbnailRgba(uint64_t frameIndex, std::function<void(game::FrameCaptureReceipt)> done) {
+    std::lock_guard lock(mThumbnailCaptureMutex);
+    if (!done || mThumbnailCompletion || !isEglReady() || !mCaptureArbitrator.canStartThumbnail()) return false;
+    mThumbnailGeneration = mEglGeneration.load(std::memory_order_acquire);
+    mThumbnailFrameIndex = frameIndex;
+    mThumbnailCompletion = std::move(done);
+    return true;
+}
+
+// A zero extent cancels pending work without touching GL. The completion can re-enter the provider.
+void AndroidEglOverlay::serviceThumbnailRgba(int width, int height) {
+    std::function<void(game::FrameCaptureReceipt)> done;
+    game::FrameCaptureReceipt                      receipt{};
+    uint64_t                                       generation;
+    {
+        std::lock_guard lock(mThumbnailCaptureMutex);
+        if (!mThumbnailCompletion) return;
+        done.swap(mThumbnailCompletion);
+        receipt.frameIndex = mThumbnailFrameIndex;
+        generation         = mThumbnailGeneration;
+    }
+    if (width <= 0 || height <= 0 || !mCaptureArbitrator.canServiceThumbnail()
+        || generation != mEglGeneration.load(std::memory_order_acquire)) {
+        receipt.error.code = game::ErrorCode::Cancelled;
+    } else {
+        try {
+            if (!readDefaultFramebufferRgba(width, height, receipt.rgbaBytes)) {
+                receipt.error.code = game::ErrorCode::Failed;
+            } else if (generation != mEglGeneration.load(std::memory_order_acquire)) {
+                receipt.error.code = game::ErrorCode::Cancelled;
+            } else {
+                receipt.width  = static_cast<uint32_t>(width);
+                receipt.height = static_cast<uint32_t>(height);
+            }
+        } catch (...) {
+            receipt.error.code = game::ErrorCode::Failed;
+        }
+    }
+    if (receipt.error.code != game::ErrorCode::None) receipt.rgbaBytes.clear();
+    done(std::move(receipt));
 }
 
 void AndroidEglOverlay::requestReplayThumbnailCapture() { requestReplayThumbnailCapture(0); }
@@ -1995,6 +2040,7 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
                            && ::eglQuerySurface(eglDpy, eglSurf, EGL_HEIGHT, &h) == EGL_TRUE && h > 0;
     if (!validSurface) {
         invalidateEglReadiness();
+        serviceThumbnailRgba(0, 0);
     } else {
         // Only a validated draw surface can take over the serialized backend.
         releaseRetiredExportFbos(currentCtx);
@@ -2025,6 +2071,7 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
             }
         }
 
+        serviceThumbnailRgba(w, h);
         servicePendingThumbnail(w, h);
         serviceCaptureRequest(w, h, true);
         if (auto* capture = mExportCapture.load(std::memory_order_acquire)) capture->onFrameReady();
@@ -2052,6 +2099,7 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
             mReadyEglGeneration.store(generation, std::memory_order_release);
         } else {
             invalidateEglReadiness();
+            serviceThumbnailRgba(0, 0);
         }
     }
 #endif

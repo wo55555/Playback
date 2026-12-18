@@ -7,8 +7,7 @@
 #include "playback/core/recording/RecordingNaming.h"
 #include "playback/core/recording/ReplayArchiveExporter.h"
 #include "playback/core/util/PathUtf8.h"
-#include "playback/ports/PlatformHost.h"
-#include "playback/utils/PathUtils.h"
+#include "playback/game/System.h"
 
 #include <uuid.h>
 
@@ -16,9 +15,11 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <exception>
+#include <format>
 #include <iterator>
+#include <limits>
 #include <random>
-#include <stdexcept>
 #include <system_error>
 #include <utility>
 
@@ -84,18 +85,23 @@ void setOptionalError(std::string* error, std::string message) {
 struct RecordingEngine::CallbackGate {
     std::mutex              mutex;
     std::condition_variable cv;
-    bool                    accepting = true;
+    bool                    accepting = false;
+    uint64_t                epoch     = 0;
     std::size_t             inFlight  = 0;
 };
 
 class RecordingEngine::InFlightLease {
 public:
-    [[nodiscard]] static InFlightLease tryAcquire(std::shared_ptr<CallbackGate> const& gate, RecordingEngine* engine) {
+    [[nodiscard]] static InFlightLease tryAcquire(
+        std::shared_ptr<CallbackGate> const& gate,
+        RecordingEngine*                     engine,
+        std::optional<uint64_t>              epoch = std::nullopt
+    ) {
         std::lock_guard lock(gate->mutex);
-        if (!gate->accepting) {
+        if (!gate->accepting || (epoch && *epoch != gate->epoch)) {
             return InFlightLease(nullptr, 0);
         }
-        // A detached backend may retain a callback past destruction. Only read the engine after admission.
+        // A callback may survive destruction or an ingress restart. Only read the engine after admission.
         auto const generation = engine->sessionGeneration();
         ++gate->inFlight;
         return InFlightLease(gate, generation);
@@ -114,7 +120,7 @@ public:
         }
     }
 
-    explicit operator bool() const noexcept { return static_cast<bool>(mGate); }
+    explicit               operator bool() const noexcept { return static_cast<bool>(mGate); }
     [[nodiscard]] uint64_t generation() const noexcept { return mGeneration; }
 
 private:
@@ -126,23 +132,16 @@ private:
     uint64_t                      mGeneration;
 };
 
-RecordingEngine::RecordingEngine(ports::IRecordingBackend& backend, std::filesystem::path replaysDirOverride)
-: mBackend(backend),
+RecordingEngine::RecordingEngine(game::Context& context, std::filesystem::path replaysDirOverride)
+: mContext(context),
+  mCapture(context),
   mAlive(std::make_shared<std::atomic<bool>>(true)),
-  mReplaysDirOverride(std::move(replaysDirOverride)) {}
-
-RecordingEngine::RecordingEngine(
-    std::unique_ptr<ports::IRecordingBackend> ownedBackend,
-    std::filesystem::path                     replaysDirOverride
-)
-: mOwnedBackend(std::move(ownedBackend)),
-  mBackend(mOwnedBackend ? *mOwnedBackend : throw std::invalid_argument("Recording backend is required")),
-  mAlive(std::make_shared<std::atomic<bool>>(true)),
-  mReplaysDirOverride(std::move(replaysDirOverride)) {}
+  mReplaysDirOverride(std::move(replaysDirOverride)),
+  mCallbackGate(std::make_shared<CallbackGate>()) {}
 
 RecordingEngine::~RecordingEngine() {
     mAlive->store(false, std::memory_order_release);
-    detachPacketObserver();
+    closeIngress();
     waitForExport();
 
     std::unique_ptr<core::format::AsyncArchiveWriter> writerToCancel;
@@ -157,8 +156,8 @@ RecordingEngine::~RecordingEngine() {
         }
     }
     if (aborted) {
-        mBackend.cancelThumbnailCapture(activeSessionIdentity().sessionId);
-        mBackend.onRecordingAborted();
+        mCapture.cancelThumbnailCapture(activeSessionIdentity().sessionId);
+        mCapture.onRecordingAborted();
     }
     // The worker may have failed since the last tick. Its destructor joins without deleting staging.
     if (writerToCancel && !writerToCancel->hasError()) {
@@ -185,68 +184,104 @@ void RecordingEngine::setDimensionTransitionTimeoutTicks(int ticks) noexcept {
     mDimensionTransitionStaging.setTimeoutTicks(ticks);
 }
 
-void RecordingEngine::attachPacketObserver() {
-    std::lock_guard observerLock(mObserverMutex);
-    if (mCallbackGate) {
-        return;
-    }
-    auto const gate = std::make_shared<CallbackGate>();
-    mCallbackGate   = gate;
-    mBackend.setInboundPacketObserver([this, gate](ports::ObservedInboundPacket packet) {
-        if (auto lease = InFlightLease::tryAcquire(gate, this)) {
-            observePacketForSession(
-                lease.generation(),
-                packet.packetId,
-                std::move(packet.payload),
-                packet.serializationMode
-            );
-        }
-    });
-    mBackend.setCaptureCallbacks({
-        .onLocalViewFrame =
-            [this, gate](float alpha) {
-                if (auto lease = InFlightLease::tryAcquire(gate, this))
-                    recordLocalViewForSession(lease.generation(), alpha);
-            },
-        .onDimensionTransitionPending =
-            [this, gate](int32_t target) {
-                if (auto lease = InFlightLease::tryAcquire(gate, this))
-                    notifyDimensionForSession(lease.generation(), target);
-            },
-        .onMemorySound =
-            [this, gate](auto... args) {
-                if (auto lease = InFlightLease::tryAcquire(gate, this))
-                    recordSoundForSession(lease.generation(), args...);
-            },
-    });
+void RecordingEngine::setReplayModeProvider(std::function<bool()> fn) { mCapture.setReplayModeProvider(std::move(fn)); }
 
-    bool const captureReady = mBackend.capabilities().packetCapture;
-    bool const inWorld      = mBackend.isInWorld();
-    bool const suppressed   = mSuppressPassiveCapture.load(std::memory_order_acquire);
-    if (captureReady && inWorld && !suppressed) {
-        applyPacketCaptureEnabled(true, true);
-    }
+RecordingWorldCapture&       RecordingEngine::capture() noexcept { return mCapture; }
+RecordingWorldCapture const& RecordingEngine::capture() const noexcept { return mCapture; }
+
+void RecordingEngine::openIngress() {
+    std::lock_guard lifecycle(mIngressMutex);
+    std::lock_guard lock(mCallbackGate->mutex);
+    mCallbackGate->accepting = true;
 }
 
-void RecordingEngine::detachPacketObserver() {
-    std::lock_guard observerLock(mObserverMutex);
-    auto const      gate = mCallbackGate;
-    if (!gate) {
-        applyPacketCaptureEnabled(false);
-        return;
-    }
-    {
-        std::lock_guard lock(gate->mutex);
-        gate->accepting = false;
-    }
-    mBackend.setInboundPacketObserver({});
-    mBackend.setCaptureCallbacks({});
-    applyPacketCaptureEnabled(false, true);
+void RecordingEngine::closeIngress() {
+    std::lock_guard  lifecycle(mIngressMutex);
+    std::unique_lock lock(mCallbackGate->mutex);
+    mCallbackGate->accepting = false;
+    ++mCallbackGate->epoch;
+    mCallbackGate->cv.wait(lock, [this] { return mCallbackGate->inFlight == 0; });
+}
 
-    // Backend copies may still run, but only previously admitted callbacks can touch this engine.
-    std::unique_lock lock(gate->mutex);
-    gate->cv.wait(lock, [&] { return gate->inFlight == 0; });
-    mCallbackGate.reset();
+game::IngressCallbacks RecordingEngine::makeIngressCallbacks() {
+    auto const      gate = mCallbackGate;
+    std::lock_guard lock(gate->mutex);
+    auto            bind = [this, gate, epoch = gate->epoch](auto handler) {
+        return [this, gate, epoch, handler](auto const& value) {
+            if (auto lease = InFlightLease::tryAcquire(gate, this, epoch)) {
+                (this->*handler)(lease.generation(), value);
+            }
+        };
+    };
+    game::IngressCallbacks callbacks{};
+    callbacks.onClientTick                 = bind(&RecordingEngine::handleClientTick);
+    callbacks.onPacket                     = bind(&RecordingEngine::handlePacket);
+    callbacks.onSessionChanged             = bind(&RecordingEngine::handleSessionChanged);
+    callbacks.onDimensionTransitionPending = bind(&RecordingEngine::notifyDimensionForSession);
+    callbacks.onLocalViewFrame             = bind(&RecordingEngine::recordLocalViewForSession);
+    callbacks.onMemorySound                = bind(&RecordingEngine::handleMemorySound);
+    return callbacks;
+}
+
+void RecordingEngine::onClientTick(game::TickSample const& sample) {
+    if (auto lease = InFlightLease::tryAcquire(mCallbackGate, this)) handleClientTick(lease.generation(), sample);
+}
+
+void RecordingEngine::onPacket(game::PacketView const& packet) {
+    if (auto lease = InFlightLease::tryAcquire(mCallbackGate, this)) handlePacket(lease.generation(), packet);
+}
+
+void RecordingEngine::onSessionChanged(game::SessionState const& session) {
+    if (auto lease = InFlightLease::tryAcquire(mCallbackGate, this)) handleSessionChanged(lease.generation(), session);
+}
+
+void RecordingEngine::onDimensionTransitionPending(std::int32_t targetDimensionId) {
+    if (auto lease = InFlightLease::tryAcquire(mCallbackGate, this))
+        notifyDimensionForSession(lease.generation(), targetDimensionId);
+}
+
+void RecordingEngine::onLocalViewFrame(float alpha) {
+    if (auto lease = InFlightLease::tryAcquire(mCallbackGate, this))
+        recordLocalViewForSession(lease.generation(), alpha);
+}
+
+void RecordingEngine::onMemorySound(game::MemorySoundEvent const& event) {
+    if (auto lease = InFlightLease::tryAcquire(mCallbackGate, this)) handleMemorySound(lease.generation(), event);
+}
+
+void RecordingEngine::handleClientTick(uint64_t generation, game::TickSample const&) { tickForSession(generation, 1); }
+
+void RecordingEngine::handlePacket(uint64_t generation, game::PacketView const& packet) {
+    if (packet.synthetic || packet.direction != game::PacketDirection::Inbound || !packet.data || !packet.size
+        || packet.packetId > std::numeric_limits<uint16_t>::max())
+        return;
+    observePacketForSession(
+        generation,
+        static_cast<uint16_t>(packet.packetId),
+        std::string(reinterpret_cast<char const*>(packet.data), packet.size),
+        packet.serializationMode
+    );
+}
+
+void RecordingEngine::handleSessionChanged(uint64_t, game::SessionState const& session) {
+    mCapture.onWorldSessionChanged(session.guard.sessionId);
+    if (!session.inWorld && !session.inServer) onWorldExited();
+}
+
+void RecordingEngine::handleMemorySound(uint64_t generation, game::MemorySoundEvent const& event) {
+    recordSoundForSession(
+        generation,
+        event.soundName,
+        event.data,
+        event.size,
+        event.is3D,
+        event.minDistance,
+        event.maxDistance,
+        event.volume,
+        event.pitch,
+        event.useLegacyMaxDistance,
+        event.isTTS
+    );
 }
 
 uint64_t RecordingEngine::sessionGeneration() const noexcept {
@@ -271,9 +306,24 @@ bool RecordingEngine::startRecording(std::string* error) {
         setOptionalError(error, "Recording is already active");
         return false;
     }
-    mBackend.cancelThumbnailCapture(0);
+    auto const snapshot = game::client::capabilitySnapshot(mContext);
+    bool       ready    = true;
+    for (auto const* capability : {&snapshot.clientTick, &snapshot.packetCapture, &snapshot.packetCodec}) {
+        if (capability->available) continue;
+        auto message = std::format(
+            "RecordingEngine: version={} primitive={} reason={}",
+            capability->version,
+            capability->primitive,
+            capability->reason
+        );
+        game::system::log(mContext, game::LogLevel::Error, message);
+        if (ready) setOptionalError(error, std::move(message));
+        ready = false;
+    }
+    if (!ready) return false;
+    mCapture.cancelThumbnailCapture(0);
 
-    if (mBackend.isReplayMode()) {
+    if (mCapture.isReplayMode()) {
         setOptionalError(error, "Cannot start recording during replay mode");
         return false;
     }
@@ -284,9 +334,13 @@ bool RecordingEngine::startRecording(std::string* error) {
     if (mHasPendingRecording.load(std::memory_order_acquire)) {
         std::string pendingErr;
         if (!savePendingRecordingImpl({}, nullptr, &pendingErr)) {
-            ports::logError(
-                "RecordingEngine: unable to save the finished recording before starting a new one: {}",
-                pendingErr
+            game::system::log(
+                mContext,
+                game::LogLevel::Error,
+                std::format(
+                    "RecordingEngine: unable to save the finished recording before starting a new one: {}",
+                    pendingErr
+                )
             );
             setOptionalError(
                 error,
@@ -294,31 +348,24 @@ bool RecordingEngine::startRecording(std::string* error) {
             );
             return false;
         }
-        ports::logInfo("RecordingEngine: saved unnamed finished recording before starting a new one");
+        game::system::log(
+            mContext,
+            game::LogLevel::Info,
+            "RecordingEngine: saved unnamed finished recording before starting a new one"
+        );
     }
 
-    auto const caps = mBackend.capabilities();
-    if (caps.passivePacketCache && !caps.packetCapture) {
-        setOptionalError(error, "Packet capture is not supported by backend");
-        return false;
-    }
-    if (caps.passivePacketCache && !caps.packetCodec) {
-        setOptionalError(error, "Packet codec is not ready in backend");
-        return false;
-    }
-    if (!caps.clientTick) {
-        setOptionalError(error, "Client tick source is not ready in backend");
-        return false;
-    }
-    if (caps.requireInWorldToStart && !mBackend.isInWorld()) {
+    auto const caps = RecordingWorldCapture::capabilitiesFrom(snapshot);
+    if (caps.requireInWorldToStart && !mCapture.isInWorld()) {
         setOptionalError(error, "Recording requires a local player in world");
         return false;
     }
 
     std::string const displayName     = formatTimestampName();
-    std::string       worldName       = mBackend.currentWorldName();
-    std::string const gameVersion     = core::format::PlaybackMeta::currentGameVersion();
-    int const         protocolVersion = core::format::PlaybackMeta::currentProtocolVersion();
+    std::string       worldName       = mCapture.currentWorldName();
+    std::string const gameVersion     = game::system::gameVersion(mContext);
+    int               protocolVersion = game::system::protocolVersion(mContext);
+    if (protocolVersion == 0) protocolVersion = core::format::PlaybackMeta::currentProtocolVersion();
 
     {
         std::lock_guard lock(mMutex);
@@ -350,14 +397,14 @@ bool RecordingEngine::startRecording(std::string* error) {
         clearMemorySounds();
         clearModData();
         mLocalView.clear();
-        mLocalView.configureRate(configuration::clampLocalPlayerUpdatesPerSecond(mBackend.localViewSampleRate()));
+        mLocalView.configureRate(configuration::clampLocalPlayerUpdatesPerSecond(mCapture.localViewSampleRate()));
 
         mActiveSessionIdentity.sessionId             = mNextSessionId.fetch_add(1, std::memory_order_relaxed) + 1;
         mActiveSessionIdentity.localPlayerTargetUuid = generateTargetUuid(mTargetUuidGenerator);
-        mBackend.onRecordingStarted(mArchiveWriter->recordPath(), mActiveSessionIdentity);
+        mCapture.onRecordingStarted(mArchiveWriter->recordPath(), mActiveSessionIdentity);
         transitionSessionLocked(State::Recording);
 
-        if (caps.passivePacketCache && tryWriteInitialSnapshotLocked() == ports::RecordingSnapshotStatus::Failed) {
+        if (caps.passivePacketCache && tryWriteInitialSnapshotLocked() == RecordingSnapshotStatus::Failed) {
             std::string const errText = mLastError.empty() ? "Failed to seed initial replay snapshot" : mLastError;
             setOptionalError(error, errText);
             return false;
@@ -368,19 +415,23 @@ bool RecordingEngine::startRecording(std::string* error) {
         applyPacketCaptureEnabled(true, true);
     }
 
-    ports::logInfo(
-        "RecordingEngine: started recording name={} passive_packet_cache={}",
-        displayName,
-        caps.passivePacketCache
+    game::system::log(
+        mContext,
+        game::LogLevel::Info,
+        std::format(
+            "RecordingEngine: started recording name={} passive_packet_cache={}",
+            displayName,
+            caps.passivePacketCache
+        )
     );
     return true;
 }
 
 void RecordingEngine::updateCaptureForPause(bool paused) {
-    mBackend.onRecordingPaused(paused);
-    auto const caps = mBackend.capabilities();
+    mCapture.onRecordingPaused(paused);
+    auto const caps = mCapture.capabilities();
     if (caps.packetCapture) {
-        bool const suppressed = mSuppressPassiveCapture.load(std::memory_order_acquire) || mBackend.isReplayMode();
+        bool const suppressed = mSuppressPassiveCapture.load(std::memory_order_acquire) || mCapture.isReplayMode();
         applyPacketCaptureEnabled(!suppressed && (!paused || caps.passivePacketCache), true);
     }
 }
@@ -452,10 +503,14 @@ bool RecordingEngine::stopAndSave(std::filesystem::path* outSavedPath, std::stri
                 std::lock_guard lock(mMutex);
                 pendingPath = mPendingRecordPath;
             }
-            ports::logError(
-                "RecordingEngine: unsaved replay data left at {}: {}",
-                core::util::pathToUtf8(pendingPath),
-                pendingErr
+            game::system::log(
+                mContext,
+                game::LogLevel::Error,
+                std::format(
+                    "RecordingEngine: unsaved replay data left at {}: {}",
+                    core::util::pathToUtf8(pendingPath),
+                    pendingErr
+                )
             );
         }
         if (mState.load(std::memory_order_acquire) == State::Idle) {
@@ -516,7 +571,11 @@ bool RecordingEngine::finishToPending(std::string* error) {
         mHasPendingRecording.store(true, std::memory_order_release);
     }
 
-    ports::logInfo("RecordingEngine: staged pending recording name={}", resolvedName);
+    game::system::log(
+        mContext,
+        game::LogLevel::Info,
+        std::format("RecordingEngine: staged pending recording name={}", resolvedName)
+    );
     return true;
 }
 
@@ -533,7 +592,11 @@ void RecordingEngine::discard() {
         abortRecordingLocked(/*discardStaging=*/true);
     }
     restorePassiveCaptureState();
-    ports::logInfo("RecordingEngine: discarded recording (ticks={})", ticks);
+    game::system::log(
+        mContext,
+        game::LogLevel::Info,
+        std::format("RecordingEngine: discarded recording (ticks={})", ticks)
+    );
 }
 
 bool RecordingEngine::savePendingRecording(std::string_view name) {
@@ -563,18 +626,26 @@ void RecordingEngine::discardPendingRecording() {
         clearPendingStateLocked();
     }
 
-    mBackend.onPendingRecordingDiscarded();
+    mCapture.onPendingRecordingDiscarded();
 
     std::error_code ec;
     std::filesystem::remove_all(pendingPath, ec);
     if (ec) {
-        ports::logError(
-            "RecordingEngine: failed to delete discarded pending recording {}: {}",
-            core::util::pathToUtf8(pendingPath),
-            ec.message()
+        game::system::log(
+            mContext,
+            game::LogLevel::Error,
+            std::format(
+                "RecordingEngine: failed to delete discarded pending recording {}: {}",
+                core::util::pathToUtf8(pendingPath),
+                ec.message()
+            )
         );
     } else {
-        ports::logInfo("RecordingEngine: deleted discarded pending recording {}", core::util::pathToUtf8(pendingPath));
+        game::system::log(
+            mContext,
+            game::LogLevel::Info,
+            std::format("RecordingEngine: deleted discarded pending recording {}", core::util::pathToUtf8(pendingPath))
+        );
     }
 }
 
@@ -591,10 +662,14 @@ void RecordingEngine::onWorldExited() {
                 std::lock_guard lock(mMutex);
                 pendingPath = mPendingRecordPath;
             }
-            ports::logError(
-                "RecordingEngine: failed to auto-save pending recording on world exit (kept at {}): {}",
-                core::util::pathToUtf8(pendingPath),
-                saveErr
+            game::system::log(
+                mContext,
+                game::LogLevel::Error,
+                std::format(
+                    "RecordingEngine: failed to auto-save pending recording on world exit (kept at {}): {}",
+                    core::util::pathToUtf8(pendingPath),
+                    saveErr
+                )
             );
         }
     }
@@ -615,9 +690,9 @@ void RecordingEngine::onWorldExited() {
         }
     }
 
-    if (mBackend.hasPassiveCacheData()) {
+    if (mCapture.hasPassiveCacheData()) {
         std::lock_guard lock(mMutex);
-        mBackend.clearPassiveCache();
+        mCapture.clearPassiveCache();
     }
     restorePassiveCaptureState();
 }
@@ -628,7 +703,7 @@ void RecordingEngine::waitForExport() {
     }
 }
 
-void RecordingEngine::releaseWorkerPool() { mBackend.releaseWorkerPool(); }
+void RecordingEngine::releaseWorkerPool() { mCapture.releaseWorkerPool(); }
 
 void RecordingEngine::notifyDimensionTransitionPending(int32_t targetDimensionId) {
     notifyDimensionForSession(sessionGeneration(), targetDimensionId);
@@ -658,7 +733,7 @@ void RecordingEngine::observePacketForSession(
 ) {
     auto const state = mState.load(std::memory_order_acquire);
     if (state == State::Idle || state == State::Paused) {
-        if (mSuppressPassiveCapture.load(std::memory_order_acquire) || !mBackend.capabilities().passivePacketCache) {
+        if (mSuppressPassiveCapture.load(std::memory_order_acquire) || !mCapture.capabilities().passivePacketCache) {
             return;
         }
 
@@ -669,9 +744,9 @@ void RecordingEngine::observePacketForSession(
             return;
         }
         if (state == State::Paused) {
-            mBackend.onPausedObservedPacket(packetId, std::move(payload), serializationMode);
+            mCapture.onPausedObservedPacket(packetId, std::move(payload), serializationMode);
         } else {
-            mBackend.onIdleObservedPacket(packetId, std::move(payload), serializationMode);
+            mCapture.onIdleObservedPacket(packetId, std::move(payload), serializationMode);
         }
         return;
     }
@@ -687,15 +762,15 @@ void RecordingEngine::observePacketForSession(
         return;
     }
     if (packetId == core::protocol::PacketIds::ChangeDimension) {
-        if (auto const targetDim = mBackend.extractPacketDimension(packetId, payload)) {
+        if (auto const targetDim = mCapture.extractPacketDimension(packetId, payload)) {
             beginDimensionTransitionStagingLocked(*targetDim);
         }
     }
-    if (!mBackend.filterObservedPacket(packetId, payload, serializationMode)) {
+    if (!mCapture.filterObservedPacket(packetId, payload, serializationMode)) {
         return;
     }
     if (mDimensionTransitionStaging.active()) {
-        auto const pktDim = mBackend.extractPacketDimension(packetId, payload);
+        auto const pktDim = mCapture.extractPacketDimension(packetId, payload);
         if (pktDim.has_value() && *pktDim != mDimensionTransitionStaging.targetDimensionId()) {
             mPendingObservedPackets.push_back(core::format::SerializedPacket{packetId, std::move(payload)});
         } else {
@@ -707,8 +782,11 @@ void RecordingEngine::observePacketForSession(
 }
 
 void RecordingEngine::onGameTick(int tickDelta, uint32_t packetsThisTick) {
-    auto const generation = sessionGeneration();
     (void)packetsThisTick;
+    tickForSession(sessionGeneration(), tickDelta);
+}
+
+void RecordingEngine::tickForSession(uint64_t generation, int tickDelta) {
     if (mState.load(std::memory_order_acquire) != State::Recording) {
         return;
     }
@@ -740,17 +818,17 @@ void RecordingEngine::syncPassiveCapture(bool inWorld, bool replayActive) {
 
     mSuppressPassiveCapture.store(replayActive, std::memory_order_release);
 
-    auto const caps         = mBackend.capabilities();
+    auto const caps         = mCapture.capabilities();
     bool const recordingNow = isRecording();
     bool const pausedNow    = isPaused();
     bool const wantCapture =
         !replayActive && caps.packetCapture && (pausedNow ? caps.passivePacketCache : (inWorld || recordingNow));
     bool const shouldClearPassiveCache =
-        mBackend.hasPassiveCacheData() && (replayActive || (!replayActive && !recordingNow && !inWorld));
+        mCapture.hasPassiveCacheData() && (replayActive || (!replayActive && !recordingNow && !inWorld));
 
     if (shouldClearPassiveCache) {
         std::lock_guard lock(mMutex);
-        mBackend.clearPassiveCache();
+        mCapture.clearPassiveCache();
     }
 
     applyPacketCaptureEnabled(wantCapture);
@@ -802,7 +880,7 @@ bool RecordingEngine::recordModData(
     if (!isRecordingSession(generation)) {
         return false;
     }
-    int64_t const localRuntimeId = (actorRuntimeId != 0) ? mBackend.currentLocalPlayerRuntimeId() : 0;
+    int64_t const   localRuntimeId = (actorRuntimeId != 0) ? mCapture.currentLocalPlayerRuntimeId() : 0;
     std::lock_guard lock(mSessionCommitMutex);
     return isRecordingSession(generation)
         && mModData.record(name, kind, version, actorRuntimeId, localRuntimeId, payload);
@@ -820,7 +898,7 @@ void RecordingEngine::recordLocalViewForSession(uint64_t generation, float alpha
         return;
     }
 
-    auto const rotation = mBackend.readLocalViewRotation();
+    auto const      rotation = mCapture.readLocalViewRotation();
     std::lock_guard lock(mSessionCommitMutex);
     if (!isRecordingSession(generation)) {
         return;
@@ -832,7 +910,7 @@ void RecordingEngine::recordLocalViewForSession(uint64_t generation, float alpha
     mLocalView.recordFrame(alpha, rotation.pitch, rotation.yaw);
 }
 
-bool RecordingEngine::isReplayMode() const { return mBackend.isReplayMode(); }
+bool RecordingEngine::isReplayMode() const { return mCapture.isReplayMode(); }
 
 bool RecordingEngine::isActive() const noexcept { return isRecording(); }
 
@@ -847,7 +925,7 @@ bool RecordingEngine::isThumbnailPending() const noexcept {
     if (mState.load(std::memory_order_acquire) != State::Recording) {
         return false;
     }
-    if (!mBackend.hasThumbnailProvider()) {
+    if (!mCapture.hasThumbnailProvider()) {
         return false;
     }
     return !mThumbnailCaptureRequested.load(std::memory_order_acquire)
@@ -879,12 +957,12 @@ std::filesystem::path RecordingEngine::lastSavedPath() const {
     return mLastSavedPath;
 }
 
-ports::RecordingSessionIdentity RecordingEngine::activeSessionIdentity() const {
+RecordingSessionIdentity RecordingEngine::activeSessionIdentity() const {
     std::lock_guard lock(mMutex);
     return mActiveSessionIdentity;
 }
 
-ports::RecordingExportStatus RecordingEngine::exportStatus() const {
+RecordingExportStatus RecordingEngine::exportStatus() const {
     std::lock_guard lock(mMutex);
     return mExportStatus;
 }
@@ -900,7 +978,7 @@ int RecordingEngine::pendingCatchupTicks() const noexcept {
 }
 
 bool RecordingEngine::closeRecording(std::string* error) {
-    auto const caps = mBackend.capabilities();
+    auto const caps = mCapture.capabilities();
     {
         std::lock_guard lock(mMutex);
         State           expected = mState.load(std::memory_order_acquire);
@@ -912,7 +990,7 @@ bool RecordingEngine::closeRecording(std::string* error) {
 
         endTickLocked(true, 1);
         if (mRotationInProgress) {
-            mBackend.discardRotationSnapshot();
+            mCapture.discardRotationSnapshot();
             mRotationInProgress = false;
         }
         if (mState.load(std::memory_order_acquire) != State::Closing) {
@@ -930,12 +1008,16 @@ bool RecordingEngine::closeRecording(std::string* error) {
         }
 
         logRecordedGamePacketSummaryLocked();
-        ports::logDebug(
-            "RecordingEngine: local view samples rate={} ticks={}/{} samples={}",
-            mLocalView.sampleRate(),
-            mLocalView.recordedTicks(),
-            mRecordedTicks.load(std::memory_order_relaxed),
-            mLocalView.recordedSamples()
+        game::system::log(
+            mContext,
+            game::LogLevel::Debug,
+            std::format(
+                "RecordingEngine: local view samples rate={} ticks={}/{} samples={}",
+                mLocalView.sampleRate(),
+                mLocalView.recordedTicks(),
+                mRecordedTicks.load(std::memory_order_relaxed),
+                mLocalView.recordedSamples()
+            )
         );
     }
 
@@ -954,7 +1036,7 @@ std::filesystem::path RecordingEngine::finishSaver(std::string* error) {
         std::lock_guard lock(mMutex);
         sessionId = mActiveSessionIdentity.sessionId;
         if (!mArchiveWriter) {
-            mBackend.cancelThumbnailCapture(sessionId);
+            mCapture.cancelThumbnailCapture(sessionId);
             mActiveSessionIdentity = {};
             mState.store(State::Idle, std::memory_order_release);
             setOptionalError(error, "Replay saver is not initialized");
@@ -966,10 +1048,10 @@ std::filesystem::path RecordingEngine::finishSaver(std::string* error) {
     }
 
     struct CancelThumbnail {
-        ports::IRecordingBackend& backend;
-        uint64_t                  id;
-        ~CancelThumbnail() { backend.cancelThumbnailCapture(id); }
-    } cancelThumbnail{mBackend, sessionId};
+        RecordingWorldCapture& capture;
+        uint64_t               id;
+        ~CancelThumbnail() { capture.cancelThumbnailCapture(id); }
+    } cancelThumbnail{mCapture, sessionId};
 
     auto                       replayPath = writer->finish();
     std::optional<std::string> saverError = writer->error();
@@ -985,23 +1067,31 @@ std::filesystem::path RecordingEngine::finishSaver(std::string* error) {
         mSaving.store(false, std::memory_order_release);
     }
 
-    mBackend.onRecordingStopped();
+    mCapture.onRecordingStopped();
     restorePassiveCaptureState();
 
     if (saverError.has_value() || replayPath.empty()) {
-        mBackend.onPendingRecordingDiscarded();
+        mCapture.onPendingRecordingDiscarded();
         std::string const errText = saverError.value_or("The replay saver did not return a staging path");
-        ports::logError("RecordingEngine: failed to finish staging archive: {}", errText);
+        game::system::log(
+            mContext,
+            game::LogLevel::Error,
+            std::format("RecordingEngine: failed to finish staging archive: {}", errText)
+        );
         setOptionalError(error, errText);
         return {};
     }
 
-    if (thumbnailRequested && sessionId != 0 && mBackend.hasThumbnailProvider()) {
+    if (thumbnailRequested && sessionId != 0 && mCapture.hasThumbnailProvider()) {
         std::filesystem::path const iconPath = replayPath / "icon.png";
-        if (!mBackend.saveCapturedThumbnailPng(sessionId, iconPath)) {
-            ports::logWarn(
-                "RecordingEngine: unable to save replay thumbnail for {}",
-                core::util::pathToUtf8(replayPath)
+        if (!mCapture.saveCapturedThumbnailPng(sessionId, iconPath)) {
+            game::system::log(
+                mContext,
+                game::LogLevel::Warn,
+                std::format(
+                    "RecordingEngine: unable to save replay thumbnail for {}",
+                    core::util::pathToUtf8(replayPath)
+                )
             );
         }
     }
@@ -1017,7 +1107,6 @@ bool RecordingEngine::exportRecording(
     std::string*                 error,
     bool                         clearPendingOnSuccess
 ) {
-    using ports::RecordingExportState;
     waitForExport();
     std::filesystem::path replayDir;
     {
@@ -1034,14 +1123,30 @@ bool RecordingEngine::exportRecording(
             std::lock_guard lock(mMutex);
             mExportStatus = {RecordingExportState::Failed, {}, stagingDir, message};
         }
-        ports::logError("RecordingEngine: failed to export {}: {}", core::util::pathToUtf8(stagingDir), message);
+        game::system::log(
+            mContext,
+            game::LogLevel::Error,
+            std::format("RecordingEngine: failed to export {}: {}", core::util::pathToUtf8(stagingDir), message)
+        );
         setOptionalError(error, std::move(message));
         return false;
     };
 
     try {
         if (replayDir.empty()) {
-            replayDir = utils::PathUtils::getReplaysDir();
+            auto const paths = game::system::storagePaths(mContext);
+            if (auto const* failure = game::errorOf(paths)) {
+                return fail(
+                    std::format(
+                        "version={} primitive={} reason={}",
+                        failure->version,
+                        failure->primitive,
+                        failure->reason
+                    )
+                );
+            }
+            replayDir = core::util::utf8ToPath(std::get<game::StoragePaths>(paths).replays);
+            if (replayDir.empty()) return fail("Missing replay directory");
         }
         std::error_code ec;
         std::filesystem::create_directories(replayDir, ec);
@@ -1054,7 +1159,7 @@ bool RecordingEngine::exportRecording(
                     stagingDir,
                     outputPath = resolveUniqueReplayPath(replayDir, fileBaseName),
                     name       = std::string(metaName),
-                    packJob    = mBackend.takePackExportJob(),
+                    packJob    = mCapture.takePackExportJob(),
                     clearPendingOnSuccess,
                     outSavedPath,
                     fail]() mutable {
@@ -1088,10 +1193,14 @@ bool RecordingEngine::exportRecording(
                 if (outSavedPath) {
                     *outSavedPath = outputPath;
                 }
-                ports::logInfo(
-                    "Exported replay {} in {:.1f} ms",
-                    core::util::pathToUtf8(outputPath.filename()),
-                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startedAt).count()
+                game::system::log(
+                    mContext,
+                    game::LogLevel::Info,
+                    std::format(
+                        "Exported replay {} in {:.1f} ms",
+                        core::util::pathToUtf8(outputPath.filename()),
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - startedAt).count()
+                    )
                 );
                 return true;
             } catch (std::exception const& exception) {
@@ -1100,7 +1209,7 @@ bool RecordingEngine::exportRecording(
                 return fail("Unknown error while exporting .playback archive");
             }
         };
-        if (mBackend.capabilities().supportsAsyncExport && !outSavedPath && !error) {
+        if (mCapture.capabilities().supportsAsyncExport && !outSavedPath && !error) {
             mExportThread = std::thread(std::move(run));
             return true;
         }
@@ -1140,7 +1249,7 @@ bool RecordingEngine::savePendingRecordingImpl(
 void RecordingEngine::beginDimensionTransitionStagingLocked(int32_t targetDimensionId) {
     std::optional<int32_t> activeDim = mRecordingDimension;
     if (!activeDim.has_value()) {
-        auto const currentDim = mBackend.currentDimension();
+        auto const currentDim = mCapture.currentDimension();
         if (currentDim.valid) {
             activeDim = currentDim.dimensionId;
         }
@@ -1151,7 +1260,7 @@ void RecordingEngine::beginDimensionTransitionStagingLocked(int32_t targetDimens
             mDimensionTransitionStaging.cancelReturnToOrigin();
             mDimensionTransitionPending.store(false, std::memory_order_release);
             mDimensionTransitionTargetId.store(0, std::memory_order_release);
-            mBackend.abortDimensionTransitionStaging();
+            mCapture.abortDimensionTransitionStaging();
         }
         return;
     }
@@ -1159,7 +1268,7 @@ void RecordingEngine::beginDimensionTransitionStagingLocked(int32_t targetDimens
     if (mDimensionTransitionStaging.beginOrSupersede(targetDimensionId)) {
         mDimensionTransitionTargetId.store(targetDimensionId, std::memory_order_release);
         mDimensionTransitionPending.store(true, std::memory_order_release);
-        mBackend.beginDimensionTransitionStaging(targetDimensionId);
+        mCapture.beginDimensionTransitionStaging(targetDimensionId);
     }
 }
 
@@ -1176,7 +1285,7 @@ void RecordingEngine::abortDimensionTransitionStagingLocked(bool isClose) {
     mDimensionTransitionPending.store(false, std::memory_order_release);
     mDimensionTransitionTargetId.store(0, std::memory_order_release);
     if (hadPending) {
-        mBackend.abortDimensionTransitionStaging();
+        mCapture.abortDimensionTransitionStaging();
     }
 }
 
@@ -1186,13 +1295,17 @@ void RecordingEngine::advanceDimensionTransitionTimeoutLocked(int tickDelta) {
     }
     int32_t const targetDim = mDimensionTransitionStaging.targetDimensionId();
     if (mDimensionTransitionStaging.advanceTickAndCheckTimeout(std::clamp(tickDelta, 1, 20))) {
-        ports::logWarn(
-            "RecordingEngine: dimension transition staging to dimension {} timed out; discarding staged packets",
-            targetDim
+        game::system::log(
+            mContext,
+            game::LogLevel::Warn,
+            std::format(
+                "RecordingEngine: dimension transition staging to dimension {} timed out; discarding staged packets",
+                targetDim
+            )
         );
         mDimensionTransitionPending.store(false, std::memory_order_release);
         mDimensionTransitionTargetId.store(0, std::memory_order_release);
-        mBackend.abortDimensionTransitionStaging();
+        mCapture.abortDimensionTransitionStaging();
     }
 }
 
@@ -1212,10 +1325,10 @@ void RecordingEngine::endTickLocked(bool close, int tickDelta) {
         return;
     }
 
-    bool                          dimensionChanged = false;
-    ports::RecordingDimensionInfo currentDim{};
+    bool                   dimensionChanged = false;
+    RecordingDimensionInfo currentDim{};
     if (mRecordingDimension.has_value()) {
-        currentDim = mBackend.currentDimension();
+        currentDim = mCapture.currentDimension();
         if (!currentDim.valid) {
             discardLocalViewFrames();
             if (close) {
@@ -1223,7 +1336,7 @@ void RecordingEngine::endTickLocked(bool close, int tickDelta) {
                     abortDimensionTransitionStagingLocked(true);
                 }
                 if (mHasOpenChunk.load(std::memory_order_acquire)) {
-                    if (!flushBackendDeltaLocked(true) || !flushMemorySoundsLocked() || !flushModDataLocked()
+                    if (!flushCaptureDeltaLocked(true) || !flushMemorySoundsLocked() || !flushModDataLocked()
                         || !writeTickBoundaryLocked() || !finishCurrentChunkLocked(true)) {
                         return;
                     }
@@ -1237,7 +1350,7 @@ void RecordingEngine::endTickLocked(bool close, int tickDelta) {
             }
             if (mDimensionTransitionPending.load(std::memory_order_acquire)) {
                 if (mHasOpenChunk.load(std::memory_order_acquire)
-                    && (!flushBackendDeltaLocked(true) || !flushMemorySoundsLocked() || !flushModDataLocked()
+                    && (!flushCaptureDeltaLocked(true) || !flushMemorySoundsLocked() || !flushModDataLocked()
                         || !writeTickBoundaryLocked())) {
                     return;
                 }
@@ -1254,7 +1367,7 @@ void RecordingEngine::endTickLocked(bool close, int tickDelta) {
 
     if (dimensionChanged || (close && !mNeedsInitialSnapshot.load(std::memory_order_acquire))) {
         if (mRotationInProgress) {
-            mBackend.discardRotationSnapshot();
+            mCapture.discardRotationSnapshot();
             mRotationInProgress = false;
         }
     }
@@ -1263,7 +1376,7 @@ void RecordingEngine::endTickLocked(bool close, int tickDelta) {
         int32_t const currentDimensionId = currentDim.dimensionId;
         int32_t const previousDimension  = *mRecordingDimension;
 
-        mBackend.partitionDimensionTransition(
+        mCapture.partitionDimensionTransition(
             previousDimension,
             currentDimensionId,
             mHasOpenChunk.load(std::memory_order_acquire)
@@ -1277,7 +1390,7 @@ void RecordingEngine::endTickLocked(bool close, int tickDelta) {
             for (auto& pending : mPendingObservedPackets) {
                 bool belongsToNewDimension = seenTargetChangeDimension;
                 if (!seenTargetChangeDimension && pending.packetId == core::protocol::PacketIds::ChangeDimension) {
-                    if (auto const dim = mBackend.extractPacketDimension(pending.packetId, pending.payload);
+                    if (auto const dim = mCapture.extractPacketDimension(pending.packetId, pending.payload);
                         dim.has_value() && *dim == currentDimensionId) {
                         seenTargetChangeDimension = true;
                         belongsToNewDimension     = true;
@@ -1285,7 +1398,7 @@ void RecordingEngine::endTickLocked(bool close, int tickDelta) {
                 } else if (!belongsToNewDimension
                            && (pending.packetId == core::protocol::PacketIds::FullChunkData
                                || pending.packetId == core::protocol::PacketIds::SubChunkPacket)) {
-                    if (auto const dim = mBackend.extractPacketDimension(pending.packetId, pending.payload);
+                    if (auto const dim = mCapture.extractPacketDimension(pending.packetId, pending.payload);
                         dim.has_value() && *dim == currentDimensionId) {
                         belongsToNewDimension = true;
                     }
@@ -1301,7 +1414,7 @@ void RecordingEngine::endTickLocked(bool close, int tickDelta) {
 
         if (mHasOpenChunk.load(std::memory_order_acquire)) {
             discardLocalViewFrames();
-            if (!flushBackendDeltaLocked(true) || !flushMemorySoundsLocked() || !flushModDataLocked()
+            if (!flushCaptureDeltaLocked(true) || !flushMemorySoundsLocked() || !flushModDataLocked()
                 || !writeTickBoundaryLocked() || !finishCurrentChunkLocked(close)) {
                 return;
             }
@@ -1318,8 +1431,8 @@ void RecordingEngine::endTickLocked(bool close, int tickDelta) {
         }
 
         auto staged = mDimensionTransitionStaging.commit(currentDimensionId);
-        mBackend.commitDimensionTransition(currentDimensionId);
-        mBackend.onDimensionChanged(previousDimension, currentDimensionId);
+        mCapture.commitDimensionTransition(currentDimensionId);
+        mCapture.onDimensionChanged(previousDimension, currentDimensionId);
 
         if (!staged.empty() || !newObservedPackets.empty()) {
             std::vector<core::format::SerializedPacket> combined;
@@ -1366,7 +1479,7 @@ void RecordingEngine::endTickLocked(bool close, int tickDelta) {
 void RecordingEngine::advanceLogicalTicksLocked(bool close, int tickDelta) {
     if (close) {
         mPendingCatchupTicks = 0;
-        if (!writeInitialSnapshotIfNeededLocked() || !flushBackendDeltaLocked(false) || !flushMemorySoundsLocked()
+        if (!writeInitialSnapshotIfNeededLocked() || !flushCaptureDeltaLocked(false) || !flushMemorySoundsLocked()
             || !flushModDataLocked() || !writeLocalViewSamplesLocked() || !writeTickBoundaryLocked()
             || !finishCurrentChunkLocked(true)) {
             return;
@@ -1379,10 +1492,10 @@ void RecordingEngine::advanceLogicalTicksLocked(bool close, int tickDelta) {
 
     for (int idx = 0; idx < totalTicks; ++idx) {
         auto const initStatus = tryWriteInitialSnapshotLocked();
-        if (initStatus == ports::RecordingSnapshotStatus::Failed) {
+        if (initStatus == RecordingSnapshotStatus::Failed) {
             return;
         }
-        if (initStatus != ports::RecordingSnapshotStatus::Ready) {
+        if (initStatus != RecordingSnapshotStatus::Ready) {
             break;
         }
 
@@ -1393,10 +1506,14 @@ void RecordingEngine::advanceLogicalTicksLocked(bool close, int tickDelta) {
         if (rotationDue) {
             if (!mRotationInProgress) {
                 std::string launchErr;
-                if (mBackend.beginRotationSnapshot(&launchErr)) {
+                if (mCapture.beginRotationSnapshot(&launchErr)) {
                     mRotationInProgress = true;
                 } else if (!launchErr.empty()) {
-                    ports::logError("RecordingEngine: replay snapshot launch failed: {}", launchErr);
+                    game::system::log(
+                        mContext,
+                        game::LogLevel::Error,
+                        std::format("RecordingEngine: replay snapshot launch failed: {}", launchErr)
+                    );
                     failRecordingLocked(launchErr);
                     return;
                 }
@@ -1404,7 +1521,7 @@ void RecordingEngine::advanceLogicalTicksLocked(bool close, int tickDelta) {
 
             auto handleRotationNotReady = [&]() -> bool {
                 if (isFirst) {
-                    if (!flushBackendDeltaLocked(false) || !flushMemorySoundsLocked() || !flushModDataLocked()
+                    if (!flushCaptureDeltaLocked(false) || !flushMemorySoundsLocked() || !flushModDataLocked()
                         || !writeLocalViewSamplesLocked() || !writeTickBoundaryLocked()) {
                         return false;
                     }
@@ -1416,23 +1533,27 @@ void RecordingEngine::advanceLogicalTicksLocked(bool close, int tickDelta) {
             };
 
             if (mRotationInProgress) {
-                ports::RecordingSnapshotBundle rotationBundle;
-                std::string                    stepErr;
-                auto const                     status = mBackend.stepRotationSnapshot(rotationBundle, false, &stepErr);
-                if (status == ports::RecordingSnapshotStatus::Failed) {
+                RecordingSnapshotBundle rotationBundle;
+                std::string             stepErr;
+                auto const              status = mCapture.stepRotationSnapshot(rotationBundle, false, &stepErr);
+                if (status == RecordingSnapshotStatus::Failed) {
                     mRotationInProgress = false;
                     std::string const reason =
                         stepErr.empty() ? "Unable to prepare the replay chunk snapshot" : std::move(stepErr);
-                    ports::logError("RecordingEngine: replay snapshot capture failed: {}", reason);
+                    game::system::log(
+                        mContext,
+                        game::LogLevel::Error,
+                        std::format("RecordingEngine: replay snapshot capture failed: {}", reason)
+                    );
                     failRecordingLocked(reason);
                     return;
                 }
-                if (status == ports::RecordingSnapshotStatus::Ready) {
+                if (status == RecordingSnapshotStatus::Ready) {
                     mRotationInProgress = false;
                     if (isFirst) {
-                        ports::LivePose const* const pinnedPose =
+                        LivePoseSample const* const pinnedPose =
                             rotationBundle.sampledPose ? &*rotationBundle.sampledPose : nullptr;
-                        if (!flushBackendDeltaLocked(false, pinnedPose) || !flushMemorySoundsLocked()
+                        if (!flushCaptureDeltaLocked(false, pinnedPose) || !flushMemorySoundsLocked()
                             || !flushModDataLocked() || !writeLocalViewSamplesLocked()) {
                             return;
                         }
@@ -1457,7 +1578,7 @@ void RecordingEngine::advanceLogicalTicksLocked(bool close, int tickDelta) {
         }
 
         if (isFirst) {
-            if (!flushBackendDeltaLocked(false) || !flushMemorySoundsLocked() || !flushModDataLocked()
+            if (!flushCaptureDeltaLocked(false) || !flushMemorySoundsLocked() || !flushModDataLocked()
                 || !writeLocalViewSamplesLocked()) {
                 return;
             }
@@ -1468,30 +1589,34 @@ void RecordingEngine::advanceLogicalTicksLocked(bool close, int tickDelta) {
     }
 }
 
-ports::RecordingSnapshotStatus RecordingEngine::tryWriteInitialSnapshotLocked() {
+RecordingSnapshotStatus RecordingEngine::tryWriteInitialSnapshotLocked() {
     if (!mNeedsInitialSnapshot.load(std::memory_order_acquire)) {
-        return ports::RecordingSnapshotStatus::Ready;
+        return RecordingSnapshotStatus::Ready;
     }
 
-    bool const                     finishNow = (mState.load(std::memory_order_acquire) == State::Closing);
-    ports::RecordingSnapshotBundle bundle;
-    std::string                    stepErr;
-    auto const status = mBackend.stepInitialSnapshot(bundle, finishNow, mPendingDimensionSnapshot, &stepErr);
+    bool const              finishNow = (mState.load(std::memory_order_acquire) == State::Closing);
+    RecordingSnapshotBundle bundle;
+    std::string             stepErr;
+    auto const status = mCapture.stepInitialSnapshot(bundle, finishNow, mPendingDimensionSnapshot, &stepErr);
 
-    if (status == ports::RecordingSnapshotStatus::NotReady || status == ports::RecordingSnapshotStatus::Pending) {
+    if (status == RecordingSnapshotStatus::NotReady || status == RecordingSnapshotStatus::Pending) {
         if (!stepErr.empty()) {
             mSnapshotFailure = std::move(stepErr);
         }
         return status;
     }
 
-    if (status == ports::RecordingSnapshotStatus::Failed) {
+    if (status == RecordingSnapshotStatus::Failed) {
         mSnapshotFailure = std::move(stepErr);
         std::string const reason =
             mSnapshotFailure.empty() ? "Unable to prepare the initial replay chunk snapshot" : mSnapshotFailure;
-        ports::logError("RecordingEngine: initial snapshot capture failed: {}", reason);
+        game::system::log(
+            mContext,
+            game::LogLevel::Error,
+            std::format("RecordingEngine: initial snapshot capture failed: {}", reason)
+        );
         failRecordingLocked(reason);
-        return ports::RecordingSnapshotStatus::Failed;
+        return RecordingSnapshotStatus::Failed;
     }
 
     if (mPendingDimensionSnapshot) {
@@ -1500,17 +1625,17 @@ ports::RecordingSnapshotStatus RecordingEngine::tryWriteInitialSnapshotLocked() 
     }
 
     if (!writeSnapshotBundleLocked(bundle)) {
-        return ports::RecordingSnapshotStatus::Failed;
+        return RecordingSnapshotStatus::Failed;
     }
     commitChunkSnapshotLocked(bundle);
-    return ports::RecordingSnapshotStatus::Ready;
+    return RecordingSnapshotStatus::Ready;
 }
 
 bool RecordingEngine::writeInitialSnapshotIfNeededLocked() {
-    return tryWriteInitialSnapshotLocked() == ports::RecordingSnapshotStatus::Ready;
+    return tryWriteInitialSnapshotLocked() == RecordingSnapshotStatus::Ready;
 }
 
-bool RecordingEngine::writeSnapshotBundleLocked(ports::RecordingSnapshotBundle& bundle) {
+bool RecordingEngine::writeSnapshotBundleLocked(RecordingSnapshotBundle& bundle) {
     if (!mArchiveWriter) {
         failRecordingLocked("Replay saver is not initialized while writing a snapshot");
         return false;
@@ -1537,7 +1662,7 @@ bool RecordingEngine::writeSnapshotBundleLocked(ports::RecordingSnapshotBundle& 
     }
 
     if (!bundle.configurationPackets.empty()) {
-        mBackend.onSnapshotConfigurationPackets(bundle.configurationPackets);
+        mCapture.onSnapshotConfigurationPackets(bundle.configurationPackets);
         if (!mArchiveWriter->writeConfigurationPackets(std::move(bundle.configurationPackets))) {
             failRecordingLocked(
                 mArchiveWriter->error().value_or("Unable to queue replay snapshot configuration packets")
@@ -1617,33 +1742,33 @@ bool RecordingEngine::writeSnapshotBundleLocked(ports::RecordingSnapshotBundle& 
     return true;
 }
 
-void RecordingEngine::commitChunkSnapshotLocked(ports::RecordingSnapshotBundle const& bundle) {
+void RecordingEngine::commitChunkSnapshotLocked(RecordingSnapshotBundle const& bundle) {
     mNeedsInitialSnapshot.store(false, std::memory_order_release);
     mHasOpenChunk.store(true, std::memory_order_release);
     mOpenChunkHasData = true;
     mSnapshotFailure.clear();
-    if (!mRecordingDimension.has_value() && mBackend.currentDimension().valid) {
+    if (!mRecordingDimension.has_value() && mCapture.currentDimension().valid) {
         mRecordingDimension = bundle.dimensionId;
     }
-    mBackend.onChunkSnapshotCommitted(bundle);
+    mCapture.onChunkSnapshotCommitted(bundle);
 }
 
-bool RecordingEngine::flushBackendDeltaLocked(bool packetsOnly, ports::LivePose const* pinnedPose) {
+bool RecordingEngine::flushCaptureDeltaLocked(bool packetsOnly, LivePoseSample const* pinnedPose) {
     if (!mArchiveWriter) {
         failRecordingLocked("Replay saver is not initialized while writing tick delta");
         return false;
     }
 
-    ports::RecordingTickDelta delta;
+    RecordingTickDelta delta;
     if (!mPendingObservedPackets.empty()) {
         delta.packets.swap(mPendingObservedPackets);
     }
 
     if (packetsOnly) {
-        mBackend.collectPendingPacketsDelta(delta);
+        mCapture.collectPendingPacketsDelta(delta);
     } else {
-        mBackend.flushDeferredTerrainBeforeTick(delta.packets, delta.persistentChunks);
-        mBackend.collectTickStateDelta(delta, pinnedPose);
+        mCapture.flushDeferredTerrainBeforeTick(delta.packets, delta.persistentChunks);
+        mCapture.collectTickStateDelta(delta, pinnedPose);
     }
 
     if (!delta.failure.empty()) {
@@ -1777,7 +1902,7 @@ bool RecordingEngine::writeLocalViewSamplesLocked() {
         return false;
     }
 
-    auto const rotation = mBackend.readLocalViewRotation();
+    auto const rotation = mCapture.readLocalViewRotation();
     if (!rotation.valid || mLocalView.sampleRate() <= 20) {
         discardLocalViewFrames();
         return true;
@@ -1827,8 +1952,8 @@ bool RecordingEngine::writeTickBoundaryLocked() {
     int const writtenTicks = mRecordedTicks.fetch_add(1, std::memory_order_acq_rel) + 1;
 
     if (!mThumbnailCaptureRequested.load(std::memory_order_acquire) && writtenTicks >= THUMBNAIL_CAPTURE_TICKS
-        && mBackend.hasThumbnailProvider() && mBackend.isInWorldForThumbnail()) {
-        mBackend.requestThumbnailCapture(mActiveSessionIdentity.sessionId);
+        && mCapture.hasThumbnailProvider() && mCapture.isInWorldForThumbnail()) {
+        mCapture.requestThumbnailCapture(mActiveSessionIdentity.sessionId);
         mThumbnailRequestTick.store(writtenTicks, std::memory_order_release);
         mThumbnailCaptureRequested.store(true, std::memory_order_release);
     }
@@ -1873,16 +1998,16 @@ bool RecordingEngine::finishCurrentChunkLocked(bool close) {
 
 void RecordingEngine::failRecordingLocked(std::string_view reason) {
     mLastError.assign(reason);
-    ports::logError("RecordingEngine: recording failed: {}", reason);
-    mBackend.onRecordingFailed(reason);
+    game::system::log(mContext, game::LogLevel::Error, std::format("RecordingEngine: recording failed: {}", reason));
+    mCapture.onRecordingFailed(reason);
     abortRecordingLocked(/*discardStaging=*/false);
 }
 
 void RecordingEngine::abortRecordingLocked(bool discardStaging) {
     transitionSessionLocked(State::Idle);
     abortDimensionTransitionStagingLocked(true);
-    mBackend.cancelThumbnailCapture(mActiveSessionIdentity.sessionId);
-    mBackend.onRecordingAborted();
+    mCapture.cancelThumbnailCapture(mActiveSessionIdentity.sessionId);
+    mCapture.onRecordingAborted();
     if (discardStaging && mArchiveWriter) {
         mArchiveWriter->cancel();
     }
@@ -1932,30 +2057,34 @@ void RecordingEngine::logRecordedGamePacketSummaryLocked() const {
         auto const it = mRecordedGamePacketCounts.find(static_cast<int32_t>(packetId));
         return it == mRecordedGamePacketCounts.end() ? uint64_t{} : it->second;
     };
-    ports::logDebug(
-        "Recorded timeline packet summary: AddActor={}, AddItemActor={}, RemoveActor={}, TakeItemActor={}, "
-        "ActorEvent={}, LevelEvent={}, MobEquipment={}, MobArmorEquipment={}, SetActorData={}, UpdateBlock={}, "
-        "UpdateBlockSynced={}, UpdateSubChunkBlocks={}, ChangeDimension={}, LevelChunk={}, SubChunk={}",
-        count(core::protocol::PacketIds::AddActor),
-        count(core::protocol::PacketIds::AddItemActor),
-        count(core::protocol::PacketIds::RemoveActor),
-        count(core::protocol::PacketIds::TakeItemActor),
-        count(core::protocol::PacketIds::ActorEvent),
-        count(core::protocol::PacketIds::LevelEvent),
-        count(core::protocol::PacketIds::PlayerEquipment),
-        count(core::protocol::PacketIds::MobArmorEquipment),
-        count(core::protocol::PacketIds::SetActorData),
-        count(core::protocol::PacketIds::UpdateBlock),
-        count(core::protocol::PacketIds::UpdateBlockSynced),
-        count(core::protocol::PacketIds::UpdateSubChunkBlocks),
-        count(core::protocol::PacketIds::ChangeDimension),
-        count(core::protocol::PacketIds::FullChunkData),
-        count(core::protocol::PacketIds::SubChunkPacket)
+    game::system::log(
+        mContext,
+        game::LogLevel::Debug,
+        std::format(
+            "Recorded timeline packet summary: AddActor={}, AddItemActor={}, RemoveActor={}, TakeItemActor={}, "
+            "ActorEvent={}, LevelEvent={}, MobEquipment={}, MobArmorEquipment={}, SetActorData={}, UpdateBlock={}, "
+            "UpdateBlockSynced={}, UpdateSubChunkBlocks={}, ChangeDimension={}, LevelChunk={}, SubChunk={}",
+            count(core::protocol::PacketIds::AddActor),
+            count(core::protocol::PacketIds::AddItemActor),
+            count(core::protocol::PacketIds::RemoveActor),
+            count(core::protocol::PacketIds::TakeItemActor),
+            count(core::protocol::PacketIds::ActorEvent),
+            count(core::protocol::PacketIds::LevelEvent),
+            count(core::protocol::PacketIds::PlayerEquipment),
+            count(core::protocol::PacketIds::MobArmorEquipment),
+            count(core::protocol::PacketIds::SetActorData),
+            count(core::protocol::PacketIds::UpdateBlock),
+            count(core::protocol::PacketIds::UpdateBlockSynced),
+            count(core::protocol::PacketIds::UpdateSubChunkBlocks),
+            count(core::protocol::PacketIds::ChangeDimension),
+            count(core::protocol::PacketIds::FullChunkData),
+            count(core::protocol::PacketIds::SubChunkPacket)
+        )
     );
 }
 
 void RecordingEngine::restorePassiveCaptureState() {
-    bool const wantCapture = mBackend.capabilities().packetCapture && mBackend.isInWorld()
+    bool const wantCapture = mCapture.capabilities().packetCapture && mCapture.isInWorld()
                           && !mSuppressPassiveCapture.load(std::memory_order_acquire);
     applyPacketCaptureEnabled(wantCapture);
 }
@@ -1965,7 +2094,7 @@ void RecordingEngine::applyPacketCaptureEnabled(bool enabled, bool force) {
     if (!force && mPacketCaptureEnabled.load(std::memory_order_acquire) == enabled) {
         return;
     }
-    mBackend.setPacketCaptureEnabled(enabled);
+    mCapture.setPacketCaptureEnabled(enabled);
     mPacketCaptureEnabled.store(enabled, std::memory_order_release);
 }
 

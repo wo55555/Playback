@@ -8,7 +8,9 @@
 #include "playback/core/recording/LocalViewTracker.h"
 #include "playback/core/recording/MemorySoundRecorder.h"
 #include "playback/core/recording/ModDataRecorder.h"
-#include "playback/ports/IRecordingBackend.h"
+#include "playback/core/recording/RecordingTypes.h"
+#include "playback/core/recording/RecordingWorldCapture.h"
+#include "playback/game/Client.h"
 #include "playback/ports/IRecordingSession.h"
 
 #include <array>
@@ -29,8 +31,7 @@
 
 namespace playback::core::recording {
 
-// Unified SDK-agnostic recording engine backed by AsyncArchiveWriter, ReplayArchiveExporter,
-// and ports::IRecordingBackend. PC and Android share one packet-capture pipeline.
+// The context must outlive the engine and its export worker.
 class RecordingEngine final : public ports::IRecordingSession {
 public:
     using TargetUuidGeneratorFn = std::function<std::array<uint8_t, 16>()>;
@@ -40,11 +41,7 @@ public:
     static constexpr int THUMBNAIL_SETTLE_TICKS  = 10;
     static constexpr int kMaxPendingCatchupTicks = 200;
 
-    explicit RecordingEngine(ports::IRecordingBackend& backend, std::filesystem::path replaysDirOverride = {});
-    explicit RecordingEngine(
-        std::unique_ptr<ports::IRecordingBackend> ownedBackend,
-        std::filesystem::path                     replaysDirOverride = {}
-    );
+    explicit RecordingEngine(game::Context& context, std::filesystem::path replaysDirOverride = {});
     ~RecordingEngine() override;
 
     RecordingEngine(RecordingEngine const&)            = delete;
@@ -57,8 +54,20 @@ public:
     void setChunkDurationTicks(int ticks) noexcept;
     void setDimensionTransitionTimeoutTicks(int ticks) noexcept;
 
-    void attachPacketObserver();
-    void detachPacketObserver();
+    void                                       setReplayModeProvider(std::function<bool()> fn);
+    [[nodiscard]] RecordingWorldCapture&       capture() noexcept;
+    [[nodiscard]] RecordingWorldCapture const& capture() const noexcept;
+
+    // The host owns hook installation. Close outside callbacks and obtain fresh callbacks after closing.
+    void                                 openIngress();
+    void                                 closeIngress();
+    [[nodiscard]] game::IngressCallbacks makeIngressCallbacks();
+    void                                 onClientTick(game::TickSample const& sample);
+    void                                 onPacket(game::PacketView const& packet);
+    void                                 onSessionChanged(game::SessionState const& session);
+    void                                 onDimensionTransitionPending(std::int32_t targetDimensionId);
+    void                                 onLocalViewFrame(float alpha);
+    void                                 onMemorySound(game::MemorySoundEvent const& event);
 
     [[nodiscard]] bool startRecording(std::string* error = nullptr);
     [[nodiscard]] bool pause();
@@ -119,8 +128,8 @@ public:
     [[nodiscard]] int64_t                         getCurrentTick() const noexcept;
     [[nodiscard]] uint64_t                        recordedPacketCount() const noexcept;
     [[nodiscard]] std::filesystem::path           lastSavedPath() const;
-    [[nodiscard]] ports::RecordingSessionIdentity activeSessionIdentity() const;
-    [[nodiscard]] ports::RecordingExportStatus    exportStatus() const;
+    [[nodiscard]] RecordingSessionIdentity        activeSessionIdentity() const;
+    [[nodiscard]] RecordingExportStatus           exportStatus() const;
     [[nodiscard]] DimensionTransitionStagingStats dimensionTransitionStats() const;
     [[nodiscard]] int                             pendingCatchupTicks() const noexcept;
 
@@ -133,6 +142,11 @@ private:
     [[nodiscard]] uint64_t sessionGeneration() const noexcept;
     [[nodiscard]] bool     isRecordingSession(uint64_t generation) const noexcept;
     void                   transitionSessionLocked(State state);
+    void                   handleClientTick(uint64_t generation, game::TickSample const& sample);
+    void                   handlePacket(uint64_t generation, game::PacketView const& packet);
+    void                   handleSessionChanged(uint64_t generation, game::SessionState const& session);
+    void                   handleMemorySound(uint64_t generation, game::MemorySoundEvent const& event);
+    void                   tickForSession(uint64_t generation, int tickDelta);
     void                   observePacketForSession(
                           uint64_t                generation,
                           uint16_t                packetId,
@@ -156,24 +170,24 @@ private:
                      );
     bool savePendingRecordingImpl(std::string_view customName, std::filesystem::path* outSavedPath, std::string* error);
 
-    void                           endTickLocked(bool close, int tickDelta = 1);
-    void                           advanceLogicalTicksLocked(bool close, int tickDelta);
-    void                           beginDimensionTransitionStagingLocked(int32_t targetDimensionId);
-    void                           abortDimensionTransitionStagingLocked(bool isClose);
-    void                           advanceDimensionTransitionTimeoutLocked(int tickDelta);
-    ports::RecordingSnapshotStatus tryWriteInitialSnapshotLocked();
-    bool                           writeInitialSnapshotIfNeededLocked();
-    bool                           writeSnapshotBundleLocked(ports::RecordingSnapshotBundle& bundle);
-    void                           commitChunkSnapshotLocked(ports::RecordingSnapshotBundle const& bundle);
-    bool flushBackendDeltaLocked(bool packetsOnly, ports::LivePose const* pinnedPose = nullptr);
-    bool flushMemorySoundsLocked();
-    void clearMemorySounds();
-    bool flushModDataLocked();
-    void clearModData();
-    bool writeLocalViewSamplesLocked();
-    void discardLocalViewFrames();
-    bool writeTickBoundaryLocked();
-    bool finishCurrentChunkLocked(bool close);
+    void                    endTickLocked(bool close, int tickDelta = 1);
+    void                    advanceLogicalTicksLocked(bool close, int tickDelta);
+    void                    beginDimensionTransitionStagingLocked(int32_t targetDimensionId);
+    void                    abortDimensionTransitionStagingLocked(bool isClose);
+    void                    advanceDimensionTransitionTimeoutLocked(int tickDelta);
+    RecordingSnapshotStatus tryWriteInitialSnapshotLocked();
+    bool                    writeInitialSnapshotIfNeededLocked();
+    bool                    writeSnapshotBundleLocked(RecordingSnapshotBundle& bundle);
+    void                    commitChunkSnapshotLocked(RecordingSnapshotBundle const& bundle);
+    bool                    flushCaptureDeltaLocked(bool packetsOnly, LivePoseSample const* pinnedPose = nullptr);
+    bool                    flushMemorySoundsLocked();
+    void                    clearMemorySounds();
+    bool                    flushModDataLocked();
+    void                    clearModData();
+    bool                    writeLocalViewSamplesLocked();
+    void                    discardLocalViewFrames();
+    bool                    writeTickBoundaryLocked();
+    bool                    finishCurrentChunkLocked(bool close);
 
     void failRecordingLocked(std::string_view reason);
     void abortRecordingLocked(bool discardStaging);
@@ -184,28 +198,28 @@ private:
     void updateCaptureForPause(bool paused);
     void applyPacketCaptureEnabled(bool enabled, bool force = false);
 
-    std::unique_ptr<ports::IRecordingBackend> mOwnedBackend;
-    ports::IRecordingBackend&                 mBackend;
-    std::shared_ptr<std::atomic<bool>>        mAlive;
+    game::Context&                     mContext;
+    RecordingWorldCapture              mCapture;
+    std::shared_ptr<std::atomic<bool>> mAlive;
 
     mutable std::mutex mOpMutex;
     mutable std::mutex mMutex;
     mutable std::mutex mCaptureStateMutex;
 
-    // Serialize local-view/mod commits with session changes without taking mMutex in backend callbacks.
+    // Serialize local-view/mod commits with session changes without taking mMutex in callbacks.
     std::mutex            mSessionCommitMutex;
     std::atomic<uint64_t> mSessionGeneration{0};
 
     std::filesystem::path mReplaysDirOverride;
     TargetUuidGeneratorFn mTargetUuidGenerator;
 
-    // Only attach/detach take this lock; callbacks use their captured gate instead.
-    std::mutex                    mObserverMutex;
-    std::shared_ptr<CallbackGate> mCallbackGate;
+    // Only open/close take this lock; callbacks use their captured gate instead.
+    std::mutex                          mIngressMutex;
+    std::shared_ptr<CallbackGate> const mCallbackGate;
 
-    std::atomic<uint64_t>           mNextSessionId{0};
-    ports::RecordingSessionIdentity mActiveSessionIdentity{};
-    ports::RecordingExportStatus    mExportStatus{};
+    std::atomic<uint64_t>    mNextSessionId{0};
+    RecordingSessionIdentity mActiveSessionIdentity{};
+    RecordingExportStatus    mExportStatus{};
 
     std::unique_ptr<core::format::AsyncArchiveWriter> mArchiveWriter;
     core::format::PlaybackMeta                        mMetadata;

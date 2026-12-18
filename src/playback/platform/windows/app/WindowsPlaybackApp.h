@@ -55,6 +55,8 @@ public:
     void logStartupDiagnostics();
 
 private:
+    [[nodiscard]] bool startUnifiedHost();
+
     Playback&                              mOwner;
     configuration::Config                  mConfig;
     platform::PlatformBundle               mPlatformBundle;

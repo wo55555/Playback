@@ -6,10 +6,11 @@
 #include "WindowsNativeViewSampler.h"
 #include "WindowsNativeWorldSnapshotSource.h"
 #include "WindowsResourcePackSource.h"
-#include "playback/core/recording/GameRuntimeRecordingBackend.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/platform/PlatformFactory.h"
 #include "playback/platform/windows/runtime/WindowsGameRuntime.h"
+
+#include <mutex>
 
 namespace playback::integration {
 class ICompatRecorderSource;
@@ -31,20 +32,20 @@ public:
     void               setThumbnailCaptureProvider(visuals::ReplayThumbnailCaptureProvider* provider) override;
     [[nodiscard]] ports::IRecordingSession* recordingSession() noexcept override;
 
-    bool                   startOrResume();
-    bool                   pause();
-    bool                   stopAndSave();
-    bool                   finishToPending();
-    void                   discard();
-    [[nodiscard]] bool     isActive() const noexcept;
-    [[nodiscard]] bool     isPaused() const noexcept;
-    [[nodiscard]] bool     isThumbnailPending() const noexcept;
-    [[nodiscard]] uint64_t recordedTicks() const noexcept;
-    void                   onClientTick();
-    void                   onClientUpdate();
+    bool                                            startOrResume();
+    bool                                            pause();
+    bool                                            stopAndSave();
+    bool                                            finishToPending();
+    void                                            discard();
+    [[nodiscard]] bool                              isActive() const noexcept;
+    [[nodiscard]] bool                              isPaused() const noexcept;
+    [[nodiscard]] bool                              isThumbnailPending() const noexcept;
+    [[nodiscard]] uint64_t                          recordedTicks() const noexcept;
+    [[nodiscard]] core::recording::RecordingEngine& engine() noexcept { return mEngine; }
+    void                                            drainRuntimeTasks();
 
 private:
-    // The engine and backend must be destroyed before the native ports they reference.
+    // Native sources outlive the engine and its export worker.
     WindowsGameRuntime                                  mRuntime;
     WindowsNativeSnapshotState                          mSnapshotState;
     WindowsNativeViewSampler                            mViewSampler;
@@ -52,8 +53,9 @@ private:
     WindowsNativeEntitySampler                          mEntitySampler;
     WindowsNativeTerrainCapture                         mTerrainCapture;
     WindowsResourcePackSource                           mResourcePackSource;
-    core::recording::GameRuntimeRecordingBackend        mBackend{mRuntime};
-    core::recording::RecordingEngine                    mEngine{mBackend};
+    std::mutex                                          mThumbnailMutex;
+    visuals::ReplayThumbnailCaptureProvider*            mThumbnailProvider{};
+    core::recording::RecordingEngine                    mEngine{game::activeContext()};
     std::unique_ptr<integration::ICompatRecorderSource> mCompatRecorderSource;
     bool                                                mAttached{false};
 };
