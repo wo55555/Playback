@@ -11,7 +11,6 @@
 #include "playback/configuration/Config.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/recording/RecordingEngine.h"
-#include "playback/core/replay/GameRuntimeReplayBackend.h"
 #include "playback/core/replay/LegacyReplayLoader.h"
 #include "playback/core/replay/ReplayEngine.h"
 #include "playback/core/replay/ReplaySampleTime.h"
@@ -543,8 +542,8 @@ private:
         mc::attachAndroidBindings(game::activeContext(), std::move(bindings));
         mOwned.bindings = true;
 
-        mReplayBackend = std::make_unique<core::replay::GameRuntimeReplayBackend>(*mRuntimePort);
-        mReplaySession = std::make_shared<core::replay::ReplayEngine>(*mReplayBackend);
+        mReplaySession = std::make_shared<core::replay::ReplayEngine>(game::activeContext());
+        mReplaySession->openIngress();
         mReplaySession->setLegacyReplayLoader(&core::replay::loadLegacyReplay);
         mReplaySession->setSaveLayoutPreferencesCallback([this]() {
             if (mPreferencesStore && mHost) {
@@ -560,11 +559,16 @@ private:
         mRecordingEngine->openIngress();
         app::LifecycleCallbacks callbacks{};
         callbacks.ingress.onClientTick = [this](game::TickSample const& sample) {
-            if (mEnabled.load(std::memory_order_acquire)) mRecordingEngine->onClientTick(sample);
+            mRecordingEngine->onClientTick(sample);
+            mReplaySession->onClientTick(sample);
+        };
+        callbacks.ingress.onClientUpdate = [this](game::ClientUpdateSample const& sample) {
+            if (mEnabled.load(std::memory_order_acquire)) mReplaySession->onClientUpdate(sample);
         };
         callbacks.ingress.onPacket = [this](game::PacketView const& packet) { mRecordingEngine->onPacket(packet); };
         callbacks.ingress.onSessionChanged = [this](game::SessionState const& session) {
             mRecordingEngine->onSessionChanged(session);
+            mReplaySession->onSessionChanged(session);
         };
         callbacks.ingress.onMemorySound = [this](game::MemorySoundEvent const& event) {
             if (mRecordingEngine->isRecording() && !mReplaySession->isActive()) mRecordingEngine->onMemorySound(event);
@@ -574,11 +578,16 @@ private:
             mRecordingEngine->closeIngress();
             mRecordingEngine->waitForExport();
         };
+        callbacks.onStopReplay = [this] {
+            mReplaySession->requestStop();
+            mReplaySession->closeIngress();
+        };
         // Startup probes capabilities with the live bindings before publishing ingress.
         auto const started = mUnifiedHost.start(std::move(callbacks));
         if (auto const* error = game::errorOf(started)) {
             ports::logError("Android playback start failed at {}: {}", error->primitive, error->reason);
             mRecordingEngine->closeIngress();
+            mReplaySession->closeIngress();
             return failEnable("playback host");
         }
         ports::logInfo("Android playback host started (generation={})", mUnifiedHost.generation());
@@ -745,7 +754,25 @@ private:
                 if (!session || !session->isActive()) {
                     return std::nullopt;
                 }
-                return session->snapshotReplayWorldEntities();
+                auto                                    entities = session->snapshotReplayWorldEntities();
+                std::vector<ports::WorldEntitySnapshot> result;
+                result.reserve(entities.size());
+                for (auto& entity : entities) {
+                    result.push_back(
+                        {std::move(entity.choice),
+                         std::move(entity.label),
+                         entity.filter,
+                         entity.x,
+                         entity.y,
+                         entity.z,
+                         entity.height,
+                         entity.distance,
+                         entity.recorder,
+                         entity.player,
+                         entity.mob}
+                    );
+                }
+                return result;
             }
         );
 
@@ -862,37 +889,27 @@ private:
                 }
             );
         });
-        // The runtime admits one callback per deduplicated client level tick.
-        AndroidGameRuntime::instance().setTickCallback([this, weakAlive](int, uint32_t) {
-            auto& runtime = AndroidGameRuntime::instance();
-            if (runtime.isOnGameThread()) return dispatchRecordingTick();
-            // A known client level can also pass the runtime filter on a worker thread.
-            runtime.enqueueGameThreadCallback([this, weakAlive, id = runtime.worldSessionId()] {
-                auto const alive = weakAlive.lock();
-                if (alive && alive->load(std::memory_order_acquire)
-                    && id == AndroidGameRuntime::instance().worldSessionId())
-                    dispatchRecordingTick();
-            });
+        AndroidGameRuntime::instance().setTickCallback([this](int, uint32_t) {
+            if (!mEnabled.load(std::memory_order_acquire)) return false;
+            auto&      context = game::activeContext();
+            auto const guard   = refreshSession(context);
+            return mc::dispatchClientTick(
+                context,
+                {++mClientTickIndex, 0.05, game::system::steadyNowNs(context), guard}
+            );
+        });
+        AndroidGameRuntime::instance().setClientUpdateCallback([this] {
+            if (!mEnabled.load(std::memory_order_acquire)) return;
+            auto&      context = game::activeContext();
+            auto const guard   = refreshSession(context);
+            mc::dispatchClientUpdate(context, {game::system::steadyNowNs(context), guard});
         });
         AndroidGameRuntime::instance().setMemorySoundRecordCallback(
             [](std::string_view soundName, char const* data, size_t size) {
                 mc::dispatchMemorySound(game::activeContext(), {soundName, data, size});
             }
         );
-        AndroidGameRuntime::instance().setWorldExitCallback([this, weakSession]() {
-            mCapabilitySession = {};
-            auto& context      = game::activeContext();
-            mc::dispatchSessionChanged(context, game::client::sessionState(context));
-            if (auto const session = weakSession.lock()) {
-                session->notifyLiveWorldExited();
-            }
-        });
-
-        {
-            std::lock_guard lock(mReplayTickMutex);
-            mLastReplayTickTime = std::chrono::steady_clock::now();
-        }
-        AndroidGameRuntime::instance().setSeekFreezeCallbacks(
+        AndroidGameRuntime::instance().setSeekFreezeInputProvider(
             [this, weakAlive, weakSession]() -> core::replay::SeekFreezeInputs {
                 auto const alive   = weakAlive.lock();
                 auto const session = weakSession.lock();
@@ -908,16 +925,6 @@ private:
                     .dimensionTransitionPending = session->isDimensionTransitionPending(),
                     .waitingForScreenClose      = session->isWaitingForScreenClose(),
                 };
-            },
-            [this, weakAlive]() {
-                std::unique_lock lock(mReplayTickMutex, std::try_to_lock);
-                if (!lock || !mEnabled.load(std::memory_order_acquire)) {
-                    return;
-                }
-                auto const alive = weakAlive.lock();
-                if (alive && alive->load(std::memory_order_acquire)) {
-                    tickReplayLocked();
-                }
             }
         );
         mOwned.seekFreeze = true;
@@ -935,14 +942,20 @@ private:
         return true;
     }
 
-    void dispatchRecordingTick() {
-        auto&      context = game::activeContext();
-        auto const session = game::client::sessionState(context);
-        if (session.guard.sessionId && session.guard != mCapabilitySession) {
+    game::WorldGuard refreshSession(game::Context& context) {
+        auto const session     = game::client::sessionState(context);
+        bool const launchReady = AndroidGameRuntime::instance().canLaunchReplayWorld();
+        bool const changed     = launchReady != mLaunchReady || session.networkReady != mReplayNetworkReady;
+        mLaunchReady           = launchReady;
+        mReplayNetworkReady    = session.networkReady;
+        if (session.guard != mCapabilitySession) {
             mCapabilitySession = session.guard;
             mc::dispatchSessionChanged(context, session);
+        } else if (changed) {
+            // The menu model and packet handler can arrive after their session edge.
+            refreshCapabilities(game::RefreshReason::Manual);
         }
-        mc::dispatchClientTick(context, {++mClientTickIndex, 0.05, game::system::steadyNowNs(context), session.guard});
+        return session.guard;
     }
 
     void refreshCapabilities(game::RefreshReason reason) {
@@ -1060,10 +1073,7 @@ private:
         mOwned.capture   = mOwned.capture || audio::exportcap::hasRetainedState();
         mOwned.input     = mOwned.input || input.hasRetainedState();
         mOwned.egl       = mOwned.egl || overlay.hasRetainedState();
-        {
-            std::lock_guard lock(mReplayTickMutex);
-            mEnabled.store(false, std::memory_order_release);
-        }
+        mEnabled.store(false, std::memory_order_release);
         cancelDeferredEnable();
         bool ok      = true;
         auto release = [&ok](bool& owned, char const* name, auto remove) {
@@ -1102,7 +1112,8 @@ private:
             overlay.setExportFrameCapture(nullptr);
         }
         if (mOwned.runtime && mRuntimePort && !mOwned.sessionsStopped) {
-            runtime.setSeekFreezeCallbacks({}, {});
+            runtime.setSeekFreezeInputProvider({});
+            runtime.setClientUpdateCallback({});
             runtime.setTickCallback({});
             runtime.setPacketRecordCallback({});
             runtime.setMemorySoundRecordCallback({});
@@ -1217,11 +1228,12 @@ private:
         mExportCapture.reset();
         mExportRendererAnnounced = false;
         mCapabilitySession       = {};
+        mLaunchReady             = false;
+        mReplayNetworkReady      = false;
         mClientTickIndex         = 0;
         mCapabilityEglReady.store(false, std::memory_order_release);
         mCapabilityRepoReady = false;
         mReplaySession.reset();
-        mReplayBackend.reset();
         mRecordingEngine.reset();
         mRuntimePort.reset();
         // No tick, render or export producer may queue more work while the decoder joins.
@@ -1261,9 +1273,6 @@ private:
         if (mExportService) mExportService->resetExport();
         if (mReplaySession) {
             mReplaySession->setExportRendererAvailable(false);
-            if (mReplaySession->isActive() || mReplaySession->isReplayWorldTransitioning()) {
-                mReplaySession->requestStop();
-            }
         }
         AndroidGameRuntime::instance().clearCameraOverride();
         AndroidGameRuntime::instance().setForceHideHud(false);
@@ -1293,13 +1302,6 @@ public:
     }
 
 private:
-    void tickReplayLocked() {
-        auto const  now     = std::chrono::steady_clock::now();
-        float const dt      = std::clamp(std::chrono::duration<float>(now - mLastReplayTickTime).count(), 0.0f, 0.25f);
-        mLastReplayTickTime = now;
-        mReplaySession->tickFrame(dt);
-    }
-
     void onRenderFrame(int surfaceW, int surfaceH, float dpiScale) {
         // EGL readiness is published after a successful swap. Only queue changes for the game thread.
         bool const eglReady   = AndroidEglOverlay::instance().isEglReady();
@@ -1331,13 +1333,6 @@ private:
             editorController->tickExportBeforeClientUpdate();
         }
 
-        {
-            std::lock_guard lock(mReplayTickMutex);
-            if (!mEnabled.load(std::memory_order_acquire)) {
-                return;
-            }
-            tickReplayLocked();
-        }
         bool const replaySuppressesCapture = mReplaySession->isActive() || mReplaySession->isReplayWorldTransitioning();
         auto const liveSession             = mUnifiedHost.sessionState();
         mRecordingEngine->syncPassiveCapture(liveSession.inWorld || liveSession.inServer, replaySuppressesCapture);
@@ -1467,12 +1462,13 @@ private:
     std::unique_ptr<AndroidGameRuntimePort>                   mRuntimePort;
     std::unique_ptr<core::recording::RecordingEngine>         mRecordingEngine;
     std::unique_ptr<AndroidCompatRecorderSource>              mCompatRecorderSource;
-    std::unique_ptr<core::replay::GameRuntimeReplayBackend>   mReplayBackend;
     std::shared_ptr<core::replay::ReplayEngine>               mReplaySession;
     std::unique_ptr<AndroidExportFrameCapture>                mExportCapture;
     std::unique_ptr<playback::exporting::ReplayExportService> mExportService;
     bool                                                      mExportRendererAnnounced{false};
     game::WorldGuard                                          mCapabilitySession{};
+    bool                                                      mLaunchReady{false};
+    bool                                                      mReplayNetworkReady{false};
     uint64_t                                                  mClientTickIndex{0};
     std::atomic<bool>                                         mCapabilityEglReady{false};
     bool                                                      mCapabilityRepoReady{false};
@@ -1492,21 +1488,19 @@ private:
     int        mDeferredYields{0};
     bool       mLifecycleHooked{false};
 
-    std::atomic<bool>                     mEnabled{false};
-    std::atomic<bool>                     mDisablePending{false};
-    std::atomic<bool>                     mEncoderDetectionStarted{false};
-    std::shared_ptr<std::atomic<bool>>    mAlive;
-    std::atomic<bool>                     mStudioPillEnabled{true};
-    std::atomic<bool>                     mNativeUiPackPresent{false};
-    std::atomic<bool>                     mExportingActive{false};
-    core::ui::FloatingPillState           mStudioPill{};
-    std::atomic<bool>                     mHadCameraActive{false};
-    std::atomic<bool>                     mAutoPausedRecording{false};
-    std::atomic<bool>                     mTouchMovementHidden{false};
-    AndroidActivityLifecycleHook          mActivityLifecycleHook;
-    std::mutex                            mReplayTickMutex;
-    std::mutex                            mEditorTickMutex;
-    std::chrono::steady_clock::time_point mLastReplayTickTime{};
+    std::atomic<bool>                  mEnabled{false};
+    std::atomic<bool>                  mDisablePending{false};
+    std::atomic<bool>                  mEncoderDetectionStarted{false};
+    std::shared_ptr<std::atomic<bool>> mAlive;
+    std::atomic<bool>                  mStudioPillEnabled{true};
+    std::atomic<bool>                  mNativeUiPackPresent{false};
+    std::atomic<bool>                  mExportingActive{false};
+    core::ui::FloatingPillState        mStudioPill{};
+    std::atomic<bool>                  mHadCameraActive{false};
+    std::atomic<bool>                  mAutoPausedRecording{false};
+    std::atomic<bool>                  mTouchMovementHidden{false};
+    AndroidActivityLifecycleHook       mActivityLifecycleHook;
+    std::mutex                         mEditorTickMutex;
 };
 
 } // namespace playback::platform::android

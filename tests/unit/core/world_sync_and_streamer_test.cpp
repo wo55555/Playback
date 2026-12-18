@@ -275,12 +275,16 @@ struct PacketStreamerTest : ::testing::Test {
         stream.configureArchive({});
     }
 
-    void indexTerrain() {
+    static std::string terrainPacket(int x, int z, std::string const& content) {
         std::vector<ports::SubChunkEntryData> entries(1);
-        entries.front().coord              = {0, 3, 4, 5};
+        entries.front().coord              = {0, x, 4, z};
         entries.front().result             = ports::kSubChunkResultSuccess;
-        entries.front().serializedSubChunk = "terrain";
-        auto const bytes                   = ports::packetCodec().encodeSubChunkPacket(0, 3, 4, 5, entries);
+        entries.front().serializedSubChunk = content;
+        return ports::packetCodec().encodeSubChunkPacket(0, x, 4, z, entries);
+    }
+
+    void indexTerrain(int x = 3, int z = 5, std::string const& content = "terrain") {
+        auto const bytes = terrainPacket(x, z, content);
         ASSERT_FALSE(bytes.empty());
         stream.beginExternalSnapshot(0, {});
         auto const ticket = stream.injectGamePacket(ids::SubChunkPacket, bytes);
@@ -293,18 +297,29 @@ struct PacketStreamerTest : ::testing::Test {
         EXPECT_TRUE(fake::traceSentPackets(ctx).empty());
     }
 
-    void requestTerrain() {
+    void requestTerrain(uint32_t centerX = 2, uint32_t centerZ = 5, uint8_t dx = 1) {
         format::ByteBuffer request;
         request.writeUnsignedInt(0);
         request.writeUnsignedInt(1);
-        request.writeByte(1);
+        request.writeByte(dx);
         request.writeByte(0);
         request.writeByte(0);
-        request.writeUnsignedInt(2);
+        request.writeUnsignedInt(centerX);
         request.writeUnsignedInt(4);
-        request.writeUnsignedInt(5);
+        request.writeUnsignedInt(centerZ);
         fake::pushSubChunkRequest(ctx, request.mBuffer);
         stream.tickSubChunkWaves(0.05f);
+    }
+
+    void expectOriginContent(std::size_t index, std::string const& content) {
+        auto const sent = fake::traceSentPackets(ctx);
+        ASSERT_LT(index, sent.size());
+        EXPECT_EQ(sent[index].packetId, ids::SubChunkPacket);
+        std::vector<ports::SubChunkEntryData> entries;
+        ASSERT_TRUE(ports::packetCodec().parseSubChunkPacketEntries(sent[index].payload, entries));
+        ASSERT_EQ(entries.size(), 1u);
+        EXPECT_EQ(entries.front().coord, (ports::SubChunkCoord{0, 0, 4, 0}));
+        EXPECT_EQ(entries.front().serializedSubChunk, content);
     }
 
     void expectRetryDeliveredOnce() {
@@ -392,6 +407,47 @@ TEST_F(PacketStreamerTest, CoalescesPendingRequestsAndSuppressesAlreadyDelivered
     EXPECT_EQ(stream.discardedSubChunkRequestCount(), 2u);
     EXPECT_EQ(stream.subChunkWaveCount(), 1);
     EXPECT_TRUE(stream.isSettled());
+}
+
+TEST_F(PacketStreamerTest, SameCoordinateUpdateInvalidatesDeliveredSubChunkAndSuppressesDuplicates) {
+    indexTerrain(0, 0, "V1");
+    requestTerrain(0, 0, 0);
+    stream.pumpOnGameThread();
+    ASSERT_EQ(fake::traceSentPackets(ctx).size(), 1u);
+    expectOriginContent(0, "V1");
+    requestTerrain(0, 0, 0);
+    EXPECT_EQ(stream.pendingSubChunkCount(), 0u);
+    EXPECT_EQ(stream.discardedSubChunkRequestCount(), 1u);
+
+    // Update in the same stream: a new snapshot would reset the entire answer cache.
+    ASSERT_TRUE(stream.injectGamePacket(ids::SubChunkPacket, terrainPacket(0, 0, "V2")));
+    ASSERT_EQ(stream.indexedSubChunkCount(), 1u);
+    stream.pumpOnGameThread();
+    auto const beforeRequest = fake::traceSentPackets(ctx).size();
+    requestTerrain(0, 0, 0);
+    ASSERT_EQ(stream.pendingSubChunkCount(), 1u);
+    stream.pumpOnGameThread();
+    expectOriginContent(beforeRequest, "V2");
+    requestTerrain(0, 0, 0);
+    stream.pumpOnGameThread();
+    EXPECT_EQ(fake::traceSentPackets(ctx).size(), beforeRequest + 1);
+    EXPECT_TRUE(stream.isSettled());
+}
+
+TEST_F(PacketStreamerTest, QueuedSubChunkResponseCannotOverwriteNewerContentAtSameCoordinate) {
+    indexTerrain(0, 0, "V1");
+    requestTerrain(0, 0, 0);
+    ASSERT_EQ(stream.pendingSubChunkCount(), 1u);
+    ASSERT_TRUE(fake::traceSentPackets(ctx).empty());
+    ASSERT_TRUE(stream.injectGamePacket(ids::SubChunkPacket, terrainPacket(0, 0, "V2")));
+    requestTerrain(0, 0, 0);
+    for (int i = 0; i < 4; ++i) stream.pumpOnGameThread();
+    ASSERT_TRUE(stream.isSettled());
+    auto const count = fake::traceSentPackets(ctx).size();
+    ASSERT_GT(count, 0u);
+    for (std::size_t i = 0; i < count; ++i) expectOriginContent(i, "V2");
+    requestTerrain(0, 0, 0);
+    EXPECT_EQ(stream.pendingSubChunkCount(), 0u);
 }
 
 TEST_F(PacketStreamerTest, FailedSubChunkSendReleasesCoordinateForRetry) {

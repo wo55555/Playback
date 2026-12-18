@@ -12,9 +12,8 @@
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayModDataRouter.h"
 #include "playback/core/replay/ReplaySampleTime.h"
+#include "playback/core/replay/WorldDriverTypes.h"
 #include "playback/keyframe/CameraRenderState.h"
-#include "playback/ports/IGameRuntime.h"
-#include "playback/ports/IReplayBackend.h"
 #include "playback/ports/IReplaySession.h"
 #include "playback/ports/PacketModels.h"
 #include "playback/ports/ZipArchive.h"
@@ -40,17 +39,9 @@ struct TerrainCoverage {
     std::unordered_set<ports::SubChunkCoord, ports::SubChunkCoordHash> subChunks;
 };
 
-// applyPersistentChunk is a synchronous void port. Acknowledge only packets accepted by the streamer.
-void acknowledgePersistentColumn(ports::IReplayBackend& backend, format::PersistentChunkColumn const& column);
-void acknowledgePersistentColumn(
-    ports::IReplayBackend& backend,
-    int32_t                dimension,
-    int32_t                x,
-    int32_t                z,
-    bool                   suppliedSubChunks
-);
+class WorldDriver;
 
-// Pure archive-to-backend replay coordinator driving any ports::IReplayBackend from PlaybackArchiveReader.
+// Coordinates archive reads and dispatches committed batches to the world driver.
 class ReplayArchiveDispatch {
 public:
     ReplayArchiveDispatch()  = default;
@@ -92,20 +83,20 @@ public:
 
     [[nodiscard]] bool
     loadInitialSnapshotPackets(std::vector<format::ReplayPacketEvent>& outPackets, std::string* error = nullptr);
-    [[nodiscard]] bool primeInitialSnapshot(ports::IReplayBackend& backend, std::string* error = nullptr);
-    [[nodiscard]] bool beginChunkSnapshot(int chunkIndex, ports::IReplayBackend& backend, std::string* error = nullptr);
-    [[nodiscard]] bool flushDeferredSnapshot(ports::IReplayBackend& backend, std::string* error = nullptr);
+    [[nodiscard]] bool primeInitialSnapshot(WorldDriver& driver, std::string* error = nullptr);
+    [[nodiscard]] bool beginChunkSnapshot(int chunkIndex, WorldDriver& driver, std::string* error = nullptr);
+    [[nodiscard]] bool flushDeferredSnapshot(WorldDriver& driver, std::string* error = nullptr);
     [[nodiscard]] bool
-    stepOneTick(ports::IReplayBackend& backend, bool bulkSeek, bool& outReachedEnd, std::string* error = nullptr);
+    stepOneTick(WorldDriver& driver, bool bulkSeek, bool& outReachedEnd, std::string* error = nullptr);
     [[nodiscard]] bool stepTicks(
-        int                    count,
-        ports::IReplayBackend& backend,
-        bool                   bulkSeek          = false,
-        std::string*           error             = nullptr,
-        int*                   outCommittedSteps = nullptr,
-        bool*                  outReachedEnd     = nullptr
+        int          count,
+        WorldDriver& driver,
+        bool         bulkSeek          = false,
+        std::string* error             = nullptr,
+        int*         outCommittedSteps = nullptr,
+        bool*        outReachedEnd     = nullptr
     );
-    void flushCoalescedSeekMoves(ports::IReplayBackend& backend);
+    void flushCoalescedSeekMoves(WorldDriver& driver);
     void clearCoalescedSeekMoves() noexcept;
     void clearRecordedPosesForSeek() noexcept;
 
@@ -116,22 +107,22 @@ public:
         bool exportSeek{false};
     };
 
-    [[nodiscard]] bool seekToTick(int targetTick, ports::IReplayBackend& backend, std::string* error = nullptr);
+    [[nodiscard]] bool seekToTick(int targetTick, WorldDriver& driver, std::string* error = nullptr);
     [[nodiscard]] bool
-    seekToTick(int targetTick, ports::IReplayBackend& backend, SeekOptions options, std::string* error = nullptr);
-    [[nodiscard]] bool resumeSeekToTick(int targetTick, ports::IReplayBackend& backend, std::string* error = nullptr);
+    seekToTick(int targetTick, WorldDriver& driver, SeekOptions options, std::string* error = nullptr);
+    [[nodiscard]] bool resumeSeekToTick(int targetTick, WorldDriver& driver, std::string* error = nullptr);
     [[nodiscard]] bool
-    resumeSeekToTick(int targetTick, ports::IReplayBackend& backend, SeekOptions options, std::string* error = nullptr);
+    resumeSeekToTick(int targetTick, WorldDriver& driver, SeekOptions options, std::string* error = nullptr);
 
     // True once the open chunk's timeline is consumed and no later chunk remains.
     [[nodiscard]] bool readersExhausted() const noexcept;
 
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleEntityAnchor(ReplaySampleTime const& time, std::string_view choice) const;
-    [[nodiscard]] std::optional<int64_t>                  resolveSubjectRawId(std::string_view choice) const;
-    [[nodiscard]] std::vector<ports::ReplayPlayerInfo>    replayPlayers() const;
-    [[nodiscard]] std::vector<ports::ReplayEntityInfo>    replayEntities() const;
-    [[nodiscard]] std::vector<ports::WorldEntitySnapshot> snapshotWorldEntities() const;
+    [[nodiscard]] std::optional<int64_t>               resolveSubjectRawId(std::string_view choice) const;
+    [[nodiscard]] std::vector<ports::ReplayPlayerInfo> replayPlayers() const;
+    [[nodiscard]] std::vector<ports::ReplayEntityInfo> replayEntities() const;
+    [[nodiscard]] std::vector<WorldEntitySnapshot>     snapshotWorldEntities() const;
 
 private:
     friend class ReplayEngine;
@@ -170,32 +161,27 @@ private:
         }
     };
 
-    [[nodiscard]] bool dispatchSnapshot(int chunkIndex, ports::IReplayBackend& backend, std::string* error);
-    void applyLoadedSnapshot(int chunkIndex, format::ReplaySnapshotBatch const& snap, ports::IReplayBackend& backend);
+    [[nodiscard]] bool dispatchSnapshot(int chunkIndex, WorldDriver& driver, std::string* error);
+    void applyLoadedSnapshot(int chunkIndex, format::ReplaySnapshotBatch const& snap, WorldDriver& driver);
     void dispatchTickBatch(
         format::ReplayTickBatch const& batch,
-        ports::IReplayBackend&         backend,
+        WorldDriver&                   driver,
         bool                           bulkSeek,
         std::size_t                    startPacketIndex,
         int                            postTick
     );
-    void supplyTerrain(std::span<std::string const> chunks, ports::IReplayBackend& backend);
-    void dispatchPacket(format::ReplayPacketEvent const& pkt, ports::IReplayBackend& backend);
+    void supplyTerrain(std::span<std::string const> chunks, WorldDriver& driver);
+    void dispatchPacket(format::ReplayPacketEvent const& pkt, WorldDriver& driver);
     void dispatchModDataBatch(
         std::span<format::ModChannelDictEntry const> dict,
         std::span<format::ModDataEntry const>        baselines,
         std::span<format::ModDataEntry const>        records,
         int64_t                                      tick,
         bool                                         catchUp,
-        ports::IReplayBackend&                       backend
+        WorldDriver&                                 driver
     );
-    [[nodiscard]] bool stepAndFlushBulkSeek(
-        int                    steps,
-        int                    targetTick,
-        bool                   exportSeek,
-        ports::IReplayBackend& backend,
-        std::string*           error
-    );
+    [[nodiscard]] bool
+         stepAndFlushBulkSeek(int steps, int targetTick, bool exportSeek, WorldDriver& driver, std::string* error);
     void clearInFlightTick() noexcept;
     void clearDeferredSnapshot() noexcept;
     void applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept;

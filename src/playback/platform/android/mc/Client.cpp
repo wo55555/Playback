@@ -807,6 +807,18 @@ bool AndroidGameRuntime::initialize() {
         ports::logWarn("AndroidGameRuntime: ClientInstance::update anchor unresolved; update hook skipped");
     }
 
+    // Keep the existing export tick hook for the runtime lifetime. ClientInstance
+    // still ticks when level simulation is paused or graphics are suppressed.
+    (void)installDetour(
+        mDetourAnchors.clientInstanceOnTickVa,
+        mDetourAnchors,
+        hookEntry<&clientInstanceOnTickDetour>(),
+        mOrigClientInstanceOnTick,
+        mHookOwner->clientInstanceOnTickHook,
+        mClientInstanceOnTickHooked,
+        "ClientInstance::onTick"
+    );
+
     if (isCodePtrInImage(mDetourAnchors.levelTickVa, mDetourAnchors)) {
         if (mHookOwner->levelTickHook.install(
                 reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(mDetourAnchors.levelTickVa)),
@@ -1159,6 +1171,7 @@ bool AndroidGameRuntime::shutdown() {
         );
         mUpdateHooked.store(false, std::memory_order_release);
         mLevelTickHooked.store(false, std::memory_order_release);
+        mClientInstanceOnTickHooked.store(false, std::memory_order_release);
         mLoopbackSendHooked.store(false, std::memory_order_release);
         mMscTickHooked.store(false, std::memory_order_release);
         mSmscTickHooked.store(false, std::memory_order_release);
@@ -1210,7 +1223,7 @@ bool AndroidGameRuntime::shutdown() {
     releaseContainerKeepOpen();
     releaseOfflineRenderTimeHooks();
     (void)setSeekFreezeEnabled(false);
-    setSeekFreezeCallbacks({}, {});
+    setSeekFreezeInputProvider({});
     (void)setExportClockHooksEnabled(false);
     (void)setSolidSkyEnabled(false);
     (void)setRenderChunkHooksEnabled(false);
@@ -1234,7 +1247,8 @@ bool AndroidGameRuntime::shutdown() {
 
     {
         std::lock_guard clock(mTickCallbackMutex);
-        mTickCallback = {};
+        mTickCallback         = {};
+        mClientUpdateCallback = {};
     }
 
     {
@@ -1359,9 +1373,7 @@ bool AndroidGameRuntime::isInitialized() const {
     return mInitialized;
 }
 
-bool AndroidGameRuntime::isStopping() const {
-    return mStopping.load(std::memory_order_acquire);
-}
+bool AndroidGameRuntime::isStopping() const { return mStopping.load(std::memory_order_acquire); }
 
 bool AndroidGameRuntime::isMcUpdateGraphicsHooked() const {
     return mMcUpdateGraphicsHooked.load(std::memory_order_acquire);
@@ -1391,6 +1403,11 @@ bool AndroidGameRuntime::waitForActiveDetours(int timeoutMs) const noexcept {
 void AndroidGameRuntime::setTickCallback(TickCallback cb) {
     std::lock_guard lock(mTickCallbackMutex);
     mTickCallback = std::move(cb);
+}
+
+void AndroidGameRuntime::setClientUpdateCallback(std::function<void()> cb) {
+    std::lock_guard lock(mTickCallbackMutex);
+    mClientUpdateCallback = std::move(cb);
 }
 
 void AndroidGameRuntime::setMemorySoundRecordCallback(MemorySoundRecordCallback cb) {
@@ -1947,6 +1964,14 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     processPendingCameraRay();
     processPendingBlockPick();
 
+    // Menu updates own world launch, leave completion and reload as well.
+    std::function<void()> update;
+    {
+        std::lock_guard lock(mTickCallbackMutex);
+        update = mClientUpdateCallback;
+    }
+    if (update && !mStopping.load(std::memory_order_acquire)) update();
+
     return ret;
 }
 
@@ -1973,17 +1998,39 @@ void AndroidGameRuntime::onLevelTick(void* level) {
             return;
         }
     }
-    mLevelTicks.fetch_add(1u, std::memory_order_relaxed);
-    uint32_t const packetsDelta = mPacketsSinceTick.exchange(0u, std::memory_order_acq_rel);
+    // Joined replay uses the client clock exclusively, including during seeks.
+    if (mReplayWorldJoined.load(std::memory_order_acquire) && hasIndependentClientTick()) return;
+    // The offline gate owns all ticks, including any nested or worker Level::tick.
+    {
+        std::lock_guard lock(mOfflineTickGateMutex);
+        if (mOfflineTickGate.isActive()) return;
+    }
+    if (!isOnGameThread() || !mInGameUpdate.load(std::memory_order_acquire)) {
+        enqueueGameThreadCallback([this, id = worldSessionId()] {
+            if (id != worldSessionId()) return;
+            if (mReplayWorldJoined.load(std::memory_order_acquire) && hasIndependentClientTick()) return;
+            emitClientTick(false);
+        });
+        return;
+    }
+    emitClientTick(false);
+}
 
+bool AndroidGameRuntime::emitClientTick(bool authorized) {
+    if (mStopping.load(std::memory_order_acquire) || !isOnGameThread()) return false;
+    // Recheck deferred level ticks at delivery. Never hold the gate across ingress.
+    {
+        std::lock_guard lock(mOfflineTickGateMutex);
+        if (mOfflineTickGate.isActive() != authorized) return false;
+    }
     TickCallback cb;
     {
         std::lock_guard lock(mTickCallbackMutex);
         cb = mTickCallback;
     }
-    if (cb) {
-        cb(1, packetsDelta);
-    }
+    if (!cb) return false;
+    mLevelTicks.fetch_add(1u, std::memory_order_relaxed);
+    return cb(1, mPacketsSinceTick.exchange(0u, std::memory_order_acq_rel));
 }
 
 void AndroidGameRuntime::onServerLevelSubTick(void* serverLevel) {
@@ -2762,10 +2809,9 @@ bool AndroidGameRuntime::isSeekDisplayFrozen() const noexcept {
     return isSeekFreezeHooked() && mSeekFreezeController.isDisplayFrozen();
 }
 
-void AndroidGameRuntime::setSeekFreezeCallbacks(SeekFreezeInputProvider provider, SeekFreezePumpCallback onSkipPump) {
+void AndroidGameRuntime::setSeekFreezeInputProvider(SeekFreezeInputProvider provider) {
     std::lock_guard lock(mSeekFreezeMutex);
     mSeekFreezeInputProvider = std::move(provider);
-    mSeekFreezePump          = std::move(onSkipPump);
 }
 
 bool AndroidGameRuntime::setSeekFreezeEnabled(bool enable) {
@@ -2816,12 +2862,10 @@ bool AndroidGameRuntime::setExportClockHooksEnabled(bool enable) {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
         if (mHookOwner) {
             mHookOwner->gameRendererRenderCurrentFrameHook.reset();
-            mHookOwner->clientInstanceOnTickHook.reset();
             mHookOwner->timerAdvanceTimeHook.reset();
         }
 #endif
         mGameRendererRenderCurrentFrameHooked.store(false, std::memory_order_release);
-        mClientInstanceOnTickHooked.store(false, std::memory_order_release);
         mTimerAdvanceTimeHooked.store(false, std::memory_order_release);
         mExportClockHooked.store(false, std::memory_order_release);
         return syncMcUpdateGraphicsHookLocked();
@@ -2850,10 +2894,8 @@ bool AndroidGameRuntime::setExportClockHooksEnabled(bool enable) {
 
     auto rollback = [&]() {
         mHookOwner->gameRendererRenderCurrentFrameHook.reset();
-        mHookOwner->clientInstanceOnTickHook.reset();
         mHookOwner->timerAdvanceTimeHook.reset();
         mGameRendererRenderCurrentFrameHooked.store(false, std::memory_order_release);
-        mClientInstanceOnTickHooked.store(false, std::memory_order_release);
         mTimerAdvanceTimeHooked.store(false, std::memory_order_release);
         mExportClockHooked.store(false, std::memory_order_release);
         (void)syncMcUpdateGraphicsHookLocked();
@@ -2869,16 +2911,7 @@ bool AndroidGameRuntime::setExportClockHooksEnabled(bool enable) {
                              mTimerAdvanceTimeHooked,
                              "Timer::advanceTime"
                       );
-    bool const onTickOk = mClientInstanceOnTickHooked.load(std::memory_order_acquire)
-                       || installDetour(
-                              anchorsCopy.clientInstanceOnTickVa,
-                              anchorsCopy,
-                              hookEntry<&clientInstanceOnTickDetour>(),
-                              mOrigClientInstanceOnTick,
-                              mHookOwner->clientInstanceOnTickHook,
-                              mClientInstanceOnTickHooked,
-                              "ClientInstance::onTick"
-                       );
+    bool const onTickOk      = mClientInstanceOnTickHooked.load(std::memory_order_acquire);
     bool const renderFrameOk = mGameRendererRenderCurrentFrameHooked.load(std::memory_order_acquire)
                             || installDetour(
                                    anchorsCopy.gameRendererRenderCurrentFrameVa,
@@ -3104,11 +3137,9 @@ void AndroidGameRuntime::onMcUpdateGraphics(void* mg, void const* ci, void const
     auto orig = reinterpret_cast<McUpdateGraphicsFn>(loadOrigPtr(mOrigMcUpdateGraphics));
     if (isSeekFreezeHooked() && !mStopping.load()) {
         SeekFreezeInputProvider provider;
-        SeekFreezePumpCallback  pump;
         {
             std::lock_guard lock(mSeekFreezeMutex);
             provider = mSeekFreezeInputProvider;
-            pump     = mSeekFreezePump;
         }
         auto const                         inputs = provider ? provider() : core::replay::SeekFreezeInputs{};
         core::replay::SeekFreezeStepResult step;
@@ -3132,7 +3163,6 @@ void AndroidGameRuntime::onMcUpdateGraphics(void* mg, void const* ci, void const
             }
         }
         if (step.skipGraphicsUpdate) {
-            if (pump) pump();
             // Hooks real MinecraftGame::updateGraphics ("Update Graphics"), which runs after
             // MinecraftGame::_update destroys ScopedItemRegistry (draining packets here triggers
             // the 0xdeadc0de TLS trap in Packet::_read). After skipping rendering, the next frame's
@@ -3169,14 +3199,24 @@ void AndroidGameRuntime::onGameRendererRenderCurrentFrame(void* gr, float partia
 void AndroidGameRuntime::onClientInstanceOnTick(void* ci, int nTick, int maxTick) {
     DetourDepthGuard depthGuard(mActiveDetours);
 
+    auto orig = reinterpret_cast<ClientInstanceOnTickFn>(loadOrigPtr(mOrigClientInstanceOnTick));
+    if (mStopping.load(std::memory_order_acquire) || !isOnGameThread()
+        || ci != mClientInstance.load(std::memory_order_acquire)) {
+        if (orig) orig(ci, nTick, maxTick);
+        return;
+    }
     core::runtime::OfflineTickClaim claim{};
-    if (!mStopping.load(std::memory_order_acquire)) {
+    {
         std::lock_guard lock(mOfflineTickGateMutex);
         claim = mOfflineTickGate.claim();
     }
-    if (claim.controlled && !claim.token) {
+    if (!claim.controlled) {
+        bool const replayTick = mReplayWorldJoined.load(std::memory_order_acquire);
+        if (orig) orig(ci, nTick, maxTick);
+        if (replayTick) emitClientTick(false);
         return;
     }
+    if (!claim.token) return;
 
     std::function<int()> tickProvider;
     {
@@ -3185,17 +3225,13 @@ void AndroidGameRuntime::onClientInstanceOnTick(void* ci, int nTick, int maxTick
     }
     int const tickBefore =
         tickProvider ? tickProvider() : static_cast<int>(mLevelTicks.load(std::memory_order_acquire));
-    auto orig = reinterpret_cast<ClientInstanceOnTickFn>(loadOrigPtr(mOrigClientInstanceOnTick));
-    if (orig) {
-        orig(ci, nTick, maxTick);
-    }
-
-    if (claim.token) {
-        int const tickAfter =
-            tickProvider ? tickProvider() : static_cast<int>(mLevelTicks.load(std::memory_order_acquire));
-        std::lock_guard lock(mOfflineTickGateMutex);
-        (void)mOfflineTickGate.complete(*claim.token, tickBefore, tickAfter);
-    }
+    if (orig) orig(ci, nTick, maxTick);
+    // Level ticks are suppressed for the entire gate. The token covers the
+    // synchronous replay tick even when the paused level did no work.
+    if (!emitClientTick(true)) return;
+    int const tickAfter = tickProvider ? tickProvider() : static_cast<int>(mLevelTicks.load(std::memory_order_acquire));
+    std::lock_guard lock(mOfflineTickGateMutex);
+    (void)mOfflineTickGate.complete(*claim.token, tickBefore, tickAfter);
 }
 
 void AndroidGameRuntime::onTimerAdvanceTime(void* timer, float maxDelta, bool isSim) {

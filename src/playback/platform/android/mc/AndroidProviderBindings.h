@@ -25,7 +25,8 @@ void attachAndroidBindings(game::Context&, AndroidProviderCallbacks);
 void detachAndroidBindings(game::Context&);
 
 // Forward events from the existing runtime callbacks. Borrowed data expires on return.
-void dispatchClientTick(game::Context&, const game::TickSample&);
+// Offline completion requires a synchronously delivered tick.
+bool dispatchClientTick(game::Context&, const game::TickSample&);
 void dispatchClientUpdate(game::Context&, const game::ClientUpdateSample&);
 void dispatchPacket(game::Context&, const game::PacketView&);
 void dispatchSessionChanged(game::Context&, const game::SessionState&);

@@ -1,8 +1,8 @@
 #include "playback/platform/windows/replay/WindowsReplayHost.h"
 
-#include "playback/core/replay/GameRuntimeReplayBackend.h"
 #include "playback/core/replay/ReplayEngine.h"
 #include "playback/exporting/ReplayExportService.h"
+#include "playback/platform/windows/mc/WindowsProviderBindings.h"
 #include "playback/platform/windows/recording/WindowsNativeViewSampler.h"
 #include "playback/platform/windows/replay/WindowsNativeChunkInjection.h"
 #include "playback/platform/windows/replay/WindowsNativeEntityView.h"
@@ -14,6 +14,7 @@
 #include "playback/ports/NativeReplayPorts.h"
 #include "playback/ports/PlatformHost.h"
 
+#include <functional>
 #include <utility>
 
 namespace playback::platform::windows::replay {
@@ -21,6 +22,7 @@ namespace playback::platform::windows::replay {
 WindowsReplayHost::WindowsReplayHost()
 : mContext(std::make_unique<WindowsReplayContext>()),
   mRuntime(std::make_unique<WindowsGameRuntime>()) {
+    mRuntime->markGameThread();
     mRuntime->setReplayContext(mContext.get());
     mRuntime->setFovProvider(&recording::WindowsNativeViewSampler::latestRenderedFov);
     mWorldLaunch    = std::make_unique<WindowsNativeWorldLaunch>(*mContext);
@@ -29,46 +31,69 @@ WindowsReplayHost::WindowsReplayHost()
     mObserverCamera = std::make_unique<WindowsNativeObserverCamera>(*mContext, [rt = mRuntime.get()] {
         rt->primeWeatherRendererIfNeeded();
     });
-    mBackend        = std::make_unique<core::replay::GameRuntimeReplayBackend>(
-        *mRuntime,
-        ports::NativeReplayPorts{
-                   .worldLaunch    = mWorldLaunch.get(),
-                   .chunkInjection = mChunkInjection.get(),
-                   .entityView     = mEntityView.get(),
-                   .observerCamera = mObserverCamera.get(),
-        }
-    );
-    mEngine = std::make_unique<core::replay::ReplayEngine>(*mBackend);
-    mWorldLaunch->setOnRestoreSeekRequested([this](uint64_t tick) {
-        if (mEngine) mEngine->requestSeek(static_cast<int>(tick));
-    });
-    mChunkInjection->attachToContext();
-    initExportService();
-    mEngine->attachExportService(mExportService.get());
-    mEngine->setSaveLayoutPreferencesCallback([] {
-        if (auto* store = ports::tryPreferencesStore()) {
-            auto const rc = ports::platformHost().configSnapshot().replay;
-            store->saveReplayPreferences({rc.disableServerResourcePacks, rc.ignoredCustomPackets});
-        }
-    });
+    mc::WindowsReplayBindings bindings;
+    bindings.runtime     = mRuntime.get();
+    bindings.replayPorts = ports::NativeReplayPorts{
+        .worldLaunch    = mWorldLaunch.get(),
+        .chunkInjection = mChunkInjection.get(),
+        .entityView     = mEntityView.get(),
+        .observerCamera = mObserverCamera.get(),
+    };
+    bindings.enqueueGameThread = [this](std::function<void()> task) { mRuntime->enqueueGameThread(std::move(task)); };
+    bindings.isOnGameThread    = [this] { return mRuntime->isOnGameThread(); };
+    try {
+        mc::attachWindowsReplayBindings(game::activeContext(), std::move(bindings));
+        mAttached = true;
+        mEngine   = std::make_unique<core::replay::ReplayEngine>(game::activeContext());
+        mEngine->openIngress();
+        mWorldLaunch->setOnRestoreSeekRequested([this](uint64_t tick) {
+            if (mEngine) mEngine->requestSeek(static_cast<int>(tick));
+        });
+        mChunkInjection->attachToContext();
+        initExportService();
+        mEngine->setSaveLayoutPreferencesCallback([] {
+            if (auto* store = ports::tryPreferencesStore()) {
+                auto const rc = ports::platformHost().configSnapshot().replay;
+                store->saveReplayPreferences({rc.disableServerResourcePacks, rc.ignoredCustomPackets});
+            }
+        });
+        mEngine->attachExportService(mExportService.get());
+    } catch (...) {
+        if (mEngine) mEngine->closeIngress();
+        mc::detachWindowsReplayBindings(game::activeContext());
+        throw;
+    }
     playback::replay::setActiveReplaySession(this);
     playback::replay::setActiveReplayHookBridge(this);
 }
 
 WindowsReplayHost::~WindowsReplayHost() { teardown(); }
 
+void WindowsReplayHost::stopForDisable() {
+    if (mStopped) return;
+    mEngine->closeIngress();
+    mWorldLaunch->setOnRestoreSeekRequested({});
+    mEngine->requestStop();
+    mStopped = true;
+}
+
+void WindowsReplayHost::shutdown() {
+    if (!mAttached) return;
+    stopForDisable();
+    mc::detachWindowsReplayBindings(game::activeContext());
+    mAttached = false;
+}
+
 void WindowsReplayHost::teardown() {
     if (playback::replay::tryActiveReplayHookBridge() == this) playback::replay::setActiveReplayHookBridge(nullptr);
     if (playback::replay::tryActiveReplaySession() == this) playback::replay::setActiveReplaySession(nullptr);
 
+    shutdown();
     mEngine->attachExportService(nullptr);
     mExportService.reset();
-    mWorldLaunch->setOnRestoreSeekRequested({});
-    mEngine->requestStop();
-    // Cancel queued writes while the engine and backend can still receive completions.
+    // Release queued work while the engine can still receive completions.
     mRuntime->setReplayContext(nullptr);
     mEngine.reset();
-    mBackend.reset();
     mObserverCamera->resetForSessionEnd();
     mObserverCamera.reset();
     mEntityView->resetForSessionEnd();
@@ -84,12 +109,14 @@ void WindowsReplayHost::teardown() {
 
 void WindowsReplayHost::syncObserverRenderStateToContext() {
     auto const snap = mEngine->observerRenderSnapshot();
-    mBackend->syncNativeFollowPresentation(
-        snap.effectiveSubjectId,
-        snap.followViewActive,
-        snap.followingRecorder,
-        snap.thirdPerson
-    );
+    if (mRuntime->isOnGameThread() && mEngine->hasJoinedReplayWorld()) {
+        mEngine->driver().syncNativeFollowPresentation(
+            snap.effectiveSubjectId,
+            snap.followViewActive,
+            snap.followingRecorder,
+            snap.thirdPerson
+        );
+    }
     mContext->publishObserverRenderState(
         CoreObserverRenderState{
             .followViewActive      = snap.followViewActive,

@@ -1,32 +1,31 @@
 #include "playback/core/recording/PassiveWorldCache.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
-#include "playback/core/replay/GameRuntimeReplayBackend.h"
+#include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayCameraController.h"
 #include "playback/core/replay/ReplayClock.h"
 #include "playback/core/replay/ReplayEngine.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
-#include "playback/core/replay/ReplayPacketStreamer.h"
 #include "playback/core/replay/ReplayReloadState.h"
 #include "playback/core/replay/ReplaySampleTime.h"
-#include "playback/core/replay/ReplayWorldLifecycle.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/replay/WorldDriver.h"
+#include "playback/integration/ModDataRegistry.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
+#include <barrier>
 #include <cmath>
 #include <cstdint>
-#include <filesystem>
-#include <functional>
-#include <future>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -39,14 +38,12 @@
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
-#include "playback/ports/IReplayBackend.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/state/editing/models/Track.h"
-#include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
-#include "testing/fakes/fake_replay_backend.h"
 #include "testing/fakes/fake_zip_archive.h"
 #include "testing/playback_archive_writer.h"
+#include "testing/replay_tick_driver.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::replay {
@@ -63,7 +60,81 @@ using playback::core::protocol::kRecordedPlayerRuntimeId;
 using playback::core::protocol::kRecordedPlayerUniqueId;
 using playback::core::protocol::kSyntheticRecordedPlayerUuid;
 using playback::core::recording::PassiveWorldCache;
-using playback::testing::fakes::FakeGameRuntime;
+namespace fake = game::fake;
+using playback::testing::driveTick;
+using playback::testing::driveTicks;
+using playback::testing::driveUpdate;
+using playback::testing::makeReadyReplayWorld;
+using playback::testing::ReplayTestContext;
+using Drain = game::world::ChunkDrainStatus;
+
+void joinWorld(WorldDriver& driver, bool persistent = false) {
+    ReplayArchiveContext archive;
+    archive.filePath = "memory/test.playback";
+    archive.compatibilityReport.mode =
+        persistent ? format::ReplayCompatibilityMode::Upgrade : format::ReplayCompatibilityMode::SameProtocol;
+    archive.usingPersistentChunks = persistent;
+    ASSERT_TRUE(driver.onArchiveOpened(archive));
+    ASSERT_TRUE(driver.enterReplayWorld({}));
+    makeReadyReplayWorld(driver);
+    ASSERT_TRUE(driver.worldState().ready);
+}
+
+void completeDimension(WorldDriver& driver) {
+    auto& ctx    = driver.context();
+    auto  status = game::world::dimensionChangeStatus(ctx);
+    ASSERT_TRUE(status.pending);
+    auto session        = game::client::sessionState(ctx);
+    session.dimensionId = session.guard.dimensionId = status.targetDimensionId;
+    fake::setSessionState(ctx, session);
+    status.pending   = false;
+    status.completed = true;
+    fake::setDimensionChangeStatus(ctx, status);
+    driver.tickWorldLifecycle(0.0f);
+    driver.tickWorldLifecycle(0.0f);
+    ASSERT_FALSE(driver.shouldInterruptCurrentTick());
+}
+
+void drainWorld(WorldDriver& driver) {
+    for (int i = 0; i < 32 && !driver.isReplaySettled(); ++i) {
+        driver.tickWorldLifecycle(0.25f);
+        ASSERT_NE(driver.drainPendingInjection(std::nullopt, false), InjectionDrainStatus::Failed);
+    }
+    ASSERT_TRUE(driver.isReplaySettled());
+}
+
+auto calls(game::Context& ctx, std::string_view name) { return std::ranges::count(fake::traceSnapshot(ctx), name); }
+
+auto packets(game::Context& ctx, uint32_t id) {
+    std::vector<std::string> result;
+    for (auto const& packet : fake::traceSentPackets(ctx))
+        if (packet.packetId == id) result.push_back(packet.payload);
+    return result;
+}
+
+auto nativePackets(game::Context& ctx) {
+    std::vector<game::SerializedPacketData> out;
+    for (auto const& batch : fake::traceNativeChunks(ctx))
+        out.insert(out.end(), batch.packets.begin(), batch.packets.end());
+    return out;
+}
+
+void useStreamedChunks(game::Context& ctx) {
+    auto caps                     = game::client::capabilitySnapshot(ctx);
+    caps.chunkInjection.available = false;
+    fake::setCapabilities(ctx, caps);
+}
+
+std::string dimensionPacket(int id) {
+    ByteBuffer buf;
+    buf.writeVarInt(id);
+    buf.writeFloat(0.0f);
+    buf.writeFloat(70.0f);
+    buf.writeFloat(0.0f);
+    buf.writeBool(false);
+    return std::move(buf.mBuffer);
+}
+
 using playback::testing::fakes::FakePlatformHost;
 using playback::testing::fakes::FakeZipArchive;
 using playback::testing::fakes::ScopedFakePlatformHost;
@@ -725,8 +796,9 @@ TEST(ReplayEntityRosterTest, RemoteAddPlayerWithSameUuidCannotReplaceRecorder) {
 }
 
 TEST(ReplayPacketStreamerTest, FailedAddPlayerPreservesRegisteredUuidAndRejectsNewIdentity) {
-    FakeGameRuntime      runtime;
-    ReplayPacketStreamer streamer;
+    ReplayTestContext gameTest;
+    makeReadyReplayWorld(gameTest.ctx);
+    PacketStreamer streamer(gameTest.ctx);
     streamer.beginExternalStream();
     MinimalAddPlayerSpec player{};
     player.uuid      = kAliceUuid;
@@ -735,32 +807,32 @@ TEST(ReplayPacketStreamerTest, FailedAddPlayerPreservesRegisteredUuidAndRejectsN
     player.name      = "Alice";
     auto inject      = [&](bool local) {
         auto const payload = ports::packetCodec().encodeMinimalAddPlayer(player);
-        streamer.pushExternalPacket(PacketIds::AddPlayer, payload, false, local, false);
-        streamer.dispatchInjectBatch(runtime, true);
-        runtime.drainGameThreadTasks();
+        streamer.enqueueTrackedPacket(PacketIds::AddPlayer, payload, false, local, false);
+        streamer.pumpOnGameThread();
     };
     inject(false);
     auto const alice = formatUuidString(kAliceUuid);
     ASSERT_EQ(streamer.injectedOkCount(), 1u);
     ASSERT_EQ(streamer.resolveSubjectRawId(alice), std::optional<int64_t>{5001});
-    ASSERT_EQ(streamer.snapshotWorldEntities().size(), 1u);
+    ASSERT_EQ(streamer.roster().toWorldEntities().size(), 1u);
 
-    runtime.injectPacketResult = false;
-    player.name                = "Rejected";
-    player.runtimeId           = kRecordedPlayerRuntimeId;
-    player.uniqueId            = kRecordedPlayerUniqueId;
+    fake::failNextReplayCall(gameTest.ctx, "sendPacketToClient");
+    player.name      = "Rejected";
+    player.runtimeId = kRecordedPlayerRuntimeId;
+    player.uniqueId  = kRecordedPlayerUniqueId;
     inject(true);
     EXPECT_EQ(streamer.injectedFailCount(), 1u);
     EXPECT_EQ(streamer.resolveSubjectRawId(alice), std::optional<int64_t>{5001});
-    EXPECT_EQ(streamer.snapshotWorldEntities().size(), 1u);
+    EXPECT_EQ(streamer.roster().toWorldEntities().size(), 1u);
 
     player.uuid[0]   ^= 1;
     player.runtimeId  = 5002;
     player.uniqueId   = 5002;
+    fake::failNextReplayCall(gameTest.ctx, "sendPacketToClient");
     inject(false);
     EXPECT_EQ(streamer.injectedFailCount(), 2u);
     EXPECT_FALSE(streamer.resolveSubjectRawId(formatUuidString(player.uuid)).has_value());
-    auto const entities = streamer.snapshotWorldEntities();
+    auto const entities = streamer.roster().toWorldEntities();
     ASSERT_EQ(entities.size(), 1u);
     EXPECT_EQ(entities.front().choice, alice);
     EXPECT_EQ(entities.front().label, "Alice");
@@ -1007,33 +1079,31 @@ TEST(ReplayWorldLifecycleTest, RejectsExistingWorldWhenLaunchOrWorldsRootUnavail
     spec.levelName        = "Unit Test Void";
     spec.useVoidGenerator = true;
 
-    FakeGameRuntime runtime;
-    runtime.caps.worldLaunch = false;
-    runtime.inWorld          = true;
-    runtime.worldsRoot       = "memory/worlds";
-
-    ReplayWorldLifecycle lifecycle;
-    EXPECT_EQ(lifecycle.phase(), ReplayWorldPhase::Idle);
-    auto const notReady = lifecycle.beginReplayWorld(runtime, spec);
-    EXPECT_FALSE(notReady.ok);
-    EXPECT_FALSE(lifecycle.hasJoinedReplayWorld());
-    EXPECT_FALSE(notReady.error.empty());
-
-    runtime.caps.worldLaunch = true;
-    runtime.worldsRoot.clear();
-    auto const missingRoot = lifecycle.beginReplayWorld(runtime, spec);
-    EXPECT_FALSE(missingRoot.ok);
-    EXPECT_FALSE(missingRoot.error.empty());
-    EXPECT_FALSE(lifecycle.hasJoinedReplayWorld());
-    EXPECT_FALSE(lifecycle.hasLaunchedReplayWorld());
-    EXPECT_FALSE(lifecycle.isTransitioning());
-    EXPECT_TRUE(runtime.launchedWorlds.empty());
-    EXPECT_EQ(lifecycle.phase(), ReplayWorldPhase::Idle);
-    EXPECT_TRUE(lifecycle.activeLevelId().empty());
-    EXPECT_TRUE(lifecycle.activeWorldDir().empty());
+    ReplayTestContext gameTest;
+    auto&             ctx = gameTest.ctx;
+    makeReadyReplayWorld(ctx);
+    WorldDriver driver(ctx);
+    auto        caps           = game::client::capabilitySnapshot(ctx);
+    caps.worldLaunch.available = false;
+    fake::setCapabilities(ctx, caps);
+    std::string error;
+    EXPECT_FALSE(driver.enterReplayWorld(spec, &error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_FALSE(driver.hasJoinedReplayWorld());
+    caps.worldLaunch.available = true;
+    fake::setCapabilities(ctx, caps);
+    fake::setStoragePaths(ctx, {});
+    error.clear();
+    EXPECT_FALSE(driver.enterReplayWorld(spec, &error));
+    EXPECT_FALSE(error.empty());
+    EXPECT_FALSE(driver.hasJoinedReplayWorld());
+    EXPECT_FALSE(driver.worldState().active);
+    EXPECT_FALSE(driver.worldState().transitioning);
+    EXPECT_FALSE(fake::replayState(ctx).launchRequest);
+    EXPECT_EQ(calls(ctx, "launchReplayWorld"), 0);
 }
 
-// --- PassiveWorldCache & ReplayPacketStreamer tests ---
+// --- PassiveWorldCache & PacketStreamer tests ---
 
 TEST(PassiveWorldCacheTest, ResetsOnNewHandshakeEpochAndDeduplicatesChunks) {
     PassiveWorldCache cache;
@@ -1058,14 +1128,14 @@ TEST(PassiveWorldCacheTest, ResetsOnNewHandshakeEpochAndDeduplicatesChunks) {
 }
 
 TEST(ReplayPacketStreamerTest, FiltersInjectablePacketIdsBySnapshotFlag) {
-    EXPECT_TRUE(ReplayPacketStreamer::shouldInjectReplayPacket(PacketIds::FullChunkData));
-    EXPECT_TRUE(ReplayPacketStreamer::shouldInjectReplayPacket(PacketIds::SubChunkPacket));
-    EXPECT_FALSE(ReplayPacketStreamer::shouldInjectReplayPacket(PacketIds::MovePlayer, /*isSnapshot=*/true));
-    EXPECT_TRUE(ReplayPacketStreamer::shouldInjectReplayPacket(PacketIds::MovePlayer, /*isSnapshot=*/false));
-    EXPECT_FALSE(ReplayPacketStreamer::shouldInjectReplayPacket(PacketIds::StartGame));
-    EXPECT_FALSE(ReplayPacketStreamer::shouldInjectReplayPacket(PacketIds::ItemRegistryPacket));
-    EXPECT_FALSE(ReplayPacketStreamer::shouldInjectReplayPacket(PacketIds::ItemRegistryPacket, /*isSnapshot=*/true));
-    EXPECT_FALSE(ReplayPacketStreamer::shouldInjectReplayPacket(PacketIds::Disconnect));
+    EXPECT_TRUE(PacketStreamer::shouldInjectReplayPacket(PacketIds::FullChunkData));
+    EXPECT_TRUE(PacketStreamer::shouldInjectReplayPacket(PacketIds::SubChunkPacket));
+    EXPECT_FALSE(PacketStreamer::shouldInjectReplayPacket(PacketIds::MovePlayer, /*isSnapshot=*/true));
+    EXPECT_TRUE(PacketStreamer::shouldInjectReplayPacket(PacketIds::MovePlayer, /*isSnapshot=*/false));
+    EXPECT_FALSE(PacketStreamer::shouldInjectReplayPacket(PacketIds::StartGame));
+    EXPECT_FALSE(PacketStreamer::shouldInjectReplayPacket(PacketIds::ItemRegistryPacket));
+    EXPECT_FALSE(PacketStreamer::shouldInjectReplayPacket(PacketIds::ItemRegistryPacket, /*isSnapshot=*/true));
+    EXPECT_FALSE(PacketStreamer::shouldInjectReplayPacket(PacketIds::Disconnect));
 }
 
 TEST(ReplayPacketStreamerTest, StreamsSeededArchiveAndDeduplicatesSubChunkWaves) {
@@ -1135,20 +1205,25 @@ TEST(ReplayPacketStreamerTest, StreamsSeededArchiveAndDeduplicatesSubChunkWaves)
     ASSERT_TRUE(writer.finishAndSave(fakeZip, archivePath, &err)) << err;
     ASSERT_TRUE(fakeZip.hasEntry(archivePath, "metadata.json"));
 
-    FakeGameRuntime          runtime;
-    GameRuntimeReplayBackend backend(runtime);
-    ReplayArchiveDispatch    dispatch;
-    auto&                    streamer = backend.streamer();
-    streamer.beginExternalStream();
+    ReplayTestContext gameTest;
+    useStreamedChunks(gameTest.ctx);
+    WorldDriver driver(gameTest.ctx);
+    joinWorld(driver);
+
+    ReplayArchiveDispatch dispatch;
+    auto&                 streamer = driver.streamer();
+
     ASSERT_TRUE(dispatch.open(fakeZip, archivePath, host.gameVersion, host.protocolVersion, &err)) << err;
     EXPECT_TRUE(dispatch.isOpen());
     EXPECT_EQ(dispatch.schedule().totalTicks(), 2);
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
     EXPECT_EQ(streamer.indexedSubChunkCount(), 1u);
 
-    streamer.dispatchInjectBatch(runtime, true);
+    streamer.pumpOnGameThread();
     bool sawFullChunk = false;
-    for (auto const& [pid, payload] : runtime.injectedPackets) {
+    for (auto const& packet : fake::traceSentPackets(gameTest.ctx)) {
+        auto const  pid     = packet.packetId;
+        auto const& payload = packet.payload;
         (void)payload;
         if (pid == PacketIds::FullChunkData) {
             sawFullChunk = true;
@@ -1172,10 +1247,12 @@ TEST(ReplayPacketStreamerTest, StreamsSeededArchiveAndDeduplicatesSubChunkWaves)
     EXPECT_EQ(streamer.pendingSubChunkCount(), 1u);
     EXPECT_EQ(streamer.subChunkWaveCount(), 1);
 
-    streamer.dispatchInjectBatch(runtime, true);
+    streamer.pumpOnGameThread();
     std::size_t subChunkResponses = 0;
     std::string subChunkReply;
-    for (auto const& [pid, payload] : runtime.injectedPackets) {
+    for (auto const& packet : fake::traceSentPackets(gameTest.ctx)) {
+        auto const  pid     = packet.packetId;
+        auto const& payload = packet.payload;
         if (pid == PacketIds::SubChunkPacket) {
             ++subChunkResponses;
             subChunkReply = payload;
@@ -1192,12 +1269,13 @@ TEST(ReplayPacketStreamerTest, StreamsSeededArchiveAndDeduplicatesSubChunkWaves)
     EXPECT_EQ(replyEntries[1].result, 6u);
     EXPECT_FALSE(replyEntries[1].serializedSubChunk.has_value());
 
-    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
+    ASSERT_TRUE(dispatch.stepTicks(1, driver, false, &err)) << err;
     EXPECT_EQ(streamer.appliedTick(), 1);
-    ASSERT_TRUE(dispatch.seekToTick(2, backend, &err)) << err;
+    ASSERT_TRUE(dispatch.seekToTick(2, driver, &err)) << err;
     EXPECT_EQ(streamer.appliedTick(), 2);
-    EXPECT_FALSE(streamer.replayPlayers().empty());
-    EXPECT_FALSE(streamer.snapshotWorldEntities().empty());
+    EXPECT_FALSE(dispatch.replayPlayers().empty());
+    EXPECT_FALSE(streamer.roster().toWorldEntities().empty());
+
     streamer.endExternalStream();
     dispatch.close();
     EXPECT_FALSE(streamer.hasActiveStream());
@@ -1205,15 +1283,16 @@ TEST(ReplayPacketStreamerTest, StreamsSeededArchiveAndDeduplicatesSubChunkWaves)
 }
 
 TEST(ReplayPacketStreamerTest, DrainTracksPhaseOneAndDiscardsUnserviceableSubChunkRequests) {
-    FakeGameRuntime      runtime;
-    ReplayPacketStreamer streamer;
+    ReplayTestContext gameTest;
+    makeReadyReplayWorld(gameTest.ctx);
+    PacketStreamer streamer(gameTest.ctx);
     streamer.beginExternalStream();
     streamer.beginExternalSnapshot(0, {});
     EXPECT_TRUE(streamer.drainState().phase1Pending);
     EXPECT_FALSE(streamer.isSettled());
-    streamer.pushExternalPacket(PacketIds::FullChunkData, "full", false, false, false);
+    streamer.enqueueTrackedPacket(PacketIds::FullChunkData, "full", false, false, false);
     auto const subChunk = makeSingleEntrySubChunkPacket(0, 4, 0, std::string_view("\x09\x00\x01\x02", 4));
-    streamer.pushExternalPacket(PacketIds::SubChunkPacket, subChunk, false, false, false);
+    streamer.enqueueTrackedPacket(PacketIds::SubChunkPacket, subChunk, false, false, false);
     std::array const requests{
         makeSubChunkRequestPacket(0, 0, 4, 0, {{0, 0, 0}}
             ),
@@ -1227,13 +1306,13 @@ TEST(ReplayPacketStreamerTest, DrainTracksPhaseOneAndDiscardsUnserviceableSubChu
     EXPECT_TRUE(streamer.drainState().queuedSubChunkRequestsPending);
     EXPECT_EQ(streamer.pendingSubChunkCount(), 0u);
 
-    streamer.dispatchInjectBatch(runtime, true);
+    streamer.pumpOnGameThread();
     streamer.tickSubChunkWaves(0.0f, 2);
     EXPECT_FALSE(streamer.drainState().phase1Pending);
     EXPECT_FALSE(streamer.drainState().queuedSubChunkRequestsPending);
     ASSERT_EQ(streamer.pendingSubChunkCount(), 1u);
     EXPECT_FALSE(streamer.isSettled());
-    streamer.dispatchInjectBatch(runtime, true);
+    streamer.pumpOnGameThread();
     ASSERT_TRUE(streamer.isSettled());
 
     // Neither an already answered request nor an unknown coordinate can produce another wave.
@@ -1244,7 +1323,9 @@ TEST(ReplayPacketStreamerTest, DrainTracksPhaseOneAndDiscardsUnserviceableSubChu
 }
 
 TEST(ReplayPacketStreamerTest, SnapshotWithoutSubChunkIndexDiscardsRequestsAndSettles) {
-    ReplayPacketStreamer streamer;
+    ReplayTestContext gameTest;
+    makeReadyReplayWorld(gameTest.ctx);
+    PacketStreamer streamer(gameTest.ctx);
     streamer.beginExternalStream();
     streamer.beginExternalSnapshot(0, {});
     auto const request = makeSubChunkRequestPacket(
@@ -1298,19 +1379,22 @@ TEST(ReplayPacketStreamerTest, TeleportsLegacyOriginAddPlayerAndDeliversUnparsea
     std::string                 err;
     ASSERT_TRUE(legacyWriter.finishAndSave(fakeZip, legacyPath, &err));
 
-    FakeGameRuntime          runtime;
-    GameRuntimeReplayBackend backend(runtime);
-    ReplayArchiveDispatch    dispatch;
-    auto&                    legacyStreamer = backend.streamer();
-    legacyStreamer.beginExternalStream();
+    ReplayTestContext gameTest;
+    useStreamedChunks(gameTest.ctx);
+    WorldDriver driver(gameTest.ctx);
+    joinWorld(driver);
+
+    ReplayArchiveDispatch dispatch;
+    auto&                 legacyStreamer = driver.streamer();
+
     ASSERT_TRUE(dispatch.open(fakeZip, legacyPath, host.gameVersion, host.protocolVersion, &err)) << err;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
     EXPECT_EQ(legacyStreamer.indexedSubChunkCount(), 0u);
 
-    legacyStreamer.dispatchInjectBatch(runtime, true);
-    ASSERT_EQ(runtime.injectedPackets.size(), 2u);
-    EXPECT_EQ(runtime.injectedPackets[0].first, PacketIds::AddPlayer);
-    EXPECT_EQ(runtime.injectedPackets[1].first, PacketIds::MovePlayer);
+    legacyStreamer.pumpOnGameThread();
+    ASSERT_EQ(fake::traceSentPackets(gameTest.ctx).size(), 2u);
+    EXPECT_EQ(fake::traceSentPackets(gameTest.ctx)[0].packetId, PacketIds::AddPlayer);
+    EXPECT_EQ(fake::traceSentPackets(gameTest.ctx)[1].packetId, PacketIds::MovePlayer);
 
     // Unparseable SubChunk fallback waits >= 1.5s and dispatches once.
     legacyStreamer.tickSubChunkWaves(1.25f, 0);
@@ -1318,10 +1402,10 @@ TEST(ReplayPacketStreamerTest, TeleportsLegacyOriginAddPlayerAndDeliversUnparsea
     EXPECT_FALSE(legacyStreamer.isSettled());
     legacyStreamer.tickSubChunkWaves(0.25f, 0);
     EXPECT_EQ(legacyStreamer.pendingSubChunkCount(), 1u);
-    legacyStreamer.dispatchInjectBatch(runtime, true);
-    ASSERT_EQ(runtime.injectedPackets.size(), 3u);
-    EXPECT_EQ(runtime.injectedPackets.back().first, PacketIds::SubChunkPacket);
-    EXPECT_EQ(runtime.injectedPackets.back().second, "unparseable_legacy_subchunk");
+    legacyStreamer.pumpOnGameThread();
+    ASSERT_EQ(fake::traceSentPackets(gameTest.ctx).size(), 3u);
+    EXPECT_EQ(fake::traceSentPackets(gameTest.ctx).back().packetId, PacketIds::SubChunkPacket);
+    EXPECT_EQ(fake::traceSentPackets(gameTest.ctx).back().payload, "unparseable_legacy_subchunk");
     EXPECT_TRUE(legacyStreamer.isSettled());
     legacyStreamer.tickSubChunkWaves(2.0f, 5);
     legacyStreamer.tickSubChunkWaves(2.0f, 5);
@@ -1332,179 +1416,194 @@ TEST(ReplayPacketStreamerTest, TeleportsLegacyOriginAddPlayerAndDeliversUnparsea
 }
 
 TEST(ReplayPacketStreamerTest, ClearPendingQueuesInvalidatesInFlightGameThreadBatch) {
-    FakeGameRuntime runtime;
-    runtime.autoRunGameThreadTasks = false;
-    ReplayPacketStreamer streamer;
+    ReplayTestContext gameTest;
+    makeReadyReplayWorld(gameTest.ctx);
+    PacketStreamer streamer(gameTest.ctx);
     streamer.beginExternalStream();
-    streamer.pushExternalPacket(PacketIds::UpdateBlock, "block", false, false, false);
-    streamer.dispatchInjectBatch(runtime, true);
-    ASSERT_EQ(runtime.pendingGameThreadTasks.size(), 1u);
+    streamer.enqueueTrackedPacket(PacketIds::UpdateBlock, "block", false, false, false);
+    streamer.dispatchInjectBatch();
+    ASSERT_TRUE(streamer.hasInFlight());
+
     EXPECT_FALSE(streamer.isSettled());
-    streamer.clearPendingQueues();
-    runtime.drainGameThreadTasks();
-    EXPECT_TRUE(runtime.injectedPackets.empty());
+    streamer.discardQueuedDispatches();
+    ASSERT_TRUE(fake::runNextTask(gameTest.ctx));
+    EXPECT_TRUE(fake::traceSentPackets(gameTest.ctx).empty());
     EXPECT_EQ(streamer.injectedOkCount(), 0u);
     EXPECT_TRUE(streamer.isSettled());
 }
 
 TEST(ReplayPacketStreamerTest, BeginExternalSnapshotRemovesOnlyAcceptedEntitiesBeforeNewPackets) {
-    FakeGameRuntime runtime;
-    runtime.autoRunGameThreadTasks = false;
-    ReplayPacketStreamer streamer;
+    ReplayTestContext gameTest;
+    makeReadyReplayWorld(gameTest.ctx);
+    PacketStreamer streamer(gameTest.ctx);
     streamer.beginExternalStream();
     auto const player = ports::packetCodec().encodeMinimalAddPlayer(MinimalAddPlayerSpec{});
-    streamer.pushExternalPacket(PacketIds::AddPlayer, player, false, true, false);
-    streamer.dispatchInjectBatch(runtime, true);
-    runtime.drainGameThreadTasks();
-    ASSERT_FALSE(runtime.injectedPackets.empty());
-    EXPECT_EQ(runtime.injectedPackets.front().first, PacketIds::AddPlayer);
-    ASSERT_EQ(streamer.entityRoster().spawnedEntityUniqueIds(), std::vector<int64_t>{kRecordedPlayerUniqueId});
+    streamer.enqueueTrackedPacket(PacketIds::AddPlayer, player, false, true, false);
+    streamer.pumpOnGameThread();
+
+    ASSERT_FALSE(fake::traceSentPackets(gameTest.ctx).empty());
+    EXPECT_EQ(fake::traceSentPackets(gameTest.ctx).front().packetId, PacketIds::AddPlayer);
+    ASSERT_EQ(streamer.roster().spawnedEntityUniqueIds(), std::vector<int64_t>{kRecordedPlayerUniqueId});
 
     auto const pending = makeActorSpawn(PacketIds::AddActor, -3001, 6001);
-    streamer.pushExternalPacket(PacketIds::AddActor, pending, false, false, false);
-    ASSERT_TRUE(streamer.entityRoster().resolveRuntimeId(-3001).has_value());
+    streamer.enqueueTrackedPacket(PacketIds::AddActor, pending, false, false, false);
+    ASSERT_TRUE(streamer.roster().resolveRuntimeId(-3001).has_value());
     streamer.beginExternalSnapshot(0, {});
-    EXPECT_FALSE(streamer.entityRoster().resolveRuntimeId(-3001).has_value());
-    EXPECT_FALSE(streamer.entityRoster().resolveRuntimeId(kRecordedPlayerUniqueId).has_value());
-    streamer.pushExternalPacket(PacketIds::FullChunkData, "new_chunk", false, false, false);
+    EXPECT_FALSE(streamer.roster().resolveRuntimeId(-3001).has_value());
+    EXPECT_FALSE(streamer.roster().resolveRuntimeId(kRecordedPlayerUniqueId).has_value());
+    streamer.enqueueTrackedPacket(PacketIds::FullChunkData, "new_chunk", false, false, false);
     streamer.endExternalSnapshot();
-    auto const batch = streamer.popNextInjectBatch();
+    fake::clearTrace(gameTest.ctx);
+    streamer.pumpOnGameThread();
+    auto const batch = fake::traceSentPackets(gameTest.ctx);
     ASSERT_EQ(batch.size(), 2u);
     EXPECT_EQ(batch[0].packetId, PacketIds::RemoveActor);
-    EXPECT_GT(batch[0].rosterTicket, 0u);
+    EXPECT_EQ(streamer.injectedFailCount(), 0u);
     EXPECT_EQ(ports::packetCodec().parseRemoveActorUniqueId(batch[0].payload), kRecordedPlayerUniqueId);
     EXPECT_EQ(batch[1].packetId, PacketIds::FullChunkData);
     EXPECT_EQ(batch[1].payload, "new_chunk");
 }
 
 TEST(ReplayPacketStreamerTest, CancelledRemoveActorStillRequiresSnapshotCleanup) {
-    FakeGameRuntime      runtime;
-    ReplayPacketStreamer streamer;
+    ReplayTestContext gameTest;
+    makeReadyReplayWorld(gameTest.ctx);
+    PacketStreamer streamer(gameTest.ctx);
     streamer.beginExternalStream();
     auto const spawn = makeActorSpawn(PacketIds::AddActor, -3001, 6001);
-    streamer.pushExternalPacket(PacketIds::AddActor, spawn, false, false, false);
-    streamer.dispatchInjectBatch(runtime, true);
+    streamer.enqueueTrackedPacket(PacketIds::AddActor, spawn, false, false, false);
+    streamer.pumpOnGameThread();
     ASSERT_EQ(streamer.injectedOkCount(), 1u);
 
-    runtime.autoRunGameThreadTasks = false;
-    auto const removal             = ports::packetCodec().encodeRemoveActor(-3001);
-    streamer.pushExternalPacket(PacketIds::RemoveActor, removal, false, false, false);
-    ASSERT_FALSE(streamer.entityRoster().resolveRuntimeId(-3001).has_value());
-    streamer.dispatchInjectBatch(runtime, true);
-    ASSERT_EQ(runtime.pendingGameThreadTasks.size(), 1u);
-    streamer.clearPendingQueues();
-    runtime.drainGameThreadTasks();
-    ASSERT_EQ(runtime.injectedPackets.size(), 1u);
+    auto const removal = ports::packetCodec().encodeRemoveActor(-3001);
+    streamer.enqueueTrackedPacket(PacketIds::RemoveActor, removal, false, false, false);
+    ASSERT_FALSE(streamer.roster().resolveRuntimeId(-3001).has_value());
+    streamer.dispatchInjectBatch();
+    ASSERT_TRUE(streamer.hasInFlight());
+
+    streamer.discardQueuedDispatches();
+    ASSERT_TRUE(fake::runNextTask(gameTest.ctx));
+    ASSERT_EQ(fake::traceSentPackets(gameTest.ctx).size(), 1u);
 
     streamer.beginExternalSnapshot(0, {});
     streamer.endExternalSnapshot();
-    auto const batch = streamer.popNextInjectBatch();
+    fake::clearTrace(gameTest.ctx);
+    streamer.pumpOnGameThread();
+    auto const batch = fake::traceSentPackets(gameTest.ctx);
     ASSERT_EQ(batch.size(), 1u);
     EXPECT_EQ(batch.front().packetId, PacketIds::RemoveActor);
     EXPECT_EQ(batch.front().payload, removal);
-    EXPECT_GT(batch.front().rosterTicket, 0u);
+    EXPECT_EQ(streamer.injectedFailCount(), 0u);
 }
 
 TEST(ReplayPacketStreamerTest, FailedActorItemAndPaintingSpawnsLeaveNoPhantomCleanup) {
     for (auto packetId : {PacketIds::AddActor, PacketIds::AddItemActor, PacketIds::AddPainting}) {
-        FakeGameRuntime      runtime;
-        ReplayPacketStreamer streamer;
+        ReplayTestContext gameTest;
+        makeReadyReplayWorld(gameTest.ctx);
+        PacketStreamer streamer(gameTest.ctx);
         streamer.beginExternalStream();
-        runtime.injectPacketResult = false;
-        auto const spawn           = makeActorSpawn(packetId, -3001, 6001);
-        streamer.pushExternalPacket(packetId, spawn, false, false, false);
-        ASSERT_EQ(streamer.entityRoster().spawnedEntityUniqueIds(), std::vector<int64_t>{-3001});
-        streamer.dispatchInjectBatch(runtime, true);
+        fake::failNextReplayCall(gameTest.ctx, "sendPacketToClient");
+        auto const spawn = makeActorSpawn(packetId, -3001, 6001);
+        streamer.enqueueTrackedPacket(packetId, spawn, false, false, false);
+        ASSERT_EQ(streamer.roster().spawnedEntityUniqueIds(), std::vector<int64_t>{-3001});
+        streamer.pumpOnGameThread();
         ASSERT_EQ(streamer.injectedFailCount(), 1u);
-        EXPECT_EQ(streamer.entityRoster().size(), 0u);
+        EXPECT_EQ(streamer.roster().size(), 0u);
         streamer.beginExternalSnapshot(0, {});
         streamer.endExternalSnapshot();
-        EXPECT_TRUE(streamer.popNextInjectBatch().empty());
+        EXPECT_EQ(streamer.pendingNormalCount(), 0u);
     }
 }
 
 TEST(ReplayPacketStreamerTest, AcceptedItemsAndPaintingsRetryTicketedCleanupUntilConfirmedOrCleared) {
     for (auto packetId : {PacketIds::AddItemActor, PacketIds::AddPainting}) {
-        FakeGameRuntime      runtime;
-        ReplayPacketStreamer streamer;
+        ReplayTestContext gameTest;
+        makeReadyReplayWorld(gameTest.ctx);
+        PacketStreamer streamer(gameTest.ctx);
         streamer.beginExternalStream();
         auto const spawn = makeActorSpawn(packetId, -3001, 6001);
-        streamer.pushExternalPacket(packetId, spawn, false, false, false);
-        streamer.dispatchInjectBatch(runtime, true);
+        streamer.enqueueTrackedPacket(packetId, spawn, false, false, false);
+        streamer.pumpOnGameThread();
         ASSERT_EQ(streamer.injectedOkCount(), 1u);
         auto const snapshot = [&] {
             streamer.beginExternalSnapshot(0, {});
             streamer.endExternalSnapshot();
         };
         snapshot();
-        // Raw dequeue rejects the ticket; the next snapshot must retry the native removal.
-        auto const batch = streamer.popNextInjectBatch();
-        ASSERT_EQ(batch.size(), 1u);
-        EXPECT_EQ(batch.front().packetId, PacketIds::RemoveActor);
-        EXPECT_EQ(ports::packetCodec().parseRemoveActorUniqueId(batch.front().payload), -3001);
-        EXPECT_GT(batch.front().rosterTicket, 0u);
+        ASSERT_EQ(streamer.pendingNormalCount(), 1u);
+        streamer.discardQueuedDispatches();
+
         snapshot();
-        runtime.injectPacketResult = false;
-        streamer.dispatchInjectBatch(runtime, true);
+        fake::failNextReplayCall(gameTest.ctx, "sendPacketToClient");
+        streamer.pumpOnGameThread();
         ASSERT_EQ(streamer.injectedFailCount(), 1u);
         snapshot();
-        runtime.injectPacketResult = true;
-        ASSERT_EQ(streamer.pendingNormalCount(), 1u);
-        streamer.dispatchInjectBatch(runtime, true);
-        ASSERT_EQ(streamer.injectedOkCount(), 1u);
-        snapshot();
-        EXPECT_TRUE(streamer.popNextInjectBatch().empty());
 
-        streamer.pushExternalPacket(packetId, spawn, false, false, false);
-        streamer.dispatchInjectBatch(runtime, true);
+        ASSERT_EQ(streamer.pendingNormalCount(), 1u);
+        streamer.pumpOnGameThread();
+        ASSERT_EQ(streamer.injectedOkCount(), 1u);
+        auto const batch = fake::traceSentPackets(gameTest.ctx);
+        ASSERT_EQ(batch.size(), 2u);
+        EXPECT_EQ(batch.back().packetId, PacketIds::RemoveActor);
+        EXPECT_EQ(ports::packetCodec().parseRemoveActorUniqueId(batch.back().payload), -3001);
+        snapshot();
+        EXPECT_EQ(streamer.pendingNormalCount(), 0u);
+
+        streamer.enqueueTrackedPacket(packetId, spawn, false, false, false);
+        streamer.pumpOnGameThread();
         ASSERT_EQ(streamer.injectedOkCount(), 2u);
         streamer.clearAcceptedNativeEntities();
         snapshot();
-        EXPECT_TRUE(streamer.popNextInjectBatch().empty());
+        EXPECT_EQ(streamer.pendingNormalCount(), 0u);
     }
 }
 
 TEST(ReplayPacketStreamerTest, BindingRevisionAdvancesOnChangesRollbacksAndResetsButNotMovement) {
-    FakeGameRuntime      runtime;
-    ReplayPacketStreamer streamer;
+    ReplayTestContext gameTest;
+    makeReadyReplayWorld(gameTest.ctx);
+    PacketStreamer streamer(gameTest.ctx);
     streamer.beginExternalStream();
-    auto const initial = streamer.bindingRevision();
+    auto const initial = streamer.entityBindingRevision();
     auto const spawn   = makeActorSpawn(PacketIds::AddActor, -3001, 6001);
-    streamer.pushExternalPacket(PacketIds::AddActor, spawn, false, false, false);
-    auto const pending = streamer.bindingRevision();
+    streamer.enqueueTrackedPacket(PacketIds::AddActor, spawn, false, false, false);
+    auto const pending = streamer.entityBindingRevision();
     EXPECT_GT(pending, initial);
-    streamer.dispatchInjectBatch(runtime, true);
-    auto const accepted = streamer.bindingRevision();
+    streamer.pumpOnGameThread();
+    auto const accepted = streamer.entityBindingRevision();
     EXPECT_GT(accepted, pending);
 
     EntityMoveSample const move{.actorUniqueId = -3001, .x = 15.0f, .y = 65.0f, .z = 8.0f};
     streamer.pushExternalEntityMoves(std::span{&move, 1}, 1, false);
-    streamer.dispatchInjectBatch(runtime, true);
-    EXPECT_EQ(streamer.bindingRevision(), accepted);
+    streamer.pumpOnGameThread();
+    EXPECT_EQ(streamer.entityBindingRevision(), accepted);
 
     auto const removal = ports::packetCodec().encodeRemoveActor(-3001);
-    streamer.pushExternalPacket(PacketIds::RemoveActor, removal, false, false, false);
-    auto const removing = streamer.bindingRevision();
+    streamer.enqueueTrackedPacket(PacketIds::RemoveActor, removal, false, false, false);
+    auto const removing = streamer.entityBindingRevision();
     EXPECT_GT(removing, accepted);
-    runtime.injectPacketResult = false;
-    streamer.dispatchInjectBatch(runtime, true);
-    auto const rolledBack = streamer.bindingRevision();
+    fake::failNextReplayCall(gameTest.ctx, "sendPacketToClient");
+    streamer.pumpOnGameThread();
+    auto const rolledBack = streamer.entityBindingRevision();
     EXPECT_GT(rolledBack, removing);
-    EXPECT_TRUE(streamer.entityRoster().resolveRuntimeId(-3001).has_value());
+    EXPECT_TRUE(streamer.roster().resolveRuntimeId(-3001).has_value());
     streamer.resetDimensionScopedState(0);
-    auto const reset = streamer.bindingRevision();
+    auto const reset = streamer.entityBindingRevision();
     EXPECT_GT(reset, rolledBack);
     streamer.endExternalStream();
-    EXPECT_GT(streamer.bindingRevision(), reset);
+    EXPECT_GT(streamer.entityBindingRevision(), reset);
 }
 
 TEST(ReplayPacketStreamerTest, PushExternalPacketBulkSeekRespectsAllowSeekParticlesFlag) {
-    ReplayPacketStreamer streamer;
+    ReplayTestContext gameTest;
+    makeReadyReplayWorld(gameTest.ctx);
+    PacketStreamer streamer(gameTest.ctx);
     streamer.beginExternalStream();
     for (bool const allowSeekParticles : {false, true}) {
-        streamer.pushExternalPacket(PacketIds::SpawnParticleEffect, "particle", false, false, true, allowSeekParticles);
-        streamer.pushExternalPacket(PacketIds::PlaySound, "sound", false, false, true, allowSeekParticles);
-        auto const batch = streamer.popNextInjectBatch();
+        streamer
+            .enqueueTrackedPacket(PacketIds::SpawnParticleEffect, "particle", false, false, true, allowSeekParticles);
+        streamer.enqueueTrackedPacket(PacketIds::PlaySound, "sound", false, false, true, allowSeekParticles);
+        fake::clearTrace(gameTest.ctx);
+        streamer.pumpOnGameThread();
+        auto const batch = fake::traceSentPackets(gameTest.ctx);
         ASSERT_EQ(batch.size(), allowSeekParticles ? 1u : 0u);
         if (allowSeekParticles) EXPECT_EQ(batch.front().packetId, PacketIds::SpawnParticleEffect);
     }
@@ -1557,54 +1656,6 @@ TEST(ReplayMemorySoundPolicyTest, EffectiveVolumeAttenuatesNon3DSoundsOutsideFir
     return std::move(buf.mBuffer);
 }
 
-class PackStatusReplayBackend final : public playback::testing::StubReplayBackend {
-public:
-    [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
-    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
-        return ports::ServerResourcePackStatus::None;
-    }
-
-    [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override {
-        world.active = true;
-        world.joined = true;
-        world.ready  = true;
-        return true;
-    }
-
-    void leaveReplayWorld() override { world = {}; }
-
-    [[nodiscard]] ports::ReplayWorldState worldState() const override { return world; }
-
-    void applyConfigurationPacket(uint16_t, std::string_view) override {}
-    void applyGamePacket(uint16_t, std::string_view) override {}
-
-    ports::ReplayWorldState world{};
-};
-
-class SpecCapturingReplayBackend final : public playback::testing::StubReplayBackend {
-public:
-    [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
-    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
-        return ports::ServerResourcePackStatus::None;
-    }
-
-    [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const& entered, std::string*) override {
-        spec         = entered;
-        world.active = true;
-        world.joined = true;
-        world.ready  = true;
-        return true;
-    }
-
-    void                                  leaveReplayWorld() override { world = {}; }
-    [[nodiscard]] ports::ReplayWorldState worldState() const override { return world; }
-    void                                  applyConfigurationPacket(uint16_t, std::string_view) override {}
-    void                                  applyGamePacket(uint16_t, std::string_view) override {}
-
-    ReplayWorldSpec         spec{};
-    ports::ReplayWorldState world{};
-};
-
 [[nodiscard]] bool startArchiveWithPackPackets(
     ReplayEngine&         engine,
     FakeZipArchive&       zip,
@@ -1639,13 +1690,13 @@ TEST(ReplayEngineTest, ReportsServerResourcePacksFromArchivePackets) {
     host.hostConfig.replay.disableServerResourcePacks = true;
     ScopedFakePlatformHost scopedHost(host);
 
-    FakeZipArchive          zip;
-    ScopedFakeZipArchive    scopedZip(zip);
-    PackStatusReplayBackend backend;
+    FakeZipArchive       zip;
+    ScopedFakeZipArchive scopedZip(zip);
 
     {
-        ReplayEngine engine(backend);
-        std::string  err;
+        ReplayTestContext gameTest;
+        ReplayEngine      engine(gameTest.ctx);
+        std::string       err;
         ASSERT_TRUE(startArchiveWithPackPackets(engine, zip, "memory/no_packs.playback", {}, {}, &err)) << err;
         EXPECT_FALSE(engine.replayHasServerResourcePacks());
         EXPECT_FALSE(engine.loadedWithServerResourcePacksDisabled());
@@ -1653,8 +1704,9 @@ TEST(ReplayEngineTest, ReportsServerResourcePacksFromArchivePackets) {
     }
 
     {
-        ReplayEngine engine(backend);
-        std::string  err;
+        ReplayTestContext gameTest;
+        ReplayEngine      engine(gameTest.ctx);
+        std::string       err;
         ASSERT_TRUE(startArchiveWithPackPackets(
             engine,
             zip,
@@ -1669,8 +1721,9 @@ TEST(ReplayEngineTest, ReportsServerResourcePacksFromArchivePackets) {
     }
 
     {
-        ReplayEngine engine(backend);
-        std::string  err;
+        ReplayTestContext gameTest;
+        ReplayEngine      engine(gameTest.ctx);
+        std::string       err;
         ASSERT_TRUE(startArchiveWithPackPackets(
             engine,
             zip,
@@ -1685,8 +1738,9 @@ TEST(ReplayEngineTest, ReportsServerResourcePacksFromArchivePackets) {
     }
 
     {
-        ReplayEngine engine(backend);
-        std::string  err;
+        ReplayTestContext gameTest;
+        ReplayEngine      engine(gameTest.ctx);
+        std::string       err;
         ASSERT_TRUE(startArchiveWithPackPackets(
             engine,
             zip,
@@ -1702,8 +1756,9 @@ TEST(ReplayEngineTest, ReportsServerResourcePacksFromArchivePackets) {
 
     host.hostConfig.replay.disableServerResourcePacks = false;
     {
-        ReplayEngine engine(backend);
-        std::string  err;
+        ReplayTestContext gameTest;
+        ReplayEngine      engine(gameTest.ctx);
+        std::string       err;
         ASSERT_TRUE(startArchiveWithPackPackets(
             engine,
             zip,
@@ -1761,10 +1816,10 @@ TEST(ReplayEngineTest, DetectsEmbeddedPacksWhenCerealOnlyInfoOmitsPackList) {
     host.hostConfig.replay.disableServerResourcePacks = false;
     ScopedFakePlatformHost scopedHost(host);
 
-    FakeZipArchive             zip;
-    ScopedFakeZipArchive       scopedZip(zip);
-    SpecCapturingReplayBackend backend;
-    ReplayEngine               engine(backend);
+    FakeZipArchive       zip;
+    ScopedFakeZipArchive scopedZip(zip);
+    ReplayTestContext    gameTest;
+    ReplayEngine         engine(gameTest.ctx);
 
     std::filesystem::path const path = "memory/cereal_index_packs.playback";
     PlaybackArchiveWriter       writer;
@@ -1790,7 +1845,9 @@ TEST(ReplayEngineTest, DetectsEmbeddedPacksWhenCerealOnlyInfoOmitsPackList) {
     )) << err;
     ASSERT_TRUE(engine.start(path));
     EXPECT_TRUE(engine.replayHasServerResourcePacks());
-    EXPECT_EQ(backend.spec.replayFile, path);
+    auto const launchRequest = fake::replayState(gameTest.ctx).launchRequest;
+    ASSERT_TRUE(launchRequest);
+    EXPECT_EQ(launchRequest->replayFilePath, path.string());
     engine.requestStop();
 }
 
@@ -1800,10 +1857,10 @@ TEST(ReplayEngineTest, CopiesNonZeroStartGameSeedIntoWorldSpec) {
     host.protocolVersion = 944;
     ScopedFakePlatformHost scopedHost(host);
 
-    FakeZipArchive             zip;
-    ScopedFakeZipArchive       scopedZip(zip);
-    SpecCapturingReplayBackend backend;
-    ReplayEngine               engine(backend);
+    FakeZipArchive       zip;
+    ScopedFakeZipArchive scopedZip(zip);
+    ReplayTestContext    gameTest;
+    ReplayEngine         engine(gameTest.ctx);
 
     std::filesystem::path const path = "memory/seeded_start_game.playback";
     PlaybackArchiveWriter       writer;
@@ -1820,8 +1877,10 @@ TEST(ReplayEngineTest, CopiesNonZeroStartGameSeedIntoWorldSpec) {
     std::string err;
     ASSERT_TRUE(writer.finishAndSave(zip, path, &err)) << err;
     ASSERT_TRUE(engine.start(path));
-    EXPECT_NE(backend.spec.randomSeed, 0);
-    EXPECT_EQ(backend.spec.randomSeed, 7);
+    auto const launchRequest = fake::replayState(gameTest.ctx).launchRequest;
+    ASSERT_TRUE(launchRequest);
+    EXPECT_NE(launchRequest->seed, 0);
+    EXPECT_EQ(launchRequest->seed, 7);
     engine.requestStop();
 }
 
@@ -1894,33 +1953,26 @@ TEST(ReplayReloadStateTest, EvaluatesBlockingScreenStartMenuAndTimeouts) {
     }
 }
 
-// --- GameRuntimeReplayBackend tests ---
-
-TEST(GameRuntimeReplayBackendTest, StreamsSnapshotsEntityMovesAndSubChunkWaves) {
+TEST(ReplayWorldDriverTest, StreamsSnapshotsEntityMovesAndSubChunkWaves) {
     FakePlatformHost host;
     host.gameVersion     = "1.26.60";
     host.protocolVersion = 944;
     ScopedFakePlatformHost scopedHost(host);
 
-    FakeGameRuntime runtime;
-    runtime.caps.worldLaunch  = true;
-    runtime.caps.packetReplay = true;
-    runtime.inWorld           = false;
-    runtime.worldsRoot        = "memory/worlds";
-
-    GameRuntimeReplayBackend backend(runtime);
+    ReplayTestContext gameTest;
+    useStreamedChunks(gameTest.ctx);
+    WorldDriver driver(gameTest.ctx);
 
     ReplayWorldSpec spec{};
-    spec.levelName        = "Backend Push Test";
+    spec.levelName        = "Driver Push Test";
     spec.useVoidGenerator = true;
 
     std::string err;
-    ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
-    runtime.inWorld = true;
-    backend.tickWorldLifecycle(0.25f);
-    backend.tickWorldLifecycle(0.25f);
-    ASSERT_TRUE(backend.worldState().joined);
-    EXPECT_TRUE(backend.streamer().hasActiveStream());
+    ASSERT_TRUE(driver.enterReplayWorld(spec, &err));
+    makeReadyReplayWorld(driver);
+
+    ASSERT_TRUE(driver.worldState().joined);
+    EXPECT_TRUE(driver.streamer().hasActiveStream());
 
     PlaybackSnapshotContext ctx{};
     ctx.dimensionId   = 0;
@@ -1938,19 +1990,19 @@ TEST(GameRuntimeReplayBackendTest, StreamsSnapshotsEntityMovesAndSubChunkWaves) 
     localSpec.z    = -8.25f;
     localSpec.name = "Recorder";
 
-    backend.beginSnapshot(0, ctx);
-    backend.applyLocalPlayerPayload(ports::packetCodec().encodeMinimalAddPlayer(localSpec));
-    backend.applyGamePacket(
+    driver.beginSnapshot(0, ctx);
+    driver.applyLocalPlayerPayload(ports::packetCodec().encodeMinimalAddPlayer(localSpec));
+    driver.applyGamePacket(
         PacketIds::SubChunkPacket,
         makeSingleEntrySubChunkPacket(0, 4, 0, std::string_view("\x09\x00\x01\x02", 4))
     );
-    backend.endSnapshot(0);
+    driver.endSnapshot(0);
 
-    EXPECT_GT(backend.streamer().pendingNormalCount(), 0u);
-    EXPECT_EQ(backend.streamer().deferredSnapshotSubChunkCount(), 1u);
+    EXPECT_GT(driver.streamer().pendingNormalCount(), 0u);
+    EXPECT_EQ(driver.streamer().deferredSnapshotSubChunkCount(), 1u);
 
-    backend.clearPendingDispatches();
-    EXPECT_EQ(backend.streamer().pendingNormalCount(), 0u);
+    driver.clearPendingDispatches();
+    EXPECT_EQ(driver.streamer().pendingNormalCount(), 0u);
 
     // Apply entity moves for both the recorded player and a spawned mob.
     std::array<EntityMoveSample, 2> const moves{
@@ -1975,51 +2027,46 @@ TEST(GameRuntimeReplayBackendTest, StreamsSnapshotsEntityMovesAndSubChunkWaves) 
                 .onGround      = true,
             }, }
     };
-    backend.applyEntityMoves(moves);
-    EXPECT_GT(backend.streamer().pendingNormalCount(), 0u);
+    driver.applyEntityMoves(moves);
+    EXPECT_EQ(fake::traceEntityMoves(gameTest.ctx).size(), moves.size());
 
-    backend.clearPendingDispatches();
+    driver.clearPendingDispatches();
 
     // Bulk seek mode drops transient sound packets; normal mode allows them.
     constexpr uint16_t kPlaySoundPacketId = 86;
-    backend.setBulkSeekMode(true);
-    backend.applyGamePacket(kPlaySoundPacketId, "sound_drop");
-    backend.applyGamePacket(PacketIds::LevelSoundEvent, "level_sound_drop");
-    EXPECT_EQ(backend.streamer().pendingNormalCount(), 0u);
+    driver.setBulkSeekMode(true);
+    driver.applyGamePacket(kPlaySoundPacketId, "sound_drop");
+    driver.applyGamePacket(PacketIds::LevelSoundEvent, "level_sound_drop");
+    EXPECT_EQ(driver.streamer().pendingNormalCount(), 0u);
 
-    backend.setBulkSeekMode(false);
-    backend.applyGamePacket(kPlaySoundPacketId, "sound_keep");
-    EXPECT_EQ(backend.streamer().pendingNormalCount(), 1u);
+    driver.setBulkSeekMode(false);
+    driver.applyGamePacket(kPlaySoundPacketId, "sound_keep");
+    EXPECT_EQ(driver.streamer().pendingNormalCount(), 1u);
 
-    backend.leaveReplayWorld();
-    EXPECT_FALSE(backend.streamer().hasActiveStream());
-    EXPECT_EQ(backend.streamer().pendingNormalCount(), 0u);
+    driver.leaveReplayWorld();
+    EXPECT_FALSE(driver.streamer().hasActiveStream());
+    EXPECT_EQ(driver.streamer().pendingNormalCount(), 0u);
 }
 
-TEST(GameRuntimeReplayBackendTest, ClearsTrackedObjectivesBeforeNextSnapshot) {
+TEST(ReplayWorldDriverTest, ClearsTrackedObjectivesBeforeNextSnapshot) {
     FakePlatformHost host;
     host.gameVersion     = "1.26.60";
     host.protocolVersion = 944;
     ScopedFakePlatformHost scopedHost(host);
 
-    FakeGameRuntime runtime;
-    runtime.caps.worldLaunch  = true;
-    runtime.caps.packetReplay = true;
-    runtime.inWorld           = false;
-    runtime.worldsRoot        = "memory/worlds";
-
-    GameRuntimeReplayBackend backend(runtime);
+    ReplayTestContext gameTest;
+    useStreamedChunks(gameTest.ctx);
+    WorldDriver driver(gameTest.ctx);
 
     ReplayWorldSpec spec{};
     spec.levelName        = "Scoreboard Tracker Test";
     spec.useVoidGenerator = true;
 
     std::string err;
-    ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
-    runtime.inWorld = true;
-    backend.tickWorldLifecycle(0.25f);
-    backend.tickWorldLifecycle(0.25f);
-    ASSERT_TRUE(backend.worldState().joined);
+    ASSERT_TRUE(driver.enterReplayWorld(spec, &err));
+    makeReadyReplayWorld(driver);
+
+    ASSERT_TRUE(driver.worldState().joined);
 
     auto makeSetDisplayObjective = [](std::string_view displaySlot, std::string_view objectiveName) {
         ByteBuffer buf;
@@ -2032,91 +2079,65 @@ TEST(GameRuntimeReplayBackendTest, ClearsTrackedObjectivesBeforeNextSnapshot) {
     ctx.dimensionId = 0;
 
     // Track two objectives across snapshot and live packets, then remove one before the next snapshot.
-    backend.beginSnapshot(0, ctx);
-    backend.applyGamePacket(PacketIds::SetDisplayObjective, makeSetDisplayObjective("sidebar", "objAlpha"));
-    backend.applyGamePacket(PacketIds::SetDisplayObjective, makeSetDisplayObjective("list", "objBeta"));
-    backend.endSnapshot(0);
-    backend.applyGamePacket(PacketIds::RemoveObjective, ports::packetCodec().encodeRemoveObjective("objAlpha"));
+    driver.beginSnapshot(0, ctx);
+    driver.applyGamePacket(PacketIds::SetDisplayObjective, makeSetDisplayObjective("sidebar", "objAlpha"));
+    driver.applyGamePacket(PacketIds::SetDisplayObjective, makeSetDisplayObjective("list", "objBeta"));
+    driver.endSnapshot(0);
+    driver.applyGamePacket(PacketIds::RemoveObjective, ports::packetCodec().encodeRemoveObjective("objAlpha"));
 
-    backend.clearPendingDispatches();
-    runtime.injectedPackets.clear();
+    driver.clearPendingDispatches();
+    fake::clearTrace(gameTest.ctx);
 
     // Starting the next snapshot must emit RemoveObjective for the surviving objective before new snapshot packets.
-    backend.beginSnapshot(1, ctx);
-    backend.applyGamePacket(PacketIds::SetDisplayObjective, makeSetDisplayObjective("sidebar", "objGamma"));
-    backend.endSnapshot(1);
+    driver.beginSnapshot(1, ctx);
+    driver.applyGamePacket(PacketIds::SetDisplayObjective, makeSetDisplayObjective("sidebar", "objGamma"));
+    driver.endSnapshot(1);
 
-    backend.streamer().dispatchInjectBatch(runtime, true);
+    driver.streamer().pumpOnGameThread();
 
-    ASSERT_EQ(runtime.injectedPackets.size(), 2u);
-    EXPECT_EQ(runtime.injectedPackets[0].first, PacketIds::RemoveObjective);
+    ASSERT_EQ(fake::traceSentPackets(gameTest.ctx).size(), 2u);
+    EXPECT_EQ(fake::traceSentPackets(gameTest.ctx)[0].packetId, PacketIds::RemoveObjective);
     EXPECT_EQ(
-        ports::packetCodec().parseRemoveObjectiveName(runtime.injectedPackets[0].second),
+        ports::packetCodec().parseRemoveObjectiveName(fake::traceSentPackets(gameTest.ctx)[0].payload),
         std::optional<std::string>{"objBeta"}
     );
-    EXPECT_EQ(runtime.injectedPackets[1].first, PacketIds::SetDisplayObjective);
-    auto const secondHeader = ports::packetCodec().parseSetDisplayObjectiveHeader(runtime.injectedPackets[1].second);
+    EXPECT_EQ(fake::traceSentPackets(gameTest.ctx)[1].packetId, PacketIds::SetDisplayObjective);
+    auto const secondHeader =
+        ports::packetCodec().parseSetDisplayObjectiveHeader(fake::traceSentPackets(gameTest.ctx)[1].payload);
     ASSERT_TRUE(secondHeader.has_value());
     EXPECT_EQ(secondHeader->objectiveName, "objGamma");
 
     // Leaving the replay world clears tracked objectives so a fresh session emits no stale removals.
-    backend.leaveReplayWorld();
-    runtime.inWorld        = false;
-    runtime.leaveWorldDone = true;
-    for (int i = 0; i < 20 && backend.worldState().active; ++i) {
-        backend.tickWorldLifecycle(0.25f);
+    driver.leaveReplayWorld();
+
+    for (int i = 0; i < 20 && driver.worldState().active; ++i) {
+        driver.tickWorldLifecycle(0.25f);
     }
-    ASSERT_FALSE(backend.worldState().active);
-    runtime.injectedPackets.clear();
+    ASSERT_FALSE(driver.worldState().active);
+    fake::clearTrace(gameTest.ctx);
 
-    ASSERT_TRUE(backend.enterReplayWorld(spec, &err));
-    runtime.inWorld = true;
-    backend.tickWorldLifecycle(0.25f);
-    backend.tickWorldLifecycle(0.25f);
-    ASSERT_TRUE(backend.worldState().joined);
-    backend.beginSnapshot(0, ctx);
-    backend.applyGamePacket(PacketIds::SetDisplayObjective, makeSetDisplayObjective("sidebar", "objDelta"));
-    backend.endSnapshot(0);
+    ASSERT_TRUE(driver.enterReplayWorld(spec, &err));
+    makeReadyReplayWorld(driver);
 
-    backend.streamer().dispatchInjectBatch(runtime, true);
+    ASSERT_TRUE(driver.worldState().joined);
+    driver.beginSnapshot(0, ctx);
+    driver.applyGamePacket(PacketIds::SetDisplayObjective, makeSetDisplayObjective("sidebar", "objDelta"));
+    driver.endSnapshot(0);
 
-    ASSERT_EQ(runtime.injectedPackets.size(), 1u);
-    EXPECT_EQ(runtime.injectedPackets[0].first, PacketIds::SetDisplayObjective);
-    auto const freshHeader = ports::packetCodec().parseSetDisplayObjectiveHeader(runtime.injectedPackets[0].second);
+    driver.streamer().pumpOnGameThread();
+
+    ASSERT_EQ(fake::traceSentPackets(gameTest.ctx).size(), 1u);
+    EXPECT_EQ(fake::traceSentPackets(gameTest.ctx)[0].packetId, PacketIds::SetDisplayObjective);
+    auto const freshHeader =
+        ports::packetCodec().parseSetDisplayObjectiveHeader(fake::traceSentPackets(gameTest.ctx)[0].payload);
     ASSERT_TRUE(freshHeader.has_value());
     EXPECT_EQ(freshHeader->objectiveName, "objDelta");
 
-    backend.leaveReplayWorld();
+    driver.leaveReplayWorld();
 }
 
 // --- Export dispatch contract ---
 
-class CountingReplayBackend final : public playback::testing::StubReplayBackend {
-public:
-    [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
-    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
-        return ports::ServerResourcePackStatus::None;
-    }
-
-    [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override { return true; }
-    void               leaveReplayWorld() override {}
-    [[nodiscard]] ports::ReplayWorldState worldState() const override { return {}; }
-
-    void applyConfigurationPacket(uint16_t, std::string_view) override {}
-    void applyGamePacket(uint16_t, std::string_view) override {}
-
-    void beginSnapshot(int32_t chunkIndex, format::PlaybackSnapshotContext const&) override {
-        ++snapshotCount;
-        lastSnapshotChunk = chunkIndex;
-    }
-    void onTickAdvanced(int32_t currentTick, bool) override { lastTick = currentTick; }
-
-    int     snapshotCount{0};
-    int32_t lastSnapshotChunk{-1};
-    int32_t lastTick{-1};
-};
-
-// Writes a one-chunk archive whose ticks sit past the snapshot, so a plain forward seek is InPlaceForward.
 [[nodiscard]] bool writeForwardSeekArchive(FakeZipArchive& zip, std::filesystem::path const& path, std::string* error) {
     PlaybackArchiveWriter writer;
     writer.begin(
@@ -2200,10 +2221,12 @@ TEST(ReplayArchiveDispatchTest, SubTickTimeInterpolatesBetweenRecordedPoses) {
     ASSERT_TRUE(writeRecordedPlayerMotionArchive(zip, "memory/recorded_motion.playback", &err)) << err;
 
     ReplayArchiveDispatch dispatch;
-    CountingReplayBackend backend;
+    ReplayTestContext     gameTest;
+    WorldDriver           driver(gameTest.ctx);
+    joinWorld(driver);
     ASSERT_TRUE(dispatch.open(zip, "memory/recorded_motion.playback", "1.26.60", 944, &err)) << err;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
-    ASSERT_TRUE(dispatch.stepTicks(2, backend, false, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
+    ASSERT_TRUE(dispatch.stepTicks(2, driver, false, &err)) << err;
 
     // ReplaySession.cpp:916 — pose history spans [appliedTick - 1, appliedTick], and
     // ReplayPlaybackClock.cpp:117 samples appliedTick - 1 plus the partial. After two steps the
@@ -2221,10 +2244,12 @@ TEST(ReplayArchiveDispatchTest, SeekClearsPoseHistory) {
     ASSERT_TRUE(writeRecordedPlayerMotionArchive(zip, "memory/recorded_seek.playback", &err)) << err;
 
     ReplayArchiveDispatch dispatch;
-    CountingReplayBackend backend;
+    ReplayTestContext     gameTest;
+    WorldDriver           driver(gameTest.ctx);
+    joinWorld(driver);
     ASSERT_TRUE(dispatch.open(zip, "memory/recorded_seek.playback", "1.26.60", 944, &err)) << err;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
-    ASSERT_TRUE(dispatch.stepTicks(2, backend, false, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
+    ASSERT_TRUE(dispatch.stepTicks(2, driver, false, &err)) << err;
     auto const beforeSeek = dispatch.sampleEntityAnchor(ReplaySampleTime{3, 2}, {});
     ASSERT_TRUE(beforeSeek.has_value());
     EXPECT_NEAR(beforeSeek->x, 5.0f, 1e-3f);
@@ -2232,7 +2257,7 @@ TEST(ReplayArchiveDispatchTest, SeekClearsPoseHistory) {
     // ReplaySession.cpp:1446 clears the interpolator at the start of a real seek. The reload then
     // reseeds from the snapshot (ReplaySessionWorld.cpp:473) and the one-tick catch-up commits it,
     // so the pre-seek [1, 2] blend cannot survive and the landing sample is the snapshot view.
-    ASSERT_TRUE(dispatch.seekToTick(1, backend, &err)) << err;
+    ASSERT_TRUE(dispatch.seekToTick(1, driver, &err)) << err;
     auto const afterSeek = dispatch.sampleEntityAnchor(ReplaySampleTime{1, 2}, {});
     ASSERT_TRUE(afterSeek.has_value());
     // ReplaySession.cpp:1495 fast-forwards a forward seek in the same chunk. The snapshot view stays the
@@ -2272,9 +2297,11 @@ TEST(ReplayArchiveDispatchTest, EmptyHistoryFallsBackToLatestPose) {
     ASSERT_TRUE(writer.finishAndSave(zip, "memory/latest_only.playback", &err)) << err;
 
     ReplayArchiveDispatch dispatch;
-    CountingReplayBackend backend;
+    ReplayTestContext     gameTest;
+    WorldDriver           driver(gameTest.ctx);
+    joinWorld(driver);
     ASSERT_TRUE(dispatch.open(zip, "memory/latest_only.playback", "1.26.60", 944, &err)) << err;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
     auto const seeded = dispatch.sampleEntityAnchor(ReplaySampleTime{0, 1}, {});
     ASSERT_TRUE(seeded.has_value());
     EXPECT_FLOAT_EQ(seeded->x, 4.0f);
@@ -2302,20 +2329,19 @@ TEST(ReplayEngineTest, SampleRecordedPlayerViewInterpolatesBetweenTicks) {
     std::string          err;
     ASSERT_TRUE(writeRecordedPlayerMotionArchive(zip, "memory/engine_recorded_view.playback", &err)) << err;
 
-    PackStatusReplayBackend backend;
-    ReplayEngine            engine(backend);
-    ASSERT_TRUE(engine.start("memory/engine_recorded_view.playback")) << "start failed";
-    ASSERT_TRUE(engine.setPaused(false));
-    // ReplayClock.cpp:139-140: one tick is 1/20 s at speed 1, so 0.075 s lands on tick 1 with a half partial.
-    // ReplaySession.cpp:916 and ReplayPlaybackClock.cpp:117 then sample appliedTick - 1 plus that partial,
-    // which is the open [1, 2] interval the dispatch blends (replay_engine_core_test.cpp:1346).
-    engine.tickFrame(0.075f);
+    ReplayTestContext gameTest;
+    ReplayEngine      engine(gameTest.ctx);
 
-    auto const time = engine.getEntityRenderSampleTime();
-    ASSERT_TRUE(time.has_value());
-    auto const view = engine.sampleRecordedPlayerView(*time);
+    ASSERT_TRUE(engine.start("memory/engine_recorded_view.playback")) << "start failed";
+    makeReadyReplayWorld(engine);
+    ASSERT_TRUE(engine.setPaused(false));
+    driveTick(engine);
+    ASSERT_EQ(engine.getAppliedReplayTick(), 1);
+    ASSERT_TRUE(engine.getEntityRenderSampleTime());
+    auto const view = engine.sampleRecordedPlayerView(ReplaySampleTime{1, 2});
+
     ASSERT_TRUE(view.has_value());
-    // entitySample trails one tick (ReplayPlaybackClock.cpp:117), so 0.075 s is the open [0, 1] interval.
+    // Sample the midpoint of the first committed entity interval.
     // Stage 1 (EntityPoseInterpolation.cpp:434, 124): the committed interval blends the snapshot seed
     // (100, 80, yaw 180) into the tick-1 move (0, 64, yaw 0) at half, giving (50, 72, yaw 90).
     // Stage 2 (EntityPoseInterpolation.cpp:180-183, 533-538): the camera interval fades that pose toward
@@ -2353,11 +2379,13 @@ TEST(ReplayEngineTest, SampleRecordedPlayerViewEmptyWithoutRecordedPose) {
     std::string err;
     ASSERT_TRUE(writer.finishAndSave(zip, "memory/engine_no_pose.playback", &err)) << err;
 
-    PackStatusReplayBackend backend;
-    ReplayEngine            engine(backend);
+    ReplayTestContext gameTest;
+    ReplayEngine      engine(gameTest.ctx);
+
     ASSERT_TRUE(engine.start("memory/engine_no_pose.playback")) << "start failed";
+    makeReadyReplayWorld(engine);
     ASSERT_TRUE(engine.setPaused(false));
-    engine.tickFrame(0.075f);
+    driveTick(engine);
 
     auto const time = engine.getEntityRenderSampleTime();
     ASSERT_TRUE(time.has_value());
@@ -2373,9 +2401,11 @@ TEST(ReplayArchiveDispatchTest, TimeBeforeFirstSampleClampsToSeed) {
     ASSERT_TRUE(writeRecordedPlayerMotionArchive(zip, "memory/recorded_before.playback", &err)) << err;
 
     ReplayArchiveDispatch dispatch;
-    CountingReplayBackend backend;
+    ReplayTestContext     gameTest;
+    WorldDriver           driver(gameTest.ctx);
+    joinWorld(driver);
     ASSERT_TRUE(dispatch.open(zip, "memory/recorded_before.playback", "1.26.60", 944, &err)) << err;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
 
     // EntityPoseInterpolation.cpp:99 returns the interval's previous sample when time is at or before it.
     // The snapshot view is still pending, so the time is ignored and that seeded view is returned.
@@ -2395,97 +2425,71 @@ TEST(ReplayArchiveDispatchTest, ForceSnapshotRebuildsWhereDefaultSeekStepsForwar
     ASSERT_TRUE(dispatch.open(zip, "memory/export_seek.playback", "1.26.60", 944, &err)) << err;
     EXPECT_FALSE(dispatch.readersExhausted());
 
-    CountingReplayBackend backend;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
-    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
+    ReplayTestContext gameTest;
+    WorldDriver       driver(gameTest.ctx);
+    joinWorld(driver);
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
+    ASSERT_TRUE(dispatch.stepTicks(1, driver, false, &err)) << err;
     EXPECT_EQ(dispatch.currentTick(), 1);
-    EXPECT_EQ(backend.snapshotCount, 1);
+    EXPECT_EQ(calls(gameTest.ctx, "clearParticles"), 1);
 
     // Same tick, already loaded: a plain seek is a no-op, a forced one rebuilds the snapshot.
-    ASSERT_TRUE(dispatch.seekToTick(1, backend, &err)) << err;
-    EXPECT_EQ(backend.snapshotCount, 1);
-    ASSERT_TRUE(dispatch.seekToTick(1, backend, ReplayArchiveDispatch::SeekOptions{.forceSnapshot = true}, &err))
-        << err;
-    EXPECT_EQ(backend.snapshotCount, 2);
-    EXPECT_EQ(backend.lastSnapshotChunk, 0);
+    ASSERT_TRUE(dispatch.seekToTick(1, driver, &err)) << err;
+    EXPECT_EQ(calls(gameTest.ctx, "clearParticles"), 1);
+    ASSERT_TRUE(dispatch.seekToTick(1, driver, ReplayArchiveDispatch::SeekOptions{.forceSnapshot = true}, &err)) << err;
+    EXPECT_EQ(calls(gameTest.ctx, "clearParticles"), 2);
+    EXPECT_EQ(dispatch.currentChunkIndex(), 0);
     EXPECT_EQ(dispatch.currentTick(), 1);
 
     // Forward within the chunk: the default steps in place, the forced seek reloads and catches up.
-    ASSERT_TRUE(dispatch.seekToTick(3, backend, &err)) << err;
-    EXPECT_EQ(backend.snapshotCount, 2);
+    ASSERT_TRUE(dispatch.seekToTick(3, driver, &err)) << err;
+    EXPECT_EQ(calls(gameTest.ctx, "clearParticles"), 2);
     EXPECT_EQ(dispatch.currentTick(), 3);
     // The callback reports the cursor after the tick, matching the session tick after onNextTick.
-    EXPECT_EQ(backend.lastTick, 3);
+    EXPECT_EQ(driver.streamer().appliedTick(), 3);
 
-    ASSERT_TRUE(dispatch.seekToTick(1, backend, &err)) << err;
-    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
+    ASSERT_TRUE(dispatch.seekToTick(1, driver, &err)) << err;
+    ASSERT_TRUE(dispatch.stepTicks(1, driver, false, &err)) << err;
     EXPECT_EQ(dispatch.currentTick(), 2);
-    ASSERT_TRUE(dispatch.seekToTick(4, backend, ReplayArchiveDispatch::SeekOptions{.forceSnapshot = true}, &err))
-        << err;
-    EXPECT_EQ(backend.snapshotCount, 4);
+    ASSERT_TRUE(dispatch.seekToTick(4, driver, ReplayArchiveDispatch::SeekOptions{.forceSnapshot = true}, &err)) << err;
+    EXPECT_EQ(calls(gameTest.ctx, "clearParticles"), 4);
     EXPECT_EQ(dispatch.currentTick(), 4);
     // The reloaded snapshot occupies tick 0, and the catch-up cursor stops on the landing tick.
-    EXPECT_EQ(backend.lastTick, 4);
+    EXPECT_EQ(driver.streamer().appliedTick(), 4);
     EXPECT_TRUE(dispatch.readersExhausted());
 
     dispatch.close();
     EXPECT_FALSE(dispatch.readersExhausted());
 }
 
-TEST(ReplayBackendExportContractTest, ReportsSettledOnlyWhenBothQueuesDrain) {
-    PackStatusReplayBackend const defaults;
-    EXPECT_TRUE(defaults.isReplaySettled());
+TEST(ReplayDriverExportContractTest, ReportsSettledOnlyWhenBothQueuesDrain) {
 
     FakePlatformHost host;
     host.gameVersion     = "1.26.60";
     host.protocolVersion = 944;
     ScopedFakePlatformHost scopedHost(host);
 
-    FakeGameRuntime          runtime;
-    GameRuntimeReplayBackend backend(runtime);
-    EXPECT_TRUE(backend.isReplaySettled());
-    EXPECT_FALSE(backend.worldState().dimensionTransitionPending);
+    ReplayTestContext gameTest;
+    WorldDriver       driver(gameTest.ctx);
+    joinWorld(driver);
 
-    backend.applyGamePacket(PacketIds::SetTime, "pending");
-    EXPECT_FALSE(backend.isReplaySettled());
-    backend.clearPendingDispatches();
-    EXPECT_TRUE(backend.isReplaySettled());
+    EXPECT_TRUE(driver.isReplaySettled());
+    EXPECT_FALSE(driver.worldState().dimensionTransitionPending);
+
+    driver.applyGamePacket(PacketIds::UpdateBlock, "pending");
+    EXPECT_FALSE(driver.isReplaySettled());
+    driver.clearPendingDispatches();
+    EXPECT_TRUE(driver.isReplaySettled());
 
     keyframe::CameraRenderState const pose{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 0.0f, 60.0f};
-    backend.moveExportObserver(pose);
-    backend.onExportTimeline(true);
-    ASSERT_TRUE(runtime.cameraOverride.has_value());
-    EXPECT_FLOAT_EQ(runtime.cameraOverride->x, 1.0f);
-    EXPECT_FLOAT_EQ(runtime.cameraOverride->fov, 60.0f);
-    EXPECT_EQ(runtime.cameraOverrideCalls, 1);
+    driver.moveExportObserver(pose);
+    driver.onExportTimeline(true);
+    auto const camera = fake::activeCameraOverride(gameTest.ctx);
+    ASSERT_TRUE(camera);
+    EXPECT_FLOAT_EQ(camera->position.x, 1.0f);
+    EXPECT_FLOAT_EQ(camera->fov, 60.0f);
+    EXPECT_EQ(calls(gameTest.ctx, "setCameraOverride"), 1);
 }
-
-class SpawnCaptureReplayBackend final : public playback::testing::StubReplayBackend {
-public:
-    [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
-    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
-        return ports::ServerResourcePackStatus::None;
-    }
-
-    [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const& entered, std::string*) override {
-        spec         = entered;
-        world.active = true;
-        world.joined = true;
-        world.ready  = true;
-        return true;
-    }
-
-    void                                  leaveReplayWorld() override { world = {}; }
-    [[nodiscard]] ports::ReplayWorldState worldState() const override { return world; }
-
-    void applyConfigurationPacket(uint16_t, std::string_view) override {}
-    void applyGamePacket(uint16_t, std::string_view) override {}
-    void setObserverPose(keyframe::CameraRenderState const& entered) override { observer = entered; }
-
-    ReplayWorldSpec                            spec{};
-    ports::ReplayWorldState                    world{};
-    std::optional<keyframe::CameraRenderState> observer;
-};
 
 [[nodiscard]] bool startSpawnArchive(
     ReplayEngine&                     engine,
@@ -2531,14 +2535,17 @@ TEST(ReplayEngineTest, SpawnBlockUsesFloorOfRecordedPosition) {
     positive.viewY   = 66.12f;
     positive.viewZ   = 0.5f;
 
-    SpawnCaptureReplayBackend positiveBackend;
-    ReplayEngine              positiveEngine(positiveBackend);
-    std::string               err;
+    ReplayTestContext positiveContext;
+    ReplayEngine      positiveEngine(positiveContext.ctx);
+
+    std::string err;
     ASSERT_TRUE(startSpawnArchive(positiveEngine, zip, "memory/spawn_positive.playback", positive, {}, &err)) << err;
-    EXPECT_EQ(positiveBackend.spec.spawnX, 0);
-    EXPECT_EQ(positiveBackend.spec.spawnZ, 0);
+    auto const positiveRequest = fake::replayState(positiveContext.ctx).launchRequest;
+    ASSERT_TRUE(positiveRequest);
+    EXPECT_EQ(positiveRequest->spawnX, 0);
+    EXPECT_EQ(positiveRequest->spawnZ, 0);
     // initialCameraPose returns the recorded view when hasView is set, so the spawn floors that view.
-    EXPECT_EQ(positiveBackend.spec.spawnY, 66);
+    EXPECT_EQ(positiveRequest->spawnY, 66);
     positiveEngine.requestStop();
 
     PlaybackSnapshotContext negative{};
@@ -2550,11 +2557,14 @@ TEST(ReplayEngineTest, SpawnBlockUsesFloorOfRecordedPosition) {
     negative.viewY   = 65.62f;
     negative.viewZ   = -1.1f;
 
-    SpawnCaptureReplayBackend negativeBackend;
-    ReplayEngine              negativeEngine(negativeBackend);
+    ReplayTestContext negativeContext;
+    ReplayEngine      negativeEngine(negativeContext.ctx);
+
     ASSERT_TRUE(startSpawnArchive(negativeEngine, zip, "memory/spawn_negative.playback", negative, {}, &err)) << err;
-    EXPECT_EQ(negativeBackend.spec.spawnX, -1);
-    EXPECT_EQ(negativeBackend.spec.spawnZ, -2);
+    auto const negativeRequest = fake::replayState(negativeContext.ctx).launchRequest;
+    ASSERT_TRUE(negativeRequest);
+    EXPECT_EQ(negativeRequest->spawnX, -1);
+    EXPECT_EQ(negativeRequest->spawnZ, -2);
     negativeEngine.requestStop();
 }
 
@@ -2577,25 +2587,31 @@ TEST(ReplayEngineTest, SpawnYUsesSnapshotHeightRange) {
     context.dimensionMinHeight = -64;
     context.dimensionMaxHeight = 320;
 
-    SpawnCaptureReplayBackend backend;
-    ReplayEngine              engine(backend);
-    std::string               err;
+    ReplayTestContext gameTest;
+    ReplayEngine      engine(gameTest.ctx);
+
+    std::string err;
     ASSERT_TRUE(startSpawnArchive(engine, zip, "memory/spawn_range.playback", context, {}, &err)) << err;
     // The snapshot range replaces the historical 300 ceiling. 400 floors into block 320.
     // The view is inside the range, so the spawn floors the view rather than the position above the range.
-    EXPECT_EQ(backend.spec.spawnY, 80);
-    EXPECT_EQ(backend.spec.spawnX, 8);
+    auto const launchRequest = fake::replayState(gameTest.ctx).launchRequest;
+    ASSERT_TRUE(launchRequest);
+    EXPECT_EQ(launchRequest->spawnY, 80);
+    EXPECT_EQ(launchRequest->spawnX, 8);
     engine.requestStop();
 
     // An unset range is not a dimension. The historical 300 ceiling stays.
     PlaybackSnapshotContext unrecorded = context;
     unrecorded.dimensionMinHeight      = 0;
     unrecorded.dimensionMaxHeight      = 0;
-    SpawnCaptureReplayBackend unrecordedBackend;
-    ReplayEngine              unrecordedEngine(unrecordedBackend);
+    ReplayTestContext unrecordedContext;
+    ReplayEngine      unrecordedEngine(unrecordedContext.ctx);
+
     ASSERT_TRUE(startSpawnArchive(unrecordedEngine, zip, "memory/spawn_unrecorded.playback", unrecorded, {}, &err))
         << err;
-    EXPECT_EQ(unrecordedBackend.spec.spawnY, 80);
+    auto const unrecordedRequest = fake::replayState(unrecordedContext.ctx).launchRequest;
+    ASSERT_TRUE(unrecordedRequest);
+    EXPECT_EQ(unrecordedRequest->spawnY, 80);
     unrecordedEngine.requestStop();
 }
 
@@ -2627,19 +2643,20 @@ TEST(ReplayEngineTest, FreeCameraStaysAtInitialSeedWhenAnchorAppearsLater) {
         .isPlayer      = true,
     };
 
-    SpawnCaptureReplayBackend backend;
-    ReplayEngine              engine(backend);
-    std::string               err;
+    ReplayTestContext gameTest;
+    ReplayEngine      engine(gameTest.ctx);
+
+    std::string err;
     ASSERT_TRUE(startSpawnArchive(engine, zip, "memory/anchor_later.playback", context, std::span{&move, 1}, &err))
         << err;
+    makeReadyReplayWorld(engine);
     ASSERT_TRUE(engine.setPaused(false));
-    engine.tickFrame(0.075f);
+    driveTick(engine);
+    auto const observer = fake::activeCameraOverride(gameTest.ctx);
 
-    // PC does not re-seed the free camera when the anchor appears after open
-    // (ReplaySessionObserver.cpp:1558 teleports only while following or after an explicit request).
-    ASSERT_TRUE(backend.observer.has_value());
-    EXPECT_NEAR(backend.observer->y, 73.62f, 1e-3f);
-    EXPECT_NEAR(backend.observer->x, 0.0f, 1e-3f);
+    ASSERT_TRUE(observer.has_value());
+    EXPECT_NEAR(observer->position.y, 73.62f, 1e-3f);
+    EXPECT_NEAR(observer->position.x, 0.0f, 1e-3f);
     engine.requestStop();
 }
 
@@ -2651,95 +2668,6 @@ TEST(ReplayEngineTest, FreeCameraStaysAtInitialSeedWhenAnchorAppearsLater) {
         reinterpret_cast<uint8_t const*>(sv.data()) + sv.size()
     );
 }
-
-class R2ContractReplayBackend : public playback::testing::StubReplayBackend {
-public:
-    [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override {
-        ports::ReplayBackendCapabilities caps;
-        caps.supportsPersistentChunks = supportsPersistentChunks;
-        return caps;
-    }
-    [[nodiscard]] ports::ServerResourcePackStatus serverResourcePackStatus() const noexcept override {
-        return ports::ServerResourcePackStatus::None;
-    }
-
-    [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override { return true; }
-    void               leaveReplayWorld() override {}
-    [[nodiscard]] ports::ReplayWorldState worldState() const override { return {}; }
-
-    void applyConfigurationPacket(uint16_t packetId, std::string_view payload) override {
-        configPackets.emplace_back(packetId, std::string(payload));
-    }
-    void applyGamePacket(uint16_t packetId, std::string_view payload) override {
-        gamePackets.emplace_back(packetId, std::string(payload));
-    }
-    void applyEntityMoves(std::span<EntityMoveSample const> moves) override {
-        entityMoveBatchCount  += 1;
-        entityMoveSampleCount += static_cast<int>(moves.size());
-    }
-    void applyPersistentChunk(std::string_view payload) override {
-        persistentChunks.emplace_back(payload);
-        auto const column = format::decodePersistentChunkColumn(payload);
-        ASSERT_TRUE(column.has_value());
-        acknowledgePersistentColumn(
-            *this,
-            column->dimensionId,
-            column->chunkX,
-            column->chunkZ,
-            !column->subChunks.empty()
-        );
-    }
-    void applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch) override {
-        persistentBlockUpdateBatches.push_back(batch);
-    }
-    void applyPersistentItemUpdate(format::PersistentItemUpdateEntry const& entry) override {
-        persistentItemUpdates.push_back(entry);
-    }
-
-    [[nodiscard]] ports::SnapshotPrepareResult
-    prepareSnapshot(int32_t, format::PlaybackSnapshotContext const&) override {
-        if (deferNextSnapshot) {
-            deferNextSnapshot = false;
-            return ports::SnapshotPrepareResult::Deferred;
-        }
-        return ports::SnapshotPrepareResult::Ready;
-    }
-
-    void beginSnapshot(int32_t, format::PlaybackSnapshotContext const&) override { ++beginSnapshotCount; }
-    void endSnapshot(int32_t) override { ++endSnapshotCount; }
-
-    void onMemorySound(ports::ReplayMemorySoundEvent const& event) override { memorySounds.push_back(event.soundName); }
-    void onModData(ports::ReplayModRecordEvent const& event) override { modRecords.push_back(event); }
-
-    [[nodiscard]] bool shouldInterruptCurrentTick() const noexcept override {
-        return interruptAfterFirstGamePacket && gamePackets.size() == 1u;
-    }
-    [[nodiscard]] bool shouldDispatchMemorySounds() const noexcept override { return dispatchMemorySounds; }
-
-    void onTickAdvanced(int32_t currentTick, bool) override {
-        ++tickAdvancedCount;
-        lastAdvancedTick = currentTick;
-    }
-
-    bool supportsPersistentChunks{false};
-    bool deferNextSnapshot{false};
-    bool interruptAfterFirstGamePacket{false};
-    bool dispatchMemorySounds{true};
-
-    int                                            beginSnapshotCount{0};
-    int                                            endSnapshotCount{0};
-    int                                            tickAdvancedCount{0};
-    int32_t                                        lastAdvancedTick{-1};
-    int                                            entityMoveBatchCount{0};
-    int                                            entityMoveSampleCount{0};
-    std::vector<std::pair<uint16_t, std::string>>  configPackets;
-    std::vector<std::pair<uint16_t, std::string>>  gamePackets;
-    std::vector<std::string>                       persistentChunks;
-    std::vector<format::PersistentBlockUpdates>    persistentBlockUpdateBatches;
-    std::vector<format::PersistentItemUpdateEntry> persistentItemUpdates;
-    std::vector<std::string>                       memorySounds;
-    std::vector<ports::ReplayModRecordEvent>       modRecords;
-};
 
 TEST(ReplayArchiveDispatchTest, EmptyChunkMapFallsBackToSingleChunkForBackwardSeek) {
     format::PlaybackMeta meta;
@@ -2770,27 +2698,29 @@ TEST(ReplayArchiveDispatchTest, EmptyChunkMapFallsBackToSingleChunkForBackwardSe
         err
     )) << err;
     ReplayArchiveDispatch dispatch;
-    CountingReplayBackend backend;
+    ReplayTestContext     gameTest;
+    WorldDriver           driver(gameTest.ctx);
+    joinWorld(driver);
     ASSERT_TRUE(dispatch.open(zip, path, "1.26.60", 944, &err)) << err;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
-    ASSERT_TRUE(dispatch.stepTicks(3, backend, false, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
+    ASSERT_TRUE(dispatch.stepTicks(3, driver, false, &err)) << err;
     ASSERT_EQ(dispatch.currentTick(), 3);
-    ASSERT_EQ(backend.snapshotCount, 1);
+    ASSERT_EQ(calls(gameTest.ctx, "clearParticles"), 1);
 
-    ASSERT_TRUE(dispatch.seekToTick(1, backend, &err)) << err;
+    ASSERT_TRUE(dispatch.seekToTick(1, driver, &err)) << err;
     EXPECT_EQ(dispatch.currentTick(), 1);
-    EXPECT_EQ(backend.snapshotCount, 2);
-    EXPECT_EQ(backend.lastSnapshotChunk, 0);
-    EXPECT_EQ(backend.lastTick, 1);
-    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
+    EXPECT_EQ(calls(gameTest.ctx, "clearParticles"), 2);
+    EXPECT_EQ(dispatch.currentChunkIndex(), 0);
+    EXPECT_EQ(driver.streamer().appliedTick(), 1);
+    ASSERT_TRUE(dispatch.stepTicks(1, driver, false, &err)) << err;
     EXPECT_EQ(dispatch.currentTick(), 2);
 }
 
 TEST(ReplayArchiveDispatchTest, DropsDuplicateLocalPlayerAndRejectsCorruptSnapshotWithoutReplacingRoster) {
-    struct Backend final : R2ContractReplayBackend {
-        std::vector<std::string> localPlayers;
-        void applyLocalPlayerPayload(std::string_view payload) override { localPlayers.emplace_back(payload); }
-    } backend;
+    ReplayTestContext gameTest;
+    WorldDriver       driver(gameTest.ctx);
+    joinWorld(driver);
+
     auto const player = ports::packetCodec().encodeMinimalAddPlayer(MinimalAddPlayerSpec{});
     auto const chunk  = [&](std::string_view secondPlayer) {
         format::PlaybackChunkWriter writer;
@@ -2827,41 +2757,36 @@ TEST(ReplayArchiveDispatchTest, DropsDuplicateLocalPlayerAndRejectsCorruptSnapsh
     )) << err;
     ReplayArchiveDispatch dispatch;
     ASSERT_TRUE(dispatch.open(zip, path, "1.26.60", 944, &err)) << err;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
-    ASSERT_EQ(backend.localPlayers, (std::vector<std::string>{player}));
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
+    drainWorld(driver);
+    ASSERT_EQ(packets(gameTest.ctx, PacketIds::AddPlayer), std::vector<std::string>{player});
     EXPECT_EQ(dispatch.compatibilityReport().droppedFrames, 1u);
     ASSERT_TRUE(dispatch.roster().isKnownPlayer(kRecordedPlayerUniqueId));
     auto const revision = dispatch.bindingRevision();
 
-    EXPECT_FALSE(dispatch.beginChunkSnapshot(1, backend, &err));
+    EXPECT_FALSE(dispatch.beginChunkSnapshot(1, driver, &err));
     EXPECT_NE(err.find("CreateLocalPlayer"), std::string::npos);
     EXPECT_EQ(dispatch.bindingRevision(), revision);
     EXPECT_TRUE(dispatch.roster().isKnownPlayer(kRecordedPlayerUniqueId));
-    EXPECT_EQ(backend.beginSnapshotCount, 1);
-    EXPECT_EQ(backend.localPlayers.size(), 1u);
+    EXPECT_EQ(calls(gameTest.ctx, "clearParticles"), 1);
+    EXPECT_EQ(packets(gameTest.ctx, PacketIds::AddPlayer).size(), 1u);
+}
+
+format::PersistentChunkColumn makeTerrainColumn(int32_t x) {
+    return format::PersistentChunkColumn{
+        .chunkX           = x,
+        .chunkZ           = -7,
+        .dimensionId      = 0,
+        .biomesAndBorders = "bio",
+        .subChunks        = {{.serializedSubChunk = "data"}},
+    };
 }
 
 TEST(ReplayArchiveDispatchTest, CrossChunkRewindReplacesEntitiesAndRestoresSnapshotInOrder) {
     namespace ActionNames = core::action::ActionNames;
-    struct TraceBackend final : R2ContractReplayBackend {
-        std::vector<std::string> events;
-        void                     beginSnapshot(int32_t index, PlaybackSnapshotContext const&) override {
-            events.push_back("begin" + std::to_string(index));
-        }
-        void applyGamePacket(uint16_t id, std::string_view payload) override {
-            events.push_back(id == PacketIds::AddPlayer ? "player" : "unexpected");
-            R2ContractReplayBackend::applyGamePacket(id, payload);
-        }
-        void applyPersistentChunk(std::string_view payload) override { events.emplace_back(payload); }
-        void applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch) override {
-            events.push_back("blocks" + std::to_string(batch.entries.size()));
-        }
-        void applyPersistentItemUpdate(format::PersistentItemUpdateEntry const& entry) override {
-            events.push_back(entry.itemNbt);
-        }
-        void endSnapshot(int32_t index) override { events.push_back("end" + std::to_string(index)); }
-    } backend;
-    backend.supportsPersistentChunks = true;
+    ReplayTestContext gameTest;
+    WorldDriver       driver(gameTest.ctx);
+    joinWorld(driver, true);
 
     auto spawn = [](uint64_t id) {
         MinimalAddPlayerSpec spec{};
@@ -2922,7 +2847,14 @@ TEST(ReplayArchiveDispatchTest, CrossChunkRewindReplacesEntitiesAndRestoresSnaps
     meta.chunks.insert("chunk_1.bin", format::PlaybackChunkMeta{1, false});
     FakeZipArchive zip;
     std::string    cache, err;
-    ASSERT_TRUE(format::encodeChunkCache({"earlyChunk", "lateChunk"}, cache));
+    auto const     earlyColumn = makeTerrainColumn(4);
+    auto const     lateColumn  = makeTerrainColumn(5);
+    ASSERT_TRUE(
+        format::encodeChunkCache(
+            {format::encodePersistentChunkColumn(earlyColumn), format::encodePersistentChunkColumn(lateColumn)},
+            cache
+        )
+    );
     ASSERT_TRUE(zip.writeArchive(
         "memory/rewind.playback",
         {
@@ -2936,8 +2868,9 @@ TEST(ReplayArchiveDispatchTest, CrossChunkRewindReplacesEntitiesAndRestoresSnaps
 
     ReplayArchiveDispatch dispatch;
     ASSERT_TRUE(dispatch.open(zip, "memory/rewind.playback", "1.26.60", 944, &err)) << err;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
-    ASSERT_TRUE(dispatch.seekToTick(1, backend, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
+    drainWorld(driver);
+    ASSERT_TRUE(dispatch.seekToTick(1, driver, &err)) << err;
     ASSERT_EQ(dispatch.roster().size(), 2u);
     ASSERT_TRUE(dispatch.roster().isKnownPlayer(201));
     ASSERT_TRUE(dispatch.roster().isKnownPlayer(202));
@@ -2946,14 +2879,27 @@ TEST(ReplayArchiveDispatchTest, CrossChunkRewindReplacesEntitiesAndRestoresSnaps
         ASSERT_TRUE(dispatch.resolveSubjectRawId(player.choice).has_value());
     }
 
-    backend.events.clear();
-    backend.gamePackets.clear();
-    ASSERT_TRUE(dispatch.seekToTick(0, backend, &err)) << err;
-    std::vector<std::string> const expected{"begin0", "player", "player", "earlyChunk", "blocks1", "earlyItem", "end0"};
-    EXPECT_EQ(backend.events, expected);
-    ASSERT_EQ(backend.gamePackets.size(), 2u);
-    EXPECT_EQ(backend.gamePackets[0].second, spawn(101));
-    EXPECT_EQ(backend.gamePackets[1].second, spawn(102));
+    drainWorld(driver);
+    fake::clearTrace(gameTest.ctx);
+    ASSERT_TRUE(dispatch.seekToTick(0, driver, &err)) << err;
+    drainWorld(driver);
+    EXPECT_EQ(packets(gameTest.ctx, PacketIds::AddPlayer), (std::vector<std::string>{spawn(101), spawn(102)}));
+    EXPECT_EQ(
+        packets(gameTest.ctx, PacketIds::FullChunkData),
+        std::vector<std::string>{ports::packetCodec().encodePersistentChunkPackets(earlyColumn).levelChunkPayload}
+    );
+    auto const blocks = fake::tracePersistentBlocks(gameTest.ctx);
+    ASSERT_EQ(blocks.size(), 1u);
+    EXPECT_EQ(blocks.front().blockNbt, "block");
+    auto const items = fake::tracePersistentItems(gameTest.ctx);
+    ASSERT_EQ(items.size(), 1u);
+    EXPECT_EQ(items.front().itemNbt, "earlyItem");
+    auto const trace = fake::traceSnapshot(gameTest.ctx);
+    EXPECT_LT(
+        std::ranges::find(trace, "applyPersistentBlockUpdates"),
+        std::ranges::find(trace, "applyPersistentItemUpdate")
+    );
+
     EXPECT_EQ(dispatch.roster().size(), 2u);
     EXPECT_TRUE(dispatch.roster().isKnownPlayer(101));
     EXPECT_TRUE(dispatch.roster().isKnownPlayer(102));
@@ -3091,17 +3037,7 @@ TEST(PlaybackArchiveReaderTest, ReadsPersistentSnapshotAndTickUpdatesAndChunkMet
     EXPECT_FALSE(reader.hasPendingChunkBoundary());
 }
 
-format::PersistentChunkColumn makeTerrainColumn(int32_t x) {
-    return format::PersistentChunkColumn{
-        .chunkX           = x,
-        .chunkZ           = -7,
-        .dimensionId      = 0,
-        .biomesAndBorders = "bio",
-        .subChunks        = {{.serializedSubChunk = "data"}},
-    };
-}
-
-TEST(ReplayArchiveDispatchTest, SuppressesNativeChunksCrossVersionOnlyWhenBackendSupportsPersistentChunks) {
+TEST(ReplayArchiveDispatchTest, SuppressesNativeChunksCrossVersionOnlyWhenDriverSupportsPersistentChunks) {
     namespace ActionNames = core::action::ActionNames;
     FakePlatformHost       host;
     ScopedFakePlatformHost scopedHost(host);
@@ -3122,7 +3058,7 @@ TEST(ReplayArchiveDispatchTest, SuppressesNativeChunksCrossVersionOnlyWhenBacken
         },
     };
     format::PersistentBlockUpdates tickBlockBatch{
-        .dimensionId = 1,
+        .dimensionId = 0,
         .entries     = {format::PersistentBlockUpdateEntry{4, 5, 6, 0u, "tick_block"}},
     };
     format::PersistentItemUpdates tickItems{
@@ -3155,7 +3091,7 @@ TEST(ReplayArchiveDispatchTest, SuppressesNativeChunksCrossVersionOnlyWhenBacken
 
         writer.writeGamePacket(PacketIds::FullChunkData, nativeTick.levelChunkPayload);
         writer.writeGamePacket(PacketIds::SubChunkPacket, nativeTick.subChunkPayload);
-        writer.writeGamePacket(PacketIds::SetTime, "non_chunk_pkt");
+        writer.writeGamePacket(PacketIds::UpdateBlock, "non_chunk_pkt");
 
         writer.startAction(ActionNames::PersistentChunkCached);
         writer.stream().writeVarInt(1);
@@ -3199,47 +3135,55 @@ TEST(ReplayArchiveDispatchTest, SuppressesNativeChunksCrossVersionOnlyWhenBacken
     )) << err;
 
     {
-        ReplayArchiveDispatch   dispatch;
-        R2ContractReplayBackend backend;
-        backend.supportsPersistentChunks = true;
+        ReplayArchiveDispatch dispatch;
+        ReplayTestContext     gameTest;
+        WorldDriver           driver(gameTest.ctx);
+        joinWorld(driver, true);
+
         ASSERT_TRUE(dispatch.open(zip, "memory/r2_cross_version.playback", "1.26.60", 944, &err)) << err;
         EXPECT_TRUE(dispatch.usingPersistentChunks());
-        ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
-        ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
-
-        ASSERT_EQ(backend.gamePackets.size(), 1u);
-        EXPECT_EQ(backend.gamePackets[0].first, PacketIds::SetTime);
-        EXPECT_EQ(backend.gamePackets[0].second, "non_chunk_pkt");
-
-        ASSERT_EQ(backend.persistentChunks.size(), 2u);
-        EXPECT_EQ(backend.persistentChunks[0], persistentSnap);
-        EXPECT_EQ(backend.persistentChunks[1], persistentTick);
-
-        ASSERT_EQ(backend.persistentBlockUpdateBatches.size(), 2u);
-        EXPECT_EQ(backend.persistentBlockUpdateBatches[0].dimensionId, -1);
-        EXPECT_EQ(backend.persistentBlockUpdateBatches[1].dimensionId, 1);
-
-        ASSERT_EQ(backend.persistentItemUpdates.size(), 2u);
-        EXPECT_EQ(backend.persistentItemUpdates[0].itemNbt, "snap_item");
-        EXPECT_EQ(backend.persistentItemUpdates[1].itemNbt, "tick_item");
+        ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
+        drainWorld(driver);
+        ASSERT_TRUE(dispatch.stepTicks(1, driver, false, &err)) << err;
+        drainWorld(driver);
+        EXPECT_TRUE(nativePackets(gameTest.ctx).empty());
+        EXPECT_EQ(
+            packets(gameTest.ctx, PacketIds::FullChunkData),
+            (std::vector<std::string>{nativeSnap.levelChunkPayload, nativeTick.levelChunkPayload})
+        );
+        EXPECT_EQ(packets(gameTest.ctx, PacketIds::UpdateBlock), std::vector<std::string>{"non_chunk_pkt"});
+        auto const blocks = fake::tracePersistentBlocks(gameTest.ctx);
+        ASSERT_EQ(blocks.size(), 2u);
+        EXPECT_EQ(blocks[0].blockNbt, "snap_block");
+        EXPECT_EQ(blocks[1].blockNbt, "tick_block");
+        auto const items = fake::tracePersistentItems(gameTest.ctx);
+        ASSERT_EQ(items.size(), 2u);
+        EXPECT_EQ(items[0].itemNbt, "snap_item");
+        EXPECT_EQ(items[1].itemNbt, "tick_item");
     }
 
     {
-        ReplayArchiveDispatch   dispatch;
-        R2ContractReplayBackend backend;
-        backend.supportsPersistentChunks = false;
+        ReplayArchiveDispatch dispatch;
+        ReplayTestContext     gameTest;
+        WorldDriver           driver(gameTest.ctx);
+        joinWorld(driver, true);
+        auto caps                       = game::client::capabilitySnapshot(gameTest.ctx);
+        caps.persistentBlocks.available = false;
+        fake::setCapabilities(gameTest.ctx, caps);
         ASSERT_TRUE(dispatch.open(zip, "memory/r2_cross_version.playback", "1.26.60", 944, &err)) << err;
         EXPECT_TRUE(dispatch.usingPersistentChunks());
-        ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
-        ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
+        ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
+        ASSERT_TRUE(dispatch.stepTicks(1, driver, false, &err)) << err;
 
-        EXPECT_TRUE(backend.persistentChunks.empty());
-        ASSERT_EQ(backend.gamePackets.size(), 5u);
-        EXPECT_EQ(backend.gamePackets[0].first, PacketIds::FullChunkData);
-        EXPECT_EQ(backend.gamePackets[1].first, PacketIds::SubChunkPacket);
-        EXPECT_EQ(backend.gamePackets[2].first, PacketIds::FullChunkData);
-        EXPECT_EQ(backend.gamePackets[3].first, PacketIds::SubChunkPacket);
-        EXPECT_EQ(backend.gamePackets[4].first, PacketIds::SetTime);
+        drainWorld(driver);
+        auto const chunks = nativePackets(gameTest.ctx);
+        ASSERT_EQ(chunks.size(), 4u);
+        EXPECT_EQ(chunks[0].packetId, PacketIds::FullChunkData);
+        EXPECT_EQ(chunks[1].packetId, PacketIds::SubChunkPacket);
+        EXPECT_EQ(chunks[2].packetId, PacketIds::FullChunkData);
+        EXPECT_EQ(chunks[3].packetId, PacketIds::SubChunkPacket);
+        EXPECT_TRUE(packets(gameTest.ctx, PacketIds::FullChunkData).empty());
+        EXPECT_EQ(packets(gameTest.ctx, PacketIds::UpdateBlock), std::vector<std::string>{"non_chunk_pkt"});
     }
 }
 
@@ -3291,16 +3235,21 @@ TEST(ReplayArchiveDispatchTest, PersistentSubChunkLeavesUncoveredNativeHeightInS
         err
     )) << err;
 
-    ReplayArchiveDispatch   dispatch;
-    R2ContractReplayBackend backend;
-    backend.supportsPersistentChunks = true;
+    ReplayArchiveDispatch dispatch;
+    ReplayTestContext     gameTest;
+    WorldDriver           driver(gameTest.ctx);
+    joinWorld(driver, true);
+
     ASSERT_TRUE(dispatch.open(zip, path, "1.26.60", 944, &err)) << err;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
-    ASSERT_EQ(backend.persistentChunks, std::vector<std::string>{persistent});
-    ASSERT_EQ(backend.gamePackets.size(), 1u);
-    ASSERT_EQ(backend.gamePackets.front().first, PacketIds::SubChunkPacket);
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
+    drainWorld(driver);
+    EXPECT_EQ(packets(gameTest.ctx, PacketIds::FullChunkData).size(), 1u);
+    auto const chunks = nativePackets(gameTest.ctx);
+    ASSERT_EQ(chunks.size(), 1u);
+    ASSERT_EQ(chunks.front().packetId, PacketIds::SubChunkPacket);
     ports::DecodedSubChunkPacket remaining;
-    ASSERT_TRUE(ports::packetCodec().parseSubChunkPacket(backend.gamePackets.front().second, remaining));
+    ASSERT_TRUE(ports::packetCodec().parseSubChunkPacket(chunks.front().payload, remaining));
+
     ASSERT_EQ(remaining.entries.size(), 1u);
     auto const& upper = remaining.entries.front();
     EXPECT_EQ(upper.coord, (SubChunkCoord{column.dimensionId, column.chunkX, 1, column.chunkZ}));
@@ -3387,32 +3336,36 @@ TEST(ReplayArchiveDispatchTest, FallsBackToNativeChunksWhenCrossVersionSnapshotL
         err
     )) << err;
 
-    ReplayArchiveDispatch   dispatch;
-    R2ContractReplayBackend backend;
-    backend.supportsPersistentChunks = true;
+    ReplayArchiveDispatch dispatch;
+    ReplayTestContext     gameTest;
+    WorldDriver           driver(gameTest.ctx);
+    joinWorld(driver, true);
+
     ASSERT_TRUE(dispatch.open(zip, "memory/native_chunk_fallback.playback", "1.26.60", 944, &err)) << err;
     ASSERT_TRUE(dispatch.usingPersistentChunks());
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
     EXPECT_TRUE(dispatch.usingPersistentChunks());
-    ASSERT_EQ(backend.gamePackets.size(), 1u);
-    EXPECT_EQ(backend.gamePackets[0].first, PacketIds::FullChunkData);
-    EXPECT_EQ(backend.gamePackets[0].second, native.levelChunkPayload);
-
-    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
-    ASSERT_EQ(backend.gamePackets.size(), 2u);
-    EXPECT_EQ(backend.gamePackets[1].first, PacketIds::SubChunkPacket);
-    EXPECT_EQ(backend.gamePackets[1].second, native.subChunkPayload);
-    EXPECT_TRUE(backend.persistentChunks.empty());
-    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
-    EXPECT_EQ(backend.beginSnapshotCount, 2);
+    auto chunks = nativePackets(gameTest.ctx);
+    ASSERT_EQ(chunks.size(), 1u);
+    EXPECT_EQ(chunks.front().packetId, PacketIds::FullChunkData);
+    ASSERT_TRUE(dispatch.stepTicks(1, driver, false, &err)) << err;
+    chunks = nativePackets(gameTest.ctx);
+    ASSERT_EQ(chunks.size(), 2u);
+    EXPECT_EQ(chunks[1].packetId, PacketIds::SubChunkPacket);
+    EXPECT_EQ(chunks[1].payload, native.subChunkPayload);
+    EXPECT_TRUE(packets(gameTest.ctx, PacketIds::FullChunkData).empty());
+    ASSERT_TRUE(dispatch.stepTicks(1, driver, false, &err)) << err;
+    drainWorld(driver);
+    EXPECT_EQ(dispatch.currentChunkIndex(), 1);
     EXPECT_EQ(dispatch.appliedTick(), 2);
     EXPECT_TRUE(dispatch.usingPersistentChunks());
-    EXPECT_EQ(backend.persistentChunks, (std::vector<std::string>{persistentSnap, persistentTick}));
-    ASSERT_EQ(backend.persistentBlockUpdateBatches.size(), 1u);
-    ASSERT_EQ(backend.persistentBlockUpdateBatches.front().entries.size(), 1u);
-    EXPECT_EQ(backend.persistentBlockUpdateBatches.front().entries.front().blockNbt, "snap_block");
-    ASSERT_EQ(backend.persistentItemUpdates.size(), 1u);
-    EXPECT_EQ(backend.persistentItemUpdates.front().itemNbt, "tick_item");
+    EXPECT_EQ(packets(gameTest.ctx, PacketIds::FullChunkData).size(), 2u);
+    auto const blocks = fake::tracePersistentBlocks(gameTest.ctx);
+    ASSERT_EQ(blocks.size(), 1u);
+    EXPECT_EQ(blocks.front().blockNbt, "snap_block");
+    auto const items = fake::tracePersistentItems(gameTest.ctx);
+    ASSERT_EQ(items.size(), 1u);
+    EXPECT_EQ(items.front().itemNbt, "tick_item");
 }
 
 TEST(ReplayArchiveDispatchTest, SetsModRecordCatchUpFlagAndRespectsShouldDispatchMemorySounds) {
@@ -3489,59 +3442,86 @@ TEST(ReplayArchiveDispatchTest, SetsModRecordCatchUpFlagAndRespectsShouldDispatc
         err
     )) << err;
 
-    ReplayArchiveDispatch   dispatch;
-    R2ContractReplayBackend backend;
-    backend.dispatchMemorySounds = false;
+    ReplayArchiveDispatch             dispatch;
+    std::vector<ReplayModRecordEvent> records;
+    PlaybackChannelDesc               desc{};
+    desc.structSize = sizeof(desc);
+    desc.kind       = PLAYBACK_CHANNEL_STATE;
+    desc.version    = 1;
+    desc.name       = "test:mod";
+    desc.userData   = &records;
+    desc.onReset    = [](void*) {};
+    desc.onRecord   = [](void* data, PlaybackRecord const* record) {
+        auto& event      = static_cast<std::vector<ReplayModRecordEvent>*>(data)->emplace_back();
+        event.isBaseline = (record->flags & PLAYBACK_RECORD_BASELINE) != 0;
+        event.catchUp    = (record->flags & PLAYBACK_RECORD_CATCH_UP) != 0;
+        if (record->size) event.payload.assign(record->data, record->data + record->size);
+    };
+    struct Registration {
+        uint32_t handle;
+        ~Registration() { integration::ModDataRegistry::instance().unregisterChannel(handle); }
+    } registration{integration::ModDataRegistry::instance().registerChannel(desc)};
+    ASSERT_NE(registration.handle, 0u);
+    ReplayTestContext gameTest;
+    WorldDriver       driver(gameTest.ctx);
+    joinWorld(driver);
+    driver.onPausedChanged(true);
+    ASSERT_FALSE(driver.shouldDispatchMemorySounds());
+
     ASSERT_TRUE(dispatch.open(zip, "memory/r2_mod_sound.playback", "1.26.60", 944, &err)) << err;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
 
-    ASSERT_EQ(backend.modRecords.size(), 1u);
-    EXPECT_TRUE(backend.modRecords[0].isBaseline);
-    EXPECT_FALSE(backend.modRecords[0].catchUp);
-    EXPECT_EQ(backend.modRecords[0].payload, (std::vector<uint8_t>{0x01}));
+    ASSERT_EQ(records.size(), 1u);
+    EXPECT_TRUE(records[0].isBaseline);
+    EXPECT_FALSE(records[0].catchUp);
+    EXPECT_EQ(records[0].payload, (std::vector<uint8_t>{0x01}));
 
-    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
-    ASSERT_EQ(backend.modRecords.size(), 2u);
-    EXPECT_FALSE(backend.modRecords[1].isBaseline);
-    EXPECT_FALSE(backend.modRecords[1].catchUp);
-    EXPECT_EQ(backend.modRecords[1].payload, (std::vector<uint8_t>{0x02}));
-    EXPECT_TRUE(backend.memorySounds.empty());
+    ASSERT_TRUE(dispatch.stepTicks(1, driver, false, &err)) << err;
+    ASSERT_EQ(records.size(), 2u);
+    EXPECT_FALSE(records[1].isBaseline);
+    EXPECT_FALSE(records[1].catchUp);
+    EXPECT_EQ(records[1].payload, (std::vector<uint8_t>{0x02}));
+    EXPECT_TRUE(fake::traceMemorySounds(gameTest.ctx).empty());
 
-    ASSERT_TRUE(dispatch.stepTicks(1, backend, true, &err)) << err;
-    ASSERT_EQ(backend.modRecords.size(), 3u);
-    EXPECT_FALSE(backend.modRecords[2].isBaseline);
-    EXPECT_TRUE(backend.modRecords[2].catchUp);
-    EXPECT_EQ(backend.modRecords[2].payload, (std::vector<uint8_t>{0x03}));
-    EXPECT_TRUE(backend.memorySounds.empty());
+    ASSERT_TRUE(dispatch.stepTicks(1, driver, true, &err)) << err;
+    ASSERT_EQ(records.size(), 3u);
+    EXPECT_FALSE(records[2].isBaseline);
+    EXPECT_TRUE(records[2].catchUp);
+    EXPECT_EQ(records[2].payload, (std::vector<uint8_t>{0x03}));
+    EXPECT_TRUE(fake::traceMemorySounds(gameTest.ctx).empty());
 }
 
-TEST(ReplayArchiveDispatchTest, DefersAndFlushesSnapshotWhenBackendReturnsDeferred) {
+TEST(ReplayArchiveDispatchTest, DefersAndFlushesSnapshotWhenDriverReturnsDeferred) {
     FakeZipArchive zip;
     std::string    err;
     ASSERT_TRUE(writeForwardSeekArchive(zip, "memory/r2_deferred_snapshot.playback", &err)) << err;
 
-    ReplayArchiveDispatch   dispatch;
-    R2ContractReplayBackend backend;
-    backend.deferNextSnapshot = true;
+    ReplayArchiveDispatch dispatch;
+    ReplayTestContext     gameTest;
+    WorldDriver           driver(gameTest.ctx);
+    joinWorld(driver);
+    auto session        = game::client::sessionState(gameTest.ctx);
+    session.dimensionId = session.guard.dimensionId = 1;
+    fake::setSessionState(gameTest.ctx, session);
 
     ASSERT_TRUE(dispatch.open(zip, "memory/r2_deferred_snapshot.playback", "1.26.60", 944, &err)) << err;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
     EXPECT_TRUE(dispatch.hasDeferredSnapshot());
-    EXPECT_EQ(backend.beginSnapshotCount, 0);
-    EXPECT_EQ(backend.endSnapshotCount, 0);
+    EXPECT_EQ(calls(gameTest.ctx, "clearParticles"), 0);
+    EXPECT_TRUE(fake::traceNativeChunks(gameTest.ctx).empty());
 
-    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
+    ASSERT_TRUE(dispatch.stepTicks(1, driver, false, &err)) << err;
     EXPECT_TRUE(dispatch.hasDeferredSnapshot());
-    EXPECT_EQ(backend.tickAdvancedCount, 0);
+    EXPECT_EQ(driver.streamer().appliedTick(), 0);
     EXPECT_EQ(dispatch.appliedTick(), 0);
-
-    ASSERT_TRUE(dispatch.flushDeferredSnapshot(backend, &err)) << err;
+    completeDimension(driver);
+    ASSERT_TRUE(dispatch.flushDeferredSnapshot(driver, &err)) << err;
     EXPECT_FALSE(dispatch.hasDeferredSnapshot());
-    EXPECT_EQ(backend.beginSnapshotCount, 1);
-    EXPECT_EQ(backend.endSnapshotCount, 1);
+    EXPECT_EQ(calls(gameTest.ctx, "clearParticles"), 1);
+    EXPECT_EQ(fake::traceNativeChunks(gameTest.ctx).size(), 1u);
 
-    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
-    EXPECT_EQ(backend.tickAdvancedCount, 1);
+    ASSERT_TRUE(dispatch.stepTicks(1, driver, false, &err)) << err;
+    EXPECT_EQ(driver.streamer().appliedTick(), 1);
     EXPECT_EQ(dispatch.appliedTick(), 1);
 }
 
@@ -3559,9 +3539,10 @@ TEST(ReplayArchiveDispatchTest, InterruptsAndResumesMidTickWithoutReplayingPacke
             },
             PlaybackSnapshotContext{}
         );
-        writer.recordPacket(PacketIds::SetTime, "pkt1");
-        writer.recordPacket(PacketIds::SetTime, "pkt2");
-        writer.recordPacket(PacketIds::SetTime, "pkt3");
+        writer.recordPacket(PacketIds::ChangeDimension, dimensionPacket(1));
+        writer.recordPacket(PacketIds::UpdateBlock, "pkt2");
+        writer.recordPacket(PacketIds::UpdateBlock, "pkt3");
+
         EntityMoveSample const move{
             .actorUniqueId = kRecordedPlayerUniqueId,
             .x             = 5.0f,
@@ -3575,232 +3556,39 @@ TEST(ReplayArchiveDispatchTest, InterruptsAndResumesMidTickWithoutReplayingPacke
         ASSERT_TRUE(writer.finishAndSave(zip, "memory/r2_interrupt_tick.playback", &err)) << err;
     }
 
-    ReplayArchiveDispatch   dispatch;
-    R2ContractReplayBackend backend;
+    ReplayArchiveDispatch dispatch;
+    ReplayTestContext     gameTest;
+    WorldDriver           driver(gameTest.ctx);
+    joinWorld(driver);
     ASSERT_TRUE(dispatch.open(zip, "memory/r2_interrupt_tick.playback", "1.26.60", 944, &err)) << err;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
 
-    backend.interruptAfterFirstGamePacket = true;
-    bool reachedEnd                       = false;
-    ASSERT_TRUE(dispatch.stepOneTick(backend, false, reachedEnd, &err)) << err;
+    bool reachedEnd = false;
+    ASSERT_TRUE(dispatch.stepOneTick(driver, false, reachedEnd, &err)) << err;
     EXPECT_FALSE(reachedEnd);
-    ASSERT_EQ(backend.gamePackets.size(), 1u);
-    EXPECT_EQ(backend.gamePackets[0].second, "pkt1");
-    EXPECT_EQ(backend.tickAdvancedCount, 0);
-    EXPECT_EQ(backend.entityMoveBatchCount, 0);
+    EXPECT_EQ(calls(gameTest.ctx, "changeDimension"), 1);
+    EXPECT_EQ(driver.streamer().appliedTick(), 0);
+    EXPECT_TRUE(fake::traceEntityMoves(gameTest.ctx).empty());
+
     EXPECT_TRUE(dispatch.hasInterruptedTick());
     EXPECT_EQ(dispatch.appliedTick(), 0);
 
-    backend.interruptAfterFirstGamePacket = false;
-    ASSERT_TRUE(dispatch.stepOneTick(backend, false, reachedEnd, &err)) << err;
+    completeDimension(driver);
+    ASSERT_TRUE(dispatch.stepOneTick(driver, false, reachedEnd, &err)) << err;
     EXPECT_FALSE(reachedEnd);
-    ASSERT_EQ(backend.gamePackets.size(), 3u);
-    EXPECT_EQ(backend.gamePackets[0].second, "pkt1");
-    EXPECT_EQ(backend.gamePackets[1].second, "pkt2");
-    EXPECT_EQ(backend.gamePackets[2].second, "pkt3");
-    EXPECT_EQ(backend.tickAdvancedCount, 1);
-    EXPECT_EQ(backend.lastAdvancedTick, 1);
-    EXPECT_EQ(backend.entityMoveBatchCount, 1);
-    EXPECT_EQ(backend.entityMoveSampleCount, 1);
+    drainWorld(driver);
+    EXPECT_EQ(calls(gameTest.ctx, "changeDimension"), 1);
+    EXPECT_EQ(packets(gameTest.ctx, PacketIds::UpdateBlock), (std::vector<std::string>{"pkt2", "pkt3"}));
+    EXPECT_EQ(driver.streamer().appliedTick(), 1);
+    auto const pose = dispatch.sampleEntityAnchor(ReplaySampleTime{1, 1}, {});
+    ASSERT_TRUE(pose);
+    EXPECT_FLOAT_EQ(pose->x, 5.0f);
+
     EXPECT_FALSE(dispatch.hasInterruptedTick());
     EXPECT_EQ(dispatch.appliedTick(), 1);
 }
 
 // --- R2 ReplayEngine hooks & tickClientTick contract tests ---
-
-class R2EngineHooksReplayBackend final : public playback::testing::StubReplayBackend {
-public:
-    ports::ReplayBackendCapabilities caps{};
-    ports::ReplayWorldState          world{};
-
-    [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return caps; }
-    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
-        return ports::ServerResourcePackStatus::None;
-    }
-
-    [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override {
-        callOrder.emplace_back("enterReplayWorld");
-        return true;
-    }
-    void leaveReplayWorld() override { callOrder.emplace_back("leaveReplayWorld"); }
-    void tickWorldLifecycle(float) override {
-        if (onLifecycle) onLifecycle();
-    }
-    [[nodiscard]] ports::ReplayWorldState worldState() const override { return world; }
-
-    void applyConfigurationPacket(uint16_t, std::string_view) override {}
-    void applyGamePacket(uint16_t id, std::string_view payload) override {
-        gamePackets.emplace_back(id, std::string(payload));
-    }
-    [[nodiscard]] bool shouldInterruptCurrentTick() const noexcept override {
-        return interruptAfterGamePacketCount > 0 && gamePackets.size() >= interruptAfterGamePacketCount;
-    }
-
-    [[nodiscard]] bool
-    onArchiveOpened(ports::ReplayArchiveContext const& context, std::string* error = nullptr) override {
-        ++archiveOpenedCount;
-        lastArchiveContext = context;
-        if (failNextArchiveOpen) {
-            failNextArchiveOpen = false;
-            if (error != nullptr) {
-                *error = "injected archive open failure";
-            }
-            return false;
-        }
-        return true;
-    }
-    [[nodiscard]] bool hasPendingReload() const noexcept override { return pendingReload; }
-    [[nodiscard]] bool schedulePendingReload(
-        std::filesystem::path const& filePath,
-        int                          restoreTick,
-        std::string*                 error = nullptr
-    ) override {
-        callOrder.emplace_back("schedulePendingReload");
-        if (failNextScheduleReload) {
-            failNextScheduleReload = false;
-            if (error != nullptr) {
-                *error = "injected schedule reload failure";
-            }
-            return false;
-        }
-        pendingReload  = true;
-        lastReloadPath = filePath;
-        lastReloadTick = restoreTick;
-        return true;
-    }
-    void mergeCompatibilityStats(format::ReplayCompatibilityReport& report) const override {
-        report.droppedPackets  += mergeDroppedPackets;
-        report.droppedEntities += mergeDroppedEntities;
-    }
-    void enforceReplayWorldTime(std::optional<float> partialTickOverride) override {
-        ++enforceWorldTimeCount;
-        lastPartialTickOverride = partialTickOverride;
-    }
-    void publishCompatSnapshot() const override { ++publishCompatSnapshotCount; }
-
-    [[nodiscard]] ports::MutationGateStatus prepareMutationForSnapshot() override {
-        ++snapshotGateCalls;
-        return snapshotGate;
-    }
-    [[nodiscard]] ports::SnapshotPrepareResult
-    prepareSnapshot(int32_t chunkIndex, format::PlaybackSnapshotContext const&) override {
-        if (chunkIndex == failingSnapshotChunk) {
-            return ports::SnapshotPrepareResult::Failed;
-        }
-        if (deferNextSnapshot) {
-            deferNextSnapshot                = false;
-            world.dimensionTransitionPending = true;
-            return ports::SnapshotPrepareResult::Deferred;
-        }
-        return ports::SnapshotPrepareResult::Ready;
-    }
-    void beginSnapshot(int32_t chunkIndex, format::PlaybackSnapshotContext const&) override {
-        ++beginSnapshotCount;
-        lastSnapshotChunk = chunkIndex;
-    }
-    void endSnapshot(int32_t) override { ++endSnapshotCount; }
-    void onTickAdvanced(int32_t currentTick, bool bulkSeek) override {
-        tickAdvancedCalls.emplace_back(currentTick, bulkSeek);
-    }
-
-    [[nodiscard]] bool beginClientTick() override { return beginClientTickResult; }
-    void               endClientTick(bool freezeLevel) override {
-        ++endClientTickCount;
-        lastFreezeLevel = freezeLevel;
-    }
-    void onWorldReady() override { ++onWorldReadyCount; }
-    [[nodiscard]] ports::InjectionDrainStatus
-    drainPendingInjection(std::optional<std::chrono::steady_clock::time_point>, bool) override {
-        return drainResult;
-    }
-    [[nodiscard]] bool chunkInjectionHoldsReplay() const noexcept override {
-        return drainResult == ports::InjectionDrainStatus::HoldsReplay;
-    }
-    [[nodiscard]] bool isSeekDrainPending() const noexcept override { return seekDrainPending; }
-    void               cancelSeekDrain() noexcept override {
-        ++cancelSeekDrainCalls;
-        seekDrainPending = false;
-    }
-    void beforePreviewTickAdvance(int nextTick) override { beforePreviewTickCalls.push_back(nextTick); }
-    void afterReplayTickAdvanced(bool bulkCatchUp) override { afterReplayTickAdvancedCalls.push_back(bulkCatchUp); }
-
-    void onSeekRequested(int targetTick, bool exportSeek, bool forceSnapshot) override {
-        seekRequestedCalls.emplace_back(targetTick, exportSeek, forceSnapshot);
-    }
-    [[nodiscard]] bool flushSeekLandingChunks() override {
-        ++flushSeekLandingChunksCount;
-        return true;
-    }
-    void onSeekFinished(int landedTick, bool resumeAfterSeek) override {
-        seekFinishedCalls.emplace_back(landedTick, resumeAfterSeek);
-    }
-    void setBulkSeekMode(bool active) override { bulkSeekCalls.push_back(active); }
-    void syncPreviewAfterSeek() override { ++previewSyncCalls; }
-    void onPausedChanged(bool paused) override { pausedChanges.push_back(paused); }
-    void onSessionFailure(std::string_view reason) override { failures.emplace_back(reason); }
-    [[nodiscard]] bool
-    reloadReplayResourcePacks(std::filesystem::path const& path, std::string* error = nullptr) override {
-        packReloads.push_back(path);
-        if (failNextPackReload) {
-            failNextPackReload = false;
-            if (error != nullptr) {
-                *error = "injected pack reload failure";
-            }
-            return false;
-        }
-        return true;
-    }
-
-    void invalidateEntityVisibility() noexcept override { ++invalidateEntityVisibilityCount; }
-    void setObserverPose(keyframe::CameraRenderState const&) override { ++observerPoseCalls; }
-
-    // Recorded state
-    std::function<void()>                         onLifecycle;
-    ports::MutationGateStatus                     snapshotGate{ports::MutationGateStatus::Ready};
-    int                                           snapshotGateCalls{0};
-    int                                           failingSnapshotChunk{-1};
-    int                                           previewSyncCalls{0};
-    std::vector<bool>                             bulkSeekCalls;
-    std::vector<bool>                             pausedChanges;
-    std::vector<std::string>                      failures;
-    std::vector<std::filesystem::path>            packReloads;
-    std::vector<std::string>                      callOrder;
-    int                                           archiveOpenedCount{0};
-    ports::ReplayArchiveContext                   lastArchiveContext{};
-    bool                                          failNextArchiveOpen{false};
-    bool                                          failNextPackReload{false};
-    bool                                          failNextScheduleReload{false};
-    bool                                          pendingReload{false};
-    std::filesystem::path                         lastReloadPath;
-    int                                           lastReloadTick{-1};
-    uint32_t                                      mergeDroppedPackets{0};
-    uint32_t                                      mergeDroppedEntities{0};
-    int                                           enforceWorldTimeCount{0};
-    std::optional<float>                          lastPartialTickOverride;
-    mutable int                                   publishCompatSnapshotCount{0};
-    bool                                          deferNextSnapshot{false};
-    int                                           beginSnapshotCount{0};
-    int                                           endSnapshotCount{0};
-    int32_t                                       lastSnapshotChunk{-1};
-    std::vector<std::pair<int32_t, bool>>         tickAdvancedCalls;
-    bool                                          beginClientTickResult{true};
-    int                                           endClientTickCount{0};
-    bool                                          lastFreezeLevel{false};
-    int                                           onWorldReadyCount{0};
-    ports::InjectionDrainStatus                   drainResult{ports::InjectionDrainStatus::Idle};
-    bool                                          seekDrainPending{false};
-    int                                           cancelSeekDrainCalls{};
-    std::vector<int>                              beforePreviewTickCalls;
-    std::vector<bool>                             afterReplayTickAdvancedCalls;
-    std::vector<std::tuple<int, bool, bool>>      seekRequestedCalls;
-    int                                           flushSeekLandingChunksCount{0};
-    std::vector<std::pair<int, bool>>             seekFinishedCalls;
-    std::size_t                                   interruptAfterGamePacketCount{0};
-    std::vector<std::pair<uint16_t, std::string>> gamePackets;
-
-    int invalidateEntityVisibilityCount{0};
-    int observerPoseCalls{0};
-};
 
 [[nodiscard]] bool writeMultiChunkR2Archive(
     FakeZipArchive&              zip,
@@ -3810,7 +3598,8 @@ public:
     bool                         includeConfigPacket,
     std::string*                 error,
     bool                         forceChunkSnapshots = false,
-    bool                         includePlayer       = false
+    bool                         includePlayer       = false,
+    bool                         includeTerrain      = false
 ) {
     std::vector<ports::ZipWriteEntry> entries;
     format::PlaybackMeta              meta;
@@ -3829,14 +3618,17 @@ public:
         writer.writeSnapshotContext(
             PlaybackSnapshotContext{
                 .dimensionId   = chunk % 2,
-                .dimensionName = (chunk % 2 == 0) ? "overworld" : "nether",
                 .x             = 12.0f + static_cast<float>(chunk),
                 .y             = 65.0f,
                 .z             = -4.0f,
+                .dimensionName = (chunk % 2 == 0) ? "overworld" : "nether",
             }
         );
         if (chunk == 0 && includeConfigPacket) {
             writer.writeConfigurationPacket(PacketIds::SetTime, "cfg_pkt");
+        }
+        if (chunk == 0 && includeTerrain) {
+            writer.writeGamePacket(PacketIds::SubChunkPacket, makeSingleEntrySubChunkPacket(0, 4, 0, "terrain"));
         }
         if (includePlayer) {
             MinimalAddPlayerSpec player{};
@@ -3848,7 +3640,7 @@ public:
         }
         writer.endSnapshot();
         for (int t = 0; t < ticksPerChunk; ++t) {
-            writer.writeGamePacket(PacketIds::SetTime, "tick_pkt");
+            writer.writeGamePacket(PacketIds::UpdateBlock, "tick_pkt");
             writer.writeNextTick();
         }
         std::string const chunkName = "chunk_" + std::to_string(chunk) + ".bin";
@@ -3867,76 +3659,41 @@ TEST(ReplayArchiveDispatchTest, ChunkStartSeekSkipsCatchUpAndDeferredSeekResumes
     std::string    err;
     auto const     path = "memory/seek_catch_up.playback";
     ASSERT_TRUE(writeMultiChunkR2Archive(zip, path, 4, 2, false, &err)) << err;
-    ReplayArchiveDispatch      dispatch;
-    R2EngineHooksReplayBackend backend;
+    ReplayArchiveDispatch dispatch;
+    ReplayTestContext     gameTest;
+    WorldDriver           driver(gameTest.ctx);
+    joinWorld(driver);
     ASSERT_TRUE(dispatch.open(zip, path, "1.26.60", 944, &err)) << err;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
 
-    ASSERT_TRUE(dispatch.seekToTick(4, backend, &err)) << err;
-    EXPECT_EQ(dispatch.appliedTick(), 4);
-    EXPECT_EQ(backend.lastSnapshotChunk, 1);
-    EXPECT_TRUE(backend.tickAdvancedCalls.empty());
-    EXPECT_TRUE(backend.bulkSeekCalls.empty());
-    EXPECT_EQ(backend.previewSyncCalls, 0);
-
-    backend.deferNextSnapshot = true;
-    ASSERT_TRUE(dispatch.seekToTick(2, backend, &err)) << err;
+    ASSERT_TRUE(dispatch.seekToTick(4, driver, &err)) << err;
     ASSERT_TRUE(dispatch.hasDeferredSnapshot());
-    EXPECT_EQ(backend.beginSnapshotCount, 2);
-    EXPECT_TRUE(backend.tickAdvancedCalls.empty());
-    EXPECT_TRUE(backend.bulkSeekCalls.empty());
-    EXPECT_EQ(backend.previewSyncCalls, 0);
+    completeDimension(driver);
+    ASSERT_TRUE(dispatch.flushDeferredSnapshot(driver, &err)) << err;
+    EXPECT_EQ(dispatch.currentChunkIndex(), 1);
+    EXPECT_EQ(dispatch.appliedTick(), 4);
+    EXPECT_EQ(calls(gameTest.ctx, "setSeekBulkCatchUp"), 0);
+    ASSERT_TRUE(dispatch.seekToTick(2, driver, &err)) << err;
+    ASSERT_TRUE(dispatch.hasDeferredSnapshot());
+    EXPECT_EQ(calls(gameTest.ctx, "clearParticles"), 2);
+    completeDimension(driver);
 
-    backend.world.dimensionTransitionPending = false;
-    ASSERT_TRUE(dispatch.flushDeferredSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.flushDeferredSnapshot(driver, &err)) << err;
     ASSERT_FALSE(dispatch.hasDeferredSnapshot());
     EXPECT_EQ(dispatch.appliedTick(), 0);
-    ASSERT_TRUE(dispatch.resumeSeekToTick(2, backend, &err)) << err;
+    ASSERT_TRUE(dispatch.resumeSeekToTick(2, driver, &err)) << err;
     EXPECT_EQ(dispatch.appliedTick(), 2);
-    EXPECT_EQ(
-        backend.tickAdvancedCalls,
-        (std::vector<std::pair<int32_t, bool>>{
-            {1, false},
-            {2, false}
-    })
-    );
-    for (bool bulk : backend.bulkSeekCalls) {
-        EXPECT_FALSE(bulk);
-    }
+    drainWorld(driver);
+    EXPECT_EQ(driver.streamer().appliedTick(), 2);
+    EXPECT_EQ(calls(gameTest.ctx, "setSeekBulkCatchUp"), 0);
+    EXPECT_EQ(packets(gameTest.ctx, PacketIds::UpdateBlock).size(), 2u);
 }
 
 void checkLongSeekCatchUp(bool exportSeek) {
-    struct SeekBackend final : R2ContractReplayBackend {
-        bool                                expectedExport{false};
-        bool                                bulk{false};
-        bool                                enteredBulk{false};
-        std::vector<std::pair<int, bool>>   before;
-        std::vector<std::pair<int, bool>>   advanced;
-        std::vector<std::pair<float, bool>> moves;
+    ReplayTestContext gameTest;
+    WorldDriver       driver(gameTest.ctx);
+    joinWorld(driver);
 
-        void setBulkSeekMode(bool active) override {
-            if (bulk && !active) {
-                EXPECT_EQ(advanced.size(), 2u);
-                EXPECT_EQ(moves.size(), 1u);
-            }
-            enteredBulk |= active;
-            bulk         = active;
-        }
-        void beforeSeekCatchUpTick(int tick, int target, bool exporting, bool catchUp) override {
-            EXPECT_EQ(target, 42);
-            EXPECT_EQ(exporting, expectedExport);
-            EXPECT_EQ(catchUp, bulk);
-            before.emplace_back(tick, catchUp);
-        }
-        void onTickAdvanced(int32_t tick, bool catchUp) override {
-            EXPECT_EQ(catchUp, bulk);
-            advanced.emplace_back(tick, catchUp);
-        }
-        void applyEntityMoves(std::span<EntityMoveSample const> samples) override {
-            for (auto const& sample : samples) moves.emplace_back(sample.x, bulk);
-        }
-    } backend;
-    backend.expectedExport = exportSeek;
     PlaybackArchiveWriter writer;
     writer.begin(
         PlaybackArchiveWriteOptions{
@@ -3958,100 +3715,141 @@ void checkLongSeekCatchUp(bool exportSeek) {
     ReplayArchiveDispatch dispatch;
     ASSERT_TRUE(writer.finishAndSave(zip, path, &err)) << err;
     ASSERT_TRUE(dispatch.open(zip, path, "1.26.60", 944, &err)) << err;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
-    ASSERT_TRUE(dispatch.seekToTick(42, backend, ReplayArchiveDispatch::SeekOptions{.exportSeek = exportSeek}, &err))
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &err)) << err;
+    drainWorld(driver);
+    ASSERT_TRUE(dispatch.seekToTick(42, driver, ReplayArchiveDispatch::SeekOptions{.exportSeek = exportSeek}, &err))
         << err;
-    EXPECT_EQ(backend.enteredBulk, !exportSeek);
-    EXPECT_FALSE(backend.bulk);
-    ASSERT_EQ(backend.before.size(), 42u);
-    ASSERT_EQ(backend.advanced.size(), 42u);
-    for (int i = 0; i < 42; ++i) {
-        bool const expectedBulk = !exportSeek && i < 2;
-        EXPECT_EQ(backend.before[i], std::make_pair(i, expectedBulk));
-        EXPECT_EQ(backend.advanced[i], std::make_pair(i + 1, expectedBulk));
-    }
-    // Preview coalesces ticks 1 and 2 into a single move delivered while bulk mode is still active.
-    int const firstMove = exportSeek ? 1 : 2;
-    ASSERT_EQ(backend.moves.size(), exportSeek ? 42u : 41u);
-    for (int tick = firstMove; tick <= 42; ++tick) {
-        EXPECT_EQ(backend.moves[tick - firstMove], std::make_pair(static_cast<float>(tick), !exportSeek && tick == 2));
-    }
+    EXPECT_EQ(calls(gameTest.ctx, "setSeekBulkCatchUp"), exportSeek ? 0 : 2);
+    EXPECT_FALSE(fake::replayState(gameTest.ctx).seekBulkCatchUp);
+    EXPECT_EQ(dispatch.appliedTick(), 42);
+    EXPECT_EQ(driver.streamer().appliedTick(), 42);
+    auto const moves = fake::traceEntityMoves(gameTest.ctx);
+    ASSERT_EQ(moves.size(), exportSeek ? 42u : 41u);
+    for (std::size_t i = 0; i < moves.size(); ++i)
+        EXPECT_FLOAT_EQ(moves[i].x, static_cast<float>(i + (exportSeek ? 1u : 2u)));
 }
 
 TEST(ReplayArchiveDispatchTest, PreviewSeekFlushesBulkMovesBeforeFinalFortyTicks) { checkLongSeekCatchUp(false); }
 
 TEST(ReplayArchiveDispatchTest, LongExportSeekNeverEntersBulkMode) { checkLongSeekCatchUp(true); }
 
-TEST(ReplayEngineTest, ControlPlaneAllowsSynchronousStartFromPendingReload) {
-    FakePlatformHost host;
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost      scopedHost(host);
-    FakeZipArchive              zip;
-    ScopedFakeZipArchive        scopedZip(zip);
-    std::filesystem::path const path{"memory/control_plane_reload.playback"};
-    std::string                 err;
-    ASSERT_TRUE(writeMultiChunkR2Archive(zip, path, 3, 1, false, &err)) << err;
+struct ReplaySession {
+    FakePlatformHost       host;
+    ScopedFakePlatformHost scopedHost{host};
+    FakeZipArchive         zip;
+    ScopedFakeZipArchive   scopedZip{zip};
+    ReplayTestContext      env;
+    ReplayEngine           engine{env.ctx};
+    std::filesystem::path  path{"memory/client_ticks.playback"};
 
-    // Keep the engine and backend on the worker so a recursive lock cannot hang test teardown.
-    std::packaged_task<bool()> reload([path] {
-        R2EngineHooksReplayBackend backend;
-        backend.caps.supportsAsyncWorldReload = true;
-        ReplayEngine engine(backend);
-        if (!engine.start(path) || !engine.requestReloadCurrentReplay(0) || !engine.hasPendingReload()) return false;
-        bool restarted      = false;
-        backend.onLifecycle = [&] {
-            if (std::exchange(backend.pendingReload, false)) restarted = engine.start(backend.lastReloadPath);
-        };
-        engine.updateControlPlane();
-        return restarted && engine.isActive() && !engine.hasPendingReload() && backend.archiveOpenedCount == 2;
-    });
-    auto                       finished = reload.get_future();
-    std::thread                worker(std::move(reload));
-    if (finished.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        worker.detach();
-        FAIL() << "Control plane stalled during synchronous replay restart";
+    ReplaySession() {
+        host.gameVersion     = "1.26.60";
+        host.protocolVersion = 944;
     }
-    worker.join();
-    EXPECT_TRUE(finished.get());
+
+    void launch(int ticks, int chunks, bool force = false, bool config = false) {
+        std::string err;
+        ASSERT_TRUE(writeMultiChunkR2Archive(zip, path, ticks, chunks, config, &err, force)) << err;
+        ASSERT_TRUE(engine.start(path));
+    }
+    void start(int ticks, int chunks, bool force = false, bool config = false) {
+        launch(ticks, chunks, force, config);
+        makeReadyReplayWorld(engine);
+        ASSERT_TRUE(engine.isReplayWorldReady());
+        ASSERT_TRUE(engine.isPaused());
+        ASSERT_EQ(engine.getAppliedReplayTick(), 0);
+    }
+    void inPlaceReload() {
+        auto caps                  = game::client::capabilitySnapshot(env.ctx);
+        caps.worldLaunch.available = false;
+        fake::setCapabilities(env.ctx, caps);
+    }
+};
+
+void settleSeek(ReplayEngine& engine) {
+    for (int i = 0; i < 32 && (engine.isSeekPending() || engine.isSeekDrainPending()); ++i) {
+        if (engine.isDimensionTransitionPending()) completeDimension(engine.driver());
+        driveTick(engine);
+        driveUpdate(engine);
+    }
+    ASSERT_FALSE(engine.isSeekPending());
+    ASSERT_FALSE(engine.isSeekDrainPending());
+}
+
+void startInterruptedReplay(ReplaySession& session, int interruptAt) {
+    PlaybackArchiveWriter writer;
+    writer.begin(
+        PlaybackArchiveWriteOptions{
+            .displayName     = "Interrupted",
+            .gameVersion     = "1.26.60",
+            .protocolVersion = 944,
+            .ticksPerChunk   = 20
+        },
+        PlaybackSnapshotContext{}
+    );
+    for (int tick = 1; tick <= 4; ++tick) {
+        if (tick == interruptAt) writer.recordPacket(PacketIds::ChangeDimension, dimensionPacket(1));
+        writer.recordPacket(PacketIds::UpdateBlock, std::to_string(tick));
+        writer.recordTick();
+    }
+    std::string error;
+    ASSERT_TRUE(writer.finishAndSave(session.zip, session.path, &error)) << error;
+    ASSERT_TRUE(session.engine.start(session.path));
+    makeReadyReplayWorld(session.engine);
+}
+
+TEST(ReplayEngineTest, ControlPlaneAllowsSynchronousStartFromPendingReload) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.start(8, 1);
+    ASSERT_TRUE(engine.requestReloadCurrentReplay(3));
+    ASSERT_TRUE(engine.hasPendingReload());
+    auto menu            = game::client::sessionState(ctx);
+    menu.clientAvailable = true;
+    menu.leaveDone       = true;
+    fake::setSessionState(ctx, menu);
+    for (int i = 0; i < 20 && engine.driver().worldState().active; ++i) engine.driver().tickWorldLifecycle(0.25f);
+    driveUpdate(engine);
+    ASSERT_TRUE(engine.isActive());
+    EXPECT_FALSE(engine.hasPendingReload());
+    EXPECT_EQ(calls(ctx, "launchReplayWorld"), 2);
+    makeReadyReplayWorld(engine);
+    settleSeek(engine);
+    EXPECT_EQ(engine.getCurrentTick(), 3);
 }
 
 TEST(ReplayEngineTest, LiveWorldExitStopsActiveSessionOnNextControlPlaneTick) {
-    FakePlatformHost                     host;
-    ScopedFakePlatformHost               scopedHost(host);
-    playback::testing::StubReplayBackend backend;
-    ReplayEngine                         engine(backend);
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    makeReadyReplayWorld(ctx);
     engine.enterLiveSession();
     ASSERT_TRUE(engine.isActive());
     engine.notifyLiveWorldExited();
     EXPECT_TRUE(engine.isActive());
-    engine.updateControlPlane();
+    driveUpdate(engine);
     EXPECT_FALSE(engine.isActive());
 }
 
 TEST(ReplayEngineTest, NewLiveSessionIgnoresStaleWorldExit) {
-    FakePlatformHost                     host;
-    ScopedFakePlatformHost               scopedHost(host);
-    playback::testing::StubReplayBackend backend;
-    ReplayEngine                         engine(backend);
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    makeReadyReplayWorld(ctx);
     engine.notifyLiveWorldExited();
     engine.enterLiveSession();
     ASSERT_TRUE(engine.isActive());
-    engine.updateControlPlane();
+    driveUpdate(engine);
     EXPECT_TRUE(engine.isActive());
     engine.exitLiveSession();
 }
 
-TEST(ReplayEngineTest, SynchronousLiveSeekAndExportCutNeverArmBackendDrain) {
-    struct Backend final : playback::testing::StubReplayBackend {
-        bool drain{};
-        void onSeekRequested(int, bool, bool) override { drain = true; }
-        bool isSeekDrainPending() const noexcept override { return drain; }
-        bool isReplaySettled() const override { return !drain; }
-    } backend;
-    FakePlatformHost       host;
-    ScopedFakePlatformHost scopedHost(host);
-    ReplayEngine           engine(backend);
+TEST(ReplayEngineTest, SynchronousLiveSeekAndExportCutNeverArmDriverDrain) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    makeReadyReplayWorld(ctx);
     engine.enterLiveSession();
     ASSERT_TRUE(engine.isActive());
     engine.requestSeek(17);
@@ -4070,10 +3868,10 @@ TEST(ReplayEngineTest, SynchronousLiveSeekAndExportCutNeverArmBackendDrain) {
 }
 
 TEST(ReplayEngineTest, ContinuousLiveExportAdvancesPausedClockSynchronously) {
-    FakePlatformHost                     host;
-    ScopedFakePlatformHost               scopedHost(host);
-    playback::testing::StubReplayBackend backend;
-    ReplayEngine                         engine(backend);
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    makeReadyReplayWorld(ctx);
     engine.enterLiveSession();
     ASSERT_TRUE(engine.beginExportTimeline(17));
     ASSERT_TRUE(engine.finishExportTimelineInitialization());
@@ -4087,246 +3885,200 @@ TEST(ReplayEngineTest, ContinuousLiveExportAdvancesPausedClockSynchronously) {
     engine.exitLiveSession();
 }
 
-TEST(ReplayEngineTest, ControlPlaneMeasuresElapsedTimeAndRefreshesBaselineOnFrame) {
-    struct Backend final : playback::testing::StubReplayBackend {
-        std::vector<float> deltas;
-        void               tickWorldLifecycle(float dtSeconds) override { deltas.push_back(dtSeconds); }
-    } backend;
-    ReplayEngine engine{backend};
-    using Clock = std::chrono::steady_clock;
-    engine.updateControlPlane();
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    engine.updateControlPlane();
-    ASSERT_EQ(backend.deltas.size(), 2u);
-    EXPECT_GT(backend.deltas.back(), 0.0f);
-
-    // Bound the next delta by measured wall time so scheduling delays cannot cause a false failure.
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    auto const beforeFrame = Clock::now();
-    engine.tickFrame(0.05f);
-    engine.updateControlPlane();
-    auto const sinceFrame = std::chrono::duration<float>(Clock::now() - beforeFrame).count();
-    ASSERT_EQ(backend.deltas.size(), 4u);
-    EXPECT_FLOAT_EQ(backend.deltas[2], 0.05f);
-    EXPECT_GE(backend.deltas[3], 0.0f);
-    EXPECT_LE(backend.deltas[3], sinceFrame);
+TEST(ReplayEngineTest, ControlPlaneSettlesWorldWithoutAdvancingReplay) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.launch(8, 1);
+    driveUpdate(engine);
+    EXPECT_FALSE(engine.hasJoinedReplayWorld());
+    makeReadyReplayWorld(ctx);
+    engine.driver().tickWorldLifecycle(0.25f);
+    EXPECT_FALSE(engine.hasJoinedReplayWorld());
+    engine.driver().tickWorldLifecycle(0.25f);
+    ASSERT_TRUE(engine.hasJoinedReplayWorld());
+    driveTick(engine);
+    driveUpdate(engine);
+    ASSERT_TRUE(engine.setPaused(false));
+    fake::setSteadyNowNs(ctx, 90'000'000'000);
+    driveUpdate(engine);
+    EXPECT_EQ(engine.getCurrentTick(), 0);
+    driveTick(engine);
+    EXPECT_EQ(engine.getCurrentTick(), 1);
 }
 
-struct FrameReplayTestSession {
-    FakePlatformHost           host;
-    ScopedFakePlatformHost     scopedHost{host};
-    FakeZipArchive             zip;
-    ScopedFakeZipArchive       scopedZip{zip};
-    R2EngineHooksReplayBackend backend;
-    ReplayEngine               engine{backend};
-    std::filesystem::path      path{"memory/frame_replay.playback"};
-
-    FrameReplayTestSession() {
-        host.gameVersion     = "1.26.60";
-        host.protocolVersion = 944;
-        backend.world        = {.active = true, .joined = true, .ready = true};
-    }
-
-    void start(int ticksPerChunk, int chunkCount, bool forceChunkSnapshots = false) {
-        std::string err;
-        ASSERT_TRUE(writeMultiChunkR2Archive(zip, path, ticksPerChunk, chunkCount, false, &err, forceChunkSnapshots))
-            << err;
-        ASSERT_TRUE(engine.start(path));
-    }
-};
-
-TEST(ReplayEngineTest, CancellingPendingArchiveCutClearsBackendDrainWithoutRestoreSeek) {
-    FrameReplayTestSession session;
-    auto&                  engine  = session.engine;
-    auto&                  backend = session.backend;
-    backend.world.networkReady     = true;
+TEST(ReplayEngineTest, CancellingPendingArchiveCutClearsDriverDrainWithoutRestoreSeek) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
     session.start(8, 1);
     ASSERT_TRUE(engine.beginExportTimeline(0));
-    engine.tickFrame(0.0f);
+    settleSeek(engine);
     ASSERT_TRUE(engine.finishExportTimelineInitialization());
-    backend.seekRequestedCalls.clear();
     ASSERT_TRUE(engine.beginExportCutSeek(5, true));
-    ASSERT_EQ(backend.seekRequestedCalls.size(), 1u);
-    ASSERT_EQ(backend.seekRequestedCalls.front(), std::make_tuple(5, true, true));
-    backend.seekDrainPending = true;
-    ASSERT_TRUE(engine.isSeekPending());
-    auto const cancellations = backend.cancelSeekDrainCalls;
-
+    ASSERT_TRUE(engine.isSeekDrainPending());
+    ASSERT_TRUE(engine.isExportSeekRequested());
+    auto const finishes = engine.seekFinishCount();
     engine.endExportTimeline();
-    EXPECT_EQ(backend.cancelSeekDrainCalls, cancellations + 1);
-    EXPECT_FALSE(backend.isSeekDrainPending());
+    driveUpdate(engine);
+    EXPECT_FALSE(engine.isSeekDrainPending());
     EXPECT_FALSE(engine.isSeekPending());
-    EXPECT_EQ(backend.seekRequestedCalls.size(), 1u);
-    EXPECT_EQ(engine.getAppliedReplayTick(), 0);
+    EXPECT_EQ(engine.seekFinishCount(), finishes);
+    EXPECT_FALSE(fake::replayState(ctx).exportTimelineActive);
 }
 
 TEST(ReplayEngineTest, ExportCapturesCommittedBoundaryBeforeNextChunkSnapshotIsReady) {
-    using TickState = ports::ReplayExportTickState;
-    FrameReplayTestSession session;
-    auto&                  engine      = session.engine;
-    session.backend.world.networkReady = true;
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
     session.start(2, 2, true);
+    using TickState = ports::ReplayExportTickState;
     ASSERT_TRUE(engine.beginExportTimeline(0));
-    engine.tickFrame(0.0f);
+    settleSeek(engine);
     ASSERT_TRUE(engine.finishExportTimelineInitialization());
-    ASSERT_EQ(engine.prepareExportTick(1), TickState::Ready);
-    session.backend.snapshotGate = ports::MutationGateStatus::Wait;
-    EXPECT_EQ(engine.prepareExportTick(2), TickState::Ready);
-    ASSERT_EQ(engine.getAppliedReplayTick(), 2);
-    ASSERT_TRUE(engine.hasPendingChunkBoundary());
+    for (int tick = 1; tick <= 2; ++tick) {
+        ASSERT_EQ(engine.prepareExportTick(tick), TickState::Waiting);
+        driveTick(engine);
+        driveUpdate(engine);
+        ASSERT_EQ(engine.prepareExportTick(tick), TickState::Ready);
+    }
+    EXPECT_TRUE(engine.hasPendingChunkBoundary());
     EXPECT_TRUE(engine.isReadyForExport());
-    EXPECT_EQ(engine.prepareExportTick(2), TickState::Ready);
-
-    EXPECT_EQ(engine.prepareExportTick(3), TickState::Waiting);
     EXPECT_EQ(engine.getAppliedReplayTick(), 2);
-    session.backend.snapshotGate = ports::MutationGateStatus::Ready;
+    ASSERT_EQ(engine.prepareExportTick(3), TickState::Waiting);
+    fake::setChunkDrainStatus(ctx, Drain::HoldsReplay);
+    driveTick(engine);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 2);
+    fake::setChunkDrainStatus(ctx, Drain::Idle);
+    driveTick(engine);
+    ASSERT_TRUE(engine.isDimensionTransitionPending());
+    completeDimension(engine.driver());
+    for (int i = 0; i < 6 && engine.getAppliedReplayTick() < 3; ++i) {
+        driveTick(engine);
+        driveUpdate(engine);
+    }
     EXPECT_EQ(engine.prepareExportTick(3), TickState::Ready);
     EXPECT_EQ(engine.getAppliedReplayTick(), 3);
     EXPECT_FALSE(engine.hasPendingChunkBoundary());
     engine.endExportTimeline();
 }
 
-TEST(ReplayEngineTest, FrameWaitsAtForcedSnapshotBoundaryUntilMutationReady) {
-    FrameReplayTestSession session;
-    auto&                  backend = session.backend;
-    auto&                  engine  = session.engine;
+TEST(ReplayEngineTest, ClientTickWaitsAtForcedSnapshotBoundaryUntilMutationReady) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
     session.start(2, 2, true);
     ASSERT_TRUE(engine.setPaused(false));
-    engine.tickFrame(0.10f);
+    driveTicks(engine, 2);
     ASSERT_TRUE(engine.hasPendingChunkBoundary());
-    ASSERT_EQ(engine.getCurrentTick(), 2);
-    backend.snapshotGateCalls = 0;
-    backend.snapshotGate      = ports::MutationGateStatus::Wait;
-    engine.tickFrame(0.05f);
-    EXPECT_EQ(backend.snapshotGateCalls, 1);
-    EXPECT_TRUE(engine.hasPendingChunkBoundary());
-    EXPECT_EQ(engine.getCurrentTick(), 2);
+    fake::setChunkDrainStatus(ctx, Drain::HoldsReplay);
+    driveTick(engine);
     EXPECT_EQ(engine.getAppliedReplayTick(), 2);
-    EXPECT_EQ(backend.beginSnapshotCount, 1);
-    EXPECT_EQ(backend.tickAdvancedCalls.size(), 2u);
+    EXPECT_EQ(engine.currentChunkIndex(), 0);
+    EXPECT_TRUE(engine.hasPendingChunkBoundary());
+    fake::setChunkDrainStatus(ctx, Drain::Idle);
+    driveTick(engine);
+    ASSERT_TRUE(engine.hasDeferredSnapshot());
+    EXPECT_EQ(engine.getAppliedReplayTick(), 2);
+    completeDimension(engine.driver());
+    driveTicks(engine, 2);
+    EXPECT_EQ(engine.currentChunkIndex(), 1);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 3);
+    EXPECT_FALSE(engine.hasDeferredSnapshot());
+}
 
-    backend.snapshotGate = ports::MutationGateStatus::Ready;
-    engine.tickFrame(0.05f);
-    EXPECT_GT(backend.snapshotGateCalls, 1);
-    EXPECT_FALSE(engine.hasPendingChunkBoundary());
+TEST(ReplayEngineTest, ClientTickReportsFailedForcedSnapshotMutation) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.start(2, 2, true);
+    ASSERT_TRUE(engine.setPaused(false));
+    driveTicks(engine, 2);
+    ASSERT_TRUE(engine.hasPendingChunkBoundary());
+    fake::failNextReplayCall(ctx, "changeDimension");
+    driveTick(engine);
+    EXPECT_FALSE(engine.isActive());
+    EXPECT_FALSE(fake::logMessages(ctx).empty());
+    EXPECT_EQ(calls(ctx, "changeDimension"), 1);
+}
+
+TEST(ReplayEngineTest, ClientTickSeekFinishesOnceAfterDimensionTransitionAndCatchUp) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.start(4, 2, true);
+    engine.requestSeek(6);
+    driveTick(engine);
+    ASSERT_TRUE(engine.isDimensionTransitionPending());
+    ASSERT_TRUE(engine.hasDeferredSnapshot());
+    driveTick(engine);
+    EXPECT_EQ(engine.seekFinishCount(), 0u);
+    EXPECT_TRUE(packets(ctx, PacketIds::UpdateBlock).empty());
+    completeDimension(engine.driver());
+    settleSeek(engine);
+    EXPECT_EQ(engine.getCurrentTick(), 6);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 6);
+    EXPECT_EQ(engine.seekFinishCount(), 1u);
+    EXPECT_EQ(packets(ctx, PacketIds::UpdateBlock).size(), 2u);
+    driveTick(engine);
+    EXPECT_EQ(engine.seekFinishCount(), 1u);
+}
+
+TEST(ReplayEngineTest, ClientTickWorldFailureStopsSessionAndReportsOnce) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.start(8, 1);
+    fake::setChunkDrainStatus(ctx, Drain::Failed);
+    driveTick(engine);
+    ASSERT_FALSE(engine.isActive());
+    auto const logs = fake::logMessages(ctx);
+    ASSERT_FALSE(logs.empty());
+    driveTick(engine);
+    driveUpdate(engine);
+    EXPECT_EQ(fake::logMessages(ctx), logs);
+    EXPECT_TRUE(packets(ctx, PacketIds::UpdateBlock).empty());
+}
+
+TEST(ReplayEngineTest, ClientTickPausesAtFinalTickAndNotifiesDriverOnce) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.start(3, 1);
+    ASSERT_TRUE(engine.setPaused(false));
+    fake::clearTrace(ctx);
+    driveTicks(engine, 4);
+    EXPECT_TRUE(engine.isPaused());
     EXPECT_EQ(engine.getCurrentTick(), 3);
     EXPECT_EQ(engine.getAppliedReplayTick(), 3);
-    EXPECT_EQ(backend.beginSnapshotCount, 2);
-    EXPECT_EQ(backend.lastSnapshotChunk, 1);
-    EXPECT_EQ(backend.tickAdvancedCalls.size(), 3u);
-    EXPECT_TRUE(backend.failures.empty());
+    driveTick(engine);
+    EXPECT_EQ(calls(ctx, "setLevelSimPaused"), 1);
 }
 
-TEST(ReplayEngineTest, FrameReportsFailedForcedSnapshotMutation) {
-    FrameReplayTestSession session;
-    session.start(2, 2, true);
-    ASSERT_TRUE(session.engine.setPaused(false));
-    session.engine.tickFrame(0.10f);
-    ASSERT_TRUE(session.engine.hasPendingChunkBoundary());
-    session.backend.snapshotGateCalls = 0;
-    session.backend.snapshotGate      = ports::MutationGateStatus::Failed;
-    session.engine.tickFrame(0.05f);
-    EXPECT_EQ(session.backend.snapshotGateCalls, 1);
-    ASSERT_EQ(session.backend.failures.size(), 1u);
-    EXPECT_FALSE(session.backend.failures.front().empty());
-    EXPECT_EQ(session.backend.beginSnapshotCount, 1);
-    EXPECT_EQ(session.backend.tickAdvancedCalls.size(), 2u);
-}
-
-TEST(ReplayEngineTest, FrameSeekFinishesOnceAfterDimensionTransitionAndCatchUp) {
-    FrameReplayTestSession session;
-    auto&                  backend = session.backend;
-    auto&                  engine  = session.engine;
-    session.start(4, 2);
-    backend.deferNextSnapshot = true;
-    engine.requestSeek(6);
-    engine.tickFrame(0.0f);
-    ASSERT_TRUE(backend.world.dimensionTransitionPending);
-    engine.tickFrame(0.05f);
-    EXPECT_TRUE(engine.isSeekPending());
-    EXPECT_EQ(backend.endSnapshotCount, 1);
-    EXPECT_TRUE(backend.tickAdvancedCalls.empty());
-    EXPECT_TRUE(backend.seekFinishedCalls.empty());
-    EXPECT_EQ(backend.previewSyncCalls, 0);
-
-    backend.world.dimensionTransitionPending = false;
-    engine.tickFrame(0.0f);
-    EXPECT_FALSE(engine.isSeekPending());
-    EXPECT_EQ(engine.getAppliedReplayTick(), 6);
-    EXPECT_EQ(engine.getCurrentTick(), 6);
-    EXPECT_EQ(backend.endSnapshotCount, 2);
-    EXPECT_EQ(
-        backend.tickAdvancedCalls,
-        (std::vector<std::pair<int32_t, bool>>{
-            {5, false},
-            {6, false}
-    })
-    );
-    EXPECT_EQ(
-        backend.seekFinishedCalls,
-        (std::vector<std::pair<int, bool>>{
-            {6, false}
-    })
-    );
-    EXPECT_EQ(backend.previewSyncCalls, 1);
-    engine.tickFrame(0.05f);
-    EXPECT_EQ(backend.seekFinishedCalls.size(), 1u);
-    EXPECT_EQ(backend.previewSyncCalls, 1);
-}
-
-TEST(ReplayEngineTest, FrameWorldFailureStopsSessionAndReportsOnce) {
-    FrameReplayTestSession session;
-    session.start(4, 1);
-    session.engine.requestSeek(2);
-    session.backend.world.failed = true;
-    session.engine.tickFrame(0.05f);
-    EXPECT_FALSE(session.engine.isActive());
-    EXPECT_FALSE(session.engine.isSeekPending());
-    session.engine.tickFrame(0.05f);
-    ASSERT_EQ(session.backend.failures.size(), 1u);
-    EXPECT_FALSE(session.backend.failures.front().empty());
-    EXPECT_TRUE(session.backend.tickAdvancedCalls.empty());
-}
-
-TEST(ReplayEngineTest, FramePausesAtFinalTickAndNotifiesBackendOnce) {
-    FrameReplayTestSession session;
-    session.start(4, 1);
-    ASSERT_TRUE(session.engine.setPaused(false));
-    session.backend.pausedChanges.clear();
-    session.engine.tickFrame(0.25f);
-    EXPECT_TRUE(session.engine.isPaused());
-    session.engine.tickFrame(0.25f);
-    EXPECT_EQ(session.engine.getCurrentTick(), 4);
-    EXPECT_EQ(session.engine.getAppliedReplayTick(), 4);
-    EXPECT_EQ(session.backend.pausedChanges, std::vector<bool>{true});
-}
-
-TEST(ReplayEngineTest, FrameFreezeAdvancesPlayheadThenSeeksWorldOnRelease) {
-    FrameReplayTestSession session;
+TEST(ReplayEngineTest, ClientTickFreezeAdvancesPlayheadThenSeeksWorldOnRelease) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
     session.start(8, 1);
-    auto& engine = session.engine;
     engine.setPreviewFreezeTrack(freezeFromTickTwoUntilFive());
     ASSERT_TRUE(engine.setPaused(false));
-    engine.tickFrame(0.1f);
-    engine.tickFrame(0.1f);
+    driveTicks(engine, 4);
     EXPECT_EQ(engine.getCurrentTick(), 4);
     EXPECT_EQ(engine.getAppliedReplayTick(), 2);
-    EXPECT_EQ(session.backend.tickAdvancedCalls.size(), 2u);
-    EXPECT_TRUE(session.backend.seekFinishedCalls.empty());
-    engine.tickFrame(0.05f);
+    EXPECT_EQ(engine.seekFinishCount(), 0u);
+    EXPECT_TRUE(fake::replayState(ctx).levelSimPaused);
+    driveTick(engine);
+    settleSeek(engine);
     EXPECT_EQ(engine.getCurrentTick(), 5);
     EXPECT_EQ(engine.getAppliedReplayTick(), 5);
-    EXPECT_EQ(
-        session.backend.seekFinishedCalls,
-        (std::vector<std::pair<int, bool>>{
-            {5, true}
-    })
-    );
+    EXPECT_EQ(engine.seekFinishCount(), 1u);
+    EXPECT_FALSE(engine.isPaused());
 }
 
 TEST(ReplayEngineTest, InPlaceReloadMountsAndUnmountsServerPacks) {
-    FrameReplayTestSession session;
-    session.backend.caps.supportsResourcePacks                = true;
+    ReplaySession session;
+    auto&         engine                                      = session.engine;
+    auto&         ctx                                         = session.env.ctx;
     session.host.hostConfig.replay.disableServerResourcePacks = false;
     std::string err;
     ASSERT_TRUE(startArchiveWithPackPackets(
@@ -4338,73 +4090,55 @@ TEST(ReplayEngineTest, InPlaceReloadMountsAndUnmountsServerPacks) {
         &err
     )) << err;
     ASSERT_TRUE(session.engine.replayHasServerResourcePacks());
-    session.backend.packReloads.clear();
-    ASSERT_TRUE(session.engine.requestReloadCurrentReplay(0));
-    EXPECT_EQ(session.backend.packReloads, std::vector<std::filesystem::path>{session.path});
+    makeReadyReplayWorld(engine);
+    session.inPlaceReload();
+    fake::clearTrace(ctx);
+    ASSERT_TRUE(engine.requestReloadCurrentReplay(0));
+    EXPECT_EQ(calls(ctx, "mountReplayArchivePacks"), 1);
+    EXPECT_FALSE(engine.loadedWithServerResourcePacksDisabled());
     session.host.hostConfig.replay.disableServerResourcePacks = true;
-    ASSERT_TRUE(session.engine.requestReloadCurrentReplay(0));
-    EXPECT_EQ(session.backend.packReloads, (std::vector<std::filesystem::path>{session.path, {}}));
+    ASSERT_TRUE(engine.requestReloadCurrentReplay(0));
+    EXPECT_EQ(calls(ctx, "unmountResourcePacks"), 1);
+    EXPECT_TRUE(engine.loadedWithServerResourcePacksDisabled());
 }
 
-TEST(ReplayEngineTest, InPlaceReloadReturnsFailureWhenInitialOrLandingSnapshotFails) {
-    for (int failingChunk : {0, 1}) {
-        FrameReplayTestSession session;
-        session.start(4, 2);
-        session.backend.failingSnapshotChunk = failingChunk;
-        EXPECT_FALSE(session.engine.requestReloadCurrentReplay(6)) << failingChunk;
-        EXPECT_EQ(session.backend.endSnapshotCount, 1 + failingChunk);
-    }
+TEST(ReplayEngineTest, InPlaceReloadRejectsCorruptMetadataAndReportsLandingFailure) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.start(4, 2, true);
+    session.inPlaceReload();
+    std::string err;
+    ASSERT_TRUE(session.zip.replaceEntry(session.path, "metadata.json", "bad", err));
+    EXPECT_FALSE(engine.requestReloadCurrentReplay(2));
+    EXPECT_TRUE(engine.isActive());
+    ASSERT_TRUE(writeMultiChunkR2Archive(session.zip, session.path, 4, 2, false, &err, true));
+    ASSERT_TRUE(engine.requestReloadCurrentReplay(6));
+    fake::failNextReplayCall(ctx, "changeDimension");
+    driveTicks(engine, 3);
+    EXPECT_FALSE(engine.isActive());
+    EXPECT_FALSE(fake::logMessages(ctx).empty());
 }
 
 TEST(ReplayEngineTest, R2ArchiveOpenCompatStatsAndPassThroughHooks) {
-    FakePlatformHost host;
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    FakeZipArchive         zip;
-    ScopedFakeZipArchive   scopedZip(zip);
-
-    std::string err;
-    ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/r2_hooks.playback", 5, 1, true, &err)) << err;
-
-    R2EngineHooksReplayBackend backend;
-    backend.caps.supportsAsyncWorldReload = true;
-    backend.caps.usesFreeCameraViewpoint  = true;
-    backend.world                         = ports::ReplayWorldState{.active = true, .joined = true, .ready = true};
-    backend.mergeDroppedPackets           = 3;
-    backend.mergeDroppedEntities          = 2;
-
-    ReplayEngine engine(backend);
-    ASSERT_TRUE(engine.start("memory/r2_hooks.playback"));
-
-    // onArchiveOpened payload
-    EXPECT_EQ(backend.archiveOpenedCount, 1);
-    EXPECT_EQ(backend.lastArchiveContext.filePath, std::filesystem::path("memory/r2_hooks.playback"));
-    EXPECT_EQ(backend.lastArchiveContext.meta.name, "R2EngineHooks");
-    EXPECT_EQ(backend.lastArchiveContext.meta.totalTicks, 5);
-    EXPECT_EQ(backend.lastArchiveContext.compatibilityReport.mode, format::ReplayCompatibilityMode::SameProtocol);
-    ASSERT_EQ(backend.lastArchiveContext.snapshotContexts.size(), 1u);
-    EXPECT_FLOAT_EQ(backend.lastArchiveContext.snapshotContexts[0].x, 12.0f);
-    ASSERT_EQ(backend.lastArchiveContext.initialConfigPackets.size(), 1u);
-    EXPECT_EQ(backend.lastArchiveContext.initialConfigPackets[0].packetId, PacketIds::SetTime);
-    EXPECT_EQ(backend.lastArchiveContext.initialConfigPackets[0].payload, "cfg_pkt");
-
-    // compatibilityReport merges backend stats
-    auto const report = engine.compatibilityReport();
-    EXPECT_EQ(report.mode, format::ReplayCompatibilityMode::SameProtocol);
-    EXPECT_EQ(report.droppedPackets, 3u);
-    EXPECT_EQ(report.droppedEntities, 2u);
-
-    // Pass-through hooks
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.start(5, 1, false, true);
+    auto const launch = fake::replayState(ctx).launchRequest;
+    ASSERT_TRUE(launch);
+    EXPECT_EQ(launch->replayFilePath, session.path.string());
+    EXPECT_EQ(launch->networkVersion, 944);
+    EXPECT_EQ(engine.getTotalTicks(), 5);
+    EXPECT_EQ(engine.recordedGameVersion(), "1.26.60");
+    EXPECT_EQ(engine.compatibilityReport().mode, format::ReplayCompatibilityMode::SameProtocol);
+    auto const before = engine.compatibilityReport().droppedPackets;
+    engine.driver().applyLocalPlayerPayload("bad");
+    EXPECT_GT(engine.compatibilityReport().droppedPackets, before);
+    engine.setTimeOfDayOverride(6000);
     engine.enforceReplayWorldTime(0.25f);
-    EXPECT_EQ(backend.enforceWorldTimeCount, 1);
-    ASSERT_TRUE(backend.lastPartialTickOverride.has_value());
-    EXPECT_FLOAT_EQ(*backend.lastPartialTickOverride, 0.25f);
-
+    EXPECT_TRUE(fake::activeWorldEnvironment(ctx));
     engine.publishCompatSnapshot();
-    EXPECT_EQ(backend.publishCompatSnapshotCount, 1);
-
-    // Core camera state and visibility invalidation
     engine.setFollowRecordedPlayer(true);
     EXPECT_TRUE(engine.isFollowingRecordedPlayer());
 
@@ -4417,254 +4151,119 @@ TEST(ReplayEngineTest, R2ArchiveOpenCompatStatsAndPassThroughHooks) {
     auto const viewpoint = engine.currentCameraViewpoint();
     ASSERT_TRUE(viewpoint.has_value());
     EXPECT_TRUE(std::isfinite(viewpoint->fov));
-
-    int const previousInvalidations = backend.invalidateEntityVisibilityCount;
     engine.setShotSubject(std::string("ent-1"));
-    EXPECT_GT(backend.invalidateEntityVisibilityCount, previousInvalidations);
-
-    // Async reload: leaveReplayWorld must run before schedulePendingReload, and tick is clamped
-    backend.callOrder.clear();
     EXPECT_FALSE(engine.hasPendingReload());
     ASSERT_TRUE(engine.requestReloadCurrentReplay(999));
     EXPECT_TRUE(engine.hasPendingReload());
-    EXPECT_EQ(backend.lastReloadPath, std::filesystem::path("memory/r2_hooks.playback"));
-    EXPECT_EQ(backend.lastReloadTick, 5);
-    ASSERT_GE(backend.callOrder.size(), 2u);
-    EXPECT_EQ(backend.callOrder[0], "leaveReplayWorld");
-    EXPECT_EQ(backend.callOrder[1], "schedulePendingReload");
+    EXPECT_FALSE(engine.isActive());
 }
 
 TEST(ReplayEngineTest, StartsPausedAndHoldsFirstSnapshotAtTickZeroUntilResumed) {
-    FakePlatformHost host;
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    FakeZipArchive         zip;
-    ScopedFakeZipArchive   scopedZip(zip);
-
-    std::string err;
-    ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/start_paused.playback", 3, 2, false, &err)) << err;
-    R2EngineHooksReplayBackend backend;
-    backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = false};
-    ReplayEngine engine(backend);
-    ASSERT_TRUE(engine.start("memory/start_paused.playback"));
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.launch(8, 1);
+    driveTick(engine);
     EXPECT_TRUE(engine.isPaused());
-    EXPECT_EQ(backend.beginSnapshotCount, 0);
-
-    backend.world.ready = true;
-    engine.tickFrame(0.075f);
-    engine.tickFrame(0.05f);
-    EXPECT_EQ(backend.endSnapshotCount, 1);
-    EXPECT_TRUE(engine.isPaused());
+    EXPECT_TRUE(fake::traceNativeChunks(ctx).empty());
+    makeReadyReplayWorld(engine);
+    ASSERT_EQ(fake::traceNativeChunks(ctx).size(), 1u);
+    driveTicks(engine, 4);
     EXPECT_EQ(engine.getCurrentTick(), 0);
     EXPECT_EQ(engine.getAppliedReplayTick(), 0);
-    EXPECT_TRUE(backend.tickAdvancedCalls.empty());
-
+    EXPECT_TRUE(packets(ctx, PacketIds::UpdateBlock).empty());
     ASSERT_TRUE(engine.setPaused(false));
-    engine.tickFrame(0.075f);
+    driveTick(engine);
     EXPECT_EQ(engine.getCurrentTick(), 1);
-    EXPECT_EQ(engine.getAppliedReplayTick(), 1);
-    engine.requestStop();
 }
 
 TEST(ReplayEngineTest, R2TickClientTickWorldReadyInjectionHoldAndDeferredSnapshot) {
-    FakePlatformHost host;
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    FakeZipArchive         zip;
-    ScopedFakeZipArchive   scopedZip(zip);
-
-    std::string err;
-    ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/r2_client_tick_wait.playback", 3, 2, false, &err)) << err;
-
-    R2EngineHooksReplayBackend backend;
-    backend.caps.usesClientTickLoop = true;
-    backend.world                   = ports::ReplayWorldState{.active = true, .joined = true, .ready = false};
-
-    ReplayEngine engine(backend);
-    ASSERT_TRUE(engine.start("memory/r2_client_tick_wait.playback"));
-
-    // World not ready yet -> no onWorldReady or initial snapshot prime
-    engine.tickClientTick();
-    EXPECT_EQ(backend.onWorldReadyCount, 0);
-    EXPECT_EQ(backend.beginSnapshotCount, 0);
-
-    // World becomes ready -> onWorldReady() and primes initial snapshot
-    backend.world.ready = true;
-    engine.tickClientTick();
-    EXPECT_EQ(backend.onWorldReadyCount, 1);
-    EXPECT_EQ(backend.beginSnapshotCount, 1);
-    EXPECT_EQ(backend.endSnapshotCount, 1);
-
-    // Chunk injection hold prevents tick advance until Completed
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.launch(4, 2, true);
+    driveTick(engine);
+    EXPECT_FALSE(engine.isReplayWorldReady());
+    EXPECT_TRUE(fake::traceNativeChunks(ctx).empty());
+    makeReadyReplayWorld(engine);
+    ASSERT_TRUE(engine.isReplayWorldReady());
     ASSERT_TRUE(engine.setPaused(false));
-    backend.drainResult = ports::InjectionDrainStatus::HoldsReplay;
-    engine.tickClientTick();
-    engine.tickClientTick();
+    fake::setChunkDrainStatus(ctx, Drain::HoldsReplay);
+    driveTicks(engine, 2);
     EXPECT_EQ(engine.getCurrentTick(), 0);
-    EXPECT_EQ(engine.getAppliedReplayTick(), 0);
-    EXPECT_TRUE(backend.tickAdvancedCalls.empty());
-
-    backend.drainResult = ports::InjectionDrainStatus::Completed;
-    engine.tickClientTick();
+    fake::setChunkDrainStatus(ctx, Drain::Idle);
+    driveTick(engine);
     EXPECT_EQ(engine.getCurrentTick(), 1);
-    EXPECT_EQ(engine.getAppliedReplayTick(), 1);
-
-    // Deferred snapshot on cross-chunk seek sets dimensionTransitionPending == true and waits
-    backend.deferNextSnapshot = true;
-    engine.requestSeek(4);
-    engine.tickClientTick();
-    EXPECT_EQ(backend.beginSnapshotCount, 1);
-    EXPECT_EQ(backend.endSnapshotCount, 1);
-    EXPECT_TRUE(backend.world.dimensionTransitionPending);
-
-    // Still waits while dimensionTransitionPending == true
-    engine.tickClientTick();
-    EXPECT_EQ(backend.beginSnapshotCount, 1);
-    EXPECT_EQ(backend.endSnapshotCount, 1);
-
-    // Once dimensionTransitionPending clears, deferred snapshot flushes and seek completes
-    backend.world.dimensionTransitionPending = false;
-    engine.tickClientTick();
-    EXPECT_EQ(backend.beginSnapshotCount, 2);
-    EXPECT_EQ(backend.endSnapshotCount, 2);
-    engine.tickClientTick();
-    EXPECT_EQ(engine.getCurrentTick(), 4);
-    EXPECT_EQ(engine.getAppliedReplayTick(), 4);
-
-    engine.requestStop();
+    engine.requestSeek(6);
+    driveTick(engine);
+    ASSERT_TRUE(engine.hasDeferredSnapshot());
+    driveTick(engine);
+    EXPECT_TRUE(engine.isDimensionTransitionPending());
+    EXPECT_EQ(fake::traceNativeChunks(ctx).size(), 1u);
+    completeDimension(engine.driver());
+    settleSeek(engine);
+    EXPECT_EQ(fake::traceNativeChunks(ctx).size(), 2u);
+    EXPECT_EQ(engine.getCurrentTick(), 6);
 }
 
-TEST(ReplayEngineTest, TickFrameHoldsClockAndPacketsUntilSeekDrainCompletes) {
-    FakePlatformHost host;
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    FakeZipArchive         zip;
-    ScopedFakeZipArchive   scopedZip(zip);
-
-    std::string err;
-    ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/seek_drain.playback", 8, 1, false, &err)) << err;
-
-    R2EngineHooksReplayBackend backend;
-    backend.caps.usesClientTickLoop = false;
-    backend.world                   = ports::ReplayWorldState{.active = true, .joined = true, .ready = true};
-    ReplayEngine engine(backend);
-    ASSERT_TRUE(engine.start("memory/seek_drain.playback"));
+TEST(ReplayEngineTest, ClientTickHoldsClockAndPacketsUntilSeekDrainCompletes) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.start(8, 1);
     ASSERT_TRUE(engine.setPaused(false));
-    ASSERT_FALSE(engine.isPaused());
-
-    backend.seekDrainPending = true;
-    engine.tickFrame(0.075f);
-    engine.tickFrame(0.05f);
-    EXPECT_EQ(engine.getCurrentTick(), 0);
+    engine.driver().setBulkSeekMode(true);
+    ASSERT_TRUE(engine.isSeekDrainPending());
+    driveTicks(engine, 3);
+    driveUpdate(engine);
     EXPECT_EQ(engine.getAppliedReplayTick(), 0);
-    EXPECT_FLOAT_EQ(engine.previewPartialTick(), 0.0f);
-    EXPECT_TRUE(backend.gamePackets.empty());
-    EXPECT_TRUE(backend.tickAdvancedCalls.empty());
-
-    backend.seekDrainPending = false;
-    engine.tickFrame(0.075f);
-    EXPECT_EQ(engine.getCurrentTick(), 1);
+    EXPECT_EQ(engine.getCurrentTick(), 0);
+    EXPECT_TRUE(packets(ctx, PacketIds::UpdateBlock).empty());
+    engine.driver().setBulkSeekMode(false);
+    ASSERT_FALSE(engine.isSeekDrainPending());
+    driveTick(engine);
+    driveUpdate(engine);
     EXPECT_EQ(engine.getAppliedReplayTick(), 1);
-    ASSERT_EQ(backend.gamePackets.size(), 1u);
-    EXPECT_EQ(backend.gamePackets[0].second, "tick_pkt");
-    ASSERT_EQ(backend.tickAdvancedCalls.size(), 1u);
-    EXPECT_EQ(backend.tickAdvancedCalls[0].first, 1);
-    engine.requestStop();
+    EXPECT_EQ(packets(ctx, PacketIds::UpdateBlock), std::vector<std::string>{"tick_pkt"});
 }
 
 TEST(ReplayEngineTest, R2TickClientTickSteppingSeekAndFreezeTrack) {
-    FakePlatformHost host;
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    FakeZipArchive         zip;
-    ScopedFakeZipArchive   scopedZip(zip);
-
-    std::string err;
-    ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/r2_client_tick_step.playback", 8, 1, false, &err)) << err;
-
-    R2EngineHooksReplayBackend backend;
-    backend.caps.usesClientTickLoop = true;
-    backend.caps.supportsSeekFreeze = true;
-    backend.world                   = ports::ReplayWorldState{.active = true, .joined = true, .ready = true};
-
-    ReplayEngine engine(backend);
-    ASSERT_TRUE(engine.start("memory/r2_client_tick_step.playback"));
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.start(8, 1);
     ASSERT_TRUE(engine.setPaused(false));
-    EXPECT_EQ(backend.beginSnapshotCount, 1);
-
-    // Normal 20Hz stepping
-    engine.tickClientTick();
-    engine.tickClientTick();
+    driveTicks(engine, 2);
     EXPECT_EQ(engine.getCurrentTick(), 2);
     EXPECT_EQ(engine.getAppliedReplayTick(), 2);
-    ASSERT_EQ(backend.beforePreviewTickCalls.size(), 2u);
-    EXPECT_EQ(backend.beforePreviewTickCalls[0], 1);
-    EXPECT_EQ(backend.beforePreviewTickCalls[1], 2);
-    EXPECT_EQ(backend.afterReplayTickAdvancedCalls.size(), 2u);
-    EXPECT_FALSE(backend.lastFreezeLevel);
-
-    // Paused -> ticks do not advance and endClientTick(true) freezes level
+    EXPECT_FALSE(fake::replayState(ctx).levelSimPaused);
     ASSERT_TRUE(engine.setPaused(true));
-    engine.tickClientTick();
+    driveTick(engine);
     EXPECT_EQ(engine.getCurrentTick(), 2);
-    EXPECT_EQ(engine.getAppliedReplayTick(), 2);
-    EXPECT_TRUE(backend.lastFreezeLevel);
-
-    // Seek via requestSeek + tickClientTick
+    EXPECT_TRUE(fake::replayState(ctx).levelSimPaused);
     ASSERT_TRUE(engine.setPaused(false));
     engine.requestSeek(6);
-    ASSERT_FALSE(backend.seekRequestedCalls.empty());
-    EXPECT_EQ(std::get<0>(backend.seekRequestedCalls.back()), 6);
-
-    engine.tickClientTick();
-    EXPECT_GE(backend.flushSeekLandingChunksCount, 1);
-    ASSERT_FALSE(backend.seekFinishedCalls.empty());
-    EXPECT_EQ(backend.seekFinishedCalls.back().first, 6);
+    ASSERT_TRUE(engine.isSeekPending());
+    settleSeek(engine);
+    EXPECT_GE(calls(ctx, "flushNativeLandingChunks"), 1);
+    EXPECT_EQ(engine.seekFinishCount(), 1u);
     EXPECT_EQ(engine.getCurrentTick(), 6);
     EXPECT_EQ(engine.getAppliedReplayTick(), 6);
-
-    // FreezeTrack: playhead advances across [2, 5) while world tick stays anchored at 2
     engine.setPreviewFreezeTrack(freezeFromTickTwoUntilFive());
-
     engine.requestSeek(2);
-    engine.tickClientTick();
-    EXPECT_EQ(engine.getCurrentTick(), 2);
-    EXPECT_EQ(engine.getAppliedReplayTick(), 2);
+    settleSeek(engine);
     ASSERT_TRUE(engine.setPaused(false));
-
-    engine.tickClientTick();
-    engine.tickClientTick();
+    driveTicks(engine, 2);
     EXPECT_EQ(engine.getCurrentTick(), 4);
     EXPECT_EQ(engine.getAppliedReplayTick(), 2);
-    EXPECT_TRUE(backend.lastFreezeLevel);
-
-    engine.requestStop();
+    EXPECT_TRUE(fake::replayState(ctx).levelSimPaused);
 }
 
 TEST(ReplayEngineTest, R3PrepClientTickContinuousExportAndCutSeek) {
-    FakePlatformHost host;
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    FakeZipArchive         zip;
-    ScopedFakeZipArchive   scopedZip(zip);
-
-    std::string err;
-    ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/r3_export_contract.playback", 8, 1, false, &err)) << err;
-
-    R2EngineHooksReplayBackend backend;
-    backend.caps.usesClientTickLoop = true;
-    backend.caps.supportsSeekFreeze = true;
-    backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = true, .networkReady = true};
-
-    ReplayEngine engine(backend);
-    ASSERT_TRUE(engine.start("memory/r3_export_contract.playback"));
-    ASSERT_TRUE(engine.setPaused(false));
-    engine.tickClientTick();
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.start(8, 1);
     EXPECT_EQ(engine.currentChunkIndex(), 0);
     EXPECT_FALSE(engine.hasPendingChunkBoundary());
     EXPECT_FALSE(engine.hasDeferredSnapshot());
@@ -4673,33 +4272,29 @@ TEST(ReplayEngineTest, R3PrepClientTickContinuousExportAndCutSeek) {
     EXPECT_EQ(engine.exportPhase(), ReplayExportTimelinePhase::Initializing);
     EXPECT_TRUE(engine.isExportSeekRequested());
 
-    engine.tickClientTick();
-    engine.tickClientTick();
+    settleSeek(engine);
     EXPECT_EQ(engine.getCurrentTick(), 2);
     EXPECT_EQ(engine.activeSeekTarget(), -1);
     ASSERT_TRUE(engine.finishExportTimelineInitialization());
     EXPECT_EQ(engine.exportPhase(), ReplayExportTimelinePhase::Continuous);
     EXPECT_FALSE(engine.isExportSeekRequested());
 
-    // Continuous export must not step synchronously inside prepareExportTick when usesClientTickLoop is true.
+    // Continuous export queues the target until the next client tick.
     EXPECT_EQ(engine.prepareExportTick(3), ports::ReplayExportTickState::Waiting);
     EXPECT_EQ(engine.getCurrentTick(), 2);
 
     EXPECT_TRUE(engine.setPaused(false));
-    engine.tickClientTick();
+    driveTick(engine);
+    driveUpdate(engine);
     EXPECT_EQ(engine.getCurrentTick(), 3);
     EXPECT_EQ(engine.prepareExportTick(3), ports::ReplayExportTickState::Ready);
 
-    // Cut seek notifies backend.onSeekRequested(target, true, forceSnapshot) and lands via tickClientTick().
-    backend.seekRequestedCalls.clear();
     ASSERT_TRUE(engine.beginExportCutSeek(5, true));
     EXPECT_EQ(engine.exportPhase(), ReplayExportTimelinePhase::Initializing);
     EXPECT_TRUE(engine.isExportSeekRequested());
-    ASSERT_EQ(backend.seekRequestedCalls.size(), 1u);
-    EXPECT_EQ(backend.seekRequestedCalls[0], std::make_tuple(5, true, true));
-
-    engine.tickClientTick();
-    engine.tickClientTick();
+    ASSERT_TRUE(engine.isSeekDrainPending());
+    settleSeek(engine);
+    EXPECT_TRUE(fake::replayState(ctx).exportTimelineActive);
     EXPECT_EQ(engine.getCurrentTick(), 5);
     EXPECT_EQ(engine.activeSeekTarget(), -1);
     EXPECT_EQ(engine.prepareExportTick(5), ports::ReplayExportTickState::Ready);
@@ -4711,135 +4306,27 @@ TEST(ReplayEngineTest, R3PrepClientTickContinuousExportAndCutSeek) {
 }
 
 TEST(ReplayEngineTest, R3PrepClientTickMidTickInterruptSkipsAfterAdvanceUntilResumed) {
-    FakePlatformHost host;
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    FakeZipArchive         zip;
-    ScopedFakeZipArchive   scopedZip(zip);
-
-    std::string err;
-    {
-        PlaybackArchiveWriter writer;
-        writer.begin(
-            PlaybackArchiveWriteOptions{
-                .displayName     = "R3MidTickInterrupt",
-                .gameVersion     = "1.26.60",
-                .protocolVersion = 944,
-                .ticksPerChunk   = 20,
-            },
-            PlaybackSnapshotContext{}
-        );
-        for (int t = 0; t < 4; ++t) {
-            writer.recordPacket(PacketIds::SetTime, "p1");
-            writer.recordPacket(PacketIds::SetTime, "p2");
-            writer.recordTick();
-        }
-        ASSERT_TRUE(writer.finishAndSave(zip, "memory/r3_mid_tick_interrupt.playback", &err)) << err;
-    }
-
-    R2EngineHooksReplayBackend backend;
-    backend.caps.usesClientTickLoop = true;
-    backend.caps.supportsSeekFreeze = true;
-    backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = true, .networkReady = true};
-
-    ReplayEngine engine(backend);
-    ASSERT_TRUE(engine.start("memory/r3_mid_tick_interrupt.playback"));
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    startInterruptedReplay(session, 1);
     ASSERT_TRUE(engine.setPaused(false));
-    engine.tickClientTick();
-    backend.gamePackets.clear();
-    backend.afterReplayTickAdvancedCalls.clear();
-
-    // Preview mid-tick interrupt: afterReplayTickAdvanced is skipped until the resumed tick finishes.
-    backend.interruptAfterGamePacketCount = 1;
-    engine.tickClientTick();
-    EXPECT_EQ(backend.gamePackets.size(), 1u);
+    driveTick(engine);
+    ASSERT_TRUE(engine.isDimensionTransitionPending());
+    EXPECT_EQ(engine.getCurrentTick(), 0);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 0);
+    EXPECT_TRUE(packets(ctx, PacketIds::UpdateBlock).empty());
+    completeDimension(engine.driver());
+    driveTick(engine);
+    driveUpdate(engine);
     EXPECT_EQ(engine.getCurrentTick(), 1);
     EXPECT_EQ(engine.getAppliedReplayTick(), 1);
-    EXPECT_TRUE(backend.afterReplayTickAdvancedCalls.empty());
-
-    backend.interruptAfterGamePacketCount = 0;
-    engine.tickClientTick();
-    EXPECT_EQ(backend.gamePackets.size(), 2u);
-    EXPECT_EQ(engine.getCurrentTick(), 2);
-    EXPECT_EQ(engine.getAppliedReplayTick(), 2);
-    EXPECT_EQ(backend.afterReplayTickAdvancedCalls.size(), 1u);
-
-    // Seek mid-tick interrupt: afterReplayTickAdvanced is skipped until the resumed tick finishes.
-    backend.gamePackets.clear();
-    backend.afterReplayTickAdvancedCalls.clear();
-    backend.interruptAfterGamePacketCount = 1;
-    engine.requestSeek(3);
-    engine.tickClientTick();
-    EXPECT_EQ(backend.gamePackets.size(), 1u);
-    EXPECT_EQ(engine.getCurrentTick(), 3);
-    EXPECT_EQ(engine.activeSeekTarget(), 3);
-    EXPECT_TRUE(backend.afterReplayTickAdvancedCalls.empty());
-
-    backend.interruptAfterGamePacketCount = 0;
-    engine.tickClientTick();
-    EXPECT_EQ(engine.getCurrentTick(), 3);
-    EXPECT_EQ(engine.getAppliedReplayTick(), 3);
-    EXPECT_EQ(engine.activeSeekTarget(), -1);
-    EXPECT_EQ(backend.afterReplayTickAdvancedCalls.size(), 1u);
-
-    engine.requestStop();
+    EXPECT_EQ(packets(ctx, PacketIds::UpdateBlock), std::vector<std::string>{"1"});
+    engine.requestSeek(1);
+    settleSeek(engine);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 1);
+    EXPECT_TRUE(engine.isPaused());
 }
-
-class PreviewAndExportCameraReplayBackend final : public playback::testing::StubReplayBackend {
-public:
-    [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override {
-        ports::ReplayBackendCapabilities caps;
-        caps.usesClientTickLoop      = false;
-        caps.usesFreeCameraViewpoint = usesFreeCameraViewpoint;
-        return caps;
-    }
-    [[nodiscard]] ports::ServerResourcePackStatus serverResourcePackStatus() const noexcept override {
-        return ports::ServerResourcePackStatus::None;
-    }
-
-    [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override {
-        world.active       = true;
-        world.joined       = true;
-        world.ready        = true;
-        world.networkReady = true;
-        return true;
-    }
-
-    void                                  leaveReplayWorld() override { world = {}; }
-    [[nodiscard]] ports::ReplayWorldState worldState() const override { return world; }
-
-    void applyConfigurationPacket(uint16_t, std::string_view) override {}
-    void applyGamePacket(uint16_t, std::string_view) override {}
-
-    [[nodiscard]] ports::LivePose readLivePose() const noexcept override { return livePose; }
-    void                          clearCameraOverride() noexcept override {
-        observer.reset();
-        ++clearOverrideCalls;
-    }
-
-    void setObserverPose(keyframe::CameraRenderState const& pose) override {
-        observer = pose;
-        ++observerPoseCalls;
-    }
-
-    void moveExportObserver(keyframe::CameraRenderState const& pose) override {
-        exportObserver = pose;
-        ++exportObserverCalls;
-    }
-
-    void onExportTimeline(bool active) override { exportTimelineActive = active; }
-
-    bool                                       usesFreeCameraViewpoint{false};
-    ports::LivePose                            livePose{};
-    int                                        clearOverrideCalls{0};
-    ports::ReplayWorldState                    world{};
-    std::optional<keyframe::CameraRenderState> observer;
-    int                                        observerPoseCalls{0};
-    std::optional<keyframe::CameraRenderState> exportObserver;
-    int                                        exportObserverCalls{0};
-    bool                                       exportTimelineActive{false};
-};
 
 [[nodiscard]] bool
 writeMultiTickRecordedMotionArchive(FakeZipArchive& zip, std::filesystem::path const& path, std::string* error) {
@@ -4884,129 +4371,93 @@ writeMultiTickRecordedMotionArchive(FakeZipArchive& zip, std::filesystem::path c
 }
 
 TEST(ReplayEngineTest, NativeEditReleasesCameraAfterSyncWhilePausedAndPlaying) {
-    FakePlatformHost host;
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    FakeZipArchive         zip;
-    ScopedFakeZipArchive   scopedZip(zip);
-    std::string            err;
-    auto const             path = "memory/native_edit_motion.playback";
-    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(zip, path, &err)) << err;
-
-    for (bool const freeViewpoint : {false, true}) {
-        PreviewAndExportCameraReplayBackend backend;
-        backend.usesFreeCameraViewpoint = freeViewpoint;
-        ReplayEngine engine(backend);
-        ASSERT_TRUE(engine.start(path));
-        ASSERT_TRUE(engine.isPaused());
-        engine.setFullscreenNativeControl(true, true);
-
-        // Acknowledge the initial observer placement with the same pose on the next frame.
-        engine.tickFrame(0.05f);
-        ASSERT_TRUE(backend.observer.has_value());
-        auto const seed  = *backend.observer;
-        backend.livePose = {seed.x, seed.y, seed.z, seed.yaw, seed.pitch, seed.fov, true};
-        engine.tickFrame(0.05f);
-        EXPECT_EQ(backend.clearOverrideCalls, 1);
-        EXPECT_FALSE(backend.observer.has_value());
-
-        for (bool const paused : {true, false}) {
-            if (!paused) {
-                ASSERT_TRUE(engine.setPaused(false));
-            }
-            for (int frame = 0; frame < 3; ++frame) {
-                backend.livePose.x += 4.0f;
-                backend.livePose.yaw += 10.0f;
-                engine.tickFrame(0.05f);
-                EXPECT_EQ(engine.isPaused(), paused);
-                EXPECT_EQ(engine.getCurrentTick(), paused ? 0 : frame + 1);
-                EXPECT_EQ(engine.getAppliedReplayTick(), paused ? 0 : frame + 1);
-                EXPECT_EQ(backend.observerPoseCalls, 1) << freeViewpoint << ": paused=" << paused;
-                EXPECT_EQ(backend.clearOverrideCalls, 1);
-                EXPECT_FALSE(engine.observerRenderSnapshot().evaluatedCamera.has_value());
-                auto const pose = engine.captureClientCamera();
-                ASSERT_TRUE(pose.has_value());
-                EXPECT_FLOAT_EQ(pose->x, backend.livePose.x);
-                EXPECT_FLOAT_EQ(pose->yaw, backend.livePose.yaw);
-                if (freeViewpoint) {
-                    auto const viewpoint = engine.currentCameraViewpoint();
-                    ASSERT_TRUE(viewpoint.has_value());
-                    EXPECT_FLOAT_EQ(viewpoint->x, backend.livePose.x);
-                }
-            }
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    std::string   err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(session.zip, session.path, &err)) << err;
+    ASSERT_TRUE(engine.start(session.path));
+    engine.setFullscreenNativeControl(true, true);
+    makeReadyReplayWorld(engine.driver());
+    fake::clearTrace(ctx);
+    driveTick(engine);
+    driveUpdate(engine);
+    auto seed = fake::activeCameraOverride(ctx);
+    ASSERT_TRUE(seed);
+    fake::setClientCameraCapture(ctx, *seed);
+    driveTick(engine);
+    EXPECT_FALSE(fake::activeCameraOverride(ctx));
+    EXPECT_EQ(calls(ctx, "clearCameraOverride"), 1);
+    for (bool paused : {true, false}) {
+        ASSERT_TRUE(engine.setPaused(paused));
+        for (int i = 0; i < 2; ++i) {
+            seed->position.x += 4;
+            seed->yaw        += 10;
+            fake::setClientCameraCapture(ctx, *seed);
+            driveTick(engine);
+            EXPECT_FALSE(fake::activeCameraOverride(ctx));
+            EXPECT_EQ(calls(ctx, "clearCameraOverride"), 1);
+            auto const pose = engine.captureClientCamera();
+            ASSERT_TRUE(pose);
+            EXPECT_FLOAT_EQ(static_cast<float>(pose->x), seed->position.x);
+            EXPECT_FLOAT_EQ(pose->yaw, seed->yaw);
+            auto const view = engine.currentCameraViewpoint();
+            ASSERT_TRUE(view);
+            EXPECT_FLOAT_EQ(view->x, seed->position.x);
         }
-        engine.requestStop();
     }
 }
 
 TEST(ReplayEngineTest, PreviewFollowAndExportRetainCameraOwnershipDuringNativeEdit) {
-    FakePlatformHost host;
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    FakeZipArchive         zip;
-    ScopedFakeZipArchive   scopedZip(zip);
-    std::string            err;
-    auto const             path = "memory/native_edit_owners.playback";
-    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(zip, path, &err)) << err;
-
-    for (bool const freeViewpoint : {false, true}) {
-        PreviewAndExportCameraReplayBackend backend;
-        backend.usesFreeCameraViewpoint = freeViewpoint;
-        backend.livePose                = {500.0f, 70.0f, 10.0f, 0.0f, 0.0f, 70.0f, true};
-        ReplayEngine engine(backend);
-        ASSERT_TRUE(engine.start(path));
-        ASSERT_TRUE(engine.setPaused(false));
-        engine.setFullscreenNativeControl(true, false);
-        auto const timeline = makeSingleKeyframeTimeline();
-        keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
-        for (int frame = 0; frame < 2; ++frame) {
-            engine.tickFrame(0.05f);
-            EXPECT_EQ(backend.observerPoseCalls, frame + 1);
-            EXPECT_TRUE(keyframe::wasPreviewCameraApplied());
-            EXPECT_TRUE(backend.observer.has_value());
-            if (backend.observer) {
-                EXPECT_FLOAT_EQ(backend.observer->x, 100.0f);
-            }
-        }
-        engine.setFullscreenNativeControl(true, true);
-        engine.tickFrame(0.0f);
-        EXPECT_FALSE(keyframe::wasPreviewCameraApplied());
-        EXPECT_FALSE(backend.observer.has_value());
-        EXPECT_EQ(backend.clearOverrideCalls, 1);
-        keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
-        keyframe::setPreviewCameraApplied(false);
-
-        engine.setFollowRecordedPlayer(true);
-        for (int frame = 0; frame < 2; ++frame) {
-            engine.tickFrame(0.05f);
-            auto const render = engine.observerRenderSnapshot();
-            EXPECT_TRUE(render.followViewActive);
-            ASSERT_TRUE(render.eyeAnchor.has_value());
-            ASSERT_TRUE(backend.observer.has_value());
-            EXPECT_FLOAT_EQ(backend.observer->x, render.eyeAnchor->x);
-            EXPECT_EQ(backend.observerPoseCalls, frame + 3);
-            EXPECT_EQ(backend.clearOverrideCalls, 1);
-        }
-
-        ASSERT_TRUE(engine.beginExportTimeline(2));
-        engine.tickFrame(0.0f);
-        ASSERT_TRUE(engine.finishExportTimelineInitialization());
-        keyframe::CameraRenderState const exportPose{123.0f, 120.0f, -300.0f, 33.0f, -12.0f, 0.0f, 50.0f};
-        engine.setExportCameraViewpoint(exportPose);
-        engine.updateExportObserver(exportPose);
-        engine.tickFrame(0.05f);
-        auto const render = engine.observerRenderSnapshot();
-        ASSERT_TRUE(render.evaluatedCamera.has_value());
-        EXPECT_FLOAT_EQ(render.evaluatedCamera->x, exportPose.x);
-        ASSERT_TRUE(backend.exportObserver.has_value());
-        EXPECT_FLOAT_EQ(backend.exportObserver->x, exportPose.x);
-        EXPECT_EQ(backend.observerPoseCalls, 4);
-        EXPECT_EQ(backend.clearOverrideCalls, 1);
-        engine.endExportTimeline();
-        engine.requestStop();
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    std::string   err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(session.zip, session.path, &err)) << err;
+    ASSERT_TRUE(engine.start(session.path));
+    makeReadyReplayWorld(engine);
+    fake::clearTrace(ctx);
+    ASSERT_TRUE(engine.setPaused(false));
+    engine.setFullscreenNativeControl(true, false);
+    auto const timeline = makeSingleKeyframeTimeline();
+    keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+    for (int frame = 0; frame < 2; ++frame) {
+        driveTick(engine);
+        EXPECT_TRUE(keyframe::wasPreviewCameraApplied());
+        auto const pose = fake::activeCameraOverride(ctx);
+        ASSERT_TRUE(pose);
+        EXPECT_FLOAT_EQ(pose->position.x, 100.0f);
     }
+    engine.setFullscreenNativeControl(true, true);
+    engine.evaluateCameraPresentation();
+    EXPECT_FALSE(keyframe::wasPreviewCameraApplied());
+    EXPECT_FALSE(fake::activeCameraOverride(ctx));
+    keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
+    keyframe::setPreviewCameraApplied(false);
+    engine.setFollowRecordedPlayer(true);
+    for (int i = 0; i < 2; ++i) {
+        driveTick(engine);
+        auto const render = engine.observerRenderSnapshot();
+        EXPECT_TRUE(render.followViewActive);
+        ASSERT_TRUE(render.eyeAnchor);
+        auto const pose = fake::activeCameraOverride(ctx);
+        ASSERT_TRUE(pose);
+        EXPECT_FLOAT_EQ(pose->position.x, render.eyeAnchor->x);
+    }
+    ASSERT_TRUE(engine.beginExportTimeline(2));
+    settleSeek(engine);
+    ASSERT_TRUE(engine.finishExportTimelineInitialization());
+    keyframe::CameraRenderState const exportPose{123.0f, 120.0f, -300.0f, 33.0f, -12.0f, 0.0f, 50.0f};
+    engine.setExportCameraViewpoint(exportPose);
+    engine.updateExportObserver(exportPose);
+    driveTick(engine);
+    auto const render = engine.observerRenderSnapshot();
+    ASSERT_TRUE(render.evaluatedCamera);
+    EXPECT_FLOAT_EQ(render.evaluatedCamera->x, exportPose.x);
+    auto const pose = fake::activeCameraOverride(ctx);
+    ASSERT_TRUE(pose);
+    EXPECT_FLOAT_EQ(pose->position.x, exportPose.x);
+    engine.endExportTimeline();
 }
 
 [[nodiscard]] std::shared_ptr<playback::keyframe::CameraTimelineEvaluator>
@@ -5077,112 +4528,76 @@ makeCustomThirdPersonAndLookAtTimeline(ReplayEngine const& engine, int& entitySa
     );
 }
 
-TEST(ReplayEngineTest, TickFramePreviewSamplesCustomThirdPersonAndLookAtWithoutDeadlock) {
-    FakePlatformHost host;
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    FakeZipArchive         zip;
-    ScopedFakeZipArchive   scopedZip(zip);
-
-    std::string err;
-    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(zip, "memory/android_preview_deadlock.playback", &err)) << err;
-
-    PreviewAndExportCameraReplayBackend backend;
-    ASSERT_FALSE(backend.capabilities().usesClientTickLoop);
-
-    ReplayEngine engine(backend);
-    ASSERT_TRUE(engine.start("memory/android_preview_deadlock.playback"));
+TEST(ReplayEngineTest, ClientTickPreviewSamplesCustomThirdPersonAndLookAtWithoutDeadlock) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    std::string   err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(session.zip, session.path, &err)) << err;
+    ASSERT_TRUE(engine.start(session.path));
+    makeReadyReplayWorld(engine);
+    fake::clearTrace(ctx);
     ASSERT_TRUE(engine.setPaused(false));
-
     int        entitySamplerCalls = 0;
     int        validAnchorCalls   = 0;
     auto const timeline = makeCustomThirdPersonAndLookAtTimeline(engine, entitySamplerCalls, validAnchorCalls);
     keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
-
-    // Tick 1: CustomThirdPerson samples getEntityRenderSampleTime() + sampleEntityAnchor() outside mMutex.
-    engine.tickFrame(0.075f);
+    driveTick(engine);
     EXPECT_EQ(engine.getCurrentTick(), 1);
     EXPECT_GE(entitySamplerCalls, 1);
     EXPECT_GE(validAnchorCalls, 1);
-    EXPECT_EQ(backend.observerPoseCalls, 1);
-    ASSERT_TRUE(backend.observer.has_value());
-
+    EXPECT_EQ(calls(ctx, "setCameraOverride"), 1);
+    ASSERT_TRUE(fake::activeCameraOverride(ctx));
     int const callsAfterCustomTp = entitySamplerCalls;
     int const anchorsAfterCustom = validAnchorCalls;
-
-    // Tick 2: Interpolated + LookAt samples getEntityRenderSampleTime() + sampleEntityAnchor() outside mMutex.
-    engine.tickFrame(0.05f);
+    driveTick(engine);
     EXPECT_EQ(engine.getCurrentTick(), 2);
     EXPECT_GT(entitySamplerCalls, callsAfterCustomTp);
     EXPECT_GT(validAnchorCalls, anchorsAfterCustom);
-    EXPECT_EQ(backend.observerPoseCalls, 2);
-    ASSERT_TRUE(backend.observer.has_value());
-    EXPECT_NEAR(backend.observer->x, 0.0f, 1e-3f);
-    EXPECT_NEAR(backend.observer->y, 75.0f, 1e-3f);
-    EXPECT_NEAR(backend.observer->z, 0.0f, 1e-3f);
-
+    EXPECT_EQ(calls(ctx, "setCameraOverride"), 2);
+    auto const pose = fake::activeCameraOverride(ctx);
+    ASSERT_TRUE(pose);
+    EXPECT_NEAR(pose->position.x, 0.0f, 1e-3f);
+    EXPECT_NEAR(pose->position.y, 75.0f, 1e-3f);
+    EXPECT_NEAR(pose->position.z, 0.0f, 1e-3f);
     keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
     keyframe::setPreviewCameraApplied(false);
     engine.requestStop();
 }
 
-TEST(ReplayEngineTest, TickFrameSkipsPreviewCameraAndSamplingDuringActiveExport) {
-    FakePlatformHost host;
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    FakeZipArchive         zip;
-    ScopedFakeZipArchive   scopedZip(zip);
-
-    std::string err;
-    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(zip, "memory/android_export_camera_guard.playback", &err)) << err;
-
-    PreviewAndExportCameraReplayBackend backend;
-    ASSERT_FALSE(backend.capabilities().usesClientTickLoop);
-
-    ReplayEngine engine(backend);
-    ASSERT_TRUE(engine.start("memory/android_export_camera_guard.playback"));
+TEST(ReplayEngineTest, ClientTickSkipsPreviewCameraAndSamplingDuringActiveExport) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    std::string   err;
+    ASSERT_TRUE(writeMultiTickRecordedMotionArchive(session.zip, session.path, &err)) << err;
+    ASSERT_TRUE(engine.start(session.path));
+    makeReadyReplayWorld(engine);
+    fake::clearTrace(ctx);
     ASSERT_TRUE(engine.setPaused(false));
-
     int        entitySamplerCalls = 0;
     int        validAnchorCalls   = 0;
     auto const timeline = makeCustomThirdPersonAndLookAtTimeline(engine, entitySamplerCalls, validAnchorCalls);
     keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
-
-    engine.tickFrame(0.075f);
-    EXPECT_GE(backend.observerPoseCalls, 1);
-
+    driveTick(engine);
+    ASSERT_TRUE(fake::activeCameraOverride(ctx));
     ASSERT_TRUE(engine.beginExportTimeline(2));
-    EXPECT_EQ(engine.exportPhase(), ReplayExportTimelinePhase::Initializing);
-    EXPECT_TRUE(backend.exportTimelineActive);
-
+    ASSERT_TRUE(fake::replayState(ctx).exportTimelineActive);
     keyframe::CameraRenderState const exportPose{500.0f, 120.0f, -300.0f, 33.0f, -12.0f, 0.0f, 50.0f};
     engine.updateExportObserver(exportPose);
-    ASSERT_TRUE(backend.exportObserver.has_value());
-
-    backend.observer.reset();
-    backend.observerPoseCalls          = 0;
-    int const samplerCallsBeforeExport = entitySamplerCalls;
-
-    // Initializing export tick: must not deadlock and must not overwrite export camera with preview.
-    engine.tickFrame(0.05f);
-    EXPECT_EQ(backend.observerPoseCalls, 0);
-    EXPECT_FALSE(backend.observer.has_value());
-    EXPECT_EQ(entitySamplerCalls, samplerCallsBeforeExport);
-    ASSERT_TRUE(backend.exportObserver.has_value());
-    EXPECT_FLOAT_EQ(backend.exportObserver->x, 500.0f);
-    EXPECT_FLOAT_EQ(backend.exportObserver->y, 120.0f);
-    EXPECT_FLOAT_EQ(backend.exportObserver->z, -300.0f);
-
-    // Continuous export tick: preview remains suppressed.
+    fake::clearTrace(ctx);
+    int const before = entitySamplerCalls;
+    settleSeek(engine);
+    EXPECT_EQ(entitySamplerCalls, before);
     ASSERT_TRUE(engine.finishExportTimelineInitialization());
-    engine.tickFrame(0.05f);
-    EXPECT_EQ(backend.observerPoseCalls, 0);
-    EXPECT_FALSE(backend.observer.has_value());
-    EXPECT_EQ(entitySamplerCalls, samplerCallsBeforeExport);
-    EXPECT_FLOAT_EQ(backend.exportObserver->x, 500.0f);
-
+    driveTick(engine);
+    EXPECT_EQ(entitySamplerCalls, before);
+    EXPECT_EQ(calls(ctx, "setCameraOverride"), 0);
+    auto const pose = fake::activeCameraOverride(ctx);
+    ASSERT_TRUE(pose);
+    EXPECT_FLOAT_EQ(pose->position.x, 500.0f);
+    EXPECT_FLOAT_EQ(pose->position.y, 120.0f);
+    EXPECT_FLOAT_EQ(pose->position.z, -300.0f);
     engine.endExportTimeline();
     EXPECT_EQ(engine.exportPhase(), ReplayExportTimelinePhase::Inactive);
     keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Preview, timeline);
@@ -5190,51 +4605,22 @@ TEST(ReplayEngineTest, TickFrameSkipsPreviewCameraAndSamplingDuringActiveExport)
     engine.requestStop();
 }
 
-// A3-P2-26: Staged reload failure propagation preserves active session or rejects async reload.
 TEST(ReplayEngineTest, StagedReloadPropagatesPackAndScheduleFailures) {
-    FakePlatformHost host;
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    FakeZipArchive         zip;
-    ScopedFakeZipArchive   scopedZip(zip);
-
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.start(5, 1);
+    session.inPlaceReload();
+    fake::failNextReplayCall(ctx, "unmountResourcePacks");
+    EXPECT_FALSE(engine.requestReloadCurrentReplay(2));
+    EXPECT_TRUE(engine.isActive());
+    EXPECT_EQ(engine.getTotalTicks(), 5);
     std::string err;
-    ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/staged_reload_failure.playback", 5, 1, false, &err)) << err;
-
-    // (a) Sync reload: pack reload failure returns false and leaves the active session/totalTicks intact.
-    R2EngineHooksReplayBackend syncBackend;
-    syncBackend.caps.supportsAsyncWorldReload = false;
-    syncBackend.caps.supportsResourcePacks    = true;
-    syncBackend.world                         = ports::ReplayWorldState{.active = true, .joined = true, .ready = true};
-
-    ReplayEngine syncEngine(syncBackend);
-    ASSERT_TRUE(syncEngine.start("memory/staged_reload_failure.playback"));
-    ASSERT_TRUE(syncEngine.isActive());
-    ASSERT_EQ(syncEngine.getTotalTicks(), 5);
-
-    syncBackend.failNextPackReload = true;
-    EXPECT_FALSE(syncEngine.requestReloadCurrentReplay(2));
-    EXPECT_TRUE(syncEngine.isActive());
-    EXPECT_EQ(syncEngine.getTotalTicks(), 5);
-    syncEngine.requestStop();
-
-    // (b) Async reload: schedulePendingReload failure returns false.
-    R2EngineHooksReplayBackend asyncBackend;
-    asyncBackend.caps.supportsAsyncWorldReload = true;
-    asyncBackend.world                         = ports::ReplayWorldState{.active = true, .joined = true, .ready = true};
-
-    ReplayEngine asyncEngine(asyncBackend);
-    ASSERT_TRUE(asyncEngine.start("memory/staged_reload_failure.playback"));
-    ASSERT_TRUE(asyncEngine.isActive());
-
-    asyncBackend.failNextScheduleReload = true;
-    EXPECT_FALSE(asyncEngine.requestReloadCurrentReplay(2));
-    EXPECT_FALSE(asyncEngine.hasPendingReload());
-    asyncEngine.requestStop();
+    EXPECT_FALSE(engine.driver().schedulePendingReload({}, 2, &err));
+    EXPECT_FALSE(err.empty());
+    EXPECT_FALSE(engine.hasPendingReload());
 }
 
-// A3-P1-14: Concurrent snapshot/state reads remain consistent while another thread ticks and seeks.
 TEST(ReplayEngineTest, SnapshotQueriesRemainConsistentUnderConcurrentReads) {
     FakePlatformHost host;
     host.gameVersion     = "1.26.60";
@@ -5247,13 +4633,10 @@ TEST(ReplayEngineTest, SnapshotQueriesRemainConsistentUnderConcurrentReads) {
     auto const  path = "memory/concurrent_snapshot_reads.playback";
     ASSERT_TRUE(writeMultiChunkR2Archive(zip, path, 6, 3, false, &err, false, true)) << err;
 
-    R2EngineHooksReplayBackend backend;
-    backend.caps.usesClientTickLoop = false;
-    backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = true, .networkReady = true};
-
-    ReplayEngine engine(backend);
+    ReplayTestContext gameTest;
+    ReplayEngine      engine(gameTest.ctx);
     ASSERT_TRUE(engine.start(path));
-    engine.tickFrame(0.05f);
+    makeReadyReplayWorld(engine);
     auto const playerCount = engine.replayPlayers().size();
     auto const entityCount = engine.replayEntities().size();
     ASSERT_GE(playerCount, 1u);
@@ -5264,7 +4647,9 @@ TEST(ReplayEngineTest, SnapshotQueriesRemainConsistentUnderConcurrentReads) {
     std::atomic<bool> writerDone{false};
     std::thread       writer([&]() {
         for (int i = 0; i < 200; ++i) {
-            engine.tickFrame(0.05f);
+            if (engine.isDimensionTransitionPending()) completeDimension(engine.driver());
+            driveTick(engine);
+            driveUpdate(engine);
             if (i % 25 == 0) {
                 engine.requestSeek((i * 3) % 18);
             }
@@ -5315,437 +4700,432 @@ TEST(ReplayEngineTest, SnapshotQueriesRemainConsistentUnderConcurrentReads) {
     EXPECT_TRUE(engine.isActive());
     engine.requestStop();
 }
-
-// A3-P1-07: Failed initial snapshot prime notifies failure, leaves mSnapshotPrimed false, and does not advance.
 TEST(ReplayEngineTest, FailedInitialSnapshotPrimeNotifiesAndRetriesWithoutAdvancing) {
-    FrameReplayTestSession session;
-    session.backend.world.ready          = false;
-    session.backend.failingSnapshotChunk = 0;
-    session.start(4, 1);
-    ASSERT_TRUE(session.engine.setPaused(false));
-
-    session.backend.world.ready = true;
-    session.engine.tickFrame(0.10f);
-    EXPECT_EQ(session.backend.failures.size(), 1u);
-    EXPECT_EQ(session.backend.endSnapshotCount, 0);
-    EXPECT_EQ(session.backend.observerPoseCalls, 0);
-    EXPECT_TRUE(session.backend.tickAdvancedCalls.empty());
-    EXPECT_EQ(session.engine.getCurrentTick(), 0);
-    EXPECT_EQ(session.engine.getAppliedReplayTick(), 0);
-
-    // Retry once snapshot preparation recovers: initial snapshot primes and playback advances from tick 0.
-    session.backend.failingSnapshotChunk = -1;
-    session.engine.tickFrame(0.05f);
-    EXPECT_EQ(session.backend.failures.size(), 1u);
-    EXPECT_EQ(session.backend.endSnapshotCount, 1);
-    EXPECT_EQ(session.backend.observerPoseCalls, 1);
-    EXPECT_EQ(session.engine.getCurrentTick(), 1);
-    EXPECT_EQ(session.engine.getAppliedReplayTick(), 1);
-    session.engine.requestStop();
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.launch(8, 1);
+    makeReadyReplayWorld(engine.driver());
+    auto world        = game::client::sessionState(ctx);
+    world.dimensionId = world.guard.dimensionId = 1;
+    fake::setSessionState(ctx, world);
+    fake::failNextReplayCall(ctx, "changeDimension");
+    driveTick(engine);
+    EXPECT_FALSE(engine.isActive());
+    EXPECT_EQ(engine.getAppliedReplayTick(), 0);
+    EXPECT_TRUE(fake::traceNativeChunks(ctx).empty());
+    EXPECT_FALSE(fake::logMessages(ctx).empty());
+    engine.driver().resetWorldLifecycle();
+    world.inWorld     = false;
+    world.leaveDone   = true;
+    world.dimensionId = world.guard.dimensionId = 0;
+    fake::setSessionState(ctx, world);
+    ASSERT_TRUE(engine.start(session.path));
+    makeReadyReplayWorld(engine);
+    EXPECT_TRUE(engine.isActive());
+    EXPECT_EQ(engine.getAppliedReplayTick(), 0);
+    EXPECT_EQ(fake::traceNativeChunks(ctx).size(), 1u);
 }
 
-// A3-P1-07: Failed seek and failed frame step notify failure and keep the last committed tick.
-TEST(ReplayEngineTest, FailedSeekAndFailedStepKeepLastCommittedTickAndNotifyFailure) {
-    {
-        FrameReplayTestSession session;
-        session.start(4, 2);
-        ASSERT_TRUE(session.engine.setPaused(false));
-        session.engine.tickFrame(0.10f);
-        ASSERT_EQ(session.engine.getCurrentTick(), 2);
-        ASSERT_EQ(session.engine.getAppliedReplayTick(), 2);
-
-        session.backend.failingSnapshotChunk = 1;
-        session.engine.requestSeek(6);
-        session.engine.tickFrame(0.05f);
-        EXPECT_EQ(session.backend.failures.size(), 1u);
-        EXPECT_FALSE(session.engine.isSeekPending());
-        EXPECT_EQ(session.engine.getCurrentTick(), 2);
-        EXPECT_EQ(session.engine.getAppliedReplayTick(), 2);
-        session.engine.requestStop();
-    }
-
-    {
-        FakePlatformHost host;
-        host.gameVersion     = "1.26.60";
-        host.protocolVersion = 944;
-        ScopedFakePlatformHost scopedHost(host);
-        FakeZipArchive         zip;
-        ScopedFakeZipArchive   scopedZip(zip);
-
-        std::string err;
-        ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/fail_step.playback", 3, 2, false, &err, true)) << err;
-
-        R2EngineHooksReplayBackend backend;
-        backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = true};
-        ReplayEngine engine(backend);
-        ASSERT_TRUE(engine.start("memory/fail_step.playback"));
+TEST(ReplayEngineTest, FailedSeekAndFailedStepStopBeforeDeliveringNextTick) {
+    for (bool seek : {false, true}) {
+        ReplaySession session;
+        session.start(2, 2, true);
+        auto& engine = session.engine;
+        auto& ctx    = session.env.ctx;
         ASSERT_TRUE(engine.setPaused(false));
-        engine.tickFrame(0.10f);
-        ASSERT_EQ(engine.getCurrentTick(), 2);
+        driveTicks(engine, 2);
         ASSERT_EQ(engine.getAppliedReplayTick(), 2);
-
-        // Tick 3 commits cleanly; the next frame gates chunk 1's forced snapshot before tick 4.
-        backend.failingSnapshotChunk = 1;
-        engine.tickFrame(0.10f);
-        ASSERT_TRUE(engine.hasPendingChunkBoundary());
-        ASSERT_TRUE(backend.failures.empty());
-        engine.tickFrame(0.05f);
-        EXPECT_EQ(backend.failures.size(), 1u);
-        EXPECT_EQ(engine.getCurrentTick(), 3);
-        EXPECT_EQ(engine.getAppliedReplayTick(), 3);
-        engine.requestStop();
+        fake::failNextReplayCall(ctx, "changeDimension");
+        if (seek) engine.requestSeek(3);
+        driveTick(engine);
+        EXPECT_FALSE(engine.isActive());
+        EXPECT_FALSE(engine.isSeekPending());
+        EXPECT_FALSE(fake::logMessages(ctx).empty());
+        EXPECT_EQ(packets(ctx, PacketIds::UpdateBlock).size(), 2u);
     }
 }
 
-// A3-P1-08: Multi-tick frame advance commits only dispatched ticks when mid-tick interrupt triggers.
-TEST(ReplayEngineTest, FrameMidTickInterruptAdvancesPlayheadOnlyByCommittedTicks) {
+TEST(ReplayEngineTest, ClientTickMidTickInterruptAdvancesPlayheadOnlyByCommittedTicks) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    startInterruptedReplay(session, 2);
+    ASSERT_TRUE(engine.setPaused(false));
+    driveTicks(engine, 2);
+    ASSERT_TRUE(engine.isDimensionTransitionPending());
+    EXPECT_EQ(engine.getAppliedReplayTick(), 1);
+    EXPECT_EQ(engine.getCurrentTick(), 1);
+    EXPECT_EQ(calls(ctx, "changeDimension"), 1);
+    completeDimension(engine.driver());
+    driveTick(engine);
+    driveUpdate(engine);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 2);
+    EXPECT_EQ(engine.getCurrentTick(), 2);
+    EXPECT_EQ(packets(ctx, PacketIds::UpdateBlock), (std::vector<std::string>{"1", "2"}));
+}
+
+TEST(ReplayEngineTest, SeekAndAdvanceToTotalTicksWorkCleanly) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.start(8, 1);
+    engine.requestSeek(8);
+    settleSeek(engine);
+    EXPECT_EQ(engine.getCurrentTick(), 8);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 8);
+    EXPECT_TRUE(engine.isPaused());
+    engine.requestSeek(7);
+    settleSeek(engine);
+    ASSERT_TRUE(engine.setPaused(false));
+    driveTicks(engine, 2);
+    EXPECT_EQ(engine.getCurrentTick(), 8);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 8);
+    EXPECT_TRUE(engine.isPaused());
+    EXPECT_FALSE(engine.isSeekPending());
+    EXPECT_GE(calls(ctx, "flushNativeLandingChunks"), 1);
+}
+
+TEST(ReplayEngineTest, OrdinarySeekLandsPausedWhileFreezeJumpResumesPlayback) {
+    ReplaySession session;
+    auto&         engine = session.engine;
+    auto&         ctx    = session.env.ctx;
+    session.start(8, 1);
+    ASSERT_TRUE(engine.setPaused(false));
+    driveTick(engine);
+    for (int target : {6, 2}) {
+        ASSERT_TRUE(engine.setPaused(false));
+        auto const count = engine.seekFinishCount();
+        engine.requestSeek(target);
+        settleSeek(engine);
+        EXPECT_EQ(engine.seekFinishCount(), count + 1);
+        EXPECT_TRUE(engine.isPaused());
+        EXPECT_EQ(engine.getCurrentTick(), target);
+        EXPECT_EQ(engine.getAppliedReplayTick(), target);
+        EXPECT_TRUE(fake::replayState(ctx).levelSimPaused);
+    }
+    engine.setPreviewFreezeTrack(freezeFromTickTwoUntilFive());
+    ASSERT_TRUE(engine.setPaused(false));
+    auto const count = engine.seekFinishCount();
+    driveTicks(engine, 3);
+    settleSeek(engine);
+    EXPECT_EQ(engine.seekFinishCount(), count + 1);
+    EXPECT_FALSE(engine.isPaused());
+    EXPECT_EQ(engine.getAppliedReplayTick(), 5);
+    EXPECT_EQ(engine.getCurrentTick(), 5);
+}
+
+TEST(ReplayEngineTest, ClientTickAutoPauseAtEndNotifiesDriverOnce) {
+    for (bool freeze : {false, true}) {
+        ReplaySession session;
+        session.start(8, 1);
+        auto& engine = session.engine;
+        auto& ctx    = session.env.ctx;
+        if (freeze) engine.setPreviewFreezeTrack(freezeFromTickTwoUntilFive());
+        ASSERT_TRUE(engine.setPaused(false));
+        for (int i = 0; i < 20 && engine.getCurrentTick() < 7; ++i) {
+            driveTick(engine);
+            driveUpdate(engine);
+        }
+        ASSERT_EQ(engine.getCurrentTick(), 7);
+        ASSERT_FALSE(engine.isPaused());
+        fake::clearTrace(ctx);
+        driveTicks(engine, 3);
+        EXPECT_TRUE(engine.isPaused());
+        EXPECT_EQ(engine.getCurrentTick(), 8);
+        EXPECT_EQ(engine.getAppliedReplayTick(), 8);
+        EXPECT_EQ(calls(ctx, "setLevelSimPaused"), 1);
+    }
+}
+
+TEST(ReplayEngineTest, MissingClientTickBlocksArchiveAndLiveStartWithDiagnostic) {
+    ReplaySession session;
+    auto&         ctx    = session.env.ctx;
+    auto&         engine = session.engine;
+    std::string   error;
+    ASSERT_TRUE(writeMultiChunkR2Archive(session.zip, session.path, 8, 1, false, &error)) << error;
+    auto caps                 = game::client::capabilitySnapshot(ctx);
+    caps.clientTick.available = false;
+    caps.clientTick.reason    = "ClientInstance::onTick missing";
+    fake::setCapabilities(ctx, caps);
+    auto const diagnostics = [&] {
+        return std::ranges::count_if(fake::logMessages(ctx), [&](std::string const& message) {
+            return message.find("clientTick") != std::string::npos
+                && message.find(caps.clientTick.reason) != std::string::npos;
+        });
+    };
+    auto const before = diagnostics();
+    EXPECT_FALSE(engine.start(session.path));
+    EXPECT_FALSE(engine.isActive());
+    EXPECT_FALSE(fake::replayState(ctx).launchRequest);
+    auto const afterArchive = diagnostics();
+    EXPECT_GT(afterArchive, before);
+    engine.enterLiveSession();
+    EXPECT_FALSE(engine.isActive());
+    EXPECT_EQ(calls(ctx, "launchReplayWorld"), 0);
+    EXPECT_GT(diagnostics(), afterArchive);
+}
+
+TEST(ReplayEngineTest, PendingSeekStaysUnconsumedAcrossUpdatesUntilClientTick) {
+    ReplaySession session;
+    session.start(20, 1);
+    auto&      engine  = session.engine;
+    auto const applied = engine.getAppliedReplayTick();
+    engine.requestSeek(7);
+    for (int i = 0; i < 20; ++i) {
+        driveUpdate(engine);
+        ASSERT_TRUE(engine.isSeekPending());
+        EXPECT_EQ(engine.getAppliedReplayTick(), applied);
+        EXPECT_EQ(engine.seekFinishCount(), 0u);
+    }
+    driveTick(engine);
+    settleSeek(engine);
+    EXPECT_EQ(engine.getCurrentTick(), 7);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 7);
+    EXPECT_EQ(engine.seekFinishCount(), 1u);
+    EXPECT_TRUE(engine.isPaused());
+    EXPECT_FALSE(engine.isSeekDrainPending());
+}
+
+TEST(ReplayEngineTest, ConcurrentSeekRequestsSettleAfterControlPlaneDrain) {
+    ReplaySession session;
+    session.start(40, 1);
+    auto& engine = session.engine;
+    engine.requestSeek(4);
+    for (int i = 0; i < 16 && engine.isSeekPending(); ++i) driveTick(engine);
+    ASSERT_EQ(engine.seekFinishCount(), 1u);
+    ASSERT_TRUE(engine.isSeekDrainPending());
+    fake::setChunkDrainStatus(session.env.ctx, Drain::StreamingContinue);
+    // Race only the thread-safe drain query with publication; hand off before mutating the driver.
+    std::barrier<> handoff(2);
+    std::thread    requester([&] {
+        for (int target = 5; target <= 24; ++target) {
+            handoff.arrive_and_wait();
+            engine.requestSeek(target);
+            handoff.arrive_and_wait();
+        }
+    });
+    for (int i = 0; i < 20; ++i) {
+        handoff.arrive_and_wait();
+        EXPECT_TRUE(engine.isSeekDrainPending());
+        handoff.arrive_and_wait();
+        driveUpdate(engine);
+        EXPECT_TRUE(engine.isSeekPending());
+        EXPECT_EQ(engine.getAppliedReplayTick(), 4);
+    }
+    requester.join();
+    ASSERT_TRUE(engine.isSeekPending());
+    EXPECT_EQ(engine.getAppliedReplayTick(), 4);
+    fake::setChunkDrainStatus(session.env.ctx, Drain::Completed);
+    driveUpdate(engine);
+    settleSeek(engine);
+    EXPECT_EQ(engine.getCurrentTick(), 24);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 24);
+    EXPECT_EQ(engine.seekFinishCount(), 2u);
+    ASSERT_TRUE(engine.setPaused(false));
+    driveTick(engine);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 25);
+}
+
+TEST(ReplayEngineTest, DeterministicTickTracesAgreeAcrossProviderProfiles) {
     FakePlatformHost host;
     host.gameVersion     = "1.26.60";
     host.protocolVersion = 944;
     ScopedFakePlatformHost scopedHost(host);
     FakeZipArchive         zip;
     ScopedFakeZipArchive   scopedZip(zip);
+    auto const             path = "memory/provider_profiles.playback";
+    std::string            error;
+    ASSERT_TRUE(writeMultiChunkR2Archive(zip, path, 8, 2, false, &error, true, true, true)) << error;
 
-    std::string err;
-    {
-        PlaybackArchiveWriter writer;
-        writer.begin(
-            PlaybackArchiveWriteOptions{
-                .displayName     = "FrameMidTickInterrupt",
-                .gameVersion     = "1.26.60",
-                .protocolVersion = 944,
-                .ticksPerChunk   = 20,
-            },
-            PlaybackSnapshotContext{}
-        );
-        for (int t = 0; t < 4; ++t) {
-            writer.recordPacket(PacketIds::SetTime, "p1");
-            writer.recordPacket(PacketIds::SetTime, "p2");
-            writer.recordTick();
+    using TickTrace = std::vector<std::tuple<std::size_t, int, int, bool, uint64_t, std::size_t, std::size_t>>;
+    auto const run  = [&](bool native, TickTrace& trace) {
+        ReplayTestContext env;
+        auto&             ctx = env.ctx;
+        if (native) {
+            game::CameraPose const pose{
+                 {12.0f, 65.0f, -4.0f},
+                90.0f,
+                0.0f,
+                0.0f,
+                70.0f,
+                true
+            };
+            fake::setClientCameraCapture(ctx, pose);
+        } else {
+            useStreamedChunks(ctx);
         }
-        ASSERT_TRUE(writer.finishAndSave(zip, "memory/frame_mid_tick_interrupt.playback", &err)) << err;
-    }
-
-    R2EngineHooksReplayBackend backend;
-    backend.caps.usesClientTickLoop = false;
-    backend.world                   = ports::ReplayWorldState{.active = true, .joined = true, .ready = true};
-    ReplayEngine engine(backend);
-    ASSERT_TRUE(engine.start("memory/frame_mid_tick_interrupt.playback"));
-    ASSERT_TRUE(engine.setPaused(false));
-
-    // Tick 1 consumes packets 1-2; tick 2 interrupts on packet 3 out of a 3-tick frame plan.
-    backend.interruptAfterGamePacketCount = 3;
-    engine.tickFrame(0.15f);
-    EXPECT_EQ(backend.gamePackets.size(), 3u);
-    EXPECT_EQ(engine.getCurrentTick(), 1);
-    EXPECT_EQ(engine.getAppliedReplayTick(), 1);
-    EXPECT_FALSE(engine.isPaused());
-
-    backend.interruptAfterGamePacketCount = 0;
-    engine.tickFrame(0.05f);
-    EXPECT_EQ(backend.gamePackets.size(), 4u);
-    EXPECT_EQ(engine.getCurrentTick(), 2);
-    EXPECT_EQ(engine.getAppliedReplayTick(), 2);
-    engine.requestStop();
-}
-
-// A3-P1-11: Seeking and advancing to totalTicks works cleanly on ReplayEngine in both loops.
-TEST(ReplayEngineTest, SeekAndAdvanceToTotalTicksWorkCleanly) {
-    {
-        FrameReplayTestSession session;
-        session.start(4, 1);
-        auto& engine = session.engine;
-
-        engine.requestSeek(4);
-        engine.tickFrame(0.0f);
-        EXPECT_FALSE(engine.isSeekPending());
-        EXPECT_TRUE(engine.isPaused());
-        EXPECT_EQ(engine.getCurrentTick(), 4);
-        EXPECT_EQ(engine.getAppliedReplayTick(), 4);
-
-        engine.requestSeek(99);
-        engine.tickFrame(0.0f);
-        EXPECT_EQ(engine.getCurrentTick(), 4);
-        EXPECT_EQ(engine.getAppliedReplayTick(), 4);
-
-        engine.requestSeek(0);
-        engine.tickFrame(0.0f);
-        ASSERT_EQ(engine.getCurrentTick(), 0);
-        ASSERT_TRUE(engine.setPaused(false));
-        engine.tickFrame(0.20f);
-        EXPECT_TRUE(engine.isPaused());
-        EXPECT_EQ(engine.getCurrentTick(), 4);
-        EXPECT_EQ(engine.getAppliedReplayTick(), 4);
-        EXPECT_TRUE(session.backend.failures.empty());
-        engine.requestStop();
-    }
-
-    {
-        FakePlatformHost host;
-        host.gameVersion     = "1.26.60";
-        host.protocolVersion = 944;
-        ScopedFakePlatformHost scopedHost(host);
-        FakeZipArchive         zip;
-        ScopedFakeZipArchive   scopedZip(zip);
-
-        std::string err;
-        ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/client_tick_total.playback", 4, 1, false, &err)) << err;
-
-        R2EngineHooksReplayBackend backend;
-        backend.caps.usesClientTickLoop = true;
-        backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = true, .networkReady = true};
-        ReplayEngine engine(backend);
-        ASSERT_TRUE(engine.start("memory/client_tick_total.playback"));
-
-        engine.requestSeek(4);
-        engine.tickClientTick();
-        EXPECT_EQ(engine.activeSeekTarget(), -1);
-        EXPECT_EQ(engine.getCurrentTick(), 4);
-        EXPECT_EQ(engine.getAppliedReplayTick(), 4);
-
-        engine.requestSeek(99);
-        engine.tickClientTick();
-        EXPECT_EQ(engine.getCurrentTick(), 4);
-        EXPECT_EQ(engine.getAppliedReplayTick(), 4);
-
-        engine.requestSeek(0);
-        engine.tickClientTick();
-        ASSERT_EQ(engine.getCurrentTick(), 0);
-        ASSERT_TRUE(engine.setPaused(false));
-        for (int i = 0; i < 5; ++i) {
-            engine.tickClientTick();
+        ReplayEngine engine(ctx);
+        ASSERT_TRUE(engine.start(path));
+        makeReadyReplayWorld(engine.driver());
+        auto const tick = [&] {
+            for (int frame = 0; frame < (native ? 1 : 6); ++frame) driveUpdate(engine);
+            driveTick(engine);
+            trace.emplace_back(
+                trace.size(),
+                engine.getCurrentTick(),
+                engine.getAppliedReplayTick(),
+                engine.isPaused(),
+                engine.seekFinishCount(),
+                engine.replayPlayers().size(),
+                engine.replayEntities().size()
+            );
+        };
+        tick();
+        ASSERT_TRUE(engine.isReplayWorldReady());
+        ASSERT_EQ(engine.driver().captureClientCamera().has_value(), native);
+        auto const request = makeSubChunkRequestPacket(
+            0,
+            0,
+            4,
+            0,
+            {
+                SubChunkRequestOffset{0, 0, 0}
         }
-        EXPECT_TRUE(engine.isPaused());
-        EXPECT_EQ(engine.getCurrentTick(), 4);
-        EXPECT_EQ(engine.getAppliedReplayTick(), 4);
-        EXPECT_TRUE(backend.failures.empty());
-        engine.requestStop();
-    }
-}
-
-// A3-P2-15: Ordinary requestSeek (including no-op while playing) lands paused; freeze jump resumes.
-TEST(ReplayEngineTest, OrdinarySeekLandsPausedWhileFreezeJumpResumesPlayback) {
-    {
-        FrameReplayTestSession session;
-        session.start(8, 1);
-        auto& engine  = session.engine;
-        auto& backend = session.backend;
-
-        ASSERT_TRUE(engine.setPaused(false));
-        engine.tickFrame(0.10f);
-        ASSERT_EQ(engine.getCurrentTick(), 2);
-        ASSERT_FALSE(engine.isPaused());
-
-        backend.pausedChanges.clear();
-        backend.seekFinishedCalls.clear();
-        engine.requestSeek(2);
-        engine.tickFrame(0.0f);
-        EXPECT_TRUE(engine.isPaused());
-        EXPECT_EQ(backend.pausedChanges, std::vector<bool>{true});
-        EXPECT_EQ(
-            backend.seekFinishedCalls,
-            (std::vector<std::pair<int, bool>>{
-                {2, false}
-        })
         );
-
+        fake::pushSubChunkRequest(ctx, request);
         ASSERT_TRUE(engine.setPaused(false));
-        backend.pausedChanges.clear();
-        backend.seekFinishedCalls.clear();
-        engine.requestSeek(4);
-        engine.tickFrame(0.0f);
-        EXPECT_TRUE(engine.isPaused());
-        EXPECT_EQ(engine.getCurrentTick(), 4);
-        EXPECT_EQ(engine.getAppliedReplayTick(), 4);
-        EXPECT_EQ(backend.pausedChanges, std::vector<bool>{true});
-        EXPECT_EQ(
-            backend.seekFinishedCalls,
-            (std::vector<std::pair<int, bool>>{
-                {4, false}
-        })
-        );
-
-        engine.requestSeek(0);
-        engine.tickFrame(0.0f);
-        engine.setPreviewFreezeTrack(freezeFromTickTwoUntilFive());
-        ASSERT_TRUE(engine.setPaused(false));
-        engine.tickFrame(0.10f);
-        engine.tickFrame(0.10f);
-        ASSERT_EQ(engine.getCurrentTick(), 4);
+        tick();
+        tick();
         ASSERT_EQ(engine.getAppliedReplayTick(), 2);
-
-        backend.pausedChanges.clear();
-        backend.seekFinishedCalls.clear();
-        engine.tickFrame(0.05f);
-        EXPECT_FALSE(engine.isPaused());
-        EXPECT_EQ(engine.getCurrentTick(), 5);
-        EXPECT_EQ(engine.getAppliedReplayTick(), 5);
-        EXPECT_EQ(backend.pausedChanges, (std::vector<bool>{true, false}));
-        EXPECT_EQ(
-            backend.seekFinishedCalls,
-            (std::vector<std::pair<int, bool>>{
-                {5, true}
-        })
-        );
-        engine.requestStop();
-    }
-
-    {
-        FakePlatformHost host;
-        host.gameVersion     = "1.26.60";
-        host.protocolVersion = 944;
-        ScopedFakePlatformHost scopedHost(host);
-        FakeZipArchive         zip;
-        ScopedFakeZipArchive   scopedZip(zip);
-
-        std::string err;
-        ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/seek_pause_client_tick.playback", 8, 1, false, &err)) << err;
-
-        R2EngineHooksReplayBackend backend;
-        backend.caps.usesClientTickLoop = true;
-        backend.caps.supportsSeekFreeze = true;
-        backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = true, .networkReady = true};
-
-        ReplayEngine engine(backend);
-        ASSERT_TRUE(engine.start("memory/seek_pause_client_tick.playback"));
-        ASSERT_TRUE(engine.setPaused(false));
-        engine.tickClientTick();
-        engine.tickClientTick();
-        ASSERT_EQ(engine.getCurrentTick(), 2);
-        ASSERT_FALSE(engine.isPaused());
-
-        backend.pausedChanges.clear();
-        backend.seekFinishedCalls.clear();
-        engine.requestSeek(2);
-        engine.tickClientTick();
-        EXPECT_TRUE(engine.isPaused());
-        EXPECT_EQ(backend.pausedChanges, std::vector<bool>{true});
-        EXPECT_EQ(
-            backend.seekFinishedCalls,
-            (std::vector<std::pair<int, bool>>{
-                {2, false}
-        })
-        );
-
-        ASSERT_TRUE(engine.setPaused(false));
-        backend.pausedChanges.clear();
-        backend.seekFinishedCalls.clear();
-        engine.requestSeek(4);
-        engine.tickClientTick();
-        EXPECT_TRUE(engine.isPaused());
-        EXPECT_EQ(engine.getCurrentTick(), 4);
-        EXPECT_EQ(backend.pausedChanges, std::vector<bool>{true});
-        EXPECT_EQ(
-            backend.seekFinishedCalls,
-            (std::vector<std::pair<int, bool>>{
-                {4, false}
-        })
-        );
-
-        engine.setPreviewFreezeTrack(freezeFromTickTwoUntilFive());
-        engine.requestSeek(2);
-        engine.tickClientTick();
-        ASSERT_TRUE(engine.setPaused(false));
-        engine.tickClientTick();
-        engine.tickClientTick();
-        ASSERT_EQ(engine.getCurrentTick(), 4);
-        ASSERT_EQ(engine.getAppliedReplayTick(), 2);
-
-        backend.pausedChanges.clear();
-        backend.seekFinishedCalls.clear();
-        engine.tickClientTick();
-        engine.tickClientTick();
-        EXPECT_FALSE(engine.isPaused());
-        EXPECT_EQ(engine.getCurrentTick(), 5);
-        EXPECT_EQ(engine.getAppliedReplayTick(), 5);
-        EXPECT_EQ(backend.pausedChanges, (std::vector<bool>{true, false}));
-        EXPECT_EQ(
-            backend.seekFinishedCalls,
-            (std::vector<std::pair<int, bool>>{
-                {5, true}
-        })
-        );
-        engine.requestStop();
-    }
-}
-
-// A3-P2-16: Client-tick auto-pause at reachedEnd and freeze-track hitEnd notifies onPausedChanged(true) once.
-TEST(ReplayEngineTest, ClientTickAutoPauseAtEndNotifiesBackendOnce) {
-    {
-        FakePlatformHost host;
-        host.gameVersion     = "1.26.60";
-        host.protocolVersion = 944;
-        ScopedFakePlatformHost scopedHost(host);
-        FakeZipArchive         zip;
-        ScopedFakeZipArchive   scopedZip(zip);
-
-        std::string err;
-        ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/client_tick_reached_end.playback", 2, 1, false, &err)) << err;
-
-        R2EngineHooksReplayBackend backend;
-        backend.caps.usesClientTickLoop = true;
-        backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = true, .networkReady = true};
-
-        ReplayEngine engine(backend);
-        ASSERT_TRUE(engine.start("memory/client_tick_reached_end.playback"));
-        ASSERT_TRUE(engine.setPaused(false));
-        backend.pausedChanges.clear();
-
-        engine.tickClientTick();
-        engine.tickClientTick();
-        EXPECT_FALSE(engine.isPaused());
-        EXPECT_TRUE(backend.pausedChanges.empty());
-
-        engine.tickClientTick();
-        engine.tickClientTick();
-        EXPECT_TRUE(engine.isPaused());
+        EXPECT_FALSE(engine.replayPlayers().empty());
+        EXPECT_FALSE(engine.replayEntities().empty());
+        EXPECT_EQ(nativePackets(ctx).empty(), !native);
+        EXPECT_EQ(packets(ctx, PacketIds::SubChunkPacket).empty(), native);
+        ASSERT_TRUE(engine.setPaused(true));
+        tick();
         EXPECT_EQ(engine.getCurrentTick(), 2);
-        EXPECT_EQ(engine.getAppliedReplayTick(), 2);
-        EXPECT_EQ(backend.pausedChanges, std::vector<bool>{true});
-        engine.requestStop();
-    }
-
-    {
-        FakePlatformHost host;
-        host.gameVersion     = "1.26.60";
-        host.protocolVersion = 944;
-        ScopedFakePlatformHost scopedHost(host);
-        FakeZipArchive         zip;
-        ScopedFakeZipArchive   scopedZip(zip);
-
-        std::string err;
-        ASSERT_TRUE(writeMultiChunkR2Archive(zip, "memory/client_tick_freeze_end.playback", 4, 1, false, &err)) << err;
-
-        R2EngineHooksReplayBackend backend;
-        backend.caps.usesClientTickLoop = true;
-        backend.caps.supportsSeekFreeze = true;
-        backend.world = ports::ReplayWorldState{.active = true, .joined = true, .ready = true, .networkReady = true};
-
-        ReplayEngine engine(backend);
-        ASSERT_TRUE(engine.start("memory/client_tick_freeze_end.playback"));
-        state::editing::model::FreezeTrack freeze;
-        freeze.present       = true;
-        freeze.enabled       = true;
-        freeze.keysByTick[2] = {.frozen = true, .frozenDelay = 0};
-        engine.setPreviewFreezeTrack(freeze);
         ASSERT_TRUE(engine.setPaused(false));
-        backend.pausedChanges.clear();
-
-        for (int i = 0; i < 4; ++i) {
-            engine.tickClientTick();
+        tick();
+        EXPECT_EQ(engine.getCurrentTick(), 3);
+        for (int target : {6, 1, 10}) {
+            engine.requestSeek(target);
+            tick();
+            if (target == 10) {
+                ASSERT_TRUE(engine.isDimensionTransitionPending());
+                completeDimension(engine.driver());
+            }
+            for (int i = 0; i < 4; ++i) tick();
+            ASSERT_FALSE(engine.isSeekPending());
+            ASSERT_FALSE(engine.isSeekDrainPending());
+            EXPECT_TRUE(engine.isPaused());
+            EXPECT_EQ(engine.getCurrentTick(), target);
+            EXPECT_EQ(engine.getAppliedReplayTick(), target);
         }
-        EXPECT_FALSE(engine.isPaused());
-        EXPECT_EQ(engine.getCurrentTick(), 4);
-        EXPECT_EQ(engine.getAppliedReplayTick(), 2);
-        EXPECT_TRUE(backend.pausedChanges.empty());
+        ASSERT_EQ(engine.seekFinishCount(), 3u);
+        ASSERT_EQ(game::client::sessionState(ctx).dimensionId, 1);
+        ASSERT_TRUE(engine.setPaused(false));
+        tick();
+        tick();
+        EXPECT_EQ(engine.getAppliedReplayTick(), 12);
+    };
+    TickTrace nativeTrace;
+    TickTrace wireTrace;
+    run(true, nativeTrace);
+    run(false, wireTrace);
+    ASSERT_EQ(nativeTrace.size(), 22u);
+    EXPECT_EQ(nativeTrace, wireTrace);
+}
 
-        engine.tickClientTick();
-        engine.tickClientTick();
-        EXPECT_TRUE(engine.isPaused());
-        EXPECT_EQ(engine.getCurrentTick(), 4);
-        EXPECT_EQ(engine.getAppliedReplayTick(), 2);
-        EXPECT_EQ(backend.pausedChanges, std::vector<bool>{true});
-        engine.requestStop();
+TEST(ReplayEngineTest, ClientUpdateNeverAdvancesReplayTick) {
+    ReplaySession session;
+    session.start(200, 1);
+    auto& engine = session.engine;
+    ASSERT_TRUE(engine.setPaused(false));
+    driveTick(engine);
+    ASSERT_EQ(engine.getCurrentTick(), 1);
+    for (int i = 0; i < 100; ++i) {
+        driveUpdate(engine);
+        EXPECT_EQ(engine.getCurrentTick(), 1);
+        EXPECT_EQ(engine.getAppliedReplayTick(), 1);
+    }
+    EXPECT_EQ(packets(session.env.ctx, PacketIds::UpdateBlock).size(), 1u);
+}
+
+TEST(ReplayEngineTest, OnlyClientTickAdvancesPlayheadAndPausedHoldsTick) {
+    ReplaySession session;
+    session.start(20, 1);
+    auto& engine = session.engine;
+    auto& ctx    = session.env.ctx;
+    ASSERT_TRUE(engine.setPaused(false));
+    for (int i = 1; i <= 5; ++i) {
+        driveTick(engine);
+        EXPECT_EQ(engine.getCurrentTick(), i);
+        EXPECT_EQ(engine.getAppliedReplayTick(), i);
+    }
+    ASSERT_TRUE(engine.setPaused(true));
+    driveTicks(engine, 10);
+    engine.driver().applyGamePacket(PacketIds::UpdateBlock, "control");
+    ASSERT_FALSE(engine.driver().isReplaySettled());
+    driveUpdate(engine);
+    ASSERT_TRUE(engine.driver().isReplaySettled());
+    auto const sent = packets(ctx, PacketIds::UpdateBlock);
+    ASSERT_EQ(sent.size(), 6u);
+    EXPECT_EQ(sent.back(), "control");
+    EXPECT_EQ(engine.getCurrentTick(), 5);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 5);
+}
+
+TEST(ReplayEngineTest, SeekBlocksNormalAdvanceWhileDrainPending) {
+    ReplaySession session;
+    session.start(20, 1);
+    auto& engine = session.engine;
+    auto& ctx    = session.env.ctx;
+    engine.requestSeek(4);
+    for (int i = 0; i < 16 && engine.isSeekPending(); ++i) driveTick(engine);
+    ASSERT_EQ(engine.seekFinishCount(), 1u);
+    ASSERT_EQ(engine.getAppliedReplayTick(), 4);
+    ASSERT_EQ(engine.getCurrentTick(), 4);
+    ASSERT_TRUE(engine.isSeekDrainPending());
+    fake::setChunkDrainStatus(ctx, Drain::StreamingContinue);
+    ASSERT_TRUE(engine.setPaused(false));
+    driveTicks(engine, 5);
+    ASSERT_TRUE(engine.isSeekDrainPending());
+    EXPECT_EQ(engine.getCurrentTick(), 4);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 4);
+    fake::setChunkDrainStatus(ctx, Drain::Completed);
+    driveUpdate(engine);
+    ASSERT_FALSE(engine.isSeekDrainPending());
+    EXPECT_EQ(engine.getCurrentTick(), 4);
+    driveTick(engine);
+    EXPECT_EQ(engine.getCurrentTick(), 5);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 5);
+}
+
+TEST(ReplayEngineTest, CameraCaptureUnavailableNeverTreatsLivePoseAsFreeCamera) {
+    ReplaySession session;
+    session.start(20, 1);
+    auto&            engine = session.engine;
+    auto&            ctx    = session.env.ctx;
+    game::CameraPose parked{
+        {900.0f, 120.0f, -400.0f},
+        135.0f,
+        30.0f,
+        0.0f,
+        85.0f,
+        true
+    };
+    fake::setLiveCameraPose(ctx, parked);
+    ASSERT_TRUE(engine.driver().readLivePose().positionValid());
+    ASSERT_FALSE(engine.driver().captureClientCamera());
+    auto const seed = engine.currentCameraViewpoint();
+    ASSERT_TRUE(seed);
+    ASSERT_NE(seed->x, parked.position.x);
+    engine.setFullscreenNativeControl(true, true);
+    for (bool paused : {true, false}) {
+        ASSERT_TRUE(engine.setPaused(paused));
+        for (int i = 0; i < 3; ++i) {
+            parked.position.x += 1.0f;
+            fake::setLiveCameraPose(ctx, parked);
+            driveTick(engine);
+            driveUpdate(engine);
+            ASSERT_FALSE(engine.driver().captureClientCamera());
+            auto const view = engine.currentCameraViewpoint();
+            ASSERT_TRUE(view);
+            EXPECT_FLOAT_EQ(view->x, seed->x);
+            EXPECT_FLOAT_EQ(view->yaw, seed->yaw);
+            EXPECT_NE(view->x, parked.position.x);
+        }
     }
 }
 

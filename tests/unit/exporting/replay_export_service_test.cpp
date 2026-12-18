@@ -6,7 +6,7 @@
 #include "playback/state/editing/models/EditorStateExt.h"
 #include "playback/visuals/ExportFrameCapture.h"
 
-#include "testing/fakes/fake_replay_backend.h"
+#include "fakes/FakeGame.h"
 #include "testing/test_framework.h"
 
 #include <chrono>
@@ -148,18 +148,18 @@ public:
     [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
         return ports::ServerResourcePackStatus::None;
     }
-    [[nodiscard]] bool                  start(std::filesystem::path const&) override { return false; }
-    void                                requestStop() override {}
-    [[nodiscard]] bool                  requestReloadCurrentReplay(int) override { return false; }
-    [[nodiscard]] bool                  hasPendingReload() const noexcept override { return false; }
-    [[nodiscard]] bool                  replayHasServerResourcePacks() const noexcept override { return false; }
+    [[nodiscard]] bool start(std::filesystem::path const&) override { return false; }
+    void               requestStop() override {}
+    [[nodiscard]] bool requestReloadCurrentReplay(int) override { return false; }
+    [[nodiscard]] bool hasPendingReload() const noexcept override { return false; }
+    [[nodiscard]] bool replayHasServerResourcePacks() const noexcept override { return false; }
     [[nodiscard]] bool loadedWithServerResourcePacksDisabled() const noexcept override { return false; }
-    [[nodiscard]] bool                  isActive() const noexcept override { return active; }
-    [[nodiscard]] bool                  hasJoinedReplayWorld() const noexcept override { return false; }
-    [[nodiscard]] bool                  isReplayWorldReady() const override { return false; }
-    [[nodiscard]] bool                  isReadyForExport() const override { return readyForExport; }
-    [[nodiscard]] std::filesystem::path getReplayFilePath() const override { return {}; }
-    [[nodiscard]] std::string           recordedGameVersion() const override { return {}; }
+    [[nodiscard]] bool isActive() const noexcept override { return active; }
+    [[nodiscard]] bool hasJoinedReplayWorld() const noexcept override { return false; }
+    [[nodiscard]] bool isReplayWorldReady() const override { return false; }
+    [[nodiscard]] bool isReadyForExport() const override { return readyForExport; }
+    [[nodiscard]] std::filesystem::path                   getReplayFilePath() const override { return {}; }
+    [[nodiscard]] std::string                             recordedGameVersion() const override { return {}; }
     [[nodiscard]] core::format::ReplayCompatibilityReport compatibilityReport() const override { return {}; }
 
     [[nodiscard]] bool isPaused() const override { return paused; }
@@ -204,15 +204,15 @@ public:
     [[nodiscard]] ports::OrbitCameraSnapshot               thirdPersonOrbitSnapshot() const override { return {}; }
     [[nodiscard]] std::string                              userReplaySubjectChoice() const override { return {}; }
     void                                                   setReplaySubjectChoice(std::string) override {}
-    [[nodiscard]] bool isFollowingRecordedPlayer() const noexcept override { return false; }
-    void               setFollowRecordedPlayer(bool) override {}
-    [[nodiscard]] bool isFollowThirdPerson() const noexcept override { return false; }
-    void               setFollowThirdPerson(bool) override {}
-    void               adjustThirdPersonOrbit(float, float, float) override {}
-    void               adjustFreeCamera(float, float, float, float, float) override {}
-    void               resetThirdPersonOrbit() override {}
-    void               requestParkObserver(keyframe::CameraRenderState const&) override {}
-    void               requestTeleportToRecordedPlayer() override {}
+    [[nodiscard]] bool                   isFollowingRecordedPlayer() const noexcept override { return false; }
+    void                                 setFollowRecordedPlayer(bool) override {}
+    [[nodiscard]] bool                   isFollowThirdPerson() const noexcept override { return false; }
+    void                                 setFollowThirdPerson(bool) override {}
+    void                                 adjustThirdPersonOrbit(float, float, float) override {}
+    void                                 adjustFreeCamera(float, float, float, float, float) override {}
+    void                                 resetThirdPersonOrbit() override {}
+    void                                 requestParkObserver(keyframe::CameraRenderState const&) override {}
+    void                                 requestTeleportToRecordedPlayer() override {}
     [[nodiscard]] std::optional<int64_t> resolveReplaySubjectRawId(std::string const&) const override {
         return std::nullopt;
     }
@@ -256,9 +256,9 @@ public:
     void setExportCameraViewpoint(std::optional<keyframe::CameraRenderState>) noexcept override {}
     void updateExportObserver(keyframe::CameraRenderState const&) override {}
     void setExportCompatCamera(state::editing::model::CameraKeyframeMode, std::optional<std::string>) override {}
-    [[nodiscard]] bool beginExportTimeline(int) override { return true; }
-    [[nodiscard]] bool beginExportCutSeek(int, bool) override { return true; }
-    void               endExportTimeline() override {}
+    [[nodiscard]] bool                         beginExportTimeline(int) override { return true; }
+    [[nodiscard]] bool                         beginExportCutSeek(int, bool) override { return true; }
+    void                                       endExportTimeline() override {}
     [[nodiscard]] ports::ReplayExportTickState prepareExportTick(int) override {
         return ports::ReplayExportTickState::Unavailable;
     }
@@ -363,9 +363,9 @@ struct ServiceHarness {
             ++log.exportBegins;
             return AudioExportBeginResult{true, {}};
         };
-        port.finalizeSidecar             = [] {};
-        port.captureOutcome = [] { return AudioExportCaptureOutcome{false, {}, "No game audio captured"}; };
-        port.exportEnd                   = [this] { ++log.exportEnds; };
+        port.finalizeSidecar = [] {};
+        port.captureOutcome  = [] { return AudioExportCaptureOutcome{false, {}, "No game audio captured"}; };
+        port.exportEnd       = [this] { ++log.exportEnds; };
         port.takeOfflineReplayTickPacing = [] { return runtime::OfflineReplayTickPacing{}; };
         port.makeRenderBoundary          = [this](ports::IReplaySession& replay) {
             ++log.boundaryBuilds;
@@ -639,23 +639,9 @@ TEST(ReplayExportServiceTest, ServiceDoesNotReenterSessionExport) {
 namespace playback::core::replay {
 namespace {
 
-// Only the pure-virtual backend methods. The export front end never reaches the world, so the rest stay defaulted.
-class FrontEndBackend final : public playback::testing::StubReplayBackend {
-public:
-    [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override { return {}; }
-    [[nodiscard]] ports::ServerResourcePackStatus  serverResourcePackStatus() const noexcept override {
-        return ports::ServerResourcePackStatus::None;
-    }
-    [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override { return false; }
-    void               leaveReplayWorld() override {}
-    [[nodiscard]] ports::ReplayWorldState worldState() const override { return {}; }
-    void                                  applyConfigurationPacket(uint16_t, std::string_view) override {}
-    void                                  applyGamePacket(uint16_t, std::string_view) override {}
-};
-
 TEST(ReplayEngineExportFrontEndTest, WithoutServiceStaysInert) {
-    FrontEndBackend backend;
-    ReplayEngine    engine(backend);
+    game::fake::ScopedFakeContext ctx;
+    ReplayEngine                  engine(*ctx);
 
     EXPECT_FALSE(engine.isExportAvailable());
     EXPECT_FALSE(engine.isExportFormatAvailable(exporting::ExportFormat::PngSequence));
@@ -677,8 +663,8 @@ TEST(ReplayEngineExportFrontEndTest, WithoutServiceStaysInert) {
 }
 
 TEST(ReplayEngineExportFrontEndTest, AttachedServiceForwards) {
-    FrontEndBackend                     backend;
-    ReplayEngine                        engine(backend);
+    game::fake::ScopedFakeContext       ctx;
+    ReplayEngine                        engine(*ctx);
     playback::exporting::ServiceHarness harness;
     engine.attachExportService(harness.service.get());
     harness.attachRenderer();
@@ -705,8 +691,8 @@ TEST(ReplayEngineExportFrontEndTest, AttachedServiceForwards) {
 }
 
 TEST(ReplayEngineExportFrontEndTest, TickForwardingOrder) {
-    FrontEndBackend                     backend;
-    ReplayEngine                        engine(backend);
+    game::fake::ScopedFakeContext       ctx;
+    ReplayEngine                        engine(*ctx);
     playback::exporting::ServiceHarness harness;
     engine.attachExportService(harness.service.get());
     harness.attachRenderer();

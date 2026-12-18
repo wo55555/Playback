@@ -35,12 +35,9 @@ struct ReplayBackendCapabilities {
     bool supportsScreenPreview{false};
     bool supportsBlockRaycast{false};
     bool supportsAsyncWorldReload{false};
-    bool usesClientTickLoop{false};
     bool supportsCameraRoll{false};
     bool supportsHideParticles{false};
     bool supportsSolidSky{false};
-    // The editor free camera supplies the viewpoint even while the live actor is parked after a scrub.
-    bool usesFreeCameraViewpoint{false};
 };
 
 struct ReplayCameraOffsetEvent {

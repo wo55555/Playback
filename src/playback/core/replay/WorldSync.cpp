@@ -103,17 +103,20 @@ std::optional<std::int32_t> WorldSync::currentDimensionId() const {
 }
 
 ReplayWorldState WorldSync::worldState() const {
-    auto const       session = game::client::sessionState(mContext);
+    auto const session = game::client::sessionState(mContext);
+    auto const current = phase();
+    bool const closing = current == Phase::Leaving || current == Phase::CleaningUp;
+
     ReplayWorldState state;
-    state.active                     = phase() != Phase::Idle && phase() != Phase::Failed;
+    state.active                     = current != Phase::Idle && current != Phase::Failed;
     state.joined                     = matchesActive(session);
     state.networkReady               = session.networkReady;
-    state.failed                     = mSessionFailed || dimensionTransitionFailed() || phase() == Phase::Failed;
+    state.failed                     = mSessionFailed || dimensionTransitionFailed() || current == Phase::Failed;
     state.ready                      = state.joined && state.networkReady && !state.failed;
     state.dimensionTransitionPending = isDimensionTransitionPending();
     state.transitioning              = state.active && (!state.ready || state.dimensionTransitionPending);
-    if (phase() == Phase::Launching) state.statusBanner = "Opening replay world...";
-    if (phase() == Phase::Leaving || phase() == Phase::CleaningUp) state.statusBanner = "Closing replay world...";
+    if (current == Phase::Launching) state.statusBanner = "Opening replay world...";
+    if (closing) state.statusBanner = "Closing replay world...";
     return state;
 }
 

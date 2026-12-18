@@ -1,3 +1,4 @@
+#include "fakes/FakeGame.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/ChunkCacheCodec.h"
@@ -12,11 +13,11 @@
 #include "playback/core/replay/ReplayScreenPreviewState.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/core/replay/WorldDriver.h"
 #include "playback/ports/IGameRuntime.h"
 #include "playback/ports/PacketCodec.h"
 #include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
-#include "testing/fakes/fake_replay_backend.h"
 #include "testing/fakes/fake_zip_archive.h"
 #include "testing/playback_archive_writer.h"
 
@@ -48,7 +49,7 @@ public:
     [[nodiscard]] bool                                    isOnGameThread() const noexcept override { return false; }
     std::string                                           topScreenName() const override { return {}; }
     bool     popTopScreenIfExpected(std::string_view) override { return false; }
-    bool                                                  setContainerKeepOpen(bool) override { return true; }
+    bool     setContainerKeepOpen(bool) override { return true; }
     uint64_t containerKeepOpenOverrides() const noexcept override { return 0; }
     bool     hasEntity(int64_t) const override { return false; }
     bool     hasBlockEntity(int32_t, int32_t, int32_t) const override { return false; }
@@ -94,10 +95,10 @@ public:
         if (complete) complete(false);
     }
     bool mountReplayResourcePacks(std::filesystem::path const&) override { return false; }
-    bool                                   unmountReplayResourcePacks() override { return true; }
+    bool unmountReplayResourcePacks() override { return true; }
     bool playMemorySound(ports::RuntimeMemorySoundRequest const&) override { return false; }
     void clearMemorySoundCache() override {}
-    [[nodiscard]] std::vector<std::string> takePendingSubChunkRequests() override { return {}; }
+    [[nodiscard]] std::vector<std::string>  takePendingSubChunkRequests() override { return {}; }
     void                                    setWorldEnvActive(bool) override {}
     void                                    publishWorldTimeState(int, bool, float) override {}
     void                                    publishWorldTimeOverride(std::optional<double>) override {}
@@ -158,7 +159,7 @@ public:
     [[nodiscard]] bool isOnGameThread() const noexcept override { return base.isOnGameThread(); }
     std::string        topScreenName() const override { return base.topScreenName(); }
     bool popTopScreenIfExpected(std::string_view expected) override { return base.popTopScreenIfExpected(expected); }
-    bool     setContainerKeepOpen(bool enabled) override { return base.setContainerKeepOpen(enabled); }
+    bool setContainerKeepOpen(bool enabled) override { return base.setContainerKeepOpen(enabled); }
     uint64_t containerKeepOpenOverrides() const noexcept override { return base.containerKeepOpenOverrides(); }
     bool     hasEntity(int64_t id) const override { return base.hasEntity(id); }
     bool     hasBlockEntity(int32_t x, int32_t y, int32_t z) const override { return base.hasBlockEntity(x, y, z); }
@@ -1144,9 +1145,62 @@ TEST(GameRuntimeReplaySupportTest, NativeCloseReleasesPreviewWithoutReopeningOrS
     EXPECT_EQ(h.runtime.injectedPackets.size(), 1u);
 }
 
-TEST(GameRuntimeReplaySupportTest, FrameLoopRetriesInitialSnapshotAndPendingSeekAfterScreenPop) {
-    RuntimeReplay h;
-    h.host.protocolVersion = 944;
+struct ReplayGame {
+    game::fake::ScopedFakeContext ctx;
+
+    ReplayGame() {
+        game::fake::setAllCapabilitiesAvailable(ctx, true);
+        game::fake::setGameVersion(ctx, "1.26.60");
+        game::fake::setRecordingInputs(ctx, {.protocolVersion = 944});
+        game::fake::setStoragePaths(ctx, {.worldsRoot = "memory/worlds"});
+        auto session            = game::client::sessionState(ctx);
+        session.clientAvailable = true;
+        session.leaveDone       = true;
+        game::fake::setSessionState(ctx, session);
+    }
+
+    void join(core::replay::WorldDriver& driver) {
+        auto const request = game::fake::replayState(ctx).launchRequest;
+        ASSERT_TRUE(request);
+        auto session = game::client::sessionState(ctx);
+        ++session.guard.sessionId;
+        session.inWorld         = true;
+        session.leaveDone       = false;
+        session.worldReady      = true;
+        session.networkReady    = true;
+        session.playerAvailable = true;
+        session.levelId         = request->levelId;
+        session.worldName       = request->worldName;
+        game::fake::setSessionState(ctx, session);
+        game::fake::setLaunchWorldStatus(ctx, {game::world::LaunchWorldOutcome::Ready, {}, session.levelId});
+        driver.tickWorldLifecycle(0.25f);
+        driver.tickWorldLifecycle(0.25f);
+        ASSERT_TRUE(driver.worldState().ready);
+    }
+
+    void enterArchive(core::replay::WorldDriver& driver, core::replay::ReplayArchiveDispatch const& dispatch) {
+        core::replay::ReplayArchiveContext archive;
+        archive.filePath              = dispatch.filePath();
+        archive.meta                  = dispatch.meta();
+        archive.compatibilityReport   = dispatch.compatibilityReport();
+        archive.usingPersistentChunks = dispatch.usingPersistentChunks();
+        archive.snapshotContexts      = dispatch.snapshotContexts();
+        ASSERT_TRUE(driver.onArchiveOpened(archive));
+        ASSERT_TRUE(driver.enterReplayWorld({}));
+        join(driver);
+    }
+
+    std::vector<std::string> nativeChunkPayloads() const {
+        std::vector<std::string> payloads;
+        for (auto const& batch : game::fake::traceNativeChunks(ctx)) {
+            for (auto const& packet : batch.packets) payloads.push_back(packet.payload);
+        }
+        return payloads;
+    }
+};
+
+TEST(GameRuntimeReplaySupportTest, ClientTickRetriesInitialSnapshotAndPendingSeekAfterScreenClose) {
+    ReplayGame                          h;
     fakes::FakeZipArchive               zip;
     fakes::ScopedFakeZipArchive         scopedZip(zip);
     core::format::PlaybackArchiveWriter writer;
@@ -1156,33 +1210,34 @@ TEST(GameRuntimeReplaySupportTest, FrameLoopRetriesInitialSnapshotAndPendingSeek
     std::string error;
     ASSERT_TRUE(writer.finishAndSave(zip, "memory/gate.playback", &error)) << error;
 
-    ASSERT_FALSE(h.backend.capabilities().usesClientTickLoop);
-    h.runtime.caps.packetReplay = true;
-    core::replay::ReplayEngine engine(h.backend);
+    core::replay::ReplayEngine engine(*h.ctx);
     ASSERT_TRUE(engine.start("memory/gate.playback"));
-    h.runtime.inWorld = true;
-    h.backend.tickWorldLifecycle(0.25f);
-    h.backend.tickWorldLifecycle(0.25f);
-    ASSERT_TRUE(h.backend.worldState().joined);
-    h.runtime.topScreen = "inventory_screen";
-    engine.tickFrame(0.0f);
+    h.join(engine.driver());
+    auto const tick = [&] {
+        engine.onClientUpdate({});
+        engine.onClientTick({});
+    };
+    game::fake::setScreenState(h.ctx, {true, false, "inventory_screen"});
+    tick();
     EXPECT_TRUE(engine.isWaitingForScreenClose());
-    EXPECT_TRUE(h.backend.isReplaySettled());
-    engine.tickFrame(0.0f);
+    EXPECT_TRUE(engine.driver().isReplaySettled());
+    game::fake::setScreenState(h.ctx, {});
+    tick();
     EXPECT_FALSE(engine.isWaitingForScreenClose());
 
-    h.runtime.topScreen = "trade_screen";
-    auto const applied  = engine.getAppliedReplayTick();
+    game::fake::setScreenState(h.ctx, {true, false, "trade_screen"});
+    auto const applied = engine.getAppliedReplayTick();
     engine.requestSeek(5);
-    engine.tickFrame(0.0f);
+    tick();
     EXPECT_TRUE(engine.isWaitingForScreenClose());
     EXPECT_TRUE(engine.isSeekPending());
     EXPECT_EQ(engine.getAppliedReplayTick(), applied);
-    engine.tickFrame(0.0f);
+    game::fake::setScreenState(h.ctx, {});
+    for (int i = 0; i < 8 && engine.isSeekPending(); ++i) tick();
     EXPECT_FALSE(engine.isWaitingForScreenClose());
     EXPECT_FALSE(engine.isSeekPending());
     EXPECT_EQ(engine.getAppliedReplayTick(), 5);
-    EXPECT_EQ(h.runtime.poppedScreens, (std::vector<std::string>{"inventory_screen", "trade_screen"}));
+    EXPECT_EQ(engine.seekFinishCount(), 1u);
 }
 
 TEST(GameRuntimeReplaySupportTest, MemoryAudioCapabilityTracksRuntime) {
@@ -1787,29 +1842,6 @@ TEST(GameRuntimeReplaySupportTest, SeekDrainPendingStaysIndependentOfSeekFreezeC
 }
 
 TEST(GameRuntimeReplaySupportTest, NativeOnlySnapshotKeepsPersistentChunksEnabled) {
-    class FallbackSpyBackend final : public playback::testing::StubReplayBackend {
-    public:
-        [[nodiscard]] ports::ReplayBackendCapabilities capabilities() const noexcept override {
-            ports::ReplayBackendCapabilities caps;
-            caps.supportsPersistentChunks = true;
-            return caps;
-        }
-        [[nodiscard]] ports::ServerResourcePackStatus serverResourcePackStatus() const noexcept override {
-            return ports::ServerResourcePackStatus::None;
-        }
-        [[nodiscard]] bool enterReplayWorld(core::replay::ReplayWorldSpec const&, std::string*) override {
-            return true;
-        }
-        void                                  leaveReplayWorld() override {}
-        [[nodiscard]] ports::ReplayWorldState worldState() const override { return {}; }
-        void                                  applyConfigurationPacket(uint16_t, std::string_view) override {}
-        void                                  applyGamePacket(uint16_t id, std::string_view payload) override {
-            if (id == Packets::FullChunkData) nativeChunks.emplace_back(payload);
-        }
-
-        std::vector<std::string> nativeChunks;
-    };
-
     fakes::FakePlatformHost             host;
     fakes::ScopedFakePlatformHost       scopedHost(host);
     fakes::FakeZipArchive               zip;
@@ -1834,34 +1866,15 @@ TEST(GameRuntimeReplaySupportTest, NativeOnlySnapshotKeepsPersistentChunksEnable
     ASSERT_TRUE(dispatch.open(zip, "memory/persistent_fallback.playback", "1.26.60", 944, &error)) << error;
     ASSERT_TRUE(dispatch.usingPersistentChunks());
 
-    FallbackSpyBackend backend;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &error)) << error;
+    ReplayGame                h;
+    core::replay::WorldDriver driver(*h.ctx);
+    h.enterArchive(driver, dispatch);
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &error)) << error;
     EXPECT_TRUE(dispatch.usingPersistentChunks());
-    EXPECT_EQ(backend.nativeChunks, std::vector<std::string>{"native_chunk"});
+    EXPECT_EQ(h.nativeChunkPayloads(), std::vector<std::string>{"native_chunk"});
 }
 
 TEST(GameRuntimeReplaySupportTest, PersistentCoverageSuppressesOnlyAcceptedColumnsInCurrentBatch) {
-    class ColumnBackend final : public playback::testing::StubReplayBackend {
-    public:
-        ports::ReplayBackendCapabilities capabilities() const noexcept override {
-            ports::ReplayBackendCapabilities caps;
-            caps.supportsPersistentChunks = true;
-            return caps;
-        }
-        void applyPersistentChunk(std::string_view payload) override {
-            auto const column = core::format::decodePersistentChunkColumn(payload);
-            ASSERT_TRUE(column.has_value());
-            attempted.push_back(column->chunkX);
-            if (column->chunkX == 5) return; // Conversion failed: no acknowledgement.
-            core::replay::acknowledgePersistentColumn(*this, column->dimensionId, column->chunkX, column->chunkZ, true);
-        }
-        void applyGamePacket(uint16_t id, std::string_view payload) override {
-            if (id == Packets::FullChunkData || id == Packets::SubChunkPacket) native.emplace_back(payload);
-        }
-        std::vector<int32_t>     attempted;
-        std::vector<std::string> native;
-    } backend;
-
     fakes::FakePlatformHost       host;
     fakes::ScopedFakePlatformHost scopedHost(host);
     fakes::FakeZipArchive         zip;
@@ -1875,9 +1888,14 @@ TEST(GameRuntimeReplaySupportTest, PersistentCoverageSuppressesOnlyAcceptedColum
                                      .subChunks        = {{.serializedSubChunk = "data"}}
         };
     };
-    auto const&                       codec     = ports::packetCodec();
-    auto const                        accepted  = codec.encodePersistentChunkPackets(column(4, -7, 0));
-    auto const                        failed    = codec.encodePersistentChunkPackets(column(5, -7, 0));
+    auto const& codec    = ports::packetCodec();
+    auto const  accepted = codec.encodePersistentChunkPackets(column(4, -7, 0));
+    auto        rejected = column(5, -7, 0);
+    auto const  failed   = codec.encodePersistentChunkPackets(rejected);
+    // A truncated height map decodes from the archive but cannot be encoded for injection.
+    rejected.subChunks.front().heightMapType  = 1;
+    rejected.subChunks.front().heightMapBytes = "short";
+    ASSERT_TRUE(codec.encodePersistentChunkPackets(rejected).levelChunkPayload.empty());
     auto const                        uncovered = codec.encodePersistentChunkPackets(column(4, -8, 0));
     auto const                        otherDim  = codec.encodePersistentChunkPackets(column(4, -7, 1));
     core::format::PlaybackChunkWriter writer;
@@ -1902,7 +1920,7 @@ TEST(GameRuntimeReplaySupportTest, PersistentCoverageSuppressesOnlyAcceptedColum
     ASSERT_TRUE(
         core::format::encodeChunkCache(
             {core::format::encodePersistentChunkColumn(column(4, -7, 0)),
-             core::format::encodePersistentChunkColumn(column(5, -7, 0))},
+             core::format::encodePersistentChunkColumn(rejected)},
             cache
         )
     );
@@ -1929,10 +1947,16 @@ TEST(GameRuntimeReplaySupportTest, PersistentCoverageSuppressesOnlyAcceptedColum
     )) << error;
     core::replay::ReplayArchiveDispatch dispatch;
     ASSERT_TRUE(dispatch.open(zip, "memory/coverage.playback", "1.26.60", 944, &error)) << error;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &error)) << error;
-    EXPECT_EQ(backend.attempted, (std::vector<int32_t>{4, 5}));
+    ReplayGame                h;
+    core::replay::WorldDriver driver(*h.ctx);
+    h.enterArchive(driver, dispatch);
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &error)) << error;
+    core::format::ReplayCompatibilityReport report;
+    driver.mergeCompatibilityStats(report);
+    EXPECT_EQ(report.droppedFrames, 1u);
+    EXPECT_EQ(driver.streamer().indexedSubChunkCount(), 1u);
     EXPECT_EQ(
-        backend.native,
+        h.nativeChunkPayloads(),
         (std::vector<std::string>{
             failed.levelChunkPayload,
             failed.subChunkPayload,
@@ -1940,9 +1964,9 @@ TEST(GameRuntimeReplaySupportTest, PersistentCoverageSuppressesOnlyAcceptedColum
             otherDim.levelChunkPayload
         })
     );
-    backend.native.clear();
-    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &error)) << error;
-    EXPECT_EQ(backend.native, std::vector<std::string>{accepted.levelChunkPayload});
+    game::fake::clearTrace(h.ctx);
+    ASSERT_TRUE(dispatch.stepTicks(1, driver, false, &error)) << error;
+    EXPECT_EQ(h.nativeChunkPayloads(), std::vector<std::string>{accepted.levelChunkPayload});
 }
 
 TEST(GameRuntimeReplaySupportTest, MountReplayResourcePacksFailureReportsFailedStatus) {

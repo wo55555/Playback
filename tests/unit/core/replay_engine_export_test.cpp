@@ -1,22 +1,18 @@
-#include "playback/core/replay/GameRuntimeReplayBackend.h"
 #include "playback/core/replay/ReplayEngine.h"
 
-#include <cmath>
+#include <algorithm>
 #include <filesystem>
 #include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <vector>
 
+#include "fakes/FakeGame.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/state/editing/models/CameraKeyframe.h"
-#include "testing/fakes/fake_game_runtime.h"
-#include "testing/fakes/fake_platform_host.h"
-#include "testing/fakes/fake_replay_backend.h"
 #include "testing/fakes/fake_zip_archive.h"
 #include "testing/playback_archive_writer.h"
 #include "testing/test_framework.h"
@@ -29,91 +25,11 @@ using playback::core::format::PlaybackArchiveWriter;
 using playback::core::format::PlaybackSnapshotContext;
 namespace PacketIds = playback::core::protocol::PacketIds;
 using playback::state::editing::model::CameraKeyframeMode;
-using playback::testing::fakes::FakeGameRuntime;
-using playback::testing::fakes::FakePlatformHost;
 using playback::testing::fakes::FakeZipArchive;
-using playback::testing::fakes::ScopedFakePlatformHost;
 using playback::testing::fakes::ScopedFakeZipArchive;
 
-// In-memory world. A scripted snapshot failure makes the next forced seek return false.
-class ExportTimelineBackend final : public playback::testing::StubReplayBackend {
-public:
-    [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override {
-        world.active = true;
-        world.joined = true;
-        world.ready  = true;
-        return true;
-    }
-
-    void leaveReplayWorld() override { world = {}; }
-
-    [[nodiscard]] ports::ReplayWorldState worldState() const override { return world; }
-
-    void applyGamePacket(uint16_t, std::string_view) override {
-        ++gamePacketCount;
-        if (unsettleOnGamePacket) settled = false;
-    }
-
-    void beginSnapshot(int32_t chunkIndex, format::PlaybackSnapshotContext const&) override {
-        ++snapshotCount;
-        lastSnapshotChunk = chunkIndex;
-    }
-
-    void onTickAdvanced(int32_t currentTick, bool) override {
-        ++tickAdvanceCount;
-        lastTick = currentTick;
-    }
-
-    void syncPreviewAfterSeek() override { ++previewSyncCount; }
-
-    void moveExportObserver(keyframe::CameraRenderState const& pose) override {
-        ++observerMoves;
-        lastObserver = pose;
-    }
-
-    void onExportTimeline(bool active) override {
-        ++timelineNotifications;
-        timelineActive = active;
-    }
-
-    [[nodiscard]] bool isReplaySettled() const override { return settled; }
-
-    [[nodiscard]] std::optional<ports::CapturedCameraPose> captureClientCamera() const override { return captured; }
-
-    [[nodiscard]] state::editing::model::Vec3
-    clipCameraRay(state::editing::model::Vec3 const&, state::editing::model::Vec3 const& target) const override {
-        return clipHit.value_or(target);
-    }
-
-    void invalidateEntityVisibility() noexcept override { ++visibilityInvalidations; }
-
-    void setFollowingRecorder(bool following, bool firstPerson) override {
-        followingRecorder   = following;
-        recorderFirstPerson = firstPerson;
-    }
-
-    void setAudioListenerSample(ports::AudioListenerSample const& sample) override { listener = sample; }
-
-    ports::AudioListenerSample                 listener{};
-    bool                                       followingRecorder{false};
-    bool                                       recorderFirstPerson{false};
-    ports::ReplayWorldState                    world{};
-    bool                                       settled{true};
-    bool                                       unsettleOnGamePacket{false};
-    int                                        gamePacketCount{0};
-    int                                        snapshotCount{0};
-    int32_t                                    lastSnapshotChunk{-1};
-    int                                        tickAdvanceCount{0};
-    int32_t                                    lastTick{-1};
-    int                                        previewSyncCount{0};
-    int                                        observerMoves{0};
-    int                                        timelineNotifications{0};
-    bool                                       timelineActive{false};
-    int                                        visibilityInvalidations{0};
-    keyframe::CameraRenderState                lastObserver{};
-    std::optional<ports::CapturedCameraPose>   captured;
-    std::optional<state::editing::model::Vec3> clipHit;
-};
+namespace fake = game::fake;
+using Drain    = game::world::ChunkDrainStatus;
 
 [[nodiscard]] bool writeExportArchive(
     FakeZipArchive&              zip,
@@ -141,22 +57,75 @@ public:
 }
 
 struct ExportSession {
-    FakePlatformHost       host;
-    ScopedFakePlatformHost scopedHost;
-    FakeZipArchive         zip;
-    ScopedFakeZipArchive   scopedZip;
-    ExportTimelineBackend  backend;
-    ReplayEngine           engine;
-    std::string            error;
+    FakeZipArchive          zip;
+    ScopedFakeZipArchive    scopedZip{zip};
+    fake::ScopedFakeContext ctx;
+    ReplayEngine            engine{*ctx};
+    std::string             error;
 
-    ExportSession() : host(), scopedHost(host), zip(), scopedZip(zip), backend(), engine(backend) {
-        host.gameVersion     = "1.26.60";
-        host.protocolVersion = 944;
+    ExportSession() {
+        fake::setAllCapabilitiesAvailable(ctx, true);
+        fake::setGameVersion(ctx, "1.26.60");
+        fake::RecordingInputs inputs;
+        inputs.protocolVersion = 944;
+        fake::setRecordingInputs(ctx, inputs);
+        game::StoragePaths paths;
+        paths.worldsRoot = "memory/worlds";
+        fake::setStoragePaths(ctx, paths);
+        auto state            = game::client::sessionState(ctx);
+        state.clientAvailable = state.leaveDone = true;
+        fake::setSessionState(ctx, state);
+    }
+
+    bool open(std::filesystem::path const& path) {
+        if (!engine.start(path)) return false;
+        auto const launch = fake::replayState(ctx).launchRequest;
+        if (!launch) return false;
+        auto state = game::client::sessionState(ctx);
+        ++state.guard.sessionId;
+        state.inWorld = state.worldReady = state.networkReady = true;
+        state.playerAvailable = state.readyToRender = true;
+        state.leaveDone                             = false;
+        state.levelId                               = launch->levelId;
+        state.worldName                             = launch->worldName;
+        fake::setSessionState(ctx, state);
+        fake::setLaunchWorldStatus(ctx, {game::world::LaunchWorldOutcome::Ready, {}, state.levelId});
+        engine.driver().tickWorldLifecycle(0.25f);
+        engine.driver().tickWorldLifecycle(0.25f);
+        engine.onClientUpdate({});
+        engine.onClientTick({});
+        engine.onClientUpdate({});
+        return engine.isReadyForExport();
+    }
+
+    auto calls(std::string_view name) const { return std::ranges::count(fake::traceSnapshot(ctx), name); }
+
+    void landSeek() {
+        for (int i = 0; i < 32 && engine.isSeekPending(); ++i) {
+            engine.onClientUpdate({});
+            engine.onClientTick({});
+        }
+        engine.onClientUpdate({});
+        ASSERT_FALSE(engine.isSeekPending());
+        ASSERT_TRUE(engine.isReadyForExport());
+    }
+
+    void completeDimensionChange() {
+        auto state        = game::client::sessionState(ctx);
+        auto status       = game::world::dimensionChangeStatus(ctx);
+        state.dimensionId = state.guard.dimensionId = status.targetDimensionId;
+        status.completed                            = true;
+        status.waitingForAck                        = false;
+        fake::setSessionState(ctx, state);
+        fake::setDimensionChangeStatus(ctx, status);
+        engine.onClientUpdate({});
+        engine.onClientUpdate({});
+        ASSERT_FALSE(engine.isDimensionTransitionPending());
     }
 
     [[nodiscard]] bool start(int ticksPerChunk = 20, bool packetPerTick = false) {
         return writeExportArchive(zip, "memory/export_timeline.playback", ticksPerChunk, &error, packetPerTick)
-            && engine.start("memory/export_timeline.playback");
+            && open("memory/export_timeline.playback");
     }
 };
 
@@ -169,23 +138,23 @@ TEST(ReplayEngineExportTest, BeginPausesAndQueuesForcedSeek) {
     ASSERT_TRUE(session.engine.beginExportTimeline(3));
     EXPECT_TRUE(session.engine.isPaused());
     EXPECT_TRUE(session.engine.isSeekPending());
-    EXPECT_EQ(session.backend.timelineNotifications, 1);
-    EXPECT_TRUE(session.backend.timelineActive);
-    // The seek is only queued. The playhead stays on the start tick until tickFrame consumes it.
+    EXPECT_EQ(session.calls("setExportTimelineActive"), 1);
+    EXPECT_TRUE(fake::replayState(session.ctx).exportTimelineActive);
+    // The seek is only queued. The playhead stays on the start tick until a client tick consumes it.
     EXPECT_EQ(session.engine.getCurrentTick(), 0);
     EXPECT_EQ(session.engine.getAppliedReplayTick(), 0);
 
-    session.engine.tickFrame(0.0f);
+    session.landSeek();
     EXPECT_FALSE(session.engine.isSeekPending());
     EXPECT_EQ(session.engine.getCurrentTick(), 3);
     EXPECT_EQ(session.engine.getAppliedReplayTick(), 3);
 
     // A second begin is rejected while the first timeline is still active, and does not notify again.
     EXPECT_FALSE(session.engine.beginExportTimeline(1));
-    EXPECT_EQ(session.backend.timelineNotifications, 1);
+    EXPECT_EQ(session.calls("setExportTimelineActive"), 1);
 }
 
-TEST(ReplayEngineExportTest, PrepareWaitsUntilTickFrameConsumesSeek) {
+TEST(ReplayEngineExportTest, PrepareWaitsUntilClientTickConsumesSeek) {
     ExportSession session;
     ASSERT_TRUE(session.start()) << session.error;
     ASSERT_TRUE(session.engine.beginExportTimeline(3));
@@ -193,11 +162,14 @@ TEST(ReplayEngineExportTest, PrepareWaitsUntilTickFrameConsumesSeek) {
     EXPECT_EQ(session.engine.prepareExportTick(3), ports::ReplayExportTickState::Waiting);
     EXPECT_EQ(session.engine.getAppliedReplayTick(), 0);
 
-    session.engine.tickFrame(1.0f);
+    session.engine.onClientUpdate({});
+    EXPECT_TRUE(session.engine.isSeekPending());
+    EXPECT_EQ(session.engine.getAppliedReplayTick(), 0);
+    session.landSeek();
     EXPECT_FALSE(session.engine.isSeekPending());
     EXPECT_EQ(session.engine.getCurrentTick(), 3);
     EXPECT_EQ(session.engine.getAppliedReplayTick(), 3);
-    EXPECT_GT(session.backend.snapshotCount, 1);
+    EXPECT_GT(fake::traceNativeChunks(session.ctx).size(), 1u);
     EXPECT_EQ(session.engine.prepareExportTick(3), ports::ReplayExportTickState::Ready);
 }
 
@@ -217,7 +189,7 @@ TEST(ReplayEngineExportTest, FinishInitializationEntersContinuous) {
     ASSERT_TRUE(session.engine.beginExportTimeline(2));
     EXPECT_FALSE(session.engine.finishExportTimelineInitialization());
 
-    session.engine.tickFrame(1.0f);
+    session.landSeek();
     ASSERT_EQ(session.engine.prepareExportTick(2), ports::ReplayExportTickState::Ready);
     ASSERT_TRUE(session.engine.finishExportTimelineInitialization());
     EXPECT_FALSE(session.engine.finishExportTimelineInitialization());
@@ -227,39 +199,40 @@ TEST(ReplayEngineExportTest, ContinuousPrepareAdvancesExactlyOneTick) {
     ExportSession session;
     ASSERT_TRUE(session.start()) << session.error;
     ASSERT_TRUE(session.engine.beginExportTimeline(1));
-    session.engine.tickFrame(1.0f);
+    session.landSeek();
     ASSERT_TRUE(session.engine.finishExportTimelineInitialization());
-    int const advancesBefore = session.backend.tickAdvanceCount;
 
-    EXPECT_EQ(session.engine.prepareExportTick(2), ports::ReplayExportTickState::Ready);
-    EXPECT_EQ(session.engine.getCurrentTick(), 2);
-    EXPECT_EQ(session.backend.tickAdvanceCount, advancesBefore + 1);
+    auto& engine = session.engine;
+    EXPECT_EQ(engine.prepareExportTick(2), ports::ReplayExportTickState::Waiting);
+    engine.onClientUpdate({});
+    EXPECT_EQ(engine.prepareExportTick(2), ports::ReplayExportTickState::Waiting);
+    EXPECT_EQ(engine.getAppliedReplayTick(), 1);
+    engine.onClientTick({});
+    EXPECT_EQ(engine.getAppliedReplayTick(), 2);
+    engine.onClientUpdate({});
+    EXPECT_EQ(engine.prepareExportTick(2), ports::ReplayExportTickState::Ready);
+    engine.onClientTick({});
+    EXPECT_EQ(engine.getCurrentTick(), 2);
+    EXPECT_EQ(engine.prepareExportTick(2), ports::ReplayExportTickState::Ready);
 
-    // The same tick is already applied, so a repeat prepare does not step again.
-    EXPECT_EQ(session.engine.prepareExportTick(2), ports::ReplayExportTickState::Ready);
-    EXPECT_EQ(session.backend.tickAdvanceCount, advancesBefore + 1);
-
-    // Multi-tick gap advances one committed tick per call and stays waiting instead of jumping the playhead.
-    EXPECT_EQ(session.engine.prepareExportTick(4), ports::ReplayExportTickState::Waiting);
-    EXPECT_EQ(session.engine.getCurrentTick(), 3);
-
-    // prepare(4) moved the continuous target to 4. A later preview seek still moves the clock, but the settle reports
-    // the tick it left behind. Asking for that same target passes the backward check and fails on the pending seek.
-    session.engine.requestSeek(3);
-    EXPECT_EQ(session.engine.getCurrentTick(), 3);
-    EXPECT_TRUE(session.engine.isSeekPending());
-    EXPECT_EQ(session.engine.prepareExportTick(4), ports::ReplayExportTickState::Failed);
+    EXPECT_EQ(engine.prepareExportTick(4), ports::ReplayExportTickState::Waiting);
+    engine.onClientTick({});
+    EXPECT_EQ(engine.getCurrentTick(), 3);
+    engine.requestSeek(3);
+    EXPECT_TRUE(engine.isSeekPending());
+    EXPECT_EQ(engine.prepareExportTick(4), ports::ReplayExportTickState::Failed);
 }
 
-TEST(ReplayEngineExportTest, TickFrameDoesNotAdvanceByWallTimeDuringExport) {
+TEST(ReplayEngineExportTest, ClientTickDoesNotAdvanceByWallTimeDuringExport) {
     ExportSession session;
     ASSERT_TRUE(session.start()) << session.error;
     ASSERT_TRUE(session.engine.beginExportTimeline(1));
-    session.engine.tickFrame(1.0f);
+    session.landSeek();
     ASSERT_TRUE(session.engine.finishExportTimelineInitialization());
 
     int const tickBefore = session.engine.getCurrentTick();
-    session.engine.tickFrame(5.0f);
+    session.engine.onClientUpdate({.steadyTimeNs = 5000000000LL});
+    session.engine.onClientTick({.deltaSeconds = 5.0});
     EXPECT_EQ(session.engine.getCurrentTick(), tickBefore);
     EXPECT_TRUE(session.engine.isPaused());
 }
@@ -268,34 +241,33 @@ TEST(ReplayEngineExportTest, CutSeekReinitializesWithSnapshotFlag) {
     ExportSession session;
     ASSERT_TRUE(session.start()) << session.error;
     ASSERT_TRUE(session.engine.beginExportTimeline(1));
-    session.engine.tickFrame(1.0f);
+    session.landSeek();
     ASSERT_TRUE(session.engine.finishExportTimelineInitialization());
-    int const snapshotsBefore = session.backend.snapshotCount;
+    auto const snapshotsBefore = fake::traceNativeChunks(session.ctx).size();
 
     ASSERT_TRUE(session.engine.beginExportCutSeek(4, true));
     EXPECT_TRUE(session.engine.isSeekPending());
     EXPECT_EQ(session.engine.prepareExportTick(4), ports::ReplayExportTickState::Waiting);
     EXPECT_EQ(session.engine.prepareExportTick(1), ports::ReplayExportTickState::Invalid);
 
-    session.engine.tickFrame(1.0f);
+    session.landSeek();
     EXPECT_EQ(session.engine.getCurrentTick(), 4);
-    EXPECT_GT(session.backend.snapshotCount, snapshotsBefore);
+    EXPECT_GT(fake::traceNativeChunks(session.ctx).size(), snapshotsBefore);
     EXPECT_EQ(session.engine.prepareExportTick(4), ports::ReplayExportTickState::Ready);
 
     // A cut that does not force a snapshot still lands, without another timeline notification.
     ASSERT_TRUE(session.engine.beginExportCutSeek(2, false));
-    EXPECT_EQ(session.backend.timelineNotifications, 1);
-    session.engine.tickFrame(0.0f);
+    EXPECT_EQ(session.calls("setExportTimelineActive"), 1);
+    session.landSeek();
     EXPECT_EQ(session.engine.getCurrentTick(), 2);
 }
 
 TEST(ReplayEngineExportTest, FailedSeekLatchesFailedUntilTimelineEnds) {
     ExportSession session;
-    // Two chunks of four ticks. Landing tick 1 leaves chunk 0 loaded, so a later backward cut into chunk 1 is a
-    // snapshot reload of a chunk that is not the loaded one.
+    // The cut must read a different chunk from the one already loaded.
     ASSERT_TRUE(session.start(4)) << session.error;
     ASSERT_TRUE(session.engine.beginExportTimeline(1));
-    session.engine.tickFrame(1.0f);
+    session.landSeek();
     ASSERT_TRUE(session.engine.finishExportTimelineInitialization());
 
     auto const archive = session.zip.archives.find(std::filesystem::path("memory/export_timeline.playback"));
@@ -304,33 +276,36 @@ TEST(ReplayEngineExportTest, FailedSeekLatchesFailedUntilTimelineEnds) {
     archive->second.insert_or_assign("chunk_1.bin", std::string("not-a-chunk"));
 
     ASSERT_TRUE(session.engine.beginExportCutSeek(5, true));
-    session.engine.tickFrame(1.0f);
+    session.engine.onClientTick({});
     // The reload reads the corrupt chunk and fails, so the export seek stays pending and the playhead stays at 1.
     EXPECT_TRUE(session.engine.isSeekPending());
     EXPECT_EQ(session.engine.getCurrentTick(), 1);
     EXPECT_EQ(session.engine.prepareExportTick(5), ports::ReplayExportTickState::Failed);
     EXPECT_FALSE(session.engine.isReadyForExport());
 
-    // The latch survives the unreadable chunk being the only failure, and end clears it.
+    // Update clears the outstanding seek while the export failure remains latched.
+    session.engine.onClientUpdate({});
+    EXPECT_FALSE(session.engine.isSeekPending());
     EXPECT_EQ(session.engine.prepareExportTick(5), ports::ReplayExportTickState::Failed);
     session.engine.endExportTimeline();
     EXPECT_FALSE(session.engine.isSeekPending());
-    EXPECT_EQ(session.engine.prepareExportTick(5), ports::ReplayExportTickState::Unavailable);
+    EXPECT_EQ(session.engine.exportPhase(), ReplayExportTimelinePhase::Inactive);
+    EXPECT_FALSE(session.engine.isExportSeekRequested());
 }
 
 TEST(ReplayEngineExportTest, DimensionPendingKeepsPrepareWaiting) {
     ExportSession session;
     ASSERT_TRUE(session.start()) << session.error;
     ASSERT_TRUE(session.engine.beginExportTimeline(1));
-    session.engine.tickFrame(1.0f);
+    session.landSeek();
 
-    session.backend.world.dimensionTransitionPending = true;
+    session.engine.driver().beginDimensionChange(1);
     EXPECT_TRUE(session.engine.isDimensionTransitionPending());
     EXPECT_EQ(session.engine.prepareExportTick(1), ports::ReplayExportTickState::Waiting);
     EXPECT_FALSE(session.engine.finishExportTimelineInitialization());
     EXPECT_FALSE(session.engine.isReadyForExport());
 
-    session.backend.world.dimensionTransitionPending = false;
+    session.completeDimensionChange();
     EXPECT_EQ(session.engine.prepareExportTick(1), ports::ReplayExportTickState::Ready);
 }
 
@@ -338,13 +313,13 @@ TEST(ReplayEngineExportTest, UnsettledInjectionKeepsPrepareWaiting) {
     ExportSession session;
     ASSERT_TRUE(session.start()) << session.error;
     ASSERT_TRUE(session.engine.beginExportTimeline(1));
-    session.engine.tickFrame(1.0f);
+    session.landSeek();
 
-    session.backend.settled = false;
+    fake::setChunkDrainStatus(session.ctx, Drain::HoldsReplay);
     EXPECT_EQ(session.engine.prepareExportTick(1), ports::ReplayExportTickState::Waiting);
     EXPECT_FALSE(session.engine.isReadyForExport());
 
-    session.backend.settled = true;
+    fake::setChunkDrainStatus(session.ctx, Drain::Idle);
     EXPECT_EQ(session.engine.prepareExportTick(1), ports::ReplayExportTickState::Ready);
     EXPECT_TRUE(session.engine.isReadyForExport());
 }
@@ -360,19 +335,19 @@ TEST(ReplayEngineExportTest, EndRestoresAndNotifiesTimelineOnce) {
     session.engine.endExportTimeline();
     EXPECT_FALSE(session.engine.isSeekPending());
     EXPECT_TRUE(session.engine.isPaused());
-    EXPECT_EQ(session.backend.timelineNotifications, 2);
-    EXPECT_FALSE(session.backend.timelineActive);
+    EXPECT_EQ(session.calls("setExportTimelineActive"), 2);
+    EXPECT_FALSE(fake::replayState(session.ctx).exportTimelineActive);
     EXPECT_EQ(session.engine.prepareExportTick(2), ports::ReplayExportTickState::Unavailable);
 
     // A second end is a no-op and does not notify again or touch the pause.
     session.engine.endExportTimeline();
-    EXPECT_EQ(session.backend.timelineNotifications, 2);
+    EXPECT_EQ(session.calls("setExportTimelineActive"), 2);
     EXPECT_TRUE(session.engine.isPaused());
     EXPECT_TRUE(session.engine.setPaused(false));
 
-    // Wall time moves the playhead again once the timeline is gone.
+    // A client tick moves the playhead again once the timeline is gone.
     int const before = session.engine.getCurrentTick();
-    session.engine.tickFrame(1.0f);
+    session.engine.onClientTick({});
     EXPECT_GT(session.engine.getCurrentTick(), before);
 }
 
@@ -407,42 +382,53 @@ TEST(ReplayEngineExportTest, IsReadyForExportRequiresJoinedReadySettledWorld) {
     ASSERT_TRUE(session.start()) << session.error;
     EXPECT_TRUE(session.engine.isReadyForExport());
 
-    session.backend.world.ready = false;
+    auto state         = game::client::sessionState(session.ctx);
+    state.networkReady = false;
+    fake::setSessionState(session.ctx, state);
     EXPECT_FALSE(session.engine.isReadyForExport());
-    session.backend.world.ready = true;
+    state.networkReady = true;
+    fake::setSessionState(session.ctx, state);
 
-    session.backend.settled = false;
+    fake::setChunkDrainStatus(session.ctx, Drain::HoldsReplay);
     EXPECT_FALSE(session.engine.isReadyForExport());
-    session.backend.settled = true;
+    fake::setChunkDrainStatus(session.ctx, Drain::Idle);
 
-    session.backend.world.dimensionTransitionPending = true;
+    session.engine.driver().beginDimensionChange(1);
     EXPECT_FALSE(session.engine.isReadyForExport());
-    session.backend.world.dimensionTransitionPending = false;
+    session.completeDimensionChange();
     EXPECT_TRUE(session.engine.isReadyForExport());
 
     session.engine.requestStop();
     EXPECT_FALSE(session.engine.isReadyForExport());
 }
 
-TEST(ReplayEngineExportTest, CurrentViewpointUsesBackendCapture) {
+TEST(ReplayEngineExportTest, CurrentViewpointUsesClientCapture) {
     ExportSession session;
     ASSERT_TRUE(session.start()) << session.error;
-    EXPECT_FALSE(session.engine.currentCameraViewpoint().has_value());
-
-    session.backend.captured = ports::CapturedCameraPose{4.0, 5.0, 6.0, 11.0f, -2.0f, 0.0f, 55.0f};
-    auto const viewpoint     = session.engine.currentCameraViewpoint();
+    auto const fallback = session.engine.currentCameraViewpoint();
+    ASSERT_TRUE(fallback);
+    game::CameraPose capture{
+        {4, 5, 6},
+        11,
+        -2,
+        0,
+        55,
+        true
+    };
+    fake::setClientCameraCapture(session.ctx, capture);
+    auto const viewpoint = session.engine.currentCameraViewpoint();
     ASSERT_TRUE(viewpoint.has_value());
     EXPECT_FLOAT_EQ(viewpoint->x, 4.0f);
     EXPECT_FLOAT_EQ(viewpoint->fov, 55.0f);
 
-    session.backend.captured->yaw = std::numeric_limits<float>::infinity();
-    EXPECT_FALSE(session.engine.currentCameraViewpoint().has_value());
+    capture.yaw = std::numeric_limits<float>::infinity();
+    fake::setClientCameraCapture(session.ctx, capture);
+    EXPECT_FALSE(session.engine.driver().captureClientCamera());
+    auto const restored = session.engine.currentCameraViewpoint();
+    ASSERT_TRUE(restored);
+    EXPECT_FLOAT_EQ(restored->yaw, fallback->yaw);
 }
 
-// Export ticks outside every camera clip fall back to the observer viewpoint
-// (OfflineRenderBoundary.cpp:107). PC reads the renderer camera, which the free-fly controller owns
-// (OfflineRenderPlatformPort.cpp:33). The runtime engine must report that same free-camera pose, not the
-// live local-player actor pose a scrub leaves parked on a keyframe.
 TEST(ReplayEngineExportTest, ExportObserverViewpointUsesFreeCameraNotLiveActor) {
     PlaybackSnapshotContext context{};
     context.hasView   = true;
@@ -453,13 +439,7 @@ TEST(ReplayEngineExportTest, ExportObserverViewpointUsesFreeCameraNotLiveActor) 
     context.viewPitch = 0.0f;
     context.fov       = 70.0f;
 
-    FakePlatformHost host;
-    host.gameVersion     = "1.26.60";
-    host.protocolVersion = 944;
-    ScopedFakePlatformHost scopedHost(host);
-    FakeZipArchive         zip;
-    ScopedFakeZipArchive   scopedZip(zip);
-
+    ExportSession         session;
     PlaybackArchiveWriter writer;
     writer.begin(
         PlaybackArchiveWriteOptions{
@@ -472,28 +452,20 @@ TEST(ReplayEngineExportTest, ExportObserverViewpointUsesFreeCameraNotLiveActor) 
     );
     writer.recordPacket(PacketIds::SetTime, "tick-marker");
     for (int i = 0; i < 8; ++i) writer.recordTick();
-    std::string error;
-    ASSERT_TRUE(writer.finishAndSave(zip, "memory/export_observer.playback", &error)) << error;
-
-    FakeGameRuntime runtime;
-    runtime.caps.worldLaunch  = true;
-    runtime.caps.packetReplay = true;
-    runtime.worldsRoot        = "memory/worlds";
-    runtime.inWorld           = false;
-    // Actor pose left by a scrub. Distinct from the free camera the editor shows.
-    runtime.livePose = ports::LivePose{1.50f, 50.72f, 102.50f, 90.0f, -15.0f, 60.0f, true};
-
-    GameRuntimeReplayBackend replayBackend(runtime);
-    ReplayEngine engine(replayBackend);
-    ASSERT_TRUE(engine.start("memory/export_observer.playback")) << "runtime engine failed to start";
-    // The second frame completes the dedicated world launch and primes the initial snapshot.
-    runtime.inWorld = true;
-    engine.tickFrame(0.25f);
-    engine.tickFrame(0.25f);
+    ASSERT_TRUE(writer.finishAndSave(session.zip, "memory/export_observer.playback", &session.error)) << session.error;
+    game::CameraPose const actor{
+        {1.50f, 50.72f, 102.50f},
+        90,
+        -15,
+        0,
+        60,
+        true
+    };
+    fake::setLiveCameraPose(session.ctx, actor);
+    ASSERT_TRUE(session.open("memory/export_observer.playback"));
+    auto& engine = session.engine;
     EXPECT_TRUE(engine.isPaused());
-    EXPECT_TRUE(runtime.simulationPaused);
-    // The primed snapshot stays queued, so the world is not settled. Export still asks for the observer
-    // viewpoint at the start tick (OfflineRenderBoundary.cpp:107), and that query must not wait on settle.
+    EXPECT_TRUE(fake::replayState(session.ctx).levelSimPaused);
 
     auto const viewpoint = engine.currentCameraViewpoint();
     ASSERT_TRUE(viewpoint.has_value());
@@ -503,35 +475,36 @@ TEST(ReplayEngineExportTest, ExportObserverViewpointUsesFreeCameraNotLiveActor) 
     EXPECT_FLOAT_EQ(viewpoint->yaw, 0.0f);
     EXPECT_FLOAT_EQ(viewpoint->pitch, 0.0f);
     EXPECT_FLOAT_EQ(viewpoint->fov, 70.0f);
-    EXPECT_NE(viewpoint->x, runtime.livePose.x);
-    EXPECT_NE(viewpoint->y, runtime.livePose.y);
+    EXPECT_NE(viewpoint->x, actor.position.x);
+    EXPECT_NE(viewpoint->y, actor.position.y);
 }
 
 TEST(ReplayEngineExportTest, UpdateExportObserverMovesOnlyWhileExporting) {
     ExportSession session;
     ASSERT_TRUE(session.start()) << session.error;
     keyframe::CameraRenderState const pose{8.0f, 9.0f, 10.0f, 20.0f, 1.0f, 0.0f, 50.0f};
+    fake::clearTrace(session.ctx);
 
     session.engine.updateExportObserver(pose);
-    EXPECT_EQ(session.backend.observerMoves, 0);
+    EXPECT_EQ(session.calls("setObserverPosition"), 0);
 
     ASSERT_TRUE(session.engine.beginExportTimeline(1));
     session.engine.updateExportObserver(pose);
-    EXPECT_EQ(session.backend.observerMoves, 1);
-    EXPECT_FLOAT_EQ(session.backend.lastObserver.x, 8.0f);
+    EXPECT_EQ(session.calls("setObserverPosition"), 1);
+    auto const observer = fake::replayState(session.ctx).view.observer;
+    ASSERT_TRUE(observer);
+    EXPECT_FLOAT_EQ(observer->position.x, 8.0f);
 
-    session.backend.world.dimensionTransitionPending = true;
+    session.engine.driver().beginDimensionChange(1);
     session.engine.updateExportObserver(pose);
-    EXPECT_EQ(session.backend.observerMoves, 1);
+    EXPECT_EQ(session.calls("setObserverPosition"), 1);
 
-    session.backend.world.dimensionTransitionPending = false;
-    session.backend.world.joined                     = false;
-    session.backend.world.ready                      = false;
+    session.engine.driver().leaveReplayWorld();
     session.engine.updateExportObserver(pose);
-    EXPECT_EQ(session.backend.observerMoves, 1);
+    EXPECT_EQ(session.calls("setObserverPosition"), 1);
 }
 
-TEST(ReplayEngineExportTest, ThirdPersonViewClipsAgainstBackendRay) {
+TEST(ReplayEngineExportTest, ThirdPersonViewClipsAgainstClientRay) {
     ExportSession session;
     ASSERT_TRUE(session.start()) << session.error;
     keyframe::CameraRenderState const eye{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 70.0f};
@@ -539,8 +512,8 @@ TEST(ReplayEngineExportTest, ThirdPersonViewClipsAgainstBackendRay) {
     auto const full = session.engine.thirdPersonView(eye);
     EXPECT_NEAR(full.z, -4.0f, 0.001f);
 
-    session.backend.clipHit = state::editing::model::Vec3{0.0f, 0.0f, -1.0f};
-    auto const clipped      = session.engine.thirdPersonView(eye);
+    fake::setCameraRayClip(session.ctx, model::Vec3{0, 0, -1});
+    auto const clipped = session.engine.thirdPersonView(eye);
     EXPECT_NEAR(clipped.z, -1.0f, 0.001f);
     EXPECT_GT(clipped.z, full.z);
     EXPECT_LT(clipped.z, eye.z);
@@ -550,16 +523,24 @@ TEST(ReplayEngineExportTest, SetShotSubjectInvalidatesVisibilityOnChange) {
     ExportSession session;
     ASSERT_TRUE(session.start()) << session.error;
 
+    model::SceneVisibility visibility;
+    visibility.hideParticles = true;
+    auto const apply         = [&] { session.engine.applyEntityVisibility(visibility, 1); };
+    apply();
+    fake::clearTrace(session.ctx);
     session.engine.setShotSubject(std::string("actor-1"));
     EXPECT_TRUE(session.engine.userReplaySubjectChoice().empty());
-    EXPECT_EQ(session.backend.visibilityInvalidations, 1);
+    apply();
+    EXPECT_EQ(session.calls("setParticlesHidden"), 1);
 
     session.engine.setShotSubject(std::string("actor-1"));
-    EXPECT_EQ(session.backend.visibilityInvalidations, 1);
+    apply();
+    EXPECT_EQ(session.calls("setParticlesHidden"), 1);
 
     session.engine.setShotSubject(std::nullopt);
     EXPECT_TRUE(session.engine.userReplaySubjectChoice().empty());
-    EXPECT_EQ(session.backend.visibilityInvalidations, 2);
+    apply();
+    EXPECT_EQ(session.calls("setParticlesHidden"), 2);
 }
 
 TEST(ReplayEngineExportTest, PersonShotSamplesOverrideAndRestoresPersistentSubject) {
@@ -599,10 +580,10 @@ TEST(ReplayEngineExportTest, PersonShotSamplesOverrideAndRestoresPersistentSubje
     writer.recordTick();
     ASSERT_TRUE(writer.finishAndSave(session.zip, "memory/export_subjects.playback", &session.error)) << session.error;
     auto& engine = session.engine;
-    ASSERT_TRUE(engine.start("memory/export_subjects.playback"));
+    ASSERT_TRUE(session.open("memory/export_subjects.playback"));
     engine.setReplaySubjectChoice(user);
     ASSERT_TRUE(engine.beginExportTimeline(1));
-    engine.tickFrame(0.0f);
+    session.landSeek();
     ASSERT_TRUE(engine.finishExportTimelineInitialization());
 
     auto const checkPose = [&](float expectedX) {
@@ -626,18 +607,21 @@ TEST(ReplayEngineExportTest, ExportObserverAndFramePublishMatchingListenerAndRec
     auto& engine = session.engine;
     engine.setReplaySubjectChoice("actor-2");
     ASSERT_TRUE(engine.beginExportTimeline(1));
-    engine.tickFrame(0.0f);
+    session.landSeek();
     ASSERT_TRUE(engine.finishExportTimelineInitialization());
 
     auto const checkFeedback = [&](keyframe::CameraRenderState const& pose, bool following, bool firstPerson) {
-        auto const& backend = session.backend;
-        EXPECT_TRUE(backend.listener.valid);
-        EXPECT_FLOAT_EQ(backend.listener.x, pose.x);
-        EXPECT_FLOAT_EQ(backend.listener.y, pose.y);
-        EXPECT_FLOAT_EQ(backend.listener.z, pose.z);
-        EXPECT_EQ(backend.listener.followingRecorder, following);
-        EXPECT_EQ(backend.followingRecorder, following);
-        EXPECT_EQ(backend.recorderFirstPerson, firstPerson);
+        auto const listener = fake::replayState(session.ctx).listener;
+        EXPECT_TRUE(listener.valid);
+        EXPECT_FLOAT_EQ(listener.x, pose.x);
+        EXPECT_FLOAT_EQ(listener.y, pose.y);
+        EXPECT_FLOAT_EQ(listener.z, pose.z);
+        EXPECT_EQ(listener.followingRecorder, following);
+        engine.setExportCameraViewpoint(pose);
+        engine.onClientUpdate({});
+        auto const render = engine.observerRenderSnapshot();
+        EXPECT_EQ(render.followingRecorder, following);
+        EXPECT_EQ(render.followingRecorder && !render.thirdPerson, firstPerson);
     };
     keyframe::CameraRenderState const eye{8.0f, 9.0f, 10.0f, 20.0f, 1.0f, 0.0f, 50.0f};
     keyframe::CameraRenderState const orbit{12.0f, 13.0f, 14.0f, 20.0f, 1.0f, 0.0f, 50.0f};
@@ -647,7 +631,7 @@ TEST(ReplayEngineExportTest, ExportObserverAndFramePublishMatchingListenerAndRec
 
     engine.setExportCompatCamera(CameraKeyframeMode::ThirdPerson, std::string{});
     engine.setExportCameraViewpoint(orbit);
-    engine.tickFrame(0.0f);
+    engine.onClientUpdate({});
     checkFeedback(orbit, true, false);
 
     engine.setExportCompatCamera(CameraKeyframeMode::FirstPerson, std::nullopt);
@@ -659,10 +643,11 @@ TEST(ReplayEngineExportTest, CompatCameraIsStoredAndPublishStaysNoOp) {
     ExportSession session;
     ASSERT_TRUE(session.start()) << session.error;
 
+    fake::clearTrace(session.ctx);
     session.engine.setExportCompatCamera(CameraKeyframeMode::ThirdPerson, std::string("actor-2"));
     session.engine.publishCompatSnapshot();
-    EXPECT_EQ(session.backend.timelineNotifications, 0);
-    EXPECT_EQ(session.backend.observerMoves, 0);
+    EXPECT_EQ(session.calls("setExportTimelineActive"), 0);
+    EXPECT_EQ(session.calls("setObserverPosition"), 0);
 
     // Storing the same shot again must not disturb an active timeline.
     ASSERT_TRUE(session.engine.beginExportTimeline(1));
@@ -670,52 +655,54 @@ TEST(ReplayEngineExportTest, CompatCameraIsStoredAndPublishStaysNoOp) {
     EXPECT_TRUE(session.engine.isSeekPending());
 }
 
-TEST(ReplayEngineExportTest, NonExportTickFrameStillAdvancesAndIgnoresSeekFailure) {
+TEST(ReplayEngineExportTest, NonExportClientTickAdvancesAndFailedPreviewSeekStopsPlayback) {
     ExportSession session;
-    ASSERT_TRUE(session.start()) << session.error;
+    ASSERT_TRUE(session.start(4)) << session.error;
     ASSERT_TRUE(session.engine.setPaused(false));
 
     int const before = session.engine.getCurrentTick();
-    session.engine.tickFrame(1.0f);
+    session.engine.onClientUpdate({});
+    EXPECT_EQ(session.engine.getCurrentTick(), before);
+    session.engine.onClientTick({});
     EXPECT_GT(session.engine.getCurrentTick(), before);
     EXPECT_FALSE(session.engine.isPaused());
 
-    // A failed preview seek still moves the playhead and does not latch the export failure flag.
-    auto const archive = session.zip.archives.find(std::filesystem::path("memory/export_timeline.playback"));
-    ASSERT_NE(archive, session.zip.archives.end());
-    archive->second.erase("chunk_0.bin");
     session.engine.requestSeek(3);
-    session.engine.tickFrame(0.0f);
+    EXPECT_TRUE(session.engine.isSeekPending());
+    session.landSeek();
     EXPECT_EQ(session.engine.getCurrentTick(), 3);
     EXPECT_FALSE(session.engine.isSeekPending());
     EXPECT_EQ(session.engine.prepareExportTick(3), ports::ReplayExportTickState::Unavailable);
     EXPECT_TRUE(session.engine.isReadyForExport());
+
+    auto const archive = session.zip.archives.find(std::filesystem::path("memory/export_timeline.playback"));
+    ASSERT_NE(archive, session.zip.archives.end());
+    ASSERT_EQ(archive->second.erase("chunk_1.bin"), 1u);
+    session.engine.requestSeek(5);
+    session.engine.onClientTick({});
+    session.engine.onClientUpdate({});
+    EXPECT_FALSE(session.engine.isActive());
+    EXPECT_FALSE(session.engine.isSeekPending());
+    EXPECT_EQ(session.engine.prepareExportTick(5), ports::ReplayExportTickState::Unavailable);
 }
 
 TEST(ReplayEngineExportTest, PrepareExportTickResamplesSettlementAfterStepping) {
     ExportSession session;
     ASSERT_TRUE(session.start(20, true)) << session.error;
-    ASSERT_FALSE(session.backend.capabilities().usesClientTickLoop);
     ASSERT_TRUE(session.engine.beginExportTimeline(1));
-    session.engine.tickFrame(1.0f);
+    session.landSeek();
     ASSERT_EQ(session.engine.prepareExportTick(1), ports::ReplayExportTickState::Ready);
     ASSERT_TRUE(session.engine.finishExportTimelineInitialization());
-    ASSERT_TRUE(session.backend.isReplaySettled());
-
-    int const packetsBefore              = session.backend.gamePacketCount;
-    session.backend.unsettleOnGamePacket = true;
-
-    // Stepping tick 2 dispatches applyGamePacket, which unsettles the backend. prepareExportTick must resample
-    // settlement after stepping and return Waiting until the post-step injection settles.
-    EXPECT_EQ(session.engine.prepareExportTick(2), ports::ReplayExportTickState::Waiting);
-    EXPECT_EQ(session.engine.getCurrentTick(), 2);
-    EXPECT_GT(session.backend.gamePacketCount, packetsBefore);
-    EXPECT_FALSE(session.backend.isReplaySettled());
-
-    EXPECT_EQ(session.engine.prepareExportTick(2), ports::ReplayExportTickState::Waiting);
-    EXPECT_EQ(session.engine.getCurrentTick(), 2);
-
-    session.backend.settled = true;
+    auto&      engine        = session.engine;
+    auto const packetsBefore = fake::sentPacketCount(session.ctx);
+    EXPECT_EQ(engine.prepareExportTick(2), ports::ReplayExportTickState::Waiting);
+    EXPECT_EQ(fake::sentPacketCount(session.ctx), packetsBefore);
+    engine.onClientTick({});
+    EXPECT_EQ(engine.getCurrentTick(), 2);
+    EXPECT_FALSE(engine.driver().isReplaySettled());
+    EXPECT_EQ(engine.prepareExportTick(2), ports::ReplayExportTickState::Waiting);
+    engine.onClientUpdate({});
+    EXPECT_GT(fake::sentPacketCount(session.ctx), packetsBefore);
     EXPECT_EQ(session.engine.prepareExportTick(2), ports::ReplayExportTickState::Ready);
     EXPECT_TRUE(session.engine.isReadyForExport());
 }
@@ -723,27 +710,24 @@ TEST(ReplayEngineExportTest, PrepareExportTickResamplesSettlementAfterStepping) 
 TEST(ReplayEngineExportTest, PrepareExportTickAdvancesAcrossMultiTickGapInContinuousMode) {
     ExportSession session;
     ASSERT_TRUE(session.start()) << session.error;
-    ASSERT_FALSE(session.backend.capabilities().usesClientTickLoop);
     ASSERT_TRUE(session.engine.beginExportTimeline(1));
-    session.engine.tickFrame(1.0f);
+    session.landSeek();
     ASSERT_EQ(session.engine.prepareExportTick(1), ports::ReplayExportTickState::Ready);
     ASSERT_TRUE(session.engine.finishExportTimelineInitialization());
 
-    int const startTick      = session.engine.getCurrentTick();
-    int const advancesBefore = session.backend.tickAdvanceCount;
-
-    EXPECT_EQ(session.engine.prepareExportTick(startTick + 3), ports::ReplayExportTickState::Waiting);
-    EXPECT_EQ(session.engine.getCurrentTick(), startTick + 1);
-    EXPECT_EQ(session.backend.tickAdvanceCount, advancesBefore + 1);
-
-    EXPECT_EQ(session.engine.prepareExportTick(startTick + 3), ports::ReplayExportTickState::Waiting);
-    EXPECT_EQ(session.engine.getCurrentTick(), startTick + 2);
-    EXPECT_EQ(session.backend.tickAdvanceCount, advancesBefore + 2);
-
+    int const startTick = session.engine.getCurrentTick();
+    auto&     engine    = session.engine;
+    for (int i = 1; i <= 3; ++i) {
+        EXPECT_EQ(engine.prepareExportTick(startTick + 3), ports::ReplayExportTickState::Waiting);
+        engine.onClientUpdate({});
+        EXPECT_EQ(engine.getCurrentTick(), startTick + i - 1);
+        engine.onClientTick({});
+        EXPECT_EQ(engine.getAppliedReplayTick(), startTick + i);
+    }
+    engine.onClientUpdate({});
     EXPECT_EQ(session.engine.prepareExportTick(startTick + 3), ports::ReplayExportTickState::Ready);
     EXPECT_EQ(session.engine.getCurrentTick(), startTick + 3);
     EXPECT_EQ(session.engine.getAppliedReplayTick(), startTick + 3);
-    EXPECT_EQ(session.backend.tickAdvanceCount, advancesBefore + 3);
 }
 
 } // namespace

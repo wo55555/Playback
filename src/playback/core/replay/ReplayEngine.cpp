@@ -24,6 +24,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
+#include <format>
 #include <iterator>
 #include <utility>
 
@@ -124,7 +126,8 @@ struct SpawnAndCameraSeed {
         || (sawStack && recordedPacketDeclaresServerPacks(protocol::PacketIds::ResourcePackStack, latestStack));
 }
 
-[[nodiscard]] std::optional<ports::ReplayArchiveContext> readArchiveContext(
+[[nodiscard]] std::optional<ReplayArchiveContext> readArchiveContext(
+    game::Context&               mContext,
     ReplayArchiveDispatch&       dispatch,
     std::filesystem::path const& filePath,
     ReplayWorldSpec*             spec = nullptr
@@ -136,20 +139,28 @@ struct SpawnAndCameraSeed {
     if (entry.status == ports::ZipEntryReadStatus::Ok) {
         auto const index = io::packs::parseEmbeddedPackIndex(entry.data);
         if (!index) {
-            ports::logWarn("ReplayEngine: malformed resource_packs/index.json in {}", util::pathToUtf8(filePath));
+            game::system::log(
+                mContext,
+                game::LogLevel::Warn,
+                std::format("ReplayEngine: malformed resource_packs/index.json in {}", util::pathToUtf8(filePath))
+            );
             return std::nullopt;
         }
         hasEmbeddedPacks = !index->folders.empty();
     } else if (entry.status != ports::ZipEntryReadStatus::NotFound) {
-        ports::logWarn(
-            "ReplayEngine: cannot read resource_packs/index.json in {}: {}",
-            util::pathToUtf8(filePath),
-            entry.status == ports::ZipEntryReadStatus::TooLarge ? "index too large" : entry.error
+        game::system::log(
+            mContext,
+            game::LogLevel::Warn,
+            std::format(
+                "ReplayEngine: cannot read resource_packs/index.json in {}: {}",
+                util::pathToUtf8(filePath),
+                entry.status == ports::ZipEntryReadStatus::TooLarge ? "index too large" : entry.error
+            )
         );
         return std::nullopt;
     }
 
-    ports::ReplayArchiveContext context{};
+    ReplayArchiveContext context{};
     context.filePath              = filePath;
     context.meta                  = dispatch.meta();
     context.usingPersistentChunks = dispatch.usingPersistentChunks();
@@ -172,7 +183,7 @@ struct SpawnAndCameraSeed {
     return context;
 }
 
-// BlockPos(Vec3) floors toward -inf (Minecraft.Windows.exe 26.60, floorf then cvttss2si at RVA 0x74F4EA2).
+// Block coordinates round toward negative infinity.
 // The player then stands at the block centre, so a recorded 0.5 stays in block 0 instead of rounding to 1.
 [[nodiscard]] int32_t recordedPositionToSpawnBlock(float value) noexcept {
     if (!std::isfinite(value)) {
@@ -262,10 +273,8 @@ interpolateLegacySamples(std::vector<LegacyReplaySample> const& samples, double 
     };
 }
 
-[[nodiscard]] ports::LivePose readBackendLivePose(ports::IReplayBackend const& backend) {
-    auto const live = backend.readLivePose();
-    if (live.valid || backend.capabilities().usesFreeCameraViewpoint) return live;
-    if (auto const cap = backend.captureClientCamera()) {
+[[nodiscard]] ports::LivePose capturedView(WorldDriver const& driver) {
+    if (auto const cap = driver.captureClientCamera()) {
         return ports::LivePose{
             .x     = static_cast<float>(cap->x),
             .y     = static_cast<float>(cap->y),
@@ -281,48 +290,120 @@ interpolateLegacySamples(std::vector<LegacyReplaySample> const& samples, double 
 
 using CameraMode = state::editing::model::CameraKeyframeMode;
 
-void publishCameraFeedback(
-    ports::IReplayBackend&     backend,
-    CameraMode                 mode,
-    bool                       followingRecorder,
-    ports::AudioListenerSample listener
-) {
+void publishCameraFeedback(WorldDriver& driver, CameraMode mode, bool followingRecorder, AudioListenerSample listener) {
     listener.followingRecorder = followingRecorder;
     auto const policy          = playback::core::replay::evaluateCameraModeSubjectPolicy(mode);
-    backend.setFollowingRecorder(followingRecorder, followingRecorder && policy.hideSubject);
-    backend.setAudioListenerSample(listener);
+    driver.setFollowingRecorder(followingRecorder, followingRecorder && policy.hideSubject);
+    driver.setAudioListenerSample(listener);
 }
 
 } // namespace
 
-ReplayEngine::ReplayEngine(ports::IReplayBackend& backend) : mBackend(backend) {}
+// Callback copies may outlive the engine. Close invalidates their epoch and waits without holding engine locks.
+struct ReplayEngine::CallbackGate {
+    std::mutex              lifecycle;
+    std::mutex              mutex;
+    std::condition_variable idle;
+    uint64_t                epoch{};
+    unsigned                inFlight{};
+    bool                    open{true};
+
+    template <class Fn>
+    void invoke(Fn fn, std::optional<uint64_t> expected = std::nullopt) {
+        {
+            std::lock_guard lock(mutex);
+            if (!open || (expected && *expected != epoch)) return;
+            ++inFlight;
+        }
+        struct Lease {
+            CallbackGate& gate;
+            ~Lease() {
+                std::lock_guard lock(gate.mutex);
+                if (--gate.inFlight == 0 && !gate.open) gate.idle.notify_all();
+            }
+        } lease{*this};
+        fn();
+    }
+};
+
+ReplayEngine::ReplayEngine(game::Context& context)
+: mContext(context),
+  mDriver{context},
+  mIngress(std::make_shared<CallbackGate>()) {}
+
+void ReplayEngine::openIngress() {
+    std::lock_guard lifecycle(mIngress->lifecycle);
+    std::lock_guard lock(mIngress->mutex);
+    mIngress->open = true;
+}
+
+void ReplayEngine::closeIngress() {
+    std::lock_guard  lifecycle(mIngress->lifecycle);
+    std::unique_lock lock(mIngress->mutex);
+    mIngress->open = false;
+    ++mIngress->epoch;
+    mIngress->idle.wait(lock, [this] { return mIngress->inFlight == 0; });
+}
+
+void ReplayEngine::onClientTick(game::TickSample const&) {
+    mIngress->invoke([this] { tickClientTick(); });
+}
+
+void ReplayEngine::onClientUpdate(game::ClientUpdateSample const&) {
+    mIngress->invoke([this] { updateControlPlane(); });
+}
+
+void ReplayEngine::handleSessionChanged(game::SessionState const& session) {
+    if (!session.inWorld && mLiveSessionAtomic.load(std::memory_order_acquire)) notifyLiveWorldExited();
+}
+
+void ReplayEngine::onSessionChanged(game::SessionState const& session) {
+    mIngress->invoke([this, &session] { handleSessionChanged(session); });
+}
+
+game::IngressCallbacks ReplayEngine::makeIngressCallbacks() {
+    auto                   gate = mIngress;
+    std::lock_guard        lock(gate->mutex);
+    auto const             epoch = gate->epoch;
+    game::IngressCallbacks callbacks{};
+    callbacks.onClientTick = [gate, epoch, this](game::TickSample const&) {
+        gate->invoke([this] { tickClientTick(); }, epoch);
+    };
+    callbacks.onClientUpdate = [gate, epoch, this](game::ClientUpdateSample const&) {
+        gate->invoke([this] { updateControlPlane(); }, epoch);
+    };
+    callbacks.onSessionChanged = [gate, epoch, this](game::SessionState const& session) {
+        gate->invoke([this, &session] { handleSessionChanged(session); }, epoch);
+    };
+    return callbacks;
+}
 
 void ReplayEngine::publishDispatch(bool newSession) {
     if (newSession) mLastLifecycleTick = std::chrono::steady_clock::now();
-    auto  next                     = std::make_shared<PublishedDispatchSnapshot>();
-    auto& d                        = *mDispatch;
-    next->isOpen                   = d.isOpen();
-    next->dispatchBindingRevision  = d.bindingRevision();
-    next->currentChunkIndex        = d.currentChunkIndex();
-    next->hasPendingChunkBoundary  = d.hasPendingChunkBoundary();
-    next->hasDeferredSnapshot      = d.hasDeferredSnapshot();
-    next->hasInterruptedTick       = d.hasInterruptedTick();
-    next->readersExhausted         = d.readersExhausted();
-    next->appliedTick              = d.appliedTick();
-    next->totalTicks               = d.schedule().totalTicks();
-    next->dimensionTransitionTicks = d.schedule().dimensionTransitionTicks();
-    next->compatibilityReport      = d.compatibilityReport();
-    next->initialCameraPose        = d.initialCameraPose();
+    auto  next   = std::make_shared<PublishedDispatchSnapshot>();
+    auto& d      = *mDispatch;
+    next->isOpen = d.isOpen();
     if (next->isOpen) {
-        next->players            = d.replayPlayers();
-        next->entities           = d.replayEntities();
-        next->worldEntities      = d.snapshotWorldEntities();
-        auto& poses              = *next->poses;
-        poses.mRoster            = d.mRoster;
-        poses.mHasLatestPose     = d.mHasLatestPose;
-        poses.mLatestPose        = d.mLatestPose;
-        poses.mEntityPoses       = d.mEntityPoses;
-        poses.mPlayerUuidChoices = d.mPlayerUuidChoices;
+        next->dispatchBindingRevision  = d.bindingRevision();
+        next->currentChunkIndex        = d.currentChunkIndex();
+        next->hasPendingChunkBoundary  = d.hasPendingChunkBoundary();
+        next->hasDeferredSnapshot      = d.hasDeferredSnapshot();
+        next->hasInterruptedTick       = d.hasInterruptedTick();
+        next->readersExhausted         = d.readersExhausted();
+        next->appliedTick              = d.appliedTick();
+        next->totalTicks               = d.schedule().totalTicks();
+        next->dimensionTransitionTicks = d.schedule().dimensionTransitionTicks();
+        next->compatibilityReport      = d.compatibilityReport();
+        next->initialCameraPose        = d.initialCameraPose();
+        next->players                  = d.replayPlayers();
+        next->entities                 = d.replayEntities();
+        next->worldEntities            = d.snapshotWorldEntities();
+        auto& poses                    = *next->poses;
+        poses.mRoster                  = d.mRoster;
+        poses.mHasLatestPose           = d.mHasLatestPose;
+        poses.mLatestPose              = d.mLatestPose;
+        poses.mEntityPoses             = d.mEntityPoses;
+        poses.mPlayerUuidChoices       = d.mPlayerUuidChoices;
         std::swap(static_cast<EntityPoseHistory&>(poses.mPoseHistory), static_cast<EntityPoseHistory&>(d.mPoseHistory));
     }
     std::shared_ptr<PublishedDispatchSnapshot const> retired;
@@ -346,10 +427,11 @@ void ReplayEngine::publishDispatch(bool newSession) {
 }
 
 ReplayEngine::~ReplayEngine() {
+    closeIngress();
     std::lock_guard owner(mArchiveOwnerMutex);
     mActive.store(false, std::memory_order_release);
     audio::external::stopPreview();
-    audio::preview::reset();
+    (void)audio::preview::reset();
     mDispatch->close();
 }
 
@@ -365,23 +447,39 @@ void ReplayEngine::setSaveLayoutPreferencesCallback(SaveLayoutPreferencesFn fn) 
     mSaveLayoutFn = std::move(fn);
 }
 
-void ReplayEngine::sweepOrphanWorldsIfIdle() { mBackend.sweepOrphanWorldsIfIdle(); }
+void ReplayEngine::sweepOrphanWorldsIfIdle() { mDriver.sweepOrphanWorldsIfIdle(); }
+
+bool ReplayEngine::requireClientTick() const {
+    auto const caps = game::client::capabilitySnapshot(mContext);
+    if (caps.clientTick.available) return true;
+    game::system::log(
+        mContext,
+        game::LogLevel::Error,
+        std::format(
+            "ReplayEngine: version={} primitive=clientTick reason={}",
+            game::system::gameVersion(mContext),
+            caps.clientTick.reason.empty() ? "clientTick capability unavailable" : caps.clientTick.reason
+        )
+    );
+    return false;
+}
 
 void ReplayEngine::enterLiveSession() {
     std::lock_guard owner(mArchiveOwnerMutex);
+    if (!requireClientTick()) return;
     if (isReplayWorldTransitioning()) {
         return;
     }
 
     if (!mActive.load(std::memory_order_acquire)) {
         mLiveWorldExitPending.store(false, std::memory_order_release);
+        mDriver.enterLiveSession();
     }
-    ports::LivePose const                   livePose     = readBackendLivePose(mBackend);
-    std::vector<ports::WorldEntitySnapshot> liveEntities = mBackend.queryWorldEntities();
-    std::string const                       gameVer      = ports::platformHost().currentGameVersion();
-    int const                               protoVer     = ports::platformHost().currentProtocolVersion();
+    ports::LivePose const            livePose     = capturedView(mDriver);
+    std::vector<WorldEntitySnapshot> liveEntities = mDriver.queryWorldEntities();
+    std::string const                gameVer      = game::system::gameVersion(mContext);
+    int const                        protoVer     = game::system::protocolVersion(mContext);
 
-    bool resetLifecycle = false;
     if (!mActive.load(std::memory_order_acquire)) {
         mDispatch->close();
         publishDispatch(true);
@@ -447,13 +545,15 @@ void ReplayEngine::enterLiveSession() {
             mSawWorldActive = false;
             mPendingSeekTick.reset();
             mClock.reset(600, true);
+            mClientTickClock.reset();
+            mClientTickClock.freezePartial(0.0f);
+            mPreviewPlayheadTick     = 0;
             mLastNotifiedPaused      = mClock.isPaused();
             mFullscreenNativeControl = false;
             mCamera.reset();
             mCamera.seedFreeCamera(s0.x, s0.y, s0.z, s0.yaw, s0.pitch, s0.fov);
             mSeekPending.store(false, std::memory_order_release);
             mActive.store(true, std::memory_order_release);
-            resetLifecycle = true;
         } else if (livePose.valid) {
             mCamera.syncFreeCameraFromLivePose(livePose);
         }
@@ -461,8 +561,6 @@ void ReplayEngine::enterLiveSession() {
         mCachedLiveEntities = std::move(liveEntities);
         syncAtomicsLocked();
     }
-
-    if (resetLifecycle) mBackend.resetWorldLifecycle();
 }
 
 void ReplayEngine::exitLiveSession() { requestStop(); }
@@ -471,6 +569,11 @@ void ReplayEngine::notifyLiveWorldExited() noexcept { mLiveWorldExitPending.stor
 
 bool ReplayEngine::start(std::filesystem::path const& filePath) {
     std::lock_guard owner(mArchiveOwnerMutex);
+    return startOwned(filePath);
+}
+
+bool ReplayEngine::startOwned(std::filesystem::path const& filePath) {
+    if (!requireClientTick()) return false;
     if (filePath.empty() || isReplayWorldTransitioning()) {
         return false;
     }
@@ -481,8 +584,8 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
         legacyLoader = mLegacyLoader;
     }
 
-    std::string const runtimeGameVer  = ports::platformHost().currentGameVersion();
-    int const         runtimeProtoVer = ports::platformHost().currentProtocolVersion();
+    std::string const runtimeGameVer  = game::system::gameVersion(mContext);
+    int const         runtimeProtoVer = game::system::protocolVersion(mContext);
 
     auto staged                    = std::make_unique<ReplayArchiveDispatch>();
     staged->mPoseHistory.recording = true;
@@ -534,27 +637,35 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
 
     bool hasServerPacks = false;
     if (archiveOpened) {
-        auto const archiveCtx = readArchiveContext(*staged, filePath, &spec);
-        if (!archiveCtx || !mBackend.onArchiveOpened(*archiveCtx, &archiveErr)) return false;
+        auto const archiveCtx = readArchiveContext(mContext, *staged, filePath, &spec);
+        if (!archiveCtx || !mDriver.onArchiveOpened(*archiveCtx, &archiveErr)) return false;
         hasServerPacks = archiveCtx->hasServerResourcePacks;
     }
 
     if (!archiveOpened) {
         if (!legacyLoader || !isLegacyReplayArchive(filePath)) {
-            ports::logWarn(
-                "ReplayEngine: failed to open archive {}: {}",
-                util::pathToUtf8(filePath),
-                archiveErr.empty() ? "unknown error" : archiveErr
+            game::system::log(
+                mContext,
+                game::LogLevel::Warn,
+                std::format(
+                    "ReplayEngine: failed to open archive {}: {}",
+                    util::pathToUtf8(filePath),
+                    archiveErr.empty() ? "unknown error" : archiveErr
+                )
             );
             return false;
         }
 
         std::string legacyErr;
         if (!legacyLoader(filePath, legacyData, legacyErr, runtimeGameVer, runtimeProtoVer)) {
-            ports::logWarn(
-                "ReplayEngine: failed to load replay {}: {}",
-                util::pathToUtf8(filePath),
-                legacyErr.empty() ? archiveErr : legacyErr
+            game::system::log(
+                mContext,
+                game::LogLevel::Warn,
+                std::format(
+                    "ReplayEngine: failed to load replay {}: {}",
+                    util::pathToUtf8(filePath),
+                    legacyErr.empty() ? archiveErr : legacyErr
+                )
             );
             return false;
         }
@@ -586,7 +697,7 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
     }
 
     if (archiveOpened) {
-        mBackend.setPacketCaptureEnabled(false);
+        mDriver.setPacketCaptureEnabled(false);
     }
 
     bool const disablePacks = hasServerPacks && ports::platformHost().withConfigLock([](auto const& config) {
@@ -597,15 +708,19 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
     }
 
     std::string worldErr;
-    if (!mBackend.enterReplayWorld(spec, &worldErr)) {
-        ports::logWarn(
-            "ReplayEngine: enterReplayWorld failed for {}: {}",
-            util::pathToUtf8(filePath),
-            worldErr.empty() ? "unknown error" : worldErr
+    if (!mDriver.enterReplayWorld(spec, &worldErr)) {
+        game::system::log(
+            mContext,
+            game::LogLevel::Warn,
+            std::format(
+                "ReplayEngine: enterReplayWorld failed for {}: {}",
+                util::pathToUtf8(filePath),
+                worldErr.empty() ? "unknown error" : worldErr
+            )
         );
         mDispatch->close();
         publishDispatch();
-        if (exportPhase() != ReplayExportTimelinePhase::Inactive) mBackend.cancelSeekDrain();
+        if (exportPhase() != ReplayExportTimelinePhase::Inactive) mDriver.cancelSeekDrain();
         std::lock_guard lock(mMutex);
         clearSessionStateLocked();
         return false;
@@ -635,7 +750,8 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
 
         mClock.reset(totalTicks, true);
         mClientTickClock.reset();
-        mFrameFailureHandled          = false;
+        mClientTickClock.freezePartial(0.0f);
+        mWorldFailureHandled          = false;
         mPreviewPlayheadTick          = 0;
         mActiveSeekTarget             = -1;
         mLastNotifiedPaused           = mClock.isPaused();
@@ -653,59 +769,15 @@ bool ReplayEngine::start(std::filesystem::path const& filePath) {
         syncAtomicsLocked();
     }
 
-    auto const ws = mBackend.worldState();
+    auto const ws = mDriver.worldState();
     {
         std::lock_guard lock(mMutex);
         mSawWorldActive = ws.active || ws.transitioning || ws.joined || ws.ready;
     }
 
-    // Keep the simulation running until the world can accept its initial snapshot.
-    bool pauseSimulation = false;
-    if (ws.ready) {
-        bool callWorldReady = false;
-        bool doPrime        = false;
-        {
-            std::lock_guard lock(mMutex);
-            auto const      caps = mBackend.capabilities();
-            if (caps.usesClientTickLoop && !mClientTickWorldReadyNotified) {
-                mClientTickWorldReadyNotified = true;
-                callWorldReady                = true;
-            }
-            // Frame-driven screen previews must pass the snapshot gate even if the world is ready immediately.
-            if (archiveOpened && mDispatch->isOpen() && !mSnapshotPrimed
-                && (caps.usesClientTickLoop || !caps.supportsScreenPreview)) {
-                doPrime = true;
-            }
-        }
-        if (callWorldReady) {
-            mBackend.onWorldReady();
-            ports::logInfo("Replay ready at tick {} ({})", getCurrentTick(), isPaused() ? "paused" : "playing");
-        }
-        if (doPrime) {
-            std::string snapErr;
-            bool const  primed =
-                mutateDispatch([&](auto& dispatch) { return dispatch.primeInitialSnapshot(mBackend, &snapErr); });
-            if (!primed) {
-                failReplaySession(snapErr.empty() ? "Failed to prime initial snapshot" : snapErr);
-                if (mActive.load(std::memory_order_acquire)) stopOwned();
-                return false;
-            } else {
-                std::lock_guard lock(mMutex);
-                mSnapshotPrimed = true;
-                mClock.setCurrentAndAppliedTick(mDispatch->appliedTick());
-                pauseSimulation      = mClock.isPaused();
-                mPreviewPlayheadTick = mClock.currentTick();
-                mClientTickClock.markTickAdvanced(std::chrono::steady_clock::now());
-                if (auto const pose = sampleEntityAnchorLocked(ReplaySampleTime{0, 1}, {})) {
-                    mCamera.seedFreeCamera(pose->x, pose->y, pose->z, pose->yaw, pose->pitch, pose->fov);
-                }
-                syncAtomicsLocked();
-            }
-        }
-    }
-
-    mBackend.setSimulationPaused(pauseSimulation);
-    mBackend.setSimulationTimeScale(1.0f);
+    // World entry and initial snapshot admission are completed on a client tick.
+    mDriver.setSimulationPaused(false);
+    mDriver.setSimulationTimeScale(1.0f);
     return true;
 }
 
@@ -715,7 +787,7 @@ void ReplayEngine::requestStop() {
 }
 
 void ReplayEngine::stopOwned() {
-    if (exportPhase() != ReplayExportTimelinePhase::Inactive) mBackend.cancelSeekDrain();
+    if (exportPhase() != ReplayExportTimelinePhase::Inactive) mDriver.cancelSeekDrain();
     mDispatch->close();
     publishDispatch();
     {
@@ -724,15 +796,13 @@ void ReplayEngine::stopOwned() {
     }
 
     audio::external::stopPreview();
-    audio::preview::reset();
+    (void)audio::preview::reset();
 
-    publishCameraFeedback(mBackend, CameraMode::Interpolated, false, {});
-    mBackend.clearCameraOverride();
-    mBackend.setThirdPerson(false);
-    mBackend.setSimulationPaused(false);
-    mBackend.setSimulationTimeScale(1.0f);
-    mBackend.setHudHidden(false);
-    mBackend.leaveReplayWorld();
+    publishCameraFeedback(mDriver, CameraMode::Interpolated, false, {});
+    mDriver.clearCameraOverride();
+    mDriver.setThirdPerson(false);
+    mDriver.setHudHidden(false);
+    mDriver.requestStop();
 }
 
 bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
@@ -747,19 +817,19 @@ bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
             return false;
         }
         targetPath        = mReplayFilePath;
-        wasPacketReplay   = mDispatch->isOpen();
+        wasPacketReplay   = mPublishedSnapshot->isOpen;
         legacyLoader      = mLegacyLoader;
         currentTotalTicks = mClock.totalTicks();
     }
 
-    if (mBackend.capabilities().supportsAsyncWorldReload) {
+    if (mDriver.capabilities().supportsAsyncWorldReload) {
         int const clampedTick = std::clamp(restoreTick, 0, std::max(0, currentTotalTicks));
         stopOwned();
-        return mBackend.schedulePendingReload(targetPath, clampedTick);
+        return mDriver.schedulePendingReload(targetPath, clampedTick);
     }
 
-    std::string const runtimeGameVer  = ports::platformHost().currentGameVersion();
-    int const         runtimeProtoVer = ports::platformHost().currentProtocolVersion();
+    std::string const runtimeGameVer  = game::system::gameVersion(mContext);
+    int const         runtimeProtoVer = game::system::protocolVersion(mContext);
 
     if (wasPacketReplay) {
         auto staged                    = std::make_unique<ReplayArchiveDispatch>();
@@ -767,87 +837,49 @@ bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
         std::string openErr;
         if (!staged->open(ports::zipArchive(), targetPath, runtimeGameVer, runtimeProtoVer, &openErr)
             || !staged->isOpen()) {
-            ports::logWarn("ReplayEngine: archive reload failed for {}: {}", util::pathToUtf8(targetPath), openErr);
+            game::system::log(
+                mContext,
+                game::LogLevel::Warn,
+                std::format("ReplayEngine: archive reload failed for {}: {}", util::pathToUtf8(targetPath), openErr)
+            );
             return false;
         }
 
         int const  totalTicks  = std::max(1, staged->schedule().totalTicks());
         int const  clampedTick = std::clamp(restoreTick, 0, std::max(0, totalTicks));
-        auto const archiveCtx  = readArchiveContext(*staged, targetPath);
+        auto const archiveCtx  = readArchiveContext(mContext, *staged, targetPath);
         if (!archiveCtx) return false;
         bool const hasServerPacks = archiveCtx->hasServerResourcePacks;
         bool const disablePacks   = ports::platformHost().withConfigLock([](auto const& config) {
             return config.replay.disableServerResourcePacks;
         });
         auto const packPath       = hasServerPacks && !disablePacks ? targetPath : std::filesystem::path{};
-        if (!mBackend.onArchiveOpened(*archiveCtx, &openErr)
-            || !mBackend.reloadReplayResourcePacks(packPath, &openErr)) {
+        if (!mDriver.onArchiveOpened(*archiveCtx, &openErr) || !mDriver.reloadReplayResourcePacks(packPath, &openErr)) {
             return false;
         }
-        mBackend.clearPendingDispatches();
-        std::string snapErr;
-        if (!staged->primeInitialSnapshot(mBackend, &snapErr)) {
-            ports::logWarn(
-                "ReplayEngine: reload primeInitialSnapshot failed: {}",
-                snapErr.empty() ? "unknown error" : snapErr
-            );
-            return false;
-        }
-
-        if (clampedTick > 0 && !staged->hasDeferredSnapshot()) {
-            std::string seekErr;
-            if (!staged->seekToTick(clampedTick, mBackend, &seekErr)) {
-                ports::logWarn(
-                    "ReplayEngine: reload seekToTick({}) failed: {}",
-                    clampedTick,
-                    seekErr.empty() ? "unknown error" : seekErr
-                );
-                // Priming already replaced the world underneath the old playhead.
-                stopOwned();
-                return false;
-            }
-        }
-
+        mDriver.clearPendingDispatches();
         mDispatch = std::move(staged);
         publishDispatch(true);
         std::unique_lock lock(mMutex);
         mReplayHasServerResourcePacks          = hasServerPacks;
         mLoadedWithServerResourcePacksDisabled = hasServerPacks && disablePacks;
-        mPendingSeekTick.reset();
-        mTickBeforePendingSeek.reset();
-        mActiveSeekTarget = -1;
-        mSeekPending.store(false, std::memory_order_release);
-        mSnapshotPrimed    = true;
-        bool const pending = clampedTick > 0 && (mDispatch->hasDeferredSnapshot() || mDispatch->hasInterruptedTick());
-        if (pending) {
-            mFrameSeekOptions     = {};
-            mActiveSeekTarget     = clampedTick;
-            mActivePauseOnLanding = mClock.isPaused();
-            mSeekPending.store(true, std::memory_order_release);
-        }
-        int const  landedTick = mDispatch->appliedTick();
-        bool const paused     = mClock.isPaused();
+        mActiveSeekTarget                      = -1;
+        mClientTickSeekWindowEntered           = false;
+        mClientTickBulkCatchUpActive           = false;
+        mClientTickWorldReadyNotified          = false;
+        mSnapshotPrimed                        = false;
+        mExportForceSnapshot                   = false;
+        queueArchiveSeekLocked(clampedTick, mClock.isPaused(), false);
         mClock.setTotalTicks(totalTicks);
-        mClock.seek(pending ? clampedTick : landedTick);
-        mClock.setAppliedTick(landedTick);
+        mClientTickClock.resetAccumulator();
         mRecordedGameVersion = mDispatch->meta().gameVersion.empty() ? runtimeGameVer : mDispatch->meta().gameVersion;
         mCompatibilityReport = mPublishedSnapshot->compatibilityReport;
-        mPreviewPlayheadTick = pending ? clampedTick : landedTick;
-
-        if (auto const pose = sampleEntityAnchorLocked(ReplaySampleTime{clampedTick, 1}, {})) {
-            mCamera.seedFreeCamera(pose->x, pose->y, pose->z, pose->yaw, pose->pitch, pose->fov);
-        } else {
-            auto const seed = computeSafeSpawnAndInitialCamera(mPublishedSnapshot->initialCameraPose);
-            mCamera.seedFreeCamera(seed.camX, seed.camY, seed.camZ, seed.camYaw, seed.camPitch, seed.camFov);
-        }
+        auto const seed      = computeSafeSpawnAndInitialCamera(mPublishedSnapshot->initialCameraPose);
+        mCamera.seedFreeCamera(seed.camX, seed.camY, seed.camZ, seed.camYaw, seed.camPitch, seed.camFov);
 
         syncAtomicsLocked();
         lock.unlock();
-        if (clampedTick > 0 && !pending) {
-            mSeekFinishCount.fetch_add(1, std::memory_order_release);
-            mBackend.onSeekFinished(landedTick, !paused);
-            mBackend.syncPreviewAfterSeek();
-        }
+        notifyPendingSeekOwned();
         return true;
     }
 
@@ -858,10 +890,14 @@ bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
     LegacyReplayData reloaded;
     std::string      err;
     if (!legacyLoader(targetPath, reloaded, err, runtimeGameVer, runtimeProtoVer)) {
-        ports::logWarn(
-            "ReplayEngine: reload failed for {}: {}",
-            util::pathToUtf8(targetPath),
-            err.empty() ? "unknown error" : err
+        game::system::log(
+            mContext,
+            game::LogLevel::Warn,
+            std::format(
+                "ReplayEngine: reload failed for {}: {}",
+                util::pathToUtf8(targetPath),
+                err.empty() ? "unknown error" : err
+            )
         );
         return false;
     }
@@ -872,20 +908,34 @@ bool ReplayEngine::requestReloadCurrentReplay(int restoreTick) {
     mHasLegacyData       = true;
     int const totalTicks = std::max(0, mLegacyData.totalTicks);
     int const clamped    = std::clamp(restoreTick, 0, std::max(0, totalTicks));
-    mPendingSeekTick.reset();
-    mSeekPending.store(false, std::memory_order_release);
+    mPendingSeekTick     = clamped;
+    mSeekPending.store(true, std::memory_order_release);
     mClock.setTotalTicks(totalTicks);
-    mClock.setCurrentAndAppliedTick(clamped);
+    mClientTickClock.resetAccumulator();
     mRecordedGameVersion = mLegacyData.gameVersion.empty() ? runtimeGameVer : mLegacyData.gameVersion;
     mCompatibilityReport = mLegacyData.compatibility;
 
-    if (!mLegacyData.samples.empty()) {
-        auto const pose = interpolateLegacySamples(mLegacyData.samples, static_cast<double>(clamped));
-        mCamera.seedFreeCamera(pose.x, pose.y, pose.z, pose.yaw, pose.pitch, pose.fov);
-    }
-
     syncAtomicsLocked();
     return true;
+}
+
+void ReplayEngine::queueArchiveSeekLocked(int tick, bool pauseOnLanding, bool exportSeek) {
+    mPendingSeekTick       = tick;
+    mPendingPauseOnLanding = pauseOnLanding;
+    mPendingExportSeek     = exportSeek;
+    ++mPendingSeekSeq;
+    mSeekPending.store(true, std::memory_order_release);
+}
+
+void ReplayEngine::notifyPendingSeekOwned() {
+    std::unique_lock lock(mMutex);
+    if (!mPendingSeekTick || !mPublishedSnapshot->isOpen || mPendingSeekSeq == mLastNotifiedSeekSeq) return;
+    mLastNotifiedSeekSeq     = mPendingSeekSeq;
+    int const  target        = *mPendingSeekTick;
+    bool const exportSeek    = mPendingExportSeek;
+    bool const forceSnapshot = mExportForceSnapshot;
+    lock.unlock();
+    mDriver.onSeekRequested(target, exportSeek, forceSnapshot);
 }
 
 void ReplayEngine::queueExportSeekLocked(int tick, bool forceSnapshot) {
@@ -893,127 +943,35 @@ void ReplayEngine::queueExportSeekLocked(int tick, bool forceSnapshot) {
     int const maxTick = std::max(0, mClock.totalTicks());
     int const clamped = std::clamp(tick, 0, maxTick);
     if (mPublishedSnapshot->isOpen) {
-        mPendingSeekTick       = clamped;
-        mPendingPauseOnLanding = true;
-        mSeekPending.store(true, std::memory_order_release);
         // Sticky until the seek is consumed: a preview seek queued afterwards must not rebuild a snapshot.
         if (forceSnapshot) mExportForceSnapshot = true;
+        queueArchiveSeekLocked(clamped, true, true);
     } else {
         mPendingSeekTick.reset();
-        mTickBeforePendingSeek.reset();
         mClock.setCurrentAndAppliedTick(clamped);
+        mPreviewPlayheadTick = clamped;
+        mClientTickClock.freezePartial(0.0f);
         mSeekPending.store(false, std::memory_order_release);
         mExportForceSnapshot = false;
     }
     syncAtomicsLocked();
 }
 
-ports::MutationGateStatus ReplayEngine::gateSnapshotMutation(std::string_view failure) {
-    auto const gate = mBackend.prepareMutationForSnapshot();
-    if (gate == ports::MutationGateStatus::Failed) failReplaySession(failure);
+MutationGateStatus ReplayEngine::gateSnapshotMutation(std::string_view failure) {
+    auto const gate = mDriver.prepareMutationForSnapshot();
+    if (gate == MutationGateStatus::Failed) failReplaySession(failure);
     return gate;
 }
 
-ports::MutationGateStatus ReplayEngine::gatePendingChunkBoundarySnapshot() {
+MutationGateStatus ReplayEngine::gatePendingChunkBoundarySnapshot() {
     {
         std::lock_guard lock(mMutex);
         if (mPendingSeekTick.has_value() || !mDispatch || !mDispatch->hasPendingChunkBoundary()
             || !mDispatch->nextChunkForcesSnapshot()) {
-            return ports::MutationGateStatus::Ready;
+            return MutationGateStatus::Ready;
         }
     }
-    return gateSnapshotMutation("Backend failed to prepare mutation for chunk boundary snapshot");
-}
-
-bool ReplayEngine::consumePendingSeek(bool exportActive) {
-    std::optional<bool> pauseNotify;
-    auto const          caps          = mBackend.capabilities();
-    bool const          screenPreview = !caps.usesClientTickLoop && caps.supportsScreenPreview;
-    int                 worldTarget   = 0;
-    {
-        std::unique_lock lock(mMutex);
-        if (!mPendingSeekTick.has_value() || !mDispatch->isOpen()) return true;
-        int const target = *mPendingSeekTick;
-        worldTarget      = exportActive ? target : mClock.worldTargetTickForPlayhead(target);
-        if (screenPreview) {
-            bool const fastForward = worldTarget >= mDispatch->currentTick();
-            lock.unlock();
-            auto const gate = mBackend.prepareMutationForSeek(worldTarget, fastForward);
-            if (gate == ports::MutationGateStatus::Wait) return true;
-            lock.lock();
-            if (mPendingSeekTick != target || !mDispatch->isOpen()) return true;
-            if (gate == ports::MutationGateStatus::Failed) {
-                lock.unlock();
-                failReplaySession("Backend failed to prepare mutation for seek");
-                return false;
-            }
-        }
-        // Keep the original seek policy across deferred snapshots and interrupted ticks.
-        mFrameSeekOptions = ReplayArchiveDispatch::SeekOptions{
-            .forceSnapshot = mExportForceSnapshot,
-            .exportSeek    = mExport.seekRequested(),
-        };
-        if (!exportActive && mClock.currentTick() != target) mClock.seek(target);
-        mPendingSeekTick.reset();
-        mTickBeforePendingSeek.reset();
-        mExportForceSnapshot  = false;
-        mActiveSeekTarget     = worldTarget;
-        mActivePauseOnLanding = exportActive || mPendingPauseOnLanding;
-        if (worldTarget != mDispatch->currentTick() || mFrameSeekOptions.forceSnapshot) mClock.setPaused(true);
-        pauseNotify = takePauseNotificationLocked();
-    }
-    if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
-    return executeFrameSeek(worldTarget, exportActive);
-}
-
-bool ReplayEngine::executeFrameSeek(int worldTarget, bool exportActive) {
-    mLastLifecycleTick = std::chrono::steady_clock::now();
-    std::string seekErr;
-    bool const  ok = mDispatch->seekToTick(worldTarget, mBackend, mFrameSeekOptions, &seekErr);
-    publishDispatch();
-    if (!ok) {
-        failReplaySession(seekErr.empty() ? "Failed to seek replay" : seekErr);
-        return false;
-    }
-    {
-        std::lock_guard lock(mMutex);
-        if (mDispatch->hasDeferredSnapshot() || mDispatch->hasInterruptedTick()) {
-            mClock.setAppliedTick(mDispatch->appliedTick());
-            mSeekPending.store(true, std::memory_order_release);
-            syncAtomicsLocked();
-            return true;
-        }
-    }
-    finishFrameSeek(exportActive);
-    return true;
-}
-
-void ReplayEngine::finishFrameSeek(bool exportActive) {
-    std::optional<bool> pauseNotify;
-    int                 landedTick;
-    bool                resumeAfterSeek;
-    {
-        std::lock_guard lock(mMutex);
-        mActiveSeekTarget = -1;
-        landedTick        = mDispatch->appliedTick();
-        if (exportActive) {
-            mClock.setCurrentAndAppliedTick(landedTick);
-            mExport.clearSeekRequested();
-        } else if (mClock.worldTargetTickForPlayhead(mClock.currentTick()) != mClock.currentTick()) {
-            mClock.setAppliedTick(landedTick);
-        } else {
-            mClock.setCurrentAndAppliedTick(landedTick);
-        }
-        mClock.setPaused(exportActive || mActivePauseOnLanding);
-        pauseNotify     = takePauseNotificationLocked();
-        resumeAfterSeek = !mClock.isPaused();
-        mSeekPending.store(mPendingSeekTick.has_value(), std::memory_order_release);
-        syncAtomicsLocked();
-    }
-    if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
-    mSeekFinishCount.fetch_add(1, std::memory_order_release);
-    mBackend.onSeekFinished(landedTick, resumeAfterSeek);
-    mBackend.syncPreviewAfterSeek();
+    return gateSnapshotMutation("Driver failed to prepare mutation for chunk boundary snapshot");
 }
 
 uint64_t ReplayEngine::seekFinishCount() const noexcept { return mSeekFinishCount.load(std::memory_order_acquire); }
@@ -1023,7 +981,7 @@ ObserverRenderSnapshot ReplayEngine::observerRenderSnapshot() const {
     return mObserverRenderSnapshot;
 }
 
-bool ReplayEngine::checkWorldLifecycleOwned(ports::ReplayWorldState const& ws) {
+bool ReplayEngine::checkWorldLifecycleOwned(ReplayWorldState const& ws) {
     if (ws.dimensionTransitionPending) mLastLifecycleTick = std::chrono::steady_clock::now();
     bool const activeBeforeCheck = mActive.load(std::memory_order_acquire);
     bool const liveSession       = mLiveSessionAtomic.load(std::memory_order_acquire);
@@ -1040,21 +998,20 @@ bool ReplayEngine::checkWorldLifecycleOwned(ports::ReplayWorldState const& ws) {
             std::lock_guard lock(mMutex);
             if (ws.failed) {
                 mObserverRenderSnapshot   = {};
-                bool const alreadyHandled = mFrameFailureHandled;
+                bool const alreadyHandled = mWorldFailureHandled;
                 if (mExport.phase() != ReplayExportTimelinePhase::Inactive) {
                     cancelExportSeek = !alreadyHandled;
                     mExportFailed    = true;
                     mPendingSeekTick.reset();
-                    mTickBeforePendingSeek.reset();
                     mActiveSeekTarget = -1;
                     mSeekPending.store(false, std::memory_order_release);
                     syncAtomicsLocked();
                 } else {
                     clearSessionStateLocked();
-                    mFrameFailureHandled = alreadyHandled;
+                    mWorldFailureHandled = alreadyHandled;
                     worldDroppedToIdle   = true;
                 }
-                firstFailure = !std::exchange(mFrameFailureHandled, true);
+                firstFailure = !std::exchange(mWorldFailureHandled, true);
             } else if (ws.active || ws.transitioning || ws.joined || ws.ready) {
                 mSawWorldActive = true;
             } else if (mSawWorldActive) {
@@ -1063,21 +1020,21 @@ bool ReplayEngine::checkWorldLifecycleOwned(ports::ReplayWorldState const& ws) {
                 worldDroppedToIdle = true;
             }
         }
-        if (cancelExportSeek) mBackend.cancelSeekDrain();
+        if (cancelExportSeek) mDriver.cancelSeekDrain();
         if (worldDroppedToIdle) {
             mDispatch->close();
             publishDispatch();
             audio::external::stopPreview();
-            audio::preview::reset();
-            mBackend.clearCameraOverride();
-            mBackend.setThirdPerson(false);
-            mBackend.setSimulationPaused(false);
-            mBackend.setSimulationTimeScale(1.0f);
-            mBackend.setHudHidden(false);
+            (void)audio::preview::reset();
+            mDriver.clearCameraOverride();
+            mDriver.setThirdPerson(false);
+            mDriver.setSimulationPaused(false);
+            mDriver.setSimulationTimeScale(1.0f);
+            mDriver.setHudHidden(false);
         }
-        if (firstFailure) mBackend.onSessionFailure("Replay world failed");
+        if (firstFailure) mDriver.onSessionFailure("Replay world failed");
         if (ws.failed || worldDroppedToIdle) {
-            publishCameraFeedback(mBackend, CameraMode::Interpolated, false, {});
+            publishCameraFeedback(mDriver, CameraMode::Interpolated, false, {});
             return false;
         }
     }
@@ -1086,267 +1043,92 @@ bool ReplayEngine::checkWorldLifecycleOwned(ports::ReplayWorldState const& ws) {
 
 void ReplayEngine::updateControlPlane() {
     std::unique_lock owner(mArchiveOwnerMutex);
+    notifyPendingSeekOwned();
     // Launch, dimension polling and teardown must run even when there is no client tick.
     auto const now     = std::chrono::steady_clock::now();
     auto const elapsed = std::chrono::duration<float>(now - std::exchange(mLastLifecycleTick, now)).count();
     // A seek starts a new settlement window. Discard excess stall time rather than carrying it forward.
     bool const reset = mLifecycleResetRequested.exchange(false, std::memory_order_relaxed);
-    // Cleanup can synchronously restart the session via start(), which takes archive ownership.
-    owner.unlock();
-    mBackend.tickWorldLifecycle(reset ? 0.0f : std::clamp(elapsed, 0.0f, 0.25f));
-    owner.lock();
-    auto const ws = mBackend.worldState();
+    mDriver.tickWorldLifecycle(reset ? 0.0f : std::clamp(elapsed, 0.0f, 0.25f));
+    if (auto reload = mDriver.takePendingReload()) {
+        if (startOwned(reload->filePath)) {
+            std::unique_lock lock(mMutex);
+            int const        restore = std::clamp(reload->restoreTick, 0, std::max(0, mClock.totalTicks()));
+            queueArchiveSeekLocked(restore, true, false);
+            lock.unlock();
+            notifyPendingSeekOwned();
+        } else {
+            game::system::log(mContext, game::LogLevel::Error, "Failed to restart replay after world cleanup");
+        }
+    }
+    auto const ws = mDriver.worldState();
     if (!checkWorldLifecycleOwned(ws) || !mActive.load(std::memory_order_acquire)) return;
-    bool const waiting = mBackend.isWaitingForScreenClose();
-    {
+    bool const ready = ws.ready && !ws.dimensionTransitionPending;
+    if (ready && !mLiveSessionAtomic.load(std::memory_order_acquire)) {
+        if (ws.readerBoundaryPending || mDriver.isSeekDrainPending() || !mDriver.isReplaySettled()) {
+            auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+            if (mDriver.drainPendingInjection(deadline, isExportSeekRequested()) == InjectionDrainStatus::Failed) {
+                failReplaySession("Chunk injection failed");
+                return;
+            }
+        }
+        mDriver.enforceReplayWorldTime();
+        // Refresh screen preview even while paused; this does not commit a replay tick.
+        mDriver.afterReplayTickAdvanced(false);
+    }
+    if (!ready || isPaused()) {
+        evaluateCameraPresentationOwned();
+    } else {
+        bool const      waiting = mDriver.isWaitingForScreenClose();
         std::lock_guard lock(mMutex);
         mObserverRenderSnapshot.waitingForScreenClose = waiting;
     }
-    if (!ws.ready || !ws.networkReady || ws.dimensionTransitionPending || waiting) return;
-    if (ws.readerBoundaryPending || mBackend.chunkInjectionHoldsReplay()) {
-        auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
-        if (mBackend.drainPendingInjection(deadline, isExportSeekRequested()) == ports::InjectionDrainStatus::Failed) {
-            failReplaySession("Chunk injection failed");
-        }
-    }
-}
-
-void ReplayEngine::tickFrame(float dtSeconds) {
-    std::lock_guard owner(mArchiveOwnerMutex);
-    mLifecycleResetRequested.store(false, std::memory_order_relaxed);
-    mLastLifecycleTick = std::chrono::steady_clock::now();
-    mBackend.tickWorldLifecycle(dtSeconds);
-    auto const ws = mBackend.worldState();
-    if (!checkWorldLifecycleOwned(ws)) return;
-    bool const activeBeforeCheck = mActive.load(std::memory_order_acquire);
-    bool const liveSession       = mLiveSessionAtomic.load(std::memory_order_acquire);
-
-    if (!activeBeforeCheck || (!liveSession && !ws.ready)) {
-        ReplayCameraController::FrameCameraOutput camOut{};
-        {
-            std::lock_guard lock(mMutex);
-            mObserverRenderSnapshot = {};
-            camOut = mCamera.evaluateFrame(false, false, std::nullopt, std::nullopt, {}, ports::LivePose{});
-        }
-        if (camOut.clearOverride) {
-            mBackend.clearCameraOverride();
-        }
-        if (activeBeforeCheck || isActive()) {
-            audio::preview::update(isActive(), isPaused(), isSeekPending(), isExportActive());
-        }
-        return;
-    }
-
-    ports::LivePose const livePose = readBackendLivePose(mBackend);
-
-    // Seek and step run outside the lock. An export timeline never lets wall time move the playhead.
-    auto const caps         = mBackend.capabilities();
-    bool       exportActive = false;
-    {
-        std::lock_guard lock(mMutex);
-        exportActive =
-            mActive.load(std::memory_order_acquire) && mExport.phase() != ReplayExportTimelinePhase::Inactive;
-    }
-    bool const          seekDrainPending = mBackend.isSeekDrainPending();
-    bool                pauseSimulation  = false;
-    bool                pausedAtEnd      = false;
-    std::optional<bool> pauseNotify;
-    {
-        std::unique_lock lock(mMutex);
-        bool const       isArchiveReplay = mDispatch->isOpen();
-        bool const       isLive          = mLiveSession;
-
-        if (!isLive && isArchiveReplay && !mSnapshotPrimed) {
-            std::string snapErr;
-            lock.unlock();
-            if (gateSnapshotMutation("Backend failed to prepare mutation for snapshot")
-                != ports::MutationGateStatus::Ready) {
-                return;
-            }
-            bool const primed =
-                mutateDispatch([&](auto& dispatch) { return dispatch.primeInitialSnapshot(mBackend, &snapErr); });
-            if (!primed) {
-                failReplaySession(snapErr.empty() ? "Failed to prime initial snapshot" : snapErr);
-                return;
-            }
-            lock.lock();
-            pauseSimulation = mClock.isPaused();
-            mSnapshotPrimed = true;
-
-            if (auto const pose = sampleEntityAnchorLocked(ReplaySampleTime{mClock.currentTick(), 1}, {})) {
-                mCamera.seedFreeCamera(pose->x, pose->y, pose->z, pose->yaw, pose->pitch, pose->fov);
-            } else {
-                auto const seed = computeSafeSpawnAndInitialCamera(mPublishedSnapshot->initialCameraPose);
-                mCamera.seedFreeCamera(seed.camX, seed.camY, seed.camZ, seed.camYaw, seed.camPitch, seed.camFov);
-            }
-        }
-
-        if (isArchiveReplay) {
-            bool const deferred = mDispatch->hasDeferredSnapshot();
-            if (deferred || mDispatch->hasInterruptedTick()) {
-                if (!ws.dimensionTransitionPending) {
-                    lock.unlock();
-                    std::string error;
-                    bool        ok = true;
-                    if (deferred) {
-                        if (gateSnapshotMutation("Backend failed to prepare mutation for snapshot")
-                            != ports::MutationGateStatus::Ready) {
-                            return;
-                        }
-                        ok = mutateDispatch([&](auto& dispatch) {
-                            return dispatch.flushDeferredSnapshot(mBackend, &error);
-                        });
-                    }
-                    lock.lock();
-                    int const activeTarget = mActiveSeekTarget;
-                    lock.unlock();
-                    if (ok && activeTarget >= 0) {
-                        ok = mDispatch->resumeSeekToTick(activeTarget, mBackend, mFrameSeekOptions, &error);
-                        publishDispatch();
-                    } else if (ok && !deferred) {
-                        ok = mutateDispatch([&](auto& dispatch) {
-                            return dispatch.stepTicks(1, mBackend, false, &error);
-                        });
-                    }
-                    if (!ok) {
-                        failReplaySession(error.empty() ? "Failed to resume replay dispatch" : error);
-                        return;
-                    }
-                    lock.lock();
-                    if (activeTarget >= 0 && !mDispatch->hasDeferredSnapshot() && !mDispatch->hasInterruptedTick()) {
-                        lock.unlock();
-                        finishFrameSeek(exportActive);
-                        lock.lock();
-                    } else if (activeTarget < 0
-                               && mClock.worldTargetTickForPlayhead(mClock.currentTick()) == mClock.currentTick()) {
-                        mClock.setCurrentAndAppliedTick(mDispatch->appliedTick());
-                    } else {
-                        mClock.setAppliedTick(mDispatch->appliedTick());
-                    }
-                }
-            } else if (mPendingSeekTick.has_value()) {
-                lock.unlock();
-                if (!consumePendingSeek(exportActive)) return;
-                lock.lock();
-            } else if (!exportActive && !ws.dimensionTransitionPending && !seekDrainPending) {
-                auto const plan               = mClock.planFrameAdvance(dtSeconds, 20);
-                int        committedSteps     = 0;
-                bool       dispatchReachedEnd = false;
-                if (plan.worldSteps > 0) {
-                    std::string stepErr;
-                    lock.unlock();
-                    if (gatePendingChunkBoundarySnapshot() != ports::MutationGateStatus::Ready) return;
-                    if (!mutateDispatch([&](auto& dispatch) {
-                            while (committedSteps < plan.worldSteps) {
-                                int stepped = 0;
-                                if (!dispatch.stepTicks(1, mBackend, false, &stepErr, &stepped, &dispatchReachedEnd)) {
-                                    return false;
-                                }
-                                if (!stepped) break;
-                                ++committedSteps;
-                                // Commit the prefix now; the next frame gates the boundary before crossing it.
-                                if (dispatch.hasPendingChunkBoundary() && dispatch.nextChunkForcesSnapshot()) break;
-                            }
-                            return true;
-                        })) {
-                        failReplaySession(stepErr.empty() ? "Failed to advance replay" : stepErr);
-                        return;
-                    }
-                    lock.lock();
-                }
-                auto adv    = mClock.commitFrameAdvance(dtSeconds, 20, committedSteps, dispatchReachedEnd);
-                pausedAtEnd = adv.reachedEnd;
-                if (mClock.isPaused() && keyframe::hasActiveFreezeTrack(mClock.freezeTrack())) {
-                    int const desiredWorld = mClock.worldTargetTickForPlayhead(mClock.currentTick());
-                    if (desiredWorld != mDispatch->currentTick()) adv.worldSeekTarget = desiredWorld;
-                }
-                if (adv.worldSeekTarget && !mPendingSeekTick) {
-                    // Queue the playhead so a waiting screen mutation can retry the same mapped seek next frame.
-                    mTickBeforePendingSeek = mDispatch->appliedTick();
-                    mPendingSeekTick       = mClock.currentTick();
-                    mPendingPauseOnLanding = mClock.isPaused();
-                    mClock.setAppliedTick(mDispatch->appliedTick());
-                    mSeekPending.store(true, std::memory_order_release);
-                    lock.unlock();
-                    if (!consumePendingSeek(false)) return;
-                    lock.lock();
-                }
-            }
-        } else {
-            if (mPendingSeekTick.has_value()) {
-                int const target = *mPendingSeekTick;
-                mPendingSeekTick.reset();
-                mTickBeforePendingSeek.reset();
-                mClock.setCurrentAndAppliedTick(target);
-                mClock.setPaused(mPendingPauseOnLanding);
-                mSeekPending.store(false, std::memory_order_release);
-            } else if (!exportActive) {
-                pausedAtEnd = mClock.advanceFrame(dtSeconds, 20).reachedEnd;
-            }
-        }
-
-        syncAtomicsLocked();
-        pauseNotify = takePauseNotificationLocked();
-    }
-    auto const camOut = evaluateCameraPresentation(livePose);
-    if (pauseSimulation || pausedAtEnd) {
-        mBackend.setSimulationPaused(true);
-    }
-    if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
-
-    if (!exportActive) {
-        if (camOut.clearOverride) {
-            mBackend.clearCameraOverride();
-        }
-        if (camOut.setThirdPerson) {
-            mBackend.setThirdPerson(camOut.thirdPersonValue);
-        }
-        if (camOut.applyOverride) {
-            mBackend.setObserverPose(
-                keyframe::CameraRenderState{camOut.x, camOut.y, camOut.z, camOut.yaw, camOut.pitch, 0.0f, camOut.fov}
-            );
-        }
-    }
-    if (!caps.usesClientTickLoop) mBackend.afterReplayTickAdvanced(false);
+    owner.unlock();
     audio::preview::update(isActive(), isPaused(), isSeekPending(), isExportActive());
 }
 
 void ReplayEngine::evaluateCameraPresentation() {
     std::lock_guard owner(mArchiveOwnerMutex);
-    if (!isReplayWorldReady()) {
-        bool const      waiting = mBackend.isWaitingForScreenClose();
-        std::lock_guard lock(mMutex);
-        mObserverRenderSnapshot                       = {};
-        mObserverRenderSnapshot.waitingForScreenClose = waiting;
-        return;
-    }
-    evaluateCameraPresentation(readBackendLivePose(mBackend));
+    evaluateCameraPresentationOwned();
 }
 
-ReplayCameraController::FrameCameraOutput ReplayEngine::evaluateCameraPresentation(ports::LivePose const& livePose) {
-    auto const             caps = mBackend.capabilities();
+void ReplayEngine::evaluateCameraPresentationOwned() {
+    auto const world = mDriver.worldState();
+    if (!mActive.load(std::memory_order_acquire) || !world.ready || world.dimensionTransitionPending) {
+        bool const waiting = mDriver.isWaitingForScreenClose();
+        bool       clear   = false;
+        {
+            std::lock_guard lock(mMutex);
+            mObserverRenderSnapshot                       = {};
+            mObserverRenderSnapshot.waitingForScreenClose = waiting;
+            clear = mCamera.evaluateFrame(false, false, std::nullopt, std::nullopt, {}, {}).clearOverride;
+        }
+        if (clear) {
+            mDriver.clearCameraOverride();
+            mDriver.setThirdPerson(false);
+        }
+        return;
+    }
+    auto const             livePose     = capturedView(mDriver);
+    bool                   exportActive = false;
     ObserverRenderSnapshot render;
     render.bindingRevision       = entityBindingRevision();
-    render.waitingForScreenClose = mBackend.isWaitingForScreenClose();
+    render.waitingForScreenClose = mDriver.isWaitingForScreenClose();
     ReplayCameraController::FrameCameraOutput camOut{};
     CameraMode                                effectiveMode = CameraMode::Interpolated;
-    ports::AudioListenerSample                listener{livePose.x, livePose.y, livePose.z, livePose.valid};
-    auto const                                partial = caps.usesClientTickLoop ? previewPartialTick() : 0.0f;
+    AudioListenerSample                       listener{livePose.x, livePose.y, livePose.z, livePose.valid};
+    auto const                                partial = previewPartialTick();
     {
         std::unique_lock lock(mMutex);
-        auto const       camSampleTime = caps.usesClientTickLoop
-                                           ? ReplayPlaybackClock::cameraSample(mPreviewPlayheadTick, partial)
-                                           : mClock.cameraRenderSampleTime(true);
-        auto const       entityTime    = caps.usesClientTickLoop
-                                           ? ReplayPlaybackClock::entitySample(mClock.appliedTick(), partial)
-                                           : mClock.entityRenderSampleTime(true);
+        auto const       camSampleTime = ReplayPlaybackClock::cameraSample(mPreviewPlayheadTick, partial);
+        auto const       entityTime    = ReplayPlaybackClock::entitySample(mClock.appliedTick(), partial);
         auto             resolveFollow = [&](std::string const& choice) {
             // Only the owned dispatch knows whether the empty recorder choice is bound.
-            render.effectiveSubjectId = mDispatch->resolveSubjectRawId(choice);
+            if (mPublishedSnapshot->isOpen) render.effectiveSubjectId = mDispatch->resolveSubjectRawId(choice);
             render.followingRecorder = choice.empty() || render.effectiveSubjectId == protocol::kRecordedPlayerUniqueId;
             if (entityTime) render.eyeAnchor = sampleEntityAnchorLocked(*entityTime, choice);
         };
-        bool const exportActive = mExport.phase() != ReplayExportTimelinePhase::Inactive;
+        exportActive = mExport.phase() != ReplayExportTimelinePhase::Inactive;
         if (exportActive) {
             effectiveMode          = mExport.shotMode();
             render.evaluatedCamera = mExport.cameraViewpoint();
@@ -1402,7 +1184,7 @@ ReplayCameraController::FrameCameraOutput ReplayEngine::evaluateCameraPresentati
                 preSampledPreview,
                 [this, &lock](auto const& anchor, auto const& target) {
                     lock.unlock();
-                    auto const clipped = mBackend.clipCameraRay(anchor, target);
+                    auto const clipped = mDriver.clipCameraRay(anchor, target);
                     lock.lock();
                     return clipped;
                 },
@@ -1430,8 +1212,19 @@ ReplayCameraController::FrameCameraOutput ReplayEngine::evaluateCameraPresentati
         render.thirdPerson      = playback::core::replay::evaluateCameraModeSubjectPolicy(effectiveMode).thirdPerson;
         mObserverRenderSnapshot = render;
     }
-    publishCameraFeedback(mBackend, effectiveMode, render.followingRecorder, listener);
-    return camOut;
+    publishCameraFeedback(mDriver, effectiveMode, render.followingRecorder, listener);
+    mDriver.syncNativeFollowPresentation(
+        render.effectiveSubjectId,
+        render.followViewActive,
+        render.followingRecorder,
+        render.thirdPerson
+    );
+    if (exportActive) return;
+    if (camOut.clearOverride) mDriver.clearCameraOverride();
+    if (camOut.setThirdPerson) mDriver.setThirdPerson(camOut.thirdPersonValue);
+    if (!render.waitingForScreenClose && (render.parkPending || camOut.applyOverride) && render.evaluatedCamera) {
+        mDriver.setObserverPose(*render.evaluatedCamera);
+    }
 }
 
 void ReplayEngine::setFullscreenNativeControl(bool enabled, bool suppressTimelinePreview) noexcept {
@@ -1449,19 +1242,19 @@ void ReplayEngine::setFullscreenNativeControl(bool enabled, bool suppressTimelin
         paused         = mClock.isPaused();
     }
     if (changed && active && !isPacketReplay) {
-        mBackend.setSimulationPaused(enabled ? false : paused);
+        mDriver.setSimulationPaused(enabled ? false : paused);
     }
 }
 
-bool ReplayEngine::isReplayWorldTransitioning() const noexcept { return mBackend.worldState().transitioning; }
+bool ReplayEngine::isReplayWorldTransitioning() const noexcept { return mDriver.worldState().transitioning; }
 
-bool ReplayEngine::isWaitingForScreenClose() const noexcept { return mBackend.isWaitingForScreenClose(); }
+bool ReplayEngine::isWaitingForScreenClose() const noexcept { return mDriver.isWaitingForScreenClose(); }
 
-bool ReplayEngine::isSeekDrainPending() const noexcept { return mBackend.isSeekDrainPending(); }
+bool ReplayEngine::isSeekDrainPending() const noexcept { return mDriver.isSeekDrainPending(); }
 
-std::string ReplayEngine::replayWorldStatusBanner() const { return mBackend.worldState().statusBanner; }
+std::string ReplayEngine::replayWorldStatusBanner() const { return mDriver.worldState().statusBanner; }
 
-std::vector<ports::WorldEntitySnapshot> ReplayEngine::snapshotReplayWorldEntities() const {
+std::vector<WorldEntitySnapshot> ReplayEngine::snapshotReplayWorldEntities() const {
     std::lock_guard lock(mMutex);
     if (mPublishedSnapshot->isOpen) {
         auto       entities = mPublishedSnapshot->worldEntities;
@@ -1509,9 +1302,7 @@ bool ReplayEngine::hasDeferredSnapshot() const noexcept {
 }
 
 bool ReplayEngine::isActive() const noexcept {
-    if (mActive.load(std::memory_order_acquire)) return true;
-    auto const world = mBackend.worldState();
-    return world.active && !world.failed;
+    return mActive.load(std::memory_order_acquire);
 }
 
 bool ReplayEngine::hasJoinedReplayWorld() const noexcept {
@@ -1521,7 +1312,7 @@ bool ReplayEngine::hasJoinedReplayWorld() const noexcept {
     if (mLiveSessionAtomic.load(std::memory_order_acquire)) {
         return true;
     }
-    auto const ws = mBackend.worldState();
+    auto const ws = mDriver.worldState();
     return ws.joined || ws.ready;
 }
 
@@ -1532,10 +1323,10 @@ bool ReplayEngine::isReplayWorldReady() const {
     if (mLiveSessionAtomic.load(std::memory_order_acquire)) {
         return true;
     }
-    return mBackend.worldState().ready;
+    return mDriver.worldState().ready;
 }
 
-bool ReplayEngine::hasPendingReload() const noexcept { return mBackend.hasPendingReload(); }
+bool ReplayEngine::hasPendingReload() const noexcept { return mDriver.hasPendingReload(); }
 
 std::filesystem::path ReplayEngine::getReplayFilePath() const {
     std::lock_guard lock(mMutex);
@@ -1547,7 +1338,7 @@ std::string ReplayEngine::recordedGameVersion() const {
     if (!mRecordedGameVersion.empty()) {
         return mRecordedGameVersion;
     }
-    return ports::platformHost().currentGameVersion();
+    return game::system::gameVersion(mContext);
 }
 
 format::ReplayCompatibilityReport ReplayEngine::compatibilityReport() const {
@@ -1556,7 +1347,7 @@ format::ReplayCompatibilityReport ReplayEngine::compatibilityReport() const {
         std::lock_guard lock(mMutex);
         report = mPublishedSnapshot->isOpen ? mPublishedSnapshot->compatibilityReport : mCompatibilityReport;
     }
-    mBackend.mergeCompatibilityStats(report);
+    mDriver.mergeCompatibilityStats(report);
     return report;
 }
 
@@ -1581,7 +1372,7 @@ bool ReplayEngine::setPaused(bool paused) {
         changed = (mClock.isPaused() != paused);
         mClock.setPaused(paused);
         pauseNotify = takePauseNotificationLocked();
-        if (changed && mBackend.capabilities().usesClientTickLoop) {
+        if (changed) {
             auto const now = std::chrono::steady_clock::now();
             if (paused) {
                 mClientTickClock.pause(now);
@@ -1593,18 +1384,13 @@ bool ReplayEngine::setPaused(bool paused) {
         fullscreenNative = mFullscreenNativeControl;
     }
     if (changed) {
-        mBackend.setSimulationPaused((isPacketReplay || fullscreenNative) ? false : paused);
+        mDriver.setSimulationPaused((isPacketReplay || fullscreenNative) ? false : paused);
     }
-    if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
+    if (pauseNotify) mDriver.onPausedChanged(*pauseNotify);
     return true;
 }
 
-int ReplayEngine::getCurrentTick() const {
-    if (mBackend.capabilities().usesClientTickLoop) {
-        return mPreviewPlayheadTickAtomic.load(std::memory_order_acquire);
-    }
-    return mCurrentTickAtomic.load(std::memory_order_acquire);
-}
+int ReplayEngine::getCurrentTick() const { return mPreviewPlayheadTickAtomic.load(std::memory_order_acquire); }
 
 int ReplayEngine::getAppliedReplayTick() const { return mAppliedTickAtomic.load(std::memory_order_acquire); }
 
@@ -1614,46 +1400,34 @@ int ReplayEngine::getTotalTicks() const {
 }
 
 float ReplayEngine::previewPartialTick() const noexcept {
-    if (mBackend.capabilities().usesClientTickLoop) {
-        return mClientTickClock.previewPartialTick(std::chrono::steady_clock::now());
-    }
-    return mPreviewPartialTickAtomic.load(std::memory_order_acquire);
+    return mClientTickClock.previewPartialTick(std::chrono::steady_clock::now());
 }
 
 bool ReplayEngine::isSeekPending() const noexcept { return mSeekPending.load(std::memory_order_acquire); }
 
 void ReplayEngine::requestSeek(int tick) {
     std::optional<bool> pauseNotify;
-    int                 clamped     = 0;
-    bool                archiveSeek = false;
     {
         std::lock_guard lock(mMutex);
         int const       maxTick = std::max(0, mClock.totalTicks());
-        clamped                 = std::clamp(tick, 0, maxTick);
+        int const       clamped = std::clamp(tick, 0, maxTick);
 
-        int const landedTick = mTickBeforePendingSeek.value_or(mClock.currentTick());
         mLifecycleResetRequested.store(true, std::memory_order_relaxed);
-        mClock.seek(clamped);
-        archiveSeek = mPublishedSnapshot->isOpen;
-        if (archiveSeek) {
-            // Remember the landed tick so an export timeline can tell this optimistic move from a consumed seek.
-            if (!mTickBeforePendingSeek.has_value()) mTickBeforePendingSeek = landedTick;
-            mPendingSeekTick       = clamped;
-            mPendingPauseOnLanding = true;
-            mSeekPending.store(true, std::memory_order_release);
+        if (mPublishedSnapshot->isOpen) {
+            queueArchiveSeekLocked(clamped, true, false);
         } else {
             mPendingSeekTick.reset();
-            mTickBeforePendingSeek.reset();
-            mClock.setAppliedTick(clamped);
+            mClock.setCurrentAndAppliedTick(clamped);
+            mPreviewPlayheadTick = clamped;
+            mClientTickClock.resetAccumulator();
+            mClientTickClock.freezePartial(0.0f);
             mClock.setPaused(true);
             pauseNotify = takePauseNotificationLocked();
             mSeekPending.store(false, std::memory_order_release);
         }
         syncAtomicsLocked();
     }
-    if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
-    // Only queued archive seeks will later call onSeekFinished to close the backend drain.
-    if (archiveSeek) mBackend.onSeekRequested(clamped, false, false);
+    if (pauseNotify) mDriver.onPausedChanged(*pauseNotify);
 }
 
 float ReplayEngine::getPlaybackSpeed() const {
@@ -1669,16 +1443,14 @@ void ReplayEngine::adjustPlaybackSpeed(int direction) {
         std::lock_guard lock(mMutex);
         float const     prev = mClock.playbackSpeed();
         mClock.adjustPlaybackSpeed(direction);
-        if (mBackend.capabilities().usesClientTickLoop) {
-            (void)mClientTickClock.adjustPlaybackSpeed(direction);
-        }
+        (void)mClientTickClock.adjustPlaybackSpeed(direction);
         newSpeed       = mClock.playbackSpeed();
         changed        = (newSpeed != prev);
         isPacketReplay = mPublishedSnapshot->isOpen;
     }
     if (changed) {
-        mBackend.setSimulationTimeScale(isPacketReplay ? 1.0f : newSpeed);
-        mBackend.onPlaybackSpeedChanged(newSpeed);
+        mDriver.setSimulationTimeScale(isPacketReplay ? 1.0f : newSpeed);
+        mDriver.onPlaybackSpeedChanged(newSpeed);
     }
 }
 
@@ -1690,25 +1462,21 @@ void ReplayEngine::setPlaybackSpeed(float speed) {
         std::lock_guard lock(mMutex);
         float const     prev = mClock.playbackSpeed();
         mClock.setPlaybackSpeed(speed);
-        if (mBackend.capabilities().usesClientTickLoop) {
-            (void)mClientTickClock.setPlaybackSpeed(speed);
-        }
+        (void)mClientTickClock.setPlaybackSpeed(speed);
         newSpeed       = mClock.playbackSpeed();
         changed        = (newSpeed != prev);
         isPacketReplay = mPublishedSnapshot->isOpen;
     }
     if (changed) {
-        mBackend.setSimulationTimeScale(isPacketReplay ? 1.0f : newSpeed);
-        mBackend.onPlaybackSpeedChanged(newSpeed);
+        mDriver.setSimulationTimeScale(isPacketReplay ? 1.0f : newSpeed);
+        mDriver.onPlaybackSpeedChanged(newSpeed);
     }
 }
 
 void ReplayEngine::setClipSpeedScale(float scale) noexcept {
     std::lock_guard lock(mMutex);
     mClock.setClipSpeedScale(scale);
-    if (mBackend.capabilities().usesClientTickLoop) {
-        mClientTickClock.setClipSpeedScale(scale);
-    }
+    mClientTickClock.setClipSpeedScale(scale);
 }
 
 std::vector<int> ReplayEngine::getDimensionTransitionTicks() const {
@@ -1725,26 +1493,18 @@ std::optional<ReplaySampleTime> ReplayEngine::getEntityRenderSampleTime() const 
     if (!hasJoinedReplayWorld()) {
         return std::nullopt;
     }
-    if (mBackend.capabilities().usesClientTickLoop) {
-        int const   applied = mAppliedTickAtomic.load(std::memory_order_acquire);
-        float const partial = mClientTickClock.previewPartialTick(std::chrono::steady_clock::now());
-        return ReplayPlaybackClock::entitySample(applied, partial);
-    }
-    std::lock_guard lock(mMutex);
-    return mClock.entityRenderSampleTime(true);
+    int const   applied = mAppliedTickAtomic.load(std::memory_order_acquire);
+    float const partial = mClientTickClock.previewPartialTick(std::chrono::steady_clock::now());
+    return ReplayPlaybackClock::entitySample(applied, partial);
 }
 
 std::optional<ReplaySampleTime> ReplayEngine::getCameraRenderSampleTime() const noexcept {
     if (!hasJoinedReplayWorld()) {
         return std::nullopt;
     }
-    if (mBackend.capabilities().usesClientTickLoop) {
-        int const   playhead = mPreviewPlayheadTickAtomic.load(std::memory_order_acquire);
-        float const partial  = mClientTickClock.previewPartialTick(std::chrono::steady_clock::now());
-        return ReplayPlaybackClock::cameraSample(playhead, partial);
-    }
-    std::lock_guard lock(mMutex);
-    return mClock.cameraRenderSampleTime(true);
+    int const   playhead = mPreviewPlayheadTickAtomic.load(std::memory_order_acquire);
+    float const partial  = mClientTickClock.previewPartialTick(std::chrono::steady_clock::now());
+    return ReplayPlaybackClock::cameraSample(playhead, partial);
 }
 
 std::optional<keyframe::CameraRenderState>
@@ -1754,8 +1514,7 @@ ReplayEngine::sampleEntityAnchor(ReplaySampleTime const& time, std::string const
 }
 
 std::optional<keyframe::CameraRenderState> ReplayEngine::sampleRecordedPlayerView(ReplaySampleTime const& time) const {
-    // FirstPersonView.cpp:20 rejects an invalid time before sampling. The pose is already the eye position
-    // (RecordedPlayerView.h:11); FOV is the recorded value or 70 (RecordedPlayerView.cpp:23).
+    // The recorded pose already contains the eye position and field of view.
     if (!time.isValid()) {
         return std::nullopt;
     }
@@ -1767,34 +1526,15 @@ state::editing::model::Vec3 ReplayEngine::clipCameraRay(
     state::editing::model::Vec3 const& anchor,
     state::editing::model::Vec3 const& target
 ) const {
-    return mBackend.clipCameraRay(anchor, target);
+    return mDriver.clipCameraRay(anchor, target);
 }
 
 std::optional<ports::CapturedCameraPose> ReplayEngine::captureClientCamera() const {
-    if (!mBackend.capabilities().usesFreeCameraViewpoint) {
-        if (auto backendPose = mBackend.captureClientCamera()) {
-            return backendPose;
-        }
-        if (!isActive()) {
-            return std::nullopt;
-        }
-    }
-
-    ports::LivePose const livePose = mBackend.readLivePose();
-    bool const            joined   = hasJoinedReplayWorld();
-
-    std::unique_lock                           lock(mMutex);
-    std::optional<keyframe::CameraRenderState> followedAnchor;
-    if (mCamera.isFollowingRecordedPlayer()) {
-        if (auto const sampleTime = mClock.entityRenderSampleTime(joined || mActive.load(std::memory_order_acquire))) {
-            followedAnchor = sampleEntityAnchorLocked(*sampleTime, mCamera.effectiveSubjectChoice());
-        }
-    }
-    auto const camera = mCamera;
-    lock.unlock();
-    return camera.captureClientCamera(followedAnchor, livePose, [this](auto const& anchor, auto const& target) {
-        return mBackend.clipCameraRay(anchor, target);
-    });
+    if (auto captured = mDriver.captureClientCamera()) return captured;
+    if (!mActive.load(std::memory_order_acquire)) return std::nullopt;
+    std::lock_guard lock(mMutex);
+    auto const      pose = mCamera.freeCamera();
+    return ports::CapturedCameraPose{pose.x, pose.y, pose.z, pose.yaw, pose.pitch, 0.0f, pose.fov};
 }
 
 ports::OrbitCameraSnapshot ReplayEngine::thirdPersonOrbitSnapshot() const {
@@ -1819,10 +1559,10 @@ std::optional<int64_t> ReplayEngine::resolveReplaySubjectRawId(std::string const
 }
 
 uint64_t ReplayEngine::entityBindingRevision() const {
-    auto const      revision = mBackend.entityBindingRevision();
+    auto const      revision = mDriver.entityBindingRevision();
     std::lock_guard lock(mMutex);
-    if (revision != mLastBackendBindingRevision) {
-        mLastBackendBindingRevision = revision;
+    if (revision != mLastDriverBindingRevision) {
+        mLastDriverBindingRevision = revision;
         ++mBindingGeneration;
     }
     return mBindingGeneration;
@@ -1849,13 +1589,11 @@ void ReplayEngine::setFollowThirdPerson(bool thirdPerson) {
 }
 
 void ReplayEngine::adjustThirdPersonOrbit(float deltaYaw, float deltaPitch, float deltaDistance) {
-    bool const                                 joined = hasJoinedReplayWorld();
+    auto const                                 sampleTime = getEntityRenderSampleTime();
     std::lock_guard                            lock(mMutex);
     std::optional<keyframe::CameraRenderState> followedAnchor;
-    if (mCamera.isFollowingRecordedPlayer()) {
-        if (auto const sampleTime = mClock.entityRenderSampleTime(joined || mActive.load(std::memory_order_acquire))) {
-            followedAnchor = sampleEntityAnchorLocked(*sampleTime, mCamera.effectiveSubjectChoice());
-        }
+    if (mCamera.isFollowingRecordedPlayer() && sampleTime) {
+        followedAnchor = sampleEntityAnchorLocked(*sampleTime, mCamera.effectiveSubjectChoice());
     }
     mCamera.adjustThirdPersonOrbit(deltaYaw, deltaPitch, deltaDistance, followedAnchor);
 }
@@ -1877,12 +1615,11 @@ void ReplayEngine::requestParkObserver(keyframe::CameraRenderState const& pose) 
 }
 
 void ReplayEngine::requestTeleportToRecordedPlayer() {
-    bool const      joined = hasJoinedReplayWorld();
-    std::lock_guard lock(mMutex);
-    auto const      sampleTime = mClock.entityRenderSampleTime(joined || mActive.load(std::memory_order_acquire));
+    auto const sampleTime = getEntityRenderSampleTime();
     if (!sampleTime) {
         return;
     }
+    std::lock_guard lock(mMutex);
     if (auto const anchor = sampleEntityAnchorLocked(*sampleTime, {})) {
         mCamera.teleportToAnchor(*anchor);
         mFollowingRecordedPlayerAtomic.store(mCamera.isFollowingRecordedPlayer(), std::memory_order_release);
@@ -2005,26 +1742,26 @@ std::vector<ports::ReplayEntityInfo> ReplayEngine::replayEntities() const {
     return out;
 }
 
-void ReplayEngine::setTimeOfDayOverride(std::optional<double> ticks) noexcept { mBackend.setTimeOfDayOverride(ticks); }
+void ReplayEngine::setTimeOfDayOverride(std::optional<double> ticks) noexcept { mDriver.setTimeOfDayOverride(ticks); }
 
-void ReplayEngine::setWeatherOverride(ReplayWeatherMode mode) noexcept { mBackend.setWeatherOverride(mode); }
+void ReplayEngine::setWeatherOverride(ReplayWeatherMode mode) noexcept { mDriver.setWeatherOverride(mode); }
 
 void ReplayEngine::enforceReplayWorldTime(std::optional<float> partialTickOverride) {
-    mBackend.enforceReplayWorldTime(partialTickOverride);
+    mDriver.enforceReplayWorldTime(partialTickOverride);
 }
 
-void ReplayEngine::setSolidSky(bool enabled, uint32_t color) noexcept { mBackend.setSolidSky(enabled, color); }
+void ReplayEngine::setSolidSky(bool enabled, uint32_t color) noexcept { mDriver.setSolidSky(enabled, color); }
 
 void ReplayEngine::applyEntityVisibility(
     state::editing::model::SceneVisibility const& visibility,
     uint64_t                                      subjectGeneration
 ) {
-    mBackend.applyEntityVisibility(visibility, subjectGeneration);
+    mDriver.applyEntityVisibility(visibility, subjectGeneration);
 }
 
-void ReplayEngine::clearEntityVisibility() { mBackend.clearEntityVisibility(); }
+void ReplayEngine::clearEntityVisibility() { mDriver.clearEntityVisibility(); }
 
-void ReplayEngine::invalidateEntityVisibility() noexcept { mBackend.invalidateEntityVisibility(); }
+void ReplayEngine::invalidateEntityVisibility() noexcept { mDriver.invalidateEntityVisibility(); }
 
 bool ReplayEngine::isExportAvailable() const { return mExportService && mExportService->isExportAvailable(); }
 
@@ -2079,7 +1816,7 @@ void ReplayEngine::tickExport() {
 }
 
 ports::ReplaySessionCapabilities ReplayEngine::capabilities() const noexcept {
-    auto const caps = mBackend.capabilities();
+    auto const caps = mDriver.capabilities();
     return {
         .supportsLiveWorld        = caps.supportsLiveWorld,
         .supportsSeekFreeze       = caps.supportsSeekFreeze,
@@ -2099,7 +1836,7 @@ ports::ServerResourcePackStatus ReplayEngine::serverResourcePackStatus() const n
     std::lock_guard lock(mMutex);
     if (!mReplayHasServerResourcePacks) return ports::ServerResourcePackStatus::None;
     if (mLoadedWithServerResourcePacksDisabled) return ports::ServerResourcePackStatus::Skipped;
-    return mBackend.serverResourcePackStatus();
+    return mDriver.serverResourcePackStatus();
 }
 
 bool ReplayEngine::replayHasServerResourcePacks() const noexcept {
@@ -2113,16 +1850,17 @@ bool ReplayEngine::loadedWithServerResourcePacksDisabled() const noexcept {
 }
 
 ReplayExportTimelineSettle
-ReplayEngine::exportTimelineSettleLocked(ports::ReplayWorldState const& world, bool injectionPending) const {
+ReplayEngine::exportTimelineSettleLocked(ReplayWorldState const& world, bool injectionPending) const {
     // Callers outside the archive owner lock must use the published dispatch flags.
-    bool const dispatchSettled = !mPublishedSnapshot->hasDeferredSnapshot && !mPublishedSnapshot->hasInterruptedTick;
-    bool const active          = mActive.load(std::memory_order_acquire);
-    bool const live            = mLiveSession;
-    int const  playheadTick = mBackend.capabilities().usesClientTickLoop ? mPreviewPlayheadTick : mClock.currentTick();
+    bool const dispatchSettled = (!mPublishedSnapshot->isOpen || mSnapshotPrimed)
+                              && !mPublishedSnapshot->hasDeferredSnapshot && !mPublishedSnapshot->hasInterruptedTick
+                              && !mDriver.isSeekDrainPending();
+    bool const active = mActive.load(std::memory_order_acquire);
+    bool const live   = mLiveSession;
     return ReplayExportTimelineSettle{
         .active           = active,
         .failed           = mExportFailed || world.failed,
-        .currentTick      = mTickBeforePendingSeek.value_or(playheadTick),
+        .currentTick      = mPreviewPlayheadTick,
         .totalTicks       = mClock.totalTicks(),
         .pendingSeek      = mPendingSeekTick.value_or(-1),
         .worldJoined      = live || world.joined || world.ready,
@@ -2131,34 +1869,21 @@ ReplayEngine::exportTimelineSettleLocked(ports::ReplayWorldState const& world, b
         .dimensionPending = world.dimensionTransitionPending,
         .injectionPending = injectionPending || !dispatchSettled,
         // An exhausted chunk only gates the next step. Its last committed tick is already capturable.
-        .readerBoundaryPending = mReaderBoundaryPending || world.readerBoundaryPending,
+        .readerBoundaryPending = world.readerBoundaryPending,
         .readersExhausted      = mPublishedSnapshot->readersExhausted,
         .seekTargetTick        = mActiveSeekTarget >= 0 ? mActiveSeekTarget : mPendingSeekTick.value_or(-1),
     };
 }
 
 std::optional<keyframe::CameraRenderState> ReplayEngine::currentCameraViewpoint() const noexcept {
-    // The live actor can be parked on a keyframe while the editor displays the controller's free camera.
-    if (!mBackend.capabilities().usesFreeCameraViewpoint) {
-        if (!isReadyForExport()) return std::nullopt;
-        auto const captured = mBackend.captureClientCamera();
-        if (!captured) return std::nullopt;
-        auto const state = captured->toRenderState();
-        if (!std::isfinite(state.x) || !std::isfinite(state.y) || !std::isfinite(state.z) || !std::isfinite(state.pitch)
-            || !std::isfinite(state.yaw) || !std::isfinite(state.roll) || !std::isfinite(state.fov)) {
-            return std::nullopt;
-        }
-        return state;
-    }
-
-    if (!mActive.load(std::memory_order_acquire)) return std::nullopt;
-    std::lock_guard lock(mMutex);
-    auto const      pose = mCamera.freeCamera();
-    if (!std::isfinite(pose.x) || !std::isfinite(pose.y) || !std::isfinite(pose.z) || !std::isfinite(pose.pitch)
-        || !std::isfinite(pose.yaw) || !std::isfinite(pose.fov)) {
+    if (!isReadyForExport()) return std::nullopt;
+    auto const captured = captureClientCamera();
+    if (!captured) return std::nullopt;
+    auto const state = captured->toRenderState();
+    if (!std::isfinite(state.x) || !std::isfinite(state.y) || !std::isfinite(state.z) || !std::isfinite(state.pitch)
+        || !std::isfinite(state.yaw) || !std::isfinite(state.roll) || !std::isfinite(state.fov))
         return std::nullopt;
-    }
-    return keyframe::CameraRenderState{pose.x, pose.y, pose.z, pose.yaw, pose.pitch, 0.0f, pose.fov};
+    return state;
 }
 
 std::optional<keyframe::CameraRenderState> ReplayEngine::exportCameraViewpoint() const noexcept {
@@ -2179,7 +1904,7 @@ bool ReplayEngine::exportFollowsRecorderLocked() const {
 }
 
 void ReplayEngine::updateExportObserver(keyframe::CameraRenderState const& viewpoint) {
-    auto const world = mBackend.worldState();
+    auto const world = mDriver.worldState();
     CameraMode mode;
     bool       followingRecorder;
     {
@@ -2193,8 +1918,8 @@ void ReplayEngine::updateExportObserver(keyframe::CameraRenderState const& viewp
         mode              = mExport.shotMode();
         followingRecorder = exportFollowsRecorderLocked();
     }
-    publishCameraFeedback(mBackend, mode, followingRecorder, {viewpoint.x, viewpoint.y, viewpoint.z, true});
-    mBackend.moveExportObserver(viewpoint);
+    publishCameraFeedback(mDriver, mode, followingRecorder, {viewpoint.x, viewpoint.y, viewpoint.z, true});
+    mDriver.moveExportObserver(viewpoint);
 }
 
 void ReplayEngine::setExportCompatCamera(
@@ -2215,14 +1940,15 @@ void ReplayEngine::setExportCompatCamera(
         if (storedSubject) {
             subjectView = *storedSubject;
         }
-        mBackend.onExportCompatCameraChanged(mode, subjectView);
-        mBackend.publishCompatSnapshot();
+        mDriver.onExportCompatCameraChanged(mode, subjectView);
+        mDriver.publishCompatSnapshot();
     }
 }
 
 bool ReplayEngine::beginExportTimeline(int startTick) {
-    auto const          world            = mBackend.worldState();
-    bool const          injectionPending = mActive.load(std::memory_order_acquire) && !mBackend.isReplaySettled();
+    std::lock_guard     owner(mArchiveOwnerMutex);
+    auto const          world            = mDriver.worldState();
+    bool const          injectionPending = mActive.load(std::memory_order_acquire) && !mDriver.isReplaySettled();
     std::optional<bool> pauseNotify;
     {
         std::lock_guard lock(mMutex);
@@ -2231,24 +1957,22 @@ bool ReplayEngine::beginExportTimeline(int startTick) {
         mClock.setExportTimelineActive(true);
         mClock.setPaused(true);
         pauseNotify = takePauseNotificationLocked();
-        if (mBackend.capabilities().usesClientTickLoop) {
-            mClientTickClock.resetAccumulator();
-            mPreviewPlayheadTick = startTick;
-        }
-        // The playhead stays where it is until tickFrame consumes the seek, matching the PC session.
+        mClientTickClock.resetAccumulator();
+        mClientTickClock.freezePartial(0.0f);
         queueExportSeekLocked(startTick, true);
         syncAtomicsLocked();
     }
-    if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
-    mBackend.onExportTimeline(true);
+    if (pauseNotify) mDriver.onPausedChanged(*pauseNotify);
+    mDriver.onExportTimeline(true);
+    notifyPendingSeekOwned();
     return true;
 }
 
 bool ReplayEngine::beginExportCutSeek(int targetTick, bool forceSnapshot) {
+    std::lock_guard     owner(mArchiveOwnerMutex);
     std::optional<bool> pauseNotify;
-    bool                archiveSeek      = false;
-    auto const          world            = mBackend.worldState();
-    bool const          injectionPending = mActive.load(std::memory_order_acquire) && !mBackend.isReplaySettled();
+    auto const          world            = mDriver.worldState();
+    bool const          injectionPending = mActive.load(std::memory_order_acquire) && !mDriver.isReplaySettled();
     {
         std::lock_guard lock(mMutex);
         if (!mExport.beginCutSeek(targetTick, exportTimelineSettleLocked(world, injectionPending), forceSnapshot)) {
@@ -2259,21 +1983,19 @@ bool ReplayEngine::beginExportCutSeek(int targetTick, bool forceSnapshot) {
         pauseNotify = takePauseNotificationLocked();
         // Archive cuts land on dispatch; live and legacy cuts land synchronously.
         queueExportSeekLocked(targetTick, forceSnapshot);
-        archiveSeek = mPendingSeekTick.has_value();
     }
-    if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
-    if (archiveSeek) mBackend.onSeekRequested(targetTick, true, forceSnapshot);
+    if (pauseNotify) mDriver.onPausedChanged(*pauseNotify);
+    notifyPendingSeekOwned();
     return true;
 }
 
 ports::ReplayExportTickState ReplayEngine::prepareExportTick(int targetTick) {
     std::lock_guard     owner(mArchiveOwnerMutex);
-    auto const          world            = mBackend.worldState();
-    bool const          injectionPending = mActive.load(std::memory_order_acquire) && !mBackend.isReplaySettled();
+    auto const          world            = mDriver.worldState();
+    bool const          injectionPending = mActive.load(std::memory_order_acquire) && !mDriver.isReplaySettled();
     std::optional<int>  seekRequest;
     std::optional<bool> pauseNotify;
-    ports::ReplayExportTickState state   = ports::ReplayExportTickState::Unavailable;
-    bool                         stepOne = false;
+    ports::ReplayExportTickState state = ports::ReplayExportTickState::Unavailable;
     {
         std::lock_guard lock(mMutex);
         auto const      settle = exportTimelineSettleLocked(world, injectionPending);
@@ -2298,64 +2020,40 @@ ports::ReplayExportTickState ReplayEngine::prepareExportTick(int targetTick) {
                 syncAtomicsLocked();
                 auto const landed = exportTimelineSettleLocked(world, injectionPending);
                 state             = mExport.prepare(mExport.targetTick(), landed).state;
-            } else if (!mBackend.capabilities().usesClientTickLoop) {
-                // Catch up one committed world tick per call, including multi-tick frame gaps.
-                stepOne = true;
             }
         }
     }
-    if (pauseNotify) mBackend.onPausedChanged(*pauseNotify);
-
-    if (stepOne) {
-        auto const gate = gatePendingChunkBoundarySnapshot();
-        if (gate == ports::MutationGateStatus::Failed) return ports::ReplayExportTickState::Failed;
-        if (gate == ports::MutationGateStatus::Wait) return ports::ReplayExportTickState::Waiting;
-        std::string stepErr;
-        int         committedSteps = 0;
-        bool        reachedEnd     = false;
-        bool const  ok             = mutateDispatch([&](auto& dispatch) {
-            return dispatch.stepTicks(1, mBackend, false, &stepErr, &committedSteps, &reachedEnd);
-        });
-        if (!ok) {
-            failReplaySession(stepErr.empty() ? "Failed to advance export replay" : stepErr);
-            return ports::ReplayExportTickState::Failed;
-        }
-        auto const      postWorld            = mBackend.worldState();
-        bool const      postInjectionPending = mActive.load(std::memory_order_acquire) && !mBackend.isReplaySettled();
-        std::lock_guard lock(mMutex);
-        if (committedSteps > 0) mClock.setCurrentAndAppliedTick(mDispatch->appliedTick());
-        syncAtomicsLocked();
-        return mExport.prepare(mExport.targetTick(), exportTimelineSettleLocked(postWorld, postInjectionPending)).state;
+    if (pauseNotify) mDriver.onPausedChanged(*pauseNotify);
+    if (seekRequest) {
+        notifyPendingSeekOwned();
+        return ports::ReplayExportTickState::Waiting;
     }
-
-    if (seekRequest) return ports::ReplayExportTickState::Waiting;
     return state;
 }
 
 bool ReplayEngine::finishExportTimelineInitialization() {
-    auto const world            = mBackend.worldState();
-    bool const injectionPending = mActive.load(std::memory_order_acquire) && !mBackend.isReplaySettled();
+    auto const world            = mDriver.worldState();
+    bool const injectionPending = mActive.load(std::memory_order_acquire) && !mDriver.isReplaySettled();
     bool       finished         = false;
     {
         std::lock_guard lock(mMutex);
         finished = mExport.finishInitialization(exportTimelineSettleLocked(world, injectionPending));
     }
     if (finished) {
-        mBackend.onExportInitFinished();
-        mBackend.publishCompatSnapshot();
+        mDriver.onExportInitFinished();
+        mDriver.publishCompatSnapshot();
     }
     return finished;
 }
 
 void ReplayEngine::endExportTimeline() {
-    bool notify = false;
+    std::lock_guard owner(mArchiveOwnerMutex);
+    bool            notify = false;
     {
         std::lock_guard lock(mMutex);
         notify = mExport.phase() != ReplayExportTimelinePhase::Inactive;
         if (notify) {
-            // PC clears the queued seek and the failure latch only for a timeline that was actually running.
             mPendingSeekTick.reset();
-            mTickBeforePendingSeek.reset();
             mExportForceSnapshot = false;
             mSeekPending.store(false, std::memory_order_release);
             // Pause stays as the timeline left it. ReplayExportDriver restores the pre-export pause itself.
@@ -2368,18 +2066,18 @@ void ReplayEngine::endExportTimeline() {
     }
     if (notify) {
         // A cancelled cut never lands. Close its drain before the driver can arm a restore seek.
-        mBackend.cancelSeekDrain();
-        mBackend.onExportTimeline(false);
+        mDriver.cancelSeekDrain();
+        mDriver.onExportTimeline(false);
     }
 }
 
 bool ReplayEngine::isDimensionTransitionPending() const noexcept {
-    return mBackend.worldState().dimensionTransitionPending;
+    return mDriver.worldState().dimensionTransitionPending;
 }
 
 bool ReplayEngine::isReadyForExport() const {
     if (!mActive.load(std::memory_order_acquire)) return false;
-    auto const world = mBackend.worldState();
+    auto const world = mDriver.worldState();
     if (world.failed) return false;
     bool const live   = mLiveSessionAtomic.load(std::memory_order_acquire);
     bool const joined = live || world.joined || world.ready;
@@ -2389,12 +2087,13 @@ bool ReplayEngine::isReadyForExport() const {
     }
     {
         std::lock_guard lock(mMutex);
-        if (mExportFailed || mActiveSeekTarget >= 0 || mReaderBoundaryPending || mPublishedSnapshot->hasDeferredSnapshot
+        if (mExportFailed || mActiveSeekTarget >= 0 || mPendingSeekTick || mDriver.isSeekDrainPending()
+            || (mPublishedSnapshot->isOpen && !mSnapshotPrimed) || mPublishedSnapshot->hasDeferredSnapshot
             || mPublishedSnapshot->hasInterruptedTick) {
             return false;
         }
     }
-    return mBackend.isReplaySettled();
+    return mDriver.isReplaySettled();
 }
 
 void ReplayEngine::setShotSubject(std::optional<std::string> subject) {
@@ -2408,7 +2107,7 @@ void ReplayEngine::setShotSubject(std::optional<std::string> subject) {
         }
     }
     // A new subject must not keep the previous visibility push.
-    mBackend.invalidateEntityVisibility();
+    mDriver.invalidateEntityVisibility();
 }
 
 keyframe::CameraRenderState ReplayEngine::thirdPersonView(keyframe::CameraRenderState const& eye) const {
@@ -2417,18 +2116,18 @@ keyframe::CameraRenderState ReplayEngine::thirdPersonView(keyframe::CameraRender
         [](keyframe::CameraRenderState const& from,
            keyframe::CameraRenderState const& to,
            void*                              user) -> std::optional<keyframe::ThirdPersonClipHit> {
-            auto const* backend = static_cast<ports::IReplayBackend const*>(user);
-            auto const  hit     = backend->clipCameraRay({from.x, from.y, from.z}, {to.x, to.y, to.z});
+            auto const* worldDriver = static_cast<WorldDriver const*>(user);
+            auto const  hit         = worldDriver->clipCameraRay({from.x, from.y, from.z}, {to.x, to.y, to.z});
             if (hit.x == to.x && hit.y == to.y && hit.z == to.z) return std::nullopt;
             return keyframe::ThirdPersonClipHit{hit.x, hit.y, hit.z};
         },
-        const_cast<ports::IReplayBackend*>(&mBackend),
+        const_cast<WorldDriver*>(&mDriver),
         4.0f,
-        0.0f // The backend already applied the wall margin.
+        0.0f // The driver already applied the wall margin.
     );
 }
 
-void ReplayEngine::publishCompatSnapshot() const { mBackend.publishCompatSnapshot(); }
+void ReplayEngine::publishCompatSnapshot() const { mDriver.publishCompatSnapshot(); }
 
 void ReplayEngine::setPreviewClipMuted(bool muted) noexcept { audio::preview::setClipMuted(muted); }
 
@@ -2470,7 +2169,6 @@ void ReplayEngine::clearSessionStateLocked() noexcept {
     mLiveWorldExitPending.store(false, std::memory_order_release);
     mSeekPending.store(false, std::memory_order_release);
     mPendingSeekTick.reset();
-    mTickBeforePendingSeek.reset();
     mSnapshotPrimed = false;
     mSawWorldActive = false;
     mHasLegacyData  = false;
@@ -2482,12 +2180,11 @@ void ReplayEngine::clearSessionStateLocked() noexcept {
     mReplayHasServerResourcePacks          = false;
     mLoadedWithServerResourcePacksDisabled = false;
     mExport.end();
-    mExportForceSnapshot   = false;
-    mExportFailed          = false;
-    mReaderBoundaryPending = false;
+    mExportForceSnapshot = false;
+    mExportFailed        = false;
     mClock.reset(0, false);
     mClientTickClock.reset();
-    mFrameFailureHandled          = false;
+    mWorldFailureHandled          = false;
     mPreviewPlayheadTick          = 0;
     mActiveSeekTarget             = -1;
     mPendingPauseOnLanding        = true;
@@ -2516,18 +2213,15 @@ void ReplayEngine::failReplaySession(std::string_view reason) {
         mExportForceSnapshot   = false;
         mExport.clearSeekRequested();
         mPendingSeekTick.reset();
-        mTickBeforePendingSeek.reset();
         if (!exportActive) {
             mSeekPending.store(false, std::memory_order_release);
         }
-        if (mDispatch->isOpen()) {
-            mClock.setCurrentAndAppliedTick(mDispatch->appliedTick());
-            mPreviewPlayheadTick = mClock.currentTick();
-        }
+        mWorldFailureHandled = true;
         syncAtomicsLocked();
     }
-    if (exportActive) mBackend.cancelSeekDrain();
-    mBackend.onSessionFailure(reason);
+    if (exportActive) mDriver.cancelSeekDrain();
+    mDriver.onSessionFailure(reason);
+    if (!exportActive) (void)checkWorldLifecycleOwned(mDriver.worldState());
 }
 
 std::optional<bool> ReplayEngine::takePauseNotificationLocked() noexcept {
@@ -2538,10 +2232,8 @@ std::optional<bool> ReplayEngine::takePauseNotificationLocked() noexcept {
 }
 
 void ReplayEngine::syncAtomicsLocked() noexcept {
-    mCurrentTickAtomic.store(mClock.currentTick(), std::memory_order_release);
     mPreviewPlayheadTickAtomic.store(mPreviewPlayheadTick, std::memory_order_release);
     mAppliedTickAtomic.store(mClock.appliedTick(), std::memory_order_release);
-    mPreviewPartialTickAtomic.store(mClock.previewPartialTick(), std::memory_order_release);
     mFollowingRecordedPlayerAtomic.store(mCamera.isFollowingRecordedPlayer(), std::memory_order_release);
     mFollowThirdPersonAtomic.store(mCamera.isFollowThirdPerson(), std::memory_order_release);
 }

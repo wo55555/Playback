@@ -15,13 +15,17 @@
 
 namespace playback::platform::windows::replay {
 
-void WindowsReplayHost::onLevelStartJoin() { mWorldLaunch->onLevelStartJoin(); }
+void WindowsReplayHost::onLevelStartJoin() {
+    mRuntime->bumpWorldSession();
+    mWorldLaunch->onLevelStartJoin();
+}
 
 void WindowsReplayHost::onLevelJoinCancelled() { mWorldLaunch->onLevelJoinCancelled(); }
 
 void WindowsReplayHost::onLevelJoined(Player& player) { mWorldLaunch->onLevelJoined(player); }
 
 void WindowsReplayHost::onLevelExit() {
+    mRuntime->bumpWorldSession();
     mWorldLaunch->onLevelExit();
     mContext->clearNetworkContext();
     mChunkInjection->attachToContext();
@@ -32,18 +36,33 @@ bool WindowsReplayHost::matchesReplayLevel(Level const& level) const { return mC
 
 void WindowsReplayHost::stop() { requestStop(); }
 
+// The legacy bridge methods only service native work. Unified ingress owns engine advancement.
 void WindowsReplayHost::tick() {
-    mRuntime->markGameThread();
-    mRuntime->drainGameThreadTasks();
+    updateControlPlane();
     mObserverCamera->processPendingBlockPicks();
-    mEngine->tickClientTick();
-    syncObserverRenderStateToContext();
 }
 
 void WindowsReplayHost::updateControlPlane() {
+    mRuntime->markGameThread();
     mRuntime->drainGameThreadTasks();
-    mEngine->updateControlPlane();
+}
+
+void WindowsReplayHost::onClientTick(game::TickSample const& sample) {
+    tick();
+    mEngine->onClientTick(sample);
     syncObserverRenderStateToContext();
+}
+
+void WindowsReplayHost::onClientUpdate(game::ClientUpdateSample const& sample) {
+    updateControlPlane();
+    mEngine->onClientUpdate(sample);
+    syncObserverRenderStateToContext();
+}
+
+void WindowsReplayHost::onSessionChanged(game::SessionState const& session) {
+    // Re-enable can reuse a recording runtime whose session counter has already advanced.
+    mRuntime->setWorldSessionId(session.guard.sessionId);
+    mEngine->onSessionChanged(session);
 }
 
 void WindowsReplayHost::tryFinalizeWorldCleanup() { mWorldLaunch->tryFinalizeWorldCleanup(); }

@@ -612,7 +612,7 @@ Status setExportTimelineActive(Context& c, bool active) {
 }
 Result<SubChunkRequestBatch> takeSubChunkRequests(Context& c) {
     Lock lock(c.mutex);
-    if (auto e = c.check(__func__, &c.caps.chunkInjection)) return *e;
+    if (auto e = c.check(__func__, &c.caps.packetReplay)) return *e;
     return std::exchange(c.script.requests, {});
 }
 Status releaseResources(Context& c) {
@@ -1271,6 +1271,7 @@ Status resetRecordingCameraSampleCache(Context& c) {
 }
 Status setCameraOverride(Context& c, WorldGuard guard, const CameraPose& pose) {
     Lock lock(c.mutex);
+    c.trace.emplace_back(__func__);
     if (guard != c.session.guard) return c.stale(__func__);
     if (!c.caps.observerPose.available) return c.unavailable(c.caps.observerPose, __func__);
     if (pose.roll != 0 && !c.caps.cameraRoll.available) return c.unavailable(c.caps.cameraRoll, __func__);

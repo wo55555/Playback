@@ -1,8 +1,6 @@
 #include "playback/platform/windows/runtime/ClientTickHooks.h"
 #include "playback/platform/windows/runtime/WindowCloseGuard.h"
 
-#include "playback/audio/PreviewAudio.h"
-#include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
 #include "playback/platform/windows/Playback.h"
@@ -67,23 +65,11 @@ struct NativeLevelTickScope {
 };
 
 void tickPlayback() {
-    switch (playback::Playback::getInstance().getMode()) {
-    case playback::PlaybackMode::Record: {
-        static thread_local uint64_t tickIndex{};
-        auto&                        context = game::activeContext();
-        game::TickSample const tickSample{++tickIndex, 0.05, steadyTimeNs(), game::client::sessionState(context).guard};
-        mc::dispatchClientTick(context, tickSample);
-        break;
-    }
-    case playback::PlaybackMode::Replay:
-        if (auto* bridge = tryActiveReplayHookBridge()) {
-            bridge->tick();
-        }
-        break;
-    case playback::PlaybackMode::Unknown:
-    default:
-        break;
-    }
+    if (playback::Playback::getInstance().getMode() == playback::PlaybackMode::Unknown) return;
+    static thread_local uint64_t tickIndex{};
+    auto&                        context = game::activeContext();
+    game::TickSample const tickSample{++tickIndex, 0.05, steadyTimeNs(), game::client::sessionState(context).guard};
+    mc::dispatchClientTick(context, tickSample);
 }
 
 core::runtime::OfflineTickClaim claimOfflineTick() {
@@ -143,21 +129,11 @@ void finishClientUpdate(ClientInstance& self, bool isInitFinished) {
     }
     if (isInitFinished) exporting::recoverEcoModeAfterInterruptedExport();
     editor::graphics::updateReplayMouseOwnership(self);
-    auto* bridge  = tryActiveReplayHookBridge();
-    auto* session = tryActiveReplaySession();
-    if (bridge) {
-        bridge->updateControlPlane();
-    }
     auto& context = game::activeContext();
     mc::pumpPendingGameTasks(context);
     game::ClientUpdateSample const updateSample{steadyTimeNs(), game::client::sessionState(context).guard};
     mc::dispatchClientUpdate(context, updateSample);
-    audio::preview::update(
-        session && session->isActive(),
-        session && session->isPaused(),
-        session && session->isSeekPending(),
-        exporting::isExportActivityActive()
-    );
+    auto* session = tryActiveReplaySession();
     // Gates the editor overlay, so loading, progress and sign-in screens must clear first.
     bool hudVisible = false;
     if (isInitFinished && session && session->isActive() && session->hasJoinedReplayWorld()) {
@@ -169,7 +145,7 @@ void finishClientUpdate(ClientInstance& self, bool isInitFinished) {
     }
     editor::tickReplayUI(hudVisible);
     editor::tickRecordingDialogs();
-    if (bridge) {
+    if (auto* bridge = tryActiveReplayHookBridge()) {
         bridge->tryFinalizeWorldCleanup();
     }
     advanceWindowClose();

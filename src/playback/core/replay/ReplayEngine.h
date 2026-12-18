@@ -12,7 +12,8 @@
 #include "playback/core/replay/ReplayExportTimelineState.h"
 #include "playback/core/replay/ReplayPlaybackClock.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
-#include "playback/ports/IReplayBackend.h"
+#include "playback/core/replay/WorldDriver.h"
+#include "playback/game/Client.h"
 #include "playback/ports/IReplaySession.h"
 
 #include <atomic>
@@ -44,11 +45,10 @@ struct ObserverRenderSnapshot {
     bool                                       waitingForScreenClose{false};
 };
 
-// Unified platform-independent replay engine implementing ports::IReplaySession
-// over ReplayClock, ReplayCameraController, ReplayArchiveDispatch, and ports::IReplayBackend.
+// Client ticks own replay advancement; updates service world lifecycle and presentation.
 class ReplayEngine final : public ports::IReplaySession {
 public:
-    explicit ReplayEngine(ports::IReplayBackend& backend);
+    explicit ReplayEngine(game::Context& context);
     ~ReplayEngine() override;
 
     [[nodiscard]] ports::ReplaySessionCapabilities capabilities() const noexcept override;
@@ -67,11 +67,21 @@ public:
     void setSaveLayoutPreferencesCallback(SaveLayoutPreferencesFn fn);
 
     // Session lifecycle helpers
-    void                                 sweepOrphanWorldsIfIdle();
-    void                                 enterLiveSession();
-    void                                 exitLiveSession();
-    void                                 notifyLiveWorldExited() noexcept;
-    void                                 tickFrame(float dtSeconds);
+    void                               sweepOrphanWorldsIfIdle();
+    void                               enterLiveSession();
+    void                               exitLiveSession();
+    void                               notifyLiveWorldExited() noexcept;
+    [[nodiscard]] game::Context&       context() noexcept { return mContext; }
+    [[nodiscard]] game::Context const& context() const noexcept { return mContext; }
+    [[nodiscard]] WorldDriver&         driver() noexcept { return mDriver; }
+    [[nodiscard]] WorldDriver const&   driver() const noexcept { return mDriver; }
+    void                               onClientTick(game::TickSample const& sample);
+    void                               onClientUpdate(game::ClientUpdateSample const& sample);
+    void                               onSessionChanged(game::SessionState const& session);
+    void                               openIngress();
+    // Call outside ingress callbacks before releasing the context.
+    void                                 closeIngress();
+    [[nodiscard]] game::IngressCallbacks makeIngressCallbacks();
     void                                 tickClientTick();
     void                                 updateControlPlane();
     void                                 evaluateCameraPresentation();
@@ -79,9 +89,9 @@ public:
     [[nodiscard]] uint64_t               seekFinishCount() const noexcept;
     void setFullscreenNativeControl(bool enabled, bool suppressTimelinePreview = false) noexcept;
 
-    [[nodiscard]] bool                                    isReplayWorldTransitioning() const noexcept;
-    [[nodiscard]] std::string                             replayWorldStatusBanner() const;
-    [[nodiscard]] std::vector<ports::WorldEntitySnapshot> snapshotReplayWorldEntities() const;
+    [[nodiscard]] bool                             isReplayWorldTransitioning() const noexcept;
+    [[nodiscard]] std::string                      replayWorldStatusBanner() const;
+    [[nodiscard]] std::vector<WorldEntitySnapshot> snapshotReplayWorldEntities() const;
 
     [[nodiscard]] ReplayExportTimelinePhase exportPhase() const noexcept;
     [[nodiscard]] bool                      isExportSeekRequested() const noexcept;
@@ -130,8 +140,8 @@ public:
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleRecordedPlayerView(ReplaySampleTime const& time) const;
     [[nodiscard]] core::model::Vec3
-    clipCameraRay(core::model::Vec3 const& anchor, core::model::Vec3 const& target) const override;
-    void                                      setShotSubject(std::optional<std::string> subject) override;
+         clipCameraRay(core::model::Vec3 const& anchor, core::model::Vec3 const& target) const override;
+    void setShotSubject(std::optional<std::string> subject) override;
     [[nodiscard]] keyframe::CameraRenderState thirdPersonView(keyframe::CameraRenderState const& eye) const override;
     void                                      publishCompatSnapshot() const override;
     [[nodiscard]] std::optional<ports::CapturedCameraPose> captureClientCamera() const override;
@@ -231,39 +241,39 @@ private:
         std::optional<keyframe::CameraRenderState> initialCameraPose;
         std::vector<ports::ReplayPlayerInfo>       players;
         std::vector<ports::ReplayEntityInfo>       entities;
-        std::vector<ports::WorldEntitySnapshot>    worldEntities;
-        // A detached sampler: no reader, archive or backend. Readers never retain it past mMutex.
+        std::vector<WorldEntitySnapshot>           worldEntities;
+        // A detached sampler: no reader, archive or driver. Readers never retain it past mMutex.
         std::unique_ptr<ReplayArchiveDispatch> poses{std::make_unique<ReplayArchiveDispatch>()};
     };
 
-    // Owner-only helpers, including all frame/client seek helpers below. Never reacquire the owner lock.
-    void                                      stopOwned();
-    void                                      tickClientTickOwned();
-    [[nodiscard]] bool                        checkWorldLifecycleOwned(ports::ReplayWorldState const& world);
-    ReplayCameraController::FrameCameraOutput evaluateCameraPresentation(ports::LivePose const& livePose);
-    void                                      publishDispatch(bool newSession = false);
+    void handleSessionChanged(game::SessionState const& session);
+    // Owner-only helpers. Never reacquire the owner lock.
+    [[nodiscard]] bool startOwned(std::filesystem::path const& filePath);
+    [[nodiscard]] bool requireClientTick() const;
+    void               notifyPendingSeekOwned();
+    void               evaluateCameraPresentationOwned();
+    void               stopOwned();
+    void               tickClientTickOwned();
+    [[nodiscard]] bool checkWorldLifecycleOwned(ReplayWorldState const& world);
+    void               publishDispatch(bool newSession = false);
     template <class Operation>
     bool mutateDispatch(Operation operation) {
         bool const result = operation(*mDispatch);
         publishDispatch();
         return result;
     }
-    void                                    clearSessionStateLocked() noexcept;
-    void                                    syncAtomicsLocked() noexcept;
-    void                                    failReplaySession(std::string_view reason);
-    [[nodiscard]] ports::MutationGateStatus gateSnapshotMutation(std::string_view failure);
-    [[nodiscard]] ports::MutationGateStatus gatePendingChunkBoundarySnapshot();
-    [[nodiscard]] std::optional<bool>       takePauseNotificationLocked() noexcept;
+    void                              clearSessionStateLocked() noexcept;
+    void                              syncAtomicsLocked() noexcept;
+    void                              failReplaySession(std::string_view reason);
+    [[nodiscard]] MutationGateStatus  gateSnapshotMutation(std::string_view failure);
+    [[nodiscard]] MutationGateStatus  gatePendingChunkBoundarySnapshot();
+    [[nodiscard]] std::optional<bool> takePauseNotificationLocked() noexcept;
     // Caller holds mMutex. Reads only engine state; world and injection facts come from the caller.
     [[nodiscard]] ReplayExportTimelineSettle
-    exportTimelineSettleLocked(ports::ReplayWorldState const& world, bool injectionPending) const;
-    // Queues an archive seek the way requestSeek does, without moving the clock first.
-    void queueExportSeekLocked(int tick, bool forceSnapshot);
-    // The tick a pending archive seek left behind. requestSeek moves the clock optimistically; export settle must not.
-    // Consumes a queued archive seek. Caller must not hold mMutex. A failed export seek latches mExportFailed.
-    bool               consumePendingSeek(bool exportActive);
-    bool               executeFrameSeek(int worldTarget, bool exportActive);
-    void               finishFrameSeek(bool exportActive);
+    exportTimelineSettleLocked(ReplayWorldState const& world, bool injectionPending) const;
+    // Publish under mMutex without moving the clock. Only the archive owner can start the drain.
+    void               queueArchiveSeekLocked(int tick, bool pauseOnLanding, bool exportSeek);
+    void               queueExportSeekLocked(int tick, bool forceSnapshot);
     [[nodiscard]] bool exportFollowsRecorderLocked() const;
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
                        sampleEntityAnchorLocked(ReplaySampleTime const& time, std::string_view choice) const;
@@ -280,17 +290,19 @@ private:
 
     // Set by the platform. Not owned; null means the export front end stays inert.
     exporting::ReplayExportService* mExportService{nullptr};
-    ports::IReplayBackend&          mBackend;
+    game::Context&                  mContext;
+    WorldDriver                     mDriver;
+    struct CallbackGate;
+    std::shared_ptr<CallbackGate> mIngress;
 
     // Writers acquire archive owner before session state. Readers only acquire mMutex.
-    mutable std::mutex                               mArchiveOwnerMutex;
+    mutable std::mutex mArchiveOwnerMutex;
     // Only the archive owner advances the baseline. Seek requests can arrive on other threads.
     std::chrono::steady_clock::time_point            mLastLifecycleTick{std::chrono::steady_clock::now()};
     std::atomic<bool>                                mLifecycleResetRequested{false};
     mutable std::mutex                               mMutex;
     ReplayClock                                      mClock;
     ReplayPlaybackClock                              mClientTickClock;
-    ReplayArchiveDispatch::SeekOptions               mFrameSeekOptions{};
     ReplayCameraController                           mCamera;
     ObserverRenderSnapshot                           mObserverRenderSnapshot;
     std::optional<keyframe::CameraRenderState>       mPendingObserverPark;
@@ -298,7 +310,7 @@ private:
     std::shared_ptr<PublishedDispatchSnapshot const> mPublishedSnapshot{std::make_shared<PublishedDispatchSnapshot>()};
     // Fold source changes into one generation even when a new session restarts its dispatch counter.
     mutable uint64_t mBindingGeneration{0};
-    mutable uint64_t mLastBackendBindingRevision{0};
+    mutable uint64_t mLastDriverBindingRevision{0};
 
     std::filesystem::path   mReplayFilePath;
     LegacyReplayLoaderFn    mLegacyLoader;
@@ -307,43 +319,41 @@ private:
     bool                    mFullscreenNativeControl{false};
     bool                    mSnapshotPrimed{false};
     bool                    mSawWorldActive{false};
-    bool                    mFrameFailureHandled{false};
+    bool                    mWorldFailureHandled{false};
     std::optional<int>      mPendingSeekTick;
-    // Tick the clock showed before requestSeek moved it. Set only for an optimistic archive seek.
-    std::optional<int>                      mTickBeforePendingSeek;
-    int                                     mPreviewPlayheadTick{0};
-    int                                     mActiveSeekTarget{-1};
-    bool                                    mPendingPauseOnLanding{true};
-    bool                                    mActivePauseOnLanding{true};
-    bool                                    mLastNotifiedPaused{false};
-    bool                                    mClientTickSeekWindowEntered{false};
-    bool                                    mClientTickBulkCatchUpActive{false};
-    bool                                    mClientTickWorldReadyNotified{false};
-    bool                                    mHasLegacyData{false};
-    LegacyReplayData                        mLegacyData;
-    std::vector<ports::WorldEntitySnapshot> mCachedLiveEntities;
-    std::string                             mRecordedGameVersion;
-    format::ReplayCompatibilityReport       mCompatibilityReport{};
-    bool                                    mReplayHasServerResourcePacks{false};
-    bool                                    mLoadedWithServerResourcePacksDisabled{false};
+    // A replacement at the same tick is still a new request. Only the archive owner notifies the driver.
+    uint64_t                          mPendingSeekSeq{0};
+    uint64_t                          mLastNotifiedSeekSeq{0};
+    bool                              mPendingExportSeek{false};
+    int                               mPreviewPlayheadTick{0};
+    int                               mActiveSeekTarget{-1};
+    bool                              mPendingPauseOnLanding{true};
+    bool                              mActivePauseOnLanding{true};
+    bool                              mLastNotifiedPaused{false};
+    bool                              mClientTickSeekWindowEntered{false};
+    bool                              mClientTickBulkCatchUpActive{false};
+    bool                              mClientTickWorldReadyNotified{false};
+    bool                              mHasLegacyData{false};
+    LegacyReplayData                  mLegacyData;
+    std::vector<WorldEntitySnapshot>  mCachedLiveEntities;
+    std::string                       mRecordedGameVersion;
+    format::ReplayCompatibilityReport mCompatibilityReport{};
+    bool                              mReplayHasServerResourcePacks{false};
+    bool                              mLoadedWithServerResourcePacksDisabled{false};
 
     // Export timeline. mExportForceSnapshot stays set until the queued seek is consumed, so a later preview seek
     // cannot inherit the export's snapshot rebuild. mExportFailed latches a failed export seek until the timeline ends.
     ReplayExportTimelineState mExport;
     bool                      mExportForceSnapshot{false};
     bool                      mExportFailed{false};
-    // Android has no deferred reader-boundary handoff; the field exists so Settle stays shaped like the PC one.
-    bool mReaderBoundaryPending{false};
 
     std::atomic<uint64_t> mSeekFinishCount{0};
     std::atomic<bool>     mActive{false};
     std::atomic<bool>     mLiveSessionAtomic{false};
     std::atomic<bool>     mLiveWorldExitPending{false};
     std::atomic<bool>     mSeekPending{false};
-    std::atomic<int>      mCurrentTickAtomic{0};
     std::atomic<int>      mPreviewPlayheadTickAtomic{0};
     std::atomic<int>      mAppliedTickAtomic{0};
-    std::atomic<float>    mPreviewPartialTickAtomic{0.0f};
     std::atomic<bool>     mFollowingRecordedPlayerAtomic{false};
     std::atomic<bool>     mFollowThirdPersonAtomic{false};
 };

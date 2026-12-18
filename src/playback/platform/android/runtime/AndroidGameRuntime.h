@@ -113,13 +113,12 @@ struct SoundSystemFmodTargets {
 // Manages live Android ARM64 runtime hooks against libminecraftpe.so using resolved anchors.
 class AndroidGameRuntime {
 public:
-    using TickCallback              = std::function<void(int tickDelta, uint32_t packetsDelta)>;
+    using TickCallback              = std::function<bool(int tickDelta, uint32_t packetsDelta)>;
     using PacketRecordCallback      = ports::IGameRuntime::InboundPacketObserver;
     using MemorySoundRecordCallback = std::function<void(std::string_view, char const*, size_t)>;
     using WorldExitCallback         = std::function<void()>;
     using EnvApplyCallback          = ports::IGameRuntime::EnvApplyCallback;
     using SeekFreezeInputProvider   = std::function<core::replay::SeekFreezeInputs()>;
-    using SeekFreezePumpCallback    = std::function<void()>;
     using WorldEntitiesProvider     = std::function<std::optional<std::vector<ports::WorldEntitySnapshot>>()>;
 
     // Matches libc++ std::shared_ptr<void> layout (16 bytes) with a non-trivial destructor
@@ -194,6 +193,7 @@ public:
     [[nodiscard]] bool waitForActiveDetours(int timeoutMs = 500) const noexcept;
 
     void setTickCallback(TickCallback cb);
+    void setClientUpdateCallback(std::function<void()> cb);
     void setPacketRecordCallback(PacketRecordCallback cb);
     // Path and audio bytes are borrowed for the duration of the callback.
     void setMemorySoundRecordCallback(MemorySoundRecordCallback cb);
@@ -222,13 +222,16 @@ public:
     [[nodiscard]] ports::ActiveWorldIdentity   activeWorldIdentity() const;
     [[nodiscard]] ports::LocalIdentitySnapshot readLocalIdentity() const;
     [[nodiscard]] bool                         isClientTickReady() const noexcept;
-    [[nodiscard]] std::string                  currentTopScreen() const;
-    [[nodiscard]] bool                         hasScreenPreviewHooks() const noexcept;
-    [[nodiscard]] bool                         isOnGameThread() const noexcept;
-    bool                                       popTopScreenIfExpected(std::string_view expected);
-    [[nodiscard]] bool                         hasEntity(int64_t uniqueId) const;
-    [[nodiscard]] bool                         hasBlockEntity(int32_t x, int32_t y, int32_t z) const;
-    [[nodiscard]] bool                         hasBlockRaycastHooks() const noexcept;
+    [[nodiscard]] bool                         hasIndependentClientTick() const noexcept {
+        return mClientInstanceOnTickHooked.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::string currentTopScreen() const;
+    [[nodiscard]] bool        hasScreenPreviewHooks() const noexcept;
+    [[nodiscard]] bool        isOnGameThread() const noexcept;
+    bool                      popTopScreenIfExpected(std::string_view expected);
+    [[nodiscard]] bool        hasEntity(int64_t uniqueId) const;
+    [[nodiscard]] bool        hasBlockEntity(int32_t x, int32_t y, int32_t z) const;
+    [[nodiscard]] bool        hasBlockRaycastHooks() const noexcept;
     [[nodiscard]] std::optional<ports::RuntimeVec3>
     clipCameraRay(ports::RuntimeVec3 anchor, ports::RuntimeVec3 target) const;
     [[nodiscard]] std::optional<std::array<int, 3>>
@@ -293,7 +296,7 @@ public:
     bool               setSeekFreezeEnabled(bool enable);
     [[nodiscard]] bool isSeekFreezeHooked() const noexcept;
     [[nodiscard]] bool isSeekDisplayFrozen() const noexcept;
-    void               setSeekFreezeCallbacks(SeekFreezeInputProvider provider, SeekFreezePumpCallback onSkipPump);
+    void               setSeekFreezeInputProvider(SeekFreezeInputProvider provider);
 
     bool               setExportClockHooksEnabled(bool enable);
     [[nodiscard]] bool isOfflineRenderClockAvailable() const noexcept;
@@ -496,6 +499,7 @@ public:
     void onActorRenderDispatcherRender3(void* self, void* ctx, void* actor, bool ignoreLighting);
 
 private:
+    bool emitClientTick(bool authorized);
     AndroidGameRuntime();
     ~AndroidGameRuntime();
 
@@ -770,8 +774,9 @@ private:
     uint64_t             mProtectedThrough{};
     size_t               mRunningGameTasks{};
 
-    std::mutex   mTickCallbackMutex;
-    TickCallback mTickCallback;
+    std::mutex            mTickCallbackMutex;
+    TickCallback          mTickCallback;
+    std::function<void()> mClientUpdateCallback;
 
     std::mutex                mPacketRecordCallbackMutex;
     PacketRecordCallback      mPacketRecordCallback;
@@ -866,7 +871,6 @@ private:
     std::atomic<bool>                  mSeekFreezeHookEnabled{false};
     std::mutex                         mSeekFreezeMutex;
     SeekFreezeInputProvider            mSeekFreezeInputProvider;
-    SeekFreezePumpCallback             mSeekFreezePump;
     core::replay::SeekFreezeController mSeekFreezeController;
     std::atomic<bool>                  mMcUpdateGraphicsHooked{false};
     std::atomic<bool>                  mTimerAdvanceTimeHooked{false};

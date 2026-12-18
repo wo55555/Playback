@@ -7,8 +7,8 @@
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayPacketStreamer.h"
+#include "playback/core/replay/WorldDriver.h"
 #include "playback/ports/PacketCodec.h"
-#include "playback/ports/PlatformHost.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,22 +18,11 @@ namespace playback::core::replay {
 
 namespace {
 
-// Limit acknowledgement to the calling backend and restore the outer batch on nested dispatch.
-struct TerrainReceipt {
-    ports::IReplayBackend&                     backend;
-    TerrainCoverage&                           coverage;
-    std::string_view                           payload{};
-    static inline thread_local TerrainReceipt* active{};
-    TerrainReceipt*                            previous = std::exchange(active, this);
-
-    ~TerrainReceipt() { active = previous; }
-};
-
 bool dispatchCoveredTerrain(
     format::ReplayPacketEvent const&       pkt,
     TerrainCoverage const&                 coverage,
     format::PlaybackSnapshotContext const* context,
-    ports::IReplayBackend&                 backend
+    WorldDriver&                           driver
 ) {
     auto const& codec = ports::packetCodec();
     if (pkt.packetId == protocol::PacketIds::FullChunkData) {
@@ -67,7 +56,7 @@ bool dispatchCoveredTerrain(
         decoded.entries
     );
     if (remaining.empty()) return false;
-    backend.applyGamePacket(pkt.packetId, remaining);
+    driver.applyGamePacket(pkt.packetId, remaining);
     return true;
 }
 
@@ -110,9 +99,9 @@ void setOptionalError(std::string* error, std::string message) {
     };
 }
 
-[[nodiscard]] ports::ReplayModRecordEvent
-toBackendModEvent(RoutedModRecord routed, int64_t tick, bool isBaseline, bool catchUp) {
-    return ports::ReplayModRecordEvent{
+[[nodiscard]] ReplayModRecordEvent
+toDriverModEvent(RoutedModRecord routed, int64_t tick, bool isBaseline, bool catchUp) {
+    return ReplayModRecordEvent{
         .channelName    = std::move(routed.channelName),
         .kind           = routed.kind,
         .version        = routed.version,
@@ -125,31 +114,26 @@ toBackendModEvent(RoutedModRecord routed, int64_t tick, bool isBaseline, bool ca
     };
 }
 
-void dispatchPersistentUpdates(auto const& batch, ports::IReplayBackend& backend, bool allowCrossVersionEdits) {
+void dispatchPersistentUpdates(auto const& batch, WorldDriver& driver, bool allowCrossVersionEdits) {
     // Falling back to native terrain does not disable cross-version block and item edits.
     if (!allowCrossVersionEdits) {
         return;
     }
     if (!batch.persistentBlockUpdateBatches.empty()) {
         for (auto const& blockBatch : batch.persistentBlockUpdateBatches) {
-            backend.applyPersistentBlockUpdates(blockBatch);
+            driver.applyPersistentBlockUpdates(blockBatch);
         }
     } else {
         for (auto const& blockUpdate : batch.persistentBlockUpdates) {
-            backend.applyPersistentBlockUpdate(blockUpdate);
+            driver.applyPersistentBlockUpdate(blockUpdate);
         }
     }
     for (auto const& itemUpdate : batch.persistentItemUpdates) {
-        backend.applyPersistentItemUpdate(itemUpdate);
+        driver.applyPersistentItemUpdate(itemUpdate);
     }
 }
 
-} // namespace
-
-void acknowledgePersistentColumn(ports::IReplayBackend& backend, format::PersistentChunkColumn const& column) {
-    auto* receipt = TerrainReceipt::active;
-    if (!receipt || &receipt->backend != &backend) return;
-    auto& coverage = receipt->coverage;
+void recordTerrainCoverage(TerrainCoverage& coverage, format::PersistentChunkColumn const& column) {
     coverage.levelChunks.emplace(column.dimensionId, column.chunkX, column.chunkZ);
     for (auto const& sub : column.subChunks) {
         auto const x = int64_t{column.chunkX} + sub.offsetX;
@@ -162,34 +146,27 @@ void acknowledgePersistentColumn(ports::IReplayBackend& backend, format::Persist
     }
 }
 
-void acknowledgePersistentColumn(
-    ports::IReplayBackend& backend,
-    int32_t                dimension,
-    int32_t                x,
-    int32_t                z,
-    bool                   suppliedSubChunks
-) {
-    auto* receipt = TerrainReceipt::active;
-    if (!receipt || &receipt->backend != &backend) return;
-    if (!suppliedSubChunks) {
-        receipt->coverage.levelChunks.emplace(dimension, x, z);
-        return;
-    }
-    // Older backends acknowledge the current payload without passing its offsets.
-    auto column = format::decodePersistentChunkColumn(receipt->payload);
-    if (!column || column->chunkX != x || column->chunkZ != z) return;
-    column->dimensionId = dimension;
-    acknowledgePersistentColumn(backend, *column);
-}
+} // namespace
 
-void ReplayArchiveDispatch::supplyTerrain(std::span<std::string const> chunks, ports::IReplayBackend& backend) {
+void ReplayArchiveDispatch::supplyTerrain(std::span<std::string const> chunks, WorldDriver& driver) {
     if (mTerrainCoverage || !mUsingPersistentChunks || chunks.empty()
-        || !backend.capabilities().supportsPersistentChunks)
+        || !driver.capabilities().supportsPersistentChunks)
         return;
-    TerrainReceipt receipt{backend, mTerrainCoverage.emplace()};
+    auto& coverage = mTerrainCoverage.emplace();
     for (auto const& payload : chunks) {
-        receipt.payload = payload;
-        backend.applyPersistentChunk(payload);
+        auto column = format::decodePersistentChunkColumn(payload);
+        if (!column) {
+            // Preserve the driver's malformed-column accounting.
+            (void)driver.applyPersistentChunk(payload);
+            continue;
+        }
+        if (!driver.supplyTerrainChunks(*column)) continue;
+        if (column->dimensionId < 0) {
+            auto const dimension = driver.sync().currentDimensionId();
+            if (!dimension) continue;
+            column->dimensionId = *dimension;
+        }
+        recordTerrainCoverage(coverage, *column);
     }
 }
 
@@ -404,7 +381,7 @@ bool ReplayArchiveDispatch::loadInitialSnapshotPackets(
     return ok;
 }
 
-bool ReplayArchiveDispatch::primeInitialSnapshot(ports::IReplayBackend& backend, std::string* error) {
+bool ReplayArchiveDispatch::primeInitialSnapshot(WorldDriver& driver, std::string* error) {
     if (!isOpen()) {
         setOptionalError(error, "ReplayArchiveDispatch: archive is not open");
         return false;
@@ -412,19 +389,19 @@ bool ReplayArchiveDispatch::primeInitialSnapshot(ports::IReplayBackend& backend,
 
     mConfigFilter.reset();
     mSeekMoveCoalescer.clear();
-    return dispatchSnapshot(0, backend, error);
+    return dispatchSnapshot(0, driver, error);
 }
 
-bool ReplayArchiveDispatch::beginChunkSnapshot(int chunkIndex, ports::IReplayBackend& backend, std::string* error) {
+bool ReplayArchiveDispatch::beginChunkSnapshot(int chunkIndex, WorldDriver& driver, std::string* error) {
     if (!isOpen()) {
         setOptionalError(error, "ReplayArchiveDispatch: archive is not open");
         return false;
     }
 
-    return dispatchSnapshot(chunkIndex, backend, error);
+    return dispatchSnapshot(chunkIndex, driver, error);
 }
 
-bool ReplayArchiveDispatch::flushDeferredSnapshot(ports::IReplayBackend& backend, std::string* error) {
+bool ReplayArchiveDispatch::flushDeferredSnapshot(WorldDriver& driver, std::string* error) {
     if (!isOpen()) {
         setOptionalError(error, "ReplayArchiveDispatch: archive is not open");
         return false;
@@ -433,17 +410,16 @@ bool ReplayArchiveDispatch::flushDeferredSnapshot(ports::IReplayBackend& backend
         return true;
     }
 
-    auto const prep = backend.prepareSnapshot(mDeferredSnapshotChunk, mDeferredSnapshot.context);
-    if (prep == ports::SnapshotPrepareResult::Deferred) {
+    auto const prep = driver.prepareSnapshot(mDeferredSnapshotChunk, mDeferredSnapshot.context);
+    if (prep == SnapshotPrepareResult::Deferred) {
         return true;
     }
-    if (prep == ports::SnapshotPrepareResult::Failed) {
+    if (prep == SnapshotPrepareResult::Failed) {
         int const failedChunk = mDeferredSnapshotChunk;
         clearDeferredSnapshot();
         setOptionalError(
             error,
-            "ReplayArchiveDispatch: backend failed to prepare deferred snapshot for chunk "
-                + std::to_string(failedChunk)
+            "ReplayArchiveDispatch: driver failed to prepare deferred snapshot for chunk " + std::to_string(failedChunk)
         );
         return false;
     }
@@ -451,16 +427,11 @@ bool ReplayArchiveDispatch::flushDeferredSnapshot(ports::IReplayBackend& backend
     int const                   chunkIndex = mDeferredSnapshotChunk;
     format::ReplaySnapshotBatch snap       = std::move(mDeferredSnapshot);
     clearDeferredSnapshot();
-    applyLoadedSnapshot(chunkIndex, snap, backend);
+    applyLoadedSnapshot(chunkIndex, snap, driver);
     return true;
 }
 
-bool ReplayArchiveDispatch::stepOneTick(
-    ports::IReplayBackend& backend,
-    bool                   bulkSeek,
-    bool&                  outReachedEnd,
-    std::string*           error
-) {
+bool ReplayArchiveDispatch::stepOneTick(WorldDriver& driver, bool bulkSeek, bool& outReachedEnd, std::string* error) {
     outReachedEnd = false;
     if (!isOpen()) {
         setOptionalError(error, "ReplayArchiveDispatch: archive is not open");
@@ -475,7 +446,7 @@ bool ReplayArchiveDispatch::stepOneTick(
         std::size_t const       startIdx = mInFlightNextPacketIndex;
         int const               postTick = mInFlightPostTick;
         clearInFlightTick();
-        dispatchTickBatch(batch, backend, bulkSeek, startIdx, postTick);
+        dispatchTickBatch(batch, driver, bulkSeek, startIdx, postTick);
         return true;
     }
 
@@ -486,19 +457,19 @@ bool ReplayArchiveDispatch::stepOneTick(
         if (++forcedGuard > mSchedule.chunkCount()) {
             break;
         }
-        auto const gate = backend.prepareMutationForSnapshot();
-        if (gate == ports::MutationGateStatus::Wait) {
+        auto const gate = driver.prepareMutationForSnapshot();
+        if (gate == MutationGateStatus::Wait) {
             mWaitingForBoundary = true;
             return true;
         }
-        if (gate == ports::MutationGateStatus::Failed) {
+        if (gate == MutationGateStatus::Failed) {
             setOptionalError(
                 error,
-                "ReplayArchiveDispatch: backend failed to prepare mutation for chunk boundary snapshot"
+                "ReplayArchiveDispatch: driver failed to prepare mutation for chunk boundary snapshot"
             );
             return false;
         }
-        if (!beginChunkSnapshot(*forcedChunk, backend, error)) {
+        if (!beginChunkSnapshot(*forcedChunk, driver, error)) {
             return false;
         }
         if (hasDeferredSnapshot()) {
@@ -522,17 +493,17 @@ bool ReplayArchiveDispatch::stepOneTick(
     if (auto const loc = mSchedule.locateTick(batch.tickIndex); loc.valid) {
         mCurrentChunkIndex = loc.chunkIndex;
     }
-    dispatchTickBatch(batch, backend, bulkSeek, 0, mReader.currentTick());
+    dispatchTickBatch(batch, driver, bulkSeek, 0, mReader.currentTick());
     return true;
 }
 
 bool ReplayArchiveDispatch::stepTicks(
-    int                    count,
-    ports::IReplayBackend& backend,
-    bool                   bulkSeek,
-    std::string*           error,
-    int*                   outCommittedSteps,
-    bool*                  outReachedEnd
+    int          count,
+    WorldDriver& driver,
+    bool         bulkSeek,
+    std::string* error,
+    int*         outCommittedSteps,
+    bool*        outReachedEnd
 ) {
     if (outCommittedSteps) {
         *outCommittedSteps = 0;
@@ -551,7 +522,7 @@ bool ReplayArchiveDispatch::stepTicks(
     int committed = 0;
     while (committed < count) {
         bool reachedEnd = false;
-        if (!stepOneTick(backend, bulkSeek, reachedEnd, error)) {
+        if (!stepOneTick(driver, bulkSeek, reachedEnd, error)) {
             if (outCommittedSteps) {
                 *outCommittedSteps = committed;
             }
@@ -575,11 +546,11 @@ bool ReplayArchiveDispatch::stepTicks(
     return true;
 }
 
-void ReplayArchiveDispatch::flushCoalescedSeekMoves(ports::IReplayBackend& backend) {
+void ReplayArchiveDispatch::flushCoalescedSeekMoves(WorldDriver& driver) {
     if (!mSeekMoveCoalescer.empty()) {
         auto moves = mSeekMoveCoalescer.takeLatestMoves();
         if (!moves.empty()) {
-            backend.applyEntityMoves(moves);
+            driver.applyEntityMoves(moves);
         }
     }
 }
@@ -588,16 +559,11 @@ void ReplayArchiveDispatch::clearCoalescedSeekMoves() noexcept { mSeekMoveCoales
 
 void ReplayArchiveDispatch::clearRecordedPosesForSeek() noexcept { clearRecordedPoses(); }
 
-bool ReplayArchiveDispatch::seekToTick(int targetTick, ports::IReplayBackend& backend, std::string* error) {
-    return seekToTick(targetTick, backend, SeekOptions{}, error);
+bool ReplayArchiveDispatch::seekToTick(int targetTick, WorldDriver& driver, std::string* error) {
+    return seekToTick(targetTick, driver, SeekOptions{}, error);
 }
 
-bool ReplayArchiveDispatch::seekToTick(
-    int                    targetTick,
-    ports::IReplayBackend& backend,
-    SeekOptions            options,
-    std::string*           error
-) {
+bool ReplayArchiveDispatch::seekToTick(int targetTick, WorldDriver& driver, SeekOptions options, std::string* error) {
     if (!isOpen()) {
         setOptionalError(error, "ReplayArchiveDispatch: archive is not open");
         return false;
@@ -623,11 +589,11 @@ bool ReplayArchiveDispatch::seekToTick(
 
     if (plan.strategy == SeekStrategy::InPlaceForward) {
         int const stepsNeeded = std::max(0, plan.clampedGlobalTick - mCurrentTick);
-        return stepAndFlushBulkSeek(stepsNeeded, plan.clampedGlobalTick, options.exportSeek, backend, error);
+        return stepAndFlushBulkSeek(stepsNeeded, plan.clampedGlobalTick, options.exportSeek, driver, error);
     }
 
     // ReloadChunkSnapshot
-    if (!dispatchSnapshot(static_cast<int>(plan.targetChunkIndex), backend, error)) {
+    if (!dispatchSnapshot(static_cast<int>(plan.targetChunkIndex), driver, error)) {
         return false;
     }
     if (hasDeferredSnapshot()) {
@@ -640,18 +606,18 @@ bool ReplayArchiveDispatch::seekToTick(
     if (catchUpTicks == 0) {
         return true;
     }
-    return stepAndFlushBulkSeek(catchUpTicks, plan.clampedGlobalTick, options.exportSeek, backend, error);
+    return stepAndFlushBulkSeek(catchUpTicks, plan.clampedGlobalTick, options.exportSeek, driver, error);
 }
 
-bool ReplayArchiveDispatch::resumeSeekToTick(int targetTick, ports::IReplayBackend& backend, std::string* error) {
-    return resumeSeekToTick(targetTick, backend, SeekOptions{}, error);
+bool ReplayArchiveDispatch::resumeSeekToTick(int targetTick, WorldDriver& driver, std::string* error) {
+    return resumeSeekToTick(targetTick, driver, SeekOptions{}, error);
 }
 
 bool ReplayArchiveDispatch::resumeSeekToTick(
-    int                    targetTick,
-    ports::IReplayBackend& backend,
-    SeekOptions            options,
-    std::string*           error
+    int          targetTick,
+    WorldDriver& driver,
+    SeekOptions  options,
+    std::string* error
 ) {
     if (!isOpen()) {
         setOptionalError(error, "ReplayArchiveDispatch: archive is not open");
@@ -667,12 +633,12 @@ bool ReplayArchiveDispatch::resumeSeekToTick(
     }
     int const steps = mHasInFlightTick ? (1 + std::max(0, clampedTarget - mInFlightPostTick))
                                        : std::max(0, clampedTarget - mCurrentTick);
-    return stepAndFlushBulkSeek(steps, clampedTarget, options.exportSeek, backend, error);
+    return stepAndFlushBulkSeek(steps, clampedTarget, options.exportSeek, driver, error);
 }
 
 bool ReplayArchiveDispatch::readersExhausted() const noexcept { return isOpen() && mReader.readersExhausted(); }
 
-bool ReplayArchiveDispatch::dispatchSnapshot(int chunkIndex, ports::IReplayBackend& backend, std::string* error) {
+bool ReplayArchiveDispatch::dispatchSnapshot(int chunkIndex, WorldDriver& driver, std::string* error) {
     clearInFlightTick();
     mTerrainCoverage.reset();
     clearDeferredSnapshot();
@@ -696,15 +662,15 @@ bool ReplayArchiveDispatch::dispatchSnapshot(int chunkIndex, ports::IReplayBacke
         }
     }
 
-    auto const prep = backend.prepareSnapshot(chunkIndex, snap.context);
-    if (prep == ports::SnapshotPrepareResult::Failed) {
+    auto const prep = driver.prepareSnapshot(chunkIndex, snap.context);
+    if (prep == SnapshotPrepareResult::Failed) {
         setOptionalError(
             error,
-            "ReplayArchiveDispatch: backend failed to prepare snapshot for chunk " + std::to_string(chunkIndex)
+            "ReplayArchiveDispatch: driver failed to prepare snapshot for chunk " + std::to_string(chunkIndex)
         );
         return false;
     }
-    if (prep == ports::SnapshotPrepareResult::Deferred) {
+    if (prep == SnapshotPrepareResult::Deferred) {
         mDeferredSnapshotChunk = chunkIndex;
         mDeferredSnapshot      = std::move(snap);
         mHasDeferredSnapshot   = true;
@@ -712,14 +678,14 @@ bool ReplayArchiveDispatch::dispatchSnapshot(int chunkIndex, ports::IReplayBacke
         return true;
     }
 
-    applyLoadedSnapshot(chunkIndex, snap, backend);
+    applyLoadedSnapshot(chunkIndex, snap, driver);
     return true;
 }
 
 void ReplayArchiveDispatch::applyLoadedSnapshot(
     int                                chunkIndex,
     format::ReplaySnapshotBatch const& snap,
-    ports::IReplayBackend&             backend
+    WorldDriver&                       driver
 ) {
     mRoster.clear();
     mEntityPoses.clear();
@@ -733,7 +699,7 @@ void ReplayArchiveDispatch::applyLoadedSnapshot(
     mAppliedTick       = mCurrentTick;
     applySnapshotContext(snap.context);
 
-    backend.beginSnapshot(chunkIndex, snap.context);
+    driver.beginSnapshot(chunkIndex, snap.context);
     mTerrainCoverage.reset();
 
     bool localPlayerApplied = false;
@@ -742,8 +708,8 @@ void ReplayArchiveDispatch::applyLoadedSnapshot(
             ++mCompatibilityReport.droppedFrames;
             continue;
         }
-        if (isNativeChunkPacket(pkt)) supplyTerrain(snap.persistentChunks, backend);
-        dispatchPacket(pkt, backend);
+        if (isNativeChunkPacket(pkt)) supplyTerrain(snap.persistentChunks, driver);
+        dispatchPacket(pkt, driver);
     }
 
     dispatchModDataBatch(
@@ -752,32 +718,28 @@ void ReplayArchiveDispatch::applyLoadedSnapshot(
         {},
         static_cast<int64_t>(mCurrentTick),
         false,
-        backend
+        driver
     );
 
-    supplyTerrain(snap.persistentChunks, backend);
+    supplyTerrain(snap.persistentChunks, driver);
     mTerrainCoverage.reset();
-    dispatchPersistentUpdates(
-        snap,
-        backend,
-        mCompatibilityReport.mode != format::ReplayCompatibilityMode::SameProtocol
-    );
+    dispatchPersistentUpdates(snap, driver, mCompatibilityReport.mode != format::ReplayCompatibilityMode::SameProtocol);
 
-    backend.endSnapshot(chunkIndex);
+    driver.endSnapshot(chunkIndex);
 }
 
 void ReplayArchiveDispatch::dispatchTickBatch(
     format::ReplayTickBatch const& batch,
-    ports::IReplayBackend&         backend,
+    WorldDriver&                   driver,
     bool                           bulkSeek,
     std::size_t                    startPacketIndex,
     int                            postTick
 ) {
     if (startPacketIndex == 0) mTerrainCoverage.reset();
     for (std::size_t i = startPacketIndex; i < batch.packets.size(); ++i) {
-        if (isNativeChunkPacket(batch.packets[i])) supplyTerrain(batch.persistentChunks, backend);
-        dispatchPacket(batch.packets[i], backend);
-        if (backend.shouldInterruptCurrentTick()) {
+        if (isNativeChunkPacket(batch.packets[i])) supplyTerrain(batch.persistentChunks, driver);
+        dispatchPacket(batch.packets[i], driver);
+        if (driver.shouldInterruptCurrentTick()) {
             mInFlightBatch           = batch;
             mInFlightNextPacketIndex = i + 1;
             mInFlightPostTick        = postTick;
@@ -796,14 +758,14 @@ void ReplayArchiveDispatch::dispatchTickBatch(
         if (bulkSeek) {
             mSeekMoveCoalescer.recordMoves(batch.entityMoves);
         } else {
-            backend.applyEntityMoves(batch.entityMoves);
+            driver.applyEntityMoves(batch.entityMoves);
         }
     }
 
     if (batch.localCamera.has_value()) {
         auto const& cam = *batch.localCamera;
-        backend.onLocalCameraOffset(
-            ports::ReplayCameraOffsetEvent{
+        driver.onLocalCameraOffset(
+            ReplayCameraOffsetEvent{
                 .offsetX   = cam.offsetX,
                 .offsetY   = cam.offsetY,
                 .offsetZ   = cam.offsetZ,
@@ -827,28 +789,28 @@ void ReplayArchiveDispatch::dispatchTickBatch(
             }
             mPoseHistory.queueLocalViewSamples(renderKeyFor(protocol::kRecordedPlayerUniqueId), std::move(recorded));
 
-            std::vector<ports::ReplayLocalViewSample> samples;
+            std::vector<ReplayLocalViewSample> samples;
             samples.reserve(batch.localViewSamples.size());
             for (auto const& s : batch.localViewSamples) {
                 samples.push_back(
-                    ports::ReplayLocalViewSample{
+                    ReplayLocalViewSample{
                         .fraction = s.fraction,
                         .pitch    = s.pitch,
                         .yaw      = s.yaw,
                     }
                 );
             }
-            backend.onLocalViewSamples(samples);
+            driver.onLocalViewSamples(samples);
         }
 
-        if (backend.shouldDispatchMemorySounds()) {
+        if (driver.shouldDispatchMemorySounds()) {
             for (auto const& sound : batch.memorySounds) {
                 std::vector<uint8_t> const* blob = nullptr;
                 if (mZip != nullptr) {
                     blob = mSoundCache.getOrLoadFromArchive(*mZip, mReader.filePath(), sound.contentHash);
                 }
-                backend.onMemorySound(
-                    ports::ReplayMemorySoundEvent{
+                driver.onMemorySound(
+                    ReplayMemorySoundEvent{
                         .soundName            = sound.soundName,
                         .contentHash          = sound.contentHash,
                         .is3D                 = sound.is3D,
@@ -874,25 +836,25 @@ void ReplayArchiveDispatch::dispatchTickBatch(
         batch.modData,
         static_cast<int64_t>(batch.tickIndex),
         bulkSeek,
-        backend
+        driver
     );
 
-    supplyTerrain(batch.persistentChunks, backend);
+    supplyTerrain(batch.persistentChunks, driver);
     mTerrainCoverage.reset();
     dispatchPersistentUpdates(
         batch,
-        backend,
+        driver,
         mCompatibilityReport.mode != format::ReplayCompatibilityMode::SameProtocol
     );
 
-    backend.onTickAdvanced(mCurrentTick, bulkSeek);
+    driver.onTickAdvanced(mCurrentTick, bulkSeek);
 }
 
-void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt, ports::IReplayBackend& backend) {
+void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt, WorldDriver& driver) {
     if (mTerrainCoverage && !mTerrainCoverage->levelChunks.empty() && isNativeChunkPacket(pkt)) {
         auto const& contexts = mReader.snapshotContexts();
         auto const* context  = mCurrentChunkIndex < contexts.size() ? &contexts[mCurrentChunkIndex] : nullptr;
-        if (dispatchCoveredTerrain(pkt, *mTerrainCoverage, context, backend)) return;
+        if (dispatchCoveredTerrain(pkt, *mTerrainCoverage, context, driver)) return;
     }
     if (mTerrainCoverage && !pkt.isConfiguration && pkt.packetId == protocol::PacketIds::ChangeDimension) {
         // The streamer resets its dimension-scoped queues. Keep the batch marked as already supplied.
@@ -910,15 +872,15 @@ void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt,
     if (pkt.isConfiguration) {
         auto const decision = mConfigFilter.evaluate(pkt.packetId, pkt.payload);
         if (decision == ConfigPacketDecision::Apply) {
-            backend.applyConfigurationPacket(pkt.packetId, pkt.payload);
+            driver.applyConfigurationPacket(pkt.packetId, pkt.payload);
             mConfigFilter.recordApplied(pkt.packetId, pkt.payload);
         } else if (decision == ConfigPacketDecision::SkipNonConfig) {
             (void)mConfigFilter.markUnknownSeen(pkt.packetId);
         }
     } else if (pkt.isLocalPlayer) {
-        backend.applyLocalPlayerPayload(pkt.payload);
+        driver.applyLocalPlayerPayload(pkt.payload);
     } else {
-        backend.applyGamePacket(pkt.packetId, pkt.payload);
+        driver.applyGamePacket(pkt.packetId, pkt.payload);
     }
 }
 
@@ -928,7 +890,7 @@ void ReplayArchiveDispatch::dispatchModDataBatch(
     std::span<format::ModDataEntry const>        records,
     int64_t                                      tick,
     bool                                         catchUp,
-    ports::IReplayBackend&                       backend
+    WorldDriver&                                 driver
 ) {
     for (auto const& entry : dict) {
         mModRouter.registerChannel(entry);
@@ -939,22 +901,22 @@ void ReplayArchiveDispatch::dispatchModDataBatch(
     );
     for (auto const& baseline : baselines) {
         if (auto routed = mModRouter.resolveBaseline(baseline, localActorRuntimeId)) {
-            backend.onModData(toBackendModEvent(std::move(*routed), tick, true, catchUp));
+            driver.onModData(toDriverModEvent(std::move(*routed), tick, true, catchUp));
         }
     }
     for (auto const& modEntry : records) {
         if (auto routed = mModRouter.resolveRecord(modEntry, localActorRuntimeId)) {
-            backend.onModData(toBackendModEvent(std::move(*routed), tick, false, catchUp));
+            driver.onModData(toDriverModEvent(std::move(*routed), tick, false, catchUp));
         }
     }
 }
 
 bool ReplayArchiveDispatch::stepAndFlushBulkSeek(
-    int                    steps,
-    int                    targetTick,
-    bool                   exportSeek,
-    ports::IReplayBackend& backend,
-    std::string*           error
+    int          steps,
+    int          targetTick,
+    bool         exportSeek,
+    WorldDriver& driver,
+    std::string* error
 ) {
     bool bulkActive = false;
     bool ok         = true;
@@ -962,14 +924,14 @@ bool ReplayArchiveDispatch::stepAndFlushBulkSeek(
         bool const nextBulk = isBulkSeekCatchUpTick(mCurrentTick, targetTick, exportSeek);
         if (bulkActive != nextBulk) {
             if (bulkActive) {
-                flushCoalescedSeekMoves(backend);
+                flushCoalescedSeekMoves(driver);
             }
-            backend.setBulkSeekMode(nextBulk);
+            driver.setBulkSeekMode(nextBulk);
             bulkActive = nextBulk;
         }
-        backend.beforeSeekCatchUpTick(mCurrentTick, targetTick, exportSeek, nextBulk);
+        driver.beforeSeekCatchUpTick(mCurrentTick, targetTick, exportSeek, nextBulk);
         bool reachedEnd = false;
-        if (!stepOneTick(backend, nextBulk, reachedEnd, error)) {
+        if (!stepOneTick(driver, nextBulk, reachedEnd, error)) {
             ok = false;
             break;
         }
@@ -977,8 +939,8 @@ bool ReplayArchiveDispatch::stepAndFlushBulkSeek(
             break;
         }
     }
-    flushCoalescedSeekMoves(backend);
-    backend.setBulkSeekMode(false);
+    flushCoalescedSeekMoves(driver);
+    driver.setBulkSeekMode(false);
     return ok;
 }
 
@@ -1252,12 +1214,34 @@ std::vector<ports::ReplayEntityInfo> ReplayArchiveDispatch::replayEntities() con
         camera = ReplayCameraPosition{mLatestPose.x, mLatestPose.y, mLatestPose.z};
     }
     return buildReplayEntities(
-        mRoster.toWorldEntities(), mPlayerUuidChoices, mEntityPoses, mHasLatestPose ? &mLatestPose : nullptr, camera
+        mRoster.toWorldEntities(),
+        mPlayerUuidChoices,
+        mEntityPoses,
+        mHasLatestPose ? &mLatestPose : nullptr,
+        camera
     );
 }
 
-std::vector<ports::WorldEntitySnapshot> ReplayArchiveDispatch::snapshotWorldEntities() const {
-    return mRoster.toWorldEntities();
+std::vector<WorldEntitySnapshot> ReplayArchiveDispatch::snapshotWorldEntities() const {
+    auto                             entries = mRoster.toWorldEntities();
+    std::vector<WorldEntitySnapshot> result;
+    result.reserve(entries.size());
+    for (auto& e : entries) {
+        result.push_back(
+            {std::move(e.choice),
+             std::move(e.label),
+             e.filter,
+             e.x,
+             e.y,
+             e.z,
+             e.height,
+             e.distance,
+             e.recorder,
+             e.player,
+             e.mob}
+        );
+    }
+    return result;
 }
 
 } // namespace playback::core::replay

@@ -513,8 +513,14 @@ void WorldDriver::beginSnapshot(int32_t, format::PlaybackSnapshotContext const& 
 void WorldDriver::endSnapshot(int32_t) {
     // Even a terrain-free snapshot must retire the preceding native queue.
     if (std::exchange(mNativeSnapshotPending, false)) {
-        auto const guard = activeGuard();
-        report(game::world::enqueueNativeSubChunkInjection(mContext, guard, guard.dimensionId, {}, true));
+        auto const guard  = activeGuard();
+        auto const status = game::world::enqueueNativeSubChunkInjection(mContext, guard, guard.dimensionId, {}, true);
+        if (!game::isOk(status)) {
+            report(status);
+            mSessionFailed = true;
+            discardQueuedDispatches();
+            return;
+        }
     }
     mInSnapshot = false;
     mStreamer.endExternalSnapshot();

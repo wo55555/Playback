@@ -1,7 +1,6 @@
 #include "playback/core/format/PlaybackArchiveReader.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/recording/ReplayArchiveExporter.h"
-#include "playback/core/replay/GameRuntimeReplayBackend.h"
 #include "playback/core/replay/ReplayEngine.h"
 #include "testing/playback_archive_writer.h"
 
@@ -30,7 +29,6 @@
 
 #include "fakes/FakeGame.h"
 #include "testing/builders/test_data_builders.h"
-#include "testing/fakes/fake_game_runtime.h"
 #include "testing/fakes/fake_platform_host.h"
 #include "testing/scoped_temp_dir.h"
 #include "testing/test_framework.h"
@@ -55,11 +53,8 @@ using core::recording::ReplayArchiveExporter;
 using core::replay::ReplayEngine;
 using platform::io::LibzipArchive;
 using ports::IZipArchive;
-using ports::LivePose;
 using ports::ReplayPlayerInfo;
-using ports::RuntimeCapabilities;
 using testing::ScopedTempDir;
-using testing::fakes::FakeGameRuntime;
 using testing::fakes::FakePlatformHost;
 using testing::fakes::ScopedFakePlatformHost;
 
@@ -540,52 +535,93 @@ TEST(ArchiveRoundtripTest, ReplayEnginePlaysBackRecordedEntitiesAndChunks) {
     ScopedFakePlatformHost scopedHost(host);
     ScopedLibzipPort       zipPort;
 
-    FakeGameRuntime runtime;
-    runtime.caps = RuntimeCapabilities{
-        .packetCapture = true,
-        .packetReplay  = true,
-        .worldLaunch   = true,
-        .nativeUi      = true,
-        .packetCodec   = true,
-        .clientTick    = true,
-    };
-    runtime.worldsRoot = temp.child("worlds");
-    runtime.inWorld    = true;
-    runtime.livePose   = LivePose{12.5f, 70.0f, -8.25f, 45.0f, -10.0f, 70.0f, true};
-
     std::filesystem::path const replaysDir = temp.child("replays");
     std::filesystem::create_directories(replaysDir);
-    std::filesystem::create_directories(runtime.worldsRoot);
 
     std::filesystem::path savedPath;
     recordSampleSessionArchive(replaysDir, savedPath);
 
-    core::replay::GameRuntimeReplayBackend replayBackend(runtime);
-    ReplayEngine                           session(replayBackend);
+    namespace fake = game::fake;
+    fake::ScopedFakeContext ctx;
+    fake::setGameVersion(ctx, "1.26.60");
+    fake::RecordingInputs inputs;
+    inputs.protocolVersion = 944;
+    fake::setRecordingInputs(ctx, inputs);
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    auto caps                     = game::client::capabilitySnapshot(ctx);
+    caps.chunkInjection.available = false;
+    fake::setCapabilities(ctx, caps);
+    game::StoragePaths paths;
+    paths.worldsRoot = temp.child("worlds").string();
+    fake::setStoragePaths(ctx, paths);
+    auto state            = game::client::sessionState(ctx);
+    state.guard           = fake::advanceWorldGuard(ctx, 0);
+    state.clientAvailable = state.inWorld = true;
+    fake::setSessionState(ctx, state);
+    ReplayEngine session(*ctx);
     ASSERT_TRUE(session.start(savedPath));
     EXPECT_TRUE(session.isActive());
     EXPECT_TRUE(session.isReplayWorldTransitioning());
-    EXPECT_EQ(runtime.leaveWorldCalls, 1);
-
-    runtime.inWorld        = false;
-    runtime.leaveWorldDone = true;
-    for (int i = 0; i < 20 && !session.hasJoinedReplayWorld(); ++i) {
-        session.tickFrame(0.1f);
-        if (!runtime.inWorld && !runtime.launchedWorlds.empty()) {
-            ++runtime.sessionId;
-            runtime.inWorld = true;
-        }
-    }
+    EXPECT_EQ(std::ranges::count(fake::traceSnapshot(ctx), "leaveReplayWorld"), 1);
+    state.inWorld   = false;
+    state.leaveDone = true;
+    fake::setSessionState(ctx, state);
+    session.driver().tickWorldLifecycle(0.25f);
+    session.driver().tickWorldLifecycle(0.25f);
+    auto const launch = fake::replayState(ctx).launchRequest;
+    ASSERT_TRUE(launch);
+    ++state.guard.sessionId;
+    state.leaveDone = false;
+    state.inWorld = state.worldReady = state.networkReady = state.playerAvailable = state.readyToRender = true;
+    state.levelId   = launch->levelId;
+    state.worldName = launch->worldName;
+    fake::setSessionState(ctx, state);
+    fake::setLaunchWorldStatus(ctx, {game::world::LaunchWorldOutcome::Ready, {}, state.levelId});
+    session.driver().tickWorldLifecycle(0.25f);
+    session.driver().tickWorldLifecycle(0.25f);
+    session.onClientUpdate({});
+    session.onClientTick({});
+    session.onClientUpdate({});
     ASSERT_TRUE(session.hasJoinedReplayWorld());
-    EXPECT_EQ(runtime.launchedWorlds.size(), 1u);
-    EXPECT_TRUE(runtime.replayIsolationActive);
-    EXPECT_TRUE(runtime.replayWorldJoined);
-    EXPECT_TRUE(runtime.suppressServerSubTick);
+    auto const isolation = fake::replayState(ctx).isolation;
+    EXPECT_TRUE(isolation.active);
+    EXPECT_TRUE(isolation.joined);
+    EXPECT_TRUE(isolation.suppressServerSubTick);
 
-    runtime.pushSubChunkRequest(buildSubChunkRequestPacket(0, 0, 4, 0));
-    EXPECT_TRUE(session.setPaused(false));
+    auto const& stream = session.driver().streamer();
+    ASSERT_EQ(stream.indexedSubChunkCount(), 1u);
+    ASSERT_TRUE(stream.isSettled());
+    auto const request  = buildSubChunkRequestPacket(0, 0, 4, 0);
+    auto const failures = stream.injectedFailCount();
+    fake::failNextReplayCall(ctx, "sendPacketToClient");
+    fake::pushSubChunkRequest(ctx, request);
+    session.onClientUpdate({});
+    EXPECT_EQ(stream.injectedFailCount(), failures + 1);
+    EXPECT_EQ(stream.pendingSubChunkCount(), 0u);
+    EXPECT_EQ(
+        std::ranges::count(fake::traceSentPackets(ctx), PacketIds::SubChunkPacket, &fake::SentPacket::packetId),
+        0
+    );
+    fake::pushSubChunkRequest(ctx, request);
+    session.onClientUpdate({});
+    EXPECT_EQ(
+        std::ranges::count(fake::traceSentPackets(ctx), PacketIds::SubChunkPacket, &fake::SentPacket::packetId),
+        1
+    );
+    fake::pushSubChunkRequest(ctx, request);
+    session.onClientUpdate({});
+    auto const packets = fake::traceSentPackets(ctx);
+    ASSERT_EQ(std::ranges::count(packets, PacketIds::SubChunkPacket, &fake::SentPacket::packetId), 1);
+    auto const response = std::ranges::find(packets, PacketIds::SubChunkPacket, &fake::SentPacket::packetId);
+    std::vector<ports::SubChunkEntryData> entries;
+    ASSERT_TRUE(ports::packetCodec().parseSubChunkPacketEntries(response->payload, entries));
+    ASSERT_EQ(entries.size(), 1u);
+    EXPECT_EQ(entries.front().coord, (ports::SubChunkCoord{0, 0, 4, 0}));
+    EXPECT_EQ(entries.front().serializedSubChunk, std::string("\x09\x00\x01\x02", 4));
+    ASSERT_TRUE(session.setPaused(false));
     for (int i = 0; i < 5; ++i) {
-        session.tickFrame(0.1f);
+        session.onClientTick({});
+        session.onClientUpdate({});
     }
 
     auto const players = session.replayPlayers();
@@ -596,33 +632,27 @@ TEST(ArchiveRoundtripTest, ReplayEnginePlaysBackRecordedEntitiesAndChunks) {
     auto const entities = session.replayEntities();
     EXPECT_GE(entities.size(), 2u);
 
-    bool sawFullChunk = false;
-    bool sawSubChunk  = false;
-    bool sawSetTime   = false;
-    for (auto const& [packetId, payload] : runtime.injectedPackets) {
-        (void)payload;
-        if (packetId == PacketIds::FullChunkData) sawFullChunk = true;
-        if (packetId == PacketIds::SubChunkPacket) sawSubChunk = true;
-        if (packetId == PacketIds::SetTime) sawSetTime = true;
-    }
-    EXPECT_TRUE(sawFullChunk);
-    EXPECT_TRUE(sawSubChunk);
-    EXPECT_TRUE(sawSetTime);
-    EXPECT_TRUE(runtime.cameraOverride.has_value());
-
+    auto const sent = fake::traceSentPackets(ctx);
+    EXPECT_GT(std::ranges::count(sent, PacketIds::FullChunkData, &fake::SentPacket::packetId), 0);
+    EXPECT_GT(std::ranges::count(sent, PacketIds::SetTime, &fake::SentPacket::packetId), 0);
+    EXPECT_TRUE(fake::replayState(ctx).view.observer);
     session.requestSeek(15);
-    EXPECT_EQ(session.getCurrentTick(), 15);
-    session.tickFrame(0.1f);
-
-    session.requestStop();
-    runtime.inWorld        = false;
-    runtime.leaveWorldDone = true;
-    EXPECT_FALSE(session.hasJoinedReplayWorld());
-    for (int i = 0; i < 25 && session.isActive(); ++i) {
-        session.tickFrame(0.1f);
+    ASSERT_TRUE(session.isSeekPending());
+    for (int i = 0; i < 32 && session.isSeekPending(); ++i) {
+        session.onClientTick({});
+        session.onClientUpdate({});
     }
+    EXPECT_FALSE(session.isSeekPending());
+    EXPECT_EQ(session.getAppliedReplayTick(), 15);
+    session.requestStop();
+    state.inWorld = state.playerAvailable = state.worldReady = state.networkReady = false;
+    state.leaveDone                                                               = true;
+    fake::setSessionState(ctx, state);
+    for (int i = 0; i < 6; ++i) session.driver().tickWorldLifecycle(0.25f);
+    session.onClientUpdate({});
+    EXPECT_FALSE(session.hasJoinedReplayWorld());
     EXPECT_FALSE(session.isActive());
-    EXPECT_EQ(runtime.deletedWorlds.size(), 1u);
+    EXPECT_EQ(fake::replayState(ctx).deletedLevels, (std::vector<std::string>{launch->levelId}));
 }
 
 TEST(ArchiveRoundtripTest, AsyncWriterExportAndReaderRoundtripMixedPacketsAndProtocol) {

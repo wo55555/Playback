@@ -1,7 +1,7 @@
-#include "playback/core/replay/GameRuntimeReplayBackend.h"
+#include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/ReplayArchiveDispatch.h"
-#include "playback/core/replay/ReplayPacketStreamer.h"
 #include "playback/core/replay/ReplaySampleTime.h"
+#include "playback/core/replay/WorldDriver.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -11,13 +11,12 @@
 #include <span>
 #include <string>
 
+#include "fakes/FakeGame.h"
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/ports/PacketCodec.h"
-#include "testing/fakes/fake_game_runtime.h"
-#include "testing/fakes/fake_replay_backend.h"
 #include "testing/fakes/fake_zip_archive.h"
 #include "testing/playback_archive_writer.h"
 #include "testing/test_framework.h"
@@ -34,9 +33,30 @@ using playback::core::protocol::kRecordedPlayerUniqueId;
 using playback::testing::fakes::FakeZipArchive;
 using ports::MinimalAddPlayerSpec;
 
-class CountingReplayBackend final : public playback::testing::StubReplayBackend {
-public:
-    [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const&, std::string*) override { return true; }
+namespace fake = game::fake;
+
+struct SnapshotWorld {
+    fake::ScopedFakeContext ctx;
+    WorldDriver             driver{*ctx};
+
+    SnapshotWorld() {
+        fake::setAllCapabilitiesAvailable(ctx, true);
+        auto caps                     = game::client::capabilitySnapshot(ctx);
+        caps.chunkInjection.available = false;
+        fake::setCapabilities(ctx, caps);
+        auto session    = game::client::sessionState(ctx);
+        session.guard   = fake::advanceWorldGuard(ctx, 0);
+        session.inWorld = session.worldReady = session.networkReady = true;
+        session.clientAvailable = session.playerAvailable = true;
+        fake::setSessionState(ctx, session);
+        driver.streamer().beginExternalStream();
+    }
+
+    auto sentPackets() {
+        auto& stream = driver.streamer();
+        for (int i = 0; i < 32 && stream.hasPendingWork(); ++i) stream.drain();
+        return fake::traceSentPackets(ctx);
+    }
 };
 
 [[nodiscard]] PlaybackSnapshotContext poseContext(float x, float y, float z, bool hasView) {
@@ -125,7 +145,7 @@ TEST(ReplaySnapshotPoseTest, SpawnBlockFloorsTowardNegativeInfinity) {
     positive.x              = 0.5f;
     positive.y              = 64.0f;
     positive.z              = 0.5f;
-    auto const positiveSeed = ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(positive);
+    auto const positiveSeed = PacketStreamer::computeSafeSpawnAndInitialCamera(positive);
     EXPECT_EQ(positiveSeed.spawnX, 0);
     EXPECT_EQ(positiveSeed.spawnZ, 0);
 
@@ -133,7 +153,7 @@ TEST(ReplaySnapshotPoseTest, SpawnBlockFloorsTowardNegativeInfinity) {
     negative.x              = -0.5f;
     negative.y              = 64.0f;
     negative.z              = -0.5f;
-    auto const negativeSeed = ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(negative);
+    auto const negativeSeed = PacketStreamer::computeSafeSpawnAndInitialCamera(negative);
     EXPECT_EQ(negativeSeed.spawnX, -1);
     EXPECT_EQ(negativeSeed.spawnZ, -1);
 }
@@ -146,17 +166,17 @@ TEST(ReplaySnapshotPoseTest, BogusSnapshotLeavesAnchorEmptyUntilFirstMove) {
     ) << err;
 
     ReplayArchiveDispatch dispatch;
-    CountingReplayBackend backend;
+    SnapshotWorld         world;
     ASSERT_TRUE(dispatch.open(zip, "memory/bogus_pose.playback", "1.26.60", 944, &err)) << err;
     // No view and a position outside the dimension: history stays empty, so tick 0 has no anchor.
     EXPECT_FALSE(dispatch.sampleEntityAnchor(ReplaySampleTime{0, 1}, {}).has_value());
     EXPECT_FALSE(dispatch.initialCameraPose().has_value());
 
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &err)) << err;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(world.driver, &err)) << err;
     // The synthetic local player carries the same placeholder. It must not become the roster fallback.
     EXPECT_FALSE(dispatch.sampleEntityAnchor(ReplaySampleTime{0, 1}, {}).has_value());
 
-    ASSERT_TRUE(dispatch.stepTicks(1, backend, false, &err)) << err;
+    ASSERT_TRUE(dispatch.stepTicks(1, world.driver, false, &err)) << err;
     auto const moved = dispatch.sampleEntityAnchor(ReplaySampleTime{1, 1}, {});
     ASSERT_TRUE(moved.has_value());
     EXPECT_NEAR(moved->y, 65.62f, 1e-3f);
@@ -171,7 +191,6 @@ TEST(ReplaySnapshotPoseTest, SaneSnapshotWithoutViewStillSeeds) {
     ) << err;
 
     ReplayArchiveDispatch dispatch;
-    CountingReplayBackend backend;
     ASSERT_TRUE(dispatch.open(zip, "memory/sane_pose.playback", "1.26.60", 944, &err)) << err;
     auto const seeded = dispatch.sampleEntityAnchor(ReplaySampleTime{0, 1}, {});
     ASSERT_TRUE(seeded.has_value());
@@ -207,19 +226,17 @@ TEST(ReplaySnapshotPoseTest, ViewKeepsBogusPosition) {
 }
 
 TEST(ReplaySnapshotPoseTest, StreamerClampDropsImplausibleSeed) {
-    auto const bogus =
-        ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(poseContext(0.5f, 32769.621f, 0.5f, false));
-    EXPECT_EQ(bogus.spawnY, ReplayPacketStreamer::SpawnAndCameraSeed{}.spawnY);
-    EXPECT_FLOAT_EQ(bogus.camY, ReplayPacketStreamer::SpawnAndCameraSeed{}.camY);
+    auto const bogus = PacketStreamer::computeSafeSpawnAndInitialCamera(poseContext(0.5f, 32769.621f, 0.5f, false));
+    EXPECT_EQ(bogus.spawnY, PacketStreamer::SpawnAndCameraSeed{}.spawnY);
+    EXPECT_FLOAT_EQ(bogus.camY, PacketStreamer::SpawnAndCameraSeed{}.camY);
 
-    auto const sane = ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(poseContext(0.5f, 64.62f, 0.5f, false));
+    auto const sane = PacketStreamer::computeSafeSpawnAndInitialCamera(poseContext(0.5f, 64.62f, 0.5f, false));
     // BlockPos floors, so 64.62 stays in block 64.
     EXPECT_EQ(sane.spawnY, 64);
     EXPECT_NEAR(sane.camY, 64.62f, 1e-3f);
 
     // A recorded view is kept even when its height is outside the dimension range.
-    auto const viewed =
-        ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(poseContext(0.5f, 32769.621f, 0.5f, true));
+    auto const viewed = PacketStreamer::computeSafeSpawnAndInitialCamera(poseContext(0.5f, 32769.621f, 0.5f, true));
     EXPECT_EQ(viewed.spawnY, 320);
     EXPECT_NEAR(viewed.camY, 320.0f, 1e-3f);
 }
@@ -233,45 +250,39 @@ TEST(ReplaySnapshotPoseTest, StreamerClampUsesRecordedDimensionHeightRange) {
     };
 
     // Nether (0..128) clamps high and low Y into [0, 128].
-    auto const netherHigh =
-        ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(0, 128, 250.0f, true));
+    auto const netherHigh = PacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(0, 128, 250.0f, true));
     EXPECT_EQ(netherHigh.spawnY, 128);
     EXPECT_NEAR(netherHigh.camY, 128.0f, 1e-3f);
 
-    auto const netherLow =
-        ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(0, 128, -24.0f, true));
+    auto const netherLow = PacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(0, 128, -24.0f, true));
     EXPECT_EQ(netherLow.spawnY, 0);
     EXPECT_NEAR(netherLow.camY, 0.0f, 1e-3f);
 
     // The End (0..256) clamps high Y into 256.
-    auto const endHigh = ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(0, 256, 400.0f, true));
+    auto const endHigh = PacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(0, 256, 400.0f, true));
     EXPECT_EQ(endHigh.spawnY, 256);
     EXPECT_NEAR(endHigh.camY, 256.0f, 1e-3f);
 
     // Custom dimension (-128..512) clamps into [-128, 512] and preserves in-range Y above 300.
-    auto const customHigh =
-        ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(-128, 512, 700.0f, true));
+    auto const customHigh = PacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(-128, 512, 700.0f, true));
     EXPECT_EQ(customHigh.spawnY, 512);
     EXPECT_NEAR(customHigh.camY, 512.0f, 1e-3f);
 
-    auto const customLow =
-        ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(-128, 512, -256.0f, true));
+    auto const customLow = PacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(-128, 512, -256.0f, true));
     EXPECT_EQ(customLow.spawnY, -128);
     EXPECT_NEAR(customLow.camY, -128.0f, 1e-3f);
 
     auto const customInRange =
-        ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(-128, 512, 400.5f, false));
+        PacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(-128, 512, 400.5f, false));
     EXPECT_EQ(customInRange.spawnY, 400);
     EXPECT_NEAR(customInRange.camY, 400.5f, 1e-3f);
 
     // Unset range (0..0) falls back to [-58, 300].
-    auto const fallbackHigh =
-        ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(0, 0, 400.0f, true));
+    auto const fallbackHigh = PacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(0, 0, 400.0f, true));
     EXPECT_EQ(fallbackHigh.spawnY, 300);
     EXPECT_NEAR(fallbackHigh.camY, 300.0f, 1e-3f);
 
-    auto const fallbackLow =
-        ReplayPacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(0, 0, -100.0f, true));
+    auto const fallbackLow = PacketStreamer::computeSafeSpawnAndInitialCamera(makeRangeContext(0, 0, -100.0f, true));
     EXPECT_EQ(fallbackLow.spawnY, -58);
     EXPECT_NEAR(fallbackLow.camY, -58.0f, 1e-3f);
 }
@@ -343,15 +354,15 @@ TEST(ReplaySnapshotPoseTest, ArchiveDispatchInitialCameraUsesRecordedHeightRange
 }
 
 TEST(ReplaySnapshotPoseTest, ExternalSnapshotEmitsDimensionDataBeforeChunksOnce) {
-    ReplayPacketStreamer streamer;
-    streamer.beginExternalStream();
+    SnapshotWorld world;
+    auto&         streamer = world.driver.streamer();
     streamer.beginExternalSnapshot(0, poseContext(0.5f, 64.62f, 0.5f, false));
-    streamer.pushExternalPacket(protocol::PacketIds::FullChunkData, "chunk_a", false, false, false);
-    streamer.pushExternalPacket(protocol::PacketIds::SetTime, "time_a", false, false, false);
-    streamer.pushExternalPacket(protocol::PacketIds::DimensionDataPacket, "dim_data_a", true, false, false);
+    streamer.enqueueTrackedPacket(protocol::PacketIds::FullChunkData, "chunk_a", false, false, false);
+    streamer.enqueueTrackedPacket(protocol::PacketIds::SetTime, "time_a", false, false, false);
+    streamer.enqueueTrackedPacket(protocol::PacketIds::DimensionDataPacket, "dim_data_a", true, false, false);
     streamer.endExternalSnapshot();
 
-    auto const batch          = streamer.popNextInjectBatch();
+    auto const batch          = world.sentPackets();
     int        dimDataIndex   = -1;
     int        dimDataCount   = 0;
     int        fullChunkIndex = -1;
@@ -407,29 +418,26 @@ TEST(ReplaySnapshotPoseTest, SeekCatchUpDropsTransientEffectsAndOrdersDimensionD
 
     for (bool const exportSeek : {true, false}) {
         SCOPED_TRACE(exportSeek ? "export seek" : "preview seek");
-        testing::fakes::FakeGameRuntime runtime;
-        GameRuntimeReplayBackend        backend(runtime);
-        ReplayArchiveDispatch           dispatch;
-        backend.streamer().beginExternalStream();
+        SnapshotWorld         world;
+        ReplayArchiveDispatch dispatch;
         ASSERT_TRUE(dispatch.open(zip, archivePath, "1.26.60", 944, &err)) << err;
-        ASSERT_TRUE(dispatch.seekToTick(targetTick, backend, {.exportSeek = exportSeek}, &err)) << err;
+        ASSERT_TRUE(dispatch.seekToTick(targetTick, world.driver, {.exportSeek = exportSeek}, &err)) << err;
         EXPECT_EQ(dispatch.currentTick(), targetTick);
-        backend.streamer().dispatchInjectBatch(runtime, true);
-
-        auto const& packets    = runtime.injectedPackets;
-        auto const  findPacket = [&](uint16_t packetId) {
+        auto const packets = world.sentPackets();
+        EXPECT_FALSE(fake::replayState(world.ctx).seekBulkCatchUp);
+        auto const findPacket = [&](uint16_t packetId) {
             return std::find_if(packets.begin(), packets.end(), [packetId](auto const& packet) {
-                return packet.first == packetId;
+                return packet.packetId == packetId;
             });
         };
         EXPECT_EQ(findPacket(protocol::PacketIds::PlaySound) != packets.end(), exportSeek);
         EXPECT_EQ(findPacket(protocol::PacketIds::SpawnParticleEffect) != packets.end(), exportSeek);
         auto const block = findPacket(protocol::PacketIds::UpdateBlock);
         ASSERT_TRUE(block != packets.end());
-        EXPECT_EQ(block->second, "persistent_block_edit");
+        EXPECT_EQ(block->payload, "persistent_block_edit");
         auto const time = findPacket(protocol::PacketIds::SetTime);
         ASSERT_TRUE(time != packets.end());
-        EXPECT_EQ(time->second, "snap_time");
+        EXPECT_EQ(time->payload, "snap_time");
         auto const dimension = findPacket(protocol::PacketIds::DimensionDataPacket);
         auto const chunk     = findPacket(protocol::PacketIds::FullChunkData);
         ASSERT_TRUE(dimension != packets.end());

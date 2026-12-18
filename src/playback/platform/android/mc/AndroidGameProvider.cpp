@@ -116,7 +116,8 @@ mc::AndroidStartupProbeInput measureCapabilities(
     input.serverSubTickHooked = st.serverSubTickHooked;
     input.loopbackSendHooked  = st.packetHooked;
     // World launch dispatches through update; session objects are checked separately.
-    input.worldLaunchHooksInstalled  = st.updateHooked && input.hasWorldLaunchAnchors;
+    input.worldLaunchHooksInstalled =
+        st.updateHooked && input.hasWorldLaunchAnchors && (!st.hasClient || !st.hasScreenModel || st.worldLaunchReady);
     input.cameraPosHooked            = rt.isCameraRenderInstalled();
     input.fovHooked                  = input.cameraPosHooked;
     input.solidSkyHooked             = rt.isSolidSkyHooked() && rt.isWorldEnvHooked();
@@ -131,6 +132,8 @@ mc::AndroidStartupProbeInput measureCapabilities(
     input.packetReplayBound          = true;
     input.worldLaunchBound           = true;
     input.dimensionChangeBound       = true;
+    input.chunkInjectionBound        = false;
+    input.seekFreezeBound            = input.seekFreezeHooked;
     input.observerPoseBound          = true;
     input.persistentBlocksBound      = true;
     input.persistentItemsBound       = true;
@@ -339,12 +342,13 @@ bool dispatch(Context& ctx, Callback IngressCallbacks::* member, const Sample& s
     std::shared_ptr<IngressCallbacks> ingress;
     {
         std::lock_guard lock(ctx.mutex);
-        if (!ctx.ingress || !(ctx.ingress.get()->*member)) return true;
+        constexpr bool  skipped = !std::is_same_v<Sample, TickSample>;
+        if (!ctx.ingress || !(ctx.ingress.get()->*member)) return skipped;
         if constexpr (std::is_same_v<Sample, PacketView> || std::is_same_v<Sample, MemorySoundEvent>) {
             if (ctx.capturePaused) return true;
         }
         if constexpr (std::is_same_v<Sample, TickSample> || std::is_same_v<Sample, ClientUpdateSample>) {
-            if (sample.guard != currentGuardLocked(ctx)) return true;
+            if (sample.guard != currentGuardLocked(ctx)) return skipped;
         }
         ingress = ctx.ingress;
         ++ctx.inFlightCallbacks;
@@ -847,6 +851,8 @@ Status setReplayIsolationState(Context& ctx, const ReplayIsolationState& state) 
 
 Status setSimulationPaused(Context& ctx, bool paused) {
     return onGameThread(ctx, "setSimulationPaused", {}, [&](auto& rt) -> Status {
+        if (paused && !rt.hasIndependentClientTick())
+            return unavailable("setSimulationPaused", "Independent ClientInstance::onTick unavailable");
         if (rt.anchors().ciMinecraftOff < 0 || !rt.anchors().mcSetSimTimePauseVa || !rt.status().updateHooked)
             return unavailable("setSimulationPaused");
         rt.setSimPaused(paused);
@@ -867,6 +873,9 @@ Status setSimulationTimeScale(Context& ctx, float scale) {
 
 Status setLevelSimPaused(Context& ctx, bool paused) {
     return onGameThread(ctx, "setLevelSimPaused", {}, [&](auto& rt) -> Status {
+        // With only Level::tick available, freezing the level could also stop seek delivery.
+        if (paused && !rt.hasIndependentClientTick())
+            return unavailable("setLevelSimPaused", "Client tick unavailable");
         if (!rt.anchors().hasLevelSimPauseHooks() || !rt.status().updateHooked || !rt.isInWorld())
             return unavailable("setLevelSimPaused");
         rt.setLevelSimPaused(paused);
@@ -1698,9 +1707,9 @@ void detachAndroidBindings(game::Context& ctx) {
     detached.swap(ctx.bindings);
 }
 
-void dispatchClientTick(game::Context& ctx, const game::TickSample& sample) {
+bool dispatchClientTick(game::Context& ctx, const game::TickSample& sample) {
     game::settleEvictions(ctx);
-    game::dispatch(ctx, &game::IngressCallbacks::onClientTick, sample);
+    return game::dispatch(ctx, &game::IngressCallbacks::onClientTick, sample);
 }
 
 void dispatchClientUpdate(game::Context& ctx, const game::ClientUpdateSample& sample) {

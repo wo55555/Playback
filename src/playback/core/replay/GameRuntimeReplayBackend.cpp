@@ -10,7 +10,6 @@
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/CameraSubjectPolicy.h"
-#include "playback/core/replay/ReplayArchiveDispatch.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayStartGameEnvironment.h"
@@ -298,12 +297,10 @@ ports::ReplayBackendCapabilities GameRuntimeReplayBackend::capabilities() const 
                     .supportsScreenPreview    = caps.screenPreview,
                     .supportsBlockRaycast     = caps.blockRaycast,
                     .supportsAsyncWorldReload = launchReady || (launch && hasJoinedReplayWorld()),
-                    .usesClientTickLoop       = caps.clientTick && mNativePorts.worldLaunch != nullptr,
     };
-    result.supportsCameraRoll      = caps.cameraRoll;
-    result.supportsHideParticles   = caps.hideParticles;
-    result.supportsSolidSky        = caps.solidSky;
-    result.usesFreeCameraViewpoint = (mNativePorts.observerCamera == nullptr);
+    result.supportsCameraRoll    = caps.cameraRoll;
+    result.supportsHideParticles = caps.hideParticles;
+    result.supportsSolidSky      = caps.solidSky;
     return result;
 }
 
@@ -418,9 +415,9 @@ bool GameRuntimeReplayBackend::enterReplayWorld(ReplayWorldSpec const& spec, std
     resetPauseState();
     clearPendingPersistentOps();
     resetScreenPreview();
-    mSessionFailed     = false;
-    auto const  caps   = mRuntime.capabilities();
-    auto* const launch = mNativePorts.worldLaunch;
+    mSessionFailed                   = false;
+    auto const  caps                 = mRuntime.capabilities();
+    auto* const launch               = mNativePorts.worldLaunch;
     auto const  rollbackNativeLaunch = [this] {
         mNativeConfigPackets.clear();
         (void)reloadReplayResourcePacks({}, nullptr);
@@ -936,7 +933,6 @@ void GameRuntimeReplayBackend::applyPersistentChunk(std::string_view payload) {
             return;
         }
     }
-    acknowledgePersistentColumn(*this, *col);
 }
 
 void GameRuntimeReplayBackend::applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch) {

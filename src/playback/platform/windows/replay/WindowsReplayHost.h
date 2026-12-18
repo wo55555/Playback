@@ -4,13 +4,13 @@
 #include "playback/core/model/FreezeTrack.h"
 #include "playback/core/model/SceneVisibility.h"
 #include "playback/core/model/Vec3.h"
+#include "playback/game/Client.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/IReplaySession.h"
 
 #include <memory>
 
 namespace playback::core::replay {
-class GameRuntimeReplayBackend;
 class ReplayEngine;
 } // namespace playback::core::replay
 
@@ -39,6 +39,12 @@ public:
     WindowsReplayHost& operator=(WindowsReplayHost const&) = delete;
     WindowsReplayHost(WindowsReplayHost&&)                 = delete;
     WindowsReplayHost& operator=(WindowsReplayHost&&)      = delete;
+
+    void onClientTick(game::TickSample const& sample);
+    void onClientUpdate(game::ClientUpdateSample const& sample);
+    void onSessionChanged(game::SessionState const& session);
+    void stopForDisable();
+    void shutdown();
 
     // IReplaySession
     [[nodiscard]] ports::ReplaySessionCapabilities capabilities() const noexcept override;
@@ -80,8 +86,8 @@ public:
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleEntityAnchor(core::replay::ReplaySampleTime const& time, std::string const& choice) const override;
     [[nodiscard]] core::model::Vec3
-    clipCameraRay(core::model::Vec3 const& anchor, core::model::Vec3 const& target) const override;
-    void                                      setShotSubject(std::optional<std::string> subject) override;
+         clipCameraRay(core::model::Vec3 const& anchor, core::model::Vec3 const& target) const override;
+    void setShotSubject(std::optional<std::string> subject) override;
     [[nodiscard]] keyframe::CameraRenderState thirdPersonView(keyframe::CameraRenderState const& eye) const override;
     void                                      publishCompatSnapshot() const override;
     [[nodiscard]] std::optional<ports::CapturedCameraPose> captureClientCamera() const override;
@@ -219,15 +225,16 @@ private:
     void initExportService();
 
     // Dependencies precede their consumers so teardown runs in reverse order.
-    std::unique_ptr<WindowsReplayContext>                   mContext;
-    std::unique_ptr<WindowsGameRuntime>                     mRuntime;
-    std::unique_ptr<WindowsNativeWorldLaunch>               mWorldLaunch;
-    std::unique_ptr<WindowsNativeChunkInjection>            mChunkInjection;
-    std::unique_ptr<WindowsNativeEntityView>                mEntityView;
-    std::unique_ptr<WindowsNativeObserverCamera>            mObserverCamera;
-    std::unique_ptr<core::replay::GameRuntimeReplayBackend> mBackend;
-    std::unique_ptr<core::replay::ReplayEngine>             mEngine;
-    std::unique_ptr<exporting::ReplayExportService>         mExportService;
+    std::unique_ptr<WindowsReplayContext>           mContext;
+    std::unique_ptr<WindowsGameRuntime>             mRuntime;
+    std::unique_ptr<WindowsNativeWorldLaunch>       mWorldLaunch;
+    std::unique_ptr<WindowsNativeChunkInjection>    mChunkInjection;
+    std::unique_ptr<WindowsNativeEntityView>        mEntityView;
+    std::unique_ptr<WindowsNativeObserverCamera>    mObserverCamera;
+    bool                                            mStopped{};
+    bool                                            mAttached{};
+    std::unique_ptr<core::replay::ReplayEngine>     mEngine;
+    std::unique_ptr<exporting::ReplayExportService> mExportService;
 };
 
 } // namespace playback::platform::windows::replay

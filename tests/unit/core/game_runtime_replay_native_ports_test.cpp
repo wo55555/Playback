@@ -29,20 +29,20 @@ using keyframe::CameraRenderState;
 using Path = std::filesystem::path;
 
 struct FakeNativeWorldLaunch final : ports::INativeWorldLaunch {
-    ports::NativeWorldLaunchState state{};
-    std::string                   level;
-    Path                          mounted, reload;
-    int                           restoreTick{-1}, ticks{}, sweeps{}, leaves{}, disables{};
-    std::vector<std::string>      preparation;
-    SnapshotContexts              snapshots;
-    bool                          dimensionConfigValid{};
+    ports::NativeWorldLaunchState   state{};
+    std::string                     level;
+    Path                            mounted, reload;
+    int                             restoreTick{-1}, ticks{}, sweeps{}, leaves{}, disables{};
+    std::vector<std::string>        preparation;
+    SnapshotContexts                snapshots;
+    bool                            dimensionConfigValid{};
     bool                            launchReady{true}, packsReady{true};
     ports::ServerResourcePackStatus packStatus{ports::ServerResourcePackStatus::Loaded};
 
     bool                            isWorldLaunchReady() const noexcept override { return launchReady; }
     bool                            areResourcePacksReady() const noexcept override { return packsReady; }
     ports::ServerResourcePackStatus replayResourcePackStatus() const noexcept override { return packStatus; }
-    bool enterReplayWorld(core::replay::ReplayWorldSpec const& spec, std::string*) override {
+    bool                            enterReplayWorld(core::replay::ReplayWorldSpec const& spec, std::string*) override {
         level = spec.levelName;
         return true;
     }
@@ -175,15 +175,15 @@ struct FakeNativeObserverCamera final : ports::INativeObserverCamera {
     std::optional<ports::CapturedCameraPose> captureClientCamera() const override {
         return ports::CapturedCameraPose{.x = 14.5, .roll = 8};
     }
-    void        pinCameraForRender(CameraRenderState const& value) override { pinned = value; }
-    void        setObserverPose(CameraRenderState const& value) override { pose = value; }
-    void        invalidateObserverServerSync() noexcept override {}
-    bool        hasPendingObserverServerSync() const noexcept override { return false; }
-    void        setPerspective(Perspective) override {}
-    Vec3        clipCameraRay(Vec3 const& a, Vec3 const& b) const override { return {(a.x + b.x) / 2, 0, 0}; }
-    void        setSolidSky(bool enabled, uint32_t color) override { sky = enabled ? color : 0; }
-    void        setHideParticles(bool hidden) override { particlesHidden = hidden; }
-    void        setCameraRoll(float value) override { roll = value; }
+    void pinCameraForRender(CameraRenderState const& value) override { pinned = value; }
+    void setObserverPose(CameraRenderState const& value) override { pose = value; }
+    void invalidateObserverServerSync() noexcept override {}
+    bool hasPendingObserverServerSync() const noexcept override { return false; }
+    void setPerspective(Perspective) override {}
+    Vec3 clipCameraRay(Vec3 const& a, Vec3 const& b) const override { return {(a.x + b.x) / 2, 0, 0}; }
+    void setSolidSky(bool enabled, uint32_t color) override { sky = enabled ? color : 0; }
+    void setHideParticles(bool hidden) override { particlesHidden = hidden; }
+    void setCameraRoll(float value) override { roll = value; }
     void publishCompatSnapshot(integration::CompatSessionSnapshot const& value) const override { snapshot = value; }
     void applyLocalCameraOffset(ports::ReplayCameraOffsetEvent const& event) override { offset = event.offsetZ; }
     void onPlaybackSpeedChanged(float value) override { speed = value; }
@@ -210,19 +210,16 @@ struct NativeReplay {
 
 TEST(GameRuntimeReplayNativePortsTest, CapabilitiesReflectNativePortsWithoutEnablingLegacyOwnership) {
     NativeReplay h;
-    h.runtime.caps = {};
-    EXPECT_FALSE(h.backend.capabilities().usesClientTickLoop);
+    h.runtime.caps               = {};
     h.runtime.caps.clientTick    = true;
     h.runtime.caps.cameraRoll    = true;
     h.runtime.caps.hideParticles = true;
     h.runtime.caps.solidSky      = true;
     h.runtime.caps.blockRaycast  = true;
     auto const native            = h.backend.capabilities();
-    EXPECT_TRUE(native.usesClientTickLoop);
     EXPECT_TRUE(native.supportsAsyncWorldReload);
     EXPECT_TRUE(native.supportsLiveWorld);
     EXPECT_TRUE(native.supportsResourcePacks);
-    EXPECT_FALSE(native.usesFreeCameraViewpoint);
     EXPECT_TRUE(native.supportsCameraRoll);
     EXPECT_TRUE(native.supportsHideParticles);
     EXPECT_TRUE(native.supportsSolidSky);
@@ -232,10 +229,8 @@ TEST(GameRuntimeReplayNativePortsTest, CapabilitiesReflectNativePortsWithoutEnab
     h.backend.setNativePorts({});
     h.runtime.caps            = {};
     h.runtime.caps.clientTick = true;
-    auto const plain = h.backend.capabilities();
-    EXPECT_FALSE(plain.usesClientTickLoop);
+    auto const plain          = h.backend.capabilities();
     EXPECT_FALSE(plain.supportsAsyncWorldReload);
-    EXPECT_TRUE(plain.usesFreeCameraViewpoint);
     EXPECT_FALSE(plain.supportsCameraRoll);
     EXPECT_FALSE(plain.supportsHideParticles);
     EXPECT_FALSE(plain.supportsSolidSky);

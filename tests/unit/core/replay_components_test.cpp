@@ -11,6 +11,7 @@
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayModDataRouter.h"
 #include "playback/core/replay/ReplayPacketStreamer.h"
+#include "playback/core/replay/WorldDriver.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
 #include "playback/ports/PacketCodec.h"
@@ -28,8 +29,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "fakes/FakeGame.h"
 #include "testing/fakes/fake_game_runtime.h"
-#include "testing/fakes/fake_replay_backend.h"
 #include "testing/test_framework.h"
 
 namespace playback::core::replay {
@@ -180,11 +181,17 @@ TEST(ReplayArchiveDispatchTest, MatchesStreamerSubjectPrecedenceWhenPlayerListPr
     FakeZipArchive zip;
     zip.setEntry("metadata.json", meta.toJson());
     zip.setEntry("chunk_0.bin", writer.popBuffer());
-    playback::testing::StubReplayBackend backend;
-    ReplayArchiveDispatch                dispatch;
-    std::string                          error;
+    game::fake::ScopedFakeContext ctx;
+    game::fake::setAllCapabilitiesAvailable(ctx, true);
+    auto session            = game::client::sessionState(ctx);
+    session.playerAvailable = true;
+    game::fake::setSessionState(ctx, session);
+    WorldDriver driver(*ctx);
+    driver.streamer().beginExternalStream();
+    ReplayArchiveDispatch dispatch;
+    std::string           error;
     ASSERT_TRUE(dispatch.open(zip, "memory/subjects.playback", "1.26.60", 944, &error)) << error;
-    ASSERT_TRUE(dispatch.primeInitialSnapshot(backend, &error)) << error;
+    ASSERT_TRUE(dispatch.primeInitialSnapshot(driver, &error)) << error;
     auto const check = [&](std::string_view uuid, int64_t expected) {
         EXPECT_EQ(streamer.resolveSubjectRawId(uuid), std::optional<int64_t>{expected});
         EXPECT_EQ(dispatch.resolveSubjectRawId(uuid), std::optional<int64_t>{expected});

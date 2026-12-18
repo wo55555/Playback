@@ -34,6 +34,7 @@
 #include "playback/platform/windows/recording/WindowsRecordingHost.h"
 #include "playback/platform/windows/render/WindowsReplayMouseHook.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
+#include "playback/platform/windows/replay/WindowsReplayHost.h"
 #include "playback/platform/windows/runtime/ClientTickHooks.h"
 #include "playback/platform/windows/runtime/command/Command.h"
 #include "playback/platform/windows/screen/MainMenuHooks.h"
@@ -187,7 +188,8 @@ void unregisterPlatformPorts(platform::PlatformBundle const& bundle) {
 
 WindowsPlaybackApp::WindowsPlaybackApp(Playback& owner, platform::PlatformBundle platformBundle)
 : mOwner(owner),
-  mPlatformBundle(std::move(platformBundle)) {
+  mPlatformBundle(std::move(platformBundle)),
+  mUnifiedHost(game::activeContext()) {
     registerPlatformPorts(mPlatformBundle);
 }
 
@@ -401,6 +403,9 @@ bool WindowsPlaybackApp::unhook() {
     unbindEditorCallbacks();
     platform::windows::editor::resetWindowsReplayUIBindings();
     if (mReplaySessionAdapter) mReplaySessionAdapter->resetExport();
+    if (auto* replayHost = dynamic_cast<windows::replay::WindowsReplayHost*>(mReplaySessionAdapter.get())) {
+        replayHost->shutdown();
+    }
     if (recordingHost) recordingHost->prepareForDisable();
     detachEditorRuntime();
     shutdownWorkers();
@@ -447,9 +452,6 @@ PlaybackMode WindowsPlaybackApp::mode() const { return mMode.load(); }
 bool WindowsPlaybackApp::isReplayMode() const { return mMode.load() == PlaybackMode::Replay; }
 
 void WindowsPlaybackApp::attachEditorRuntime() {
-    if (!mReplaySessionAdapter && mPlatformBundle.createReplaySession) {
-        mReplaySessionAdapter = mPlatformBundle.createReplaySession();
-    }
     auto* recordingHost = mPlatformBundle.recordingHost.get();
     if (recordingHost) {
         editor::setThumbnailCaptureProviderSink([recordingHost](visuals::ReplayThumbnailCaptureProvider* provider) {
@@ -550,23 +552,42 @@ bool WindowsPlaybackApp::startUnifiedHost() {
         ports::logError("Windows recording host is unavailable");
         return false;
     }
+    if (!mReplaySessionAdapter && mPlatformBundle.createReplaySession) {
+        mReplaySessionAdapter = mPlatformBundle.createReplaySession();
+    }
+    auto* replayHost = dynamic_cast<windows::replay::WindowsReplayHost*>(mReplaySessionAdapter.get());
+    if (!replayHost) {
+        ports::logError("Windows replay host is unavailable");
+        return false;
+    }
     host->attachForEnable([this] { return isReplayMode(); });
     auto& engine = host->engine();
     engine.openIngress();
     ::playback::app::LifecycleCallbacks callbacks{};
-    callbacks.ingress                = engine.makeIngressCallbacks();
-    callbacks.ingress.onClientUpdate = [host](game::ClientUpdateSample const&) { host->drainRuntimeTasks(); };
-    callbacks.ingress.onSessionChanged =
-        [&engine, changed = std::move(callbacks.ingress.onSessionChanged)](game::SessionState const& session) {
-            changed(session);
-            if (session.inWorld) engine.syncPassiveCapture(true, engine.isReplayMode());
+    callbacks.ingress = engine.makeIngressCallbacks();
+    callbacks.ingress.onClientTick =
+        [replayHost, tick = std::move(callbacks.ingress.onClientTick)](game::TickSample const& sample) {
+            tick(sample);
+            replayHost->onClientTick(sample);
         };
+    callbacks.ingress.onClientUpdate = [host, replayHost](game::ClientUpdateSample const& sample) {
+        host->drainRuntimeTasks();
+        replayHost->onClientUpdate(sample);
+    };
+    callbacks.ingress.onSessionChanged = [&engine, replayHost, changed = std::move(callbacks.ingress.onSessionChanged)](
+                                             game::SessionState const& session
+                                         ) {
+        changed(session);
+        replayHost->onSessionChanged(session);
+        if (session.inWorld) engine.syncPassiveCapture(true, engine.isReplayMode());
+    };
     callbacks.onStopRecording = [&engine] {
         engine.onWorldExited();
         engine.syncPassiveCapture(false, false);
         engine.closeIngress();
         engine.waitForExport();
     };
+    callbacks.onStopReplay  = [replayHost] { replayHost->stopForDisable(); };
     callbacks.onJoinWorkers = [host] {
         host->drainRuntimeTasks();
         host->engine().releaseWorkerPool();
@@ -575,6 +596,7 @@ bool WindowsPlaybackApp::startUnifiedHost() {
     if (auto const* error = game::errorOf(startStatus)) {
         ports::logError("Unified host start failed at {}: {}", error->primitive, error->reason);
         engine.closeIngress();
+        replayHost->stopForDisable();
         return false;
     }
     // Re-enabling inside a world does not produce a second join event.
@@ -616,7 +638,7 @@ bool WindowsPlaybackApp::enable() {
     if (!editor::hookReplayUI(true)) {
         unbindEditorCallbacks();
         mEditorRuntime.detach(false);
-        mReplaySessionAdapter.reset();
+        // Unified ingress still owns callbacks targeting the replay host until stop succeeds.
         ports::logError("Replay UI hooks are unavailable; replay support will continue without them");
     }
     return true;

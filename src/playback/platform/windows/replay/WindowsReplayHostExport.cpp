@@ -12,7 +12,6 @@
 #include "playback/platform/windows/hooks/WindowsExportPlatformPorts.h"
 #include "playback/platform/windows/keyframe/FirstPersonView.h"
 #include "playback/platform/windows/render/ImGuiRenderer.h"
-#include "playback/platform/windows/replay/WindowsNativeObserverCamera.h"
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 
@@ -62,7 +61,7 @@ void WindowsReplayHost::initExportService() {
                 .chunkQueueSize            = snap.chunkQueueSize,
                 .terrainChunkQueueSize     = snap.terrainChunkQueueSize,
                 .cullPending               = snap.cullPending,
-                .observerServerSyncPending = mObserverCamera->hasPendingObserverServerSync(),
+                .observerServerSyncPending = hasPendingObserverServerSync(),
             };
         };
         renderPort.renderChunkProgressCounter = visuals::getRenderChunkProgressCounter;

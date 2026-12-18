@@ -540,7 +540,8 @@ void PacketStreamer::tickSubChunkWaves(
     }
 
     // Phase 2A: Request-matched, once-per-subchunk response dispatch.
-    if (!mSubChunkIndex.empty()) {
+    // Do not reuse an invalidated coordinate until the posted callback has retired.
+    if (!mSubChunkIndex.empty() && !hasInFlight()) {
         while (!mQueuedSubChunkRequests.empty()) {
             auto decoded = std::move(mQueuedSubChunkRequests.front());
             mQueuedSubChunkRequests.pop_front();
@@ -776,6 +777,16 @@ void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
             auto const& pkt = pending->packets[pending->next];
             if (streamIsStale()) {
                 break;
+            }
+            if (!pkt.subChunkCoords.empty()) {
+                std::lock_guard lifetimeLock(streamerLifetimeMutex);
+                if (streamIsStale()) break;
+                if (!std::ranges::all_of(pkt.subChunkCoords, [this](auto const& coord) {
+                        return mPendingSubChunks.contains(coord);
+                    })) {
+                    finishSubChunkResponse(pkt, false);
+                    continue;
+                }
             }
             auto const status = game::client::sendPacketToClient(
                 context,
@@ -1093,6 +1104,25 @@ void PacketStreamer::enqueueFilteredPackets(
             std::vector<ports::SubChunkEntryData> parsedEntries;
             if (deferSubChunks) ++mDeferredSnapshotSubChunkCount;
             if (ports::packetCodec().parseSubChunkPacketEntries(evt.payload, parsedEntries) && !parsedEntries.empty()) {
+                {
+                    std::lock_guard lifetimeLock(streamerLifetimeMutex);
+                    bool            invalidated = false;
+                    for (auto const& entry : parsedEntries) {
+                        mAnsweredSubChunks.erase(entry.coord);
+                        if (mPendingSubChunks.erase(entry.coord)) invalidated = true;
+                    }
+                    if (invalidated) {
+                        // A response is one encoded packet. Release its companions for retry as well.
+                        std::erase_if(mPendingSubChunkQueue, [this](QueuedPacket const& packet) {
+                            for (auto const& coord : packet.subChunkCoords) {
+                                if (mPendingSubChunks.contains(coord)) continue;
+                                finishSubChunkResponse(packet, false);
+                                return true;
+                            }
+                            return false;
+                        });
+                    }
+                }
                 for (auto& entry : parsedEntries) {
                     mSubChunkIndex.insert_or_assign(entry.coord, std::move(entry));
                 }
