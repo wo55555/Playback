@@ -24,6 +24,12 @@ struct SessionState {
     std::int32_t             dimensionMaxHeight{320};
     std::string              dimensionName{"minecraft:overworld"};
     bool                     degradedDimensionRange{false};
+    bool                     loadingScreenVisible{false};
+    bool                     waitingForDimensionAck{false};
+    bool                     playerAvailable{false};
+    bool                     clientAvailable{false};
+    bool                     readyToRender{false};
+    bool                     hasDimensionHeightRange{false};
 };
 
 struct TickSample {

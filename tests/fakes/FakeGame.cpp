@@ -128,14 +128,14 @@ struct State {
         results.emplace(picks.front().sequence, std::move(result));
         picks.pop_front();
     }
-    void changeSession(const SessionState& next) {
+    void changeSession(SessionState next) {
         if (session.guard != next.guard) {
             overrides = {};
             recording.cachedCamera.reset();
             recording.rotationGuard.reset();
             while (!picks.empty()) finishPick(error(ErrorCode::Cancelled, "requestBlockPick", "world changed"));
         }
-        session = next;
+        session = std::move(next);
     }
 };
 using Lock = std::unique_lock<std::mutex>;
@@ -1269,7 +1269,7 @@ void setMaxPendingPicks(Context& c, std::size_t n) {
 }
 void setSessionState(Context& c, SessionState session) {
     Lock lock(c.mutex);
-    c.changeSession(session);
+    c.changeSession(std::move(session));
 }
 WorldGuard advanceWorldGuard(Context& c, std::int32_t dimensionId) {
     Lock lock(c.mutex);
