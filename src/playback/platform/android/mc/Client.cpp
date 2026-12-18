@@ -1,6 +1,7 @@
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/ports/PlatformHost.h"
@@ -39,9 +40,9 @@
 
 namespace playback::platform::android::detail {
 
-thread_local ReadPacketCapture gReadPacket;
-thread_local bool              gDrivingFmodNrtUpdate = false;
-thread_local unsigned          gLeaseDepth{};
+void                  storePacketRead(void const* pkt, ReadPacketCapture read);
+thread_local bool     gDrivingFmodNrtUpdate = false;
+thread_local unsigned gLeaseDepth{};
 
 RuntimeDispatch& gDispatch = *new RuntimeDispatch;
 
@@ -713,8 +714,13 @@ RawResult AndroidGameRuntime::ProxyRegistry::proxyPacketReadWithCtx(void* pkt, v
     DetourDepthGuard guard(runtime.mActiveDetours);
     auto const*      stream  = static_cast<McReadOnlyBinaryStream const*>(robs);
     size_t           begin   = 0;
-    bool             capture = proxy && !runtime.mStopping.load(std::memory_order_acquire)
-                && runtime.mRecordingPacketsActive.load(std::memory_order_acquire) && isSanePtr(stream);
+    bool             capture = proxy && !runtime.mStopping.load(std::memory_order_acquire) && isSanePtr(stream);
+    if (capture && !runtime.mRecordingPacketsActive.load(std::memory_order_acquire)) {
+        namespace ids = core::protocol::PacketIds;
+        int const id  = getPacketId(pkt, runtime.mDetourAnchors);
+        capture       = id == ids::StartGame || id == ids::ItemRegistryPacket || id == ids::DimensionDataPacket
+               || id == ids::FullChunkData || id == ids::SubChunkPacket;
+    }
     if (capture) {
         begin   = stream->mReadPointer;
         capture = stream->mView.data() && begin <= stream->mView.size();
@@ -723,21 +729,20 @@ RawResult AndroidGameRuntime::ProxyRegistry::proxyPacketReadWithCtx(void* pkt, v
     // Keep a single result object so the original reader constructs directly in the caller's x8 buffer.
     PacketReadWithCtxFn const origFn =
         proxy ? proxy->origReadWithCtxFn : +[](void*, void*, void const*) { return RawResult{}; };
-    RawResult res      = origFn(pkt, robs, ctx);
-    gReadPacket        = {};
-    bool const decoded = proxy && (res.bytes[0x40] & 1u) != 0u;
+    RawResult         res = origFn(pkt, robs, ctx);
+    ReadPacketCapture read;
+    bool const        decoded = proxy && (res.bytes[0x40] & 1u) != 0u;
     if (decoded && capture && !stream->mHasOverflowed && stream->mView.data() && stream->mReadPointer >= begin
         && stream->mReadPointer <= stream->mView.size()) {
-        size_t const len      = stream->mReadPointer - begin;
-        gReadPacket.oversized = len > kMaxSerializedPacketBytes;
-        if (!gReadPacket.oversized) gReadPacket.bytes.assign(stream->mView.data() + begin, len);
-        gReadPacket.packet = pkt;
-        gReadPacket.valid  = true;
+        size_t const len = stream->mReadPointer - begin;
+        read.oversized   = len > kMaxSerializedPacketBytes;
+        if (!read.oversized) read.bytes.assign(stream->mView.data() + begin, len);
+        read.valid = true;
     } else if (decoded) {
         // Recording can start between read and handle, after decoding consumed recipe state.
-        gReadPacket.packet                = pkt;
-        gReadPacket.decodedWithoutCapture = true;
+        read.decodedWithoutCapture = true;
     }
+    detail::storePacketRead(pkt, std::move(read));
     return res;
 }
 

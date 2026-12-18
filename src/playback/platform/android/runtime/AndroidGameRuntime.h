@@ -9,6 +9,8 @@
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/exporting/OfflineRenderTimeState.h"
+#include "playback/game/View.h"
+#include "playback/game/World.h"
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
 #include "playback/platform/android/runtime/AndroidWeatherPin.h"
 #include "playback/platform/android/runtime/LocalDimensionReadLatch.h"
@@ -26,12 +28,14 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace playback::platform::android {
@@ -252,6 +256,51 @@ public:
     [[nodiscard]] std::string  writeNativePacket(void const* pkt) const;
     [[nodiscard]] void*        mcNewFn() const noexcept;
     [[nodiscard]] void*        mcDeleteFn() const noexcept;
+
+    [[nodiscard]] std::optional<game::CameraPose> captureClientCamera() const;
+    [[nodiscard]] bool syncObserverPosition(game::CameraPose const& pose, uint64_t sessionId, int32_t dimensionId);
+    [[nodiscard]] bool resetMovementCorrection() noexcept;
+    [[nodiscard]] int  localViewSampleRate() const noexcept;
+
+    [[nodiscard]] bool hasChunkSourceBinding() const noexcept;
+    [[nodiscard]] bool hasSubChunkRequestBinding() const noexcept;
+    [[nodiscard]] bool hasChunkDirtyBinding() const noexcept;
+    [[nodiscard]] bool hasResidentChunk(int32_t dimensionId, int32_t chunkX, int32_t chunkZ) const noexcept;
+    [[nodiscard]] bool applyNativeSubChunkPayload(game::SubChunkPayload const& payload);
+    [[nodiscard]] bool
+    notifySubChunkRequestManager(int32_t dimensionId, int32_t chunkX, int32_t chunkZ, int8_t subChunkY);
+    [[nodiscard]] bool markChunkDirty(int32_t dimensionId, int32_t chunkX, int32_t chunkZ);
+
+    [[nodiscard]] bool                                      hasRegistryBinding() const noexcept;
+    [[nodiscard]] bool                                      hasDimensionProfileBinding() const noexcept;
+    [[nodiscard]] std::optional<game::SerializedPacketData> latestStartGamePacket() const;
+    [[nodiscard]] std::optional<game::SerializedPacketData> latestItemRegistryPacket() const;
+    [[nodiscard]] std::optional<game::SerializedPacketData> latestDimensionDataPacket() const;
+    [[nodiscard]] std::pair<int32_t, int32_t>
+                       readDimensionHeightRange(int32_t dimensionId, bool* outDegraded = nullptr) const noexcept;
+    [[nodiscard]] bool applyDimensionDataPacketOnGameThread(std::string_view payload);
+
+    [[nodiscard]] bool                                     hasWorldSnapshotBinding() const noexcept;
+    [[nodiscard]] std::vector<std::pair<int32_t, int32_t>> enumerateLoadedChunkColumns(
+        int32_t dimensionId,
+        int32_t centerChunkX,
+        int32_t centerChunkZ,
+        int32_t radiusChunks
+    ) const;
+    [[nodiscard]] std::optional<game::SerializedPacketData>
+    serializeLiveLevelChunkPacket(int32_t dimensionId, int32_t chunkX, int32_t chunkZ) const;
+    [[nodiscard]] std::vector<game::SerializedPacketData>
+    serializeLiveSubChunkPackets(int32_t dimensionId, int32_t chunkX, int32_t chunkZ) const;
+    [[nodiscard]] std::optional<std::string>
+    serializeLiveLocalPlayerPacket(game::LocalPlayerRemapData const& remapSpec) const;
+
+    [[nodiscard]] bool hasActorEnumerationBinding() const noexcept;
+    [[nodiscard]] std::vector<game::LiveActorSnapshot>
+    enumerateLiveActorsOnGameThread(int32_t expectedDimensionId) const;
+    [[nodiscard]] std::vector<game::SerializedPacketData>
+    captureLiveActorSpawnPackets(int32_t expectedDimensionId, game::LocalPlayerRemapData const& remapSpec) const;
+    [[nodiscard]] bool applyEntityMoveSampleOnGameThread(game::EntityMoveSampleData const& sample);
+    [[nodiscard]] bool resetEntityInterpolationOnGameThread(uint64_t runtimeId);
 
     [[nodiscard]] bool hasPersistentBlockHooks() const noexcept;
     [[nodiscard]] bool hasPersistentItemHooks() const noexcept;
@@ -716,6 +765,27 @@ private:
 
     std::mutex               mPendingSubChunkRequestsMutex;
     std::vector<std::string> mPendingSubChunkRequests;
+
+    mutable std::mutex                        mConfigPacketCacheMutex;
+    std::optional<game::SerializedPacketData> mLatestStartGamePacket;
+    std::optional<game::SerializedPacketData> mLatestItemRegistryPacket;
+    std::optional<game::SerializedPacketData> mLatestDimensionDataPacket;
+
+    mutable std::mutex                                                 mObservedChunksMutex;
+    std::unordered_map<int32_t, std::set<std::pair<int32_t, int32_t>>> mObservedChunks;
+
+    // Renderer samples before applying the replay camera override.
+    mutable std::mutex               mNativeCameraMutex;
+    std::optional<core::model::Vec3> mNativeCameraEye;
+    std::optional<float>             mNativeCameraFov;
+
+    struct PendingObserverSync {
+        game::CameraPose pose{};
+        uint64_t         sessionId{0};
+        int32_t          dimensionId{-1};
+    };
+    mutable std::mutex                 mObserverSyncMutex;
+    std::optional<PendingObserverSync> mPendingObserverSync;
 
     mutable std::mutex mPoseMutex;
     AndroidLivePose    mLivePose{};

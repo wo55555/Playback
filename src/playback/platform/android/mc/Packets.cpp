@@ -2,9 +2,11 @@
 
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
+#include "playback/platform/android/mc/WorldConfiguration.h"
 
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/packet/PacketLifecycle.h"
+#include "playback/platform/android/mc/TerrainReconstruction.h"
 #include "playback/ports/PlatformHost.h"
 
 #include <algorithm>
@@ -13,18 +15,53 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace playback::platform::android {
 
 using namespace detail;
+
+namespace {
+// Reads and dispatches can interleave across threads. Never hold this mutex across a native call.
+struct PacketReads {
+    std::mutex                                         mutex;
+    std::unordered_map<void const*, ReadPacketCapture> entries;
+    std::deque<void const*>                            fifo;
+
+    ReadPacketCapture take(void const* pkt) {
+        std::lock_guard lock(mutex);
+        auto            node = entries.extract(pkt);
+        if (node.empty()) return {};
+        std::erase(fifo, pkt);
+        return std::move(node.mapped());
+    }
+};
+auto& packetReads = *new PacketReads;
+} // namespace
+
+namespace detail {
+void storePacketRead(void const* pkt, ReadPacketCapture read) {
+    auto&           cache = packetReads;
+    std::lock_guard lock(cache.mutex);
+    if (cache.entries.erase(pkt)) std::erase(cache.fifo, pkt);
+    if (!read.valid && !read.decodedWithoutCapture) return;
+    if (cache.fifo.size() >= 64) {
+        cache.entries.erase(cache.fifo.front());
+        cache.fifo.pop_front();
+    }
+    cache.fifo.push_back(pkt);
+    cache.entries.emplace(pkt, std::move(read));
+}
+} // namespace detail
 
 void AndroidGameRuntime::setPacketRecordCallback(PacketRecordCallback cb) {
     std::lock_guard lock(mPacketRecordCallbackMutex);
@@ -77,6 +114,32 @@ std::vector<std::string> AndroidGameRuntime::takePendingSubChunkRequests() {
 
 bool AndroidGameRuntime::isPacketCaptureReady() const noexcept {
     return mHasPacketReplayHooks.load(std::memory_order_acquire) && mCreatePacketHooked.load(std::memory_order_acquire);
+}
+
+bool AndroidGameRuntime::hasRegistryBinding() const noexcept {
+    return !mStopping.load(std::memory_order_acquire) && mDetourAnchors.hasRegistryAnchors() && isPacketCaptureReady();
+}
+
+std::optional<game::SerializedPacketData> AndroidGameRuntime::latestStartGamePacket() const {
+    std::lock_guard lock(mConfigPacketCacheMutex);
+    return mLatestStartGamePacket;
+}
+
+std::optional<game::SerializedPacketData> AndroidGameRuntime::latestItemRegistryPacket() const {
+    std::lock_guard lock(mConfigPacketCacheMutex);
+    return mLatestItemRegistryPacket;
+}
+
+std::optional<game::SerializedPacketData> AndroidGameRuntime::latestDimensionDataPacket() const {
+    std::lock_guard lock(mConfigPacketCacheMutex);
+    return mLatestDimensionDataPacket;
+}
+
+bool AndroidGameRuntime::applyDimensionDataPacketOnGameThread(std::string_view payload) {
+    if (!isOnGameThread() || !hasDimensionProfileBinding() || !isPacketReplayReady()) return false;
+    std::vector<mc::DimensionProfile> profiles;
+    return mc::parseDimensionDataPacket(payload, profiles)
+        && injectPacketOnGameThread(core::protocol::PacketIds::DimensionDataPacket, payload);
 }
 
 bool AndroidGameRuntime::isPacketReplayReady() const noexcept {
@@ -509,6 +572,21 @@ uintptr_t AndroidGameRuntime::getOrCreateProxyPacketVtable(uintptr_t origVtable)
 
 void AndroidGameRuntime::clearCapturedNetworkState() {
     {
+        std::lock_guard lock(packetReads.mutex);
+        packetReads.entries.clear();
+        packetReads.fifo.clear();
+    }
+    {
+        std::lock_guard lock(mConfigPacketCacheMutex);
+        mLatestStartGamePacket.reset();
+        mLatestItemRegistryPacket.reset();
+        mLatestDimensionDataPacket.reset();
+    }
+    {
+        std::lock_guard lock(mObservedChunksMutex);
+        mObservedChunks.clear();
+    }
+    {
         std::lock_guard lock(mNetCaptureMutex);
         mHasServerNetId.store(false, std::memory_order_release);
         mClientNetworkHandler.store(nullptr, std::memory_order_release);
@@ -530,6 +608,8 @@ AndroidGameRuntime::RawSharedPtr AndroidGameRuntime::onCreatePacket(int packetId
         return sp;
     }
 
+    // A new allocation may reuse the address of an abandoned read.
+    packetReads.take(sp.ptr);
     int32_t const handlerOff = mDetourAnchors.packetHandlerOff;
     if (handlerOff < 0) {
         return sp;
@@ -546,6 +626,7 @@ AndroidGameRuntime::RawSharedPtr AndroidGameRuntime::onCreatePacket(int packetId
     void const* proxy = getOrCreateProxyDispatcher(origHandler);
     if (proxy != nullptr) {
         writeField<void const*>(sp.ptr, handlerOff, proxy);
+        // Install even before recording: the reader caches config and chunk packets for late starts.
         if (auto const proxyVt = getOrCreateProxyPacketVtable(readField<uintptr_t>(sp.ptr, 0))) {
             writeField(sp.ptr, 0, proxyVt);
         }
@@ -570,10 +651,7 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
             if (auto const* proxy = ProxyRegistry::fromSlots(vt)) writeField(pkt, 0, proxy->origVtable);
         }
     }
-    ReadPacketCapture read;
-    if ((gReadPacket.valid || gReadPacket.decodedWithoutCapture) && gReadPacket.packet == pkt) {
-        read = std::exchange(gReadPacket, ReadPacketCapture{});
-    }
+    auto read = packetReads.take(pkt);
 
     // Always restore the original handler first so downstream code observes the real singleton.
     if (pkt != nullptr && self->handlerOff >= 0) {
@@ -614,10 +692,41 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
     bool const recording  = mRecordingPacketsActive.load(std::memory_order_acquire);
 
     bool const observeIdentity = a.packets.hasStartGameWorldIdentity();
-    if (!isInjected && (isolating || recording || observeIdentity)) {
+    if (!isInjected) {
         int const rawPacketId = getPacketId(pkt, a);
         if (rawPacketId >= 0 && rawPacketId <= 0xFFFF) {
             auto const packetId = static_cast<uint16_t>(rawPacketId);
+
+            namespace ids     = core::protocol::PacketIds;
+            bool const config = packetId == ids::StartGame || packetId == ids::ItemRegistryPacket
+                             || packetId == ids::DimensionDataPacket;
+            if (config && read.bytes.empty() && isPacketCodecReady()) {
+                read.bytes = writeNativePacket(pkt);
+                if (!read.bytes.empty()) {
+                    read.valid                 = true;
+                    read.oversized             = false;
+                    read.decodedWithoutCapture = false;
+                }
+            }
+            if (read.valid && !read.oversized && !read.bytes.empty()) {
+                if (config) {
+                    game::SerializedPacketData data{packetId, read.bytes, getPacketSerializationMode(pkt, a)};
+                    std::lock_guard            lock(mConfigPacketCacheMutex);
+                    if (packetId == ids::StartGame) mLatestStartGamePacket = std::move(data);
+                    else if (packetId == ids::ItemRegistryPacket) mLatestItemRegistryPacket = std::move(data);
+                    else mLatestDimensionDataPacket = std::move(data);
+                } else if (packetId == ids::FullChunkData || packetId == ids::SubChunkPacket) {
+                    auto const decoded = mc::decodeTerrainPacket(packetId, read.bytes);
+                    if (decoded && decoded->summary.dimensionId >= 0) {
+                        std::lock_guard lock(mObservedChunksMutex);
+                        auto&           columns = mObservedChunks[decoded->summary.dimensionId];
+                        for (auto const& [dim, x, z] : decoded->columns) {
+                            if (columns.size() >= 4096) break;
+                            columns.emplace(x, z);
+                        }
+                    }
+                }
+            }
 
             // StartGame can arrive before recording or replay isolation is enabled.
             if (observeIdentity && packetId == core::protocol::PacketIds::StartGame) {
@@ -672,7 +781,7 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
                         }
                         if (read.oversized) {
                             warnOversizedPacket(packetId);
-                        } else {
+                        } else if (mRecordingPacketsActive.load(std::memory_order_acquire)) {
                             cb(ports::ObservedInboundPacket{
                                 packetId,
                                 std::move(read.bytes),

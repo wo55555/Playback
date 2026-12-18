@@ -65,7 +65,8 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
                          bool                   anchors,
                          Hooks                  hooks,
                          bool                   bound,
-                         std::string_view       prerequisite = {}) {
+                         std::string_view       prerequisite = {},
+                         std::string_view       anchorError  = {}) {
         auto& entry        = report.entries.emplace_back();
         entry.primitive    = primitive;
         entry.resolved     = input.anchorsResolved && anchors;
@@ -77,7 +78,8 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
         if (!error.empty()) {
             state.reason = error;
         } else if (!entry.resolved) {
-            state.reason = "Required anchor unresolved for " + entry.primitive;
+            if (!anchorError.empty()) state.reason = anchorError;
+            else state.reason = "Required anchor unresolved for " + entry.primitive;
         } else if (!entry.installed) {
             state.reason = "Required hook not installed for " + entry.primitive + " (" + hooks.name + ")";
         } else if (!entry.runtimeReady) {
@@ -119,15 +121,33 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
     add(snapshot.clientTick, "clientTick", p.hasClientTickAnchors, tick, p.clientTickBound);
     add(snapshot.worldLaunch, "launchReplayWorld", p.hasWorldLaunchAnchors, launch, p.worldLaunchBound, session);
     add(snapshot.dimensionChange, "changeDimension", p.hasDimensionChangeAnchors, dimension, p.dimensionChangeBound);
-    add(snapshot.chunkInjection, "injectSubChunk", p.hasSubChunkDirectAnchors, update, p.chunkInjectionBound);
+    add(snapshot.chunkInjection,
+        "injectSubChunk",
+        p.hasSubChunkDirectAnchors,
+        update,
+        p.chunkInjectionBound,
+        p.chunkInjectionPrereqError);
     add(snapshot.persistentChunks,
         "writePersistentChunk",
         p.hasPersistentChunkAnchors,
         update,
         p.persistentChunksBound,
         codec);
-    add(snapshot.worldSnapshot, "captureLiveWorldSnapshot", p.hasWorldSnapshotAnchors, update, p.worldSnapshotBound);
-    add(snapshot.observerPose, "setCameraOverride", p.hasCoreCameraAnchors, camera, p.observerPoseBound);
+    std::string_view snapshotError = p.worldSnapshotPrereqError;
+    if (snapshotError.empty() && !p.packetCodecReady) snapshotError = "packetCodec unavailable";
+    add(snapshot.worldSnapshot,
+        "captureLiveWorldSnapshot",
+        p.hasWorldSnapshotAnchors,
+        update,
+        p.worldSnapshotBound,
+        snapshotError,
+        p.worldSnapshotPrereqError);
+    add(snapshot.observerPose,
+        "setCameraOverride",
+        p.hasCoreCameraAnchors,
+        camera,
+        p.observerPoseBound,
+        p.observerPosePrereqError);
     add(snapshot.cameraRoll, "cameraRoll", p.hasCameraRollAnchors, camera, p.cameraRollBound);
     add(snapshot.hideParticles, "hideParticles", p.hasHideParticlesAnchors, entities, p.hideParticlesBound);
     add(snapshot.solidSky, "solidSky", p.hasSolidSkyAnchors, sky, p.solidSkyBound);
@@ -137,7 +157,8 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
         "resetEntityInterpolation",
         p.hasEntityInterpolationAnchors,
         update,
-        p.entityInterpolationBound);
+        p.entityInterpolationBound,
+        p.entityInterpolationPrereqError);
     add(snapshot.observerSkinHud,
         "setObserverSkinAndHud",
         p.hasObserverSkinHudAnchors,

@@ -232,6 +232,14 @@ namespace {
     X(sceneStackGetScheduledPopCountVa)                                                                                \
     X(levelFetchEntityVa)                                                                                              \
     X(levelGetRuntimeEntityVa)                                                                                         \
+    X(levelGetRuntimeEntityImplVa)                                                                                     \
+    X(levelGetRuntimeActorListVa)                                                                                      \
+    X(levelForEachPlayerVa)                                                                                            \
+    X(levelForEachPlayerConstVa)                                                                                       \
+    X(levelGetActiveUsersVa)                                                                                           \
+    X(actorIsAliveVa)                                                                                                  \
+    X(actorTryCreateAddActorPacketVa)                                                                                  \
+    X(movementInterpolatorStopVa)                                                                                      \
     X(blockSourceSetBlockVa)                                                                                           \
     X(blockSourceSetExtraBlockVa)                                                                                      \
     X(compoundTagDeletingDtorVa)                                                                                       \
@@ -438,6 +446,16 @@ namespace {
     X(sceneStackGetScheduledPopCountSlot)                                                                              \
     X(levelFetchEntitySlot)                                                                                            \
     X(levelGetRuntimeEntitySlot)                                                                                       \
+    X(levelGetRuntimeActorListSlot)                                                                                    \
+    X(levelRuntimeActorMgrOff)                                                                                         \
+    X(levelRuntimeActorListOff)                                                                                        \
+    X(levelForEachPlayerSlot)                                                                                          \
+    X(levelForEachPlayerConstSlot)                                                                                     \
+    X(levelGetActiveUsersSlot)                                                                                         \
+    X(levelGameplayUserMgrOff)                                                                                         \
+    X(actorIsAliveSlot)                                                                                                \
+    X(actorRemovedOff)                                                                                                 \
+    X(actorTryCreateAddActorPacketSlot)                                                                                \
     X(blockSourceSetBlockSlot)                                                                                         \
     X(blockSourceSetExtraBlockSlot)                                                                                    \
     X(actorSetArmorSlot)                                                                                               \
@@ -565,6 +583,73 @@ namespace {
     X(bgfxGlMsaaBackBufferFboOff)                                                                                      \
     X(bgfxRenderFrameHeightOff)
 
+// Share the optional world fields across anchor counts, JSON sections and the text summary.
+#define PLAYBACK_WORLD_VAS(X)                                                                                          \
+    X(networkChunkSourceGetExistingChunkVa)                                                                            \
+    X(networkChunkSourceGetStorageVa)                                                                                  \
+    X(clientLevelQueueSubChunkPacketVa)                                                                                \
+    X(clientLevelOnSubChunkLoadedVa)                                                                                   \
+    X(levelOnSubChunkLoadedVa)                                                                                         \
+    X(levelChunkRecomputeHeightMapVa)                                                                                  \
+    X(levelRendererGetRenderChunkCoordinatorVa)                                                                        \
+    X(renderChunkCoordinatorOnAreaChangedVa)                                                                           \
+    X(renderChunkCoordinatorSetDirtyVa)                                                                                \
+    X(levelGetBlockDefinitionsVa)                                                                                      \
+    X(digestServerBlockPropertiesVa)                                                                                   \
+    X(itemRegistryPacketWriteVa)                                                                                       \
+    X(itemRegistryPacketBuildVa)                                                                                       \
+    X(cnhHandleItemRegistryPacketVa)                                                                                   \
+    X(itemRegistryApplyVa)                                                                                             \
+    X(dimensionDataPacketWriteVa)                                                                                      \
+    X(cnhHandleDimensionDataPacketVa)                                                                                  \
+    X(dimensionDefGroupLookupVa)                                                                                       \
+    X(dimensionDefGroupInsertVa)                                                                                       \
+    X(dimensionManagerRegisterVa)                                                                                      \
+    X(subChunkSerializeVa)                                                                                             \
+    X(vtableVarIntDataOutput)                                                                                          \
+    X(subChunkDeserializeVa)                                                                                           \
+    X(subChunkIsPlaceHolderVa)                                                                                         \
+    X(subChunkIsUniformVa)                                                                                             \
+    X(levelChunkSerializeBiomesVa)                                                                                     \
+    X(levelChunkSerializeBorderBlocksVa)                                                                               \
+    X(levelChunkSerializeBlockEntitiesVa)                                                                              \
+    X(levelChunkSerializeSubChunkBlockEntitiesVa)                                                                      \
+    X(levelChunkPopulateHeightMapVa)
+
+#define PLAYBACK_WORLD_SLOTS(X)                                                                                        \
+    X(networkChunkSourceGetExistingChunkSlot)                                                                          \
+    X(networkChunkSourceGetStorageSlot)                                                                                \
+    X(clientLevelOnSubChunkLoadedSlot)                                                                                 \
+    X(renderChunkCoordinatorOnAreaChangedSlot)                                                                         \
+    X(cnhHandleItemRegistryPacketSlot)                                                                                 \
+    X(cnhHandleDimensionDataPacketSlot)
+
+#define PLAYBACK_WORLD_OFFSETS(X)                                                                                      \
+    X(dimensionChunkSourceOff)                                                                                         \
+    X(networkChunkSourceStorageOff)                                                                                    \
+    X(clientLevelSubChunkManagerOff)                                                                                   \
+    X(levelChunkLoadStateOff)                                                                                          \
+    X(levelChunkSubChunksOff)                                                                                          \
+    X(levelChunkBlockEntitiesOff)                                                                                      \
+    X(levelRendererCoordinatorMapOff)                                                                                  \
+    X(levelRendererCameraRendererOff)                                                                                  \
+    X(renderChunkCoordinatorDimTypeOff)                                                                                \
+    X(levelBlockDefinitionsOff)                                                                                        \
+    X(startGamePayloadOff)                                                                                             \
+    X(startGameBlockPropertiesOff)                                                                                     \
+    X(dimensionHeightRangeOff)                                                                                         \
+    X(subChunkBlocksOff)                                                                                               \
+    X(subChunkStateOff)                                                                                                \
+    X(subChunkAbsoluteIndexOff)
+
+#define PLAYBACK_WORLD_READINESS(X)                                                                                    \
+    X(hasChunkSourceAnchors)                                                                                           \
+    X(hasChunkDirtyAnchors)                                                                                            \
+    X(hasSubChunkRequestAnchors)                                                                                       \
+    X(hasRegistryAnchors)                                                                                              \
+    X(hasDimensionProfileAnchors)                                                                                      \
+    X(hasChunkSerializationAnchors)
+
 struct AnchorRow {
     std::string_view name;
     bool (*resolved)(AndroidGameAnchors const&) noexcept;
@@ -574,10 +659,11 @@ struct AnchorRow {
 #define PLAYBACK_SIG_ROW(field) {#field, [](AndroidGameAnchors const& a) noexcept { return a.field != -1; }},
 
 constexpr AnchorRow kAnchorRows[] = {
-    PLAYBACK_ANCHOR_PTR_FIELDS(PLAYBACK_PTR_ROW) PLAYBACK_ANCHOR_INT_FIELDS(PLAYBACK_SIG_ROW){
-                                                                                              "containerIsStillValidVas",
-                                                                                              [](AndroidGameAnchors const& a) noexcept { return !a.containerIsStillValidVas.empty(); }
-    },
+    PLAYBACK_WORLD_VAS(PLAYBACK_PTR_ROW) PLAYBACK_WORLD_SLOTS(PLAYBACK_SIG_ROW) PLAYBACK_WORLD_OFFSETS(PLAYBACK_SIG_ROW)
+        PLAYBACK_ANCHOR_PTR_FIELDS(PLAYBACK_PTR_ROW) PLAYBACK_ANCHOR_INT_FIELDS(PLAYBACK_SIG_ROW){
+                                                                                                  "containerIsStillValidVas",
+                                                                                                  [](AndroidGameAnchors const& a) noexcept { return !a.containerIsStillValidVas.empty(); }
+        },
 };
 
 #undef PLAYBACK_PTR_ROW
@@ -681,6 +767,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"hasBlockRaycastHooks\": " << (hasBlockRaycastHooks() ? "true" : "false") << ",\n";
     os << "  \"hasPersistentBlockHooks\": " << (hasPersistentBlockHooks() ? "true" : "false") << ",\n";
     os << "  \"hasPersistentItemHooks\": " << (hasPersistentItemHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasActorEnumerationAnchors\": " << (hasActorEnumerationAnchors() ? "true" : "false") << ",\n";
+#define PLAYBACK_JSON_READY(method) os << "  \"" #method "\": " << (method() ? "true" : "false") << ",\n";
+    PLAYBACK_WORLD_READINESS(PLAYBACK_JSON_READY)
+#undef PLAYBACK_JSON_READY
     os << "  \"hasItemRegistryScopeAnchors\": " << (hasItemRegistryScopeAnchors() ? "true" : "false") << ",\n";
     os << "  \"hasExportFrameHooks\": " << (hasExportFrameHooks() ? "true" : "false") << ",\n";
     os << "  \"hasSolidSkyHooks\": " << (hasSolidSkyHooks() ? "true" : "false") << ",\n";
@@ -743,6 +833,13 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"ResourcePackRepository\": " << formatRvaHex(vtableResourcePackRepository, loadBias) << "\n";
     os << "  },\n";
     os << "  \"slots\": {\n";
+    auto emitSlot = [&](std::string_view name, int32_t slot) {
+        name.remove_suffix(std::string_view("Slot").size());
+        os << "    \"" << name << "\": " << slot << ",\n";
+    };
+#define PLAYBACK_JSON_SLOT(field) emitSlot(#field, field);
+    PLAYBACK_WORLD_SLOTS(PLAYBACK_JSON_SLOT)
+#undef PLAYBACK_JSON_SLOT
     os << "    \"ciUpdate\": " << ciUpdateSlot << ",\n";
     os << "    \"ciGetLocalPlayer\": " << ciGetLocalPlayerSlot << ",\n";
     os << "    \"ciGetMinecraftGame\": " << ciGetMinecraftGameSlot << ",\n";
@@ -775,6 +872,12 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"sceneStackGetScheduledPopCount\": " << sceneStackGetScheduledPopCountSlot << ",\n";
     os << "    \"levelFetchEntity\": " << levelFetchEntitySlot << ",\n";
     os << "    \"levelGetRuntimeEntity\": " << levelGetRuntimeEntitySlot << ",\n";
+    os << "    \"levelGetRuntimeActorList\": " << levelGetRuntimeActorListSlot << ",\n";
+    os << "    \"levelForEachPlayer\": " << levelForEachPlayerSlot << ",\n";
+    os << "    \"levelForEachPlayerConst\": " << levelForEachPlayerConstSlot << ",\n";
+    os << "    \"levelGetActiveUsers\": " << levelGetActiveUsersSlot << ",\n";
+    os << "    \"actorIsAlive\": " << actorIsAliveSlot << ",\n";
+    os << "    \"actorTryCreateAddActorPacket\": " << actorTryCreateAddActorPacketSlot << ",\n";
     os << "    \"blockSourceSetBlock\": " << blockSourceSetBlockSlot << ",\n";
     os << "    \"blockSourceSetExtraBlock\": " << blockSourceSetExtraBlockSlot << ",\n";
     os << "    \"actorSetArmor\": " << actorSetArmorSlot << ",\n";
@@ -883,6 +986,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"weatherRainTargetOff\": " << formatSignedHex(weatherRainTargetOff) << ",\n";
     os << "    \"weatherLightningTargetOff\": " << formatSignedHex(weatherLightningTargetOff) << ",\n";
     os << "    \"actorRotationOff\": " << formatSignedHex(actorRotationOff) << ",\n";
+    os << "    \"levelRuntimeActorMgrOff\": " << formatSignedHex(levelRuntimeActorMgrOff) << ",\n";
+    os << "    \"levelRuntimeActorListOff\": " << formatSignedHex(levelRuntimeActorListOff) << ",\n";
+    os << "    \"levelGameplayUserMgrOff\": " << formatSignedHex(levelGameplayUserMgrOff) << ",\n";
+    os << "    \"actorRemovedOff\": " << formatSignedHex(actorRemovedOff) << ",\n";
     os << "    \"lrLevelRendererPlayerOff\": " << formatSignedHex(lrLevelRendererPlayerOff) << ",\n";
     os << "    \"lrcCameraPosOff\": " << formatSignedHex(lrcCameraPosOff) << ",\n";
     os << "    \"lrcCameraTargetPosOff\": " << formatSignedHex(lrcCameraTargetPosOff) << ",\n";
@@ -906,6 +1013,9 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"actorSpatialNetworkDataOff\": " << formatSignedHex(actorSpatialNetworkDataOff) << ",\n";
     os << "    \"actorCategoriesOff\": " << formatSignedHex(actorCategoriesOff) << ",\n";
     os << "    \"subChunkStride\": " << formatSignedHex(subChunkStride) << ",\n";
+#define PLAYBACK_JSON_OFFSET(field) os << "    \"" #field "\": " << formatSignedHex(field) << ",\n";
+    PLAYBACK_WORLD_OFFSETS(PLAYBACK_JSON_OFFSET)
+#undef PLAYBACK_JSON_OFFSET
     os << "    \"dimensionWaitComponentStride\": " << formatSignedHex(dimensionWaitComponentStride) << ",\n";
     os << "    \"userEntityIdComponentStride\": " << formatSignedHex(userEntityIdComponentStride) << ",\n";
     os << "    \"userEntityIdUuidOff\": " << formatSignedHex(userEntityIdUuidOff) << ",\n";
@@ -927,6 +1037,14 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"levelFetchEntity\": " << formatRvaHex(levelFetchEntityVa, loadBias) << ",\n";
     os << "    \"levelSetSimPaused\": " << formatRvaHex(levelSetSimPausedVa, loadBias) << ",\n";
     os << "    \"levelGetRuntimeEntity\": " << formatRvaHex(levelGetRuntimeEntityVa, loadBias) << ",\n";
+    os << "    \"levelGetRuntimeEntityImpl\": " << formatRvaHex(levelGetRuntimeEntityImplVa, loadBias) << ",\n";
+    os << "    \"levelGetRuntimeActorList\": " << formatRvaHex(levelGetRuntimeActorListVa, loadBias) << ",\n";
+    os << "    \"levelForEachPlayer\": " << formatRvaHex(levelForEachPlayerVa, loadBias) << ",\n";
+    os << "    \"levelForEachPlayerConst\": " << formatRvaHex(levelForEachPlayerConstVa, loadBias) << ",\n";
+    os << "    \"levelGetActiveUsers\": " << formatRvaHex(levelGetActiveUsersVa, loadBias) << ",\n";
+    os << "    \"actorIsAlive\": " << formatRvaHex(actorIsAliveVa, loadBias) << ",\n";
+    os << "    \"actorTryCreateAddActorPacket\": " << formatRvaHex(actorTryCreateAddActorPacketVa, loadBias) << ",\n";
+    os << "    \"movementInterpolatorStop\": " << formatRvaHex(movementInterpolatorStopVa, loadBias) << ",\n";
     os << "    \"blockSourceSetBlock\": " << formatRvaHex(blockSourceSetBlockVa, loadBias) << ",\n";
     os << "    \"blockSourceSetExtraBlock\": " << formatRvaHex(blockSourceSetExtraBlockVa, loadBias) << ",\n";
     os << "    \"compoundTagDeletingDtor\": " << formatRvaHex(compoundTagDeletingDtorVa, loadBias) << ",\n";
@@ -1029,6 +1147,13 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"levelChunkDeserializeBorderBlocks\": " << formatRvaHex(levelChunkDeserializeBorderBlocksVa, loadBias)
        << ",\n";
     os << "    \"levelChunkGetSubChunk\": " << formatRvaHex(levelChunkGetSubChunkVa, loadBias) << ",\n";
+    auto emitRva = [&](std::string_view name, uintptr_t va) {
+        name.remove_suffix(std::string_view("Va").size());
+        os << "    \"" << name << "\": " << formatRvaHex(va, loadBias) << ",\n";
+    };
+#define PLAYBACK_JSON_RVA(field) emitRva(#field, field);
+    PLAYBACK_WORLD_VAS(PLAYBACK_JSON_RVA)
+#undef PLAYBACK_JSON_RVA
     os << "    \"mgGetResourcePackRepo\": " << formatRvaHex(mgGetResourcePackRepoVa, loadBias) << ",\n";
     os << "    \"ciGetResourcePackRepo\": " << formatRvaHex(ciGetResourcePackRepoVa, loadBias) << ",\n";
     os << "    \"rprRefreshPacks\": " << formatRvaHex(rprRefreshPacksVa, loadBias) << ",\n";
@@ -1065,7 +1190,7 @@ std::string AndroidGameAnchors::summaryString() const {
     std::snprintf(
         buf,
         sizeof(buf),
-        "mcpe=%s line=%s build=%s ms=%.1f coreCam=%d pkt=%d world=%d errs=%zu "
+        "mcpe=%s line=%s build=%s ms=%.1f coreCam=%d pkt=%d world=%d actorEnumeration=%d errs=%zu "
         "[CI=%d Lv=%d LP=%d Opt=%s] [tick=%d glr=%d lrcPos=0x%x simTimer=0x%x(inl=%d) nec(mp=%d,lcp=%d)] "
         "[mscOff=0x%x igssOff=0x%x mg(llc=%d,si=%d,iis=%d) llc(del=%d,has=%d,bp=%d) pkt(w=%d,r=%d/%d,h=0x%x)] "
         "hasLevelSimPauseHooks=%d levelSetSimPausedSlot=%d levelSetSimPausedVa=0x%llx "
@@ -1081,6 +1206,7 @@ std::string AndroidGameAnchors::summaryString() const {
         hasCoreCameraHooks() ? 1 : 0,
         hasPacketHooks() ? 1 : 0,
         hasWorldLaunchHooks() ? 1 : 0,
+        hasActorEnumerationAnchors() ? 1 : 0,
         errors.size(),
         ciSlotCount,
         levelSlotCount,
@@ -1122,7 +1248,24 @@ std::string AndroidGameAnchors::summaryString() const {
         packets.levelSettingsDisablePlayerInteractionsOff,
         packets.levelSettingsDefaultSpawnOff
     );
-    return std::string(buf);
+    std::ostringstream os;
+    os << buf;
+#define PLAYBACK_TEXT_READY(method) os << " " #method "=" << (method() ? 1 : 0);
+#define PLAYBACK_TEXT_INT(field)    os << " " #field "=" << field;
+#define PLAYBACK_TEXT_VA(field)     os << " " #field "=0x" << std::hex << field << std::dec;
+    PLAYBACK_WORLD_READINESS(PLAYBACK_TEXT_READY)
+    PLAYBACK_WORLD_SLOTS(PLAYBACK_TEXT_INT)
+    PLAYBACK_WORLD_OFFSETS(PLAYBACK_TEXT_INT)
+    PLAYBACK_WORLD_VAS(PLAYBACK_TEXT_VA)
+#undef PLAYBACK_TEXT_READY
+#undef PLAYBACK_TEXT_INT
+#undef PLAYBACK_TEXT_VA
+    return os.str();
 }
+
+#undef PLAYBACK_WORLD_READINESS
+#undef PLAYBACK_WORLD_SLOTS
+#undef PLAYBACK_WORLD_OFFSETS
+#undef PLAYBACK_WORLD_VAS
 
 } // namespace playback::platform::android

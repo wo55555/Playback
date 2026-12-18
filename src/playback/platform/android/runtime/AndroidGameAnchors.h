@@ -239,6 +239,18 @@ struct AndroidGameAnchors {
     uintptr_t blockSourceSetExtraBlockVa   = 0;
     int       levelGetRuntimeEntitySlot    = -1;
     uintptr_t levelGetRuntimeEntityVa      = 0;
+    uintptr_t levelGetRuntimeEntityImplVa  = 0;
+    int       levelGetRuntimeActorListSlot = -1;
+    uintptr_t levelGetRuntimeActorListVa   = 0;
+    int32_t   levelRuntimeActorMgrOff      = -1;
+    int32_t   levelRuntimeActorListOff     = -1;
+    int       levelForEachPlayerSlot       = -1;
+    uintptr_t levelForEachPlayerVa         = 0;
+    int       levelForEachPlayerConstSlot  = -1;
+    uintptr_t levelForEachPlayerConstVa    = 0;
+    int       levelGetActiveUsersSlot      = -1;
+    uintptr_t levelGetActiveUsersVa        = 0;
+    int32_t   levelGameplayUserMgrOff      = -1;
     uintptr_t itemStackBaseLoadVa          = 0;
     uintptr_t itemStackFromTagVa           = 0;
     uintptr_t itemStackDtorVa              = 0; // D1: caller owns the sret storage.
@@ -250,6 +262,12 @@ struct AndroidGameAnchors {
     uintptr_t actorSetOffhandSlotVa        = 0;
 
     // Camera & actor anchors
+    int       actorIsAliveSlot                 = -1;
+    uintptr_t actorIsAliveVa                   = 0;
+    int32_t   actorRemovedOff                  = -1;
+    int       actorTryCreateAddActorPacketSlot = -1;
+    uintptr_t actorTryCreateAddActorPacketVa   = 0;
+    uintptr_t movementInterpolatorStopVa       = 0;
     int       actorGetPositionSlot             = -1;
     uintptr_t actorGetPositionVa               = 0;
     int32_t   actorStateVectorOff              = -1;
@@ -529,6 +547,64 @@ struct AndroidGameAnchors {
     uintptr_t levelChunkGetSubChunkVa             = 0;
     int32_t   subChunkStride                      = -1;
 
+    // ChunkSource, subchunk requests and render invalidation (optional)
+    int32_t   dimensionChunkSourceOff                  = -1;
+    int32_t   networkChunkSourceGetExistingChunkSlot   = -1;
+    uintptr_t networkChunkSourceGetExistingChunkVa     = 0;
+    int32_t   networkChunkSourceGetStorageSlot         = -1;
+    uintptr_t networkChunkSourceGetStorageVa           = 0;
+    int32_t   networkChunkSourceStorageOff             = -1;
+    int32_t   clientLevelSubChunkManagerOff            = -1;
+    uintptr_t clientLevelQueueSubChunkPacketVa         = 0;
+    int32_t   clientLevelOnSubChunkLoadedSlot          = -1;
+    uintptr_t clientLevelOnSubChunkLoadedVa            = 0;
+    uintptr_t levelOnSubChunkLoadedVa                  = 0;
+    int32_t   levelChunkLoadStateOff                   = -1;
+    int32_t   levelChunkSubChunksOff                   = -1;
+    int32_t   levelChunkBlockEntitiesOff               = -1;
+    uintptr_t levelChunkRecomputeHeightMapVa           = 0;
+    int32_t   levelRendererCoordinatorMapOff           = -1;
+    int32_t   levelRendererCameraRendererOff           = -1;
+    uintptr_t levelRendererGetRenderChunkCoordinatorVa = 0;
+    int32_t   renderChunkCoordinatorOnAreaChangedSlot  = -1;
+    uintptr_t renderChunkCoordinatorOnAreaChangedVa    = 0;
+    uintptr_t renderChunkCoordinatorSetDirtyVa         = 0;
+    int32_t   renderChunkCoordinatorDimTypeOff         = -1;
+
+    // StartGame, block and item registries and custom dimensions (optional)
+    int32_t   levelBlockDefinitionsOff         = -1;
+    uintptr_t levelGetBlockDefinitionsVa       = 0;
+    int32_t   startGamePayloadOff              = -1;
+    int32_t   startGameBlockPropertiesOff      = -1;
+    uintptr_t digestServerBlockPropertiesVa    = 0;
+    uintptr_t itemRegistryPacketWriteVa        = 0;
+    uintptr_t itemRegistryPacketBuildVa        = 0;
+    int32_t   cnhHandleItemRegistryPacketSlot  = -1;
+    uintptr_t cnhHandleItemRegistryPacketVa    = 0;
+    uintptr_t itemRegistryApplyVa              = 0;
+    uintptr_t dimensionDataPacketWriteVa       = 0;
+    int32_t   cnhHandleDimensionDataPacketSlot = -1;
+    uintptr_t cnhHandleDimensionDataPacketVa   = 0;
+    int32_t   dimensionHeightRangeOff          = -1;
+    uintptr_t dimensionDefGroupLookupVa        = 0;
+    uintptr_t dimensionDefGroupInsertVa        = 0;
+    uintptr_t dimensionManagerRegisterVa       = 0;
+
+    // Live SubChunk and LevelChunk serialization (optional)
+    uintptr_t subChunkSerializeVa                        = 0;
+    uintptr_t vtableVarIntDataOutput                     = 0;
+    uintptr_t subChunkDeserializeVa                      = 0;
+    uintptr_t subChunkIsPlaceHolderVa                    = 0;
+    uintptr_t subChunkIsUniformVa                        = 0;
+    int32_t   subChunkBlocksOff                          = -1;
+    int32_t   subChunkStateOff                           = -1;
+    int32_t   subChunkAbsoluteIndexOff                   = -1;
+    uintptr_t levelChunkSerializeBiomesVa                = 0;
+    uintptr_t levelChunkSerializeBorderBlocksVa          = 0;
+    uintptr_t levelChunkSerializeBlockEntitiesVa         = 0;
+    uintptr_t levelChunkSerializeSubChunkBlockEntitiesVa = 0;
+    uintptr_t levelChunkPopulateHeightMapVa              = 0;
+
     // ResourcePackRepository anchors (A5.6, optional)
     int       mgGetResourcePackRepoSlot         = -1;
     uintptr_t mgGetResourcePackRepoVa           = 0;
@@ -597,12 +673,60 @@ struct AndroidGameAnchors {
         std::array<float, 3> fromPos,
         std::array<float, 3> toPos
     ) const;
-    [[nodiscard]] bool        hasDimensionTransitionScreenHooks() const noexcept;
-    [[nodiscard]] bool        hasSeekFreezeHooks() const noexcept;
-    [[nodiscard]] bool        hasScreenPreviewHooks() const noexcept;
-    [[nodiscard]] bool        hasBlockRaycastHooks() const noexcept;
-    [[nodiscard]] bool        hasPersistentBlockHooks() const noexcept;
-    [[nodiscard]] bool        hasPersistentItemHooks() const noexcept;
+    [[nodiscard]] bool hasDimensionTransitionScreenHooks() const noexcept;
+    [[nodiscard]] bool hasSeekFreezeHooks() const noexcept;
+    [[nodiscard]] bool hasScreenPreviewHooks() const noexcept;
+    [[nodiscard]] bool hasBlockRaycastHooks() const noexcept;
+    [[nodiscard]] bool hasPersistentBlockHooks() const noexcept;
+    [[nodiscard]] bool hasPersistentItemHooks() const noexcept;
+    [[nodiscard]] bool hasActorEnumerationAnchors() const noexcept {
+        return levelGetRuntimeActorListVa != 0 && levelRuntimeActorMgrOff >= 0 && levelRuntimeActorListOff >= 0
+            && actorIsAliveSlot >= 0 && actorRemovedOff >= 0 && actorTryCreateAddActorPacketSlot >= 0;
+    }
+    [[nodiscard]] bool hasChunkSourceAnchors() const noexcept {
+        return dimensionChunkSourceOff >= 0 && networkChunkSourceGetExistingChunkVa != 0
+            && networkChunkSourceStorageOff >= 0;
+    }
+    [[nodiscard]] bool hasChunkDirtyAnchors() const noexcept {
+        return levelChunkRecomputeHeightMapVa != 0 && levelRendererGetRenderChunkCoordinatorVa != 0
+            && renderChunkCoordinatorSetDirtyVa != 0;
+    }
+    [[nodiscard]] bool hasSubChunkRequestAnchors() const noexcept {
+        return clientLevelSubChunkManagerOff >= 0 && clientLevelQueueSubChunkPacketVa != 0
+            && clientLevelOnSubChunkLoadedVa != 0;
+    }
+    [[nodiscard]] bool hasRegistryAnchors() const noexcept {
+        return startGameBlockPropertiesOff >= 0 && digestServerBlockPropertiesVa != 0
+            && cnhHandleItemRegistryPacketVa != 0 && itemRegistryApplyVa != 0;
+    }
+    [[nodiscard]] bool hasDimensionProfileAnchors() const noexcept {
+        return dimensionHeightRangeOff >= 0 && cnhHandleDimensionDataPacketVa != 0 && dimensionDefGroupLookupVa != 0;
+    }
+    [[nodiscard]] const char* chunkSerializationError() const noexcept {
+        if (!subChunkSerializeVa) return "subChunkSerialize unresolved";
+        if (!subChunkIsPlaceHolderVa) return "subChunkIsPlaceHolder unresolved";
+        if (!levelChunkGetSubChunkVa) return "levelChunkGetSubChunk unresolved";
+        if (!levelChunkSerializeBiomesVa) return "levelChunkSerializeBiomes unresolved";
+        if (!levelChunkSerializeBorderBlocksVa) return "levelChunkSerializeBorderBlocks unresolved";
+        if (!levelChunkSerializeBlockEntitiesVa) return "levelChunkSerializeBlockEntities unresolved";
+        if (!levelChunkPopulateHeightMapVa) return "levelChunkPopulateHeightMap unresolved";
+        if (!vtableVarIntDataOutput) return "VarIntDataOutput vtable unresolved";
+        return nullptr;
+    }
+    [[nodiscard]] bool        hasChunkSerializationAnchors() const noexcept { return !chunkSerializationError(); }
+    [[nodiscard]] const char* worldSnapshotAnchorError() const noexcept {
+        if (auto error = chunkSerializationError()) return error;
+        if (!ciGetLocalPlayerVa) return "ciGetLocalPlayer unresolved";
+        if (!ciGetLevelVa) return "ciGetLevel unresolved";
+        if (!clientLevelGetDimensionVa) return "clientLevelGetDimension unresolved";
+        if (!levelChunkSerializeSubChunkBlockEntitiesVa && levelChunkBlockEntitiesOff < 0)
+            return "levelChunkSerializeSubChunkBlockEntities and levelChunkBlockEntitiesOff unresolved";
+        if (!hasChunkSourceAnchors()) return "Chunk source anchors unresolved";
+        if (!hasRegistryAnchors()) return "Registry capture anchors unresolved";
+        if (!hasDimensionProfileAnchors()) return "Dimension profile anchors unresolved";
+        if (!hasActorEnumerationAnchors()) return "Actor enumeration anchors unresolved";
+        return nullptr;
+    }
     [[nodiscard]] bool        hasItemRegistryScopeAnchors() const noexcept;
     [[nodiscard]] bool        hasExportFrameHooks() const noexcept;
     [[nodiscard]] bool        hasSolidSkyHooks() const noexcept;

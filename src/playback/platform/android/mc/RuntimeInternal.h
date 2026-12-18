@@ -180,6 +180,70 @@ struct Vec3Data {
     float z{0.0f};
 };
 
+struct ChunkPosData {
+    int32_t x{0};
+    int32_t z{0};
+};
+static_assert(sizeof(ChunkPosData) == 8);
+
+struct BlockPosData {
+    int32_t x{0};
+    int32_t y{0};
+    int32_t z{0};
+};
+static_assert(sizeof(BlockPosData) == 12);
+
+// Non-trivial destructors select AAPCS64 x8 sret. Callers release the game-owned storage separately.
+struct RawUniquePtr {
+    void* ptr{nullptr};
+    RawUniquePtr() noexcept = default;
+    ~RawUniquePtr() noexcept {}
+};
+static_assert(sizeof(RawUniquePtr) == 8 && !std::is_trivially_destructible_v<RawUniquePtr>);
+
+struct RawActorVector {
+    void** begin{nullptr};
+    void** end{nullptr};
+    void** cap{nullptr};
+    RawActorVector() noexcept = default;
+    ~RawActorVector() noexcept {}
+};
+static_assert(sizeof(RawActorVector) == 24 && !std::is_trivially_destructible_v<RawActorVector>);
+
+struct McVarIntDataOutput {
+    void const* vptr{nullptr};
+    void*       stream{nullptr};
+};
+static_assert(sizeof(McVarIntDataOutput) == 16);
+
+// Type at +40, height maps at +41..296 and +299..554, flags at +297 and +555.
+struct alignas(16) SubChunkHeightMapBuffer {
+    uint8_t bytes[576]{};
+};
+static_assert(sizeof(SubChunkHeightMapBuffer) == 576);
+
+using GetExistingChunkFn = AndroidGameRuntime::RawSharedPtr (*)(void* chunkSource, ChunkPosData const* pos);
+using OnSubChunkLoadedFn =
+    void (*)(void* clientLevel, void* chunkSource, void* levelChunk, int16_t subChunkOffset, bool isInitialLoad);
+using LevelChunkRecomputeHeightMapFn = void (*)(void* levelChunk, bool isClient);
+using GetRenderChunkCoordinatorFn    = AndroidGameRuntime::RawSharedPtr (*)(void* levelRenderer, int32_t dimId);
+using RenderChunkSetDirtyFn =
+    void (*)(void* coordinator, BlockPosData const* minPos, BlockPosData const* maxPos, bool flag3, bool flag4);
+using SubChunkSerializeFn                = void (*)(void const* subChunk, void* dataOutput, bool network);
+using SubChunkBoolFn                     = bool (*)(void const* subChunk);
+using LevelChunkSerializeBiomesFn        = void (*)(void const* levelChunk, void* dataOutput);
+using LevelChunkSerializeBorderBlocksFn  = bool (*)(void const* levelChunk, void* dataOutput);
+using LevelChunkSerializeBlockEntitiesFn = void (*)(void const* levelChunk, void* dataOutput, void const* saveCtx);
+using LevelChunkSerializeSubChunkBlockEntitiesFn =
+    void (*)(void const* levelChunk, void* dataOutput, BlockPosData const* subChunkPos, void const* saveCtx);
+using LevelChunkPopulateHeightMapFn  = void (*)(void* levelChunk, int16_t subChunkIndex, void* outBuf);
+using LevelGetRuntimeActorListFn     = RawActorVector (*)(void* level);
+using ActorTryCreateAddActorPacketFn = RawUniquePtr (*)(void* actor);
+using ActorBoolFn                    = bool (*)(void const* actor);
+using MovementInterpolatorStopFn     = void (*)(void* interpolator);
+using ActorSetPosFn                  = void (*)(void* actor, Vec3Data const* pos);
+using ActorSetRotFn                  = void (*)(void* actor, Vec2Data const* rot);
+
 struct StateVectorData {
     Vec3Data pos{};
     Vec3Data posPrev{};
@@ -270,7 +334,6 @@ struct ReadPacketCapture {
     bool        decodedWithoutCapture{};
     bool        oversized{};
 };
-extern thread_local ReadPacketCapture gReadPacket;
 
 // Matches Minecraft ReadOnlyBinaryStream layout (0x40 bytes) on Android ARM64 libc++.
 struct McReadOnlyBinaryStream {

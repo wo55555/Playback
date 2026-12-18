@@ -1,4 +1,5 @@
 #include "playback/platform/android/mc/AndroidCapabilityProbe.h"
+#include "playback/platform/android/runtime/AndroidGameAnchors.h"
 #include "testing/test_framework.h"
 
 #include <iterator>
@@ -289,8 +290,100 @@ TEST(AndroidCapabilityProbeTest, RecordingAndReplayPrerequisitesAreIndependentOf
         input.*item.flag  = false;
         const auto report = mc::evaluateAndroidCapabilities(input);
         checkSnapshot(report);
-        EXPECT_EQ(report.unavailableCount(), 1U);
+        EXPECT_EQ(report.unavailableCount(), item.flag == &Input::packetCodecReady ? 2U : 1U);
         EXPECT_EQ((report.snapshot.*item.field).reason, item.name);
+    }
+}
+
+TEST(AndroidCapabilityProbeTest, SnapshotNamesMissingSerializerAnchorsAndRecovers) {
+    AndroidGameAnchors anchors;
+    anchors.subChunkSerializeVa = anchors.subChunkIsPlaceHolderVa = anchors.levelChunkGetSubChunkVa = 1;
+    anchors.levelChunkSerializeBiomesVa = anchors.levelChunkSerializeBorderBlocksVa = 1;
+    anchors.levelChunkSerializeBlockEntitiesVa = anchors.levelChunkPopulateHeightMapVa = 1;
+    anchors.vtableVarIntDataOutput = anchors.ciGetLocalPlayerVa = 1;
+    anchors.ciGetLevelVa = anchors.clientLevelGetDimensionVa = anchors.networkChunkSourceGetExistingChunkVa = 1;
+    anchors.dimensionChunkSourceOff = anchors.networkChunkSourceStorageOff = anchors.levelChunkBlockEntitiesOff = 0;
+    anchors.startGameBlockPropertiesOff = anchors.dimensionHeightRangeOff = 0;
+    anchors.digestServerBlockPropertiesVa = anchors.cnhHandleItemRegistryPacketVa = anchors.itemRegistryApplyVa = 1;
+    anchors.cnhHandleDimensionDataPacketVa = anchors.dimensionDefGroupLookupVa = anchors.levelGetRuntimeActorListVa = 1;
+    anchors.levelRuntimeActorMgrOff = anchors.levelRuntimeActorListOff = anchors.actorRemovedOff = 0;
+    anchors.actorIsAliveSlot = anchors.actorTryCreateAddActorPacketSlot = 0;
+    ASSERT_TRUE(anchors.hasChunkSerializationAnchors());
+    ASSERT_TRUE(anchors.worldSnapshotAnchorError() == nullptr);
+    const auto probe = [&] {
+        auto       input              = readyInput();
+        const auto error              = anchors.worldSnapshotAnchorError();
+        input.hasWorldSnapshotAnchors = input.worldSnapshotBound = !error;
+        if (error) input.worldSnapshotPrereqError = error;
+        return mc::evaluateAndroidCapabilities(input);
+    };
+    struct Missing {
+        uintptr_t AndroidGameAnchors::* field;
+        const char*                     reason;
+    };
+    constexpr Missing cases[] = {
+        {&AndroidGameAnchors::subChunkIsPlaceHolderVa, "subChunkIsPlaceHolder unresolved"  },
+        {&AndroidGameAnchors::levelChunkGetSubChunkVa, "levelChunkGetSubChunk unresolved"  },
+        {&AndroidGameAnchors::ciGetLocalPlayerVa,      "ciGetLocalPlayer unresolved"       },
+        {&AndroidGameAnchors::vtableVarIntDataOutput,  "VarIntDataOutput vtable unresolved"},
+    };
+    for (const auto& item : cases) {
+        anchors.*item.field = 0;
+        if (item.field != &AndroidGameAnchors::ciGetLocalPlayerVa) EXPECT_FALSE(anchors.hasChunkSerializationAnchors());
+        const auto blocked = probe();
+        checkSnapshot(blocked);
+        EXPECT_FALSE(blocked.snapshot.worldSnapshot.available);
+        EXPECT_EQ(blocked.snapshot.worldSnapshot.reason, item.reason);
+        anchors.*item.field = 1;
+        EXPECT_TRUE(probe().snapshot.worldSnapshot.available);
+    }
+    auto input             = readyInput();
+    input.packetCodecReady = false;
+    const auto state       = mc::evaluateAndroidCapabilities(input).snapshot.worldSnapshot;
+    EXPECT_FALSE(state.available);
+    EXPECT_EQ(state.reason, "packetCodec unavailable");
+    input.packetCodecReady = true;
+    EXPECT_TRUE(mc::evaluateAndroidCapabilities(input).snapshot.worldSnapshot.available);
+}
+
+TEST(AndroidCapabilityProbeTest, NativePrerequisiteFailuresNameTheMissingPrimitiveAndRecoverIndependently) {
+    struct Prerequisite {
+        std::string Input::*  error;
+        game::CapabilityState Snapshot::* field;
+        const char*                       reason;
+    };
+    constexpr Prerequisite cases[] = {
+        {&Input::chunkInjectionPrereqError,      &Snapshot::chunkInjection, "ChunkSource::getExistingChunk unresolved"   },
+        {&Input::chunkInjectionPrereqError,      &Snapshot::chunkInjection, "RenderChunkCoordinator::setDirty unresolved"},
+        {&Input::chunkInjectionPrereqError,      &Snapshot::chunkInjection, "notifySubChunkRequestManager unavailable"   },
+        {&Input::worldSnapshotPrereqError,       &Snapshot::worldSnapshot,  "packetCodec unavailable"                    },
+        {&Input::worldSnapshotPrereqError,       &Snapshot::worldSnapshot,  "mcDeleteFn unavailable"                     },
+        {&Input::worldSnapshotPrereqError,       &Snapshot::worldSnapshot,  "mcNewFn unavailable"                        },
+        {&Input::worldSnapshotPrereqError,       &Snapshot::worldSnapshot,  "VarIntDataOutput vtable unresolved"         },
+        {&Input::observerPosePrereqError,        &Snapshot::observerPose,   "syncObserverPosition unavailable"           },
+        {&Input::entityInterpolationPrereqError,
+         &Snapshot::entityInterpolation,
+         "MovementInterpolator::stop unresolved"                                                                         },
+    };
+    auto input = readyInput();
+    for (const auto& item : cases) {
+        auto& error = input.*item.error;
+        EXPECT_TRUE(error.empty());
+        error              = item.reason;
+        const auto blocked = mc::evaluateAndroidCapabilities(input);
+        checkSnapshot(blocked);
+        EXPECT_EQ(blocked.unavailableCount(), 1U);
+        const auto& state = blocked.snapshot.*item.field;
+        EXPECT_FALSE(state.available);
+        EXPECT_EQ(state.reason, item.reason);
+        const auto line = state.primitive + " [resolved=1/installed=1/ready=0] " + item.reason;
+        EXPECT_TRUE(mc::formatAndroidStartupReport(blocked).find(line) != std::string::npos);
+
+        error.clear();
+        const auto recovered = mc::evaluateAndroidCapabilities(input);
+        EXPECT_TRUE((recovered.snapshot.*item.field).available);
+        EXPECT_TRUE((recovered.snapshot.*item.field).reason.empty());
+        EXPECT_EQ(recovered.unavailableCount(), 0U);
     }
 }
 

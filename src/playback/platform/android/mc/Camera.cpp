@@ -1,6 +1,7 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
 #include "playback/platform/android/mc/AddressNorm.h"
+#include "playback/platform/android/mc/ObserverSyncState.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 
@@ -21,9 +23,184 @@ namespace playback::platform::android {
 
 using namespace detail;
 
+namespace {
+
+// AndroidGameRuntime is a singleton. Guard these with its observer and native camera mutexes respectively.
+mc::ObserverSyncTracker          observerTracker;
+std::weak_ptr<std::atomic<bool>> observerCancellation;
+
+struct CameraStamp {
+    uint64_t session{};
+    int32_t  dimension{-1};
+    uint64_t tick{};
+
+    bool fresh(CameraStamp const& now) const noexcept {
+        return session == now.session && dimension == now.dimension && now.tick - tick <= 2;
+    }
+};
+CameraStamp eyeStamp, fovStamp;
+
+CameraStamp cameraStamp(AndroidGameRuntime const& runtime) noexcept {
+    return {runtime.worldSessionId(), runtime.readLocalDimensionId(), runtime.updateTickCount()};
+}
+
+struct ObserverComponents {
+    void* player;
+    void* state;
+    void* rotation;
+};
+
+std::optional<ObserverComponents> observerComponents(void* ci, AndroidGameAnchors const& a) noexcept {
+    if (!isSanePtr(ci) || !isCodePtrInImage(a.ciGetLocalPlayerVa, a) || a.actorStateVectorOff < 0
+        || a.actorRotationOff < 0)
+        return std::nullopt;
+    auto* player = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(a.ciGetLocalPlayerVa))(ci);
+    if (!isSanePtr(player)) return std::nullopt;
+    auto* state    = readField<void*>(player, a.actorStateVectorOff);
+    auto* rotation = readField<void*>(player, a.actorRotationOff);
+    if (!isSanePtr(state) || !isSanePtr(rotation)) return std::nullopt;
+    return ObserverComponents{player, state, rotation};
+}
+
+void stopObserverInterpolation(void* player, AndroidGameAnchors const& a) noexcept {
+    constexpr uint32_t componentId  = 0x02BC1330u;
+    constexpr int32_t  activeOffset = 36;
+    uint8_t            bytes[40]{};
+    uintptr_t          component{};
+    // Capture only the final, version-checked component read, never a registry or page pointer.
+    auto const reader = [&](uintptr_t address, size_t size, void* out) noexcept {
+        if (!readProcessMemory(address, size, out)) return false;
+        if (out == bytes) component = address;
+        return true;
+    };
+    auto const probe = probeEntityComponentBytes(
+        reader,
+        reinterpret_cast<uintptr_t>(player),
+        componentId,
+        sizeof(bytes),
+        0,
+        bytes,
+        sizeof(bytes)
+    );
+    if (probe.stage != ProbeStage::ok || !isSaneAddr(component)) return;
+    auto* interpolator = reinterpret_cast<void*>(component);
+    if (isCodePtrInImage(a.movementInterpolatorStopVa, a)) {
+        reinterpret_cast<MovementInterpolatorStopFn>(mc::stripTag(a.movementInterpolatorStopVa))(interpolator);
+    } else if (bytes[activeOffset] == 1) {
+        writeField<uint8_t>(interpolator, activeOffset, 0);
+    }
+}
+
+} // namespace
+
 AndroidLivePose AndroidGameRuntime::readLivePose() const noexcept {
     std::lock_guard lock(mPoseMutex);
     return mLivePose;
+}
+
+std::optional<game::CameraPose> AndroidGameRuntime::captureClientCamera() const {
+    if (!isInWorld() || isStopping()) return std::nullopt;
+    auto const                       now = cameraStamp(*this);
+    std::optional<core::model::Vec3> eye;
+    std::optional<float>             fov;
+    bool                             rendererFresh{};
+    {
+        std::lock_guard lock(mNativeCameraMutex);
+        rendererFresh = eyeStamp.fresh(now);
+        if (rendererFresh) eye = mNativeCameraEye;
+        if (fovStamp.fresh(now)) fov = mNativeCameraFov;
+    }
+    auto const live     = readLivePose();
+    auto const renderer = rendererFresh ? currentRendererCameraState() : std::nullopt;
+    if (!eye && renderer) eye = core::model::Vec3{renderer->x, renderer->y, renderer->z};
+    if (!eye && live.hasPosition) eye = core::model::Vec3{live.x, live.y, live.z};
+    if (!eye || (!live.hasRotation && !renderer)) return std::nullopt;
+    game::CameraPose pose{};
+    pose.position = *eye;
+    pose.yaw      = live.hasRotation ? live.yaw : renderer->yaw;
+    pose.pitch    = live.hasRotation ? live.pitch : renderer->pitch;
+    pose.fov      = fov.value_or(renderer ? renderer->fov : live.fov);
+    if (!std::isfinite(eye->x) || !std::isfinite(eye->y) || !std::isfinite(eye->z) || !std::isfinite(pose.yaw)
+        || !std::isfinite(pose.pitch) || !core::camera::isValidCameraFov(pose.fov))
+        return std::nullopt;
+    pose.valid = true;
+    return pose;
+}
+
+int AndroidGameRuntime::localViewSampleRate() const noexcept {
+    std::lock_guard lock(mLifecycleMutex);
+    return mInitialized && mAnchors.hasCoreCameraHooks() ? 60 : 0;
+}
+
+bool AndroidGameRuntime::resetMovementCorrection() noexcept {
+    if (!isOnGameThread() || !isInWorld() || isStopping()) return false;
+    auto const components = observerComponents(mClientInstance.load(std::memory_order_acquire), mDetourAnchors);
+    if (!components) return false;
+    auto state     = readField<StateVectorData>(components->state, 0);
+    state.posPrev  = state.pos;
+    state.posDelta = {};
+    writeField(components->state, 0, state);
+    auto rotation      = readField<ActorRotationData>(components->rotation, 0);
+    rotation.prevPitch = rotation.pitch;
+    rotation.prevYaw   = rotation.yaw;
+    writeField(components->rotation, 0, rotation);
+    stopObserverInterpolation(components->player, mDetourAnchors);
+    return true;
+}
+
+bool AndroidGameRuntime::syncObserverPosition(game::CameraPose const& pose, uint64_t sessionId, int32_t dimensionId) {
+    auto const& p = pose.position;
+    if (!isOnGameThread() || !isInWorld() || isStopping() || !sessionId || sessionId != worldSessionId()
+        || dimensionId < 0 || dimensionId != readLocalDimensionId() || isDimensionTransitionScreenVisible()
+        || !pose.valid || !std::isfinite(pose.roll) || !core::camera::isValidCameraFov(pose.fov)
+        || !core::camera::sanitizeCameraOverridePose(p.x, p.y, p.z, pose.yaw, pose.pitch, pose.fov))
+        return false;
+    auto const& a          = mDetourAnchors;
+    auto const  components = observerComponents(mClientInstance.load(std::memory_order_acquire), a);
+    if (!components) return false;
+
+    setCameraOverride(true, p.x, p.y, p.z, pose.yaw, pose.pitch, pose.fov);
+    Vec3Data const pos{p.x, p.y, p.z};
+    Vec2Data const rot{pose.pitch, pose.yaw};
+    if (isCodePtrInImage(a.actorSetPosVa, a))
+        reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(components->player, &pos);
+    if (isCodePtrInImage(a.actorSetRotVa, a))
+        reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(components->player, &rot);
+    writeField(components->state, 0, pos);
+    writeField(components->rotation, 0, rot);
+    if (!resetMovementCorrection()) return false;
+
+    ports::DimensionTeleportRequest request{};
+    {
+        std::lock_guard lock(mObserverSyncMutex);
+        mPendingObserverSync = PendingObserverSync{pose, sessionId, dimensionId};
+        if (!canChangeDimension()) return true;
+        auto const previous = observerCancellation.lock();
+        {
+            std::lock_guard dimensionLock(mDimensionMutex);
+            if (mLocalDimensionWaitingForAck
+                || (mPendingDimensionTeleport
+                    && (!previous || mPendingDimensionTeleport->request.cancellation.state != previous)))
+                return true;
+        }
+        auto const plan = observerTracker.planSync(pose, sessionId, dimensionId);
+        if (!plan) return true;
+        if (!observerTracker.markCorrectionApplied(plan->generation)) return false;
+        if (previous) previous->store(true, std::memory_order_release);
+        request.generation         = plan->generation;
+        request.cancellation.state = std::make_shared<std::atomic<bool>>(false);
+        observerCancellation       = request.cancellation.state;
+    }
+    // executeDimensionTeleport converts the client eye position to the server's feet position once.
+    request.targetDimensionId       = dimensionId;
+    request.relocateWithinDimension = true;
+    request.targetPose              = ports::LivePose{p.x, p.y, p.z, pose.yaw, pose.pitch, pose.fov, true};
+    requestDimensionTeleport(std::move(request), [this](ports::DimensionTeleportResult result) {
+        if (result.status == ports::DimensionTeleportStatus::Succeeded) return;
+        std::lock_guard lock(mObserverSyncMutex);
+        if (observerTracker.isCurrent(result.generation)) observerTracker.invalidate();
+    });
+    return true;
 }
 
 std::optional<float> AndroidGameRuntime::clipDistanceOnGameThread(CameraRay const& ray) const {
@@ -133,6 +310,13 @@ void AndroidGameRuntime::setCameraOverride(bool active, float x, float y, float 
 }
 
 void AndroidGameRuntime::clearCameraOverride() {
+    {
+        std::lock_guard lock(mObserverSyncMutex);
+        if (auto pending = observerCancellation.lock()) pending->store(true, std::memory_order_release);
+        observerCancellation.reset();
+        observerTracker.invalidate();
+        mPendingObserverSync.reset();
+    }
     mCameraOverrideActive.store(false, std::memory_order_release);
     mTurnResetSeq.fetch_add(1u, std::memory_order_acq_rel);
     std::lock_guard lock(mOverrideMutex);
@@ -230,6 +414,19 @@ void AndroidGameRuntime::applyCameraOverrideOnGameThread(
     }
 
     if (!mCameraOverrideActive.load(std::memory_order_acquire)) {
+        resetTurnTrackingState();
+        return;
+    }
+
+    bool expired = false;
+    {
+        std::lock_guard lock(mObserverSyncMutex);
+        expired = mPendingObserverSync
+               && (!isInWorld() || mPendingObserverSync->sessionId != worldSessionId()
+                   || mPendingObserverSync->dimensionId != readLocalDimensionId());
+    }
+    if (expired) {
+        clearCameraOverride();
         resetTurnTrackingState();
         return;
     }
@@ -378,6 +575,16 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
         return;
     }
 
+    {
+        std::lock_guard lock(mNativeCameraMutex);
+        eyeStamp = cameraStamp(*this);
+        mNativeCameraEye.reset();
+        if (isSanePtr(lrc) && anchors.lrcCameraPosOff >= 0) {
+            auto const eye   = readField<Vec3Data>(lrc, anchors.lrcCameraPosOff);
+            mNativeCameraEye = core::model::Vec3{eye.x, eye.y, eye.z};
+        }
+    }
+
     bool                hasOverride = false;
     CameraOverrideState ov{};
     if (mCameraOverrideActive.load(std::memory_order_acquire)) {
@@ -498,6 +705,11 @@ float AndroidGameRuntime::onLrpGetFov(void* lrp, float alpha, bool applyEffects)
         return native;
     }
 
+    {
+        std::lock_guard lock(mNativeCameraMutex);
+        fovStamp         = cameraStamp(*this);
+        mNativeCameraFov = native;
+    }
     float effective = native;
     if (!mStopping.load(std::memory_order_acquire) && mCameraRenderEnabled.load(std::memory_order_acquire)) {
         bool overridden = false;

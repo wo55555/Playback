@@ -18,6 +18,7 @@ struct ReplayWorldSpec {
     bool                  useVoidGenerator{false}; // true -> GeneratorType::Void (5), false -> GeneratorType::Flat (2)
     int32_t               networkVersion{0};       // optional; if <= 0, omitted so Bedrock uses its current version
     std::filesystem::path replayFile;              // optional path for mounting embedded server resource packs
+    int32_t               initialDimensionId{0};
 };
 
 [[nodiscard]] std::string_view replayWorldIdPrefix() noexcept;

@@ -116,6 +116,12 @@ struct AndroidStartupProbeInput {
     bool memoryAudioBound{false};
     bool nativeSpatialAudioBound{false};
     bool particleAgingBound{false};
+
+    // Empty when the provider has no additional prerequisite failure to report.
+    std::string chunkInjectionPrereqError;
+    std::string worldSnapshotPrereqError;
+    std::string observerPosePrereqError;
+    std::string entityInterpolationPrereqError;
 };
 
 struct AndroidCapabilityDiagnostic {

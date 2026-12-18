@@ -3,6 +3,7 @@
 #include "playback/platform/android/mc/anchors/Arm64Decode.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -14,6 +15,275 @@
 #include <vector>
 
 namespace playback::platform::android::anchors_detail {
+
+namespace {
+
+bool hasInterpolatorHash(uint32_t const* p, size_t call) {
+    constexpr uint32_t kMovementInterpolatorComponentId = 0x02BC1330u;
+    for (size_t i = call > 64 ? call - 64 : 0; i < call; ++i) {
+        if (auto lo = decMovzW(p[i]); lo && lo->imm16 == (kMovementInterpolatorComponentId & 0xffffu)) {
+            auto const hi = 0x72a00000u | ((kMovementInterpolatorComponentId >> 16) << 5) | lo->rd;
+            for (size_t j = i + 1; j < std::min(call, i + 8); ++j) {
+                if (arm64decode::isBl(p[j])) break;
+                if (p[j] == hi) return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool clearsInterpolator(RuntimeImage const& img, uintptr_t fn) {
+    auto const [p, n] = img.getInsns(fn, 16);
+    unsigned zeroQ = 32, cleared = 0;
+    for (size_t i = 0; i < n; ++i) {
+        auto const w = p[i];
+        if (w == kInsnRet) return cleared == 15;
+        if ((w & 0xffffffe0u) == 0x6f00e400u || (w & 0xffffffe0u) == 0x4f000400u) zeroQ = w & 31u;
+        else if (zeroQ < 32 && w == (0xad000000u | (zeroQ << 10) | zeroQ)) cleared |= 3; // stp qN,qN,[x0]
+        else if (auto st = decStpXSigned(w);
+                 st && !st->rn && st->rt1 == 31 && st->rt2 == 31 && (st->off == 0 || st->off == 16))
+            cleared |= 1u << (st->off / 16);
+        else if (w == 0xf801d01fu || w == 0xf900101fu) cleared |= 12; // stur xzr,+29 or str xzr,+32
+        else if (w == 0xb900201fu) cleared |= 4;                      // str wzr,+32
+        else if (w == 0x3900901fu) cleared |= 8;                      // strb wzr,+36
+        else return false;
+    }
+    return false;
+}
+
+void resolveActorEnumeration(ResolveContext& ctx, std::vector<uintptr_t> const& slots) {
+    auto const&         img = ctx.img;
+    auto&               out = ctx.out;
+    std::set<uintptr_t> constructors, stops;
+    if (auto it = ctx.vtables.find("AddActorPacket"); it != ctx.vtables.end()) {
+        for (auto const& [vt, pcs] : img.findAdrpAddXrefsBatch({it->second.vtable})) {
+            for (auto pc : pcs) constructors.insert(img.funcBounds(pc).first);
+        }
+        constructors.erase(0);
+    }
+    std::vector<std::pair<int, int>> alive;
+    std::set<int>                    spawn;
+    for (size_t s = 0; s < slots.size(); ++s) {
+        auto const fn = slots[s];
+        if (!img.isText(fn)) continue;
+        auto const [p, n] = img.getInsns(fn, 4);
+        if (n == 4 && p[3] == kInsnRet && p[2] == 0x1a9f17e0u) { // cset w0,eq
+            auto const ld = decLdrbUimm(p[0]);
+            if (ld && !ld->rn && ld->rt != 31 && p[1] == (0x7100001fu | (unsigned(ld->rt) << 5)))
+                alive.emplace_back(static_cast<int>(s), ld->off);
+        }
+        if (constructors.empty() && fn != out.actorTeleportToVa) continue;
+        auto const [size, code, count] = img.getFuncInsns(fn);
+        bool sret = false, entry = true;
+        for (size_t i = 0; i < count; ++i) {
+            if (entry && savesSret(code[i])) sret = true;
+            auto const b = decBBl(code[i], fn + 4 * i);
+            if (!b || !b->isBl) continue;
+            entry             = false;
+            auto const target = img.resolveVeneer(b->target);
+            if (sret && constructors.count(target)) spawn.insert(static_cast<int>(s));
+            if (fn == out.actorTeleportToVa && hasInterpolatorHash(code, i) && clearsInterpolator(img, target))
+                stops.insert(target);
+        }
+    }
+    if (alive.size() == 1) {
+        std::tie(out.actorIsAliveSlot, out.actorRemovedOff) = alive[0];
+        out.actorIsAliveVa                                  = slots[out.actorIsAliveSlot];
+    }
+    if (spawn.size() == 1) {
+        out.actorTryCreateAddActorPacketSlot = *spawn.begin();
+        out.actorTryCreateAddActorPacketVa   = slots[*spawn.begin()];
+    }
+    if (stops.size() == 1) out.movementInterpolatorStopVa = *stops.begin();
+}
+
+// Track argument copies across calls. Positive values are byte offsets loaded from self.
+struct CoordinatorRegs {
+    enum : int32_t { Self = -1, Source = -2, Vtable = -3, Method = -4, Result = -5, Sret = -6 };
+    std::array<int32_t, 32> reg{Self, Source};
+
+    void call() { std::fill_n(reg.begin(), 19, 0); }
+
+    enum Scan { Area, Camera, Map };
+
+    void step(uint32_t w, Scan scan) {
+        if (auto mv = decMovXReg(w)) {
+            reg[mv->dst] = reg[mv->src];
+            if (scan == Camera && mv->dst == 8 && mv->src != 31) reg[8] = Sret;
+        } else if (auto ld = decLdrXUimm(w)) {
+            auto const base = reg[ld->rn];
+            reg[ld->rt]     = 0;
+            if (base == Source && !ld->off) reg[ld->rt] = Vtable;
+            if (base == Vtable) reg[ld->rt] = Method;
+            if (scan == Camera && base == Self && ld->off >= 0x600 && ld->off <= 0x1000) reg[ld->rt] = ld->off;
+        } else if (auto add = decAddXUimm(w)) {
+            reg[add->rd] = add->rn == 31 ? Sret : 0;
+        } else if (auto word = decLdrWUimm(w)) {
+            auto const base = reg[word->rn];
+            reg[word->rt]   = base == Result && !word->off ? Result : 0;
+            if (scan == Area && base == Self && word->off >= 0x40 && word->off <= 0xc0
+                && (!word->rn || (word->rn >= 19 && word->rn <= 28)))
+                reg[word->rt] = word->off;
+        } else if (auto copy = decMovWReg(w)) {
+            auto const value = reg[copy->src];
+            reg[copy->dst]   = scan == Area && (value == Result || value > 0) ? value : 0;
+        } else if (auto mz = decMovzW(w)) {
+            reg[mz->rd] = 0;
+        } else if (auto pair = decLdpXSigned(w)) {
+            reg[pair->rt1] = reg[pair->rt2] = 0;
+        }
+        reg[31] = 0;
+    }
+};
+
+void resolveCoordinatorCallbacks(ResolveContext& ctx, ResolveContext::Addresses const& slots) {
+    if (slots.size() <= 5) return;
+    auto const& img                             = ctx.img;
+    auto&       out                             = ctx.out;
+    out.renderChunkCoordinatorOnAreaChangedSlot = 4;
+    out.renderChunkCoordinatorOnAreaChangedVa   = slots[4];
+
+    CoordinatorRegs   regs;
+    std::set<int32_t> offsets;
+    auto const [size, p, n] = img.getFuncInsns(slots[4]);
+    for (size_t i = 0; i < n; ++i) {
+        auto const w  = p[i];
+        auto const br = decBrBlr(w);
+        if (arm64decode::isBl(w) || (br && br->isBlr)) {
+            bool const sourceCall =
+                br && regs.reg[0] == CoordinatorRegs::Source && regs.reg[br->rn] == CoordinatorRegs::Method;
+            regs.call();
+            if (sourceCall) regs.reg[0] = CoordinatorRegs::Result;
+        } else if ((w & 0xffe0fc1fu) == 0x6b00001fu) { // cmp Wn,Wm
+            auto const a = regs.reg[(w >> 5) & 31u], b = regs.reg[(w >> 16) & 31u];
+            if (a == CoordinatorRegs::Result && b > 0) offsets.insert(b);
+            if (b == CoordinatorRegs::Result && a > 0) offsets.insert(a);
+        } else {
+            regs.step(w, CoordinatorRegs::Area);
+        }
+    }
+    if (offsets.size() == 1) out.renderChunkCoordinatorDimTypeOff = *offsets.begin();
+
+    std::set<uintptr_t> dirty;
+    auto const [blockSize, code, count] = img.getFuncInsns(slots[5]);
+    for (size_t i = 0; i < count; ++i) {
+        auto const bl = decBBl(code[i], slots[5] + 4 * i);
+        if (!bl || !bl->isBl) continue;
+        bool w3 = false, w5 = false;
+        for (size_t j = i; j > 0 && i - j < 12;) {
+            auto const w = code[--j];
+            if (arm64decode::isBl(w) || decBrBlr(w)) break;
+            auto const one = decMovWImm1(w);
+            if (one == 3) w3 = true;
+            if (one == 5) w5 = true;
+        }
+        if (!w3 || !w5) continue;
+        auto const target = img.resolveVeneer(bl->target);
+        if (!img.isText(target) || img.isPltStub(target)) continue;
+        auto const [sz, ins, cnt] = img.getFuncInsns(target);
+        for (size_t j = 0; j < cnt; ++j) {
+            if ((ins[j] & 0xfffffc00u) == 0x13047c00u) { // asr Wd,Wn,#4
+                dirty.insert(target);
+                break;
+            }
+        }
+    }
+    if (dirty.size() == 1) out.renderChunkCoordinatorSetDirtyVa = *dirty.begin();
+}
+
+int32_t coordinatorMapOffset(RuntimeImage const& img, uintptr_t fn, std::set<uintptr_t> const& constructors) {
+    auto const [size, p, n] = img.getFuncInsns(fn);
+    CoordinatorRegs   regs;
+    std::set<int32_t> addresses, loads;
+    bool              creates = false;
+    for (size_t i = 0; i < n; ++i) {
+        auto const w  = p[i];
+        auto const bl = decBBl(w, fn + 4 * i);
+        auto const br = decBrBlr(w);
+        if (bl && bl->isBl && constructors.count(img.resolveVeneer(bl->target))) creates = true;
+        if ((bl && bl->isBl) || (br && br->isBlr)) {
+            regs.call();
+            continue;
+        }
+        if (auto add = decAddXUimm(w); add && regs.reg[add->rn] == CoordinatorRegs::Self) addresses.insert(add->imm);
+        if (auto ld = decLdrXUimm(w); ld && regs.reg[ld->rn] == CoordinatorRegs::Self) loads.insert(ld->off);
+        if (auto ld = decLdpXSigned(w); ld && regs.reg[ld->rn] == CoordinatorRegs::Self) loads.insert(ld->off);
+        regs.step(w, CoordinatorRegs::Map);
+    }
+    if (!creates) return -1;
+    // Prefer the address passed to a map helper over individual bucket and size loads.
+    for (auto const* candidates : {&addresses, &loads}) {
+        int32_t off = -1;
+        for (auto value : *candidates) {
+            if (value < 0x10 || value > 0x80 || value % 8) continue;
+            if (off >= 0) return -1;
+            off = value;
+        }
+        if (off >= 0) return off;
+    }
+    return -1;
+}
+
+void resolveRenderChunkCoordinator(ResolveContext& ctx) {
+    auto const& img   = ctx.img;
+    auto const& slots = ctx.getSlots("RenderChunkCoordinator");
+    auto const  it    = ctx.vtables.find("RenderChunkCoordinator");
+    uintptr_t   vt    = 0;
+    if (it != ctx.vtables.end()) {
+        resolveCoordinatorCallbacks(ctx, slots);
+        vt = it->second.vtable;
+    } else {
+        auto const tables = img.resolvePrimaryVtable("22RenderChunkCoordinator");
+        if (tables.size() != 1) return;
+        resolveCoordinatorCallbacks(ctx, tables[0].slots);
+        vt = tables[0].vtable;
+    }
+    if (!vt) return;
+    std::set<uintptr_t> constructors;
+    auto                refs = ctx.collectXrefs({vt});
+    if (refs.empty()) refs = img.findAdrpAddXrefsBatch({vt})[vt];
+    for (auto pc : refs) constructors.insert(img.funcBounds(pc).first);
+    constructors.erase(0);
+    if (constructors.empty()) return;
+
+    std::set<uintptr_t>                               seen;
+    std::set<std::tuple<int32_t, uintptr_t, int32_t>> matches;
+    for (bool primary : {true, false}) {
+        for (auto name : {"LevelRendererPlayer", "LevelRendererCamera"}) {
+            auto const& camera = ctx.getSlots(name);
+            for (size_t s = 0; s < camera.size() && s <= 10; ++s) {
+                auto const fn = camera[s];
+                if ((s == 3) != primary || !img.isText(fn) || !seen.insert(fn).second) continue;
+                auto const [size, p, n] = img.getFuncInsns(fn);
+                CoordinatorRegs regs;
+                for (size_t i = 0; i < n; ++i) {
+                    auto const bl = decBBl(p[i], fn + 4 * i);
+                    auto const br = decBrBlr(p[i]);
+                    if (bl && bl->isBl && regs.reg[0] > 0 && regs.reg[8] == CoordinatorRegs::Sret) {
+                        auto const target = img.resolveVeneer(bl->target);
+                        if (img.isText(target) && !img.isPltStub(target)) {
+                            auto const off = coordinatorMapOffset(img, target, constructors);
+                            if (off >= 0) matches.emplace(regs.reg[0], target, off);
+                        }
+                    }
+                    if ((bl && bl->isBl) || (br && br->isBlr)) regs.call();
+                    else regs.step(p[i], CoordinatorRegs::Camera);
+                }
+            }
+        }
+        if (!matches.empty()) break;
+    }
+    if (matches.size() == 1) {
+        auto& out = ctx.out;
+        std::tie(
+            out.levelRendererCameraRendererOff,
+            out.levelRendererGetRenderChunkCoordinatorVa,
+            out.levelRendererCoordinatorMapOff
+        ) = *matches.begin();
+    }
+}
+
+} // namespace
 
 void resolveActorAndCameraAnchors(ResolveContext& ctx) {
     auto&       img                 = ctx.img;
@@ -165,6 +435,9 @@ void resolveActorAndCameraAnchors(ResolveContext& ctx) {
             ctx.addErr("Actor::lerpMotion: expected 1 candidate, got " + std::to_string(lmCands.size()));
         }
     }
+
+    resolveActorEnumeration(ctx, acSlots);
+    resolveRenderChunkCoordinator(ctx);
 
     // B4) LevelRendererPlayer::setupCamera (caller of getFov in renderer cluster)
     if (lrpFovVa != 0 && lrLo > 0 && lrHi > lrLo) {

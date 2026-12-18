@@ -226,12 +226,300 @@ bool uuidPredicate(RuntimeImage const& img, uintptr_t fn, std::set<int>& offsets
 }
 
 // A forwarding slot loads the implementation object into x0 and tail-calls its method.
-uintptr_t levelThunkTarget(RuntimeImage const& img, uintptr_t slotVa) {
+uintptr_t levelThunkTarget(RuntimeImage const& img, uintptr_t slotVa, int32_t* offset = nullptr) {
     auto const [p, n] = img.getInsns(slotVa, 2);
-    if (n != 2 || (p[0] & 0xFFC003FFu) != 0xF9400000u) return 0;
+    if (n != 2) return 0;
+    auto const load = decLdrXUimm(p[0]);
+    if (!load || load->rn || load->rt) return 0;
     auto const branch = decBBl(p[1], slotVa + 4);
     if (!branch || branch->isBl || !img.isText(branch->target)) return 0;
+    if (offset) *offset = load->off;
     return img.resolveVeneer(branch->target);
+}
+
+// The vector result is three pointers. Tie the head load to the node used for the next link.
+int runtimeListOffset(RuntimeImage const& img, uintptr_t fn, uintptr_t impl) {
+    auto const [size, p, n] = img.getFuncInsns(fn, 384);
+    std::array<int, 32> heads;
+    heads.fill(-1);
+    std::set<int> links;
+    unsigned      zero  = 0;
+    int           saved = -1, zeroQ = -1, manager = -1;
+    bool          called = false, entry = true;
+    for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+        auto const w = p[i];
+        if (auto const b = decBBl(w, fn + 4 * i); b && b->isBl) {
+            called |= img.resolveVeneer(b->target) == impl;
+            entry   = false;
+        }
+        if (auto const mv = decMovXReg(w)) {
+            heads[mv->dst] = heads[mv->src];
+            if (entry && mv->src == 8) saved = mv->dst;
+            if (entry && !mv->src) manager = mv->dst;
+        }
+        if (auto const ld = decLdrXUimm(w)) {
+            if (!ld->off && heads[ld->rn] >= 0) links.insert(heads[ld->rn]);
+            heads[ld->rt] = entry && (!ld->rn || ld->rn == manager) ? ld->off : -1;
+        }
+        if (!entry) continue;
+        auto const result = [&](int rn) { return rn == 8 || rn == saved; };
+        if ((w & 0xffffffe0u) == 0x6f00e400u) zeroQ = w & 31u; // movi vN.2d,#0
+        if (auto st = decStrQUimm(w); st && result(st->rn) && st->rt == zeroQ && !st->off) zero |= 3;
+        if (auto st = decStpXSigned(w);
+            st && result(st->rn) && st->rt1 == 31 && st->rt2 == 31 && (st->off == 0 || st->off == 8))
+            zero |= 3u << (st->off / 8);
+        if (auto st = decStrXUimm(w); st && result(st->rn) && st->rt == 31 && st->off <= 16)
+            zero |= 1u << (st->off / 8);
+    }
+    return called && zero == 7 && links.size() == 1 ? *links.begin() : -1;
+}
+
+void resolveActorList(RuntimeImage const& img, AndroidGameAnchors& out, std::vector<uintptr_t> const& slots) {
+    if (!out.levelGetRuntimeEntityVa) return;
+    auto const target               = levelThunkTarget(img, out.levelGetRuntimeEntityVa, &out.levelRuntimeActorMgrOff);
+    out.levelGetRuntimeEntityImplVa = target ? target : img.resolveVeneer(out.levelGetRuntimeEntityVa);
+    std::vector<std::tuple<int, int, int>> matches;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        int32_t    mgr = -1;
+        auto const fn  = levelThunkTarget(img, slots[i], &mgr);
+        if (!fn || (target && mgr != out.levelRuntimeActorMgrOff)) continue;
+        int const list = runtimeListOffset(img, fn, out.levelGetRuntimeEntityImplVa);
+        if (list >= 0) matches.emplace_back(static_cast<int>(i), mgr, list);
+    }
+    if (matches.size() != 1) return;
+    std::tie(out.levelGetRuntimeActorListSlot, out.levelRuntimeActorMgrOff, out.levelRuntimeActorListOff) = matches[0];
+    out.levelGetRuntimeActorListVa = slots[out.levelGetRuntimeActorListSlot];
+}
+
+size_t userManagerLoad(uint32_t const* p, size_t n, int mgrOff) {
+    unsigned self = 0;
+    for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+        if (auto mv = decMovXReg(p[i]); mv && !mv->src && mv->dst >= 19 && mv->dst < 31 && !self) self = mv->dst;
+        if (auto ld = decLdrXUimm(p[i]); ld && (!ld->rn || ld->rn == self) && ld->off == mgrOff && ld->rt != 31)
+            return i;
+    }
+    return n;
+}
+
+bool isActiveUserWalker(RuntimeImage const& img, uintptr_t slotAddr, int mgrOff) {
+    auto walks = [](uint32_t const* p, size_t n, unsigned reg) {
+        bool begin = false, end = false, stride = false;
+        for (size_t j = 0; j < n && p[j] != kInsnRet; ++j) {
+            if (auto ld = decLdpXSigned(p[j]); ld && ld->rn == reg && ld->off == 8) begin = end = true;
+            if (auto ld = decLdrXUimm(p[j]); ld && ld->rn == reg) {
+                begin |= ld->off == 8;
+                end   |= ld->off == 16;
+            }
+            if (auto add = decAddXUimm(p[j]); add && add->imm == 24 && add->rn != 31) stride = true;
+        }
+        return begin && end && stride;
+    };
+    auto helperWalks = [&](uintptr_t fn) {
+        auto const [size, p, n] = img.getFuncInsns(fn, 128);
+        return walks(p, n, 0);
+    };
+    int32_t mgr = -1;
+    if (auto fn = levelThunkTarget(img, slotAddr, &mgr)) return mgr == mgrOff && helperWalks(fn);
+    auto const [size, p, n] = img.getFuncInsns(slotAddr, 128);
+    auto const load         = userManagerLoad(p, n, mgrOff);
+    if (load == n) return false;
+    bool frame = false;
+    for (size_t i = 0; i < n && i < 24 && p[i] != kInsnRet; ++i) {
+        auto const st  = decStpXPreIndex(p[i]);
+        frame         |= (p[i] & 0xff8003ffu) == 0xd10003ffu || (st && st->rn == 31 && st->off < 0);
+    }
+    if (!frame) return false;
+    if (walks(p + load + 1, n - load - 1, decLdrXUimm(p[load])->rt)) return true;
+    for (size_t i = load + 1; i < n && p[i] != kInsnRet; ++i) {
+        auto const b = decBBl(p[i], slotAddr + i * 4);
+        if (b && b->isBl && helperWalks(img.resolveVeneer(b->target))) return true;
+    }
+    return false;
+}
+
+std::set<uintptr_t> slotDirectCalls(RuntimeImage const& img, uintptr_t va) {
+    std::set<uintptr_t> calls;
+    auto const [size, p, n] = img.getFuncInsns(va, 160);
+    for (size_t i = 0; i < n; ++i) {
+        if (auto b = decBBl(p[i], va + i * 4); b && b->isBl) calls.insert(img.resolveVeneer(b->target));
+    }
+    return calls;
+}
+
+void resolvePlayerEnumeration(ResolveContext& ctx) {
+    auto const& img   = ctx.img;
+    auto&       out   = ctx.out;
+    auto const& slots = ctx.getSlots("Level");
+    if (slots.empty()) return;
+    constexpr auto type     = "NSt6__ndk110__function6__baseIFbRK6PlayerEEE";
+    auto           refs     = img.findZtisExact(type);
+    auto const     baseRefs = refs;
+    // Include the concrete __func adapter and the public function wrapper.
+    for (auto const& [va, name] : img.findRodataCstrSubstr("IFbRK6PlayerEEE")) {
+        RodataExactCache const cache{
+            {name, {va}}
+        };
+        for (auto ti : img.findZtisExact(name, &cache)) refs.push_back(ti);
+        for (auto const& vt : img.resolvePrimaryVtable(name, &cache, false)) refs.push_back(vt.vtable);
+        refs.push_back(va);
+    }
+    std::set<int> adapters, baseSlots;
+    for (auto const& [ref, pcs] : img.findAdrpAddXrefsBatch(refs)) {
+        for (int slot : ctx.slotsFromXrefs(pcs, ctx.lvMap)) {
+            adapters.insert(slot);
+            if (std::find(baseRefs.begin(), baseRefs.end(), ref) != baseRefs.end()) baseSlots.insert(slot);
+        }
+    }
+    if (baseSlots.size() == 1) adapters = baseSlots;
+    int   s   = adapters.size() == 1 ? *adapters.begin() : -1;
+    auto& gum = out.levelGameplayUserMgrOff;
+    if (s >= 0 && gum < 0) levelThunkTarget(img, slots[s], &gum);
+    std::set<int>       offsets;
+    std::set<uintptr_t> callees;
+    if (s >= 0) {
+        auto const [size, p, n] = img.getFuncInsns(slots[s], 128);
+        unsigned self           = 0;
+        for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+            if (auto b = decBBl(p[i], slots[s] + i * 4); b && b->isBl) callees.insert(img.resolveVeneer(b->target));
+            if (auto mv = decMovXReg(p[i]); mv && !mv->src && mv->dst >= 19 && !self) self = mv->dst;
+            if (auto ld = decLdrXUimm(p[i]); ld && (!ld->rn || ld->rn == self)) offsets.insert(ld->off);
+        }
+    }
+    std::vector<std::pair<int, int>> users;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        int32_t    mgr = -1;
+        auto const fn  = levelThunkTarget(img, slots[i], &mgr);
+        if (fn) {
+            auto const [leaf, count] = img.getInsns(fn, 2);
+            if (count != 2 || leaf[0] != 0x91002000u || leaf[1] != kInsnRet) continue;
+        } else {
+            auto const [p, n] = img.getInsns(slots[i], 3);
+            if (n != 3 || p[2] != kInsnRet) continue;
+            auto const ld  = decLdrXUimm(p[0]);
+            auto const add = decAddXUimm(p[1]);
+            if (!ld || ld->rn || ld->rt == 31 || !add || add->rd || add->rn != ld->rt || add->imm != 8) continue;
+            mgr = ld->off;
+        }
+        if (gum < 0 || mgr == gum) users.emplace_back(static_cast<int>(i), mgr);
+    }
+    auto loadsManager = [&](int i, int mgr) {
+        auto const [size, p, n] = img.getFuncInsns(slots[i], 24);
+        return userManagerLoad(p, n, mgr) < n;
+    };
+    if (users.size() > 1 && out.levelGetRuntimeActorListSlot > 0) {
+        for (auto user : users) {
+            if (user.first != out.levelGetRuntimeActorListSlot - 1) continue;
+            users = {user}; // One candidate per slot.
+            break;
+        }
+    }
+    if (users.size() > 1) {
+        std::erase_if(users, [&](auto const& user) {
+            if (!offsets.empty()) return !offsets.count(user.second);
+            for (int i = 0; i < static_cast<int>(slots.size()); ++i)
+                if (i != user.first && loadsManager(i, user.second)) return false;
+            return true;
+        });
+        if (users.size() > 1 && offsets.empty())
+            std::erase_if(users, [&](auto const& user) {
+                return std::none_of(slots.begin(), slots.end(), [&](auto va) {
+                    return isActiveUserWalker(img, va, user.second);
+                });
+            });
+    }
+    if (users.size() == 1) {
+        std::tie(out.levelGetActiveUsersSlot, out.levelGameplayUserMgrOff) = users[0];
+        out.levelGetActiveUsersVa                                          = slots[out.levelGetActiveUsersSlot];
+    }
+    auto forwardingNeighbor = [&](int mid) {
+        auto neighborCalls = [&](int i) {
+            if (i < 0 || static_cast<size_t>(i) >= slots.size() || i == out.levelGetActiveUsersSlot
+                || (gum >= 0 && !loadsManager(i, gum)))
+                return std::set<uintptr_t>{};
+            return slotDirectCalls(img, slots[i]);
+        };
+        auto const prev = neighborCalls(mid - 1);
+        auto const next = neighborCalls(mid + 1);
+        int        left = 0, right = 0;
+        for (auto c : slotDirectCalls(img, slots[mid])) {
+            left  += prev.count(c) && !next.count(c);
+            right += next.count(c) && !prev.count(c);
+        }
+        if (left + right != 1) return -1;
+        int const candidate = left ? mid - 1 : mid + 1;
+        return img.funcSize(slots[mid]) > img.funcSize(slots[candidate]) ? candidate : -1;
+    };
+    int mutableSlot = -1;
+    if (s < 0 && gum >= 0) {
+        // Mutable and const overloads are consecutive and walk the same active-user vector.
+        std::set<int> walkers;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (isActiveUserWalker(img, slots[i], gum)) walkers.insert(static_cast<int>(i));
+        }
+        if (!walkers.empty()) mutableSlot = *walkers.begin();
+        if (walkers.size() == 2 && *walkers.rbegin() == *walkers.begin() + 1) {
+            s          = *walkers.rbegin();
+            auto wraps = [&](int a, int b) {
+                auto const target = levelThunkTarget(img, slots[b]);
+                for (auto call : directCalls(img, slots[a])) {
+                    if (call == slots[b] || (target && call == target)) return true;
+                }
+                return false;
+            };
+            if (adapters.count(mutableSlot) != adapters.count(s)) {
+                if (adapters.count(mutableSlot)) std::swap(s, mutableSlot);
+            } else if (wraps(mutableSlot, s) && !wraps(s, mutableSlot)) std::swap(s, mutableSlot);
+        } else if (walkers.size() == 1) {
+            // A const adapter may build a callback and call the mutable walker directly.
+            int const  slot   = *walkers.begin();
+            auto const walker = levelThunkTarget(img, slots[slot]);
+            for (int i : {slot - 1, slot + 1}) {
+                if (i < 0 || static_cast<size_t>(i) >= slots.size()) continue;
+                auto const [size, p, n] = img.getFuncInsns(slots[i], 128);
+                for (size_t j = userManagerLoad(p, n, gum); j < n && p[j] != kInsnRet; ++j) {
+                    auto const b = decBBl(p[j], slots[i] + j * 4);
+                    if (!b || !b->isBl || img.resolveVeneer(b->target) != (walker ? walker : slots[slot])) continue;
+                    if (s >= 0) return;
+                    s = i;
+                    break;
+                }
+            }
+        }
+    }
+    if (s < 0 && gum >= 0) {
+        mutableSlot = -1;
+        std::vector<std::pair<int, int>> triples;
+        auto eligible = [&](int i) { return i != out.levelGetActiveUsersSlot && loadsManager(i, gum); };
+        for (int k = 0; k + 2 < static_cast<int>(slots.size()); ++k) {
+            if (!eligible(k) || !eligible(k + 1) || !eligible(k + 2)) continue;
+            if (forwardingNeighbor(k + 1) == k && img.funcSize(slots[k + 2]) < img.funcSize(slots[k + 1]))
+                triples.emplace_back(k, k + 1);
+        }
+        if (triples.size() == 2 && triples[1].first == triples[0].first + 2
+            && triples[1].second == triples[0].second + 2)
+            triples.pop_back();
+        if (triples.size() == 1) std::tie(mutableSlot, s) = triples.front();
+    }
+    if (s < 0) return;
+    out.levelForEachPlayerConstSlot = s;
+    out.levelForEachPlayerConstVa   = slots[s];
+    std::vector<std::pair<int, int>> adjacent;
+    for (int i : {s - 1, s + 1}) {
+        if (mutableSlot >= 0 && i != mutableSlot) continue;
+        if (i < 0 || static_cast<size_t>(i) >= slots.size() || i == out.levelGetActiveUsersSlot) continue;
+        int32_t    mgr = -1;
+        auto const fn  = levelThunkTarget(img, slots[i], &mgr);
+        if (fn && (gum == mgr || (gum < 0 && offsets.count(mgr) && callees.count(fn)))) adjacent.emplace_back(i, mgr);
+        if (!fn && gum >= 0 && loadsManager(i, gum)) adjacent.emplace_back(i, gum);
+    }
+    if (adjacent.size() == 2) {
+        int const candidate = forwardingNeighbor(s);
+        std::erase_if(adjacent, [&](auto const& entry) { return entry.first != candidate; });
+    }
+    if (adjacent.size() == 1) {
+        std::tie(out.levelForEachPlayerSlot, out.levelGameplayUserMgrOff) = adjacent[0];
+        out.levelForEachPlayerVa                                          = slots[out.levelForEachPlayerSlot];
+    }
 }
 
 void resolveUuidLookup(
@@ -335,6 +623,356 @@ void resolveDimensionRequest(
     std::tie(out.serverPlayerChangeDimensionSlot, out.levelRequestPlayerChangeDimensionSlot) = *matches.begin();
     out.serverPlayerChangeDimensionVa       = players[out.serverPlayerChangeDimensionSlot];
     out.levelRequestPlayerChangeDimensionVa = levels[out.levelRequestPlayerChangeDimensionSlot];
+}
+
+std::pair<int, uintptr_t> resolvePacketDispatchSlot(ResolveContext const& ctx, std::string const& packetName) {
+    auto const& dispatch = ctx.getSlots(("Dispatcher_" + packetName).c_str());
+    auto const& handlers = ctx.getSlots("ClientNetworkHandler"); // Includes LegacyClientNetworkHandler.
+    if (dispatch.size() > 2) {
+        auto const [size, p, n] = ctx.img.getFuncInsns(ctx.img.resolveVeneer(dispatch[2]), 16);
+        for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+            int const slot = virtualSlot(p, i);
+            if (slot > 0 && static_cast<size_t>(slot) < handlers.size() && ctx.concreteEntry(handlers[slot]))
+                return {slot, handlers[slot]};
+        }
+    }
+    return {-1, 0};
+}
+
+// Registration code materializes callbacks with ADR or an unrelaxed ADRP/ADD pair.
+std::set<uintptr_t> registrationCallbacks(ResolveContext const& ctx, std::vector<uintptr_t> const& refs) {
+    std::set<uintptr_t> callbacks;
+    for (auto pc : refs) {
+        auto const [start, end] = ctx.img.funcBounds(pc);
+        if (pc >= end) continue;
+        auto const base   = pc - std::min<uintptr_t>(pc - start, 24 * 4);
+        auto const [p, n] = ctx.img.getInsns(base, (std::min(end, pc + 25 * 4) - base) / 4);
+        for (size_t i = 0; i < n; ++i) {
+            auto const at = base + 4 * i;
+            uintptr_t  fn = 0;
+            if ((p[i] & 0x9f000000u) == 0x10000000u) {
+                fn = at + signExt(((p[i] >> 3) & 0x1ffffcu) | ((p[i] >> 29) & 3u), 21);
+            } else if (auto page = decAdrp(p[i], at)) {
+                for (size_t j = i + 1; j < n && j <= i + 8; ++j) {
+                    if (auto add = decAddXUimm(p[j]); add && add->rn == page->rd) {
+                        fn = page->page + add->imm;
+                        break;
+                    }
+                }
+            }
+            if (fn && !(fn & 3u) && ctx.concreteEntry(fn)) callbacks.insert(fn);
+        }
+    }
+    return callbacks;
+}
+
+uintptr_t nextDirectCall(RuntimeImage const& img, uintptr_t pc, size_t window) {
+    auto const [size, p, n] = img.getFuncInsns(pc, window + 1);
+    for (size_t i = 1; i < n && p[i] != kInsnRet && !decBrBlr(p[i]); ++i) {
+        auto const b = decBBl(p[i], pc + 4 * i);
+        if (!b) continue;
+        auto const fn = img.resolveVeneer(b->target);
+        return b->isBl && img.isText(fn) && !img.isPltStub(fn) ? fn : 0;
+    }
+    return 0;
+}
+
+void resolveStartGame(ResolveContext& ctx, std::vector<uintptr_t> const& refs) {
+    auto const& img   = ctx.img;
+    auto&       out   = ctx.out;
+    auto const& slots = ctx.getSlots("StartGamePacket");
+    if (slots.size() > 6) {
+        auto const [size, p, n] = img.getFuncInsns(slots[6]);
+        for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+            auto const add = decAddXUimm(p[i]);
+            if (!add || add->rn == 31 || add->imm < 0x20 || add->imm > 0x40) continue;
+            out.startGamePayloadOff = add->imm;
+            break;
+        }
+        if (out.startGamePayloadOff < 0) {
+            int self = -1;
+            for (size_t i = 0; i < n && i < 24 && p[i] != kInsnRet; ++i) {
+                if (auto m = decMovXReg(p[i]); m && !m->src && m->dst >= 19 && m->dst <= 28) self = m->dst;
+                auto const ld  = decLdrXUimm(p[i]);
+                auto const add = decAddXUimm(p[i]);
+                if (!ld && !add) continue;
+                int const rn  = ld ? ld->rn : add->rn;
+                int const off = ld ? ld->off : add->imm;
+                if ((rn == 0 || rn == self) && off >= 0x20 && off <= 0x48) {
+                    out.startGamePayloadOff = off;
+                    break;
+                }
+            }
+        }
+    }
+    auto const fn =
+        out.cnhHandleStartGameVa ? out.cnhHandleStartGameVa : resolvePacketDispatchSlot(ctx, "StartGamePacket").second;
+    auto const [size, p, n]                                         = img.getFuncInsns(fn, 0x8000);
+    auto const&                                          levelSlots = ctx.getSlots("Level");
+    std::set<std::tuple<uintptr_t, int, int, uintptr_t>> chainMatches;
+    for (size_t i = 0; i < n; ++i) {
+        if (!arm64decode::blrReg(p[i])) continue;
+        int const slot = virtualSlot(p, i);
+        if (slot <= 0 || static_cast<size_t>(slot) >= levelSlots.size()) continue;
+        auto const [leaf, count] = img.getInsns(img.resolveVeneer(levelSlots[slot]), 2);
+        auto const defOff        = arm64decode::timeManagerLoad(leaf, count);
+        if (!defOff || *defOff < 0x20 || *defOff > 0x280) continue;
+        for (size_t j = i + 1; j < n && j <= i + 6; ++j) {
+            if (p[j] == kInsnRet || decBrBlr(p[j]) || decBBl(p[j], fn + j * 4)) break;
+            auto const add = decAddXUimm(p[j]);
+            if (!add || add->rd != 1 || add->rn == 31 || add->imm < 0x400 || add->imm > 0x800) continue;
+            auto const target = nextDirectCall(img, fn + j * 4, std::min<size_t>(4, n - j - 1));
+            if (target && img.funcSize(target) >= 0x80)
+                chainMatches.emplace(levelSlots[slot], *defOff, add->imm, target);
+        }
+    }
+    if (chainMatches.size() == 1) {
+        std::tie(
+            out.levelGetBlockDefinitionsVa,
+            out.levelBlockDefinitionsOff,
+            out.startGameBlockPropertiesOff,
+            out.digestServerBlockPropertiesVa
+        ) = *chainMatches.begin();
+        return;
+    }
+
+    std::set<int> offsets;
+    for (auto callback : registrationCallbacks(ctx, refs)) {
+        auto const [bytes, code, count] = img.getFuncInsns(callback, 32);
+        for (size_t i = 0; i < count && code[i] != kInsnRet; ++i) {
+            auto const ld  = decLdrXUimm(code[i]);
+            auto const add = decAddXUimm(code[i]);
+            int const  off = ld && ld->rn != 31 ? ld->off : add && add->rn != 31 ? add->imm : -1;
+            if (off >= 0x400 && off <= 0x800) offsets.insert(off);
+        }
+    }
+    if (offsets.size() == 1) out.startGameBlockPropertiesOff = *offsets.begin();
+
+    std::set<std::pair<uintptr_t, int>> getters;
+    std::set<std::pair<int, uintptr_t>> digests;
+    for (size_t i = 0; i < n; ++i) {
+        auto const pc = fn + i * 4;
+        if (auto add = decAddXUimm(p[i]); add && add->rd == 1 && add->rn != 31) {
+            for (int off : offsets) {
+                if (add->imm != off && (out.startGamePayloadOff < 0 || add->imm != off + out.startGamePayloadOff))
+                    continue;
+                if (auto target = nextDirectCall(img, pc, 12)) digests.emplace(off, target);
+            }
+        }
+        if (arm64decode::blrReg(p[i])) {
+            int const slot = virtualSlot(p, i);
+            if (slot < 0 || (slot != out.ciGetLevelSlot && slot != out.ciGetLevelConstSlot)) continue;
+        } else {
+            auto const call = decBBl(p[i], pc);
+            if (!call || !call->isBl) continue;
+            auto const target = img.resolveVeneer(call->target);
+            if (target != out.ciGetLevelVa && target != out.ciGetLevelConstVa) continue;
+        }
+        auto const getter        = nextDirectCall(img, pc, 12);
+        auto const [leaf, count] = img.getInsns(getter, 2);
+        if (auto off = arm64decode::timeManagerLoad(leaf, count); off && *off >= 0x20 && *off <= 0x80)
+            getters.emplace(getter, *off);
+    }
+    if (getters.size() == 1) std::tie(out.levelGetBlockDefinitionsVa, out.levelBlockDefinitionsOff) = *getters.begin();
+    if (digests.size() == 1)
+        std::tie(out.startGameBlockPropertiesOff, out.digestServerBlockPropertiesVa) = *digests.begin();
+}
+
+void resolveItemRegistry(ResolveContext& ctx, std::vector<uintptr_t> const& refs) {
+    auto const& img = ctx.img;
+    auto&       out = ctx.out;
+    std::tie(out.cnhHandleItemRegistryPacketSlot, out.cnhHandleItemRegistryPacketVa) =
+        resolvePacketDispatchSlot(ctx, "ItemRegistryPacket");
+    auto const fn           = out.cnhHandleItemRegistryPacketVa;
+    auto const [size, p, n] = img.getFuncInsns(fn);
+    std::set<uintptr_t> applies, builders;
+    for (size_t i = 0; i < n; ++i) {
+        auto const add = decAddXUimm(p[i]);
+        if (!add || add->rd != 1 || add->rn == 31 || (add->imm != 0x30 && add->imm != out.startGamePayloadOff))
+            continue;
+        auto const target = nextDirectCall(img, fn + 4 * i, 16);
+        if (img.funcSize(target) >= 0x40) applies.insert(target);
+    }
+    if (applies.size() == 1) out.itemRegistryApplyVa = *applies.begin();
+
+    auto const& slots = ctx.getSlots("ItemRegistryPacket");
+    if (slots.size() > 6 && ctx.concreteEntry(slots[6])) out.itemRegistryPacketWriteVa = slots[6];
+    for (auto pc : refs) {
+        auto const builder = img.funcBounds(pc).first;
+        if (std::find(slots.begin(), slots.end(), builder) != slots.end()) continue;
+        auto const [bytes, code, count] = img.getFuncInsns(builder);
+        // Require a write through the same cursor that advances by one registry entry.
+        for (size_t i = 0; i < count; ++i) {
+            auto const add = decAddXUimm(code[i]);
+            if (!add || add->rn == 31 || add->rd != add->rn || add->imm != 0x50) continue;
+            for (size_t j = i; j && i - j < 32;) {
+                auto const w = code[--j];
+                if (auto st = decStrXUimm(w); st && st->rn == add->rn && st->off < 0x50) builders.insert(builder);
+                if (auto st = decStpXSigned(w); st && st->rn == add->rn && st->off >= 0 && st->off <= 0x40)
+                    builders.insert(builder);
+            }
+        }
+    }
+    if (builders.size() == 1) out.itemRegistryPacketBuildVa = *builders.begin();
+}
+
+int heightLoadOffset(uint32_t w) {
+    auto const op = w & 0xffc00000u;
+    if (op != 0x79400000u && op != 0x79c00000u && op != 0x79800000u) return -1; // LDRH / LDRSH
+    return static_cast<int>((w >> 10) & 0xfffu) * 2;
+}
+
+void resolveHeightRange(ResolveContext& ctx, std::vector<uintptr_t> const& refs) {
+    auto const&   img = ctx.img;
+    auto&         out = ctx.out;
+    std::set<int> matches;
+    auto          match = [&](int a, int b) {
+        int const lo = std::min(a, b);
+        if (lo >= 0x60 && lo <= 0x140 && std::max(a, b) == lo + 2) matches.insert(lo);
+    };
+    auto anchor = out.dimGetBlockSourceVa ? out.dimGetBlockSourceVa : out.dimensionGetTimeOfDayVa;
+    if (!anchor) {
+        auto const& slots = ctx.getSlots("Dimension");
+        for (size_t i = 2; i < slots.size(); ++i) {
+            if (!ctx.concreteEntry(slots[i]) || img.resolveVeneer(slots[i]) != slots[i]) continue;
+            anchor = slots[i];
+            break;
+        }
+    }
+    if (img.isText(anchor)) {
+        auto const start    = anchor - std::min<uintptr_t>(anchor - img.textRange.start, 0x10000);
+        auto const end      = anchor + std::min<uintptr_t>(img.textRange.end - anchor, 0x10010);
+        auto const [ins, n] = img.getInsns(start, (end - start) / 4);
+        for (size_t i = 0; i + 3 < n; ++i) {
+            if (ins[i + 1] != kInsnRet || ins[i + 3] != kInsnRet || ((ins[i] | ins[i + 2]) & 0x3ffu)) continue;
+            int const a = heightLoadOffset(ins[i]), b = heightLoadOffset(ins[i + 2]);
+            if (a >= 0 && b >= 0) match(a, b);
+        }
+        if (matches.size() == 1) {
+            out.dimensionHeightRangeOff = *matches.begin();
+            return;
+        }
+        matches.clear();
+    }
+    auto handlers = registrationCallbacks(ctx, refs);
+    for (auto pc : refs) handlers.insert(img.funcBounds(pc).first);
+    for (auto fn : handlers) {
+        int prev = -1;
+        for (auto target : directCalls(img, fn)) {
+            auto const [p, n] = img.getInsns(target, 2);
+            int const off     = n == 2 && p[1] == kInsnRet && !(p[0] & 0x3ffu) ? heightLoadOffset(p[0]) : -1;
+            match(prev, off);
+            prev = off;
+        }
+    }
+    if (matches.empty()) {
+        std::set<uintptr_t> sources;
+        if (out.levelChunkPopulateHeightMapVa) sources.insert(out.levelChunkPopulateHeightMapVa);
+        for (auto const& [target, index] : ctx.fusedTextHits.weatherCtorCalls) {
+            auto const pc     = img.textRange.start + index * 4;
+            auto const [p, n] = img.getInsns(pc, 3);
+            if (out.dimensionWeatherOff >= 0 && arm64decode::dimensionWeatherStore(p, n) == out.dimensionWeatherOff)
+                sources.insert(img.funcBounds(pc).first);
+        }
+        for (auto fn : sources) {
+            auto const [size, p, n] = img.getFuncInsns(fn);
+            for (size_t i = 0; i < n; ++i) {
+                int const off = heightLoadOffset(p[i]);
+                if (off < 0x60 || (p[i] & 0x3e0u) == 0x3e0u) continue;
+                for (size_t j = i + 1; j < n && j <= i + 24; ++j) {
+                    if (((p[i] ^ p[j]) & 0x3e0u) == 0) match(off, heightLoadOffset(p[j]));
+                }
+            }
+        }
+    }
+    if (matches.size() == 1) out.dimensionHeightRangeOff = *matches.begin();
+}
+
+void resolveDimensionData(ResolveContext& ctx, std::vector<uintptr_t> const& refs) {
+    auto const& img   = ctx.img;
+    auto&       out   = ctx.out;
+    auto const& slots = ctx.getSlots("DimensionDataPacket");
+    if (slots.size() > 6 && ctx.concreteEntry(slots[6])) out.dimensionDataPacketWriteVa = slots[6];
+    std::tie(out.cnhHandleDimensionDataPacketSlot, out.cnhHandleDimensionDataPacketVa) =
+        resolvePacketDispatchSlot(ctx, "DimensionDataPacket");
+    auto const fn = out.cnhHandleDimensionDataPacketVa;
+    if (!fn) return;
+    std::set<uintptr_t> lookups, singleLookups;
+    for (auto pc : refs) {
+        if (img.funcBounds(pc).first != fn) continue;
+        auto const [size, p, n] = img.getFuncInsns(pc, 37);
+        std::vector<uintptr_t> blTargets;
+        for (size_t i = 1; i < n && blTargets.size() < 2; ++i) {
+            auto const at = pc + 4 * i;
+            if (p[i] == kInsnRet || decBrBlr(p[i])) break;
+            if (decAdrp(p[i], at) && std::find(refs.begin(), refs.end(), at) != refs.end()) break;
+            if (auto b = decBBl(p[i], at); b && b->isBl) blTargets.push_back(img.resolveVeneer(b->target));
+        }
+        if (blTargets.empty()) continue;
+        auto const target = blTargets.back();
+        if (img.isText(target) && !img.isPltStub(target))
+            (blTargets.size() == 2 ? lookups : singleLookups).insert(target);
+    }
+    if (lookups.empty()) lookups.swap(singleLookups);
+    if (lookups.size() != 1) return;
+    auto const lookup             = *lookups.begin();
+    out.dimensionDefGroupLookupVa = lookup;
+
+    // Require a manager method used by the packet handler that calls both the lookup and
+    // one adjacent group method. Adjacency alone cannot distinguish insert from erase.
+    auto const&                               manager = ctx.getSlots("DimensionManager");
+    std::set<std::pair<uintptr_t, uintptr_t>> matches;
+    auto const                                calls = directCalls(img, fn);
+    for (size_t i = 2; i < manager.size(); ++i) {
+        auto const method = img.resolveVeneer(manager[i]);
+        if (std::find(calls.begin(), calls.end(), method) == calls.end()) continue;
+        auto const nested = directCalls(img, method, true);
+        if (std::find(nested.begin(), nested.end(), lookup) == nested.end()) continue;
+        for (auto target : nested) {
+            if (target == lookup || !ctx.concreteEntry(target)) continue;
+            if (img.funcBounds(target).second == lookup || img.funcBounds(lookup).second == target)
+                matches.emplace(target, method);
+        }
+    }
+    if (matches.size() == 1) std::tie(out.dimensionDefGroupInsertVa, out.dimensionManagerRegisterVa) = *matches.begin();
+}
+
+void resolveRegistryAnchors(ResolveContext& ctx) {
+    auto const& img = ctx.img;
+    // World access precedes network resolution. Batch optional RTTI and registration strings here.
+    std::vector<std::pair<std::string, std::string>> names;
+    for (std::string name : {"StartGamePacket", "ItemRegistryPacket", "DimensionDataPacket", "DimensionManager"}) {
+        auto const type = std::to_string(name.size()) + name;
+        if (ctx.getSlots(name.c_str()).empty()) names.emplace_back(name, type);
+        if (name == "DimensionManager" || !ctx.getSlots(("Dispatcher_" + name).c_str()).empty()) continue;
+        for (auto suffix : {"Lb0EE", "Lb1EE"})
+            names.emplace_back("Dispatcher_" + name, "31PacketHandlerDispatcherInstanceI" + type + suffix);
+    }
+    std::vector<std::string_view> queries{"Block Properties", "getHeightRange", "minecraft:overworld"};
+    for (auto const& [key, type] : names) queries.push_back(type);
+    auto cache = img.findRodataCstrExactBatch(queries);
+    for (auto const& [key, type] : names) {
+        if (!ctx.getSlots(key.c_str()).empty()) continue;
+        auto tables = img.resolvePrimaryVtable(type, &cache, false);
+        if (tables.size() == 1) ctx.vtables.insert_or_assign(key, std::move(tables.front()));
+    }
+    std::vector<uintptr_t> targets;
+    for (auto key : {"Block Properties", "getHeightRange", "minecraft:overworld"}) {
+        auto const& hits = cache[key];
+        targets.insert(targets.end(), hits.begin(), hits.end());
+    }
+    auto const item = ctx.vtables.find("ItemRegistryPacket");
+    if (item != ctx.vtables.end()) targets.push_back(item->second.vtable);
+    auto xrefs = img.findAdrpAddXrefsBatch(targets);
+    auto refs  = [&](std::string_view key) {
+        std::vector<uintptr_t> pcs;
+        for (auto va : cache[key]) pcs.insert(pcs.end(), xrefs[va].begin(), xrefs[va].end());
+        return pcs;
+    };
+    resolveStartGame(ctx, refs("Block Properties"));
+    resolveItemRegistry(ctx, xrefs[item == ctx.vtables.end() ? 0 : item->second.vtable]);
+    resolveDimensionData(ctx, refs("minecraft:overworld"));
+    resolveHeightRange(ctx, refs("getHeightRange"));
 }
 
 int immediateArg(uint32_t const* ins, size_t call, uint8_t reg) {
@@ -584,6 +1222,9 @@ void resolveWorldAccessAnchors(ResolveContext& ctx) {
     auto const& slvSlots = ctx.getSlots("ServerLevel");
     auto const& clvSlots = ctx.getSlots("ClientLevel");
     auto const& lrpSlots = ctx.getSlots("LevelRendererPlayer");
+
+    resolveActorList(img, out, clvSlots.empty() ? ctx.getSlots("Level") : clvSlots);
+    resolvePlayerEnumeration(ctx);
 
     auto const& exactCache = ctx.exactCache;
 
@@ -921,6 +1562,7 @@ void resolveWorldAccessAnchors(ResolveContext& ctx) {
         resolveUuidLookup(img, out, slvSlots, fusedTextHits.componentHashes);
         resolveDimensionRequest(img, out, ctx.getSlots("ServerPlayer"), slvSlots);
     }
+    resolveRegistryAnchors(ctx);
 
     // B0t) Dimension::getTimeOfDay(int, float). Optional: a miss is a note.
     // Unique Dimension vtable slot converting tick time into sky phase via `movz w?, #24000`,

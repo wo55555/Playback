@@ -4,6 +4,7 @@
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/util/PathUtf8.h"
 #include "playback/platform/android/mc/AddressNorm.h"
+#include "playback/platform/android/mc/WorldConfiguration.h"
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
 #include "playback/ports/PlatformHost.h"
 
@@ -298,6 +299,11 @@ void AndroidGameRuntime::launchReplayWorldAsync(
             finish(false, "launch cancelled");
             return;
         }
+        // LevelSettings only carries the spawn position. Non-overworld transitions run after join.
+        if (spec.initialDimensionId < 0) {
+            finish(false, "Invalid initial dimension");
+            return;
+        }
         if (!isSanePtr(ci)) {
             finish(false, "ClientInstance unavailable");
             return;
@@ -391,6 +397,7 @@ void AndroidGameRuntime::launchReplayWorldAsync(
             host->log(
                 ports::LogLevel::Info,
                 "AndroidGameRuntime: launched replay world id=" + levelId + " name=" + sanitizedName
+                    + " initialDimension=" + std::to_string(spec.initialDimensionId)
             );
         }
         finish(true, {});
@@ -632,6 +639,40 @@ bool AndroidGameRuntime::applyPersistentItemUpdateOnGameThread(core::format::Per
 }
 
 // Dimension state, teleport and acknowledgement
+
+bool AndroidGameRuntime::hasDimensionProfileBinding() const noexcept {
+    auto const& a = mDetourAnchors;
+    return !mStopping.load(std::memory_order_acquire) && a.hasDimensionProfileAnchors() && a.ciGetLevelVa != 0
+        && a.clientLevelGetDimensionVa != 0;
+}
+
+std::pair<int32_t, int32_t>
+AndroidGameRuntime::readDimensionHeightRange(int32_t dimensionId, bool* outDegraded) const noexcept {
+    auto const& a = mDetourAnchors;
+    if (dimensionId >= 0 && isOnGameThread() && hasDimensionProfileBinding() && isCodePtrInImage(a.ciGetLevelVa, a)
+        && isCodePtrInImage(a.clientLevelGetDimensionVa, a)) {
+        void* const ci    = mClientInstance.load(std::memory_order_acquire);
+        void* const level = isSanePtr(ci) ? reinterpret_cast<CiPtrFn>(mc::stripTag(a.ciGetLevelVa))(ci) : nullptr;
+        if (isSanePtr(level)) {
+            auto const        lookup = reinterpret_cast<GetDimensionFn>(mc::stripTag(a.clientLevelGetDimensionVa));
+            WeakRefSret const ref    = lookup(level, dimensionId);
+            int16_t           range[2]{};
+            if (isSanePtr(ref.ptr)
+                && readProcessMemory(
+                    reinterpret_cast<uintptr_t>(ref.ptr) + a.dimensionHeightRangeOff,
+                    sizeof(range),
+                    range
+                )
+                && range[0] < range[1] && range[0] >= -2048 && range[1] <= 2048) {
+                if (outDegraded) *outDegraded = false;
+                return {range[0], range[1]};
+            }
+        }
+    }
+    auto const bounds = mc::WorldConfigurationStore{}.resolveHeightBounds(dimensionId);
+    if (outDegraded) *outDegraded = true;
+    return {bounds.minY, bounds.maxY};
+}
 
 bool AndroidGameRuntime::canChangeDimension() const noexcept {
     return !mStopping.load(std::memory_order_acquire) && mDetourAnchors.hasDimensionTeleportHooks()

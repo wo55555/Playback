@@ -1,10 +1,13 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
 #include "playback/platform/android/mc/AddressNorm.h"
+#include "playback/platform/android/mc/EntityDeltaState.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
+#include "playback/platform/android/runtime/AndroidNativePacketRemap.h"
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
 
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/ReplayTypes.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 
@@ -12,18 +15,244 @@
 #include <pl/memory/Hook.hpp>
 #endif
 
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace playback::platform::android {
 
 using namespace detail;
+
+namespace {
+
+void* clientLevel(void* ci, AndroidGameAnchors const& a) {
+    if (!isSanePtr(ci) || !isCodePtrInImage(a.ciGetLevelVa, a)) return nullptr;
+    auto* level = reinterpret_cast<CiPtrFn>(mc::stripTag(a.ciGetLevelVa))(ci);
+    return isSanePtr(level) ? level : nullptr;
+}
+
+template <class T>
+bool readComponent(uintptr_t actor, uint32_t id, T& value) {
+    return probeEntityComponentBytes(readProcessMemory, actor, id, sizeof(T), 0, &value, sizeof(T)).stage
+        == ProbeStage::ok;
+}
+
+struct ActorTransform {
+    StateVectorData*   state{};
+    ActorRotationData* rotation{};
+};
+
+bool liveTransform(void* actor, AndroidGameAnchors const& a, ActorTransform& transform) {
+    if (!isSanePtr(actor) || a.actorRemovedOff < 0 || a.actorIsAliveSlot < 0 || a.actorStateVectorOff < 0
+        || a.actorRotationOff < 0)
+        return false;
+    auto const addr = mc::stripTag(reinterpret_cast<uintptr_t>(actor));
+    uint8_t    removed{};
+    if (!readProcessMemory(addr + a.actorRemovedOff, sizeof(removed), &removed) || removed) return false;
+    auto const alive = resolveInstanceVtableFn(actor, a.actorIsAliveSlot, 0, a);
+    if (!alive || !reinterpret_cast<ActorBoolFn>(alive)(actor)) return false;
+    transform.state    = readField<StateVectorData*>(actor, a.actorStateVectorOff);
+    transform.rotation = readField<ActorRotationData*>(actor, a.actorRotationOff);
+    return isSanePtr(transform.state) && isSanePtr(transform.rotation);
+}
+
+template <class Visit>
+void visitLiveActors(void* ci, AndroidGameAnchors const& a, void* deleteFn, int32_t dimension, Visit visit) {
+    if (!deleteFn || dimension < 0 || !isCodePtrInImage(a.levelGetRuntimeActorListVa, a)) return;
+    auto* level = clientLevel(ci, a);
+    if (!level) return;
+    auto const vec = reinterpret_cast<LevelGetRuntimeActorListFn>(mc::stripTag(a.levelGetRuntimeActorListVa))(level);
+    std::unique_ptr<void, DeleteVoidFn> storage(vec.begin, reinterpret_cast<DeleteVoidFn>(deleteFn));
+    if (!isSanePtr(vec.begin) || vec.end < vec.begin || vec.end > vec.cap) return;
+    std::unordered_set<int64_t>  uniqueIds;
+    std::unordered_set<uint64_t> runtimeIds;
+    for (auto it = vec.begin; it != vec.end; ++it) {
+        auto*          actor = *it;
+        ActorTransform transform;
+        if (!liveTransform(actor, a, transform)) continue;
+        auto const addr = mc::stripTag(reinterpret_cast<uintptr_t>(actor));
+        auto const dim  = probeDimensionTypeComponent(readProcessMemory, addr);
+        if (dim.stage != ProbeStage::ok || dim.value != static_cast<uint32_t>(dimension)) continue;
+        game::LiveActorSnapshot snap;
+        uint32_t                type{};
+        if (!readComponent(addr, kActorUniqueIdComponentId, snap.uniqueId)
+            || !readComponent(addr, kRuntimeIdComponentId, snap.runtimeId)
+            || !readComponent(addr, kActorTypeComponentId, type) || !snap.uniqueId || snap.uniqueId == -1
+            || !snap.runtimeId || snap.runtimeId == UINT64_MAX || uniqueIds.contains(snap.uniqueId)
+            || runtimeIds.contains(snap.runtimeId))
+            continue;
+        StateVectorData   state;
+        ActorRotationData rotation;
+        if (!readProcessMemory(mc::stripTag(reinterpret_cast<uintptr_t>(transform.state)), sizeof(state), &state)
+            || !readProcessMemory(
+                mc::stripTag(reinterpret_cast<uintptr_t>(transform.rotation)),
+                sizeof(rotation),
+                &rotation
+            )
+            || !std::isfinite(state.pos.x) || !std::isfinite(state.pos.y) || !std::isfinite(state.pos.z)
+            || !std::isfinite(rotation.yaw) || !std::isfinite(rotation.pitch))
+            continue;
+        uniqueIds.insert(snap.uniqueId);
+        runtimeIds.insert(snap.runtimeId);
+        auto const vt    = mc::stripTag(readField<uintptr_t>(actor, 0));
+        snap.dimensionId = dimension;
+        snap.isPlayer    = vt == mc::stripTag(a.vtableLocalPlayer) || vt == mc::stripTag(a.vtableRemotePlayer)
+                     || vt == mc::stripTag(a.vtablePlayer);
+        snap.typeId   = snap.isPlayer ? "minecraft:player" : std::to_string(type);
+        snap.position = {state.pos.x, state.pos.y, state.pos.z};
+        snap.yaw = snap.headYaw = rotation.yaw;
+        snap.pitch              = rotation.pitch;
+        visit(actor, std::move(snap));
+    }
+}
+
+} // namespace
+
+bool AndroidGameRuntime::hasActorEnumerationBinding() const noexcept {
+    return !mStopping.load() && mDetourAnchors.hasActorEnumerationAnchors() && mDetourAnchors.ciGetLevelVa != 0;
+}
+
+std::vector<game::LiveActorSnapshot> AndroidGameRuntime::enumerateLiveActorsOnGameThread(int32_t dimension) const {
+    std::vector<game::LiveActorSnapshot> out;
+    if (!isOnGameThread() || !hasActorEnumerationBinding()) return out;
+    visitLiveActors(
+        mClientInstance.load(),
+        mDetourAnchors,
+        mcDeleteFn(),
+        dimension,
+        [&](void*, game::LiveActorSnapshot snap) { out.push_back(std::move(snap)); }
+    );
+    return out;
+}
+
+std::vector<game::SerializedPacketData>
+AndroidGameRuntime::captureLiveActorSpawnPackets(int32_t dimension, game::LocalPlayerRemapData const& remap) const {
+    std::vector<game::SerializedPacketData> out;
+    if (!isOnGameThread() || !hasActorEnumerationBinding() || !isPacketCodecReady()) return out;
+    auto const&                 a        = mDetourAnchors;
+    auto*                       deleteFn = mcDeleteFn();
+    ports::LocalPlayerRemapSpec spec;
+    spec.sourceUniqueId  = remap.sourceUniqueId;
+    spec.sourceRuntimeId = remap.sourceRuntimeId;
+    spec.targetUniqueId  = remap.targetUniqueId;
+    spec.targetRuntimeId = remap.targetRuntimeId;
+    if (remap.sourceUuid) spec.sourceUuid = std::to_array(remap.sourceUuid->bytes);
+    spec.targetUuid = std::to_array(remap.targetUuid.bytes);
+    visitLiveActors(
+        mClientInstance.load(),
+        a,
+        deleteFn,
+        dimension,
+        [&](void* actor, game::LiveActorSnapshot const& snap) {
+            auto const create = resolveInstanceVtableFn(actor, a.actorTryCreateAddActorPacketSlot, 0, a);
+            if (!create) return;
+            auto const owned = reinterpret_cast<ActorTryCreateAddActorPacketFn>(create)(actor);
+            auto*      pkt   = owned.ptr;
+            if (!isSanePtr(pkt)) return;
+            // Owned packets may carry a proxy vtable. Its deleting destructor still owns the allocation.
+            auto const destroy = [](void* packet) noexcept {
+                auto const* vt = readField<uintptr_t const*>(packet, 0);
+                reinterpret_cast<DeleteVoidFn>(mc::stripTag(vt[1]))(packet);
+            };
+            std::unique_ptr<void, decltype(destroy)> guard(pkt, destroy);
+            int const                                id = getPacketId(pkt, a);
+            if (id <= 0 || id > UINT16_MAX) return;
+            auto const packetId = static_cast<uint16_t>(id);
+            auto const status   = remapNativePacketInPlaceStatus(
+                packetId,
+                static_cast<uint8_t*>(pkt),
+                a.packets,
+                spec,
+                reinterpret_cast<McFreeFn>(deleteFn)
+            );
+            using Status = ports::LocalPlayerRemapStatus;
+            if (status == Status::Failed || status == Status::Unsupported) return;
+            if ((spec.sourceUniqueId == snap.uniqueId || spec.sourceRuntimeId == snap.runtimeId)
+                && status != Status::Remapped)
+                return;
+            auto payload = writeNativePacket(pkt);
+            if (!payload.empty()) out.push_back({packetId, std::move(payload), getPacketSerializationMode(pkt, a)});
+        }
+    );
+    return out;
+}
+
+bool AndroidGameRuntime::applyEntityMoveSampleOnGameThread(game::EntityMoveSampleData const& sample) {
+    auto const& a = mDetourAnchors;
+    if (!isOnGameThread() || mStopping.load() || !mc::isValidMoveSample(sample)
+        || !isCodePtrInImage(a.levelFetchEntityVa, a))
+        return false;
+    auto* level = clientLevel(mClientInstance.load(), a);
+    if (!level) return false;
+    using Fetch = void* (*)(void*, int64_t, bool);
+    auto* actor = reinterpret_cast<Fetch>(mc::stripTag(a.levelFetchEntityVa))(level, sample.actorUniqueId, false);
+    ActorTransform t;
+    if (!liveTransform(actor, a, t)) return false;
+    Vec3Data const pos{sample.x, sample.y, sample.z};
+    Vec2Data const rot{sample.pitch, sample.yaw};
+    auto const     previous = t.state->pos;
+    auto const     oldRot   = *t.rotation;
+    if (isCodePtrInImage(a.actorSetPosVa, a))
+        reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(actor, &pos);
+    if (isCodePtrInImage(a.actorSetRotVa, a))
+        reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(actor, &rot);
+    *t.state    = {pos, previous, {}};
+    *t.rotation = {sample.pitch, sample.yaw, oldRot.pitch, oldRot.yaw};
+    return true;
+}
+
+bool AndroidGameRuntime::resetEntityInterpolationOnGameThread(uint64_t runtimeId) {
+    auto const& a = mDetourAnchors;
+    if (!isOnGameThread() || mStopping.load() || !runtimeId || runtimeId == UINT64_MAX
+        || !isCodePtrInImage(a.levelGetRuntimeEntityVa, a))
+        return false;
+    auto* level = clientLevel(mClientInstance.load(), a);
+    if (!level) return false;
+    using GetRuntime = void* (*)(void*, uint64_t, bool);
+    auto* actor      = reinterpret_cast<GetRuntime>(mc::stripTag(a.levelGetRuntimeEntityVa))(level, runtimeId, false);
+    ActorTransform t;
+    if (!liveTransform(actor, a, t)) return false;
+    // Capture the address of the final checked read, never pass a copy to stop().
+    uint8_t component[40]{};
+    void*   interpolator{};
+    auto    reader = [&](uintptr_t address, size_t bytes, void* out) {
+        if (!readProcessMemory(address, bytes, out)) return false;
+        if (out == component) interpolator = reinterpret_cast<void*>(address);
+        return true;
+    };
+    auto const probe = probeEntityComponentBytes(
+        reader,
+        mc::stripTag(reinterpret_cast<uintptr_t>(actor)),
+        0x02BC1330u,
+        sizeof(component),
+        0,
+        component,
+        sizeof(component)
+    );
+    if (probe.stage == ProbeStage::ok && isSanePtr(interpolator)) {
+        constexpr int32_t activeOffset = 36;
+        if (isCodePtrInImage(a.movementInterpolatorStopVa, a))
+            reinterpret_cast<MovementInterpolatorStopFn>(mc::stripTag(a.movementInterpolatorStopVa))(interpolator);
+        else if (component[activeOffset] == 1) writeField<uint8_t>(interpolator, activeOffset, 0);
+        else if (component[activeOffset] != 0) return false;
+    } else if (probe.stage != ProbeStage::typeNotRegistered && probe.stage != ProbeStage::versionMismatch
+               && probe.stage != ProbeStage::pageOutOfRange && probe.stage != ProbeStage::pageNull)
+        return false;
+    t.state->posPrev      = t.state->pos;
+    t.state->posDelta     = {};
+    t.rotation->prevPitch = t.rotation->pitch;
+    t.rotation->prevYaw   = t.rotation->yaw;
+    return true;
+}
 
 void AndroidGameRuntime::setWorldEntitiesProvider(WorldEntitiesProvider provider) {
     std::lock_guard lock(mWorldEntitiesProviderMutex);
@@ -91,7 +320,27 @@ std::vector<state::ViewportEntityView> AndroidGameRuntime::queryWorldEntities() 
     localPlayer.player   = true;
     localPlayer.mob      = false;
     localPlayer.filter   = 0;
-    return {std::move(localPlayer)};
+    std::vector<state::ViewportEntityView> out;
+    out.push_back(std::move(localPlayer));
+    if (!isOnGameThread() || !hasActorEnumerationBinding()) return out;
+    auto const local = readLocalIdentity();
+    for (auto const& actor : enumerateLiveActorsOnGameThread(readLocalDimensionId())) {
+        if (local.uniqueId == actor.uniqueId || local.runtimeId == actor.runtimeId) continue;
+        state::ViewportEntityView view{};
+        view.choice    = core::replay::makeEntityChoice(actor.uniqueId);
+        view.label     = actor.displayName.empty() ? actor.typeId : actor.displayName;
+        view.x         = actor.position.x;
+        view.y         = actor.position.y;
+        view.z         = actor.position.z;
+        view.height    = 1.8f;
+        view.distance  = std::hypot(view.x - pose.x, view.y - pose.y, view.z - pose.z);
+        view.player    = actor.isPlayer;
+        view.mob       = !actor.isPlayer;
+        using Category = core::replay::EntityFilterCategory;
+        view.filter    = static_cast<uint8_t>(actor.isPlayer ? Category::Players : Category::Other);
+        out.push_back(std::move(view));
+    }
+    return out;
 }
 
 AndroidGameRuntime::RawOpaqueVector AndroidGameRuntime::onExtractRenderTextObjects(

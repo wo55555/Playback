@@ -1,6 +1,8 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/platform/android/mc/AddressNorm.h"
+#include "playback/platform/android/mc/ChunkInjectionQueue.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
 #include "playback/ports/PlatformHost.h"
@@ -21,6 +23,142 @@
 namespace playback::platform::android {
 
 using namespace detail;
+
+namespace {
+
+void* resolveDimensionChunkSource(
+    void*                     clientInstance,
+    AndroidGameAnchors const& a,
+    int32_t                   dimensionId,
+    void**                    outLevel,
+    void**                    outDimension
+) noexcept {
+    if (outLevel) *outLevel = nullptr;
+    if (outDimension) *outDimension = nullptr;
+    if (!isSanePtr(clientInstance) || dimensionId < 0 || a.dimensionChunkSourceOff < 0
+        || !isCodePtrInImage(a.ciGetLevelVa, a))
+        return nullptr;
+    void* const level = reinterpret_cast<CiPtrFn>(mc::stripTag(a.ciGetLevelVa))(clientInstance);
+    if (!isSanePtr(level)) return nullptr;
+    auto const lookup = reinterpret_cast<GetDimensionFn>(
+        resolveInstanceVtableFn(level, a.clientLevelGetDimensionSlot, a.clientLevelGetDimensionVa, a)
+    );
+    if (!lookup) return nullptr;
+    WeakRefSret const dim = lookup(level, dimensionId);
+    if (!isSanePtr(dim.ptr)) return nullptr;
+    void* const source = readField<void*>(dim.ptr, a.dimensionChunkSourceOff);
+    if (!isSanePtr(source)) return nullptr;
+    if (outLevel) *outLevel = level;
+    if (outDimension) *outDimension = dim.ptr;
+    return source;
+}
+
+ScopedMcSharedPtr fetchExistingLevelChunk(void* source, AndroidGameAnchors const& a, int32_t x, int32_t z) noexcept {
+    if (!isSanePtr(source)) return ScopedMcSharedPtr{AndroidGameRuntime::RawSharedPtr{}};
+    auto const         fetch = reinterpret_cast<GetExistingChunkFn>(resolveInstanceVtableFn(
+        source,
+        a.networkChunkSourceGetExistingChunkSlot,
+        a.networkChunkSourceGetExistingChunkVa,
+        a
+    ));
+    ChunkPosData const pos{x, z};
+    return ScopedMcSharedPtr{fetch ? fetch(source, &pos) : AndroidGameRuntime::RawSharedPtr{}};
+}
+
+} // namespace
+
+bool AndroidGameRuntime::hasChunkSourceBinding() const noexcept {
+    auto const& a = mDetourAnchors;
+    return !mStopping.load() && a.hasChunkSourceAnchors() && a.ciGetLevelVa && a.clientLevelGetDimensionVa;
+}
+
+bool AndroidGameRuntime::hasSubChunkRequestBinding() const noexcept {
+    return !mStopping.load() && mDetourAnchors.hasSubChunkRequestAnchors();
+}
+
+bool AndroidGameRuntime::hasChunkDirtyBinding() const noexcept {
+    return !mStopping.load() && mDetourAnchors.hasChunkDirtyAnchors() && mDetourAnchors.ciGetLevelRendererVa;
+}
+
+bool AndroidGameRuntime::hasResidentChunk(int32_t dim, int32_t x, int32_t z) const noexcept {
+    if (!isOnGameThread() || !hasChunkSourceBinding()) return false;
+    auto const& a      = mDetourAnchors;
+    auto*       source = resolveDimensionChunkSource(mClientInstance.load(), a, dim, nullptr, nullptr);
+    auto const  chunk  = fetchExistingLevelChunk(source, a, x, z);
+    return isSanePtr(chunk.sp.ptr);
+}
+
+bool AndroidGameRuntime::applyNativeSubChunkPayload(game::SubChunkPayload const& p) {
+    if (!isOnGameThread() || !mc::validateSubChunkPayload(p) || !hasSubChunkDirectHooks()
+        || !hasSubChunkRequestBinding() || !hasChunkDirtyBinding()
+        || !hasResidentChunk(p.dimensionId, p.chunkX, p.chunkZ))
+        return false;
+    // Reset/uniform helpers require a borrowed Block*. Let the native decoder resolve air and palette entries.
+    auto const layout =
+        mDetourAnchors.packets.subChunkIsCerealLayout ? mc::SubChunkWireLayout::Cereal : mc::SubChunkWireLayout::Legacy;
+    auto const wire = mc::buildSubChunkWirePacket(p, layout);
+    if (wire.empty() || !injectPacketOnGameThread(core::protocol::PacketIds::SubChunkPacket, wire)) return false;
+    return notifySubChunkRequestManager(p.dimensionId, p.chunkX, p.chunkZ, p.subChunkY)
+        && markChunkDirty(p.dimensionId, p.chunkX, p.chunkZ);
+}
+
+bool AndroidGameRuntime::notifySubChunkRequestManager(int32_t dim, int32_t x, int32_t z, int8_t sy) {
+    auto const& a = mDetourAnchors;
+    if (!isOnGameThread() || !hasChunkSourceBinding() || !hasSubChunkRequestBinding()
+        || !isCodePtrInImage(a.clientLevelOnSubChunkLoadedVa, a))
+        return false;
+    void*      level{};
+    auto*      source = resolveDimensionChunkSource(mClientInstance.load(), a, dim, &level, nullptr);
+    auto const chunk  = fetchExistingLevelChunk(source, a, x, z);
+    if (!isSanePtr(chunk.sp.ptr)) return false;
+    reinterpret_cast<OnSubChunkLoadedFn>(mc::stripTag(a.clientLevelOnSubChunkLoadedVa))(
+        level,
+        source,
+        chunk.sp.ptr,
+        sy,
+        false
+    );
+    return true;
+}
+
+bool AndroidGameRuntime::markChunkDirty(int32_t dim, int32_t x, int32_t z) {
+    auto const& a = mDetourAnchors;
+    if (!isOnGameThread() || !hasChunkSourceBinding() || !hasChunkDirtyBinding() || x < INT32_MIN / 16
+        || x > INT32_MAX / 16 || z < INT32_MIN / 16 || z > INT32_MAX / 16
+        || !isCodePtrInImage(a.levelChunkRecomputeHeightMapVa, a) || !isCodePtrInImage(a.ciGetLevelRendererVa, a)
+        || !isCodePtrInImage(a.levelRendererGetRenderChunkCoordinatorVa, a)
+        || !isCodePtrInImage(a.renderChunkCoordinatorSetDirtyVa, a))
+        return false;
+    void* const ci     = mClientInstance.load();
+    auto*       source = resolveDimensionChunkSource(ci, a, dim, nullptr, nullptr);
+    auto const  chunk  = fetchExistingLevelChunk(source, a, x, z);
+    if (!isSanePtr(chunk.sp.ptr)) return false;
+    reinterpret_cast<LevelChunkRecomputeHeightMapFn>(mc::stripTag(a.levelChunkRecomputeHeightMapVa))(
+        chunk.sp.ptr,
+        true
+    );
+    void* const renderer = reinterpret_cast<CiPtrFn>(mc::stripTag(a.ciGetLevelRendererVa))(ci);
+    if (!isSanePtr(renderer)) return false;
+    ScopedMcSharedPtr const coordinator{
+        reinterpret_cast<GetRenderChunkCoordinatorFn>(mc::stripTag(a.levelRendererGetRenderChunkCoordinatorVa))(
+            renderer,
+            dim
+        )
+    };
+    if (!isSanePtr(coordinator.sp.ptr)) return false;
+    auto const [minY, maxY] = readDimensionHeightRange(dim);
+    if (maxY < minY) return false;
+    BlockPosData const lo{x * 16, minY, z * 16};
+    BlockPosData const hi{lo.x + 15, maxY, lo.z + 15};
+    reinterpret_cast<RenderChunkSetDirtyFn>(mc::stripTag(a.renderChunkCoordinatorSetDirtyVa))(
+        coordinator.sp.ptr,
+        &lo,
+        &hi,
+        false,
+        false
+    );
+    return true;
+}
 
 void* AndroidGameRuntime::localBlockSourceOnGameThread() const {
     auto const& a  = mDetourAnchors;
