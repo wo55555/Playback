@@ -86,6 +86,25 @@ struct State {
     std::deque<std::shared_ptr<Recording>>           recordings;
     std::size_t                                      receiptCount{};
     bool                                             resetting{};
+    bool                                             released{};
+    bool                                             captureConfigured{};
+    fake::RecordingInputs                            inputs;
+    fake::RecordingState                             recording;
+    std::map<std::string, Error>                     failures;
+    TerrainCaptureOutput                             reconstructed;
+    TerrainCaptureOutput                             stagedTerrain;
+    RecordingTickDeltaData                           persistent;
+    std::map<std::int32_t, RecordingTickDeltaData>   stagedUpdates;
+
+    std::optional<Error>
+    check(const char* primitive, const CapabilityState* cap = nullptr, std::optional<WorldGuard> guard = {}) {
+        trace.emplace_back(primitive);
+        if (released || resetting) return error(ErrorCode::Rejected, primitive, "context closed");
+        if (guard && *guard != session.guard) return stale(primitive);
+        if (cap && !cap->available) return unavailable(*cap, primitive);
+        if (auto failure = failures.extract(primitive)) return std::move(failure.mapped());
+        return std::nullopt;
+    }
 
     State() {
         session.guard.generation = generation;
@@ -112,6 +131,8 @@ struct State {
     void changeSession(const SessionState& next) {
         if (session.guard != next.guard) {
             overrides = {};
+            recording.cachedCamera.reset();
+            recording.rotationGuard.reset();
             while (!picks.empty()) finishPick(error(ErrorCode::Cancelled, "requestBlockPick", "world changed"));
         }
         session = next;
@@ -217,8 +238,8 @@ bool finishAudio(Context& c, Lock& lock, TaskOutcome outcome) {
     return true;
 }
 
-template <class Arg>
-void emit(Context& c, Lock& lock, std::function<void(const Arg&)> IngressCallbacks::* member, const Arg& arg) {
+template <class Handler, class Arg>
+void emit(Context& c, Lock& lock, Handler IngressCallbacks::* member, const Arg& arg) {
     auto callbacks = c.ingress;
     if (!callbacks || !((*callbacks).*member)) return;
     c.dispatch(lock, [&] {
@@ -274,6 +295,64 @@ std::string gameVersion(Context& c) {
     Lock lock(c.mutex);
     return c.version;
 }
+std::int32_t protocolVersion(Context& c) {
+    Lock lock(c.mutex);
+    return c.inputs.protocolVersion;
+}
+Status beginRecordingPackCapture(Context& c, std::string_view path) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.packEmbedding)) return *e;
+    if (c.recording.stagingDir) return c.error(ErrorCode::Busy, __func__, "pack capture active");
+    c.recording.stagingDir.emplace(path);
+    c.recording.packsAborted.reset();
+    c.recording.configPackets.clear();
+    return okStatus();
+}
+Status observeRecordingPackConfigPackets(
+    Context&                                                                c,
+    const std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>>& packets
+) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.packEmbedding)) return *e;
+    if (!c.recording.stagingDir) return c.error(ErrorCode::Rejected, __func__, "no pack capture");
+    auto& saved = c.recording.configPackets;
+    saved.insert(saved.end(), packets.begin(), packets.end());
+    return okStatus();
+}
+Status cancelRecordingPackCapture(Context& c, bool aborted) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__)) return *e;
+    c.recording.packsAborted = aborted;
+    c.recording.stagingDir.reset();
+    c.recording.configPackets.clear();
+    return okStatus();
+}
+Result<PackExportOutput> takeRecordingPackExport(Context& c) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.packEmbedding)) return *e;
+    if (!c.recording.stagingDir) return c.error(ErrorCode::Rejected, __func__, "no pack capture");
+    PackExportOutput output;
+    output.finalizeStagedPacks = [](std::string_view) {};
+    output.writeResourcePacks  = [entries = c.inputs.packEntries, count = c.inputs.packCount](
+                                    std::string_view,
+                                    const PackExportOutput::EntryWriter& write,
+                                    std::size_t&                         packs,
+                                    std::size_t&                         written,
+                                    std::uint64_t&                       bytes
+                                ) {
+        packs   = 0;
+        written = 0;
+        bytes   = 0;
+        for (const auto& [name, data] : entries) {
+            if (!write || !write(name, data.data(), data.size())) return;
+            ++written;
+            bytes += data.size();
+        }
+        packs = count;
+    };
+    c.recording.stagingDir.reset();
+    return output;
+}
 std::string platformName(Context& c) {
     Lock lock(c.mutex);
     return c.platform;
@@ -321,7 +400,7 @@ Result<Ticket> postToGameThread(
 ) {
     Lock lock(c.mutex);
     if (!task || !completion) return c.error(ErrorCode::InvalidArgument, __func__, "missing callback");
-    if (c.resetting) return c.error(ErrorCode::Rejected, __func__, "reset in progress");
+    if (c.resetting || c.released) return c.error(ErrorCode::Rejected, __func__, "context closed");
     if (guard != c.session.guard) return c.stale(__func__);
     if (!c.caps.clientTick.available) return c.unavailable(c.caps.clientTick, __func__);
     auto ticket = c.issue();
@@ -352,6 +431,17 @@ Status probeStartup(Context& c) {
     Lock lock(c.mutex);
     c.trace.emplace_back(__func__);
     ++c.caps.revision;
+    if (c.released && isOk(c.probe)) {
+        if (!c.settled() || c.ingress || c.resetting || c.renderer)
+            return c.error(ErrorCode::Busy, __func__, "context still active");
+        ++c.generation;
+        if (c.generation == c.session.guard.generation) ++c.generation;
+        c.session.guard.generation = c.generation;
+        c.sequence                 = 0;
+        c.results.clear();
+        c.nextPick.reset();
+        c.released = false;
+    }
     return c.probe;
 }
 CapabilitySnapshot capabilitySnapshot(Context& c) {
@@ -369,9 +459,10 @@ SessionState sessionState(Context& c) {
 Status installIngress(Context& c, IngressCallbacks callbacks) {
     Lock lock(c.mutex);
     c.trace.emplace_back(__func__);
-    if (c.ingress || c.resetting) return c.error(ErrorCode::Busy, __func__, "ingress unavailable");
+    if (c.ingress || c.resetting || c.released) return c.error(ErrorCode::Busy, __func__, "ingress unavailable");
     if (!callbacks.onClientTick && !callbacks.onPacket && !callbacks.onSessionChanged
-        && !callbacks.onCapabilitiesChanged)
+        && !callbacks.onCapabilitiesChanged && !callbacks.onClientUpdate && !callbacks.onDimensionTransitionPending
+        && !callbacks.onLocalViewFrame && !callbacks.onMemorySound)
         return c.error(ErrorCode::InvalidArgument, __func__, "missing callbacks");
     if (callbacks.onClientTick && !c.caps.clientTick.available) return c.unavailable(c.caps.clientTick, __func__);
     c.ingress = std::make_shared<IngressCallbacks>(std::move(callbacks));
@@ -399,10 +490,37 @@ Status sendPacketToClient(Context& c, WorldGuard guard, std::uint32_t, const std
     ++c.packets;
     return okStatus();
 }
+Status setPacketCaptureEnabled(Context& c, bool enabled) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, enabled ? &c.caps.packetCapture : nullptr)) return *e;
+    c.recording.packetCaptureEnabled = enabled;
+    c.captureConfigured              = true;
+    return okStatus();
+}
+Status setCapturePaused(Context& c, bool paused) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, paused ? &c.caps.packetCapture : nullptr)) return *e;
+    c.recording.paused = paused;
+    return okStatus();
+}
+Status setReplayIsolation(Context& c, bool enabled) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, enabled ? &c.caps.clientTick : nullptr)) return *e;
+    c.recording.replayIsolation = enabled;
+    return okStatus();
+}
 Status releaseResources(Context& c) {
     Lock lock(c.mutex);
     c.trace.emplace_back(__func__);
     if (!c.settled() || c.ingress) return c.error(ErrorCode::Busy, __func__, "context still active");
+    c.released          = true;
+    c.captureConfigured = false;
+    c.recording         = {};
+    c.reconstructed     = {};
+    c.stagedTerrain     = {};
+    c.persistent        = {};
+    c.stagedUpdates.clear();
+    c.failures.clear();
     c.overrides = {};
     c.input     = {};
     c.hideHud   = false;
@@ -413,6 +531,269 @@ Status releaseResources(Context& c) {
 } // namespace client
 
 namespace world {
+namespace {
+void clearTerrain(Context& c) {
+    c.recording.stagedDimension.reset();
+    c.recording.terrainPacket.reset();
+    c.reconstructed = {};
+    c.stagedTerrain = {};
+}
+void clearEntities(Context& c) {
+    c.recording.entityPacket.reset();
+    c.recording.pinnedPose.reset();
+    c.recording.remapSpec = {};
+    c.persistent          = {};
+    c.stagedUpdates.clear();
+}
+void invalidate(Context& c) {
+    c.recording.rotationGuard.reset();
+    c.recording.committed.reset();
+    c.recording.dirtyPackets.clear();
+}
+std::optional<Error>
+checkRequest(Context& c, const char* name, WorldGuard guard, const WorldSnapshotStepRequest& request) {
+    if (auto e = c.check(name, &c.caps.worldSnapshot, guard)) return e;
+    if (request.dimensionId != guard.dimensionId || c.recording.session != request.session) return c.stale(name);
+    return std::nullopt;
+}
+WorldSnapshotStepResult
+step(Context& c, const WorldSnapshotStepRequest& request, const std::optional<WorldSnapshotStepResult>& fixture) {
+    c.recording.lastRequest   = request;
+    c.recording.workersActive = true;
+    if (fixture) return *fixture;
+    WorldSnapshotStepResult result;
+    if (!c.session.worldReady) return result;
+    result.status               = WorldSnapshotStatus::Ready;
+    result.configurationPackets = request.configurationPackets;
+    auto& ctx                   = result.context;
+    ctx.dimensionId = result.dimensionId = request.dimensionId;
+    ctx.dimensionName                    = c.session.dimensionName;
+    ctx.dimensionMinHeight               = c.session.dimensionMinHeight;
+    ctx.dimensionMaxHeight               = c.session.dimensionMaxHeight;
+    ctx.degradedDimensionRange = result.degradedDimensionRange = c.session.degradedDimensionRange;
+    ctx.x                                                      = c.pose.position.x;
+    ctx.y                                                      = c.pose.position.y;
+    ctx.z                                                      = c.pose.position.z;
+    ctx.yaw                                                    = c.pose.yaw;
+    ctx.pitch                                                  = c.pose.pitch;
+    ctx.fov                                                    = c.pose.fov;
+    if (c.pose.valid) result.sampledPose = ActorPoseSample{ctx.x, ctx.y, ctx.z, ctx.yaw, ctx.pitch, ctx.fov, true};
+    return result;
+}
+} // namespace
+
+Status beginRecordingSession(Context& c, const RecordingSessionInfo& session) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.packetCapture)) return *e;
+    if (c.recording.session) return c.error(ErrorCode::Busy, __func__, "recording active");
+    invalidate(c);
+    clearTerrain(c);
+    clearEntities(c);
+    c.recording.session = session;
+    c.recording.stopKind.reset();
+    c.recording.lastRequest.reset();
+    c.recording.finalPass = false;
+    return okStatus();
+}
+Status endRecordingSession(Context& c, RecordingStopKind kind) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__)) return *e;
+    c.recording.session.reset();
+    c.recording.stopKind = kind;
+    invalidate(c);
+    clearTerrain(c);
+    clearEntities(c);
+    return okStatus();
+}
+Result<std::optional<SerializedPacketData>> synthesizeItemRegistryPacket(Context& c, WorldGuard guard) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.packetCodec, guard)) return *e;
+    return c.inputs.itemRegistry;
+}
+Result<WorldSnapshotStepResult>
+stepInitialWorldSnapshot(Context& c, WorldGuard guard, const WorldSnapshotStepRequest& request) {
+    Lock lock(c.mutex);
+    if (auto e = checkRequest(c, __func__, guard, request)) return *e;
+    return step(c, request, c.inputs.initialSnapshot);
+}
+Status beginRotationWorldSnapshot(Context& c, WorldGuard guard, const WorldSnapshotStepRequest& request) {
+    Lock lock(c.mutex);
+    if (auto e = checkRequest(c, __func__, guard, request)) return *e;
+    if (c.recording.rotationGuard) return c.error(ErrorCode::Busy, __func__, "rotation active");
+    c.recording.rotationGuard = guard;
+    c.recording.lastRequest   = request;
+    c.recording.finalPass     = false;
+    c.recording.workersActive = true;
+    return okStatus();
+}
+Result<WorldSnapshotStepResult>
+stepRotationWorldSnapshot(Context& c, WorldGuard guard, const WorldSnapshotStepRequest& request, bool finalPass) {
+    Lock lock(c.mutex);
+    if (auto e = checkRequest(c, __func__, guard, request)) return *e;
+    if (c.recording.rotationGuard != guard) return c.error(ErrorCode::Rejected, __func__, "no active rotation");
+    c.recording.finalPass = finalPass;
+    auto result           = step(c, request, c.inputs.rotationSnapshot);
+    if (result.status == WorldSnapshotStatus::Ready || result.status == WorldSnapshotStatus::Failed)
+        c.recording.rotationGuard.reset();
+    return result;
+}
+Status discardRotationWorldSnapshot(Context& c) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__)) return *e;
+    c.recording.rotationGuard.reset();
+    return okStatus();
+}
+Status notifySnapshotCommitted(Context& c, const WorldSnapshotStepResult& snapshot) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.worldSnapshot)) return *e;
+    if (snapshot.status != WorldSnapshotStatus::Ready)
+        return c.error(ErrorCode::InvalidArgument, __func__, "snapshot not ready");
+    c.recording.committed = snapshot;
+    c.recording.dirtyPackets.clear();
+    return okStatus();
+}
+Status releaseSnapshotWorkers(Context& c) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__)) return *e;
+    c.recording.rotationGuard.reset();
+    c.recording.workersActive = false;
+    return okStatus();
+}
+Status markSnapshotColumnsDirty(Context& c, std::uint16_t id, std::string_view payload) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.worldSnapshot)) return *e;
+    c.recording.dirtyPackets.push_back({id, std::string(payload)});
+    return okStatus();
+}
+Status invalidateSnapshotCache(Context& c) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__)) return *e;
+    invalidate(c);
+    return okStatus();
+}
+Status notifyWorldSessionChanged(Context& c, std::uint64_t id) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__)) return *e;
+    if (c.recording.worldSessionId != id) {
+        invalidate(c);
+        clearTerrain(c);
+        clearEntities(c);
+        c.recording.worldSessionId = id;
+    }
+    return okStatus();
+}
+Status notifyDimensionChanged(Context& c, std::int32_t oldId, std::int32_t newId) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__)) return *e;
+    invalidate(c);
+    c.recording.dimensionChange.emplace(oldId, newId);
+    return okStatus();
+}
+Result<TerrainCaptureOutput>
+handleTerrainCapturePacket(Context& c, std::uint16_t id, std::string_view payload, std::optional<std::int32_t> staged) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.packetCodec)) return *e;
+    if (staged && staged != c.recording.stagedDimension) return c.stale(__func__);
+    c.recording.terrainPacket = SerializedPacketData{id, std::string(payload)};
+    auto result               = c.inputs.terrain;
+    if (result.disposition == TerrainCaptureDisposition::DeferredForReconstruction) {
+        auto& queue       = staged ? c.stagedTerrain : c.reconstructed;
+        queue.disposition = TerrainCaptureDisposition::ReconstructedImmediate;
+        queue.packets.insert(queue.packets.end(), result.packets.begin(), result.packets.end());
+        queue.persistentChunks
+            .insert(queue.persistentChunks.end(), result.persistentChunks.begin(), result.persistentChunks.end());
+        result.packets.clear();
+        result.persistentChunks.clear();
+    }
+    return result;
+}
+Result<TerrainCaptureOutput> drainReconstructedTerrain(Context& c) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.packetCodec)) return *e;
+    return std::exchange(c.reconstructed, {});
+}
+Status stageTerrainDimensionTransition(Context& c, std::int32_t id) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.packetCodec)) return *e;
+    if (c.recording.stagedDimension != id) c.stagedTerrain = {};
+    c.recording.stagedDimension = id;
+    return okStatus();
+}
+Status abortTerrainDimensionStaging(Context& c) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__)) return *e;
+    c.recording.stagedDimension.reset();
+    c.stagedTerrain = {};
+    return okStatus();
+}
+Status commitTerrainDimensionTransition(Context& c, std::int32_t id) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.packetCodec)) return *e;
+    if (c.recording.stagedDimension != id) return c.stale(__func__);
+    c.recording.stagedDimension.reset();
+    c.reconstructed = std::exchange(c.stagedTerrain, {});
+    return okStatus();
+}
+Status clearTerrainCapture(Context& c) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__)) return *e;
+    clearTerrain(c);
+    return okStatus();
+}
+Status observePacketForEntityUpdates(
+    Context&                    c,
+    std::uint16_t               id,
+    std::string_view            payload,
+    std::int32_t                dimension,
+    const LocalPlayerRemapData& remap,
+    std::optional<std::int32_t> staged
+) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.packetCodec)) return *e;
+    c.recording.entityPacket    = SerializedPacketData{id, std::string(payload)};
+    c.recording.entityDimension = dimension;
+    c.recording.remapSpec       = remap;
+    auto& pending               = staged ? c.stagedUpdates[*staged] : c.persistent;
+    pending                     = c.inputs.persistentUpdates;
+    return okStatus();
+}
+Status promoteStagedEntityUpdates(Context& c, std::int32_t id) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.packetCodec)) return *e;
+    if (auto node = c.stagedUpdates.extract(id)) c.persistent = std::move(node.mapped());
+    return okStatus();
+}
+Status discardStagedEntityUpdates(Context& c, std::optional<std::int32_t> id) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__)) return *e;
+    if (id) c.stagedUpdates.erase(*id);
+    else c.stagedUpdates.clear();
+    return okStatus();
+}
+Status clearEntitySamplingCaches(Context& c) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__)) return *e;
+    clearEntities(c);
+    return okStatus();
+}
+Result<RecordingTickDeltaData> drainPersistentEntityUpdates(Context& c) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.packetCodec)) return *e;
+    return std::exchange(c.persistent, {});
+}
+Result<RecordingTickDeltaData> collectLiveEntityDelta(
+    Context&                    c,
+    WorldGuard                  guard,
+    const ActorPoseSample*      pinnedPose,
+    const LocalPlayerRemapData& remap
+) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.worldSnapshot, guard)) return *e;
+    if (pinnedPose) c.recording.pinnedPose = *pinnedPose;
+    else c.recording.pinnedPose.reset();
+    c.recording.remapSpec = remap;
+    return c.inputs.liveDelta;
+}
 Status launchReplayWorld(Context& c, const LaunchWorldRequest& request) {
     Lock lock(c.mutex);
     c.trace.emplace_back(__func__);
@@ -483,7 +864,7 @@ Result<Ticket> requestBlockPick(Context& c, WorldGuard guard, core::model::Vec3,
     Lock lock(c.mutex);
     if (guard != c.session.guard) return c.stale(__func__);
     if (!c.caps.blockRaycast.available) return c.unavailable(c.caps.blockRaycast, __func__);
-    if (c.resetting) return c.error(ErrorCode::Rejected, __func__, "reset in progress");
+    if (c.resetting || c.released) return c.error(ErrorCode::Rejected, __func__, "context closed");
     auto ticket = c.issue();
     c.picks.push_back(ticket);
     while (c.picks.size() > c.maxPicks) c.finishPick(c.error(ErrorCode::Evicted, __func__, "queue full"));
@@ -523,6 +904,45 @@ readPersistentChunk(Context& c, WorldGuard guard, std::int32_t x, std::int32_t z
 } // namespace world
 
 namespace view {
+Result<ViewRotation> readLocalViewRotation(Context& c, WorldGuard guard) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.observerPose, guard)) return *e;
+    return ViewRotation{c.pose.pitch, c.pose.yaw, c.pose.valid};
+}
+int localViewSampleRate(Context& c) {
+    Lock lock(c.mutex);
+    return c.caps.observerPose.available && !c.released ? c.inputs.localViewSampleRate : 0;
+}
+Result<std::optional<RecordingCameraSample>>
+captureRecordingCameraSample(Context& c, WorldGuard guard, const CameraPose* pinnedPose) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__, &c.caps.observerPose, guard)) return *e;
+    auto& sample = c.recording.cachedCamera;
+    if (c.inputs.camera) sample = c.inputs.camera;
+    else if (c.pose.valid) {
+        const auto& pose   = c.pose;
+        const auto& anchor = pinnedPose && pinnedPose->valid ? pinnedPose->position : pose.position;
+        sample             = RecordingCameraSample{
+            pose.position.x - anchor.x,
+            pose.position.y - anchor.y,
+            pose.position.z - anchor.z,
+            pose.fov,
+            true,
+            pose.position.x,
+            pose.position.y,
+            pose.position.z,
+            pose.yaw,
+            pose.pitch
+        };
+    }
+    return sample;
+}
+Status resetRecordingCameraSampleCache(Context& c) {
+    Lock lock(c.mutex);
+    if (auto e = c.check(__func__)) return *e;
+    c.recording.cachedCamera.reset();
+    return okStatus();
+}
 Status setCameraOverride(Context& c, WorldGuard guard, const CameraPose& pose) {
     Lock lock(c.mutex);
     if (guard != c.session.guard) return c.stale(__func__);
@@ -640,7 +1060,7 @@ Result<Ticket>
 requestFrameCapture(Context& c, FrameCaptureRequest request, std::function<void(FrameCaptureReceipt)> completion) {
     Lock lock(c.mutex);
     if (!completion) return c.error(ErrorCode::InvalidArgument, __func__, "missing callback");
-    if (c.resetting) return c.error(ErrorCode::Rejected, __func__, "reset in progress");
+    if (c.resetting || c.released) return c.error(ErrorCode::Rejected, __func__, "context closed");
     if (!c.caps.screenPreview.available) return c.unavailable(c.caps.screenPreview, __func__);
     if (!request.targetWidth) request.targetWidth = c.surface.width;
     if (!request.targetHeight) request.targetHeight = c.surface.height;
@@ -699,7 +1119,7 @@ startCapture(Context& c, std::function<void(AudioChunk)> chunk, std::function<vo
     c.trace.emplace_back(__func__);
     if (!chunk || !completion) return c.error(ErrorCode::InvalidArgument, __func__, "missing callback");
     if (!c.caps.fmodCapture.available) return c.unavailable(c.caps.fmodCapture, __func__);
-    if (c.active || c.resetting) return c.error(ErrorCode::Busy, __func__, "capture unavailable");
+    if (c.active || c.resetting || c.released) return c.error(ErrorCode::Busy, __func__, "capture unavailable");
     auto ticket = c.issue();
     c.active    = std::make_shared<Recording>(Recording{ticket, std::move(chunk), std::move(completion)});
     c.recordings.push_back(c.active);
@@ -830,6 +1250,10 @@ void setAllCapabilitiesAvailable(Context& c, bool enabled, std::string reason) {
     set(caps.exportClock, "exportClock");
     set(caps.screenPreview, "screenPreview");
     set(caps.blockRaycast, "blockRaycast");
+    set(caps.packetCapture, "packetCapture");
+    set(caps.packetCodec, "packetCodec");
+    set(caps.packEmbedding, "packEmbedding");
+    set(caps.asyncExport, "asyncExport");
 }
 void setMaxPendingTasks(Context& c, std::size_t n) {
     Lock lock(c.mutex);
@@ -884,17 +1308,54 @@ void setPersistentCodecReady(Context& c, bool ready) {
     Lock lock(c.mutex);
     c.codec = ready;
 }
+void setRecordingInputs(Context& c, RecordingInputs inputs) {
+    Lock lock(c.mutex);
+    c.inputs = std::move(inputs);
+}
+RecordingState recordingState(Context& c) {
+    Lock lock(c.mutex);
+    return c.recording;
+}
+void failNextRecordingCall(Context& c, std::string primitive, ErrorCode code, std::string reason) {
+    Lock lock(c.mutex);
+    if (code == ErrorCode::None) c.failures.erase(primitive);
+    else c.failures.insert_or_assign(primitive, c.error(code, primitive, std::move(reason)));
+}
+void emitClientUpdate(Context& c, const ClientUpdateSample& update) {
+    Lock lock(c.mutex);
+    auto sample = update;
+    if (sample.guard == WorldGuard{}) sample.guard = c.session.guard;
+    if (sample.guard != c.session.guard) return;
+    emit(c, lock, &IngressCallbacks::onClientUpdate, sample);
+}
+void emitDimensionTransitionPending(Context& c, std::int32_t id) {
+    Lock lock(c.mutex);
+    emit(c, lock, &IngressCallbacks::onDimensionTransitionPending, id);
+}
+void emitLocalViewFrame(Context& c, float alpha) {
+    Lock lock(c.mutex);
+    if (c.recording.paused || c.recording.replayIsolation) return;
+    emit(c, lock, &IngressCallbacks::onLocalViewFrame, alpha);
+}
+void emitMemorySound(Context& c, const MemorySoundEvent& sound) {
+    Lock lock(c.mutex);
+    if (c.recording.paused || c.recording.replayIsolation || (!sound.data && sound.size)) return;
+    emit(c, lock, &IngressCallbacks::onMemorySound, sound);
+}
 void emitClientTick(Context& c, const TickSample& tick) {
     Lock lock(c.mutex);
+    if (tick.guard.generation && tick.guard.generation != c.session.guard.generation) return;
     emit(c, lock, &IngressCallbacks::onClientTick, tick);
 }
 void emitPacket(Context& c, const PacketView& packet) {
     Lock lock(c.mutex);
+    if (c.recording.replayIsolation || (c.captureConfigured && !c.recording.packetCaptureEnabled)) return;
     emit(c, lock, &IngressCallbacks::onPacket, packet);
 }
 void emitSessionChanged(Context& c, const SessionState& session) {
     Lock lock(c.mutex);
     if (!c.ingress) return;
+    if (session.guard.generation && session.guard.generation < c.generation) return;
     auto original = std::weak_ptr<IngressCallbacks>(c.ingress);
     c.changeSession(session);
     refresh(c, lock);

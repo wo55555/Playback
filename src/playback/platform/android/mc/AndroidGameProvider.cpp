@@ -66,6 +66,10 @@ mc::AndroidStartupProbeInput measureCapabilities(RefreshReason reason) {
     input.eglReady              = platform::android::AndroidEglOverlay::instance().isEglReady();
     input.resourcePackRepoReady = st.resourcePackRepoReady;
     input.fmodMixerAvailable    = playback::audio::exportcap::isAvailable();
+    input.packetCaptureReady    = rt.isPacketCaptureReady();
+    input.packetCodecReady      = rt.isPacketCodecReady();
+    input.packEmbeddingReady    = rt.isPackEmbeddingReady();
+    input.asyncExportReady      = false; // No detached export pipeline yet.
 
     input.hasClientTickAnchors       = anchors.ciUpdateVa != 0 && anchors.levelTickVa != 0;
     input.hasWorldLaunchAnchors      = anchors.hasWorldLaunchHooks();
@@ -80,6 +84,12 @@ mc::AndroidStartupProbeInput measureCapabilities(RefreshReason reason) {
     input.hasExportClockAnchors      = anchors.hasExportFrameHooks();
     input.hasScreenPreviewAnchors    = anchors.hasScreenPreviewHooks();
     input.hasBlockRaycastAnchors     = anchors.hasBlockRaycastHooks();
+    input.hasPacketCaptureAnchors    = anchors.hasPacketHooks();
+    input.hasPacketCodecAnchors      = anchors.packets.hasAllPacketLayouts() && anchors.vtableBinaryStream != 0
+                               && anchors.vtableReadOnlyBinaryStream != 0 && anchors.packetGetIdSlot >= 0
+                               && anchors.packetReadSlot >= 0 && anchors.packetWriteSlot >= 0
+                               && anchors.mcPacketsCreatePacketVa != 0;
+    input.hasPackEmbeddingAnchors = anchors.hasResourcePackRepoHooks();
 
     input.updateHooked        = st.updateHooked;
     input.levelTickHooked     = st.levelTickHooked;
@@ -129,6 +139,10 @@ CapabilitySnapshot snapshot(std::uint64_t revision) {
         .exportClock         = pending("setExportClockOverride"),
         .screenPreview       = pending("requestFrameCapture"),
         .blockRaycast        = pending("requestBlockPick"),
+        .packetCapture       = pending("packetCapture"),
+        .packetCodec         = pending("packetCodec"),
+        .packEmbedding       = pending("packEmbedding"),
+        .asyncExport         = pending("asyncExport"),
     };
 }
 
@@ -183,7 +197,7 @@ struct CallbackScope {
 struct Context {
     std::mutex                            mutex;
     std::condition_variable               idle;
-    const std::uint64_t                   generation{nextGeneration()};
+    std::uint64_t                         generation{nextGeneration()};
     std::uint64_t                         sequence{0};
     CapabilitySnapshot                    capabilities{snapshot(0)};
     std::size_t                           availableCount{0};
@@ -265,13 +279,13 @@ namespace system {
 Result<StoragePaths> storagePaths(Context&) { return unavailable("storagePaths"); }
 
 std::int64_t steadyNowNs(Context&) {
-    using namespace std::chrono;
-    return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 
 std::int64_t wallNowMs(Context&) {
-    using namespace std::chrono;
-    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+        .count();
 }
 
 void log(Context&, LogLevel level, std::string_view message) {
@@ -301,10 +315,11 @@ void log(Context&, LogLevel level, std::string_view message) {
 #endif
 }
 
-std::string gameVersion(Context&) { return Version; }
-std::string platformName(Context&) { return "android"; }
-std::string activeLocale(Context&) { return "en_US"; }
-bool        isTouchPrimary(Context&) { return true; }
+std::string  gameVersion(Context&) { return Version; }
+std::int32_t protocolVersion(Context&) { return 0; }
+std::string  platformName(Context&) { return "android"; }
+std::string  activeLocale(Context&) { return "en_US"; }
+bool         isTouchPrimary(Context&) { return true; }
 
 Result<std::vector<ResourcePackEntry>> activeResourcePacks(Context&) { return unavailable("activeResourcePacks"); }
 
@@ -313,6 +328,14 @@ Result<ResourcePackMountReport> mountResourcePacks(Context&, const std::vector<R
 }
 
 Status unmountResourcePacks(Context&) { return unavailable("unmountResourcePacks"); }
+
+Status beginRecordingPackCapture(Context&, std::string_view) { return unavailable("beginRecordingPackCapture"); }
+Status
+observeRecordingPackConfigPackets(Context&, const std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>>&) {
+    return unavailable("observeRecordingPackConfigPackets");
+}
+Status cancelRecordingPackCapture(Context&, bool) { return unavailable("cancelRecordingPackCapture"); }
+Result<PackExportOutput> takeRecordingPackExport(Context&) { return unavailable("takeRecordingPackExport"); }
 
 Result<Ticket> postToGameThread(
     Context&                         ctx,
@@ -349,7 +372,24 @@ bool isSettled(Context& ctx) {
 
 namespace client {
 
-Status probeStartup(Context& ctx) { return refreshCapabilities(ctx, RefreshReason::Startup); }
+Status probeStartup(Context& ctx) {
+    {
+        std::lock_guard lock(ctx.mutex);
+        if (ctx.released) {
+            if (!settledLocked(ctx)) return failure(ErrorCode::Busy, "probeStartup", "Context still in use");
+            ctx.generation               = nextGeneration();
+            ctx.sequence                 = 0;
+            ctx.session                  = {};
+            ctx.session.guard.generation = ctx.generation;
+            ctx.tasks.closed             = false;
+            ctx.captures.closed          = false;
+            ctx.receipts.closed          = false;
+            ctx.renderReleased           = false;
+            ctx.released                 = false;
+        }
+    }
+    return refreshCapabilities(ctx, RefreshReason::Startup);
+}
 
 CapabilitySnapshot capabilitySnapshot(Context& ctx) {
     std::lock_guard lock(ctx.mutex);
@@ -397,6 +437,10 @@ SessionState sessionState(Context& ctx) {
     return ctx.session;
 }
 
+Status setPacketCaptureEnabled(Context&, bool) { return unavailable("setPacketCaptureEnabled"); }
+Status setCapturePaused(Context&, bool) { return unavailable("setCapturePaused"); }
+Status setReplayIsolation(Context&, bool) { return unavailable("setReplayIsolation"); }
+
 Status installIngress(Context& ctx, IngressCallbacks callbacks) {
     auto            ingress = std::make_shared<IngressCallbacks>(std::move(callbacks));
     std::lock_guard lock(ctx.mutex);
@@ -438,6 +482,69 @@ Status releaseResources(Context& ctx) {
 
 namespace world {
 
+Status beginRecordingSession(Context&, const RecordingSessionInfo&) { return unavailable("beginRecordingSession"); }
+Status endRecordingSession(Context&, RecordingStopKind) { return unavailable("endRecordingSession"); }
+Result<std::optional<SerializedPacketData>> synthesizeItemRegistryPacket(Context&, WorldGuard) {
+    return unavailable("synthesizeItemRegistryPacket");
+}
+Result<WorldSnapshotStepResult> stepInitialWorldSnapshot(Context&, WorldGuard, const WorldSnapshotStepRequest&) {
+    return unavailable("stepInitialWorldSnapshot");
+}
+Status beginRotationWorldSnapshot(Context&, WorldGuard, const WorldSnapshotStepRequest&) {
+    return unavailable("beginRotationWorldSnapshot");
+}
+Result<WorldSnapshotStepResult> stepRotationWorldSnapshot(Context&, WorldGuard, const WorldSnapshotStepRequest&, bool) {
+    return unavailable("stepRotationWorldSnapshot");
+}
+Status discardRotationWorldSnapshot(Context&) { return unavailable("discardRotationWorldSnapshot"); }
+Status notifySnapshotCommitted(Context&, const WorldSnapshotStepResult&) {
+    return unavailable("notifySnapshotCommitted");
+}
+Status releaseSnapshotWorkers(Context&) { return unavailable("releaseSnapshotWorkers"); }
+Status markSnapshotColumnsDirty(Context&, std::uint16_t, std::string_view) {
+    return unavailable("markSnapshotColumnsDirty");
+}
+Status invalidateSnapshotCache(Context&) { return unavailable("invalidateSnapshotCache"); }
+Status notifyWorldSessionChanged(Context&, std::uint64_t) { return unavailable("notifyWorldSessionChanged"); }
+Status notifyDimensionChanged(Context&, std::int32_t, std::int32_t) { return unavailable("notifyDimensionChanged"); }
+
+Result<TerrainCaptureOutput>
+handleTerrainCapturePacket(Context&, std::uint16_t, std::string_view, std::optional<std::int32_t>) {
+    return unavailable("handleTerrainCapturePacket");
+}
+Result<TerrainCaptureOutput> drainReconstructedTerrain(Context&) { return unavailable("drainReconstructedTerrain"); }
+Status                       stageTerrainDimensionTransition(Context&, std::int32_t) {
+    return unavailable("stageTerrainDimensionTransition");
+}
+Status abortTerrainDimensionStaging(Context&) { return unavailable("abortTerrainDimensionStaging"); }
+Status commitTerrainDimensionTransition(Context&, std::int32_t) {
+    return unavailable("commitTerrainDimensionTransition");
+}
+Status clearTerrainCapture(Context&) { return unavailable("clearTerrainCapture"); }
+
+Status observePacketForEntityUpdates(
+    Context&,
+    std::uint16_t,
+    std::string_view,
+    std::int32_t,
+    const LocalPlayerRemapData&,
+    std::optional<std::int32_t>
+) {
+    return unavailable("observePacketForEntityUpdates");
+}
+Status promoteStagedEntityUpdates(Context&, std::int32_t) { return unavailable("promoteStagedEntityUpdates"); }
+Status discardStagedEntityUpdates(Context&, std::optional<std::int32_t>) {
+    return unavailable("discardStagedEntityUpdates");
+}
+Status                         clearEntitySamplingCaches(Context&) { return unavailable("clearEntitySamplingCaches"); }
+Result<RecordingTickDeltaData> drainPersistentEntityUpdates(Context&) {
+    return unavailable("drainPersistentEntityUpdates");
+}
+Result<RecordingTickDeltaData>
+collectLiveEntityDelta(Context&, WorldGuard, const ActorPoseSample*, const LocalPlayerRemapData&) {
+    return unavailable("collectLiveEntityDelta");
+}
+
 Status launchReplayWorld(Context&, const LaunchWorldRequest&) { return unavailable("launchReplayWorld"); }
 Status leaveReplayWorld(Context&, WorldGuard) { return unavailable("leaveReplayWorld"); }
 Status changeDimension(Context&, WorldGuard, const DimensionChangeRequest&) { return unavailable("changeDimension"); }
@@ -478,11 +585,17 @@ namespace view {
 
 Status setCameraOverride(Context&, WorldGuard, const CameraPose&) { return unavailable("setCameraOverride"); }
 Status clearCameraOverride(Context&, WorldGuard) { return unavailable("clearCameraOverride"); }
-Result<CameraPose> liveCameraPose(Context&, WorldGuard) { return unavailable("liveCameraPose"); }
-Status             resetMovementCorrection(Context&, WorldGuard) { return unavailable("resetMovementCorrection"); }
-Status             setInputAuthority(Context&, const InputAuthorityState&) { return unavailable("setInputAuthority"); }
-Status             releaseInputForFocusLoss(Context&) { return okStatus(); }
-Status             setForceHideHud(Context&, bool) { return unavailable("setForceHideHud"); }
+Result<CameraPose>   liveCameraPose(Context&, WorldGuard) { return unavailable("liveCameraPose"); }
+Result<ViewRotation> readLocalViewRotation(Context&, WorldGuard) { return unavailable("readLocalViewRotation"); }
+int                  localViewSampleRate(Context&) { return 0; }
+Result<std::optional<RecordingCameraSample>> captureRecordingCameraSample(Context&, WorldGuard, const CameraPose*) {
+    return unavailable("captureRecordingCameraSample");
+}
+Status resetRecordingCameraSampleCache(Context&) { return unavailable("resetRecordingCameraSampleCache"); }
+Status resetMovementCorrection(Context&, WorldGuard) { return unavailable("resetMovementCorrection"); }
+Status setInputAuthority(Context&, const InputAuthorityState&) { return unavailable("setInputAuthority"); }
+Status releaseInputForFocusLoss(Context&) { return okStatus(); }
+Status setForceHideHud(Context&, bool) { return unavailable("setForceHideHud"); }
 
 Status setSceneVisibility(Context&, WorldGuard, const core::model::SceneVisibility&) {
     return unavailable("setSceneVisibility");

@@ -143,5 +143,247 @@ TEST(WorldBoundaryTest, CodecReadinessGuardsWritesBeforeStorageChanges) {
     EXPECT_EQ(stored.heightMapBytes, chunk.heightMapBytes);
 }
 
+TEST(WorldBoundaryTest, RecordingSessionOwnsRegistryAndSnapshotProgress) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    const auto               guard = fake::advanceWorldGuard(ctx, 1);
+    WorldSnapshotStepRequest request;
+    request.dimensionId                            = guard.dimensionId;
+    request.session.sessionId                      = 17;
+    request.session.localPlayerTargetUuid.bytes[0] = 19;
+    ASSERT_TRUE(isOk(world::beginRecordingSession(ctx, request.session)));
+    EXPECT_EQ(fake::recordingState(ctx).session, request.session);
+    EXPECT_EQ(std::get<Error>(world::beginRecordingSession(ctx, request.session)).code, ErrorCode::Busy);
+    fake::RecordingInputs inputs;
+    inputs.itemRegistry                     = SerializedPacketData{12, "registry", 3};
+    inputs.initialSnapshot.emplace().status = WorldSnapshotStatus::Ready;
+    inputs.initialSnapshot->levelChunkPackets.push_back({20, "level"});
+    inputs.rotationSnapshot.emplace().status = WorldSnapshotStatus::Pending;
+    fake::setRecordingInputs(ctx, inputs);
+    const auto packet = std::get<0>(world::synthesizeItemRegistryPacket(ctx, guard));
+    ASSERT_TRUE(packet.has_value());
+    EXPECT_EQ(packet->payload, "registry");
+    EXPECT_EQ(packet->serializationMode, 3u);
+    request.configurationPackets.push_back(*packet);
+    const auto initial = std::get<0>(world::stepInitialWorldSnapshot(ctx, guard, request));
+    EXPECT_EQ(initial.status, WorldSnapshotStatus::Ready);
+    ASSERT_EQ(initial.levelChunkPackets.size(), 1u);
+    EXPECT_EQ(initial.levelChunkPackets.front().payload, "level");
+    const auto saved = fake::recordingState(ctx).lastRequest;
+    ASSERT_TRUE(saved.has_value());
+    ASSERT_EQ(saved->configurationPackets.size(), 1u);
+    EXPECT_EQ(saved->configurationPackets.front().payload, packet->payload);
+    ASSERT_TRUE(isOk(world::beginRotationWorldSnapshot(ctx, guard, request)));
+    const auto pending = std::get<0>(world::stepRotationWorldSnapshot(ctx, guard, request, false));
+    EXPECT_EQ(pending.status, WorldSnapshotStatus::Pending);
+    EXPECT_EQ(fake::recordingState(ctx).rotationGuard, guard);
+    EXPECT_EQ(std::get<Error>(world::notifySnapshotCommitted(ctx, pending)).code, ErrorCode::InvalidArgument);
+    ASSERT_TRUE(isOk(world::discardRotationWorldSnapshot(ctx)));
+    EXPECT_FALSE(fake::recordingState(ctx).rotationGuard.has_value());
+    EXPECT_EQ(std::get<Error>(world::stepRotationWorldSnapshot(ctx, guard, request, true)).code, ErrorCode::Rejected);
+    ASSERT_TRUE(isOk(world::beginRotationWorldSnapshot(ctx, guard, request)));
+    inputs.rotationSnapshot->status = WorldSnapshotStatus::Ready;
+    inputs.rotationSnapshot->persistentChunks.push_back("rotated");
+    fake::setRecordingInputs(ctx, inputs);
+    const auto ready = std::get<0>(world::stepRotationWorldSnapshot(ctx, guard, request, true));
+    EXPECT_EQ(ready.status, WorldSnapshotStatus::Ready);
+    ASSERT_TRUE(isOk(world::notifySnapshotCommitted(ctx, ready)));
+    const auto state = fake::recordingState(ctx);
+    ASSERT_TRUE(state.committed.has_value());
+    EXPECT_EQ(state.committed->persistentChunks, std::vector<std::string>{"rotated"});
+    EXPECT_TRUE(state.finalPass);
+    EXPECT_FALSE(state.rotationGuard.has_value());
+    EXPECT_TRUE(state.workersActive);
+    ASSERT_TRUE(isOk(world::releaseSnapshotWorkers(ctx)));
+    EXPECT_FALSE(fake::recordingState(ctx).workersActive);
+    ASSERT_TRUE(isOk(world::endRecordingSession(ctx, RecordingStopKind::Stopped)));
+    EXPECT_FALSE(fake::recordingState(ctx).session.has_value());
+    EXPECT_EQ(fake::recordingState(ctx).stopKind, RecordingStopKind::Stopped);
+}
+
+TEST(WorldBoundaryTest, SnapshotCacheTracksDirtyColumnsAndWorldChanges) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    WorldSnapshotStepResult ready;
+    ready.status = WorldSnapshotStatus::Ready;
+    ASSERT_TRUE(isOk(world::notifyWorldSessionChanged(ctx, 42)));
+    ASSERT_TRUE(isOk(world::markSnapshotColumnsDirty(ctx, 9, "column")));
+    const auto dirty = fake::recordingState(ctx).dirtyPackets;
+    ASSERT_EQ(dirty.size(), 1u);
+    EXPECT_EQ(dirty.front().packetId, 9u);
+    EXPECT_EQ(dirty.front().payload, "column");
+    ASSERT_TRUE(isOk(world::notifySnapshotCommitted(ctx, ready)));
+    EXPECT_TRUE(fake::recordingState(ctx).dirtyPackets.empty());
+    ASSERT_TRUE(isOk(world::notifyWorldSessionChanged(ctx, 42)));
+    EXPECT_TRUE(fake::recordingState(ctx).committed.has_value());
+    ASSERT_TRUE(isOk(world::notifyWorldSessionChanged(ctx, 43)));
+    EXPECT_EQ(fake::recordingState(ctx).worldSessionId, 43u);
+    EXPECT_FALSE(fake::recordingState(ctx).committed.has_value());
+    ASSERT_TRUE(isOk(world::notifySnapshotCommitted(ctx, ready)));
+    ASSERT_TRUE(isOk(world::notifyDimensionChanged(ctx, 1, 2)));
+    EXPECT_EQ(fake::recordingState(ctx).dimensionChange, std::make_pair(1, 2));
+    EXPECT_FALSE(fake::recordingState(ctx).committed.has_value());
+    ASSERT_TRUE(isOk(world::notifySnapshotCommitted(ctx, ready)));
+    ASSERT_TRUE(isOk(world::markSnapshotColumnsDirty(ctx, 10, "next")));
+    ASSERT_TRUE(isOk(world::invalidateSnapshotCache(ctx)));
+    EXPECT_FALSE(fake::recordingState(ctx).committed.has_value());
+    EXPECT_TRUE(fake::recordingState(ctx).dirtyPackets.empty());
+}
+
+TEST(WorldBoundaryTest, TerrainReconstructionPublishesOnlyConfirmedDimensionsOnce) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    fake::RecordingInputs inputs;
+    inputs.terrain.disposition = TerrainCaptureDisposition::DeferredForReconstruction;
+    inputs.terrain.packets.push_back({8, "rebuilt"});
+    inputs.terrain.persistentChunks.push_back("chunk");
+    fake::setRecordingInputs(ctx, inputs);
+    auto drain   = [&] { return std::get<0>(world::drainReconstructedTerrain(ctx)); };
+    auto capture = [&](std::optional<std::int32_t> dimension) {
+        return world::handleTerrainCapturePacket(ctx, 7, "source", dimension);
+    };
+    ASSERT_TRUE(isOk(world::stageTerrainDimensionTransition(ctx, 1)));
+    EXPECT_EQ(std::get<Error>(capture(2)).code, ErrorCode::StaleSession);
+    const auto deferred = std::get<0>(capture(1));
+    EXPECT_EQ(deferred.disposition, TerrainCaptureDisposition::DeferredForReconstruction);
+    EXPECT_TRUE(deferred.packets.empty());
+    EXPECT_TRUE(deferred.persistentChunks.empty());
+    EXPECT_TRUE(drain().packets.empty());
+    ASSERT_TRUE(isOk(world::abortTerrainDimensionStaging(ctx)));
+    EXPECT_FALSE(fake::recordingState(ctx).stagedDimension.has_value());
+    EXPECT_EQ(std::get<Error>(world::commitTerrainDimensionTransition(ctx, 1)).code, ErrorCode::StaleSession);
+    EXPECT_TRUE(drain().packets.empty());
+    ASSERT_TRUE(isOk(world::stageTerrainDimensionTransition(ctx, 2)));
+    ASSERT_TRUE(isOk(capture(2)));
+    ASSERT_TRUE(isOk(world::commitTerrainDimensionTransition(ctx, 2)));
+    const auto rebuilt = drain();
+    EXPECT_EQ(rebuilt.disposition, TerrainCaptureDisposition::ReconstructedImmediate);
+    ASSERT_EQ(rebuilt.packets.size(), 1u);
+    EXPECT_EQ(rebuilt.packets.front().payload, "rebuilt");
+    EXPECT_EQ(rebuilt.persistentChunks, inputs.terrain.persistentChunks);
+    EXPECT_TRUE(drain().packets.empty());
+    ASSERT_TRUE(isOk(capture(std::nullopt)));
+    ASSERT_TRUE(isOk(world::clearTerrainCapture(ctx)));
+    EXPECT_FALSE(fake::recordingState(ctx).terrainPacket.has_value());
+    EXPECT_TRUE(drain().persistentChunks.empty());
+}
+
+TEST(WorldBoundaryTest, EntityUpdatesPromoteByDimensionAndPreserveLivePoseAndRemap) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    const auto            guard = fake::advanceWorldGuard(ctx, 1);
+    fake::RecordingInputs inputs;
+    inputs.persistentUpdates.persistentBlockUpdates.push_back({1, 2, 3, 0, "block"});
+    inputs.liveDelta.entityMoves.emplace_back().actorUniqueId = 88;
+    fake::setRecordingInputs(ctx, inputs);
+    LocalPlayerRemapData remap;
+    remap.sourceRuntimeId = 17;
+    remap.targetRuntimeId = 29;
+    auto drain            = [&] { return std::get<0>(world::drainPersistentEntityUpdates(ctx)); };
+    for (int id : {2, 3}) {
+        ASSERT_TRUE(isOk(world::observePacketForEntityUpdates(ctx, 7, "update", 1, remap, id)));
+    }
+    const auto observed = fake::recordingState(ctx);
+    ASSERT_TRUE(observed.entityPacket.has_value());
+    EXPECT_EQ(observed.entityPacket->payload, "update");
+    EXPECT_EQ(observed.entityDimension, 1);
+    EXPECT_EQ(observed.remapSpec.sourceRuntimeId, remap.sourceRuntimeId);
+    EXPECT_TRUE(drain().persistentBlockUpdates.empty());
+    ASSERT_TRUE(isOk(world::discardStagedEntityUpdates(ctx, 2)));
+    ASSERT_TRUE(isOk(world::promoteStagedEntityUpdates(ctx, 2)));
+    EXPECT_TRUE(drain().persistentBlockUpdates.empty());
+    ASSERT_TRUE(isOk(world::promoteStagedEntityUpdates(ctx, 3)));
+    const auto updates = drain();
+    ASSERT_EQ(updates.persistentBlockUpdates.size(), 1u);
+    EXPECT_EQ(updates.persistentBlockUpdates.front().blockNbt, "block");
+    EXPECT_TRUE(drain().persistentBlockUpdates.empty());
+    ActorPoseSample pose;
+    pose.valid       = true;
+    pose.yaw         = 35.0f;
+    const auto delta = std::get<0>(world::collectLiveEntityDelta(ctx, guard, &pose, remap));
+    ASSERT_EQ(delta.entityMoves.size(), 1u);
+    EXPECT_EQ(delta.entityMoves.front().actorUniqueId, 88);
+    const auto live = fake::recordingState(ctx);
+    ASSERT_TRUE(live.pinnedPose.has_value());
+    EXPECT_FLOAT_EQ(live.pinnedPose->yaw, pose.yaw);
+    EXPECT_EQ(live.remapSpec.targetRuntimeId, remap.targetRuntimeId);
+    ASSERT_TRUE(isOk(world::clearEntitySamplingCaches(ctx)));
+    EXPECT_FALSE(fake::recordingState(ctx).pinnedPose.has_value());
+}
+
+TEST(WorldBoundaryTest, PackExportOutlivesCaptureAndCancellationDropsConfiguration) {
+    system::PackExportOutput output;
+    fake::RecordingInputs    inputs;
+    inputs.packEntries = {
+        {"pack/data", {4, 0, 6}}
+    };
+    inputs.packCount = 1;
+    {
+        fake::ScopedFakeContext ctx;
+        fake::setAllCapabilitiesAvailable(ctx, true);
+        fake::setRecordingInputs(ctx, inputs);
+        const std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>> config{
+            {9, {1, 2}}
+        };
+        ASSERT_TRUE(isOk(system::beginRecordingPackCapture(ctx, "stage")));
+        ASSERT_TRUE(isOk(system::observeRecordingPackConfigPackets(ctx, config)));
+        EXPECT_EQ(fake::recordingState(ctx).configPackets, config);
+        output = std::get<0>(system::takeRecordingPackExport(ctx));
+        EXPECT_EQ(std::get<Error>(system::takeRecordingPackExport(ctx)).code, ErrorCode::Rejected);
+        ASSERT_TRUE(isOk(system::beginRecordingPackCapture(ctx, "retry")));
+        ASSERT_TRUE(isOk(system::observeRecordingPackConfigPackets(ctx, config)));
+        ASSERT_TRUE(isOk(system::cancelRecordingPackCapture(ctx, true)));
+        const auto cancelled = fake::recordingState(ctx);
+        EXPECT_FALSE(cancelled.stagingDir.has_value());
+        EXPECT_EQ(cancelled.packsAborted, true);
+        EXPECT_TRUE(cancelled.configPackets.empty());
+        EXPECT_EQ(std::get<Error>(system::takeRecordingPackExport(ctx)).code, ErrorCode::Rejected);
+    }
+    std::size_t                  packs = 0, entries = 0;
+    std::uint64_t                bytes = 0;
+    decltype(inputs.packEntries) written;
+    output.finalizeStagedPacks("stage");
+    output.writeResourcePacks(
+        "stage",
+        [&](std::string_view name, const std::uint8_t* data, std::size_t size) {
+            written.emplace_back(std::string(name), std::vector<std::uint8_t>(data, data + size));
+            return true;
+        },
+        packs,
+        entries,
+        bytes
+    );
+    EXPECT_EQ(written, inputs.packEntries);
+    EXPECT_EQ(packs, 1u);
+    EXPECT_EQ(entries, 1u);
+    EXPECT_EQ(bytes, 3u);
+}
+
+TEST(WorldBoundaryTest, StaleReadsDoNotConsumeInjectedRecordingFailure) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    const auto               stale = fake::advanceWorldGuard(ctx, 1);
+    const auto               guard = fake::advanceWorldGuard(ctx, 1);
+    WorldSnapshotStepRequest request;
+    request.dimensionId       = 1;
+    request.session.sessionId = 14;
+    ASSERT_TRUE(isOk(world::beginRecordingSession(ctx, request.session)));
+    fake::failNextRecordingCall(ctx, "stepInitialWorldSnapshot", ErrorCode::Busy, "worker busy");
+    EXPECT_EQ(std::get<Error>(world::stepInitialWorldSnapshot(ctx, stale, request)).code, ErrorCode::StaleSession);
+    EXPECT_EQ(std::get<Error>(world::synthesizeItemRegistryPacket(ctx, stale)).code, ErrorCode::StaleSession);
+    EXPECT_EQ(std::get<Error>(world::beginRotationWorldSnapshot(ctx, stale, request)).code, ErrorCode::StaleSession);
+    EXPECT_EQ(std::get<Error>(world::collectLiveEntityDelta(ctx, stale, nullptr, {})).code, ErrorCode::StaleSession);
+    const auto failure = std::get<Error>(world::stepInitialWorldSnapshot(ctx, guard, request));
+    EXPECT_EQ(failure.code, ErrorCode::Busy);
+    EXPECT_EQ(failure.primitive, "stepInitialWorldSnapshot");
+    EXPECT_EQ(failure.reason, "worker busy");
+    EXPECT_EQ(failure.version, system::gameVersion(ctx));
+    EXPECT_FALSE(fake::recordingState(ctx).workersActive);
+    ASSERT_TRUE(isOk(world::stepInitialWorldSnapshot(ctx, guard, request)));
+    EXPECT_TRUE(fake::recordingState(ctx).workersActive);
+    EXPECT_TRUE(isOk(world::releaseSnapshotWorkers(ctx)));
+    EXPECT_TRUE(isOk(world::endRecordingSession(ctx, RecordingStopKind::Aborted)));
+}
+
 } // namespace
 } // namespace playback::game

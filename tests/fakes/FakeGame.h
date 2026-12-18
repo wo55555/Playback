@@ -51,7 +51,60 @@ void setNextBlockPickResult(Context&, BlockPickResult);
 void setMountFailures(Context&, std::vector<Error>);
 void setPersistentCodecReady(Context&, bool);
 
+struct RecordingInputs {
+    std::int32_t                                                   protocolVersion{};
+    int                                                            localViewSampleRate{60};
+    std::optional<RecordingCameraSample>                           camera;
+    std::optional<SerializedPacketData>                            itemRegistry;
+    std::optional<WorldSnapshotStepResult>                         initialSnapshot;
+    std::optional<WorldSnapshotStepResult>                         rotationSnapshot;
+    TerrainCaptureOutput                                           terrain;
+    RecordingTickDeltaData                                         persistentUpdates;
+    RecordingTickDeltaData                                         liveDelta;
+    std::vector<std::pair<std::string, std::vector<std::uint8_t>>> packEntries;
+    std::size_t                                                    packCount{};
+};
+
+struct RecordingState {
+    bool                                                             packetCaptureEnabled{};
+    bool                                                             paused{};
+    bool                                                             replayIsolation{};
+    std::optional<RecordingSessionInfo>                              session;
+    std::optional<RecordingStopKind>                                 stopKind;
+    std::optional<std::string>                                       stagingDir;
+    std::optional<bool>                                              packsAborted;
+    std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>> configPackets;
+    std::optional<WorldSnapshotStepRequest>                          lastRequest;
+    bool                                                             finalPass{};
+    bool                                                             workersActive{};
+    std::optional<WorldGuard>                                        rotationGuard;
+    std::optional<WorldSnapshotStepResult>                           committed;
+    std::vector<SerializedPacketData>                                dirtyPackets;
+    std::uint64_t                                                    worldSessionId{};
+    std::optional<std::pair<std::int32_t, std::int32_t>>             dimensionChange;
+    std::optional<std::int32_t>                                      stagedDimension;
+    std::optional<SerializedPacketData>                              terrainPacket;
+    std::optional<SerializedPacketData>                              entityPacket;
+    std::int32_t                                                     entityDimension{};
+    LocalPlayerRemapData                                             remapSpec;
+    std::optional<ActorPoseSample>                                   pinnedPose;
+    std::optional<RecordingCameraSample>                             cachedCamera;
+};
+void           setRecordingInputs(Context&, RecordingInputs);
+RecordingState recordingState(Context&);
+// Fail the next eligible call to the named recording primitive.
+void failNextRecordingCall(
+    Context&,
+    std::string primitive,
+    ErrorCode   code   = ErrorCode::Failed,
+    std::string reason = "injected failure"
+);
+
 void emitClientTick(Context&, const TickSample&);
+void emitClientUpdate(Context&, const ClientUpdateSample&);
+void emitDimensionTransitionPending(Context&, std::int32_t);
+void emitLocalViewFrame(Context&, float);
+void emitMemorySound(Context&, const MemorySoundEvent&);
 void emitPacket(Context&, const PacketView&);
 void emitSessionChanged(Context&, const SessionState&);
 void emitOverlayRender(Context&);

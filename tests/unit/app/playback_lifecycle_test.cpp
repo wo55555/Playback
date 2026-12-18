@@ -95,6 +95,72 @@ TEST(PlaybackLifecycleTest, RepeatedStartStopAndIdempotentStop) {
     }
 }
 
+TEST(PlaybackLifecycleTest, RecordingIngressClosesBeforeProducerShutdownAndStaysClosed) {
+    Trace events;
+    Host  host;
+    auto  emit = [&] {
+        fake::emitClientUpdate(host.ctx, {91});
+        fake::emitDimensionTransitionPending(host.ctx, 2);
+        fake::emitLocalViewFrame(host.ctx, 0.75f);
+        fake::emitMemorySound(host.ctx, {"chime", "abc", 3});
+    };
+    LifecycleCallbacks callbacks;
+    callbacks.ingress.onClientUpdate = [&](const game::ClientUpdateSample& sample) {
+        EXPECT_EQ(sample.steadyTimeNs, 91);
+        EXPECT_EQ(sample.guard, host.app.sessionState().guard);
+        events.emplace_back("update");
+    };
+    callbacks.ingress.onDimensionTransitionPending = [&](std::int32_t id) {
+        EXPECT_EQ(id, 2);
+        events.emplace_back("dimension");
+    };
+    callbacks.ingress.onLocalViewFrame = [&](float alpha) {
+        EXPECT_FLOAT_EQ(alpha, 0.75f);
+        events.emplace_back("frame");
+    };
+    callbacks.ingress.onMemorySound = [&](const game::MemorySoundEvent& sound) {
+        EXPECT_EQ(sound.soundName, "chime");
+        EXPECT_EQ(std::string_view(sound.data, sound.size), "abc");
+        events.emplace_back("sound");
+    };
+    callbacks.onStopRecording = [&, emit] {
+        events.emplace_back("stop");
+        emit();
+    };
+    ASSERT_TRUE(game::isOk(host.app.start(callbacks)));
+    emit();
+    EXPECT_EQ(events, (Trace{"update", "dimension", "frame", "sound"}));
+    ASSERT_TRUE(game::isOk(host.app.stop()));
+    host.expectSettled();
+    emit();
+    EXPECT_EQ(events, (Trace{"update", "dimension", "frame", "sound", "stop"}));
+}
+
+TEST(PlaybackLifecycleTest, RestartReplacesUpdateHandlerAndRejectsFirstGenerationGuard) {
+    Trace              events;
+    Host               host;
+    LifecycleCallbacks callbacks;
+    callbacks.ingress.onClientUpdate = [&](const auto&) { events.emplace_back("first"); };
+    ASSERT_TRUE(game::isOk(host.app.start(callbacks)));
+    const auto first = host.app.sessionState().guard;
+    fake::emitClientUpdate(host.ctx, {1, first});
+    ASSERT_TRUE(game::isOk(host.app.stop()));
+    host.expectSettled();
+    callbacks.ingress.onClientUpdate = [&](const auto&) { events.emplace_back("second"); };
+    ASSERT_TRUE(game::isOk(host.app.start(callbacks)));
+    const auto second = host.app.sessionState().guard;
+    EXPECT_GT(second.generation, first.generation);
+    EXPECT_EQ(host.app.generation(), 2u);
+    EXPECT_EQ(codeOf(host.app.leaveWorld(first)), ErrorCode::StaleSession);
+    EXPECT_EQ(host.app.sessionState().guard, second);
+    fake::emitClientUpdate(host.ctx, {2, first});
+    EXPECT_EQ(events, Trace{"first"});
+    fake::emitClientUpdate(host.ctx, {3, second});
+    EXPECT_EQ(events, (Trace{"first", "second"}));
+    ASSERT_TRUE(game::isOk(host.app.stop()));
+    host.expectSettled();
+}
+
 TEST(PlaybackLifecycleTest, SevenShutdownStepsExactContractOrder) {
     Steps                    steps;
     Trace                    events;

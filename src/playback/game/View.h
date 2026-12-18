@@ -7,6 +7,25 @@
 
 namespace playback::game {
 
+struct ViewRotation {
+    float pitch{};
+    float yaw{};
+    bool  valid{};
+};
+
+struct RecordingCameraSample {
+    float offsetX{};
+    float offsetY{};
+    float offsetZ{};
+    float fov{70.0f};
+    bool  hasView{};
+    float viewX{};
+    float viewY{};
+    float viewZ{};
+    float viewYaw{};
+    float viewPitch{};
+};
+
 struct CameraPose {
     core::model::Vec3 position{};
     float             yaw{0.0f};
@@ -55,13 +74,18 @@ namespace view {
 
 // Game thread only. Copy state before returning; validate the guard and prerequisites before
 // changing overrides. World overrides expire with the guard. Focus loss cancels all owned pointers.
-[[nodiscard]] Status             setCameraOverride(Context&, WorldGuard guard, const CameraPose& pose);
-[[nodiscard]] Status             clearCameraOverride(Context&, WorldGuard guard);
-[[nodiscard]] Result<CameraPose> liveCameraPose(Context&, WorldGuard guard);
-[[nodiscard]] Status             resetMovementCorrection(Context&, WorldGuard guard);
-[[nodiscard]] Status             setInputAuthority(Context&, const InputAuthorityState& state);
-[[nodiscard]] Status             releaseInputForFocusLoss(Context&);
-[[nodiscard]] Status             setForceHideHud(Context&, bool hidden);
+[[nodiscard]] Status               setCameraOverride(Context&, WorldGuard guard, const CameraPose& pose);
+[[nodiscard]] Status               clearCameraOverride(Context&, WorldGuard guard);
+[[nodiscard]] Result<CameraPose>   liveCameraPose(Context&, WorldGuard guard);
+[[nodiscard]] Result<ViewRotation> readLocalViewRotation(Context&, WorldGuard guard);
+[[nodiscard]] int                  localViewSampleRate(Context&);
+[[nodiscard]] Result<std::optional<RecordingCameraSample>>
+                     captureRecordingCameraSample(Context&, WorldGuard guard, const CameraPose* pinnedPose);
+[[nodiscard]] Status resetRecordingCameraSampleCache(Context&);
+[[nodiscard]] Status resetMovementCorrection(Context&, WorldGuard guard);
+[[nodiscard]] Status setInputAuthority(Context&, const InputAuthorityState& state);
+[[nodiscard]] Status releaseInputForFocusLoss(Context&);
+[[nodiscard]] Status setForceHideHud(Context&, bool hidden);
 [[nodiscard]] Status setSceneVisibility(Context&, WorldGuard guard, const core::model::SceneVisibility& visibility);
 [[nodiscard]] Status setSubjectHidden(Context&, WorldGuard guard, std::uint64_t runtimeId, bool hidden);
 [[nodiscard]] Status setObserverSkinAndHud(Context&, WorldGuard guard, const SubjectSkinHudState& state);

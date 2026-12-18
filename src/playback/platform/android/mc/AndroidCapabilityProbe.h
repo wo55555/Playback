@@ -28,6 +28,10 @@ struct AndroidStartupProbeInput {
     bool        resourcePackRepoReady{false};
     bool        fmodMixerAvailable{false};
     bool        persistentChunkCodecReady{false};
+    bool        packetCaptureReady{false};
+    bool        packetCodecReady{false};
+    bool        packEmbeddingReady{false};
+    bool        asyncExportReady{false};
     std::string lastResourcePackMountError;
 
     bool hasClientTickAnchors{false};
@@ -50,6 +54,9 @@ struct AndroidStartupProbeInput {
     bool hasExportClockAnchors{false};
     bool hasScreenPreviewAnchors{false};
     bool hasBlockRaycastAnchors{false};
+    bool hasPacketCaptureAnchors{false};
+    bool hasPacketCodecAnchors{false};
+    bool hasPackEmbeddingAnchors{false};
 
     bool updateHooked{false};
     bool levelTickHooked{false};
@@ -87,6 +94,10 @@ struct AndroidStartupProbeInput {
     bool exportClockBound{false};
     bool screenPreviewBound{false};
     bool blockRaycastBound{false};
+    bool packetCaptureBound{false};
+    bool packetCodecBound{false};
+    bool packEmbeddingBound{false};
+    bool asyncExportBound{false};
 };
 
 struct AndroidCapabilityDiagnostic {

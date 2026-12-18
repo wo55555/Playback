@@ -33,6 +33,69 @@ TEST(ViewBoundaryTest, CameraOperationsRequireCurrentGuardAndKeepLivePoseSeparat
     EXPECT_FALSE(fake::activeCameraOverride(ctx).has_value());
 }
 
+TEST(ViewBoundaryTest, RecordingCameraUsesLiveRotationAndOffsetsRelativeToPinnedPose) {
+    fake::ScopedFakeContext ctx;
+    fake::RecordingInputs   inputs;
+    inputs.localViewSampleRate = 90;
+    fake::setRecordingInputs(ctx, inputs);
+    EXPECT_EQ(view::localViewSampleRate(ctx), 0);
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    EXPECT_EQ(view::localViewSampleRate(ctx), 90);
+    const auto guard = fake::advanceWorldGuard(ctx, 1);
+    CameraPose live;
+    live.valid    = true;
+    live.position = {10, 72, -3};
+    live.yaw      = 45.0f;
+    live.pitch    = -15.0f;
+    live.fov      = 82.0f;
+    fake::setLiveCameraPose(ctx, live);
+    const auto rotation = std::get<ViewRotation>(view::readLocalViewRotation(ctx, guard));
+    EXPECT_TRUE(rotation.valid);
+    EXPECT_FLOAT_EQ(rotation.pitch, live.pitch);
+    EXPECT_FLOAT_EQ(rotation.yaw, live.yaw);
+    auto capture = [&](const CameraPose* anchor) {
+        return std::get<0>(view::captureRecordingCameraSample(ctx, guard, anchor));
+    };
+    const auto sample = capture(nullptr);
+    ASSERT_TRUE(sample.has_value());
+    EXPECT_TRUE(sample->hasView);
+    EXPECT_FLOAT_EQ(sample->offsetX, 0.0f);
+    EXPECT_FLOAT_EQ(sample->offsetY, 0.0f);
+    EXPECT_FLOAT_EQ(sample->offsetZ, 0.0f);
+    CameraPose pinned;
+    pinned.valid        = true;
+    pinned.position     = {8, 70, 4};
+    const auto relative = capture(&pinned);
+    ASSERT_TRUE(relative.has_value());
+    EXPECT_FLOAT_EQ(relative->offsetX, 2.0f);
+    EXPECT_FLOAT_EQ(relative->offsetY, 2.0f);
+    EXPECT_FLOAT_EQ(relative->offsetZ, -7.0f);
+    EXPECT_FLOAT_EQ(relative->viewYaw, live.yaw);
+    EXPECT_FLOAT_EQ(relative->viewPitch, live.pitch);
+    EXPECT_FLOAT_EQ(relative->viewZ, live.position.z);
+    EXPECT_FLOAT_EQ(relative->fov, live.fov);
+    fake::setLiveCameraPose(ctx, {});
+    const auto cached = capture(nullptr);
+    ASSERT_TRUE(cached.has_value());
+    EXPECT_FLOAT_EQ(cached->offsetZ, relative->offsetZ);
+    ASSERT_TRUE(isOk(view::resetRecordingCameraSampleCache(ctx)));
+    EXPECT_FALSE(capture(nullptr).has_value());
+}
+
+TEST(ViewBoundaryTest, StaleRecordingReadsCannotPopulateCameraCache) {
+    fake::ScopedFakeContext ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    const auto stale   = fake::advanceWorldGuard(ctx, 0);
+    const auto current = fake::advanceWorldGuard(ctx, 1);
+    CameraPose pose;
+    pose.valid = true;
+    fake::setLiveCameraPose(ctx, pose);
+    EXPECT_EQ(std::get<Error>(view::readLocalViewRotation(ctx, stale)).code, ErrorCode::StaleSession);
+    EXPECT_EQ(std::get<Error>(view::captureRecordingCameraSample(ctx, stale, &pose)).code, ErrorCode::StaleSession);
+    EXPECT_FALSE(fake::recordingState(ctx).cachedCamera.has_value());
+    EXPECT_TRUE(std::get<0>(view::captureRecordingCameraSample(ctx, current, nullptr)).has_value());
+}
+
 TEST(ViewBoundaryTest, MovementControlsInputCaptureAndCameraModeAreIndependent) {
     fake::ScopedFakeContext ctx;
     InputAuthorityState     input;

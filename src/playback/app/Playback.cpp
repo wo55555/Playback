@@ -48,7 +48,11 @@ struct Playback::Cycle {
             forward(&game::IngressCallbacks::onClientTick),
             forward(&game::IngressCallbacks::onPacket),
             forward(&game::IngressCallbacks::onSessionChanged),
-            forward(&game::IngressCallbacks::onCapabilitiesChanged)
+            forward(&game::IngressCallbacks::onCapabilitiesChanged),
+            forward(&game::IngressCallbacks::onClientUpdate),
+            forward(&game::IngressCallbacks::onDimensionTransitionPending),
+            forward(&game::IngressCallbacks::onLocalViewFrame),
+            forward(&game::IngressCallbacks::onMemorySound)
         };
     }
 };

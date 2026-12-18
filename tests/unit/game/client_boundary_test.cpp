@@ -88,6 +88,143 @@ TEST(ClientBoundaryTest, RefreshPrecedesSessionNotificationAndDetachClosesAllIng
     EXPECT_TRUE(isOk(client::releaseResources(ctx)));
 }
 
+TEST(ClientBoundaryTest, ClientUpdatesAndSimulationTicksAreIndependent) {
+    std::vector<ClientUpdateSample> updates;
+    int                             ticks = 0;
+    fake::ScopedFakeContext         ctx;
+    const auto                      guard = fake::advanceWorldGuard(ctx, 1);
+    IngressCallbacks                callbacks;
+    callbacks.onClientUpdate = [&](const ClientUpdateSample& sample) { updates.push_back(sample); };
+    ASSERT_TRUE(isOk(client::installIngress(ctx, callbacks)));
+    fake::emitClientUpdate(ctx, {11});
+    ASSERT_EQ(updates.size(), 1u);
+    EXPECT_EQ(updates.front().guard, guard);
+    ASSERT_TRUE(isOk(client::detachIngress(ctx)));
+    ASSERT_TRUE(isOk(client::quiesceCallbacks(ctx)));
+
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    callbacks.onClientTick = [&](const TickSample&) { ++ticks; };
+    ASSERT_TRUE(isOk(client::installIngress(ctx, callbacks)));
+    fake::emitClientUpdate(ctx, {22, guard});
+    fake::emitClientUpdate(ctx, {33, guard});
+    EXPECT_EQ(ticks, 0);
+    ASSERT_EQ(updates.size(), 3u);
+    EXPECT_EQ(updates.back().steadyTimeNs, 33);
+    fake::emitClientTick(ctx, {7});
+    EXPECT_EQ(ticks, 1);
+    EXPECT_EQ(updates.size(), 3u);
+    ASSERT_TRUE(isOk(client::detachIngress(ctx)));
+    EXPECT_TRUE(isOk(client::quiesceCallbacks(ctx)));
+}
+
+TEST(ClientBoundaryTest, CaptureControlsFilterPacketsFramesAndSoundsIndependently) {
+    std::vector<std::string> events;
+    fake::ScopedFakeContext  ctx;
+    fake::setAllCapabilitiesAvailable(ctx, true);
+    fake::RecordingInputs inputs;
+    inputs.protocolVersion = 1234;
+    fake::setRecordingInputs(ctx, inputs);
+    EXPECT_EQ(system::protocolVersion(ctx), inputs.protocolVersion);
+    IngressCallbacks callbacks;
+    callbacks.onDimensionTransitionPending = [&](std::int32_t id) {
+        EXPECT_EQ(id, 2);
+        events.emplace_back("pending");
+    };
+    callbacks.onLocalViewFrame = [&](float alpha) {
+        EXPECT_FLOAT_EQ(alpha, 0.25f);
+        events.emplace_back("frame");
+    };
+    callbacks.onMemorySound = [&](const MemorySoundEvent& sound) {
+        EXPECT_EQ(sound.soundName, "bell");
+        EXPECT_EQ(std::string_view(sound.data, sound.size), std::string_view("a\0b", 3));
+        EXPECT_TRUE(sound.is3D);
+        events.emplace_back("sound");
+    };
+    callbacks.onPacket = [&](const PacketView& packet) {
+        EXPECT_EQ(packet.serializationMode, 5u);
+        EXPECT_TRUE(packet.synthetic);
+        events.emplace_back("packet");
+    };
+    ASSERT_TRUE(isOk(client::installIngress(ctx, callbacks)));
+    PacketView packet;
+    packet.serializationMode = 5;
+    packet.synthetic         = true;
+    auto emit                = [&] {
+        events.clear();
+        fake::emitDimensionTransitionPending(ctx, 2);
+        fake::emitLocalViewFrame(ctx, 0.25f);
+        fake::emitMemorySound(ctx, {"bell", "a\0b", 3, true});
+        fake::emitPacket(ctx, packet);
+    };
+    ASSERT_TRUE(isOk(client::setPacketCaptureEnabled(ctx, false)));
+    emit();
+    EXPECT_EQ(events, (std::vector<std::string>{"pending", "frame", "sound"}));
+    ASSERT_TRUE(isOk(client::setPacketCaptureEnabled(ctx, true)));
+    ASSERT_TRUE(isOk(client::setCapturePaused(ctx, true)));
+    emit();
+    EXPECT_EQ(events, (std::vector<std::string>{"pending", "packet"}));
+    ASSERT_TRUE(isOk(client::setCapturePaused(ctx, false)));
+    ASSERT_TRUE(isOk(client::setReplayIsolation(ctx, true)));
+    emit();
+    EXPECT_EQ(events, std::vector<std::string>{"pending"});
+    ASSERT_TRUE(isOk(client::setReplayIsolation(ctx, false)));
+    emit();
+    EXPECT_EQ(events, (std::vector<std::string>{"pending", "frame", "sound", "packet"}));
+    ASSERT_TRUE(isOk(client::detachIngress(ctx)));
+    EXPECT_TRUE(isOk(client::quiesceCallbacks(ctx)));
+}
+
+TEST(ClientBoundaryTest, SessionNotificationPreservesRecordingIdentityAndDimensionRange) {
+    SessionState            observed;
+    fake::ScopedFakeContext ctx;
+    IngressCallbacks        callbacks;
+    callbacks.onSessionChanged = [&](const SessionState& state) { observed = state; };
+    ASSERT_TRUE(isOk(client::installIngress(ctx, callbacks)));
+    auto session = client::sessionState(ctx);
+    ++session.guard.sessionId;
+    session.inServer                           = true;
+    session.worldName                          = "ridge";
+    session.localPlayerUuid.emplace().bytes[7] = 42;
+    session.localIdentityTrusted               = true;
+    session.dimensionMinHeight                 = -32;
+    session.dimensionMaxHeight                 = 128;
+    session.dimensionName                      = "test:ridge";
+    session.degradedDimensionRange             = true;
+    fake::emitSessionChanged(ctx, session);
+    for (const auto& state : {observed, client::sessionState(ctx)}) {
+        EXPECT_TRUE(state.inServer);
+        EXPECT_EQ(state.worldName, session.worldName);
+        EXPECT_EQ(state.localPlayerUuid, session.localPlayerUuid);
+        EXPECT_TRUE(state.localIdentityTrusted);
+        EXPECT_EQ(state.dimensionMinHeight, session.dimensionMinHeight);
+        EXPECT_EQ(state.dimensionMaxHeight, session.dimensionMaxHeight);
+        EXPECT_EQ(state.dimensionName, session.dimensionName);
+        EXPECT_TRUE(state.degradedDimensionRange);
+    }
+    ASSERT_TRUE(isOk(client::detachIngress(ctx)));
+    EXPECT_TRUE(isOk(client::quiesceCallbacks(ctx)));
+}
+
+TEST(ClientBoundaryTest, StartupReopensSettledContextAndExpiresPriorGeneration) {
+    fake::ScopedFakeContext ctx;
+    ASSERT_TRUE(isOk(client::probeStartup(ctx)));
+    const auto old = fake::advanceWorldGuard(ctx, 1);
+    ASSERT_TRUE(system::isSettled(ctx));
+    ASSERT_TRUE(isOk(client::releaseResources(ctx)));
+    fake::setProbeResult(ctx, makeError(ErrorCode::Failed, "1", "probeStartup", "retry"));
+    EXPECT_EQ(std::get<Error>(client::probeStartup(ctx)).code, ErrorCode::Failed);
+    EXPECT_EQ(client::sessionState(ctx).guard.generation, old.generation);
+    fake::setProbeResult(ctx, okStatus());
+    ASSERT_TRUE(isOk(client::probeStartup(ctx)));
+    const auto current = client::sessionState(ctx).guard;
+    EXPECT_GT(current.generation, old.generation);
+    const std::uint8_t data[]{9};
+    auto send = [&](WorldGuard guard) { return client::sendPacketToClient(ctx, guard, 1, data, sizeof(data)); };
+    EXPECT_EQ(std::get<Error>(send(old)).code, ErrorCode::StaleSession);
+    EXPECT_TRUE(isOk(send(current)));
+    EXPECT_EQ(fake::sentPacketCount(ctx), 1u);
+}
+
 TEST(ClientBoundaryTest, CallbackCannotWaitForItself) {
     Status                  result = okStatus();
     fake::ScopedFakeContext ctx;

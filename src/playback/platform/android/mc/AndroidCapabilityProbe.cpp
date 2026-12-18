@@ -57,7 +57,7 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
     report.majorLine                   = input.majorLine;
     report.buildIdHex                  = input.buildIdHex;
     report.reason                      = input.reason;
-    report.entries.reserve(20);
+    report.entries.reserve(24);
 
     const auto error = globalError(input);
     const auto add   = [&](game::CapabilityState& field,
@@ -101,6 +101,8 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
 
     // Direct game-thread operations depend on the update hook that dispatches them.
     const Hooks update{p.updateHooked, "ciUpdate"};
+    const Hooks loopback{p.loopbackSendHooked, "loopbackSend"};
+    const Hooks noHookRequired{true, ""};
     const Hooks tick{p.levelTickHooked && p.updateHooked, "levelTick/ciUpdate"};
     const Hooks launch{p.worldLaunchHooksInstalled, "worldLaunch"};
     const Hooks dimension{p.serverSubTickHooked && p.loopbackSendHooked, "serverSubTick/loopbackSend"};
@@ -161,6 +163,29 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
         p.screenPreviewBound,
         previewError);
     add(snapshot.blockRaycast, "requestBlockPick", p.hasBlockRaycastAnchors, update, p.blockRaycastBound);
+    add(snapshot.packetCapture,
+        "packetCapture",
+        p.hasPacketCaptureAnchors,
+        loopback,
+        p.packetCaptureBound,
+        p.packetCaptureReady ? "" : "Packet capture not ready");
+    add(snapshot.packetCodec,
+        "packetCodec",
+        p.hasPacketCodecAnchors,
+        noHookRequired,
+        p.packetCodecBound,
+        p.packetCodecReady ? "" : "Packet codec not ready");
+    const std::string_view embedding = !p.resourcePackRepoReady ? "ResourcePackRepository not ready"
+                                     : p.packEmbeddingReady     ? ""
+                                                                : "Pack embedding not ready";
+    add(snapshot.packEmbedding, "packEmbedding", p.hasPackEmbeddingAnchors, update, p.packEmbeddingBound, embedding);
+    // The detached export pipeline requires no additional game anchors or hooks.
+    add(snapshot.asyncExport,
+        "asyncExport",
+        true,
+        noHookRequired,
+        p.asyncExportBound,
+        p.asyncExportReady ? "" : "Async export pipeline not ready");
     return report;
 }
 

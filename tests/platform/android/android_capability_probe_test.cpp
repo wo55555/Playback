@@ -51,16 +51,20 @@ constexpr CapabilityCase kCases[] = {
     {"setExportClockOverride",     &Snapshot::exportClock,     &Input::hasExportClockAnchors,      &Input::exportClockBound    },
     {"requestFrameCapture",        &Snapshot::screenPreview,   &Input::hasScreenPreviewAnchors,    &Input::screenPreviewBound  },
     {"requestBlockPick",           &Snapshot::blockRaycast,    &Input::hasBlockRaycastAnchors,     &Input::blockRaycastBound   },
+    {"packetCapture",              &Snapshot::packetCapture,   &Input::hasPacketCaptureAnchors,    &Input::packetCaptureBound  },
+    {"packetCodec",                &Snapshot::packetCodec,     &Input::hasPacketCodecAnchors,      &Input::packetCodecBound    },
+    {"packEmbedding",              &Snapshot::packEmbedding,   &Input::hasPackEmbeddingAnchors,    &Input::packEmbeddingBound  },
+    {"asyncExport",                &Snapshot::asyncExport,     nullptr,                            &Input::asyncExportBound    },
 };
-static_assert(std::size(kCases) == 20);
+static_assert(std::size(kCases) == 24);
 
-struct HookCase {
-    bool Input::*         hook;
+struct GateCase {
+    bool Input::*         flag;
     game::CapabilityState Snapshot::* field;
     const char*                       name;
 };
 
-constexpr HookCase kHooks[] = {
+constexpr GateCase kHooks[] = {
     {&Input::updateHooked,               &Snapshot::clientTick,      "ciUpdate"                    },
     {&Input::levelTickHooked,            &Snapshot::clientTick,      "levelTick"                   },
     {&Input::serverSubTickHooked,        &Snapshot::dimensionChange, "serverSubTick"               },
@@ -78,6 +82,8 @@ constexpr HookCase kHooks[] = {
     {&Input::mcUpdateGraphicsHooked,     &Snapshot::exportClock,     "exportClock/mcUpdateGraphics"},
     {&Input::updateHooked,               &Snapshot::screenPreview,   "ciUpdate/containerKeepOpen"  },
     {&Input::containerKeepOpenAvailable, &Snapshot::screenPreview,   "ciUpdate/containerKeepOpen"  },
+    {&Input::loopbackSendHooked,         &Snapshot::packetCapture,   "loopbackSend"                },
+    {&Input::updateHooked,               &Snapshot::packEmbedding,   "ciUpdate"                    },
 };
 
 Input readyInput() {
@@ -94,11 +100,15 @@ Input readyInput() {
     input.resourcePackRepoReady     = true;
     input.fmodMixerAvailable        = true;
     input.persistentChunkCodecReady = true;
+    input.packetCaptureReady        = true;
+    input.packetCodecReady          = true;
+    input.packEmbeddingReady        = true;
+    input.asyncExportReady          = true;
     for (const auto& item : kCases) {
-        input.*item.anchor  = true;
+        if (item.anchor) input.*item.anchor = true;
         input.*item.binding = true;
     }
-    for (const auto& item : kHooks) input.*item.hook = true;
+    for (const auto& item : kHooks) input.*item.flag = true;
     return input;
 }
 
@@ -122,7 +132,7 @@ void checkBlocked(const Input& input, const char* reason) {
     const auto report = mc::evaluateAndroidCapabilities(input);
     checkSnapshot(report);
     EXPECT_EQ(report.availableCount(), 0U);
-    EXPECT_EQ(report.unavailableCount(), 20U);
+    EXPECT_EQ(report.unavailableCount(), std::size(kCases));
     for (const auto& entry : report.entries) EXPECT_EQ(entry.state.reason, reason);
 }
 
@@ -147,6 +157,7 @@ TEST(AndroidCapabilityProbeTest, DefaultAndGlobalFailuresFollowPriority) {
 
 TEST(AndroidCapabilityProbeTest, EachAnchorIsRequiredEvenAfterInstallation) {
     for (const auto& item : kCases) {
+        if (!item.anchor) continue;
         auto input         = readyInput();
         input.*item.anchor = false;
         const auto report  = mc::evaluateAndroidCapabilities(input);
@@ -162,12 +173,19 @@ TEST(AndroidCapabilityProbeTest, AnchorsAloneNeverProveInstallation) {
     input.preloaderBackendAvailable = true;
     input.initialized               = true;
     input.anchorsResolved           = true;
-    for (const auto& item : kCases) input.*item.anchor = true;
+    for (const auto& item : kCases) {
+        if (item.anchor) input.*item.anchor = true;
+    }
     const auto report = mc::evaluateAndroidCapabilities(input);
     checkSnapshot(report);
     EXPECT_EQ(report.availableCount(), 0U);
     for (const auto& entry : report.entries) {
         EXPECT_TRUE(entry.resolved);
+        if (entry.primitive == "packetCodec" || entry.primitive == "asyncExport") {
+            EXPECT_TRUE(entry.installed);
+            EXPECT_FALSE(entry.runtimeReady);
+            continue;
+        }
         EXPECT_FALSE(entry.installed);
         EXPECT_TRUE(entry.state.reason.starts_with("Required hook not installed for " + entry.primitive));
     }
@@ -176,7 +194,7 @@ TEST(AndroidCapabilityProbeTest, AnchorsAloneNeverProveInstallation) {
 TEST(AndroidCapabilityProbeTest, MissingHookIsNamedEvenForPartialInstallation) {
     for (const auto& item : kHooks) {
         auto input         = readyInput();
-        input.*item.hook   = false;
+        input.*item.flag   = false;
         const auto  report = mc::evaluateAndroidCapabilities(input);
         const auto& state  = report.snapshot.*item.field;
         EXPECT_FALSE(state.available);
@@ -203,7 +221,8 @@ TEST(AndroidCapabilityProbeTest, PrerequisitesPrecedeBindingAndPreserveMountErro
     EXPECT_EQ(snapshot.persistentChunks.reason, "Persistent chunk codec not ready");
     EXPECT_EQ(snapshot.resourcePacks.reason, "ResourcePackRepository not ready");
     EXPECT_EQ(snapshot.fmodCapture.reason, "FMOD live mixer unavailable");
-    EXPECT_EQ(report.unavailableCount(), 7U);
+    EXPECT_EQ(snapshot.packEmbedding.reason, "ResourcePackRepository not ready");
+    EXPECT_EQ(report.unavailableCount(), 8U);
     for (const auto& entry : report.entries) EXPECT_EQ(entry.runtimeReady, entry.state.available);
 
     input.eglReady         = true;
@@ -223,13 +242,34 @@ TEST(AndroidCapabilityProbeTest, PrerequisitesPrecedeBindingAndPreserveMountErro
     EXPECT_FALSE(next.snapshot.exportClock.available);
 }
 
+TEST(AndroidCapabilityProbeTest, RecordingPrerequisitesAreIndependentOfBinding) {
+    constexpr GateCase prerequisites[] = {
+        {&Input::packetCaptureReady, &Snapshot::packetCapture, "Packet capture not ready"       },
+        {&Input::packetCodecReady,   &Snapshot::packetCodec,   "Packet codec not ready"         },
+        {&Input::packEmbeddingReady, &Snapshot::packEmbedding, "Pack embedding not ready"       },
+        {&Input::asyncExportReady,   &Snapshot::asyncExport,   "Async export pipeline not ready"},
+    };
+    const Input defaults;
+    for (const auto& item : prerequisites) {
+        EXPECT_FALSE(defaults.*item.flag);
+        auto input        = readyInput();
+        input.*item.flag  = false;
+        const auto report = mc::evaluateAndroidCapabilities(input);
+        checkSnapshot(report);
+        EXPECT_EQ(report.unavailableCount(), 1U);
+        EXPECT_EQ((report.snapshot.*item.field).reason, item.name);
+    }
+}
+
 TEST(AndroidCapabilityProbeTest, EveryPrimitiveNeedsItsOwnBinding) {
+    const Input defaults;
     for (const auto& item : kCases) {
+        EXPECT_FALSE(defaults.*item.binding);
         auto input          = readyInput();
         input.*item.binding = false;
         const auto report   = mc::evaluateAndroidCapabilities(input);
         checkSnapshot(report);
-        EXPECT_EQ(report.availableCount(), 19U);
+        EXPECT_EQ(report.availableCount(), std::size(kCases) - 1U);
         for (const auto& entry : report.entries) {
             EXPECT_TRUE(entry.resolved && entry.installed && entry.runtimeReady);
         }
@@ -254,7 +294,7 @@ TEST(AndroidCapabilityProbeTest, RefreshUsesCurrentMeasurementsAndCallerRevision
     checkSnapshot(entered);
     EXPECT_TRUE(entered.reason == Reason::WorldEnter);
     EXPECT_EQ(entered.snapshot.revision, 1U);
-    EXPECT_EQ(entered.availableCount(), 20U);
+    EXPECT_EQ(entered.availableCount(), std::size(kCases));
     EXPECT_EQ(entered.unavailableCount(), 0U);
 
     input.reason = Reason::ResourcePackMount;
@@ -329,7 +369,7 @@ TEST(AndroidCapabilityProbeTest, ReportIncludesMetadataCountsAndExactFailureLine
     const auto report                = mc::evaluateAndroidCapabilities(input);
     const auto text                  = mc::formatAndroidStartupReport(report);
     EXPECT_TRUE(text.find("version=1.26.60 majorLine=26.60 buildId=aabbccdd") != std::string::npos);
-    EXPECT_TRUE(text.find("reason=Manual revision=42 available=1 unavailable=19") != std::string::npos);
+    EXPECT_TRUE(text.find("reason=Manual revision=42 available=1 unavailable=23") != std::string::npos);
     EXPECT_TRUE(text.find("requestBlockPick") == std::string::npos);
     for (const auto& entry : report.entries) {
         if (entry.state.available) continue;

@@ -75,6 +75,11 @@ struct WorldGuard {
     bool          operator==(const WorldGuard&) const = default;
 };
 
+struct UuidBytes {
+    std::uint8_t bytes[16]{};
+    bool         operator==(const UuidBytes&) const = default;
+};
+
 enum class TaskOutcome : std::uint8_t { Executed, Rejected, Cancelled, Evicted, Shutdown };
 enum class LogLevel : std::uint8_t { Trace, Debug, Info, Warn, Error };
 
@@ -109,6 +114,10 @@ struct CapabilitySnapshot {
     CapabilityState exportClock;
     CapabilityState screenPreview;
     CapabilityState blockRaycast;
+    CapabilityState packetCapture;
+    CapabilityState packetCodec;
+    CapabilityState packEmbedding;
+    CapabilityState asyncExport;
 };
 
 struct StoragePaths {
@@ -139,6 +148,7 @@ namespace system {
 [[nodiscard]] std::int64_t         wallNowMs(Context&);
 void                               log(Context&, LogLevel level, std::string_view message);
 [[nodiscard]] std::string          gameVersion(Context&);
+[[nodiscard]] std::int32_t         protocolVersion(Context&);
 [[nodiscard]] std::string          platformName(Context&);
 [[nodiscard]] std::string          activeLocale(Context&);
 [[nodiscard]] bool                 isTouchPrimary(Context&);
@@ -148,6 +158,27 @@ void                               log(Context&, LogLevel level, std::string_vie
 [[nodiscard]] Result<std::vector<ResourcePackEntry>> activeResourcePacks(Context&);
 [[nodiscard]] Result<ResourcePackMountReport> mountResourcePacks(Context&, const std::vector<ResourcePackEntry>& packs);
 [[nodiscard]] Status                          unmountResourcePacks(Context&);
+
+// Paths are UTF-8. The detached export owns its worker and can outlive the context.
+struct PackExportOutput {
+    using EntryWriter = std::function<bool(std::string_view, const std::uint8_t*, std::size_t)>;
+    std::function<void(std::string_view)> finalizeStagedPacks;
+    std::function<void(
+        std::string_view   stagingDir,
+        const EntryWriter& entryWriter,
+        std::size_t&       outPacks,
+        std::size_t&       outEntries,
+        std::uint64_t&     outBytes
+    )>
+        writeResourcePacks;
+};
+[[nodiscard]] Status beginRecordingPackCapture(Context&, std::string_view stagingDir);
+[[nodiscard]] Status observeRecordingPackConfigPackets(
+    Context&,
+    const std::vector<std::pair<std::uint16_t, std::vector<std::uint8_t>>>& packets
+);
+[[nodiscard]] Status                   cancelRecordingPackCapture(Context&, bool aborted);
+[[nodiscard]] Result<PackExportOutput> takeRecordingPackExport(Context&);
 
 // Across all ticketed callbacks: synchronous Error retains nothing and schedules no callback.
 // A ticket transfers callbacks to the context through exactly one terminal notification, including

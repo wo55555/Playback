@@ -37,6 +37,7 @@ public:
     Playback& operator=(Playback&&)      = delete;
 
     // The context is borrowed. Finish deferred shutdown on the owner thread before destruction.
+    // After stop succeeds, start probes the same context and installs a fresh ingress generation.
     game::Status start(LifecycleCallbacks callbacks = {});
     bool         requestStop() noexcept;
     game::Status stop();

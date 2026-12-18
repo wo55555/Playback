@@ -2,6 +2,7 @@
 
 #include "playback/core/model/Vec3.h"
 #include "playback/game/System.h"
+#include <optional>
 
 namespace playback::game {
 
@@ -57,7 +58,213 @@ struct BlockPickResult {
     core::model::Vec3 hitPos{};
 };
 
+struct ActorPoseSample {
+    float x{};
+    float y{70.0f};
+    float z{};
+    float yaw{};
+    float pitch{};
+    float fov{70.0f};
+    bool  valid{};
+    bool  hasPosition{};
+    bool  hasRotation{};
+    bool  hasFov{};
+    bool  hasGrounded{};
+    bool  onGround{true};
+};
+
+struct SerializedPacketData {
+    std::uint16_t                packetId{};
+    std::string                  payload;
+    std::optional<std::uint32_t> serializationMode{};
+};
+
+struct LocalPlayerRemapData {
+    std::optional<std::int64_t>  sourceUniqueId;
+    std::optional<std::uint64_t> sourceRuntimeId;
+    std::optional<UuidBytes>     sourceUuid;
+    std::int64_t                 targetUniqueId{};
+    std::uint64_t                targetRuntimeId{};
+    UuidBytes                    targetUuid{};
+};
+
+struct RecordingSessionInfo {
+    std::uint64_t sessionId{};
+    UuidBytes     localPlayerTargetUuid{};
+    bool          operator==(const RecordingSessionInfo&) const = default;
+};
+
+enum class RecordingStopKind : std::uint8_t { Stopped, Aborted, Discarded };
+enum class WorldSnapshotStatus : std::uint8_t { Ready, Pending, NotReady, Failed };
+
+struct SnapshotContextData {
+    static constexpr std::int32_t FormatVersion = 1;
+    std::int32_t                  dimensionId{};
+    std::int32_t                  dimensionMinHeight{};
+    std::int32_t                  dimensionMaxHeight{};
+    float                         x{};
+    float                         y{};
+    float                         z{};
+    float                         yaw{};
+    float                         pitch{};
+    float                         cameraOffsetX{};
+    float                         cameraOffsetY{};
+    float                         cameraOffsetZ{};
+    float                         fov{};
+    bool                          hasView{};
+    float                         viewX{};
+    float                         viewY{};
+    float                         viewZ{};
+    float                         viewYaw{};
+    float                         viewPitch{};
+    std::string                   dimensionName;
+    bool                          degradedDimensionRange{};
+};
+
+struct WorldSnapshotStepRequest {
+    bool                              finishNow{};
+    bool                              pendingDimensionSnapshot{};
+    std::int32_t                      dimensionId{};
+    RecordingSessionInfo              session{};
+    LocalPlayerRemapData              remapSpec{};
+    std::vector<SerializedPacketData> configurationPackets;
+};
+
+struct WorldSnapshotStepResult {
+    WorldSnapshotStatus               status{WorldSnapshotStatus::NotReady};
+    std::string                       error;
+    SnapshotContextData               context{};
+    std::vector<SerializedPacketData> configurationPackets;
+    std::vector<SerializedPacketData> levelChunkPackets;
+    std::vector<SerializedPacketData> subChunkPackets;
+    std::vector<std::string>          persistentChunks;
+    std::vector<SerializedPacketData> entityPackets;
+    std::optional<std::string>        localPlayerPayload;
+    std::int32_t                      dimensionId{};
+    bool                              degradedDimensionRange{};
+    std::optional<ActorPoseSample>    sampledPose;
+};
+
+enum class TerrainCaptureDisposition : std::uint8_t {
+    NotHandled,
+    DeferredForReconstruction,
+    ReconstructedImmediate,
+    Failed
+};
+struct TerrainCaptureOutput {
+    TerrainCaptureDisposition         disposition{TerrainCaptureDisposition::NotHandled};
+    std::vector<SerializedPacketData> packets;
+    std::vector<std::string>          persistentChunks;
+};
+
+struct EntityMoveSampleData {
+    std::int64_t actorUniqueId{};
+    float        x{};
+    float        y{};
+    float        z{};
+    float        pitch{};
+    float        yaw{};
+    float        headYaw{};
+    float        bodyYaw{};
+    bool         onGround{};
+    bool         isPlayer{};
+};
+
+struct PersistentBlockUpdateData {
+    std::int32_t  x{};
+    std::int32_t  y{};
+    std::int32_t  z{};
+    std::uint32_t layer{};
+    std::string   blockNbt;
+};
+
+enum class PersistentItemSlotKind : std::uint8_t {
+    MainHand,
+    Offhand,
+    ArmorHead,
+    ArmorChest,
+    ArmorLegs,
+    ArmorFeet,
+    ArmorBody
+};
+struct PersistentItemUpdateData {
+    std::int64_t           actorUniqueId{};
+    std::uint64_t          actorRuntimeId{};
+    PersistentItemSlotKind slot{PersistentItemSlotKind::MainHand};
+    bool                   wasNonEmpty{};
+    std::string            itemNbt;
+};
+
+struct RecordingTickDeltaData {
+    struct CameraSample {
+        float offsetX{};
+        float offsetY{};
+        float offsetZ{};
+        float fov{70.0f};
+        bool  hasView{};
+        float viewX{};
+        float viewY{};
+        float viewZ{};
+        float viewYaw{};
+        float viewPitch{};
+    };
+    std::string                            failure;
+    std::vector<SerializedPacketData>      packets;
+    std::vector<EntityMoveSampleData>      entityMoves;
+    std::optional<CameraSample>            cameraSample;
+    std::vector<std::string>               persistentChunks;
+    std::vector<PersistentBlockUpdateData> persistentBlockUpdates;
+    std::optional<std::int32_t>            persistentBlockDimension;
+    std::vector<PersistentItemUpdateData>  persistentItemUpdates;
+};
+
 namespace world {
+
+// Live reads validate the current guard. Cleanup and cache operations remain usable after world leave.
+[[nodiscard]] Status beginRecordingSession(Context&, const RecordingSessionInfo& session);
+[[nodiscard]] Status endRecordingSession(Context&, RecordingStopKind kind);
+[[nodiscard]] Result<std::optional<SerializedPacketData>> synthesizeItemRegistryPacket(Context&, WorldGuard guard);
+[[nodiscard]] Result<WorldSnapshotStepResult>
+                     stepInitialWorldSnapshot(Context&, WorldGuard guard, const WorldSnapshotStepRequest& request);
+[[nodiscard]] Status beginRotationWorldSnapshot(Context&, WorldGuard guard, const WorldSnapshotStepRequest& request);
+[[nodiscard]] Result<WorldSnapshotStepResult>
+stepRotationWorldSnapshot(Context&, WorldGuard guard, const WorldSnapshotStepRequest& request, bool finalPass);
+[[nodiscard]] Status discardRotationWorldSnapshot(Context&);
+[[nodiscard]] Status notifySnapshotCommitted(Context&, const WorldSnapshotStepResult& snapshot);
+[[nodiscard]] Status releaseSnapshotWorkers(Context&);
+[[nodiscard]] Status markSnapshotColumnsDirty(Context&, std::uint16_t packetId, std::string_view payload);
+[[nodiscard]] Status invalidateSnapshotCache(Context&);
+[[nodiscard]] Status notifyWorldSessionChanged(Context&, std::uint64_t worldSessionId);
+[[nodiscard]] Status notifyDimensionChanged(Context&, std::int32_t oldDimensionId, std::int32_t newDimensionId);
+[[nodiscard]] Result<TerrainCaptureOutput> handleTerrainCapturePacket(
+    Context&,
+    std::uint16_t               packetId,
+    std::string_view            payload,
+    std::optional<std::int32_t> stagedDimensionId
+);
+[[nodiscard]] Result<TerrainCaptureOutput> drainReconstructedTerrain(Context&);
+[[nodiscard]] Status                       stageTerrainDimensionTransition(Context&, std::int32_t targetDimensionId);
+[[nodiscard]] Status                       abortTerrainDimensionStaging(Context&);
+[[nodiscard]] Status commitTerrainDimensionTransition(Context&, std::int32_t confirmedDimensionId);
+[[nodiscard]] Status clearTerrainCapture(Context&);
+[[nodiscard]] Status observePacketForEntityUpdates(
+    Context&,
+    std::uint16_t               packetId,
+    std::string_view            payload,
+    std::int32_t                dimensionId,
+    const LocalPlayerRemapData& remapSpec,
+    std::optional<std::int32_t> stagedDimensionId
+);
+[[nodiscard]] Status promoteStagedEntityUpdates(Context&, std::int32_t confirmedDimensionId);
+[[nodiscard]] Status discardStagedEntityUpdates(Context&, std::optional<std::int32_t> onlyDimensionId);
+[[nodiscard]] Status clearEntitySamplingCaches(Context&);
+[[nodiscard]] Result<RecordingTickDeltaData> drainPersistentEntityUpdates(Context&);
+[[nodiscard]] Result<RecordingTickDeltaData> collectLiveEntityDelta(
+    Context&,
+    WorldGuard                  guard,
+    const ActorPoseSample*      pinnedPose,
+    const LocalPlayerRemapData& remapSpec
+);
 
 // Game thread only. Requests borrow arguments for the call; snapshots own all data.
 // Launch and dimension change acknowledge admission. Wait for the ready session and use its
