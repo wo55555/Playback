@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/replay/ReplayEntityQueries.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/ports/IGameRuntime.h"
@@ -175,14 +176,6 @@ private:
         uint64_t      postOrderSeq{0};
         PacketOutcome outcome{};
         bool          isLocalPlayer{false};
-    };
-
-    struct TrackedEntityPose {
-        keyframe::CameraRenderState anchorPose{};
-        float                       x{0.0f};
-        float                       y{0.0f};
-        float                       z{0.0f};
-        bool                        isPlayer{false};
     };
 
     void resetStreamState(bool streamActive) noexcept;

@@ -11,11 +11,7 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <cmath>
-#include <iterator>
-#include <system_error>
-#include <unordered_set>
 #include <utility>
 
 namespace playback::core::replay {
@@ -38,17 +34,6 @@ ports::SubChunkCoord requestCoord(ports::DecodedSubChunkRequest const& req, port
 
 [[nodiscard]] float sanitizeFov(float value) noexcept {
     return (std::isfinite(value) && value > 10.0f) ? value : 70.0f;
-}
-
-[[nodiscard]] float computeDistance(float ax, float ay, float az, float bx, float by, float bz) noexcept {
-    if (!std::isfinite(bx) || !std::isfinite(by) || !std::isfinite(bz)) {
-        return 0.0f;
-    }
-    float const dx   = ax - bx;
-    float const dy   = ay - by;
-    float const dz   = az - bz;
-    float const dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-    return std::isfinite(dist) ? dist : 0.0f;
 }
 
 } // namespace
@@ -721,44 +706,21 @@ void ReplayPacketStreamer::resetInjectCounts() noexcept {
 }
 
 std::optional<keyframe::CameraRenderState> ReplayPacketStreamer::sampleEntityAnchor(std::string_view subject) const {
-    if (subject.empty()) {
-        if (mHasLatestPose) {
-            return mLatestPose;
-        }
-        std::lock_guard rosterLock(mRosterMutex);
-        if (auto const it = mEntityPoses.find(protocol::kRecordedPlayerUniqueId); it != mEntityPoses.end()) {
-            return it->second.anchorPose;
-        }
-    } else if (auto const rawId = resolveSubjectRawId(subject)) {
-        std::lock_guard rosterLock(mRosterMutex);
-        if (auto const it = mEntityPoses.find(*rawId); it != mEntityPoses.end()) {
-            return it->second.anchorPose;
-        }
-        if (*rawId == protocol::kRecordedPlayerUniqueId && mHasLatestPose) {
-            return mLatestPose;
-        }
+    if (subject.empty() && mHasLatestPose) {
+        return mLatestPose;
     }
-
-    std::vector<ports::WorldEntitySnapshot> worldEntities;
+    std::vector<ports::WorldEntitySnapshot> snapshots;
     {
         std::lock_guard rosterLock(mRosterMutex);
-        worldEntities = mEntityRoster.toWorldEntities();
-    }
-    for (auto const& snap : worldEntities) {
-        if (subject.empty() ? snap.recorder : (snap.choice == subject)) {
-            float const eyeOffset = snap.player ? core::camera::kPlayerEyeHeight : core::camera::kDefaultMobEyeHeight;
-            return keyframe::CameraRenderState{
-                snap.x,
-                snap.y + eyeOffset,
-                snap.z,
-                0.0f,
-                0.0f,
-                0.0f,
-                70.0f,
-            };
+        if (auto const rawId = replay::resolveSubjectRawId(subject, mPlayerUuidChoices)) {
+            auto const* latest = mHasLatestPose ? &mLatestPose : nullptr;
+            if (auto const anchor = trackedEntityAnchor(*rawId, subject.empty(), mEntityPoses, latest)) {
+                return anchor;
+            }
         }
+        snapshots = mEntityRoster.toWorldEntities();
     }
-    return std::nullopt;
+    return snapshotEntityAnchor(subject, snapshots, nullptr);
 }
 
 std::optional<int64_t> ReplayPacketStreamer::resolveSubjectRawId(std::string_view choice) const {
@@ -768,19 +730,12 @@ std::optional<int64_t> ReplayPacketStreamer::resolveSubjectRawId(std::string_vie
         }
         return std::nullopt;
     }
+    // Explicit entity choices do not need access to the roster.
     if (auto const parsed = parseEntityChoice(choice)) {
-        return *parsed;
+        return parsed;
     }
     std::lock_guard rosterLock(mRosterMutex);
-    if (auto const it = mPlayerUuidChoices.find(std::string(choice)); it != mPlayerUuidChoices.end()) {
-        return it->second;
-    }
-    int64_t actorId      = 0;
-    auto const [ptr, ec] = std::from_chars(choice.data(), choice.data() + choice.size(), actorId);
-    if (ec == std::errc{} && ptr == choice.data() + choice.size()) {
-        return actorId;
-    }
-    return std::nullopt;
+    return replay::resolveSubjectRawId(choice, mPlayerUuidChoices);
 }
 
 std::vector<ports::WorldEntitySnapshot> ReplayPacketStreamer::snapshotWorldEntities() const {
@@ -789,169 +744,25 @@ std::vector<ports::WorldEntitySnapshot> ReplayPacketStreamer::snapshotWorldEntit
 }
 
 std::vector<ports::ReplayPlayerInfo> ReplayPacketStreamer::replayPlayers() const {
-    std::vector<ports::ReplayPlayerInfo> out;
     if (!hasActiveStream()) {
-        return out;
+        return {};
     }
-
-    std::vector<ports::WorldEntitySnapshot> worldEntities;
-    {
-        std::lock_guard rosterLock(mRosterMutex);
-        worldEntities = mEntityRoster.toWorldEntities();
-    }
-    std::unordered_set<int64_t>          seenIds;
-    bool                                 hasRecorder = false;
-    std::vector<ports::ReplayPlayerInfo> others;
-
-    for (auto const& snap : worldEntities) {
-        if (!snap.player) {
-            continue;
-        }
-        if (snap.recorder) {
-            hasRecorder = true;
-            seenIds.insert(protocol::kRecordedPlayerUniqueId);
-            out.push_back(
-                ports::ReplayPlayerInfo{
-                    .uuid     = {},
-                    .name     = snap.label.empty() ? std::string("Recorder") : snap.label,
-                    .recorder = true,
-                    .present  = true,
-                }
-            );
-            continue;
-        }
-        if (auto const rawId = resolveSubjectRawId(snap.choice)) {
-            seenIds.insert(*rawId);
-        }
-        others.push_back(
-            ports::ReplayPlayerInfo{
-                .uuid     = snap.choice,
-                .name     = snap.label,
-                .recorder = false,
-                .present  = true,
-            }
-        );
-    }
-
-    if (!hasRecorder && mHasLatestPose) {
-        out.insert(
-            out.begin(),
-            ports::ReplayPlayerInfo{
-                .uuid     = {},
-                .name     = "Recorder",
-                .recorder = true,
-                .present  = true,
-            }
-        );
-    }
-
     std::lock_guard rosterLock(mRosterMutex);
-    for (auto const& [actorId, tracked] : mEntityPoses) {
-        if (!tracked.isPlayer || actorId == protocol::kRecordedPlayerUniqueId || seenIds.contains(actorId)) {
-            continue;
-        }
-        others.push_back(
-            ports::ReplayPlayerInfo{
-                .uuid     = makeEntityChoice(actorId),
-                .name     = "Player #" + std::to_string(actorId),
-                .recorder = false,
-                .present  = true,
-            }
-        );
-    }
-    std::sort(others.begin(), others.end(), [](ports::ReplayPlayerInfo const& a, ports::ReplayPlayerInfo const& b) {
-        return a.name < b.name;
-    });
-    out.insert(out.end(), std::make_move_iterator(others.begin()), std::make_move_iterator(others.end()));
-    return out;
+    return buildReplayPlayers(mEntityRoster.toWorldEntities(), mPlayerUuidChoices, mEntityPoses, mHasLatestPose);
 }
 
 std::vector<ports::ReplayEntityInfo> ReplayPacketStreamer::replayEntities(float camX, float camY, float camZ) const {
-    std::vector<ports::ReplayEntityInfo> out;
     if (!hasActiveStream()) {
-        return out;
+        return {};
     }
-
-    std::vector<ports::WorldEntitySnapshot> worldEntities;
-    {
-        std::lock_guard rosterLock(mRosterMutex);
-        worldEntities = mEntityRoster.toWorldEntities();
-    }
-    std::unordered_set<int64_t> seenIds;
-    bool                        hasRecorder = false;
-
-    out.reserve(worldEntities.size() + 1);
-    for (auto const& snap : worldEntities) {
-        if (snap.recorder) {
-            hasRecorder = true;
-            seenIds.insert(protocol::kRecordedPlayerUniqueId);
-        } else if (auto const rawId = resolveSubjectRawId(snap.choice)) {
-            seenIds.insert(*rawId);
-        }
-        float const y = snap.y;
-        out.push_back(
-            ports::ReplayEntityInfo{
-                .choice   = snap.choice,
-                .label    = snap.label,
-                .filter   = snap.filter,
-                .x        = snap.x,
-                .y        = y,
-                .z        = snap.z,
-                .height   = snap.height,
-                .distance = computeDistance(snap.x, y, snap.z, camX, camY, camZ),
-                .recorder = snap.recorder,
-                .player   = snap.player,
-                .mob      = snap.mob,
-            }
-        );
-    }
-
-    if (!hasRecorder && mHasLatestPose) {
-        float const recY = mLatestPose.y - core::camera::kPlayerEyeHeight;
-        out.push_back(
-            ports::ReplayEntityInfo{
-                .choice   = {},
-                .label    = "Recorder",
-                .filter   = 0,
-                .x        = mLatestPose.x,
-                .y        = recY,
-                .z        = mLatestPose.z,
-                .height   = 1.8f,
-                .distance = computeDistance(mLatestPose.x, recY, mLatestPose.z, camX, camY, camZ),
-                .recorder = true,
-                .player   = true,
-                .mob      = false,
-            }
-        );
-    }
-
     std::lock_guard rosterLock(mRosterMutex);
-    for (auto const& [actorId, tracked] : mEntityPoses) {
-        if (actorId == protocol::kRecordedPlayerUniqueId || seenIds.contains(actorId)) {
-            continue;
-        }
-        float const y = tracked.isPlayer ? (tracked.y - core::camera::kPlayerEyeHeight) : tracked.y;
-        out.push_back(
-            ports::ReplayEntityInfo{
-                .choice   = makeEntityChoice(actorId),
-                .label    = (tracked.isPlayer ? "Player #" : "Entity #") + std::to_string(actorId),
-                .filter   = 0,
-                .x        = tracked.x,
-                .y        = y,
-                .z        = tracked.z,
-                .height   = tracked.isPlayer ? 1.8f : 1.5f,
-                .distance = computeDistance(tracked.x, y, tracked.z, camX, camY, camZ),
-                .recorder = false,
-                .player   = tracked.isPlayer,
-                .mob      = !tracked.isPlayer,
-            }
-        );
-    }
-
-    std::sort(out.begin(), out.end(), [](ports::ReplayEntityInfo const& a, ports::ReplayEntityInfo const& b) {
-        return a.distance < b.distance;
-    });
-    return out;
+    return buildReplayEntities(
+        mEntityRoster.toWorldEntities(),
+        mPlayerUuidChoices,
+        mEntityPoses,
+        mHasLatestPose ? &mLatestPose : nullptr,
+        ReplayCameraPosition{camX, camY, camZ}
+    );
 }
 
 void ReplayPacketStreamer::logUnmatchedSubChunkRequest(

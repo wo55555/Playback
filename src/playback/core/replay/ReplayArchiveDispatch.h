@@ -7,6 +7,7 @@
 #include "playback/core/replay/EntityPoseInterpolation.h"
 #include "playback/core/replay/ReplayChunkSchedule.h"
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
+#include "playback/core/replay/ReplayEntityQueries.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayModDataRouter.h"
@@ -167,14 +168,6 @@ private:
             resetPending = recording;
             EntityPoseHistory::clear();
         }
-    };
-
-    struct TrackedEntityPose {
-        keyframe::CameraRenderState anchorPose{};
-        float                       x{0.0f};
-        float                       y{0.0f};
-        float                       z{0.0f};
-        bool                        isPlayer{false};
     };
 
     [[nodiscard]] bool dispatchSnapshot(int chunkIndex, ports::IReplayBackend& backend, std::string* error);
