@@ -1,6 +1,7 @@
 #if defined(PLAYBACK_ANDROID_PRELOADER)
 
 #include "playback/app/EditorRuntimeHost.h"
+#include "playback/app/Playback.h"
 #include "playback/app/PlaybackUiHost.h"
 #include "playback/audio/AudioHooks.h"
 #include "playback/audio/AvAudioDecoder.h"
@@ -890,6 +891,9 @@ private:
         mStudioPill = {};
         mHadCameraActive.store(false, std::memory_order_release);
 
+        if (!mUnifiedHost.isRunning()) {
+            (void)mUnifiedHost.start();
+        }
         AndroidEglOverlay::instance().setFrameRenderCallback([this](int surfaceW, int surfaceH, float dpiScale) {
             onRenderFrame(surfaceW, surfaceH, dpiScale);
         });
@@ -1070,6 +1074,7 @@ private:
         if (mOwned.runtime && mRuntimePort && !mOwned.sessionTasksDrained) {
             if (!mOwned.sessionsStopped) {
                 runtime.restoreExportRenderSize();
+                (void)mUnifiedHost.stop();
                 stopSessions();
                 mOwned.sessionsStopped = true;
             } else if (runtime.hasPendingExportViewportRestore()) {
@@ -1391,6 +1396,7 @@ private:
     bool                                                          mExportRendererAnnounced{false};
     std::unique_ptr<AndroidRecordingSessionAdapter>               mRecordingSession;
     app::EditorRuntimeHost                                        mEditorRuntime;
+    ::playback::app::Playback                                     mUnifiedHost;
     app::PlaybackUiHost                                           mUiHost;
     std::mutex                                                    mEnableLifecycleMutex;
     struct EnableOwnership {

@@ -210,6 +210,41 @@ def check_no_game_variants() -> list[str]:
     return []
 
 
+GAME_HEADERS = {'Audio.h', 'Client.h', 'Render.h', 'System.h', 'View.h', 'World.h'}
+GAME_STANDARD_INCLUDE = re.compile(
+    r'<(?:cstddef|cstdint|functional|optional|string|string_view|utility|variant|vector)>'
+)
+GAME_PROJECT_INCLUDE = re.compile(r'"(?:(?:playback/game/)?System\.h|playback/core/model/\w+\.h)"')
+
+
+def check_game_headers() -> list[str]:
+    base = ROOT / 'src/playback/game'
+    if not base.is_dir() or base.is_symlink():
+        return ['[game-headers] expected directory src/playback/game/']
+    errors: list[str] = []
+    found = set()
+    for path in sorted(base.iterdir()):
+        rel = path.relative_to(ROOT).as_posix()
+        if path.name not in GAME_HEADERS or path.is_symlink() or not path.is_file():
+            errors.append(f'[game-headers] unexpected entry: {rel}')
+            continue
+        found.add(path.name)
+        # Only literal includes and pragma once are needed. This also excludes conditional
+        # branches, indirect includes and dependencies from the leaf back to another header.
+        for lineno, line in enumerate(_cpp_directive_text(path).splitlines(), 1):
+            directive = re.match(r'^\s*(?:#|%:)\s*(.*?)\s*$', line)
+            if not directive or re.fullmatch(r'pragma\s+once', directive[1]):
+                continue
+            include = re.fullmatch(r'include\s*(.*)', directive[1])
+            if include and (GAME_STANDARD_INCLUDE.fullmatch(include[1]) or
+                            (path.name != 'System.h' and GAME_PROJECT_INCLUDE.fullmatch(include[1]))):
+                continue
+            errors.append(f'[game-headers] {rel}:{lineno}: forbidden directive: {line.strip()}')
+    for name in sorted(GAME_HEADERS - found):
+        errors.append(f'[game-headers] missing src/playback/game/{name}')
+    return errors
+
+
 def _matches_ll_line(constraint: object, target: dict) -> bool:
     match = isinstance(constraint, str) and LL_VERSION_CONSTRAINT_RE.fullmatch(constraint)
     if not match:
@@ -809,15 +844,20 @@ def _forbidden_shared_include(line: str, rel: str, unit_pending: list[str] | Non
     return any(FORBIDDEN_SHARED_INCLUDE.search(path) for path in candidates)
 
 
-def _scan_shared_purity(
-    rel: str, *, allow_portability: bool = False, public_api: bool = False, unit_pending: list[str] | None = None
-) -> list[str]:
-    errors: list[str] = []
-    text = (ROOT / rel).read_text(encoding='utf-8-sig').replace('\\\n', '')
+def _cpp_directive_text(path: pathlib.Path) -> str:
+    text = path.read_text(encoding='utf-8-sig').replace('\\\n', '')
     # C++ comments separate tokens: #include/**/HEADER is still a macro include.
     cleaned = CPP_COMMENT_OR_STR_RE.sub(
         lambda m: m[0] if m[0].startswith('"') else ' ' + '\n' * m[0].count('\n'), text
     )
+    return cleaned
+
+
+def _scan_shared_purity(
+    rel: str, *, allow_portability: bool = False, public_api: bool = False, unit_pending: list[str] | None = None
+) -> list[str]:
+    errors: list[str] = []
+    cleaned = _cpp_directive_text(ROOT / rel)
     lines = cleaned.splitlines()
     export_guard = None
     if public_api:
@@ -990,16 +1030,17 @@ def check_test_architecture(groups: dict[str, list[str]] | None = None) -> list[
         r"imgui\.h|imgui_internal\.h|mc/|ll/|playback/platform/windows/|playback/platform/android/)",
         re.IGNORECASE,
     )
-    for rel_dir in ("tests/testing", "tests/unit", "tests/integration"):
+    for rel_dir in ("tests/testing", "tests/unit", "tests/integration", "tests/fakes"):
         base = ROOT / rel_dir
         if not base.exists():
             continue
         for file_path in sorted(base.rglob("*")):
-            if file_path.suffix not in (".h", ".hpp", ".cpp"):
+            if file_path.suffix.lower() not in CPP_FILES or not file_path.is_file():
                 continue
             rel = file_path.relative_to(ROOT).as_posix()
-            cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
-            for lineno, line in enumerate(cleaned.splitlines(), 1):
+            if rel_dir == 'tests/fakes':
+                errors.extend(_scan_shared_purity(rel))
+            for lineno, line in enumerate(_cpp_directive_text(file_path).splitlines(), 1):
                 match = forbidden_cross_platform_include.search(line)
                 if match:
                     errors.append(
@@ -1127,6 +1168,7 @@ def main() -> int:
     errors.extend(check_core_purity(groups))
     errors.extend(check_no_legacy_compat_macros())
     errors.extend(check_no_game_variants())
+    errors.extend(check_game_headers())
     errors.extend(check_no_retired_legacy_modules())
     errors.extend(check_no_raw_signatures())
     errors.extend(check_compat_api_header())

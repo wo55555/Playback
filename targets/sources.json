@@ -1,6 +1,7 @@
 {
   "schema": 1,
   "core": [
+    "src/playback/app/Playback.cpp",
     "src/playback/audio/AudioWaveform.cpp",
     "src/playback/audio/AvAudioDecoder.cpp",
     "src/playback/audio/ExportAudioMuxer.cpp",
@@ -254,6 +255,7 @@
       "src/playback/platform/windows/hooks/SeekFreezeHooks.cpp",
       "src/playback/platform/windows/io/ReplayResourcePacks.cpp",
       "src/playback/platform/windows/keyframe/FirstPersonView.cpp",
+      "src/playback/platform/windows/mc/WindowsGameProvider.cpp",
       "src/playback/platform/windows/packet/PlaybackSetEquipmentPacket.cpp",
       "src/playback/platform/windows/recording/WindowsChunkMutationBarrier.cpp",
       "src/playback/platform/windows/recording/WindowsClientViewHooks.cpp",
@@ -324,6 +326,7 @@
       "src/playback/platform/android/audio/AndroidAudioHooks.cpp",
       "src/playback/platform/android/audio/AndroidFmodGainStage.cpp",
       "src/playback/platform/android/input/AndroidInputBridge.cpp",
+      "src/playback/platform/android/mc/AndroidGameProvider.cpp",
       "src/playback/platform/android/renderer/AndroidEglOverlay.cpp",
       "src/playback/platform/android/renderer/AndroidExportFrameCapture.cpp",
       "src/playback/platform/android/renderer/AndroidFilePickerOverlay.cpp",
@@ -341,6 +344,7 @@
   ],
   "tests": {
     "support": [
+      "tests/fakes/FakeGame.cpp",
       "tests/testing/fake_packet_codec.cpp",
       "tests/testing/playback_archive_writer.cpp",
       "tests/testing/test_main.cpp"
@@ -350,6 +354,7 @@
     ],
     "unit": [
       "tests/platform/android/android_native_packet_remap_test.cpp",
+      "tests/unit/app/playback_lifecycle_test.cpp",
       "tests/unit/audio/av_audio_decoder_test.cpp",
       "tests/unit/audio/preview_audio_test.cpp",
       "tests/unit/audio/wav_decode_test.cpp",
@@ -412,6 +417,12 @@
       "tests/unit/exporting/replay_export_driver_test.cpp",
       "tests/unit/exporting/replay_export_service_test.cpp",
       "tests/unit/exporting/software_offline_render_test.cpp",
+      "tests/unit/game/audio_boundary_test.cpp",
+      "tests/unit/game/client_boundary_test.cpp",
+      "tests/unit/game/render_boundary_test.cpp",
+      "tests/unit/game/system_boundary_test.cpp",
+      "tests/unit/game/view_boundary_test.cpp",
+      "tests/unit/game/world_boundary_test.cpp",
       "tests/unit/keyframe/keyframe_evaluators_test.cpp",
       "tests/unit/keyframe/third_person_pull_back_test.cpp",
       "tests/unit/media/av_support_test.cpp",

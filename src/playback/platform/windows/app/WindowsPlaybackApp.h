@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/app/EditorRuntimeHost.h"
+#include "playback/app/Playback.h"
 #include "playback/configuration/Config.h"
 #include "playback/platform/PlatformFactory.h"
 #include "playback/platform/windows/Playback.h"
@@ -59,6 +60,7 @@ private:
     platform::PlatformBundle               mPlatformBundle;
     std::unique_ptr<ports::IReplaySession> mReplaySessionAdapter;
     playback::app::EditorRuntimeHost       mEditorRuntime;
+    ::playback::app::Playback              mUnifiedHost;
     std::set<ll::event::ListenerPtr>       mEventListeners;
     std::atomic<PlaybackMode>              mMode{PlaybackMode::Unknown};
     std::string                            mLevelId;

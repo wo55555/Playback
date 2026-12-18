@@ -767,6 +767,7 @@ target("ui-preview")
         "src/playback/exporting/ExportPlanCompiler.cpp",
         "src/playback/exporting/TransparentBackground.cpp",
         "src/playback/utils/ShellUtils.cpp",
+        "tests/fakes/FakeGame.cpp",
         "tools/ui_preview/UiPreviewStubs.cpp",
         "tools/ui_preview/main.cpp"
     )

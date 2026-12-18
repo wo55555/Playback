@@ -206,6 +206,7 @@ WindowsPlaybackApp::~WindowsPlaybackApp() {
         if (auto* waveOut = dynamic_cast<WindowsWaveOutAudioOutput*>(mPlatformBundle.pcmAudioOutput.get())) {
             waveOut->abandonForAbruptExit();
         }
+        mUnifiedHost.releaseForAbruptExit();
         mEditorRuntime.releaseForAbruptExit();
         (void)mPlatformBundle.recordingHost.release();
         (void)mReplaySessionAdapter.release();
@@ -385,6 +386,11 @@ bool WindowsPlaybackApp::unhook() {
     if (cleanup.ok) cleanup.check(tryUnhookWindowsAudioHooks(), "Windows audio hooks");
     if (!cleanup.ok) return false;
 
+    auto stopStatus = mUnifiedHost.stop();
+    if (auto const* error = ::playback::game::errorOf(stopStatus)) {
+        ports::logWarn("Unified host stop failed at {}: {}", error->primitive, error->reason);
+    }
+
     mEventListeners.clear();
     unbindEditorCallbacks();
     platform::windows::editor::resetWindowsReplayUIBindings();
@@ -563,6 +569,12 @@ bool WindowsPlaybackApp::enable() {
         mEditorRuntime.detach(false);
         mReplaySessionAdapter.reset();
         ports::logError("Replay UI hooks are unavailable; replay support will continue without them");
+    }
+    if (!mUnifiedHost.isRunning()) {
+        auto startStatus = mUnifiedHost.start();
+        if (auto const* error = ::playback::game::errorOf(startStatus)) {
+            ports::logWarn("Unified host start failed at {}: {}", error->primitive, error->reason);
+        }
     }
     return true;
 }
