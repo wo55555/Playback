@@ -208,7 +208,7 @@ bool AndroidGameAnchors::hasExportFrameHooks() const noexcept {
 
 bool AndroidGameAnchors::hasSolidSkyHooks() const noexcept {
     return mcpeFound && sceneClearPassCreateVa != 0 && sceneClearPassExecuteVa != 0
-        && (sceneClearPassNameArgIndex == 1 || sceneClearPassNameArgIndex == 3)
+        && (sceneClearPassNameArgIndex == 1 || sceneClearPassNameArgIndex == 3 || sceneClearPassNameArgIndex == 4)
         && lrcRenderSkyVa != 0 && lrcRenderCloudsVa != 0;
 }
 

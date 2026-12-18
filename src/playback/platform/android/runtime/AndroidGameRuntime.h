@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -40,6 +41,13 @@ namespace playback::platform::android {
 
 using AndroidLivePose = game::PlayerPose;
 
+// Passed by value on the AAPCS64 stack immediately before loopCount.
+struct SsfServerSoundHandleOpt {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+};
+static_assert(sizeof(SsfServerSoundHandleOpt) == 16 && alignof(SsfServerSoundHandleOpt) == 8);
+
 struct ActiveWorldIdentity {
     uint64_t    worldSessionId{};
     std::string levelId, worldName;
@@ -52,6 +60,7 @@ struct LocalIdentitySnapshot {
     std::optional<int64_t>         uniqueId;
     std::optional<uint64_t>        runtimeId;
     std::optional<game::UuidBytes> uuid;
+    int32_t                        gameType{};
     [[nodiscard]] bool             isValid() const noexcept {
         return worldSessionId && playerAvailable && uniqueId && *uniqueId && *uniqueId != -1 && runtimeId && *runtimeId
             && *runtimeId != UINT64_MAX;
@@ -156,7 +165,7 @@ class AndroidGameRuntime {
 public:
     using TickCallback              = std::function<bool(int tickDelta, uint32_t packetsDelta)>;
     using PacketRecordCallback      = std::function<void(game::PacketView const&)>;
-    using MemorySoundRecordCallback = std::function<void(std::string_view, char const*, size_t)>;
+    using MemorySoundRecordCallback = std::function<void(game::MemorySoundEvent)>;
     using WorldExitCallback         = std::function<void()>;
     using EnvApplyCallback          = std::function<void(bool)>;
     using SeekFreezeInputProvider   = std::function<core::replay::SeekFreezeInputs()>;
@@ -237,7 +246,7 @@ public:
     void setClientUpdateCallback(std::function<void()> cb);
     void setPacketRecordCallback(PacketRecordCallback cb);
     // Path and audio bytes are borrowed for the duration of the callback.
-    void setMemorySoundRecordCallback(MemorySoundRecordCallback cb);
+    bool setMemorySoundRecordCallback(MemorySoundRecordCallback cb);
     void setWorldExitCallback(WorldExitCallback cb);
     void setRecordingPacketsActive(bool active);
     void setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick);
@@ -509,7 +518,7 @@ public:
     );
     void onScreenViewRender(void* screen, void* uiRenderContext);
     void onParticleEngineTick(void* engine, float deltaSeconds, bool paused);
-    void* onSceneClearPassCreate(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5);
+    void* onSceneClearPassCreate(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6);
     void      onLrcRenderSky(void* arg0, void* arg1, void* arg2, void* arg3);
     void      onLrcRenderClouds(void* closure);
     void      onMcUpdateGraphics(void* mg, void const* ci, void const* timer);
@@ -528,6 +537,12 @@ public:
     );
     void      onSsfUpdate(void* ssf, float dt);
     bool      onSsfLoadFromMemory(void* ssf, void const* corePath, char const* data, uint64_t size);
+    uint64_t onSsfPlayAt(
+        void* ssf, void const* soundPath, void const* soundEvent, void const* eventName, uint64_t soundHandle,
+        float x, float y, float z, float volume, float pitch, bool is3D, float minDistance, float maxDistance,
+        bool useLegacyMaxDistance, bool isTTS, SsfServerSoundHandleOpt serverSoundHandle, int32_t loopCount,
+        float volumeBase
+    );
     int       onSsfUpdateThunk(void* ssf);
     uintptr_t onSsfStreamPause(void* ssf, uintptr_t a1, uintptr_t a2, uintptr_t a3);
     void      onActorRenderDispatcherRender6(
@@ -748,6 +763,7 @@ private:
     // Game-thread snapshot of the local dimension id. readLocalDimensionId() is noexcept and
     // called from the replay tick thread, which must not chase live WeakRefs.
     std::atomic<int32_t> mLocalDimensionId{-1};
+    std::atomic<int32_t> mLocalGameType{};
     // Stays false until a real id is published, then true until the world is left or reset.
     LocalDimensionReadLatch                 mLocalDimensionReadLatch{};
     std::atomic<bool>                       mDimensionTransitionScreen{false};
@@ -833,8 +849,17 @@ private:
     PacketRecordCallback      mPacketRecordCallback;
     std::mutex                mMemorySoundRecordMutex;
     MemorySoundRecordCallback mMemorySoundRecordCallback;
+    struct PendingMemorySound {
+        void*                system{};
+        uint64_t             session{};
+        std::string          path;
+        std::vector<uint8_t> bytes;
+    };
+    std::deque<PendingMemorySound> mPendingMemorySounds;
     std::atomic<bool>         mSsfLoadFromMemoryHooked{false};
     void*                     mOrigSsfLoadFromMemory{nullptr};
+    std::atomic<bool>         mSsfPlayAtHooked{false};
+    void*                     mOrigSsfPlayAt{nullptr};
 
     std::mutex        mWorldExitCallbackMutex;
     WorldExitCallback mWorldExitCallback;

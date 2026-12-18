@@ -2,6 +2,7 @@
 
 #include "playback/io/ReplayPackArchive.h"
 #include "playback/core/format/ByteBuffer.h"
+#include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/PacketCodec.h"
@@ -13,6 +14,7 @@
 #include "playback/platform/android/mc/AndroidCapabilityProbe.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
+#include "playback/platform/android/runtime/AndroidNativePacketCodec.h"
 #include "playback/utils/Log.h"
 #include <cmath>
 
@@ -2043,6 +2045,31 @@ Result<std::vector<ActorKey>> enumerateActors(Context& c, WorldGuard g) {
         }
     );
 }
+namespace {
+template <class T> bool snapshotField(void const* base, int32_t offset, T& out) {
+    return isSanePtr(base) && offset >= 0
+        && readProcessMemory(mc::stripTag(reinterpret_cast<uintptr_t>(base)) + offset, sizeof(T), &out);
+}
+
+void* snapshotActor(Runtime& rt, WorldGuard g, ActorKey key) {
+    auto const& a = rt.anchors();
+    auto level = liveLevel(g);
+    if (!rt.isOnGameThread() || !isSanePtr(level) || !isCodePtrInImage(a.levelFetchEntityVa, a)
+        || !isCodePtrInImage(a.levelGetRuntimeEntityVa, a)) return nullptr;
+    using Fetch = void* (*)(void*, int64_t, bool);
+    using Lookup = void* (*)(void*, uint64_t, bool);
+    auto raw = reinterpret_cast<Fetch>(mc::stripTag(a.levelFetchEntityVa))(level, key.uniqueId, false);
+    uintptr_t vt{};
+    if (!snapshotField(raw, 0, vt) || !isValidVtable(vt, a)
+        || raw != reinterpret_cast<Lookup>(mc::stripTag(a.levelGetRuntimeEntityVa))(level, key.runtimeId, false))
+        return nullptr;
+    return raw;
+}
+
+bool syncSpawn(Context&, WorldGuard, Runtime&, void*, ActorState&);
+bool appendLiveHud(Context&, WorldGuard, Runtime&, void*, uint64_t, std::vector<Packet>&);
+} // namespace
+
 Result<std::optional<ActorState>> readActorState(Context& c, WorldGuard g, ActorKey key, ActorDetail detail) {
     return onGameThread<std::optional<ActorState>>(
         c,
@@ -2054,23 +2081,9 @@ Result<std::optional<ActorState>> readActorState(Context& c, WorldGuard g, Actor
                 if (actor.uniqueId != key.uniqueId || actor.runtimeId != key.runtimeId) continue;
                 actor.spawnPacket.reset();
                 auto const& a     = rt.anchors();
-                auto        level = liveLevel(g);
-                if (detail == ActorDetail::WithSpawn && isSanePtr(level) && isCodePtrInImage(a.levelFetchEntityVa, a)
-                    && isCodePtrInImage(a.levelGetRuntimeEntityVa, a)) {
-                    auto raw = reinterpret_cast<void* (*)(void*, int64_t, bool)>(mc::stripTag(a.levelFetchEntityVa))(
-                        level,
-                        key.uniqueId,
-                        false
-                    );
-                    if (!isSanePtr(raw)
-                        || raw
-                               != reinterpret_cast<
-                                   void* (*)(void*, uint64_t, bool)>(mc::stripTag(a.levelGetRuntimeEntityVa))(
-                                   level,
-                                   key.runtimeId,
-                                   false
-                               ))
-                        return std::optional<ActorState>{};
+                if (detail == ActorDetail::WithSpawn) {
+                    auto raw = snapshotActor(rt, g, key);
+                    if (!raw) return failed("readActorState");
                     auto create = reinterpret_cast<ActorTryCreateAddActorPacketFn>(
                         resolveInstanceVtableFn(raw, a.actorTryCreateAddActorPacketSlot, 0, a)
                     );
@@ -2086,6 +2099,7 @@ Result<std::optional<ActorState>> readActorState(Context& c, WorldGuard g, Actor
                                 actor.spawnPacket = Packet{static_cast<uint16_t>(id), std::move(body)};
                         }
                     }
+                    if (!syncSpawn(c, g, rt, raw, actor)) return failed("readActorState");
                 }
                 return std::optional<ActorState>{std::move(actor)};
             }
@@ -2105,14 +2119,37 @@ Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorK
         if (!std::get<0>(actor) || !std::get<0>(actor)->isPlayer) return invalid("readInventoryAndHud");
         std::vector<Packet> packets;
         auto local = rt.readLocalIdentity();
-        std::lock_guard lock(c.mutex);
-        if (c.observed.session != g.sessionId) return failed("readInventoryAndHud");
-        if (local.worldSessionId == g.sessionId && local.uniqueId == key.uniqueId && local.runtimeId == key.runtimeId) {
-            for (auto const& entry : c.observed.inventory) packets.push_back(entry.second);
-            if (c.observed.hotbar) packets.push_back(*c.observed.hotbar);
+        auto raw = snapshotActor(rt, g, key);
+        if (!raw) return failed("readInventoryAndHud");
+        {
+            // No native calls under the observation lock. Full container images precede slot overrides.
+            std::lock_guard lock(c.mutex);
+            if (c.observed.session == g.sessionId) {
+                bool const isLocal = local.worldSessionId == g.sessionId && local.uniqueId == key.uniqueId
+                                  && local.runtimeId == key.runtimeId;
+                if (isLocal) {
+                    for (auto const& [slot, packet] : c.observed.inventory)
+                        if ((slot >> 8) == 119 || (slot >> 8) == 120) packets.push_back(packet);
+                }
+                // Retain the last offhand seen by a snapshot across subsequent main-hand updates.
+                // The observer writes the shared PlayerEquipment key; packet IDs never use the high bit.
+                constexpr uint16_t offhandKey = ids::PlayerEquipment | 0x8000u;
+                auto& equipment = c.observed.equipment;
+                auto hand = equipment.find({ids::PlayerEquipment, key.runtimeId});
+                if (hand != equipment.end() && hand->second.payload.size() >= 5 && hand->second.payload.back() == 119) {
+                    equipment[{offhandKey, key.runtimeId}] = std::move(hand->second);
+                    equipment.erase(hand);
+                }
+                bool const hasOffhand = isLocal && (c.observed.inventory.contains(119u << 8)
+                                                 || c.observed.inventory.contains((119u << 8) + 1));
+                for (auto const& [identity, packet] : equipment) {
+                    if (identity.second != key.runtimeId) continue;
+                    if (packet.packetId == ids::PlayerEquipment && (identity.first != offhandKey || hasOffhand)) continue;
+                    packets.push_back(packet);
+                }
+            }
         }
-        for (auto const& [identity, packet] : c.observed.equipment)
-            if (identity.second == key.runtimeId) packets.push_back(packet);
+        if (!appendLiveHud(c, g, rt, raw, key.runtimeId, packets)) return failed("readInventoryAndHud");
         return packets;
     });
 }
@@ -2231,12 +2268,12 @@ std::string saveBlock(Runtime& rt, void* level, uint32_t runtimeId) {
 }
 
 // Equipment carries network IDs. Resolve names once per world, never retain a native registry or actor pointer.
-std::string_view itemName(Context& c, WorldGuard g, int32_t id) {
+auto const& itemNames(Context& c, WorldGuard g) {
     static thread_local WorldGuard cached{};
     static thread_local std::unordered_map<int32_t, std::string> names;
     if (cached != g || names.empty()) {
         auto registry = serializeItemRegistry(c, g);
-        if (errorOf(registry)) return {};
+        if (errorOf(registry)) throw BadUpdate{};
         UpdateReader in{std::get<std::string>(registry)};
         std::unordered_map<int32_t, std::string> next;
         std::string scratch;
@@ -2253,8 +2290,387 @@ std::string_view itemName(Context& c, WorldGuard g, int32_t id) {
         names.swap(next);
         cached = g;
     }
+    return names;
+}
+std::string_view itemName(Context& c, WorldGuard g, int32_t id) {
+    auto const& names = itemNames(c, g);
     auto it = names.find(id);
     return it == names.end() ? std::string_view{} : std::string_view{it->second};
+}
+
+struct PlayerInventory {
+    void* container{};
+    void const* (*get)(void*, int){};
+    int selected{-1};
+
+    bool resolve(Runtime& rt, void* player) {
+        auto const& a = rt.anchors();
+        void* supplies{};
+        uintptr_t vt{};
+        if (!rt.isOnGameThread() || !snapshotField(player, a.playerSuppliesOff, supplies) || !isSanePtr(supplies)
+            || !isCodePtrInImage(a.playerGetSuppliesVa, a)
+            || reinterpret_cast<void* (*)(void*)>(mc::stripTag(a.playerGetSuppliesVa))(player) != supplies
+            || !snapshotField(supplies, a.playerInventoryContainerOff, container)
+            || !snapshotField(container, 0, vt) || !isValidVtable(vt, a)
+            || mc::stripTag(vt) != mc::stripTag(a.vtableInventory) || a.inventoryGetItemSlot < 0
+            || !snapshotField(supplies, a.playerInventorySelectedOff, selected) || selected < 0 || selected >= 9)
+            return false;
+        get = reinterpret_cast<decltype(get)>(resolveInstanceVtableFn(container, a.inventoryGetItemSlot, 0, a));
+        return get != nullptr;
+    }
+};
+
+// Use the active version's empty descriptor and container fields. Never retain a native stack or its network ID.
+struct SnapshotItem {
+    int16_t id{};
+    uint16_t count{}, damage{};
+    int32_t blockRuntimeId{};
+    std::string extra;
+
+    std::string encode(bool fixedId) const {
+        core::format::ByteBuffer wire;
+        if (fixedId) appendFixed(wire.mBuffer, id);
+        else wire.writeVarInt(id);
+        if (id || fixedId) {
+            appendFixed(wire.mBuffer, count);
+            wire.writeUnsignedVarInt(damage);
+            wire.writeBool(false);
+            wire.writeVarInt(blockRuntimeId);
+            wire.writeString(extra);
+        }
+        return std::move(wire.mBuffer);
+    }
+};
+
+SnapshotItem readStack(Context& c, WorldGuard g, Runtime& rt, void const* item) {
+    auto const& a = rt.anchors();
+    std::array<uint8_t, 0x24> header{};
+    if (!snapshotField(item, 0, header)) throw BadUpdate{};
+    void* definition{};
+    std::memcpy(&definition, header.data() + 8, sizeof(definition));
+    if (!header[0x23] || (!definition && !header[0x22])) return {};
+    if (definition && !isSanePtr(definition)) throw BadUpdate{};
+    if (!mc::persistentItemExtractionReady(rt) || !isCodePtrInImage(a.compoundTagDeletingDtorVa, a)) throw BadUpdate{};
+    using Save = McCompoundTagSret (*)(void const*, uint8_t const*);
+    constexpr uint8_t clone = 2;
+    auto saved = reinterpret_cast<Save>(mc::stripTag(a.itemStackBaseSaveVa))(item, &clone);
+    if (!isSanePtr(saved.ptr)) throw BadUpdate{};
+    McTagOwner tag(saved.ptr, reinterpret_cast<McDestructor>(mc::stripTag(a.compoundTagDeletingDtorVa)));
+    auto bytes = saveCompound(rt, tag.get());
+    UpdateReader in{bytes};
+    compoundHeader(in, false);
+    SnapshotItem result;
+    std::string_view name;
+    std::string nbt, place, destroy, scratch;
+    while (auto type = in.fixed<uint8_t>()) {
+        auto key = in.take(in.fixed<uint16_t>());
+        if (type == 8 && key == "Name") name = in.take(in.fixed<uint16_t>());
+        else if (type == 1 && key == "Count") result.count = in.fixed<uint8_t>();
+        else if (type == 2 && key == "Damage") result.damage = in.fixed<uint16_t>();
+        else if (type == 10 && key == "tag") transcodeTag(in, nbt, type, false);
+        else if (type == 9 && (key == "CanPlaceOn" || key == "CanDestroy")) {
+            auto& list = key == "CanPlaceOn" ? place : destroy;
+            auto child = in.fixed<uint8_t>();
+            auto n = in.fixed<uint32_t>();
+            if (n && (child != 8 || n > in.bytes.size() / 2)) throw BadUpdate{};
+            appendFixed(list, n);
+            while (n--) appendNbtString(list, in.take(in.fixed<uint16_t>()));
+        } else {
+            scratch.clear();
+            transcodeTag(in, scratch, type, false);
+        }
+    }
+    if (name.empty() || !result.count) throw BadUpdate{};
+    for (auto const& [id, text] : itemNames(c, g)) {
+        if (text == name) {
+            result.id = static_cast<int16_t>(id);
+            break;
+        }
+    }
+    if (!result.id) throw BadUpdate{};
+    if (nbt.empty()) appendFixed(result.extra, uint16_t{});
+    else {
+        result.extra.assign("\xff\xff\x01\x0a\0\0", 6);
+        result.extra += nbt;
+    }
+    for (auto const* list : {&place, &destroy}) {
+        if (list->empty()) appendFixed(result.extra, uint32_t{});
+        else result.extra += *list;
+    }
+    if (name == "minecraft:shield") appendFixed(result.extra, uint64_t{});
+    return result;
+}
+
+bool validSnapshotPacket(Runtime& rt, uint16_t id, std::string_view payload) {
+    ScopedMcSharedPtr packet(rt.createNativePacket(id));
+    return isSanePtr(packet.sp.ptr) && rt.readNativePacket(packet.sp.ptr, payload)
+        && rt.writeNativePacket(packet.sp.ptr) == payload;
+}
+
+// Same SynchedActorDataComponent layout used for the name tag in Entities.cpp. Only copy
+// primitive entries with matching keys and type tags. Attributes are a separate packet.
+std::string playerMetadata(void* raw, std::string_view name) {
+    struct SynchedData {
+        uintptr_t begin, end, capacity;
+        uint64_t masks[6];
+    } data{};
+    auto reader = [](uintptr_t at, size_t n, void* dst) {
+        at = mc::stripTag(at);
+        return isSanePtr(reinterpret_cast<void const*>(at)) && readProcessMemory(at, n, dst);
+    };
+    auto probe = platform::android::probeEntityComponentBytes(
+        reader, mc::stripTag(reinterpret_cast<uintptr_t>(raw)), fnv1a32("SynchedActorDataComponent"),
+        sizeof(data), 0, &data, sizeof(data)
+    );
+    core::format::ByteBuffer wire;
+    wire.writeByte(0);
+    if (!name.empty()) {
+        wire.writeUnsignedVarInt(4);
+        wire.writeUnsignedVarInt(4);
+        wire.writeString(name);
+        ++wire.mBuffer.front();
+    }
+    auto begin = mc::stripTag(data.begin), end = mc::stripTag(data.end), capacity = mc::stripTag(data.capacity);
+    if (probe.stage != platform::android::ProbeStage::ok || !isSanePtr(reinterpret_cast<void const*>(begin))
+        || !isSanePtr(reinterpret_cast<void const*>(end)) || !isSanePtr(reinterpret_cast<void const*>(capacity))
+        || end < begin || capacity < end || (end - begin) % sizeof(uintptr_t) || (capacity - begin) % sizeof(uintptr_t))
+        throw BadUpdate{};
+    for (uint16_t key : {7, 42}) { // AirSupply, AirSupplyMax
+        uintptr_t ptr{};
+        struct Entry {
+            uintptr_t vt;
+            uint8_t type;
+            uint16_t id;
+            int16_t value;
+        } entry{};
+        static_assert(offsetof(Entry, value) == 12);
+        if (end - begin < (key + 1u) * sizeof(ptr) || !reader(begin + key * sizeof(ptr), sizeof(ptr), &ptr))
+            throw BadUpdate{};
+        ptr = mc::stripTag(ptr);
+        if (!isSanePtr(reinterpret_cast<void const*>(ptr)) || !reader(ptr, sizeof(entry), &entry)
+            || entry.id != key || entry.type != 1) throw BadUpdate{};
+        wire.writeUnsignedVarInt(key);
+        wire.writeUnsignedVarInt(entry.type);
+        appendFixed(wire.mBuffer, entry.value);
+        ++wire.mBuffer.front();
+    }
+    return std::move(wire.mBuffer);
+}
+
+bool fixedItemId(Runtime& rt) {
+    ScopedMcSharedPtr equipment(rt.createNativePacket(ids::PlayerEquipment));
+    if (!isSanePtr(equipment.sp.ptr)) throw BadUpdate{};
+    auto hand = rt.writeNativePacket(equipment.sp.ptr);
+    UpdateReader descriptor{hand};
+    descriptor.wide();
+    if (descriptor.bytes.size() != 4 && descriptor.bytes.size() != 11) throw BadUpdate{};
+    return descriptor.bytes.size() == 11;
+}
+
+void skipDescriptor(UpdateReader& in, bool fixedId, SnapshotItem* live = nullptr) {
+    auto id = fixedId ? in.fixed<int16_t>() : in.integer();
+    if (!fixedId && !id) return;
+    auto count = in.fixed<uint16_t>();
+    auto damage = in.word();
+    auto network = in.fixed<uint8_t>();
+    if (network > 1) throw BadUpdate{};
+    if (network) in.integer();
+    auto block = in.integer();
+    auto extra = in.take(in.word());
+    if (live && id && id == live->id && count && damage == live->damage && extra == live->extra)
+        live->blockRuntimeId = block;
+}
+
+// ItemStackBase::save has no network block ID. Match the same player's slot and item state;
+// the count may have changed since observation. Never copy the session-local stack network ID.
+void restoreBlockId(Context& c, WorldGuard g, uint64_t actor, int slot, bool fixedId, std::string_view slotPrefix,
+                    SnapshotItem& item) {
+    if (!item.id) return;
+    std::lock_guard lock(c.mutex);
+    auto const& cache = c.observed;
+    if (cache.session != g.sessionId) return;
+    auto update = cache.inventory.find(1 + slot);
+    if (update != cache.inventory.end()) {
+        UpdateReader in{update->second.payload};
+        if (in.word() != 0 || in.word() != static_cast<uint32_t>(slot) || in.take(slotPrefix.size()) != slotPrefix)
+            throw BadUpdate{};
+        skipDescriptor(in, fixedId, &item);
+        if (!in.bytes.empty()) throw BadUpdate{};
+    } else if (auto full = cache.inventory.find(0); full != cache.inventory.end()) {
+        UpdateReader in{full->second.payload};
+        if (in.word() != 0) throw BadUpdate{};
+        if (in.word() > static_cast<uint32_t>(slot)) {
+            for (int i = 0; i < slot; ++i) skipDescriptor(in, fixedId);
+            skipDescriptor(in, fixedId, &item);
+        }
+    }
+    if (item.blockRuntimeId) return;
+    auto hand = cache.equipment.find({ids::PlayerEquipment, actor});
+    if (hand == cache.equipment.end()) return;
+    UpdateReader in{hand->second.payload};
+    if (in.wide() != actor || in.bytes.size() < 4 || in.bytes.back() != 0 || in.bytes[in.bytes.size() - 2] != slot)
+        return;
+    skipDescriptor(in, fixedId, &item);
+    if (in.bytes.size() != 3) throw BadUpdate{};
+}
+
+std::string inventorySlotPrefix(Runtime& rt, bool fixedId) {
+    ScopedMcSharedPtr empty(rt.createNativePacket(50));
+    if (!isSanePtr(empty.sp.ptr)) throw BadUpdate{};
+    auto body = rt.writeNativePacket(empty.sp.ptr);
+    UpdateReader in{body};
+    in.word(); // container
+    in.word(); // slot
+    auto air = SnapshotItem{}.encode(fixedId);
+    if (!in.bytes.ends_with(air)) throw BadUpdate{};
+    in.bytes.remove_suffix(air.size());
+    return std::string(in.bytes);
+}
+
+core::protocol::MinimalAddPlayerSpec playerSpec(Runtime& rt, WorldGuard g, void* raw, ActorState const& actor) {
+    core::protocol::MinimalAddPlayerSpec spec;
+    spec.uniqueId = actor.uniqueId;
+    spec.runtimeId = actor.runtimeId;
+    spec.name = actor.displayName.empty() ? "Player " + std::to_string(actor.uniqueId) : actor.displayName;
+    if (spec.name.size() > 256) spec.name = "Player " + std::to_string(actor.uniqueId);
+    auto const& a = rt.anchors();
+    auto local = rt.readLocalIdentity();
+    // WorldObservations has no PlayerList/AddPlayer identity map. Only the matching local identity is verified.
+    if (local.worldSessionId != g.sessionId || local.uniqueId != actor.uniqueId || local.runtimeId != actor.runtimeId
+        || !local.uuid || *local.uuid == UuidBytes{}) throw BadUpdate{};
+    spec.uuid = *local.uuid;
+    spec.x = actor.position.x;
+    spec.y = actor.position.y - core::camera::kPlayerEyeHeight;
+    spec.z = actor.position.z;
+    spec.pitch = actor.pitch;
+    spec.yaw = actor.yaw;
+    spec.headYaw = actor.headYaw;
+    if (isCodePtrInImage(a.playerGetGameTypeVa, a))
+        spec.gameType = reinterpret_cast<int (*)(void*)>(mc::stripTag(a.playerGetGameTypeVa))(raw);
+    return spec;
+}
+
+bool syncSpawn(Context& c, WorldGuard g, Runtime& rt, void* raw, ActorState& actor) try {
+    bool synthesize = actor.isPlayer && (!actor.spawnPacket || actor.spawnPacket->packetId != ids::AddPlayer);
+    bool coreFallback = false;
+    if (synthesize) {
+        auto spec = playerSpec(rt, g, raw, actor);
+        auto payload = platform::android::AndroidNativePacketCodec{}.encodeMinimalAddPlayer(spec);
+        coreFallback = payload.empty();
+        if (coreFallback) payload = core::protocol::encodeMinimalAddPlayer(spec);
+        if (payload.empty()) return false;
+        actor.spawnPacket = Packet{ids::AddPlayer, std::move(payload)};
+    }
+    if (!actor.spawnPacket) return true;
+    auto& [id, body] = *actor.spawnPacket;
+    if (id != ids::AddActor && id != ids::AddPlayer && id != ids::AddItemActor) return true;
+    void* state{};
+    StateVectorData live{};
+    if (!snapshotField(raw, rt.anchors().actorStateVectorOff, state) || !snapshotField(state, 0, live)) return false;
+    auto v = live.posDelta;
+    if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) return false;
+    UpdateReader in{body};
+    if (id == ids::AddPlayer) {
+        in.take(16);
+        in.take(in.word());
+    } else in.wide();
+    if (in.wide() != actor.runtimeId) return false;
+    if (id == ids::AddItemActor) skipDescriptor(in, fixedItemId(rt));
+    else in.take(in.word()); // actor identifier or player platform ID
+    auto pos = actor.position;
+    if (id == ids::AddPlayer) pos.y -= core::camera::kPlayerEyeHeight;
+    float values[]{pos.x, pos.y, pos.z, v.x, v.y, v.z, actor.pitch, actor.yaw, actor.headYaw, actor.bodyYaw.value_or(actor.yaw)};
+    size_t count = id == ids::AddItemActor ? 6 : id == ids::AddPlayer ? 9 : 10;
+    auto offset = body.size() - in.bytes.size();
+    in.take(count * sizeof(float));
+    std::memcpy(body.data() + offset, values, count * sizeof(float));
+    if (!synthesize) return true;
+    auto heldOffset = body.size() - in.bytes.size();
+    bool fixedId = fixedItemId(rt);
+    // The core encoder always writes an eight-byte air item. Parse its source layout before replacing it.
+    skipDescriptor(in, coreFallback || fixedId);
+    auto heldSize = body.size() - in.bytes.size() - heldOffset;
+    in.integer(); // game type
+    auto metadataOffset = body.size() - in.bytes.size();
+    if (!in.word()) {
+        auto metadata = playerMetadata(raw, actor.displayName.size() <= 256 ? std::string_view(actor.displayName) : std::string_view{});
+        body.replace(metadataOffset, 1, metadata);
+    }
+    PlayerInventory inventory;
+    if (!inventory.resolve(rt, raw)) return false;
+    auto item = readStack(c, g, rt, inventory.get(inventory.container, inventory.selected));
+    if (item.id) restoreBlockId(c, g, actor.runtimeId, inventory.selected, fixedId, inventorySlotPrefix(rt, fixedId), item);
+    body.replace(heldOffset, heldSize, item.encode(fixedId));
+    return validSnapshotPacket(rt, id, body);
+} catch (BadUpdate const&) {
+    return false;
+}
+
+bool appendLiveHud(Context& c, WorldGuard g, Runtime& rt, void* raw, uint64_t runtimeId, std::vector<Packet>& out) try {
+    constexpr uint16_t slotId = 50, hotbarId = 48;
+    PlayerInventory inventory;
+    if (!inventory.resolve(rt, raw)) return false;
+    bool fixedId = fixedItemId(rt);
+    auto prefix = inventorySlotPrefix(rt, fixedId);
+    auto local = rt.readLocalIdentity();
+    bool const localInventory = local.worldSessionId == g.sessionId && local.runtimeId == runtimeId;
+    // If only equipment packets were observed, copy their descriptors into the corresponding HUD
+    // containers. Explicit inventory observations take priority over equipment of unknown age.
+    auto slotPacket = [&](int container, int slot, std::string_view item) {
+        std::string payload{static_cast<char>(container), static_cast<char>(slot)};
+        payload.append(prefix);
+        payload.append(item);
+        if (!validSnapshotPacket(rt, slotId, payload)) throw BadUpdate{};
+        return Packet{slotId, std::move(payload)};
+    };
+    std::vector<Packet> equipmentSlots;
+    auto observed = [&](int container, int slot) {
+        return std::any_of(out.begin(), out.end(), [&](Packet const& p) {
+            if (p.packetId != 49 && p.packetId != slotId) return false;
+            UpdateReader r{p.payload};
+            return r.word() == static_cast<uint32_t>(container)
+                && (p.packetId == 49 || r.word() == static_cast<uint32_t>(slot));
+        });
+    };
+    for (auto const& packet : out) {
+        bool armor = packet.packetId == ids::MobArmorEquipment;
+        if (!armor && packet.packetId != ids::PlayerEquipment) continue;
+        UpdateReader r{packet.payload};
+        if (r.wide() != runtimeId) continue;
+        if (!armor && (r.bytes.size() < 4 || r.bytes.back() != 119)) continue;
+        int container = armor ? 120 : 119;
+        for (int i = 0; i < (armor ? 4 : 1); ++i) {
+            auto start = r.bytes;
+            skipDescriptor(r, fixedId);
+            if (!armor && r.bytes.size() != 3) return false;
+            if (!observed(container, i))
+                equipmentSlots.push_back(slotPacket(container, i, start.substr(0, start.size() - r.bytes.size())));
+        }
+    }
+    for (auto& slot : equipmentSlots) out.push_back(std::move(slot));
+    // Empty offhand and armor slots may never receive an equipment or inventory packet.
+    for (int slot = 0; slot < 36; ++slot) {
+        auto item = readStack(c, g, rt, inventory.get(inventory.container, slot));
+        if (localInventory) restoreBlockId(c, g, runtimeId, slot, fixedId, prefix, item);
+        out.push_back(slotPacket(0, slot, item.encode(fixedId)));
+    }
+    std::string hotbar{static_cast<char>(inventory.selected), char(0), char(1)};
+    if (!validSnapshotPacket(rt, hotbarId, hotbar)) return false;
+    out.push_back({hotbarId, std::move(hotbar)});
+    auto metadata = playerMetadata(raw, {});
+    if (metadata.front()) {
+        core::format::ByteBuffer wire;
+        wire.writeUnsignedVarInt64(runtimeId);
+        wire.mBuffer += metadata;
+        wire.writeUnsignedVarInt(0); // integer properties
+        wire.writeUnsignedVarInt(0); // float properties
+        wire.writeUnsignedVarInt64(0); // tick
+        if (!validSnapshotPacket(rt, ids::SetActorData, wire.mBuffer)) return false;
+        out.push_back({ids::SetActorData, std::move(wire.mBuffer)});
+    }
+    return true;
+} catch (BadUpdate const&) {
+    return false;
 }
 
 // Reconstruct the descriptor from this packet, even if the actor has since changed equipment.

@@ -17,12 +17,14 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -39,29 +41,158 @@ void* clientLevel(void* ci, AndroidGameAnchors const& a) {
     return isSanePtr(level) ? level : nullptr;
 }
 
+bool readActorMemory(uintptr_t address, size_t bytes, void* out) {
+    address = mc::stripTag(address);
+    return isSanePtr(reinterpret_cast<void const*>(address)) && readProcessMemory(address, bytes, out);
+}
+
 template <class T>
 bool readComponent(uintptr_t actor, uint32_t id, T& value) {
-    return probeEntityComponentBytes(readProcessMemory, actor, id, sizeof(T), 0, &value, sizeof(T)).stage
+    return probeEntityComponentBytes(readActorMemory, actor, id, sizeof(T), 0, &value, sizeof(T)).stage
         == ProbeStage::ok;
+}
+
+static_assert(fnv1a32("ActorTypeComponent") == kActorTypeComponentId);
+
+// Android libc++ strings have a 22-byte inline payload. Never adopt the game's allocation.
+struct ActorString {
+    uint64_t  capacity;
+    uint64_t  length;
+    uintptr_t data;
+
+    std::string copy() const {
+        if (!(capacity & 1)) {
+            auto const size = (capacity & 0xffu) >> 1;
+            if (size > 22) return {};
+            return {reinterpret_cast<char const*>(this) + 1, size};
+        }
+        auto const payload = mc::stripTag(data);
+        if (!length || length > 32767 || length >= (capacity & ~uint64_t{1})
+            || !isSanePtr(reinterpret_cast<void const*>(payload)))
+            return {};
+        std::string result(length, '\0');
+        if (!readActorMemory(payload, length, result.data())) return {};
+        return result;
+    }
+};
+static_assert(sizeof(ActorString) == 24);
+
+std::string actorTypeName(uintptr_t actor) {
+    // Verified Android libc++ layout: Definition is 136 bytes.
+    struct Definition {
+        ActorString nameSpace, identifier, initEvent, fullName;
+        uint64_t    hash;
+        ActorString canonicalName;
+        uintptr_t   lastMatch;
+    } definition{};
+    static_assert(sizeof(Definition) == 136);
+    if (!readComponent(actor, fnv1a32("ActorDefinitionIdentifierComponent"), definition)) return {};
+    auto name = definition.canonicalName.copy();
+    if (name.find(':') != std::string::npos) return name;
+    auto ns = definition.nameSpace.copy();
+    auto id = definition.identifier.copy();
+    if (!ns.empty() && !id.empty()) return ns + ':' + id;
+    return name.empty() ? definition.fullName.copy() : name;
+}
+
+std::string actorNameTag(uintptr_t actor) {
+    // Verified 72-byte SynchedData: libc++ DataItem vector, then two 142-bit masks.
+    struct SynchedData {
+        uintptr_t begin, end, capacity;
+        uint64_t  masks[6];
+    } data{};
+    static_assert(sizeof(SynchedData) == 72);
+    if (!readComponent(actor, fnv1a32("SynchedActorDataComponent"), data)) return {};
+    constexpr uint16_t nameId = 4; // ActorDataIDs::Name
+    auto const         begin  = mc::stripTag(data.begin);
+    auto const         end    = mc::stripTag(data.end);
+    auto const capacity = mc::stripTag(data.capacity);
+    if (!isSanePtr(reinterpret_cast<void const*>(begin)) || !isSanePtr(reinterpret_cast<void const*>(end))
+        || !isSanePtr(reinterpret_cast<void const*>(capacity)) || end < begin || end > capacity
+        || end - begin < (nameId + 1) * sizeof(uintptr_t))
+        return {};
+    uintptr_t ptr{};
+    if (!readActorMemory(begin + nameId * sizeof(ptr), sizeof(ptr), &ptr)) return {};
+    ptr = mc::stripTag(ptr);
+    if (!isSanePtr(reinterpret_cast<void const*>(ptr))) return {};
+    // Verified StringItem: the libc++ string starts at +16.
+    struct StringItem {
+        uintptr_t   vtable;
+        uint8_t     type;
+        uint16_t    id;
+        ActorString value;
+    } item{};
+    static_assert(offsetof(StringItem, value) == 16);
+    if (!readActorMemory(ptr, sizeof(item), &item) || item.type != 4 || item.id != nameId) return {};
+    return item.value.copy();
+}
+
+float actorYaw(uintptr_t actor, uint32_t component, float yaw) {
+    // Both rotation components use the verified 8-byte Rotation layout.
+    struct Rotation {
+        float current, previous;
+    } rotation{};
+    static_assert(sizeof(Rotation) == 8);
+    if (readComponent(actor, component, rotation) && std::isfinite(rotation.current)) return rotation.current;
+    return yaw;
+}
+
+std::optional<bool> actorOnGround(uintptr_t actor) {
+    // Empty EnTT tags have sparse membership but no dense payload. Once the type key matches,
+    // the next 32-bit load is the sparse slot. Stop there so the probe never reads past the pool.
+    constexpr auto id = fnv1a32("OnGroundFlagComponent");
+    bool matched = false, slotRead = false;
+    auto reader = [&](uintptr_t address, size_t bytes, void* out) {
+        if (slotRead) {
+            if (bytes != sizeof(uint64_t)) return false;
+            *static_cast<uint64_t*>(out) = 0; // Supply a null dense table for this payload-free tag.
+            return true;
+        }
+        if (!readActorMemory(address, bytes, out)) return false;
+        if (bytes == sizeof(uint32_t) && address != actor + 0x18) {
+            if (matched) slotRead = true;
+            else matched = *static_cast<uint32_t*>(out) == id;
+        }
+        return true;
+    };
+    uint8_t    unused{};
+    auto const result = probeEntityComponentBytes(reader, actor, id, 1, 0, &unused, 1);
+    if (slotRead && result.stage == ProbeStage::denseNull) return true;
+    if (result.stage == ProbeStage::typeNotRegistered || result.stage == ProbeStage::pageOutOfRange
+        || result.stage == ProbeStage::pageNull || result.stage == ProbeStage::versionMismatch)
+        return false;
+    return std::nullopt;
 }
 
 struct ActorTransform {
     StateVectorData*   state{};
     ActorRotationData* rotation{};
+    uintptr_t          vtable{};
+    bool               alive{};
 };
 
-bool liveTransform(void* actor, AndroidGameAnchors const& a, ActorTransform& transform) {
+bool readTransform(void* actor, AndroidGameAnchors const& a, ActorTransform& transform) {
     if (!isSanePtr(actor) || a.actorRemovedOff < 0 || a.actorIsAliveSlot < 0 || a.actorStateVectorOff < 0
         || a.actorRotationOff < 0)
         return false;
     auto const addr = mc::stripTag(reinterpret_cast<uintptr_t>(actor));
     uint8_t    removed{};
-    if (!readProcessMemory(addr + a.actorRemovedOff, sizeof(removed), &removed) || removed) return false;
-    auto const alive = resolveInstanceVtableFn(actor, a.actorIsAliveSlot, 0, a);
-    if (!alive || !reinterpret_cast<ActorBoolFn>(alive)(actor)) return false;
-    transform.state    = readField<StateVectorData*>(actor, a.actorStateVectorOff);
-    transform.rotation = readField<ActorRotationData*>(actor, a.actorRotationOff);
-    return isSanePtr(transform.state) && isSanePtr(transform.rotation);
+    if (!readActorMemory(addr + a.actorRemovedOff, sizeof(removed), &removed) || removed) return false;
+    uintptr_t alive{};
+    if (!readActorMemory(addr, sizeof(transform.vtable), &transform.vtable)) return false;
+    transform.vtable = mc::stripTag(transform.vtable);
+    if (!isSanePtr(reinterpret_cast<void const*>(transform.vtable))
+        || !readActorMemory(transform.vtable + a.actorIsAliveSlot * sizeof(uintptr_t), sizeof(alive), &alive)
+        || !isSanePtr(reinterpret_cast<void const*>(mc::stripTag(alive))) || !isCodePtrInImage(alive, a))
+        return false;
+    transform.alive = reinterpret_cast<ActorBoolFn>(mc::stripTag(alive))(actor);
+    return readActorMemory(addr + a.actorStateVectorOff, sizeof(transform.state), &transform.state)
+        && readActorMemory(addr + a.actorRotationOff, sizeof(transform.rotation), &transform.rotation)
+        && isSanePtr(transform.state) && isSanePtr(transform.rotation);
+}
+
+bool liveTransform(void* actor, AndroidGameAnchors const& a, ActorTransform& transform) {
+    return readTransform(actor, a, transform) && transform.alive;
 }
 
 template <class Visit>
@@ -71,15 +202,19 @@ void visitLiveActors(void* ci, AndroidGameAnchors const& a, void* deleteFn, int3
     if (!level) return;
     auto const vec = reinterpret_cast<LevelGetRuntimeActorListFn>(mc::stripTag(a.levelGetRuntimeActorListVa))(level);
     std::unique_ptr<void, DeleteVoidFn> storage(vec.begin, reinterpret_cast<DeleteVoidFn>(deleteFn));
-    if (!isSanePtr(vec.begin) || vec.end < vec.begin || vec.end > vec.cap) return;
+    auto const begin = mc::stripTag(vec.begin);
+    auto const end   = mc::stripTag(vec.end);
+    if (!isSanePtr(vec.begin) || !isSanePtr(vec.end) || !isSanePtr(vec.cap) || end < begin
+        || end > mc::stripTag(vec.cap) || (end - begin) % sizeof(void*) != 0)
+        return;
     std::unordered_set<int64_t>  uniqueIds;
     std::unordered_set<uint64_t> runtimeIds;
-    for (auto it = vec.begin; it != vec.end; ++it) {
-        auto*          actor = *it;
+    for (auto it = begin; it != end; it += sizeof(void*)) {
+        void*          actor{};
         ActorTransform transform;
-        if (!liveTransform(actor, a, transform)) continue;
+        if (!readActorMemory(it, sizeof(actor), &actor) || !readTransform(actor, a, transform)) continue;
         auto const addr = mc::stripTag(reinterpret_cast<uintptr_t>(actor));
-        auto const dim  = probeDimensionTypeComponent(readProcessMemory, addr);
+        auto const dim  = probeDimensionTypeComponent(readActorMemory, addr);
         if (dim.stage != ProbeStage::ok || dim.value != static_cast<uint32_t>(dimension)) continue;
         game::ActorState snap;
         uint32_t         type{};
@@ -91,25 +226,29 @@ void visitLiveActors(void* ci, AndroidGameAnchors const& a, void* deleteFn, int3
             continue;
         StateVectorData   state;
         ActorRotationData rotation;
-        if (!readProcessMemory(mc::stripTag(reinterpret_cast<uintptr_t>(transform.state)), sizeof(state), &state)
-            || !readProcessMemory(
-                mc::stripTag(reinterpret_cast<uintptr_t>(transform.rotation)),
-                sizeof(rotation),
-                &rotation
-            )
+        if (!readActorMemory(mc::stripTag(transform.state), sizeof(state), &state)
+            || !readActorMemory(mc::stripTag(transform.rotation), sizeof(rotation), &rotation)
             || !std::isfinite(state.pos.x) || !std::isfinite(state.pos.y) || !std::isfinite(state.pos.z)
             || !std::isfinite(rotation.yaw) || !std::isfinite(rotation.pitch))
             continue;
-        uniqueIds.insert(snap.uniqueId);
-        runtimeIds.insert(snap.runtimeId);
-        auto const vt    = mc::stripTag(readField<uintptr_t>(actor, 0));
+        auto const vt    = mc::stripTag(transform.vtable);
         snap.dimensionId = dimension;
         snap.isPlayer    = vt == mc::stripTag(a.vtableLocalPlayer) || vt == mc::stripTag(a.vtableRemotePlayer)
                      || vt == mc::stripTag(a.vtablePlayer);
-        snap.typeId   = snap.isPlayer ? "minecraft:player" : std::to_string(type);
-        snap.position = {state.pos.x, state.pos.y, state.pos.z};
-        snap.yaw = snap.headYaw = rotation.yaw;
-        snap.pitch              = rotation.pitch;
+        snap.headYaw = actorYaw(addr, fnv1a32("ActorHeadRotationComponent"), rotation.yaw);
+        snap.bodyYaw = actorYaw(addr, fnv1a32("MobBodyRotationComponent"), rotation.yaw);
+        auto const grounded = actorOnGround(addr);
+        if (!grounded) continue;
+        snap.typeId = actorTypeName(addr);
+        if (snap.typeId.empty()) snap.typeId = snap.isPlayer ? "minecraft:player" : std::to_string(type);
+        snap.displayName = actorNameTag(addr);
+        snap.position    = {state.pos.x, state.pos.y, state.pos.z};
+        snap.yaw         = rotation.yaw;
+        snap.pitch       = rotation.pitch;
+        snap.onGround    = *grounded;
+        snap.alive       = transform.alive;
+        uniqueIds.insert(snap.uniqueId);
+        runtimeIds.insert(snap.runtimeId);
         visit(actor, std::move(snap));
     }
 }

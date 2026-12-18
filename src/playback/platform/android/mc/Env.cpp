@@ -786,7 +786,7 @@ bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
 
 bool AndroidGameRuntime::isSolidSkyHooked() const noexcept { return mSolidSkyHooked.load(std::memory_order_acquire); }
 
-void* AndroidGameRuntime::onSceneClearPassCreate(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5) {
+void* AndroidGameRuntime::onSceneClearPassCreate(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6) {
     DetourDepthGuard depthGuard(mActiveDetours);
     auto orig = reinterpret_cast<SceneClearPassCreateFn>(loadOrigPtr(mOrigSceneClearPassCreate));
     if (!orig) return nullptr;
@@ -800,8 +800,11 @@ void* AndroidGameRuntime::onSceneClearPassCreate(void* a0, void* a1, void* a2, v
     } else if (nameArg == 3) {
         name       = a3;
         colorClear = a2;
+    } else if (nameArg == 4) {
+        name       = a4;
+        colorClear = a1;
     } else {
-        return orig(a0, a1, a2, a3, a4, a5);
+        return orig(a0, a1, a2, a3, a4, a5, a6);
     }
 
     if (!mStopping.load(std::memory_order_acquire) && isSanePtr(colorClear) && isSanePtr(name)) {
@@ -822,12 +825,28 @@ void* AndroidGameRuntime::onSceneClearPassCreate(void* a0, void* a1, void* a2, v
                              .cameraUnderLiquid  = false,
                 });
                 visuals::recordReplaySolidSkyEvaluation(res.apply, res.reason);
-                if (res.apply) writeField<uint32_t>(colorClear, 8, visuals::solidSkyClearRgba());
+                if (res.apply && nameArg == 4) {
+                    struct ClearParams {
+                        float   rgba[4];
+                        uint8_t tail[8];
+                    };
+                    static_assert(sizeof(ClearParams) == 24);
+                    alignas(16) ClearParams copy;
+                    if (readProcessMemory(mc::stripTag(a1), sizeof(copy), &copy)) {
+                        uint32_t const rgba = visuals::solidSkyClearRgba();
+                        for (int i = 0; i < 4; ++i) {
+                            copy.rgba[i] = ((rgba >> (24 - 8 * i)) & 0xFFu) / 255.0f;
+                        }
+                        return orig(a0, &copy, a2, a3, a4, a5, a6);
+                    }
+                } else if (res.apply) {
+                    writeField<uint32_t>(colorClear, 8, visuals::solidSkyClearRgba());
+                }
             }
         }
     }
 
-    return orig(a0, a1, a2, a3, a4, a5);
+    return orig(a0, a1, a2, a3, a4, a5, a6);
 }
 
 void AndroidGameRuntime::onLrcRenderSky(void* arg0, void* arg1, void* arg2, void* arg3) {

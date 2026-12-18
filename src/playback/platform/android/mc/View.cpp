@@ -1,3 +1,4 @@
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
 #include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
@@ -6,9 +7,11 @@
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 #include <algorithm>
 #include <android/log.h>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <mutex>
 
 namespace playback::platform::android::detail {
@@ -30,7 +33,8 @@ bool observerBindingsReady(AndroidGameAnchors const& a) noexcept {
         && isCodePtrInImage(a.playerGetSuppliesVa, a) && isCodePtrInImage(a.playerInventorySelectSlotVa, a)
         && isCodePtrInImage(a.playerGetGameTypeVa, a) && isCodePtrInImage(a.itemStackBaseSaveVa, a)
         && hasPersistentNbtHooks(a) && isCodePtrInImage(a.itemStackFromTagVa, a)
-        && isCodePtrInImage(a.itemStackDtorVa, a);
+        && isCodePtrInImage(a.itemStackDtorVa, a) && a.actorSetCarriedItemSlot >= 0
+        && isCodePtrInImage(a.actorSetCarriedItemVa, a);
 }
 } // namespace playback::platform::android::detail
 
@@ -42,6 +46,21 @@ using platform::android::detail::readField;
 namespace {
 using namespace platform::android::detail;
 using Anchors = platform::android::AndroidGameAnchors;
+
+void* checkedPointer(uintptr_t address) {
+    auto ptr = reinterpret_cast<void*>(mc::stripTag(address));
+    return isSanePtr(ptr) ? ptr : nullptr;
+}
+
+void* actorComponent(void* actor, int32_t offset) {
+    auto base = checkedPointer(reinterpret_cast<uintptr_t>(actor));
+    return base && offset >= 0 ? checkedPointer(readField<uintptr_t>(base, offset)) : nullptr;
+}
+
+bool readComponentMemory(uintptr_t address, size_t size, void* out) {
+    auto ptr = checkedPointer(address);
+    return ptr && readProcessMemory(reinterpret_cast<uintptr_t>(ptr), size, out);
+}
 
 bool matches(void* object, uintptr_t table) {
     return isSanePtr(object) && isSaneAddr(table)
@@ -102,10 +121,13 @@ struct InventoryView {
     void *player{}, *supplies{}, *container{};
     void const* (*get)(void*, int){};
     void (*set)(void*, int, void const*){};
+    void (*setCarried)(void*, void const*){};
+    void (*setOffhand)(void*, void const*){};
     void (*setMode)(void*, int){};
     int selected{}, mode{};
 
     bool resolve(void* p, Anchors const& a) {
+        if (!isSanePtr(p)) return false;
         player   = p;
         supplies = playerField(p, a.playerGetSuppliesVa, a.playerSuppliesOff);
         if (!supplies) return false;
@@ -114,50 +136,129 @@ struct InventoryView {
         get      = reinterpret_cast<decltype(get)>(resolveInstanceVtableFn(container, a.inventoryGetItemSlot, 0, a));
         set      = reinterpret_cast<decltype(set)>(resolveInstanceVtableFn(container, a.inventorySetItemSlot, 0, a));
         setMode  = reinterpret_cast<decltype(setMode)>(resolveInstanceVtableFn(p, a.playerSetGameTypeSlot, 0, a));
+        setCarried = reinterpret_cast<decltype(setCarried)>(
+            resolveInstanceVtableFn(p, a.actorSetCarriedItemSlot, a.actorSetCarriedItemVa, a)
+        );
+        if (a.actorSetOffhandSlotSlot >= 0 && isCodePtrInImage(a.actorSetOffhandSlotVa, a))
+            setOffhand = reinterpret_cast<decltype(setOffhand)>(
+                resolveInstanceVtableFn(p, a.actorSetOffhandSlotSlot, a.actorSetOffhandSlotVa, a)
+            );
         selected = readField<int>(supplies, a.playerInventorySelectedOff);
         mode     = reinterpret_cast<int (*)(void*)>(mc::stripTag(a.playerGetGameTypeVa))(p);
-        return get && set && setMode && selected >= 0 && selected < 9;
+        return get && set && setMode && setCarried && selected >= 0 && selected < 9;
     }
-    void select(Anchors const& a, int slot, int gameType) const {
+    bool select(Anchors const& a, int slot, int gameType) const {
         using Select = bool (*)(void*, int, int8_t);
-        if (selected != slot) reinterpret_cast<Select>(mc::stripTag(a.playerInventorySelectSlotVa))(supplies, slot, 0);
-        if (mode != gameType) setMode(player, gameType);
+        auto selectSlot = reinterpret_cast<Select>(mc::stripTag(a.playerInventorySelectSlotVa));
+        auto rollback = [&] {
+            if (readField<int>(supplies, a.playerInventorySelectedOff) != selected)
+                selectSlot(supplies, selected, 0);
+            return false;
+        };
+        if (readField<int>(supplies, a.playerInventorySelectedOff) != slot) {
+            if (!selectSlot(supplies, slot, 0) || readField<int>(supplies, a.playerInventorySelectedOff) != slot)
+                return rollback();
+        }
+        if (mode != gameType) {
+            setMode(player, gameType);
+            auto getMode = reinterpret_cast<int (*)(void*)>(mc::stripTag(a.playerGetGameTypeVa));
+            if (getMode(player) != gameType || readField<int>(supplies, a.playerInventorySelectedOff) != slot) {
+                setMode(player, mode);
+                return rollback();
+            }
+        }
+        return true;
     }
 };
+
+McTagOwner saveStack(void const* item, Anchors const& a) {
+    auto destroy = reinterpret_cast<McDestructor>(mc::stripTag(a.compoundTagDeletingDtorVa));
+    if (!isSanePtr(item)) return {nullptr, destroy};
+    // World.cpp uses an empty compound for air; native save requires a live stack.
+    if (!readField<uint8_t>(item, 0x23) || (!readField<void*>(item, 8) && !readField<uint8_t>(item, 0x22)))
+        return readPersistentTag(a, std::string_view{"\x0a\x00\x00\x00", 4});
+    using Save              = McCompoundTagSret (*)(void const*, uint8_t const*);
+    constexpr uint8_t clone = 2;
+    auto tag = reinterpret_cast<Save>(mc::stripTag(a.itemStackBaseSaveVa))(item, &clone);
+    return {isSanePtr(tag.ptr) ? tag.ptr : nullptr, destroy};
+}
+
+struct NativeStack {
+    McItemStackSret stack;
+    McTagOwner destroy;
+
+    NativeStack(Anchors const& a, McTagOwner const& tag)
+    : stack(reinterpret_cast<McItemStackSret (*)(void const*)>(mc::stripTag(a.itemStackFromTagVa))(tag.get())),
+      destroy(stack.bytes, reinterpret_cast<McDestructor>(mc::stripTag(a.itemStackDtorVa))) {}
+    NativeStack(NativeStack const&) = delete;
+    NativeStack& operator=(NativeStack const&) = delete;
+};
+
+// There is no native offhand getter. Only use a session-matched equipment observation,
+// including explicit air, and never hold the observation lock during native decoding.
+std::optional<McTagOwner> observedOffhand(Context& c, void* actor, Anchors const& a) {
+    constexpr auto equipment = core::protocol::PacketIds::PlayerEquipment;
+    auto const guard = currentGuard(c);
+    uint64_t id{};
+    auto base = checkedPointer(reinterpret_cast<uintptr_t>(actor));
+    if (!base) return std::nullopt;
+    auto probe = platform::android::probeEntityComponentBytes(
+        readComponentMemory, reinterpret_cast<uintptr_t>(base), platform::android::kRuntimeIdComponentId,
+        sizeof(id), 0, &id, sizeof(id)
+    );
+    if (probe.stage != platform::android::ProbeStage::ok || !id) return std::nullopt;
+    std::string payload;
+    {
+        std::lock_guard lock(c.mutex);
+        if (c.observed.session != guard.sessionId) return std::nullopt;
+        auto it = c.observed.equipment.find({equipment, id});
+        if (it == c.observed.equipment.end() || it->second.payload.empty() || it->second.payload.back() != 119)
+            it = c.observed.equipment.find({equipment | 0x8000u, id});
+        if (it == c.observed.equipment.end() || it->second.payload.empty() || it->second.payload.back() != 119)
+            return std::nullopt;
+        payload = it->second.payload;
+    }
+    auto decoded = world::readPersistentUpdates(c, guard, equipment, payload);
+    if (errorOf(decoded)) return std::nullopt;
+    auto const& items = std::get<0>(decoded).items;
+    if (items.size() != 1 || items.front().actorRuntimeId != id
+        || items.front().slot != core::format::PersistentItemSlotKind::Offhand) return std::nullopt;
+    auto const& item = items.front();
+    auto tag = readPersistentTag(a, item.wasNonEmpty ? std::string_view{item.itemNbt} : std::string_view{"\x0a\0\0\0", 4});
+    if (!tag) return std::nullopt;
+    return tag;
+}
+
+void applyOffhand(InventoryView const& local, Anchors const& a, McTagOwner const& tag) {
+    NativeStack stack(a, tag);
+    local.setOffhand(local.player, stack.stack.bytes);
+}
 
 struct SavedHud {
     int selected{}, mode{};
     // Preserve native tags, never a shallow copy of an ItemStack's owning fields.
     std::vector<McTagOwner> tags;
+    std::optional<McTagOwner> offhand;
     bool                    capture(InventoryView const& inventory, Anchors const& a) {
         selected = inventory.selected;
         mode     = inventory.mode;
         tags.reserve(9);
-        using Save              = McCompoundTagSret (*)(void const*, uint8_t const*);
-        constexpr uint8_t clone = 2;
         for (int i = 0; i < 9; ++i) {
-            auto item = inventory.get(inventory.container, i);
-            if (!isSanePtr(item)) return false;
-            // Use the same empty-stack encoding as World.cpp; save requires a live item.
-            if (!readField<uint8_t>(item, 0x23) || (!readField<void*>(item, 8) && !readField<uint8_t>(item, 0x22))) {
-                tags.push_back(readPersistentTag(a, std::string_view{"\x0a\x00\x00\x00", 4}));
-                if (!tags.back()) return false;
-                continue;
-            }
-            auto tag = reinterpret_cast<Save>(mc::stripTag(a.itemStackBaseSaveVa))(item, &clone);
-            if (!isSanePtr(tag.ptr)) return false;
-            tags.emplace_back(tag.ptr, reinterpret_cast<McDestructor>(mc::stripTag(a.compoundTagDeletingDtorVa)));
+            tags.push_back(saveStack(inventory.get(inventory.container, i), a));
+            if (!tags.back()) return false;
         }
         return true;
     }
-    void restore(InventoryView const& inventory, Anchors const& a) const {
-        using FromTag = McItemStackSret (*)(void const*);
+    bool restore(InventoryView const& inventory, Anchors const& a) const {
+        if (offhand && !inventory.setOffhand) return false;
+        if (!inventory.select(a, selected, mode)) return false;
         for (int i = 0; i < 9; ++i) {
-            auto       item = reinterpret_cast<FromTag>(mc::stripTag(a.itemStackFromTagVa))(tags[i].get());
-            McTagOwner destroy(item.bytes, reinterpret_cast<McDestructor>(mc::stripTag(a.itemStackDtorVa)));
-            inventory.set(inventory.container, i, item.bytes);
+            NativeStack item(a, tags[i]);
+            inventory.set(inventory.container, i, item.stack.bytes);
+            if (i == selected) inventory.setCarried(inventory.player, item.stack.bytes);
         }
-        inventory.select(a, selected, mode);
+        if (offhand) applyOffhand(inventory, a, *offhand);
+        return true;
     }
 };
 
@@ -220,6 +321,200 @@ void* presentationLevel(Context& c, WorldGuard guard, Anchors const& a) {
     return isSanePtr(level) && level == c.level.load() ? level : nullptr;
 }
 
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+// The hook is installed on first follow and drained by HookOwner via gDispatch.installed.
+void* handRenderOriginal{};
+
+bool subjectSleeping(void* subject) {
+    // Same SynchedActorDataComponent layout as World.cpp::playerMetadata.
+    struct SynchedData {
+        uintptr_t begin, end, capacity;
+        uint64_t masks[6];
+    } data{};
+    struct LongEntry {
+        uintptr_t vtable;
+        uint8_t type;
+        uint16_t id;
+        uint64_t value;
+    } entry{};
+    static_assert(offsetof(LongEntry, value) == 16);
+    constexpr uint16_t extendedFlags = 92;
+    constexpr uint64_t sleeping = uint64_t{1} << (76 - 64);
+    auto base = checkedPointer(reinterpret_cast<uintptr_t>(subject));
+    if (!base) return false;
+    auto probe = platform::android::probeEntityComponentBytes(
+        readComponentMemory, reinterpret_cast<uintptr_t>(base), fnv1a32("SynchedActorDataComponent"),
+        sizeof(data), 0, &data, sizeof(data)
+    );
+    auto begin = mc::stripTag(data.begin), end = mc::stripTag(data.end);
+    uintptr_t ptr{};
+    return probe.stage == platform::android::ProbeStage::ok && checkedPointer(begin) && end >= begin
+        && end <= mc::stripTag(data.capacity) && end - begin >= (extendedFlags + 1) * sizeof(ptr)
+        && readComponentMemory(begin + extendedFlags * sizeof(ptr), sizeof(ptr), &ptr)
+        && readComponentMemory(ptr, sizeof(entry), &entry) && entry.id == extendedFlags && entry.type == 7
+        && (entry.value & sleeping);
+}
+
+void* useComponent(void* actor, Anchors const& a) {
+    auto base = checkedPointer(reinterpret_cast<uintptr_t>(actor));
+    if (!base) return nullptr;
+    std::array<uint8_t, 16> bytes{};
+    void* component{};
+    auto reader = [&](uintptr_t address, size_t size, void* out) {
+        if (!readComponentMemory(address, size, out)) return false;
+        if (out == bytes.data()) component = checkedPointer(address);
+        return true;
+    };
+    auto probe = platform::android::probeEntityComponentBytes(
+        reader, reinterpret_cast<uintptr_t>(base), a.itemInUseTypeHash,
+        a.itemInUseStride, 0, bytes.data(), bytes.size()
+    );
+    return probe.stage == platform::android::ProbeStage::ok && isSanePtr(component) ? component : nullptr;
+}
+
+struct ScopedHandPass {
+    Context& context;
+    WorldGuard guard;
+    Anchors const& anchors;
+    InventoryView const& local;
+    NativeStack saved;
+    std::optional<McTagOwner> offhand;
+    bool changedMode{};
+    std::optional<ActorRotationData> rotation;
+    std::optional<Vec3Data> velocity;
+    struct Use {
+        uintptr_t item;
+        int32_t duration;
+    };
+    std::optional<Use> use;
+
+    ScopedHandPass(Context& c, InventoryView const& inventory, Anchors const& a, McTagOwner const& tag)
+    : context(c), guard(currentGuard(c)), anchors(a), local(inventory), saved(a, tag) {}
+
+    void apply(InventoryView const& remote, void const* carried, Anchors const& a) {
+        // Snapshot values before native setters, which can themselves move or reset components.
+        auto saveUse = [&](void* dst) {
+            // Keep the native item value intact for restoration; it is never dereferenced here.
+            use = Use{readField<uintptr_t>(dst, a.itemInUseItemOff), readField<int32_t>(dst, a.itemInUseDurationOff)};
+        };
+        if (auto dst = useComponent(local.player, a)) saveUse(dst);
+        local.setCarried(local.player, carried);
+        auto const& hud = nativeBaseline().hud;
+        if (local.setOffhand && !(hud && hud->offhand)) {
+            if (auto target = observedOffhand(context, remote.player, a)) {
+                offhand = observedOffhand(context, local.player, a);
+                if (offhand) applyOffhand(local, a, *target);
+            }
+        }
+        // Default, undefined and spectator modes suppress the native hand pass.
+        int const mode = remote.mode >= 0 && remote.mode < kGameTypeSpectator && remote.mode != 5 ? remote.mode : 0;
+        changedMode = local.mode != mode;
+        if (changedMode) local.setMode(local.player, mode);
+
+        // Only borrow an existing component. Creating one needs the native ECS lifecycle.
+        if (auto dst = useComponent(local.player, a)) {
+            auto src = useComponent(remote.player, a);
+            if (src != dst) {
+                if (!use) saveUse(dst);
+                auto item = src ? checkedPointer(readField<uintptr_t>(src, a.itemInUseItemOff)) : nullptr;
+                auto duration = src ? readField<int32_t>(src, a.itemInUseDurationOff) : 0;
+                bool const active = item && duration > 0;
+                writeField(dst, a.itemInUseItemOff, active ? reinterpret_cast<uintptr_t>(item) : uintptr_t{});
+                writeField(dst, a.itemInUseDurationOff, active ? duration : int32_t{});
+            }
+        }
+        // Feed native sway and bob with subject angles and motion, leaving camera position untouched.
+        auto borrow = [&](int32_t offset, auto&& copy) {
+            auto to = actorComponent(local.player, offset);
+            auto from = actorComponent(remote.player, offset);
+            if (to && from && to != from) copy(to, from);
+        };
+        borrow(a.actorRotationOff, [&](void* to, void* from) {
+            auto r = readField<ActorRotationData>(from, 0);
+            if (std::isfinite(r.pitch) && std::isfinite(r.yaw) && std::isfinite(r.prevPitch) && std::isfinite(r.prevYaw)) {
+                rotation = readField<ActorRotationData>(to, 0);
+                writeField(to, 0, r);
+            }
+        });
+        borrow(a.actorStateVectorOff, [&](void* to, void* from) {
+            constexpr auto delta = offsetof(StateVectorData, posDelta);
+            auto v = readField<Vec3Data>(from, delta);
+            if (std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z)) {
+                velocity = readField<Vec3Data>(to, delta);
+                writeField(to, delta, v);
+            }
+        });
+    }
+    ~ScopedHandPass() {
+        if (!runtime().isInWorld() || guard != currentGuard(context) || localPlayer(context, anchors) != local.player)
+            return;
+        if (changedMode) local.setMode(local.player, local.mode);
+        if (offhand) applyOffhand(local, anchors, *offhand);
+        local.setCarried(local.player, saved.stack.bytes);
+        // Reacquire each component after both native rendering and all restoring setters.
+        if (velocity) {
+            if (auto dst = actorComponent(local.player, anchors.actorStateVectorOff))
+                writeField(dst, offsetof(StateVectorData, posDelta), *velocity);
+        }
+        if (rotation) {
+            if (auto dst = actorComponent(local.player, anchors.actorRotationOff)) writeField(dst, 0, *rotation);
+        }
+        if (use) {
+            if (auto dst = useComponent(local.player, anchors)) {
+                writeField(dst, anchors.itemInUseItemOff, use->item);
+                writeField(dst, anchors.itemInUseDurationOff, use->duration);
+            }
+        }
+    }
+};
+
+void* renderHandsDetour(void* screen, void* context, void* player) {
+    auto orig = reinterpret_cast<decltype(&renderHandsDetour)>(loadOrigPtr(handRenderOriginal));
+    if (!orig) return nullptr;
+    auto& rt = runtime();
+    static thread_local bool rendering{};
+    if (rendering || !presentationHooks.active || presentationHooks.closing || presentationHooks.restorePending
+        || rt.isStopping() || !rt.isOnGameThread() || !rt.isInWorld() || !isSanePtr(screen) || !isSanePtr(context)
+        || !isSanePtr(player)) return orig(screen, context, player);
+    auto& c = activeContext();
+    auto const& a = rt.anchors();
+    auto const& o = c.presentation.observer;
+    if (!c.presentationGuard || !o.followActive || c.presentation.camera.thirdPerson || !observerBindingsReady(a)
+        || player != localPlayer(c, a) || *c.presentationGuard != currentGuard(c)) return orig(screen, context, player);
+    if (presentationHooks.mHideFirstPersonHands) return nullptr;
+    struct RenderGuard {
+        RenderGuard() { rendering = true; }
+        ~RenderGuard() { rendering = false; }
+    } guard;
+    auto subject = subjectPlayer(presentationLevel(c, *c.presentationGuard, a), o, a);
+    if (subject && subjectSleeping(subject)) return nullptr;
+    InventoryView local, remote;
+    if (!subject || !local.resolve(player, a) || !remote.resolve(subject, a) || local.container == remote.container)
+        return orig(screen, context, player);
+    auto carried = remote.get(remote.container, remote.selected);
+    if (!isSanePtr(carried)) return orig(screen, context, player);
+    auto tag = saveStack(local.get(local.container, local.selected), a);
+    if (!tag) return orig(screen, context, player);
+    ScopedHandPass pass(c, local, a, tag);
+    pass.apply(remote, carried, a);
+    return orig(screen, context, player);
+}
+#endif
+
+bool ensureHandRenderHook(Anchors const& a) {
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    static HookHandle hook;
+    static std::atomic_bool installed{};
+    if (!isCodePtrInImage(a.inGamePlayScreenRenderItemInHandVa, a)
+        || a.inGamePlayScreenRenderItemInHandVa == a.inGamePlayScreenShouldRenderItemInHandVa) return false;
+    if (loadOrigPtr(handRenderOriginal)) return true;
+    return installDetour(a.inGamePlayScreenRenderItemInHandVa, a, hookEntry<&renderHandsDetour>(),
+                         handRenderOriginal, hook, installed, "InGamePlayScreen::_renderItemInHand");
+#else
+    return false;
+#endif
+}
+
 bool mirrorObserver(Context& c, ObserverState const& o, Anchors const& a) {
     auto& saved = nativeBaseline();
     if (!o.mirrorHud && !o.mirrorSkin && !saved.player) return true;
@@ -231,7 +526,7 @@ bool mirrorObserver(Context& c, ObserverState const& o, Anchors const& a) {
     if ((o.mirrorHud || o.mirrorSkin) && !subject) return false;
     ScopedMcSharedPtr                  targetSkin{Runtime::RawSharedPtr{}};
     std::unique_ptr<ScopedMcSharedPtr> skin;
-    std::unique_ptr<SavedHud>          hud;
+    std::optional<McTagOwner>          targetOffhand;
     InventoryView                      local, remote;
     std::array<void const*, 9>         hotbar{};
     if (o.mirrorSkin) {
@@ -244,17 +539,26 @@ bool mirrorObserver(Context& c, ObserverState const& o, Anchors const& a) {
     if ((o.mirrorHud || saved.hud) && !local.resolve(player, a)) return false;
     if (o.mirrorHud) {
         if (!remote.resolve(subject, a) || remote.container == local.container) return false;
+        if (local.setOffhand) targetOffhand = observedOffhand(c, subject, a);
+        if (saved.hud && saved.hud->offhand && !local.setOffhand) return false;
         for (int i = 0; i < 9; ++i) {
             hotbar[i] = remote.get(remote.container, i);
             if (!isSanePtr(hotbar[i])) return false;
         }
         if (!saved.hud) {
-            hud = std::make_unique<SavedHud>();
+            auto hud = std::make_unique<SavedHud>();
             if (!hud->capture(local, a)) return false;
+            saved.hud = std::move(hud);
         }
+        // Publish the owner and baseline before any native selection or stack mutation.
+        saved.player = player;
+        if (targetOffhand && !saved.hud->offhand) saved.hud->offhand = observedOffhand(c, player, a);
+        if (!local.select(a, remote.selected, remote.mode)) return false;
+    } else if (saved.hud) {
+        if (!saved.hud->restore(local, a)) return false;
+        saved.hud.reset();
     }
     if (skin) saved.skin = std::move(skin);
-    if (hud) saved.hud = std::move(hud);
     saved.player = subject ? player : nullptr;
     if (o.mirrorSkin) {
         auto current = playerField(player, a.playerGetSkinVa, a.playerSkinOff);
@@ -265,10 +569,11 @@ bool mirrorObserver(Context& c, ObserverState const& o, Anchors const& a) {
     }
     if (o.mirrorHud) {
         for (int i = 0; i < 9; ++i) local.set(local.container, i, hotbar[i]);
-        local.select(a, remote.selected, remote.mode);
-    } else if (saved.hud) {
-        saved.hud->restore(local, a);
-        saved.hud.reset();
+        local.setCarried(player, hotbar[remote.selected]);
+        if (saved.hud->offhand) {
+            applyOffhand(local, a, targetOffhand ? *targetOffhand : *saved.hud->offhand);
+            if (!targetOffhand) saved.hud->offhand.reset();
+        }
     }
     return true;
 }
@@ -460,6 +765,10 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
         if (mirror && !o.subjectActorId && !o.followedRuntimeId) return invalid("observerSkinHud");
         if (mirror && (!rt.hasActorEnumerationBinding() || !observerBindingsReady(a))) return unavailable("observerSkinHud");
         if (!v.firstPersonHandsVisible && !presentationHooks.hands) return unavailable("firstPersonHands");
+        bool const handPass = o.followActive && !camera.thirdPerson && v.firstPersonHandsVisible
+                           && (o.subjectActorId || o.followedRuntimeId);
+        if (handPass && (!observerBindingsReady(a) || !ensureHandRenderHook(a)))
+            return unavailable("firstPersonHands", "Subject hand renderer unavailable");
         if (v.pauseParticleAging && !presentationHooks.particle) return unavailable("particleAging");
         if (v.hideSubject && !o.subjectActorId) return invalid("hideSubject");
         if (!std::ranges::is_sorted(v.hiddenRuntimeIds)
@@ -481,7 +790,7 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
         if (filter && !rt.isEntityRenderHooksInstalled()) return unavailable("entityVisibility");
         if (!camera.pose && !camera.thirdPerson && !filter && !v.hideHud && !v.screenPreview && !needsBaseline(e)
             && !e.solidSkyColor && !e.disableFog && !e.partialTickOverride && !mirror && v.firstPersonHandsVisible
-            && !v.pauseParticleAging) {
+            && !v.pauseParticleAging && !handPass) {
             restorePresentation(c);
             if (c.presentationGuard) return unavailable("applyPresentation", "Presentation restore pending");
             return okStatus();
@@ -538,14 +847,17 @@ Status applyPresentation(Context& c, WorldGuard g, Presentation const& p) {
             (void)rt.setContainerKeepOpen(oldPreview);
             return unavailable("screenPreview");
         }
-        if (!mirrorObserver(c, o, a)) {
-            if (changePreview) (void)rt.setContainerKeepOpen(oldPreview);
-            if (!mirror && saved.player) presentationHooks.restorePending = true;
-            return unavailable("observerSkinHud", "Cannot resolve live players or preserve observer state");
-        }
-        if (!c.presentationGuard) {
+        bool const firstApply = !c.presentationGuard;
+        if (firstApply) {
             c.baselineHud       = rt.isForceHideHud();
             c.presentationGuard = g;
+        }
+        if (!mirrorObserver(c, o, a)) {
+            if (changePreview) (void)rt.setContainerKeepOpen(oldPreview);
+            // A despawn or failed subject switch must not leave the previous player's HUD active.
+            if (saved.player) restorePresentation(c);
+            else if (firstApply) c.presentationGuard.reset();
+            return unavailable("observerSkinHud", "Cannot resolve live players or preserve observer state");
         }
         if (camera.pose) {
             auto& pose = *camera.pose;
@@ -628,15 +940,17 @@ Status setObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pit
             return unavailable("setObserverFeet");
         auto player = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(a.ciGetLocalPlayerVa))(ci);
         if (!isSanePtr(player)) return unavailable("setObserverFeet");
-        auto state    = readField<void*>(player, a.actorStateVectorOff);
-        auto rotation = readField<void*>(player, a.actorRotationOff);
-        if (!isSanePtr(state) || !isSanePtr(rotation)) return unavailable("setObserverFeet");
+        if (!actorComponent(player, a.actorStateVectorOff) || !actorComponent(player, a.actorRotationOff))
+            return unavailable("setObserverFeet");
         Vec3Data pos{feet.x, feet.y, feet.z};
         Vec2Data rot{pitch, yaw};
         if (isCodePtrInImage(a.actorSetPosVa, a))
             reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(player, &pos);
         if (isCodePtrInImage(a.actorSetRotVa, a))
             reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(player, &rot);
+        auto state    = actorComponent(player, a.actorStateVectorOff);
+        auto rotation = actorComponent(player, a.actorRotationOff);
+        if (!state || !rotation) return unavailable("setObserverFeet");
         writeField(state, 0, pos);
         writeField(rotation, 0, rot);
         return okStatus();

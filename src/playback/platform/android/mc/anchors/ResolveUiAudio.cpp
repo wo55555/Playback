@@ -663,33 +663,51 @@ void resolveFmodAnchors(ResolveContext& ctx) {
             return false;
         };
 
-        // Adjacent playUI and playAt wrappers call (BL) or tail-call (B) the same helper with opposite flags in w3.
-        auto playHelper = [&](uintptr_t fn, bool ui) -> uintptr_t {
+        // SoundSystemFMOD::playAt either implements the 8-float/stack-arg body directly (older builds:
+        // >= 3 stp dA, dB, [sp, #off] and >= 7 fmov sD, sN in the prologue) or is a small stack-forwarding
+        // wrapper (newer builds: loads caller stack args via [x29, #off], passes 0x80, and calls _playAtImpl).
+        auto isPlayAtBody = [&](uintptr_t fn) -> bool {
             fn = img.resolveVeneer(fn);
-            if (!img.isText(fn) || img.isPltStub(fn)) return 0;
+            if (!img.isText(fn) || img.isPltStub(fn)) return false;
             auto const [sz, ins, count] = img.getFuncInsns(fn, 48u);
-            (void)sz;
-            bool matches = false;
+            if (!ins || sz < 0x300u) return false;
+            int stpD = 0, fmovS = 0;
+            for (size_t i = 0; i < count && i < 36u; ++i) {
+                uint32_t const w = ins[i];
+                if ((w & 0xFFC00000u) == 0x6D000000u) ++stpD; // stp dA, dB, [sp, #off]
+                if ((w & 0xFFFFFC00u) == 0x1E204000u) ++fmovS; // fmov sD, sN
+            }
+            return stpD >= 3 && fmovS >= 7;
+        };
+        auto isPlayAtSlot = [&](uintptr_t fn) -> bool {
+            fn = img.resolveVeneer(fn);
+            if (!img.isText(fn) || img.isPltStub(fn)) return false;
+            if (isPlayAtBody(fn)) return true;
+            auto const [sz, ins, count] = img.getFuncInsns(fn, 32u);
+            if (!ins || sz > 0x60u) return false;
+            bool readsFrameStack = false;
+            bool has0x80 = false;
             for (size_t i = 0; i < count; ++i) {
                 uint32_t const w = ins[i];
                 if (w == kInsnRet || decBrBlr(w)) break;
-                if (auto const mov = decMovzW(w); mov && mov->rd == 3u) matches = mov->imm16 == (ui ? 1u : 0u);
-                if (auto const mov = decMovWReg(w); mov && mov->dst == 3u) matches = !ui && mov->src == 31u;
+                if (auto const ldp = decLdpXSigned(w); ldp && ldp->rn == 29u && ldp->off > 0) {
+                    readsFrameStack = true;
+                }
+                if (auto const mv = decMovzW(w); mv && mv->imm16 == 0x80u) has0x80 = true;
                 auto const br = decBBl(w, fn + i * 4u);
                 if (!br) continue;
-                if (!matches || !img.isText(br->target) || img.isPltStub(br->target)) break;
-                return img.resolveVeneer(br->target);
+                if (readsFrameStack && has0x80 && isPlayAtBody(br->target)) return true;
+                break;
             }
-            return 0;
+            return false;
         };
 
         using Candidates = std::vector<std::pair<int, uintptr_t>>;
         Candidates outputCands, enableCands, memoryCands, playAtCands;
-        for (size_t idx = 20u; idx + 1u < ssfSlots.size() && idx < 30u; ++idx) {
-            uintptr_t const helper = playHelper(ssfSlots[idx], true);
-            if (helper && helper == playHelper(ssfSlots[idx + 1u], false)) {
-                playAtCands.emplace_back(static_cast<int>(idx + 1u), ssfSlots[idx + 1u]);
-            }
+        for (size_t idx = 0u; idx < ssfSlots.size(); ++idx) {
+            uintptr_t const fn = img.resolveVeneer(ssfSlots[idx]);
+            if (!img.isText(fn) || img.isPltStub(fn)) continue;
+            if (isPlayAtSlot(fn)) playAtCands.emplace_back(static_cast<int>(idx), fn);
         }
         for (size_t idx = 0; idx < ssfSlots.size(); ++idx) {
             uintptr_t const fn = img.resolveVeneer(ssfSlots[idx]);

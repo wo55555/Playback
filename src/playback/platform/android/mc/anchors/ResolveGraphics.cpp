@@ -836,11 +836,70 @@ void resolveGraphicsAndRenderChunkAnchors(ResolveContext& ctx) {
             }
 
             // Inline string construction can interleave the stack stores and argument setup.
-            // Require one unambiguous target and name register across the scan window.
+            // Identify the stack slot(s) holding the heap-allocated [ClearColorDepth][Scene] string,
+            // then require one unambiguous (target, nameArg) pair across the scan window.
             if (!out.sceneClearPassCreateVa && strReg != 31u) {
+                std::set<int32_t>                        qStores;
+                std::vector<std::pair<uint8_t, int32_t>> xSpStores;
+                uint32_t                                 qFromStrMask = 0;
+                uint32_t                                 heapRegMask  = 0;
+                for (size_t i = strAddIdx + 1u; i < xCnt; ++i) {
+                    auto const w = xIns[i];
+                    if (w == kInsnRet) break;
+                    if (auto const br = decBBl(w, 0); br && br->isBl) {
+                        heapRegMask &= ~0x7FFFFu;
+                    } else if (auto const brr = decBrBlr(w); brr && brr->isBlr) {
+                        heapRegMask &= ~0x7FFFFu;
+                    } else if (auto const mv = decMovXReg(w); mv && mv->dst < 31u) {
+                        if (mv->src < 31u && (heapRegMask & (1u << mv->src)) != 0u) {
+                            heapRegMask |= (1u << mv->dst);
+                        } else {
+                            heapRegMask &= ~(1u << mv->dst);
+                        }
+                    } else {
+                        auto clearHeapReg = [&](uint8_t rd) {
+                            if (rd < 31u) heapRegMask &= ~(1u << rd);
+                        };
+                        if (auto const op = decAddXUimm(w)) clearHeapReg(op->rd);
+                        else if (auto const op = decAddXSpImm(w)) clearHeapReg(op->rd);
+                        else if (auto const op = decAdrp(w, 0)) clearHeapReg(op->rd);
+                        else if (auto const op = decLdrXUimm(w)) clearHeapReg(op->rt);
+                        else if (auto const op = decLdrWUimm(w)) clearHeapReg(op->rt);
+                        else if (auto const op = decLdrbUimm(w)) clearHeapReg(op->rt);
+                        else if (auto const op = decMovzW(w)) clearHeapReg(op->rd);
+                        else if (auto const op = decMovWReg(w)) clearHeapReg(op->dst);
+                        else if (auto const op = decMovWWzr(w)) clearHeapReg(*op);
+                    }
+                    if (auto const ld = decLdrQUimm(w)) {
+                        if (ld->rn == strReg && ld->off == 0) {
+                            qFromStrMask |= (1u << ld->rt);
+                        } else {
+                            qFromStrMask &= ~(1u << ld->rt);
+                        }
+                    }
+                    if (auto const st = decStrQUimm(w)) {
+                        if (st->rn == 31u) {
+                            qStores.insert(st->off);
+                        } else if ((qFromStrMask & (1u << st->rt)) != 0u) {
+                            heapRegMask |= (1u << st->rn);
+                        }
+                    }
+                    if (auto const st = decStpXSigned(w); st && st->rn == 31u) {
+                        qStores.insert(st->off);
+                    }
+                    if (auto const st = decStrXUimm(w); st && st->rn == 31u && st->off >= 0x10) {
+                        xSpStores.emplace_back(st->rt, st->off);
+                    }
+                }
+                std::set<int32_t> stringSlots;
+                for (auto const& [rt, off] : xSpStores) {
+                    if ((heapRegMask & (1u << rt)) != 0u && qStores.contains(off - 0x10)) {
+                        stringSlots.insert(off - 0x10);
+                    }
+                }
+
                 std::set<std::pair<uintptr_t, int32_t>> candidates;
-                std::set<int32_t>                     stores;
-                std::array<std::optional<int32_t>, 4> args{};
+                std::array<std::optional<int32_t>, 4>   args{};
                 for (size_t i = 0; i < xCnt; ++i) {
                     auto const w = xIns[i];
                     if (w == kInsnRet) break;
@@ -851,24 +910,39 @@ void resolveGraphicsAndRenderChunkAnchors(ResolveContext& ctx) {
                                 int32_t reg = 0;
                                 for (size_t j = 0; j < args.size(); ++j) {
                                     auto const& arg = args[j];
-                                    if (!arg || !stores.contains(*arg)) continue;
+                                    if (!arg || !stringSlots.contains(*arg)) continue;
                                     if (reg != 0) {
                                         reg = -1;
                                         break;
                                     }
                                     reg = static_cast<int32_t>(j + 1u);
                                 }
-                                if (reg == 1 || reg == 3) candidates.emplace(tgt, reg);
+                                if (reg == 1 || reg == 3 || reg == 4) candidates.emplace(tgt, reg);
                             }
                         }
                         args = {};
                         continue;
                     }
+                    if (decBrBlr(w)) {
+                        args = {};
+                        continue;
+                    }
                     if (auto const add = decAddXSpImm(w); add && add->rd >= 1u && add->rd <= 4u) {
                         args[add->rd - 1u] = add->imm;
+                    } else {
+                        auto clearArgReg = [&](uint8_t rd) {
+                            if (rd >= 1u && rd <= 4u) args[rd - 1u].reset();
+                        };
+                        if (auto const op = decMovXReg(w)) clearArgReg(op->dst);
+                        else if (auto const op = decAddXUimm(w)) clearArgReg(op->rd);
+                        else if (auto const op = decAdrp(w, 0)) clearArgReg(op->rd);
+                        else if (auto const op = decLdrXUimm(w)) clearArgReg(op->rt);
+                        else if (auto const op = decLdrWUimm(w)) clearArgReg(op->rt);
+                        else if (auto const op = decLdrbUimm(w)) clearArgReg(op->rt);
+                        else if (auto const op = decMovzW(w)) clearArgReg(op->rd);
+                        else if (auto const op = decMovWReg(w)) clearArgReg(op->dst);
+                        else if (auto const op = decMovWWzr(w)) clearArgReg(*op);
                     }
-                    if (auto const st = decStrQUimm(w); st && st->rn == 31u) stores.insert(st->off);
-                    if (auto const st = decStpXSigned(w); st && st->rn == 31u) stores.insert(st->off);
                 }
                 if (candidates.size() == 1u) {
                     out.sceneClearPassCreateVa     = candidates.begin()->first;

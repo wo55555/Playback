@@ -99,8 +99,8 @@ using ScreenViewRenderFn       = void (*)(void* screen, void* uiRenderContext);
 using ParticleEngineTickFn     = void (*)(void* engine, float deltaSeconds, bool paused);
 using LrcRenderSkyFn           = void (*)(void*, void*, void*, void*);
 using LrcRenderCloudsFn        = void (*)(void*);
-// Forward x0..x5 for both AArch64 layouts; the five-argument create ignores x5.
-using SceneClearPassCreateFn = void* (*)(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5);
+// Forward x0..x6; shorter AArch64 layouts ignore trailing registers.
+using SceneClearPassCreateFn = void* (*)(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6);
 using BgfxGlSubmitFn                   = void (*)(void* self, void* renderFrame, void* clearQuad, void* textBlitter);
 using BgfxGlContextResizeFn            = void (*)(void*, uint32_t, uint32_t, uint32_t);
 using McUpdateGraphicsFn               = void (*)(void* mg, void const* ci, void const* timer);
@@ -123,6 +123,10 @@ using RenderChunkEndRebuildFn          = uintptr_t (*)(
 );
 using SsfUpdateFn                    = void (*)(void* ssf, float dt);
 using SsfLoadFromMemoryFn            = bool (*)(void*, void const*, char const*, uint64_t);
+using SsfPlayAtFn = uint64_t (*)(
+    void*, void const*, void const*, void const*, uint64_t, float, float, float, float, float, bool, float, float,
+    bool, bool, SsfServerSoundHandleOpt, int32_t, float
+);
 using SsfUpdateThunkFn               = int (*)(void* ssf);
 using SsfStreamPauseFn               = uintptr_t (*)(void* ssf, uintptr_t a1, uintptr_t a2, uintptr_t a3);
 using ActorGetSpatialNetworkDataFn   = void* (*)(void const* actor);
@@ -816,7 +820,7 @@ void screenViewRenderDetour(void* screen, void* uiRenderContext);
 
 void particleEngineTickDetour(void* engine, float deltaSeconds, bool paused);
 
-void* sceneClearPassCreateDetour(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5);
+void* sceneClearPassCreateDetour(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6);
 
 void lrcRenderSkyDetour(void* arg0, void* arg1, void* arg2, void* arg3);
 
@@ -844,6 +848,13 @@ uintptr_t renderChunkEndRebuildDetour(
 void ssfUpdateDetour(void* ssf, float dt);
 
 bool ssfLoadFromMemoryDetour(void* ssf, void const* corePath, char const* data, uint64_t size);
+uint64_t ssfPlayAtDetour(
+    void* ssf, void const* soundPath, void const* soundEvent, void const* eventName, uint64_t soundHandle,
+    float x, float y, float z, float volume, float pitch, bool is3D, float minDistance, float maxDistance,
+    bool useLegacyMaxDistance, bool isTTS, SsfServerSoundHandleOpt serverSoundHandle, int32_t loopCount,
+    float volumeBase
+);
+static_assert(std::is_same_v<SsfPlayAtFn, decltype(&ssfPlayAtDetour)>);
 
 int ssfUpdateThunkDetour(void* ssf);
 
@@ -1062,7 +1073,7 @@ struct AndroidGameRuntime::HookOwner {
     detail::HookHandle sceneClearPassCreateHook, lrcRenderSkyHook, lrcRenderCloudsHook;
     detail::HookHandle bgfxGlSubmitHook, bgfxGlContextResizeHook, mcUpdateGraphicsHook, timerAdvanceTimeHook;
     detail::HookHandle clientInstanceOnTickHook, gameRendererRenderCurrentFrameHook, renderChunkEndRebuildHook;
-    detail::HookHandle ssfUpdateHook, ssfLoadFromMemoryHook, ssfUpdateThunkHook, ssfStreamPauseHook;
+    detail::HookHandle ssfUpdateHook, ssfLoadFromMemoryHook, ssfPlayAtHook, ssfUpdateThunkHook, ssfStreamPauseHook;
     detail::HookHandle actorRenderDispatcherRender6Hook, actorRenderDispatcherRender5Hook,
         actorRenderDispatcherRender3Hook;
     std::array<detail::HookHandle, AndroidGameRuntime::kMaxContainerKeepOpenHooks> containerIsStillValidHooks;

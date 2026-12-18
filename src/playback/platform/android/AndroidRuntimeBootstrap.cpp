@@ -116,10 +116,15 @@ bool AndroidRuntimeBootstrap::installRuntime(std::function<void()> update) {
     rt.setPacketRecordCallback([&context](game::PacketView const& packet) {
         mc::dispatchPacket(context, packet);
     });
-    rt.setMemorySoundRecordCallback([&context](std::string_view name, char const* data, size_t size) {
-        if (!data || !size) return;
-        mc::dispatchMemorySound(context, {publishedGuard(context), name, {reinterpret_cast<uint8_t const*>(data), size}});
-    });
+    if (!rt.setMemorySoundRecordCallback([&context](game::MemorySoundEvent sound) {
+            auto const guard = publishedGuard(context);
+            if (guard.sessionId != sound.guard.sessionId) return;
+            sound.guard = guard;
+            mc::dispatchMemorySound(context, sound);
+        })) {
+        log::error(context, "Android memory sound recording requires both loadFromMemory and playAt hooks");
+        return false;
+    }
     rt.setClientUpdateCallback(std::move(update));
     return true;
 }

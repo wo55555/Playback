@@ -561,8 +561,8 @@ void particleRenderDetour(
     if (orig) orig(x0, x1, x2, x3, x4, x5, x6, x7, d0, d1, d2, d3, d4, d5, d6, d7);
 }
 
-void* sceneClearPassCreateDetour(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5) {
-    return AndroidGameRuntime::instance().onSceneClearPassCreate(a0, a1, a2, a3, a4, a5);
+void* sceneClearPassCreateDetour(void* a0, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6) {
+    return AndroidGameRuntime::instance().onSceneClearPassCreate(a0, a1, a2, a3, a4, a5, a6);
 }
 
 void lrcRenderSkyDetour(void* arg0, void* arg1, void* arg2, void* arg3) {
@@ -604,6 +604,18 @@ void ssfUpdateDetour(void* ssf, float dt) { AndroidGameRuntime::instance().onSsf
 
 bool ssfLoadFromMemoryDetour(void* ssf, void const* corePath, char const* data, uint64_t size) {
     return AndroidGameRuntime::instance().onSsfLoadFromMemory(ssf, corePath, data, size);
+}
+
+uint64_t ssfPlayAtDetour(
+    void* ssf, void const* soundPath, void const* soundEvent, void const* eventName, uint64_t soundHandle,
+    float x, float y, float z, float volume, float pitch, bool is3D, float minDistance, float maxDistance,
+    bool useLegacyMaxDistance, bool isTTS, SsfServerSoundHandleOpt serverSoundHandle, int32_t loopCount,
+    float volumeBase
+) {
+    return AndroidGameRuntime::instance().onSsfPlayAt(
+        ssf, soundPath, soundEvent, eventName, soundHandle, x, y, z, volume, pitch, is3D, minDistance, maxDistance,
+        useLegacyMaxDistance, isTTS, serverSoundHandle, loopCount, volumeBase
+    );
 }
 
 int ssfUpdateThunkDetour(void* ssf) { return AndroidGameRuntime::instance().onSsfUpdateThunk(ssf); }
@@ -1220,7 +1232,7 @@ bool AndroidGameRuntime::initialize() {
         );
     }
 
-    if (mDetourAnchors.ssfLoadFromMemoryVa) {
+    if (mDetourAnchors.ssfLoadFromMemoryVa && mDetourAnchors.ssfPlayAtVa) {
         installDetour(
             mDetourAnchors.ssfLoadFromMemoryVa,
             mDetourAnchors,
@@ -1229,6 +1241,15 @@ bool AndroidGameRuntime::initialize() {
             mHookOwner->ssfLoadFromMemoryHook,
             mSsfLoadFromMemoryHooked,
             "SoundSystemFMOD::loadFromMemory"
+        );
+        installDetour(
+            mDetourAnchors.ssfPlayAtVa,
+            mDetourAnchors,
+            hookEntry<&ssfPlayAtDetour>(),
+            mOrigSsfPlayAt,
+            mHookOwner->ssfPlayAtHook,
+            mSsfPlayAtHooked,
+            "SoundSystemFMOD::playAt"
         );
     }
     mHasWorldLaunchHooks.store(mAnchors.hasWorldLaunchHooks(), std::memory_order_release);
@@ -1366,6 +1387,7 @@ bool AndroidGameRuntime::shutdown() {
         mLrpTickRainHooked.store(false, std::memory_order_release);
         mTheEndDimensionTickHooked.store(false, std::memory_order_release);
         mSsfLoadFromMemoryHooked.store(false, std::memory_order_release);
+        mSsfPlayAtHooked.store(false, std::memory_order_release);
         mNativeUiHooked.store(false, std::memory_order_release);
         mHasWorldLaunchHooks.store(false, std::memory_order_release);
         mHasPacketReplayHooks.store(false, std::memory_order_release);
@@ -1480,6 +1502,7 @@ bool AndroidGameRuntime::shutdown() {
             clearOrigPtr(mOrigLrpTickRain);
             clearOrigPtr(mOrigTheEndDimensionTick);
             clearOrigPtr(mOrigSsfLoadFromMemory);
+            clearOrigPtr(mOrigSsfPlayAt);
             clearOrigPtr(mOrigExtractRenderTextObjects);
             clearOrigPtr(mOrigSceneClearPassCreate);
             clearOrigPtr(mOrigLrcRenderSky);
@@ -1517,6 +1540,7 @@ bool AndroidGameRuntime::shutdown() {
             mClientInstance.store(nullptr, std::memory_order_release);
             game::activeContext().clientInstance.store(nullptr);
             mLocalDimensionId.store(-1, std::memory_order_release);
+            mLocalGameType.store(0, std::memory_order_release);
             mLocalDimensionReadLatch.reset();
             mLoggedDimensionId.store(false, std::memory_order_release);
             mLoggedDimensionProbe.store(false, std::memory_order_release);
@@ -1596,9 +1620,13 @@ void AndroidGameRuntime::setClientUpdateCallback(std::function<void()> cb) {
     mClientUpdateCallback = std::move(cb);
 }
 
-void AndroidGameRuntime::setMemorySoundRecordCallback(MemorySoundRecordCallback cb) {
+bool AndroidGameRuntime::setMemorySoundRecordCallback(MemorySoundRecordCallback cb) {
     std::lock_guard lock(mMemorySoundRecordMutex);
+    if (cb && (mStopping.load() || !mSsfLoadFromMemoryHooked.load() || !mSsfPlayAtHooked.load()
+               || !loadOrigPtr(mOrigSsfLoadFromMemory) || !loadOrigPtr(mOrigSsfPlayAt))) return false;
+    mPendingMemorySounds.clear();
     mMemorySoundRecordCallback.swap(cb);
+    return true;
 }
 
 void AndroidGameRuntime::setWorldExitCallback(WorldExitCallback cb) {
@@ -1670,6 +1698,7 @@ auto AndroidGameRuntime::readLocalIdentity() const
     snapshot.worldSessionId = worldSessionId();
     if (!snapshot.worldSessionId || snapshot.worldSessionId != mLocalIdentityWorldSessionId) return snapshot;
     snapshot.playerAvailable = mLocalPlayerAvailable;
+    if (snapshot.playerAvailable) snapshot.gameType = mLocalGameType.load(std::memory_order_acquire);
     snapshot.uniqueId        = mLocalPlayerUniqueId;
     if (mLocalPlayerRuntimeId != 0) snapshot.runtimeId = mLocalPlayerRuntimeId;
     if (mLocalPlayerUuid[0] != 0 || mLocalPlayerUuid[1] != 0) {
@@ -2089,6 +2118,10 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     if ((prevInWorld && !inGame) || endSession) clearDimensionRuntime(endSession);
     if (presentationHooks.restorePending) game::restorePresentation(game::activeContext());
     if (endSession) {
+        {
+            std::lock_guard lock(mMemorySoundRecordMutex);
+            mPendingMemorySounds.clear();
+        }
         if (exitedWorldOrServer) clearCapturedNetworkState();
         playback::log::info(
             game::activeContext(),
@@ -2117,6 +2150,10 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
         lp = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(anchors.ciGetLocalPlayerVa))(ci);
     }
 
+    // Sample on the game thread; sessionState may be queried from other threads.
+    int const gameType = isSanePtr(lp) && isCodePtrInImage(anchors.playerGetGameTypeVa, anchors)
+        ? reinterpret_cast<int (*)(void*)>(mc::stripTag(anchors.playerGetGameTypeVa))(lp) : 0;
+    mLocalGameType.store(gameType, std::memory_order_release);
     if (inGame && isSanePtr(lp)) {
         void* svc = (anchors.actorStateVectorOff >= 0) ? readField<void*>(lp, anchors.actorStateVectorOff) : nullptr;
         void* rotComp = (anchors.actorRotationOff >= 0) ? readField<void*>(lp, anchors.actorRotationOff) : nullptr;
@@ -3540,22 +3577,80 @@ bool AndroidGameRuntime::onSsfLoadFromMemory(void* ssf, void const* corePath, ch
     DetourDepthGuard depthGuard(mActiveDetours);
     auto const       orig = reinterpret_cast<SsfLoadFromMemoryFn>(loadOrigPtr(mOrigSsfLoadFromMemory));
     if (!orig) return false;
-    bool const loaded = orig(ssf, corePath, data, size);
-    if (loaded && data && size && size <= 16u * 1024u * 1024u && isSanePtr(corePath)
-        && !mStopping.load(std::memory_order_acquire) && !mReplayIsolationActive.load(std::memory_order_acquire)) {
+    auto const session = worldSessionId();
+    bool const loaded  = orig(ssf, corePath, data, size);
+    auto const* cleanPath = reinterpret_cast<std::string const*>(mc::stripTag(corePath));
+    if (!session || !isSanePtr(cleanPath) || mStopping.load() || mReplayIsolationActive.load()) return loaded;
+    try {
+        // Core::Path starts with a libc++ string. Own both borrowed inputs until playAt.
+        constexpr size_t maxBytes     = 16u * 1024u * 1024u;
+        constexpr size_t maxPathBytes = 4096u;
+        auto const& path = *cleanPath;
+        if (path.empty() || path.size() > maxPathBytes) return loaded;
+        std::lock_guard lock(mMemorySoundRecordMutex);
+        if (!mMemorySoundRecordCallback || session != worldSessionId()) return loaded;
+        std::erase_if(mPendingMemorySounds, [&](auto const& item) {
+            return item.session != session || (item.system == ssf && item.path == path);
+        });
+        if (!loaded || !data || !size || size > maxBytes - path.size()) return loaded;
+        size_t total = static_cast<size_t>(size) + path.size();
+        for (auto const& item : mPendingMemorySounds) total += item.bytes.size() + item.path.size();
+        while (total > maxBytes || mPendingMemorySounds.size() >= 64) {
+            auto const& oldest = mPendingMemorySounds.front();
+            total -= oldest.bytes.size() + oldest.path.size();
+            mPendingMemorySounds.pop_front();
+        }
+        auto const* bytes = reinterpret_cast<uint8_t const*>(data);
+        mPendingMemorySounds.push_back({ssf, session, path, {bytes, bytes + size}});
+    } catch (...) {
+        playback::log::warn(game::activeContext(), "AndroidGameRuntime: memory sound buffering failed");
+    }
+    return loaded;
+}
+
+uint64_t AndroidGameRuntime::onSsfPlayAt(
+    void* ssf, void const* soundPath, void const* soundEvent, void const* eventName, uint64_t soundHandle,
+    float x, float y, float z, float volume, float pitch, bool is3D, float minDistance, float maxDistance,
+    bool useLegacyMaxDistance, bool isTTS, SsfServerSoundHandleOpt serverSoundHandle, int32_t loopCount,
+    float volumeBase
+) {
+    DetourDepthGuard depthGuard(mActiveDetours);
+    auto const orig = reinterpret_cast<SsfPlayAtFn>(loadOrigPtr(mOrigSsfPlayAt));
+    if (!orig) return UINT64_MAX;
+    auto const* cleanPath = reinterpret_cast<std::string const*>(mc::stripTag(soundPath));
+    if (!mStopping.load() && isSanePtr(cleanPath)) {
         try {
+            PendingMemorySound sound;
             MemorySoundRecordCallback cb;
             {
                 std::lock_guard lock(mMemorySoundRecordMutex);
-                cb = mMemorySoundRecordCallback;
+                auto& pending = mPendingMemorySounds;
+                auto const it = std::find_if(pending.begin(), pending.end(), [&](auto const& item) {
+                    return item.system == ssf && item.path == *cleanPath;
+                });
+                if (it != pending.end()) {
+                    sound = std::move(*it);
+                    pending.erase(it);
+                    if (sound.session == worldSessionId() && !mReplayIsolationActive.load())
+                        cb = mMemorySoundRecordCallback;
+                }
             }
-            // Core::Path begins with the native libc++ string.
-            if (cb) cb(*static_cast<std::string const*>(corePath), data, static_cast<size_t>(size));
+            if (cb) {
+                // The shared Windows event stores the spatial flag and distances, but has no XYZ fields.
+                game::MemorySoundEvent capture{
+                    {}, sound.path, sound.bytes, is3D, minDistance, maxDistance, volume, pitch, useLegacyMaxDistance, isTTS
+                };
+                capture.guard.sessionId = sound.session;
+                cb(capture);
+            }
         } catch (...) {
             playback::log::warn(game::activeContext(), "AndroidGameRuntime: memory sound recording callback failed");
         }
     }
-    return loaded;
+    return orig(
+        ssf, soundPath, soundEvent, eventName, soundHandle, x, y, z, volume, pitch, is3D, minDistance, maxDistance,
+        useLegacyMaxDistance, isTTS, serverSoundHandle, loopCount, volumeBase
+    );
 }
 
 bool AndroidGameRuntime::setFmodNrtHooksEnabled(bool enable) {
@@ -4170,6 +4265,7 @@ SessionState sessionState(Context& ctx) {
                     && state.clientAvailable && !state.loadingScreenVisible && !state.waitingForDimensionAck
                     && state.guard.dimensionId >= 0;
     if (identity.worldSessionId == state.guard.sessionId) {
+        state.gameType       = identity.gameType;
         state.localActorId   = identity.uniqueId.value_or(0);
         state.localRuntimeId = identity.runtimeId.value_or(0);
         if (identity.uuid)
@@ -4296,6 +4392,13 @@ void dispatchPacket(game::Context& c, game::PacketView const& packet) {
                 if (!actor || !*actor || bytes.empty() || bytes.size() > 256 * 1024) break;
                 auto id = static_cast<uint16_t>(packet.packetId);
                 auto key = std::pair{id, *actor};
+                if (id == ids::PlayerEquipment) {
+                    // Item descriptor followed by inventory slot, hotbar slot and container ID.
+                    if (bytes.size() < 4) break;
+                    auto const containerId = static_cast<uint8_t>(bytes.back());
+                    if (containerId == 119) key.first |= 0x8000u; // Offhand cache key only; preserve the wire ID.
+                    else if (containerId != 0) break;
+                }
                 if (state.equipment.size() < 256 || state.equipment.contains(key))
                     state.equipment[key] = {id, std::string(packet.payload)};
                 break;
