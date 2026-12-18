@@ -52,14 +52,24 @@ void detail::renderLevelAlphaDetour(void* self, void* screen, void const* frame)
     float const alpha = presentationHooks.partialTick.load();
     if (alpha < 0 || !isSanePtr(screen) || rt.isStopping() || !rt.isInWorld()) return orig(self, screen, frame);
     auto const& a     = rt.anchors();
-    auto const  index = readField<uint8_t>(screen, a.screenContextFrameAlphaIdxOff);
+    if (a.screenContextFrameAlphaOff < 0 || a.screenContextFrameAlphaIdxOff < -1) return orig(self, screen, frame);
+    bool const scalar = a.screenContextFrameAlphaIdxOff == -1;
+    auto const index  = scalar ? 0 : readField<uint8_t>(screen, a.screenContextFrameAlphaIdxOff);
     if (index >= 4) return orig(self, screen, frame);
     auto const offset = a.screenContextFrameAlphaOff + 4 * index;
-    auto const saved  = isCodePtrInImage(a.screenContextGetFrameAlphaVa, a)
-                          ? reinterpret_cast<float (*)(void*)>(mc::stripTag(a.screenContextGetFrameAlphaVa))(screen)
-                          : readField<float>(screen, offset);
-    auto       set    = [&](float value) {
-        if (isCodePtrInImage(a.screenContextSetFrameAlphaVa, a))
+    float saved;
+    if (scalar) {
+        // Only the syscall probe uses an untagged address. Preserve the heap tag for field access.
+        if (!readProcessMemory(mc::stripTag(screen) + offset, sizeof(saved), &saved)) return orig(self, screen, frame);
+        saved = readField<float>(screen, offset);
+        if (!std::isfinite(saved)) return orig(self, screen, frame);
+    } else {
+        saved = isCodePtrInImage(a.screenContextGetFrameAlphaVa, a)
+                  ? reinterpret_cast<float (*)(void*)>(mc::stripTag(a.screenContextGetFrameAlphaVa))(screen)
+                  : readField<float>(screen, offset);
+    }
+    auto set = [&](float value) {
+        if (!scalar && isCodePtrInImage(a.screenContextSetFrameAlphaVa, a))
             reinterpret_cast<void (*)(void*, uint32_t, float)>(mc::stripTag(a.screenContextSetFrameAlphaVa))(
                 screen,
                 index,

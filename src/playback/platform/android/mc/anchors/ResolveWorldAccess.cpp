@@ -28,6 +28,10 @@ int virtualSlot(uint32_t const* ins, size_t at) {
     return -1;
 }
 
+namespace {
+std::set<int32_t> scheduledPopCounters(RuntimeImage const& img, uintptr_t helper);
+}
+
 void resolveScenePop(
     RuntimeImage const&           img,
     AndroidGameAnchors&           out,
@@ -58,19 +62,7 @@ void resolveScenePop(
     out.sceneStackSchedulePopSlot = slot;
     out.sceneStackSchedulePopVa   = slots[slot];
 
-    std::set<int32_t> counters;
-    auto const [sz, ins, n] = img.getFuncInsns(helper);
-    for (size_t i = 0; i < n; ++i) {
-        auto const ld = decLdrWUimm(ins[i]);
-        if (!ld || ld->rn == 31) continue;
-        for (size_t j = i + 1; j < n && j <= i + 12; ++j) {
-            if ((ins[j] & 0xffffffe0u) != (0x11000400u | (ld->rt << 5))) continue; // add Wd,Wt,#1
-            for (size_t k = j + 1; k < n && k <= j + 12; ++k) {
-                auto const st = decStrWUimm(ins[k]);
-                if (st && st->rn == ld->rn && st->off == ld->off && st->rt == (ins[j] & 31u)) counters.insert(ld->off);
-            }
-        }
-    }
+    auto const counters = scheduledPopCounters(img, helper);
     std::vector<int> getters;
     for (size_t i = 0; i < slots.size(); ++i) {
         auto const [bytes, code, count] = img.getFuncInsns(slots[i], 2);
@@ -816,6 +808,45 @@ struct ArgumentOffsets {
     }
 };
 
+std::set<int32_t> scheduledPopCounters(RuntimeImage const& img, uintptr_t helper) {
+    std::set<int32_t> counters;
+    auto const [sz, ins, n] = img.getFuncInsns(helper);
+    ArgumentOffsets self(0), count(1);
+    auto stepCount = [](ArgumentOffsets& aliases, uint32_t w) {
+        if (auto mv = decMovWReg(w); mv && mv->dst != 31) aliases.off[mv->dst] = aliases.off[mv->src];
+        else aliases.step(w);
+    };
+    for (size_t i = 0; i < n; ++i) {
+        auto const ld = decLdrWUimm(ins[i]);
+        bool const member = ld && ld->rt != 31 && self.off[ld->rn] == 0;
+        self.step(ins[i]);
+        stepCount(count, ins[i]);
+        if (!member) continue;
+
+        ArgumentOffsets value(ld->rt), receiver = self, amount = count;
+        for (size_t j = i + 1; j < n && j <= i + 12; ++j) {
+            auto const w = ins[j];
+            unsigned const rd = w & 31u, rn = (w >> 5) & 31u, rm = (w >> 16) & 31u;
+            bool const increment = (w & 0xfffffc00u) == 0x11000400u && value.off[rn] == 0;
+            bool const addCount = (w & 0xffe0fc00u) == 0x0b000000u
+                               && ((value.off[rn] == 0 && amount.off[rm] == 0)
+                                   || (value.off[rm] == 0 && amount.off[rn] == 0));
+            receiver.step(w);
+            stepCount(amount, w);
+            stepCount(value, w);
+            if (rd == 31 || (!increment && !addCount)) continue;
+            ArgumentOffsets sum(rd), base = receiver;
+            for (size_t k = j + 1; k < n && k <= j + 12; ++k) {
+                auto const st = decStrWUimm(ins[k]);
+                if (st && base.off[st->rn] == 0 && st->off == ld->off && sum.off[st->rt] == 0) counters.insert(ld->off);
+                base.step(ins[k]);
+                stepCount(sum, ins[k]);
+            }
+        }
+    }
+    return counters;
+}
+
 struct RegistryCall {
     uintptr_t target;
     int32_t   self;   // x0 relative to incoming this
@@ -1002,8 +1033,36 @@ void resolveHeightRange(ResolveContext& ctx, std::vector<uintptr_t> const& refs)
             out.dimensionHeightRangeOff = *matches.begin();
             return;
         }
-        matches.clear();
     }
+    if (matches.empty()) {
+        // Some layouts expose both bounds only in a short Dimension method.
+        for (auto center : {out.dimGetBlockSourceVa, out.dimensionGetTimeOfDayVa}) {
+            if (!img.isText(center)) continue;
+            auto const start = center - std::min<uintptr_t>(center - img.textRange.start, 0x20000);
+            auto const end   = center + std::min<uintptr_t>(img.textRange.end - center, 0x20000);
+            auto it = std::lower_bound(img.ehStarts.begin(), img.ehStarts.end(), start);
+            for (; it != img.ehStarts.end() && *it < end; ++it) {
+                auto const [bytes, p, n] = img.getFuncInsns(*it, 24);
+                if (bytes > 24 * 4 || n < 2) continue;
+                ArgumentOffsets self(0);
+                std::array<int, 24> offsets;
+                size_t count = 0;
+                for (size_t i = 0; i < n && self.off[0] == 0; ++i) {
+                    int const off = heightLoadOffset(p[i]);
+                    if (!(p[i] & 0x3e0u) && (p[i] & 31u) != 31u && off >= 0x60 && off <= 0x142) {
+                        for (size_t j = 0; j < count; ++j) match(offsets[j], off);
+                        offsets[count++] = off;
+                    }
+                    self.step(p[i]);
+                }
+            }
+        }
+        if (matches.size() == 1) {
+            out.dimensionHeightRangeOff = *matches.begin();
+            return;
+        }
+    }
+    matches.clear();
     auto handlers = registrationCallbacks(ctx, refs);
     for (auto pc : refs) handlers.insert(img.funcBounds(pc).first);
     for (auto fn : handlers) {
@@ -1038,7 +1097,7 @@ void resolveHeightRange(ResolveContext& ctx, std::vector<uintptr_t> const& refs)
     if (matches.size() == 1) out.dimensionHeightRangeOff = *matches.begin();
 }
 
-void resolveDimensionRegistration(
+void resolveDimensionRegistrationFromStrings(
     ResolveContext& ctx, std::vector<uintptr_t> const& invalidRefs, std::vector<uintptr_t> const& oceanRefs
 ) {
     auto& out = ctx.out;
@@ -1162,13 +1221,16 @@ void resolveDimensionData(ResolveContext& ctx, std::vector<uintptr_t> const& ref
 }
 
 // Follow the vptr and the slot load through any intervening argument setup.
-int dispatchOffset(uint32_t const* p, size_t n, size_t at) {
+int dispatchOffset(uint32_t const* p, size_t n, size_t at, bool requireBlr = false) {
     ArgumentOffsets table(p[at] & 31u);
     for (size_t i = at + 1; i < n && i <= at + 8; ++i) {
         if (auto ld = decLdrXUimm(p[i]); ld && !table.off[ld->rn]) {
             ArgumentOffsets method(ld->rt);
             for (size_t j = i + 1; j < n && j <= at + 8; ++j) {
-                if (auto br = decBrBlr(p[j])) return !method.off[br->rn] ? ld->off : -1;
+                if (auto br = decBrBlr(p[j])) {
+                    if (requireBlr && !arm64decode::blrReg(p[j])) return -1;
+                    return !method.off[br->rn] ? ld->off : -1;
+                }
                 if (arm64decode::isBl(p[j]) || p[j] == kInsnRet) break;
                 method.step(p[j]);
             }
@@ -1260,18 +1322,20 @@ void resolveWeatherFog(ResolveContext& ctx, uintptr_t ctor) {
         ctx.out.weatherFogLevelOff = fog;
 }
 
-int dimensionFactoryOffset(ResolveContext const& ctx, uintptr_t fn) {
+int dimensionFactoryOffset(ResolveContext const& ctx, uintptr_t fn, bool fromRtti = false) {
     auto const [size, p, n] = ctx.img.getFuncInsns(fn, 4096);
     ArgumentOffsets self(0);
     std::set<int> offsets, registerCalls;
     for (size_t i = 0; i < n; ++i) {
         auto const field = decLdrXUimm(p[i]);
-        if (field && field->rt != 31 && !self.off[field->rn] && field->off >= 0x10 && field->off <= 0x60) {
+        if (field && !self.off[field->rn]
+            && (fromRtti ? field->rt == 0 && field->off >= 8 && field->off <= 0x80 && field->off % 8 == 0
+                         : field->rt != 31 && field->off >= 0x10 && field->off <= 0x60)) {
             ArgumentOffsets factory(field->rt);
             for (size_t j = i + 1; j < n && j <= i + 12 && p[j] != kInsnRet; ++j) {
                 auto const vt = decLdrXUimm(p[j]);
                 if (vt && !factory.off[vt->rn] && !vt->off) {
-                    int const slot = dispatchOffset(p, n, j);
+                    int const slot = dispatchOffset(p, fromRtti ? std::min(n, i + 13) : n, j, fromRtti);
                     if (slot >= 0) offsets.insert(field->off);
                     if (slot == 0x20) registerCalls.insert(field->off);
                 }
@@ -1284,9 +1348,107 @@ int dimensionFactoryOffset(ResolveContext const& ctx, uintptr_t fn) {
     return offsets.size() == 1 ? *offsets.begin() : -1;
 }
 
+void resolveDimensionRegistration(
+    ResolveContext& ctx, std::vector<uintptr_t> const& invalidRefs, std::vector<uintptr_t> const& oceanRefs
+) {
+    resolveDimensionRegistrationFromStrings(ctx, invalidRefs, oceanRefs);
+    auto& out = ctx.out;
+    if (out.dimensionManagerRegisterFactoryVa && out.dimensionManagerRegisterVa) return;
+
+    // The lambda's type name survives builds that omit the pack diagnostic.
+    auto const& img = ctx.img;
+    std::vector<uintptr_t> tables;
+    for (auto const& [va, name] : img.findRodataCstrSubstr("_registerCustomDimensionWithFactory")) {
+        RodataExactCache const cache{{name, {va}}};
+        for (auto const& vt : img.resolvePrimaryVtable(name, &cache, false)) tables.push_back(vt.vtable);
+    }
+    if (tables.empty()) return;
+    std::map<uintptr_t, int> factories;
+    for (auto const& [table, pcs] : img.findAdrpAddXrefsBatch(tables, 32)) {
+        for (auto pc : pcs) {
+            auto const fn = img.funcBounds(pc).first;
+            if (!ctx.concreteEntry(fn)) continue;
+            if (int const off = dimensionFactoryOffset(ctx, fn, true); off >= 0) factories.emplace(fn, off);
+        }
+    }
+    if (factories.size() != 1) return;
+    auto const [factory, factoryOff] = *factories.begin();
+
+    // When visible, the factory's lookup must read the group updated by the caller.
+    auto const lookup = out.dimensionDefGroupLookupVa;
+    std::set<int32_t> groups;
+    if (ctx.concreteEntry(lookup)) {
+        for (auto call : registryCalls(ctx, factory))
+            if (call.target == lookup && call.self > 0) groups.insert(call.self);
+    }
+    auto collectInserts = [&](uintptr_t codeFn, size_t maxInsns,
+                              std::vector<uintptr_t>* selfHelpers) -> std::pair<bool, std::set<std::pair<int32_t, uintptr_t>>> {
+        auto const [size, p, n] = img.getFuncInsns(codeFn, 8192);
+        size_t const limit = std::min(n, maxInsns);
+        ArgumentOffsets self(0);
+        std::set<std::pair<int32_t, uintptr_t>> inserts;
+        for (size_t i = 0; i < limit; ++i) {
+            if (selfHelpers) {
+                if (auto b = decBBl(p[i], codeFn + i * 4); b && b->isBl && self.off[0] == 0) {
+                    auto const target = img.resolveVeneer(b->target);
+                    if (target != factory && target != codeFn && ctx.concreteEntry(target))
+                        selfHelpers->push_back(target);
+                }
+            }
+            auto const add = decAddXUimm(p[i]);
+            bool const member = add && add->rd == 0 && self.off[add->rn] == 0;
+            self.step(p[i]);
+            int32_t const off = self.off[0];
+            if (!member || off < 0x10 || off > 0x80 || off % 8 || off == factoryOff
+                || (!groups.empty() && !groups.count(off))) continue;
+            auto args = self;
+            for (size_t j = i + 1; j < limit && j <= i + 8 && args.off[0] == off; ++j) {
+                if (auto b = decBBl(p[j], codeFn + j * 4)) {
+                    if (!b->isBl) break;
+                    auto const target = img.resolveVeneer(b->target);
+                    if (target != factory && target != lookup && img.isText(target) && !img.isPltStub(target))
+                        inserts.emplace(off, target);
+                    break;
+                }
+                if (p[j] == kInsnRet || decBrBlr(p[j])) break;
+                args.step(p[j]);
+            }
+        }
+        return {self.off[0] == 0, std::move(inserts)};
+    };
+
+    std::set<std::tuple<uintptr_t, int32_t, uintptr_t>> matches;
+    auto callers = img.findBranchCallersBatch({factory});
+    for (auto const& hit : callers[factory]) {
+        if (!hit.isBl) continue;
+        auto const fn = img.funcBounds(hit.pc).first;
+        if (!ctx.concreteEntry(fn) || fn == factory) continue;
+        auto const [size, p, n] = img.getFuncInsns(fn, 8192);
+        auto const end = (hit.pc - fn) / 4;
+        if (end >= n) continue;
+        std::vector<uintptr_t> selfHelpers;
+        auto [atSelf, inserts] = collectInserts(fn, end, &selfHelpers);
+        if (!atSelf) continue;
+        if (inserts.empty()) {
+            for (auto helper : selfHelpers) {
+                auto const [hSz, hP, hN] = img.getFuncInsns(helper, 8192);
+                auto [hOk, hInserts] = collectInserts(helper, hN, nullptr);
+                inserts.insert(hInserts.begin(), hInserts.end());
+            }
+        }
+        for (auto [off, insert] : inserts) matches.emplace(fn, off, insert);
+    }
+    if (matches.size() != 1) return;
+    std::tie(out.dimensionManagerRegisterVa, out.dimensionManagerDefGroupOff, out.dimensionDefGroupInsertVa) =
+        *matches.begin();
+    out.dimensionManagerRegisterFactoryVa = factory;
+    out.dimensionManagerFactoryOff = factoryOff;
+}
+
 void resolveDimensionFactory(ResolveContext& ctx, ResolveContext::Addresses const& oceanRefs) {
     auto& out = ctx.out;
     if (out.dimensionManagerRegisterFactoryVa) {
+        if (out.dimensionManagerFactoryOff >= 0) return;
         int const off = dimensionFactoryOffset(ctx, out.dimensionManagerRegisterFactoryVa);
         if (off >= 0) out.dimensionManagerFactoryOff = off;
         return;
@@ -1473,8 +1635,8 @@ uintptr_t paletteGetBlock(RuntimeImage const& img, ResolveContext::Addresses con
                 if (self.off[rn] != 0 || rt == 31 || off < 0x18 || off > 0x90) return false;
                 ArgumentOffsets base(rt);
                 for (size_t j = i + 1; j < n && j <= i + 24; ++j) {
-                    // LDR X0,[Xn,Xm,LSL #3] or an extended Wm index.
-                    if ((p[j] & 0xffe01c1fu) == 0xf8601800u && !base.off[(p[j] >> 5) & 31u]) {
+                    // LDR Xt,[Xn,Xm,LSL #3] or an extended Wm index.
+                    if ((p[j] & 0xffe01c00u) == 0xf8601800u && (p[j] & 31u) != 31u && !base.off[(p[j] >> 5) & 31u]) {
                         if (off >= 0x20 && off <= 0x80) return true;
                         // Wider layout matches require a unique function, even at slot 4.
                         fallback.insert(fn);
@@ -2295,8 +2457,6 @@ void resolveWorldAccessAnchors(ResolveContext& ctx) {
         resolveUuidLookup(img, out, slvSlots, fusedTextHits.componentHashes);
         resolveDimensionRequest(img, out, ctx.getSlots("ServerPlayer"), slvSlots);
     }
-    resolveRegistryAnchors(ctx);
-
     // B0t) Dimension::getTimeOfDay(int, float). Optional: a miss is a note.
     // Unique Dimension vtable slot converting tick time into sky phase via `movz w?, #24000`,
     // `fdiv s...`, and `fmov s?, #0.25`.
@@ -2327,6 +2487,9 @@ void resolveWorldAccessAnchors(ResolveContext& ctx) {
             out.notes.push_back("Dimension::getTimeOfDay: expected 1 candidate, got " + std::to_string(cands.size()));
         }
     }
+
+    // Height range resolution uses both Dimension anchors when available.
+    resolveRegistryAnchors(ctx);
 
     // B0e) TheEndDimension::mEndDragonFight and TheEndDimension::tick. Optional: misses are notes.
     // mEndDragonFight offset is the `ldr xR, [xSelf, #off]` preceding the `"DragonFight"` string

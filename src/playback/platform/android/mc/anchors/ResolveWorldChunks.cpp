@@ -661,6 +661,42 @@ std::set<int32_t> managerLoads(RuntimeImage const& img, uintptr_t fn, bool queue
     return offsets;
 }
 
+std::set<int32_t> inlineManagerLoads(RuntimeImage const& img, std::set<uintptr_t> const& handlers) {
+    std::set<int32_t> offsets;
+    for (auto fn : handlers) {
+        auto const [size, ins, count] = img.getFuncInsns(fn, 8192u);
+        bool afterBlr = false;
+        for (size_t i = 0; ins && i < count; ++i) {
+            if (arm64decode::blrReg(ins[i])) afterBlr = true;
+            if (!afterBlr) continue;
+            auto const ld = decLdrXUimm(ins[i]);
+            if (!ld || ld->rn == 31 || ld->rt == 31 || ld->off < 0x400 || ld->off > 0xc00 || ld->off % 8 != 0)
+                continue;
+            ChunkAliases manager(ld->rt);
+            for (size_t j = i + 1u; j <= i + 32u && j + 1u < count; ++j) {
+                auto const add = decAddXUimm(ins[j]);
+                if (add && !add->rd && manager.regs[add->rn] && add->imm >= 0x18 && add->imm <= 0x60) {
+                    for (size_t k = j + 1u; k < std::min(count, j + 5u); ++k) {
+                        if (ins[k] == kInsnRet || arm64decode::blrReg(ins[k])) break;
+                        if (auto const call = decBBl(ins[k], fn + k * 4u)) {
+                            if (call->isBl) {
+                                auto const target = img.resolveVeneer(call->target);
+                                if (img.isText(target) && !img.isPltStub(target)) offsets.insert(ld->off);
+                            }
+                            break;
+                        }
+                        if (auto const ldx = decLdrXUimm(ins[k]); ldx && ldx->rt == 0u) break;
+                        if (auto const mvx = decMovXReg(ins[k]); mvx && mvx->dst == 0u) break;
+                        if (auto const adx = decAddXUimm(ins[k]); adx && adx->rd == 0u) break;
+                    }
+                }
+                manager.step(ins[j]);
+            }
+        }
+    }
+    return offsets;
+}
+
 void resolveChunkManager(ResolveContext& ctx, std::set<uintptr_t> const& handlers) {
     auto&                                   out    = ctx.out;
     auto const&                             client = ctx.getSlots("ClientLevel");
@@ -671,12 +707,22 @@ void resolveChunkManager(ResolveContext& ctx, std::set<uintptr_t> const& handler
             for (auto off : managerLoads(ctx.img, call.target, true)) queues.emplace(call.target, off);
         }
     }
-    if (queues.empty()) return;
+    // 1.26.40–1.26.45 inline the queue operation, so there is no standalone queue VA.
+    bool const inlined = queues.empty();
+    if (inlined) {
+        auto const offsets = inlineManagerLoads(ctx.img, handlers);
+        if (offsets.size() != 1u) return;
+        queues.emplace(0, *offsets.begin());
+    }
     std::set<std::tuple<uintptr_t, int32_t, size_t>> matches;
     for (size_t i = 0; i < level.size() && i + 1u < client.size(); ++i) {
         if (client[i] == level[i] || !ctx.concreteEntry(client[i]) || !ctx.concreteEntry(level[i])
             || ctx.img.funcSize(client[i]) <= 8u || !chunkResultStores(ctx.img, client[i + 1u], 24u))
             continue;
+        if (inlined) {
+            auto const [size, ins, count] = ctx.img.getFuncInsns(level[i], 1u);
+            if (size != 4u || !ins || count != 1u || ins[0] != kInsnRet) continue;
+        }
         auto const body   = managerLoads(ctx.img, client[i], false);
         auto const getter = managerLoads(ctx.img, client[i + 1u], false);
         for (auto [fn, off] : queues) {
@@ -690,7 +736,7 @@ void resolveChunkManager(ResolveContext& ctx, std::set<uintptr_t> const& handler
         out.clientLevelOnSubChunkLoadedSlot  = static_cast<int>(i);
         out.clientLevelOnSubChunkLoadedVa    = client[i];
         out.levelOnSubChunkLoadedVa          = level[i];
-    } else if (queues.size() == 1u) {
+    } else if (!inlined && queues.size() == 1u) {
         std::tie(out.clientLevelQueueSubChunkPacketVa, out.clientLevelSubChunkManagerOff) = *queues.begin();
     }
 }
@@ -814,6 +860,7 @@ struct ChunkFeatures {
     bool              limit256     = false;
     bool              limit255     = false;
     bool              heightOutput = false;
+    bool              heightPlane512 = false;
     bool              neonSmax = false, neonSmin = false;
 };
 
@@ -855,6 +902,9 @@ ChunkFeatures inspectChunkFunction(RuntimeImage const& img, uintptr_t fn) {
         }
         if ((w & 0xFFE00C00u) == 0x3C800C00u) // STR Q, pre-index writeback preserves the output alias
             heightAccess((w >> 5) & 31u, static_cast<int32_t>(signExt((w >> 12) & 0x1ffu, 9)));
+        // The 16x16 loop reads the second plane with LDRH at 256 * sizeof(uint16_t).
+        if ((w & 0xFFC00000u) == 0x79400000u && ((w >> 10) & 0xfffu) * 2u == 0x200u)
+            f.heightPlane512 = true;
         if ((w & 0xFFC00000u) == 0x79000000u) // STRH, scaled unsigned offset
             heightAccess((w >> 5) & 31u, ((w >> 10) & 0xfffu) * 2u);
         if ((w & 0xFFF00C00u) == 0x38000000u) // STURB, nonnegative signed offset
@@ -1045,11 +1095,14 @@ void resolveChunkPacketCalls(ResolveContext& ctx, std::set<uintptr_t> publishers
         auto const next                = img.funcBounds(out.levelChunkSerializeBlockEntitiesVa).second;
         if (ctx.concreteEntry(next) && features(next).calls.count(0x18)) otherCalls.insert(next);
     }
+    auto const matchesPopulate = [&](ChunkFeatures const& f) {
+        return f.pointers.count(0x30) && f.pointers.count(out.levelChunkSubChunksOff)
+            && (f.limit256 || f.heightPlane512) && f.heightOutput;
+    };
     for (auto fn : otherCalls) {
         auto const& f = features(fn);
         if (fn != out.levelChunkSerializeBlockEntitiesVa && f.listHeads.count(listHead)) partial.insert(fn);
-        if (f.pointers.count(0x30) && f.pointers.count(out.levelChunkSubChunksOff) && f.limit256 && f.heightOutput)
-            populate.insert(fn);
+        if (matchesPopulate(f)) populate.insert(fn);
     }
     if (populate.empty() && out.levelChunkRecomputeHeightMapVa != 0 && out.levelChunkSubChunksOff >= 0) {
         auto const end = std::min(img.textRange.end, out.levelChunkRecomputeHeightMapVa + 0x8000u);
@@ -1057,10 +1110,7 @@ void resolveChunkPacketCalls(ResolveContext& ctx, std::set<uintptr_t> publishers
             auto const next = img.funcBounds(pc).second;
             if (next <= pc) break;
             if (next - pc >= 0x100 && next - pc <= 0x600) {
-                auto const& f = features(pc);
-                if (f.pointers.count(0x30) && f.pointers.count(out.levelChunkSubChunksOff) && f.limit256
-                    && f.heightOutput)
-                    populate.insert(pc);
+                if (matchesPopulate(features(pc))) populate.insert(pc);
             }
             pc = next;
         }

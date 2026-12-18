@@ -40,6 +40,13 @@ using namespace playback::platform::android::anchors_detail;
     resolveGraphicsAndRenderChunkAnchors(ctx);
     resolveFmodAnchors(ctx);
     resolveEntityRenderAnchors(ctx);
+    for (auto const& [name, va] : std::array{
+             std::pair{"particleEngineRenderVa", out.particleEngineRenderVa},
+             std::pair{"particleSystemEngineRenderVa", out.particleSystemEngineRenderVa},
+             std::pair{"particleEngineRenderCustomParticlesVa", out.particleEngineRenderCustomParticlesVa}
+         }) {
+        out.notes.emplace_back(std::string(name) + (va ? " RVA=" + std::to_string(va - img.loadBias) : " unresolved"));
+    }
     resolveSubChunkAndLevelChunkAnchors(ctx);
     resolveResourcePackAnchors(ctx);
     resolveGlExportAnchors(ctx);
@@ -50,6 +57,8 @@ using namespace playback::platform::android::anchors_detail;
     auto const t1 = std::chrono::steady_clock::now();
     out.resolveMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
     if (emitLogs) {
+        // AnchorReport counts raw fields: inline scalar frame alpha contributes three missing
+        // entries (getter VA, setter VA and index offset) even when hasFrameAlphaAnchors() succeeds.
         logAnchorStats(out);
     }
     return out;
@@ -202,6 +211,10 @@ bool AndroidGameAnchors::hasSolidSkyHooks() const noexcept {
         && lrcRenderSkyVa != 0 && lrcRenderCloudsVa != 0;
 }
 
+bool AndroidGameAnchors::hasParticleRenderHooks() const noexcept {
+    return particleEngineRenderVa != 0 && particleSystemEngineRenderVa != 0;
+}
+
 bool AndroidGameAnchors::hasParticleClearHooks() const noexcept {
     return mcpeFound && vtableParticleEngine != 0 && particleEngineClearVa != 0 && lrParticleEngineOff >= 0
         && vtableParticleSystemEngine != 0 && particleSystemEngineClearVa != 0 && lrParticleSystemEngineOff >= 0;
@@ -215,7 +228,7 @@ bool AndroidGameAnchors::hasRenderChunkHooks() const noexcept {
 bool AndroidGameAnchors::hasFmodNrtHooks() const noexcept {
     return mcpeFound && vtableSoundSystemFMOD != 0 && ssfUpdateThunkSlot >= 0 && ssfUpdateThunkVa != 0
         && ssfFmodSystemOff >= 0 && ssfUpdateSlot >= 0 && ssfUpdateVa != 0 && ssfEnabledOff >= 0
-        && ssfStreamPauseSlot >= 0 && ssfStreamPauseVa != 0;
+        && ssfStreamPauseVa != 0;
 }
 
 bool AndroidGameAnchors::hasFullFmodExportHooks() const noexcept {

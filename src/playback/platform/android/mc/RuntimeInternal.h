@@ -39,6 +39,8 @@ namespace playback::platform::android::detail {
 struct PresentationHooks {
     void *             setupOriginal{}, *handsOriginal{}, *renderLevelOriginal{}, *alphaOriginal{};
     std::atomic_bool   setup{}, hands{}, particle{}, frame{}, renderLevel{}, alpha{};
+    void*              particleRenderOriginal[3]{};
+    std::atomic_bool   particleRenderInstalled[3]{}, particleRenderHooked{};
     std::atomic_bool   active{}, closing{};
     std::atomic_bool   restorePending{}, previewEnabled{};
     std::atomic_bool   mHideFirstPersonHands{}, pauseParticles{};
@@ -1060,6 +1062,7 @@ struct AndroidGameRuntime::HookOwner {
     detail::HookHandle createPacketHook, optionsGetHideHudHook, scHandleEventHook, scBind4Hook, hscTickHook;
     detail::HookHandle lrcCameraPosUpdaterHook, lrpGetFovHook, dimensionGetTimeOfDayHook, lrpTickRainHook;
     detail::HookHandle setupCameraHook, handsHook, renderLevelAlphaHook, frameAlphaHook;
+    detail::HookHandle particleRenderHooks[3];
     detail::HookHandle theEndDimensionTickHook, extractRenderTextObjectsHook, screenViewRenderHook,
         particleEngineTickHook;
     detail::HookHandle sceneClearPassCreateHook, lrcRenderSkyHook, lrcRenderCloudsHook;

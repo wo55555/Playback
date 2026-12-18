@@ -519,7 +519,8 @@ void resolveNetworkAnchors(ResolveContext& ctx) {
         // after-the-load path, and also accept a blr of slot N just before the load against a
         // blr of slot N+1 after it. Validated against the Level slot count.
         if (out.cnhHandleSetTimeVa != 0 && out.levelSlotCount > 0) {
-            auto const [sz, fins, cnt] = img.getFuncInsns(out.cnhHandleSetTimeVa, 96u);
+            // In 1.26.20–1.26.33 inlined ILevel checks push the setter blr to instruction 100.
+            auto const [sz, fins, cnt] = img.getFuncInsns(out.cnhHandleSetTimeVa, 256u);
             (void)sz;
             auto levelSlotOfBlr = [&](size_t k) -> int {
                 auto const br = decBrBlr(fins[k]);
@@ -553,6 +554,8 @@ void resolveNetworkAnchors(ResolveContext& ctx) {
                         }
                     }
                 }
+                // Keep beforeSlot across intervening calls: the getter precedes the packet
+                // load, but the setter can follow an entire inlined assertion block.
                 int32_t prevOff = -1;
                 for (size_t k = j + 1u; k < cnt && setSlot < 0; ++k) {
                     auto const br = decBrBlr(fins[k]);

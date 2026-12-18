@@ -619,11 +619,21 @@ void resolveFmodAnchors(ResolveContext& ctx) {
             uint32_t reg = 2;
             for (size_t i = call; i-- > 0 && call - i <= 96u;) {
                 uint32_t const w = ins[i];
-                if (auto const mov = decMovzW(w); mov && mov->rd == reg) return (mov->imm16 & 0x800u) != 0;
-                if ((w & 0xFFE00C1Fu) != 0xB8400002u && (w & 0xFFC0001Fu) != 0xB9400002u) continue;
-                // LDUR/LDR w2: match STUR/STR with the same base and displacement.
+                if ((w & 31u) != reg) continue;
+                // Only the last write to the low halfword determines FMOD_OPENMEMORY.
+                if ((w & 0xFFC00000u) == 0x72800000u && (w & 0x00200000u)) continue; // MOVK LSL #16
+                if ((w & 0xFFE00000u) == 0x72800000u || (w & 0xFFC00000u) == 0x52800000u)
+                    return !(w & 0x00200000u) && ((w >> 5u) & 0x800u) != 0;
+                if (auto const mov = decMovWReg(w)) {
+                    reg = mov->src;
+                    if (reg == 31u) return false;
+                    continue;
+                }
+                if ((w & 0xFFE00C00u) != 0xB8400000u && (w & 0xFFC00000u) != 0xB9400000u) continue;
+                // LDUR/LDR: match STUR/STR with the same base and displacement.
                 uint32_t const store = (w & ~0x1Fu) ^ 0x00400000u;
-                while (i > 0 && call - i <= 96u) {
+                reg = 31u;
+                while (i > 0 && call - i < 96u) {
                     if ((ins[--i] & ~0x1Fu) == store) {
                         reg = ins[i] & 0x1Fu;
                         break;
@@ -638,7 +648,9 @@ void resolveFmodAnchors(ResolveContext& ctx) {
             (void)sz;
             for (size_t i = 0; ins && i < count; ++i) {
                 auto const br = decBBl(ins[i], helper + i * 4u);
-                if (!br || !br->isBl) continue;
+                if (!br) continue;
+                if (branchesToPlt(br->target, createSound) && passesOpenMemory(ins, i)) return true;
+                if (!br->isBl) continue;
                 uintptr_t const creator = img.resolveVeneer(br->target);
                 if (!img.isText(creator) || img.isPltStub(creator)) continue;
                 auto const [bytes, body, n] = img.getFuncInsns(creator, 1024u);
@@ -686,25 +698,30 @@ void resolveFmodAnchors(ResolveContext& ctx) {
             (void)sz;
             std::array<bool, outputImports.size()> output{};
             std::array<bool, mixerImports.size()>  mixer{};
-            bool checksData = false, emptyCallback = false, stackArg = false, firstCall = true;
-            bool rawFormat = false;
+            bool checksData = false, zeroOnStack = false, stackArg = false, nullArg = false;
+            bool rawFormat = false, firstCall = true;
             for (size_t i = 0; ins && i < count; ++i) {
                 uint32_t const w = ins[i];
                 if ((w & 0xFF00001Fu) == 0xB4000002u) checksData = true; // cbz x2
                 // Raw loaders save the incoming channel count (w4) and sound format (w6).
                 if ((w & 0xFFFFFFE0u) == 0x2A0403E0u || (w & 0xFFC003FFu) == 0xB90003E6u) rawFormat = true;
-                if (auto const st = decStrXUimm(w); st && st->rn == 31u && st->rt == 31u) emptyCallback = true;
-                if (auto const add = decAddXUimm(w); add && add->rd == 4u && add->rn == 31u) stackArg = true;
+                if (auto const st = decStrXUimm(w); st && st->rn == 31u && st->rt == 31u) zeroOnStack = true;
+                if (w == 0xAA1F03E4u) nullArg = true; // mov x4, xzr
+                if (auto const add = decAddXUimm(w); add && add->rd == 4u) {
+                    nullArg  = false;
+                    stackArg = add->rn == 31u;
+                }
                 auto const br = decBBl(w, fn + i * 4u);
                 if (!br) continue;
                 for (size_t k = 0; k < output.size(); ++k)
                     output[k] = output[k] || branchesToPlt(br->target, outputImports[k]);
                 for (size_t k = 0; k < mixer.size(); ++k)
                     mixer[k] = mixer[k] || branchesToPlt(br->target, mixerImports[k]);
-                if (!br->isBl || !firstCall) continue;
+                if (!firstCall || (!br->isBl && br->target >= fn && br->target - fn < sz)) continue;
                 firstCall = false;
                 // Both wrappers pass x0..x3 through. Only the non-raw overload passes an empty callable in x4.
-                if (!createSound || !checksData || rawFormat || !emptyCallback || !stackArg) continue;
+                bool const emptyCallback = nullArg || (stackArg && zeroOnStack);
+                if (!createSound || !checksData || rawFormat || !emptyCallback) continue;
                 uintptr_t const helper = img.resolveVeneer(br->target);
                 if (img.isText(helper) && !img.isPltStub(helper) && callsMemoryCreator(helper)) {
                     memoryCands.emplace_back(static_cast<int>(idx), fn);
@@ -849,6 +866,28 @@ void resolveFmodAnchors(ResolveContext& ctx) {
                     if (br && branchesToPlt(br->target, fmodGetPositionPlt)) {
                         pauseCands.emplace_back(static_cast<int>(idx), fn);
                         break;
+                    }
+                }
+            }
+            // Non-virtual streamPause still calls getPosition and accesses the FMOD system.
+            if (pauseCands.empty()) {
+                auto callers = img.findBranchCallersBatch({fmodGetPositionPlt});
+                std::set<uintptr_t> seen;
+                for (auto const& hit : callers[fmodGetPositionPlt]) {
+                    if (!hit.isBl) continue;
+                    auto const [fn, end] = img.funcBounds(hit.pc);
+                    if (!img.isText(fn) || end <= fn || img.isPltStub(fn) || !seen.insert(fn).second) continue;
+                    auto const [sz, insns, cnt] = img.getFuncInsns(fn, (end - fn) / 4u);
+                    (void)sz;
+                    if (!insns) continue;
+                    for (size_t i = 0u; i < cnt; ++i) {
+                        auto const ld = decLdrXUimm(insns[i]);
+                        auto const br = decBBl(insns[i], fn + i * 4u);
+                        if ((ld && ld->rn != 31u && out.ssfFmodSystemOff >= 0 && ld->off == out.ssfFmodSystemOff)
+                            || (br && fmodUpdatePlt != 0 && branchesToPlt(br->target, fmodUpdatePlt))) {
+                            pauseCands.emplace_back(-1, fn);
+                            break;
+                        }
                     }
                 }
             }

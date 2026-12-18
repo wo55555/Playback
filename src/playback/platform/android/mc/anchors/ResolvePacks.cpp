@@ -19,7 +19,10 @@ namespace {
 struct RprSlotInfo {
     size_t               size                   = 0;
     bool                 hasAnyIndirectBranch   = false;
+    bool                 readsX1BeforeFirstCall = false;
     bool                 readsX2BeforeFirstCall = false;
+    bool                 removesWorldSource     = false;
+    int                  blCount                = 0;
     std::vector<int>     blrSlots;
     std::vector<int>     brSlots;
     std::vector<int32_t> x0ThisAddOffs;
@@ -205,9 +208,13 @@ struct RprSlotInfo {
     isThis[0] = true;
     loadedSlot.fill(-1);
     bool seenCall = false;
+    int32_t firstFieldOff = -1;
+    bool hasTwoFields = false;
+    bool worldOrigin = false;
+    bool seenBlr = false;
 
     auto clearScratch = [&]() {
-        for (size_t r = 0u; r < 19u; ++r) {
+        for (unsigned r = 0; r < 19u; ++r) {
             isThis[r]     = false;
             isVptr[r]     = false;
             loadedSlot[r] = -1;
@@ -218,7 +225,11 @@ struct RprSlotInfo {
         uint32_t const  w  = ins[i];
         uintptr_t const pc = fn + i * 4u;
 
+        if (w == 0x528000c2u) worldOrigin = true; // mov w2, #6 (PackOrigin::World)
+        if (!seenCall && (w & 0x7e00001fu) == 0x34000001u) info.readsX1BeforeFirstCall = true; // cbz/cbnz x1/w1
         if (auto const br = decBBl(w, pc); br && br->isBl) {
+            ++info.blCount;
+            if (seenBlr && worldOrigin && hasTwoFields) info.removesWorldSource = true;
             seenCall = true;
             clearScratch();
             continue;
@@ -234,12 +245,14 @@ struct RprSlotInfo {
                 }
             }
             if (br->isBlr) {
+                seenBlr = true;
                 seenCall = true;
                 clearScratch();
             }
             continue;
         }
         if (auto const mv = decMovXReg(w)) {
+            if (!seenCall && mv->src == 1u) info.readsX1BeforeFirstCall = true;
             if (!seenCall && mv->src == 2u) info.readsX2BeforeFirstCall = true;
             if (mv->dst < 31u) {
                 isThis[mv->dst]     = (mv->src < 31u && isThis[mv->src]);
@@ -249,8 +262,13 @@ struct RprSlotInfo {
             continue;
         }
         if (auto const ld = decLdrXUimm(w)) {
+            if (!seenCall && ld->rn == 1u) info.readsX1BeforeFirstCall = true;
             if (!seenCall && ld->rn == 2u) info.readsX2BeforeFirstCall = true;
             if (ld->rt < 31u) {
+                if (ld->off > 0 && isThis[ld->rn]) {
+                    if (firstFieldOff < 0) firstFieldOff = ld->off;
+                    else if (ld->off != firstFieldOff) hasTwoFields = true;
+                }
                 if (ld->off == 0 && ld->rn < 31u && isThis[ld->rn]) {
                     isVptr[ld->rt]     = true;
                     isThis[ld->rt]     = false;
@@ -269,6 +287,7 @@ struct RprSlotInfo {
             continue;
         }
         if (auto const add = decAddXUimm(w)) {
+            if (!seenCall && add->rn == 1u) info.readsX1BeforeFirstCall = true;
             if (!seenCall && add->rn == 2u) info.readsX2BeforeFirstCall = true;
             if (add->rd == 0u && add->rn < 31u && isThis[add->rn] && add->imm >= 0x40 && add->imm < 0x400) {
                 if (std::find(info.x0ThisAddOffs.begin(), info.x0ThisAddOffs.end(), add->imm)
@@ -284,6 +303,7 @@ struct RprSlotInfo {
             continue;
         }
         if (auto const st = decStrXUimm(w)) {
+            if (!seenCall && st->rt == 1u) info.readsX1BeforeFirstCall = true;
             if (!seenCall && st->rt == 2u) info.readsX2BeforeFirstCall = true;
         }
     }
@@ -609,6 +629,16 @@ void resolveResourcePackAnchors(ResolveContext& ctx) {
                     if (std::find(si.x0ThisAddOffs.begin(), si.x0ThisAddOffs.end(), out.rprCurrentWorldPathOff)
                         != si.x0ThisAddOffs.end()) {
                         removeCands.push_back(static_cast<int>(s));
+                    }
+                }
+                // Older repositories remove the world source and tail-call refreshPacks.
+                if (removeCands.empty()) {
+                    for (int cs : tailCallers[out.rprRefreshPacksSlot]) {
+                        auto const& ci = slotInfos[static_cast<size_t>(cs)];
+                        if (cs == out.rprAddWorldResourcePacksSlot || (ci.size <= 0x48u && ci.blrSlots.size() == 1u))
+                            continue;
+                        if (ci.removesWorldSource && !ci.readsX1BeforeFirstCall && ci.blCount == 1)
+                            removeCands.push_back(cs);
                     }
                 }
                 if (removeCands.size() == 1u) {

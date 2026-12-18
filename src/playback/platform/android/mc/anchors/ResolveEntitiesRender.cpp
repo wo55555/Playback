@@ -1076,7 +1076,82 @@ std::optional<AlphaFields> frameAlphaFields(RuntimeImage const& img, uintptr_t f
     return {};
 }
 
-void resolveFrameAlpha(ResolveContext& ctx) {
+bool overwritesReg(uint32_t w, uint32_t reg);
+
+// A vtable candidate has no known signature. Require independent evidence for both
+// the screen receiver and the saved context before interpreting its scalar load.
+int32_t scalarFrameAlphaOffset(
+    ResolveContext const& ctx,
+    uintptr_t             render,
+    Addresses const*      slots          = nullptr,
+    uintptr_t             requiredCallee = 0
+) {
+    if (!render) return -1;
+    auto const& img = ctx.img;
+    if (slots && (!ctx.concreteEntry(render) || (!requiredCallee && img.funcSize(render) < 0x200))) return -1;
+    auto const [size, p, n] = img.getFuncInsns(render, slots ? img.funcSize(render) / 4 : 256);
+    enum Origin { Unknown, Self, Context };
+    std::array<Origin, 32> regs{};
+    regs[0] = Self;
+    regs[1] = Context;
+    auto hasContext = [&](size_t first, size_t end) {
+        return std::find(regs.begin() + first, regs.begin() + end, Context) != regs.begin() + end;
+    };
+    bool prologue = true, largeHelper = false;
+    size_t loadIndex = 0;
+    int32_t pending = -1;
+    int32_t offset = -1;
+    for (size_t i = 0; i < n; ++i) {
+        auto const w = p[i];
+        // tick(float) and similar slots save the incoming s0 before their first call.
+        if (slots && prologue && (w & 0xffffffe0u) == 0x1e204000u) return -1; // fmov Sd, s0
+        bool const direct = arm64decode::isBl(w);
+        if (w == kInsnRet || direct || decBrBlr(w)) {
+            prologue = false;
+            auto target = slots && direct ? renderCall(img, render, p, i) : 0;
+            // x0-x7 carry arguments; x19-x28 preserve the same incoming x1 across calls.
+            if (direct && pending >= 0 && i - loadIndex <= 4
+                && (!slots
+                    || (target && target != render && (requiredCallee || hasContext(0, 8)) && hasContext(19, 29)))) {
+                if (offset >= 0 && offset != pending) return -1;
+                offset = pending;
+            }
+            if (slots && !largeHelper && regs[0] == Self && w != kInsnRet) {
+                // _renderLevel can be a direct member call or a virtual call on this.
+                if (!direct) {
+                    auto const slot = virtualSlot(p, i);
+                    if (slot >= 0 && size_t(slot) < slots->size()) target = (*slots)[slot];
+                }
+                largeHelper = requiredCallee
+                    ? (target == requiredCallee)
+                    : (target && target != render && ctx.concreteEntry(target) && img.funcSize(target) >= 0x400);
+            }
+            pending = -1;
+            std::fill_n(regs.begin(), 19, Unknown);
+        } else if (auto mv = decMovXReg(w)) {
+            if (mv->dst == 31) continue;
+            regs[mv->dst] = regs[mv->src];
+        } else if (auto ld = decLdrSUimm(w)) {
+            if (ld->rt) continue;
+            prologue = false;
+            bool const context = regs[ld->rn] == Context;
+            pending = context && ld->off > 0 && ld->off < 0x40 && !(ld->off % 4) ? int32_t(ld->off) : -1;
+            loadIndex = i;
+        } else {
+            // Do not carry a scalar argument across a branch or another FP write to v0.
+            if ((w & 0x7c000000u) == 0x14000000u || (w & 0x1e00001fu) == 0x1e000000u) pending = -1;
+            bool const spRestore = ((w >> 5) & 31u) == 31u
+                && ((w & 0x3e400000u) == 0x28400000u || (w & 0x3e400000u) == 0x38400000u);
+            for (uint32_t reg = 0; reg < 31; ++reg) {
+                if (reg >= 19 && spRestore) continue;
+                if (regs[reg] != Unknown && overwritesReg(w, reg)) regs[reg] = Unknown;
+            }
+        }
+    }
+    return slots && !largeHelper ? -1 : offset;
+}
+
+void resolveFrameAlpha(ResolveContext& ctx, Addresses const& igpsSlots) {
     auto const& img = ctx.img;
     auto& out = ctx.out;
     auto direct = renderCallees(img, out.inGamePlayScreenRenderLevelVa);
@@ -1089,6 +1164,25 @@ void resolveFrameAlpha(ResolveContext& ctx) {
     std::set<std::tuple<uintptr_t, int32_t, int32_t>> getters;
     for (auto fn : candidates) {
         if (auto fields = frameAlphaFields(img, fn)) getters.emplace(fn, fields->first, fields->second);
+    }
+    if (getters.empty()) {
+        int32_t offset = scalarFrameAlphaOffset(ctx, out.inGamePlayScreenRenderVa);
+        if (offset < 0) offset = scalarFrameAlphaOffset(ctx, out.inGamePlayScreenRenderLevelVa);
+        if (offset < 0 && !out.inGamePlayScreenRenderVa) {
+            for (auto fn : igpsSlots) {
+                int32_t const off = scalarFrameAlphaOffset(ctx, fn, &igpsSlots, out.inGamePlayScreenRenderLevelVa);
+                if (off < 0) continue;
+                if (offset >= 0) return; // Two matching slots are ambiguous even if their offsets agree.
+                offset = off;
+            }
+        }
+        if (offset >= 0) {
+            out.screenContextFrameAlphaOff    = offset;
+            out.screenContextFrameAlphaIdxOff = -1;
+            out.screenContextGetFrameAlphaVa  = 0;
+            out.screenContextSetFrameAlphaVa  = 0;
+        }
+        return;
     }
     if (getters.size() != 1) return;
     auto const [fn, idx, alpha] = *getters.begin();
@@ -1218,9 +1312,9 @@ bool readsReg3(uint32_t w) {
     return false;
 }
 
-bool overwritesReg3(uint32_t w) {
-    bool const rd = (w & 31u) == 3;
-    if ((w & 0x3e400000u) == 0x28400000u) return rd || ((w >> 10) & 31u) == 3; // LDP
+bool overwritesReg(uint32_t w, uint32_t reg) {
+    bool const rd = (w & 31u) == reg;
+    if ((w & 0x3e400000u) == 0x28400000u) return rd || ((w >> 10) & 31u) == reg; // LDP
     if (!rd) return false;
     if ((w & 0x1c000000u) == 0x10000000u) return true;
     if ((w & 0x0e000000u) == 0x0a000000u) return (w & 0x1fe00000u) != 0x1a400000u; // exclude CCMP/CCMN
@@ -1239,7 +1333,7 @@ bool inventorySetter(RuntimeImage const& img, uintptr_t fn, bool suppliesW3 = fa
         auto const mvW = decMovWReg(w);
         if (incomingW3) {
             if (readsReg3(w)) return false;
-            if (overwritesReg3(w)) incomingW3 = false;
+            if (overwritesReg(w, 3)) incomingW3 = false;
         }
         if (mvW && mvW->src == 1 && mvW->dst >= 19 && mvW->dst <= 28) slot = true;
         if (auto mv = decMovXReg(p[i]); mv && mv->src == 2 && mv->dst >= 19 && mv->dst <= 28) item = true;
@@ -1637,6 +1731,170 @@ void resolveItemInUse(ResolveContext& ctx) {
             *layouts.begin();
 }
 
+void resolveParticleRender(RuntimeImage const& img, AndroidGameAnchors& out) {
+    uintptr_t const render = out.lrcRenderVa;
+    if (!img.isText(render)) return;
+    auto const [size, code, count] = img.getFuncInsns(render, img.funcSize(render) / 4);
+    if (!count || size != count * 4) return;
+    auto executable = [&](uintptr_t va) {
+        return !(va & 3u) && img.isText(va) && !img.isPltStub(va) && img.funcBounds(va).first == va;
+    };
+
+    // Decode references locally: the profiler initialization blocks are sometimes outlined
+    // at the end of render, with a backwards B to the actual pass construction.
+    std::vector<size_t> oldSites, newSites;
+    std::vector<uintptr_t> operators(count);
+    for (size_t i = 0; i < count; ++i) {
+        auto const page = decAdrp(code[i], render + i * 4);
+        if (!page) continue;
+        for (size_t j = i + 1; j < count && j <= i + 16; ++j) {
+            auto const add = decAddXUimm(code[j]);
+            if (!add || add->rn != page->rd) continue;
+            uintptr_t const va = page->page + add->imm;
+            if (img.isRodata(va)) {
+                auto const label = img.readRodataCstr(va);
+                if (label == "Level renderer camera - Render particles (old)") oldSites.push_back(j);
+                if (label == "Level renderer camera - Render particles (new)") newSites.push_back(j);
+            }
+            // libc++ __function::__func address point: six virtuals before operator().
+            if (!(va & 7u) && va >= img.relroRange.start && va < img.relroRange.end && img.relroRange.end - va >= 0x38
+                && img.isVtableSlotStrict(img.readRelroU64(va)) && img.isVtableSlotStrict(img.readRelroU64(va + 8))) {
+                auto const op = img.readRelroU64(va + 0x30);
+                if (executable(op)) operators[j] = op;
+            }
+            if (add->rd == page->rd) break;
+        }
+    }
+    auto pass = [&](std::vector<size_t> const& sites) -> uintptr_t {
+        std::set<uintptr_t> candidates;
+        for (size_t i : sites) {
+            for (size_t step = 0; step < 128 && i < count; ++step) {
+                if (operators[i]) {
+                    candidates.insert(operators[i]);
+                    break;
+                }
+                auto const b = decBBl(code[i], render + i * 4);
+                if (b && !b->isBl) {
+                    if (b->target < render || b->target >= render + size) break;
+                    i = (b->target - render) / 4;
+                } else if (code[i] == kInsnRet) break;
+                else ++i;
+            }
+        }
+        return candidates.size() == 1 ? *candidates.begin() : 0;
+    };
+    auto const oldOp = pass(oldSites), newOp = pass(newSites);
+    if (!oldOp || !newOp || oldOp == newOp) return;
+
+    struct Calls {
+        Addresses           direct;
+        std::set<uintptr_t> system;
+        std::set<uintptr_t> renderCalls;
+        std::set<uintptr_t> tails;
+    };
+    auto inspect = [&](uintptr_t op) {
+        Calls result;
+        auto const [bytes, p, n] = img.getFuncInsns(op, 512);
+        if (bytes != n * 4) return result;
+        enum RegKind { Unknown, Self, CaptureCam, CaptureCtx, RetVal, MemberPtr, CamFieldAddr };
+        std::array<bool, 32>    sysReg{};
+        std::array<RegKind, 32> kind{};
+        kind[0] = Self;
+        for (size_t i = 0; i < n; ++i) {
+            auto const w = p[i];
+            if (auto ld = decLdrXUimm(w)) {
+                if (out.lrParticleSystemEngineOff >= 0 && ld->off == out.lrParticleSystemEngineOff) sysReg[ld->rt] = true;
+                else if (sysReg[ld->rt]) sysReg[ld->rt] = false;
+                if (ld->rt < 31) {
+                    if (ld->rn < 31 && kind[ld->rn] == Self && ld->off == 8) kind[ld->rt] = CaptureCam;
+                    else if (ld->rn < 31 && kind[ld->rn] == Self && ld->off == 0x10) kind[ld->rt] = CaptureCtx;
+                    else if (ld->rn < 31 && (kind[ld->rn] == CaptureCam || kind[ld->rn] == MemberPtr))
+                        kind[ld->rt] = MemberPtr;
+                    else kind[ld->rt] = Unknown;
+                }
+            } else if (auto ld = decLdpXSigned(w)) {
+                for (uint32_t rt : {ld->rt1, ld->rt2}) {
+                    if (rt < 31) sysReg[rt] = false;
+                }
+                if (ld->rn < 31 && kind[ld->rn] == Self && ld->off == 8) {
+                    if (ld->rt1 < 31) kind[ld->rt1] = CaptureCam;
+                    if (ld->rt2 < 31) kind[ld->rt2] = CaptureCtx;
+                } else {
+                    auto const next = (ld->rn < 31 && (kind[ld->rn] == CaptureCam || kind[ld->rn] == MemberPtr))
+                                        ? MemberPtr
+                                        : Unknown;
+                    if (ld->rt1 < 31) kind[ld->rt1] = next;
+                    if (ld->rt2 < 31) kind[ld->rt2] = next;
+                }
+            } else if (auto ad = decAddXUimm(w)) {
+                if (ad->rd < 31) {
+                    sysReg[ad->rd] = false;
+                    kind[ad->rd]   = (ad->rn < 31 && kind[ad->rn] == CaptureCam) ? CamFieldAddr : Unknown;
+                }
+            } else if (auto mv = decMovXReg(w)) {
+                if (mv->dst != 31) {
+                    sysReg[mv->dst] = sysReg[mv->src];
+                    kind[mv->dst]   = (mv->src < 31) ? kind[mv->src] : Unknown;
+                }
+            } else if (auto b = decBBl(w, op + i * 4)) {
+                auto const target = img.resolveCallTarget(b->target);
+                if (b->isBl) {
+                    if (executable(target)) {
+                        result.direct.push_back(target);
+                        if (sysReg[0] && kind[1] == CaptureCtx) result.system.insert(target);
+                        if ((kind[0] == RetVal || kind[0] == MemberPtr) && kind[1] == CaptureCtx
+                            && kind[2] == CamFieldAddr) {
+                            result.renderCalls.insert(target);
+                        }
+                    }
+                    std::fill_n(sysReg.begin(), 19, false);
+                    std::fill_n(kind.begin(), 19, Unknown);
+                    kind[0] = RetVal;
+                } else if ((b->target < op || b->target >= op + bytes) && executable(target) && target != op) {
+                    result.tails.insert(target);
+                }
+            } else if (auto const rbr = decBrBlr(w); rbr && rbr->isBlr) {
+                std::fill_n(sysReg.begin(), 19, false);
+                std::fill_n(kind.begin(), 19, Unknown);
+                kind[0] = RetVal;
+            } else {
+                for (uint32_t reg = 0; reg < 31; ++reg) {
+                    if (sysReg[reg] && overwritesReg(w, reg)) sysReg[reg] = false;
+                    if (kind[reg] != Unknown && overwritesReg(w, reg)) kind[reg] = Unknown;
+                }
+            }
+        }
+        return result;
+    };
+    auto const legacy = inspect(oldOp), modern = inspect(newOp);
+    std::set<uintptr_t> repeated;
+    for (auto va : legacy.direct)
+        if (std::count(legacy.direct.begin(), legacy.direct.end(), va) + legacy.tails.count(va) == 2) repeated.insert(va);
+    if (repeated.size() != 1) return;
+    out.particleEngineRenderVa = *repeated.begin();
+    if (modern.system.size() == 1) out.particleSystemEngineRenderVa = *modern.system.begin();
+    else if (modern.system.empty()) {
+        std::set<uintptr_t> candidates;
+        for (auto target : modern.renderCalls) {
+            if (target != out.particleEngineRenderVa && executable(target)) candidates.insert(target);
+        }
+        if (candidates.size() == 1) out.particleSystemEngineRenderVa = *candidates.begin();
+    }
+    if (out.particleSystemEngineRenderVa == out.particleEngineRenderVa) out.particleSystemEngineRenderVa = 0;
+
+    // Identify the later custom pass by its call graph, independent of feature ID and lambda numbering.
+    std::set<uintptr_t> custom;
+    for (auto op : operators) {
+        if (!op || op == oldOp || op == newOp) continue;
+        auto const calls = inspect(op);
+        if (calls.tails.size() != 1 || std::count(calls.direct.begin(), calls.direct.end(), out.particleEngineRenderVa) != 1)
+            continue;
+        auto const tail = *calls.tails.begin();
+        if (tail != out.particleEngineRenderVa && tail != out.particleSystemEngineRenderVa) custom.insert(tail);
+    }
+    if (custom.size() == 1) out.particleEngineRenderCustomParticlesVa = *custom.begin();
+}
+
 void resolveScreenAndObserver(ResolveContext& ctx) {
     auto const& img = ctx.img;
     constexpr std::string_view render = "Game play screen - Render";
@@ -1669,9 +1927,11 @@ void resolveScreenAndObserver(ResolveContext& ctx) {
     };
     auto const screens = img.resolvePrimaryVtable("16InGamePlayScreen", &cache, false);
     Addresses const empty;
-    resolveHands(ctx, screens.size() == 1 ? screens.front().slots : empty, references(render), references(workaround));
+    auto const& igpsSlots = screens.size() == 1 ? screens.front().slots : empty;
+    resolveHands(ctx, igpsSlots, references(render), references(workaround));
     resolveCameraRoll(ctx);
-    resolveFrameAlpha(ctx);
+    resolveFrameAlpha(ctx, igpsSlots);
+    resolveParticleRender(img, ctx.out);
     resolveObserverSkin(ctx, references(skin), observerHandler(ctx, "Dispatcher_PlayerSkinPacket"));
     resolveInventory(ctx, observerHandler(ctx, "Dispatcher_PlayerHotbarPacket"), ctx.getSlots("Inventory"));
     resolveGameType(ctx, observerHandler(ctx, "Dispatcher_SetPlayerGameTypePacket"));

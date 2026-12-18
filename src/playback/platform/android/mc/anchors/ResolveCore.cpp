@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <map>
 #include <optional>
 
 namespace playback::platform::android::anchors_detail {
@@ -804,60 +805,53 @@ void resolveCoreAnchors(ResolveContext& ctx) {
     }
 
     // A4a) ClientInstance::onTick and ItemInHandRenderer::tick. Both optional: a miss is a note.
-    // The GameCallbacks subobject sits at CI+0x60. Its secondary vtable (offset_to_top == -0x60)
-    // slot 5 is the thunk `sub x0, x0, #0x60; b <body>`; the anchor is that branch's target, and
-    // the body opens with `stp w2, w1`. ItemInHandRenderer::tick is the first `bl` in that body
-    // after it fetches the renderer with `blr` through main-vtable slot +0x5C8.
+    // The GameCallbacks base moves between versions. Its thunk adjusts x0 by the secondary
+    // vtable's offset-to-top before branching to the body that spills the tick arguments.
     {
-        auto const allCi  = img.resolveAllVtables("14ClientInstance", &exactCache);
-        uintptr_t  thunk  = 0;
-        int        thunks = 0;
+        auto const allCi = img.resolveAllVtables("14ClientInstance", &exactCache);
+        std::map<uintptr_t, uintptr_t> tickBodies; // Body -> nearest following thunk, if any.
         for (auto const& c : allCi) {
-            if (c.offToTop != -0x60 || c.slots.size() <= 5u || !img.isText(c.slots[5])) continue;
-            thunk = c.slots[5];
-            ++thunks;
-        }
-        if (thunks == 1) {
-            auto const [tIns, tCnt] = img.getInsns(thunk, 2u);
-            auto const adj          = (tCnt == 2u) ? decSubXUimm(tIns[0]) : std::nullopt;
-            auto const hop          = (tCnt == 2u) ? decBBl(tIns[1], thunk + 4u) : std::nullopt;
-            bool const thisAdjust   = adj && adj->rd == 0 && adj->rn == 0 && adj->imm == 0x60;
-            if (thisAdjust && hop && !hop->isBl && img.isText(hop->target)) {
+            if (c.offToTop >= 0) continue;
+            for (size_t slot = 3u; slot <= 10u && slot < c.slots.size(); ++slot) {
+                uintptr_t const thunk = c.slots[slot];
+                if (!img.isText(thunk)) continue;
+                auto const [tIns, tCnt] = img.getInsns(thunk, 2u);
+                if (tCnt != 2u) continue;
+                auto const adj = decSubXUimm(tIns[0]);
+                if (!adj || adj->rd != 0 || adj->rn != 0 || -static_cast<int64_t>(adj->imm) != c.offToTop) continue;
+                auto const hop = decBBl(tIns[1], thunk + 4u);
+                if (!hop || hop->isBl || !img.isText(hop->target)) continue;
                 // The body builds a frame before it spills the two tick arguments, so match the first
                 // `stp w2, w1` rather than the first instruction.
                 auto const [bIns, bCnt] = img.getInsns(hop->target, 32u);
-                bool spillsArgs         = false;
                 for (size_t j = 0; j < bCnt; ++j) {
                     auto const stp = decStpWSigned(bIns[j]);
                     if (stp && stp->rt1 == 2 && stp->rt2 == 1) {
-                        spillsArgs = true;
+                        auto& bound = tickBodies[hop->target];
+                        if (thunk > hop->target && (bound == 0 || thunk < bound)) bound = thunk;
                         break;
                     }
                 }
-                if (spillsArgs) {
-                    out.clientInstanceOnTickVa = hop->target;
-                } else {
-                    out.notes.push_back("ClientInstance::onTick: thunk target never spills w2, w1");
-                }
-            } else {
-                out.notes.push_back("ClientInstance::onTick: slot 5 is not a sub x0,#0x60; b thunk");
             }
+        }
+        if (tickBodies.size() == 1u) {
+            out.clientInstanceOnTickVa = tickBodies.begin()->first;
         } else {
             out.notes.push_back(
-                "ClientInstance::onTick: expected 1 secondary vtable at -0x60, got " + std::to_string(thunks)
+                "ClientInstance::onTick: expected 1 distinct thunk target, got " + std::to_string(tickBodies.size())
             );
         }
 
-        if (out.clientInstanceOnTickVa != 0 && !ciSlots.empty()) {
+        if (tickBodies.size() == 1u && !ciSlots.empty()) {
             // The body runs on the GameCallbacks subobject, so it reloads the ClientInstance and
             // calls through the main vtable. The same slot is fetched twice (26.6x +0x5C8, 26.5x
             // +0x5D8): the tick is the `bl` whose `x0` is the register the `blr` returned in.
             // The thunk sits immediately after the body, so it is the scan bound.
-            uintptr_t const body    = out.clientInstanceOnTickVa;
+            auto const [body, thunk] = *tickBodies.begin();
             size_t const    bodyMax = (thunk > body) ? std::min<size_t>((thunk - body) / 4u, 4096u) : 4096u;
             auto const [bIns, bCnt] = img.getInsns(body, bodyMax);
             std::set<uintptr_t> ticks;
-            for (size_t j = 2u; j + 1u < bCnt; ++j) {
+            for (size_t j = 3u; j + 1u < bCnt; ++j) {
                 auto const     fetch    = decBrBlr(bIns[j]);
                 uint32_t const slotWord = bIns[j - 1u];
                 uint32_t const callWord = bIns[j + 1u];
@@ -1235,6 +1229,38 @@ void resolveCoreAnchors(ResolveContext& ctx) {
             // never runs once this pair matches, so the level field offset has to come from here.
             out.mcLevelOff = decodeMcLevelOff(fwdPairs[0].tgt);
         } else {
+            // Older clients inline NonOwnerPointer<Level>::get() after the two field loads.
+            auto decodeInlineLevel = [&](uintptr_t fn) -> int32_t {
+                auto const [sz, tins, tcnt] = img.getFuncInsns(fn, 24u);
+                if (!tins || sz > 0x60u || tcnt < 2u || tcnt > 24u) return -1;
+                int     mcReg = -1;
+                int32_t levelOff = -1;
+                for (size_t k = 0; k < tcnt; ++k) {
+                    auto const w = tins[k];
+                    if (w == kInsnRet) return levelOff;
+                    auto const pc = fn + 4u * k;
+                    if (decBBl(w, pc) || decBrBlr(w)) return -1;
+                    if (levelOff > 0) {
+                        auto branch = decCbzX(w, pc);
+                        if (!branch) branch = decTbzBit0W(w, pc, true);
+                        if (branch && branch->target > pc && branch->target < fn + sz) return levelOff;
+                        continue;
+                    }
+                    auto const load = decLdrXUimm(w);
+                    if (!load) continue;
+                    if (mcReg < 0) {
+                        if (load->rn == 0 && load->off == out.ciMinecraftOff && load->rt != 31) mcReg = load->rt;
+                    } else if (load->rn == mcReg) {
+                        if (load->off <= 0 || load->off >= 0x400 || load->off % 8 != 0) return -1;
+                        levelOff = load->off;
+                        // A two-load raw getter must place the result directly in x0.
+                        if (tcnt == 2u && load->rt == 0) return levelOff;
+                    } else if (load->rt == mcReg) {
+                        return -1;
+                    }
+                }
+                return -1;
+            };
             std::set<std::pair<int, int32_t>> inlinedCands;
             for (size_t idx = 0; idx < ciSlots.size(); ++idx) {
                 uintptr_t const fn = ciSlots[idx];
@@ -1255,22 +1281,29 @@ void resolveCoreAnchors(ResolveContext& ctx) {
                     if (!br || !br->isBlr || br->rn != dl->rt) continue;
                     int const tgtSlot = dl->off / 8;
                     if (tgtSlot >= 0 && static_cast<size_t>(tgtSlot) < ciSlots.size() && img.isText(ciSlots[tgtSlot])) {
-                        auto const [tins, tcnt] = img.getInsns(ciSlots[tgtSlot], 2u);
-                        if (tcnt == 2u) {
-                            auto const td0 = decLdrXUimm(tins[0]);
-                            auto const td1 = decLdrXUimm(tins[1]);
-                            if (td0 && td0->rn == 0 && td0->off == out.ciMinecraftOff && td1 && td1->rn == td0->rt) {
-                                inlinedCands.emplace(tgtSlot, td1->off);
-                            }
-                        }
+                        auto const off = decodeInlineLevel(ciSlots[tgtSlot]);
+                        if (off > 0) inlinedCands.emplace(tgtSlot, off);
                     }
                 }
             }
             if (inlinedCands.size() == 1u) {
                 auto const [sGl, lvOff] = *inlinedCands.begin();
-                out.ciGetLevelSlot      = sGl;
-                out.ciGetLevelVa        = ciSlots[static_cast<size_t>(sGl)];
+                // hasLevel calls the const overload. Its non-const twin can be on either side.
+                out.ciGetLevelConstSlot = sGl;
+                out.ciGetLevelConstVa   = ciSlots[static_cast<size_t>(sGl)];
                 out.mcLevelOff          = lvOff;
+                auto const [sz, body, count] = img.getFuncInsns(out.ciGetLevelConstVa, 24u);
+                for (int const slot : {sGl - 1, sGl + 1}) {
+                    if (slot < 0 || static_cast<size_t>(slot) >= ciSlots.size()) continue;
+                    auto const fn = ciSlots[static_cast<size_t>(slot)];
+                    if (!img.isText(fn)) continue;
+                    auto const [otherSz, other, otherCount] = img.getFuncInsns(fn, 24u);
+                    if (other && otherSz == sz && otherCount == count && std::equal(body, body + count, other)) {
+                        out.ciGetLevelSlot = slot;
+                        out.ciGetLevelVa   = fn;
+                        break;
+                    }
+                }
             } else {
                 ctx.addErr("CI::getLevel: expected 1 forwarder or inlined getter");
             }

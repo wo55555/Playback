@@ -389,11 +389,15 @@ struct AndroidGameAnchors {
     uintptr_t lrRenderLevelVa  = 0;
     // ParticleSystemEngine::tick, the steady_clock stamp just after a now() stub. Optional.
     uintptr_t particleEngineTickVa = 0;
+    uintptr_t particleEngineRenderVa                = 0;
+    uintptr_t particleSystemEngineRenderVa          = 0;
+    uintptr_t particleEngineRenderCustomParticlesVa = 0;
     // ItemInHandRenderer::tick, the first `bl` after the onTick body loads ItemInHandRenderer*
     // from the main vtable at +0x5C8. Optional.
     uintptr_t itemInHandRendererTickVa = 0;
 
     // Frame interpolation and camera roll
+    // Inline scalar: valid alpha offset, index offset -1 and both accessor VAs zero.
     uintptr_t screenContextSetFrameAlphaVa  = 0;
     uintptr_t screenContextGetFrameAlphaVa  = 0;
     int32_t   screenContextFrameAlphaOff    = -1;
@@ -757,8 +761,7 @@ struct AndroidGameAnchors {
             && renderChunkCoordinatorSetDirtyVa != 0;
     }
     [[nodiscard]] bool hasSubChunkRequestAnchors() const noexcept {
-        return clientLevelSubChunkManagerOff >= 0 && clientLevelQueueSubChunkPacketVa != 0
-            && clientLevelOnSubChunkLoadedVa != 0;
+        return clientLevelSubChunkManagerOff >= 0 && clientLevelOnSubChunkLoadedVa != 0;
     }
     [[nodiscard]] bool hasRegistryAnchors() const noexcept {
         return startGameBlockPropertiesOff >= 0 && digestServerBlockPropertiesVa != 0
@@ -780,7 +783,7 @@ struct AndroidGameAnchors {
     }
     [[nodiscard]] bool hasFrameAlphaAnchors() const noexcept {
         return (screenContextSetFrameAlphaVa != 0 && screenContextGetFrameAlphaVa != 0)
-            || (screenContextFrameAlphaOff >= 0 && screenContextFrameAlphaIdxOff >= 0);
+            || (screenContextFrameAlphaOff >= 0 && screenContextFrameAlphaIdxOff >= -1);
     }
     [[nodiscard]] bool hasCameraRollAnchors() const noexcept {
         return lrpSetupCameraVa != 0 && matrixStackGetTopVa != 0;
@@ -830,6 +833,7 @@ struct AndroidGameAnchors {
     [[nodiscard]] bool        hasFmodNrtHooks() const noexcept;
     [[nodiscard]] bool        hasFullFmodExportHooks() const noexcept;
     [[nodiscard]] bool        hasEntityRenderHooks() const noexcept;
+    [[nodiscard]] bool        hasParticleRenderHooks() const noexcept;
     [[nodiscard]] bool        hasSubChunkDirectHooks() const noexcept;
     [[nodiscard]] bool        hasResourcePackRepoHooks() const noexcept;
     [[nodiscard]] bool        bgfxExportResizeReady() const noexcept;

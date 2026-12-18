@@ -548,6 +548,19 @@ void particleEngineTickDetour(void* engine, float deltaSeconds, bool paused) {
     AndroidGameRuntime::instance().onParticleEngineTick(engine, deltaSeconds, paused);
 }
 
+// AAPCS64 assigns general-purpose and floating-point arguments independently. Keep
+// both banks live through RuntimeEntry's lease acquisition and the visibility check.
+template <size_t Index>
+void particleRenderDetour(
+    void* x0, void* x1, void* x2, void* x3, void* x4, void* x5, void* x6, void* x7,
+    double d0, double d1, double d2, double d3, double d4, double d5, double d6, double d7
+) {
+    auto& hooks = presentationHooks;
+    if (hooks.particleRenderHooked && AndroidGameRuntime::instance().areReplayParticlesHidden()) return;
+    auto orig = reinterpret_cast<decltype(&particleRenderDetour<Index>)>(loadOrigPtr(hooks.particleRenderOriginal[Index]));
+    if (orig) orig(x0, x1, x2, x3, x4, x5, x6, x7, d0, d1, d2, d3, d4, d5, d6, d7);
+}
+
 void* sceneClearPassCreateDetour(
     void*       graph,
     void const* name,
@@ -1100,6 +1113,19 @@ bool AndroidGameRuntime::initialize() {
             mParticleEngineTickHooked,
             "ParticleSystemEngine::tick"
         );
+    if (viewAnchors.hasParticleRenderHooks()) {
+        auto install = [&]<size_t I>(uintptr_t va, std::string_view name) {
+            return installDetour(
+                va, viewAnchors, hookEntry<&particleRenderDetour<I>>(), hooks.particleRenderOriginal[I],
+                mHookOwner->particleRenderHooks[I], hooks.particleRenderInstalled[I], name
+            );
+        };
+        hooks.particleRenderHooked =
+            install.operator()<0>(viewAnchors.particleEngineRenderVa, "ParticleEngine::render")
+            && install.operator()<1>(viewAnchors.particleSystemEngineRenderVa, "ParticleSystemEngine::render")
+            && (!viewAnchors.particleEngineRenderCustomParticlesVa
+                || install.operator()<2>(viewAnchors.particleEngineRenderCustomParticlesVa, "ParticleEngine::renderCustomParticles"));
+    }
     if (viewAnchors.hasFrameAlphaAnchors()) {
         hooks.frame = installDetour(
             viewAnchors.gameRendererRenderCurrentFrameVa,
@@ -1110,8 +1136,7 @@ bool AndroidGameRuntime::initialize() {
             mGameRendererRenderCurrentFrameHooked,
             "GameRenderer::renderCurrentFrame"
         );
-        if (viewAnchors.screenContextFrameAlphaIdxOff >= 0 && viewAnchors.screenContextFrameAlphaOff >= 0
-            && viewAnchors.inGamePlayScreenRenderLevelVa)
+        if (viewAnchors.screenContextFrameAlphaOff >= 0 && viewAnchors.inGamePlayScreenRenderLevelVa)
             installDetour(
                 viewAnchors.inGamePlayScreenRenderLevelVa,
                 viewAnchors,
@@ -1336,6 +1361,8 @@ bool AndroidGameRuntime::shutdown() {
         mHscTickHooked.store(false, std::memory_order_release);
         mLrcCameraPosUpdaterHooked.store(false, std::memory_order_release);
         presentationHooks.setup = presentationHooks.hands = presentationHooks.particle = false;
+        presentationHooks.particleRenderHooked = false;
+        for (auto& installed : presentationHooks.particleRenderInstalled) installed = false;
         presentationHooks.frame = presentationHooks.renderLevel = presentationHooks.alpha = false;
         presentationHooks.reset();
         mGameRendererRenderCurrentFrameHooked = false;
@@ -3768,8 +3795,7 @@ bool cameraRollAvailable() noexcept {
 }
 
 bool particleSuppressionAvailable() noexcept {
-    // Wave U2.2 needs a dedicated particle-render skip hook. Entity rendering cannot suppress particles.
-    return false;
+    return detail::presentationHooks.particleRenderHooked && !AndroidGameRuntime::instance().isStopping();
 }
 } // namespace playback::platform::android::mc
 
@@ -3841,9 +3867,9 @@ mc::AndroidStartupProbeInput measureCapabilities([[maybe_unused]] Context& ctx, 
     input.nativeSpatialAudioReady = input.nativeSpatialAudioBound = spatialAudioAvailable();
     input.blockRaycastBound                                       = rt.hasBlockRaycastHooks();
     input.screenPreviewBound                                      = rt.hasScreenPreviewHooks();
-    input.hasHideParticlesAnchors = false;
-    input.particleRenderHooked    = false;
-    input.hideParticlesBound      = mc::particleSuppressionAvailable();
+    input.hasHideParticlesAnchors = anchors.hasParticleRenderHooks();
+    input.particleRenderHooked    = platform::android::detail::presentationHooks.particleRenderHooked;
+    input.hideParticlesBound      = input.particleRenderHooked;
     input.packetCaptureReady                                      = rt.isPacketCaptureReady();
     input.packetCodecReady                                        = rt.isPacketCodecReady();
     input.packEmbeddingReady                                      = rt.isPackEmbeddingReady();

@@ -282,6 +282,9 @@ namespace {
     X(lrpSetupCameraVa)                                                                                                \
     X(lrRenderLevelVa)                                                                                                 \
     X(particleEngineTickVa)                                                                                            \
+    X(particleEngineRenderVa)                                                                                          \
+    X(particleSystemEngineRenderVa)                                                                                    \
+    X(particleEngineRenderCustomParticlesVa)                                                                           \
     X(itemInHandRendererTickVa)                                                                                        \
     X(optionsSetPlayerViewPerspectiveVa)                                                                               \
     X(optionsGetPlayerViewPerspectiveVa)                                                                               \
@@ -852,6 +855,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"hasFmodNrtHooks\": " << (hasFmodNrtHooks() ? "true" : "false") << ",\n";
     os << "  \"hasFullFmodExportHooks\": " << (hasFullFmodExportHooks() ? "true" : "false") << ",\n";
     os << "  \"hasEntityRenderHooks\": " << (hasEntityRenderHooks() ? "true" : "false") << ",\n";
+    os << "  \"hasParticleRenderHooks\": " << (hasParticleRenderHooks() ? "true" : "false") << ",\n";
     os << "  \"hasSubChunkDirectHooks\": " << (hasSubChunkDirectHooks() ? "true" : "false") << ",\n";
     os << "  \"hasResourcePackRepoHooks\": " << (hasResourcePackRepoHooks() ? "true" : "false") << ",\n";
     os << "  \"bgfxExportResizeReady\": " << (bgfxExportResizeReady() ? "true" : "false") << ",\n";
@@ -1174,6 +1178,10 @@ std::string AndroidGameAnchors::toJson() const {
     os << "    \"mcOuterUpdate\": " << formatRvaHex(mcOuterUpdateVa, loadBias) << ",\n";
     os << "    \"timerAdvanceTime\": " << formatRvaHex(timerAdvanceTimeVa, loadBias) << ",\n";
     os << "    \"particleEngineTick\": " << formatRvaHex(particleEngineTickVa, loadBias) << ",\n";
+    os << "    \"particleEngineRender\": " << formatRvaHex(particleEngineRenderVa, loadBias) << ",\n";
+    os << "    \"particleSystemEngineRender\": " << formatRvaHex(particleSystemEngineRenderVa, loadBias) << ",\n";
+    os << "    \"particleEngineRenderCustomParticles\": "
+       << formatRvaHex(particleEngineRenderCustomParticlesVa, loadBias) << ",\n";
     os << "    \"subChunkStateGet\": " << formatRvaHex(subChunkStateGetVa, loadBias) << ",\n";
     os << "    \"subChunkStateSet\": " << formatRvaHex(subChunkStateSetVa, loadBias) << ",\n";
     os << "    \"clientInstanceOnTick\": " << formatRvaHex(clientInstanceOnTickVa, loadBias) << ",\n";
