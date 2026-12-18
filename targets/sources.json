@@ -353,6 +353,7 @@
       "src/playback/platform/android/runtime/AndroidNativePacketRemap.cpp"
     ],
     "unit": [
+      "tests/platform/android/address_norm_test.cpp",
       "tests/platform/android/android_native_packet_remap_test.cpp",
       "tests/unit/app/playback_lifecycle_test.cpp",
       "tests/unit/audio/av_audio_decoder_test.cpp",

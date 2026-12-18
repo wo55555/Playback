@@ -1,5 +1,6 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
+#include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
 
@@ -376,17 +377,15 @@ struct DetourDepthGuard {
     DetourDepthGuard& operator=(DetourDepthGuard const&) = delete;
 };
 
-[[nodiscard]] inline uintptr_t stripTag(uintptr_t p) noexcept { return p & 0x00FFFFFFFFFFFFFFULL; }
-
-[[nodiscard]] inline bool isSaneAddr(uintptr_t p) noexcept { return stripTag(p) >= 0x10000ULL; }
+[[nodiscard]] inline bool isSaneAddr(uintptr_t p) noexcept { return mc::stripTag(p) >= 0x10000ULL; }
 
 [[nodiscard]] inline bool isSanePtr(void const* p) noexcept { return isSaneAddr(reinterpret_cast<uintptr_t>(p)); }
 
 [[nodiscard]] inline bool isCodePtrInImage(uintptr_t va, AndroidGameAnchors const& anchors) noexcept {
-    uintptr_t const clean = stripTag(va);
+    uintptr_t const clean = mc::stripTag(va);
     if (clean < 0x10000ULL) return false;
     if (anchors.textStart != 0 && anchors.textEnd > anchors.textStart) {
-        return clean >= stripTag(anchors.textStart) && clean < stripTag(anchors.textEnd);
+        return clean >= mc::stripTag(anchors.textStart) && clean < mc::stripTag(anchors.textEnd);
     }
     return true;
 }
@@ -423,9 +422,9 @@ struct McTryGetBlockResult {
 static_assert(sizeof(McTryGetBlockResult) == 16 && std::is_trivially_copyable_v<McTryGetBlockResult>);
 
 [[nodiscard]] bool isValidVtable(uintptr_t va, AndroidGameAnchors const& a) noexcept {
-    uintptr_t const ptr = stripTag(va);
+    uintptr_t const ptr = mc::stripTag(va);
     if (!isSaneAddr(ptr) || ptr % alignof(void*) != 0) return false;
-    return !a.imageSize || (ptr >= stripTag(a.loadBias) && ptr - stripTag(a.loadBias) < a.imageSize);
+    return !a.imageSize || (ptr >= mc::stripTag(a.loadBias) && ptr - mc::stripTag(a.loadBias) < a.imageSize);
 }
 
 [[nodiscard]] bool hasPersistentNbtHooks(AndroidGameAnchors const& a) noexcept {
@@ -437,11 +436,12 @@ using McDestructor = void (*)(void*);
 using McTagOwner   = std::unique_ptr<void, McDestructor>;
 
 [[nodiscard]] McTagOwner readPersistentTag(AndroidGameAnchors const& a, std::string_view bytes) {
-    auto const destroy = reinterpret_cast<McDestructor>(stripTag(a.compoundTagDeletingDtorVa));
+    auto const destroy = reinterpret_cast<McDestructor>(mc::stripTag(a.compoundTagDeletingDtorVa));
     if (bytes.empty()) return {nullptr, destroy};
-    McStringByteInput input{reinterpret_cast<void*>(stripTag(a.vtableStringByteInput)), 0, bytes.data(), bytes.size()};
+    McStringByteInput
+        input{reinterpret_cast<void*>(mc::stripTag(a.vtableStringByteInput)), 0, bytes.data(), bytes.size()};
     using Read     = McCompoundTagSret (*)(McStringByteInput*);
-    auto const tag = reinterpret_cast<Read>(stripTag(a.nbtIoReadVa))(&input);
+    auto const tag = reinterpret_cast<Read>(mc::stripTag(a.nbtIoReadVa))(&input);
     return {tag.ptr, destroy};
 }
 
@@ -482,13 +482,13 @@ resolveInstanceVtableFn(void const* obj, int slot, uintptr_t fallbackVa, Android
         auto const vt = readField<uintptr_t>(obj, 0);
         if (isSaneAddr(vt)) {
             auto const fn = readField<uintptr_t>(
-                reinterpret_cast<void const*>(stripTag(vt)),
+                reinterpret_cast<void const*>(mc::stripTag(vt)),
                 static_cast<size_t>(slot) * sizeof(uintptr_t)
             );
-            if (isCodePtrInImage(fn, a)) return stripTag(fn);
+            if (isCodePtrInImage(fn, a)) return mc::stripTag(fn);
         }
     }
-    return isCodePtrInImage(fallbackVa, a) ? stripTag(fallbackVa) : 0;
+    return isCodePtrInImage(fallbackVa, a) ? mc::stripTag(fallbackVa) : 0;
 }
 
 [[nodiscard]] void* resolveMinecraftNewFn() noexcept {
@@ -529,8 +529,8 @@ resolveInstanceVtableFn(void const* obj, int slot, uintptr_t fallbackVa, Android
     }
 
     constexpr size_t kMaxInspectInsns = 64u;
-    uintptr_t const  fnStart          = stripTag(anchors.ciIsInGameVa);
-    uintptr_t const  textEnd          = stripTag(anchors.textEnd);
+    uintptr_t const  fnStart          = mc::stripTag(anchors.ciIsInGameVa);
+    uintptr_t const  textEnd          = mc::stripTag(anchors.textEnd);
     if (fnStart + kMaxInspectInsns * 4u > textEnd) {
         return 0;
     }
@@ -549,7 +549,7 @@ resolveInstanceVtableFn(void const* obj, int slot, uintptr_t fallbackVa, Android
                     int32_t const voff = static_cast<int32_t>(((insns[j] >> 10) & 0xFFFu) * 8u);
                     int const     slot = voff / 8;
                     if (voff > 0 && slot >= 0 && slot < anchors.ciSlotCount) {
-                        uintptr_t const vt = stripTag(anchors.vtableClientInstance);
+                        uintptr_t const vt = mc::stripTag(anchors.vtableClientInstance);
                         uintptr_t const fn = readField<uintptr_t>(reinterpret_cast<void const*>(vt), voff);
                         if (isCodePtrInImage(fn, anchors)) {
                             return fn;
@@ -574,8 +574,8 @@ resolveInstanceVtableFn(void const* obj, int slot, uintptr_t fallbackVa, Android
     }
 
     constexpr size_t kMaxGetterInsns = 16u;
-    uintptr_t const  fnStart         = stripTag(getSsVa);
-    uintptr_t const  textEnd         = stripTag(anchors.textEnd);
+    uintptr_t const  fnStart         = mc::stripTag(getSsVa);
+    uintptr_t const  textEnd         = mc::stripTag(anchors.textEnd);
     if (fnStart + kMaxGetterInsns * 4u > textEnd) {
         return -1;
     }
@@ -692,19 +692,19 @@ void releaseMcSharedPtr(AndroidGameRuntime::RawSharedPtr& sp) noexcept {
         if (!isSaneAddr(vt)) {
             return;
         }
-        auto const*     vtable           = reinterpret_cast<uintptr_t const*>(stripTag(vt));
+        auto const*     vtable           = reinterpret_cast<uintptr_t const*>(mc::stripTag(vt));
         uintptr_t const onZeroShared     = vtable[2];
         uintptr_t const onZeroSharedWeak = vtable[3];
         using ControlBlockVoidFn         = void (*)(void*);
 
         if (isSaneAddr(onZeroShared)) {
-            reinterpret_cast<ControlBlockVoidFn>(stripTag(onZeroShared))(cntrl);
+            reinterpret_cast<ControlBlockVoidFn>(mc::stripTag(onZeroShared))(cntrl);
         }
         auto* weakOwners = reinterpret_cast<int64_t*>(static_cast<uint8_t*>(cntrl) + 16);
         if (__atomic_load_n(weakOwners, __ATOMIC_ACQUIRE) == int64_t{0}
             || __atomic_sub_fetch(weakOwners, int64_t{1}, __ATOMIC_ACQ_REL) == int64_t{-1}) {
             if (isSaneAddr(onZeroSharedWeak)) {
-                reinterpret_cast<ControlBlockVoidFn>(stripTag(onZeroSharedWeak))(cntrl);
+                reinterpret_cast<ControlBlockVoidFn>(mc::stripTag(onZeroSharedWeak))(cntrl);
             }
         }
     }
@@ -729,11 +729,11 @@ struct ScopedMcSharedPtr {
         return -1;
     }
     uintptr_t const getIdFnVa =
-        readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(pktVt)), a.packetGetIdSlot * 8);
+        readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(pktVt)), a.packetGetIdSlot * 8);
     if (!isCodePtrInImage(getIdFnVa, a)) {
         return -1;
     }
-    return reinterpret_cast<PacketGetIdFn>(stripTag(getIdFnVa))(pkt);
+    return reinterpret_cast<PacketGetIdFn>(mc::stripTag(getIdFnVa))(pkt);
 }
 
 [[nodiscard]] std::optional<uint32_t>
@@ -746,11 +746,11 @@ getPacketSerializationMode(void const* pkt, AndroidGameAnchors const& a) noexcep
         return std::nullopt;
     }
     uintptr_t const getModeFnVa =
-        readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(pktVt)), a.packetGetSerializationModeSlot * 8);
+        readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(pktVt)), a.packetGetSerializationModeSlot * 8);
     if (!isCodePtrInImage(getModeFnVa, a)) {
         return std::nullopt;
     }
-    return reinterpret_cast<PacketGetSerializationModeFn>(stripTag(getModeFnVa))(pkt);
+    return reinterpret_cast<PacketGetSerializationModeFn>(mc::stripTag(getModeFnVa))(pkt);
 }
 
 [[nodiscard]] std::string
@@ -766,19 +766,19 @@ serializePacket(void const* pkt, AndroidGameAnchors const& a, void* deleteFnPtr,
         return {};
     }
     uintptr_t const writeFnVa =
-        readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(pktVt)), a.packetWriteSlot * 8);
+        readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(pktVt)), a.packetWriteSlot * 8);
     if (!isCodePtrInImage(writeFnVa, a)) {
         return {};
     }
 
     McBinaryStream bs{};
-    bs.vptr           = stripTag(a.vtableBinaryStream);
+    bs.vptr           = mc::stripTag(a.vtableBinaryStream);
     bs.mView          = {};
     bs.mReadPointer   = 0;
     bs.mHasOverflowed = false;
     bs.mBuffer        = &bs.mOwnedBuffer;
 
-    reinterpret_cast<PacketWriteFn>(stripTag(writeFnVa))(pkt, &bs);
+    reinterpret_cast<PacketWriteFn>(mc::stripTag(writeFnVa))(pkt, &bs);
     return extractAndFreeMcPacketBuffer(bs.mOwnedBuffer, deleteFnPtr, outOversized);
 }
 
@@ -805,7 +805,7 @@ void warnOversizedPacket(uint16_t packetId) {
         mg = readField<void*>(ci, a.ciMinecraftGameOff);
     }
     if (!isSanePtr(mg) && isCodePtrInImage(a.ciGetMinecraftGameVa, a)) {
-        mg = reinterpret_cast<CiPtrFn>(stripTag(a.ciGetMinecraftGameVa))(ci);
+        mg = reinterpret_cast<CiPtrFn>(mc::stripTag(a.ciGetMinecraftGameVa))(ci);
     }
     return isSanePtr(mg) ? mg : nullptr;
 }
@@ -819,7 +819,7 @@ void warnOversizedPacket(uint16_t packetId) {
         lr = readField<void*>(ci, a.ciLevelRendererOff);
     }
     if (!isSanePtr(lr) && isCodePtrInImage(a.ciGetLevelRendererVa, a)) {
-        lr = reinterpret_cast<CiPtrFn>(stripTag(a.ciGetLevelRendererVa))(ci);
+        lr = reinterpret_cast<CiPtrFn>(mc::stripTag(a.ciGetLevelRendererVa))(ci);
     }
     return isSanePtr(lr) ? lr : nullptr;
 }
@@ -841,7 +841,7 @@ struct FmodDriveScopeGuard {
     }
     void* llc = nullptr;
     if (isCodePtrInImage(a.mgGetLevelListCacheVa, a)) {
-        llc = reinterpret_cast<MgPtrFn>(stripTag(a.mgGetLevelListCacheVa))(mg);
+        llc = reinterpret_cast<MgPtrFn>(mc::stripTag(a.mgGetLevelListCacheVa))(mg);
     }
     if (!isSanePtr(llc) && a.mgLevelListCacheOff >= 0) {
         llc = readField<void*>(mg, a.mgLevelListCacheOff);
@@ -851,16 +851,16 @@ struct FmodDriveScopeGuard {
 
 [[nodiscard]] bool hasLocalServerInstance(void* mg, AndroidGameAnchors const& a) noexcept {
     return isCodePtrInImage(a.mgGetServerInstanceVa, a)
-        && isSanePtr(reinterpret_cast<MgPtrFn>(stripTag(a.mgGetServerInstanceVa))(mg));
+        && isSanePtr(reinterpret_cast<MgPtrFn>(mc::stripTag(a.mgGetServerInstanceVa))(mg));
 }
 
 [[nodiscard]] bool reportsInServer(void* mg, AndroidGameAnchors const& a) noexcept {
-    if (isCodePtrInImage(a.mgIsInServerVa, a) && reinterpret_cast<MgBoolFn>(stripTag(a.mgIsInServerVa))(mg)) {
+    if (isCodePtrInImage(a.mgIsInServerVa, a) && reinterpret_cast<MgBoolFn>(mc::stripTag(a.mgIsInServerVa))(mg)) {
         return true;
     }
     if (a.mgGameServerStartupOff < 0 || !isCodePtrInImage(a.igssIsInServerVa, a)) return false;
     void* igss = reinterpret_cast<uint8_t*>(mg) + a.mgGameServerStartupOff;
-    return reinterpret_cast<MgBoolFn>(stripTag(a.igssIsInServerVa))(igss);
+    return reinterpret_cast<MgBoolFn>(mc::stripTag(a.igssIsInServerVa))(igss);
 }
 
 [[nodiscard]] bool isRemoteServerActive(void* mg, AndroidGameAnchors const& a) noexcept {
@@ -874,7 +874,7 @@ struct FmodDriveScopeGuard {
     // Launch and deletion must also wait for integrated server startup/teardown.
     if (a.mgGameServerStartupOff < 0 || !isCodePtrInImage(a.igssCanStartLocalServerVa, a)) return false;
     void* igss = reinterpret_cast<uint8_t*>(mg) + a.mgGameServerStartupOff;
-    return !reinterpret_cast<MgBoolFn>(stripTag(a.igssCanStartLocalServerVa))(igss);
+    return !reinterpret_cast<MgBoolFn>(mc::stripTag(a.igssCanStartLocalServerVa))(igss);
 }
 
 template <typename T>
@@ -1017,17 +1017,17 @@ template <typename T>
     if (!isSanePtr(subChunk) || !isSanePtr(block) || !isCodePtrInImage(fnVa, a)) {
         return false;
     }
-    reinterpret_cast<SubChunkBlockResetFn>(stripTag(fnVa))(subChunk, block, resetBlockLight, resetSkyLight);
+    reinterpret_cast<SubChunkBlockResetFn>(mc::stripTag(fnVa))(subChunk, block, resetBlockLight, resetSkyLight);
     return true;
 }
 
 [[nodiscard]] uintptr_t
 resolveRprVtableFn(void* rpr, int slot, uintptr_t expectedVa, AndroidGameAnchors const& a) noexcept {
     if (!isSanePtr(rpr) || slot < 0 || !isSaneAddr(a.vtableResourcePackRepository)) return 0;
-    uintptr_t const vt = stripTag(readField<uintptr_t>(rpr, 0));
-    if (vt != stripTag(a.vtableResourcePackRepository)) return 0;
+    uintptr_t const vt = mc::stripTag(readField<uintptr_t>(rpr, 0));
+    if (vt != mc::stripTag(a.vtableResourcePackRepository)) return 0;
     uintptr_t const fn = readField<uintptr_t>(reinterpret_cast<void const*>(vt), slot * 8);
-    return isCodePtrInImage(fn, a) && stripTag(fn) == stripTag(expectedVa) ? stripTag(fn) : 0;
+    return isCodePtrInImage(fn, a) && mc::stripTag(fn) == mc::stripTag(expectedVa) ? mc::stripTag(fn) : 0;
 }
 
 // ARM64 PackIdVersion: mce::UUID, SemVersion with two non-owning StaticOptimizedStrings, PackType.
@@ -1496,7 +1496,7 @@ bool installDetour(
         return false;
     }
     if (hookSlot.install(
-            reinterpret_cast<pl::memory::FuncPtr>(stripTag(targetVa)),
+            reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(targetVa)),
             detourFn,
             &origSlot,
             pl::memory::HookPriority::Normal
@@ -1567,7 +1567,7 @@ struct AndroidGameRuntime::ProxyRegistry {
     }
 
     static RawResult proxyPacketReadWithCtx(void* pkt, void* robs, void const* ctx) {
-        auto const* proxy = fromSlots(stripTag(readField<uintptr_t>(pkt, 0)));
+        auto const* proxy = fromSlots(mc::stripTag(readField<uintptr_t>(pkt, 0)));
         if (proxy) writeField(pkt, 0, proxy->origVtable);
 
         auto&            runtime = AndroidGameRuntime::instance();
@@ -1654,7 +1654,7 @@ bool AndroidGameRuntime::initialize() {
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
     if (isCodePtrInImage(mDetourAnchors.ciUpdateVa, mDetourAnchors)) {
         if (mHookOwner->updateHook.install(
-                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.ciUpdateVa)),
+                reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(mDetourAnchors.ciUpdateVa)),
                 hookEntry<&clientInstanceUpdateDetour>(),
                 &mOrigUpdate,
                 pl::memory::HookPriority::High
@@ -1669,7 +1669,7 @@ bool AndroidGameRuntime::initialize() {
 
     if (isCodePtrInImage(mDetourAnchors.levelTickVa, mDetourAnchors)) {
         if (mHookOwner->levelTickHook.install(
-                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.levelTickVa)),
+                reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(mDetourAnchors.levelTickVa)),
                 hookEntry<&levelTickDetour>(),
                 &mOrigLevelTick,
                 pl::memory::HookPriority::Normal
@@ -1684,7 +1684,7 @@ bool AndroidGameRuntime::initialize() {
 
     if (isCodePtrInImage(mDetourAnchors.loopbackSendVa, mDetourAnchors)) {
         if (mHookOwner->packetHook.install(
-                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.loopbackSendVa)),
+                reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(mDetourAnchors.loopbackSendVa)),
                 hookEntry<&loopbackSendDetour>(),
                 &mOrigLoopbackSend,
                 // Match ClientInstance::update so replay packet isolation runs before Normal-priority observers and
@@ -1701,7 +1701,7 @@ bool AndroidGameRuntime::initialize() {
 
     if (isCodePtrInImage(mDetourAnchors.mscTickVa, mDetourAnchors) && mDetourAnchors.mscScreenModelOff >= 0) {
         if (mHookOwner->mscTickHook.install(
-                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.mscTickVa)),
+                reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(mDetourAnchors.mscTickVa)),
                 hookEntry<&minecraftScreenControllerTickDetour>(),
                 &mOrigMscTick,
                 pl::memory::HookPriority::Normal
@@ -1715,10 +1715,10 @@ bool AndroidGameRuntime::initialize() {
     }
 
     if (isCodePtrInImage(mDetourAnchors.smscTickVa, mDetourAnchors)
-        && stripTag(mDetourAnchors.smscTickVa) != stripTag(mDetourAnchors.mscTickVa)
+        && mc::stripTag(mDetourAnchors.smscTickVa) != mc::stripTag(mDetourAnchors.mscTickVa)
         && mDetourAnchors.mscScreenModelOff >= 0) {
         if (mHookOwner->smscTickHook.install(
-                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.smscTickVa)),
+                reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(mDetourAnchors.smscTickVa)),
                 hookEntry<&startMenuScreenControllerTickDetour>(),
                 &mOrigSmscTick,
                 pl::memory::HookPriority::Normal
@@ -1733,7 +1733,7 @@ bool AndroidGameRuntime::initialize() {
 
     if (isCodePtrInImage(mDetourAnchors.serverLevelSubTickVa, mDetourAnchors)) {
         if (mHookOwner->serverSubTickHook.install(
-                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.serverLevelSubTickVa)),
+                reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(mDetourAnchors.serverLevelSubTickVa)),
                 hookEntry<&serverLevelSubTickDetour>(),
                 &mOrigServerLevelSubTick,
                 pl::memory::HookPriority::Normal
@@ -1749,7 +1749,7 @@ bool AndroidGameRuntime::initialize() {
     if (isCodePtrInImage(mDetourAnchors.mcPacketsCreatePacketVa, mDetourAnchors) && mDetourAnchors.packetHandlerOff >= 0
         && mDetourAnchors.dispatcherHandleSlot == 2) {
         if (mHookOwner->createPacketHook.install(
-                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.mcPacketsCreatePacketVa)),
+                reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(mDetourAnchors.mcPacketsCreatePacketVa)),
                 hookEntry<&createPacketDetour>(),
                 &mOrigCreatePacket,
                 // Match the desktop createPacket hook so replay wrapping runs before other packet observers.
@@ -1767,7 +1767,7 @@ bool AndroidGameRuntime::initialize() {
 
     if (isCodePtrInImage(mDetourAnchors.optionsGetHideHudVa, mDetourAnchors)) {
         if (mHookOwner->optionsGetHideHudHook.install(
-                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.optionsGetHideHudVa)),
+                reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(mDetourAnchors.optionsGetHideHudVa)),
                 hookEntry<&optionsGetHideHudDetour>(),
                 &mOrigOptionsGetHideHud,
                 pl::memory::HookPriority::Normal
@@ -1782,7 +1782,7 @@ bool AndroidGameRuntime::initialize() {
 
     if (isCodePtrInImage(mDetourAnchors.scHandleEventVa, mDetourAnchors)) {
         if (mHookOwner->scHandleEventHook.install(
-                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.scHandleEventVa)),
+                reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(mDetourAnchors.scHandleEventVa)),
                 hookEntry<&screenControllerHandleEventDetour>(),
                 &mOrigScHandleEvent,
                 pl::memory::HookPriority::Normal
@@ -1799,7 +1799,7 @@ bool AndroidGameRuntime::initialize() {
 
     if (isCodePtrInImage(mDetourAnchors.scBind4Va, mDetourAnchors)) {
         if (mHookOwner->scBind4Hook.install(
-                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.scBind4Va)),
+                reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(mDetourAnchors.scBind4Va)),
                 hookEntry<&screenControllerBind4Detour>(),
                 &mOrigScBind4,
                 pl::memory::HookPriority::Normal
@@ -1814,7 +1814,7 @@ bool AndroidGameRuntime::initialize() {
 
     if (isCodePtrInImage(mDetourAnchors.hscTickVa, mDetourAnchors)) {
         if (mHookOwner->hscTickHook.install(
-                reinterpret_cast<pl::memory::FuncPtr>(stripTag(mDetourAnchors.hscTickVa)),
+                reinterpret_cast<pl::memory::FuncPtr>(mc::stripTag(mDetourAnchors.hscTickVa)),
                 hookEntry<&hudScreenControllerTickDetour>(),
                 &mOrigHscTick,
                 pl::memory::HookPriority::Normal
@@ -2401,7 +2401,7 @@ AndroidGameRuntime::RawSharedPtr AndroidGameRuntime::createNativePacket(uint16_t
     auto        create = reinterpret_cast<CreatePacketFn>(loadOrigPtr(mOrigCreatePacket));
     if (!create) {
         if (!isCodePtrInImage(a.mcPacketsCreatePacketVa, a)) return {};
-        create = reinterpret_cast<CreatePacketFn>(stripTag(a.mcPacketsCreatePacketVa));
+        create = reinterpret_cast<CreatePacketFn>(mc::stripTag(a.mcPacketsCreatePacketVa));
     }
     auto sp = create(static_cast<int>(packetId));
     if (getPacketId(sp.ptr, a) != static_cast<int>(packetId)) {
@@ -2430,14 +2430,14 @@ bool isLiveItemRegistry(void* ptr, void* ctrl) noexcept {
 }
 
 void releaseRegistryWeak(void* ctrl, uintptr_t releaseVa) noexcept {
-    if (isSanePtr(ctrl)) reinterpret_cast<void (*)(void*)>(stripTag(releaseVa))(ctrl);
+    if (isSanePtr(ctrl)) reinterpret_cast<void (*)(void*)>(mc::stripTag(releaseVa))(ctrl);
 }
 } // namespace
 
 void AndroidGameRuntime::captureItemRegistryOnGameThread() noexcept {
     auto const& a = mDetourAnchors;
     if (!a.hasItemRegistryScopeAnchors()) return;
-    auto const weak       = reinterpret_cast<McWeakPtrSret (*)()>(stripTag(a.itemRegistryGetVa))();
+    auto const weak       = reinterpret_cast<McWeakPtrSret (*)()>(mc::stripTag(a.itemRegistryGetVa))();
     void*      release    = weak.ctrl;
     bool       logCapture = false;
     if (isLiveItemRegistry(weak.ptr, weak.ctrl)) {
@@ -2473,8 +2473,8 @@ public:
         if (!isLiveItemRegistry(weak.ptr, weak.ctrl)) return;
         auto const& a = runtime.mDetourAnchors;
         using Ctor    = void (*)(void*, RawWeakPtr const*);
-        reinterpret_cast<Ctor>(stripTag(a.scopedItemRegistryCtorVa))(mScopeBuf, &weak);
-        mDtor = reinterpret_cast<void (*)(void*)>(stripTag(a.scopedItemRegistryDtorVa));
+        reinterpret_cast<Ctor>(mc::stripTag(a.scopedItemRegistryCtorVa))(mScopeBuf, &weak);
+        mDtor = reinterpret_cast<void (*)(void*)>(mc::stripTag(a.scopedItemRegistryDtorVa));
     }
     ScopedCapturedItemRegistry(ScopedCapturedItemRegistry const&)            = delete;
     ScopedCapturedItemRegistry& operator=(ScopedCapturedItemRegistry const&) = delete;
@@ -2494,7 +2494,7 @@ bool AndroidGameRuntime::readNativePacket(void* pkt, std::string_view payload) c
     auto const readFnVa = resolveInstanceVtableFn(pkt, a.packetReadSlot, 0, a);
     if (!readFnVa) return false;
     McReadOnlyBinaryStream robs{};
-    robs.vptr           = stripTag(a.vtableReadOnlyBinaryStream);
+    robs.vptr           = mc::stripTag(a.vtableReadOnlyBinaryStream);
     robs.mView          = payload.empty() ? std::string_view("", 0) : payload;
     RawResult const res = reinterpret_cast<PacketReadFn>(readFnVa)(pkt, &robs);
     return ((res.bytes[0x40] & 1u) != 0u) && !robs.mHasOverflowed && robs.mReadPointer == payload.size();
@@ -2563,7 +2563,7 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
         return false;
     }
     uintptr_t const readFnVa =
-        readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(pktVt)), a.packetReadSlot * 8);
+        readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(pktVt)), a.packetReadSlot * 8);
     if (!isCodePtrInImage(readFnVa, a)) {
         return false;
     }
@@ -2573,18 +2573,18 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
         return false;
     }
     uintptr_t const handleFnVa =
-        readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(handlerVt)), a.dispatcherHandleSlot * 8);
+        readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(handlerVt)), a.dispatcherHandleSlot * 8);
     if (!isCodePtrInImage(handleFnVa, a)) {
         return false;
     }
 
     McReadOnlyBinaryStream robs{};
-    robs.vptr           = stripTag(a.vtableReadOnlyBinaryStream);
+    robs.vptr           = mc::stripTag(a.vtableReadOnlyBinaryStream);
     robs.mView          = payload.empty() ? std::string_view("", 0) : payload;
     robs.mReadPointer   = 0;
     robs.mHasOverflowed = false;
 
-    RawResult const res = reinterpret_cast<PacketReadFn>(stripTag(readFnVa))(pkt, &robs);
+    RawResult const res      = reinterpret_cast<PacketReadFn>(mc::stripTag(readFnVa))(pkt, &robs);
     bool const readOk   = ((res.bytes[0x40] & 1u) != 0u) && !robs.mHasOverflowed && robs.mReadPointer == payload.size();
     if (packetId == core::protocol::PacketIds::FullChunkData
         && !mLoggedFirstInjectFullChunk.exchange(true, std::memory_order_acq_rel)) {
@@ -2624,7 +2624,7 @@ bool AndroidGameRuntime::injectPacketOnGameThread(uint16_t packetId, std::string
     }
 
     ScopedAtomicPtr injectingGuard(mInjectingPacket, pkt);
-    reinterpret_cast<DispatcherHandleFn>(stripTag(handleFnVa))(
+    reinterpret_cast<DispatcherHandleFn>(mc::stripTag(handleFnVa))(
         origHandler,
         netIdBuf.data(),
         clientNetHandler,
@@ -2773,7 +2773,7 @@ void AndroidGameRuntime::launchReplayWorldAsync(
 
         bool inGameNow = mInWorld.load(std::memory_order_acquire);
         if (isCodePtrInImage(a.ciIsInGameVa, a)) {
-            inGameNow = reinterpret_cast<CiBoolFn>(stripTag(a.ciIsInGameVa))(ci);
+            inGameNow = reinterpret_cast<CiBoolFn>(mc::stripTag(a.ciIsInGameVa))(ci);
         }
         void* mg          = getMinecraftGamePtr(ci, a);
         bool  inServerNow = mInServer.load(std::memory_order_acquire);
@@ -2819,9 +2819,9 @@ void AndroidGameRuntime::launchReplayWorldAsync(
 
         alignas(16) uint8_t settingsBuf[0x800]{};
         using CtorDtorFn = void (*)(void*);
-        reinterpret_cast<CtorDtorFn>(stripTag(a.levelSettingsDefaultCtorVa))(settingsBuf);
+        reinterpret_cast<CtorDtorFn>(mc::stripTag(a.levelSettingsDefaultCtorVa))(settingsBuf);
         if (!configureReplaySettings(settingsBuf, a, spec)) {
-            reinterpret_cast<CtorDtorFn>(stripTag(a.levelSettingsDtorVa))(settingsBuf);
+            reinterpret_cast<CtorDtorFn>(mc::stripTag(a.levelSettingsDtorVa))(settingsBuf);
             finish(false, "Invalid LevelSettings layout or GameRules vector");
             return;
         }
@@ -2829,11 +2829,11 @@ void AndroidGameRuntime::launchReplayWorldAsync(
         using MsmStartLocalServerFn =
             void (*)(void* msm, std::string const* levelId, McLibcxxString* levelNameInOut, void const* levelSettings);
         if (mLaunchGeneration.load(std::memory_order_acquire) != gen) {
-            reinterpret_cast<CtorDtorFn>(stripTag(a.levelSettingsDtorVa))(settingsBuf);
+            reinterpret_cast<CtorDtorFn>(mc::stripTag(a.levelSettingsDtorVa))(settingsBuf);
             finish(false, "launch cancelled");
             return;
         }
-        reinterpret_cast<MsmStartLocalServerFn>(stripTag(a.msmStartLocalServerAsyncVa))(
+        reinterpret_cast<MsmStartLocalServerFn>(mc::stripTag(a.msmStartLocalServerAsyncVa))(
             msm,
             &levelId,
             &levelNameStr,
@@ -2851,7 +2851,7 @@ void AndroidGameRuntime::launchReplayWorldAsync(
         levelNameStr.words[1] = 0;
         levelNameStr.words[2] = 0;
 
-        reinterpret_cast<CtorDtorFn>(stripTag(a.levelSettingsDtorVa))(settingsBuf);
+        reinterpret_cast<CtorDtorFn>(mc::stripTag(a.levelSettingsDtorVa))(settingsBuf);
 
         if (auto* host = ports::tryPlatformHost()) {
             host->log(
@@ -2879,7 +2879,7 @@ void AndroidGameRuntime::requestLeaveGameAsync() {
         if (!isSanePtr(ci)) return;
         AndroidGameAnchors const& a = mDetourAnchors;
         if (!isCodePtrInImage(a.ciRequestLeaveGameAsyncVa, a)) return;
-        reinterpret_cast<CiVoidFn>(stripTag(a.ciRequestLeaveGameAsyncVa))(ci);
+        reinterpret_cast<CiVoidFn>(mc::stripTag(a.ciRequestLeaveGameAsyncVa))(ci);
     };
     if (isOnGameThread()) leave(mClientInstance.load(std::memory_order_acquire));
     else enqueueGameTask(std::move(leave), false, true);
@@ -2939,11 +2939,13 @@ void AndroidGameRuntime::deleteWorldAsync(
             if (isSanePtr(llc) && a.llcDeleteLevelSlot >= 0) {
                 uintptr_t const llcVt = readField<uintptr_t>(llc, 0);
                 if (isSaneAddr(llcVt)) {
-                    uintptr_t const delFn =
-                        readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(llcVt)), a.llcDeleteLevelSlot * 8);
+                    uintptr_t const delFn = readField<uintptr_t>(
+                        reinterpret_cast<void const*>(mc::stripTag(llcVt)),
+                        a.llcDeleteLevelSlot * 8
+                    );
                     if (isCodePtrInImage(delFn, a)) {
                         using LlcDeleteFn = void (*)(void*, std::string const*);
-                        reinterpret_cast<LlcDeleteFn>(stripTag(delFn))(llc, &levelId);
+                        reinterpret_cast<LlcDeleteFn>(mc::stripTag(delFn))(llc, &levelId);
                         nativeDeleteCalled = true;
                     }
                 }
@@ -3026,11 +3028,11 @@ bool AndroidGameRuntime::popTopScreenIfExpected(std::string_view expected) {
     auto const& a       = mDetourAnchors;
     auto const  resolve = [&](int slot, uintptr_t fallback) {
         if (slot >= 0 && slot < a.sceneStackSlotCount) {
-            auto const* vt = reinterpret_cast<void const*>(stripTag(a.vtableSceneStack));
+            auto const* vt = reinterpret_cast<void const*>(mc::stripTag(a.vtableSceneStack));
             auto const  fn = readField<uintptr_t>(vt, slot * 8);
-            if (isCodePtrInImage(fn, a)) return stripTag(fn);
+            if (isCodePtrInImage(fn, a)) return mc::stripTag(fn);
         }
-        return isCodePtrInImage(fallback, a) ? stripTag(fallback) : uintptr_t{};
+        return isCodePtrInImage(fallback, a) ? mc::stripTag(fallback) : uintptr_t{};
     };
     auto const count = resolve(a.sceneStackGetScheduledPopCountSlot, a.sceneStackGetScheduledPopCountVa);
     auto const pop   = resolve(a.sceneStackSchedulePopSlot, a.sceneStackSchedulePopVa);
@@ -3059,9 +3061,10 @@ bool AndroidGameRuntime::hasEntity(int64_t uniqueId) const {
     void* const ci = mClientInstance.load();
     if (!isSanePtr(ci) || !isCodePtrInImage(a.ciGetLevelVa, a) || !isCodePtrInImage(a.levelFetchEntityVa, a))
         return false;
-    void* const level = reinterpret_cast<CiPtrFn>(stripTag(a.ciGetLevelVa))(ci);
+    void* const level = reinterpret_cast<CiPtrFn>(mc::stripTag(a.ciGetLevelVa))(ci);
     using FetchEntity = void* (*)(void*, int64_t, bool);
-    return isSanePtr(level) && reinterpret_cast<FetchEntity>(stripTag(a.levelFetchEntityVa))(level, uniqueId, false);
+    return isSanePtr(level)
+        && reinterpret_cast<FetchEntity>(mc::stripTag(a.levelFetchEntityVa))(level, uniqueId, false);
 }
 
 void* AndroidGameRuntime::localBlockSourceOnGameThread() const {
@@ -3070,22 +3073,22 @@ void* AndroidGameRuntime::localBlockSourceOnGameThread() const {
     if (!isOnGameThread() || mStopping.load() || !isInWorld() || isDimensionTransitionScreenVisible() || !isSanePtr(ci)
         || !isCodePtrInImage(a.ciGetLocalPlayerVa, a))
         return nullptr;
-    void* const player = reinterpret_cast<CiGetLocalPlayerFn>(stripTag(a.ciGetLocalPlayerVa))(ci);
+    void* const player = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(a.ciGetLocalPlayerVa))(ci);
     if (!isSanePtr(player)) return nullptr;
     if (isCodePtrInImage(a.actorGetDimensionBlockSourceVa, a)) {
-        void* const source = reinterpret_cast<CiPtrFn>(stripTag(a.actorGetDimensionBlockSourceVa))(player);
+        void* const source = reinterpret_cast<CiPtrFn>(mc::stripTag(a.actorGetDimensionBlockSourceVa))(player);
         if (isSanePtr(source)) return source;
     }
     int32_t const id = readLocalDimensionId();
     if (id < 0 || !isCodePtrInImage(a.ciGetLevelVa, a) || !isCodePtrInImage(a.clientLevelGetDimensionVa, a)
         || !isCodePtrInImage(a.dimGetBlockSourceVa, a))
         return nullptr;
-    void* const level = reinterpret_cast<CiPtrFn>(stripTag(a.ciGetLevelVa))(ci);
+    void* const level = reinterpret_cast<CiPtrFn>(mc::stripTag(a.ciGetLevelVa))(ci);
     if (!isSanePtr(level)) return nullptr;
     using DimensionLookup = RawSharedPtr (*)(void*, int32_t);
-    auto const ref        = reinterpret_cast<DimensionLookup>(stripTag(a.clientLevelGetDimensionVa))(level, id);
+    auto const ref        = reinterpret_cast<DimensionLookup>(mc::stripTag(a.clientLevelGetDimensionVa))(level, id);
     if (!isSanePtr(ref.ptr)) return nullptr;
-    return reinterpret_cast<CiPtrFn>(stripTag(a.dimGetBlockSourceVa))(ref.ptr);
+    return reinterpret_cast<CiPtrFn>(mc::stripTag(a.dimGetBlockSourceVa))(ref.ptr);
 }
 
 bool AndroidGameRuntime::hasBlockEntity(int32_t x, int32_t y, int32_t z) const {
@@ -3097,7 +3100,7 @@ bool AndroidGameRuntime::hasBlockEntity(int32_t x, int32_t y, int32_t z) const {
         int32_t x, y, z;
     } const pos{x, y, z};
     using GetBlockEntity = void* (*)(void*, BlockPos const*);
-    return isSanePtr(source) && reinterpret_cast<GetBlockEntity>(stripTag(fn))(source, &pos);
+    return isSanePtr(source) && reinterpret_cast<GetBlockEntity>(mc::stripTag(fn))(source, &pos);
 }
 
 bool AndroidGameRuntime::hasPersistentBlockHooks() const noexcept {
@@ -3135,7 +3138,7 @@ AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::Persis
     using SetBlock          = bool (*)(void*, BlockPos const*, void const*, int, void*, void const*);
     using SetExtraBlock     = bool (*)(void*, BlockPos const*, void const*, int);
     auto const& a           = mDetourAnchors;
-    auto const  tryGetBlock = reinterpret_cast<TryGetBlock>(stripTag(a.tryGetBlockFromNbtVa));
+    auto const  tryGetBlock = reinterpret_cast<TryGetBlock>(mc::stripTag(a.tryGetBlockFromNbtVa));
     auto const  setBlock    = reinterpret_cast<SetBlock>(
         resolveInstanceVtableFn(source, a.blockSourceSetBlockSlot, a.blockSourceSetBlockVa, a)
     );
@@ -3181,7 +3184,7 @@ bool AndroidGameRuntime::applyPersistentItemUpdateOnGameThread(core::format::Per
     auto const& a  = mDetourAnchors;
     void* const ci = mClientInstance.load();
     if (!isSanePtr(ci)) return false;
-    void* const level = reinterpret_cast<CiPtrFn>(stripTag(a.ciGetLevelVa))(ci);
+    void* const level = reinterpret_cast<CiPtrFn>(mc::stripTag(a.ciGetLevelVa))(ci);
     if (!isSanePtr(level)) return false;
 
     using core::protocol::kRecordedPlayerRuntimeId;
@@ -3209,11 +3212,11 @@ bool AndroidGameRuntime::applyPersistentItemUpdateOnGameThread(core::format::Per
         if (!tag) return false;
 
         using FromTag = McItemStackSret (*)(void const*);
-        auto item     = reinterpret_cast<FromTag>(stripTag(a.itemStackFromTagVa))(tag.get());
+        auto item     = reinterpret_cast<FromTag>(mc::stripTag(a.itemStackFromTagVa))(tag.get());
         // D1 destroys the game object but leaves the caller-owned sret storage in place.
         std::unique_ptr<void, McDestructor> const destroyItem{
             item.bytes,
-            reinterpret_cast<McDestructor>(stripTag(a.itemStackDtorVa))
+            reinterpret_cast<McDestructor>(mc::stripTag(a.itemStackDtorVa))
         };
         if (entry.wasNonEmpty) {
             void const* itemPtr = nullptr;
@@ -3262,14 +3265,14 @@ std::optional<float> AndroidGameRuntime::clipDistanceOnGameThread(CameraRay cons
     int const              maxDist            = static_cast<int>(std::ceil(distance)) + 1;
     constexpr int          collisionForCamera = 2;
     McLibcxxFunction const shouldCheckBlock{};
-    auto const             clip    = reinterpret_cast<ClipFn>(stripTag(a.blockSourceClipVa));
+    auto const             clip    = reinterpret_cast<ClipFn>(mc::stripTag(a.blockSourceClipVa));
     auto const             castRay = [&](ports::RuntimeVec3 const& from,
                              ports::RuntimeVec3 const& to) -> std::optional<ports::RuntimeVec3> {
         auto const result =
             clip(source, from, to, false, collisionForCamera, maxDist, false, false, nullptr, shouldCheckBlock, false);
         // Even a miss can carry a weak control block.
         if (void* const weakCtrl = readField<void*>(result.hit, 0x40)) {
-            reinterpret_cast<DeleteVoidFn>(stripTag(a.hitResultWeakRefReleaseVa))(weakCtrl);
+            reinterpret_cast<DeleteVoidFn>(mc::stripTag(a.hitResultWeakRefReleaseVa))(weakCtrl);
         }
         if (readField<uint32_t>(result.hit, 0x18) != 0) return std::nullopt;
         return readField<ports::RuntimeVec3>(result.hit, 0x2c);
@@ -3356,7 +3359,7 @@ std::optional<std::array<int, 3>> AndroidGameRuntime::pickBlockOnGameThread(
     constexpr int          kShapeTypeOutline = 0;
     constexpr int          kSegmentMaxDist   = 17;
     McLibcxxFunction const shouldCheckBlock{};
-    auto const             clipFn = reinterpret_cast<ClipFn>(stripTag(a.blockSourceClipVa));
+    auto const             clipFn = reinterpret_cast<ClipFn>(mc::stripTag(a.blockSourceClipVa));
 
     for (float traveled = 0.0f; traveled < maxDistance; traveled += kSegmentLength) {
         float const segEnd = std::min(traveled + kSegmentLength, maxDistance);
@@ -3387,7 +3390,7 @@ std::optional<std::array<int, 3>> AndroidGameRuntime::pickBlockOnGameThread(
             false
         );
         if (void* const weakCtrl = readField<void*>(result.hit, 0x40)) {
-            reinterpret_cast<DeleteVoidFn>(stripTag(a.hitResultWeakRefReleaseVa))(weakCtrl);
+            reinterpret_cast<DeleteVoidFn>(mc::stripTag(a.hitResultWeakRefReleaseVa))(weakCtrl);
         }
         if (readField<uint32_t>(result.hit, 0x18) == 0) {
             return std::array<int, 3>{
@@ -3608,7 +3611,7 @@ void AndroidGameRuntime::setThirdPerson(bool thirdPerson) {
             uintptr_t const vt = readField<uintptr_t>(options, 0);
             if (isSaneAddr(vt)) {
                 uintptr_t const slotFn = readField<uintptr_t>(
-                    reinterpret_cast<void const*>(stripTag(vt)),
+                    reinterpret_cast<void const*>(mc::stripTag(vt)),
                     a.optionsSetPlayerViewPerspectiveSlot * 8
                 );
                 if (isCodePtrInImage(slotFn, a)) {
@@ -3620,7 +3623,7 @@ void AndroidGameRuntime::setThirdPerson(bool thirdPerson) {
             targetFn = a.optionsSetPlayerViewPerspectiveVa;
         }
         if (targetFn != 0) {
-            reinterpret_cast<OptionsSetViewPerspFn>(stripTag(targetFn))(options, perspective);
+            reinterpret_cast<OptionsSetViewPerspFn>(mc::stripTag(targetFn))(options, perspective);
         }
     });
 }
@@ -3634,7 +3637,7 @@ void AndroidGameRuntime::setSimPaused(bool paused) {
         void* mc = readField<void*>(ci, a.ciMinecraftOff);
         if (!isSanePtr(mc)) return;
 
-        reinterpret_cast<McSetSimTimePauseFn>(stripTag(a.mcSetSimTimePauseVa))(mc, paused);
+        reinterpret_cast<McSetSimTimePauseFn>(mc::stripTag(a.mcSetSimTimePauseVa))(mc, paused);
     });
 }
 
@@ -3672,19 +3675,19 @@ void AndroidGameRuntime::applyWorldTimeAsync(
             if (!isCodePtrInImage(a.ciGetLevelVa, a) || a.ciGetLevelSlot < 0) return;
             uintptr_t       getLevel = a.ciGetLevelVa;
             uintptr_t const ciVt     = readField<uintptr_t>(ci, 0);
-            if (isSaneAddr(ciVt) && stripTag(ciVt) == stripTag(a.vtableClientInstance)) {
+            if (isSaneAddr(ciVt) && mc::stripTag(ciVt) == mc::stripTag(a.vtableClientInstance)) {
                 uintptr_t const slotFn =
-                    readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(ciVt)), a.ciGetLevelSlot * 8);
+                    readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(ciVt)), a.ciGetLevelSlot * 8);
                 if (isCodePtrInImage(slotFn, a)) getLevel = slotFn;
             }
-            void* level = reinterpret_cast<CiPtrFn>(stripTag(getLevel))(ci);
+            void* level = reinterpret_cast<CiPtrFn>(mc::stripTag(getLevel))(ci);
             if (!isSanePtr(level)) return;
 
             uintptr_t       fn = 0;
             uintptr_t const vt = readField<uintptr_t>(level, 0);
-            if (isSaneAddr(vt) && stripTag(vt) == stripTag(a.vtableLevel)) {
+            if (isSaneAddr(vt) && mc::stripTag(vt) == mc::stripTag(a.vtableLevel)) {
                 uintptr_t const slotFn =
-                    readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(vt)), a.levelSetTimeSlot * 8);
+                    readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(vt)), a.levelSetTimeSlot * 8);
                 if (isCodePtrInImage(slotFn, a)) fn = slotFn;
             }
             if (fn == 0 && isCodePtrInImage(a.levelSetTimeVa, a)) fn = a.levelSetTimeVa;
@@ -3694,7 +3697,7 @@ void AndroidGameRuntime::applyWorldTimeAsync(
             // null pointer at ClientLevel+levelTimeManagerOff, skips the call.
             if (!timeManagerReady(level, a.levelTimeManagerOff)) return;
             if (!passesWorldWriteGuardOnGameThread(guard, level)) return;
-            reinterpret_cast<LevelSetTimeFn>(stripTag(fn))(level, ticks);
+            reinterpret_cast<LevelSetTimeFn>(mc::stripTag(fn))(level, ticks);
             result.applied = true;
         },
         /*notifyOnDiscard=*/true
@@ -3711,25 +3714,25 @@ void AndroidGameRuntime::setLevelSimPaused(bool paused) {
         if (!isSanePtr(ci) || !a.hasLevelSimPauseHooks()) return;
         uintptr_t       getLevel = a.ciGetLevelVa;
         uintptr_t const ciVt     = readField<uintptr_t>(ci, 0);
-        if (isSaneAddr(ciVt) && stripTag(ciVt) == stripTag(a.vtableClientInstance)) {
+        if (isSaneAddr(ciVt) && mc::stripTag(ciVt) == mc::stripTag(a.vtableClientInstance)) {
             uintptr_t const slotFn =
-                readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(ciVt)), a.ciGetLevelSlot * 8);
+                readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(ciVt)), a.ciGetLevelSlot * 8);
             if (isCodePtrInImage(slotFn, a)) getLevel = slotFn;
         }
         if (!isCodePtrInImage(getLevel, a)) return;
-        void* level = reinterpret_cast<CiPtrFn>(stripTag(getLevel))(ci);
+        void* level = reinterpret_cast<CiPtrFn>(mc::stripTag(getLevel))(ci);
         if (!isSanePtr(level)) return;
 
         uintptr_t       fn = a.levelSetSimPausedVa;
         uintptr_t const vt = readField<uintptr_t>(level, 0);
         if (isSaneAddr(vt)) {
             uintptr_t const slotFn =
-                readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(vt)), a.levelSetSimPausedSlot * 8);
+                readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(vt)), a.levelSetSimPausedSlot * 8);
             if (isCodePtrInImage(slotFn, a)) fn = slotFn;
         }
         if (!isCodePtrInImage(fn, a)) return;
         using LevelSetSimPausedFn = void (*)(void*, bool);
-        reinterpret_cast<LevelSetSimPausedFn>(stripTag(fn))(level, paused);
+        reinterpret_cast<LevelSetSimPausedFn>(mc::stripTag(fn))(level, paused);
     });
 }
 
@@ -3759,12 +3762,12 @@ void AndroidGameRuntime::pinWeatherAsync(
 
             uintptr_t       getLevel = a.ciGetLevelVa;
             uintptr_t const ciVt     = readField<uintptr_t>(ci, 0);
-            if (isSaneAddr(ciVt) && stripTag(ciVt) == stripTag(a.vtableClientInstance)) {
+            if (isSaneAddr(ciVt) && mc::stripTag(ciVt) == mc::stripTag(a.vtableClientInstance)) {
                 uintptr_t const slotFn =
-                    readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(ciVt)), a.ciGetLevelSlot * 8);
+                    readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(ciVt)), a.ciGetLevelSlot * 8);
                 if (isCodePtrInImage(slotFn, a)) getLevel = slotFn;
             }
-            void* level = reinterpret_cast<CiPtrFn>(stripTag(getLevel))(ci);
+            void* level = reinterpret_cast<CiPtrFn>(mc::stripTag(getLevel))(ci);
             if (!isSanePtr(level)) return;
             if (!passesWorldWriteGuardOnGameThread(guard, level)) return;
             result.applied = pinWeatherOnGameThread(level, rain, lightning);
@@ -3786,7 +3789,7 @@ void AndroidGameRuntime::setDaylightCycleStoppedAsync(
 
             SetWorldClockStoppedFn const setStoppedFn =
                 isCodePtrInImage(a.worldClockSetStoppedVa, a)
-                    ? reinterpret_cast<SetWorldClockStoppedFn>(stripTag(a.worldClockSetStoppedVa))
+                    ? reinterpret_cast<SetWorldClockStoppedFn>(mc::stripTag(a.worldClockSetStoppedVa))
                     : nullptr;
             if (a.levelTimeManagerOff < 0 || a.tickTimeManagerClockRegistryOff < 0 || a.worldClockRegistryKeysOff < 0
                 || a.worldClockRegistryValuesOff < 0 || (!setStoppedFn && a.worldClockStoppedFlagOff < 0)) {
@@ -3801,12 +3804,12 @@ void AndroidGameRuntime::setDaylightCycleStoppedAsync(
             if (!isCodePtrInImage(a.ciGetLevelVa, a) || a.ciGetLevelSlot < 0) return;
             uintptr_t       getLevel = a.ciGetLevelVa;
             uintptr_t const ciVt     = readField<uintptr_t>(ci, 0);
-            if (isSaneAddr(ciVt) && stripTag(ciVt) == stripTag(a.vtableClientInstance)) {
+            if (isSaneAddr(ciVt) && mc::stripTag(ciVt) == mc::stripTag(a.vtableClientInstance)) {
                 uintptr_t const slotFn =
-                    readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(ciVt)), a.ciGetLevelSlot * 8);
+                    readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(ciVt)), a.ciGetLevelSlot * 8);
                 if (isCodePtrInImage(slotFn, a)) getLevel = slotFn;
             }
-            void* level = reinterpret_cast<CiPtrFn>(stripTag(getLevel))(ci);
+            void* level = reinterpret_cast<CiPtrFn>(mc::stripTag(getLevel))(ci);
             if (!isSanePtr(level)) return;
 
             if (!passesWorldWriteGuardOnGameThread(guard, level)) return;
@@ -3840,7 +3843,7 @@ bool AndroidGameRuntime::pinWeatherOnGameThread(void* level, float rain, float l
     uintptr_t const vt = readField<uintptr_t>(level, 0);
     if (isSaneAddr(vt)) {
         uintptr_t const slotFn =
-            readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(vt)), a.clientLevelGetDimensionSlot * 8);
+            readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(vt)), a.clientLevelGetDimensionSlot * 8);
         if (isCodePtrInImage(slotFn, a)) fn = slotFn;
     }
     if (fn == 0 && isCodePtrInImage(a.clientLevelGetDimensionVa, a)) fn = a.clientLevelGetDimensionVa;
@@ -3851,7 +3854,7 @@ bool AndroidGameRuntime::pinWeatherOnGameThread(void* level, float rain, float l
     // Dimension out from under the renderer. The 16 bytes are discarded.
     int32_t const localId = readLocalDimensionId();
     WeakRefSret   ref =
-        reinterpret_cast<GetDimensionFn>(stripTag(fn))(level, localId >= 0 ? localId : kOverworldDimensionType);
+        reinterpret_cast<GetDimensionFn>(mc::stripTag(fn))(level, localId >= 0 ? localId : kOverworldDimensionType);
     void* const dimension = ref.ptr;
     if (!isSanePtr(dimension)) return false;
     return pinWeatherTargets(
@@ -4050,7 +4053,7 @@ void AndroidGameRuntime::setSimTimeScale(float scale) {
         void* mc = readField<void*>(ci, a.ciMinecraftOff);
         if (!isSanePtr(mc)) return;
 
-        reinterpret_cast<McSetSimTimeScaleFn>(stripTag(a.mcSetSimTimeScaleVa))(mc, clamped);
+        reinterpret_cast<McSetSimTimeScaleFn>(mc::stripTag(a.mcSetSimTimeScaleVa))(mc, clamped);
     });
 }
 
@@ -4212,11 +4215,11 @@ void AndroidGameRuntime::refreshGameGuiScale(void* ci) noexcept {
     if (!isSanePtr(ci) || a.ciGuiDataOff < 0 || a.guiDataScaleOff < 0) return;
 
     uintptr_t       guiData = 0;
-    uintptr_t const field   = stripTag(reinterpret_cast<uintptr_t>(ci)) + static_cast<uintptr_t>(a.ciGuiDataOff);
+    uintptr_t const field   = mc::stripTag(reinterpret_cast<uintptr_t>(ci)) + static_cast<uintptr_t>(a.ciGuiDataOff);
     if (!readProcessMemory(field, sizeof(guiData), &guiData) || !isSaneAddr(guiData)) return;
 
     float scales[2]{};
-    if (!readProcessMemory(stripTag(guiData) + static_cast<uintptr_t>(a.guiDataScaleOff), sizeof(scales), scales))
+    if (!readProcessMemory(mc::stripTag(guiData) + static_cast<uintptr_t>(a.guiDataScaleOff), sizeof(scales), scales))
         return;
     auto const [scale, invScale] = scales;
     if (!std::isfinite(scale) || !std::isfinite(invScale) || scale < 0.5f || scale > 12.0f
@@ -4235,16 +4238,16 @@ void AndroidGameRuntime::updateLocalDimensionSnapshot(void* ci) noexcept {
     bool transition = false;
     if (isSanePtr(ci) && a.hasDimensionTransitionScreenHooks()) {
         if (isCodePtrInImage(a.ciIsProgressScreenVa, a)) {
-            transition = reinterpret_cast<CiBoolFn>(stripTag(a.ciIsProgressScreenVa))(ci);
+            transition = reinterpret_cast<CiBoolFn>(mc::stripTag(a.ciIsProgressScreenVa))(ci);
         }
         if (!transition && isCodePtrInImage(a.ciIsWorldLoadingProgressScreenVa, a)) {
-            transition = reinterpret_cast<CiBoolFn>(stripTag(a.ciIsWorldLoadingProgressScreenVa))(ci);
+            transition = reinterpret_cast<CiBoolFn>(mc::stripTag(a.ciIsWorldLoadingProgressScreenVa))(ci);
         }
     }
     bool const clientAvailable = mInWorld.load(std::memory_order_acquire) && isSanePtr(ci);
     void*      lp              = nullptr;
     if (clientAvailable && isCodePtrInImage(a.ciGetLocalPlayerVa, a)) {
-        lp = reinterpret_cast<CiGetLocalPlayerFn>(stripTag(a.ciGetLocalPlayerVa))(ci);
+        lp = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(a.ciGetLocalPlayerVa))(ci);
     }
     uint8_t                 waiting{};
     std::optional<int64_t>  uniqueId;
@@ -4309,7 +4312,7 @@ void AndroidGameRuntime::updateLocalDimensionSnapshot(void* ci) noexcept {
                 if (!mLoggedDimensionProbe.exchange(true, std::memory_order_acq_rel)) {
                     ports::logInfo("AndroidGameRuntime: [DimProbe] ok");
                 }
-                int32_t const raw = reinterpret_cast<DimensionTypeGetterFn>(stripTag(a.dimensionTypeGetterVa))(lp);
+                int32_t const raw = reinterpret_cast<DimensionTypeGetterFn>(mc::stripTag(a.dimensionTypeGetterVa))(lp);
                 if (raw >= 0) {
                     id                     = raw;
                     int32_t const previous = mLocalDimensionId.load(std::memory_order_relaxed);
@@ -4347,11 +4350,12 @@ void* AndroidGameRuntime::pollTopScreenName(void* ci) {
         return nullptr;
     }
     uintptr_t const ssVt = readField<uintptr_t>(ss, 0);
-    if (stripTag(ssVt) != stripTag(a.vtableSceneStack)) {
+    if (mc::stripTag(ssVt) != mc::stripTag(a.vtableSceneStack)) {
         return nullptr;
     }
 
-    McLibcxxString raw  = reinterpret_cast<SceneStackGetTopScreenNameFn>(stripTag(a.sceneStackGetTopScreenNameVa))(ss);
+    McLibcxxString raw =
+        reinterpret_cast<SceneStackGetTopScreenNameFn>(mc::stripTag(a.sceneStackGetTopScreenNameVa))(ss);
     std::string    name = decodeAndFreeMcString(raw, mMcDeleteFn.load(std::memory_order_acquire));
 
     std::lock_guard lock(mScreenMutex);
@@ -4375,13 +4379,13 @@ void AndroidGameRuntime::captureWorldsBasePath(void* mg, AndroidGameAnchors cons
     }
 
     uintptr_t const fn =
-        readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(llcVt)), anchors.llcGetBasePathSlot * 8);
+        readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(llcVt)), anchors.llcGetBasePathSlot * 8);
     if (!isCodePtrInImage(fn, anchors)) {
         return;
     }
 
     using LlcGetBasePathFn = McLibcxxString (*)(void* llc);
-    McLibcxxString raw     = reinterpret_cast<LlcGetBasePathFn>(stripTag(fn))(llc);
+    McLibcxxString raw     = reinterpret_cast<LlcGetBasePathFn>(mc::stripTag(fn))(llc);
     std::string    base    = decodeAndFreeMcString(raw, mMcDeleteFn.load(std::memory_order_acquire));
     while (!base.empty() && (base.back() == '/' || base.back() == '\\')) {
         base.pop_back();
@@ -4438,9 +4442,9 @@ void AndroidGameRuntime::applyCameraOverrideOnGameThread(
 
     bool inGame = false;
     if (isCodePtrInImage(anchors.ciIsInGameVa, anchors)) {
-        inGame = reinterpret_cast<CiBoolFn>(stripTag(anchors.ciIsInGameVa))(ci);
+        inGame = reinterpret_cast<CiBoolFn>(mc::stripTag(anchors.ciIsInGameVa))(ci);
     } else if (isCodePtrInImage(anchors.ciGetLocalPlayerVa, anchors)) {
-        inGame = isSanePtr(reinterpret_cast<CiGetLocalPlayerFn>(stripTag(anchors.ciGetLocalPlayerVa))(ci));
+        inGame = isSanePtr(reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(anchors.ciGetLocalPlayerVa))(ci));
     }
     if (!inGame) {
         resetTurnTrackingState();
@@ -4449,7 +4453,7 @@ void AndroidGameRuntime::applyCameraOverrideOnGameThread(
 
     void* lp = nullptr;
     if (isCodePtrInImage(anchors.ciGetLocalPlayerVa, anchors)) {
-        lp = reinterpret_cast<CiGetLocalPlayerFn>(stripTag(anchors.ciGetLocalPlayerVa))(ci);
+        lp = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(anchors.ciGetLocalPlayerVa))(ci);
     }
     if (!isSanePtr(lp)) {
         resetTurnTrackingState();
@@ -4489,7 +4493,7 @@ void AndroidGameRuntime::applyCameraOverrideOnGameThread(
     if (!simPaused && anchors.ciMinecraftOff >= 0 && isCodePtrInImage(anchors.mcGetSimPausedVa, anchors)) {
         void* mc = readField<void*>(ci, anchors.ciMinecraftOff);
         if (isSanePtr(mc)) {
-            simPaused = reinterpret_cast<McBoolFn>(stripTag(anchors.mcGetSimPausedVa))(mc);
+            simPaused = reinterpret_cast<McBoolFn>(mc::stripTag(anchors.mcGetSimPausedVa))(mc);
         }
     }
 
@@ -4517,7 +4521,7 @@ void AndroidGameRuntime::applyCameraOverrideOnGameThread(
             float const             dPitch = ov.pitch - curRot.pitch;
             if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
                 Vec2Data const delta{-dPitch, dYaw};
-                reinterpret_cast<LpApplyTurnDeltaFn>(stripTag(anchors.lpApplyTurnDeltaVa))(lp, &delta);
+                reinterpret_cast<LpApplyTurnDeltaFn>(mc::stripTag(anchors.lpApplyTurnDeltaVa))(lp, &delta);
             }
             mTurnTrackValid        = true;
             mTurnTrackLastResetSeq = curResetSeq;
@@ -4528,7 +4532,7 @@ void AndroidGameRuntime::applyCameraOverrideOnGameThread(
             float const dPitch = ov.pitch - mTurnTrackTargetPitch;
             if (std::fabs(dYaw) > 0.01f || std::fabs(dPitch) > 0.01f) {
                 Vec2Data const delta{-dPitch, dYaw};
-                reinterpret_cast<LpApplyTurnDeltaFn>(stripTag(anchors.lpApplyTurnDeltaVa))(lp, &delta);
+                reinterpret_cast<LpApplyTurnDeltaFn>(mc::stripTag(anchors.lpApplyTurnDeltaVa))(lp, &delta);
                 mTurnTrackTargetYaw   = ov.yaw;
                 mTurnTrackTargetPitch = ov.pitch;
             }
@@ -4612,9 +4616,9 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
 
     bool inGame = false;
     if (isCodePtrInImage(anchors.ciIsInGameVa, anchors)) {
-        inGame = reinterpret_cast<CiBoolFn>(stripTag(anchors.ciIsInGameVa))(ci);
+        inGame = reinterpret_cast<CiBoolFn>(mc::stripTag(anchors.ciIsInGameVa))(ci);
     } else if (isCodePtrInImage(anchors.ciGetLocalPlayerVa, anchors)) {
-        inGame = isSanePtr(reinterpret_cast<CiGetLocalPlayerFn>(stripTag(anchors.ciGetLocalPlayerVa))(ci));
+        inGame = isSanePtr(reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(anchors.ciGetLocalPlayerVa))(ci));
     }
     mInWorld.store(inGame, std::memory_order_release);
     if (prevInWorld && !inGame) {
@@ -4633,7 +4637,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     bool const prevLeaveDone = mIsLeaveGameDone.load(std::memory_order_relaxed);
     bool       leaveDoneNow  = prevLeaveDone;
     if (isCodePtrInImage(anchors.ciIsLeaveGameDoneVa, anchors)) {
-        leaveDoneNow = reinterpret_cast<CiBoolFn>(stripTag(anchors.ciIsLeaveGameDoneVa))(ci);
+        leaveDoneNow = reinterpret_cast<CiBoolFn>(mc::stripTag(anchors.ciIsLeaveGameDoneVa))(ci);
         mIsLeaveGameDone.store(leaveDoneNow, std::memory_order_release);
     }
 
@@ -4646,12 +4650,12 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
     if (inGame && isCodePtrInImage(anchors.ciGetLevelVa, anchors) && anchors.ciGetLevelSlot >= 0) {
         uintptr_t       getLevel = anchors.ciGetLevelVa;
         uintptr_t const ciVt     = readField<uintptr_t>(ci, 0);
-        if (isSaneAddr(ciVt) && stripTag(ciVt) == stripTag(anchors.vtableClientInstance)) {
+        if (isSaneAddr(ciVt) && mc::stripTag(ciVt) == mc::stripTag(anchors.vtableClientInstance)) {
             uintptr_t const slotFn =
-                readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(ciVt)), anchors.ciGetLevelSlot * 8);
+                readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(ciVt)), anchors.ciGetLevelSlot * 8);
             if (isCodePtrInImage(slotFn, anchors)) getLevel = slotFn;
         }
-        clientLevel = reinterpret_cast<CiPtrFn>(stripTag(getLevel))(ci);
+        clientLevel = reinterpret_cast<CiPtrFn>(mc::stripTag(getLevel))(ci);
     }
     {
         std::lock_guard lock(mTickDedupMutex);
@@ -4689,7 +4693,7 @@ bool AndroidGameRuntime::onClientInstanceUpdate(void* ci, bool a, bool b) {
 
     void* lp = nullptr;
     if (inGame && isCodePtrInImage(anchors.ciGetLocalPlayerVa, anchors)) {
-        lp = reinterpret_cast<CiGetLocalPlayerFn>(stripTag(anchors.ciGetLocalPlayerVa))(ci);
+        lp = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(anchors.ciGetLocalPlayerVa))(ci);
     }
 
     if (inGame && isSanePtr(lp)) {
@@ -4950,7 +4954,7 @@ void AndroidGameRuntime::leavePauseScreen(void* ctrl) noexcept {
         return;
     }
     static std::string const kEmptyString;
-    reinterpret_cast<MsmLeaveScreenFn>(stripTag(a.msmLeaveScreenVa))(model, &kEmptyString, false);
+    reinterpret_cast<MsmLeaveScreenFn>(mc::stripTag(a.msmLeaveScreenVa))(model, &kEmptyString, false);
 }
 
 uint32_t AndroidGameRuntime::onScreenControllerHandleEvent(void* ctrl, void* screenEvent) {
@@ -4962,10 +4966,10 @@ uint32_t AndroidGameRuntime::onScreenControllerHandleEvent(void* ctrl, void* scr
         uint8_t const  isPressed = readField<uint8_t>(screenEvent, 0x28);
         if (evType == 1u && isPressed != 0u) {
             uint32_t const            btnHash = readField<uint32_t>(screenEvent, 0x08);
-            uintptr_t const           vt      = stripTag(readField<uintptr_t>(ctrl, 0));
+            uintptr_t const           vt      = mc::stripTag(readField<uintptr_t>(ctrl, 0));
             AndroidGameAnchors const& a       = mDetourAnchors;
 
-            if (a.vtableStartMenuScreenController != 0 && vt == stripTag(a.vtableStartMenuScreenController)) {
+            if (a.vtableStartMenuScreenController != 0 && vt == mc::stripTag(a.vtableStartMenuScreenController)) {
                 captureScreenModelFromController(ctrl, "startMenuEvent");
                 if (btnHash == fnv1a32("button.playback_open_replays")) {
                     std::function<void()> cb;
@@ -4978,7 +4982,7 @@ uint32_t AndroidGameRuntime::onScreenControllerHandleEvent(void* ctrl, void* scr
                     }
                     return 0x28u;
                 }
-            } else if (a.vtablePauseScreenController != 0 && vt == stripTag(a.vtablePauseScreenController)) {
+            } else if (a.vtablePauseScreenController != 0 && vt == mc::stripTag(a.vtablePauseScreenController)) {
                 captureScreenModelFromController(ctrl, "pauseEvent");
                 if (mRecordControlsEnabled.load(std::memory_order_acquire)) {
                     if (btnHash == fnv1a32("button.playback_record_toggle")) {
@@ -5101,14 +5105,14 @@ bool AndroidGameRuntime::onScreenControllerBind4(
     }
 
     AndroidGameAnchors const& a  = mDetourAnchors;
-    uintptr_t const           vt = stripTag(readField<uintptr_t>(ctrl, 0));
+    uintptr_t const           vt = mc::stripTag(readField<uintptr_t>(ctrl, 0));
 
     if (targetKind == BindingTarget::PauseBool) {
-        if (a.vtablePauseScreenController != 0 && vt != stripTag(a.vtablePauseScreenController)) {
+        if (a.vtablePauseScreenController != 0 && vt != mc::stripTag(a.vtablePauseScreenController)) {
             return orig ? orig(ctrl, bindingName, bindingHash, bindingNameOverride, bag) : false;
         }
     } else {
-        if (a.vtableHudScreenController != 0 && vt != stripTag(a.vtableHudScreenController)) {
+        if (a.vtableHudScreenController != 0 && vt != mc::stripTag(a.vtableHudScreenController)) {
             return orig ? orig(ctrl, bindingName, bindingHash, bindingNameOverride, bag) : false;
         }
     }
@@ -5129,7 +5133,7 @@ bool AndroidGameRuntime::onScreenControllerBind4(
     if (isStringBinding) {
         std::string const& strVal =
             (bindingHash == fnv1a32("#playback_record_status_text")) ? snap.statusText : snap.timeText;
-        reinterpret_cast<UiPropertyBagSetStringFn>(stripTag(a.uiPropertyBagSetStringVa))(
+        reinterpret_cast<UiPropertyBagSetStringFn>(mc::stripTag(a.uiPropertyBagSetStringVa))(
             bag,
             ov->c_str(),
             ov->size(),
@@ -5213,7 +5217,12 @@ bool AndroidGameRuntime::onScreenControllerBind4(
         break;
     }
 
-    reinterpret_cast<UiPropertyBagSetBoolFn>(stripTag(a.uiPropertyBagSetBoolVa))(bag, ov->c_str(), ov->size(), &val);
+    reinterpret_cast<UiPropertyBagSetBoolFn>(mc::stripTag(a.uiPropertyBagSetBoolVa))(
+        bag,
+        ov->c_str(),
+        ov->size(),
+        &val
+    );
     return true;
 }
 
@@ -5284,7 +5293,7 @@ void const* AndroidGameRuntime::getOrCreateProxyDispatcher(void const* origHandl
         return nullptr;
     }
     uintptr_t const handleFnVa =
-        readField<uintptr_t>(reinterpret_cast<void const*>(stripTag(vt)), a.dispatcherHandleSlot * 8);
+        readField<uintptr_t>(reinterpret_cast<void const*>(mc::stripTag(vt)), a.dispatcherHandleSlot * 8);
     if (!isCodePtrInImage(handleFnVa, a)) {
         return nullptr;
     }
@@ -5299,7 +5308,7 @@ void const* AndroidGameRuntime::getOrCreateProxyDispatcher(void const* origHandl
         ProxyDispatcher{
             kProxyDispatcherVtable,
             origHandler,
-            reinterpret_cast<DispatcherHandleFn>(stripTag(handleFnVa)),
+            reinterpret_cast<DispatcherHandleFn>(mc::stripTag(handleFnVa)),
             a.packetHandlerOff,
         }
     );
@@ -5320,7 +5329,7 @@ uintptr_t AndroidGameRuntime::getOrCreateProxyPacketVtable(uintptr_t origVtable)
         if (registry.packetVtables.contains(origVtable)) return 0;
     }
 
-    auto const* origSlots = reinterpret_cast<uintptr_t const*>(stripTag(origVtable));
+    auto const* origSlots = reinterpret_cast<uintptr_t const*>(mc::stripTag(origVtable));
     int         count     = 0;
     while (count < ProxyPacketVtable::kCapacity && isCodePtrInImage(origSlots[count], a)) ++count;
     if (count <= slot) return 0;
@@ -5331,7 +5340,7 @@ uintptr_t AndroidGameRuntime::getOrCreateProxyPacketVtable(uintptr_t origVtable)
 
     auto& created             = registry.packetTables.emplace_back();
     created.origVtable        = origVtable;
-    created.origReadWithCtxFn = reinterpret_cast<PacketReadWithCtxFn>(stripTag(origSlots[slot]));
+    created.origReadWithCtxFn = reinterpret_cast<PacketReadWithCtxFn>(mc::stripTag(origSlots[slot]));
     created.offsetToTop       = origSlots[-2];
     created.typeInfo          = origSlots[-1];
     std::copy_n(origSlots, count, created.slots);
@@ -5429,7 +5438,7 @@ void AndroidGameRuntime::onProxyHandle(void const* dispatcher, void const* netId
     AndroidGameAnchors const& a        = mDetourAnchors;
     uintptr_t const           cbVtable = readField<uintptr_t>(callback, 0);
     bool const                isClientHandler =
-        (a.vtableClientNetworkHandler != 0) && (stripTag(cbVtable) == stripTag(a.vtableClientNetworkHandler));
+        (a.vtableClientNetworkHandler != 0) && (mc::stripTag(cbVtable) == mc::stripTag(a.vtableClientNetworkHandler));
     if (!isClientHandler) {
         forward();
         return;
@@ -5908,12 +5917,12 @@ AndroidGameRuntime::RawOpaqueVector AndroidGameRuntime::onExtractRenderTextObjec
 
     if (!mStopping.load(std::memory_order_acquire) && mHudVisibilityEnabled.load(std::memory_order_acquire)
         && actor != nullptr) {
-        uintptr_t const vptr = stripTag(*reinterpret_cast<uintptr_t const*>(actor));
+        uintptr_t const vptr = mc::stripTag(*reinterpret_cast<uintptr_t const*>(actor));
         bool const      isPlayer =
             (vptr != 0)
-            && ((mDetourAnchors.vtableLocalPlayer != 0 && vptr == stripTag(mDetourAnchors.vtableLocalPlayer))
-                || (mDetourAnchors.vtableRemotePlayer != 0 && vptr == stripTag(mDetourAnchors.vtableRemotePlayer))
-                || (mDetourAnchors.vtablePlayer != 0 && vptr == stripTag(mDetourAnchors.vtablePlayer)));
+            && ((mDetourAnchors.vtableLocalPlayer != 0 && vptr == mc::stripTag(mDetourAnchors.vtableLocalPlayer))
+                || (mDetourAnchors.vtableRemotePlayer != 0 && vptr == mc::stripTag(mDetourAnchors.vtableRemotePlayer))
+                || (mDetourAnchors.vtablePlayer != 0 && vptr == mc::stripTag(mDetourAnchors.vtablePlayer)));
         if (visuals::isNameTagHiddenNow(isPlayer)) {
             return {};
         }
@@ -6831,12 +6840,15 @@ void AndroidGameRuntime::applyExportThrottling(void* ci) {
             saved.ciEnabled    = readField<uint8_t>(ci, a.ciThrottlingEnabledOff);
             saved.ciTickFreq   = readField<int32_t>(ci, a.ciThrottlingTickFreqOff);
             saved.ciRenderFreq = readField<float>(ci, a.ciThrottlingRenderFreqOff);
-            reinterpret_cast<CiSetThrottlingFn>(stripTag(a.ciSetThrottlingVa))(ci, false, 0, 0.0f);
+            reinterpret_cast<CiSetThrottlingFn>(mc::stripTag(a.ciSetThrottlingVa))(ci, false, 0, 0.0f);
         }
         if (canGr) {
             saved.grSaved     = true;
             saved.grLowFreqUI = readField<uint8_t>(gr, a.gameRendererLowFreqUIRenderOff);
-            reinterpret_cast<GameRendererSetLowFreqUIRenderFn>(stripTag(a.gameRendererSetLowFreqUIRenderVa))(gr, false);
+            reinterpret_cast<GameRendererSetLowFreqUIRenderFn>(mc::stripTag(a.gameRendererSetLowFreqUIRenderVa))(
+                gr,
+                false
+            );
         }
         mSavedExportThrottling = saved;
         return;
@@ -6844,7 +6856,7 @@ void AndroidGameRuntime::applyExportThrottling(void* ci) {
 
     auto& saved = mSavedExportThrottling;
     if (saved.ciSaved && isCodePtrInImage(a.ciSetThrottlingVa, a)) {
-        reinterpret_cast<CiSetThrottlingFn>(stripTag(a.ciSetThrottlingVa))(
+        reinterpret_cast<CiSetThrottlingFn>(mc::stripTag(a.ciSetThrottlingVa))(
             ci,
             saved.ciEnabled != 0,
             saved.ciTickFreq,
@@ -6853,7 +6865,7 @@ void AndroidGameRuntime::applyExportThrottling(void* ci) {
         saved.ciSaved = false;
     }
     if (saved.grSaved && isSanePtr(gr) && isCodePtrInImage(a.gameRendererSetLowFreqUIRenderVa, a)) {
-        reinterpret_cast<GameRendererSetLowFreqUIRenderFn>(stripTag(a.gameRendererSetLowFreqUIRenderVa))(
+        reinterpret_cast<GameRendererSetLowFreqUIRenderFn>(mc::stripTag(a.gameRendererSetLowFreqUIRenderVa))(
             gr,
             saved.grLowFreqUI != 0
         );
@@ -7010,13 +7022,13 @@ void AndroidGameRuntime::clearReplayParticlesOnGameThread() noexcept {
     if (a.lrParticleEngineOff >= 0 && isCodePtrInImage(a.particleEngineClearVa, a)) {
         void* const pe = readField<void*>(lr, a.lrParticleEngineOff);
         if (isSanePtr(pe)) {
-            reinterpret_cast<ParticleClearFn>(stripTag(a.particleEngineClearVa))(pe);
+            reinterpret_cast<ParticleClearFn>(mc::stripTag(a.particleEngineClearVa))(pe);
         }
     }
     if (a.lrParticleSystemEngineOff >= 0 && isCodePtrInImage(a.particleSystemEngineClearVa, a)) {
         void* const pse = readField<void*>(lr, a.lrParticleSystemEngineOff);
         if (isSanePtr(pse)) {
-            reinterpret_cast<ParticleClearFn>(stripTag(a.particleSystemEngineClearVa))(pse);
+            reinterpret_cast<ParticleClearFn>(mc::stripTag(a.particleSystemEngineClearVa))(pse);
         }
     }
 }
@@ -7091,7 +7103,7 @@ void AndroidGameRuntime::clearRenderChunkMeshData(void* renderChunkShared) const
     if (!isCodePtrInImage(a.renderChunkClearMeshDataVa, a)) {
         return;
     }
-    reinterpret_cast<RenderChunkVoidFn>(stripTag(a.renderChunkClearMeshDataVa))(renderChunkShared);
+    reinterpret_cast<RenderChunkVoidFn>(mc::stripTag(a.renderChunkClearMeshDataVa))(renderChunkShared);
 }
 
 void AndroidGameRuntime::resetRenderChunkGeometry(void* renderChunkGeometry) const noexcept {
@@ -7102,7 +7114,7 @@ void AndroidGameRuntime::resetRenderChunkGeometry(void* renderChunkGeometry) con
     if (!isCodePtrInImage(a.renderChunkGeometryResetVa, a)) {
         return;
     }
-    reinterpret_cast<RenderChunkVoidFn>(stripTag(a.renderChunkGeometryResetVa))(renderChunkGeometry);
+    reinterpret_cast<RenderChunkVoidFn>(mc::stripTag(a.renderChunkGeometryResetVa))(renderChunkGeometry);
 }
 
 uintptr_t AndroidGameRuntime::onRenderChunkEndRebuild(
@@ -7130,7 +7142,7 @@ SoundSystemFmodTargets AndroidGameRuntime::soundSystemFmodTargets() const noexce
     auto const&     a = mAnchors;
     if (!mInitialized || mStopping.load(std::memory_order_acquire) || !a.mcpeFound || !a.loadBias) return {};
     // Live anchors already include the loaded image's bias.
-    auto target = [&](uintptr_t va) -> uintptr_t { return isCodePtrInImage(va, a) ? stripTag(va) : 0; };
+    auto target = [&](uintptr_t va) -> uintptr_t { return isCodePtrInImage(va, a) ? mc::stripTag(va) : 0; };
     return {
         target(a.ssfUpdateVa),
         target(a.ssfUpdateThunkVa),
@@ -7532,7 +7544,7 @@ void AndroidGameRuntime::setExportSubjectHidden(bool hidden) {
         auto* const actor = reinterpret_cast<FetchEntity>(fn)(level, id, false);
         if (!isSanePtr(actor)) return;
         auto const runtimeId =
-            probeEnttActorComponent<uint64_t>(stripTag(reinterpret_cast<uintptr_t>(actor)), kRuntimeIdComponentId);
+            probeEnttActorComponent<uint64_t>(mc::stripTag(reinterpret_cast<uintptr_t>(actor)), kRuntimeIdComponentId);
         std::unique_lock lock(mEntityVisibilityMutex);
         if (isSubjectHidingInstalled() && mExportHiddenUniqueId.load() == id)
             mExportHiddenRuntimeId.store(runtimeId.value_or(0));
@@ -7575,7 +7587,8 @@ void* AndroidGameRuntime::getActorSpatialNetworkData(void const* actor) const no
     if (!isCodePtrInImage(a.actorGetSpatialNetworkDataVa, a)) {
         return nullptr;
     }
-    void* const data = reinterpret_cast<ActorGetSpatialNetworkDataFn>(stripTag(a.actorGetSpatialNetworkDataVa))(actor);
+    void* const data =
+        reinterpret_cast<ActorGetSpatialNetworkDataFn>(mc::stripTag(a.actorGetSpatialNetworkDataVa))(actor);
     return isSanePtr(data) ? data : nullptr;
 }
 
@@ -7595,20 +7608,20 @@ bool AndroidGameRuntime::isActorFilteredOut(void const* actor) const noexcept {
         return false;
     }
 
-    uintptr_t const actorAddr = stripTag(reinterpret_cast<uintptr_t>(actor));
+    uintptr_t const actorAddr = mc::stripTag(reinterpret_cast<uintptr_t>(actor));
     uintptr_t       vptr      = 0;
     if (!readProcessMemory(actorAddr, sizeof(vptr), &vptr)) {
         return false;
     }
-    vptr = stripTag(vptr);
-    if (mDetourAnchors.vtableLocalPlayer != 0 && vptr == stripTag(mDetourAnchors.vtableLocalPlayer)) {
+    vptr = mc::stripTag(vptr);
+    if (mDetourAnchors.vtableLocalPlayer != 0 && vptr == mc::stripTag(mDetourAnchors.vtableLocalPlayer)) {
         return false;
     }
 
     bool const isPlayer =
         (vptr != 0)
-        && ((mDetourAnchors.vtableRemotePlayer != 0 && vptr == stripTag(mDetourAnchors.vtableRemotePlayer))
-            || (mDetourAnchors.vtablePlayer != 0 && vptr == stripTag(mDetourAnchors.vtablePlayer)));
+        && ((mDetourAnchors.vtableRemotePlayer != 0 && vptr == mc::stripTag(mDetourAnchors.vtableRemotePlayer))
+            || (mDetourAnchors.vtablePlayer != 0 && vptr == mc::stripTag(mDetourAnchors.vtablePlayer)));
 
     std::shared_lock       lock(mEntityVisibilityMutex);
     std::optional<int64_t> uniqueId;
@@ -7732,7 +7745,7 @@ bool AndroidGameRuntime::resetSubChunkLights(void* subChunk, bool resetBlockLigh
     if (!isCodePtrInImage(a.subChunkResetLightsVa, a)) {
         return false;
     }
-    reinterpret_cast<SubChunkResetLightsFn>(stripTag(a.subChunkResetLightsVa))(
+    reinterpret_cast<SubChunkResetLightsFn>(mc::stripTag(a.subChunkResetLightsVa))(
         subChunk,
         resetBlockLight,
         resetSkyLight
@@ -7774,7 +7787,8 @@ void* AndroidGameRuntime::getLevelChunkSubChunk(void* levelChunk, int16_t absY) 
     if (!isCodePtrInImage(a.levelChunkGetSubChunkVa, a)) {
         return nullptr;
     }
-    void* const sc = reinterpret_cast<LevelChunkGetSubChunkFn>(stripTag(a.levelChunkGetSubChunkVa))(levelChunk, absY);
+    void* const sc =
+        reinterpret_cast<LevelChunkGetSubChunkFn>(mc::stripTag(a.levelChunkGetSubChunkVa))(levelChunk, absY);
     return isSanePtr(sc) ? sc : nullptr;
 }
 
@@ -7783,7 +7797,7 @@ uintptr_t AndroidGameRuntime::levelChunkDeserializeSubChunkFn() const noexcept {
         return 0;
     }
     AndroidGameAnchors const& a = mDetourAnchors;
-    return isCodePtrInImage(a.levelChunkDeserializeSubChunkVa, a) ? stripTag(a.levelChunkDeserializeSubChunkVa) : 0;
+    return isCodePtrInImage(a.levelChunkDeserializeSubChunkVa, a) ? mc::stripTag(a.levelChunkDeserializeSubChunkVa) : 0;
 }
 
 uintptr_t AndroidGameRuntime::levelChunkDeserializeBiomesFn() const noexcept {
@@ -7791,7 +7805,7 @@ uintptr_t AndroidGameRuntime::levelChunkDeserializeBiomesFn() const noexcept {
         return 0;
     }
     AndroidGameAnchors const& a = mDetourAnchors;
-    return isCodePtrInImage(a.levelChunkDeserializeBiomesVa, a) ? stripTag(a.levelChunkDeserializeBiomesVa) : 0;
+    return isCodePtrInImage(a.levelChunkDeserializeBiomesVa, a) ? mc::stripTag(a.levelChunkDeserializeBiomesVa) : 0;
 }
 
 uintptr_t AndroidGameRuntime::levelChunkDeserializeBorderBlocksFn() const noexcept {
@@ -7799,8 +7813,9 @@ uintptr_t AndroidGameRuntime::levelChunkDeserializeBorderBlocksFn() const noexce
         return 0;
     }
     AndroidGameAnchors const& a = mDetourAnchors;
-    return isCodePtrInImage(a.levelChunkDeserializeBorderBlocksVa, a) ? stripTag(a.levelChunkDeserializeBorderBlocksVa)
-                                                                      : 0;
+    return isCodePtrInImage(a.levelChunkDeserializeBorderBlocksVa, a)
+             ? mc::stripTag(a.levelChunkDeserializeBorderBlocksVa)
+             : 0;
 }
 
 bool AndroidGameRuntime::hasResourcePackRepoHooks() const noexcept {
@@ -7838,7 +7853,7 @@ void* AndroidGameRuntime::getResourcePackRepositoryOnGameThread() const noexcept
     void* const mg      = getGame ? reinterpret_cast<CiPtrFn>(getGame)(ci) : getMinecraftGamePtr(ci, a);
     if (!isSanePtr(mg)) return nullptr;
     if (isCodePtrInImage(a.ciGetResourcePackRepoVa, a)) {
-        void* const rpr = reinterpret_cast<CiPtrFn>(stripTag(a.ciGetResourcePackRepoVa))(ci);
+        void* const rpr = reinterpret_cast<CiPtrFn>(mc::stripTag(a.ciGetResourcePackRepoVa))(ci);
         if (ready(rpr)) {
             return rpr;
         }
@@ -7848,7 +7863,7 @@ void* AndroidGameRuntime::getResourcePackRepositoryOnGameThread() const noexcept
         if (ready(rpr)) return rpr;
     }
     if (isCodePtrInImage(a.mgGetResourcePackRepoVa, a)) {
-        void* const rpr = reinterpret_cast<MgPtrFn>(stripTag(a.mgGetResourcePackRepoVa))(mg);
+        void* const rpr = reinterpret_cast<MgPtrFn>(mc::stripTag(a.mgGetResourcePackRepoVa))(mg);
         if (ready(rpr)) return rpr;
     }
     return nullptr;

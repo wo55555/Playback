@@ -1,4 +1,5 @@
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
+#include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
 
 #include "playback/core/protocol/PacketIds.h"
@@ -913,7 +914,8 @@ struct RuntimeImage {
         auto const*  words = reinterpret_cast<uint64_t const*>(relroRange.start);
         relroSorted.reserve(count);
         for (size_t i = 0; i < count; ++i) {
-            uint64_t const v = words[i];
+            // Only the address lookup index uses normalized keys. RELRO also contains raw constants.
+            uintptr_t const v = mc::stripTag(words[i]);
             if (v != 0) {
                 relroSorted.emplace_back(v, static_cast<uint32_t>(i));
             }
@@ -1016,7 +1018,7 @@ struct RuntimeImage {
 
     [[nodiscard]] bool isReadableAddr(uintptr_t va, size_t len) const noexcept {
         if (va == 0 || len == 0) return false;
-        uintptr_t const clean = va & 0x00FFFFFFFFFFFFFFULL;
+        uintptr_t const clean = mc::stripTag(va);
         if (clean > UINTPTR_MAX - len) return false;
         uintptr_t const end     = clean + len;
         auto            inRange = [clean, end](AddrRange const& r) noexcept {
@@ -1057,7 +1059,7 @@ struct RuntimeImage {
                 if (ad && ad->rd == 16u && ld && ld->rn == 16u && ld->rt == 17u && hasBrX17) {
                     uintptr_t const gotVa = ad->page + static_cast<uintptr_t>(ld->off);
                     if (loadBias != 0 && isReadableAddr(gotVa, sizeof(uintptr_t))) {
-                        uintptr_t const resolved = static_cast<uintptr_t>(readRelroU64(gotVa)) & 0x00FFFFFFFFFFFFFFULL;
+                        uintptr_t const resolved = mc::stripTag(readRelroU64(gotVa));
                         if (resolved != 0) {
                             return resolved;
                         }
@@ -1065,7 +1067,7 @@ struct RuntimeImage {
                 }
             }
         }
-        return targetVa & 0x00FFFFFFFFFFFFFFULL;
+        return mc::stripTag(targetVa);
     }
 
     // Locate the ARM64 .plt stub VA for a dynamically imported symbol via .rela.plt (DT_JMPREL).
@@ -1171,6 +1173,7 @@ struct RuntimeImage {
     }
 
     [[nodiscard]] std::vector<uintptr_t> findRelroRefs(uintptr_t targetVa) const {
+        targetVa = mc::stripTag(targetVa);
         std::vector<uintptr_t> refs;
         auto const             lo =
             std::lower_bound(relroSorted.begin(), relroSorted.end(), targetVa, [](auto const& entry, uintptr_t val) {
@@ -1824,14 +1827,14 @@ struct RuntimeImage {
             for (uintptr_t ref : findRelroRefs(ztsVa)) {
                 if (ref < relroRange.start + 8u) continue;
                 uintptr_t const ztiVa = ref - 8u;
-                uint64_t const  vptr  = readRelroU64(ztiVa);
-                if (vptr == 0 || isText(static_cast<uintptr_t>(vptr)) || isRodata(static_cast<uintptr_t>(vptr))) {
+                uintptr_t const vptr  = mc::stripTag(readRelroU64(ztiVa));
+                if (vptr == 0 || isText(vptr) || isRodata(vptr)) {
                     continue;
                 }
                 for (uintptr_t r2 : findRelroRefs(ztiVa)) {
                     if (r2 < relroRange.start + 8u || r2 + 16u > relroRange.end) continue;
                     int64_t const   offToTop = readRelroI64(r2 - 8u);
-                    uintptr_t const firstFn  = static_cast<uintptr_t>(readRelroU64(r2 + 8u));
+                    uintptr_t const firstFn  = mc::stripTag(readRelroU64(r2 + 8u));
                     if (offToTop <= 0 && isVtableSlotStrict(firstFn)) {
                         uintptr_t const vtVa = r2 + 8u;
                         if (!seenVt.insert(vtVa).second) continue;
@@ -1842,7 +1845,7 @@ struct RuntimeImage {
                         cand.vtable   = vtVa;
                         uintptr_t cur = vtVa;
                         while (cur + 8u <= relroRange.end && cand.slots.size() < 2048u) {
-                            uintptr_t const fn = static_cast<uintptr_t>(readRelroU64(cur));
+                            uintptr_t const fn = mc::stripTag(readRelroU64(cur));
                             if (!isVtableSlotStrict(fn)) break;
                             cand.slots.push_back(fn);
                             cur += 8u;
@@ -1889,8 +1892,8 @@ struct RuntimeImage {
             for (uintptr_t ref : findRelroRefs(ztsVa)) {
                 if (ref < relroRange.start + 8u) continue;
                 uintptr_t const ztiVa = ref - 8u;
-                uint64_t const  vptr  = readRelroU64(ztiVa);
-                if (vptr == 0 || isText(static_cast<uintptr_t>(vptr)) || isRodata(static_cast<uintptr_t>(vptr))) {
+                uintptr_t const vptr  = mc::stripTag(readRelroU64(ztiVa));
+                if (vptr == 0 || isText(vptr) || isRodata(vptr)) {
                     continue;
                 }
                 ztis.push_back(ztiVa);
@@ -2134,13 +2137,12 @@ int phdrCallback(struct dl_phdr_info* info, size_t, void* data) {
     };
     img->cxaPureVirtual          = resolveExtSym("__cxa_pure_virtual");
     img->cxaDeletedVirtual       = resolveExtSym("__cxa_deleted_virtual");
-    constexpr uintptr_t kTagMask = 0x00FFFFFFFFFFFFFFULL;
-    img->jsonIsBoolVa            = resolveExtSym("_ZNK4Json5Value6isBoolEv") & kTagMask;
-    img->jsonCtorBoolVa          = resolveExtSym("_ZN4Json5ValueC1Eb") & kTagMask;
-    img->jsonIsStringVa          = resolveExtSym("_ZNK4Json5Value8isStringEv") & kTagMask;
-    img->jsonAsStringVa =
+    img->jsonIsBoolVa            = mc::stripTag(resolveExtSym("_ZNK4Json5Value6isBoolEv"));
+    img->jsonCtorBoolVa          = mc::stripTag(resolveExtSym("_ZN4Json5ValueC1Eb"));
+    img->jsonIsStringVa          = mc::stripTag(resolveExtSym("_ZNK4Json5Value8isStringEv"));
+    img->jsonAsStringVa          = mc::stripTag(
         resolveExtSym("_ZNK4Json5Value8asStringERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEE")
-        & kTagMask;
+    );
 
     return 0;
 }
@@ -3862,12 +3864,12 @@ void resolveUuidLookup(
                 uintptr_t const vt    = page->page + add->imm;
                 auto const      range = img.relroRange;
                 if (vt < range.start + 16 || vt + 8 > range.end || img.readRelroI64(vt - 16) != 0) break;
-                uintptr_t const ti = img.readRelroU64(vt - 8);
+                uintptr_t const ti = mc::stripTag(img.readRelroU64(vt - 8));
                 if (ti < range.start || ti > range.end - 16) break;
-                auto const name = img.readRodataCstr(img.readRelroU64(ti + 8));
+                auto const name = img.readRodataCstr(mc::stripTag(img.readRelroU64(ti + 8)));
                 if (name && name->find("findPlayerByUUID") != std::string::npos) found = true;
                 for (uintptr_t a = vt; a + 8 <= range.end && a < vt + 256; a += 8) {
-                    auto const method = img.readRelroU64(a);
+                    auto const method = mc::stripTag(img.readRelroU64(a));
                     if (!img.isText(method)) break;
                     if (uuidPredicate(img, method, offsets)) found = true;
                 }
@@ -9100,7 +9102,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
             if (baseCount == 0 || baseCount > 64u) continue;
             if (mgZti + 0x18u + static_cast<uintptr_t>(baseCount) * 16u > img.relroRange.end) continue;
             for (uint32_t i = 0; i < baseCount; ++i) {
-                uintptr_t const baseZti  = static_cast<uintptr_t>(img.readRelroU64(mgZti + 0x18u + i * 16u));
+                uintptr_t const baseZti  = mc::stripTag(img.readRelroU64(mgZti + 0x18u + i * 16u));
                 int64_t const   offFlags = img.readRelroI64(mgZti + 0x20u + i * 16u);
                 for (uintptr_t gZti : igssZtis) {
                     if (baseZti == gZti) {
@@ -9505,11 +9507,11 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
                     && s[target.size()] == '\0') {
                     if (sym.st_shndx != SHN_UNDEF) {
                         uintptr_t const base = (sym.st_shndx == SHN_ABS) ? 0u : img.loadBias;
-                        return (base + static_cast<uintptr_t>(sym.st_value)) & 0x00FFFFFFFFFFFFFFULL;
+                        return mc::stripTag(base + static_cast<uintptr_t>(sym.st_value));
                     }
                     uintptr_t const gotVa = img.loadBias + static_cast<uintptr_t>(r.r_offset);
                     if (img.isReadableAddr(gotVa, sizeof(uintptr_t))) {
-                        return static_cast<uintptr_t>(img.readRelroU64(gotVa)) & 0x00FFFFFFFFFFFFFFULL;
+                        return mc::stripTag(img.readRelroU64(gotVa));
                     }
                 }
             }
@@ -9716,22 +9718,20 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
                         // Primary vtable for curTi: [offset_to_top == 0, curTi, slot0, ...]
                         if (ref >= img.relroRange.start + 8u && ref + 16u <= img.relroRange.end) {
                             int64_t const   offToTop = img.readRelroI64(ref - 8u);
-                            uintptr_t const firstFn  = static_cast<uintptr_t>(img.readRelroU64(ref + 8u));
+                            uintptr_t const firstFn  = mc::stripTag(img.readRelroU64(ref + 8u));
                             if (offToTop == 0 && img.isVtableSlotStrict(firstFn)) {
                                 uintptr_t const vtVa = ref + 8u;
                                 if (vtVa + (targetSlot + 1u) * 8u <= img.relroRange.end) {
                                     bool validVt = true;
                                     for (size_t s = 0u; s <= targetSlot; ++s) {
-                                        uintptr_t const slotFn =
-                                            static_cast<uintptr_t>(img.readRelroU64(vtVa + s * 8u));
+                                        uintptr_t const slotFn = mc::stripTag(img.readRelroU64(vtVa + s * 8u));
                                         if (!img.isVtableSlotStrict(slotFn)) {
                                             validVt = false;
                                             break;
                                         }
                                     }
                                     if (validVt) {
-                                        uintptr_t const fn =
-                                            static_cast<uintptr_t>(img.readRelroU64(vtVa + targetSlot * 8u));
+                                        uintptr_t const fn = mc::stripTag(img.readRelroU64(vtVa + targetSlot * 8u));
                                         if (img.isText(fn) && !img.isPltStub(fn)) {
                                             uniqueVas.insert(fn);
                                         }
@@ -9743,8 +9743,8 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
                         // Derived __si_class_type_info: [vptr, name, base_type == curTi]
                         if (ref >= img.relroRange.start + 0x10u && ref + 8u <= img.relroRange.end) {
                             uintptr_t const ti      = ref - 0x10u;
-                            uintptr_t const vptr    = static_cast<uintptr_t>(img.readRelroU64(ti));
-                            uintptr_t const namePtr = static_cast<uintptr_t>(img.readRelroU64(ti + 8u));
+                            uintptr_t const vptr    = mc::stripTag(img.readRelroU64(ti));
+                            uintptr_t const namePtr = mc::stripTag(img.readRelroU64(ti + 8u));
                             if (isPlausibleTiVptr(vptr) && isValidZtsPtr(namePtr) && visitedTi.insert(ti).second) {
                                 queue.push_back(ti);
                             }
@@ -9761,14 +9761,13 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
                             uint32_t const baseCount = img.readRelroU32(ti + 0x14u);
                             if (flags > 0x3u || baseCount <= k || baseCount > 16u) continue;
                             if (ti + 0x18u + static_cast<size_t>(baseCount) * 0x10u > img.relroRange.end) continue;
-                            uintptr_t const vptr    = static_cast<uintptr_t>(img.readRelroU64(ti));
-                            uintptr_t const namePtr = static_cast<uintptr_t>(img.readRelroU64(ti + 8u));
+                            uintptr_t const vptr    = mc::stripTag(img.readRelroU64(ti));
+                            uintptr_t const namePtr = mc::stripTag(img.readRelroU64(ti + 8u));
                             if (!isPlausibleTiVptr(vptr) || !isValidZtsPtr(namePtr)) continue;
                             bool basesValid = true;
                             for (uint32_t b = 0u; b < baseCount; ++b) {
-                                uintptr_t const bTi = static_cast<uintptr_t>(
-                                    img.readRelroU64(ti + 0x18u + static_cast<size_t>(b) * 0x10u)
-                                );
+                                uintptr_t const bTi =
+                                    mc::stripTag(img.readRelroU64(ti + 0x18u + static_cast<size_t>(b) * 0x10u));
                                 if (bTi < img.relroRange.start || bTi + 0x10u > img.relroRange.end) {
                                     basesValid = false;
                                     break;
@@ -10053,9 +10052,9 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
                         } else if (!st || st->rt != reg || st->off != 0) continue;
                         if (vt < img.relroRange.start + 16u || vt + 0x38u > img.relroRange.end) break;
                         if (img.readRelroI64(vt - 16u) != 0) break;
-                        auto const ti = static_cast<uintptr_t>(img.readRelroU64(vt - 8u)) & 0x00FFFFFFFFFFFFFFULL;
+                        auto const ti = mc::stripTag(img.readRelroU64(vt - 8u));
                         if (!img.isReadableAddr(ti, 16u)) break;
-                        auto const raw  = static_cast<uintptr_t>(img.readRelroU64(vt + 0x30u)) & 0x00FFFFFFFFFFFFFFULL;
+                        auto const raw  = mc::stripTag(img.readRelroU64(vt + 0x30u));
                         auto const exec = img.resolveVeneer(raw);
                         if (img.isText(exec) && !img.isPltStub(exec)) {
                             result.insert(exec);
@@ -10486,8 +10485,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
                         for (size_t k = 0u; k < 16u; ++k) {
                             uintptr_t const entryVa = addr + k * 8u;
                             if (entryVa + 8u > img.relroRange.end) break;
-                            uintptr_t const rawFn =
-                                static_cast<uintptr_t>(img.readRelroU64(entryVa)) & 0x00FFFFFFFFFFFFFFULL;
+                            uintptr_t const rawFn  = mc::stripTag(img.readRelroU64(entryVa));
                             uintptr_t const slotFn = img.resolveVeneer(rawFn);
                             if (!img.isText(slotFn) || img.isPltStub(slotFn)) break;
 
@@ -11094,8 +11092,7 @@ void resolveScopedItemRegistryAnchors(RuntimeImage const& img, AndroidGameAnchor
             };
 
             for (uintptr_t vtAddr : visitedTables) {
-                uintptr_t const rawFn =
-                    static_cast<uintptr_t>(img.readRelroU64(vtAddr + 0x30u)) & 0x00FFFFFFFFFFFFFFULL;
+                uintptr_t const rawFn = mc::stripTag(img.readRelroU64(vtAddr + 0x30u));
                 uintptr_t const slot6 = img.resolveVeneer(rawFn);
                 if (!img.isText(slot6) || img.isPltStub(slot6)) continue;
 
