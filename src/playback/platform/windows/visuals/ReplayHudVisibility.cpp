@@ -1,11 +1,9 @@
 #include "playback/visuals/ReplayHudVisibility.h"
 
-#include "playback/exporting/ExportActivity.h"
-#include "playback/platform/windows/Playback.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
-#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
+#include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/screen/MainMenuHooks.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 #include "playback/platform/windows/visuals/ReplayHudHooks.h"
 
 #include "ll/api/memory/Hook.h"
@@ -57,16 +55,8 @@ std::atomic<uint32_t>              gLastHiddenMask{UnknownMask};
 
 // The editor, its preview and the export all run inside the replay session.
 bool pcReplayHudContextActive() noexcept {
-    auto* session = replay::tryActiveReplaySession();
-    return Playback::getInstance().isReplayMode() || (session && session->isActive())
-        || exporting::isExportActivityActive();
+    return platform::windows::mc::simulationMode().isolated;
 }
-
-struct ReplayHudContextProbeRegistrar {
-    ReplayHudContextProbeRegistrar() noexcept { setReplayHudContextProbe(&pcReplayHudContextActive); }
-};
-
-ReplayHudContextProbeRegistrar const gReplayHudContextProbeRegistrar{};
 
 // The pack negates these, so a binding that never got registered leaves the vanilla HUD untouched.
 void registerBindings(HudScreenController& ctrl) {
@@ -145,6 +135,7 @@ bool tickHooked    = false;
 bool nameTagHooked = false;
 
 bool removeHudVisibilityHooks() {
+    setReplayHudContextProbe(nullptr);
     gHudVisibilityCallbacks.close();
     if (nameTagHooked) nameTagHooked = !NameTagVisibilityHook::unhook();
     if (tickHooked) tickHooked = !HudVisibilityTickHook::unhook();
@@ -160,21 +151,22 @@ bool removeHudVisibilityHooks() {
 void hookReplayHudVisibility(bool enable) {
     if (enable) {
         if (!gHudVisibilityCallbacks.active() && !gHudVisibilityCallbacks.idle()) {
-            ports::logError("Cannot reactivate replay HUD visibility while previous callbacks are outstanding");
+            log::error(game::activeContext(), "Cannot reactivate replay HUD visibility while previous callbacks are outstanding");
             return;
         }
         if (!bindHooked) bindHooked = HudVisibilityBindHook::hook() == 0;
         if (!tickHooked) tickHooked = HudVisibilityTickHook::hook() == 0;
         if (!nameTagHooked) nameTagHooked = NameTagVisibilityHook::hook() == 0;
+        setReplayHudContextProbe(&pcReplayHudContextActive);
         gHudVisibilityCallbacks.open();
         if (!bindHooked || !tickHooked) {
-            ports::logWarn("Replay HUD element toggles are unavailable");
+            log::warn(game::activeContext(), "Replay HUD element toggles are unavailable");
         }
         if (!nameTagHooked) {
-            ports::logWarn("Replay name tag visibility toggles are unavailable");
+            log::warn(game::activeContext(), "Replay name tag visibility toggles are unavailable");
         }
     } else if (!platform::windows::tryUnhookReplayHudVisibility()) {
-        ports::logWarn("Failed to remove replay HUD visibility hooks");
+        log::warn(game::activeContext(), "Failed to remove replay HUD visibility hooks");
     }
 }
 

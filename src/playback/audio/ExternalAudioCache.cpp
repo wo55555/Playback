@@ -2,8 +2,8 @@
 #include "ExternalAudioMixer.h"
 #include "WavDecode.h"
 
-#include "playback/core/util/PathUtf8.h"
-#include "playback/ports/AudioFileDecoder.h"
+#include "playback/utils/PathUtf8.h"
+#include "playback/media/AudioFileDecoder.h"
 
 #include <algorithm>
 #include <condition_variable>
@@ -323,12 +323,8 @@ std::shared_ptr<DecodedAudioAsset const> loadAudioFileSync(std::string const& ut
         return makeFailedAsset(utf8Path, wavResult.errorMessage);
     }
 
-    auto* decoder = ports::tryAudioFileDecoder();
-    if (!decoder) {
-        return makeFailedAsset(utf8Path, "Platform audio decoder unavailable");
-    }
-    ports::DecodedPcmStream stream;
-    if (auto decodeErr = decoder->decodeFile(*maybePath, stream, MaxDecodedFrames); decodeErr.has_value()) {
+    media::DecodedPcmStream stream;
+    if (auto decodeErr = media::decodeFile(*maybePath, stream, MaxDecodedFrames); decodeErr.has_value()) {
         return makeFailedAsset(utf8Path, std::move(*decodeErr));
     }
     if (auto normErr = normalizePcmToDecodedAsset(stream.pcmInterleaved, stream.sampleRate, stream.channels, *asset);

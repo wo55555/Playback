@@ -1,0 +1,127 @@
+#pragma once
+
+#include "playback/core/protocol/PacketModels.h"
+
+#include "playback/core/protocol/BedrockWireCodec.h"
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace playback::core::protocol {
+
+struct ActorSpawnIds {
+    int64_t  uniqueId{0};
+    uint64_t runtimeId{0};
+};
+
+[[nodiscard]] std::optional<StartGameIdentity> parseStartGameIdentity(std::string_view payload) noexcept;
+
+[[nodiscard]] bool parseStartGameEnvironment(std::string_view payload, StartGameEnvironmentValues& out) noexcept;
+
+[[nodiscard]] std::optional<AddPlayerHeader> parseAddPlayerHeader(std::string_view payload) noexcept;
+
+[[nodiscard]] std::string encodeMinimalAddPlayer(MinimalAddPlayerSpec const& spec);
+
+[[nodiscard]] bool parsePlayerListEntries(std::string_view payload, std::vector<PlayerListEntrySummary>& out) noexcept;
+
+[[nodiscard]] LocalPlayerRemapResult remapLocalPlayerPacket(
+    uint16_t                    packetId,
+    std::string_view            payload,
+    LocalPlayerRemapSpec const& spec,
+    std::optional<uint32_t>     serializationMode = std::nullopt
+);
+
+[[nodiscard]] PacketTransformResult
+setPlayerSkinTrusted(std::string_view payload, bool trusted, std::optional<uint32_t> serializationMode = std::nullopt);
+
+[[nodiscard]] PacketTransformResult setPlayerListSkinsTrusted(
+    std::string_view        payload,
+    bool                    trusted,
+    std::optional<uint32_t> serializationMode = std::nullopt
+);
+
+[[nodiscard]] std::string encodeMovePlayer(MovePlayerSpec const& spec);
+
+[[nodiscard]] std::string encodeMoveAbsoluteActor(MoveAbsoluteActorSpec const& spec);
+
+[[nodiscard]] std::optional<LevelChunkHeader> parseLevelChunkHeader(std::string_view payload) noexcept;
+
+[[nodiscard]] bool parseSubChunkPacket(std::string_view payload, DecodedSubChunkPacket& out);
+
+[[nodiscard]] std::string encodeSubChunkPacket(
+    int32_t                            dimension,
+    int32_t                            centerX,
+    int32_t                            centerY,
+    int32_t                            centerZ,
+    std::span<SubChunkEntryData const> entries
+);
+
+[[nodiscard]] bool parseSubChunkPacketEntries(std::string_view payload, std::vector<SubChunkEntryData>& out);
+
+[[nodiscard]] std::optional<DecodedSubChunkRequest> decodeSubChunkRequestPacket(std::string_view payload) noexcept;
+
+[[nodiscard]] std::string encodeSubChunkResponsePacket(
+    int32_t                                                                        dimension,
+    int32_t                                                                        centerX,
+    int32_t                                                                        centerY,
+    int32_t                                                                        centerZ,
+    std::span<SubChunkRequestOffset const>                                         offsets,
+    std::unordered_map<SubChunkCoord, SubChunkEntryData, SubChunkCoordHash> const& index,
+    std::size_t*                                                                   outMatchedCount = nullptr,
+    std::size_t*                                                                   outAllAirCount  = nullptr
+);
+
+[[nodiscard]] EncodedPersistentChunkPackets
+encodePersistentChunkPackets(core::format::PersistentChunkColumn const& col);
+
+[[nodiscard]] std::optional<int32_t> extractPacketDimension(uint16_t packetId, std::string_view payload) noexcept;
+
+[[nodiscard]] std::optional<SetTimePacketView> parseSetTime(std::string_view payload) noexcept;
+
+[[nodiscard]] std::optional<LevelEventPacketView> parseLevelEvent(std::string_view payload) noexcept;
+
+[[nodiscard]] std::optional<GameRulesChangedPacketView> parseGameRulesChanged(std::string_view payload) noexcept;
+
+[[nodiscard]] std::string encodeGameRulesChanged(std::span<GameRuleEntry const> rules);
+
+[[nodiscard]] std::optional<AddActorHeader> parseAddActorHeader(std::string_view payload) noexcept;
+
+// AddItemActor and AddPainting share a ZigZag unique ID and an unsigned runtime ID prefix.
+[[nodiscard]] std::optional<ActorSpawnIds> parseActorSpawnIds(std::string_view payload) noexcept;
+
+[[nodiscard]] inline std::optional<ActorSpawnIds> parseAddItemActor(std::string_view payload) noexcept {
+    return parseActorSpawnIds(payload);
+}
+
+[[nodiscard]] inline std::optional<ActorSpawnIds> parseAddPainting(std::string_view payload) noexcept {
+    return parseActorSpawnIds(payload);
+}
+
+[[nodiscard]] std::optional<int64_t> parseRemoveActorUniqueId(std::string_view payload) noexcept;
+[[nodiscard]] std::string            encodeRemoveActor(int64_t uniqueId);
+
+[[nodiscard]] std::optional<SetDisplayObjectiveHeader>
+parseSetDisplayObjectiveHeader(std::string_view payload) noexcept;
+
+[[nodiscard]] std::optional<std::string> parseRemoveObjectiveName(std::string_view payload) noexcept;
+
+[[nodiscard]] std::string encodeRemoveObjective(std::string_view objectiveName);
+
+[[nodiscard]] std::optional<ContainerOpenHeader> parseContainerOpenHeader(std::string_view payload) noexcept;
+
+[[nodiscard]] std::optional<ContainerCloseHeader> parseContainerCloseHeader(std::string_view payload) noexcept;
+
+[[nodiscard]] std::string encodeContainerClose(int8_t containerId, int8_t containerType, bool serverInitiatedClose);
+
+[[nodiscard]] std::optional<UpdateTradeHeader> parseUpdateTradeHeader(std::string_view payload) noexcept;
+
+[[nodiscard]] std::optional<UpdateEquipHeader> parseUpdateEquipHeader(std::string_view payload) noexcept;
+
+[[nodiscard]] std::optional<ChangeDimensionTarget> parseChangeDimension(std::string_view payload) noexcept;
+} // namespace playback::core::protocol

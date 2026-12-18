@@ -14,14 +14,13 @@ SensitivePacketDecision DeferredSensitivePacketQueue::processIncoming(
     uint16_t                           packetId,
     std::string&                       payload,
     std::optional<uint32_t>            serializationMode,
-    ports::LocalPlayerRemapSpec const& spec,
-    ports::IPacketCodec const&         codec,
+    protocol::LocalPlayerRemapSpec const& spec,
     std::optional<int32_t>             stagedDimensionId
 ) {
-    using Status = ports::LocalPlayerRemapStatus;
+    using Status = protocol::LocalPlayerRemapStatus;
     if (!isLocalPlayerRemapPacket(packetId)) return SensitivePacketDecision::PassThrough;
 
-    auto remap = codec.remapLocalPlayerPacket(packetId, payload, spec, serializationMode);
+    auto remap = protocol::remapLocalPlayerPacket(packetId, payload, spec, serializationMode);
     switch (remap.status) {
     case Status::NotApplicable:
     case Status::NotMatched:
@@ -53,18 +52,17 @@ SensitivePacketDecision DeferredSensitivePacketQueue::processIncoming(
 }
 
 void DeferredSensitivePacketQueue::drainResolved(
-    ports::LocalPlayerRemapSpec const&           spec,
-    ports::IPacketCodec const&                   codec,
+    protocol::LocalPlayerRemapSpec const&           spec,
     std::vector<core::format::SerializedPacket>& outReady
 ) {
-    using Status = ports::LocalPlayerRemapStatus;
+    using Status = protocol::LocalPlayerRemapStatus;
     for (auto it = mQueue.begin(); it != mQueue.end();) {
         if (it->stagedDimensionId.has_value()) {
             ++it;
             continue;
         }
         auto const bytes = it->payload.size();
-        auto       remap = codec.remapLocalPlayerPacket(it->packetId, it->payload, spec, it->serializationMode);
+        auto       remap = protocol::remapLocalPlayerPacket(it->packetId, it->payload, spec, it->serializationMode);
         switch (remap.status) {
         case Status::Remapped:
             outReady.push_back({it->packetId, std::move(remap.payload)});

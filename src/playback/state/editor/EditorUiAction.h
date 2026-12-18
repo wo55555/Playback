@@ -2,11 +2,11 @@
 
 #include "playback/core/ui/CompositionGuides.h"
 #include "playback/core/ui/DisplayMetrics.h"
+#include "playback/core/ui/HostTypes.h"
 #include "playback/exporting/ExportPageModel.h"
-#include "playback/ports/PlatformHost.h"
 #include "playback/state/EditorAction.h"
 #include "playback/state/editor/EditorUiState.h"
-#include "playback/state/feedback/FeedbackState.h"
+#include "playback/state/FeedbackState.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 
 #include <cstddef>
@@ -103,7 +103,7 @@ struct SetLayoutPreference {
 };
 
 struct SetSimulatedInputMode {
-    std::optional<ports::InputMode> mode{};
+    std::optional<core::ui::InputMode> mode{};
 };
 
 struct SetInspectorDrawerOpen {

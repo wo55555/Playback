@@ -1,20 +1,19 @@
 #pragma once
 
-#include "playback/configuration/Config.h"
-#include "playback/ports/IPreferencesStore.h"
+#include "playback/configuration/PreferencesStore.h"
 
 #include <mutex>
 
 namespace playback::state {
 
-class FilePreferencesStore final : public ports::IPreferencesStore {
+class FilePreferencesStore final {
 public:
-    [[nodiscard]] ports::EditorLayoutPreferences loadEditorLayout() override;
-    void                                         saveEditorLayout(ports::EditorLayoutPreferences const& prefs) override;
-    [[nodiscard]] configuration::RecordingIndicatorPosition loadRecordingIndicator() override;
-    void saveRecordingIndicator(configuration::RecordingIndicatorPosition position) override;
-    [[nodiscard]] ports::ReplayPreferences loadReplayPreferences() override;
-    void                                   saveReplayPreferences(ports::ReplayPreferences const& prefs) override;
+    [[nodiscard]] configuration::EditorLayoutPreferences loadEditorLayout();
+    void saveEditorLayout(configuration::EditorLayoutPreferences const& prefs);
+    [[nodiscard]] configuration::RecordingIndicatorPosition loadRecordingIndicator();
+    void saveRecordingIndicator(configuration::RecordingIndicatorPosition position);
+    [[nodiscard]] configuration::ReplayPreferences loadReplayPreferences();
+    void                                           saveReplayPreferences(configuration::ReplayPreferences const& prefs);
 
 private:
     std::mutex mMutex;

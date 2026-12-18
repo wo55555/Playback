@@ -1,7 +1,7 @@
 #pragma once
 
 #include "playback/core/format/PlaybackChunkCodec.h"
-#include "playback/ports/PacketCodec.h"
+#include "playback/core/protocol/PacketCodec.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -37,13 +37,11 @@ public:
         uint16_t                           packetId,
         std::string&                       payload,
         std::optional<uint32_t>            serializationMode,
-        ports::LocalPlayerRemapSpec const& spec,
-        ports::IPacketCodec const&         codec,
+        protocol::LocalPlayerRemapSpec const& spec,
         std::optional<int32_t>             stagedDimensionId = std::nullopt
     );
     void drainResolved(
-        ports::LocalPlayerRemapSpec const&           spec,
-        ports::IPacketCodec const&                   codec,
+        protocol::LocalPlayerRemapSpec const&           spec,
         std::vector<core::format::SerializedPacket>& outReady
     );
     void        promoteStagedDimension(int32_t confirmedDimensionId);

@@ -1,4 +1,4 @@
-#include "playback/state/browser/ReplayBrowserViewModel.h"
+#include "playback/state/ReplayBrowserViewModel.h"
 
 #include <chrono>
 #include <cstdint>

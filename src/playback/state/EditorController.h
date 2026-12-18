@@ -1,5 +1,6 @@
 #pragma once
 
+#include "playback/configuration/Config.h"
 #include "playback/state/EditorContext.h"
 #include "playback/state/editing/commands/CommandStack.h"
 #include "playback/state/editing/models/SelectionModel.h"
@@ -13,8 +14,12 @@
 #include <string>
 #include <string_view>
 
-namespace playback::ports {
-class IReplaySession;
+namespace playback::core::replay {
+class Replayer;
+}
+
+namespace playback::exporting {
+class ExportSession;
 }
 
 namespace playback::state {
@@ -28,16 +33,13 @@ struct ReplayFileIdentity {
 
 class EditorController {
 public:
-    explicit EditorController(EditorContext& context, ports::IReplaySession& session);
+    EditorController(EditorContext& context, core::replay::Replayer& session, exporting::ExportSession& exportSession);
     ~EditorController();
 
-    void setRendererAvailable(bool available);
     void reset();
     void openBrowser();
     void closeBrowser();
     void toggleBrowser();
-    void tickExportBeforeClientUpdate();
-    void tickExportDuringGraphics();
     void tick(bool hudVisible);
     void flushProject();
 
@@ -72,7 +74,9 @@ private:
     [[nodiscard]] ReplayBrowserEntry const* findBrowserEntry(std::string_view replayId) const;
 
     EditorContext&                               mContext;
-    ports::IReplaySession&                       mSession;
+    core::replay::Replayer&                      mSession;
+    exporting::ExportSession&                    mExport;
+    configuration::Config                        mConfig;
     bool                                         mBrowserVisible{};
     std::uint64_t                                mBrowserRevision{};
     ReplayBrowserOperation                       mBrowserOperation{ReplayBrowserOperation::None};
@@ -85,8 +89,6 @@ private:
     // View-only: the preview shows the free camera even inside a clip, until a camera is chosen or playback starts.
     bool mPreviewFreeView{false};
     int  mProjectTotalTicks{-1};
-    bool mExportTickedBeforeClientUpdate{};
-    bool mExportTickReentered{};
 
     struct PendingUnsavedProject {
         std::string                           projectPath;

@@ -2,7 +2,7 @@
 
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/format/PlaybackMeta.h"
-#include "playback/ports/ZipArchive.h"
+#include "playback/io/ZipArchive.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -67,12 +67,10 @@ public:
     PlaybackArchiveReader()  = default;
     ~PlaybackArchiveReader() = default;
 
-    [[nodiscard]] bool
-         open(ports::IZipArchive& zip, std::filesystem::path const& filePath, std::string* error = nullptr);
-    void close();
+    [[nodiscard]] bool open(std::filesystem::path const& filePath, std::string* error = nullptr);
+    void               close();
 
     [[nodiscard]] bool                           isOpen() const noexcept { return mIsOpen; }
-    [[nodiscard]] ports::IZipArchive const*      zipArchive() const noexcept { return mZip; }
     [[nodiscard]] std::filesystem::path const&   filePath() const noexcept { return mFilePath; }
     [[nodiscard]] PlaybackMeta const&            meta() const noexcept { return mMeta; }
     [[nodiscard]] PlaybackSnapshotContext const& initialContext() const noexcept { return mInitialContext; }
@@ -142,11 +140,10 @@ private:
     [[nodiscard]] bool
     loadNextCacheSlice(char const* directoryName, CacheDirectoryState& state, bool& outNotFound, std::string* error);
 
-    bool                         mIsOpen{false};
-    ports::IZipArchive const*    mZip{nullptr};
-    std::filesystem::path        mFilePath;
-    PlaybackMeta                 mMeta{};
-    PlaybackSnapshotContext      mInitialContext{};
+    bool                                 mIsOpen{false};
+    std::filesystem::path                mFilePath;
+    PlaybackMeta                         mMeta{};
+    PlaybackSnapshotContext              mInitialContext{};
     std::vector<ChunkDescriptor>         mChunks;
     std::vector<PlaybackSnapshotContext> mSnapshotContexts;
     int                                  mCurrentChunkIndex{-1};

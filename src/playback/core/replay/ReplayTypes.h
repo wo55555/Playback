@@ -1,5 +1,8 @@
 #pragma once
 
+#include "playback/core/replay/WorldDriverTypes.h"
+#include "playback/keyframe/CameraRenderState.h"
+
 #include <array>
 #include <charconv>
 #include <cstdint>
@@ -10,6 +13,31 @@
 #include <system_error>
 
 namespace playback::core::replay {
+
+using ReplayEntityInfo          = WorldEntitySnapshot;
+using ReplaySessionCapabilities = ReplayCapabilities;
+using LivePose                  = LivePoseSample;
+
+enum class ReplayExportTickState : uint8_t { Unavailable, Waiting, Ready, Invalid, Failed };
+
+struct ReplayPlayerInfo {
+    std::string uuid, name;
+    bool        recorder{}, present{};
+};
+
+struct CapturedCameraPose {
+    double x{}, y{}, z{};
+    float  yaw{}, pitch{}, roll{}, fov{70.f};
+
+    [[nodiscard]] keyframe::CameraRenderState toRenderState() const noexcept {
+        return {static_cast<float>(x), static_cast<float>(y), static_cast<float>(z), yaw, pitch, roll, fov};
+    }
+};
+
+struct OrbitCameraSnapshot {
+    model::Vec3 offset{};
+    float       distance{4.f}, yaw{}, pitch{}, fov{70.f};
+};
 
 inline constexpr std::string_view EntityChoicePrefix = "entity:";
 

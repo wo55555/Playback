@@ -6,7 +6,7 @@
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayScoreboardTracker.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
-#include "playback/packet/PacketLifecycle.h"
+#include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/ports/PacketCodec.h"
 
 #include <array>

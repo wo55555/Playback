@@ -2,12 +2,10 @@
 
 #include "playback/core/recording/RecordingTypes.h"
 #include "playback/game/Client.h"
-#include "playback/ports/IRecordingBackend.h"
+#include "playback/game/World.h"
 
-#include <cstddef>
 #include <cstdint>
 #include <string>
-#include <utility>
 
 namespace playback::core::recording {
 
@@ -17,11 +15,12 @@ struct SessionReadinessResult {
 };
 
 [[nodiscard]] inline RecordingDimensionInfo
-resolveRecordingDimensionInfo(int32_t dimensionId, game::SessionState const* runtimeDim) {
+resolveRecordingDimensionInfo(int32_t dimensionId, game::DimensionProfile const* runtimeDim = nullptr) {
     if (dimensionId < 0) return {dimensionId, -64, 320, {}, false, true};
+    if (runtimeDim && runtimeDim->dimensionId != dimensionId) runtimeDim = nullptr;
 
-    bool const hasRange = runtimeDim && runtimeDim->hasDimensionHeightRange
-                       && runtimeDim->dimensionMinHeight < runtimeDim->dimensionMaxHeight;
+    bool const hasRange = runtimeDim
+                       && protocol::DimensionHeightBounds::validRange(runtimeDim->bounds.minY, runtimeDim->bounds.maxY);
     RecordingDimensionInfo info;
     switch (dimensionId) {
     case 0:
@@ -39,11 +38,11 @@ resolveRecordingDimensionInfo(int32_t dimensionId, game::SessionState const* run
         break;
     }
     if (hasRange) {
-        info.minHeight = runtimeDim->dimensionMinHeight;
-        info.maxHeight = runtimeDim->dimensionMaxHeight;
+        info.minHeight = runtimeDim->bounds.minY;
+        info.maxHeight = runtimeDim->bounds.maxY;
     }
-    if (runtimeDim && !runtimeDim->dimensionName.empty()) info.name = runtimeDim->dimensionName;
-    if (runtimeDim) info.degradedDimensionRange = runtimeDim->degradedDimensionRange;
+    if (runtimeDim && !runtimeDim->name.empty()) info.name = runtimeDim->name;
+    if (runtimeDim) info.degradedDimensionRange = runtimeDim->bounds.degraded;
     return info;
 }
 
@@ -58,66 +57,8 @@ evaluateSnapshotReadiness(game::SessionState const& session, bool pendingDimensi
     if (!session.playerAvailable || !session.clientAvailable || !session.readyToRender) {
         return {waiting, "Waiting for local player and renderer readiness"};
     }
-    if (session.dimensionId < 0) return {waiting, "Waiting for valid local dimension"};
+    if (session.guard.dimensionId < 0) return {waiting, "Waiting for valid local dimension"};
     return {};
-}
-
-// Compatibility for callers still publishing dimension transition snapshots.
-struct SnapshotReadinessResult {
-    ports::RecordingSnapshotStatus status{ports::RecordingSnapshotStatus::Ready};
-    std::string                    reason;
-};
-
-[[nodiscard]] inline ports::RecordingDimensionInfo
-resolveRecordingDimensionInfo(int32_t dimensionId, ports::DimensionTransitionSnapshot const* runtimeDim = nullptr) {
-    game::SessionState session;
-    if (runtimeDim) {
-        session.hasDimensionHeightRange = runtimeDim->dimensionMinHeight && runtimeDim->dimensionMaxHeight;
-        session.dimensionMinHeight      = runtimeDim->dimensionMinHeight.value_or(0);
-        session.dimensionMaxHeight      = runtimeDim->dimensionMaxHeight.value_or(0);
-        session.dimensionName           = runtimeDim->dimensionName;
-    }
-    auto info = resolveRecordingDimensionInfo(dimensionId, runtimeDim ? &session : nullptr);
-    return {
-        info.dimensionId,
-        info.minHeight,
-        info.maxHeight,
-        std::move(info.name),
-        info.valid,
-        info.degradedDimensionRange
-    };
-}
-
-[[nodiscard]] inline ports::RecordingDimensionInfo resolveRecordingDimensionInfo(int32_t dimensionId, std::nullptr_t) {
-    return resolveRecordingDimensionInfo(dimensionId);
-}
-
-[[nodiscard]] inline SnapshotReadinessResult evaluateSnapshotReadiness(
-    bool                                      inWorld,
-    ports::DimensionTransitionSnapshot const& dimSnap,
-    bool                                      pendingDimensionSnapshot
-) {
-    game::SessionState session;
-    session.inWorld                = inWorld;
-    session.loadingScreenVisible   = dimSnap.loadingScreenVisible;
-    session.waitingForDimensionAck = dimSnap.waitingForAck;
-    session.playerAvailable        = dimSnap.playerAvailable;
-    session.clientAvailable        = dimSnap.clientAvailable;
-    session.readyToRender          = dimSnap.readyToRender;
-    session.dimensionId            = dimSnap.localDimensionId;
-    auto result                    = evaluateSnapshotReadiness(session, pendingDimensionSnapshot);
-    using Status                   = ports::RecordingSnapshotStatus;
-    switch (result.status) {
-    case RecordingSnapshotStatus::Ready:
-        return {};
-    case RecordingSnapshotStatus::Pending:
-        return {Status::Pending, std::move(result.reason)};
-    case RecordingSnapshotStatus::NotReady:
-        return {Status::NotReady, std::move(result.reason)};
-    case RecordingSnapshotStatus::Failed:
-        return {Status::Failed, std::move(result.reason)};
-    }
-    return {Status::Failed, "Unknown snapshot status"};
 }
 
 } // namespace playback::core::recording

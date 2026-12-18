@@ -3,7 +3,7 @@
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/editor/ui/EditorFrameContext.h"
 #include "playback/editor/ui/components/Splitter.h"
-#include "playback/editor/ui/menus/EditorMenuBar.h"
+#include "playback/editor/ui/EditorMenuBar.h"
 #include "playback/editor/ui/panels/DetailsPanel.h"
 #include "playback/editor/ui/panels/EditorModalHost.h"
 #include "playback/editor/ui/panels/StatusPanel.h"

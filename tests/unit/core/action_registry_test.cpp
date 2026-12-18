@@ -1,4 +1,4 @@
-#include "playback/core/action/ActionRegistry.h"
+#include "playback/core/format/ActionRegistry.h"
 
 #include <cstddef>
 #include <cstdint>

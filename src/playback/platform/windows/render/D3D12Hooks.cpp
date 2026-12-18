@@ -7,7 +7,7 @@
 #include "playback/platform/windows/game/sym/GameSymbols.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/render/ImGuiRenderer.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 #include "playback/profiles/ActiveProfile.h"
 
 #include "ll/api/memory/Hook.h"
@@ -80,7 +80,7 @@ void logDetourFailure(std::string_view message) noexcept {
         std::scoped_lock   lock(mutex);
         if (last == message) return;
         last = message;
-        ports::logError("Replay editor frame failed: {}", message);
+        playback::log::error(game::activeContext(), "Replay editor frame failed: {}", message);
     } catch (...) {}
 }
 
@@ -331,7 +331,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     ActiveRendererInitDetour activeDetour;
     if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !gImGuiRenderer.beforeRendererReset()) {
-        ports::logError("D3D12 reset: overlay GPU work did not drain; preview/capture remain suspended");
+        playback::log::error(game::activeContext(), "D3D12 reset: overlay GPU work did not drain; preview/capture remain suspended");
     }
     origin(swapChainReset);
 }
@@ -364,7 +364,7 @@ LL_TYPE_INSTANCE_HOOK(
     ActiveRendererInitDetour activeDetour;
     gD3D12RendererActive.store(false, std::memory_order_release);
     if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !gImGuiRenderer.beforeRendererReset(true)) {
-        ports::logError("D3D12 shutdown: overlay GPU work did not drain");
+        playback::log::error(game::activeContext(), "D3D12 shutdown: overlay GPU work did not drain");
     }
     if (auto* const swapChain = static_cast<IDXGISwapChain*>(this->m_swapChain)) {
         unbindSwapChainQueue(swapChain);
@@ -382,7 +382,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     ActiveRendererInitDetour activeDetour;
     if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !hookD3D12(true)) {
-        ports::logError("Unable to install replay ImGui timeline hooks before D3D12 renderer initialization");
+        playback::log::error(game::activeContext(), "Unable to install replay ImGui timeline hooks before D3D12 renderer initialization");
     }
     bool const initialized = origin(init);
     gD3D12RendererActive.store(initialized, std::memory_order_release);
@@ -406,7 +406,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     ActiveRendererInitDetour activeDetour;
     if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !gImGuiRenderer.beforeRendererReset()) {
-        ports::logError("D3D11 reset: overlay GPU work did not drain; preview/capture remain suspended");
+        playback::log::error(game::activeContext(), "D3D11 reset: overlay GPU work did not drain; preview/capture remain suspended");
     }
     origin();
 }
@@ -439,7 +439,7 @@ struct RendererD3D11ShutdownHook
     void detour() {
         ActiveRendererInitDetour activeDetour;
         if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !gImGuiRenderer.beforeRendererReset(true)) {
-            ports::logError("D3D11 shutdown: overlay GPU work did not drain");
+            playback::log::error(game::activeContext(), "D3D11 shutdown: overlay GPU work did not drain");
         }
         this->origin();
     }
@@ -456,7 +456,7 @@ struct RendererD3D11InitHook
     bool detour(bgfx::Init const& init) {
         ActiveRendererInitDetour activeDetour;
         if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !hookD3D12(true)) {
-            ports::logError("Unable to install replay ImGui timeline hooks before D3D11 renderer initialization");
+            playback::log::error(game::activeContext(), "Unable to install replay ImGui timeline hooks before D3D11 renderer initialization");
         }
         bool const initialized = this->origin(init);
         if (initialized) {
@@ -479,7 +479,7 @@ struct BgfxInitFinalizeHook
     bool detour() {
         ActiveRendererInitDetour activeDetour;
         if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !hookD3D12(true)) {
-            ports::logError("Unable to install replay ImGui timeline hooks before BGFX renderer initialization");
+            playback::log::error(game::activeContext(), "Unable to install replay ImGui timeline hooks before BGFX renderer initialization");
         }
         bool const initialized = this->origin();
         if (initialized && !gRendererInitHookStopping.load(std::memory_order_acquire)) {
@@ -499,7 +499,7 @@ struct BgfxShutdownBeginDirectHook
     void detour() {
         ActiveRendererInitDetour activeDetour;
         if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !gImGuiRenderer.beforeRendererReset(true)) {
-            ports::logError("BGFX shutdown: overlay GPU work did not drain");
+            playback::log::error(game::activeContext(), "BGFX shutdown: overlay GPU work did not drain");
         }
         this->origin();
     }
@@ -515,7 +515,7 @@ struct BgfxShutdownBeginSymbolHook
     void detour() {
         ActiveRendererInitDetour activeDetour;
         if (!gRendererInitHookStopping.load(std::memory_order_acquire) && !gImGuiRenderer.beforeRendererReset(true)) {
-            ports::logError("BGFX shutdown: overlay GPU work did not drain");
+            playback::log::error(game::activeContext(), "BGFX shutdown: overlay GPU work did not drain");
         }
         this->origin();
     }
@@ -645,7 +645,7 @@ bool hookRendererInit(bool enable) {
         auto installHook = [&](bool& installed, bool (*hookFn)(), bool (*unhookFn)(), char const* errorMsg = nullptr) {
             if (installed) return true;
             if (!hookFn()) {
-                if (errorMsg) ports::logError("{}", errorMsg);
+                if (errorMsg) playback::log::error(game::activeContext(), "{}", errorMsg);
                 rollbackCall();
                 return false;
             }
@@ -814,11 +814,11 @@ bool hookD3D12(bool enable) {
 
     gTimelineHooksStopping.store(true, std::memory_order_release);
     if (!waitForActiveDetours()) {
-        ports::logError("Timed out while waiting for replay ImGui timeline detours to finish");
+        playback::log::error(game::activeContext(), "Timed out while waiting for replay ImGui timeline detours to finish");
         return false;
     }
     if (!gImGuiRenderer.shutdown()) {
-        ports::logError("Unable to release replay ImGui timeline resources during shutdown");
+        playback::log::error(game::activeContext(), "Unable to release replay ImGui timeline resources during shutdown");
         return false;
     }
     return true;

@@ -1,14 +1,13 @@
 #include "WindowsChunkMutationBarrier.h"
-#include "WindowsNativeCaptureEvents.h"
 #include "WindowsRecordingHooksInternal.h"
 
 #include "playback/core/protocol/PacketIds.h"
-#include "playback/packet/PacketLifecycle.h"
+#include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/platform/windows/game/Services.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
-#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
+#include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/runtime/VtablePatch.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 #include "ll/api/memory/Hook.h"
 #include "ll/api/memory/Memory.h"
@@ -16,27 +15,19 @@
 #include "mc/client/network/ClientNetworkHandler.h"
 #include "mc/client/network/LegacyClientNetworkHandler.h"
 #include "mc/deps/core/utility/BinaryStream.h"
-#include "mc/deps/core/utility/ReadOnlyBinaryStream.h"
 #include "mc/network/IPacketHandlerDispatcher.h"
 #include "mc/network/MinecraftPacketIds.h"
-#include "mc/network/MinecraftPackets.h"
 #include "mc/network/NetEventCallback.h"
 #include "mc/network/NetworkIdentifier.h"
 #include "mc/network/Packet.h"
 #include "mc/network/ServerNetworkHandler.h"
-#include "mc/network/packet/ItemData.h"
-#include "mc/network/packet/ItemRegistryPacket.h"
-#include "mc/network/packet/ResourcePackStackPacket.h"
-#include "mc/network/packet/ResourcePacksInfoPacket.h"
+#include "mc/network/packet/ChangeDimensionPacket.h"
 #include "mc/network/packet/StartGamePacket.h"
-#include "mc/platform/brstd/function_ref.h"
-#include "mc/world/level/block/Block.h"
-#include "mc/world/level/block/BlockType.h"
-#include "mc/world/level/block/registry/BlockTypeRegistry.h"
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -45,7 +36,6 @@
 #include <utility>
 
 namespace playback::platform::windows::recording {
-using namespace playback::replay;
 
 namespace {
 
@@ -67,19 +57,10 @@ struct ActiveDispatcherCall {
 }
 
 struct NetworkHookState {
-    bool resourcePacksInfo{};
-    bool resourcePackStack{};
     bool startGame{};
-    bool renderFinalizer{};
     bool packetRead{};
     bool clientWorld{};
     bool clientView{};
-
-    [[nodiscard]] bool resourceHandlersInstalled() const { return resourcePacksInfo && resourcePackStack && startGame; }
-
-    [[nodiscard]] bool resourceHandlersRemoved() const {
-        return !resourcePacksInfo && !resourcePackStack && !startGame;
-    }
 };
 
 NetworkHookState& networkHookState() {
@@ -90,44 +71,6 @@ NetworkHookState& networkHookState() {
 } // namespace
 
 LL_TYPE_INSTANCE_HOOK(
-    PlaybackResourcePacksInfoHook,
-    ll::memory::HookPriority::High,
-    ClientNetworkHandler,
-    &ClientNetworkHandler::$handle,
-    void,
-    NetworkIdentifier const&       source,
-    ResourcePacksInfoPacket const& packet
-) {
-    if (auto* replayBridge = tryActiveReplayHookBridge(); replayBridge && replayBridge->isIsolatingReplayWorld()) {
-        auto recordedInfo = replayBridge->getReplayResourcePacksInfo();
-        if (recordedInfo) {
-            origin(source, *recordedInfo);
-            return;
-        }
-    }
-    origin(source, packet);
-}
-
-LL_TYPE_INSTANCE_HOOK(
-    PlaybackResourcePackStackHook,
-    ll::memory::HookPriority::High,
-    ClientNetworkHandler,
-    &ClientNetworkHandler::$handle,
-    void,
-    NetworkIdentifier const&       source,
-    ResourcePackStackPacket const& packet
-) {
-    if (auto* replayBridge = tryActiveReplayHookBridge(); replayBridge && replayBridge->isIsolatingReplayWorld()) {
-        auto recordedStack = replayBridge->getReplayResourcePackStack();
-        if (recordedStack) {
-            origin(source, *recordedStack);
-            return;
-        }
-    }
-    origin(source, packet);
-}
-
-LL_TYPE_INSTANCE_HOOK(
     PlaybackStartGameHook,
     ll::memory::HookPriority::High,
     LegacyClientNetworkHandler,
@@ -136,30 +79,10 @@ LL_TYPE_INSTANCE_HOOK(
     NetworkIdentifier const& source,
     StartGamePacket const&   packet
 ) {
-    auto* replayBridge = tryActiveReplayHookBridge();
-    if (!replayBridge || !replayBridge->isIsolatingReplayWorld()) {
-        origin(source, packet);
-        return;
-    }
-
-    // The local world keeps its own StartGame; the recorded block properties are digested afterwards.
+    auto& c = game::activeContext();
+    if (c.onOwner()) c.networkHandler = this;
     origin(source, packet);
-    replayBridge->applyRecordedBlockRegistry();
-}
-
-// Materials are only baked inside this pass, so the recorded blocks must be registered before it runs.
-LL_TYPE_INSTANCE_HOOK(
-    PlaybackRenderFinalizerHook,
-    ll::memory::HookPriority::Normal,
-    BlockTypeRegistry,
-    &BlockTypeRegistry::finalizeBlockComponentStorageForRendering,
-    void,
-    brstd::function_ref<void(BlockType&)> finalizer
-) {
-    if (auto* replayBridge = tryActiveReplayHookBridge(); replayBridge && replayBridge->isIsolatingReplayWorld()) {
-        replayBridge->applyRecordedBlockRegistry();
-    }
-    origin(finalizer);
+    if (c.onOwner() && &packet != game::Context::syntheticPacket) game::native::refresh(c, true);
 }
 
 namespace {
@@ -173,7 +96,7 @@ std::optional<size_t> packetDispatchSlot() {
     static std::optional<size_t> const slot = []() -> std::optional<size_t> {
         auto const index = runtime::resolveVtableIndex(&IPacketHandlerDispatcher::handle);
         if (!index) {
-            ports::logError(
+            log::error(game::activeContext(),
                 "Unable to resolve IPacketHandlerDispatcher::handle vtable slot; packet dispatch hook disabled"
             );
             return std::nullopt;
@@ -207,6 +130,38 @@ bool isIntegratedServer(NetEventCallback const& callback) {
     return server && &callback == static_cast<NetEventCallback const*>(server.as_ptr());
 }
 
+template <class P>
+void observe(P const& packet, std::string& bytes, game::PacketDirection direction) try {
+    auto& c = game::activeContext();
+    if (&packet == game::Context::syntheticPacket) return;
+    auto const mode = mc::captureMode();
+    if (mode == game::PacketCaptureMode::Off) return;
+    game::PacketView event{};
+    event.direction = direction;
+    event.packetId = static_cast<uint32_t>(packet.getId());
+    if (direction == game::PacketDirection::Outbound) {
+        if (mode != game::PacketCaptureMode::ReplayRequests
+            || event.packetId != core::protocol::PacketIds::SubChunkRequestPacket) return;
+    } else if (mode == game::PacketCaptureMode::ReplayRequests) return;
+    if constexpr (requires { packet.getSerializationMode(); })
+        event.serializationMode = static_cast<uint32_t>(packet.getSerializationMode());
+    if constexpr (requires { static_cast<uint8_t>(packet.mSenderSubId); })
+        event.subClientId = static_cast<uint8_t>(packet.mSenderSubId);
+    if (bytes.empty()) {
+        BinaryStream stream;
+        packet.write(stream);
+        bytes = std::move(stream.mBuffer);
+    }
+    if (packet.getId() == MinecraftPacketIds::ChangeDimension) {
+        auto const& change = static_cast<ChangeDimensionPacket const&>(packet);
+        game::native::emit(c, &game::Events::dimensionPending, game::compat::dimensionIdValue(*change.mDimensionId));
+    }
+    event.payload = bytes;
+    game::native::dispatchPacket(c, event, &packet);
+} catch (std::exception const& e) {
+    log::warn(game::activeContext(), "Packet observation failed: {}", e.what());
+}
+
 void dispatchPacket(
     IPacketHandlerDispatcher const* dispatcher,
     NetworkIdentifier const&        source,
@@ -224,6 +179,7 @@ void dispatchPacket(
     if (packet && gReadPacket.packet == packet.get()) payload = std::move(gReadPacket.bytes);
     gReadPacket.packet = nullptr;
     if (!packet || isIntegratedServer(callback)) {
+        if (packet) observe(*packet, payload, game::PacketDirection::Outbound);
         original(dispatcher, source, callback, packet);
         return;
     }
@@ -234,51 +190,30 @@ void dispatchPacket(
             payload = std::move(stream.mBuffer);
         }
     };
-    if (auto* replayBridge = tryActiveReplayHookBridge(); replayBridge && replayBridge->isIsolatingReplayWorld()) {
-        auto* replaySession = tryActiveReplaySession();
+    if (auto mode = mc::simulationMode(); mode.isolated) {
         // Post-join custom runtime packets are dropped so loaded mods cannot alter the replay world, while the
         // loader's own registration handshake is kept. Its payload is only written when the decision needs it.
         bool const customRuntime = packet->getId() == MinecraftPacketIds::LeviLaminaRuntimePacket;
-        bool const injected      = replayBridge->isInjectingPacket(packet.get());
-        bool const worldJoined   = replaySession && replaySession->hasJoinedReplayWorld();
+        bool const injected      = packet.get() == game::Context::syntheticPacket;
+        bool const worldJoined   = mode.joined;
         if (customRuntime && !injected && worldJoined && payload.empty()) {
             ensureCustomPayload();
         }
         core::protocol::ReplayPacketIsolationContext context;
         context.replayActive               = true;
         context.worldJoined                = worldJoined;
-        context.dimensionTransitionPending = replaySession && replaySession->isDimensionTransitionPending();
+        context.dimensionTransitionPending = game::client::sessionState(game::activeContext()).waitingForDimensionAck;
         context.injected                   = injected;
         context.customRuntimeRegistration  = customRuntime && playback::packet::isLeviLaminaRegisterPacket(payload);
-        context.recordedItemRegistryAvailable =
-            packet->getId() == MinecraftPacketIds::ItemRegistryPacket && replayBridge->hasRecordedItemRegistry();
         context.filterMovementPackets       = game::compat::shouldFilterMovePacketsInDispatcher();
         context.dropLocalServerWorldPackets = false;
         if (!gDispatcherCallbacksEnabled.load()) {
             original(dispatcher, source, callback, packet);
             return;
         }
-        switch (core::protocol::decideReplayPacketIsolation(context, static_cast<uint16_t>(packet->getId()))) {
-        case core::protocol::ReplayPacketIsolation::Drop:
-            return;
-        case core::protocol::ReplayPacketIsolation::ReplaceWithRecorded:
-            // The server's own table carries the data-driven item versions and components (icons) that a table
-            // rebuilt from the client registry loses. The client builds its registry from the first table only, so
-            // during replay the local world's table is swapped for the recorded one.
-            if (auto recorded = replayBridge->takeRecordedItemRegistry()) {
-                std::shared_ptr<Packet> swapped = std::const_pointer_cast<ItemRegistryPacket>(recorded);
-                original(dispatcher, source, callback, swapped);
-                if (gDispatcherCallbacksEnabled.load()) replayBridge->logRecordedItemRegistryApplied(*recorded);
-                return;
-            }
-            break;
-        case core::protocol::ReplayPacketIsolation::Forward:
-            break;
-        }
-        if (packet->getId() == MinecraftPacketIds::ChunkRadiusUpdated && !injected
-            && gDispatcherCallbacksEnabled.load()) {
-            replayBridge->allowServerSubTicks(2);
-        }
+        auto const id = static_cast<uint32_t>(packet->getId());
+        if (id <= UINT16_MAX && core::protocol::decideReplayPacketIsolation(context, static_cast<uint16_t>(id))
+                == core::protocol::ReplayPacketIsolation::Drop) return;
         original(dispatcher, source, callback, packet);
         return;
     }
@@ -288,11 +223,10 @@ void dispatchPacket(
         || (!playback::packet::isLeviLaminaRegisterPacket(payload)
             && !playback::packet::isIgnoredCustomPacket(payload))) {
         if (gDispatcherCallbacksEnabled.load()) {
-            WindowsNativeCaptureEvents::instance().onReceivedPacket(*received, payload);
+            observe(*received, payload, game::PacketDirection::Inbound);
         }
     }
     original(dispatcher, source, callback, packet);
-    if (gDispatcherCallbacksEnabled.load()) WindowsNativeCaptureEvents::instance().onHandledPacket(*received);
 }
 
 // Mods load before the game can create packets, so each dispatcher is wrapped when its first packet is read/created,
@@ -302,7 +236,7 @@ void wrapDispatcher(IPacketHandlerDispatcher const* dispatcher) {
     auto const slotIndex = packetDispatchSlot();
     if (slotIndex && packetDispatchers().wrap(dispatcherVtable(dispatcher), *slotIndex, &dispatchPacket)) return;
     if (!gDispatcherPatchFailed.exchange(true)) {
-        ports::logError("Unable to patch packet dispatcher; network capture is unhealthy");
+        log::error(game::activeContext(), "Unable to patch packet dispatcher; network capture is unhealthy");
     }
 }
 
@@ -314,14 +248,14 @@ void wrapDispatcher(IPacketHandlerDispatcher const* dispatcher) {
     if (!packetDispatchers().empty()) {
         auto const slotIndex = packetDispatchSlot();
         restored             = slotIndex && packetDispatchers().unwrapAll(*slotIndex, &dispatchPacket);
-        if (!restored) ports::logError("Unable to restore all packet dispatcher vtable slots");
+        if (!restored) log::error(game::activeContext(), "Unable to restore all packet dispatcher vtable slots");
     }
 
     // The patcher's lock is released. A retry can have no wrapped slots but still have calls inside original().
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     while (gActiveDispatcherCalls.load() != 0) {
         if (std::chrono::steady_clock::now() >= deadline) {
-            ports::logError("Timed out waiting for active packet dispatcher calls to drain");
+            log::error(game::activeContext(), "Timed out waiting for active packet dispatcher calls to drain");
             return false;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -358,7 +292,7 @@ bool hookNetwork(bool enable) {
     auto& state = networkHookState();
 
     auto noneInstalled = [&] {
-        return state.resourceHandlersRemoved() && !state.renderFinalizer && !state.packetRead && !state.clientWorld
+        return !state.startGame && !state.packetRead && !state.clientWorld
             && !state.clientView;
     };
     auto installPacketRead = [&] {
@@ -368,10 +302,7 @@ bool hookNetwork(bool enable) {
     };
     auto installAll = [&] {
         if (!packetDispatchSlot() || !packetPatchesHealthy()) return false;
-        bool const coreInstalled = detail::installHookFlag<PlaybackResourcePacksInfoHook>(state.resourcePacksInfo)
-                                && detail::installHookFlag<PlaybackResourcePackStackHook>(state.resourcePackStack)
-                                && detail::installHookFlag<PlaybackStartGameHook>(state.startGame)
-                                && detail::installHookFlag<PlaybackRenderFinalizerHook>(state.renderFinalizer)
+        bool const coreInstalled = detail::installHookFlag<PlaybackStartGameHook>(state.startGame)
                                 && installPacketRead();
         if (!coreInstalled) return false;
         state.clientWorld = detail::hookClientWorld(true);
@@ -383,14 +314,11 @@ bool hookNetwork(bool enable) {
         gDispatcherCallbacksEnabled.store(false);
         state.clientView  = !detail::hookClientView(false);
         state.clientWorld = !detail::hookClientWorld(false);
-        detail::removeHookFlag<PlaybackRenderFinalizerHook>(state.renderFinalizer);
         // An eager failure can leave a source hook or reader slots even if enable returned false.
         state.packetRead              = !game::compat::hookPacketReadCapture(false, kPacketReadCallbacks);
         bool const dispatchersRemoved = unwrapDispatchers();
         gDispatcherPatchFailed.store(!dispatchersRemoved);
         detail::removeHookFlag<PlaybackStartGameHook>(state.startGame);
-        detail::removeHookFlag<PlaybackResourcePackStackHook>(state.resourcePackStack);
-        detail::removeHookFlag<PlaybackResourcePacksInfoHook>(state.resourcePacksInfo);
         return dispatchersRemoved && noneInstalled();
     };
 
@@ -403,22 +331,21 @@ bool hookNetwork(bool enable) {
     if (enable) {
         if (detail::isNetworkHooksInstalled()) return true;
         if (!packetPatchesHealthy()) {
-            ports::logError("Network capture requires teardown before retrying a failed vtable patch");
+            log::error(game::activeContext(), "Network capture requires teardown before retrying a failed vtable patch");
             return false;
         }
         if (!hookChunkMutationBarrier(true)) {
             bool const removed = rollback();
-            ports::logError("Unable to install the chunk mutation barrier hooks (rollback={})", removed);
+            log::error(game::activeContext(), "Unable to install the chunk mutation barrier hooks (rollback={})", removed);
             return false;
         }
 
         if (!installAll()) {
             bool const removed = rollback();
-            ports::logError(
-                "Unable to install replay network hooks (resourceHandlers={}, renderFinalizer={}, packetRead={}, "
+            log::error(game::activeContext(),
+                "Unable to install replay network hooks (startGame={}, packetRead={}, "
                 "clientWorld={}, clientView={}, rollback={})",
-                state.resourceHandlersInstalled(),
-                state.renderFinalizer,
+                state.startGame,
                 state.packetRead,
                 state.clientWorld,
                 state.clientView,
@@ -436,12 +363,11 @@ bool hookNetwork(bool enable) {
         bool const restored = packetPatchesHealthy() && installAll();
         if (!restored && packetPatchesHealthy()) rollback();
         gNetworkHooksInstalled.store(restored, std::memory_order_release);
-        ports::logError(
-            "Unable to remove all replay network hooks; runtime restoration={} (resourceHandlers={}, "
-            "renderFinalizer={}, packetRead={}, clientWorld={}, clientView={})",
+        log::error(game::activeContext(),
+            "Unable to remove all replay network hooks; runtime restoration={} (startGame={}, "
+            "packetRead={}, clientWorld={}, clientView={})",
             restored,
-            state.resourceHandlersInstalled(),
-            state.renderFinalizer,
+            state.startGame,
             state.packetRead,
             state.clientWorld,
             state.clientView
@@ -454,7 +380,7 @@ bool hookNetwork(bool enable) {
         bool networkRestored = barrierRestored && installAll();
         if (!networkRestored) rollback();
         gNetworkHooksInstalled.store(networkRestored, std::memory_order_release);
-        ports::logError(
+        log::error(game::activeContext(),
             "Unable to remove all chunk mutation barrier hooks; runtime restoration={} (barrier={}, network={})",
             barrierRestored && networkRestored,
             barrierRestored,

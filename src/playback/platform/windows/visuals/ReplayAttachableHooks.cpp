@@ -2,10 +2,10 @@
 
 #include "playback/platform/windows/game/HookGroup.h"
 #include "playback/platform/windows/game/sym/GameSymbols.h"
-#include "playback/platform/windows/Playback.h"
+#include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 #include "playback/profiles/ActiveProfile.h"
 
 #include "mc/client/model/models/DataDrivenModel.h"
@@ -284,7 +284,7 @@ void maybeRepairAttachables(RenderParams& renderParams, Actor& actor, Attachable
 }
 
 void onSetupAttachable(RenderParams& renderParams, Actor& actor, AttachableSlotIndex const& attachableSlotIndex) {
-    if (Playback::getInstance().getMode() == PlaybackMode::Replay) {
+    if (platform::windows::mc::simulationMode().isolated) {
         maybeRepairAttachables(renderParams, actor, attachableSlotIndex);
     }
 }
@@ -356,12 +356,13 @@ bool updateReplayAttachables(bool enable, uint8_t ownerMask) {
         auto const begin  = std::chrono::steady_clock::now();
         bool const hooked = hooks.install("ReplayAttachableHooks");
         installed         = hooked;
-        ports::logDebug(
+        log::debug(
+            game::activeContext(),
             "Replay attachable hook installation took {} ms",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count()
         );
         if (!hooked) {
-            ports::logWarn("Replay attachable hook failed to install");
+            log::warn(game::activeContext(), "Replay attachable hook failed to install");
         }
         return hooked;
     }

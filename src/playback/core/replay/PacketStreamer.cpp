@@ -2,13 +2,14 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/protocol/BedrockWireCodec.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/game/Client.h"
-#include "playback/ports/PacketCodec.h"
+#include "playback/game/World.h"
 
 #include <algorithm>
 #include <array>
@@ -26,7 +27,7 @@ namespace {
 std::mutex streamerLifetimeMutex;
 
 // Offsets are checked for overflow once, when the request enters the queue.
-ports::SubChunkCoord requestCoord(ports::DecodedSubChunkRequest const& req, ports::SubChunkRequestOffset const& off) {
+protocol::SubChunkCoord requestCoord(protocol::DecodedSubChunkRequest const& req, protocol::SubChunkRequestOffset const& off) {
     return {req.dimension, req.centerX + off.dx, req.centerY + off.dy, req.centerZ + off.dz};
 }
 
@@ -216,11 +217,11 @@ std::optional<PacketStreamer::PacketTicket> PacketStreamer::injectGamePacket(
     if (mCrossVersionMode && packetId == FullChunkData) {
         adapted = protocol::adaptLevelChunkClientBiomeUpdate(payload, mIncludeClientBiomeUpdate);
     } else if (packetId == PlayerSkin) {
-        if (auto result = ports::packetCodec().setPlayerSkinTrusted(payload, true); result.changed()) {
+        if (auto result = protocol::setPlayerSkinTrusted(payload, true); result.changed()) {
             adapted = std::move(result.payload);
         }
     } else if (packetId == PlayerList) {
-        if (auto result = ports::packetCodec().setPlayerListSkinsTrusted(payload, true); result.changed()) {
+        if (auto result = protocol::setPlayerListSkinsTrusted(payload, true); result.changed()) {
             adapted = std::move(result.payload);
         }
     }
@@ -243,7 +244,7 @@ void PacketStreamer::supplyTerrainChunks(std::span<format::SerializedPacket cons
 bool PacketStreamer::supplyTerrainChunks(format::PersistentChunkColumn const& column) {
     using namespace protocol::PacketIds;
     // The codec already encoded the column for this target, so skip archive wire adaptation.
-    auto const packets = ports::packetCodec().encodePersistentChunkPackets(column);
+    auto const packets = protocol::encodePersistentChunkPackets(column);
     if (packets.levelChunkPayload.empty() || (!column.subChunks.empty() && packets.subChunkPayload.empty())
         || !enqueueTrackedPacket(FullChunkData, packets.levelChunkPayload)
         || (!packets.subChunkPayload.empty() && !enqueueTrackedPacket(SubChunkPacket, packets.subChunkPayload))) {
@@ -254,14 +255,8 @@ bool PacketStreamer::supplyTerrainChunks(format::PersistentChunkColumn const& co
 }
 
 void PacketStreamer::tickSubChunkWaves(float dtSeconds) {
-    if (!hasActiveStream()) return;
-    auto requests = game::client::takeSubChunkRequests(mContext);
-    if (auto const* batch = std::get_if<game::SubChunkRequestBatch>(&requests)) {
-        tickSubChunkWaves(dtSeconds, batch->totalCount, batch->payloads);
-    } else {
-        // An unavailable request source must not stall phase one or the fallback timer.
-        tickSubChunkWaves(dtSeconds, mSubChunkLastReqCount);
-    }
+    // Replayer supplies request batches separately; keep the fallback timer advancing between batches.
+    tickSubChunkWaves(dtSeconds, mSubChunkLastReqCount);
 }
 
 void PacketStreamer::dispatchInjectBatch(game::WorldGuard guard, bool canInject) {
@@ -327,7 +322,7 @@ void PacketStreamer::beginExternalSnapshot(
         mInExternalSnapshot = true;
     }
     for (int64_t uid : staleActorIds) {
-        auto payload = ports::packetCodec().encodeRemoveActor(uid);
+        auto payload = protocol::encodeRemoveActor(uid);
         if (!payload.empty()) {
             PacketEvent removal{.packetId = protocol::PacketIds::RemoveActor, .payload = std::move(payload)};
             enqueueFilteredPackets(std::span{&removal, 1}, false, false);
@@ -454,7 +449,7 @@ void PacketStreamer::finishSubChunkResponse(QueuedPacket const& packet, bool acc
     }
 }
 
-bool PacketStreamer::discardUnserviceableRequest(ports::DecodedSubChunkRequest const& request) {
+bool PacketStreamer::discardUnserviceableRequest(protocol::DecodedSubChunkRequest const& request) {
     if (!mSubChunkIndex.empty() && !request.offsets.empty()) {
         bool indexed = false;
         {
@@ -477,7 +472,7 @@ void PacketStreamer::queueSubChunkRequest(std::string const& rawReq) {
         ++mDiscardedSubChunkRequests;
         return;
     }
-    auto decoded = ports::packetCodec().decodeSubChunkRequestPacket(rawReq);
+    auto decoded = protocol::decodeSubChunkRequestPacket(rawReq);
     if (!decoded) {
         ++mDiscardedSubChunkRequests;
         if (!mSubChunkDecodeFailedLogged) {
@@ -546,7 +541,7 @@ void PacketStreamer::tickSubChunkWaves(
             auto decoded = std::move(mQueuedSubChunkRequests.front());
             mQueuedSubChunkRequests.pop_front();
             // Preserve all-air companions in a mixed request, but never emit an entirely unmatched wave.
-            std::vector<ports::SubChunkRequestOffset> filteredOffsets;
+            std::vector<protocol::SubChunkRequestOffset> filteredOffsets;
             filteredOffsets.reserve(decoded.offsets.size());
             QueuedPacket packet{.packetId = protocol::PacketIds::SubChunkPacket};
             packet.subChunkCoords.reserve(decoded.offsets.size());
@@ -566,7 +561,7 @@ void PacketStreamer::tickSubChunkWaves(
 
             std::size_t matchedCount = 0;
             std::size_t allAirCount  = 0;
-            packet.payload           = ports::packetCodec().encodeSubChunkResponsePacket(
+            packet.payload           = protocol::encodeSubChunkResponsePacket(
                 decoded.dimension,
                 decoded.centerX,
                 decoded.centerY,
@@ -788,13 +783,7 @@ void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
                     continue;
                 }
             }
-            auto const status = game::client::sendPacketToClient(
-                context,
-                guard,
-                pkt.packetId,
-                reinterpret_cast<uint8_t const*>(pkt.payload.data()),
-                pkt.payload.size()
-            );
+            auto const      status   = game::world::applyPacket(context, guard, pkt.packetId, pkt.payload);
             bool const      accepted = game::isOk(status);
             std::lock_guard lifetimeLock(streamerLifetimeMutex);
             if (!alive->load(std::memory_order_acquire)) break;
@@ -832,7 +821,7 @@ void PacketStreamer::dispatchBatch(game::WorldGuard guard, bool canInject, bool 
     if (direct) {
         task();
         completion(game::TaskOutcome::Executed);
-    } else if (!game::isOk(game::system::postToGameThread(mContext, guard, std::move(task), completion))) {
+    } else if (!game::isOk(game::client::postToGameThread(mContext, guard, std::move(task), completion))) {
         // Synchronous rejection transfers neither callback to the context.
         completion(game::TaskOutcome::Rejected);
     }
@@ -904,8 +893,8 @@ std::optional<int64_t> PacketStreamer::resolveSubjectRawId(std::string_view choi
 }
 
 void PacketStreamer::logUnmatchedSubChunkRequest(
-    ports::DecodedSubChunkRequest const&             decoded,
-    std::vector<ports::SubChunkRequestOffset> const& offsets
+    protocol::DecodedSubChunkRequest const&             decoded,
+    std::vector<protocol::SubChunkRequestOffset> const& offsets
 ) {
     int const n = ++mSubChunkUnmatchedDiagCount;
     if (n > 3 && (n % 50) != 0) {
@@ -917,7 +906,7 @@ void PacketStreamer::logUnmatchedSubChunkRequest(
 
     struct NearKey {
         double               dist{};
-        ports::SubChunkCoord coord{};
+        protocol::SubChunkCoord coord{};
     };
     std::array<NearKey, 3> nearest{};
     int                    nearestCount = 0;
@@ -1087,7 +1076,7 @@ void PacketStreamer::enqueueFilteredPackets(
         }
         std::optional<uint64_t> teleportLocalRuntimeId;
         if (evt.packetId == protocol::PacketIds::AddPlayer) {
-            if (auto const header = ports::packetCodec().parseAddPlayerHeader(evt.payload)) {
+            if (auto const header = protocol::parseAddPlayerHeader(evt.payload)) {
                 bool const isRecordedLocal =
                     evt.isLocalPlayer || header->runtimeId == protocol::kRecordedPlayerRuntimeId;
                 if (isRecordedLocal && mHasLatestPose && std::abs(header->x) < 1e-3f && std::abs(header->z) < 1e-3f
@@ -1101,9 +1090,9 @@ void PacketStreamer::enqueueFilteredPackets(
             return;
         }
         if (evt.packetId == protocol::PacketIds::SubChunkPacket) {
-            std::vector<ports::SubChunkEntryData> parsedEntries;
+            std::vector<protocol::SubChunkEntryData> parsedEntries;
             if (deferSubChunks) ++mDeferredSnapshotSubChunkCount;
-            if (ports::packetCodec().parseSubChunkPacketEntries(evt.payload, parsedEntries) && !parsedEntries.empty()) {
+            if (protocol::parseSubChunkPacketEntries(evt.payload, parsedEntries) && !parsedEntries.empty()) {
                 {
                     std::lock_guard lifetimeLock(streamerLifetimeMutex);
                     bool            invalidated = false;
@@ -1174,8 +1163,8 @@ void PacketStreamer::enqueueFilteredPackets(
                 std::lock_guard rosterLock(mRosterMutex);
                 observeRosterMoves(std::span<format::EntityMoveSample const>{&recMove, 1}, ticket);
             }
-            auto payload = ports::packetCodec().encodeMovePlayer(
-                ports::MovePlayerSpec{
+            auto payload = protocol::encodeMovePlayer(
+                protocol::MovePlayerSpec{
                     .runtimeId = *teleportLocalRuntimeId,
                     .x         = recMove.x,
                     .y         = recMove.y,
@@ -1278,8 +1267,8 @@ void PacketStreamer::enqueueEntityMoves(
         bool const  isPlayer = move.isPlayer || mEntityRoster.isKnownPlayer(move.actorUniqueId);
         std::string payload;
         if (isPlayer) {
-            payload = ports::packetCodec().encodeMovePlayer(
-                ports::MovePlayerSpec{
+            payload = protocol::encodeMovePlayer(
+                protocol::MovePlayerSpec{
                     .runtimeId = *runtimeId,
                     .x         = move.x,
                     .y         = move.y,
@@ -1293,8 +1282,8 @@ void PacketStreamer::enqueueEntityMoves(
                 }
             );
         } else {
-            payload = ports::packetCodec().encodeMoveAbsoluteActor(
-                ports::MoveAbsoluteActorSpec{
+            payload = protocol::encodeMoveAbsoluteActor(
+                protocol::MoveAbsoluteActorSpec{
                     .runtimeId = *runtimeId,
                     .x         = move.x,
                     .y         = move.y,

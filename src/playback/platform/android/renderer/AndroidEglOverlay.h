@@ -27,7 +27,6 @@
 
 namespace playback::platform::android {
 
-class AndroidExportFrameCapture;
 
 class AndroidEglOverlay final : public editor::graphics::IOverlayRenderer {
 public:
@@ -45,7 +44,6 @@ public:
     [[nodiscard]] void* acquireReplayThumbnailTexture(std::filesystem::path const& path) override;
 
     void setFrameRenderCallback(FrameRenderCallback cb);
-    void setExportFrameCapture(AndroidExportFrameCapture* capture) noexcept;
     void setExportRenderSizeActive(bool active) noexcept;
     void setSeekFreezeCaptureArmed(bool armed) noexcept;
     void setNumericSoftKeyboardRequested(bool numeric) noexcept;
@@ -159,7 +157,6 @@ private:
     std::atomic<uint64_t>                   mEglGeneration{1};
     std::atomic<uint64_t>                   mReadyEglGeneration{0};
     std::atomic<uint64_t>                   mFrameCount{0};
-    std::atomic<AndroidExportFrameCapture*> mExportCapture{nullptr};
     std::atomic<bool>                       mExportRenderSizeActive{false};
     std::atomic<bool>                       mSeekFreezeCaptureArmed{false};
     std::atomic<void*>                      mJavaVm{nullptr};

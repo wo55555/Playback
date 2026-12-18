@@ -1,8 +1,8 @@
 #pragma once
 
 #include "playback/core/model/CameraKeyframeMode.h"
+#include "playback/core/replay/ReplayTypes.h"
 #include "playback/keyframe/CameraRenderState.h"
-#include "playback/ports/IReplaySession.h"
 
 #include <algorithm>
 #include <cmath>
@@ -39,7 +39,7 @@ struct ReplayExportTimelineSettle {
 };
 
 struct ReplayExportTimelinePrepareResult {
-    ports::ReplayExportTickState state{ports::ReplayExportTickState::Unavailable};
+    ReplayExportTickState state{ReplayExportTickState::Unavailable};
     // Set only when the machine wants the session to queue a seek. nullopt leaves the queued seek untouched.
     std::optional<int> seekRequest;
     // Initializing only: the already-queued seek belongs to the export and must stay flagged as one.
@@ -51,7 +51,7 @@ struct ReplayExportTimelinePrepareResult {
 class ReplayExportTimelineState {
 public:
     using Phase     = ReplayExportTimelinePhase;
-    using TickState = ports::ReplayExportTickState;
+    using TickState = ReplayExportTickState;
     using Settle    = ReplayExportTimelineSettle;
     using Viewpoint = keyframe::CameraRenderState;
 

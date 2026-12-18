@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/core/action/ActionRegistry.h"
+#include "playback/core/format/ActionRegistry.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/ModDataCodec.h"
 #include "playback/core/format/PersistentChunkCodec.h"

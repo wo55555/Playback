@@ -1,6 +1,6 @@
 #include "playback/platform/windows/game/sym/GameSymbols.h"
 
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 #include "playback/profiles/TargetProfile.h"
 
 #if defined(_WIN32)
@@ -153,7 +153,8 @@ VerifiedGameImage resolveVerifiedGameImage() noexcept {
                         && (fp.peMinSizeOfImage == 0 || nt->OptionalHeader.SizeOfImage >= fp.peMinSizeOfImage);
         if (!match) {
             auto const expected = fp.expectedBuildLabel.empty() ? profile.targetId : fp.expectedBuildLabel;
-            ports::logError(
+            playback::log::error(
+                playback::game::activeContext(),
                 "This Playback build requires {} (stamp={:#x}, code={:#x}, size={:#x})",
                 expected,
                 nt->FileHeader.TimeDateStamp,
@@ -174,7 +175,8 @@ VerifiedGameImage resolveVerifiedGameImage() noexcept {
 
     if (!fp.elfBuildIdHex.empty() && !equalsIgnoreCase(probe.buildIdHex, fp.elfBuildIdHex)) {
         auto const expected = fp.expectedBuildLabel.empty() ? profile.targetId : fp.expectedBuildLabel;
-        ports::logError(
+        playback::log::error(
+            playback::game::activeContext(),
             "This Playback build requires {} (expected build-id={}, actual build-id={})",
             expected,
             fp.elfBuildIdHex,

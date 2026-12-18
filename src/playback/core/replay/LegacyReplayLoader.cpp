@@ -5,9 +5,9 @@
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
 #include "playback/core/i18n/I18n.h"
-#include "playback/core/util/PathUtf8.h"
-#include "playback/ports/PlatformHost.h"
-#include "playback/ports/ZipArchive.h"
+#include "playback/utils/PathUtf8.h"
+#include "playback/io/ZipArchive.h"
+#include "playback/utils/Log.h"
 
 #include <algorithm>
 #include <cmath>
@@ -37,23 +37,22 @@ constexpr std::int64_t kMaxLegacyTicks        = (kMaxSynthesizedSamples - 1) * k
 
 [[nodiscard]] std::optional<format::PlaybackMeta>
 readLegacyMetadata(std::filesystem::path const& archivePath, bool requireMarker, std::string& error) {
-    auto const& zip     = ports::zipArchive();
-    auto        entry   = zip.readEntryDetailed(archivePath, "metadata.json", kMaxMetadataBytes);
-    bool const  oldName = entry.status == ports::ZipEntryReadStatus::NotFound;
+    auto       entry   = io::readEntryDetailed(archivePath, "metadata.json", kMaxMetadataBytes);
+    bool const oldName = entry.status == io::ZipEntryReadStatus::NotFound;
     if (oldName) {
-        entry = zip.readEntryDetailed(archivePath, "meta.json", kMaxMetadataBytes);
+        entry = io::readEntryDetailed(archivePath, "meta.json", kMaxMetadataBytes);
     }
-    if (entry.status != ports::ZipEntryReadStatus::Ok) {
+    if (entry.status != io::ZipEntryReadStatus::Ok) {
         error = entry.error.empty() ? "playback.replayBrowser.problem.missingMetadata"_tr() : entry.error;
         return std::nullopt;
     }
     // Explicit imports historically support a metadata-only baseline. Automatic
     // fallback must also have a positive discriminator for the camera format.
-    if (requireMarker && !oldName && !zip.hasEntry(archivePath, "android_track.json")) return std::nullopt;
+    if (requireMarker && !oldName && !io::hasEntry(archivePath, "android_track.json")) return std::nullopt;
     try {
         auto meta = format::PlaybackMeta::fromJson(entry.data);
         // The packet reader also discovers unindexed chunks starting at chunk_0.bin.
-        if (!meta.chunks.empty() || zip.hasEntry(archivePath, "chunk_0.bin")) {
+        if (!meta.chunks.empty() || io::hasEntry(archivePath, "chunk_0.bin")) {
             error = "Packet replay cannot be loaded as a legacy camera track";
             return std::nullopt;
         }
@@ -98,7 +97,7 @@ void synthesizeFallbackBaseline(LegacyReplayData& data) {
 
     if (data.entities.empty()) {
         auto const&             first = data.samples.front();
-        ports::ReplayEntityInfo recorder;
+        ReplayEntityInfo recorder;
         recorder.choice   = "";
         recorder.label    = "Recorder";
         recorder.x        = first.x;
@@ -114,7 +113,7 @@ void synthesizeFallbackBaseline(LegacyReplayData& data) {
         for (auto const& ent : data.entities) {
             if (!ent.player) continue;
             data.players.push_back(
-                ports::ReplayPlayerInfo{
+                ReplayPlayerInfo{
                     .uuid     = ent.choice,
                     .name     = ent.label,
                     .recorder = ent.recorder,
@@ -180,7 +179,7 @@ bool loadLegacyReplay(
         return false;
     }
 
-    if (auto trackText = ports::zipArchive().readEntry(archivePath, "android_track.json", kMaxTrackJsonBytes)) {
+    if (auto trackText = io::readEntry(archivePath, "android_track.json", kMaxTrackJsonBytes)) {
         try {
             auto const  root    = json::parse(*trackText);
             auto const& samples = root.is_object() && root.contains("samples") ? root["samples"] : root;
@@ -204,7 +203,8 @@ bool loadLegacyReplay(
                 }
             }
         } catch (std::exception const& e) {
-            ports::logWarn(
+            log::warn(
+                game::activeContext(),
                 "Failed parsing android_track.json in {}: {}",
                 core::util::pathToUtf8(archivePath),
                 e.what()
@@ -212,7 +212,7 @@ bool loadLegacyReplay(
         }
     }
 
-    if (auto entText = ports::zipArchive().readEntry(archivePath, "entities.json", kMaxTrackJsonBytes)) {
+    if (auto entText = io::readEntry(archivePath, "entities.json", kMaxTrackJsonBytes)) {
         try {
             auto const arr = json::parse(*entText);
             if (arr.is_array()) {
@@ -223,7 +223,7 @@ bool loadLegacyReplay(
                 outData.entities.reserve(arr.size());
                 for (auto const& item : arr) {
                     if (!item.is_object()) continue;
-                    ports::ReplayEntityInfo e;
+                    ReplayEntityInfo e;
                     e.choice   = item.value("id", std::string{});
                     e.label    = item.value("name", std::string{});
                     e.x        = item.value("x", 0.0f);
@@ -237,7 +237,7 @@ bool loadLegacyReplay(
                 }
             }
         } catch (std::exception const& e) {
-            ports::logWarn("Failed parsing entities.json in {}: {}", core::util::pathToUtf8(archivePath), e.what());
+            log::warn(game::activeContext(), "Failed parsing entities.json in {}: {}", archivePath, e.what());
         }
     }
 

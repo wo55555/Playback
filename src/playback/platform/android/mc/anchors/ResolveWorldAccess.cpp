@@ -7,7 +7,10 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <iterator>
+#include <map>
 #include <optional>
+#include <set>
 #include <thread>
 #include <tuple>
 
@@ -778,42 +781,189 @@ void resolveStartGame(ResolveContext& ctx, std::vector<uintptr_t> const& refs) {
         std::tie(out.startGameBlockPropertiesOff, out.digestServerBlockPropertiesVa) = *digests.begin();
 }
 
+// Track addresses derived from an incoming argument. A load through the address
+// produces a different object; only MOV and immediate ADD preserve provenance.
+struct ArgumentOffsets {
+    std::array<int32_t, 32> off;
+
+    explicit ArgumentOffsets(unsigned arg) {
+        off.fill(-1);
+        off[arg] = 0;
+    }
+
+    void step(uint32_t w) {
+        if (arm64decode::isBl(w) || arm64decode::blrReg(w)) {
+            std::fill_n(off.begin(), 19, -1);
+        } else if ((w & 0x1c000000u) == 0x14000000u) {
+            // B, B.cond, CBZ/CBNZ, TBZ/TBNZ, BR and RET have no destination register.
+            return;
+        } else if (auto mv = decMovXReg(w)) {
+            off[mv->dst] = off[mv->src];
+        } else if (auto add = decAddXUimm(w)) {
+            auto const base = off[add->rn];
+            off[add->rd] = base >= 0 && base <= 0xfff - add->imm ? base + add->imm : -1;
+        } else if ((w & 0x3a000000u) == 0x28000000u) { // load/store pair
+            // Only integer loads write Rt/Rt2. Indexed stores can still update Rn.
+            if ((w & 0x04400000u) == 0x00400000u) off[w & 31u] = off[(w >> 10) & 31u] = -1;
+            if (w & 0x00800000u) off[(w >> 5) & 31u] = -1;
+        } else if ((w & 0x0a000000u) == 0x08000000u) {
+            if (!(w & 0x04000000u) && (w & 0x00c00000u)) off[w & 31u] = -1;
+            if ((w & 0x3b200400u) == 0x38000400u) off[(w >> 5) & 31u] = -1;
+        } else if ((w & 0x0e000000u) != 0x0e000000u) {
+            off[w & 31u] = -1;
+        }
+        off[31] = -1;
+    }
+};
+
+struct RegistryCall {
+    uintptr_t target;
+    int32_t   self;   // x0 relative to incoming this
+    int32_t   packet; // x1 relative to incoming packet (x2)
+};
+
+std::vector<RegistryCall> registryCalls(ResolveContext const& ctx, uintptr_t fn) {
+    std::vector<RegistryCall> calls;
+    if (!ctx.concreteEntry(fn)) return calls;
+    auto const [size, p, n] = ctx.img.getFuncInsns(fn, 8192);
+    if (size / 4 > n) return calls;
+    ArgumentOffsets self(0), packet(2);
+    for (size_t i = 0; i < n; ++i) {
+        if (auto b = decBBl(p[i], fn + 4 * i); b && b->isBl) {
+            auto const target = ctx.img.resolveVeneer(b->target);
+            if (ctx.concreteEntry(target)) calls.push_back({target, self.off[0], packet.off[1]});
+        }
+        self.step(p[i]);
+        packet.step(p[i]);
+    }
+    return calls;
+}
+
+bool writesItemVtable(RuntimeImage const& img, uintptr_t fn, uintptr_t table) {
+    auto const [size, p, n] = img.getFuncInsns(fn, 96);
+    ArgumentOffsets self(0);
+    for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+        self.step(p[i]);
+        auto const page = decAdrp(p[i], fn + 4 * i);
+        if (!page || page->rd == 31 || page->page != (table & ~uintptr_t{0xfff})) continue;
+        ArgumentOffsets address(page->rd), receiver = self;
+        for (size_t j = i + 1; j < n && j <= i + 24 && p[j] != kInsnRet; ++j) {
+            auto const isTable = [&](unsigned reg) {
+                return address.off[reg] >= 0 && page->page + address.off[reg] == table;
+            };
+            if (auto st = decStrXUimm(p[j]); st && !st->off && !receiver.off[st->rn] && isTable(st->rt)) return true;
+            if (auto st = decStpXSigned(p[j]); st && !st->off && !receiver.off[st->rn] && isTable(st->rt1)) return true;
+            if ((p[j] & 0xffe00c00u) == 0xf8000400u && !receiver.off[(p[j] >> 5) & 31u] && isTable(p[j] & 31u))
+                return true; // str Xt,[Xn],#imm
+            address.step(p[j]);
+            receiver.step(p[j]);
+        }
+    }
+    return false;
+}
+
+uintptr_t itemDataWrapper(ResolveContext const& ctx, uintptr_t builder, uintptr_t table) {
+    if (!ctx.concreteEntry(builder)) return 0;
+    auto const& img = ctx.img;
+    auto const [bytes, code, count] = img.getFuncInsns(builder, 64);
+    std::vector<uintptr_t> calls;
+    bool foundCtor = false;
+    for (size_t i = 0; i < count && code[i] != kInsnRet; ++i) {
+        if (decBrBlr(code[i])) return 0;
+        auto const b = decBBl(code[i], builder + 4 * i);
+        if (!b || !b->isBl) continue;
+        auto const fn = img.resolveVeneer(b->target);
+        if (!ctx.concreteEntry(fn)) continue;
+        if (writesItemVtable(img, fn, table)) {
+            foundCtor = true;
+            break; // Cleanup calls after construction cannot identify the wrapper.
+        }
+        calls.push_back(fn);
+    }
+    if (!foundCtor) return 0;
+
+    uintptr_t match = 0;
+    for (auto wrapper : calls) {
+        // The wrapper receives the vector in x0 and forwards it as the core's indirect result in x8.
+        auto const [size, p, n] = img.getFuncInsns(wrapper, 128);
+        ArgumentOffsets result(0);
+        size_t          coreDeadline = 0;
+        for (size_t j = 0; j < n && p[j] != kInsnRet; ++j) {
+            if (j <= coreDeadline && result.off[8] == 0) {
+                auto const core = decBBl(p[j], wrapper + 4 * j);
+                if (core && core->isBl && ctx.concreteEntry(img.resolveVeneer(core->target))) {
+                    if (match && match != wrapper) return 0;
+                    match = wrapper;
+                    break;
+                }
+                if (core || decBrBlr(p[j])) coreDeadline = 0;
+            }
+            auto const mv = decMovXReg(p[j]);
+            auto const add = decAddXUimm(p[j]);
+            result.step(p[j]);
+            if (result.off[8] != 0) coreDeadline = 0;
+            else if ((mv && mv->dst == 8) || (add && add->rd == 8 && add->imm == 0)) coreDeadline = j + 6;
+        }
+    }
+    return match;
+}
+
 void resolveItemRegistry(ResolveContext& ctx, std::vector<uintptr_t> const& refs) {
     auto const& img = ctx.img;
     auto&       out = ctx.out;
     std::tie(out.cnhHandleItemRegistryPacketSlot, out.cnhHandleItemRegistryPacketVa) =
         resolvePacketDispatchSlot(ctx, "ItemRegistryPacket");
-    auto const fn           = out.cnhHandleItemRegistryPacketVa;
-    auto const [size, p, n] = img.getFuncInsns(fn);
-    std::set<uintptr_t> applies, builders;
-    for (size_t i = 0; i < n; ++i) {
-        auto const add = decAddXUimm(p[i]);
-        if (!add || add->rd != 1 || add->rn == 31 || (add->imm != 0x30 && add->imm != out.startGamePayloadOff))
-            continue;
-        auto const target = nextDirectCall(img, fn + 4 * i, 16);
-        if (img.funcSize(target) >= 0x40) applies.insert(target);
+    std::set<std::pair<uintptr_t, int32_t>> applies;
+    for (auto call : registryCalls(ctx, out.cnhHandleItemRegistryPacketVa)) {
+        if (call.packet >= 0x20 && call.packet <= 0x60 && call.packet % 8 == 0 && img.funcSize(call.target) >= 0x40)
+            applies.emplace(call.target, call.packet);
     }
-    if (applies.size() == 1) out.itemRegistryApplyVa = *applies.begin();
+    if (applies.size() == 1) std::tie(out.itemRegistryApplyVa, out.itemRegistryPacketItemsOff) = *applies.begin();
 
     auto const& slots = ctx.getSlots("ItemRegistryPacket");
     if (slots.size() > 6 && ctx.concreteEntry(slots[6])) out.itemRegistryPacketWriteVa = slots[6];
+    auto const item = ctx.vtables.find("ItemRegistryPacket");
+    if (item == ctx.vtables.end()) return;
+    auto const& level = ctx.getSlots("Level");
+    std::set<std::tuple<uintptr_t, uintptr_t, uintptr_t, int>> builders;
     for (auto pc : refs) {
-        auto const builder = img.funcBounds(pc).first;
-        if (std::find(slots.begin(), slots.end(), builder) != slots.end()) continue;
-        auto const [bytes, code, count] = img.getFuncInsns(builder);
-        // Require a write through the same cursor that advances by one registry entry.
-        for (size_t i = 0; i < count; ++i) {
-            auto const add = decAddXUimm(code[i]);
-            if (!add || add->rn == 31 || add->rd != add->rn || add->imm != 0x50) continue;
-            for (size_t j = i; j && i - j < 32;) {
-                auto const w = code[--j];
-                if (auto st = decStrXUimm(w); st && st->rn == add->rn && st->off < 0x50) builders.insert(builder);
-                if (auto st = decStpXSigned(w); st && st->rn == add->rn && st->off >= 0 && st->off <= 0x40)
-                    builders.insert(builder);
+        auto const [fn, end] = img.funcBounds(pc);
+        if (fn > pc || pc >= end || end - fn < 0x100 || std::find(slots.begin(), slots.end(), fn) != slots.end())
+            continue;
+        auto const start = pc - std::min<uintptr_t>(pc - fn, 96 * 4);
+        auto const [p, n] = img.getInsns(start, (pc - start) / 4);
+        for (size_t i = 1; i + 2 < n; ++i) {
+            auto const reg = arm64decode::blrReg(p[i]);
+            if (!reg || *reg == 31) continue;
+            int const slot = virtualSlot(p, i);
+            if (slot <= 0x400 / 8 || static_cast<size_t>(slot) >= level.size() || !img.isText(level[slot])) continue;
+            std::optional<ArgumentOffsets> first, second;
+            for (size_t j = i + 1; j < n && j <= i + 12; ++j) {
+                if (p[j] == kInsnRet || decBrBlr(p[j])) break;
+                auto const b = decBBl(p[j], start + 4 * j);
+                if (!b) {
+                    if (first) first->step(p[j]);
+                    if (second) second->step(p[j]);
+                    if (auto args = decLdpXSigned(p[j]); args && args->rt1 == 1 && args->rt2 == 2) {
+                        first.emplace(1);
+                        second.emplace(2);
+                    } else if (auto ld = decLdrXUimm(p[j])) {
+                        if (ld->rt == 1) first.emplace(1);
+                        if (ld->rt == 2) second.emplace(2);
+                    }
+                    continue;
+                }
+                if (!b->isBl || !first || !second || first->off[1] != 0 || second->off[2] != 0) break;
+                auto const builder = img.resolveVeneer(b->target);
+                if (auto wrapper = itemDataWrapper(ctx, builder, item->second.vtable))
+                    builders.emplace(fn, builder, wrapper, slot);
+                break;
             }
         }
     }
-    if (builders.size() == 1) out.itemRegistryPacketBuildVa = *builders.begin();
+    if (builders.size() == 1)
+        std::tie(std::ignore, out.itemRegistryPacketBuildVa, out.itemDataFromRegistryVa, out.levelGetItemRegistrySlot)
+            = *builders.begin();
 }
 
 int heightLoadOffset(uint32_t w) {
@@ -888,6 +1038,69 @@ void resolveHeightRange(ResolveContext& ctx, std::vector<uintptr_t> const& refs)
     if (matches.size() == 1) out.dimensionHeightRangeOff = *matches.begin();
 }
 
+void resolveDimensionRegistration(
+    ResolveContext& ctx, std::vector<uintptr_t> const& invalidRefs, std::vector<uintptr_t> const& oceanRefs
+) {
+    auto& out = ctx.out;
+    auto const& img = ctx.img;
+    auto const lookup = out.dimensionDefGroupLookupVa;
+    if (!ctx.concreteEntry(lookup)) return;
+
+    // The factory reads the same embedded group that the registration helper updates.
+    std::set<uintptr_t> roots, factoryCandidates;
+    for (auto pc : invalidRefs) roots.insert(img.funcBounds(pc).first);
+    for (auto pc : oceanRefs) factoryCandidates.insert(img.funcBounds(pc).first);
+    // The pack loader need not pass its own x0 as the DimensionManager receiver.
+    std::set<uintptr_t> registrations;
+    for (auto root : roots) {
+        for (auto call : registryCalls(ctx, root)) {
+            if (call.target == root) continue;
+            registrations.insert(call.target);
+            factoryCandidates.insert(call.target);
+        }
+    }
+    std::map<uintptr_t, std::vector<RegistryCall>> callCache;
+    auto callsFor = [&](uintptr_t fn) -> std::vector<RegistryCall> const& {
+        auto [it, inserted] = callCache.try_emplace(fn);
+        if (inserted) it->second = registryCalls(ctx, fn);
+        return it->second;
+    };
+    std::set<std::pair<uintptr_t, int32_t>> factories;
+    for (auto fn : factoryCandidates) {
+        for (auto call : callsFor(fn)) {
+            if (call.target == lookup && call.self > 0 && call.self % 8 == 0) factories.emplace(fn, call.self);
+        }
+    }
+    if (factories.empty()) return;
+
+    std::set<std::tuple<uintptr_t, uintptr_t, uintptr_t, int32_t>> matches;
+    auto inspect = [&](uintptr_t registration, std::vector<RegistryCall> const& calls) {
+        for (size_t i = 0; i < calls.size(); ++i) {
+            auto const [insert, off, packet] = calls[i];
+            if (off <= 0 || off % 8 || insert == lookup || std::max(insert, lookup) - std::min(insert, lookup) > 0x200)
+                continue;
+            for (size_t j = i + 1; j < calls.size(); ++j) {
+                auto const factory = calls[j].target;
+                if (calls[j].self == 0 && factories.count({factory, off}))
+                    matches.emplace(insert, registration, factory, off);
+            }
+        }
+    };
+    for (auto entry : registrations) {
+        auto const& calls = callsFor(entry);
+        inspect(entry, calls);
+        // Some builds retain a separate helper below the public entry point.
+        for (auto nested : calls) {
+            if (nested.self == 0 && !roots.count(nested.target) && nested.target != entry)
+                inspect(entry, callsFor(nested.target));
+        }
+    }
+    if (matches.size() == 1) {
+        std::tie(out.dimensionDefGroupInsertVa, out.dimensionManagerRegisterVa, out.dimensionManagerRegisterFactoryVa,
+                 out.dimensionManagerDefGroupOff) = *matches.begin();
+    }
+}
+
 void resolveDimensionData(ResolveContext& ctx, std::vector<uintptr_t> const& refs) {
     auto const& img   = ctx.img;
     auto&       out   = ctx.out;
@@ -895,7 +1108,21 @@ void resolveDimensionData(ResolveContext& ctx, std::vector<uintptr_t> const& ref
     if (slots.size() > 6 && ctx.concreteEntry(slots[6])) out.dimensionDataPacketWriteVa = slots[6];
     std::tie(out.cnhHandleDimensionDataPacketSlot, out.cnhHandleDimensionDataPacketVa) =
         resolvePacketDispatchSlot(ctx, "DimensionDataPacket");
-    auto const fn = out.cnhHandleDimensionDataPacketVa;
+    auto fn = out.cnhHandleDimensionDataPacketVa;
+    int fallbackSlot = -1;
+    if (!fn) {
+        auto const& handlers = ctx.getSlots("ClientNetworkHandler");
+        std::set<int> candidates;
+        for (auto pc : refs) {
+            auto const owner = img.funcBounds(pc).first;
+            for (size_t i = 0; i < handlers.size(); ++i)
+                if (handlers[i] == owner && ctx.concreteEntry(owner)) candidates.insert(static_cast<int>(i));
+        }
+        if (candidates.size() == 1) {
+            fallbackSlot = *candidates.begin();
+            fn = handlers[fallbackSlot];
+        }
+    }
     if (!fn) return;
     std::set<uintptr_t> lookups, singleLookups;
     for (auto pc : refs) {
@@ -916,39 +1143,40 @@ void resolveDimensionData(ResolveContext& ctx, std::vector<uintptr_t> const& ref
     if (lookups.empty()) lookups.swap(singleLookups);
     if (lookups.size() != 1) return;
     auto const lookup             = *lookups.begin();
-    out.dimensionDefGroupLookupVa = lookup;
-
-    // Require a manager method used by the packet handler that calls both the lookup and
-    // one adjacent group method. Adjacency alone cannot distinguish insert from erase.
-    auto const&                               manager = ctx.getSlots("DimensionManager");
-    std::set<std::pair<uintptr_t, uintptr_t>> matches;
-    auto const                                calls = directCalls(img, fn);
-    for (size_t i = 2; i < manager.size(); ++i) {
-        auto const method = img.resolveVeneer(manager[i]);
-        if (std::find(calls.begin(), calls.end(), method) == calls.end()) continue;
-        auto const nested = directCalls(img, method, true);
-        if (std::find(nested.begin(), nested.end(), lookup) == nested.end()) continue;
-        for (auto target : nested) {
-            if (target == lookup || !ctx.concreteEntry(target)) continue;
-            if (img.funcBounds(target).second == lookup || img.funcBounds(lookup).second == target)
-                matches.emplace(target, method);
-        }
+    std::set<int32_t> groups, copies;
+    for (auto call : registryCalls(ctx, fn)) {
+        if (call.self <= 0 || call.self % 8) continue;
+        if (call.target == lookup) groups.insert(call.self);
+        else if (call.packet >= 0x20 && call.packet <= 0x60 && call.packet % 8 == 0) copies.insert(call.self);
     }
-    if (matches.size() == 1) std::tie(out.dimensionDefGroupInsertVa, out.dimensionManagerRegisterVa) = *matches.begin();
+    if (fallbackSlot >= 0) {
+        // A string reference alone does not identify the packet handler. Require
+        // the packet copy and the overworld lookup to use the same CNH member.
+        if (groups.size() != 1 || !copies.count(*groups.begin())) return;
+        out.cnhHandleDimensionDataPacketSlot = fallbackSlot;
+        out.cnhHandleDimensionDataPacketVa = fn;
+    }
+    out.dimensionDefGroupLookupVa = lookup;
+    if (groups.empty()) groups.swap(copies);
+    if (groups.size() == 1) out.cnhDimensionDefGroupOff = *groups.begin();
 }
 
 void resolveRegistryAnchors(ResolveContext& ctx) {
     auto const& img = ctx.img;
     // World access precedes network resolution. Batch optional RTTI and registration strings here.
     std::vector<std::pair<std::string, std::string>> names;
-    for (std::string name : {"StartGamePacket", "ItemRegistryPacket", "DimensionDataPacket", "DimensionManager"}) {
+    for (std::string name : {"StartGamePacket", "ItemRegistryPacket", "DimensionDataPacket"}) {
         auto const type = std::to_string(name.size()) + name;
         if (ctx.getSlots(name.c_str()).empty()) names.emplace_back(name, type);
-        if (name == "DimensionManager" || !ctx.getSlots(("Dispatcher_" + name).c_str()).empty()) continue;
+        if (!ctx.getSlots(("Dispatcher_" + name).c_str()).empty()) continue;
         for (auto suffix : {"Lb0EE", "Lb1EE"})
             names.emplace_back("Dispatcher_" + name, "31PacketHandlerDispatcherInstanceI" + type + suffix);
     }
-    std::vector<std::string_view> queries{"Block Properties", "getHeightRange", "minecraft:overworld"};
+    constexpr std::string_view invalid = "Dimension '%s' from pack id '%s' was invalid and could not be created!";
+    constexpr std::string_view literals[]{
+        "Block Properties", "getHeightRange", "minecraft:overworld", "minecraft:ocean", invalid
+    };
+    std::vector<std::string_view> queries(std::begin(literals), std::end(literals));
     for (auto const& [key, type] : names) queries.push_back(type);
     auto cache = img.findRodataCstrExactBatch(queries);
     for (auto const& [key, type] : names) {
@@ -957,7 +1185,7 @@ void resolveRegistryAnchors(ResolveContext& ctx) {
         if (tables.size() == 1) ctx.vtables.insert_or_assign(key, std::move(tables.front()));
     }
     std::vector<uintptr_t> targets;
-    for (auto key : {"Block Properties", "getHeightRange", "minecraft:overworld"}) {
+    for (auto key : literals) {
         auto const& hits = cache[key];
         targets.insert(targets.end(), hits.begin(), hits.end());
     }
@@ -972,6 +1200,7 @@ void resolveRegistryAnchors(ResolveContext& ctx) {
     resolveStartGame(ctx, refs("Block Properties"));
     resolveItemRegistry(ctx, xrefs[item == ctx.vtables.end() ? 0 : item->second.vtable]);
     resolveDimensionData(ctx, refs("minecraft:overworld"));
+    resolveDimensionRegistration(ctx, refs(invalid), refs("minecraft:ocean"));
     resolveHeightRange(ctx, refs("getHeightRange"));
 }
 

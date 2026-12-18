@@ -3,8 +3,8 @@
 #include "playback/platform/windows/game/compat/OptionsCompat.h"
 #include "playback/platform/windows/game/Services.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
-#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/platform/windows/mc/Context.h"
+#include "playback/utils/Log.h"
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 
@@ -83,8 +83,7 @@ LL_TYPE_INSTANCE_HOOK(
 // Mods drawing HUD overlays on AfterUIRenderEvent query the observer's isSpectator(); mirror the 1P subject state.
 LL_TYPE_INSTANCE_HOOK(ActorIsSpectatorHook, ll::memory::HookPriority::Normal, Actor, &Actor::isSpectator, bool) {
     if (!gInModHudRender) return origin();
-    auto* bridge = replay::tryActiveReplayHookBridge();
-    if (bridge && this == static_cast<Actor*>(bridge->getReplayPlayer())) {
+    if (static_cast<Actor const*>(this) == static_cast<Actor const*>(game::native::local())) {
         return !shouldShowFirstPersonModHud();
     }
     return origin();
@@ -111,7 +110,7 @@ void installReplayHudHooks() {
             if (auto client = playback::game::clientInstance()) {
                 if (!playback::game::compat::tryWrapOptionsHideHud(*client, &shouldForceHideHudForModRender)) {
                     gInstalled.store(false, std::memory_order_release);
-                    ports::logError("Unable to patch getHideHud; replay HUD hooks are unhealthy");
+                    log::error(game::activeContext(), "Unable to patch getHideHud; replay HUD hooks are unhealthy");
                     return;
                 }
             }
@@ -125,9 +124,10 @@ void installReplayHudHooks() {
     );
     if (gSurvivalUiOk && gSpectatorOk && gAfterUiHighest && gAfterUiLowest) {
         gInstalled.store(true, std::memory_order_release);
-        ports::logDebug("Replay HUD hooks installed");
+        log::debug(game::activeContext(), "Replay HUD hooks installed");
     } else {
-        ports::logWarn(
+        log::warn(
+            game::activeContext(),
             "Replay HUD hooks incomplete: showSurvivalUi={} isSpectator={} afterUi=({}, {})",
             gSurvivalUiOk,
             gSpectatorOk,
@@ -168,7 +168,9 @@ static bool tryReleaseReplayHudHooks() {
 }
 
 void releaseReplayHudHooks() {
-    if (!platform::windows::tryUnhookReplayHud()) ports::logError("Unable to remove all replay HUD hooks");
+    if (!platform::windows::tryUnhookReplayHud()) {
+        log::error(game::activeContext(), "Unable to remove all replay HUD hooks");
+    }
 }
 
 bool syncReplayHudGameType(HudScreenController& controller) {

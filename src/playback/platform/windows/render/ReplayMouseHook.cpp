@@ -11,7 +11,8 @@
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/windows/runtime/WindowCloseGuard.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/core/ui/HostTypes.h"
+#include "playback/utils/Log.h"
 
 #include "ll/api/event/EventBus.h"
 #include "ll/api/event/input/KeyInputEvent.h"
@@ -358,7 +359,7 @@ bool applyUiCursor(HWND window) {
     bool const uiReleased =
         replayUiOwnsMouse() && gMouseOwner.load(std::memory_order_acquire) == MouseOwner::UiReleased;
     bool const allowCursor =
-        core::ui::globalInputModeTracker().capabilities().primaryPointer == ports::PrimaryPointer::Mouse;
+        core::ui::globalInputModeTracker().capabilities().primaryPointer == core::ui::PrimaryPointer::Mouse;
     if (uiReleased && !allowCursor) {
         SetCursor(nullptr);
         gCursorOverridden = true;
@@ -510,7 +511,7 @@ void installCursorProc(HWND window) {
     }
     // Another subclass on top still calls us; we stay in its chain as a pass-through.
     if (GetWindowLongPtrW(window, GWLP_WNDPROC) != reinterpret_cast<LONG_PTR>(&cursorWndProc)) {
-        ports::logError("Cannot detach replay mouse WndProc: it is not the top subclass; retaining pass-through");
+        playback::log::error(game::activeContext(), "Cannot detach replay mouse WndProc: it is not the top subclass; retaining pass-through");
         return false;
     }
     SetLastError(0);
@@ -521,7 +522,7 @@ void installCursorProc(HWND window) {
     );
     if (!previous) {
         if (auto const error = GetLastError(); error != 0) {
-            ports::logError("Cannot restore replay mouse WndProc (Win32 error {}); retaining pass-through", error);
+            playback::log::error(game::activeContext(), "Cannot restore replay mouse WndProc (Win32 error {}); retaining pass-through", error);
             return false;
         }
     }
@@ -541,7 +542,7 @@ void setMouseOwner(MouseOwner owner) {
     input::setGameInputCaptured(owner == MouseOwner::GameCaptured);
     gMouseOwner.store(owner, std::memory_order_release);
     if (previous != owner) {
-        ports::logDebug("Replay mouse owner changed ({} -> {})", mouseOwnerName(previous), mouseOwnerName(owner));
+        playback::log::debug(game::activeContext(), "Replay mouse owner changed ({} -> {})", mouseOwnerName(previous), mouseOwnerName(owner));
     }
 }
 
@@ -608,7 +609,7 @@ void handleMouseInput(ll::event::MouseInputEvent& event) {
     bool const popup          = gPopupOpen.load(std::memory_order_acquire);
     auto const owner          = gMouseOwner.load(std::memory_order_acquire);
     bool const touchMode =
-        core::ui::globalInputModeTracker().capabilities().primaryPointer == ports::PrimaryPointer::Touch;
+        core::ui::globalInputModeTracker().capabilities().primaryPointer == core::ui::PrimaryPointer::Touch;
 
     if (owner == MouseOwner::GameCaptured) {
         int const button = getImGuiMouseButton(action);
@@ -762,20 +763,21 @@ bool hookReplayMouse(bool enable) {
     clearQueuedEvents();
     resetTouchAndKeyboardState();
     if (gCallbackDepth != 0) {
-        ports::logError("Cannot drain replay input callbacks from inside a callback (depth={})", gCallbackDepth);
+        playback::log::error(game::activeContext(), "Cannot drain replay input callbacks from inside a callback (depth={})", gCallbackDepth);
         return false;
     }
     removeListeners();
     bool const drained = waitForCallbacks();
     if (!drained) {
-        ports::logError(
+        playback::log::error(
+            game::activeContext(),
             "Timed out draining replay input callbacks after {}s (active={})",
             CallbackDrainTimeout.count(),
             gActiveCallbacks.load(std::memory_order_acquire)
         );
     }
     if (grabHookInstalled && ReplayMouseGrabHook::unhook()) grabHookInstalled = false;
-    if (grabHookInstalled) ports::logError("Failed to remove ReplayMouseGrabHook (ClientInstance::grabMouse)");
+    if (grabHookInstalled) playback::log::error(game::activeContext(), "Failed to remove ReplayMouseGrabHook (ClientInstance::grabMouse)");
     input::resetInputState();
     return cursorRemoved && drained && !grabHookInstalled;
 }
@@ -885,7 +887,7 @@ void beginReplayMouseFrame(float displayWidth, float displayHeight, bool blockGa
                 float const oldX   = gInputScaleX.exchange(scaleX, std::memory_order_relaxed);
                 float const oldY   = gInputScaleY.exchange(scaleY, std::memory_order_relaxed);
                 if (std::abs(oldX - scaleX) > 0.001f || std::abs(oldY - scaleY) > 0.001f) {
-                    ports::logDebug("Replay mouse input scale changed (scale={}x{})", scaleX, scaleY);
+                    playback::log::debug(game::activeContext(), "Replay mouse input scale changed (scale={}x{})", scaleX, scaleY);
                 }
             }
         }
@@ -936,7 +938,7 @@ void endReplayMouseFrame(void* window) {
     publishUiCursor(ImGui::GetMouseCursor());
 
     bool const cursorVisible =
-        core::ui::globalInputModeTracker().capabilities().primaryPointer == ports::PrimaryPointer::Mouse;
+        core::ui::globalInputModeTracker().capabilities().primaryPointer == core::ui::PrimaryPointer::Mouse;
     if (gLastCursorVisible.exchange(cursorVisible, std::memory_order_acq_rel) != cursorVisible) {
         if (HWND const cursorWindow = gCursorWindow.load(std::memory_order_acquire)) {
             PostMessageW(cursorWindow, applyCursorMessage(), 0, 0);
@@ -957,7 +959,7 @@ void updateReplayMouseOwnership(ClientInstance& client) {
     auto const owner   = gMouseOwner.load(std::memory_order_acquire);
     bool const focused = isCurrentProcessForeground();
     bool const touchMode =
-        core::ui::globalInputModeTracker().capabilities().primaryPointer == ports::PrimaryPointer::Touch;
+        core::ui::globalInputModeTracker().capabilities().primaryPointer == core::ui::PrimaryPointer::Touch;
     bool const grabbedBefore = client.getMouseGrabbed();
 
     core::ui::MouseOwnershipInputs const inputs{
@@ -989,7 +991,8 @@ void updateReplayMouseOwnership(ClientInstance& client) {
     }
 
     if (decision.requestCaptureAttempt) {
-        ports::logDebug(
+        playback::log::debug(
+            game::activeContext(),
             "Replay mouse capture requested (owner={}, grabbedBefore={})",
             mouseOwnerName(owner),
             client.getMouseGrabbed()
@@ -998,7 +1001,8 @@ void updateReplayMouseOwnership(ClientInstance& client) {
         if (decision.grabMouse && !client.getMouseGrabbed()) client.grabMouse();
         if (!client.getMouseGrabbed()) setMouseOwner(MouseOwner::UiReleased);
     } else if (decision.requestReleaseTransition) {
-        ports::logDebug(
+        playback::log::debug(
+            game::activeContext(),
             "Replay mouse release requested (owner={}, focused={}, grabbedBefore={})",
             mouseOwnerName(owner),
             focused,

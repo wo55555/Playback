@@ -1,9 +1,9 @@
 #include "playback/platform/windows/runtime/WindowCloseGuard.h"
 
-#include "playback/platform/windows/editor/ReplayUI.h"
-#include "playback/exporting/ExportActivity.h"
-#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/platform/windows/mc/Context.h"
+#include "playback/Playback.h"
+#include "playback/ui/HostUi.h"
+#include "playback/utils/Log.h"
 
 #include <atomic>
 
@@ -13,7 +13,6 @@ namespace {
 
 std::atomic<void*> gCloseWindow{};
 std::atomic_bool   gCloseReady{};
-bool               gStopRequested{}; // Client thread only.
 
 } // namespace
 
@@ -30,23 +29,19 @@ void advanceWindowClose() {
     auto* const window = gCloseWindow.load(std::memory_order_acquire);
     if (!window || gCloseReady.load(std::memory_order_acquire)) return;
 
-    auto* bridge = replay::tryActiveReplayHookBridge();
-    if ((bridge && (bridge->isIsolatingReplayWorld() || bridge->isReplayWorldCleanupPending()))
-        || exporting::isExportActivityActive()) {
-        if (!gStopRequested) {
-            editor::submitEditorAction({state::EditorActionType::StopReplay});
-            gStopRequested = true;
-            ports::logDebug("Waiting for replay world cleanup before closing the window");
-        }
+    auto& app = platform::windows::mc::activePlayback();
+    if (!app.isSettled()) {
+        // Client update drives deferred shutdown, including the render release and world cleanup.
+        if (!app.isStopping() && app.requestStop())
+            playback::log::debug(game::activeContext(), "Waiting for Playback shutdown before closing the window");
         return;
     }
 
-    gStopRequested = false;
     gCloseReady.store(true, std::memory_order_release);
-    if (!ports::platformHost().requestDeferredWindowClose(window)) {
+    if (!ui::requestDeferredWindowClose()) {
         gCloseReady.store(false, std::memory_order_release);
         gCloseWindow.store(nullptr, std::memory_order_release);
-        ports::logError("Unable to resume closing the window after replay cleanup");
+        playback::log::error(game::activeContext(), "Unable to resume closing the window after replay cleanup");
     }
 }
 

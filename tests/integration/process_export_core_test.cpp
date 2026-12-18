@@ -4,7 +4,7 @@
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioMixer.h"
 #include "playback/audio/ExternalAudioPreview.h"
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/exporting/EcoModeJournal.h"
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportNaming.h"

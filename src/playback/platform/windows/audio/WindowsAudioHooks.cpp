@@ -8,8 +8,8 @@
 
 #include "playback/platform/windows/game/sym/GameSymbols.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
-#include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
+#include "playback/utils/Log.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -251,12 +251,17 @@ resolveSoundSystemSlot(uintptr_t vtableRva, size_t slotIndex, uintptr_t fnRva, c
     auto const      image   = game::sym::verifiedGameImage();
     uintptr_t const slotRva = vtableRva + slotIndex * sizeof(void*);
     if (!image.base || slotRva + sizeof(void*) > image.size || fnRva >= image.size) {
-        ports::logWarn("Export audio hooks: {} RVA is outside this game image", name);
+        playback::log::warn(
+            playback::game::activeContext(),
+            "Export audio hooks: {} RVA is outside this game image",
+            name
+        );
         return nullptr;
     }
     uintptr_t const slot = *reinterpret_cast<uintptr_t const*>(image.base + slotRva);
     if (slot != image.base + fnRva) {
-        ports::logWarn(
+        playback::log::warn(
+            playback::game::activeContext(),
             "Export audio hooks: {} vtable slot mismatch (slot rva=0x{:X}); unsupported game build",
             name,
             slot - image.base
@@ -286,14 +291,21 @@ resolveSoundSystemSlot(uintptr_t vtableRva, size_t slotIndex, uintptr_t fnRva, c
         auto const*                      thunk = reinterpret_cast<uint8_t const*>(image.base + cfg.streamPauseSiteRva);
         constexpr std::array<uint8_t, 5> Expected{0x48, 0x83, 0xC1, 0x18, 0xE9};
         if (std::memcmp(thunk, Expected.data(), Expected.size()) != 0) {
-            ports::logWarn("Export audio hooks: stream pause thunk bytes differ; unsupported game build");
+            playback::log::warn(
+                playback::game::activeContext(),
+                "Export audio hooks: stream pause thunk bytes differ; unsupported game build"
+            );
             return nullptr;
         }
         int32_t rel = 0;
         std::memcpy(&rel, thunk + 5, sizeof(rel));
         uintptr_t const target = image.base + cfg.streamPauseSiteRva + 9 + intptr_t(rel);
         if (target != image.base + cfg.streamPauseRva) {
-            ports::logWarn("Export audio hooks: stream pause thunk target mismatch (rva=0x{:X})", target - image.base);
+            playback::log::warn(
+                playback::game::activeContext(),
+                "Export audio hooks: stream pause thunk target mismatch (rva=0x{:X})",
+                target - image.base
+            );
             return nullptr;
         }
         return reinterpret_cast<void*>(target);
@@ -306,14 +318,21 @@ resolveSoundSystemSlot(uintptr_t vtableRva, size_t slotIndex, uintptr_t fnRva, c
         auto const*                      site = reinterpret_cast<uint8_t const*>(image.base + cfg.streamPauseSiteRva);
         constexpr std::array<uint8_t, 8> Expected{0x48, 0x83, 0xC1, 0x18, 0x48, 0x8B, 0x13, 0xE8};
         if (std::memcmp(site, Expected.data(), Expected.size()) != 0) {
-            ports::logWarn("Export audio hooks: stream pause call site bytes differ; unsupported game build");
+            playback::log::warn(
+                playback::game::activeContext(),
+                "Export audio hooks: stream pause call site bytes differ; unsupported game build"
+            );
             return nullptr;
         }
         int32_t rel = 0;
         std::memcpy(&rel, site + 8, sizeof(rel));
         uintptr_t const target = image.base + cfg.streamPauseSiteRva + 12 + intptr_t(rel);
         if (target != image.base + cfg.streamPauseRva) {
-            ports::logWarn("Export audio hooks: stream pause call target mismatch (rva=0x{:X})", target - image.base);
+            playback::log::warn(
+                playback::game::activeContext(),
+                "Export audio hooks: stream pause call target mismatch (rva=0x{:X})",
+                target - image.base
+            );
             return nullptr;
         }
         return reinterpret_cast<void*>(target);
@@ -365,12 +384,12 @@ template <class Detour>
 bool installHook(Hook& hook, Detour detour, char const* name) {
     if (hook.installed) return true;
     if (!hook.target) {
-        ports::logWarn("Export audio hooks: {} not found", name);
+        playback::log::warn(playback::game::activeContext(), "Export audio hooks: {} not found", name);
         return false;
     }
     if (ll::memory::hook(hook.target, ll::memory::toFuncPtr(detour), &hook.original, ll::memory::HookPriority::Normal)
         != 0) {
-        ports::logWarn("Export audio hooks: unable to hook {}", name);
+        playback::log::warn(playback::game::activeContext(), "Export audio hooks: unable to hook {}", name);
         return false;
     }
     hook.installed = true;
@@ -407,12 +426,15 @@ bool uninstallStreamPauseHook() {
 
 bool install() {
 #if !defined(_WIN32)
-    ports::logWarn("Export audio hooks: FMOD hooks unavailable on this platform");
+    playback::log::warn(playback::game::activeContext(), "Export audio hooks: FMOD hooks unavailable on this platform");
     return false;
 #else
     HMODULE const fmod = GetModuleHandleW(L"fmod.dll");
     if (!fmod) {
-        ports::logWarn("Export audio hooks: fmod.dll is not loaded; audio export disabled");
+        playback::log::warn(
+            playback::game::activeContext(),
+            "Export audio hooks: fmod.dll is not loaded; audio export disabled"
+        );
         return false;
     }
     resolve(fmod, "FMOD_System_Update", gApi.systemUpdate);
@@ -451,7 +473,7 @@ bool install() {
         "?playSound@System@FMOD@@QEAA?AW4FMOD_RESULT@@PEAVSound@2@PEAVChannelGroup@2@_NPEAPEAVChannel@2@@Z"
     ));
     if (!installHook(gPlaySoundHook, &playSoundDetour, "System::playSound") || !gApi.channelStop || !gApi.groupGetName)
-        ports::logWarn("Preview audio: silent while paused is unavailable");
+        playback::log::warn(playback::game::activeContext(), "Preview audio: silent while paused is unavailable");
 
     std::array const installed{
         installHook(gUpdateHook, &updateDetour, "System::update"),
@@ -468,9 +490,9 @@ bool install() {
         std::lock_guard lock(gSystemMutex);
         gSystems.hooksActive = true;
     } else {
-        ports::logWarn("Export audio hooks: incomplete; audio export disabled");
+        playback::log::warn(playback::game::activeContext(), "Export audio hooks: incomplete; audio export disabled");
         if (!platform::windows::tryUnhookWindowsAudioHooks()) {
-            ports::logError("Export audio hooks: rollback incomplete");
+            playback::log::error(playback::game::activeContext(), "Export audio hooks: rollback incomplete");
         }
     }
     return complete;
@@ -481,7 +503,10 @@ static bool tryUninstall() {
     if (tlsDetourDepth > 0) return false;
     // Keep tracking the FMOD system and its generation until every DSP can be detached.
     if (!preview::reset() || exportcap::hasRetainedState()) {
-        ports::logError("Windows audio hooks: audio cleanup pending; retaining FMOD system for retry");
+        playback::log::error(
+            playback::game::activeContext(),
+            "Windows audio hooks: audio cleanup pending; retaining FMOD system for retry"
+        );
         return false;
     }
 
@@ -518,7 +543,8 @@ static bool tryUninstall() {
 }
 
 void uninstall() {
-    if (!platform::windows::tryUnhookWindowsAudioHooks()) ports::logError("Unable to remove all Windows audio hooks");
+    if (!platform::windows::tryUnhookWindowsAudioHooks())
+        playback::log::error(playback::game::activeContext(), "Unable to remove all Windows audio hooks");
 }
 
 void setPolicy(Policy policy) {

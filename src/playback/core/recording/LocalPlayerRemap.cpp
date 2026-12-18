@@ -31,7 +31,7 @@ static_assert(
 
 } // namespace
 
-bool canRemapLocalPlayerPacket(uint16_t packetId, ports::LocalPlayerRemapSpec const& spec) noexcept {
+bool canRemapLocalPlayerPacket(uint16_t packetId, protocol::LocalPlayerRemapSpec const& spec) noexcept {
     LocalPlayerRemapDescriptor const* desc = findLocalPlayerRemapDescriptor(packetId);
     if (desc == nullptr) {
         return false;
@@ -48,18 +48,18 @@ bool canRemapLocalPlayerPacket(uint16_t packetId, ports::LocalPlayerRemapSpec co
     return false;
 }
 
-ports::LocalPlayerRemapStatus
-classifyLocalPlayerRemapPrecondition(uint16_t packetId, ports::LocalPlayerRemapSpec const& spec) noexcept {
+protocol::LocalPlayerRemapStatus
+classifyLocalPlayerRemapPrecondition(uint16_t packetId, protocol::LocalPlayerRemapSpec const& spec) noexcept {
     if (findLocalPlayerRemapDescriptor(packetId) == nullptr) {
-        return ports::LocalPlayerRemapStatus::NotApplicable;
+        return protocol::LocalPlayerRemapStatus::NotApplicable;
     }
     if (!canRemapLocalPlayerPacket(packetId, spec)) {
-        return ports::LocalPlayerRemapStatus::SourceUnresolved;
+        return protocol::LocalPlayerRemapStatus::SourceUnresolved;
     }
-    return ports::LocalPlayerRemapStatus::NotMatched;
+    return protocol::LocalPlayerRemapStatus::NotMatched;
 }
 
-bool remapUniqueIdIfMatches(int64_t& value, ports::LocalPlayerRemapSpec const& spec) noexcept {
+bool remapUniqueIdIfMatches(int64_t& value, protocol::LocalPlayerRemapSpec const& spec) noexcept {
     if (!spec.sourceUniqueId.has_value() || value != *spec.sourceUniqueId) {
         return false;
     }
@@ -67,7 +67,7 @@ bool remapUniqueIdIfMatches(int64_t& value, ports::LocalPlayerRemapSpec const& s
     return true;
 }
 
-bool remapRuntimeIdIfMatches(uint64_t& value, ports::LocalPlayerRemapSpec const& spec) noexcept {
+bool remapRuntimeIdIfMatches(uint64_t& value, protocol::LocalPlayerRemapSpec const& spec) noexcept {
     if (!spec.sourceRuntimeId.has_value() || value != *spec.sourceRuntimeId) {
         return false;
     }
@@ -75,7 +75,7 @@ bool remapRuntimeIdIfMatches(uint64_t& value, ports::LocalPlayerRemapSpec const&
     return true;
 }
 
-bool remapUuidIfMatches(std::array<uint8_t, 16>& value, ports::LocalPlayerRemapSpec const& spec) noexcept {
+bool remapUuidIfMatches(std::array<uint8_t, 16>& value, protocol::LocalPlayerRemapSpec const& spec) noexcept {
     if (!spec.sourceUuid.has_value() || value != *spec.sourceUuid) {
         return false;
     }
@@ -87,7 +87,7 @@ bool matchesLocalPlayerIdentity(
     std::optional<int64_t>                 uniqueId,
     std::optional<uint64_t>                runtimeId,
     std::optional<std::array<uint8_t, 16>> uuid,
-    ports::LocalPlayerRemapSpec const&     spec
+    protocol::LocalPlayerRemapSpec const&     spec
 ) noexcept {
     if (!spec.hasAnySource()) {
         return false;

@@ -1,6 +1,7 @@
 #include "PathUtils.h"
 
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/PathUtf8.h"
+#include "playback/game/System.h"
 
 #include <filesystem>
 #include <stdexcept>
@@ -8,13 +9,22 @@
 
 namespace playback::utils {
 
+namespace {
+game::StoragePaths paths() {
+    auto result = game::system::storagePaths(game::activeContext());
+    if (auto error = game::errorOf(result)) throw std::runtime_error(error->reason);
+    auto paths = std::get<0>(std::move(result));
+    if (paths.root.empty() || paths.replays.empty()) throw std::runtime_error("Storage paths unavailable");
+    return paths;
+}
+} // namespace
 PathUtils::PathUtils() = default;
 
-std::filesystem::path PathUtils::getReplaysDir() { return ports::platformHost().dataDir() / "replays"; }
+std::filesystem::path PathUtils::getReplaysDir() { return core::util::utf8ToPath(paths().replays); }
 
-std::filesystem::path PathUtils::getProjectsDir() { return ports::platformHost().dataDir() / "projects"; }
+std::filesystem::path PathUtils::getProjectsDir() { return core::util::utf8ToPath(paths().root) / "projects"; }
 
-std::filesystem::path PathUtils::getSharedTempDir() { return ports::platformHost().dataDir() / "temp"; }
+std::filesystem::path PathUtils::getSharedTempDir() { return core::util::utf8ToPath(paths().root) / "temp"; }
 
 std::filesystem::path PathUtils::createTemp(std::string_view uuid) {
     std::error_code       ec;

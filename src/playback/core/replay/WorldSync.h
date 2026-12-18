@@ -16,10 +16,6 @@
 #include <string>
 #include <string_view>
 
-namespace playback::ports {
-enum class ServerResourcePackStatus : std::uint8_t;
-}
-
 namespace playback::core::replay {
 
 // The game thread owns transitions. Only the atomic flag/status queries may run on other threads.
@@ -50,13 +46,15 @@ public:
     WorldSync(WorldSync const&)            = delete;
     WorldSync& operator=(WorldSync const&) = delete;
 
-    void               onArchiveOpened(ReplayArchiveContext const& archive);
-    [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const& spec, std::string* error = nullptr);
-    void               leaveReplayWorld();
-    TickOutcome        tickWorldLifecycle(float dtSeconds);
-    void               sweepOrphanWorldsIfIdle();
-    void               onSessionFailure(std::string_view reason);
-    void               reset();
+    bool onArchiveOpened(ReplayArchiveContext const& archive, std::string* error = nullptr);
+    void setSimulationMode(game::SimulationMode mode);
+    [[nodiscard]] game::SimulationMode simulationMode() const { return mSimulation; }
+    [[nodiscard]] bool                 enterReplayWorld(ReplayWorldSpec const& spec, std::string* error = nullptr);
+    void                               leaveReplayWorld();
+    TickOutcome                        tickWorldLifecycle(float dtSeconds);
+    void                               sweepOrphanWorldsIfIdle();
+    void                               onSessionFailure(std::string_view reason);
+    void                               reset();
 
     [[nodiscard]] Phase                       phase() const noexcept;
     [[nodiscard]] ReplayWorldState            worldState() const;
@@ -65,7 +63,7 @@ public:
     [[nodiscard]] std::optional<std::int32_t> currentDimensionId() const;
 
     [[nodiscard]] bool reloadReplayResourcePacks(std::filesystem::path const& replayFile, std::string* error = nullptr);
-    [[nodiscard]] ports::ServerResourcePackStatus serverResourcePackStatus() const noexcept;
+    [[nodiscard]] ServerResourcePackStatus serverResourcePackStatus() const noexcept;
 
     [[nodiscard]] bool hasPendingReload() const noexcept;
     [[nodiscard]] bool
@@ -103,25 +101,31 @@ private:
     void                    clearDispatch();
     [[nodiscard]] TimePoint now() const;
 
-    game::Context&           mContext;
-    std::atomic<Phase>       mPhase{Phase::Idle};
-    bool                     mLeavingExisting{};
-    bool                     mSessionFailed{};
-    bool                     mIdentityWarningLogged{};
-    bool                     mOrphanSweepDone{};
-    bool                     mDeleteDispatched{};
-    float                    mElapsed{};
-    float                    mSettled{};
-    game::WorldGuard         mPreviousGuard{};
-    game::WorldGuard         mJoinedGuard{};
-    game::LaunchWorldRequest mLaunch;
-    std::string              mDeleteId;
-    std::filesystem::path    mWorldsRoot;
+    game::Context&                    mContext;
+    game::SimulationMode              mSimulation{};
+    protocol::WorldConfigurationStore mConfig;
+    int32_t                           mTargetDimension{};
+    int32_t                           mTargetSpawnY{};
+    bool                              mPersistent{}, mAwaitLaunch{}, mBootstrap{};
+    std::filesystem::path             mMountDir, mPackRoot;
+    std::atomic<Phase>                mPhase{Phase::Idle};
+    bool                              mLeavingExisting{};
+    bool                              mSessionFailed{};
+    bool                              mIdentityWarningLogged{};
+    bool                              mOrphanSweepDone{};
+    bool                              mDeleteDispatched{};
+    float                             mElapsed{};
+    float                             mSettled{};
+    game::WorldGuard                  mPreviousGuard{};
+    game::WorldGuard                  mJoinedGuard{};
+    game::LaunchWorldRequest          mLaunch;
+    std::string                       mDeleteId;
+    std::filesystem::path             mWorldsRoot;
 
-    std::filesystem::path                        mArchivePath;
-    bool                                         mArchiveHasPacks{};
-    bool                                         mPacksInUse{};
-    std::atomic<ports::ServerResourcePackStatus> mPackStatus{};
+    std::filesystem::path                 mArchivePath;
+    bool                                  mArchiveHasPacks{};
+    bool                                  mPacksInUse{};
+    std::atomic<ServerResourcePackStatus> mPackStatus{};
 
     std::optional<PendingReload> mReload;
     std::optional<TimePoint>     mCleanupFinishedAt;
@@ -130,7 +134,6 @@ private:
     ReplayDimensionTransitionTracker mTracker;
     std::atomic<bool>                mDimensionFailed{};
     game::WorldGuard                 mDispatchGuard{};
-    std::uint64_t                    mDispatchGeneration{};
     std::optional<TimePoint>         mLastAckAttempt;
     std::optional<TimePoint>         mNowForTest;
 };

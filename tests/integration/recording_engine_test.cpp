@@ -8,7 +8,7 @@
 #include "playback/core/recording/MemorySoundRecorder.h"
 #include "playback/core/recording/RecordingEngine.h"
 #include "playback/core/recording/ReplayArchiveExporter.h"
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/platform/io/LibzipArchive.h"
 #include "playback/ports/IArchiveEntryWriter.h"
 #include "playback/ports/ImageCodec.h"

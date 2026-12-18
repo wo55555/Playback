@@ -1,20 +1,19 @@
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
 
 #include "playback/core/ui/DisplayMetrics.h"
+#include "playback/core/ui/HostTypes.h"
 #include "playback/core/ui/InputModeTracker.h"
 #include "playback/core/ui/UiMetrics.h"
 #include "playback/editor/graphics/RendererLifecycle.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
-#include "playback/editor/graphics/SeekFreezeHooks.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/platform/android/AndroidJniBridge.h"
 #include "playback/platform/android/input/AndroidInputBridge.h"
-#include "playback/platform/android/renderer/AndroidExportFrameCapture.h"
-#include "playback/platform/android/runtime/AndroidGameRuntime.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/platform/android/mc/Context.h"
 #include "playback/ui/foundation/Context.h"
 #include "playback/ui/foundation/UiFontLoader.h"
+#include "playback/utils/Log.h"
 #include "playback/visuals/ReplayThumbnail.h"
 
 #include "imgui.h"
@@ -680,7 +679,9 @@ struct ReadbackStateGuard {
 };
 #endif
 
-[[nodiscard]] bool readFramebufferRgba(GLuint fbo, int width, int height, std::vector<uint8_t>& outRgba) {
+template <typename Byte>
+[[nodiscard]] bool readFramebufferRgba(GLuint fbo, int width, int height, std::vector<Byte>& outRgba) {
+    static_assert(sizeof(Byte) == 1);
 #if defined(__ANDROID__)
     if (width <= 0 || height <= 0) return false;
     int const major = currentGlesMajorVersion();
@@ -694,7 +695,7 @@ struct ReadbackStateGuard {
         glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, outRgba.data());
     }
 
-    flipRowsVerticalInPlace(outRgba.data(), width, height);
+    flipRowsVerticalInPlace(reinterpret_cast<uint8_t*>(outRgba.data()), width, height);
     return true;
 #else
     (void)fbo;
@@ -794,7 +795,7 @@ bool AndroidEglOverlay::installHook() {
     void* sym = resolveSymbol("eglSwapBuffers", {"libEGL.so"});
     if (!sym) {
         lock.unlock();
-        ports::logError("AndroidEglOverlay: eglSwapBuffers symbol not found");
+        log::error(game::activeContext(), "AndroidEglOverlay: eglSwapBuffers symbol not found");
         return false;
     }
 
@@ -808,15 +809,15 @@ bool AndroidEglOverlay::installHook() {
         if (!mSwapAttached) clearOrigPtr(mOrigEglSwapBuffers);
         mDrainPending = mSwapAttached || mActiveDetourDepth != 0;
         lock.unlock();
-        ports::logError("AndroidEglOverlay: failed to hook eglSwapBuffers");
+        log::error(game::activeContext(), "AndroidEglOverlay: failed to hook eglSwapBuffers");
         return false;
     }
 
-    core::ui::globalInputModeTracker().reset(ports::InputMode::Touch);
+    core::ui::globalInputModeTracker().reset(core::ui::InputMode::Touch);
     mPaused.store(false, std::memory_order_release);
     mHooked.store(true, std::memory_order_release);
     lock.unlock();
-    ports::logInfo("AndroidEglOverlay: hooked eglSwapBuffers at {}", sym);
+    log::info(game::activeContext(), "AndroidEglOverlay: hooked eglSwapBuffers at {}", sym);
     return true;
 #else
     return false;
@@ -854,7 +855,10 @@ bool AndroidEglOverlay::uninstallHook() {
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     if (!mSwapCv.wait_until(lock, deadline, [this] { return !mBackendBusy && mTrampolineLeases == 0; })) {
         lock.unlock();
-        ports::logError("AndroidEglOverlay: backend or swap trampoline still active; retaining swap hook for retry");
+        log::error(
+            game::activeContext(),
+            "AndroidEglOverlay: backend or swap trampoline still active; retaining swap hook for retry"
+        );
         return false;
     }
     // Admission remains locked from the last lease check through trampoline retirement.
@@ -862,7 +866,10 @@ bool AndroidEglOverlay::uninstallHook() {
     if (mSwapAttached
         && !pl::memory::unhook(mSwapTarget, reinterpret_cast<pl::memory::FuncPtr>(&eglSwapBuffersDetour))) {
         lock.unlock();
-        ports::logError("AndroidEglOverlay: failed to unhook eglSwapBuffers; retaining state for retry");
+        log::error(
+            game::activeContext(),
+            "AndroidEglOverlay: failed to unhook eglSwapBuffers; retaining state for retry"
+        );
         return false;
     }
 #endif
@@ -870,7 +877,10 @@ bool AndroidEglOverlay::uninstallHook() {
     clearOrigPtr(mOrigEglSwapBuffers);
     if (!mSwapCv.wait_until(lock, deadline, [this] { return mActiveDetourDepth == 0; })) {
         lock.unlock();
-        ports::logError("AndroidEglOverlay: restored swap calls still active; retaining state for retry");
+        log::error(
+            game::activeContext(),
+            "AndroidEglOverlay: restored swap calls still active; retaining state for retry"
+        );
         return false;
     }
     bool const abandonBackend = std::exchange(mTeardownPending, false);
@@ -970,18 +980,6 @@ bool AndroidEglOverlay::isEglReady() const noexcept {
 }
 
 uint64_t AndroidEglOverlay::frameCount() const noexcept { return mFrameCount.load(std::memory_order_relaxed); }
-
-void AndroidEglOverlay::setExportFrameCapture(AndroidExportFrameCapture* capture) noexcept {
-    auto* prev = mExportCapture.exchange(capture, std::memory_order_acq_rel);
-    if (prev && prev != capture) {
-        prev->setCaptureArbitrator(nullptr);
-    }
-    if (capture) {
-        capture->setCaptureArbitrator(&mCaptureArbitrator);
-    } else {
-        mCaptureArbitrator.setExportActive(false);
-    }
-}
 
 void AndroidEglOverlay::setExportRenderSizeActive(bool active) noexcept {
     mExportRenderSizeActive.store(active, std::memory_order_release);
@@ -1099,7 +1097,7 @@ bool AndroidEglOverlay::captureNextFrameRgba(
 
 bool AndroidEglOverlay::requestThumbnailRgba(uint64_t frameIndex, std::function<void(game::FrameCaptureReceipt)> done) {
     std::lock_guard lock(mThumbnailCaptureMutex);
-    if (!done || mThumbnailCompletion || !isEglReady() || !mCaptureArbitrator.canStartThumbnail()) return false;
+    if (!done || mThumbnailCompletion || !isEglReady()) return false;
     mThumbnailGeneration = mEglGeneration.load(std::memory_order_acquire);
     mThumbnailFrameIndex = frameIndex;
     mThumbnailCompletion = std::move(done);
@@ -1118,12 +1116,19 @@ void AndroidEglOverlay::serviceThumbnailRgba(int width, int height) {
         receipt.frameIndex = mThumbnailFrameIndex;
         generation         = mThumbnailGeneration;
     }
-    if (width <= 0 || height <= 0 || !mCaptureArbitrator.canServiceThumbnail()
+    if (width <= 0 || height <= 0 || (mBoundEglContext && !onOwningContext())
         || generation != mEglGeneration.load(std::memory_order_acquire)) {
         receipt.error.code = game::ErrorCode::Cancelled;
     } else {
         try {
-            if (!readDefaultFramebufferRgba(width, height, receipt.rgbaBytes)) {
+            // The scene hook schedules both thumbnails and export frames before ImGui.
+            bool const resized = AndroidGameRuntime::instance().isExportRenderSizeActive();
+            if (resized) {
+                width  = mExportOffscreenW;
+                height = mExportOffscreenH;
+            }
+            if ((resized && !mExportOffscreenFbo)
+                || !readFramebufferRgba(resized ? mExportOffscreenFbo : 0, width, height, receipt.rgbaBytes)) {
                 receipt.error.code = game::ErrorCode::Failed;
             } else if (generation != mEglGeneration.load(std::memory_order_acquire)) {
                 receipt.error.code = game::ErrorCode::Cancelled;
@@ -1142,7 +1147,7 @@ void AndroidEglOverlay::serviceThumbnailRgba(int width, int height) {
 void AndroidEglOverlay::requestReplayThumbnailCapture() { requestReplayThumbnailCapture(0); }
 
 void AndroidEglOverlay::requestReplayThumbnailCapture(uint64_t sessionId) {
-    if (!mCaptureArbitrator.canStartThumbnail() || sessionId == 0) {
+    if (sessionId == 0) {
         return;
     }
     {
@@ -1180,7 +1185,7 @@ bool AndroidEglOverlay::saveReplayThumbnail(std::filesystem::path const& output)
 }
 
 bool AndroidEglOverlay::saveReplayThumbnail(uint64_t sessionId, std::filesystem::path const& output) {
-    if (sessionId == 0 || !mCaptureArbitrator.canSaveThumbnail()) {
+    if (sessionId == 0) {
         return false;
     }
 
@@ -1193,8 +1198,7 @@ bool AndroidEglOverlay::saveReplayThumbnail(uint64_t sessionId, std::filesystem:
         if (mThumbnailCapturePending && mThumbnailRequestedSessionId == sessionId && !mThumbnailCaptureReady) {
             (void)mThumbnailCaptureCv.wait_for(lock, std::chrono::milliseconds(1000), [&]() {
                 return !mThumbnailCapturePending || mThumbnailRequestedSessionId != sessionId || mThumbnailCaptureReady
-                    || !mHooked.load(std::memory_order_acquire) || mPaused.load(std::memory_order_acquire)
-                    || !mCaptureArbitrator.canSaveThumbnail();
+                    || !mHooked.load(std::memory_order_acquire) || mPaused.load(std::memory_order_acquire);
             });
         }
         if (mThumbnailRequestedSessionId == sessionId) {
@@ -1640,23 +1644,6 @@ void AndroidEglOverlay::serviceCaptureRequest(int width, int height, bool before
 }
 
 void AndroidEglOverlay::servicePendingThumbnail(int width, int height) {
-    if (!mCaptureArbitrator.canServiceThumbnail()) {
-        bool hadPending = false;
-        {
-            std::lock_guard lock(mThumbnailCaptureMutex);
-            if (mThumbnailCapturePending) {
-                mThumbnailCapturePending     = false;
-                mThumbnailCaptureReady       = false;
-                mThumbnailRequestedSessionId = 0;
-                hadPending                   = true;
-            }
-        }
-        if (hadPending) {
-            mThumbnailCaptureCv.notify_all();
-        }
-        return;
-    }
-
     bool     shouldCapture     = false;
     uint64_t capturedSessionId = 0;
     {
@@ -1728,7 +1715,13 @@ float AndroidEglOverlay::resolveDisplayDensity(int width, int height) noexcept {
             mCachedNativeDensity   = queried;
             mDensityRetryCountdown = 0;
             if (std::abs(prevDensity - queried) > 0.001f) {
-                ports::logInfo("AndroidEglOverlay: resolved display density {:.2f} for {}x{}", queried, width, height);
+                log::info(
+                    game::activeContext(),
+                    "AndroidEglOverlay: resolved display density {:.2f} for {}x{}",
+                    queried,
+                    width,
+                    height
+                );
             }
         } else {
             mCachedNativeDensity   = 0.0f;
@@ -1769,7 +1762,8 @@ void AndroidEglOverlay::refreshAndroidWindowMetrics(int width, int height) noexc
         mCachedDensityHeight    = height;
         mDensityRetryCountdown  = 0;
         if (std::abs(prevDensity - snapshot.density) > 0.001f) {
-            ports::logInfo(
+            log::info(
+                game::activeContext(),
                 "AndroidEglOverlay: resolved display density {:.2f} for {}x{}",
                 snapshot.density,
                 width,
@@ -2074,8 +2068,7 @@ unsigned int AndroidEglOverlay::onEglSwapBuffers(void* dpy, void* surface) {
         serviceThumbnailRgba(w, h);
         servicePendingThumbnail(w, h);
         serviceCaptureRequest(w, h, true);
-        if (auto* capture = mExportCapture.load(std::memory_order_acquire)) capture->onFrameReady();
-        bool const seekFrozen = editor::graphics::isSeekDisplayFrozen();
+        bool const seekFrozen = mc::isSeekDisplayFrozen();
         if (!mSeekFreezeCaptureArmed.load(std::memory_order_acquire)) {
             mHasFrozenGameFrame = false;
         } else if (!seekFrozen && currentCtx == mBoundEglContext) {

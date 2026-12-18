@@ -4,7 +4,7 @@
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
 
-#include <cmath>
+#include "playback/core/recording/CaptureValues.h"
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -94,14 +94,7 @@ struct ReplayWorldState {
 };
 
 enum class SnapshotPrepareResult : std::uint8_t { Ready, Deferred, Failed };
-enum class InjectionDrainStatus : std::uint8_t {
-    Idle,
-    Completed,
-    CompletedYieldOneTick,
-    StreamingContinue,
-    HoldsReplay,
-    Failed
-};
+enum class ServerResourcePackStatus : std::uint8_t { None, Loaded, Skipped, Failed, Unavailable };
 enum class MutationGateStatus : std::uint8_t { Ready, Wait, Failed };
 
 struct ReplayArchiveContext {
@@ -114,36 +107,7 @@ struct ReplayArchiveContext {
     bool                                         hasServerResourcePacks{false};
 };
 
-struct LivePoseSample {
-    float x{0.0f};
-    float y{70.0f};
-    float z{0.0f};
-    float yaw{0.0f};
-    float pitch{0.0f};
-    float fov{70.0f};
-    bool  valid{false};
-    bool  hasPosition{false};
-    bool  hasRotation{false};
-    bool  hasFov{false};
-    bool  hasGrounded{false};
-    bool  onGround{true};
-
-    [[nodiscard]] bool hasExplicitComponentFlags() const noexcept {
-        return hasPosition || hasRotation || hasFov || hasGrounded;
-    }
-    [[nodiscard]] bool positionValid() const noexcept {
-        return (hasExplicitComponentFlags() ? hasPosition : valid) && std::isfinite(x) && std::isfinite(y)
-            && std::isfinite(z);
-    }
-    [[nodiscard]] bool rotationValid() const noexcept {
-        return (hasExplicitComponentFlags() ? hasRotation : valid) && std::isfinite(yaw) && std::isfinite(pitch);
-    }
-    [[nodiscard]] bool fovValid() const noexcept {
-        return (hasExplicitComponentFlags() ? hasFov : valid) && std::isfinite(fov) && fov > 1.0f && fov < 179.0f;
-    }
-    [[nodiscard]] bool groundedValid() const noexcept { return hasGrounded; }
-    [[nodiscard]] bool isComplete() const noexcept { return positionValid() && rotationValid(); }
-};
+using LivePoseSample = recording::LivePoseSample;
 
 struct WorldEntitySnapshot {
     std::string  choice;

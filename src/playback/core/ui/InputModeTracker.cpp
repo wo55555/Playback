@@ -1,20 +1,21 @@
 #include "playback/core/ui/InputModeTracker.h"
 
+#include "playback/ui/HostUi.h"
+
 #include <algorithm>
 
 namespace playback::core::ui {
 
-InputModeTracker::InputModeTracker(ports::InputMode initialMode) noexcept
-: mPrimaryPointer(initialMode == ports::InputMode::Touch ? ports::PrimaryPointer::Touch : ports::PrimaryPointer::Mouse),
-  mHasKeyboard(initialMode == ports::InputMode::MouseKeyboard),
-  mHasGamepad(initialMode == ports::InputMode::Gamepad) {}
+InputModeTracker::InputModeTracker(InputMode initialMode) noexcept
+: mPrimaryPointer(initialMode == InputMode::Touch ? PrimaryPointer::Touch : PrimaryPointer::Mouse),
+  mHasKeyboard(initialMode == InputMode::MouseKeyboard),
+  mHasGamepad(initialMode == InputMode::Gamepad) {}
 
-void InputModeTracker::reset(ports::InputMode initialMode) {
+void InputModeTracker::reset(InputMode initialMode) {
     std::scoped_lock lock(mMutex);
-    mPrimaryPointer =
-        (initialMode == ports::InputMode::Touch) ? ports::PrimaryPointer::Touch : ports::PrimaryPointer::Mouse;
-    mHasKeyboard = (initialMode == ports::InputMode::MouseKeyboard);
-    mHasGamepad  = (initialMode == ports::InputMode::Gamepad);
+    mPrimaryPointer = (initialMode == InputMode::Touch) ? PrimaryPointer::Touch : PrimaryPointer::Mouse;
+    mHasKeyboard    = (initialMode == InputMode::MouseKeyboard);
+    mHasGamepad     = (initialMode == InputMode::Gamepad);
     mSimulated.reset();
     mLastPointerSwitchMs = 0;
     mLastPointerInputMs  = 0;
@@ -22,19 +23,19 @@ void InputModeTracker::reset(ports::InputMode initialMode) {
     mHasPointerInput     = false;
 }
 
-void InputModeTracker::setSimulatedInputMode(std::optional<ports::InputMode> simulated) {
+void InputModeTracker::setSimulatedInputMode(std::optional<InputMode> simulated) {
     std::scoped_lock lock(mMutex);
     mSimulated = simulated;
 }
 
-std::optional<ports::InputMode> InputModeTracker::simulatedInputMode() const {
+std::optional<InputMode> InputModeTracker::simulatedInputMode() const {
     std::scoped_lock lock(mMutex);
     return mSimulated;
 }
 
 void InputModeTracker::onTouchEvent(uint64_t nowMs) {
     std::scoped_lock lock(mMutex);
-    applyPointerInputLocked(ports::PrimaryPointer::Touch, nowMs);
+    applyPointerInputLocked(PrimaryPointer::Touch, nowMs);
 }
 
 void InputModeTracker::onPointerMove(float dxDp, float dyDp, uint64_t nowMs) {
@@ -43,12 +44,12 @@ void InputModeTracker::onPointerMove(float dxDp, float dyDp, uint64_t nowMs) {
         return;
     }
     std::scoped_lock lock(mMutex);
-    applyPointerInputLocked(ports::PrimaryPointer::Mouse, nowMs);
+    applyPointerInputLocked(PrimaryPointer::Mouse, nowMs);
 }
 
 void InputModeTracker::onMouseButtonOrWheel(uint64_t nowMs) {
     std::scoped_lock lock(mMutex);
-    applyPointerInputLocked(ports::PrimaryPointer::Mouse, nowMs);
+    applyPointerInputLocked(PrimaryPointer::Mouse, nowMs);
 }
 
 void InputModeTracker::onKeyboardKey(uint64_t nowMs) {
@@ -73,15 +74,15 @@ void InputModeTracker::setHasGamepad(bool hasGamepad) {
     mHasGamepad = hasGamepad;
 }
 
-void InputModeTracker::syncEngineInputMode(ports::InputMode engineMode, uint64_t nowMs) {
+void InputModeTracker::syncEngineInputMode(InputMode engineMode, uint64_t nowMs) {
     std::scoped_lock lock(mMutex);
-    if (engineMode == ports::InputMode::Gamepad) {
+    if (engineMode == InputMode::Gamepad) {
         mHasGamepad = true;
         return;
     }
 
-    ports::PrimaryPointer const targetPointer =
-        (engineMode == ports::InputMode::Touch) ? ports::PrimaryPointer::Touch : ports::PrimaryPointer::Mouse;
+    PrimaryPointer const targetPointer =
+        (engineMode == InputMode::Touch) ? PrimaryPointer::Touch : PrimaryPointer::Mouse;
     if (targetPointer == mPrimaryPointer) {
         return;
     }
@@ -96,7 +97,7 @@ void InputModeTracker::syncEngineInputMode(ports::InputMode engineMode, uint64_t
     mHasPointerSwitched  = true;
 }
 
-ports::InputCapabilities InputModeTracker::capabilities() const {
+InputCapabilities InputModeTracker::capabilities() const {
     std::scoped_lock lock(mMutex);
     if (mSimulated.has_value()) {
         return simulatedCapabilitiesFor(*mSimulated);
@@ -104,27 +105,25 @@ ports::InputCapabilities InputModeTracker::capabilities() const {
     return {mPrimaryPointer, mHasKeyboard, mHasGamepad};
 }
 
-ports::InputCapabilities InputModeTracker::detectedCapabilities() const {
+InputCapabilities InputModeTracker::detectedCapabilities() const {
     std::scoped_lock lock(mMutex);
     return {mPrimaryPointer, mHasKeyboard, mHasGamepad};
 }
 
-ports::InputMode InputModeTracker::activeMode() const {
+InputMode InputModeTracker::activeMode() const {
     std::scoped_lock lock(mMutex);
     if (mSimulated.has_value()) {
         return *mSimulated;
     }
-    return (mPrimaryPointer == ports::PrimaryPointer::Mouse) ? ports::InputMode::MouseKeyboard
-                                                             : ports::InputMode::Touch;
+    return (mPrimaryPointer == PrimaryPointer::Mouse) ? InputMode::MouseKeyboard : InputMode::Touch;
 }
 
-ports::InputMode InputModeTracker::detectedMode() const {
+InputMode InputModeTracker::detectedMode() const {
     std::scoped_lock lock(mMutex);
-    return (mPrimaryPointer == ports::PrimaryPointer::Mouse) ? ports::InputMode::MouseKeyboard
-                                                             : ports::InputMode::Touch;
+    return (mPrimaryPointer == PrimaryPointer::Mouse) ? InputMode::MouseKeyboard : InputMode::Touch;
 }
 
-void InputModeTracker::applyPointerInputLocked(ports::PrimaryPointer targetPointer, uint64_t nowMs) noexcept {
+void InputModeTracker::applyPointerInputLocked(PrimaryPointer targetPointer, uint64_t nowMs) noexcept {
     if (targetPointer == mPrimaryPointer) {
         mLastPointerInputMs = mHasPointerInput ? std::max(mLastPointerInputMs, nowMs) : nowMs;
         mHasPointerInput    = true;
@@ -145,20 +144,20 @@ void InputModeTracker::applyPointerInputLocked(ports::PrimaryPointer targetPoint
     mHasPointerInput     = true;
 }
 
-ports::InputCapabilities InputModeTracker::simulatedCapabilitiesFor(ports::InputMode mode) noexcept {
+InputCapabilities InputModeTracker::simulatedCapabilitiesFor(InputMode mode) noexcept {
     switch (mode) {
-    case ports::InputMode::Touch:
-        return {ports::PrimaryPointer::Touch, false, false};
-    case ports::InputMode::Gamepad:
-        return {ports::PrimaryPointer::Touch, false, true};
-    case ports::InputMode::MouseKeyboard:
+    case InputMode::Touch:
+        return {PrimaryPointer::Touch, false, false};
+    case InputMode::Gamepad:
+        return {PrimaryPointer::Touch, false, true};
+    case InputMode::MouseKeyboard:
     default:
-        return {ports::PrimaryPointer::Mouse, true, false};
+        return {PrimaryPointer::Mouse, true, false};
     }
 }
 
 InputModeTracker& globalInputModeTracker() noexcept {
-    static InputModeTracker instance{ports::platformHost().traits().defaultInputMode};
+    static InputModeTracker instance{playback::ui::traits().defaultInputMode};
     return instance;
 }
 

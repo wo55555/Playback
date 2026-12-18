@@ -1,0 +1,596 @@
+// The 26.20 SDK's IOptionRegistry is a stub. Select the complete interface before including client headers.
+#if __has_include("mc/client/options/IOptions.h")
+#include "mc/client/options/IOptions.h"
+#elif __has_include("mc/world/effect/MobEffectIds.h")
+#include "mc/client/options/IOptionRegistry.h"
+#else
+#include "mc-external/IOptionRegistry.h"
+#endif
+
+#include "Context.h"
+#include "mc/client/network/LegacyClientNetworkHandler.h"
+#include "mc/client/particle/ParticleEngine.h"
+#include "mc/client/particlesystem/particle/ParticleSystemEngine.h"
+#include "mc/client/renderer/game/LevelRenderer.h"
+#include "mc/deps/core/math/Vec2.h"
+#include "mc/deps/ecs/gamerefs_entity/GameRefsEntity.h"
+#include "mc/deps/ecs/strict/StrictEntityContext.h"
+#include "mc/deps/minecraft_camera/CameraRegistry.h"
+#include "mc/deps/minecraft_camera/components/ActiveCameraComponent.h"
+#include "mc/deps/minecraft_camera/components/CameraComponent.h"
+#include "mc/deps/minecraft_camera/components/RenderCameraComponent.h"
+#include "mc/deps/vanilla_components/StateVectorComponent.h"
+#include "mc/entity/components/ActorRotationComponent.h"
+#include "mc/entity/components/DynamicRenderOffsetComponent.h"
+#include "mc/entity/components/MovementInterpolatorComponent.h"
+#include "mc/entity/components/MovementWasCorrectedComponent.h"
+#include "mc/entity/components/RenderPositionComponent.h"
+#include "mc/platform/UUID.h"
+#include "mc/world/actor/player/SerializedSkinRef.h"
+#include "mc/world/level/Weather.h"
+#include "mc/world/level/dimension/Dimension.h"
+#include "playback/core/camera/CameraBasisMath.h"
+#include "playback/editor/graphics/CameraRenderHooks.h"
+#include "playback/platform/windows/game/compat/SdkCompat.h"
+#include "playback/platform/windows/mc/WindowsFollowedHudMirror.h"
+#include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
+#include "playback/platform/windows/visuals/ReplayHudHooks.h"
+#include "playback/visuals/ClientCameraCapture.h"
+#include "playback/visuals/ReplayContainerKeepOpenHook.h"
+#include "playback/visuals/ReplayEntityVisibility.h"
+#include "playback/visuals/ReplayHudVisibility.h"
+#include "playback/visuals/ReplayWorldEnvState.h"
+#include <charconv>
+#include <glm/gtc/quaternion.hpp>
+
+#include "mc/deps/ecs/gamerefs_entity/EntityContext.h"
+#include "mc/deps/shared_types/legacy/actor/ArmorSlot.h"
+#include "mc/entity/components/AttributesComponent.h"
+#include "mc/legacy/ActorRuntimeID.h"
+#include "mc/world/ContainerID.h"
+#include "mc/world/actor/player/Inventory.h"
+#include "mc/world/actor/player/Player.h"
+#include "mc/world/actor/player/PlayerInventory.h"
+#include "mc/world/actor/player/PlayerListEntry.h"
+#include "mc/world/actor/player/SerializedSkinImpl.h"
+#include "mc/world/attribute/Attribute.h"
+#include "mc/world/attribute/AttributeData.h"
+#include "mc/world/attribute/AttributeInstance.h"
+#include "mc/world/attribute/AttributeInstanceRef.h"
+#include "mc/world/attribute/AttributeModificationContext.h"
+#include "mc/world/attribute/BaseAttributeMap.h"
+#include "mc/world/attribute/SharedAttributes.h"
+#include "mc/world/level/GameType.h"
+#include "mc/world/level/Level.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <utility>
+
+namespace playback::game {
+namespace native {
+namespace {
+using namespace platform::windows::replay;
+using ArmorSlot = SharedTypes::Legacy::ArmorSlot;
+constexpr std::array HudArmorSlots{ArmorSlot::Head, ArmorSlot::Torso, ArmorSlot::Legs, ArmorSlot::Feet};
+bool                 sameHudStack(ItemStack const& left, ItemStack const& right) {
+    if (left.isNull() || right.isNull()) return left.isNull() && right.isNull();
+    return left.getId() == right.getId() && left.hasSameAuxValue(right) && left.mCount == right.mCount
+        && left.hasSameUserData(right);
+}
+
+std::array<Attribute const*, 6> hudAttributes() {
+    return {
+        &SharedAttributes::HEALTH(),
+        &SharedAttributes::ABSORPTION(),
+        &Player::HUNGER(),
+        &Player::SATURATION(),
+        &Player::LEVEL(),
+        &Player::EXPERIENCE(),
+    };
+}
+
+std::optional<FollowedHudMirror::SavedAttribute> readHudAttribute(Actor& actor, Attribute const& attribute) {
+    auto const* value = game::compat::findActorAttributeInstance(actor, attribute);
+    if (!value) return std::nullopt;
+    return FollowedHudMirror::SavedAttribute{
+        *attribute.mName,
+        value->mCurrentValue,
+        value->mCurrentMinValue,
+        value->mCurrentMaxValue,
+        value->mDefaultValue,
+        value->mDefaultMinValue,
+        value->mDefaultMaxValue,
+    };
+}
+
+template <class PlayerT>
+BaseAttributeMap* mutableAttributesOf(PlayerT& observer) {
+    if constexpr (requires { static_cast<BaseAttributeMap*>(observer.getAttributes().get()); }) {
+        return observer.getAttributes().get();
+    } else {
+        auto* component = observer.getEntityContext().template tryGetComponent<AttributesComponent>().as_ptr();
+        return component ? &*component->mAttributes : nullptr;
+    }
+}
+
+template <class MapT>
+AttributeInstanceRef mutableAttributeInstance(MapT& attributes, Attribute const& attribute) {
+    if constexpr (requires { attributes.getMutableInstance(attribute); }) {
+        return attributes.getMutableInstance(attribute);
+    } else if constexpr (requires { attributes.getMutableInstance(*attribute.mName); }) {
+        return attributes.getMutableInstance(*attribute.mName);
+    } else {
+        return attributes.getMutableInstance(attribute.mIDValue);
+    }
+}
+
+template <class MapT>
+void notifyAttributeModified(MapT& attributes, AttributeInstance& instance) {
+    if constexpr (requires { attributes.mOnAttributeModified.get(); }) {
+        if (auto const onModified = attributes.mOnAttributeModified.get()) (attributes.*onModified)(instance);
+    } else if constexpr (requires { attributes.mOnAttributeModified; }) {
+        if (auto const onModified = attributes.mOnAttributeModified) (attributes.*onModified)(instance);
+    }
+}
+
+void writeHudAttribute(Player& observer, FollowedHudMirror::SavedAttribute const& value) {
+    auto const& attribute = Attribute::getByName(value.name);
+    if (*attribute.mName != value.name) return;
+    auto* attributes = mutableAttributesOf(observer);
+    if (!attributes) return;
+    auto instance = mutableAttributeInstance(*attributes, attribute);
+    if (!game::compat::isValidAttributeInstance(instance.mPtr)) return;
+
+    // Keep the observer's modifiers while replacing the subject's HUD values.
+    AttributeData data{*instance.mPtr};
+    data.mCurrentValue    = value.current;
+    data.mMinValue        = value.min;
+    data.mMaxValue        = value.max;
+    data.mDefaultValue    = value.defaultValue;
+    data.mDefaultMinValue = value.defaultMin;
+    data.mDefaultMaxValue = value.defaultMax;
+    if (value.name == *SharedAttributes::HEALTH().mName && data.mCurrentValue < 1.0f) data.mCurrentValue = 1.0f;
+
+    // The spectator health delegate can reject decreases during updateAttribute.
+    if (std::isfinite(data.mCurrentValue)) instance.mPtr->mCurrentValue = data.mCurrentValue;
+    AttributeModificationContext context{};
+    context.mAttributeMap = attributes;
+    BaseAttributeMap::updateAttribute(data, instance, context);
+    auto const low  = std::min<float>(instance.mPtr->mCurrentMinValue, instance.mPtr->mCurrentMaxValue);
+    auto const high = std::max<float>(instance.mPtr->mCurrentMinValue, instance.mPtr->mCurrentMaxValue);
+    if (!std::isfinite(data.mCurrentValue) || !std::isfinite(low) || !std::isfinite(high)) return;
+    auto const clamped = std::clamp<float>(data.mCurrentValue, low, high);
+    if (instance.mPtr->mCurrentValue != clamped) {
+        instance.mPtr->mCurrentValue = clamped;
+        notifyAttributeModified(*attributes, *instance.mPtr);
+    }
+}
+
+void syncHotbar(Player& observer, Player& subject, FollowedHudMirror& mirror, ReplayHotbarStore const* store) {
+    ReplayHotbar const* hotbar = nullptr;
+    if (store) {
+        auto const tracked = store->entries.find(subject.getRuntimeID().rawID);
+        if (tracked != store->entries.end()) hotbar = &tracked->second;
+    }
+    int const selected =
+        std::clamp(hotbar && hotbar->selected >= 0 ? hotbar->selected : subject.getSelectedItemSlot(), 0, 8);
+    auto&     inventory        = observer.getInventory();
+    auto&     subjectInventory = subject.getInventory();
+    int const liveSelected     = observer.getSelectedItemSlot();
+    if (liveSelected != mirror.writtenSelected) mirror.savedSelected = liveSelected;
+    for (int slot = 0; slot < 9; ++slot) {
+        auto const  index = static_cast<size_t>(slot);
+        auto const& live  = inventory.getItem(slot);
+        if (mirror.writtenSelected < 0 || !sameHudStack(live, mirror.writtenHotbar[index])) {
+            mirror.savedHotbar[index] = live;
+        }
+        // Remote inventories may be incomplete. Equipment packets fill gaps; the held item wins.
+        ItemStack item = subjectInventory.getItem(slot);
+        if (item.isNull() && hotbar) item = hotbar->items[index];
+        if (slot == selected) item = subject.getCarriedItem();
+        if (mirror.forceWrite || !sameHudStack(item, live)) inventory.setItem(slot, item);
+        mirror.writtenHotbar[index] = item;
+    }
+    if ((mirror.forceWrite || liveSelected != selected) && observer.mInventory) {
+        (void)observer.mInventory->selectSlot(selected, ContainerID::Inventory);
+    }
+    mirror.writtenSelected = selected;
+}
+bool cameraValid(CameraPose const& p) {
+    return p.valid && finite(p.position) && std::isfinite(p.roll) && std::isfinite(p.pitch) && std::isfinite(p.yaw)
+        && p.fov > 1 && p.fov < 179;
+}
+bool cameraWrite(Context& c, CameraPose const& pose) {
+    auto registry = clientInstance()->getCameraRegistry();
+    if (!registry) return false;
+    using Component = MinecraftCamera::CameraComponent;
+    std::vector<Component*> components;
+    auto                    add = [&](EntityContext& e, bool game) {
+        if (!game && !e.hasComponent<MinecraftCamera::ActiveCameraComponent>()
+            && !e.hasComponent<MinecraftCamera::RenderCameraComponent>())
+            return;
+        auto* comp = e.tryGetComponent<Component>().as_ptr();
+        if (comp && std::ranges::find(components, comp) == components.end()) components.push_back(comp);
+    };
+    if (auto& game = registry->mGameCamera.get()) add(*game, true);
+    for (auto& e : registry->mCameraEntities.get())
+        if (e) add(*e, false);
+    if (components.empty()) return false;
+    keyframe::CameraRenderState
+              value{pose.position.x, pose.position.y, pose.position.z, pose.yaw, pose.pitch, pose.roll, pose.fov};
+    auto      b = core::camera::basisFromState(value);
+    glm::vec3 pos{value.x, value.y, value.z};
+    auto      mat = core::camera::viewMatrix(pos, b);
+    auto      rot = glm::normalize(glm::quat_cast(glm::mat3{b.right, b.up, -b.forward}));
+    if (!c.undoCamera) {
+        std::vector<std::function<void(Component*)>> undo;
+        for (auto* p : components)
+            undo.emplace_back([p,
+                               oldPos = p->mPosition.get(),
+                               oldRot = p->mOrientation.get(),
+                               oldMat = p->mSavedModelView->_m.get(),
+                               fov    = float(p->mFieldOfView)](Component* live) {
+                if (live == p) {
+                    live->mPosition           = oldPos;
+                    live->mOrientation        = oldRot;
+                    live->mSavedModelView->_m = oldMat;
+                    live->mFieldOfView        = fov;
+                }
+            });
+        c.undoCamera = [undo = std::move(undo)] {
+            auto ci = clientInstance();
+            if (!ci) return;
+            auto reg = ci->getCameraRegistry();
+            if (!reg) return;
+            auto restore = [&](EntityContext& e) {
+                auto* p = e.tryGetComponent<Component>().as_ptr();
+                for (auto& f : undo) f(p);
+            };
+            if (auto& game = reg->mGameCamera.get()) restore(*game);
+            for (auto& e : reg->mCameraEntities.get())
+                if (e) restore(*e);
+        };
+    }
+    for (auto* p : components) {
+        p->mPosition           = pos;
+        p->mOrientation        = rot;
+        p->mSavedModelView->_m = mat;
+        p->mFieldOfView        = value.fov * core::camera::kRadiansPerDegree;
+    }
+    return true;
+}
+void mirror(Context& c, LocalPlayer& observer, Player& subject, ObserverState const& state) {
+    auto hud  = std::make_shared<FollowedHudMirror>();
+    auto skin = std::make_shared<SerializedSkinRef>();
+    if (state.mirrorSkin) *skin = observer.getSkin();
+    if (state.mirrorHud) {
+        hud->savedSelected = observer.getSelectedItemSlot();
+        for (int i = 0; i < 9; ++i) hud->savedHotbar[i] = observer.getInventory().getItem(i);
+        for (size_t i = 0; i < 4; ++i) hud->savedArmor[i] = observer.getArmor(HudArmorSlots[i]);
+        hud->savedOffhand = observer.getOffhandSlot();
+        for (auto* attr : hudAttributes())
+            if (auto value = readHudAttribute(observer, *attr)) hud->savedAttributes.push_back(*value);
+    }
+    c.undoMirror = [hud, skin, state](LocalPlayer& p) {
+        if (state.mirrorSkin) {
+            p.updateSkin(*skin, static_cast<int>(p.getClientSubId()));
+            p.mFirstPersonAnimationComponent.reset();
+        }
+        if (!state.mirrorHud) return;
+        for (int i = 0; i < 9; ++i) p.getInventory().setItem(i, hud->savedHotbar[i]);
+        for (size_t i = 0; i < 4; ++i) p.setArmor(HudArmorSlots[i], hud->savedArmor[i]);
+        p.setOffhandSlot(hud->savedOffhand);
+        if (p.mInventory) (void)p.mInventory->selectSlot(hud->savedSelected, ContainerID::Inventory);
+        for (auto& attr : hud->savedAttributes) writeHudAttribute(p, attr);
+        visuals::setReplayHudGameType(static_cast<int>(p.getPlayerGameType()));
+    };
+    if (state.mirrorSkin) {
+        observer.updateSkin(subject.getSkin(), static_cast<int>(observer.getClientSubId()));
+        observer.mFirstPersonAnimationComponent.reset();
+    }
+    if (state.mirrorHud) {
+        hud->forceWrite = true;
+        syncHotbar(observer, subject, *hud, nullptr);
+        for (auto slot : HudArmorSlots) observer.setArmor(slot, subject.getArmor(slot));
+        observer.setOffhandSlot(subject.getOffhandSlot());
+        for (auto* attr : hudAttributes())
+            if (auto value = readHudAttribute(subject, *attr)) writeHudAttribute(observer, *value);
+        visuals::setReplayHudGameType(static_cast<int>(subject.getPlayerGameType()));
+    }
+}
+bool empty(Presentation const& s) {
+    auto& e = s.environment;
+    auto& v = s.visibility;
+    auto& o = s.observer;
+    return s.camera.mode == CameraMode::NativeFree && !s.camera.pose && !s.camera.thirdPerson && !o.subjectActorId
+        && !o.followedRuntimeId && !o.followActive && !o.followingRecorder && !o.mirrorSkin && !o.mirrorHud
+        && v.scene.isDefault() && v.hiddenRuntimeIds.empty() && !v.hideSubject && !v.hideHud
+        && v.firstPersonHandsVisible && !v.pauseParticleAging && !v.screenPreview && !e.timeOfDay && !e.rainLevel
+        && !e.lightningLevel && !e.partialTickOverride && !e.solidSkyColor && !e.disableFog && !e.stopDaylightCycle
+        && !e.lockWeather;
+}
+void restoreWorld(Context& c, LocalPlayer& p) {
+    auto& base = *c.baseline;
+    auto& d    = p.getDimension();
+    if (c.undoCamera) std::exchange(c.undoCamera, {})();
+    if (c.undoMirror) std::exchange(c.undoMirror, {})(p);
+    auto old = c.presentation.load();
+    if (old && old->environment.timeOfDay) p.getLevel().setTime(base.time);
+    if (d.mHasWeather && d.mWeather && old) {
+        auto& e = old->environment;
+        if (e.rainLevel || e.lockWeather) d.mWeather->mRainLevel = base.weather[0];
+        if (e.lightningLevel || e.lockWeather) d.mWeather->mLightningLevel = base.weather[1];
+        if (e.disableFog) d.mWeather->mFogLevel = base.weather[2];
+    }
+}
+} // namespace
+void restorePresentation(Context& c) {
+    if (!c.baseline) return;
+    (void)visuals::setReplayContainerKeepOpen(false);
+    auto* player = local();
+    if (player && &player->getLevel() == c.levelIdentity
+        && compat::dimensionIdValue(player->getDimensionId()) == c.baseline->guard.dimensionId)
+        restoreWorld(c, *player);
+    c.undoMirror = {};
+    c.undoCamera = {};
+    if (auto ci = clientInstance()) ci->getOptions().setPlayerViewPerspective(c.baseline->perspective);
+    visuals::setHudHiddenForExport(c.baseline->hud);
+    visuals::setReplaySubject({});
+    visuals::setReplaySubjectRecorder(false);
+    visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Follow, false);
+    visuals::setReplaySubjectThirdPerson(false);
+    visuals::clearEntityVisibility();
+    visuals::setReplayWorldTimeOverride({});
+    visuals::setReplayWeatherOverride(visuals::ReplayWeatherMode::Recorded);
+    visuals::setReplaySolidSky(false, 0);
+    visuals::setReplayWorldEnvActive(false);
+    c.presentation.store({});
+    c.baseline.reset();
+}
+bool ownsPointer(Context& c, uint32_t id, float x, float y, bool down, bool released) {
+    std::lock_guard l(c.mutex);
+    if (!c.input.focused) return false;
+    auto hit = [&](ScreenRect const& r) { return x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height; };
+    auto owned =
+        c.input.consumeAllInput
+        || (std::ranges::any_of(c.input.uiHitRects, hit) && !std::ranges::any_of(c.input.passthroughExclusions, hit));
+    if (down) c.ownedPointers.try_emplace(id, owned);
+    if (auto it = c.ownedPointers.find(id); it != c.ownedPointers.end()) {
+        owned = it->second;
+        if (released) c.ownedPointers.erase(it);
+    }
+    return owned;
+}
+} // namespace native
+namespace view {
+using namespace native;
+Status applyPresentation(Context& c, WorldGuard g, Presentation const& s) {
+    if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
+    auto const& cam    = s.camera;
+    auto const& v      = s.visibility;
+    auto const& o      = s.observer;
+    auto const& env    = s.environment;
+    auto        caps   = client::capabilities(c);
+    auto        unit   = [](std::optional<float> n) { return !n || (*n >= 0 && *n <= 1); };
+    auto        sorted = [](auto& a) { return std::ranges::is_sorted(a) && std::ranges::adjacent_find(a) == a.end(); };
+    if (cam.mode > CameraMode::ExportDriven || (cam.pose && !cameraValid(*cam.pose))
+        || ((cam.mode == CameraMode::Override || cam.mode == CameraMode::ExportDriven) && !cam.pose)
+        || !sorted(v.hiddenRuntimeIds) || !sorted(v.scene.hiddenEntities)
+        || (!v.hiddenRuntimeIds.empty() && !v.hiddenRuntimeIds.front()) || !unit(env.rainLevel)
+        || !unit(env.lightningLevel) || !unit(env.partialTickOverride))
+        return invalid(__func__);
+    if (auto rgb = env.solidSkyColor; rgb && (!unit(rgb->x) || !unit(rgb->y) || !unit(rgb->z)))
+        return invalid(__func__);
+    if ((env.solidSkyColor && !caps.solidSky.available) || (v.scene.hideParticles && !caps.hideParticles.available)
+        || (v.pauseParticleAging && !caps.particleAging.available) || (v.screenPreview && !caps.screenPreview.available)
+        || (!v.firstPersonHandsVisible && !caps.firstPersonHands.available)
+        || (cam.pose && cam.pose->roll && !caps.cameraRoll.available))
+        return unavailable(__func__);
+    if (empty(s)) {
+        restorePresentation(c);
+        return okStatus();
+    }
+    auto* p       = local();
+    auto& l       = p->getLevel();
+    auto& dim     = p->getDimension();
+    auto& options = clientInstance()->getOptions();
+    auto* subject = o.subjectActorId ? l.fetchEntity(ActorUniqueID{*o.subjectActorId}, false) : nullptr;
+    if (o.followedRuntimeId) {
+        auto* target = l.getRuntimeEntity(ActorRuntimeID{o.followedRuntimeId}, false);
+        if (!target || (o.subjectActorId && subject != target)) return stale(__func__);
+        subject = target;
+    }
+    if ((o.followActive || v.hideSubject || o.subjectActorId) && !subject) return stale(__func__);
+    if (subject && subject->getDimensionId() != p->getDimensionId()) return stale(__func__);
+    if ((o.mirrorSkin || o.mirrorHud) && (!subject || !subject->isPlayer())) return invalid(__func__);
+    if (o.mirrorSkin && (!p->getSkin().mSkinImpl || !static_cast<Player*>(subject)->getSkin().mSkinImpl))
+        return unavailable(__func__);
+    if ((env.rainLevel || env.lightningLevel || env.disableFog || env.lockWeather)
+        && (!dim.mHasWeather || !dim.mWeather))
+        return unavailable(__func__);
+    auto resolve = [&](std::string_view key) -> std::optional<int64_t> {
+        if (key.empty() && o.followingRecorder && subject) return subject->getOrCreateUniqueID().rawID;
+        if (key.starts_with("entity:")) {
+            key.remove_prefix(7);
+            int64_t id{};
+            auto [end, err] = std::from_chars(key.data(), key.data() + key.size(), id);
+            if (err == std::errc{} && end == key.data() + key.size()) return id;
+        }
+        for (auto* a : l.getRuntimeActorList())
+            if (a && a->isPlayer() && static_cast<Player*>(a)->getUuid().asString() == key)
+                return a->getOrCreateUniqueID().rawID;
+        return {};
+    };
+    core::replay::EntityVisibilityDiff diff;
+    auto                               visible = diff.computeUpdate(v.scene, g.sessionId, resolve);
+    if (!visible) return invalid(__func__);
+    for (auto id : v.hiddenRuntimeIds) {
+        auto* a = l.getRuntimeEntity(ActorRuntimeID{id}, false);
+        if (!a || a->getDimensionId() != p->getDimensionId()) return stale(__func__);
+        visible->hiddenUniqueIds.insert(a->getOrCreateUniqueID().rawID);
+    }
+    auto next     = std::make_shared<Presentation const>(s);
+    auto previous = c.presentation.load();
+    if (!c.baseline) {
+        Context::Baseline base{
+            g,
+            options.getPlayerViewPerspective(),
+            visuals::isWholeHudHiddenNow(),
+            static_cast<int>(l.getTime()),
+            {}
+        };
+        if (dim.mHasWeather && dim.mWeather)
+            base.weather = {dim.mWeather->mRainLevel, dim.mWeather->mLightningLevel, dim.mWeather->mFogLevel};
+        c.baseline = base;
+    }
+    try {
+        restoreWorld(c, *p);
+        if (!visuals::setReplayContainerKeepOpen(v.screenPreview))
+            throw std::runtime_error("Container hook unavailable");
+        if (cam.pose && !cameraWrite(c, *cam.pose)) throw std::runtime_error("Camera unavailable");
+        if (o.mirrorHud || o.mirrorSkin) mirror(c, *p, *static_cast<Player*>(subject), o);
+        options.setPlayerViewPerspective(
+            cam.thirdPerson                      ? 1
+            : cam.mode == CameraMode::NativeFree ? c.baseline->perspective
+                                                 : 0
+        );
+        std::optional<visuals::EntityRenderKey> key;
+        if (subject) {
+            auto strict = l.fetchStrictEntity(subject->getOrCreateUniqueID(), false);
+            auto entity = *strict.mEntity;
+            if (!entity.isNull()) key = visuals::EntityRenderKey{strict.mRegistryId, entity.mRawId};
+        }
+        visuals::setReplaySubject(key);
+        visuals::setReplaySubjectRecorder(o.followingRecorder);
+        visuals::setReplaySubjectThirdPerson(cam.thirdPerson || !v.firstPersonHandsVisible);
+        visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Follow, v.hideSubject);
+        visuals::setHudHiddenForExport(v.hideHud || c.baseline->hud);
+        visuals::setEntityVisibility(std::move(*visible));
+        visuals::setReplayWorldEnvActive(true);
+        visuals::setReplayWorldTimeState(
+            env.timeOfDay.value_or(c.baseline->time),
+            !env.stopDaylightCycle,
+            env.partialTickOverride.value_or(0)
+        );
+        visuals::setReplayWorldTimeOverride(env.timeOfDay);
+        using WeatherMode = visuals::ReplayWeatherMode;
+        visuals::setReplayWeatherOverride(
+            !env.lockWeather                     ? WeatherMode::Recorded
+            : env.lightningLevel.value_or(0) > 0 ? WeatherMode::Thunder
+            : env.rainLevel.value_or(0) > 0      ? WeatherMode::Rain
+                                                 : WeatherMode::Clear
+        );
+        auto channel = [](float x) { return uint32_t(x * 255 + 0.5f); };
+        auto rgb     = env.solidSkyColor.value_or(Vec3{});
+        visuals::setReplaySolidSky(
+            env.solidSkyColor.has_value(),
+            channel(rgb.x) << 16 | channel(rgb.y) << 8 | channel(rgb.z)
+        );
+        if (env.timeOfDay) l.setTime(*env.timeOfDay);
+        if (dim.mHasWeather && dim.mWeather) {
+            auto& w = *dim.mWeather.get();
+            if (env.rainLevel) w.mRainLevel = *env.rainLevel;
+            if (env.lightningLevel) w.mLightningLevel = *env.lightningLevel;
+            if (env.disableFog) w.mFogLevel = 0;
+        }
+        c.presentation.store(std::move(next));
+        return okStatus();
+    } catch (...) {
+        c.presentation.store(next);
+        restorePresentation(c);
+        if (previous) (void)applyPresentation(c, g, *previous);
+        return failed(__func__);
+    }
+}
+Result<PlayerPose> readPlayerPose(Context& c, WorldGuard g) {
+    if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
+    auto* p   = local();
+    auto  pos = p->getPosition();
+    auto  r   = p->getRotation();
+    auto  fov = c.renderedFov;
+    return PlayerPose{
+        pos.x,
+        pos.y,
+        pos.z,
+        r.y,
+        r.x,
+        fov.value_or(70),
+        true,
+        true,
+        true,
+        fov.has_value(),
+        true,
+        p->isOnGround()
+    };
+}
+Result<RenderedCamera> readRenderedCamera(Context& c, WorldGuard g) {
+    if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
+    auto pose = editor::graphics::currentRendererCameraState();
+    if (!pose) pose = visuals::captureClientCamera();
+    if (!pose) return busy(__func__);
+    auto*          a = clientInstance()->getCameraActor();
+    RenderedCamera result{
+        {{pose->x, pose->y, pose->z}, pose->yaw, pose->pitch, pose->roll, c.renderedFov.value_or(pose->fov), true},
+        {},
+        a && a != local(),
+        c.frameIndex
+    };
+    if (!cameraValid(result.pose)) return failed(__func__);
+    if (local()->isSleeping() && !result.foreignCamera) result.sleepingView = result.pose;
+    return result;
+}
+Result<float> readRenderedFov(Context& c, WorldGuard g, uint64_t index) {
+    if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
+    if (index != c.frameIndex) return busy(__func__);
+    if (c.renderedFov) return *c.renderedFov;
+    auto r = readRenderedCamera(c, g);
+    if (auto* e = errorOf(r)) return *e;
+    return std::get<RenderedCamera>(r).pose.fov;
+}
+Status setObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pitch) {
+    if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
+    if (!finite(feet) || !std::isfinite(yaw) || !std::isfinite(pitch)) return invalid(__func__);
+    auto* p = local();
+    p->teleport(::Vec3{feet.x, feet.y, feet.z}, p->getDimensionId(), ::Vec2{pitch, yaw});
+    return okStatus();
+}
+Result<Ticket>
+setServerObserverFeet(Context& c, WorldGuard g, Vec3 feet, float yaw, float pitch, std::function<void(Status)> done) {
+    return teleportServer(c, g, g.dimensionId, feet, yaw, pitch, std::move(done));
+}
+Status resetMovementCorrection(Context& c, WorldGuard g) {
+    if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
+    local()->getEntityContext().removeComponent<MovementWasCorrectedComponent>();
+    return okStatus();
+}
+Status setInputAuthority(Context& c, InputAuthorityState const& s) {
+    if (!c.onOwner()) return wrongThread(__func__);
+    auto valid = [](ScreenRect const& r) {
+        return std::isfinite(r.x) && std::isfinite(r.y) && std::isfinite(r.width) && std::isfinite(r.height)
+            && r.width >= 0 && r.height >= 0;
+    };
+    if (s.cameraMode > CameraMode::ExportDriven || !std::ranges::all_of(s.uiHitRects, valid)
+        || !std::ranges::all_of(s.passthroughExclusions, valid))
+        return invalid(__func__);
+    std::lock_guard l(c.mutex);
+    c.input = s;
+    if (!s.focused) c.ownedPointers.clear();
+    return okStatus();
+}
+Status clearParticles(Context& c, WorldGuard g) {
+    if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
+    auto* renderer = clientInstance()->getLevelRenderer();
+    if (!renderer) return unavailable(__func__);
+    auto particles = renderer->mParticleEngine.get();
+    if (particles) particles->clear();
+    if (auto systems = renderer->mParticleSystemEngine.get()) systems->clear();
+    if (particles)
+        [](auto& engine) {
+            if constexpr (requires { engine.onDimensionChanged(); }) engine.onDimensionChanged();
+        }(*particles);
+    return okStatus();
+}
+} // namespace view
+} // namespace playback::game

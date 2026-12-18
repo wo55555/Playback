@@ -1,7 +1,9 @@
 #include "playback/platform/android/mc/anchors/AnchorReport.h"
 
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
-#include "playback/ports/PlatformHost.h"
+#ifndef PLAYBACK_OFFLINE_ELF_LOADER
+#include "playback/utils/Log.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -598,6 +600,7 @@ namespace {
     X(digestServerBlockPropertiesVa)                                                                                   \
     X(itemRegistryPacketWriteVa)                                                                                       \
     X(itemRegistryPacketBuildVa)                                                                                       \
+    X(itemDataFromRegistryVa)                                                                                          \
     X(cnhHandleItemRegistryPacketVa)                                                                                   \
     X(itemRegistryApplyVa)                                                                                             \
     X(dimensionDataPacketWriteVa)                                                                                      \
@@ -605,6 +608,7 @@ namespace {
     X(dimensionDefGroupLookupVa)                                                                                       \
     X(dimensionDefGroupInsertVa)                                                                                       \
     X(dimensionManagerRegisterVa)                                                                                      \
+    X(dimensionManagerRegisterFactoryVa)                                                                               \
     X(subChunkSerializeVa)                                                                                             \
     X(vtableVarIntDataOutput)                                                                                          \
     X(subChunkDeserializeVa)                                                                                           \
@@ -622,6 +626,7 @@ namespace {
     X(clientLevelOnSubChunkLoadedSlot)                                                                                 \
     X(renderChunkCoordinatorOnAreaChangedSlot)                                                                         \
     X(cnhHandleItemRegistryPacketSlot)                                                                                 \
+    X(levelGetItemRegistrySlot)                                                                                        \
     X(cnhHandleDimensionDataPacketSlot)
 
 #define PLAYBACK_WORLD_OFFSETS(X)                                                                                      \
@@ -637,6 +642,9 @@ namespace {
     X(levelBlockDefinitionsOff)                                                                                        \
     X(startGamePayloadOff)                                                                                             \
     X(startGameBlockPropertiesOff)                                                                                     \
+    X(itemRegistryPacketItemsOff)                                                                                      \
+    X(dimensionManagerDefGroupOff)                                                                                     \
+    X(cnhDimensionDefGroupOff)                                                                                         \
     X(dimensionHeightRangeOff)                                                                                         \
     X(subChunkBlocksOff)                                                                                               \
     X(subChunkStateOff)                                                                                                \
@@ -659,6 +667,7 @@ struct AnchorRow {
 #define PLAYBACK_SIG_ROW(field) {#field, [](AndroidGameAnchors const& a) noexcept { return a.field != -1; }},
 
 constexpr AnchorRow kAnchorRows[] = {
+    PLAYBACK_PTR_ROW(levelChunkStateLoadedVal)
     PLAYBACK_WORLD_VAS(PLAYBACK_PTR_ROW) PLAYBACK_WORLD_SLOTS(PLAYBACK_SIG_ROW) PLAYBACK_WORLD_OFFSETS(PLAYBACK_SIG_ROW)
         PLAYBACK_ANCHOR_PTR_FIELDS(PLAYBACK_PTR_ROW) PLAYBACK_ANCHOR_INT_FIELDS(PLAYBACK_SIG_ROW){
                                                                                                   "containerIsStillValidVas",
@@ -677,8 +686,13 @@ constexpr AnchorRow kAnchorRows[] = {
 namespace anchors_detail {
 
 void logAnchorStats(AndroidGameAnchors const& anchors) {
+#ifdef PLAYBACK_OFFLINE_ELF_LOADER
+    (void)anchors;
+#else
+    auto& ctx = game::activeContext();
     AnchorSummary const summary = summarizeAnchors(anchors);
-    ports::logInfo(
+    playback::log::info(
+        ctx,
         "[AnchorStats] total={} resolved={} missing={}",
         summary.total,
         summary.resolved,
@@ -691,7 +705,7 @@ void logAnchorStats(AndroidGameAnchors const& anchors) {
     for (std::string_view const name : summary.missing) {
         size_t const extra = name.size() + (any ? 1u : 0u);
         if (line.size() + extra > kLineCap && any) {
-            ports::logInfo("{}", line);
+            playback::log::info(ctx, line);
             line = "[AnchorStats] missing: ";
             any  = false;
         }
@@ -699,7 +713,8 @@ void logAnchorStats(AndroidGameAnchors const& anchors) {
         line.append(name);
         any = true;
     }
-    if (any || summary.missing.empty()) ports::logInfo("{}", line);
+    if (any || summary.missing.empty()) playback::log::info(ctx, line);
+#endif
 }
 
 } // namespace anchors_detail
@@ -770,6 +785,7 @@ std::string AndroidGameAnchors::toJson() const {
     os << "  \"hasActorEnumerationAnchors\": " << (hasActorEnumerationAnchors() ? "true" : "false") << ",\n";
 #define PLAYBACK_JSON_READY(method) os << "  \"" #method "\": " << (method() ? "true" : "false") << ",\n";
     PLAYBACK_WORLD_READINESS(PLAYBACK_JSON_READY)
+    os << "  \"levelChunkStateLoadedVal\": " << static_cast<unsigned>(levelChunkStateLoadedVal) << ",\n";
 #undef PLAYBACK_JSON_READY
     os << "  \"hasItemRegistryScopeAnchors\": " << (hasItemRegistryScopeAnchors() ? "true" : "false") << ",\n";
     os << "  \"hasExportFrameHooks\": " << (hasExportFrameHooks() ? "true" : "false") << ",\n";
@@ -1254,6 +1270,7 @@ std::string AndroidGameAnchors::summaryString() const {
 #define PLAYBACK_TEXT_INT(field)    os << " " #field "=" << field;
 #define PLAYBACK_TEXT_VA(field)     os << " " #field "=0x" << std::hex << field << std::dec;
     PLAYBACK_WORLD_READINESS(PLAYBACK_TEXT_READY)
+    os << " levelChunkStateLoadedVal=" << static_cast<unsigned>(levelChunkStateLoadedVal);
     PLAYBACK_WORLD_SLOTS(PLAYBACK_TEXT_INT)
     PLAYBACK_WORLD_OFFSETS(PLAYBACK_TEXT_INT)
     PLAYBACK_WORLD_VAS(PLAYBACK_TEXT_VA)

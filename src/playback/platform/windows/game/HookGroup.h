@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 #include <initializer_list>
 #include <utility>
@@ -45,7 +45,7 @@ public:
             if (!slot.installed && slot.hook != nullptr) {
                 slot.installed = slot.hook();
                 if (!slot.installed) {
-                    ports::logWarn("{}: failed to hook {}", logPrefix, slot.name ? slot.name : "<unnamed>");
+                    playback::log::warn(game::activeContext(), "{}: failed to hook {}", logPrefix, slot.name ? slot.name : "<unnamed>");
                     allOk = false;
                     break;
                 }
@@ -64,7 +64,7 @@ public:
             if (!slot.installed && slot.hook != nullptr) {
                 slot.installed = slot.hook();
                 if (!slot.installed) {
-                    ports::logWarn("{}: failed to hook {}", logPrefix, slot.name ? slot.name : "<unnamed>");
+                    playback::log::warn(game::activeContext(), "{}: failed to hook {}", logPrefix, slot.name ? slot.name : "<unnamed>");
                     allOk = false;
                 }
             }
@@ -79,7 +79,7 @@ public:
             if (it->unhook && it->unhook()) {
                 it->installed = false;
             } else {
-                ports::logWarn("Failed to unhook {}", it->name ? it->name : "<unnamed>");
+                playback::log::warn(game::activeContext(), "Failed to unhook {}", it->name ? it->name : "<unnamed>");
                 allOk = false;
             }
         }

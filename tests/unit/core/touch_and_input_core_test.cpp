@@ -19,7 +19,7 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/i18n/I18n.h"
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/editor/input/EditorInputState.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/profiles/ActiveProfile.h"

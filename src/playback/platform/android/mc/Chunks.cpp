@@ -1,11 +1,9 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
-#include "playback/core/protocol/PacketIds.h"
 #include "playback/platform/android/mc/AddressNorm.h"
-#include "playback/platform/android/mc/ChunkInjectionQueue.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
 #include <pl/memory/Hook.hpp>
@@ -86,20 +84,6 @@ bool AndroidGameRuntime::hasResidentChunk(int32_t dim, int32_t x, int32_t z) con
     auto*       source = resolveDimensionChunkSource(mClientInstance.load(), a, dim, nullptr, nullptr);
     auto const  chunk  = fetchExistingLevelChunk(source, a, x, z);
     return isSanePtr(chunk.sp.ptr);
-}
-
-bool AndroidGameRuntime::applyNativeSubChunkPayload(game::SubChunkPayload const& p) {
-    if (!isOnGameThread() || !mc::validateSubChunkPayload(p) || !hasSubChunkDirectHooks()
-        || !hasSubChunkRequestBinding() || !hasChunkDirtyBinding()
-        || !hasResidentChunk(p.dimensionId, p.chunkX, p.chunkZ))
-        return false;
-    // Reset/uniform helpers require a borrowed Block*. Let the native decoder resolve air and palette entries.
-    auto const layout =
-        mDetourAnchors.packets.subChunkIsCerealLayout ? mc::SubChunkWireLayout::Cereal : mc::SubChunkWireLayout::Legacy;
-    auto const wire = mc::buildSubChunkWirePacket(p, layout);
-    if (wire.empty() || !injectPacketOnGameThread(core::protocol::PacketIds::SubChunkPacket, wire)) return false;
-    return notifySubChunkRequestManager(p.dimensionId, p.chunkX, p.chunkZ, p.subChunkY)
-        && markChunkDirty(p.dimensionId, p.chunkX, p.chunkZ);
 }
 
 bool AndroidGameRuntime::notifySubChunkRequestManager(int32_t dim, int32_t x, int32_t z, int8_t sy) {
@@ -184,18 +168,6 @@ void* AndroidGameRuntime::localBlockSourceOnGameThread() const {
     return reinterpret_cast<CiPtrFn>(mc::stripTag(a.dimGetBlockSourceVa))(ref.ptr);
 }
 
-bool AndroidGameRuntime::hasBlockEntity(int32_t x, int32_t y, int32_t z) const {
-    if (!isOnGameThread() || mStopping.load()) return false;
-    auto const fn = mDetourAnchors.blockSourceGetBlockEntityVa;
-    if (!isCodePtrInImage(fn, mDetourAnchors)) return false;
-    void* const source = localBlockSourceOnGameThread();
-    struct BlockPos {
-        int32_t x, y, z;
-    } const pos{x, y, z};
-    using GetBlockEntity = void* (*)(void*, BlockPos const*);
-    return isSanePtr(source) && reinterpret_cast<GetBlockEntity>(mc::stripTag(fn))(source, &pos);
-}
-
 bool AndroidGameRuntime::hasPersistentBlockHooks() const noexcept {
     auto const& a = mDetourAnchors;
     return !mStopping.load() && a.hasPersistentBlockHooks() && hasPersistentNbtHooks(a)
@@ -204,7 +176,7 @@ bool AndroidGameRuntime::hasPersistentBlockHooks() const noexcept {
         && isCodePtrInImage(a.blockSourceSetBlockVa, a) && isCodePtrInImage(a.blockSourceSetExtraBlockVa, a);
 }
 
-ports::PersistentBlockApplyResult
+PersistentBlockApplyResult
 AndroidGameRuntime::applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch) {
     auto const count = static_cast<uint32_t>(batch.entries.size());
     if (!isOnGameThread() || !hasPersistentBlockHooks()) return {0, 0, 0, count};
@@ -309,12 +281,12 @@ std::optional<std::array<int, 3>> AndroidGameRuntime::pickBlockOnGameThread(
         if (segEnd - traveled <= 1e-5f) {
             break;
         }
-        ports::RuntimeVec3 const segStart{
+        game::Vec3 const segStart{
             origin[0] + ux * traveled,
             origin[1] + uy * traveled,
             origin[2] + uz * traveled,
         };
-        ports::RuntimeVec3 const segTarget{
+        game::Vec3 const segTarget{
             origin[0] + ux * segEnd,
             origin[1] + uy * segEnd,
             origin[2] + uz * segEnd,
@@ -357,40 +329,6 @@ std::optional<std::array<int, 3>> AndroidGameRuntime::pickBlock(
     return pickBlockOnGameThread(origin, direction, maxDistance);
 }
 
-uint64_t AndroidGameRuntime::requestBlockPick(
-    std::array<float, 3> const& origin,
-    std::array<float, 3> const& direction,
-    float                       maxDistance
-) {
-    if (!hasBlockRaycastHooks()) {
-        return 0;
-    }
-    std::lock_guard lock(mBlockPickMutex);
-    uint64_t const  token = mNextBlockPickToken++;
-    if (mNextBlockPickToken == 0) {
-        mNextBlockPickToken = 1;
-    }
-    mPendingBlockPick = BlockPickRequest{token, origin, direction, maxDistance};
-    return token;
-}
-
-ports::BlockPickResult AndroidGameRuntime::pollBlockPick(uint64_t token) const {
-    if (token == 0) {
-        return {};
-    }
-    std::lock_guard lock(mBlockPickMutex);
-    if (auto const it = mCompletedBlockPick.find(token); it != mCompletedBlockPick.end()) {
-        return it->second;
-    }
-    if (mInProgressBlockPickToken == token || (mPendingBlockPick && mPendingBlockPick->token == token)) {
-        return ports::BlockPickResult{
-            ports::BlockPickState::Pending,
-            {0, 0, 0}
-        };
-    }
-    return {};
-}
-
 void AndroidGameRuntime::processPendingBlockPick() {
     std::optional<BlockPickRequest> req;
     {
@@ -406,14 +344,9 @@ void AndroidGameRuntime::processPendingBlockPick() {
         req.swap(mPendingBlockPick);
         mInProgressBlockPickToken = req->token;
     }
-    auto const             hit = pickBlockOnGameThread(req->origin, req->direction, req->maxDistance);
-    ports::BlockPickResult result{};
-    if (hit) {
-        result.state    = ports::BlockPickState::Hit;
-        result.blockPos = *hit;
-    } else {
-        result.state = ports::BlockPickState::Miss;
-    }
+    auto const            hit = pickBlockOnGameThread(req->origin, req->direction, req->maxDistance);
+    game::BlockPickResult result{};
+    if (hit) result = {true, (*hit)[0], (*hit)[1], (*hit)[2], -1, {}};
     std::lock_guard lock(mBlockPickMutex);
     if (mInProgressBlockPickToken != req->token) {
         return;
@@ -472,12 +405,15 @@ bool AndroidGameRuntime::setRenderChunkHooksEnabled(bool enable) {
             mRenderChunkHooked,
             "RenderChunkShared::endRebuild"
         )) {
-        ports::logInfo("AndroidGameRuntime: hooked RenderChunkShared::endRebuild");
+        playback::log::info(game::activeContext(), "AndroidGameRuntime: hooked RenderChunkShared::endRebuild");
         return true;
     }
     return false;
 #else
-    ports::logWarn("AndroidGameRuntime: RenderChunk hooks unavailable without preloader hook backend");
+    playback::log::warn(
+        game::activeContext(),
+        "AndroidGameRuntime: RenderChunk hooks unavailable without preloader hook backend"
+    );
     return false;
 #endif
 }

@@ -3,8 +3,8 @@
 #include "playback/ui/component/Overlay.h"
 #include "playback/ui/foundation/Context.h"
 #include "playback/ui/foundation/Interaction.h"
-#include "playback/ui/icon/Icons.h"
-#include "playback/ui/theme/Theme.h"
+#include "playback/ui/foundation/Icons.h"
+#include "playback/ui/foundation/Theme.h"
 
 #include <imgui.h>
 

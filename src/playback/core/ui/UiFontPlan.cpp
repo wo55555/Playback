@@ -1,6 +1,6 @@
 #include "playback/core/ui/UiFontPlan.h"
 
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 
 #include <algorithm>
 #include <cctype>
@@ -35,7 +35,7 @@ bool isNotoCjkTtc(std::filesystem::path const& path) {
     return filename.find("Noto") != std::string::npos && filename.find("CJK") != std::string::npos;
 }
 
-UiFontPlan buildUiFontPlan(ports::UiFontPaths const& paths, float baseFontSize, PathExistsFn existsFn) {
+UiFontPlan buildUiFontPlan(UiFontPaths const& paths, float baseFontSize, PathExistsFn existsFn) {
     UiFontPlan plan;
     plan.baseFontSize = (std::isfinite(baseFontSize) && baseFontSize > 0.0f) ? baseFontSize : kDefaultBaseFontSize;
 

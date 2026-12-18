@@ -1,6 +1,6 @@
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
 
-#include "playback/packet/PacketLifecycle.h"
+#include "playback/core/protocol/PacketLifecycle.h"
 
 #include <xxhash.h>
 

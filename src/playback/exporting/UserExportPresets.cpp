@@ -1,8 +1,11 @@
 #include "playback/exporting/ExportPresets.h"
 
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/PathUtf8.h"
+#include "playback/game/System.h"
+#include "playback/utils/Log.h"
 
 #include <mutex>
+#include <variant>
 
 namespace playback::exporting {
 
@@ -13,9 +16,12 @@ std::mutex gStoreMutex;
 LockedUserExportPresets lockStore(bool retryFailed) {
     std::unique_lock         lock(gStoreMutex);
     static ExportPresetStore store = [] {
-        auto const configDir = ports::platformHost().configDir();
-        auto const path = configDir.empty() ? ExportPresetStore::defaultPath() : (configDir / "export-presets.json");
-        return ExportPresetStore(path, [](std::string const& message) { ports::logWarn("{}", message); });
+        auto const paths = game::system::storagePaths(game::activeContext());
+        auto       path  = ExportPresetStore::defaultPath();
+        if (auto const* dirs = std::get_if<game::StoragePaths>(&paths); dirs && !dirs->config.empty()) {
+            path = core::util::utf8ToPath(dirs->config) / "export-presets.json";
+        }
+        return ExportPresetStore(path, [](std::string const& message) { log::warn(game::activeContext(), message); });
     }();
     // Retry before recording statistics, not on every frame the presets UI is visible.
     auto const status = store.loadStatus();

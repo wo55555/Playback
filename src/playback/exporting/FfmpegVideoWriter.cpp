@@ -4,9 +4,10 @@
 #include "EncoderCatalog.h"
 #include "EncoderDetection.h"
 #include "FrameWriterUtils.h"
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/media/AvSupport.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/io/FilePublication.h"
+#include "playback/utils/Log.h"
 
 #include <algorithm>
 #include <atomic>
@@ -111,7 +112,8 @@ struct FfmpegVideoWriter::Impl {
             }
         }
         if (requested) {
-            ports::logDebug(
+            log::debug(
+                game::activeContext(),
                 "FFmpeg video writer cancellation requested ({} submitted, {} written)",
                 submittedCopy,
                 writtenCopy
@@ -137,7 +139,7 @@ struct FfmpegVideoWriter::Impl {
             auto       candidate  = base;
             candidate            += ".part." + std::to_string(token) + "-" + std::to_string(id);
             candidate            += mFinalPath.extension();
-            mScratchFile.reset(ports::openExclusiveBinaryFile(candidate, ec));
+            mScratchFile.reset(io::openExclusiveBinaryFile(candidate, ec));
             if (mScratchFile) {
                 mScratchPath = std::move(candidate);
                 return true;
@@ -161,7 +163,7 @@ struct FfmpegVideoWriter::Impl {
         std::error_code ec;
         if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(mScratchPath, ec))) {
             setFailureLocked(ExportError::WriteFailed, "The encoded video scratch file is missing or invalid");
-        } else if (ports::publishFileNoReplace(mScratchPath, mFinalPath, ec)) {
+        } else if (io::publishFileNoReplace(mScratchPath, mFinalPath, ec)) {
             state = FrameWriterState::Completed;
             // Publication consumes the source. Don't unlink a new occupant of the old name.
             mScratchPath.clear();
@@ -357,7 +359,8 @@ struct FfmpegVideoWriter::Impl {
                 state = error == ExportError::None ? FrameWriterState::Cancelled : FrameWriterState::Faulted;
             }
             auto const samples = std::max<uint64_t>(1, depthSamples);
-            ports::logDebug(
+            log::debug(
+                game::activeContext(),
                 "Export writer stage profile: frames={}, submitQueue(cap={}, avg={:.2f}, peak={}), "
                 "encodeQueue(cap={}, avg={:.2f}, peak={}), normalizeStarvedMs={}, normalizeBlockedMs={}, "
                 "encodeStarvedMs={}",
@@ -454,7 +457,8 @@ bool FfmpegVideoWriter::open(CompiledExportPlan const& plan) {
         std::scoped_lock lock(mImpl->mutex);
         mImpl->state = FrameWriterState::Running;
     }
-    ports::logDebug(
+    log::debug(
+        game::activeContext(),
         "In-process FFmpeg video writer opened: encoder={}, muxer={}, output={}",
         mImpl->encoderPlan.encoderName,
         mImpl->encoderPlan.muxerName,
@@ -484,7 +488,8 @@ FrameWriterSubmitResult FfmpegVideoWriter::trySubmit(visuals::CapturedFrame& fra
         mImpl->sourceWidth  = frame.width;
         mImpl->sourceHeight = frame.height;
     } else if (frame.width != mImpl->sourceWidth || frame.height != mImpl->sourceHeight) {
-        ports::logError(
+        log::error(
+            game::activeContext(),
             "FFmpeg export frame dimensions changed (frame={}, expected={}x{}, actual={}x{}, rowPitch={}, format={}, "
             "source={}x{}, samples={}, resource=0x{:X})",
             frame.ticket.frameIndex,

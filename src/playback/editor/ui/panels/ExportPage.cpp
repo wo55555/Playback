@@ -4,6 +4,7 @@
 #include "InspectorCards.h"
 #include "playback/audio/ExternalAudioMixer.h"
 #include "playback/core/i18n/I18n.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/PropertyControls.h"
 #include "playback/editor/ui/components/Widgets.h"
@@ -15,9 +16,11 @@
 #include "playback/exporting/ExportNormalize.h"
 #include "playback/exporting/ExportPlanCompiler.h"
 #include "playback/exporting/ExportSummary.h"
+#include "playback/game/System.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
-#include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/ClipOps.h"
+#include "playback/ui/HostUi.h"
+#include "playback/utils/Log.h"
 #include "playback/utils/ShellUtils.h"
 #include "playback/utils/TimeUtils.h"
 
@@ -364,7 +367,8 @@ bool segmented(
     if (static std::unordered_set<std::string> logged; logged.insert(id).second) {
         float need = gap * static_cast<float>(count - 1);
         for (float const w : textWidths) need += w + kSegmentPad;
-        ports::logDebug(
+        playback::log::debug(
+            game::activeContext(),
             "Export page segments {}: available {:.1f}px, labels need {:.1f}px with {:.0f}px padding, {}",
             id,
             availW,
@@ -412,7 +416,7 @@ bool segmented(
 } // namespace export_page_detail
 
 void ExportPage::prepare(int totalTicks, bool ffmpegAvailable, int exportInTick, int exportOutTick) {
-    bool const supportsVideo = ffmpegAvailable && ports::platformHost().traits().supportsVideoEncoding;
+    bool const supportsVideo = ffmpegAvailable && playback::ui::traits().supportsVideoEncoding;
     export_page_detail::setSupportsVideoExport(supportsVideo);
     ensureInitialized();
     totalTicks = std::max(0, totalTicks);
@@ -434,9 +438,11 @@ void ExportPage::prepare(int totalTicks, bool ffmpegAvailable, int exportInTick,
 void ExportPage::ensureInitialized() {
     if (mInitialized) return;
     mInitialized = true;
-    ex::applyDefaultOutputDirectory(mState.settings, ports::platformHost().exportRootDir());
+    if (auto const paths = game::system::storagePaths(game::activeContext()); game::isOk(paths)) {
+        ex::applyDefaultOutputDirectory(mState.settings, core::util::utf8ToPath(std::get<game::StoragePaths>(paths).exports));
+    }
     bool const supportsVideo =
-        export_page_detail::supportsVideoExport() && ports::platformHost().traits().supportsVideoEncoding;
+        export_page_detail::supportsVideoExport() && playback::ui::traits().supportsVideoEncoding;
     if (supportsVideo) {
         mCaps             = ex::detectedEncoderCapabilities();
         auto changes      = ex::initializeExportPage(mState, mCaps);
@@ -453,7 +459,7 @@ void ExportPage::ensureInitialized() {
     auto const nativeIt      = std::find_if(pngPresets.begin(), pngPresets.end(), [](ex::ExportPreset const& preset) {
         return preset.id == "builtin.png-native";
     });
-    bool const nativeSurface = ports::platformHost().traits().exportsAtNativeSurfaceSize;
+    bool const nativeSurface = playback::ui::traits().exportsAtNativeSurfaceSize;
     if (nativeSurface && nativeIt != pngPresets.end()) {
         selectPreset(*nativeIt);
     } else if (!pngPresets.empty()) {
@@ -510,7 +516,7 @@ void ExportPage::updateReadiness(EditorFrameContext const& ctx) {
     if (!state.project) return;
     auto const& project       = *state.project;
     auto&       s             = mState.settings;
-    auto const  traits        = ports::platformHost().traits();
+    auto const  traits        = playback::ui::traits();
     bool const  supportsVideo = state.capabilities.ffmpegVideoExport && traits.supportsVideoEncoding;
     export_page_detail::setSupportsVideoExport(supportsVideo);
     export_page_detail::setSupportsSolidSky(state.capabilities.supportsSolidSky);
@@ -783,7 +789,7 @@ void ExportPage::handleResumeAndScroll(EditorFrameContext const& ctx) {
             bool const restoring = mCardsScroll.arm();
             mLogScrollRestore    = mResume.afterExport && restoring;
             if (mResume.afterExport && !restoring) {
-                ports::logInfo("Export page cards scroll after the export: nothing to restore");
+                playback::log::info(game::activeContext(), "Export page cards scroll after the export: nothing to restore");
             }
         }
     }
@@ -796,7 +802,8 @@ void ExportPage::handleCardsScroll(EditorFrameContext const& ctx, float scale) {
     }
     if (auto const outcome = std::exchange(mCardsScroll.outcome, std::nullopt); outcome && mLogScrollRestore) {
         mLogScrollRestore = false;
-        ports::logInfo(
+        playback::log::info(
+            game::activeContext(),
             "Export page cards scroll after the export: {} {:.0f}px, now {:.0f}px of {:.0f}px ({} tries, {} short "
             "frames)",
             outcome->restored ? "restored" : "gave up on",
@@ -878,7 +885,7 @@ void ExportPage::draw(EditorFrameContext const& ctx) {
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f * scale);
     ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 0.4f);
     bool const supportsVideo =
-        state.capabilities.ffmpegVideoExport && ports::platformHost().traits().supportsVideoEncoding;
+        state.capabilities.ffmpegVideoExport && playback::ui::traits().supportsVideoEncoding;
     export_page_detail::setLabelWidth(computeWidestExportLabel(supportsVideo, scale, ctrlH));
 
     float const panelLeft = ImGui::GetWindowPos().x - metrics::rail();
@@ -915,7 +922,7 @@ void ExportPage::drawFooter(EditorFrameContext const& ctx) {
     auto const& status        = state.exportStatus;
     bool const  exportActive  = ex::isExportActive(status.state);
     auto const& s             = mState.settings;
-    auto const  traits        = ports::platformHost().traits();
+    auto const  traits        = playback::ui::traits();
     bool const  supportsVideo = state.capabilities.ffmpegVideoExport && traits.supportsVideoEncoding;
     bool const  isPngOnly     = s.container == ex::ExportContainer::PngSequence || !supportsVideo;
     bool const  encoderReady  = mCaps.has_value() || isPngOnly;
@@ -1165,7 +1172,7 @@ void ExportPage::drawModalContent(EditorFrameContext const& ctx, ImTextureID pre
     float const ctrlH = isCompact ? std::min(metrics::control(), std::round(44.0f * compactScale)) : metrics::control();
     auto const& status        = state.exportStatus;
     bool const  exportActive  = ex::isExportActive(status.state);
-    auto const  traits        = ports::platformHost().traits();
+    auto const  traits        = playback::ui::traits();
     bool const  supportsVideo = state.capabilities.ffmpegVideoExport && traits.supportsVideoEncoding;
     auto&       s             = mState.settings;
 

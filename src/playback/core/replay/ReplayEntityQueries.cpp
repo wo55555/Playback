@@ -62,7 +62,7 @@ std::optional<keyframe::CameraRenderState> trackedEntityAnchor(
 
 std::optional<keyframe::CameraRenderState> snapshotEntityAnchor(
     std::string_view                            choice,
-    std::span<ports::WorldEntitySnapshot const> snapshots,
+    std::span<WorldEntitySnapshot const> snapshots,
     bool (*plausible)(float, float, float)
 ) {
     for (auto const& snap : snapshots) {
@@ -78,16 +78,16 @@ std::optional<keyframe::CameraRenderState> snapshotEntityAnchor(
     return std::nullopt;
 }
 
-std::vector<ports::ReplayPlayerInfo> buildReplayPlayers(
-    std::span<ports::WorldEntitySnapshot const> snapshots,
+std::vector<ReplayPlayerInfo> buildReplayPlayers(
+    std::span<WorldEntitySnapshot const> snapshots,
     PlayerUuidChoices const&                    choices,
     TrackedEntityPoses const&                   poses,
     bool                                        hasLatestPose
 ) {
-    std::vector<ports::ReplayPlayerInfo> out;
+    std::vector<ReplayPlayerInfo> out;
     std::unordered_set<int64_t>          seenIds;
     bool                                 hasRecorder = false;
-    std::vector<ports::ReplayPlayerInfo> others;
+    std::vector<ReplayPlayerInfo> others;
 
     for (auto const& snap : snapshots) {
         if (!snap.player) {
@@ -97,7 +97,7 @@ std::vector<ports::ReplayPlayerInfo> buildReplayPlayers(
             hasRecorder = true;
             seenIds.insert(protocol::kRecordedPlayerUniqueId);
             out.push_back(
-                ports::ReplayPlayerInfo{
+                ReplayPlayerInfo{
                     .uuid     = {},
                     .name     = snap.label.empty() ? std::string("Recorder") : snap.label,
                     .recorder = true,
@@ -110,7 +110,7 @@ std::vector<ports::ReplayPlayerInfo> buildReplayPlayers(
             seenIds.insert(*rawId);
         }
         others.push_back(
-            ports::ReplayPlayerInfo{
+            ReplayPlayerInfo{
                 .uuid     = snap.choice,
                 .name     = snap.label,
                 .recorder = false,
@@ -122,7 +122,7 @@ std::vector<ports::ReplayPlayerInfo> buildReplayPlayers(
     if (!hasRecorder && hasLatestPose) {
         out.insert(
             out.begin(),
-            ports::ReplayPlayerInfo{
+            ReplayPlayerInfo{
                 .uuid     = {},
                 .name     = "Recorder",
                 .recorder = true,
@@ -136,7 +136,7 @@ std::vector<ports::ReplayPlayerInfo> buildReplayPlayers(
             continue;
         }
         others.push_back(
-            ports::ReplayPlayerInfo{
+            ReplayPlayerInfo{
                 .uuid     = makeEntityChoice(actorId),
                 .name     = "Player #" + std::to_string(actorId),
                 .recorder = false,
@@ -144,15 +144,15 @@ std::vector<ports::ReplayPlayerInfo> buildReplayPlayers(
             }
         );
     }
-    std::sort(others.begin(), others.end(), [](ports::ReplayPlayerInfo const& a, ports::ReplayPlayerInfo const& b) {
+    std::sort(others.begin(), others.end(), [](ReplayPlayerInfo const& a, ReplayPlayerInfo const& b) {
         return a.name < b.name;
     });
     out.insert(out.end(), std::make_move_iterator(others.begin()), std::make_move_iterator(others.end()));
     return out;
 }
 
-std::vector<ports::ReplayEntityInfo> buildReplayEntities(
-    std::span<ports::WorldEntitySnapshot const> snapshots,
+std::vector<ReplayEntityInfo> buildReplayEntities(
+    std::span<WorldEntitySnapshot const> snapshots,
     PlayerUuidChoices const&                    choices,
     TrackedEntityPoses const&                   poses,
     keyframe::CameraRenderState const*          latest,
@@ -161,7 +161,7 @@ std::vector<ports::ReplayEntityInfo> buildReplayEntities(
     auto const distanceToCamera = [&camera](float x, float y, float z) {
         return camera ? computeDistance(x, y, z, camera->x, camera->y, camera->z) : 0.0f;
     };
-    std::vector<ports::ReplayEntityInfo> out;
+    std::vector<ReplayEntityInfo> out;
     std::unordered_set<int64_t>          seenIds;
     bool                                 hasRecorder = false;
 
@@ -175,7 +175,7 @@ std::vector<ports::ReplayEntityInfo> buildReplayEntities(
         }
         float const dist = distanceToCamera(snap.x, snap.y, snap.z);
         out.push_back(
-            ports::ReplayEntityInfo{
+            ReplayEntityInfo{
                 .choice   = snap.choice,
                 .label    = snap.label,
                 .filter   = snap.filter,
@@ -194,7 +194,7 @@ std::vector<ports::ReplayEntityInfo> buildReplayEntities(
     if (!hasRecorder && latest) {
         float const recY = latest->y - core::camera::kPlayerEyeHeight;
         out.push_back(
-            ports::ReplayEntityInfo{
+            ReplayEntityInfo{
                 .choice   = {},
                 .label    = "Recorder",
                 .filter   = 0,
@@ -217,7 +217,7 @@ std::vector<ports::ReplayEntityInfo> buildReplayEntities(
         float const y    = tracked.isPlayer ? (tracked.y - core::camera::kPlayerEyeHeight) : tracked.y;
         float const dist = distanceToCamera(tracked.x, y, tracked.z);
         out.push_back(
-            ports::ReplayEntityInfo{
+            ReplayEntityInfo{
                 .choice   = makeEntityChoice(actorId),
                 .label    = (tracked.isPlayer ? "Player #" : "Entity #") + std::to_string(actorId),
                 .filter   = 0,
@@ -233,7 +233,7 @@ std::vector<ports::ReplayEntityInfo> buildReplayEntities(
         );
     }
 
-    std::sort(out.begin(), out.end(), [](ports::ReplayEntityInfo const& a, ports::ReplayEntityInfo const& b) {
+    std::sort(out.begin(), out.end(), [](ReplayEntityInfo const& a, ReplayEntityInfo const& b) {
         return a.distance < b.distance;
     });
     return out;

@@ -7,14 +7,14 @@
 #include "playback/exporting/OfflineRenderTimeHooks.h"
 #include "playback/platform/windows/game/HookGroup.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
-#include "playback/platform/windows/editor/ReplayUI.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
-#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
+#include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/runtime/ClientTickHooks.h"
 #include "playback/platform/windows/visuals/ReplayAttachableHooks.h"
 #include "playback/platform/windows/visuals/ReplayFirstPersonHandHooks.h"
 #include "playback/platform/windows/visuals/ReplaySubjectHideHooks.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
+#include "playback/visuals/ReplayWorldEnvState.h"
 #include "playback/profiles/ActiveProfile.h"
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 
@@ -35,6 +35,10 @@
 #include <mutex>
 #include <optional>
 #include <utility>
+
+namespace playback::platform::windows::mc {
+std::unique_ptr<visuals::ScopedReplayEntityPose> renderEntityPoses(core::replay::ReplaySampleTime const&);
+}
 
 namespace playback::exporting {
 
@@ -63,7 +67,8 @@ thread_local bool tTickGrantPending{false};
 void reportSceneRetries() {
     auto const summary = gClockState.takeRetrySummaryAndReset();
     if (summary.framesRetried == 0) return;
-    ports::logDebug(
+    playback::log::debug(
+        game::activeContext(),
         "Offline scene retries: frames={}, early={}, lost={}, worstFrame(frame={}, retries={}, ms={})",
         summary.framesRetried,
         summary.earlyRetries,
@@ -213,8 +218,6 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     if (!isOfflineRenderClockInstalled()) return origin(client, timer);
     gSimTimer.store(&timer, std::memory_order_release);
-    // Export steps resolve on this path, so advance before rendering instead of waiting for the 20Hz client tick.
-    if (isOfflineRenderActivityActive()) editor::tickReplayExportDuringGraphics();
 
     auto sample = acquireClockSampleForRender();
     // The game sends the renderer a frame on every pass of its loop, drawn or not. Ray tracing updates on each of them
@@ -237,16 +240,15 @@ LL_TYPE_INSTANCE_HOOK(
                 visuals::SubjectHideReason::Export,
                 policy.hideSubject && isOfflineRenderClockInstalled()
             );
-            visuals::setReplaySubjectThirdPerson(policy.thirdPerson);
-            auto* bridge  = replay::tryActiveReplayHookBridge();
-            auto* session = replay::tryActiveReplaySession();
-            if (bridge) bridge->syncFollowedPlayerHud();
-            if (session) session->publishCompatSnapshot();
+            auto const view = game::activeContext().presentation.load();
+            visuals::setReplaySubjectThirdPerson(
+                policy.thirdPerson || (view && (view->camera.thirdPerson || !view->visibility.firstPersonHandsVisible))
+            );
             // The hand and sleep-vignette hooks read the view weight sampled for the frame being drawn.
             if (visuals::isReplaySubjectHiddenFor(visuals::SubjectHideReason::Export)) {
                 (void)visuals::sampleReplaySubjectViewWeight(sample->sample.clientTime);
             }
-            auto pose   = bridge ? bridge->createReplayEntityRenderScope(sample->sample.clientTime) : nullptr;
+            auto pose   = platform::windows::mc::renderEntityPoses(sample->sample.clientTime);
             poseApplied = pose != nullptr;
 
             // The renderers' clock moves by the same step the timer override just applied.
@@ -255,7 +257,6 @@ LL_TYPE_INSTANCE_HOOK(
             origin(client, timer);
             finishOfflineRenderTime();
         }
-        if (auto* session = replay::tryActiveReplaySession()) session->publishCompatSnapshot();
         completeClockSample(sample->token, sample->renderSerial, poseApplied);
         return;
     }
@@ -265,7 +266,8 @@ LL_TYPE_INSTANCE_HOOK(
         if (isExportActivityActive()) return;
         setOfflineRenderActivityActive(false);
         if (!gOfflineFlagMismatchLogged.exchange(true, std::memory_order_acq_rel)) {
-            ports::logWarn(
+            playback::log::warn(
+                game::activeContext(),
                 "Offline render flag was active without an export; cleared stale state and resumed native graphics"
             );
         }
@@ -335,7 +337,10 @@ LL_TYPE_INSTANCE_HOOK(
     }
     ++sample->gameRenderCalls;
     recordGameRenderStart(sample->token, sample->renderSerial, sample->gameRenderCalls);
-    if (auto* session = replay::tryActiveReplaySession()) session->enforceReplayWorldTime(partialTick);
+    if (auto view = game::activeContext().presentation.load(); view && view->environment.timeOfDay) {
+        auto const& env = view->environment;
+        visuals::setReplayWorldTimeState(*env.timeOfDay, !env.stopDaylightCycle, env.partialTickOverride.value_or(partialTick));
+    }
     origin(partialTick);
 }
 
@@ -372,7 +377,7 @@ bool hookOfflineRenderClock(bool enable) {
     if (isOfflineRenderClockInstalled()) return true;
     if (gHookStatus.load(std::memory_order_acquire) != ClockHookStatus::Idle && !removeAll()) return false;
     if constexpr (profiles::kActiveProfile.quirks.useRenderClockAdvanceTimeHook && !kUsesTickGrantHook<::Timer>) {
-        ports::logError("Offline render clock requires an unavailable Timer::advanceTime overload");
+        playback::log::error(game::activeContext(), "Offline render clock requires an unavailable Timer::advanceTime overload");
         return false;
     }
 
@@ -391,14 +396,13 @@ bool hookOfflineRenderClock(bool enable) {
     if (!handsReady) {
         auto const* failed     = !clockReady ? "clock" : !subjectReady ? "subject hide" : "first-person hands";
         bool const  rolledBack = removeAll();
-        ports::logError("Unable to install export-scoped {} hooks; rollback={}", failed, rolledBack);
+        playback::log::error(game::activeContext(), "Unable to install export-scoped {} hooks; rollback={}", failed, rolledBack);
         return false;
     }
 
     visuals::hookReplayAttachables(true, visuals::SubjectHideReason::Export);
     gInitialCameraSampleLogged.store(false, std::memory_order_release);
     gMissingCameraSampleLogged.store(false, std::memory_order_release);
-    beginOfflineRenderTime();
     gHookStatus.store(ClockHookStatus::Installed, std::memory_order_release);
     return true;
 }
@@ -440,32 +444,20 @@ publishOfflineRenderClockSample(OfflineRenderClockSample sample, OfflineRenderCl
     if (!isOfflineRenderClockInstalled()) return OfflineRenderClockPublishResult::Unavailable;
 
     auto  cameraSample = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Export, sample.replayTime);
-    auto* session      = replay::tryActiveReplaySession();
-    if (!cameraSample && session) {
-        if (auto const viewpoint = session->exportCameraViewpoint()) {
+    if (!cameraSample) {
+        if (auto view = game::activeContext().presentation.load(); view && view->camera.pose) {
+            auto const& viewpoint = *view->camera.pose;
             cameraSample = keyframe::CameraTimelineSample{
                 keyframe::CameraRenderState{
-                                            viewpoint->x,
-                                            viewpoint->y,
-                                            viewpoint->z,
-                                            viewpoint->yaw,
-                                            viewpoint->pitch,
-                                            viewpoint->roll,
-                                            viewpoint->fov,
-                                            },
+                    viewpoint.position.x, viewpoint.position.y, viewpoint.position.z,
+                    viewpoint.yaw, viewpoint.pitch, viewpoint.roll, viewpoint.fov,
+                },
                 "__playback_export_observer__",
             };
         }
     }
     if (cameraSample && !editor::graphics::isCameraRenderInstalled())
         return OfflineRenderClockPublishResult::Unavailable;
-    if (session) {
-        if (cameraSample) {
-            session->setExportCompatCamera(cameraSample->mode, cameraSample->subject);
-        } else {
-            session->setExportCompatCamera(state::editing::model::CameraKeyframeMode::Interpolated, std::nullopt);
-        }
-    }
     auto const cameraAppliedFlag =
         cameraSample ? std::make_shared<std::atomic_bool>(false) : keyframe::CameraTimelineAppliedFlag{};
     auto const publishResult = gClockState.publishWithSetup(
@@ -497,7 +489,8 @@ publishOfflineRenderClockSample(OfflineRenderClockSample sample, OfflineRenderCl
     if (logSample || logMissing) {
         if (cameraSample) {
             auto const& state = cameraSample->state;
-            ports::logDebug(
+            playback::log::debug(
+                game::activeContext(),
                 "Initial export camera sample (frame={}, token={}, tick={}/{}, cameraId={}, position=({}, {}, {}), "
                 "yaw={}, pitch={}, roll={}, fov={})",
                 sample.frameIndex,
@@ -514,7 +507,8 @@ publishOfflineRenderClockSample(OfflineRenderClockSample sample, OfflineRenderCl
                 state.fov
             );
         } else {
-            ports::logWarn(
+            playback::log::warn(
+                game::activeContext(),
                 "Export camera sample missing (frame={}, token={}, tick={}/{})",
                 sample.frameIndex,
                 token.id,
@@ -545,7 +539,8 @@ bool retryMissedOfflineRenderScene(OfflineRenderClockToken token) {
     if (!result.retry.shouldRetry) return false;
     // Fast retries can run hundreds of times during a long stall.
     if (result.retry.attempt <= 3 || result.retry.attempt % 100 == 0) {
-        ports::logDebug(
+        playback::log::debug(
+            game::activeContext(),
             "Offline scene sample missed; re-rendering (frame={}, attempt={}, reason={}, waitedMs={}, overlays={}, "
             "retryingMs={})",
             result.frameIndex,
@@ -564,7 +559,7 @@ bool wasOfflineRenderClockSampleApplied(OfflineRenderClockToken token) {
     uint64_t   frameIndex{};
     bool const applied = gClockState.checkApplied(token, shouldLogCameraFailure, frameIndex);
     if (shouldLogCameraFailure) {
-        ports::logError("Export camera sample missed the final ViewRenderObject boundary (frame={})", frameIndex);
+        playback::log::error(game::activeContext(), "Export camera sample missed the final ViewRenderObject boundary (frame={})", frameIndex);
     }
     return applied;
 }
@@ -583,6 +578,9 @@ void clearOfflineRenderClockSample(OfflineRenderClockToken token) {
 }
 
 void resetOfflineRenderClock() {
+    visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Export, false);
+    auto const view = game::activeContext().presentation.load();
+    visuals::setReplaySubjectThirdPerson(view && (view->camera.thirdPerson || !view->visibility.firstPersonHandsVisible));
     auto const cleared = gClockState.reset();
     if (cleared.captureGeneration != 0) {
         (void)invalidateOfflineRenderSceneSampleIfCurrent(cleared.captureGeneration);

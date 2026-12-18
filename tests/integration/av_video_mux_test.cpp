@@ -1,6 +1,6 @@
 #include "playback/audio/ExportAudioMuxer.h"
 #include "playback/audio/ExportAudioWav.h"
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/exporting/EncoderDetection.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/exporting/FfmpegVideoWriter.h"

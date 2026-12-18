@@ -4,7 +4,7 @@
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/Services.h"
 #include "playback/platform/windows/game/sym/SignatureResolve.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 #include "playback/profiles/ActiveProfile.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 #include "playback/visuals/ReplayWorldEnvState.h"
@@ -72,7 +72,7 @@ void clearInstancedMeshData(InstT* instanced) {
             auto const fn =
                 reinterpret_cast<ResetIndicesFn>(game::sig::resolveSignature(game::sig::keys::RenderChunkResetIndices));
             if (fn == nullptr) {
-                ports::logWarn("Replay world env: RenderChunkInstanced::_resetIndices not found");
+                log::warn(game::activeContext(), "Replay world env: RenderChunkInstanced::_resetIndices not found");
             }
             return fn;
         }();

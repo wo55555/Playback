@@ -1,11 +1,12 @@
 #include "ExportAudioMuxer.h"
 
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/exporting/EncoderCatalog.h"
+#include "playback/io/FilePublication.h"
 #include "playback/media/AvCustomIo.h"
 #include "playback/media/AvRaii.h"
 #include "playback/media/AvSupport.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 extern "C" {
 #include <libavutil/channel_layout.h>
@@ -266,7 +267,7 @@ struct MuxScratch {
             auto       candidate  = base;
             candidate            += ".mux." + std::to_string(token) + "-" + std::to_string(id);
             candidate            += extension;
-            if (auto* file = ports::openExclusiveBinaryFile(candidate, ec)) {
+            if (auto* file = io::openExclusiveBinaryFile(candidate, ec)) {
                 io.reserve({file, &std::fclose});
                 path = std::move(candidate);
                 return true;
@@ -318,13 +319,19 @@ bool mux(
     auto const      sidecarWavUtf8 = core::util::pathToUtf8(sidecarWav);
     auto const      original       = videoStamp(videoPath);
     if (!original || !std::filesystem::is_regular_file(std::filesystem::symlink_status(sidecarWav, ec))) {
-        ports::logWarn("Export audio mux: video or sidecar missing (video={}, wav={})", videoPathUtf8, sidecarWavUtf8);
+        log::warn(
+            game::activeContext(),
+            "Export audio mux: video or sidecar missing (video={}, wav={})",
+            videoPathUtf8,
+            sidecarWavUtf8
+        );
         return false;
     }
 
     auto const plan = exporting::buildAudioEncoderPlan(container, codec, bitrateKbps);
     if (plan.encoderName.empty() || plan.muxerName.empty()) {
-        ports::logWarn(
+        log::warn(
+            game::activeContext(),
             "Export audio mux: container/codec unsupported for audio mux; keeping silent video and sidecar {}",
             sidecarWavUtf8
         );
@@ -334,7 +341,12 @@ bool mux(
     MuxScratch  scratch;
     auto const& target = newOutput ? *newOutput : videoPath;
     if (!scratch.open(target, ec)) {
-        ports::logWarn("Export audio mux: cannot reserve scratch file: {} (video={})", ec.message(), videoPathUtf8);
+        log::warn(
+            game::activeContext(),
+            "Export audio mux: cannot reserve scratch file: {} (video={})",
+            ec.message(),
+            videoPathUtf8
+        );
         return false;
     }
     auto const muxedUtf8 = core::util::pathToUtf8(scratch.path);
@@ -371,9 +383,15 @@ bool mux(
             detail += captured;
         }
         if (detail.empty()) {
-            ports::logWarn("Export audio mux: {}; keeping silent video and sidecar {}", reason, sidecarWavUtf8);
+            log::warn(
+                game::activeContext(),
+                "Export audio mux: {}; keeping silent video and sidecar {}",
+                reason,
+                sidecarWavUtf8
+            );
         } else {
-            ports::logWarn(
+            log::warn(
+                game::activeContext(),
                 "Export audio mux: {} ({}); keeping silent video and sidecar {}",
                 reason,
                 detail,
@@ -813,30 +831,39 @@ bool mux(
     if (!videoStamp(scratch.path)) return false;
     if (newOutput) {
         if (!publishNewOutput(scratch.path, target, ec)) {
-            ports::logWarn("Export audio mux: unable to publish {} ({})", core::util::pathToUtf8(target), ec.message());
+            log::warn(
+                game::activeContext(),
+                "Export audio mux: unable to publish {} ({})",
+                core::util::pathToUtf8(target),
+                ec.message()
+            );
             return false;
         }
         scratch.published = true;
         return true;
     }
     if (videoStamp(videoPath) != original) {
-        ports::logWarn("Export audio mux: video changed during mux, refusing to replace {}", videoPathUtf8);
+        log::warn(
+            game::activeContext(),
+            "Export audio mux: video changed during mux, refusing to replace {}",
+            videoPathUtf8
+        );
         return false;
     }
     std::filesystem::rename(scratch.path, videoPath, ec);
     if (ec) {
-        ports::logWarn("Export audio mux: unable to replace {} ({})", videoPathUtf8, ec.message());
+        log::warn(game::activeContext(), "Export audio mux: unable to replace {} ({})", videoPathUtf8, ec.message());
         return false;
     }
     scratch.published = true;
-    ports::logInfo("Export audio muxed into {}", videoPathUtf8);
+    log::info(game::activeContext(), "Export audio muxed into {}", videoPathUtf8);
     return true;
 }
 
 } // namespace
 
 bool publishNewOutput(std::filesystem::path const& source, std::filesystem::path const& output, std::error_code& ec) {
-    return ports::publishFileNoReplace(source, output, ec);
+    return io::publishFileNoReplace(source, output, ec);
 }
 
 bool muxToNewOutput(

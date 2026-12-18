@@ -5,7 +5,7 @@
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/Widgets.h"
 #include "playback/editor/ui/iconfont.h"
-#include "playback/editor/ui/menus/EditorMenuBar.h"
+#include "playback/editor/ui/EditorMenuBar.h"
 #include "playback/editor/ui/panels/DetailsPanel.h"
 #include "playback/editor/ui/panels/TimelinePanel.h"
 #include "playback/editor/ui/panels/ViewportPanel.h"

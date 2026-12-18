@@ -1,15 +1,15 @@
 #include "playback/core/replay/ReplayStartGameEnvironment.h"
 
-#include "playback/ports/PacketCodec.h"
+#include "playback/core/protocol/PacketCodec.h"
 
 namespace playback::core::replay {
 
 void applyStartGameEnvironment(ReplayEnvironmentState& state, std::string_view startGamePayload) noexcept {
     // ReplaySession.cpp:272-276. These are the values applied when StartGame is absent.
-    ports::StartGameEnvironmentValues values;
+    protocol::StartGameEnvironmentValues values;
     if (!startGamePayload.empty()) {
-        ports::StartGameEnvironmentValues parsed;
-        if (ports::packetCodec().parseStartGameEnvironment(startGamePayload, parsed)) {
+        protocol::StartGameEnvironmentValues parsed;
+        if (protocol::parseStartGameEnvironment(startGamePayload, parsed)) {
             values = parsed;
         }
     }

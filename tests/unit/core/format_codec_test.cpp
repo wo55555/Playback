@@ -23,7 +23,7 @@
 
 #include "nlohmann/json.hpp"
 #include "playback/CompatApi.h"
-#include "playback/core/action/ActionRegistry.h"
+#include "playback/core/format/ActionRegistry.h"
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
@@ -31,7 +31,7 @@
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/integration/ModDataRegistry.h"
-#include "playback/packet/CustomPacketFilter.h"
+#include "playback/core/protocol/CustomPacketFilter.h"
 #include "playback/ports/PacketCodec.h"
 #include "playback/profiles/TargetProfile.h"
 #include "testing/builders/test_data_builders.h"

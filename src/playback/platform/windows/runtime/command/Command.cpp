@@ -1,12 +1,17 @@
 #include "playback/platform/windows/runtime/command/Command.h"
 
-#include "playback/platform/windows/Playback.h"
+#include <optional>
+#include <string>
 
 #include "ll/api/command/CommandHandle.h"
 #include "ll/api/command/CommandRegistrar.h"
 #include "mc/server/commands/CommandOrigin.h"
 #include "mc/server/commands/CommandOutput.h"
 #include "playback/core/i18n/I18n.h"
+
+namespace playback::platform::windows {
+std::optional<std::string> modVersion();
+}
 
 namespace playback::runtime::command {
 
@@ -19,12 +24,12 @@ void registerPlaybackCommand() {
     );
 
     command.overload().text("version").execute([](CommandOrigin const&, CommandOutput& output) {
-        auto const& version = Playback::getInstance().getSelf().getManifest().version;
+        auto const version = platform::windows::modVersion();
         if (!version.has_value()) {
             output.error("playback.command.playback.versionUnavailable"_tr());
             return;
         }
-        output.success("v{}", version->to_string());
+        output.success("v{}", *version);
     });
 }
 

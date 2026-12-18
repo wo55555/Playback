@@ -1,8 +1,12 @@
 #include "playback/core/replay/WorldSync.h"
 
-#include "playback/core/util/PathUtf8.h"
+#include "playback/io/ReplayPackArchive.h"
+#include "playback/core/protocol/PacketIds.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/game/System.h"
-#include "playback/ports/IReplaySession.h"
+#include "playback/utils/Log.h"
+#include <nlohmann/json.hpp>
+#include <stdexcept>
 
 #include <algorithm>
 #include <cmath>
@@ -13,7 +17,7 @@
 namespace playback::core::replay {
 namespace {
 
-using PackStatus = ports::ServerResourcePackStatus;
+using PackStatus = ServerResourcePackStatus;
 using namespace std::chrono_literals;
 
 constexpr float kLeaveSettleSec   = 0.4f;
@@ -37,13 +41,6 @@ bool reject(std::string* error, std::string_view reason) {
     return false;
 }
 
-PackStatus packStatus(game::ReplayResourcePackStatusData const& data) {
-    if (data.failedCount != 0) return PackStatus::Failed;
-    if (data.disabledByUser) return PackStatus::Skipped;
-    if (!data.error.empty()) return data.hasServerPacks ? PackStatus::Failed : PackStatus::Unavailable;
-    if (data.loaded || data.mountedCount != 0) return PackStatus::Loaded;
-    return data.hasServerPacks ? PackStatus::Failed : PackStatus::None;
-}
 
 } // namespace
 
@@ -55,7 +52,7 @@ WorldSync::~WorldSync() {
 
 void WorldSync::report(game::Status const& status) const {
     if (auto const* error = game::errorOf(status)) {
-        game::system::log(mContext, game::LogLevel::Warn, error->primitive + ": " + error->reason);
+        log::warn(mContext, error->primitive + ": " + error->reason);
     }
 }
 
@@ -72,18 +69,21 @@ void WorldSync::setPhase(Phase next) {
     publishReplayIsolation();
 }
 
-void WorldSync::publishReplayIsolation() {
-    bool const joined = hasJoinedReplayWorld();
-    bool const active = joined || phase() == Phase::Launching;
-    report(
-        game::client::setReplayIsolationState(mContext, {active, joined, joined && !isDimensionTransitionPending()})
-    );
+void WorldSync::publishReplayIsolation() { setSimulationMode(mSimulation); }
+void WorldSync::setSimulationMode(game::SimulationMode mode) {
+    mode.joined                = hasJoinedReplayWorld();
+    mode.isolated              = mode.joined || phase() == Phase::Launching;
+    mode.suppressServerSubTick = mode.joined && !isDimensionTransitionPending();
+    auto status                = game::client::setSimulationMode(mContext, mode);
+    if (game::isOk(status)) mSimulation = mode;
+    else report(status);
 }
 
 bool WorldSync::matchesLaunch(game::SessionState const& session) const {
-    return session.inWorld && !session.inServer && session.guard.generation == mPreviousGuard.generation
+    return session.inWorld && !session.inServer && session.guard.sessionId
+        && session.guard.generation == mPreviousGuard.generation
         && (!mPreviousGuard.sessionId || session.guard.sessionId != mPreviousGuard.sessionId)
-        && (session.levelId.empty() || session.levelId == mLaunch.levelId)
+        && !mLaunch.levelId.empty() && session.levelId == mLaunch.levelId
         && (session.worldName.empty() || session.worldName == mLaunch.worldName);
 }
 
@@ -98,8 +98,8 @@ game::WorldGuard WorldSync::activeGuard() const {
 
 std::optional<std::int32_t> WorldSync::currentDimensionId() const {
     auto const session = game::client::sessionState(mContext);
-    if (!matchesActive(session) || !session.playerAvailable || session.dimensionId < 0) return std::nullopt;
-    return session.dimensionId;
+    if (!matchesActive(session) || !session.playerAvailable || session.guard.dimensionId < 0) return std::nullopt;
+    return session.guard.dimensionId;
 }
 
 ReplayWorldState WorldSync::worldState() const {
@@ -108,11 +108,11 @@ ReplayWorldState WorldSync::worldState() const {
     bool const closing = current == Phase::Leaving || current == Phase::CleaningUp;
 
     ReplayWorldState state;
-    state.active                     = current != Phase::Idle && current != Phase::Failed;
-    state.joined                     = matchesActive(session);
-    state.networkReady               = session.networkReady;
-    state.failed                     = mSessionFailed || dimensionTransitionFailed() || current == Phase::Failed;
-    state.ready                      = state.joined && state.networkReady && !state.failed;
+    state.active       = current != Phase::Idle && current != Phase::Failed;
+    state.joined       = matchesActive(session);
+    state.networkReady = session.networkReady;
+    state.failed       = mSessionFailed || dimensionTransitionFailed() || current == Phase::Failed;
+    state.ready        = state.joined && session.worldReady && state.networkReady && !state.failed && !mBootstrap;
     state.dimensionTransitionPending = isDimensionTransitionPending();
     state.transitioning              = state.active && (!state.ready || state.dimensionTransitionPending);
     if (current == Phase::Launching) state.statusBanner = "Opening replay world...";
@@ -120,53 +120,112 @@ ReplayWorldState WorldSync::worldState() const {
     return state;
 }
 
-void WorldSync::onArchiveOpened(ReplayArchiveContext const& archive) {
+bool WorldSync::onArchiveOpened(ReplayArchiveContext const& archive, std::string* error) {
+    protocol::WorldConfigurationStore config;
+    for (auto const& packet : archive.initialConfigPackets) {
+        using namespace protocol::PacketIds;
+        if (packet.packetId == StartGame && !config.setStartGamePacket(packet.payload, error)) return false;
+        if (packet.packetId == ItemRegistryPacket && !config.setItemRegistryPacket(packet.payload, error)) return false;
+        if (packet.packetId == DimensionDataPacket && !config.setDimensionDataPacket(packet.payload, error))
+            return false;
+    }
+    std::vector<protocol::DimensionProfile> profiles;
+    for (auto const& ctx : archive.snapshotContexts) {
+        if (!ctx.dimensionMinHeight && !ctx.dimensionMaxHeight && ctx.dimensionId < 3) continue;
+        profiles.push_back({
+            ctx.dimensionId,
+            ctx.dimensionName,
+            {ctx.dimensionMinHeight,
+                            ctx.dimensionMaxHeight,
+                            ctx.dimensionId >= protocol::kFirstCustomDimensionId,
+                            ctx.degradedDimensionRange}
+        });
+    }
+    if (!config.applyRecordedDimensions(profiles, error)) return false;
+    mConfig          = std::move(config);
+    mPersistent      = archive.usingPersistentChunks;
+    mTargetDimension = archive.snapshotContexts.empty() ? 0 : archive.snapshotContexts.front().dimensionId;
     mArchivePath     = archive.filePath;
     mArchiveHasPacks = archive.hasServerResourcePacks;
-    mPackStatus      = mArchiveHasPacks && !game::client::capabilitySnapshot(mContext).resourcePacks.available
+    mPackStatus      = mArchiveHasPacks && !game::client::capabilities(mContext).resourcePacks.available
                          ? PackStatus::Unavailable
                          : PackStatus::None;
+    return true;
 }
 
 PackStatus WorldSync::serverResourcePackStatus() const noexcept { return mPackStatus.load(); }
 
 bool WorldSync::reloadReplayResourcePacks(std::filesystem::path const& replayFile, std::string* error) {
     if (error) error->clear();
-    bool const supported = game::client::capabilitySnapshot(mContext).resourcePacks.available;
-    bool const mount     = supported && !replayFile.empty();
-    auto const result    = mount ? game::system::mountReplayArchivePacks(mContext, util::pathToUtf8(replayFile))
-                                 : game::system::unmountResourcePacks(mContext);
-    report(game::client::refreshCapabilities(mContext, game::RefreshReason::ResourcePackMount));
-    auto const* failure = game::errorOf(result);
-    if (!mount && (!failure || (!mPacksInUse && failure->code == game::ErrorCode::Unavailable))) {
-        mPacksInUse = false;
-        mPackStatus = !replayFile.empty() ? PackStatus::Unavailable
-                    : mArchiveHasPacks    ? PackStatus::Skipped
-                                          : PackStatus::None;
+    namespace packs = playback::core::io::packs;
+    auto unmount    = [&] {
+        if (mPacksInUse) {
+            auto status = game::system::unmountResourcePacks(mContext);
+            if (!game::isOk(status)) {
+                report(status);
+                return false;
+            }
+            mPacksInUse = false;
+        }
+        if (!mMountDir.empty()) packs::releaseReplayPackMount(std::exchange(mMountDir, {}), mPackRoot);
         return true;
+    };
+    mPackStatus = PackStatus::Failed;
+    try {
+        if (!unmount()) return reject(error, "Could not release replay packs");
+        if (replayFile.empty() || !mArchiveHasPacks) {
+            mPackStatus = mArchiveHasPacks ? PackStatus::Skipped : PackStatus::None;
+            return true;
+        }
+        if (!game::client::capabilities(mContext).resourcePacks.available) {
+            mPackStatus = PackStatus::Unavailable;
+            return true;
+        }
+        auto paths = game::system::storagePaths(mContext);
+        if (!game::isOk(paths) || std::get<0>(paths).cache.empty()) return reject(error, "Missing pack cache path");
+        mPackRoot  = util::utf8ToPath(std::get<0>(paths).cache);
+        auto index = packs::inspectReplayEmbeddedPacks(replayFile);
+        if (!index) return reject(error, "Missing embedded pack index");
+        auto mount = packs::materializeReplayPackMount(replayFile, *index, mPackRoot);
+        if (!mount) return reject(error, "Could not prepare embedded packs");
+        mMountDir   = mount->mountDir;
+        auto active = game::system::activeResourcePacks(mContext);
+        if (auto failure = game::errorOf(active)) throw std::runtime_error(failure->reason);
+        auto                                 json = nlohmann::json::parse(index->indexText);
+        std::vector<game::ResourcePackEntry> entries;
+        for (auto const& pack : json.at("packs")) {
+            auto uuid    = pack.at("uuid").get<std::string>();
+            auto version = pack.at("version").get<std::string>();
+            auto path    = mount->embeddedDir / util::utf8ToPath(pack.at("folder").get<std::string>());
+            auto key     = packs::packKey(uuid, version);
+            if (packs::manifestKey(path) != key) throw std::runtime_error("Replay pack identity mismatch");
+            if (std::ranges::any_of(std::get<0>(active), [&](auto const& p) {
+                    return packs::packKey(p.uuid, p.version) == key;
+                }))
+                continue;
+            entries.push_back({uuid, version, util::pathToUtf8(path), static_cast<uint32_t>(entries.size())});
+        }
+        if (!entries.empty()) {
+            mPacksInUse = true;
+            auto result = game::system::mountResourcePacks(mContext, entries);
+            if (auto failure = game::errorOf(result)) throw std::runtime_error(failure->reason);
+            auto const& mounted = std::get<0>(result);
+            if (!mounted.allMounted || !mounted.failures.empty())
+                throw std::runtime_error("Incomplete replay pack mount");
+        }
+        mPackStatus = PackStatus::Loaded;
+        return true;
+    } catch (std::exception const& ex) {
+        log::error(mContext, ex.what());
+        unmount();
+        return reject(error, ex.what());
     }
-    auto const data = game::system::replayResourcePackStatus(mContext);
-    mPacksInUse     = true;
-    mPackStatus     = failure ? PackStatus::Failed : packStatus(data);
-    if (serverResourcePackStatus() != PackStatus::Failed) return true;
-
-    std::string reason = failure ? failure->reason : data.error;
-    if (reason.empty())
-        reason = mount ? "failed to mount replay resource packs" : "failed to unmount replay resource packs";
-    game::system::log(mContext, game::LogLevel::Error, reason);
-    if (mount) {
-        auto const rollback = game::system::unmountResourcePacks(mContext);
-        mPacksInUse         = !game::isOk(rollback);
-        report(rollback);
-        report(game::client::refreshCapabilities(mContext, game::RefreshReason::ResourcePackMount));
-    }
-    return reject(error, reason);
 }
 
 void WorldSync::releasePacks() {
     mArchivePath.clear();
     mArchiveHasPacks = false;
-    if (mPacksInUse) (void)reloadReplayResourcePacks({});
+    if (mPacksInUse || !mMountDir.empty()) (void)reloadReplayResourcePacks({});
     else mPackStatus = PackStatus::None;
 }
 
@@ -177,7 +236,7 @@ void WorldSync::sweepOrphanWorldsIfIdle() {
     auto const root  = util::utf8ToPath(std::get<0>(paths).worldsRoot);
     mOrphanSweepDone = true;
     for (auto const& id : findStaleReplayWorldIds(root)) {
-        game::system::log(mContext, game::LogLevel::Info, "Sweeping stale replay world: " + id);
+        log::info(mContext, "Sweeping stale replay world: " + id);
         auto const result = game::world::deleteReplayWorld(mContext, id);
         if (auto const* error = game::errorOf(result)) {
             if (error->code == game::ErrorCode::Busy) mOrphanSweepDone = false;
@@ -191,7 +250,7 @@ bool WorldSync::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error
     if (phase() == Phase::Launching || phase() == Phase::Leaving || phase() == Phase::CleaningUp) {
         return reject(error, "replay world transition already in progress");
     }
-    if (!game::client::capabilitySnapshot(mContext).worldLaunch.available) {
+    if (!game::client::capabilities(mContext).worldLaunch.available) {
         return reject(error, "replay world launcher not ready");
     }
     auto const paths = game::system::storagePaths(mContext);
@@ -199,16 +258,14 @@ bool WorldSync::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error
         return reject(error, "replay worlds directory unavailable");
     }
     auto const session = game::client::sessionState(mContext);
-    if (hasJoinedReplayWorld()) mDeleteId = std::move(mLaunch.levelId);
-    mWorldsRoot      = util::utf8ToPath(std::get<0>(paths).worldsRoot);
-    mSessionFailed   = false;
-    mLeavingExisting = !outsideWorld(session);
-    mPreviousGuard   = session.guard;
-    if (!mLeavingExisting) mPreviousGuard.sessionId = 0;
-    mLaunch = {
+    if (!outsideWorld(session) && !matchesActive(session)) return reject(error, "Another world is active");
+
+
+    game::LaunchWorldRequest launch{
         .worldName                 = spec.levelName.empty() ? "Playback Replay" : spec.levelName,
         .levelId                   = createReplayWorldId(),
-        .replayFilePath            = util::pathToUtf8(mArchivePath.empty() ? spec.replayFile : mArchivePath),
+        .initialDimensionId        = spec.initialDimensionId == 0 ? mTargetDimension : spec.initialDimensionId,
+        .usePersistentChunks       = mPersistent,
         .spawnX                    = spec.spawnX,
         .spawnY                    = spec.spawnY,
         .spawnZ                    = spec.spawnZ,
@@ -222,6 +279,25 @@ bool WorldSync::enterReplayWorld(ReplayWorldSpec const& spec, std::string* error
         .networkVersion            = spec.networkVersion,
         .enableServerResourcePacks = !spec.replayFile.empty(),
     };
+    auto checked = mConfig.buildReplayWorldSpec(launch, error);
+    if (!checked) return false;
+    if (hasJoinedReplayWorld()) mDeleteId = std::move(mLaunch.levelId);
+    mLaunch          = std::move(launch);
+    mPreviousGuard   = session.guard;
+    mLeavingExisting = !outsideWorld(session);
+    mSessionFailed   = false;
+    mWorldsRoot      = util::utf8ToPath(std::get<0>(paths).worldsRoot);
+    mLaunch.spawnX   = checked->spawnX;
+    mTargetSpawnY = mLaunch.spawnY = checked->spawnY;
+    mLaunch.spawnZ                 = checked->spawnZ;
+    mTargetDimension               = checked->initialDimensionId;
+    mBootstrap                     = mTargetDimension >= protocol::kFirstCustomDimensionId;
+    if (mBootstrap) {
+        mLaunch.initialDimensionId = 0;
+        auto bounds                = mConfig.resolveHeightBounds(0);
+        mLaunch.spawnY             = std::clamp(mLaunch.spawnY, bounds.minY, bounds.maxY - 1);
+    }
+    if (mArchivePath.empty()) mArchivePath = spec.replayFile;
     setPhase(Phase::Launching);
     resetDimensionTracking();
     if (!mLeavingExisting) return dispatchLaunch(error);
@@ -238,8 +314,7 @@ bool WorldSync::dispatchLaunch(std::string* error) {
         if (!game::isOk(result)) mOrphanSweepDone = false;
         mDeleteId.clear();
     }
-    auto const path =
-        mLaunch.enableServerResourcePacks ? util::utf8ToPath(mLaunch.replayFilePath) : std::filesystem::path{};
+    auto const path = mLaunch.enableServerResourcePacks ? mArchivePath : std::filesystem::path{};
     if (!reloadReplayResourcePacks(path, error)) {
         mSessionFailed = true;
         setPhase(Phase::Failed);
@@ -256,9 +331,9 @@ bool WorldSync::dispatchLaunch(std::string* error) {
         setPhase(Phase::Failed);
         return reject(error, failure->reason.empty() ? "replay world launch failed" : failure->reason);
     }
-    // Admission may allocate a different level ID. Pin it once, before observing any later session.
-    auto const status = game::world::launchWorldStatus(mContext);
-    if (!status.levelId.empty()) mLaunch.levelId = status.levelId;
+    mAwaitLaunch = true;
+
+
     return true;
 }
 
@@ -276,11 +351,17 @@ void WorldSync::leaveReplayWorld() {
     if (phase() == Phase::Leaving || phase() == Phase::CleaningUp) return;
     auto const session   = game::client::sessionState(mContext);
     bool const launching = phase() == Phase::Launching;
-    bool const leave     = matchesActive(session) || (launching && !mLeavingExisting && matchesLaunch(session));
-    if (launching) report(game::world::cancelWorldLaunch(mContext));
-    if (leave) {
+    bool const leave     = (hasJoinedReplayWorld() || (launching && !mLeavingExisting)) && matchesLaunch(session);
+    mBootstrap           = false;
+    if (leave || (launching && mAwaitLaunch)) {
         setPhase(Phase::Leaving);
-        report(game::world::leaveReplayWorld(mContext, session.guard));
+        if (leave) {
+            auto status  = game::world::leaveReplayWorld(mContext, session.guard);
+            mAwaitLaunch = false;
+            report(status);
+        }
+
+
     } else if (launching || hasJoinedReplayWorld()) {
         startCleanup(session);
     } else {
@@ -288,11 +369,11 @@ void WorldSync::leaveReplayWorld() {
     }
     mLeavingExisting = false;
     resetDimensionTracking();
-    releasePacks();
+    if (phase() == Phase::Idle) releasePacks();
 }
 
 void WorldSync::onSessionFailure(std::string_view reason) {
-    game::system::log(mContext, game::LogLevel::Error, reason);
+    log::error(mContext, reason);
     mSessionFailed = true;
     leaveReplayWorld();
 }
@@ -300,33 +381,17 @@ void WorldSync::onSessionFailure(std::string_view reason) {
 void WorldSync::failLaunch(std::string reason, TickOutcome& outcome) {
     outcome.launchFailed  = true;
     outcome.failureReason = std::move(reason);
-    game::system::log(mContext, game::LogLevel::Warn, outcome.failureReason);
-    mSessionFailed     = true;
-    auto const session = game::client::sessionState(mContext);
-    if (!mLeavingExisting && matchesLaunch(session)) {
-        leaveReplayWorld();
-        return;
-    }
-    report(game::world::cancelWorldLaunch(mContext));
-    if (canDelete(session)) {
-        for (auto const* id : {&mDeleteId, &mLaunch.levelId}) {
-            if (!id->empty() && !game::isOk(game::world::deleteReplayWorld(mContext, *id))) mOrphanSweepDone = false;
-        }
-    } else {
-        mOrphanSweepDone = false;
-    }
-    mDeleteId.clear();
-    mLaunch          = {};
-    mLeavingExisting = false;
-    releasePacks();
-    setPhase(Phase::Failed);
+    log::warn(mContext, outcome.failureReason);
+    mSessionFailed = true;
+    leaveReplayWorld();
 }
 
 void WorldSync::finishCleanup(bool deferred, TickOutcome& outcome) {
     if (deferred) {
-        game::system::log(mContext, game::LogLevel::Warn, "Replay cleanup timed out; deferring to orphan sweep");
+        log::warn(mContext, "Replay cleanup timed out; deferring to orphan sweep");
         mOrphanSweepDone = false;
     }
+    releasePacks();
     mDeleteId.clear();
     mLaunch                     = {};
     outcome.justFinishedCleanup = true;
@@ -341,7 +406,7 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
         if (!mOrphanSweepDone) sweepOrphanWorldsIfIdle();
         if (mReload && mCleanupFinishedAt
             && now() - *mCleanupFinishedAt >= std::chrono::milliseconds(kPendingReloadTimeoutMs)) {
-            game::system::log(mContext, game::LogLevel::Error, "Pending replay reload timed out");
+            log::error(mContext, "Pending replay reload timed out");
             mReload.reset();
         }
         return outcome;
@@ -357,31 +422,83 @@ WorldSync::TickOutcome WorldSync::tickWorldLifecycle(float dtSeconds) {
             failLaunch("timed out leaving existing world", outcome);
         }
     } else if (phase() == Phase::Launching) {
-        auto const status  = game::world::launchWorldStatus(mContext);
-        bool const current = status.levelId.empty() || status.levelId == mLaunch.levelId;
+        auto launch = game::world::launchStatus(mContext);
+        if (auto failure = game::errorOf(launch)) {
+            if (failure->code != game::ErrorCode::Busy || mElapsed >= kLaunchTimeoutSec)
+                failLaunch(failure->reason, outcome);
+            return outcome;
+        }
+        auto const& status  = std::get<0>(launch);
+        bool const  current = status.levelId == mLaunch.levelId;
+
         bool const matches = current && matchesLaunch(session);
         if (session.inWorld && !matches && !mIdentityWarningLogged) {
             mIdentityWarningLogged = true;
-            game::system::log(mContext, game::LogLevel::Warn, "Ignoring unrelated world: " + session.levelId);
+            log::warn(mContext, "Ignoring unrelated world: " + session.levelId);
         }
-        if (current && status.outcome == game::world::LaunchWorldOutcome::Failed) {
+        if (current && status.progress == game::NativeProgress::Failed) {
+            mAwaitLaunch = false;
             failLaunch(status.error.empty() ? "unknown error" : status.error, outcome);
             return outcome;
         }
-        mSettled = matches && status.outcome == game::world::LaunchWorldOutcome::Ready ? mSettled + dt : 0.0f;
+        mSettled = matches && session.worldReady && session.playerAvailable
+                        && session.guard.dimensionId == mLaunch.initialDimensionId
+                        && status.progress == game::NativeProgress::Ready
+                     ? mSettled + dt
+                     : 0.f;
         if (mSettled >= kLaunchSettleSec) {
-            mJoinedGuard                   = session.guard;
-            outcome.justEnteredReplayWorld = true;
+            mAwaitLaunch = false;
+            mJoinedGuard = session.guard;
+            for (auto const& profile : mConfig.customRegistrationPlan()) {
+                auto result = game::world::installDimensionDefinition(mContext, session.guard, profile);
+                if (game::isOk(result)) result = game::world::registerDimension(mContext, session.guard, profile);
+                if (auto failure = game::errorOf(result)) {
+                    failLaunch(failure->reason, outcome);
+                    return outcome;
+                }
+            }
             setPhase(Phase::Active);
+            if (mBootstrap) {
+                LivePoseSample pose{float(mLaunch.spawnX), float(mTargetSpawnY), float(mLaunch.spawnZ)};
+                pose.hasPosition = true;
+                if (ensureDimension(mTargetDimension, pose) == DimensionEnsureOutcome::Failed)
+                    failLaunch("Initial dimension change failed", outcome);
+            } else outcome.justEnteredReplayWorld = true;
+
+
         } else if (mElapsed >= kLaunchTimeoutSec) {
             failLaunch("timed out launching replay world", outcome);
         }
     } else if (phase() == Phase::Active) {
-        if (!matchesActive(session)) leaveReplayWorld();
-        else outcome.dimension = pollDimensionTransition();
+        if (!isDimensionTransitionPending() && !matchesActive(session)) leaveReplayWorld();
+        else {
+            outcome.dimension = pollDimensionTransition();
+            if (mBootstrap && outcome.dimension == DimensionPollOutcome::Completed) {
+                mBootstrap                     = false;
+                outcome.justEnteredReplayWorld = true;
+            } else if (outcome.dimension == DimensionPollOutcome::Failed)
+                failLaunch("Replay dimension change failed", outcome);
+        }
     } else if (phase() == Phase::Leaving) {
-        if (canDelete(session)) startCleanup(session);
-        else if (mElapsed >= kLeaveTimeoutSec) finishCleanup(true, outcome);
+        // Keep cancelled launches quarantined until native failure or a matching late join.
+        if (mAwaitLaunch) {
+            if (matchesLaunch(session)) {
+                auto status  = game::world::leaveReplayWorld(mContext, session.guard);
+                mAwaitLaunch = false;
+                report(status);
+            } else {
+                auto result = game::world::launchStatus(mContext);
+                auto status = std::get_if<game::LaunchStatus>(&result);
+                if (status && status->levelId == mLaunch.levelId && status->progress == game::NativeProgress::Failed)
+                    mAwaitLaunch = false;
+            }
+        } else if (canDelete(session)) startCleanup(session);
+        else if (mElapsed >= kLeaveTimeoutSec && matchesLaunch(session)) {
+            mElapsed = 0;
+            report(game::world::leaveReplayWorld(mContext, session.guard));
+        }
+
+
     } else if (phase() == Phase::CleaningUp) {
         if (canDelete(session) && !mDeleteDispatched && !mDeleteId.empty()) {
             mDeleteDispatched = game::isOk(game::world::deleteReplayWorld(mContext, mDeleteId));
@@ -432,7 +549,7 @@ WorldSync::takePendingReload(std::optional<PendingReloadInputs> menu, PendingRel
     if (decision == PendingReloadAction::PopToStartMenu) mLastPopAt = time;
     if (decision == PendingReloadAction::StartReplay) return std::exchange(mReload, std::nullopt);
     if (decision == PendingReloadAction::AbortTimeout) {
-        game::system::log(mContext, game::LogLevel::Error, "Pending replay reload timed out");
+        log::error(mContext, "Pending replay reload timed out");
         mReload.reset();
     }
     return std::nullopt;
@@ -447,19 +564,14 @@ bool WorldSync::isDimensionTransitionPending() const noexcept { return mTracker.
 bool WorldSync::dimensionTransitionFailed() const noexcept { return mDimensionFailed.load(); }
 
 void WorldSync::clearDispatch() {
-    mDispatchGuard      = {};
-    mDispatchGeneration = 0;
+    mDispatchGuard = {};
+
     mLastAckAttempt.reset();
 }
 
 void WorldSync::cancelTransition(bool superseded) {
-    if (isDimensionTransitionPending() && mDispatchGeneration != 0) {
-        auto const status = game::world::dimensionChangeStatus(mContext);
-        if (status.generation == mDispatchGeneration && status.targetDimensionId == mTracker.pendingDimensionId()
-            && sameSession(game::client::sessionState(mContext).guard, mDispatchGuard)) {
-            report(game::world::cancelDimensionChange(mContext));
-        }
-    }
+
+
     if (superseded) {
         mTracker.supersede();
         mTracker.mutablePendingSnapshotApply().reset();
@@ -477,7 +589,7 @@ void WorldSync::resetDimensionTracking() {
 }
 
 void WorldSync::failTransition(std::string_view reason) {
-    game::system::log(mContext, game::LogLevel::Error, reason);
+    log::error(mContext, reason);
     cancelTransition(false);
     mDimensionFailed = true;
     publishReplayIsolation();
@@ -496,12 +608,13 @@ WorldSync::DimensionEnsureOutcome WorldSync::ensureDimension(
         if (!relocateWithinDimension && mTracker.pendingDimensionId() == targetDimensionId) {
             return DimensionEnsureOutcome::Pending;
         }
-        cancelTransition(true);
-    } else if (!relocateWithinDimension && session.playerAvailable && session.dimensionId == targetDimensionId) {
+        failTransition("Overlapping dimension changes");
+        return DimensionEnsureOutcome::Failed;
+    } else if (!relocateWithinDimension && session.playerAvailable && session.guard.dimensionId == targetDimensionId) {
         return DimensionEnsureOutcome::Ready;
     }
-    if (!matchesActive(session) || !game::client::capabilitySnapshot(mContext).dimensionChange.available
-        || (beforeDispatch && !beforeDispatch())) {
+    if (!matchesActive(session) || mConfig.resolveHeightBounds(targetDimensionId).degraded
+        || !game::client::capabilities(mContext).dimensionChange.available || (beforeDispatch && !beforeDispatch())) {
         failTransition("Dimension teleport preparation failed");
         return DimensionEnsureOutcome::Failed;
     }
@@ -510,7 +623,7 @@ WorldSync::DimensionEnsureOutcome WorldSync::ensureDimension(
         {0.0f, 70.0f, 0.0f}
     };
     if (pose && pose->positionValid()) change.spawnPos = {pose->x, pose->y, pose->z};
-    auto const previous = game::world::dimensionChangeStatus(mContext).generation;
+
     mTracker.beginTransition(targetDimensionId, {}, mNowForTest.value_or(time));
     mDispatchGuard = session.guard;
     publishReplayIsolation();
@@ -519,17 +632,8 @@ WorldSync::DimensionEnsureOutcome WorldSync::ensureDimension(
         failTransition(error->reason.empty() ? "Dimension teleport failed" : error->reason);
         return DimensionEnsureOutcome::Failed;
     }
-    // The provider issues its own ticket; the local tracker counts only replay transitions.
-    auto const status = game::world::dimensionChangeStatus(mContext);
-    if (!status.generation || status.generation == previous || status.targetDimensionId != targetDimensionId) {
-        failTransition("Dimension teleport returned an invalid generation or target");
-        return DimensionEnsureOutcome::Failed;
-    }
-    mDispatchGeneration = status.generation;
-    if (status.failed) {
-        failTransition(status.error.empty() ? "Dimension teleport failed" : status.error);
-        return DimensionEnsureOutcome::Failed;
-    }
+
+
     return DimensionEnsureOutcome::Pending;
 }
 
@@ -539,9 +643,11 @@ WorldSync::DimensionPollOutcome WorldSync::pollDimensionTransition(TimePoint tim
     auto const elapsed = time - mTracker.startedAt();
     auto const request = mTracker.request();
     auto const target  = *mTracker.pendingDimensionId();
-    auto const status  = game::world::dimensionChangeStatus(mContext);
+    auto       result  = game::world::dimensionStatus(mContext);
     auto const session = game::client::sessionState(mContext);
-    if (!matchesActive(session) || !sameSession(session.guard, mDispatchGuard)) {
+    // A completed transfer can rotate the session epoch. Its status still names the source.
+    if (!matchesLaunch(session) || session.guard.generation != mDispatchGuard.generation
+        || (session.guard.sessionId != mDispatchGuard.sessionId && session.guard.dimensionId != target)) {
         failTransition("Dimension teleport session expired");
         return DimensionPollOutcome::Failed;
     }
@@ -549,16 +655,22 @@ WorldSync::DimensionPollOutcome WorldSync::pollDimensionTransition(TimePoint tim
         failTransition("Dimension transition timeout");
         return DimensionPollOutcome::Failed;
     }
-    if (status.generation != mDispatchGeneration || status.targetDimensionId != target) {
+    if (auto failure = game::errorOf(result)) {
+        if (failure->code == game::ErrorCode::Busy) return DimensionPollOutcome::Pending;
+        failTransition(failure->reason);
+        return DimensionPollOutcome::Failed;
+    }
+    auto const& status = std::get<0>(result);
+    if (status.sessionId != mDispatchGuard.sessionId || status.targetDimensionId != target) {
         mTracker.setSettledUpdates(0);
         return DimensionPollOutcome::Pending;
     }
-    if (status.failed) {
+    if (status.progress == game::NativeProgress::Failed) {
         failTransition(status.error.empty() ? "Dimension teleport failed" : status.error);
         return DimensionPollOutcome::Failed;
     }
     bool const waiting = session.waitingForDimensionAck || status.waitingForAck;
-    bool const arrived = session.playerAvailable && session.dimensionId == target;
+    bool const arrived = session.playerAvailable && session.guard.dimensionId == target;
     // A provider can keep completion pending until the loading screen and ACK gates clear.
     if (arrived && waiting && !request->acknowledgmentFallbackQueued.load() && elapsed >= 1s
         && (!mLastAckAttempt || time - *mLastAckAttempt >= 1s)) {
@@ -567,15 +679,16 @@ WorldSync::DimensionPollOutcome WorldSync::pollDimensionTransition(TimePoint tim
             request->acknowledgmentFallbackQueued = true;
         }
     }
-    if (status.completed) request->status = DimensionTransitionStatus::Succeeded;
+    if (status.progress == game::NativeProgress::Ready) request->status = DimensionTransitionStatus::Succeeded;
     bool const dispatched = request->status.load() == DimensionTransitionStatus::Succeeded;
-    if (!arrived || !dispatched || !session.clientAvailable
-        || (waiting && !request->acknowledgmentFallbackQueued.load())) {
+    if (!arrived || !dispatched || !session.clientAvailable || waiting || !session.worldReady
+        || session.loadingScreenVisible) {
         mTracker.setSettledUpdates(0);
         return DimensionPollOutcome::Pending;
     }
     mTracker.setSettledUpdates(mTracker.settledUpdates() + 1);
     if (mTracker.settledUpdates() < 2) return DimensionPollOutcome::Pending;
+    mJoinedGuard = session.guard;
     mTracker.noteCompleted(request->generation);
     clearDispatch();
     publishReplayIsolation();
@@ -583,13 +696,20 @@ WorldSync::DimensionPollOutcome WorldSync::pollDimensionTransition(TimePoint tim
 }
 
 void WorldSync::reset() {
-    if (phase() == Phase::Launching) report(game::world::cancelWorldLaunch(mContext));
-    mLaunch          = {};
-    mPreviousGuard   = {};
-    mJoinedGuard     = {};
-    mLeavingExisting = false;
-    mOrphanSweepDone = false;
-    mSessionFailed   = false;
+    if (phase() != Phase::Idle && phase() != Phase::Failed) {
+        mReload.reset();
+        leaveReplayWorld();
+        return;
+    }
+    mConfig.reset();
+    mTargetDimension = 0;
+    mBootstrap = mPersistent = mAwaitLaunch = false;
+    mLaunch                                 = {};
+    mPreviousGuard                          = {};
+    mJoinedGuard                            = {};
+    mLeavingExisting                        = false;
+    mOrphanSweepDone                        = false;
+    mSessionFailed                          = false;
     mDeleteId.clear();
     mWorldsRoot.clear();
     mReload.reset();

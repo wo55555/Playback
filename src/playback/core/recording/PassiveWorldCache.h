@@ -3,7 +3,7 @@
 #include "playback/core/format/PlaybackChunkCodec.h"
 #include "playback/core/recording/ConfigurationPacketStore.h"
 #include "playback/core/recording/TerrainPacketFilter.h"
-#include "playback/ports/PacketCodec.h"
+#include "playback/core/protocol/PacketCodec.h"
 
 #include <array>
 #include <cstddef>
@@ -52,10 +52,10 @@ public:
     void
     observePacket(uint16_t packetId, std::string payload, std::optional<uint32_t> serializationMode = std::nullopt);
 
-    [[nodiscard]] ports::LocalPlayerRemapSpec
+    [[nodiscard]] protocol::LocalPlayerRemapSpec
     buildLocalPlayerRemapSpec(std::optional<std::array<uint8_t, 16>> targetUuid = std::nullopt) const noexcept;
     [[nodiscard]] PassiveWorldSnapshot collectSnapshot(
-        std::optional<ports::LocalPlayerRemapSpec> remapSpecOverride = std::nullopt,
+        std::optional<protocol::LocalPlayerRemapSpec> remapSpecOverride = std::nullopt,
         std::optional<int32_t>                     targetDimensionId = std::nullopt,
         std::optional<std::array<uint8_t, 16>>     targetUuid        = std::nullopt
     ) const;
@@ -67,10 +67,10 @@ public:
     [[nodiscard]] std::size_t                    subChunkCount() const noexcept { return mSubChunks.size(); }
     [[nodiscard]] std::size_t                    chunkBytes() const noexcept { return mChunkBytes; }
     [[nodiscard]] bool                           hasSetTime() const noexcept { return mSetTimePacket.has_value(); }
-    [[nodiscard]] std::optional<ports::StartGameIdentity> const& startGameIdentity() const noexcept {
+    [[nodiscard]] std::optional<protocol::StartGameIdentity> const& startGameIdentity() const noexcept {
         return mStartGameIdentity;
     }
-    [[nodiscard]] std::optional<ports::PlayerListEntrySummary> const& localPlayerIdentity() const noexcept {
+    [[nodiscard]] std::optional<protocol::PlayerListEntrySummary> const& localPlayerIdentity() const noexcept {
         return mLocalPlayerCandidate;
     }
     [[nodiscard]] bool empty() const noexcept {
@@ -94,7 +94,7 @@ private:
         std::string                       payload;
         std::optional<int32_t>            dimensionId;
         std::optional<FullKey>            fullKey;
-        std::vector<ports::SubChunkCoord> coords;
+        std::vector<protocol::SubChunkCoord> coords;
         std::size_t                       liveCoordCount{0};
     };
 
@@ -115,11 +115,11 @@ private:
     std::map<SubKey, uint64_t>                                 mLatestSeqByCoord;
     std::size_t                                                mChunkBytes{0};
     std::optional<int32_t>                                     mTrackedDimensionId;
-    std::optional<ports::StartGameIdentity>                    mStartGameIdentity;
+    std::optional<protocol::StartGameIdentity>                    mStartGameIdentity;
     std::deque<PlayerPacket>                                   mPlayerListPackets;
     std::deque<PlayerPacket>                                   mPlayerSkinPackets;
-    std::unordered_map<int64_t, ports::PlayerListEntrySummary> mObservedPlayersByUniqueId;
-    std::optional<ports::PlayerListEntrySummary>               mLocalPlayerCandidate;
+    std::unordered_map<int64_t, protocol::PlayerListEntrySummary> mObservedPlayersByUniqueId;
+    std::optional<protocol::PlayerListEntrySummary>               mLocalPlayerCandidate;
 };
 
 } // namespace playback::core::recording

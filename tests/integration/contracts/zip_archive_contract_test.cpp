@@ -7,7 +7,7 @@
 #include <string_view>
 #include <vector>
 
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/platform/io/LibzipArchive.h"
 
 #include "testing/fakes/fake_zip_archive.h"

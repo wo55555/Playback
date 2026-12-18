@@ -1,7 +1,7 @@
 #pragma once
 
 #include "playback/core/format/ReplayCompatibility.h"
-#include "playback/ports/IReplaySession.h"
+#include "playback/core/replay/ReplayTypes.h"
 
 #include <filesystem>
 #include <functional>
@@ -27,8 +27,8 @@ struct LegacyReplayData {
     int                                  protocolVersion{0};
     int                                  totalTicks{0};
     std::vector<LegacyReplaySample>      samples;
-    std::vector<ports::ReplayPlayerInfo> players;
-    std::vector<ports::ReplayEntityInfo> entities;
+    std::vector<ReplayPlayerInfo> players;
+    std::vector<ReplayEntityInfo> entities;
     format::ReplayCompatibilityReport    compatibility;
 };
 

@@ -1,7 +1,5 @@
 #pragma once
 
-#include "playback/ports/ZipArchive.h"
-
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -62,7 +60,7 @@ public:
 
     // Returns a cached entry or loads it from archive via formatMemorySoundArchivePath(contentHash).
     [[nodiscard]] std::vector<uint8_t> const*
-    getOrLoadFromArchive(ports::IZipArchive& archive, std::filesystem::path const& archivePath, uint64_t contentHash);
+    getOrLoadFromArchive(std::filesystem::path const& archivePath, uint64_t contentHash);
 
     void clear() noexcept;
 

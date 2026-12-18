@@ -135,10 +135,18 @@ def _load_source_manifest() -> tuple[dict[str, list[str]], list[str]]:
     return groups, errors
 
 
+# Only the no-replace rename and exclusive-create implementation needs native file APIs.
+FILE_PUBLICATION_IMPL = 'src/playback/io/FilePublication.cpp'
+
+
+def _native_file_include(rel: str, line: str) -> bool:
+    return rel == FILE_PUBLICATION_IMPL and line.strip() == '#include <windows.h>'
+
+
 def _scan_core_purity_file(file_path: pathlib.Path, rel: str, errors: list[str]) -> None:
     cleaned = strip_cpp_comments(file_path.read_text(encoding="utf-8"))
     for lineno, line in enumerate(cleaned.splitlines(), 1):
-        if FORBIDDEN_CORE_INCLUDES.search(line):
+        if FORBIDDEN_CORE_INCLUDES.search(line) and not _native_file_include(rel, line):
             errors.append(f"[core-purity] {rel}:{lineno}: forbidden include: {line.strip()}")
 
 
@@ -148,7 +156,7 @@ def check_core_purity(groups: dict[str, list[str]] | None = None) -> list[str]:
 
     for rel_dir in (
         "src/playback/core",
-        "src/playback/ports",
+        "src/playback/game",
         "src/playback/profiles",
         "src/playback/keyframe",
         "src/playback/configuration",
@@ -212,9 +220,13 @@ def check_no_game_variants() -> list[str]:
 
 GAME_HEADERS = {'Audio.h', 'Client.h', 'Render.h', 'System.h', 'View.h', 'World.h'}
 GAME_STANDARD_INCLUDE = re.compile(
-    r'<(?:cstddef|cstdint|functional|optional|string|string_view|utility|variant|vector)>'
+    r'<(?:array|cstddef|cstdint|functional|optional|span|string|string_view|utility|variant|vector)>'
 )
-GAME_PROJECT_INCLUDE = re.compile(r'"(?:(?:playback/game/)?System\.h|playback/core/model/\w+\.h)"')
+GAME_VALUE_HEADERS = {
+    'Render.h': {'"playback/core/replay/ReplaySampleTime.h"'},
+    'View.h': {'"playback/core/model/SceneVisibility.h"', '"playback/core/recording/CaptureValues.h"'},
+    'World.h': {'"playback/core/protocol/WorldConfiguration.h"', '"playback/core/recording/CaptureValues.h"'},
+}
 
 
 def check_game_headers() -> list[str]:
@@ -237,7 +249,8 @@ def check_game_headers() -> list[str]:
                 continue
             include = re.fullmatch(r'include\s*(.*)', directive[1])
             if include and (GAME_STANDARD_INCLUDE.fullmatch(include[1]) or
-                            (path.name != 'System.h' and GAME_PROJECT_INCLUDE.fullmatch(include[1]))):
+                            (path.name != 'System.h' and include[1] in ('"System.h"', '"playback/game/System.h"')) or
+                            include[1] in GAME_VALUE_HEADERS.get(path.name, ())):
                 continue
             errors.append(f'[game-headers] {rel}:{lineno}: forbidden directive: {line.strip()}')
     for name in sorted(GAME_HEADERS - found):
@@ -392,9 +405,8 @@ def check_host_port_discipline() -> list[str]:
     errors: list[str] = []
     src_root = ROOT / "src" / "playback"
     allowed_logger_files = {
-        "src/playback/platform/windows/WindowsPlatformHost.cpp",
-        "src/playback/platform/android/AndroidPlatformHost.cpp",
-        "src/playback/platform/windows/app/WindowsPlaybackApp.cpp",
+        "src/playback/platform/windows/mc/System.cpp",
+        "src/playback/platform/android/mc/System.cpp",
     }
     for file_path in sorted(src_root.rglob("*")):
         if file_path.suffix not in (".h", ".hpp", ".cpp"):
@@ -407,7 +419,7 @@ def check_host_port_discipline() -> list[str]:
                 )
             if rel not in allowed_logger_files and DIRECT_MOD_LOGGER_CALL.search(line):
                 errors.append(
-                    f"[host-port] {rel}:{lineno}: direct getSelf().getLogger() is restricted; use playback::ports::log*"
+                    f"[host-port] {rel}:{lineno}: direct getSelf().getLogger() is restricted; use playback::game::log"
                 )
     return errors
 
@@ -813,7 +825,7 @@ def check_source_manifest_and_build_parity(groups: dict[str, list[str]] | None =
 
 
 def _forbidden_shared_include(line: str, rel: str, unit_pending: list[str] | None = None) -> bool:
-    directive = re.match(r'^\s*#\s*include\b\s*(.*)', line)
+    directive = re.match(r'^\s*(?:#|%:)\s*include\b\s*(.*)', line)
     if not directive:
         return False
     literal = re.fullmatch(r'(?:<([^>]+)>|"([^"]+)")\s*', directive[1])
@@ -821,9 +833,6 @@ def _forbidden_shared_include(line: str, rel: str, unit_pending: list[str] | Non
         return not (unit_pending is None and rel == 'src/playback/profiles/ActiveProfile.h'
                     and directive[1].strip() == 'PLAYBACK_ACTIVE_PROFILE_HEADER')
     name = (literal[1] or literal[2]).replace('\\', '/')
-    # The ZIP adapter may include its own header, but shared clients may not.
-    if rel == 'src/playback/platform/io/LibzipArchive.cpp' and name == 'playback/platform/io/LibzipArchive.h':
-        return False
     candidates = [posixpath.normpath(name)]
     if unit_pending is not None:
         android = 'src/playback/platform/android/'
@@ -877,16 +886,23 @@ def _scan_shared_purity(
     for lineno, line in enumerate(lines, 1):
         if rel.startswith('src/playback/core/replay/') and FORBIDDEN_CORE_REPLAY_STATE_INCLUDE.search(line):
             errors.append(f'[core-state-dep] {rel}:{lineno}: forbidden include: {line.strip()}')
-        if _forbidden_shared_include(line, rel, unit_pending):
+        if _forbidden_shared_include(line, rel, unit_pending) and not _native_file_include(rel, line):
             errors.append(f'[shared-purity] {rel}:{lineno}: forbidden include: {line.strip()}')
         if not allow_portability and lineno != export_guard and FORBIDDEN_SHARED_PLATFORM_MACRO.search(line):
             # Keep the existing compiler-specific file open, warning pragmas and test paths local.
             following = lines[lineno].strip() if lineno < len(lines) else ''
+            if rel == FILE_PUBLICATION_IMPL and (
+                (line.strip() == '#ifdef _WIN32' and following == '#ifndef NOMINMAX')
+                or (line.strip() == '#if defined(_WIN32)' and following.startswith('bool renameNoReplace('))
+                or (line.strip() == '#elif defined(__ANDROID__) || defined(__unix__)'
+                    and following in ('#include <fcntl.h>', '#ifndef RENAME_NOREPLACE'))
+            ):
+                continue
             if (rel == 'src/playback/exporting/ExportNaming.cpp' and line.strip() == '#if defined(_MSC_VER)'
                     and following == 'std::FILE* file = nullptr;' and lineno + 1 < len(lines)
                     and '_wfopen_s(' in lines[lineno + 1]):
                 continue
-            if (rel == 'src/playback/platform/io/StbImageCodec.cpp' and line.strip() == '#elif defined(_MSC_VER)'
+            if (rel == 'src/playback/media/ImageCodec.cpp' and line.strip() == '#elif defined(_MSC_VER)'
                     and following in ('#pragma warning(push, 0)', '#pragma warning(pop)')):
                 continue
             if (rel.startswith('tests/unit/') and line.strip() == '#ifdef _WIN32' and lineno > 1
@@ -898,7 +914,7 @@ def _scan_shared_purity(
 
 def check_shared_layer_purity() -> list[str]:
     errors: list[str] = []
-    portability_headers = {'src/playback/compat/AbiCompat.h', 'src/playback/utils/TimeUtils.h'}
+    portability_headers = {'src/playback/utils/AbiCompat.h', 'src/playback/utils/TimeUtils.h'}
     for directory in ('src/playback', 'include/playback'):
         for path in sorted((ROOT / directory).rglob('*')):
             if path.suffix.lower() not in CPP_FILES or not path.is_file():
@@ -1128,9 +1144,50 @@ def check_test_architecture(groups: dict[str, list[str]] | None = None) -> list[
     return errors
 
 
+SHARED_MACHINES = {
+    'ObserverSyncState', 'ChunkInjectionQueue', 'WorldConfiguration',
+    'SnapshotStepper', 'TerrainReconstruction', 'EntityDeltaState',
+}
+PLATFORM_MACHINE_DEFINITION = re.compile(
+    r'\b(?:class|struct|namespace)\s+(?:\w+::)*(?:' + '|'.join(sorted(SHARED_MACHINES)) + r')\b\s*(?:final\s*)?[:{]'
+)
+RETIRED_REFERENCE = re.compile(r'\bplayback[/\\](?:ports|app)[/\\]|\bports\s*::')
+
+
+def check_clean_u1() -> list[str]:
+    errors: list[str] = []
+    base = ROOT / 'src/playback'
+    for entry in ('windows/WindowsModEntry.cpp', 'android/AndroidModEntry.cpp'):
+        path = base / 'platform' / entry
+        if not path.is_file():
+            errors.append(f'[mod-entry] missing src/playback/platform/{entry}')
+            continue
+        with path.open(encoding='utf-8') as source:
+            count = sum(1 for _ in source)
+        if count >= 300:
+            errors.append(f'[mod-entry] {entry}: {count} physical lines; expected fewer than 300')
+
+    for path in sorted(base.rglob('*')):
+        if path.suffix.lower() not in CPP_FILES or not path.is_file():
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        text = path.read_text(encoding='utf-8-sig')
+        for match in RETIRED_REFERENCE.finditer(text):
+            line = text.count('\n', 0, match.start()) + 1
+            errors.append(f'[retired-legacy] {rel}:{line}: forbidden reference {match[0]!r}')
+        if rel.startswith('src/playback/platform/'):
+            if path.stem in SHARED_MACHINES or PLATFORM_MACHINE_DEFINITION.search(strip_cpp_comments(text)):
+                errors.append(f'[platform-state] {rel}: state machine belongs in shared core')
+    return errors
+
+
 def check_no_retired_legacy_modules() -> list[str]:
     errors: list[str] = []
     retired_paths = (
+        "src/playback/ports",
+        "src/playback/app",
+        "src/playback/platform/PlatformFactory.h",
+        "src/playback/platform/windows/app",
         "src/playback/action",
         "src/playback/io/ReplayReader.h",
         "src/playback/io/ReplayReader.cpp",
@@ -1174,6 +1231,7 @@ def main() -> int:
     errors.extend(check_no_legacy_compat_macros())
     errors.extend(check_no_game_variants())
     errors.extend(check_game_headers())
+    errors.extend(check_clean_u1())
     errors.extend(check_no_retired_legacy_modules())
     errors.extend(check_no_raw_signatures())
     errors.extend(check_compat_api_header())

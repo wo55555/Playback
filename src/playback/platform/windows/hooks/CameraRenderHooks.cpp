@@ -3,6 +3,7 @@
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/camera/CameraProjectionQueue.h"
 #include "playback/core/replay/ReplaySampleTime.h"
+#include "playback/core/replay/ReplayPlaybackClock.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/keyframe/CameraProjectionMath.h"
@@ -10,10 +11,11 @@
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/Services.h"
 #include "playback/platform/windows/game/compat/RenderCompat.h"
-#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
-#include "playback/platform/windows/visuals/ReplayFirstPersonHandHooks.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/platform/windows/mc/Context.h"
+#include "playback/state/EditorContext.h"
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
+#include "playback/platform/windows/visuals/ReplayFirstPersonHandHooks.h"
+#include "playback/utils/Log.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -22,6 +24,7 @@
 #include "mc/client/renderer/game/LevelRendererCamera.h"
 #include "mc/client/renderer/game/LevelRendererPlayer.h"
 #include "mc/deps/ecs/gamerefs_entity/GameRefsEntity.h"
+#include "mc/deps/ecs/strict/StrictEntityContext.h"
 #include "mc/deps/minecraft_camera/CameraRegistry.h"
 #include "mc/deps/minecraft_camera/components/ActiveCameraComponent.h"
 #include "mc/deps/minecraft_camera/components/CameraComponent.h"
@@ -31,6 +34,7 @@
 #include "mc/deps/vanilla_camera/CameraAPI.h"
 #include "mc/external/bgfx/Context.h"
 #include "mc/world/actor/player/Player.h"
+#include "mc/world/level/Level.h"
 
 #include <glm/ext/matrix_clip_space.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -46,6 +50,25 @@
 #include <optional>
 #include <utility>
 #include <vector>
+
+namespace playback::platform::windows::mc {
+// Keep native actor borrows inside the frame that consumes them.
+std::unique_ptr<visuals::ScopedReplayEntityPose> renderEntityPoses(core::replay::ReplaySampleTime const& time) {
+    auto& c = game::activeContext();
+    if (!c.onOwner()) return {};
+    auto* player = game::native::local();
+    if (!player || &player->getLevel() != c.levelIdentity) return {};
+    auto& level = player->getLevel();
+    std::vector<visuals::EntityRenderTarget> targets;
+    for (auto* actor : level.getRuntimeActorList()) {
+        if (!actor || actor == player || actor->getDimensionId() != player->getDimensionId()) continue;
+        auto strict = level.fetchStrictEntity(actor->getOrCreateUniqueID(), false);
+        auto entity = *strict.mEntity;
+        if (!entity.isNull()) targets.push_back({{strict.mRegistryId, entity.mRawId}, actor});
+    }
+    return visuals::createReplayEntityRenderScope(targets, time);
+}
+} // namespace playback::platform::windows::mc
 
 namespace playback::editor::graphics {
 
@@ -201,7 +224,8 @@ bool vanillaViewReachedSample(LevelRendererPlayer& level, ::glm::vec3 const& pos
 void logMissingSample(keyframe::CameraTimelineRenderContext const& context) noexcept {
     auto& logged = gMissingSampleLogged[sourceIndex(context.source)];
     if (logged.exchange(true, std::memory_order_acq_rel)) return;
-    ports::logDebug(
+    playback::log::debug(
+        playback::game::activeContext(),
         "Camera render context has no sample (source={}, token={}, frame={}, tick={}/{})",
         sourceName(context.source),
         context.renderToken,
@@ -281,7 +305,8 @@ bool applyCameraEcs(keyframe::CameraTimelineRenderContext const& context) noexce
     auto&      failureFlag = gCameraEcsFailureLogged[sourceIndex(context.source)];
     bool const logFailure  = !verified && !failureFlag.exchange(true, std::memory_order_acq_rel);
     if (logFailure) {
-        ports::logError(
+        playback::log::error(
+            playback::game::activeContext(),
             "Camera sample did not reach the camera ECS (source={}, token={}, frame={}, tick={}/{}, cameraId={}, "
             "targets={})",
             sourceName(context.source),
@@ -360,7 +385,8 @@ bool applyTimelineCamera(
     auto&      failureFlag = gApplicationFailureLogged[sourceIndex(context.source)];
     bool const logFailure  = !verified && !failureFlag.exchange(true, std::memory_order_acq_rel);
     if (logFailure) {
-        ports::logError(
+        playback::log::error(
+            playback::game::activeContext(),
             "Camera sample did not reach the renderer-owned world camera (source={}, token={}, frame={}, "
             "worldErrors=({}, {}, {}, {}), levelErrors=({}, {}))",
             sourceName(context.source),
@@ -399,8 +425,7 @@ void applyObserverCamera(
 
 // Server sync drift must not cancel parking; only player input does.
 bool observerStillParked() noexcept {
-    auto* bridge = replay::tryActiveReplayHookBridge();
-    return bridge && bridge->getReplayPlayer() != nullptr && !editor::input::isGameInputCaptured();
+    return platform::windows::mc::simulationMode().joined && !editor::input::isGameInputCaptured();
 }
 
 float nearPlaneOf(mce::Camera const& camera) noexcept {
@@ -447,25 +472,19 @@ void publishRenderCameraProjection(
 }
 
 thread_local std::optional<keyframe::CameraRenderState> gPausedAppliedPose;
-thread_local uint64_t                                   gPausedAppliedSeekCount{};
 
-// While paused the observer camera is only refreshed when the sample changes or a seek lands, never against player
-// input.
-void syncPausedParkedCamera(ports::IReplaySession& session, replay::IWindowsReplayHookBridge& bridge) noexcept {
-    if (session.isSeekPending() || editor::input::isGameInputCaptured()) return;
-
-    auto const time = session.getCameraRenderSampleTime();
-    if (!time) return;
+// Keep the observer parked while paused unless the player takes control.
+void syncPausedParkedCamera(std::optional<core::replay::ReplaySampleTime> const& time) noexcept {
+    if (!time || editor::input::isGameInputCaptured()) return;
     auto const sample = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Preview, *time);
     if (!sample) {
         gPausedAppliedPose.reset();
+        gPausedFov.reset();
+        gParkedObserverCamera.reset();
         return;
     }
 
-    auto const seekCount = bridge.seekFinishCount();
-    if (gPausedAppliedPose == sample->state && gPausedAppliedSeekCount == seekCount) return;
-    gPausedAppliedPose      = sample->state;
-    gPausedAppliedSeekCount = seekCount;
+    gPausedAppliedPose = sample->state;
     // The observer is teleported onto the pose without a roll; keep the pose only when the camera has to be rewritten.
     if (exportNeedsRoll(sample->state)) gParkedObserverCamera = sample->state;
     else gParkedObserverCamera.reset();
@@ -484,21 +503,13 @@ void setPreviewSubjectHidden(bool hidden) noexcept {
     visuals::setReplaySubjectHidden(visuals::SubjectHideReason::Preview, hidden);
 }
 
-keyframe::CameraTimelineRenderContextHandle makePreviewRenderContext() noexcept {
-    auto* session = replay::tryActiveReplaySession();
-    auto* bridge  = replay::tryActiveReplayHookBridge();
-
+keyframe::CameraTimelineRenderContextHandle makePreviewRenderContext(
+    std::optional<core::replay::ReplaySampleTime> const& time, bool paused, bool following
+) noexcept {
     auto const clear = [] { keyframe::setPreviewCameraApplied(false); };
 
-    if (!session || !bridge) {
-        gPausedAppliedPose.reset();
-        gPausedFov.reset();
-        clear();
-        return {};
-    }
-
     // Following (the user's or a person camera track's) leaves the camera to the observer parked on the subject.
-    if (bridge->isFollowViewActive()) {
+    if (following || !time) {
         gPausedAppliedPose.reset();
         gPausedFov.reset();
         gParkedObserverCamera.reset();
@@ -512,22 +523,18 @@ keyframe::CameraTimelineRenderContextHandle makePreviewRenderContext() noexcept 
         clear();
         return {};
     }
-    if (session->isPaused()) {
+    if (paused) {
         clear();
-        syncPausedParkedCamera(*session, *bridge);
+        syncPausedParkedCamera(time);
         if (gPausedAppliedPose && observerStillParked()) applyPreviewRollEcs(*gPausedAppliedPose);
         return {};
     }
     gPausedAppliedPose.reset();
     gPausedFov.reset();
 
-    auto const time = session->getCameraRenderSampleTime();
-    if (!time) {
-        clear();
-        return {};
-    }
     auto sample = keyframe::sampleCameraTimeline(keyframe::CameraTimelineSource::Preview, *time);
     if (!sample) {
+        gParkedObserverCamera.reset();
         clear();
         return {};
     }
@@ -563,39 +570,53 @@ LL_TYPE_INSTANCE_HOOK(
         setPreviewSubjectHidden(false);
         // The offline clock already writes the sample fraction into the native alpha.
         integration::setCompatReplayPartial(std::nullopt);
-        if (auto* session = replay::tryActiveReplaySession()) session->publishCompatSnapshot();
         (void)applyCameraEcs(*existing);
         origin(partialTick);
         return;
     }
 
-    // Vanilla interpolates on the client tick, which only matches the replay tick at 1x; drive the pose ourselves.
-    auto* session = replay::tryActiveReplaySession();
-    auto* bridge  = replay::tryActiveReplayHookBridge();
-    if (!session || !bridge) {
+    // The editor publishes the preview playhead on the context owner.
+    auto& c = game::activeContext();
+    auto const mode = platform::windows::mc::simulationMode();
+    auto const view = c.presentation.load();
+    if (!mode.joined || !c.onOwner()) {
+        integration::setCompatReplayPartial(std::nullopt);
+        gPausedAppliedPose.reset();
+        gPausedFov.reset();
+        gParkedObserverCamera.reset();
+        keyframe::setPreviewCameraApplied(false);
         keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview);
         origin(partialTick);
         return;
     }
     // Native alpha keeps cycling while paused; pistons must hold the same fraction as the entity poses.
-    integration::setCompatReplayPartial(session->previewPartialTick());
-    session->publishCompatSnapshot();
-    // The native hand animation reads the frame alpha, so a paused frame must not feed it the cycling value.
-    if (session->isPaused()) partialTick = session->previewPartialTick();
+    if (mode.paused) partialTick = view ? view->environment.partialTickOverride.value_or(0.f) : 0.f;
+    integration::setCompatReplayPartial(partialTick);
     // Person camera tracks render through the follow view, which hides the subject itself.
     setPreviewSubjectHidden(false);
-    auto entityTime = session->getEntityRenderSampleTime();
+    bool const following = view && view->observer.followActive;
+    std::optional<core::replay::ReplaySampleTime> cameraTime, entityTime;
+    if (c.editorContext) {
+        auto const snapshot = c.editorContext->snapshot();
+        if (!snapshot.seekPending) {
+            cameraTime = core::replay::ReplayPlaybackClock::cameraSample(snapshot.currentTick, partialTick);
+            entityTime = core::replay::ReplayPlaybackClock::entitySample(snapshot.currentTick, partialTick);
+        }
+    }
     // Tick 0 has no entity sample yet, but the followed player must already be hidden and its hands drawn.
-    if (!entityTime && bridge->isFollowViewActive()) entityTime = session->getCameraRenderSampleTime();
-    if (entityTime && bridge->isFollowViewActive()) (void)visuals::sampleReplaySubjectViewWeight(*entityTime);
-    auto pose     = entityTime ? bridge->createReplayEntityRenderScope(*entityTime) : nullptr;
-    gFollowCamera = bridge->pinFollowObserverForRender(entityTime);
+    if (!entityTime && following) entityTime = cameraTime;
+    if (entityTime && following) (void)visuals::sampleReplaySubjectViewWeight(*entityTime);
+    auto pose = entityTime ? platform::windows::mc::renderEntityPoses(*entityTime) : nullptr;
+    if (following && view->camera.pose && !view->camera.thirdPerson) {
+        auto const& p = *view->camera.pose;
+        gFollowCamera = keyframe::CameraRenderState{p.position.x, p.position.y, p.position.z, p.yaw, p.pitch, p.roll, p.fov};
+    }
     if (gFollowCamera) (void)applyFollowCameraEcs(*gFollowCamera);
     struct FollowCameraReset {
         ~FollowCameraReset() { gFollowCamera.reset(); }
     } followCameraReset;
 
-    auto const context = makePreviewRenderContext();
+    auto const context = makePreviewRenderContext(cameraTime, mode.paused, following);
     if (!context) {
         keyframe::clearCameraTimelineRenderContext(keyframe::CameraTimelineSource::Preview);
         if (!keyframe::hasCameraTimeline(keyframe::CameraTimelineSource::Preview)) gParkedObserverCamera.reset();
@@ -877,7 +898,8 @@ void afterCreateViewRenderObject(LevelRendererPlayer& level, ::ViewRenderObject*
     auto&      failureFlag = gFinalViewFailureLogged[sourceIndex(context->source)];
     bool const logFailure  = !verified && !failureFlag.exchange(true, std::memory_order_acq_rel);
     if (logFailure) {
-        ports::logError(
+        playback::log::error(
+            playback::game::activeContext(),
             "Camera sample did not reach the final ViewRenderObject (source={}, token={}, frame={})",
             sourceName(context->source),
             context->renderToken,
@@ -1043,7 +1065,8 @@ bool hookCameraRender(bool enable) {
         bool const setupCamera        = state.setupCamera;
         bool const finalView          = state.finalView;
         bool const rolledBack         = removeAll();
-        ports::logError(
+        playback::log::error(
+            playback::game::activeContext(),
             "Unable to install camera render hooks (frameScope={}, fov={}, fovWithoutGameplay={}, setupCamera={}, "
             "finalView={}, submitFrame={}, rollback={})",
             frameScope,
@@ -1056,7 +1079,7 @@ bool hookCameraRender(bool enable) {
         );
         return false;
     }
-    ports::logDebug("Camera render hooks installed");
+    playback::log::debug(playback::game::activeContext(), "Camera render hooks installed");
     return true;
 }
 

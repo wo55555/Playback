@@ -1,10 +1,9 @@
-#include "WindowsNativeCaptureEvents.h"
-#include "WindowsNativeViewSampler.h"
 #include "WindowsRecordingHooksInternal.h"
 
+#include "playback/exporting/ExportActivity.h"
 #include "playback/platform/windows/game/compat/SdkCompat.h"
-#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/platform/windows/mc/Context.h"
+#include "playback/utils/Log.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -45,8 +44,7 @@ struct ClientViewHookState {
 // The replay world's own server keeps resyncing the observer's inventory, which overwrites the HUD the replay shows.
 // Only recorded (injected) inventory packets may reach the observer while the replay world is isolated.
 bool dropLocalHudPacket(Packet const* packet) {
-    auto* replayBridge = playback::replay::tryActiveReplayHookBridge();
-    return replayBridge && replayBridge->isIsolatingReplayWorld() && !replayBridge->isInjectingPacket(packet);
+    return mc::isolate(packet);
 }
 
 } // namespace
@@ -114,7 +112,8 @@ LL_TYPE_INSTANCE_HOOK(
     bool  enableVariableFov
 ) {
     float const fov = origin(amount, enableVariableFov);
-    if (enableVariableFov) WindowsNativeViewSampler::publishRenderedFov(fov);
+    auto& c = game::activeContext();
+    if (enableVariableFov && c.onOwner() && std::isfinite(fov) && fov > 0.f && fov < 180.f) c.renderedFov = fov;
     return fov;
 }
 
@@ -128,7 +127,10 @@ LL_TYPE_INSTANCE_HOOK(
     float partialTick
 ) {
     origin(partialTick);
-    WindowsNativeCaptureEvents::instance().emitLocalViewFrame(partialTick);
+    auto& c = game::activeContext();
+    if (c.onOwner()) game::native::emit(c, &game::Events::localViewSample, partialTick);
+    // Offline steps complete only on a confirmed BGFX scene submission.
+    if (!exporting::isOfflineRenderActivityActive()) game::native::sceneComplete(c, true);
 }
 
 namespace detail {
@@ -159,7 +161,7 @@ bool hookClientView(bool enable) {
     if (enable) {
         if (installAll()) return true;
         bool const removed = removeAll();
-        ports::logError(
+        log::error(game::activeContext(),
             "Unable to install client view hooks (renderedFov={}, localViewFrame={}, hudHandlers={}, rollback={})",
             state.renderedFov,
             state.localViewFrame,
@@ -171,7 +173,7 @@ bool hookClientView(bool enable) {
 
     if (removeAll()) return true;
     bool const restored = installAll();
-    ports::logError(
+    log::error(game::activeContext(),
         "Unable to remove all client view hooks; runtime restoration={} (renderedFov={}, "
         "localViewFrame={}, hudHandlers={})",
         restored,

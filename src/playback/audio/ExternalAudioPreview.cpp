@@ -2,8 +2,8 @@
 
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/ExternalAudioMixer.h"
+#include "playback/audio/PcmAudioOutput.h"
 #include "playback/keyframe/SpeedTimelineEvaluator.h"
-#include "playback/ports/PcmAudioOutput.h"
 
 #include <algorithm>
 #include <array>
@@ -74,14 +74,11 @@ public:
             return;
         }
 
-        if (!ports::hasPcmAudioOutput()) {
-            return;
-        }
         if (!ensureMapping(project)) {
             return;
         }
 
-        auto& output = ports::pcmAudioOutput();
+        auto& output = mOutput;
         if (!ensureDeviceOpen(output)) {
             return;
         }
@@ -126,9 +123,7 @@ public:
         std::lock_guard lock(mMutex);
         if (mPreviewShutDown) return;
         mPreviewShutDown = true;
-        if (auto* output = ports::tryPcmAudioOutput()) {
-            output->close();
-        }
+        mOutput.close();
         mScratchPcm.clear();
         mMapping.reset();
         mCachedSpeedTrack     = {};
@@ -140,11 +135,7 @@ public:
 
 private:
     void stopLocked() {
-        if (auto* output = ports::tryPcmAudioOutput()) {
-            if (output->isOpen() && (mStreamAnchored || output->inFlightCount() > 0)) {
-                output->reset();
-            }
-        }
+        if (mOutput.isOpen() && (mStreamAnchored || mOutput.inFlightCount() > 0)) mOutput.reset();
         mStreamAnchored  = false;
         mNextWriteOutSec = 0.0;
     }
@@ -161,10 +152,10 @@ private:
         return mMapping.has_value();
     }
 
-    static bool ensureDeviceOpen(ports::IPcmAudioOutput& output) {
+    static bool ensureDeviceOpen(PcmAudioOutput& output) {
         if (output.isOpen()) return true;
 
-        ports::PcmAudioSpec spec{};
+        PcmAudioSpec spec{};
         spec.sampleRate      = kSampleRate;
         spec.channels        = kChannels;
         spec.bitsPerSample   = kBitsPerSample;
@@ -234,6 +225,7 @@ private:
         }
     }
 
+    PcmAudioOutput                            mOutput;
     std::mutex                                mMutex;
     std::vector<int16_t>                      mScratchPcm;
     bool                                      mPreviewShutDown{false};
@@ -250,7 +242,7 @@ ExternalAudioPreview::ExternalAudioPreview() : mImpl(std::make_unique<Impl>()) {
 ExternalAudioPreview::~ExternalAudioPreview() { shutdown(); }
 
 ExternalAudioPreview& ExternalAudioPreview::instance() {
-    // Explicit shutdown on disable; never lock or close audio ports during static destruction.
+    // Explicit shutdown on disable; never lock or close the device during static destruction.
     static auto* sInstance = new ExternalAudioPreview();
     return *sInstance;
 }

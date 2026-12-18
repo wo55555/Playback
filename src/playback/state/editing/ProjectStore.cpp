@@ -1,8 +1,9 @@
 #include "playback/state/editing/ProjectStore.h"
 
-#include "playback/core/util/PathUtf8.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/PathUtf8.h"
+#include "playback/game/System.h"
 #include "playback/state/editing/ProjectSerializer.h"
+#include "playback/utils/Log.h"
 #include "playback/utils/PathUtils.h"
 
 #include <chrono>
@@ -244,7 +245,8 @@ std::vector<std::pair<std::filesystem::path, std::filesystem::path>> ProjectStor
         std::filesystem::create_directories(target.parent_path(), ec);
         // Keep the moves on failure: the transactional publisher must fail rather than skip a project.
         if (ec) {
-            ports::logWarn(
+            log::warn(
+                game::activeContext(),
                 "Cannot prepare project directory {}: {}",
                 core::util::pathToUtf8(target.parent_path()),
                 ec.message()
@@ -364,7 +366,8 @@ bool ProjectStore::load(std::filesystem::path const& path, model::EditorStateExt
 
     project = std::move(recovered);
     error.clear();
-    ports::logWarn(
+    log::warn(
+        game::activeContext(),
         "Primary project {} failed to load ({}); recovered from backup {}",
         core::util::pathToUtf8(path),
         primaryError,

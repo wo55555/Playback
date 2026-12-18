@@ -1,12 +1,14 @@
 #include "ReplayLibrary.h"
 
+#include "playback/ui/HostUi.h"
 #include "playback/core/format/PlaybackArchiveLimits.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/i18n/I18n.h"
-#include "playback/core/util/PathUtf8.h"
-#include "playback/ports/PlatformHost.h"
-#include "playback/ports/ZipArchive.h"
+#include "playback/utils/PathUtf8.h"
+#include "playback/io/FilePublication.h"
+#include "playback/io/ZipArchive.h"
 #include "playback/state/editing/ProjectStore.h"
+#include "playback/utils/Log.h"
 #include "playback/utils/PathUtils.h"
 
 #include <algorithm>
@@ -64,11 +66,15 @@ ReplaySummary readReplaySummary(std::filesystem::directory_entry const& entry) {
     }
 
     std::string readError;
-    auto        metadata =
-        ports::zipArchive().readEntry(summary.path, "metadata.json", core::format::kMaxArchiveMetaBytes, &readError);
+    auto        metadata = io::readEntry(summary.path, "metadata.json", core::format::kMaxArchiveMetaBytes, &readError);
     if (!metadata.has_value()) {
         if (!readError.empty()) {
-            ports::logWarn("Unable to read metadata.json from {}: {}", core::util::pathToUtf8(summary.path), readError);
+            log::warn(
+                game::activeContext(),
+                "Unable to read metadata.json from {}: {}",
+                core::util::pathToUtf8(summary.path),
+                readError
+            );
         }
         summary.replayName = fileStem;
         summary.problem    = "playback.replayBrowser.problem.missingMetadata"_tr();
@@ -229,9 +235,14 @@ std::vector<ReplaySummary> ReplayLibrary::loadReplays() { return loadReplays(uti
 
 std::string ReplayLibrary::readThumbnailPng(std::filesystem::path const& path) {
     std::string readError;
-    auto        png = ports::zipArchive().readEntry(path, "icon.png", MaxReplayThumbnailBytes, &readError);
+    auto        png = io::readEntry(path, "icon.png", MaxReplayThumbnailBytes, &readError);
     if (!png.has_value() && !readError.empty()) {
-        ports::logWarn("Unable to read icon.png from {}: {}", core::util::pathToUtf8(path), readError);
+        log::warn(
+            game::activeContext(),
+            "Unable to read icon.png from {}: {}",
+            core::util::pathToUtf8(path),
+            readError
+        );
     }
     return png ? std::move(*png) : std::string{};
 }
@@ -255,7 +266,12 @@ std::vector<ReplaySummary> ReplayLibrary::loadReplays(std::filesystem::path cons
     }
 
     if (ec) {
-        ports::logWarn("Unable to enumerate replay folder {}: {}", core::util::pathToUtf8(replayDir), ec.message());
+        log::warn(
+            game::activeContext(),
+            "Unable to enumerate replay folder {}: {}",
+            core::util::pathToUtf8(replayDir),
+            ec.message()
+        );
     }
 
     sortReplays(replays);
@@ -417,7 +433,7 @@ bool ReplayLibrary::deleteReplay(ReplaySummary const& replay, std::string& error
     return true;
 }
 
-bool ReplayLibrary::showInFolder(ReplaySummary const& replay) { return ports::platformHost().revealPath(replay.path); }
+bool ReplayLibrary::showInFolder(ReplaySummary const& replay) { return ui::revealPath(replay.path); }
 
 bool ReplayLibrary::renameReplay(ReplaySummary const& replay, std::string_view newName, std::string& error) {
     error.clear();
@@ -429,11 +445,15 @@ bool ReplayLibrary::renameReplay(ReplaySummary const& replay, std::string_view n
     }
 
     std::string readError;
-    auto const  metadata =
-        ports::zipArchive().readEntry(replay.path, "metadata.json", core::format::kMaxArchiveMetaBytes, &readError);
+    auto const  metadata = io::readEntry(replay.path, "metadata.json", core::format::kMaxArchiveMetaBytes, &readError);
     if (!metadata.has_value()) {
         if (!readError.empty()) {
-            ports::logWarn("Unable to read metadata.json from {}: {}", core::util::pathToUtf8(replay.path), readError);
+            log::warn(
+                game::activeContext(),
+                "Unable to read metadata.json from {}: {}",
+                core::util::pathToUtf8(replay.path),
+                readError
+            );
         }
         error = "playback.replayBrowser.error.renameMissingMetadata"_tr();
         return false;
@@ -480,8 +500,13 @@ bool ReplayLibrary::renameReplay(ReplaySummary const& replay, std::string_view n
         while (moved > 0) {
             auto const&     step = steps[--moved];
             std::error_code ec;
-            if (!ports::moveFileNoReplace(step.to, step.from, ec)) {
-                ports::logError("Cannot restore {}: {}", core::util::pathToUtf8(step.from), ec.message());
+            if (!io::moveFileNoReplace(step.to, step.from, ec)) {
+                log::error(
+                    game::activeContext(),
+                    "Cannot restore {}: {}",
+                    core::util::pathToUtf8(step.from),
+                    ec.message()
+                );
                 // A failed case-only rollback did not claim its intermediate name.
                 if (moved > 0 && steps[moved - 1].to == step.from) --moved;
             }
@@ -489,7 +514,7 @@ bool ReplayLibrary::renameReplay(ReplaySummary const& replay, std::string_view n
     };
     for (auto const& step : steps) {
         std::error_code ec;
-        if (!ports::moveFileNoReplace(step.from, step.to, ec)) {
+        if (!io::moveFileNoReplace(step.from, step.to, ec)) {
             rollback();
             error = ec == std::errc::file_exists ? "playback.replayBrowser.renameDuplicateError"_tr()
                                                  : "playback.replayBrowser.error.renameFile"_tr(ec.message());
@@ -499,7 +524,7 @@ bool ReplayLibrary::renameReplay(ReplaySummary const& replay, std::string_view n
     }
     if (updatedJson == *metadata) return true;
     try {
-        if (ports::zipArchive().replaceEntry(newPath, "metadata.json", updatedJson, error)) return true;
+        if (io::replaceEntry(newPath, "metadata.json", updatedJson, error)) return true;
     } catch (std::exception const& e) {
         rollback();
         error = "playback.replayBrowser.error.renameFile"_tr(e.what());

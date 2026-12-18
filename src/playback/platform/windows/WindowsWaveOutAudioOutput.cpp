@@ -348,7 +348,7 @@ bool WindowsWaveOutAudioOutput::isOpen() const noexcept {
     return mImpl->waveOut != nullptr;
 }
 
-bool WindowsWaveOutAudioOutput::open(ports::PcmAudioSpec const& spec) {
+bool WindowsWaveOutAudioOutput::open(audio::PcmAudioSpec const& spec) {
     if (mAbandoned.load(std::memory_order_acquire) || !mImpl) return false;
     if (spec.sampleRate == 0 || spec.channels == 0 || spec.bitsPerSample != 16 || spec.framesPerBuffer == 0
         || spec.bufferCount == 0) {
@@ -572,5 +572,27 @@ bool WindowsWaveOutAudioOutput::submitBuffer(int16_t const* pcmInterleaved, std:
 }
 
 } // namespace playback::platform::windows
+
+namespace playback::audio {
+
+struct PcmAudioOutput::Impl {
+    platform::windows::WindowsWaveOutAudioOutput output;
+};
+
+PcmAudioOutput::PcmAudioOutput() : mImpl(std::make_unique<Impl>()) {}
+PcmAudioOutput::~PcmAudioOutput() = default;
+
+bool        PcmAudioOutput::isOpen() const noexcept { return mImpl->output.isOpen(); }
+bool        PcmAudioOutput::open(PcmAudioSpec const& spec) { return mImpl->output.open(spec); }
+void        PcmAudioOutput::close() { mImpl->output.close(); }
+void        PcmAudioOutput::reset() { mImpl->output.reset(); }
+void        PcmAudioOutput::reclaimCompleted() { mImpl->output.reclaimCompleted(); }
+std::size_t PcmAudioOutput::inFlightCount() const noexcept { return mImpl->output.inFlightCount(); }
+std::size_t PcmAudioOutput::availableSlotCount() const noexcept { return mImpl->output.availableSlotCount(); }
+bool        PcmAudioOutput::submitBuffer(int16_t const* pcmInterleaved, std::size_t sampleCount) {
+    return mImpl->output.submitBuffer(pcmInterleaved, sampleCount);
+}
+
+} // namespace playback::audio
 
 #endif

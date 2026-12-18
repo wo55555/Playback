@@ -1,0 +1,86 @@
+#pragma once
+
+#include "playback/game/Client.h"
+#include "playback/game/Render.h"
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <optional>
+
+namespace playback {
+namespace core::recording { class Recorder; }
+namespace core::replay { class Replayer; }
+namespace exporting { class ExportSession; }
+namespace editor { class EditorRuntimeHost; }
+namespace editor::ui { class EditorRootView; }
+namespace state {
+class EditorContext;
+namespace recording { class RecordingViewModel; }
+namespace editor { class EditorViewModel; }
+} // namespace state
+
+struct EditorBinding {
+    core::recording::Recorder& recorder;
+    state::EditorContext& editorContext;
+    state::recording::RecordingViewModel& recordingVm;
+    state::editor::EditorViewModel& editorVm;
+    editor::ui::EditorRootView& editorRoot;
+};
+
+struct LiveEditorBinding : EditorBinding {
+    core::replay::Replayer& replayer;
+};
+
+enum class LifecycleState : std::uint8_t { Stopped, Starting, Running, Stopping, StoppingDeferred };
+
+class Playback final {
+public:
+    // The host owns the context and must pump stop() to completion before unloading.
+    explicit Playback(game::Context& context = game::activeContext());
+    ~Playback();
+    Playback(Playback const&)            = delete;
+    Playback& operator=(Playback const&) = delete;
+
+    [[nodiscard]] game::Status start();
+    // Game owner only: bind after start succeeds and release all borrows before stop().
+    [[nodiscard]] std::optional<LiveEditorBinding> editorBinding() noexcept;
+    [[nodiscard]] bool requestStop() noexcept;
+    [[nodiscard]] game::Status stop();
+    void releaseForAbruptExit() noexcept;
+    [[nodiscard]] LifecycleState state() const noexcept;
+    [[nodiscard]] bool isRunning() const noexcept;
+    [[nodiscard]] bool isStopping() const noexcept;
+    [[nodiscard]] bool isSettled() const;
+    [[nodiscard]] std::uint64_t generation() const noexcept;
+    [[nodiscard]] bool renderReleaseRequested() const noexcept;
+    void renderReleased(game::Status);
+    void draw(game::SurfaceMetrics const&, float dtSeconds);
+
+private:
+    void onTick(game::TickSample const&);
+    void onClientUpdate(game::ClientUpdateSample const&);
+    void onPacket(game::PacketView const&);
+    void onSessionChanged(game::SessionState const&);
+    void onCapabilitiesChanged(game::CapabilitySnapshot const&);
+    game::Status updateCaptureMode(game::PacketCaptureMode);
+    game::Status advanceShutdown();
+    void destroyOwners() noexcept;
+
+    game::Context& mContext;
+    mutable std::mutex mMutex;
+    LifecycleState mState{LifecycleState::Stopped};
+    std::uint64_t mGeneration{};
+    std::shared_ptr<std::atomic<bool>> mAccepting;
+    std::size_t mDraws{};
+    std::uint8_t mStopStep{};
+    bool mDriving{}, mAbruptExit{}, mRenderRequested{};
+    std::optional<game::Status> mRenderRelease;
+    game::PacketCaptureMode mMode{game::PacketCaptureMode::Off};
+    bool mCaptureAvailable{};
+    std::unique_ptr<core::recording::Recorder> mRecorder;
+    std::unique_ptr<core::replay::Replayer> mReplayer;
+    std::unique_ptr<exporting::ExportSession> mExport;
+    std::unique_ptr<editor::EditorRuntimeHost> mEditor;
+};
+} // namespace playback

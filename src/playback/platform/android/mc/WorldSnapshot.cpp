@@ -3,18 +3,16 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/format/PersistentChunkCodec.h"
 #include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/PacketModels.h"
 #include "playback/platform/android/runtime/AndroidNativePacketCodec.h"
-#include "playback/platform/android/runtime/AndroidNativePacketRemap.h"
 
 #include <algorithm>
 #include <array>
-#include <set>
 
 namespace playback::platform::android {
 using namespace detail;
 namespace {
 namespace ids = core::protocol::PacketIds;
-using Coord   = std::pair<int32_t, int32_t>;
 
 AndroidGameRuntime::RawSharedPtr
 snapshotChunk(void* ci, AndroidGameAnchors const& a, int32_t dim, int32_t x, int32_t z) {
@@ -67,43 +65,7 @@ bool AndroidGameRuntime::hasWorldSnapshotBinding() const noexcept {
         && isPacketCodecReady() && hasRegistryBinding();
 }
 
-std::vector<Coord>
-AndroidGameRuntime::enumerateLoadedChunkColumns(int32_t dim, int32_t cx, int32_t cz, int32_t radius) const {
-    if (!isOnGameThread() || !hasChunkSourceBinding()) return {};
-    std::set<Coord> candidates;
-    {
-        std::lock_guard lock(mObservedChunksMutex);
-        auto            it = mObservedChunks.find(dim);
-        if (it != mObservedChunks.end()) candidates = it->second;
-    }
-    std::vector<Coord> result;
-    auto               probe = [&](int64_t x, int64_t z) {
-        if (!std::in_range<int32_t>(x) || !std::in_range<int32_t>(z)) return;
-        Coord key{static_cast<int32_t>(x), static_cast<int32_t>(z)};
-        candidates.erase(key);
-        if (hasResidentChunk(dim, key.first, key.second)) result.push_back(key);
-    };
-    probe(cx, cz);
-    radius = std::clamp(radius, 0, 12);
-    for (int64_t r = 1; r <= radius; ++r) {
-        for (int64_t i = -r; i < r; ++i) probe(cx + i, cz - r);
-        for (int64_t i = -r; i < r; ++i) probe(cx + r, cz + i);
-        for (int64_t i = -r; i < r; ++i) probe(cx - i, cz + r);
-        for (int64_t i = -r; i < r; ++i) probe(cx - r, cz - i);
-    }
-    for (auto key : candidates)
-        if (hasResidentChunk(dim, key.first, key.second)) result.push_back(key);
-    auto distance = [=](Coord key) {
-        double dx = double(key.first) - cx;
-        double dz = double(key.second) - cz;
-        return dx * dx + dz * dz;
-    };
-    std::stable_sort(result.begin(), result.end(), [&](Coord lhs, Coord rhs) { return distance(lhs) < distance(rhs); });
-    return result;
-}
-
-std::optional<game::SerializedPacketData>
-AndroidGameRuntime::serializeLiveLevelChunkPacket(int32_t dim, int32_t x, int32_t z) const {
+std::optional<game::Packet> AndroidGameRuntime::serializeLiveLevelChunkPacket(int32_t dim, int32_t x, int32_t z) const {
     if (!isOnGameThread() || !hasWorldSnapshotBinding() || !mcDeleteFn()) return {};
     auto const&       a = mDetourAnchors;
     ScopedMcSharedPtr chunk(snapshotChunk(mClientInstance.load(), a, dim, x, z));
@@ -133,7 +95,7 @@ AndroidGameRuntime::serializeLiveLevelChunkPacket(int32_t dim, int32_t x, int32_
         column.biomesAndBorders = std::move(bytes);
         auto encoded            = AndroidNativePacketCodec{}.encodePersistentChunkPackets(column);
         if (encoded.levelChunkPayload.empty()) return {};
-        return game::SerializedPacketData{ids::FullChunkData, std::move(encoded.levelChunkPayload)};
+        return game::Packet{ids::FullChunkData, std::move(encoded.levelChunkPayload)};
     }
     core::format::ByteBuffer packet;
     packet.writeVarInt(x);
@@ -144,11 +106,10 @@ AndroidGameRuntime::serializeLiveLevelChunkPacket(int32_t dim, int32_t x, int32_
     packet.writeByte(0xff);
     packet.writeBool(false);
     packet.writeString(bytes);
-    return game::SerializedPacketData{ids::FullChunkData, std::move(packet.mBuffer)};
+    return game::Packet{ids::FullChunkData, std::move(packet.mBuffer)};
 }
 
-std::vector<game::SerializedPacketData>
-AndroidGameRuntime::serializeLiveSubChunkPackets(int32_t dim, int32_t x, int32_t z) const {
+std::vector<game::Packet> AndroidGameRuntime::serializeLiveSubChunkPackets(int32_t dim, int32_t x, int32_t z) const {
     if (!isOnGameThread() || !hasWorldSnapshotBinding() || !mcDeleteFn()) return {};
     auto const& a = mDetourAnchors;
     if (!isCodePtrInImage(a.subChunkIsPlaceHolderVa, a) || !isCodePtrInImage(a.subChunkSerializeVa, a)
@@ -166,8 +127,8 @@ AndroidGameRuntime::serializeLiveSubChunkPackets(int32_t dim, int32_t x, int32_t
     if (!serializeEntities
         && (a.levelChunkBlockEntitiesOff < 0 || readField<void*>(level, a.levelChunkBlockEntitiesOff + 0x18)))
         return {};
-    uint8_t const                         networkSaveContext = 1; // Android SaveContext is a borrowed mode byte.
-    std::vector<ports::SubChunkEntryData> entries;
+    uint8_t const networkSaveContext = 1; // Android SaveContext is a borrowed mode byte.
+    std::vector<core::protocol::SubChunkEntryData> entries;
     for (int32_t y = first; y < end; ++y) {
         auto  absY = static_cast<int16_t>(y);
         auto* sub  = getLevelChunkSubChunk(level, absY);
@@ -186,7 +147,7 @@ AndroidGameRuntime::serializeLiveSubChunkPackets(int32_t dim, int32_t x, int32_t
         }
         auto& entry              = entries.emplace_back();
         entry.coord              = {dim, x, y, z};
-        entry.result             = ports::kSubChunkResultSuccess;
+        entry.result             = core::protocol::kSubChunkResultSuccess;
         entry.serializedSubChunk = out.take();
         if (entry.serializedSubChunk->empty()) return {};
         SubChunkHeightMapBuffer maps{};
@@ -204,49 +165,9 @@ AndroidGameRuntime::serializeLiveSubChunkPackets(int32_t dim, int32_t x, int32_t
     if (entries.empty()) return {};
     auto payload = AndroidNativePacketCodec{}.encodeSubChunkPacket(dim, x, first, z, entries);
     if (payload.empty()) return {};
-    std::vector<game::SerializedPacketData> packets;
+    std::vector<game::Packet> packets;
     packets.push_back({ids::SubChunkPacket, std::move(payload)});
     return packets;
-}
-
-std::optional<std::string>
-AndroidGameRuntime::serializeLiveLocalPlayerPacket(game::LocalPlayerRemapData const& remap) const {
-    if (!isOnGameThread() || !hasWorldSnapshotBinding()) return {};
-    auto const& a  = mDetourAnchors;
-    auto*       ci = mClientInstance.load();
-    if (!isSanePtr(ci) || !isCodePtrInImage(a.ciGetLocalPlayerVa, a)) return {};
-    auto* player = reinterpret_cast<CiGetLocalPlayerFn>(mc::stripTag(a.ciGetLocalPlayerVa))(ci);
-    if (!isSanePtr(player)) return {};
-    auto create = reinterpret_cast<ActorTryCreateAddActorPacketFn>(
-        resolveInstanceVtableFn(player, a.actorTryCreateAddActorPacketSlot, 0, a)
-    );
-    if (!create) return {};
-    RawUniquePtr raw = create(player);
-    if (!isSanePtr(raw.ptr)) return {};
-    auto destroy = reinterpret_cast<McDestructor>(resolveInstanceVtableFn(raw.ptr, 1, 0, a));
-    if (!destroy) return {};
-    McTagOwner packet(raw.ptr, destroy);
-    if (getPacketId(packet.get(), a) != ids::AddPlayer) return {};
-    ports::LocalPlayerRemapSpec spec;
-    spec.sourceUniqueId  = remap.sourceUniqueId;
-    spec.sourceRuntimeId = remap.sourceRuntimeId;
-    if (remap.sourceUuid) spec.sourceUuid = std::to_array(remap.sourceUuid->bytes);
-    spec.targetUniqueId  = remap.targetUniqueId;
-    spec.targetRuntimeId = remap.targetRuntimeId;
-    spec.targetUuid      = std::to_array(remap.targetUuid.bytes);
-    if (spec.hasAnySource()) {
-        auto status = remapNativePacketInPlaceStatus(
-            ids::AddPlayer,
-            static_cast<uint8_t*>(packet.get()),
-            a.packets,
-            spec,
-            reinterpret_cast<McFreeFn>(mcDeleteFn())
-        );
-        if (status != ports::LocalPlayerRemapStatus::Remapped) return {};
-    }
-    auto payload = writeNativePacket(packet.get());
-    if (payload.empty()) return {};
-    return payload;
 }
 
 } // namespace playback::platform::android

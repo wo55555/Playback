@@ -17,28 +17,35 @@
 #include "imgui_internal.h"
 #include <cfloat>
 
-#include "playback/app/PlaybackUiHost.h"
+#include "playback/audio/PreviewAudio.h"
+#include "playback/configuration/PreferencesStore.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/ui/AdaptiveLayoutSolver.h"
 #include "playback/core/ui/DisplayMetrics.h"
+#include "playback/core/ui/HostTypes.h"
 #include "playback/core/ui/InputModeTracker.h"
 #include "playback/core/ui/UiMetrics.h"
+#include "playback/editor/EditorRuntimeHost.h"
+#include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
+#include "playback/editor/ui/EditorRootView.h"
 #include "playback/editor/ui/EditorTheme.h"
-#include "playback/platform/io/StbImageCodec.h"
-#include "playback/ports/IPreferencesStore.h"
-#include "playback/ports/PlatformHost.h"
-#include "playback/profiles/ActiveProfile.h"
+#include "playback/game/System.h"
+#include "playback/media/ImageCodec.h"
+#include "playback/screen/RecordControlsHooks.h"
+#include "playback/screen/SelectReplayScreen.h"
 #include "playback/state/EditorAction.h"
 #include "playback/state/EditorState.h"
 #include "playback/state/ReplayBrowserState.h"
-#include "playback/state/browser/ReplayBrowserViewModel.h"
+#include "playback/state/ReplayBrowserViewModel.h"
 #include "playback/state/editor/EditorViewModel.h"
+#include "playback/ui/HostUi.h"
 #include "playback/ui/foundation/Context.h"
 #include "playback/ui/foundation/UiFontLoader.h"
 #include "playback/ui/gallery/ComponentGallery.h"
-#include "playback/ui/theme/Theme.h"
+#include "playback/ui/foundation/Theme.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
+#include "playback/visuals/ReplayHudVisibility.h"
 
 #include <algorithm>
 #include <array>
@@ -60,8 +67,8 @@
 
 namespace ui_preview {
 void configurePreviewHost(std::filesystem::path const& repoRoot, std::filesystem::path const& tempRoot);
-playback::ports::PlatformTraits androidPreviewTraits() noexcept;
-void                            setPreviewHostProfile(std::optional<playback::ports::PlatformTraits> androidTraits);
+playback::core::ui::PlatformTraits androidPreviewTraits() noexcept;
+void setPreviewHostProfile(std::optional<playback::core::ui::PlatformTraits> androidTraits);
 void setPreviewThumbnailTextures(void* defaultSrv, std::unordered_map<std::string, void*> perPathSrvs);
 void resetPreviewRuntimeState();
 } // namespace ui_preview
@@ -465,8 +472,8 @@ ComPtr<ID3D11ShaderResourceView> loadPngSrv(ID3D11Device* device, std::filesyste
     file.seekg(0, std::ios::beg);
     if (!file.read(reinterpret_cast<char*>(bytes.data()), size)) return nullptr;
 
-    playback::platform::io::DecodedRgbaImage img;
-    if (!playback::platform::io::decodePngToRgba(bytes, img) || img.width == 0 || img.height == 0) {
+    playback::media::DecodedRgbaImage img;
+    if (!playback::media::decodePngToRgba(bytes, img) || img.width == 0 || img.height == 0) {
         return nullptr;
     }
     return createTextureSrv(device, img.width, img.height, img.rgba.data());
@@ -673,7 +680,7 @@ struct D3D11Context {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(context->Map(stagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
 
-        bool const ok = playback::platform::io::encodeRgbaPngToFile(
+        bool const ok = playback::media::encodeRgbaPngToFile(
             outPath,
             static_cast<uint32_t>(width),
             static_cast<uint32_t>(height),
@@ -699,7 +706,7 @@ struct StyleTracker {
     playback::core::ui::GestureOutput  simulatedGesture{};
 
     // Degraded scenarios can override a copy of androidPreviewTraits() for their frames.
-    std::optional<playback::ports::PlatformTraits> androidTraitsOverride;
+    std::optional<playback::core::ui::PlatformTraits> androidTraitsOverride;
 
     void applyFrameMetrics(int width, int height, float dpiScale, bool isAndroidTouch, float deltaTime) {
         using namespace playback;
@@ -710,7 +717,7 @@ struct StyleTracker {
             ui_preview::setPreviewHostProfile(std::nullopt);
         }
         auto& tracker = core::ui::globalInputModeTracker();
-        tracker.reset(isAndroidTouch ? ports::InputMode::Touch : ports::InputMode::MouseKeyboard);
+        tracker.reset(ui::traits().defaultInputMode);
 
         float const w = static_cast<float>(width);
         float const h = static_cast<float>(height);
@@ -805,7 +812,7 @@ MockDataBundle buildMockData() {
     using playback::core::format::ReplayCompatibilityMode;
 
     MockDataBundle bundle;
-    int const      activeProtocol = ports::platformHost().currentProtocolVersion();
+    int const      activeProtocol = game::system::protocolVersion(game::activeContext());
     auto const     now            = std::filesystem::file_time_type::clock::now();
 
     auto snapshot      = std::make_shared<ReplayBrowserSnapshot>();
@@ -1093,26 +1100,32 @@ ImGuiWindow* findActiveWindowContaining(char const* needle) {
     return nullptr;
 }
 
-class PreviewPreferencesStore final : public playback::ports::IPreferencesStore {
-public:
-    [[nodiscard]] playback::ports::EditorLayoutPreferences loadEditorLayout() override { return mLayout; }
-    void saveEditorLayout(playback::ports::EditorLayoutPreferences const& prefs) override { mLayout = prefs; }
-    [[nodiscard]] playback::configuration::RecordingIndicatorPosition loadRecordingIndicator() override {
-        return mRecordingIndicator;
-    }
-    void saveRecordingIndicator(playback::configuration::RecordingIndicatorPosition position) override {
-        mRecordingIndicator = position;
-    }
-    [[nodiscard]] playback::ports::ReplayPreferences loadReplayPreferences() override { return mReplay; }
-    void saveReplayPreferences(playback::ports::ReplayPreferences const& prefs) override { mReplay = prefs; }
-
-private:
-    playback::ports::EditorLayoutPreferences            mLayout{};
-    playback::ports::ReplayPreferences                  mReplay{};
-    playback::configuration::RecordingIndicatorPosition mRecordingIndicator{
-        playback::configuration::RecordingIndicatorPosition::TopRight
+playback::state::editor::EditorViewModel::RuntimeCallbacks previewCallbacks() {
+    using namespace playback;
+    state::editor::EditorViewModel::RuntimeCallbacks callbacks{};
+    callbacks.onUiScaleTierChanged = editor::ui::setCurrentUiScaleTier;
+    callbacks.onLayoutPreferenceChanged = editor::ui::setCurrentLayoutPreference;
+    callbacks.onSimulatedInputModeChanged = [](std::optional<core::ui::InputMode> mode) {
+        core::ui::globalInputModeTracker().setSimulatedInputMode(mode);
     };
-};
+    callbacks.onHudElementShownChanged = visuals::setHudElementShown;
+    callbacks.queryHudElementShown = visuals::isHudElementShown;
+    callbacks.onPreviewAudioMutedChanged = audio::preview::setMuted;
+    callbacks.onPreviewAudioVolumeChanged = audio::preview::setVolume;
+    callbacks.onPreviewAudioSilentWhilePausedChanged = audio::preview::setSilentWhilePaused;
+    callbacks.queryPreviewAudio = [] {
+        return state::editor::PreviewAudioUiState{
+            .muted = audio::preview::isMuted(),
+            .volume = audio::preview::volume(),
+            .silentWhilePaused = audio::preview::isSilentWhilePaused(),
+        };
+    };
+    callbacks.queryPreviewAudioMuted = audio::preview::isMuted;
+    callbacks.queryPreviewAudioVolume = audio::preview::volume;
+    callbacks.queryPreviewAudioSilentWhilePaused = audio::preview::isSilentWhilePaused;
+    callbacks.onRecordingIndicatorChanged = screen::setRecordingIndicatorPosition;
+    return callbacks;
+}
 
 struct PreviewApp {
     D3D11Context                                     d3d;
@@ -1122,9 +1135,10 @@ struct PreviewApp {
     std::vector<ComPtr<ID3D11ShaderResourceView>>    ownedTextures;
     ID3D11ShaderResourceView*                        viewportSrv{nullptr};
     playback::state::browser::ReplayBrowserViewModel browserViewModel;
-    PreviewPreferencesStore                          editorPreferences;
-    playback::state::editor::EditorViewModel         editorViewModel;
-    playback::app::PlaybackUiHost                    uiHost;
+    playback::configuration::PreferencesStore editorPreferences{playback::game::activeContext()};
+    playback::state::editor::EditorViewModel editorViewModel{&editorPreferences, &playback::game::activeContext()};
+    playback::screen::select_replay::SelectReplayScreen browserScreen;
+    playback::editor::ui::EditorRootView editorRoot;
 
     bool initTextures(std::filesystem::path const& backdropPath) {
         std::unordered_map<std::string, void*> perPathSrvs;
@@ -1156,14 +1170,13 @@ struct PreviewApp {
         }
 
         ui_preview::setPreviewThumbnailTextures(viewportSrv, std::move(perPathSrvs));
-        uiHost.setGameTexture(reinterpret_cast<ImTextureID>(viewportSrv));
+        editorRoot.setGameTexture(reinterpret_cast<ImTextureID>(viewportSrv));
         return true;
     }
 
     void setupMockCallbacks() {
         browserViewModel.setDomainSubmitter([](playback::state::EditorAction action) { (void)action; });
-        editorViewModel.setPreferencesStore(&editorPreferences);
-        editorViewModel.setRuntimeCallbacks(playback::app::PlaybackUiHost::makeDefaultRuntimeCallbacks());
+        editorViewModel.setRuntimeCallbacks(previewCallbacks());
         editorViewModel.setDomainSubmitter([this](playback::state::EditorAction action) {
             using playback::state::EditorActionType;
             switch (action.type) {
@@ -1178,7 +1191,11 @@ struct PreviewApp {
             }
         });
         editorViewModel.initialize();
-        uiHost.bind({&browserViewModel, nullptr, &editorViewModel});
+        editorRoot.initializeInput();
+        editorRoot.setCameraProviders({
+            playback::editor::graphics::currentRenderCameraProjection,
+            playback::editor::graphics::currentRendererCameraState,
+        });
     }
 
     void drawPreviewScreen(PreviewScreen screen, float dt) {
@@ -1190,15 +1207,16 @@ struct PreviewApp {
         }
         auto& capabilities = mock.editorState.capabilities;
         capabilities.ffmpegVideoExport =
-            capabilities.videoExport && playback::ports::platformHost().traits().supportsVideoEncoding;
+            capabilities.videoExport && playback::ui::traits().supportsVideoEncoding;
         mock.editorState.browser.visible = (screen == PreviewScreen::ReplayBrowser);
-        uiHost.drawFrame(
-            mock.editorState,
-            dt,
-            /*allowBrowser=*/screen == PreviewScreen::ReplayBrowser,
-            /*allowEditor=*/screen == PreviewScreen::ReplayEditor,
-            /*drawRecordingDialogs=*/false
-        );
+        // Follow EditorRuntimeHost::draw with the preview's synthetic domain state.
+        if (mock.editorState.browser.visible) {
+            browserViewModel.syncDomainState(mock.editorState.browser);
+            browserScreen.draw(browserViewModel);
+        } else if (screen == PreviewScreen::ReplayEditor) {
+            editorViewModel.syncDomainState(mock.editorState, dt);
+            editorRoot.draw(editorViewModel);
+        }
     }
 
     void runFrame(
@@ -1323,7 +1341,7 @@ struct PreviewApp {
             );
             styleTracker.simulatedGesture = {};
             playback::editor::ui::setCurrentGestureOutput(playback::core::ui::GestureOutput{});
-            uiHost.setSoftKeyboardHeightPx(0.0f);
+            editorRoot.setSoftKeyboardHeightPx(0.0f);
         };
 
         auto setMockCam1ClipOutTick = [&](int outTick) {
@@ -1683,7 +1701,7 @@ struct PreviewApp {
 
             // 18: Android Editor Tick IME 1280x720 @2x Touch
             resetEditorOverlays();
-            uiHost.setSoftKeyboardHeightPx(288.0f);
+            editorRoot.setSoftKeyboardHeightPx(288.0f);
             editorViewModel.dispatch(
                 editor_actions::OpenTickInput{playback::state::editor::TickInputTarget::Playhead, 80, 0, 1880}
             );
@@ -1700,7 +1718,7 @@ struct PreviewApp {
                 return false;
             }
             editorViewModel.dispatch(editor_actions::CancelTickInput{});
-            uiHost.setSoftKeyboardHeightPx(0.0f);
+            editorRoot.setSoftKeyboardHeightPx(0.0f);
 
             // 19: Android Editor Export Modal with UX-9 Gap Preflight 1280x720 @2x Touch
             resetEditorOverlays();
@@ -2287,8 +2305,7 @@ int main(int argc, char** argv) {
 
     app.editorViewModel.resetSession();
     app.editorViewModel.setDomainSubmitter({});
-    app.uiHost.bind({});
-    app.uiHost.reset();
+    app.editorRoot.resetVisualState();
     ImGui::DestroyContext();
     std::filesystem::remove_all(tempRoot, ec);
     return exitCode;

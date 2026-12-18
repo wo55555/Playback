@@ -10,7 +10,7 @@
 #include "playback/editor/ui/iconfont.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/ui/HostUi.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/TimelineNavigation.h"
 
@@ -464,9 +464,10 @@ void ViewportPanel::drawEntityPickMenu(EditorFrameContext const& ctx) {
     } else {
         if (mPendingBlockPickToken != 0) {
             auto const result = ctx.vm.pollBlockPick(mPendingBlockPickToken);
-            if (result.state != ports::BlockPickState::Pending) {
+            using PickState = decltype(result.state);
+            if (result.state != PickState::Pending) {
                 mPendingBlockPickToken = 0;
-                if (result.state == ports::BlockPickState::Hit) {
+                if (result.state == PickState::Hit) {
                     mPickedCoords =
                         entity_menu::formatBlockCoords(result.blockPos[0], result.blockPos[1], result.blockPos[2]);
                     mPickedCoordsIsBlock = true;
@@ -496,7 +497,7 @@ drawGuidesInFrame(ImDrawList* drawList, core::ui::guides::GuideSet const& guides
 void ViewportPanel::draw(EditorFrameContext const& ctx, bool maximized) {
     bool const compact = ctx.uiMetrics.isCompact();
 
-    bool const   overlayPassthrough = !mGameTexture && ports::platformHost().traits().usesOverlayViewport;
+    bool const   overlayPassthrough = !mGameTexture && playback::ui::traits().usesOverlayViewport;
     ImVec2 const sceneSize          = ImGui::GetContentRegionAvail();
     ImDrawList*  drawList           = ImGui::GetWindowDrawList();
     ImVec2 const sceneMin           = ImGui::GetCursorScreenPos();
@@ -648,7 +649,7 @@ void ViewportPanel::drawToolbar(EditorFrameContext const& ctx) {
     float const height =
         compact ? (std::max(control, 34.0f * scale) + std::round(6.0f * scale)) : (control + std::round(8.0f * scale));
     float const  controlY           = std::round((height - control) * 0.5f);
-    bool const   overlayPassthrough = !mGameTexture && ports::platformHost().traits().usesOverlayViewport;
+    bool const   overlayPassthrough = !mGameTexture && playback::ui::traits().usesOverlayViewport;
     ImVec2 const origin             = ImGui::GetCursorScreenPos();
     float const  width              = ImGui::GetContentRegionAvail().x;
     ImDrawList*  drawList           = ImGui::GetWindowDrawList();

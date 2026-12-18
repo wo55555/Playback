@@ -2,7 +2,7 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/platform/windows/game/Services.h"
-#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
+#include "playback/platform/windows/mc/Context.h"
 
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"
@@ -14,7 +14,9 @@
 #include "mc/deps/minecraft_camera/CameraRegistry.h"
 #include "mc/deps/minecraft_camera/components/CameraComponent.h"
 #include "mc/deps/renderer/Camera.h"
+#include "mc/legacy/ActorRuntimeID.h"
 #include "mc/world/actor/Actor.h"
+#include "mc/world/level/Level.h"
 
 #include <cmath>
 
@@ -31,10 +33,18 @@ std::optional<core::camera::CameraBasis> basisFromCamera(::mce::Camera const& ca
 
 Actor* resolveCameraActor(ClientInstance& client) {
     if (auto* actor = client.getCameraActor()) return actor;
-    if (auto* bridge = replay::tryActiveReplayHookBridge()) {
-        if (auto* actor = bridge->getReplayPlayer()) return actor;
+    auto* local = client.getLocalPlayer();
+    auto const presentation = game::activeContext().presentation.load();
+    if (local && presentation && presentation->observer.followActive) {
+        auto const& observer = presentation->observer;
+        auto& level = local->getLevel();
+        if (observer.followedRuntimeId) {
+            if (auto* actor = level.getRuntimeEntity(ActorRuntimeID{observer.followedRuntimeId}, false)) return actor;
+        } else if (observer.subjectActorId) {
+            if (auto* actor = level.fetchEntity(ActorUniqueID{*observer.subjectActorId}, false)) return actor;
+        }
     }
-    return client.getLocalPlayer();
+    return local;
 }
 
 MinecraftCamera::CameraComponent* resolveGameCamera(ClientInstance& client) {
@@ -50,8 +60,6 @@ MinecraftCamera::CameraComponent* resolveGameCamera(ClientInstance& client) {
 std::optional<keyframe::CameraRenderState> captureClientCamera() noexcept {
     auto client = playback::game::clientInstance();
     if (!client) return std::nullopt;
-
-    auto* actor = resolveCameraActor(*client);
 
     auto const* camera = static_cast<mce::Camera const*>(nullptr);
     if (auto* renderer = client->getLevelRenderer()) {
@@ -88,6 +96,7 @@ std::optional<keyframe::CameraRenderState> captureClientCamera() noexcept {
         pitch             = angles.pitch;
         roll              = angles.roll;
     } else {
+        auto* actor = resolveCameraActor(*client);
         if (!actor) return std::nullopt;
         auto const rotation = actor->getRotation();
         if (!std::isfinite(rotation.x) || !std::isfinite(rotation.y)) return std::nullopt;

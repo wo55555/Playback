@@ -7,7 +7,10 @@
 #include "playback/platform/windows/render/D3D12Hooks.h"
 #include "playback/platform/windows/render/WindowsReplayMouseHook.h"
 
-#include "playback/app/PlaybackUiHost.h"
+#include "playback/Playback.h"
+#include "playback/editor/EditorRuntimeHost.h"
+#include "playback/editor/ui/EditorRootView.h"
+#include "playback/platform/windows/mc/Context.h"
 #include "playback/core/ui/OverlayFramePolicy.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
@@ -15,11 +18,11 @@
 #include "playback/editor/input/EditorInput.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 #include "playback/state/EditorContext.h"
-#include "playback/state/browser/ReplayBrowserViewModel.h"
+#include "playback/state/ReplayBrowserViewModel.h"
 #include "playback/state/editor/EditorViewModel.h"
-#include "playback/state/recording/RecordingViewModel.h"
+#include "playback/state/RecordingViewModel.h"
 #include "playback/ui/foundation/Context.h"
 #include "playback/ui/foundation/UiFontLoader.h"
 #include "playback/visuals/CaptureArbitrator.h"
@@ -76,11 +79,17 @@ private:
     ImGuiContext* mPrevious;
 };
 
+void syncReplayUiInput() {
+    setReplayUIActive(true);
+    input::setUiVisible(true);
+    input::syncFrame();
+}
+
 class MouseInputAttempt {
 public:
     ~MouseInputAttempt() {
         if (!mCommitted) {
-            setReplayMouseInputActive(false);
+            setReplayUIActive(false);
             setReplayThirdPersonOrbitMode(false);
         }
     }
@@ -263,7 +272,7 @@ struct ThumbnailCancellation {
             );
             completion(std::move(receipt));
         } catch (...) {
-            ports::logWarn("Thumbnail cancellation callback failed");
+            playback::log::warn(game::activeContext(), "Thumbnail cancellation callback failed");
         }
     }
 };
@@ -345,7 +354,9 @@ struct ImGuiRenderer::Impl {
         captureArbitrator.setExportActive(exportCaptureCapacity != 0 || exportCaptureReopenCapacity != 0);
     }
     EditorContext*                editorContext{};
-    playback::app::PlaybackUiHost uiHost;
+    state::recording::RecordingViewModel* recordingVm{};
+    state::editor::EditorViewModel* editorVm{};
+    ui::EditorRootView* editorRoot{};
     // Set by renderInternal (render thread) so the D3D11/D3D12 draw paths below see it.
     bool                                 recordDialogActive{};
     IDXGISwapChain*                      swapChain{};
@@ -525,28 +536,25 @@ struct ImGuiRenderer::Impl {
     void drawOverlayUiFrame(EditorState const& state, float dtSeconds, bool allowEditor, ImTextureID gameTexture) {
         playback::ui::FrameScope uiFrame(ui::currentDisplayMetrics(), ui::currentUiMetrics());
         beginThumbnailFrame();
-        if (!state.browser.visible && allowEditor) {
-            uiHost.setGameTexture(gameTexture);
-        }
-        auto const active = uiHost.drawFrame(
-            state,
-            dtSeconds,
-            /*allowBrowser=*/true,
-            allowEditor,
-            /*drawRecordingDialogs=*/true
+        bool const editorOpen = !state.browser.visible && allowEditor && editorRoot && editorVm;
+        if (editorOpen) editorRoot->setGameTexture(gameTexture);
+        auto const& io = ImGui::GetIO();
+        platform::windows::mc::activePlayback().draw(
+            {static_cast<uint32_t>(io.DisplaySize.x), static_cast<uint32_t>(io.DisplaySize.y), io.DisplayFramebufferScale.x},
+            dtSeconds
         );
-        if (active == playback::app::ActiveUiSurface::Editor) {
+        if (editorOpen) {
             bool const exportActive = exporting::isExportActive(state.exportStatus.state);
             if (exportActive) {
                 setReplayGameViewport(0.0f, 0.0f, 0.0f, 0.0f);
                 setReplayGameViewportExclusion(0.0f, 0.0f, 0.0f, 0.0f);
             } else {
-                auto const viewport = uiHost.viewportVideoRect();
+                auto const viewport = editorRoot->viewportVideoRect(editorVm->uiState());
                 setReplayGameViewport(viewport.min.x, viewport.min.y, viewport.max.x, viewport.max.y);
-                auto const overlay = uiHost.viewportOverlayRect();
+                auto const overlay = editorRoot->viewportOverlayRect();
                 setReplayGameViewportExclusion(overlay.min.x, overlay.min.y, overlay.max.x, overlay.max.y);
             }
-            setReplayThirdPersonOrbitMode(exportActive ? false : uiHost.thirdPersonOrbitModeActive());
+            setReplayThirdPersonOrbitMode(!exportActive && editorVm->uiState().thirdPersonOrbitModeActive);
         } else {
             setReplayThirdPersonOrbitMode(false);
         }
@@ -789,7 +797,7 @@ struct ImGuiRenderer::Impl {
 
     void failExportSurface(char const* step, HRESULT hr) {
         if (!exportSurfaceErrorLogged) {
-            ports::logError("Export UI layer failed ({}: HRESULT=0x{:08X}); retrying", step, static_cast<uint32_t>(hr));
+            playback::log::error(game::activeContext(), "Export UI layer failed ({}: HRESULT=0x{:08X}); retrying", step, static_cast<uint32_t>(hr));
             exportSurfaceErrorLogged = true;
         }
         destroyExportSurface();
@@ -919,7 +927,7 @@ struct ImGuiRenderer::Impl {
         lastFrameTime = frameNow;
 
         ImGui_ImplDX11_NewFrame();
-        input::syncFrame();
+        syncReplayUiInput();
         bool const blockGameInput =
             state.browser.visible || recordDialogActive || exporting::isExportActive(state.exportStatus.state);
         beginReplayMouseFrame(io.DisplaySize.x, io.DisplaySize.y, blockGameInput);
@@ -1141,7 +1149,8 @@ struct ImGuiRenderer::Impl {
                 allocateSrv(impl.srvUsed, impl.srvHeap.Get(), impl.srvDescSize, *cpu, *gpu);
                 // A null descriptor crashes the driver inside UpdateTexture, so report exhaustion here.
                 if (cpu->ptr == 0) {
-                    ports::logError(
+                    playback::log::error(
+                        game::activeContext(),
                         "ImGui SRV descriptor heap is exhausted ({} descriptors); UI textures cannot be created",
                         SrvDescriptorCount
                     );
@@ -1169,7 +1178,8 @@ struct ImGuiRenderer::Impl {
         initialized   = true;
         initFailed    = false;
         missingQueue  = false;
-        ports::logDebug(
+        playback::log::debug(
+            game::activeContext(),
             "Replay ImGui timeline initialized ({}x{}, {} buffers)",
             bufDesc.Width,
             bufDesc.Height,
@@ -1191,14 +1201,14 @@ struct ImGuiRenderer::Impl {
         exportCaptureCapacity       = exportCaptureReopenCapacity;
         exportCaptureReopenCapacity = 0;
         syncCaptureArbitratorLocked();
-        ports::logDebug("Export frame capture reopened after the renderer rebuild");
+        playback::log::debug(game::activeContext(), "Export frame capture reopened after the renderer rebuild");
     }
 
     bool shutdown(
         visuals::FrameTapError frameTapError   = visuals::FrameTapError::BackendUnavailable,
         std::string            frameTapMessage = "D3D12 frame capture backend was released"
     ) {
-        setReplayMouseInputActive(false);
+        setReplayUIActive(false);
         setReplayThirdPersonOrbitMode(false);
         if (device && SUCCEEDED(device->GetDeviceRemovedReason())) {
             if (unfenced) {
@@ -1224,7 +1234,7 @@ struct ImGuiRenderer::Impl {
         }
         shutdownD3D11(frameTapError, frameTapMessage);
         if (hadRenderer && exporting::isOfflineRenderActivityActive()) {
-            ports::logDebug("Rebuilding overlay renderer during offline export ({})", frameTapMessage);
+            playback::log::debug(game::activeContext(), "Rebuilding overlay renderer during offline export ({})", frameTapMessage);
         }
         if (initialized) d3d12FrameTap.reset(frameTapError, std::move(frameTapMessage));
         if (imguiCtx) {
@@ -1391,7 +1401,7 @@ struct ImGuiRenderer::Impl {
         UINT64 fv = lastFenceValue + 1;
         if (FAILED(commandQueue->Signal(fence.Get(), fv))) {
             renderingDisabled = true;
-            ports::logError("Replay thumbnail upload disabled: fence signal failed");
+            playback::log::error(game::activeContext(), "Replay thumbnail upload disabled: fence signal failed");
             return nullptr;
         }
         lastFenceValue          = fv;
@@ -1404,12 +1414,7 @@ struct ImGuiRenderer::Impl {
 
 ImGuiRenderer gImGuiRenderer;
 
-ImGuiRenderer::ImGuiRenderer() : mImpl(std::make_unique<Impl>()) {
-    mImpl->uiHost.setCameraProviders({
-        [] { return playback::editor::graphics::currentRenderCameraProjection(); },
-        [] { return playback::editor::graphics::currentRendererCameraState(); },
-    });
-}
+ImGuiRenderer::ImGuiRenderer() : mImpl(std::make_unique<Impl>()) {}
 ImGuiRenderer::~ImGuiRenderer() {
     // At process detach the OS may have killed a worker while it owned a mutex. Only explicit
     // shutdown, outside the loader lock, can safely join workers and drain GPU resources.
@@ -1421,18 +1426,20 @@ void ImGuiRenderer::setContext(EditorContext* context) {
     if (context) mShutdownComplete.store(false, std::memory_order_release);
     mImpl->editorContext = context;
     if (!context) {
-        setReplayMouseInputActive(false);
+        setReplayUIActive(false);
         setReplayThirdPersonOrbitMode(false);
     }
 }
 
 void ImGuiRenderer::setViewModels(
-    state::browser::ReplayBrowserViewModel* browserVm,
+    state::browser::ReplayBrowserViewModel*,
     state::recording::RecordingViewModel*   recordingVm,
     state::editor::EditorViewModel*         editorVm
 ) {
     std::scoped_lock lock(mImpl->mutex);
-    mImpl->uiHost.bind({browserVm, recordingVm, editorVm});
+    mImpl->recordingVm = recordingVm;
+    mImpl->editorVm = editorVm;
+    mImpl->editorRoot = editorVm ? game::activeContext().editorRoot : nullptr;
 }
 
 void ImGuiRenderer::requestReplayThumbnailCapture() { requestReplayThumbnailCapture(0); }
@@ -1635,8 +1642,10 @@ bool ImGuiRenderer::captureSubmittedScene() {
         std::scoped_lock lock(mImpl->mutex);
         if (mImpl->initialized) swapChain = mImpl->swapChain;
     }
-    if (!swapChain || !mImpl->frameTap.hasArmedCapture()) return false;
-    return renderInternal(swapChain, false, true, false);
+    bool const captured = swapChain && mImpl->frameTap.hasArmedCapture()
+                       && renderInternal(swapChain, false, true, false);
+    game::native::sceneComplete(game::activeContext(), true);
+    return captured;
 }
 
 bool ImGuiRenderer::canCaptureSubmittedScene() const {
@@ -1663,7 +1672,6 @@ bool ImGuiRenderer::renderInternal(
 
     if (!isTimelineRenderingEnabled()) return false;
     if (!swapChain) return false;
-    if (allowUi && !p.editorContext) return false;
     // A pass without UI is not at a Present, so it may only use the backend the last Present left running; building
     // one is left to the next Present, which is handed a swap chain that is known to exist.
     if (!allowUi && (!p.initialized || swapChain != p.swapChain)) return false;
@@ -1672,13 +1680,13 @@ bool ImGuiRenderer::renderInternal(
 
     auto const                   state = p.editorContext ? p.editorContext->snapshot() : EditorState{};
     core::ui::OverlayFrameInputs frameInputs{};
-    frameInputs.allowUi             = allowUi;
+    frameInputs.allowUi             = allowUi && p.editorContext;
     frameInputs.transitioning       = false;
     frameInputs.browserVisible      = state.browser.visible;
     frameInputs.editorVisible       = state.editorVisible;
     frameInputs.exportActive        = exporting::isExportActive(state.exportStatus.state);
     frameInputs.forceExportOverlay  = forceExportOverlay;
-    frameInputs.recordDialogVisible = p.uiHost.isRecordingDialogVisible();
+    frameInputs.recordDialogVisible = p.recordingVm && p.recordingVm->isDialogVisible();
     auto const frameDecision        = core::ui::evaluateOverlayFramePolicy(frameInputs);
     bool const browserOpen          = frameDecision.browserOpen;
     bool const exportOverlay        = frameDecision.exportOverlay;
@@ -1687,7 +1695,10 @@ bool ImGuiRenderer::renderInternal(
     // A pass without UI only captures, between two Presents, so it leaves what the UI owns as the last Present set it.
     if (allowUi) {
         p.recordDialogActive = recordDialog;
-        input::setUiVisible(uiActive);
+        if (!uiActive) {
+            setReplayUIActive(false);
+            setReplayThirdPersonOrbitMode(false);
+        }
         if ((!forceExportOverlay || !exportOverlay) && !p.resetExportSurface()) return false;
     }
 
@@ -1706,8 +1717,6 @@ bool ImGuiRenderer::renderInternal(
     bool const captureActive = allowFrameCapture && sceneReady && p.frameTap.hasArmedCapture();
     if (!uiActive && !captureActive && !forceExportOverlay) {
         if (allowUi) {
-            setReplayMouseInputActive(false);
-            setReplayThirdPersonOrbitMode(false);
             // A submitted one-shot capture needs no render pass, but the backend must outlive its collection.
             auto const tap = p.frameTap.status({});
             bool const tapBusy =
@@ -1721,13 +1730,6 @@ bool ImGuiRenderer::renderInternal(
     }
     auto now = std::chrono::steady_clock::now();
     if (allowUi && p.initialized && swapChain == p.swapChain) p.lastPresent = now;
-    if (!uiActive) {
-        if (allowUi) {
-            setReplayMouseInputActive(false);
-            setReplayThirdPersonOrbitMode(false);
-        }
-        if (!captureActive && !forceExportOverlay) return false;
-    }
 
     if (p.nativeRendererResetting) return false;
 
@@ -1779,7 +1781,7 @@ bool ImGuiRenderer::renderInternal(
         if (!q) q = getSwapChainQueue(swapChain);
         if (!q) {
             if (!p.missingQueue) {
-                ports::logWarn("Replay ImGui timeline cannot render: no command queue available");
+                playback::log::warn(game::activeContext(), "Replay ImGui timeline cannot render: no command queue available");
                 p.missingQueue = true;
             }
             return false;
@@ -1788,7 +1790,7 @@ bool ImGuiRenderer::renderInternal(
         p.lastInitAttempt = now;
         if (!p.init(swapChain, q.Get())) {
             if (!p.initFailed) {
-                ports::logWarn("Unable to initialize replay ImGui timeline");
+                playback::log::warn(game::activeContext(), "Unable to initialize replay ImGui timeline");
                 p.initFailed = true;
             }
             return false;
@@ -1835,7 +1837,7 @@ bool ImGuiRenderer::renderInternal(
 
         ImGui_ImplDX12_NewFrame();
         // Forward MCBE key events to ImGui keyboard state
-        input::syncFrame();
+        syncReplayUiInput();
         bool const blockGameInput =
             state.browser.visible || p.recordDialogActive || exporting::isExportActive(state.exportStatus.state);
         beginReplayMouseFrame(io.DisplaySize.x, io.DisplaySize.y, blockGameInput);
@@ -1986,7 +1988,7 @@ bool ImGuiRenderer::renderInternal(
             );
         }
         p.renderingDisabled = true;
-        ports::logError("Replay ImGui timeline disabled: fence signal failed");
+        playback::log::error(game::activeContext(), "Replay ImGui timeline disabled: fence signal failed");
         return false;
     }
     p.lastFenceValue    = fv;
@@ -2010,7 +2012,8 @@ bool ImGuiRenderer::beforeRendererReset(bool shuttingDown) {
         if (auto* const trackedSwapChain = swapChain ? swapChain : d3d11SwapChain) {
             DXGI_SWAP_CHAIN_DESC description{};
             if (SUCCEEDED(trackedSwapChain->GetDesc(&description))) {
-                ports::logWarn(
+                playback::log::warn(
+                    game::activeContext(),
                     "Swap-chain reset during offline export (bufferCount={}, size={}x{}, format={}, flags=0x{:X}, "
                     "captureArmed={})",
                     description.BufferCount,
@@ -2021,7 +2024,8 @@ bool ImGuiRenderer::beforeRendererReset(bool shuttingDown) {
                     mImpl->frameTap.hasArmedCapture()
                 );
             } else {
-                ports::logWarn(
+                playback::log::warn(
+                    game::activeContext(),
                     "Swap-chain reset during offline export (descriptor unavailable, captureArmed={})",
                     mImpl->frameTap.hasArmedCapture()
                 );
@@ -2061,7 +2065,8 @@ void ImGuiRenderer::onDeviceLost(IDXGISwapChain* sc, long result) {
         } else if (ComPtr<ID3D11Device> device11; SUCCEEDED(deviceResult = sc->GetDevice(IID_PPV_ARGS(&device11)))) {
             deviceReason = device11->GetDeviceRemovedReason();
         }
-        ports::logError(
+        playback::log::error(
+            game::activeContext(),
             "Graphics device lost during frame capture (flip=0x{:08X}, device=0x{:08X}, query=0x{:08X})",
             static_cast<uint32_t>(result),
             static_cast<uint32_t>(deviceReason),
@@ -2075,7 +2080,6 @@ void ImGuiRenderer::onDeviceLost(IDXGISwapChain* sc, long result) {
 bool ImGuiRenderer::shutdown() {
     std::scoped_lock lk(mImpl->mutex);
     mShutdownComplete.store(false, std::memory_order_release);
-    mImpl->uiHost.reset();
     bool const drained = mImpl->shutdown();
     mImpl->d3d12FrameTap.shutdown();
     if (!drained) return false;
@@ -2091,3 +2095,31 @@ bool ImGuiRenderer::shutdown() {
 IOverlayRenderer& overlayRenderer() { return gImGuiRenderer; }
 
 } // namespace playback::editor::graphics
+
+namespace playback::platform::windows::mc {
+void bindEditor(game::Context& c, core::recording::Recorder& recorder, state::EditorContext& editorContext,
+                state::recording::RecordingViewModel& dialog, state::editor::EditorViewModel& vm,
+                playback::editor::ui::EditorRootView& root) {
+    namespace graphics = playback::editor::graphics;
+    c.recorder = &recorder;
+    c.editorContext = &editorContext;
+    c.recordingDialog = &dialog;
+    c.editorRoot = &root;
+    root.setCameraProviders({graphics::currentRenderCameraProjection, graphics::currentRendererCameraState});
+    if (c.renderer) {
+        c.renderer->setViewModels(nullptr, &dialog, &vm);
+        c.renderer->setContext(&editorContext);
+    }
+}
+
+void unbindEditor(game::Context& c) {
+    if (c.renderer) {
+        c.renderer->setContext(nullptr);
+        c.renderer->setViewModels(nullptr, nullptr, nullptr);
+    }
+    c.editorRoot = nullptr;
+    c.recordingDialog = nullptr;
+    c.editorContext = nullptr;
+    c.recorder = nullptr;
+}
+} // namespace playback::platform::windows::mc

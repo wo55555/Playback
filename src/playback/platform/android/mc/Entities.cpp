@@ -1,14 +1,13 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
 #include "playback/platform/android/mc/AddressNorm.h"
-#include "playback/platform/android/mc/EntityDeltaState.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
-#include "playback/platform/android/runtime/AndroidNativePacketRemap.h"
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
 
+#include "playback/core/protocol/BedrockWireCodec.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
 #include "playback/core/replay/ReplayTypes.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
@@ -82,8 +81,8 @@ void visitLiveActors(void* ci, AndroidGameAnchors const& a, void* deleteFn, int3
         auto const addr = mc::stripTag(reinterpret_cast<uintptr_t>(actor));
         auto const dim  = probeDimensionTypeComponent(readProcessMemory, addr);
         if (dim.stage != ProbeStage::ok || dim.value != static_cast<uint32_t>(dimension)) continue;
-        game::LiveActorSnapshot snap;
-        uint32_t                type{};
+        game::ActorState snap;
+        uint32_t         type{};
         if (!readComponent(addr, kActorUniqueIdComponentId, snap.uniqueId)
             || !readComponent(addr, kRuntimeIdComponentId, snap.runtimeId)
             || !readComponent(addr, kActorTypeComponentId, type) || !snap.uniqueId || snap.uniqueId == -1
@@ -121,74 +120,18 @@ bool AndroidGameRuntime::hasActorEnumerationBinding() const noexcept {
     return !mStopping.load() && mDetourAnchors.hasActorEnumerationAnchors() && mDetourAnchors.ciGetLevelVa != 0;
 }
 
-std::vector<game::LiveActorSnapshot> AndroidGameRuntime::enumerateLiveActorsOnGameThread(int32_t dimension) const {
-    std::vector<game::LiveActorSnapshot> out;
+std::vector<game::ActorState> AndroidGameRuntime::enumerateLiveActorsOnGameThread(int32_t dimension) const {
+    std::vector<game::ActorState> out;
     if (!isOnGameThread() || !hasActorEnumerationBinding()) return out;
-    visitLiveActors(
-        mClientInstance.load(),
-        mDetourAnchors,
-        mcDeleteFn(),
-        dimension,
-        [&](void*, game::LiveActorSnapshot snap) { out.push_back(std::move(snap)); }
-    );
+    visitLiveActors(mClientInstance.load(), mDetourAnchors, mcDeleteFn(), dimension, [&](void*, game::ActorState snap) {
+        out.push_back(std::move(snap));
+    });
     return out;
 }
 
-std::vector<game::SerializedPacketData>
-AndroidGameRuntime::captureLiveActorSpawnPackets(int32_t dimension, game::LocalPlayerRemapData const& remap) const {
-    std::vector<game::SerializedPacketData> out;
-    if (!isOnGameThread() || !hasActorEnumerationBinding() || !isPacketCodecReady()) return out;
-    auto const&                 a        = mDetourAnchors;
-    auto*                       deleteFn = mcDeleteFn();
-    ports::LocalPlayerRemapSpec spec;
-    spec.sourceUniqueId  = remap.sourceUniqueId;
-    spec.sourceRuntimeId = remap.sourceRuntimeId;
-    spec.targetUniqueId  = remap.targetUniqueId;
-    spec.targetRuntimeId = remap.targetRuntimeId;
-    if (remap.sourceUuid) spec.sourceUuid = std::to_array(remap.sourceUuid->bytes);
-    spec.targetUuid = std::to_array(remap.targetUuid.bytes);
-    visitLiveActors(
-        mClientInstance.load(),
-        a,
-        deleteFn,
-        dimension,
-        [&](void* actor, game::LiveActorSnapshot const& snap) {
-            auto const create = resolveInstanceVtableFn(actor, a.actorTryCreateAddActorPacketSlot, 0, a);
-            if (!create) return;
-            auto const owned = reinterpret_cast<ActorTryCreateAddActorPacketFn>(create)(actor);
-            auto*      pkt   = owned.ptr;
-            if (!isSanePtr(pkt)) return;
-            // Owned packets may carry a proxy vtable. Its deleting destructor still owns the allocation.
-            auto const destroy = [](void* packet) noexcept {
-                auto const* vt = readField<uintptr_t const*>(packet, 0);
-                reinterpret_cast<DeleteVoidFn>(mc::stripTag(vt[1]))(packet);
-            };
-            std::unique_ptr<void, decltype(destroy)> guard(pkt, destroy);
-            int const                                id = getPacketId(pkt, a);
-            if (id <= 0 || id > UINT16_MAX) return;
-            auto const packetId = static_cast<uint16_t>(id);
-            auto const status   = remapNativePacketInPlaceStatus(
-                packetId,
-                static_cast<uint8_t*>(pkt),
-                a.packets,
-                spec,
-                reinterpret_cast<McFreeFn>(deleteFn)
-            );
-            using Status = ports::LocalPlayerRemapStatus;
-            if (status == Status::Failed || status == Status::Unsupported) return;
-            if ((spec.sourceUniqueId == snap.uniqueId || spec.sourceRuntimeId == snap.runtimeId)
-                && status != Status::Remapped)
-                return;
-            auto payload = writeNativePacket(pkt);
-            if (!payload.empty()) out.push_back({packetId, std::move(payload), getPacketSerializationMode(pkt, a)});
-        }
-    );
-    return out;
-}
-
-bool AndroidGameRuntime::applyEntityMoveSampleOnGameThread(game::EntityMoveSampleData const& sample) {
+bool AndroidGameRuntime::applyEntityMoveSampleOnGameThread(core::format::EntityMoveSample const& sample) {
     auto const& a = mDetourAnchors;
-    if (!isOnGameThread() || mStopping.load() || !mc::isValidMoveSample(sample)
+    if (!isOnGameThread() || mStopping.load() || !core::protocol::isValidMoveSample(sample)
         || !isCodePtrInImage(a.levelFetchEntityVa, a))
         return false;
     auto* level = clientLevel(mClientInstance.load(), a);
@@ -252,95 +195,6 @@ bool AndroidGameRuntime::resetEntityInterpolationOnGameThread(uint64_t runtimeId
     t.rotation->prevPitch = t.rotation->pitch;
     t.rotation->prevYaw   = t.rotation->yaw;
     return true;
-}
-
-void AndroidGameRuntime::setWorldEntitiesProvider(WorldEntitiesProvider provider) {
-    std::lock_guard lock(mWorldEntitiesProviderMutex);
-    mWorldEntitiesProvider = std::move(provider);
-}
-
-bool AndroidGameRuntime::hasEntity(int64_t uniqueId) const {
-    if (!isOnGameThread() || mStopping.load()) return false;
-    auto const& a  = mDetourAnchors;
-    void* const ci = mClientInstance.load();
-    if (!isSanePtr(ci) || !isCodePtrInImage(a.ciGetLevelVa, a) || !isCodePtrInImage(a.levelFetchEntityVa, a))
-        return false;
-    void* const level = reinterpret_cast<CiPtrFn>(mc::stripTag(a.ciGetLevelVa))(ci);
-    using FetchEntity = void* (*)(void*, int64_t, bool);
-    return isSanePtr(level)
-        && reinterpret_cast<FetchEntity>(mc::stripTag(a.levelFetchEntityVa))(level, uniqueId, false);
-}
-
-std::vector<state::ViewportEntityView> AndroidGameRuntime::queryWorldEntities() const {
-    WorldEntitiesProvider provider;
-    {
-        std::lock_guard lock(mWorldEntitiesProviderMutex);
-        provider = mWorldEntitiesProvider;
-    }
-    if (provider) {
-        if (auto provided = provider(); provided.has_value()) {
-            std::vector<state::ViewportEntityView> out;
-            out.reserve(provided->size());
-            for (auto& snap : *provided) {
-                state::ViewportEntityView view{};
-                view.choice   = std::move(snap.choice);
-                view.label    = std::move(snap.label);
-                view.x        = snap.x;
-                view.y        = snap.y;
-                view.z        = snap.z;
-                view.height   = snap.height;
-                view.distance = snap.distance;
-                view.recorder = snap.recorder;
-                view.player   = snap.player;
-                view.mob      = snap.mob;
-                view.filter   = snap.filter;
-                out.push_back(std::move(view));
-            }
-            return out;
-        }
-    }
-
-    if (!isInWorld()) {
-        return {};
-    }
-    AndroidLivePose const pose = readLivePose();
-    if (!pose.valid) {
-        return {};
-    }
-
-    state::ViewportEntityView localPlayer;
-    localPlayer.choice   = "";
-    localPlayer.label    = "LocalPlayer";
-    localPlayer.x        = pose.x;
-    localPlayer.y        = pose.y;
-    localPlayer.z        = pose.z;
-    localPlayer.height   = 1.8f;
-    localPlayer.distance = 0.0f;
-    localPlayer.recorder = true;
-    localPlayer.player   = true;
-    localPlayer.mob      = false;
-    localPlayer.filter   = 0;
-    std::vector<state::ViewportEntityView> out;
-    out.push_back(std::move(localPlayer));
-    if (!isOnGameThread() || !hasActorEnumerationBinding()) return out;
-    auto const local = readLocalIdentity();
-    for (auto const& actor : enumerateLiveActorsOnGameThread(readLocalDimensionId())) {
-        if (local.uniqueId == actor.uniqueId || local.runtimeId == actor.runtimeId) continue;
-        state::ViewportEntityView view{};
-        view.choice    = core::replay::makeEntityChoice(actor.uniqueId);
-        view.label     = actor.displayName.empty() ? actor.typeId : actor.displayName;
-        view.x         = actor.position.x;
-        view.y         = actor.position.y;
-        view.z         = actor.position.z;
-        view.height    = 1.8f;
-        view.distance  = std::hypot(view.x - pose.x, view.y - pose.y, view.z - pose.z);
-        view.player    = actor.isPlayer;
-        view.mob       = !actor.isPlayer;
-        using Category = core::replay::EntityFilterCategory;
-        view.filter    = static_cast<uint8_t>(actor.isPlayer ? Category::Players : Category::Other);
-        out.push_back(std::move(view));
-    }
-    return out;
 }
 
 AndroidGameRuntime::RawOpaqueVector AndroidGameRuntime::onExtractRenderTextObjects(
@@ -454,11 +308,15 @@ bool AndroidGameRuntime::setEntityRenderHooksEnabled(bool enable) {
 
     if (render6Ok && render5Ok && render3Ok && !mStopping.load(std::memory_order_acquire)) {
         mEntityRenderHooked.store(true, std::memory_order_release);
-        ports::logInfo("AndroidGameRuntime: installed ActorRenderDispatcher entity visibility hooks");
+        playback::log::info(
+            game::activeContext(),
+            "AndroidGameRuntime: installed ActorRenderDispatcher entity visibility hooks"
+        );
         return true;
     }
 
-    ports::logWarn(
+    playback::log::warn(
+        game::activeContext(),
         "AndroidGameRuntime: entity render hooks incomplete (render6={}, render5={}, render3={}); rolling back",
         render6Ok,
         render5Ok,
@@ -467,7 +325,10 @@ bool AndroidGameRuntime::setEntityRenderHooksEnabled(bool enable) {
     rollback();
     return false;
 #else
-    ports::logWarn("AndroidGameRuntime: entity render hooks unavailable without preloader hook backend");
+    playback::log::warn(
+        game::activeContext(),
+        "AndroidGameRuntime: entity render hooks unavailable without preloader hook backend"
+    );
     return false;
 #endif
 }

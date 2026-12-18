@@ -1,9 +1,9 @@
 #include "playback/core/replay/ReplayEntityRoster.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
-#include "playback/ports/PacketCodec.h"
 
 #include <algorithm>
 #include <array>
@@ -16,8 +16,6 @@ namespace {
 
 constexpr uint8_t kFilterPlayers = 0;
 constexpr uint8_t kFilterOther   = 6;
-
-[[nodiscard]] std::string makeEntityChoice(int64_t uniqueId) { return "entity:" + std::to_string(uniqueId); }
 
 } // namespace
 
@@ -69,8 +67,8 @@ void ReplayEntityRoster::observePacket(
         break;
     case protocol::PacketIds::AddItemActor:
     case protocol::PacketIds::AddPainting: {
-        auto const ids = packetId == protocol::PacketIds::AddItemActor ? ports::packetCodec().parseAddItemActor(payload)
-                                                                       : ports::packetCodec().parseAddPainting(payload);
+        auto const ids = packetId == protocol::PacketIds::AddItemActor ? protocol::parseAddItemActor(payload)
+                                                                       : protocol::parseAddPainting(payload);
         if (ids) observeSimpleActorSpawn(ids->uniqueId, ids->runtimeId, packetId);
         break;
     }
@@ -83,7 +81,7 @@ void ReplayEntityRoster::observePacket(
 }
 
 void ReplayEntityRoster::handleStartGame(std::string_view payload, bool isLocalPlayer) {
-    auto const identity = ports::packetCodec().parseStartGameIdentity(payload);
+    auto const identity = protocol::parseStartGameIdentity(payload);
     if (!identity) {
         return;
     }
@@ -113,8 +111,8 @@ void ReplayEntityRoster::handleStartGame(std::string_view payload, bool isLocalP
 }
 
 void ReplayEntityRoster::handlePlayerList(std::string_view payload, PlayerChoices* choices) {
-    std::vector<ports::PlayerListEntrySummary> entries;
-    if (!ports::packetCodec().parsePlayerListEntries(payload, entries)) {
+    std::vector<protocol::PlayerListEntrySummary> entries;
+    if (!protocol::parsePlayerListEntries(payload, entries)) {
         return;
     }
     for (auto& summary : entries) {
@@ -196,7 +194,7 @@ void ReplayEntityRoster::handlePlayerList(std::string_view payload, PlayerChoice
 }
 
 void ReplayEntityRoster::handleAddPlayer(std::string_view payload, bool isLocalPlayer, PlayerChoices* choices) {
-    auto header = ports::packetCodec().parseAddPlayerHeader(payload);
+    auto header = protocol::parseAddPlayerHeader(payload);
     if (!header) {
         return;
     }
@@ -273,7 +271,7 @@ void ReplayEntityRoster::handleAddPlayer(std::string_view payload, bool isLocalP
 }
 
 void ReplayEntityRoster::handleAddActor(std::string_view payload) {
-    auto header = ports::packetCodec().parseAddActorHeader(payload);
+    auto header = protocol::parseAddActorHeader(payload);
     if (!header) {
         return;
     }
@@ -306,7 +304,7 @@ void ReplayEntityRoster::observeSimpleActorSpawn(int64_t uniqueId, uint64_t runt
 }
 
 void ReplayEntityRoster::handleRemoveActor(std::string_view payload, PlayerChoices* choices) {
-    auto const uid = ports::packetCodec().parseRemoveActorUniqueId(payload);
+    auto const uid = protocol::parseRemoveActorUniqueId(payload);
     if (!uid) {
         return;
     }
@@ -381,7 +379,7 @@ bool ReplayEntityRoster::isKnownPlayer(int64_t uniqueId) const noexcept {
     return false;
 }
 
-std::vector<ports::WorldEntitySnapshot> ReplayEntityRoster::toWorldEntities() const {
+std::vector<WorldEntitySnapshot> ReplayEntityRoster::toWorldEntities() const {
     std::vector<TrackedEntity const*> ordered;
     ordered.reserve(mEntities.size());
     for (auto const& [uid, entry] : mEntities) {
@@ -399,10 +397,10 @@ std::vector<ports::WorldEntitySnapshot> ReplayEntityRoster::toWorldEntities() co
         return a->uniqueId < b->uniqueId;
     });
 
-    std::vector<ports::WorldEntitySnapshot> out;
+    std::vector<WorldEntitySnapshot> out;
     out.reserve(ordered.size());
     for (TrackedEntity const* entry : ordered) {
-        ports::WorldEntitySnapshot snap;
+        WorldEntitySnapshot snap;
         if (entry->isRecordedLocalPlayer) {
             snap.choice = "";
             snap.label  = !entry->name.empty() ? entry->name : "Recorder";

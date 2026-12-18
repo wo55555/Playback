@@ -1,7 +1,7 @@
 #include "playback/core/format/PlaybackMeta.h"
 
 #include "playback/core/format/PlaybackArchiveLimits.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 #include "nlohmann/json.hpp"
 
@@ -110,9 +110,9 @@ PlaybackMeta PlaybackMeta::fromJson(std::string_view json) {
     return metaFromJson(j);
 }
 
-std::string PlaybackMeta::currentGameVersion() { return ports::platformHost().currentGameVersion(); }
+std::string PlaybackMeta::currentGameVersion() { return game::system::gameVersion(game::activeContext()); }
 
-int PlaybackMeta::currentProtocolVersion() { return ports::platformHost().currentProtocolVersion(); }
+int PlaybackMeta::currentProtocolVersion() { return game::system::protocolVersion(game::activeContext()); }
 
 ReplayVersionInfo PlaybackMeta::versionInfo() const {
     return ReplayVersionInfo{

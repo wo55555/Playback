@@ -1,6 +1,6 @@
 #include "FileBrowserModel.h"
 
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 
 #include <algorithm>
 #include <system_error>
@@ -25,7 +25,7 @@ bool entryLess(FileBrowserEntry const& a, FileBrowserEntry const& b) {
 
 void FileBrowserModel::reset() { *this = FileBrowserModel{}; }
 
-void FileBrowserModel::open(ports::FilePickRequest request, std::vector<FileBrowserRoot> roots) {
+void FileBrowserModel::open(FilePickRequest request, std::vector<FileBrowserRoot> roots) {
     reset();
     mOpen    = true;
     mRequest = std::move(request);
@@ -57,7 +57,7 @@ void FileBrowserModel::open(ports::FilePickRequest request, std::vector<FileBrow
     }
 }
 
-bool FileBrowserModel::matchesFilter(fs::path const& filePath, ports::FileFilter const& filter) {
+bool FileBrowserModel::matchesFilter(fs::path const& filePath, FileFilter const& filter) {
     auto const       extension = util::pathToUtf8(filePath.extension());
     std::string_view ext(extension);
     if (ext.starts_with('.')) ext.remove_prefix(1);
@@ -157,7 +157,7 @@ std::optional<fs::path> FileBrowserModel::activateEntry(std::size_t index) {
     selectEntry(index);
     if (!mSelected) return std::nullopt;
     if (mEntries[index].isDirectory) openDirectory(mEntries[index].path);
-    else if (mode() == ports::FilePickMode::OpenFile) return confirm();
+    else if (mode() == FilePickMode::OpenFile) return confirm();
     return std::nullopt;
 }
 
@@ -189,13 +189,13 @@ bool FileBrowserModel::createSubdirectory(std::string_view folderName, std::stri
 bool FileBrowserModel::canConfirm() const noexcept {
     if (!mOpen) return false;
     std::error_code ec;
-    if (mode() == ports::FilePickMode::OpenFolder) return fs::is_directory(mDirectory, ec);
+    if (mode() == FilePickMode::OpenFolder) return fs::is_directory(mDirectory, ec);
     return mSelected && !mEntries[*mSelected].isDirectory && fs::is_regular_file(mEntries[*mSelected].path, ec);
 }
 
 std::optional<fs::path> FileBrowserModel::confirm() const {
     if (!canConfirm()) return std::nullopt;
-    return mode() == ports::FilePickMode::OpenFolder ? mDirectory : mEntries[*mSelected].path;
+    return mode() == FilePickMode::OpenFolder ? mDirectory : mEntries[*mSelected].path;
 }
 
 } // namespace playback::core::ui

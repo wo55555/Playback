@@ -2,7 +2,7 @@
 
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/visuals/ReplayFirstPersonHandHooks.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 
 #include "ll/api/memory/Hook.h"
@@ -93,7 +93,7 @@ bool removeSubjectHideHooks() {
     }
     if (gBasic) gBasic = !SubjectHideRenderBasicHook::unhook();
     if (gBasic || gPosRot || gCamera) {
-        ports::logError("Unable to remove all replay subject hide hooks");
+        log::error(game::activeContext(), "Unable to remove all replay subject hide hooks");
         return false;
     }
     return true;
@@ -122,10 +122,11 @@ bool hookReplaySubjectHide(bool enable, SubjectHideReason owner) {
             gBasic && (!kHasRenderPosRot<ActorRenderDispatcher> || gPosRot) && SubjectHideRenderCameraHook::hook() == 0;
         if (!gCamera) {
             removeSubjectHideHooks();
-            ports::logWarn("Unable to install all replay subject hide hooks");
+            log::warn(game::activeContext(), "Unable to install all replay subject hide hooks");
             return false;
         }
-        ports::logDebug(
+        log::debug(
+            game::activeContext(),
             "Replay subject hide hooks installed in {} ms",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count()
         );

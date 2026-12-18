@@ -2,7 +2,7 @@
 
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
-#include "playback/packet/PacketLifecycle.h"
+#include "playback/core/protocol/PacketLifecycle.h"
 
 #include <utility>
 #include <vector>
@@ -75,7 +75,7 @@ void PassiveWorldCache::observePacket(
     }
 
     if (isChangeDimension) {
-        if (auto const dimId = ports::packetCodec().extractPacketDimension(packetId, payload);
+        if (auto const dimId = protocol::extractPacketDimension(packetId, payload);
             dimId.has_value() && *dimId >= 0) {
             mTrackedDimensionId = *dimId;
         }
@@ -91,7 +91,7 @@ void PassiveWorldCache::observePacket(
         if (semantics.startsConfigurationEpoch) clear();
         if (mSyntheticConfigPacketIds.erase(packetId)) mConfigStore.erase(packetId);
         bool const isStartGame = (packetId == core::protocol::PacketIds::StartGame);
-        auto       parsedStart = isStartGame ? ports::packetCodec().parseStartGameIdentity(payload) : std::nullopt;
+        auto       parsedStart = isStartGame ? protocol::parseStartGameIdentity(payload) : std::nullopt;
         mConfigStore.observe(packetId, std::move(payload), semantics, kConfigPolicy);
         if (isStartGame) {
             mStartGameIdentity = std::move(parsedStart);
@@ -107,8 +107,8 @@ void PassiveWorldCache::observePacket(
     }
 
     if (isPlayerList) {
-        std::vector<ports::PlayerListEntrySummary> entries;
-        if (ports::packetCodec().parsePlayerListEntries(payload, entries)) {
+        std::vector<protocol::PlayerListEntrySummary> entries;
+        if (protocol::parsePlayerListEntries(payload, entries)) {
             for (auto const& entry : entries) {
                 std::erase_if(mObservedPlayersByUniqueId, [&](auto const& player) {
                     return player.second.uuid == entry.uuid && (entry.isRemove || player.first != entry.uniqueId);
@@ -166,7 +166,7 @@ void PassiveWorldCache::eraseChunk(uint64_t seqId) {
 }
 
 void PassiveWorldCache::observeTerrain(uint16_t packetId, std::string payload) {
-    auto filter      = filterTerrainPacket(packetId, payload, ports::packetCodec());
+    auto filter      = filterTerrainPacket(packetId, payload);
     auto dimensionId = filter.dimension;
     switch (filter.status) {
     case TerrainFilterStatus::DegradedBlobDependent:
@@ -178,7 +178,7 @@ void PassiveWorldCache::observeTerrain(uint16_t packetId, std::string payload) {
             return;
         }
         ++mTerrainStats.degradedUnparsedTerrainPackets;
-        dimensionId = ports::packetCodec().extractPacketDimension(packetId, payload);
+        dimensionId = protocol::extractPacketDimension(packetId, payload);
         break;
     case TerrainFilterStatus::Filtered:
         payload.swap(filter.filteredPayload);
@@ -230,9 +230,9 @@ void PassiveWorldCache::observeTerrain(uint16_t packetId, std::string payload) {
     while (mChunkBytes > kMaxChunkBytes) eraseChunk(mChunks.begin()->first);
 }
 
-ports::LocalPlayerRemapSpec
+protocol::LocalPlayerRemapSpec
 PassiveWorldCache::buildLocalPlayerRemapSpec(std::optional<std::array<uint8_t, 16>> targetUuid) const noexcept {
-    ports::LocalPlayerRemapSpec spec;
+    protocol::LocalPlayerRemapSpec spec;
     if (mStartGameIdentity) {
         spec.sourceUniqueId  = mStartGameIdentity->entityUniqueId;
         spec.sourceRuntimeId = mStartGameIdentity->runtimeId;
@@ -248,7 +248,7 @@ PassiveWorldCache::buildLocalPlayerRemapSpec(std::optional<std::array<uint8_t, 1
 }
 
 PassiveWorldSnapshot PassiveWorldCache::collectSnapshot(
-    std::optional<ports::LocalPlayerRemapSpec> remapSpecOverride,
+    std::optional<protocol::LocalPlayerRemapSpec> remapSpecOverride,
     std::optional<int32_t>                     targetDimensionId,
     std::optional<std::array<uint8_t, 16>>     targetUuid
 ) const {
@@ -280,9 +280,9 @@ PassiveWorldSnapshot PassiveWorldCache::collectSnapshot(
     if (targetUuid || spec.targetUuid == std::array<uint8_t, 16>{}) spec.targetUuid = defaults.targetUuid;
     auto const appendPackets = [&](auto const& packets) {
         for (auto const& pkt : packets) {
-            using Status = ports::LocalPlayerRemapStatus;
+            using Status = protocol::LocalPlayerRemapStatus;
             auto remap =
-                ports::packetCodec().remapLocalPlayerPacket(pkt.packetId, pkt.payload, spec, pkt.serializationMode);
+                protocol::remapLocalPlayerPacket(pkt.packetId, pkt.payload, spec, pkt.serializationMode);
             switch (remap.status) {
             case Status::Remapped:
                 snapshot.snapshotGamePackets.push_back({pkt.packetId, std::move(remap.payload)});

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "playback/core/format/PlaybackChunkCodec.h"
-#include "playback/packet/PacketLifecycle.h"
+#include "playback/core/protocol/PacketLifecycle.h"
 
 #include <cstddef>
 #include <cstdint>

@@ -6,19 +6,19 @@
 namespace playback::platform::android::mc {
 namespace {
 
-std::string_view refreshName(game::RefreshReason reason) {
+std::string_view refreshName(RefreshReason reason) {
     switch (reason) {
-    case game::RefreshReason::Startup:
+    case RefreshReason::Startup:
         return "Startup";
-    case game::RefreshReason::WorldEnter:
+    case RefreshReason::WorldEnter:
         return "WorldEnter";
-    case game::RefreshReason::WorldLeave:
+    case RefreshReason::WorldLeave:
         return "WorldLeave";
-    case game::RefreshReason::DimensionChange:
+    case RefreshReason::DimensionChange:
         return "DimensionChange";
-    case game::RefreshReason::ResourcePackMount:
+    case RefreshReason::ResourcePackMount:
         return "ResourcePackMount";
-    case game::RefreshReason::Manual:
+    case RefreshReason::Manual:
         return "Manual";
     }
     return "unknown";
@@ -57,7 +57,7 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
     report.majorLine                   = input.majorLine;
     report.buildIdHex                  = input.buildIdHex;
     report.reason                      = input.reason;
-    report.entries.reserve(30);
+    report.entries.reserve(40);
 
     const auto error = globalError(input);
     const auto add   = [&](game::CapabilityState& field,
@@ -121,8 +121,44 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
     add(snapshot.clientTick, "clientTick", p.hasClientTickAnchors, tick, p.clientTickBound);
     add(snapshot.worldLaunch, "launchReplayWorld", p.hasWorldLaunchAnchors, launch, p.worldLaunchBound, session);
     add(snapshot.dimensionChange, "changeDimension", p.hasDimensionChangeAnchors, dimension, p.dimensionChangeBound);
+    const auto level = p.hasLevel ? "" : "No active Level";
+    add(snapshot.readColumnState, "readColumnState", p.hasColumnStateAnchors, update, p.readColumnStateBound, level);
+    add(snapshot.serializeItemRegistry,
+        "serializeItemRegistry",
+        p.hasItemRegistryAnchors,
+        update,
+        p.serializeItemRegistryBound,
+        level);
+    add(snapshot.installDimensionDefinition,
+        "installDimensionDefinition",
+        p.hasDefinitionInsertAnchors,
+        update,
+        p.installDimensionDefinitionBound,
+        level);
+    add(snapshot.registerDimension,
+        "registerDimension",
+        p.hasRegistrationAnchors,
+        update,
+        p.registerDimensionBound,
+        level);
+    add(snapshot.readDimensionDefinitions,
+        "readDimensionDefinitions",
+        true,
+        update,
+        p.readDimensionDefinitionsBound,
+        level);
+    add(snapshot.columnRetention, "retainColumn", true, update, p.columnRetentionBound, level);
+    add(snapshot.inventoryAndHud, "readInventoryAndHud", true, update, p.inventoryAndHudBound, level);
+    add(snapshot.serverObserverFeet,
+        "setServerObserverFeet",
+        p.hasDimensionChangeAnchors,
+        dimension,
+        p.serverObserverFeetBound,
+        level);
+    add(snapshot.frameCapture, "requestFrameCapture", true, noHookRequired, p.frameCaptureBound, egl);
+    add(snapshot.offlineRender, "renderSample", p.hasExportClockAnchors, clock, p.offlineRenderBound, egl);
     add(snapshot.chunkInjection,
-        "injectSubChunk",
+        "applySubChunk",
         p.hasSubChunkDirectAnchors,
         update,
         p.chunkInjectionBound,
@@ -200,7 +236,7 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
                                      : p.packEmbeddingReady     ? ""
                                                                 : "Pack embedding not ready";
     add(snapshot.packEmbedding, "packEmbedding", p.hasPackEmbeddingAnchors, update, p.packEmbeddingBound, embedding);
-    // The detached export pipeline requires no additional game anchors or hooks.
+    // Archive writing uses the recorder worker, independently of EGL and video rendering.
     add(snapshot.asyncExport,
         "asyncExport",
         true,
@@ -243,6 +279,25 @@ AndroidStartupProbeReport evaluateAndroidCapabilities(const AndroidStartupProbeI
         {p.particleTickHooked, "particleTick"},
         p.particleAgingBound,
         p.particleAgingReady ? "" : "Particle aging not ready");
+    auto require = [&](game::CapabilityState& aggregate, std::initializer_list<game::CapabilityState const*> leaves) {
+        for (auto leaf : leaves) {
+            if (leaf->available) continue;
+            for (auto& item : report.entries)
+                if (item.primitive == aggregate.primitive) item.state = *leaf;
+            aggregate = *leaf;
+            break;
+        }
+    };
+    require(
+        snapshot.worldSnapshot,
+        {&snapshot.readColumnState,
+         &snapshot.serializeItemRegistry,
+         &snapshot.inventoryAndHud,
+         &snapshot.packetCodec}
+    );
+    require(snapshot.registerDimension, {&snapshot.installDimensionDefinition});
+    require(snapshot.chunkInjection, {&snapshot.readColumnState, &snapshot.columnRetention, &snapshot.packetReplay});
+    require(snapshot.offlineRender, {&snapshot.exportClock, &snapshot.frameCapture});
     return report;
 }
 

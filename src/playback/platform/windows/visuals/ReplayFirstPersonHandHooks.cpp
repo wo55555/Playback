@@ -9,7 +9,7 @@
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
 #include "playback/platform/windows/visuals/ReplayHandArm.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 #include "playback/profiles/TargetProfile.h"
 #include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 
@@ -1216,13 +1216,14 @@ bool updateReplayFirstPersonHands(bool enable, uint8_t ownerMask) {
         gHeights.reset();
         auto const begin    = std::chrono::steady_clock::now();
         bool const complete = hooks.install("Replay first-person hand hooks");
-        ports::logDebug(
+        log::debug(
+            game::activeContext(),
             "Replay first-person hand hook installation took {} ms",
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count()
         );
         if (!complete) return false;
         if (!hooks.allInstalled()) {
-            ports::logError("Replay first-person hand hooks incomplete; rollback={}", hooks.uninstall());
+            log::error(game::activeContext(), "Replay first-person hand hooks incomplete; rollback={}", hooks.uninstall());
             return false;
         }
     }

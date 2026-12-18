@@ -1,6 +1,6 @@
 #include "playback/core/i18n/I18n.h"
 
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 
 #include <nlohmann/json.hpp>
 

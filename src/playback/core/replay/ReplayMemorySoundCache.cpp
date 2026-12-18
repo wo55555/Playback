@@ -1,5 +1,7 @@
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 
+#include "playback/io/ZipArchive.h"
+
 #include <algorithm>
 #include <cmath>
 #include <format>
@@ -98,7 +100,6 @@ std::vector<uint8_t> const* ReplayMemorySoundCache::put(uint64_t contentHash, st
 }
 
 std::vector<uint8_t> const* ReplayMemorySoundCache::getOrLoadFromArchive(
-    ports::IZipArchive&          archive,
     std::filesystem::path const& archivePath,
     uint64_t                     contentHash
 ) {
@@ -106,7 +107,7 @@ std::vector<uint8_t> const* ReplayMemorySoundCache::getOrLoadFromArchive(
     if (archivePath.empty()) return nullptr;
 
     auto const entryPath = formatMemorySoundArchivePath(contentHash);
-    auto const rawBytes  = archive.readEntry(archivePath, entryPath, mMaxCacheBytes);
+    auto const rawBytes  = io::readEntry(archivePath, entryPath, mMaxCacheBytes);
     if (!rawBytes || rawBytes->empty()) return nullptr;
 
     std::vector<uint8_t> bytes(rawBytes->begin(), rawBytes->end());

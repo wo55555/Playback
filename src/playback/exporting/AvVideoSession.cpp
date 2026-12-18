@@ -1,6 +1,6 @@
 #include "playback/exporting/AvVideoSession.h"
 
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/media/AvCustomIo.h"
 #include "playback/media/AvRaii.h"
 #include "playback/media/AvSupport.h"

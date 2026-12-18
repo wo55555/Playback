@@ -1,9 +1,10 @@
 #include "playback/platform/windows/screen/MainMenuHooks.h"
 
-#include "playback/platform/windows/editor/ReplayUI.h"
+#include "playback/Playback.h"
+#include "playback/state/EditorContext.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
-#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/platform/windows/mc/Context.h"
+#include "playback/utils/Log.h"
 #include "playback/profiles/ActiveProfile.h"
 
 #include "ll/api/memory/Hook.h"
@@ -29,7 +30,11 @@ namespace {
 
 detail::ScreenCallbackGate                       gMenuCallbacks;
 std::atomic<std::weak_ptr<MinecraftScreenModel>> gMenuModel;
-std::atomic<replay::IWindowsReplayHookBridge*>   gMenuBridge{nullptr};
+
+bool browserVisible() {
+    auto& c = game::activeContext();
+    return c.onOwner() && c.editorContext && c.editorContext->snapshot().browser.visible;
+}
 
 struct MenuBindings {
     std::mutex                                     mutex;
@@ -78,7 +83,9 @@ void ensureEvents(MinecraftScreenController& ctrl) {
     ctrl.registerButtonPressedHandler(ctrl._getNameId(std::string(kButtonOpenReplays)), [binding](UIPropertyBag*) {
         auto call = binding->retained.enterCall();
         if (!call) return ::ui::ViewRequest::None;
-        editor::submitEditorAction({state::EditorActionType::OpenReplayBrowser});
+        auto& c = game::activeContext();
+        if (c.onOwner() && c.editorContext && platform::windows::mc::activePlayback().isRunning())
+            c.editorContext->submit({state::EditorActionType::OpenReplayBrowser});
         return kConsumeAndRefreshFocus;
     });
 }
@@ -167,16 +174,16 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     auto call = gMenuCallbacks.enterCall();
     if (!call) return origin();
-    auto* bridge = replay::tryActiveReplayHookBridge();
-    if (bridge && hasEvents(*this)) {
+    auto& c = game::activeContext();
+    if (c.onOwner() && hasEvents(*this)) {
         std::shared_ptr<MinecraftScreenModel> const& model = mMinecraftScreenModel;
-        bridge->setMinecraftScreenModel(model);
+        c.screenModel = model;
+        if (!c.levelIdentity) c.networkHandler = nullptr;
         gMenuModel.store(model);
-        gMenuBridge.store(bridge);
     } else {
-        gMenuBridge.store(nullptr);
+        gMenuModel.store({});
     }
-    setSuspendInput(editor::isReplayBrowserVisible());
+    setSuspendInput(browserVisible());
     return origin();
 }
 
@@ -192,7 +199,7 @@ LL_TYPE_INSTANCE_HOOK(
     bool               isRightStickScrolling
 ) {
     auto call = gMenuCallbacks.enterCall();
-    if (call && editor::isReplayBrowserVisible()) return;
+    if (call && browserVisible()) return;
     origin(position, focusImpact, forceHandleWhenMotionless, isRightStickScrolling);
 }
 
@@ -215,8 +222,7 @@ MenuHookSlot makeMenuSlot(char const* name) {
 bool isMainMenuHooksReady() noexcept {
     auto call = gMenuCallbacks.enterCall();
     if (!call) return false;
-    auto* bridge = replay::tryActiveReplayHookBridge();
-    return bridge && bridge == gMenuBridge.load() && !gMenuModel.load().expired();
+    return !gMenuModel.load().expired();
 }
 
 bool hookMainMenu(bool enable) {
@@ -236,8 +242,8 @@ bool hookMainMenu(bool enable) {
         for (auto& slot : slots) {
             if (slot.installed) continue;
             if (!slot.hook()) {
-                ports::logError("Unable to install main menu hook {}", slot.name);
-                if (!hookMainMenu(false)) ports::logError("Incomplete main menu hook rollback");
+                log::error(game::activeContext(), "Unable to install main menu hook {}", slot.name);
+                if (!hookMainMenu(false)) log::error(game::activeContext(), "Incomplete main menu hook rollback");
                 return false;
             }
             slot.installed = true;
@@ -246,7 +252,7 @@ bool hookMainMenu(bool enable) {
         return true;
     }
 
-    // Disable readiness during partial teardown, but keep the bridge for a retry or rollback.
+    // Disable readiness before draining callbacks retained by native screens.
     gMenuCallbacks.close();
     bool ok = true;
     for (std::size_t i = sizeof(slots) / sizeof(slots[0]); i-- > 0;) {
@@ -254,13 +260,13 @@ bool hookMainMenu(bool enable) {
             if (slots[i].unhook()) {
                 slots[i].installed = false;
             } else {
-                ports::logError("Unable to remove main menu hook {}", slots[i].name);
+                log::error(game::activeContext(), "Unable to remove main menu hook {}", slots[i].name);
                 ok = false;
             }
         }
     }
     if (!gMenuCallbacks.waitCallsIdle() || !ok) return false;
-    gMenuBridge.store(nullptr);
+    game::activeContext().screenModel.reset();
     gMenuModel.store({});
     return true;
 }

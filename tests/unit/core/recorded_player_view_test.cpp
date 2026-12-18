@@ -1,4 +1,4 @@
-#include "playback/core/keyframe/RecordedPlayerView.h"
+#include "playback/keyframe/RecordedPlayerView.h"
 
 #include <cmath>
 #include <limits>

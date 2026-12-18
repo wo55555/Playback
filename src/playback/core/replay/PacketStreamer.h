@@ -1,12 +1,12 @@
 #pragma once
 
 #include "playback/core/format/PlaybackChunkCodec.h"
+#include "playback/core/protocol/PacketModels.h"
 #include "playback/core/replay/ReplayConfigPacketFilter.h"
 #include "playback/core/replay/ReplayEntityRoster.h"
 #include "playback/core/replay/WorldDriverTypes.h"
 #include "playback/game/System.h"
 #include "playback/keyframe/CameraRenderState.h"
-#include "playback/ports/PacketCodec.h"
 
 #include <atomic>
 #include <cstddef>
@@ -74,7 +74,7 @@ public:
         uint64_t                          rosterTicket{0};
         bool                              isLocalPlayer{false};
         bool                              isConfiguration{false};
-        std::vector<ports::SubChunkCoord> subChunkCoords{};
+        std::vector<protocol::SubChunkCoord> subChunkCoords{};
     };
 
     explicit PacketStreamer(game::Context& context);
@@ -198,10 +198,10 @@ private:
     void resetSubChunkWaveState(uint64_t currentSubChunkReqCount) noexcept;
     void queueSubChunkRequest(std::string const& rawReq);
     void finishSubChunkResponse(QueuedPacket const& packet, bool accepted);
-    bool discardUnserviceableRequest(ports::DecodedSubChunkRequest const& request);
+    bool discardUnserviceableRequest(protocol::DecodedSubChunkRequest const& request);
     void logUnmatchedSubChunkRequest(
-        ports::DecodedSubChunkRequest const&             decoded,
-        std::vector<ports::SubChunkRequestOffset> const& offsets
+        protocol::DecodedSubChunkRequest const&             decoded,
+        std::vector<protocol::SubChunkRequestOffset> const& offsets
     );
     void                   applySnapshotContext(format::PlaybackSnapshotContext const& ctx) noexcept;
     [[nodiscard]] uint64_t currentStreamGeneration() const noexcept;
@@ -229,11 +229,11 @@ private:
 
     std::deque<InternalQueuedPacket>                                                             mPendingInjectQueue;
     std::vector<QueuedPacket>                                                                    mFallbackSubChunks;
-    std::unordered_map<ports::SubChunkCoord, ports::SubChunkEntryData, ports::SubChunkCoordHash> mSubChunkIndex;
+    std::unordered_map<protocol::SubChunkCoord, protocol::SubChunkEntryData, protocol::SubChunkCoordHash> mSubChunkIndex;
     // Guard both sets with streamerLifetimeMutex across game-thread completion and stream resets.
-    std::unordered_set<ports::SubChunkCoord, ports::SubChunkCoordHash> mAnsweredSubChunks;
+    std::unordered_set<protocol::SubChunkCoord, protocol::SubChunkCoordHash> mAnsweredSubChunks;
     decltype(mAnsweredSubChunks)                                       mPendingSubChunks;
-    std::deque<ports::DecodedSubChunkRequest>                          mQueuedSubChunkRequests;
+    std::deque<protocol::DecodedSubChunkRequest>                          mQueuedSubChunkRequests;
     uint64_t                                                           mDiscardedSubChunkRequests{0};
     std::deque<QueuedPacket>                                           mPendingSubChunkQueue;
     uint64_t                                                           mSubChunkLastReqCount{0};

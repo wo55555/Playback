@@ -1,7 +1,7 @@
 #include "playback/platform/android/runtime/AndroidActivityLifecycleHook.h"
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 #include <dlfcn.h>
 #include <jni.h>
@@ -304,7 +304,8 @@ bool AndroidActivityLifecycleHook::uninstall() {
         state->draining   = false;
         auto const active = gActiveDetourCalls.load();
         lock.unlock();
-        ports::logError(
+        log::error(
+            game::activeContext(),
             "AndroidActivityLifecycleHook: retaining state (pauseRemoved={}, resumeRemoved={}, active={})",
             pauseRemoved,
             resumeRemoved,

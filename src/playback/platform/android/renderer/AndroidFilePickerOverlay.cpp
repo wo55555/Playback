@@ -1,6 +1,6 @@
 #include "playback/platform/android/renderer/AndroidFilePickerOverlay.h"
 
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 
 #include "imgui.h"
 
@@ -47,7 +47,7 @@ void drawToast(std::string const& message, float width, float height, float scal
 AndroidFilePickerOverlay::AndroidFilePickerOverlay()  = default;
 AndroidFilePickerOverlay::~AndroidFilePickerOverlay() = default;
 
-void AndroidFilePickerOverlay::enqueue(Request request, ports::FilePickCallback callback) {
+void AndroidFilePickerOverlay::enqueue(Request request, core::ui::FilePickCallback callback) {
     {
         std::lock_guard lock(mMutex);
         mPending = std::move(request);
@@ -58,9 +58,9 @@ void AndroidFilePickerOverlay::enqueue(Request request, ports::FilePickCallback 
 }
 
 void AndroidFilePickerOverlay::openPicker(
-    ports::FilePickRequest                 request,
+    core::ui::FilePickRequest              request,
     std::vector<core::ui::FileBrowserRoot> roots,
-    ports::FilePickCallback                callback
+    core::ui::FilePickCallback             callback
 ) {
     enqueue({std::move(request), std::move(roots), std::nullopt}, std::move(callback));
 }
@@ -70,7 +70,7 @@ void AndroidFilePickerOverlay::openRevealBrowser(
     std::vector<core::ui::FileBrowserRoot> roots,
     std::string                            bannerMessage
 ) {
-    ports::FilePickRequest request;
+    core::ui::FilePickRequest request;
     request.title      = "Browse files";
     request.initialDir = std::move(targetPath);
     enqueue({std::move(request), std::move(roots), std::move(bannerMessage)}, {});
@@ -84,7 +84,7 @@ void AndroidFilePickerOverlay::showToast(std::string message, float durationSeco
 }
 
 void AndroidFilePickerOverlay::cancelActive() {
-    ports::FilePickCallback callback;
+    core::ui::FilePickCallback callback;
     {
         std::lock_guard lock(mMutex);
         mPending.reset();
@@ -97,7 +97,7 @@ void AndroidFilePickerOverlay::cancelActive() {
 bool AndroidFilePickerOverlay::isOpen() const noexcept { return mOpen.load(); }
 
 void AndroidFilePickerOverlay::drawControls(float scale) {
-    bool const folder = mModel.mode() == ports::FilePickMode::OpenFolder;
+    bool const folder = mModel.mode() == core::ui::FilePickMode::OpenFolder;
     ImGui::TextUnformatted(mModel.title().empty() ? (folder ? "Select folder" : "Open file") : mModel.title().c_str());
     if (mRevealBanner && !mRevealBanner->empty()) ImGui::TextWrapped("%s", mRevealBanner->c_str());
 
@@ -230,7 +230,7 @@ std::optional<std::filesystem::path> AndroidFilePickerOverlay::drawEntries(float
         if (entries[*tapped].isDirectory) {
             (void)mModel.activateEntry(*tapped);
             mResetScroll = true;
-        } else if (doubleTap && !mRevealBanner && mModel.mode() == ports::FilePickMode::OpenFile) {
+        } else if (doubleTap && !mRevealBanner && mModel.mode() == core::ui::FilePickMode::OpenFile) {
             return mModel.activateEntry(*tapped);
         } else {
             mModel.selectEntry(*tapped);
@@ -293,7 +293,7 @@ void AndroidFilePickerOverlay::draw(int surfaceW, int surfaceH, float dpiScale) 
         if (!mRevealBanner) {
             ImGui::SameLine();
             ImGui::BeginDisabled(!mModel.canConfirm());
-            auto const* label = mModel.mode() == ports::FilePickMode::OpenFolder ? "Select This Folder" : "Open";
+            auto const* label = mModel.mode() == core::ui::FilePickMode::OpenFolder ? "Select This Folder" : "Open";
             if (ImGui::Button(label, {-1, row})) result = mModel.confirm();
             ImGui::EndDisabled();
         }
@@ -306,7 +306,7 @@ void AndroidFilePickerOverlay::draw(int surfaceW, int surfaceH, float dpiScale) 
     if (!close) return;
 
     mModel.reset();
-    ports::FilePickCallback callback;
+    core::ui::FilePickCallback callback;
     {
         std::lock_guard lock(mMutex);
         // A replacement queued during this frame owns the new callback.

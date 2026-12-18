@@ -2,13 +2,14 @@
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/ReplayDimensionState.h"
 #include "playback/core/replay/ReplayPacketPolicy.h"
-#include "playback/core/replay/ReplayPacketStreamer.h"
+#include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/replay/WorldDriver.h"
-#include "playback/ports/PacketCodec.h"
 
 #include <algorithm>
 #include <cmath>
@@ -24,9 +25,8 @@ bool dispatchCoveredTerrain(
     format::PlaybackSnapshotContext const* context,
     WorldDriver&                           driver
 ) {
-    auto const& codec = ports::packetCodec();
     if (pkt.packetId == protocol::PacketIds::FullChunkData) {
-        auto const header = codec.parseLevelChunkHeader(pkt.payload);
+        auto const header = protocol::parseLevelChunkHeader(pkt.payload);
         if (!header || !coverage.levelChunks.contains({header->dimension, header->chunkX, header->chunkZ}))
             return false;
         // Request-mode LevelChunk carries the column metadata; inline terrain needs every Y covered.
@@ -41,14 +41,14 @@ bool dispatchCoveredTerrain(
     }
 
     if (coverage.subChunks.empty()) return false;
-    ports::DecodedSubChunkPacket decoded;
-    if (!codec.parseSubChunkPacket(pkt.payload, decoded) || decoded.entries.empty()) return false;
+    protocol::DecodedSubChunkPacket decoded;
+    if (!protocol::parseSubChunkPacket(pkt.payload, decoded) || decoded.entries.empty()) return false;
     auto const removed =
         std::erase_if(decoded.entries, [&](auto const& entry) { return coverage.subChunks.contains(entry.coord); });
     if (decoded.entries.empty()) return true;
     // The encoder cannot preserve cache references. Keep the original if splitting would lose data.
     if (!removed || decoded.cacheEnabled) return false;
-    auto const remaining = codec.encodeSubChunkPacket(
+    auto const remaining = protocol::encodeSubChunkPacket(
         decoded.dimension,
         decoded.centerX,
         decoded.centerY,
@@ -56,13 +56,12 @@ bool dispatchCoveredTerrain(
         decoded.entries
     );
     if (remaining.empty()) return false;
-    driver.applyGamePacket(pkt.packetId, remaining);
+    driver.injectGamePacket(pkt.packetId, remaining);
     return true;
 }
 
 [[nodiscard]] bool isNativeChunkPacket(format::ReplayPacketEvent const& pkt) noexcept {
-    return !pkt.isConfiguration
-        && (pkt.packetId == protocol::PacketIds::FullChunkData || pkt.packetId == protocol::PacketIds::SubChunkPacket);
+    return !pkt.isConfiguration && PacketStreamer::isChunkPacketId(pkt.packetId);
 }
 
 void setOptionalError(std::string* error, std::string message) {
@@ -171,7 +170,6 @@ void ReplayArchiveDispatch::supplyTerrain(std::span<std::string const> chunks, W
 }
 
 bool ReplayArchiveDispatch::open(
-    ports::IZipArchive&          zip,
     std::filesystem::path const& filePath,
     std::string_view             runtimeGameVersion,
     int                          runtimeProtocolVersion,
@@ -184,12 +182,11 @@ bool ReplayArchiveDispatch::open(
         return false;
     }
 
-    if (!mReader.open(zip, filePath, error) || !mReader.isOpen()) {
+    if (!mReader.open(filePath, error) || !mReader.isOpen()) {
         close();
         return false;
     }
 
-    mZip = &zip;
 
     auto const& archiveMeta   = mReader.meta();
     mCompatibilityReport      = {};
@@ -247,7 +244,6 @@ bool ReplayArchiveDispatch::open(
 
 void ReplayArchiveDispatch::close() noexcept {
     mReader.close();
-    mZip                   = nullptr;
     mCompatibilityReport   = {};
     mUsingPersistentChunks = false;
     mTerrainCoverage.reset();
@@ -653,7 +649,7 @@ bool ReplayArchiveDispatch::dispatchSnapshot(int chunkIndex, WorldDriver& driver
     // Older snapshots may omit the local player. Validate every supplied action, including duplicates,
     // before preparing the world or replacing the roster, even if application will be deferred.
     for (auto const& pkt : snap.packets) {
-        if (pkt.isLocalPlayer && (pkt.payload.empty() || !ports::packetCodec().parseAddPlayerHeader(pkt.payload))) {
+        if (pkt.isLocalPlayer && (pkt.payload.empty() || !protocol::parseAddPlayerHeader(pkt.payload))) {
             setOptionalError(
                 error,
                 "ReplayArchiveDispatch: invalid CreateLocalPlayer in chunk " + std::to_string(chunkIndex)
@@ -762,24 +758,6 @@ void ReplayArchiveDispatch::dispatchTickBatch(
         }
     }
 
-    if (batch.localCamera.has_value()) {
-        auto const& cam = *batch.localCamera;
-        driver.onLocalCameraOffset(
-            ReplayCameraOffsetEvent{
-                .offsetX   = cam.offsetX,
-                .offsetY   = cam.offsetY,
-                .offsetZ   = cam.offsetZ,
-                .fov       = cam.fov,
-                .hasView   = cam.hasView,
-                .viewX     = cam.viewX,
-                .viewY     = cam.viewY,
-                .viewZ     = cam.viewZ,
-                .viewYaw   = cam.viewYaw,
-                .viewPitch = cam.viewPitch,
-            }
-        );
-    }
-
     if (!bulkSeek) {
         if (!batch.localViewSamples.empty()) {
             std::vector<LocalViewSample> recorded;
@@ -788,28 +766,12 @@ void ReplayArchiveDispatch::dispatchTickBatch(
                 recorded.push_back(LocalViewSample{sample.fraction, sample.pitch, sample.yaw});
             }
             mPoseHistory.queueLocalViewSamples(renderKeyFor(protocol::kRecordedPlayerUniqueId), std::move(recorded));
-
-            std::vector<ReplayLocalViewSample> samples;
-            samples.reserve(batch.localViewSamples.size());
-            for (auto const& s : batch.localViewSamples) {
-                samples.push_back(
-                    ReplayLocalViewSample{
-                        .fraction = s.fraction,
-                        .pitch    = s.pitch,
-                        .yaw      = s.yaw,
-                    }
-                );
-            }
-            driver.onLocalViewSamples(samples);
         }
 
         if (driver.shouldDispatchMemorySounds()) {
             for (auto const& sound : batch.memorySounds) {
-                std::vector<uint8_t> const* blob = nullptr;
-                if (mZip != nullptr) {
-                    blob = mSoundCache.getOrLoadFromArchive(*mZip, mReader.filePath(), sound.contentHash);
-                }
-                driver.onMemorySound(
+                auto const* blob = mSoundCache.getOrLoadFromArchive(mReader.filePath(), sound.contentHash);
+                driver.dispatchMemorySound(
                     ReplayMemorySoundEvent{
                         .soundName            = sound.soundName,
                         .contentHash          = sound.contentHash,
@@ -861,9 +823,9 @@ void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt,
         mTerrainCoverage.emplace();
     }
 
-    observeReplayRosterPacket(mRoster, mPlayerUuidChoices, pkt.packetId, pkt.payload, pkt.isLocalPlayer);
+    mRoster.observePacket(pkt.packetId, pkt.payload, pkt.isLocalPlayer, &mPlayerUuidChoices);
     if (pkt.packetId == protocol::PacketIds::RemoveActor) {
-        if (auto const uid = ports::packetCodec().parseRemoveActorUniqueId(pkt.payload)) {
+        if (auto const uid = protocol::parseRemoveActorUniqueId(pkt.payload)) {
             if (mEntityPoses.erase(*uid)) mRoster.bumpBindingRevision();
             mPoseHistory.remove(renderKeyFor(*uid));
         }
@@ -880,7 +842,7 @@ void ReplayArchiveDispatch::dispatchPacket(format::ReplayPacketEvent const& pkt,
     } else if (pkt.isLocalPlayer) {
         driver.applyLocalPlayerPayload(pkt.payload);
     } else {
-        driver.applyGamePacket(pkt.packetId, pkt.payload);
+        driver.injectGamePacket(pkt.packetId, pkt.payload);
     }
 }
 
@@ -901,12 +863,12 @@ void ReplayArchiveDispatch::dispatchModDataBatch(
     );
     for (auto const& baseline : baselines) {
         if (auto routed = mModRouter.resolveBaseline(baseline, localActorRuntimeId)) {
-            driver.onModData(toDriverModEvent(std::move(*routed), tick, true, catchUp));
+            driver.dispatchModRecord(toDriverModEvent(std::move(*routed), tick, true, catchUp));
         }
     }
     for (auto const& modEntry : records) {
         if (auto routed = mModRouter.resolveRecord(modEntry, localActorRuntimeId)) {
-            driver.onModData(toDriverModEvent(std::move(*routed), tick, false, catchUp));
+            driver.dispatchModRecord(toDriverModEvent(std::move(*routed), tick, false, catchUp));
         }
     }
 }
@@ -1198,14 +1160,14 @@ std::optional<int64_t> ReplayArchiveDispatch::resolveSubjectRawId(std::string_vi
     return replay::resolveSubjectRawId(choice, mPlayerUuidChoices);
 }
 
-std::vector<ports::ReplayPlayerInfo> ReplayArchiveDispatch::replayPlayers() const {
+std::vector<ReplayPlayerInfo> ReplayArchiveDispatch::replayPlayers() const {
     if (!isOpen()) {
         return {};
     }
     return buildReplayPlayers(mRoster.toWorldEntities(), mPlayerUuidChoices, mEntityPoses, mHasLatestPose);
 }
 
-std::vector<ports::ReplayEntityInfo> ReplayArchiveDispatch::replayEntities() const {
+std::vector<ReplayEntityInfo> ReplayArchiveDispatch::replayEntities() const {
     if (!isOpen()) {
         return {};
     }

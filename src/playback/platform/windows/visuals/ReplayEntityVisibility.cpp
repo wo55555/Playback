@@ -4,7 +4,7 @@
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/sym/SignatureResolve.h"
 #include "playback/platform/windows/visuals/ReplayFirstPersonHandHooks.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 #include "playback/profiles/ActiveProfile.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 
@@ -416,7 +416,7 @@ bool setVisibilityHooks(std::vector<VisibilityHookSlot>& slots, bool enable) {
         if (slot.setEnabled(enable)) {
             slot.installed = enable;
         } else {
-            ports::logWarn("Replay visibility: failed to {} {}", enable ? "hook" : "unhook", slot.name);
+            log::warn(game::activeContext(), "Replay visibility: failed to {} {}", enable ? "hook" : "unhook", slot.name);
             success = false;
         }
     };
@@ -515,7 +515,7 @@ bool tryHookReplayEntityVisibility(bool enable) {
 
 void hookReplayEntityVisibility(bool enable) {
     if (!tryHookReplayEntityVisibility(enable)) {
-        ports::logWarn("Replay entity visibility hooks incomplete (enable={})", enable);
+        log::warn(game::activeContext(), "Replay entity visibility hooks incomplete (enable={})", enable);
     }
 }
 

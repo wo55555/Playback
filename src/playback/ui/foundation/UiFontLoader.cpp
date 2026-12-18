@@ -1,7 +1,9 @@
 #include "playback/ui/foundation/UiFontLoader.h"
 
 #include "playback/core/ui/UiFontPlan.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/game/System.h"
+#include "playback/ui/HostUi.h"
+#include "playback/utils/Log.h"
 
 #include "imgui.h"
 #if defined(IMGUI_ENABLE_FREETYPE)
@@ -56,7 +58,12 @@ void applyUiFontPlan(ImGuiIO& io, core::ui::UiFontPlan const& plan) {
                 font       = added;
                 loadedPath = c.pathUtf8;
             } else {
-                ports::logInfo("Merged CJK fallback font from {} (FontNo={})", c.pathUtf8, loadedFontNo);
+                log::info(
+                    game::activeContext(),
+                    "Merged CJK fallback font from {} (FontNo={})",
+                    c.pathUtf8,
+                    loadedFontNo
+                );
             }
             break;
         }
@@ -64,10 +71,10 @@ void applyUiFontPlan(ImGuiIO& io, core::ui::UiFontPlan const& plan) {
 
     if (font) {
         io.FontDefault = font;
-        ports::logInfo("Loaded replay UI font from {}", loadedPath);
+        log::info(game::activeContext(), "Loaded replay UI font from {}", loadedPath);
     } else {
         io.Fonts->AddFontDefault();
-        ports::logWarn("No system UI font loaded; using ImGui default font");
+        log::warn(game::activeContext(), "No system UI font loaded; using ImGui default font");
     }
 
     bool iconLoaded = false;
@@ -87,12 +94,12 @@ void applyUiFontPlan(ImGuiIO& io, core::ui::UiFontPlan const& plan) {
             io.Fonts->AddFontFromFileTTF(icon.pathUtf8.c_str(), plan.baseFontSize, &cfg, kIconRange) != nullptr;
     }
     if (!plan.iconFontDisplayPath.empty() && !iconLoaded) {
-        ports::logWarn("Unable to load replay icon font from {}", plan.iconFontDisplayPath);
+        log::warn(game::activeContext(), "Unable to load replay icon font from {}", plan.iconFontDisplayPath);
     }
 }
 
 void loadReplayUiFonts(ImGuiIO& io, float baseFontSize) {
-    auto const plan = core::ui::buildUiFontPlan(ports::platformHost().uiFontPaths(), baseFontSize);
+    auto const plan = core::ui::buildUiFontPlan(ui::uiFontPaths(), baseFontSize);
     applyUiFontPlan(io, plan);
 }
 

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "playback/core/format/PlaybackMeta.h"
-#include "playback/ports/IArchiveEntryWriter.h"
+#include "playback/io/ArchiveEntryWriter.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -20,7 +20,7 @@ struct ReplayResourcePackStats {
 };
 
 using ReplayResourcePackWriterFn =
-    std::function<ReplayResourcePackStats(ports::IArchiveEntryWriter& writer, std::filesystem::path const& recordDir)>;
+    std::function<ReplayResourcePackStats(playback::io::ArchiveEntryWriter& writer, std::filesystem::path const& recordDir)>;
 
 class ReplayArchiveExporter {
 public:

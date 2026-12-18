@@ -695,58 +695,58 @@ void resolveChunkManager(ResolveContext& ctx, std::set<uintptr_t> const& handler
     }
 }
 
-void resolveChunkLoadState(ResolveContext& ctx, std::set<uintptr_t> const& refs) {
-    std::set<int32_t> offsets;
-    auto              stateValue = [](uint32_t w) {
-        auto const mz = decMovzW(w);
-        return (mz && (mz->imm16 == 9 || mz->imm16 == 10)) || decCmpWImm(w, 9) || decCmpWImm(w, 10);
-    };
-    auto scan = [&](auto ins, size_t count, size_t first, size_t last, bool callee) {
-        for (size_t i = first; ins && i < last; ++i) {
-            if (auto add = decAddXUimm(ins[i]);
-                add && add->rn != 31 && add->rd != 31 && add->imm >= 0x80 && add->imm <= 0x140) {
-                for (size_t j = i + 1u; j < std::min(count, i + 17u); ++j) {
-                    auto const w = ins[j];
-                    if (((w >> 5) & 31u) == add->rd
-                        && ((w & 0xFF000000u) == 0x08000000u || (w & 0xFF200C00u) == 0x38200000u)) {
-                        offsets.insert(add->imm);
-                        break;
-                    }
-                }
-            }
-            if (callee) continue;
-            auto const ld  = decLdrbUimm(ins[i]);
-            auto const mem = ld ? ld : decStrbUimm(ins[i]);
-            if (!mem || mem->rn == 31 || mem->off < 0x80 || mem->off > 0x140) continue;
-            for (size_t j = i > 20u ? i - 20u : 0u; j < std::min(count, i + 21u); ++j) {
-                if (stateValue(ins[j])) {
-                    offsets.insert(mem->off);
-                    break;
-                }
-            }
+void resolveChunkLoadState(ResolveContext& ctx, std::set<uintptr_t> const& publishers) {
+    auto const& img = ctx.img;
+    std::set<std::tuple<uintptr_t, int32_t, uint8_t>> matches;
+    for (auto fn : publishers) {
+        if (!ctx.concreteEntry(fn)) continue;
+        auto const [size, p, n] = img.getFuncInsns(fn, 60);
+        for (size_t i = 0; i + 2 < n && p[i] != kInsnRet; ++i) {
+            auto const call = decBBl(p[i], fn + i * 4);
+            if (!call || !call->isBl) continue;
+            size_t j = i + 1;
+            unsigned reg = 0;
+            if ((p[j] & 0xffffffe0u) == 0x12001c00u) reg = p[j++] & 31u; // and Wd,w0,#255
+            if (reg == 31 || j + 1 >= n) continue;
+            auto const imm = static_cast<uint16_t>((p[j] >> 10) & 0xfffu);
+            if (imm < 6 || imm > 15 || (p[j] & 0xffc003ffu) != (0x7100001fu | (reg << 5))) continue;
+            auto const branch = p[j + 1] & 0xff00001fu;
+            if (branch != 0x54000001u && branch != 0x54000003u && branch != 0x5400000bu) continue;
+            auto const dest = static_cast<int64_t>(j + 1) + signExt((p[j + 1] >> 5) & 0x7ffffu, 19);
+            if (dest < 0 || static_cast<size_t>(dest) >= size / 4) continue;
+
+            auto const getter = img.resolveVeneer(call->target);
+            if (!img.isText(getter)) continue;
+            auto const [leaf, count] = img.getInsns(getter, 4);
+            size_t k = count && leaf[0] == 0xd503245fu ? 1 : 0; // optional BTI c
+            if (k + 1 >= count) continue;
+            auto const add = decAddXUimm(leaf[k]);
+            if (add && (add->rn || add->rd == 31)) continue;
+            if (add) ++k;
+            unsigned const base = add ? add->rd : 0;
+            if (k + 1 >= count || leaf[k] != (0x08dffc00u | (base << 5)) || leaf[k + 1] != kInsnRet) continue;
+            matches.emplace(getter, add ? add->imm : 0, static_cast<uint8_t>(imm));
         }
-    };
-    std::set<uintptr_t> callees;
-    for (auto pc : refs) {
-        auto const [fn, end] = ctx.img.funcBounds(pc);
-        if (pc < fn || pc >= end) continue;
-        // Include context for comparisons just outside the 64-instruction search window.
-        size_t const at         = std::min<size_t>((pc - fn) / 4u, 84u);
-        auto const [ins, count] = ctx.img.getInsns(pc - at * 4u, at + std::min<size_t>((end - pc) / 4u, 85u));
-        scan(ins, count, at > 64u ? at - 64u : 0u, std::min(count, at + 65u), false);
-        for (auto call : chunkCalls(ctx.img, fn)) callees.insert(call.target);
     }
-    for (auto fn : callees) {
-        auto const [size, ins, count] = ctx.img.getFuncInsns(fn, 0x400u / 4u);
-        if (ins && size <= 0x400u && std::any_of(ins, ins + count, stateValue)) scan(ins, count, 0, count, true);
-    }
-    if (offsets.size() == 1u) ctx.out.levelChunkLoadStateOff = *offsets.begin();
+    if (matches.size() == 1)
+        std::tie(std::ignore, ctx.out.levelChunkLoadStateOff, ctx.out.levelChunkStateLoadedVal) = *matches.begin();
 }
 
-void resolveChunkReferences(ResolveContext& ctx) {
+std::set<uintptr_t> resolveChunkReferences(ResolveContext& ctx) {
     auto const                vt      = resolveChunkSourceSlots(ctx);
-    auto                      strings = ctx.img.findRodataCstrExactBatch({"deserialize SubChunkPacket", "Chunk Done"});
+    auto                      strings = ctx.img.findRodataCstrExactBatch({"deserialize SubChunkPacket"});
     ResolveContext::Addresses targets;
+    std::set<uintptr_t> publishers;
+    for (auto const& [va, name] : ctx.img.findRodataCstrSubstr("_sendQueuedChunk", 128)) {
+        if (name.find("NetworkChunkPublisher") == std::string::npos) continue;
+        RodataExactCache const cache{{name, {va}}};
+        auto const tables = ctx.img.resolvePrimaryVtable(name, &cache, false);
+        if (tables.size() != 1) continue;
+        auto const& table = tables.front();
+        targets.push_back(table.vtable);
+        if (name.find("__func") != std::string::npos && table.slots.size() > 6) publishers.insert(table.slots[6]);
+    }
+    auto const lambdaCount = targets.size();
     if (vt) targets.push_back(vt);
     for (auto const& [key, vas] : strings) targets.insert(targets.end(), vas.begin(), vas.end());
     auto refs       = ctx.img.findAdrpAddXrefsBatch(targets);
@@ -761,7 +761,9 @@ void resolveChunkReferences(ResolveContext& ctx) {
     std::set<uintptr_t> handlers;
     for (auto pc : references("deserialize SubChunkPacket")) handlers.insert(ctx.img.funcBounds(pc).first);
     resolveChunkManager(ctx, handlers);
-    resolveChunkLoadState(ctx, references("Chunk Done"));
+    for (size_t i = 0; i < lambdaCount; ++i)
+        for (auto pc : refs[targets[i]]) publishers.insert(ctx.img.funcBounds(pc).first);
+    return publishers;
 }
 
 void resolveSubChunkLayout(ResolveContext& ctx) {
@@ -940,7 +942,7 @@ void resolveSubChunkCodec(ResolveContext& ctx) {
     }
 }
 
-void resolveChunkPacketCalls(ResolveContext& ctx) {
+void resolveChunkPacketCalls(ResolveContext& ctx, std::set<uintptr_t> publishers) {
     auto&       out     = ctx.out;
     auto const& img     = ctx.img;
     auto const  callers = img.findBranchCallersBatch(
@@ -1024,10 +1026,13 @@ void resolveChunkPacketCalls(ResolveContext& ctx) {
                 }
             }
         }
-        if (!wholeChunk) {
+        if (wholeChunk) {
+            publishers.insert(fn);
+        } else {
             for (auto call : calls) otherCalls.insert(call.target);
         }
     }
+    resolveChunkLoadState(ctx, publishers);
     int32_t listHead = -1;
     if (sequences.size() == 1u) {
         std::tie(
@@ -1356,10 +1361,10 @@ void resolveSubChunkAndLevelChunkAnchors(ResolveContext& ctx) {
             out.notes.push_back("LevelChunk deserializers skipped: cnhHandleLevelChunkVa unresolved");
         }
     }
-    resolveChunkReferences(ctx);
+    auto publishers = resolveChunkReferences(ctx);
     resolveSubChunkLayout(ctx);
     resolveSubChunkCodec(ctx);
-    resolveChunkPacketCalls(ctx);
+    resolveChunkPacketCalls(ctx, std::move(publishers));
 }
 
 } // namespace playback::platform::android::anchors_detail

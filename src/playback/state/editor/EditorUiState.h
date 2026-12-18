@@ -1,14 +1,14 @@
 #pragma once
 
+#include "playback/configuration/PreferencesStore.h"
 #include "playback/core/ui/CompositionGuides.h"
 #include "playback/core/ui/DisplayMetrics.h"
+#include "playback/core/ui/HostTypes.h"
 #include "playback/exporting/ExportPageModel.h"
 #include "playback/exporting/ExportTypes.h"
-#include "playback/ports/IPreferencesStore.h"
-#include "playback/ports/PlatformHost.h"
 #include "playback/state/EditorState.h"
 #include "playback/state/editing/models/SelectionModel.h"
-#include "playback/state/feedback/FeedbackState.h"
+#include "playback/state/FeedbackState.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 
 #include <array>
@@ -149,7 +149,7 @@ struct EditorUiState {
     float                                      videoAspectRatio{16.0f / 9.0f};
     core::ui::UiScaleTier                      uiScaleTier{core::ui::UiScaleTier::Auto};
     core::ui::LayoutPreference                 layoutPreference{core::ui::LayoutPreference::Auto};
-    std::optional<ports::InputMode>            simulatedInputMode{};
+    std::optional<core::ui::InputMode>         simulatedInputMode{};
     bool                                       inspectorDrawerOpen{false};
     bool                                       compactTimelineExpanded{false};
     bool                                       compactTimelinePinned{false};
@@ -163,7 +163,7 @@ struct EditorUiState {
     ExportPresetRequest                        exportPresetRequest{};
     TimelineIntent                             lastTimelineIntent{};
     std::string                                activeReplayPath;
-    std::map<std::string, ports::TimelineViewPreferences> timelineViewPreferences;
+    std::map<std::string, configuration::TimelineViewPreferences> timelineViewPreferences;
 
     [[nodiscard]] bool isHudElementShown(visuals::HudElement element) const noexcept {
         auto const index = static_cast<std::size_t>(element);

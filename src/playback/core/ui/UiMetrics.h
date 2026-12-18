@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/core/ui/DisplayMetrics.h"
+#include "playback/core/ui/HostTypes.h"
 
 #include <cstdint>
 
@@ -9,39 +10,39 @@ namespace playback::core::ui {
 enum class Density : uint8_t { Compact, Comfortable, Touch };
 
 struct UiMetrics {
-    ports::InputMode      inputMode{ports::InputMode::MouseKeyboard};
-    ports::PrimaryPointer primaryPointer{ports::PrimaryPointer::Mouse};
-    bool                  hasKeyboard{true};
-    bool                  hasGamepad{false};
-    LayoutProfile         layoutProfile{LayoutProfile::Desktop};
-    LayoutClass           layoutClass{LayoutClass::Expanded};
-    Density               density{Density::Compact};
-    bool                  showCustomCursor{true};
-    bool                  enableHoverTooltips{true};
-    bool                  autoSoftKeyboard{false};
-    bool                  showVirtualJoystick{false};
-    bool                  enableAntiDriftNumeric{false};
-    float                 scale{1.0f};
-    float                 dpiScale{1.0f};
-    float                 fontScale{1.0f};
-    float                 minHitSizePx{26.0f};
-    float                 rowHeightPx{24.0f};
-    float                 controlHeightPx{28.0f};
-    float                 touchExtraPaddingPx{0.0f};
-    float                 iconRailWidthPx{44.0f};
-    float                 keyframeHitRadiusPx{7.0f};
-    float                 clipEdgeHandlePx{6.0f};
-    float                 entityPickSlackPx{6.0f};
-    float                 drawerWidthRatio{0.26f};
-    float                 detailRailRatio{0.30f};
-    float                 detailDrawerRatio{0.46f};
-    float                 sideSheetRatio{0.38f};
-    float                 multiTrackSheetRatio{0.42f};
-    float                 compactTimelineRatio{0.38f};
+    InputMode      inputMode{InputMode::MouseKeyboard};
+    PrimaryPointer primaryPointer{PrimaryPointer::Mouse};
+    bool           hasKeyboard{true};
+    bool           hasGamepad{false};
+    LayoutProfile  layoutProfile{LayoutProfile::Desktop};
+    LayoutClass    layoutClass{LayoutClass::Expanded};
+    Density        density{Density::Compact};
+    bool           showCustomCursor{true};
+    bool           enableHoverTooltips{true};
+    bool           autoSoftKeyboard{false};
+    bool           showVirtualJoystick{false};
+    bool           enableAntiDriftNumeric{false};
+    float          scale{1.0f};
+    float          dpiScale{1.0f};
+    float          fontScale{1.0f};
+    float          minHitSizePx{26.0f};
+    float          rowHeightPx{24.0f};
+    float          controlHeightPx{28.0f};
+    float          touchExtraPaddingPx{0.0f};
+    float          iconRailWidthPx{44.0f};
+    float          keyframeHitRadiusPx{7.0f};
+    float          clipEdgeHandlePx{6.0f};
+    float          entityPickSlackPx{6.0f};
+    float          drawerWidthRatio{0.26f};
+    float          detailRailRatio{0.30f};
+    float          detailDrawerRatio{0.46f};
+    float          sideSheetRatio{0.38f};
+    float          multiTrackSheetRatio{0.42f};
+    float          compactTimelineRatio{0.38f};
 
-    [[nodiscard]] constexpr bool isTouch() const noexcept { return primaryPointer == ports::PrimaryPointer::Touch; }
+    [[nodiscard]] constexpr bool isTouch() const noexcept { return primaryPointer == PrimaryPointer::Touch; }
 
-    [[nodiscard]] constexpr bool isMouse() const noexcept { return primaryPointer == ports::PrimaryPointer::Mouse; }
+    [[nodiscard]] constexpr bool isMouse() const noexcept { return primaryPointer == PrimaryPointer::Mouse; }
 
     [[nodiscard]] constexpr bool isCompact() const noexcept { return layoutProfile == LayoutProfile::CompactTouch; }
 
@@ -54,8 +55,8 @@ struct UiMetrics {
     LayoutClass const   layoutClass = dm.resolveLayoutClass();
     LayoutProfile const profile     = dm.resolveProfile();
     auto const          caps        = dm.effectiveInputCapabilities();
-    bool const          touch       = (caps.primaryPointer == ports::PrimaryPointer::Touch);
-    bool const          mouse       = (caps.primaryPointer == ports::PrimaryPointer::Mouse);
+    bool const          touch       = (caps.primaryPointer == PrimaryPointer::Touch);
+    bool const          mouse       = (caps.primaryPointer == PrimaryPointer::Mouse);
     float const         dp          = dm.effectiveDpi();
     float const         scale       = (uiScale > 0.5f ? uiScale : 1.0f);
 
@@ -70,10 +71,10 @@ struct UiMetrics {
         touch ? Density::Touch
               : ((layoutClass == LayoutClass::Large || layoutClass == LayoutClass::ExtraLarge) ? Density::Comfortable
                                                                                                : Density::Compact);
-    metrics.showCustomCursor    = mouse;
-    metrics.enableHoverTooltips = mouse;
-    metrics.autoSoftKeyboard    = touch && !caps.hasKeyboard;
-    metrics.showVirtualJoystick = metrics.isTouch() && !caps.hasGamepad && dm.activeInput != ports::InputMode::Gamepad;
+    metrics.showCustomCursor       = mouse;
+    metrics.enableHoverTooltips    = mouse;
+    metrics.autoSoftKeyboard       = touch && !caps.hasKeyboard;
+    metrics.showVirtualJoystick    = metrics.isTouch() && !caps.hasGamepad && dm.activeInput != InputMode::Gamepad;
     metrics.enableAntiDriftNumeric = touch;
     metrics.scale                  = scale;
     metrics.dpiScale               = dp;

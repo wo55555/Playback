@@ -11,6 +11,9 @@
 
 namespace playback::platform::android {
 
+class AndroidFilePickerOverlay;
+[[nodiscard]] AndroidFilePickerOverlay& filePickerOverlay();
+
 enum class RevealOutcome : std::uint8_t { Failed, OpenedSystemIntent, CopiedPathFallback };
 
 struct RevealResult {
@@ -20,6 +23,7 @@ struct RevealResult {
 
 class AndroidJniBridge final {
 public:
+    [[nodiscard]] static AndroidJniBridge& instance() noexcept;
     explicit AndroidJniBridge(void* javaVm = nullptr) noexcept;
     AndroidJniBridge(AndroidJniBridge const&)            = delete;
     AndroidJniBridge& operator=(AndroidJniBridge const&) = delete;

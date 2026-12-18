@@ -1,7 +1,7 @@
 #include "playback/media/AvSupport.h"
 
 #include "playback/media/AvRaii.h"
-#include "playback/ports/PlatformHost.h"
+#include <cstdio>
 
 #include <algorithm>
 #include <cstdarg>
@@ -41,9 +41,8 @@ void avLogCallback(void* ptr, int level, char const* fmt, va_list vl) {
         return;
     }
 
-    if (ports::tryPlatformHost() != nullptr) {
-        ports::logWarn("[ffmpeg] {}", view);
-    }
+    // The global FFmpeg callback can run after host shutdown.
+    std::fprintf(stderr, "[ffmpeg] %.*s\n", static_cast<int>(view.size()), view.data());
 }
 
 } // namespace

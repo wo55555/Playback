@@ -1,10 +1,10 @@
 #pragma once
 
-#include "playback/core/io/ReplayPackArchive.h"
+#include "playback/io/ReplayPackArchive.h"
 #include "playback/platform/android/mc/AddressNorm.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 #if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
 #include <pl/memory/Hook.hpp>
@@ -287,11 +287,11 @@ static_assert(offsetof(McLibcxxFunction, function) == 0x20);
 struct McHitResult {
     alignas(8) uint8_t hit[0x88];
 };
-static_assert(sizeof(McHitResult) == 0x88 && sizeof(ports::RuntimeVec3) == 12);
+static_assert(sizeof(McHitResult) == 0x88 && sizeof(game::Vec3) == 12);
 using ClipFn = McHitResult (*)(
     void*,
-    ports::RuntimeVec3 const&,
-    ports::RuntimeVec3 const&,
+    game::Vec3 const&,
+    game::Vec3 const&,
     bool,
     int,
     int,
@@ -302,7 +302,7 @@ using ClipFn = McHitResult (*)(
     bool
 );
 
-float rayDistance(ports::RuntimeVec3 a, ports::RuntimeVec3 b) noexcept;
+float rayDistance(game::Vec3 a, game::Vec3 b) noexcept;
 
 using RprPathFn = void (*)(void* rpr, McLibcxxString const* worldPath);
 
@@ -984,7 +984,8 @@ struct HookHandle {
         gDispatch.admitting = true;
         gDispatch.changed.notify_all();
         lock.unlock();
-        if (!removed) ports::logWarn("AndroidGameRuntime: optional hook retained for retry");
+        if (!removed)
+            playback::log::warn(game::activeContext(), "AndroidGameRuntime: optional hook retained for retry");
     }
 
     bool install(pl::memory::FuncPtr address, HookEntry replacement, void** slot, pl::memory::HookPriority priority) {

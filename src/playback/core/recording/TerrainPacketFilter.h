@@ -1,7 +1,7 @@
 #pragma once
 
-#include "playback/ports/PacketCodec.h"
-#include "playback/ports/PacketModels.h"
+#include "playback/core/protocol/PacketCodec.h"
+#include "playback/core/protocol/PacketModels.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -13,7 +13,7 @@
 namespace playback::core::recording {
 
 [[nodiscard]] constexpr bool isSuccessfulSubChunkResult(uint8_t result) noexcept {
-    return result == ports::kSubChunkResultSuccess || result == ports::kSubChunkResultSuccessAllAir;
+    return result == protocol::kSubChunkResultSuccess || result == protocol::kSubChunkResultSuccessAllAir;
 }
 
 enum class TerrainFilterStatus : uint8_t {
@@ -27,9 +27,9 @@ enum class TerrainFilterStatus : uint8_t {
 struct TerrainFilterResult {
     TerrainFilterStatus                    status{TerrainFilterStatus::NotTerrain};
     std::string                            filteredPayload;
-    std::optional<ports::LevelChunkHeader> levelChunk;
+    std::optional<protocol::LevelChunkHeader> levelChunk;
     std::optional<int32_t>                 dimension;
-    std::vector<ports::SubChunkCoord>      subChunkCoords;
+    std::vector<protocol::SubChunkCoord>      subChunkCoords;
     std::size_t                            droppedSubChunks{0};
     bool                                   decoded{false};
 };
@@ -45,6 +45,6 @@ struct TerrainFilterStats {
 };
 
 [[nodiscard]] TerrainFilterResult
-filterTerrainPacket(uint16_t packetId, std::string_view payload, ports::IPacketCodec const& codec);
+filterTerrainPacket(uint16_t packetId, std::string_view payload);
 
 } // namespace playback::core::recording

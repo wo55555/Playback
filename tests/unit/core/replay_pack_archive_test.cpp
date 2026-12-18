@@ -1,4 +1,4 @@
-#include "playback/core/io/ReplayPackArchive.h"
+#include "playback/io/ReplayPackArchive.h"
 #include "playback/ports/IArchiveEntryWriter.h"
 
 #include "testing/test_framework.h"

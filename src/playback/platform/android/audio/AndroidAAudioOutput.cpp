@@ -12,9 +12,9 @@
 #include <mutex>
 #include <vector>
 
-namespace playback::platform::android {
+namespace playback::audio {
 
-struct AndroidAAudioOutput::Impl {
+struct PcmAudioOutput::Impl {
     static aaudio_data_callback_result_t
     dataCallback(AAudioStream* /*stream*/, void* userData, void* audioData, int32_t numFrames) {
         if (userData == nullptr || audioData == nullptr || numFrames <= 0) {
@@ -91,20 +91,20 @@ struct AndroidAAudioOutput::Impl {
     std::size_t           bufferCount{0};
 };
 
-AndroidAAudioOutput::AndroidAAudioOutput() : mImpl(std::make_unique<Impl>()) {}
+PcmAudioOutput::PcmAudioOutput() : mImpl(std::make_unique<Impl>()) {}
 
-AndroidAAudioOutput::~AndroidAAudioOutput() {
+PcmAudioOutput::~PcmAudioOutput() {
     if (mImpl) {
         close();
     }
 }
 
-bool AndroidAAudioOutput::isOpen() const noexcept {
+bool PcmAudioOutput::isOpen() const noexcept {
     std::lock_guard lock(mImpl->mutex);
     return mImpl->stream != nullptr && !mImpl->disconnected.load(std::memory_order_acquire);
 }
 
-bool AndroidAAudioOutput::open(ports::PcmAudioSpec const& spec) {
+bool PcmAudioOutput::open(PcmAudioSpec const& spec) {
     if (spec.sampleRate == 0 || spec.channels == 0 || spec.bitsPerSample != 16 || spec.framesPerBuffer == 0
         || spec.bufferCount == 0) {
         return false;
@@ -176,12 +176,12 @@ bool AndroidAAudioOutput::open(ports::PcmAudioSpec const& spec) {
     return true;
 }
 
-void AndroidAAudioOutput::close() {
+void PcmAudioOutput::close() {
     std::lock_guard lock(mImpl->mutex);
     mImpl->closeLocked();
 }
 
-void AndroidAAudioOutput::reset() {
+void PcmAudioOutput::reset() {
     std::lock_guard lock(mImpl->mutex);
     if (mImpl->stream == nullptr) {
         return;
@@ -216,14 +216,14 @@ void AndroidAAudioOutput::reset() {
     }
 }
 
-void AndroidAAudioOutput::reclaimCompleted() {
+void PcmAudioOutput::reclaimCompleted() {
     std::lock_guard lock(mImpl->mutex);
     if (mImpl->stream != nullptr && mImpl->disconnected.load(std::memory_order_acquire)) {
         mImpl->closeLocked();
     }
 }
 
-std::size_t AndroidAAudioOutput::inFlightCount() const noexcept {
+std::size_t PcmAudioOutput::inFlightCount() const noexcept {
     std::lock_guard lock(mImpl->mutex);
     if (mImpl->stream == nullptr || mImpl->framesPerBuffer == 0) {
         return 0;
@@ -237,7 +237,7 @@ std::size_t AndroidAAudioOutput::inFlightCount() const noexcept {
     );
 }
 
-std::size_t AndroidAAudioOutput::availableSlotCount() const noexcept {
+std::size_t PcmAudioOutput::availableSlotCount() const noexcept {
     std::lock_guard lock(mImpl->mutex);
     if (mImpl->stream == nullptr || mImpl->disconnected.load(std::memory_order_acquire)
         || mImpl->framesPerBuffer == 0) {
@@ -253,7 +253,7 @@ std::size_t AndroidAAudioOutput::availableSlotCount() const noexcept {
     return std::min(freeSlots, mImpl->bufferCount);
 }
 
-bool AndroidAAudioOutput::submitBuffer(int16_t const* pcmInterleaved, std::size_t sampleCount) {
+bool PcmAudioOutput::submitBuffer(int16_t const* pcmInterleaved, std::size_t sampleCount) {
     std::lock_guard lock(mImpl->mutex);
     if (mImpl->stream == nullptr || mImpl->disconnected.load(std::memory_order_acquire) || pcmInterleaved == nullptr
         || sampleCount != mImpl->samplesPerBuffer || mImpl->framesPerBuffer == 0 || mImpl->capacityFrames == 0) {
@@ -282,34 +282,6 @@ bool AndroidAAudioOutput::submitBuffer(int16_t const* pcmInterleaved, std::size_
     return true;
 }
 
-} // namespace playback::platform::android
-
-#else
-
-namespace playback::platform::android {
-
-struct AndroidAAudioOutput::Impl {};
-
-AndroidAAudioOutput::AndroidAAudioOutput() : mImpl(std::make_unique<Impl>()) {}
-
-AndroidAAudioOutput::~AndroidAAudioOutput() = default;
-
-bool AndroidAAudioOutput::isOpen() const noexcept { return false; }
-
-bool AndroidAAudioOutput::open(ports::PcmAudioSpec const& /*spec*/) { return false; }
-
-void AndroidAAudioOutput::close() {}
-
-void AndroidAAudioOutput::reset() {}
-
-void AndroidAAudioOutput::reclaimCompleted() {}
-
-std::size_t AndroidAAudioOutput::inFlightCount() const noexcept { return 0; }
-
-std::size_t AndroidAAudioOutput::availableSlotCount() const noexcept { return 0; }
-
-bool AndroidAAudioOutput::submitBuffer(int16_t const* /*pcmInterleaved*/, std::size_t /*sampleCount*/) { return false; }
-
-} // namespace playback::platform::android
+} // namespace playback::audio
 
 #endif

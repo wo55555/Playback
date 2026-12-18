@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/ports/PlatformHost.h"
+#include "playback/core/ui/HostTypes.h"
 
 #include <cstdint>
 #include <mutex>
@@ -13,12 +13,12 @@ inline constexpr float    kMouseMoveDeadzoneDp = 4.0f;
 
 class InputModeTracker {
 public:
-    explicit InputModeTracker(ports::InputMode initialMode = ports::InputMode::MouseKeyboard) noexcept;
+    explicit InputModeTracker(InputMode initialMode = InputMode::MouseKeyboard) noexcept;
 
-    void reset(ports::InputMode initialMode);
+    void reset(InputMode initialMode);
 
-    void                                          setSimulatedInputMode(std::optional<ports::InputMode> simulated);
-    [[nodiscard]] std::optional<ports::InputMode> simulatedInputMode() const;
+    void                                   setSimulatedInputMode(std::optional<InputMode> simulated);
+    [[nodiscard]] std::optional<InputMode> simulatedInputMode() const;
 
     void onTouchEvent(uint64_t nowMs);
     void onPointerMove(float dxDp, float dyDp, uint64_t nowMs);
@@ -27,26 +27,26 @@ public:
     void onGamepadInput(uint64_t nowMs);
     void setHasKeyboard(bool hasKeyboard);
     void setHasGamepad(bool hasGamepad);
-    void syncEngineInputMode(ports::InputMode engineMode, uint64_t nowMs);
+    void syncEngineInputMode(InputMode engineMode, uint64_t nowMs);
 
-    [[nodiscard]] ports::InputCapabilities capabilities() const;
-    [[nodiscard]] ports::InputCapabilities detectedCapabilities() const;
-    [[nodiscard]] ports::InputMode         activeMode() const;
-    [[nodiscard]] ports::InputMode         detectedMode() const;
+    [[nodiscard]] InputCapabilities capabilities() const;
+    [[nodiscard]] InputCapabilities detectedCapabilities() const;
+    [[nodiscard]] InputMode         activeMode() const;
+    [[nodiscard]] InputMode         detectedMode() const;
 
 private:
-    void applyPointerInputLocked(ports::PrimaryPointer targetPointer, uint64_t nowMs) noexcept;
-    [[nodiscard]] static ports::InputCapabilities simulatedCapabilitiesFor(ports::InputMode mode) noexcept;
+    void applyPointerInputLocked(PrimaryPointer targetPointer, uint64_t nowMs) noexcept;
+    [[nodiscard]] static InputCapabilities simulatedCapabilitiesFor(InputMode mode) noexcept;
 
-    mutable std::mutex              mMutex;
-    ports::PrimaryPointer           mPrimaryPointer{ports::PrimaryPointer::Mouse};
-    bool                            mHasKeyboard{true};
-    bool                            mHasGamepad{false};
-    std::optional<ports::InputMode> mSimulated{};
-    uint64_t                        mLastPointerSwitchMs{0};
-    uint64_t                        mLastPointerInputMs{0};
-    bool                            mHasPointerSwitched{false};
-    bool                            mHasPointerInput{false};
+    mutable std::mutex       mMutex;
+    PrimaryPointer           mPrimaryPointer{PrimaryPointer::Mouse};
+    bool                     mHasKeyboard{true};
+    bool                     mHasGamepad{false};
+    std::optional<InputMode> mSimulated{};
+    uint64_t                 mLastPointerSwitchMs{0};
+    uint64_t                 mLastPointerInputMs{0};
+    bool                     mHasPointerSwitched{false};
+    bool                     mHasPointerInput{false};
 };
 
 [[nodiscard]] InputModeTracker& globalInputModeTracker() noexcept;

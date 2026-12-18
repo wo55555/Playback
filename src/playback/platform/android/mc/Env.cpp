@@ -1,9 +1,10 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
 #include "playback/platform/android/mc/AddressNorm.h"
+#include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvState.h"
 
@@ -53,22 +54,27 @@ void AndroidGameRuntime::setSimPaused(bool paused) {
     });
 }
 
-bool AndroidGameRuntime::passesWorldWriteGuardOnGameThread(ports::WorldWriteGuard const& guard, void* level) const {
+EnvironmentGuard::EnvironmentGuard(uint64_t generation, uint64_t session, std::string levelId, std::string worldName)
+: world{generation, session, AndroidGameRuntime::instance().readLocalDimensionId()},
+  expectedLevelId(std::move(levelId)),
+  expectedWorldName(std::move(worldName)) {}
+
+bool AndroidGameRuntime::passesWorldWriteGuardOnGameThread(EnvironmentGuard const& guard, void* level) const {
     if (!mInWorld.load(std::memory_order_acquire) || isDimensionTransitionScreenVisible()) return false;
     void* const clientLevel = mClientLevel.load(std::memory_order_acquire);
     if (clientLevel && level != clientLevel) return false;
 
+    if (guard.world.sessionId && game::currentGuard(game::activeContext()) != guard.world) return false;
     std::lock_guard lock(mDimensionMutex);
-    return (guard.expectedWorldSessionId == 0 || worldSessionId() == guard.expectedWorldSessionId)
-        && (guard.expectedLevelId.empty() || mObservedLevelId.empty() || mObservedLevelId == guard.expectedLevelId)
+    return (guard.expectedLevelId.empty() || mObservedLevelId.empty() || mObservedLevelId == guard.expectedLevelId)
         && (guard.expectedWorldName.empty() || mObservedWorldName.empty()
             || mObservedWorldName == guard.expectedWorldName);
 }
 
 void AndroidGameRuntime::applyWorldTimeAsync(
-    int32_t                       ticks,
-    EnvApplyCallback              onComplete,
-    ports::WorldWriteGuard const& guard
+    int32_t                 ticks,
+    EnvApplyCallback        onComplete,
+    EnvironmentGuard const& guard
 ) {
     enqueueGameTask(
         [this, ticks, guard, onComplete = std::move(onComplete)](void* ci) {
@@ -77,7 +83,10 @@ void AndroidGameRuntime::applyWorldTimeAsync(
             AndroidGameAnchors const& a = mDetourAnchors;
             if (!a.hasWorldTimeHooks()) {
                 if (!mLoggedWorldTimeUnresolved.exchange(true, std::memory_order_acq_rel)) {
-                    ports::logWarn("AndroidGameRuntime: Level::setTime anchor unresolved; applyWorldTime disabled");
+                    playback::log::warn(
+                        game::activeContext(),
+                        "AndroidGameRuntime: Level::setTime anchor unresolved; applyWorldTime disabled"
+                    );
                 }
                 return;
             }
@@ -152,9 +161,9 @@ void AndroidGameRuntime::pinWeatherAsync(
     float rain,
     float lightning,
     float /*fog*/,
-    bool                          writeFog,
-    EnvApplyCallback              onComplete,
-    ports::WorldWriteGuard const& guard
+    bool                    writeFog,
+    EnvApplyCallback        onComplete,
+    EnvironmentGuard const& guard
 ) {
     enqueueGameTask(
         [this, rain, lightning, writeFog, guard, onComplete = std::move(onComplete)](void* ci) {
@@ -167,7 +176,10 @@ void AndroidGameRuntime::pinWeatherAsync(
                             && isCodePtrInImage(a.ciGetLevelVa, a) && a.ciGetLevelSlot >= 0;
             if (!ready) {
                 if (!mLoggedWeatherPinUnresolved.exchange(true, std::memory_order_acq_rel)) {
-                    ports::logWarn("AndroidGameRuntime: weather pin anchors unresolved; pinWeather disabled");
+                    playback::log::warn(
+                        game::activeContext(),
+                        "AndroidGameRuntime: weather pin anchors unresolved; pinWeather disabled"
+                    );
                 }
                 return;
             }
@@ -189,9 +201,9 @@ void AndroidGameRuntime::pinWeatherAsync(
 }
 
 void AndroidGameRuntime::setDaylightCycleStoppedAsync(
-    bool                          stopped,
-    EnvApplyCallback              onComplete,
-    ports::WorldWriteGuard const& guard
+    bool                    stopped,
+    EnvApplyCallback        onComplete,
+    EnvironmentGuard const& guard
 ) {
     enqueueGameTask(
         [this, stopped, guard, onComplete = std::move(onComplete)](void* ci) {
@@ -206,7 +218,8 @@ void AndroidGameRuntime::setDaylightCycleStoppedAsync(
             if (a.levelTimeManagerOff < 0 || a.tickTimeManagerClockRegistryOff < 0 || a.worldClockRegistryKeysOff < 0
                 || a.worldClockRegistryValuesOff < 0 || (!setStoppedFn && a.worldClockStoppedFlagOff < 0)) {
                 if (!mLoggedDaylightStopUnresolved.exchange(true, std::memory_order_acq_rel)) {
-                    ports::logWarn(
+                    playback::log::warn(
+                        game::activeContext(),
                         "AndroidGameRuntime: WorldClock anchors unresolved; setDaylightCycleStopped disabled"
                     );
                 }
@@ -416,7 +429,10 @@ void AndroidGameRuntime::setHudVisibilityEnabled(bool enable) {
                         mNameTagHooked,
                         "ActorRenderDispatcher::extractRenderTextObjects"
                     )) {
-                    ports::logInfo("AndroidGameRuntime: hooked ActorRenderDispatcher::extractRenderTextObjects");
+                    playback::log::info(
+                        game::activeContext(),
+                        "AndroidGameRuntime: hooked ActorRenderDispatcher::extractRenderTextObjects"
+                    );
                 }
             }
 #endif
@@ -486,7 +502,10 @@ void AndroidGameRuntime::beginOfflineRenderTime() {
                     mParticleEngineTickHooked,
                     "ParticleSystemEngine::tick"
                 )) {
-                ports::logWarn("Export timing of particle systems is unavailable; they follow the wall clock");
+                playback::log::warn(
+                    game::activeContext(),
+                    "Export timing of particle systems is unavailable; they follow the wall clock"
+                );
             }
         }
         if (!mScreenViewRenderHooked.load(std::memory_order_acquire) && anchorsCopy.screenViewRenderVa != 0
@@ -500,7 +519,10 @@ void AndroidGameRuntime::beginOfflineRenderTime() {
                     mScreenViewRenderHooked,
                     "ScreenView::render"
                 )) {
-                ports::logWarn("Export timing of interface animations is unavailable; they follow the wall clock");
+                playback::log::warn(
+                    game::activeContext(),
+                    "Export timing of interface animations is unavailable; they follow the wall clock"
+                );
             }
         }
     }
@@ -514,7 +536,8 @@ void AndroidGameRuntime::endOfflineRenderTime() {
     }
 
     auto const& stats = mOfflineRenderTimeState.stats();
-    ports::logDebug(
+    playback::log::debug(
+        game::activeContext(),
         "Android offline render time: screens={}, particles={}, uiFrame={}, advances={}, nativeFrames={}, "
         "expectedMs={:.1f}",
         mScreenViewRenderHooked.load(std::memory_order_acquire),
@@ -688,13 +711,19 @@ bool AndroidGameRuntime::setSolidSkyEnabled(bool enable) {
             "LevelRendererCamera::renderClouds"
         )) {
         mSolidSkyHooked.store(true, std::memory_order_release);
-        ports::logInfo("AndroidGameRuntime: hooked SceneClearPass::create, renderSky and renderClouds for solid sky");
+        playback::log::info(
+            game::activeContext(),
+            "AndroidGameRuntime: hooked SceneClearPass::create, renderSky and renderClouds for solid sky"
+        );
         return true;
     }
     resetHooks();
     return false;
 #else
-    ports::logWarn("AndroidGameRuntime: solid sky hook unavailable without preloader hook backend");
+    playback::log::warn(
+        game::activeContext(),
+        "AndroidGameRuntime: solid sky hook unavailable without preloader hook backend"
+    );
     return false;
 #endif
 }
@@ -780,10 +809,6 @@ void AndroidGameRuntime::clearReplayParticlesOnGameThread() noexcept {
             reinterpret_cast<ParticleClearFn>(mc::stripTag(a.particleSystemEngineClearVa))(pse);
         }
     }
-}
-
-void AndroidGameRuntime::requestClearReplayParticles() {
-    enqueueGameTask([this](void* /*ci*/) { clearReplayParticlesOnGameThread(); });
 }
 
 } // namespace playback::platform::android

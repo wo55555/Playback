@@ -1,7 +1,7 @@
 #pragma once
 
 #include "playback/platform/android/runtime/AndroidPacketAnchors.h"
-#include "playback/ports/PacketModels.h"
+#include "playback/core/protocol/PacketModels.h"
 
 #include <cstdint>
 
@@ -15,19 +15,19 @@ using McFreeFn = void (*)(void*) noexcept;
     uint16_t                           packetId,
     uint8_t*                           packetBase,
     AndroidPacketAnchors const&        anchors,
-    ports::LocalPlayerRemapSpec const& spec,
+    core::protocol::LocalPlayerRemapSpec const& spec,
     McFreeFn                           freeFn
 ) noexcept;
-[[nodiscard]] ports::LocalPlayerRemapStatus remapNativePacketInPlaceStatus(
+[[nodiscard]] core::protocol::LocalPlayerRemapStatus remapNativePacketInPlaceStatus(
     uint16_t                           packetId,
     uint8_t*                           packetBase,
     AndroidPacketAnchors const&        anchors,
-    ports::LocalPlayerRemapSpec const& spec,
+    core::protocol::LocalPlayerRemapSpec const& spec,
     McFreeFn                           freeFn
 ) noexcept;
-[[nodiscard]] ports::PacketTransformStatus
+[[nodiscard]] core::protocol::PacketTransformStatus
 setPlayerSkinTrustedInPlaceStatus(uint8_t* packetBase, AndroidPacketAnchors const& anchors, bool trusted) noexcept;
-[[nodiscard]] ports::PacketTransformStatus
+[[nodiscard]] core::protocol::PacketTransformStatus
 setPlayerListSkinsTrustedInPlaceStatus(uint8_t* packetBase, AndroidPacketAnchors const& anchors, bool trusted) noexcept;
 [[nodiscard]] bool
 setPlayerSkinTrustedInPlace(uint8_t* packetBase, AndroidPacketAnchors const& anchors, bool trusted) noexcept;

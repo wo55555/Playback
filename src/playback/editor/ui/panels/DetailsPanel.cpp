@@ -2,6 +2,8 @@
 #include "DetailsPanelInternal.h"
 
 #include "playback/core/i18n/I18n.h"
+#include "playback/core/replay/ReplayTypes.h"
+#include "playback/core/ui/HostTypes.h"
 #include "playback/core/ui/SettingsSchema.h"
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/PropertyControls.h"
@@ -1022,11 +1024,11 @@ void DetailsPanel::drawSettingsPage(EditorFrameContext const& ctx) {
                         : "playback.settings.ui.layoutPreference.desktop"_tr();
                 std::string const activeInputLabel = [&] {
                     switch (ctx.displayMetrics.activeInput) {
-                    case ports::InputMode::Touch:
+                    case core::ui::InputMode::Touch:
                         return "playback.settings.ui.simulatedInputMode.touch"_tr();
-                    case ports::InputMode::Gamepad:
+                    case core::ui::InputMode::Gamepad:
                         return "playback.settings.ui.simulatedInputMode.gamepad"_tr();
-                    case ports::InputMode::MouseKeyboard:
+                    case core::ui::InputMode::MouseKeyboard:
                     default:
                         return "playback.settings.ui.simulatedInputMode.mouseKeyboard"_tr();
                     }
@@ -1107,21 +1109,21 @@ void DetailsPanel::drawSettingsPage(EditorFrameContext const& ctx) {
 
         std::string statusText;
         switch (ctx.state.serverResourcePackStatus) {
-        case ports::ServerResourcePackStatus::None:
+        case core::replay::ServerResourcePackStatus::None:
             statusText = "playback.refactorEditor.inspector.serverPacksNoneHint"_tr();
             break;
-        case ports::ServerResourcePackStatus::Skipped:
+        case core::replay::ServerResourcePackStatus::Skipped:
             statusText = "playback.refactorEditor.inspector.serverPacksSkippedHint"_tr();
             break;
-        case ports::ServerResourcePackStatus::Loaded:
+        case core::replay::ServerResourcePackStatus::Loaded:
             statusText = "playback.refactorEditor.inspector.serverPacksLoadedHint"_tr();
             break;
-        case ports::ServerResourcePackStatus::Failed:
+        case core::replay::ServerResourcePackStatus::Failed:
             statusText = i18n::Catalog::instance().hasKey("playback.refactorEditor.inspector.serverPacksFailedHint")
                            ? "playback.refactorEditor.inspector.serverPacksFailedHint"_tr()
                            : "Failed to mount server resource packs for this replay.";
             break;
-        case ports::ServerResourcePackStatus::Unavailable:
+        case core::replay::ServerResourcePackStatus::Unavailable:
             statusText =
                 i18n::Catalog::instance().hasKey("playback.refactorEditor.inspector.serverPacksUnavailableHint")
                     ? "playback.refactorEditor.inspector.serverPacksUnavailableHint"_tr()

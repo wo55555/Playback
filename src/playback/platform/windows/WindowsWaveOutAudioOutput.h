@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/ports/PcmAudioOutput.h"
+#include "playback/audio/PcmAudioOutput.h"
 
 #include <atomic>
 #include <cstddef>
@@ -10,7 +10,7 @@
 
 namespace playback::platform::windows {
 
-class WindowsWaveOutAudioOutput final : public ports::IPcmAudioOutput {
+class WindowsWaveOutAudioOutput final {
 public:
     struct WaveOutFormat {
         uint16_t channels{};
@@ -37,7 +37,7 @@ public:
 
     WindowsWaveOutAudioOutput();
     explicit WindowsWaveOutAudioOutput(WaveOutOps ops);
-    ~WindowsWaveOutAudioOutput() override;
+    ~WindowsWaveOutAudioOutput();
 
     WindowsWaveOutAudioOutput(WindowsWaveOutAudioOutput const&)            = delete;
     WindowsWaveOutAudioOutput& operator=(WindowsWaveOutAudioOutput const&) = delete;
@@ -48,25 +48,25 @@ public:
     // ~WindowsWaveOutAudioOutput() will neither lock its mutex nor invoke WinMM APIs.
     void abandonForAbruptExit() noexcept;
 
-    [[nodiscard]] bool isOpen() const noexcept override;
+    [[nodiscard]] bool isOpen() const noexcept;
 
-    [[nodiscard]] bool open(ports::PcmAudioSpec const& spec) override;
+    [[nodiscard]] bool open(audio::PcmAudioSpec const& spec);
 
-    void close() override;
+    void close();
 
-    void reset() override;
+    void reset();
 
-    void reclaimCompleted() override;
+    void reclaimCompleted();
 
-    [[nodiscard]] std::size_t inFlightCount() const noexcept override;
+    [[nodiscard]] std::size_t inFlightCount() const noexcept;
 
-    [[nodiscard]] std::size_t availableSlotCount() const noexcept override;
+    [[nodiscard]] std::size_t availableSlotCount() const noexcept;
 
     [[nodiscard]] std::size_t quarantinedSlotCount() const noexcept;
 
     [[nodiscard]] std::size_t retiredDeviceCount() const noexcept;
 
-    [[nodiscard]] bool submitBuffer(int16_t const* pcmInterleaved, std::size_t sampleCount) override;
+    [[nodiscard]] bool submitBuffer(int16_t const* pcmInterleaved, std::size_t sampleCount);
 
 private:
     struct Impl;

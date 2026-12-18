@@ -2,13 +2,13 @@
 
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 #include <utility>
 
 namespace playback::exporting {
 
-ExportKeyframeApplier::ExportKeyframeApplier(ExportKeyframePorts ports) : mPorts(std::move(ports)) {}
+ExportKeyframeApplier::ExportKeyframeApplier(core::replay::Replayer* replay) : mReplay(replay) {}
 
 ExportKeyframeApplier::~ExportKeyframeApplier() { reset(); }
 
@@ -17,8 +17,9 @@ void ExportKeyframeApplier::configure(
     std::optional<std::string>                   cameraFallback
 ) {
     reset();
+    if (!mReplay) return;
     if (project.cameras.empty()) {
-        ports::logWarn("Export camera timeline skipped: project has no cameras");
+        log::warn(mReplay->context(), "Export camera timeline skipped: project has no cameras");
         return;
     }
     size_t keyframeCount       = 0;
@@ -29,36 +30,30 @@ void ExportKeyframeApplier::configure(
             if (key.mode != state::editing::model::CameraKeyframeMode::Interpolated) ++personKeyframeCount;
         }
     }
-    auto* session                  = mPorts.session;
-    auto  dimensionTransitionTicks = session ? session->getDimensionTransitionTicks() : std::vector<int>{};
-    auto  sampleRecordedPlayerView = mPorts.sampleRecordedPlayerView;
-    mTimeline                      = std::make_shared<keyframe::CameraTimelineEvaluator>(
+    auto* session = mReplay;
+    mTimeline     = std::make_shared<keyframe::CameraTimelineEvaluator>(
         project,
         std::move(cameraFallback),
         true,
-        std::move(dimensionTransitionTicks),
+        session->getDimensionTransitionTicks(),
         // Binds the keyframe's subject, then samples it. The render hook refreshes the sleep weight for the frame it
         // actually draws.
-        [session, sampleRecordedPlayerView](
-            core::replay::ReplaySampleTime const& time,
-            std::string const&                    subject,
-            bool                                  thirdPerson
-        ) -> std::optional<keyframe::CameraRenderState> {
-            if (session) session->setShotSubject(subject);
-            auto state = sampleRecordedPlayerView ? sampleRecordedPlayerView(time) : std::nullopt;
-            if (state && thirdPerson && session) state = session->thirdPersonView(*state);
+        [session](core::replay::ReplaySampleTime const& time, std::string const& subject, bool thirdPerson)
+            -> std::optional<keyframe::CameraRenderState> {
+            session->setShotSubject(subject);
+            auto state = session->sampleRecordedPlayerView(time);
+            if (state && thirdPerson) state = session->thirdPersonView(*state);
             return state;
         },
         [session](core::replay::ReplaySampleTime const& time, std::string const& subject)
-            -> std::optional<keyframe::CameraRenderState> {
-            return session ? session->sampleEntityAnchor(time, subject) : std::nullopt;
-        },
+            -> std::optional<keyframe::CameraRenderState> { return session->sampleEntityAnchor(time, subject); },
         [session](state::editing::model::Vec3 const& anchor, state::editing::model::Vec3 const& target) {
-            return session ? session->clipCameraRay(anchor, target) : target;
+            return session->clipCameraRay(anchor, target);
         }
     );
     keyframe::publishCameraTimeline(keyframe::CameraTimelineSource::Export, mTimeline);
-    ports::logDebug(
+    log::debug(
+        mReplay->context(),
         "Export camera pose timeline ready (cameras={}, keyframes={}, personKeyframes={})",
         project.cameras.size(),
         keyframeCount,
@@ -67,17 +62,18 @@ void ExportKeyframeApplier::configure(
 }
 
 void ExportKeyframeApplier::resetSubjectPresentation() {
-    if (mPorts.setSubjectHidden) mPorts.setSubjectHidden(false);
-    if (mPorts.setSubjectThirdPerson) mPorts.setSubjectThirdPerson(false);
+    if (mReplay && mTimeline) {
+        mReplay->setExportCompatCamera(core::model::CameraKeyframeMode::Interpolated, std::nullopt);
+        mReplay->setShotSubject(std::nullopt);
+    }
 }
 
 void ExportKeyframeApplier::reset() {
+    if (!mTimeline) return;
     resetSubjectPresentation();
     keyframe::clearCameraTimeline(keyframe::CameraTimelineSource::Export, mTimeline);
-    // Person tracks pinned their subjects; the user's choice comes back.
-    if (mTimeline && mPorts.session) mPorts.session->setShotSubject(std::nullopt);
     mTimeline.reset();
-    if (mPorts.session && mPorts.session->isActive()) mPorts.session->publishCompatSnapshot();
+    if (mReplay && mReplay->isActive()) mReplay->publishCompatSnapshot();
 }
 
 } // namespace playback::exporting

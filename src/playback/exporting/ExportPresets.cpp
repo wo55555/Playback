@@ -1,6 +1,6 @@
 #include "playback/exporting/ExportPresets.h"
 
-#include "playback/ports/PlatformHost.h"
+#include "playback/io/FilePublication.h"
 
 #include <nlohmann/json.hpp>
 
@@ -381,7 +381,7 @@ bool ExportPresetStore::save() const {
         auto const id  = counter.fetch_add(1, std::memory_order_relaxed);
         temp           = mFile;
         temp          += ".tmp-" + std::to_string(token) + "-" + std::to_string(id);
-        output         = ports::openExclusiveBinaryFile(temp, ec);
+        output         = io::openExclusiveBinaryFile(temp, ec);
         if (output || ec != std::errc::file_exists) break;
     }
     if (!output) {

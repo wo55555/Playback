@@ -3,6 +3,7 @@
 #include "playback/core/format/PlaybackArchiveReader.h"
 #include "playback/core/format/PlaybackMeta.h"
 #include "playback/core/format/ReplayCompatibility.h"
+#include "playback/core/protocol/PacketModels.h"
 #include "playback/core/replay/DeferredSeekMoveCoalescer.h"
 #include "playback/core/replay/EntityPoseInterpolation.h"
 #include "playback/core/replay/ReplayChunkSchedule.h"
@@ -12,11 +13,9 @@
 #include "playback/core/replay/ReplayMemorySoundCache.h"
 #include "playback/core/replay/ReplayModDataRouter.h"
 #include "playback/core/replay/ReplaySampleTime.h"
+#include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/replay/WorldDriverTypes.h"
 #include "playback/keyframe/CameraRenderState.h"
-#include "playback/ports/IReplaySession.h"
-#include "playback/ports/PacketModels.h"
-#include "playback/ports/ZipArchive.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -36,7 +35,7 @@ namespace playback::core::replay {
 
 struct TerrainCoverage {
     std::set<std::tuple<int32_t, int32_t, int32_t>>                    levelChunks;
-    std::unordered_set<ports::SubChunkCoord, ports::SubChunkCoordHash> subChunks;
+    std::unordered_set<protocol::SubChunkCoord, protocol::SubChunkCoordHash> subChunks;
 };
 
 class WorldDriver;
@@ -53,7 +52,6 @@ public:
     ReplayArchiveDispatch& operator=(ReplayArchiveDispatch&&)      = delete;
 
     [[nodiscard]] bool open(
-        ports::IZipArchive&          zip,
         std::filesystem::path const& filePath,
         std::string_view             runtimeGameVersion,
         int                          runtimeProtocolVersion,
@@ -120,12 +118,12 @@ public:
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleEntityAnchor(ReplaySampleTime const& time, std::string_view choice) const;
     [[nodiscard]] std::optional<int64_t>               resolveSubjectRawId(std::string_view choice) const;
-    [[nodiscard]] std::vector<ports::ReplayPlayerInfo> replayPlayers() const;
-    [[nodiscard]] std::vector<ports::ReplayEntityInfo> replayEntities() const;
+    [[nodiscard]] std::vector<ReplayPlayerInfo> replayPlayers() const;
+    [[nodiscard]] std::vector<ReplayEntityInfo> replayEntities() const;
     [[nodiscard]] std::vector<WorldEntitySnapshot>     snapshotWorldEntities() const;
 
 private:
-    friend class ReplayEngine;
+    friend class Replayer;
 
     // EntityPoseHistory is move-only. For engine-owned archives, retain only the writes since
     // publication so the retired sampling buffer can catch up outside the session lock.
@@ -193,7 +191,6 @@ private:
     [[nodiscard]] std::optional<keyframe::CameraRenderState>
     sampleRecordedPose(int64_t actorUniqueId, ReplaySampleTime const& time, bool recorder) const;
 
-    ports::IZipArchive*               mZip{nullptr};
     format::PlaybackArchiveReader     mReader;
     format::ReplayCompatibilityReport mCompatibilityReport{};
     bool                              mUsingPersistentChunks{false};

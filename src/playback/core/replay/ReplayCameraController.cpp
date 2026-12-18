@@ -78,7 +78,7 @@ void ReplayCameraController::setFullscreenNativeControl(bool enabled, bool suppr
 
 bool ReplayCameraController::isFullscreenNativeControl() const noexcept { return mFullscreenNativeControl; }
 
-void ReplayCameraController::syncFreeCameraFromLivePose(ports::LivePose const& live) noexcept {
+void ReplayCameraController::syncFreeCameraFromLivePose(LivePose const& live) noexcept {
     if (!live.valid) {
         return;
     }
@@ -150,8 +150,8 @@ void ReplayCameraController::setFollowThirdPerson(bool thirdPerson) noexcept {
     mFollowThirdPerson = thirdPerson;
 }
 
-ports::OrbitCameraSnapshot ReplayCameraController::thirdPersonOrbitSnapshot() const noexcept {
-    return ports::OrbitCameraSnapshot{
+OrbitCameraSnapshot ReplayCameraController::thirdPersonOrbitSnapshot() const noexcept {
+    return OrbitCameraSnapshot{
         .offset   = mOrbitOffset,
         .distance = mOrbitDist,
         .yaw      = mOrbitYaw,
@@ -261,9 +261,9 @@ keyframe::CameraRenderState ReplayCameraController::orbitCameraPose(
     return clipCameraPose(orbitPose.anchor, orbitPose.camera, clipRayFn);
 }
 
-ports::CapturedCameraPose ReplayCameraController::captureClientCamera(
+CapturedCameraPose ReplayCameraController::captureClientCamera(
     std::optional<keyframe::CameraRenderState> const& followedAnchor,
-    ports::LivePose const&                            livePose,
+    LivePose const&                            livePose,
     CameraRayClipFn const&                            clipRayFn
 ) const noexcept {
     if (mFollowingRecordedPlayer && followedAnchor.has_value()) {
@@ -272,11 +272,11 @@ ports::CapturedCameraPose ReplayCameraController::captureClientCamera(
             pose = orbitCameraPose(*followedAnchor, clipRayFn);
         }
         pose.fov = anchorFov(followedAnchor->fov, mFreePose.fov);
-        return ports::CapturedCameraPose{pose.x, pose.y, pose.z, pose.yaw, pose.pitch, pose.roll, pose.fov};
+        return CapturedCameraPose{pose.x, pose.y, pose.z, pose.yaw, pose.pitch, pose.roll, pose.fov};
     }
 
     if (mFullscreenNativeControl && livePose.valid) {
-        return ports::CapturedCameraPose{
+        return CapturedCameraPose{
             livePose.x,
             livePose.y,
             livePose.z,
@@ -289,11 +289,11 @@ ports::CapturedCameraPose ReplayCameraController::captureClientCamera(
 
     if (mHasAppliedPose) {
         auto const& p = mLastAppliedPose;
-        return ports::CapturedCameraPose{p.x, p.y, p.z, p.yaw, p.pitch, p.roll, p.fov};
+        return CapturedCameraPose{p.x, p.y, p.z, p.yaw, p.pitch, p.roll, p.fov};
     }
 
     if (livePose.valid) {
-        return ports::CapturedCameraPose{
+        return CapturedCameraPose{
             livePose.x,
             livePose.y,
             livePose.z,
@@ -304,7 +304,7 @@ ports::CapturedCameraPose ReplayCameraController::captureClientCamera(
         };
     }
 
-    return ports::CapturedCameraPose{
+    return CapturedCameraPose{
         mFreePose.x,
         mFreePose.y,
         mFreePose.z,
@@ -322,7 +322,7 @@ ReplayCameraController::FrameCameraOutput ReplayCameraController::evaluateFrame(
     std::optional<keyframe::CameraRenderState> const& followedAnchor,
     std::function<std::optional<keyframe::CameraRenderState>(ReplaySampleTime const&, std::string const&)> const&
                            sampleEntityFn,
-    ports::LivePose const& livePose,
+    LivePose const& livePose,
     PreSampledPreview      preSampledPreview,
     CameraRayClipFn const& clipRayFn,
     std::optional<int64_t> resolvedSubjectId

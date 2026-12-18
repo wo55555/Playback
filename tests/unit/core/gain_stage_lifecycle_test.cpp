@@ -1,4 +1,4 @@
-#include "playback/core/audio/GainStageLifecycle.h"
+#include "playback/audio/GainStageLifecycle.h"
 
 #include <array>
 #include <cstdint>

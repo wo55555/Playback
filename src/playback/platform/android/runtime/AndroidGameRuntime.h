@@ -3,20 +3,19 @@
 #include "playback/core/camera/CameraProjectionQueue.h"
 #include "playback/core/recording/ClientTickDeduplicator.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
+#include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/core/replay/SeekFreezeController.h"
-#include "playback/core/runtime/OfflineTickGate.h"
+#include "playback/core/replay/OfflineTickGate.h"
 #include "playback/core/ui/RecordingHudModel.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/exporting/OfflineRenderTimeState.h"
+#include "playback/game/Client.h"
 #include "playback/game/View.h"
 #include "playback/game/World.h"
 #include "playback/platform/android/runtime/AndroidGameAnchors.h"
 #include "playback/platform/android/runtime/AndroidWeatherPin.h"
 #include "playback/platform/android/runtime/LocalDimensionReadLatch.h"
-#include "playback/ports/IGameRuntime.h"
-#include "playback/ports/IWorldPicker.h"
-#include "playback/state/EditorState.h"
 
 #include <array>
 #include <atomic>
@@ -28,7 +27,6 @@
 #include <mutex>
 #include <optional>
 #include <queue>
-#include <set>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -40,19 +38,58 @@
 
 namespace playback::platform::android {
 
-struct AndroidLivePose {
-    float x{0.0f};
-    float y{70.0f};
-    float z{0.0f};
-    float yaw{0.0f};
-    float pitch{0.0f};
-    float fov{70.0f};
-    bool  valid{false};
-    bool  hasPosition{false};
-    bool  hasRotation{false};
-    bool  hasFov{false};
-    bool  hasGrounded{false};
-    bool  onGround{true};
+using AndroidLivePose = game::PlayerPose;
+
+struct ActiveWorldIdentity {
+    uint64_t    worldSessionId{};
+    std::string levelId, worldName;
+    bool        inServer{};
+};
+
+struct LocalIdentitySnapshot {
+    uint64_t                       worldSessionId{};
+    bool                           playerAvailable{};
+    std::optional<int64_t>         uniqueId;
+    std::optional<uint64_t>        runtimeId;
+    std::optional<game::UuidBytes> uuid;
+    [[nodiscard]] bool             isValid() const noexcept {
+        return worldSessionId && playerAvailable && uniqueId && *uniqueId && *uniqueId != -1 && runtimeId && *runtimeId
+            && *runtimeId != UINT64_MAX;
+    }
+};
+
+struct DimensionTransitionSnapshot {
+    int32_t localDimensionId{-1};
+    bool    playerAvailable{}, clientAvailable{}, waitingForAck{}, loadingScreenVisible{}, readyToRender{};
+};
+
+struct DimensionTeleportRequest {
+    uint64_t                        generation{};
+    int32_t                         targetDimensionId{-1};
+    bool                            relocateWithinDimension{};
+    std::optional<game::PlayerPose> targetPose;
+    struct Cancellation {
+        std::shared_ptr<std::atomic_bool> state;
+        [[nodiscard]] bool                isCancelled() const noexcept { return state && state->load(); }
+    } cancellation;
+};
+struct DimensionTeleportResult {
+    enum class Status { Succeeded, Failed, Cancelled };
+    uint64_t generation{};
+    Status   status{Status::Failed};
+};
+using DimensionCompletion = std::function<void(DimensionTeleportResult)>;
+
+struct PersistentBlockApplyResult {
+    uint32_t applied{}, wrongDimension{}, deferred{}, dropped{};
+};
+
+// View supplies level names as an additional check for queued native writes.
+struct EnvironmentGuard {
+    game::WorldGuard world{};
+    std::string      expectedLevelId, expectedWorldName;
+    EnvironmentGuard() = default;
+    EnvironmentGuard(uint64_t generation, uint64_t session, std::string levelId, std::string worldName);
 };
 
 struct AndroidRuntimeStatus {
@@ -118,12 +155,12 @@ struct SoundSystemFmodTargets {
 class AndroidGameRuntime {
 public:
     using TickCallback              = std::function<bool(int tickDelta, uint32_t packetsDelta)>;
-    using PacketRecordCallback      = ports::IGameRuntime::InboundPacketObserver;
+    using PacketRecordCallback      = std::function<void(game::PacketView const&)>;
     using MemorySoundRecordCallback = std::function<void(std::string_view, char const*, size_t)>;
     using WorldExitCallback         = std::function<void()>;
-    using EnvApplyCallback          = ports::IGameRuntime::EnvApplyCallback;
+    using EnvApplyCallback          = std::function<void(bool)>;
     using SeekFreezeInputProvider   = std::function<core::replay::SeekFreezeInputs()>;
-    using WorldEntitiesProvider     = std::function<std::optional<std::vector<ports::WorldEntitySnapshot>>()>;
+    using WorldEntitiesProvider     = std::function<std::optional<std::vector<core::replay::WorldEntitySnapshot>>()>;
 
     // Matches libc++ std::shared_ptr<void> layout (16 bytes) with a non-trivial destructor
     // so AAPCS64 returns via x8 without mutating reference counts in packet creation detours.
@@ -202,7 +239,6 @@ public:
     // Path and audio bytes are borrowed for the duration of the callback.
     void setMemorySoundRecordCallback(MemorySoundRecordCallback cb);
     void setWorldExitCallback(WorldExitCallback cb);
-    void setWorldEntitiesProvider(WorldEntitiesProvider provider);
     void setRecordingPacketsActive(bool active);
     void setReplayIsolation(bool active, bool worldJoined, bool suppressServerSubTick);
 
@@ -219,35 +255,27 @@ public:
         return mSubChunkRequestCount.load(std::memory_order_acquire);
     }
     [[nodiscard]] uint64_t updateTickCount() const noexcept { return mUpdateTicks.load(std::memory_order_acquire); }
-    [[nodiscard]] std::vector<std::string>     takePendingSubChunkRequests();
-    [[nodiscard]] std::filesystem::path        worldsRootPath() const;
-    [[nodiscard]] AndroidLivePose              readLivePose() const noexcept;
-    [[nodiscard]] uint64_t                     worldSessionId() const noexcept;
-    [[nodiscard]] ports::ActiveWorldIdentity   activeWorldIdentity() const;
-    [[nodiscard]] ports::LocalIdentitySnapshot readLocalIdentity() const;
-    [[nodiscard]] bool                         isClientTickReady() const noexcept;
-    [[nodiscard]] bool                         hasIndependentClientTick() const noexcept {
+    [[nodiscard]] std::filesystem::path worldsRootPath() const;
+    [[nodiscard]] AndroidLivePose       readLivePose() const noexcept;
+    [[nodiscard]] uint64_t              worldSessionId() const noexcept;
+    [[nodiscard]] ActiveWorldIdentity   activeWorldIdentity() const;
+    [[nodiscard]] LocalIdentitySnapshot readLocalIdentity() const;
+    [[nodiscard]] bool                  isClientTickReady() const noexcept;
+    [[nodiscard]] bool                  hasIndependentClientTick() const noexcept {
         return mClientInstanceOnTickHooked.load(std::memory_order_acquire);
     }
-    [[nodiscard]] std::string currentTopScreen() const;
-    [[nodiscard]] bool        hasScreenPreviewHooks() const noexcept;
-    [[nodiscard]] bool        isOnGameThread() const noexcept;
-    bool                      popTopScreenIfExpected(std::string_view expected);
-    [[nodiscard]] bool        hasEntity(int64_t uniqueId) const;
-    [[nodiscard]] bool        hasBlockEntity(int32_t x, int32_t y, int32_t z) const;
-    [[nodiscard]] bool        hasBlockRaycastHooks() const noexcept;
-    [[nodiscard]] std::optional<ports::RuntimeVec3>
-    clipCameraRay(ports::RuntimeVec3 anchor, ports::RuntimeVec3 target) const;
+    [[nodiscard]] std::string               currentTopScreen() const;
+    [[nodiscard]] bool                      hasScreenPreviewHooks() const noexcept;
+    [[nodiscard]] bool                      isOnGameThread() const noexcept;
+    bool                                    popTopScreenIfExpected(std::string_view expected);
+    [[nodiscard]] bool                      hasBlockRaycastHooks() const noexcept;
+    [[nodiscard]] std::optional<game::Vec3> clipCameraRay(game::Vec3 anchor, game::Vec3 target) const;
     [[nodiscard]] std::optional<std::array<int, 3>>
     pickBlock(std::array<float, 3> const& origin, std::array<float, 3> const& direction, float maxDistance) const;
-    [[nodiscard]] uint64_t
-    requestBlockPick(std::array<float, 3> const& origin, std::array<float, 3> const& direction, float maxDistance);
-    [[nodiscard]] ports::BlockPickResult pollBlockPick(uint64_t token) const;
-    [[nodiscard]] std::string            currentMajorLine() const;
+    [[nodiscard]] std::string currentMajorLine() const;
 
     void enqueueGameThreadCallback(std::function<void()> fn);
     bool injectPacketOnGameThread(uint16_t packetId, std::string_view payload);
-    bool injectPacket(uint16_t packetId, std::string_view payload);
 
     [[nodiscard]] bool         isPacketCodecReady() const noexcept;
     [[nodiscard]] RawSharedPtr createNativePacket(uint16_t packetId) const noexcept;
@@ -257,8 +285,6 @@ public:
     [[nodiscard]] void*        mcNewFn() const noexcept;
     [[nodiscard]] void*        mcDeleteFn() const noexcept;
 
-    [[nodiscard]] std::optional<game::CameraPose> captureClientCamera() const;
-    [[nodiscard]] bool syncObserverPosition(game::CameraPose const& pose, uint64_t sessionId, int32_t dimensionId);
     [[nodiscard]] bool resetMovementCorrection() noexcept;
     [[nodiscard]] int  localViewSampleRate() const noexcept;
 
@@ -266,49 +292,33 @@ public:
     [[nodiscard]] bool hasSubChunkRequestBinding() const noexcept;
     [[nodiscard]] bool hasChunkDirtyBinding() const noexcept;
     [[nodiscard]] bool hasResidentChunk(int32_t dimensionId, int32_t chunkX, int32_t chunkZ) const noexcept;
-    [[nodiscard]] bool applyNativeSubChunkPayload(game::SubChunkPayload const& payload);
     [[nodiscard]] bool
     notifySubChunkRequestManager(int32_t dimensionId, int32_t chunkX, int32_t chunkZ, int8_t subChunkY);
     [[nodiscard]] bool markChunkDirty(int32_t dimensionId, int32_t chunkX, int32_t chunkZ);
 
-    [[nodiscard]] bool                                      hasRegistryBinding() const noexcept;
-    [[nodiscard]] bool                                      hasDimensionProfileBinding() const noexcept;
-    [[nodiscard]] std::optional<game::SerializedPacketData> latestStartGamePacket() const;
-    [[nodiscard]] std::optional<game::SerializedPacketData> latestItemRegistryPacket() const;
-    [[nodiscard]] std::optional<game::SerializedPacketData> latestDimensionDataPacket() const;
+    [[nodiscard]] bool hasRegistryBinding() const noexcept;
+    [[nodiscard]] bool hasDimensionProfileBinding() const noexcept;
     [[nodiscard]] std::pair<int32_t, int32_t>
-                       readDimensionHeightRange(int32_t dimensionId, bool* outDegraded = nullptr) const noexcept;
-    [[nodiscard]] bool applyDimensionDataPacketOnGameThread(std::string_view payload);
+    readDimensionHeightRange(int32_t dimensionId, bool* outDegraded = nullptr) const noexcept;
 
-    [[nodiscard]] bool                                     hasWorldSnapshotBinding() const noexcept;
-    [[nodiscard]] std::vector<std::pair<int32_t, int32_t>> enumerateLoadedChunkColumns(
-        int32_t dimensionId,
-        int32_t centerChunkX,
-        int32_t centerChunkZ,
-        int32_t radiusChunks
-    ) const;
-    [[nodiscard]] std::optional<game::SerializedPacketData>
+    [[nodiscard]] bool hasWorldSnapshotBinding() const noexcept;
+    [[nodiscard]] std::optional<game::Packet>
     serializeLiveLevelChunkPacket(int32_t dimensionId, int32_t chunkX, int32_t chunkZ) const;
-    [[nodiscard]] std::vector<game::SerializedPacketData>
+    [[nodiscard]] std::vector<game::Packet>
     serializeLiveSubChunkPackets(int32_t dimensionId, int32_t chunkX, int32_t chunkZ) const;
-    [[nodiscard]] std::optional<std::string>
-    serializeLiveLocalPlayerPacket(game::LocalPlayerRemapData const& remapSpec) const;
 
-    [[nodiscard]] bool hasActorEnumerationBinding() const noexcept;
-    [[nodiscard]] std::vector<game::LiveActorSnapshot>
-    enumerateLiveActorsOnGameThread(int32_t expectedDimensionId) const;
-    [[nodiscard]] std::vector<game::SerializedPacketData>
-    captureLiveActorSpawnPackets(int32_t expectedDimensionId, game::LocalPlayerRemapData const& remapSpec) const;
-    [[nodiscard]] bool applyEntityMoveSampleOnGameThread(game::EntityMoveSampleData const& sample);
+    [[nodiscard]] bool                          hasActorEnumerationBinding() const noexcept;
+    [[nodiscard]] std::vector<game::ActorState> enumerateLiveActorsOnGameThread(int32_t expectedDimensionId) const;
+    [[nodiscard]] bool applyEntityMoveSampleOnGameThread(core::format::EntityMoveSample const& sample);
     [[nodiscard]] bool resetEntityInterpolationOnGameThread(uint64_t runtimeId);
 
     [[nodiscard]] bool hasPersistentBlockHooks() const noexcept;
     [[nodiscard]] bool hasPersistentItemHooks() const noexcept;
-    [[nodiscard]] ports::PersistentBlockApplyResult
+    [[nodiscard]] PersistentBlockApplyResult
                        applyPersistentBlockUpdatesOnGameThread(core::format::PersistentBlockUpdates const& batch);
     [[nodiscard]] bool applyPersistentItemUpdateOnGameThread(core::format::PersistentItemUpdateEntry const& entry);
 
-    using LaunchWorldCallback = ports::IGameRuntime::LaunchWorldCallback;
+    using LaunchWorldCallback = std::function<void(bool, std::string)>;
     void launchReplayWorldAsync(std::string levelId, core::replay::ReplayWorldSpec spec, LaunchWorldCallback onResult);
     void cancelPendingWorldLaunch();
     void requestLeaveGameAsync();
@@ -369,7 +379,6 @@ public:
     [[nodiscard]] bool hasPendingExportViewportRestore() const noexcept;
 
     void                   clearReplayParticlesOnGameThread() noexcept;
-    void                   requestClearReplayParticles();
     bool                   setRenderChunkHooksEnabled(bool enable);
     [[nodiscard]] bool     isRenderChunkHooksInstalled() const noexcept;
     [[nodiscard]] uint64_t renderChunkRebuildCount() const noexcept;
@@ -442,33 +451,27 @@ public:
     void setSimTimeScale(float scale);
 
     // Replay environment. Weather targets follow the observed local dimension.
-    void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback onComplete = {}, ports::WorldWriteGuard const& guard = {});
+    void applyWorldTimeAsync(int32_t ticks, EnvApplyCallback onComplete = {}, EnvironmentGuard const& guard = {});
     void setLevelSimPaused(bool paused);
     void pinWeatherAsync(
-        float                         rain,
-        float                         lightning,
-        float                         fog,
-        bool                          writeFog,
-        EnvApplyCallback              onComplete = {},
-        ports::WorldWriteGuard const& guard      = {}
+        float                   rain,
+        float                   lightning,
+        float                   fog,
+        bool                    writeFog,
+        EnvApplyCallback        onComplete = {},
+        EnvironmentGuard const& guard      = {}
     );
-    void setDaylightCycleStoppedAsync(
-        bool                          stopped,
-        EnvApplyCallback              onComplete = {},
-        ports::WorldWriteGuard const& guard      = {}
-    );
+    void
+    setDaylightCycleStoppedAsync(bool stopped, EnvApplyCallback onComplete = {}, EnvironmentGuard const& guard = {});
     [[nodiscard]] int32_t readLocalDimensionId() const noexcept;
     // True only after readLocalDimensionId has returned >= 0 once in the current world session.
-    [[nodiscard]] bool                               hasObservedLocalDimension() const noexcept;
-    [[nodiscard]] bool                               isDimensionTransitionScreenVisible() const noexcept;
-    [[nodiscard]] ports::DimensionTransitionSnapshot readDimensionTransitionSnapshot() const noexcept;
-    void
-    requestDimensionTeleport(ports::DimensionTeleportRequest request, ports::IDimensionRuntime::Completion completion);
+    [[nodiscard]] bool                        hasObservedLocalDimension() const noexcept;
+    [[nodiscard]] bool                        isDimensionTransitionScreenVisible() const noexcept;
+    [[nodiscard]] DimensionTransitionSnapshot readDimensionTransitionSnapshot() const noexcept;
+    void               requestDimensionTeleport(DimensionTeleportRequest request, DimensionCompletion completion);
     [[nodiscard]] bool sendDimensionChangeAck();
     // Zero until the game thread observes a valid scale and reciprocal.
     [[nodiscard]] float gameGuiScale() const noexcept;
-
-    [[nodiscard]] std::vector<state::ViewportEntityView> queryWorldEntities() const;
 
     bool         onClientInstanceUpdate(void* ci, bool a, bool b);
     void         onLevelTick(void* level);
@@ -594,13 +597,13 @@ private:
     void drainGameTasks(void* ci);
     void applyExportThrottling(void* ci);
     // Game thread only. Reads the WeakRef sret and discards it; the control block is not released.
-    [[nodiscard]] bool passesWorldWriteGuardOnGameThread(ports::WorldWriteGuard const& guard, void* level) const;
+    [[nodiscard]] bool passesWorldWriteGuardOnGameThread(EnvironmentGuard const& guard, void* level) const;
     [[nodiscard]] bool pinWeatherOnGameThread(void* level, float rain, float lightning) noexcept;
     void*              pollTopScreenName(void* ci);
     void*              localBlockSourceOnGameThread() const;
     bool               syncMcUpdateGraphicsHookLocked();
     struct CameraRay {
-        ports::RuntimeVec3 anchor, target;
+        game::Vec3 anchor, target;
     };
     std::optional<float> clipDistanceOnGameThread(CameraRay const& ray) const;
     void                 processPendingCameraRay();
@@ -617,12 +620,13 @@ private:
     ) const;
     void processPendingBlockPick();
     void clearBlockPickState();
+    void publishPacket(uint16_t id, game::PacketDirection direction, std::string_view payload, void const* packet);
     struct PendingDimensionTeleport {
-        ports::DimensionTeleportRequest      request;
-        ports::IDimensionRuntime::Completion completion;
-        std::array<uint64_t, 2>              uuid;
-        int32_t                              fromDim;
-        void*                                serverLevel;
+        DimensionTeleportRequest request;
+        DimensionCompletion      completion;
+        std::array<uint64_t, 2>  uuid;
+        int32_t                  fromDim;
+        void*                    serverLevel;
     };
     void updateLocalDimensionSnapshot(void* ci) noexcept;
     void clearDimensionRuntime(bool endSession);
@@ -766,27 +770,6 @@ private:
     std::mutex               mPendingSubChunkRequestsMutex;
     std::vector<std::string> mPendingSubChunkRequests;
 
-    mutable std::mutex                        mConfigPacketCacheMutex;
-    std::optional<game::SerializedPacketData> mLatestStartGamePacket;
-    std::optional<game::SerializedPacketData> mLatestItemRegistryPacket;
-    std::optional<game::SerializedPacketData> mLatestDimensionDataPacket;
-
-    mutable std::mutex                                                 mObservedChunksMutex;
-    std::unordered_map<int32_t, std::set<std::pair<int32_t, int32_t>>> mObservedChunks;
-
-    // Renderer samples before applying the replay camera override.
-    mutable std::mutex               mNativeCameraMutex;
-    std::optional<core::model::Vec3> mNativeCameraEye;
-    std::optional<float>             mNativeCameraFov;
-
-    struct PendingObserverSync {
-        game::CameraPose pose{};
-        uint64_t         sessionId{0};
-        int32_t          dimensionId{-1};
-    };
-    mutable std::mutex                 mObserverSyncMutex;
-    std::optional<PendingObserverSync> mPendingObserverSync;
-
     mutable std::mutex mPoseMutex;
     AndroidLivePose    mLivePose{};
 
@@ -826,11 +809,10 @@ private:
     std::optional<float>                  mCachedClipDistance;
     std::chrono::steady_clock::time_point mCachedRayTime{};
 
-    mutable std::mutex                                   mBlockPickMutex;
-    uint64_t                                             mNextBlockPickToken{1};
-    std::optional<BlockPickRequest>                      mPendingBlockPick;
-    uint64_t                                             mInProgressBlockPickToken{0};
-    std::unordered_map<uint64_t, ports::BlockPickResult> mCompletedBlockPick;
+    mutable std::mutex                                  mBlockPickMutex;
+    std::optional<BlockPickRequest>                     mPendingBlockPick;
+    uint64_t                                            mInProgressBlockPickToken{0};
+    std::unordered_map<uint64_t, game::BlockPickResult> mCompletedBlockPick;
 
     mutable std::mutex    mWorldsPathMutex;
     std::filesystem::path mWorldsBasePath;

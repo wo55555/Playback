@@ -16,6 +16,11 @@
 namespace playback::platform::android {
 namespace fs = std::filesystem;
 
+AndroidJniBridge& AndroidJniBridge::instance() noexcept {
+    static AndroidJniBridge bridge;
+    return bridge;
+}
+
 AndroidJniBridge::AndroidJniBridge(void* javaVm) noexcept : mJavaVm(javaVm) {}
 AndroidJniBridge::AndroidJniBridge(AndroidJniBridge&& other) noexcept : mJavaVm(other.mJavaVm.exchange(nullptr)) {}
 AndroidJniBridge& AndroidJniBridge::operator=(AndroidJniBridge&& other) noexcept {

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/ports/AudioFileDecoder.h"
+#include "playback/media/AudioFileDecoder.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -19,13 +19,13 @@ namespace playback::audio::external {
     uint64_t                     maxFramesAt48k
 );
 
-class AvAudioFileDecoder final : public ports::IAudioFileDecoder {
+class AvAudioFileDecoder final {
 public:
     [[nodiscard]] std::optional<std::string> decodeFile(
         std::filesystem::path const& filePath,
-        ports::DecodedPcmStream&     outStream,
+        media::DecodedPcmStream&     outStream,
         uint64_t                     maxFramesAt48k
-    ) const override;
+    ) const;
 };
 
 } // namespace playback::audio::external

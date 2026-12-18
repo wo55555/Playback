@@ -1,7 +1,7 @@
 #include "EditorTheme.h"
 
 #include "playback/core/ui/ThemeSpec.h"
-#include "playback/ui/theme/Theme.h"
+#include "playback/ui/foundation/Theme.h"
 
 #include "imgui.h"
 

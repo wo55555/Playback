@@ -1,10 +1,10 @@
 #pragma once
 
 #include "playback/core/format/ReplayCompatibility.h"
+#include "playback/core/replay/ReplayTypes.h"
 #include "playback/exporting/ExportTypes.h"
 #include "playback/keyframe/CameraRenderState.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
-#include "playback/ports/IReplaySession.h"
 #include "playback/state/ReplayBrowserState.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 
@@ -31,7 +31,7 @@ struct EditorHistoryEvent {
     size_t                 steps{1};
 };
 
-struct EditorCapabilities : ports::ReplaySessionCapabilities {
+struct EditorCapabilities : core::replay::ReplaySessionCapabilities {
     bool cameraEditing{};
     bool videoEditing{};
     bool videoExport{};
@@ -88,7 +88,7 @@ struct EditorState {
     bool                                    followThirdPerson{};
     bool                                    replayHasServerResourcePacks{};
     bool                                    loadedWithServerResourcePacksDisabled{};
-    ports::ServerResourcePackStatus         serverResourcePackStatus{ports::ServerResourcePackStatus::None};
+    core::replay::ServerResourcePackStatus  serverResourcePackStatus{core::replay::ServerResourcePackStatus::None};
     bool                                    disableServerResourcePacks{};
     std::string                             recordedGameVersion;
     core::format::ReplayCompatibilityReport compatibilityReport{};

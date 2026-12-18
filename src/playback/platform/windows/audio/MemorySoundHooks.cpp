@@ -2,12 +2,12 @@
 
 #include "playback/audio/AudioHooks.h"
 #include "playback/audio/FmodMinimal.h"
-#include "playback/platform/windows/game/sym/GameSymbols.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/Services.h"
-#include "playback/platform/windows/recording/WindowsNativeCaptureEvents.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/platform/windows/game/sym/GameSymbols.h"
+#include "playback/platform/windows/mc/Context.h"
 #include "playback/profiles/ActiveProfile.h"
+#include "playback/utils/Log.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -85,21 +85,11 @@ void recordMemorySoundIfActive(
     bool                isTTS
 ) {
     if (gReplayingMemorySound || data == nullptr || dataSize == 0 || dataSize > MaxMemorySoundBytes) return;
-    auto& events = platform::windows::recording::WindowsNativeCaptureEvents::instance();
-    if (events.isCaptureActive() && !events.isCapturePaused()) {
-        events.emitMemorySound(
-            soundName.getUtf8StringView(),
-            data,
-            static_cast<std::size_t>(dataSize),
-            is3D,
-            minDistance,
-            maxDistance,
-            volume,
-            pitch,
-            useLegacyMaxDistance,
-            isTTS
-        );
-    }
+    platform::windows::mc::dispatchMemorySound({
+        {}, soundName.getUtf8StringView(),
+        {reinterpret_cast<std::uint8_t const*>(data), static_cast<std::size_t>(dataSize)},
+        is3D, minDistance, maxDistance, volume, pitch, useLegacyMaxDistance, isTTS
+    });
 }
 
 template <typename T>
@@ -379,13 +369,19 @@ bool hookMemorySoundsImpl(bool enable) {
             if constexpr (HasDirectPlayFromMemory<T>) {
                 if (SoundEnginePlayFromMemoryHook<T>::hook() != 0) return false;
             } else {
-                ports::logWarn("Memory sound hooks: SoundEngine::playFromMemory unavailable on this build");
+                playback::log::warn(
+                    playback::game::activeContext(),
+                    "Memory sound hooks: SoundEngine::playFromMemory unavailable on this build"
+                );
                 return false;
             }
         } else {
             auto* const target = resolvePlayFromMemoryTarget(profiles::kActiveProfile.audioHooks);
             if (!target || !detour) {
-                ports::logWarn("Memory sound hooks: SoundEngine::playFromMemory unavailable on this build");
+                playback::log::warn(
+                    playback::game::activeContext(),
+                    "Memory sound hooks: SoundEngine::playFromMemory unavailable on this build"
+                );
                 return false;
             }
             gPlayFromMemoryTarget.store(target, std::memory_order_release);
@@ -412,7 +408,7 @@ bool hookMemorySoundsImpl(bool enable) {
         }
         if (!removed) {
             originLock.unlock();
-            ports::logWarn("Unable to remove SoundEngine::playFromMemory hook");
+            playback::log::warn(playback::game::activeContext(), "Unable to remove SoundEngine::playFromMemory hook");
             return false;
         }
         gMemorySoundHooked.store(false, std::memory_order_release);

@@ -1,11 +1,10 @@
-#include "WindowsNativeCaptureEvents.h"
 #include "WindowsRecordingHooksInternal.h"
 
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/Services.h"
-#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
-#include "playback/ports/PlatformHost.h"
-#include "playback/profiles/ActiveProfile.h"
+#include "playback/core/replay/ReplayWorldSpec.h"
+#include "playback/platform/windows/mc/Context.h"
+#include "playback/utils/Log.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -47,16 +46,13 @@
 #include <variant>
 
 namespace playback::platform::windows::recording {
-using namespace playback::replay;
 
 namespace {
 
 struct ClientWorldHookState {
-    bool dimensionConstructor{};
     bool levelChunk{};
     bool subChunk{};
     bool setTime{};
-    bool completion{};
     bool predictedSound{};
     bool actorSound{};
     bool endTick{};
@@ -116,21 +112,11 @@ void recordSynthesizedSoundEvent(
     BinaryStream stream;
     sound.write(stream);
     auto const mode = soundSerializationMode(sound);
-    WindowsNativeCaptureEvents::instance()
-        .emitSynthesizedPacket(static_cast<uint16_t>(sound.getId()), std::move(stream.mBuffer), mode);
-}
-
-void onClientChunkCompleted(ChunkPos const& pos, Dimension const& dimension) {
-    // Integrated server dimensions share this hook in local worlds; only client chunks belong to recorder/replay state.
-    if (!dimension.mLevel.isClientSide()) return;
-    try {
-        WindowsNativeCaptureEvents::instance().onCompletedChunk(pos, dimension);
-    } catch (std::exception const& exception) {
-        ports::logWarn("Unable to capture completed chunk ({}, {}): {}", pos.x, pos.z, exception.what());
-    } catch (...) {
-        ports::logWarn("Unable to capture completed chunk ({}, {})", pos.x, pos.z);
-    }
-    if (auto* replayBridge = tryActiveReplayHookBridge()) replayBridge->onLevelChunkHandled(pos, dimension);
+    game::PacketView event{};
+    event.packetId = static_cast<uint32_t>(sound.getId());
+    event.payload = stream.mBuffer;
+    event.serializationMode = mode;
+    game::native::dispatchPacket(game::activeContext(), event, &sound);
 }
 
 void onClientPredictedSound(
@@ -141,40 +127,9 @@ void onClientPredictedSound(
     bool                        isGlobal,
     std::optional<Vec3> const&  fireAtPosition
 ) {
-    auto& events = WindowsNativeCaptureEvents::instance();
-    if (!events.isCaptureActive() || events.isCapturePaused()) return;
+    if (mc::captureMode() != game::PacketCaptureMode::Recording) return;
     recordSynthesizedSoundEvent(soundValue, pos, data, actor, isGlobal, fireAtPosition);
 }
-
-template <typename T = ClientNetworkHandler>
-struct WindowsPlaybackClientChunkHandledHook : game::MemberHookBase<
-                                                   WindowsPlaybackClientChunkHandledHook<T>,
-                                                   T,
-                                                   ll::memory::HookPriority::Normal,
-                                                   void(NetworkIdentifier const&, ChunkPos const&, Dimension const&)> {
-    static auto identifier() { return &T::onChunkHandleCompleted; }
-
-    void detour(NetworkIdentifier const& source, ChunkPos const& pos, Dimension const& dimension) {
-        this->origin(source, pos, dimension);
-        onClientChunkCompleted(pos, dimension);
-    }
-};
-
-// 26.40+ inlines network completion; observe the dimension's loaded-column lifecycle instead.
-template <typename T = Dimension>
-struct WindowsPlaybackDimensionChunkLoadedHook : game::MemberHookBase<
-                                                     WindowsPlaybackDimensionChunkLoadedHook<T>,
-                                                     T,
-                                                     ll::memory::HookPriority::Normal,
-                                                     void(ChunkSource&, LevelChunk&)> {
-    static auto identifier() { return &T::$onChunkLoaded; }
-
-    void detour(ChunkSource& source, LevelChunk& levelChunk) {
-        this->origin(source, levelChunk);
-        // `this` points at the LevelListener base here, so the chunk's own back-reference is the usable Dimension.
-        onClientChunkCompleted(*levelChunk.mPosition, levelChunk.mDimension);
-    }
-};
 
 #if PLAYBACK_HAS_SOUND_EVENT_IDENTIFIER
 template <typename T>
@@ -337,16 +292,6 @@ struct WindowsPlaybackPredictedSoundLegacy7ArgHook : game::MemberHookBase<
     }
 };
 
-bool hookClientWorldChunk(bool enable) {
-    if constexpr (profiles::kActiveProfile.quirks.useDimensionChunkLoadedHook) {
-        return enable ? WindowsPlaybackDimensionChunkLoadedHook<>::hook() == 0
-                      : WindowsPlaybackDimensionChunkLoadedHook<>::unhook();
-    } else {
-        return enable ? WindowsPlaybackClientChunkHandledHook<>::hook() == 0
-                      : WindowsPlaybackClientChunkHandledHook<>::unhook();
-    }
-}
-
 bool hookClientWorldPredictedSound(bool enable) {
 #if PLAYBACK_HAS_SOUND_EVENT_IDENTIFIER
     if constexpr (kHasSoundEventId8Arg<LevelSoundManager>) {
@@ -365,18 +310,6 @@ bool hookClientWorldPredictedSound(bool enable) {
 
 } // namespace
 
-LL_TYPE_INSTANCE_HOOK(
-    WindowsPlaybackDimensionConstructorHook,
-    ll::memory::HookPriority::Normal,
-    Dimension,
-    &Dimension::$ctor,
-    void*,
-    DimensionArguments&& arguments
-) {
-    if (auto* replayBridge = tryActiveReplayHookBridge()) replayBridge->configureReplayDimension(arguments);
-    return origin(std::move(arguments));
-}
-
 // The End of the replay world would run a dragon fight like any other and spawn a dragon. That one is not part of the
 // recording: it shows up in the replay with a boss bar of its own, and the replay refuses the spawn of a recorded
 // actor that has the same runtime id. The fight is taken out for the tick, so it never runs there.
@@ -387,8 +320,7 @@ LL_TYPE_INSTANCE_HOOK(
     &TheEndDimension::$tick,
     void
 ) {
-    auto* replayBridge = tryActiveReplayHookBridge();
-    if (!replayBridge || !replayBridge->isReplayWorldLevelId(mLevel.getLevelId())) {
+    if (!core::replay::isReplayWorldId(mLevel.getLevelId())) {
         origin();
         return;
     }
@@ -407,25 +339,10 @@ LL_TYPE_INSTANCE_HOOK(
     NetworkIdentifier const&          source,
     std::shared_ptr<LevelChunkPacket> packet // NOLINT
 ) {
-    auto* replayBridge = tryActiveReplayHookBridge();
-    if (replayBridge && replayBridge->shouldIsolateChunkPackets()) {
-        replayBridge->captureNetworkContext(*this);
-        if (!packet) {
-            origin(source, packet);
-            return;
-        }
-        if (!replayBridge->isInjectingPacket(packet.get())) {
-            auto const& pos             = *packet->mPos;
-            auto const  packetDimension = static_cast<DimensionType const&>(packet->mDimensionId);
-            if (replayBridge->shouldSuppressNativeChunk(pos, packetDimension)) {
-                return;
-            }
-        }
-
-        origin(source, packet);
-        return;
-    }
-
+    auto& c = game::activeContext();
+    if (c.onOwner()) c.networkHandler = this;
+    auto mode = mc::simulationMode();
+    if (packet && mode.isolated && mode.joined && packet.get() != game::Context::syntheticPacket) return;
     origin(source, packet);
 }
 
@@ -438,42 +355,9 @@ LL_TYPE_INSTANCE_HOOK(
     NetworkIdentifier const& source,
     SubChunkPacket const&    packet
 ) {
-    auto* replayBridge = tryActiveReplayHookBridge();
-    if (replayBridge && replayBridge->shouldIsolateChunkPackets()) {
-        if (replayBridge->isInjectingPacket(&packet)) {
-            origin(source, packet);
-            return;
-        }
-
-        auto        filteredPacket    = packet;
-        auto        suppressedPacket  = packet;
-        auto const& center            = *packet.mCenterPos;
-        auto const  packetDimension   = static_cast<DimensionType const&>(packet.mDimensionType);
-        auto&       filteredEntries   = *filteredPacket.mSubChunkData;
-        auto&       suppressedEntries = *suppressedPacket.mSubChunkData;
-        filteredEntries.clear();
-        filteredEntries.reserve(packet.mSubChunkData->size());
-        suppressedEntries.clear();
-        suppressedEntries.reserve(packet.mSubChunkData->size());
-        for (auto const& entry : *packet.mSubChunkData) {
-            auto const& offset = *entry.mSubChunkPosOffset;
-            if (replayBridge->shouldSuppressNativeChunk(
-                    ChunkPos{center.x + static_cast<int>(offset.mX), center.z + static_cast<int>(offset.mZ)},
-                    packetDimension
-                )) {
-                suppressedEntries.emplace_back(entry);
-            } else {
-                filteredEntries.emplace_back(entry);
-            }
-        }
-
-        if (!suppressedEntries.empty()) {
-            auto level = playback::game::clientLevel();
-            if (level) level->notifySubChunkRequestManager(suppressedPacket);
-        }
-        if (filteredEntries.empty()) return;
-
-        origin(source, filteredPacket);
+    auto mode = mc::simulationMode();
+    if (mode.isolated && mode.joined && &packet != game::Context::syntheticPacket) {
+        if (auto level = game::clientLevel()) level->notifySubChunkRequestManager(packet);
         return;
     }
 
@@ -489,8 +373,7 @@ LL_TYPE_INSTANCE_HOOK(
     NetworkIdentifier const& source,
     SetTimePacket const&     packet
 ) {
-    auto* replayBridge = tryActiveReplayHookBridge();
-    if (replayBridge && replayBridge->isIsolatingReplayWorld() && !replayBridge->isInjectingPacket(&packet)) return;
+    if (mc::isolate(&packet)) return;
     origin(source, packet);
 }
 
@@ -522,11 +405,9 @@ LL_TYPE_INSTANCE_HOOK(
         origin(dimension, type, pos, data, actor, isGlobal);
         return;
     }
-    if (auto* replayBridge = tryActiveReplayHookBridge(); replayBridge && replayBridge->isIsolatingReplayWorld())
-        return;
+    if (mc::simulationMode().isolated) return;
     origin(dimension, type, pos, data, actor, isGlobal);
-    auto& events = WindowsNativeCaptureEvents::instance();
-    if (!events.isCaptureActive() || events.isCapturePaused()) return;
+    if (mc::captureMode() != game::PacketCaptureMode::Recording) return;
     recordSynthesizedSoundEvent(SoundEventValue{type}, pos, data, actor, isGlobal, std::nullopt);
 }
 
@@ -536,12 +417,11 @@ bool hookClientWorld(bool enable) {
     auto& state = clientWorldHookState();
 
     auto allInstalled = [&] {
-        return state.dimensionConstructor && state.levelChunk && state.subChunk && state.setTime && state.completion
+        return state.levelChunk && state.subChunk && state.setTime
             && state.soundHandlersInstalled() && state.endTick;
     };
     auto noneInstalled = [&] {
-        return !state.dimensionConstructor && !state.levelChunk && !state.subChunk && !state.setTime
-            && !state.completion && state.soundHandlersRemoved() && !state.endTick;
+        return !state.levelChunk && !state.subChunk && !state.setTime && state.soundHandlersRemoved() && !state.endTick;
     };
     auto installAdaptive = [](bool& installed, bool (*hookFn)(bool)) {
         if (!installed) installed = hookFn(true);
@@ -551,11 +431,9 @@ bool hookClientWorld(bool enable) {
         if (installed && hookFn(false)) installed = false;
     };
     auto installAll = [&] {
-        return installHookFlag<WindowsPlaybackDimensionConstructorHook>(state.dimensionConstructor)
-            && installHookFlag<WindowsPlaybackLevelChunkHook>(state.levelChunk)
+        return installHookFlag<WindowsPlaybackLevelChunkHook>(state.levelChunk)
             && installHookFlag<WindowsPlaybackSubChunkHook>(state.subChunk)
             && installHookFlag<WindowsPlaybackSetTimeHook>(state.setTime)
-            && installAdaptive(state.completion, &hookClientWorldChunk)
             && installAdaptive(state.predictedSound, &hookClientWorldPredictedSound)
             && installHookFlag<WindowsPlaybackActorSoundHook>(state.actorSound)
             && installHookFlag<WindowsPlaybackEndTickHook>(state.endTick);
@@ -564,11 +442,9 @@ bool hookClientWorld(bool enable) {
         removeHookFlag<WindowsPlaybackEndTickHook>(state.endTick);
         removeHookFlag<WindowsPlaybackActorSoundHook>(state.actorSound);
         removeAdaptive(state.predictedSound, &hookClientWorldPredictedSound);
-        removeAdaptive(state.completion, &hookClientWorldChunk);
         removeHookFlag<WindowsPlaybackSetTimeHook>(state.setTime);
         removeHookFlag<WindowsPlaybackSubChunkHook>(state.subChunk);
         removeHookFlag<WindowsPlaybackLevelChunkHook>(state.levelChunk);
-        removeHookFlag<WindowsPlaybackDimensionConstructorHook>(state.dimensionConstructor);
         return noneInstalled();
     };
 
@@ -576,14 +452,12 @@ bool hookClientWorld(bool enable) {
         if (allInstalled()) return true;
         if (!installAll()) {
             bool removed = removeAll();
-            ports::logError(
-                "Unable to install client world hooks (dimensionConstructor={}, LevelChunk={}, SubChunk={}, "
-                "SetTime={}, completion={}, soundHandlers={}, endTick={}, rollback={})",
-                state.dimensionConstructor,
+            log::error(game::activeContext(),
+                "Unable to install client world hooks (LevelChunk={}, SubChunk={}, "
+                "SetTime={}, soundHandlers={}, endTick={}, rollback={})",
                 state.levelChunk,
                 state.subChunk,
                 state.setTime,
-                state.completion,
                 state.soundHandlersInstalled(),
                 state.endTick,
                 removed
@@ -595,15 +469,13 @@ bool hookClientWorld(bool enable) {
 
     if (!removeAll()) {
         bool restored = installAll();
-        ports::logError(
-            "Unable to remove all client world hooks; runtime restoration={} (dimensionConstructor={}, "
-            "LevelChunk={}, SubChunk={}, SetTime={}, completion={}, soundHandlers={}, endTick={})",
+        log::error(game::activeContext(),
+            "Unable to remove all client world hooks; runtime restoration={} "
+            "(LevelChunk={}, SubChunk={}, SetTime={}, soundHandlers={}, endTick={})",
             restored,
-            state.dimensionConstructor,
             state.levelChunk,
             state.subChunk,
             state.setTime,
-            state.completion,
             state.soundHandlersInstalled(),
             state.endTick
         );

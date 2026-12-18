@@ -1,6 +1,8 @@
 #include "playback/state/EditorLayoutStore.h"
 
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/PathUtf8.h"
+#include "playback/game/System.h"
+#include "playback/utils/Log.h"
 
 #include "nlohmann/json.hpp"
 
@@ -15,22 +17,34 @@ namespace playback::state {
 
 namespace {
 
-std::filesystem::path layoutPreferencesPath() { return ports::platformHost().configDir() / "editor-layout.json"; }
+struct LayoutPaths {
+    std::filesystem::path primary, legacy;
+};
 
-std::filesystem::path legacyLayoutPreferencesPath() { return ports::platformHost().modDir() / "editor-layout.json"; }
+LayoutPaths layoutPaths() {
+    auto& ctx    = game::activeContext();
+    auto  result = game::system::storagePaths(ctx);
+    if (auto error = game::errorOf(result)) {
+        log::warn(ctx, "Unable to locate editor preferences: {}", error->reason);
+        return {};
+    }
+    auto const& paths = std::get<0>(result);
+    LayoutPaths layout;
+    if (!paths.config.empty()) layout.primary = core::util::utf8ToPath(paths.config) / "editor-layout.json";
+    if (!paths.root.empty()) layout.legacy = core::util::utf8ToPath(paths.root) / "editor-layout.json";
+    return layout;
+}
 
-std::ifstream openLayoutPreferencesInput() {
-    auto const    primaryPath = layoutPreferencesPath();
-    std::ifstream input(primaryPath);
-    if (!input) {
-        auto const legacyPath = legacyLayoutPreferencesPath();
-        if (legacyPath != primaryPath) input.open(legacyPath);
+std::ifstream openLayoutPreferencesInput(LayoutPaths const& paths) {
+    std::ifstream input(paths.primary);
+    if (!input && !paths.legacy.empty() && paths.legacy != paths.primary) {
+        input.open(paths.legacy);
     }
     return input;
 }
 
-nlohmann::ordered_json readExistingJsonObject() {
-    if (std::ifstream input = openLayoutPreferencesInput(); input) {
+nlohmann::ordered_json readExistingJsonObject(LayoutPaths const& paths) {
+    if (std::ifstream input = openLayoutPreferencesInput(paths); input) {
         auto parsed = nlohmann::ordered_json::parse(input, nullptr, false);
         if (parsed.is_object()) return parsed;
     }
@@ -49,8 +63,8 @@ bool readBool(nlohmann::ordered_json const& object, char const* key, bool fallba
     return value != object.end() && value->is_boolean() ? value->get<bool>() : fallback;
 }
 
-void writeLayoutPreferencesJson(nlohmann::ordered_json const& config) {
-    auto const      path = layoutPreferencesPath();
+void writeLayoutPreferencesJson(std::filesystem::path const& path, nlohmann::ordered_json const& config) {
+    if (path.empty()) return;
     std::error_code ec;
     if (auto const parent = path.parent_path(); !parent.empty()) {
         std::filesystem::create_directories(parent, ec);
@@ -63,11 +77,11 @@ void writeLayoutPreferencesJson(nlohmann::ordered_json const& config) {
 
 } // namespace
 
-ports::EditorLayoutPreferences FilePreferencesStore::loadEditorLayout() {
-    std::scoped_lock               lock(mMutex);
-    ports::EditorLayoutPreferences prefs;
+configuration::EditorLayoutPreferences FilePreferencesStore::loadEditorLayout() {
+    std::scoped_lock                       lock(mMutex);
+    configuration::EditorLayoutPreferences prefs;
 
-    std::ifstream input = openLayoutPreferencesInput();
+    std::ifstream input = openLayoutPreferencesInput(layoutPaths());
     if (!input) return prefs;
 
     auto const config = nlohmann::ordered_json::parse(input, nullptr, false);
@@ -135,7 +149,7 @@ ports::EditorLayoutPreferences FilePreferencesStore::loadEditorLayout() {
 
     auto const previewAudio = config.find("previewAudio");
     if (previewAudio != config.end() && previewAudio->is_object()) {
-        ports::PreviewAudioPreferences audioPrefs;
+        configuration::PreviewAudioPreferences audioPrefs;
         audioPrefs.muted             = readBool(*previewAudio, "muted", audioPrefs.muted);
         audioPrefs.volume            = readFiniteFloat(*previewAudio, "volume", audioPrefs.volume);
         audioPrefs.silentWhilePaused = readBool(*previewAudio, "silentWhilePaused", audioPrefs.silentWhilePaused);
@@ -149,7 +163,7 @@ ports::EditorLayoutPreferences FilePreferencesStore::loadEditorLayout() {
             auto const zoomScale = view.find("zoomScale");
             prefs.timelineViews.insert_or_assign(
                 replayPath,
-                ports::TimelineViewPreferences{
+                configuration::TimelineViewPreferences{
                     zoomScale == view.end() ? 1.0f : std::clamp(readFiniteFloat(view, "zoomScale", 1.0f), 1.0f, 20.0f),
                     zoomScale == view.end() ? 0.0f : std::max(0.0f, readFiniteFloat(view, "horizontalScroll", 0.0f))
                 }
@@ -160,9 +174,10 @@ ports::EditorLayoutPreferences FilePreferencesStore::loadEditorLayout() {
     return prefs;
 }
 
-void FilePreferencesStore::saveEditorLayout(ports::EditorLayoutPreferences const& prefs) {
+void FilePreferencesStore::saveEditorLayout(configuration::EditorLayoutPreferences const& prefs) {
     std::scoped_lock lock(mMutex);
-    auto             config = readExistingJsonObject();
+    auto const       paths  = layoutPaths();
+    auto             config = readExistingJsonObject(paths);
 
     nlohmann::ordered_json timelineViews = nlohmann::ordered_json::object();
     for (auto const& [replayPath, view] : prefs.timelineViews) {
@@ -216,12 +231,12 @@ void FilePreferencesStore::saveEditorLayout(ports::EditorLayoutPreferences const
 
     config["timelineViews"] = std::move(timelineViews);
 
-    writeLayoutPreferencesJson(config);
+    writeLayoutPreferencesJson(paths.primary, config);
 }
 
 configuration::RecordingIndicatorPosition FilePreferencesStore::loadRecordingIndicator() {
     std::scoped_lock lock(mMutex);
-    auto const       config = readExistingJsonObject();
+    auto const       config = readExistingJsonObject(layoutPaths());
     auto const       pos    = config.find("recordingIndicatorPosition");
     if (pos != config.end() && pos->is_string()) {
         return configuration::recordingIndicatorPositionFromName(pos->get<std::string>());
@@ -231,15 +246,16 @@ configuration::RecordingIndicatorPosition FilePreferencesStore::loadRecordingInd
 
 void FilePreferencesStore::saveRecordingIndicator(configuration::RecordingIndicatorPosition position) {
     std::scoped_lock lock(mMutex);
-    auto             config              = readExistingJsonObject();
+    auto const       paths               = layoutPaths();
+    auto             config              = readExistingJsonObject(paths);
     config["recordingIndicatorPosition"] = std::string(configuration::recordingIndicatorPositionName(position));
-    writeLayoutPreferencesJson(config);
+    writeLayoutPreferencesJson(paths.primary, config);
 }
 
-ports::ReplayPreferences FilePreferencesStore::loadReplayPreferences() {
-    std::scoped_lock         lock(mMutex);
-    ports::ReplayPreferences prefs;
-    auto const               config  = readExistingJsonObject();
+configuration::ReplayPreferences FilePreferencesStore::loadReplayPreferences() {
+    std::scoped_lock                 lock(mMutex);
+    configuration::ReplayPreferences prefs;
+    auto const                       config = readExistingJsonObject(layoutPaths());
     prefs.disableServerResourcePacks = readBool(config, "disableServerResourcePacks", prefs.disableServerResourcePacks);
     auto const ignored               = config.find("ignoredCustomPackets");
     if (ignored != config.end() && ignored->is_array()) {
@@ -250,12 +266,13 @@ ports::ReplayPreferences FilePreferencesStore::loadReplayPreferences() {
     return prefs;
 }
 
-void FilePreferencesStore::saveReplayPreferences(ports::ReplayPreferences const& prefs) {
+void FilePreferencesStore::saveReplayPreferences(configuration::ReplayPreferences const& prefs) {
     std::scoped_lock lock(mMutex);
-    auto             config              = readExistingJsonObject();
+    auto const       paths               = layoutPaths();
+    auto             config              = readExistingJsonObject(paths);
     config["disableServerResourcePacks"] = prefs.disableServerResourcePacks;
     config["ignoredCustomPackets"]       = prefs.ignoredCustomPackets;
-    writeLayoutPreferencesJson(config);
+    writeLayoutPreferencesJson(paths.primary, config);
 }
 
 } // namespace playback::state

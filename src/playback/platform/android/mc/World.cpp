@@ -1,12 +1,16 @@
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
-#include "playback/core/io/ReplayPackArchive.h"
+#include "playback/io/ReplayPackArchive.h"
+#include "playback/core/format/ByteBuffer.h"
+#include "playback/core/protocol/PacketCodec.h"
+#include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/platform/android/mc/AddressNorm.h"
-#include "playback/platform/android/mc/WorldConfiguration.h"
+#include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/runtime/EntityComponentProbe.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
+#include <cmath>
 
 #include <algorithm>
 #include <atomic>
@@ -135,9 +139,7 @@ prepareWorldPackDir(std::filesystem::path const& mountDir, std::filesystem::path
     std::error_code             ec;
     std::filesystem::path const worldPacksDir = mountDir / "resource_packs";
     auto const                  status        = std::filesystem::symlink_status(worldPacksDir, ec);
-    if (!ec && status.type() != std::filesystem::file_type::not_found) {
-        std::filesystem::remove_all(worldPacksDir, ec);
-    }
+    if (!ec && status.type() != std::filesystem::file_type::not_found) return false;
 
     ec.clear();
     std::filesystem::create_directory_symlink(embeddedDir, worldPacksDir, ec);
@@ -192,9 +194,9 @@ std::filesystem::path AndroidGameRuntime::worldsRootPath() const {
             return mWorldsBasePath;
         }
     }
-    if (auto* host = ports::tryPlatformHost()) {
+    if (auto root = game::modDirectory(); !root.empty()) {
         std::error_code ec;
-        auto const      base           = host->modDir().parent_path().parent_path();
+        auto const      base           = root.parent_path().parent_path();
         auto const      internalMojang = base / "internal" / "games" / "com.mojang";
         if (std::filesystem::exists(internalMojang, ec)) {
             return internalMojang / "minecraftWorlds";
@@ -393,9 +395,10 @@ void AndroidGameRuntime::launchReplayWorldAsync(
 
         reinterpret_cast<CtorDtorFn>(mc::stripTag(a.levelSettingsDtorVa))(settingsBuf);
 
-        if (auto* host = ports::tryPlatformHost()) {
-            host->log(
-                ports::LogLevel::Info,
+        {
+            game::system::log(
+                game::activeContext(),
+                game::LogLevel::Info,
                 "AndroidGameRuntime: launched replay world id=" + levelId + " name=" + sanitizedName
                     + " initialDimension=" + std::to_string(spec.initialDimensionId)
             );
@@ -467,9 +470,10 @@ void AndroidGameRuntime::deleteWorldAsync(
         {
             void* mg = getMinecraftGamePtr(ci, a);
             if (isSanePtr(mg) && isAnyServerActive(mg, a)) {
-                if (auto* host = ports::tryPlatformHost()) {
-                    host->log(
-                        ports::LogLevel::Warn,
+                {
+                    game::system::log(
+                        game::activeContext(),
+                        game::LogLevel::Warn,
                         "AndroidGameRuntime: skipped deleting replay world while server active id=" + levelId
                     );
                 }
@@ -500,9 +504,10 @@ void AndroidGameRuntime::deleteWorldAsync(
         } else {
             ok = removeDirSafe(levelId, worldsRoot);
         }
-        if (auto* host = ports::tryPlatformHost()) {
-            host->log(
-                ports::LogLevel::Info,
+        {
+            game::system::log(
+                game::activeContext(),
+                game::LogLevel::Info,
                 "AndroidGameRuntime: deleted replay world id=" + levelId + (ok ? " ok=true" : " ok=false")
             );
         }
@@ -642,7 +647,7 @@ bool AndroidGameRuntime::applyPersistentItemUpdateOnGameThread(core::format::Per
 
 bool AndroidGameRuntime::hasDimensionProfileBinding() const noexcept {
     auto const& a = mDetourAnchors;
-    return !mStopping.load(std::memory_order_acquire) && a.hasDimensionProfileAnchors() && a.ciGetLevelVa != 0
+    return !mStopping.load(std::memory_order_acquire) && a.dimensionHeightRangeOff >= 0 && a.ciGetLevelVa != 0
         && a.clientLevelGetDimensionVa != 0;
 }
 
@@ -669,9 +674,9 @@ AndroidGameRuntime::readDimensionHeightRange(int32_t dimensionId, bool* outDegra
             }
         }
     }
-    auto const bounds = mc::WorldConfigurationStore{}.resolveHeightBounds(dimensionId);
+
     if (outDegraded) *outDegraded = true;
-    return {bounds.minY, bounds.maxY};
+    return {};
 }
 
 bool AndroidGameRuntime::canChangeDimension() const noexcept {
@@ -692,9 +697,10 @@ bool AndroidGameRuntime::isDimensionTransitionScreenVisible() const noexcept {
     return mDimensionTransitionScreen.load(std::memory_order_acquire);
 }
 
-ports::DimensionTransitionSnapshot AndroidGameRuntime::readDimensionTransitionSnapshot() const noexcept {
-    std::lock_guard                    lock(mDimensionMutex);
-    ports::DimensionTransitionSnapshot snapshot;
+auto AndroidGameRuntime::readDimensionTransitionSnapshot() const noexcept
+    -> decltype(std::declval<AndroidGameRuntime const&>().readDimensionTransitionSnapshot()) {
+    std::lock_guard                             lock(mDimensionMutex);
+    decltype(readDimensionTransitionSnapshot()) snapshot;
     snapshot.localDimensionId     = readLocalDimensionId();
     snapshot.playerAvailable      = mLocalPlayerAvailable;
     snapshot.clientAvailable      = mClientAvailable;
@@ -714,6 +720,7 @@ void AndroidGameRuntime::clearDimensionRuntime(bool endSession) {
             mObservedWorldName.clear();
         }
         mClientLevel.store(nullptr, std::memory_order_release);
+        game::publishLevel(mClientLevel.load(), mClientNetworkHandler.load(), worldSessionId());
         mServerLevelAtomic.store(nullptr, std::memory_order_release);
         mClientTickDeduplicator.reset();
         mLocalDimensionId.store(-1, std::memory_order_release);
@@ -731,15 +738,15 @@ void AndroidGameRuntime::clearDimensionRuntime(bool endSession) {
         pending.swap(mPendingDimensionTeleport);
     }
     if (pending && pending->completion) {
-        pending->completion({pending->request.generation, ports::DimensionTeleportStatus::Cancelled});
+        pending->completion({pending->request.generation, game::Teleport::Outcome::Cancelled});
     }
 }
 
 void AndroidGameRuntime::requestDimensionTeleport(
-    ports::DimensionTeleportRequest      request,
-    ports::IDimensionRuntime::Completion completion
+    game::Teleport::Argument request,
+    game::Teleport::Callback completion
 ) {
-    using Status = ports::DimensionTeleportStatus;
+    using Status = game::Teleport::Outcome;
     if (request.cancellation.isCancelled()) {
         if (completion) completion({request.generation, Status::Cancelled});
         return;
@@ -754,7 +761,12 @@ void AndroidGameRuntime::requestDimensionTeleport(
     else if (!mLocalPlayerUuid[0] && !mLocalPlayerUuid[1]) reason = "missing player UUID";
     if (reason) {
         lock.unlock();
-        ports::logWarn("AndroidGameRuntime: dimension teleport {} failed: {}", request.generation, reason);
+        playback::log::warn(
+            game::activeContext(),
+            "AndroidGameRuntime: dimension teleport {} failed: {}",
+            request.generation,
+            reason
+        );
         if (completion) completion({request.generation, Status::Failed});
         return;
     }
@@ -773,8 +785,11 @@ void AndroidGameRuntime::requestDimensionTeleport(
         if (task.completion) task.completion({task.request.generation, Status::Cancelled});
         return;
     }
+    auto const target = task.request.targetDimensionId;
+    bool const changing = !task.request.relocateWithinDimension;
     mPendingDimensionTeleport.emplace(std::move(task));
     lock.unlock();
+    if (changing) mc::dispatchDimensionTransitionPending(game::activeContext(), target);
 }
 
 bool AndroidGameRuntime::executeDimensionTeleport(void* serverLevel, PendingDimensionTeleport const& task) {
@@ -802,7 +817,7 @@ bool AndroidGameRuntime::executeDimensionTeleport(void* serverLevel, PendingDime
         float x, y, z;
     };
     auto const&    pose = *request.targetPose;
-    Position const toPos{pose.x, pose.y - 1.62f, pose.z};
+    Position const toPos{pose.x, pose.y, pose.z};
     if (request.relocateWithinDimension && task.fromDim == target) {
         using TeleportFn    = void (*)(void*, Position const*, bool, int32_t, int32_t, bool);
         auto const teleport = resolveInstanceVtableFn(serverPlayer, a.actorTeleportToSlot, 0, a);
@@ -907,7 +922,12 @@ void AndroidGameRuntime::updateLocalDimensionSnapshot(void* ci) noexcept {
             // registry and entity loads on the wrong fields.
             if (!mLoggedDimensionProbeBase) {
                 mLoggedDimensionProbeBase = true;
-                ports::logInfo("AndroidGameRuntime: [DimProbe] base={:#x} actor={:#x}", actorAddress, actorAddress);
+                playback::log::info(
+                    game::activeContext(),
+                    "AndroidGameRuntime: [DimProbe] base={:#x} actor={:#x}",
+                    actorAddress,
+                    actorAddress
+                );
             }
             ProbeResult const probed = probeDimensionTypeComponent(
                 [](uintptr_t address, size_t bytes, void* out) noexcept {
@@ -919,7 +939,8 @@ void AndroidGameRuntime::updateLocalDimensionSnapshot(void* ci) noexcept {
                 uint64_t const frame = mUpdateTicks.load(std::memory_order_relaxed);
                 if (frame - mDimensionProbeLogTick >= 20u) {
                     mDimensionProbeLogTick = frame;
-                    ports::logInfo(
+                    playback::log::info(
+                        game::activeContext(),
                         "AndroidGameRuntime: [DimProbe] stage={} reg={:#x} id={:#x} buckets={} node={:#x} page={} "
                         "pages={} raw={:#x}",
                         probeStageName(probed.stage),
@@ -934,14 +955,14 @@ void AndroidGameRuntime::updateLocalDimensionSnapshot(void* ci) noexcept {
                 }
             } else {
                 if (!mLoggedDimensionProbe.exchange(true, std::memory_order_acq_rel)) {
-                    ports::logInfo("AndroidGameRuntime: [DimProbe] ok");
+                    playback::log::info(game::activeContext(), "AndroidGameRuntime: [DimProbe] ok");
                 }
                 int32_t const raw = reinterpret_cast<DimensionTypeGetterFn>(mc::stripTag(a.dimensionTypeGetterVa))(lp);
                 if (raw >= 0) {
                     id                     = raw;
                     int32_t const previous = mLocalDimensionId.load(std::memory_order_relaxed);
                     if (!mLoggedDimensionId.exchange(true, std::memory_order_acq_rel) || previous != id) {
-                        ports::logInfo("AndroidGameRuntime: local dimension id {}", id);
+                        playback::log::info(game::activeContext(), "AndroidGameRuntime: local dimension id {}", id);
                     }
                 }
             }
@@ -1109,15 +1130,15 @@ bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& r
     if (!areResourcePacksReady()) {
         return false;
     }
-    auto* const host = ports::tryPlatformHost();
-    if (!host) {
-        return false;
-    }
-    std::filesystem::path const dataDir = host->dataDir();
+    auto const root = game::modDirectory();
+    if (root.empty()) return false;
+    auto const dataDir = root / "data";
     if (dataDir.empty()) {
         return false;
     }
-    std::filesystem::path const sharedTempDir = dataDir / "temp";
+    // WorldSync owns already-materialized cache directories and releases them after unmount.
+    bool const staged = replayFile.parent_path() == dataDir / "cache/replay_packs";
+    std::filesystem::path const sharedTempDir = staged ? std::filesystem::path{} : dataDir / "temp";
 
     // Serialize the entire replacement, but never block the game thread behind a pending game task.
     std::unique_lock lock(mResourcePackMutex, std::try_to_lock);
@@ -1127,13 +1148,30 @@ bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& r
     auto                                              ownership = std::make_unique<PackOwnership>();
     auto&                                             expected  = ownership->identities;
     try {
-        mounted = core::io::packs::prepareReplayPackMount(replayFile, sharedTempDir);
+        if (staged) {
+            if (replayFile.filename() == ".." || replayFile.filename() == "." || std::filesystem::is_symlink(replayFile)) return false;
+            auto& mount = mounted.emplace();
+            mount.mountDir = replayFile;
+            mount.embeddedDir = replayFile / "embedded";
+            if (std::filesystem::is_symlink(mount.embeddedDir)) return false;
+            for (auto const& folder : std::filesystem::directory_iterator(mount.embeddedDir)) {
+                if (folder.is_symlink() || !folder.is_directory()) return false;
+                auto key = core::io::packs::manifestKey(folder.path());
+                if (!key || !mount.index.keys.insert(*key).second) return false;
+                mount.index.folders.insert(folder.path().filename().string());
+            }
+            mount.mountedFolders = mount.index.folders.size();
+        } else mounted = core::io::packs::prepareReplayPackMount(replayFile, sharedTempDir);
         if (mounted && !collectReplayPackIdentities(*mounted, expected)) {
             throw std::runtime_error("embedded pack identities do not match the staged manifests");
         }
     } catch (std::exception const& ex) {
-        ports::logWarn("AndroidGameRuntime: failed to prepare replay resource packs: {}", ex.what());
-        if (mounted) {
+        playback::log::warn(
+            game::activeContext(),
+            "AndroidGameRuntime: failed to prepare replay resource packs: {}",
+            ex.what()
+        );
+        if (mounted && !staged) {
             std::error_code ec;
             std::filesystem::remove_all(mounted->mountDir, ec);
         }
@@ -1144,8 +1182,8 @@ bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& r
     }
 
     if (!prepareWorldPackDir(mounted->mountDir, mounted->embeddedDir)) {
-        ports::logWarn("AndroidGameRuntime: failed to map replay resource_packs directory");
-        core::io::packs::releaseReplayPackMount(mounted->mountDir, sharedTempDir);
+        playback::log::warn(game::activeContext(), "AndroidGameRuntime: failed to map replay resource_packs directory");
+        if (!staged) core::io::packs::releaseReplayPackMount(mounted->mountDir, sharedTempDir);
         return false;
     }
 
@@ -1159,7 +1197,7 @@ bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& r
 
     if (!sourceAdded) {
         restoreWorldPackDir(mounted->mountDir);
-        core::io::packs::releaseReplayPackMount(mounted->mountDir, sharedTempDir);
+        if (!staged) core::io::packs::releaseReplayPackMount(mounted->mountDir, sharedTempDir);
         return false;
     }
 
@@ -1167,13 +1205,20 @@ bool AndroidGameRuntime::mountReplayResourcePacks(std::filesystem::path const& r
     mActivePackMountDir      = mounted->mountDir;
     mActivePackSharedTempDir = sharedTempDir;
     if (!added) {
-        ports::logWarn("AndroidGameRuntime: repository did not accept all embedded replay resource packs");
+        playback::log::warn(
+            game::activeContext(),
+            "AndroidGameRuntime: repository did not accept all embedded replay resource packs"
+        );
         if (!unmountReplayResourcePacksLocked()) {
-            ports::logWarn("AndroidGameRuntime: pack rollback unconfirmed; retaining mount for retry");
+            playback::log::warn(
+                game::activeContext(),
+                "AndroidGameRuntime: pack rollback unconfirmed; retaining mount for retry"
+            );
         }
         return false;
     }
-    ports::logInfo(
+    playback::log::info(
+        game::activeContext(),
         "AndroidGameRuntime: mounted {} replay resource packs ({} files{})",
         mounted->mountedFolders,
         mounted->files,
@@ -1206,13 +1251,693 @@ bool AndroidGameRuntime::unmountReplayResourcePacksLocked() {
         try {
             core::io::packs::releaseReplayPackMount(mountDir, sharedTempDir);
         } catch (std::exception const& ex) {
-            ports::logWarn("AndroidGameRuntime: failed to release replay resource packs: {}", ex.what());
+            playback::log::warn(
+                game::activeContext(),
+                "AndroidGameRuntime: failed to release replay resource packs: {}",
+                ex.what()
+            );
         }
-    } else {
-        std::error_code ec;
-        std::filesystem::remove_all(mountDir, ec);
     }
     return true;
 }
 
 } // namespace playback::platform::android
+
+namespace playback::game {
+bool columnStateReady(Runtime const& rt) {
+    using namespace platform::android::detail;
+    auto const& a = rt.anchors();
+    return a.levelChunkLoadStateOff > 0 && (a.levelChunkStateLoadedVal == 11 || a.levelChunkStateLoadedVal == 13)
+        && rt.hasChunkSourceBinding() && rt.hasDimensionProfileBinding()
+        && isCodePtrInImage(a.levelChunkGetSubChunkVa, a) && isCodePtrInImage(a.subChunkIsPlaceHolderVa, a);
+}
+bool itemRegistryReady(Runtime const& rt) {
+    using namespace platform::android::detail;
+    auto const& a = rt.anchors();
+    return rt.isPacketCodecReady() && rt.mcDeleteFn() && rt.mcNewFn() && a.vtableBinaryStream
+        && a.levelGetItemRegistrySlot >= 0 && a.itemRegistryPacketItemsOff > 0 && a.packetWriteWithModeSlot >= 0
+        && isCodePtrInImage(a.weakPtrReleaseWeakVa, a) && isCodePtrInImage(a.itemRegistryPacketBuildVa, a)
+        && isCodePtrInImage(a.itemDataFromRegistryVa, a) && isCodePtrInImage(a.itemRegistryPacketWriteVa, a);
+}
+bool definitionInsertReady(Runtime const& rt) {
+    using namespace platform::android::detail;
+    auto const& a = rt.anchors();
+    return a.cnhDimensionDefGroupOff >= 0 && isCodePtrInImage(a.dimensionDefGroupInsertVa, a)
+        && isCodePtrInImage(a.dimensionDefGroupLookupVa, a) && isCodePtrInImage(a.cnhHandleDimensionDataPacketVa, a);
+}
+bool registrationAnchorsReady(Runtime const& rt) {
+    using namespace platform::android::detail;
+    auto const& a = rt.anchors();
+    return definitionInsertReady(rt) && a.dimensionManagerDefGroupOff >= 0
+        && isCodePtrInImage(a.dimensionManagerRegisterVa, a) && isCodePtrInImage(a.dimensionManagerRegisterFactoryVa, a);
+}
+void publishLevel(void* level, void* handler, uint64_t session) {
+    auto& c = activeContext();
+    {
+        std::lock_guard lock(c.mutex);
+        if (!c.observed.session && session) {
+            // Login packets may precede the first active ClientLevel by one update.
+            c.observed.session = session;
+        } else if (c.observed.session != session) {
+            c.observed = {};
+            c.observed.session = session;
+        }
+    }
+    c.level.store(level);
+    c.networkHandler.store(level ? handler : nullptr);
+    c.levelSession.store(level ? session : 0);
+}
+namespace world {
+namespace {
+using namespace platform::android::detail;
+namespace ids = core::protocol::PacketIds;
+void* liveLevel(WorldGuard guard) {
+    auto& ctx = activeContext();
+    return ctx.levelSession.load() == guard.sessionId ? ctx.level.load() : nullptr;
+}
+Error  invalid(char const* name) { return failure(ErrorCode::InvalidArgument, name, "Invalid native request"); }
+Error  failed(char const* name) { return failure(ErrorCode::Failed, name, "Native operation failed"); }
+Status applied(bool result, char const* name) {
+    if (!result) return failed(name);
+    return okStatus();
+}
+using Pin = std::shared_ptr<ScopedMcSharedPtr>;
+Result<Pin> fetch(WorldGuard g, ColumnKey key) {
+    auto const& a     = runtime().anchors();
+    auto        level = liveLevel(g);
+    if (!isSanePtr(level) || !runtime().hasChunkSourceBinding() || a.dimensionChunkSourceOff < 0)
+        return unavailable("retainColumn", "Level or chunk source unavailable");
+    auto lookup = reinterpret_cast<platform::android::GetDimensionFn>(
+        resolveInstanceVtableFn(level, a.clientLevelGetDimensionSlot, a.clientLevelGetDimensionVa, a)
+    );
+    if (!lookup) return unavailable("getDimension");
+    auto dimension = lookup(level, g.dimensionId);
+    if (!isSanePtr(dimension.ptr)) return unavailable("getDimension");
+    auto source = readField<void*>(dimension.ptr, a.dimensionChunkSourceOff);
+    if (!isSanePtr(source)) return unavailable("chunkSource");
+    auto get = reinterpret_cast<GetExistingChunkFn>(resolveInstanceVtableFn(
+        source,
+        a.networkChunkSourceGetExistingChunkSlot,
+        a.networkChunkSourceGetExistingChunkVa,
+        a
+    ));
+    if (!get) return unavailable("getExistingChunk");
+    ChunkPosData pos{key.first, key.second};
+    return std::make_shared<ScopedMcSharedPtr>(get(source, &pos));
+}
+Result<ColumnState> inspect(WorldGuard g, Pin const& pin) {
+    auto const& a = runtime().anchors();
+    if (!columnStateReady(runtime()))
+        return unavailable("readColumnState", "Unverified chunk load state");
+    auto ptr = static_cast<uint8_t*>(pin->sp.ptr);
+    if (!ptr) return ColumnState{false, true, {}};
+    if (!isSanePtr(ptr)) return failed("readColumnState");
+    auto state = __atomic_load_n(ptr + a.levelChunkLoadStateOff, __ATOMIC_ACQUIRE);
+    if (state != a.levelChunkStateLoadedVal) return ColumnState{false, true, {}};
+    bool degraded{};
+    auto [low, high] = runtime().readDimensionHeightRange(g.dimensionId, &degraded);
+    if (degraded || low % 16 || high % 16 || high - low > 2048) return failed("readColumnState");
+    auto placeholder = reinterpret_cast<SubChunkBoolFn>(mc::stripTag(a.subChunkIsPlaceHolderVa));
+    for (int y = low / 16; y < high / 16; ++y) {
+        auto sub = runtime().getLevelChunkSubChunk(ptr, static_cast<int16_t>(y));
+        if (sub && !placeholder(sub)) return ColumnState{true, false, {}};
+    }
+    return ColumnState{true, true, {}};
+}
+Result<Pin> ready(Context&, WorldGuard g, ColumnKey key) {
+    auto pin = fetch(g, key);
+    if (auto e = errorOf(pin)) return *e;
+    auto state = inspect(g, std::get<Pin>(pin));
+    if (auto e = errorOf(state)) return *e;
+    if (!std::get<ColumnState>(state).ready())
+        return failure(ErrorCode::Busy, "readColumnState", "Column unloading or not ready");
+    return pin;
+}
+bool validProfile(DimensionProfile const& p) {
+    return p.dimensionId >= core::protocol::kFirstCustomDimensionId && !p.name.empty()
+        && p.name.find('\0') == std::string::npos
+        && core::protocol::DimensionHeightBounds::validRange(p.bounds.minY, p.bounds.maxY);
+}
+} // namespace
+Result<bool> isWorldReady(Context& c, WorldGuard g) {
+    return onGameThread<bool>(c, "isWorldReady", g, [&](Runtime&) { return client::sessionState(c).worldReady; });
+}
+Result<std::optional<std::string>> readDimensionDefinitions(Context& c, WorldGuard g) {
+    return onGameThread<std::optional<std::string>>(
+        c,
+        "readDimensionDefinitions",
+        g,
+        [&](Runtime&) -> Result<std::optional<std::string>> {
+            std::lock_guard lock(c.mutex);
+            if (c.observed.session != g.sessionId) return failed("readDimensionDefinitions");
+            auto const& data = c.observed.definitions;
+            if (!data && g.dimensionId >= core::protocol::kFirstCustomDimensionId)
+                return unavailable("readDimensionDefinitions", "No DimensionData for this session");
+            std::vector<DimensionProfile> profiles;
+            if (data && !core::protocol::parseDimensionDataPacket(*data, profiles))
+                return failed("readDimensionDefinitions");
+            return data;
+        }
+    );
+}
+Result<DimensionProfile> readDimensionProfile(Context& c, WorldGuard g) {
+    return onGameThread<DimensionProfile>(c, "readDimensionProfile", g, [&](Runtime& rt) -> Result<DimensionProfile> {
+        bool degraded    = true;
+        auto [low, high] = rt.readDimensionHeightRange(g.dimensionId, &degraded);
+        if (degraded) return unavailable("readDimensionProfile", "Native height range unavailable");
+        if (g.dimensionId >= 0 && g.dimensionId <= 2) {
+            constexpr char const* names[]{"minecraft:overworld", "minecraft:nether", "minecraft:the_end"};
+            return DimensionProfile{
+                g.dimensionId,
+                names[g.dimensionId],
+                {low, high, false, false},
+                1
+            };
+        }
+        auto data = readDimensionDefinitions(c, g);
+        if (auto e = errorOf(data)) return *e;
+        auto&                         bytes = std::get<0>(data);
+        std::vector<DimensionProfile> profiles;
+        if (bytes && core::protocol::parseDimensionDataPacket(*bytes, profiles))
+            for (auto& p : profiles)
+                if (p.dimensionId == g.dimensionId && p.bounds.minY == low && p.bounds.maxY == high) return p;
+        return unavailable("readDimensionProfile", "No matching live definition");
+    });
+}
+Status installDimensionDefinition(Context& c, WorldGuard g, DimensionProfile const& p) {
+    return onGameThread(c, "installDimensionDefinition", g, [&](Runtime& rt) -> Status {
+        if (!validProfile(p)) return invalid("installDimensionDefinition");
+        if (!definitionInsertReady(rt)) return unavailable("installDimensionDefinition", "Definition anchors unresolved");
+        if (!isSanePtr(liveLevel(g)) || !isSanePtr(activeContext().networkHandler.load()) || !rt.isPacketReplayReady())
+            return failed("installDimensionDefinition");
+        // Let the native DimensionData handler construct and insert the game's own definitions.
+        std::vector<DimensionProfile> profiles;
+        {
+            std::lock_guard lock(c.mutex);
+            if (c.observed.session != g.sessionId) return failed("installDimensionDefinition");
+            if (c.observed.definitions && !core::protocol::parseDimensionDataPacket(*c.observed.definitions, profiles))
+                return failed("installDimensionDefinition");
+        }
+        for (auto const& old : profiles) {
+            if (old.name != p.name && old.dimensionId != p.dimensionId) continue;
+            if (old.name == p.name && old.dimensionId == p.dimensionId && old.bounds.minY == p.bounds.minY
+                && old.bounds.maxY == p.bounds.maxY && old.generatorType == p.generatorType) return okStatus();
+            return failure(ErrorCode::Rejected, "installDimensionDefinition", "Conflicting dimension definition");
+        }
+        profiles.push_back(p);
+        core::format::ByteBuffer wire;
+        wire.writeUnsignedVarInt(static_cast<uint32_t>(profiles.size()));
+        for (auto const& entry : profiles) {
+            wire.writeString(entry.name);
+            wire.writeVarInt(entry.bounds.maxY);
+            wire.writeVarInt(entry.bounds.minY);
+            wire.writeVarInt(entry.generatorType);
+        }
+        std::vector<DimensionProfile> decoded;
+        if (!core::protocol::parseDimensionDataPacket(wire.mBuffer, decoded)) return invalid("installDimensionDefinition");
+        for (size_t i = 0; i < decoded.size(); ++i)
+            if (decoded[i].dimensionId != profiles[i].dimensionId) return invalid("installDimensionDefinition");
+        if (!rt.injectPacketOnGameThread(ids::DimensionDataPacket, wire.mBuffer)) return failed("installDimensionDefinition");
+        std::lock_guard lock(c.mutex);
+        if (c.observed.session != g.sessionId) return failed("installDimensionDefinition");
+        c.observed.definitions = std::move(wire.mBuffer);
+        return okStatus();
+    });
+}
+Status registerDimension(Context& c, WorldGuard g, DimensionProfile const& p) {
+    return onGameThread(c, "registerDimension", g, [&](Runtime& rt) -> Status {
+        if (!validProfile(p)) return invalid("registerDimension");
+        if (!registrationAnchorsReady(rt)) return unavailable("registerDimension", "Registration anchors unresolved");
+        // The manager's group offset is not a Level -> manager accessor. Never infer a manager from a CNH group.
+        return failure(ErrorCode::Rejected, "registerDimension", "No verified native manager and factory binding");
+    });
+}
+Result<std::string> serializeItemRegistry(Context& c, WorldGuard g) {
+    return onGameThread<std::string>(c, "serializeItemRegistry", g, [&](Runtime& rt) -> Result<std::string> {
+        auto const& a     = rt.anchors();
+        auto        level = liveLevel(g);
+        if (!isSanePtr(level) || !itemRegistryReady(rt))
+            return unavailable("serializeItemRegistry", "Live registry construction unavailable");
+        // ItemRegistryRef owns a weak reference, not a shared owner. Non-trivial return selects x8.
+        struct ItemRegistryRef {
+            void* ptr;
+            void* control;
+            ~ItemRegistryRef() noexcept {}
+        };
+        static_assert(sizeof(ItemRegistryRef) == 16 && !std::is_trivially_destructible_v<ItemRegistryRef>);
+        using GetRegistry = ItemRegistryRef (*)(void*);
+        auto getter = reinterpret_cast<GetRegistry>(resolveInstanceVtableFn(level, a.levelGetItemRegistrySlot, 0, a));
+        if (!getter) return unavailable("Level::getItemRegistry");
+        auto registry = getter(level);
+        if (!isSanePtr(registry.control)) return unavailable("Level::getItemRegistry");
+        std::unique_ptr<void, DeleteVoidFn> weak(
+            registry.control,
+            reinterpret_cast<DeleteVoidFn>(mc::stripTag(a.weakPtrReleaseWeakVa))
+        );
+        auto owners = reinterpret_cast<int64_t const*>(static_cast<uint8_t*>(registry.control) + sizeof(void*));
+        if (!isSanePtr(registry.ptr) || __atomic_load_n(owners, __ATOMIC_ACQUIRE) < 0)
+            return unavailable("Level::getItemRegistry");
+        ScopedMcSharedPtr packet(rt.createNativePacket(ids::ItemRegistryPacket));
+        if (!isSanePtr(packet.sp.ptr)
+            || resolveInstanceVtableFn(packet.sp.ptr, a.packetWriteWithModeSlot, 0, a)
+                   != mc::stripTag(a.itemRegistryPacketWriteVa))
+            return unavailable("ItemRegistryPacket::write");
+        // The builder calls ItemData::fromItemRegistry and constructs a complete packet. Reuse the
+        // factory allocation only after destroying its empty object with the non-deleting destructor.
+        auto destroy = reinterpret_cast<DeleteVoidFn>(resolveInstanceVtableFn(packet.sp.ptr, 0, 0, a));
+        if (!destroy) return unavailable("ItemRegistryPacket::~ItemRegistryPacket");
+        destroy(packet.sp.ptr);
+        using Build = void (*)(void*, void*, void*);
+        reinterpret_cast<Build>(mc::stripTag(a.itemRegistryPacketBuildVa))(
+            packet.sp.ptr,
+            registry.ptr,
+            registry.control
+        );
+        auto items = readField<uintptr_t>(packet.sp.ptr, a.itemRegistryPacketItemsOff);
+        auto end   = readField<uintptr_t>(packet.sp.ptr, a.itemRegistryPacketItemsOff + sizeof(void*));
+        if (!isSaneAddr(items) || end <= items) return failed("ItemData::fromItemRegistry");
+        // The normal Packet::write entry supplies the mode to the verified writeWithMode slot.
+        auto body = rt.writeNativePacket(packet.sp.ptr);
+        if (!core::protocol::validateItemRegistryPacket(body)) return failed("ItemRegistryPacket::write");
+        return body;
+    });
+}
+Result<std::vector<ColumnKey>> enumerateLoadedColumns(Context& c, WorldGuard g, ColumnKey center, int32_t radius) {
+    return onGameThread<std::vector<ColumnKey>>(
+        c,
+        "enumerateLoadedColumns",
+        g,
+        [&](Runtime& rt) -> Result<std::vector<ColumnKey>> {
+            if (radius < 0) return invalid("enumerateLoadedColumns");
+            if (!rt.hasChunkSourceBinding()) return unavailable("enumerateLoadedColumns");
+            std::vector<ColumnKey> out;
+            for (int64_t x = int64_t(center.first) - radius; x <= int64_t(center.first) + radius; ++x)
+                for (int64_t z = int64_t(center.second) - radius; z <= int64_t(center.second) + radius; ++z) {
+                    if (!std::in_range<int32_t>(x) || !std::in_range<int32_t>(z)) continue;
+                    if (rt.hasResidentChunk(g.dimensionId, x, z)) out.emplace_back(x, z);
+                }
+            return out;
+        }
+    );
+}
+Result<ColumnState> readColumnState(Context& c, WorldGuard g, ColumnKey key) {
+    return onGameThread<ColumnState>(c, "readColumnState", g, [&](Runtime&) -> Result<ColumnState> {
+        auto pin = fetch(g, key);
+        if (auto e = errorOf(pin)) return *e;
+        return inspect(g, std::get<Pin>(pin));
+    });
+}
+Result<ColumnLease> retainColumn(Context& c, WorldGuard g, ColumnKey key) {
+    return onGameThread<ColumnLease>(c, "retainColumn", g, [&](Runtime&) -> Result<ColumnLease> {
+        auto pin = ready(c, g, key);
+        if (auto e = errorOf(pin)) return *e;
+        ColumnLease     lease{c.ticket(), g, key};
+        std::lock_guard lock(c.mutex);
+        c.leases.emplace(lease.id.sequence, std::make_pair(lease, std::get<Pin>(pin)));
+        return lease;
+    });
+}
+Status releaseColumn(Context& c, ColumnLease const& lease) {
+    if (lease.id.generation != c.generation || !lease.id.sequence) return invalid("releaseColumn");
+    std::shared_ptr<void> pin;
+    std::lock_guard       lock(c.mutex);
+    auto                  it = c.leases.find(lease.id.sequence);
+    if (it != c.leases.end()) {
+        if (it->second.first.guard != lease.guard || it->second.first.key != lease.key) return invalid("releaseColumn");
+        pin = std::move(it->second.second);
+        c.leases.erase(it);
+    }
+    return okStatus();
+}
+Result<SerializedColumn> serializeColumn(Context& c, WorldGuard g, ColumnKey key, bool persistent) {
+    return onGameThread<SerializedColumn>(c, "serializeColumn", g, [&](Runtime& rt) -> Result<SerializedColumn> {
+        if (persistent || !rt.hasWorldSnapshotBinding()) return unavailable("serializeColumn");
+        auto pin = ready(c, g, key);
+        if (auto e = errorOf(pin)) return *e;
+        auto level = rt.serializeLiveLevelChunkPacket(g.dimensionId, key.first, key.second);
+        if (!level) return failed("serializeColumn");
+        SerializedColumn result;
+        result.level = {level->packetId, std::move(level->payload)};
+        for (auto& sub : rt.serializeLiveSubChunkPackets(g.dimensionId, key.first, key.second))
+            result.subs.push_back({sub.packetId, std::move(sub.payload)});
+        if (result.subs.empty() || !result.validFor(g.dimensionId, key.first, key.second))
+            return failed("serializeColumn");
+        auto check = ready(c, g, key);
+        if (auto e = errorOf(check)) return *e;
+        if (std::get<Pin>(check)->sp.ptr != std::get<Pin>(pin)->sp.ptr)
+            return failure(ErrorCode::Busy, "serializeColumn", "Column changed");
+        return result;
+    });
+}
+Status launchReplayWorld(Context& c, LaunchWorldRequest const& request) {
+    return onGameThread(c, "launchReplayWorld", {}, [&](Runtime& rt) -> Status {
+        if (!core::replay::isReplayWorldId(request.levelId) || request.initialDimensionId < 0
+            || request.initialDimensionId > 2)
+            return invalid("launchReplayWorld");
+        if (!rt.canLaunchReplayWorld() || request.usePersistentChunks) return unavailable("launchReplayWorld");
+        auto progress = c.progress;
+        {
+            std::lock_guard lock(progress->mutex);
+            if (rt.isInWorld() || rt.isInServer() || progress->launch.progress == NativeProgress::Pending)
+                return failure(ErrorCode::Busy, "launchReplayWorld", "World active");
+            progress->launch = {NativeProgress::Pending, request.levelId, {}};
+        }
+        core::replay::ReplayWorldSpec spec{
+            request.worldName,
+            request.spawnX,
+            request.spawnY,
+            request.spawnZ,
+            request.worldTime,
+            request.seed,
+            request.voidGenerator,
+            request.networkVersion,
+            request.enableServerResourcePacks ? core::util::utf8ToPath(request.replayFilePath) : std::filesystem::path{},
+            request.initialDimensionId
+        };
+        rt.launchReplayWorldAsync(
+            request.levelId,
+            std::move(spec),
+            [progress, id = request.levelId](bool ok, std::string error) {
+                std::lock_guard lock(progress->mutex);
+                if (progress->launch.levelId == id)
+                    progress->launch = {ok ? NativeProgress::Ready : NativeProgress::Failed, id, std::move(error)};
+            }
+        );
+        return okStatus();
+    });
+}
+Result<LaunchStatus> launchStatus(Context& c) {
+    std::lock_guard lock(c.progress->mutex);
+    return c.progress->launch;
+}
+Status leaveReplayWorld(Context& c, WorldGuard g) {
+    return onGameThread(c, "leaveReplayWorld", g, [&](Runtime& rt) -> Status {
+        if (!core::replay::isReplayWorldId(rt.activeWorldIdentity().levelId))
+            return failure(ErrorCode::Rejected, "leaveReplayWorld", "Not a replay world");
+        {
+            std::lock_guard lock(c.progress->mutex);
+            if (c.progress->cancelled) c.progress->cancelled->store(true);
+            c.progress->dimension = {};
+        }
+        restorePresentation(c);
+        rt.requestLeaveGameAsync();
+        return okStatus();
+    });
+}
+Status deleteReplayWorld(Context& c, std::string_view id) {
+    return onGameThread(c, "deleteReplayWorld", {}, [&](Runtime& rt) -> Status {
+        if (!core::replay::isReplayWorldId(id) || id == rt.activeWorldIdentity().levelId
+            || std::filesystem::path(id).has_parent_path())
+            return invalid("deleteReplayWorld");
+        auto root = rt.worldsRootPath();
+        if (root.empty()) return unavailable("deleteReplayWorld");
+        rt.deleteWorldAsync(std::string(id), root);
+        return okStatus();
+    });
+}
+Status changeDimension(Context& c, WorldGuard g, DimensionChangeRequest const& request) {
+    return onGameThread(c, "changeDimension", g, [&](Runtime& rt) -> Status {
+        if (!rt.canChangeDimension()) return unavailable("changeDimension");
+        auto p = request.spawnPos;
+        if (request.targetDimensionId < 0 || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+            return invalid("changeDimension");
+        Teleport::Argument teleport{};
+        teleport.generation              = nextGeneration();
+        teleport.targetDimensionId       = request.targetDimensionId;
+        teleport.relocateWithinDimension = g.dimensionId == teleport.targetDimensionId;
+        auto& pose                       = teleport.targetPose.emplace();
+        pose.x                           = p.x;
+        pose.y                           = p.y;
+        pose.z                           = p.z;
+        pose.valid = pose.hasPosition = true;
+        auto cancel                   = std::make_shared<std::atomic_bool>(false);
+        teleport.cancellation.state   = cancel;
+        auto progress                 = c.progress;
+        {
+            std::lock_guard lock(progress->mutex);
+            if (progress->cancelled) progress->cancelled->store(true);
+            progress->cancelled = cancel;
+            progress->dimension = {NativeProgress::Pending, g.sessionId, request.targetDimensionId, false, {}};
+        }
+        rt.requestDimensionTeleport(std::move(teleport), [cancel, progress](auto result) {
+            std::lock_guard lock(progress->mutex);
+            if (cancel->load()) return;
+            if (result.status != decltype(result.status)::Succeeded) {
+                progress->dimension.progress = NativeProgress::Failed;
+                progress->dimension.error    = "Teleport failed";
+            }
+        });
+        return okStatus();
+    });
+}
+Result<DimensionStatus> dimensionStatus(Context& c) {
+    auto            state = client::sessionState(c);
+    std::lock_guard lock(c.progress->mutex);
+    auto&           d = c.progress->dimension;
+    if (d.progress == NativeProgress::Pending) {
+        if (d.sessionId != state.guard.sessionId) {
+            d.progress = NativeProgress::Failed;
+            d.error    = "Session changed";
+        } else {
+            d.waitingForAck = state.waitingForDimensionAck;
+            if (state.worldReady && state.guard.dimensionId == d.targetDimensionId) d.progress = NativeProgress::Ready;
+        }
+    }
+    return d;
+}
+Status retryDimensionChangeAck(Context& c, WorldGuard g) {
+    return onGameThread(c, "retryDimensionChangeAck", g, [&](Runtime& rt) -> Status {
+        auto d = std::get<DimensionStatus>(dimensionStatus(c));
+        if (!d.waitingForAck || d.sessionId != g.sessionId || d.targetDimensionId != g.dimensionId
+            || d.progress != NativeProgress::Pending)
+            return failure(ErrorCode::StaleSession, "retryDimensionChangeAck", "Transition changed");
+        return applied(rt.sendDimensionChangeAck(), "retryDimensionChangeAck");
+    });
+}
+Status applyPacket(Context& c, WorldGuard g, uint16_t id, std::string_view data) {
+    return onGameThread(c, "applyPacket", g, [&](Runtime& rt) -> Status {
+        if (!id || id == ids::FullChunkData || id == ids::SubChunkPacket) return invalid("applyPacket");
+        if (!rt.isPacketReplayReady()) return unavailable("applyPacket");
+        return applied(rt.injectPacketOnGameThread(id, data), "applyPacket");
+    });
+}
+Status applyLevelChunk(Context& c, WorldGuard g, std::string_view data) {
+    return onGameThread(c, "applyLevelChunk", g, [&](Runtime& rt) -> Status {
+        auto packet = core::protocol::parseLevelChunkPacket(data);
+        if (!packet || packet->cacheEnabled || packet->dimensionId != g.dimensionId) return invalid("applyLevelChunk");
+        return applied(rt.injectPacketOnGameThread(ids::FullChunkData, data), "applyLevelChunk");
+    });
+}
+Status applySubChunk(Context& c, WorldGuard g, std::string_view data) {
+    return onGameThread(c, "applySubChunk", g, [&](Runtime& rt) -> Status {
+        auto packet = core::protocol::parseSubChunkPacket(data);
+        if (!packet || packet->cacheEnabled || packet->dimensionId != g.dimensionId || packet->entries.empty())
+            return invalid("applySubChunk");
+        std::map<ColumnKey, Pin> pins;
+        for (auto const& e : packet->entries) {
+            if (e.result != core::protocol::kSubChunkResultSuccess
+                && e.result != core::protocol::kSubChunkResultSuccessAllAir)
+                continue;
+            auto x = int64_t(packet->originX) + e.dx, z = int64_t(packet->originZ) + e.dz;
+            if (!std::in_range<int32_t>(x) || !std::in_range<int32_t>(z)
+                || !std::in_range<int8_t>(int64_t(packet->originY) + e.dy))
+                return invalid("applySubChunk");
+            ColumnKey key{x, z};
+            if (pins.contains(key)) continue;
+            auto pin = ready(c, g, key);
+            if (auto err = errorOf(pin)) return *err;
+            pins.emplace(key, std::get<Pin>(pin));
+        }
+        if (pins.empty()) return invalid("applySubChunk");
+        return applied(rt.injectPacketOnGameThread(ids::SubChunkPacket, data), "applySubChunk");
+    });
+}
+Status notifySubChunkLoaded(Context& c, WorldGuard g, ColumnKey k, int8_t y) {
+    return onGameThread(c, "notifySubChunkLoaded", g, [&](Runtime& rt) {
+        return applied(rt.notifySubChunkRequestManager(g.dimensionId, k.first, k.second, y), "notifySubChunkLoaded");
+    });
+}
+Status markChunkDirty(Context& c, WorldGuard g, ColumnKey k) {
+    return onGameThread(c, "markChunkDirty", g, [&](Runtime& rt) {
+        return applied(rt.markChunkDirty(g.dimensionId, k.first, k.second), "markChunkDirty");
+    });
+}
+Result<WorldSample> sampleWorld(Context& c, WorldGuard g) {
+    return onGameThread<WorldSample>(c, "sampleWorld", g, [&](Runtime& rt) -> Result<WorldSample> {
+        auto const& a = rt.anchors();
+        auto level = liveLevel(g);
+        if (!isSanePtr(level) || a.dimensionWeatherOff < 0 || a.weatherRainTargetOff < 0 || a.weatherLightningTargetOff < 0)
+            return unavailable("sampleWorld", "Weather anchors unavailable");
+        auto lookup = reinterpret_cast<platform::android::GetDimensionFn>(
+            resolveInstanceVtableFn(level, a.clientLevelGetDimensionSlot, a.clientLevelGetDimensionVa, a));
+        if (!lookup) return unavailable("sampleWorld", "Dimension unavailable");
+        auto dim = lookup(level, g.dimensionId);
+        if (!isSanePtr(dim.ptr)) return failed("sampleWorld");
+        auto weather = readField<void*>(dim.ptr, a.dimensionWeatherOff);
+        if (!isSanePtr(weather)) return failed("sampleWorld");
+        WorldSample sample;
+        sample.rainLevel = readField<float>(weather, a.weatherRainTargetOff);
+        sample.lightningLevel = readField<float>(weather, a.weatherLightningTargetOff);
+        if (!std::isfinite(sample.rainLevel) || !std::isfinite(sample.lightningLevel)) return failed("sampleWorld");
+        auto pose = rt.readLivePose();
+        if (pose.hasPosition) sample.observerFeet = Vec3{pose.x, pose.y, pose.z};
+        std::lock_guard lock(c.mutex);
+        if (c.observed.session != g.sessionId || !c.observed.time) return unavailable("sampleWorld", "No observed world time");
+        sample.timeOfDay = *c.observed.time;
+        sample.daylightCycle = c.observed.daylightCycle;
+        sample.weatherCycle = c.observed.weatherCycle;
+        return sample;
+    });
+}
+Result<BlockPickResult> pickBlock(Context& c, WorldGuard g, Vec3 start, Vec3 end) {
+    return onGameThread<BlockPickResult>(c, "pickBlock", g, [&](Runtime& rt) -> Result<BlockPickResult> {
+        if (!rt.hasBlockRaycastHooks()) return unavailable("pickBlock");
+        auto  x = end.x - start.x, y = end.y - start.y, z = end.z - start.z;
+        float length = std::hypot(x, y, z);
+        if (!std::isfinite(length) || length <= 0) return invalid("pickBlock");
+        auto hit = rt.pickBlock({start.x, start.y, start.z}, {x / length, y / length, z / length}, length);
+        if (!hit) return BlockPickResult{};
+        return BlockPickResult{true, (*hit)[0], (*hit)[1], (*hit)[2], -1, {}};
+    });
+}
+Result<std::vector<ActorKey>> enumerateActors(Context& c, WorldGuard g) {
+    return onGameThread<std::vector<ActorKey>>(
+        c,
+        "enumerateActors",
+        g,
+        [&](Runtime& rt) -> Result<std::vector<ActorKey>> {
+            if (!rt.hasActorEnumerationBinding()) return unavailable("enumerateActors");
+            std::vector<ActorKey> keys;
+            for (auto const& actor : rt.enumerateLiveActorsOnGameThread(g.dimensionId))
+                keys.push_back({actor.uniqueId, actor.runtimeId});
+            return keys;
+        }
+    );
+}
+Result<std::optional<ActorState>> readActorState(Context& c, WorldGuard g, ActorKey key, ActorDetail detail) {
+    return onGameThread<std::optional<ActorState>>(
+        c,
+        "readActorState",
+        g,
+        [&](Runtime& rt) -> Result<std::optional<ActorState>> {
+            if (!rt.hasActorEnumerationBinding()) return unavailable("readActorState");
+            for (auto& actor : rt.enumerateLiveActorsOnGameThread(g.dimensionId)) {
+                if (actor.uniqueId != key.uniqueId || actor.runtimeId != key.runtimeId) continue;
+                actor.spawnPacket.reset();
+                auto const& a     = rt.anchors();
+                auto        level = liveLevel(g);
+                if (detail == ActorDetail::WithSpawn && isSanePtr(level) && isCodePtrInImage(a.levelFetchEntityVa, a)
+                    && isCodePtrInImage(a.levelGetRuntimeEntityVa, a)) {
+                    auto raw = reinterpret_cast<void* (*)(void*, int64_t, bool)>(mc::stripTag(a.levelFetchEntityVa))(
+                        level,
+                        key.uniqueId,
+                        false
+                    );
+                    if (!isSanePtr(raw)
+                        || raw
+                               != reinterpret_cast<
+                                   void* (*)(void*, uint64_t, bool)>(mc::stripTag(a.levelGetRuntimeEntityVa))(
+                                   level,
+                                   key.runtimeId,
+                                   false
+                               ))
+                        return std::optional<ActorState>{};
+                    auto create = reinterpret_cast<ActorTryCreateAddActorPacketFn>(
+                        resolveInstanceVtableFn(raw, a.actorTryCreateAddActorPacketSlot, 0, a)
+                    );
+                    if (create) {
+                        auto packet = create(raw);
+                        if (isSanePtr(packet.ptr)) {
+                            auto destroy = reinterpret_cast<DeleteVoidFn>(resolveInstanceVtableFn(packet.ptr, 1, 0, a));
+                            if (!destroy) return unavailable("readActorState", "Packet destructor unresolved");
+                            std::unique_ptr<void, DeleteVoidFn> owner(packet.ptr, destroy);
+                            auto                                id   = getPacketId(packet.ptr, a);
+                            auto                                body = rt.writeNativePacket(packet.ptr);
+                            if (id > 0 && id <= UINT16_MAX && !body.empty())
+                                actor.spawnPacket = Packet{static_cast<uint16_t>(id), std::move(body)};
+                        }
+                    }
+                }
+                return std::optional<ActorState>{std::move(actor)};
+            }
+            return std::optional<ActorState>{};
+        }
+    );
+}
+Result<std::optional<ActorState>> readLocalActor(Context& c, WorldGuard g, ActorDetail detail) {
+    auto state = client::sessionState(c);
+    if (!state.localIdentityTrusted) return unavailable("readLocalActor", "Untrusted identity");
+    return readActorState(c, g, {state.localActorId, state.localRuntimeId}, detail);
+}
+Result<std::vector<Packet>> readInventoryAndHud(Context& c, WorldGuard g, ActorKey key) {
+    return onGameThread<std::vector<Packet>>(c, "readInventoryAndHud", g, [&](Runtime& rt) -> Result<std::vector<Packet>> {
+        auto actor = readActorState(c, g, key, ActorDetail::Pose);
+        if (auto e = errorOf(actor)) return *e;
+        if (!std::get<0>(actor) || !std::get<0>(actor)->isPlayer) return invalid("readInventoryAndHud");
+        std::vector<Packet> packets;
+        auto local = rt.readLocalIdentity();
+        std::lock_guard lock(c.mutex);
+        if (c.observed.session != g.sessionId) return failed("readInventoryAndHud");
+        if (local.worldSessionId == g.sessionId && local.uniqueId == key.uniqueId && local.runtimeId == key.runtimeId) {
+            for (auto const& entry : c.observed.inventory) packets.push_back(entry.second);
+            if (c.observed.hotbar) packets.push_back(*c.observed.hotbar);
+        }
+        for (auto const& [identity, packet] : c.observed.equipment)
+            if (identity.second == key.runtimeId) packets.push_back(packet);
+        return packets;
+    });
+}
+Result<PersistentUpdates> readPersistentUpdates(Context& c, WorldGuard g, uint16_t id, std::string_view) {
+    return onGameThread<PersistentUpdates>(c, "readPersistentUpdates", g, [&](Runtime&) -> Result<PersistentUpdates> {
+        if (id == ids::UpdateBlock || id == ids::UpdateBlockSynced || id == ids::UpdateSubChunkBlocks
+            || id == ids::MobArmorEquipment || id == ids::AddItemActor || id == ids::PlayerEquipment)
+            return unavailable("readPersistentUpdates");
+        return PersistentUpdates{};
+    });
+}
+Status applyPersistentBlockUpdates(
+    Context&                                                  c,
+    WorldGuard                                                g,
+    std::span<core::format::PersistentBlockUpdateEntry const> entries
+) {
+    return onGameThread(c, "applyPersistentBlockUpdates", g, [&](Runtime& rt) -> Status {
+        if (!rt.hasPersistentBlockHooks()) return unavailable("applyPersistentBlockUpdates");
+        core::format::PersistentBlockUpdates batch{
+            g.dimensionId,
+            {entries.begin(), entries.end()}
+        };
+        return applied(
+            rt.applyPersistentBlockUpdatesOnGameThread(batch).applied == entries.size(),
+            "applyPersistentBlockUpdates"
+        );
+    });
+}
+Status applyPersistentItemUpdate(Context& c, WorldGuard g, core::format::PersistentItemUpdateEntry const& entry) {
+    return onGameThread(c, "applyPersistentItemUpdate", g, [&](Runtime& rt) {
+        return applied(rt.applyPersistentItemUpdateOnGameThread(entry), "applyPersistentItemUpdate");
+    });
+}
+Status applyEntityMoveSample(Context& c, WorldGuard g, core::format::EntityMoveSample const& move) {
+    return onGameThread(c, "applyEntityMoveSample", g, [&](Runtime& rt) -> Status {
+        if (!core::protocol::isValidMoveSample(move)) return invalid("applyEntityMoveSample");
+        return applied(rt.applyEntityMoveSampleOnGameThread(move), "applyEntityMoveSample");
+    });
+}
+Status resetEntityInterpolation(Context& c, WorldGuard g, uint64_t id) {
+    return onGameThread(c, "resetEntityInterpolation", g, [&](Runtime& rt) {
+        return applied(rt.resetEntityInterpolationOnGameThread(id), "resetEntityInterpolation");
+    });
+}
+Status holdItemUseBetweenTicks(Context& c, WorldGuard g) {
+    return onGameThread(c, "holdItemUseBetweenTicks", g, [&](Runtime& rt) -> Status {
+        if (!rt.hasActorEnumerationBinding()) return unavailable("holdItemUseBetweenTicks");
+        auto local = rt.readLocalIdentity();
+        for (auto const& actor : rt.enumerateLiveActorsOnGameThread(g.dimensionId)) {
+            if (actor.isPlayer && actor.runtimeId != local.runtimeId)
+                return unavailable("holdItemUseBetweenTicks", "ItemInUseComponent layout unresolved");
+        }
+        return okStatus();
+    });
+}
+} // namespace world
+} // namespace playback::game

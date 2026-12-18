@@ -11,7 +11,7 @@
 #include "playback/ui/component/Surface.h"
 #include "playback/ui/foundation/Context.h"
 #include "playback/ui/foundation/Painter.h"
-#include "playback/ui/icon/Icons.h"
+#include "playback/ui/foundation/Icons.h"
 
 #include <imgui.h>
 

@@ -1,4 +1,4 @@
-#include "playback/state/recording/RecordingViewModel.h"
+#include "playback/state/RecordingViewModel.h"
 
 #include "testing/fakes/fake_recording_session.h"
 #include "testing/test_framework.h"

@@ -1,14 +1,13 @@
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
 
 #include "playback/platform/android/mc/AddressNorm.h"
-#include "playback/platform/android/mc/ObserverSyncState.h"
 #include "playback/platform/android/mc/RuntimeInternal.h"
 
 #include "playback/core/camera/CameraBasisMath.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
 #include "playback/keyframe/ThirdPersonPullBack.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 #include <atomic>
 #include <chrono>
@@ -24,25 +23,6 @@ namespace playback::platform::android {
 using namespace detail;
 
 namespace {
-
-// AndroidGameRuntime is a singleton. Guard these with its observer and native camera mutexes respectively.
-mc::ObserverSyncTracker          observerTracker;
-std::weak_ptr<std::atomic<bool>> observerCancellation;
-
-struct CameraStamp {
-    uint64_t session{};
-    int32_t  dimension{-1};
-    uint64_t tick{};
-
-    bool fresh(CameraStamp const& now) const noexcept {
-        return session == now.session && dimension == now.dimension && now.tick - tick <= 2;
-    }
-};
-CameraStamp eyeStamp, fovStamp;
-
-CameraStamp cameraStamp(AndroidGameRuntime const& runtime) noexcept {
-    return {runtime.worldSessionId(), runtime.readLocalDimensionId(), runtime.updateTickCount()};
-}
 
 struct ObserverComponents {
     void* player;
@@ -98,35 +78,6 @@ AndroidLivePose AndroidGameRuntime::readLivePose() const noexcept {
     return mLivePose;
 }
 
-std::optional<game::CameraPose> AndroidGameRuntime::captureClientCamera() const {
-    if (!isInWorld() || isStopping()) return std::nullopt;
-    auto const                       now = cameraStamp(*this);
-    std::optional<core::model::Vec3> eye;
-    std::optional<float>             fov;
-    bool                             rendererFresh{};
-    {
-        std::lock_guard lock(mNativeCameraMutex);
-        rendererFresh = eyeStamp.fresh(now);
-        if (rendererFresh) eye = mNativeCameraEye;
-        if (fovStamp.fresh(now)) fov = mNativeCameraFov;
-    }
-    auto const live     = readLivePose();
-    auto const renderer = rendererFresh ? currentRendererCameraState() : std::nullopt;
-    if (!eye && renderer) eye = core::model::Vec3{renderer->x, renderer->y, renderer->z};
-    if (!eye && live.hasPosition) eye = core::model::Vec3{live.x, live.y, live.z};
-    if (!eye || (!live.hasRotation && !renderer)) return std::nullopt;
-    game::CameraPose pose{};
-    pose.position = *eye;
-    pose.yaw      = live.hasRotation ? live.yaw : renderer->yaw;
-    pose.pitch    = live.hasRotation ? live.pitch : renderer->pitch;
-    pose.fov      = fov.value_or(renderer ? renderer->fov : live.fov);
-    if (!std::isfinite(eye->x) || !std::isfinite(eye->y) || !std::isfinite(eye->z) || !std::isfinite(pose.yaw)
-        || !std::isfinite(pose.pitch) || !core::camera::isValidCameraFov(pose.fov))
-        return std::nullopt;
-    pose.valid = true;
-    return pose;
-}
-
 int AndroidGameRuntime::localViewSampleRate() const noexcept {
     std::lock_guard lock(mLifecycleMutex);
     return mInitialized && mAnchors.hasCoreCameraHooks() ? 60 : 0;
@@ -148,61 +99,6 @@ bool AndroidGameRuntime::resetMovementCorrection() noexcept {
     return true;
 }
 
-bool AndroidGameRuntime::syncObserverPosition(game::CameraPose const& pose, uint64_t sessionId, int32_t dimensionId) {
-    auto const& p = pose.position;
-    if (!isOnGameThread() || !isInWorld() || isStopping() || !sessionId || sessionId != worldSessionId()
-        || dimensionId < 0 || dimensionId != readLocalDimensionId() || isDimensionTransitionScreenVisible()
-        || !pose.valid || !std::isfinite(pose.roll) || !core::camera::isValidCameraFov(pose.fov)
-        || !core::camera::sanitizeCameraOverridePose(p.x, p.y, p.z, pose.yaw, pose.pitch, pose.fov))
-        return false;
-    auto const& a          = mDetourAnchors;
-    auto const  components = observerComponents(mClientInstance.load(std::memory_order_acquire), a);
-    if (!components) return false;
-
-    setCameraOverride(true, p.x, p.y, p.z, pose.yaw, pose.pitch, pose.fov);
-    Vec3Data const pos{p.x, p.y, p.z};
-    Vec2Data const rot{pose.pitch, pose.yaw};
-    if (isCodePtrInImage(a.actorSetPosVa, a))
-        reinterpret_cast<ActorSetPosFn>(mc::stripTag(a.actorSetPosVa))(components->player, &pos);
-    if (isCodePtrInImage(a.actorSetRotVa, a))
-        reinterpret_cast<ActorSetRotFn>(mc::stripTag(a.actorSetRotVa))(components->player, &rot);
-    writeField(components->state, 0, pos);
-    writeField(components->rotation, 0, rot);
-    if (!resetMovementCorrection()) return false;
-
-    ports::DimensionTeleportRequest request{};
-    {
-        std::lock_guard lock(mObserverSyncMutex);
-        mPendingObserverSync = PendingObserverSync{pose, sessionId, dimensionId};
-        if (!canChangeDimension()) return true;
-        auto const previous = observerCancellation.lock();
-        {
-            std::lock_guard dimensionLock(mDimensionMutex);
-            if (mLocalDimensionWaitingForAck
-                || (mPendingDimensionTeleport
-                    && (!previous || mPendingDimensionTeleport->request.cancellation.state != previous)))
-                return true;
-        }
-        auto const plan = observerTracker.planSync(pose, sessionId, dimensionId);
-        if (!plan) return true;
-        if (!observerTracker.markCorrectionApplied(plan->generation)) return false;
-        if (previous) previous->store(true, std::memory_order_release);
-        request.generation         = plan->generation;
-        request.cancellation.state = std::make_shared<std::atomic<bool>>(false);
-        observerCancellation       = request.cancellation.state;
-    }
-    // executeDimensionTeleport converts the client eye position to the server's feet position once.
-    request.targetDimensionId       = dimensionId;
-    request.relocateWithinDimension = true;
-    request.targetPose              = ports::LivePose{p.x, p.y, p.z, pose.yaw, pose.pitch, pose.fov, true};
-    requestDimensionTeleport(std::move(request), [this](ports::DimensionTeleportResult result) {
-        if (result.status == ports::DimensionTeleportStatus::Succeeded) return;
-        std::lock_guard lock(mObserverSyncMutex);
-        if (observerTracker.isCurrent(result.generation)) observerTracker.invalidate();
-    });
-    return true;
-}
-
 std::optional<float> AndroidGameRuntime::clipDistanceOnGameThread(CameraRay const& ray) const {
     auto const& a = mDetourAnchors;
     if (!hasBlockRaycastHooks() || !isCodePtrInImage(a.blockSourceClipVa, a)
@@ -216,8 +112,7 @@ std::optional<float> AndroidGameRuntime::clipDistanceOnGameThread(CameraRay cons
     constexpr int          collisionForCamera = 2;
     McLibcxxFunction const shouldCheckBlock{};
     auto const             clip    = reinterpret_cast<ClipFn>(mc::stripTag(a.blockSourceClipVa));
-    auto const             castRay = [&](ports::RuntimeVec3 const& from,
-                             ports::RuntimeVec3 const& to) -> std::optional<ports::RuntimeVec3> {
+    auto const             castRay = [&](game::Vec3 const& from, game::Vec3 const& to) -> std::optional<game::Vec3> {
         auto const result =
             clip(source, from, to, false, collisionForCamera, maxDist, false, false, nullptr, shouldCheckBlock, false);
         // Even a miss can carry a weak control block.
@@ -225,7 +120,7 @@ std::optional<float> AndroidGameRuntime::clipDistanceOnGameThread(CameraRay cons
             reinterpret_cast<DeleteVoidFn>(mc::stripTag(a.hitResultWeakRefReleaseVa))(weakCtrl);
         }
         if (readField<uint32_t>(result.hit, 0x18) != 0) return std::nullopt;
-        return readField<ports::RuntimeVec3>(result.hit, 0x2c);
+        return readField<game::Vec3>(result.hit, 0x2c);
     };
     return keyframe::clipCameraBoxDistance(ray.anchor, ray.target, keyframe::CameraWallMargin, castRay);
 }
@@ -249,8 +144,7 @@ void AndroidGameRuntime::processPendingCameraRay() {
     mCachedRayTime      = std::chrono::steady_clock::now();
 }
 
-std::optional<ports::RuntimeVec3>
-AndroidGameRuntime::clipCameraRay(ports::RuntimeVec3 anchor, ports::RuntimeVec3 target) const {
+std::optional<game::Vec3> AndroidGameRuntime::clipCameraRay(game::Vec3 anchor, game::Vec3 target) const {
     if (!hasBlockRaycastHooks()) return std::nullopt;
     float const distance = rayDistance(anchor, target);
     if (!std::isfinite(distance) || distance <= 1e-4f || distance >= static_cast<float>(std::numeric_limits<int>::max())
@@ -297,7 +191,8 @@ void AndroidGameRuntime::setCameraOverride(bool active, float x, float y, float 
     mCamDiagLrcCalls.store(0, std::memory_order_relaxed);
     uint32_t const n = mCamDiagSetCalls.fetch_add(1u, std::memory_order_relaxed) + 1u;
     if (n <= 3u || (n % 30u) == 0u) {
-        ports::logInfo(
+        playback::log::info(
+            game::activeContext(),
             "[CamDiag] set active=1 x={:.2f} y={:.2f} z={:.2f} yaw={:.2f} pitch={:.2f} n={}",
             sanitized->x,
             sanitized->y,
@@ -310,13 +205,6 @@ void AndroidGameRuntime::setCameraOverride(bool active, float x, float y, float 
 }
 
 void AndroidGameRuntime::clearCameraOverride() {
-    {
-        std::lock_guard lock(mObserverSyncMutex);
-        if (auto pending = observerCancellation.lock()) pending->store(true, std::memory_order_release);
-        observerCancellation.reset();
-        observerTracker.invalidate();
-        mPendingObserverSync.reset();
-    }
     mCameraOverrideActive.store(false, std::memory_order_release);
     mTurnResetSeq.fetch_add(1u, std::memory_order_acq_rel);
     std::lock_guard lock(mOverrideMutex);
@@ -414,19 +302,6 @@ void AndroidGameRuntime::applyCameraOverrideOnGameThread(
     }
 
     if (!mCameraOverrideActive.load(std::memory_order_acquire)) {
-        resetTurnTrackingState();
-        return;
-    }
-
-    bool expired = false;
-    {
-        std::lock_guard lock(mObserverSyncMutex);
-        expired = mPendingObserverSync
-               && (!isInWorld() || mPendingObserverSync->sessionId != worldSessionId()
-                   || mPendingObserverSync->dimensionId != readLocalDimensionId());
-    }
-    if (expired) {
-        clearCameraOverride();
         resetTurnTrackingState();
         return;
     }
@@ -545,7 +420,8 @@ void AndroidGameRuntime::applyCameraOverrideOnGameThread(
     if (n <= 3u || (n % 30u) == 0u) {
         Vec3Data const          pos = isSanePtr(svc) ? readField<Vec3Data>(svc, 0) : Vec3Data{};
         ActorRotationData const rot = readField<ActorRotationData>(rotComp, 0);
-        ports::logInfo(
+        playback::log::info(
+            game::activeContext(),
             "[CamDiag] apply readback x={:.2f} y={:.2f} z={:.2f} yaw={:.2f} pitch={:.2f} "
             "wantYaw={:.2f} wantPitch={:.2f} paused={} turnDelta={} n={}",
             pos.x,
@@ -575,16 +451,6 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
         return;
     }
 
-    {
-        std::lock_guard lock(mNativeCameraMutex);
-        eyeStamp = cameraStamp(*this);
-        mNativeCameraEye.reset();
-        if (isSanePtr(lrc) && anchors.lrcCameraPosOff >= 0) {
-            auto const eye   = readField<Vec3Data>(lrc, anchors.lrcCameraPosOff);
-            mNativeCameraEye = core::model::Vec3{eye.x, eye.y, eye.z};
-        }
-    }
-
     bool                hasOverride = false;
     CameraOverrideState ov{};
     if (mCameraOverrideActive.load(std::memory_order_acquire)) {
@@ -609,7 +475,8 @@ void AndroidGameRuntime::onLrcCameraPosUpdater(void* lrc, void* camState) {
                     writeField<Vec3Data>(lrc, anchors.lrcCameraTargetPosOff, pos);
                 }
                 if (logNow) {
-                    ports::logInfo(
+                    playback::log::info(
+                        game::activeContext(),
                         "[CamDiag] lrc before=({:.2f},{:.2f},{:.2f}) after=({:.2f},{:.2f},{:.2f}) rot=skipped n={}",
                         before.x,
                         before.y,
@@ -705,11 +572,6 @@ float AndroidGameRuntime::onLrpGetFov(void* lrp, float alpha, bool applyEffects)
         return native;
     }
 
-    {
-        std::lock_guard lock(mNativeCameraMutex);
-        fovStamp         = cameraStamp(*this);
-        mNativeCameraFov = native;
-    }
     float effective = native;
     if (!mStopping.load(std::memory_order_acquire) && mCameraRenderEnabled.load(std::memory_order_acquire)) {
         bool overridden = false;

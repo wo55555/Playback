@@ -5,7 +5,7 @@
 #include "playback/audio/AudioHooks.h"
 #include "playback/audio/FmodMinimal.h"
 #include "playback/exporting/ExportActivity.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 #include <atomic>
 #include <chrono>
@@ -276,7 +276,10 @@ bool AndroidFmodGainStage::apply(float gain, bool active) noexcept try {
         // A release can roll back to this generation once our lease drains. Keep it retryable.
         if (ownerStatus(live.system, live.generation) != OwnerStatus::Live) return false;
         mLifecycle.onAttachFailed(live.generation);
-        ports::logWarn("Preview audio: unable to add the gain stage; preview volume and mute are unavailable");
+        log::warn(
+            game::activeContext(),
+            "Preview audio: unable to add the gain stage; preview volume and mute are unavailable"
+        );
         return false;
     }
 } catch (...) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "playback/core/ui/FileBrowserModel.h"
+#include "playback/core/ui/HostTypes.h"
 
 #include <atomic>
 #include <chrono>
@@ -17,9 +18,9 @@ public:
     AndroidFilePickerOverlay& operator=(AndroidFilePickerOverlay const&) = delete;
 
     void openPicker(
-        ports::FilePickRequest                 request,
+        core::ui::FilePickRequest              request,
         std::vector<core::ui::FileBrowserRoot> roots,
-        ports::FilePickCallback                callback
+        core::ui::FilePickCallback             callback
     );
     void openRevealBrowser(
         std::filesystem::path                  targetPath,
@@ -33,19 +34,19 @@ public:
 
 private:
     struct Request {
-        ports::FilePickRequest                 pick;
+        core::ui::FilePickRequest              pick;
         std::vector<core::ui::FileBrowserRoot> roots;
         std::optional<std::string>             revealBanner;
     };
 
-    void                                 enqueue(Request request, ports::FilePickCallback callback);
+    void                                 enqueue(Request request, core::ui::FilePickCallback callback);
     void                                 drawControls(float scale);
     std::optional<std::filesystem::path> drawEntries(float height, float rowHeight);
 
     std::mutex                            mMutex;
     std::atomic<bool>                     mOpen{false};
     std::optional<Request>                mPending;
-    ports::FilePickCallback               mCallback;
+    core::ui::FilePickCallback            mCallback;
     std::string                           mToast;
     std::chrono::steady_clock::time_point mToastUntil{};
 

@@ -8,7 +8,7 @@
 #include "playback/audio/FmodMinimal.h"
 #include "playback/audio/PreviewAudio.h"
 #include "playback/platform/android/runtime/AndroidGameRuntime.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 #include <atomic>
 #include <chrono>
@@ -165,13 +165,13 @@ struct ScopedJniAttach {
 
     ScopedJniAttach() : vm(findJavaVm()) {
         if (!vm) {
-            ports::logWarn("FMOD JNI attach: JavaVM unavailable");
+            log::warn(game::activeContext(), "FMOD JNI attach: JavaVM unavailable");
             return;
         }
         JNIEnv* env{};
         if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_EDETACHED) {
             attached = vm->AttachCurrentThread(&env, nullptr) == JNI_OK;
-            if (!attached) ports::logWarn("FMOD JNI attach: AttachCurrentThread failed");
+            if (!attached) log::warn(game::activeContext(), "FMOD JNI attach: AttachCurrentThread failed");
         }
     }
     ScopedJniAttach(ScopedJniAttach const&)            = delete;
@@ -439,7 +439,7 @@ bool install() {
         || !gEnable.attach(targets.enable, &enableDetour)
         || !gSetOutputDevice.attach(targets.setOutputDevice, &setOutputDeviceDetour)
         || !gStreamPause.attach(targets.streamPause, &streamPauseDetour)) {
-        ports::logWarn("Export audio hooks: incomplete; audio export disabled");
+        log::warn(game::activeContext(), "Export audio hooks: incomplete; audio export disabled");
         (void)detachAndDrain();
         return false;
     }
@@ -448,7 +448,7 @@ bool install() {
             gCppPlaySound ? gPlaySound.attach(gCppPlaySound, &playSoundDetour<bool>)
                           : gPlaySound.attach(gApi.playSound, &playSoundDetour<int>)
         )) {
-        ports::logWarn("Preview audio: silent while paused is unavailable");
+        log::warn(game::activeContext(), "Preview audio: silent while paused is unavailable");
         // A registered detour without an original cannot safely pass through even when optional.
         bool registered;
         {

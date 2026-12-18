@@ -1,0 +1,438 @@
+#include "Context.h"
+#include "ll/api/thread/ServerThreadExecutor.h"
+#include "mc/client/game/IMinecraftGame.h"
+#include "mc/client/particlesystem/particle/ParticleSystemEngine.h"
+#include "mc/client/renderer/game/LevelRenderer.h"
+#include "mc/deps/core/file/PathView.h"
+#include "mc/deps/core/math/Vec2.h"
+#include "mc/deps/core/utility/FilePathManager.h"
+#include "mc/entity/components/LocalPlayerDimensionWaitComponent.h"
+#include "mc/legacy/ActorRuntimeID.h"
+#include "mc/platform/UUID.h"
+#include "mc/server/NetworkChunkPublisher.h"
+#include "mc/world/level/DimensionManager.h"
+#include "mc/world/level/Level.h"
+#include "mc/world/level/dimension/Dimension.h"
+#include "mc/world/level/dimension/DimensionDefinitionGroup.h"
+#include "mc/world/level/storage/LevelData.h"
+#include "playback/core/protocol/PacketIds.h"
+#include "playback/editor/graphics/CameraRenderHooks.h"
+#include "playback/editor/graphics/SeekFreezeHooks.h"
+#include "playback/platform/windows/audio/MemorySoundHooks.h"
+#include "playback/platform/windows/game/compat/ClientLevelCompat.h"
+#include "playback/platform/windows/game/compat/SdkCompat.h"
+#include "playback/platform/windows/visuals/ReplayFirstPersonHandHooks.h"
+#include "playback/visuals/ReplayContainerKeepOpenHook.h"
+#include "playback/visuals/ReplayEntityVisibility.h"
+#include "playback/visuals/ReplayWorldEnvState.h"
+#include <bit>
+
+namespace playback::game {
+namespace native {
+namespace {
+CapabilitySnapshot probe(Context& c, SessionState const& s) {
+    CapabilitySnapshot a;
+    a.gameVersion = system::gameVersion(c);
+    auto leaf     = [&](bool available, char const* name) {
+        return CapabilityState{available, a.gameVersion, name, available ? "" : "Native prerequisite unavailable"};
+    };
+    bool live                    = s.playerAvailable && s.inWorld;
+    bool renderer                = c.renderer && isOk(render::surfaceMetrics(c));
+    a.clientTick                 = leaf(c.onOwner(), "client.tick");
+    a.packetCapture              = leaf(compat::packetReadPatchesHealthy(), "client.packetCapture");
+    a.packetCodec                = leaf(system::protocolVersion(c) > 0, "protocol.packetCodec");
+    a.packetReplay               = leaf(c.networkHandler != nullptr, "world.applyPacket");
+    a.worldLaunch                = leaf(s.clientAvailable && !c.screenModel.expired(), "world.launchReplayWorld");
+    a.dimensionChange            = leaf(live && bool(serverLevel()), "world.changeDimension");
+    a.readColumnState            = leaf(live && bool(local()->getDimension().mChunkSource), "world.readColumnState");
+    a.serializeItemRegistry      = leaf(live, "world.serializeItemRegistry");
+    a.installDimensionDefinition = leaf(live && dimensionBindings(), "world.installDimensionDefinition");
+    a.registerDimension          = leaf(live && dimensionBindings(), "world.registerDimension");
+    a.readDimensionDefinitions   = leaf(live && dimensionBindings(), "world.readDimensionDefinitions");
+    a.columnRetention            = leaf(a.readColumnState.available, "world.retainColumn");
+    a.inventoryAndHud            = leaf(live, "world.readInventoryAndHud");
+    a.serverObserverFeet         = leaf(live && bool(serverLevel()), "view.setServerObserverFeet");
+    a.worldSnapshot              = leaf(s.worldReady, "world.serializeColumn");
+    for (auto* dep :
+         {&a.readColumnState,
+          &a.serializeItemRegistry,
+          &a.installDimensionDefinition,
+          &a.registerDimension,
+          &a.readDimensionDefinitions,
+          &a.inventoryAndHud,
+          &a.packetCodec})
+        if (!dep->available) {
+            a.worldSnapshot = *dep;
+            break;
+        }
+    a.chunkInjection = leaf(live && clientInstance()->getLevelRenderer(), "world.markChunkDirty");
+    for (auto* dep : {&a.readColumnState, &a.columnRetention, &a.packetReplay})
+        if (!dep->available) {
+            a.chunkInjection = *dep;
+            break;
+        }
+    a.persistentChunks    = a.readColumnState;
+    a.persistentBlocks    = leaf(live, "world.applyPersistentBlockUpdates");
+    a.persistentItems     = leaf(live, "world.applyPersistentItemUpdate");
+    a.entityInterpolation = leaf(live, "world.resetEntityInterpolation");
+    a.blockRaycast        = leaf(live, "world.pickBlock");
+    a.observerPose        = leaf(live, "view.setObserverFeet");
+    a.cameraRoll          = leaf(editor::graphics::isCameraRenderInstalled(), "view.cameraRoll");
+    a.hideParticles       = leaf(visuals::isReplayParticleHideHooked(), "view.hideParticles");
+    a.solidSky =
+        leaf(visuals::areReplaySolidSkyHooksReady() && visuals::isReplaySolidSkyRendererSupported(), "view.solidSky");
+    a.subjectHidden      = leaf(live, "view.hideSubject");
+    a.firstPersonHands   = leaf(visuals::isReplayFirstPersonHandsInstalled(), "view.firstPersonHands");
+    a.observerSkinHud    = leaf(live, "view.mirror");
+    auto* levelRenderer  = live ? clientInstance()->getLevelRenderer() : nullptr;
+    a.particleAging      = leaf(levelRenderer && levelRenderer->mParticleSystemEngine.get(), "view.particleAging");
+    a.screenPreview      = leaf(visuals::containerKeepOpen::isAvailable(), "view.screenPreview");
+    a.seekFreeze         = leaf(editor::graphics::isSeekFreezeHooked(), "view.seekFreeze");
+    a.resourcePacks      = leaf(s.clientAvailable, "system.mountResourcePacks");
+    a.packEmbedding      = leaf(s.clientAvailable, "system.activeResourcePacks");
+    a.fmodCapture        = leaf(audioReady(), "audio.startCapture");
+    a.memoryAudio        = leaf(playback::audio::isMemorySoundHooked(), "audio.playMemorySound");
+    a.nativeSpatialAudio = leaf(false, "audio.nativeSpatialAudio");
+    a.exportClock        = leaf(exporting::isOfflineRenderClockAvailable(), "render.exportClock");
+    a.frameCapture       = leaf(renderer, "render.requestFrameCapture");
+    a.offlineRender      = a.exportClock.available ? a.frameCapture : a.exportClock;
+    a.asyncExport        = a.offlineRender;
+    return a;
+}
+void runTasks(Context& c, bool shutdown) {
+    std::deque<Context::Task> tasks;
+    std::function<void()>     server;
+    {
+        std::lock_guard lock(c.mutex);
+        tasks.swap(c.tasks);
+        server       = std::move(c.serverDone);
+        c.callbacks += tasks.size() + bool(server);
+        if (server) c.serverPending = false;
+    }
+    if (server) {
+        invokeSafe(server);
+        std::lock_guard l(c.mutex);
+        --c.callbacks;
+    }
+    for (auto& task : tasks) {
+        TaskOutcome result;
+        {
+            std::lock_guard l(c.mutex);
+            result = shutdown || !c.events                                                      ? TaskOutcome::Shutdown
+                   : task.guard != c.session.guard || task.connection != c.session.connectionId ? TaskOutcome::Cancelled
+                                                                                                : TaskOutcome::Executed;
+        }
+        if (result == TaskOutcome::Executed && !invokeSafe(task.run)) result = TaskOutcome::Rejected;
+        invokeSafe(task.done, result);
+        std::lock_guard l(c.mutex);
+        --c.callbacks;
+    }
+}
+} // namespace
+void refresh(Context& c, bool newConnection, bool newDimension, bool forceProbe) {
+    if (!c.onOwner()) return;
+    auto         ci  = clientInstance();
+    auto         old = client::sessionState(c);
+    SessionState s;
+    s.guard.generation = c.generation;
+    auto* player       = local();
+    auto* level        = player ? &player->getLevel() : nullptr;
+    if (ci) {
+        s.clientAvailable = true;
+        s.inServer        = ci->getMinecraftGame_DEPRECATED().isInServer();
+        s.leaveDone       = ci->isLeaveGameDone();
+        s.loadingScreenVisible =
+            ci->isShowingLoadingScreen() || ci->isShowingProgressScreen() || ci->isShowingWorldProgressScreen();
+        s.readyToRender = ci->isReadyToRender();
+        s.screenName    = ci->getTopScreenName();
+        s.screenOpen    = !ci->isInWorldAndNotShowingAnyMenuScreens();
+        if (c.worldsRoot.empty()) {
+            auto            path = ci->getMinecraftGame_DEPRECATED().getFilePathManager()->getWorldsPath();
+            std::lock_guard l(c.mutex);
+            c.worldsRoot = std::filesystem::u8path(path.getUtf8StringView());
+        }
+    }
+    if (player) {
+        s.playerAvailable        = true;
+        s.inWorld                = true;
+        s.guard.dimensionId      = compat::dimensionIdValue(player->getDimensionId());
+        auto wait                = player->getEntityContext().tryGetComponent<LocalPlayerDimensionWaitComponent>();
+        s.waitingForDimensionAck = wait && wait->mWaitingForServerDimensionChangeAcknowledgment;
+        s.worldName              = level->getLevelData().mLevelName;
+        s.levelId                = level->getLevelId();
+        s.localActorId           = player->getOrCreateUniqueID().rawID;
+        s.localRuntimeId         = player->getRuntimeID().rawID;
+        s.localPlayerUuid        = std::bit_cast<UuidBytes>(player->getUuid());
+        s.localIdentityTrusted   = s.localActorId && s.localRuntimeId && *s.localPlayerUuid != UuidBytes{};
+        s.gameType               = static_cast<int>(player->getPlayerGameType());
+        s.localViewSampleRate    = 60;
+        s.worldReady             = s.readyToRender && !s.waitingForDimensionAck && !s.loadingScreenVisible
+                    && bool(player->getDimension().mChunkSource);
+    }
+    s.networkReady = c.networkHandler != nullptr;
+    if (auto presentation = c.presentation.load()) s.replayPreview = presentation->visibility.screenPreview;
+    if (newConnection || (!old.connectionId && (s.inWorld || s.inServer))) s.connectionId = ++c.connection;
+    else if (!old.inWorld || s.inWorld) s.connectionId = old.connectionId;
+    bool change = newDimension || newConnection || level != c.levelIdentity
+               || old.guard.dimensionId != s.guard.dimensionId || old.levelId != s.levelId;
+    if (change) {
+        restorePresentation(c);
+        c.leases.clear();
+        c.itemUse.clear();
+        c.renderedFov.reset();
+        c.levelIdentity = level;
+        ++c.epoch;
+    }
+    if (level) s.guard.sessionId = c.epoch;
+    if (change && c.transition.sessionId == old.guard.sessionId && s.guard.dimensionId == c.transition.targetDimensionId
+        && level && !newConnection)
+        c.transitionTargetSession = s.guard.sessionId;
+    auto next           = probe(c, s);
+    bool sessionChanged = change || s.worldReady != old.worldReady || s.networkReady != old.networkReady
+                       || s.screenName != old.screenName || s.waitingForDimensionAck != old.waitingForDimensionAck
+                       || s.leaveDone != old.leaveDone || s.localRuntimeId != old.localRuntimeId;
+    bool announce;
+    {
+        std::lock_guard l(c.mutex);
+        announce = forceProbe || sessionChanged || !c.caps.revision
+                || next.fmodCapture.available != c.caps.fmodCapture.available
+                || next.frameCapture.available != c.caps.frameCapture.available
+                || next.worldLaunch.available != c.caps.worldLaunch.available
+                || next.exportClock.available != c.caps.exportClock.available;
+        next.revision = c.caps.revision + announce;
+        c.session     = s;
+        c.caps        = next;
+    }
+    if (announce) emit(c, &Events::capabilitiesChanged, next);
+    if (sessionChanged) emit(c, &Events::sessionChanged, s);
+}
+void pump(Context& c) {
+    if (!c.onOwner()) return;
+    refresh(c);
+    runTasks(c, false);
+    if (auto scene = c.sceneResult.exchange(-1); scene >= 0) sceneComplete(c, scene != 0);
+    else pollFrames(c);
+    (void)audio::drainReceipts(c);
+}
+bool beginTick(Context& c, TickSample& sample) {
+    std::lock_guard l(c.mutex);
+    sample.guard = c.session.guard;
+    sample.offlineTick.reset();
+    if (!c.events || !c.simulation.gateClientTicks) return true;
+    if (!c.simulation.grantTick) return false;
+    sample.offlineTick = std::exchange(c.simulation.grantTick, {});
+    c.consumedGrant    = sample.offlineTick;
+    return true;
+}
+void dispatchTick(Context& c, TickSample const& sample) {
+    if (!c.onOwner() || client::sessionState(c).guard != sample.guard) return;
+    if (auto value = c.presentation.load(); value && !value->visibility.pauseParticleAging) {
+        auto  ci       = clientInstance();
+        auto* renderer = ci ? ci->getLevelRenderer() : nullptr;
+        if (renderer)
+            if (auto systems = renderer->mParticleSystemEngine.get()) {
+                systems->mLastTickTime      = std::chrono::steady_clock::now() - std::chrono::milliseconds(50);
+                systems->mLastTickTimeValid = true;
+                systems->tick(1.f, false);
+            }
+    }
+    emit(c, &Events::tick, sample);
+}
+void dispatchPacket(Context& c, PacketView packet, void const* nativePacket) {
+    {
+        std::lock_guard l(c.mutex);
+        if (c.captureMode == PacketCaptureMode::Off) return;
+        if (c.captureMode == PacketCaptureMode::ReplayRequests
+            && (packet.direction != PacketDirection::Outbound
+                || packet.packetId != core::protocol::PacketIds::SubChunkRequestPacket))
+            return;
+        if (packet.connectionId && packet.connectionId != c.session.connectionId) return;
+        packet.guard        = c.session.guard;
+        packet.connectionId = c.session.connectionId;
+    }
+    packet.synthetic |= nativePacket && nativePacket == Context::syntheticPacket;
+    emit(c, &Events::packet, packet);
+}
+Result<Ticket> teleportServer(
+    Context&                    c,
+    WorldGuard                  g,
+    int32_t                     target,
+    Vec3                        feet,
+    float                       yaw,
+    float                       pitch,
+    std::function<void(Status)> done
+) {
+    if (auto e = check(c, g, __func__); e.code != ErrorCode::None) return e;
+    if (!done || !finite(feet) || !std::isfinite(yaw) || !std::isfinite(pitch)) return invalid(__func__);
+    if (!serverLevel()) return unavailable(__func__);
+    auto                            id   = local()->getLevel().getLevelId();
+    auto                            uuid = local()->getUuid();
+    std::optional<DimensionProfile> custom;
+    if (target != g.dimensionId && target >= core::protocol::kFirstCustomDimensionId) {
+        auto& definitions =
+            local()->getLevel().getDimensionManager().mDimensionDefinitionGroup->mDimensionDefinitions.get();
+        for (auto const& [name, d] : definitions) {
+            [&](auto const& def) {
+                if constexpr (requires { def.mDimensionType; }) {
+                    if (compat::dimensionIdValue(*def.mDimensionType) != target) return;
+                    DimensionProfile profile;
+                    profile.dimensionId   = target;
+                    profile.name          = name;
+                    profile.bounds.custom = true;
+                    if constexpr (requires {
+                                      def.mMinY;
+                                      def.mHeightRange;
+                                  }) {
+                        profile.bounds.minY = def.mMinY;
+                        profile.bounds.maxY = def.mMinY + def.mHeightRange;
+                    } else {
+                        profile.bounds.minY = def.mHeightMinimum;
+                        profile.bounds.maxY = def.mHeightMaximum;
+                    }
+                    profile.generatorType = static_cast<int>(def.mGeneratorType);
+                    custom                = std::move(profile);
+                }
+            }(d);
+        }
+        if (!custom) return unavailable(__func__);
+    }
+    auto ticket = c.ticket();
+    struct Pending {
+        Context&                    c;
+        std::function<void(Status)> done;
+        Status                      result;
+        bool                        admitted{};
+        ~Pending() {
+            if (!admitted) return;
+            std::lock_guard lock(c.mutex);
+            c.serverDone = [cb = std::move(done), s = std::move(result)] { cb(s); };
+        }
+    };
+    auto state = std::make_shared<Pending>(
+        Pending{c, std::move(done), error(ErrorCode::Cancelled, __func__, "Server work discarded")}
+    );
+    {
+        std::lock_guard l(c.mutex);
+        if (!c.events || c.serverPending) return busy(__func__);
+        c.serverPending = true;
+        state->admitted = true;
+    }
+    try {
+        ll::thread::ServerThreadExecutor::getDefault().execute([state, g, target, feet, yaw, pitch, id, uuid, custom] {
+            try {
+                auto current = [&] {
+                    std::lock_guard l(state->c.mutex);
+                    return state->c.events && state->c.session.guard == g;
+                };
+                if (!current()) return;
+                auto level = serverLevel();
+                if (!level || level->getLevelId() != id) return;
+                auto* p = level->getPlayer(uuid);
+                if (!p || compat::dimensionIdValue(p->getDimensionId()) != g.dimensionId) return;
+                if (custom) {
+                    auto status = prepareServerDimension(*level, *custom);
+                    if (!isOk(status)) {
+                        state->result = std::move(status);
+                        return;
+                    }
+                }
+                auto dim = level->getOrCreateDimension(compat::makeDimensionType(target)).lock();
+                if (!dim || !current()) return;
+                if (target != g.dimensionId)
+                    if (auto const& publisher = p->mChunkPublisherView.get()) publisher->clearRegion();
+                p->teleport(::Vec3{feet.x, feet.y, feet.z}, dim->getDimensionId(), ::Vec2{pitch, yaw});
+                state->result = okStatus();
+            } catch (...) {
+                state->result = failed("teleportServer");
+            }
+        });
+    } catch (...) {
+        std::lock_guard l(c.mutex);
+        state->admitted = false;
+        c.serverPending = false;
+        return failed(__func__);
+    }
+    return ticket;
+}
+} // namespace native
+namespace client {
+using namespace native;
+Status installEvents(Context& c, Events events) {
+    if (!c.onOwner()) return wrongThread(__func__);
+    {
+        std::lock_guard l(c.mutex);
+        if (c.events || c.callbacks || c.serverPending || c.offline || c.mixer || !c.captures.empty())
+            return busy(__func__);
+    }
+    if (!events.tick || !events.update || !events.packet || !events.sessionChanged || !events.capabilitiesChanged
+        || !events.dimensionPending || !events.localViewSample || !events.memorySound)
+        return invalid(__func__);
+    refresh(c, false, false, true);
+    auto            slot = std::make_shared<const Events>(std::move(events));
+    std::lock_guard l(c.mutex);
+    c.events = std::move(slot);
+    return okStatus();
+}
+Status uninstallEvents(Context& c) {
+    if (!c.onOwner()) return wrongThread(__func__);
+    std::shared_ptr<const Events> old;
+    {
+        std::lock_guard l(c.mutex);
+        old           = std::move(c.events);
+        c.captureMode = PacketCaptureMode::Off;
+    }
+    runTasks(c, true);
+    {
+        std::lock_guard l(c.mutex);
+        if (c.callbacks || c.serverPending) return busy(__func__);
+    }
+    restorePresentation(c);
+    c.leases.clear();
+    c.itemUse.clear();
+    return setSimulationMode(c, {});
+}
+Status setPacketCaptureMode(Context& c, PacketCaptureMode m) {
+    if (!c.onOwner()) return wrongThread(__func__);
+    if (m > PacketCaptureMode::ReplayRequests) return invalid(__func__);
+    std::lock_guard l(c.mutex);
+    c.captureMode = m;
+    return okStatus();
+}
+Status setSimulationMode(Context& c, SimulationMode const& mode) {
+    if (!c.onOwner()) return wrongThread(__func__);
+    if (!std::isfinite(mode.timeScale) || mode.timeScale <= 0 || (!mode.gateClientTicks && mode.grantTick))
+        return invalid(__func__);
+    bool pause;
+    {
+        std::lock_guard l(c.mutex);
+        if (mode.grantTick && c.simulation.grantTick && mode.grantTick != c.simulation.grantTick) return busy(__func__);
+        if (!mode.gateClientTicks) c.consumedGrant.reset();
+        pause        = c.simulation.levelPaused != mode.levelPaused;
+        c.simulation = mode;
+        if (mode.grantTick == c.consumedGrant) c.simulation.grantTick.reset();
+    }
+    if (pause)
+        if (auto* p = local()) p->getLevel().setSimPaused(mode.levelPaused);
+    return okStatus();
+}
+Result<Ticket>
+postToGameThread(Context& c, WorldGuard g, std::function<void()> task, std::function<void(TaskOutcome)> completion) {
+    if (!task || !completion) return invalid(__func__);
+    std::lock_guard l(c.mutex);
+    if (!c.events) return error(ErrorCode::Rejected, __func__, "Events detached");
+    if (g != c.session.guard) return stale(__func__);
+    if (c.tasks.size() >= 256) return busy(__func__);
+    auto ticket = c.ticket();
+    c.tasks.push_back({g, c.session.connectionId, std::move(task), std::move(completion)});
+    return ticket;
+}
+CapabilitySnapshot capabilities(Context& c) {
+    std::lock_guard l(c.mutex);
+    return c.caps;
+}
+SessionState sessionState(Context& c) {
+    std::lock_guard l(c.mutex);
+    return c.session;
+}
+} // namespace client
+} // namespace playback::game

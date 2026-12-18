@@ -16,7 +16,7 @@
 #include <share.h>
 #endif
 
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 

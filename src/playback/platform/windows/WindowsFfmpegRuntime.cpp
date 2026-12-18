@@ -18,7 +18,7 @@ extern "C" {
 #include <libswscale/version.h>
 }
 
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 #include <algorithm>
 #include <array>
@@ -84,7 +84,8 @@ void preloadBundledFfmpegDlls(std::filesystem::path const& modDir) noexcept {
             }
             DWORD lastError = ERROR_SUCCESS;
             if (tryLoadFromCandidates(modDir, dllNames[i], lastError) == nullptr) {
-                ports::logWarn(
+                log::warn(
+                    game::activeContext(),
                     "Failed to preload FFmpeg DLL {}-{}.dll (lastError={})",
                     specs[i].narrowPrefix,
                     specs[i].majorVersion,

@@ -1,16 +1,15 @@
 #pragma once
 
-#include "playback/core/audio/GainStageLifecycle.h"
-#include "playback/ports/GameAudioGainStage.h"
+#include "playback/audio/GainStageLifecycle.h"
 
 #include <memory>
 
 namespace playback::platform::android {
 
-class AndroidFmodGainStage final : public ports::IGameAudioGainStage {
+class AndroidFmodGainStage final {
 public:
-    [[nodiscard]] bool apply(float gain, bool active) noexcept override;
-    [[nodiscard]] bool reset() noexcept override;
+    [[nodiscard]] bool apply(float gain, bool active) noexcept;
+    [[nodiscard]] bool reset() noexcept;
 
 private:
     bool attach(void* system, uint64_t generation, float targetGain);

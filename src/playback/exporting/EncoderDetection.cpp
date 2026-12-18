@@ -2,7 +2,7 @@
 
 #include "playback/media/AvRaii.h"
 #include "playback/media/AvSupport.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 #include <array>
 #include <atomic>
@@ -182,9 +182,12 @@ void startEncoderDetection() {
                 if (detected) {
                     std::string summary;
                     for (auto const& name : detected->encoders) summary += (summary.empty() ? "" : ", ") + name;
-                    ports::logInfo("Export encoders available: {}", summary.empty() ? "none" : summary);
+                    log::info(game::activeContext(), "Export encoders available: {}", summary.empty() ? "none" : summary);
                 } else {
-                    ports::logWarn("Export encoder detection failed; assuming the bundled software encoders");
+                    log::warn(
+                        game::activeContext(),
+                        "Export encoder detection failed; assuming the bundled software encoders"
+                    );
                 }
             }
         } catch (...) {

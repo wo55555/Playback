@@ -2,7 +2,7 @@
 
 #include "playback/platform/windows/game/sym/GameSymbols.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 #include "playback/profiles/ActiveProfile.h"
 
 #include "mc/client/gui/screens/controllers/ContainerScreenController.h"
@@ -72,16 +72,16 @@ bool install() {
     } else {
         int const result = ContainerHook::hook();
         if (result != 0) {
-            ports::logError("Unable to install the container keep-open hook (code {})", result);
+            log::error(game::activeContext(), "Unable to install the container keep-open hook (code {})", result);
             return false;
         }
         gInstalled.store(true, std::memory_order_release);
         auto const target = reinterpret_cast<uintptr_t>(ContainerHook::target);
         auto const image  = game::sym::verifiedGameImage();
         if (image.base != 0 && target >= image.base && target - image.base < image.size) {
-            ports::logInfo("containerKeepOpen hook installed rva=0x{:X}", target - image.base);
+            log::info(game::activeContext(), "containerKeepOpen hook installed rva=0x{:X}", target - image.base);
         } else {
-            ports::logInfo("containerKeepOpen hook installed addr=0x{:X}", target);
+            log::info(game::activeContext(), "containerKeepOpen hook installed addr=0x{:X}", target);
         }
         return true;
     }
@@ -94,7 +94,7 @@ bool ensureInstalledLocked() {
     try {
         if (install()) return true;
     } catch (...) {
-        ports::logError("Exception installing the container keep-open hook");
+        log::error(game::activeContext(), "Exception installing the container keep-open hook");
     }
     gHookFailed.store(true, std::memory_order_release);
     return false;
@@ -127,7 +127,7 @@ bool tryUnhookReplayContainerKeepOpen() {
     gKeepOpen.store(false, std::memory_order_release);
     if (containerKeepOpen::isInstalled() && !ContainerHook::unhook()) {
         gHookFailed.store(true, std::memory_order_release);
-        ports::logError("Unable to remove the container keep-open hook");
+        log::error(game::activeContext(), "Unable to remove the container keep-open hook");
         return false;
     }
     gInstalled.store(false, std::memory_order_release);

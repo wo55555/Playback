@@ -1,0 +1,172 @@
+#pragma once
+
+#include "playback/game/Audio.h"
+#include "playback/game/Client.h"
+#include "playback/game/Render.h"
+#include "playback/game/View.h"
+#include "playback/game/World.h"
+#include "playback/platform/android/runtime/AndroidGameRuntime.h"
+#include <atomic>
+#include <condition_variable>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <mutex>
+
+namespace playback::platform::android::mc {
+[[nodiscard]] inline bool isSeekDisplayFrozen() noexcept {
+    return AndroidGameRuntime::instance().isSeekDisplayFrozen();
+}
+bool dispatchClientTick(game::Context&, game::TickSample const&);
+void dispatchClientUpdate(game::Context&, game::ClientUpdateSample const&);
+void dispatchPacket(game::Context&, game::PacketView const&);
+void dispatchSessionChanged(game::Context&, game::SessionState const&);
+void dispatchMemorySound(game::Context&, game::MemorySoundEvent const&);
+void dispatchDimensionTransitionPending(game::Context&, std::int32_t);
+void dispatchLocalViewFrame(game::Context&, float);
+} // namespace playback::platform::android::mc
+
+namespace playback::game {
+namespace mc  = platform::android::mc;
+using Runtime = platform::android::AndroidGameRuntime;
+template <class T>
+struct TeleportSignature;
+template <class C, class Request, class Response>
+struct TeleportSignature<void (C::*)(Request, std::function<void(Response)>)> {
+    using Argument = Request;
+    using Callback = std::function<void(Response)>;
+    using Outcome  = decltype(Response::status);
+};
+using Teleport = TeleportSignature<decltype(&Runtime::requestDimensionTeleport)>;
+inline Runtime& runtime() { return Runtime::instance(); }
+#if defined(PLAYBACK_MC_VERSION)
+inline constexpr char Version[] = PLAYBACK_MC_VERSION;
+#else
+inline constexpr char Version[] = "unknown";
+#endif
+inline Error failure(ErrorCode code, std::string primitive, std::string reason) {
+    return makeError(code, Version, std::move(primitive), std::move(reason));
+}
+inline Error unavailable(std::string primitive, std::string reason = "Native binding unavailable") {
+    return failure(ErrorCode::Unavailable, std::move(primitive), std::move(reason));
+}
+inline std::uint64_t nextGeneration() {
+    static std::atomic_uint64_t counter{1};
+    return counter.fetch_add(1);
+}
+struct CallbackFence {
+    std::mutex              mutex;
+    std::condition_variable idle;
+    Context*                owner{};
+    unsigned                active{};
+};
+struct CallbackLease {
+    std::shared_ptr<CallbackFence>            fence;
+    Context*                                  owner{};
+    inline static thread_local CallbackLease* current{};
+    CallbackLease*                            previous{current};
+    explicit CallbackLease(std::shared_ptr<CallbackFence> f) : fence(std::move(f)) {
+        std::lock_guard lock(fence->mutex);
+        owner = fence->owner;
+        if (owner) ++fence->active;
+        current = this;
+    }
+    CallbackLease(CallbackLease const&) = delete;
+    ~CallbackLease() {
+        current = previous;
+        std::lock_guard lock(fence->mutex);
+        if (owner && !--fence->active) fence->idle.notify_all();
+    }
+    static bool inside(CallbackFence* f) {
+        for (auto* i = current; i; i = i->previous)
+            if (i->fence.get() == f) return true;
+        return false;
+    }
+};
+struct CaptureWork {
+    WorldGuard                               guard;
+    FrameCaptureRequest                      request;
+    std::function<void(FrameCaptureReceipt)> done;
+    bool                                     submitted{};
+};
+struct RenderWork {
+    Ticket                             id;
+    RenderSample                       sample;
+    std::function<void(RenderReceipt)> done;
+};
+struct NativeSession {
+    std::mutex                        mutex;
+    LaunchStatus                      launch;
+    DimensionStatus                   dimension;
+    std::shared_ptr<std::atomic_bool> cancelled;
+};
+struct AudioState;
+struct WorldObservations {
+    uint64_t session{};
+    std::optional<std::string> definitions;
+    std::optional<int32_t> time;
+    bool daylightCycle{true}, weatherCycle{true};
+    std::map<uint32_t, Packet> inventory;
+    std::optional<Packet> hotbar;
+    std::map<std::pair<uint16_t, uint64_t>, Packet> equipment;
+};
+struct Context {
+    std::uint64_t const                                  generation{nextGeneration()};
+    std::atomic_uint64_t                                 sequence{1}, revision{}, clientTick{};
+    Ticket                                               ticket() { return {generation, sequence.fetch_add(1)}; }
+    std::mutex                                           mutex, preferences, audioMutex;
+    std::shared_ptr<CallbackFence>                       fence{std::make_shared<CallbackFence>()};
+    std::shared_ptr<Events>                              events;
+    WorldObservations                                    observed;
+    SessionState                                         session;
+    SimulationMode                                       simulation;
+    std::optional<bool>                                  seekPending; // Unset until the replay owner publishes under mutex.
+    std::shared_ptr<std::atomic_bool>                    observerCancel;
+    std::function<void(Status)>                          observerDone;
+    PacketCaptureMode                                    mode{};
+    std::map<uint64_t, std::function<void(TaskOutcome)>> tasks;
+    std::shared_ptr<NativeSession>                       progress{std::make_shared<NativeSession>()};
+    std::optional<uint64_t>                              claimedGrant, consumedGrant;
+    std::atomic<void*>                                   level{}, networkHandler{};
+    std::atomic<void*>                                   clientInstance{};
+    std::atomic_uint64_t                                 levelSession{};
+    std::map<uint64_t, std::pair<ColumnLease, std::shared_ptr<void>>> leases;
+    std::optional<WorldGuard>                                         presentationGuard;
+    Presentation                                                      presentation;
+    std::optional<WorldSample>                                        baseline;
+    bool                                                              baselineHud{}, baselinePreview{};
+    InputAuthorityState                                               input;
+    std::optional<OfflineRenderSettings>                              offline;
+    WorldGuard                                                        renderGuard;
+    std::map<uint64_t, CaptureWork>                                   captures;
+    std::optional<RenderWork>                                         step;
+    unsigned                                                          renderCallbacks{};
+    bool                                                              firstFrame{}, restoreClock{};
+    bool                                                              ownsSceneHook{};
+    std::shared_ptr<AudioState>                                       audio;
+    Context() { fence->owner = this; }
+};
+bool columnStateReady(Runtime const&);
+bool itemRegistryReady(Runtime const&);
+bool definitionInsertReady(Runtime const&);
+bool registrationAnchorsReady(Runtime const&);
+inline WorldGuard currentGuard(Context& c) {
+    return {c.generation, runtime().worldSessionId(), runtime().readLocalDimensionId()};
+}
+template <class T = std::monostate, class F>
+Result<T> onGameThread(Context& c, char const* name, std::optional<WorldGuard> g, F&& fn) {
+    auto& rt = runtime();
+    if (!rt.isInitialized() || rt.isStopping()) return unavailable(name, "Runtime inactive");
+    if (!rt.isOnGameThread()) return failure(ErrorCode::WrongThread, name, "Game thread required");
+    if (g && currentGuard(c) != *g) return failure(ErrorCode::StaleSession, name, "World changed");
+    if (g && (!g->sessionId || !rt.isInWorld())) return unavailable(name, "No active Level");
+    return fn(rt);
+}
+std::filesystem::path modDirectory();
+void                  publishLevel(void*, void*, uint64_t);
+bool                  audioCaptureAvailable();
+bool                  memoryAudioAvailable();
+bool                  spatialAudioAvailable();
+void                  restorePresentation(Context&);
+void                  completeNativeScene(Context&);
+} // namespace playback::game

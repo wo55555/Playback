@@ -7,7 +7,7 @@
 #include "playback/keyframe/FreezeTimelineEvaluator.h"
 #include "playback/keyframe/SpeedTimelineEvaluator.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/ui/HostUi.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/models/EditorStateExt.h"
 
@@ -276,7 +276,7 @@ ExportPlanCompiler::compile(ExportSettings const& settings, state::editing::mode
     normalized.format         = exportFormatForContainer(normalized.container);
     normalized.frameRate      = normalizeFrameRate(normalized.frameRate);
     // A saved preset can still name a fixed size. Capture here is the surface, so drop that size at plan time.
-    if (ports::platformHost().traits().exportsAtNativeSurfaceSize) {
+    if (playback::ui::traits().exportsAtNativeSurfaceSize) {
         normalized.resolutionX = 0;
         normalized.resolutionY = 0;
         normalized.ssaa        = 1;

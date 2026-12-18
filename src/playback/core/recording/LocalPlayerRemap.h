@@ -1,7 +1,7 @@
 #pragma once
 
 #include "playback/core/protocol/PacketIds.h"
-#include "playback/ports/PacketModels.h"
+#include "playback/core/protocol/PacketModels.h"
 
 #include <array>
 #include <cstddef>
@@ -260,22 +260,22 @@ inline constexpr std::array<LocalPlayerRemapDescriptor, 33> kLocalPlayerRemapPac
     return findLocalPlayerRemapDescriptor(packetId) != nullptr;
 }
 
-[[nodiscard]] bool canRemapLocalPlayerPacket(uint16_t packetId, ports::LocalPlayerRemapSpec const& spec) noexcept;
+[[nodiscard]] bool canRemapLocalPlayerPacket(uint16_t packetId, protocol::LocalPlayerRemapSpec const& spec) noexcept;
 
-[[nodiscard]] ports::LocalPlayerRemapStatus
-classifyLocalPlayerRemapPrecondition(uint16_t packetId, ports::LocalPlayerRemapSpec const& spec) noexcept;
+[[nodiscard]] protocol::LocalPlayerRemapStatus
+classifyLocalPlayerRemapPrecondition(uint16_t packetId, protocol::LocalPlayerRemapSpec const& spec) noexcept;
 
-bool remapUniqueIdIfMatches(int64_t& value, ports::LocalPlayerRemapSpec const& spec) noexcept;
+bool remapUniqueIdIfMatches(int64_t& value, protocol::LocalPlayerRemapSpec const& spec) noexcept;
 
-bool remapRuntimeIdIfMatches(uint64_t& value, ports::LocalPlayerRemapSpec const& spec) noexcept;
+bool remapRuntimeIdIfMatches(uint64_t& value, protocol::LocalPlayerRemapSpec const& spec) noexcept;
 
-bool remapUuidIfMatches(std::array<uint8_t, 16>& value, ports::LocalPlayerRemapSpec const& spec) noexcept;
+bool remapUuidIfMatches(std::array<uint8_t, 16>& value, protocol::LocalPlayerRemapSpec const& spec) noexcept;
 
 [[nodiscard]] bool matchesLocalPlayerIdentity(
     std::optional<int64_t>                 uniqueId,
     std::optional<uint64_t>                runtimeId,
     std::optional<std::array<uint8_t, 16>> uuid,
-    ports::LocalPlayerRemapSpec const&     spec
+    protocol::LocalPlayerRemapSpec const&     spec
 ) noexcept;
 
 bool scrubPrivacyString(std::string& value) noexcept;

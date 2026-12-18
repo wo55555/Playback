@@ -1,7 +1,7 @@
 #include "ReplayThumbnail.h"
 
 #include "playback/io/ReplayLibrary.h"
-#include "playback/ports/ImageCodec.h"
+#include "playback/media/ImageCodec.h"
 
 #include <algorithm>
 #include <condition_variable>
@@ -183,7 +183,7 @@ bool writeRgbaPng(
     bool                         keepAlpha
 ) {
     if (width == 0 || height == 0 || !rgba || rowPitch < static_cast<uint64_t>(width) * 4) return false;
-    return ports::imageCodec().encodeRgbaPngToFile(output, width, height, rgba, rowPitch, keepAlpha);
+    return media::encodeRgbaPngToFile(output, width, height, rgba, rowPitch, keepAlpha);
 }
 
 bool writeReplayThumbnailPng(
@@ -237,10 +237,9 @@ bool decodeReplayThumbnailPng(std::string_view png, ReplayThumbnailPixels& outpu
     output = {};
     if (png.empty() || png.size() > MaxThumbnailPngBytes) return false;
 
-    ports::DecodedRgbaImage        decoded;
+    media::DecodedRgbaImage        decoded;
     std::span<uint8_t const> const bytes(reinterpret_cast<uint8_t const*>(png.data()), png.size());
-    if (!ports::imageCodec()
-             .decodePngToRgba(bytes, decoded, MaxThumbnailDimension, MaxDecodedWidth, MaxDecodedHeight)) {
+    if (!media::decodePngToRgba(bytes, decoded, MaxThumbnailDimension, MaxDecodedWidth, MaxDecodedHeight)) {
         return false;
     }
 

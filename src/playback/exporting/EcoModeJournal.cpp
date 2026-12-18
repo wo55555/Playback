@@ -1,7 +1,7 @@
 #include "playback/exporting/EcoModeJournal.h"
 
-#include "playback/core/util/PathUtf8.h"
-#include "playback/ports/ProcessIdentity.h"
+#include "playback/utils/PathUtf8.h"
+#include "playback/io/ProcessIdentity.h"
 #include "playback/utils/PathUtils.h"
 
 #include <cstdint>
@@ -52,7 +52,7 @@ bool readJournal(std::filesystem::path const& path, Journal& journal) {
 
 bool writeEcoModeJournal() noexcept {
     try {
-        auto const stamp = ports::processIdentity().currentProcess();
+        auto const stamp = io::currentProcess();
         if (!stamp || stamp->executablePath.empty()) return false;
 
         auto const            journal = ownJournalPath(stamp->pid);
@@ -88,7 +88,7 @@ bool writeEcoModeJournal() noexcept {
 
 void clearEcoModeJournal() noexcept {
     try {
-        auto const stamp = ports::processIdentity().currentProcess();
+        auto const stamp = io::currentProcess();
         if (!stamp) return;
         std::error_code ec;
         std::filesystem::remove(ownJournalPath(stamp->pid), ec);
@@ -98,7 +98,7 @@ void clearEcoModeJournal() noexcept {
 std::vector<std::filesystem::path> findInterruptedEcoModeJournals() noexcept {
     std::vector<std::filesystem::path> interrupted;
     try {
-        auto const stamp = ports::processIdentity().currentProcess();
+        auto const stamp = io::currentProcess();
         if (!stamp || stamp->executablePath.empty()) return interrupted;
 
         std::error_code ec;
@@ -115,7 +115,7 @@ std::vector<std::filesystem::path> findInterruptedEcoModeJournals() noexcept {
             }
             // Another game install keeps its own Eco Mode setting.
             if (journal.host != stamp->executablePath
-                || ports::processIdentity().isProcessRunning(journal.pid, journal.created)) {
+                || io::isProcessRunning(journal.pid, journal.created)) {
                 continue;
             }
             interrupted.push_back(path);

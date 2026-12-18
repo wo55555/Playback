@@ -12,7 +12,7 @@
 
 #include "playback/core/format/PlaybackArchiveLimits.h"
 #include "playback/core/format/PlaybackMeta.h"
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/platform/io/LibzipArchive.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/ports/ZipArchive.h"

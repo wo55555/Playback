@@ -7,11 +7,11 @@
 
 namespace playback::core::recording {
 
-TerrainFilterResult filterTerrainPacket(uint16_t packetId, std::string_view payload, ports::IPacketCodec const& codec) {
+TerrainFilterResult filterTerrainPacket(uint16_t packetId, std::string_view payload) {
     TerrainFilterResult result;
 
     if (packetId == core::protocol::PacketIds::FullChunkData) {
-        auto header = codec.parseLevelChunkHeader(payload);
+        auto header = protocol::parseLevelChunkHeader(payload);
         if (!header.has_value()) {
             result.status = TerrainFilterStatus::DegradedInvalid;
             return result;
@@ -28,8 +28,8 @@ TerrainFilterResult filterTerrainPacket(uint16_t packetId, std::string_view payl
     }
 
     if (packetId == core::protocol::PacketIds::SubChunkPacket) {
-        ports::DecodedSubChunkPacket decoded;
-        result.decoded = codec.parseSubChunkPacket(payload, decoded);
+        protocol::DecodedSubChunkPacket decoded;
+        result.decoded = protocol::parseSubChunkPacket(payload, decoded);
         if (!result.decoded || decoded.entries.empty()) {
             result.status = TerrainFilterStatus::DegradedInvalid;
             return result;
@@ -39,16 +39,16 @@ TerrainFilterResult filterTerrainPacket(uint16_t packetId, std::string_view payl
             return result;
         }
 
-        std::vector<ports::SubChunkEntryData> successfulEntries;
+        std::vector<protocol::SubChunkEntryData> successfulEntries;
         successfulEntries.reserve(decoded.entries.size());
-        std::vector<ports::SubChunkCoord> subChunkCoords;
+        std::vector<protocol::SubChunkCoord> subChunkCoords;
         subChunkCoords.reserve(decoded.entries.size());
 
         for (auto const& entry : decoded.entries) {
             if (!isSuccessfulSubChunkResult(entry.result)) {
                 continue;
             }
-            if (entry.blobId.has_value() && entry.result != ports::kSubChunkResultSuccessAllAir
+            if (entry.blobId.has_value() && entry.result != protocol::kSubChunkResultSuccessAllAir
                 && (!entry.serializedSubChunk.has_value() || entry.serializedSubChunk->empty())) {
                 result.status = TerrainFilterStatus::DegradedBlobDependent;
                 return result;
@@ -69,7 +69,7 @@ TerrainFilterResult filterTerrainPacket(uint16_t packetId, std::string_view payl
             return result;
         }
 
-        std::string encoded = codec.encodeSubChunkPacket(
+        std::string encoded = protocol::encodeSubChunkPacket(
             decoded.dimension,
             decoded.centerX,
             decoded.centerY,

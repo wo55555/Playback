@@ -1,4 +1,4 @@
-#include "playback/platform/windows/WindowsProcessIdentity.h"
+#include "playback/io/ProcessIdentity.h"
 
 #if defined(_WIN32)
 
@@ -12,7 +12,7 @@
 #include <optional>
 #include <string>
 
-namespace playback::platform::windows {
+namespace playback::io {
 
 namespace {
 
@@ -38,25 +38,28 @@ std::filesystem::path hostExecutable() {
 
 } // namespace
 
-std::optional<ports::ProcessStamp> WindowsProcessIdentity::currentProcess() const {
+std::optional<ProcessStamp> currentProcess() {
     auto const host = hostExecutable();
     if (host.empty()) return std::nullopt;
-    return ports::ProcessStamp{
+    return ProcessStamp{
         .pid            = static_cast<uint64_t>(GetCurrentProcessId()),
         .createdAt      = creationTimeOf(GetCurrentProcess()),
         .executablePath = host,
     };
 }
 
-bool WindowsProcessIdentity::isProcessRunning(uint64_t pid, uint64_t createdAt) const {
+bool isProcessRunning(uint64_t pid, uint64_t createdAt) {
+    if (pid > MAXDWORD) return false;
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
-    if (!process) return GetLastError() == ERROR_ACCESS_DENIED;
+    if (!process) return GetLastError() != ERROR_INVALID_PARAMETER;
 
-    bool const running = creationTimeOf(process) == createdAt && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+    auto const actual = creationTimeOf(process);
+    bool const running =
+        (!actual || !createdAt || actual == createdAt) && WaitForSingleObject(process, 0) != WAIT_OBJECT_0;
     CloseHandle(process);
     return running;
 }
 
-} // namespace playback::platform::windows
+} // namespace playback::io
 
 #endif

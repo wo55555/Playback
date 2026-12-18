@@ -6,7 +6,7 @@
 #include "playback/editor/ui/EditorTheme.h"
 #include "playback/editor/ui/components/MessageDialog.h"
 #include "playback/editor/ui/iconfont.h"
-#include "playback/state/recording/RecordingViewModel.h"
+#include "playback/state/RecordingViewModel.h"
 
 #include "imgui.h"
 

@@ -10,7 +10,7 @@
 #include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/ExportPresets.h"
 #include "playback/exporting/ExportSummary.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/ui/HostUi.h"
 
 #include "imgui.h"
 
@@ -58,7 +58,7 @@ std::vector<ex::ExportPreset> pngSequenceBuiltInPresets() {
     };
 
     // 0×0 means the captured surface. A host that cannot resize that surface must not offer a larger preset.
-    bool const nativeSurface = ports::platformHost().traits().exportsAtNativeSurfaceSize;
+    bool const nativeSurface = playback::ui::traits().exportsAtNativeSurfaceSize;
     uint32_t   nativeW       = nativeSurface ? 0 : 1920;
     uint32_t   nativeH       = nativeSurface ? 0 : 1080;
     if (!nativeSurface && ImGui::GetCurrentContext() != nullptr) {
@@ -149,7 +149,7 @@ int dialogButtons(
 } // namespace
 
 void ExportPage::selectPreset(ex::ExportPreset const& preset) {
-    auto const       traits        = ports::platformHost().traits();
+    auto const       traits        = playback::ui::traits();
     bool const       supportsVideo = export_page_detail::supportsVideoExport() && traits.supportsVideoEncoding;
     ex::ExportPreset copy          = preset;
     if (!supportsVideo) {
@@ -235,7 +235,7 @@ void ExportPage::drawPresetsCard() {
         float const       availW  = ImGui::GetContentRegionAvail().x;
         std::string const locked  = "playback.refactorEditor.export.presetBuiltInLocked"_tr();
         bool const        supportsVideo =
-            export_page_detail::supportsVideoExport() && ports::platformHost().traits().supportsVideoEncoding;
+            export_page_detail::supportsVideoExport() && playback::ui::traits().supportsVideoEncoding;
         std::vector<ex::ExportPreset> const pngPresets =
             supportsVideo ? std::vector<ex::ExportPreset>{} : export_page_detail::pngSequenceBuiltInPresets();
         auto const&              presets = supportsVideo ? ex::builtInExportPresets() : pngPresets;

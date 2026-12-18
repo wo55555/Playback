@@ -10,17 +10,25 @@
 
 namespace playback::platform::android::mc {
 
+enum class RefreshReason { Startup, WorldEnter, WorldLeave, DimensionChange, ResourcePackMount, Manual };
+
 struct AndroidStartupProbeInput {
-    std::string         gameVersion;
-    std::string         majorLine;
-    std::string         buildIdHex;
-    std::uint64_t       revision{0};
-    game::RefreshReason reason{game::RefreshReason::Startup};
+    std::string   gameVersion;
+    std::string   majorLine;
+    std::string   buildIdHex;
+    std::uint64_t revision{0};
+    RefreshReason reason{RefreshReason::Startup};
 
     bool preloaderBackendAvailable{false};
     bool initialized{false};
     bool stopping{false};
     bool anchorsResolved{false};
+    bool hasLevel{}, hasColumnStateAnchors{}, hasItemRegistryAnchors{}, hasDefinitionInsertAnchors{},
+        hasRegistrationAnchors{};
+    bool readColumnStateBound{}, serializeItemRegistryBound{}, installDimensionDefinitionBound{},
+        registerDimensionBound{};
+    bool readDimensionDefinitionsBound{}, columnRetentionBound{}, inventoryAndHudBound{}, serverObserverFeetBound{};
+    bool frameCaptureBound{}, offlineRenderBound{};
 
     bool        hasClientInstance{false};
     bool        hasScreenModel{false};
@@ -31,7 +39,7 @@ struct AndroidStartupProbeInput {
     bool        packetCaptureReady{false};
     bool        packetCodecReady{false};
     bool        packEmbeddingReady{false};
-    bool        asyncExportReady{false};
+    bool        asyncExportReady{false}; // Recorder archive worker; independent of the offline video clock.
     bool        packetReplayReady{false};
     bool        persistentBlocksReady{false};
     bool        persistentItemsReady{false};
@@ -137,7 +145,7 @@ struct AndroidStartupProbeReport {
     std::vector<AndroidCapabilityDiagnostic> entries;
     std::string                              majorLine;
     std::string                              buildIdHex;
-    game::RefreshReason                      reason{game::RefreshReason::Startup};
+    RefreshReason                            reason{RefreshReason::Startup};
 
     [[nodiscard]] std::size_t availableCount() const noexcept;
     [[nodiscard]] std::size_t unavailableCount() const noexcept;

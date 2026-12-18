@@ -1,12 +1,15 @@
 #include "EditorController.h"
 
+#include "playback/configuration/PreferencesStore.h"
 #include "playback/core/i18n/I18n.h"
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/replay/ReplayWeatherMode.h"
-#include "playback/core/util/PathUtf8.h"
+#include "playback/core/replay/Replayer.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/ExportPlanCompiler.h"
+#include "playback/exporting/ExportSession.h"
 #include "playback/io/ReplayLibrary.h"
 #include "playback/keyframe/CameraFollowMath.h"
 #include "playback/keyframe/CameraTimelineEvaluator.h"
@@ -16,13 +19,13 @@
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
 #include "playback/keyframe/WeatherTimelineEvaluator.h"
-#include "playback/ports/IReplaySession.h"
-#include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/CameraBindingOps.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/ProjectStore.h"
 #include "playback/state/editing/commands/CameraCommands.h"
 #include "playback/state/editing/commands/CommandFactory.h"
+#include "playback/ui/HostUi.h"
+#include "playback/utils/Log.h"
 
 #include <algorithm>
 #include <chrono>
@@ -132,7 +135,7 @@ resolveExportJobProject(state::editing::model::EditorStateExt const& project, Qu
 }
 
 std::optional<state::editing::model::EditorStateExt> prepareExportJob(
-    ports::IReplaySession&                       session,
+    exporting::ExportSession&                    session,
     state::editing::model::EditorStateExt const& project,
     QueuedExportJob const&                       job
 ) {
@@ -146,7 +149,7 @@ std::optional<state::editing::model::EditorStateExt> prepareExportJob(
         session.failExport(compiled.error, std::move(compiled.message));
         return std::nullopt;
     }
-    if (compiled.plan->settings.audio && !ports::platformHost().traits().supportsGameAudioCapture) {
+    if (compiled.plan->settings.audio && !playback::ui::traits().supportsGameAudioCapture) {
         session.failExport(
             exporting::ExportError::CaptureUnavailable,
             "Game audio capture is unavailable for this export"
@@ -163,7 +166,7 @@ std::optional<state::editing::model::EditorStateExt> prepareExportJob(
     return jobProject;
 }
 
-void applyCurrentThirdPersonOrbit(state::editing::model::CameraKeyframe& key, ports::IReplaySession const& session) {
+void applyCurrentThirdPersonOrbit(state::editing::model::CameraKeyframe& key, core::replay::Replayer const& session) {
     auto const orbit              = session.thirdPersonOrbitSnapshot();
     key.mode                      = state::editing::model::CameraKeyframeMode::ThirdPerson;
     key.subject                   = session.userReplaySubjectChoice();
@@ -180,14 +183,17 @@ void applyCurrentThirdPersonOrbit(state::editing::model::CameraKeyframe& key, po
 
 } // namespace
 
-EditorController::EditorController(EditorContext& context, ports::IReplaySession& session)
+EditorController::EditorController(
+    EditorContext&            context,
+    core::replay::Replayer&   session,
+    exporting::ExportSession& exportSession
+)
 : mContext(context),
   mSession(session),
+  mExport(exportSession),
   mBrowserSnapshot(std::make_shared<ReplayBrowserSnapshot>()) {}
 
 EditorController::~EditorController() = default;
-
-void EditorController::setRendererAvailable(bool available) { mSession.setExportRendererAvailable(available); }
 
 void EditorController::openBrowser() { mContext.submit({EditorActionType::OpenReplayBrowser}); }
 
@@ -245,7 +251,7 @@ std::optional<state::editing::model::CameraKeyframe> EditorController::captureCa
 void EditorController::reset() {
     flushProjectOnClose();
     clearExportBatch();
-    mSession.resetExport();
+    mExport.resetExport();
     mBrowserVisible   = false;
     mBrowserOperation = ReplayBrowserOperation::None;
     mBrowserError.clear();
@@ -273,25 +279,6 @@ void EditorController::reset() {
     mCachedSubjectLabel.clear();
     mResumePlaybackAfterSeek        = false;
     mProjectTotalTicks              = -1;
-    mExportTickedBeforeClientUpdate = false;
-}
-
-void EditorController::tickExportBeforeClientUpdate() {
-    mExportTickedBeforeClientUpdate = false;
-    if (!mSession.isExportActive()) return;
-    mSession.tickExportBeforeClientUpdate();
-    advanceExportBatchIfNeeded();
-    mExportTickedBeforeClientUpdate = true;
-}
-
-void EditorController::tickExportDuringGraphics() {
-    if (!mSession.isExportActive()) return;
-    // Advancing runs inside the graphics hook, which the driver itself can re-enter.
-    if (mExportTickReentered) return;
-    mExportTickReentered = true;
-    mSession.tickExportDuringGraphics();
-    advanceExportBatchIfNeeded();
-    mExportTickReentered = false;
 }
 
 void EditorController::ensureProject(int totalTicks, std::string_view replayPath) {
@@ -375,10 +362,15 @@ void EditorController::loadProjectForReplay(std::string_view replayPath) {
     state::editing::model::EditorStateExt loaded;
     if (!state::editing::ProjectStore::load(source, loaded, mProjectError)) {
         mAutosaveBlocked = true;
-        ports::logWarn("Unable to load editor project {}: {}", pathToUtf8(source), mProjectError);
+        playback::log::warn(
+            mSession.context(),
+            "Unable to load editor project {}: {}",
+            pathToUtf8(source),
+            mProjectError
+        );
         return;
     }
-    ports::logDebug("Loaded editor project {}", pathToUtf8(source));
+    playback::log::debug(mSession.context(), "Loaded editor project {}", pathToUtf8(source));
 
     // The replay on disk is authoritative for length; a stale project must not shrink the timeline.
     int const loadedTotalTicks = loaded.totalTicks;
@@ -402,7 +394,7 @@ bool EditorController::saveProject(std::filesystem::path const& path) {
     std::string error;
     if (!state::editing::ProjectStore::save(mProject, path, error)) {
         mProjectError = error;
-        ports::logError("Unable to save editor project {}: {}", pathToUtf8(path), error);
+        playback::log::error(mSession.context(), "Unable to save editor project {}: {}", pathToUtf8(path), error);
         return false;
     }
     mProjectFile     = path;
@@ -413,13 +405,13 @@ bool EditorController::saveProject(std::filesystem::path const& path) {
     mCommandStack.markSaved();
     mLastAutosave = std::chrono::steady_clock::now();
     mLastSavedAt  = std::chrono::system_clock::now();
-    ports::logDebug("Saved editor project {}", pathToUtf8(path));
+    playback::log::debug(mSession.context(), "Saved editor project {}", pathToUtf8(path));
     return true;
 }
 
 void EditorController::autosaveIfDue() {
     if (mAutosaveBlocked || mProjectFile.empty() || !isProjectDirty()) return;
-    if (mSession.isExportActive()) return;
+    if (mExport.isExportActive()) return;
 
     auto const now = std::chrono::steady_clock::now();
     if (now - mLastAutosave < kAutosaveInterval) return;
@@ -506,7 +498,7 @@ bool EditorController::flushProjectOnClose() {
     std::string error;
     auto const  recovery = state::editing::ProjectStore::saveRecovery(mProject, error);
     mProjectError += recovery.empty() ? "; recovery failed: " + error : "; recovery saved to " + pathToUtf8(recovery);
-    ports::logError("Editor project close failed: {}", mProjectError);
+    playback::log::error(mSession.context(), "Editor project close failed: {}", mProjectError);
     if (mPendingUnsavedProject && !mPendingUnsavedProject->matches(mProject.projectPath, mProjectReplayIdentity)) {
         mEarlierUnsavedProjects.push_back(std::move(*mPendingUnsavedProject));
     }
@@ -716,7 +708,12 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                 if (std::abs(params.roll) > 1e-3f) key.thirdPersonRoll = params.roll;
                 key.thirdPersonFov = params.fov;
             }
-            ports::logDebug("Captured custom third-person keyframe (camera={}, tick={})", action.id, action.tick);
+            playback::log::debug(
+                mSession.context(),
+                "Captured custom third-person keyframe (camera={}, tick={})",
+                action.id,
+                action.tick
+            );
             mCommandStack.push(
                 CommandFactory::createAddCameraKeyframe(action.id, action.tick, std::move(key)),
                 mProject
@@ -725,7 +722,12 @@ void EditorController::applyEditorAction(EditorAction const& action) {
         }
 
         if (auto captured = captureCameraKeyframe()) {
-            ports::logDebug("Captured camera keyframe (camera={}, tick={})", action.id, action.tick);
+            playback::log::debug(
+                mSession.context(),
+                "Captured camera keyframe (camera={}, tick={})",
+                action.id,
+                action.tick
+            );
             // A person track's first key views whoever the user follows; later keys keep the previous subject.
             captured->subject =
                 existingKey && !existingKey->subject.empty() ? existingKey->subject : session.userReplaySubjectChoice();
@@ -746,7 +748,8 @@ void EditorController::applyEditorAction(EditorAction const& action) {
                 mProject
             );
         } else {
-            ports::logDebug(
+            playback::log::debug(
+                mSession.context(),
                 "Camera keyframe capture unavailable (camera={}, tick={}); using defaults",
                 action.id,
                 action.tick
@@ -1491,8 +1494,14 @@ void EditorController::publishState(bool hudVisible) {
     EditorState state;
     state.replayVisible = sessionActive && mSession.hasJoinedReplayWorld();
     // Gate only on the loading/progress screen clearing and let chunks stream in natively.
-    if (!sessionActive) mEditorReadyLatched = false;
-    else if (hudVisible) mEditorReadyLatched = true;
+    if (!sessionActive) {
+        mEditorReadyLatched = false;
+    } else if (hudVisible && !mEditorReadyLatched) {
+        // The replay browser can change this preference between sessions.
+        mConfig.replay.disableServerResourcePacks =
+            configuration::PreferencesStore(mSession.context()).loadReplayPreferences().disableServerResourcePacks;
+        mEditorReadyLatched = true;
+    }
     state.editorVisible           = mEditorReadyLatched;
     state.hudVisible              = hudVisible;
     state.paused                  = mSession.isPaused();
@@ -1565,7 +1574,8 @@ void EditorController::publishState(bool hudVisible) {
     state.totalTicks         = std::max(0, mSession.getTotalTicks());
     if (state.editorVisible != mEditorVisibleLogged) {
         mEditorVisibleLogged = state.editorVisible;
-        ports::logDebug(
+        playback::log::debug(
+            mSession.context(),
             "Replay editor {} (joined={}, worldReady={}, hud={}, totalTicks={})",
             state.editorVisible ? "shown" : "hidden",
             mSession.hasJoinedReplayWorld(),
@@ -1591,14 +1601,12 @@ void EditorController::publishState(bool hudVisible) {
     state.replayHasServerResourcePacks          = mSession.replayHasServerResourcePacks();
     state.loadedWithServerResourcePacksDisabled = mSession.loadedWithServerResourcePacksDisabled();
     state.serverResourcePackStatus              = mSession.serverResourcePackStatus();
-    state.disableServerResourcePacks            = ports::platformHost().withConfigLock([](auto const& config) {
-        return config.replay.disableServerResourcePacks;
-    });
+    state.disableServerResourcePacks            = mConfig.replay.disableServerResourcePacks;
     if (sessionActive) {
         state.recordedGameVersion = mSession.recordedGameVersion();
         state.compatibilityReport = mSession.compatibilityReport();
     }
-    auto const currentExportStatus = mSession.exportStatus();
+    auto const currentExportStatus = mExport.exportStatus();
     if (!exporting::isExportActive(currentExportStatus.state)) {
         mSession.setSolidSky(
             sessionActive && mSession.hasJoinedReplayWorld()
@@ -1658,12 +1666,13 @@ void EditorController::publishState(bool hudVisible) {
         state.persistence.autosaveInSeconds =
             std::max(0, static_cast<int>(std::chrono::ceil<std::chrono::seconds>(left).count()));
     }
-    static_cast<ports::ReplaySessionCapabilities&>(state.capabilities) = mSession.capabilities();
-    state.capabilities.cameraEditing                                   = state.editorVisible;
-    state.capabilities.videoEditing                                    = state.editorVisible;
-    state.capabilities.videoExport = state.editorVisible && mSession.isExportAvailable();
+    static_cast<core::replay::ReplaySessionCapabilities&>(state.capabilities) = mSession.capabilities();
+    state.capabilities.cameraEditing                                          = state.editorVisible;
+    state.capabilities.videoEditing                                           = state.editorVisible;
+    state.capabilities.videoExport = state.editorVisible && mExport.isExportAvailable();
     state.capabilities.ffmpegVideoExport =
-        state.capabilities.videoExport && mSession.isExportFormatAvailable(exporting::ExportFormat::Mp4Video);
+        state.capabilities.videoExport && playback::ui::traits().supportsVideoEncoding
+        && mExport.isExportFormatAvailable(exporting::ExportFormat::Mp4Video);
     state.exportStatus = currentExportStatus;
     if (!mPendingExportBatch.empty() && state.exportStatus.state == exporting::ExportState::Completed) {
         state.exportStatus.state = exporting::ExportState::Preparing;
@@ -1739,12 +1748,12 @@ void EditorController::startExportBatch(std::vector<QueuedExportJob> jobs, bool 
 
     // Preflight pending jobs first so the first job's capability check is current when it starts.
     for (size_t i = 1; i < jobs.size(); ++i) {
-        if (!prepareExportJob(mSession, mProject, jobs[i])) {
+        if (!prepareExportJob(mExport, mProject, jobs[i])) {
             publishState(hudVisible);
             return;
         }
     }
-    auto firstProject = prepareExportJob(mSession, mProject, jobs.front());
+    auto firstProject = prepareExportJob(mExport, mProject, jobs.front());
     if (!firstProject) {
         publishState(hudVisible);
         return;
@@ -1759,7 +1768,7 @@ void EditorController::startExportBatch(std::vector<QueuedExportJob> jobs, bool 
     auto const cameraFallback = (jobs.front().sceneId.empty() || jobs.front().sceneId == mProject.activeSceneId)
                                   ? mPreviewCameraId
                                   : std::nullopt;
-    if (!mSession.startExport(std::move(jobs.front().settings), *firstProject, cameraFallback)) {
+    if (!mExport.startExport(std::move(jobs.front().settings), *firstProject, cameraFallback)) {
         clearExportBatch();
         mPreExportTick.reset();
         publishState(hudVisible);
@@ -1770,8 +1779,8 @@ void EditorController::startExportBatch(std::vector<QueuedExportJob> jobs, bool 
 }
 
 void EditorController::advanceExportBatchIfNeeded() {
-    if (mPendingExportBatch.empty() || mSession.isExportActive()) return;
-    auto const status = mSession.exportStatus();
+    if (mPendingExportBatch.empty() || mExport.isExportActive()) return;
+    auto const status = mExport.exportStatus();
     if (exporting::isExportActive(status.state)) return;
     if (status.state != exporting::ExportState::Completed) {
         clearExportBatch();
@@ -1783,15 +1792,15 @@ void EditorController::advanceExportBatchIfNeeded() {
     ++mExportBatchIndex;
     mExportBatchLabel = nextJob.label;
 
-    mSession.resetExport();
-    auto jobProject = prepareExportJob(mSession, mProject, nextJob);
+    mExport.resetExport();
+    auto jobProject = prepareExportJob(mExport, mProject, nextJob);
     if (!jobProject) {
         clearExportBatch();
         return;
     }
     auto const cameraFallback =
         (nextJob.sceneId.empty() || nextJob.sceneId == mProject.activeSceneId) ? mPreviewCameraId : std::nullopt;
-    if (!mSession.startExport(std::move(nextJob.settings), *jobProject, cameraFallback)) {
+    if (!mExport.startExport(std::move(nextJob.settings), *jobProject, cameraFallback)) {
         clearExportBatch();
     }
 }
@@ -1804,16 +1813,17 @@ void EditorController::tick(bool hudVisible) {
     // A refresh earlier in the same action batch cannot retarget a queued delete or rename.
     auto const selectionRevision = mBrowserRevision;
     for (auto const& action : mContext.takeActions()) {
-        if (session.isExportActive() && action.type != EditorActionType::CancelExport
+        if (mExport.isExportActive() && action.type != EditorActionType::CancelExport
             && action.type != EditorActionType::PauseExport && action.type != EditorActionType::ResumeExport
             && action.type != EditorActionType::StopReplay) {
             continue;
         }
         if (action.type == EditorActionType::SetDisableServerResourcePacks) {
-            ports::platformHost().withConfigLock([disabled = action.value](auto& config) {
-                config.replay.disableServerResourcePacks = disabled;
-            });
-            session.saveLayoutPreferences();
+            configuration::PreferencesStore store(session.context());
+            auto                            prefs = store.loadReplayPreferences();
+            prefs.disableServerResourcePacks      = action.value;
+            store.saveReplayPreferences(prefs);
+            mConfig.replay.disableServerResourcePacks = action.value;
             continue;
         }
         if (action.type == EditorActionType::ReloadReplayAtCurrentTick) {
@@ -1859,7 +1869,7 @@ void EditorController::tick(bool hudVisible) {
             mResumePlaybackAfterSeek = false;
             mPreExportTick.reset();
             clearExportBatch();
-            session.cancelExport();
+            mExport.cancelExport();
             session.requestStop();
             break;
         case EditorActionType::StartExport: {
@@ -1879,13 +1889,13 @@ void EditorController::tick(bool hudVisible) {
         }
         case EditorActionType::CancelExport:
             clearExportBatch();
-            session.cancelExport();
+            mExport.cancelExport();
             break;
         case EditorActionType::PauseExport:
-            (void)session.pauseExport();
+            (void)mExport.pauseExport();
             break;
         case EditorActionType::ResumeExport:
-            (void)session.resumeExport();
+            (void)mExport.resumeExport();
             break;
         case EditorActionType::OpenReplayBrowser:
             if (!session.isActive()) {
@@ -2064,7 +2074,7 @@ void EditorController::tick(bool hudVisible) {
                 }
             }
             if (!legal) {
-                ports::logDebug("replay subject ignored uuid={}", action.id);
+                playback::log::debug(mSession.context(), "replay subject ignored uuid={}", action.id);
                 break;
             }
             session.setReplaySubjectChoice(action.id);
@@ -2104,28 +2114,26 @@ void EditorController::tick(bool hudVisible) {
         }
     }
 
-    if (!mExportTickedBeforeClientUpdate) session.tickExport();
-    mExportTickedBeforeClientUpdate = false;
     advanceExportBatchIfNeeded();
     if (!session.isActive()) {
         mPreExportTick.reset();
-    } else if (mPreExportTick.has_value() && !session.isExportActive() && mPendingExportBatch.empty()) {
+    } else if (mPreExportTick.has_value() && !mExport.isExportActive() && mPendingExportBatch.empty()) {
         int const restoreTick = *mPreExportTick;
         mPreExportTick.reset();
-        if (session.getCurrentTick() != restoreTick || session.getAppliedReplayTick() != restoreTick) {
+        if (session.getCurrentTick() != restoreTick || session.appliedTick() != restoreTick) {
             session.requestSeek(restoreTick);
             if (!session.isPaused()) mResumePlaybackAfterSeek = true;
         }
     }
     autosaveIfDue();
-    if (!session.isActive() || session.isExportActive()) {
+    if (!session.isActive() || mExport.isExportActive()) {
         mResumePlaybackAfterSeek = false;
     } else if (mResumePlaybackAfterSeek && !session.isSeekPending()) {
         mResumePlaybackAfterSeek = false;
         (void)session.setPaused(false);
     }
     publishState(hudVisible);
-    if (session.isActive() && !session.isExportActive()) {
+    if (session.isActive() && !mExport.isExportActive()) {
         int const         currentTick = std::max(0, session.getCurrentTick());
         long double const replayTick =
             static_cast<long double>(currentTick) + static_cast<long double>(session.previewPartialTick());
@@ -2139,7 +2147,7 @@ void EditorController::tick(bool hudVisible) {
             replayTick,
             !session.isPaused(),
             session.isSeekPending(),
-            session.isExportActive(),
+            mExport.isExportActive(),
             session.previewAudioVolume(),
             session.isPreviewAudioMuted()
         );

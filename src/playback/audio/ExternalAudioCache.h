@@ -48,7 +48,7 @@ private:
 
 void clearAudioCache();
 
-// Call after registering audio ports to allow requests again after shutdown.
+// Call on startup to allow requests again after shutdown.
 void startupAudioCache();
 
 void shutdownAudioCache();

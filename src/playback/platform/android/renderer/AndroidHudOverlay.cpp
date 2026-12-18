@@ -1,23 +1,65 @@
 #include "playback/platform/android/renderer/AndroidHudOverlay.h"
 
 #include "playback/core/i18n/I18n.h"
-#include "playback/core/recording/RecordingEngine.h"
-#include "playback/core/replay/ReplayEngine.h"
+#include "playback/core/recording/Recorder.h"
+#include "playback/core/replay/Replayer.h"
+#include "playback/core/ui/FloatingPillModel.h"
 #include "playback/editor/ui/iconfont.h"
+#include "playback/exporting/ExportActivity.h"
+#include "playback/platform/android/mc/Context.h"
 #include "playback/platform/android/renderer/AndroidEglOverlay.h"
-#include "playback/state/EditorController.h"
-#include "playback/state/recording/RecordingViewModel.h"
+#include "playback/screen/RecordControlsHooks.h"
+#include "playback/state/EditorContext.h"
+#include "playback/state/RecordingViewModel.h"
 #include "playback/ui/component/Button.h"
 #include "playback/ui/foundation/Context.h"
+#include "playback/visuals/ReplayHudVisibility.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
 
 #include <algorithm>
 #include <cmath>
+#include <mutex>
+#include <string>
 #include <string_view>
 
 namespace playback::platform::android {
+namespace {
+
+enum class Action { Browser, Editor, Toggle, Finish, Cancel };
+struct HudFrame {
+    NativeUiSnapshot native;
+    game::WorldGuard guard{};
+    bool inWorld{}, showPill{}, canEdit{};
+    std::string banner;
+};
+
+// Neither the native hooks nor EGL retain references to Playback's game-thread owners.
+std::mutex hudMutex;
+HudFrame published;
+std::vector<Action> pending;
+
+void submit(Action action) {
+    std::lock_guard lock(hudMutex);
+    if (published.native.recordState != NativeRecordUiState::Hidden) pending.push_back(action);
+}
+
+NativeIndicatorPos indicatorPosition() {
+    using Position = configuration::RecordingIndicatorPosition;
+    switch (screen::recordingIndicatorPosition()) {
+    case Position::TopLeft: return NativeIndicatorPos::TopLeft;
+    case Position::TopRight: return NativeIndicatorPos::TopRight;
+    default: return NativeIndicatorPos::Hidden;
+    }
+}
+
+// Some host bindings only expose the recorder and the editor command queue.
+template <class Binding>
+core::replay::Replayer* boundReplayer(Binding& binding) {
+    if constexpr (requires { binding.replayer; }) return &binding.replayer;
+    return nullptr;
+}
 
 std::string localizedHudLabel(char const* key, char const* fallback) {
     std::string text = i18n::tr(key);
@@ -28,17 +70,14 @@ std::string localizedHudLabel(char const* key, char const* fallback) {
 }
 
 void drawFloatingGlassPill(
-    int                                   surfaceW,
-    int                                   surfaceH,
-    float                                 dpiScale,
-    bool                                  recording,
-    int                                   recordedTicks,
-    bool                                  inWorld,
-    core::ui::FloatingPillState&          pill,
-    core::recording::RecordingEngine&     recordingEngine,
-    core::replay::ReplayEngine&           replaySession,
-    state::EditorController&              controller,
-    state::recording::RecordingViewModel& recordingVm
+    int                          surfaceW,
+    int                          surfaceH,
+    float                        dpiScale,
+    bool                         recording,
+    int                          recordedTicks,
+    bool                         inWorld,
+    core::ui::FloatingPillState& pill,
+    bool                         canEdit
 ) {
     core::ui::FloatingPillInput const input{
         .surfaceW      = surfaceW,
@@ -137,7 +176,7 @@ void drawFloatingGlassPill(
                     if (inWorld) {
                         pill.collapsed = false;
                     } else {
-                        controller.openBrowser();
+                        submit(Action::Browser);
                     }
                 }
                 sChipDragging = false;
@@ -168,11 +207,11 @@ void drawFloatingGlassPill(
                         .explicitHeightPx = layout.visualButtonHeightPx,
                     }
                 )) {
-                controller.openBrowser();
+                submit(Action::Browser);
             }
             ImGui::SameLine();
 
-            if (inWorld) {
+            if (inWorld && canEdit) {
                 std::string const editorLabel = localizedHudLabel("android.hud.editor", "Editor");
                 if (playback::ui::button(
                         "##pill_editor",
@@ -185,11 +224,11 @@ void drawFloatingGlassPill(
                             .explicitHeightPx = layout.visualButtonHeightPx,
                         }
                     )) {
-                    controller.closeBrowser();
-                    replaySession.enterLiveSession();
+                    submit(Action::Editor);
                 }
                 ImGui::SameLine();
-
+            }
+            if (inWorld) {
                 if (playback::ui::button(
                         "##pill_rec",
                         playback::ui::ButtonProps{
@@ -202,13 +241,7 @@ void drawFloatingGlassPill(
                             .explicitHeightPx = layout.visualButtonHeightPx,
                         }
                     )) {
-                    if (recording) {
-                        if (recordingEngine.finishToPending()) {
-                            recordingVm.openDialog(state::recording::RecordDialogKind::SaveName);
-                        }
-                    } else {
-                        (void)recordingEngine.startRecording();
-                    }
+                    submit(recording ? Action::Finish : Action::Toggle);
                 }
                 ImGui::SameLine();
             }
@@ -283,18 +316,143 @@ void drawReplayWorldTransitionToast(int surfaceW, int surfaceH, float dpiScale, 
     ImGui::PopStyleVar(3);
 }
 
-std::vector<core::ui::RectF> collectOverlayHitRects(app::ActiveUiSurface active, app::PlaybackUiHost const& uiHost) {
+} // namespace
+
+NativeUiCallbacks makeHudCallbacks() {
+    return {
+        .onOpenReplays = [] { submit(Action::Browser); },
+        .onRecordToggle = [] { submit(Action::Toggle); },
+        .onRecordFinish = [] { submit(Action::Finish); },
+        .onRecordCancel = [] { submit(Action::Cancel); },
+        .querySnapshot = [] {
+            std::lock_guard lock(hudMutex);
+            return published.native;
+        },
+    };
+}
+
+void resetHudOverlay() {
+    auto& context = game::activeContext();
+    {
+        std::lock_guard lock(context.mutex);
+        context.seekPending.reset();
+    }
+    std::lock_guard lock(hudMutex);
+    pending.clear();
+    published = {};
+    visuals::setReplayHudContextActive(false);
+}
+
+void updateHudOverlay(Playback& playback, game::SessionState const& session) {
+    auto binding = playback.editorBinding();
+    if (!binding) return resetHudOverlay();
+    auto& recorder = binding->recorder;
+    auto* replayer = boundReplayer(*binding);
+    auto& context = game::activeContext();
+    game::SimulationMode simulation;
+    bool replay;
+    {
+        std::lock_guard lock(context.mutex);
+        simulation = context.simulation;
+        replay = simulation.isolated || context.mode == game::PacketCaptureMode::ReplayRequests;
+    }
+    if (replayer) replay = replayer->isActive();
+    bool const exportingNow = exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive();
+    bool const blocked = replay || exportingNow;
+    visuals::setReplayHudContextActive(blocked);
+
+    std::vector<Action> actions;
+    {
+        std::lock_guard lock(hudMutex);
+        if (published.guard == session.guard && !blocked) actions.swap(pending);
+        else pending.clear();
+    }
+    using Dialog = state::recording::RecordDialogKind;
+    for (auto action : actions) {
+        if (binding->recordingVm.isDialogVisible()) break;
+        if (action == Action::Browser) {
+            binding->editorContext.submit({.type = state::EditorActionType::OpenReplayBrowser});
+        } else if (session.inWorld) {
+            if (action == Action::Editor && replayer && !recorder.isActive()) {
+                binding->editorContext.submit({.type = state::EditorActionType::CloseReplayBrowser});
+                replayer->enterLiveSession();
+                break;
+            } else if (action == Action::Toggle) {
+                if (recorder.isActive()) (void)recorder.togglePause();
+                else if (recorder.hasPendingRecording()) binding->recordingVm.openDialog(Dialog::SaveName);
+                else (void)recorder.startRecording();
+            } else if (action == Action::Finish && recorder.isActive() && recorder.finishToPending()) {
+                binding->recordingVm.openDialog(Dialog::SaveName);
+            } else if (action == Action::Cancel && recorder.isActive()) {
+                binding->recordingVm.openDialog(Dialog::ConfirmCancel);
+            }
+        }
+    }
+
+    HudFrame frame;
+    frame.guard = session.guard;
+    frame.inWorld = session.inWorld;
+    frame.canEdit = replayer && !recorder.isActive();
+    if (replayer) frame.banner = replayer->replayWorldStatusBanner();
+    else if (simulation.isolated && !simulation.joined)
+        frame.banner = localizedHudLabel("android.hud.openingReplay", "Opening replay world...");
+    auto const snap = binding->editorContext.snapshot();
+    {
+        std::lock_guard lock(context.mutex);
+        context.seekPending = snap.seekPending;
+    }
+    bool const editorVisible = blocked ? simulation.joined : snap.editorVisible;
+    frame.showPill = !blocked && !snap.browser.visible && !editorVisible && !session.loadingScreenVisible
+                  && !binding->recordingVm.isDialogVisible() && !recorder.isThumbnailPending();
+    using Element = visuals::HudElement;
+    frame.native = core::ui::buildRecordingHudSnapshot({
+        .replayOrExportActive = blocked,
+        .recordingActive = recorder.isActive(),
+        .recordingPaused = recorder.isPaused(),
+        .indicatorPos = indicatorPosition(),
+        .recordedTicks = recorder.recordedTicks(),
+        .thumbnailPending = recorder.isThumbnailPending(),
+        .pausedLabel = localizedHudLabel("playback.recordControls.paused", "Paused"),
+        .recordingLabel = localizedHudLabel("playback.recordControls.recording", "Recording"),
+        .wholeHudHidden = visuals::isWholeHudHiddenNow(),
+        .chatHidden = visuals::isHudElementHiddenNow(Element::Chat),
+        .bossBarHidden = visuals::isHudElementHiddenNow(Element::BossBar),
+        .titleHidden = visuals::isHudElementHiddenNow(Element::Title),
+        .scoreboardHidden = visuals::isHudElementHiddenNow(Element::Scoreboard),
+        .actionBarHidden = visuals::isHudElementHiddenNow(Element::ActionBar),
+        .touchMovementHidden = editorVisible || exportingNow,
+    });
+    std::lock_guard lock(hudMutex);
+    published = std::move(frame);
+}
+
+void drawHudOverlay(int width, int height, float scale) {
+    HudFrame frame;
+    {
+        std::lock_guard lock(hudMutex);
+        frame = published;
+    }
+    if (!frame.banner.empty()) {
+        drawReplayWorldTransitionToast(width, height, scale, frame.banner);
+    } else if (frame.showPill && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+        static core::ui::FloatingPillState pill;
+        drawFloatingGlassPill(width, height, scale, core::ui::isRecordingActiveState(frame.native.recordState),
+                              frame.native.recordedTicks, frame.inWorld, pill, frame.canEdit);
+    }
+}
+
+std::vector<core::ui::RectF> collectOverlayHitRects() {
     std::vector<core::ui::RectF> hitRects;
     if (ImGuiContext const* g = GImGui) {
         hitRects.reserve(static_cast<size_t>(g->Windows.Size) + 1u);
         for (ImGuiWindow const* win : g->Windows) {
-            if (!win || !win->WasActive || win->Hidden || win->SkipItems) {
+            if (!win || !win->Active || win->Hidden || win->SkipItems) {
                 continue;
             }
             if (win->Size.x <= 0.0f || win->Size.y <= 0.0f) {
                 continue;
             }
-            if ((win->Flags & (ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_Tooltip)) != 0) {
+            if ((win->Flags & (ImGuiWindowFlags_NoMouseInputs | ImGuiWindowFlags_Tooltip)) != 0) {
                 continue;
             }
             std::string_view const name = win->Name ? std::string_view(win->Name) : std::string_view{};
@@ -307,11 +465,6 @@ std::vector<core::ui::RectF> collectOverlayHitRects(app::ActiveUiSurface active,
                 continue;
             }
             hitRects.push_back(core::ui::RectF{win->Pos.x, win->Pos.y, win->Size.x, win->Size.y});
-        }
-    }
-    if (active == app::ActiveUiSurface::Editor) {
-        if (auto const ovRect = uiHost.viewportOverlayRect(); ovRect.GetWidth() > 0.0f && ovRect.GetHeight() > 0.0f) {
-            hitRects.push_back(core::ui::RectF{ovRect.min.x, ovRect.min.y, ovRect.GetWidth(), ovRect.GetHeight()});
         }
     }
     return hitRects;

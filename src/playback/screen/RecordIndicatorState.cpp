@@ -1,7 +1,5 @@
 #include "playback/screen/RecordControlsHooks.h"
 
-#include "playback/ports/PlatformHost.h"
-
 #include <atomic>
 #include <cstdint>
 
@@ -21,9 +19,6 @@ void setRecordingIndicatorPosition(configuration::RecordingIndicatorPosition pos
     gIndicatorPosition.store(raw, std::memory_order_relaxed);
     if (position != configuration::RecordingIndicatorPosition::Hidden) {
         gLastVisibleIndicatorPosition.store(raw, std::memory_order_relaxed);
-    }
-    if (auto* host = ports::tryPlatformHost()) {
-        host->withConfigLock([position](auto& config) { config.record.indicatorPosition = position; });
     }
 }
 

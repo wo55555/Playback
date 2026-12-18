@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/ports/PlatformHost.h"
+#include "playback/core/ui/HostTypes.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -38,7 +38,6 @@ using PathExistsFn = std::function<bool(std::filesystem::path const&)>;
 
 [[nodiscard]] bool isNotoCjkTtc(std::filesystem::path const& path);
 
-[[nodiscard]] UiFontPlan
-buildUiFontPlan(ports::UiFontPaths const& paths, float baseFontSize, PathExistsFn existsFn = {});
+[[nodiscard]] UiFontPlan buildUiFontPlan(UiFontPaths const& paths, float baseFontSize, PathExistsFn existsFn = {});
 
 } // namespace playback::core::ui

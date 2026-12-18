@@ -2,7 +2,7 @@
 
 #include "playback/audio/ExternalAudioCache.h"
 #include "playback/audio/WavDecode.h"
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/media/AvRaii.h"
 #include "playback/media/AvSupport.h"
 
@@ -287,7 +287,7 @@ std::optional<std::string> decodeAudioFileTo48kStereoFloat(
 
 std::optional<std::string> AvAudioFileDecoder::decodeFile(
     std::filesystem::path const& filePath,
-    ports::DecodedPcmStream&     outStream,
+    media::DecodedPcmStream&     outStream,
     uint64_t                     maxFramesAt48k
 ) const {
     outStream = {};
@@ -301,3 +301,10 @@ std::optional<std::string> AvAudioFileDecoder::decodeFile(
 }
 
 } // namespace playback::audio::external
+
+namespace playback::media {
+std::optional<std::string>
+decodeFile(std::filesystem::path const& filePath, DecodedPcmStream& outStream, uint64_t maxFramesAt48k) {
+    return audio::external::AvAudioFileDecoder{}.decodeFile(filePath, outStream, maxFramesAt48k);
+}
+} // namespace playback::media

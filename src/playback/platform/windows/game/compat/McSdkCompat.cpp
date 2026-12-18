@@ -13,10 +13,10 @@
 #endif
 
 #include "playback/core/protocol/PacketIds.h"
-#include "playback/compat/AbiCompat.h"
+#include "playback/utils/AbiCompat.h"
 #include "playback/platform/windows/game/compat/OptionsCompat.h"
 #include "playback/platform/windows/game/sym/GameSymbols.h"
-#include "playback/packet/CustomPacketFilter.h"
+#include "playback/core/protocol/CustomPacketFilter.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/compat/ClientLevelCompat.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"
@@ -25,9 +25,9 @@
 #include "playback/platform/windows/game/compat/SubChunkCompat.h"
 #include "playback/platform/windows/game/sym/SignatureResolve.h"
 #include "playback/platform/windows/hooks/GuiScaleHooks.h"
-#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
+#include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/runtime/VtablePatch.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 #include "playback/profiles/ActiveProfile.h"
 
 #include "ll/api/memory/Hook.h"
@@ -242,7 +242,7 @@ struct HideHudVtableHook {
         static std::optional<std::size_t> const index = []() -> std::optional<std::size_t> {
             auto const resolved = runtime::resolveVtableIndex(&OptionsT::getHideHud);
             if (!resolved) {
-                ports::logWarn("Unable to resolve getHideHud vtable slot; mod HUD hide-HUD sync disabled");
+                playback::log::warn(game::activeContext(), "Unable to resolve getHideHud vtable slot; mod HUD hide-HUD sync disabled");
                 return std::nullopt;
             }
             return resolved;
@@ -275,7 +275,7 @@ struct HideHudVtableHook {
             if (!slotIndex || !patcher().unwrapAll(*slotIndex, &detour)) return false;
         }
         if (!waitForVtableCalls(activeCalls)) {
-            ports::logError("Timed out waiting for active getHideHud calls to drain");
+            playback::log::error(game::activeContext(), "Timed out waiting for active getHideHud calls to drain");
             return false;
         }
         predicate().store(nullptr, std::memory_order_release);
@@ -395,7 +395,7 @@ std::atomic_bool         gPacketReadPatchFailed{false};
 
 template <class PacketT>
 struct PacketReadVtableCapture {
-    using OnPacketReadFn = void (*)(Packet const*, char const*, std::size_t, bool);
+    using OnPacketReadFn = void (*)(::Packet const*, char const*, std::size_t, bool);
     using PacketReadSret =
         compat::MemberSret<Bedrock::Result<void>, PacketT, ReadOnlyBinaryStream&, cereal::ReflectionCtx const&>;
     using PacketReadFn = typename PacketReadSret::FnPtr;
@@ -415,7 +415,7 @@ struct PacketReadVtableCapture {
                 )
             );
             if (!resolved) {
-                ports::logError("Unable to resolve Packet::read vtable slot; packet read hook disabled");
+                playback::log::error(game::activeContext(), "Unable to resolve Packet::read vtable slot; packet read hook disabled");
                 return std::nullopt;
             }
             return resolved;
@@ -463,7 +463,7 @@ struct PacketReadVtableCapture {
             if (!slotIndex || !readers().unwrapAll(*slotIndex, &detour)) return false;
         }
         if (!waitForVtableCalls(activeCalls)) {
-            ports::logError("Timed out waiting for active Packet::read calls to drain");
+            playback::log::error(game::activeContext(), "Timed out waiting for active Packet::read calls to drain");
             return false;
         }
         setCallback(nullptr);
@@ -474,22 +474,22 @@ struct PacketReadVtableCapture {
 struct PlaybackCreatePacketHook : game::StaticHookBase<
                                       PlaybackCreatePacketHook,
                                       ll::memory::HookPriority::Highest,
-                                      std::shared_ptr<Packet>(MinecraftPacketIds)> {
+                                      std::shared_ptr<::Packet>(MinecraftPacketIds)> {
     using Base = game::StaticHookBase<
         PlaybackCreatePacketHook,
         ll::memory::HookPriority::Highest,
-        std::shared_ptr<Packet>(MinecraftPacketIds)>;
+        std::shared_ptr<::Packet>(MinecraftPacketIds)>;
 
     static constexpr typename Base::OriginFn identifier() noexcept { return &MinecraftPackets::createPacket; }
 
-    static std::shared_ptr<Packet> detour(MinecraftPacketIds id) {
+    static std::shared_ptr<::Packet> detour(MinecraftPacketIds id) {
         auto packet = PlaybackCreatePacketHook::origin(id);
         if (packet) {
             std::shared_lock lock(gPacketReadMutex);
             if (!gPacketReadCallbacks.wrapDispatcher || gPacketReadPatchFailed.load()) return packet;
             gPacketReadCallbacks.wrapDispatcher(packet->mHandler);
-            if (!PacketReadVtableCapture<Packet>::wrap(*packet) && !gPacketReadPatchFailed.exchange(true)) {
-                ports::logError("Unable to patch Packet::read; network capture is unhealthy");
+            if (!PacketReadVtableCapture<::Packet>::wrap(*packet) && !gPacketReadPatchFailed.exchange(true)) {
+                playback::log::error(game::activeContext(), "Unable to patch Packet::read; network capture is unhealthy");
             }
         }
         return packet;
@@ -550,10 +550,8 @@ struct PlaybackCorrectPlayerMovePredictionHook
     static constexpr typename Base::OriginFn identifier() noexcept { return &HandlerT::$handle; }
 
     void detour(NetworkIdentifier const& source, CorrectPlayerMovePredictionPacket const& packet) {
-        auto*                                        hookBridge = replay::tryActiveReplayHookBridge();
         core::protocol::ReplayPacketIsolationContext context;
-        context.replayActive = hookBridge != nullptr && hookBridge->isIsolatingReplayWorld();
-        context.injected     = hookBridge != nullptr && hookBridge->isInjectingPacket(&packet);
+        context.replayActive = platform::windows::mc::isolate(&packet);
         if (core::protocol::decideReplayPacketIsolation(
                 context,
                 static_cast<uint16_t>(MinecraftPacketIds::CorrectPlayerMovePredictionPacket)
@@ -580,13 +578,12 @@ struct PlaybackMovePlayerHook : game::MemberHookBase<
     static constexpr typename Base::OriginFn identifier() noexcept { return &HandlerT::$handle; }
 
     void detour(NetworkIdentifier const& source, MovePlayerPacket const& packet) {
-        auto*                                        hookBridge    = replay::tryActiveReplayHookBridge();
-        auto*                                        replaySession = replay::tryActiveReplaySession();
+        auto const mode = platform::windows::mc::simulationMode();
         core::protocol::ReplayPacketIsolationContext context;
-        context.replayActive               = hookBridge != nullptr && hookBridge->isIsolatingReplayWorld();
-        context.worldJoined                = replaySession != nullptr && replaySession->hasJoinedReplayWorld();
-        context.dimensionTransitionPending = replaySession != nullptr && replaySession->isDimensionTransitionPending();
-        context.injected                   = hookBridge != nullptr && hookBridge->isInjectingPacket(&packet);
+        context.replayActive               = mode.isolated;
+        context.worldJoined                = mode.joined;
+        context.dimensionTransitionPending = mode.joined && !mode.suppressServerSubTick;
+        context.injected                   = game::Context::syntheticPacket == &packet;
         if (core::protocol::decideReplayPacketIsolation(context, static_cast<uint16_t>(MinecraftPacketIds::MovePlayer))
             == core::protocol::ReplayPacketIsolation::Drop) {
             return;
@@ -713,9 +710,9 @@ injectBlockVisualComponentsLegacyFullBlock(std::vector<BlockVisualInjectItem> co
     std::variant<bool, std::set<HashedString>> const uvLock{false};
     BlockRendererDescription const                   renderer{
         BlockRendererName::Default,
-        Vec3{},
-        BlockTransformationComponent::RotationType{0, 0, 0, Vec3{0.5f}},
-        Vec3::ONE()
+        ::Vec3{},
+        BlockTransformationComponent::RotationType{0, 0, 0, ::Vec3{0.5f}},
+        ::Vec3::ONE()
     };
     fullBlockGeometry.$ctor(
         GeometryDescT::FULL_BLOCK_GEO_NAME(),
@@ -907,11 +904,11 @@ void forceFirstPersonViewPerspective(ClientInstance& client) {
 [[nodiscard]] bool tryUnwrapOptionsHideHud() { return HideHudVtableHook<OptionsInterface>::unwrap(); }
 
 void wrapOptionsHideHud(ClientInstance& client, bool (*shouldForceHideHud)()) {
-    if (!tryWrapOptionsHideHud(client, shouldForceHideHud)) ports::logError("Unable to patch getHideHud");
+    if (!tryWrapOptionsHideHud(client, shouldForceHideHud)) playback::log::error(game::activeContext(), "Unable to patch getHideHud");
 }
 
 void unwrapOptionsHideHud() {
-    if (!tryUnwrapOptionsHideHud()) ports::logError("Unable to restore getHideHud");
+    if (!tryUnwrapOptionsHideHud()) playback::log::error(game::activeContext(), "Unable to restore getHideHud");
 }
 
 EcoModeOptionState queryEcoModeOption(ClientInstance& client) {
@@ -1083,7 +1080,7 @@ bool shouldFilterMovePacketsInDispatcher() noexcept {
 bool hookPacketReadCapture(bool enable, PacketReadHooksCallbacks const& callbacks) {
     static bool    sourceInstalled = false;
     constexpr bool useVtable       = profiles::kActiveProfile.quirks.useVtablePacketReadCapture;
-    using Capture                  = PacketReadVtableCapture<Packet>;
+    using Capture                  = PacketReadVtableCapture<::Packet>;
     using PacketReadHook           = PlaybackPacketReadHook<::Packet>;
     if (enable) {
         if (!callbacks.wrapDispatcher || !callbacks.onPacketRead || !packetReadPatchesHealthy()) return false;
@@ -1114,7 +1111,7 @@ bool hookPacketReadCapture(bool enable, PacketReadHooksCallbacks const& callback
     if constexpr (useVtable) {
         if (!Capture::unwrap()) {
             gPacketReadPatchFailed.store(true);
-            ports::logError("Unable to restore and drain all Packet::read vtable hooks");
+            playback::log::error(game::activeContext(), "Unable to restore and drain all Packet::read vtable hooks");
             return false;
         }
     }

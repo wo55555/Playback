@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/core/runtime/OfflineTickGate.h"
+#include "playback/core/replay/OfflineTickGate.h"
 
 #include <optional>
 

@@ -8,18 +8,22 @@
 #include "playback/editor/input/EditorInputState.h"
 #include "playback/exporting/EncoderCatalog.h"
 #include "playback/exporting/ExportEcoMode.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/core/ui/HostTypes.h"
+#include "playback/game/System.h"
 #include "playback/profiles/ActiveProfile.h"
 #include "playback/screen/RecordControlsHooks.h"
+#include "playback/ui/HostUi.h"
+#include "playback/utils/Log.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/visuals/ClientCameraCapture.h"
 #include "playback/visuals/ReplayContainerKeepOpenHook.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 #include "playback/visuals/ReplayWorldEnvState.h"
+#include "../../tests/fakes/FakeGame.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -35,9 +39,9 @@
 
 namespace ui_preview {
 
-playback::ports::PlatformTraits androidPreviewTraits() noexcept {
-    return playback::ports::PlatformTraits{
-        .defaultInputMode           = playback::ports::InputMode::Touch,
+playback::core::ui::PlatformTraits androidPreviewTraits() noexcept {
+    return playback::core::ui::PlatformTraits{
+        .defaultInputMode           = playback::core::ui::InputMode::Touch,
         .hasDesktopWindow           = false,
         .supportsExternalProcess    = false,
         .caseSensitiveFs            = true,
@@ -55,122 +59,9 @@ playback::ports::PlatformTraits androidPreviewTraits() noexcept {
 
 namespace {
 
-class PreviewPlatformHost final : public playback::ports::IPlatformHost {
-public:
-    void configure(std::filesystem::path repoRoot, std::filesystem::path tempRoot) {
-        std::scoped_lock lock(mMutex);
-        mRepoRoot = std::move(repoRoot);
-        mTempRoot = std::move(tempRoot);
-    }
-
-    void setAndroidTouchProfile(std::optional<playback::ports::PlatformTraits> traits) {
-        std::scoped_lock lock(mMutex);
-        mAndroidTraits = traits;
-    }
-
-    [[nodiscard]] std::filesystem::path modDir() const override {
-        std::scoped_lock lock(mMutex);
-        return mTempRoot / "mod";
-    }
-
-    [[nodiscard]] std::filesystem::path dataDir() const override {
-        std::scoped_lock lock(mMutex);
-        return mTempRoot / "data";
-    }
-
-    [[nodiscard]] std::filesystem::path configDir() const override {
-        std::scoped_lock lock(mMutex);
-        return mTempRoot / "config";
-    }
-
-    [[nodiscard]] playback::configuration::Config& config() override { return mConfig; }
-
-    void log(playback::ports::LogLevel level, std::string_view message) const override {
-        if (level == playback::ports::LogLevel::Error || level == playback::ports::LogLevel::Fatal) {
-            std::fprintf(stderr, "[ui-preview] %.*s\n", static_cast<int>(message.size()), message.data());
-        }
-    }
-
-    [[nodiscard]] playback::ports::PlatformTraits traits() const noexcept override {
-        std::scoped_lock lock(mMutex);
-        if (mAndroidTraits) return *mAndroidTraits;
-        return playback::ports::PlatformTraits{
-            .defaultInputMode        = playback::ports::InputMode::MouseKeyboard,
-            .hasDesktopWindow        = true,
-            .supportsExternalProcess = true,
-            .caseSensitiveFs         = false,
-            .supportsFilePicker      = true,
-            .supportsRevealPath      = true,
-            .supportsVideoEncoding   = true,
-            .supportsExternalAudio   = true,
-            .usesOverlayViewport     = false,
-        };
-    }
-
-    void
-    requestFilePick(playback::ports::FilePickRequest request, playback::ports::FilePickCallback callback) override {
-        (void)request;
-        if (callback) callback(std::nullopt);
-    }
-
-    bool revealPath(std::filesystem::path const& path) override {
-        (void)path;
-        return false;
-    }
-
-    [[nodiscard]] playback::ports::UiFontPaths uiFontPaths() const override {
-        std::scoped_lock             lock(mMutex);
-        playback::ports::UiFontPaths paths;
-
-        std::filesystem::path const             winFonts(L"C:\\Windows\\Fonts");
-        constexpr std::array<wchar_t const*, 4> kWinFonts{
-            L"msyh.ttc",
-            L"msyh.ttf",
-            L"simhei.ttf",
-            L"segoeui.ttf",
-        };
-        for (wchar_t const* name : kWinFonts) {
-            auto            candidate = winFonts / name;
-            std::error_code ec;
-            if (std::filesystem::exists(candidate, ec) && !ec) {
-                paths.cjkFonts.push_back(std::move(candidate));
-            }
-        }
-
-        if (!mRepoRoot.empty()) {
-            auto            iconCandidate = mRepoRoot / "assets" / "fonts" / "lucide.ttf";
-            std::error_code ec;
-            if (std::filesystem::exists(iconCandidate, ec) && !ec) {
-                paths.iconFont = std::move(iconCandidate);
-            }
-        }
-        return paths;
-    }
-
-    bool requestDeferredWindowClose(void* nativeWindow) override {
-        (void)nativeWindow;
-        return false;
-    }
-
-    [[nodiscard]] std::string currentGameVersion() const override {
-        return std::string(playback::profiles::kActiveProfile.mcVersion);
-    }
-
-    [[nodiscard]] int currentProtocolVersion() const override { return 924; }
-
-    [[nodiscard]] std::filesystem::path exportRootDir() const override {
-        std::scoped_lock lock(mMutex);
-        if (!mAndroidTraits) return {};
-        return mTempRoot / "data" / "exports";
-    }
-
-private:
-    mutable std::mutex                             mMutex;
-    std::filesystem::path                          mRepoRoot;
-    std::filesystem::path                          mTempRoot;
-    playback::configuration::Config                mConfig{};
-    std::optional<playback::ports::PlatformTraits> mAndroidTraits;
-};
+std::mutex gProfileMutex;
+std::optional<playback::core::ui::PlatformTraits> gAndroidTraits;
+std::filesystem::path gRepoRoot;
 
 class PreviewOverlayRenderer final : public playback::editor::graphics::IOverlayRenderer {
 public:
@@ -208,11 +99,6 @@ private:
     std::unordered_map<std::string, void*> mPathTextures;
 };
 
-PreviewPlatformHost& previewHostInstance() {
-    static PreviewPlatformHost instance;
-    return instance;
-}
-
 PreviewOverlayRenderer& previewOverlayInstance() {
     static PreviewOverlayRenderer instance;
     return instance;
@@ -221,13 +107,28 @@ PreviewOverlayRenderer& previewOverlayInstance() {
 } // namespace
 
 void configurePreviewHost(std::filesystem::path const& repoRoot, std::filesystem::path const& tempRoot) {
-    auto& host = previewHostInstance();
-    host.configure(repoRoot, tempRoot);
-    playback::ports::setPlatformHost(&host);
+    using namespace playback;
+    using core::util::pathToUtf8;
+    gRepoRoot = repoRoot;
+    auto& ctx = game::activeContext();
+    game::fake::setGameVersion(ctx, std::string(profiles::kActiveProfile.mcVersion));
+    game::fake::setRecordingInputs(ctx, {.protocolVersion = 924});
+    game::fake::setStoragePaths(ctx, {
+        .root = pathToUtf8(tempRoot / "mod"),
+        .replays = pathToUtf8(tempRoot / "data"),
+        .cache = pathToUtf8(tempRoot / "cache"),
+        .config = pathToUtf8(tempRoot / "config"),
+        .worldsRoot = pathToUtf8(tempRoot / "worlds"),
+        .exports = pathToUtf8(tempRoot / "data" / "exports"),
+    });
 }
 
-void setPreviewHostProfile(std::optional<playback::ports::PlatformTraits> androidTraits) {
-    previewHostInstance().setAndroidTouchProfile(androidTraits);
+void setPreviewHostProfile(std::optional<playback::core::ui::PlatformTraits> androidTraits) {
+    auto& ctx = playback::game::activeContext();
+    playback::game::fake::setTouchPrimary(ctx, androidTraits.has_value());
+    playback::game::fake::setPlatformName(ctx, androidTraits ? "android" : "windows");
+    std::scoped_lock lock(gProfileMutex);
+    gAndroidTraits = androidTraits;
 }
 
 void setPreviewThumbnailTextures(void* defaultSrv, std::unordered_map<std::string, void*> perPathSrvs) {
@@ -238,15 +139,58 @@ void setPreviewThumbnailTextures(void* defaultSrv, std::unordered_map<std::strin
 
 void resetPreviewRuntimeState() {
     playback::audio::preview::resetState();
-    playback::audio::preview::reset();
+    if (!playback::audio::preview::reset()) {
+        playback::log::warn(playback::game::activeContext(), "Failed to reset preview audio");
+    }
     playback::screen::setRecordingIndicatorPosition(playback::configuration::RecordingIndicatorPosition::TopRight);
     playback::visuals::setReplayWeatherOverride(playback::visuals::ReplayWeatherMode::Recorded);
+    playback::visuals::setReplaySolidSkySupportProbe([]() noexcept { return true; });
+    playback::visuals::setReplaySolidSkyHooksReady(true);
+    playback::visuals::setReplayHudContextActive(true);
     for (size_t i = 0; i < playback::visuals::HudElementCount; ++i) {
         playback::visuals::setHudElementShown(static_cast<playback::visuals::HudElement>(i), true);
     }
 }
 
 } // namespace ui_preview
+
+namespace playback::ui {
+
+core::ui::PlatformTraits traits() noexcept {
+    std::scoped_lock lock(ui_preview::gProfileMutex);
+    if (ui_preview::gAndroidTraits) return *ui_preview::gAndroidTraits;
+    return {
+        .defaultInputMode = core::ui::InputMode::MouseKeyboard,
+        .hasDesktopWindow = true,
+        .supportsExternalProcess = true,
+        .supportsFilePicker = true,
+        .supportsRevealPath = true,
+        .supportsVideoEncoding = true,
+        .supportsExternalAudio = true,
+    };
+}
+
+void requestFilePick(core::ui::FilePickRequest, core::ui::FilePickCallback callback) {
+    if (callback) callback(std::nullopt);
+}
+
+bool revealPath(std::filesystem::path const&) { return false; }
+bool requestDeferredWindowClose() { return false; }
+
+core::ui::UiFontPaths uiFontPaths() {
+    core::ui::UiFontPaths paths;
+    std::filesystem::path const winFonts(L"C:\\Windows\\Fonts");
+    std::error_code ec;
+    for (auto name : {L"msyh.ttc", L"msyh.ttf", L"simhei.ttf", L"segoeui.ttf"}) {
+        auto candidate = winFonts / name;
+        if (std::filesystem::exists(candidate, ec)) paths.cjkFonts.push_back(std::move(candidate));
+    }
+    auto icon = ui_preview::gRepoRoot / "assets" / "fonts" / "lucide.ttf";
+    if (std::filesystem::exists(icon, ec)) paths.iconFont = std::move(icon);
+    return paths;
+}
+
+} // namespace playback::ui
 
 namespace playback::editor::graphics {
 
@@ -340,102 +284,12 @@ std::optional<keyframe::CameraRenderState> captureClientCamera() noexcept {
     };
 }
 
-namespace {
-
-std::array<std::atomic<bool>, HudElementCount> gHudElementsShown{
-    std::atomic<bool>{true},
-    std::atomic<bool>{true},
-    std::atomic<bool>{true},
-    std::atomic<bool>{true},
-    std::atomic<bool>{true},
-    std::atomic<bool>{true},
-    std::atomic<bool>{true},
-    std::atomic<bool>{true},
-};
-std::atomic<bool>              gHudHiddenForExport{false};
-std::atomic<bool>              gHudContextActive{true};
-std::atomic<ReplayWeatherMode> gWeatherOverride{ReplayWeatherMode::Recorded};
-std::atomic<bool>              gSolidSkyEnabled{false};
-std::atomic<uint32_t>          gSolidSkyColor{0x00FF00};
-
-[[nodiscard]] constexpr size_t hudElementIndex(HudElement element) noexcept { return static_cast<size_t>(element); }
-
-} // namespace
-
 void hookReplayHudVisibility(bool enable) { (void)enable; }
-
-void setHudElementShown(HudElement element, bool shown) {
-    size_t const idx = hudElementIndex(element);
-    if (idx < gHudElementsShown.size()) {
-        gHudElementsShown[idx].store(shown, std::memory_order_release);
-    }
-}
-
-bool isHudElementShown(HudElement element) {
-    size_t const idx = hudElementIndex(element);
-    if (idx < gHudElementsShown.size()) {
-        return gHudElementsShown[idx].load(std::memory_order_acquire);
-    }
-    return true;
-}
-
-void setHudHiddenForExport(bool hidden) { gHudHiddenForExport.store(hidden, std::memory_order_release); }
-
-bool isWholeHudHiddenNow() { return gHudHiddenForExport.load(std::memory_order_acquire); }
-
-bool isReplayHudContextActive() { return gHudContextActive.load(std::memory_order_acquire); }
-
-bool isHudElementHiddenNow(HudElement element) {
-    return isWholeHudHiddenNow() || (isReplayHudContextActive() && !isHudElementShown(element));
-}
-
-bool isNameTagHiddenNow(bool isPlayer) noexcept {
-    if (!gHudContextActive.load(std::memory_order_acquire)) {
-        return false;
-    }
-    auto const element = isPlayer ? HudElement::PlayerNameTags : HudElement::MobNameTags;
-    return !gHudElementsShown[hudElementIndex(element)].load(std::memory_order_acquire);
-}
 
 bool hookReplayWorldEnv(bool enable) {
     (void)enable;
     return false;
 }
-
-void setReplayWorldEnvActive(bool active) noexcept { (void)active; }
-
-void setReplayWorldTimeState(int recordedTimeTicks, bool daylightCycleRunning, float partialTick) noexcept {
-    (void)recordedTimeTicks;
-    (void)daylightCycleRunning;
-    (void)partialTick;
-}
-
-void setReplayWorldTimeOverride(std::optional<double> overrideTimeTicks) noexcept { (void)overrideTimeTicks; }
-
-void setReplayWeatherOverride(ReplayWeatherMode mode) noexcept {
-    gWeatherOverride.store(mode, std::memory_order_release);
-}
-
-ReplayWeatherMode getReplayWeatherOverride() noexcept { return gWeatherOverride.load(std::memory_order_acquire); }
-
-void setReplaySolidSky(bool enabled, uint32_t color) noexcept {
-    gSolidSkyEnabled.store(enabled, std::memory_order_release);
-    gSolidSkyColor.store(color & 0x00FFFFFFu, std::memory_order_release);
-}
-
-bool isReplaySolidSkyRendererSupported() noexcept { return true; }
-
-ReplaySkyStatus getReplaySkyStatus() noexcept {
-    bool const solid = gSolidSkyEnabled.load(std::memory_order_acquire);
-    return ReplaySkyStatus{
-        .solid  = solid,
-        .color  = gSolidSkyColor.load(std::memory_order_acquire),
-        .active = solid,
-        .reason = ReplaySkyInactiveReason::None,
-    };
-}
-
-ReplaySkyInactiveReason getReplaySolidSkyBlocker() noexcept { return ReplaySkyInactiveReason::None; }
 
 bool setReplayContainerKeepOpen(bool) { return true; }
 

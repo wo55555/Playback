@@ -1,8 +1,8 @@
 #pragma once
 
 #include "playback/core/format/PlaybackChunkCodec.h"
-#include "playback/ports/IGameRuntime.h"
-#include "playback/ports/PacketCodec.h"
+#include "playback/core/protocol/PacketModels.h"
+#include "playback/core/replay/ReplayTypes.h"
 
 #include <array>
 #include <cstddef>
@@ -43,7 +43,7 @@ public:
 
     [[nodiscard]] std::optional<uint64_t>                 resolveRuntimeId(int64_t uniqueId) const noexcept;
     [[nodiscard]] bool                                    isKnownPlayer(int64_t uniqueId) const noexcept;
-    [[nodiscard]] std::vector<ports::WorldEntitySnapshot> toWorldEntities() const;
+    [[nodiscard]] std::vector<WorldEntitySnapshot> toWorldEntities() const;
     [[nodiscard]] std::vector<int64_t>                    spawnedEntityUniqueIds() const;
     [[nodiscard]] std::size_t                             size() const noexcept;
 
@@ -82,7 +82,7 @@ private:
 
     std::unordered_map<int64_t, TrackedEntity>                                           mEntities;
     std::unordered_map<std::array<uint8_t, 16>, int64_t, UuidHash>                       mUuidToUniqueId;
-    std::unordered_map<std::array<uint8_t, 16>, ports::PlayerListEntrySummary, UuidHash> mPlayerListByUuid;
+    std::unordered_map<std::array<uint8_t, 16>, protocol::PlayerListEntrySummary, UuidHash> mPlayerListByUuid;
 };
 
 } // namespace playback::core::replay

@@ -26,7 +26,9 @@ void WorldDriver::enforceReplayWorldTime(std::optional<float> partialTickOverrid
     auto const cmd                    = mEnvironment.evaluate(inputs);
 
     // The provider takes a complete snapshot, including midnight when evaluate skips a zero-to-zero write.
-    game::WorldEnvironmentState state{};
+    auto  next  = mPresentation;
+    auto& state = next.environment;
+    state       = {};
     if (cmd.timeOverride) {
         double const whole        = std::floor(*cmd.timeOverride);
         state.timeOfDay           = static_cast<int32_t>(whole);
@@ -45,22 +47,16 @@ void WorldDriver::enforceReplayWorldTime(std::optional<float> partialTickOverrid
         state.lockWeather    = cmd.weatherOverride != ReplayWeatherMode::Recorded;
     }
 
-    auto const caps     = game::client::capabilitySnapshot(mContext);
-    state.hideParticles = mHideParticles && caps.hideParticles.available;
-    state.solidSky      = mSolidSky && caps.solidSky.available;
-    if (state.solidSky) {
+    auto const caps = game::client::capabilities(mContext);
+    if (mSolidSky && caps.solidSky.available) {
         auto const channel = [this](unsigned shift) {
             return static_cast<float>((mSolidSkyColor >> shift) & 255u) / 255.0f;
         };
         state.solidSkyColor = model::Vec3{channel(16), channel(8), channel(0)};
     }
-    auto const status = game::view::applyWorldEnvironment(mContext, guard, state);
-    if (game::isOk(status)) mEnvironment.commitApply(cmd);
-    else report(status);
-    if (caps.particleAging.available)
-        report(
-            game::view::setParticleAgingPaused(mContext, guard, shouldFreezeLevel() || mBulkSeekMode || mInSnapshot)
-        );
+    next.visibility.pauseParticleAging =
+        caps.particleAging.available && (shouldFreezeLevel() || mBulkSeekMode || mInSnapshot);
+    if (commit(std::move(next))) mEnvironment.commitApply(cmd);
 }
 
 void WorldDriver::setTimeOfDayOverride(std::optional<double> ticks) {
@@ -90,16 +86,13 @@ void WorldDriver::setSolidSky(bool enabled, uint32_t color) {
 void WorldDriver::resetEnvironment() {
     auto const guard = activeGuard();
     if (guard != game::WorldGuard{}) {
-        auto const caps = game::client::capabilitySnapshot(mContext);
-        if (caps.hideParticles.available) report(game::view::setParticlesHidden(mContext, guard, false));
-        if (caps.particleAging.available) report(game::view::setParticleAgingPaused(mContext, guard, false));
         if (!mLiveSession) report(game::view::clearParticles(mContext, guard));
-        report(game::view::restoreWorldEnvironment(mContext, guard));
+        report(present(guard, {}));
     }
     mEnvironment.reset();
     mSolidSky      = false;
     mSolidSkyColor = 0;
-    mHideParticles = false;
+    mPresentation  = {};
 }
 
 } // namespace playback::core::replay

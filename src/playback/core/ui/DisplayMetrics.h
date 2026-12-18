@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/ports/PlatformHost.h"
+#include "playback/core/ui/HostTypes.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -115,62 +115,61 @@ enum class UiScaleTier : uint8_t { Auto = 0, Small, Medium, Large, Huge };
     return UiScaleTier::Auto;
 }
 
-[[nodiscard]] constexpr std::string_view inputModeName(ports::InputMode mode) noexcept {
+[[nodiscard]] constexpr std::string_view inputModeName(InputMode mode) noexcept {
     switch (mode) {
-    case ports::InputMode::Touch:
+    case InputMode::Touch:
         return "touch";
-    case ports::InputMode::Gamepad:
+    case InputMode::Gamepad:
         return "gamepad";
-    case ports::InputMode::MouseKeyboard:
+    case InputMode::MouseKeyboard:
     default:
         return "mouse_keyboard";
     }
 }
 
-[[nodiscard]] constexpr std::optional<ports::InputMode> inputModeFromName(std::string_view name) noexcept {
+[[nodiscard]] constexpr std::optional<InputMode> inputModeFromName(std::string_view name) noexcept {
     if (name == "mouse_keyboard") {
-        return ports::InputMode::MouseKeyboard;
+        return InputMode::MouseKeyboard;
     }
     if (name == "touch") {
-        return ports::InputMode::Touch;
+        return InputMode::Touch;
     }
     if (name == "gamepad") {
-        return ports::InputMode::Gamepad;
+        return InputMode::Gamepad;
     }
     return std::nullopt;
 }
 
 struct DisplayMetrics {
-    float                    framebufferWidth{1920.0f};
-    float                    framebufferHeight{1080.0f};
-    float                    dpiScale{1.0f};
-    float                    userScale{1.0f};
-    float                    fontScale{1.0f};
-    SafeAreaInsets           safeArea{};
-    ports::InputMode         activeInput{ports::InputMode::MouseKeyboard};
-    ports::InputCapabilities inputCapabilities{};
-    bool                     hasInputCapabilities{false};
-    LayoutPreference         preference{LayoutPreference::Auto};
+    float             framebufferWidth{1920.0f};
+    float             framebufferHeight{1080.0f};
+    float             dpiScale{1.0f};
+    float             userScale{1.0f};
+    float             fontScale{1.0f};
+    SafeAreaInsets    safeArea{};
+    InputMode         activeInput{InputMode::MouseKeyboard};
+    InputCapabilities inputCapabilities{};
+    bool              hasInputCapabilities{false};
+    LayoutPreference  preference{LayoutPreference::Auto};
 
-    constexpr void setInputCapabilities(ports::InputCapabilities caps) noexcept {
+    constexpr void setInputCapabilities(InputCapabilities caps) noexcept {
         inputCapabilities    = caps;
         hasInputCapabilities = true;
-        activeInput          = (caps.primaryPointer == ports::PrimaryPointer::Mouse) ? ports::InputMode::MouseKeyboard
-                                                                                     : ports::InputMode::Touch;
+        activeInput = (caps.primaryPointer == PrimaryPointer::Mouse) ? InputMode::MouseKeyboard : InputMode::Touch;
     }
 
-    [[nodiscard]] constexpr ports::InputCapabilities effectiveInputCapabilities() const noexcept {
+    [[nodiscard]] constexpr InputCapabilities effectiveInputCapabilities() const noexcept {
         if (hasInputCapabilities) {
             return inputCapabilities;
         }
         switch (activeInput) {
-        case ports::InputMode::Touch:
-            return {ports::PrimaryPointer::Touch, false, false};
-        case ports::InputMode::Gamepad:
-            return {ports::PrimaryPointer::Touch, false, true};
-        case ports::InputMode::MouseKeyboard:
+        case InputMode::Touch:
+            return {PrimaryPointer::Touch, false, false};
+        case InputMode::Gamepad:
+            return {PrimaryPointer::Touch, false, true};
+        case InputMode::MouseKeyboard:
         default:
-            return {ports::PrimaryPointer::Mouse, true, false};
+            return {PrimaryPointer::Mouse, true, false};
         }
     }
 

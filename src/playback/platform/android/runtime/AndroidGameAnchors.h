@@ -560,6 +560,7 @@ struct AndroidGameAnchors {
     uintptr_t clientLevelOnSubChunkLoadedVa            = 0;
     uintptr_t levelOnSubChunkLoadedVa                  = 0;
     int32_t   levelChunkLoadStateOff                   = -1;
+    uint8_t   levelChunkStateLoadedVal                 = 0;
     int32_t   levelChunkSubChunksOff                   = -1;
     int32_t   levelChunkBlockEntitiesOff               = -1;
     uintptr_t levelChunkRecomputeHeightMapVa           = 0;
@@ -579,6 +580,9 @@ struct AndroidGameAnchors {
     uintptr_t digestServerBlockPropertiesVa    = 0;
     uintptr_t itemRegistryPacketWriteVa        = 0;
     uintptr_t itemRegistryPacketBuildVa        = 0;
+    uintptr_t itemDataFromRegistryVa           = 0;
+    int32_t   itemRegistryPacketItemsOff       = -1;
+    int32_t   levelGetItemRegistrySlot         = -1;
     int32_t   cnhHandleItemRegistryPacketSlot  = -1;
     uintptr_t cnhHandleItemRegistryPacketVa    = 0;
     uintptr_t itemRegistryApplyVa              = 0;
@@ -589,6 +593,9 @@ struct AndroidGameAnchors {
     uintptr_t dimensionDefGroupLookupVa        = 0;
     uintptr_t dimensionDefGroupInsertVa        = 0;
     uintptr_t dimensionManagerRegisterVa       = 0;
+    uintptr_t dimensionManagerRegisterFactoryVa = 0;
+    int32_t   dimensionManagerDefGroupOff       = -1;
+    int32_t   cnhDimensionDefGroupOff           = -1;
 
     // Live SubChunk and LevelChunk serialization (optional)
     uintptr_t subChunkSerializeVa                        = 0;

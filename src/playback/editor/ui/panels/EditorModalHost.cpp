@@ -10,7 +10,7 @@
 #include "playback/editor/ui/panels/ExportPage.h"
 #include "playback/exporting/ExportEstimate.h"
 #include "playback/exporting/ExportSummary.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/ui/HostUi.h"
 #include "playback/utils/ShellUtils.h"
 
 #include "imgui.h"
@@ -465,7 +465,7 @@ void EditorModalHost::drawExportReceiptBody(
 
     double const now        = ImGui::GetTime();
     bool const   showCopied = now < mCopiedFeedbackUntil;
-    bool const   canReveal  = ports::platformHost().traits().supportsRevealPath && !status.outputPath.empty();
+    bool const   canReveal  = playback::ui::traits().supportsRevealPath && !status.outputPath.empty();
     float const  gap        = 8.0f * scale;
 
     std::string const copyLabel = showCopied ? trOrFallback("playback.refactorEditor.export.copiedPath", "已复制路径")

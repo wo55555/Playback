@@ -3,8 +3,8 @@
 #include "playback/core/replay/SeekFreezeController.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/exporting/ExportActivity.h"
-#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/state/EditorContext.h"
+#include "playback/utils/Log.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -16,6 +16,7 @@
 #include "mc/client/game/IClientInstance.h"
 #include "mc/client/game/MinecraftGame.h"
 #include "mc/util/Timer.h"
+#include "playback/platform/windows/mc/Context.h"
 
 #include <atomic>
 #include <chrono>
@@ -36,16 +37,19 @@ LL_TYPE_INSTANCE_HOOK(
     Bedrock::NotNullNonOwnerPtr<IClientInstance> const& client,
     Timer const&                                        timer
 ) {
-    auto*      session = replay::tryActiveReplaySession();
-    auto*      bridge  = replay::tryActiveReplayHookBridge();
+    auto& c = game::activeContext();
+    auto const mode = platform::windows::mc::simulationMode();
+    bool const seeking = mode.joined && c.onOwner() && c.editorContext && c.editorContext->snapshot().seekPending;
+    auto const session = game::client::sessionState(c);
     auto const step    = gController.evaluateGraphicsUpdate(
         core::replay::SeekFreezeInputs{
-               .replayActive      = session && session->isActive(),
-               .joinedReplayWorld = session && session->hasJoinedReplayWorld(),
-               .exportActive      = exporting::isExportActivityActive() || exporting::isOfflineRenderActivityActive(),
-               .seekPending       = session && session->isSeekPending(),
-               .dimensionTransitionPending = session && session->isDimensionTransitionPending(),
-               .waitingForScreenClose      = bridge && bridge->isWaitingForScreenClose(),
+            .replayActive               = mode.isolated,
+            .joinedReplayWorld          = mode.joined,
+            .exportActive               = mode.exportTimeline || exporting::isExportActivityActive()
+                                        || exporting::isOfflineRenderActivityActive(),
+            .seekPending                = seeking,
+            .dimensionTransitionPending = (mode.joined && !mode.suppressServerSubTick) || session.waitingForDimensionAck,
+            .waitingForScreenClose      = session.screenOpen || session.loadingScreenVisible,
         },
         std::chrono::steady_clock::now()
     );
@@ -53,10 +57,9 @@ LL_TYPE_INSTANCE_HOOK(
     if (step.beganFreeze) {
         // Without the editor the swap chain shows whatever bgfx presents, so the freeze is only held in the
         // viewport.
-        ports::logInfo(
-            "Seek freeze began (replayTick={}, target={}, editorUi={})",
-            session ? session->getAppliedReplayTick() : 0,
-            session ? session->getCurrentTick() : 0,
+        playback::log::info(
+            playback::game::activeContext(),
+            "Seek freeze began (editorUi={})",
             input::isUiVisible()
         );
     }
@@ -64,20 +67,19 @@ LL_TYPE_INSTANCE_HOOK(
     if (step.endedFreeze) {
         auto const& summary = *step.endedFreeze;
         if (summary.reason == core::replay::SeekFreezeEndReason::Timeout) {
-            ports::logWarn(
-                "Seek freeze ended (reason=timeout, skippedFrames={}, durationMs={}, replayTick={}, target={})",
+            playback::log::warn(
+                playback::game::activeContext(),
+                "Seek freeze ended (reason=timeout, skippedFrames={}, durationMs={})",
                 summary.skippedFrames,
-                summary.durationMs,
-                session ? session->getAppliedReplayTick() : 0,
-                session ? session->getCurrentTick() : 0
+                summary.durationMs
             );
         } else {
-            ports::logInfo(
-                "Seek freeze ended (reason={}, skippedFrames={}, durationMs={}, replayTick={})",
+            playback::log::info(
+                playback::game::activeContext(),
+                "Seek freeze ended (reason={}, skippedFrames={}, durationMs={})",
                 core::replay::seekFreezeEndReasonName(summary.reason),
                 summary.skippedFrames,
-                summary.durationMs,
-                session ? session->getAppliedReplayTick() : 0
+                summary.durationMs
             );
         }
     }
@@ -93,7 +95,7 @@ LL_TYPE_INSTANCE_HOOK(
 bool hookSeekFreeze(bool enable) {
     if (enable) {
         if (!gInstalled) gInstalled = SeekFreezeUpdateGraphicsHook::hook() == 0;
-        ports::logInfo("Seek freeze hooks: updateGraphics={}", gInstalled.load());
+        playback::log::info(playback::game::activeContext(), "Seek freeze hooks: updateGraphics={}", gInstalled.load());
         return gInstalled;
     }
     if (gInstalled && SeekFreezeUpdateGraphicsHook::unhook()) gInstalled = false;

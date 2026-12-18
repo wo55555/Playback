@@ -1,6 +1,6 @@
 #include "playback/core/recording/RecordingNaming.h"
 
-#include "playback/core/util/PathUtf8.h"
+#include "playback/utils/PathUtf8.h"
 #include "playback/utils/TimeUtils.h"
 
 #include <uuid.h>

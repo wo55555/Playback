@@ -1,6 +1,6 @@
 ﻿#include "playback/platform/windows/render/D3D11FrameTapBackend.h"
 
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 #include "playback/visuals/FramePixelBufferPool.h"
 
 #include <d3d11.h>
@@ -93,7 +93,8 @@ void D3D11FrameTapBackend::poll(ID3D11DeviceContext* context) {
         if (FAILED(ready)) {
             HRESULT const deviceReason = slot->device ? slot->device->GetDeviceRemovedReason() : E_POINTER;
             auto const    error        = FAILED(deviceReason) ? FrameTapError::DeviceLost : FrameTapError::MapFailed;
-            ports::logError(
+            playback::log::error(
+                game::activeContext(),
                 "D3D11 frame completion query failed (capture={}, frame={}, query=0x{:08X}, device=0x{:08X})",
                 slot->capture->captureId,
                 slot->capture->ticket.frameIndex,
@@ -115,7 +116,8 @@ void D3D11FrameTapBackend::poll(ID3D11DeviceContext* context) {
         if (FAILED(mappedResult)) {
             HRESULT const deviceReason = slot->device ? slot->device->GetDeviceRemovedReason() : E_POINTER;
             auto const    error        = FAILED(deviceReason) ? FrameTapError::DeviceLost : FrameTapError::MapFailed;
-            ports::logError(
+            playback::log::error(
+                game::activeContext(),
                 "D3D11 readback Map failed (capture={}, frame={}, map=0x{:08X}, device=0x{:08X}, size={}x{})",
                 slot->capture->captureId,
                 slot->capture->ticket.frameIndex,

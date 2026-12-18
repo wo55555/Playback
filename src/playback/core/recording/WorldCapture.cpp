@@ -1,0 +1,1138 @@
+#include "playback/core/recording/WorldCapture.h"
+
+#include "playback/configuration/ConfigStore.h"
+#include "playback/core/camera/CameraBasisMath.h"
+#include "playback/core/format/ByteBuffer.h"
+#include "playback/core/format/PersistentChunkCodec.h"
+#include "playback/io/ReplayPackArchive.h"
+#include "playback/core/protocol/PacketCodec.h"
+#include "playback/core/protocol/PacketIds.h"
+#include "playback/core/protocol/ReplayIdentityConstants.h"
+#include "playback/game/Render.h"
+#include "playback/game/System.h"
+#include "playback/game/View.h"
+#include "playback/io/ArchiveEntryWriter.h"
+#include "playback/media/ImageCodec.h"
+#include "playback/core/protocol/CustomPacketFilter.h"
+#include "playback/core/protocol/PacketLifecycle.h"
+#include "playback/utils/Log.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <iterator>
+#include <limits>
+#include <span>
+#include <system_error>
+#include <utility>
+#include <variant>
+
+namespace playback::core::recording {
+
+namespace {
+
+template <typename T>
+void appendMoved(std::vector<T>& dst, std::vector<T>& src) {
+    if (src.empty()) return;
+    dst.insert(dst.end(), std::make_move_iterator(src.begin()), std::make_move_iterator(src.end()));
+    src.clear();
+}
+
+
+// Wire ID of the version-zero registration handshake. It never enters the replay timeline.
+constexpr uint64_t kRegistrationPacketId = 0xbf7bd08f9f419cdaull;
+struct LocalIdentity {
+    std::optional<int64_t>                 uniqueId;
+    std::optional<uint64_t>                runtimeId;
+    std::optional<std::array<uint8_t, 16>> uuid;
+};
+LocalIdentity localIdentity(game::SessionState const& state) {
+    LocalIdentity result;
+    if (!state.guard.sessionId || !state.localIdentityTrusted) return result;
+    if (state.localActorId) result.uniqueId = state.localActorId;
+    if (state.localRuntimeId) result.runtimeId = state.localRuntimeId;
+    if (state.localPlayerUuid) result.uuid = state.localPlayerUuid;
+    return result;
+}
+
+bool conflicts(protocol::LocalPlayerRemapSpec const& spec, LocalIdentity const& live) {
+    return (spec.sourceUniqueId && live.uniqueId && spec.sourceUniqueId != live.uniqueId)
+        || (spec.sourceRuntimeId && live.runtimeId && spec.sourceRuntimeId != live.runtimeId)
+        || (spec.sourceUuid && live.uuid && spec.sourceUuid != live.uuid);
+}
+
+[[nodiscard]] bool isPassiveCachePacket(uint16_t packetId, packet::PacketLifecycleSemantics const& semantics) noexcept {
+    return packetId == core::protocol::PacketIds::FullChunkData || packetId == core::protocol::PacketIds::SubChunkPacket
+        || packetId == core::protocol::PacketIds::SetTime || packetId == core::protocol::PacketIds::PlayerList
+        || packetId == core::protocol::PacketIds::PlayerSkin || semantics.isConfiguration();
+}
+
+namespace ids = protocol::PacketIds;
+
+bool embedServerPacksEnabled(game::Context& ctx) {
+    auto                  pref = game::system::readPreference(ctx, game::PreferenceFile::Config);
+    auto const*           text = std::get_if<0>(&pref);
+    configuration::Config config{};
+    if (!text || (*text && !configuration::parseConfigJson(**text, config))) return false;
+    return config.record.embedServerPacks;
+}
+
+// Manual ResourcePacksInfo uses a serialization mode, four flags and a template PackIdVersion.
+std::set<std::string> announcedInfo(std::string_view payload) {
+    format::ByteBuffer buf(payload);
+    auto               mode = buf.getByte();
+    if (!mode || mode.value() >= 5 || (mode.value() && !buf.getBool())) return {};
+    constexpr size_t headerBytes = 4 + 16 + 3 * sizeof(uint32_t) + 1;
+    if (buf.mReadPointer + headerBytes > payload.size()) return {};
+    buf.mReadPointer += headerBytes;
+    auto count        = buf.getUnsignedVarInt();
+    if (!count || count.value() > 4096) return {};
+    std::set<std::string> keys;
+    for (uint32_t i = 0; i < count.value(); ++i) {
+        game::UuidBytes uuid{};
+        // Bedrock encodes the two UUID halves as little-endian integers.
+        for (auto offset : {0, 8}) {
+            auto half = buf.getUnsignedInt64();
+            if (!half) return {};
+            for (int j = 0; j < 8; ++j) uuid[offset + 7 - j] = static_cast<uint8_t>(half.value() >> (8 * j));
+        }
+        auto version = buf.getString(256);
+        if (!version || version.value().empty() || !buf.getUnsignedInt64() || !buf.getString(32768)
+            || !buf.getString(32768) || !buf.getString(32768) || !buf.getBool() || !buf.getBool() || !buf.getBool()
+            || !buf.getString(32768))
+            return {};
+        keys.insert(core::io::packs::packKey(protocol::formatUuidString(uuid), version.value()));
+    }
+    return keys;
+}
+
+std::optional<std::set<std::string>> readStack(std::string_view payload) {
+    format::ByteBuffer buf(payload);
+    constexpr size_t   uuidLength = 36;
+    auto               count      = buf.getUnsignedVarInt();
+    if (!count || count.value() > 4096) return {};
+    std::set<std::string> keys;
+    for (uint32_t i = 0; i < count.value(); ++i) {
+        auto uuid    = buf.getString(uuidLength);
+        auto version = buf.getString(256);
+        if (!uuid || uuid.value().size() != uuidLength || !version || version.value().empty() || !buf.getString(32768))
+            return {};
+        keys.insert(core::io::packs::packKey(uuid.value(), version.value()));
+    }
+    return keys;
+}
+
+std::set<std::string> announcedStack(std::string_view payload) {
+    // Wire stacks may prefix the manual count with a required flag.
+    if (!payload.empty() && static_cast<uint8_t>(payload.front()) <= 1) {
+        if (auto keys = readStack(payload.substr(1))) return std::move(*keys);
+    }
+    return readStack(payload).value_or(std::set<std::string>{});
+}
+using Spec    = protocol::LocalPlayerRemapSpec;
+using Packets = SnapshotCaptureCallbacks::Packets;
+
+struct CaptureError {
+    std::optional<game::Error> first;
+    void                       fail(std::string message, game::ErrorCode code = game::ErrorCode::Failed) {
+        if (!first) first = game::makeError(code, {}, "WorldCapture", std::move(message));
+    }
+    bool transient() const {
+        return first && (first->code == game::ErrorCode::Busy || first->code == game::ErrorCode::StaleSession);
+    }
+    std::string message() const { return first ? first->primitive + ": " + first->reason : std::string{}; }
+    bool        matches(game::WorldGuard guard, int32_t dimension) {
+        if (dimension != guard.dimensionId)
+            fail("Dimension does not match capture guard", game::ErrorCode::StaleSession);
+        return !first;
+    }
+    template <class T>
+    T read(game::Result<T> result) {
+        if (auto* e = game::errorOf(result)) {
+            if (!first) first = *e;
+            return {};
+        }
+        return std::get<0>(std::move(result));
+    }
+};
+
+TerrainReconstructCallbacks
+columnCallbacks(game::Context& ctx, game::WorldGuard guard, bool persistent, CaptureError& error) {
+    TerrainReconstructCallbacks cb;
+    cb.readColumnState = [&ctx, guard, &error](int32_t d, int32_t x, int32_t z) {
+        if (!error.matches(guard, d)) return ColumnState{};
+        return error.read(game::world::readColumnState(ctx, guard, {x, z}));
+    };
+    cb.serializeColumn =
+        [&ctx, guard, persistent, &error](int32_t d, int32_t x, int32_t z) -> std::optional<SerializedColumn> {
+        if (!error.matches(guard, d)) return {};
+        auto column = error.read(game::world::serializeColumn(ctx, guard, {x, z}, persistent));
+        if (error.first) return {};
+        if (persistent && column.persistentChunk.empty()) {
+            error.fail("Missing persistent column");
+            return {};
+        }
+        return column;
+    };
+    return cb;
+}
+
+bool remap(format::SerializedPacket& packet, Spec const& spec, CaptureError& error) {
+    auto result = protocol::remapLocalPlayerPacket(packet.packetId, packet.payload, spec);
+    if (result.failed() || result.sourceUnresolved()) {
+        error.fail("Actor packet remap failed");
+        return false;
+    }
+    if (result.remapped()) packet.payload = std::move(result.payload);
+    return true;
+}
+
+using ActorKeys = std::set<std::pair<int64_t, uint64_t>>;
+std::vector<LiveActorSnapshot>
+readActors(game::Context& ctx, game::WorldGuard guard, Spec const& spec, ActorKeys const* known, CaptureError& error) {
+    auto                           keys = error.read(game::world::enumerateActors(ctx, guard));
+    ActorKeys                      seen;
+    std::vector<LiveActorSnapshot> actors;
+    for (auto key : keys) {
+        if (key.uniqueId == spec.sourceUniqueId || key.runtimeId == spec.sourceRuntimeId
+            || !seen.emplace(key.uniqueId, key.runtimeId).second)
+            continue;
+        auto detail = known && known->contains({key.uniqueId, key.runtimeId}) ? game::ActorDetail::Pose
+                                                                              : game::ActorDetail::WithSpawn;
+        auto actor  = error.read(game::world::readActorState(ctx, guard, key, detail));
+        if (error.first) break;
+        if (!actor || actor->uniqueId != key.uniqueId || actor->runtimeId != key.runtimeId
+            || actor->dimensionId != guard.dimensionId)
+            continue;
+        if (actor->spawnPacket && !remap(*actor->spawnPacket, spec, error)) break;
+        actors.push_back(std::move(*actor));
+    }
+    return actors;
+}
+
+CameraPose cameraPose(LivePoseSample const& p) {
+    return {
+        {p.x, p.y, p.z},
+        p.yaw,
+        p.pitch,
+        0,
+        p.fovValid() ? p.fov : 70.f,
+        p.isComplete()
+    };
+}
+} // namespace
+
+WorldCapture::WorldCapture(game::Context& context) : mContext(context) {}
+
+RecordingCapabilities WorldCapture::capabilities() const noexcept {
+    return capabilitiesFrom(game::client::capabilities(mContext));
+}
+
+RecordingCapabilities WorldCapture::capabilitiesFrom(game::CapabilitySnapshot const& caps) noexcept {
+    return {
+        .packetCapture                  = caps.packetCapture.available,
+        .packetCodec                    = caps.packetCodec.available,
+        .clientTick                     = caps.clientTick.available,
+        .passivePacketCache             = true,
+        .requireInWorldToStart          = true,
+        .supportsPersistentCrossVersion = caps.worldSnapshot.available && caps.persistentChunks.available,
+        .supportsResourcePackEmbed      = caps.packEmbedding.available,
+        .supportsAsyncExport            = caps.worldSnapshot.available && caps.asyncExport.available
+    };
+}
+RecordingViewRotation WorldCapture::readLocalViewRotation() const {
+    auto pose = readLivePose();
+    return {pose.pitch, pose.yaw, pose.rotationValid()};
+}
+RecordingDimensionInfo WorldCapture::currentDimension() const {
+    auto guard = game::client::sessionState(mContext).guard;
+    if (!guard.sessionId || guard.dimensionId < 0) return {};
+    auto  result = game::world::readDimensionProfile(mContext, guard);
+    auto* p      = std::get_if<0>(&result);
+    if (!p || p->dimensionId != guard.dimensionId
+        || !protocol::DimensionHeightBounds::validRange(p->bounds.minY, p->bounds.maxY))
+        return {};
+    return {guard.dimensionId, p->bounds.minY, p->bounds.maxY, p->name, true, p->bounds.degraded};
+}
+int64_t WorldCapture::currentLocalPlayerRuntimeId() const {
+    std::lock_guard lock(mMutex);
+    auto const      state     = game::client::sessionState(mContext);
+    auto const      sessionId = state.guard.sessionId;
+    auto const      live      = localIdentity(state);
+    bool const      verified  = live.uniqueId || live.runtimeId || live.uuid;
+    if (verified && live.runtimeId) return static_cast<int64_t>(*live.runtimeId);
+    if (mLocalSourceWorldSessionId && sessionId != mLocalSourceWorldSessionId) return 0;
+    auto spec = mPassiveCache.buildLocalPlayerRemapSpec(activeTargetUuidLocked());
+    if (!mHandshakeRejected) {
+        if (verified && conflicts(spec, live)) return 0;
+        if (spec.sourceRuntimeId) return static_cast<int64_t>(*spec.sourceRuntimeId);
+    }
+    spec.sourceUniqueId  = mLocalSourceUniqueId;
+    spec.sourceUuid      = mLocalSourceUuid;
+    spec.sourceRuntimeId = mLocalSourceRuntimeId;
+    return verified && conflicts(spec, live) ? 0 : static_cast<int64_t>(spec.sourceRuntimeId.value_or(0));
+}
+
+LivePoseSample WorldCapture::readLivePose() const {
+    auto result = game::view::readPlayerPose(mContext, game::client::sessionState(mContext).guard);
+    if (auto* pose = std::get_if<0>(&result)) return *pose;
+    return {};
+}
+void WorldCapture::refreshPassiveCacheNonEmptyLocked() {
+    mPassiveCacheNonEmpty.store(!mPassiveCache.empty(), std::memory_order_release);
+}
+
+void WorldCapture::onWorldSessionChanged(game::WorldGuard guard) {
+    std::lock_guard lock(mMutex);
+    syncWorldSessionLocked(guard);
+}
+
+void WorldCapture::resetCaptureCachesLocked() {
+    mTerrain.clear();
+    mEntities.clear();
+    mKnownActors.clear();
+    mCamera.resetCache();
+    mReconstructedTerrain.clear();
+    mStagedDimensionId.reset();
+    mStagedColumns.clear();
+}
+
+void WorldCapture::syncWorldSessionLocked(game::WorldGuard guard) {
+    auto const sessionId = guard.sessionId;
+    mSnapshots.onSessionChanged(sessionId);
+    // A confirmed dimension switch may also advance the native session epoch.
+    // The staged queues still belong to the same connection.
+    if (sessionId && sessionId != mLocalSourceWorldSessionId && mStagedDimensionId
+        && *mStagedDimensionId == guard.dimensionId) {
+        mLocalSourceWorldSessionId = sessionId;
+        mCamera.resetCache();
+        mKnownActors.clear();
+        return;
+    }
+    if (!sessionId || mLocalSourceWorldSessionId != sessionId) mPassiveCache.onWorldSessionChanged(sessionId);
+    if (mLocalSourceWorldSessionId && mLocalSourceWorldSessionId != sessionId) {
+        resetCaptureCachesLocked();
+        mAnnouncedPacks.clear();
+        mConfig.reset();
+        mObservedColumns.clear();
+        mFailure.clear();
+        resetLocalSourceLocked();
+        mDeferredSensitivePackets.dropAllUnresolved();
+        mStagedSensitivePackets.dropAllUnresolved();
+        mCurrentDimensionId = 0;
+        refreshPassiveCacheNonEmptyLocked();
+    }
+    mLocalSourceWorldSessionId = sessionId;
+}
+
+void WorldCapture::onPassiveObservedPacket(
+    uint16_t                packetId,
+    std::string             payload,
+    std::optional<uint32_t> serializationMode
+) {
+    std::lock_guard lock(mMutex);
+    auto const      state = game::client::sessionState(mContext);
+    syncWorldSessionLocked(state.guard);
+    observeConfiguration(packetId, payload);
+    observeColumns(packetId, payload);
+    if (packetId == core::protocol::PacketIds::ChangeDimension) {
+        if (auto const dimId = extractPacketDimension(packetId, payload); dimId.has_value()) {
+            mCurrentDimensionId = *dimId;
+            mPassiveCache.setCurrentDimension(*dimId);
+        }
+        return;
+    }
+
+    auto const semantics = packet::describePacketLifecycle(packetId);
+    bool const isChunk =
+        packetId == core::protocol::PacketIds::FullChunkData || packetId == core::protocol::PacketIds::SubChunkPacket;
+    if (isChunk) return;
+    if (!isPassiveCachePacket(packetId, semantics)) {
+        return;
+    }
+
+    if (semantics.startsConfigurationEpoch || packetId == core::protocol::PacketIds::StartGame)
+        resetLocalSourceLocked();
+    mPassiveCache.observePacket(packetId, std::move(payload), serializationMode);
+    refreshPassiveCacheNonEmptyLocked();
+}
+
+TerrainFilterStats WorldCapture::terrainStats() const noexcept {
+    std::lock_guard lock(mMutex);
+    return mTerrainStats;
+}
+
+SensitivePacketStats WorldCapture::sensitivePacketStats() const noexcept {
+    std::lock_guard lock(mMutex);
+    auto            stats         = mDeferredSensitivePackets.stats();
+    auto const      staged        = mStagedSensitivePackets.stats();
+    stats.deferredCount          += staged.deferredCount;
+    stats.flushedRemappedCount   += staged.flushedRemappedCount;
+    stats.flushedRemoteCount     += staged.flushedRemoteCount;
+    stats.droppedOverflowCount   += staged.droppedOverflowCount;
+    stats.droppedUnresolvedCount += staged.droppedUnresolvedCount;
+    stats.droppedFailedCount     += staged.droppedFailedCount;
+    stats.droppedUnresolvedCount += mSnapshotDroppedUnresolved;
+    stats.droppedFailedCount     += mSnapshotDroppedFailed;
+    return stats;
+}
+
+bool WorldCapture::filterObservedPacket(
+    uint16_t                packetId,
+    std::string&            payload,
+    std::optional<uint32_t> serializationMode
+) {
+    std::unique_lock lock(mMutex);
+    auto const       state = game::client::sessionState(mContext);
+    syncWorldSessionLocked(state.guard);
+    observeConfiguration(packetId, payload);
+    observeColumns(packetId, payload);
+    if (packetId == core::protocol::PacketIds::CustomRuntimePacket
+        && (packet::extractRuntimePacketId(payload) == kRegistrationPacketId
+            || packet::isIgnoredCustomPacket(payload))) {
+        return false;
+    }
+
+    auto const semantics = packet::describePacketLifecycle(packetId);
+    if (semantics.lifecycle == packet::PacketLifecycle::Ignore) {
+        if (!packet::isEntityMovementPacket(packetId)) {
+            return false;
+        }
+        auto const runtimeId = packet::readMovementPacketRuntimeId(packetId, payload);
+        if (!runtimeId) {
+            return false;
+        }
+        auto const spec = buildLocalPlayerRemapSpecLocked(state);
+        if (spec.sourceRuntimeId && *spec.sourceRuntimeId == *runtimeId) {
+            return false;
+        }
+        mEntities.observePacket(packetId, payload, mCurrentDimensionId, spec, mStagedDimensionId);
+        return true;
+    }
+
+    bool const isConfig = semantics.isConfiguration();
+    bool const isChunk =
+        packetId == core::protocol::PacketIds::FullChunkData || packetId == core::protocol::PacketIds::SubChunkPacket;
+    bool const isSnapshotGame = packetId == core::protocol::PacketIds::SetTime
+                             || packetId == core::protocol::PacketIds::PlayerList
+                             || packetId == core::protocol::PacketIds::PlayerSkin;
+
+    if (isChunk) {
+        auto terrain = mTerrain.handleTerrainCapturePacket(packetId, payload);
+        if (terrain.disposition == TerrainCaptureDisposition::Failed) {
+            mFailure = mTerrain.lastFailure();
+            return false;
+        }
+        if (terrain.disposition == TerrainCaptureDisposition::DeferredForReconstruction) {
+            ++mTerrainStats.deferredTerrainReconstructions;
+            return false;
+        }
+        auto filter = filterTerrainPacket(packetId, payload);
+        if (filter.status == TerrainFilterStatus::DegradedBlobDependent) {
+            ++mTerrainStats.degradedBlobTerrainPackets;
+            return false;
+        }
+        if (filter.status == TerrainFilterStatus::DegradedInvalid) {
+            if (filter.decoded) {
+                ++mTerrainStats.degradedInvalidTerrainPackets;
+                return false;
+            }
+            ++mTerrainStats.degradedUnparsedTerrainPackets;
+        } else if (filter.status == TerrainFilterStatus::Filtered) {
+            payload = std::move(filter.filteredPayload);
+            ++mTerrainStats.filteredSubChunkPackets;
+            mTerrainStats.droppedSubChunkEntries += filter.droppedSubChunks;
+        }
+    }
+    if (semantics.startsConfigurationEpoch || packetId == core::protocol::PacketIds::StartGame)
+        resetLocalSourceLocked();
+    if (isConfig || isSnapshotGame) {
+        mPassiveCache.observePacket(packetId, payload, serializationMode);
+        refreshPassiveCacheNonEmptyLocked();
+    }
+
+    if (isConfig) {
+        if (semantics.startsConfigurationEpoch || packetId == core::protocol::PacketIds::StartGame) {
+            (void)buildLocalPlayerRemapSpecLocked(state);
+        }
+        return false;
+    }
+
+    auto const             spec      = buildLocalPlayerRemapSpecLocked(state);
+    std::optional<int32_t> stagedDim = mStagedDimensionId;
+    if (stagedDim) {
+        if (auto const packetDim = extractPacketDimension(packetId, payload); packetDim && *packetDim != *stagedDim) {
+            stagedDim.reset();
+        }
+    }
+    auto& queue = stagedDim ? mStagedSensitivePackets : mDeferredSensitivePackets;
+    switch (queue.processIncoming(packetId, payload, serializationMode, spec, stagedDim)) {
+    case SensitivePacketDecision::PassThrough:
+    case SensitivePacketDecision::Remapped: {
+        mEntities.observePacket(packetId, payload, mCurrentDimensionId, spec, stagedDim);
+        auto guard = state.guard;
+        auto caps  = game::client::capabilities(mContext);
+        if ((caps.persistentBlocks.available || caps.persistentItems.available)
+            && guard.dimensionId == stagedDim.value_or(mCurrentDimensionId)) {
+            auto updates = game::world::readPersistentUpdates(mContext, guard, packetId, payload);
+            if (auto* err = game::errorOf(updates)) mFailure = err->primitive + ": " + err->reason;
+            else {
+                auto& u = std::get<0>(updates);
+                mEntities.observePersistentUpdates(
+                    mCurrentDimensionId,
+                    std::move(u.blocks),
+                    std::move(u.items),
+                    spec,
+                    stagedDim
+                );
+            }
+        }
+        return true;
+    }
+    case SensitivePacketDecision::Deferred:
+        return false;
+    case SensitivePacketDecision::Drop:
+        game::system::log(
+            mContext,
+            game::LogLevel::Warn,
+            "Dropping packet during recording because local player remap failed or deferred queue overflowed"
+        );
+        return false;
+    }
+    return false;
+}
+
+void WorldCapture::clearPassiveCache() {
+    std::lock_guard lock(mMutex);
+    mPassiveCache.clear();
+    mConfig.reset();
+    mObservedColumns.clear();
+    mSnapshots.invalidateCache();
+    resetCaptureCachesLocked();
+    mAnnouncedPacks.clear();
+    mFailure.clear();
+    resetLocalSourceLocked();
+    mLocalSourceWorldSessionId = 0;
+    mCurrentDimensionId        = 0;
+    mPassiveCacheNonEmpty.store(false, std::memory_order_release);
+}
+
+bool WorldCapture::hasPassiveCacheData() const noexcept {
+    return mPassiveCacheNonEmpty.load(std::memory_order_acquire);
+}
+
+
+struct WorldCapture::ThumbnailCapture {
+    std::mutex                mutex;
+    game::FrameCaptureReceipt receipt;
+};
+
+bool WorldCapture::hasThumbnailProvider() const noexcept {
+    return game::client::capabilities(mContext).frameCapture.available;
+}
+
+bool WorldCapture::requestThumbnailCapture(uint64_t sessionId) {
+    auto const caps = game::client::capabilities(mContext);
+    if (!sessionId || !caps.frameCapture.available) return false;
+    auto const state = game::client::sessionState(mContext);
+    if ((!state.inWorld && !state.inServer) || (caps.worldSnapshot.available && !state.worldReady)) return false;
+    auto capture = std::make_shared<ThumbnailCapture>();
+    {
+        std::lock_guard lock(mMutex);
+        mThumbnailSessionId = sessionId;
+        mThumbnail          = capture;
+    }
+    // Each submission has its own lifetime, including repeated requests for the same session.
+    auto ticket = game::render::requestFrameCapture(
+        mContext,
+        state.guard,
+        {game::CapturePurpose::Thumbnail, 640, 360, sessionId},
+        [weak = std::weak_ptr{capture}, sessionId](game::FrameCaptureReceipt receipt) {
+            if (receipt.frameIndex != sessionId || receipt.error.code != game::ErrorCode::None) return;
+            if (auto target = weak.lock()) {
+                std::lock_guard lock(target->mutex);
+                target->receipt = std::move(receipt);
+            }
+        }
+    );
+    if (!game::isOk(ticket)) {
+        std::lock_guard lock(mMutex);
+        if (mThumbnail == capture) {
+            mThumbnail.reset();
+            mThumbnailSessionId = 0;
+        }
+        return false;
+    }
+    return true;
+}
+
+void WorldCapture::cancelThumbnailCapture(uint64_t sessionId) {
+    std::lock_guard lock(mMutex);
+    if (sessionId && sessionId != mThumbnailSessionId) return;
+    mThumbnailSessionId = 0;
+    mThumbnail.reset();
+}
+
+bool WorldCapture::saveCapturedThumbnailPng(uint64_t sessionId, std::filesystem::path const& outPath) {
+    std::shared_ptr<ThumbnailCapture> capture;
+    {
+        std::lock_guard lock(mMutex);
+        if (!sessionId || sessionId != mThumbnailSessionId) return false;
+        capture             = std::move(mThumbnail);
+        mThumbnailSessionId = 0;
+    }
+    if (!capture || outPath.empty()) return false;
+    game::FrameCaptureReceipt frame;
+    {
+        std::lock_guard lock(capture->mutex);
+        frame = std::move(capture->receipt);
+    }
+    if (!frame.width || !frame.height || frame.width > std::numeric_limits<uint32_t>::max() / 4u
+        || uint64_t{frame.width} * 4u * frame.height != frame.rgbaBytes.size())
+        return false;
+    std::error_code ec;
+    if (auto const parent = outPath.parent_path(); !parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+        if (ec) {
+            return false;
+        }
+    }
+
+    std::filesystem::path tmpPath  = outPath;
+    tmpPath                       += ".tmp";
+    if (!media::encodeRgbaPngToFile(
+            tmpPath,
+            frame.width,
+            frame.height,
+            reinterpret_cast<uint8_t const*>(frame.rgbaBytes.data()),
+            frame.width * 4u,
+            false
+        )) {
+        std::filesystem::remove(tmpPath, ec);
+        return false;
+    }
+    std::filesystem::rename(tmpPath, outPath, ec);
+    if (ec) {
+        std::filesystem::remove(tmpPath, ec);
+        return false;
+    }
+    return true;
+}
+
+void WorldCapture::resetLocalSourceLocked() {
+    mLocalSourceUniqueId.reset();
+    mLocalSourceRuntimeId.reset();
+    mLocalSourceUuid.reset();
+    mLocalSourceName.clear();
+    mHandshakeRejected = false;
+}
+
+protocol::LocalPlayerRemapSpec WorldCapture::buildLocalPlayerRemapSpecLocked(game::SessionState const& state) {
+    auto const live     = localIdentity(state);
+    bool const verified = live.uniqueId || live.runtimeId || live.uuid;
+    auto       spec     = mPassiveCache.buildLocalPlayerRemapSpec(activeTargetUuidLocked());
+    if (!mHandshakeRejected && verified && conflicts(spec, live)) {
+        // Keep unrelated configuration and terrain, but quarantine this handshake until the next epoch.
+        resetLocalSourceLocked();
+        mHandshakeRejected = true;
+    }
+    if (mHandshakeRejected) {
+        spec.sourceUniqueId.reset();
+        spec.sourceRuntimeId.reset();
+        spec.sourceUuid.reset();
+    }
+    auto const& player = mPassiveCache.localPlayerIdentity();
+    std::string name   = !mHandshakeRejected && player ? player->name : std::string{};
+    if (verified) {
+        if (live.uniqueId) spec.sourceUniqueId = live.uniqueId;
+        if (live.runtimeId) spec.sourceRuntimeId = live.runtimeId;
+        if (live.uuid) spec.sourceUuid = live.uuid;
+    }
+    bool const sameSource =
+        (!spec.sourceUniqueId || !mLocalSourceUniqueId || spec.sourceUniqueId == mLocalSourceUniqueId)
+        && (!spec.sourceRuntimeId || !mLocalSourceRuntimeId || spec.sourceRuntimeId == mLocalSourceRuntimeId)
+        && (!spec.sourceUuid || !mLocalSourceUuid || spec.sourceUuid == mLocalSourceUuid);
+    if (sameSource) {
+        if (!spec.sourceUniqueId) spec.sourceUniqueId = mLocalSourceUniqueId;
+        if (!spec.sourceRuntimeId) spec.sourceRuntimeId = mLocalSourceRuntimeId;
+        if (!spec.sourceUuid) spec.sourceUuid = mLocalSourceUuid;
+        if (name.empty()) name = mLocalSourceName;
+    }
+    mLocalSourceUniqueId  = spec.sourceUniqueId;
+    mLocalSourceRuntimeId = spec.sourceRuntimeId;
+    mLocalSourceUuid      = spec.sourceUuid;
+    mLocalSourceName      = std::move(name);
+    return spec;
+}
+
+void WorldCapture::onRecordingStarted(game::SessionState const& state, RecordingSessionIdentity const& session) {
+    auto const                           caps = game::client::capabilities(mContext);
+    std::vector<game::ResourcePackEntry> active;
+    bool                                 hasAnnouncements;
+    {
+        std::lock_guard lock(mMutex);
+        syncWorldSessionLocked(state.guard);
+        hasAnnouncements = !mAnnouncedPacks.empty();
+    }
+    if (hasAnnouncements && caps.packEmbedding.available && embedServerPacksEnabled(mContext)) {
+        auto packs = game::system::activeResourcePacks(mContext);
+        if (auto* entries = std::get_if<0>(&packs)) active = std::move(*entries);
+        else log::warn(mContext, game::errorOf(packs)->reason);
+    }
+    std::lock_guard lock(mMutex);
+    std::erase_if(active, [this](auto const& pack) {
+        return pack.path.empty() || !mAnnouncedPacks.contains(core::io::packs::packKey(pack.uuid, pack.version));
+    });
+    mPacks = std::move(active);
+    mPassiveCache.clearSyntheticConfigurationPackets();
+    resetCaptureCachesLocked();
+    mRecordingFinished     = false;
+    mActiveSessionIdentity = session;
+    if (activeTargetUuidLocked() == std::array<uint8_t, 16>{}) {
+        mActiveSessionIdentity.localPlayerTargetUuid = core::protocol::kSyntheticRecordedPlayerUuid;
+    }
+    mTerrainStats = {};
+    mDeferredSensitivePackets.clearAndResetStats();
+    mStagedSensitivePackets.clearAndResetStats();
+    mSnapshotDroppedUnresolved = 0;
+    mSnapshotDroppedFailed     = 0;
+    if (state.guard.dimensionId >= 0) {
+        mCurrentDimensionId = state.guard.dimensionId;
+    }
+    mPassiveCache.setCurrentDimension(mCurrentDimensionId);
+    mPersistent = caps.persistentChunks.available;
+    mSnapshots.invalidateCache();
+    mFailure.clear();
+}
+void WorldCapture::onRecordingStopped() { finishRecording(false); }
+
+void WorldCapture::onRecordingAborted() { finishRecording(true); }
+
+void WorldCapture::onRecordingFailed(std::string_view /*reason*/) {
+    // Recorder already logged the reason and will follow up with onRecordingAborted().
+    uint64_t sessionId;
+    {
+        std::lock_guard lock(mMutex);
+        if (mRecordingFinished) return;
+        sessionId = mActiveSessionIdentity.sessionId ? mActiveSessionIdentity.sessionId : mThumbnailSessionId;
+    }
+    if (sessionId) cancelThumbnailCapture(sessionId);
+    discardRotationSnapshot();
+    finishRecording(true);
+}
+
+void WorldCapture::finishRecording(bool aborted) {
+    std::size_t dropped = 0;
+    {
+        std::lock_guard lock(mMutex);
+        if (mRecordingFinished) return;
+        mRecordingFinished = true;
+        resetCaptureCachesLocked();
+        dropped = mDeferredSensitivePackets.dropAllUnresolved() + mStagedSensitivePackets.dropAllUnresolved();
+        mActiveSessionIdentity = {0, core::protocol::kSyntheticRecordedPlayerUuid};
+    }
+    if (dropped > 0) {
+        game::system::log(
+            mContext,
+            game::LogLevel::Warn,
+            "Dropped " + std::to_string(dropped) + " unresolved sensitive packet(s) when recording stopped"
+        );
+    }
+    mSnapshots.invalidateCache();
+    if (aborted) mPacks.clear();
+}
+void                   WorldCapture::onPendingRecordingDiscarded() { mPacks.clear(); }
+std::optional<int32_t> WorldCapture::extractPacketDimension(uint16_t packetId, std::string_view payload) const {
+    if (packetId == core::protocol::PacketIds::ChangeDimension || packetId == core::protocol::PacketIds::FullChunkData
+        || packetId == core::protocol::PacketIds::SubChunkPacket) {
+        return protocol::extractPacketDimension(packetId, payload);
+    }
+    return std::nullopt;
+}
+
+void WorldCapture::beginDimensionTransitionStaging(int32_t targetDimensionId) {
+    std::unique_lock lock(mMutex);
+    auto const       previous = mStagedDimensionId;
+    if (previous == targetDimensionId) return;
+    bool const superseded = previous && *previous != targetDimensionId;
+    if (superseded) {
+        mStagedSensitivePackets.dropAllUnresolved();
+        mReconstructedTerrain.erase(*previous);
+        mStagedColumns.clear();
+    }
+    mStagedDimensionId = targetDimensionId;
+    if (superseded) mEntities.discardStaged(previous);
+    mTerrain.stageDimensionTransition(targetDimensionId);
+}
+
+void WorldCapture::abortDimensionTransitionStaging() {
+    std::unique_lock lock(mMutex);
+    mStagedSensitivePackets.dropAllUnresolved();
+    if (mStagedDimensionId) mReconstructedTerrain.erase(*mStagedDimensionId);
+    mStagedDimensionId.reset();
+    mStagedColumns.clear();
+    mTerrain.abortDimensionStaging();
+    mEntities.discardStaged();
+}
+
+void WorldCapture::partitionDimensionTransition(int32_t oldDimensionId, int32_t newDimensionId, bool keepOldPackets) {
+    {
+        std::lock_guard lock(mMutex);
+        mCurrentDimensionId = oldDimensionId;
+    }
+    beginDimensionTransitionStaging(newDimensionId);
+    std::unique_lock lock(mMutex);
+    std::erase_if(mReconstructedTerrain, [&](auto const& entry) {
+        return entry.first != newDimensionId && (!keepOldPackets || entry.first != oldDimensionId);
+    });
+    if (keepOldPackets) return;
+    mDeferredSensitivePackets.dropAllUnresolved();
+    (void)mEntities.drainPersistentUpdates();
+}
+
+void WorldCapture::commitDimensionTransition(int32_t newDimensionId) {
+    std::unique_lock lock(mMutex);
+    // Unresolved origin packets must never be remapped against the destination snapshot.
+    mDeferredSensitivePackets.dropAllUnresolved();
+    std::swap(mDeferredSensitivePackets, mStagedSensitivePackets);
+    mDeferredSensitivePackets.promoteStagedDimension(newDimensionId);
+    std::erase_if(mReconstructedTerrain, [=](auto const& entry) { return entry.first != newDimensionId; });
+    mCurrentDimensionId = newDimensionId;
+    mPassiveCache.setCurrentDimension(newDimensionId);
+    if (mStagedDimensionId && *mStagedDimensionId == newDimensionId) {
+        mObservedColumns[newDimensionId].merge(mStagedColumns);
+    }
+    mStagedColumns.clear();
+    mStagedDimensionId.reset();
+    mTerrain.commitDimensionTransition(newDimensionId);
+    mEntities.promoteStaged(newDimensionId);
+}
+
+void WorldCapture::onDimensionChanged(int32_t, int32_t newDimensionId) {
+    mSnapshots.onDimensionChanged(newDimensionId);
+    mCamera.resetCache();
+    mKnownActors.clear();
+}
+void WorldCapture::flushDeferredTerrainBeforeTick(
+    std::vector<core::format::SerializedPacket>& packets,
+    std::vector<std::string>&                    persistentChunks
+) {
+    flushDeferredTerrainBeforeTick(packets, persistentChunks, game::client::sessionState(mContext));
+}
+
+protocol::LocalPlayerRemapSpec WorldCapture::flushDeferredTerrainBeforeTick(
+    std::vector<format::SerializedPacket>& packets,
+    std::vector<std::string>&              persistentChunks,
+    game::SessionState const&              state
+) {
+    std::lock_guard lock(mMutex);
+    syncWorldSessionLocked(state.guard);
+    if (auto it = mReconstructedTerrain.find(mCurrentDimensionId); it != mReconstructedTerrain.end()) {
+        appendMoved(packets, it->second.packets);
+        appendMoved(persistentChunks, it->second.persistentChunks);
+        mReconstructedTerrain.erase(it);
+    }
+    std::erase_if(mReconstructedTerrain, [this](auto const& entry) { return entry.first != mStagedDimensionId; });
+    auto const spec = buildLocalPlayerRemapSpecLocked(state);
+    mDeferredSensitivePackets.drainResolved(spec, packets);
+    return spec;
+}
+
+void WorldCapture::observeConfiguration(uint16_t id, std::string_view bytes) {
+    if (packet::describePacketLifecycle(id).startsConfigurationEpoch) {
+        mConfig.reset();
+        mAnnouncedPacks.clear();
+    }
+    if (id == ids::ResourcePacksInfo) mAnnouncedPacks = announcedInfo(bytes);
+    if (id == ids::ResourcePackStack) mAnnouncedPacks = announcedStack(bytes);
+    std::string reason;
+    if ((id == ids::StartGame && !mConfig.setStartGamePacket(bytes, &reason))
+        || (id == ids::DimensionDataPacket && !mConfig.setDimensionDataPacket(bytes, &reason))
+        || (id == ids::ItemRegistryPacket && !mConfig.setItemRegistryPacket(bytes, &reason))) {
+        mFailure = reason.empty() ? "Invalid world configuration" : std::move(reason);
+    }
+}
+
+void WorldCapture::observeColumns(uint16_t id, std::string_view payload) {
+    mSnapshots.markColumnsDirtyFromPacket(id, payload, mStagedDimensionId.value_or(mCurrentDimensionId));
+    if (id != ids::FullChunkData && id != ids::SubChunkPacket) return;
+    if (auto decoded = decodeTerrainPacket(id, payload)) {
+        for (auto [d, x, z] : decoded->columns) {
+            auto& keys = mStagedDimensionId == d ? mStagedColumns : mObservedColumns[d];
+            if (keys.size() < kMaxStagedPassiveChunks) keys.emplace(x, z);
+        }
+    }
+}
+
+void WorldCapture::drainTerrain() {
+    if (!mTerrain.pendingCount()) return;
+    auto guard = game::client::sessionState(mContext).guard;
+    if (!guard.sessionId || guard.dimensionId != mCurrentDimensionId) return;
+    CaptureError error;
+    auto ready = mTerrain.drainReconstructed(guard.dimensionId, columnCallbacks(mContext, guard, mPersistent, error));
+    if (error.first && !error.transient()) mFailure = error.message();
+    else if (ready.disposition == TerrainCaptureDisposition::Failed) mFailure = mTerrain.lastFailure();
+    if (ready.packets.empty()) return;
+    std::lock_guard lock(mMutex);
+    mTerrainStats.reconstructedTerrainPackets += ready.packets.size();
+    auto& batch                                = mReconstructedTerrain[guard.dimensionId];
+    appendMoved(batch.packets, ready.packets);
+    appendMoved(batch.persistentChunks, ready.persistentChunks);
+}
+
+std::optional<RecordingCameraSample>
+WorldCapture::sampleCamera(game::WorldGuard guard, LivePoseSample const* pin, bool snapshot) {
+    auto pose = game::view::readPlayerPose(mContext, guard);
+    if (!game::isOk(pose)) return {};
+    auto camera = game::view::readRenderedCamera(mContext, guard);
+    if (!game::isOk(camera)) return {};
+    auto const& rendered = std::get<0>(camera);
+    auto        fov      = game::view::readRenderedFov(mContext, guard, rendered.frameIndex);
+    if (!game::isOk(fov) || !rendered.pose.valid) return {};
+    auto                   live   = cameraPose(std::get<0>(pose));
+    auto                   pinned = pin ? cameraPose(*pin) : CameraPose{};
+    RecordingCameraSampler isolated;
+    return (snapshot ? isolated : mCamera)
+        .sample(
+            rendered.pose.position,
+            std::get<0>(fov),
+            live,
+            pin ? &pinned : nullptr,
+            rendered.sleepingView ? &*rendered.sleepingView : nullptr,
+            rendered.foreignCamera
+        );
+}
+
+WorldSnapshotStepRequest
+WorldCapture::makeSnapshotRequest(game::SessionState const& state, bool finishNow, bool pending, Packets* passive) {
+    auto const               guard = state.guard;
+    WorldSnapshotStepRequest request;
+    request.dimensionId              = guard.dimensionId;
+    request.finishNow                = finishNow;
+    request.pendingDimensionSnapshot = pending;
+    request.camera                   = sampleCamera(guard, nullptr, true);
+    std::lock_guard lock(mMutex);
+    syncWorldSessionLocked(guard);
+    request.session   = mActiveSessionIdentity;
+    request.remapSpec = buildLocalPlayerRemapSpecLocked(state);
+    auto seed         = mPassiveCache.collectSnapshot(request.remapSpec, guard.dimensionId, activeTargetUuidLocked());
+    mSnapshotDroppedUnresolved   += seed.droppedUnresolvedSnapshotPackets;
+    mSnapshotDroppedFailed       += seed.droppedFailedSnapshotPackets;
+    request.configurationPackets  = std::move(seed.configurationPackets);
+    if (passive) *passive = std::move(seed.snapshotGamePackets);
+    return request;
+}
+
+WorldSnapshotStepResult WorldCapture::stepInitialSnapshot(bool finishNow, bool pending) {
+    return stepSnapshot(false, finishNow, pending);
+}
+
+bool WorldCapture::beginRotationSnapshot(std::string* reason) {
+    auto const state = game::client::sessionState(mContext);
+    if (!state.guard.sessionId) return false;
+    if (mSnapshots.beginRotation(makeSnapshotRequest(state, false, false))) return true;
+    if (reason) *reason = "Unable to begin snapshot rotation";
+    return false;
+}
+
+void WorldCapture::discardRotationSnapshot() { mSnapshots.discardRotation(); }
+
+WorldSnapshotStepResult WorldCapture::stepRotationSnapshot(bool finalPass) {
+    return stepSnapshot(true, finalPass, false);
+}
+
+WorldSnapshotStepResult WorldCapture::stepSnapshot(bool rotation, bool finishNow, bool pending) {
+    using Status                    = RecordingSnapshotStatus;
+    auto&                   ctx     = mContext;
+    auto                    session = game::client::sessionState(ctx);
+    auto                    guard   = session.guard;
+    WorldSnapshotStepResult result;
+    if (!session.inWorld || !guard.sessionId || session.loadingScreenVisible || session.waitingForDimensionAck
+        || !session.playerAvailable || !session.clientAvailable || !session.readyToRender || guard.dimensionId < 0) {
+        result.error = "Waiting for the player, dimension and renderer";
+        return result;
+    }
+    Packets                  passive;
+    auto                     request = makeSnapshotRequest(session, finishNow, pending, &passive);
+    CaptureError             error;
+    SnapshotCaptureCallbacks cb;
+    static_cast<TerrainReconstructCallbacks&>(cb) = columnCallbacks(ctx, guard, mPersistent, error);
+    cb.isWorldReady  = [&ctx, guard, &error] { return error.read(game::world::isWorldReady(ctx, guard)); };
+    cb.readLocalPose = [&ctx, guard, &error]() -> std::optional<LivePoseSample> {
+        return error.read(game::view::readPlayerPose(ctx, guard));
+    };
+    cb.readDimensionProfile = [&ctx, guard, &error](int32_t d) {
+        if (!error.matches(guard, d)) return protocol::DimensionProfile{};
+        return error.read(game::world::readDimensionProfile(ctx, guard));
+    };
+    cb.synthesizeItemRegistry = [&ctx, guard, &error]() -> std::optional<std::string> {
+        auto bytes = error.read(game::world::serializeItemRegistry(ctx, guard));
+        if (bytes.empty()) error.fail("Missing item registry");
+        return bytes;
+    };
+    cb.readDimensionDefinitions = [&ctx, guard, &error] {
+        return error.read(game::world::readDimensionDefinitions(ctx, guard));
+    };
+    auto const& extra         = mObservedColumns[guard.dimensionId];
+    cb.enumerateLoadedColumns = [&ctx, guard, &error, &extra](int32_t d, int32_t x, int32_t z) {
+        if (!error.matches(guard, d)) return SnapshotCaptureCallbacks::Columns{};
+        auto keys = error.read(game::world::enumerateLoadedColumns(ctx, guard, {x, z}, 12));
+        keys.insert(keys.end(), extra.begin(), extra.end());
+        return keys;
+    };
+    Packets   inventory;
+    ActorKeys spawned;
+    cb.captureActorSpawns = [&ctx, guard, &error, &spawned](int32_t d, Spec const& spec) {
+        Packets packets;
+        if (!error.matches(guard, d)) return packets;
+        auto actors = readActors(ctx, guard, spec, nullptr, error);
+        for (auto& actor : filterAndNormalizeActors(actors, d, spec)) {
+            if (actor.uniqueId != spec.targetUniqueId && actor.spawnPacket) {
+                spawned.emplace(actor.uniqueId, actor.runtimeId);
+                packets.push_back(std::move(*actor.spawnPacket));
+            }
+        }
+        return packets;
+    };
+    cb.captureLocalPlayer =
+        [&ctx, guard, &error, &inventory, gameType = session.gameType](Spec const& spec) -> std::optional<std::string> {
+        if (error.first) return {};
+        auto actor = error.read(game::world::readLocalActor(ctx, guard, game::ActorDetail::WithSpawn));
+        if (!actor || !spec.sourceRuntimeId || !spec.sourceUniqueId) {
+            error.fail("Waiting for local identity", game::ErrorCode::Busy);
+            return {};
+        }
+        if (actor->runtimeId != spec.sourceRuntimeId || actor->uniqueId != spec.sourceUniqueId
+            || actor->dimensionId != guard.dimensionId
+            || filterAndNormalizeActors({*actor}, guard.dimensionId, spec).empty()) {
+            error.fail("Invalid local actor identity or pose");
+            return {};
+        }
+        std::string payload;
+        if (actor->spawnPacket && actor->spawnPacket->packetId == ids::AddPlayer) {
+            if (!remap(*actor->spawnPacket, spec, error)) return {};
+            payload = std::move(actor->spawnPacket->payload);
+        } else {
+            protocol::MinimalAddPlayerSpec local;
+            local.uuid      = spec.targetUuid;
+            local.uniqueId  = spec.targetUniqueId;
+            local.runtimeId = spec.targetRuntimeId;
+            if (!actor->displayName.empty()) local.name = actor->displayName;
+            local.x        = actor->position.x;
+            local.y        = actor->position.y - core::camera::kPlayerEyeHeight;
+            local.z        = actor->position.z;
+            local.pitch    = actor->pitch;
+            local.yaw      = actor->yaw;
+            local.headYaw  = actor->headYaw;
+            local.gameType = gameType;
+            payload        = protocol::encodeMinimalAddPlayer(local);
+        }
+        auto header = protocol::parseAddPlayerHeader(payload);
+        if (!header || header->runtimeId != spec.targetRuntimeId || header->uuid != spec.targetUuid) {
+            error.fail("Invalid recorded player spawn");
+            return {};
+        }
+        inventory = error.read(game::world::readInventoryAndHud(ctx, guard, {actor->uniqueId, actor->runtimeId}));
+        for (auto& packet : inventory)
+            if (!remap(packet, spec, error)) return {};
+        return payload;
+    };
+    result = rotation ? mSnapshots.stepRotation(request, finishNow, cb) : mSnapshots.stepInitial(request, cb);
+    if (game::client::sessionState(ctx).guard != guard)
+        error.fail("World changed during snapshot", game::ErrorCode::StaleSession);
+    if (error.first) {
+        mSnapshots.discardRotation();
+        result        = {};
+        result.status = error.transient() ? Status::NotReady : Status::Failed;
+        result.error  = error.message();
+        if (rotation && error.transient()) mSnapshots.beginRotation(request);
+    } else if (result.status == Status::Ready) {
+        if (!rotation) {
+            mKnownActors = std::move(spawned);
+            for (auto const& packet : result.entityPackets)
+                mEntities.observePacket(packet.packetId, packet.payload, guard.dimensionId, request.remapSpec);
+        }
+        appendMoved(passive, result.entityPackets);
+        result.entityPackets = std::move(passive);
+        appendMoved(result.entityPackets, inventory);
+        for (auto const& packet : result.configurationPackets) {
+            if (packet.packetId == ids::ItemRegistryPacket && mConfig.itemRegistryPacket().empty()) {
+                observeConfiguration(packet.packetId, packet.payload);
+                mPassiveCache.observeSyntheticConfigurationPacket(packet.packetId, packet.payload);
+            }
+        }
+        mCurrentDimensionId = guard.dimensionId;
+        mPassiveCache.setCurrentDimension(guard.dimensionId);
+    }
+    return result;
+}
+
+void WorldCapture::onChunkSnapshotCommitted(WorldSnapshotStepResult const& result) {
+    mSnapshots.notifyCommitted(result);
+    mCamera.resetCache();
+}
+
+void WorldCapture::collectPendingPacketsDelta(RecordingTickDelta& out) {
+    collectPendingPacketsDelta(out, game::client::sessionState(mContext));
+}
+
+protocol::LocalPlayerRemapSpec
+WorldCapture::collectPendingPacketsDelta(RecordingTickDelta& out, game::SessionState const& state) {
+    auto spec                    = flushDeferredTerrainBeforeTick(out.packets, out.persistentChunks, state);
+    auto updates                 = mEntities.drainPersistentUpdates();
+    out.persistentBlockUpdates   = std::move(updates.persistentBlockUpdates);
+    out.persistentBlockDimension = updates.persistentBlockDimension;
+    out.persistentItemUpdates    = std::move(updates.persistentItemUpdates);
+    out.failure                  = std::exchange(mFailure, {});
+    return spec;
+}
+
+void WorldCapture::collectTickStateDelta(RecordingTickDelta& out, LivePoseSample const* pin) {
+    auto const state = game::client::sessionState(mContext);
+    auto const spec  = collectPendingPacketsDelta(out, state);
+    auto const guard = state.guard;
+    if (!out.failure.empty() || !guard.sessionId || guard.dimensionId != mCurrentDimensionId) return;
+    CaptureError error;
+    auto         actors = readActors(mContext, guard, spec, &mKnownActors, error);
+    auto         local  = error.read(game::world::readLocalActor(mContext, guard, game::ActorDetail::Pose));
+    if (error.first) {
+        if (!error.transient()) out.failure = error.message();
+        return;
+    }
+    if (!local || local->dimensionId != guard.dimensionId || local->runtimeId != spec.sourceRuntimeId
+        || local->uniqueId != spec.sourceUniqueId)
+        return;
+    mKnownActors.clear();
+    for (auto const& a : actors)
+        if (a.alive) mKnownActors.emplace(a.uniqueId, a.runtimeId);
+    actors.push_back(std::move(*local));
+    auto delta = mEntities.collectDelta(actors, guard.dimensionId, pin, spec);
+    appendMoved(out.packets, delta.packets);
+    out.entityMoves  = std::move(delta.entityMoves);
+    out.cameraSample = sampleCamera(guard, pin, false);
+}
+
+RecordingPackExportJob WorldCapture::takePackExportJob() {
+    RecordingPackExportJob job;
+    if (mPacks.empty() || !embedServerPacksEnabled(mContext)) return job;
+    job.finalizeStagedPacks = [packs = mPacks](std::filesystem::path const& dir) {
+        core::io::packs::ServerPackSnapshot snapshot;
+        for (auto const& pack : packs) {
+            auto key       = core::io::packs::packKey(pack.uuid, pack.version);
+            auto directory = core::io::packs::fromUtf8(pack.path);
+            if (core::io::packs::manifestKey(directory) != key) continue;
+            snapshot.announced.push_back(
+                {pack.uuid, pack.version, core::io::packs::folderFor(key), std::move(directory)}
+            );
+        }
+        if (!snapshot.announced.empty()) core::io::packs::embedServerPacks(dir, snapshot);
+        core::io::packs::completeServerPacks(dir);
+    };
+    job.writeResourcePacks = [](playback::io::ArchiveEntryWriter& writer, std::filesystem::path const& dir) {
+        auto stats = core::io::packs::writeReplayResourcePacks(writer, dir);
+        return ReplayResourcePackStats{stats.packs, stats.entries, stats.bytes};
+    };
+    return job;
+}
+
+} // namespace playback::core::recording

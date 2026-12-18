@@ -1,8 +1,7 @@
 #pragma once
 
+#include "playback/core/replay/ReplayTypes.h"
 #include "playback/keyframe/CameraRenderState.h"
-#include "playback/ports/IGameRuntime.h"
-#include "playback/ports/IReplaySession.h"
 
 #include <cstdint>
 #include <optional>
@@ -41,19 +40,19 @@ struct ReplayCameraPosition {
 
 [[nodiscard]] std::optional<keyframe::CameraRenderState> snapshotEntityAnchor(
     std::string_view                            choice,
-    std::span<ports::WorldEntitySnapshot const> snapshots,
+    std::span<WorldEntitySnapshot const> snapshots,
     bool (*plausible)(float, float, float)
 );
 
-[[nodiscard]] std::vector<ports::ReplayPlayerInfo> buildReplayPlayers(
-    std::span<ports::WorldEntitySnapshot const> snapshots,
+[[nodiscard]] std::vector<ReplayPlayerInfo> buildReplayPlayers(
+    std::span<WorldEntitySnapshot const> snapshots,
     PlayerUuidChoices const&                    choices,
     TrackedEntityPoses const&                   poses,
     bool                                        hasLatestPose
 );
 
-[[nodiscard]] std::vector<ports::ReplayEntityInfo> buildReplayEntities(
-    std::span<ports::WorldEntitySnapshot const> snapshots,
+[[nodiscard]] std::vector<ReplayEntityInfo> buildReplayEntities(
+    std::span<WorldEntitySnapshot const> snapshots,
     PlayerUuidChoices const&                    choices,
     TrackedEntityPoses const&                   poses,
     keyframe::CameraRenderState const*          latest,

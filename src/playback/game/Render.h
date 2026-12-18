@@ -1,59 +1,61 @@
 #pragma once
-
 #include "playback/game/System.h"
+#include "playback/core/replay/ReplaySampleTime.h"
 
 namespace playback::game {
-
-struct SurfaceMetrics {
-    std::uint32_t width{0};
-    std::uint32_t height{0};
-    float         dpiScale{1.0f};
-};
-
+struct SurfaceMetrics { std::uint32_t width{}, height{}; float dpiScale{1.f}; };
+enum class CapturePurpose : std::uint8_t { Thumbnail, Export };
 struct FrameCaptureRequest {
-    std::uint32_t targetWidth{0};
-    std::uint32_t targetHeight{0};
-    std::uint64_t frameIndex{0};
-    bool          forExport{false};
+    CapturePurpose purpose{CapturePurpose::Thumbnail};
+    std::uint32_t targetWidth{}, targetHeight{};
+    std::uint64_t frameIndex{};
+    std::int64_t ptsNumerator{}, ptsDenominator{1};
+    std::optional<std::uint32_t> alphaKey;
 };
-
-// Successful receipts own tightly packed rows from top to bottom. Failed receipts carry no pixels.
 struct FrameCaptureReceipt {
-    Ticket                    ticket{};
-    std::uint64_t             frameIndex{0};
-    std::uint32_t             width{0};
-    std::uint32_t             height{0};
-    std::vector<std::uint8_t> rgbaBytes;
-    Error                     error{};
+    Ticket ticket{};
+    std::uint64_t frameIndex{};
+    std::int64_t ptsNumerator{}, ptsDenominator{1};
+    std::uint32_t width{}, height{};
+    bool alphaKeyed{};
+    std::vector<std::byte> rgbaBytes;
+    Error error{};
 };
-
-// Render-thread callbacks borrow metrics for one draw and must never advance simulation.
-class IOverlayRenderer {
-public:
-    virtual ~IOverlayRenderer()                         = default;
-    virtual void onRenderOverlay(const SurfaceMetrics&) = 0;
+struct OfflineRenderSettings {
+    std::uint32_t width{}, height{}, capacity{1}, sampleCount{1};
+    bool ecoMode{}, disableThrottling{true};
 };
-
+enum class RenderPass : std::uint8_t { Warmup, Settle, ExtraRender, Capture };
+struct RenderSample {
+    core::replay::ReplaySampleTime replayTime{}, clientTime{};
+    float deltaTicks{};
+    int wholeTicks{};
+    std::uint64_t frameIndex{};
+    RenderPass pass{RenderPass::Warmup};
+    std::optional<Ticket> capture;
+    bool skipChunkFade{}, snapChunkFade{}, forceFinishDimensionLoading{};
+};
+struct ChunkSettleSample {
+    std::size_t inFlight{}, builtChunks{};
+    std::uint64_t chunkQueueSize{}, terrainChunkQueueSize{}, progressCounter{};
+    bool cullPending{};
+};
+struct RenderReceipt {
+    Ticket ticket{};
+    std::uint64_t frameIndex{};
+    bool clockApplied{}, sceneSubmitted{}, uiStable{}, renderSizeChanged{};
+    SurfaceMetrics surface{};
+    std::optional<ChunkSettleSample> chunks;
+    Error error{};
+};
 namespace render {
-
-// Render thread only except capture availability, submission and pending counts, which are thread-safe.
-// Registration borrows the renderer until successful unregister outside its draw callback.
 [[nodiscard]] Result<SurfaceMetrics> surfaceMetrics(Context&);
-[[nodiscard]] Status                 registerOverlayRenderer(Context&, IOverlayRenderer& renderer);
-[[nodiscard]] Status                 unregisterOverlayRenderer(Context&, IOverlayRenderer& renderer);
-
-[[nodiscard]] bool canCaptureFrame(Context&, bool forExport = false);
-
-// Each accepted capture delivers one render-thread receipt, including on eviction or shutdown.
-// Drain before releasing resources and keep callback targets alive until the pending count is zero.
-[[nodiscard]] Result<Ticket>
-requestFrameCapture(Context&, FrameCaptureRequest request, std::function<void(FrameCaptureReceipt)> completion);
-[[nodiscard]] std::size_t pendingCaptureCount(Context&);
-[[nodiscard]] Status      drainCaptures(Context&);
-[[nodiscard]] Status      setExportClockOverride(Context&, double frameSeconds);
-[[nodiscard]] Status      clearExportClockOverride(Context&);
-[[nodiscard]] Status      setExportEcoMode(Context&, bool enabled);
-[[nodiscard]] Status      releaseRenderResources(Context&);
-
-} // namespace render
-} // namespace playback::game
+[[nodiscard]] Result<Ticket> requestFrameCapture(Context&, WorldGuard, FrameCaptureRequest const&,
+                                                std::function<void(FrameCaptureReceipt)> completion);
+[[nodiscard]] Status beginOfflineRender(Context&, WorldGuard, OfflineRenderSettings const&);
+[[nodiscard]] Result<Ticket> renderSample(Context&, WorldGuard, RenderSample const&,
+                                         std::function<void(RenderReceipt)> completion);
+[[nodiscard]] Status endOfflineRender(Context&);
+[[nodiscard]] Status releaseRenderResources(Context&);
+}
+}

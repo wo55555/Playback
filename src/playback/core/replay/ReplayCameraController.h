@@ -2,9 +2,8 @@
 
 #include "playback/core/model/Vec3.h"
 #include "playback/core/replay/ReplaySampleTime.h"
+#include "playback/core/replay/ReplayTypes.h"
 #include "playback/keyframe/CameraRenderState.h"
-#include "playback/ports/IGameRuntime.h"
-#include "playback/ports/IReplaySession.h"
 
 #include <cstdint>
 #include <functional>
@@ -56,7 +55,7 @@ public:
     void               setFullscreenNativeControl(bool enabled, bool suppressTimelinePreview = false) noexcept;
     [[nodiscard]] bool isFullscreenNativeControl() const noexcept;
 
-    void syncFreeCameraFromLivePose(ports::LivePose const& live) noexcept;
+    void syncFreeCameraFromLivePose(LivePose const& live) noexcept;
 
     [[nodiscard]] std::string                       userSubjectChoice() const;
     void                                            setSubjectChoice(std::string choice);
@@ -71,7 +70,7 @@ public:
     [[nodiscard]] bool isFollowThirdPerson() const noexcept;
     void               setFollowThirdPerson(bool thirdPerson) noexcept;
 
-    [[nodiscard]] ports::OrbitCameraSnapshot thirdPersonOrbitSnapshot() const noexcept;
+    [[nodiscard]] OrbitCameraSnapshot thirdPersonOrbitSnapshot() const noexcept;
     void                                     adjustThirdPersonOrbit(
                                             float                                             deltaYaw,
                                             float                                             deltaPitch,
@@ -84,9 +83,9 @@ public:
     void parkObserver(keyframe::CameraRenderState const& pose) noexcept;
     void teleportToAnchor(keyframe::CameraRenderState const& anchor) noexcept;
 
-    [[nodiscard]] ports::CapturedCameraPose captureClientCamera(
+    [[nodiscard]] CapturedCameraPose captureClientCamera(
         std::optional<keyframe::CameraRenderState> const& followedAnchor,
-        ports::LivePose const&                            livePose,
+        LivePose const&                            livePose,
         CameraRayClipFn const&                            clipRayFn = {}
     ) const noexcept;
 
@@ -101,7 +100,7 @@ public:
         std::optional<keyframe::CameraRenderState> const& followedAnchor,
         std::function<std::optional<keyframe::CameraRenderState>(ReplaySampleTime const&, std::string const&)> const&
                                sampleEntityFn,
-        ports::LivePose const& livePose,
+        LivePose const& livePose,
         PreSampledPreview      preSampledPreview = {},
         CameraRayClipFn const& clipRayFn         = {},
         std::optional<int64_t> resolvedSubjectId = std::nullopt

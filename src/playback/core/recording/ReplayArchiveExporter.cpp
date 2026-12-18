@@ -3,18 +3,15 @@
 #include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/format/PlaybackArchiveLimits.h"
 #include "playback/core/format/PlaybackChunkCodec.h"
-#include "playback/core/io/ReplayPackArchive.h"
-#include "playback/core/util/PathUtf8.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/io/ReplayPackArchive.h"
+#include "playback/utils/PathUtf8.h"
+#include "playback/io/FilePublication.h"
+#include "playback/utils/Log.h"
 
 #include <snappy.h>
-// Streaming libzip is designated shared cross-platform archive infrastructure for multi-megabyte streaming I/O;
-// ports::IZipArchive covers testable metadata and small single-entry operations.
 #include <zip.h>
 
 #include <charconv>
-#include <cstdlib>
-#include <cstring>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -29,67 +26,11 @@ namespace playback::core::recording {
 namespace {
 
 namespace fs = std::filesystem;
-using ports::ArchiveCompression;
 using ZipHandle = std::unique_ptr<zip_t, decltype(&zip_discard)>;
 
 std::span<uint8_t const> asBytes(std::string_view text) {
     return {reinterpret_cast<uint8_t const*>(text.data()), text.size()};
 }
-
-class LibzipArchiveEntryWriter final : public ports::IArchiveEntryWriter {
-public:
-    explicit LibzipArchiveEntryWriter(zip_t* zip) : mZip(zip) {}
-
-    bool
-    writeBuffer(std::string_view entryName, std::span<uint8_t const> data, ArchiveCompression compression) override {
-        std::string const name(entryName);
-        auto*             copy = std::malloc(data.empty() ? 1u : data.size());
-        if (!copy) return fail(name);
-        if (!data.empty()) std::memcpy(copy, data.data(), data.size());
-        auto* source = zip_source_buffer(mZip, copy, data.size(), 1);
-        if (!source) std::free(copy);
-        return add(name, source, compression);
-    }
-
-    bool writeFile(std::string_view entryName, fs::path const& file, ArchiveCompression compression) override {
-        std::string const name(entryName);
-        auto const        path = core::util::pathToUtf8(file);
-        auto const        size = fs::file_size(file);
-        return add(name, zip_source_file(mZip, path.c_str(), 0, static_cast<zip_int64_t>(size)), compression);
-    }
-
-    [[nodiscard]] bool good() const noexcept { return mGood; }
-
-private:
-    bool fail(std::string const& name) {
-        mGood = false;
-        ports::logError("Unable to archive {}: {}", name, zip_strerror(mZip));
-        return false;
-    }
-
-    bool add(std::string const& name, zip_source_t* source, ArchiveCompression compression) {
-        if (!source) return fail(name);
-        auto const index = zip_file_add(mZip, name.c_str(), source, ZIP_FL_OVERWRITE | ZIP_FL_ENC_UTF_8);
-        if (index < 0) {
-            zip_source_free(source);
-            return fail(name);
-        }
-        bool const store = compression == ArchiveCompression::Store;
-        if (zip_set_file_compression(
-                mZip,
-                static_cast<zip_uint64_t>(index),
-                store ? ZIP_CM_STORE : ZIP_CM_DEFLATE,
-                store ? 0 : 1
-            )
-            != 0) {
-            return fail(name);
-        }
-        return true;
-    }
-
-    zip_t* mZip;
-    bool   mGood{true};
-};
 
 struct StagedFile {
     std::string name;
@@ -374,7 +315,7 @@ bool ReplayArchiveExporter::exportReplay(
             fs::remove(temporary, ignored);
         }
         if (error) *error = message;
-        ports::logError("Cannot export replay: {}", message);
+        log::error(game::activeContext(), "Cannot export replay: {}", message);
         return false;
     };
     try {
@@ -416,9 +357,8 @@ bool ReplayArchiveExporter::exportReplay(
         if (!archive) throw std::runtime_error("Cannot create replay archive: " + std::to_string(zipError));
         ownsTemporary = true;
 
-        LibzipArchiveEntryWriter    implementation(archive.get());
-        ports::IArchiveEntryWriter& writer   = implementation;
-        bool                        closeZip = writer.writeBuffer("metadata.json", asBytes(metadata));
+        playback::io::ArchiveEntryWriter writer(archive.get());
+        bool                             closeZip = writer.writeBuffer("metadata.json", asBytes(metadata));
         for (auto const& file : staged) {
             if (!closeZip) break;
             closeZip = writer.writeFile(file.archiveName(), recordDir / file.name);
@@ -435,9 +375,10 @@ bool ReplayArchiveExporter::exportReplay(
         if (closeZip && fs::exists(icon)) closeZip = writer.writeFile("icon.png", icon);
         if (closeZip && writeResourcePacks) {
             auto const stats = writeResourcePacks(writer, recordDir);
-            closeZip         = implementation.good();
+            closeZip         = writer.good();
             if (stats.packs > 0) {
-                ports::logDebug(
+                log::debug(
+                    game::activeContext(),
                     "Added {} resource packs ({} files, {} bytes) to the replay",
                     stats.packs,
                     stats.entries,
@@ -445,7 +386,7 @@ bool ReplayArchiveExporter::exportReplay(
                 );
             }
         }
-        if (!closeZip) throw std::runtime_error("Cannot write replay archive entries");
+        if (!closeZip) throw std::runtime_error(writer.error());
         if (zip_close(archive.get()) < 0) throw std::runtime_error(zip_strerror(archive.get()));
         (void)archive.release();
         verifyArchive(outputPath, metadata, meta->chunks.size(), staged, recordDir);
@@ -454,7 +395,7 @@ bool ReplayArchiveExporter::exportReplay(
         // The caller reports this exact path on success. If an import won the race, keep
         // staging for a retry with a fresh name rather than claiming the imported archive.
         std::error_code publishError;
-        if (!ports::publishFileNoReplace(temporary, outputFile, publishError)) {
+        if (!playback::io::publishFileNoReplace(temporary, outputFile, publishError)) {
             if (publishError == std::errc::file_exists) return fail("Replay destination already exists");
             throw fs::filesystem_error("Cannot publish replay archive", temporary, outputFile, publishError);
         }
@@ -467,7 +408,7 @@ bool ReplayArchiveExporter::exportReplay(
 
     std::error_code ec;
     fs::remove_all(recordDir, ec);
-    if (ec) ports::logError("Exception deleting record folder: {}", ec.message());
+    if (ec) log::error(game::activeContext(), "Exception deleting record folder: {}", ec.message());
     return true;
 }
 
@@ -487,7 +428,7 @@ std::optional<format::PlaybackMeta> ReplayArchiveExporter::tryReadMeta(std::file
         checkTimeline(meta);
         return meta;
     } catch (std::exception const& e) {
-        ports::logError("Failed to read playback metadata: {}", e.what());
+        log::error(game::activeContext(), "Failed to read playback metadata: {}", e.what());
         return std::nullopt;
     }
 }

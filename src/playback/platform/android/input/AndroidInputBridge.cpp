@@ -1,11 +1,12 @@
 #include "playback/platform/android/input/AndroidInputBridge.h"
 
+#include "playback/core/ui/HostTypes.h"
 #include "playback/core/ui/InputModeTracker.h"
 #include "playback/editor/graphics/ReplayMouseHook.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
 #include "playback/editor/input/EditorInput.h"
 #include "playback/editor/input/EditorInputState.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 #include "imgui.h"
 
@@ -314,7 +315,7 @@ void AndroidInputBridge::install() {
     }
     std::lock_guard lock(mInstallMutex);
     if (mUninstallPending) {
-        ports::logError("AndroidInputBridge: refusing install while shutdown is pending");
+        log::error(game::activeContext(), "AndroidInputBridge: refusing install while shutdown is pending");
         return;
     }
     mInstalled.store(true, std::memory_order_release);
@@ -349,19 +350,24 @@ void AndroidInputBridge::install() {
                     mUninstallPending = true;
                     mInstalled.store(false);
                     dispatchLock.unlock();
-                    ports::logError("AndroidInputBridge: motion hook installed without an original");
+                    log::error(game::activeContext(), "AndroidInputBridge: motion hook installed without an original");
                     (void)uninstallLocked();
                     return;
                 }
                 dispatchLock.unlock();
-                ports::logInfo("AndroidInputBridge: hooked GameActivityMotionEvent_fromJava at {}", sym);
+                log::info(
+                    game::activeContext(),
+                    "AndroidInputBridge: hooked GameActivityMotionEvent_fromJava at {}",
+                    sym
+                );
             } else {
                 clearOrigPtr(mHookOwner->original);
                 dispatchLock.unlock();
-                ports::logWarn("AndroidInputBridge: failed to hook GameActivityMotionEvent_fromJava");
+                log::warn(game::activeContext(), "AndroidInputBridge: failed to hook GameActivityMotionEvent_fromJava");
             }
         } else {
-            ports::logWarn(
+            log::warn(
+                game::activeContext(),
                 "AndroidInputBridge: GameActivityMotionEvent_fromJava symbol not found; mouse hover/wheel fallback only"
             );
         }
@@ -406,7 +412,12 @@ bool AndroidInputBridge::uninstallLocked() {
             return hooks.activeDetourCalls.load() == 0;
         })) {
         dispatchLock.unlock();
-        ports::logError("AndroidInputBridge: retaining passthrough state (idle={}, hooked={})", idle, hooks.hooked);
+        log::error(
+            game::activeContext(),
+            "AndroidInputBridge: retaining passthrough state (idle={}, hooked={})",
+            idle,
+            hooks.hooked
+        );
         return false;
     }
     hooks.motionEventTarget = nullptr;
@@ -1044,7 +1055,7 @@ void AndroidInputBridge::drainFrameToImGui(
 
     if (mParkCursorNextFrame && mActivePointers.empty() && !mPrimaryPointerId.has_value() && touches.empty()
         && mice.empty()) {
-        if (tracker.capabilities().primaryPointer == ports::PrimaryPointer::Touch) {
+        if (tracker.capabilities().primaryPointer == core::ui::PrimaryPointer::Touch) {
             io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
             io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
         }

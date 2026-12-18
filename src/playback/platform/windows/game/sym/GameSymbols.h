@@ -1,6 +1,6 @@
 #pragma once
 
-#include "playback/compat/AbiCompat.h"
+#include "playback/utils/AbiCompat.h"
 #include "playback/profiles/GameSymbolKeys.h"
 
 #include <cstddef>

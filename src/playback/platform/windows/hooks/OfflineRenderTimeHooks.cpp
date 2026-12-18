@@ -3,7 +3,7 @@
 
 #include "playback/platform/windows/game/sym/GameSymbols.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -725,7 +725,8 @@ std::string installDetour() {
         if (i != 0) rtxList += ", ";
         rtxList += formatHex(uniqueRtxRvas[i]);
     }
-    ports::logInfo(
+    playback::log::info(
+        playback::game::activeContext(),
         "Offline render QPC hooks ready in {}ms (vibrant={}, caller={}, rtx=[{}])",
         elapsedMs,
         formatHex(gVibrantSite.qpcRet - base),
@@ -826,7 +827,8 @@ void reportSession() {
         if (i != 0) rtHits += ", ";
         rtHits += std::to_string(gRaySiteHits[i].load(std::memory_order_relaxed));
     }
-    ports::logDebug(
+    playback::log::debug(
+        playback::game::activeContext(),
         "Offline renderer clock: installed={}, verify={}, screens={}, hits(vv={}, rt=[{}], uiFrame={}), other={}, "
         "adv(n={}, vvMs={:.1f}, rtMs={:.1f}, uiMs={:.1f}, expectMs={:.1f}, nativeFrames={}), "
         "tok(cap={}, warm={}, extra={}), renders(cap={}, warm={}, extra={}, keep={}), retry={}, "
@@ -875,13 +877,19 @@ void beginOfflineRenderTime() {
     if (!gParticleHookInstalled) {
         gParticleHookInstalled = OfflineRenderParticleSystemHook::hook() == 0;
         if (!gParticleHookInstalled) {
-            ports::logWarn("Export timing of particle systems is unavailable; they follow the wall clock");
+            playback::log::warn(
+                playback::game::activeContext(),
+                "Export timing of particle systems is unavailable; they follow the wall clock"
+            );
         }
     }
     if (!gScreenHookInstalled) {
         gScreenHookInstalled = OfflineRenderScreenAnimationHook::hook() == 0;
         if (!gScreenHookInstalled) {
-            ports::logWarn("Export timing of interface animations is unavailable; they follow the wall clock");
+            playback::log::warn(
+                playback::game::activeContext(),
+                "Export timing of interface animations is unavailable; they follow the wall clock"
+            );
         }
     }
 
@@ -889,7 +897,8 @@ void beginOfflineRenderTime() {
         gVerify  = installDetour();
         gInstall = gVerify == "ok" ? InstallState::Installed : InstallState::Rejected;
         if (gInstall == InstallState::Rejected) {
-            ports::logWarn(
+            playback::log::warn(
+                playback::game::activeContext(),
                 "Export timing of ray tracing and Vibrant Visuals is unavailable on this game build (check={}); they "
                 "follow the wall clock",
                 gVerify
@@ -935,7 +944,8 @@ bool endSessionLocked() {
 
 void endOfflineRenderTime() {
     std::scoped_lock lock(gStateMutex);
-    if (!endSessionLocked()) ports::logError("Unable to remove all offline render session hooks");
+    if (!endSessionLocked())
+        playback::log::error(playback::game::activeContext(), "Unable to remove all offline render session hooks");
 }
 
 void advanceOfflineRenderTime(OfflineRenderClockKind kind, float deltaTicks, bool firstRender) {
@@ -959,7 +969,7 @@ void advanceOfflineRenderTimeForNativeFrame() {
 
 void releaseOfflineRenderTimeHooks() {
     if (!platform::windows::tryUnhookOfflineRenderTime()) {
-        ports::logError("Unable to remove all offline render time hooks");
+        playback::log::error(playback::game::activeContext(), "Unable to remove all offline render time hooks");
     }
 }
 
@@ -974,7 +984,7 @@ bool tryUnhookOfflineRenderTime() {
     gActive.store(false, std::memory_order_release);
     if (gInstall == InstallState::Installed) {
         if (!writeSlot(gSlot, &queryCounterDetour, gOriginal.load(std::memory_order_acquire))) {
-            ports::logWarn("Unable to restore the renderer clock import");
+            playback::log::warn(playback::game::activeContext(), "Unable to restore the renderer clock import");
             return false;
         }
         // The slot is restored. A retry only needs to drain outstanding calls.
@@ -984,7 +994,7 @@ bool tryUnhookOfflineRenderTime() {
         auto const deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
         while (gInFlightQpcDetours.load(std::memory_order_acquire) != 0) {
             if (std::chrono::steady_clock::now() >= deadline) {
-                ports::logWarn("Timed out draining renderer clock detours");
+                playback::log::warn(playback::game::activeContext(), "Timed out draining renderer clock detours");
                 return false;
             }
             if (!SwitchToThread()) Sleep(0);

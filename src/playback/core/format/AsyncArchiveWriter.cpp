@@ -1,6 +1,6 @@
 #include "playback/core/format/AsyncArchiveWriter.h"
 
-#include "playback/core/action/ActionRegistry.h"
+#include "playback/core/format/ActionRegistry.h"
 #include "playback/core/format/PlaybackArchiveLimits.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/utils/PathUtils.h"

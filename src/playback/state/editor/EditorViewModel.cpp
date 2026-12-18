@@ -1,9 +1,13 @@
 #include "playback/state/editor/EditorViewModel.h"
 
+#include "playback/game/Client.h"
+#include "playback/game/World.h"
 #include "playback/state/editing/ClipOps.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <memory>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -11,6 +15,28 @@
 namespace playback::state::editor {
 
 namespace {
+
+BlockPickResult raycastBlock(
+    game::Context&              context,
+    game::WorldGuard            guard,
+    std::array<float, 3> const& origin,
+    std::array<float, 3> const& direction,
+    float                       distance
+) {
+    game::Vec3 const start{origin[0], origin[1], origin[2]};
+    game::Vec3 const end{
+        start.x + direction[0] * distance,
+        start.y + direction[1] * distance,
+        start.z + direction[2] * distance
+    };
+    auto const  result = game::world::pickBlock(context, guard, start, end);
+    auto const* hit    = std::get_if<game::BlockPickResult>(&result);
+    if (!hit || !hit->hit) return {};
+    return {
+        BlockPickState::Hit,
+        {hit->x, hit->y, hit->z}
+    };
+}
 
 template <typename... Ts>
 struct Overloaded : Ts... {
@@ -71,17 +97,22 @@ constexpr std::array<HudPreferenceKey, visuals::HudElementCount> kHudPreferenceK
 } // namespace
 
 EditorViewModel::EditorViewModel(
-    ports::IPreferencesStore* prefsStore,
-    ports::IWorldPicker*      worldPicker,
-    SubmitDomainAction        submitDomainAction
+    configuration::PreferencesStore* prefsStore,
+    game::Context*                   context,
+    SubmitDomainAction               submitDomainAction
 )
 : mPreferencesStore(prefsStore),
-  mWorldPicker(worldPicker),
+  mGameContext(context),
   mSubmitDomainAction(std::move(submitDomainAction)) {}
 
-void EditorViewModel::setPreferencesStore(ports::IPreferencesStore* prefsStore) { mPreferencesStore = prefsStore; }
+void EditorViewModel::setPreferencesStore(configuration::PreferencesStore* prefsStore) {
+    mPreferencesStore = prefsStore;
+}
 
-void EditorViewModel::setWorldPicker(ports::IWorldPicker* worldPicker) { mWorldPicker = worldPicker; }
+void EditorViewModel::setGameContext(game::Context* context) {
+    mPendingPick = {};
+    mGameContext = context;
+}
 
 void EditorViewModel::setDomainSubmitter(SubmitDomainAction submitDomainAction) {
     mSubmitDomainAction = std::move(submitDomainAction);
@@ -94,8 +125,8 @@ void EditorViewModel::setTimelineActionHandler(TimelineActionHandler handler) {
 void EditorViewModel::setRuntimeCallbacks(RuntimeCallbacks callbacks) { mCallbacks = std::move(callbacks); }
 
 void EditorViewModel::initialize() {
-    ports::EditorLayoutPreferences const prefs =
-        mPreferencesStore ? mPreferencesStore->loadEditorLayout() : ports::EditorLayoutPreferences{};
+    configuration::EditorLayoutPreferences const prefs =
+        mPreferencesStore ? mPreferencesStore->loadEditorLayout() : configuration::EditorLayoutPreferences{};
 
     mLastHistoryEventSeq = 0;
     mLastExportState     = exporting::ExportState::Idle;
@@ -193,7 +224,7 @@ void EditorViewModel::savePreferences() {
     if (!mPreferencesStore) return;
     auto const& s = uiState();
 
-    ports::EditorLayoutPreferences prefs;
+    configuration::EditorLayoutPreferences prefs;
     prefs.detailsWidthRatio              = s.detailsWidthRatio;
     prefs.timelineHeightRatio            = s.timelineHeightRatio;
     prefs.videoAspectRatio               = s.videoAspectRatio;
@@ -214,7 +245,7 @@ void EditorViewModel::savePreferences() {
     if (!s.activeReplayPath.empty()) {
         prefs.timelineViews.insert_or_assign(
             s.activeReplayPath,
-            ports::TimelineViewPreferences{s.timelineZoomScale, s.timelineHorizontalScroll}
+            configuration::TimelineViewPreferences{s.timelineZoomScale, s.timelineHorizontalScroll}
         );
     }
     if (mCallbacks.queryHudElementShown) {
@@ -224,7 +255,7 @@ void EditorViewModel::savePreferences() {
     }
     if (mCallbacks.queryPreviewAudioMuted || mCallbacks.queryPreviewAudioVolume
         || mCallbacks.queryPreviewAudioSilentWhilePaused) {
-        ports::PreviewAudioPreferences audioPrefs;
+        configuration::PreviewAudioPreferences audioPrefs;
         audioPrefs.muted =
             mCallbacks.queryPreviewAudioMuted ? mCallbacks.queryPreviewAudioMuted() : s.previewAudio.muted;
         audioPrefs.volume =
@@ -235,7 +266,7 @@ void EditorViewModel::savePreferences() {
         prefs.previewAudio           = audioPrefs;
     } else if (mCallbacks.queryPreviewAudio) {
         auto const queried = mCallbacks.queryPreviewAudio();
-        prefs.previewAudio = ports::PreviewAudioPreferences{
+        prefs.previewAudio = configuration::PreviewAudioPreferences{
             .muted             = queried.muted,
             .volume            = queried.volume,
             .silentWhilePaused = queried.silentWhilePaused,
@@ -254,6 +285,7 @@ void EditorViewModel::setRecordingIndicatorPosition(configuration::RecordingIndi
 }
 
 void EditorViewModel::resetSession() {
+    mPendingPick = {};
     savePreferences();
 
     mFeedback.clearToast();
@@ -338,7 +370,7 @@ void EditorViewModel::syncDomainState(state::EditorState const& domain, float dt
             if (!s.activeReplayPath.empty()) {
                 s.timelineViewPreferences.insert_or_assign(
                     s.activeReplayPath,
-                    ports::TimelineViewPreferences{s.timelineZoomScale, s.timelineHorizontalScroll}
+                    configuration::TimelineViewPreferences{s.timelineZoomScale, s.timelineHorizontalScroll}
                 );
             }
             s.activeReplayPath = incomingReplayPath;
@@ -367,7 +399,7 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
     std::optional<core::ui::UiScaleTier>                changedUiScaleTier;
     std::optional<core::ui::LayoutPreference>           changedLayoutPref;
     bool                                                notifySimulatedInput = false;
-    std::optional<ports::InputMode>                     changedSimulatedInput;
+    std::optional<core::ui::InputMode>                  changedSimulatedInput;
     std::optional<std::pair<visuals::HudElement, bool>> changedHudElement;
     std::optional<bool>                                 changedAudioMuted;
     std::optional<float>                                changedAudioVolume;
@@ -539,7 +571,7 @@ void EditorViewModel::dispatch(EditorUiAction const& action) {
                     if (!s.activeReplayPath.empty()) {
                         s.timelineViewPreferences.insert_or_assign(
                             s.activeReplayPath,
-                            ports::TimelineViewPreferences{clampedZoom, clampedScroll}
+                            configuration::TimelineViewPreferences{clampedZoom, clampedScroll}
                         );
                     }
                     shouldSavePrefs = act.commit;
@@ -1047,7 +1079,11 @@ std::optional<std::array<int, 3>> EditorViewModel::pickBlock(
     std::array<float, 3> const& direction,
     float                       maxDistance
 ) const {
-    return mWorldPicker ? mWorldPicker->pickBlock(origin, direction, maxDistance) : std::nullopt;
+    if (!mGameContext) return std::nullopt;
+    auto const guard  = game::client::sessionState(*mGameContext).guard;
+    auto const result = raycastBlock(*mGameContext, guard, origin, direction, maxDistance);
+    if (result.state != BlockPickState::Hit) return std::nullopt;
+    return result.blockPos;
 }
 
 std::uint64_t EditorViewModel::requestBlockPick(
@@ -1055,11 +1091,28 @@ std::uint64_t EditorViewModel::requestBlockPick(
     std::array<float, 3> const& direction,
     float                       maxDistance
 ) {
-    return mWorldPicker ? mWorldPicker->requestBlockPick(origin, direction, maxDistance) : 0;
+    if (!mGameContext) return 0;
+    auto const guard   = game::client::sessionState(*mGameContext).guard;
+    auto       promise = std::make_shared<std::promise<BlockPickResult>>();
+    auto const ticket  = game::client::postToGameThread(
+        *mGameContext,
+        guard,
+        [context = mGameContext, guard, origin, direction, maxDistance, promise] {
+            promise->set_value(raycastBlock(*context, guard, origin, direction, maxDistance));
+        },
+        [promise](game::TaskOutcome outcome) {
+            if (outcome != game::TaskOutcome::Executed) promise->set_value({});
+        }
+    );
+    if (!game::isOk(ticket)) return 0;
+    mPendingPick = promise->get_future().share();
+    return ++mPickToken;
 }
 
-ports::BlockPickResult EditorViewModel::pollBlockPick(std::uint64_t token) const {
-    return mWorldPicker ? mWorldPicker->pollBlockPick(token) : ports::BlockPickResult{};
+BlockPickResult EditorViewModel::pollBlockPick(std::uint64_t token) const {
+    if (token != mPickToken || !mPendingPick.valid()) return {};
+    if (mPendingPick.wait_for(std::chrono::seconds{0}) != std::future_status::ready) return {BlockPickState::Pending};
+    return mPendingPick.get();
 }
 
 } // namespace playback::state::editor

@@ -1,12 +1,12 @@
 #include "playback/configuration/ConfigStore.h"
-#include "playback/core/util/StateStore.h"
+#include "playback/utils/StateStore.h"
 #include "playback/editor/ui/components/PopupEscape.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/state/editing/ProjectSerializer.h"
 #include "playback/state/editing/TimelineNavigation.h"
 #include "playback/state/editing/models/SceneVisibility.h"
 #include "playback/state/editing/models/SelectionModel.h"
-#include "playback/state/feedback/FeedbackQueue.h"
+#include "playback/state/FeedbackQueue.h"
 
 #include <limits>
 #include <string>

@@ -2,7 +2,7 @@
 
 #include "playback/platform/windows/game/Services.h"
 #include "playback/platform/windows/game/compat/ClientLevelCompat.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 #include "ll/api/memory/Hook.h"
 
@@ -412,7 +412,11 @@ bool hookChunkMutationBarrier(bool enable) {
                 state.pendingInsertGroupLevel = nullptr;
             }
             captureLock.unlock();
-            ports::logError("Failed to install chunk mutation barrier hooks (rollback succeeded: {})", removed);
+            playback::log::error(
+                game::activeContext(),
+                "Failed to install chunk mutation barrier hooks (rollback succeeded: {})",
+                removed
+            );
             return false;
         }
         return true;
@@ -447,7 +451,11 @@ bool hookChunkMutationBarrier(bool enable) {
             state.pendingInsertGroupLevel = previousPendingInsertGroupLevel;
         }
         captureLock.unlock();
-        ports::logError("Failed to remove chunk mutation barrier hooks (rollback succeeded: {})", restored);
+        playback::log::error(
+            game::activeContext(),
+            "Failed to remove chunk mutation barrier hooks (rollback succeeded: {})",
+            restored
+        );
         return false;
     }
     return true;

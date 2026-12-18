@@ -1,16 +1,15 @@
 #include "playback/screen/RecordControlsHooks.h"
 
-#include "playback/platform/windows/editor/ReplayUI.h"
+#include "playback/Playback.h"
+#include "playback/core/recording/Recorder.h"
 #include "playback/exporting/ExportActivity.h"
-#include "playback/platform/windows/Playback.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
-#include "playback/platform/windows/recording/WindowsRecordingHost.h"
-#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
+#include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/screen/MainMenuHooks.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 #include "playback/profiles/ActiveProfile.h"
-#include "playback/state/recording/RecordingViewModel.h"
+#include "playback/state/RecordingViewModel.h"
 
 #include "ll/api/memory/Hook.h"
 #include "playback/core/i18n/I18n.h"
@@ -46,6 +45,7 @@ detail::ScreenCallbackGate gRecordCallbacks;
 std::atomic<int64_t>       gLastHudSignature{-1};
 
 using core::ui::RecordUiState;
+namespace mc = platform::windows::mc;
 
 [[nodiscard]] core::ui::RecordingIndicatorPosition
 toCoreIndicatorPosition(configuration::RecordingIndicatorPosition pos) noexcept {
@@ -62,20 +62,18 @@ toCoreIndicatorPosition(configuration::RecordingIndicatorPosition pos) noexcept 
 
 // Replay preview, the editor and export all run inside the replay session, which may outlive the replay level.
 [[nodiscard]] bool replayContextActive() {
-    auto* const session = replay::tryActiveReplaySession();
-    auto* const bridge  = replay::tryActiveReplayHookBridge();
-    return Playback::getInstance().isReplayMode() || (session && session->isActive())
-        || (bridge && bridge->isReplayWorldCleanupPending()) || exporting::isExportActivityActive()
+    return !mc::activePlayback().isRunning() || !mc::activeRecorder() || mc::simulationMode().isolated
+        || mc::captureMode() == game::PacketCaptureMode::ReplayRequests || exporting::isExportActivityActive()
         || exporting::isOfflineRenderActivityActive();
 }
 
 [[nodiscard]] bool isThumbnailPending() noexcept {
-    auto const* host = platform::windows::recording::tryActiveRecordingHost();
+    auto const* host = mc::activeRecorder();
     return host && host->isThumbnailPending();
 }
 
 RecordUiState recordUiState() {
-    auto const* host = platform::windows::recording::tryActiveRecordingHost();
+    auto const* host = mc::activeRecorder();
     return core::ui::computeRecordUiState(replayContextActive(), host && host->isActive(), host && host->isPaused());
 }
 
@@ -88,12 +86,12 @@ bool indicatorVisible() {
 }
 
 std::string formatRecordedTime() {
-    auto const* host = platform::windows::recording::tryActiveRecordingHost();
+    auto const* host = mc::activeRecorder();
     return core::ui::formatRecordedDuration(host ? static_cast<int>(host->recordedTicks()) : 0);
 }
 
 int64_t hudSignature() {
-    auto const* host = platform::windows::recording::tryActiveRecordingHost();
+    auto const* host = mc::activeRecorder();
     return core::ui::computeRecordingHudSignature(
         recordUiState(),
         toCoreIndicatorPosition(recordingIndicatorPosition()),
@@ -110,7 +108,10 @@ int64_t hudSignature() {
 }
 
 // The save/cancel flows need the ImGui dialog layer; without it the recorder falls back to a direct save.
-[[nodiscard]] bool recordDialogsAvailable() { return editor::isReplayUiHooked(); }
+[[nodiscard]] bool recordDialogsAvailable() {
+    auto& c = game::activeContext();
+    return c.onOwner() && c.renderer && c.recordingDialog;
+}
 
 // Bedrock stores the dirty predicate independently from the value getter.
 auto alwaysDirty() {
@@ -142,35 +143,35 @@ void registerPauseControls(PauseScreenController& ctrl) {
         ctrl.registerButtonPressedHandler(ctrl._getNameId(std::string(name)), gRecordCallbacks.wrap(handler));
     };
     bindButton(kButtonToggle, [controller](UIPropertyBag*) {
-        auto* host = platform::windows::recording::tryActiveRecordingHost();
+        auto* host = mc::activeRecorder();
         if (!host) return ::ui::ViewRequest::ConsumeEvent;
         switch (recordUiState()) {
         case RecordUiState::Hidden:
             return ::ui::ViewRequest::ConsumeEvent;
         case RecordUiState::Recording:
-            host->pause();
+            if (!host->pause()) return ::ui::ViewRequest::ConsumeEvent;
             break;
         default:
-            host->startOrResume();
+            if (!(host->isPaused() ? host->resume() : host->startRecording())) return ::ui::ViewRequest::ConsumeEvent;
             break;
         }
         return closePauseScreen(*controller);
     });
     bindButton(kButtonFinish, [controller](UIPropertyBag*) {
-        auto* host = platform::windows::recording::tryActiveRecordingHost();
+        auto* host = mc::activeRecorder();
         if (!host || !host->isActive()) return ::ui::ViewRequest::ConsumeEvent;
         if (!recordDialogsAvailable()) {
-            host->stopAndSave();
+            if (!host->stopAndSave()) return ::ui::ViewRequest::ConsumeEvent;
             return closePauseScreen(*controller);
         }
-        if (host->finishToPending()) editor::openRecordingDialog(state::recording::RecordDialogKind::SaveName);
+        if (host->finishToPending()) game::activeContext().recordingDialog->openDialog(state::recording::RecordDialogKind::SaveName);
         return closePauseScreen(*controller);
     });
     bindButton(kButtonCancel, [controller](UIPropertyBag*) {
-        auto* host = platform::windows::recording::tryActiveRecordingHost();
+        auto* host = mc::activeRecorder();
         if (!host || !host->isActive()) return ::ui::ViewRequest::ConsumeEvent;
         if (recordDialogsAvailable()) {
-            editor::openRecordingDialog(state::recording::RecordDialogKind::ConfirmCancel);
+            game::activeContext().recordingDialog->openDialog(state::recording::RecordDialogKind::ConfirmCancel);
         } else {
             host->discard();
         }
@@ -395,19 +396,19 @@ bool gTickHooked{};
 void hookRecordControls(bool enable) {
     if (!enable) {
         if (!platform::windows::tryUnhookRecordControls())
-            ports::logError("Unable to remove all record controls hooks");
+            log::error(game::activeContext(), "Unable to remove all record controls hooks");
         return;
     }
     if (!gRecordCallbacks.active() && !gRecordCallbacks.idle()) {
-        ports::logError("Cannot reactivate recording controls while previous callbacks are outstanding");
+        log::error(game::activeContext(), "Cannot reactivate recording controls while previous callbacks are outstanding");
         return;
     }
     if (!gPauseHooked) gPauseHooked = installPauseRegisterEventsHook();
     if (!gHudHooked) gHudHooked = installHudRegisterEventsHook();
     if (!gTickHooked) gTickHooked = HudRecordIndicatorTickHook::hook() == 0;
     gRecordCallbacks.open();
-    if (!gPauseHooked) ports::logWarn("Pause-menu recording controls are unavailable");
-    if (!gHudHooked || !gTickHooked) ports::logWarn("Recording indicator is unavailable");
+    if (!gPauseHooked) log::warn(game::activeContext(), "Pause-menu recording controls are unavailable");
+    if (!gHudHooked || !gTickHooked) log::warn(game::activeContext(), "Recording indicator is unavailable");
 }
 
 } // namespace playback::screen

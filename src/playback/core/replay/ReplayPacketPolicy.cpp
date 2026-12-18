@@ -1,7 +1,7 @@
 #include "playback/core/replay/ReplayPacketPolicy.h"
 
+#include "playback/core/protocol/PacketCodec.h"
 #include "playback/core/protocol/PacketIds.h"
-#include "playback/ports/PacketCodec.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -53,7 +53,7 @@ bool isSeekParticlePacket(uint16_t packetId, std::string_view payload) noexcept 
     case PacketIds::SpawnParticleEffect:
         return true;
     case PacketIds::LevelEvent: {
-        auto const event = ports::packetCodec().parseLevelEvent(payload);
+        auto const event = protocol::parseLevelEvent(payload);
         return event && isTransientParticleLevelEventId(event->eventId);
     }
     case PacketIds::LevelEventGeneric: {
@@ -85,7 +85,7 @@ bool shouldDropPacketDuringSeekCatchUp(uint16_t packetId, std::string_view paylo
     case PacketIds::SetActorMotion:
         return true;
     case PacketIds::LevelEvent: {
-        auto const event = ports::packetCodec().parseLevelEvent(payload);
+        auto const event = protocol::parseLevelEvent(payload);
         return event && isTransientLevelEventId(event->eventId);
     }
     case PacketIds::LevelEventGeneric: {
@@ -115,7 +115,7 @@ bool isSnapshotImmediateGamePacket(uint16_t packetId, std::string_view payload) 
         return true;
     }
     if (packetId == PacketIds::LevelEvent) {
-        if (auto const event = ports::packetCodec().parseLevelEvent(payload)) {
+        if (auto const event = protocol::parseLevelEvent(payload)) {
             auto const eventId = event->eventId;
             return eventId == kLevelEventStartRaining || eventId == kLevelEventStopRaining
                 || eventId == kLevelEventStartThunderstorm || eventId == kLevelEventStopThunderstorm;

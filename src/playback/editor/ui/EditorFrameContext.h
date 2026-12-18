@@ -4,7 +4,6 @@
 #include "playback/core/ui/GestureRecognizer.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/editor/graphics/ReplayUILayout.h"
-#include "playback/ports/IWorldPicker.h"
 #include "playback/state/EditorAction.h"
 #include "playback/state/EditorState.h"
 #include "playback/state/editor/EditorUiAction.h"
@@ -36,8 +35,6 @@ struct EditorFrameContext {
     }
 
     [[nodiscard]] std::shared_ptr<state::editing::model::EditorStateExt const> project() const { return state.project; }
-
-    [[nodiscard]] ports::IWorldPicker* worldPicker() const noexcept { return vm.worldPicker(); }
 };
 
 } // namespace playback::editor::ui

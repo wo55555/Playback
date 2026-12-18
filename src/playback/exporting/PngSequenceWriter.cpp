@@ -2,8 +2,9 @@
 
 #include "EncoderCatalog.h"
 #include "FrameWriterUtils.h"
-#include "playback/ports/ImageCodec.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/io/FilePublication.h"
+#include "playback/media/ImageCodec.h"
+#include "playback/utils/Log.h"
 
 #include <algorithm>
 #include <chrono>
@@ -124,7 +125,7 @@ struct PngSequenceWriter::Impl {
         std::error_code ec;
         if (!fs::is_directory(fs::symlink_status(mStageDir, ec))) return ExportError::WriteFailed;
         if (!outputExisted) {
-            if (!ports::publishDirectoryNoReplace(mStageDir, directory, ec)) {
+            if (!io::publishDirectoryNoReplace(mStageDir, directory, ec)) {
                 return ec == std::errc::file_exists ? ExportError::OutputExists : ExportError::WriteFailed;
             }
             stagedNames.clear();
@@ -140,7 +141,7 @@ struct PngSequenceWriter::Impl {
                     || !fs::is_regular_file(fs::symlink_status(src, ec))) {
                     return ExportError::WriteFailed;
                 }
-                if (!ports::publishFileNoReplace(src, dst, ec)) {
+                if (!io::publishFileNoReplace(src, dst, ec)) {
                     return ec == std::errc::file_exists ? ExportError::OutputExists : ExportError::WriteFailed;
                 }
                 stagedNames.pop_front();
@@ -210,21 +211,19 @@ struct PngSequenceWriter::Impl {
             std::error_code ec;
             bool            wroteFrame{};
             if (std::filesystem::is_directory(std::filesystem::symlink_status(mStageDir, ec))) {
-                if (auto* file = ports::openExclusiveBinaryFile(output, ec)) {
+                if (auto* file = io::openExclusiveBinaryFile(output, ec)) {
                     std::unique_ptr<std::FILE, decltype(&std::fclose)> guard(file, &std::fclose);
                     stagedNames.push_back(output.filename());
                     pngBytes.clear();
-                    auto* codec = ports::tryImageCodec();
                     try {
-                        wroteFrame = codec
-                                  && codec->encodeRgbaPngToBytes(
-                                      item.frame.width,
-                                      item.frame.height,
-                                      rgba.data(),
-                                      item.frame.width * 4,
-                                      pngBytes,
-                                      requireAlpha
-                                  );
+                        wroteFrame = media::encodeRgbaPngToBytes(
+                            item.frame.width,
+                            item.frame.height,
+                            rgba.data(),
+                            item.frame.width * 4,
+                            pngBytes,
+                            requireAlpha
+                        );
                     } catch (...) {
                         wroteFrame = false;
                     }
@@ -344,7 +343,8 @@ FrameWriterSubmitResult PngSequenceWriter::trySubmit(visuals::CapturedFrame& fra
         mImpl->frameWidth  = frame.width;
         mImpl->frameHeight = frame.height;
     } else if (frame.width != mImpl->frameWidth || frame.height != mImpl->frameHeight) {
-        ports::logError(
+        log::error(
+            game::activeContext(),
             "PNG export frame dimensions changed (frame={}, expected={}x{}, actual={}x{}, rowPitch={}, format={}, "
             "source={}x{}, samples={}, resource=0x{:X})",
             frame.ticket.frameIndex,

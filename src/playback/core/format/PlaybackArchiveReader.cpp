@@ -288,11 +288,11 @@ private:
 
 } // namespace
 
-bool PlaybackArchiveReader::open(ports::IZipArchive& zip, std::filesystem::path const& filePath, std::string* error) {
+bool PlaybackArchiveReader::open(std::filesystem::path const& filePath, std::string* error) {
     close();
 
     std::string readError;
-    auto const  metaBytes = zip.readEntry(filePath, "metadata.json", kMaxArchiveMetaBytes, &readError);
+    auto const  metaBytes = playback::io::readEntry(filePath, "metadata.json", kMaxArchiveMetaBytes, &readError);
     if (!metaBytes) {
         setReaderError(
             error,
@@ -333,7 +333,7 @@ bool PlaybackArchiveReader::open(ports::IZipArchive& zip, std::filesystem::path 
     } else {
         for (int idx = 0;; ++idx) {
             std::string probeName = "chunk_" + std::to_string(idx) + ".bin";
-            if (!zip.hasEntry(filePath, probeName)) {
+            if (!playback::io::hasEntry(filePath, probeName)) {
                 break;
             }
             chunks.push_back(
@@ -352,10 +352,9 @@ bool PlaybackArchiveReader::open(ports::IZipArchive& zip, std::filesystem::path 
         return false;
     }
 
-    mZip        = &zip;
-    mFilePath   = filePath;
-    mMeta       = std::move(parsedMeta);
-    mChunks     = std::move(chunks);
+    mFilePath = filePath;
+    mMeta     = std::move(parsedMeta);
+    mChunks   = std::move(chunks);
     mSnapshotContexts.assign(mChunks.size(), PlaybackSnapshotContext{});
     mTotalTicks = mMeta.totalTicks > 0 ? mMeta.totalTicks : static_cast<int>(runningTick);
 
@@ -374,7 +373,8 @@ bool PlaybackArchiveReader::open(ports::IZipArchive& zip, std::filesystem::path 
 
     for (std::size_t idx = 1; idx < mChunks.size(); ++idx) {
         std::string readError;
-        auto const  chunkBytes = zip.readEntry(filePath, mChunks[idx].name, kMaxArchiveChunkOrCacheBytes, &readError);
+        auto const  chunkBytes =
+            playback::io::readEntry(filePath, mChunks[idx].name, kMaxArchiveChunkOrCacheBytes, &readError);
         if (!chunkBytes) {
             continue;
         }
@@ -396,7 +396,6 @@ bool PlaybackArchiveReader::open(ports::IZipArchive& zip, std::filesystem::path 
 
 void PlaybackArchiveReader::close() {
     mIsOpen = false;
-    mZip    = nullptr;
     mFilePath.clear();
     mMeta           = {};
     mInitialContext = {};
@@ -621,7 +620,7 @@ bool PlaybackArchiveReader::readNextTick(ReplayTickBatch& outBatch, bool& reache
 
 std::vector<int> PlaybackArchiveReader::scanDimensionTransitionTicks(std::string* error) {
     std::vector<int> transitions;
-    if (!mIsOpen || mZip == nullptr) {
+    if (!mIsOpen) {
         setReaderError(error, "PlaybackArchiveReader: archive is not open");
         return transitions;
     }
@@ -643,7 +642,8 @@ std::vector<int> PlaybackArchiveReader::scanDimensionTransitionTicks(std::string
     for (std::size_t idx = 0; idx < mChunks.size(); ++idx) {
         ChunkDescriptor const& chunk = mChunks[idx];
         std::string            readError;
-        auto const chunkBytes = mZip->readEntry(mFilePath, chunk.name, kMaxArchiveChunkOrCacheBytes, &readError);
+        auto const             chunkBytes =
+            playback::io::readEntry(mFilePath, chunk.name, kMaxArchiveChunkOrCacheBytes, &readError);
         if (!chunkBytes) {
             setReaderError(
                 error,
@@ -764,14 +764,14 @@ bool PlaybackArchiveReader::seekToTick(
 }
 
 bool PlaybackArchiveReader::openChunk(int chunkIndex, std::string* error) {
-    if (mZip == nullptr || chunkIndex < 0 || chunkIndex >= static_cast<int>(mChunks.size())) {
+    if (chunkIndex < 0 || chunkIndex >= static_cast<int>(mChunks.size())) {
         setReaderError(error, "PlaybackArchiveReader: invalid chunk index");
         return false;
     }
 
     std::string const& chunkName = mChunks[static_cast<std::size_t>(chunkIndex)].name;
     std::string        readError;
-    auto const         chunkBytes = mZip->readEntry(mFilePath, chunkName, kMaxArchiveChunkOrCacheBytes, &readError);
+    auto const chunkBytes = playback::io::readEntry(mFilePath, chunkName, kMaxArchiveChunkOrCacheBytes, &readError);
     if (!chunkBytes) {
         setReaderError(
             error,
@@ -843,20 +843,20 @@ bool PlaybackArchiveReader::loadNextCacheSlice(
     std::string*         error
 ) {
     outNotFound = false;
-    if (mZip == nullptr) {
-        setReaderError(error, "PlaybackArchiveReader: ZIP backend is unavailable");
+    if (!mIsOpen) {
+        setReaderError(error, "PlaybackArchiveReader: archive is not open");
         return false;
     }
 
     std::string entryName = std::string(directoryName) + "/" + std::to_string(state.nextSliceIndex) + ".bin";
-    auto        result    = mZip->readEntryDetailed(mFilePath, entryName, kMaxArchiveChunkOrCacheBytes);
-    bool const  legacy    = result.status == ports::ZipEntryReadStatus::NotFound && state.nextSliceIndex == 0;
+    auto        result    = playback::io::readEntryDetailed(mFilePath, entryName, kMaxArchiveChunkOrCacheBytes);
+    bool const  legacy    = result.status == playback::io::ZipEntryReadStatus::NotFound && state.nextSliceIndex == 0;
     if (legacy) {
         entryName = entryName == "sub_chunk_caches/0.bin" ? "sub_chunk_cache" : "level_chunk_cache";
-        result    = mZip->readEntryDetailed(mFilePath, entryName, kMaxArchiveChunkOrCacheBytes);
+        result    = playback::io::readEntryDetailed(mFilePath, entryName, kMaxArchiveChunkOrCacheBytes);
     }
-    if (result.status != ports::ZipEntryReadStatus::Ok) {
-        outNotFound = result.status == ports::ZipEntryReadStatus::NotFound;
+    if (result.status != playback::io::ZipEntryReadStatus::Ok) {
+        outNotFound = result.status == playback::io::ZipEntryReadStatus::NotFound;
         setReaderError(
             error,
             result.error.empty() ? "PlaybackArchiveReader: failed to read " + entryName : std::move(result.error)

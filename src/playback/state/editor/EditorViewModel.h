@@ -1,25 +1,32 @@
 #pragma once
 
+#include "playback/configuration/PreferencesStore.h"
 #include "playback/core/ui/DisplayMetrics.h"
-#include "playback/core/util/StateStore.h"
+#include "playback/core/ui/HostTypes.h"
+#include "playback/utils/StateStore.h"
 #include "playback/exporting/ExportTypes.h"
-#include "playback/ports/IPreferencesStore.h"
-#include "playback/ports/IWorldPicker.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/game/System.h"
 #include "playback/state/EditorAction.h"
 #include "playback/state/EditorState.h"
 #include "playback/state/editor/EditorUiAction.h"
 #include "playback/state/editor/EditorUiState.h"
-#include "playback/state/feedback/FeedbackQueue.h"
+#include "playback/state/FeedbackQueue.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <optional>
 #include <string>
 
 namespace playback::state::editor {
+
+enum class BlockPickState { Miss, Pending, Hit };
+struct BlockPickResult {
+    BlockPickState     state{BlockPickState::Miss};
+    std::array<int, 3> blockPos{};
+};
 
 class EditorViewModel {
 public:
@@ -29,7 +36,7 @@ public:
     struct RuntimeCallbacks {
         std::function<void(core::ui::UiScaleTier)>                     onUiScaleTierChanged;
         std::function<void(core::ui::LayoutPreference)>                onLayoutPreferenceChanged;
-        std::function<void(std::optional<ports::InputMode>)>           onSimulatedInputModeChanged;
+        std::function<void(std::optional<core::ui::InputMode>)>        onSimulatedInputModeChanged;
         std::function<void(visuals::HudElement, bool)>                 onHudElementShownChanged;
         std::function<bool(visuals::HudElement)>                       queryHudElementShown;
         std::function<void(bool)>                                      onPreviewAudioMutedChanged;
@@ -47,13 +54,13 @@ public:
     };
 
     explicit EditorViewModel(
-        ports::IPreferencesStore* prefsStore         = nullptr,
-        ports::IWorldPicker*      worldPicker        = nullptr,
-        SubmitDomainAction        submitDomainAction = {}
+        configuration::PreferencesStore* prefsStore         = nullptr,
+        game::Context*                   context            = nullptr,
+        SubmitDomainAction               submitDomainAction = {}
     );
 
-    void setPreferencesStore(ports::IPreferencesStore* prefsStore);
-    void setWorldPicker(ports::IWorldPicker* worldPicker);
+    void setPreferencesStore(configuration::PreferencesStore* prefsStore);
+    void setGameContext(game::Context* context);
     void setDomainSubmitter(SubmitDomainAction submitDomainAction);
     void setTimelineActionHandler(TimelineActionHandler handler);
     void setRuntimeCallbacks(RuntimeCallbacks callbacks);
@@ -73,19 +80,19 @@ public:
     [[nodiscard]] state::editing::model::SelectionModel&       selection() noexcept;
     [[nodiscard]] state::editing::model::SelectionModel const& selection() const noexcept;
 
-    [[nodiscard]] ports::IWorldPicker* worldPicker() const noexcept { return mWorldPicker; }
-
     [[nodiscard]] std::optional<std::array<int, 3>>
     pickBlock(std::array<float, 3> const& origin, std::array<float, 3> const& direction, float maxDistance) const;
 
     [[nodiscard]] std::uint64_t
     requestBlockPick(std::array<float, 3> const& origin, std::array<float, 3> const& direction, float maxDistance);
 
-    [[nodiscard]] ports::BlockPickResult pollBlockPick(std::uint64_t token) const;
+    [[nodiscard]] BlockPickResult pollBlockPick(std::uint64_t token) const;
 
 private:
-    ports::IPreferencesStore*             mPreferencesStore{nullptr};
-    ports::IWorldPicker*                  mWorldPicker{nullptr};
+    configuration::PreferencesStore*      mPreferencesStore{nullptr};
+    game::Context*                        mGameContext{nullptr};
+    std::uint64_t                         mPickToken{};
+    std::shared_future<BlockPickResult>   mPendingPick;
     SubmitDomainAction                    mSubmitDomainAction;
     TimelineActionHandler                 mTimelineActionHandler;
     RuntimeCallbacks                      mCallbacks{};

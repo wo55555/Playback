@@ -1,15 +1,10 @@
 #include "playback/core/format/ByteBuffer.h"
 #include "playback/core/protocol/PacketIds.h"
 #include "playback/core/protocol/ReplayIdentityConstants.h"
-#include "playback/core/recording/GameRuntimeRecordingBackend.h"
 #include "playback/core/recording/LocalPlayerRemap.h"
 #include "playback/core/recording/PassiveWorldCache.h"
-#include "playback/core/replay/GameRuntimeReplayBackend.h"
-#include "playback/core/replay/ReplayWorldSpec.h"
 #include "playback/ports/PacketCodec.h"
 #include "testing/fake_packet_codec.h"
-#include "testing/fakes/fake_game_runtime.h"
-#include "testing/fakes/fake_platform_host.h"
 #include "testing/test_framework.h"
 
 #include <array>
@@ -338,49 +333,6 @@ TEST(LocalPlayerRemapParityTest, RuntimeListsItemsAndEmotePrivacy) {
     expectRemap(P::TakeItemActor, buildRuntimeIdPayload(7, actor), buildRuntimeIdPayload(kTargetR, actor));
 }
 
-TEST(LocalPlayerRemapIntegrationTest, RecordingFiltersAll31Packets) {
-    ScopedFakePacketCodec           scopedCodec;
-    testing::fakes::FakeGameRuntime runtime;
-    GameRuntimeRecordingBackend     backend(runtime);
-    auto                            start = buildStartGamePayload(42, 7);
-    auto                            list  = buildPlayerListAddPayload(kLocalUuid, 42, "Local", "");
-    EXPECT_FALSE(backend.filterObservedPacket(P::StartGame, start));
-    ASSERT_TRUE(backend.filterObservedPacket(P::PlayerList, list));
-    for (auto const& entry : kLocalPlayerRemapPackets) {
-        if (entry.packetId == P::StartGame) {
-            continue;
-        }
-        auto input = fixture(entry.packetId, false);
-        EXPECT_TRUE(backend.filterObservedPacket(entry.packetId, input));
-        EXPECT_EQ(input, fixture(entry.packetId, true));
-    }
-}
-
-TEST(LocalPlayerRemapIntegrationTest, ReplayTrustsSkinBeforeInjectionAndPreservesFallback) {
-    ScopedFakePacketCodec                  scopedCodec;
-    testing::fakes::FakePlatformHost       host;
-    testing::fakes::ScopedFakePlatformHost scopedHost(host);
-    testing::fakes::FakeGameRuntime        runtime;
-    runtime.worldsRoot                         = "memory/worlds";
-    runtime.inWorld                            = false;
-    runtime.onGameThread                       = true;
-    runtime.caps.worldLaunch                   = true;
-    runtime.caps.packetReplay                  = true;
-    runtime.dimensionSnapshot.localDimensionId = 0;
-    core::replay::GameRuntimeReplayBackend backend(runtime);
-    ASSERT_TRUE(backend.enterReplayWorld({}, nullptr));
-    runtime.inWorld = true;
-    backend.tickWorldLifecycle(0.25f);
-    backend.tickWorldLifecycle(0.25f);
-    backend.applyGamePacket(P::PlayerSkin, buildPlayerSkinPayload(kLocalUuid, false, "skin"));
-    backend.applyGamePacket(P::PlayerSkin, buildPlayerSkinPayload(kOtherUuid, true, "other"));
-    backend.tickWorldLifecycle(0.05f);
-    ASSERT_EQ(runtime.injectedPackets.size(), 2u);
-    EXPECT_EQ(runtime.injectedPackets[0].first, P::PlayerSkin);
-    EXPECT_EQ(runtime.injectedPackets[0].second, buildPlayerSkinPayload(kLocalUuid, true, "skin"));
-    EXPECT_EQ(runtime.injectedPackets[1].second, buildPlayerSkinPayload(kOtherUuid, true, "other"));
-}
-
 TEST(LocalPlayerRemapTableTest, ConstexprTableHas33StrictlyAscendingUniqueEntries) {
     static_assert(kLocalPlayerRemapPackets.size() == 33);
     static_assert(findLocalPlayerRemapDescriptor(protocol::PacketIds::StartGame) != nullptr);
@@ -537,142 +489,9 @@ TEST(LocalPlayerRemapHelpersTest, RemapIdentityHelpersAndPrivacyScrubbing) {
     EXPECT_TRUE(playerName.empty());
 }
 
-TEST(LocalPlayerRemapIntegrationTest, DefersMissingSourceAndPassesConfirmedRemotePacketsUnchanged) {
-    ScopedFakePacketCodec           scopedCodec;
-    testing::fakes::FakeGameRuntime runtime;
-    GameRuntimeRecordingBackend     backend(runtime);
-
-    std::string const origSkin   = buildPlayerSkinPayload(kLocalUuid, false, "skin_tail");
-    std::string const origRemove = buildUniqueIdPayload(42, "rem_tail");
-    std::string const origAction = buildRuntimeIdPayload(7, "act_tail");
-
-    std::string skinBeforeSource   = origSkin;
-    std::string removeBeforeSource = origRemove;
-    std::string actionBeforeSource = origAction;
-
-    EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::PlayerSkin, skinBeforeSource));
-    EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::RemoveActor, removeBeforeSource));
-    EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::PlayerAction, actionBeforeSource));
-    EXPECT_EQ(backend.sensitivePacketStats().deferredCount, 3u);
-    std::vector<format::SerializedPacket> packets;
-    std::vector<std::string>              chunks;
-    backend.flushDeferredTerrainBeforeTick(packets, chunks);
-    EXPECT_TRUE(packets.empty());
-
-    std::string sgPayload = buildStartGamePayload(42, 7);
-    EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::StartGame, sgPayload));
-    std::string localPl = buildPlayerListAddPayload(kLocalUuid, 42, "Local", "pl_tail");
-    EXPECT_TRUE(backend.filterObservedPacket(protocol::PacketIds::PlayerList, localPl));
-
-    backend.flushDeferredTerrainBeforeTick(packets, chunks);
-    ASSERT_EQ(packets.size(), 3u);
-    EXPECT_EQ(packets[0].packetId, protocol::PacketIds::PlayerSkin);
-    EXPECT_EQ(packets[0].payload, buildPlayerSkinPayload(protocol::kSyntheticRecordedPlayerUuid, false, "skin_tail"));
-    EXPECT_EQ(packets[1].packetId, protocol::PacketIds::RemoveActor);
-    EXPECT_EQ(packets[1].payload, buildUniqueIdPayload(protocol::kRecordedPlayerUniqueId, "rem_tail"));
-    EXPECT_EQ(packets[2].packetId, protocol::PacketIds::PlayerAction);
-    EXPECT_EQ(packets[2].payload, buildRuntimeIdPayload(protocol::kRecordedPlayerRuntimeId, "act_tail"));
-    EXPECT_EQ(backend.sensitivePacketStats().flushedRemappedCount, 3u);
-
-    std::string const otherSkinOrig   = buildPlayerSkinPayload(kOtherUuid, true, "other_skin");
-    std::string const otherRemoveOrig = buildUniqueIdPayload(999, "other_rem");
-    std::string const otherActionOrig = buildRuntimeIdPayload(888, "other_act");
-    std::string const otherPlOrig     = buildPlayerListAddPayload(kOtherUuid, 999, "Other", "other_pl");
-
-    std::string otherSkin   = otherSkinOrig;
-    std::string otherRemove = otherRemoveOrig;
-    std::string otherAction = otherActionOrig;
-    std::string otherPl     = otherPlOrig;
-
-    EXPECT_TRUE(backend.filterObservedPacket(protocol::PacketIds::PlayerSkin, otherSkin));
-    EXPECT_TRUE(backend.filterObservedPacket(protocol::PacketIds::RemoveActor, otherRemove));
-    EXPECT_TRUE(backend.filterObservedPacket(protocol::PacketIds::PlayerAction, otherAction));
-    EXPECT_TRUE(backend.filterObservedPacket(protocol::PacketIds::PlayerList, otherPl));
-
-    EXPECT_EQ(otherSkin, otherSkinOrig);
-    EXPECT_EQ(otherRemove, otherRemoveOrig);
-    EXPECT_EQ(otherAction, otherActionOrig);
-    EXPECT_EQ(otherPl, otherPlOrig);
-}
-
-TEST(LocalPlayerRemapIntegrationTest, LatePlayerListCompletesUuidAndEnablesLiveRemap) {
-    ScopedFakePacketCodec           scopedCodec;
-    testing::fakes::FakeGameRuntime runtime;
-    GameRuntimeRecordingBackend     backend(runtime);
-
-    // StartGame provides U and R, leaving G (sourceUuid) unset until PlayerList arrives.
-    std::string sgPayload = buildStartGamePayload(42, 7);
-    EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::StartGame, sgPayload));
-
-    std::string const origSkin    = buildPlayerSkinPayload(kLocalUuid, false, "skin_tail");
-    std::string       earlySkin   = origSkin;
-    auto const        remote      = buildPlayerSkinPayload(kOtherUuid, true, "remote");
-    auto              earlyRemote = remote;
-    EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::PlayerSkin, earlySkin));
-    EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::PlayerSkin, earlyRemote));
-    EXPECT_EQ(backend.sensitivePacketStats().deferredCount, 2u);
-    std::vector<format::SerializedPacket> packets;
-    std::vector<std::string>              chunks;
-    backend.flushDeferredTerrainBeforeTick(packets, chunks);
-    EXPECT_TRUE(packets.empty());
-
-    // Late PlayerList completes G and is itself remapped.
-    std::string plPayload = buildPlayerListAddPayload(kLocalUuid, 42, "Local", "pl_tail");
-    EXPECT_TRUE(backend.filterObservedPacket(protocol::PacketIds::PlayerList, plPayload));
-    std::vector<ports::PlayerListEntrySummary> plEntries;
-    ASSERT_TRUE(ports::packetCodec().parsePlayerListEntries(plPayload, plEntries));
-    ASSERT_EQ(plEntries.size(), 1u);
-    EXPECT_TRUE(plEntries[0].uuid == protocol::kSyntheticRecordedPlayerUuid);
-    EXPECT_EQ(plEntries[0].uniqueId, protocol::kRecordedPlayerUniqueId);
-
-    backend.flushDeferredTerrainBeforeTick(packets, chunks);
-    ASSERT_EQ(packets.size(), 2u);
-    EXPECT_EQ(packets[0].payload, buildPlayerSkinPayload(protocol::kSyntheticRecordedPlayerUuid, false, "skin_tail"));
-    EXPECT_EQ(packets[1].payload, remote);
-    EXPECT_EQ(backend.sensitivePacketStats().flushedRemappedCount, 1u);
-    EXPECT_EQ(backend.sensitivePacketStats().flushedRemoteCount, 1u);
-
-    // Subsequent PlayerSkin, RemoveActor, and PlayerAction remap to recorded local IDs.
-    std::string liveSkin = origSkin;
-    EXPECT_TRUE(backend.filterObservedPacket(protocol::PacketIds::PlayerSkin, liveSkin));
-    EXPECT_EQ(liveSkin, buildPlayerSkinPayload(protocol::kSyntheticRecordedPlayerUuid, false, "skin_tail"));
-
-    std::string liveRemove = buildUniqueIdPayload(42, "rem_tail");
-    EXPECT_TRUE(backend.filterObservedPacket(protocol::PacketIds::RemoveActor, liveRemove));
-    EXPECT_EQ(liveRemove, buildUniqueIdPayload(protocol::kRecordedPlayerUniqueId, "rem_tail"));
-
-    std::string liveAction = buildRuntimeIdPayload(7, "act_tail");
-    EXPECT_TRUE(backend.filterObservedPacket(protocol::PacketIds::PlayerAction, liveAction));
-    EXPECT_EQ(liveAction, buildRuntimeIdPayload(protocol::kRecordedPlayerRuntimeId, "act_tail"));
-}
-
-TEST(LocalPlayerRemapIntegrationTest, StopDropsUnresolvedPacketsBeforeIdentityArrives) {
-    ScopedFakePacketCodec                  scopedCodec;
-    testing::fakes::FakePlatformHost       host;
-    testing::fakes::ScopedFakePlatformHost scopedHost(host);
-    testing::fakes::FakeGameRuntime        runtime;
-    GameRuntimeRecordingBackend            backend(runtime);
-    backend.onRecordingStarted({}, {});
-    auto skin = buildPlayerSkinPayload(kLocalUuid, false, "skin");
-    EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::PlayerSkin, skin));
-    EXPECT_EQ(backend.sensitivePacketStats().deferredCount, 1u);
-    backend.onRecordingStopped();
-    EXPECT_EQ(backend.sensitivePacketStats().droppedUnresolvedCount, 1u);
-    auto start = buildStartGamePayload(42, 7);
-    auto list  = buildPlayerListAddPayload(kLocalUuid, 42, "Local", "pl_tail");
-    EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::StartGame, start));
-    EXPECT_TRUE(backend.filterObservedPacket(protocol::PacketIds::PlayerList, list));
-    std::vector<format::SerializedPacket> packets;
-    std::vector<std::string>              chunks;
-    backend.flushDeferredTerrainBeforeTick(packets, chunks);
-    EXPECT_TRUE(packets.empty());
-}
-
-TEST(LocalPlayerRemapIntegrationTest, PassiveWorldCacheSnapshotMatchesLiveStreamAndRetainsOriginals) {
-    ScopedFakePacketCodec           scopedCodec;
-    testing::fakes::FakeGameRuntime runtime;
-    GameRuntimeRecordingBackend     backend(runtime);
-    PassiveWorldCache               cache;
+TEST(LocalPlayerRemapIntegrationTest, PassiveWorldCacheRemapsSnapshotAndRetainsOriginals) {
+    ScopedFakePacketCodec scopedCodec;
+    PassiveWorldCache     cache;
 
     std::string const sgPayload     = buildStartGamePayload(42, 7);
     std::string const localPlOrig   = buildPlayerListAddPayload(kLocalUuid, 42, "Local", "pl_tail");
@@ -689,32 +508,22 @@ TEST(LocalPlayerRemapIntegrationTest, PassiveWorldCacheSnapshotMatchesLiveStream
     EXPECT_EQ(unresolved.droppedUnresolvedSnapshotPackets, 4u);
     cache.observePacket(protocol::PacketIds::StartGame, sgPayload);
 
-    std::string liveSg = sgPayload;
-    EXPECT_FALSE(backend.filterObservedPacket(protocol::PacketIds::StartGame, liveSg));
-    std::string liveLocalPl   = localPlOrig;
-    std::string liveOtherPl   = otherPlOrig;
-    std::string liveLocalSkin = localSkinOrig;
-    std::string liveOtherSkin = otherSkinOrig;
-    EXPECT_TRUE(backend.filterObservedPacket(protocol::PacketIds::PlayerList, liveLocalPl));
-    EXPECT_TRUE(backend.filterObservedPacket(protocol::PacketIds::PlayerList, liveOtherPl));
-    EXPECT_TRUE(backend.filterObservedPacket(protocol::PacketIds::PlayerSkin, liveLocalSkin));
-    EXPECT_TRUE(backend.filterObservedPacket(protocol::PacketIds::PlayerSkin, liveOtherSkin));
+    auto const localPl   = ports::packetCodec().remapLocalPlayerPacket(P::PlayerList, localPlOrig, kSpec);
+    auto const localSkin = ports::packetCodec().remapLocalPlayerPacket(P::PlayerSkin, localSkinOrig, kSpec);
+    ASSERT_EQ(localPl.status, ports::LocalPlayerRemapStatus::Remapped);
+    ASSERT_EQ(localSkin.status, ports::LocalPlayerRemapStatus::Remapped);
 
     PassiveWorldSnapshot const snap1 = cache.collectSnapshot();
     EXPECT_EQ(snap1.droppedUnresolvedSnapshotPackets, 0u);
-    EXPECT_EQ(liveOtherPl, otherPlOrig);
-    EXPECT_EQ(liveOtherSkin, otherSkinOrig);
-    EXPECT_NE(liveLocalPl, localPlOrig);
-    EXPECT_NE(liveLocalSkin, localSkinOrig);
     ASSERT_EQ(snap1.snapshotGamePackets.size(), 4u);
     EXPECT_EQ(snap1.snapshotGamePackets[0].packetId, protocol::PacketIds::PlayerList);
-    EXPECT_EQ(snap1.snapshotGamePackets[0].payload, liveLocalPl);
+    EXPECT_EQ(snap1.snapshotGamePackets[0].payload, localPl.payload);
     EXPECT_EQ(snap1.snapshotGamePackets[1].packetId, protocol::PacketIds::PlayerList);
-    EXPECT_EQ(snap1.snapshotGamePackets[1].payload, liveOtherPl);
+    EXPECT_EQ(snap1.snapshotGamePackets[1].payload, otherPlOrig);
     EXPECT_EQ(snap1.snapshotGamePackets[2].packetId, protocol::PacketIds::PlayerSkin);
-    EXPECT_EQ(snap1.snapshotGamePackets[2].payload, liveLocalSkin);
+    EXPECT_EQ(snap1.snapshotGamePackets[2].payload, localSkin.payload);
     EXPECT_EQ(snap1.snapshotGamePackets[3].packetId, protocol::PacketIds::PlayerSkin);
-    EXPECT_EQ(snap1.snapshotGamePackets[3].payload, liveOtherSkin);
+    EXPECT_EQ(snap1.snapshotGamePackets[3].payload, otherSkinOrig);
 
     // Collecting again produces identical output, proving cached packets remain un-remapped.
     PassiveWorldSnapshot const snap2 = cache.collectSnapshot();
@@ -937,7 +746,7 @@ struct ScopedPlayerListSkinTrustCodec {
     ports::IPacketCodec*     mPrevious{nullptr};
 };
 
-TEST(LocalPlayerRemapIntegrationTest, DropsCorruptedSensitivePacketsInRecordingAndSnapshot) {
+TEST(LocalPlayerRemapIntegrationTest, RejectsCorruptedSensitivePacketsInCodecAndSnapshot) {
     ScopedFakePacketCodec scopedCodec;
     auto const&           codec = ports::packetCodec();
 
@@ -966,20 +775,9 @@ TEST(LocalPlayerRemapIntegrationTest, DropsCorruptedSensitivePacketsInRecordingA
         ports::LocalPlayerRemapStatus::Failed
     );
 
-    testing::fakes::FakeGameRuntime runtime;
-    GameRuntimeRecordingBackend     backend(runtime);
-    std::string                     start     = buildStartGamePayload(42, 7);
-    std::string const               validList = buildPlayerListAddPayload(kLocalUuid, 42, "Local", "");
-    std::string                     liveList  = validList;
-    EXPECT_FALSE(backend.filterObservedPacket(P::StartGame, start));
-    ASSERT_TRUE(backend.filterObservedPacket(P::PlayerList, liveList));
-
-    for (auto const& [id, payload] : std::array<std::pair<uint16_t, std::string_view>, 4>{
-             {{P::PlayerList, badList}, {P::AddPlayer, badAddPlayer}, {P::Emote, badEmote}, {P::PlayerSkin, badSkin}}
-    }) {
-        std::string copy(payload);
-        EXPECT_FALSE(backend.filterObservedPacket(id, copy));
-    }
+    auto const validList = buildPlayerListAddPayload(kLocalUuid, 42, "Local", "");
+    auto const mapped    = codec.remapLocalPlayerPacket(P::PlayerList, validList, kSpec);
+    ASSERT_EQ(mapped.status, ports::LocalPlayerRemapStatus::Remapped);
 
     PassiveWorldCache cache;
     cache.observePacket(P::StartGame, buildStartGamePayload(42, 7));
@@ -989,7 +787,7 @@ TEST(LocalPlayerRemapIntegrationTest, DropsCorruptedSensitivePacketsInRecordingA
     PassiveWorldSnapshot const snap = cache.collectSnapshot();
     ASSERT_EQ(snap.snapshotGamePackets.size(), 1u);
     EXPECT_EQ(snap.snapshotGamePackets[0].packetId, P::PlayerList);
-    EXPECT_EQ(snap.snapshotGamePackets[0].payload, liveList);
+    EXPECT_EQ(snap.snapshotGamePackets[0].payload, mapped.payload);
 }
 
 TEST(LocalPlayerRemapIntegrationTest, SetPlayerListSkinsTrustedRoundTrip) {
@@ -1008,37 +806,6 @@ TEST(LocalPlayerRemapIntegrationTest, SetPlayerListSkinsTrustedRoundTrip) {
     ASSERT_EQ(reverted.status, ports::PacketTransformStatus::Changed);
     EXPECT_EQ(reverted.payload, untrusted);
     EXPECT_EQ(codec.setPlayerListSkinsTrusted(reverted.payload, false).status, ports::PacketTransformStatus::Unchanged);
-}
-
-TEST(LocalPlayerRemapIntegrationTest, ReplayTrustsPlayerListSkinsBeforeInjectionAndPreservesFallback) {
-    ScopedPlayerListSkinTrustCodec         scopedCodec;
-    testing::fakes::FakePlatformHost       host;
-    testing::fakes::ScopedFakePlatformHost scopedHost(host);
-    testing::fakes::FakeGameRuntime        runtime;
-    runtime.worldsRoot                         = "memory/worlds";
-    runtime.inWorld                            = false;
-    runtime.onGameThread                       = true;
-    runtime.caps.worldLaunch                   = true;
-    runtime.caps.packetReplay                  = true;
-    runtime.dimensionSnapshot.localDimensionId = 0;
-    core::replay::GameRuntimeReplayBackend backend(runtime);
-    ASSERT_TRUE(backend.enterReplayWorld({}, nullptr));
-    runtime.inWorld = true;
-    backend.tickWorldLifecycle(0.25f);
-    backend.tickWorldLifecycle(0.25f);
-
-    std::string const untrusted = buildPlayerListAddPayload(kLocalUuid, 42, "Local", std::string_view("\x00", 1));
-    std::string const trusted   = buildPlayerListAddPayload(kOtherUuid, 99, "Other", std::string_view("\x01", 1));
-    backend.applyGamePacket(P::PlayerList, untrusted);
-    backend.applyGamePacket(P::PlayerList, trusted);
-    backend.tickWorldLifecycle(0.05f);
-    ASSERT_EQ(runtime.injectedPackets.size(), 2u);
-    EXPECT_EQ(runtime.injectedPackets[0].first, P::PlayerList);
-    EXPECT_EQ(
-        runtime.injectedPackets[0].second,
-        buildPlayerListAddPayload(kLocalUuid, 42, "Local", std::string_view("\x01", 1))
-    );
-    EXPECT_EQ(runtime.injectedPackets[1].second, trusted);
 }
 
 TEST(LocalPlayerRemapParityTest, StartGameAndUpdateTradeRemapAndStatusClassification) {

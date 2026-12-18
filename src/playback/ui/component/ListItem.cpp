@@ -4,7 +4,7 @@
 #include "playback/ui/foundation/Context.h"
 #include "playback/ui/foundation/Interaction.h"
 #include "playback/ui/foundation/Painter.h"
-#include "playback/ui/theme/Theme.h"
+#include "playback/ui/foundation/Theme.h"
 
 #include <algorithm>
 

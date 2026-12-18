@@ -1,8 +1,8 @@
 #include "playback/audio/PreviewAudio.h"
 
 #include "playback/exporting/ExportActivity.h"
-#include "playback/ports/GameAudioGainStage.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/game/Audio.h"
+#include "playback/utils/Log.h"
 
 #include <algorithm>
 #include <atomic>
@@ -23,10 +23,7 @@ void checkGainResult(bool applied) {
     if (applied) {
         gGainUnavailable.store(false, std::memory_order_relaxed);
     } else if (!gGainUnavailable.exchange(true, std::memory_order_relaxed)) {
-        ports::logMessage(
-            ports::LogLevel::Warn,
-            "Preview audio: game gain stage unavailable; gain changes not applied"
-        );
+        log::warn(game::activeContext(), "Preview audio: game gain stage unavailable; gain changes not applied");
     }
 }
 
@@ -76,13 +73,17 @@ void update(bool replayActive, bool replayPaused, bool replaySeeking, bool expor
     setShouldDropNewSounds(dropping);
     bool const  muted = isMuted() || isClipMuted();
     float const gain  = !previewing ? 1.0f : muted ? 0.0f : volume();
-    checkGainResult(ports::applyGameAudioGain(gain, !exporting));
+    checkGainResult(
+        game::isOk(
+            game::audio::setMasterGain(game::activeContext(), exporting ? std::nullopt : std::optional<float>{gain})
+        )
+    );
 }
 
 [[nodiscard]] bool reset() {
     resetPlaybackState();
-    if (auto* stage = ports::tryGameAudioGainStage(); stage && !stage->reset()) {
-        ports::logWarn("Preview audio: gain stage reset incomplete; retry before teardown");
+    if (!game::isOk(game::audio::setMasterGain(game::activeContext(), std::nullopt))) {
+        log::warn(game::activeContext(), "Preview audio: gain stage reset incomplete; retry before teardown");
         return false;
     }
     checkGainResult(true);

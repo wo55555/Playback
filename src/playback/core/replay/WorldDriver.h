@@ -1,18 +1,23 @@
 #pragma once
 
+#include "playback/core/model/CameraKeyframeMode.h"
+
+#include "playback/core/replay/ChunkInjectionQueue.h"
 #include "playback/core/replay/EntityVisibilityDiff.h"
+#include "playback/core/replay/ObserverSync.h"
 #include "playback/core/replay/PacketStreamer.h"
 #include "playback/core/replay/ReplayEnvironmentObserver.h"
 #include "playback/core/replay/ReplayScoreboardTracker.h"
 #include "playback/core/replay/ReplayScreenPreviewState.h"
+#include "playback/core/replay/ReplayTypes.h"
 #include "playback/core/replay/WorldDriverTypes.h"
 #include "playback/core/replay/WorldSync.h"
 #include "playback/game/View.h"
-#include "playback/ports/IReplaySession.h"
+#include <map>
+#include <memory>
 
 #include <atomic>
 #include <cstdint>
-#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -34,28 +39,21 @@ public:
     WorldDriver(WorldDriver&&)                 = delete;
     WorldDriver& operator=(WorldDriver&&)      = delete;
 
-    [[nodiscard]] game::Context&                  context() noexcept { return mContext; }
-    [[nodiscard]] game::Context const&            context() const noexcept { return mContext; }
-    [[nodiscard]] WorldSync&                      sync() noexcept { return mSync; }
-    [[nodiscard]] WorldSync const&                sync() const noexcept { return mSync; }
-    [[nodiscard]] PacketStreamer&                 streamer() noexcept { return mStreamer; }
-    [[nodiscard]] PacketStreamer const&           streamer() const noexcept { return mStreamer; }
-    [[nodiscard]] ReplayCapabilities              capabilities() const noexcept;
-    [[nodiscard]] ports::ServerResourcePackStatus serverResourcePackStatus() const noexcept;
-    [[nodiscard]] ReplayWorldState                worldState() const;
-    [[nodiscard]] bool                            hasJoinedReplayWorld() const noexcept;
-    void                                          resetWorldLifecycle();
-    void                                          setPacketCaptureEnabled(bool enabled);
-    void               setDimensionPollTime(std::optional<WorldSync::TimePoint> now) noexcept;
-    [[nodiscard]] bool dimensionTransitionFailed() const noexcept;
-    [[nodiscard]] bool onArchiveOpened(ReplayArchiveContext const& archive, std::string* error = nullptr);
-    [[nodiscard]] bool hasPendingReload() const noexcept;
-    [[nodiscard]] bool
-    schedulePendingReload(std::filesystem::path const& path, int restoreTick, std::string* error = nullptr);
-    [[nodiscard]] std::optional<WorldSync::PendingReload>
-    takePendingReload(std::optional<PendingReloadInputs> menu = std::nullopt, PendingReloadAction* action = nullptr);
-    [[nodiscard]] bool reloadReplayResourcePacks(std::filesystem::path const& path, std::string* error = nullptr);
-    void               sweepOrphanWorldsIfIdle();
+    [[nodiscard]] game::Context&           context() noexcept { return mContext; }
+    [[nodiscard]] game::Context const&     context() const noexcept { return mContext; }
+    [[nodiscard]] WorldSync&               sync() noexcept { return mSync; }
+    [[nodiscard]] WorldSync const&         sync() const noexcept { return mSync; }
+    [[nodiscard]] PacketStreamer&          streamer() noexcept { return mStreamer; }
+    [[nodiscard]] PacketStreamer const&    streamer() const noexcept { return mStreamer; }
+    [[nodiscard]] ReplayCapabilities       capabilities() const noexcept;
+    [[nodiscard]] game::Presentation       presentation() const { return mPresentation; }
+    [[nodiscard]] game::Status             present(game::WorldGuard, game::Presentation const&);
+    [[nodiscard]] bool observerPending() const noexcept { return mServerMove->load() || mObserver->hasPending(); }
+    [[nodiscard]] ReplayWorldState worldState() const;
+    [[nodiscard]] bool             hasJoinedReplayWorld() const noexcept;
+    void                           resetWorldLifecycle();
+    [[nodiscard]] bool             dimensionTransitionFailed() const noexcept;
+    [[nodiscard]] bool             onArchiveOpened(ReplayArchiveContext const& archive, std::string* error = nullptr);
     void               enterLiveSession();
     void               exitLiveSession();
     [[nodiscard]] bool enterReplayWorld(ReplayWorldSpec const& spec, std::string* error = nullptr);
@@ -69,7 +67,7 @@ public:
     void                                endClientTick(bool freezeLevel);
     void                                onWorldReady();
     [[nodiscard]] SnapshotPrepareResult prepareSnapshot(int32_t chunkIndex, format::PlaybackSnapshotContext const& ctx);
-    [[nodiscard]] InjectionDrainStatus
+    [[nodiscard]] ChunkDrainStatus
                        drainPendingInjection(std::optional<WorldSync::TimePoint> deadline, bool isExportSeek);
     [[nodiscard]] bool chunkInjectionHoldsReplay() const noexcept;
     [[nodiscard]] bool isReplaySettled() const;
@@ -80,8 +78,7 @@ public:
     [[nodiscard]] MutationGateStatus prepareMutationForSnapshot();
     [[nodiscard]] MutationGateStatus prepareMutationForSeek(int targetTick, bool fastForward);
     [[nodiscard]] bool               canRedirectSeekInPlace(int newTargetTick, bool duringChunkInjection) const;
-    void                             onSeekRedirectedInPlace(int newTargetTick, bool duringChunkInjection);
-    [[nodiscard]] bool               onSeekWindowEntered(int currentTick, int targetTick, bool exportSeek);
+    void                             onSeekRedirectedInPlace(int newTargetTick);
     void               beforeSeekCatchUpTick(int currentTick, int targetTick, bool exportSeek, bool bulkCatchUp);
     [[nodiscard]] bool flushSeekLandingChunks();
     void               beforePreviewTickAdvance(int nextTick);
@@ -109,7 +106,6 @@ public:
     );
     void injectGamePacket(uint16_t packetId, std::string_view payload, bool isLocalPlayer = false);
     void applyConfigurationPacket(uint16_t packetId, std::string_view payload);
-    void applyGamePacket(uint16_t packetId, std::string_view payload);
     void applyLocalPlayerPayload(std::string_view payload);
     void beginDimensionChange(int32_t dimensionId);
     void supplyTerrainChunks(std::span<format::SerializedPacket const> packets);
@@ -119,14 +115,11 @@ public:
     void               applyPersistentBlockUpdates(format::PersistentBlockUpdates const& batch);
     void               applyPersistentBlockUpdate(format::PersistentBlockUpdateEntry const& entry);
     void               applyPersistentItemUpdate(format::PersistentItemUpdateEntry const& entry);
-    void               applyEntityMoveSample(format::EntityMoveSample const& sample);
     void               applyEntityMoves(std::span<format::EntityMoveSample const> moves);
     void               setAudioListenerSample(AudioListenerSample const& sample);
     [[nodiscard]] bool shouldDispatchMemorySounds() const noexcept;
     void               dispatchMemorySound(ReplayMemorySoundEvent const& event);
     void               dispatchModRecord(ReplayModRecordEvent const& event);
-    void               onMemorySound(ReplayMemorySoundEvent const& event) { dispatchMemorySound(event); }
-    void               onModData(ReplayModRecordEvent const& event) { dispatchModRecord(event); }
     [[nodiscard]] std::vector<WorldEntitySnapshot> queryWorldEntities() const;
     [[nodiscard]] uint64_t                         entityBindingRevision() const;
     void mergeCompatibilityStats(format::ReplayCompatibilityReport& report) const;
@@ -143,13 +136,9 @@ public:
                                 bool                   followingRecorder,
                                 bool                   thirdPerson
                             );
-    [[nodiscard]] std::optional<keyframe::CameraRenderState>
-         sampleNativeEntityAnchorFallback(ReplaySampleTime const& time, int64_t actorId) const;
-    void onLocalViewSamples(std::span<ReplayLocalViewSample const> samples);
-    void onLocalCameraOffset(ReplayCameraOffsetEvent const& event);
     void onExportCompatCameraChanged(model::CameraKeyframeMode mode, std::optional<std::string_view> subject);
     void setObserverPose(keyframe::CameraRenderState const& pose);
-    [[nodiscard]] std::optional<ports::CapturedCameraPose> captureClientCamera() const;
+    [[nodiscard]] std::optional<CapturedCameraPose> captureClientCamera() const;
     [[nodiscard]] model::Vec3 clipCameraRay(model::Vec3 const& anchor, model::Vec3 const& target) const;
     void                      moveExportObserver(keyframe::CameraRenderState const& pose);
     void               applyEntityVisibility(model::SceneVisibility const& visibility, uint64_t subjectGeneration);
@@ -176,7 +165,13 @@ private:
     void               tickScreenPreview();
 
     // WorldDriverEnvironment.cpp: restore provider overrides before leaving the world.
-    void resetEnvironment();
+    void               resetEnvironment();
+    bool               commit(game::Presentation next);
+    void               setScreenPreview(bool active);
+    void               syncObserver();
+    void               cancelTerrain();
+    bool               enqueueTerrain(std::vector<ChunkPacket> packets);
+    ChunkDispatchHooks chunkHooks(game::WorldGuard guard);
 
     // WorldDriver.cpp: shared helpers and state.
     void                              report(game::Status const& status) const;
@@ -203,13 +198,16 @@ private:
     ReplayEnvironmentObserver                    mEnvironmentObserver{mEnvironment};
     bool                                         mSolidSky{};
     uint32_t                                     mSolidSkyColor{};
-    bool                                         mHideParticles{};
-    std::optional<game::FollowPresentationState> mNativeFollow;
-    std::optional<ReplayCameraOffsetEvent>       mLocalCameraOffset;
-    std::vector<ReplayLocalViewSample>           mLocalViewSamples;
+    game::Presentation                           mPresentation{};
+    std::shared_ptr<ObserverSync>                mObserver{std::make_shared<ObserverSync>()};
+    std::shared_ptr<std::atomic_bool>            mServerMove{std::make_shared<std::atomic_bool>(false)};
+    game::WorldGuard                             mObserverGuard{}, mTerrainGuard{};
+    ChunkInjectionQueue                          mChunks;
+    std::map<game::ColumnKey, game::ColumnLease> mPins;
+    std::vector<ChunkPacket>                     mSnapshotTerrain;
+    uint64_t                                     mTerrainGeneration{};
     model::CameraKeyframeMode                    mExportCameraMode{};
     std::optional<std::string>                   mExportCameraSubject;
-    bool                                         mHudHidden{};
     bool                                         mFollowingRecorder{};
     bool                                         mFollowingRecorderFirstPerson{};
     std::atomic<bool>                            mWaitingForScreenClose{};
@@ -220,10 +218,8 @@ private:
     bool                                         mUsingPersistentChunks{};
     bool                                         mInSnapshot{};
     bool                                         mSnapshotLocalPlayerApplied{};
-    bool                                         mNativeSnapshotPending{};
     bool                                         mBulkSeekMode{};
     bool                                         mIsPaused{};
-    bool                                         mLevelSimFrozen{};
     bool                                         mSeekIsExport{};
     bool                                         mSeekParticlesStale{};
     bool                                         mExportTimelineActive{};
@@ -236,8 +232,8 @@ private:
     std::mutex                                   mAudioListenerMutex;
     AudioListenerSample                          mAudioListenerSample{};
     struct PersistentOp {
-        game::WorldGuard                                                                           guard;
-        std::variant<std::vector<game::PersistentBlockUpdateData>, game::PersistentItemUpdateData> data;
+        game::WorldGuard                                                                                 guard;
+        std::variant<std::vector<format::PersistentBlockUpdateEntry>, format::PersistentItemUpdateEntry> data;
     };
     std::vector<PersistentOp> mPendingPersistentOps;
     uint32_t                  mDroppedPackets{};

@@ -3,20 +3,16 @@
 
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"
-#include "playback/platform/windows/Playback.h"
-#include "playback/platform/windows/editor/ReplayUI.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/game/compat/ClientLevelCompat.h"
-#include "playback/platform/windows/mc/WindowsProviderBindings.h"
+#include "playback/platform/windows/mc/Context.h"
 #include "playback/platform/windows/recording/WindowsChunkMutationBarrier.h"
 #include "playback/platform/windows/render/WindowsReplayMouseHook.h"
-#include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/utils/Log.h"
 
 #include "ll/api/memory/Hook.h"
 
 #include "mc/client/game/ClientInstance.h"
-#include "mc/client/gui/SceneType.h"
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/client/renderer/game/ItemInHandRenderer.h"
 #include "mc/server/ServerLevel.h"
@@ -27,11 +23,9 @@
 #include <concepts>
 #include <functional>
 #include <mutex>
-#include <optional>
 #include <utility>
 
 namespace playback::runtime {
-using namespace playback::replay;
 
 namespace {
 
@@ -42,10 +36,8 @@ int64_t steadyTimeNs() {
         .count();
 }
 
-std::atomic_bool               gClientTickHooksInstalled{false};
-std::mutex                     gClientTickLifecycleMutex;
-std::mutex                     gOfflineTickGateMutex;
-core::runtime::OfflineTickGate gOfflineTickGate;
+std::atomic_bool gClientTickHooksInstalled{false};
+std::mutex       gClientTickLifecycleMutex;
 // Replay ticks an export has run that still owe the tick the game pairs with each tick of its real-time timer.
 std::atomic<int>  gOfflineRealTicksOwed{0};
 std::atomic_bool  gOfflineRealTickHooked{false};
@@ -64,31 +56,6 @@ struct NativeLevelTickScope {
     NativeLevelTickScope& operator=(NativeLevelTickScope const&) = delete;
 };
 
-void tickPlayback() {
-    if (playback::Playback::getInstance().getMode() == playback::PlaybackMode::Unknown) return;
-    static thread_local uint64_t tickIndex{};
-    auto&                        context = game::activeContext();
-    game::TickSample const tickSample{++tickIndex, 0.05, steadyTimeNs(), game::client::sessionState(context).guard};
-    mc::dispatchClientTick(context, tickSample);
-}
-
-core::runtime::OfflineTickClaim claimOfflineTick() {
-    std::scoped_lock lock(gOfflineTickGateMutex);
-    return gOfflineTickGate.claim();
-}
-
-void completeOfflineTick(uint64_t token, int replayTickBefore, int replayTickAfter) {
-    std::scoped_lock lock(gOfflineTickGateMutex);
-    if (gOfflineTickGate.complete(token, replayTickBefore, replayTickAfter) && gOfflineRealTickHooked) {
-        gOfflineRealTicksOwed.fetch_add(1, std::memory_order_acq_rel);
-    }
-}
-
-bool offlineTickGateActive() {
-    std::scoped_lock lock(gOfflineTickGateMutex);
-    return gOfflineTickGate.isActive();
-}
-
 } // namespace
 
 // The game ticks its renderers, its particles and the HUD timers from here: the held item's equip animation, the FOV
@@ -104,14 +71,16 @@ LL_TYPE_INSTANCE_HOOK(
     int nTick,
     int maxTick
 ) {
-    if (!tOfflineRealTick) {
+    if (!tOfflineRealTick && mc::simulationMode().gateClientTicks) {
         gOfflineRealTickTarget.store(this, std::memory_order_release);
-        if (offlineTickGateActive()) return;
+        return;
     }
     origin(nTick, maxTick);
 }
 
 void finishClientUpdate(ClientInstance& self, bool isInitFinished) {
+    auto& context = game::activeContext();
+    if (!context.onOwner()) return;
     exporting::endOfflineReplayTickGrant();
     // The ticks stay owed until the game has made the call once.
     if (auto* const target = gOfflineRealTickTarget.load(std::memory_order_acquire)) {
@@ -129,30 +98,19 @@ void finishClientUpdate(ClientInstance& self, bool isInitFinished) {
     }
     if (isInitFinished) exporting::recoverEcoModeAfterInterruptedExport();
     editor::graphics::updateReplayMouseOwnership(self);
-    auto& context = game::activeContext();
-    mc::pumpPendingGameTasks(context);
+    game::native::pump(context);
     game::ClientUpdateSample const updateSample{steadyTimeNs(), game::client::sessionState(context).guard};
     mc::dispatchClientUpdate(context, updateSample);
-    auto* session = tryActiveReplaySession();
-    // Gates the editor overlay, so loading, progress and sign-in screens must clear first.
-    bool hudVisible = false;
-    if (isInitFinished && session && session->isActive() && session->hasJoinedReplayWorld()) {
-        auto const topScene = static_cast<unsigned int>(self.getTopSceneType());
-        auto const hudScene = static_cast<unsigned int>(ui::SceneType::HudScene);
-        hudVisible          = (topScene & hudScene) != 0 && self.isInWorldAndNotShowingAnyMenuScreens()
-                  && !self.isShowingLoadingScreen() && !self.isShowingProgressScreen()
-                  && !self.isShowingWorldProgressScreen();
-    }
-    editor::tickReplayUI(hudVisible);
-    editor::tickRecordingDialogs();
-    if (auto* bridge = tryActiveReplayHookBridge()) {
-        bridge->tryFinalizeWorldCleanup();
-    }
     advanceWindowClose();
 }
 
 void beforeClientUpdate() {
-    editor::tickReplayExportBeforeClientUpdate();
+    if (!game::activeContext().onOwner()) return;
+    if (!mc::simulationMode().gateClientTicks) {
+        gOfflineRealTickTarget.store(nullptr, std::memory_order_release);
+        gOfflineRealTicksOwed.store(0, std::memory_order_release);
+        return;
+    }
     exporting::grantPendingOfflineReplayTick();
 }
 
@@ -210,18 +168,20 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     platform::windows::recording::ChunkMutationBarrier::setActiveLevel(this);
 
-    auto const offlineTick = claimOfflineTick();
-    if (offlineTick.controlled) {
-        if (!offlineTick.token) return;
-
-        auto*     session          = tryActiveReplaySession();
-        int const beforeReplayTick = session ? session->getAppliedReplayTick() : -1;
-        tickPlayback();
+    auto& context = game::activeContext();
+    if (!context.onOwner()) return origin();
+    game::TickSample sample{};
+    if (!game::native::beginTick(context, sample)) return;
+    static thread_local uint64_t tickIndex{};
+    sample.tickIndex    = ++tickIndex;
+    sample.deltaSeconds = 0.05;
+    if (sample.offlineTick) {
+        sample.steadyTimeNs = steadyTimeNs();
+        game::native::dispatchTick(context, sample);
         origin();
         [[maybe_unused]] auto tickBoundary =
             platform::windows::recording::ChunkMutationBarrier::enterTickBoundary(*this);
-        int const afterReplayTick = session ? session->getAppliedReplayTick() : -1;
-        completeOfflineTick(*offlineTick.token, beforeReplayTick, afterReplayTick);
+        if (gOfflineRealTickHooked) gOfflineRealTicksOwed.fetch_add(1, std::memory_order_acq_rel);
         return;
     }
 
@@ -232,7 +192,8 @@ LL_TYPE_INSTANCE_HOOK(
         origin();
         game::compat::incrementLevelTick(getLevelData());
     });
-    tickPlayback();
+    sample.steadyTimeNs = steadyTimeNs();
+    game::native::dispatchTick(context, sample);
 }
 
 LL_TYPE_INSTANCE_HOOK(
@@ -242,9 +203,7 @@ LL_TYPE_INSTANCE_HOOK(
     &ServerLevel::$_subTick,
     void
 ) {
-    if (auto* bridge = tryActiveReplayHookBridge(); bridge && bridge->shouldSuppressServerSubTick(*this)) {
-        return;
-    }
+    if (mc::simulationMode().suppressServerSubTick) return;
     origin();
 }
 
@@ -258,17 +217,12 @@ bool isClientTickHookInstalled() noexcept { return gClientTickHooksInstalled.loa
 
 namespace {
 
-// Called with the lifecycle lock held. Never hold the gate lock across a native unhook.
-[[nodiscard]] bool endOfflineReplayTickGateLocked() {
-    {
-        std::scoped_lock lock(gOfflineTickGateMutex);
-        gOfflineTickGate.end();
-    }
+[[nodiscard]] bool removeRealTickHook() {
     gOfflineRealTicksOwed.store(0, std::memory_order_release);
     bool const removed = !gOfflineRealTickHooked || PlaybackClientRealTickHook::unhook();
     gOfflineRealTickHooked.store(!removed, std::memory_order_release);
     gOfflineRealTickTarget.store(nullptr, std::memory_order_release);
-    if (!removed) ports::logError("Unable to remove PlaybackClientRealTickHook; real-time tick hook remains installed");
+    if (!removed) playback::log::error(game::activeContext(), "Unable to remove PlaybackClientRealTickHook");
     return removed;
 }
 
@@ -292,6 +246,11 @@ bool hookClientTick(bool enable) {
         if (!state.levelTick) state.levelTick = PlaybackClientLevelTickHook::hook() == 0;
         if (!state.levelTick) return false;
         if (!state.serverSubTick) state.serverSubTick = PlaybackServerLevelSubTickHook::hook() == 0;
+        if (state.serverSubTick && !gOfflineRealTickHooked) {
+            gOfflineRealTickHooked = PlaybackClientRealTickHook::hook() == 0;
+            if (!gOfflineRealTickHooked)
+                playback::log::warn(game::activeContext(), "Real-time tick unavailable; export HUD follows wall time");
+        }
         return state.serverSubTick;
     };
     auto removeAll = [&] {
@@ -309,7 +268,8 @@ bool hookClientTick(bool enable) {
 
         bool removed = removeAll();
         gClientTickHooksInstalled.store(false, std::memory_order_release);
-        ports::logError(
+        playback::log::error(
+            game::activeContext(),
             "Unable to install client tick hooks (update={}, levelTick={}, serverSubTick={}, rollback={})",
             state.update,
             state.levelTick,
@@ -320,16 +280,20 @@ bool hookClientTick(bool enable) {
     }
 
     bool const wasInstalled = gClientTickHooksInstalled.exchange(false, std::memory_order_acq_rel);
-    if (!endOfflineReplayTickGateLocked()) {
+    if (!removeRealTickHook()) {
         gClientTickHooksInstalled.store(wasInstalled, std::memory_order_release);
         return false;
     }
     if (noneInstalled() || removeAll()) return true;
 
     bool const restored = wasInstalled && installAll();
-    if (wasInstalled && !restored) removeAll();
+    if (wasInstalled && !restored) {
+        (void)removeRealTickHook();
+        removeAll();
+    }
     gClientTickHooksInstalled.store(restored, std::memory_order_release);
-    ports::logError(
+    playback::log::error(
+        game::activeContext(),
         "Unable to remove client tick hooks (update={}, levelTick={}, serverSubTick={}, restoration={})",
         state.update,
         state.levelTick,
@@ -339,68 +303,9 @@ bool hookClientTick(bool enable) {
     return false;
 }
 
-bool beginOfflineReplayTickGate() {
-    std::scoped_lock lifecycleLock(gClientTickLifecycleMutex);
-    if (!isClientTickHookInstalled()) return false;
-
-    if (!gOfflineRealTickHooked) {
-        gOfflineRealTickHooked = PlaybackClientRealTickHook::hook() == 0;
-        if (!gOfflineRealTickHooked) {
-            ports::logWarn(
-                "Unable to drive the client's real-time tick from the export; particles, held item and HUD timers "
-                "follow the wall clock"
-            );
-        }
-    }
-
-    std::scoped_lock lock(gOfflineTickGateMutex);
-    if (!gClientTickHooksInstalled.load(std::memory_order_relaxed) || !gOfflineTickGate.begin()) return false;
-
-    gOfflineRealTicksOwed.store(0, std::memory_order_release);
-    gOfflineRealTickTarget.store(nullptr, std::memory_order_release);
-    return true;
-}
-
-void endOfflineReplayTickGate() {
-    std::scoped_lock lock(gClientTickLifecycleMutex);
-    (void)endOfflineReplayTickGateLocked();
-}
-
-OfflineReplayTickRequestResult requestOfflineReplayTick(OfflineReplayTickToken& token) {
-    token = {};
-    if (!isClientTickHookInstalled()) {
-        return OfflineReplayTickRequestResult::Unavailable;
-    }
-
-    std::scoped_lock lock(gOfflineTickGateMutex);
-    if (!gClientTickHooksInstalled.load(std::memory_order_relaxed)) {
-        return OfflineReplayTickRequestResult::Unavailable;
-    }
-    return gOfflineTickGate.request(token);
-}
-
-bool wasOfflineReplayTickCompleted(OfflineReplayTickToken token) {
-    if (!token) return false;
-
-    std::scoped_lock lock(gOfflineTickGateMutex);
-    return gOfflineTickGate.wasCompleted(token);
-}
-
-std::optional<OfflineReplayTickCompletion> getOfflineReplayTickCompletion(OfflineReplayTickToken token) {
-    if (!token) return std::nullopt;
-
-    std::scoped_lock lock(gOfflineTickGateMutex);
-    return gOfflineTickGate.completion(token);
-}
-
 bool hasPendingOfflineReplayTick() {
-    std::scoped_lock lock(gOfflineTickGateMutex);
-    return gOfflineTickGate.hasPending();
-}
-
-OfflineReplayTickPacing takeOfflineReplayTickPacing() {
-    std::scoped_lock lock(gOfflineTickGateMutex);
-    return gOfflineTickGate.takePacing();
+    auto const mode = mc::simulationMode();
+    return mode.gateClientTicks && mode.grantTick.has_value();
 }
 
 } // namespace playback::runtime

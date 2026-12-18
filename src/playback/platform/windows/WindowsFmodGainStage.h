@@ -1,18 +1,15 @@
 #pragma once
 
-#include "playback/core/audio/GainStageLifecycle.h"
-#include "playback/ports/GameAudioGainStage.h"
+#include "playback/audio/GainStageLifecycle.h"
 
 #include <memory>
 
 namespace playback::platform::windows {
 
-class WindowsFmodGainStage final : public ports::IGameAudioGainStage {
+class WindowsFmodGainStage final {
 public:
-    ~WindowsFmodGainStage() override = default;
-
-    [[nodiscard]] bool apply(float gain, bool active) noexcept override;
-    [[nodiscard]] bool reset() noexcept override;
+    [[nodiscard]] bool apply(float gain, bool active) noexcept;
+    [[nodiscard]] bool reset() noexcept;
 
 private:
     void forgetStage() noexcept;

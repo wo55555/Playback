@@ -11,7 +11,6 @@
 #include "playback/editor/ui/panels/EntityMenuModel.h"
 #include "playback/keyframe/TimeOfDayTimelineEvaluator.h"
 #include "playback/keyframe/WeatherTimelineEvaluator.h"
-#include "playback/ports/PlatformHost.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/ui/component/SearchBar.h"
 #include "playback/visuals/ReplayEntityVisibility.h"

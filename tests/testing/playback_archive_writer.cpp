@@ -2,7 +2,7 @@
 
 #include "playback/core/format/ChunkCacheCodec.h"
 #include "playback/core/protocol/PacketIds.h"
-#include "playback/packet/PacketLifecycle.h"
+#include "playback/core/protocol/PacketLifecycle.h"
 #include "playback/platform/io/LibzipArchive.h"
 #include "testing/fakes/fake_zip_archive.h"
 

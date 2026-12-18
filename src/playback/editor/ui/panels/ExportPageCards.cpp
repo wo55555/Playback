@@ -13,7 +13,7 @@
 #include "playback/exporting/ExportNormalize.h"
 #include "playback/exporting/ExportSummary.h"
 #include "playback/keyframe/TimelapseTimelineEvaluator.h"
-#include "playback/ports/PlatformHost.h"
+#include "playback/ui/HostUi.h"
 #include "playback/state/editing/ClipOps.h"
 #include "playback/utils/ShellUtils.h"
 
@@ -477,7 +477,7 @@ void ExportPage::drawVideoCard(EditorFrameContext const& ctx) {
     std::string const title = "playback.refactorEditor.export.tabVideo"_tr();
     if (!beginCollapsibleCard({"##export-video", title.c_str()}, mVideoOpen)) return;
     bool const supportsVideo =
-        ctx.state.capabilities.ffmpegVideoExport && ports::platformHost().traits().supportsVideoEncoding;
+        ctx.state.capabilities.ffmpegVideoExport && playback::ui::traits().supportsVideoEncoding;
     float const scale = metrics::scale();
     float const h     = metrics::control();
 
@@ -657,7 +657,7 @@ void ExportPage::drawVideoCard(EditorFrameContext const& ctx) {
     }
 
     rowLabel("playback.refactorEditor.export.resolution"_tr().c_str());
-    bool const nativeSurface = ports::platformHost().traits().exportsAtNativeSurfaceSize;
+    bool const nativeSurface = playback::ui::traits().exportsAtNativeSurfaceSize;
     if (nativeSurface) {
         // DisplaySize is a label only. The settings stay 0×0 so the captured surface is not resized.
         int width  = 0;
@@ -838,7 +838,7 @@ void ExportPage::drawBackgroundCard(EditorFrameContext const& ctx) {
 }
 
 void ExportPage::drawAudioCard(EditorFrameContext const& ctx) {
-    auto const traits                = ports::platformHost().traits();
+    auto const traits                = playback::ui::traits();
     bool const supportsVideo         = ctx.state.capabilities.ffmpegVideoExport && traits.supportsVideoEncoding;
     bool const supportsGameAudio     = traits.supportsGameAudioCapture;
     bool const supportsExternalAudio = traits.supportsExternalAudio;
@@ -948,7 +948,7 @@ void ExportPage::drawOutputCard() {
     }
 
     rowLabel("playback.refactorEditor.export.folder"_tr().c_str());
-    bool const        supportsFilePicker = ports::platformHost().traits().supportsFilePicker;
+    bool const        supportsFilePicker = playback::ui::traits().supportsFilePicker;
     std::string const changeLabel        = "playback.refactorEditor.export.changeFolder"_tr();
     float const       buttonW = ImGui::CalcTextSize(changeLabel.c_str()).x + ImGui::GetStyle().FramePadding.x * 2.0f;
     float const       gap     = 4.0f * scale;
@@ -990,7 +990,7 @@ void ExportPage::drawAdvancedCard(EditorFrameContext const& ctx) {
     std::string const title = "playback.refactorEditor.export.tabAdvanced"_tr();
     if (!beginCollapsibleCard({"##export-advanced", title.c_str()}, mState.advancedOpen)) return;
     bool const supportsVideo =
-        ctx.state.capabilities.ffmpegVideoExport && ports::platformHost().traits().supportsVideoEncoding;
+        ctx.state.capabilities.ffmpegVideoExport && playback::ui::traits().supportsVideoEncoding;
 
     if (supportsVideo) {
         rowLabel("playback.refactorEditor.export.encodeSpeed"_tr().c_str());
