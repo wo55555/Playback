@@ -1,0 +1,1150 @@
+#include "playback/platform/android/mc/anchors/ResolveInternal.h"
+
+#include "playback/platform/android/mc/AddressNorm.h"
+#include "playback/platform/android/mc/anchors/Arm64Decode.h"
+#include "playback/platform/android/runtime/EntityComponentProbe.h"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <optional>
+#include <thread>
+#include <tuple>
+
+namespace playback::platform::android::anchors_detail {
+
+// Recover the virtual displacement from the load feeding a BR/BLR (including tail calls).
+int virtualSlot(uint32_t const* ins, size_t at) {
+    auto const br = decBrBlr(ins[at]);
+    if (!br) return -1;
+    for (size_t j = at; j > 0 && at - j < 24u;) {
+        auto const ld = decLdrXUimm(ins[--j]);
+        if (ld && ld->rt == br->rn) return ld->rn == 31 ? -1 : ld->off / 8;
+        if (decBrBlr(ins[j]) || arm64decode::isBl(ins[j])) break;
+    }
+    return -1;
+}
+
+void resolveScenePop(
+    RuntimeImage const&           img,
+    AndroidGameAnchors&           out,
+    std::vector<uintptr_t> const& slots,
+    std::vector<uintptr_t> const& eventRefs
+) {
+    std::set<uintptr_t> helpers;
+    for (auto pc : eventRefs) helpers.insert(img.funcBounds(pc).first);
+    std::set<std::pair<int, uintptr_t>> schedules;
+    for (size_t i = 0; i < slots.size() && !helpers.empty(); ++i) {
+        auto const [sz, ins, n] = img.getFuncInsns(slots[i]);
+        bool readsNames = false, shift = false, multiply = false;
+        for (size_t j = 0; j < n; ++j) {
+            uint32_t const w = ins[j];
+            if (auto ld = decLdpXSigned(w); ld && ld->rn == 1 && !ld->off) readsNames = true;
+            if (auto ld = decLdrXUimm(w); ld && ld->rn == 1 && !ld->off) readsNames = true;
+            // vector<string>::size(): divide the byte span by 8, then multiply by 3's inverse.
+            shift           |= (w & 0xfffffc00u) == 0x9343fc00u || (w & 0xfffffc00u) == 0xd343fc00u;
+            multiply        |= (w & 0xffe0fc00u) == 0x9b007c00u || (w & 0xffe0fc00u) == 0x1b007c00u;
+            auto const call  = decBBl(w, slots[i] + j * 4);
+            if (!call || !readsNames || !shift || !multiply) continue;
+            auto const target = img.resolveVeneer(call->target);
+            if (helpers.count(target)) schedules.emplace(static_cast<int>(i), target);
+        }
+    }
+    if (schedules.size() != 1) return;
+    auto const [slot, helper]     = *schedules.begin();
+    out.sceneStackSchedulePopSlot = slot;
+    out.sceneStackSchedulePopVa   = slots[slot];
+
+    std::set<int32_t> counters;
+    auto const [sz, ins, n] = img.getFuncInsns(helper);
+    for (size_t i = 0; i < n; ++i) {
+        auto const ld = decLdrWUimm(ins[i]);
+        if (!ld || ld->rn == 31) continue;
+        for (size_t j = i + 1; j < n && j <= i + 12; ++j) {
+            if ((ins[j] & 0xffffffe0u) != (0x11000400u | (ld->rt << 5))) continue; // add Wd,Wt,#1
+            for (size_t k = j + 1; k < n && k <= j + 12; ++k) {
+                auto const st = decStrWUimm(ins[k]);
+                if (st && st->rn == ld->rn && st->off == ld->off && st->rt == (ins[j] & 31u)) counters.insert(ld->off);
+            }
+        }
+    }
+    std::vector<int> getters;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        auto const [bytes, code, count] = img.getFuncInsns(slots[i], 2);
+        if (bytes != 8 || count != 2 || code[1] != kInsnRet) continue;
+        auto const ld = decLdrWUimm(code[0]);
+        if (ld && !ld->rt && !ld->rn && counters.count(ld->off)) getters.push_back(static_cast<int>(i));
+    }
+    if (getters.size() == 1) {
+        out.sceneStackGetScheduledPopCountSlot = getters.front();
+        out.sceneStackGetScheduledPopCountVa   = slots[getters.front()];
+    }
+}
+
+void resolveFetchEntity(RuntimeImage const& img, AndroidGameAnchors& out, std::vector<uintptr_t> const& slots) {
+    std::vector<int> matches, runtimeMatches;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        auto const [code, count] = img.getInsns(slots[i], 2);
+        if (count != 2) continue;
+        auto const ld = decLdrXUimm(code[0]);
+        auto const b  = decBBl(code[1], slots[i] + 4);
+        if (!ld || ld->rt || ld->rn || !b || b->isBl) continue;
+        auto const [sz, ins, n] = img.getFuncInsns(img.resolveVeneer(b->target), 48);
+        unsigned stage = 0, runtimeStage = 0;
+        for (size_t j = 0; j < n; ++j) {
+            auto const w = ins[j];
+            if (savesSret(w) || w == kInsnRet || arm64decode::isBl(w)) break;
+            if (runtimeStage == 0 && (w & 0xffc003ffu) == 0xf90003e1u) ++runtimeStage;      // str x1,[sp,...]
+            else if (runtimeStage == 1 && (w & 0xffc003ffu) == 0x390003e2u) ++runtimeStage; // strb w2,[sp,...]
+            else if (runtimeStage == 2 && (w & 0xff00001fu) == 0xb4000001u) {               // cbz x1
+                runtimeMatches.push_back(static_cast<int>(i));
+                break;
+            }
+            if (stage == 0 && w == 0xb100043fu) ++stage;                      // cmn x1,#1
+            else if (stage == 1 && (w & 0xffc003ffu) == 0xf90003e1u) ++stage; // str x1,[sp,...]
+            else if (stage == 2 && (w & 0xff00001fu) == 0x54000000u) ++stage; // b.eq
+            else if (stage == 3 && (w & 0xffffffe0u) == 0x12000040u) {        // and Wd,w2,#1
+                matches.push_back(static_cast<int>(i));
+                break;
+            }
+        }
+    }
+    if (matches.size() == 1) {
+        out.levelFetchEntitySlot = matches.front();
+        out.levelFetchEntityVa   = slots[matches.front()]; // Preserve the forwarding this adjustment.
+    }
+    if (runtimeMatches.size() == 1) {
+        out.levelGetRuntimeEntitySlot = runtimeMatches.front();
+        out.levelGetRuntimeEntityVa   = slots[runtimeMatches.front()];
+    }
+}
+
+namespace {
+
+std::vector<uintptr_t> directCalls(RuntimeImage const& img, uintptr_t fn, bool includeTail = false) {
+    std::vector<uintptr_t> calls;
+    auto const [sz, ins, n] = img.getFuncInsns(fn);
+    for (size_t i = 0; i < n; ++i) {
+        auto const b = decBBl(ins[i], fn + 4 * i);
+        if (!b || (!b->isBl && (!includeTail || (b->target >= fn && b->target < fn + sz)))) continue;
+        calls.push_back(img.resolveVeneer(b->target));
+    }
+    return calls;
+}
+
+// Follow the dense table load into the indexed group load. The field displacement is immaterial.
+int componentStride(RuntimeImage const& img, uintptr_t hash) {
+    auto const [size, p, n] = img.getFuncInsns(hash, 96);
+    for (size_t i = 1; i < n; ++i) {
+        if (p[i] == kInsnRet || arm64decode::isBl(p[i])) break;
+        if ((p[i] & 0xFFFFFC00u) != 0x92401800u && (p[i] & 0xFFFFFC00u) != 0x12001800u) continue;
+        unsigned const           index = p[i] & 31u;
+        unsigned                 group = 32;
+        std::array<uint32_t, 32> factors{};
+        std::array<int64_t, 32>  scales{};
+        for (size_t j = i > 12 ? i - 12 : 0; j < std::min(n, i + 10); ++j) {
+            uint32_t const w  = p[j];
+            unsigned const rd = w & 31u, rn = (w >> 5) & 31u, rm = (w >> 16) & 31u;
+            if ((w & 0x7FE00000u) == 0x52800000u) factors[rd] = (w >> 5) & 0xFFFFu;
+            if ((w & 0x7FE00000u) == 0x72A00000u) factors[rd] = (factors[rd] & 0xFFFFu) | ((w << 11) & 0xFFFF0000u);
+            if ((w & 0xFFE0FC00u) == 0xF8606800u) {
+                for (size_t k = j; k > 0 && j - k < 8;) {
+                    auto const ld = decLdrXUimm(p[--k]);
+                    if (ld && ld->rt == rn) {
+                        group = rd;
+                        break;
+                    }
+                }
+            }
+            if (j == i) scales[index] = 1;
+            if (j <= i) continue;
+            if (w == kInsnRet || arm64decode::isBl(w)) break;
+            // Track index coefficients through LSL and shifted ADD/SUB (including negative intermediates).
+            unsigned const shift = (w >> 10) & 63u;
+            if ((w & 0x7FE00000u) == 0x53000000u || (w & 0xFFC00000u) == 0xD3400000u) {
+                unsigned const bits = w >> 31 ? 64 : 32;
+                unsigned const left = bits - 1 - shift;
+                if (left < 31 && ((w >> 16) & 63u) == left + 1) {
+                    auto const scale = scales[rn] * (int64_t{1} << left);
+                    scales[rd]       = scale >= INT32_MIN && scale <= INT32_MAX ? scale : 0;
+                }
+            }
+            if ((w & 0x3FE00000u) == 0x0B000000u && shift < 31) {
+                int64_t const sign  = (w & 0x40000000u) ? -1 : 1;
+                auto const    scale = scales[rn] + scales[rm] * (sign * (int64_t{1} << shift));
+                if (rn == group && scale > 0 && scale <= INT32_MAX) return static_cast<int>(scale);
+                scales[rd] = scale >= INT32_MIN && scale <= INT32_MAX ? scale : 0;
+            }
+            // MADD/MUL, UMADDL/UMULL and SMADDL/SMULL. The factor may precede the index mask.
+            unsigned const addend = (w >> 10) & 31u;
+            if (group == 32 || (w & 0x7F008000u) != 0x1B000000u || (addend != group && addend != 31)) continue;
+            unsigned const factor = rn == index ? factors[rm] : rm == index ? factors[rn] : 0;
+            if (factor && factor <= INT32_MAX) return static_cast<int>(factor);
+        }
+    }
+    return -1;
+}
+
+// The UUID is returned by value in x0:x1.
+int uuidGetterOffset(RuntimeImage const& img, uintptr_t target) {
+    auto const [q, count] = img.getInsns(img.resolveVeneer(target), 3);
+    if (count != 3 || q[2] != kInsnRet) return -1;
+    auto const pair = decLdpXSigned(q[0]);
+    auto const move = decMovXReg(q[1]);
+    return pair && pair->rn == 0 && pair->rt2 == 1 && move && move->dst == 0 && move->src == pair->rt1 ? pair->off : -1;
+}
+
+bool uuidPredicate(RuntimeImage const& img, uintptr_t fn, std::set<int>& offsets) {
+    auto const [size, p, n] = img.getFuncInsns(fn, 160);
+    int  off                = -1;
+    bool found              = false;
+    for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+        // The inlined getter loads a full UUID into one of the two CMEQ .2d operands.
+        if (i + 1 < n && (p[i + 1] & 0xFFE0FC00u) == 0x6EE08C00u) {
+            auto load = decLdrQUimm(p[i]);
+            if ((p[i] & 0xFFE00C00u) == 0x3CC00000u) {
+                load = MemOp{
+                    static_cast<uint8_t>(p[i] & 31u),
+                    static_cast<uint8_t>((p[i] >> 5) & 31u),
+                    static_cast<int32_t>(signExt((p[i] >> 12) & 0x1FFu, 9))
+                };
+            }
+            if (load && load->rn != 31 && load->off >= 0
+                && (load->rt == ((p[i + 1] >> 5) & 31u) || load->rt == ((p[i + 1] >> 16) & 31u))) {
+                offsets.insert(load->off);
+                found = true;
+            }
+        }
+        if (auto b = decBBl(p[i], fn + 4 * i); b && b->isBl) off = uuidGetterOffset(img, b->target);
+        if (off < 0 || i + 3 >= n || !decLdpXSigned(p[i]) || (p[i + 1] & 0xFFE0FC1Fu) != 0xEB00001Fu
+            || (p[i + 2] & 0xFFE0FC1Fu) != 0xFA400000u || p[i + 3] != 0x1A9F17E0u)
+            continue;
+        offsets.insert(off);
+        found = true;
+    }
+    return found;
+}
+
+// A forwarding slot loads the implementation object into x0 and tail-calls its method.
+uintptr_t levelThunkTarget(RuntimeImage const& img, uintptr_t slotVa) {
+    auto const [p, n] = img.getInsns(slotVa, 2);
+    if (n != 2 || (p[0] & 0xFFC003FFu) != 0xF9400000u) return 0;
+    auto const branch = decBBl(p[1], slotVa + 4);
+    if (!branch || branch->isBl || !img.isText(branch->target)) return 0;
+    return img.resolveVeneer(branch->target);
+}
+
+void resolveUuidLookup(
+    RuntimeImage const&                                img,
+    AndroidGameAnchors&                                out,
+    std::vector<uintptr_t> const&                      slots,
+    std::vector<std::pair<uint32_t, uintptr_t>> const& hashes
+) {
+    std::set<int>    offsets;
+    std::vector<int> matches;
+    for (size_t s = 0; s < slots.size(); ++s) {
+        auto const      target  = levelThunkTarget(img, slots[s]);
+        uintptr_t const fn      = target ? target : slots[s];
+        bool            found   = false;
+        auto const [size, p, n] = img.getFuncInsns(fn, 160);
+        for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+            auto const page = decAdrp(p[i], fn + 4 * i);
+            if (!page) continue;
+            for (size_t j = i + 1; j < std::min(n, i + 8); ++j) {
+                auto const add = decAddXUimm(p[j]);
+                if (!add || add->rn != page->rd) continue;
+                uintptr_t const vt    = page->page + add->imm;
+                auto const      range = img.relroRange;
+                if (vt < range.start + 16 || vt + 8 > range.end || img.readRelroI64(vt - 16) != 0) break;
+                uintptr_t const ti = mc::stripTag(img.readRelroU64(vt - 8));
+                if (ti < range.start || ti > range.end - 16) break;
+                auto const name = img.readRodataCstr(mc::stripTag(img.readRelroU64(ti + 8)));
+                if (name && name->find("findPlayerByUUID") != std::string::npos) found = true;
+                for (uintptr_t a = vt; a + 8 <= range.end && a < vt + 256; a += 8) {
+                    auto const method = mc::stripTag(img.readRelroU64(a));
+                    if (!img.isText(method)) break;
+                    if (uuidPredicate(img, method, offsets)) found = true;
+                }
+                break;
+            }
+        }
+        if (found) matches.push_back(static_cast<int>(s));
+    }
+    if (matches.size() == 1) {
+        out.serverLevelGetPlayerByUuidSlot = matches.front();
+        out.serverLevelGetPlayerByUuidVa   = slots[matches.front()];
+    } else out.notes.push_back("ServerLevel::getPlayer(UUID): matching slots=" + std::to_string(matches.size()));
+    // If the comparison was rescheduled, check the first consumer of each verified dense address.
+    if (offsets.empty() && out.userEntityIdComponentStride > 0) {
+        for (auto [id, hash] : hashes) {
+            if (id != kUserEntityIdentifierComponentId || componentStride(img, hash) != out.userEntityIdComponentStride)
+                continue;
+            auto const [size, p, n] = img.getFuncInsns(hash, 96);
+            for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+                auto const b = decBBl(p[i], hash + i * 4);
+                if (!b || !b->isBl) continue;
+                if (int off = uuidGetterOffset(img, b->target); off >= 0) offsets.insert(off);
+                break;
+            }
+        }
+    }
+    if (offsets.size() == 1 && *offsets.begin() + 16 <= out.userEntityIdComponentStride)
+        out.userEntityIdUuidOff = *offsets.begin();
+    else out.notes.push_back("UserEntityIdentifierComponent: UUID offset missing, ambiguous or outside stride");
+}
+
+void resolveDimensionRequest(
+    RuntimeImage const&           img,
+    AndroidGameAnchors&           out,
+    std::vector<uintptr_t> const& players,
+    std::vector<uintptr_t> const& levels
+) {
+    std::set<std::pair<int, int>> matches;
+    for (size_t s = 0; s < players.size(); ++s) {
+        auto const [size, p, n] = img.getFuncInsns(players[s]);
+        bool timeout            = false;
+        for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+            if (auto mov = decMovzW(p[i]); mov && mov->imm16 == 300) {
+                timeout = true;
+                break;
+            }
+        }
+        if (!timeout) continue;
+        // Level receives the stack request in x2 even when construction is inlined.
+        for (size_t i = 0; i < n && p[i] != kInsnRet; ++i) {
+            if (!arm64decode::blrReg(p[i])) continue;
+            int const slot = virtualSlot(p, i);
+            if (slot < 0 || static_cast<size_t>(slot) >= levels.size() || !levelThunkTarget(img, levels[slot]))
+                continue;
+            for (size_t j = i; j > 0 && i - j < 24;) {
+                auto const w = p[--j];
+                if (arm64decode::isBl(w) || decBrBlr(w)) break;
+                if (auto add = decAddXUimm(w); add && add->rd == 2) {
+                    if (add->rn == 31) matches.emplace(static_cast<int>(s), slot);
+                    break;
+                }
+                if (auto mov = decMovXReg(w); mov && mov->dst == 2) break;
+                if (auto load = decLdrXUimm(w); load && load->rt == 2) break;
+            }
+        }
+    }
+    if (matches.size() != 1) {
+        out.notes.push_back("ServerPlayer::changeDimension: Level request matches=" + std::to_string(matches.size()));
+        return;
+    }
+    std::tie(out.serverPlayerChangeDimensionSlot, out.levelRequestPlayerChangeDimensionSlot) = *matches.begin();
+    out.serverPlayerChangeDimensionVa       = players[out.serverPlayerChangeDimensionSlot];
+    out.levelRequestPlayerChangeDimensionVa = levels[out.levelRequestPlayerChangeDimensionSlot];
+}
+
+int immediateArg(uint32_t const* ins, size_t call, uint8_t reg) {
+    for (size_t i = call; i && call - i < 24;) {
+        auto const w = ins[--i];
+        if (decBrBlr(w) || arm64decode::isBl(w)) break;
+        if (decMovWWzr(w) == reg) return 0;
+        if (auto mv = decMovzW(w); mv && mv->rd == reg) return mv->imm16;
+    }
+    return -1;
+}
+
+} // namespace
+
+void resolveBlockUpdates(
+    RuntimeImage const&           img,
+    AndroidGameAnchors&           out,
+    std::vector<uintptr_t> const& slots,
+    std::vector<uintptr_t> const& callbacks
+) {
+    if (callbacks.size() != 1 || slots.empty()) return;
+    auto const fn                  = callbacks.front();
+    auto const [size, code, count] = img.getFuncInsns(fn);
+    std::unordered_map<uintptr_t, unsigned> layers;
+    for (size_t i = 0; i < count; ++i) {
+        auto const call = decBBl(code[i], fn + i * 4);
+        if (!call || !call->isBl) continue;
+        int const layer = immediateArg(code, i, 3);
+        if (layer == 0 || layer == 1) layers[img.resolveVeneer(call->target)] |= 1u << layer;
+    }
+    std::set<std::pair<int, int>> matches;
+    for (auto const& [helper, mask] : layers) {
+        if (mask != 3) continue;
+        auto const [sz, ins, n] = img.getFuncInsns(helper);
+        // cmp <saved w3>,#1; b.eq extra; cbnz <saved w3>,skip. Only layer zero passes &context.
+        unsigned layerReg = 3;
+        for (size_t i = 0; i < n; ++i) {
+            if ((ins[i] & 0xffffffe0u) == 0x2a0303e0u) layerReg = ins[i] & 31u;
+            if (ins[i] != (0x7100041fu | (layerReg << 5))) continue;
+            for (size_t j = i + 1; j + 1 < n && j <= i + 6; ++j) {
+                if ((ins[j] & 0xff00001fu) != 0x54000000u || (ins[j + 1] & 0xff00001fu) != (0x35000000u | layerReg))
+                    continue;
+                auto branchIndex = [&](size_t k) {
+                    return static_cast<size_t>(static_cast<int64_t>(k) + signExt((ins[k] >> 5) & 0x7ffffu, 19));
+                };
+                auto const extra = branchIndex(j), skip = branchIndex(j + 1);
+                if (skip <= j + 2 || skip > n || extra < skip || extra >= n) continue;
+                auto firstSlot = [&](size_t start, size_t end, bool needsContext) {
+                    bool context = false;
+                    for (size_t k = start; k < end; ++k) {
+                        if (auto add = decAddXUimm(ins[k]); add && add->rd == 5 && add->rn == 31) context = true;
+                        if (arm64decode::isBl(ins[k]) || ins[k] == kInsnRet) break;
+                        if (auto br = decBrBlr(ins[k]); br && br->isBlr) {
+                            int const slot = virtualSlot(ins, k);
+                            if (context != needsContext || static_cast<size_t>(slot) >= slots.size()) break;
+                            return img.isText(slots[slot]) ? slot : -1;
+                        }
+                    }
+                    return -1;
+                };
+                int const baseSlot = firstSlot(j + 2, skip, true), extraSlot = firstSlot(extra, n, false);
+                if (baseSlot >= 0 && extraSlot >= 0 && baseSlot != extraSlot) matches.emplace(baseSlot, extraSlot);
+            }
+        }
+    }
+    if (matches.size() != 1) return;
+    auto const [base, extra]         = *matches.begin();
+    out.blockSourceSetBlockSlot      = base;
+    out.blockSourceSetBlockVa        = slots[base];
+    out.blockSourceSetExtraBlockSlot = extra;
+    out.blockSourceSetExtraBlockVa   = slots[extra];
+}
+
+void resolveEquipment(
+    RuntimeImage const&           img,
+    AndroidGameAnchors&           out,
+    std::vector<uintptr_t> const& slots,
+    uintptr_t                     armorHandler,
+    uintptr_t                     equipmentHandler
+) {
+    std::set<int> armor;
+    for (auto helper : directCalls(img, armorHandler, true)) {
+        auto const [sz, ins, n] = img.getFuncInsns(helper);
+        std::vector<int> next(slots.size());
+        for (size_t i = 0; i < n; ++i) {
+            int const slot = virtualSlot(ins, i);
+            if (static_cast<size_t>(slot) >= slots.size() || !img.isText(slots[slot])) continue;
+            int const part = immediateArg(ins, i, 1);
+            next[slot]     = part == next[slot] ? part + 1 : (part == 0 ? 1 : 0);
+            if (next[slot] == 5) armor.insert(slot);
+        }
+    }
+    if (armor.size() == 1) {
+        out.actorSetArmorSlot = *armor.begin();
+        out.actorSetArmorVa   = slots[out.actorSetArmorSlot];
+    }
+    if (out.levelGetRuntimeEntitySlot < 0) return;
+    auto const [bytes, code, count] = img.getFuncInsns(equipmentHandler);
+    bool looksUpActor               = false;
+    for (size_t i = 0; i < count; ++i) {
+        if (virtualSlot(code, i) == out.levelGetRuntimeEntitySlot) {
+            looksUpActor = true;
+            break;
+        }
+    }
+    if (!looksUpActor) return;
+    // The packet handler dispatches a combined hand setter. Match its two public Actor wrappers by tail target.
+    std::unordered_map<uintptr_t, std::array<std::vector<int>, 2>> hands;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        auto const [ins, n] = img.getInsns(slots[i], 2);
+        if (n != 2) continue;
+        int const  hand = immediateArg(ins, 1, 2);
+        auto const b    = decBBl(ins[1], slots[i] + 4);
+        if (hand < 0 || hand > 1 || !b || b->isBl || !img.isText(b->target)) continue;
+        hands[img.resolveVeneer(b->target)][hand].push_back(static_cast<int>(i));
+    }
+    std::set<std::pair<int, int>> pairs;
+    for (auto const& [helper, byHand] : hands) {
+        if (byHand[0].size() == 1 && byHand[1].size() == 1) pairs.emplace(byHand[0].front(), byHand[1].front());
+    }
+    if (pairs.size() != 1) return;
+    auto const [main, off]      = *pairs.begin();
+    out.actorSetCarriedItemSlot = main;
+    out.actorSetCarriedItemVa   = slots[main];
+    out.actorSetOffhandSlotSlot = off;
+    out.actorSetOffhandSlotVa   = slots[off];
+}
+
+void resolveBlockEntity(
+    RuntimeImage const&           img,
+    AndroidGameAnchors&           out,
+    std::vector<uintptr_t> const& slots,
+    std::vector<uintptr_t> const& callbacks
+) {
+    if (callbacks.size() != 1) return;
+    auto const calls = directCalls(img, callbacks.front());
+    if (calls.empty()) return;
+    // The direct implementation and the virtual override can be distinct functions.
+    auto const                direct = directCalls(img, calls.front(), true);
+    std::set<uintptr_t> const signature(direct.begin(), direct.end());
+    std::vector<int>          matches;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        auto const fn = img.resolveVeneer(slots[i]);
+        if (!img.isText(fn)) continue;
+        std::set<uintptr_t> shared;
+        for (auto target : directCalls(img, fn, true)) {
+            if (signature.count(target) && !img.isPltStub(target)) shared.insert(target);
+        }
+        if (fn == calls.front() || shared.size() >= 2) {
+            matches.push_back(static_cast<int>(i));
+        }
+    }
+    if (matches.size() == 1) {
+        out.blockSourceGetBlockEntitySlot = matches.front();
+        out.blockSourceGetBlockEntityVa   = slots[matches.front()];
+    }
+}
+
+void resolveBlockClip(
+    RuntimeImage const&           img,
+    AndroidGameAnchors&           out,
+    std::vector<uintptr_t> const& blocks,
+    std::vector<uintptr_t> const& dims,
+    std::vector<uintptr_t> const& commandRefs,
+    std::vector<uintptr_t> const& callbacks,
+    std::vector<uintptr_t> const& callbackRefs
+) {
+    std::set<int> commandSlots;
+    for (auto pc : commandRefs) {
+        auto const start = img.funcBounds(pc).first;
+        for (auto off : img.extractBlrVoffs(start, (pc - start) / 4)) commandSlots.insert(off / 8);
+    }
+    if (commandSlots.empty() || callbacks.empty()) return;
+    std::set<uintptr_t> picks;
+    for (auto callback : callbacks) {
+        for (auto fn : directCalls(img, callback, true)) picks.insert(fn);
+    }
+    // When the callback is constructed inline, its vptr store is inside _pick itself.
+    for (auto pc : callbackRefs) picks.insert(img.funcBounds(pc).first);
+    std::set<std::tuple<uintptr_t, int, int32_t, int, int, uintptr_t>> matches;
+    for (auto fn : picks) {
+        auto const [sz, ins, n] = img.getFuncInsns(fn);
+        for (size_t i = 0; i + 1 < n; ++i) {
+            auto const call = decBBl(ins[i], fn + i * 4);
+            if (!call || !call->isBl) continue;
+            auto const vt = decLdrXUimm(ins[i + 1]);
+            if (!vt || vt->rn || vt->off) continue;
+            size_t j = i + 2;
+            while (j < n && j <= i + 16 && !decBrBlr(ins[j]) && !arm64decode::isBl(ins[j])) ++j;
+            if (j >= n || j > i + 16) continue;
+            auto const br = decBrBlr(ins[j]);
+            if (!br || !br->isBlr) continue;
+            int const params = virtualSlot(ins, j);
+            if (params < 0 || static_cast<size_t>(params) >= blocks.size()) continue;
+            auto const [wrapperSize, wrapper, words] = img.getFuncInsns(blocks[params], 64);
+            std::set<int> nested;
+            for (size_t k = 0; k < words; ++k) {
+                if (auto b = decBrBlr(wrapper[k]); b && b->isBlr) nested.insert(virtualSlot(wrapper, k));
+            }
+            if (nested.size() != 1 || *nested.begin() < 0) continue;
+            int const clip = *nested.begin();
+            if (clip == params || static_cast<size_t>(clip) >= blocks.size() || !img.isText(blocks[clip])) continue;
+
+            auto const actor                = img.resolveVeneer(call->target);
+            auto const [bytes, body, count] = img.getFuncInsns(actor, 96);
+            std::set<int> tails;
+            for (size_t k = 0; k < count; ++k) {
+                if (auto b = decBrBlr(body[k]); b && !b->isBlr) tails.insert(virtualSlot(body, k));
+            }
+            if (tails.size() != 1 || !commandSlots.count(*tails.begin())) continue;
+            int const dim = *tails.begin();
+            if (static_cast<size_t>(dim) >= dims.size()) continue;
+            auto const [getter, len] = img.getInsns(dims[dim], 2);
+            if (len != 2 || getter[1] != kInsnRet) continue;
+            auto const ld = decLdrXUimm(getter[0]);
+            if (!ld || ld->rt || ld->rn || !ld->off) continue;
+
+            // The moved and temporary HitResult both release a nullable control block in x0.
+            std::unordered_map<uintptr_t, unsigned> releases;
+            for (size_t k = j + 1; k + 1 < n && k <= j + 64; ++k) {
+                if (decBrBlr(ins[k])) break;
+                auto const cbz = decCbzX(ins[k], fn + k * 4);
+                auto const bl  = decBBl(ins[k + 1], fn + (k + 1) * 4);
+                if (!cbz || cbz->reg || cbz->target <= fn + (k + 1) * 4 || !bl || !bl->isBl) continue;
+                if (img.isText(bl->target) && ++releases[bl->target] >= 2) {
+                    matches.emplace(actor, dim, ld->off, params, clip, bl->target);
+                }
+            }
+        }
+    }
+    if (matches.size() != 1) return;
+    auto const [actor, dim, off, params, clip, release] = *matches.begin();
+    out.actorGetDimensionBlockSourceVa                  = actor;
+    out.dimGetBlockSourceSlot                           = dim;
+    out.dimGetBlockSourceVa                             = dims[dim];
+    out.dimBlockSourceOff                               = off;
+    out.blockSourceClipParamsSlot                       = params;
+    out.blockSourceClipSlot                             = clip;
+    out.blockSourceClipVa                               = blocks[clip];
+    out.hitResultWeakRefReleaseVa                       = release;
+}
+
+void resolveWorldAccessAnchors(ResolveContext& ctx) {
+    auto& img = ctx.img;
+    auto& out = ctx.out;
+
+    auto const& slvSlots = ctx.getSlots("ServerLevel");
+    auto const& clvSlots = ctx.getSlots("ClientLevel");
+    auto const& lrpSlots = ctx.getSlots("LevelRendererPlayer");
+
+    auto const& exactCache = ctx.exactCache;
+
+    // B0) Dimension::getDimensionId. On 1.26.60.4 it is the only Dimension slot shaped
+    // `ldr w0, [x0, #imm]; ret`, and nothing in .text calls it (the id is read from the field),
+    // so the getter both identifies the slot and yields the field offset. The local player's
+    // dimension id is not an Actor field (it is the DimensionTypeComponent entt component), so
+    // actorDimensionOff is left unresolved rather than guessed. Diagnostics only.
+    {
+        auto const&      dimSlots = ctx.getSlots("Dimension");
+        std::vector<int> idSlots;
+        for (size_t idx = 0; idx < dimSlots.size(); ++idx) {
+            uintptr_t const fn = dimSlots[idx];
+            if (!img.isText(fn)) continue;
+            auto const [ins, cnt] = img.getInsns(fn, 2u);
+            if (cnt != 2u || ins[1] != kInsnRet) continue;
+            auto const lw = decLdrWUimm(ins[0]);
+            if (lw && lw->rt == 0 && lw->rn == 0 && lw->off >= 0x40) {
+                idSlots.push_back(static_cast<int>(idx));
+            }
+        }
+        if (idSlots.size() == 1u) {
+            out.dimensionGetIdSlot = idSlots[0];
+            out.dimensionGetIdVa   = dimSlots[static_cast<size_t>(idSlots[0])];
+            auto const [ins, cnt]  = img.getInsns(out.dimensionGetIdVa, 1u);
+            if (cnt == 1u) {
+                if (auto const lw = decLdrWUimm(ins[0])) out.dimensionIdOff = lw->off;
+            }
+        } else if (!dimSlots.empty()) {
+            ctx.addErr("Dimension::getDimensionId: expected 1 word getter, got " + std::to_string(idSlots.size()));
+        }
+    }
+
+    // Fused single-pass parallel .text scan for B0w (Weather ctor + apply), B0d (DimensionTypeComponent),
+    // B6b (ParticleSystemEngine::tick), and B6c (SubChunk state getter/setter).
+    // The Weather constructor is the one short function that zeroes two of its own fields and
+    // reloads [this,#0x58] (its Level*) before returning. The Dimension constructor is its only
+    // caller, and the weather pointer is the `str` written right after that call.
+    auto const isWeatherCtor = [&](uintptr_t fn) -> bool {
+        auto const [sz, ins, cnt] = img.getFuncInsns(fn, 64u);
+        if (ins == nullptr || cnt < 48u || cnt > 64u || sz > 64u * 4u) return false;
+        bool     reloadsLevel = false;
+        unsigned zeroed       = 0;
+        bool     returned     = false;
+        for (size_t j = 0; j < cnt; ++j) {
+            if (ins[j] == kInsnRet) {
+                returned = j >= 40u;
+                break;
+            }
+            if (auto const ld = decLdrXUimm(ins[j]); ld && ld->off == 0x58) reloadsLevel = true;
+            if (auto const st = decStrWUimm(ins[j]); st && st->rt == 31) ++zeroed;
+        }
+        return returned && reloadsLevel && zeroed >= 2u;
+    };
+
+    // ldr x9, [x0, #0x10]; mov w10, #0x3816; movk w10, #0xaf99, lsl #16
+    static constexpr uint8_t kDimTypePat[12] = {
+        0x09,
+        0x08,
+        0x40,
+        0xF9,
+        0xCA,
+        0x02,
+        0x87,
+        0x52,
+        0x2A,
+        0xF3,
+        0xB5,
+        0x72,
+    };
+    // ParticleSystemEngine::tick: ldrb w8,[x19,#0xa0]; tbz w8,#bit; ldr x8,[x19,#0xa8]; str x0,[x19,#0xa8]; sub
+    // x8,x0,x8.
+    static constexpr uint32_t kParticleLdrbFlag = 0x39428268u;
+    static constexpr uint32_t kParticleLdrNow   = 0xF9405668u;
+    static constexpr uint32_t kParticleStrNow   = 0xF9005660u;
+    static constexpr uint32_t kParticleSubDelta = 0xCB080008u;
+    // SubChunk state getter/setter at +0x18.
+    static constexpr uint32_t kSubChunkLdrW0 = 0xB9401800u;
+    static constexpr uint32_t kSubChunkStrW1 = 0xB9001801u;
+    static constexpr uint32_t kSubChunkLdrW8 = 0xB9401808u;
+
+    auto& fusedTextHits = ctx.fusedTextHits;
+    if (img.textRange.start < img.textRange.end) {
+        auto const*      base       = reinterpret_cast<uint8_t const*>(img.textRange.start);
+        auto const*      words      = reinterpret_cast<uint32_t const*>(img.textRange.start);
+        size_t const     byteLen    = static_cast<size_t>(img.textRange.end - img.textRange.start);
+        size_t const     n          = byteLen / 4u;
+        size_t const     patMaxEnd  = (byteLen >= sizeof(kDimTypePat)) ? (byteLen - sizeof(kDimTypePat) + 1u) : 0u;
+        size_t const     numThreads = (n >= 262144u) ? img.workerCount() : 1u;
+        constexpr size_t kTileWords = 65536u;
+
+        std::vector<FusedTextScanResults> threadResults(numThreads);
+        auto                              worker = [&](size_t t) {
+            size_t const wStart = (n * t) / numThreads;
+            size_t const wEnd   = (n * (t + 1u)) / numThreads;
+            size_t const bStart = wStart * 4u;
+            size_t const bEnd = (t + 1u == numThreads) ? patMaxEnd : std::min(wEnd * 4u, patMaxEnd);
+
+            auto&                               local = threadResults[t];
+            std::unordered_map<uintptr_t, bool> weatherCtorCache;
+
+            for (size_t tileStart = wStart; tileStart < wEnd; tileStart += kTileWords) {
+                size_t const tileEnd = std::min(tileStart + kTileWords, wEnd);
+                for (size_t i = tileStart; i < tileEnd; ++i) {
+                    uint32_t const w = words[i];
+                    if ((w & 0xFFE00000u) == 0x52800000u && i + 1 < n
+                        && (words[i + 1] & 0xFFE0001Fu) == (0x72A00000u | (w & 31u))) {
+                        uint32_t const id = ((w >> 5) & 0xFFFFu) | ((words[i + 1] << 11) & 0xFFFF0000u);
+                        if (id == kLocalPlayerDimensionWaitComponentId || id == kUserEntityIdentifierComponentId)
+                            local.componentHashes.emplace_back(id, img.textRange.start + i * 4);
+                    }
+                    if ((w & 0xFC000000u) == 0x94000000u) {
+                        int64_t const   disp = signExt(w & 0x03FFFFFFu, 26) * 4;
+                        uintptr_t const target =
+                            static_cast<uintptr_t>(static_cast<int64_t>(img.textRange.start + i * 4u) + disp);
+                        if (img.isText(target) && img.funcSize(target) == 58u * 4u) {
+                            auto [it, inserted] = weatherCtorCache.emplace(target, false);
+                            if (inserted) {
+                                it->second = isWeatherCtor(target);
+                            }
+                            if (it->second) {
+                                local.weatherCtorCalls.emplace_back(target, i);
+                            }
+                        }
+                    }
+                    if (w == 0x712EE91Fu && i + 48u < n) {
+                        std::vector<int32_t> floatOffs;
+                        std::vector<int32_t> zeroOffs;
+                        for (size_t j = i; j < i + 96u && j < n; ++j) {
+                            if (auto const st = decStrSUimm(words[j]);
+                                st && st->rt == 0 && st->rn == 0 && st->off >= 0x20) {
+                                floatOffs.push_back(st->off);
+                            }
+                            if (auto const st = decStrWUimm(words[j]);
+                                st && st->rt == 31 && st->rn == 0 && st->off >= 0x20) {
+                                zeroOffs.push_back(st->off);
+                            }
+                            if (words[j] == kInsnRet && j > i + 40u) break;
+                        }
+                        std::sort(floatOffs.begin(), floatOffs.end());
+                        floatOffs.erase(std::unique(floatOffs.begin(), floatOffs.end()), floatOffs.end());
+                        std::sort(zeroOffs.begin(), zeroOffs.end());
+                        zeroOffs.erase(std::unique(zeroOffs.begin(), zeroOffs.end()), zeroOffs.end());
+                        if (floatOffs.size() == 2u && zeroOffs == floatOffs) {
+                            local.weatherApplyHits.push_back(
+                                WeatherApplySiteHit{img.textRange.start + i * 4u, std::move(floatOffs)}
+                            );
+                        }
+                    }
+                    if (w == kParticleLdrbFlag && i + 4u < n && words[i + 2u] == kParticleLdrNow
+                        && words[i + 3u] == kParticleStrNow && words[i + 4u] == kParticleSubDelta
+                        && (words[i + 1u] & 0x7F000000u) == 0x36000000u && (words[i + 1u] & 0x1Fu) == 8u) {
+                        local.particleTickHits.push_back(img.textRange.start + i * 4u);
+                    }
+                    if (w == kSubChunkLdrW0 && i + 4u < n && words[i + 1u] == kInsnRet
+                        && words[i + 2u] == kSubChunkStrW1 && words[i + 3u] == kInsnRet
+                        && words[i + 4u] == kSubChunkLdrW8) {
+                        local.subChunkStateHits.push_back(img.textRange.start + i * 4u);
+                    }
+                }
+
+                size_t const tileBStart = std::max(bStart, tileStart * 4u);
+                size_t const tileBEnd = (t + 1u == numThreads && tileEnd == wEnd) ? bEnd : std::min(bEnd, tileEnd * 4u);
+                size_t       pos = tileBStart;
+                while (pos < tileBEnd) {
+                    void const* hit = std::memchr(base + pos, kDimTypePat[0], tileBEnd - pos);
+                    if (!hit) break;
+                    size_t const idx = static_cast<size_t>(static_cast<uint8_t const*>(hit) - base);
+                    if (std::memcmp(base + idx, kDimTypePat, sizeof(kDimTypePat)) == 0) {
+                        local.dimTypePatHits.push_back(img.textRange.start + idx);
+                    }
+                    pos = idx + 1u;
+                }
+            }
+        };
+
+        if (numThreads <= 1u) {
+            worker(0u);
+        } else {
+            std::vector<std::thread> threads;
+            threads.reserve(numThreads - 1u);
+            for (size_t t = 1u; t < numThreads; ++t) {
+                threads.emplace_back(worker, t);
+            }
+            worker(0u);
+            for (auto& th : threads) th.join();
+        }
+
+        for (auto& local : threadResults) {
+            fusedTextHits.weatherCtorCalls.insert(
+                fusedTextHits.weatherCtorCalls.end(),
+                local.weatherCtorCalls.begin(),
+                local.weatherCtorCalls.end()
+            );
+            for (auto& item : local.weatherApplyHits) {
+                fusedTextHits.weatherApplyHits.push_back(std::move(item));
+            }
+            fusedTextHits.dimTypePatHits
+                .insert(fusedTextHits.dimTypePatHits.end(), local.dimTypePatHits.begin(), local.dimTypePatHits.end());
+            fusedTextHits.componentHashes.insert(
+                fusedTextHits.componentHashes.end(),
+                local.componentHashes.begin(),
+                local.componentHashes.end()
+            );
+            fusedTextHits.particleTickHits.insert(
+                fusedTextHits.particleTickHits.end(),
+                local.particleTickHits.begin(),
+                local.particleTickHits.end()
+            );
+            fusedTextHits.subChunkStateHits.insert(
+                fusedTextHits.subChunkStateHits.end(),
+                local.subChunkStateHits.begin(),
+                local.subChunkStateHits.end()
+            );
+        }
+        std::sort(
+            fusedTextHits.weatherCtorCalls.begin(),
+            fusedTextHits.weatherCtorCalls.end(),
+            [](auto const& a, auto const& b) {
+                return (a.second != b.second) ? (a.second < b.second) : (a.first < b.first);
+            }
+        );
+        std::sort(
+            fusedTextHits.weatherApplyHits.begin(),
+            fusedTextHits.weatherApplyHits.end(),
+            [](auto const& a, auto const& b) { return a.site < b.site; }
+        );
+        std::sort(fusedTextHits.dimTypePatHits.begin(), fusedTextHits.dimTypePatHits.end());
+        std::sort(fusedTextHits.particleTickHits.begin(), fusedTextHits.particleTickHits.end());
+        std::sort(fusedTextHits.subChunkStateHits.begin(), fusedTextHits.subChunkStateHits.end());
+    }
+
+    // B0w) Dimension::mWeather and the Weather rain/lightning targets. Optional: a miss is a note.
+    // The pointer is the `str` written right after the one call to the Weather constructor, whose VA
+    // comes from that call; a store inside the constructor is not a candidate. The targets are the
+    // two `str s0,[x0,#imm]` immediates in the one Weather vtable slot that stores both; the slot
+    // also zeroes each field.
+    {
+        auto const note = [&](std::string why) { out.notes.push_back("Dimension weather: " + std::move(why)); };
+
+        std::vector<uintptr_t> ctorVas;
+        ctorVas.reserve(fusedTextHits.weatherCtorCalls.size());
+        for (auto const& [target, wordIdx] : fusedTextHits.weatherCtorCalls) {
+            (void)wordIdx;
+            ctorVas.push_back(target);
+        }
+        std::sort(ctorVas.begin(), ctorVas.end());
+        ctorVas.erase(std::unique(ctorVas.begin(), ctorVas.end()), ctorVas.end());
+
+        std::vector<int32_t> weatherOffs;
+        if (ctorVas.size() == 1u && img.textRange.start < img.textRange.end) {
+            auto const*  words = reinterpret_cast<uint32_t const*>(img.textRange.start);
+            size_t const n     = static_cast<size_t>((img.textRange.end - img.textRange.start) / 4u);
+            for (auto const& [target, i] : fusedTextHits.weatherCtorCalls) {
+                if (target != ctorVas[0] || i + 2u >= n) continue;
+                auto const off = arm64decode::dimensionWeatherStore(words + i, 3u);
+                if (off) weatherOffs.push_back(*off);
+            }
+        }
+        std::sort(weatherOffs.begin(), weatherOffs.end());
+        weatherOffs.erase(std::unique(weatherOffs.begin(), weatherOffs.end()), weatherOffs.end());
+
+        if (weatherOffs.size() != 1u) {
+            note(
+                "expected 1 Weather constructor store, got " + std::to_string(weatherOffs.size()) + " from "
+                + std::to_string(ctorVas.size()) + " constructors"
+            );
+        } else {
+            out.dimensionWeatherOff = weatherOffs[0];
+
+            // The apply function compares the level event against 3001 (0xbb9) and then both stores
+            // and zeroes the same two float fields. The compare is what makes it the weather apply.
+            std::vector<int32_t> foundOffs;
+            uintptr_t            applyFn = 0;
+            int                  applyN  = 0;
+            for (auto const& hit : fusedTextHits.weatherApplyHits) {
+                if (applyFn == 0 || hit.site - applyFn > 0x80u) ++applyN;
+                applyFn   = hit.site;
+                foundOffs = hit.floatOffs;
+            }
+            if (applyN == 1) {
+                out.weatherRainTargetOff      = foundOffs[0];
+                out.weatherLightningTargetOff = foundOffs[1];
+            } else {
+                note("expected 1 Weather slot storing two targets, got " + std::to_string(applyN));
+            }
+        }
+    }
+
+    // B0c) ClientLevel::getDimension(DimensionType) -> WeakRef<Dimension>. Optional.
+    // The first forwarding thunk creates a dimension. The adjacent second thunk only looks it up.
+    // The body is four instructions:
+    // `ldr x9,[x0,#imm]; and x1,x1,#imm; ldr x0,[x9,#imm]; b <shared>`.
+    {
+        auto const matchesGetDimPrefix = [&](uintptr_t fn) -> bool {
+            if (!img.isText(fn)) return false;
+            auto const [ins, cnt] = img.getInsns(fn, 4u);
+            auto const first      = (cnt == 4u) ? decLdrXUimm(ins[0]) : std::nullopt;
+            auto const second     = (cnt == 4u) ? decLdrXUimm(ins[2]) : std::nullopt;
+            auto const tail       = (cnt == 4u) ? decBBl(ins[3], fn + 12u) : std::nullopt;
+            // `and x1, x1, #imm` (N=1): the logical immediate covers the whole word, so only the
+            // opcode and the two registers are checked.
+            bool const masksType = cnt == 4u && (ins[1] & 0xFFE0FC00u) == 0x92407C00u && (ins[1] & 0x1Fu) == 1u
+                                && ((ins[1] >> 5) & 0x1Fu) == 1u;
+            return first && first->rt == 9 && first->rn == 0 && second && second->rt == 0 && second->rn == 9
+                && masksType && tail && !tail->isBl && img.isText(tail->target);
+        };
+
+        auto const create = std::find_if(slvSlots.begin(), slvSlots.end(), matchesGetDimPrefix);
+        if (create != slvSlots.end()) {
+            out.serverLevelGetOrCreateDimensionSlot = static_cast<int>(create - slvSlots.begin());
+            out.serverLevelGetOrCreateDimensionVa   = *create;
+        } else out.notes.push_back("ServerLevel::getOrCreateDimension: no matching forwarding prefix");
+        auto lookup = std::find_if(clvSlots.begin(), clvSlots.end(), matchesGetDimPrefix);
+        if (lookup != clvSlots.end()) {
+            if (lookup + 1 != clvSlots.end() && matchesGetDimPrefix(lookup[1])) ++lookup;
+            out.clientLevelGetDimensionSlot = static_cast<int>(lookup - clvSlots.begin());
+            out.clientLevelGetDimensionVa   = *lookup;
+        } else if (!clvSlots.empty()) {
+            out.notes.push_back("ClientLevel::getDimension: no matching forwarding prefix");
+        }
+        auto stride = [&](uint32_t id, char const* name) {
+            std::set<int> candidates;
+            for (auto [key, va] : fusedTextHits.componentHashes) {
+                if (key != id) continue;
+                if (int value = componentStride(img, va); value > 0) candidates.insert(value);
+            }
+            if (candidates.size() == 1) return *candidates.begin();
+            out.notes.push_back(std::string(name) + ": dense stride candidates=" + std::to_string(candidates.size()));
+            return -1;
+        };
+        out.dimensionWaitComponentStride =
+            stride(kLocalPlayerDimensionWaitComponentId, "LocalPlayerDimensionWaitComponent");
+        out.userEntityIdComponentStride = stride(kUserEntityIdentifierComponentId, "UserEntityIdentifierComponent");
+        resolveUuidLookup(img, out, slvSlots, fusedTextHits.componentHashes);
+        resolveDimensionRequest(img, out, ctx.getSlots("ServerPlayer"), slvSlots);
+    }
+
+    // B0t) Dimension::getTimeOfDay(int, float). Optional: a miss is a note.
+    // Unique Dimension vtable slot converting tick time into sky phase via `movz w?, #24000`,
+    // `fdiv s...`, and `fmov s?, #0.25`.
+    {
+        auto const&      dimSlots = ctx.getSlots("Dimension");
+        std::vector<int> cands;
+        for (size_t i = 0; i < dimSlots.size(); ++i) {
+            uintptr_t const fn = dimSlots[i];
+            if (!img.isText(fn)) continue;
+            auto const [sz, ins, cnt] = img.getFuncInsns(fn, 64u);
+            (void)sz;
+            if (ins == nullptr || cnt < 8u) continue;
+            bool has24000   = false;
+            bool hasFdiv    = false;
+            bool hasFmov025 = false;
+            for (size_t j = 0; j < cnt; ++j) {
+                if (auto const mz = decMovzW(ins[j]); mz && mz->imm16 == 24000u) has24000 = true;
+                if (isFdivS(ins[j])) hasFdiv = true;
+                if (isFmovS0_25(ins[j])) hasFmov025 = true;
+                if (ins[j] == kInsnRet && j > 2u) break;
+            }
+            if (has24000 && hasFdiv && hasFmov025) cands.push_back(static_cast<int>(i));
+        }
+        if (cands.size() == 1u) {
+            out.dimensionGetTimeOfDaySlot = cands[0];
+            out.dimensionGetTimeOfDayVa   = dimSlots[static_cast<size_t>(cands[0])];
+        } else if (!dimSlots.empty()) {
+            out.notes.push_back("Dimension::getTimeOfDay: expected 1 candidate, got " + std::to_string(cands.size()));
+        }
+    }
+
+    // B0e) TheEndDimension::mEndDragonFight and TheEndDimension::tick. Optional: misses are notes.
+    // mEndDragonFight offset is the `ldr xR, [xSelf, #off]` preceding the `"DragonFight"` string
+    // xref in TheEndDimension::deserialize. TheEndDimension::tick is the unique overridden slot
+    // that calls its super Dimension::slot[i], loads mEndDragonFight later in the body (not
+    // immediately after the super call like deserialize/serialize), and does not store to it (unlike
+    // init).
+    {
+        auto const& endSlots = ctx.getSlots("TheEndDimension");
+        auto const& dimSlots = ctx.getSlots("Dimension");
+        if (!endSlots.empty() && !dimSlots.empty()) {
+            auto const note = [&](std::string why) { out.notes.push_back("TheEndDimension: " + std::move(why)); };
+
+            std::vector<uintptr_t> dfVas;
+            if (auto it = exactCache.find("DragonFight"); it != exactCache.end()) dfVas = it->second;
+            auto const isDfVa = [&](uintptr_t va) { return std::find(dfVas.begin(), dfVas.end(), va) != dfVas.end(); };
+
+            std::vector<int32_t> dfOffs;
+            for (size_t i = 0; i < endSlots.size(); ++i) {
+                uintptr_t const fn = endSlots[i];
+                if (!img.isText(fn)) continue;
+                if (i < dimSlots.size() && dimSlots[i] == fn) continue;
+                auto const [sz, ins, cnt] = img.getFuncInsns(fn, 96u);
+                (void)sz;
+                if (ins == nullptr || cnt < 8u) continue;
+                size_t dfRefIdx = cnt;
+                for (size_t j = 0; j + 1u < cnt; ++j) {
+                    auto const ap = decAdrp(ins[j], fn + j * 4u);
+                    if (!ap) continue;
+                    for (size_t k = j + 1u; k <= j + 2u && k < cnt; ++k) {
+                        auto const ad = decAddXUimm(ins[k]);
+                        if (ad && ad->rn == ap->rd && isDfVa(ap->page + static_cast<uintptr_t>(ad->imm))) {
+                            dfRefIdx = j;
+                            break;
+                        }
+                    }
+                    if (dfRefIdx < cnt) break;
+                }
+                if (dfRefIdx >= cnt) continue;
+
+                uint8_t selfReg = 0;
+                for (size_t j = 0; j < dfRefIdx; ++j) {
+                    if (auto const mv = decMovXReg(ins[j]); mv && mv->src == 0) selfReg = mv->dst;
+                    if (auto const ld = decLdrXUimm(ins[j]);
+                        ld && (ld->rn == selfReg || ld->rn == 0) && ld->off >= 0x100) {
+                        dfOffs.push_back(ld->off);
+                    }
+                }
+            }
+            std::sort(dfOffs.begin(), dfOffs.end());
+            dfOffs.erase(std::unique(dfOffs.begin(), dfOffs.end()), dfOffs.end());
+            if (dfOffs.size() == 1u) {
+                out.theEndDimensionDragonFightOff = dfOffs[0];
+            } else {
+                note("expected 1 DragonFight offset, got " + std::to_string(dfOffs.size()));
+            }
+
+            if (out.theEndDimensionDragonFightOff >= 0) {
+                std::vector<int> tickCands;
+                size_t const     nSlots = std::min(endSlots.size(), dimSlots.size());
+                for (size_t i = 0; i < nSlots; ++i) {
+                    uintptr_t const fn  = endSlots[i];
+                    uintptr_t const dfn = dimSlots[i];
+                    if (!img.isText(fn) || !img.isText(dfn) || fn == dfn) continue;
+                    auto const [sz, ins, cnt] = img.getFuncInsns(fn, 320u);
+                    (void)sz;
+                    if (ins == nullptr || cnt < 24u) continue;
+                    size_t superIdx = cnt;
+                    for (size_t j = 0; j < std::min<size_t>(cnt, 36u); ++j) {
+                        auto const call = decBBl(ins[j], fn + j * 4u);
+                        if (call && call->isBl && call->target == dfn) {
+                            superIdx = j;
+                            break;
+                        }
+                    }
+                    if (superIdx >= cnt) continue;
+
+                    bool hasLateLoad = false;
+                    bool hasStore    = false;
+                    for (size_t j = 0; j < cnt; ++j) {
+                        if (auto const st = decStrXUimm(ins[j]); st && st->off == out.theEndDimensionDragonFightOff) {
+                            hasStore = true;
+                        }
+                        if (j >= superIdx + 16u) {
+                            if (auto const ld = decLdrXUimm(ins[j]);
+                                ld && ld->off == out.theEndDimensionDragonFightOff) {
+                                hasLateLoad = true;
+                            }
+                        }
+                        if (ins[j] == kInsnRet && j > superIdx + 4u) break;
+                    }
+                    if (hasLateLoad && !hasStore) tickCands.push_back(static_cast<int>(i));
+                }
+                if (tickCands.size() == 1u) {
+                    out.theEndDimensionTickSlot = tickCands[0];
+                    out.theEndDimensionTickVa   = endSlots[static_cast<size_t>(tickCands[0])];
+                } else {
+                    note("expected 1 tick override, got " + std::to_string(tickCands.size()));
+                }
+            }
+        }
+    }
+
+    // B0r) LevelRendererPlayer::tickRain. Optional: a miss is a note.
+    // Unique LevelRendererPlayer vtable slot referencing `"ambient.weather.rain"`.
+    {
+        std::vector<uintptr_t> rainVas;
+        if (auto it = exactCache.find("ambient.weather.rain"); it != exactCache.end()) rainVas = it->second;
+        auto const isRainVa = [&](uintptr_t va) {
+            return std::find(rainVas.begin(), rainVas.end(), va) != rainVas.end();
+        };
+        std::vector<int> cands;
+        if (!rainVas.empty()) {
+            for (size_t i = 0; i < lrpSlots.size(); ++i) {
+                uintptr_t const fn = lrpSlots[i];
+                if (!img.isText(fn)) continue;
+                auto const [sz, ins, cnt] = img.getFuncInsns(fn, 512u);
+                (void)sz;
+                if (ins == nullptr || cnt < 8u) continue;
+                bool matched = false;
+                for (size_t j = 0; j + 1u < cnt; ++j) {
+                    auto const ap = decAdrp(ins[j], fn + j * 4u);
+                    if (!ap) continue;
+                    for (size_t k = j + 1u; k <= j + 2u && k < cnt; ++k) {
+                        auto const ad = decAddXUimm(ins[k]);
+                        if (ad && ad->rn == ap->rd && isRainVa(ap->page + static_cast<uintptr_t>(ad->imm))) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (matched) break;
+                }
+                if (matched) cands.push_back(static_cast<int>(i));
+            }
+        }
+        if (cands.size() == 1u) {
+            out.lrpTickRainSlot = cands[0];
+            out.lrpTickRainVa   = lrpSlots[static_cast<size_t>(cands[0])];
+        } else if (!lrpSlots.empty()) {
+            out.notes.push_back(
+                "LevelRendererPlayer::tickRain: expected 1 candidate, got " + std::to_string(cands.size())
+            );
+        }
+    }
+
+    // B0b) DimensionTypeComponent getter, int(Actor*). Optional: a miss disables
+    // dimension reads rather than failing anchor resolution. The 12-byte body
+    // `ldr x9,[x0,#0x10]; mov w10,#0x3816; movk w10,#0xaf99,lsl #16` sits at function+8 on
+    // 1.26.60.4 and is followed within a few instructions by `ldr w0,[x8,x9,lsl #2]` ... `ret`.
+    // The scale is a match only (the reader calls the function; it does not recompute the stride).
+    // Missing the component aborts, so the caller probes the layout and skips the call until ready.
+    {
+        // ldr w0, [x8, x9, lsl #2]  (0xB8697900; Rm = x9, option = 011, S = 0)
+        constexpr uint32_t            kLdrW0Indexed = 0xB8697900u;
+        std::vector<uintptr_t> const& hits          = fusedTextHits.dimTypePatHits;
+        auto const                    reject        = [&](std::string why) {
+            out.notes.push_back("DimensionTypeComponent getter: " + std::move(why));
+        };
+        if (hits.size() != 1u) {
+            reject("expected exactly 1 pattern hit, got " + std::to_string(hits.size()));
+        } else if (hits[0] < img.textRange.start + 8u || ((hits[0] - 8u) & 3u) != 0u) {
+            reject("pattern hit is not 8 bytes into an aligned function");
+        } else {
+            uintptr_t const fn    = hits[0] - 8u;
+            auto const [ins, cnt] = img.getInsns(fn, 1u);
+            // paciasp, or stp x29, x30, [sp, #-16]! (0xA9BF7BFD) — both open the 1.26.60.4 prologue.
+            auto const stp        = (cnt == 1u) ? decStpXPreIndex(ins[0]) : std::nullopt;
+            bool const prologueOk = cnt == 1u
+                                 && (ins[0] == 0xD503233Fu
+                                     || (stp && stp->rt1 == 29 && stp->rt2 == 30 && stp->rn == 31 && stp->off == -16));
+            bool indexed = false;
+            bool rets    = false;
+            if (prologueOk) {
+                // The indexed load sits at +0xbc and ret further on (pattern ends at +20).
+                auto const [body, bodyCnt] = img.getInsns(fn + 20u, 48u);
+                for (size_t j = 0; body && j < bodyCnt; ++j) {
+                    if (body[j] == kLdrW0Indexed) indexed = true;
+                    if (body[j] == kInsnRet) {
+                        rets = true;
+                        break;
+                    }
+                }
+            }
+            size_t const fsz = img.funcSize(fn);
+            if (!prologueOk || !indexed || !rets) {
+                reject("hit failed prologue / indexed-load / ret validation");
+            } else if (fsz != 0 && (fsz < 0x80u || fsz > 0x140u)) {
+                reject("function size 0x" + std::to_string(fsz) + " outside ~0xcc window");
+            } else {
+                out.dimensionTypeGetterVa = fn;
+            }
+        }
+    }
+}
+
+} // namespace playback::platform::android::anchors_detail

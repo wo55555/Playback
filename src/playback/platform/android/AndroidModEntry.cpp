@@ -32,6 +32,7 @@
 #include "playback/exporting/PngSequenceWriter.h"
 #include "playback/exporting/ReplayExportService.h"
 #include "playback/exporting/SoftwareOfflineRender.h"
+#include "playback/game/Client.h"
 #include "playback/integration/CompatClock.h"
 #include "playback/io/ReplayLibrary.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
@@ -820,6 +821,14 @@ private:
         AndroidGameRuntime::instance().setNativeUiCallbacks(std::move(uiCallbacks));
 
         AndroidGameRuntime::instance().setTickCallback([this](int tickDelta, uint32_t packetsDelta) {
+            auto const& runtime = AndroidGameRuntime::instance();
+            if (runtime.isOnGameThread()) {
+                auto const session = runtime.worldSessionId();
+                if (session && session != mCapabilitySession && mUnifiedHost.isRunning()) {
+                    mCapabilitySession = session;
+                    refreshCapabilities(game::RefreshReason::WorldEnter);
+                }
+            }
             std::lock_guard lock(mRecordingTickMutex);
             if (mEnabled.load(std::memory_order_acquire) && mRecordingEngine) {
                 mRecordingEngine->onGameTick(tickDelta, packetsDelta);
@@ -845,6 +854,8 @@ private:
             }
         );
         AndroidGameRuntime::instance().setWorldExitCallback([this, weakSession]() {
+            mCapabilitySession = 0;
+            refreshCapabilities(game::RefreshReason::WorldLeave);
             if (mRecordingEngine) {
                 mRecordingEngine->onWorldExited();
             }
@@ -894,12 +905,27 @@ private:
         if (!mUnifiedHost.isRunning()) {
             (void)mUnifiedHost.start();
         }
+        queueCapabilityRefresh();
         AndroidEglOverlay::instance().setFrameRenderCallback([this](int surfaceW, int surfaceH, float dpiScale) {
             onRenderFrame(surfaceW, surfaceH, dpiScale);
         });
 
         logReady(packPresent, mOwned.audio, start);
         return true;
+    }
+
+    void refreshCapabilities(game::RefreshReason reason) {
+        if (mEnabled.load(std::memory_order_acquire) && mUnifiedHost.isRunning()) {
+            (void)game::client::refreshCapabilities(game::activeContext(), reason);
+        }
+    }
+
+    void queueCapabilityRefresh() {
+        if (!mUnifiedHost.isRunning()) return;
+        AndroidGameRuntime::instance().enqueueGameThreadCallback([this, weakAlive = std::weak_ptr{mAlive}] {
+            auto const alive = weakAlive.lock();
+            if (alive && alive->load(std::memory_order_acquire)) refreshCapabilities(game::RefreshReason::Manual);
+        });
     }
 
     void installLifecycleCallbacks() {
@@ -923,6 +949,8 @@ private:
                     mAudioOutput->reset();
                 }
                 AndroidEglOverlay::instance().onActivityPause();
+                mCapabilityEglReady.store(false, std::memory_order_release);
+                queueCapabilityRefresh();
             },
             [this] {
                 AndroidEglOverlay::instance().onActivityResume();
@@ -1141,6 +1169,9 @@ private:
         mExportService.reset();
         mExportCapture.reset();
         mExportRendererAnnounced = false;
+        mCapabilitySession       = 0;
+        mCapabilityEglReady.store(false, std::memory_order_release);
+        mCapabilityRepoReady = false;
         mReplaySession.reset();
         mReplayBackend.reset();
         mRecordingEngine.reset();
@@ -1228,6 +1259,14 @@ private:
     }
 
     void onRenderFrame(int surfaceW, int surfaceH, float dpiScale) {
+        // EGL readiness is published after a successful swap. Only queue changes for the game thread.
+        bool const eglReady   = AndroidEglOverlay::instance().isEglReady();
+        bool const repoReady  = AndroidGameRuntime::instance().areResourcePacksReady();
+        bool const eglChanged = mCapabilityEglReady.exchange(eglReady, std::memory_order_acq_rel) != eglReady;
+        if (eglChanged || repoReady != mCapabilityRepoReady) {
+            mCapabilityRepoReady = repoReady;
+            queueCapabilityRefresh();
+        }
         if (!mEncoderDetectionStarted.exchange(true, std::memory_order_acq_rel)) {
             exporting::startEncoderDetection();
         }
@@ -1394,6 +1433,9 @@ private:
     std::unique_ptr<AndroidExportFrameCapture>                    mExportCapture;
     std::unique_ptr<playback::exporting::ReplayExportService>     mExportService;
     bool                                                          mExportRendererAnnounced{false};
+    uint64_t                                                      mCapabilitySession{0};
+    std::atomic<bool>                                             mCapabilityEglReady{false};
+    bool                                                          mCapabilityRepoReady{false};
     std::unique_ptr<AndroidRecordingSessionAdapter>               mRecordingSession;
     app::EditorRuntimeHost                                        mEditorRuntime;
     ::playback::app::Playback                                     mUnifiedHost;

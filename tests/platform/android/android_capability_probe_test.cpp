@@ -1,0 +1,344 @@
+#include "playback/platform/android/mc/AndroidCapabilityProbe.h"
+#include "testing/test_framework.h"
+
+#include <iterator>
+#include <string>
+
+namespace playback::platform::android {
+namespace {
+
+using Input    = mc::AndroidStartupProbeInput;
+using Snapshot = game::CapabilitySnapshot;
+using Reason   = game::RefreshReason;
+
+struct CapabilityCase {
+    const char*           primitive;
+    game::CapabilityState Snapshot::* field;
+    bool Input::* anchor;
+    bool Input::* binding;
+};
+
+constexpr CapabilityCase kCases[] = {
+    {"clientTick",                 &Snapshot::clientTick,      &Input::hasClientTickAnchors,       &Input::clientTickBound     },
+    {"launchReplayWorld",          &Snapshot::worldLaunch,     &Input::hasWorldLaunchAnchors,      &Input::worldLaunchBound    },
+    {"changeDimension",            &Snapshot::dimensionChange, &Input::hasDimensionChangeAnchors,  &Input::dimensionChangeBound},
+    {"injectSubChunk",             &Snapshot::chunkInjection,  &Input::hasSubChunkDirectAnchors,   &Input::chunkInjectionBound },
+    {"writePersistentChunk",
+     &Snapshot::persistentChunks,
+     &Input::hasPersistentChunkAnchors,
+     &Input::persistentChunksBound                                                                                             },
+    {"captureLiveWorldSnapshot",   &Snapshot::worldSnapshot,   &Input::hasWorldSnapshotAnchors,    &Input::worldSnapshotBound  },
+    {"setCameraOverride",          &Snapshot::observerPose,    &Input::hasCoreCameraAnchors,       &Input::observerPoseBound   },
+    {"cameraRoll",                 &Snapshot::cameraRoll,      &Input::hasCameraRollAnchors,       &Input::cameraRollBound     },
+    {"hideParticles",              &Snapshot::hideParticles,   &Input::hasHideParticlesAnchors,    &Input::hideParticlesBound  },
+    {"solidSky",                   &Snapshot::solidSky,        &Input::hasSolidSkyAnchors,         &Input::solidSkyBound       },
+    {"seekFreeze",                 &Snapshot::seekFreeze,      &Input::hasSeekFreezeAnchors,       &Input::seekFreezeBound     },
+    {"setSubjectHidden",           &Snapshot::subjectHidden,   &Input::hasEntityRenderAnchors,     &Input::subjectHiddenBound  },
+    {"resetEntityInterpolation",
+     &Snapshot::entityInterpolation,
+     &Input::hasEntityInterpolationAnchors,
+     &Input::entityInterpolationBound                                                                                          },
+    {"setObserverSkinAndHud",
+     &Snapshot::observerSkinHud,
+     &Input::hasObserverSkinHudAnchors,
+     &Input::observerSkinHudBound                                                                                              },
+    {"setFirstPersonHandsVisible",
+     &Snapshot::firstPersonHands,
+     &Input::hasFirstPersonHandsAnchors,
+     &Input::firstPersonHandsBound                                                                                             },
+    {"mountResourcePacks",         &Snapshot::resourcePacks,   &Input::hasResourcePackRepoAnchors, &Input::resourcePacksBound  },
+    {"startCapture",               &Snapshot::fmodCapture,     &Input::hasFmodCaptureAnchors,      &Input::fmodCaptureBound    },
+    {"setExportClockOverride",     &Snapshot::exportClock,     &Input::hasExportClockAnchors,      &Input::exportClockBound    },
+    {"requestFrameCapture",        &Snapshot::screenPreview,   &Input::hasScreenPreviewAnchors,    &Input::screenPreviewBound  },
+    {"requestBlockPick",           &Snapshot::blockRaycast,    &Input::hasBlockRaycastAnchors,     &Input::blockRaycastBound   },
+};
+static_assert(std::size(kCases) == 20);
+
+struct HookCase {
+    bool Input::*         hook;
+    game::CapabilityState Snapshot::* field;
+    const char*                       name;
+};
+
+constexpr HookCase kHooks[] = {
+    {&Input::updateHooked,               &Snapshot::clientTick,      "ciUpdate"                    },
+    {&Input::levelTickHooked,            &Snapshot::clientTick,      "levelTick"                   },
+    {&Input::serverSubTickHooked,        &Snapshot::dimensionChange, "serverSubTick"               },
+    {&Input::loopbackSendHooked,         &Snapshot::dimensionChange, "loopbackSend"                },
+    {&Input::worldLaunchHooksInstalled,  &Snapshot::worldLaunch,     "worldLaunch"                 },
+    {&Input::cameraPosHooked,            &Snapshot::observerPose,    "cameraPos"                   },
+    {&Input::fovHooked,                  &Snapshot::observerPose,    "fov"                         },
+    {&Input::solidSkyHooked,             &Snapshot::solidSky,        "sceneClearPass/sky/clouds"   },
+    {&Input::seekFreezeHooked,           &Snapshot::seekFreeze,      "seekFreeze"                  },
+    {&Input::mcUpdateGraphicsHooked,     &Snapshot::seekFreeze,      "mcUpdateGraphics"            },
+    {&Input::entityRenderHooksInstalled, &Snapshot::subjectHidden,   "entityRender3/5/6"           },
+    {&Input::containerKeepOpenAvailable, &Snapshot::observerSkinHud, "containerKeepOpen"           },
+    {&Input::fmodHooksInstalled,         &Snapshot::fmodCapture,     "fmod"                        },
+    {&Input::exportClockHooksInstalled,  &Snapshot::exportClock,     "exportClock/mcUpdateGraphics"},
+    {&Input::mcUpdateGraphicsHooked,     &Snapshot::exportClock,     "exportClock/mcUpdateGraphics"},
+    {&Input::updateHooked,               &Snapshot::screenPreview,   "ciUpdate/containerKeepOpen"  },
+    {&Input::containerKeepOpenAvailable, &Snapshot::screenPreview,   "ciUpdate/containerKeepOpen"  },
+};
+
+Input readyInput() {
+    Input input;
+    input.gameVersion               = "1.26.60";
+    input.majorLine                 = "26.60";
+    input.buildIdHex                = "aabbccdd";
+    input.preloaderBackendAvailable = true;
+    input.initialized               = true;
+    input.anchorsResolved           = true;
+    input.hasClientInstance         = true;
+    input.hasScreenModel            = true;
+    input.eglReady                  = true;
+    input.resourcePackRepoReady     = true;
+    input.fmodMixerAvailable        = true;
+    input.persistentChunkCodecReady = true;
+    for (const auto& item : kCases) {
+        input.*item.anchor  = true;
+        input.*item.binding = true;
+    }
+    for (const auto& item : kHooks) input.*item.hook = true;
+    return input;
+}
+
+void checkSnapshot(const mc::AndroidStartupProbeReport& report) {
+    ASSERT_EQ(report.entries.size(), std::size(kCases));
+    for (std::size_t i = 0; i < report.entries.size(); ++i) {
+        const auto& entry = report.entries[i];
+        const auto& field = report.snapshot.*kCases[i].field;
+        EXPECT_EQ(entry.primitive, kCases[i].primitive);
+        EXPECT_EQ(entry.state.primitive, entry.primitive);
+        EXPECT_EQ(entry.state.version, report.snapshot.gameVersion);
+        EXPECT_EQ(field.version, entry.state.version);
+        EXPECT_EQ(field.primitive, entry.state.primitive);
+        EXPECT_EQ(field.reason, entry.state.reason);
+        EXPECT_EQ(field.available, entry.state.available);
+        EXPECT_EQ(field.reason.empty(), field.available);
+    }
+}
+
+void checkBlocked(const Input& input, const char* reason) {
+    const auto report = mc::evaluateAndroidCapabilities(input);
+    checkSnapshot(report);
+    EXPECT_EQ(report.availableCount(), 0U);
+    EXPECT_EQ(report.unavailableCount(), 20U);
+    for (const auto& entry : report.entries) EXPECT_EQ(entry.state.reason, reason);
+}
+
+TEST(AndroidCapabilityProbeTest, DefaultAndGlobalFailuresFollowPriority) {
+    Input      input;
+    const auto initial = mc::evaluateAndroidCapabilities(input);
+    EXPECT_EQ(initial.snapshot.gameVersion, "unknown");
+    EXPECT_EQ(initial.snapshot.revision, 0U);
+    EXPECT_TRUE(initial.reason == Reason::Startup);
+    checkBlocked(input, "Android preloader hook backend unavailable");
+    input.stopping = true;
+    checkBlocked(input, "Android runtime is stopping");
+    input.stopping                  = false;
+    input.preloaderBackendAvailable = true;
+    checkBlocked(input, "Android runtime not initialized");
+    input.initialized = true;
+    checkBlocked(input, "libminecraftpe.so runtime anchors not resolved");
+    input          = readyInput();
+    input.stopping = true;
+    checkBlocked(input, "Android runtime is stopping");
+}
+
+TEST(AndroidCapabilityProbeTest, EachAnchorIsRequiredEvenAfterInstallation) {
+    for (const auto& item : kCases) {
+        auto input         = readyInput();
+        input.*item.anchor = false;
+        const auto report  = mc::evaluateAndroidCapabilities(input);
+        checkSnapshot(report);
+        EXPECT_EQ(report.unavailableCount(), 1U);
+        const auto& state = report.snapshot.*item.field;
+        EXPECT_EQ(state.reason, "Required anchor unresolved for " + state.primitive);
+    }
+}
+
+TEST(AndroidCapabilityProbeTest, AnchorsAloneNeverProveInstallation) {
+    Input input;
+    input.preloaderBackendAvailable = true;
+    input.initialized               = true;
+    input.anchorsResolved           = true;
+    for (const auto& item : kCases) input.*item.anchor = true;
+    const auto report = mc::evaluateAndroidCapabilities(input);
+    checkSnapshot(report);
+    EXPECT_EQ(report.availableCount(), 0U);
+    for (const auto& entry : report.entries) {
+        EXPECT_TRUE(entry.resolved);
+        EXPECT_FALSE(entry.installed);
+        EXPECT_TRUE(entry.state.reason.starts_with("Required hook not installed for " + entry.primitive));
+    }
+}
+
+TEST(AndroidCapabilityProbeTest, MissingHookIsNamedEvenForPartialInstallation) {
+    for (const auto& item : kHooks) {
+        auto input         = readyInput();
+        input.*item.hook   = false;
+        const auto  report = mc::evaluateAndroidCapabilities(input);
+        const auto& state  = report.snapshot.*item.field;
+        EXPECT_FALSE(state.available);
+        EXPECT_TRUE(state.reason.starts_with("Required hook not installed for " + state.primitive));
+        EXPECT_TRUE(state.reason.find(item.name, state.reason.find('(')) != std::string::npos);
+    }
+}
+
+TEST(AndroidCapabilityProbeTest, PrerequisitesPrecedeBindingAndPreserveMountErrors) {
+    auto input                      = readyInput();
+    input.hasClientInstance         = false;
+    input.eglReady                  = false;
+    input.persistentChunkCodecReady = false;
+    input.resourcePackRepoReady     = false;
+    input.fmodMixerAvailable        = false;
+    input.resourcePacksBound        = false;
+    const auto report               = mc::evaluateAndroidCapabilities(input);
+    checkSnapshot(report);
+    const auto& snapshot = report.snapshot;
+    EXPECT_EQ(snapshot.worldLaunch.reason, "ClientInstance or MinecraftScreenModel not observed");
+    EXPECT_EQ(snapshot.seekFreeze.reason, "EGL surface not ready");
+    EXPECT_EQ(snapshot.exportClock.reason, "EGL surface not ready");
+    EXPECT_EQ(snapshot.screenPreview.reason, "EGL surface not ready");
+    EXPECT_EQ(snapshot.persistentChunks.reason, "Persistent chunk codec not ready");
+    EXPECT_EQ(snapshot.resourcePacks.reason, "ResourcePackRepository not ready");
+    EXPECT_EQ(snapshot.fmodCapture.reason, "FMOD live mixer unavailable");
+    EXPECT_EQ(report.unavailableCount(), 7U);
+    for (const auto& entry : report.entries) EXPECT_EQ(entry.runtimeReady, entry.state.available);
+
+    input.eglReady         = true;
+    const auto withSurface = mc::evaluateAndroidCapabilities(input);
+    EXPECT_EQ(withSurface.snapshot.screenPreview.reason, "ClientInstance not observed");
+    EXPECT_TRUE(withSurface.snapshot.exportClock.available);
+
+    input.hasClientInstance          = true;
+    input.hasScreenModel             = false;
+    input.mcUpdateGraphicsHooked     = false;
+    input.resourcePackRepoReady      = true;
+    input.lastResourcePackMountError = "Missing pack manifest";
+    const auto next                  = mc::evaluateAndroidCapabilities(input);
+    EXPECT_EQ(next.snapshot.worldLaunch.reason, "ClientInstance or MinecraftScreenModel not observed");
+    EXPECT_EQ(next.snapshot.resourcePacks.reason, input.lastResourcePackMountError);
+    EXPECT_TRUE(next.snapshot.screenPreview.available);
+    EXPECT_FALSE(next.snapshot.exportClock.available);
+}
+
+TEST(AndroidCapabilityProbeTest, EveryPrimitiveNeedsItsOwnBinding) {
+    for (const auto& item : kCases) {
+        auto input          = readyInput();
+        input.*item.binding = false;
+        const auto report   = mc::evaluateAndroidCapabilities(input);
+        checkSnapshot(report);
+        EXPECT_EQ(report.availableCount(), 19U);
+        for (const auto& entry : report.entries) {
+            EXPECT_TRUE(entry.resolved && entry.installed && entry.runtimeReady);
+        }
+        const auto& state = report.snapshot.*item.field;
+        EXPECT_EQ(state.reason, "Android game boundary primitive not yet bound: " + state.primitive);
+    }
+}
+
+TEST(AndroidCapabilityProbeTest, RefreshUsesCurrentMeasurementsAndCallerRevision) {
+    auto input                  = readyInput();
+    input.hasScreenModel        = false;
+    input.resourcePackRepoReady = false;
+    const auto startup          = mc::evaluateAndroidCapabilities(input);
+    EXPECT_FALSE(startup.snapshot.worldLaunch.available);
+    EXPECT_FALSE(startup.snapshot.resourcePacks.available);
+
+    input.reason = Reason::WorldEnter;
+    ++input.revision;
+    input.hasScreenModel        = true;
+    input.resourcePackRepoReady = true;
+    const auto entered          = mc::evaluateAndroidCapabilities(input);
+    checkSnapshot(entered);
+    EXPECT_TRUE(entered.reason == Reason::WorldEnter);
+    EXPECT_EQ(entered.snapshot.revision, 1U);
+    EXPECT_EQ(entered.availableCount(), 20U);
+    EXPECT_EQ(entered.unavailableCount(), 0U);
+
+    input.reason = Reason::ResourcePackMount;
+    ++input.revision;
+    input.lastResourcePackMountError = "Pack version mismatch";
+    const auto mounted               = mc::evaluateAndroidCapabilities(input);
+    EXPECT_TRUE(mounted.reason == Reason::ResourcePackMount);
+    EXPECT_EQ(mounted.snapshot.revision, 2U);
+    EXPECT_FALSE(mounted.snapshot.resourcePacks.available);
+    EXPECT_EQ(mounted.snapshot.resourcePacks.reason, input.lastResourcePackMountError);
+
+    ++input.revision;
+    input.lastResourcePackMountError.clear();
+    const auto recovered = mc::evaluateAndroidCapabilities(input);
+    EXPECT_EQ(recovered.snapshot.revision, 3U);
+    EXPECT_TRUE(recovered.snapshot.resourcePacks.available);
+    EXPECT_TRUE(recovered.snapshot.resourcePacks.reason.empty());
+
+    input.reason = Reason::WorldLeave;
+    ++input.revision;
+    input.hasClientInstance     = false;
+    input.resourcePackRepoReady = false;
+    const auto left             = mc::evaluateAndroidCapabilities(input);
+    EXPECT_TRUE(left.reason == Reason::WorldLeave);
+    EXPECT_EQ(left.snapshot.revision, 4U);
+    EXPECT_FALSE(left.snapshot.worldLaunch.available);
+    EXPECT_FALSE(left.snapshot.resourcePacks.available);
+}
+
+TEST(AndroidCapabilityProbeTest, EngineAndUiObserveTheSamePublishedSnapshotAcrossRefreshes) {
+    auto                   input = readyInput();
+    Snapshot               ui;
+    game::IngressCallbacks ingress;
+    ingress.onCapabilitiesChanged = [&ui](const Snapshot& published) { ui = published; };
+    for (const auto reason : {Reason::Startup, Reason::WorldEnter, Reason::ResourcePackMount, Reason::WorldLeave}) {
+        input.reason = reason;
+        ++input.revision;
+        input.hasClientInstance          = reason == Reason::WorldEnter || reason == Reason::ResourcePackMount;
+        input.resourcePackRepoReady      = input.hasClientInstance;
+        input.lastResourcePackMountError = reason == Reason::ResourcePackMount ? "Pack version mismatch" : "";
+
+        const auto report = mc::evaluateAndroidCapabilities(input);
+        checkSnapshot(report);
+        const auto& engine = report.snapshot;
+        ingress.onCapabilitiesChanged(engine);
+        EXPECT_EQ(engine.revision, input.revision);
+        EXPECT_EQ(ui.revision, engine.revision);
+        EXPECT_EQ(ui.gameVersion, engine.gameVersion);
+        EXPECT_EQ(engine.screenPreview.available, input.hasClientInstance);
+        EXPECT_EQ(ui.resourcePacks.available, reason == Reason::WorldEnter);
+        if (reason == Reason::ResourcePackMount) EXPECT_EQ(ui.resourcePacks.reason, input.lastResourcePackMountError);
+        for (const auto& item : kCases) {
+            const auto& observed = ui.*item.field;
+            const auto& state    = engine.*item.field;
+            EXPECT_EQ(observed.available, state.available);
+            EXPECT_EQ(observed.version, state.version);
+            EXPECT_EQ(observed.primitive, state.primitive);
+            EXPECT_EQ(observed.reason, state.reason);
+        }
+    }
+}
+
+TEST(AndroidCapabilityProbeTest, ReportIncludesMetadataCountsAndExactFailureLines) {
+    auto input     = readyInput();
+    input.reason   = Reason::Manual;
+    input.revision = 42;
+    for (const auto& item : kCases) input.*item.binding = false;
+    input.hasClientTickAnchors       = false;
+    input.worldLaunchHooksInstalled  = false;
+    input.lastResourcePackMountError = "Missing pack manifest";
+    input.blockRaycastBound          = true;
+    const auto report                = mc::evaluateAndroidCapabilities(input);
+    const auto text                  = mc::formatAndroidStartupReport(report);
+    EXPECT_TRUE(text.find("version=1.26.60 majorLine=26.60 buildId=aabbccdd") != std::string::npos);
+    EXPECT_TRUE(text.find("reason=Manual revision=42 available=1 unavailable=19") != std::string::npos);
+    EXPECT_TRUE(text.find("requestBlockPick") == std::string::npos);
+    for (const auto& entry : report.entries) {
+        if (entry.state.available) continue;
+        const auto line = "\n" + entry.primitive + " [resolved=" + (entry.resolved ? "1" : "0")
+                        + "/installed=" + (entry.installed ? "1" : "0") + "/ready=" + (entry.runtimeReady ? "1" : "0")
+                        + "] " + entry.state.reason;
+        EXPECT_TRUE(text.find(line) != std::string::npos);
+    }
+}
+
+} // namespace
+} // namespace playback::platform::android

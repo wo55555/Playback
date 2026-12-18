@@ -4,6 +4,13 @@
 #include "playback/game/System.h"
 #include "playback/game/View.h"
 #include "playback/game/World.h"
+#include "playback/platform/android/mc/AndroidCapabilityProbe.h"
+
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+#include "playback/audio/ExportAudioCapture.h"
+#include "playback/platform/android/renderer/AndroidEglOverlay.h"
+#include "playback/platform/android/runtime/AndroidGameRuntime.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -24,6 +31,8 @@
 namespace playback::game {
 namespace {
 
+namespace mc = playback::platform::android::mc;
+
 #if defined(PLAYBACK_MC_VERSION)
 constexpr char Version[] = PLAYBACK_MC_VERSION;
 #else
@@ -36,6 +45,63 @@ Error failure(ErrorCode code, const char* primitive, const char* reason) {
 }
 
 Error unavailable(const char* primitive) { return failure(ErrorCode::Unavailable, primitive, Pending); }
+
+mc::AndroidStartupProbeInput measureCapabilities(RefreshReason reason) {
+    mc::AndroidStartupProbeInput input;
+    input.reason      = reason;
+    input.gameVersion = Version;
+#if defined(__ANDROID__) && defined(PLAYBACK_ANDROID_PRELOADER)
+    input.preloaderBackendAvailable = true;
+    const auto& rt                  = platform::android::AndroidGameRuntime::instance();
+    const auto  st                  = rt.status();
+    const auto& anchors             = rt.anchors();
+    input.majorLine                 = anchors.majorLine;
+    input.buildIdHex                = anchors.buildIdHex;
+
+    input.initialized           = rt.isInitialized();
+    input.stopping              = rt.isStopping();
+    input.anchorsResolved       = st.anchorsResolved;
+    input.hasClientInstance     = st.hasClient;
+    input.hasScreenModel        = st.hasScreenModel;
+    input.eglReady              = platform::android::AndroidEglOverlay::instance().isEglReady();
+    input.resourcePackRepoReady = st.resourcePackRepoReady;
+    input.fmodMixerAvailable    = playback::audio::exportcap::isAvailable();
+
+    input.hasClientTickAnchors       = anchors.ciUpdateVa != 0 && anchors.levelTickVa != 0;
+    input.hasWorldLaunchAnchors      = anchors.hasWorldLaunchHooks();
+    input.hasDimensionChangeAnchors  = anchors.hasDimensionTeleportHooks() && anchors.hasDimensionAckHooks();
+    input.hasSubChunkDirectAnchors   = anchors.hasSubChunkDirectHooks();
+    input.hasCoreCameraAnchors       = anchors.hasCoreCameraHooks();
+    input.hasSolidSkyAnchors         = anchors.hasSolidSkyHooks();
+    input.hasSeekFreezeAnchors       = anchors.hasSeekFreezeHooks();
+    input.hasEntityRenderAnchors     = anchors.hasEntityRenderHooks();
+    input.hasResourcePackRepoAnchors = anchors.hasResourcePackRepoHooks();
+    input.hasFmodCaptureAnchors      = anchors.hasFullFmodExportHooks();
+    input.hasExportClockAnchors      = anchors.hasExportFrameHooks();
+    input.hasScreenPreviewAnchors    = anchors.hasScreenPreviewHooks();
+    input.hasBlockRaycastAnchors     = anchors.hasBlockRaycastHooks();
+
+    input.updateHooked        = st.updateHooked;
+    input.levelTickHooked     = st.levelTickHooked;
+    input.serverSubTickHooked = st.serverSubTickHooked;
+    input.loopbackSendHooked  = st.packetHooked;
+    // World launch dispatches through update; session objects are checked separately.
+    input.worldLaunchHooksInstalled  = st.updateHooked && input.hasWorldLaunchAnchors;
+    input.cameraPosHooked            = rt.isCameraRenderInstalled();
+    input.fovHooked                  = input.cameraPosHooked;
+    input.solidSkyHooked             = rt.isSolidSkyHooked();
+    input.seekFreezeHooked           = rt.isSeekFreezeHooked();
+    input.entityRenderHooksInstalled = rt.isEntityRenderHooksInstalled();
+    input.containerKeepOpenAvailable = rt.isContainerKeepOpenAvailable();
+    input.fmodHooksInstalled         = st.fmodNrtHooked;
+    input.exportClockHooksInstalled  = rt.isExportClockHooksInstalled();
+    input.mcUpdateGraphicsHooked     = rt.isMcUpdateGraphicsHooked();
+#else
+    input.preloaderBackendAvailable = false;
+#endif
+    // No game primitive below dispatches to the runtime yet. Keep all bindings false.
+    return input;
+}
 
 CapabilityState pending(const char* primitive) { return {false, Version, primitive, Pending}; }
 
@@ -120,6 +186,7 @@ struct Context {
     const std::uint64_t                   generation{nextGeneration()};
     std::uint64_t                         sequence{0};
     CapabilitySnapshot                    capabilities{snapshot(0)};
+    std::size_t                           availableCount{0};
     SessionState                          session{};
     std::shared_ptr<IngressCallbacks>     ingress;
     std::size_t                           inFlight{0};
@@ -289,21 +356,32 @@ CapabilitySnapshot capabilitySnapshot(Context& ctx) {
     return ctx.capabilities;
 }
 
-Status refreshCapabilities(Context& ctx, RefreshReason) {
-    auto                              next = snapshot(0);
+Status refreshCapabilities(Context& ctx, RefreshReason reason) {
+    auto                              input = measureCapabilities(reason);
+    mc::AndroidStartupProbeReport     report;
+    std::string                       diagnostics;
     std::shared_ptr<IngressCallbacks> callbacks;
     {
         std::lock_guard lock(ctx.mutex);
-        next.revision    = ctx.capabilities.revision + 1;
-        ctx.capabilities = next;
-        if (!ctx.ingress || !ctx.ingress->onCapabilitiesChanged) return okStatus();
-        callbacks = ctx.ingress;
-        ++ctx.inFlight;
+        input.revision   = ctx.capabilities.revision + 1;
+        report           = mc::evaluateAndroidCapabilities(input);
+        const auto count = report.availableCount();
+        if (reason == RefreshReason::Startup || count != ctx.availableCount) {
+            diagnostics = mc::formatAndroidStartupReport(report);
+        }
+        ctx.capabilities   = report.snapshot;
+        ctx.availableCount = count;
+        if (ctx.ingress && ctx.ingress->onCapabilitiesChanged) {
+            callbacks = ctx.ingress;
+            ++ctx.inFlight;
+        }
     }
+    if (!diagnostics.empty()) system::log(ctx, LogLevel::Info, diagnostics);
+    if (!callbacks) return okStatus();
     CallbackScope scope(ctx);
     bool          failed = false;
     try {
-        callbacks->onCapabilitiesChanged(next);
+        callbacks->onCapabilitiesChanged(report.snapshot);
     } catch (...) {
         failed = true;
     }

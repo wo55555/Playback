@@ -834,7 +834,12 @@ def _forbidden_shared_include(line: str, rel: str, unit_pending: list[str] | Non
                 target = local
         if target.startswith(android):
             path = ROOT / target
-            if (FORBIDDEN_SHARED_INCLUDE.search(target[len(android):]) or not path.is_file()
+            sub_rel = target[len(android):]
+            # Scheme U1 stores Android bindings under platform/android/mc/; only strip this
+            # leading subdirectory name so external Bedrock SDK `mc/...` headers stay blocked
+            # and the included header itself is still recursively scanned via unit_pending.
+            checked_sub = sub_rel[len('mc/'):] if sub_rel.startswith('mc/') else sub_rel
+            if (FORBIDDEN_SHARED_INCLUDE.search(checked_sub) or not path.is_file()
                     or not path.resolve().is_relative_to((ROOT / android).resolve())):
                 return True
             unit_pending.append(target)

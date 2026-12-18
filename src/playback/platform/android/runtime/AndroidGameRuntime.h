@@ -187,6 +187,9 @@ public:
     [[nodiscard]] bool flushGameThreadTasks(uint32_t timeoutMs = 1000);
     // On timeout the runtime stays stopped; retain callback owners and retry shutdown.
     [[nodiscard]] bool shutdown();
+    [[nodiscard]] bool isInitialized() const;
+    [[nodiscard]] bool isStopping() const;
+    [[nodiscard]] bool isMcUpdateGraphicsHooked() const;
     [[nodiscard]] bool hasRetainedState() const noexcept;
     [[nodiscard]] bool waitForActiveDetours(int timeoutMs = 500) const noexcept;
 

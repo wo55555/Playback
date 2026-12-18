@@ -1354,6 +1354,19 @@ bool AndroidGameRuntime::shutdown() {
     return true;
 }
 
+bool AndroidGameRuntime::isInitialized() const {
+    std::lock_guard lock(mLifecycleMutex);
+    return mInitialized;
+}
+
+bool AndroidGameRuntime::isStopping() const {
+    return mStopping.load(std::memory_order_acquire);
+}
+
+bool AndroidGameRuntime::isMcUpdateGraphicsHooked() const {
+    return mMcUpdateGraphicsHooked.load(std::memory_order_acquire);
+}
+
 bool AndroidGameRuntime::hasRetainedState() const noexcept {
     if (hasPendingExportViewportRestore() || mActiveDetours.load() || gDispatch.active.load()) return true;
     std::unique_lock packs(mResourcePackMutex, std::try_to_lock);
