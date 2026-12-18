@@ -15,7 +15,7 @@
 #include "playback/platform/windows/game/compat/EntityCompat.h"
 #include "playback/platform/windows/replay/WindowsReplayContext.h"
 #include "playback/visuals/ClientCameraCapture.h"
-#include "playback/visuals/ReplayEntityInterpolator.h"
+#include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 #include "playback/visuals/ReplayEntityVisibility.h"
 #include "playback/platform/windows/visuals/ReplayHudHooks.h"
 #include "playback/visuals/ReplayHudVisibility.h"

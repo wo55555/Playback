@@ -2,7 +2,7 @@
 #include "playback/platform/windows/runtime/WindowCloseGuard.h"
 
 #include "playback/audio/PreviewAudio.h"
-#include "playback/editor/ReplayUI.h"
+#include "playback/platform/windows/editor/ReplayUI.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/ExportEcoMode.h"
 #include "playback/exporting/OfflineRenderClockHooks.h"

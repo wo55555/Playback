@@ -2,7 +2,7 @@
 
 #include "playback/core/keyframe/RecordedPlayerView.h"
 #include "playback/core/replay/ReplaySampleTime.h"
-#include "playback/visuals/ReplayEntityInterpolator.h"
+#include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 
 namespace playback::keyframe {
 

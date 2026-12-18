@@ -1,13 +1,13 @@
 #include "playback/exporting/OfflineRenderClockHooks.h"
 
 #include "playback/core/replay/CameraSubjectPolicy.h"
-#include "playback/editor/ReplayUI.h"
 #include "playback/editor/graphics/CameraRenderHooks.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/exporting/OfflineRenderClockState.h"
 #include "playback/exporting/OfflineRenderTimeHooks.h"
 #include "playback/platform/windows/game/HookGroup.h"
 #include "playback/keyframe/CameraTimelineRegistry.h"
+#include "playback/platform/windows/editor/ReplayUI.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/platform/windows/runtime/ClientTickHooks.h"
@@ -16,7 +16,7 @@
 #include "playback/platform/windows/visuals/ReplaySubjectHideHooks.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/ActiveProfile.h"
-#include "playback/visuals/ReplayEntityInterpolator.h"
+#include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 
 #include "ll/api/memory/Hook.h"
 

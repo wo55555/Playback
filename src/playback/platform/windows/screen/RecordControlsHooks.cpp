@@ -1,6 +1,6 @@
 #include "playback/screen/RecordControlsHooks.h"
 
-#include "playback/editor/ReplayUI.h"
+#include "playback/platform/windows/editor/ReplayUI.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/windows/Playback.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"

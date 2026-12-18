@@ -1,6 +1,6 @@
 #include "playback/platform/windows/screen/MainMenuHooks.h"
 
-#include "playback/editor/ReplayUI.h"
+#include "playback/platform/windows/editor/ReplayUI.h"
 #include "playback/platform/windows/game/AdaptiveHook.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/PlatformHost.h"

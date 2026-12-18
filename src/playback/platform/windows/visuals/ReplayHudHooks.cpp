@@ -5,7 +5,7 @@
 #include "playback/platform/windows/hooks/WindowsHookTeardown.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/PlatformHost.h"
-#include "playback/visuals/ReplayEntityInterpolator.h"
+#include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 #include "playback/visuals/ReplayHudVisibility.h"
 
 #include "ll/api/event/EventBus.h"

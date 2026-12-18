@@ -3,7 +3,7 @@
 #include "playback/platform/windows/replay/WindowsFollowedHudMirror.h"
 #include "playback/platform/windows/replay/WindowsReplayContext.h"
 #include "playback/ports/NativeReplayPorts.h"
-#include "playback/visuals/ReplayEntityInterpolator.h"
+#include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 
 #include "mc/world/actor/player/SerializedSkinRef.h"
 

@@ -1,6 +1,6 @@
 #include "WindowsReplayUI.h"
 
-#include "playback/editor/ReplayUI.h"
+#include "playback/platform/windows/editor/ReplayUI.h"
 #include "playback/platform/windows/render/D3D12Hooks.h"
 #include "playback/platform/windows/render/WindowsReplayMouseHook.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"

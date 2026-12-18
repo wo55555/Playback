@@ -13,7 +13,7 @@
 #include "playback/platform/windows/keyframe/FirstPersonView.h"
 #include "playback/platform/windows/render/ImGuiRenderer.h"
 #include "playback/platform/windows/replay/WindowsNativeObserverCamera.h"
-#include "playback/visuals/ReplayEntityInterpolator.h"
+#include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 #include "playback/visuals/ReplayWorldEnvHooks.h"
 
 #include <utility>

@@ -225,7 +225,6 @@
       "src/playback/utils/ShellUtils.cpp"
     ],
     "windows": [
-      "src/playback/editor/ReplayUI.cpp",
       "src/playback/platform/windows/MemoryOperators.cpp",
       "src/playback/platform/windows/WindowsFfmpegRuntime.cpp",
       "src/playback/platform/windows/WindowsFmodGainStage.cpp",
@@ -238,6 +237,7 @@
       "src/playback/platform/windows/app/WindowsPlaybackApp.cpp",
       "src/playback/platform/windows/audio/MemorySoundHooks.cpp",
       "src/playback/platform/windows/audio/WindowsAudioHooks.cpp",
+      "src/playback/platform/windows/editor/ReplayUI.cpp",
       "src/playback/platform/windows/editor/WindowsReplayUI.cpp",
       "src/playback/platform/windows/game/compat/McSdkCompat.cpp",
       "src/playback/platform/windows/game/sym/GameSymbols.cpp",

@@ -1,6 +1,6 @@
 #include "playback/platform/windows/runtime/WindowCloseGuard.h"
 
-#include "playback/editor/ReplayUI.h"
+#include "playback/platform/windows/editor/ReplayUI.h"
 #include "playback/exporting/ExportActivity.h"
 #include "playback/platform/windows/replay/WindowsReplayHookBridge.h"
 #include "playback/ports/PlatformHost.h"

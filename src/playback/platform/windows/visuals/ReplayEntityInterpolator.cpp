@@ -1,4 +1,4 @@
-#include "playback/visuals/ReplayEntityInterpolator.h"
+#include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 
 #include "playback/core/replay/ReplaySampleTime.h"
 #include "playback/platform/windows/game/compat/EntityCompat.h"

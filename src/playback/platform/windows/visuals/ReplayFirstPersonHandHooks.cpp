@@ -11,7 +11,7 @@
 #include "playback/platform/windows/visuals/ReplayHandArm.h"
 #include "playback/ports/PlatformHost.h"
 #include "playback/profiles/TargetProfile.h"
-#include "playback/visuals/ReplayEntityInterpolator.h"
+#include "playback/platform/windows/visuals/ReplayEntityInterpolator.h"
 
 #include "ll/api/memory/Hook.h"
 #include "mc/client/game/ClientInputCallbacks.h"

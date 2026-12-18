@@ -1,4 +1,4 @@
-#include "ReplayUI.h"
+#include "playback/platform/windows/editor/ReplayUI.h"
 
 #include "playback/editor/graphics/OverlayRenderer.h"
 #include "playback/editor/graphics/ReplayMouseHook.h"
